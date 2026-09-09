@@ -16,6 +16,9 @@ released before normal updates. This is an assembly/linear-solve benchmark,
 not a time-accurate physical benchmark. No reference matrix is assembled in
 composite processes. Benchmark processes run sequentially after builds/tests.
 
+The subsequent fix refreshes MueLu numeric state with `RP`
+reuse. The `full`-reuse timings and failed pilot here are historical. Later tests covered the corrected convergence behavior across more solvers and meshes.
+
 ## Serial measurements
 
 CRS payload is observed unique graph/value view storage after setup. It excludes
