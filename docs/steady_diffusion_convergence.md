@@ -75,3 +75,16 @@ The qualification recorded commands and binary and library hashes for both
 toolchains. The LLVM Debug symbol audit confirmed that the FVM static archive
 defined both original native helper signatures and both overloads accepting
 explicit convergence controls.
+
+## Ownership
+
+The qualification above predates the move of these entry points from
+`libSimpleFluidFVM` to `libSimpleFluidSolvers`. The solver library now owns the
+steady solve entry points, the implicit-correction loop, and the native helper
+signatures they use
+(`solvers/NonOrthogonalDiffusionSolve.hh` and `solvers/details/SteadyDiffusionConvergence.hh`).
+`libSimpleFluidFVM` exports only the assemblers, residuals, and RHS corrections
+they call, and must link without any symbol that only the solver DSO defines.
+The `SimpleFluid::FVM` namespace is retained on the solve entry points for
+source compatibility, so call sites include
+`solvers/NonOrthogonalDiffusionSolve.hh` rather than `FVM/Operators.hh`.
