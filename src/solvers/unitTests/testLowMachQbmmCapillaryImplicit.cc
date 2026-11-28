@@ -603,7 +603,7 @@ TEST(QbmmCapillaryImplicit, CollectiveLawBasisAndExactFamilySlotLayout)
     EXPECT_THROW((void) Flow(f.mesh, gases, o), std::exception);
 }
 
-TEST(QbmmCapillaryImplicit, RejectsDeferredSourceAndPortableRestartPathsBeforePublication)
+TEST(QbmmCapillaryImplicit, RejectsUnpairedSourcesAndPortableRestartBeforePublication)
 {
     Fixture f({.empty_owners = true});
     auto retained = f.flow->preview(dt);
@@ -616,8 +616,6 @@ TEST(QbmmCapillaryImplicit, RejectsDeferredSourceAndPortableRestartPathsBeforePu
         EXPECT_THROW((void) Coupler(f.flow, o), std::exception);
         EXPECT_EQ(f.flow->state().revision, revision);
     };
-    reject([](auto& o) { o.source = [](const auto&, double) { return R::ReactionSourceInput{}; }; });
-    reject([](auto& o) { o.partition_heat = [](auto&&...) { return std::vector<double>{0., 0.}; }; });
     reject(
         [&](auto& o)
         {
@@ -625,12 +623,6 @@ TEST(QbmmCapillaryImplicit, RejectsDeferredSourceAndPortableRestartPathsBeforePu
                 std::vector<R::ReactionDefinition>{
                     {33, "phase change", {{17, Phase::Liquid, -1., {}}, {17, Phase::Dispersed, 1., "bubbles"}}, 0.}},
                 f.eos[0]->energy_convention());
-        });
-    reject(
-        [&](auto& o)
-        {
-            o.face_transport = {
-                {"face energy", 1, fp, 0, {}, R::MixtureFourierLaw{"contact", 1, fp, [](const auto&) { return 1.; }}}};
         });
     reject(
         [&](auto& o)
@@ -661,7 +653,7 @@ TEST(QbmmCapillaryImplicit, RejectsDeferredSourceAndPortableRestartPathsBeforePu
     reject([](auto& o) { o.qbmm_source_substep_relative_tolerance = 1e-5; });
     std::vector<Flow::CellSources> packets(f.mesh->num_owned_cells());
     for (auto& p : packets)
-        p.internal_energy = {1., 0.};
+        p.species_moles = {{0.}, {1.}};
     EXPECT_THROW((void) f.flow->preview(dt, packets), std::exception);
     int calls = 0;
     auto generic =

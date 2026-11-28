@@ -275,6 +275,7 @@ void qbmm_report_applicability(const QbmmPopulationSchema& schema, const Solver:
         QbmmFrozenLawState frozen{report.quadrature, report.geometry, report.species_moles, bulk_volume,
             report.phase_volume_m3, report.absolute_pressure_pa, report.temperature_K, interval_duration, gas_fraction,
             liquid_concentrations, liquid_temperature, {drift.component(0), drift.component(1), drift.component(2)}};
+        frozen.capillary = capillary;
         if (pool && needs_liquid && !liquid_concentrations)
             frozen.carrier_liquid_volume_m3 = 0;
         return pool ? make_qbmm_law_inputs(schema, std::move(frozen), *pool)
@@ -292,13 +293,8 @@ void qbmm_report_applicability(const QbmmPopulationSchema& schema, const Solver:
             {
                 const double speed =
                     qbmm_native_law_detail::kinetic_speed(report.kinetic_closure->node_velocities[atom]);
-                if (capillary)
-                    report.node_slip_applicability[atom] =
-                        evaluate_qbmm_node_slip_applicability(law, endpoint_inputs, atom, speed,
-                            qbmm_native_law_detail::kinetic_node_concentrations(schema, capillary->nodes[atom]));
-                else
-                    report.node_slip_applicability[atom] =
-                        evaluate_qbmm_node_slip_applicability(law, endpoint_inputs, atom, speed);
+                report.node_slip_applicability[atom] =
+                    evaluate_qbmm_node_slip_applicability(law, endpoint_inputs, atom, speed);
             }
             evaluation = *report.node_slip_applicability[0];
             if (const auto& second = report.node_slip_applicability[1])
@@ -567,7 +563,7 @@ LowMachMixtureSolver::QbmmReport LowMachMixtureSolver::qbmm_report_impl(const Tr
             const bool capillary = qbmm_detail::active_capillarity(d->options);
             const bool kinetic = uses_qbmm_kinetic_transport(d->options.qbmm_model);
             std::vector<std::optional<QbmmCapillaryFamilyState>> capillary_samples;
-            if (capillary && kinetic)
+            if (capillary)
                 capillary_samples.resize(families.size());
             for (std::size_t c = 0; c < state.cells.size(); ++c)
             {

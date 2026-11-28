@@ -38,7 +38,7 @@ enum class QbmmLawKind
     BulkGasConversion
 };
 
-/** Each variable fixes its SI basis. Diameter bounds apply to every active atom. */
+/** Each variable fixes its SI basis. Family evaluations observe all active atoms for node ranges. */
 enum class QbmmRangeVariable
 {
     AbsolutePressurePa,
@@ -58,7 +58,11 @@ enum class QbmmRangeVariable
     BulkGasPoolVolumeM3,
     BulkGasPoolConcentrationMolPerM3,
     BulkGasPoolTemperatureK,
-    BulkGasPoolVolumeFraction
+    BulkGasPoolVolumeFraction,
+    NodeAbsolutePressurePa,
+    NodeLaplacePressurePa,
+    NodeConcentrationMolPerM3,
+    SurfaceTensionNPerM
 };
 enum class QbmmApplicabilityGate
 {
@@ -131,9 +135,10 @@ inline void validate_qbmm_law_metadata(const QbmmLawMetadata& law, std::size_t s
     {
         const bool concentration = range.variable == QbmmRangeVariable::PhaseConcentrationMolPerM3 ||
                                    range.variable == QbmmRangeVariable::CarrierLiquidConcentrationMolPerM3 ||
-                                   range.variable == QbmmRangeVariable::BulkGasPoolConcentrationMolPerM3;
+                                   range.variable == QbmmRangeVariable::BulkGasPoolConcentrationMolPerM3 ||
+                                   range.variable == QbmmRangeVariable::NodeConcentrationMolPerM3;
         if (range.variable < QbmmRangeVariable::AbsolutePressurePa ||
-            range.variable > QbmmRangeVariable::BulkGasPoolVolumeFraction ||
+            range.variable > QbmmRangeVariable::SurfaceTensionNPerM ||
             (range.variable == QbmmRangeVariable::NodeMassKgPerBubble && law.kind != QbmmLawKind::NodeSlip) ||
             !std::isfinite(range.minimum) || !std::isfinite(range.maximum) || range.minimum < 0 ||
             range.maximum < range.minimum || concentration != range.species_index.has_value() ||
@@ -177,6 +182,14 @@ inline void validate_qbmm_law_metadata(const QbmmLawMetadata& law, std::size_t s
     return result;
 }
 
+/** Physical thermodynamic state and area per bubble at one solved capillary atom. */
+struct QbmmCapillaryLawNode
+{
+    double pressure_pa, laplace_pressure_pa, density_kg_per_m3;
+    double surface_tension_N_per_m, area_m2;
+    std::vector<double> node_concentration_mol_per_m3; ///< Internal gas EOS basis, in catalog order.
+};
+
 /** Owned, frozen local values. Helpers never consult an EOS, fields, clocks or MPI.
  * A missing duration (e.g. initialized/restarted output) is not an assumed unit step.
  * Phase concentrations and temperature are disengaged for exact phase absence.
@@ -185,11 +198,11 @@ struct QbmmLawInputs
 {
     const QbmmQuadrature quadrature;
     const std::optional<QbmmGeometryView> geometry;
-    const double mass_scale_kg, bulk_volume_m3, absolute_pressure_pa;
+    const double mass_scale_kg, bulk_volume_m3, absolute_pressure_pa; ///< Carrier absolute pressure.
     const std::optional<double> temperature_K, time_step_s;
     const double phase_volume_fraction;
     const std::optional<double> gas_volume_fraction;
-    const std::optional<std::vector<double>> phase_concentration_mol_per_m3;
+    const std::optional<std::vector<double>> phase_concentration_mol_per_m3; ///< Whole-family physical volume basis.
     const std::optional<std::vector<double>> carrier_liquid_concentration_mol_per_m3{}; ///< Physical liquid EOS basis.
     const std::optional<double> carrier_liquid_temperature_K{}; ///< Disengaged for absent physical liquid.
     const std::optional<double> slip_speed_m_per_s{};           ///< Supplied common family drift, not carrier speed.
@@ -205,6 +218,7 @@ struct QbmmLawInputs
     const std::optional<double> bulk_gas_pool_temperature_K{};
     const std::optional<std::vector<double>> authoritative_family_moles{}; ///< Original stock for exact pool drainage.
     const std::optional<std::uint64_t> bulk_gas_pool_fingerprint{}; ///< Explicit authority for conversion events.
+    const std::array<std::optional<QbmmCapillaryLawNode>, 2> capillary_nodes{}; ///< In active quadrature order.
 };
 
 /** Instantaneous SI input for a single active atom. Concentration spans are borrowed for this call.
@@ -213,15 +227,16 @@ struct QbmmLawInputs
 struct QbmmNodeSlipInput
 {
     double mass_kg_per_bubble, diameter_m, count;
-    double bulk_volume_m3, phase_volume_m3, absolute_pressure_pa, temperature_K;
+    double bulk_volume_m3, phase_volume_m3, absolute_pressure_pa, temperature_K; ///< Carrier absolute pressure.
     double gas_volume_fraction, number_density_per_m3, area_density_per_m;
-    std::span<const double> phase_concentration_mol_per_m3; ///< Occupied donor gas EOS volume basis.
+    std::span<const double> phase_concentration_mol_per_m3; ///< Whole donor-family physical volume basis.
     std::optional<std::span<const double>> carrier_liquid_concentration_mol_per_m3; ///< Liquid EOS basis.
     std::optional<double> carrier_liquid_temperature_K;
     std::uint64_t family_fingerprint, catalog_fingerprint;
     std::string_view population;
     std::optional<ReactionLocation> location;
     std::optional<vec3<double>> body_acceleration_m_per_s2{}; ///< Engaged only for an explicitly dependent law.
+    const QbmmCapillaryLawNode* capillary_node = nullptr; ///< Borrowed with the same lifetime as concentration spans.
 };
 
 /** Immutable transport closure. The supplied callback must be deterministic and MPI-free. */
@@ -294,8 +309,30 @@ struct QbmmApplicabilityEvaluation
     bool gate_passed = true;
 };
 
-[[nodiscard]] inline QbmmApplicabilityEvaluation evaluate_qbmm_applicability(
-    const QbmmLawMetadata& law, const QbmmLawInputs& input)
+namespace qbmm_law_detail
+{
+[[nodiscard]] inline std::optional<double> capillary_range_value(
+    const QbmmSiRange& range, const QbmmCapillaryLawNode& node)
+{
+    switch (range.variable)
+    {
+        case QbmmRangeVariable::NodeAbsolutePressurePa:
+            return node.pressure_pa;
+        case QbmmRangeVariable::NodeLaplacePressurePa:
+            return node.laplace_pressure_pa;
+        case QbmmRangeVariable::NodeConcentrationMolPerM3:
+            if (*range.species_index < node.node_concentration_mol_per_m3.size())
+                return node.node_concentration_mol_per_m3[*range.species_index];
+            return std::nullopt;
+        case QbmmRangeVariable::SurfaceTensionNPerM:
+            return node.surface_tension_N_per_m;
+        default:
+            return std::nullopt;
+    }
+}
+
+[[nodiscard]] inline QbmmApplicabilityEvaluation evaluate_applicability(const QbmmLawMetadata& law,
+    const QbmmLawInputs& input, std::optional<double> speed, std::optional<std::size_t> selected_node = {})
 {
     // Catalog-index validity is checked when binding the immutable schema. Standalone
     // evaluation still validates the complete structural/range contract, even at absence.
@@ -319,7 +356,7 @@ struct QbmmApplicabilityEvaluation
         if (inactive || absent_pool_range ||
             (law.kind == QbmmLawKind::NodeSlip &&
                 ((range.variable == QbmmRangeVariable::TimeStepS && !input.time_step_s) ||
-                    (range.variable == QbmmRangeVariable::SlipSpeedMPerS && !input.slip_speed_m_per_s))))
+                    (range.variable == QbmmRangeVariable::SlipSpeedMPerS && !speed))))
             evaluation.status = QbmmRangeStatus::NotApplicable;
         else
         {
@@ -353,7 +390,9 @@ struct QbmmApplicabilityEvaluation
                         lo = input.geometry->area_density;
                     break;
                 case QbmmRangeVariable::DiameterM:
-                    if (input.node_diameter_m)
+                    if (selected_node)
+                        lo = input.geometry->diameter_m[*selected_node];
+                    else if (input.node_diameter_m)
                         lo = input.node_diameter_m;
                     else if (input.geometry)
                     {
@@ -375,10 +414,11 @@ struct QbmmApplicabilityEvaluation
                     lo = input.carrier_liquid_temperature_K;
                     break;
                 case QbmmRangeVariable::SlipSpeedMPerS:
-                    lo = input.slip_speed_m_per_s;
+                    lo = speed;
                     break;
                 case QbmmRangeVariable::NodeMassKgPerBubble:
-                    lo = input.node_mass_kg_per_bubble;
+                    lo = selected_node ? std::optional{input.geometry->mass_kg_per_bubble[*selected_node]}
+                                       : input.node_mass_kg_per_bubble;
                     break;
                 case QbmmRangeVariable::BulkGasPoolVolumeM3:
                     lo = absent_pool ? std::optional<double>{0} : input.bulk_gas_pool_volume_m3;
@@ -397,6 +437,28 @@ struct QbmmApplicabilityEvaluation
                     else if (input.bulk_gas_pool_volume_m3 && input.bulk_volume_m3 > 0)
                         lo = *input.bulk_gas_pool_volume_m3 / input.bulk_volume_m3;
                     break;
+                case QbmmRangeVariable::NodeAbsolutePressurePa:
+                case QbmmRangeVariable::NodeLaplacePressurePa:
+                case QbmmRangeVariable::NodeConcentrationMolPerM3:
+                case QbmmRangeVariable::SurfaceTensionNPerM: {
+                    const auto end = selected_node ? *selected_node + 1 : input.quadrature.active_atoms;
+                    if (end > input.capillary_nodes.size())
+                        break;
+                    for (std::size_t a = selected_node.value_or(0); a < end; ++a)
+                    {
+                        const auto& node = input.capillary_nodes[a];
+                        const auto value = node ? capillary_range_value(range, *node) : std::nullopt;
+                        if (!value || !std::isfinite(*value))
+                        {
+                            lo.reset();
+                            hi.reset();
+                            break;
+                        }
+                        lo = std::min(lo.value_or(*value), *value);
+                        hi = std::max(hi.value_or(*value), *value);
+                    }
+                    break;
+                }
             }
             if (!hi)
                 hi = lo;
@@ -417,6 +479,13 @@ struct QbmmApplicabilityEvaluation
         result.ranges.push_back(std::move(evaluation));
     }
     return result;
+}
+} // namespace qbmm_law_detail
+
+[[nodiscard]] inline QbmmApplicabilityEvaluation evaluate_qbmm_applicability(
+    const QbmmLawMetadata& law, const QbmmLawInputs& input)
+{
+    return qbmm_law_detail::evaluate_applicability(law, input, input.slip_speed_m_per_s);
 }
 
 struct QbmmSlipEvaluation
@@ -445,7 +514,8 @@ struct QbmmSlipEvaluation
         input.carrier_liquid_temperature_K, speed, input.family_fingerprint, input.catalog_fingerprint,
         input.population, input.location, {}, {}, input.carrier_liquid_volume_m3, input.carrier_liquid_dissolved_moles,
         input.bulk_gas_pool_volume_m3, input.bulk_gas_pool_moles, input.bulk_gas_pool_concentration_mol_per_m3,
-        input.bulk_gas_pool_temperature_K, input.authoritative_family_moles, input.bulk_gas_pool_fingerprint};
+        input.bulk_gas_pool_temperature_K, input.authoritative_family_moles, input.bulk_gas_pool_fingerprint,
+        input.capillary_nodes};
     auto applicability = evaluate_qbmm_applicability(metadata, frozen);
     if (!applicability.gate_passed)
         throw std::invalid_argument(

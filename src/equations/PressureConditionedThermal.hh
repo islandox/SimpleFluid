@@ -2,6 +2,7 @@
  * Frozen events and MPI-free pressure-conditioned constitutive evaluation.
  */
 #pragma once
+#include "equations/QbmmPopulationEvents.hh"
 #include "equations/ReactingThermodynamics.hh"
 #include <array>
 #include <cstddef>
@@ -85,6 +86,37 @@ struct FrozenMaterialSourceTail
     std::vector<ReservoirExchange> reservoirs;
     std::vector<Substep> substeps; ///< Chronological alternatives to the single raw tail.
 };
+class SurfaceTensionLaw;
+struct FrozenCapillaryFamily
+{
+    std::shared_ptr<const QbmmPopulationSchema> schema;
+    std::shared_ptr<const SurfaceTensionLaw> law;
+    double initial_count = 0;
+    QbmmShapeState initial_shape;
+};
+struct FrozenCapillaryEndpoint
+{
+    std::size_t phase = 0;
+    double count = 0;
+    QbmmShapeState shape;
+    std::vector<QbmmEventReceipt> events;
+};
+struct FrozenCapillaryAllocation
+{
+    std::size_t slot = 0, packet = 0, endpoint = 0, event = 0, transfer = 0;
+};
+struct FrozenCapillaryStep
+{
+    std::size_t stage = 0;
+    std::optional<std::size_t> substep;
+    std::vector<FrozenCapillaryEndpoint> endpoints;
+    std::vector<FrozenCapillaryAllocation> allocations;
+};
+struct FrozenCapillaryReplay
+{
+    std::vector<std::optional<FrozenCapillaryFamily>> families; ///< Physical phase order.
+    std::vector<FrozenCapillaryStep> steps;                     ///< Chronological material anchors.
+};
 struct FrozenInterphasePlan
 {
     std::shared_ptr<const InterphaseConfiguration> configuration;
@@ -94,6 +126,7 @@ struct FrozenInterphasePlan
     std::vector<long double> raw_declared_energy;
     std::vector<std::vector<std::array<long double, 2>>> raw_pre_moles; ///< Owner-local predecessor high/correction.
     FrozenMaterialSourceTail material_tail;
+    std::optional<FrozenCapillaryReplay> capillary;
 };
 struct ConditionedCaloricQuery
 {
@@ -141,10 +174,26 @@ struct ThermalAnchorReceipt
 };
 struct MaterialThermalReceipt
 {
+    struct NodeEnthalpy
+    {
+        std::size_t atom = 0;
+        double absolute_pressure = 0, pressure_carrier_derivative = 0;
+        double molar_enthalpy = 0, enthalpy_temperature = 0, enthalpy_pressure = 0;
+        double pressure_carrier_partial = 0, pressure_temperature_partial = 0;
+        double molar_enthalpy_carrier_derivative = 0;
+    };
     std::size_t stage = 0, slot = 0;
     double molar_enthalpy = 0, enthalpy_temperature = 0, enthalpy_pressure = 0, donor_temperature_pressure = 0;
     long double carried_energy = 0, carried_energy_pressure_derivative = 0;
     std::optional<std::size_t> substep{}; ///< If present, the donor anchor is stage + substep.
+    std::optional<std::size_t> packet{};
+    std::optional<NodeEnthalpy> donor_node, product_node;
+};
+struct CapillaryThermalRedistribution
+{
+    std::size_t stage = 0, donor = 0, recipient = 0, atom = 0;
+    std::optional<std::size_t> substep;
+    double signed_energy = 0, signed_energy_pressure_derivative = 0; ///< Positive credits recipient.
 };
 struct PressureConditionedThermalEvaluation
 {
@@ -161,8 +210,11 @@ struct PressureConditionedThermalEvaluation
     double empty_phase_energy_roundoff = 0, energy_operand_roundoff_bound = 0, caloric_scale = 0;
     double raw_channel_roundoff_bound = 0; ///< Extra compensated static/dynamic channel uncertainty, J.
     double absolute_pressure = 0;
+    std::vector<double> viscosities, caloric_scales; ///< Phase-ordered conditioned properties.
+    std::vector<CapillaryThermalRedistribution> capillary_redistribution;
+    std::vector<double> raw_capillary_redistribution; ///< Net signed redistribution by phase, J.
 };
-/** Validate configured topology/laws before callbacks. All phases share common p; sigma=0. */
+/** Validate configured physical-phase topology and immutable laws before callbacks. */
 SIMPLEFLUID_SOLVERS_EXPORT void validate_interphase_configuration(
     const InterphaseConfiguration& configuration, std::span<const PhaseThermalState> phase_templates);
 /** Pure finite donor reservation. No heat recovery or rate callback; no incoming credit within a material stage. */

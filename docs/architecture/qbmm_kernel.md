@@ -334,9 +334,20 @@ explicit paths retain the transported work volume through recovery. Empty
 endpoints accept cancellation within twice the reconstruction tolerance scaled by
 gross work volume and reject larger residuals.
 Identically zero laws select the common-pressure family transport path.
-Active capillarity admits source-free transport
-and a gravity-only controller. Population events, other source stages, and
-pressure-conditioned thermal replay require C4. Portable capillary restart
+All admitted fixed-mesh capillary modes support chemistry, QBMM population
+events, interphase heat and material transfer, and face transport. Material
+changes to a bound family require constructive population events. The
+pressure-conditioned thermal plan freezes each event's donor and product atoms
+at their material-stage anchor. It evaluates the donor partial molar enthalpy
+at the donor atom's internal pressure and credits the same enthalpy to the
+recipient. It also evaluates the product's internal pressure and caloric law
+for audit. Both pressures and donor enthalpy use their implicit pressure
+tangents in recovery. Complete disappearance into liquid redistributes the
+mechanical residual \(-2\sigma A/3\) to the liquid, where \(A\) is the area of
+the disappearing inventory. External extraction declares its energy exchange.
+Heat transfer and Fourier contacts use the resolved capillary caloric slope.
+Pressure-domain queries handle actual node pressure bounds and stability at
+material precursors, successors, and products. Portable capillary restart
 requires C5, including for explicitly configured zero-tension laws.
 
 The release suite follows circulating polydisperse gas across partition faces into exact vacuum,
@@ -608,9 +619,12 @@ and inclusive SI ranges. Every unbound law slot is empty. Omit the initial
 drifts in physical order with a zero placeholder at every kinetic slot. The law supplies the carrier-relative vector in m/s for one active atom.
 Its input includes physical mass per bubble, equivalent spherical diameter, donor pressure and
 temperature, and separate family-gas and carrier-liquid concentrations in their EOS volumes.
-For active capillarity, the gas concentration and diameter use the donor atom's
-internal EOS state. The absolute pressure input is still the carrier pressure,
-and the occupied-volume input describes the whole family.
+For active capillarity, the diameter and optional node concentration use the
+donor atom's internal EOS state. The absolute pressure input is the carrier
+pressure. Phase concentration and occupied volume describe the whole family.
+Node inputs also carry the internal and Laplace pressures, density, surface
+tension, and area. Family applicability checks inspect every active atom and
+node-slip applicability checks the selected atom.
 The law runs deterministically on the donor owner and makes no MPI calls. It takes no numerical
 timestep. Slip-speed applicability uses the returned vector. Interval applicability uses the
 substep actually taken. An out-of-range `ReportOnly` observation is retained. A failed

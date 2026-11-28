@@ -67,7 +67,7 @@ struct MixtureQbmmContext
     std::size_t phase, owned_cell;
     const QbmmQuadrature& quadrature;      ///< Predecessor family at the current source substep.
     const CellSpeciesState& material;      ///< Actual predecessor of this material stage.
-    std::span<const double> phase_volumes; ///< EOS occupied m3/cell at the current trial pressure and temperature.
+    std::span<const double> phase_volumes; ///< EOS occupied m3/cell, summed over solved capillary nodes when active.
     std::span<const PhaseThermalState> phases;
     const LowMachMixtureSolver::SourceStageMetadata& stage;
     double time_step, accepted_time; ///< Duration and absolute start of this source substep.
@@ -104,6 +104,8 @@ struct MixtureQbmmJointContext
 };
 
 /** Integrated local allocation law. Its optional material slots use pressure-conditioned donor enthalpy.
+ * Capillary slots require a partial enthalpy law on the family for either direction, including product audits.
+ * Accepted capillary steps retain their original atom allocations and endpoints for pressure replay.
  * A family without population-law declarations retains the existing integrated callback scope, including birth
  * from absence. With declarations, a callback at absence requires a contract that does not require a population.
  */

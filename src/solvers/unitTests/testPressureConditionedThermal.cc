@@ -1,7 +1,9 @@
 /** Independent local interphase energy, pressure and donor oracles. */
 #include "ConditionedThermalTestSupport.hh"
+#include "equations/QbmmCapillaryThermodynamics.hh"
 #include "utils/testing_environment.hh"
 #include <gtest/gtest.h>
+#include <numbers>
 #include <numeric>
 
 namespace
@@ -562,6 +564,331 @@ TEST(PressureConditionedThermalTest, RawPredecessorCreditFundsHighAndCorrectionO
     malformed[0][0] = {2e20, 0};
     EXPECT_THROW((void) R::compile_interphase_plan(shared, before, {{0, 0}}, {{}, {}, {}}, {}, malformed),
         std::invalid_argument);
+}
+
+struct CapillaryReplayCase
+{
+    struct GasBinding
+    {
+        enum class Role
+        {
+            DispersedGas
+        };
+        Role role = Role::DispersedGas;
+        std::string identity = "bubbles";
+    };
+    static constexpr double pressure = 90000, temperature = 360, gas_R = 8, gas_cv = 20, liquid_cv = 80,
+                            covolume = 1e-4, liquid_v = .001, mass_scale = .125, sigma0 = 2000, sigma_T = 2;
+    static constexpr auto dissolved = R::SpeciesPhase::Dissolved;
+    static constexpr auto atoms = std::array{R::QbmmAtom{2, 1}, R::QbmmAtom{1, 2}};
+    static constexpr R::QbmmShapeState shape{6, 10};
+    static constexpr double count = 3, gas_moles = .5, liquid_moles = 3;
+    const double shift;
+    const std::shared_ptr<const R::SpeciesCatalog> catalog = std::make_shared<const R::SpeciesCatalog>(
+        std::vector<R::SpeciesDefinition>{{1, "soluble", 1, {{"X", 1}}, {dissolved, R::SpeciesPhase::Dispersed}}});
+    const std::shared_ptr<const R::QbmmPopulationSchema> schema = std::make_shared<const R::QbmmPopulationSchema>(
+        catalog, catalog->fingerprint(), "bubbles", GasBinding{}, mass_scale, std::vector<R::QbmmMassFraction>{{1, 1}});
+    const std::shared_ptr<const R::SurfaceTensionLaw> surface = std::make_shared<const R::SurfaceTensionLaw>(
+        "linear-sigma", 1, 200, 1200, false, [](double t) { return R::SurfaceTensionPoint{sigma(t), sigma_T}; });
+    std::array<R::PhaseThermalState, 2> before;
+    std::array<double, 2> energy, volumes;
+    std::vector<std::shared_ptr<const R::PartialMolarEnthalpyLaw>> partials;
+
+    static double sigma(double t) { return sigma0 + sigma_T * (t - temperature); }
+    static double h(double t, double p) { return (gas_cv + gas_R) * t + covolume * p; }
+    double u(double t, double p) const { return gas_cv * t + gas_R * t * shift / (p + shift); }
+
+    struct Bubble
+    {
+        double q, volume, area;
+    };
+    Bubble bubble(double m, double t, double p) const
+    {
+        // Independent radius-space root: the EOS volumes at infinite internal pressure
+        // and at carrier pressure bound the physical radius.
+        const auto radius = [](double v) { return std::cbrt(3 * v / (4 * std::numbers::pi)); };
+        const auto volume = [](double r) { return (4 * std::numbers::pi / 3) * r * r * r; };
+        double lo = radius(m * covolume), hi = radius(m * (covolume + gas_R * t / (p + shift)));
+        for (int i = 0; i < 80; ++i)
+        {
+            const auto r = std::midpoint(lo, hi);
+            const auto q = p + 2 * sigma(t) / r;
+            if (volume(r) < m * (covolume + gas_R * t / (q + shift)))
+                lo = r;
+            else
+                hi = r;
+        }
+        const auto r = std::midpoint(lo, hi);
+        return {p + 2 * sigma(t) / r, volume(r), 4 * std::numbers::pi * r * r};
+    }
+
+    explicit CapillaryReplayCase(double pressure_shift, double maximum_gas_pressure = 1e6) : shift(pressure_shift)
+    {
+        const R::ThermodynamicBounds liquid_bounds{200, 1200, 10000, 1e6},
+            gas_bounds{200, 1200, 100000, maximum_gas_pressure};
+        const auto liquid = std::make_shared<const R::MixtureThermodynamics>(catalog, liquid_bounds, R::EOSKind::Liquid,
+            [](double t, double p, std::span<const double>)
+            {
+                return R::MixtureThermodynamicPoint{
+                    1 / liquid_v, liquid_cv * t, liquid_cv * t + liquid_v * p, liquid_cv, 0, 0, 0, {}, {}, .001, .1};
+            });
+        const auto gas = std::make_shared<const R::MixtureThermodynamics>(catalog, gas_bounds, R::EOSKind::Gas,
+            [pressure_shift](double t, double p, std::span<const double>)
+            {
+                const double q = p + pressure_shift, v = covolume + gas_R * t / q, rho = 1 / v;
+                const double cv_at_p = gas_cv + gas_R * pressure_shift / q;
+                return R::MixtureThermodynamicPoint{rho, cv_at_p * t, h(t, p), cv_at_p,
+                    -gas_R * t * pressure_shift / (q * q), -rho * rho * gas_R / q, rho * rho * gas_R * t / (q * q), {p},
+                    {}, 1e-5 + p * 1e-11, .02};
+            });
+        energy = {liquid_cv * temperature * liquid_moles, 0};
+        volumes = {liquid_v * liquid_moles, 0};
+        for (const auto& atom : atoms)
+        {
+            const double mass = mass_scale * atom.mass_over_scale;
+            const auto b = bubble(mass, temperature, pressure);
+            energy[1] += atom.count * mass * u(temperature, b.q);
+            volumes[1] += atom.count * b.volume;
+        }
+        before = {R::PhaseThermalState{liquid, {liquid_moles}, pressure, energy[0], temperature},
+            R::PhaseThermalState{gas, {gas_moles}, pressure, energy[1], temperature}};
+        partials = {
+            std::make_shared<const R::PartialMolarEnthalpyLaw>(
+                R::PartialMolarEnthalpyLaw{{"incompressible-h", 1, catalog->fingerprint()}, liquid_bounds,
+                    [](double t, double p, std::span<const double>)
+                    { return R::PartialMolarEnthalpyPoint{{liquid_cv * t + liquid_v * p}, {liquid_cv}, {liquid_v}}; }}),
+            std::make_shared<const R::PartialMolarEnthalpyLaw>(R::PartialMolarEnthalpyLaw{
+                {"Noble-Abel-h", 1, catalog->fingerprint()}, gas_bounds, [](double t, double p, std::span<const double>)
+                { return R::PartialMolarEnthalpyPoint{{h(t, p)}, {gas_cv + gas_R}, {covolume}}; }})};
+    }
+
+    R::FrozenInterphasePlan freeze(std::vector<R::QbmmPopulationEvent> operations, bool paired, bool sequential) const
+    {
+        R::CellSpeciesState stock(*catalog);
+        stock.set_amount(*catalog, 1, dissolved, liquid_moles);
+        stock.dispersedPopulations = {{schema->population(), {gas_moles}}};
+        const R::QbmmCellView view{schema->population(), catalog->fingerprint(), stock.dispersedPopulations[0].amounts,
+            count, shape, schema->fingerprint()};
+        const auto advanced =
+            R::advance_qbmm_population(*schema, stock, view, {schema->fingerprint(), 0, .125, std::move(operations)});
+        if (!advanced.endpoint)
+            throw std::runtime_error(advanced.diagnostic);
+        const auto& endpoint = *advanced.endpoint;
+        R::FrozenMaterialSourceTail tail;
+        R::FrozenMaterialSourceTail::Substep packets;
+        R::FrozenCapillaryStep step{0, sequential ? std::optional<size_t>(0) : std::nullopt,
+            {{1, endpoint.count, endpoint.shape, endpoint.receipts}}, {}};
+        R::InterphaseConfiguration configuration{
+            {"capillary-replay", 1, catalog->fingerprint()}, {}, partials, nullptr};
+        std::vector<std::vector<double>> amounts;
+        if (paired)
+        {
+            configuration.stages.push_back(
+                {"gas-liquid", R::InterphaseStageKind::Material, {{1, 1, 0}, {1, 0, 1}}, {}});
+            tail.paired_stage = 0;
+            packets.paired_amounts.resize(2);
+            amounts = {{0, 0}};
+        }
+        for (size_t i = 0; i < endpoint.receipts.size(); ++i)
+            for (size_t k = 0; k < endpoint.receipts[i].transfers.size(); ++k)
+            {
+                const auto& transfer = endpoint.receipts[i].transfers[k];
+                const double amount = transfer.transfer.moles[0];
+                if (const auto* external = std::get_if<R::QbmmReservoirExchange>(&transfer.transfer.counterpart))
+                    packets.reservoirs.push_back({1, {transfer.into_family ? amount : -amount}, external->energy_j});
+                else
+                {
+                    const size_t slot = transfer.into_family ? 1 : 0;
+                    auto& row = packets.paired_amounts.at(slot);
+                    step.allocations.push_back({slot, row.size(), 0, i, k});
+                    row.push_back(amount);
+                    amounts[0][slot] += amount;
+                }
+            }
+        if (sequential)
+            tail.substeps.push_back(std::move(packets));
+        else
+        {
+            tail.paired_amounts = std::move(packets.paired_amounts);
+            tail.reservoirs = std::move(packets.reservoirs);
+        }
+        const std::vector<std::vector<std::array<long double, 2>>> raw{{{liquid_moles, 0}}, {{gas_moles, 0}}};
+        auto plan = R::compile_interphase_plan(std::make_shared<const R::InterphaseConfiguration>(configuration),
+            before, std::move(amounts), {{}, {}}, {}, raw, std::move(tail));
+        plan.capillary.emplace(R::FrozenCapillaryReplay{
+            {std::nullopt, R::FrozenCapillaryFamily{schema, surface, count, shape}}, {std::move(step)}});
+        return plan;
+    }
+
+    R::PressureConditionedThermalEvaluation evaluate(const R::FrozenInterphasePlan& plan, double p,
+        R::PhaseThermalMode mode = R::PhaseThermalMode::SeparatePhaseTemperatures) const
+    {
+        auto final = before;
+        for (size_t a = 0; a < final.size(); ++a)
+            final[a].moles = plan.final_moles[a];
+        return R::evaluate_pressure_conditioned_thermal(plan, final, energy, volumes, p, mode);
+    }
+
+    static R::QbmmMaterialTransfer internal(double amount) { return {R::QbmmPhaseExchange{dissolved}, {amount}}; }
+};
+
+TEST(PressureConditionedThermalTest, CapillaryNonidealNodeTransfersUsePredecessorAndUncompressedProductPressures)
+{
+    using F = CapillaryReplayCase;
+    for (double shift : {0., 50000.})
+    {
+        SCOPED_TRACE(shift);
+        F f(shift);
+        auto plan = f.freeze({{"shrink", 1, R::QbmmResize{0, 1, .5, F::internal(.0625)}},
+                                 {"grow", 1, R::QbmmResize{1, 1, 3, F::internal(.125)}}},
+            true, false);
+        const auto bounds = R::interphase_pressure_bounds(plan, f.before);
+        EXPECT_LT(bounds.lower, F::pressure);
+        EXPECT_LT(F::pressure, f.before[1].thermodynamics->bounds().minimum_pressure);
+        for (auto mode : {R::PhaseThermalMode::SeparatePhaseTemperatures, R::PhaseThermalMode::Equilibrium})
+        {
+            const auto value = f.evaluate(plan, F::pressure, mode);
+            constexpr double dp = .5;
+            const auto low = f.evaluate(plan, F::pressure - dp, mode), high = f.evaluate(plan, F::pressure + dp, mode);
+            ASSERT_EQ(value.material_events.size(), 2u);
+            const auto& outgoing = value.material_events[0];
+            const auto& incoming = value.material_events[1];
+            ASSERT_TRUE(outgoing.donor_node);
+            ASSERT_TRUE(incoming.product_node);
+            ASSERT_TRUE(low.material_events[0].donor_node && high.material_events[0].donor_node);
+            ASSERT_TRUE(low.material_events[1].product_node && high.material_events[1].product_node);
+            const auto donor = f.bubble(F::mass_scale, F::temperature, F::pressure);
+            const auto product = f.bubble(3 * F::mass_scale, value.phases[1].temperature, F::pressure);
+            EXPECT_NEAR(outgoing.donor_node->absolute_pressure, donor.q, 1e-8);
+            EXPECT_NEAR(incoming.product_node->absolute_pressure, product.q, 1e-8);
+            EXPECT_NEAR(outgoing.carried_energy, .0625 * F::h(F::temperature, donor.q), 1e-10);
+            EXPECT_NEAR(
+                incoming.carried_energy, .125 * (F::liquid_cv * F::temperature + F::liquid_v * F::pressure), 1e-10);
+            EXPECT_NEAR(incoming.product_node->molar_enthalpy, F::h(value.phases[1].temperature, product.q), 1e-9);
+            EXPECT_NEAR(value.volume_pressure_derivative, (high.total_volume - low.total_volume) / (2 * dp), 1e-13);
+            for (size_t j = 0; j < value.anchors.size(); ++j)
+                for (size_t a = 0; a < value.phases.size(); ++a)
+                    EXPECT_NEAR(value.anchors[j].temperature_pressure_derivative[a],
+                        (high.anchors[j].temperature[a] - low.anchors[j].temperature[a]) / (2 * dp), 1e-10);
+            for (size_t j = 0; j < 2; ++j)
+            {
+                const auto& lo = low.material_events[j];
+                const auto& hi = high.material_events[j];
+                EXPECT_NEAR(value.material_events[j].carried_energy_pressure_derivative,
+                    (hi.carried_energy - lo.carried_energy) / (2 * dp), 1e-9);
+                const auto& node = j == 0 ? value.material_events[j].donor_node : value.material_events[j].product_node;
+                const auto& lo_node = j == 0 ? lo.donor_node : lo.product_node;
+                const auto& hi_node = j == 0 ? hi.donor_node : hi.product_node;
+                EXPECT_NEAR(node->pressure_carrier_derivative,
+                    (hi_node->absolute_pressure - lo_node->absolute_pressure) / (2 * dp), 1e-8);
+                EXPECT_NEAR(node->molar_enthalpy_carrier_derivative,
+                    (hi_node->molar_enthalpy - lo_node->molar_enthalpy) / (2 * dp), 1e-8);
+            }
+            EXPECT_NEAR(value.phases[0].internal_energy + value.phases[1].internal_energy - f.energy[0] - f.energy[1],
+                value.pressure_work, 1e-9);
+        }
+    }
+}
+
+TEST(PressureConditionedThermalTest, CapillaryCompleteDisappearanceRedistributesOnlyAnalyticSignedResidual)
+{
+    using F = CapillaryReplayCase;
+    F f(50000);
+    auto plan = f.freeze({{"dissolve-small", 1, R::QbmmDisappearance{0, 2, F::internal(.25)}},
+                             {"dissolve-large", 1, R::QbmmDisappearance{1, 1, F::internal(.25)}}},
+        true, true);
+    const auto result = f.evaluate(plan, F::pressure);
+    constexpr double dp = .5;
+    const auto low = f.evaluate(plan, F::pressure - dp), high = f.evaluate(plan, F::pressure + dp);
+    ASSERT_EQ(result.capillary_redistribution.size(), F::atoms.size());
+    EXPECT_EQ(result.phases[1].moles, std::vector<double>{0.});
+    EXPECT_EQ(result.phases[1].internal_energy, 0);
+    EXPECT_EQ(result.phases[1].temperature, 0);
+    EXPECT_EQ(result.volumes[1], 0);
+    double redistributed = 0;
+    for (size_t i = 0; i < F::atoms.size(); ++i)
+    {
+        const auto atom = F::atoms[i];
+        const auto donor = f.bubble(atom.mass_over_scale * F::mass_scale, F::temperature, F::pressure);
+        const double gamma = -(2. / 3.) * F::sigma0 * donor.area * atom.count;
+        const auto& receipt = result.capillary_redistribution[i];
+        EXPECT_EQ(receipt.atom, i);
+        EXPECT_EQ(receipt.substep, 0);
+        EXPECT_EQ(receipt.donor, 1);
+        EXPECT_EQ(receipt.recipient, 0);
+        EXPECT_NEAR(receipt.signed_energy, gamma, 1e-12);
+        EXPECT_NEAR(receipt.signed_energy_pressure_derivative,
+            (high.capillary_redistribution[i].signed_energy - low.capillary_redistribution[i].signed_energy) / (2 * dp),
+            1e-10);
+        redistributed += gamma;
+    }
+    EXPECT_NEAR(result.raw_capillary_redistribution[0], redistributed, 1e-12);
+    EXPECT_NEAR(result.raw_capillary_redistribution[1], -redistributed, 1e-12);
+    EXPECT_NEAR(result.applied_phase_energy[0], f.energy[1] + F::pressure * f.volumes[1], 1e-10);
+    EXPECT_NEAR(result.applied_phase_energy[0] + result.applied_phase_energy[1], 0, 1e-12);
+}
+
+TEST(PressureConditionedThermalTest, CapillaryCompleteExternalDisappearanceRequiresDeclaredEnergyToCloseDonor)
+{
+    using F = CapillaryReplayCase;
+    F f(50000);
+    const auto plan = [&](double escaped_energy)
+    {
+        return f.freeze(
+            {{"escape-small", 1,
+                 R::QbmmDisappearance{0, 2, {R::QbmmReservoirExchange{"outside", -.5 * escaped_energy}, {.25}}}},
+                {"escape-large", 1,
+                    R::QbmmDisappearance{1, 1, {R::QbmmReservoirExchange{"outside", -.5 * escaped_energy}, {.25}}}}},
+            false, true);
+    };
+    const double escaped_energy = f.energy[1] + F::pressure * f.volumes[1];
+    const auto result = f.evaluate(plan(escaped_energy), F::pressure);
+    EXPECT_EQ(result.phases[1].internal_energy, 0);
+    EXPECT_EQ(result.volumes[1], 0);
+    EXPECT_EQ(result.applied_phase_energy[0], 0);
+    EXPECT_NEAR(result.applied_phase_energy[1], -escaped_energy, 1e-12 * escaped_energy);
+    EXPECT_TRUE(result.capillary_redistribution.empty());
+    EXPECT_THROW((void) f.evaluate(plan(escaped_energy + .01), F::pressure), R::ThermalCaloricRangeError);
+}
+
+TEST(PressureConditionedThermalTest, CapillaryTopologyOnlyAnchorChangesVolumeWithoutMaterialPackets)
+{
+    using F = CapillaryReplayCase;
+    F f(50000);
+    for (const bool sequential : {false, true})
+    {
+        auto plan = f.freeze({{"breakup", 1, R::QbmmBreakup{1, .5, {{2, 1}}}}}, false, sequential);
+        const auto result = f.evaluate(plan, F::pressure);
+        ASSERT_EQ(result.anchors.size(), 2u);
+        EXPECT_TRUE(result.material_events.empty());
+        EXPECT_TRUE(result.capillary_redistribution.empty());
+        EXPECT_EQ(result.phases[1].moles, f.before[1].moles);
+        const double t = result.phases[1].temperature;
+        const auto small = f.bubble(F::mass_scale, t, F::pressure);
+        const auto large = f.bubble(2 * F::mass_scale, t, F::pressure);
+        EXPECT_NEAR(result.volumes[1], 3 * small.volume + .5 * large.volume, 1e-14);
+        EXPECT_GT(std::abs(result.volumes[1] - f.volumes[1]), 1e-6);
+        EXPECT_NEAR(result.phases[1].internal_energy - f.energy[1], result.pressure_work, 1e-11);
+    }
+}
+
+TEST(PressureConditionedThermalTest, CapillaryRejectsInfeasibleDaughterHiddenByMomentCompression)
+{
+    using F = CapillaryReplayCase;
+    constexpr double maximum_gas_pressure = 180000;
+    constexpr double small_daughter = 1. / 1024.;
+    F f(50000, maximum_gas_pressure);
+    auto plan = f.freeze(
+        {{"breakup", 1, R::QbmmBreakup{1, .125, {{1, small_daughter}, {1, 2 - small_daughter}}}}}, false, false);
+    const auto& endpoint = plan.capillary->steps[0].endpoints[0];
+    const auto& final_moles = plan.final_moles[1];
+    const R::QbmmCellView view{f.schema->population(), f.catalog->fingerprint(), final_moles, endpoint.count,
+        endpoint.shape, f.schema->fingerprint()};
+    const auto family = R::solve_qbmm_capillary_family(
+        *f.schema, view, *f.before[1].thermodynamics, *f.surface, F::temperature, F::pressure);
+    EXPECT_EQ(family.active_atoms, 2);
+    EXPECT_GT(f.bubble(F::mass_scale * small_daughter, F::temperature, F::pressure).q, maximum_gas_pressure);
+    EXPECT_THROW((void) f.evaluate(plan, F::pressure), R::ThermalCaloricRangeError);
 }
 
 } // namespace
