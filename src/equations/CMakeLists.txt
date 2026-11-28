@@ -24,6 +24,7 @@ set(SIMPLEFLUID_EQUATION_SOURCES
     SpeciesBubbleProcesses.cc
     QbmmPopulationSchema.cc
     QbmmInversion.cc
+    QbmmCapillaryThermodynamics.cc
     QbmmPopulationEvents.cc
     explicit_instantiation/SolidHeatConductionEquation.cc
     explicit_instantiation/MappedTemperatureDiffusionEquation.cc
