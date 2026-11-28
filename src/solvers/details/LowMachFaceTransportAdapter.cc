@@ -3,6 +3,7 @@
  */
 #include "solvers/details/LowMachFaceTransportAdapter.hh"
 #include "equations/CollectiveValidation.hh"
+#include "solvers/details/LowMachQbmmState.hh"
 #include "solvers/details/LowMachRawSpeciesInventory.hh"
 #include "solvers/details/LowMachSourceStage.hh"
 #include "utils/CompensatedSum.hh"
@@ -170,13 +171,27 @@ CellSpeciesState zero_like(const CellSpeciesState& state)
 
 LowMachFaceTransportAdapter::LowMachFaceTransportAdapter(std::shared_ptr<const Mesh> mesh,
     std::shared_ptr<const SpeciesCatalog> catalog, Options options, PhaseBindings compartments,
-    std::optional<PhaseThermalMode> thermal_mode, FaceTopology topology, bool require_occupied_liquid)
+    std::optional<PhaseThermalMode> thermal_mode, FaceTopology topology, bool require_occupied_liquid,
+    const Flow::Options* capillary_options)
     : mesh_(std::move(mesh)), catalog_(std::move(catalog)), options_(std::move(options)),
       compartments_(std::move(compartments)), thermal_mode_(thermal_mode), topology_(topology),
       require_occupied_liquid_(require_occupied_liquid)
 {
     if (!mesh_)
         throw std::invalid_argument("Face adapter requires a communicator-bearing mesh.");
+    collective_detail::collective_local_validation(*mesh_, "Face adapter capillary binding",
+        [&]
+        {
+            if (!capillary_options || !qbmm_detail::active_capillarity(*capillary_options))
+                return;
+            require(capillary_options->qbmm_families.size() == compartments_.size(),
+                "Face capillary binding must follow physical phase order.");
+            capillary_.resize(compartments_.size());
+            for (std::size_t a = 0; a < capillary_.size(); ++a)
+                if (qbmm_detail::active_capillary_family(*capillary_options, a))
+                    capillary_[a] = {
+                        capillary_options->qbmm_families[a], capillary_options->qbmm_surface_tension_laws[a]};
+        });
     std::string signature;
     std::size_t local_seam_faces = 0, expected_seam_faces = 0;
     collective_detail::collective_local_validation(*mesh_, "Face adapter immutable configuration",
@@ -330,6 +345,18 @@ Receipt LowMachFaceTransportAdapter::preview_impl(const Flow::SourceStageContext
     const std::size_t hc_owner = 1 + 3 * ns, hc_neighbor = hc_owner + 1, heat_column = hc_owner + 2,
                       heat_decrease = heat_column + 1, heat_increase = heat_column + 2, conductance = heat_column + 3;
     std::unique_ptr<MV> owned_samples, local_samples, owned_packets, local_packets;
+    const auto active_capillary = [&](std::size_t phase) { return !capillary_.empty() && capillary_[phase].law; };
+    const auto capillary_sample = [&](const Flow::CellState& cell, std::size_t phase, std::span<const double> amounts)
+    {
+        const auto& binding = capillary_[phase];
+        const auto& family = *binding.schema;
+        const auto& state = cell.phases[phase];
+        return solve_qbmm_capillary_family(family,
+            {family.population(), family.catalog().fingerprint(), amounts, cell.phase_numbers.at(phase).value(),
+                cell.qbmm_shape.at(phase).value(), family.fingerprint()},
+            *state.thermodynamics, *binding.law, state.temperature, state.absolute_pressure);
+    };
+    std::vector<double> selected_capillary_slope;
     Receipt result;
     collective_detail::collective_local_validation(*mesh_, "Face stage state and halo packing",
         [&]
@@ -374,6 +401,8 @@ Receipt LowMachFaceTransportAdapter::preview_impl(const Flow::SourceStageContext
             local_samples = std::make_unique<MV>(overlap_cells_, sample_columns, true);
             owned_packets = std::make_unique<MV>(owned_faces_, packet_columns, true);
             local_packets = std::make_unique<MV>(overlap_faces_, packet_columns, true);
+            if (active_capillary(physical) && options_.fourier)
+                selected_capillary_slope.resize(post_chemistry.size());
             for (std::size_t c = 0; c < post_chemistry.size(); ++c)
             {
                 post_chemistry[c].validate(*catalog_);
@@ -432,11 +461,22 @@ Receipt LowMachFaceTransportAdapter::preview_impl(const Flow::SourceStageContext
                     temperature = phases[physical].temperature;
                     require(std::isfinite(temperature) && temperature > 0 && pressure > 0,
                         "Occupied post-chemistry phase requires a supplied valid thermal guess.");
-                    for (std::size_t s = 0; s < ns; ++s)
-                        x[s] = narrow(amounts[s] / total.value());
-                    const auto point = phases[physical].thermodynamics->evaluate(temperature, pressure, x);
-                    phase_density = point.density;
-                    phase_volume = narrow(mass.value() / phase_density);
+                    if (active_capillary(physical))
+                    {
+                        const auto sample = capillary_sample(prepared_caloric_guesses[c], physical, amounts);
+                        phase_volume = sample.total_volume_m3;
+                        phase_density = sample.total_mass_kg / phase_volume;
+                        if (!selected_capillary_slope.empty())
+                            selected_capillary_slope[c] = sample.dcarrier_enthalpy_dT;
+                    }
+                    else
+                    {
+                        for (std::size_t s = 0; s < ns; ++s)
+                            x[s] = narrow(amounts[s] / total.value());
+                        const auto point = phases[physical].thermodynamics->evaluate(temperature, pressure, x);
+                        phase_density = point.density;
+                        phase_volume = narrow(mass.value() / phase_density);
+                    }
                     require(phase_volume > 0, "Post-chemistry EOS phase volume is invalid.");
                 }
                 for (std::size_t s = 0; s < ns; ++s)
@@ -698,6 +738,18 @@ Receipt LowMachFaceTransportAdapter::preview_impl(const Flow::SourceStageContext
                         }
                         if (moles == 0)
                             continue;
+                        if (active_capillary(a))
+                        {
+                            const auto& law = *capillary_[a].law;
+                            row.minimum_temperature = std::max(row.minimum_temperature, law.minimum_temperature_K);
+                            row.maximum_temperature = std::min(row.maximum_temperature, law.maximum_temperature_K);
+                            const double derivative =
+                                a == physical
+                                    ? selected_capillary_slope[c]
+                                    : capillary_sample(prepared_caloric_guesses[c], a, x).dcarrier_enthalpy_dT;
+                            capacity += derivative;
+                            continue;
+                        }
                         // The block can encounter a phase that the Fourier law itself did not sample.
                         // An unavailable predictor tangent leaves the normal caloric recovery in charge.
                         if (!(std::isfinite(moles) && std::isfinite(mass.value()) && mass.value() > 0 &&

@@ -4,6 +4,7 @@
 #pragma once
 
 #include "equations/QbmmBulkGasPool.hh"
+#include "equations/QbmmCapillaryThermodynamics.hh"
 
 namespace SimpleFluid::Reacting
 {
@@ -35,6 +36,7 @@ struct QbmmFrozenLawState
     std::optional<std::vector<double>> bulk_gas_pool_concentration_mol_per_m3{};
     std::optional<double> bulk_gas_pool_temperature_K{};
     std::optional<std::uint64_t> bulk_gas_pool_fingerprint{};
+    const QbmmCapillaryFamilyState* capillary = nullptr; ///< Borrowed solved donor state, copied by the builder.
 };
 
 [[nodiscard]] inline QbmmLawInputs make_qbmm_law_inputs(const QbmmPopulationSchema& family, QbmmFrozenLawState frozen)
@@ -46,6 +48,36 @@ struct QbmmFrozenLawState
         throw std::invalid_argument("QBMM law input snapshot needs valid geometry, quadrature and finite drift.");
     if (absent != (frozen.phase_volume_m3 == 0))
         throw std::invalid_argument("QBMM law input population absence disagrees with the physical phase volume.");
+    std::array<std::optional<QbmmCapillaryLawNode>, 2> capillary_nodes;
+    if (const auto* solved = frozen.capillary)
+    {
+        if (solved->active_atoms != frozen.quadrature.active_atoms || solved->active_atoms > solved->nodes.size() ||
+            !std::isfinite(solved->total_volume_m3) || (solved->total_volume_m3 == 0) != absent ||
+            std::abs(solved->total_volume_m3 - frozen.phase_volume_m3) >
+                qbmm_reconstruction_tolerance * frozen.phase_volume_m3)
+            throw std::invalid_argument("QBMM capillary law input must match the frozen quadrature and phase volume.");
+        frozen.geometry = qbmm_geometry(*solved, frozen.bulk_volume_m3);
+        const auto mass_fractions = family.mass_fractions();
+        const auto& species = family.catalog().species();
+        for (std::size_t a = 0; a < solved->active_atoms; ++a)
+        {
+            const auto& node = solved->nodes[a];
+            const auto& atom = frozen.quadrature.atoms[a];
+            if (node.count != atom.count || node.mass_kg != atom.mass_over_scale * family.mass_scale_kg() ||
+                !std::isfinite(node.area_m2) || node.area_m2 <= 0)
+                throw std::invalid_argument("QBMM capillary law input needs solved geometry for each frozen atom.");
+            std::vector<double> concentrations(species.size());
+            for (std::size_t s = 0; s < species.size(); ++s)
+            {
+                const double concentration = node.point.density * mass_fractions[s] / species[s].molarMass;
+                if (!std::isfinite(concentration) || (concentration == 0 && mass_fractions[s] > 0))
+                    throw std::invalid_argument("QBMM capillary node concentration is not representable.");
+                concentrations[s] = concentration;
+            }
+            capillary_nodes[a].emplace(QbmmCapillaryLawNode{node.absolute_pressure_pa, node.laplace_pressure_pa,
+                node.point.density, solved->surface_tension_N_per_m, node.area_m2, std::move(concentrations)});
+        }
+    }
     if (frozen.carrier_liquid_volume_m3 == 0.0)
     {
         if (frozen.carrier_liquid_concentration_mol_per_m3 || frozen.carrier_liquid_temperature_K ||
@@ -108,7 +140,7 @@ struct QbmmFrozenLawState
         frozen.carrier_liquid_volume_m3, std::move(frozen.carrier_liquid_dissolved_moles),
         frozen.bulk_gas_pool_volume_m3, std::move(frozen.bulk_gas_pool_moles),
         std::move(frozen.bulk_gas_pool_concentration_mol_per_m3), frozen.bulk_gas_pool_temperature_K,
-        std::move(original_family), frozen.bulk_gas_pool_fingerprint};
+        std::move(original_family), frozen.bulk_gas_pool_fingerprint, std::move(capillary_nodes)};
 }
 
 [[nodiscard]] inline QbmmLawInputs make_qbmm_law_inputs(
@@ -126,9 +158,10 @@ struct QbmmFrozenLawState
     double phase_volume_m3, std::optional<vec3<double>> body_acceleration_m_per_s2 = {})
 {
     if (!input.geometry || atom >= input.quadrature.active_atoms || atom >= input.geometry->active_atoms ||
-        !input.phase_concentration_mol_per_m3 || !input.temperature_K || !input.gas_volume_fraction ||
-        !std::isfinite(phase_volume_m3) || phase_volume_m3 <= 0 || !std::isfinite(input.absolute_pressure_pa) ||
-        input.absolute_pressure_pa <= 0 || !std::isfinite(*input.temperature_K) || *input.temperature_K <= 0 ||
+        atom >= input.capillary_nodes.size() || !input.phase_concentration_mol_per_m3 || !input.temperature_K ||
+        !input.gas_volume_fraction || !std::isfinite(phase_volume_m3) || phase_volume_m3 <= 0 ||
+        !std::isfinite(input.absolute_pressure_pa) || input.absolute_pressure_pa <= 0 ||
+        !std::isfinite(*input.temperature_K) || *input.temperature_K <= 0 ||
         !std::isfinite(*input.gas_volume_fraction) || *input.gas_volume_fraction <= 0)
         throw std::invalid_argument("QBMM node slip needs an active atom and a physical donor thermodynamic trace.");
     std::optional<std::span<const double>> liquid;
@@ -138,30 +171,16 @@ struct QbmmFrozenLawState
         input.quadrature.atoms[atom].count, input.bulk_volume_m3, phase_volume_m3, input.absolute_pressure_pa,
         *input.temperature_K, *input.gas_volume_fraction, input.geometry->number_density, input.geometry->area_density,
         *input.phase_concentration_mol_per_m3, liquid, input.carrier_liquid_temperature_K, input.family_fingerprint,
-        input.catalog_fingerprint, input.population, input.location, body_acceleration_m_per_s2};
-}
-
-[[nodiscard]] inline QbmmApplicabilityEvaluation evaluate_qbmm_node_slip_applicability(const QbmmLawMetadata& law,
-    const QbmmLawInputs& input, std::size_t atom, std::optional<double> speed,
-    const std::optional<std::vector<double>>& concentrations)
-{
-    if (law.kind != QbmmLawKind::NodeSlip || !input.geometry || atom >= input.quadrature.active_atoms ||
-        atom >= input.geometry->active_atoms)
-        throw std::invalid_argument("QBMM node slip applicability needs a node-slip contract and an active atom.");
-    const QbmmLawInputs frozen{input.quadrature, input.geometry, input.mass_scale_kg, input.bulk_volume_m3,
-        input.absolute_pressure_pa, input.temperature_K, input.time_step_s, input.phase_volume_fraction,
-        input.gas_volume_fraction, concentrations, input.carrier_liquid_concentration_mol_per_m3,
-        input.carrier_liquid_temperature_K, speed, input.family_fingerprint, input.catalog_fingerprint,
-        input.population, input.location, input.geometry->mass_kg_per_bubble[atom], input.geometry->diameter_m[atom],
-        input.carrier_liquid_volume_m3, input.carrier_liquid_dissolved_moles, input.bulk_gas_pool_volume_m3,
-        input.bulk_gas_pool_moles, input.bulk_gas_pool_concentration_mol_per_m3, input.bulk_gas_pool_temperature_K,
-        input.authoritative_family_moles, input.bulk_gas_pool_fingerprint};
-    return evaluate_qbmm_applicability(law, frozen);
+        input.catalog_fingerprint, input.population, input.location, body_acceleration_m_per_s2,
+        input.capillary_nodes[atom] ? &*input.capillary_nodes[atom] : nullptr};
 }
 
 [[nodiscard]] inline QbmmApplicabilityEvaluation evaluate_qbmm_node_slip_applicability(
     const QbmmLawMetadata& law, const QbmmLawInputs& input, std::size_t atom, std::optional<double> speed)
 {
-    return evaluate_qbmm_node_slip_applicability(law, input, atom, speed, input.phase_concentration_mol_per_m3);
+    if (law.kind != QbmmLawKind::NodeSlip || !input.geometry || atom >= input.quadrature.active_atoms ||
+        atom >= input.geometry->active_atoms || atom >= input.capillary_nodes.size())
+        throw std::invalid_argument("QBMM node slip applicability needs a node-slip contract and an active atom.");
+    return qbmm_law_detail::evaluate_applicability(law, input, speed, atom);
 }
 } // namespace SimpleFluid::Reacting

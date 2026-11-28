@@ -208,8 +208,21 @@ struct Vessel
                             near(input.phase_volume_m3, ref.volume, ref.volume);
                             near(input.area_density_per_m, ref.area / input.bulk_volume_m3,
                                 ref.area / input.bulk_volume_m3);
-                            const double concentration = input.mass_kg_per_bubble / (molar_mass * n.volume);
+                            const double concentration = ref.mass / (molar_mass * ref.volume);
                             near(input.phase_concentration_mol_per_m3.front(), concentration, concentration);
+                            if (tension(p) > 0.)
+                            {
+                                EXPECT_TRUE(input.capillary_node);
+                                if (input.capillary_node)
+                                {
+                                    const double node_concentration =
+                                        input.mass_kg_per_bubble / (molar_mass * n.volume);
+                                    near(input.capillary_node->node_concentration_mol_per_m3.front(),
+                                        node_concentration, node_concentration);
+                                    const double pressure = input.absolute_pressure_pa + 2. * tension(p) / n.radius;
+                                    near(input.capillary_node->pressure_pa, pressure, pressure);
+                                }
+                            }
                             if (!spec.mixed)
                                 near(input.gas_volume_fraction, ref.volume / input.bulk_volume_m3,
                                     ref.volume / input.bulk_volume_m3);
@@ -779,12 +792,9 @@ TEST(QbmmCapillaryExplicit, DeferredConfigurationsAndPortableRestartRejectBefore
         const auto revision = v.flow->state().revision;
         Flow::PlanarMotion motion(v.grid);
         EXPECT_THROW((void) v.flow->preview_ale(dt, motion, .95), std::exception);
-        auto controls = v.controls(0.);
-        controls.source = [](const auto&, double) { return R::ReactionSourceInput{}; };
-        EXPECT_THROW((void) Coupler(v.flow, controls), std::exception);
         std::vector<Flow::CellSources> sources(v.grid->num_owned_cells());
         for (auto& packet : sources)
-            packet.internal_energy = {1., 0.};
+            packet.species_moles = {{0.}, {1.}};
         EXPECT_THROW((void) v.flow->preview(dt, sources), std::exception);
 
         auto eos = v.eos;

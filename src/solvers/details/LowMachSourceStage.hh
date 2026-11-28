@@ -416,7 +416,9 @@ SIMPLEFLUID_SOLVERS_LOCAL inline CaloricReference caloric_reference(const Flow::
 }
 SIMPLEFLUID_SOLVERS_LOCAL inline double source_error(std::span<const Flow::CellSources> current,
     std::span<const Flow::CellSources> previous, const Flow::TransportSnapshot& transported, const Flow::State& guess,
-    const Flow::State& accepted, const Flow::Options& options)
+    const Flow::State& accepted, const Flow::Options& options,
+    std::span<const std::vector<double>> guess_capacities = {},
+    std::span<const std::vector<double>> accepted_capacities = {})
 {
     double maximum = 0;
     for (size_t c = 0; c < transported.cells.size(); ++c)
@@ -444,8 +446,12 @@ SIMPLEFLUID_SOLVERS_LOCAL inline double source_error(std::span<const Flow::CellS
             active = active || energy_current != 0 || energy_previous != 0;
             if (!active)
                 continue;
-            const auto reference = caloric_reference(
-                transported.cells[c].phases[a], guess.cells[c].phases[a], accepted.cells[c].phases[a]);
+            const auto& guess_phase = guess.cells[c].phases[a];
+            std::optional<double> capacity;
+            if (!guess_capacities.empty())
+                capacity = guess_phase.temperature > 0 ? guess_capacities[c][a] : accepted_capacities[c][a];
+            const auto reference =
+                caloric_reference(transported.cells[c].phases[a], guess_phase, accepted.cells[c].phases[a], capacity);
             if (!reference.available)
             {
                 maximum = std::numeric_limits<double>::infinity();

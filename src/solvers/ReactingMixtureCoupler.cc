@@ -217,6 +217,7 @@ struct SourceEngine
             transport.cells.size() == trial.cells.size() && transport.cells.size() == flow->mesh()->num_owned_cells(),
             "Transport/source cell counts do not agree.");
         const auto& pool = flow->options().qbmm_bulk_gas_pool;
+        const bool capillary = qbmm_detail::active_capillarity(flow->options());
         stage.sums.reset(transport.cells.size(), np, ns);
         stage.gross_events.resize(transport.cells.size());
         stage.ledgers.reserve(transport.cells.size());
@@ -233,7 +234,8 @@ struct SourceEngine
                 cell.phases[p].moles = transport.cells[c].phases[p].moles;
             const auto initial = species(cell);
             const bool kinetic = uses_qbmm_kinetic_transport(flow->options().qbmm_model);
-            std::vector<double> physical_volumes(kinetic || pool ? np : 0);
+            std::vector<double> physical_volumes(kinetic || pool || capillary ? np : 0);
+            std::vector<std::optional<QbmmCapillaryFamilyState>> capillary_states(capillary ? np : 0);
             double liquid_volume = 0;
             for (size_t p = 0; p < np; ++p)
             {
@@ -251,9 +253,6 @@ struct SourceEngine
                 {
                     // Rates see transported composition at the current thermal guess.
                     // Recompute the EOS energy; transported U is exposed separately.
-                    std::vector<double> x(ns);
-                    for (size_t i = 0; i < ns; ++i)
-                        x[i] = double(phase.moles[i] / moles.value());
                     if (!(phase.temperature > 0))
                     {
                         if (flow->options().thermal_mode == PhaseThermalMode::SeparatePhaseTemperatures)
@@ -273,9 +272,20 @@ struct SourceEngine
                                     break;
                                 }
                     }
+                    if (qbmm_detail::active_capillary_family(flow->options(), p))
+                    {
+                        auto& solved = capillary_states[p].emplace(qbmm_native_law_detail::capillary_family(
+                            flow->options(), cell, p, phase.temperature, phase.absolute_pressure));
+                        phase.internal_energy = solved.total_internal_energy_J;
+                        physical_volumes[p] = solved.total_volume_m3;
+                        continue;
+                    }
+                    std::vector<double> x(ns);
+                    for (size_t i = 0; i < ns; ++i)
+                        x[i] = double(phase.moles[i] / moles.value());
                     const auto point = phase.thermodynamics->evaluate(phase.temperature, phase.absolute_pressure, x);
                     phase.internal_energy = double(phase_mass.value() * point.internal_energy);
-                    if (kinetic || pool)
+                    if (!physical_volumes.empty())
                         physical_volumes[p] = static_cast<double>(phase_mass.value() / point.density);
                     if (p == options.liquid_phase)
                         liquid_volume = static_cast<double>(phase_mass.value() / point.density);
@@ -289,7 +299,8 @@ struct SourceEngine
             }
             if (kinetic)
                 qbmm_native_law_detail::evaluate_kinetic_closure(flow->options(), *flow->mesh(), cell,
-                    transport.new_control_volumes.at(c), physical_volumes, source_location(context, c));
+                    transport.new_control_volumes.at(c), physical_volumes, source_location(context, c),
+                    capillary_states);
             for (size_t p = 0; p < np; ++p)
                 if (qbmm_bound(p))
                 {
@@ -311,7 +322,7 @@ struct SourceEngine
             ReactionEnvironment environment{transport.accepted_time, temperature, liquid.absolute_pressure,
                 liquid_volume, transport.new_control_volumes.at(c), ReactionVolumeClosure::ThermodynamicPredictor};
             environment.location = source_location(context, c);
-            if (pool)
+            if (pool || capillary)
             {
                 Sum gas_volume;
                 for (size_t p = 0; p < np; ++p)
@@ -452,9 +463,12 @@ struct SourceEngine
         return result;
     }
 
-    std::vector<double> qbmm_phase_volumes(Solver::CellState& guess) const
+    std::vector<double> qbmm_phase_volumes(
+        Solver::CellState& guess, std::vector<std::optional<QbmmCapillaryFamilyState>>& capillary_states) const
     {
         const auto& catalog = options.mechanism->catalog();
+        if (qbmm_detail::active_capillarity(flow->options()))
+            capillary_states.resize(guess.phases.size());
         const auto available =
             std::ranges::find_if(guess.phases, [](const auto& phase) { return phase.temperature > 0; });
         std::vector<double> volumes(guess.phases.size());
@@ -474,6 +488,14 @@ struct SourceEngine
                 require(available != guess.phases.end(), "Occupied QBMM rate-state phase needs a temperature guess.");
                 phase.temperature = available->temperature;
             }
+            if (qbmm_detail::active_capillary_family(flow->options(), p))
+            {
+                auto& solved = capillary_states[p].emplace(qbmm_native_law_detail::capillary_family(
+                    flow->options(), guess, p, phase.temperature, phase.absolute_pressure));
+                volumes[p] = solved.total_volume_m3;
+                phase.internal_energy = solved.total_internal_energy_J;
+                continue;
+            }
             auto fractions = phase.moles;
             for (auto& amount : fractions)
                 amount = static_cast<double>(amount / moles.value());
@@ -486,19 +508,26 @@ struct SourceEngine
         return volumes;
     }
 
-    void refresh_kinetic_source_closure(
+    void refresh_source_thermodynamics(
         const Solver::SourceStageContext& context, size_t c, Solver::CellState& guess) const
     {
-        if (uses_qbmm_kinetic_transport(flow->options().qbmm_model))
+        const bool kinetic = uses_qbmm_kinetic_transport(flow->options().qbmm_model);
+        if (kinetic || qbmm_detail::active_capillarity(flow->options()))
         {
-            // Material stages own their original thermal operands. Evaluate slip using the EOS
-            // trace of this stage's actual material and publish just the closure to its callback.
-            auto rate_state = guess;
-            const auto volumes = qbmm_phase_volumes(rate_state);
+            // Evaluate on the actual predecessor material at the current corrector temperature guess.
+            std::optional<Solver::CellState> legacy_guess;
+            if (!qbmm_detail::active_capillarity(flow->options()))
+                legacy_guess = guess;
+            auto& rate_state = legacy_guess ? *legacy_guess : guess;
+            std::vector<std::optional<QbmmCapillaryFamilyState>> capillary_states;
+            const auto volumes = qbmm_phase_volumes(rate_state, capillary_states);
             qbmm_native_law_detail::evaluate_kinetic_closure(flow->options(), *flow->mesh(), rate_state,
-                context.transport.new_control_volumes.at(c), volumes, source_location(context, c));
-            guess.qbmm_kinetic_closure = std::move(rate_state.qbmm_kinetic_closure);
-            guess.qbmm_kinetic_eos_volumes = std::move(rate_state.qbmm_kinetic_eos_volumes);
+                context.transport.new_control_volumes.at(c), volumes, source_location(context, c), capillary_states);
+            if (legacy_guess)
+            {
+                guess.qbmm_kinetic_closure = std::move(rate_state.qbmm_kinetic_closure);
+                guess.qbmm_kinetic_eos_volumes = std::move(rate_state.qbmm_kinetic_eos_volumes);
+            }
         }
     }
 
@@ -536,6 +565,7 @@ struct SourceEngine
     {
         Solver::CellState guess;
         std::vector<double> phase_volumes;
+        std::vector<std::optional<QbmmCapillaryFamilyState>> capillary;
         double bulk_volume, gas_fraction;
         ReactionLocation location;
         std::optional<std::vector<double>> carrier_liquid_dissolved_moles;
@@ -547,15 +577,16 @@ struct SourceEngine
         const CellSpeciesState& material) const
     {
         auto guess = material_guess(caloric_guess, predecessor, material);
-        auto phase_volumes = qbmm_phase_volumes(guess);
+        std::vector<std::optional<QbmmCapillaryFamilyState>> capillary;
+        auto phase_volumes = qbmm_phase_volumes(guess, capillary);
         const double bulk_volume = context.transport.new_control_volumes.at(c);
         const auto location = source_location(context, c);
         if (uses_qbmm_kinetic_transport(flow->options().qbmm_model))
             qbmm_native_law_detail::evaluate_kinetic_closure(
-                flow->options(), *flow->mesh(), guess, bulk_volume, phase_volumes, location);
+                flow->options(), *flow->mesh(), guess, bulk_volume, phase_volumes, location, capillary);
         const bool joint = options.qbmm_population && options.qbmm_population->evaluate_joint;
         double gas_fraction;
-        if (joint || flow->options().qbmm_bulk_gas_pool)
+        if (joint || flow->options().qbmm_bulk_gas_pool || !capillary.empty())
         {
             // The frozen gas fraction must not depend on physical phase slots.
             gas_fraction = qbmm_native_law_detail::kinetic_gas_fraction(guess, phase_volumes, bulk_volume);
@@ -588,19 +619,23 @@ struct SourceEngine
             pool.emplace(make_qbmm_bulk_gas_pool_state(
                 *binding, material, volume, volume > 0 ? std::optional{guess.phases[p].temperature} : std::nullopt));
         }
-        return {std::move(guess), std::move(phase_volumes), bulk_volume, gas_fraction, location, std::move(dissolved),
-            std::move(pool)};
+        return {std::move(guess), std::move(phase_volumes), std::move(capillary), bulk_volume, gas_fraction, location,
+            std::move(dissolved), std::move(pool)};
     }
 
     QbmmLawInputs qbmm_source_inputs(const QbmmPopulationSchema& family, size_t p, const QbmmCellView& pre,
         const QbmmQuadrature& quadrature, const QbmmRateState& rate, double dt) const
     {
         std::optional<double> specific_volume, temperature, liquid_volume, liquid_temperature;
+        const auto* capillary = !rate.capillary.empty() && rate.capillary[p] ? &*rate.capillary[p] : nullptr;
         if (quadrature.status != InversionStatus::Absent)
         {
-            const long double mass =
-                static_cast<long double>(family.scaled_mass(pre.species_moles)) * family.mass_scale_kg();
-            specific_volume = population_source_detail::narrow(rate.phase_volumes[p] / mass);
+            if (!capillary)
+            {
+                const long double mass =
+                    static_cast<long double>(family.scaled_mass(pre.species_moles)) * family.mass_scale_kg();
+                specific_volume = population_source_detail::narrow(rate.phase_volumes[p] / mass);
+            }
             temperature = rate.guess.phases[p].temperature;
         }
         const auto& liquid = rate.guess.phases[options.liquid_phase];
@@ -613,11 +648,13 @@ struct SourceEngine
         else if (rate.pool)
             liquid_volume = 0;
         const auto drift = qbmm_native_law_detail::mean_drift_velocity(rate.guess, p);
-        QbmmFrozenLawState frozen{quadrature, qbmm_geometry(family, pre, rate.bulk_volume, specific_volume),
+        QbmmFrozenLawState frozen{quadrature,
+            capillary ? QbmmGeometryView{} : qbmm_geometry(family, pre, rate.bulk_volume, specific_volume),
             pre.species_moles, rate.bulk_volume, rate.phase_volumes[p], rate.guess.phases[p].absolute_pressure,
             temperature, dt, rate.gas_fraction, qbmm_phase_concentrations(liquid.moles, physical_liquid_volume),
             liquid_temperature, {drift.component(0), drift.component(1), drift.component(2)}, rate.location,
             liquid_volume, rate.carrier_liquid_dissolved_moles};
+        frozen.capillary = capillary;
         return rate.pool ? make_qbmm_law_inputs(family, std::move(frozen), *rate.pool)
                          : make_qbmm_law_inputs(family, std::move(frozen));
     }
@@ -631,7 +668,7 @@ struct SourceEngine
     {
         double time, duration;
         size_t index = 0;
-        bool adaptive = false, provisional = false, validate_only = false;
+        bool adaptive = false, provisional = false, validate_only = false, freeze_capillarity = false;
     };
 
     QbmmLawInputs checked_qbmm_source_inputs(const QbmmPopulationSchema& family, size_t p, const QbmmCellView& pre,
@@ -734,6 +771,7 @@ struct SourceEngine
     struct QbmmSourceStepResult
     {
         FrozenMaterialSourceTail tail;
+        std::optional<FrozenCapillaryStep> capillary;
         std::vector<std::optional<Solver::QbmmSourceReceipt>> cells;
         std::vector<Faces::MolarTerm> terms;
         std::vector<size_t> term_phases;
@@ -770,6 +808,13 @@ struct SourceEngine
             tail.paired_stage = thermal_configuration->stages.size() - 1;
             slots = &thermal_configuration->stages.back().material;
             tail.paired_amounts.resize(slots->size());
+        }
+        if (step.freeze_capillarity)
+        {
+            result.capillary.emplace();
+            result.capillary->stage = tail.paired_stage.value_or(thermal_configuration->stages.size());
+            if (step.adaptive)
+                result.capillary->substep = step.index;
         }
         const bool joint = options.qbmm_population && options.qbmm_population->evaluate_joint;
         const auto make_rate = [&]
@@ -935,9 +980,13 @@ struct SourceEngine
             const auto shape = joint_endpoint ? joint_endpoint->families[i].shape : advance.endpoint->shape;
             const auto& moments = joint_endpoint ? joint_moments[i] : advance.endpoint->moment_change;
             auto& endpoint_species = joint_endpoint ? joint_endpoint->species : advance.endpoint->species;
+            auto* capillary = result.capillary && qbmm_detail::active_capillary_family(flow->options(), p)
+                                  ? &*result.capillary
+                                  : nullptr;
             for (size_t e = 0; e < events.size(); ++e)
-                for (const auto& receipt : events[e].transfers)
+                for (size_t t = 0; t < events[e].transfers.size(); ++t)
                 {
+                    const auto& receipt = events[e].transfers[t];
                     const auto& transfer = receipt.transfer;
                     const auto* counterpart = std::get_if<QbmmPhaseExchange>(&transfer.counterpart);
                     std::vector<double> external;
@@ -967,7 +1016,11 @@ struct SourceEngine
                             id, receipt.into_family ? other : p, receipt.into_family ? p : other};
                         const auto i = std::ranges::find(*slots, key);
                         require(i != slots->end(), "QBMM paired material does not match a configured transfer slot.");
-                        tail.paired_amounts[i - slots->begin()].push_back(amount);
+                        const auto slot = static_cast<size_t>(i - slots->begin());
+                        auto& packets = tail.paired_amounts[slot];
+                        if (capillary)
+                            capillary->allocations.push_back({slot, packets.size(), capillary->endpoints.size(), e, t});
+                        packets.push_back(amount);
                         material_term(other, s, -family_amount);
                     }
                     if (!counterpart)
@@ -977,6 +1030,8 @@ struct SourceEngine
                         result.reservoir_impulses.push_back(reservoir.momentum);
                     }
                 }
+            if (capillary)
+                capillary->endpoints.push_back({p, count, shape, events});
             if (!number_changes.empty())
                 number_changes[p] = population_source_detail::narrow(moments[0]);
             const auto final = std::ranges::find(
@@ -1045,12 +1100,16 @@ struct SourceEngine
 
     FrozenMaterialSourceTail apply_qbmm(const Solver::SourceStageContext& context, size_t c,
         const Solver::CellState& caloric_guess, CellSpeciesState& material, Faces::RawAmounts& raw_material,
-        Faces::LocalSourceAccumulator& sums, QbmmStage& qbmm) const
+        Faces::LocalSourceAccumulator& sums, QbmmStage& qbmm, FrozenCapillaryReplay* capillary) const
     {
         const auto& transport = context.transport;
-        auto result = apply_qbmm_step(context, c, {transport.accepted_time, transport.time_step}, caloric_guess,
-            transport.cells[c], qbmm.pre_material[c], material, raw_material, qbmm.number_changes[c]);
+        QbmmSourceStep step{transport.accepted_time, transport.time_step};
+        step.freeze_capillarity = capillary != nullptr;
+        auto result = apply_qbmm_step(context, c, step, caloric_guess, transport.cells[c], qbmm.pre_material[c],
+            material, raw_material, qbmm.number_changes[c]);
         book_qbmm_step(c, result, sums);
+        if (capillary)
+            capillary->steps.push_back(std::move(*result.capillary));
         qbmm.cells[c] = std::move(result.cells);
         return std::move(result.tail);
     }
@@ -1175,7 +1234,8 @@ struct SourceEngine
 
     FrozenMaterialSourceTail apply_qbmm_subcycled(const Solver::SourceStageContext& context, size_t c,
         const Solver::CellState& caloric_guess, CellSpeciesState& material, Faces::RawAmounts& raw_material,
-        Faces::LocalSourceAccumulator& sums, QbmmStage& qbmm, size_t& schedule, size_t& retries) const
+        Faces::LocalSourceAccumulator& sums, QbmmStage& qbmm, size_t& schedule, size_t& retries,
+        FrozenCapillaryReplay* capillary) const
     {
         const auto& transport = context.transport;
         const double dt = transport.time_step;
@@ -1209,7 +1269,8 @@ struct SourceEngine
                 for (size_t n = 0; n < stages; ++n)
                 {
                     const double end = dt * (static_cast<double>(n + 1) / static_cast<double>(stages));
-                    const auto full_step = advancing_step(elapsed, end, n);
+                    auto full_step = advancing_step(elapsed, end, n);
+                    full_step.freeze_capillarity = capillary != nullptr;
                     auto coarse = state;
                     auto full = advance_qbmm_source(context, c, full_step, caloric_guess, coarse);
                     auto fine = state;
@@ -1238,15 +1299,17 @@ struct SourceEngine
 
         FrozenMaterialSourceTail tail;
         tail.paired_stage = accepted.front().second.tail.paired_stage;
-        const bool retain_thermal = tail.paired_stage ||
-                                    (thermal_configuration && std::ranges::any_of(accepted,
-                                        [](const auto& item) { return !item.second.tail.reservoirs.empty(); }));
+        const bool retain_thermal = capillary || tail.paired_stage ||
+                                    (thermal_configuration && std::ranges::any_of(accepted, [](const auto& item)
+                                                                  { return !item.second.tail.reservoirs.empty(); }));
         auto& cells = qbmm.cells[c];
         std::vector<qbmm_event_detail::StageMomentChanges> moment_changes(cells.size());
         for (size_t n = 0; n < accepted.size(); ++n)
         {
             auto& [duration, result] = accepted[n];
             book_qbmm_step(c, result, sums);
+            if (capillary)
+                capillary->steps.push_back(std::move(*result.capillary));
             if (retain_thermal)
                 tail.substeps.push_back({std::move(result.tail.paired_amounts), std::move(result.tail.reservoirs), {}});
             for (size_t p = 0; p < cells.size(); ++p)
@@ -1286,6 +1349,23 @@ struct SourceEngine
         return tail;
     }
 
+    FrozenCapillaryReplay capillary_predecessor(const Solver::TransportCellInventory& transported) const
+    {
+        const auto& flow_options = flow->options();
+        FrozenCapillaryReplay replay;
+        replay.families.resize(flow_options.qbmm_families.size());
+        for (size_t p = 0; p < replay.families.size(); ++p)
+            if (qbmm_detail::active_capillary_family(flow_options, p))
+            {
+                const auto& phase = transported.phases[p];
+                require(phase.population_number && phase.qbmm_shape,
+                    "A frozen capillary predecessor needs its transported count and shape.");
+                replay.families[p].emplace(FrozenCapillaryFamily{flow_options.qbmm_families[p],
+                    flow_options.qbmm_surface_tension_laws[p], *phase.population_number, *phase.qbmm_shape});
+            }
+        return replay;
+    }
+
     void prepare_material_stages(const Solver::SourceStageContext& context, std::vector<CellSpeciesState>& donors,
         std::vector<Faces::RawAmounts>& raw_donors, Faces::LocalSourceAccumulator& sums,
         std::vector<std::vector<double>>& gross, std::span<const Solver::CellState> guesses,
@@ -1322,7 +1402,7 @@ struct SourceEngine
             FrozenInterphasePlan generic;
             if (options.interphase)
             {
-                refresh_kinetic_source_closure(context, c, guess);
+                refresh_source_thermodynamics(context, c, guess);
                 const auto liquid = options.liquid_phase;
                 const auto& stages = options.interphase->configuration->stages;
                 const bool dry_liquid_heat = flow->options().qbmm_bulk_gas_pool &&
@@ -1380,9 +1460,14 @@ struct SourceEngine
                 continue;
             }
             size_t cell_retries = 0;
-            auto tail = schedule.empty() ? apply_qbmm(context, c, guesses[c], donors[c], raw_donors[c], sums, qbmm)
-                                         : apply_qbmm_subcycled(context, c, guesses[c], donors[c], raw_donors[c], sums,
-                                               qbmm, schedule[c], cell_retries);
+            std::optional<FrozenCapillaryReplay> replay;
+            if (thermal && qbmm_detail::active_capillarity(flow->options()))
+                replay = capillary_predecessor(context.transport.cells[c]);
+            auto* capillary_events = replay && options.qbmm_population ? &*replay : nullptr;
+            auto tail = schedule.empty()
+                            ? apply_qbmm(context, c, guesses[c], donors[c], raw_donors[c], sums, qbmm, capillary_events)
+                            : apply_qbmm_subcycled(context, c, guesses[c], donors[c], raw_donors[c], sums, qbmm,
+                                  schedule[c], cell_retries, capillary_events);
             validate_liquid_inventory(donors[c]);
             require(cell_retries <= std::numeric_limits<size_t>::max() - retries,
                 "QBMM source substep retry count overflows.");
@@ -1409,6 +1494,7 @@ struct SourceEngine
             }
             auto plan = compile_interphase_plan(thermal->configuration, guess.phases, std::move(generic.amounts),
                 std::move(raw_energy), std::move(raw_declared), phase_parts, std::move(tail));
+            plan.capillary = std::move(replay);
             for (size_t p = 0; p < np; ++p)
                 for (size_t s = 0; s < ns; ++s)
                     Faces::validate_source_endpoint(0,
@@ -1501,7 +1587,7 @@ struct SourceEngine
 
     Prepared prepare(const Solver::SourceStageContext& context, std::span<size_t> schedule) const
     {
-        if (qbmm_detail::active_capillarity(flow->options()))
+        if (capillary_transport_only(*flow, options))
             return prepare_capillary(context, schedule);
         std::vector<const Faces::LowMachFaceTransportAdapter*> ordered;
         std::function<void(const Solver::SourceStageContext&, Faces::LocalChemistryStage&)> local_prepare;
@@ -1611,7 +1697,7 @@ struct SourceEngine
                     std::vector<BubbleGasPhysics::PopulationNumberEvent> events;
                     if (options.population_events)
                     {
-                        refresh_kinetic_source_closure(context, c, guess);
+                        refresh_source_thermodynamics(context, c, guess);
                         events = options.population_events->evaluate({population_catalog, result.post_faces[c],
                             transported, guess, context.transport.stage, c, context.transport.time_step});
                         const auto& declared = options.population_events->populations;
@@ -1648,9 +1734,12 @@ struct SourceEngine
                     }
                     result.population_events.push_back(std::move(number));
                 }
-                // A single signed double packet must replay the actual sequential chemistry/face endpoint.
-                // In particular, a large depletion cannot erase a later finite incoming face credit.
+                // A frozen material plan retains the actual chemistry/face endpoint. Without an authoritative
+                // plan, a single signed packet must reproduce it without erasing any later incoming credit.
                 const auto& catalog = options.mechanism->catalog();
+                const auto& flow_options = flow->options();
+                const bool capillary_plan =
+                    result.result.thermal_receipt && qbmm_detail::active_capillarity(flow_options);
                 require(result.post_faces.size() == context.transport.cells.size() &&
                             result.result.sources.size() == result.post_faces.size(),
                     "Final source endpoint row mismatch.");
@@ -1660,10 +1749,11 @@ struct SourceEngine
                         {
                             const auto actual = physical_material_amount(
                                 result.post_faces[c], context.transport.cells[c], p, s);
-                            const auto validate_material =
-                                flow->options().qbmm_bulk_gas_pool && (qbmm_bound(p) || result.result.thermal_receipt)
-                                    ? source_stage_detail::validate_source_projection
-                                    : Faces::validate_source_endpoint;
+                            const auto validate_material = ((flow_options.qbmm_bulk_gas_pool &&
+                                                                (qbmm_bound(p) || result.result.thermal_receipt)) ||
+                                                               (capillary_plan && !qbmm_bound(p)))
+                                                               ? source_stage_detail::validate_source_projection
+                                                               : Faces::validate_source_endpoint;
                             validate_material(context.transport.cells[c].phases[p].moles.at(s),
                                 result.result.sources[c].species_moles.at(p).at(s), actual);
                         }
@@ -1848,7 +1938,6 @@ struct ReactingMixtureCoupler::Implementation
                     "A reaction source needs an explicit identity and a positive immutable revision.");
                 qbmm_detail::validate_capability(
                     flow->options(), mesh, bool(options.planar_motion), options.body_acceleration);
-                validate_capillary_controller(*flow, options);
                 require(flow->initialized(), "Initialize low-Mach flow before constructing its reaction controller.");
                 if (options.planar_motion)
                 {
@@ -2196,7 +2285,8 @@ struct ReactingMixtureCoupler::Implementation
                     flow->options().thermal_mode,
                     fixed_kinetic_seam && face.fourier && !face.diffusion ? Faces::FaceTopology::ClosedAzimuthalFourier
                                                                           : Faces::FaceTopology::NonPeriodic,
-                    flow->options().qbmm_bulk_gas_pool && face.physical_phase == options.liquid_phase);
+                    flow->options().qbmm_bulk_gas_pool && face.physical_phase == options.liquid_phase,
+                    &flow->options());
                 // Aliasing does not allocate; the reserved vector preserves this exact immutable stage association.
                 engine->face_stages.emplace_back(storage, storage->value);
             }
