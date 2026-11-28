@@ -1,5 +1,6 @@
 #include "solvers/details/LowMachQbmmKineticTransport.hh"
 #include "equations/CollectiveValidation.hh"
+#include "solvers/details/LowMachQbmmCapillaryRecovery.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
 #include "solvers/details/LowMachQbmmState.hh"
 
@@ -14,6 +15,7 @@ namespace
 {
 using namespace qbmm_explicit_detail;
 using Evaluation = QbmmApplicabilityEvaluation;
+using CapillarySum = SimpleFluid::detail::CompensatedSum<double>;
 
 constexpr size_t nodes = 2;
 
@@ -33,6 +35,9 @@ enum AtomColumn : size_t
 {
     Weight,
     Support,
+    NodeVolume,
+    NodeEnergy,
+    NodeCaloric,
     Slip,
     AtomColumns = Slip + dimensions
 };
@@ -69,6 +74,7 @@ struct TraceScratch
     Flow::CellState donor;
     std::vector<StageThermal> thermal;
     std::vector<double> volumes, composition;
+    std::vector<std::optional<QbmmCapillaryFamilyState>> capillary;
 };
 
 template<class View>
@@ -76,7 +82,7 @@ void stage_traces(const Mesh& mesh, const Flow::Options& options, const Flow::St
     const Flow::State& candidate, const std::vector<size_t>& phases, const View& trace,
     std::vector<LawTrace>& law_traces, TraceScratch& scratch)
 {
-    auto& [donor, thermal, volumes, composition] = scratch;
+    auto& [donor, thermal, volumes, composition, capillary] = scratch;
     for (size_t c = 0; c < candidate.cells.size(); ++c)
     {
         const auto cell = static_cast<LO>(c);
@@ -98,8 +104,24 @@ void stage_traces(const Mesh& mesh, const Flow::Options& options, const Flow::St
                 donor.phase_numbers[p] = stock.phase_numbers[p];
                 donor.qbmm_shape[p] = stock.qbmm_shape[p];
             }
-            thermal[p] = thermal_trace(phase, !occupied || !(phase.temperature > 0), composition);
-            volumes[p] = thermal[p].volume;
+            if (qbmm_detail::active_capillary_family(options, p))
+            {
+                // Only the root seed comes from the guess. The transported block owns U and composition.
+                auto recovered =
+                    qbmm_capillary_detail::recover_donor_sample(donor, p, phase.temperature, pressure, options);
+                auto& sample = recovered.phases.front();
+                require(sample.volume == 0 || sample.capillary.has_value(),
+                    "Occupied QBMM kinetic capillary donor lacks its recovered node state.");
+                phase.temperature = sample.volume > 0 ? recovered.temperature : 0.;
+                volumes[p] = sample.volume;
+                capillary[p] = std::move(sample.capillary);
+                thermal[p] = {};
+            }
+            else
+            {
+                thermal[p] = thermal_trace(phase, !occupied || !(phase.temperature > 0), composition);
+                volumes[p] = thermal[p].volume;
+            }
         }
         for (size_t a = 0; a < phases.size(); ++a)
         {
@@ -109,8 +131,9 @@ void stage_traces(const Mesh& mesh, const Flow::Options& options, const Flow::St
                 qbmm_cell_moments(family, qbmm_native_law_detail::kinetic_cell_view(family, donor, phase)));
             require(quadrature.valid(), "QBMM kinetic donor reconstruction failed.");
             auto& law = law_traces[c * phases.size() + a];
+            const auto* capillary_state = !capillary.empty() && capillary[phase] ? &*capillary[phase] : nullptr;
             law.closure = qbmm_native_law_detail::evaluate_node_slip(
-                options, mesh, donor, phase, bulk_volume, volumes, location, &law.observations);
+                options, mesh, donor, phase, bulk_volume, volumes, location, &law.observations, capillary_state);
             require(law.closure.active_atoms == quadrature.active_atoms, "QBMM kinetic donor atom layout differs.");
             trace(cell, column + BulkVolume) = bulk_volume;
             trace(cell, column + Rank) = quadrature.active_atoms;
@@ -124,6 +147,17 @@ void stage_traces(const Mesh& mesh, const Flow::Options& options, const Flow::St
                 const size_t atom = column + FirstAtom + i * AtomColumns;
                 trace(cell, atom + Weight) = quadrature.atoms[i].count;
                 trace(cell, atom + Support) = quadrature.atoms[i].mass_over_scale;
+                const auto* node =
+                    capillary_state && i < capillary_state->active_atoms ? &capillary_state->nodes[i] : nullptr;
+                require(!node || node->count == quadrature.atoms[i].count,
+                    "QBMM kinetic capillary donor count disagrees with the represented atom.");
+                const double caloric =
+                    node ? donor.phases[phase].temperature * std::abs(node->dinternal_energy_dT) : 0.;
+                require(std::isfinite(caloric) && (!node || caloric != 0 || node->dinternal_energy_dT == 0),
+                    "QBMM kinetic capillary node caloric scale is not representable.");
+                trace(cell, atom + NodeVolume) = node ? node->volume_m3 : 0.;
+                trace(cell, atom + NodeEnergy) = node ? node->internal_energy_J : 0.;
+                trace(cell, atom + NodeCaloric) = caloric;
                 set_trace_vector(trace, cell, atom + Slip, law.closure.node_velocities[i]);
             }
         }
@@ -349,6 +383,13 @@ void fill_species_packet(const QbmmPopulationSchema& family, double scaled_mass,
         "The QBMM packet cannot represent its requested mass.");
 }
 
+double capillary_product(double multiplier, double value, const char* message)
+{
+    const double amount = multiplier * value;
+    require(std::isfinite(amount) && (std::isnormal(amount) || multiplier == 0 || value == 0), message);
+    return amount;
+}
+
 template<class Trace, class Speeds, class Packet>
 void stage_packets(const Mesh& mesh, const Flow::Options& options, const std::vector<size_t>& phases,
     const Trace& trace, const Speeds& speeds, const Packet& packet, size_t packet_columns,
@@ -365,6 +406,7 @@ void stage_packets(const Mesh& mesh, const Flow::Options& options, const std::ve
         for (size_t a = 0; a < phases.size(); ++a)
         {
             const auto& family = *options.qbmm_families[phases[a]];
+            const bool capillary = qbmm_detail::active_capillary_family(options, phases[a]);
             const size_t base = a * trace_columns;
             auto& interval = intervals[f * phases.size() + a];
             for (size_t side = 0; side < sides; ++side)
@@ -374,6 +416,7 @@ void stage_packets(const Mesh& mesh, const Flow::Options& options, const std::ve
                 const auto rank = static_cast<size_t>(trace(donor, base + Rank));
                 const size_t first = (a * sides + side) * packet_columns;
                 std::ranges::fill(channels, Accumulator{});
+                CapillarySum capillary_volume, capillary_energy;
                 for (size_t i = 0; !wall && i < rank; ++i)
                 {
                     const auto atom = base + FirstAtom + i * AtomColumns;
@@ -385,14 +428,30 @@ void stage_packets(const Mesh& mesh, const Flow::Options& options, const std::ve
                     const auto slip = trace_vector(trace, donor, atom + Slip);
                     const double volume = trace(donor, base + BulkVolume);
                     const double density = trace(donor, base + Density);
-                    const double scale = family.mass_scale_kg();
-                    require(std::isfinite(volume) && volume > 0 && std::isfinite(density) && density > 0,
-                        "Invalid QBMM kinetic packet divisor.");
-                    const long double swept = static_cast<long double>(h) / volume;
-                    const long double alpha = swept * (speed == 0 ? .5L : 1.L) * weight * support * scale / density;
-                    interval.theta += alpha;
-                    for (size_t axis = 0; axis < dimensions; ++axis)
-                        interval.slip += alpha * slip.component(axis) * area.component(axis);
+                    require(std::isfinite(volume) && volume > 0, "Invalid QBMM kinetic packet divisor.");
+                    if (capillary)
+                    {
+                        const double occupied = weight * trace(donor, atom + NodeVolume);
+                        require(std::isfinite(occupied) && occupied > 0,
+                            "QBMM kinetic capillary atom occupied volume is not representable.");
+                        const double fraction = qbmm_native_law_detail::kinetic_ratio(occupied, volume);
+                        const double alpha = capillary_product((speed == 0 ? .5 : 1.) * fraction, h,
+                            "QBMM kinetic capillary pressure coefficient is not representable.");
+                        interval.theta += alpha;
+                        for (size_t axis = 0; axis < dimensions; ++axis)
+                            interval.slip += finite_rate(alpha * slip.component(axis) * area.component(axis),
+                                "QBMM kinetic capillary slip volume is not representable.");
+                    }
+                    else
+                    {
+                        require(std::isfinite(density) && density > 0, "Invalid QBMM kinetic packet divisor.");
+                        const double scale = family.mass_scale_kg();
+                        const long double swept = static_cast<long double>(h) / volume;
+                        const long double alpha = swept * (speed == 0 ? .5L : 1.L) * weight * support * scale / density;
+                        interval.theta += alpha;
+                        for (size_t axis = 0; axis < dimensions; ++axis)
+                            interval.slip += alpha * slip.component(axis) * area.component(axis);
+                    }
                     if (outward == 0)
                         continue;
                     const auto carrier = trace_vector(trace, donor, base + Carrier);
@@ -424,19 +483,38 @@ void stage_packets(const Mesh& mesh, const Flow::Options& options, const std::ve
                     require(std::isfinite(mass) && mass > 0, "QBMM kinetic atom count and material transfer disagree.");
                     if constexpr (std::numeric_limits<long double>::digits > std::numeric_limits<double>::digits)
                         momentum[Mass] += sign * mass;
-                    const double donor_mass = trace(donor, base + MaterialMass);
-                    require(std::isfinite(donor_mass) && donor_mass > 0, "Invalid QBMM kinetic packet divisor.");
-                    const long double energy_packet =
-                        static_cast<long double>(trace(donor, base + Energy)) / donor_mass * mass;
-                    channels[U] += energy_packet;
-                    energy += std::abs(energy_packet);
-                    channels[W] += mass / density;
-                    caloric += mass * trace(donor, base + CaloricSpecific);
+                    if (capillary)
+                    {
+                        const double energy_packet = capillary_product(count, trace(donor, atom + NodeEnergy),
+                            "QBMM kinetic capillary energy packet is not representable.");
+                        capillary_energy += energy_packet;
+                        energy += std::abs(energy_packet);
+                        capillary_volume += capillary_product(count, trace(donor, atom + NodeVolume),
+                            "QBMM kinetic capillary volume packet is not representable.");
+                        caloric += capillary_product(count, trace(donor, atom + NodeCaloric),
+                            "QBMM kinetic capillary caloric packet is not representable.");
+                    }
+                    else
+                    {
+                        const double donor_mass = trace(donor, base + MaterialMass);
+                        require(std::isfinite(donor_mass) && donor_mass > 0, "Invalid QBMM kinetic packet divisor.");
+                        const long double energy_packet =
+                            static_cast<long double>(trace(donor, base + Energy)) / donor_mass * mass;
+                        channels[U] += energy_packet;
+                        energy += std::abs(energy_packet);
+                        channels[W] += mass / density;
+                        caloric += mass * trace(donor, base + CaloricSpecific);
+                    }
                     for (size_t axis = 0; axis < dimensions; ++axis)
                     {
                         momentum[CarrierMomentum + axis] += sign * mass * carrier.component(axis);
                         momentum[DriftMomentum + axis] += sign * mass * slip.component(axis);
                     }
+                }
+                if (capillary)
+                {
+                    channels[U] += capillary_energy.value();
+                    channels[W] += capillary_volume.value();
                 }
                 for (size_t q = 0; q < packet_columns; ++q)
                 {
@@ -568,6 +646,9 @@ void apply_packets(const Mesh& mesh, const Flow::Options& options, Flow::State& 
                     qbmm_inversion_status_name(quadrature.status) + ").");
             auto& interval = intervals[c * phases.size() + a];
             interval.work_volume.append(net[W]);
+            if (qbmm_detail::active_capillary_family(options, phase) && *stock.phase_numbers[phase] > 0)
+                require(interval.work_volume.value() >= 0,
+                    "QBMM kinetic capillary work volume is inconsistent with the transported stock.");
             interval.gross_volume.append(incoming[W]);
             interval.gross_volume.append(outgoing[W]);
         }
@@ -629,6 +710,8 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
             remainders.resize(nc * phases.size() * nodes);
             trace_scratch.thermal.resize(nphase);
             trace_scratch.volumes.resize(nphase);
+            if (qbmm_detail::active_capillarity(options))
+                trace_scratch.capillary.resize(nphase);
             if (nc != 0)
             {
                 trace_scratch.donor = thermodynamic_guess.cells.front();
@@ -677,6 +760,8 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
         const auto& family = *options.qbmm_families[phase];
         collective_detail::require_uniform_value(mesh, phase, "QBMM kinetic phase index");
         collective_detail::require_uniform_value(mesh, family.fingerprint(), "QBMM kinetic family fingerprint");
+        collective_detail::require_uniform_value(
+            mesh, int(qbmm_detail::active_capillary_family(options, phase)), "QBMM kinetic capillary family selection");
         collective_detail::require_uniform_value(
             mesh, family.catalog().fingerprint(), "QBMM kinetic catalog fingerprint");
     }
@@ -802,9 +887,10 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
                     const auto& phase_state = candidate.cells[c].phases[phase];
                     if (*candidate.cells[c].phase_numbers[phase] == 0)
                     {
-                        require(phase_state.internal_energy == 0 &&
-                                    relative_difference(cell.work_volume.value(), cell.gross_volume.value()) <=
-                                        2 * qbmm_reconstruction_tolerance,
+                        const bool consistent_volume =
+                            relative_difference(cell.work_volume.value(), cell.gross_volume.value()) <=
+                            2 * qbmm_reconstruction_tolerance;
+                        require(phase_state.internal_energy == 0 && consistent_volume,
                             "Locally empty kinetic phase has inconsistent canonical energy/work-volume packets.");
                         result.advected_material_volumes[c][phase] = 0;
                     }

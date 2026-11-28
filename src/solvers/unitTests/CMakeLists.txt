@@ -25,6 +25,12 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       ../details/LowMachQbmmExplicitTransport.cc
       ../details/LowMachQbmmKineticTransport.cc)
   endif()
+  if(TEST_NAME STREQUAL "testLowMachQbmmCapillaryExplicit")
+    target_sources(${TEST_NAME} PRIVATE
+      ../details/LowMachQbmmExplicitTransport.cc
+      ../details/LowMachQbmmKineticTransport.cc
+      ../details/LowMachQbmmLinearTransport.cc)
+  endif()
   if(TEST_NAME STREQUAL "testLowMachQbmmLinearTransport")
     target_sources(${TEST_NAME} PRIVATE
       ../details/LowMachQbmmExplicitTransport.cc
@@ -81,7 +87,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
         TIMEOUT 900 ENVIRONMENT "SIMPLEFLUID_Q8E_RANKS=1")
   elseif(TEST_NAME STREQUAL "testLowMachQbmmTransport")
     simplefluid_discover_tests(${TEST_NAME} TEST_FILTER "-QbmmMixedCarrierTransport.*")
-  elseif(TEST_NAME STREQUAL "testLowMachQbmmCapillaryImplicit")
+  elseif(TEST_NAME MATCHES "^testLowMachQbmmCapillary(Implicit|Explicit)$")
     simplefluid_discover_tests(${TEST_NAME}
       PROPERTIES LABELS "qbmm\\;capillary\\;low_mach\\;conservation"
         TIMEOUT 300 ENVIRONMENT "SIMPLEFLUID_CAPILLARY_RANKS=1")
@@ -455,12 +461,14 @@ endforeach()
 
 # Conservative native mixture flow and its external reaction controller.
 foreach(_mixture_ranks IN ITEMS 2 4)
-    set(_capillary_test QbmmCapillaryImplicit_${_mixture_ranks}procs)
-    simplefluid_add_mpi_test(NAME ${_capillary_test} TARGET testLowMachQbmmCapillaryImplicit PROCS ${_mixture_ranks}
-        LABELS "mpi;low_mach;qbmm;capillary;conservation;transaction;empty_rank" TIMEOUT 300)
-    if(TEST ${_capillary_test})
-        set_tests_properties(${_capillary_test} PROPERTIES ENVIRONMENT "SIMPLEFLUID_CAPILLARY_RANKS=${_mixture_ranks}")
-    endif()
+    foreach(integrator IN ITEMS Implicit Explicit)
+        set(_capillary_test QbmmCapillary${integrator}_${_mixture_ranks}procs)
+        simplefluid_add_mpi_test(NAME ${_capillary_test} TARGET testLowMachQbmmCapillary${integrator}
+            PROCS ${_mixture_ranks} LABELS "mpi;low_mach;qbmm;capillary;conservation;transaction;empty_rank" TIMEOUT 300)
+        if(TEST ${_capillary_test})
+            set_tests_properties(${_capillary_test} PROPERTIES ENVIRONMENT "SIMPLEFLUID_CAPILLARY_RANKS=${_mixture_ranks}")
+        endif()
+    endforeach()
     simplefluid_add_mpi_test(NAME QbmmSlipAndGravity_${_mixture_ranks}procs
         TARGET testQbmmSlipAndGravity PROCS ${_mixture_ranks}
         LABELS "mpi;low_mach;reacting;qbmm;conservation;transaction;application;empty_rank" TIMEOUT 180)

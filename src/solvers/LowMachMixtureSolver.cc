@@ -462,7 +462,7 @@ void validate_capillary_source_packets(std::span<const Solver::CellSources> sour
                   (gravity ? (source.impulse_parts && source.impulse_parts->other == Solver::Vector{} &&
                                  source.momentum == source.impulse_parts->body)
                            : source.momentum == Solver::Vector{}),
-            "Active capillarity permits only the configured gravity impulse in Phase C2.");
+            "Active capillarity permits only the configured gravity impulse before Phase C4.");
 }
 
 class CaloricRangeError final : public std::domain_error

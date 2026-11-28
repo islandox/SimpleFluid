@@ -601,23 +601,6 @@ TEST(QbmmCapillaryImplicit, CollectiveLawBasisAndExactFamilySlotLayout)
     o.qbmm_bulk_gas_pool = std::make_shared<const R::QbmmBulkGasPoolBinding>(f.catalog, f.catalog->fingerprint(),
         std::span(o.phase_roles), 2, ids, R::QbmmPoolConversionDirection::Bidirectional, bound);
     EXPECT_THROW((void) Flow(f.mesh, gases, o), std::exception);
-    for (auto family : {Model::FamilyTransport::KineticEuler, Model::FamilyTransport::RealizableLinearSSPRK2})
-    {
-        o = f.options;
-        o.qbmm_model.family_transport = family;
-        if (family == Model::FamilyTransport::KineticEuler)
-        {
-            o.qbmm_model.velocity = Model::Velocity::NodeDependentSlip;
-            R::QbmmLawMetadata metadata{"inert slip", 1, R::QbmmLawKind::NodeSlip, "mass in kg", "m/s"};
-            R::QbmmClosureVersions versions;
-            versions.laws.push_back(metadata);
-            o.qbmm_families[1] = std::make_shared<const R::QbmmPopulationSchema>(f.catalog, f.catalog->fingerprint(),
-                "bubbles", o.phase_roles[1], scale, std::vector<R::QbmmMassFraction>{{17, 1.}}, versions);
-            o.qbmm_node_slip_laws = {nullptr, std::make_shared<const R::QbmmNodeSlipLaw>(R::QbmmNodeSlipLaw{metadata,
-                                                  [](const R::QbmmNodeSlipInput&) { return std::array{0., 0., 0.}; }})};
-        }
-        reject(o);
-    }
 }
 
 TEST(QbmmCapillaryImplicit, RejectsDeferredSourceAndPortableRestartPathsBeforePublication)

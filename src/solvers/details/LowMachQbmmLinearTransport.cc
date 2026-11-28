@@ -3,6 +3,7 @@
 #include "FVM/ALEControlVolumeState.hh"
 #include "equations/CollectiveValidation.hh"
 #include "geometry/GeometryExecutionGuard.hh"
+#include "solvers/details/LowMachQbmmCapillaryRecovery.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
 
 #include <algorithm>
@@ -317,6 +318,14 @@ long double material_mass(const QbmmPopulationSchema& family, std::span<const do
 std::span<const double> moles(const Block& block)
 {
     return std::span(block).subspan(FirstSpecies);
+}
+
+void store_block(Flow::CellState& stock, size_t phase, const Block& block)
+{
+    *stock.phase_numbers[phase] = block[H0];
+    *stock.qbmm_shape[phase] = {block[H2], block[H3]};
+    stock.phases[phase].internal_energy = block[U];
+    std::ranges::copy(moles(block), stock.phases[phase].moles.begin());
 }
 
 void check_material_block(const QbmmPopulationSchema& family, Block& block)
@@ -806,13 +815,13 @@ long double pressure_theta(long double mass, double h, double stage_weight, doub
     return material_volume(mass, density) * (static_cast<long double>(h) * stage_weight / donor_volume);
 }
 
-bool return_physical_packet(long double mass, long double half_stage_theta, const StageThermal& point,
+bool return_physical_packet(long double mass, long double half_stage_theta, auto volume, auto caloric,
     const Vector& velocity, double reference_volume, double dt)
 {
-    if (loses_packet_channel(material_volume(mass, point.density), 1., reference_volume, dt) ||
-        loses_interval_precision(mass, dt) || loses_receipt_precision(half_stage_theta, dt))
+    if (loses_packet_channel(volume, 1., reference_volume, dt) || loses_interval_precision(mass, dt) ||
+        loses_receipt_precision(half_stage_theta, dt))
         return true;
-    if (loses_interval_precision(mass * point.caloric_specific, dt))
+    if (loses_interval_precision(caloric, dt))
         return true;
     for (size_t axis = 0; axis < dimensions; ++axis)
         if (loses_interval_precision(mass * velocity.component(axis), dt))
@@ -832,6 +841,44 @@ StageThermal trace_thermal(PhaseThermalState& thermal, std::vector<double>& comp
     require(
         (point.material_mass != 0) == (trace[H0] != 0), "QBMM linear trace count and EOS material presence differ.");
     return point;
+}
+
+struct CapillaryPacket
+{
+    double volume = 0., theta = 0., caloric = 0.;
+    bool loses_precision = false;
+};
+
+CapillaryPacket recover_capillary_packet(Flow::CellState& cell, const Flow::Options& options, size_t phase,
+    const Block& trace, double h, double outward, double donor_volume)
+{
+    CapillaryPacket packet;
+    if (trace[H0] == 0.)
+        return packet;
+
+    store_block(cell, phase, trace);
+    const auto& seed = cell.phases[phase];
+    const auto root = qbmm_capillary_detail::recover_donor_sample(
+        cell, phase, seed.temperature, seed.absolute_pressure, options, false);
+    const auto& sample = root.phases.front();
+    const auto amount = [&](double stock, double rate)
+    {
+        const double value = stock * (h * rate / donor_volume);
+        require(std::isfinite(value), "QBMM linear capillary trace receipt is not finite.");
+        // The double product cannot certify relative precision below the normal range.
+        packet.loses_precision |= stock != 0. && !std::isnormal(value);
+        return value;
+    };
+    if (outward >= 0.)
+        packet.theta = amount(sample.volume, outward == 0. ? .25 : .5);
+    if (outward > 0.)
+    {
+        const double caloric = root.temperature * sample.energy_T;
+        require(std::isfinite(caloric) && caloric >= 0., "Invalid QBMM linear capillary caloric characteristic.");
+        packet.volume = amount(sample.volume, outward);
+        packet.caloric = amount(caloric, outward);
+    }
+    return packet;
 }
 
 void withdrawal(
@@ -878,6 +925,7 @@ struct LimitedTrace
 {
     Block block;
     std::optional<StageThermal> thermal;
+    CapillaryPacket capillary;
     bool returned = false;
 };
 
@@ -894,6 +942,7 @@ struct TraceScratch
     std::vector<long double> energy_jumps;
     std::vector<double> energy_weights, mc;
     PhaseThermalState thermal;
+    Flow::CellState capillary_cell;
     std::vector<double> composition;
     FaceOffsetFit energy_fit;
 
@@ -941,10 +990,19 @@ struct TraceScratch
     }
 };
 
-void limit_traces(const QbmmPopulationSchema& family, const CellStencil& stencil,
+void limit_traces(const Flow::Options& options, size_t phase, const CellStencil& stencil,
     const PhaseThermalState& thermal_guess, const Vector& velocity, double pressure, double h, double dt,
     TraceLimiter limiter, bool tvd_mc, TraceScratch& scratch)
 {
+    const auto& family = *options.qbmm_families[phase];
+    const bool capillary = qbmm_detail::active_capillary_family(options, phase);
+    if (capillary)
+    {
+        auto& thermal = scratch.capillary_cell.phases[phase];
+        thermal.thermodynamics = thermal_guess.thermodynamics;
+        thermal.temperature = thermal_guess.temperature;
+        thermal.absolute_pressure = pressure;
+    }
     const auto& center = scratch.center;
     const auto neighbors = std::span(scratch.neighbors).first(stencil.neighbors.size());
     auto traces = std::span(scratch.traces).first(stencil.traces.size());
@@ -1001,6 +1059,13 @@ void limit_traces(const QbmmPopulationSchema& family, const CellStencil& stencil
         if (tvd_mc)
             scratch.bounds.check(trace, stencil.volume);
     };
+    const auto recover_capillary = [&](LimitedTrace& trace, double outward)
+    {
+        trace.capillary =
+            recover_capillary_packet(scratch.capillary_cell, options, phase, trace.block, h, outward, stencil.volume);
+        if (outward == 0.)
+            require(!trace.capillary.loses_precision, "QBMM linear capillary tie loses receipt precision.");
+    };
     const auto certify_donor = [&](double factor)
     {
         Accumulator applied_retained_volume;
@@ -1022,7 +1087,11 @@ void limit_traces(const QbmmPopulationSchema& family, const CellStencil& stencil
             trace.thermal.reset();
             trace.returned = false;
             if (outward <= 0.)
+            {
+                if (capillary && limiter == TraceLimiter::AllIncident)
+                    recover_capillary(trace, outward);
                 continue;
+            }
             const auto swept = static_cast<long double>(h) * outward;
             // The precision test uses the same reference on either side of a face,
             // including when the two stage volumes come from different MPI owners.
@@ -1032,14 +1101,27 @@ void limit_traces(const QbmmPopulationSchema& family, const CellStencil& stencil
             if (!trace.returned)
             {
                 withdrawal(family, trace.block, swept, stencil.volume, transfer);
-                if (tvd_mc && trace.block[H0] != 0)
+                if (capillary)
+                {
+                    recover_capillary(trace, outward);
+                    const auto& packet = trace.capillary;
+                    if (tvd_mc)
+                        trace.returned = packet.loses_precision ||
+                                         return_physical_packet(material_mass(family, moles(transfer)), packet.theta,
+                                             packet.volume, packet.caloric, velocity, reference_volume, dt);
+                    require(trace.returned || !packet.loses_precision,
+                        "QBMM linear capillary transfer loses receipt precision.");
+                }
+                else if (tvd_mc && trace.block[H0] != 0)
                 {
                     trace.thermal =
                         trace_thermal(scratch.thermal, scratch.composition, thermal_guess, trace.block, pressure);
                     const auto half_stage_theta = pressure_theta(
                         material_mass(family, moles(trace.block)), h, .5, stencil.volume, trace.thermal->density);
-                    trace.returned = return_physical_packet(material_mass(family, moles(transfer)), half_stage_theta,
-                        *trace.thermal, velocity, reference_volume, dt);
+                    const auto mass = material_mass(family, moles(transfer));
+                    trace.returned =
+                        return_physical_packet(mass, half_stage_theta, material_volume(mass, trace.thermal->density),
+                            mass * trace.thermal->caloric_specific, velocity, reference_volume, dt);
                 }
             }
             if (trace.returned)
@@ -1080,6 +1162,10 @@ void limit_traces(const QbmmPopulationSchema& family, const CellStencil& stencil
                 // A common factor must pass every trace and the combined
                 // retained block. No component or individual face is repaired.
             }
+            catch (const qbmm_capillary_detail::RecoveryRangeError&)
+            {
+                // The reconstructed stocks must admit a capillary root at the frozen carrier pressure.
+            }
         }
         certify(0.);
         return 0.;
@@ -1117,7 +1203,14 @@ void limit_traces(const QbmmPopulationSchema& family, const CellStencil& stencil
             {
                 // The unforced policy permits its two tied pressure traces to
                 // reduce their own slopes independently of the donor's outgoing traces.
-                limit([&](double tie_factor) { reconstruct(f, tie_factor); }, factor);
+                limit(
+                    [&](double tie_factor)
+                    {
+                        reconstruct(f, tie_factor);
+                        if (capillary)
+                            recover_capillary(traces[f], 0.);
+                    },
+                    factor);
             }
 }
 
@@ -1142,6 +1235,8 @@ struct TraceColumns
     static constexpr double returned_marker = -1.;
     size_t block;
     size_t density() const { return block; }
+    // Active families send their solved stage derivative instead of a uniform EOS density.
+    size_t capillary_theta() const { return density(); }
     size_t caloric() const { return block + 1; }
     size_t marker() const { return block + 2; }
     size_t volume() const { return block + 3; }
@@ -1163,12 +1258,12 @@ void stage_traces(const Flow::Options& options, const Flow::State& guess, const 
         for (size_t a = 0; a < phases.size(); ++a)
         {
             const auto phase = phases[a];
-            const auto& family = *options.qbmm_families[phase];
+            const bool capillary = qbmm_detail::active_capillary_family(options, phase);
             read_block(stocks, cell, a * columns.block, scratch.center);
             for (size_t k = 0; k < stencil.neighbors.size(); ++k)
                 read_block(stocks, stencil.neighbors[k].cell, a * columns.block, scratch.neighbors[k]);
-            limit_traces(
-                family, stencil, donor.phases[phase], donor.velocity, pressure, h, dt, limiter, tvd_mc, scratch);
+            limit_traces(options, phase, stencil, donor.phases[phase], donor.velocity, pressure, h, dt, limiter, tvd_mc,
+                scratch);
             for (size_t f = 0; f < stencil.traces.size(); ++f)
             {
                 const auto& face = stencil.traces[f];
@@ -1182,13 +1277,22 @@ void stage_traces(const Flow::Options& options, const Flow::State& guess, const 
                     traces(face.face, first + columns.marker()) = TraceColumns::returned_marker;
                     continue;
                 }
-                const auto point = limited.thermal ? *limited.thermal
-                                                   : trace_thermal(scratch.thermal, scratch.composition,
-                                                         donor.phases[phase], trace, pressure);
                 for (size_t q = 0; q < columns.block; ++q)
                     traces(face.face, first + q) = trace[q];
-                traces(face.face, first + columns.density()) = point.density;
-                traces(face.face, first + columns.caloric()) = point.caloric_specific;
+                if (capillary)
+                {
+                    traces(face.face, first + W) = limited.capillary.volume;
+                    traces(face.face, first + columns.capillary_theta()) = limited.capillary.theta;
+                    traces(face.face, first + columns.caloric()) = limited.capillary.caloric;
+                }
+                else
+                {
+                    const auto point = limited.thermal ? *limited.thermal
+                                                       : trace_thermal(scratch.thermal, scratch.composition,
+                                                             donor.phases[phase], trace, pressure);
+                    traces(face.face, first + columns.density()) = point.density;
+                    traces(face.face, first + columns.caloric()) = point.caloric_specific;
+                }
                 traces(face.face, first + columns.marker()) = 1.;
                 traces(face.face, first + columns.volume()) = stencil.volume;
                 for (size_t axis = 0; axis < dimensions; ++axis)
@@ -1211,7 +1315,9 @@ void stage_packets(const Mesh& mesh, const Flow::Options& options, const Carrier
         const double phi = flux.local_value(face);
         for (size_t a = 0; a < phases.size(); ++a)
         {
-            const auto& family = *options.qbmm_families[phases[a]];
+            const auto phase = phases[a];
+            const auto& family = *options.qbmm_families[phase];
+            const bool capillary = qbmm_detail::active_capillary_family(options, phase);
             auto& interval = intervals[f * phases.size() + a];
             for (size_t side = 0; side < sides; ++side)
             {
@@ -1233,24 +1339,46 @@ void stage_packets(const Mesh& mesh, const Flow::Options& options, const Carrier
                     check_realizable(family, trace, "face trace");
                     if (trace[H0] != 0)
                     {
-                        const auto density = traces(face, first + columns.density());
-                        require(std::isfinite(density) && density > 0, "Invalid QBMM linear face EOS density.");
                         const auto donor_volume = traces(face, first + columns.volume());
-                        const auto trace_mass = material_mass(family, moles(trace));
                         // Tied relative rates supply two half-branch derivatives
                         // to the anchor without withdrawing any stock.
-                        interval.theta +=
-                            pressure_theta(trace_mass, h, outward == 0. ? .25 : .5, donor_volume, density);
+                        double density = 0.;
+                        if (capillary)
+                        {
+                            const auto theta = traces(face, first + columns.capillary_theta());
+                            require(
+                                std::isfinite(theta) && theta > 0., "Invalid QBMM linear capillary face derivative.");
+                            interval.theta += theta;
+                        }
+                        else
+                        {
+                            density = traces(face, first + columns.density());
+                            require(std::isfinite(density) && density > 0, "Invalid QBMM linear face EOS density.");
+                            const auto trace_mass = material_mass(family, moles(trace));
+                            interval.theta +=
+                                pressure_theta(trace_mass, h, outward == 0. ? .25 : .5, donor_volume, density);
+                        }
                         if (outward > 0.)
                         {
                             withdrawal(family, trace, static_cast<long double>(h) * outward, donor_volume, transfer);
                             const auto mass = material_mass(family, moles(transfer));
-                            transfer[W] = represented(material_volume(mass, density));
+                            if (capillary)
+                            {
+                                // Use the same physical packet certified by the donor limiter.
+                                transfer[W] = trace[W];
+                                require(std::isfinite(transfer[W]) && transfer[W] > 0.,
+                                    "Invalid QBMM linear capillary face withdrawal.");
+                                caloric += traces(face, first + columns.caloric()) * .5;
+                            }
+                            else
+                            {
+                                transfer[W] = represented(material_volume(mass, density));
+                                caloric += mass * traces(face, first + columns.caloric()) * .5L;
+                            }
                             interval.momentum[side][Mass] += mass * (sign * .5);
                             for (size_t axis = 0; axis < dimensions; ++axis)
                                 interval.momentum[side][CarrierMomentum + axis] +=
                                     mass * traces(face, first + columns.carrier() + axis) * (sign * .5);
-                            caloric += mass * traces(face, first + columns.caloric()) * .5L;
                             energy += .5L * std::abs(transfer[U]);
                         }
                     }
@@ -1263,14 +1391,6 @@ void stage_packets(const Mesh& mesh, const Flow::Options& options, const Carrier
             }
         }
     }
-}
-
-void store_block(Flow::CellState& stock, size_t phase, const Block& block)
-{
-    *stock.phase_numbers[phase] = block[H0];
-    *stock.qbmm_shape[phase] = {block[H2], block[H3]};
-    stock.phases[phase].internal_energy = block[U];
-    std::ranges::copy(moles(block), stock.phases[phase].moles.begin());
 }
 
 double balance(double before, double after, Accumulator defect, const Accumulator& gross, double tolerance)
@@ -1401,6 +1521,9 @@ void complete_substep(const Flow::Options& options, const Flow::State& start, Fl
                 }
             auto& volume = volumes[c * phases.size() + a];
             volume.work_volume.append(step[base + W].net);
+            if (qbmm_detail::active_capillary_family(options, phase) && after[H0] > 0)
+                require(volume.work_volume.value() >= 0,
+                    "QBMM linear capillary work volume is inconsistent with the transported stock.");
             volume.gross_volume.append(step[base + W].gross);
             store_block(stage.cells[c], phase, after);
         }
@@ -1479,6 +1602,20 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
                     phases.push_back(p);
                 }
             require(!phases.empty(), "QBMM linear mode has no bound phase.");
+            if (qbmm_detail::active_capillarity(options))
+            {
+                auto& capillary_cell = trace_scratch.capillary_cell;
+                capillary_cell.phases.resize(np);
+                capillary_cell.phase_numbers.resize(np);
+                capillary_cell.qbmm_shape.resize(np);
+                for (const auto phase : phases)
+                    if (qbmm_detail::active_capillary_family(options, phase))
+                    {
+                        capillary_cell.phases[phase].moles.resize(columns.block - FirstSpecies);
+                        capillary_cell.phase_numbers[phase].emplace();
+                        capillary_cell.qbmm_shape[phase].emplace();
+                    }
+            }
             if (!planar)
                 cell_stencils(mesh, transport_flux, StageGeometry(mesh, nullptr, dt, dt), limiter, tvd_mc, stencils,
                     displacements, stencil_fit);
@@ -1710,9 +1847,9 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
                     const auto& state = candidate.cells[c];
                     if (*state.phase_numbers[phase] == 0)
                     {
-                        require(state.phases[phase].internal_energy == 0 &&
-                                    relative_difference(cell.work_volume.value(), cell.gross_volume.value()) <=
-                                        2 * qbmm_reconstruction_tolerance,
+                        const bool valid_volume = relative_difference(cell.work_volume.value(),
+                                                      cell.gross_volume.value()) <= 2 * qbmm_reconstruction_tolerance;
+                        require(state.phases[phase].internal_energy == 0 && valid_volume,
                             "An empty QBMM linear endpoint has inconsistent energy or work volume.");
                         result.advected_material_volumes[c][phase] = 0.;
                     }
