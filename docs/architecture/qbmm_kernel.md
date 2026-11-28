@@ -321,14 +321,20 @@ fraction and an energy-balanced timestep give no empirical validity range for a 
 | Gravity and applicability | Fixed native implicit transport, fixed closed Cartesian kinetic Euler, and fixed shared-carrier SSPRK2 on Cartesian or qualified cylindrical meshes admit optional SI acceleration. Fixed cylindrical kinetic Euler admits optional axial acceleration. Prescribed planar ALE admits acceleration for count-only flow, native implicit QBMM and shared-carrier SSPRK2 without pool conversion. A supplied zero vector selects the forced policy. Moving kinetic Euler and forced moving pools reject. Applicability ranges come from the supplied laws. |
 | Family schema | One named fixed-composition family per dispersed gas phase; catalog, family stamp, reference scale and phase ordering agree on all ranks. Variable composition, cross-family coalescence and unmigrated count-only state reject. |
 | Local material and topology | Constructive paired birth, growth, shrinkage, disappearance, coalescence and breakup. Transfers may involve the liquid carrier, a declared external reservoir, or the designated gas pool for a tagged birth or disappearance. Family material slots targeting passive background gas reject. Generic chemistry, face transport and interphase laws can act on their admitted unbound compartments. A legacy number law must name only unbound populations. Selective or unpaired family material returned by a law rejects the preview. |
-| Thermal and pool closures | Common temperature. Capillarity uses the mechanical gas-energy closure in both fixed native implicit velocity modes, with optional gravity. Each bound family needs an explicit surface-tension law. The explicit gas pool admits both native implicit velocity modes, fixed with optional acceleration or planar with absent acceleration. Capillarity with planar ALE, pool conversion, explicit transport or count-only dispersed phases rejects. Separate phase or node temperatures, full interfacial energy, and pool conversion with either explicit integrator reject. Passive background gas carries its own inventory. |
+| Thermal and pool closures | Common temperature. Capillarity uses the mechanical gas-energy closure in both fixed native implicit velocity modes, fixed kinetic Euler with node-dependent slip, and fixed shared-carrier SSPRK2 with either limiter. These modes admit optional gravity on their supported meshes. Each bound family needs an explicit surface-tension law. The explicit gas pool admits both native implicit velocity modes, fixed with optional acceleration or planar with absent acceleration. Capillarity with planar ALE, pool conversion or count-only dispersed phases rejects. Separate phase or node temperatures, full interfacial energy, and pool conversion with either explicit integrator reject. Passive background gas carries its own inventory. |
 | Transactions and restart | All owners use a common numerical configuration and controller selection. Commit publishes one retained trial. Rejection preserves accepted canonical state, histories and other compatible previews. Fixed-grid restart supports versions 1–5 under their original modes, version 7 for unforced Cartesian kinetic Euler, version 8 for unforced realizable linear SSPRK2 with the default limiter, and tagged version 9 for forced explicit, axial kinetic and TVD-MC SSPRK2 payloads. Unforced moving implicit restart uses version 6. Unforced moving linear restart uses version 9 tag 7. Forced moving implicit and linear restart use version 9 tags 12 and 13 respectively. Version 10 tags 8–11 bind the admitted pool modes. Moving records bind the original and accepted geometry, motion controls, partition, target policy and supplied physics. |
 
-The C2 capillary path evaluates the dispersed gas EOS at each atom's internal
+The capillary path evaluates the dispersed gas EOS at each atom's internal
 Laplace pressure. Phase state stores the carrier pressure, which also owns
 discrete volume work. Native implicit upwinding samples the converged family
-block to form the work-volume packet. All identically-zero laws select the
-common-pressure numerical path. Active capillarity admits source-free transport
+block to form the work-volume packet. Kinetic Euler uses the node volume and gas
+energy in the directional atom packets. SSPRK2 uses the EOS volume of the
+limited family trace in each stage's half-weighted work-volume receipt. Both
+explicit paths retain the transported work volume through recovery. Empty
+endpoints accept cancellation within twice the reconstruction tolerance scaled by
+gross work volume and reject larger residuals.
+Identically zero laws select the common-pressure family transport path.
+Active capillarity admits source-free transport
 and a gravity-only controller. Population events, other source stages, and
 pressure-conditioned thermal replay require C4. Portable capillary restart
 requires C5, including for explicitly configured zero-tension laws.
@@ -602,6 +608,9 @@ and inclusive SI ranges. Every unbound law slot is empty. Omit the initial
 drifts in physical order with a zero placeholder at every kinetic slot. The law supplies the carrier-relative vector in m/s for one active atom.
 Its input includes physical mass per bubble, equivalent spherical diameter, donor pressure and
 temperature, and separate family-gas and carrier-liquid concentrations in their EOS volumes.
+For active capillarity, the gas concentration and diameter use the donor atom's
+internal EOS state. The absolute pressure input is still the carrier pressure,
+and the occupied-volume input describes the whole family.
 The law runs deterministically on the donor owner and makes no MPI calls. It takes no numerical
 timestep. Slip-speed applicability uses the returned vector. Interval applicability uses the
 substep actually taken. An out-of-range `ReportOnly` observation is retained. A failed
@@ -625,7 +634,7 @@ extensive quantities together.
 | --- | --- |
 | Moments of scaled mass \(\xi_a=x_a/x_*\) | \(b(1,\xi_a,\xi_a^2,\xi_a^3)\) |
 | Moles of species \(s\) and physical mass | \(bY_s x_a/W_s\) and \(b x_a\), with species authoritative |
-| Internal energy and material work volume | \(b x_a U_d/M_d\) and \(b x_a/\rho_{p,d}^{EOS}\) |
+| Internal energy and material work volume | Common pressure uses \(b x_a U_d/M_d\) and \(b x_a/\rho_{p,d}^{EOS}\). Active capillarity recovers the donor temperature from its stage energy and uses \(b x_a e(T_d,p_a,Y_b)\) and \(b v_a\). |
 | Physical momentum | \(b x_a(\mathbf u_{c,d}+\mathbf u_{rel,d,a})\) |
 
 Coincident presence applies to each directed packet. Opposite streams can cancel any subset of
@@ -646,15 +655,17 @@ selects one duration \(h\) satisfying
 
 Owners use the actual fractions to check the positive remainder \((1-C_{c,a})w_{c,a}\).
 Canonical packet incidences update cell stocks before moment inversion and the next owner-law
-evaluation. Zero transfer preserves the original stocks. Full evacuation produces exact absence.
+evaluation. Zero transfer preserves the original stocks. Full evacuation yields exact absence
+when the remaining work volume is within twice the reconstruction tolerance scaled by gross work volume.
 An empty owner enters each exchange, reduction and failure fence. Rejection on invalid arithmetic,
 lost time progress or exhausted `maximum_kinetic_substeps` preserves the accepted state and
 previously retained valid trials.
 
 For the pressure linearization, each active donor branch contributes
-\(\alpha=w_a x_a/(V_d\rho_{p,d}^{EOS})\) to \(\theta\) and
+\(\alpha=w_a v_a/V_d\) to \(\theta\) and
 \(\alpha\,\mathbf u_{rel,d,a}\cdot\mathbf A_f\) to \(S\). At an exact zero of \(g\), use
-one half of each tied branch in both coefficients. With the corrector carrier flux fixed, the
+one half of each tied branch in both coefficients. Here \(v_a\) is the node EOS volume,
+which equals \(x_a/\rho_{p,d}^{EOS}\) for common pressure. With the corrector carrier flux fixed, the
 substep-time averages satisfy \(\bar F^V=\bar\theta\phi_c+\bar S\) against the direct material
 volume packet. When the binary64 derivative loses precision at the subnormal scale,
 `pressure_rounding_flux` records the coefficient representation correction at the frozen
@@ -900,7 +911,10 @@ result. Both stages require certified represented endpoints.
 
 Each substep contributes \(h(F^{(1)}+F^{(2)})/2\) to the interval integral. The stages
 carry species, count, both shape moments, signed energy, species-derived mass, material EOS
-volume, pressure coefficients and momentum. The source snapshot and pressure work
+volume, pressure coefficients and momentum. For active capillarity, each limited
+trace recovers temperature and node properties from its represented family energy
+at frozen carrier pressure. The same recovered volume determines its direct
+work-volume rate and pressure coefficient. The source snapshot and pressure work
 \(-p(W^{final}-W^{adv})\) consume the resulting transport. The corrector freezes its
 carrier flux across both stages and evaluates the coupled sources on the transported
 state. The spatial accuracy qualification concerns this explicit advection operator.
@@ -915,7 +929,7 @@ zero material, energy and momentum.
 
 `owned_phase_transport()` exposes the final corrector's interval-averaged face rates.
 A live trial or its accepted report retains the interval packets. Owner-bound checkpoints
-preserve the accepted interval. Portable version 8 binds the method, algorithm revision,
+preserve the accepted interval. For common-pressure configurations, portable version 8 binds the method, algorithm revision,
 CFL and subcycle cap at an accepted step boundary. A new process resumes from canonical
 state and accepted carrier flux on the same partition. It needs a single accepted time
 level. Raw historical face receipts follow the existing portable restart availability policy.

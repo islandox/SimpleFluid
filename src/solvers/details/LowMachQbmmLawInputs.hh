@@ -188,7 +188,8 @@ using NodeSlipObservations = std::array<QbmmApplicabilityEvaluation, 2>;
 
 SIMPLEFLUID_SOLVERS_LOCAL inline QbmmLawInputs make_kinetic_law_inputs(const QbmmPopulationSchema& family,
     const Flow::CellState& cell, std::size_t phase, double bulk_volume_m3, std::span<const double> recovered_volumes,
-    const QbmmCellView& view, const QbmmQuadrature& quadrature, std::optional<ReactionLocation> location = {})
+    const QbmmCellView& view, const QbmmQuadrature& quadrature, std::optional<ReactionLocation> location = {},
+    const QbmmCapillaryFamilyState* capillary = nullptr)
 {
     std::optional<std::vector<double>> liquid_concentrations;
     std::optional<double> liquid_temperature;
@@ -199,11 +200,32 @@ SIMPLEFLUID_SOLVERS_LOCAL inline QbmmLawInputs make_kinetic_law_inputs(const Qbm
     }
     const auto& donor = cell.phases[phase];
     const double occupied_volume = recovered_volumes[phase];
-    const auto geometry = qbmm_geometry(family, view, bulk_volume_m3, kinetic_specific_volume(donor, occupied_volume));
+    const QbmmGeometryView geometry =
+        capillary ? qbmm_geometry(*capillary, bulk_volume_m3)
+                  : qbmm_geometry(family, view, bulk_volume_m3, kinetic_specific_volume(donor, occupied_volume));
     return make_qbmm_law_inputs(
         family, {quadrature, geometry, donor.moles, bulk_volume_m3, occupied_volume, donor.absolute_pressure,
                     donor.temperature, std::nullopt, kinetic_gas_fraction(cell, recovered_volumes, bulk_volume_m3),
                     std::move(liquid_concentrations), liquid_temperature, {}, location});
+}
+
+/** The capillary node uses its own EOS density at internal pressure. The other slip inputs retain
+ * the occupied family volume, bulk-cell basis and carrier absolute pressure.
+ */
+SIMPLEFLUID_SOLVERS_LOCAL inline std::vector<double> kinetic_node_concentrations(
+    const QbmmPopulationSchema& family, const QbmmCapillaryNodeState& node)
+{
+    const auto fractions = family.mass_fractions();
+    const auto& species = family.catalog().species();
+    std::vector<double> concentrations(species.size());
+    for (std::size_t s = 0; s < species.size(); ++s)
+    {
+        const double concentration = kinetic_ratio(node.point.density * fractions[s], species[s].molarMass);
+        if (concentration == 0 && fractions[s] > 0)
+            throw std::invalid_argument("Kinetic QBMM capillary node concentration is not representable.");
+        concentrations[s] = concentration;
+    }
+    return concentrations;
 }
 
 SIMPLEFLUID_SOLVERS_LOCAL inline void validate_node_slip_gate(
@@ -218,7 +240,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_node_slip_gate(
 SIMPLEFLUID_SOLVERS_LOCAL inline Flow::QbmmKineticClosure evaluate_node_slip(const Flow::Options& options,
     const Flow::Mesh& mesh, const Flow::CellState& cell, std::size_t phase, double bulk_volume_m3,
     std::span<const double> recovered_volumes, std::optional<ReactionLocation> location = {},
-    NodeSlipObservations* observations = nullptr)
+    NodeSlipObservations* observations = nullptr, const QbmmCapillaryFamilyState* capillary = nullptr)
 {
     const auto& family = *options.qbmm_families.at(phase);
     const auto& law = *options.qbmm_node_slip_laws.at(phase);
@@ -235,20 +257,37 @@ SIMPLEFLUID_SOLVERS_LOCAL inline Flow::QbmmKineticClosure evaluate_node_slip(con
         return closure;
     }
 
+    std::optional<QbmmCapillaryFamilyState> endpoint;
+    if (!capillary && qbmm_detail::active_capillary_family(options, phase))
+    {
+        const auto& donor = cell.phases[phase];
+        endpoint = capillary_family(options, cell, phase, donor.temperature, donor.absolute_pressure);
+        capillary = &*endpoint;
+    }
+    if (capillary && capillary->active_atoms != closure.active_atoms)
+        throw std::invalid_argument("Kinetic QBMM capillary geometry disagrees with the represented quadrature rank.");
     const double occupied_volume = recovered_volumes[phase];
-    const auto inputs =
-        make_kinetic_law_inputs(family, cell, phase, bulk_volume_m3, recovered_volumes, view, quadrature, location);
+    const auto inputs = make_kinetic_law_inputs(
+        family, cell, phase, bulk_volume_m3, recovered_volumes, view, quadrature, location, capillary);
     const bool axial = qbmm_detail::uses_axial_kinetic_transport(options, mesh);
     for (std::size_t i = 0; i < closure.active_atoms; ++i)
     {
-        validate_node_slip_gate(family, evaluate_qbmm_node_slip_applicability(law.metadata, inputs, i, std::nullopt));
-        const auto velocity = law.evaluate(
-            make_qbmm_node_slip_input(inputs, i, occupied_volume, law.required_body_acceleration_m_per_s2));
+        std::optional<std::vector<double>> node_concentrations;
+        if (capillary)
+            node_concentrations = kinetic_node_concentrations(family, capillary->nodes[i]);
+        const auto& concentrations = node_concentrations ? node_concentrations : inputs.phase_concentration_mol_per_m3;
+        validate_node_slip_gate(
+            family, evaluate_qbmm_node_slip_applicability(law.metadata, inputs, i, std::nullopt, concentrations));
+        auto node_input =
+            make_qbmm_node_slip_input(inputs, i, occupied_volume, law.required_body_acceleration_m_per_s2);
+        node_input.phase_concentration_mol_per_m3 = *concentrations;
+        const auto velocity = law.evaluate(node_input);
         auto& retained = closure.node_velocities[i];
         retained = {velocity[0], velocity[1], velocity[2]};
         if (axial)
             qbmm_detail::require_axial(retained, "Cylindrical kinetic QBMM requires axial node slip.");
-        auto applicability = evaluate_qbmm_node_slip_applicability(law.metadata, inputs, i, kinetic_speed(retained));
+        auto applicability =
+            evaluate_qbmm_node_slip_applicability(law.metadata, inputs, i, kinetic_speed(retained), concentrations);
         validate_node_slip_gate(family, applicability);
         if (observations)
             (*observations)[i] = std::move(applicability);

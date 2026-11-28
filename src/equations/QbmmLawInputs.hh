@@ -141,20 +141,27 @@ struct QbmmFrozenLawState
         input.catalog_fingerprint, input.population, input.location, body_acceleration_m_per_s2};
 }
 
-[[nodiscard]] inline QbmmApplicabilityEvaluation evaluate_qbmm_node_slip_applicability(
-    const QbmmLawMetadata& law, const QbmmLawInputs& input, std::size_t atom, std::optional<double> speed)
+[[nodiscard]] inline QbmmApplicabilityEvaluation evaluate_qbmm_node_slip_applicability(const QbmmLawMetadata& law,
+    const QbmmLawInputs& input, std::size_t atom, std::optional<double> speed,
+    const std::optional<std::vector<double>>& concentrations)
 {
     if (law.kind != QbmmLawKind::NodeSlip || !input.geometry || atom >= input.quadrature.active_atoms ||
         atom >= input.geometry->active_atoms)
         throw std::invalid_argument("QBMM node slip applicability needs a node-slip contract and an active atom.");
     const QbmmLawInputs frozen{input.quadrature, input.geometry, input.mass_scale_kg, input.bulk_volume_m3,
         input.absolute_pressure_pa, input.temperature_K, input.time_step_s, input.phase_volume_fraction,
-        input.gas_volume_fraction, input.phase_concentration_mol_per_m3, input.carrier_liquid_concentration_mol_per_m3,
+        input.gas_volume_fraction, concentrations, input.carrier_liquid_concentration_mol_per_m3,
         input.carrier_liquid_temperature_K, speed, input.family_fingerprint, input.catalog_fingerprint,
         input.population, input.location, input.geometry->mass_kg_per_bubble[atom], input.geometry->diameter_m[atom],
         input.carrier_liquid_volume_m3, input.carrier_liquid_dissolved_moles, input.bulk_gas_pool_volume_m3,
         input.bulk_gas_pool_moles, input.bulk_gas_pool_concentration_mol_per_m3, input.bulk_gas_pool_temperature_K,
         input.authoritative_family_moles, input.bulk_gas_pool_fingerprint};
     return evaluate_qbmm_applicability(law, frozen);
+}
+
+[[nodiscard]] inline QbmmApplicabilityEvaluation evaluate_qbmm_node_slip_applicability(
+    const QbmmLawMetadata& law, const QbmmLawInputs& input, std::size_t atom, std::optional<double> speed)
+{
+    return evaluate_qbmm_node_slip_applicability(law, input, atom, speed, input.phase_concentration_mol_per_m3);
 }
 } // namespace SimpleFluid::Reacting
