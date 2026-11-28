@@ -917,10 +917,9 @@ foreach(simplefluid_surface_rtti IN ITEMS "typeinfo for" "typeinfo name for" "vt
     simplefluid_require_exact_api("^${simplefluid_surface_rtti} SimpleFluid::ClosedMixtureHeadspaceModel$" 1)
 endforeach()
 
-# QBMM Q1. The public delegating schema constructor needs both compiled ABI
-# entries. Q9a adds one pure joint event entry point. Keep the Reacting namespace
-# exact audit.
-set(simplefluid_qbmm_public_symbol_budget 16)
+# QBMM Q1, Q9a, and the C1 capillary kernel. Both public constructors have two
+# compiled ABI entries. Keep the Reacting namespace exact audit.
+set(simplefluid_qbmm_public_symbol_budget 25)
 set(qbmm_ns "SimpleFluid::Reacting::")
 set(qbmm_schema "${qbmm_ns}QbmmPopulationSchema")
 set(qbmm_block "${simplefluid_stage3_std}array<double, 4u?l*>")
@@ -950,6 +949,25 @@ simplefluid_require_reacting_api(
     "^${qbmm_ns}advance_qbmm_population[(]${qbmm_schema} const&, ${qbmm_ns}CellSpeciesState const&, ${qbmm_ns}QbmmCellView, ${qbmm_ns}QbmmEventBatch const&[)]$" 1)
 simplefluid_require_reacting_api(
     "^${qbmm_ns}advance_qbmm_populations[(]${qbmm_ns}CellSpeciesState const&, ${simplefluid_stage3_std}span<${qbmm_ns}QbmmFamilyEventInput const, [0-9]+u?l*>, ${qbmm_ns}QbmmBulkGasPoolBinding const[*][)]$" 1)
+
+set(qbmm_surface_law "${qbmm_ns}SurfaceTensionLaw")
+set(qbmm_surface_evaluator "${simplefluid_stage3_std}function<${qbmm_ns}SurfaceTensionPoint [(]double[)]>")
+set(qbmm_capillary_basis "${qbmm_ns}QbmmCapillaryEnergyBasis")
+set(qbmm_capillary_branch "${qbmm_ns}QbmmCapillaryBranchOptions")
+set(qbmm_capillary_branches "${simplefluid_stage3_std}array<${qbmm_capillary_branch}, 2u?l*>")
+simplefluid_require_reacting_api(
+    "^${qbmm_surface_law}::SurfaceTensionLaw[(]${simplefluid_surface_string}, ${simplefluid_stage3_size}, double, double, bool, ${qbmm_surface_evaluator}, ${simplefluid_surface_string}[)]$" 2)
+simplefluid_require_reacting_api("^${qbmm_surface_law}::evaluate[(]double[)] const$" 1)
+simplefluid_require_reacting_api(
+    "^${qbmm_ns}surface_tension_law_signature([[]abi:cxx11[]])?[(]${qbmm_surface_law} const&[)]$" 1)
+simplefluid_require_reacting_api(
+    "^${qbmm_ns}make_constant_surface_tension_law[(]double, ${simplefluid_surface_string}, ${simplefluid_stage3_size}, double, double[)]$" 1)
+simplefluid_require_reacting_api("^${qbmm_ns}validate_qbmm_capillary_energy_basis[(]${qbmm_capillary_basis}[)]$" 1)
+simplefluid_require_reacting_api(
+    "^${qbmm_ns}solve_qbmm_capillary_node[(]${qbmm_ns}MixtureThermodynamics const&, ${simplefluid_reacting_const_double_span}, ${qbmm_surface_law} const&, double, double, double, double, ${qbmm_capillary_branch}, ${qbmm_capillary_basis}[)]$" 1)
+simplefluid_require_reacting_api(
+    "^${qbmm_ns}solve_qbmm_capillary_family[(]${qbmm_schema} const&, ${qbmm_ns}QbmmCellView, ${qbmm_ns}MixtureThermodynamics const&, ${qbmm_surface_law} const&, double, double, ${qbmm_capillary_branches}, ${qbmm_capillary_basis}[)]$" 1)
+simplefluid_require_reacting_api("^${qbmm_ns}qbmm_geometry[(]${qbmm_ns}QbmmCapillaryFamilyState const&, double[)]$" 1)
 
 # Q2 initialization, migration and fixed-mesh restart, plus four Q7a restart entry points.
 set(simplefluid_qbmm_state_public_symbol_budget 9)

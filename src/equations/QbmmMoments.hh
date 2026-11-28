@@ -1,5 +1,5 @@
 /** @file QbmmMoments.hh
- * @brief Local extensive mass-coordinate moments and derived common-pressure bubble geometry.
+ * @brief Local extensive mass-coordinate moments and derived bubble geometry.
  */
 #pragma once
 
@@ -15,6 +15,7 @@
 namespace SimpleFluid::Reacting
 {
 class QbmmPopulationSchema;
+struct QbmmCapillaryFamilyState;
 
 struct QbmmShapeState
 {
@@ -136,4 +137,15 @@ struct QbmmGeometryView
  */
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_EXPORT QbmmGeometryView qbmm_geometry(const QbmmPopulationSchema& schema,
     QbmmCellView cell, double cell_volume_m3, std::optional<double> phase_specific_volume_m3_per_kg);
+
+/** Geometry and node properties for an already solved capillary family. */
+struct QbmmCapillaryGeometryView : QbmmGeometryView
+{
+    std::optional<double> surface_tension_N_per_m; ///< Disengaged for absence.
+    std::array<double, 2> absolute_pressure_pa{}, laplace_pressure_pa{}, density_kg_per_m3{};
+};
+
+/** Build geometry directly from the solved nodes, without repeating inversion or EOS evaluation. */
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_EXPORT QbmmCapillaryGeometryView qbmm_geometry(
+    const QbmmCapillaryFamilyState& state, double cell_volume_m3);
 } // namespace SimpleFluid::Reacting
