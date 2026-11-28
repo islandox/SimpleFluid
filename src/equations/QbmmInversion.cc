@@ -1,4 +1,5 @@
 #include "equations/QbmmMoments.hh"
+#include "equations/QbmmCapillaryThermodynamics.hh"
 #include "equations/QbmmPopulationSchema.hh"
 #include "equations/details/QbmmReportNumber.hh"
 #include "utils/CompensatedSum.hh"
@@ -29,6 +30,42 @@ double positive_double(long double value)
         throw std::invalid_argument("QBMM positive quantity is outside the representable range.");
     return result;
 }
+
+double positive_double(double value)
+{
+    if (!std::isfinite(value) || value <= 0)
+        throw std::invalid_argument("QBMM positive quantity is outside the representable range.");
+    return value;
+}
+
+template<class Real> struct DiameterMoments
+{
+    void add(Real count, Real diameter)
+    {
+        for (auto& moment : moments)
+        {
+            count *= diameter;
+            moment += count;
+        }
+    }
+
+    [[nodiscard]] Real area() const { return std::numbers::pi_v<Real> * moments[1].value(); }
+
+    void populate(QbmmGeometryView& view, double cell_volume, Real total_area, Real six_times_volume) const
+    {
+        view.diameter_moment_density[0] = view.number_density;
+        for (std::size_t i = 0; i < moments.size(); ++i)
+            view.diameter_moment_density[i + 1] = positive_double(moments[i].value() / cell_volume);
+        view.area_density = positive_double(total_area / cell_volume);
+        view.d32 = positive_double(six_times_volume / total_area);
+        const auto [minimum, maximum] =
+            std::minmax_element(view.diameter_m.begin(), view.diameter_m.begin() + view.active_atoms);
+        view.min_diameter = *minimum;
+        view.max_diameter = *maximum;
+    }
+
+    std::array<detail::CompensatedSum<Real>, 3> moments{};
+};
 
 std::array<Sum, 4> sum_moments(std::span<const QbmmAtom> atoms)
 {
@@ -226,7 +263,7 @@ QbmmGeometryView qbmm_geometry(const QbmmPopulationSchema& schema, QbmmCellView 
         material_mass += static_cast<long double>(cell.species_moles[s]) * schema.catalog().species()[s].molarMass;
     view.mass_kg = positive_double(material_mass.value());
     view.number_density = positive_double(static_cast<long double>(cell.number) / cell_volume_m3);
-    std::array<Sum, 4> diameter_moments{};
+    DiameterMoments<long double> diameter_moments;
     for (unsigned i = 0; i < view.active_atoms; ++i)
     {
         const auto atom = quadrature.atoms[i];
@@ -236,21 +273,44 @@ QbmmGeometryView qbmm_geometry(const QbmmPopulationSchema& schema, QbmmCellView 
         view.mass_kg_per_bubble[i] = positive_double(mass);
         view.diameter_m[i] = positive_double(diameter);
         view.radius_m[i] = positive_double(diameter / 2);
-        long double term = atom.count;
-        for (std::size_t k = 1; k < diameter_moments.size(); ++k)
-        {
-            term *= diameter;
-            diameter_moments[k] += term;
-        }
+        diameter_moments.add(atom.count, diameter);
     }
-    view.diameter_moment_density[0] = view.number_density;
-    for (std::size_t k = 1; k < diameter_moments.size(); ++k)
-        view.diameter_moment_density[k] = positive_double(diameter_moments[k].value() / cell_volume_m3);
-    const long double area = std::numbers::pi_v<long double> * diameter_moments[2].value();
-    view.area_density = positive_double(area / cell_volume_m3);
-    view.d32 = positive_double(6 * material_mass.value() * *phase_specific_volume_m3_per_kg / area);
-    view.min_diameter = view.diameter_m[0];
-    view.max_diameter = view.diameter_m[view.active_atoms - 1];
+    diameter_moments.populate(view, cell_volume_m3, diameter_moments.area(),
+        6 * material_mass.value() * *phase_specific_volume_m3_per_kg);
+    return view;
+}
+
+QbmmCapillaryGeometryView qbmm_geometry(const QbmmCapillaryFamilyState& state, double cell_volume_m3)
+{
+    positive_double(cell_volume_m3);
+    validate_qbmm_capillary_energy_basis(state.energy_basis);
+    if (state.active_atoms > state.nodes.size())
+        throw std::invalid_argument("QBMM capillary geometry has too many active nodes.");
+    QbmmCapillaryGeometryView view;
+    if (state.active_atoms == 0)
+        return view;
+    if (!std::isfinite(state.surface_tension_N_per_m) || state.surface_tension_N_per_m < 0)
+        throw std::invalid_argument("QBMM capillary geometry needs finite nonnegative surface tension.");
+
+    view.active_atoms = state.active_atoms;
+    view.surface_tension_N_per_m = state.surface_tension_N_per_m;
+    view.mass_kg = positive_double(state.total_mass_kg);
+    view.number_density = positive_double(state.total_count / cell_volume_m3);
+    DiameterMoments<double> diameter_moments;
+    for (unsigned a = 0; a < state.active_atoms; ++a)
+    {
+        const auto& node = state.nodes[a];
+        if (!std::isfinite(node.laplace_pressure_pa) || node.laplace_pressure_pa < 0)
+            throw std::invalid_argument("QBMM capillary geometry needs a finite nonnegative pressure jump.");
+        view.mass_kg_per_bubble[a] = positive_double(node.mass_kg);
+        view.radius_m[a] = positive_double(node.radius_m);
+        view.diameter_m[a] = positive_double(node.diameter_m);
+        view.absolute_pressure_pa[a] = positive_double(node.absolute_pressure_pa);
+        view.laplace_pressure_pa[a] = node.laplace_pressure_pa;
+        view.density_kg_per_m3[a] = positive_double(node.point.density);
+        diameter_moments.add(positive_double(node.count), node.diameter_m);
+    }
+    diameter_moments.populate(view, cell_volume_m3, state.total_area_m2, 6 * state.total_volume_m3);
     return view;
 }
 } // namespace SimpleFluid::Reacting
