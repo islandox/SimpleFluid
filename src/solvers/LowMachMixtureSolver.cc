@@ -449,22 +449,6 @@ double energy_sum(const Solver::CellState& cell)
         energy += phase.internal_energy;
     return energy;
 }
-void validate_capillary_source_packets(std::span<const Solver::CellSources> sources, bool gravity)
-{
-    const auto zero = [](double value) { return value == 0; };
-    const auto empty_material = [&](const auto& row) { return std::ranges::all_of(row, zero); };
-    for (const auto& source : sources)
-        check(std::ranges::all_of(source.species_moles, empty_material) &&
-                  std::ranges::all_of(source.internal_energy, zero) &&
-                  std::ranges::all_of(source.population_number_changes, zero) &&
-                  std::ranges::all_of(source.qbmm_shape_changes,
-                      [](const auto& shape) { return !shape || (shape->H2 == 0 && shape->H3 == 0); }) &&
-                  (gravity ? (source.impulse_parts && source.impulse_parts->other == Solver::Vector{} &&
-                                 source.momentum == source.impulse_parts->body)
-                           : source.momentum == Solver::Vector{}),
-            "Active capillarity permits only the configured gravity impulse before Phase C4.");
-}
-
 class CaloricRangeError final : public std::domain_error
 {
 public:
@@ -484,9 +468,8 @@ CaloricCell recover_enthalpy(const Solver::CellState& transported, std::span<con
     const FrozenInterphasePlan* conditioned_plan = nullptr, std::span<const double> advected_energy = {},
     std::span<double> temperature_resolution = {}, std::span<qbmm_capillary_detail::PressureSeeds> capillary_seeds = {})
 {
-    if (qbmm_detail::active_capillarity(options))
+    if (!conditioned_plan && qbmm_detail::active_capillarity(options))
     {
-        check(!conditioned_plan, "Pressure-conditioned sources with active capillarity require Phase C4.");
         try
         {
             auto recovered = qbmm_capillary_detail::recover_work(
@@ -503,6 +486,8 @@ CaloricCell recover_enthalpy(const Solver::CellState& transported, std::span<con
     CaloricCell result{transported, std::vector<double>(transported.phases.size()), 0, 0, 0};
     if (conditioned_plan)
     {
+        check(bool(conditioned_plan->capillary) == qbmm_detail::active_capillarity(options),
+            "Conditioned thermal plan must retain the active capillary binding.");
         PressureConditionedThermalEvaluation evaluated;
         try
         {
@@ -523,6 +508,11 @@ CaloricCell recover_enthalpy(const Solver::CellState& transported, std::span<con
         result.roundoff = evaluated.empty_phase_energy_roundoff;
         result.work_magnitude = evaluated.work_magnitude;
         result.pressure_operands = evaluated.pressure_operands;
+        if (conditioned_plan->capillary)
+        {
+            result.viscosities = evaluated.viscosities;
+            result.caloric_scales = evaluated.caloric_scales;
+        }
         result.conditioned = std::move(evaluated);
         return result;
     }
@@ -2278,8 +2268,6 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
         [&]
         {
             qbmm_detail::validate_capability(d->options, mesh, ale != nullptr, force);
-            if (capillary)
-                validate_capillary_source_packets(fixed_sources, false);
             check(bool(linear_geometry) == (ale && linear),
                 "Moving linear QBMM requires both accepted and trial geometry for stage reconstruction.");
             check(!forced_explicit_family || (coherent_qbmm && d->active_qbmm_controller),
@@ -2980,17 +2968,6 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                     {
                         if (callback_error)
                             std::rethrow_exception(callback_error);
-                        if (capillary)
-                        {
-                            check(!evaluated.thermal_receipt && evaluated.fourier_thermal_stages.empty() &&
-                                      evaluated.fourier_gross_resolution.empty(),
-                                "Thermal sources with active capillarity require Phase C4.");
-                            validate_capillary_source_packets(evaluated.sources, force.has_value());
-                            for (const auto& cell : evaluated.qbmm_cells)
-                                for (const auto& receipt : cell)
-                                    check(!receipt || receipt->events.empty(),
-                                        "QBMM population events with active capillarity require Phase C4.");
-                        }
                         source_stage_detail::validate_packets(evaluated.sources, nc, np, ns);
                         source_stage_detail::validate_events(evaluated.gross_events, nc);
                         check(evaluated.fourier_gross_resolution.empty() ||
@@ -3024,7 +3001,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                                 "Conditioned source replaced its configured law object within one preview.");
                             conditioned_thermal_detail::validate_batch(*evaluated.thermal_receipt,
                                 SourceStageContext{last_transport, thermodynamic_guess, mesh}, evaluated.sources,
-                                bool(d->options.qbmm_bulk_gas_pool));
+                                d->options, evaluated.qbmm_cells);
                             thermal_signature =
                                 conditioned_thermal_detail::signature(*evaluated.thermal_receipt->configuration);
                             check(thermal_signature.size() <= size_t(std::numeric_limits<int>::max()),
@@ -3110,7 +3087,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                                 source_options.source_relative_tolerance, evaluated.fourier_gross_resolution,
                                 previous_fourier_resolution, mesh, evaluated.gross_channel_metadata);
                             source_residual = source_stage_detail::source_error(sources, previous_sources,
-                                last_transport, thermodynamic_guess, accepted, source_options);
+                                last_transport, thermodynamic_guess, accepted, source_options, new_caloric_scales,
+                                old_caloric_scales);
                             transport_residual =
                                 source_stage_detail::transport_error(last_transport, *previous_transport,
                                     thermodynamic_guess, accepted, d->options, new_caloric_scales, old_caloric_scales);
@@ -3159,7 +3137,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                             const bool qbmm_bound = !qbmm_families.empty() && qbmm_families[a];
                             auto& cell = trial.cells[c];
                             auto& phase = cell.phases[a];
-                            const bool material_plan_owns_stock = d->options.qbmm_bulk_gas_pool && thermal_batch;
+                            const bool material_plan_owns_stock =
+                                (d->options.qbmm_bulk_gas_pool || capillary) && thermal_batch;
                             if (coherent_qbmm && qbmm_bound)
                             {
                                 const auto& endpoint = *qbmm_cells[c][a];

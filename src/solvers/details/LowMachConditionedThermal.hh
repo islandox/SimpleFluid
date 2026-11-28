@@ -1,6 +1,7 @@
 /** Private flow metadata and reference-independent conditioned thermal convergence. */
 #pragma once
 #include "solvers/LowMachMixtureSolver.hh"
+#include "solvers/details/LowMachQbmmState.hh"
 #include "solvers/details/LowMachSourceStage.hh"
 #include "utils/CompensatedSum.hh"
 #include <iomanip>
@@ -57,10 +58,12 @@ SIMPLEFLUID_SOLVERS_LOCAL inline std::string signature(const InterphaseConfigura
     return out.str();
 }
 SIMPLEFLUID_SOLVERS_LOCAL inline void validate_batch(const PressureConditionedThermalBatch& batch,
-    const Flow::SourceStageContext& context, std::span<const Flow::CellSources> sources,
-    bool authoritative_material = false)
+    const Flow::SourceStageContext& context, std::span<const Flow::CellSources> sources, const Flow::Options& options,
+    const Flow::QbmmSourceCells& qbmm_cells)
 {
     using source_stage_detail::require;
+    const bool capillary = qbmm_detail::active_capillarity(options);
+    const bool authoritative_material = options.qbmm_bulk_gas_pool || capillary;
     require(batch.configuration && batch.source == identity(context.transport) &&
                 batch.cells.size() == context.transport.cells.size() && sources.size() == batch.cells.size(),
         "Conditioned thermal batch identity/owned rows differ from its exact transport receipt.");
@@ -73,6 +76,40 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_batch(const PressureConditionedTh
         require(plan.pre_moles.size() == np && plan.final_moles.size() == np && plan.raw_static_energy.size() == np &&
                     plan.amounts.size() == batch.configuration->stages.size(),
             "Conditioned cell plan phase/event layout differs.");
+        require(
+            bool(plan.capillary) == capillary, "Conditioned thermal plan must retain the active capillary binding.");
+        if (plan.capillary)
+        {
+            const auto& bindings = plan.capillary->families;
+            require(bindings.size() == np, "Conditioned capillary family layout differs.");
+            for (size_t a = 0; a < np; ++a)
+            {
+                require(bool(bindings[a]) == qbmm_detail::active_capillary_family(options, a),
+                    "Conditioned capillary plan bound the wrong phase.");
+                if (!bindings[a])
+                    continue;
+                const auto& binding = *bindings[a];
+                const auto& before = context.transport.cells[c].phases[a];
+                require(binding.schema == options.qbmm_families[a] &&
+                            binding.law == options.qbmm_surface_tension_laws[a] &&
+                            before.population_number == binding.initial_count &&
+                            before.qbmm_shape == binding.initial_shape && before.moles == plan.pre_moles[a],
+                    "Conditioned capillary anchor differs from its immutable transported family.");
+                double count = binding.initial_count;
+                auto shape = binding.initial_shape;
+                for (const auto& step : plan.capillary->steps)
+                    for (const auto& endpoint : step.endpoints)
+                        if (endpoint.phase == a)
+                        {
+                            count = endpoint.count;
+                            shape = endpoint.shape;
+                        }
+                const auto& accepted = qbmm_cells.at(c).at(a);
+                require(accepted && count == accepted->final_count && shape == accepted->final_shape &&
+                            plan.final_moles[a] == accepted->final_moles,
+                    "Conditioned capillary endpoint differs from its constructive source receipt.");
+            }
+        }
         validate_interphase_configuration(*batch.configuration, context.thermodynamic_trial.cells.at(c).phases);
         const auto validate_reservoirs = [&](const auto& reservoirs)
         {

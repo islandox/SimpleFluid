@@ -1,11 +1,10 @@
 // Included in the controller's anonymous namespace.
-void validate_capillary_controller(const Solver& flow, const ReactingMixtureOptions& options)
+bool capillary_transport_only(const Solver& flow, const ReactingMixtureOptions& options)
 {
-    if (qbmm_detail::active_capillarity(flow.options()))
-        require(options.mechanism->reactions().empty() && !options.source && !options.partition_heat &&
-                    !options.interphase && !options.qbmm_population && !options.population_events &&
-                    options.face_transport.empty() && options.qbmm_source_substep_relative_tolerance == 0,
-            "The nonzero capillary QBMM controller accepts only an empty mechanism and optional body acceleration.");
+    return qbmm_detail::active_capillarity(flow.options()) && options.mechanism->reactions().empty() &&
+           !options.source && !options.partition_heat && !options.interphase && !options.qbmm_population &&
+           !options.population_events && options.face_transport.empty() &&
+           options.qbmm_source_substep_relative_tolerance == 0;
 }
 
 std::shared_ptr<const InterphaseConfiguration> configure_qbmm_sources(
@@ -125,7 +124,13 @@ std::shared_ptr<const InterphaseConfiguration> configure_qbmm_sources(
                                     provider.laws, [&](const auto& law) { return law->metadata == declared; }),
                         "A declared population law needs a matching evaluator or the integrated provider adapter.");
     if (!provider.transfers)
+    {
+        if (!thermal && qbmm_detail::active_capillarity(flow.options()))
+            thermal = std::make_shared<const InterphaseConfiguration>(
+                InterphaseConfiguration{{"qbmm-capillary-population", 1, catalog.fingerprint()}, {},
+                    std::vector<std::shared_ptr<const PartialMolarEnthalpyLaw>>(families.size()), {}});
         return thermal;
+    }
     const auto transfers = std::make_shared<InterphaseConfiguration>(*provider.transfers);
     require(transfers->stages.size() == 1 && transfers->stages[0].kind == InterphaseStageKind::Material &&
                 transfers->metadata.schema_fingerprint == catalog.fingerprint() &&
@@ -142,6 +147,9 @@ std::shared_ptr<const InterphaseConfiguration> configure_qbmm_sources(
                     catalog.allows(slot.species, compartment(options.phases[slot.donor], s)) &&
                     catalog.allows(slot.species, compartment(options.phases[slot.recipient], s)),
             "QBMM material slots must link a bound family and a compatible counterpart.");
+        if (qbmm_detail::active_capillary_family(flow.options(), slot.recipient))
+            require(bool(transfers->phase_enthalpy[slot.recipient]),
+                "A capillary QBMM product needs a partial enthalpy law.");
         const auto other = families[slot.donor] ? slot.recipient : slot.donor;
         if (is_pool(other))
         {
@@ -202,6 +210,8 @@ std::shared_ptr<const InterphaseConfiguration> configure_qbmm_sources(
                 "A shared material donor requires the same partial enthalpy law and validity domain across stages.");
         else
             law = supplied;
+        if (qbmm_detail::active_capillary_family(flow.options(), slot.recipient))
+            combined->phase_enthalpy.at(slot.recipient) = transfers->phase_enthalpy.at(slot.recipient);
     }
     if (transfers->caloric_domain)
     {

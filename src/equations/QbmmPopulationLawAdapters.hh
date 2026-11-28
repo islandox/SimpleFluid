@@ -311,8 +311,10 @@ inline void validate_qbmm_implicit_film_species(const QbmmPopulationSchema& fami
                     "QBMM film requires positive finite diameters and nonnegative finite supplied values.");
             if (coefficient == 0)
                 continue;
-            const long double area =
-                std::numbers::pi_v<long double> * diameter * diameter * input.quadrature.atoms[a].count;
+            const auto& capillary_node = input.capillary_nodes[a];
+            const long double area_per_bubble =
+                capillary_node ? capillary_node->area_m2 : std::numbers::pi_v<long double> * diameter * diameter;
+            const long double area = area_per_bubble * input.quadrature.atoms[a].count;
             const long double alpha = dt * static_cast<long double>(coefficient) * area / volume;
             const long double equilibrium_moles = static_cast<long double>(volume) * equilibrium;
             if (!std::isfinite(alpha) || alpha <= 0 || !std::isfinite(equilibrium_moles) ||
