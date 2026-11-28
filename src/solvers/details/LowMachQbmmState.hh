@@ -21,6 +21,19 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void require(bool valid, const char* message)
         throw std::invalid_argument(message);
 }
 
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL inline bool active_capillary_family(
+    const Flow::Options& options, std::size_t phase) noexcept
+{
+    const auto& laws = options.qbmm_surface_tension_laws;
+    return options.qbmm_model.capillarity && phase < laws.size() && laws[phase] && !laws[phase]->identically_zero;
+}
+
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL inline bool active_capillarity(const Flow::Options& options) noexcept
+{
+    return options.qbmm_model.capillarity && std::ranges::any_of(options.qbmm_surface_tension_laws,
+                                                 [](const auto& law) { return law && !law->identically_zero; });
+}
+
 SIMPLEFLUID_SOLVERS_LOCAL inline void validate_configuration(
     const Flow::Options& options, std::span<const std::shared_ptr<const MixtureThermodynamics>> eos)
 {
@@ -42,6 +55,10 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_configuration(
     }
     const auto& families = options.qbmm_families;
     const auto& model = options.qbmm_model;
+    const auto& surface_tension = options.qbmm_surface_tension_laws;
+    validate_qbmm_capillary_energy_basis(options.qbmm_capillary_energy_basis);
+    require(model.capillarity ? !families.empty() && surface_tension.size() == eos.size() : surface_tension.empty(),
+        "QBMM capillarity requires bound families and an EOS-indexed surface-tension law layout.");
     const bool kinetic = uses_qbmm_kinetic_transport(model);
     const bool linear = uses_qbmm_linear_transport(model);
     const auto& pool = options.qbmm_bulk_gas_pool;
@@ -80,13 +97,28 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_configuration(
         const auto& family = families[a];
         require(!kinetic || bool(node_laws[a]) == bool(family),
             "Kinetic QBMM requires one node-slip law per bound family.");
+        const auto& role = options.phase_roles[a];
+        if (model.capillarity)
+        {
+            require(bool(surface_tension[a]) == bool(families[a]),
+                "QBMM capillarity requires one explicit surface-tension law per bound family only.");
+            require(role.role != Flow::PhaseRole::DispersedGas || bool(families[a]),
+                "QBMM capillarity excludes unbound count-only dispersed phases.");
+        }
         if (!family)
             continue;
-        const auto& role = options.phase_roles[a];
         require(role.role == Flow::PhaseRole::DispersedGas && role.identity == family->population() && eos[a] &&
                     eos[a]->kind() == EOSKind::Gas &&
                     eos[a]->catalog().fingerprint() == family->catalog().fingerprint(),
             "A native QBMM family must bind to its named dispersed-gas EOS phase and ordered catalog.");
+        if (model.capillarity)
+        {
+            const auto& law = *surface_tension[a];
+            const auto& bounds = eos[a]->bounds();
+            require(std::max(law.minimum_temperature_K, bounds.minimum_temperature) <=
+                        std::min(law.maximum_temperature_K, bounds.maximum_temperature),
+                "A QBMM surface-tension law and its EOS require overlapping temperature intervals.");
+        }
         const auto& declared = family->closure_versions().laws;
         require(pool || std::ranges::none_of(declared, qbmm_uses_bulk_gas_pool),
             "QBMM BulkGas pool law contracts require an enabled pool binding.");
@@ -124,8 +156,12 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_capability(const Flow::Options& o
         "QBMM BulkGas conversion requires NativeImplicit family transport.");
     require(!model.variable_composition && !model.cross_family_coalescence,
         "Native QBMM requires fixed family composition and within-family population events.");
-    require(!model.capillarity && !model.independent_node_temperatures,
-        "Native QBMM requires common pressure and temperature with zero surface tension.");
+    require(!model.independent_node_temperatures, "Native QBMM requires common node temperature.");
+    require(!model.capillarity || (!moving && !model.bulk_gas_conversion &&
+                                      model.family_transport == QbmmModelOptions::FamilyTransport::NativeImplicit),
+        "QBMM capillarity requires fixed-mesh NativeImplicit transport without BulkGas conversion.");
+    require(!active_capillarity(options) || !options.caloric_domain_provider,
+        "Nonzero QBMM capillarity excludes the affine caloric domain provider.");
     const auto validate_force = [axial_kinetic](const Flow::Vector& acceleration)
     {
         require(std::isfinite(acceleration.x) && std::isfinite(acceleration.y) && std::isfinite(acceleration.z),

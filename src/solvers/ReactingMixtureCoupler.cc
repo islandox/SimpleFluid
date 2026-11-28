@@ -1418,8 +1418,91 @@ struct SourceEngine
         }
     }
 
+    Prepared prepare_capillary(const Solver::SourceStageContext& context, std::span<size_t> schedule) const
+    {
+        Prepared prepared;
+        collective_detail::collective_local_validation(context.mesh, "Capillary QBMM transport-only source receipt",
+            [&]
+            {
+                const auto& catalog = options.mechanism->catalog();
+                const auto& families = flow->options().qbmm_families;
+                const auto& transport = context.transport;
+                const auto nc = transport.cells.size(), np = families.size(), ns = catalog.species().size();
+                require(schedule.empty() && nc == context.mesh.num_owned_cells() &&
+                            nc == context.thermodynamic_trial.cells.size(),
+                    "Capillary QBMM source receipts require the actual owned transport layout.");
+
+                Faces::LocalSourceAccumulator sums;
+                sums.reset(nc, np, ns);
+                auto& result = prepared.result;
+                result.gross_channel_metadata = gross_event_channels();
+                const auto width = result.gross_channel_metadata.size();
+                result.gross_events.resize(nc);
+                result.qbmm_cells.resize(nc);
+                prepared.ledgers.resize(nc);
+                prepared.population_events.resize(nc);
+                prepared.post_faces.reserve(nc);
+                for (size_t c = 0; c < nc; ++c)
+                {
+                    auto cell = context.thermodynamic_trial.cells[c];
+                    const auto& transported = transport.cells[c].phases;
+                    require(transported.size() == np && cell.phases.size() == np,
+                        "Capillary QBMM source receipt phase layout differs from transport.");
+                    auto& receipts = result.qbmm_cells[c];
+                    receipts.resize(np);
+                    auto& numbers = prepared.population_events[c];
+                    numbers.transported_numbers.resize(np);
+                    numbers.births.resize(np);
+                    numbers.deaths.resize(np);
+                    numbers.changes.resize(np);
+                    numbers.source_stage = transport.stage;
+                    numbers.schema_fingerprint = catalog.fingerprint();
+                    for (size_t p = 0; p < np; ++p)
+                    {
+                        const auto& phase = transported[p];
+                        cell.phases[p].moles = phase.moles;
+                        numbers.transported_numbers[p] = phase.population_number;
+                        if (families[p])
+                        {
+                            require(phase.population_number && phase.qbmm_shape,
+                                "Capillary QBMM transport must retain family count and shape.");
+                            auto& receipt = receipts[p].emplace();
+                            receipt.final_moles = phase.moles;
+                            receipt.final_count = *phase.population_number;
+                            receipt.final_shape = *phase.qbmm_shape;
+                            receipt.family_fingerprint = families[p]->fingerprint();
+                        }
+                    }
+                    numbers.final_numbers = numbers.transported_numbers;
+                    const auto& stock = prepared.post_faces.emplace_back(species(cell));
+                    auto& ledger = prepared.ledgers[c];
+                    ledger.chemicalChange = CellSpeciesState(catalog);
+                    for (const auto& family : stock.dispersedPopulations)
+                        ledger.chemicalChange.dispersedPopulations.push_back({family.id, std::vector<double>(ns)});
+                    ledger.externalChange = ledger.chemicalChange;
+                    result.gross_events[c] = gross_events(ledger);
+                }
+                if (options.body_acceleration)
+                    add_body_impulse(transport, prepared.post_faces, sums, result.gross_events);
+                result.sources = sums.finalize();
+                for (size_t c = 0; c < nc; ++c)
+                {
+                    result.gross_events[c].resize(width);
+                    auto& source = result.sources[c];
+                    source.population_number_changes.resize(np);
+                    source.qbmm_shape_changes.resize(np);
+                    for (size_t p = 0; p < np; ++p)
+                        if (families[p])
+                            source.qbmm_shape_changes[p].emplace();
+                }
+            });
+        return prepared;
+    }
+
     Prepared prepare(const Solver::SourceStageContext& context, std::span<size_t> schedule) const
     {
+        if (qbmm_detail::active_capillarity(flow->options()))
+            return prepare_capillary(context, schedule);
         std::vector<const Faces::LowMachFaceTransportAdapter*> ordered;
         std::function<void(const Solver::SourceStageContext&, Faces::LocalChemistryStage&)> local_prepare;
         Faces::PostFaceLocalStage interphase_stage;
@@ -1765,6 +1848,7 @@ struct ReactingMixtureCoupler::Implementation
                     "A reaction source needs an explicit identity and a positive immutable revision.");
                 qbmm_detail::validate_capability(
                     flow->options(), mesh, bool(options.planar_motion), options.body_acceleration);
+                validate_capillary_controller(*flow, options);
                 require(flow->initialized(), "Initialize low-Mach flow before constructing its reaction controller.");
                 if (options.planar_motion)
                 {
@@ -2018,6 +2102,17 @@ struct ReactingMixtureCoupler::Implementation
                 }
                 if (const auto& pool = flow->options().qbmm_bulk_gas_pool)
                     signature << ":qbmm-bulk-gas-conversion-v1:" << pool->fingerprint();
+                if (flow->options().qbmm_model.capillarity)
+                {
+                    const auto& flow_options = flow->options();
+                    signature << ":qbmm-capillary-v1:" << static_cast<int>(flow_options.qbmm_capillary_energy_basis)
+                              << ':' << flow_options.qbmm_surface_tension_laws.size();
+                    for (const auto& law : flow_options.qbmm_surface_tension_laws)
+                    {
+                        const auto encoded = law ? surface_tension_law_signature(*law) : std::string{};
+                        signature << ':' << encoded.size() << ':' << encoded;
+                    }
+                }
                 signature << ":qbmm:" << bool(options.qbmm_population);
                 if (options.qbmm_population)
                 {
@@ -2117,8 +2212,8 @@ struct ReactingMixtureCoupler::Implementation
             motion = std::shared_ptr<Solver::PlanarMotion>(storage, storage->value);
         }
         const bool legacy_compatible =
-            !flow->options().qbmm_bulk_gas_pool && !options.planar_motion && !options.body_acceleration &&
-            options.qbmm_source_substep_relative_tolerance == 0 &&
+            !flow->options().qbmm_bulk_gas_pool && !flow->options().qbmm_model.capillarity && !options.planar_motion &&
+            !options.body_acceleration && options.qbmm_source_substep_relative_tolerance == 0 &&
             (!options.qbmm_population ||
                 (options.qbmm_population->laws.empty() && !options.qbmm_population->evaluate_joint)) &&
             flow->options().qbmm_model.velocity == QbmmModelOptions::Velocity::SharedCarrier &&
