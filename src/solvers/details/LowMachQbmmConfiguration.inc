@@ -1,4 +1,13 @@
 // Included in the controller's anonymous namespace.
+void validate_capillary_controller(const Solver& flow, const ReactingMixtureOptions& options)
+{
+    if (qbmm_detail::active_capillarity(flow.options()))
+        require(options.mechanism->reactions().empty() && !options.source && !options.partition_heat &&
+                    !options.interphase && !options.qbmm_population && !options.population_events &&
+                    options.face_transport.empty() && options.qbmm_source_substep_relative_tolerance == 0,
+            "The nonzero capillary QBMM controller accepts only an empty mechanism and optional body acceleration.");
+}
+
 std::shared_ptr<const InterphaseConfiguration> configure_qbmm_sources(
     const Solver& flow, ReactingMixtureOptions& options)
 {
