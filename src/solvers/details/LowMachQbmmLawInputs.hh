@@ -5,6 +5,7 @@
 
 #include "equations/QbmmLawInputs.hh"
 #include "solvers/details/LowMachQbmmExplicitTransport.hh"
+#include "solvers/details/LowMachQbmmState.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <numeric>
@@ -81,6 +82,17 @@ SIMPLEFLUID_SOLVERS_LOCAL inline QbmmCellView kinetic_cell_view(
 {
     return {family.population(), family.catalog().fingerprint(), cell.phases.at(phase).moles,
         cell.phase_numbers.at(phase).value(), cell.qbmm_shape.at(phase).value(), family.fingerprint()};
+}
+
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL inline QbmmCapillaryFamilyState capillary_family(const Flow::Options& options,
+    const Flow::CellState& cell, std::size_t phase, double temperature, double pressure,
+    std::array<QbmmCapillaryBranchOptions, 2> branches = {})
+{
+    const auto& family = *options.qbmm_families.at(phase);
+    const auto& eos = *cell.phases.at(phase).thermodynamics;
+    return solve_qbmm_capillary_family(family, kinetic_cell_view(family, cell, phase), eos,
+        *options.qbmm_surface_tension_laws.at(phase), temperature, pressure, branches,
+        options.qbmm_capillary_energy_basis);
 }
 
 /** One physical mean for source inputs, property gates and callback-free endpoint reports. */
@@ -382,7 +394,11 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_transport_gates(const Flow::Optio
     if (!recovered_volumes.empty() && recovered_volumes.size() != cell.phases.size())
         throw std::invalid_argument("Native transport law recovered volume layout differs from physical phases.");
     std::vector<double> volumes(cell.phases.size()), specific_volumes(cell.phases.size());
+    std::vector<std::optional<QbmmCapillaryFamilyState>> capillary;
+    if (qbmm_detail::active_capillarity(options))
+        capillary.resize(cell.phases.size());
     double gas_volume = 0;
+    KineticSum capillary_gas_volume;
     std::optional<std::vector<double>> liquid_concentrations;
     std::optional<double> liquid_temperature;
     for (std::size_t p = 0; p < cell.phases.size(); ++p)
@@ -393,6 +409,14 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_transport_gates(const Flow::Optio
         const bool gas = phase.thermodynamics->kind() == EOSKind::Gas;
         if (!gas && liquid != p)
             continue;
+        if (qbmm_detail::active_capillary_family(options, p))
+        {
+            auto& family = capillary[p];
+            family = capillary_family(options, cell, p, phase.temperature, phase.absolute_pressure);
+            volumes[p] = family->total_volume_m3;
+            capillary_gas_volume += volumes[p];
+            continue;
+        }
         const double total_moles = std::accumulate(phase.moles.begin(), phase.moles.end(), 0.);
         if (total_moles == 0)
             continue;
@@ -417,13 +441,20 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_transport_gates(const Flow::Optio
         if (!std::isfinite(volumes[p]) || volumes[p] <= 0)
             throw std::invalid_argument("Native law input physical phase volume is not representable.");
         if (gas)
-            gas_volume += volumes[p];
+        {
+            if (capillary.empty())
+                gas_volume += volumes[p];
+            else
+                capillary_gas_volume += volumes[p];
+        }
         else
         {
             liquid_concentrations = qbmm_phase_concentrations(phase.moles, volumes[p]);
             liquid_temperature = phase.temperature;
         }
     }
+    if (!capillary.empty())
+        gas_volume = capillary_gas_volume.value();
     for (std::size_t p = 0; p < families.size(); ++p)
     {
         const auto active = [&](const auto& law) { return active_gate(p, law); };
@@ -431,15 +462,17 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_transport_gates(const Flow::Optio
             continue;
         const auto& family = *families[p];
         const auto& phase = cell.phases.at(p);
-        const QbmmCellView view{family.population(), family.catalog().fingerprint(), phase.moles,
-            cell.phase_numbers.at(p).value(), cell.qbmm_shape.at(p).value(), family.fingerprint()};
+        const auto view = kinetic_cell_view(family, cell, p);
         const auto quadrature = invert_qbmm_moments(qbmm_cell_moments(family, view));
         const std::optional<double> specific_volume =
             volumes[p] > 0 ? std::optional<double>(specific_volumes[p]) : std::nullopt;
         const auto drift = mean_drift_velocity(cell, p);
+        const QbmmGeometryView geometry = !capillary.empty() && capillary[p]
+                                              ? qbmm_geometry(*capillary[p], bulk_volume_m3)
+                                              : qbmm_geometry(family, view, bulk_volume_m3, specific_volume);
         const auto inputs = make_qbmm_law_inputs(family,
-            {quadrature, qbmm_geometry(family, view, bulk_volume_m3, specific_volume), phase.moles, bulk_volume_m3,
-                volumes[p], phase.absolute_pressure, phase.temperature, time_step_s,
+            {quadrature, geometry, phase.moles, bulk_volume_m3, volumes[p], phase.absolute_pressure, phase.temperature,
+                time_step_s,
                 (kinetic ? kinetic_gas_fraction(cell, recovered_volumes, bulk_volume_m3) : gas_volume / bulk_volume_m3),
                 liquid_concentrations, liquid_temperature,
                 {drift.component(0), drift.component(1), drift.component(2)}});

@@ -380,8 +380,8 @@ struct SIMPLEFLUID_SOLVERS_LOCAL CaloricReference
     long double energy = 0, capacity = 0;
     bool available = false;
 };
-SIMPLEFLUID_SOLVERS_LOCAL inline CaloricReference caloric_reference(
-    const Flow::TransportPhaseInventory& transported, const PhaseThermalState& guess, const PhaseThermalState& accepted)
+SIMPLEFLUID_SOLVERS_LOCAL inline CaloricReference caloric_reference(const Flow::TransportPhaseInventory& transported,
+    const PhaseThermalState& guess, const PhaseThermalState& accepted, std::optional<double> recovered_capacity = {})
 {
     const auto& catalog = guess.thermodynamics->catalog();
     const auto guess_mass = mass(guess.moles, catalog), accepted_mass = mass(accepted.moles, catalog);
@@ -392,18 +392,23 @@ SIMPLEFLUID_SOLVERS_LOCAL inline CaloricReference caloric_reference(
     if (!phase)
         return {};
     const long double phase_mass = phase == &guess ? guess_mass : accepted_mass;
-    long double total = 0;
-    for (const double n : phase->moles)
-        total += n;
-    std::vector<double> x;
-    x.reserve(phase->moles.size());
-    for (const double n : phase->moles)
-        x.push_back(static_cast<double>(static_cast<long double>(n) / total));
-    const auto point = phase->thermodynamics->evaluate(phase->temperature, phase->absolute_pressure, x);
     CaloricReference result;
     result.energy = stage_mass > 0 ? static_cast<long double>(transported.internal_energy) / stage_mass
                                    : static_cast<long double>(phase->internal_energy) / phase_mass;
-    result.capacity = phase_mass * phase->temperature * point.internal_energy_temperature;
+    if (recovered_capacity)
+        result.capacity = *recovered_capacity;
+    else
+    {
+        long double total = 0;
+        for (const double n : phase->moles)
+            total += n;
+        std::vector<double> x;
+        x.reserve(phase->moles.size());
+        for (const double n : phase->moles)
+            x.push_back(static_cast<double>(static_cast<long double>(n) / total));
+        const auto point = phase->thermodynamics->evaluate(phase->temperature, phase->absolute_pressure, x);
+        result.capacity = phase_mass * phase->temperature * point.internal_energy_temperature;
+    }
     result.available = true;
     require(std::isfinite(result.energy) && std::isfinite(result.capacity) && result.capacity > 0,
         "Source-stage caloric reference/capacity is invalid.");
@@ -468,7 +473,8 @@ SIMPLEFLUID_SOLVERS_LOCAL inline double source_error(std::span<const Flow::CellS
 }
 SIMPLEFLUID_SOLVERS_LOCAL inline double transport_error(const Flow::TransportSnapshot& current,
     const Flow::TransportSnapshot& previous, const Flow::State& guess, const Flow::State& accepted,
-    const Flow::Options& options)
+    const Flow::Options& options, std::span<const std::vector<double>> guess_capacities = {},
+    std::span<const std::vector<double>> accepted_capacities = {})
 {
     require(current.cells.size() == previous.cells.size() &&
                 current.accepted_generation == previous.accepted_generation &&
@@ -493,7 +499,11 @@ SIMPLEFLUID_SOLVERS_LOCAL inline double transport_error(const Flow::TransportSna
                 maximum = std::max(maximum,
                     normalized(static_cast<long double>(now.moles[s]) - old.moles[s],
                         std::max(std::abs(now.moles[s]), std::abs(old.moles[s])), options.source_relative_tolerance));
-            const auto reference = caloric_reference(now, guess.cells[c].phases[a], accepted.cells[c].phases[a]);
+            const auto& guess_phase = guess.cells[c].phases[a];
+            std::optional<double> capacity;
+            if (!guess_capacities.empty())
+                capacity = guess_phase.temperature > 0 ? guess_capacities[c][a] : accepted_capacities[c][a];
+            const auto reference = caloric_reference(now, guess_phase, accepted.cells[c].phases[a], capacity);
             const long double delta_mass = mass(now.moles, catalog) - mass(old.moles, catalog);
             const long double delta_energy = static_cast<long double>(now.internal_energy) - old.internal_energy;
             if (reference.available)
@@ -544,8 +554,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline double thermal_error(
                 maximum = std::max(maximum,
                     normalized(static_cast<long double>(now.absolute_pressure) - old.absolute_pressure,
                         std::max(now.absolute_pressure, old.absolute_pressure), options.thermal_relative_tolerance));
-                // This draft has no capillary pressure-offset model. Later radius
-                // integration must replace this common-phase-pressure identity.
+                // The stored pressure is the carrier pressure, including for phases with a node EOS pressure jump.
                 const long double actual =
                     static_cast<long double>(current.thermodynamic_pressure) + current.cells[c].mechanical_pressure;
                 const long double prior =

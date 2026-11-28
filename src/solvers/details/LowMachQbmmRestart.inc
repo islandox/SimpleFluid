@@ -1260,6 +1260,8 @@ std::vector<std::byte> LowMachMixtureSolver::serialize_qbmm_restart_impl(const P
     const ControllerRestartDiagnostics* controller_diagnostics) const
 {
     const auto& mesh = *d->mesh;
+    collective_detail::collective_local_validation(mesh, "Portable QBMM restart closure",
+        [&] { check(!d->options.qbmm_model.capillarity, "Portable QBMM restart does not support capillarity."); });
     const auto& state = d->accepted;
     const bool kinetic = uses_qbmm_kinetic_transport(d->options.qbmm_model);
     const bool linear = uses_qbmm_linear_transport(d->options.qbmm_model);
@@ -1572,6 +1574,8 @@ void LowMachMixtureSolver::restore_qbmm_restart_impl(std::span<const std::byte> 
 {
     require_controller(controller);
     const auto& mesh = *d->mesh;
+    collective_detail::collective_local_validation(mesh, "Portable QBMM restart closure",
+        [&] { check(!d->options.qbmm_model.capillarity, "Portable QBMM restart does not support capillarity."); });
     const bool kinetic = uses_qbmm_kinetic_transport(d->options.qbmm_model);
     const bool linear = uses_qbmm_linear_transport(d->options.qbmm_model);
     const bool explicit_family = kinetic || linear;
@@ -2096,6 +2100,7 @@ void LowMachMixtureSolver::restore_qbmm_checkpoint(const LowMachMixtureSolver& p
     collective_detail::collective_local_validation(mesh, "Count-only checkpoint migration authority",
         [&]
         {
+            check(!d->options.qbmm_model.capillarity, "Count-only QBMM migration does not support capillarity.");
             check(prior.initialized && prior.options.qbmm_families.empty() && !d->options.qbmm_families.empty() &&
                       saved.owner == &previous && !saved.ale_geometry && d->logical_geometry == 0 &&
                       prior.logical_geometry == d->logical_geometry && saved.logical_geometry == prior.logical_geometry,

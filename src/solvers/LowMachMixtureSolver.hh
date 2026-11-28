@@ -4,6 +4,7 @@
 #pragma once
 #include "equations/LowMachPressureEquation.hh"
 #include "equations/PressureConditionedThermal.hh"
+#include "equations/QbmmCapillaryThermodynamics.hh"
 #include "equations/QbmmPopulationEvents.hh"
 #include "equations/QbmmPopulationSchema.hh"
 #include "equations/ReactingThermodynamics.hh"
@@ -101,6 +102,9 @@ public:
         std::vector<std::optional<ThermalLawIdentity>> qbmm_eos_law_identities;
         std::optional<ThermalLawIdentity> qbmm_mixture_viscosity_identity; ///< Binds supplied viscosity in forced restart.
         std::shared_ptr<const QbmmBulkGasPoolBinding> qbmm_bulk_gas_pool;
+        std::vector<std::shared_ptr<const SurfaceTensionLaw>>
+            qbmm_surface_tension_laws; ///< EOS-indexed when enabled, with one law per bound family.
+        QbmmCapillaryEnergyBasis qbmm_capillary_energy_basis = QbmmCapillaryEnergyBasis::MechanicalGasInternalEnergy;
     };
     struct QbmmKineticClosure
     {

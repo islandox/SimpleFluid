@@ -87,8 +87,8 @@ double qbmm_report_mass_moment_density(double fraction, int exponent)
                : unavailable;
 }
 
-Solver::QbmmCellFamilyReport qbmm_cell_report(const QbmmPopulationSchema& family, const Solver::CellState& cell,
-    std::size_t phase_index, double phase_mass, double bulk_volume)
+Solver::QbmmCellFamilyReport qbmm_cell_report(const Solver::Options& options, const QbmmPopulationSchema& family,
+    const Solver::CellState& cell, std::size_t phase_index, double phase_mass, double bulk_volume)
 {
     Solver::QbmmCellFamilyReport report;
     const auto& phase = cell.phases[phase_index];
@@ -127,21 +127,34 @@ Solver::QbmmCellFamilyReport qbmm_cell_report(const QbmmPopulationSchema& family
         scale_fraction_power *= scale_fraction;
     }
     std::optional<double> specific_volume;
+    const bool capillary = qbmm_detail::active_capillary_family(options, phase_index);
+    if (capillary)
+    {
+        const auto solved = qbmm_native_law_detail::capillary_family(
+            options, cell, phase_index, phase.temperature, phase.absolute_pressure);
+        report.phase_volume_m3 = solved.total_volume_m3;
+        report.geometry = qbmm_geometry(solved, bulk_volume);
+    }
     if (number > 0)
     {
         const double density =
-            phase.thermodynamics->evaluate(phase.temperature, phase.absolute_pressure, fractions(phase)).density;
+            capillary
+                ? qbmm_report_quotient(
+                      phase_mass, report.phase_volume_m3, "QBMM report capillary phase density is not representable.")
+                : phase.thermodynamics->evaluate(phase.temperature, phase.absolute_pressure, fractions(phase)).density;
         report.phase_density_kg_per_m3 = density;
         report.temperature_K = phase.temperature;
         const bool kinetic = !cell.qbmm_kinetic_eos_volumes.empty();
-        report.phase_volume_m3 =
-            kinetic ? cell.qbmm_kinetic_eos_volumes.at(phase_index)
-                    : qbmm_report_quotient(phase_mass, density, "QBMM report phase volume is not representable.");
+        if (!capillary)
+            report.phase_volume_m3 =
+                kinetic ? cell.qbmm_kinetic_eos_volumes.at(phase_index)
+                        : qbmm_report_quotient(phase_mass, density, "QBMM report phase volume is not representable.");
         report.phase_fraction = qbmm_report_quotient(
             report.phase_volume_m3, bulk_volume, "QBMM report phase fraction is not representable.");
-        specific_volume =
-            kinetic ? qbmm_native_law_detail::kinetic_specific_volume(phase, report.phase_volume_m3)
-                    : qbmm_report_quotient(1, density, "QBMM report phase specific volume is not representable.");
+        if (!capillary)
+            specific_volume =
+                kinetic ? qbmm_native_law_detail::kinetic_specific_volume(phase, report.phase_volume_m3)
+                        : qbmm_report_quotient(1, density, "QBMM report phase specific volume is not representable.");
         auto& concentrations = report.phase_concentration_mol_per_m3.emplace();
         concentrations.reserve(phase.moles.size());
         for (double moles : phase.moles)
@@ -150,7 +163,8 @@ Solver::QbmmCellFamilyReport qbmm_cell_report(const QbmmPopulationSchema& family
     }
     if (report.quadrature.valid())
     {
-        report.geometry = qbmm_geometry(family, view, bulk_volume, specific_volume);
+        if (!capillary)
+            report.geometry = qbmm_geometry(family, view, bulk_volume, specific_volume);
         report.closure_evaluated = number > 0;
     }
     return report;
@@ -382,14 +396,15 @@ std::shared_ptr<const LowMachMixtureSolver::QbmmPublication> LowMachMixtureSolve
     publication->history = QbmmReceiptHistory::Available;
     if (bound_families)
         publication->interval = qbmm_interval(trial);
-    const bool forced = forced_planar ||
-        ((uses_qbmm_explicit_transport(d->options.qbmm_model) || d->options.qbmm_bulk_gas_pool) &&
-            trial.statistics.body_acceleration_m_per_s2.has_value());
+    const bool forced =
+        forced_planar || ((uses_qbmm_explicit_transport(d->options.qbmm_model) || d->options.qbmm_bulk_gas_pool ||
+                              qbmm_detail::active_capillarity(d->options)) &&
+                             trial.statistics.body_acceleration_m_per_s2.has_value());
     const bool axial_kinetic = qbmm_detail::uses_axial_kinetic_transport(d->options, *d->mesh);
     const bool planar_linear = trial.ale_geometry && uses_qbmm_linear_transport(d->options.qbmm_model);
     const bool tvd_mc = d->options.qbmm_model.linear_slope_limiter == QbmmModelOptions::LinearSlopeLimiter::TvdMc;
-    const bool retains_controller = planar_linear || d->options.qbmm_bulk_gas_pool ||
-                                    ((axial_kinetic || tvd_mc) && controller_diagnostics);
+    const bool retains_controller =
+        planar_linear || d->options.qbmm_bulk_gas_pool || ((axial_kinetic || tvd_mc) && controller_diagnostics);
     if (forced || (retains_controller && d->active_qbmm_controller))
     {
         check(controller_diagnostics && controller_diagnostics->saved && d->active_qbmm_controller,
@@ -541,6 +556,7 @@ LowMachMixtureSolver::QbmmReport LowMachMixtureSolver::qbmm_report_impl(const Tr
                     aggregate.applicability_gate_failures.resize(aggregate.law_metadata.size());
                 }
             report.cells.resize(state.cells.size());
+            const bool capillary = qbmm_detail::active_capillarity(d->options);
             for (std::size_t c = 0; c < state.cells.size(); ++c)
             {
                 auto& cell = report.cells[c];
@@ -551,6 +567,7 @@ LowMachMixtureSolver::QbmmReport LowMachMixtureSolver::qbmm_report_impl(const Tr
                 cell.carrier_velocity = state.cells[c].velocity;
                 check(std::isfinite(cell.bulk_volume_m3) && cell.bulk_volume_m3 > 0, "QBMM report needs bulk volume.");
                 double gas_volume = 0, dispersed_volume = 0, passive_volume = 0, pool_volume = 0;
+                ReportSum capillary_gas_volume, capillary_dispersed_volume, capillary_passive_volume;
                 const auto& pool = d->options.qbmm_bulk_gas_pool;
                 const auto interval = trial ? nullptr : d->qbmm_publication ? d->qbmm_publication->interval : nullptr;
                 ReportSum total_mass;
@@ -572,7 +589,8 @@ LowMachMixtureSolver::QbmmReport LowMachMixtureSolver::qbmm_report_impl(const Tr
                         cell.temperature_K = phase.temperature;
                     if (families[a])
                     {
-                        cell.families[a] = qbmm_cell_report(*families[a], state.cells[c], a, mass, cell.bulk_volume_m3);
+                        cell.families[a] =
+                            qbmm_cell_report(d->options, *families[a], state.cells[c], a, mass, cell.bulk_volume_m3);
                         if (pool && trial)
                             cell.families[a]->pool_conversion_law_evaluated =
                                 trial->qbmm_cells.at(c).at(a)->pool_conversion_law_evaluated;
@@ -590,8 +608,17 @@ LowMachMixtureSolver::QbmmReport LowMachMixtureSolver::qbmm_report_impl(const Tr
                                 *families[a], family_report.quadrature, *family_report.kinetic_closure, drift_momentum);
                         }
                         qbmm_update_aggregate(*report.families[a], cell.families[a]->quadrature);
-                        gas_volume += cell.families[a]->phase_volume_m3;
-                        dispersed_volume += cell.families[a]->phase_volume_m3;
+                        const double volume = cell.families[a]->phase_volume_m3;
+                        if (capillary)
+                        {
+                            capillary_gas_volume += volume;
+                            capillary_dispersed_volume += volume;
+                        }
+                        else
+                        {
+                            gas_volume += volume;
+                            dispersed_volume += volume;
+                        }
                     }
                     else if (mass > 0 && phase.thermodynamics->kind() == EOSKind::Gas)
                     {
@@ -599,14 +626,28 @@ LowMachMixtureSolver::QbmmReport LowMachMixtureSolver::qbmm_report_impl(const Tr
                             phase.temperature, phase.absolute_pressure, fractions(phase));
                         const auto volume = qbmm_report_quotient(
                             mass, point.density, "QBMM report gas phase volume is not representable.");
-                        gas_volume += volume;
-                        if (pool && pool->phase_index() == a)
-                            pool_volume = volume;
-                        else if (d->options.phase_roles[a].role == PhaseRole::DispersedGas)
-                            dispersed_volume += volume;
+                        if (capillary)
+                        {
+                            capillary_gas_volume += volume;
+                            capillary_passive_volume += volume;
+                        }
                         else
-                            passive_volume += volume;
+                        {
+                            gas_volume += volume;
+                            if (pool && pool->phase_index() == a)
+                                pool_volume = volume;
+                            else if (d->options.phase_roles[a].role == PhaseRole::DispersedGas)
+                                dispersed_volume += volume;
+                            else
+                                passive_volume += volume;
+                        }
                     }
+                }
+                if (capillary)
+                {
+                    gas_volume = capillary_gas_volume.value();
+                    dispersed_volume = capillary_dispersed_volume.value();
+                    passive_volume = capillary_passive_volume.value();
                 }
                 const double mass = total_mass.value();
                 check(std::isfinite(mass) && mass > 0,
