@@ -88,7 +88,8 @@ double qbmm_report_mass_moment_density(double fraction, int exponent)
 }
 
 Solver::QbmmCellFamilyReport qbmm_cell_report(const Solver::Options& options, const QbmmPopulationSchema& family,
-    const Solver::CellState& cell, std::size_t phase_index, double phase_mass, double bulk_volume)
+    const Solver::CellState& cell, std::size_t phase_index, double phase_mass, double bulk_volume,
+    std::optional<QbmmCapillaryFamilyState>* capillary_sample)
 {
     Solver::QbmmCellFamilyReport report;
     const auto& phase = cell.phases[phase_index];
@@ -130,10 +131,12 @@ Solver::QbmmCellFamilyReport qbmm_cell_report(const Solver::Options& options, co
     const bool capillary = qbmm_detail::active_capillary_family(options, phase_index);
     if (capillary)
     {
-        const auto solved = qbmm_native_law_detail::capillary_family(
+        auto solved = qbmm_native_law_detail::capillary_family(
             options, cell, phase_index, phase.temperature, phase.absolute_pressure);
         report.phase_volume_m3 = solved.total_volume_m3;
         report.geometry = qbmm_geometry(solved, bulk_volume);
+        if (capillary_sample)
+            capillary_sample->emplace(std::move(solved));
     }
     if (number > 0)
     {
@@ -241,8 +244,8 @@ void qbmm_reduce_aggregate(const Teuchos::Comm<int>& comm, Solver::QbmmFamilyRep
 
 void qbmm_report_applicability(const QbmmPopulationSchema& schema, const Solver::CellState& state,
     std::size_t phase_index, double bulk_volume, double gas_fraction, std::optional<double> duration,
-    Solver::QbmmCellFamilyReport& report, Solver::QbmmFamilyReport& aggregate,
-    const QbmmBulkGasPoolState* pool)
+    Solver::QbmmCellFamilyReport& report, Solver::QbmmFamilyReport& aggregate, const QbmmBulkGasPoolState* pool,
+    const QbmmCapillaryFamilyState* capillary)
 {
     if (aggregate.law_metadata.empty())
         return;
@@ -289,8 +292,13 @@ void qbmm_report_applicability(const QbmmPopulationSchema& schema, const Solver:
             {
                 const double speed =
                     qbmm_native_law_detail::kinetic_speed(report.kinetic_closure->node_velocities[atom]);
-                report.node_slip_applicability[atom] =
-                    evaluate_qbmm_node_slip_applicability(law, endpoint_inputs, atom, speed);
+                if (capillary)
+                    report.node_slip_applicability[atom] =
+                        evaluate_qbmm_node_slip_applicability(law, endpoint_inputs, atom, speed,
+                            qbmm_native_law_detail::kinetic_node_concentrations(schema, capillary->nodes[atom]));
+                else
+                    report.node_slip_applicability[atom] =
+                        evaluate_qbmm_node_slip_applicability(law, endpoint_inputs, atom, speed);
             }
             evaluation = *report.node_slip_applicability[0];
             if (const auto& second = report.node_slip_applicability[1])
@@ -557,6 +565,10 @@ LowMachMixtureSolver::QbmmReport LowMachMixtureSolver::qbmm_report_impl(const Tr
                 }
             report.cells.resize(state.cells.size());
             const bool capillary = qbmm_detail::active_capillarity(d->options);
+            const bool kinetic = uses_qbmm_kinetic_transport(d->options.qbmm_model);
+            std::vector<std::optional<QbmmCapillaryFamilyState>> capillary_samples;
+            if (capillary && kinetic)
+                capillary_samples.resize(families.size());
             for (std::size_t c = 0; c < state.cells.size(); ++c)
             {
                 auto& cell = report.cells[c];
@@ -573,7 +585,7 @@ LowMachMixtureSolver::QbmmReport LowMachMixtureSolver::qbmm_report_impl(const Tr
                 ReportSum total_mass;
                 std::array<ReportSum, 3> drift_momentum, absolute_momentum;
                 cell.families.resize(families.size());
-                if (uses_qbmm_kinetic_transport(d->options.qbmm_model))
+                if (kinetic)
                     qbmm_native_law_detail::validate_kinetic_closure(d->options, mesh, state.cells[c]);
                 for (std::size_t a = 0; a < families.size(); ++a)
                 {
@@ -589,15 +601,15 @@ LowMachMixtureSolver::QbmmReport LowMachMixtureSolver::qbmm_report_impl(const Tr
                         cell.temperature_K = phase.temperature;
                     if (families[a])
                     {
-                        cell.families[a] =
-                            qbmm_cell_report(d->options, *families[a], state.cells[c], a, mass, cell.bulk_volume_m3);
+                        cell.families[a] = qbmm_cell_report(d->options, *families[a], state.cells[c], a, mass,
+                            cell.bulk_volume_m3, capillary_samples.empty() ? nullptr : &capillary_samples[a]);
                         if (pool && trial)
                             cell.families[a]->pool_conversion_law_evaluated =
                                 trial->qbmm_cells.at(c).at(a)->pool_conversion_law_evaluated;
                         else if (pool && interval)
                             cell.families[a]->pool_conversion_law_evaluated =
                                 interval->local_receipts.at(c).at(a)->pool_conversion_law_evaluated;
-                        if (uses_qbmm_kinetic_transport(d->options.qbmm_model))
+                        if (kinetic)
                         {
                             auto& family_report = *cell.families[a];
                             family_report.kinetic_closure = state.cells[c].qbmm_kinetic_closure[a];
@@ -677,7 +689,8 @@ LowMachMixtureSolver::QbmmReport LowMachMixtureSolver::qbmm_report_impl(const Tr
                     if (families[a] && !families[a]->closure_versions().laws.empty())
                         qbmm_report_applicability(*families[a], state.cells[c], a, cell.bulk_volume_m3,
                             cell.gas_volume_fraction, duration, *cell.families[a], *report.families[a],
-                            pool_trace ? &*pool_trace : nullptr);
+                            pool_trace ? &*pool_trace : nullptr,
+                            !capillary_samples.empty() && capillary_samples[a] ? &*capillary_samples[a] : nullptr);
                 for (std::size_t axis = 0; axis < 3; ++axis)
                 {
                     const double drift = drift_momentum[axis].value() / mass;

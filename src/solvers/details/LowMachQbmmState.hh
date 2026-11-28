@@ -157,9 +157,8 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_capability(const Flow::Options& o
     require(!model.variable_composition && !model.cross_family_coalescence,
         "Native QBMM requires fixed family composition and within-family population events.");
     require(!model.independent_node_temperatures, "Native QBMM requires common node temperature.");
-    require(!model.capillarity || (!moving && !model.bulk_gas_conversion &&
-                                      model.family_transport == QbmmModelOptions::FamilyTransport::NativeImplicit),
-        "QBMM capillarity requires fixed-mesh NativeImplicit transport without BulkGas conversion.");
+    require(!model.capillarity || (!moving && !model.bulk_gas_conversion),
+        "QBMM capillarity requires fixed-mesh transport without BulkGas conversion.");
     require(!active_capillarity(options) || !options.caloric_domain_provider,
         "Nonzero QBMM capillarity excludes the affine caloric domain provider.");
     const auto validate_force = [axial_kinetic](const Flow::Vector& acceleration)

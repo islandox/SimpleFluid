@@ -50,6 +50,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL PhaseSample
     double volume = 0, energy = 0, enthalpy = 0, viscosity = 0;
     double volume_T = 0, volume_p = 0, energy_T = 0, energy_p = 0, enthalpy_T = 0, enthalpy_p = 0;
     PressureSeeds seeds;
+    std::optional<QbmmCapillaryFamilyState> capillary;
 };
 
 struct SIMPLEFLUID_SOLVERS_LOCAL ThermalSample
@@ -103,7 +104,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline PhaseData phase_data(const Solver::CellState& c
 }
 
 SIMPLEFLUID_SOLVERS_LOCAL inline PhaseSample sample_phase(const Solver::CellState& cell, const Solver::Options& options,
-    std::size_t index, double pressure, double temperature, PhaseData& data)
+    std::size_t index, double pressure, double temperature, PhaseData& data, bool retain_nodes = false)
 {
     PhaseSample sample;
     if (data.mass == 0)
@@ -160,6 +161,8 @@ SIMPLEFLUID_SOLVERS_LOCAL inline PhaseSample sample_phase(const Solver::CellStat
         }
         sample.viscosity = viscosity.value();
         sample.seeds = data.seeds;
+        if (retain_nodes)
+            sample.capillary.emplace(std::move(family));
     }
     else
     {
@@ -279,7 +282,8 @@ template<class Evaluate>
 
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL inline ThermalSample recover_sample(const Solver::CellState& input,
     std::span<const double> advected_volumes, double carrier_pressure, const Solver::Options& options,
-    std::size_t first, std::size_t last, std::span<const PressureSeeds> seeds, double temperature_seed = 0)
+    std::size_t first, std::size_t last, std::span<const PressureSeeds> seeds, double temperature_seed = 0,
+    bool retain_nodes = false)
 {
     const bool with_work = !advected_volumes.empty();
     if (with_work && (advected_volumes.size() != input.phases.size() || first != 0 || last != input.phases.size()))
@@ -340,7 +344,7 @@ template<class Evaluate>
         {
             const auto& phase = input.phases[a];
             const auto& sample = evaluated.phases.emplace_back(
-                sample_phase(input, options, a, carrier_pressure, temperature, data[a - first]));
+                sample_phase(input, options, a, carrier_pressure, temperature, data[a - first], retain_nodes));
             energy_change += sample.energy - phase.internal_energy;
             slope += with_work ? sample.enthalpy_T : sample.energy_T;
             operands += std::abs(phase.internal_energy) + std::abs(with_work ? sample.enthalpy : sample.energy);
@@ -457,14 +461,19 @@ template<class Evaluate>
     return result;
 }
 
-/** Donor material volume uses its own block energy and frozen carrier pressure. */
-[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL inline double recover_donor_volume(const Solver::CellState& cell,
-    std::size_t phase, double temperature_seed, double carrier_pressure, const Solver::Options& options)
+/** Recover the donor at fixed carrier pressure using its actual transported gas energy. */
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL inline ThermalSample recover_donor_sample(const Solver::CellState& cell,
+    std::size_t phase, double temperature_seed, double carrier_pressure, const Solver::Options& options,
+    bool retain_nodes = true)
 {
     if (phase >= cell.phases.size())
         throw std::invalid_argument("QBMM donor phase is outside the physical phase layout.");
-    return recover_sample(cell, {}, carrier_pressure, options, phase, phase + 1, {}, temperature_seed)
-        .phases.front()
-        .volume;
+    return recover_sample(cell, {}, carrier_pressure, options, phase, phase + 1, {}, temperature_seed, retain_nodes);
+}
+
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL inline double recover_donor_volume(const Solver::CellState& cell,
+    std::size_t phase, double temperature_seed, double carrier_pressure, const Solver::Options& options)
+{
+    return recover_donor_sample(cell, phase, temperature_seed, carrier_pressure, options, false).phases.front().volume;
 }
 } // namespace SimpleFluid::Reacting::qbmm_capillary_detail
