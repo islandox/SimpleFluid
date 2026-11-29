@@ -2,7 +2,8 @@
 
 file(GLOB TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test*.cc")
 # Check standalone public headers without a PCH.
-set_source_files_properties(testFrameworkConcepts.cc testQbmmCapillaryThermodynamics.cc testEqmomSchemaAndInversion.cc
+set_source_files_properties(testFrameworkConcepts.cc testQbmmCapillaryThermodynamics.cc
+    testEqmomSchemaAndInversion.cc testEqmomPopulationEvents.cc
     PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 list(FILTER TEST_SOURCES EXCLUDE REGEX
      ".*/testBoussinesqModelMultiRank\\.cc$")
