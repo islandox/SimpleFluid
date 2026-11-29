@@ -1,0 +1,37 @@
+/** @file EqmomSourceMeasure.hh
+ * @brief Restricted component measures for segmented EQMOM sources.
+ */
+#pragma once
+
+#include "equations/EqmomMoments.hh"
+#include "utils/export_helper.hh"
+
+#include <array>
+#include <vector>
+
+namespace SimpleFluid::Reacting
+{
+/** Count-weighted local moments of orders zero through four on [lower, upper).
+ * Bounds must lie in the kernel support. A Gamma upper bound can be infinite.
+ * @throws std::invalid_argument For invalid input or an unrepresentable restriction.
+ */
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_EXPORT std::array<double, 5> eqmom_restricted_moments(
+    EqmomKernelKind kernel, const EqmomPrimaryComponent& component, double lower_local, double upper_local);
+} // namespace SimpleFluid::Reacting
+
+namespace SimpleFluid::Reacting::eqmom_source_detail
+{
+struct MeasureNode
+{
+    double local;
+    double weight;
+};
+
+/** Count density at an interior point of a continuous kernel. */
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL double density(
+    EqmomKernelKind kernel, const EqmomPrimaryComponent& component, double local);
+
+/** Positive rule checked through order four against the restricted measure. */
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> positive_rule(
+    EqmomKernelKind kernel, const EqmomPrimaryComponent& component, double lo, double hi, unsigned refinement = 0);
+} // namespace SimpleFluid::Reacting::eqmom_source_detail
