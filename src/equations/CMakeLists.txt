@@ -28,6 +28,8 @@ set(SIMPLEFLUID_EQUATION_SOURCES
     EqmomSourceMeasure.cc
     EqmomCharacteristics.cc
     EqmomPopulationEvents.cc
+    EqmomCapillaryThermodynamics.cc
+    EqmomThermalReplay.cc
     QbmmPopulationSchema.cc
     QbmmInversion.cc
     QbmmCapillaryThermodynamics.cc

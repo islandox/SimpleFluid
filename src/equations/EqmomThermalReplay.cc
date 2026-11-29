@@ -1,0 +1,792 @@
+#include "equations/EqmomThermalReplay.hh"
+
+#include "equations/PressureConditionedThermal.hh"
+#include "utils/CompensatedSum.hh"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <map>
+#include <stdexcept>
+
+namespace SimpleFluid::Reacting
+{
+namespace
+{
+using Sum = detail::CompensatedSum<double>;
+constexpr double roundoff = 4096 * std::numeric_limits<double>::epsilon();
+// The E2 signed moment check admits integration error on the individual segment scale.
+constexpr double moment_tolerance = 2e-9;
+
+void require(bool condition, const char* message)
+{
+    if (!condition)
+        throw std::invalid_argument(message);
+}
+
+bool positive(double value)
+{
+    return std::isfinite(value) && value > 0;
+}
+
+bool nonnegative(double value)
+{
+    return std::isfinite(value) && value >= 0;
+}
+
+bool close(double a, double b, double tolerance = roundoff, double scale = 0)
+{
+    return std::isfinite(a) && std::isfinite(b) &&
+           std::abs(a - b) <= tolerance * std::max({std::abs(a), std::abs(b), scale});
+}
+
+void add_product(Sum& sum, double a, double b)
+{
+    const double value = a * b;
+    require(std::isfinite(value), "Nonfinite EQMOM replay product.");
+    sum += value;
+    sum += std::fma(a, b, -value);
+}
+
+void match_stocks(std::span<const double> expected, std::span<const double> actual, const char* message)
+{
+    require(std::ranges::equal(expected, actual, [](double a, double b) { return close(a, b); }), message);
+}
+
+void validate_bounds(const ThermodynamicBounds& bounds)
+{
+    require(positive(bounds.minimum_temperature) && positive(bounds.maximum_temperature) &&
+                bounds.minimum_temperature < bounds.maximum_temperature && positive(bounds.minimum_pressure) &&
+                positive(bounds.maximum_pressure) && bounds.minimum_pressure < bounds.maximum_pressure,
+        "Invalid EQMOM partial-molar enthalpy bounds.");
+}
+
+void validate_enthalpy(const PartialMolarEnthalpyLaw& law, std::uint64_t fingerprint)
+{
+    validate_bounds(law.bounds);
+    require(!law.metadata.identity.empty() && law.metadata.revision > 0 &&
+                law.metadata.schema_fingerprint == fingerprint && law.evaluate,
+        "Invalid EQMOM partial-molar enthalpy binding.");
+}
+
+void validate_mole_fractions(std::span<const double> values, std::size_t count)
+{
+    require(values.size() == count && std::ranges::all_of(values, nonnegative), "Invalid EQMOM replay mole fractions.");
+    Sum sum;
+    for (const double value : values)
+        sum += value;
+    require(close(sum.value(), 1), "EQMOM replay mole fractions must sum to one.");
+}
+
+void validate_eos(const EqmomThermalReplayConfig& config, const MixtureThermodynamics& eos)
+{
+    require(eos.catalog().fingerprint() == config.schema.catalog_fingerprint() &&
+                eos.energy_convention() == config.gas.energy_convention(),
+        "EQMOM replay phases require one catalog and formation energy convention.");
+}
+
+SpeciesPhase species_phase(EqmomPhaseExchange counterpart)
+{
+    if (counterpart == EqmomPhaseExchange::Dissolved)
+        return SpeciesPhase::Dissolved;
+    if (counterpart == EqmomPhaseExchange::BulkGas)
+        return SpeciesPhase::Resolved;
+    throw std::invalid_argument("Unknown EQMOM phase counterpart.");
+}
+
+const EqmomThermalCounterpartBinding& phase_binding(
+    const EqmomThermalReplayConfig& config, EqmomPhaseExchange counterpart)
+{
+    const auto match =
+        std::ranges::find(config.counterparts, counterpart, &EqmomThermalCounterpartBinding::counterpart);
+    require(match != config.counterparts.end(), "EQMOM frozen material packet has no equilibrium phase binding.");
+    return *match;
+}
+
+const EqmomThermalReservoirBinding& reservoir_binding(
+    const EqmomThermalReplayConfig& config, const EqmomReservoirExchange& reservoir)
+{
+    const auto match =
+        std::ranges::find(config.reservoirs, reservoir.identity, &EqmomThermalReservoirBinding::identity);
+    require(match != config.reservoirs.end(), "EQMOM frozen material packet has no declared reservoir binding.");
+    return *match;
+}
+
+void validate_config(const EqmomThermalReplayConfig& config, const EqmomCellThermalInput& input)
+{
+    validate_qbmm_capillary_energy_basis(config.basis);
+    validate_eos(config, config.gas);
+    const auto fingerprint = config.schema.catalog_fingerprint();
+    const auto size = config.schema.catalog().species().size();
+    require(config.gas.kind() == EOSKind::Gas && positive(config.euler_relative_tolerance) &&
+                config.euler_relative_tolerance < 1,
+        "Invalid EQMOM replay gas EOS or enthalpy tolerance.");
+    validate_enthalpy(config.gas_enthalpy, fingerprint);
+    for (const auto& phase : input.other_phases)
+    {
+        require(phase.thermodynamics && phase.moles.size() == size && std::ranges::all_of(phase.moles, nonnegative),
+            "Invalid ordinary phase stock in EQMOM replay.");
+        validate_eos(config, *phase.thermodynamics);
+    }
+    for (std::size_t i = 0; i < config.counterparts.size(); ++i)
+    {
+        const auto& b = config.counterparts[i];
+        const auto phase = species_phase(b.counterpart);
+        require(b.phase_index < input.other_phases.size() &&
+                    std::ranges::none_of(
+                        config.counterparts.first(i), [&](const auto& before)
+                        { return before.counterpart == b.counterpart || before.phase_index == b.phase_index; }),
+            "EQMOM replay phase counterparts must uniquely identify ordinary cell phases.");
+        const auto kind = phase == SpeciesPhase::Dissolved ? EOSKind::Liquid : EOSKind::Gas;
+        require(input.other_phases[b.phase_index].thermodynamics->kind() == kind,
+            "EQMOM replay counterpart EOS does not match the declared phase.");
+        if (b.enthalpy)
+            validate_enthalpy(*b.enthalpy, fingerprint);
+    }
+    for (std::size_t i = 0; i < config.reservoirs.size(); ++i)
+    {
+        const auto& b = config.reservoirs[i];
+        const auto previous = config.reservoirs.first(i);
+        require(!b.identity.empty() &&
+                    std::ranges::find(previous, b.identity, &EqmomThermalReservoirBinding::identity) == previous.end(),
+            "EQMOM replay requires unique named reservoir bindings.");
+        if (b.donor_eos || b.donor_enthalpy || !b.donor_mole_fractions.empty() || b.donor_temperature_K)
+        {
+            require(b.donor_eos && b.donor_enthalpy && (!b.donor_temperature_K || positive(*b.donor_temperature_K)),
+                "Incomplete EQMOM external donor thermodynamic binding.");
+            validate_eos(config, *b.donor_eos);
+            validate_enthalpy(*b.donor_enthalpy, fingerprint);
+            validate_mole_fractions(b.donor_mole_fractions, size);
+        }
+    }
+}
+
+std::vector<double> gas_mole_fractions(const EqmomPopulationSchema& schema)
+{
+    const auto& species = schema.catalog().species();
+    std::vector<double> fractions(species.size());
+    Sum amount;
+    for (std::size_t s = 0; s < species.size(); ++s)
+    {
+        const double fraction = schema.mass_fractions()[s];
+        fractions[s] = (fraction / species[s].molarMass) * schema.mixture_molar_mass_kg_per_mol();
+        require(!(fraction > 0) || positive(fractions[s]), "Unrepresentable EQMOM replay gas mole fraction.");
+        amount += fractions[s];
+    }
+    require(positive(amount.value()), "Unrepresentable EQMOM replay gas composition.");
+    for (double& value : fractions)
+        value /= amount.value();
+    return fractions;
+}
+
+struct OrdinaryComposition
+{
+    std::vector<double> fractions;
+    double molar_mass;
+};
+
+OrdinaryComposition ordinary_composition(const SpeciesCatalog& catalog, std::span<const double> moles)
+{
+    Sum count, mass;
+    for (std::size_t s = 0; s < moles.size(); ++s)
+    {
+        count += moles[s];
+        add_product(mass, moles[s], catalog.species()[s].molarMass);
+    }
+    require(positive(count.value()) && positive(mass.value()), "EQMOM replay donor has no material stock.");
+    OrdinaryComposition result{{}, mass.value() / count.value()};
+    for (double value : moles)
+        result.fractions.push_back(value / count.value());
+    return result;
+}
+
+double molar_mass(const SpeciesCatalog& catalog, std::span<const double> fractions)
+{
+    Sum result;
+    for (std::size_t i = 0; i < fractions.size(); ++i)
+        add_product(result, fractions[i], catalog.species()[i].molarMass);
+    return result.value();
+}
+
+PartialMolarEnthalpyPoint intrinsic_enthalpy(const PartialMolarEnthalpyLaw& law, const MixtureThermodynamicPoint& eos,
+    std::span<const double> fractions, double mixture_molar_mass, double temperature, double pressure, double tolerance)
+{
+    const auto& bounds = law.bounds;
+    require(temperature >= bounds.minimum_temperature && temperature <= bounds.maximum_temperature &&
+                pressure >= bounds.minimum_pressure && pressure <= bounds.maximum_pressure,
+        "EQMOM allocation lies outside its partial-molar enthalpy domain.");
+    auto point = law.evaluate(temperature, pressure, fractions);
+    require(point.value.size() == fractions.size() && point.temperature.size() == fractions.size() &&
+                point.pressure.size() == fractions.size(),
+        "EQMOM partial-molar enthalpy arrays must have catalog size.");
+
+    Sum enthalpy, thermal, pressure_partial, magnitude;
+    for (std::size_t i = 0; i < fractions.size(); ++i)
+    {
+        add_product(enthalpy, fractions[i], point.value[i]);
+        add_product(thermal, fractions[i], point.temperature[i]);
+        add_product(pressure_partial, fractions[i], point.pressure[i]);
+        magnitude += fractions[i] * std::abs(point.value[i]);
+    }
+    const double molar_volume = mixture_molar_mass / eos.density;
+    const double work = pressure * molar_volume;
+    const double h = std::fma(mixture_molar_mass, eos.internal_energy, work);
+    const double hT =
+        std::fma(-work, eos.density_temperature / eos.density, mixture_molar_mass * eos.internal_energy_temperature);
+    const double hp = std::fma(-work, eos.density_pressure / eos.density,
+        std::fma(mixture_molar_mass, eos.internal_energy_pressure, molar_volume));
+
+    const double sensible =
+        std::max(std::abs(work), std::abs(temperature * (mixture_molar_mass * eos.internal_energy_temperature)));
+    const double euler_roundoff =
+        64 * std::numeric_limits<double>::epsilon() * std::max(std::abs(h), magnitude.value());
+    require(std::isfinite(h) && std::isfinite(sensible) && std::isfinite(euler_roundoff) &&
+                std::abs(enthalpy.value() - h) <= std::fma(tolerance, sensible, euler_roundoff) &&
+                close(thermal.value(), hT, tolerance) && close(pressure_partial.value(), hp, tolerance, molar_volume),
+        "EQMOM intrinsic partial-molar enthalpy violates the Euler identity or its fixed-composition partials.");
+    return point;
+}
+
+struct Energy
+{
+    double value, tangent;
+};
+
+Energy carried_energy(
+    std::span<const double> signed_moles, std::span<const double> enthalpy, std::span<const double> tangent)
+{
+    Sum energy, derivative;
+    for (std::size_t i = 0; i < signed_moles.size(); ++i)
+    {
+        add_product(energy, signed_moles[i], enthalpy[i]);
+        add_product(derivative, signed_moles[i], tangent[i]);
+    }
+    require(std::isfinite(energy.value()) && std::isfinite(derivative.value()),
+        "EQMOM carried energy or total pressure tangent is unrepresentable.");
+    return {energy.value(), derivative.value()};
+}
+
+Energy ordinary_energy(const EqmomThermalReplayConfig& config, const MixtureThermodynamics& eos,
+    const PartialMolarEnthalpyLaw& law, std::span<const double> fractions, double molar_mass,
+    std::span<const double> signed_moles, double temperature, double pressure, double temperature_tangent)
+{
+    const auto point = intrinsic_enthalpy(law, eos.evaluate(temperature, pressure, fractions), fractions, molar_mass,
+        temperature, pressure, config.euler_relative_tolerance);
+    std::vector<double> tangent(point.pressure.size());
+    for (std::size_t i = 0; i < tangent.size(); ++i)
+        tangent[i] = std::fma(point.temperature[i], temperature_tangent, point.pressure[i]);
+    return carried_energy(signed_moles, point.value, tangent);
+}
+
+struct Anchor
+{
+    const EqmomThermalReplayConfig& config;
+    const EqmomCapillaryEquilibriumState& cell;
+    std::span<const double> gas_fractions;
+    double pressure;
+
+    EqmomGasReplayPoint gas_point(double mass, double count) const
+    {
+        EqmomGasReplayPoint result;
+        const auto temperature = cell.temperature_K;
+        const auto temperature_prime = cell.dtemperature_dp_l;
+        result.node = solve_qbmm_capillary_node(config.gas, gas_fractions, config.surface_tension, mass, count,
+            temperature, pressure, config.branch, config.basis);
+        auto partials = intrinsic_enthalpy(config.gas_enthalpy, result.node.point, gas_fractions,
+            config.schema.mixture_molar_mass_kg_per_mol(), temperature, result.node.absolute_pressure_pa,
+            config.euler_relative_tolerance);
+        result.internal_pressure_tangent = std::fma(result.node.dp_a_dT, temperature_prime, result.node.dp_a_dp_l);
+        require(std::isfinite(result.internal_pressure_tangent), "EQMOM internal pressure tangent is unrepresentable.");
+        for (std::size_t i = 0; i < partials.value.size(); ++i)
+        {
+            const double tangent = std::fma(
+                partials.temperature[i], temperature_prime, partials.pressure[i] * result.internal_pressure_tangent);
+            require(std::isfinite(tangent), "EQMOM intrinsic enthalpy tangent is unrepresentable.");
+            result.enthalpy_pressure_tangent.push_back(tangent);
+        }
+        result.molar_enthalpy = std::move(partials.value);
+        result.enthalpy_temperature = std::move(partials.temperature);
+        result.enthalpy_pressure = std::move(partials.pressure);
+        return result;
+    }
+};
+
+struct StageMaterial
+{
+    std::vector<Sum> family;
+    std::vector<std::vector<Sum>> phases, ordinary_withdrawals;
+    Sum coalesced, broken, created, removed;
+    std::map<double, Sum> outside_products, terminal_counts;
+
+    StageMaterial(std::size_t species, std::size_t ordinary)
+        : family(species), phases(ordinary, std::vector<Sum>(species)), ordinary_withdrawals(phases)
+    {
+    }
+};
+
+struct ExternalEnergy
+{
+    Sum value, tangent;
+
+    void add(Energy contribution)
+    {
+        value += contribution.value;
+        tangent += contribution.tangent;
+    }
+};
+
+void validate_segment(
+    const EqmomPopulationSchema& schema, std::optional<std::size_t> segment, double mass, bool original)
+{
+    require(segment && *segment < schema.segments().size() && positive(mass),
+        "Invalid EQMOM frozen donor segment or mass.");
+    if (original)
+        require(schema.owning_segment(mass) == segment, "EQMOM frozen donor mass does not belong to its segment.");
+}
+
+void validate_unused(double mass)
+{
+    require(nonnegative(mass) && !(mass > 0), "Unexpected EQMOM frozen allocation mass.");
+}
+
+double validate_allocation(
+    const EqmomPopulationSchema& schema, const EqmomFrozenAllocationReceipt& a, StageMaterial& changes)
+{
+    using enum EqmomAllocationKind;
+    require(positive(a.count), "EQMOM frozen allocation count must be positive and finite.");
+    const auto single_parent = [&](bool original)
+    {
+        validate_segment(schema, a.donor_segment, a.donor_mass_kg, original);
+        require(!a.second_donor_segment, "Unexpected second EQMOM frozen donor.");
+        validate_unused(a.second_donor_mass_kg);
+    };
+    switch (a.kind)
+    {
+        case Birth:
+            require(!a.donor_segment && !a.second_donor_segment && schema.owning_segment(a.product_mass_kg),
+                "Invalid EQMOM frozen birth support or donor.");
+            validate_unused(a.donor_mass_kg);
+            validate_unused(a.second_donor_mass_kg);
+            validate_unused(a.second_product_mass_kg);
+            changes.created += a.count;
+            return a.product_mass_kg;
+        case Growth:
+        case Film:
+            // Growth legs carry the segment of the original trajectory, including after a previous crossing.
+            single_parent(a.kind == Film);
+            require(nonnegative(a.product_mass_kg), "Invalid EQMOM frozen resize product.");
+            validate_unused(a.second_product_mass_kg);
+            return a.product_mass_kg - a.donor_mass_kg;
+        case Coalescence:
+            validate_segment(schema, a.donor_segment, a.donor_mass_kg, true);
+            validate_segment(schema, a.second_donor_segment, a.second_donor_mass_kg, true);
+            validate_unused(a.second_product_mass_kg);
+            require(positive(a.product_mass_kg) && close(a.donor_mass_kg + a.second_donor_mass_kg, a.product_mass_kg),
+                "EQMOM frozen coalescence mass must balance.");
+            changes.coalesced += a.count;
+            break;
+        case Breakup:
+            single_parent(true);
+            require(positive(a.product_mass_kg) && positive(a.second_product_mass_kg) &&
+                        close(a.product_mass_kg + a.second_product_mass_kg, a.donor_mass_kg),
+                "EQMOM frozen breakup mass must balance.");
+            changes.broken += a.count;
+            break;
+        case Disappearance:
+            single_parent(true);
+            validate_unused(a.product_mass_kg);
+            validate_unused(a.second_product_mass_kg);
+            changes.removed += a.count;
+            return -a.donor_mass_kg;
+        case LowerOutlet:
+        case UpperOutlet:
+            require(a.donor_segment && *a.donor_segment < schema.segments().size() && !a.second_donor_segment &&
+                        nonnegative(a.donor_mass_kg),
+                "Invalid EQMOM terminal material anchor.");
+            validate_unused(a.second_donor_mass_kg);
+            validate_unused(a.product_mass_kg);
+            validate_unused(a.second_product_mass_kg);
+            if (a.kind == LowerOutlet)
+                require(a.donor_mass_kg <= schema.segments().front().lower_mass_kg,
+                    "EQMOM lower outlet anchor is above the family boundary.");
+            else
+                require(a.donor_mass_kg >= schema.segments().back().upper_mass_kg,
+                    "EQMOM upper outlet anchor is below the family boundary.");
+            changes.removed += a.count;
+            changes.terminal_counts[a.donor_mass_kg] += a.count;
+            return -a.donor_mass_kg;
+        default:
+            throw std::invalid_argument("Unknown EQMOM frozen allocation kind.");
+    }
+    require(!a.counterpart && a.family_mole_change.empty(), "EQMOM collisions and breakups preserve family material.");
+    return 0;
+}
+
+void replay_allocation(const Anchor& anchor, const EqmomFrozenAllocationReceipt& allocation, std::size_t substep,
+    std::size_t ordinal, StageMaterial& changes, ExternalEnergy& external, EqmomThermalReplayEvaluation& result)
+{
+    const auto& config = anchor.config;
+    const auto& schema = config.schema;
+    const double mass_change = validate_allocation(schema, allocation, changes);
+    EqmomMaterialReplayReceipt receipt{substep, ordinal, allocation.kind, allocation.counterpart};
+    for (const double mass : {allocation.donor_mass_kg, allocation.second_donor_mass_kg})
+        if (mass > 0)
+            receipt.donors.push_back(anchor.gas_point(mass, allocation.count));
+    for (const double mass : {allocation.product_mass_kg, allocation.second_product_mass_kg})
+        if (mass > 0)
+        {
+            receipt.products.push_back(anchor.gas_point(mass, allocation.count));
+            if (!schema.owning_segment(mass))
+                changes.outside_products[mass] += allocation.count;
+        }
+
+    const auto& moles = allocation.family_mole_change;
+    const double expected = allocation.count * (mass_change / schema.mass_scale_kg());
+    if (!allocation.counterpart)
+    {
+        require(moles.empty() && !(std::abs(mass_change) > 0), "EQMOM frozen material change must name a counterpart.");
+        result.materials.push_back(std::move(receipt));
+        return;
+    }
+
+    const double signed_mass = schema.scaled_mass_change(moles);
+    const auto* phase = std::get_if<EqmomPhaseExchange>(&*allocation.counterpart);
+    const auto* reservoir = std::get_if<EqmomReservoirExchange>(&*allocation.counterpart);
+    const EqmomThermalCounterpartBinding* bound_phase = phase ? &phase_binding(config, *phase) : nullptr;
+    const EqmomThermalReservoirBinding* bound_reservoir = reservoir ? &reservoir_binding(config, *reservoir) : nullptr;
+    const double film_scale = allocation.kind == EqmomAllocationKind::Film
+                                  ? allocation.count * (allocation.donor_mass_kg / schema.mass_scale_kg())
+                                  : 0;
+    require(close(signed_mass, expected, roundoff, film_scale),
+        "EQMOM frozen species packet disagrees with its mass change.");
+    require((mass_change > 0 && signed_mass > 0) || (mass_change < 0 && signed_mass < 0) ||
+                (allocation.kind == EqmomAllocationKind::Film && !(std::abs(mass_change) > 0)),
+        "EQMOM frozen material packet sign disagrees with its allocation.");
+    receipt.family_mole_change = moles;
+    for (std::size_t s = 0; s < moles.size(); ++s)
+    {
+        changes.family[s] += moles[s];
+        if (bound_phase)
+        {
+            require(!(std::abs(moles[s]) > 0) ||
+                        schema.catalog().allows(schema.catalog().species()[s].id, species_phase(*phase)),
+                "EQMOM frozen packet species is excluded from its phase counterpart.");
+            changes.phases[bound_phase->phase_index][s] += -moles[s];
+            if (moles[s] > 0)
+                changes.ordinary_withdrawals[bound_phase->phase_index][s] += moles[s];
+        }
+    }
+
+    Energy transfer{0, 0};
+    if (signed_mass < 0)
+    {
+        require(!receipt.donors.empty(), "EQMOM frozen material loss has no gas donor anchor.");
+        const auto& donor = receipt.donors.front();
+        transfer = carried_energy(moles, donor.molar_enthalpy, donor.enthalpy_pressure_tangent);
+    }
+    else if (signed_mass > 0)
+    {
+        const double temperature = anchor.cell.temperature_K;
+        const double temperature_tangent = anchor.cell.dtemperature_dp_l;
+        if (bound_phase)
+        {
+            require(bound_phase->enthalpy, "EQMOM ordinary material donor requires a partial-molar enthalpy law.");
+            const auto& donor = anchor.cell.phases.at(bound_phase->phase_index);
+            const auto composition = ordinary_composition(schema.catalog(), donor.moles);
+            transfer = ordinary_energy(config, *donor.thermodynamics, *bound_phase->enthalpy, composition.fractions,
+                composition.molar_mass, moles, temperature, anchor.pressure, temperature_tangent);
+        }
+        else
+        {
+            require(bound_reservoir && bound_reservoir->donor_eos && bound_reservoir->donor_enthalpy,
+                "EQMOM external material donor requires complete thermodynamic binding.");
+            const auto& donor = *bound_reservoir;
+            for (std::size_t s = 0; s < moles.size(); ++s)
+                require(!(moles[s] > 0) || donor.donor_mole_fractions[s] > 0,
+                    "EQMOM frozen reservoir packet asks for species absent from the external donor.");
+            transfer = ordinary_energy(config, *donor.donor_eos, *donor.donor_enthalpy, donor.donor_mole_fractions,
+                molar_mass(schema.catalog(), donor.donor_mole_fractions), moles,
+                donor.donor_temperature_K.value_or(temperature), anchor.pressure,
+                donor.donor_temperature_K ? 0 : temperature_tangent);
+        }
+    }
+    receipt.family_energy_J = transfer.value;
+    receipt.family_energy_pressure_tangent = transfer.tangent;
+    receipt.counterpart_energy_J = -transfer.value;
+    receipt.counterpart_energy_pressure_tangent = -transfer.tangent;
+    if (bound_reservoir)
+        external.add(transfer);
+
+    if (allocation.kind == EqmomAllocationKind::Disappearance || allocation.kind == EqmomAllocationKind::LowerOutlet)
+    {
+        const auto& donor = receipt.donors.front().node;
+        const auto& family = anchor.cell.family;
+        const double t_prime = anchor.cell.dtemperature_dp_l;
+        const double area_prime = std::fma(donor.darea_dT, t_prime, donor.darea_dp_l);
+        // At a terminal of a constructive trajectory the donor mass is the
+        // surviving terminal mass. The prior legs already carry their own enthalpy.
+        const double factor = (-2.0 / 3.0) * donor.count;
+        const double sigma = family.surface_tension_N_per_m;
+        const double sigma_prime = family.d_surface_tension_dT_N_per_m_K * t_prime;
+        const double gamma = factor * (sigma * donor.area_m2);
+        const double gamma_prime = factor * std::fma(sigma, area_prime, sigma_prime * donor.area_m2);
+        require(std::isfinite(gamma) && std::isfinite(gamma_prime), "Nonfinite EQMOM disappearance redistribution.");
+        result.disappearances.push_back(
+            {substep, ordinal, *allocation.counterpart, donor.mass_kg, donor.count, gamma, gamma_prime});
+        if (bound_reservoir)
+            external.add({-gamma, -gamma_prime});
+    }
+    result.materials.push_back(std::move(receipt));
+}
+
+void replay_crossings(const Anchor& anchor, const EqmomSubstepReplayRecord& record, std::size_t substep,
+    EqmomThermalReplayEvaluation& result)
+{
+    const auto& schema = anchor.config.schema;
+    require(record.crossings.size() == schema.segments().size() - 1, "EQMOM frozen interface layout differs.");
+    for (std::size_t i = 0; i < record.crossings.size(); ++i)
+    {
+        const auto right = i + 1;
+        const auto& c = record.crossings[i];
+        const double mass = schema.segments()[right].lower_mass_kg;
+        const double gross_scale = std::max(c.forward_count, c.backward_count);
+        require(c.right_segment == right && c.boundary_mass_kg == mass && nonnegative(c.forward_count) &&
+                    nonnegative(c.backward_count) &&
+                    close(c.net_count, c.forward_count - c.backward_count, roundoff, gross_scale) &&
+                    c.left_incidence.size() == schema.moment_width(i) &&
+                    c.right_incidence.size() == schema.moment_width(right),
+            "Invalid EQMOM frozen crossing count or interface identity.");
+        double expected = c.net_count;
+        for (const double supplied : c.scaled_moments)
+        {
+            require(close(supplied, expected), "EQMOM frozen crossing physical moments do not match its incidence.");
+            expected *= mass / schema.mass_scale_kg();
+        }
+        for (std::size_t k = 0; k < c.left_incidence.size(); ++k)
+            require(close(c.left_incidence[k], -c.net_count), "Invalid left EQMOM crossing incidence.");
+        for (std::size_t k = 0; k < c.right_incidence.size(); ++k)
+            require(close(c.right_incidence[k], k ? 0 : c.net_count), "Invalid right EQMOM crossing incidence.");
+
+        if (gross_scale > 0)
+        {
+            // Both incidences share this exact physical mass, composition,
+            // capillary branch and caloric provider. One solve is the common
+            // thermodynamic value for both sides, hence the paired residual is zero.
+            result.interfaces.push_back(
+                {substep, right, c.forward_count, c.backward_count, anchor.gas_point(mass, gross_scale)});
+        }
+    }
+}
+
+double count_of(const EqmomPopulationSchema& schema, const EqmomExpandedMoments& moments)
+{
+    require(moments.moments.size() == schema.total_moment_width() && std::ranges::all_of(moments.moments, nonnegative),
+        "Invalid EQMOM frozen moment block.");
+    Sum count;
+    for (std::size_t r = 0; r < schema.segments().size(); ++r)
+        count += moments.segment(schema, r)[0];
+    require(nonnegative(count.value()), "Unrepresentable EQMOM frozen count.");
+    return count.value();
+}
+
+bool identical_sample(const EqmomSecondaryPoint& a, const EqmomSecondaryPoint& b)
+{
+    return a.segment_index == b.segment_index && a.primary_component_index == b.primary_component_index &&
+           a.physical_mass_kg == b.physical_mass_kg && a.local_coordinate == b.local_coordinate &&
+           a.weight == b.weight && a.is_dirac == b.is_dirac;
+}
+
+EqmomQuadratureRule successor_predecessor_rule(
+    const EqmomPopulationSchema& schema, std::span<const EqmomSecondaryPoint> samples)
+{
+    require(samples.size() <= schema.max_quadrature_points(), "EQMOM frozen sample count exceeds schema capacity.");
+    EqmomQuadratureRule rule;
+    rule.points.assign(samples.begin(), samples.end());
+    rule.relative_moment_errors.resize(schema.segments().size());
+    std::size_t offset = 0;
+    rule.segment_offsets.push_back(offset);
+    for (std::size_t r = 0; r < schema.segments().size(); ++r)
+    {
+        while (offset < samples.size() && samples[offset].segment_index == r)
+            ++offset;
+        rule.segment_offsets.push_back(offset);
+    }
+    require(offset == samples.size(), "EQMOM frozen points must be in segment order.");
+    return rule;
+}
+
+void validate_record(const EqmomPopulationSchema& schema, const EqmomSubstepReplayRecord& record,
+    const EqmomSubstepReplayRecord* previous, const EqmomExpandedMoments& expected)
+{
+    const double end = record.start_time_s + record.duration_s;
+    require(record.family_fingerprint == schema.fingerprint() && std::isfinite(record.start_time_s) &&
+                positive(record.duration_s) && std::isfinite(end) && end > record.start_time_s,
+        "Invalid EQMOM frozen substep provenance.");
+    if (previous)
+    {
+        const double prior_end = previous->start_time_s + previous->duration_s;
+        require(close(prior_end, record.start_time_s, roundoff, previous->duration_s) &&
+                    (record.step_id > previous->step_id ||
+                        (record.step_id == previous->step_id && record.substep_id > previous->substep_id)),
+            "EQMOM frozen substeps must be contiguous and chronological.");
+    }
+    match_stocks(expected.moments, record.predecessor_moments.moments,
+        "EQMOM frozen predecessor differs from the chronological material state.");
+    const auto& before = record.predecessor_moments.moments;
+    const auto& after = record.successor_moments.moments;
+    const auto& change = record.signed_moment_change.moments;
+    require(after.size() == schema.total_moment_width() && before.size() == after.size() &&
+                change.size() == after.size() && std::ranges::all_of(after, nonnegative),
+        "Invalid EQMOM frozen successor layout.");
+    for (std::size_t i = 0; i < after.size(); ++i)
+    {
+        Sum reconstructed;
+        reconstructed += before[i];
+        reconstructed += change[i];
+        require(close(after[i], reconstructed.value(), moment_tolerance, before[i]),
+            "EQMOM frozen signed moment change does not recover the successor.");
+    }
+}
+
+void update_stocks(std::vector<double>& family, std::vector<PhaseThermalState>& phases, const StageMaterial& changes)
+{
+    const auto apply = [](double before, const Sum& delta)
+    {
+        Sum total;
+        total += before;
+        total.append(delta);
+        require(nonnegative(total.value()), "EQMOM frozen material endpoint exceeds its available stock.");
+        return total.value();
+    };
+    for (std::size_t s = 0; s < family.size(); ++s)
+    {
+        family[s] = apply(family[s], changes.family[s]);
+        for (std::size_t r = 0; r < phases.size(); ++r)
+        {
+            auto& moles = phases[r].moles[s];
+            Sum available;
+            available += moles;
+            for (const double part : changes.ordinary_withdrawals[r][s].components())
+                available += -part;
+            require(nonnegative(available.value()), "EQMOM frozen material overdraws an ordinary phase donor.");
+            moles = apply(moles, changes.phases[r][s]);
+        }
+    }
+}
+
+EqmomCapillaryEquilibriumState equilibrium(const EqmomThermalReplayConfig& config, const EqmomCellThermalInput& input,
+    const EqmomFrozenThermalStock& stock, std::span<const PhaseThermalState> phases, const ExternalEnergy& external,
+    double pressure, std::optional<double> seed)
+{
+    EqmomCapillaryEquilibriumInput trial{config.schema, stock.number, stock.species_moles, stock.moments, stock.rule,
+        config.gas, config.surface_tension, phases, input.advected_energy_J, input.work_volume_m3};
+    trial.source = [&](double t, double p)
+    {
+        auto source = input.source ? input.source(t, p) : EqmomEnergySource{};
+        Sum energy = external.value, tangent = external.tangent;
+        energy += source.energy_J;
+        tangent += source.denergy_dp_l;
+        source.energy_J = energy.value();
+        // Earlier anchors have already been recovered at this p. Their source
+        // derivatives are total in p and carry no partial in the current T.
+        source.denergy_dp_l = tangent.value();
+        return source;
+    };
+    trial.branch = config.branch;
+    trial.domain = config.domain;
+    trial.basis = config.basis;
+    trial.temperature_bracket_K = config.temperature_bracket_K;
+    trial.temperature_seed_K = seed;
+    return solve_eqmom_capillary_equilibrium(trial, pressure);
+}
+} // namespace
+
+EqmomThermalReplayEvaluation evaluate_eqmom_thermal_replay(
+    const EqmomThermalReplayConfig& config, const EqmomCellThermalInput& input, double carrier_pressure_pa)
+{
+    validate_config(config, input);
+    const auto& schema = config.schema;
+    require(positive(carrier_pressure_pa) &&
+                close(input.predecessor.number, count_of(schema, input.predecessor.moments)) &&
+                close(input.successor.number, count_of(schema, input.successor.moments)),
+        "EQMOM thermal boundary stocks disagree with their frozen moments or carrier pressure.");
+    (void) schema.scaled_mass(input.predecessor.species_moles);
+    (void) schema.scaled_mass(input.successor.species_moles);
+    auto fractions = gas_mole_fractions(schema);
+    EqmomThermalReplayEvaluation result;
+    ExternalEnergy external;
+    std::vector<double> family(input.predecessor.species_moles.begin(), input.predecessor.species_moles.end());
+    // Replay takes the other phases' native material stocks. Their energy is
+    // recovered at each anchor from the explicit common cell energy and work.
+    std::vector<PhaseThermalState> phases;
+    phases.reserve(input.other_phases.size());
+    for (const auto& phase : input.other_phases)
+        phases.push_back({phase.thermodynamics, phase.moles});
+    const auto* moments = &input.predecessor.moments;
+    const EqmomSubstepReplayRecord* previous = nullptr;
+    double number = input.predecessor.number;
+    std::optional<double> seed;
+    for (std::size_t j = 0; j < input.substeps.size(); ++j)
+    {
+        require(static_cast<bool>(input.substeps[j]), "Missing EQMOM frozen substep.");
+        const auto& record = *input.substeps[j];
+        validate_record(schema, record, previous, *moments);
+
+        EqmomQuadratureRule intermediate_rule;
+        const EqmomQuadratureRule* rule = &input.predecessor.rule;
+        if (j == 0)
+            require(std::ranges::equal(rule->points, record.predecessor_samples, identical_sample),
+                "EQMOM replay must use the frozen predecessor samples in their original order.");
+        else
+        {
+            intermediate_rule = successor_predecessor_rule(schema, record.predecessor_samples);
+            rule = &intermediate_rule;
+        }
+        const EqmomFrozenThermalStock stock{number, family, record.predecessor_moments, *rule};
+        const auto state = equilibrium(config, input, stock, phases, external, carrier_pressure_pa, seed);
+        seed = state.temperature_K;
+        result.anchors.push_back({record.step_id, record.substep_id, state.temperature_K, state.dtemperature_dp_l,
+            state.total_volume_m3, state.total_internal_energy_J});
+        const Anchor anchor{config, state, fractions, carrier_pressure_pa};
+        replay_crossings(anchor, record, j, result);
+        StageMaterial changes(family.size(), phases.size());
+        for (std::size_t i = 0; i < record.allocations.size(); ++i)
+        {
+            require(number > 0 || record.allocations[i].kind == EqmomAllocationKind::Birth,
+                "An empty EQMOM predecessor has no original material allocation.");
+            replay_allocation(anchor, record.allocations[i], j, i, changes, external, result);
+        }
+        for (const auto& [mass, count] : changes.outside_products)
+        {
+            const auto terminal = changes.terminal_counts.find(mass);
+            require(terminal != changes.terminal_counts.end() && close(count.value(), terminal->second.value()),
+                "EQMOM frozen product outside family support has no matching terminal allocation.");
+        }
+        require(close(changes.coalesced.value(), record.coalescence_count) &&
+                    close(changes.broken.value(), record.breakup_count),
+            "EQMOM frozen collision or breakup count differs from its allocation ledger.");
+        const double next_number = count_of(schema, record.successor_moments);
+        Sum balance;
+        balance += number;
+        balance.append(changes.created);
+        balance.append(changes.broken);
+        for (const auto* loss : {&changes.coalesced, &changes.removed})
+            for (const double part : loss->components())
+                balance += -part;
+        require(close(next_number, balance.value(), moment_tolerance, std::max(number, changes.created.value())),
+            "EQMOM frozen allocation count does not recover the successor.");
+        update_stocks(family, phases, changes);
+        number = next_number;
+        moments = &record.successor_moments;
+        previous = &record;
+    }
+    match_stocks(
+        moments->moments, input.successor.moments.moments, "EQMOM replay final moments do not match the successor.");
+    match_stocks(
+        input.successor.species_moles, family, "EQMOM replay species packets do not recover final native stock.");
+    result.final = equilibrium(config, input, input.successor, phases, external, carrier_pressure_pa, seed);
+    result.external_energy_J = external.value.value();
+    result.external_energy_pressure_tangent = external.tangent.value();
+    return result;
+}
+} // namespace SimpleFluid::Reacting
