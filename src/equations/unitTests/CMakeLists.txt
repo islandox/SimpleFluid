@@ -2,7 +2,7 @@
 
 file(GLOB TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test*.cc")
 # Check standalone public headers without a PCH.
-set_source_files_properties(testFrameworkConcepts.cc testQbmmCapillaryThermodynamics.cc
+set_source_files_properties(testFrameworkConcepts.cc testQbmmCapillaryThermodynamics.cc testEqmomSchemaAndInversion.cc
     PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 list(FILTER TEST_SOURCES EXCLUDE REGEX
      ".*/testBoussinesqModelMultiRank\\.cc$")
@@ -30,7 +30,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
          TEST_NAME STREQUAL "testSpeciesBubbleProcesses")
     simplefluid_discover_tests(${TEST_NAME}
       PROPERTIES LABELS "reacting_gas\\;kinetics\\;conservation")
-  elseif(TEST_NAME MATCHES "^testQbmm")
+  elseif(TEST_NAME MATCHES "^test(Qbmm|Eqmom)")
     simplefluid_discover_tests(${TEST_NAME}
       PROPERTIES LABELS "qbmm\\;reacting_gas\\;conservation")
   else()
