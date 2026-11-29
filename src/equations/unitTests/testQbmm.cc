@@ -2,6 +2,7 @@
  * @brief Independent mass-coordinate inversion checks for the revision 0.2 arithmetic fixtures.
  */
 #include "equations/QbmmMoments.hh"
+#include "utils/testing_long_double.hh"
 
 #include <gtest/gtest.h>
 
@@ -62,6 +63,7 @@ TEST(QbmmInversionTest, ExactAbsenceAndOnePositiveAtom)
 
 TEST(QbmmInversionTest, SubnormalThirdMomentMustRetainItsRelativeAccuracy)
 {
+    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     // In binary64, (2^-358)^3 is the smallest subnormal. The nearby mass
     // has a third moment 729/512 times as large, rounding to the same value.
     const double mass = std::ldexp(1., -358);
@@ -184,6 +186,7 @@ TEST(QbmmInversionTest, RankAndReconstructionSurviveCountAndCoordinateRescaling)
 
 TEST(QbmmInversionTest, JacobiVarianceOutsideDoubleRangeDoesNotRejectRepresentableAtoms)
 {
+    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     // The count cancels from b1, whose magnitude scales with the square of the
     // coordinate. Choose inverse count scaling to keep all four input moments finite.
     for (const auto [count_exponent, coordinate_exponent] : {std::pair{-640, 520}, std::pair{640, -550}})

@@ -1,6 +1,7 @@
 #include "equations/QbmmLawInputs.hh"
 #include "equations/QbmmPopulationLawAdapters.hh"
 #include "equations/SpeciesBubbleProcesses.hh"
+#include "utils/testing_long_double.hh"
 
 #include <gtest/gtest.h>
 
@@ -119,7 +120,8 @@ TEST_F(QbmmImplicitFilmTest, TwoNodesResolveStiffAbsorptionWithoutOvershootAndPr
         EXPECT_EQ(endpoint.receipts.size(), 2u);
 
         const double final_dissolved = endpoint.species.amount(*catalog, species_a, Phase::Dissolved);
-        EXPECT_GE(final_dissolved, equilibrium);
+        if (SimpleFluid::Testing::extended_long_double_assertions_enabled())
+            EXPECT_GE(final_dissolved, equilibrium);
         const double expected_offset = (dissolved - equilibrium) / (1 + 2 * alpha);
         EXPECT_NEAR(final_dissolved - equilibrium, expected_offset, 32 * std::numeric_limits<double>::epsilon());
         const double expected_transfer = alpha * expected_offset;

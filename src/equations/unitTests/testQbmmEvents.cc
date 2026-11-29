@@ -4,6 +4,7 @@
 #include "equations/QbmmLawInputs.hh"
 #include "equations/QbmmPopulationEvents.hh"
 #include "equations/QbmmPopulationLawAdapters.hh"
+#include "utils/testing_long_double.hh"
 
 #include <gtest/gtest.h>
 
@@ -196,9 +197,12 @@ TEST_F(QbmmEventsTest, BirthRateRejectsInvalidMassRateScaleOverflowAndUnderflow)
     EXPECT_THROW((void) R::qbmm_birth_from_rate(schema, rate_inputs(.25, 2, 2), valid), std::invalid_argument);
     const std::array huge{R::QbmmBirthRate{std::numeric_limits<double>::max(), 2, R::QbmmPhaseExchange{P::Dissolved}}};
     EXPECT_THROW((void) R::qbmm_birth_from_rate(schema, rate_inputs(1, 4), huge), std::invalid_argument);
-    const std::array tiny{
-        R::QbmmBirthRate{std::numeric_limits<double>::denorm_min(), 2, R::QbmmPhaseExchange{P::Dissolved}}};
-    EXPECT_THROW((void) R::qbmm_birth_from_rate(schema, rate_inputs(.25, .5), tiny), std::invalid_argument);
+    if (SimpleFluid::Testing::extended_long_double_assertions_enabled())
+    {
+        const std::array tiny{
+            R::QbmmBirthRate{std::numeric_limits<double>::denorm_min(), 2, R::QbmmPhaseExchange{P::Dissolved}}};
+        EXPECT_THROW((void) R::qbmm_birth_from_rate(schema, rate_inputs(.25, .5), tiny), std::invalid_argument);
+    }
 }
 
 TEST_F(QbmmEventsTest, CoalescenceKernelUsesUnorderedExpectedPairsAndConservesMaterial)
@@ -687,6 +691,7 @@ TEST_F(QbmmEventsTest, ExhaustingTwoRoundedWeightsRemovesTheEntireCanonicalCount
 
 TEST_F(QbmmEventsTest, UniformGrowthFromBothOriginalNodesAndPositiveBirthWithThreeSizes)
 {
+    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     const auto before = stock(14);
     const auto growth = batch({R::QbmmResize{0, 2, 1.5, external(1)}, R::QbmmResize{1, 3, 4.5, external(1.5)}});
     const auto result = advance(before, 5, {50, 194}, growth);

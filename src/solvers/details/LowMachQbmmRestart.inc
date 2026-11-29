@@ -766,7 +766,7 @@ void restart_forced_family_impulses(Archive& io, Diagnostics& stats, Interval& i
         return;
     if constexpr (std::is_same_v<Archive, RestartReader>)
     {
-        stats.impulse_parts.emplace();
+        stats.impulse_parts.emplace(LowMachMixtureSolver::ExternalImpulseParts{});
         interval.emplace();
     }
     check(interval.has_value(), "QBMM restart body impulse requires interval provenance.");
@@ -973,7 +973,7 @@ void restart_pool_diagnostics(Archive& io, Diagnostics& value, const QbmmBulkGas
     if (!present)
         return;
     if constexpr (reading)
-        value.pool_conversion.emplace();
+        value.pool_conversion.emplace(LowMachMixtureSolver::QbmmPoolDiagnostics{});
     auto& diagnostics = *value.pool_conversion;
     io(diagnostics.law_evaluations);
     for (size_t i = 0; i < diagnostics.directions.size(); ++i)
@@ -1854,7 +1854,8 @@ void LowMachMixtureSolver::restore_qbmm_restart_impl(std::span<const std::byte> 
                         reader(shape.H2, shape.H3);
                         if (kinetic)
                         {
-                            auto& closure = cell.qbmm_kinetic_closure[a].emplace();
+                            auto& closure =
+                                cell.qbmm_kinetic_closure[a].emplace(LowMachMixtureSolver::QbmmKineticClosure{});
                             std::uint64_t active_atoms = 0;
                             reader(active_atoms, closure.node_velocities[0], closure.node_velocities[1],
                                 closure.drift_momentum);

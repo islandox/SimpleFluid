@@ -472,7 +472,7 @@ static Flow::QbmmDirectionalFlux direction_receipt(const FaceInterval& interval,
 Flow::QbmmFaceFlux face_receipt(const FaceInterval& interval, double dt, double carrier_flux)
 {
     Flow::QbmmFaceFlux result;
-    result.kinetic.emplace();
+    result.kinetic.emplace(Flow::QbmmKineticFaceFlux{});
     auto& kinetic = *result.kinetic;
     kinetic.forward = direction_receipt(interval, 0, dt);
     kinetic.backward = direction_receipt(interval, 1, dt);

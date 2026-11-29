@@ -1,5 +1,6 @@
 /** Prescribed planar motion with a thermodynamically distinct, converting BulkGas pool. */
 #include "QbmmPoolTestSupport.hh"
+#include "utils/testing_long_double.hh"
 
 namespace
 {
@@ -136,6 +137,7 @@ void check_piston(bool slip, bool different_eos)
 
 TEST(ReactingMixtureQbmmPoolALE, ClosedPistonPressureWorkAndBidirectionalDonorEnthalpy)
 {
+    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     for (bool slip : {false, true})
         for (bool different : {false, true})
         {

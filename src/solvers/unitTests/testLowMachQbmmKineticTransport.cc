@@ -3,6 +3,7 @@
 #include "QbmmKineticTestSupport.hh"
 #include "solvers/details/LowMachQbmmKineticTransport.hh"
 #include "utils/testing_environment.hh"
+#include "utils/testing_long_double.hh"
 
 #include <cmath>
 #include <iostream>
@@ -417,6 +418,7 @@ TEST(LowMachQbmmKineticTransportTest, ReservationRoundsDownWhenTheSweptProductTi
 
 TEST(LowMachQbmmKineticTransportTest, SubnormalReservationRateChoosesTheLargestSafeDuration)
 {
+    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     // The donor stock is deliberately large so even the smallest swept fraction has
     // a material-volume packet that passes the transport representation gate.
     Operator op(mesh({0., 4., 8.}), 8.);

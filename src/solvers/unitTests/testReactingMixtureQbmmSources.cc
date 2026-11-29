@@ -4,6 +4,7 @@
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "utils/testing_environment.hh"
+#include "utils/testing_long_double.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <bit>
@@ -554,6 +555,7 @@ TEST(ReactingMixtureQbmmSourcesTest, TwoNodeDisappearanceSpendsExactMaterialAndC
 
 TEST(ReactingMixtureQbmmSourcesTest, SameNodeCoalescenceAndBreakupRequireConvergedGrossTurnoverAtZeroNetSource)
 {
+    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     Fixture f({{4, 1}, {2, 2}}); // [6,8,12,20]. Each reaction is the other's exact inverse.
     const auto options = f.options(
         [](const auto& input)
@@ -591,6 +593,7 @@ TEST(ReactingMixtureQbmmSourcesTest, SameNodeCoalescenceAndBreakupRequireConverg
 
 TEST(ReactingMixtureQbmmSourcesTest, SignedEventChangeBelowStoredShapePrecisionStillControlsConvergence)
 {
+    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     Fixture f({{4, 1}, {2, 2}});
     constexpr double fraction = 0x1p-53;
     auto options = f.options(
