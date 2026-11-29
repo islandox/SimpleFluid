@@ -50,6 +50,14 @@ void Meshes::PlanarALEGeometryAccess::swap_axis_update(Mesh& mesh, size_t axis, 
         mesh.d_z_widths.swap(update.widths);
         mesh.d_geometry_state.advance_epoch();
     }
+    else if constexpr (std::same_as<Mesh, MultiRegionMesh>)
+    {
+        if (update.prepared_composite)
+        {
+            mesh.d_axial_edges.swap(update.edges);
+            mesh.d_geometry_state.advance_epoch();
+        }
+    }
 }
 
 namespace planar_ale_detail
@@ -893,7 +901,7 @@ template<TpetraTypePack Pack> void PlanarALEMeshMotion<Pack>::swap_prepared_axis
 
 template<TpetraTypePack Pack>
 void PlanarALEMeshMotion<Pack>::begin_trial_impl(
-    real_t surface_elevation, std::optional<real_t> time_step, bool preserve_accepted_epoch)
+    real_t surface_elevation, std::optional<real_t> time_step, bool preserve_accepted_epoch, bool prepared_composite)
 {
     validate_collective_trial(surface_elevation, time_step.value_or(real_t{1}), time_step.has_value());
     ArrReal candidate_edges;
@@ -909,6 +917,7 @@ void PlanarALEMeshMotion<Pack>::begin_trial_impl(
             {
                 trial_edges = candidate_geometry_edges(surface_elevation);
                 update.axis = prepare_axis_update(trial_edges[static_cast<size_t>(d_options.axis)]);
+                update.axis.prepared_composite = prepared_composite;
                 update.previous_cell_volumes = capture_cell_volumes();
                 old_volumes = update.previous_cell_volumes;
                 old_face_centroids = capture_face_centroids();

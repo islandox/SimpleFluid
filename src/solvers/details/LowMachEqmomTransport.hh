@@ -1,5 +1,5 @@
 /** @file LowMachEqmomTransport.hh
- * @brief Private fixed-grid transport operators for a single EQMOM family.
+ * @brief Private fixed-grid and prescribed planar transport operators for one EQMOM family.
  */
 #pragma once
 
@@ -70,16 +70,17 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomLinearOptions
     EqmomLinearLimiter limiter = EqmomLinearLimiter::RealizabilityOnly;
 };
 
-/** The carrier field supplies synchronized, canonical flux on a closed, fixed Cartesian mesh.
+/** The carrier field supplies synchronized, canonical flux (relative to the mesh for a live planar trial).
  * These operators publish a candidate only after all ranks have certified the transport.
  */
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportResult transport_eqmom_implicit(const Mesh& mesh,
     const Face& carrier, const EqmomTransportFieldState& fields, double duration_s,
-    const EqmomImplicitOptions& options = {}, EqmomImplicitWorkspace* workspace = nullptr);
+    const EqmomImplicitOptions& options = {}, EqmomImplicitWorkspace* workspace = nullptr,
+    const EqmomPlanarContext* planar = nullptr);
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh,
     const Face& carrier, const EqmomTransportFieldState& fields, double duration_s,
-    const EqmomKineticOptions& options = {});
+    const EqmomKineticOptions& options = {}, const EqmomPlanarContext* planar = nullptr);
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportResult transport_eqmom_linear(const Mesh& mesh,
     const Face& carrier, const EqmomTransportFieldState& fields, double duration_s,
-    const EqmomLinearOptions& options = {});
+    const EqmomLinearOptions& options = {}, const EqmomPlanarContext* planar = nullptr);
 } // namespace SimpleFluid::Reacting::eqmom_transport_detail

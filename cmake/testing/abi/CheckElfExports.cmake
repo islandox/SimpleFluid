@@ -1023,6 +1023,26 @@ simplefluid_require_reacting_api(
 simplefluid_require_reacting_api(
     "^${eqmom_ns}evaluate_eqmom_thermal_replay[(]${eqmom_ns}EqmomThermalReplayConfig const&, ${eqmom_ns}EqmomCellThermalInput const&, double[)]$" 1)
 
+# Fixed and prescribed-planar EQMOM solver facade and portable v12 archive.
+set(simplefluid_eqmom_solver_public_symbol_budget 6)
+set(eqmom_solver_state "${eqmom_ns}EqmomSolverState")
+set(eqmom_solver_options "${eqmom_ns}EqmomSolverOptions")
+set(eqmom_restart_binding "${eqmom_ns}EqmomRestartBinding")
+set(eqmom_archive_span "${simplefluid_stage3_std}span<${simplefluid_stage3_std}byte const, [0-9]+u?l*>")
+set(eqmom_legacy_span "${simplefluid_stage3_std}span<${eqmom_ns}EqmomLegacyCell const, [0-9]+u?l*>")
+simplefluid_require_reacting_api(
+    "^${eqmom_ns}advance_eqmom_fixed[(]${simplefluid_stage3_scalar_face} const&, ${eqmom_solver_state} const&, double, ${eqmom_solver_options} const&[)]$" 1)
+simplefluid_require_reacting_api(
+    "^${eqmom_ns}advance_eqmom_planar_ale[(]${simplefluid_stage3_scalar_face} const&, ${eqmom_solver_state} const&, ${simplefluid_native_ale_motion}&, double, double, ${eqmom_solver_options} const&[)]$" 1)
+simplefluid_require_reacting_api(
+    "^${eqmom_ns}serialize_eqmom_restart[(]${simplefluid_stage3_native_mesh} const&, ${eqmom_solver_state} const&, ${eqmom_restart_binding} const&, ${simplefluid_native_ale_motion} const[*][)]$" 1)
+simplefluid_require_reacting_api(
+    "^${eqmom_ns}restore_eqmom_restart[(]${simplefluid_stage3_native_mesh} const&, ${eqmom_archive_span}, ${eqmom_solver_state}&, ${eqmom_restart_binding} const&, ${simplefluid_native_ale_motion}[*][)]$" 1)
+simplefluid_require_reacting_api(
+    "^${eqmom_ns}migrate_qbmm_to_eqmom[(]${simplefluid_stage3_native_mesh} const&, ${qbmm_schema} const&, ${eqmom_legacy_span}, ${eqmom_ns}EqmomSolverBinding const&[)]$" 1)
+simplefluid_require_reacting_api(
+    "^${eqmom_ns}report_eqmom_state[(]${simplefluid_stage3_native_mesh} const&, ${eqmom_solver_state} const&[)]$" 1)
+
 # Q2 initialization, migration and fixed-mesh restart, plus four Q7a restart entry points.
 set(simplefluid_qbmm_state_public_symbol_budget 9)
 set(qbmm_flow "${qbmm_ns}LowMachMixtureSolver")
@@ -1529,7 +1549,7 @@ math(EXPR simplefluid_retired_mesh_total_symbol_budget
 math(EXPR simplefluid_api_symbol_lower_bound
     "${simplefluid_pre_retirement_api_symbol_lower_bound} - ${simplefluid_retired_mesh_total_symbol_budget}")
 math(EXPR simplefluid_api_symbol_upper_bound
-    "${simplefluid_preexisting_api_symbol_upper_bound} + ${simplefluid_qbmm_report_public_symbol_budget} + ${simplefluid_qbmm_transport_public_symbol_budget} + ${simplefluid_qbmm_source_public_symbol_budget} + ${simplefluid_qbmm_state_public_symbol_budget} + ${simplefluid_qbmm_public_symbol_budget} + ${simplefluid_eqmom_public_symbol_budget} + ${simplefluid_eqmom_sources_public_symbol_budget} + ${simplefluid_eqmom_capillary_public_symbol_budget} + ${simplefluid_reacting_schema_public_symbol_budget} + ${simplefluid_reacting_thermodynamic_public_symbol_budget} + ${simplefluid_species_adapters_public_symbol_budget} + ${simplefluid_low_mach_public_symbol_budget} + ${simplefluid_source_history_public_symbol_budget} + ${simplefluid_source_corrector_public_symbol_budget} + ${simplefluid_qbmm_step_size_rtti_budget} + ${simplefluid_caloric_domain_public_symbol_budget} + ${simplefluid_species_diffusion_public_symbol_budget} + ${simplefluid_population_events_public_symbol_budget} + ${simplefluid_population_process_public_symbol_budget} + ${simplefluid_species_surface_public_symbol_budget} + ${simplefluid_native_ale_public_symbol_budget} + ${simplefluid_conditioned_thermal_public_symbol_budget} + ${simplefluid_bouss_vapor_public_symbol_budget} + ${simplefluid_final_species_cleanup_symbol_delta} + ${simplefluid_relocated_fvm_solve_symbol_budget} - ${simplefluid_retired_mesh_exact_symbol_budget}")
+    "${simplefluid_preexisting_api_symbol_upper_bound} + ${simplefluid_qbmm_report_public_symbol_budget} + ${simplefluid_qbmm_transport_public_symbol_budget} + ${simplefluid_qbmm_source_public_symbol_budget} + ${simplefluid_qbmm_state_public_symbol_budget} + ${simplefluid_qbmm_public_symbol_budget} + ${simplefluid_eqmom_public_symbol_budget} + ${simplefluid_eqmom_sources_public_symbol_budget} + ${simplefluid_eqmom_capillary_public_symbol_budget} + ${simplefluid_eqmom_solver_public_symbol_budget} + ${simplefluid_reacting_schema_public_symbol_budget} + ${simplefluid_reacting_thermodynamic_public_symbol_budget} + ${simplefluid_species_adapters_public_symbol_budget} + ${simplefluid_low_mach_public_symbol_budget} + ${simplefluid_source_history_public_symbol_budget} + ${simplefluid_source_corrector_public_symbol_budget} + ${simplefluid_qbmm_step_size_rtti_budget} + ${simplefluid_caloric_domain_public_symbol_budget} + ${simplefluid_species_diffusion_public_symbol_budget} + ${simplefluid_population_events_public_symbol_budget} + ${simplefluid_population_process_public_symbol_budget} + ${simplefluid_species_surface_public_symbol_budget} + ${simplefluid_native_ale_public_symbol_budget} + ${simplefluid_conditioned_thermal_public_symbol_budget} + ${simplefluid_bouss_vapor_public_symbol_budget} + ${simplefluid_final_species_cleanup_symbol_delta} + ${simplefluid_relocated_fvm_solve_symbol_budget} - ${simplefluid_retired_mesh_exact_symbol_budget}")
 math(EXPR simplefluid_api_symbol_reviewed_maximum
     "${simplefluid_api_symbol_upper_bound} - 3")
 math(EXPR simplefluid_api_symbol_upper_bound
