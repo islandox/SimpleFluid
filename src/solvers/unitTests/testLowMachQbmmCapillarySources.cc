@@ -508,7 +508,19 @@ TEST(QbmmCapillarySources, ConstructiveEventsCloseEnergyVolumeAndNonidealNodeEnt
         controller.commit(trial);
         EXPECT_EQ(f.calls, calls);
         EXPECT_EQ(f.node_calls, node_calls);
+        const auto archive = controller.serialize_qbmm_restart();
+        controller.restore_qbmm_restart(archive);
+        EXPECT_EQ(f.calls, calls);
+        EXPECT_EQ(f.node_calls, node_calls);
         near(f.flow->state().time, dt, 1e-13);
+        for (size_t c = 0; c < trial.state().cells.size(); ++c)
+        {
+            const auto& restored = f.flow->state().cells[c].phases[1];
+            const auto& accepted = trial.state().cells[c].phases[1];
+            near(restored.temperature, accepted.temperature, 1e-13);
+            near(restored.absolute_pressure, accepted.absolute_pressure, 1e-13);
+            near(restored.internal_energy, accepted.internal_energy, 1e-13);
+        }
     }
 }
 

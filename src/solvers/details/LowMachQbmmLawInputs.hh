@@ -358,8 +358,9 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_kinetic_closure(
 }
 
 /** Recheck instantaneous hard gates using the archived physical traces and node velocities. */
-SIMPLEFLUID_SOLVERS_LOCAL inline void validate_archived_node_slip_gates(
-    const Flow::Options& options, const Flow::CellState& cell, double bulk_volume_m3)
+SIMPLEFLUID_SOLVERS_LOCAL inline void validate_archived_node_slip_gates(const Flow::Options& options,
+    const Flow::CellState& cell, double bulk_volume_m3,
+    std::span<const std::optional<QbmmCapillaryFamilyState>> capillary_states = {})
 {
     for (std::size_t a = 0; a < cell.qbmm_kinetic_closure.size(); ++a)
     {
@@ -372,8 +373,9 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_archived_node_slip_gates(
         const auto& family = *options.qbmm_families[a];
         const auto view = kinetic_cell_view(family, cell, a);
         const auto quadrature = invert_qbmm_moments(qbmm_cell_moments(family, view));
-        const auto inputs =
-            make_kinetic_law_inputs(family, cell, a, bulk_volume_m3, cell.qbmm_kinetic_eos_volumes, view, quadrature);
+        const auto* capillary = !capillary_states.empty() && capillary_states[a] ? &*capillary_states[a] : nullptr;
+        const auto inputs = make_kinetic_law_inputs(
+            family, cell, a, bulk_volume_m3, cell.qbmm_kinetic_eos_volumes, view, quadrature, {}, capillary);
         for (std::size_t i = 0; i < closure->active_atoms; ++i)
             validate_node_slip_gate(family,
                 evaluate_qbmm_node_slip_applicability(law, inputs, i, kinetic_speed(closure->node_velocities[i])));

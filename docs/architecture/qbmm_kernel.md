@@ -321,8 +321,8 @@ fraction and an energy-balanced timestep give no empirical validity range for a 
 | Gravity and applicability | Fixed native implicit transport, fixed closed Cartesian kinetic Euler, and fixed shared-carrier SSPRK2 on Cartesian or qualified cylindrical meshes admit optional SI acceleration. Fixed cylindrical kinetic Euler admits optional axial acceleration. Prescribed planar ALE admits acceleration for count-only flow, native implicit QBMM and shared-carrier SSPRK2 without pool conversion. A supplied zero vector selects the forced policy. Moving kinetic Euler and forced moving pools reject. Applicability ranges come from the supplied laws. |
 | Family schema | One named fixed-composition family per dispersed gas phase; catalog, family stamp, reference scale and phase ordering agree on all ranks. Variable composition, cross-family coalescence and unmigrated count-only state reject. |
 | Local material and topology | Constructive paired birth, growth, shrinkage, disappearance, coalescence and breakup. Transfers may involve the liquid carrier, a declared external reservoir, or the designated gas pool for a tagged birth or disappearance. Family material slots targeting passive background gas reject. Generic chemistry, face transport and interphase laws can act on their admitted unbound compartments. A legacy number law must name only unbound populations. Selective or unpaired family material returned by a law rejects the preview. |
-| Thermal and pool closures | Common temperature. Capillarity uses the mechanical gas-energy closure in both fixed native implicit velocity modes, fixed kinetic Euler with node-dependent slip, and fixed shared-carrier SSPRK2 with either limiter. These modes admit optional gravity on their supported meshes. Each bound family needs an explicit surface-tension law. The explicit gas pool admits both native implicit velocity modes, fixed with optional acceleration or planar with absent acceleration. Capillarity with planar ALE, pool conversion or count-only dispersed phases rejects. Separate phase or node temperatures, full interfacial energy, and pool conversion with either explicit integrator reject. Passive background gas carries its own inventory. |
-| Transactions and restart | All owners use a common numerical configuration and controller selection. Commit publishes one retained trial. Rejection preserves accepted canonical state, histories and other compatible previews. Fixed-grid restart supports versions 1–5 under their original modes, version 7 for unforced Cartesian kinetic Euler, version 8 for unforced realizable linear SSPRK2 with the default limiter, and tagged version 9 for forced explicit, axial kinetic and TVD-MC SSPRK2 payloads. Unforced moving implicit restart uses version 6. Unforced moving linear restart uses version 9 tag 7. Forced moving implicit and linear restart use version 9 tags 12 and 13 respectively. Version 10 tags 8–11 bind the admitted pool modes. Moving records bind the original and accepted geometry, motion controls, partition, target policy and supplied physics. |
+| Thermal and pool closures | Common temperature. Milestone 1 capillarity uses the mechanical gas-energy closure in both fixed native implicit velocity modes, fixed Cartesian and axial kinetic Euler with node-dependent slip, and fixed shared-carrier SSPRK2 with either limiter. These modes admit optional gravity on their supported meshes. Each bound family needs an explicit surface-tension law. The explicit gas pool admits both native implicit velocity modes, fixed with optional acceleration or planar with absent acceleration. Capillarity with planar ALE, pool conversion, count-only dispersed phases or count-only migration rejects. Separate phase or node temperatures, full interfacial energy, and pool conversion with either explicit integrator reject. Passive background gas carries its own inventory. |
+| Transactions and restart | All owners use a common numerical configuration and controller selection. Commit publishes one retained trial. Rejection preserves accepted canonical state, histories and other compatible previews. Fixed-grid restart supports versions 1–5 under their original modes, version 7 for unforced Cartesian kinetic Euler, version 8 for unforced realizable linear SSPRK2 with the default limiter, and tagged version 9 for forced explicit, axial kinetic and TVD-MC SSPRK2 payloads. Unforced moving implicit restart uses version 6. Unforced moving linear restart uses version 9 tag 7. Forced moving implicit and linear restart use version 9 tags 12 and 13 respectively. Version 10 tags 8–11 bind the admitted pool modes. Version 11 binds fixed-mesh capillarity, including explicitly configured identically zero laws. Moving records bind the original and accepted geometry, motion controls, partition, target policy and supplied physics. |
 
 The capillary path evaluates the dispersed gas EOS at each atom's internal
 Laplace pressure. Phase state stores the carrier pressure, which also owns
@@ -347,8 +347,37 @@ mechanical residual \(-2\sigma A/3\) to the liquid, where \(A\) is the area of
 the disappearing inventory. External extraction declares its energy exchange.
 Heat transfer and Fourier contacts use the resolved capillary caloric slope.
 Pressure-domain queries handle actual node pressure bounds and stability at
-material precursors, successors, and products. Portable capillary restart
-requires C5, including for explicitly configured zero-tension laws.
+material precursors, successors, and products.
+
+### Capillary restart and reporting
+
+Portable version 11 assigns tags 14 and 15 to shared-carrier and supplied-slip
+native implicit transport, tags 16 and 17 to Cartesian and axial kinetic
+Euler, and tags 18 and 19 to SSPRK2 with the realizability-only and TVD-MC
+limiters.
+It binds the capillary energy basis and policy revision, ordered phase, family
+and catalog identities, immutable surface-tension law metadata and parameters,
+physical provider identities, advance controls, optional acceleration, and
+controller signature. Supplied EOS and viscosity providers need declared
+restart identities. Each rank restores its own shard on the same geometry
+and partition, including ranks with no owned cells. Configured zero tension
+still writes version 11 and uses the common-pressure numerical path to advance.
+The version 11 reader requires a capillary configuration. Versions 5–10 retain
+their existing schemas and readers for non-capillary configurations.
+
+The capillary section of each occupied family report gives the carrier pressure,
+surface tension and its temperature derivative, and the resolved state of
+each active node. It records gas and surface internal energy, the conserved
+phase energy, and the minimum mechanical stability margin. The surface term
+is zero under the Milestone 1 mechanical gas-energy basis. The corresponding
+family minimum is reduced across the communicator. An absent family has no
+capillary sample and contributes no value to the minimum.
+
+An available transport snapshot provides the difference between the resolved
+family volume and its advected work volume, \(V_b-W_{\rm adv}\). A live trial
+or retained accepted interval can supply this difference. Portable restart
+preserves the accepted state and diagnostics. Its earlier raw transport
+receipts remain unavailable until a new interval is evaluated.
 
 The release suite follows circulating polydisperse gas across partition faces into exact vacuum,
 combines it with population events, unrelated mole-changing chemistry and heat, and checks the
@@ -722,9 +751,9 @@ retained velocities. Hard instantaneous ranges are checked on these operands dur
 Portable restore recomputes derived drift momentum from the retained nodes and accepts older
 rounding only within a componentwise bound from the absolute node momenta. Live closures require
 exact agreement with the canonical calculation.
-Earlier portable versions require their original model selections. The v7 kinetic image requires
-a fixed Cartesian mesh. Kinetic transport rejects moving meshes, SSPRK2, BDF2, separate temperatures, variable composition,
-bulk-gas conversion and capillarity.
+Earlier portable versions require their original model selections. The v7 kinetic image uses
+a fixed Cartesian mesh without capillarity. Kinetic transport rejects moving meshes, SSPRK2,
+BDF2, separate temperatures, variable composition, and bulk-gas conversion.
 
 ### Q8b fixed Cartesian kinetic gravity
 
