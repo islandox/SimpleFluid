@@ -1,0 +1,228 @@
+/** @file EqmomPopulationEvents.hh
+ * @brief Constructive local sources for one fixed-composition EQMOM population.
+ */
+#pragma once
+
+#include "equations/EqmomQuadrature.hh"
+
+#include <functional>
+#include <variant>
+
+namespace SimpleFluid::Reacting
+{
+enum class EqmomEventStatus
+{
+    Accepted,
+    InvalidState,
+    InvalidInput,
+    BoundaryTrapping,
+    NonuniqueTransmission,
+    SupportViolation,
+    MissingBoundaryOutlet,
+    CountDonorOverdraw,
+    SpeciesDonorOverdraw,
+    IntegrationFailure,
+    InconsistentEndpoint,
+    UnrepresentableEndpoint,
+    StepSizeExhausted
+};
+
+enum class EqmomPhaseExchange
+{
+    Dissolved,
+    BulkGas
+}; ///< BulkGas is the unassigned Resolved compartment.
+struct EqmomReservoirExchange
+{
+    std::string identity;
+};
+
+using EqmomTransferCounterpart = std::variant<EqmomPhaseExchange, EqmomReservoirExchange>;
+
+struct EqmomAffineGrowth
+{
+    std::uint32_t law_regime_tag;
+    double reference_mass_kg, speed_kg_per_s, slope_per_s;
+};
+
+struct EqmomGrowthLaw
+{
+    /// dx/dt at physical mass, regime tag, and absolute time. Supply either this or the affine table.
+    std::function<double(double, std::uint32_t, double)> rate;
+    std::vector<EqmomAffineGrowth> affine;
+    std::vector<double> time_breaks_s;     ///< Jump or reversal times of the general law.
+    std::vector<double> turning_masses_kg; ///< Declared stationary boundaries of smooth monotone branches.
+    EqmomTransferCounterpart counterpart = EqmomPhaseExchange::Dissolved;
+    /// Reserve this fraction of each original donor for growth. When disengaged, grow the retained measure.
+    std::optional<double> reserved_fraction;
+};
+
+struct EqmomBirthAtom
+{
+    double number_per_s, mass_kg;
+    EqmomTransferCounterpart counterpart;
+};
+
+struct EqmomBirthKernel
+{
+    std::size_t segment;
+    EqmomPrimaryComponent rate; ///< weight is count/s. Supply a local mean and width.
+    EqmomTransferCounterpart counterpart;
+};
+
+struct EqmomCoalescenceLaw
+{
+    /// Default kernel K(x,y)=constant + additive*(x+y). Units m³/s and m³/(kg s).
+    double constant = 0, additive = 0;
+    std::function<double(double, double)> kernel;
+    /// For a supplied kernel, certify 0 <= K(x,y) <= this value on the occupied donor supports.
+    double support_bound = 0;
+};
+
+struct EqmomDaughterFraction
+{
+    double fraction, probability;
+};
+
+struct EqmomBreakupLaw
+{
+    std::function<double(double, std::uint32_t)> frequency;
+    /// Certified upper frequency on each occupied support, in schema order.
+    std::vector<double> support_bounds;
+    /// Label one daughter. Each outcome creates eta*x and the complementary mass.
+    std::function<double(double, double, std::uint32_t)> daughter_density; ///< (eta, parent mass, regime tag)
+    std::vector<EqmomDaughterFraction> daughters; ///< Discrete alternative to daughter_density.
+};
+
+struct EqmomDisappearanceLaw
+{
+    std::function<double(double, std::uint32_t)> frequency;
+    std::vector<double> support_bounds; ///< Certified upper frequencies on occupied supports, in schema order.
+    EqmomTransferCounterpart counterpart = EqmomPhaseExchange::Dissolved;
+};
+
+struct EqmomFilmValues
+{
+    double coefficient_m_per_s, transfer_area_m2, equilibrium_mol_per_m3;
+};
+
+/** A single transferred species in a pure-component family. All its segments share one dissolved solve. */
+struct EqmomImplicitFilm
+{
+    SpeciesId species;
+    double liquid_volume_m3;
+    std::function<EqmomFilmValues(const EqmomSecondaryPoint&, std::uint32_t)> values;
+};
+
+struct EqmomEventBatch
+{
+    std::uint64_t family_fingerprint = 0, step_id = 0, substep_id = 0;
+    double start_time_s = 0, duration_s = 0, bulk_volume_m3 = 1;
+    std::optional<EqmomGrowthLaw> growth;
+    std::vector<EqmomBirthAtom> birth_atoms;
+    std::vector<EqmomBirthKernel> birth_kernels;
+    EqmomCoalescenceLaw coalescence;
+    std::optional<EqmomBreakupLaw> breakup;
+    std::optional<EqmomDisappearanceLaw> disappearance;
+    std::optional<EqmomImplicitFilm> film;
+    std::optional<EqmomTransferCounterpart> lower_outlet, upper_outlet;
+};
+
+struct EqmomPopulationState
+{
+    double number = 0;
+    EqmomCompactShapeState shape;
+};
+
+struct EqmomInterfaceReceipt
+{
+    std::size_t right_segment = 0;
+    double boundary_mass_kg = 0, forward_count = 0, backward_count = 0, net_count = 0;
+    std::array<double, 5> scaled_moments{};
+    std::vector<double> left_incidence, right_incidence;
+};
+
+enum class EqmomAllocationKind
+{
+    Birth,
+    Growth,
+    Film,
+    Coalescence,
+    Breakup,
+    Disappearance,
+    LowerOutlet,
+    UpperOutlet
+};
+
+struct EqmomFrozenAllocationReceipt
+{
+    EqmomAllocationKind kind;
+    double count = 0;
+    std::optional<std::size_t> donor_segment, second_donor_segment;
+    double donor_mass_kg = 0, second_donor_mass_kg = 0, product_mass_kg = 0, second_product_mass_kg = 0;
+    std::optional<EqmomTransferCounterpart> counterpart;
+    std::vector<double> family_mole_change; ///< Signed catalog-ordered exchange with the declared counterpart.
+};
+
+struct EqmomSubstepReplayRecord
+{
+    std::uint64_t family_fingerprint = 0, step_id = 0, substep_id = 0;
+    double start_time_s = 0, duration_s = 0, coalescence_count = 0, breakup_count = 0;
+    std::size_t donor_panels = 0, donor_evaluations = 0; ///< Includes trial donor-rule nodes during refinement.
+    std::vector<EqmomSecondaryPoint> predecessor_samples;
+    std::vector<EqmomFrozenAllocationReceipt> allocations;
+    EqmomExpandedMoments predecessor_moments, successor_moments, signed_moment_change;
+    std::vector<EqmomInterfaceReceipt> crossings;
+};
+
+struct EqmomDonorShortfall
+{
+    std::optional<std::size_t> segment, sample;
+    std::optional<SpeciesId> species;
+    std::optional<SpeciesPhase> phase;
+    double requested = 0, available = 0; ///< Counts for named samples, fractions for support bounds, mol for species.
+};
+
+struct EqmomPopulationEndpoint
+{
+    CellSpeciesState species;
+    EqmomPopulationState population;
+    EqmomExpandedMoments moments;
+    EqmomQuadratureRule quadrature;
+};
+
+struct EqmomPopulationAdvance
+{
+    EqmomEventStatus status = EqmomEventStatus::InvalidState;
+    std::string diagnostic;
+    std::optional<EqmomDonorShortfall> shortfall;
+    std::optional<EqmomPopulationEndpoint> endpoint;
+    std::vector<std::shared_ptr<const EqmomSubstepReplayRecord>> replay;
+    std::vector<EqmomInterfaceReceipt> crossings;
+    std::size_t attempted_steps = 0, refinements = 0, crossing_refinements = 0;
+    [[nodiscard]] bool accepted() const noexcept { return status == EqmomEventStatus::Accepted; }
+};
+
+struct EqmomSourceControls
+{
+    double integration_relative_tolerance = 2e-9;
+    unsigned max_panel_refinements = 6;
+};
+
+struct EqmomSubstepControls
+{
+    EqmomSourceControls source;
+    double relative_tolerance = 1e-3, absolute_moment_tolerance = 1e-12;
+    unsigned max_halvings = 12;
+};
+
+/** Advance once from one frozen predecessor. Endpoints and replay records are published together on acceptance. */
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_EXPORT EqmomPopulationAdvance advance_eqmom_population(
+    const EqmomPopulationSchema& schema, const CellSpeciesState& species, const EqmomPopulationState& population,
+    const EqmomEventBatch& batch, const EqmomSourceControls& controls = {});
+
+/** Chronological step doubling. The committed path consists of the accepted half-steps. */
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_EXPORT EqmomPopulationAdvance advance_eqmom_population_substepped(
+    const EqmomPopulationSchema& schema, const CellSpeciesState& species, const EqmomPopulationState& population,
+    const EqmomEventBatch& batch, const EqmomSubstepControls& controls = {});
+} // namespace SimpleFluid::Reacting
