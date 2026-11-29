@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 #include <numbers>
 #include <numeric>
+#include <stdexcept>
 
 namespace
 {
@@ -358,7 +359,18 @@ double total_energy(const Flow::CellState& cell)
         [](double sum, const auto& phase) { return sum + phase.internal_energy; });
 }
 
-TEST(QbmmCapillarySources, ConstructiveEventsCloseEnergyVolumeAndNonidealNodeEnthalpyAcrossIntegrators)
+double piston_surface(double time, double step)
+{
+    return std::fma(.125, time + step, 1.);
+}
+
+void prescribe_piston(const Fixture& fixture, R::ReactingMixtureOptions& options)
+{
+    options.planar_motion = std::make_shared<const R::MixturePlanarMotionProvider>(
+        R::MixturePlanarMotionProvider{fixture.mesh, {}, "capillary-source piston", 1, piston_surface});
+}
+
+void check_constructive_events(bool moving)
 {
     static constexpr double heating = 400.;
     struct Case
@@ -383,10 +395,34 @@ TEST(QbmmCapillarySources, ConstructiveEventsCloseEnergyVolumeAndNonidealNodeEnt
             0.}};
     for (const auto& test : cases)
     {
+        const Mode mode = moving && test.mode == Mode::Kinetic ? Mode::Implicit : test.mode;
         SCOPED_TRACE(static_cast<int>(test.kind));
-        Fixture f(test.mode, test.before);
-        auto controls =
-            f.controls([&](const auto&) { return Operations{test.operation}; }, test.signed_scaled_mass != 0.);
+        Fixture f(mode, test.before);
+        const double target = moving ? piston_surface(0., dt) : 1.;
+        bool inject_fault = false;
+        int faults = 0;
+        auto controls = f.controls(
+            [&](const auto& input)
+            {
+                const auto& location = input.law_inputs->location;
+                const double surface = moving ? piston_surface(0., input.time_step) : 1.;
+                if (location)
+                {
+                    EXPECT_EQ(location->geometryEpoch, f.mesh->geometry_epoch());
+                    near(location->centroid[2], surface / 2., 1e-13);
+                }
+                EXPECT_TRUE(location);
+                near(input.law_inputs->bulk_volume_m3, surface, 1e-13);
+                if (inject_fault)
+                {
+                    ++faults;
+                    throw std::runtime_error("Capillary source fault on the sole planar cell owner.");
+                }
+                return Operations{test.operation};
+            },
+            test.signed_scaled_mass != 0.);
+        if (moving)
+            prescribe_piston(f, controls);
         controls.source = [](const auto&, double)
         {
             R::ReactionSourceInput input;
@@ -398,11 +434,12 @@ TEST(QbmmCapillarySources, ConstructiveEventsCloseEnergyVolumeAndNonidealNodeEnt
         const auto report = controller.qbmm_report(trial);
         ASSERT_TRUE(trial.interphase_receipt());
         near(trial.diagnostics().external_heat, heating, 1e-13);
-        EXPECT_NEAR(trial.diagnostics().flow.pressure_work, 0., .01);
+        const double piston_work = -trial.state().thermodynamic_pressure * (target - 1.);
+        EXPECT_NEAR(trial.diagnostics().flow.pressure_work, piston_work, .01);
         EXPECT_NEAR(trial.diagnostics().net_thermal_energy, heating, 1e-6);
         EXPECT_NEAR(trial.diagnostics().external_mass, 0., 1e-13 * number * mass_scale);
         EXPECT_GT(f.sum(f.calls), 0);
-        if (test.mode == Mode::Kinetic)
+        if (mode == Mode::Kinetic)
             EXPECT_GT(f.sum(f.node_calls), 0);
 
         for (size_t c = 0; c < trial.state().cells.size(); ++c)
@@ -425,8 +462,18 @@ TEST(QbmmCapillarySources, ConstructiveEventsCloseEnergyVolumeAndNonidealNodeEnt
             const auto ref = reference_family(test.after, temperature, pressure);
             const double gas_mass = ref.mass;
             const double gas_volume = background_mass * gas_R * temperature / pressure;
-            EXPECT_NEAR(liquid_mass / liquid_density + ref.volume + gas_volume, 1., 4e-9);
-            EXPECT_NEAR(total_energy(cell), total_energy(original) + heating, .01);
+            EXPECT_NEAR(liquid_mass / liquid_density + ref.volume + gas_volume, target, 4e-9);
+            EXPECT_NEAR(total_energy(cell), total_energy(original) + heating + piston_work, .01);
+            near(trial.transport_snapshot().old_control_volumes[c], 1., 1e-13);
+            near(trial.transport_snapshot().new_control_volumes[c], target, 1e-13);
+            const auto before = reference_family(test.before, t0, p0);
+            const double advected_bubbles = trial.transport_snapshot().cells[c].phases[1].advected_material_volume;
+            EXPECT_NEAR(advected_bubbles, before.volume, 1e-13);
+            if (!test.after.empty())
+            {
+                ASSERT_TRUE(family.capillary && family.capillary->work_volume_difference_m3);
+                EXPECT_NEAR(*family.capillary->work_volume_difference_m3, ref.volume - before.volume, 1e-12);
+            }
             near(cell.phases[0].moles[0], liquid_mass / molar_mass, 1e-13);
             near(cell.phases[1].moles[0], gas_mass / molar_mass, 1e-13);
             near(cell.phases[2].moles[0], original.phases[2].moles[0], 1e-13);
@@ -435,10 +482,10 @@ TEST(QbmmCapillarySources, ConstructiveEventsCloseEnergyVolumeAndNonidealNodeEnt
             near(cell.phases[2].internal_energy, background_mass * gas_cv * temperature);
             near(family.phase_volume_m3, ref.volume);
             ASSERT_TRUE(family.geometry);
-            near(family.geometry->area_density, ref.area);
+            near(family.geometry->area_density, ref.area / target);
             for (size_t k = 0; k < ref.moments.size(); ++k)
                 near(family.moments[k], ref.moments[k], 1e-13);
-            if (test.mode != Mode::Kinetic && !test.after.empty())
+            if (mode != Mode::Kinetic && !test.after.empty())
             {
                 const auto range = std::ranges::find_if(family.applicability,
                     [](const auto& evaluation) { return evaluation.metadata.identity == "population pressure range"; });
@@ -504,6 +551,48 @@ TEST(QbmmCapillarySources, ConstructiveEventsCloseEnergyVolumeAndNonidealNodeEnt
                     molar_mass * ((gas_cv + gas_R) * temperature + b * product.pressure), 2e-10);
             }
         }
+        if (moving)
+            EXPECT_GT(trial.transport_snapshot().new_geometry_epoch, trial.transport_snapshot().old_geometry_epoch);
+        if (moving && test.kind == Kind::Disappearance)
+        {
+            const auto before = controller.qbmm_report();
+            const auto previous = f.flow->state();
+            std::vector<double> face_flux;
+            for (size_t frow = 0; frow < f.mesh->num_owned_faces(); ++frow)
+                face_flux.push_back(
+                    f.flow->volume_flux().local_value(static_cast<Flow::Pack::local_ordinal_type>(frow)));
+            inject_fault = true;
+            EXPECT_THROW((void) controller.preview(2. * dt), std::exception);
+            inject_fault = false;
+            EXPECT_EQ(f.sum(faults), 1);
+            const auto accepted = controller.qbmm_report();
+            EXPECT_EQ(accepted.provenance.geometry_epoch, before.provenance.geometry_epoch);
+            EXPECT_EQ(accepted.provenance.revision, before.provenance.revision);
+            EXPECT_EQ(accepted.provenance.generation, before.provenance.generation);
+            EXPECT_NEAR(f.flow->state().time, 0., 1e-13 * dt);
+            near(f.flow->state().thermodynamic_pressure, previous.thermodynamic_pressure, 1e-13);
+            for (size_t c = 0; c < f.mesh->num_owned_cells(); ++c)
+            {
+                const auto row = static_cast<Flow::Pack::local_ordinal_type>(c);
+                near(f.mesh->cell_volume(row), 1., 1e-13);
+                near(f.mesh->cell_centroid(row).z, .5, 1e-13);
+                near(f.flow->density().local_value(row), before.cells[c].mixture_density_kg_per_m3, 1e-13);
+                const auto& actual = f.flow->state().cells[c];
+                const auto& expected = previous.cells[c];
+                for (size_t p = 0; p < actual.phases.size(); ++p)
+                {
+                    near(actual.phases[p].internal_energy, expected.phases[p].internal_energy, 1e-13);
+                    EXPECT_NEAR(actual.phases[p].moles[0], expected.phases[p].moles[0], 1e-13);
+                }
+                near(*actual.phase_numbers[1], *expected.phase_numbers[1], 1e-13);
+                near(actual.qbmm_shape[1]->H2, expected.qbmm_shape[1]->H2, 1e-13);
+                near(actual.qbmm_shape[1]->H3, expected.qbmm_shape[1]->H3, 1e-13);
+            }
+            for (size_t frow = 0; frow < face_flux.size(); ++frow)
+                EXPECT_NEAR(f.flow->volume_flux().local_value(static_cast<Flow::Pack::local_ordinal_type>(frow)),
+                    face_flux[frow], 1e-13);
+            EXPECT_EQ(controller.qbmm_report(trial).provenance.preview_id, report.provenance.preview_id);
+        }
         const int calls = f.calls, node_calls = f.node_calls;
         controller.commit(trial);
         EXPECT_EQ(f.calls, calls);
@@ -522,6 +611,16 @@ TEST(QbmmCapillarySources, ConstructiveEventsCloseEnergyVolumeAndNonidealNodeEnt
             near(restored.internal_energy, accepted.internal_energy, 1e-13);
         }
     }
+}
+
+TEST(QbmmCapillarySources, ConstructiveEventsCloseEnergyVolumeAndNonidealNodeEnthalpyAcrossIntegrators)
+{
+    check_constructive_events(false);
+}
+
+TEST(QbmmCapillarySources, MovingConstructiveEventsCloseEnergyVolumeAndNonidealNodeEnthalpyAcrossIntegrators)
+{
+    check_constructive_events(true);
 }
 
 TEST(QbmmCapillarySources, SingleOwnerInvalidAllocationDoesNotPublishOrInvalidateValidPreview)
@@ -640,19 +739,31 @@ TEST(QbmmCapillarySources, CompleteExternalExtractionClosesWithItsDeclaredEnergy
     near(f.flow->state().time, dt, 1e-13);
 }
 
-TEST(QbmmCapillarySources, OrderedChemistryFourierAndInterphaseHeatFollowTheCapillaryEndpoint)
+void check_ordered_chemistry_and_heat(bool moving)
 {
     const std::array atoms{Atom{number, 1.}, Atom{number, 2.}};
-    static constexpr double extent = .125, external_heat = 150., interphase_heat = 50., conductance = 5.;
+    static constexpr double extent = .125, external_heat = 150., interphase_heat = 50., conductivity = 2.5;
     Fixture f(Mode::Implicit, atoms, true);
     auto controls = f.controls();
+    const double target = moving ? piston_surface(0., dt) : 1.;
+    if (moving)
+        prescribe_piston(f, controls);
     const auto fp = f.catalog->fingerprint();
     controls.mechanism = std::make_shared<const R::ReactionMechanism>(f.catalog,
         std::vector<R::ReactionDefinition>{
             {42, "liquid isomerization", {{material_id, Phase::Liquid, -1., {}}, {31, Phase::Liquid, 1., {}}}, 0.}},
         f.eos[0]->energy_convention());
-    controls.source = [](const auto&, double)
+    controls.source = [&](const R::CoupledReactionContext& context, double)
     {
+        const auto& geometry = context.reaction.environment;
+        const auto row = static_cast<Flow::Pack::local_ordinal_type>(context.owned_cell);
+        near(geometry.bulkVolume, target / 2., 1e-13);
+        if (geometry.location)
+        {
+            EXPECT_EQ(geometry.location->geometryEpoch, f.mesh->geometry_epoch());
+            near(geometry.location->centroid[2], f.mesh->cell_centroid(row).z, 1e-13);
+        }
+        EXPECT_TRUE(geometry.location);
         R::ReactionSourceInput input;
         input.integratedExtents = {{42, extent}};
         input.heat.integratedEnergy = external_heat;
@@ -662,14 +773,28 @@ TEST(QbmmCapillarySources, OrderedChemistryFourierAndInterphaseHeatFollowTheCapi
         {{"liquid-bubble exchange", R::InterphaseStageKind::Heat, {}, {{0, 1}}}}, {nullptr, nullptr, nullptr}, {}};
     controls.interphase = std::make_shared<const R::MixtureInterphaseEventProvider>(R::MixtureInterphaseEventProvider{
         {"prescribed heat exchange", 1, fp}, std::make_shared<const R::InterphaseConfiguration>(std::move(thermal)),
-        [](const auto&) { return std::vector<std::vector<double>>{{interphase_heat}}; }});
+        [&](const R::MixtureInterphaseContext& context)
+        {
+            const auto row = static_cast<Flow::Pack::local_ordinal_type>(context.owned_cell);
+            if (context.location)
+            {
+                EXPECT_EQ(context.location->geometryEpoch, f.mesh->geometry_epoch());
+                near(context.location->centroid[2], f.mesh->cell_centroid(row).z, 1e-13);
+            }
+            EXPECT_TRUE(context.location);
+            return std::vector<std::vector<double>>{{interphase_heat}};
+        }});
     int face_calls = 0;
     controls.face_transport = {{"bubble-phase heat conduction", 1, fp, 1, {},
-        R::MixtureFourierLaw{"constant contact conductance", 1, fp, [&face_calls](const R::MixtureFaceContext& face)
+        R::MixtureFourierLaw{"piston contact conductance", 1, fp, [&](const R::MixtureFaceContext& face)
             {
                 ++face_calls;
+                near(face.area, 1., 1e-13);
+                near(face.center[2], target / 2., 1e-13);
+                near(face.center_distance, target / 2., 1e-13);
                 for (const auto* side : {&face.owner, &face.neighbor})
                 {
+                    near(side->bulk_volume, target / 2., 1e-13);
                     // An identical two-node support with equal weights is preserved by upwinding each moment.
                     const double count = side->physical_moles[0] * molar_mass / (3. * mass_scale);
                     const std::array support{Atom{count, 1.}, Atom{count, 2.}};
@@ -677,7 +802,7 @@ TEST(QbmmCapillarySources, OrderedChemistryFourierAndInterphaseHeatFollowTheCapi
                     near(side->phase_volume, ref.volume);
                     near(side->density, ref.mass / ref.volume);
                 }
-                return conductance;
+                return conductivity * face.area / face.center_distance;
             }}}};
     Coupler controller(f.flow, controls);
     const auto trial = controller.preview(dt);
@@ -705,15 +830,35 @@ TEST(QbmmCapillarySources, OrderedChemistryFourierAndInterphaseHeatFollowTheCapi
         near(cell.qbmm_shape[1]->H3, transported.phases[1].qbmm_shape->H3, 1e-13);
         near(static_cast<double>(evaluation.raw_conductive_heat[0]), -interphase_heat, 1e-13);
         near(static_cast<double>(evaluation.raw_conductive_heat[1]), interphase_heat, 1e-13);
+        near(trial.transport_snapshot().old_control_volumes[c], .5, 1e-13);
+        near(trial.transport_snapshot().new_control_volumes[c], target / 2., 1e-13);
         temperatures[layer] = cell.phases[1].temperature;
         face_energy[layer] = std::accumulate(plan.raw_static_energy[1].begin(), plan.raw_static_energy[1].end(), 0.);
         energy_change += total_energy(cell) - total_energy(f.initial.cells[c]);
     }
     const double lower_temperature = f.sum(temperatures[0]), upper_temperature = f.sum(temperatures[1]);
-    const double expected_face_energy = dt * conductance * (upper_temperature - lower_temperature);
+    const double expected_face_energy = dt * conductivity * (upper_temperature - lower_temperature) / (target / 2.);
     EXPECT_GT(expected_face_energy, 0.);
     EXPECT_NEAR(f.sum(face_energy[0]), expected_face_energy, 1e-6);
     EXPECT_NEAR(f.sum(face_energy[1]), -expected_face_energy, 1e-6);
     EXPECT_NEAR(f.sum(energy_change), 2. * external_heat + trial.diagnostics().flow.pressure_work, .02);
+    if (moving)
+    {
+        const int calls = face_calls;
+        controller.commit(trial);
+        EXPECT_EQ(face_calls, calls);
+        for (size_t c = 0; c < f.mesh->num_owned_cells(); ++c)
+            near(f.mesh->cell_volume(static_cast<Flow::Pack::local_ordinal_type>(c)), target / 2., 1e-13);
+    }
+}
+
+TEST(QbmmCapillarySources, OrderedChemistryFourierAndInterphaseHeatFollowTheCapillaryEndpoint)
+{
+    check_ordered_chemistry_and_heat(false);
+}
+
+TEST(QbmmCapillarySources, MovingChemistryFourierAndInterphaseUseTrialGeometry)
+{
+    check_ordered_chemistry_and_heat(true);
 }
 } // namespace

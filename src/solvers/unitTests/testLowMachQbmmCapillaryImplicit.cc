@@ -644,12 +644,6 @@ TEST(QbmmCapillaryImplicit, RejectsUnpairedSourcesLegacyRestartAndCountOnlyMigra
                 R::MixtureInterphaseEventProvider{{"interphase", 1, fp}, std::make_shared<R::InterphaseConfiguration>(),
                     [](const auto&) { return std::vector<std::vector<double>>{}; }});
         });
-    reject(
-        [&](auto& o)
-        {
-            o.planar_motion = std::make_shared<const R::MixturePlanarMotionProvider>(
-                R::MixturePlanarMotionProvider{f.mesh, {}, "motion", 1, [](double, double) { return .95; }});
-        });
     reject([](auto& o) { o.qbmm_source_substep_relative_tolerance = 1e-5; });
     std::vector<Flow::CellSources> packets(f.mesh->num_owned_cells());
     for (auto& p : packets)
@@ -664,8 +658,6 @@ TEST(QbmmCapillaryImplicit, RejectsUnpairedSourcesLegacyRestartAndCountOnlyMigra
             }});
     EXPECT_THROW((void) f.flow->preview_with_sources(dt, generic), std::exception);
     EXPECT_EQ(calls, 0);
-    Flow::PlanarMotion motion(f.mesh);
-    EXPECT_THROW((void) f.flow->preview_ale(dt, motion, .95), std::exception);
     EXPECT_EQ(f.flow->state().revision, revision);
     f.flow->commit(retained);
 
