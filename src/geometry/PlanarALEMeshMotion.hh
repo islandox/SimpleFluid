@@ -22,7 +22,11 @@ template<TpetraTypePack Pack> class PlanarALEMeshMotion;
 namespace Reacting
 {
 class LowMachMixtureSolver;
+namespace eqmom_solver_detail
+{
+struct SIMPLEFLUID_SOLVERS_LOCAL EqmomPlanarMotionAccess;
 }
+} // namespace Reacting
 
 } // namespace SimpleFluid
 
@@ -91,6 +95,7 @@ private:
     {
         ArrReal edges, midpoints, widths;
         std::array<ArrReal, 2> cylindrical_side_widths;
+        bool prepared_composite = false;
     };
 
     template<class Mesh>
@@ -273,6 +278,7 @@ public:
 
 private:
     friend class Reacting::LowMachMixtureSolver;
+    friend struct Reacting::eqmom_solver_detail::EqmomPlanarMotionAccess;
 
     enum class Family : int
     {
@@ -315,8 +321,8 @@ private:
     SIMPLEFLUID_LOCAL void stage_restart_geometry(real_t surface_elevation, bool preserve_accepted_epoch = false);
     [[nodiscard]] SIMPLEFLUID_LOCAL Meshes::PlanarALEGeometryAccess::AxisUpdate prepare_axis_update(ArrReal edges) const;
     SIMPLEFLUID_LOCAL void swap_prepared_axis_update() noexcept;
-    SIMPLEFLUID_LOCAL void begin_trial_impl(
-        real_t surface_elevation, std::optional<real_t> time_step, bool preserve_accepted_epoch = false);
+    SIMPLEFLUID_LOCAL void begin_trial_impl(real_t surface_elevation, std::optional<real_t> time_step,
+        bool preserve_accepted_epoch = false, bool prepared_composite = false);
     SIMPLEFLUID_LOCAL void validate_collective_transaction(TransactionAction action) const;
     SIMPLEFLUID_LOCAL void compute_trial_state(
         const std::vector<typename mesh_type::Vec3>& old_face_centroids, real_t time_step);

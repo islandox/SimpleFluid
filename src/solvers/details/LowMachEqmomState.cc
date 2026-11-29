@@ -1,6 +1,8 @@
 #include "solvers/details/LowMachEqmomState.hh"
 
+#include "FVM/ALEControlVolumeState.hh"
 #include "equations/CollectiveValidation.hh"
+#include "geometry/GeometryExecutionGuard.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <algorithm>
@@ -228,6 +230,36 @@ SIMPLEFLUID_SOLVERS_LOCAL void validate_carrier_halo(const Mesh& mesh, const Fac
                 require(supplied(f, 0) == canonical(f, 0), "EQMOM carrier field has stale ghost values.");
         });
 }
+SIMPLEFLUID_SOLVERS_LOCAL bool required_transport_face(const Mesh& mesh, LO face, LO owner, LO neighbor)
+{
+    const auto owned = [&](LO cell) { return cell >= 0 && static_cast<std::size_t>(cell) < mesh.num_owned_cells(); };
+    return static_cast<std::size_t>(face) < mesh.num_owned_faces() || owned(owner) || owned(neighbor);
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL void validate_eqmom_planar_topology(const Mesh& mesh)
+{
+    mesh.visit(
+        [](const auto& native)
+        {
+            if constexpr (requires { native.indexer().periodic_dimensions[0]; })
+                for (std::size_t axis = 0; axis < 3; ++axis)
+                    require(!native.indexer().periodic_dimensions[axis],
+                        "EQMOM planar transport requires closed native topology.");
+            if constexpr (requires { native.indexer().axial_periodic; })
+                require(!native.indexer().axial_periodic, "EQMOM planar transport requires closed axial topology.");
+            if constexpr (std::same_as<std::remove_cvref_t<decltype(native)>, Mesh::MultiRegion>)
+            {
+                for (std::size_t r = 0; r < native.regions().size(); ++r)
+                    require(
+                        std::ranges::none_of(native.region_layout(r).periodic, [](bool periodic) { return periodic; }),
+                        "EQMOM planar composite transport requires closed constituent topology.");
+                for (const auto& interface : native.interfaces())
+                    if (const auto* patch = std::get_if<Meshes::StructuredPatchInterface>(&interface))
+                        require(
+                            !patch->periodic_translation, "EQMOM planar composite transport requires closed seams.");
+            }
+        });
+}
 } // namespace
 
 EqmomExpandedLayout::EqmomExpandedLayout(const EqmomPopulationSchema& schema)
@@ -344,19 +376,78 @@ void sum_eqmom_budget(const Teuchos::Comm<int>& comm, std::span<const double> lo
         Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, minimum, local.data(), global.data());
 }
 
-void validate_eqmom_transport(
-    const Mesh& mesh, const Face& carrier, const EqmomTransportFieldState& fields, double duration_s)
+Mesh::Vec3 eqmom_planar_face_offset(const Mesh& mesh, LO face, LO cell)
 {
-    collective_detail::collective_local_validation(mesh, "EQMOM fixed mesh and transport input",
+    if (std::holds_alternative<Mesh::CartesianPtr>(mesh.variant()))
+    {
+        // A half width retains transverse alignment and avoids subtracting large coordinates.
+        const double orientation = mesh.owner_cell(face) == cell ? 1. : -1.;
+        return mesh.face_normal(face) * (orientation * mesh.cell_to_face_distance(face, cell));
+    }
+    return mesh.face_center_vector(face, cell);
+}
+
+std::vector<EqmomPlanarFaceGeometry> capture_eqmom_planar_faces(const Mesh& mesh)
+{
+    const auto execution = acquire_mesh_execution(mesh);
+    std::vector<EqmomPlanarFaceGeometry> result(mesh.num_faces());
+    for (std::size_t f = 0; f < result.size(); ++f)
+    {
+        const auto face = static_cast<LO>(f);
+        const auto owner = mesh.owner_cell(face), neighbor = mesh.neighbor_cell(face);
+        if (!required_transport_face(mesh, face, owner, neighbor))
+            continue;
+        result[f].area = mesh.face_area_vector(face);
+        if (mesh.is_geometry_exterior_face(face))
+            continue;
+        if (owner < 0 || neighbor < 0)
+            continue; // Overlap fringe faces do not enter any owned donor reconstruction.
+        result[f].owner_to_neighbor = mesh.cell_center_vector(face, owner);
+        result[f].owner_to_face = eqmom_planar_face_offset(mesh, face, owner);
+        result[f].neighbor_to_face = eqmom_planar_face_offset(mesh, face, neighbor);
+    }
+    return result;
+}
+
+void validate_eqmom_transport(const Mesh& mesh, const Face& carrier, const EqmomTransportFieldState& fields,
+    double duration_s, const EqmomPlanarContext* planar)
+{
+    collective_detail::require_uniform_value(mesh, int(planar != nullptr), "EQMOM planar transport selection");
+    int has_work_origin = 0;
+    if (planar)
+    {
+        planar->ale.validate(mesh, duration_s);
+        const int local = !planar->accepted_material_volumes.empty();
+        Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 1, &local, &has_work_origin);
+    }
+    collective_detail::collective_local_validation(mesh, "EQMOM mesh and transport input",
         [&]
         {
             validate_binding(fields);
             (void) EqmomExpandedLayout(*fields.schema);
             (void) checked_eqmom_count(fields.schema->canonical_bytes().size());
-            require(&carrier.mesh() == &mesh && fields.cells.size() == mesh.num_owned_cells() &&
-                        std::holds_alternative<Mesh::CartesianPtr>(mesh.variant()) && std::isfinite(duration_s) &&
-                        duration_s > 0,
-                "EQMOM transport requires fixed Cartesian geometry and matching owned-cell and face stocks.");
+            const bool cartesian = std::holds_alternative<Mesh::CartesianPtr>(mesh.variant());
+            const bool supported =
+                cartesian || (planar && (std::holds_alternative<Mesh::CylindricalPtr>(mesh.variant()) ||
+                                            std::holds_alternative<Mesh::SemiStructuredPtr>(mesh.variant()) ||
+                                            std::holds_alternative<Mesh::MultiRegionPtr>(mesh.variant())));
+            require(&carrier.mesh() == &mesh && fields.cells.size() == mesh.num_owned_cells() && supported &&
+                        std::isfinite(duration_s) && duration_s > 0,
+                "EQMOM transport requires compatible fixed Cartesian or certified planar geometry and native stocks.");
+            if (planar)
+            {
+                validate_eqmom_planar_topology(mesh);
+                require(planar->old_faces.size() == mesh.num_faces(), "EQMOM old planar face layout differs.");
+                if (has_work_origin)
+                    require(planar->accepted_material_volumes.size() == mesh.num_owned_cells() &&
+                                std::ranges::all_of(planar->accepted_material_volumes,
+                                    [](double volume) { return std::isfinite(volume) && volume >= 0.; }),
+                        "EQMOM accepted planar material-volume origin differs from its native owned-cell layout.");
+                for (const auto& f : planar->old_faces)
+                    require(finite_vector(f.owner_to_neighbor) && finite_vector(f.owner_to_face) &&
+                                finite_vector(f.neighbor_to_face) && finite_vector(f.area),
+                        "Nonfinite EQMOM old planar face geometry.");
+            }
             for (std::size_t c = 0; c < mesh.num_owned_cells(); ++c)
             {
                 require(std::isfinite(mesh.cell_volume(static_cast<LO>(c))) && mesh.cell_volume(static_cast<LO>(c)) > 0,
@@ -367,18 +458,19 @@ void validate_eqmom_transport(
             {
                 const auto face = static_cast<LO>(f);
                 const auto owner = mesh.owner_cell(face), neighbor = mesh.neighbor_cell(face);
-                const auto owned = [&](LO cell)
-                { return cell >= 0 && static_cast<std::size_t>(cell) < mesh.num_owned_cells(); };
                 // The overlap can contain faces of ghost cells beyond the
                 // one-ring stencil. Only owned or incident faces carry packets here.
-                if (f >= mesh.num_owned_faces() && !owned(owner) && !owned(neighbor))
+                if (!required_transport_face(mesh, face, owner, neighbor))
                     continue;
+                const bool wall = mesh.is_geometry_exterior_face(face);
                 const double rate = carrier.local_value(face);
-                require(std::isfinite(rate) && finite_vector(mesh.face_area_vector(face)) && mesh.face_area(face) > 0 &&
-                            std::isfinite(mesh.face_area(face)),
+                const double area = mesh.face_area(face);
+                require(std::isfinite(rate) && finite_vector(mesh.face_area_vector(face)) && std::isfinite(area) &&
+                            (area > 0 || (planar && wall && area >= 0)),
                     "EQMOM transport requires finite canonical face metrics and carrier flux.");
-                if (mesh.is_geometry_exterior_face(face))
-                    require(!(std::abs(rate) > 0), "Closed EQMOM transport requires zero carrier flux at its walls.");
+                if (wall)
+                    require(!(std::abs(rate) > 0) && (!planar || mesh.is_boundary_face(face)),
+                        "Closed EQMOM transport requires impermeable physical walls.");
                 else
                 {
                     require(mesh.is_interior_face(face) && owner >= 0 && neighbor >= 0 && owner != neighbor &&
@@ -393,8 +485,8 @@ void validate_eqmom_transport(
     validate_carrier_halo(mesh, carrier);
 }
 
-void check_eqmom_closed_budget(
-    const Mesh& mesh, const EqmomTransportFieldState& before, const EqmomTransportFieldState& after)
+void check_eqmom_closed_budget(const Mesh& mesh, const EqmomTransportFieldState& before,
+    const EqmomTransportFieldState& after, std::span<const double> accepted_material_volumes)
 {
     using Channels = std::vector<std::vector<double>>;
     Channels first, last;
@@ -403,7 +495,8 @@ void check_eqmom_closed_budget(
         [&]
         {
             require(before.schema && after.schema && before.schema->fingerprint() == after.schema->fingerprint() &&
-                        before.cells.size() == mesh.num_owned_cells() && before.cells.size() == after.cells.size(),
+                        before.cells.size() == mesh.num_owned_cells() && before.cells.size() == after.cells.size() &&
+                        (accepted_material_volumes.empty() || accepted_material_volumes.size() == before.cells.size()),
                 "Invalid EQMOM budget cell or schema layout.");
             const EqmomExpandedLayout layout(*before.schema);
             const auto width = layout.total_channels + 1;
@@ -416,7 +509,8 @@ void check_eqmom_closed_budget(
             {
                 auto old = expand_eqmom_cell(before, before.cells[c]);
                 auto now = expand_eqmom_cell(after, after.cells[c]);
-                old.push_back(before.cells[c].advected_material_volume_m3);
+                old.push_back(accepted_material_volumes.empty() ? before.cells[c].advected_material_volume_m3
+                                                                : accepted_material_volumes[c]);
                 now.push_back(after.cells[c].advected_material_volume_m3);
                 for (std::size_t k = 0; k < width; ++k)
                     local_max[k] = std::max({local_max[k], std::abs(old[k]), std::abs(now[k])});

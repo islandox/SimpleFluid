@@ -509,9 +509,12 @@ SIMPLEFLUID_SOLVERS_LOCAL void publish_receipts(EqmomTransportResult& result, co
 } // namespace kinetic
 
 EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carrier,
-    const EqmomTransportFieldState& fields, double duration_s, const EqmomKineticOptions& options)
+    const EqmomTransportFieldState& fields, double duration_s, const EqmomKineticOptions& options,
+    const EqmomPlanarContext* planar)
 {
     using namespace kinetic;
+    collective_detail::require_uniform_value(mesh, int(planar != nullptr), "EQMOM kinetic planar transport selection");
+    require(!planar, "KineticEuler EQMOM requires fixed geometry.");
     validate_eqmom_transport(mesh, carrier, fields, duration_s);
     collective_detail::collective_local_validation(mesh, "EQMOM kinetic options",
         [&]

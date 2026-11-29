@@ -1,7 +1,9 @@
 #include "solvers/details/LowMachEqmomTransport.hh"
 
+#include "FVM/ALEControlVolumeState.hh"
 #include "FVM/details/OperatorDetails.hh"
 #include "equations/CollectiveValidation.hh"
+#include "geometry/GeometryExecutionGuard.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <algorithm>
@@ -60,6 +62,57 @@ struct SIMPLEFLUID_SOLVERS_LOCAL Diagnostics
     unsigned long long returned = 0;
 };
 
+/** Planar affine geometry at one SSP stage, including the one-ring halo. */
+class SIMPLEFLUID_SOLVERS_LOCAL StageGeometry
+{
+    const Mesh& d_mesh;
+    const EqmomPlanarContext* d_planar;
+    bool d_from_old;
+    double d_fraction;
+
+    [[nodiscard]] double interpolate(double old_value, double new_value) const
+    {
+        return d_from_old ? std::lerp(old_value, new_value, d_fraction) : std::lerp(new_value, old_value, d_fraction);
+    }
+
+    [[nodiscard]] Vec3 interpolate(const Vec3& old_value, const Vec3& new_value) const
+    {
+        return {interpolate(old_value.x, new_value.x), interpolate(old_value.y, new_value.y),
+            interpolate(old_value.z, new_value.z)};
+    }
+
+public:
+    StageGeometry(const Mesh& mesh, const EqmomPlanarContext* planar, double duration, double remaining)
+        : d_mesh(mesh), d_planar(planar), d_from_old(remaining >= .5 * duration),
+          d_fraction((d_from_old ? duration - remaining : remaining) / duration)
+    {
+    }
+
+    [[nodiscard]] double volume(LO cell) const
+    {
+        return d_planar ? interpolate(d_planar->ale.old_cell_volumes()[cell], d_planar->ale.new_cell_volumes()[cell])
+                        : d_mesh.cell_volume(cell);
+    }
+
+    [[nodiscard]] Vec3 displacement(LO face, LO cell) const
+    {
+        const auto current = d_mesh.cell_center_vector(face, cell);
+        if (!d_planar)
+            return current;
+        const auto& previous = d_planar->old_faces[face].owner_to_neighbor;
+        return interpolate(d_mesh.owner_cell(face) == cell ? previous : previous * -1., current);
+    }
+
+    [[nodiscard]] Vec3 face_offset(LO face, LO cell) const
+    {
+        if (!d_planar)
+            return d_mesh.face_center_vector(face, cell);
+        const auto& previous = d_planar->old_faces[face];
+        return interpolate(d_mesh.owner_cell(face) == cell ? previous.owner_to_face : previous.neighbor_to_face,
+            eqmom_planar_face_offset(d_mesh, face, cell));
+    }
+};
+
 SIMPLEFLUID_SOLVERS_LOCAL void require_linear(bool condition, const char* message)
 {
     if (!condition)
@@ -95,7 +148,8 @@ SIMPLEFLUID_SOLVERS_LOCAL Block fit_weights(const Stencil& stencil, std::span<co
     return weights;
 }
 
-SIMPLEFLUID_SOLVERS_LOCAL std::vector<Stencil> build_stencils(const Mesh& mesh, const Face& carrier, bool mc)
+SIMPLEFLUID_SOLVERS_LOCAL std::vector<Stencil> build_stencils(
+    const Mesh& mesh, const Face& carrier, const StageGeometry& geometry, bool mc)
 {
     std::vector<Stencil> stencils(mesh.num_owned_cells());
     const auto flux = carrier.local_read_view();
@@ -103,7 +157,7 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Stencil> build_stencils(const Mesh& mesh, 
     {
         const auto cell = static_cast<LO>(c);
         auto& stencil = stencils[c];
-        stencil.volume = mesh.cell_volume(cell);
+        stencil.volume = geometry.volume(cell);
         require_linear(std::isfinite(stencil.volume) && stencil.volume > 0., "Invalid EQMOM linear cell volume.");
         std::array<std::array<Sum, dimensions>, dimensions> normal_sums{};
         Sum rate;
@@ -114,8 +168,8 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Stencil> build_stencils(const Mesh& mesh, 
             const auto neighbor = mesh.opposite_or_periodic_neighbor_cell(face, cell);
             require_linear(neighbor >= 0 && static_cast<size_t>(neighbor) < mesh.num_local_cells() && neighbor != cell,
                 "EQMOM linear reconstruction requires a distinct one-ring neighbor.");
-            const double volume = mesh.cell_volume(neighbor);
-            const auto displacement = mesh.cell_center_vector(face, cell);
+            const double volume = geometry.volume(neighbor);
+            const auto displacement = geometry.displacement(face, cell);
             const double length = norm(displacement);
             require_linear(std::isfinite(volume) && volume > 0. && std::isfinite(length) && length > 0.,
                 "Invalid EQMOM linear neighbor geometry.");
@@ -152,12 +206,43 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Stencil> build_stencils(const Mesh& mesh, 
             basis.push_back(FVM::detail::solve_3x3(matrix, direction));
         }
         for (auto& outgoing : stencil.outgoing)
-            outgoing.face_weights = fit_weights(stencil, basis, mesh.face_center_vector(outgoing.face, cell));
+            outgoing.face_weights = fit_weights(stencil, basis, geometry.face_offset(outgoing.face, cell));
         if (mc)
             for (auto& neighbor : stencil.neighbors)
                 neighbor.center_weights = fit_weights(stencil, basis, neighbor.displacement);
     }
     return stencils;
+}
+
+/** Assess both endpoint volumes and both rounded products and their FMA residuals. */
+SIMPLEFLUID_SOLVERS_LOCAL std::array<double, 2> planar_interval_cfl(
+    std::span<const Stencil> stencils, const StageGeometry& end, double h, double cap)
+{
+    std::array<double, 2> result{};
+    for (size_t c = 0; c < stencils.size(); ++c)
+    {
+        const auto& stencil = stencils[c];
+        const double volume = std::min(stencil.volume, end.volume(static_cast<LO>(c)));
+        require_linear(std::isfinite(volume) && volume > 0., "Invalid EQMOM planar interval volume.");
+        const double allowed = cap * volume;
+        Sum balance, fractions;
+        balance += -allowed;
+        balance += -std::fma(cap, volume, -allowed);
+        for (const auto& face : stencil.outgoing)
+        {
+            const double swept = h * face.rate;
+            require_linear(std::isfinite(swept), "Unrepresentable EQMOM planar swept volume.");
+            balance += swept;
+            balance += std::fma(h, face.rate, -swept);
+            fractions += h * (face.rate / volume);
+        }
+        const double used = fractions.value();
+        require_linear(std::isfinite(used), "Unrepresentable EQMOM planar interval CFL.");
+        result[0] = std::max(result[0], used);
+        if (used > cap || balance.value() > 0.)
+            result[1] = 1.;
+    }
+    return result;
 }
 
 SIMPLEFLUID_SOLVERS_LOCAL double linear_mass(const EqmomTransportFieldState& fields, std::span<const double> stock)
@@ -551,10 +636,11 @@ SIMPLEFLUID_SOLVERS_LOCAL void read_receipt(
 } // namespace linear_detail
 
 EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrier,
-    const EqmomTransportFieldState& fields, double duration_s, const EqmomLinearOptions& options)
+    const EqmomTransportFieldState& fields, double duration_s, const EqmomLinearOptions& options,
+    const EqmomPlanarContext* planar)
 {
     using namespace linear_detail;
-    validate_eqmom_transport(mesh, carrier, fields, duration_s);
+    validate_eqmom_transport(mesh, carrier, fields, duration_s, planar);
     const bool mc = options.limiter == EqmomLinearLimiter::TvdMc;
     collective_detail::collective_local_validation(mesh, "EQMOM linear transport options",
         [&]
@@ -577,23 +663,19 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
     EqmomTransportResult result;
     std::vector<Stencil> stencils;
     std::vector<std::vector<Sum>> integrated;
-    double local_rate = 0.;
+    const auto accepted_volume = planar ? planar->accepted_material_volumes : std::span<const double>{};
     collective_detail::collective_local_validation(mesh, "EQMOM linear transport setup",
         [&]
         {
             checked_layout.emplace(*fields.schema);
             auto& layout = *checked_layout;
-            stencils = build_stencils(mesh, carrier, mc);
             integrated.assign(mesh.num_owned_faces(), std::vector<Sum>(2 * (layout.total_channels + extras)));
             result.state = fields;
+            // Stage this interval's physical origin independently of the
+            // predecessor's published work operand from its previous step.
+            for (std::size_t c = 0; c < accepted_volume.size(); ++c)
+                result.state.cells[c].advected_material_volume_m3 = accepted_volume[c];
             result.owned_faces.resize(mesh.num_owned_faces());
-            for (const auto& stencil : stencils)
-            {
-                const double scaled_rate = stencil.rate / stencil.volume;
-                require_linear(std::isfinite(scaled_rate) && (stencil.rate == 0. || scaled_rate > 0.),
-                    "EQMOM linear scaled outgoing carrier rate is unrepresentable.");
-                local_rate = std::max(local_rate, scaled_rate);
-            }
         });
     const auto& layout = *checked_layout;
     const size_t packet_width = layout.total_channels + extras;
@@ -608,8 +690,34 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
             owned_packets.emplace(owned_face_map, 2 * (packet_width + 1));
             overlap_packets.emplace(overlap_face_map, 2 * (packet_width + 1));
         });
-    double maximum_rate = 0.;
-    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &local_rate, &maximum_rate);
+    const auto rebuild_stencils = [&](double remaining)
+    {
+        collective_detail::collective_local_validation(mesh, "EQMOM linear stage geometry",
+            [&]
+            {
+                const auto execution = acquire_mesh_execution(mesh);
+                stencils = build_stencils(mesh, carrier, StageGeometry(mesh, planar, duration_s, remaining), mc);
+            });
+    };
+    const auto stage_maximum_rate = [&]
+    {
+        double local = 0., maximum = 0.;
+        collective_detail::collective_local_validation(mesh, "EQMOM linear scaled stage rates",
+            [&]
+            {
+                for (const auto& stencil : stencils)
+                {
+                    const double scaled_rate = stencil.rate / stencil.volume;
+                    require_linear(std::isfinite(scaled_rate) && (!(stencil.rate > 0.) || scaled_rate > 0.),
+                        "EQMOM linear scaled outgoing carrier rate is unrepresentable.");
+                    local = std::max(local, scaled_rate);
+                }
+            });
+        Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &local, &maximum);
+        return maximum;
+    };
+    rebuild_stencils(duration_s);
+    double maximum_rate = stage_maximum_rate();
     Diagnostics diagnostics;
     for (double remaining = duration_s; remaining > 0.;)
     {
@@ -617,10 +725,35 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
             "EQMOM linear transport exhausted its substep cap.");
         const double limit = maximum_rate > 0. ? options.cfl / maximum_rate : remaining;
         double h = select_eqmom_substep(remaining, std::min(remaining, limit));
-        if (h * maximum_rate > options.cfl)
-            h = select_eqmom_substep(remaining, h * .5);
-        const double cfl = h * maximum_rate;
-        require_linear(cfl <= options.cfl, "EQMOM linear transport selected a step above its donor CFL.");
+        double cfl = h * maximum_rate;
+        if (planar)
+        {
+            for (;;)
+            {
+                std::array<double, 2> local{}, global{};
+                collective_detail::collective_local_validation(mesh, "EQMOM planar SSP interval CFL",
+                    [&]
+                    {
+                        local = planar_interval_cfl(
+                            stencils, StageGeometry(mesh, planar, duration_s, remaining - h), h, options.cfl);
+                    });
+                Teuchos::reduceAll(
+                    comm, Teuchos::REDUCE_MAX, checked_eqmom_count(local.size()), local.data(), global.data());
+                if (!(global[1] > 0.))
+                {
+                    cfl = global[0];
+                    break;
+                }
+                h = select_eqmom_substep(remaining, h * .5);
+            }
+        }
+        else
+        {
+            if (cfl > options.cfl)
+                h = select_eqmom_substep(remaining, h * .5);
+            cfl = h * maximum_rate;
+            require_linear(cfl <= options.cfl, "EQMOM linear transport selected a step above its donor CFL.");
+        }
 
         std::vector<EqmomFamilyCellState> start;
         collective_detail::collective_local_validation(mesh, "EQMOM linear SSPRK2 initial stock",
@@ -631,6 +764,10 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
             });
         for (size_t rk = 0; rk < 2; ++rk)
         {
+            // The first Euler update advances extensive amounts to the end of
+            // this subinterval. Their concentrations use that stage volume.
+            if (planar && rk == 1)
+                rebuild_stencils(remaining - h);
             EqmomTransportFieldState predecessor;
             collective_detail::collective_local_validation(
                 mesh, "EQMOM linear Euler budget stock", [&] { predecessor = result.state; });
@@ -656,6 +793,8 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
             });
         result.maximum_cfl = std::max(result.maximum_cfl, cfl);
         remaining -= h;
+        if (planar && remaining > 0.)
+            maximum_rate = stage_maximum_rate();
     }
     collective_detail::collective_local_validation(mesh, "EQMOM linear integrated receipts",
         [&]
@@ -674,7 +813,7 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
     result.limited_donors = global_counts[0];
     result.retained_limited_donors = global_counts[1];
     result.returned_packets = global_counts[2];
-    check_eqmom_closed_budget(mesh, fields, result.state);
+    check_eqmom_closed_budget(mesh, fields, result.state, accepted_volume);
     return result;
 }
 } // namespace SimpleFluid::Reacting::eqmom_transport_detail
