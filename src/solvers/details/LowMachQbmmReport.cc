@@ -1,33 +1,36 @@
-/** @file LowMachQbmmReport.inc
- * @brief Native endpoint diagnostics and retained fixed-mesh QBMM provenance.
+/** @file LowMachQbmmReport.cc
+ * @brief Native endpoint diagnostics and retained QBMM provenance.
  */
-namespace
-{
-using ReportSum = detail::CompensatedSum<double>;
+#include "solvers/details/LowMachQbmmReport.hh"
+#include "equations/CollectiveValidation.hh"
+#include "equations/details/QbmmReportNumber.hh"
+#include "geometry/GeometryEpoch.hh"
+#include "geometry/GeometryExecutionGuard.hh"
+#include "solvers/details/LowMachMixtureSolverInternal.hh"
+#include "solvers/details/LowMachQbmmControllerRestart.hh"
+#include "solvers/details/LowMachQbmmLawInputs.hh"
+#include "solvers/details/LowMachQbmmState.hh"
+#include "solvers/details/LowMachQbmmTransport.hh"
+#include "utils/CompensatedSum.hh"
+#include <Teuchos_CommHelpers.hpp>
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstddef>
+#include <limits>
+#include <memory>
+#include <numbers>
+#include <optional>
+#include <span>
+#include <utility>
+#include <variant>
+#include <vector>
 
-enum MaterialOperand : std::size_t
+namespace SimpleFluid::Reacting
 {
-    defect,
-    old_inventory,
-    new_inventory,
-    gross_external,
-    net_external,
-    operand_count
-};
-using MaterialSums = std::array<ReportSum, operand_count>;
-
-double qbmm_check_material_budget(
-    const MaterialSums& sums, double relative_tolerance, double roundoff_tolerance, const char* message)
+namespace qbmm_report_detail
 {
-    const double before = sums[old_inventory].value(), after = sums[new_inventory].value(),
-                 external = sums[gross_external].value(), residual = sums[defect].value();
-    const auto physical_budget = relative_tolerance * std::max({before, after, external});
-    const auto roundoff_budget = roundoff_tolerance * (before + after + external);
-    check(std::isfinite(residual) && std::isfinite(physical_budget) && std::isfinite(roundoff_budget) &&
-              std::abs(residual) <= physical_budget + roundoff_budget,
-        message);
-    return residual;
-}
+using low_mach_detail::Solver;
 
 std::map<std::string, double> qbmm_declared_elements(const SpeciesCatalog& catalog)
 {
@@ -57,6 +60,44 @@ std::optional<Solver::QbmmBalances> qbmm_archived_native_balances(const Solver::
     balances.material_basis = Solver::QbmmMaterialBalanceBasis::ArchivedNativeDefect;
     return balances;
 }
+} // namespace qbmm_report_detail
+
+namespace
+{
+using low_mach_detail::acceleration_vector;
+using low_mach_detail::add_product;
+using low_mach_detail::check;
+using low_mach_detail::fractions;
+using low_mach_detail::LO;
+using low_mach_detail::phase_mass;
+using low_mach_detail::PlanarWallInterval;
+using low_mach_detail::Solver;
+using qbmm_report_detail::qbmm_balance_diagnostics;
+using ReportSum = detail::CompensatedSum<double>;
+
+enum MaterialOperand : std::size_t
+{
+    defect,
+    old_inventory,
+    new_inventory,
+    gross_external,
+    net_external,
+    operand_count
+};
+using MaterialSums = std::array<ReportSum, operand_count>;
+
+double qbmm_check_material_budget(
+    const MaterialSums& sums, double relative_tolerance, double roundoff_tolerance, const char* message)
+{
+    const double before = sums[old_inventory].value(), after = sums[new_inventory].value(),
+                 external = sums[gross_external].value(), residual = sums[defect].value();
+    const auto physical_budget = relative_tolerance * std::max({before, after, external});
+    const auto roundoff_budget = roundoff_tolerance * (before + after + external);
+    check(std::isfinite(residual) && std::isfinite(physical_budget) && std::isfinite(roundoff_budget) &&
+              std::abs(residual) <= physical_budget + roundoff_budget,
+        message);
+    return residual;
+}
 
 double qbmm_report_quotient(double numerator, double denominator, const char* message)
 {
@@ -82,9 +123,8 @@ double qbmm_report_mass_moment_density(double fraction, int exponent)
     if (!std::isfinite(density) || density <= 0)
         return unavailable;
     const double represented_fraction = std::scalbn(density, -exponent);
-    return std::abs((represented_fraction - fraction) / fraction) <= qbmm_reconstruction_tolerance
-               ? density
-               : unavailable;
+    return std::abs((represented_fraction - fraction) / fraction) <= qbmm_reconstruction_tolerance ? density
+                                                                                                   : unavailable;
 }
 
 Solver::QbmmCellFamilyReport qbmm_cell_report(const Solver::Options& options, const QbmmPopulationSchema& family,
@@ -958,8 +998,8 @@ void LowMachMixtureSolver::finalize_qbmm_balances(
             // Canonical stocks and the source packets are binary64. Reuse the native closed transport
             // allowance for those operands and the rank reduction, independently of the physical gate.
             const double roundoff = transport_consistency_detail::qbmm_closed_budget_tolerance(comm->getSize());
-            balances.mass_defect_kg = qbmm_check_material_budget(
-                mass, tolerance, roundoff, "QBMM physical total mass budget failed.");
+            balances.mass_defect_kg =
+                qbmm_check_material_budget(mass, tolerance, roundoff, "QBMM physical total mass budget failed.");
             check(
                 std::isfinite(balances.mass_defect_kg), "QBMM report global physical mass defect is unrepresentable.");
             for (const auto& [name, sums] : elements)
@@ -972,3 +1012,4 @@ void LowMachMixtureSolver::finalize_qbmm_balances(
             trial.qbmm_balances = std::move(balances);
         });
 }
+} // namespace SimpleFluid::Reacting

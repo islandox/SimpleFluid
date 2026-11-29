@@ -3,9 +3,13 @@ set(SIMPLEFLUID_SOLVER_SOURCES
     LowMachQbmmInitialization.cc
     ReactingMixtureCoupler.cc
     details/LowMachFaceTransportAdapter.cc
+    details/LowMachPlanarALE.cc
+    details/LowMachQbmmConfiguration.cc
     details/LowMachQbmmExplicitTransport.cc
     details/LowMachQbmmKineticTransport.cc
     details/LowMachQbmmLinearTransport.cc
+    details/LowMachQbmmReport.cc
+    details/LowMachQbmmRestart.cc
     explicit_instantiation/LiquidMassInventory.cc
     explicit_instantiation/VolumeContinuityModel.cc
     explicit_instantiation/PlanarALEBoundary.cc

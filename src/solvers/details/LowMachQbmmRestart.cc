@@ -1,8 +1,54 @@
-/** @file LowMachQbmmRestart.inc
- * @brief Compiled implementation fragment for versioned QBMM restart.
+/** @file LowMachQbmmRestart.cc
+ * @brief Portable QBMM restart encoding, validation and publication.
  */
+#include "solvers/details/LowMachQbmmRestart.hh"
+#include "equations/CollectiveValidation.hh"
+#include "equations/QbmmBulkGasPool.hh"
+#include "solvers/details/LowMachMixtureSolverInternal.hh"
+#include "solvers/details/LowMachQbmmControllerRestart.hh"
+#include "solvers/details/LowMachQbmmLawInputs.hh"
+#include "solvers/details/LowMachQbmmReport.hh"
+#include "solvers/details/LowMachQbmmState.hh"
+#include "solvers/details/LowMachSourceStage.hh"
+#include <Teuchos_CommHelpers.hpp>
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <exception>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string_view>
+#include <type_traits>
+#include <utility>
+#include <vector>
+
+namespace SimpleFluid::Reacting
+{
 namespace
 {
+using low_mach_detail::acceleration_components;
+using low_mach_detail::acceleration_vector;
+using low_mach_detail::check;
+using low_mach_detail::effective_mixture_viscosity;
+using low_mach_detail::ForcedFamilyInterval;
+using low_mach_detail::fractions;
+using low_mach_detail::LO;
+using low_mach_detail::NativeSum;
+using low_mach_detail::phase_mass;
+using low_mach_detail::PlanarWallInterval;
+using low_mach_detail::Solver;
+using qbmm_report_detail::qbmm_archived_native_balances;
+using qbmm_report_detail::qbmm_balance_diagnostics;
+using qbmm_report_detail::qbmm_declared_elements;
+using qbmm_restart_detail::restart_forced_physical_fingerprint;
+using qbmm_restart_detail::RestartHash;
+
 // The archive uses little-endian 64-bit words and IEEE binary64. Its dimensions
 // come from the receiving mesh and schema. Only strings used in schema hashing
 // have variable byte lengths. The species, phase and element layouts bound the diagnostic records.
@@ -304,34 +350,6 @@ RestartPayload configured_restart_payload(
                    : RestartPayload::FixedLinear;
     return RestartPayload::FixedImplicit;
 }
-
-struct RestartHash
-{
-    std::uint64_t value = 14695981039346656037ULL;
-
-    void byte(unsigned char input) { value = (value ^ input) * 1099511628211ULL; }
-    void word(std::uint64_t input)
-    {
-        for (size_t i = 0; i < restart_word_size; ++i)
-        {
-            byte(static_cast<unsigned char>(input & 0xff));
-            input >>= 8;
-        }
-    }
-    void number(double input) { word(std::bit_cast<std::uint64_t>(input)); }
-    void vector(const Solver::Vector& input)
-    {
-        number(input.x);
-        number(input.y);
-        number(input.z);
-    }
-    void string(std::string_view input)
-    {
-        word(input.size());
-        for (const unsigned char item : input)
-            byte(item);
-    }
-};
 
 std::uint64_t restart_checksum(std::span<const std::byte> payload)
 {
@@ -696,7 +714,9 @@ RestartWriter restart_capillary_configuration(
     return header;
 }
 
-std::uint64_t restart_forced_physical_fingerprint(const Solver::Options& options,
+} // namespace
+
+std::uint64_t qbmm_restart_detail::restart_forced_physical_fingerprint(const Solver::Options& options,
     std::span<const std::shared_ptr<const MixtureThermodynamics>> eos, QbmmModelOptions::FamilyTransport transport,
     bool axial_kinetic)
 {
@@ -708,8 +728,10 @@ std::uint64_t restart_forced_physical_fingerprint(const Solver::Options& options
     return restart_physical_fingerprint(options, eos, domain, true);
 }
 
-std::uint64_t restart_planar_forced_fingerprint(const Solver::Options& options,
-    std::span<const std::shared_ptr<const MixtureThermodynamics>> eos, bool linear)
+namespace
+{
+std::uint64_t restart_planar_forced_fingerprint(
+    const Solver::Options& options, std::span<const std::shared_ptr<const MixtureThermodynamics>> eos, bool linear)
 {
     RestartHash hash;
     hash.word(restart_advance_controls(options));
@@ -1073,8 +1095,8 @@ void restart_pool_diagnostics(Archive& io, Diagnostics& value, const QbmmBulkGas
     io(diagnostics.law_evaluations);
     for (size_t i = 0; i < diagnostics.directions.size(); ++i)
     {
-        const auto direction = i == 0 ? QbmmPoolConversionDirection::DispersedToPool
-                                      : QbmmPoolConversionDirection::PoolToDispersed;
+        const auto direction =
+            i == 0 ? QbmmPoolConversionDirection::DispersedToPool : QbmmPoolConversionDirection::PoolToDispersed;
         const bool allowed = pool.allows(direction);
         auto& totals = diagnostics.directions[i];
         io(totals.count, totals.mass_kg, totals.H2, totals.H3, totals.carried_enthalpy_j);
@@ -1095,17 +1117,17 @@ void restart_pool_diagnostics(Archive& io, Diagnostics& value, const QbmmBulkGas
         }
         const auto expected_mass = mass.value();
         const bool active = totals.count > 0;
-        check(active == (expected_mass > 0) && active == (totals.mass_kg > 0) &&
-                  active == (totals.H2 > 0) && active == (totals.H3 > 0) &&
+        check(active == (expected_mass > 0) && active == (totals.mass_kg > 0) && active == (totals.H2 > 0) &&
+                  active == (totals.H3 > 0) &&
                   (active ? diagnostics.law_evaluations > 0 : totals.carried_enthalpy_j == 0),
             "QBMM pool restart activity differs from its directional quantities or law provenance.");
-        qbmm_detail::validate_raw_value(totals.mass_kg, expected_mass,
-            "QBMM pool restart mass disagrees with its catalogued species.");
+        qbmm_detail::validate_raw_value(
+            totals.mass_kg, expected_mass, "QBMM pool restart mass disagrees with its catalogued species.");
     }
 }
 
-void canonicalize_restart_kinetic_closure(const Solver::Options& options, const Solver::Mesh& mesh,
-    Solver::CellState& cell)
+void canonicalize_restart_kinetic_closure(
+    const Solver::Options& options, const Solver::Mesh& mesh, Solver::CellState& cell)
 {
     qbmm_native_law_detail::check_kinetic_closures(options, mesh, cell,
         [](const QbmmPopulationSchema& family, const QbmmQuadrature& quadrature, Solver::QbmmKineticClosure& closure)
@@ -1277,10 +1299,11 @@ void validate_restart_physics(const Solver::Mesh& mesh, const Solver::Options& o
                           std::abs(retained - volume) / volume <= options.volume_relative_tolerance,
                     "Kinetic QBMM restart retained volume is inconsistent with the occupied EOS state.");
             }
-            const double roundoff = roundoff_factor *
-                (std::abs(energy) + std::abs(phase.internal_energy) + phase.absolute_pressure * volume);
+            const double roundoff = roundoff_factor * (std::abs(energy) + std::abs(phase.internal_energy) +
+                                                          phase.absolute_pressure * volume);
             check(std::isfinite(volume) && volume > 0 && std::isfinite(energy) && std::isfinite(caloric) &&
-                      std::isfinite(roundoff) && std::abs(energy - phase.internal_energy) <=
+                      std::isfinite(roundoff) &&
+                      std::abs(energy - phase.internal_energy) <=
                           std::min(roundoff, 0.25 * options.conservation_relative_tolerance * caloric),
                 "QBMM restart energy is inconsistent with the supplied caloric model.");
             if (options.thermal_mode == PhaseThermalMode::Equilibrium)
@@ -1562,8 +1585,7 @@ std::vector<std::byte> LowMachMixtureSolver::serialize_qbmm_restart_impl(const P
                 writer(restart_kinetic_policy_fingerprint(d->options));
             if (linear)
                 writer(tvd_mc ? qbmm_linear_tvd_mc_revision : qbmm_linear_transport_revision,
-                    d->options.qbmm_model.linear_cfl,
-                    d->options.qbmm_model.maximum_linear_substeps);
+                    d->options.qbmm_model.linear_cfl, d->options.qbmm_model.maximum_linear_substeps);
             if (retains_linear_controller || (capillary && linear))
                 writer(static_cast<std::uint64_t>(d->options.qbmm_model.linear_slope_limiter));
             for (const auto& stamp : state.qbmm_families)
@@ -1700,7 +1722,8 @@ std::vector<std::byte> LowMachMixtureSolver::serialize_qbmm_restart_impl(const P
             require_uniform_forced_family_history(mesh, *force, d->diagnostics, forced_interval);
     }
     else if (planar_linear && !planar_forced)
-        collective_detail::require_uniform_value(mesh, planar_linear_controls, "Planar linear QBMM advancement controls");
+        collective_detail::require_uniform_value(
+            mesh, planar_linear_controls, "Planar linear QBMM advancement controls");
     else if (tagged)
     {
         collective_detail::require_uniform_value(mesh, int(force.has_value()), "Tagged QBMM acceleration presence");
@@ -1848,7 +1871,8 @@ void LowMachMixtureSolver::restore_qbmm_restart_impl(std::span<const std::byte> 
                     reader.expect(qbmm_planar_forced_implicit_restart_revision,
                         "QBMM restart planar forced implicit algorithm differs.");
                 physical_fingerprint = restart_planar_forced_fingerprint(d->options, d->eos, planar_linear);
-                reader.expect(physical_fingerprint, "Planar forced QBMM restart advancement controls or providers differ.");
+                reader.expect(
+                    physical_fingerprint, "Planar forced QBMM restart advancement controls or providers differ.");
                 reader(statistics.body_acceleration_m_per_s2.emplace());
                 restart_forced_family_impulses(reader, statistics, forced_interval, true);
             }
@@ -1933,8 +1957,7 @@ void LowMachMixtureSolver::restore_qbmm_restart_impl(std::span<const std::byte> 
             if (axial_kinetic || fixed_tvd_mc)
             {
                 const auto& force = statistics.body_acceleration_m_per_s2;
-                check(!force || controller_signature,
-                    "Forced QBMM restart lacks its controller signature.");
+                check(!force || controller_signature, "Forced QBMM restart lacks its controller signature.");
                 // require_controller has authenticated the lease. Only the controller that owns the
                 // accepted history can explicitly replace it with a compatible standalone state.
                 const bool standalone_rollback = !controller_signature && !force && controller &&
@@ -2225,8 +2248,8 @@ void LowMachMixtureSolver::restore_qbmm_restart_impl(std::span<const std::byte> 
     }
     if (version == qbmm_tagged_restart_version && (!planar_linear || planar_forced))
     {
-        collective_detail::require_uniform_value(mesh, int(statistics.body_acceleration_m_per_s2.has_value()),
-            "Tagged QBMM acceleration presence");
+        collective_detail::require_uniform_value(
+            mesh, int(statistics.body_acceleration_m_per_s2.has_value()), "Tagged QBMM acceleration presence");
         collective_detail::require_uniform_value(mesh, physical_fingerprint, "Tagged QBMM physical provider binding");
         if (axial_kinetic)
             collective_detail::require_uniform_value(mesh, controller_binding, "Axial kinetic QBMM controller binding");
@@ -2386,3 +2409,4 @@ void LowMachMixtureSolver::restore_qbmm_checkpoint(const LowMachMixtureSolver& p
     d->explicit_family_force_recorded = uses_qbmm_explicit_transport(d->options.qbmm_model);
     d->qbmm_legacy_default_only = false;
 }
+} // namespace SimpleFluid::Reacting
