@@ -2755,7 +2755,7 @@ void ReactingMixtureCoupler::restore(const Checkpoint& checkpoint)
 std::vector<std::byte> ReactingMixtureCoupler::serialize_qbmm_restart() const
 {
     if (!d->motion && !d->flow->options().qbmm_model.bulk_gas_conversion &&
-        !uses_qbmm_explicit_transport(d->flow->options().qbmm_model))
+        !d->flow->options().qbmm_model.capillarity && !uses_qbmm_explicit_transport(d->flow->options().qbmm_model))
         return d->flow->serialize_qbmm_restart();
     const auto* target = d->options.planar_motion.get();
     const Solver::ControllerRestartDiagnostics diagnostics{d->options.mechanism->reactions().size(), &d->diagnostics};

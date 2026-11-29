@@ -603,7 +603,7 @@ TEST(QbmmCapillaryImplicit, CollectiveLawBasisAndExactFamilySlotLayout)
     EXPECT_THROW((void) Flow(f.mesh, gases, o), std::exception);
 }
 
-TEST(QbmmCapillaryImplicit, RejectsUnpairedSourcesAndPortableRestartBeforePublication)
+TEST(QbmmCapillaryImplicit, RejectsUnpairedSourcesLegacyRestartAndCountOnlyMigration)
 {
     Fixture f({.empty_owners = true});
     auto retained = f.flow->preview(dt);
@@ -675,7 +675,6 @@ TEST(QbmmCapillaryImplicit, RejectsUnpairedSourcesAndPortableRestartBeforePublic
     {
         Fixture target({.tension = tension});
         const auto staged = target.flow->preview(dt);
-        EXPECT_THROW((void) target.flow->serialize_qbmm_restart(), std::exception);
         EXPECT_THROW(target.flow->restore_qbmm_restart(archive), std::exception);
         auto count_options = target.options;
         count_options.qbmm_model.capillarity = false;
@@ -698,6 +697,38 @@ TEST(QbmmCapillaryImplicit, RejectsUnpairedSourcesAndPortableRestartBeforePublic
         EXPECT_THROW(target.flow->restore_qbmm_checkpoint(count_only, checkpoint, choices), std::exception);
         target.flow->commit(staged);
     }
+}
+
+TEST(QbmmCapillaryImplicit, CheckpointPreservesStandaloneIntervalUnderNewController)
+{
+    Fixture f({.empty_owners = true});
+    f.flow->commit(f.flow->preview(dt));
+    Coupler controller(f.flow, f.controls(std::nullopt));
+    const auto saved = controller.checkpoint();
+    controller.restore(saved);
+    EXPECT_FALSE(controller.qbmm_report().provenance.controller_configuration_signature);
+    const auto archive = controller.serialize_qbmm_restart();
+    controller.restore_qbmm_restart(archive);
+    near(f.flow->state().time, dt, dt);
+    EXPECT_FALSE(controller.qbmm_report().provenance.controller_configuration_signature);
+    controller.commit(controller.preview(dt));
+    near(f.flow->state().time, 2. * dt, 2. * dt);
+    EXPECT_TRUE(controller.qbmm_report().provenance.controller_configuration_signature);
+    controller.restore_qbmm_restart(archive);
+    near(f.flow->state().time, dt, dt);
+    EXPECT_FALSE(controller.qbmm_report().provenance.controller_configuration_signature);
+}
+
+TEST(QbmmCapillaryImplicit, InitialPortableStateBindsAbsentAcceleration)
+{
+    Fixture source({.empty_owners = true});
+    const auto archive = source.flow->serialize_qbmm_restart();
+    Fixture target({.empty_owners = true});
+    target.flow->restore_qbmm_restart(archive);
+    EXPECT_THROW((void) Coupler(target.flow, target.controls(0.)), std::exception);
+    Coupler controller(target.flow, target.controls(std::nullopt));
+    controller.commit(controller.preview(dt));
+    near(target.flow->state().time, dt, dt);
 }
 
 TEST(QbmmCapillaryImplicit, ExactlyMatchedGasEnergyWithIllConditionedReferenceRejectsCollectively)

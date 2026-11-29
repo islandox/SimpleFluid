@@ -526,6 +526,22 @@ public:
         std::optional<std::uint64_t> archived_generation; ///< Generation of the decoded portable state, if any.
         std::optional<std::uint64_t> controller_configuration_signature; ///< Used or required by the retained state.
     };
+    struct QbmmCapillaryNodeReport
+    {
+        double count = 0, mass_kg_per_bubble = 0;
+        double absolute_pressure_pa = 0, laplace_pressure_pa = 0;
+        double radius_m = 0, diameter_m = 0, volume_m3 = 0, area_m2 = 0; ///< Geometry per bubble.
+        double density_kg_per_m3 = 0, stability_margin = 0;              ///< EOS density and dimensionless D/rho.
+    };
+    struct QbmmCellCapillaryReport
+    {
+        double carrier_pressure_pa = 0, surface_tension_N_per_m = 0, d_surface_tension_dT_N_per_m_K = 0;
+        unsigned active_atoms = 0;
+        std::array<QbmmCapillaryNodeReport, 2> nodes{}; ///< Active entries in quadrature order.
+        double gas_internal_energy_j = 0, surface_internal_energy_j = 0, conserved_energy_j = 0; ///< J/cell.
+        double minimum_stability_margin = 0;
+        std::optional<double> work_volume_difference_m3; ///< EOS volume minus the retained advected work volume.
+    };
     struct QbmmCellFamilyReport
     {
         std::vector<double> species_moles; ///< Catalog order, mol/cell.
@@ -545,6 +561,7 @@ public:
         std::optional<Vector> mean_node_slip_m_per_s; ///< D/M for an occupied kinetic family.
         std::array<std::optional<QbmmApplicabilityEvaluation>, 2> node_slip_applicability;
         std::optional<bool> pool_conversion_law_evaluated; ///< Local interval provenance, if available.
+        std::optional<QbmmCellCapillaryReport> capillary;  ///< Occupied capillary families, including zero tension.
     };
     struct QbmmCellReport
     {
@@ -569,6 +586,7 @@ public:
         // Per-law cell totals: within all ranges, outside/missing input, absent; reduced over all ranks.
         std::vector<std::array<std::uint64_t, 3>> applicability_counts;
         std::vector<std::uint64_t> applicability_gate_failures;
+        std::optional<double> minimum_capillary_stability_margin; ///< Minimum over occupied cells on all ranks.
     };
     struct QbmmKineticLawReceipt
     {
@@ -683,6 +701,7 @@ public:
             QbmmModelOptions::LinearSlopeLimiter::RealizabilityOnly;
         std::uint64_t linear_upstream_returned_packets = 0;
         std::optional<QbmmPoolDiagnostics> pool_conversion;
+        std::optional<QbmmCapillaryEnergyBasis> capillary_energy_basis; ///< Engaged for every capillary configuration.
     };
     class Checkpoint
     {
