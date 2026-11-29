@@ -3,6 +3,7 @@
 #include "QbmmRestartTestSupport.hh"
 #include "utils/testing_environment.hh"
 
+#include <algorithm>
 #include <tuple>
 
 namespace
@@ -119,7 +120,8 @@ TEST(QbmmPlanarGravity, CountOnlyMovingControllerRetainsDispersedNumber)
             std::vector<std::byte> header;
             for (auto word : std::array<std::uint64_t, 3>{0x5453524d4d425153ULL, 9, 12})
                 Testing::QbmmRestart::append_restart_word(header, word);
-            EXPECT_TRUE(std::ranges::starts_with(archive, header));
+            ASSERT_GE(archive.size(), header.size());
+            EXPECT_TRUE(std::equal(header.begin(), header.end(), archive.begin()));
             if (gravity != 0. && velocity == Velocity::SharedCarrier)
             {
                 Column mismatch(Geometry::Cartesian, velocity, 1, gravity, true, true, 1e-14);

@@ -1002,6 +1002,8 @@ a Fourier contact dominates the failing gross residual, Q8c takes a quarter step
 pressure, carrier-velocity and face-rate guesses. The Fourier block supplies the next
 temperature guess with its own bound-preserving step. The realizability-only method
 also limits that thermal step to a quarter to suppress a late Fourier reversal.
+On a semi-structured mesh with active grouped transport, the corrector retains
+these damping choices for the rest of the trial once late Fourier damping engages.
 The next corrector recomputes both RK stages, physical sources, EOS recovery and projection
 from the accepted predecessor. Every accepted heat packet uses the two temperatures actually
 supplied to its face law. The heated tests also measure the difference obtained by evaluating
@@ -1431,12 +1433,13 @@ of participating bound families. Owners with empty local maps participate in
 each recorded import. The family buffers follow the native maps and column
 layout across correctors and accepted steps.
 
-When a forced TVD-MC preview on a polygonal extrusion enters the late Fourier
-relaxation with grouped transport, subsequent correctors retain the damping and
-blend positive temperature guesses along with the pressure and flux guesses.
-If a phase has just appeared, the cell keeps its recovered equilibrium
-temperature. Each corrector recomputes the physical packets and evaluates the
-unrelaxed candidate against the original acceptance gates and iteration budget.
+When a forced preview on a semi-structured mesh enters late Fourier relaxation
+with active grouped transport, subsequent correctors retain the damping of the
+pressure, carrier-velocity and face-rate guesses for that trial. RealizabilityOnly
+also retains the quarter-step limit on the thermal update. TVD-MC uses the full
+bound-preserving thermal update. Each corrector recomputes the physical packets
+and evaluates the unrelaxed candidate against the original acceptance gates and
+iteration budget.
 
 Portable v5–v9 archives retain the previous payloads and advancement
 fingerprints. `use_multi_rhs_transport`, `linear.multi_rhs_policy`, and

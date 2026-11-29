@@ -3936,17 +3936,16 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
             const bool relax_fourier = linear && forced_explicit_family && physical_convergence &&
                                        gross_residual_evaluations.back().winner &&
                                        gross_residual_evaluations.back().winner->fourier_stage.has_value();
-            // Polygonal TVD-MC circulation can revisit the rounded Fourier
-            // reversal when the grouped solve perturbs the transport iterate.
-            // Retain coupled damping after entering the late Fourier correction.
-            relax_grouped_fourier_coupling |= relax_fourier && result.transport_multi_rhs.active_columns > 0 && tvd_mc &&
+            // Keep damping the grouped solve once late Fourier correction begins on a layered mesh.
+            // Returning to the full step when a residual crosses its limit can restart the oscillation.
+            relax_grouped_fourier_coupling |= relax_fourier && result.transport_multi_rhs.active_columns > 0 &&
                 std::holds_alternative<Mesh::SemiStructuredPtr>(mesh.variant());
             const bool relax_coupling = relax_fourier || relax_grouped_fourier_coupling;
             // This candidate was rejected. Exchange the two private buffers so the prior guess stays
             // available during interpolation without allocating another state before the Fourier collectives.
             std::swap(thermodynamic_guess, trial);
             fourier_thermal_detail::correct(mesh, dt, d->options.thermal_mode, fourier_thermal_stages,
-                thermodynamic_guess, relax_fourier && !tvd_mc ? relaxed_step : 1., conditioned_temperature_resolution);
+                thermodynamic_guess, relax_coupling && !tvd_mc ? relaxed_step : 1., conditioned_temperature_resolution);
             if (relax_coupling)
             {
                 collective_detail::collective_local_validation(mesh, "Relaxed forced linear corrector inputs",
@@ -4242,7 +4241,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
             if (split_impulse)
             {
                 if (!result.impulse_parts)
-                    result.impulse_parts.emplace();
+                    result.impulse_parts.emplace(ExternalImpulseParts{});
                 result.impulse_parts->body.component(axis) = budget[12 + axis];
                 result.impulse_parts->other.component(axis) = budget[15 + axis];
             }
