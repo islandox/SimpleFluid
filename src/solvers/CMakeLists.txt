@@ -3,6 +3,10 @@ set(SIMPLEFLUID_SOLVER_SOURCES
     LowMachQbmmInitialization.cc
     ReactingMixtureCoupler.cc
     details/LowMachFaceTransportAdapter.cc
+    details/LowMachEqmomState.cc
+    details/LowMachEqmomImplicitTransport.cc
+    details/LowMachEqmomKineticTransport.cc
+    details/LowMachEqmomLinearTransport.cc
     details/LowMachPlanarALE.cc
     details/LowMachQbmmConfiguration.cc
     details/LowMachQbmmExplicitTransport.cc

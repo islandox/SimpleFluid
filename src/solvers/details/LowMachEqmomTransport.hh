@@ -1,0 +1,85 @@
+/** @file LowMachEqmomTransport.hh
+ * @brief Private fixed-grid transport operators for a single EQMOM family.
+ */
+#pragma once
+
+#include "solvers/details/LowMachEqmomState.hh"
+
+namespace SimpleFluid::Reacting::transport_consistency_detail
+{
+struct SIMPLEFLUID_SOLVERS_LOCAL BatchedWorkspace;
+}
+
+namespace SimpleFluid::Reacting::eqmom_transport_detail
+{
+struct SIMPLEFLUID_SOLVERS_LOCAL EqmomDirectionalPacket
+{
+    std::vector<double> channels; ///< Integrated in this direction over the requested time interval.
+    double material_volume_m3 = 0, mass_kg = 0;
+    std::array<double, 3> momentum{}, drift_momentum{};
+};
+
+struct SIMPLEFLUID_SOLVERS_LOCAL EqmomFaceReceipt
+{
+    EqmomDirectionalPacket forward, backward; ///< Canonical mesh-owner orientation.
+};
+
+struct SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportResult
+{
+    EqmomTransportFieldState state;
+    std::vector<EqmomFaceReceipt> owned_faces;
+    std::vector<double> substep_durations_s;
+    double maximum_cfl = 0, maximum_balance_residual = 0, maximum_stored_matrix_residual = 0;
+    std::size_t euler_stages = 0, sweeps = 0, limited_donors = 0, retained_limited_donors = 0, returned_packets = 0;
+};
+
+struct SIMPLEFLUID_SOLVERS_LOCAL EqmomImplicitOptions
+{
+    double tolerance = 2e-13;
+    std::size_t max_sweeps = 4096;
+    bool use_supplied_drift = false; ///< Interpolate the prescribed family drift onto interior faces.
+};
+
+struct SIMPLEFLUID_SOLVERS_LOCAL EqmomImplicitWorkspace
+{
+    std::vector<std::byte> schema_bytes;
+    std::shared_ptr<transport_consistency_detail::BatchedWorkspace> buffers;
+};
+
+struct SIMPLEFLUID_SOLVERS_LOCAL EqmomKineticOptions
+{
+    double cfl = .9;
+    std::size_t max_substeps = 4096;
+    std::function<Vector(const EqmomTransportSample&, const EqmomFamilyCellState&)> slip;
+    /** Optional certified full-support bound on total outward volumetric rate along a donor-outward area vector.
+     * Without this callback the CFL applies to the represented active secondary rule.
+     */
+    std::function<double(std::size_t owned_cell, const Vector& outward_area)> continuous_normal_speed_bound;
+};
+
+enum class SIMPLEFLUID_SOLVERS_LOCAL EqmomLinearLimiter
+{
+    RealizabilityOnly,
+    TvdMc
+};
+
+struct SIMPLEFLUID_SOLVERS_LOCAL EqmomLinearOptions
+{
+    double cfl = .5;
+    std::size_t max_substeps = 4096;
+    EqmomLinearLimiter limiter = EqmomLinearLimiter::RealizabilityOnly;
+};
+
+/** The carrier field supplies synchronized, canonical flux on a closed, fixed Cartesian mesh.
+ * These operators publish a candidate only after all ranks have certified the transport.
+ */
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportResult transport_eqmom_implicit(const Mesh& mesh,
+    const Face& carrier, const EqmomTransportFieldState& fields, double duration_s,
+    const EqmomImplicitOptions& options = {}, EqmomImplicitWorkspace* workspace = nullptr);
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh,
+    const Face& carrier, const EqmomTransportFieldState& fields, double duration_s,
+    const EqmomKineticOptions& options = {});
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportResult transport_eqmom_linear(const Mesh& mesh,
+    const Face& carrier, const EqmomTransportFieldState& fields, double duration_s,
+    const EqmomLinearOptions& options = {});
+} // namespace SimpleFluid::Reacting::eqmom_transport_detail

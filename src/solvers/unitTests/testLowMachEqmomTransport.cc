@@ -1,0 +1,751 @@
+/** Independent fixed-grid oracles for heterogeneous EQMOM transport. */
+#include "solvers/details/LowMachEqmomTransport.hh"
+#include "utils/CompensatedSum.hh"
+#include "utils/testing_environment.hh"
+
+#include <Teuchos_CommHelpers.hpp>
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdlib>
+#include <iomanip>
+#include <limits>
+#include <numbers>
+#include <numeric>
+#include <sstream>
+#include <string>
+#include <vector>
+
+namespace SimpleFluid::Reacting::eqmom_transport_detail
+{
+namespace
+{
+const auto environment = ::testing::AddGlobalTestEnvironment(new utils_test::KokkosEnvironment);
+using Sum = detail::CompensatedSum<double>;
+
+constexpr double pressure = 8., reference_temperature = 2., reference_energy = -.125;
+constexpr double epsilon = std::numeric_limits<double>::epsilon();
+constexpr double inf = std::numeric_limits<double>::infinity();
+
+EqmomSegmentSpec beta(double lo, double hi, std::uint32_t nodes = 1, std::uint32_t order = 4)
+{
+    return {lo, hi, EqmomKernelKind::Beta, nodes, order, 1};
+}
+
+EqmomSegmentSpec tail(double lo, std::uint32_t nodes = 2, std::uint32_t order = 5)
+{
+    return {lo, inf, EqmomKernelKind::ShiftedGamma, nodes, order, 2};
+}
+
+std::shared_ptr<Mesh> cartesian(ArrReal x, ArrReal y = {0., 1.})
+{
+    const int ranks = Tpetra::getDefaultComm()->getSize();
+    return std::make_shared<Mesh>(
+        std::make_shared<Mesh::Cartesian>(Vec3D<ArrReal>{std::move(x), std::move(y), {0., 1.}}),
+        Mesh::DistributionOptions{.allow_empty_partitions = true,
+            .orthogonal_partitions = std::array<std::size_t, 3>{static_cast<std::size_t>(ranks), 1, 1}});
+}
+
+template<class T> T reduce(const Mesh& mesh, Teuchos::EReductionType op, T local)
+{
+    T global{};
+    Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), op, 1, &local, &global);
+    return global;
+}
+
+void check_ownership(const Mesh& mesh, int cells, int x_columns)
+{
+    const int ranks = mesh.owned_cell_map()->getComm()->getSize();
+    if (const char* required = std::getenv("SIMPLEFLUID_EQMOM_TRANSPORT_EXPECTED_RANKS"))
+        EXPECT_EQ(ranks, std::stoi(required));
+    else
+        EXPECT_EQ(ranks, 1);
+    const int empty = reduce(mesh, Teuchos::REDUCE_SUM, static_cast<int>(mesh.num_owned_cells() == 0));
+    EXPECT_EQ(reduce(mesh, Teuchos::REDUCE_SUM, static_cast<int>(mesh.num_owned_cells())), cells);
+    EXPECT_EQ(empty, std::max(0, ranks - x_columns));
+    int partitions = 0;
+    for (std::size_t f = 0; f < mesh.num_owned_faces(); ++f)
+    {
+        const LO face = static_cast<LO>(f);
+        if (mesh.is_interior_face(face) &&
+            (!mesh.is_owned_cell(mesh.owner_cell(face)) || !mesh.is_owned_cell(mesh.neighbor_cell(face))))
+            ++partitions;
+    }
+    partitions = reduce(mesh, Teuchos::REDUCE_SUM, partitions);
+    if (ranks > 1 && x_columns > 1)
+        EXPECT_GT(partitions, 0);
+    testing::Test::RecordProperty("actual_mpi_ranks", ranks);
+    testing::Test::RecordProperty("empty_owners", empty);
+    testing::Test::RecordProperty("partition_faces", partitions);
+}
+
+enum class Method
+{
+    Implicit,
+    Kinetic,
+    Linear
+};
+constexpr std::array methods{Method::Implicit, Method::Kinetic, Method::Linear};
+
+struct Problem
+{
+    std::shared_ptr<Mesh> mesh;
+    Face carrier;
+    EqmomTransportFieldState fields;
+
+    Problem(std::shared_ptr<Mesh> mesh_, std::vector<EqmomSegmentSpec> specs, bool nonlinear = false)
+        : mesh(std::move(mesh_)), carrier(mesh, 0., "eqmom_test_oriented_carrier_flux")
+    {
+        const auto catalog = std::make_shared<const SpeciesCatalog>(
+            std::vector<SpeciesDefinition>{{47, "test gas", 1., {{"G", 1}}, {SpeciesPhase::Dispersed}}});
+        const auto lower = specs.front().lower_mass_kg > 0 ? EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum
+                                                           : EqmomLowerBoundaryPolicy::OpenZero;
+        const auto upper = std::isfinite(specs.back().upper_mass_kg) ? EqmomUpperBoundaryPolicy::FiniteOutletRequired
+                                                                     : EqmomUpperBoundaryPolicy::Unbounded;
+        fields.schema = std::make_shared<const EqmomPopulationSchema>(catalog, catalog->fingerprint(),
+            "test EQMOM family", Flow::PhaseRoleDescriptor{Flow::PhaseRole::DispersedGas, "test EQMOM family"}, 1.,
+            std::vector<EqmomMassFraction>{{47, 1.}}, std::move(specs), lower, upper);
+        constexpr ThermodynamicBounds bounds{.5, 8., 4., 16.};
+        if (nonlinear)
+        {
+            // Ideal pressure/density with a positive variable Cv. Its volume at
+            // fixed pressure is a concave function of specific internal energy.
+            fields.gas = std::make_shared<const MixtureThermodynamics>(catalog, bounds, EOSKind::Gas,
+                [](double t, double p, std::span<const double>)
+                {
+                    const double e = std::fma(t, t, -4.);
+                    return MixtureThermodynamicPoint{p / t, e, e + t, 2. * t, 0., -p / (t * t), 1. / t, {p}};
+                });
+        }
+        else
+            fields.gas = make_ideal_gas_mixture(catalog, {{2., reference_temperature, reference_energy}}, bounds,
+                EnergyConvention::IncludesFormationEnergy, 1.);
+        fields.cells.resize(mesh->num_owned_cells());
+    }
+
+    EqmomExpandedMoments blank() const { return {std::vector<double>(fields.schema->total_moment_width())}; }
+
+    void uniform(EqmomExpandedMoments& moments, std::size_t segment, double count) const
+    {
+        auto block = moments.segment(*fields.schema, segment);
+        for (std::size_t k = 0; k < block.size(); ++k)
+            block[k] = count / static_cast<double>(k + 1);
+    }
+
+    void atom(EqmomExpandedMoments& moments, std::size_t segment, double count, double local) const
+    {
+        for (double& value : moments.segment(*fields.schema, segment))
+        {
+            value += count;
+            count *= local;
+        }
+    }
+
+    void set(std::size_t c, const EqmomExpandedMoments& moments, double temperature = reference_temperature,
+        std::optional<double> energy_per_mass = {}, Vector carrier_velocity = {})
+    {
+        Sum count, mass;
+        for (std::size_t r = 0; r < fields.schema->segments().size(); ++r)
+        {
+            const auto block = moments.segment(*fields.schema, r);
+            count += block[0];
+            mass += std::fma(
+                fields.schema->segment_width_kg(r), block[1], fields.schema->segments()[r].lower_mass_kg * block[0]);
+        }
+        auto& cell = fields.cells.at(c);
+        cell.number = count.value();
+        cell.species_moles = {mass.value()};
+        cell.internal_energy_J = mass.value() * energy_per_mass.value_or(std::fma(
+                                                    2., temperature - reference_temperature, reference_energy));
+        cell.advected_material_volume_m3 = mass.value() * temperature / pressure;
+        cell.temperature_seed_K = cell.number > 0 ? temperature : 0.;
+        cell.carrier_pressure_pa = pressure;
+        cell.velocity = carrier_velocity;
+        cell.shape = eqmom_pack_moments(*fields.schema, cell.number, cell.species_moles, moments);
+    }
+
+    EqmomTransportResult advance(
+        Method method, double dt, EqmomKineticOptions kinetic = {}, EqmomLinearOptions linear = {})
+    {
+        carrier.sync_ghosts();
+        switch (method)
+        {
+            case Method::Implicit:
+                return transport_eqmom_implicit(*mesh, carrier, fields, dt);
+            case Method::Kinetic:
+                return transport_eqmom_kinetic(*mesh, carrier, fields, dt, kinetic);
+            case Method::Linear:
+                return transport_eqmom_linear(*mesh, carrier, fields, dt, linear);
+        }
+        throw std::logic_error("Unknown fixture method.");
+    }
+
+    void flux_between(LO face, double positive, const std::function<bool(const Vector&)>& donor)
+    {
+        if (!mesh->is_interior_face(face))
+            return;
+        const bool from_owner = donor(mesh->cell_centroid(mesh->owner_cell(face)));
+        const bool from_neighbor = donor(mesh->cell_centroid(mesh->neighbor_cell(face)));
+        if (from_owner != from_neighbor)
+            carrier.set_owned_value(face, from_owner ? positive : -positive);
+    }
+};
+
+std::vector<double> totals(const Mesh& mesh, const EqmomTransportFieldState& fields)
+{
+    const EqmomExpandedLayout layout(*fields.schema);
+    std::vector<Sum> sums(layout.total_channels + 1);
+    for (const auto& cell : fields.cells)
+    {
+        const auto block = expand_eqmom_cell(fields, cell);
+        for (std::size_t q = 0; q < block.size(); ++q)
+            sums[q] += block[q];
+        sums.back() += cell.advected_material_volume_m3;
+    }
+    std::vector<double> local(sums.size()), global(sums.size());
+    std::ranges::transform(sums, local.begin(), [](const Sum& s) { return s.value(); });
+    Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, checked_eqmom_count(sums.size()),
+        local.data(), global.data());
+    return global;
+}
+
+void check_block(
+    std::span<const double> actual, std::span<const double> expected, double scale, double tolerance = 4096 * epsilon)
+{
+    ASSERT_EQ(actual.size(), expected.size());
+    for (std::size_t q = 0; q < expected.size(); ++q)
+    {
+        SCOPED_TRACE(q);
+        EXPECT_NEAR(actual[q], expected[q], tolerance * std::max(std::abs(expected[q]), scale));
+    }
+}
+
+void check_conservation(const Problem& problem, const EqmomTransportResult& result)
+{
+    const auto before = totals(*problem.mesh, problem.fields);
+    const auto after = totals(*problem.mesh, result.state);
+    check_block(after, before, std::abs(before[0]), 3e-12);
+}
+
+TEST(LowMachEqmomTransportTest, ClosedRecirculationPreservesContinuousAndEndpointSegments)
+{
+    Problem problem(cartesian({0., 1., 2.}, {0., 1., 2.}), {beta(0., 1.), tail(1.)});
+    check_ownership(*problem.mesh, 4, 2);
+    auto moments = problem.blank();
+    problem.uniform(moments, 0, .5);
+    problem.atom(moments, 1, .25, 0.);
+    for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+        problem.set(c, moments);
+
+    for (const LO face : problem.carrier.owned_face_ids())
+    {
+        if (!problem.mesh->is_interior_face(face))
+            continue;
+        const auto center = problem.mesh->face_centroid(face);
+        const auto area = problem.mesh->face_area_vector(face);
+        const double rate = .25 * (area.x * (center.y < 1. ? 1. : -1.) + area.y * (center.x < 1. ? -1. : 1.));
+        problem.carrier.set_owned_value(face, rate);
+    }
+    for (const auto method : methods)
+    {
+        SCOPED_TRACE(static_cast<int>(method));
+        const auto result = problem.advance(method, .5);
+        check_conservation(problem, result);
+        ASSERT_EQ(result.state.cells.size(), problem.fields.cells.size());
+        for (std::size_t c = 0; c < result.state.cells.size(); ++c)
+        {
+            const auto& old = problem.fields.cells[c];
+            const auto& cell = result.state.cells[c];
+            check_block(expand_eqmom_cell(result.state, cell), expand_eqmom_cell(problem.fields, old), old.number);
+            EXPECT_NEAR(cell.advected_material_volume_m3, old.advected_material_volume_m3, 5e-13);
+            const auto recovered = recover_eqmom_cell(result.state, cell);
+            EXPECT_NEAR(recovered.temperature_K, reference_temperature, 5e-13);
+            const auto inverted = invert_eqmom_moments(*result.state.schema,
+                eqmom_unpack_moments(*result.state.schema, cell.number, cell.species_moles, cell.shape));
+            EXPECT_EQ(inverted.segments.at(1).status, EqmomInversionStatus::EndpointDirac);
+        }
+        if (method == Method::Linear)
+            EXPECT_EQ(result.euler_stages, 2u);
+        if (method == Method::Implicit)
+            EXPECT_LE(result.maximum_stored_matrix_residual, 2e-13);
+    }
+}
+
+TEST(LowMachEqmomTransportTest, EmptyOwnersParticipateAndWorkspaceChecksTheCanonicalSchema)
+{
+    Problem problem(cartesian({0., 1.}), {beta(0., 1.), tail(1.)});
+    check_ownership(*problem.mesh, 1, 1);
+    auto moments = problem.blank();
+    problem.uniform(moments, 0, .5);
+    problem.atom(moments, 1, 1., 0.);
+    for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+        problem.set(c, moments);
+    for (const Method method : methods)
+        check_conservation(problem, problem.advance(method, .25));
+
+    EqmomImplicitWorkspace workspace;
+    const auto first = transport_eqmom_implicit(*problem.mesh, problem.carrier, problem.fields, .25, {}, &workspace);
+    check_conservation(problem, first);
+    const auto original = problem.fields.schema;
+    const auto original_buffers = workspace.buffers;
+    std::vector<EqmomSegmentSpec> segments(original->segments().begin(), original->segments().end());
+    ++segments.front().law_regime_tag; // Same widths and support, different closure identity.
+    const auto& name = original->population();
+    problem.fields.schema = std::make_shared<const EqmomPopulationSchema>(
+        std::shared_ptr<const SpeciesCatalog>(problem.fields.gas, &problem.fields.gas->catalog()),
+        original->catalog_fingerprint(), name, Flow::PhaseRoleDescriptor{Flow::PhaseRole::DispersedGas, name},
+        original->mass_scale_kg(), std::vector<EqmomMassFraction>{{47, 1.}}, std::move(segments),
+        original->lower_boundary_policy(), original->upper_boundary_policy());
+    const auto second = transport_eqmom_implicit(*problem.mesh, problem.carrier, problem.fields, .25, {}, &workspace);
+    EXPECT_NE(workspace.buffers, original_buffers);
+    check_conservation(problem, second);
+    const auto& comm = *problem.mesh->owned_cell_map()->getComm();
+    if (comm.getSize() > 1)
+    {
+        if (comm.getRank() == 0)
+            problem.fields.schema = original;
+        EXPECT_ANY_THROW(
+            (void) transport_eqmom_implicit(*problem.mesh, problem.carrier, problem.fields, .25, {}, &workspace));
+    }
+}
+
+TEST(LowMachEqmomTransportTest, LinearInMassCounterflowHasIndependentDirectionalIntegrals)
+{
+    Problem problem(cartesian({0., 1., 2.}), {beta(0., 1., 1, 3), beta(1., 2., 2, 4)});
+    check_ownership(*problem.mesh, 2, 2);
+    const EqmomExpandedLayout layout(*problem.fields.schema);
+    auto moments = problem.blank();
+    problem.uniform(moments, 0, .5);
+    problem.uniform(moments, 1, .5);
+    constexpr double tangent_velocity = .125, dt = .25;
+    for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+        problem.set(c, moments, reference_temperature, {}, {0., tangent_velocity, 0.});
+    EqmomKineticOptions kinetic;
+    kinetic.slip = [](const EqmomTransportSample& sample, const EqmomFamilyCellState&)
+    { return Vector{.5 * (sample.point.physical_mass_kg - 1.), 0., 0.}; };
+    const auto result = problem.advance(Method::Kinetic, dt, kinetic);
+    check_conservation(problem, result);
+    ASSERT_EQ(result.substep_durations_s.size(), 1u);
+
+    for (const LO face : problem.carrier.owned_face_ids())
+    {
+        if (!problem.mesh->is_interior_face(face))
+            continue;
+        SCOPED_TRACE(face);
+        const auto normal = problem.mesh->face_area_vector(face);
+        const auto& receipt = result.owned_faces.at(problem.carrier.owned_row(face));
+        for (const auto [segment, packet] :
+            {std::pair{std::size_t{0}, normal.x > 0 ? &receipt.backward : &receipt.forward},
+                {std::size_t{1}, normal.x > 0 ? &receipt.forward : &receipt.backward}})
+        {
+            // In the first segment, |u|=.5*(1-y); in the second, |u|=.5*y.
+            // Integrate y^k|u| over the entire donor half-interval; the NDF is .5.
+            const auto count_moment = [&](std::size_t k)
+            {
+                const double high = 1. / static_cast<double>(k + 2);
+                return (.25 * dt * std::abs(normal.x)) * (segment == 0 ? 1. / static_cast<double>(k + 1) - high : high);
+            };
+            std::vector<double> expected(layout.total_channels);
+            for (std::size_t k = 0; k < problem.fields.schema->moment_width(segment); ++k)
+                expected[layout.moment(segment, k)] = count_moment(k);
+            const double mass = std::fma(static_cast<double>(segment), count_moment(0), count_moment(1));
+            expected[0] = mass;
+            expected[layout.internal_energy] = reference_energy * mass;
+            check_block(packet->channels, expected, count_moment(0), 2e-13);
+            EXPECT_NEAR(packet->mass_kg, mass, 2e-13 * mass);
+            EXPECT_NEAR(packet->material_volume_m3, mass * reference_temperature / pressure, 2e-13 * mass);
+            EXPECT_NEAR(packet->momentum[1], mass * tangent_velocity, 2e-13 * mass);
+            // The x momentum adds one signed power of the slip.
+            const double drift =
+                .5 * (segment == 0 ? count_moment(2) - count_moment(1) : count_moment(1) + count_moment(2));
+            EXPECT_NEAR(packet->drift_momentum[0], drift, 2e-13 * mass);
+            EXPECT_NEAR(packet->momentum[0], drift, 2e-13 * mass);
+        }
+        const double forward =
+            receipt.forward.channels[layout.moment(0, 0)] + receipt.forward.channels[layout.moment(1, 0)];
+        const double backward =
+            receipt.backward.channels[layout.moment(0, 0)] + receipt.backward.channels[layout.moment(1, 0)];
+        EXPECT_NEAR(forward - backward, 0., 2e-13 * forward);
+        EXPECT_GT(std::abs(receipt.forward.mass_kg - receipt.backward.mass_kg), .01);
+        EXPECT_GT(std::abs(receipt.forward.material_volume_m3 - receipt.backward.material_volume_m3), .002);
+        EXPECT_GT(std::abs(receipt.forward.channels[layout.internal_energy] -
+                           receipt.backward.channels[layout.internal_energy]),
+            .001);
+    }
+}
+
+TEST(LowMachEqmomTransportTest, NearUnitCflReservesOneFrozenDonorAgainstTwoFaces)
+{
+    Problem problem(cartesian({0., 1., 2., 3.}), {beta(0., 1.), tail(1.)});
+    check_ownership(*problem.mesh, 3, 3);
+    constexpr double transfer_rate = .5, occupancy = .5;
+    for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+    {
+        const auto position = problem.mesh->cell_centroid(static_cast<LO>(c));
+        auto moments = problem.blank();
+        if (position.x > 1. && position.x < 2.)
+            problem.atom(moments, 1, occupancy, 0.);
+        problem.set(c, moments);
+    }
+    for (const LO face : problem.carrier.owned_face_ids())
+        problem.flux_between(face, transfer_rate, [](const Vector& p) { return p.x > 1. && p.x < 2.; });
+    EqmomKineticOptions kinetic;
+    kinetic.cfl = 1.;
+    const auto result = problem.advance(Method::Kinetic, 1., kinetic);
+    check_conservation(problem, result);
+    ASSERT_EQ(result.substep_durations_s.size(), 1u);
+    EXPECT_NEAR(result.maximum_cfl, 1., 64 * epsilon);
+    for (std::size_t c = 0; c < result.state.cells.size(); ++c)
+    {
+        const auto position = problem.mesh->cell_centroid(static_cast<LO>(c));
+        const bool exhausted = position.x > 1. && position.x < 2.;
+        const auto& cell = result.state.cells[c];
+        EXPECT_NEAR(cell.number, exhausted ? 0. : .5 * occupancy, 128 * epsilon * occupancy);
+        EXPECT_NEAR(cell.advected_material_volume_m3,
+            exhausted ? 0. : .5 * occupancy * reference_temperature / pressure, 128 * epsilon * occupancy);
+    }
+}
+
+TEST(LowMachEqmomTransportTest, TwoStageLimiterIntersectsAllOutgoingTracesAndTheRetainedCone)
+{
+    Problem problem(cartesian({0., 1., 2., 3.}, {0., 1., 2., 3.}), {beta(0., 1.), tail(1.)});
+    check_ownership(*problem.mesh, 9, 3);
+    const auto center = [](const Vector& p) { return p.x > 1. && p.x < 2. && p.y > 1. && p.y < 2.; };
+    const auto enriched = [](const Vector& p)
+    { return (p.x > 2. && p.y > 1. && p.y < 2.) || (p.y > 2. && p.x > 1. && p.x < 2.); };
+    constexpr double stock = .25, rate = .25;
+    for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+    {
+        const auto position = problem.mesh->cell_centroid(static_cast<LO>(c));
+        auto moments = problem.blank();
+        problem.atom(moments, 0, stock * (enriched(position) ? 7. : 1.), .5);
+        problem.atom(moments, 1, stock, 0.);
+        problem.set(c, moments);
+    }
+    for (const LO face : problem.carrier.owned_face_ids())
+    {
+        if (!problem.mesh->is_interior_face(face))
+            continue;
+        const auto a = problem.mesh->cell_centroid(problem.mesh->owner_cell(face));
+        const auto b = problem.mesh->cell_centroid(problem.mesh->neighbor_cell(face));
+        if (center(a) && enriched(b))
+            problem.carrier.set_owned_value(face, rate);
+        else if (enriched(a) && center(b))
+            problem.carrier.set_owned_value(face, -rate);
+    }
+
+    // Independent centered reconstruction on unit cells. Each unlimited trace
+    // alone spends 5/8 of the first segment. The two faces together spend 5/4.
+    constexpr double unlimited_trace = stock + (7. * stock - stock) / 4.;
+    EXPECT_GT(stock - rate * unlimited_trace, 0.);
+    EXPECT_LT(stock - 2. * rate * unlimited_trace, 0.);
+    const EqmomExpandedLayout layout(*problem.fields.schema);
+    for (const auto limiter : {EqmomLinearLimiter::RealizabilityOnly, EqmomLinearLimiter::TvdMc})
+    {
+        SCOPED_TRACE(static_cast<int>(limiter));
+        EqmomLinearOptions options;
+        options.limiter = limiter;
+        const auto result = problem.advance(Method::Linear, 1., {}, options);
+        check_conservation(problem, result);
+        EXPECT_EQ(result.euler_stages, 2u);
+        EXPECT_NEAR(result.maximum_cfl, .5, 64 * epsilon);
+        if (limiter == EqmomLinearLimiter::RealizabilityOnly)
+            EXPECT_GT(result.retained_limited_donors, 0u);
+        for (std::size_t c = 0; c < result.state.cells.size(); ++c)
+        {
+            const auto cell = static_cast<LO>(c);
+            if (!center(problem.mesh->cell_centroid(cell)))
+                continue;
+            const auto block = expand_eqmom_cell(result.state, result.state.cells[c]);
+            EXPECT_GT(block[layout.moment(0, 0)], 0.);
+            EXPECT_NEAR(block[layout.moment(0, 1)], .5 * block[layout.moment(0, 0)], 128 * epsilon * stock);
+            EXPECT_NEAR(block[layout.moment(1, 1)], 0., 128 * epsilon * stock);
+        }
+    }
+}
+
+TEST(LowMachEqmomTransportTest, TvdMcReturnsTheWholeUnrepresentableFacePacket)
+{
+    Problem problem(cartesian({0., 1., 2.}), {beta(0., 1.), tail(1.)});
+    check_ownership(*problem.mesh, 2, 2);
+    auto moments = problem.blank();
+    problem.atom(moments, 0, .25, .5);
+    problem.atom(moments, 1, .125, 0.);
+    for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+        problem.set(c, moments);
+    for (const LO face : problem.carrier.owned_face_ids())
+        problem.flux_between(face, std::numeric_limits<double>::denorm_min(), [](const Vector& p) { return p.x < 1.; });
+    EqmomLinearOptions options;
+    options.limiter = EqmomLinearLimiter::TvdMc;
+    const auto result = problem.advance(Method::Linear, .5, {}, options);
+    check_conservation(problem, result);
+    EXPECT_EQ(result.euler_stages, 2u);
+    EXPECT_GT(result.returned_packets, 0u);
+    for (const auto& face : result.owned_faces)
+        for (const auto* packet : {&face.forward, &face.backward})
+        {
+            for (const double value : packet->channels)
+                EXPECT_NEAR(value, 0., std::numeric_limits<double>::denorm_min());
+            EXPECT_NEAR(packet->material_volume_m3, 0., std::numeric_limits<double>::denorm_min());
+        }
+}
+
+TEST(LowMachEqmomTransportTest, ThermalMixingSeparatesEosVolumeFromAdvectedVolume)
+{
+    Problem problem(cartesian({0., 1., 2.}), {beta(0., 1.), tail(1.)}, true);
+    check_ownership(*problem.mesh, 2, 2);
+    for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+    {
+        const bool cold = problem.mesh->cell_centroid(static_cast<LO>(c)).x < 1.;
+        auto moments = problem.blank();
+        problem.atom(moments, cold ? 0 : 1, .25, cold ? .5 : 0.);
+        const double temperature = cold ? 1. : 3.;
+        problem.set(c, moments, temperature, std::fma(temperature, temperature, -4.));
+    }
+    for (const LO face : problem.carrier.owned_face_ids())
+        problem.flux_between(face, .25, [](const Vector& p) { return p.x > 1.; });
+    for (const auto method : methods)
+    {
+        SCOPED_TRACE(static_cast<int>(method));
+        const auto result = problem.advance(method, 1.);
+        check_conservation(problem, result);
+        if (method == Method::Implicit)
+        {
+            EXPECT_GT(result.sweeps, 0u);
+            EXPECT_LE(result.maximum_stored_matrix_residual, 2e-13);
+        }
+        double local_gap = 0;
+        for (std::size_t c = 0; c < result.state.cells.size(); ++c)
+        {
+            if (problem.mesh->cell_centroid(static_cast<LO>(c)).x >= 1.)
+                continue;
+            const auto& cell = result.state.cells[c];
+            const double mass = cell.species_moles.front();
+            const double specific_energy = cell.internal_energy_J / mass;
+            const double eos_volume = mass * std::sqrt(specific_energy + 4.) / pressure;
+            const double native_hot_mass = mass - .125;
+            const double transported_volume = (.125 + 3. * native_hot_mass) / pressure;
+            EXPECT_NEAR(recover_eqmom_cell(result.state, cell).volume_m3, eos_volume, 8e-13 * eos_volume);
+            EXPECT_NEAR(cell.advected_material_volume_m3, transported_volume, 8e-13 * eos_volume);
+            local_gap = eos_volume - cell.advected_material_volume_m3;
+        }
+        EXPECT_GT(reduce(*problem.mesh, Teuchos::REDUCE_MAX, local_gap), .001);
+    }
+}
+
+TEST(LowMachEqmomTransportTest, CapillaryPacketsUseCurvatureAndRequireContinuousAdmission)
+{
+    Problem admitted(cartesian({0., 1., 2.}), {beta(.25, 1.), tail(1.)});
+    check_ownership(*admitted.mesh, 2, 2);
+    constexpr double sigma = .375;
+    admitted.fields.surface_tension =
+        std::make_shared<const SurfaceTensionLaw>(make_constant_surface_tension_law(sigma));
+    auto moments = admitted.blank();
+    admitted.uniform(moments, 0, .25);
+    admitted.atom(moments, 1, .125, 0.);
+    for (std::size_t c = 0; c < admitted.fields.cells.size(); ++c)
+        admitted.set(c, moments);
+    for (const LO face : admitted.carrier.owned_face_ids())
+        admitted.flux_between(face, .25, [](const Vector& p) { return p.x < 1.; });
+    for (const auto method : methods)
+    {
+        SCOPED_TRACE(static_cast<int>(method));
+        const auto result = admitted.advance(method, .5);
+        check_conservation(admitted, result);
+        for (const auto& cell : result.state.cells)
+        {
+            const auto recovered = recover_eqmom_cell(result.state, cell);
+            EXPECT_FALSE(recovered.samples.empty());
+            for (const auto& sample : recovered.samples)
+            {
+                const double target = sample.point.physical_mass_kg * reference_temperature;
+                const double sphere = 4. * std::numbers::pi * std::pow(sample.radius_m, 3) / 3.;
+                const double pressure_radius_cubic = (pressure + 2. * sigma / sample.radius_m) * sphere;
+                EXPECT_NEAR(pressure_radius_cubic, target, 4e-12 * target);
+                EXPECT_NEAR(sample.volume_m3, sphere, 4e-12 * sphere);
+                EXPECT_GT(sample.absolute_pressure_pa, pressure);
+            }
+        }
+    }
+
+    Problem near_zero(admitted.mesh, {beta(0., 1.), tail(1.)});
+    near_zero.fields.surface_tension = admitted.fields.surface_tension;
+    auto small = near_zero.blank();
+    near_zero.uniform(small, 0, .25);
+    const auto inversion = invert_eqmom_moments(*near_zero.fields.schema, small);
+    const auto quad = build_eqmom_quadrature(*near_zero.fields.schema, small, inversion);
+    const double radius_bound = 2. * sigma / (16. - pressure);
+    const double mass_bound = 4. * std::numbers::pi * std::pow(radius_bound, 3) * (16. / reference_temperature) / 3.;
+    ASSERT_FALSE(quad.points.empty());
+    EXPECT_GT(quad.points.front().physical_mass_kg, mass_bound);
+    for (std::size_t c = 0; c < near_zero.fields.cells.size(); ++c)
+        near_zero.set(c, small);
+    for (const LO face : near_zero.carrier.owned_face_ids())
+        near_zero.flux_between(face, .125, [](const Vector& p) { return p.x < 1.; });
+    EXPECT_ANY_THROW((void) near_zero.advance(Method::Kinetic, .25));
+    near_zero.fields.domain.small_size_continuation_certified = true;
+    const auto continued = near_zero.advance(Method::Kinetic, .25);
+    check_conservation(near_zero, continued);
+}
+
+TEST(LowMachEqmomTransportTest, MatchedSpatialAndSizeAdvectionAcrossThreeSegmentations)
+{
+    const auto mesh = cartesian({0., 1., 2.});
+    check_ownership(*mesh, 2, 2);
+    const std::array layouts{std::vector{beta(0., 1., 2, 3), beta(1., 2., 2, 3)},
+        std::vector{
+            beta(0., .5, 1, 2), beta(.5, 1., 1, 2), beta(1., 1.25, 1, 2), beta(1.25, 1.5, 1, 2), beta(1.5, 2., 1, 2)},
+        std::vector{beta(0., .5, 1, 2), beta(.5, 1., 1, 2), beta(1., 2., 2, 3)}};
+    constexpr std::array names{"two_n2", "five_n1", "heterogeneous"};
+    constexpr std::array expected_width{10u, 15u, 11u};
+    constexpr std::array expected_samples{12u, 10u, 10u};
+    constexpr double dt = .25, slope = .25, density_left = .25, density_right = .125;
+
+    for (std::size_t i = 0; i < layouts.size(); ++i)
+    {
+        SCOPED_TRACE(names[i]);
+        Problem problem(mesh, layouts[i]);
+        const EqmomExpandedLayout layout(*problem.fields.schema);
+        EXPECT_EQ(layout.total_moment_width, expected_width[i]);
+        EXPECT_EQ(layout.max_quadrature_points, expected_samples[i]);
+        for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+        {
+            const bool left = mesh->cell_centroid(static_cast<LO>(c)).x < 1.;
+            auto moments = problem.blank();
+            for (std::size_t r = 0; r < layouts[i].size(); ++r)
+            {
+                const auto& spec = layouts[i][r];
+                problem.uniform(
+                    moments, r, (spec.upper_mass_kg - spec.lower_mass_kg) * (left ? density_left : density_right));
+            }
+            problem.set(c, moments);
+        }
+        unsigned long long calls = 0;
+        EqmomKineticOptions kinetic;
+        kinetic.slip = [&](const EqmomTransportSample& sample, const EqmomFamilyCellState&)
+        {
+            ++calls;
+            return Vector{slope * sample.point.physical_mass_kg, 0., 0.};
+        };
+        kinetic.continuous_normal_speed_bound = [](std::size_t, const Vector& outward)
+        { return outward.x > 0 ? (2. * slope * outward.x) : 0.; };
+        const auto swept = problem.advance(Method::Kinetic, dt, kinetic);
+        check_conservation(problem, swept);
+        ASSERT_EQ(swept.substep_durations_s.size(), 1u);
+        const auto active = reduce(*mesh, Teuchos::REDUCE_SUM, static_cast<int>(calls));
+        const auto segments = problem.fields.schema->segments();
+
+        // The same uniform NDF on [0,2] is transported by u(x)=x/4. For this
+        // horizon all upstream strips at the internal face lie in the left
+        // cell. Integrating the translated strips gives the exact cell-mean
+        // solution for each size, with no numerical closure used below.
+        double error = 0.;
+        for (std::size_t c = 0; c < swept.state.cells.size(); ++c)
+        {
+            const bool left = mesh->cell_centroid(static_cast<LO>(c)).x < 1.;
+            const auto& state = swept.state.cells[c];
+            const auto integrated =
+                eqmom_unpack_moments(*swept.state.schema, state.number, state.species_moles, state.shape);
+            for (std::size_t r = 0; r < segments.size(); ++r)
+            {
+                const double lo = segments[r].lower_mass_kg;
+                const double width = segments[r].upper_mass_kg - lo;
+                const auto block = integrated.segment(*swept.state.schema, r);
+                for (std::size_t k = 0; k < block.size(); ++k)
+                {
+                    const auto order = static_cast<double>(k);
+                    const double native = (left ? density_left : density_right) / (order + 1.);
+                    const double transfer = (dt * slope * density_left) * (lo / (order + 1.) + width / (order + 2.));
+                    const double exact = width * (native + (left ? -transfer : transfer));
+                    error = std::max(error, std::abs(block[k] - exact) / std::abs(exact));
+                }
+            }
+        }
+        const auto prefix = std::string(names[i]);
+        const double maximum = reduce(*mesh, Teuchos::REDUCE_MAX, error);
+        testing::Test::RecordProperty(prefix + "_moment_columns", static_cast<int>(layout.total_moment_width));
+        testing::Test::RecordProperty(prefix + "_sample_capacity", static_cast<int>(layout.max_quadrature_points));
+        testing::Test::RecordProperty(prefix + "_active_donor_samples", active);
+        const auto record_error = [&](const char* name, double local)
+        {
+            const double global = reduce(*mesh, Teuchos::REDUCE_MAX, local);
+            std::ostringstream format;
+            format << std::setprecision(17) << global;
+            testing::Test::RecordProperty(prefix + name, format.str());
+            return global;
+        };
+        record_error("_one_step_relative_integration_error", maximum);
+        EXPECT_EQ(active, static_cast<int>(2 * (i == 0 ? 6u : i == 1 ? 10u : 7u)));
+        EXPECT_LT(maximum, 4e-12);
+
+        const auto initial_budget = totals(*mesh, problem.fields);
+        problem.fields = swept.state;
+        for (int step = 1; step < 4; ++step)
+            problem.fields = problem.advance(Method::Kinetic, dt, kinetic).state;
+        check_block(totals(*mesh, problem.fields), initial_budget, initial_budget[0], 4e-12);
+        double projection_error = 0., spatial_time_error = 0.;
+        for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+        {
+            const bool left = mesh->cell_centroid(static_cast<LO>(c)).x < 1.;
+            const auto& state = problem.fields.cells[c];
+            const auto integrated =
+                eqmom_unpack_moments(*problem.fields.schema, state.number, state.species_moles, state.shape);
+            for (std::size_t r = 0; r < segments.size(); ++r)
+            {
+                const double lo = segments[r].lower_mass_kg;
+                const double width = segments[r].upper_mass_kg - lo;
+                const auto block = integrated.segment(*problem.fields.schema, r);
+                if (segments[r].primary_nodes == 1)
+                {
+                    std::array<double, 4> donor{};
+                    for (std::size_t k = 0; k < 3; ++k)
+                        donor[k] = density_left * width / static_cast<double>(k + 1);
+                    for (int step = 0; step < 4; ++step)
+                    {
+                        // Independent three-moment closure: recover the next
+                        // raw Beta moment from the local mean and variance.
+                        const double mean = donor[1] / donor[0], second = donor[2] / donor[0];
+                        const double shape = std::fma(-mean, mean, second) / (mean - second);
+                        donor[3] = donor[2] * ((mean + 2. * shape) / (1. + 2. * shape));
+                        for (std::size_t k = 0; k < 3; ++k)
+                            donor[k] -= dt * slope * std::fma(lo, donor[k], width * donor[k + 1]);
+                    }
+                    for (std::size_t k = 0; k < 3; ++k)
+                    {
+                        const double closed_receiver =
+                            ((density_left + density_right) * width) / static_cast<double>(k + 1) - donor[k];
+                        const double projected = left ? donor[k] : closed_receiver;
+                        EXPECT_NEAR(block[k], projected, 4e-12 * projected);
+                    }
+                }
+                for (std::size_t k = 0; k < block.size(); ++k)
+                {
+                    const auto order = static_cast<double>(k);
+                    const double native = (left ? density_left : density_right) / (order + 1.);
+                    // Four applications of exact per-size FV upwinding multiply
+                    // the left stock by (1-dt*u)^4. Integrate this polynomial
+                    // analytically to separate closure and discretization errors.
+                    constexpr std::array binomial{1., 4., 6., 4., 1.};
+                    Sum remaining;
+                    for (std::size_t j = 0; j < binomial.size(); ++j)
+                        remaining += binomial[j] * std::pow(1. - dt * slope * lo, 4 - j) *
+                                     std::pow(-dt * slope * width, j) / (order + j + 1.);
+                    const double transfer = density_left * (1. / (order + 1.) - remaining.value());
+                    const double discrete = width * (native + (left ? -transfer : transfer));
+                    const double one_second_transfer =
+                        4. * dt * slope * density_left * (lo / (order + 1.) + width / (order + 2.));
+                    const double exact = width * (native + (left ? -one_second_transfer : one_second_transfer));
+                    projection_error = std::max(projection_error, std::abs(block[k] - discrete) / std::abs(discrete));
+                    spatial_time_error = std::max(spatial_time_error, std::abs(block[k] - exact) / std::abs(exact));
+                }
+            }
+        }
+        EXPECT_LT(record_error("_four_step_relative_projection_error", projection_error), i == 0 ? 2e-5 : 5e-5);
+        EXPECT_LT(record_error("_four_step_relative_advection_error", spatial_time_error), .3);
+    }
+}
+
+} // namespace
+} // namespace SimpleFluid::Reacting::eqmom_transport_detail

@@ -1,0 +1,465 @@
+#include "solvers/details/LowMachEqmomState.hh"
+
+#include "equations/CollectiveValidation.hh"
+#include "utils/CompensatedSum.hh"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <numbers>
+#include <numeric>
+#include <stdexcept>
+
+namespace SimpleFluid::Reacting::eqmom_transport_detail
+{
+namespace
+{
+using Sum = SimpleFluid::detail::CompensatedSum<double>;
+constexpr double epsilon = std::numeric_limits<double>::epsilon();
+
+SIMPLEFLUID_SOLVERS_LOCAL void require(bool valid, const char* message)
+{
+    if (!valid)
+        throw std::invalid_argument(message);
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL bool finite_vector(const Vector& u)
+{
+    return std::isfinite(u.x) && std::isfinite(u.y) && std::isfinite(u.z);
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL void validate_binding(const EqmomTransportFieldState& fields)
+{
+    require(fields.schema && fields.gas && fields.gas->kind() == EOSKind::Gas &&
+                fields.schema->catalog_fingerprint() == fields.gas->catalog().fingerprint(),
+        "EQMOM transport requires a gas EOS bound to the family catalog.");
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL void validate_native(const EqmomFamilyCellState& cell)
+{
+    require(std::isfinite(cell.internal_energy_J) && std::isfinite(cell.advected_material_volume_m3) &&
+                cell.advected_material_volume_m3 >= 0 && finite_vector(cell.velocity) &&
+                (!cell.drift_velocity || finite_vector(*cell.drift_velocity)) &&
+                std::isfinite(cell.temperature_seed_K) && cell.temperature_seed_K >= 0 &&
+                std::isfinite(cell.carrier_pressure_pa) && cell.carrier_pressure_pa > 0,
+        "Invalid EQMOM native energy, work volume, velocity or thermodynamic seed.");
+    require(cell.number > 0 || !(std::abs(cell.internal_energy_J) > 0),
+        "An absent EQMOM family cannot carry internal energy.");
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL std::vector<double> mole_fractions(const EqmomPopulationSchema& schema)
+{
+    Sum normalization;
+    std::vector<double> fractions;
+    for (std::size_t i = 0; i < schema.mass_fractions().size(); ++i)
+    {
+        const double y = schema.mass_fractions()[i];
+        const double x = (y / schema.catalog().species()[i].molarMass) * schema.mixture_molar_mass_kg_per_mol();
+        require(!(y > 0) || x > 0, "EQMOM transport mole fraction underflow.");
+        fractions.push_back(x);
+        normalization += x;
+    }
+    const double amount = normalization.value();
+    require(std::isfinite(amount) && amount > 0, "Unrepresentable EQMOM transport composition.");
+    for (auto& x : fractions)
+        x /= amount;
+    return fractions;
+}
+
+struct SIMPLEFLUID_SOLVERS_LOCAL CaloricPoint
+{
+    double temperature, energy, heat_capacity, volume;
+    std::optional<EqmomCapillaryFamilyState> capillary;
+    MixtureThermodynamicPoint ordinary;
+};
+
+SIMPLEFLUID_SOLVERS_LOCAL CaloricPoint energy_point(const EqmomTransportFieldState& fields,
+    const EqmomFamilyCellState& cell, const EqmomExpandedMoments& expanded, const EqmomQuadratureRule& rule,
+    std::span<const double> fractions, double mass, double temperature)
+{
+    const double pressure = cell.carrier_pressure_pa;
+    if (fields.surface_tension)
+    {
+        auto trial = solve_eqmom_capillary_family(*fields.schema, cell.number, cell.species_moles, expanded, rule,
+            *fields.gas, *fields.surface_tension, temperature, pressure, fields.branch, fields.domain);
+        return {temperature, trial.total_internal_energy_J, trial.dtotal_internal_energy_dT, trial.total_volume_m3,
+            std::move(trial), {}};
+    }
+
+    auto trial = fields.gas->evaluate(temperature, pressure, fractions);
+    return {temperature, mass * trial.internal_energy, mass * trial.internal_energy_temperature, mass / trial.density,
+        {}, std::move(trial)};
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL CaloricPoint recover_temperature(const EqmomTransportFieldState& fields,
+    const EqmomFamilyCellState& cell, const EqmomExpandedMoments& expanded, const EqmomQuadratureRule& rule,
+    std::span<const double> fractions, double mass)
+{
+    const auto& bounds = fields.gas->bounds();
+    double lo = bounds.minimum_temperature, hi = bounds.maximum_temperature;
+    if (fields.surface_tension)
+    {
+        lo = std::max(lo, fields.surface_tension->minimum_temperature_K);
+        hi = std::min(hi, fields.surface_tension->maximum_temperature_K);
+    }
+    require(lo <= hi, "EQMOM transport has no common caloric temperature interval.");
+    const double target = cell.internal_energy_J;
+    auto evaluate = [&](double temperature)
+    {
+        auto p = energy_point(fields, cell, expanded, rule, fractions, mass, temperature);
+        if (!(std::isfinite(p.energy) && std::isfinite(p.heat_capacity) && p.heat_capacity > 0 &&
+                std::isfinite(p.volume) && p.volume > 0))
+            throw std::domain_error("EQMOM transport EOS has no stable caloric state.");
+        return p;
+    };
+    const auto resolved = [&](const CaloricPoint& p)
+    {
+        const double scale = std::max({std::abs(target), std::abs(p.energy), p.temperature * p.heat_capacity});
+        return std::isfinite(scale) && std::abs(p.energy - target) <= 32 * epsilon * scale;
+    };
+    // Ordinary EOS bounds certify an energy bracket. A capillary pressure
+    // branch can be feasible over only part of the temperature interval.
+    std::optional<CaloricPoint> lower, upper;
+    std::exception_ptr domain_failure;
+    const auto sample = [&](double t) -> std::optional<CaloricPoint>
+    {
+        try
+        {
+            return evaluate(t);
+        }
+        catch (const std::domain_error&)
+        {
+            if (!fields.surface_tension)
+                throw;
+            domain_failure = std::current_exception();
+            return std::nullopt;
+        }
+    };
+    const double seed = cell.temperature_seed_K >= lo && cell.temperature_seed_K <= hi ? cell.temperature_seed_K
+                                                                                       : std::midpoint(lo, hi);
+    if (const auto guessed = sample(seed))
+    {
+        if (resolved(*guessed))
+            return *guessed;
+        if (guessed->energy < target)
+            lower = guessed;
+        else
+            upper = guessed;
+    }
+    // Take EOS interval endpoints first, then locate a bracket if a
+    // capillary endpoint is outside its declared internal pressure branch.
+    for (unsigned i = 0; i <= 32 && (!lower || !upper); ++i)
+    {
+        const unsigned index = i == 0 ? 0 : i == 1 ? 32 : i - 1;
+        const double t = std::lerp(lo, hi, static_cast<double>(index) / 32.);
+        if (auto p = sample(t))
+        {
+            if (resolved(*p))
+                return std::move(*p);
+            if (p->energy < target && (!lower || t > lower->temperature))
+                lower = std::move(p);
+            else if (p->energy > target && (!upper || t < upper->temperature))
+                upper = std::move(p);
+        }
+    }
+    if (!(lower && upper && lower->temperature < upper->temperature))
+    {
+        if (!lower && !upper && domain_failure)
+            std::rethrow_exception(domain_failure);
+        throw std::domain_error("EQMOM transported gas energy is outside the admitted caloric bracket.");
+    }
+
+    for (unsigned i = 0; i < 80; ++i)
+    {
+        const auto& best = std::abs(lower->energy - target) < std::abs(upper->energy - target) ? *lower : *upper;
+        const double newton = best.temperature - (best.energy - target) / best.heat_capacity;
+        const double t = i % 2 == 0 && lower->temperature < newton && newton < upper->temperature
+                             ? newton
+                             : std::midpoint(lower->temperature, upper->temperature);
+        if (!(lower->temperature < t && t < upper->temperature))
+            break;
+        auto p = evaluate(t);
+        if (resolved(p))
+            return p;
+        if (p.energy < target)
+            lower = std::move(p);
+        else
+            upper = std::move(p);
+    }
+    throw std::domain_error("EQMOM transported gas energy has no resolved caloric root.");
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL void validate_schema_agreement(const Mesh& mesh, const EqmomTransportFieldState& fields)
+{
+    const auto bytes = fields.schema->canonical_bytes();
+    const int n = checked_eqmom_count(bytes.size());
+    collective_detail::require_uniform_value(mesh, n, "EQMOM canonical schema length");
+    std::vector<int> root, local;
+    collective_detail::collective_local_validation(mesh, "EQMOM schema comparison allocation",
+        [&]
+        {
+            local.reserve(bytes.size());
+            for (const auto byte : bytes)
+                local.push_back(std::to_integer<int>(byte));
+            root = local;
+        });
+    const auto& comm = *mesh.owned_cell_map()->getComm();
+    Teuchos::broadcast(comm, 0, n, root.data());
+    collective_detail::collective_local_validation(mesh, "EQMOM canonical schema comparison",
+        [&] { require(local == root, "EQMOM ranks use different population schemas."); });
+    collective_detail::require_uniform_value(
+        mesh, static_cast<int>(static_cast<bool>(fields.surface_tension)), "EQMOM capillary configuration");
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL void validate_carrier_halo(const Mesh& mesh, const Face& carrier)
+{
+    using Storage = Face::storage_type;
+    std::optional<Storage> overlap;
+    collective_detail::collective_local_validation(
+        mesh, "EQMOM face validation storage", [&] { overlap.emplace(carrier.overlap_data().getMap()); });
+    const Import import(carrier.owned_data().getMap(), carrier.overlap_data().getMap());
+    overlap->doImport(carrier.owned_data(), import, Tpetra::REPLACE);
+    collective_detail::collective_local_validation(mesh, "EQMOM canonical carrier halo",
+        [&]
+        {
+            const auto supplied = carrier.local_read_view();
+            const auto canonical = overlap->getLocalViewHost(Tpetra::Access::ReadOnly);
+            for (std::size_t f = 0; f < mesh.num_faces(); ++f)
+                require(supplied(f, 0) == canonical(f, 0), "EQMOM carrier field has stale ghost values.");
+        });
+}
+} // namespace
+
+EqmomExpandedLayout::EqmomExpandedLayout(const EqmomPopulationSchema& schema)
+    : species_count(schema.catalog().species().size()), total_moment_width(schema.total_moment_width()),
+      internal_energy(species_count + total_moment_width), total_channels(internal_energy + 1),
+      max_quadrature_points(schema.max_quadrature_points())
+{
+    require(total_channels > species_count && total_channels > total_moment_width,
+        "EQMOM transport channel layout overflow.");
+    (void) checked_eqmom_count(total_channels);
+    for (std::size_t r = 0; r < schema.segments().size(); ++r)
+        moment_offsets.push_back(schema.moment_offset(r));
+    moment_offsets.push_back(total_moment_width);
+}
+
+std::vector<double> expand_eqmom_cell(const EqmomTransportFieldState& fields, const EqmomFamilyCellState& cell)
+{
+    validate_binding(fields);
+    validate_native(cell);
+    const auto expanded = eqmom_unpack_moments(*fields.schema, cell.number, cell.species_moles, cell.shape);
+    require(invert_eqmom_moments(*fields.schema, expanded).valid(), "EQMOM native cell moments are unrealizable.");
+    std::vector<double> values;
+    values.reserve(cell.species_moles.size() + expanded.moments.size() + 1);
+    values.insert(values.end(), cell.species_moles.begin(), cell.species_moles.end());
+    values.insert(values.end(), expanded.moments.begin(), expanded.moments.end());
+    values.push_back(cell.internal_energy_J);
+    return values;
+}
+
+EqmomRecoveredCell recover_eqmom_cell(const EqmomTransportFieldState& fields, const EqmomFamilyCellState& cell)
+{
+    validate_binding(fields);
+    validate_native(cell);
+    const auto& schema = *fields.schema;
+    const auto expanded = eqmom_unpack_moments(schema, cell.number, cell.species_moles, cell.shape);
+    if (!(cell.number > 0))
+        return {};
+
+    const auto inversion = invert_eqmom_moments(schema, expanded);
+    const auto rule = build_eqmom_quadrature(schema, expanded, inversion);
+    const double mass = schema.scaled_mass(cell.species_moles) * schema.mass_scale_kg();
+    require(std::isfinite(mass) && mass > 0, "EQMOM transport donor mass is unrepresentable.");
+    const auto fractions = mole_fractions(schema);
+    auto thermal = recover_temperature(fields, cell, expanded, rule, fractions, mass);
+    EqmomRecoveredCell result{thermal.temperature, thermal.volume, mass, {}};
+    result.samples.reserve(rule.points.size());
+    if (thermal.capillary)
+    {
+        for (const auto& p : thermal.capillary->points)
+            result.samples.push_back(
+                {p.sample, p.node.radius_m, p.node.volume_m3, p.node.internal_energy_J, p.node.absolute_pressure_pa});
+    }
+    else
+    {
+        for (const auto& p : rule.points)
+        {
+            const double volume = p.physical_mass_kg / thermal.ordinary.density;
+            const double energy = p.physical_mass_kg * thermal.ordinary.internal_energy;
+            require(std::isfinite(volume) && volume > 0 && std::isfinite(energy) &&
+                        (std::abs(energy) > 0 || !(std::abs(thermal.ordinary.internal_energy) > 0)),
+                "EQMOM transport sample energy or volume is unrepresentable.");
+            constexpr double sphere_factor = (4. / 3.) * std::numbers::pi;
+            result.samples.push_back(
+                {p, std::cbrt(volume) / std::cbrt(sphere_factor), volume, energy, cell.carrier_pressure_pa});
+        }
+    }
+    return result;
+}
+
+EqmomFamilyCellState commit_eqmom_cell(const EqmomTransportFieldState& fields, const EqmomFamilyCellState& reference,
+    std::span<const double> expanded, double work_volume)
+{
+    validate_binding(fields);
+    const auto& schema = *fields.schema;
+    const EqmomExpandedLayout layout(schema);
+    require(expanded.size() == layout.total_channels && std::isfinite(work_volume) && work_volume >= 0,
+        "Invalid EQMOM candidate channel layout or negative work volume.");
+    EqmomFamilyCellState result = reference;
+    result.species_moles.assign(expanded.begin(), expanded.begin() + layout.species_count);
+    const auto moment_slice = expanded.subspan(layout.species_count, layout.total_moment_width);
+    const EqmomExpandedMoments moments{{moment_slice.begin(), moment_slice.end()}};
+    Sum count;
+    for (std::size_t r = 0; r < schema.segments().size(); ++r)
+        count += expanded[layout.moment(r, 0)];
+    result.number = count.value();
+    result.internal_energy_J = expanded[layout.internal_energy];
+    result.advected_material_volume_m3 = work_volume;
+    result.shape = eqmom_pack_moments(schema, result.number, result.species_moles, moments);
+    // The canonical encoding performs its own segmentwise round-trip check.
+    // Recover the represented cell to certify the caloric and capillary domains.
+    result.temperature_seed_K = recover_eqmom_cell(fields, result).temperature_K;
+    return result;
+}
+
+int checked_eqmom_count(std::size_t size)
+{
+    require(size <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
+        "EQMOM collective count exceeds the communicator ordinal.");
+    return static_cast<int>(size);
+}
+
+void sum_eqmom_budget(const Teuchos::Comm<int>& comm, std::span<const double> local, std::span<double> global)
+{
+    // Compare extents before any variable-width reduction, even on empty owners.
+    const int local_width =
+        local.size() == global.size() && local.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max())
+            ? static_cast<int>(local.size())
+            : -1;
+    int minimum = 0, maximum = 0;
+    Teuchos::reduceAll(comm, Teuchos::REDUCE_MIN, 1, &local_width, &minimum);
+    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &local_width, &maximum);
+    require(minimum >= 0 && minimum == maximum, "EQMOM budget reduction layouts disagree.");
+    if (minimum > 0)
+        Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, minimum, local.data(), global.data());
+}
+
+void validate_eqmom_transport(
+    const Mesh& mesh, const Face& carrier, const EqmomTransportFieldState& fields, double duration_s)
+{
+    collective_detail::collective_local_validation(mesh, "EQMOM fixed mesh and transport input",
+        [&]
+        {
+            validate_binding(fields);
+            (void) EqmomExpandedLayout(*fields.schema);
+            (void) checked_eqmom_count(fields.schema->canonical_bytes().size());
+            require(&carrier.mesh() == &mesh && fields.cells.size() == mesh.num_owned_cells() &&
+                        std::holds_alternative<Mesh::CartesianPtr>(mesh.variant()) && std::isfinite(duration_s) &&
+                        duration_s > 0,
+                "EQMOM transport requires fixed Cartesian geometry and matching owned-cell and face stocks.");
+            for (std::size_t c = 0; c < mesh.num_owned_cells(); ++c)
+            {
+                require(std::isfinite(mesh.cell_volume(static_cast<LO>(c))) && mesh.cell_volume(static_cast<LO>(c)) > 0,
+                    "Invalid EQMOM bulk cell volume.");
+                (void) expand_eqmom_cell(fields, fields.cells[c]);
+            }
+            for (std::size_t f = 0; f < mesh.num_faces(); ++f)
+            {
+                const auto face = static_cast<LO>(f);
+                const auto owner = mesh.owner_cell(face), neighbor = mesh.neighbor_cell(face);
+                const auto owned = [&](LO cell)
+                { return cell >= 0 && static_cast<std::size_t>(cell) < mesh.num_owned_cells(); };
+                // The overlap can contain faces of ghost cells beyond the
+                // one-ring stencil. Only owned or incident faces carry packets here.
+                if (f >= mesh.num_owned_faces() && !owned(owner) && !owned(neighbor))
+                    continue;
+                const double rate = carrier.local_value(face);
+                require(std::isfinite(rate) && finite_vector(mesh.face_area_vector(face)) && mesh.face_area(face) > 0 &&
+                            std::isfinite(mesh.face_area(face)),
+                    "EQMOM transport requires finite canonical face metrics and carrier flux.");
+                if (mesh.is_geometry_exterior_face(face))
+                    require(!(std::abs(rate) > 0), "Closed EQMOM transport requires zero carrier flux at its walls.");
+                else
+                {
+                    require(mesh.is_interior_face(face) && owner >= 0 && neighbor >= 0 && owner != neighbor &&
+                                static_cast<std::size_t>(owner) < mesh.num_local_cells() &&
+                                static_cast<std::size_t>(neighbor) < mesh.num_local_cells(),
+                        "EQMOM transport requires an interior face with both native cell traces.");
+                }
+            }
+        });
+    collective_detail::require_uniform_value(mesh, duration_s, "EQMOM transport duration");
+    validate_schema_agreement(mesh, fields);
+    validate_carrier_halo(mesh, carrier);
+}
+
+void check_eqmom_closed_budget(
+    const Mesh& mesh, const EqmomTransportFieldState& before, const EqmomTransportFieldState& after)
+{
+    using Channels = std::vector<std::vector<double>>;
+    Channels first, last;
+    std::vector<double> local_max, scale, operands, combined;
+    collective_detail::collective_local_validation(mesh, "EQMOM physical budget setup",
+        [&]
+        {
+            require(before.schema && after.schema && before.schema->fingerprint() == after.schema->fingerprint() &&
+                        before.cells.size() == mesh.num_owned_cells() && before.cells.size() == after.cells.size(),
+                "Invalid EQMOM budget cell or schema layout.");
+            const EqmomExpandedLayout layout(*before.schema);
+            const auto width = layout.total_channels + 1;
+            (void) checked_eqmom_count(2 * width);
+            local_max.assign(width, 0.);
+            scale.resize(width);
+            operands.resize(2 * width);
+            combined.resize(operands.size());
+            for (std::size_t c = 0; c < before.cells.size(); ++c)
+            {
+                auto old = expand_eqmom_cell(before, before.cells[c]);
+                auto now = expand_eqmom_cell(after, after.cells[c]);
+                old.push_back(before.cells[c].advected_material_volume_m3);
+                now.push_back(after.cells[c].advected_material_volume_m3);
+                for (std::size_t k = 0; k < width; ++k)
+                    local_max[k] = std::max({local_max[k], std::abs(old[k]), std::abs(now[k])});
+                first.push_back(std::move(old));
+                last.push_back(std::move(now));
+            }
+        });
+    const auto& comm = *mesh.owned_cell_map()->getComm();
+    const auto width = scale.size();
+    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, checked_eqmom_count(width), local_max.data(), scale.data());
+    for (std::size_t k = 0; k < width; ++k)
+    {
+        if (!(scale[k] > 0))
+            continue;
+        Sum residual, gross;
+        for (std::size_t c = 0; c < first.size(); ++c)
+        {
+            const double a = first[c][k] / scale[k], b = last[c][k] / scale[k];
+            residual += b;
+            residual += -a;
+            gross += std::abs(a);
+            gross += std::abs(b);
+        }
+        operands[k] = residual.value();
+        operands[k + width] = gross.value();
+    }
+    sum_eqmom_budget(comm, operands, combined);
+    constexpr double tolerance = 4096 * epsilon;
+    for (std::size_t k = 0; k < width; ++k)
+        require(std::isfinite(combined[k]) && std::isfinite(combined[k + width]) &&
+                    std::abs(combined[k]) <= tolerance * combined[k + width],
+            "Closed EQMOM transport failed an extensive species, segment moment, energy or work-volume budget.");
+}
+
+double select_eqmom_substep(double remaining, double limit)
+{
+    require(std::isfinite(remaining) && remaining > 0 && limit > 0,
+        "EQMOM transport step limit or remaining time is invalid.");
+    double step = remaining;
+    while (step > limit)
+        step *= .5;
+    require(step > 0 && (step >= remaining || remaining - step < remaining),
+        "EQMOM binary64 time subdivision cannot advance the interval.");
+    return step;
+}
+} // namespace SimpleFluid::Reacting::eqmom_transport_detail

@@ -1,0 +1,494 @@
+#include "solvers/details/LowMachEqmomTransport.hh"
+
+#include "equations/CollectiveValidation.hh"
+#include "solvers/details/LowMachTransportConsistency.hh"
+#include "utils/CompensatedSum.hh"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+
+namespace SimpleFluid::Reacting::eqmom_transport_detail
+{
+namespace
+{
+using Sum = SimpleFluid::detail::CompensatedSum<double>;
+using Rows = std::vector<std::vector<double>>;
+using Matrix = Flow::Pack::matrix_type;
+
+struct SIMPLEFLUID_SOLVERS_LOCAL Incoming
+{
+    LO donor;
+    double swept_volume;
+};
+
+struct SIMPLEFLUID_SOLVERS_LOCAL Row
+{
+    double diagonal, volume;
+    std::vector<Incoming> incoming;
+};
+
+SIMPLEFLUID_SOLVERS_LOCAL void require(bool valid, const char* message)
+{
+    if (!valid)
+        throw std::invalid_argument(message);
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL void add_product(Sum& total, double a, double b)
+{
+    const double product = a * b;
+    require(std::isfinite(product), "EQMOM implicit flux product is unrepresentable.");
+    total += product;
+    total += std::fma(a, b, -product);
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL double normalized(double error, double scale)
+{
+    require(std::isfinite(error) && std::isfinite(scale), "EQMOM implicit residual is unrepresentable.");
+    if (scale > 0)
+        return std::abs(error) / scale;
+    return std::abs(error) > 0 ? std::numeric_limits<double>::infinity() : 0.;
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL std::vector<double> face_rates(const Mesh& mesh, const Face& carrier,
+    const EqmomTransportFieldState& fields, const EqmomImplicitOptions& options,
+    const transport_consistency_detail::BatchedWorkspace& workspace)
+{
+    std::vector<double> rates;
+    std::optional<MultiVector> owned_drift, overlap_drift, owned_rates, overlap_rates;
+    collective_detail::collective_local_validation(mesh, "EQMOM implicit rate storage",
+        [&]
+        {
+            rates.resize(mesh.num_faces());
+            if (!options.use_supplied_drift)
+            {
+                for (std::size_t i = 0; i < rates.size(); ++i)
+                    rates[i] = carrier.local_value(static_cast<LO>(i));
+                return;
+            }
+            owned_drift.emplace(mesh.owned_cell_map(), 3);
+            overlap_drift.emplace(mesh.overlap_cell_map(), 3);
+            owned_rates.emplace(carrier.owned_data().getMap(), 1);
+            overlap_rates.emplace(carrier.overlap_data().getMap(), 1);
+            const auto write = owned_drift->getLocalViewHost(Tpetra::Access::OverwriteAll);
+            for (std::size_t c = 0; c < fields.cells.size(); ++c)
+            {
+                const auto& cell = fields.cells[c];
+                require(cell.drift_velocity.has_value(), "EQMOM supplied family drift is missing on an owned cell.");
+                for (std::size_t j = 0; j < 3; ++j)
+                    write(c, j) = cell.drift_velocity->component(j);
+            }
+        });
+    if (!options.use_supplied_drift)
+        return rates;
+
+    overlap_drift->doImport(*owned_drift, *workspace.cell_import, Tpetra::REPLACE);
+    collective_detail::collective_local_validation(mesh, "EQMOM canonical shared family drift rates",
+        [&]
+        {
+            const auto drift = overlap_drift->getLocalViewHost(Tpetra::Access::ReadOnly);
+            const auto write = owned_rates->getLocalViewHost(Tpetra::Access::OverwriteAll);
+            for (const LO face : carrier.owned_face_ids())
+            {
+                const auto row = carrier.owned_row(face);
+                if (mesh.is_geometry_exterior_face(face))
+                {
+                    write(row, 0) = 0.;
+                    continue;
+                }
+                const auto owner = mesh.owner_cell(face), neighbor = mesh.neighbor_cell(face);
+                const double d0 = mesh.cell_to_face_distance(face, owner),
+                             d1 = mesh.cell_to_face_distance(face, neighbor);
+                require(
+                    d0 > 0 && d1 > 0 && std::isfinite(d0 + d1), "EQMOM implicit drift needs finite face distances.");
+                const double weight = d0 / (d0 + d1);
+                const auto area = mesh.face_area_vector(face);
+                Sum rate;
+                rate += carrier.local_value(face);
+                for (std::size_t j = 0; j < 3; ++j)
+                    add_product(rate, area.component(j), std::lerp(drift(owner, j), drift(neighbor, j), weight));
+                require(std::isfinite(rate.value()), "EQMOM implicit shared family drift rate is unrepresentable.");
+                write(row, 0) = rate.value();
+            }
+        });
+    overlap_rates->doImport(*owned_rates, *workspace.face_import, Tpetra::REPLACE);
+    const auto read = overlap_rates->getLocalViewHost(Tpetra::Access::ReadOnly);
+    for (std::size_t i = 0; i < rates.size(); ++i)
+        rates[i] = read(i, 0);
+    return rates;
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL std::vector<Row> assemble_rows(
+    const Mesh& mesh, std::span<const double> rates, double duration)
+{
+    std::vector<Row> rows(mesh.num_owned_cells());
+    for (std::size_t c = 0; c < rows.size(); ++c)
+    {
+        const auto cell = static_cast<LO>(c);
+        auto& row = rows[c];
+        row.volume = mesh.cell_volume(cell);
+        Sum outgoing;
+        for (const auto face : mesh.faces(cell))
+        {
+            if (mesh.is_geometry_exterior_face(face))
+                continue;
+            const double outward = (mesh.owner_cell(face) == cell ? 1. : -1.) * rates[face];
+            if (outward > 0)
+                outgoing += outward;
+            else if (outward < 0)
+                row.incoming.push_back({mesh.opposite_or_periodic_neighbor_cell(face, cell), -duration * outward});
+        }
+        row.diagonal = std::fma(duration, outgoing.value(), row.volume);
+        require(std::isfinite(row.diagonal) && row.diagonal >= row.volume &&
+                    std::ranges::all_of(row.incoming,
+                        [](const auto& in) { return std::isfinite(in.swept_volume) && in.swept_volume > 0; }),
+            "EQMOM implicit positive upwind row is unrepresentable.");
+    }
+    return rows;
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL std::unique_ptr<Matrix> store_rows(const Mesh& mesh, const std::vector<Row>& rows)
+{
+    std::unique_ptr<Matrix> result;
+    collective_detail::collective_local_validation(mesh, "EQMOM implicit matrix storage",
+        [&]
+        {
+            std::size_t maximum = 1;
+            for (const auto& row : rows)
+                maximum = std::max(maximum, row.incoming.size() + 1);
+            result = std::make_unique<Matrix>(mesh.owned_cell_map(), mesh.overlap_cell_map(), maximum);
+            for (std::size_t c = 0; c < rows.size(); ++c)
+            {
+                const auto& row = rows[c];
+                Teuchos::Array<LO> columns{static_cast<LO>(c)};
+                Teuchos::Array<double> values{row.diagonal};
+                for (const auto& edge : row.incoming)
+                {
+                    columns.push_back(edge.donor);
+                    values.push_back(-edge.swept_volume);
+                }
+                result->insertLocalValues(static_cast<LO>(c), columns(), values());
+            }
+        });
+    result->fillComplete(mesh.owned_cell_map(), mesh.owned_cell_map());
+    return result;
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL void verify_column_map(const Mesh& mesh, const Matrix& matrix)
+{
+    const auto stored = matrix.getColMap();
+    const auto native = mesh.overlap_cell_map();
+    require(stored->getLocalNumElements() == native->getLocalNumElements(),
+        "EQMOM implicit stored matrix lacks the native column overlap.");
+    for (std::size_t j = 0; j < stored->getLocalNumElements(); ++j)
+        require(stored->getGlobalElement(static_cast<LO>(j)) == native->getGlobalElement(static_cast<LO>(j)),
+            "EQMOM implicit stored matrix changed native column order.");
+}
+
+struct SIMPLEFLUID_SOLVERS_LOCAL SolveBuffers
+{
+    Rows old, concentration, next;
+    std::vector<Row> rows;
+    std::vector<double> channel_scale;
+};
+
+SIMPLEFLUID_SOLVERS_LOCAL void synchronize_channels(
+    transport_consistency_detail::BatchedWorkspace& workspace, const Rows& concentration, std::size_t width)
+{
+    {
+        const auto write = workspace.conc_owned->getLocalViewHost(Tpetra::Access::OverwriteAll);
+        for (std::size_t i = 0; i < concentration.size(); ++i)
+            for (std::size_t k = 0; k < width; ++k)
+                write(i, k) = concentration[i][k];
+    }
+    workspace.conc_overlap->doImport(*workspace.conc_owned, *workspace.cell_import, Tpetra::REPLACE);
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL std::array<double, 3> evaluate_sweep(const Mesh& mesh, const Face& carrier,
+    std::span<const double> rates, double duration, const Matrix& matrix, SolveBuffers& buffers,
+    transport_consistency_detail::BatchedWorkspace& workspace, std::size_t width)
+{
+    const auto concentrations = workspace.conc_overlap->getLocalViewHost(Tpetra::Access::ReadOnly);
+    collective_detail::collective_local_validation(mesh, "EQMOM implicit canonical face packets",
+        [&]
+        {
+            const auto packets = workspace.face_owned->getLocalViewHost(Tpetra::Access::OverwriteAll);
+            for (const LO face : carrier.owned_face_ids())
+            {
+                const double phi = rates[face];
+                const LO donor = phi > 0 ? mesh.owner_cell(face) : mesh.neighbor_cell(face);
+                const auto row = carrier.owned_row(face);
+                for (std::size_t k = 0; k < width; ++k)
+                {
+                    const double packet = std::abs(phi) > 0 ? (duration * phi) * concentrations(donor, k) : 0.;
+                    require(std::isfinite(packet), "EQMOM implicit integrated packet is unrepresentable.");
+                    packets(row, k) = packet;
+                }
+            }
+        });
+    workspace.face_overlap->doImport(*workspace.face_owned, *workspace.face_import, Tpetra::REPLACE);
+
+    std::array<double, 2> local{}, global{};
+    std::vector<double> local_budget, global_budget;
+    collective_detail::collective_local_validation(mesh, "EQMOM implicit positive sweep and residuals",
+        [&]
+        {
+            const auto stored = matrix.getLocalMatrixHost();
+            const auto packets = workspace.face_overlap->getLocalViewHost(Tpetra::Access::ReadOnly);
+            (void) checked_eqmom_count(2 * width);
+            std::vector<Sum> budget(2 * width);
+            for (std::size_t i = 0; i < buffers.rows.size(); ++i)
+            {
+                const auto cell = static_cast<LO>(i);
+                const auto& row = buffers.rows[i];
+                for (std::size_t k = 0; k < width; ++k)
+                {
+                    const double old = buffers.old[i][k];
+                    Sum rhs, balance, balance_scale, residual, matrix_scale;
+                    rhs += old;
+                    for (const auto& incoming : row.incoming)
+                        add_product(rhs, incoming.swept_volume, concentrations(incoming.donor, k));
+                    const double updated = rhs.value() / row.diagonal;
+                    require(std::isfinite(updated) && (k + 1 == width || updated >= 0) &&
+                                (std::abs(updated) > 0 || !(std::abs(rhs.value()) > 0)),
+                        "EQMOM implicit sweep channel is unrepresentable.");
+                    buffers.next[i][k] = updated;
+
+                    const double amount = row.volume * concentrations(cell, k);
+                    const double scale = buffers.channel_scale[k];
+                    if (scale > 0)
+                    {
+                        const double a = old / scale, b = amount / scale;
+                        budget[k] += b;
+                        budget[k] += -a;
+                        budget[k + width] += std::abs(a);
+                        budget[k + width] += std::abs(b);
+                    }
+                    balance += -old;
+                    add_product(balance, row.volume, concentrations(cell, k));
+                    balance_scale += std::abs(old);
+                    balance_scale += std::abs(amount);
+                    for (const LO face : mesh.faces(cell))
+                    {
+                        const double packet = packets(face, k);
+                        balance += (mesh.owner_cell(face) == cell ? packet : -packet);
+                        balance_scale += std::abs(packet);
+                    }
+                    local[0] = std::max(local[0], normalized(balance.value(), balance_scale.value()));
+
+                    residual += -old;
+                    matrix_scale += std::abs(old);
+                    for (auto p = stored.graph.row_map(i); p < stored.graph.row_map(i + 1); ++p)
+                    {
+                        const double coefficient = stored.values(p);
+                        const double donor = concentrations(stored.graph.entries(p), k);
+                        add_product(residual, coefficient, donor);
+                        matrix_scale += std::abs(coefficient * donor);
+                    }
+                    local[1] = std::max(local[1], normalized(residual.value(), matrix_scale.value()));
+                }
+            }
+            for (const auto& sum : budget)
+                local_budget.push_back(sum.value());
+            global_budget.resize(local_budget.size());
+        });
+    const auto& comm = *mesh.owned_cell_map()->getComm();
+    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, checked_eqmom_count(local.size()), local.data(), global.data());
+    sum_eqmom_budget(comm, local_budget, global_budget);
+    double error = 0;
+    for (std::size_t k = 0; k < width; ++k)
+        error = std::max(error, normalized(global_budget[k], global_budget[k + width]));
+    return {global[0], global[1], error};
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL void finish_implicit(const Mesh& mesh, const Face& carrier,
+    const EqmomTransportFieldState& fields, const SolveBuffers& buffers, const EqmomExpandedLayout& layout,
+    std::span<const double> rates, double duration, bool with_drift,
+    const transport_consistency_detail::BatchedWorkspace& workspace, EqmomTransportResult& result)
+{
+    constexpr std::size_t donor_columns = 7; // Volume density, carrier velocity and separately prescribed slip.
+    std::optional<MultiVector> donor_owned, donor_overlap, volume_owned, volume_overlap;
+    collective_detail::collective_local_validation(mesh, "EQMOM implicit converged donor recovery",
+        [&]
+        {
+            donor_owned.emplace(mesh.owned_cell_map(), donor_columns);
+            donor_overlap.emplace(mesh.overlap_cell_map(), donor_columns);
+            volume_owned.emplace(carrier.owned_data().getMap(), 1);
+            volume_overlap.emplace(carrier.overlap_data().getMap(), 1);
+            const auto write = donor_owned->getLocalViewHost(Tpetra::Access::OverwriteAll);
+            for (std::size_t i = 0; i < buffers.old.size(); ++i)
+            {
+                std::vector<double> amount(layout.total_channels);
+                for (std::size_t k = 0; k < amount.size(); ++k)
+                    amount[k] = buffers.concentration[i][k] * buffers.rows[i].volume;
+                auto& candidate = result.state.cells[i];
+                candidate =
+                    commit_eqmom_cell(fields, fields.cells[i], amount, fields.cells[i].advected_material_volume_m3);
+                const auto donor = recover_eqmom_cell(fields, candidate);
+                write(i, 0) = donor.volume_m3 / buffers.rows[i].volume;
+                for (std::size_t j = 0; j < 3; ++j)
+                {
+                    write(i, 1 + j) = candidate.velocity.component(j);
+                    write(i, 4 + j) = with_drift ? candidate.drift_velocity->component(j) : 0.;
+                }
+            }
+        });
+    donor_overlap->doImport(*donor_owned, *workspace.cell_import, Tpetra::REPLACE);
+
+    collective_detail::collective_local_validation(mesh, "EQMOM implicit independent work-volume packets",
+        [&]
+        {
+            const auto trace = donor_overlap->getLocalViewHost(Tpetra::Access::ReadOnly);
+            const auto q = workspace.face_owned->getLocalViewHost(Tpetra::Access::ReadOnly);
+            const auto write = volume_owned->getLocalViewHost(Tpetra::Access::OverwriteAll);
+            result.owned_faces.resize(mesh.num_owned_faces());
+            for (const LO face : carrier.owned_face_ids())
+            {
+                const auto row = carrier.owned_row(face);
+                const double phi = rates[face];
+                auto& receipt = result.owned_faces[row];
+                receipt.forward.channels.assign(layout.total_channels, 0.);
+                receipt.backward.channels.assign(layout.total_channels, 0.);
+                if (!(std::abs(phi) > 0))
+                {
+                    write(row, 0) = 0.;
+                    continue;
+                }
+                const bool forward = phi > 0;
+                auto& packet = forward ? receipt.forward : receipt.backward;
+                const auto donor = forward ? mesh.owner_cell(face) : mesh.neighbor_cell(face);
+                packet.material_volume_m3 = (duration * std::abs(phi)) * trace(donor, 0);
+                write(row, 0) = forward ? packet.material_volume_m3 : -packet.material_volume_m3;
+                for (std::size_t k = 0; k < layout.total_channels; ++k)
+                    packet.channels[k] = forward ? q(row, k) : -q(row, k);
+                packet.mass_kg = fields.schema->scaled_mass(std::span(packet.channels).first(layout.species_count)) *
+                                 fields.schema->mass_scale_kg();
+                require(std::isfinite(packet.mass_kg) && std::isfinite(packet.material_volume_m3),
+                    "EQMOM implicit physical face receipt is unrepresentable.");
+                for (std::size_t j = 0; j < 3; ++j)
+                {
+                    packet.momentum[j] = packet.mass_kg * (trace(donor, 1 + j) + trace(donor, 4 + j));
+                    packet.drift_momentum[j] = packet.mass_kg * trace(donor, 4 + j);
+                    require(std::isfinite(packet.momentum[j]) && std::isfinite(packet.drift_momentum[j]),
+                        "EQMOM implicit face momentum is unrepresentable.");
+                }
+            }
+        });
+    volume_overlap->doImport(*volume_owned, *workspace.face_import, Tpetra::REPLACE);
+    collective_detail::collective_local_validation(mesh, "EQMOM implicit advected work volume",
+        [&]
+        {
+            const auto read = volume_overlap->getLocalViewHost(Tpetra::Access::ReadOnly);
+            for (std::size_t i = 0; i < result.state.cells.size(); ++i)
+            {
+                const auto cell = static_cast<LO>(i);
+                Sum remaining;
+                remaining += fields.cells[i].advected_material_volume_m3;
+                for (const auto face : mesh.faces(cell))
+                    remaining += mesh.owner_cell(face) == cell ? -read(face, 0) : read(face, 0);
+                require(std::isfinite(remaining.value()) && remaining.value() >= 0,
+                    "EQMOM implicit independent work volume is negative or unrepresentable.");
+                result.state.cells[i].advected_material_volume_m3 = remaining.value();
+            }
+        });
+}
+} // namespace
+
+EqmomTransportResult transport_eqmom_implicit(const Mesh& mesh, const Face& carrier,
+    const EqmomTransportFieldState& fields, double duration_s, const EqmomImplicitOptions& options,
+    EqmomImplicitWorkspace* reuse)
+{
+    validate_eqmom_transport(mesh, carrier, fields, duration_s);
+    collective_detail::collective_local_validation(mesh, "EQMOM implicit options",
+        [&]
+        {
+            require(std::isfinite(options.tolerance) && options.tolerance > 0 && options.tolerance <= 2e-13 &&
+                        options.max_sweeps > 0,
+                "EQMOM implicit sweep tolerance or limit is invalid.");
+        });
+    collective_detail::require_uniform_value(mesh, options.tolerance, "EQMOM implicit tolerance");
+    collective_detail::require_uniform_value(
+        mesh, static_cast<unsigned long long>(options.max_sweeps), "EQMOM implicit sweep limit");
+    collective_detail::require_uniform_value(
+        mesh, static_cast<int>(options.use_supplied_drift), "EQMOM implicit drift option");
+
+    EqmomImplicitWorkspace scratch;
+    auto& cache = reuse ? *reuse : scratch;
+    const auto bytes = fields.schema->canonical_bytes();
+    int local_refresh = !cache.buffers || !std::ranges::equal(cache.schema_bytes, bytes);
+    int refresh = 0;
+    Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 1, &local_refresh, &refresh);
+    std::optional<EqmomExpandedLayout> layout;
+    collective_detail::collective_local_validation(mesh, "EQMOM implicit workspace schema binding",
+        [&]
+        {
+            layout.emplace(*fields.schema);
+            if (refresh)
+            {
+                cache.buffers = std::make_shared<transport_consistency_detail::BatchedWorkspace>();
+                cache.schema_bytes.assign(bytes.begin(), bytes.end());
+            }
+        });
+    auto& workspace = *cache.buffers;
+    const auto width = layout->total_channels;
+    workspace.ensure(mesh, carrier, width);
+    const auto rates = face_rates(mesh, carrier, fields, options, workspace);
+
+    SolveBuffers solve;
+    EqmomTransportResult result;
+    std::vector<double> local_scale;
+    collective_detail::collective_local_validation(mesh, "EQMOM implicit row and history setup",
+        [&]
+        {
+            result.state = fields;
+            solve.rows = assemble_rows(mesh, rates, duration_s);
+            local_scale.assign(width, 0.);
+            solve.channel_scale.resize(width);
+            for (std::size_t c = 0; c < fields.cells.size(); ++c)
+            {
+                (void) recover_eqmom_cell(fields, fields.cells[c]);
+                solve.old.push_back(expand_eqmom_cell(fields, fields.cells[c]));
+                auto values = solve.old.back();
+                for (std::size_t k = 0; k < width; ++k)
+                {
+                    double& v = values[k];
+                    local_scale[k] = std::max(local_scale[k], std::abs(v));
+                    const double initial = v / solve.rows[c].volume;
+                    require(std::isfinite(initial) && (std::abs(initial) > 0 || !(std::abs(v) > 0)),
+                        "EQMOM implicit history concentration is unrepresentable.");
+                    v = initial;
+                }
+                solve.concentration.push_back(std::move(values));
+            }
+            solve.next = solve.concentration;
+        });
+    Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, checked_eqmom_count(width),
+        local_scale.data(), solve.channel_scale.data());
+    const auto matrix = store_rows(mesh, solve.rows);
+    collective_detail::collective_local_validation(
+        mesh, "EQMOM implicit stored matrix layout", [&] { verify_column_map(mesh, *matrix); });
+
+    for (std::size_t sweep = 0;; ++sweep)
+    {
+        synchronize_channels(workspace, solve.concentration, width);
+        const auto errors = evaluate_sweep(mesh, carrier, rates, duration_s, *matrix, solve, workspace, width);
+        if (*std::ranges::max_element(errors) <= options.tolerance)
+        {
+            result.sweeps = sweep;
+            result.maximum_balance_residual = errors[0];
+            result.maximum_stored_matrix_residual = errors[1];
+            break;
+        }
+        if (sweep >= options.max_sweeps)
+            throw std::runtime_error("EQMOM common backward-Euler Jacobi sweeps failed to converge.");
+        solve.concentration.swap(solve.next);
+    }
+
+    finish_implicit(
+        mesh, carrier, fields, solve, *layout, rates, duration_s, options.use_supplied_drift, workspace, result);
+    check_eqmom_closed_budget(mesh, fields, result.state);
+    result.substep_durations_s.push_back(duration_s);
+    return result;
+}
+} // namespace SimpleFluid::Reacting::eqmom_transport_detail
