@@ -328,6 +328,10 @@ void LowMachMixtureSolver::restore(const Checkpoint& saved, PlanarMotion& motion
 {
     require_controller(controller);
     const auto& mesh = *d->mesh;
+    auto accepted_controller = saved.qbmm_controller_signature;
+    if (d->options.qbmm_model.capillarity && saved.diagnostics.correctors > 0 &&
+        (!saved.qbmm_publication || !saved.qbmm_publication->controller_diagnostics))
+        accepted_controller.reset();
     State candidate;
     Diagnostics statistics;
     std::shared_ptr<const QbmmPublication> publication;
@@ -404,10 +408,10 @@ void LowMachMixtureSolver::restore(const Checkpoint& saved, PlanarMotion& motion
     d->accepted = std::move(candidate);
     d->diagnostics = std::move(statistics);
     d->qbmm_publication = std::move(publication);
-    d->accepted_qbmm_controller = saved.qbmm_controller_signature;
+    d->accepted_qbmm_controller = accepted_controller;
     d->accepted_count_only_body_acceleration = saved.count_only_body_acceleration;
     d->count_only_force_provenance_recorded = d->options.qbmm_families.empty();
-    d->needs_restart_controller = saved.qbmm_controller_signature.has_value();
+    d->needs_restart_controller = accepted_controller.has_value();
     d->qbmm_legacy_default_only = saved.qbmm_legacy_default_only;
     d->explicit_family_force_recorded = saved.explicit_family_force_recorded;
     if (!d->options.qbmm_families.empty() || d->qbmm_publication)

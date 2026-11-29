@@ -781,12 +781,7 @@ TEST(QbmmCapillaryRestart, AbsentCellsAndMilestoneOneRejections)
     compare_states(resumed.flow->state(), original);
     expect_restored(resumed, resumed.flow->qbmm_report());
 
-    auto controls = f.controls();
-    controls.planar_motion = std::make_shared<const R::MixturePlanarMotionProvider>(
-        R::MixturePlanarMotionProvider{f.mesh, {}, "excluded ALE", 1, [](double, double) { return 1.; }});
-    EXPECT_THROW((void) Controller(f.flow, controls), std::exception);
     Flow::PlanarMotion motion(f.mesh);
-    EXPECT_THROW((void) f.flow->serialize_qbmm_restart(motion), std::exception);
     EXPECT_THROW(f.flow->restore_qbmm_restart(bytes, motion), std::exception);
 
     const auto model = [&](auto invalid)
