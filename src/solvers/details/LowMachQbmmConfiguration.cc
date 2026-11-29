@@ -1,4 +1,24 @@
-// Included in the controller's anonymous namespace.
+/** @file LowMachQbmmConfiguration.cc
+ * @brief Validation and composition of native QBMM source configurations.
+ */
+#include "solvers/details/LowMachQbmmConfiguration.hh"
+#include "equations/PressureConditionedThermal.hh"
+#include "equations/QbmmConstitutiveLaws.hh"
+#include "equations/QbmmLawInputs.hh"
+#include "solvers/details/LowMachQbmmState.hh"
+#include <algorithm>
+#include <cmath>
+#include <set>
+#include <string>
+#include <string_view>
+#include <tuple>
+#include <vector>
+
+namespace SimpleFluid::Reacting::qbmm_configuration_detail
+{
+using Solver = LowMachMixtureSolver;
+using qbmm_detail::require;
+
 bool capillary_transport_only(const Solver& flow, const ReactingMixtureOptions& options)
 {
     return qbmm_detail::active_capillarity(flow.options()) && options.mechanism->reactions().empty() &&
@@ -15,8 +35,7 @@ std::shared_ptr<const InterphaseConfiguration> configure_qbmm_sources(
     const auto& pool = flow.options().qbmm_bulk_gas_pool;
     const auto is_pool = [&](size_t p) { return pool && p == pool->phase_index(); };
     const double tolerance = options.qbmm_source_substep_relative_tolerance;
-    require(std::isfinite(tolerance) && tolerance >= 0 && tolerance < 1 &&
-                options.qbmm_source_maximum_substeps >= 1,
+    require(std::isfinite(tolerance) && tolerance >= 0 && tolerance < 1 && options.qbmm_source_maximum_substeps >= 1,
         "QBMM source substep tolerance must be in [0, 1) and its stage budget positive.");
     require(tolerance == 0 || (!families.empty() && options.qbmm_population),
         "QBMM source substeps require bound families and a QBMM source provider.");
@@ -32,7 +51,8 @@ std::shared_ptr<const InterphaseConfiguration> configure_qbmm_sources(
         const auto& chemical = options.phases.at(pool->phase_index());
         require(pool->catalog().fingerprint() == catalog.fingerprint() && chemical.phase == SpeciesPhase::Resolved &&
                     chemical.population.empty() &&
-                    std::ranges::all_of(chemical.species_phases, [](auto phase) { return phase == SpeciesPhase::Resolved; }),
+                    std::ranges::all_of(
+                        chemical.species_phases, [](auto phase) { return phase == SpeciesPhase::Resolved; }),
             "The designated QBMM gas pool must bind the controller's unnamed Resolved compartment.");
     }
     if (options.population_events)
@@ -51,10 +71,9 @@ std::shared_ptr<const InterphaseConfiguration> configure_qbmm_sources(
     }
     for (const auto& reaction : options.mechanism->reactions())
     {
-        if (pool && std::ranges::any_of(reaction.changes,
-                        [](const auto& term) { return term.phase == SpeciesPhase::Resolved; }))
-            require(std::ranges::all_of(reaction.changes,
-                        [&](const auto& term)
+        if (pool && std::ranges::any_of(
+                        reaction.changes, [](const auto& term) { return term.phase == SpeciesPhase::Resolved; }))
+            require(std::ranges::all_of(reaction.changes, [&](const auto& term)
                         { return term.phase == SpeciesPhase::Resolved && pool->permits(term.species); }),
                 "Reactions involving the designated gas pool must stay within its permitted species.");
         for (const auto& term : reaction.changes)
@@ -164,7 +183,8 @@ std::shared_ptr<const InterphaseConfiguration> configure_qbmm_sources(
         else
             require(flow.options().phase_roles[other].role == Solver::PhaseRole::BulkLiquid,
                 pool ? "Native QBMM bulk-gas conversion requires the designated gas pool."
-                     : "Native QBMM internal material exchange requires the liquid carrier; bulk-gas conversion is unsupported.");
+                     : "Native QBMM internal material exchange requires the liquid carrier; bulk-gas conversion is "
+                       "unsupported.");
         require(options.phases[other].population.empty(),
             "A QBMM material counterpart must match the unnamed chemical compartment in the Q1 transfer.");
     }
@@ -173,7 +193,8 @@ std::shared_ptr<const InterphaseConfiguration> configure_qbmm_sources(
         // A simultaneous joint stage uses the same thermal visitation order
         // when the physical phase slots or supplied transfer slots are permuted.
         const auto& roles = flow.options().phase_roles;
-        std::ranges::sort(transfers->stages.front().material, {}, [&](const MaterialTransferSlot& slot)
+        std::ranges::sort(transfers->stages.front().material, {},
+            [&](const MaterialTransferSlot& slot)
             {
                 const auto& donor = roles[slot.donor];
                 const auto& recipient = roles[slot.recipient];
@@ -223,3 +244,4 @@ std::shared_ptr<const InterphaseConfiguration> configure_qbmm_sources(
         validate_interphase_configuration(*combined, flow.state().cells.front().phases);
     return combined;
 }
+} // namespace SimpleFluid::Reacting::qbmm_configuration_detail

@@ -9,6 +9,7 @@
 #include "solvers/details/LowMachConditionedThermal.hh"
 #include "solvers/details/LowMachFaceSourceComposition.hh"
 #include "solvers/details/LowMachPopulationSource.hh"
+#include "solvers/details/LowMachQbmmConfiguration.hh"
 #include "solvers/details/LowMachQbmmControllerRestart.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
 #include "solvers/details/LowMachQbmmState.hh"
@@ -33,6 +34,10 @@ namespace
 using Sum = detail::CompensatedSum<long double>;
 using Solver = LowMachMixtureSolver;
 namespace Faces = low_mach_faces;
+using qbmm_configuration_detail::capillary_transport_only;
+using qbmm_configuration_detail::compartment;
+using qbmm_configuration_detail::configure_qbmm_sources;
+using qbmm_configuration_detail::passive_bulk_gas;
 void require(bool valid, const char* message)
 {
     if (!valid)
@@ -47,16 +52,6 @@ ReactionLocation source_location(const Solver::SourceStageContext& context, size
     require(std::in_range<std::uint64_t>(geometry_id), "Canonical source cell identity is not representable.");
     const auto center = context.mesh.cell_centroid(cell);
     return {static_cast<std::uint64_t>(geometry_id), epoch, {center.x, center.y, center.z}, owned_cell};
-}
-SpeciesPhase compartment(const MixturePhaseBinding& binding, size_t species)
-{
-    return binding.species_phases.empty() ? binding.phase : binding.species_phases.at(species);
-}
-bool passive_bulk_gas(const Solver& flow, size_t phase)
-{
-    const auto& pool = flow.options().qbmm_bulk_gas_pool;
-    return pool && phase != pool->phase_index() &&
-           flow.options().phase_roles.at(phase).role == Solver::PhaseRole::BulkGas;
 }
 void uniform_text(const Solver::Mesh& mesh, const std::string& text)
 {
@@ -109,8 +104,6 @@ struct FaceStageStorage
             value->~Adapter();
     }
 };
-
-#include "solvers/details/LowMachQbmmConfiguration.inc"
 
 struct SourceEngine
 {

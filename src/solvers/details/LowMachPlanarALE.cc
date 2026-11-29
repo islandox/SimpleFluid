@@ -1,11 +1,31 @@
-/** Compiled implementation fragment; include inside SimpleFluid::Reacting after flow Implementation. */
-struct LowMachMixtureSolver::PlanarMotionFrame
+/** @file LowMachPlanarALE.cc
+ * @brief Prescribed planar mesh motion for native low-Mach flow.
+ */
+#include "FVM/ALEControlVolumeState.hh"
+#include "equations/CollectiveValidation.hh"
+#include "geometry/GeometryEpoch.hh"
+#include "solvers/details/LowMachMixtureSolverInternal.hh"
+#include "solvers/details/LowMachQbmmLinearTransport.hh"
+#include "solvers/details/LowMachQbmmState.hh"
+#include <algorithm>
+#include <cmath>
+#include <exception>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <span>
+#include <utility>
+#include <vector>
+
+namespace SimpleFluid::Reacting
 {
-    std::uint64_t epoch;
-    bool preserve = false;
-    std::vector<double> old_volumes, new_volumes, swept_rates;
-    MeshMotionDiagnostics diagnostics;
-};
+namespace
+{
+using low_mach_detail::acceleration_components;
+using low_mach_detail::acceleration_vector;
+using low_mach_detail::check;
+using low_mach_detail::LO;
+} // namespace
 
 LowMachMixtureSolver::PlanarMotionFrame LowMachMixtureSolver::capture_planar_motion_frame(
     const PlanarMotion& motion, bool forced) const
@@ -340,8 +360,8 @@ void LowMachMixtureSolver::restore(const Checkpoint& saved, PlanarMotion& motion
         {
             d->validate_planar_controller_authority(motion);
             const auto active_force = acceleration_vector(d->active_body_acceleration);
-            const auto force = saved.explicit_family_force_recorded ? saved.diagnostics.body_acceleration_m_per_s2
-                                                                    : active_force;
+            const auto force =
+                saved.explicit_family_force_recorded ? saved.diagnostics.body_acceleration_m_per_s2 : active_force;
             qbmm_detail::validate_capability(d->options, mesh, true, force);
             check(!d->controller_active || force == active_force,
                 "Planar checkpoint belongs to a different acceleration configuration.");
@@ -419,3 +439,4 @@ void LowMachMixtureSolver::restore(const Checkpoint& saved, PlanarMotion& motion
     ++d->logical_geometry;
     ++d->trial_nonce;
 }
+} // namespace SimpleFluid::Reacting
