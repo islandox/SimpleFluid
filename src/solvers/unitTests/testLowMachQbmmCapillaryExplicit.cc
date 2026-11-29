@@ -783,7 +783,7 @@ TEST(QbmmCapillaryExplicit, ZeroTensionRecoversTheLegacyExplicitFlow)
     }
 }
 
-TEST(QbmmCapillaryExplicit, DeferredConfigurationsAndPortableRestartRejectBeforePublication)
+TEST(QbmmCapillaryExplicit, AlePoolConversionAndLegacyRestartRejectBeforePublication)
 {
     for (auto mode : modes)
     {
@@ -813,7 +813,6 @@ TEST(QbmmCapillaryExplicit, DeferredConfigurationsAndPortableRestartRejectBefore
             std::make_shared<const R::QbmmBulkGasPoolBinding>(v.catalog, v.catalog->fingerprint(),
                 std::span(options.phase_roles), 2, ids, R::QbmmPoolConversionDirection::Bidirectional, bound);
         EXPECT_THROW((void) Flow(v.grid, eos, options), std::exception);
-        EXPECT_THROW((void) v.flow->serialize_qbmm_restart(), std::exception);
         Vessel legacy({.mode = mode, .empty = true, .capillary = false});
         const auto archive = legacy.flow->serialize_qbmm_restart();
         EXPECT_THROW(v.flow->restore_qbmm_restart(archive), std::exception);

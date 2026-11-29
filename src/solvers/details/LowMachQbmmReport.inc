@@ -128,6 +128,13 @@ Solver::QbmmCellFamilyReport qbmm_cell_report(const Solver::Options& options, co
         scale_fraction_power *= scale_fraction;
     }
     std::optional<double> specific_volume;
+    if (options.qbmm_model.capillarity && number > 0)
+    {
+        auto& diagnostics = report.capillary.emplace();
+        diagnostics.carrier_pressure_pa = phase.absolute_pressure;
+        diagnostics.active_atoms = report.quadrature.active_atoms;
+        diagnostics.conserved_energy_j = phase.internal_energy;
+    }
     const bool capillary = qbmm_detail::active_capillary_family(options, phase_index);
     if (capillary)
     {
@@ -135,16 +142,38 @@ Solver::QbmmCellFamilyReport qbmm_cell_report(const Solver::Options& options, co
             options, cell, phase_index, phase.temperature, phase.absolute_pressure);
         report.phase_volume_m3 = solved.total_volume_m3;
         report.geometry = qbmm_geometry(solved, bulk_volume);
+        if (report.capillary)
+        {
+            auto& diagnostics = *report.capillary;
+            diagnostics.surface_tension_N_per_m = solved.surface_tension_N_per_m;
+            diagnostics.d_surface_tension_dT_N_per_m_K = solved.d_surface_tension_dT_N_per_m_K;
+            diagnostics.gas_internal_energy_j = solved.total_internal_energy_J;
+            diagnostics.minimum_stability_margin = solved.minimum_stability_margin;
+            for (unsigned a = 0; a < solved.active_atoms; ++a)
+            {
+                const auto& node = solved.nodes[a];
+                diagnostics.nodes[a] = {node.count, node.mass_kg, node.absolute_pressure_pa, node.laplace_pressure_pa,
+                    node.radius_m, node.diameter_m, node.volume_m3, node.area_m2, node.point.density,
+                    node.stability_margin};
+            }
+        }
         if (capillary_sample)
             capillary_sample->emplace(std::move(solved));
     }
     if (number > 0)
     {
-        const double density =
-            capillary
-                ? qbmm_report_quotient(
-                      phase_mass, report.phase_volume_m3, "QBMM report capillary phase density is not representable.")
-                : phase.thermodynamics->evaluate(phase.temperature, phase.absolute_pressure, fractions(phase)).density;
+        double density;
+        if (capillary)
+            density = qbmm_report_quotient(
+                phase_mass, report.phase_volume_m3, "QBMM report capillary phase density is not representable.");
+        else
+        {
+            const auto point =
+                phase.thermodynamics->evaluate(phase.temperature, phase.absolute_pressure, fractions(phase));
+            density = point.density;
+            if (report.capillary)
+                report.capillary->gas_internal_energy_j = phase_mass * point.internal_energy;
+        }
         report.phase_density_kg_per_m3 = density;
         report.temperature_K = phase.temperature;
         const bool kinetic = !cell.qbmm_kinetic_eos_volumes.empty();
@@ -167,14 +196,32 @@ Solver::QbmmCellFamilyReport qbmm_cell_report(const Solver::Options& options, co
     if (report.quadrature.valid())
     {
         if (!capillary)
+        {
             report.geometry = qbmm_geometry(family, view, bulk_volume, specific_volume);
+            if (report.capillary)
+            {
+                // An identically zero law uses the common-pressure geometry and caloric state.
+                auto& diagnostics = *report.capillary;
+                diagnostics.minimum_stability_margin = 1.;
+                const auto& geometry = *report.geometry;
+                const double density = *report.phase_density_kg_per_m3;
+                for (unsigned a = 0; a < diagnostics.active_atoms; ++a)
+                {
+                    const double mass = geometry.mass_kg_per_bubble[a], diameter = geometry.diameter_m[a];
+                    diagnostics.nodes[a] = {report.quadrature.atoms[a].count, mass, phase.absolute_pressure, 0.,
+                        geometry.radius_m[a], diameter, mass / density, std::numbers::pi * diameter * diameter, density,
+                        1.};
+                }
+            }
+        }
         report.closure_evaluated = number > 0;
     }
     return report;
 }
 
-void qbmm_update_aggregate(Solver::QbmmFamilyReport& family, const QbmmQuadrature& quadrature)
+void qbmm_update_aggregate(Solver::QbmmFamilyReport& family, const Solver::QbmmCellFamilyReport& cell)
 {
+    const auto& quadrature = cell.quadrature;
     ++family.inversion_counts[static_cast<std::size_t>(quadrature.status)];
     if (quadrature.status == InversionStatus::Absent)
         return;
@@ -186,6 +233,8 @@ void qbmm_update_aggregate(Solver::QbmmFamilyReport& family, const QbmmQuadratur
     };
     add_margin(family.minimum_hankel_margin, conditioning.hankel_margin);
     add_margin(family.minimum_shifted_hankel_margin, conditioning.shifted_hankel_margin);
+    if (cell.capillary)
+        add_margin(family.minimum_capillary_stability_margin, cell.capillary->minimum_stability_margin);
     const auto add_magnitude = [](double& current, double residual)
     {
         const auto magnitude = std::abs(residual);
@@ -221,24 +270,27 @@ void qbmm_reduce_aggregate(const Teuchos::Comm<int>& comm, Solver::QbmmFamilyRep
     const auto encode = [=](double value) { return std::isnan(value) ? infinity : value; };
     const auto decode = [=](double value)
     { return value == infinity ? std::numeric_limits<double>::quiet_NaN() : value; };
-    std::array<double, 10> local{encode(-family.minimum_hankel_margin.value_or(infinity)),
-        encode(-family.minimum_shifted_hankel_margin.value_or(infinity))};
-    std::array<double, 10> global{};
+    std::array<double, 11> local{encode(-family.minimum_hankel_margin.value_or(infinity)),
+        encode(-family.minimum_shifted_hankel_margin.value_or(infinity)),
+        -family.minimum_capillary_stability_margin.value_or(infinity)};
+    std::array<double, 11> global{};
     auto& maximum = family.maximum_reconstruction;
     for (std::size_t k = 0; k < maximum.absolute.size(); ++k)
     {
-        local[2 + k] = encode(maximum.absolute[k]);
-        local[6 + k] = encode(maximum.relative[k]);
+        local[3 + k] = encode(maximum.absolute[k]);
+        local[7 + k] = encode(maximum.relative[k]);
     }
     Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, static_cast<int>(local.size()), local.data(), global.data());
     if (global[0] != -infinity)
         family.minimum_hankel_margin = -decode(global[0]);
     if (global[1] != -infinity)
         family.minimum_shifted_hankel_margin = -decode(global[1]);
+    if (global[2] != -infinity)
+        family.minimum_capillary_stability_margin = -global[2];
     for (std::size_t k = 0; k < maximum.absolute.size(); ++k)
     {
-        maximum.absolute[k] = decode(global[2 + k]);
-        maximum.relative[k] = decode(global[6 + k]);
+        maximum.absolute[k] = decode(global[3 + k]);
+        maximum.relative[k] = decode(global[7 + k]);
     }
 }
 
@@ -400,15 +452,28 @@ std::shared_ptr<const LowMachMixtureSolver::QbmmPublication> LowMachMixtureSolve
     publication->history = QbmmReceiptHistory::Available;
     if (bound_families)
         publication->interval = qbmm_interval(trial);
+    const bool capillary = d->options.qbmm_model.capillarity;
+    if (capillary)
+    {
+        auto& volumes = publication->capillary_advected_material_volumes;
+        volumes.reserve(trial.transport.cells.size());
+        for (const auto& cell : trial.transport.cells)
+        {
+            auto& row = volumes.emplace_back();
+            row.reserve(cell.phases.size());
+            for (const auto& phase : cell.phases)
+                row.push_back(phase.advected_material_volume);
+        }
+    }
     const bool forced =
-        forced_planar || ((uses_qbmm_explicit_transport(d->options.qbmm_model) || d->options.qbmm_bulk_gas_pool ||
-                              qbmm_detail::active_capillarity(d->options)) &&
-                             trial.statistics.body_acceleration_m_per_s2.has_value());
+        forced_planar ||
+        ((uses_qbmm_explicit_transport(d->options.qbmm_model) || d->options.qbmm_bulk_gas_pool || capillary) &&
+            trial.statistics.body_acceleration_m_per_s2.has_value());
     const bool axial_kinetic = qbmm_detail::uses_axial_kinetic_transport(d->options, *d->mesh);
     const bool planar_linear = trial.ale_geometry && uses_qbmm_linear_transport(d->options.qbmm_model);
     const bool tvd_mc = d->options.qbmm_model.linear_slope_limiter == QbmmModelOptions::LinearSlopeLimiter::TvdMc;
-    const bool retains_controller =
-        planar_linear || d->options.qbmm_bulk_gas_pool || ((axial_kinetic || tvd_mc) && controller_diagnostics);
+    const bool retains_controller = capillary || planar_linear || d->options.qbmm_bulk_gas_pool ||
+                                    ((axial_kinetic || tvd_mc) && controller_diagnostics);
     if (forced || (retains_controller && d->active_qbmm_controller))
     {
         check(controller_diagnostics && controller_diagnostics->saved && d->active_qbmm_controller,
@@ -467,6 +532,8 @@ LowMachMixtureSolver::QbmmReport LowMachMixtureSolver::qbmm_report_impl(const Tr
     QbmmReport report;
     report.family_transport = d->options.qbmm_model.family_transport;
     report.linear_slope_limiter = d->options.qbmm_model.linear_slope_limiter;
+    if (d->options.qbmm_model.capillarity)
+        report.capillary_energy_basis = d->options.qbmm_capillary_energy_basis;
     auto& provenance = report.provenance;
     const auto& catalog = d->eos.front()->catalog();
     const auto& families = d->options.qbmm_families;
@@ -565,6 +632,7 @@ LowMachMixtureSolver::QbmmReport LowMachMixtureSolver::qbmm_report_impl(const Tr
             std::vector<std::optional<QbmmCapillaryFamilyState>> capillary_samples;
             if (capillary)
                 capillary_samples.resize(families.size());
+            const auto* interval = !trial && d->qbmm_publication ? d->qbmm_publication->interval.get() : nullptr;
             for (std::size_t c = 0; c < state.cells.size(); ++c)
             {
                 auto& cell = report.cells[c];
@@ -577,7 +645,6 @@ LowMachMixtureSolver::QbmmReport LowMachMixtureSolver::qbmm_report_impl(const Tr
                 double gas_volume = 0, dispersed_volume = 0, passive_volume = 0, pool_volume = 0;
                 ReportSum capillary_gas_volume, capillary_dispersed_volume, capillary_passive_volume;
                 const auto& pool = d->options.qbmm_bulk_gas_pool;
-                const auto interval = trial ? nullptr : d->qbmm_publication ? d->qbmm_publication->interval : nullptr;
                 ReportSum total_mass;
                 std::array<ReportSum, 3> drift_momentum, absolute_momentum;
                 cell.families.resize(families.size());
@@ -599,15 +666,15 @@ LowMachMixtureSolver::QbmmReport LowMachMixtureSolver::qbmm_report_impl(const Tr
                     {
                         cell.families[a] = qbmm_cell_report(d->options, *families[a], state.cells[c], a, mass,
                             cell.bulk_volume_m3, capillary_samples.empty() ? nullptr : &capillary_samples[a]);
+                        auto& family_report = *cell.families[a];
                         if (pool && trial)
-                            cell.families[a]->pool_conversion_law_evaluated =
+                            family_report.pool_conversion_law_evaluated =
                                 trial->qbmm_cells.at(c).at(a)->pool_conversion_law_evaluated;
                         else if (pool && interval)
-                            cell.families[a]->pool_conversion_law_evaluated =
+                            family_report.pool_conversion_law_evaluated =
                                 interval->local_receipts.at(c).at(a)->pool_conversion_law_evaluated;
                         if (kinetic)
                         {
-                            auto& family_report = *cell.families[a];
                             family_report.kinetic_closure = state.cells[c].qbmm_kinetic_closure[a];
                             if (family_report.kinetic_closure->active_atoms > 0)
                                 family_report.mean_node_slip_m_per_s =
@@ -615,8 +682,15 @@ LowMachMixtureSolver::QbmmReport LowMachMixtureSolver::qbmm_report_impl(const Tr
                             qbmm_native_law_detail::accumulate_kinetic_drift(
                                 *families[a], family_report.quadrature, *family_report.kinetic_closure, drift_momentum);
                         }
-                        qbmm_update_aggregate(*report.families[a], cell.families[a]->quadrature);
-                        const double volume = cell.families[a]->phase_volume_m3;
+                        const double volume = family_report.phase_volume_m3;
+                        if (family_report.capillary && (trial || interval))
+                        {
+                            const double advected =
+                                trial ? trial->transport.cells.at(c).phases.at(a).advected_material_volume
+                                      : d->qbmm_publication->capillary_advected_material_volumes.at(c).at(a);
+                            family_report.capillary->work_volume_difference_m3 = volume - advected;
+                        }
+                        qbmm_update_aggregate(*report.families[a], family_report);
                         if (capillary)
                         {
                             capillary_gas_volume += volume;

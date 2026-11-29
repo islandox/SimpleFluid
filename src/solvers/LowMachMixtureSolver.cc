@@ -32,6 +32,7 @@
 #include <cmath>
 #include <exception>
 #include <limits>
+#include <numbers>
 #include <numeric>
 #include <set>
 #include <sstream>
@@ -804,6 +805,7 @@ struct LowMachMixtureSolver::QbmmPublication
     std::optional<PlanarWallInterval> planar_wall_interval;
     std::optional<ForcedFamilyInterval> forced_family_interval;
     std::shared_ptr<const ReactingMixtureCoupler::Diagnostics> controller_diagnostics;
+    std::vector<std::vector<double>> capillary_advected_material_volumes; ///< Owned cells in physical phase order.
 };
 
 struct LowMachMixtureSolver::Implementation
@@ -841,6 +843,7 @@ struct LowMachMixtureSolver::Implementation
     bool requires_matching_qbmm_controller() const noexcept
     {
         return needs_restart_controller || has_forced_family_provenance() || has_tvd_mc_controller_history() ||
+               (options.qbmm_model.capillarity && accepted_qbmm_controller) ||
                (options.qbmm_bulk_gas_pool && diagnostics.correctors > 0) ||
                (accepted_qbmm_controller && diagnostics.kinetic_substeps > 0 &&
                    qbmm_detail::uses_axial_kinetic_transport(options, *mesh));
@@ -2107,7 +2110,7 @@ LowMachMixtureSolver::Checkpoint LowMachMixtureSolver::checkpoint_state() const
     saved.explicit_family_force_recorded = d->explicit_family_force_recorded;
     if (!saved.explicit_family_force_recorded && d->active_qbmm_controller &&
         (uses_qbmm_explicit_transport(d->options.qbmm_model) || d->options.qbmm_bulk_gas_pool ||
-            (qbmm_detail::active_capillarity(d->options) && d->active_body_acceleration) ||
+            d->options.qbmm_model.capillarity ||
             (d->active_controller_motion && d->active_body_acceleration && d->diagnostics.correctors == 0)))
     {
         saved.explicit_family_force_recorded = true;
@@ -2125,9 +2128,10 @@ void LowMachMixtureSolver::restore(const Checkpoint& saved, const ControllerLeas
     const bool tvd_mc = d->options.qbmm_model.linear_slope_limiter == QbmmModelOptions::LinearSlopeLimiter::TvdMc;
     auto accepted_controller = saved.qbmm_controller_signature;
     // The saved controller stamp can authorize a lease attached after a standalone interval.
-    // Coupled axial kinetic and TVD-MC intervals retain their controller diagnostics.
+    // Coupled capillary, axial kinetic and TVD-MC intervals retain their controller diagnostics.
     const bool completed_tagged_interval = (axial_kinetic && saved.diagnostics.kinetic_substeps > 0) ||
-                                           (tvd_mc && saved.diagnostics.linear_substeps > 0);
+                                           (tvd_mc && saved.diagnostics.linear_substeps > 0) ||
+                                           (d->options.qbmm_model.capillarity && saved.diagnostics.correctors > 0);
     if (completed_tagged_interval &&
         (!saved.qbmm_publication || !saved.qbmm_publication->controller_diagnostics))
         accepted_controller.reset();
@@ -4592,9 +4596,8 @@ void LowMachMixtureSolver::commit_fixed(
     }
     d->publish_fixed(
         std::move(candidate), std::move(statistics), trial.face_flux, d->trial_nonce + 1, std::move(publication));
-    d->explicit_family_force_recorded =
-        uses_qbmm_explicit_transport(d->options.qbmm_model) || bool(d->options.qbmm_bulk_gas_pool) ||
-        (qbmm_detail::active_capillarity(d->options) && trial.statistics.body_acceleration_m_per_s2.has_value());
+    d->explicit_family_force_recorded = uses_qbmm_explicit_transport(d->options.qbmm_model) ||
+                                        bool(d->options.qbmm_bulk_gas_pool) || d->options.qbmm_model.capillarity;
     if (d->options.qbmm_families.empty())
     {
         d->accepted_count_only_body_acceleration =
