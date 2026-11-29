@@ -19,6 +19,9 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
     # Exercise the private adapter directly without exporting it from the DSO.
     target_sources(${TEST_NAME} PRIVATE ../details/LowMachFaceTransportAdapter.cc)
   endif()
+  if(TEST_NAME STREQUAL "testLowMachEqmomPlanarALEAndRestart")
+    set_source_files_properties(testLowMachEqmomPlanarALEAndRestart.cc PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+  endif()
   if(TEST_NAME STREQUAL "testLowMachEqmomTransport")
     target_sources(${TEST_NAME} PRIVATE
       ../details/LowMachEqmomState.cc
@@ -93,6 +96,10 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       XML_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/qbmm-q8e/$<CONFIG>"
       PROPERTIES LABELS "qbmm\\;gravity\\;ale\\;conservation"
         TIMEOUT 900 ENVIRONMENT "SIMPLEFLUID_Q8E_RANKS=1")
+  elseif(TEST_NAME STREQUAL "testLowMachEqmomPlanarALEAndRestart")
+    simplefluid_discover_tests(${TEST_NAME}
+      PROPERTIES LABELS "qbmm\;eqmom\;ale\;restart\;low_mach\;conservation"
+        ENVIRONMENT "SIMPLEFLUID_EQMOM_E5_EXPECTED_RANKS=1")
   elseif(TEST_NAME STREQUAL "testLowMachEqmomTransport")
     simplefluid_discover_tests(${TEST_NAME}
       PROPERTIES LABELS "qbmm\;eqmom\;low_mach\;conservation"
@@ -189,6 +196,15 @@ foreach(_raw_population_ranks IN ITEMS 2 4)
 endforeach()
 
 # Packed family transport on native overlap maps.
+foreach(ranks IN ITEMS 2 4)
+    set(test "LowMachEqmomPlanarALEAndRestart_${ranks}procs")
+    simplefluid_add_mpi_test(NAME "${test}" TARGET testLowMachEqmomPlanarALEAndRestart PROCS "${ranks}"
+        LABELS "mpi;low_mach;eqmom;ale;restart;qbmm;conservation;empty_rank" TIMEOUT 180)
+    if(TEST "${test}")
+        set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_EQMOM_E5_EXPECTED_RANKS=${ranks}")
+    endif()
+endforeach()
+
 foreach(ranks IN ITEMS 2 4)
     set(test "LowMachEqmomTransport_${ranks}procs")
     simplefluid_add_mpi_test(NAME "${test}" TARGET testLowMachEqmomTransport PROCS "${ranks}"

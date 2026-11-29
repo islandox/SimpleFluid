@@ -1,5 +1,9 @@
 set(SIMPLEFLUID_SOLVER_SOURCES
     LowMachMixtureSolver.cc
+    LowMachEqmom.cc
+    details/LowMachEqmomFacade.cc
+    details/LowMachEqmomReport.cc
+    details/LowMachEqmomRestart.cc
     LowMachQbmmInitialization.cc
     ReactingMixtureCoupler.cc
     details/LowMachFaceTransportAdapter.cc

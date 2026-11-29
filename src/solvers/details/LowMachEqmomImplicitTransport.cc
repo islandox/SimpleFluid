@@ -1,5 +1,6 @@
 #include "solvers/details/LowMachEqmomTransport.hh"
 
+#include "FVM/ALEControlVolumeState.hh"
 #include "equations/CollectiveValidation.hh"
 #include "solvers/details/LowMachTransportConsistency.hh"
 #include "utils/CompensatedSum.hh"
@@ -7,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 
 namespace SimpleFluid::Reacting::eqmom_transport_detail
@@ -25,7 +27,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL Incoming
 
 struct SIMPLEFLUID_SOLVERS_LOCAL Row
 {
-    double diagonal, volume;
+    double diagonal, old_volume, volume;
     std::vector<Incoming> incoming;
 };
 
@@ -53,7 +55,7 @@ SIMPLEFLUID_SOLVERS_LOCAL double normalized(double error, double scale)
 
 SIMPLEFLUID_SOLVERS_LOCAL std::vector<double> face_rates(const Mesh& mesh, const Face& carrier,
     const EqmomTransportFieldState& fields, const EqmomImplicitOptions& options,
-    const transport_consistency_detail::BatchedWorkspace& workspace)
+    const transport_consistency_detail::BatchedWorkspace& workspace, const EqmomPlanarContext* planar)
 {
     std::vector<double> rates;
     std::optional<MultiVector> owned_drift, overlap_drift, owned_rates, overlap_rates;
@@ -92,18 +94,37 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<double> face_rates(const Mesh& mesh, const
             for (const LO face : carrier.owned_face_ids())
             {
                 const auto row = carrier.owned_row(face);
+                const auto owner = mesh.owner_cell(face);
+                auto area = mesh.face_area_vector(face);
+                if (planar)
+                    for (std::size_t axis = 0; axis < 3; ++axis)
+                        area.component(axis) =
+                            std::midpoint(planar->old_faces[face].area.component(axis), area.component(axis));
                 if (mesh.is_geometry_exterior_face(face))
                 {
+                    if (planar)
+                    {
+                        Sum wall_drift;
+                        for (std::size_t axis = 0; axis < 3; ++axis)
+                            add_product(wall_drift, area.component(axis), drift(owner, axis));
+                        require(!(std::abs(wall_drift.value()) > 0),
+                            "EQMOM implicit planar walls require zero normal family drift.");
+                    }
                     write(row, 0) = 0.;
                     continue;
                 }
-                const auto owner = mesh.owner_cell(face), neighbor = mesh.neighbor_cell(face);
-                const double d0 = mesh.cell_to_face_distance(face, owner),
-                             d1 = mesh.cell_to_face_distance(face, neighbor);
+                const auto neighbor = mesh.neighbor_cell(face);
+                double d0 = mesh.cell_to_face_distance(face, owner), d1 = mesh.cell_to_face_distance(face, neighbor);
+                if (planar)
+                {
+                    const auto& old = planar->old_faces[face];
+                    const auto distance = [](const auto& offset) { return std::hypot(offset.x, offset.y, offset.z); };
+                    d0 = std::midpoint(distance(old.owner_to_face), d0);
+                    d1 = std::midpoint(distance(old.neighbor_to_face), d1);
+                }
                 require(
                     d0 > 0 && d1 > 0 && std::isfinite(d0 + d1), "EQMOM implicit drift needs finite face distances.");
                 const double weight = d0 / (d0 + d1);
-                const auto area = mesh.face_area_vector(face);
                 Sum rate;
                 rate += carrier.local_value(face);
                 for (std::size_t j = 0; j < 3; ++j)
@@ -120,14 +141,15 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<double> face_rates(const Mesh& mesh, const
 }
 
 SIMPLEFLUID_SOLVERS_LOCAL std::vector<Row> assemble_rows(
-    const Mesh& mesh, std::span<const double> rates, double duration)
+    const Mesh& mesh, std::span<const double> rates, double duration, const EqmomPlanarContext* planar)
 {
     std::vector<Row> rows(mesh.num_owned_cells());
     for (std::size_t c = 0; c < rows.size(); ++c)
     {
         const auto cell = static_cast<LO>(c);
         auto& row = rows[c];
-        row.volume = mesh.cell_volume(cell);
+        row.volume = planar ? planar->ale.new_cell_volumes()[c] : mesh.cell_volume(cell);
+        row.old_volume = planar ? planar->ale.old_cell_volumes()[c] : row.volume;
         Sum outgoing;
         for (const auto face : mesh.faces(cell))
         {
@@ -305,7 +327,8 @@ SIMPLEFLUID_SOLVERS_LOCAL std::array<double, 3> evaluate_sweep(const Mesh& mesh,
 SIMPLEFLUID_SOLVERS_LOCAL void finish_implicit(const Mesh& mesh, const Face& carrier,
     const EqmomTransportFieldState& fields, const SolveBuffers& buffers, const EqmomExpandedLayout& layout,
     std::span<const double> rates, double duration, bool with_drift,
-    const transport_consistency_detail::BatchedWorkspace& workspace, EqmomTransportResult& result)
+    const transport_consistency_detail::BatchedWorkspace& workspace, std::span<const double> accepted_material_volumes,
+    EqmomTransportResult& result)
 {
     constexpr std::size_t donor_columns = 7; // Volume density, carrier velocity and separately prescribed slip.
     std::optional<MultiVector> donor_owned, donor_overlap, volume_owned, volume_overlap;
@@ -384,7 +407,8 @@ SIMPLEFLUID_SOLVERS_LOCAL void finish_implicit(const Mesh& mesh, const Face& car
             {
                 const auto cell = static_cast<LO>(i);
                 Sum remaining;
-                remaining += fields.cells[i].advected_material_volume_m3;
+                remaining += accepted_material_volumes.empty() ? fields.cells[i].advected_material_volume_m3
+                                                               : accepted_material_volumes[i];
                 for (const auto face : mesh.faces(cell))
                     remaining += mesh.owner_cell(face) == cell ? -read(face, 0) : read(face, 0);
                 require(std::isfinite(remaining.value()) && remaining.value() >= 0,
@@ -397,9 +421,9 @@ SIMPLEFLUID_SOLVERS_LOCAL void finish_implicit(const Mesh& mesh, const Face& car
 
 EqmomTransportResult transport_eqmom_implicit(const Mesh& mesh, const Face& carrier,
     const EqmomTransportFieldState& fields, double duration_s, const EqmomImplicitOptions& options,
-    EqmomImplicitWorkspace* reuse)
+    EqmomImplicitWorkspace* reuse, const EqmomPlanarContext* planar)
 {
-    validate_eqmom_transport(mesh, carrier, fields, duration_s);
+    validate_eqmom_transport(mesh, carrier, fields, duration_s, planar);
     collective_detail::collective_local_validation(mesh, "EQMOM implicit options",
         [&]
         {
@@ -433,7 +457,7 @@ EqmomTransportResult transport_eqmom_implicit(const Mesh& mesh, const Face& carr
     auto& workspace = *cache.buffers;
     const auto width = layout->total_channels;
     workspace.ensure(mesh, carrier, width);
-    const auto rates = face_rates(mesh, carrier, fields, options, workspace);
+    const auto rates = face_rates(mesh, carrier, fields, options, workspace, planar);
 
     SolveBuffers solve;
     EqmomTransportResult result;
@@ -442,7 +466,7 @@ EqmomTransportResult transport_eqmom_implicit(const Mesh& mesh, const Face& carr
         [&]
         {
             result.state = fields;
-            solve.rows = assemble_rows(mesh, rates, duration_s);
+            solve.rows = assemble_rows(mesh, rates, duration_s, planar);
             local_scale.assign(width, 0.);
             solve.channel_scale.resize(width);
             for (std::size_t c = 0; c < fields.cells.size(); ++c)
@@ -454,7 +478,7 @@ EqmomTransportResult transport_eqmom_implicit(const Mesh& mesh, const Face& carr
                 {
                     double& v = values[k];
                     local_scale[k] = std::max(local_scale[k], std::abs(v));
-                    const double initial = v / solve.rows[c].volume;
+                    const double initial = v / solve.rows[c].old_volume;
                     require(std::isfinite(initial) && (std::abs(initial) > 0 || !(std::abs(v) > 0)),
                         "EQMOM implicit history concentration is unrepresentable.");
                     v = initial;
@@ -485,9 +509,10 @@ EqmomTransportResult transport_eqmom_implicit(const Mesh& mesh, const Face& carr
         solve.concentration.swap(solve.next);
     }
 
-    finish_implicit(
-        mesh, carrier, fields, solve, *layout, rates, duration_s, options.use_supplied_drift, workspace, result);
-    check_eqmom_closed_budget(mesh, fields, result.state);
+    const auto accepted_volume = planar ? planar->accepted_material_volumes : std::span<const double>{};
+    finish_implicit(mesh, carrier, fields, solve, *layout, rates, duration_s, options.use_supplied_drift, workspace,
+        accepted_volume, result);
+    check_eqmom_closed_budget(mesh, fields, result.state, accepted_volume);
     result.substep_durations_s.push_back(duration_s);
     return result;
 }
