@@ -783,15 +783,18 @@ TEST(QbmmCapillaryExplicit, ZeroTensionRecoversTheLegacyExplicitFlow)
     }
 }
 
-TEST(QbmmCapillaryExplicit, AlePoolConversionAndLegacyRestartRejectBeforePublication)
+TEST(QbmmCapillaryExplicit, KineticAlePoolConversionAndLegacyRestartRejectBeforePublication)
 {
     for (auto mode : modes)
     {
         Vessel v({.mode = mode, .empty = true});
         auto candidate = v.flow->preview(dt);
         const auto revision = v.flow->state().revision;
-        Flow::PlanarMotion motion(v.grid);
-        EXPECT_THROW((void) v.flow->preview_ale(dt, motion, .95), std::exception);
+        if (mode == Mode::Kinetic)
+        {
+            Flow::PlanarMotion motion(v.grid);
+            EXPECT_THROW((void) v.flow->preview_ale(dt, motion, .95), std::exception);
+        }
         std::vector<Flow::CellSources> sources(v.grid->num_owned_cells());
         for (auto& packet : sources)
             packet.species_moles = {{0.}, {1.}};

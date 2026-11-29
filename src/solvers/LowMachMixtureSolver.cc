@@ -833,7 +833,7 @@ struct LowMachMixtureSolver::Implementation
     bool preserves_planar_trial() const noexcept
     {
         return uses_qbmm_linear_transport(options.qbmm_model) || options.qbmm_bulk_gas_pool ||
-               active_body_acceleration || diagnostics.body_acceleration_m_per_s2;
+               options.qbmm_model.capillarity || active_body_acceleration || diagnostics.body_acceleration_m_per_s2;
     }
     bool has_tvd_mc_controller_history() const noexcept
     {
@@ -871,8 +871,11 @@ struct LowMachMixtureSolver::Implementation
     }
     void validate_planar_checkpoint_provenance(const PlanarMotion& motion) const
     {
+        const bool standalone_capillary = options.qbmm_model.capillarity && !accepted_qbmm_controller &&
+                                          (!qbmm_publication || !qbmm_publication->controller_diagnostics);
         check((options.qbmm_families.empty() && !has_forced_family_provenance()) || diagnostics.correctors == 0 ||
-                  (accepted_planar_motion == motion.d_authority && accepted_qbmm_controller == checkpoint_controller()),
+                  (accepted_planar_motion == motion.d_authority &&
+                      (standalone_capillary || accepted_qbmm_controller == checkpoint_controller())),
             "Planar QBMM checkpoint requires an interval accepted by its matching motion and source authority.");
     }
     void clear_initialization_provenance() noexcept
@@ -2256,8 +2259,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
     // A reacting controller supplies separate body and other impulses. Bare
     // count-only providers can use the full conservative momentum source.
     const bool balanced_planar = forced_planar && controller && controller->reacting_source_authority;
-    const bool forced_capillary = capillary && force.has_value() && coherent_qbmm;
-    const bool balanced_forcing = forced_explicit_family || forced_pool || balanced_planar || forced_capillary;
+    const bool forced_fixed_capillary = !ale && capillary && force.has_value() && coherent_qbmm;
+    const bool balanced_forcing = forced_explicit_family || forced_pool || balanced_planar || forced_fixed_capillary;
     const bool directional_momentum = explicit_family ||
         ((pool_conversion || forced_planar) &&
             d->options.qbmm_model.velocity == QbmmModelOptions::Velocity::SuppliedPhaseSlip);
@@ -2386,7 +2389,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
         stage.invocation = ++d->source_invocation;
     }
     const auto accepted = d->accepted;
-    const auto column_axis = (kinetic || forced_pool || (balanced_planar && !linear) || forced_capillary) && force
+    const auto column_axis = (kinetic || forced_pool || (balanced_planar && !linear) || forced_fixed_capillary) && force
                                  ? axial_column(mesh, *force)
                                  : std::nullopt;
     const auto trial_volume = [&](LO cell)
@@ -2801,16 +2804,20 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                         for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
                         {
                             const LO face = static_cast<LO>(f);
-                            if (mesh.is_boundary_face(face) && !ale)
+                            const bool wall = mesh.is_boundary_face(face);
+                            if (wall && !ale)
                                 continue;
                             const double phi = phase_flux[a]->local_value(face);
                             const LO owner = mesh.owner_cell(face);
-                            const LO donor = phi >= 0 ? owner : mesh.opposite_or_periodic_neighbor_cell(face, owner);
+                            // A moving wall retains its owner's fraction for the absolute pressure
+                            // projection. The relative phase flux at that wall is already zero.
+                            const LO donor =
+                                wall || phi >= 0 ? owner : mesh.opposite_or_periodic_neighbor_cell(face, owner);
                             double fraction, volume_flux;
                             if (capillary_family)
                             {
                                 const double volume = phase_trace.local_value(donor);
-                                const double cell_volume = mesh.cell_volume(donor);
+                                const double cell_volume = trial_volume(donor);
                                 fraction = volume / cell_volume;
                                 volume_flux = std::isnormal(fraction) ? phi * fraction : (phi * volume) / cell_volume;
                             }

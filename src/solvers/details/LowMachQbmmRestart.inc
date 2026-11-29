@@ -23,7 +23,7 @@ namespace
 // The forced planar tags bind prescribed motion, reacting and physical providers, and the split impulse.
 // Version 10 adds fixed shared-carrier implicit BulkGas pool conversion and its accepted directional totals.
 // Its new tags extend the implicit pool to planar motion, fixed forcing and fixed unforced supplied slip.
-// Version 11 binds the configured capillary policy for all supported fixed-grid transport modes.
+// Version 11 binds the configured capillary policy on fixed and prescribed planar meshes.
 constexpr std::uint64_t qbmm_restart_magic = 0x5453524d4d425153ULL;
 constexpr std::uint64_t qbmm_fixed_restart_version = 5;
 constexpr std::uint64_t qbmm_planar_restart_version = 6;
@@ -57,7 +57,11 @@ enum class RestartPayload : std::uint64_t
     CapillaryKinetic = 16,
     CapillaryAxialKinetic = 17,
     CapillaryLinear = 18,
-    CapillaryLinearTvdMc = 19
+    CapillaryLinearTvdMc = 19,
+    PlanarCapillaryImplicit = 20,
+    PlanarCapillaryImplicitSlip = 21,
+    PlanarCapillaryLinear = 22,
+    PlanarCapillaryLinearTvdMc = 23
 };
 
 bool is_kinetic_payload(RestartPayload payload)
@@ -73,7 +77,8 @@ bool is_tvd_mc_payload(RestartPayload payload)
 
 bool is_planar_linear_payload(RestartPayload payload)
 {
-    return payload == RestartPayload::PlanarLinear || payload == RestartPayload::PlanarForcedLinear;
+    return payload == RestartPayload::PlanarLinear || payload == RestartPayload::PlanarForcedLinear ||
+           payload == RestartPayload::PlanarCapillaryLinear || payload == RestartPayload::PlanarCapillaryLinearTvdMc;
 }
 
 bool is_linear_payload(RestartPayload payload)
@@ -235,7 +240,7 @@ RestartPayload decode_restart_payload(std::uint64_t version, RestartReader& read
             std::uint64_t tag = 0;
             reader(tag);
             check(tag >= static_cast<std::uint64_t>(RestartPayload::CapillaryImplicit) &&
-                      tag <= static_cast<std::uint64_t>(RestartPayload::CapillaryLinearTvdMc),
+                      tag <= static_cast<std::uint64_t>(RestartPayload::PlanarCapillaryLinearTvdMc),
                 "Unknown v11 QBMM capillary payload type.");
             return static_cast<RestartPayload>(tag);
         }
@@ -249,6 +254,16 @@ RestartPayload configured_restart_payload(
 {
     if (options.qbmm_model.capillarity)
     {
+        if (motion)
+        {
+            if (uses_qbmm_linear_transport(options.qbmm_model))
+                return options.qbmm_model.linear_slope_limiter == QbmmModelOptions::LinearSlopeLimiter::TvdMc
+                           ? RestartPayload::PlanarCapillaryLinearTvdMc
+                           : RestartPayload::PlanarCapillaryLinear;
+            return options.qbmm_model.velocity == QbmmModelOptions::Velocity::SuppliedPhaseSlip
+                       ? RestartPayload::PlanarCapillaryImplicitSlip
+                       : RestartPayload::PlanarCapillaryImplicit;
+        }
         if (qbmm_detail::uses_axial_kinetic_transport(options, mesh))
             return RestartPayload::CapillaryAxialKinetic;
         if (uses_qbmm_kinetic_transport(options.qbmm_model))
@@ -653,7 +668,7 @@ RestartWriter restart_pool_configuration(const Solver::Options& options,
 }
 
 RestartWriter restart_capillary_configuration(
-    const Solver::Options& options, std::span<const std::shared_ptr<const MixtureThermodynamics>> eos)
+    const Solver::Options& options, std::span<const std::shared_ptr<const MixtureThermodynamics>> eos, bool planar)
 {
     validate_qbmm_capillary_energy_basis(options.qbmm_capillary_energy_basis);
     RestartWriter header;
@@ -671,6 +686,13 @@ RestartWriter restart_capillary_configuration(
         header(Solver::balanced_kinetic_pressure_revision, Solver::forced_kinetic_thermal_revision);
     else if (uses_qbmm_linear_transport(options.qbmm_model))
         header(Solver::balanced_linear_pressure_revision, Solver::forced_linear_thermal_revision);
+    if (planar)
+    {
+        if (uses_qbmm_linear_transport(options.qbmm_model))
+            header(qbmm_planar_linear_transport_revision, qbmm_planar_forced_linear_restart_revision);
+        else
+            header(qbmm_planar_forced_implicit_restart_revision);
+    }
     return header;
 }
 
@@ -1179,9 +1201,11 @@ void validate_restart_physics(const Solver::Mesh& mesh, const Solver::Options& o
     check(state.thermodynamic_pressure >= options.minimum_pressure &&
               state.thermodynamic_pressure <= options.maximum_pressure,
         "QBMM restart uniform pressure is outside the configured bracket.");
-    std::vector<double> phase_volumes;
+    std::vector<double> phase_volumes, phase_viscosities;
     if (planar || initialize_kinetic)
         phase_volumes.resize(options.phase_roles.size());
+    if (planar && qbmm_detail::active_capillarity(options) && !options.mixture_dynamic_viscosity)
+        phase_viscosities.resize(options.phase_roles.size());
     std::vector<std::optional<QbmmCapillaryFamilyState>> capillary_states;
     if (retained_kinetic && qbmm_detail::active_capillarity(options))
         capillary_states.resize(options.phase_roles.size());
@@ -1226,6 +1250,13 @@ void validate_restart_physics(const Solver::Mesh& mesh, const Solver::Options& o
                 volume = solved.total_volume_m3;
                 energy = solved.total_internal_energy_J;
                 caloric = std::abs(phase.temperature * solved.dtotal_internal_energy_dT);
+                if (!phase_viscosities.empty())
+                {
+                    NativeSum viscosity;
+                    for (const auto& node : std::span(solved.nodes).first(solved.active_atoms))
+                        viscosity += (node.count * node.volume_m3 / volume) * node.point.dynamic_viscosity;
+                    phase_viscosities[a] = viscosity.value();
+                }
                 if (retained_kinetic)
                     capillary_states[a].emplace(std::move(solved));
             }
@@ -1236,6 +1267,8 @@ void validate_restart_physics(const Solver::Mesh& mesh, const Solver::Options& o
                 volume = mass / point.density;
                 energy = mass * point.internal_energy;
                 caloric = mass * phase.temperature * point.internal_energy_temperature;
+                if (!phase_viscosities.empty())
+                    phase_viscosities[a] = point.dynamic_viscosity;
             }
             if (retained_kinetic)
             {
@@ -1270,7 +1303,7 @@ void validate_restart_physics(const Solver::Mesh& mesh, const Solver::Options& o
             check(std::isfinite(total_mass * cell.velocity.component(component)),
                 "QBMM restart momentum is unrepresentable.");
         if (planar)
-            (void) effective_mixture_viscosity(options, cell.phases, phase_volumes, true);
+            (void) effective_mixture_viscosity(options, cell.phases, phase_volumes, true, phase_viscosities);
         if (initialize_kinetic)
             qbmm_native_law_detail::evaluate_kinetic_closure(options, mesh, cell, volume, phase_volumes,
                 qbmm_native_law_detail::kinetic_location(mesh, static_cast<LO>(c)));
@@ -1357,6 +1390,7 @@ std::vector<std::byte> LowMachMixtureSolver::serialize_qbmm_restart_impl(const P
     const bool explicit_family = kinetic || linear;
     const bool pool_conversion = d->options.qbmm_model.bulk_gas_conversion;
     const bool capillary = d->options.qbmm_model.capillarity;
+    const bool planar_capillary = capillary && motion;
     const bool count_only = d->options.qbmm_families.empty();
     const auto force = d->controller_active && !d->has_forced_family_provenance() &&
                                !(capillary && d->diagnostics.correctors > 0) &&
@@ -1405,7 +1439,8 @@ std::vector<std::byte> LowMachMixtureSolver::serialize_qbmm_restart_impl(const P
                 d->validate_planar_checkpoint_provenance(*motion);
                 check(motion->mesh_ptr().get() == d->mesh.get() && !motion->has_active_trial() &&
                           (!d->accepted_planar_motion || d->accepted_planar_motion == motion->d_authority) &&
-                          (!d->active_body_acceleration || planar_forced) && (!explicit_family || planar_linear),
+                          (!d->active_body_acceleration || planar_forced || planar_capillary) &&
+                          (!explicit_family || planar_linear),
                     "Planar QBMM restart requires its live idle motion authority and compatible force configuration.");
                 motion_configuration =
                     restart_planar_configuration_fingerprint(*motion, target_identity, target_revision);
@@ -1429,16 +1464,20 @@ std::vector<std::byte> LowMachMixtureSolver::serialize_qbmm_restart_impl(const P
             writer(qbmm_restart_magic, version);
             if (capillary)
             {
-                check(!motion && !wall_interval && !d->qbmm_legacy_default_only && (!force || signature),
-                    "QBMM capillary restart requires fixed geometry and matching force provenance.");
+                check((motion || !wall_interval) && !d->qbmm_legacy_default_only && (!force || signature),
+                    "QBMM capillary restart requires matching geometry and force provenance.");
                 writer(static_cast<std::uint64_t>(type));
-                const auto header = restart_capillary_configuration(d->options, d->eos);
+                const auto header = restart_capillary_configuration(d->options, d->eos, planar_capillary);
                 capillary_configuration = restart_checksum(header.bytes);
                 writer.bytes.insert(writer.bytes.end(), header.bytes.begin(), header.bytes.end());
                 writer(force.has_value());
                 if (force)
                 {
-                    validate_forced_family_impulses(*force, d->diagnostics, state, forced_interval);
+                    if (planar_capillary)
+                        validate_planar_restart_force_interval(
+                            *force, d->diagnostics, state, forced_interval, wall_interval);
+                    else
+                        validate_forced_family_impulses(*force, d->diagnostics, state, forced_interval);
                     writer(*force);
                 }
                 else
@@ -1500,7 +1539,7 @@ std::vector<std::byte> LowMachMixtureSolver::serialize_qbmm_restart_impl(const P
                 restart_forced_family_impulses(writer, d->diagnostics, forced_interval, force.has_value());
             }
             writer(restart_partition_fingerprint(mesh));
-            if (axial_kinetic || capillary)
+            if (axial_kinetic || (capillary && !planar_capillary))
                 writer(restart_ordered_maps_fingerprint(mesh));
             if (motion)
                 writer(motion_configuration, restart_ordered_maps_fingerprint(mesh), surface);
@@ -1706,6 +1745,7 @@ void LowMachMixtureSolver::restore_qbmm_restart_impl(std::span<const std::byte> 
     const bool linear = uses_qbmm_linear_transport(d->options.qbmm_model);
     const bool explicit_family = kinetic || linear;
     const bool capillary = d->options.qbmm_model.capillarity;
+    const bool planar_capillary = capillary && motion;
     const auto configured_type =
         configured_restart_payload(d->options, mesh, motion != nullptr, d->active_body_acceleration.has_value());
     const bool pool_conversion = d->options.qbmm_model.bulk_gas_conversion;
@@ -1746,7 +1786,8 @@ void LowMachMixtureSolver::restore_qbmm_restart_impl(std::span<const std::byte> 
                 d->validate_planar_controller_authority(*motion);
                 check(motion->mesh_ptr().get() == d->mesh.get() && !motion->has_active_trial() &&
                           (!d->accepted_planar_motion || d->accepted_planar_motion == motion->d_authority) &&
-                          (!d->active_body_acceleration || planar_forced) && (!explicit_family || planar_linear) &&
+                          (!d->active_body_acceleration || planar_forced || planar_capillary) &&
+                          (!explicit_family || planar_linear) &&
                           d->logical_geometry != std::numeric_limits<std::uint64_t>::max(),
                     "Planar QBMM restart requires its live idle motion authority and compatible force configuration.");
                 motion_configuration =
@@ -1770,8 +1811,7 @@ void LowMachMixtureSolver::restore_qbmm_restart_impl(std::span<const std::byte> 
                 "QBMM restart payload is incompatible with the receiving geometry or transport mode.");
             if (capillary)
             {
-                check(!motion, "QBMM capillary restart requires fixed geometry.");
-                const auto header = restart_capillary_configuration(d->options, d->eos);
+                const auto header = restart_capillary_configuration(d->options, d->eos, planar_capillary);
                 reader.expect_bytes(header.bytes, "QBMM restart capillary basis, laws or physical providers differ.");
                 capillary_configuration = restart_checksum(header.bytes);
                 bool has_force = false;
@@ -1853,7 +1893,7 @@ void LowMachMixtureSolver::restore_qbmm_restart_impl(std::span<const std::byte> 
             }
             else
                 reader.expect(restart_partition_fingerprint(mesh), "QBMM restart mesh geometry or partition differs.");
-            if (axial_kinetic || capillary)
+            if (axial_kinetic || (capillary && !planar_capillary))
                 reader.expect(restart_ordered_maps_fingerprint(mesh), "QBMM restart ordered native maps differ.");
             reader.expect(restart_schema_fingerprint(d->options, d->eos), "QBMM restart phase or EOS schema differs.");
             const auto& catalog = d->eos.front()->catalog();
@@ -2052,7 +2092,7 @@ void LowMachMixtureSolver::restore_qbmm_restart_impl(std::span<const std::byte> 
             }
             const auto summary_remaining = reader.remaining_size();
             restart_diagnostics(reader, statistics, phases, species, version, type);
-            if (planar_forced)
+            if (planar_forced || (planar_capillary && statistics.body_acceleration_m_per_s2))
                 validate_planar_restart_force_interval(
                     *statistics.body_acceleration_m_per_s2, statistics, candidate, forced_interval, wall_interval);
             else if (statistics.body_acceleration_m_per_s2)
@@ -2214,7 +2254,7 @@ void LowMachMixtureSolver::restore_qbmm_restart_impl(std::span<const std::byte> 
         auto accepted_frame = capture_planar_motion_frame(*motion, planar_forced);
         try
         {
-            motion->stage_restart_geometry(surface, planar_forced || d->preserves_planar_trial());
+            motion->stage_restart_geometry(surface, accepted_frame.preserve);
             collective_detail::collective_local_validation(mesh, "Planar QBMM restart physical state",
                 [&]
                 {
