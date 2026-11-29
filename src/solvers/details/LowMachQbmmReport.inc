@@ -700,7 +700,7 @@ LowMachMixtureSolver::QbmmReport LowMachMixtureSolver::qbmm_report_impl(const Tr
             report.pool_conversion = diagnostics.pool_conversion;
             if (diagnostics.correctors > 0)
             {
-                auto& convergence = report.convergence.emplace();
+                auto& convergence = report.convergence.emplace(QbmmConvergenceReport{});
                 convergence.correctors = diagnostics.correctors;
                 convergence.source_evaluations = diagnostics.source_evaluations;
                 convergence.maximum_event_residual = diagnostics.maximum_event_residual;

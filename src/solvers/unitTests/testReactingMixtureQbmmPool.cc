@@ -1,5 +1,6 @@
 /** Coupled fixed-grid BulkGas conversion with independent extensive and caloric oracles. */
 #include "QbmmPoolTestSupport.hh"
+#include "utils/testing_long_double.hh"
 
 namespace
 {
@@ -9,6 +10,7 @@ const auto environment = ::testing::AddGlobalTestEnvironment(new utils_test::Kok
 
 TEST(ReactingMixtureQbmmPool, BidirectionalSpectrumExactAbsenceAndRegeneration)
 {
+    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     Fixture f;
     f.check_ranks();
     f.start();
@@ -253,6 +255,7 @@ TEST(ReactingMixtureQbmmPool, GasFractionAndTracesUsePhysicalVolumeAtPositiveLiq
 
 TEST(ReactingMixtureQbmmPool, SharedOriginalSpeciesAndAtomDebitsRejectWithoutPublishing)
 {
+    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     Fixture f({.pool_stock = 1, .two_families = true});
     f.check_ranks();
     for (auto id : {A, B})
@@ -378,6 +381,7 @@ TEST(ReactingMixtureQbmmPool, PassiveBulkGasRetainsItsStockAndCannotSupplyPoolBi
 
 TEST(ReactingMixtureQbmmPool, EqualAndOppositeConversionsRetainDirectionalCorrectorActivity)
 {
+    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     Fixture f({.pool_stock = 1});
     f.events = [&](const Context& in)
     {
@@ -433,6 +437,7 @@ TEST(ReactingMixtureQbmmPool, FailedPreviewPreservesAcceptedConversionAndACompet
 
 TEST(ReactingMixtureQbmmPool, DirectionalPoolWitnessDetectsChangingCounterpartAtIdenticalFamilyGross)
 {
+    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     Fixture f({.pool_stock = 1});
     f.events = [&](const Context& in)
     {

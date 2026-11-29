@@ -1253,7 +1253,7 @@ struct SourceEngine
                 if (auto& receipt = result.cells[p])
                 {
                     if (!cells[p])
-                        cells[p].emplace();
+                        cells[p].emplace(LowMachMixtureSolver::QbmmSourceReceipt{});
                     auto& total = *cells[p];
                     for (auto& event : receipt->events)
                         total.events.push_back(std::move(event));

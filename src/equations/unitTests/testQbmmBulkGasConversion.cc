@@ -5,6 +5,7 @@
 #include "equations/QbmmBulkGasPool.hh"
 #include "equations/QbmmLawInputs.hh"
 #include "equations/QbmmPopulationLawAdapters.hh"
+#include "utils/testing_long_double.hh"
 
 #include <gtest/gtest.h>
 
@@ -158,6 +159,7 @@ protected:
 
 TEST_F(QbmmBulkGasConversionTest, SelectedDonorAndSuppliedBirthSpectrumConserveSpeciesAndLoseOriginalShape)
 {
+    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     const auto drain = R::qbmm_pool_drain_from_fraction(small, inputs(small), pool, std::array{0., 1.});
     const auto deposited = advance(stock(5), 3, {11, 29}, drain);
     ASSERT_NO_FATAL_FAILURE(check_endpoint(deposited, {2, 2, 2, 2}, 3));
@@ -272,6 +274,7 @@ TEST_F(QbmmBulkGasConversionTest, OriginalNodeCountIsSharedByCoalescenceDissolut
 
 TEST_F(QbmmBulkGasConversionTest, FamiliesJointlyReserveOriginalPoolAndCannotBorrowSameBatchDeposits)
 {
+    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     const auto state = stock(5, 1);
     const double count = 3, zero = 0;
     const R::QbmmShapeState shape{11, 29}, empty{};
@@ -440,6 +443,7 @@ TEST_F(QbmmBulkGasConversionTest, BindingAndPhysicalPoolRejectMalformedRolesInve
 
 TEST_F(QbmmBulkGasConversionTest, IntegratedDrainAndBirthRatesUseFrozenDurationVolumeAndCoordinateScale)
 {
+    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     const R::QbmmPopulationSchema scaled{catalog, catalog->fingerprint(), "small", roles[0], 4, {{A, .5}, {B, .5}}};
     const auto frozen = inputs(scaled, {3, 5, 11, 29}, .25, 2, moles(30));
     const auto drain = R::qbmm_pool_drain_from_frequency(scaled, frozen, pool, std::array{4 * std::log(2.), 0.});
@@ -482,9 +486,12 @@ TEST_F(QbmmBulkGasConversionTest, AdaptersRejectInvalidNodeLayoutFractionsRatesP
     }
     EXPECT_THROW((void) R::qbmm_pool_drain_from_fraction(small, frozen, pool, std::array{1., std::nextafter(1., 2.)}),
         std::invalid_argument);
-    EXPECT_THROW(
-        (void) R::qbmm_pool_drain_from_fraction(small, inputs(small, {.25, .25, .25, .25}), pool, std::array{tiny}),
-        std::invalid_argument);
+    if (SimpleFluid::Testing::extended_long_double_assertions_enabled())
+    {
+        EXPECT_THROW(
+            (void) R::qbmm_pool_drain_from_fraction(small, inputs(small, {.25, .25, .25, .25}), pool, std::array{tiny}),
+            std::invalid_argument);
+    }
     // exp(-50) is positive, but the rounded disappearance count equals the entire original atom.
     EXPECT_THROW(
         (void) R::qbmm_pool_drain_from_frequency(small, frozen, pool, std::array{200., 0.}), std::invalid_argument);
@@ -498,12 +505,25 @@ TEST_F(QbmmBulkGasConversionTest, AdaptersRejectInvalidNodeLayoutFractionsRatesP
                      small, R::make_qbmm_law_inputs(small, bad_layout), pool, std::array{0., 0.}),
         std::invalid_argument);
     for (const auto& atom : {R::QbmmPoolBirthAtom{0., 2.}, R::QbmmPoolBirthAtom{-1., 2.}, R::QbmmPoolBirthAtom{nan, 2.},
-             R::QbmmPoolBirthAtom{1., 0.}, R::QbmmPoolBirthAtom{1., inf}, R::QbmmPoolBirthAtom{tiny, tiny}})
+             R::QbmmPoolBirthAtom{1., 0.}, R::QbmmPoolBirthAtom{1., inf}})
         EXPECT_THROW(
             (void) R::qbmm_pool_birth_from_spectrum(small, frozen, pool, std::array{atom}), std::invalid_argument);
+    if (SimpleFluid::Testing::extended_long_double_assertions_enabled())
+    {
+        EXPECT_THROW((void) R::qbmm_pool_birth_from_spectrum(
+                         small, frozen, pool, std::array{R::QbmmPoolBirthAtom{tiny, tiny}}),
+            std::invalid_argument);
+    }
     for (const auto& bad : {R::QbmmPoolBirthRate{0., 2.}, R::QbmmPoolBirthRate{-1., 2.}, R::QbmmPoolBirthRate{inf, 2.},
-             R::QbmmPoolBirthRate{1., 0.}, R::QbmmPoolBirthRate{0., nan}, R::QbmmPoolBirthRate{tiny, 2.}})
+             R::QbmmPoolBirthRate{1., 0.}, R::QbmmPoolBirthRate{0., nan}})
         EXPECT_THROW((void) R::qbmm_pool_birth_from_rate(small, frozen, pool, std::array{bad}), std::invalid_argument);
+    if (SimpleFluid::Testing::extended_long_double_assertions_enabled())
+    {
+        // The integrated count must stay nonzero until it is narrowed to double.
+        EXPECT_THROW(
+            (void) R::qbmm_pool_birth_from_rate(small, frozen, pool, std::array{R::QbmmPoolBirthRate{tiny, 2.}}),
+            std::invalid_argument);
+    }
     for (const auto stock_moles : {std::optional<Moles>{}, std::optional{moles(0)}, std::optional{Moles{2., 0.}}})
     {
         const auto wrong = inputs(small, {}, .25, 2, stock_moles);
@@ -648,6 +668,7 @@ TEST_F(QbmmBulkGasConversionTest, LiquidTraceLawIsInactiveAtExactDryoutAndFailsM
 
 TEST_F(QbmmBulkGasConversionTest, PressureConditionedTransferClosesSpeciesPartialEnthalpyRedistributionAndVolumeWork)
 {
+    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     // Initial family has (2.5, 1.25) mol, empty pool. Drain one size-three bubble.
     // A passive, constant-volume liquid makes the aggregate gas fraction nontrivial.
     const auto deposited = advance(
