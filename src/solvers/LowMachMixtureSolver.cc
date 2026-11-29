@@ -1,7 +1,6 @@
 /** @file LowMachMixtureSolver.cc
  * @brief Conservative native mixture transport, thermodynamic closure and immutable advancement.
  */
-#include "solvers/LowMachMixtureSolver.hh"
 #include "FVM/CarrierTransportPlan.hh"
 #include "FVM/CellOperators.hh"
 #include "FVM/TransportSystem.hh"
@@ -10,15 +9,16 @@
 #include "equations/EquationValidation.hh"
 #include "equations/VariableDensityMomentumEquation.hh"
 #include "equations/details/PressureConditionedThermalResolution.hh"
-#include "equations/details/QbmmReportNumber.hh"
 #include "solvers/details/LowMachConditionedThermal.hh"
 #include "solvers/details/LowMachFourierThermal.hh"
+#include "solvers/details/LowMachMixtureSolverInternal.hh"
 #include "solvers/details/LowMachQbmmCapillaryRecovery.hh"
 #include "solvers/details/LowMachQbmmControllerRestart.hh"
 #include "solvers/details/LowMachQbmmKineticTransport.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
 #include "solvers/details/LowMachQbmmLinearTransport.hh"
 #include "solvers/details/LowMachQbmmPoolGross.hh"
+#include "solvers/details/LowMachQbmmRestart.hh"
 #include "solvers/details/LowMachQbmmState.hh"
 #include "solvers/details/LowMachQbmmTransport.hh"
 #include "solvers/details/LowMachSourceStage.hh"
@@ -32,7 +32,6 @@
 #include <cmath>
 #include <exception>
 #include <limits>
-#include <numbers>
 #include <numeric>
 #include <set>
 #include <sstream>
@@ -42,35 +41,69 @@
 
 namespace SimpleFluid::Reacting
 {
+namespace low_mach_detail
+{
+double effective_mixture_viscosity(const Solver::Options& options, std::span<const PhaseThermalState> phases,
+    std::span<const double> volumes, bool inviscid_required, std::span<const double> recovered_viscosities)
+{
+    double viscosity = 0;
+    if (options.mixture_dynamic_viscosity)
+        viscosity = options.mixture_dynamic_viscosity(phases, volumes);
+    else
+    {
+        size_t populated = 0;
+        for (size_t a = 0; a < phases.size(); ++a)
+            if (volumes[a] > 0)
+            {
+                const auto& phase = phases[a];
+                const double phase_viscosity =
+                    recovered_viscosities.empty()
+                        ? phase.thermodynamics->evaluate(phase.temperature, phase.absolute_pressure, fractions(phase))
+                              .dynamic_viscosity
+                        : recovered_viscosities[a];
+                if (++populated == 1)
+                    viscosity = phase_viscosity;
+                else
+                    check(phase_viscosity == 0 && viscosity == 0,
+                        "Multiphase viscous flow requires a supplied mixture-viscosity closure.");
+            }
+    }
+    check(std::isfinite(viscosity) && viscosity >= 0, "Invalid supplied mixture viscosity.");
+    if (inviscid_required)
+        check(viscosity == 0., "Prescribed closed ALE requires an inviscid/slip wall policy.");
+    return viscosity;
+}
+} // namespace low_mach_detail
 namespace
 {
-using Solver = LowMachMixtureSolver;
-using LO = Solver::Pack::local_ordinal_type;
-using GO = Solver::Pack::global_ordinal_type;
-using ScalarField = Solver::Traits::scalar_cell_type;
-using VectorField = Solver::Traits::vector_cell_type;
-using FaceField = Solver::Traits::scalar_face_type;
-std::uint64_t restart_forced_physical_fingerprint(const Solver::Options& options,
-    std::span<const std::shared_ptr<const MixtureThermodynamics>> eos, QbmmModelOptions::FamilyTransport transport,
-    bool axial_kinetic = false);
+using low_mach_detail::acceleration_components;
+using low_mach_detail::acceleration_vector;
+using low_mach_detail::add_product;
+using low_mach_detail::check;
+using low_mach_detail::effective_mixture_viscosity;
+using low_mach_detail::FaceField;
+using low_mach_detail::fractions;
+using low_mach_detail::fused;
+using low_mach_detail::GO;
+using low_mach_detail::LO;
+using low_mach_detail::NativeSum;
+using low_mach_detail::phase_mass;
+using low_mach_detail::ScalarField;
+using low_mach_detail::Solver;
+using low_mach_detail::VectorField;
+using qbmm_restart_detail::restart_forced_physical_fingerprint;
+using qbmm_restart_detail::RestartHash;
 
-void check(bool valid, const char* message)
-{
-    if (!valid)
-        throw std::invalid_argument(message);
-}
 /** Resolve the default identity exactly once so every rank sees the same carrier key. */
 FVM::CarrierId resolved_carrier_identity(const Solver::PhaseRoleDescriptor& role, std::size_t phase_index)
 {
     switch (role.role)
     {
         case Solver::PhaseRole::BulkLiquid:
-            return FVM::CarrierId{
-                FVM::CarrierKind::Liquid,
+            return FVM::CarrierId{FVM::CarrierKind::Liquid,
                 role.identity.empty() ? "liquid_" + std::to_string(phase_index) : role.identity};
         case Solver::PhaseRole::BulkGas:
-            return FVM::CarrierId{
-                FVM::CarrierKind::BulkGas,
+            return FVM::CarrierId{FVM::CarrierKind::BulkGas,
                 role.identity.empty() ? "bulk_gas_" + std::to_string(phase_index) : role.identity};
         case Solver::PhaseRole::DispersedGas:
             return FVM::CarrierId{FVM::CarrierKind::Population, role.identity};
@@ -126,43 +159,17 @@ std::optional<Solver::GrossResidualWitness> select_gross_residual_winner(const T
         .fourier_stage = face_present ? std::optional<size_t>(static_cast<size_t>(stage_index)) : std::nullopt,
         .channel_metadata = {static_cast<Solver::GrossResidualStage>(stage), static_cast<size_t>(stage_index),
             direction(slot_direction)},
-        .channel = static_cast<size_t>(channel), .current_direction = direction(now_direction),
-        .previous_direction = direction(old_direction), .current_packet = now, .previous_packet = old, .scale = scale,
-        .relative_tolerance = tolerance, .current_decrease = now_decrease, .current_increase = now_increase,
-        .previous_decrease = old_decrease, .previous_increase = old_increase};
-}
-
-std::optional<std::array<double, 3>> acceleration_components(const std::optional<Solver::Vector>& acceleration)
-{
-    if (!acceleration)
-        return std::nullopt;
-    return std::array<double, 3>{acceleration->x, acceleration->y, acceleration->z};
-}
-
-std::optional<Solver::Vector> acceleration_vector(const std::optional<std::array<double, 3>>& acceleration)
-{
-    if (!acceleration)
-        return std::nullopt;
-    return Solver::Vector(*acceleration);
-}
-
-using NativeSum = detail::CompensatedSum<double>;
-
-double fused(double a, double b, double c)
-{
-#if defined(__GNUC__) && defined(__FMA__)
-    return __builtin_fma(a, b, c);
-#else
-    return std::fma(a, b, c);
-#endif
-}
-
-void add_product(NativeSum& sum, double a, double b)
-{
-    const double product = a * b;
-    sum += product;
-    if (std::isfinite(product))
-        sum += fused(a, b, -product);
+        .channel = static_cast<size_t>(channel),
+        .current_direction = direction(now_direction),
+        .previous_direction = direction(old_direction),
+        .current_packet = now,
+        .previous_packet = old,
+        .scale = scale,
+        .relative_tolerance = tolerance,
+        .current_decrease = now_decrease,
+        .current_increase = now_increase,
+        .previous_decrease = old_decrease,
+        .previous_increase = old_increase};
 }
 
 std::optional<size_t> axial_column(const Solver::Mesh& mesh, const Solver::Vector& gravity)
@@ -389,58 +396,11 @@ double balanced_pressure_residual(double pressure_difference, double mean_densit
     return pressure_difference - mean_density * acceleration.dot(direction);
 }
 
-double phase_mass(const PhaseThermalState& phase)
-{
-    double mass = 0;
-    for (size_t s = 0; s < phase.moles.size(); ++s)
-        mass += phase.moles[s] * phase.thermodynamics->catalog().species()[s].molarMass;
-    return mass;
-}
 Solver::Vector stored_drift_momentum(const Solver::CellState& cell, size_t phase, double mass)
 {
     if (!cell.qbmm_kinetic_closure.empty() && cell.qbmm_kinetic_closure[phase])
         return cell.qbmm_kinetic_closure[phase]->drift_momentum;
     return cell.drift_velocity[phase] * mass;
-}
-
-std::vector<double> fractions(const PhaseThermalState& phase)
-{
-    const double n = std::accumulate(phase.moles.begin(), phase.moles.end(), 0.0);
-    auto x = phase.moles;
-    for (double& value : x)
-        value = n > 0 ? value / n : 0;
-    return x;
-}
-
-double effective_mixture_viscosity(const Solver::Options& options, std::span<const PhaseThermalState> phases,
-    std::span<const double> volumes, bool inviscid_required, std::span<const double> recovered_viscosities = {})
-{
-    double viscosity = 0;
-    if (options.mixture_dynamic_viscosity)
-        viscosity = options.mixture_dynamic_viscosity(phases, volumes);
-    else
-    {
-        size_t populated = 0;
-        for (size_t a = 0; a < phases.size(); ++a)
-            if (volumes[a] > 0)
-            {
-                const auto& phase = phases[a];
-                const double phase_viscosity =
-                    recovered_viscosities.empty()
-                        ? phase.thermodynamics->evaluate(phase.temperature, phase.absolute_pressure, fractions(phase))
-                              .dynamic_viscosity
-                        : recovered_viscosities[a];
-                if (++populated == 1)
-                    viscosity = phase_viscosity;
-                else
-                    check(phase_viscosity == 0 && viscosity == 0,
-                        "Multiphase viscous flow requires a supplied mixture-viscosity closure.");
-            }
-    }
-    check(std::isfinite(viscosity) && viscosity >= 0, "Invalid supplied mixture viscosity.");
-    if (inviscid_required)
-        check(viscosity == 0., "Prescribed closed ALE requires an inviscid/slip wall policy.");
-    return viscosity;
 }
 
 double energy_sum(const Solver::CellState& cell)
@@ -745,1128 +705,1024 @@ void LowMachMixtureSolver::require_uniform_advancement(const Mesh& mesh, Advance
     collective_detail::require_uniform_value(mesh, static_cast<int>(operation), "Low-Mach advancement operation");
 }
 
-struct SIMPLEFLUID_SOLVERS_LOCAL PlanarWallInterval
+void LowMachMixtureSolver::ALEGeometryCertificate::validate_maps(const Mesh& mesh) const
 {
-    double old_surface = 0, new_surface = 0, time_step = 0;
-};
-
-struct SIMPLEFLUID_SOLVERS_LOCAL ForcedFamilyInterval
-{
-    double old_time = 0, time_step = 0;
-    Solver::Vector local_body{}, local_other{}, local_external{};
-};
-
-struct LowMachMixtureSolver::ALEGeometryCertificate
-{
-    struct OwnerIdentity
+    check(geometry_identity == mesh.geometry_identity() && cell_ids.size() == mesh.num_local_cells() &&
+              cell_geometry_ids.size() == cell_ids.size() && face_ids.size() == mesh.num_faces() &&
+              face_geometry_ids.size() == face_ids.size(),
+        "Planar geometry certificate maps differ from the live geometry.");
+    for (size_t c = 0; c < cell_ids.size(); ++c)
     {
-    };
-    std::shared_ptr<const OwnerIdentity> owner;
-    PlanarMotion::Authority motion_identity;
-    const void* geometry_identity = nullptr;
-    PlanarMotion::StateSnapshot source;
-    std::uint64_t logical_geometry = 0;
-    std::uint64_t old_geometry_epoch = 0, new_geometry_epoch = 0;
-    double target_surface = 0, time_step = 0;
-    std::vector<double> old_volumes, new_volumes, swept_flux;
-    std::vector<Pack::global_ordinal_type> cell_ids, face_ids, cell_geometry_ids, face_geometry_ids;
-
-    void validate_maps(const Mesh& mesh) const
+        const LO cell = static_cast<LO>(c);
+        check(cell_ids[c] == mesh.cell_global_id(cell) && cell_geometry_ids[c] == mesh.cell_geometry_global_id(cell),
+            "Planar cell maps changed.");
+    }
+    for (size_t f = 0; f < face_ids.size(); ++f)
     {
-        check(geometry_identity == mesh.geometry_identity() && cell_ids.size() == mesh.num_local_cells() &&
-                  cell_geometry_ids.size() == cell_ids.size() && face_ids.size() == mesh.num_faces() &&
-                  face_geometry_ids.size() == face_ids.size(),
-            "Planar geometry certificate maps differ from the live geometry.");
-        for (size_t c = 0; c < cell_ids.size(); ++c)
+        const LO face = static_cast<LO>(f);
+        check(face_ids[f] == mesh.face_global_id(face) && face_geometry_ids[f] == mesh.face_geometry_global_id(face),
+            "Planar face maps changed.");
+    }
+}
+
+bool LowMachMixtureSolver::Implementation::requires_matching_qbmm_controller() const noexcept
+{
+    return needs_restart_controller || has_forced_family_provenance() || has_tvd_mc_controller_history() ||
+           (options.qbmm_model.capillarity && accepted_qbmm_controller) ||
+           (options.qbmm_bulk_gas_pool && diagnostics.correctors > 0) ||
+           (accepted_qbmm_controller && diagnostics.kinetic_substeps > 0 &&
+               qbmm_detail::uses_axial_kinetic_transport(options, *mesh));
+}
+
+void LowMachMixtureSolver::Implementation::validate_forced_linear_geometry() const
+{
+    if (forced_linear_geometry_validated || !uses_qbmm_linear_transport(options.qbmm_model))
+        return;
+    if (const auto* layered = std::get_if<Mesh::SemiStructuredPtr>(&mesh->variant()))
+        qbmm_explicit_detail::validate_cylindrical_base(**layered);
+    forced_linear_geometry_validated = true;
+}
+
+void LowMachMixtureSolver::Implementation::validate_planar_controller_authority(const PlanarMotion& motion) const
+{
+    check(!active_qbmm_controller || active_controller_motion == motion.d_authority,
+        "The reacting controller is bound to different geometry or motion authority.");
+    check(active_qbmm_controller || !accepted_qbmm_controller || accepted_planar_motion == motion.d_authority,
+        "Fixed reacting QBMM history requires a configured planar controller before moving replay.");
+}
+
+void LowMachMixtureSolver::Implementation::validate_planar_checkpoint_provenance(const PlanarMotion& motion) const
+{
+    const bool standalone_capillary = options.qbmm_model.capillarity && !accepted_qbmm_controller &&
+                                      (!qbmm_publication || !qbmm_publication->controller_diagnostics);
+    check((options.qbmm_families.empty() && !has_forced_family_provenance()) || diagnostics.correctors == 0 ||
+              (accepted_planar_motion == motion.d_authority &&
+                  (standalone_capillary || accepted_qbmm_controller == checkpoint_controller())),
+        "Planar QBMM checkpoint requires an interval accepted by its matching motion and source authority.");
+}
+
+void LowMachMixtureSolver::Implementation::clear_initialization_provenance() noexcept
+{
+    accepted_qbmm_controller.reset();
+    accepted_count_only_body_acceleration.reset();
+    count_only_force_provenance_recorded = false;
+    explicit_family_force_recorded = false;
+    needs_restart_controller = false;
+    qbmm_legacy_default_only = false;
+}
+
+Solver::Options LowMachMixtureSolver::Implementation::validate_mesh_options(const Mesh& mesh, Options options)
+{
+    // Reject incomplete owned incidences collectively before constructing caches that traverse them.
+    collective_detail::collective_local_validation(mesh, "Low-Mach mixture mesh capability",
+        [&] { qbmm_detail::validate_capability(options, mesh, false, {}, false); });
+    collective_detail::require_uniform_value(
+        mesh, static_cast<int>(options.qbmm_model.linear_slope_limiter), "Native QBMM linear slope limiter");
+    return options;
+}
+
+LowMachMixtureSolver::Implementation::Implementation(
+    SP<const Mesh> grid, std::vector<std::shared_ptr<const MixtureThermodynamics>> providers, Options controls)
+    : mesh(EquationValidation::require_non_null_mesh(std::move(grid), "LowMachMixtureSolver")),
+      eos(std::move(providers)), options(validate_mesh_options(*mesh, std::move(controls))),
+      rho(mesh, "mixture_density"), old_rho(mesh, "accepted_density"), mu(mesh, "mixture_dynamic_viscosity"),
+      mechanical_pressure(mesh, "mechanical_pressure"), old_scalar(mesh, "mixture_transport_old"),
+      scalar(mesh, "mixture_transport_trial"), unit(mesh, 1.0, "mixture_unit_weight"),
+      zero(mesh, 0.0, "mixture_no_diffusion"), published_rho(mesh, "accepted_mixture_density"),
+      u(mesh, "continuous_velocity"), old_u(mesh, "accepted_continuous_velocity"),
+      pressure_gradient(mesh, "mechanical_pressure_gradient"), published_u(mesh, "accepted_velocity"),
+      flux(mesh, 0.0, "accepted_volume_flux"), trial_flux(mesh, 0.0, "trial_volume_flux"),
+      mass_flux(mesh, 0.0, "actual_mass_flux"), geometry(*mesh), gradient_cache(mesh), momentum(mesh),
+      pressure(std::in_place, mesh)
+{
+    collective_detail::collective_local_validation(*mesh, "Low-Mach mixture options",
+        [&]
         {
-            const LO cell = static_cast<LO>(c);
-            check(
-                cell_ids[c] == mesh.cell_global_id(cell) && cell_geometry_ids[c] == mesh.cell_geometry_global_id(cell),
-                "Planar cell maps changed.");
-        }
-        for (size_t f = 0; f < face_ids.size(); ++f)
-        {
-            const LO face = static_cast<LO>(f);
-            check(
-                face_ids[f] == mesh.face_global_id(face) && face_geometry_ids[f] == mesh.face_geometry_global_id(face),
-                "Planar face maps changed.");
-        }
-    }
-};
-
-struct LowMachMixtureSolver::QbmmPublication
-{
-    QbmmStateOrigin origin = QbmmStateOrigin::Corrector;
-    QbmmReceiptHistory history = QbmmReceiptHistory::NoInterval;
-    std::optional<std::uint64_t> archived_generation;
-    std::uint64_t shape_diagnostics_version = 3; ///< v2 records shape sources, v3 adds shape transport.
-    std::shared_ptr<const QbmmIntervalReport> interval;
-    std::optional<QbmmBalances> balances;
-    std::optional<PlanarWallInterval> planar_wall_interval;
-    std::optional<ForcedFamilyInterval> forced_family_interval;
-    std::shared_ptr<const ReactingMixtureCoupler::Diagnostics> controller_diagnostics;
-    std::vector<std::vector<double>> capillary_advected_material_volumes; ///< Owned cells in physical phase order.
-};
-
-struct LowMachMixtureSolver::Implementation
-{
-    SP<const Mesh> mesh;
-    std::shared_ptr<const ALEGeometryCertificate::OwnerIdentity> planar_owner;
-    std::vector<std::shared_ptr<const MixtureThermodynamics>> eos;
-    Options options;
-    State accepted;
-    Diagnostics diagnostics;
-    std::shared_ptr<const QbmmPublication> qbmm_publication;
-    std::optional<std::uint64_t> active_qbmm_controller, accepted_qbmm_controller;
-    PlanarMotion::Authority active_controller_motion; ///< With a controller stamp, empty denotes fixed geometry.
-    std::optional<std::array<double, 3>> active_body_acceleration, accepted_count_only_body_acceleration;
-    bool count_only_force_provenance_recorded = false;
-    bool explicit_family_force_recorded = false;
-    mutable bool forced_linear_geometry_validated = false;
-    bool needs_restart_controller = false;
-    bool qbmm_legacy_default_only = false, active_legacy_compatible = true;
-    bool initialized = false, controller_active = false;
-    bool has_forced_family_provenance() const noexcept
+            check(std::isfinite(options.minimum_pressure) && std::isfinite(options.maximum_pressure) &&
+                      std::isfinite(options.volume_relative_tolerance) &&
+                      std::isfinite(options.conservation_relative_tolerance) &&
+                      std::isfinite(options.continuity_tolerance) && options.continuity_tolerance > 0,
+                "Low-Mach physical tolerances and pressure bounds must be finite and positive.");
+            check(std::isfinite(options.source_relative_tolerance) && options.source_relative_tolerance > 0 &&
+                      std::isfinite(options.thermal_relative_tolerance) && options.thermal_relative_tolerance > 0,
+                "Source/thermal corrector tolerances must be finite and positive.");
+            check(!eos.empty() && options.minimum_pressure > 0 && options.maximum_pressure > options.minimum_pressure &&
+                      options.maximum_correctors > 0 && options.maximum_pressure_iterations > 0 &&
+                      options.volume_relative_tolerance > 0 && options.conservation_relative_tolerance > 0,
+                "Low-Mach mixture options/providers are incomplete.");
+            check(options.maximum_caloric_seed_evaluations > 0 && options.maximum_caloric_seed_evaluations <= 4096,
+                "Caloric seed-search budget must be between 1 and 4096.");
+            if (options.caloric_domain_provider)
+                check(!options.caloric_domain_provider->identity.empty() &&
+                          options.caloric_domain_provider->identity.size() <=
+                              static_cast<size_t>(std::numeric_limits<int>::max()) &&
+                          options.caloric_domain_provider->revision > 0 &&
+                          bool(options.caloric_domain_provider->evaluate),
+                    "Caloric domain provider identity/revision/callback is invalid.");
+            check(options.thermal_mode == PhaseThermalMode::Equilibrium ||
+                      options.thermal_mode == PhaseThermalMode::SeparatePhaseTemperatures,
+                "Unknown low-Mach phase thermal mode.");
+            check(eos.front() != nullptr, "Null mixture EOS.");
+            for (const auto& provider : eos)
+                check(provider && &provider->catalog() == &eos.front()->catalog() &&
+                          provider->energy_convention() == eos.front()->energy_convention(),
+                    "Every low-Mach phase must share catalog and caloric formation convention.");
+            if (options.phase_roles.empty())
+                for (const auto& provider : eos)
+                    options.phase_roles.push_back(
+                        {provider->kind() == EOSKind::Liquid ? PhaseRole::BulkLiquid : PhaseRole::BulkGas, {}});
+            check(options.phase_roles.size() == eos.size(), "Physical phase-role schema must match EOS phases.");
+            std::set<std::string> explicit_identities;
+            std::set<FVM::CarrierId> carriers;
+            for (size_t a = 0; a < eos.size(); ++a)
+            {
+                const auto& role = options.phase_roles[a];
+                check(role.role == PhaseRole::BulkLiquid || role.role == PhaseRole::BulkGas ||
+                          role.role == PhaseRole::DispersedGas,
+                    "Unknown physical phase role.");
+                check((role.role == PhaseRole::BulkLiquid) == (eos[a]->kind() == EOSKind::Liquid),
+                    "Physical phase role/EOS kind mismatch.");
+                const auto carrier = resolved_carrier_identity(role, a);
+                check(role.identity.size() <= static_cast<size_t>(std::numeric_limits<int>::max()) &&
+                          (role.role != PhaseRole::DispersedGas || !role.identity.empty()) &&
+                          (role.identity.empty() || explicit_identities.insert(role.identity).second) &&
+                          carriers.insert(carrier).second,
+                    "Physical phase identities must resolve to unique carrier identities; "
+                    "dispersed identities must be explicit.");
+            }
+            qbmm_detail::validate_configuration(options, eos);
+            if (qbmm_detail::uses_axial_kinetic_transport(options, *mesh))
+                for (auto& law : options.qbmm_node_slip_laws)
+                    if (law)
+                        law = std::make_shared<const QbmmNodeSlipLaw>(*law);
+            planar_owner = std::make_shared<const ALEGeometryCertificate::OwnerIdentity>();
+            if (!options.qbmm_families.empty())
+            {
+                BelosLinearSolver<Pack>::validate_options(options.linear);
+                check(options.linear.absolute_tolerance == 0,
+                    "Native QBMM requires the historical relative-only linear tolerance.");
+            }
+            for (size_t f = 0; f < mesh->num_faces(); ++f)
+            {
+                const auto face = static_cast<LO>(f);
+                if (mesh->is_geometry_exterior_face(face))
+                    continue;
+                const auto owner = mesh->owner_cell(face), neighbor = mesh->neighbor_cell(face);
+                const auto owned = [&](LO cell)
+                { return cell >= 0 && static_cast<size_t>(cell) < mesh->num_owned_cells(); };
+                if (!owned(owner) && !owned(neighbor))
+                    continue;
+                check(owner >= 0 && neighbor >= 0, "An owned low-Mach incidence lacks its adjacent halo cell.");
+                const auto displacement = mesh->cell_center_vector(face, owner);
+                const auto normal = mesh->face_normal(face);
+                if (uses_qbmm_linear_transport(options.qbmm_model))
+                    check(std::isfinite(displacement.norm()) && displacement.norm() > 0,
+                        "Realizable linear QBMM requires distinct adjacent cell centroids.");
+                check(std::abs(displacement.dot(normal)) >= (1 - 1e-10) * displacement.norm(),
+                    "Low-Mach mixture currently requires orthogonal mapped face geometry.");
+            }
+        });
+    collective_detail::require_uniform_value(
+        *mesh, static_cast<int>(options.use_multi_rhs_transport), "Low-Mach multi-RHS transport selection");
+    collective_detail::require_uniform_value(*mesh, options.linear.max_batch_width, "Low-Mach linear max batch width");
+    collective_detail::require_uniform_value(
+        *mesh, static_cast<int>(options.linear.multi_rhs_policy), "Low-Mach linear multi-RHS policy");
+    collective_detail::require_uniform_value(
+        *mesh, options.linear.absolute_tolerance, "Low-Mach absolute linear tolerance");
+    collective_detail::require_uniform_value(*mesh, options.minimum_pressure, "Low-Mach minimum pressure");
+    collective_detail::require_uniform_value(*mesh, options.maximum_pressure, "Low-Mach maximum pressure");
+    collective_detail::require_uniform_value(*mesh, options.maximum_correctors, "Low-Mach maximum correctors");
+    collective_detail::require_uniform_value(
+        *mesh, options.maximum_pressure_iterations, "Low-Mach pressure iterations");
+    collective_detail::require_uniform_value(*mesh, options.volume_relative_tolerance, "Low-Mach volume gate");
+    collective_detail::require_uniform_value(*mesh, options.continuity_tolerance, "Low-Mach continuity gate");
+    collective_detail::require_uniform_value(
+        *mesh, options.conservation_relative_tolerance, "Low-Mach conservation gate");
+    collective_detail::require_uniform_value(*mesh, options.source_relative_tolerance, "Low-Mach source gate");
+    collective_detail::require_uniform_value(*mesh, options.thermal_relative_tolerance, "Low-Mach thermal gate");
+    collective_detail::require_uniform_value(
+        *mesh, options.maximum_caloric_seed_evaluations, "Caloric seed-search budget");
+    collective_detail::require_uniform_value(
+        *mesh, int(bool(options.caloric_domain_provider)), "Caloric domain provider presence");
+    if (options.caloric_domain_provider)
     {
-        return explicit_family_force_recorded && diagnostics.body_acceleration_m_per_s2.has_value();
+        const auto& provider = *options.caloric_domain_provider;
+        collective_detail::require_uniform_value(*mesh, provider.identity.size(), "Caloric domain identity length");
+        collective_detail::require_uniform_value(*mesh, provider.revision, "Caloric domain provider revision");
+        std::string identity;
+        collective_detail::collective_local_validation(
+            *mesh, "Caloric domain metadata preparation", [&] { identity = provider.identity; });
+        Teuchos::broadcast(*mesh->owned_cell_map()->getComm(), 0, static_cast<int>(identity.size()), identity.data());
+        collective_detail::collective_local_validation(*mesh, "Caloric domain metadata",
+            [&] { check(identity == provider.identity, "Caloric domain provider identity differs across ranks."); });
     }
-    bool preserves_planar_trial() const noexcept
+    collective_detail::require_uniform_value(*mesh, eos.size(), "Low-Mach phase count");
+    for (const auto& role : options.phase_roles)
     {
-        return uses_qbmm_linear_transport(options.qbmm_model) || options.qbmm_bulk_gas_pool ||
-               options.qbmm_model.capillarity || active_body_acceleration || diagnostics.body_acceleration_m_per_s2;
+        collective_detail::require_uniform_value(*mesh, int(role.role), "Physical phase role");
+        collective_detail::require_uniform_value(*mesh, role.identity.size(), "Physical phase identity length");
+        std::string identity;
+        collective_detail::collective_local_validation(
+            *mesh, "Physical phase identity preparation", [&] { identity = role.identity; });
+        Teuchos::broadcast(*mesh->owned_cell_map()->getComm(), 0, static_cast<int>(identity.size()), identity.data());
+        collective_detail::collective_local_validation(*mesh, "Physical phase identity",
+            [&] { check(identity == role.identity, "Physical phase identity differs across ranks."); });
     }
-    bool has_tvd_mc_controller_history() const noexcept
+    collective_detail::require_uniform_value(
+        *mesh, eos.front()->catalog().revision(), "Low-Mach species schema revision");
+    collective_detail::require_uniform_value(*mesh, eos.front()->catalog().species().size(), "Low-Mach species count");
+    collective_detail::require_uniform_value(*mesh, static_cast<int>(options.thermal_mode), "Low-Mach thermal mode");
+    collective_detail::require_uniform_value(
+        *mesh, eos.front()->catalog().fingerprint(), "Low-Mach species schema fingerprint");
+    collective_detail::require_uniform_value(*mesh, options.qbmm_families.size(), "Native QBMM phase layout");
+    collective_detail::require_uniform_value(*mesh, int(options.qbmm_model.capillarity), "QBMM capillarity");
+    collective_detail::require_uniform_value(
+        *mesh, int(options.qbmm_capillary_energy_basis), "QBMM capillary energy basis");
+    for (const auto& law : options.qbmm_surface_tension_laws)
     {
-        return options.qbmm_model.linear_slope_limiter == QbmmModelOptions::LinearSlopeLimiter::TvdMc &&
-               qbmm_publication && qbmm_publication->controller_diagnostics;
-    }
-    bool requires_matching_qbmm_controller() const noexcept
-    {
-        return needs_restart_controller || has_forced_family_provenance() || has_tvd_mc_controller_history() ||
-               (options.qbmm_model.capillarity && accepted_qbmm_controller) ||
-               (options.qbmm_bulk_gas_pool && diagnostics.correctors > 0) ||
-               (accepted_qbmm_controller && diagnostics.kinetic_substeps > 0 &&
-                   qbmm_detail::uses_axial_kinetic_transport(options, *mesh));
-    }
-    std::optional<std::uint64_t> checkpoint_controller() const noexcept
-    {
-        return active_qbmm_controller && !has_forced_family_provenance() && !has_tvd_mc_controller_history()
-                   ? active_qbmm_controller
-                   : accepted_qbmm_controller;
-    }
-    void validate_forced_linear_geometry() const
-    {
-        if (forced_linear_geometry_validated || !uses_qbmm_linear_transport(options.qbmm_model))
-            return;
-        if (const auto* layered = std::get_if<Mesh::SemiStructuredPtr>(&mesh->variant()))
-            qbmm_explicit_detail::validate_cylindrical_base(**layered);
-        forced_linear_geometry_validated = true;
-    }
-    void validate_planar_controller_authority(const PlanarMotion& motion) const
-    {
-        check(!active_qbmm_controller || active_controller_motion == motion.d_authority,
-            "The reacting controller is bound to different geometry or motion authority.");
-        check(active_qbmm_controller || !accepted_qbmm_controller || accepted_planar_motion == motion.d_authority,
-            "Fixed reacting QBMM history requires a configured planar controller before moving replay.");
-    }
-    void validate_planar_checkpoint_provenance(const PlanarMotion& motion) const
-    {
-        const bool standalone_capillary = options.qbmm_model.capillarity && !accepted_qbmm_controller &&
-                                          (!qbmm_publication || !qbmm_publication->controller_diagnostics);
-        check((options.qbmm_families.empty() && !has_forced_family_provenance()) || diagnostics.correctors == 0 ||
-                  (accepted_planar_motion == motion.d_authority &&
-                      (standalone_capillary || accepted_qbmm_controller == checkpoint_controller())),
-            "Planar QBMM checkpoint requires an interval accepted by its matching motion and source authority.");
-    }
-    void clear_initialization_provenance() noexcept
-    {
-        accepted_qbmm_controller.reset();
-        accepted_count_only_body_acceleration.reset();
-        count_only_force_provenance_recorded = false;
-        explicit_family_force_recorded = false;
-        needs_restart_controller = false;
-        qbmm_legacy_default_only = false;
-    }
-    std::uint64_t trial_nonce = 0, controller_id = 0, source_invocation = 0;
-    std::uint64_t preview_sequence = 0;
-    std::uint64_t epoch = 0, logical_geometry = 0;
-    PlanarMotion::Authority accepted_planar_motion; // QBMM only; compared with explicit live authority.
-    ScalarField rho, old_rho, mu, mechanical_pressure, old_scalar, scalar, unit, zero, published_rho;
-    VectorField u, old_u, pressure_gradient, published_u;
-    FaceField flux, trial_flux, mass_flux;
-    FVM::TransportGeometryCache<Mesh> geometry;
-    FVM::CellGradientCache<Pack, Mesh> gradient_cache;
-    BelosLinearSolver<Pack> transport_solver;
-    std::vector<transport_consistency_detail::BatchedWorkspace> transport_workspaces;
-    std::vector<transport_consistency_detail::BatchedWorkspace> qbmm_block_workspaces;
-    std::vector<FVM::CarrierMultiVectorBuffer<Pack>> carrier_buffers;
-    VariableDensityMomentumEquation<Pack, Mesh> momentum;
-    std::optional<LowMachPressureEquation> pressure;
-    static Options validate_mesh_options(const Mesh& mesh, Options options)
-    {
-        // Reject incomplete owned incidences collectively before constructing caches that traverse them.
-        collective_detail::collective_local_validation(mesh, "Low-Mach mixture mesh capability",
-            [&] { qbmm_detail::validate_capability(options, mesh, false, {}, false); });
-        collective_detail::require_uniform_value(mesh, static_cast<int>(options.qbmm_model.linear_slope_limiter),
-            "Native QBMM linear slope limiter");
-        return options;
-    }
-    Implementation(
-        SP<const Mesh> grid, std::vector<std::shared_ptr<const MixtureThermodynamics>> providers, Options controls)
-        : mesh(EquationValidation::require_non_null_mesh(std::move(grid), "LowMachMixtureSolver")),
-          eos(std::move(providers)), options(validate_mesh_options(*mesh, std::move(controls))),
-          rho(mesh, "mixture_density"), old_rho(mesh, "accepted_density"), mu(mesh, "mixture_dynamic_viscosity"),
-          mechanical_pressure(mesh, "mechanical_pressure"), old_scalar(mesh, "mixture_transport_old"),
-          scalar(mesh, "mixture_transport_trial"), unit(mesh, 1.0, "mixture_unit_weight"),
-          zero(mesh, 0.0, "mixture_no_diffusion"), published_rho(mesh, "accepted_mixture_density"),
-          u(mesh, "continuous_velocity"), old_u(mesh, "accepted_continuous_velocity"),
-          pressure_gradient(mesh, "mechanical_pressure_gradient"), published_u(mesh, "accepted_velocity"),
-          flux(mesh, 0.0, "accepted_volume_flux"), trial_flux(mesh, 0.0, "trial_volume_flux"),
-          mass_flux(mesh, 0.0, "actual_mass_flux"), geometry(*mesh), gradient_cache(mesh), momentum(mesh),
-          pressure(std::in_place, mesh)
-    {
-        collective_detail::collective_local_validation(*mesh, "Low-Mach mixture options",
+        collective_detail::require_uniform_value(*mesh, int(bool(law)), "QBMM surface-tension law presence");
+        if (!law)
+            continue;
+        std::string signature, root_signature;
+        collective_detail::collective_local_validation(*mesh, "Surface-tension law binding",
             [&]
             {
-                check(std::isfinite(options.minimum_pressure) && std::isfinite(options.maximum_pressure) &&
-                          std::isfinite(options.volume_relative_tolerance) &&
-                          std::isfinite(options.conservation_relative_tolerance) &&
-                          std::isfinite(options.continuity_tolerance) && options.continuity_tolerance > 0,
-                    "Low-Mach physical tolerances and pressure bounds must be finite and positive.");
-                check(std::isfinite(options.source_relative_tolerance) && options.source_relative_tolerance > 0 &&
-                          std::isfinite(options.thermal_relative_tolerance) && options.thermal_relative_tolerance > 0,
-                    "Source/thermal corrector tolerances must be finite and positive.");
-                check(!eos.empty() && options.minimum_pressure > 0 &&
-                          options.maximum_pressure > options.minimum_pressure && options.maximum_correctors > 0 &&
-                          options.maximum_pressure_iterations > 0 && options.volume_relative_tolerance > 0 &&
-                          options.conservation_relative_tolerance > 0,
-                    "Low-Mach mixture options/providers are incomplete.");
-                check(options.maximum_caloric_seed_evaluations > 0 && options.maximum_caloric_seed_evaluations <= 4096,
-                    "Caloric seed-search budget must be between 1 and 4096.");
-                if (options.caloric_domain_provider)
-                    check(!options.caloric_domain_provider->identity.empty() &&
-                              options.caloric_domain_provider->identity.size() <=
-                                  static_cast<size_t>(std::numeric_limits<int>::max()) &&
-                              options.caloric_domain_provider->revision > 0 &&
-                              bool(options.caloric_domain_provider->evaluate),
-                        "Caloric domain provider identity/revision/callback is invalid.");
-                check(options.thermal_mode == PhaseThermalMode::Equilibrium ||
-                          options.thermal_mode == PhaseThermalMode::SeparatePhaseTemperatures,
-                    "Unknown low-Mach phase thermal mode.");
-                check(eos.front() != nullptr, "Null mixture EOS.");
-                for (const auto& provider : eos)
-                    check(provider && &provider->catalog() == &eos.front()->catalog() &&
-                              provider->energy_convention() == eos.front()->energy_convention(),
-                        "Every low-Mach phase must share catalog and caloric formation convention.");
-                if (options.phase_roles.empty())
-                    for (const auto& provider : eos)
-                        options.phase_roles.push_back(
-                            {provider->kind() == EOSKind::Liquid ? PhaseRole::BulkLiquid : PhaseRole::BulkGas, {}});
-                check(options.phase_roles.size() == eos.size(), "Physical phase-role schema must match EOS phases.");
-                std::set<std::string> explicit_identities;
-                std::set<FVM::CarrierId> carriers;
-                for (size_t a = 0; a < eos.size(); ++a)
-                {
-                    const auto& role = options.phase_roles[a];
-                    check(role.role == PhaseRole::BulkLiquid || role.role == PhaseRole::BulkGas ||
-                              role.role == PhaseRole::DispersedGas,
-                        "Unknown physical phase role.");
-                    check((role.role == PhaseRole::BulkLiquid) == (eos[a]->kind() == EOSKind::Liquid),
-                        "Physical phase role/EOS kind mismatch.");
-                    const auto carrier = resolved_carrier_identity(role, a);
-                    check(role.identity.size() <= static_cast<size_t>(std::numeric_limits<int>::max()) &&
-                              (role.role != PhaseRole::DispersedGas || !role.identity.empty()) &&
-                              (role.identity.empty() || explicit_identities.insert(role.identity).second) &&
-                              carriers.insert(carrier).second,
-                        "Physical phase identities must resolve to unique carrier identities; "
-                        "dispersed identities must be explicit.");
-                }
-                qbmm_detail::validate_configuration(options, eos);
-                if (qbmm_detail::uses_axial_kinetic_transport(options, *mesh))
-                    for (auto& law : options.qbmm_node_slip_laws)
-                        if (law)
-                            law = std::make_shared<const QbmmNodeSlipLaw>(*law);
-                planar_owner = std::make_shared<const ALEGeometryCertificate::OwnerIdentity>();
-                if (!options.qbmm_families.empty())
-                {
-                    BelosLinearSolver<Pack>::validate_options(options.linear);
-                    check(options.linear.absolute_tolerance == 0,
-                        "Native QBMM requires the historical relative-only linear tolerance.");
-                }
-                for (size_t f = 0; f < mesh->num_faces(); ++f)
-                {
-                    const auto face = static_cast<LO>(f);
-                    if (mesh->is_geometry_exterior_face(face))
-                        continue;
-                    const auto owner = mesh->owner_cell(face), neighbor = mesh->neighbor_cell(face);
-                    const auto owned = [&](LO cell)
-                    { return cell >= 0 && static_cast<size_t>(cell) < mesh->num_owned_cells(); };
-                    if (!owned(owner) && !owned(neighbor))
-                        continue;
-                    check(owner >= 0 && neighbor >= 0, "An owned low-Mach incidence lacks its adjacent halo cell.");
-                    const auto displacement = mesh->cell_center_vector(face, owner);
-                    const auto normal = mesh->face_normal(face);
-                    if (uses_qbmm_linear_transport(options.qbmm_model))
-                        check(std::isfinite(displacement.norm()) && displacement.norm() > 0,
-                            "Realizable linear QBMM requires distinct adjacent cell centroids.");
-                    check(std::abs(displacement.dot(normal)) >= (1 - 1e-10) * displacement.norm(),
-                        "Low-Mach mixture currently requires orthogonal mapped face geometry.");
-                }
+                signature = surface_tension_law_signature(*law);
+                check(signature.size() <= size_t(std::numeric_limits<int>::max()),
+                    "Surface-tension law signature is too large.");
+                root_signature = signature;
             });
+        collective_detail::require_uniform_value(*mesh, signature.size(), "Surface-tension law signature size");
+        Teuchos::broadcast(
+            *mesh->owned_cell_map()->getComm(), 0, static_cast<int>(root_signature.size()), root_signature.data());
+        collective_detail::collective_local_validation(*mesh, "Surface-tension law signature",
+            [&] { check(signature == root_signature, "Surface-tension laws differ across ranks."); });
+    }
+    collective_detail::require_uniform_value(*mesh, int(bool(options.qbmm_bulk_gas_pool)), "QBMM pool presence");
+    if (options.qbmm_bulk_gas_pool)
+        collective_detail::require_uniform_value(*mesh, options.qbmm_bulk_gas_pool->fingerprint(), "QBMM pool binding");
+    if (!options.qbmm_families.empty())
+    {
+        collective_detail::require_uniform_value(*mesh, int(options.qbmm_model.velocity), "Native QBMM velocity mode");
         collective_detail::require_uniform_value(
-            *mesh, static_cast<int>(options.use_multi_rhs_transport), "Low-Mach multi-RHS transport selection");
-        collective_detail::require_uniform_value(
-            *mesh, options.linear.max_batch_width, "Low-Mach linear max batch width");
-        collective_detail::require_uniform_value(
-            *mesh, static_cast<int>(options.linear.multi_rhs_policy), "Low-Mach linear multi-RHS policy");
-        collective_detail::require_uniform_value(
-            *mesh, options.linear.absolute_tolerance, "Low-Mach absolute linear tolerance");
-        collective_detail::require_uniform_value(*mesh, options.minimum_pressure, "Low-Mach minimum pressure");
-        collective_detail::require_uniform_value(*mesh, options.maximum_pressure, "Low-Mach maximum pressure");
-        collective_detail::require_uniform_value(*mesh, options.maximum_correctors, "Low-Mach maximum correctors");
-        collective_detail::require_uniform_value(
-            *mesh, options.maximum_pressure_iterations, "Low-Mach pressure iterations");
-        collective_detail::require_uniform_value(*mesh, options.volume_relative_tolerance, "Low-Mach volume gate");
-        collective_detail::require_uniform_value(*mesh, options.continuity_tolerance, "Low-Mach continuity gate");
-        collective_detail::require_uniform_value(
-            *mesh, options.conservation_relative_tolerance, "Low-Mach conservation gate");
-        collective_detail::require_uniform_value(*mesh, options.source_relative_tolerance, "Low-Mach source gate");
-        collective_detail::require_uniform_value(*mesh, options.thermal_relative_tolerance, "Low-Mach thermal gate");
-        collective_detail::require_uniform_value(
-            *mesh, options.maximum_caloric_seed_evaluations, "Caloric seed-search budget");
-        collective_detail::require_uniform_value(
-            *mesh, int(bool(options.caloric_domain_provider)), "Caloric domain provider presence");
-        if (options.caloric_domain_provider)
+            *mesh, int(options.qbmm_model.family_transport), "Native QBMM family transport method");
+        if (options.qbmm_model.velocity == QbmmModelOptions::Velocity::NodeDependentSlip)
         {
-            const auto& provider = *options.caloric_domain_provider;
-            collective_detail::require_uniform_value(*mesh, provider.identity.size(), "Caloric domain identity length");
-            collective_detail::require_uniform_value(*mesh, provider.revision, "Caloric domain provider revision");
-            std::string identity;
-            collective_detail::collective_local_validation(
-                *mesh, "Caloric domain metadata preparation", [&] { identity = provider.identity; });
-            Teuchos::broadcast(
-                *mesh->owned_cell_map()->getComm(), 0, static_cast<int>(identity.size()), identity.data());
-            collective_detail::collective_local_validation(*mesh, "Caloric domain metadata", [&]
-                { check(identity == provider.identity, "Caloric domain provider identity differs across ranks."); });
-        }
-        collective_detail::require_uniform_value(*mesh, eos.size(), "Low-Mach phase count");
-        for (const auto& role : options.phase_roles)
-        {
-            collective_detail::require_uniform_value(*mesh, int(role.role), "Physical phase role");
-            collective_detail::require_uniform_value(*mesh, role.identity.size(), "Physical phase identity length");
-            std::string identity;
-            collective_detail::collective_local_validation(
-                *mesh, "Physical phase identity preparation", [&] { identity = role.identity; });
-            Teuchos::broadcast(
-                *mesh->owned_cell_map()->getComm(), 0, static_cast<int>(identity.size()), identity.data());
-            collective_detail::collective_local_validation(*mesh, "Physical phase identity",
-                [&] { check(identity == role.identity, "Physical phase identity differs across ranks."); });
-        }
-        collective_detail::require_uniform_value(
-            *mesh, eos.front()->catalog().revision(), "Low-Mach species schema revision");
-        collective_detail::require_uniform_value(
-            *mesh, eos.front()->catalog().species().size(), "Low-Mach species count");
-        collective_detail::require_uniform_value(
-            *mesh, static_cast<int>(options.thermal_mode), "Low-Mach thermal mode");
-        collective_detail::require_uniform_value(
-            *mesh, eos.front()->catalog().fingerprint(), "Low-Mach species schema fingerprint");
-        collective_detail::require_uniform_value(*mesh, options.qbmm_families.size(), "Native QBMM phase layout");
-        collective_detail::require_uniform_value(*mesh, int(options.qbmm_model.capillarity), "QBMM capillarity");
-        collective_detail::require_uniform_value(
-            *mesh, int(options.qbmm_capillary_energy_basis), "QBMM capillary energy basis");
-        for (const auto& law : options.qbmm_surface_tension_laws)
-        {
-            collective_detail::require_uniform_value(*mesh, int(bool(law)), "QBMM surface-tension law presence");
-            if (!law)
-                continue;
-            std::string signature, root_signature;
-            collective_detail::collective_local_validation(*mesh, "Surface-tension law binding",
-                [&]
-                {
-                    signature = surface_tension_law_signature(*law);
-                    check(signature.size() <= size_t(std::numeric_limits<int>::max()),
-                        "Surface-tension law signature is too large.");
-                    root_signature = signature;
-                });
-            collective_detail::require_uniform_value(*mesh, signature.size(), "Surface-tension law signature size");
-            Teuchos::broadcast(
-                *mesh->owned_cell_map()->getComm(), 0, static_cast<int>(root_signature.size()), root_signature.data());
-            collective_detail::collective_local_validation(*mesh, "Surface-tension law signature",
-                [&] { check(signature == root_signature, "Surface-tension laws differ across ranks."); });
-        }
-        collective_detail::require_uniform_value(*mesh, int(bool(options.qbmm_bulk_gas_pool)), "QBMM pool presence");
-        if (options.qbmm_bulk_gas_pool)
+            collective_detail::require_uniform_value(*mesh, options.qbmm_model.kinetic_cfl, "Kinetic CFL cap");
             collective_detail::require_uniform_value(
-                *mesh, options.qbmm_bulk_gas_pool->fingerprint(), "QBMM pool binding");
-        if (!options.qbmm_families.empty())
-        {
-            collective_detail::require_uniform_value(
-                *mesh, int(options.qbmm_model.velocity), "Native QBMM velocity mode");
-            collective_detail::require_uniform_value(
-                *mesh, int(options.qbmm_model.family_transport), "Native QBMM family transport method");
-            if (options.qbmm_model.velocity == QbmmModelOptions::Velocity::NodeDependentSlip)
+                *mesh, options.qbmm_model.maximum_kinetic_substeps, "Kinetic subcycle limit");
+            bool requires_force = false;
+            for (const auto& law : options.qbmm_node_slip_laws)
             {
-                collective_detail::require_uniform_value(*mesh, options.qbmm_model.kinetic_cfl, "Kinetic CFL cap");
+                const auto dependency = law ? law->required_body_acceleration_m_per_s2 : std::nullopt;
                 collective_detail::require_uniform_value(
-                    *mesh, options.qbmm_model.maximum_kinetic_substeps, "Kinetic subcycle limit");
-                bool requires_force = false;
-                for (const auto& law : options.qbmm_node_slip_laws)
+                    *mesh, int(dependency.has_value()), "Kinetic law acceleration dependency presence");
+                if (dependency)
                 {
-                    const auto dependency = law ? law->required_body_acceleration_m_per_s2 : std::nullopt;
-                    collective_detail::require_uniform_value(
-                        *mesh, int(dependency.has_value()), "Kinetic law acceleration dependency presence");
-                    if (dependency)
+                    requires_force = true;
+                    for (size_t axis = 0; axis < 3; ++axis)
+                        collective_detail::require_uniform_value(*mesh,
+                            std::bit_cast<unsigned long long>(dependency->component(axis)),
+                            "Kinetic law acceleration dependency component");
+                }
+            }
+            const bool axial_kinetic = qbmm_detail::uses_axial_kinetic_transport(options, *mesh);
+            if (requires_force || axial_kinetic)
+            {
+                std::uint64_t physical_fingerprint = 0;
+                collective_detail::collective_local_validation(*mesh, "Kinetic physical law declarations",
+                    [&]
                     {
-                        requires_force = true;
-                        for (size_t axis = 0; axis < 3; ++axis)
-                            collective_detail::require_uniform_value(*mesh,
-                                std::bit_cast<unsigned long long>(dependency->component(axis)),
-                                "Kinetic law acceleration dependency component");
+                        physical_fingerprint = restart_forced_physical_fingerprint(
+                            options, eos, options.qbmm_model.family_transport, axial_kinetic);
+                    });
+                collective_detail::require_uniform_value(
+                    *mesh, physical_fingerprint, "Kinetic physical provider binding");
+            }
+        }
+        if (uses_qbmm_linear_transport(options.qbmm_model))
+        {
+            collective_detail::require_uniform_value(*mesh, options.qbmm_model.linear_cfl, "QBMM linear CFL cap");
+            collective_detail::require_uniform_value(
+                *mesh, options.qbmm_model.maximum_linear_substeps, "QBMM linear subcycle limit");
+        }
+        const auto& linear = options.linear;
+        collective_detail::require_uniform_value(
+            *mesh, linear.max_iterations, "Native QBMM transport iteration budget");
+        collective_detail::require_uniform_value(*mesh, linear.tolerance, "Native QBMM transport linear tolerance");
+        collective_detail::require_uniform_value(*mesh, linear.verbosity, "Native QBMM transport linear verbosity");
+        collective_detail::require_uniform_value(*mesh, int(linear.backend), "Native QBMM transport linear backend");
+        collective_detail::require_uniform_value(
+            *mesh, int(linear.preconditioner), "Native QBMM transport preconditioner");
+        collective_detail::require_uniform_value(
+            *mesh, int(linear.reuse_preconditioner), "Native QBMM transport preconditioner reuse");
+    }
+    for (const auto& family : options.qbmm_families)
+    {
+        collective_detail::require_uniform_value(*mesh, int(bool(family)), "Native QBMM phase binding");
+        if (family)
+        {
+            const auto stamp = qbmm_family_stamp(*family);
+            collective_detail::require_uniform_value(*mesh, stamp.catalog_fingerprint, "Native QBMM catalog");
+            collective_detail::require_uniform_value(*mesh, stamp.family_fingerprint, "Native QBMM family");
+            collective_detail::require_uniform_value(*mesh, stamp.mass_scale_kg, "Native QBMM mass scale");
+        }
+    }
+    collective_detail::require_uniform_value(
+        *mesh, int(bool(options.mixture_dynamic_viscosity)), "Low-Mach viscosity closure presence");
+    for (const auto& provider : eos)
+    {
+        collective_detail::require_uniform_value(*mesh, static_cast<int>(provider->kind()), "Low-Mach phase EOS kind");
+        collective_detail::require_uniform_value(
+            *mesh, static_cast<int>(provider->energy_convention()), "Low-Mach caloric convention");
+        collective_detail::require_uniform_value(*mesh, static_cast<int>(provider->enthalpy_pressure_dependence()),
+            "Immutable EOS enthalpy-pressure capability");
+        const auto& bounds = provider->bounds();
+        collective_detail::require_uniform_value(*mesh, bounds.minimum_temperature, "Low-Mach EOS minimum temperature");
+        collective_detail::require_uniform_value(*mesh, bounds.maximum_temperature, "Low-Mach EOS maximum temperature");
+        collective_detail::require_uniform_value(*mesh, bounds.minimum_pressure, "Low-Mach EOS minimum pressure");
+        collective_detail::require_uniform_value(*mesh, bounds.maximum_pressure, "Low-Mach EOS maximum pressure");
+    }
+    epoch = mesh_geometry_epoch(*mesh);
+}
+
+double LowMachMixtureSolver::Implementation::sum(double local) const
+{
+    double global = 0;
+    Teuchos::reduceAll(*mesh->owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, 1, &local, &global);
+    return global;
+}
+
+double LowMachMixtureSolver::Implementation::maximum(double local) const
+{
+    double global = 0;
+    Teuchos::reduceAll(*mesh->owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 1, &local, &global);
+    return global;
+}
+
+void LowMachMixtureSolver::Implementation::refresh_numeric_geometry()
+{
+    geometry.refresh();
+    gradient_cache.refresh();
+    momentum.refresh_geometry();
+    // Inline storage removes a rank-local outer allocation before the pressure
+    // constructor enters its field/cache communication.
+    pressure.emplace(mesh);
+    epoch = mesh_geometry_epoch(*mesh);
+}
+
+void LowMachMixtureSolver::Implementation::balanced_pressure_gradient(
+    const Vector& acceleration, bool reconstruct_residual)
+{
+    collective_detail::collective_local_validation(*mesh, "Balanced native body-force pressure gradient",
+        [&]
+        {
+            for (size_t c = 0; c < mesh->num_owned_cells(); ++c)
+            {
+                const LO cell = static_cast<LO>(c);
+                const double density = rho.owned_value(cell), pressure = mechanical_pressure.owned_value(cell);
+                std::array<std::array<real_t, 3>, 3> normal{};
+                Vector rhs{};
+                // Use the same unweighted interior LS geometry and periodic image vectors as native gradients.
+                FVM::detail::visit_gradient_geometry_samples(
+                    *mesh, cell,
+                    [&](const auto& sample)
+                    {
+                        const auto& displacement = sample.direction;
+                        const double mean_density = .5 * density + .5 * rho.local_value(sample.other_lid);
+                        const double residual =
+                            balanced_pressure_residual(mechanical_pressure.local_value(sample.other_lid) - pressure,
+                                mean_density, acceleration, displacement);
+                        check(std::isfinite(residual), "Balanced native pressure edge residual is nonfinite.");
+                        rhs = rhs + displacement * residual;
+                        for (size_t row = 0; row < 3; ++row)
+                            for (size_t column = 0; column < 3; ++column)
+                                normal[row][column] += displacement.component(row) * displacement.component(column);
+                    },
+                    false);
+                auto gradient = FVM::detail::solve_3x3(normal, rhs);
+                if (!reconstruct_residual)
+                    gradient = acceleration * density + gradient;
+                for (size_t axis = 0; axis < 3; ++axis)
+                    check(std::isfinite(gradient.component(axis)), "Balanced native pressure gradient is nonfinite.");
+                pressure_gradient.set_owned_value(cell, gradient);
+            }
+        });
+}
+
+void LowMachMixtureSolver::Implementation::publish_fields(
+    const State& state, bool publish, std::span<const double> control_volumes)
+{
+    for (size_t c = 0; c < state.cells.size(); ++c)
+    {
+        double mass = 0;
+        for (const auto& phase : state.cells[c].phases)
+            mass += phase_mass(phase);
+        rho.set_owned_value(static_cast<LO>(c),
+            mass / (control_volumes.empty() ? mesh->cell_volume(static_cast<LO>(c)) : control_volumes[c]));
+        u.set_owned_value(static_cast<LO>(c), state.cells[c].velocity);
+        mechanical_pressure.set_owned_value(static_cast<LO>(c), state.cells[c].mechanical_pressure);
+    }
+    rho.sync_ghosts();
+    u.sync_ghosts();
+    mechanical_pressure.sync_ghosts();
+    if (publish)
+    {
+        published_rho.owned_data().update(1.0, rho.owned_data(), 0.0);
+        published_rho.sync_ghosts();
+        published_u.owned_data().update(1.0, u.owned_data(), 0.0);
+        published_u.sync_ghosts();
+    }
+}
+
+void LowMachMixtureSolver::Implementation::publish_fixed(State&& state, Diagnostics&& statistics,
+    std::span<const double> face_flux, std::uint64_t generation, std::shared_ptr<const QbmmPublication> publication)
+{
+    if (options.qbmm_families.empty())
+    {
+        publish_fields(state, true);
+        for (size_t f = 0; f < face_flux.size(); ++f)
+            flux.set_owned_value(static_cast<LO>(f), face_flux[f]);
+        flux.sync_ghosts();
+    }
+    else
+    {
+        stage_publication_fields(state, face_flux);
+        publish_staged_fields();
+    }
+    statistics.family_transport = options.qbmm_model.family_transport;
+    accepted = std::move(state);
+    diagnostics = std::move(statistics);
+    qbmm_publication = std::move(publication);
+    accepted_qbmm_controller = active_qbmm_controller;
+    needs_restart_controller = false;
+    initialized = true;
+    trial_nonce = generation;
+}
+
+void LowMachMixtureSolver::Implementation::stage_publication_fields(
+    const State& state, std::span<const double> face_flux)
+{
+    // These corrector workspaces are overwritten before the next preview reads them.
+    // Keep accepted fields and their public objects intact until all imports succeed.
+    collective_detail::collective_local_validation(*mesh, "Low-Mach field staging",
+        [&]
+        {
+            check(state.cells.size() == mesh->num_owned_cells() && face_flux.size() == mesh->num_owned_faces(),
+                "Low-Mach publication does not match the owned cell and face maps.");
+            for (size_t c = 0; c < state.cells.size(); ++c)
+            {
+                const auto cell = static_cast<LO>(c);
+                const auto& candidate = state.cells[c];
+                double mass = 0;
+                for (const auto& phase : candidate.phases)
+                    mass += phase_mass(phase);
+                const double density = mass / mesh->cell_volume(cell);
+                check(std::isfinite(density) && density > 0, "Low-Mach publication density is invalid.");
+                old_rho.set_owned_value(cell, density);
+                mu.set_owned_value(cell, density);
+                old_u.set_owned_value(cell, candidate.velocity);
+                pressure_gradient.set_owned_value(cell, candidate.velocity);
+                old_scalar.set_owned_value(cell, candidate.mechanical_pressure);
+            }
+            for (size_t f = 0; f < face_flux.size(); ++f)
+            {
+                check(std::isfinite(face_flux[f]), "Low-Mach publication face flux is invalid.");
+                trial_flux.set_owned_value(static_cast<LO>(f), face_flux[f]);
+            }
+        });
+    old_rho.sync_ghosts();
+    mu.sync_ghosts();
+    old_u.sync_ghosts();
+    pressure_gradient.sync_ghosts();
+    old_scalar.sync_ghosts();
+    trial_flux.sync_ghosts();
+}
+
+void LowMachMixtureSolver::Implementation::publish_staged_fields() noexcept
+{
+    const auto swap_storage = [](auto& accepted_field, auto& staged_field)
+    {
+        accepted_field.owned_data().swap(staged_field.owned_data());
+        accepted_field.overlap_data().swap(staged_field.overlap_data());
+    };
+    swap_storage(rho, old_rho);
+    swap_storage(published_rho, mu);
+    swap_storage(u, old_u);
+    swap_storage(published_u, pressure_gradient);
+    swap_storage(mechanical_pressure, old_scalar);
+    swap_storage(flux, trial_flux);
+}
+
+FVM::TransportSystem<Solver::Pack> LowMachMixtureSolver::Implementation::assemble_phase_transport(
+    const FaceField& phase_flux, double dt, const FVM::ALEControlVolumeState* ale)
+{
+    using Factory = FVM::TransportSystemFactory<Pack, Mesh>;
+    return Factory::assemble(typename Factory::WeightedScalarTerms{.history = {old_scalar, dt},
+                                 .face_fluxes = phase_flux,
+                                 .coefficients = {unit, unit, zero},
+                                 .sources = {.source = [](LO) { return 0.0; }}},
+        typename Factory::WeightedScalarBoundary{
+            .condition = [](int, size_t) { return BoundaryCondition{BoundaryConditionType::Neumann, 0}; },
+            .value = [](int, size_t) { return 0.0; }},
+        typename Factory::WeightedScalarOptions{.discretization = {.time = FVM::ScalarTimeScheme::BackwardEuler,
+                                                    .convection = FVM::ScalarConvectionScheme::Upwind},
+            .correction = {FVM::NonOrthogonalTreatment::Implicit, nullptr}},
+        typename Factory::WeightedScalarContext{.geometry_cache = &geometry, .ale = ale});
+}
+
+std::vector<Solver::QbmmFaceFlux> LowMachMixtureSolver::Implementation::transport_qbmm(const State& previous,
+    State& candidate, size_t phase, const FaceField& phase_flux, double dt, Diagnostics& statistics,
+    const FVM::ALEControlVolumeState* ale)
+{
+    const size_t species = eos[phase]->catalog().species().size(), cells = previous.cells.size();
+    std::vector<std::vector<double>> old_amount, amount;
+    collective_detail::collective_local_validation(*mesh, "Native QBMM block assembly input",
+        [&]
+        {
+            if (qbmm_block_workspaces.empty())
+                qbmm_block_workspaces.resize(options.qbmm_families.size());
+            old_amount.assign(species + 4, std::vector<double>(cells));
+            for (size_t c = 0; c < cells; ++c)
+            {
+                const auto& cell = previous.cells[c];
+                for (size_t s = 0; s < species; ++s)
+                    old_amount[s][c] = cell.phases[phase].moles[s];
+                old_amount[species][c] = *cell.phase_numbers[phase];
+                old_amount[species + 1][c] = cell.qbmm_shape[phase]->H2;
+                old_amount[species + 2][c] = cell.qbmm_shape[phase]->H3;
+                old_amount[species + 3][c] = cell.phases[phase].internal_energy;
+                const double volume = ale ? ale->old_cell_volumes()[c] : mesh->cell_volume(static_cast<LO>(c));
+                const double trace =
+                    transport_consistency_detail::transport_concentration(old_amount[species][c], volume);
+                old_scalar.set_owned_value(static_cast<LO>(c), trace);
+            }
+        });
+    old_scalar.sync_ghosts();
+    // One native concrete operator owns the complete family, including signed phase energy.
+    const auto system = assemble_phase_transport(phase_flux, dt, ale);
+    auto block = transport_consistency_detail::enforce_block(mesh, old_amount, phase_flux, dt, amount, *system.matrix,
+        *system.rhs, options.linear, options.conservation_relative_tolerance, species, ale,
+        qbmm_block_workspaces[phase]);
+    std::array<long double, 2> local_h1{}, global_h1{};
+    collective_detail::collective_local_validation(*mesh, "Native represented QBMM transport block",
+        [&]
+        {
+            const auto& family = *options.qbmm_families[phase];
+            detail::CompensatedSum<long double> defect, magnitude;
+            for (size_t c = 0; c < cells; ++c)
+            {
+                auto& cell = candidate.cells[c];
+                for (size_t s = 0; s < species; ++s)
+                    cell.phases[phase].moles[s] = amount[s][c];
+                cell.phase_numbers[phase] = amount[species][c];
+                cell.qbmm_shape[phase] = QbmmShapeState{amount[species + 1][c], amount[species + 2][c]};
+                cell.phases[phase].internal_energy = amount[species + 3][c];
+                const long double old_h1 = family.scaled_mass(previous.cells[c].phases[phase].moles);
+                const long double new_h1 = family.scaled_mass(cell.phases[phase].moles);
+                defect += new_h1 - old_h1;
+                magnitude += old_h1;
+                magnitude += new_h1;
+            }
+            // No source/thermodynamic callback may see a split or unrealizable block.
+            qbmm_detail::validate_transport(options, candidate);
+            std::vector<double> normalized_species;
+            for (const auto& packet : block.owned_flux)
+            {
+                double maximum_rate = 0;
+                for (const double rate : packet.species_molar_flux)
+                    maximum_rate = std::max(maximum_rate, std::abs(rate));
+                bool absent;
+                if (std::fpclassify(maximum_rate) == FP_SUBNORMAL)
+                {
+                    // Move the common subnormal exponent out of the rates before
+                    // the schema multiplies them by their species molar masses.
+                    int mass_exponent = std::numeric_limits<int>::min();
+                    for (size_t s = 0; s < species; ++s)
+                        if (const double rate = packet.species_molar_flux[s]; rate != 0)
+                            mass_exponent = std::max(mass_exponent,
+                                std::ilogb(rate) + std::ilogb(family.catalog().species()[s].molarMass) + 2);
+                    mass_exponent += static_cast<int>(std::bit_width(species - 1));
+                    const int h1_exponent = mass_exponent - std::ilogb(family.mass_scale_kg());
+                    const int headroom =
+                        std::numeric_limits<double>::max_exponent - 1 - std::max(mass_exponent, h1_exponent);
+                    const int shift = std::clamp(headroom, 0, -1 - std::ilogb(maximum_rate));
+                    normalized_species.resize(species);
+                    for (size_t s = 0; s < species; ++s)
+                        normalized_species[s] = std::scalbn(packet.species_molar_flux[s], shift);
+                    const double scaled_h1 = family.scaled_mass_change(normalized_species);
+                    const double h1 = std::scalbn(scaled_h1, -shift);
+                    // Preserve the schema's represented-H1 gate at the physical scale.
+                    check(scaled_h1 == 0 || (h1 != 0 && std::abs(std::scalbn(h1, shift) / scaled_h1 - 1.) <=
+                                                            64 * std::numeric_limits<double>::epsilon()),
+                        "QBMM face H1 cannot be represented within the roundoff budget.");
+                    absent = h1 == 0;
+                }
+                else
+                    absent = family.scaled_mass_change(packet.species_molar_flux) == 0;
+                check(absent == (packet.population_number_flux == 0) && absent == (packet.shape_flux.H2 == 0) &&
+                          absent == (packet.shape_flux.H3 == 0),
+                    "QBMM canonical material and moment face packet presence differs.");
+            }
+            local_h1 = {defect.value(), magnitude.value()};
+        });
+    const auto comm = mesh->owned_cell_map()->getComm();
+    transport_consistency_detail::sum_qbmm_budget(*comm, local_h1, global_h1);
+    check(source_stage_detail::normalized(global_h1[0], global_h1[1],
+              transport_consistency_detail::qbmm_closed_budget_tolerance(comm->getSize())) <= 1,
+        "QBMM transport fails its closed derived H1 budget.");
+    statistics.transport_consistency_refinements += block.sweeps;
+    auto& block_transport = statistics.qbmm_block_transport;
+    ++block_transport.families;
+    block_transport.sweeps += static_cast<std::size_t>(block.sweeps);
+    block_transport.halo_cell_imports += block.halo_cell_imports;
+    block_transport.halo_face_imports += block.halo_face_imports;
+    block_transport.halo_exchange_seconds += block.halo_exchange_seconds;
+    block_transport.consistency_repair_seconds += block.consistency_repair_seconds;
+    for (size_t q = 0; q < block.components.size(); ++q)
+    {
+        const auto& component = block.components[q];
+        statistics.transport_linear.add(component.linear);
+        statistics.maximum_initial_transport_residual =
+            std::max(statistics.maximum_initial_transport_residual, component.initial_residual);
+        double* residual = q < species        ? &statistics.maximum_species_transport_residual
+                           : q == species     ? &statistics.maximum_population_transport_residual
+                           : q == species + 3 ? &statistics.maximum_energy_transport_residual
+                                              : &statistics.maximum_shape_transport_residual;
+        *residual = std::max(*residual, component.final_residual);
+    }
+    return std::move(block.owned_flux);
+}
+
+void LowMachMixtureSolver::Implementation::transport(std::span<const double> old_amount, const FaceField& phase_flux,
+    double dt, std::vector<double>& new_amount, Diagnostics& statistics,
+    transport_consistency_detail::Quantity quantity, const FVM::ALEControlVolumeState* ale)
+{
+    collective_detail::collective_local_validation(*mesh, "Accepted low-Mach transport concentration",
+        [&]
+        {
+            for (size_t c = 0; c < old_amount.size(); ++c)
+            {
+                const double value =
+                    old_amount[c] / (ale ? ale->old_cell_volumes()[c] : mesh->cell_volume(static_cast<LO>(c)));
+                check(std::isfinite(old_amount[c]) && std::isfinite(value) && (old_amount[c] == 0 || value != 0) &&
+                          (quantity == transport_consistency_detail::Quantity::Energy || old_amount[c] >= 0),
+                    "Accepted phase transport inventory/concentration is invalid or unrepresentable.");
+                old_scalar.set_owned_value(static_cast<LO>(c), value);
+            }
+        });
+    old_scalar.sync_ghosts();
+    scalar.owned_data().update(1.0, old_scalar.owned_data(), 0.0);
+    auto system = assemble_phase_transport(phase_flux, dt, ale);
+    transport_solver.notify_operator_values_changed();
+    const auto result =
+        transport_solver.solve_with_statistics(system.matrix, *system.rhs, scalar.owned_data(), options.linear);
+    if (!result.converged)
+        throw std::runtime_error("Low-Mach phase transport failed true linear residual gate.");
+    const auto consistent = transport_consistency_detail::enforce(mesh, old_amount, phase_flux, dt, scalar, new_amount,
+        *system.matrix, *system.rhs, result, options.linear, options.conservation_relative_tolerance, quantity, ale);
+    statistics.transport_linear.add(consistent.linear);
+    statistics.transport_consistency_refinements += consistent.refinements;
+    statistics.maximum_initial_transport_residual =
+        std::max(statistics.maximum_initial_transport_residual, consistent.initial_residual);
+    if (quantity == transport_consistency_detail::Quantity::Species)
+        statistics.maximum_species_transport_residual =
+            std::max(statistics.maximum_species_transport_residual, consistent.final_residual);
+    else if (quantity == transport_consistency_detail::Quantity::Energy)
+        statistics.maximum_energy_transport_residual =
+            std::max(statistics.maximum_energy_transport_residual, consistent.final_residual);
+    else
+        statistics.maximum_population_transport_residual =
+            std::max(statistics.maximum_population_transport_residual, consistent.final_residual);
+}
+
+void LowMachMixtureSolver::Implementation::transport_unbound_carriers(const State& accepted_state, State& trial_state,
+    const std::vector<std::unique_ptr<FaceField>>& phase_fluxes, double dt, int corrector_iteration,
+    Diagnostics& statistics, std::vector<CarrierSpeciesSlot>& species_slots, double& local_caloric_transport,
+    double& local_energy_transport, const FVM::ALEControlVolumeState* ale)
+{
+    using Factory = FVM::TransportSystemFactory<Pack, Mesh>;
+    using Quantity = transport_consistency_detail::Quantity;
+    const std::size_t nc = accepted_state.cells.size();
+    const std::size_t np = eos.size();
+    const std::size_t ns = eos.front()->catalog().species().size();
+    const auto& catalog = eos.front()->catalog();
+    const auto comm = mesh->owned_cell_map()->getComm();
+
+    auto carrier_for_phase = [&](std::size_t phase_index) -> FVM::CarrierId
+    { return resolved_carrier_identity(options.phase_roles[phase_index], phase_index); };
+
+    std::vector<FVM::PlannedColumnEntry> entries;
+    entries.reserve(np * (ns + 2));
+    for (std::size_t a = 0; a < np; ++a)
+    {
+        if (is_qbmm_bound(a))
+            continue;
+        const auto carrier = carrier_for_phase(a);
+        FVM::TransportOperatorKey key;
+        key.mesh_identity = mesh.get();
+        key.geometry_epoch = epoch;
+        key.has_ale = (ale != nullptr);
+        key.ale_old_geometry_epoch = ale ? ale->old_geometry_epoch() : 0;
+        key.ale_new_geometry_epoch = ale ? ale->new_geometry_epoch() : 0;
+        key.time_step = dt;
+        key.discretization = {
+            .time = FVM::ScalarTimeScheme::BackwardEuler, .convection = FVM::ScalarConvectionScheme::Upwind};
+        key.non_orthogonal_treatment = FVM::NonOrthogonalTreatment::Implicit;
+        key.storage_weight = {&unit, 1};
+        key.advection_flux = {phase_fluxes[a].get(), static_cast<std::uint64_t>(corrector_iteration + 1)};
+        key.advection_weight = {&unit, 1};
+        key.diffusivity = {&zero, 1};
+
+        if (options.phase_roles[a].role == PhaseRole::DispersedGas)
+        {
+            entries.push_back(FVM::PlannedColumnEntry{FVM::TransportColumn{carrier, FVM::QuantityKind::PopulationNumber,
+                                                          std::nullopt, carrier.identity, {.allow_negative = false}, a},
+                key});
+        }
+        for (std::size_t s = 0; s < ns; ++s)
+        {
+            entries.push_back(FVM::PlannedColumnEntry{FVM::TransportColumn{carrier, FVM::QuantityKind::SpeciesMoles,
+                                                          catalog.species()[s].id, {}, {.allow_negative = false}, a},
+                key});
+        }
+        entries.push_back(FVM::PlannedColumnEntry{FVM::TransportColumn{carrier, FVM::QuantityKind::InternalEnergy,
+                                                      std::nullopt, {}, {.allow_negative = true}, a},
+            key});
+    }
+
+    if (entries.empty())
+        return;
+    const auto plan = FVM::build_carrier_transport_plan(
+        entries, FVM::CarrierTransportPlanOptions{.allow_cross_carrier_sharing = false});
+    transport_workspaces.resize(plan.operator_groups.size());
+    carrier_buffers.resize(plan.operator_groups.size());
+    species_slots.assign(np * ns, {});
+
+    auto& multi_diag = statistics.transport_multi_rhs;
+    multi_diag = {};
+    multi_diag.operator_groups = plan.operator_groups.size();
+    multi_diag.transported_columns = plan.columns.size();
+
+    std::unordered_map<std::uint64_t, std::size_t> species_index_by_id;
+    species_index_by_id.reserve(ns);
+    for (std::size_t s = 0; s < ns; ++s)
+    {
+        species_index_by_id[catalog.species()[s].id] = s;
+    }
+
+    const auto old_volume = [&](std::size_t c)
+    { return ale ? ale->old_cell_volumes()[c] : mesh->cell_volume(static_cast<LO>(c)); };
+    const auto new_volume = [&](std::size_t c)
+    { return ale ? ale->new_cell_volumes()[c] : mesh->cell_volume(static_cast<LO>(c)); };
+
+    for (std::size_t g = 0; g < plan.operator_groups.size(); ++g)
+    {
+        const auto& group = plan.operator_groups[g];
+        const std::size_t a = plan.columns[group.plan_column_indices.front()].source_index;
+        const std::size_t ncols = group.plan_column_indices.size();
+
+        std::vector<std::vector<double>> old_amounts(ncols, std::vector<double>(nc, 0.0));
+        std::vector<Quantity> quantities(ncols);
+        std::vector<std::size_t> local_species_indices(ncols, ns);
+        std::vector<double> local_max_abs(ncols, 0.0);
+        std::vector<double> global_max_abs(ncols, 0.0);
+        std::vector<bool> active_mask(ncols, false);
+
+        const auto pack_start = std::chrono::steady_clock::now();
+        auto& buffer_mv = carrier_buffers[g].ensure(mesh->owned_cell_map(), ncols);
+        collective_detail::collective_local_validation(*mesh, "Accepted low-Mach batched transport concentration",
+            [&]
+            {
+                for (std::size_t k = 0; k < ncols; ++k)
+                {
+                    const auto& col_meta = plan.columns[group.plan_column_indices[k]];
+                    check(col_meta.source_index == a, "Low-Mach cross-carrier operator sharing is disabled.");
+                    auto sol_col = buffer_mv.getDataNonConst(k);
+                    if (col_meta.quantity == FVM::QuantityKind::PopulationNumber)
+                    {
+                        quantities[k] = Quantity::Population;
+                        for (std::size_t c = 0; c < nc; ++c)
+                        {
+                            const double val = *accepted_state.cells[c].phase_numbers[a];
+                            const double conc = val / old_volume(c);
+                            check(std::isfinite(val) && std::isfinite(conc) && (val == 0 || conc != 0) && val >= 0,
+                                "Population number concentration is not representable.");
+                            old_amounts[k][c] = val;
+                            sol_col[c] = conc;
+                            local_max_abs[k] = std::max(local_max_abs[k], std::abs(val));
+                        }
+                    }
+                    else if (col_meta.quantity == FVM::QuantityKind::SpeciesMoles)
+                    {
+                        quantities[k] = Quantity::Species;
+                        const std::size_t s = species_index_by_id.at(*col_meta.species_id);
+                        local_species_indices[k] = s;
+                        for (std::size_t c = 0; c < nc; ++c)
+                        {
+                            const double val = accepted_state.cells[c].phases[a].moles[s];
+                            const double conc = val / old_volume(c);
+                            check(std::isfinite(val) && std::isfinite(conc) && (val == 0 || conc != 0) && val >= 0,
+                                "Accepted phase transport inventory/concentration is invalid or unrepresentable.");
+                            old_amounts[k][c] = val;
+                            sol_col[c] = conc;
+                            local_max_abs[k] = std::max(local_max_abs[k], std::abs(val));
+                        }
+                    }
+                    else
+                    {
+                        quantities[k] = Quantity::Energy;
+                        for (std::size_t c = 0; c < nc; ++c)
+                        {
+                            const double val = accepted_state.cells[c].phases[a].internal_energy;
+                            const double conc = val / old_volume(c);
+                            check(std::isfinite(val) && std::isfinite(conc) && (val == 0 || conc != 0),
+                                "Accepted phase transport inventory/concentration is invalid or unrepresentable.");
+                            old_amounts[k][c] = val;
+                            sol_col[c] = conc;
+                            local_max_abs[k] = std::max(local_max_abs[k], std::abs(val));
+                        }
                     }
                 }
-                const bool axial_kinetic = qbmm_detail::uses_axial_kinetic_transport(options, *mesh);
-                if (requires_force || axial_kinetic)
-                {
-                    std::uint64_t physical_fingerprint = 0;
-                    collective_detail::collective_local_validation(*mesh, "Kinetic physical law declarations",
-                        [&]
-                        {
-                            physical_fingerprint = restart_forced_physical_fingerprint(
-                                options, eos, options.qbmm_model.family_transport, axial_kinetic);
-                        });
-                    collective_detail::require_uniform_value(
-                        *mesh, physical_fingerprint, "Kinetic physical provider binding");
-                }
-            }
-            if (uses_qbmm_linear_transport(options.qbmm_model))
-            {
-                collective_detail::require_uniform_value(*mesh, options.qbmm_model.linear_cfl, "QBMM linear CFL cap");
-                collective_detail::require_uniform_value(
-                    *mesh, options.qbmm_model.maximum_linear_substeps, "QBMM linear subcycle limit");
-            }
-            const auto& linear = options.linear;
-            collective_detail::require_uniform_value(
-                *mesh, linear.max_iterations, "Native QBMM transport iteration budget");
-            collective_detail::require_uniform_value(*mesh, linear.tolerance, "Native QBMM transport linear tolerance");
-            collective_detail::require_uniform_value(*mesh, linear.verbosity, "Native QBMM transport linear verbosity");
-            collective_detail::require_uniform_value(
-                *mesh, int(linear.backend), "Native QBMM transport linear backend");
-            collective_detail::require_uniform_value(
-                *mesh, int(linear.preconditioner), "Native QBMM transport preconditioner");
-            collective_detail::require_uniform_value(
-                *mesh, int(linear.reuse_preconditioner), "Native QBMM transport preconditioner reuse");
-        }
-        for (const auto& family : options.qbmm_families)
-        {
-            collective_detail::require_uniform_value(*mesh, int(bool(family)), "Native QBMM phase binding");
-            if (family)
-            {
-                const auto stamp = qbmm_family_stamp(*family);
-                collective_detail::require_uniform_value(*mesh, stamp.catalog_fingerprint, "Native QBMM catalog");
-                collective_detail::require_uniform_value(*mesh, stamp.family_fingerprint, "Native QBMM family");
-                collective_detail::require_uniform_value(*mesh, stamp.mass_scale_kg, "Native QBMM mass scale");
-            }
-        }
-        collective_detail::require_uniform_value(
-            *mesh, int(bool(options.mixture_dynamic_viscosity)), "Low-Mach viscosity closure presence");
-        for (const auto& provider : eos)
-        {
-            collective_detail::require_uniform_value(
-                *mesh, static_cast<int>(provider->kind()), "Low-Mach phase EOS kind");
-            collective_detail::require_uniform_value(
-                *mesh, static_cast<int>(provider->energy_convention()), "Low-Mach caloric convention");
-            collective_detail::require_uniform_value(*mesh, static_cast<int>(provider->enthalpy_pressure_dependence()),
-                "Immutable EOS enthalpy-pressure capability");
-            const auto& bounds = provider->bounds();
-            collective_detail::require_uniform_value(
-                *mesh, bounds.minimum_temperature, "Low-Mach EOS minimum temperature");
-            collective_detail::require_uniform_value(
-                *mesh, bounds.maximum_temperature, "Low-Mach EOS maximum temperature");
-            collective_detail::require_uniform_value(*mesh, bounds.minimum_pressure, "Low-Mach EOS minimum pressure");
-            collective_detail::require_uniform_value(*mesh, bounds.maximum_pressure, "Low-Mach EOS maximum pressure");
-        }
-        epoch = mesh_geometry_epoch(*mesh);
-    }
-    double sum(double local) const
-    {
-        double global = 0;
-        Teuchos::reduceAll(*mesh->owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, 1, &local, &global);
-        return global;
-    }
-    double maximum(double local) const
-    {
-        double global = 0;
-        Teuchos::reduceAll(*mesh->owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 1, &local, &global);
-        return global;
-    }
-    void refresh_numeric_geometry()
-    {
-        geometry.refresh();
-        gradient_cache.refresh();
-        momentum.refresh_geometry();
-        // Inline storage removes a rank-local outer allocation before the pressure
-        // constructor enters its field/cache communication.
-        pressure.emplace(mesh);
-        epoch = mesh_geometry_epoch(*mesh);
-    }
-    void balanced_pressure_gradient(const Vector& acceleration, bool reconstruct_residual)
-    {
-        collective_detail::collective_local_validation(*mesh, "Balanced native body-force pressure gradient",
-            [&]
-            {
-                for (size_t c = 0; c < mesh->num_owned_cells(); ++c)
-                {
-                    const LO cell = static_cast<LO>(c);
-                    const double density = rho.owned_value(cell), pressure = mechanical_pressure.owned_value(cell);
-                    std::array<std::array<real_t, 3>, 3> normal{};
-                    Vector rhs{};
-                    // Use the same unweighted interior LS geometry and periodic image vectors as native gradients.
-                    FVM::detail::visit_gradient_geometry_samples(
-                        *mesh, cell,
-                        [&](const auto& sample)
-                        {
-                            const auto& displacement = sample.direction;
-                            const double mean_density = .5 * density + .5 * rho.local_value(sample.other_lid);
-                            const double residual =
-                                balanced_pressure_residual(mechanical_pressure.local_value(sample.other_lid) - pressure,
-                                    mean_density, acceleration, displacement);
-                            check(std::isfinite(residual), "Balanced native pressure edge residual is nonfinite.");
-                            rhs = rhs + displacement * residual;
-                            for (size_t row = 0; row < 3; ++row)
-                                for (size_t column = 0; column < 3; ++column)
-                                    normal[row][column] += displacement.component(row) * displacement.component(column);
-                        },
-                        false);
-                    auto gradient = FVM::detail::solve_3x3(normal, rhs);
-                    if (!reconstruct_residual)
-                        gradient = acceleration * density + gradient;
-                    for (size_t axis = 0; axis < 3; ++axis)
-                        check(
-                            std::isfinite(gradient.component(axis)), "Balanced native pressure gradient is nonfinite.");
-                    pressure_gradient.set_owned_value(cell, gradient);
-                }
             });
-    }
-    void publish_fields(const State& state, bool publish = false, std::span<const double> control_volumes = {})
-    {
-        for (size_t c = 0; c < state.cells.size(); ++c)
+        Teuchos::reduceAll(
+            *comm, Teuchos::REDUCE_MAX, static_cast<int>(ncols), local_max_abs.data(), global_max_abs.data());
+        for (std::size_t k = 0; k < ncols; ++k)
         {
-            double mass = 0;
-            for (const auto& phase : state.cells[c].phases)
-                mass += phase_mass(phase);
-            rho.set_owned_value(static_cast<LO>(c),
-                mass / (control_volumes.empty() ? mesh->cell_volume(static_cast<LO>(c)) : control_volumes[c]));
-            u.set_owned_value(static_cast<LO>(c), state.cells[c].velocity);
-            mechanical_pressure.set_owned_value(static_cast<LO>(c), state.cells[c].mechanical_pressure);
-        }
-        rho.sync_ghosts();
-        u.sync_ghosts();
-        mechanical_pressure.sync_ghosts();
-        if (publish)
-        {
-            published_rho.owned_data().update(1.0, rho.owned_data(), 0.0);
-            published_rho.sync_ghosts();
-            published_u.owned_data().update(1.0, u.owned_data(), 0.0);
-            published_u.sync_ghosts();
-        }
-    }
-    void publish_fixed(State&& state, Diagnostics&& statistics, std::span<const double> face_flux,
-        std::uint64_t generation, std::shared_ptr<const QbmmPublication> publication = {})
-    {
-        if (options.qbmm_families.empty())
-        {
-            publish_fields(state, true);
-            for (size_t f = 0; f < face_flux.size(); ++f)
-                flux.set_owned_value(static_cast<LO>(f), face_flux[f]);
-            flux.sync_ghosts();
-        }
-        else
-        {
-            stage_publication_fields(state, face_flux);
-            publish_staged_fields();
-        }
-        statistics.family_transport = options.qbmm_model.family_transport;
-        accepted = std::move(state);
-        diagnostics = std::move(statistics);
-        qbmm_publication = std::move(publication);
-        accepted_qbmm_controller = active_qbmm_controller;
-        needs_restart_controller = false;
-        initialized = true;
-        trial_nonce = generation;
-    }
-    void stage_publication_fields(const State& state, std::span<const double> face_flux)
-    {
-        // These corrector workspaces are overwritten before the next preview reads them.
-        // Keep accepted fields and their public objects intact until all imports succeed.
-        collective_detail::collective_local_validation(*mesh, "Low-Mach field staging",
-            [&]
+            active_mask[k] = global_max_abs[k] > 0.0;
+            if (active_mask[k])
             {
-                check(state.cells.size() == mesh->num_owned_cells() && face_flux.size() == mesh->num_owned_faces(),
-                    "Low-Mach publication does not match the owned cell and face maps.");
-                for (size_t c = 0; c < state.cells.size(); ++c)
-                {
-                    const auto cell = static_cast<LO>(c);
-                    const auto& candidate = state.cells[c];
-                    double mass = 0;
-                    for (const auto& phase : candidate.phases)
-                        mass += phase_mass(phase);
-                    const double density = mass / mesh->cell_volume(cell);
-                    check(std::isfinite(density) && density > 0, "Low-Mach publication density is invalid.");
-                    old_rho.set_owned_value(cell, density);
-                    mu.set_owned_value(cell, density);
-                    old_u.set_owned_value(cell, candidate.velocity);
-                    pressure_gradient.set_owned_value(cell, candidate.velocity);
-                    old_scalar.set_owned_value(cell, candidate.mechanical_pressure);
-                }
-                for (size_t f = 0; f < face_flux.size(); ++f)
-                {
-                    check(std::isfinite(face_flux[f]), "Low-Mach publication face flux is invalid.");
-                    trial_flux.set_owned_value(static_cast<LO>(f), face_flux[f]);
-                }
-            });
-        old_rho.sync_ghosts();
-        mu.sync_ghosts();
-        old_u.sync_ghosts();
-        pressure_gradient.sync_ghosts();
-        old_scalar.sync_ghosts();
-        trial_flux.sync_ghosts();
-    }
-    void publish_staged_fields() noexcept
-    {
-        const auto swap_storage = [](auto& accepted_field, auto& staged_field)
+                ++multi_diag.active_columns;
+            }
+        }
+        multi_diag.pack_unpack_seconds +=
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - pack_start).count();
+
+        std::vector<FVM::MultiColumnScalarInput<Pack, Mesh>> mc_cols(ncols);
+        std::vector<std::span<const double>> old_spans(ncols);
+        for (std::size_t k = 0; k < ncols; ++k)
         {
-            accepted_field.owned_data().swap(staged_field.owned_data());
-            accepted_field.overlap_data().swap(staged_field.overlap_data());
-        };
-        swap_storage(rho, old_rho);
-        swap_storage(published_rho, mu);
-        swap_storage(u, old_u);
-        swap_storage(published_u, pressure_gradient);
-        swap_storage(mechanical_pressure, old_scalar);
-        swap_storage(flux, trial_flux);
-    }
-    FVM::TransportSystem<Pack> assemble_phase_transport(
-        const FaceField& phase_flux, double dt, const FVM::ALEControlVolumeState* ale = nullptr)
-    {
-        using Factory = FVM::TransportSystemFactory<Pack, Mesh>;
-        return Factory::assemble(typename Factory::WeightedScalarTerms{.history = {old_scalar, dt},
-                                     .face_fluxes = phase_flux,
-                                     .coefficients = {unit, unit, zero},
-                                     .sources = {.source = [](LO) { return 0.0; }}},
-            typename Factory::WeightedScalarBoundary{
-                .condition = [](int, size_t) { return BoundaryCondition{BoundaryConditionType::Neumann, 0}; },
-                .value = [](int, size_t) { return 0.0; }},
+            old_spans[k] = old_amounts[k];
+            mc_cols[k] = FVM::MultiColumnScalarInput<Pack, Mesh>{.extensive_old_inventories = old_spans[k],
+                .source = [](LO) { return 0.0; },
+                .boundary_value = [](int, std::size_t) { return 0.0; },
+                .neumann_flux = [](int, std::size_t) { return 0.0; },
+                .allow_negative = (quantities[k] == Quantity::Energy)};
+        }
+
+        const auto asm_start = std::chrono::steady_clock::now();
+        auto mc_sys = Factory::assemble_multi_column(typename Factory::MultiColumnWeightedTerms{.time_step = dt,
+                                                         .face_fluxes = *phase_fluxes[a],
+                                                         .coefficients = {unit, unit, zero},
+                                                         .columns = std::move(mc_cols)},
+            typename Factory::MultiColumnWeightedBoundary{
+                .condition = [](int, std::size_t) { return BoundaryCondition{BoundaryConditionType::Neumann, 0}; }},
             typename Factory::WeightedScalarOptions{.discretization = {.time = FVM::ScalarTimeScheme::BackwardEuler,
                                                         .convection = FVM::ScalarConvectionScheme::Upwind},
                 .correction = {FVM::NonOrthogonalTreatment::Implicit, nullptr}},
-            typename Factory::WeightedScalarContext{.geometry_cache = &geometry, .ale = ale});
-    }
-    std::vector<QbmmFaceFlux> transport_qbmm(const State& previous, State& candidate, size_t phase,
-        const FaceField& phase_flux, double dt, Diagnostics& statistics, const FVM::ALEControlVolumeState* ale)
-    {
-        const size_t species = eos[phase]->catalog().species().size(), cells = previous.cells.size();
-        std::vector<std::vector<double>> old_amount, amount;
-        collective_detail::collective_local_validation(*mesh, "Native QBMM block assembly input",
-            [&]
-            {
-                if (qbmm_block_workspaces.empty())
-                    qbmm_block_workspaces.resize(options.qbmm_families.size());
-                old_amount.assign(species + 4, std::vector<double>(cells));
-                for (size_t c = 0; c < cells; ++c)
-                {
-                    const auto& cell = previous.cells[c];
-                    for (size_t s = 0; s < species; ++s)
-                        old_amount[s][c] = cell.phases[phase].moles[s];
-                    old_amount[species][c] = *cell.phase_numbers[phase];
-                    old_amount[species + 1][c] = cell.qbmm_shape[phase]->H2;
-                    old_amount[species + 2][c] = cell.qbmm_shape[phase]->H3;
-                    old_amount[species + 3][c] = cell.phases[phase].internal_energy;
-                    const double volume = ale ? ale->old_cell_volumes()[c] : mesh->cell_volume(static_cast<LO>(c));
-                    const double trace =
-                        transport_consistency_detail::transport_concentration(old_amount[species][c], volume);
-                    old_scalar.set_owned_value(static_cast<LO>(c), trace);
-                }
-            });
-        old_scalar.sync_ghosts();
-        // One native concrete operator owns the complete family, including signed phase energy.
-        const auto system = assemble_phase_transport(phase_flux, dt, ale);
-        auto block = transport_consistency_detail::enforce_block(mesh, old_amount, phase_flux, dt, amount,
-            *system.matrix, *system.rhs, options.linear, options.conservation_relative_tolerance, species, ale,
-            qbmm_block_workspaces[phase]);
-        std::array<long double, 2> local_h1{}, global_h1{};
-        collective_detail::collective_local_validation(*mesh, "Native represented QBMM transport block",
-            [&]
-            {
-                const auto& family = *options.qbmm_families[phase];
-                detail::CompensatedSum<long double> defect, magnitude;
-                for (size_t c = 0; c < cells; ++c)
-                {
-                    auto& cell = candidate.cells[c];
-                    for (size_t s = 0; s < species; ++s)
-                        cell.phases[phase].moles[s] = amount[s][c];
-                    cell.phase_numbers[phase] = amount[species][c];
-                    cell.qbmm_shape[phase] = QbmmShapeState{amount[species + 1][c], amount[species + 2][c]};
-                    cell.phases[phase].internal_energy = amount[species + 3][c];
-                    const long double old_h1 = family.scaled_mass(previous.cells[c].phases[phase].moles);
-                    const long double new_h1 = family.scaled_mass(cell.phases[phase].moles);
-                    defect += new_h1 - old_h1;
-                    magnitude += old_h1;
-                    magnitude += new_h1;
-                }
-                // No source/thermodynamic callback may see a split or unrealizable block.
-                qbmm_detail::validate_transport(options, candidate);
-                std::vector<double> normalized_species;
-                for (const auto& packet : block.owned_flux)
-                {
-                    double maximum_rate = 0;
-                    for (const double rate : packet.species_molar_flux)
-                        maximum_rate = std::max(maximum_rate, std::abs(rate));
-                    bool absent;
-                    if (std::fpclassify(maximum_rate) == FP_SUBNORMAL)
-                    {
-                        // Move the common subnormal exponent out of the rates before
-                        // the schema multiplies them by their species molar masses.
-                        int mass_exponent = std::numeric_limits<int>::min();
-                        for (size_t s = 0; s < species; ++s)
-                            if (const double rate = packet.species_molar_flux[s]; rate != 0)
-                                mass_exponent = std::max(mass_exponent,
-                                    std::ilogb(rate) + std::ilogb(family.catalog().species()[s].molarMass) + 2);
-                        mass_exponent += static_cast<int>(std::bit_width(species - 1));
-                        const int h1_exponent = mass_exponent - std::ilogb(family.mass_scale_kg());
-                        const int headroom =
-                            std::numeric_limits<double>::max_exponent - 1 - std::max(mass_exponent, h1_exponent);
-                        const int shift = std::clamp(headroom, 0, -1 - std::ilogb(maximum_rate));
-                        normalized_species.resize(species);
-                        for (size_t s = 0; s < species; ++s)
-                            normalized_species[s] = std::scalbn(packet.species_molar_flux[s], shift);
-                        const double scaled_h1 = family.scaled_mass_change(normalized_species);
-                        const double h1 = std::scalbn(scaled_h1, -shift);
-                        // Preserve the schema's represented-H1 gate at the physical scale.
-                        check(scaled_h1 == 0 || (h1 != 0 && std::abs(std::scalbn(h1, shift) / scaled_h1 - 1.) <=
-                                                                64 * std::numeric_limits<double>::epsilon()),
-                            "QBMM face H1 cannot be represented within the roundoff budget.");
-                        absent = h1 == 0;
-                    }
-                    else
-                        absent = family.scaled_mass_change(packet.species_molar_flux) == 0;
-                    check(absent == (packet.population_number_flux == 0) && absent == (packet.shape_flux.H2 == 0) &&
-                              absent == (packet.shape_flux.H3 == 0),
-                        "QBMM canonical material and moment face packet presence differs.");
-                }
-                local_h1 = {defect.value(), magnitude.value()};
-            });
-        const auto comm = mesh->owned_cell_map()->getComm();
-        transport_consistency_detail::sum_qbmm_budget(*comm, local_h1, global_h1);
-        check(source_stage_detail::normalized(global_h1[0], global_h1[1],
-                  transport_consistency_detail::qbmm_closed_budget_tolerance(comm->getSize())) <= 1,
-            "QBMM transport fails its closed derived H1 budget.");
-        statistics.transport_consistency_refinements += block.sweeps;
-        auto& block_transport = statistics.qbmm_block_transport;
-        ++block_transport.families;
-        block_transport.sweeps += static_cast<std::size_t>(block.sweeps);
-        block_transport.halo_cell_imports += block.halo_cell_imports;
-        block_transport.halo_face_imports += block.halo_face_imports;
-        block_transport.halo_exchange_seconds += block.halo_exchange_seconds;
-        block_transport.consistency_repair_seconds += block.consistency_repair_seconds;
-        for (size_t q = 0; q < block.components.size(); ++q)
-        {
-            const auto& component = block.components[q];
-            statistics.transport_linear.add(component.linear);
-            statistics.maximum_initial_transport_residual =
-                std::max(statistics.maximum_initial_transport_residual, component.initial_residual);
-            double* residual = q < species        ? &statistics.maximum_species_transport_residual
-                               : q == species     ? &statistics.maximum_population_transport_residual
-                               : q == species + 3 ? &statistics.maximum_energy_transport_residual
-                                                  : &statistics.maximum_shape_transport_residual;
-            *residual = std::max(*residual, component.final_residual);
-        }
-        return std::move(block.owned_flux);
-    }
-    void transport(std::span<const double> old_amount, const FaceField& phase_flux, double dt,
-        std::vector<double>& new_amount, Diagnostics& statistics, transport_consistency_detail::Quantity quantity,
-        const FVM::ALEControlVolumeState* ale = nullptr)
-    {
-        collective_detail::collective_local_validation(*mesh, "Accepted low-Mach transport concentration",
-            [&]
-            {
-                for (size_t c = 0; c < old_amount.size(); ++c)
-                {
-                    const double value =
-                        old_amount[c] / (ale ? ale->old_cell_volumes()[c] : mesh->cell_volume(static_cast<LO>(c)));
-                    check(std::isfinite(old_amount[c]) && std::isfinite(value) && (old_amount[c] == 0 || value != 0) &&
-                              (quantity == transport_consistency_detail::Quantity::Energy || old_amount[c] >= 0),
-                        "Accepted phase transport inventory/concentration is invalid or unrepresentable.");
-                    old_scalar.set_owned_value(static_cast<LO>(c), value);
-                }
-            });
-        old_scalar.sync_ghosts();
-        scalar.owned_data().update(1.0, old_scalar.owned_data(), 0.0);
-        auto system = assemble_phase_transport(phase_flux, dt, ale);
+            typename Factory::MultiColumnWeightedContext{.geometry_cache = &geometry, .ale = ale});
+        multi_diag.matrix_assembly_seconds +=
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - asm_start).count();
+        ++multi_diag.matrix_assemblies;
+
         transport_solver.notify_operator_values_changed();
-        const auto result =
-            transport_solver.solve_with_statistics(system.matrix, *system.rhs, scalar.owned_data(), options.linear);
-        if (!result.converged)
+        MultiRhsSolveOptions multi_opts;
+        multi_opts.solver = options.linear;
+        multi_opts.active_columns = active_mask;
+        const auto linear_result =
+            transport_solver.solve_multi_rhs_with_statistics(mc_sys.matrix, *mc_sys.rhs, buffer_mv, multi_opts);
+        if (!linear_result.converged)
+        {
             throw std::runtime_error("Low-Mach phase transport failed true linear residual gate.");
-        const auto consistent =
-            transport_consistency_detail::enforce(mesh, old_amount, phase_flux, dt, scalar, new_amount, *system.matrix,
-                *system.rhs, result, options.linear, options.conservation_relative_tolerance, quantity, ale);
+        }
+
+        multi_diag.preconditioner_builds += linear_result.preconditioner_builds;
+        multi_diag.operator_apply_calls += linear_result.operator_apply_calls;
+        multi_diag.operator_column_applies += linear_result.operator_column_applies;
+        multi_diag.max_batch_width = std::max(multi_diag.max_batch_width, linear_result.max_batch_width);
+        multi_diag.batch_krylov_iterations += linear_result.batch_krylov_iterations;
+        multi_diag.column_serial_iterations += linear_result.column_serial_iterations;
+        multi_diag.preconditioner_setup_seconds += linear_result.timings.preconditioner_setup_seconds;
+        multi_diag.linear_solve_seconds += linear_result.timings.solve_seconds;
+        multi_diag.pack_unpack_seconds += linear_result.timings.pack_unpack_seconds;
+        switch (linear_result.execution_mode)
+        {
+            case MultiRhsExecutionMode::BatchedKrylov:
+                ++multi_diag.batched_krylov_solves;
+                break;
+            case MultiRhsExecutionMode::ColumnSerial:
+                ++multi_diag.column_serial_solves;
+                break;
+            case MultiRhsExecutionMode::SingleRhs:
+                ++multi_diag.single_rhs_solves;
+                break;
+        }
+
+        std::vector<std::vector<double>> new_amounts;
+        const auto consistent = transport_consistency_detail::enforce_batch(mesh, old_spans, quantities, active_mask,
+            *phase_fluxes[a], dt, buffer_mv, new_amounts, *mc_sys.matrix, *mc_sys.rhs, linear_result, options.linear,
+            options.conservation_relative_tolerance, ale, transport_workspaces[g]);
+
         statistics.transport_linear.add(consistent.linear);
-        statistics.transport_consistency_refinements += consistent.refinements;
+        statistics.transport_consistency_refinements += consistent.total_refinements;
         statistics.maximum_initial_transport_residual =
             std::max(statistics.maximum_initial_transport_residual, consistent.initial_residual);
-        if (quantity == transport_consistency_detail::Quantity::Species)
-            statistics.maximum_species_transport_residual =
-                std::max(statistics.maximum_species_transport_residual, consistent.final_residual);
-        else if (quantity == transport_consistency_detail::Quantity::Energy)
-            statistics.maximum_energy_transport_residual =
-                std::max(statistics.maximum_energy_transport_residual, consistent.final_residual);
-        else
-            statistics.maximum_population_transport_residual =
-                std::max(statistics.maximum_population_transport_residual, consistent.final_residual);
-    }
-    struct CarrierSpeciesSlot
-    {
-        std::size_t group_index = 0;
-        std::size_t column_index = 0;
-    };
-    bool is_qbmm_bound(std::size_t phase) const
-    {
-        return !options.qbmm_families.empty() && options.qbmm_families[phase];
-    }
-    void transport_unbound_carriers(const State& accepted_state, State& trial_state,
-        const std::vector<std::unique_ptr<FaceField>>& phase_fluxes, double dt, int corrector_iteration,
-        Diagnostics& statistics, std::vector<CarrierSpeciesSlot>& species_slots, double& local_caloric_transport,
-        double& local_energy_transport, const FVM::ALEControlVolumeState* ale)
-    {
-        using Factory = FVM::TransportSystemFactory<Pack, Mesh>;
-        using Quantity = transport_consistency_detail::Quantity;
-        const std::size_t nc = accepted_state.cells.size();
-        const std::size_t np = eos.size();
-        const std::size_t ns = eos.front()->catalog().species().size();
-        const auto& catalog = eos.front()->catalog();
-        const auto comm = mesh->owned_cell_map()->getComm();
+        multi_diag.halo_cell_imports += consistent.halo_cell_imports;
+        multi_diag.halo_face_imports += consistent.halo_face_imports;
+        multi_diag.halo_exchange_seconds += consistent.halo_exchange_seconds;
+        multi_diag.consistency_repair_seconds += consistent.consistency_repair_seconds;
 
-        auto carrier_for_phase = [&](std::size_t phase_index) -> FVM::CarrierId
-        { return resolved_carrier_identity(options.phase_roles[phase_index], phase_index); };
-
-        std::vector<FVM::PlannedColumnEntry> entries;
-        entries.reserve(np * (ns + 2));
-        for (std::size_t a = 0; a < np; ++a)
+        const auto unpack_start = std::chrono::steady_clock::now();
+        for (std::size_t k = 0; k < ncols; ++k)
         {
-            if (is_qbmm_bound(a))
-                continue;
-            const auto carrier = carrier_for_phase(a);
-            FVM::TransportOperatorKey key;
-            key.mesh_identity = mesh.get();
-            key.geometry_epoch = epoch;
-            key.has_ale = (ale != nullptr);
-            key.ale_old_geometry_epoch = ale ? ale->old_geometry_epoch() : 0;
-            key.ale_new_geometry_epoch = ale ? ale->new_geometry_epoch() : 0;
-            key.time_step = dt;
-            key.discretization = {.time = FVM::ScalarTimeScheme::BackwardEuler,
-                .convection = FVM::ScalarConvectionScheme::Upwind};
-            key.non_orthogonal_treatment = FVM::NonOrthogonalTreatment::Implicit;
-            key.storage_weight = {&unit, 1};
-            key.advection_flux = {phase_fluxes[a].get(), static_cast<std::uint64_t>(corrector_iteration + 1)};
-            key.advection_weight = {&unit, 1};
-            key.diffusivity = {&zero, 1};
-
-            if (options.phase_roles[a].role == PhaseRole::DispersedGas)
+            multi_diag.column_consistency_sweeps.push_back(consistent.column_refinements[k]);
+            if (quantities[k] == Quantity::Species)
             {
-                entries.push_back(FVM::PlannedColumnEntry{
-                    FVM::TransportColumn{carrier, FVM::QuantityKind::PopulationNumber, std::nullopt,
-                        carrier.identity, {.allow_negative = false}, a},
-                    key});
+                statistics.maximum_species_transport_residual =
+                    std::max(statistics.maximum_species_transport_residual, consistent.column_final_residuals[k]);
+                const std::size_t s = local_species_indices[k];
+                species_slots[a * ns + s] = {g, k};
+                for (std::size_t c = 0; c < nc; ++c)
+                {
+                    trial_state.cells[c].phases[a].moles[s] = new_amounts[k][c];
+                }
             }
-            for (std::size_t s = 0; s < ns; ++s)
+            else if (quantities[k] == Quantity::Population)
             {
-                entries.push_back(FVM::PlannedColumnEntry{
-                    FVM::TransportColumn{carrier, FVM::QuantityKind::SpeciesMoles, catalog.species()[s].id, {},
-                        {.allow_negative = false}, a},
-                    key});
+                statistics.maximum_population_transport_residual =
+                    std::max(statistics.maximum_population_transport_residual, consistent.column_final_residuals[k]);
+                collective_detail::collective_local_validation(*mesh, "Transported population numbers",
+                    [&]
+                    {
+                        for (std::size_t c = 0; c < nc; ++c)
+                        {
+                            check(std::isfinite(new_amounts[k][c]) && new_amounts[k][c] >= 0,
+                                "Population transport produced a negative/nonfinite number.");
+                            trial_state.cells[c].phase_numbers[a] = new_amounts[k][c];
+                            const double concentration = new_amounts[k][c] / new_volume(c);
+                            check(std::isfinite(concentration),
+                                "Transported population concentration is not representable.");
+                        }
+                    });
             }
-            entries.push_back(FVM::PlannedColumnEntry{
-                FVM::TransportColumn{carrier, FVM::QuantityKind::InternalEnergy, std::nullopt, {},
-                    {.allow_negative = true}, a},
-                key});
+            else
+            {
+                statistics.maximum_energy_transport_residual =
+                    std::max(statistics.maximum_energy_transport_residual, consistent.column_final_residuals[k]);
+                for (std::size_t c = 0; c < nc; ++c)
+                {
+                    trial_state.cells[c].phases[a].internal_energy = new_amounts[k][c];
+                }
+                ScalarField caloric_carrier_density(mesh, "caloric_transport_characteristic");
+                collective_detail::collective_local_validation(*mesh, "Low-Mach caloric transport scales",
+                    [&]
+                    {
+                        for (std::size_t c = 0; c < nc; ++c)
+                        {
+                            const LO cell = static_cast<LO>(c);
+                            const auto& old_phase = accepted_state.cells[c].phases[a];
+                            const double mass = phase_mass(old_phase);
+                            double caloric = 0;
+                            if (mass > 0)
+                            {
+                                caloric = mass * old_phase.temperature *
+                                          old_phase.thermodynamics
+                                              ->evaluate(old_phase.temperature, old_phase.absolute_pressure,
+                                                  fractions(old_phase))
+                                              .internal_energy_temperature;
+                            }
+                            caloric_carrier_density.set_owned_value(
+                                cell, caloric / (ale ? ale->old_cell_volumes()[c] : mesh->cell_volume(cell)));
+                        }
+                    });
+                caloric_carrier_density.sync_ghosts();
+                const auto energy_overlap = transport_workspaces[g].conc_overlap->getData(k);
+                for (std::size_t f = 0; f < mesh->num_owned_faces(); ++f)
+                {
+                    const LO face = static_cast<LO>(f);
+                    if (mesh->is_boundary_face(face))
+                    {
+                        continue;
+                    }
+                    const double phi = phase_fluxes[a]->local_value(face);
+                    const LO owner = mesh->owner_cell(face);
+                    const LO donor = phi >= 0 ? owner : mesh->opposite_or_periodic_neighbor_cell(face, owner);
+                    local_energy_transport += dt * std::abs(phi * energy_overlap[donor]);
+                    local_caloric_transport += dt * std::abs(phi * caloric_carrier_density.local_value(donor));
+                }
+            }
         }
-
-        if (entries.empty())
-            return;
-        const auto plan = FVM::build_carrier_transport_plan(
-            entries, FVM::CarrierTransportPlanOptions{.allow_cross_carrier_sharing = false});
-        transport_workspaces.resize(plan.operator_groups.size());
-        carrier_buffers.resize(plan.operator_groups.size());
-        species_slots.assign(np * ns, {});
-
-        auto& multi_diag = statistics.transport_multi_rhs;
-        multi_diag = {};
-        multi_diag.operator_groups = plan.operator_groups.size();
-        multi_diag.transported_columns = plan.columns.size();
-
-        std::unordered_map<std::uint64_t, std::size_t> species_index_by_id;
-        species_index_by_id.reserve(ns);
-        for (std::size_t s = 0; s < ns; ++s)
-        {
-            species_index_by_id[catalog.species()[s].id] = s;
-        }
-
-        const auto old_volume = [&](std::size_t c)
-        { return ale ? ale->old_cell_volumes()[c] : mesh->cell_volume(static_cast<LO>(c)); };
-        const auto new_volume = [&](std::size_t c)
-        { return ale ? ale->new_cell_volumes()[c] : mesh->cell_volume(static_cast<LO>(c)); };
-
-        for (std::size_t g = 0; g < plan.operator_groups.size(); ++g)
-        {
-            const auto& group = plan.operator_groups[g];
-            const std::size_t a = plan.columns[group.plan_column_indices.front()].source_index;
-            const std::size_t ncols = group.plan_column_indices.size();
-
-            std::vector<std::vector<double>> old_amounts(ncols, std::vector<double>(nc, 0.0));
-            std::vector<Quantity> quantities(ncols);
-            std::vector<std::size_t> local_species_indices(ncols, ns);
-            std::vector<double> local_max_abs(ncols, 0.0);
-            std::vector<double> global_max_abs(ncols, 0.0);
-            std::vector<bool> active_mask(ncols, false);
-
-            const auto pack_start = std::chrono::steady_clock::now();
-            auto& buffer_mv = carrier_buffers[g].ensure(mesh->owned_cell_map(), ncols);
-            collective_detail::collective_local_validation(*mesh, "Accepted low-Mach batched transport concentration",
-                [&]
-                {
-                    for (std::size_t k = 0; k < ncols; ++k)
-                    {
-                        const auto& col_meta = plan.columns[group.plan_column_indices[k]];
-                        check(col_meta.source_index == a,
-                            "Low-Mach cross-carrier operator sharing is disabled.");
-                        auto sol_col = buffer_mv.getDataNonConst(k);
-                        if (col_meta.quantity == FVM::QuantityKind::PopulationNumber)
-                        {
-                            quantities[k] = Quantity::Population;
-                            for (std::size_t c = 0; c < nc; ++c)
-                            {
-                                const double val = *accepted_state.cells[c].phase_numbers[a];
-                                const double conc = val / old_volume(c);
-                                check(std::isfinite(val) && std::isfinite(conc) && (val == 0 || conc != 0) && val >= 0,
-                                    "Population number concentration is not representable.");
-                                old_amounts[k][c] = val;
-                                sol_col[c] = conc;
-                                local_max_abs[k] = std::max(local_max_abs[k], std::abs(val));
-                            }
-                        }
-                        else if (col_meta.quantity == FVM::QuantityKind::SpeciesMoles)
-                        {
-                            quantities[k] = Quantity::Species;
-                            const std::size_t s = species_index_by_id.at(*col_meta.species_id);
-                            local_species_indices[k] = s;
-                            for (std::size_t c = 0; c < nc; ++c)
-                            {
-                                const double val = accepted_state.cells[c].phases[a].moles[s];
-                                const double conc = val / old_volume(c);
-                                check(std::isfinite(val) && std::isfinite(conc) && (val == 0 || conc != 0) && val >= 0,
-                                    "Accepted phase transport inventory/concentration is invalid or unrepresentable.");
-                                old_amounts[k][c] = val;
-                                sol_col[c] = conc;
-                                local_max_abs[k] = std::max(local_max_abs[k], std::abs(val));
-                            }
-                        }
-                        else
-                        {
-                            quantities[k] = Quantity::Energy;
-                            for (std::size_t c = 0; c < nc; ++c)
-                            {
-                                const double val = accepted_state.cells[c].phases[a].internal_energy;
-                                const double conc = val / old_volume(c);
-                                check(std::isfinite(val) && std::isfinite(conc) && (val == 0 || conc != 0),
-                                    "Accepted phase transport inventory/concentration is invalid or unrepresentable.");
-                                old_amounts[k][c] = val;
-                                sol_col[c] = conc;
-                                local_max_abs[k] = std::max(local_max_abs[k], std::abs(val));
-                            }
-                        }
-                    }
-                });
-            Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, static_cast<int>(ncols),
-                local_max_abs.data(), global_max_abs.data());
-            for (std::size_t k = 0; k < ncols; ++k)
-            {
-                active_mask[k] = global_max_abs[k] > 0.0;
-                if (active_mask[k])
-                {
-                    ++multi_diag.active_columns;
-                }
-            }
-            multi_diag.pack_unpack_seconds +=
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - pack_start).count();
-
-            std::vector<FVM::MultiColumnScalarInput<Pack, Mesh>> mc_cols(ncols);
-            std::vector<std::span<const double>> old_spans(ncols);
-            for (std::size_t k = 0; k < ncols; ++k)
-            {
-                old_spans[k] = old_amounts[k];
-                mc_cols[k] = FVM::MultiColumnScalarInput<Pack, Mesh>{
-                    .extensive_old_inventories = old_spans[k],
-                    .source = [](LO) { return 0.0; },
-                    .boundary_value = [](int, std::size_t) { return 0.0; },
-                    .neumann_flux = [](int, std::size_t) { return 0.0; },
-                    .allow_negative = (quantities[k] == Quantity::Energy)};
-            }
-
-            const auto asm_start = std::chrono::steady_clock::now();
-            auto mc_sys = Factory::assemble_multi_column(
-                typename Factory::MultiColumnWeightedTerms{
-                    .time_step = dt,
-                    .face_fluxes = *phase_fluxes[a],
-                    .coefficients = {unit, unit, zero},
-                    .columns = std::move(mc_cols)},
-                typename Factory::MultiColumnWeightedBoundary{
-                    .condition = [](int, std::size_t) { return BoundaryCondition{BoundaryConditionType::Neumann, 0}; }},
-                typename Factory::WeightedScalarOptions{
-                    .discretization = {.time = FVM::ScalarTimeScheme::BackwardEuler,
-                        .convection = FVM::ScalarConvectionScheme::Upwind},
-                    .correction = {FVM::NonOrthogonalTreatment::Implicit, nullptr}},
-                typename Factory::MultiColumnWeightedContext{.geometry_cache = &geometry, .ale = ale});
-            multi_diag.matrix_assembly_seconds +=
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - asm_start).count();
-            ++multi_diag.matrix_assemblies;
-
-            transport_solver.notify_operator_values_changed();
-            MultiRhsSolveOptions multi_opts;
-            multi_opts.solver = options.linear;
-            multi_opts.active_columns = active_mask;
-            const auto linear_result = transport_solver.solve_multi_rhs_with_statistics(
-                mc_sys.matrix, *mc_sys.rhs, buffer_mv, multi_opts);
-            if (!linear_result.converged)
-            {
-                throw std::runtime_error("Low-Mach phase transport failed true linear residual gate.");
-            }
-
-            multi_diag.preconditioner_builds += linear_result.preconditioner_builds;
-            multi_diag.operator_apply_calls += linear_result.operator_apply_calls;
-            multi_diag.operator_column_applies += linear_result.operator_column_applies;
-            multi_diag.max_batch_width = std::max(multi_diag.max_batch_width, linear_result.max_batch_width);
-            multi_diag.batch_krylov_iterations += linear_result.batch_krylov_iterations;
-            multi_diag.column_serial_iterations += linear_result.column_serial_iterations;
-            multi_diag.preconditioner_setup_seconds += linear_result.timings.preconditioner_setup_seconds;
-            multi_diag.linear_solve_seconds += linear_result.timings.solve_seconds;
-            multi_diag.pack_unpack_seconds += linear_result.timings.pack_unpack_seconds;
-            switch (linear_result.execution_mode)
-            {
-                case MultiRhsExecutionMode::BatchedKrylov:
-                    ++multi_diag.batched_krylov_solves;
-                    break;
-                case MultiRhsExecutionMode::ColumnSerial:
-                    ++multi_diag.column_serial_solves;
-                    break;
-                case MultiRhsExecutionMode::SingleRhs:
-                    ++multi_diag.single_rhs_solves;
-                    break;
-            }
-
-            std::vector<std::vector<double>> new_amounts;
-            const auto consistent = transport_consistency_detail::enforce_batch(
-                mesh, old_spans, quantities, active_mask, *phase_fluxes[a], dt, buffer_mv, new_amounts,
-                *mc_sys.matrix, *mc_sys.rhs, linear_result, options.linear,
-                options.conservation_relative_tolerance, ale, transport_workspaces[g]);
-
-            statistics.transport_linear.add(consistent.linear);
-            statistics.transport_consistency_refinements += consistent.total_refinements;
-            statistics.maximum_initial_transport_residual =
-                std::max(statistics.maximum_initial_transport_residual, consistent.initial_residual);
-            multi_diag.halo_cell_imports += consistent.halo_cell_imports;
-            multi_diag.halo_face_imports += consistent.halo_face_imports;
-            multi_diag.halo_exchange_seconds += consistent.halo_exchange_seconds;
-            multi_diag.consistency_repair_seconds += consistent.consistency_repair_seconds;
-
-            const auto unpack_start = std::chrono::steady_clock::now();
-            for (std::size_t k = 0; k < ncols; ++k)
-            {
-                multi_diag.column_consistency_sweeps.push_back(consistent.column_refinements[k]);
-                if (quantities[k] == Quantity::Species)
-                {
-                    statistics.maximum_species_transport_residual = std::max(
-                        statistics.maximum_species_transport_residual, consistent.column_final_residuals[k]);
-                    const std::size_t s = local_species_indices[k];
-                    species_slots[a * ns + s] = {g, k};
-                    for (std::size_t c = 0; c < nc; ++c)
-                    {
-                        trial_state.cells[c].phases[a].moles[s] = new_amounts[k][c];
-                    }
-                }
-                else if (quantities[k] == Quantity::Population)
-                {
-                    statistics.maximum_population_transport_residual = std::max(
-                        statistics.maximum_population_transport_residual, consistent.column_final_residuals[k]);
-                    collective_detail::collective_local_validation(*mesh, "Transported population numbers",
-                        [&]
-                        {
-                            for (std::size_t c = 0; c < nc; ++c)
-                            {
-                                check(std::isfinite(new_amounts[k][c]) && new_amounts[k][c] >= 0,
-                                    "Population transport produced a negative/nonfinite number.");
-                                trial_state.cells[c].phase_numbers[a] = new_amounts[k][c];
-                                const double concentration = new_amounts[k][c] / new_volume(c);
-                                check(std::isfinite(concentration),
-                                    "Transported population concentration is not representable.");
-                            }
-                        });
-                }
-                else
-                {
-                    statistics.maximum_energy_transport_residual = std::max(
-                        statistics.maximum_energy_transport_residual, consistent.column_final_residuals[k]);
-                    for (std::size_t c = 0; c < nc; ++c)
-                    {
-                        trial_state.cells[c].phases[a].internal_energy = new_amounts[k][c];
-                    }
-                    ScalarField caloric_carrier_density(mesh, "caloric_transport_characteristic");
-                    collective_detail::collective_local_validation(*mesh, "Low-Mach caloric transport scales",
-                        [&]
-                        {
-                            for (std::size_t c = 0; c < nc; ++c)
-                            {
-                                const LO cell = static_cast<LO>(c);
-                                const auto& old_phase = accepted_state.cells[c].phases[a];
-                                const double mass = phase_mass(old_phase);
-                                double caloric = 0;
-                                if (mass > 0)
-                                {
-                                    caloric = mass * old_phase.temperature *
-                                              old_phase.thermodynamics
-                                                  ->evaluate(old_phase.temperature, old_phase.absolute_pressure,
-                                                      fractions(old_phase))
-                                                  .internal_energy_temperature;
-                                }
-                                caloric_carrier_density.set_owned_value(
-                                    cell, caloric / (ale ? ale->old_cell_volumes()[c] : mesh->cell_volume(cell)));
-                            }
-                        });
-                    caloric_carrier_density.sync_ghosts();
-                    const auto energy_overlap = transport_workspaces[g].conc_overlap->getData(k);
-                    for (std::size_t f = 0; f < mesh->num_owned_faces(); ++f)
-                    {
-                        const LO face = static_cast<LO>(f);
-                        if (mesh->is_boundary_face(face))
-                        {
-                            continue;
-                        }
-                        const double phi = phase_fluxes[a]->local_value(face);
-                        const LO owner = mesh->owner_cell(face);
-                        const LO donor = phi >= 0 ? owner : mesh->opposite_or_periodic_neighbor_cell(face, owner);
-                        local_energy_transport += dt * std::abs(phi * energy_overlap[donor]);
-                        local_caloric_transport += dt * std::abs(phi * caloric_carrier_density.local_value(donor));
-                    }
-                }
-            }
-            multi_diag.pack_unpack_seconds +=
-                std::chrono::duration<double>(std::chrono::steady_clock::now() - unpack_start).count();
-        }
-        multi_diag.execution_mode = multi_diag.batched_krylov_solves > 0
-                                        ? MultiRhsExecutionMode::BatchedKrylov
-                                        : (multi_diag.column_serial_solves > 0 ? MultiRhsExecutionMode::ColumnSerial
-                                                                               : MultiRhsExecutionMode::SingleRhs);
+        multi_diag.pack_unpack_seconds +=
+            std::chrono::duration<double>(std::chrono::steady_clock::now() - unpack_start).count();
     }
-};
+    multi_diag.execution_mode = multi_diag.batched_krylov_solves > 0
+                                    ? MultiRhsExecutionMode::BatchedKrylov
+                                    : (multi_diag.column_serial_solves > 0 ? MultiRhsExecutionMode::ColumnSerial
+                                                                           : MultiRhsExecutionMode::SingleRhs);
+}
+
+LowMachMixtureSolver::Implementation::~Implementation() = default;
+
 LowMachMixtureSolver::LowMachMixtureSolver(
     SP<const Mesh> mesh, std::vector<std::shared_ptr<const MixtureThermodynamics>> providers, Options options)
     : d(std::make_unique<Implementation>(std::move(mesh), std::move(providers), std::move(options)))
@@ -2211,10 +2067,6 @@ void LowMachMixtureSolver::restore(const Checkpoint& saved, const ControllerLeas
     d->needs_restart_controller = accepted_controller.has_value();
     d->qbmm_legacy_default_only = saved.qbmm_legacy_default_only;
 }
-
-#include "solvers/details/LowMachPlanarALE.inc"
-#include "solvers/details/LowMachQbmmReport.inc"
-#include "solvers/details/LowMachQbmmRestart.inc"
 
 LowMachMixtureSolver::Trial LowMachMixtureSolver::preview(
     double dt, const std::vector<CellSources>& sources, const ControllerLease* controller)
