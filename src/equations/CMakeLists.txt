@@ -22,6 +22,9 @@ set(SIMPLEFLUID_EQUATION_SOURCES
     ReactingGasProperties.cc
     BubblePopulationKinetics.cc
     SpeciesBubbleProcesses.cc
+    EqmomPopulationSchema.cc
+    EqmomInversion.cc
+    EqmomQuadrature.cc
     QbmmPopulationSchema.cc
     QbmmInversion.cc
     QbmmCapillaryThermodynamics.cc
