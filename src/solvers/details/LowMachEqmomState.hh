@@ -1,0 +1,82 @@
+/** @file LowMachEqmomState.hh
+ * @brief Private fixed-grid EQMOM cell, channel and thermodynamic adapters.
+ */
+#pragma once
+
+#include "equations/EqmomCapillaryThermodynamics.hh"
+#include "solvers/LowMachMixtureSolver.hh"
+
+#include <span>
+
+namespace SimpleFluid::Reacting::eqmom_transport_detail
+{
+using Flow = LowMachMixtureSolver;
+using Mesh = Flow::Mesh;
+using Face = Flow::Traits::scalar_face_type;
+using Vector = Flow::Vector;
+using LO = Flow::Pack::local_ordinal_type;
+using MultiVector = Flow::Pack::multi_vector_type;
+using Import = Flow::Pack::import_type;
+
+struct SIMPLEFLUID_SOLVERS_LOCAL EqmomExpandedLayout
+{
+    explicit EqmomExpandedLayout(const EqmomPopulationSchema& schema);
+
+    std::size_t species_count, total_moment_width, internal_energy, total_channels, max_quadrature_points;
+    std::vector<std::size_t> moment_offsets; ///< Relative to the first moment channel, includes terminal offset.
+
+    [[nodiscard]] std::size_t moment(std::size_t segment, std::size_t order) const
+    {
+        return species_count + moment_offsets.at(segment) + order;
+    }
+};
+
+struct SIMPLEFLUID_SOLVERS_LOCAL EqmomFamilyCellState
+{
+    std::vector<double> species_moles;
+    double number = 0, internal_energy_J = 0;
+    EqmomCompactShapeState shape;
+    double advected_material_volume_m3 = 0; ///< Carried independently from current EOS volume.
+    Vector velocity{};
+    std::optional<Vector> drift_velocity;
+    double temperature_seed_K = 0, carrier_pressure_pa = 0;
+};
+
+struct SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportFieldState
+{
+    std::shared_ptr<const EqmomPopulationSchema> schema;
+    std::shared_ptr<const MixtureThermodynamics> gas;
+    std::vector<EqmomFamilyCellState> cells; ///< Owned local-cell order.
+    std::shared_ptr<const SurfaceTensionLaw> surface_tension;
+    EqmomCapillaryDomainPolicy domain;
+    QbmmCapillaryBranchOptions branch;
+};
+
+struct SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportSample
+{
+    EqmomSecondaryPoint point;
+    double radius_m = 0, volume_m3 = 0, internal_energy_J = 0, absolute_pressure_pa = 0; ///< Per bubble.
+};
+
+struct SIMPLEFLUID_SOLVERS_LOCAL EqmomRecoveredCell
+{
+    double temperature_K = 0, volume_m3 = 0, mass_kg = 0;
+    std::vector<EqmomTransportSample> samples;
+};
+
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL std::vector<double> expand_eqmom_cell(
+    const EqmomTransportFieldState& fields, const EqmomFamilyCellState& cell);
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL EqmomFamilyCellState commit_eqmom_cell(const EqmomTransportFieldState& fields,
+    const EqmomFamilyCellState& reference, std::span<const double> expanded, double work_volume);
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL EqmomRecoveredCell recover_eqmom_cell(
+    const EqmomTransportFieldState& fields, const EqmomFamilyCellState& cell);
+
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL int checked_eqmom_count(std::size_t size);
+SIMPLEFLUID_SOLVERS_LOCAL void sum_eqmom_budget(
+    const Teuchos::Comm<int>& comm, std::span<const double> local, std::span<double> global);
+SIMPLEFLUID_SOLVERS_LOCAL void validate_eqmom_transport(
+    const Mesh& mesh, const Face& carrier, const EqmomTransportFieldState& fields, double duration_s);
+SIMPLEFLUID_SOLVERS_LOCAL void check_eqmom_closed_budget(
+    const Mesh& mesh, const EqmomTransportFieldState& before, const EqmomTransportFieldState& after);
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL double select_eqmom_substep(double remaining, double limit);
+} // namespace SimpleFluid::Reacting::eqmom_transport_detail
