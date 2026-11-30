@@ -90,7 +90,7 @@ case "$output_dir" in
 esac
 
 simplefluid_build_target testVerificationCases "$build_jobs"
-executable="$(simplefluid_executable testVerificationCases)"
+executable="$(simplefluid_executable testVerificationCases solvers)"
 
 mkdir -p "$output_dir"
 rm -f "$output_dir/simplefluid_lineX.csv" \
