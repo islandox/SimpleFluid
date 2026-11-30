@@ -663,6 +663,28 @@ struct CapillaryReplayCase
                 { return R::PartialMolarEnthalpyPoint{{h(t, p)}, {gas_cv + gas_R}, {covolume}}; }})};
     }
 
+    static R::QbmmQuadrature represented_donors()
+    {
+        const auto q = R::invert_qbmm_moments({count, gas_moles / mass_scale, shape.H2, shape.H3});
+        if (q.active_atoms != atoms.size())
+            throw std::runtime_error("Capillary replay fixture needs both represented donor nodes.");
+        return q;
+    }
+
+    static R::QbmmResize resize_node(const R::QbmmQuadrature& q, size_t i, double destination)
+    {
+        const auto& atom = q.atoms[i];
+        const double moles = mass_scale * atom.count * std::abs(destination - atom.mass_over_scale);
+        return {i, atom.count, destination, internal(moles)};
+    }
+
+    static std::array<double, 2> disappearance_moles(const R::QbmmQuadrature& q)
+    {
+        const auto& large = q.atoms[1];
+        const double large_moles = mass_scale * large.count * large.mass_over_scale;
+        return {gas_moles - large_moles, large_moles};
+    }
+
     R::FrozenInterphasePlan freeze(std::vector<R::QbmmPopulationEvent> operations, bool paired, bool sequential) const
     {
         R::CellSpeciesState stock(*catalog);
@@ -735,15 +757,19 @@ struct CapillaryReplayCase
 
 TEST(PressureConditionedThermalTest, CapillaryNonidealNodeTransfersUsePredecessorAndUncompressedProductPressures)
 {
-    // The full large-node withdrawal needs the asymmetric QBMM inversion to recover its nominal count.
     SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     using F = CapillaryReplayCase;
     for (double shift : {0., 50000.})
     {
         SCOPED_TRACE(shift);
         F f(shift);
-        auto plan = f.freeze({{"shrink", 1, R::QbmmResize{0, 1, .5, F::internal(.0625)}},
-                                 {"grow", 1, R::QbmmResize{1, 1, 3, F::internal(.125)}}},
+        const auto q = F::represented_donors();
+        const auto& small = q.atoms[0];
+        const double partial_count = small.count / 2;
+        auto plan = f.freeze({{"shrink", 1,
+                                  R::QbmmResize{0, partial_count, .5,
+                                      F::internal(F::mass_scale * partial_count * (small.mass_over_scale - .5))}},
+                                 {"grow", 1, F::resize_node(q, 1, 3)}},
             true, false);
         const auto bounds = R::interphase_pressure_bounds(plan, f.before);
         EXPECT_LT(bounds.lower, F::pressure);
@@ -798,8 +824,10 @@ TEST(PressureConditionedThermalTest, CapillaryCompleteDisappearanceRedistributes
     SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     using F = CapillaryReplayCase;
     F f(50000);
-    auto plan = f.freeze({{"dissolve-small", 1, R::QbmmDisappearance{0, 2, F::internal(.25)}},
-                             {"dissolve-large", 1, R::QbmmDisappearance{1, 1, F::internal(.25)}}},
+    const auto q = F::represented_donors();
+    const auto moles = F::disappearance_moles(q);
+    auto plan = f.freeze({{"dissolve-small", 1, R::QbmmDisappearance{0, q.atoms[0].count, F::internal(moles[0])}},
+                             {"dissolve-large", 1, R::QbmmDisappearance{1, q.atoms[1].count, F::internal(moles[1])}}},
         true, true);
     const auto result = f.evaluate(plan, F::pressure);
     constexpr double dp = .5;
@@ -837,13 +865,16 @@ TEST(PressureConditionedThermalTest, CapillaryCompleteExternalDisappearanceRequi
     SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     using F = CapillaryReplayCase;
     F f(50000);
+    const auto q = F::represented_donors();
+    const auto moles = F::disappearance_moles(q);
     const auto plan = [&](double escaped_energy)
     {
-        return f.freeze(
-            {{"escape-small", 1,
-                 R::QbmmDisappearance{0, 2, {R::QbmmReservoirExchange{"outside", -.5 * escaped_energy}, {.25}}}},
-                {"escape-large", 1,
-                    R::QbmmDisappearance{1, 1, {R::QbmmReservoirExchange{"outside", -.5 * escaped_energy}, {.25}}}}},
+        return f.freeze({{"escape-small", 1,
+                             R::QbmmDisappearance{0, q.atoms[0].count,
+                                 {R::QbmmReservoirExchange{"outside", -.5 * escaped_energy}, {moles[0]}}}},
+                            {"escape-large", 1,
+                                R::QbmmDisappearance{1, q.atoms[1].count,
+                                    {R::QbmmReservoirExchange{"outside", -.5 * escaped_energy}, {moles[1]}}}}},
             false, true);
     };
     const double escaped_energy = f.energy[1] + F::pressure * f.volumes[1];

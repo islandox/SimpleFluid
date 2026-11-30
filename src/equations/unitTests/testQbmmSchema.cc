@@ -156,6 +156,18 @@ TEST(QbmmSchemaTest, CanonicalMolesAndCountAreLiveOwnersAndSelectiveTransferFail
     EXPECT_THROW((void) R::qbmm_cell_moments(family(make_catalog(), 2 * scale), cell), std::invalid_argument);
 }
 
+TEST(QbmmSchemaTest, ScaledMassSurvivesAnUnderflowingIntermediateInKilograms)
+{
+    const auto catalog = std::make_shared<const R::SpeciesCatalog>(
+        std::vector<R::SpeciesDefinition>{{A, "A", 0x1p-600, {{"X", 1}}, {R::SpeciesPhase::Dispersed}}});
+    const R::QbmmPopulationSchema schema{
+        catalog, catalog->fingerprint(), "bubbles", Binding{Role::DispersedGas, "bubbles"}, 0x1p-800, {{A, 1}}};
+    const std::array moles{0x1p-600};
+    // The intermediate is 2^-1200 kg, but both interface values are binary64.
+    EXPECT_EQ(schema.scaled_mass(moles), 0x1p-400);
+    EXPECT_EQ(schema.species_moles(0x1p-400), std::vector<double>{moles[0]});
+}
+
 TEST(QbmmSchemaTest, MigratesMolarPivotsAndMomentsByMixtureMolarMassAndRequiresExplicitCountInitialization)
 {
     const auto catalog = make_catalog();

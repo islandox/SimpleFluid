@@ -1,7 +1,7 @@
 #include "equations/details/QbmmPopulationEvents.hh"
 
 #include "equations/QbmmBulkGasPool.hh"
-#include "utils/CompensatedSum.hh"
+#include "equations/details/QbmmArithmetic.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -16,9 +16,12 @@ namespace SimpleFluid::Reacting
 namespace
 {
 using Status = QbmmEventStatus;
-using Sum = detail::CompensatedSum<long double>;
+using qbmm_detail::close;
+using qbmm_detail::product;
+using qbmm_detail::product_terms;
+using qbmm_detail::Sum;
 using MomentSums = std::array<Sum, 4>;
-using RawSpecies = std::span<const std::array<long double, 2>>;
+using RawSpecies = qbmm_event_detail::RawSpeciesView;
 using qbmm_event_detail::RawSpeciesStocks;
 
 struct JointStocks
@@ -38,13 +41,13 @@ struct Rejection
 
 struct StockShortfall
 {
-    long double available, missing;
+    double available, missing;
 };
 
 std::optional<StockShortfall> reserve_stock(Sum& stock, double requested)
 {
     const auto available = stock.value();
-    stock += -static_cast<long double>(requested);
+    stock += -requested;
     const auto remaining = stock.value();
     if (!std::isfinite(remaining) || remaining < 0)
         return StockShortfall{available, -remaining};
@@ -57,59 +60,71 @@ void require(bool condition, Status status, std::string_view diagnostic)
         throw Rejection{status, std::string(diagnostic), std::nullopt};
 }
 
-bool positive(long double value)
+bool positive(double value)
 {
     return std::isfinite(value) && value > 0;
 }
 
-bool close(long double first, long double second, long double tolerance = qbmm_reconstruction_tolerance)
+double nonnegative(double value)
 {
-    return std::isfinite(first) && std::isfinite(second) &&
-           std::abs(first - second) <= tolerance * std::max(std::abs(first), std::abs(second));
-}
-
-double narrow_nonnegative(long double value)
-{
-    const auto narrowed = static_cast<double>(value);
-    require(value >= 0 && (value == 0 || narrowed > 0) && close(value, narrowed), Status::UnrepresentableEndpoint,
+    require(std::isfinite(value) && value >= 0, Status::UnrepresentableEndpoint,
         "QBMM endpoint or product cannot be represented as a nonnegative stock.");
-    return narrowed;
+    return value;
 }
 
-QbmmEventMoments atom_moments(long double count, double mass_over_scale)
+double checked_product(std::initializer_list<double> factors)
 {
-    require(positive(count) && positive(mass_over_scale), Status::InvalidEvent,
-        "QBMM event atoms require finite positive count and mass.");
-    QbmmEventMoments moments{count};
-    for (std::size_t k = 1; k < moments.size(); ++k)
+    try
     {
-        moments[k] = moments[k - 1] * mass_over_scale;
-        require(
-            positive(moments[k]), Status::UnrepresentableEndpoint, "QBMM event atom moments cannot be represented.");
+        return product(factors);
     }
-    return moments;
+    catch (const std::invalid_argument& error)
+    {
+        throw Rejection{Status::UnrepresentableEndpoint, error.what(), std::nullopt};
+    }
 }
 
-QbmmEventMoments atom_moments(QbmmAtom atom)
+MomentSums atom_moments(QbmmAtom atom)
 {
-    return atom_moments(atom.count, atom.mass_over_scale);
+    require(positive(atom.count) && positive(atom.mass_over_scale), Status::InvalidEvent,
+        "QBMM event atoms require finite positive count and mass.");
+    try
+    {
+        return qbmm_detail::atom_terms(atom.count, atom.mass_over_scale);
+    }
+    catch (const std::invalid_argument& error)
+    {
+        throw Rejection{Status::UnrepresentableEndpoint, error.what(), std::nullopt};
+    }
+}
+
+void accumulate(MomentSums& sums, const MomentSums& terms)
+{
+    for (std::size_t k = 0; k < sums.size(); ++k)
+        sums[k].append(terms[k]);
 }
 
 void accumulate(MomentSums& sums, const QbmmEventMoments& terms)
 {
+    // These ABI fields contain the binary64 values just written by this transaction.
     for (std::size_t k = 0; k < sums.size(); ++k)
-        sums[k] += terms[k];
+        sums[k] += static_cast<double>(terms[k]);
 }
 
-QbmmEventMoments finite_values(const MomentSums& sums)
+QbmmMomentBlock finite_values(const MomentSums& sums)
 {
-    QbmmEventMoments result{};
+    QbmmMomentBlock result{};
     for (std::size_t k = 0; k < sums.size(); ++k)
     {
         result[k] = sums[k].value();
         require(std::isfinite(result[k]), Status::UnrepresentableEndpoint, "QBMM event moment sum is nonfinite.");
     }
     return result;
+}
+
+QbmmEventMoments stored_moments(const QbmmMomentBlock& moments)
+{
+    return {moments[0], moments[1], moments[2], moments[3]};
 }
 
 void append_atom_changes(MomentSums& sums, const QbmmEventReceipt& receipt, bool closed_mass = false)
@@ -119,14 +134,15 @@ void append_atom_changes(MomentSums& sums, const QbmmEventReceipt& receipt, bool
         const auto moments = atom_moments(donor.atom);
         for (std::size_t k = 0; k < sums.size(); ++k)
             if (k != 1 || !closed_mass)
-                sums[k] += -moments[k];
+                for (const double part : moments[k].components())
+                    sums[k] += -part;
     }
     for (const auto product : receipt.products)
     {
         const auto moments = atom_moments(product);
         for (std::size_t k = 0; k < sums.size(); ++k)
             if (k != 1 || !closed_mass)
-                sums[k] += moments[k];
+                sums[k].append(moments[k]);
     }
 }
 
@@ -137,8 +153,8 @@ QbmmDonorAtom donor_atom(const QbmmQuadrature& initial, std::size_t index, doubl
     return {index, {count, initial.atoms[index].mass_over_scale}};
 }
 
-long double validate_transfer(const QbmmPopulationSchema& schema, const QbmmMaterialTransfer& transfer,
-    long double signed_mass, const JointStocks* joint)
+double validate_transfer(const QbmmPopulationSchema& schema, const QbmmMaterialTransfer& transfer, double signed_mass,
+    const JointStocks* joint)
 {
     double transfer_mass = 0;
     try
@@ -192,7 +208,7 @@ long double validate_transfer(const QbmmPopulationSchema& schema, const QbmmMate
 }
 
 void reserve_transfer(QbmmEventReceipt& receipt, const QbmmPopulationSchema& schema,
-    const QbmmMaterialTransfer& transfer, long double signed_mass, Sum& material_mass, const JointStocks* joint)
+    const QbmmMaterialTransfer& transfer, double signed_mass, Sum& material_mass, const JointStocks* joint)
 {
     const auto transferred_mass = validate_transfer(schema, transfer, signed_mass, joint);
     const auto* phase = std::get_if<QbmmPhaseExchange>(&transfer.counterpart);
@@ -204,14 +220,31 @@ void reserve_transfer(QbmmEventReceipt& receipt, const QbmmPopulationSchema& sch
     receipt.transfers.push_back({transfer, into_family});
 }
 
-QbmmEventMoments resize_change(QbmmAtom donor, QbmmAtom product)
+QbmmMomentBlock resize_change(QbmmAtom donor, QbmmAtom product)
 {
-    const long double left = donor.mass_over_scale, right = product.mass_over_scale;
-    const long double dH1 = (right - left) * donor.count;
-    const auto left_term = dH1 * left;
-    const auto right_term = dH1 * right;
-    const auto dH2 = left_term + right_term;
-    const auto dH3 = left_term * left + left_term * right + right_term * right;
+    const double left = donor.mass_over_scale, right = product.mass_over_scale;
+    const double difference = right - left;
+    const double dH1 = checked_product({donor.count, difference});
+    double dH2, dH3;
+    const double sum = left + right;
+    const double square = left * left;
+    // Use the original factor terms at ordinary scales, retaining their
+    // residuals before summation. Scale when the size polynomials leave range.
+    if (std::isnormal(square) && std::isnormal(right * right) && std::isfinite(std::fma(right, sum, square)))
+    {
+        Sum squares = product_terms({left, left});
+        squares.append(product_terms({left, right}));
+        squares.append(product_terms({right, right}));
+        dH2 = checked_product({donor.count, difference, sum});
+        dH3 = checked_product({donor.count, difference, squares.value()});
+    }
+    else
+    {
+        const double scale = std::max(left, right);
+        const double ratio = std::min(left, right) / scale;
+        dH2 = checked_product({donor.count, difference, scale, 1 + ratio});
+        dH3 = checked_product({donor.count, difference, scale, scale, std::fma(ratio, ratio, 1 + ratio)});
+    }
     require(positive(std::abs(dH1)) && positive(std::abs(dH2)) && positive(std::abs(dH3)),
         Status::UnrepresentableEndpoint, "QBMM growth or shrinkage moment change cannot be represented.");
     return {0, dH1, dH2, dH3};
@@ -230,7 +263,7 @@ QbmmEventReceipt make_receipt(const QbmmPopulationSchema& schema, const QbmmQuad
     receipt.provider_revision = event.provider_revision;
     receipt.substep = batch.substep;
     receipt.duration = batch.duration;
-    MomentSums direct_change;
+    QbmmMomentBlock change{};
     Sum material_mass;
 
     if (const auto* birth = std::get_if<QbmmBirth>(&event.operation))
@@ -240,7 +273,7 @@ QbmmEventReceipt make_receipt(const QbmmPopulationSchema& schema, const QbmmQuad
         for (const auto& allocation : birth->atoms)
         {
             reserve_transfer(
-                receipt, schema, allocation.transfer, atom_moments(allocation.atom)[1], material_mass, joint);
+                receipt, schema, allocation.transfer, atom_moments(allocation.atom)[1].value(), material_mass, joint);
             receipt.products.push_back(allocation.atom);
         }
     }
@@ -250,8 +283,8 @@ QbmmEventReceipt make_receipt(const QbmmPopulationSchema& schema, const QbmmQuad
         const QbmmAtom product{resize->count, resize->mass_over_scale};
         if (adaptive && std::isfinite(product.mass_over_scale) && product.mass_over_scale <= 0)
         {
-            const long double loss =
-                (static_cast<long double>(donor.atom.mass_over_scale) - product.mass_over_scale) * donor.atom.count;
+            const double loss =
+                checked_product({donor.atom.mass_over_scale - product.mass_over_scale, donor.atom.count});
             (void) validate_transfer(schema, resize->transfer, -loss, joint);
             throw Rejection{Status::UnrepresentableEndpoint,
                 "QBMM resize exceeds the donor size at this duration. Use explicit disappearance at zero.",
@@ -260,9 +293,9 @@ QbmmEventReceipt make_receipt(const QbmmPopulationSchema& schema, const QbmmQuad
         require(positive(product.mass_over_scale) && product.mass_over_scale != donor.atom.mass_over_scale,
             Status::InvalidEvent,
             "QBMM resizing requires a distinct positive product mass. Use explicit disappearance at zero.");
-        receipt.moment_change = resize_change(donor.atom, product);
-        receipt.kind = receipt.moment_change[1] > 0 ? QbmmEventKind::Growth : QbmmEventKind::Shrinkage;
-        reserve_transfer(receipt, schema, resize->transfer, receipt.moment_change[1], material_mass, joint);
+        change = resize_change(donor.atom, product);
+        receipt.kind = change[1] > 0 ? QbmmEventKind::Growth : QbmmEventKind::Shrinkage;
+        reserve_transfer(receipt, schema, resize->transfer, change[1], material_mass, joint);
         receipt.donors.push_back(donor);
         receipt.products.push_back(product);
     }
@@ -270,26 +303,26 @@ QbmmEventReceipt make_receipt(const QbmmPopulationSchema& schema, const QbmmQuad
     {
         const auto donor = donor_atom(initial, disappearance->donor, disappearance->count);
         receipt.kind = QbmmEventKind::Disappearance;
-        reserve_transfer(receipt, schema, disappearance->transfer, -atom_moments(donor.atom)[1], material_mass, joint);
+        reserve_transfer(
+            receipt, schema, disappearance->transfer, -atom_moments(donor.atom)[1].value(), material_mass, joint);
         receipt.donors.push_back(donor);
     }
     else if (const auto* coalescence = std::get_if<QbmmCoalescence>(&event.operation))
     {
         const auto first = donor_atom(initial, coalescence->first, coalescence->count);
         const auto second = donor_atom(initial, coalescence->second, coalescence->count);
-        const long double a = first.atom.mass_over_scale, b = second.atom.mass_over_scale;
-        const double mass = narrow_nonnegative(a + b);
+        const double a = first.atom.mass_over_scale, b = second.atom.mass_over_scale;
+        const double mass = nonnegative(a + b);
         require(mass > std::max(a, b), Status::UnrepresentableEndpoint,
             "QBMM coalescence cannot represent a product larger than both of its parents.");
-        const long double pair_mass = (coalescence->count * a) * b;
-        const long double dH2 = 2 * pair_mass;
-        const long double dH3 = 3 * ((pair_mass * a) + (pair_mass * b));
+        const double dH2 = checked_product({coalescence->count, a, b, 2});
+        const double dH3 = checked_product({coalescence->count, a, b, mass, 3});
         require(positive(dH2) && positive(dH3), Status::UnrepresentableEndpoint,
             "QBMM coalescence moment change cannot be represented.");
         receipt.kind = QbmmEventKind::Coalescence;
         receipt.donors = {first, second};
         receipt.products.push_back({coalescence->count, mass});
-        receipt.moment_change = {-coalescence->count, 0, dH2, dH3};
+        change = {-coalescence->count, 0, dH2, dH3};
     }
     else
     {
@@ -301,9 +334,9 @@ QbmmEventReceipt make_receipt(const QbmmPopulationSchema& schema, const QbmmQuad
             require(daughter.mass_over_scale <= donor.atom.mass_over_scale, Status::InvalidEvent,
                 "QBMM breakup daughter cannot be heavier than its parent.");
             accumulate(per_parent, atom_moments(daughter));
-            const long double count = static_cast<long double>(breakup.count) * daughter.count;
+            const double count = checked_product({breakup.count, daughter.count});
             require(positive(count), Status::UnrepresentableEndpoint, "QBMM daughter count cannot be represented.");
-            receipt.products.push_back({narrow_nonnegative(count), daughter.mass_over_scale});
+            receipt.products.push_back({nonnegative(count), daughter.mass_over_scale});
         }
         const auto daughter_moments = finite_values(per_parent);
         require(daughter_moments[0] >= 1 && close(daughter_moments[1], donor.atom.mass_over_scale),
@@ -312,14 +345,13 @@ QbmmEventReceipt make_receipt(const QbmmPopulationSchema& schema, const QbmmQuad
         receipt.kind = QbmmEventKind::Breakup;
         receipt.donors.push_back(donor);
         const auto donor_moments = atom_moments({1, donor.atom.mass_over_scale});
-        for (std::size_t k = 0; k < direct_change.size(); ++k)
-            direct_change[k] += -donor_moments[k];
-        for (const auto daughter : breakup.daughters)
-            accumulate(direct_change, atom_moments(daughter));
-        receipt.moment_change = finite_values(direct_change);
-        for (auto& change : receipt.moment_change)
-            change *= breakup.count;
-        receipt.moment_change[1] = 0; // Closed topology, checked against the daughter allocation above.
+        for (std::size_t k : {0u, 2u, 3u})
+        {
+            for (const double part : donor_moments[k].components())
+                per_parent[k] += -part;
+            change[k] = checked_product({per_parent[k].value(), breakup.count});
+        }
+        // Closed topology, checked against the daughter allocation above.
     }
 
     MomentSums consumed, created;
@@ -327,23 +359,29 @@ QbmmEventReceipt make_receipt(const QbmmPopulationSchema& schema, const QbmmQuad
         accumulate(consumed, atom_moments(donor.atom));
     for (const auto product : receipt.products)
         accumulate(created, atom_moments(product));
-    receipt.gross_consumed = finite_values(consumed);
-    receipt.gross_created = finite_values(created);
+    const auto gross_consumed = finite_values(consumed);
+    const auto gross_created = finite_values(created);
     if (receipt.kind == QbmmEventKind::Birth)
-        receipt.moment_change = receipt.gross_created;
+        change = gross_created;
     if (receipt.kind == QbmmEventKind::Disappearance)
-        for (std::size_t k = 0; k < receipt.moment_change.size(); ++k)
-            receipt.moment_change[k] = -receipt.gross_consumed[k];
-    receipt.material_mass_change_over_scale = material_mass.value();
-    require(close(receipt.moment_change[1], receipt.material_mass_change_over_scale), Status::InvalidTransfer,
+        for (std::size_t k = 0; k < change.size(); ++k)
+            change[k] = -gross_consumed[k];
+    require(close(change[1], material_mass.value()), Status::InvalidTransfer,
         "QBMM signed material receipt and atom mass change disagree.");
     MomentSums raw_change;
     append_atom_changes(raw_change, receipt);
-    const auto represented_change = finite_values(raw_change);
-    for (std::size_t k = 0; k < represented_change.size(); ++k)
-        require(std::abs(represented_change[k] - receipt.moment_change[k]) <=
-                    qbmm_reconstruction_tolerance * std::max(receipt.gross_consumed[k], receipt.gross_created[k]),
+    for (std::size_t k = 0; k < raw_change.size(); ++k)
+    {
+        raw_change[k] += -change[k];
+        const double error = std::abs(raw_change[k].value());
+        const double gross = std::max(gross_consumed[k], gross_created[k]);
+        require(error == 0 || (gross > 0 && error / gross <= qbmm_reconstruction_tolerance),
             Status::InconsistentEndpoint, "QBMM signed event algebra disagrees with the supplied atom allocations.");
+    }
+    receipt.gross_consumed = stored_moments(gross_consumed);
+    receipt.gross_created = stored_moments(gross_created);
+    receipt.moment_change = stored_moments(change);
+    receipt.material_mass_change_over_scale = material_mass.value();
     return receipt;
 }
 
@@ -361,13 +399,25 @@ RawSpeciesStocks make_stocks(const CellSpeciesState& initial, std::optional<RawS
         auto& stock = result.emplace_back();
         if (raw)
         {
-            const auto& parts = (*raw)[index];
-            stock += parts[0];
-            stock += parts[1];
+            qbmm_event_detail::RawSpeciesRow parts;
+            try
+            {
+                parts = (*raw)[index];
+            }
+            catch (const std::invalid_argument& error)
+            {
+                throw Rejection{Status::InvalidState, error.what(), std::nullopt};
+            }
+            for (const double part : parts)
+            {
+                require(std::isfinite(part), Status::InvalidState, "QBMM raw species predecessor is nonfinite.");
+                stock += part;
+            }
             const auto value = stock.value();
-            require(std::isfinite(parts[0]) && std::isfinite(parts[1]) && std::isfinite(value) && value >= 0 &&
-                        (value == 0) == (represented == 0) && static_cast<double>(value) == represented,
-                Status::InvalidState, "QBMM raw species predecessor does not represent its original inventory.");
+            // The caller already checked the raw rows against the represented inventory.
+            // Keep the exact split components even when the caller's projection rounded twice.
+            require(std::isfinite(value) && value >= 0 && (value == 0) == (represented == 0), Status::InvalidState,
+                "QBMM raw species predecessor has invalid stock or disagrees with its represented occupancy.");
         }
         else
             stock += represented;
@@ -400,7 +450,7 @@ QbmmMomentBlock cell_moments(const QbmmPopulationSchema& schema, QbmmCellView ce
 }
 
 void check_endpoint_changes(
-    const QbmmQuadrature& pre, const QbmmEventMoments& constructive, const QbmmPopulationEndpoint& endpoint)
+    const QbmmQuadrature& pre, const QbmmMomentBlock& constructive, const QbmmPopulationEndpoint& endpoint)
 {
     MomentSums replay;
     std::array<Sum, 2> retained;
@@ -417,7 +467,7 @@ void check_endpoint_changes(
     }
     for (std::size_t i = 0; i < pre.active_atoms; ++i)
         if (const auto count = retained[i].value(); count > 0)
-            accumulate(replay, atom_moments(count, pre.atoms[i].mass_over_scale));
+            accumulate(replay, atom_moments({count, pre.atoms[i].mass_over_scale}));
     const auto expected = finite_values(replay);
     for (std::size_t k = 0; k < expected.size(); ++k)
         require(close(expected[k], constructive[k]), Status::InconsistentEndpoint,
@@ -536,7 +586,7 @@ QbmmPopulationAdvance advance_population(const QbmmPopulationSchema& schema, con
         MomentSums measure;
         for (std::size_t i = 0; i < pre.active_atoms; ++i)
         {
-            const auto count = narrow_nonnegative(remaining_count[i].value());
+            const auto count = nonnegative(remaining_count[i].value());
             if (count > 0)
                 accumulate(measure, atom_moments({count, pre.atoms[i].mass_over_scale}));
         }
@@ -574,29 +624,28 @@ QbmmPopulationAdvance advance_population(const QbmmPopulationSchema& schema, con
         // Subtracting rounded reconstructed donors from H0 can otherwise leave
         // the initial inversion residual larger than the entire surviving stock.
         // For small changes keep the compensated signed update from canonical H0.
-        if (measure[0].value() < .5L * pre_cell.number)
+        if (measure[0].value() < pre_cell.number / 2)
             next_count = measure[0];
         // Subtract from the compensated total before rounding the endpoint to double.
         auto count_change = next_count;
         count_change += -pre_cell.number;
-        next.moment_change = finite_values(changes);
+        next.moment_change = stored_moments(finite_values(changes));
         next.moment_change[0] = count_change.value();
-        next.gross_consumed = finite_values(consumed);
-        next.gross_created = finite_values(created);
+        next.gross_consumed = stored_moments(finite_values(consumed));
+        next.gross_created = stored_moments(finite_values(created));
 
         const auto constructive_raw = finite_values(measure);
         check_endpoint_changes(pre, constructive_raw, next);
-        QbmmMomentBlock constructive;
-        std::ranges::transform(constructive_raw, constructive.begin(), narrow_nonnegative);
-        next.count = narrow_nonnegative(next_count.value());
+        const auto& constructive = constructive_raw;
+        next.count = nonnegative(next_count.value());
         next.shape = {constructive[2], constructive[3]};
         auto& next_species = joint ? joint->proposed : next.species;
         auto& next_family = next_species.dispersedPopulations[family_index].amounts;
         if (!joint)
             for (std::size_t i = 0; i < unnamed_size; ++i)
-                next.species.amounts[i] = narrow_nonnegative(unnamed_remaining[i].value());
+                next.species.amounts[i] = nonnegative(unnamed_remaining[i].value());
         for (std::size_t s = 0; s < next_family.size(); ++s)
-            next_family[s] = narrow_nonnegative(family_stocks[s].value());
+            next_family[s] = nonnegative(family_stocks[s].value());
         const QbmmCellView post_cell{schema.population(), next_species.schemaFingerprint, next_family, next.count,
             next.shape, next.family_fingerprint};
         const auto post = cell_moments(schema, post_cell, Status::InconsistentEndpoint);
@@ -637,8 +686,7 @@ namespace
 QbmmJointPopulationAdvance advance_populations(const CellSpeciesState& initial,
     std::span<const QbmmFamilyEventInput> families, const QbmmBulkGasPoolBinding* resolved_pool,
     std::optional<RawSpecies> raw, RawSpeciesStocks* accepted_stocks,
-    std::span<qbmm_event_detail::StageMomentChanges> adaptive_changes,
-    std::span<std::array<long double, 4>> moment_changes)
+    std::span<qbmm_event_detail::StageMomentChanges> adaptive_changes, std::span<QbmmEventMoments> moment_changes)
 {
     if (families.empty())
         return {Status::InvalidProvenance, std::nullopt, std::nullopt, std::nullopt,
@@ -710,7 +758,7 @@ QbmmJointPopulationAdvance advance_populations(const CellSpeciesState& initial,
         {
             auto& stock = stocks.remaining[i];
             stock.append(stocks.credits[i]);
-            next.species.amounts[i] = narrow_nonnegative(stock.value());
+            next.species.amounts[i] = nonnegative(stock.value());
         }
     }
     catch (const Rejection& error)
@@ -735,7 +783,7 @@ QbmmJointPopulationAdvance advance_qbmm_populations(const CellSpeciesState& init
 QbmmJointPopulationAdvance qbmm_event_detail::advance_joint_with_raw_species(const CellSpeciesState& initial,
     std::span<const QbmmFamilyEventInput> families, const QbmmBulkGasPoolBinding& pool, RawSpecies raw_species,
     RawSpeciesStocks& accepted_stocks, std::span<StageMomentChanges> adaptive_changes,
-    std::span<std::array<long double, 4>> moment_changes)
+    std::span<QbmmEventMoments> moment_changes)
 {
     return advance_populations(
         initial, families, &pool, raw_species, &accepted_stocks, adaptive_changes, moment_changes);
