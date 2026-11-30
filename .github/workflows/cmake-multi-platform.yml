@@ -321,6 +321,8 @@ jobs:
         -DCMAKE_C_COMPILER=${{ matrix.c_compiler }}
         -DCMAKE_C_COMPILER_LAUNCHER="python3;${{ github.workspace }}/.github/scripts/ccache-split-dwarf.py;ccache"
         -DCMAKE_CXX_COMPILER_LAUNCHER="python3;${{ github.workspace }}/.github/scripts/ccache-split-dwarf.py;ccache"
+        -DSIMPLEFLUID_COMPILE_JOBS=2
+        -DSIMPLEFLUID_LINK_JOBS=2
         -DSIMPLEFLUID_SPLIT_DEBUG_INFO=${{ runner.os == 'Linux' && 'ON' || 'OFF' }}
         -DSIMPLEFLUID_DISABLE_TEST_LTO=${{ matrix.build_type == 'Release' && 'ON' || 'OFF' }}
         ${{ matrix.cmake_platform_options }}

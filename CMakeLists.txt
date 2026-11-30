@@ -89,13 +89,25 @@ simplefluid_configure_profile_guided_optimization()
 cmake_host_system_information(RESULT NCPU QUERY NUMBER_OF_LOGICAL_CORES)
 
 # parallel job pool settings, only available for ninja build.
-math(EXPR SIMPLEFLUID_COMPILE_JOBS "${NCPU} / 2")
-math(EXPR SIMPLEFLUID_LINK_JOBS "${NCPU} / 5")
-if(SIMPLEFLUID_COMPILE_JOBS LESS 1)
-    set(SIMPLEFLUID_COMPILE_JOBS 1)
+if(SIMPLEFLUID_COMPILE_JOBS STREQUAL "")
+    math(EXPR SIMPLEFLUID_COMPILE_JOBS "${NCPU} / 2")
+    if(SIMPLEFLUID_COMPILE_JOBS LESS 1)
+        set(SIMPLEFLUID_COMPILE_JOBS 1)
+    endif()
+elseif(NOT SIMPLEFLUID_COMPILE_JOBS MATCHES "^[1-9][0-9]*$")
+    message(FATAL_ERROR
+        "SIMPLEFLUID_COMPILE_JOBS must be a positive integer or empty; got "
+        "'${SIMPLEFLUID_COMPILE_JOBS}'")
 endif()
-if(SIMPLEFLUID_LINK_JOBS LESS 1)
-    set(SIMPLEFLUID_LINK_JOBS 1)
+if(SIMPLEFLUID_LINK_JOBS STREQUAL "")
+    math(EXPR SIMPLEFLUID_LINK_JOBS "${NCPU} / 5")
+    if(SIMPLEFLUID_LINK_JOBS LESS 1)
+        set(SIMPLEFLUID_LINK_JOBS 1)
+    endif()
+elseif(NOT SIMPLEFLUID_LINK_JOBS MATCHES "^[1-9][0-9]*$")
+    message(FATAL_ERROR
+        "SIMPLEFLUID_LINK_JOBS must be a positive integer or empty; got "
+        "'${SIMPLEFLUID_LINK_JOBS}'")
 endif()
 set_property(GLOBAL PROPERTY JOB_POOLS
     compile_pool=${SIMPLEFLUID_COMPILE_JOBS}
