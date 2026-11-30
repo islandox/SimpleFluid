@@ -22,7 +22,7 @@ class CavityLauncherTest(unittest.TestCase):
         shutil.copyfile(source.parents[1] / "environments.sh",
                         self.root / "verification/environments.sh")
         self.build = self.root / "build"
-        binary_dir = self.build / "bin/RelWithDebInfo"
+        binary_dir = self.build / "bin/unitTests/solvers/RelWithDebInfo"
         binary_dir.mkdir(parents=True)
         self.write_cache("ON")
         self.executable = binary_dir / "testVerificationCases"

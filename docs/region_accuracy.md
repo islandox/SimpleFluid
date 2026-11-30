@@ -148,12 +148,12 @@ source verification/environments.sh
 export_build_env "$PWD"
 simplefluid_build_target testRegionQualification 4
 python3 verification/run_region_accuracy.py \
-  --executable build/gcc/bin/Debug/testRegionQualification \
+  --executable build/gcc/bin/unitTests/FVM/Debug/testRegionQualification \
   --output /tmp/region-accuracy-gcc-debug
 ```
 
 Use `SIMPLEFLUID_BUILD_CONFIG=Release` with the corresponding Release binary, or
-`SIMPLEFLUID_COMPILER=LLVM` with `build/llvm/bin/Debug/testRegionQualification` for
+`SIMPLEFLUID_COMPILER=LLVM` with `build/llvm/bin/unitTests/FVM/Debug/testRegionQualification` for
 the second compiler. Run MPI commands where OpenMPI is permitted to create its
 local communication sockets. The runner executes only these three tests at one,
 two and four ranks, retains full logs and writes `accuracy.json` with the binary
