@@ -25,6 +25,14 @@ rebuild SimpleFluid components while retaining the same runtime used by another
 solver. The backend ownership/export tests still run; no consumer may acquire
 static Trilinos archives. Leaving the option empty builds the backend normally.
 
+## Ninja job pools
+
+`SIMPLEFLUID_COMPILE_JOBS` and `SIMPLEFLUID_LINK_JOBS` set the maximum number
+of concurrent Ninja compile and link jobs, respectively. The empty defaults
+use one compile job per two logical cores and one link job per five, with a
+minimum of one in each pool. GitHub Actions sets both pools to `2` and uses
+`--parallel 2` to cap the total at two jobs.
+
 ## Unit-test IPO
 
 `SIMPLEFLUID_DISABLE_TEST_LTO=ON` disables CMake IPO for executables configured
