@@ -4,7 +4,7 @@ set -uo pipefail
 
 build_dir=$1
 configuration=$2
-probe="$build_dir/bin/$configuration/testMeshPartitioner"
+probe="$build_dir/bin/unitTests/parallel/$configuration/testMeshPartitioner"
 diagnostics="$build_dir/mpi-diagnostics"
 mkdir -p "$diagnostics"
 if [[ ! -x "$probe" ]]; then

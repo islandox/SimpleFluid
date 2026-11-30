@@ -270,6 +270,7 @@ endif()
 
 if(BUILD_TESTING)
   add_executable(testPitzDailyReplay testPitzDailyReplay.cc)
+  simplefluid_set_test_output_directory(testPitzDailyReplay)
   add_test(NAME pitz_daily_replay_input COMMAND testPitzDailyReplay)
   set_tests_properties(pitz_daily_replay_input PROPERTIES LABELS "verification;diagnostics" TIMEOUT 30)
 endif()

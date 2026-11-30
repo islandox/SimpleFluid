@@ -377,6 +377,7 @@ simplefluid_build_target()
 simplefluid_executable()
 {
     local target="${1:-}"
+    local component="${2:-}"
     local executable
 
     [ -n "$target" ] || {
@@ -384,7 +385,12 @@ simplefluid_executable()
             "simplefluid_executable requires a target name."
         return 2
     }
-    executable="$SIMPLEFLUID_BIN_DIR/$target"
+    if [ -n "$component" ]; then
+        local config_suffix="${SIMPLEFLUID_BIN_DIR#"$SIMPLEFLUID_BUILD_DIR/bin"}"
+        executable="$SIMPLEFLUID_BUILD_DIR/bin/unitTests/$component$config_suffix/$target"
+    else
+        executable="$SIMPLEFLUID_BIN_DIR/$target"
+    fi
     [ -x "$executable" ] || {
         simplefluid_environment_error \
             "expected executable '$executable' does not exist."

@@ -76,6 +76,54 @@ Other configurations use `-ffp-contract=off` when supported. These defaults
 apply to C++ PCH providers and consumers. Source files with an explicit
 floating-point policy retain their source-specific options.
 
+## CI runtime cache
+
+Test executables live under `bin/unitTests/<component>`. Multi-config
+generators append the configuration, for example
+`bin/unitTests/solvers/Release`. Production executables use `bin`.
+
+The GitHub Actions build targets `x86-64-v4` on Ubuntu runners that expose
+the complete instruction set to the OS and falls back to `x86-64-v3`. Both
+use generic CPU tuning. The macOS build targets baseline ARM64. Cache keys
+include the target level so an executable requiring v4 runs only on v4 runners.
+The compiler, runtime environment, and Git source tree tags each encode the
+first 48 bits as eight URL-safe Base64 characters. The runtime manifest keeps
+the full environment fingerprint, Git commit, and source tree IDs. Exact
+runtime restores compare the 48-bit environment and source tree tags and
+verify the archived files against the manifest.
+
+Successful push builds save one Zstandard-compressed runtime archive for
+their configuration. It includes the complete component test tree, linked
+applications, libraries, split DWARF files, and cache manifests. The cache
+key covers the checked-out source tree, toolchain, runner image, system
+package versions, workspace path, and installed dependency contents. An
+exact hit must pass a file manifest check after extraction into a temporary
+directory.
+CI configures CMake and runs CTest on every job, including a hit. GoogleTest
+discovery runs at test time so CTest can register the restored executables.
+After CTest passes on a push, CI deletes older runtime entries for that
+branch, platform, compiler, and configuration. Cleanup requires the tested
+archive to exist on that ref and the tested commit to remain the branch tip.
+On a miss or an incomplete restore, CI uses the regular build and compiler
+cache. Ubuntu GCC Debug and Release can also restore a prior bundle for the
+same runner image, toolchain, and installed dependencies as a link baseline.
+CI stages the baseline outside the build and builds the current libraries
+normally.
+
+For each eligible test, the linker launcher compares the link command and
+the content of every input recorded by GNU ld. A changed FVM or Solvers
+shared library can reuse the old executable when its ELF link interface
+matches and the job's additional check passes. Debug uses libabigail and
+embedded DWARF. Release keeps its optimized, DWARF-free build and uses the
+recorded Git commit and tree to check the source. The Release policy accepts
+only arithmetic literal or operator edits inside existing out-of-line
+functions in FVM or Solvers `.cc` files. The C++ syntax check leaves
+declarations, preprocessing, and other code unchanged. An unavailable
+baseline, an unsupported linker invocation, or a changed object or archive
+causes a fresh link. A changed shared library also requires source approval
+in Release. CTest runs against the current shared libraries. Other jobs use
+exact runtime cache hits.
+
 ## Focused debug symbols
 
 `SIMPLEFLUID_DEBUG_SYMBOLS` and `SIMPLEFLUID_DEBUG_SYMBOLS_<MODULE>` accept

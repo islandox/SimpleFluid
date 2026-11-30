@@ -67,7 +67,7 @@ Choose the target and test expression from the affected component's
 For LLVM, use `LLVM-ninja-multi` and `LLVM-Debug`, then
 `ctest --test-dir build/llvm -C Debug -R '<test-regex>' --output-on-failure`.
 Multi-config executable paths include the configuration, such as
-`build/gcc/bin/Debug/testFields`.
+`build/gcc/bin/unitTests/fields/Debug/testFields`.
 
 - Run focused Debug serial tests first, then affected MPI/integration tests.
   Add a meaningful regression for changed behavior, especially numerical bugs.
