@@ -170,7 +170,7 @@ Solver::QbmmCellFamilyReport qbmm_cell_report(const Solver::Options& options, co
     std::optional<double> specific_volume;
     if (options.qbmm_model.capillarity && number > 0)
     {
-        auto& diagnostics = report.capillary.emplace();
+        auto& diagnostics = report.capillary.emplace(LowMachMixtureSolver::QbmmCellCapillaryReport{});
         diagnostics.carrier_pressure_pa = phase.absolute_pressure;
         diagnostics.active_atoms = report.quadrature.active_atoms;
         diagnostics.conserved_energy_j = phase.internal_energy;
