@@ -1,70 +1,59 @@
-#include "equations/QbmmMoments.hh"
 #include "equations/QbmmCapillaryThermodynamics.hh"
+#include "equations/QbmmMoments.hh"
 #include "equations/QbmmPopulationSchema.hh"
+#include "equations/details/QbmmArithmetic.hh"
 #include "equations/details/QbmmReportNumber.hh"
-#include "utils/CompensatedSum.hh"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <numbers>
+#include <numeric>
 #include <stdexcept>
 
 namespace SimpleFluid::Reacting
 {
 namespace
 {
-using Sum = detail::CompensatedSum<long double>;
+using qbmm_detail::product;
+using qbmm_detail::product_terms;
+using qbmm_detail::Sum;
 
-bool positive(long double value)
+bool positive(double value)
 {
     return std::isfinite(value) && value > 0;
 }
 
-double positive_double(long double value)
-{
-    if (!positive(value) || value > std::numeric_limits<double>::max())
-        throw std::invalid_argument("QBMM positive quantity is outside the representable range.");
-    const auto result = static_cast<double>(value);
-    if (std::abs(value - result) / value > qbmm_reconstruction_tolerance)
-        throw std::invalid_argument("QBMM positive quantity is outside the representable range.");
-    return result;
-}
-
 double positive_double(double value)
 {
-    if (!std::isfinite(value) || value <= 0)
+    if (!positive(value))
         throw std::invalid_argument("QBMM positive quantity is outside the representable range.");
     return value;
 }
 
-template<class Real> struct DiameterMoments
+struct DiameterMoments
 {
-    void add(Real count, Real diameter)
+    void add(double count, double diameter, double volume)
     {
-        for (auto& moment : moments)
-        {
-            count *= diameter;
-            moment += count;
-        }
+        moments[0].append(product_terms({count, diameter}, volume));
+        moments[1].append(product_terms({count, diameter, diameter}, volume));
+        moments[2].append(product_terms({count, diameter, diameter, diameter}, volume));
     }
 
-    [[nodiscard]] Real area() const { return std::numbers::pi_v<Real> * moments[1].value(); }
-
-    void populate(QbmmGeometryView& view, double cell_volume, Real total_area, Real six_times_volume) const
+    void populate(QbmmGeometryView& view, double area_density, double d32) const
     {
         view.diameter_moment_density[0] = view.number_density;
         for (std::size_t i = 0; i < moments.size(); ++i)
-            view.diameter_moment_density[i + 1] = positive_double(moments[i].value() / cell_volume);
-        view.area_density = positive_double(total_area / cell_volume);
-        view.d32 = positive_double(six_times_volume / total_area);
+            view.diameter_moment_density[i + 1] = positive_double(moments[i].value());
+        view.area_density = positive_double(area_density);
+        view.d32 = positive_double(d32);
         const auto [minimum, maximum] =
             std::minmax_element(view.diameter_m.begin(), view.diameter_m.begin() + view.active_atoms);
         view.min_diameter = *minimum;
         view.max_diameter = *maximum;
     }
 
-    std::array<detail::CompensatedSum<Real>, 3> moments{};
+    std::array<Sum, 3> moments{};
 };
 
 std::array<Sum, 4> sum_moments(std::span<const QbmmAtom> atoms)
@@ -72,15 +61,24 @@ std::array<Sum, 4> sum_moments(std::span<const QbmmAtom> atoms)
     std::array<Sum, 4> sums{};
     for (const auto& atom : atoms)
     {
-        long double term = atom.count;
-        sums[0] += term;
-        for (std::size_t k = 1; k < sums.size(); ++k)
-        {
-            term *= atom.mass_over_scale;
-            sums[k] += term;
-        }
+        const auto terms = qbmm_detail::atom_terms(atom.count, atom.mass_over_scale);
+        for (std::size_t k = 0; k < sums.size(); ++k)
+            sums[k].append(terms[k]);
     }
     return sums;
+}
+
+bool rounds_to(std::span<const QbmmAtom> atoms, const QbmmMomentBlock& h)
+{
+    try
+    {
+        const auto sums = sum_moments(atoms);
+        return std::ranges::equal(sums, h, {}, &Sum::value);
+    }
+    catch (const std::invalid_argument&)
+    {
+        return false;
+    }
 }
 
 double fused(double a, double b, double c)
@@ -93,10 +91,107 @@ double fused(double a, double b, double c)
 }
 
 // Kahan's difference of products retains the sign at a cancellation boundary.
-double determinant(double a, double b, double d)
+double difference_of_products(double a, double b, double c, double d)
 {
-    const double bb = b * b;
-    return fused(a, d, -bb) + fused(-b, b, bb);
+    const double cd = c * d;
+    return fused(a, b, -cd) + fused(-c, d, cd);
+}
+
+Sum scalar_sum(double value)
+{
+    Sum result;
+    result += value;
+    return result;
+}
+
+Sum quotient(const Sum& numerator, const Sum& denominator)
+{
+    const double q = numerator.value() / denominator.value();
+    const auto [nh, nl] = numerator.components();
+    const auto [dh, dl] = denominator.components();
+    auto residual = scalar_sum(fused(-q, dh, nh));
+    residual += nl;
+    residual += -q * dl;
+    auto result = scalar_sum(q);
+    result += residual.value() / denominator.value();
+    return result;
+}
+
+Sum square(const Sum& value)
+{
+    const auto [high, low] = value.components();
+    const double squared = high * high;
+    auto result = scalar_sum(squared);
+    result += fused(high, high, -squared);
+    result += 2 * high * low;
+    return result;
+}
+
+Sum square_root(const Sum& value)
+{
+    const double root = std::sqrt(value.value());
+    const auto [high, low] = value.components();
+    auto residual = scalar_sum(fused(-root, root, high));
+    residual += low;
+    auto result = scalar_sum(root);
+    result += residual.value() / (2 * root);
+    return result;
+}
+
+// Keep the roundoff in the scaled Jacobi solve until each atom is represented.
+// This avoids perturbing pressure/volume closure through several separately
+// rounded recurrence coefficients. Normalized operands are bounded here.
+std::array<QbmmAtom, 2> compensated_jacobi(double m0, double m1, double d0, double d1, int count_exponent, int coord)
+{
+    const auto count = scalar_sum(m0);
+    const auto mean = quotient(scalar_sum(m1), count);
+    const auto variance = quotient(scalar_sum(d0), square(count));
+    const auto determinant = quotient(scalar_sum(d1), scalar_sum(d0));
+    auto second_numerator = determinant;
+    second_numerator.append(variance);
+    const auto second = quotient(second_numerator, mean);
+
+    auto center = second;
+    center.append(mean);
+    auto half_gap = second;
+    for (const double part : mean.components())
+        half_gap += -part;
+    const auto halve = [](const Sum& value)
+    {
+        const auto [high, low] = value.components();
+        auto half = scalar_sum(high * .5);
+        half += low * .5;
+        return half;
+    };
+    center = halve(center);
+    half_gap = halve(half_gap);
+
+    auto radius_squared = square(half_gap);
+    radius_squared.append(variance);
+    const auto radius = square_root(radius_squared);
+    auto upper = center;
+    upper.append(radius);
+    const auto lower = quotient(determinant, upper);
+
+    auto divisor = radius;
+    const bool major_at_lower = half_gap.value() >= 0;
+    for (const double part : half_gap.components())
+        divisor += major_at_lower ? part : -part;
+    const auto tangent = quotient(square_root(variance), divisor);
+    const auto weight_ratio = square(tangent);
+    auto weight_divisor = scalar_sum(1);
+    weight_divisor.append(weight_ratio);
+    const auto major = quotient(count, weight_divisor);
+    const auto [ratio_high, ratio_low] = weight_ratio.components();
+    auto minor = major;
+    (void) qbmm_detail::multiply(minor, ratio_high);
+    minor += major.value() * ratio_low;
+
+    using qbmm_detail::checked_scale;
+    return {
+        {{checked_scale((major_at_lower ? major : minor).value(), count_exponent), checked_scale(lower.value(), coord)},
+            {checked_scale((major_at_lower ? minor : major).value(), count_exponent),
+                checked_scale(upper.value(), coord)}}};
 }
 
 void verify(QbmmQuadrature& result, const QbmmMomentBlock& h, std::span<const QbmmAtom> atoms)
@@ -107,12 +202,23 @@ void verify(QbmmQuadrature& result, const QbmmMomentBlock& h, std::span<const Qb
             result.status = InversionStatus::IllConditioned;
             return;
         }
-    const auto sums = sum_moments(atoms);
+    std::array<Sum, 4> sums;
+    try
+    {
+        sums = sum_moments(atoms);
+    }
+    catch (const std::invalid_argument&)
+    {
+        result.status = InversionStatus::ReconstructionFailure;
+        return;
+    }
     bool consistent = true;
     for (std::size_t k = 0; k < sums.size(); ++k)
     {
-        const long double error = std::abs(sums[k].value() - h[k]);
-        const long double relative_error = error / h[k];
+        auto difference = sums[k];
+        difference += -h[k];
+        const double error = std::abs(difference.value());
+        const double relative_error = error / h[k];
         result.reconstruction.absolute[k] = qbmm_detail::diagnostic_double(error);
         result.reconstruction.relative[k] = qbmm_detail::diagnostic_double(relative_error);
         consistent &= relative_error <= qbmm_reconstruction_tolerance;
@@ -173,27 +279,28 @@ QbmmQuadrature invert_qbmm_moments(QbmmMomentBlock h) noexcept
     std::array<double, 4> m;
     for (int k = 0; k < 4; ++k)
         m[k] = std::scalbn(h[k], -count_exponent - k * coord);
-    const long double d0 = determinant(m[0], m[1], m[2]), d1 = determinant(m[1], m[2], m[3]);
-    const long double m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3];
-    const long double hankel_margin = d0 / (m0 * m2 + m1 * m1);
-    const long double shifted_hankel_margin = d1 / (m1 * m3 + m2 * m2);
+    const double d0 = difference_of_products(m[0], m[2], m[1], m[1]),
+                 d1 = difference_of_products(m[1], m[3], m[2], m[2]);
+    const double m0 = m[0], m1 = m[1], m2 = m[2], m3 = m[3];
+    const double hankel_margin = d0 / (m0 * m2 + m1 * m1);
+    const double shifted_hankel_margin = d1 / (m1 * m3 + m2 * m2);
     report.hankel_margin = qbmm_detail::diagnostic_double(hankel_margin);
     report.shifted_hankel_margin = qbmm_detail::diagnostic_double(shifted_hankel_margin);
     result.status = InversionStatus::IllConditioned;
     if (!std::ranges::all_of(m, positive) || !std::isfinite(hankel_margin) || !std::isfinite(shifted_hankel_margin))
         return result;
 
-    const long double a0 = m1 / m0;
+    const double a0 = m1 / m0;
     report.a0 = qbmm_detail::diagnostic_double(a0, coord);
     if (std::abs(hankel_margin) <= qbmm_rank_tolerance)
     {
-        const long double mono2 = m1 * a0, mono3 = mono2 * a0;
+        const double mono2 = m1 * a0, mono3 = mono2 * a0;
         if (std::abs(mono2 - m2) > qbmm_rank_tolerance * m2 || std::abs(mono3 - m3) > qbmm_rank_tolerance * m3)
         {
             result.status = d0 > 0 && d1 > 0 ? InversionStatus::IllConditioned : InversionStatus::InconsistentRank;
             return result;
         }
-        const QbmmAtom atom{h[0], static_cast<double>(std::scalbn(a0, coord))};
+        const QbmmAtom atom{h[0], std::scalbn(a0, coord)};
         const std::span singleton(&atom, 1);
         if (d0 > 0 && d1 == 0)
         {
@@ -201,13 +308,11 @@ QbmmQuadrature invert_qbmm_moments(QbmmMomentBlock h) noexcept
             // even from a single positive atom (e.g. count 0.4 at size 5).
             // At this ambiguous boundary require that one positive atom, with
             // the entire original count, rounds back to every input exactly.
-            const auto sums = sum_moments(singleton);
-            for (std::size_t k = 0; k < h.size(); ++k)
-                if (static_cast<double>(sums[k].value()) != h[k])
-                {
-                    result.status = InversionStatus::NonpositiveSupport;
-                    return result;
-                }
+            if (!rounds_to(singleton, h))
+            {
+                result.status = InversionStatus::NonpositiveSupport;
+                return result;
+            }
         }
         verify(result, h, singleton);
         return result;
@@ -220,22 +325,37 @@ QbmmQuadrature invert_qbmm_moments(QbmmMomentBlock h) noexcept
     if (shifted_hankel_margin <= qbmm_rank_tolerance)
         return result; // A positive lower endpoint cannot be resolved at the input precision.
 
-    const long double b1 = d0 / (m0 * m0), det_j = d1 / d0;
+    const double b1 = d0 / (m0 * m0), det_j = d1 / d0;
     // det(J) = a0*a1 - b1. Recover a1 using positive terms only.
-    const long double a1 = (det_j + b1) / a0;
+    const double a1 = (det_j + b1) / a0;
     report.a1 = qbmm_detail::diagnostic_double(a1, coord);
     report.b1 = qbmm_detail::diagnostic_double(b1, 2 * coord);
-    const long double offdiag = std::sqrt(b1), half_gap = (a1 - a0) / 2;
-    const long double radius = std::hypot(half_gap, offdiag);
-    const long double upper = (a0 + a1) / 2 + radius, lower = det_j / upper;
-    // Squared first components of the Jacobi rotation. Neither weight is
-    // obtained by subtracting a nearly total weight from the original count.
-    const long double tangent = offdiag / (std::abs(half_gap) + radius);
-    const long double major = static_cast<long double>(h[0]) / (1 + tangent * tangent);
-    const long double minor = (major * tangent) * tangent;
-    const std::array<QbmmAtom, 2> atoms{
-        {{static_cast<double>(half_gap >= 0 ? major : minor), static_cast<double>(std::scalbn(lower, coord))},
-            {static_cast<double>(half_gap >= 0 ? minor : major), static_cast<double>(std::scalbn(upper, coord))}}};
+    std::array<QbmmAtom, 2> atoms;
+    try
+    {
+        // Leave room for both the squared gap and squared rotation tangent
+        // in the compensated evaluation. The wide normalized case uses hypot.
+        if (a1 < 0x1p250 && b1 < 0x1p250)
+            atoms = compensated_jacobi(m0, m1, d0, d1, count_exponent, coord);
+        else
+        {
+            const double offdiag = std::sqrt(b1), half_gap = (a1 - a0) / 2;
+            const double radius = std::hypot(half_gap, offdiag);
+            const double upper = std::midpoint(a0, a1) + radius, lower = det_j / upper;
+            // Both weights come from the Jacobi rotation, preserving a small
+            // but resolved weight without subtracting two nearly equal counts.
+            const double tangent = offdiag / (std::abs(half_gap) + radius);
+            const double major = h[0] / (1 + tangent * tangent);
+            const double minor = product({major, tangent, tangent});
+            atoms = {{{half_gap >= 0 ? major : minor, qbmm_detail::checked_scale(lower, coord)},
+                {half_gap >= 0 ? minor : major, qbmm_detail::checked_scale(upper, coord)}}};
+        }
+    }
+    catch (const std::invalid_argument&)
+    {
+        return result; // A node is outside the representable range.
+    }
+
     if (!(atoms[0].mass_over_scale < atoms[1].mass_over_scale))
         return result;
     verify(result, h, atoms);
@@ -260,23 +380,29 @@ QbmmGeometryView qbmm_geometry(const QbmmPopulationSchema& schema, QbmmCellView 
     view.active_atoms = quadrature.active_atoms;
     Sum material_mass;
     for (std::size_t s = 0; s < cell.species_moles.size(); ++s)
-        material_mass += static_cast<long double>(cell.species_moles[s]) * schema.catalog().species()[s].molarMass;
+        material_mass.append(product_terms({cell.species_moles[s], schema.catalog().species()[s].molarMass}));
     view.mass_kg = positive_double(material_mass.value());
-    view.number_density = positive_double(static_cast<long double>(cell.number) / cell_volume_m3);
-    DiameterMoments<long double> diameter_moments;
+    view.number_density = positive_double(product({cell.number}, cell_volume_m3));
+    DiameterMoments diameter_moments;
     for (unsigned i = 0; i < view.active_atoms; ++i)
     {
         const auto atom = quadrature.atoms[i];
-        const long double mass = static_cast<long double>(schema.mass_scale_kg()) * atom.mass_over_scale;
-        const long double diameter =
-            std::cbrt(6 / std::numbers::pi_v<long double> * mass * *phase_specific_volume_m3_per_kg);
+        const double mass = product({schema.mass_scale_kg(), atom.mass_over_scale});
+        constexpr double sphere_factor = 6 / std::numbers::pi;
+        const double diameter_cube = sphere_factor * mass * *phase_specific_volume_m3_per_kg;
+        const double diameter =
+            std::isnormal(diameter_cube)
+                ? std::cbrt(diameter_cube)
+                : product({std::cbrt(sphere_factor), std::cbrt(mass), std::cbrt(*phase_specific_volume_m3_per_kg)});
         view.mass_kg_per_bubble[i] = positive_double(mass);
         view.diameter_m[i] = positive_double(diameter);
-        view.radius_m[i] = positive_double(diameter / 2);
-        diameter_moments.add(atom.count, diameter);
+        view.radius_m[i] = positive_double(product({diameter}, 2));
+        diameter_moments.add(atom.count, diameter, cell_volume_m3);
     }
-    diameter_moments.populate(view, cell_volume_m3, diameter_moments.area(),
-        6 * material_mass.value() * *phase_specific_volume_m3_per_kg);
+    const double area_density = product({std::numbers::pi, diameter_moments.moments[1].value()});
+    diameter_moments.populate(view, area_density,
+        product({6, material_mass.value(), *phase_specific_volume_m3_per_kg}, cell_volume_m3,
+            qbmm_reconstruction_tolerance, area_density));
     return view;
 }
 
@@ -295,8 +421,8 @@ QbmmCapillaryGeometryView qbmm_geometry(const QbmmCapillaryFamilyState& state, d
     view.active_atoms = state.active_atoms;
     view.surface_tension_N_per_m = state.surface_tension_N_per_m;
     view.mass_kg = positive_double(state.total_mass_kg);
-    view.number_density = positive_double(state.total_count / cell_volume_m3);
-    DiameterMoments<double> diameter_moments;
+    view.number_density = positive_double(product({state.total_count}, cell_volume_m3));
+    DiameterMoments diameter_moments;
     for (unsigned a = 0; a < state.active_atoms; ++a)
     {
         const auto& node = state.nodes[a];
@@ -308,9 +434,10 @@ QbmmCapillaryGeometryView qbmm_geometry(const QbmmCapillaryFamilyState& state, d
         view.absolute_pressure_pa[a] = positive_double(node.absolute_pressure_pa);
         view.laplace_pressure_pa[a] = node.laplace_pressure_pa;
         view.density_kg_per_m3[a] = positive_double(node.point.density);
-        diameter_moments.add(positive_double(node.count), node.diameter_m);
+        diameter_moments.add(positive_double(node.count), node.diameter_m, cell_volume_m3);
     }
-    diameter_moments.populate(view, cell_volume_m3, state.total_area_m2, 6 * state.total_volume_m3);
+    diameter_moments.populate(
+        view, product({state.total_area_m2}, cell_volume_m3), product({6, state.total_volume_m3}, state.total_area_m2));
     return view;
 }
 } // namespace SimpleFluid::Reacting
