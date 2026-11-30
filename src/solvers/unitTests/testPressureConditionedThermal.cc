@@ -2,6 +2,7 @@
 #include "ConditionedThermalTestSupport.hh"
 #include "equations/QbmmCapillaryThermodynamics.hh"
 #include "utils/testing_environment.hh"
+#include "utils/testing_long_double.hh"
 #include <gtest/gtest.h>
 #include <numbers>
 #include <numeric>
@@ -734,6 +735,8 @@ struct CapillaryReplayCase
 
 TEST(PressureConditionedThermalTest, CapillaryNonidealNodeTransfersUsePredecessorAndUncompressedProductPressures)
 {
+    // The full large-node withdrawal needs the asymmetric QBMM inversion to recover its nominal count.
+    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     using F = CapillaryReplayCase;
     for (double shift : {0., 50000.})
     {
@@ -792,6 +795,7 @@ TEST(PressureConditionedThermalTest, CapillaryNonidealNodeTransfersUsePredecesso
 
 TEST(PressureConditionedThermalTest, CapillaryCompleteDisappearanceRedistributesOnlyAnalyticSignedResidual)
 {
+    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     using F = CapillaryReplayCase;
     F f(50000);
     auto plan = f.freeze({{"dissolve-small", 1, R::QbmmDisappearance{0, 2, F::internal(.25)}},
@@ -830,6 +834,7 @@ TEST(PressureConditionedThermalTest, CapillaryCompleteDisappearanceRedistributes
 
 TEST(PressureConditionedThermalTest, CapillaryCompleteExternalDisappearanceRequiresDeclaredEnergyToCloseDonor)
 {
+    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     using F = CapillaryReplayCase;
     F f(50000);
     const auto plan = [&](double escaped_energy)
