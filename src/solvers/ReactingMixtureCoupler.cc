@@ -1545,7 +1545,7 @@ struct SourceEngine
                         {
                             require(phase.population_number && phase.qbmm_shape,
                                 "Capillary QBMM transport must retain family count and shape.");
-                            auto& receipt = receipts[p].emplace();
+                            auto& receipt = receipts[p].emplace(Solver::QbmmSourceReceipt{});
                             receipt.final_moles = phase.moles;
                             receipt.final_count = *phase.population_number;
                             receipt.final_shape = *phase.qbmm_shape;
