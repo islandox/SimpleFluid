@@ -19,6 +19,10 @@ option(SIMPLEFLUID_ENABLE_NOX
        "Build the optional NOX/Thyra coupled nonlinear solver" OFF)
 option(SIMPLEFLUID_ENABLE_LTO
        "Enable link-time optimization in Release and RelWithDebInfo" ON)
+set(SIMPLEFLUID_COMPILE_JOBS "" CACHE STRING
+    "Maximum concurrent Ninja compile jobs (empty = automatic)")
+set(SIMPLEFLUID_LINK_JOBS "" CACHE STRING
+    "Maximum concurrent Ninja link jobs (empty = automatic)")
 set(_simplefluid_wrap_static_trilinos_default OFF)
 if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     set(_simplefluid_wrap_static_trilinos_default ON)
