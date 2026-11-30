@@ -3,7 +3,7 @@
  */
 #include "equations/QbmmPopulationSchema.hh"
 
-#include "utils/CompensatedSum.hh"
+#include "equations/details/QbmmArithmetic.hh"
 
 #include <algorithm>
 #include <bit>
@@ -15,7 +15,7 @@ namespace SimpleFluid::Reacting
 {
 namespace
 {
-constexpr long double relative_tolerance = 64 * std::numeric_limits<double>::epsilon();
+constexpr double relative_tolerance = 64 * std::numeric_limits<double>::epsilon();
 
 void require(bool condition, const char* message)
 {
@@ -23,22 +23,12 @@ void require(bool condition, const char* message)
         throw std::invalid_argument(message);
 }
 
-bool agree(long double actual, long double expected)
-{
-    if (actual == 0 || expected == 0)
-        return actual == expected;
-    return std::isfinite(actual) && std::isfinite(expected) &&
-           std::abs(actual - expected) <= relative_tolerance * std::max(std::abs(actual), std::abs(expected));
-}
+using qbmm_detail::product;
+using qbmm_detail::product_terms;
 
-double checked_double(long double value, bool nonzero)
+bool agree(double actual, double expected)
 {
-    require(std::isfinite(value) && std::abs(value) <= std::numeric_limits<double>::max(),
-        "QBMM value exceeds the representable range.");
-    const auto result = static_cast<double>(value);
-    require(result != 0 || !nonzero, "A nonzero QBMM value underflows to zero.");
-    require(agree(result, value), "The QBMM value cannot be represented within the roundoff budget.");
-    return result;
+    return (actual == 0) == (expected == 0) && qbmm_detail::close(actual, expected, relative_tolerance);
 }
 
 std::uint64_t family_fingerprint(const QbmmPopulationSchema& schema)
@@ -85,25 +75,22 @@ std::uint64_t family_fingerprint(const QbmmPopulationSchema& schema)
 }
 
 // Apply the scale after multiplying mantissas so a large scale ratio can act on a small moment.
-double convert_coordinate(double value, long double numerator, long double denominator, unsigned order)
+double convert_coordinate(double value, double numerator, double denominator, unsigned order)
 {
     if (value == 0)
         return 0;
     int numerator_exponent = 0, denominator_exponent = 0, value_exponent = 0;
-    const long double numerator_mantissa = std::frexp(numerator, &numerator_exponent);
-    const long double denominator_mantissa = std::frexp(denominator, &denominator_exponent);
-    const long double ratio_mantissa = numerator_mantissa / denominator_mantissa;
-    auto mantissa = std::frexp(static_cast<long double>(value), &value_exponent);
+    const double numerator_mantissa = std::frexp(numerator, &numerator_exponent);
+    const double denominator_mantissa = std::frexp(denominator, &denominator_exponent);
+    const double ratio_mantissa = numerator_mantissa / denominator_mantissa;
+    auto mantissa = std::frexp(value, &value_exponent);
     for (unsigned k = 0; k < order; ++k)
         mantissa *= ratio_mantissa;
     const int exponent = value_exponent + static_cast<int>(order) * (numerator_exponent - denominator_exponent);
-    const double converted = checked_double(std::scalbn(mantissa, exponent), true);
-    require(agree(std::scalbn(static_cast<long double>(converted), -exponent), mantissa),
-        "The QBMM coordinate conversion exceeds the roundoff budget.");
-    return converted;
+    return qbmm_detail::checked_scale(mantissa, exponent, relative_tolerance);
 }
 
-QbmmMomentBlock convert_moments(QbmmMomentBlock moments, long double numerator, long double denominator)
+QbmmMomentBlock convert_moments(QbmmMomentBlock moments, double numerator, double denominator)
 {
     for (unsigned order = 1; order < moments.size(); ++order)
         moments[order] = convert_coordinate(moments[order], numerator, denominator, order);
@@ -152,7 +139,7 @@ QbmmPopulationSchema::QbmmPopulationSchema(std::shared_ptr<const SpeciesCatalog>
     }
     require(fractions.size() == species.size(), "The QBMM composition must declare every catalog species.");
 
-    SimpleFluid::detail::CompensatedSum total_fraction, moles_per_kg;
+    detail::CompensatedSum<double> total_fraction, moles_per_kg;
     d_mass_fractions.reserve(fractions.size());
     for (std::size_t i = 0; i < fractions.size(); ++i)
     {
@@ -164,12 +151,10 @@ QbmmPopulationSchema::QbmmPopulationSchema(std::shared_ptr<const SpeciesCatalog>
             "A positive QBMM mass fraction requires a species admitted to dispersed gas.");
         d_mass_fractions.push_back(fraction == 0 ? 0.0 : fraction);
         total_fraction += fraction;
-        moles_per_kg += static_cast<long double>(fraction) / species[i].molarMass;
+        moles_per_kg.append(product_terms({fraction}, species[i].molarMass, relative_tolerance));
     }
     require(agree(total_fraction.value(), 1), "QBMM mass fractions must sum to one.");
-    d_mixture_molar_mass = 1 / moles_per_kg.value();
-    require(std::isfinite(d_mixture_molar_mass) && d_mixture_molar_mass > 0,
-        "The QBMM mixture molar mass must be finite and positive.");
+    d_mixture_molar_mass = product({1}, moles_per_kg.value(), relative_tolerance);
     d_fingerprint = family_fingerprint(*this);
 }
 
@@ -184,22 +169,59 @@ double QbmmPopulationSchema::scaled_mass_change(std::span<const double> signed_m
 {
     require(signed_moles.size() == d_mass_fractions.size(), "The QBMM species packet must have the catalog size.");
     const auto& species = d_catalog->species();
-    SimpleFluid::detail::CompensatedSum total_mass;
+    bool rescale = false;
+    const double per_species_limit = std::numeric_limits<double>::max() / static_cast<double>(species.size());
     for (std::size_t i = 0; i < signed_moles.size(); ++i)
     {
         const double moles = signed_moles[i];
         require(std::isfinite(moles) && (d_mass_fractions[i] != 0 || moles == 0),
             "A QBMM species packet must be finite and exactly zero for zero fractions.");
-        const long double mass = static_cast<long double>(moles) * species[i].molarMass;
-        require(std::isfinite(mass) && (mass != 0 || moles == 0), "Unrepresentable QBMM species mass.");
-        total_mass += mass;
+        if (moles != 0)
+        {
+            const double mass = moles * species[i].molarMass;
+            rescale |= !std::isnormal(mass) || std::abs(mass) > per_species_limit;
+        }
     }
+
+    // Kilograms can leave binary64 while the dimensionless H1 still fits.
+    // Use the same common mass unit for the dot product and composition check.
+    int mass_exponent = 0;
+    if (rescale)
+    {
+        mass_exponent = std::numeric_limits<int>::min();
+        for (std::size_t i = 0; i < signed_moles.size(); ++i)
+            if (signed_moles[i] != 0)
+                mass_exponent = std::max(mass_exponent, std::ilogb(signed_moles[i]) + std::ilogb(species[i].molarMass));
+    }
+    const auto species_mass = [&](std::size_t i)
+    {
+        const double moles = signed_moles[i];
+        const double molar_mass = species[i].molarMass;
+        if (!rescale || moles == 0)
+            return product_terms({moles, molar_mass}, 1, relative_tolerance);
+        int mole_exponent, molar_exponent;
+        const double mole_mantissa = std::frexp(moles, &mole_exponent);
+        const double molar_mantissa = std::frexp(molar_mass, &molar_exponent);
+        const auto [high, low] = product_terms({mole_mantissa, molar_mantissa}).components();
+        const int exponent = mole_exponent + molar_exponent - mass_exponent;
+        qbmm_detail::Sum scaled;
+        scaled += qbmm_detail::checked_scale(high, exponent, relative_tolerance);
+        scaled += std::scalbn(low, exponent);
+        return scaled;
+    };
+    detail::CompensatedSum<double> total_mass;
+    for (std::size_t i = 0; i < signed_moles.size(); ++i)
+        total_mass.append(species_mass(i));
     const auto mass = total_mass.value();
     require(std::isfinite(mass), "Unrepresentable QBMM total mass.");
     for (std::size_t i = 0; i < signed_moles.size(); ++i)
-        require(agree(static_cast<long double>(signed_moles[i]) * species[i].molarMass, d_mass_fractions[i] * mass),
+        require(agree(species_mass(i).value(), product({d_mass_fractions[i], mass}, 1, relative_tolerance)),
             "The QBMM species packet violates the fixed composition.");
-    return checked_double(mass / d_mass_scale_kg, mass != 0);
+    if (!rescale)
+        return product({mass}, d_mass_scale_kg, relative_tolerance);
+    int scale_exponent;
+    const double scale_mantissa = std::frexp(d_mass_scale_kg, &scale_exponent);
+    return qbmm_detail::checked_scale(mass / scale_mantissa, mass_exponent - scale_exponent, relative_tolerance);
 }
 
 std::vector<double> QbmmPopulationSchema::species_moles(double scaled_mass) const
@@ -211,8 +233,7 @@ std::vector<double> QbmmPopulationSchema::species_moles(double scaled_mass) cons
     {
         const double fraction = d_mass_fractions[i];
         if (fraction != 0 && scaled_mass != 0)
-            moles[i] = checked_double(
-                static_cast<long double>(scaled_mass) * d_mass_scale_kg * fraction / species[i].molarMass, true);
+            moles[i] = product({scaled_mass, d_mass_scale_kg, fraction}, species[i].molarMass, relative_tolerance);
     }
     require(agree(scaled_mass_change(moles), scaled_mass), "The QBMM packet cannot represent its requested mass.");
     return moles;
@@ -226,9 +247,8 @@ QbmmShapeState qbmm_initialize_monodisperse(
         "QBMM monodisperse initialization requires both material and count, or exact absence.");
     if (number == 0)
         return {};
-    const long double mean = static_cast<long double>(mass) / number;
-    const long double second = mass * mean;
-    const QbmmShapeState shape{checked_double(second, true), checked_double(second * mean, true)};
+    const QbmmShapeState shape{product({mass, mass}, number, relative_tolerance),
+        product({mass, mass, mass}, number, relative_tolerance, number)};
     require_realizable({number, mass, shape.H2, shape.H3});
     return shape;
 }
@@ -249,8 +269,9 @@ QbmmShapeState qbmm_migrate_molar_pivots(const QbmmPopulationSchema& schema, dou
         require(std::isfinite(count) && count >= 0 && std::isfinite(mol_per_bubble) && mol_per_bubble > 0,
             "A QBMM molar pivot requires positive finite moles per bubble and nonnegative finite count.");
         if (count != 0)
-            atoms.push_back({count,
-                convert_coordinate(mol_per_bubble, schema.mixture_molar_mass_kg_per_mol(), schema.mass_scale_kg(), 1)});
+            atoms.push_back(
+                {count, convert_coordinate(mol_per_bubble, static_cast<double>(schema.mixture_molar_mass_kg_per_mol()),
+                            schema.mass_scale_kg(), 1)});
     }
     return qbmm_migrate_mass_pivots(schema, number, moles, atoms);
 }
@@ -259,8 +280,8 @@ QbmmShapeState qbmm_convert_molar_moments(const QbmmPopulationSchema& schema, do
     std::span<const double> moles, QbmmMomentBlock unscaled_molar_moments)
 {
     require_realizable(unscaled_molar_moments);
-    const auto moments =
-        convert_moments(unscaled_molar_moments, schema.mixture_molar_mass_kg_per_mol(), schema.mass_scale_kg());
+    const auto moments = convert_moments(
+        unscaled_molar_moments, static_cast<double>(schema.mixture_molar_mass_kg_per_mol()), schema.mass_scale_kg());
     return checked_shape(schema, number, moles, moments);
 }
 

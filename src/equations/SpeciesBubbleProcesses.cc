@@ -1,6 +1,6 @@
 #include "equations/SpeciesBubbleProcesses.hh"
 
-#include "utils/CompensatedSum.hh"
+#include "equations/details/ImplicitPopulationFilm.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -124,8 +124,8 @@ void append_film_request(
 struct ImplicitFilmRequest
 {
     std::string_view population;
-    long double alpha;
-    long double equilibrium_moles;
+    double alpha;
+    double equilibrium_concentration;
 };
 } // namespace
 
@@ -299,47 +299,24 @@ PopulationProcess make_implicit_film_transfer_process(std::vector<PopulationFilm
                 validate_species(context, law.species);
                 if (condition.number == 0)
                     continue;
-                const long double volume = film_liquid_volume(context, condition);
+                const double volume = film_liquid_volume(context, condition);
                 const auto [coefficient, equilibrium] = film_values(law, context, condition);
-                const long double area =
-                    4 * std::numbers::pi_v<long double> * condition.radius * condition.radius * condition.number;
-                const long double alpha = duration * static_cast<long double>(coefficient) * area / volume;
-                const auto equilibrium_moles = volume * equilibrium;
-                require(std::isfinite(alpha) && std::isfinite(equilibrium_moles),
-                    "Implicit film weights and equilibrium inventories must be finite.");
+                const double alpha = Reacting::qbmm_detail::product(
+                    {duration, coefficient, 4, std::numbers::pi, condition.radius, condition.radius, condition.number},
+                    volume);
                 if (alpha > 0)
-                    requests[law.species].push_back({group.population, alpha, equilibrium_moles});
+                    requests[law.species].push_back({group.population, alpha, equilibrium});
             }
         }
 
         MultispeciesPopulationPacket result;
         for (const auto& [species, films] : requests)
         {
-            const long double dissolved = context.chemistry.state.amount(
-                context.chemistry.catalog, species, Phase::Dissolved);
-            // Solve for the common dissolved endpoint relative to the stiffest film's equilibrium.
-            // This retains the driving difference even when the endpoint rounds to that equilibrium.
-            const auto equilibrium =
-                std::ranges::max_element(films, {}, &ImplicitFilmRequest::alpha)->equilibrium_moles;
-            detail::CompensatedSum<long double> denominator, numerator;
-            denominator += 1;
-            numerator += dissolved - equilibrium;
-            for (const auto& film : films)
-            {
-                denominator += film.alpha;
-                numerator += film.alpha * (film.equilibrium_moles - equilibrium);
-            }
-            const auto endpoint_offset = numerator.value() / denominator.value();
-            for (const auto& film : films)
-            {
-                const auto moles = film.alpha * (endpoint_offset - (film.equilibrium_moles - equilibrium));
-                if (!std::isfinite(moles) || std::abs(moles) > std::numeric_limits<double>::max())
-                    throw std::runtime_error("Implicit film request must be finite and representable.");
-                const auto transfer = static_cast<double>(moles);
-                if (moles != 0.0L && transfer == 0.0)
-                    throw std::runtime_error("Implicit film request cannot be represented as a molar transfer.");
-                append_film_request(result, species, film.population, transfer);
-            }
+            const double dissolved =
+                context.chemistry.state.amount(context.chemistry.catalog, species, Phase::Dissolved);
+            Reacting::qbmm_detail::implicit_film_transfers(dissolved, context.chemistry.environment.liquidVolume, films,
+                [&](const ImplicitFilmRequest& film, double moles)
+                { append_film_request(result, species, film.population, moles); });
         }
         return result;
     };

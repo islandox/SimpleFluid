@@ -4,7 +4,6 @@
 #include "equations/QbmmLawInputs.hh"
 #include "equations/QbmmPopulationEvents.hh"
 #include "equations/QbmmPopulationLawAdapters.hh"
-#include "utils/testing_long_double.hh"
 
 #include <gtest/gtest.h>
 
@@ -102,10 +101,10 @@ protected:
         for (unsigned k = 0; k < block.size(); ++k)
         {
             EXPECT_NEAR(block[k], expected[k], expected[k] * 1e-13);
-            long double reconstructed = 0;
+            double reconstructed = 0;
             for (unsigned i = 0; i < endpoint.quadrature.active_atoms; ++i)
-                reconstructed += endpoint.quadrature.atoms[i].count *
-                                 std::pow(static_cast<long double>(endpoint.quadrature.atoms[i].mass_over_scale), k);
+                reconstructed +=
+                    endpoint.quadrature.atoms[i].count * std::pow(endpoint.quadrature.atoms[i].mass_over_scale, k);
             EXPECT_NEAR(reconstructed, expected[k], expected[k] * 1e-13);
         }
     }
@@ -197,12 +196,9 @@ TEST_F(QbmmEventsTest, BirthRateRejectsInvalidMassRateScaleOverflowAndUnderflow)
     EXPECT_THROW((void) R::qbmm_birth_from_rate(schema, rate_inputs(.25, 2, 2), valid), std::invalid_argument);
     const std::array huge{R::QbmmBirthRate{std::numeric_limits<double>::max(), 2, R::QbmmPhaseExchange{P::Dissolved}}};
     EXPECT_THROW((void) R::qbmm_birth_from_rate(schema, rate_inputs(1, 4), huge), std::invalid_argument);
-    if (SimpleFluid::Testing::extended_long_double_assertions_enabled())
-    {
-        const std::array tiny{
-            R::QbmmBirthRate{std::numeric_limits<double>::denorm_min(), 2, R::QbmmPhaseExchange{P::Dissolved}}};
-        EXPECT_THROW((void) R::qbmm_birth_from_rate(schema, rate_inputs(.25, .5), tiny), std::invalid_argument);
-    }
+    const std::array tiny{
+        R::QbmmBirthRate{std::numeric_limits<double>::denorm_min(), 2, R::QbmmPhaseExchange{P::Dissolved}}};
+    EXPECT_THROW((void) R::qbmm_birth_from_rate(schema, rate_inputs(.25, .5), tiny), std::invalid_argument);
 }
 
 TEST_F(QbmmEventsTest, CoalescenceKernelUsesUnorderedExpectedPairsAndConservesMaterial)
@@ -689,11 +685,36 @@ TEST_F(QbmmEventsTest, ExhaustingTwoRoundedWeightsRemovesTheEntireCanonicalCount
     EXPECT_EQ(survivor.endpoint->shape, (R::QbmmShapeState{newborn, newborn}));
 }
 
+TEST_F(QbmmEventsTest, FullNodeGrowthReservesTheRepresentedAllocationAndRejectsOneUlpOverdraw)
+{
+    const auto before = stock(5);
+    const auto q = R::invert_qbmm_moments({3, 5, 11, 29});
+    ASSERT_EQ(q.active_atoms, 2u);
+    const std::array<R::QbmmTransferCounterpart, 2> counterparts{
+        R::QbmmReservoirExchange{"feed", 0, {}}, R::QbmmReservoirExchange{"feed", 0, {}}};
+    const auto operations =
+        R::qbmm_resize_from_mass_rate(schema, rate_inputs(1., 2., 1., q), std::array{.5, 0.}, counterparts);
+    ASSERT_EQ(operations.size(), 1u);
+    auto resize = std::get<R::QbmmResize>(operations.front());
+    const auto accepted = advance(before, 3, {11, 29}, batch({resize}));
+    ASSERT_TRUE(accepted.endpoint) << accepted.diagnostic;
+    const auto& receipt = accepted.endpoint->receipts.front();
+    EXPECT_EQ(receipt.donors.front().atom.count, q.atoms[0].count);
+    EXPECT_EQ(receipt.gross_consumed, (R::QbmmEventMoments{2, 2, 2, 2}));
+    EXPECT_EQ(receipt.gross_created, (R::QbmmEventMoments{2, 3, 4.5, 6.75}));
+    EXPECT_EQ(accepted.endpoint->species.dispersedPopulations[1].amounts, moles(6));
+
+    resize.count = std::nextafter(resize.count, std::numeric_limits<double>::infinity());
+    rejected(advance(before, 3, {11, 29}, batch({resize})), Status::CountDonorOverdraw);
+}
+
 TEST_F(QbmmEventsTest, UniformGrowthFromBothOriginalNodesAndPositiveBirthWithThreeSizes)
 {
-    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     const auto before = stock(14);
-    const auto growth = batch({R::QbmmResize{0, 2, 1.5, external(1)}, R::QbmmResize{1, 3, 4.5, external(1.5)}});
+    const auto q = R::invert_qbmm_moments({5, 14, 50, 194});
+    ASSERT_EQ(q.active_atoms, 2u);
+    const auto growth = batch(
+        {R::QbmmResize{0, q.atoms[0].count, 1.5, external(1)}, R::QbmmResize{1, q.atoms[1].count, 4.5, external(1.5)}});
     const auto result = advance(before, 5, {50, 194}, growth);
     ASSERT_TRUE(result.endpoint) << result.diagnostic;
     expect_block(*result.endpoint, {5, 33. / 2, 261. / 4, 2241. / 8});

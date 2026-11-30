@@ -5,7 +5,7 @@
 
 #include "equations/QbmmBulkGasPool.hh"
 #include "equations/QbmmPopulationEvents.hh"
-#include "utils/CompensatedSum.hh"
+#include "equations/details/ImplicitPopulationFilm.hh"
 
 #include <limits>
 #include <map>
@@ -24,14 +24,9 @@ public:
     using std::invalid_argument::invalid_argument;
 };
 
-inline double narrow(long double value)
-{
-    const double result = static_cast<double>(value);
-    if (!std::isfinite(value) || !std::isfinite(result) || (value != 0 && result == 0) ||
-        std::abs(value - result) > qbmm_reconstruction_tolerance * std::abs(value))
-        throw std::invalid_argument("QBMM supplied law result is not representable.");
-    return result;
-}
+using qbmm_detail::product;
+using qbmm_detail::product_terms;
+using qbmm_detail::Sum;
 
 inline void validate_event_inputs(const QbmmLawInputs& input)
 {
@@ -69,25 +64,27 @@ inline void validate_family_binding(const QbmmPopulationSchema& family, const Qb
 }
 
 inline QbmmResize resize_from_mass_change(const QbmmPopulationSchema& family, const QbmmLawInputs& input, unsigned a,
-    long double requested_per_bubble, const QbmmTransferCounterpart& counterpart)
+    double requested_per_bubble, const QbmmTransferCounterpart& counterpart)
 {
     const auto& atom = input.quadrature.atoms[a];
-    const auto proposed = atom.mass_over_scale + requested_per_bubble / input.mass_scale_kg;
-    if (std::isinf(static_cast<double>(proposed)))
+    Sum proposed;
+    proposed += atom.mass_over_scale;
+    proposed.append(product_terms({requested_per_bubble}, input.mass_scale_kg));
+    const double destination = proposed.value();
+    if (!std::isfinite(destination))
         throw StepSizeError("QBMM supplied law result is not representable.");
-    const double destination = narrow(proposed);
     if (destination <= 0)
         throw StepSizeError("QBMM growth needs a representable positive destination or explicit disappearance.");
     if (destination == atom.mass_over_scale)
         throw std::invalid_argument(
             "QBMM growth needs a representable positive destination or explicit disappearance.");
-    const long double scaled_mass = (static_cast<long double>(destination) - atom.mass_over_scale) * atom.count;
-    const long double represented_mass = scaled_mass * input.mass_scale_kg;
-    const long double requested_mass = requested_per_bubble * atom.count;
-    if (!std::isfinite(represented_mass) || !std::isfinite(requested_mass) || requested_mass == 0 ||
-        std::abs(represented_mass - requested_mass) > qbmm_reconstruction_tolerance * std::abs(requested_mass))
+    const double difference = destination - atom.mass_over_scale;
+    const double scaled_mass = product({difference, atom.count});
+    const double represented = product({difference, input.mass_scale_kg});
+    if (requested_per_bubble == 0 ||
+        std::abs(represented - requested_per_bubble) / std::abs(requested_per_bubble) > qbmm_reconstruction_tolerance)
         throw std::invalid_argument("QBMM resize destination cannot represent the requested integrated mass.");
-    return {a, atom.count, destination, {counterpart, family.species_moles(narrow(std::abs(scaled_mass)))}};
+    return {a, atom.count, destination, {counterpart, family.species_moles(std::abs(scaled_mass))}};
 }
 } // namespace qbmm_law_detail
 
@@ -107,10 +104,13 @@ inline QbmmResize resize_from_mass_change(const QbmmPopulationSchema& family, co
             const double kernel = kernel_m3_per_s[a][b];
             if (!std::isfinite(kernel) || kernel < 0 || kernel != kernel_m3_per_s[b][a])
                 throw std::invalid_argument("QBMM coalescence kernel must be nonnegative, finite and symmetric.");
-            const auto pairs = static_cast<long double>(dt) * kernel * input.quadrature.atoms[a].count *
-                               input.quadrature.atoms[b].count / input.bulk_volume_m3 / (a == b ? 2 : 1);
-            if (pairs != 0)
-                result.emplace_back(QbmmCoalescence{a, b, qbmm_law_detail::narrow(pairs)});
+            if (kernel != 0)
+            {
+                const auto pairs = qbmm_law_detail::product(
+                    {dt, kernel, input.quadrature.atoms[a].count, input.quadrature.atoms[b].count},
+                    input.bulk_volume_m3, qbmm_reconstruction_tolerance, a == b ? 2 : 1);
+                result.emplace_back(QbmmCoalescence{a, b, pairs});
+            }
         }
     return result;
 }
@@ -138,20 +138,19 @@ struct QbmmDaughterFraction
             throw std::invalid_argument("QBMM breakup frequency must be finite and nonnegative.");
         if (frequency == 0)
             continue;
-        QbmmBreakup event{
-            a, qbmm_law_detail::narrow(static_cast<long double>(dt) * frequency * input.quadrature.atoms[a].count), {}};
-        long double mass_fraction = 0;
+        QbmmBreakup event{a, qbmm_law_detail::product({dt, frequency, input.quadrature.atoms[a].count}), {}};
+        qbmm_law_detail::Sum mass_fraction;
         for (const auto& daughter : daughters[a])
         {
             if (!std::isfinite(daughter.multiplicity) || daughter.multiplicity <= 0 ||
                 !std::isfinite(daughter.mass_fraction) || daughter.mass_fraction <= 0)
                 throw std::invalid_argument("QBMM breakup daughters require positive finite multiplicities and mass.");
-            mass_fraction += static_cast<long double>(daughter.multiplicity) * daughter.mass_fraction;
+            mass_fraction.append(qbmm_law_detail::product_terms({daughter.multiplicity, daughter.mass_fraction}));
             event.daughters.push_back({daughter.multiplicity,
-                qbmm_law_detail::narrow(
-                    static_cast<long double>(input.quadrature.atoms[a].mass_over_scale) * daughter.mass_fraction)});
+                qbmm_law_detail::product({input.quadrature.atoms[a].mass_over_scale, daughter.mass_fraction})});
         }
-        if (std::abs(mass_fraction - 1) > qbmm_reconstruction_tolerance)
+        mass_fraction += -1;
+        if (std::abs(mass_fraction.value()) > qbmm_reconstruction_tolerance)
             throw std::invalid_argument("QBMM supplied daughter fractions must conserve parent mass.");
         result.emplace_back(std::move(event));
     }
@@ -180,7 +179,7 @@ struct QbmmDaughterFraction
             throw std::invalid_argument("QBMM mass rate must be finite.");
         if (rate == 0)
             continue;
-        const long double requested_per_bubble = static_cast<long double>(rate) * dt;
+        const double requested_per_bubble = qbmm_law_detail::product({rate, dt});
         result.emplace_back(
             qbmm_law_detail::resize_from_mass_change(family, input, a, requested_per_bubble, counterparts[a]));
     }
@@ -233,11 +232,12 @@ inline void validate_qbmm_implicit_film_species(const QbmmPopulationSchema& fami
     std::iota(order.begin(), order.end(), std::size_t{});
     std::ranges::sort(order, {}, [&](std::size_t i) -> const std::string& { return families[i].family.population(); });
 
+    using namespace qbmm_law_detail;
     struct Request
     {
         std::size_t family_index;
         unsigned atom;
-        long double alpha, equilibrium_concentration;
+        double alpha, equilibrium_concentration;
     };
     struct Pool
     {
@@ -292,10 +292,11 @@ inline void validate_qbmm_implicit_film_species(const QbmmPopulationSchema& fami
         if (!std::isfinite(volume) || volume <= 0 || (shared_volume && volume != *shared_volume))
             throw std::invalid_argument("Occupied QBMM films require one finite positive carrier liquid EOS volume.");
         const double concentration = (*input.carrier_liquid_concentration_mol_per_m3)[species_index];
-        const double expected_concentration = dissolved / volume;
+        const double expected_concentration = product({dissolved}, volume);
         if (!std::isfinite(expected_concentration) || (dissolved != 0 && expected_concentration == 0) ||
-            std::abs(static_cast<long double>(concentration) - expected_concentration) >
-                qbmm_reconstruction_tolerance * static_cast<long double>(expected_concentration) ||
+            (expected_concentration == 0 ? concentration != 0
+                                         : std::abs(concentration - expected_concentration) / expected_concentration >
+                                               qbmm_reconstruction_tolerance) ||
             (pool.concentration && concentration != *pool.concentration))
             throw std::invalid_argument("QBMM film liquid trace disagrees with the frozen Dissolved inventory.");
         shared_volume = volume;
@@ -304,7 +305,7 @@ inline void validate_qbmm_implicit_film_species(const QbmmPopulationSchema& fami
         for (unsigned a = 0; a < active; ++a)
         {
             const auto [coefficient, equilibrium] = nodes[a];
-            const long double diameter = input.geometry->diameter_m[a];
+            const double diameter = input.geometry->diameter_m[a];
             if (!std::isfinite(diameter) || diameter <= 0 || !std::isfinite(coefficient) || coefficient < 0 ||
                 !std::isfinite(equilibrium) || equilibrium < 0)
                 throw std::invalid_argument(
@@ -312,14 +313,12 @@ inline void validate_qbmm_implicit_film_species(const QbmmPopulationSchema& fami
             if (coefficient == 0)
                 continue;
             const auto& capillary_node = input.capillary_nodes[a];
-            const long double area_per_bubble =
-                capillary_node ? capillary_node->area_m2 : std::numbers::pi_v<long double> * diameter * diameter;
-            const long double area = area_per_bubble * input.quadrature.atoms[a].count;
-            const long double alpha = dt * static_cast<long double>(coefficient) * area / volume;
-            const long double equilibrium_moles = static_cast<long double>(volume) * equilibrium;
-            if (!std::isfinite(alpha) || alpha <= 0 || !std::isfinite(equilibrium_moles) ||
-                (equilibrium != 0 && equilibrium_moles == 0))
-                throw std::invalid_argument("QBMM film weight or equilibrium inventory is not representable.");
+            const double count = input.quadrature.atoms[a].count;
+            const double alpha = capillary_node
+                                     ? product({dt, coefficient, capillary_node->area_m2, count}, volume)
+                                     : product({dt, coefficient, std::numbers::pi, diameter, diameter, count}, volume);
+            if (alpha <= 0)
+                throw std::invalid_argument("QBMM film weight must be positive.");
             pool.requests.push_back({i, a, alpha, equilibrium});
         }
     }
@@ -327,69 +326,16 @@ inline void validate_qbmm_implicit_film_species(const QbmmPopulationSchema& fami
     {
         if (pool.requests.empty())
             continue;
-        // Solve for the offset from the stiffest film's equilibrium to retain its small driving difference.
-        const long double reference =
-            std::ranges::max_element(pool.requests, {}, &Request::alpha)->equilibrium_concentration;
-        const long double volume = *shared_volume;
-        const auto equilibrium_difference = [volume](long double concentration, long double center)
-        {
-            // Subtract concentrations before conversion to preserve close equilibria at the common volume.
-            const long double difference = volume * (concentration - center);
-            if (!std::isfinite(difference) || (concentration != center && difference == 0))
-                throw std::invalid_argument("QBMM film equilibrium difference is not representable.");
-            return difference;
-        };
-        SimpleFluid::detail::CompensatedSum<long double> denominator;
-        denominator += 1;
-        for (const auto& request : pool.requests)
-            denominator += request.alpha;
-        const long double denominator_value = denominator.value();
-        if (!std::isfinite(denominator_value))
-            throw std::invalid_argument("QBMM film dissolved endpoint is not representable.");
-        const auto offset_from_equilibrium = [&](long double equilibrium)
-        {
-            SimpleFluid::detail::CompensatedSum<long double> numerator;
-            const long double equilibrium_moles = volume * equilibrium;
-            numerator += pool.dissolved;
-            numerator += -equilibrium_moles;
-            numerator += -std::fma(volume, equilibrium, -equilibrium_moles);
-            for (const auto& request : pool.requests)
+        qbmm_detail::implicit_film_transfers(pool.dissolved, *shared_volume, pool.requests,
+            [&](const Request& request, double transfer)
             {
-                const long double difference = equilibrium_difference(request.equilibrium_concentration, equilibrium);
-                const long double weighted_difference = request.alpha * difference;
-                if (!std::isfinite(weighted_difference) || (difference != 0 && weighted_difference == 0))
-                    throw std::invalid_argument("QBMM film weighted equilibrium difference is not representable.");
-                numerator += weighted_difference;
-            }
-            const long double numerator_value = numerator.value();
-            const long double offset = numerator_value / denominator_value;
-            if (!std::isfinite(offset) || (numerator_value != 0 && offset == 0))
-                throw std::invalid_argument("QBMM film dissolved endpoint is not representable.");
-            return offset;
-        };
-        const long double endpoint_offset = offset_from_equilibrium(reference);
-        for (const auto& request : pool.requests)
-        {
-            const long double equilibrium_offset = equilibrium_difference(request.equilibrium_concentration, reference);
-            long double driving_difference = endpoint_offset - equilibrium_offset;
-            // Recenter the compensated numerator when the offset subtraction
-            // cancels, since alpha can amplify even one lost bit into a finite transfer.
-            if (equilibrium_offset != 0 &&
-                std::abs(driving_difference) <= .5L * std::max(std::abs(endpoint_offset), std::abs(equilibrium_offset)))
-                driving_difference = offset_from_equilibrium(request.equilibrium_concentration);
-            if (driving_difference == 0)
-                continue;
-            const long double transfer = request.alpha * driving_difference;
-            if (transfer == 0)
-                throw std::invalid_argument("QBMM film transfer underflows its integrated molar amount.");
-            (void) qbmm_law_detail::narrow(transfer);
-            const auto& film = families[request.family_index];
-            const auto& catalog = film.family.catalog();
-            const long double atom_mass_change = transfer * catalog.species()[catalog.index(species)].molarMass /
-                                                 film.input.quadrature.atoms[request.atom].count;
-            result[request.family_index].emplace_back(qbmm_law_detail::resize_from_mass_change(
-                film.family, film.input, request.atom, atom_mass_change, QbmmPhaseExchange{SpeciesPhase::Dissolved}));
-        }
+                const auto& film = families[request.family_index];
+                const auto& catalog = film.family.catalog();
+                const double atom_mass_change = product({transfer, catalog.species()[catalog.index(species)].molarMass},
+                    film.input.quadrature.atoms[request.atom].count);
+                result[request.family_index].emplace_back(resize_from_mass_change(film.family, film.input, request.atom,
+                    atom_mass_change, QbmmPhaseExchange{SpeciesPhase::Dissolved}));
+            });
     }
     return result;
 }
@@ -438,12 +384,10 @@ struct QbmmBirthRate
             throw std::invalid_argument("QBMM birth needs finite nonnegative rate and positive SI bubble mass.");
         if (birth.number_per_bulk_m3_s == 0)
             continue;
-        const double count =
-            qbmm_law_detail::narrow(static_cast<long double>(birth.number_per_bulk_m3_s) * input.bulk_volume_m3 * dt);
-        const double size =
-            qbmm_law_detail::narrow(static_cast<long double>(birth.mass_kg_per_bubble) / input.mass_scale_kg);
-        event.atoms.push_back({{count, size}, {birth.counterpart, family.species_moles(qbmm_law_detail::narrow(
-                                                                      static_cast<long double>(count) * size))}});
+        const double count = qbmm_law_detail::product({birth.number_per_bulk_m3_s, input.bulk_volume_m3, dt});
+        const double size = qbmm_law_detail::product({birth.mass_kg_per_bubble}, input.mass_scale_kg);
+        event.atoms.push_back(
+            {{count, size}, {birth.counterpart, family.species_moles(qbmm_law_detail::product({count, size}))}});
     }
     if (event.atoms.empty())
         return {};
@@ -488,7 +432,7 @@ inline void allocate_complete_pool_drain(const QbmmPopulationSchema& family, con
     const auto scaled_mass = [&](std::size_t i)
     {
         const auto& atom = input.quadrature.atoms[i];
-        return static_cast<long double>(atom.count) * atom.mass_over_scale;
+        return product({atom.count, atom.mass_over_scale});
     };
     const std::size_t small = operations.size() == 2 && scaled_mass(0) > scaled_mass(1) ? 1 : 0;
     auto& moles = std::get<QbmmDisappearance>(operations[small]).transfer.moles;
@@ -499,24 +443,24 @@ inline void allocate_complete_pool_drain(const QbmmPopulationSchema& family, con
         const auto& larger = std::get<QbmmDisappearance>(operations[1 - small]).transfer.moles;
         for (std::size_t s = 0; s < original.size(); ++s)
         {
-            detail::CompensatedSum<long double> remainder;
+            detail::CompensatedSum<double> remainder;
             remainder += original[s];
             remainder += -larger[s];
-            moles[s] = narrow(remainder.value());
+            moles[s] = remainder.value();
             remainder += -moles[s];
             if (moles[s] < 0 || (original[s] > 0 && moles[s] == 0) || remainder.value() != 0)
                 throw std::invalid_argument("QBMM complete drain cannot exactly partition the original species stock.");
         }
     }
     const auto expected = scaled_mass(small);
-    const long double represented = family.scaled_mass(moles);
+    const double represented = family.scaled_mass(moles);
     if (represented <= 0 ||
         std::abs(represented - expected) > qbmm_reconstruction_tolerance * std::max(represented, expected))
         throw std::invalid_argument("QBMM complete drain material does not match the original node mass.");
 }
 
 inline std::vector<QbmmEventOperation> drain_from_fraction(const QbmmPopulationSchema& family,
-    const QbmmLawInputs& input, const QbmmBulkGasPoolBinding& binding, std::span<const long double> fractions)
+    const QbmmLawInputs& input, const QbmmBulkGasPoolBinding& binding, std::span<const double> fractions)
 {
     const auto counterpart = pool_counterpart(binding, family, input, QbmmPoolConversionDirection::DispersedToPool);
     std::vector<QbmmEventOperation> result;
@@ -526,13 +470,13 @@ inline std::vector<QbmmEventOperation> drain_from_fraction(const QbmmPopulationS
         if (fraction == 0)
             continue;
         const auto& atom = input.quadrature.atoms[i];
-        const auto count = fraction == 1 ? atom.count : narrow(fraction * atom.count);
+        const auto count = fraction == 1 ? atom.count : product({fraction, atom.count});
         if (fraction < 1 && count == atom.count)
             throw std::invalid_argument("QBMM fractional pool drain cannot represent its retained count.");
-        const auto scaled_mass = narrow(static_cast<long double>(count) * atom.mass_over_scale);
+        const auto scaled_mass = product({count, atom.mass_over_scale});
         result.emplace_back(QbmmDisappearance{i, count, {counterpart, family.species_moles(scaled_mass)}});
     }
-    if (!result.empty() && std::ranges::all_of(fractions, [](long double fraction) { return fraction == 1; }))
+    if (!result.empty() && std::ranges::all_of(fractions, [](double fraction) { return fraction == 1; }))
         allocate_complete_pool_drain(family, input, result);
     return result;
 }
@@ -547,8 +491,7 @@ inline std::vector<QbmmEventOperation> drain_from_fraction(const QbmmPopulationS
         !std::ranges::all_of(
             fractions, [](double fraction) { return std::isfinite(fraction) && fraction >= 0 && fraction <= 1; }))
         throw std::invalid_argument("QBMM pool drain requires a finite fraction in [0, 1] per active atom.");
-    const std::vector<long double> promoted(fractions.begin(), fractions.end());
-    return qbmm_law_detail::drain_from_fraction(family, input, binding, promoted);
+    return qbmm_law_detail::drain_from_fraction(family, input, binding, fractions);
 }
 
 /** Transfer the first-order integrated fraction from each original node, given a supplied frequency in s^-1. */
@@ -558,13 +501,13 @@ inline std::vector<QbmmEventOperation> drain_from_fraction(const QbmmPopulationS
     const double dt = qbmm_law_detail::duration(input);
     if (frequency_per_s.size() != input.quadrature.active_atoms)
         throw std::invalid_argument("QBMM pool drain requires one frequency per active atom.");
-    std::vector<long double> fractions;
+    std::vector<double> fractions;
     fractions.reserve(frequency_per_s.size());
     for (const auto frequency : frequency_per_s)
     {
         if (!std::isfinite(frequency) || frequency < 0)
             throw std::invalid_argument("QBMM pool drain frequency must be finite and nonnegative.");
-        const long double fraction = -std::expm1(-static_cast<long double>(frequency) * dt);
+        const double fraction = -std::expm1(-qbmm_law_detail::product({frequency, dt}));
         if (frequency > 0 && (fraction == 0 || fraction == 1))
             throw std::invalid_argument(
                 "QBMM pool drain frequency cannot represent both transferred and retained stock.");
@@ -595,8 +538,8 @@ struct QbmmPoolBirthAtom
         if (!std::isfinite(birth.count) || birth.count <= 0 || !std::isfinite(birth.mass_kg_per_bubble) ||
             birth.mass_kg_per_bubble <= 0)
             throw std::invalid_argument("QBMM pool spectral birth needs positive finite count and SI mass.");
-        const double size = narrow(static_cast<long double>(birth.mass_kg_per_bubble) / input.mass_scale_kg);
-        const double scaled_mass = narrow(static_cast<long double>(birth.count) * size);
+        const double size = product({birth.mass_kg_per_bubble}, input.mass_scale_kg);
+        const double scaled_mass = product({birth.count, size});
         event.atoms.push_back({{birth.count, size}, {counterpart, family.species_moles(scaled_mass)}});
     }
     return {std::move(event)};

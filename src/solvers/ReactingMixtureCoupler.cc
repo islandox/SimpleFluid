@@ -772,6 +772,27 @@ struct SourceEngine
         std::vector<qbmm_event_detail::StageMomentChanges> moment_changes;
     };
 
+    // Split the solver's existing wide predecessor storage at the equation boundary.
+    // Rounding a component alone could erase a donor deficit or a retained credit.
+    static qbmm_event_detail::RawSpeciesRow split_qbmm_stock(const qbmm_event_detail::RawSpeciesStorage& stock)
+    {
+        qbmm_event_detail::RawSpeciesRow result;
+        constexpr auto maximum = std::numeric_limits<double>::max();
+        for (size_t i = 0; i < stock.size(); ++i)
+        {
+            const auto part = stock[i];
+            require(std::isfinite(part) && part >= -maximum && part <= maximum,
+                "QBMM raw species predecessor component exceeds the binary64 range.");
+            const double leading = static_cast<double>(part);
+            const auto residual = part - leading;
+            const double trailing = static_cast<double>(residual);
+            require(trailing == residual, "QBMM raw species predecessor loses a nonzero binary64 residual.");
+            result[2 * i] = leading;
+            result[2 * i + 1] = trailing;
+        }
+        return result;
+    }
+
     QbmmSourceStepResult apply_qbmm_step(const Solver::SourceStageContext& context, size_t c,
         const QbmmSourceStep& step, const Solver::CellState& caloric_guess,
         const Solver::TransportCellInventory& predecessor, std::span<const std::optional<QbmmQuadrature>> quadratures,
@@ -935,8 +956,9 @@ struct SourceEngine
             throw std::invalid_argument(message);
         };
         std::optional<QbmmJointPopulationEndpoint> joint_endpoint;
+        const qbmm_event_detail::RawSpeciesView equation_stocks{raw_material, &split_qbmm_stock};
         qbmm_event_detail::RawSpeciesStocks joint_stocks;
-        std::vector<std::array<long double, 4>> joint_moments;
+        std::vector<QbmmEventMoments> joint_moments;
         if (pool)
         {
             std::vector<QbmmFamilyEventInput> inputs;
@@ -946,7 +968,7 @@ struct SourceEngine
             for (const auto& row : batches)
                 inputs.push_back({*families[row.phase], row.predecessor, row.batch});
             auto advance = qbmm_event_detail::advance_joint_with_raw_species(
-                material, inputs, *pool, raw_material, joint_stocks, adaptive_moments, joint_moments);
+                material, inputs, *pool, equation_stocks, joint_stocks, adaptive_moments, joint_moments);
             if (!advance.endpoint)
                 reject_advance(
                     advance.failed_family ? inputs[*advance.failed_family].schema.population() : "joint stage",
@@ -964,7 +986,7 @@ struct SourceEngine
             if (!joint_endpoint)
             {
                 advance = qbmm_event_detail::advance_with_raw_species(family, material, row.predecessor, row.batch,
-                    raw_material, step.adaptive ? &result.moment_changes[p] : nullptr);
+                    equation_stocks, step.adaptive ? &result.moment_changes[p] : nullptr);
                 if (!advance.endpoint)
                     reject_advance(family.population(), advance.status, advance.failed_event, advance.diagnostic);
             }
@@ -1038,7 +1060,10 @@ struct SourceEngine
             // Keep the compensated joint stock in the same raw inventory used by every source step.
             require(joint_stocks.size() == raw_material.size(), "Joint QBMM raw stock layout differs.");
             for (size_t i = 0; i < raw_material.size(); ++i)
-                raw_material[i] = joint_stocks[i].components();
+            {
+                const auto [high, correction] = joint_stocks[i].components();
+                raw_material[i] = {high, correction};
+            }
             material = std::move(joint_endpoint->species);
             return result;
         }
@@ -1296,7 +1321,12 @@ struct SourceEngine
                                     (thermal_configuration && std::ranges::any_of(accepted, [](const auto& item)
                                                                   { return !item.second.tail.reservoirs.empty(); }));
         auto& cells = qbmm.cells[c];
-        std::vector<qbmm_event_detail::StageMomentChanges> moment_changes(cells.size());
+        struct AccumulatedMomentChanges
+        {
+            qbmm_detail::SourceReceiptSum count;
+            std::array<qbmm_detail::SourceReceiptSum, 2> shape;
+        };
+        std::vector<AccumulatedMomentChanges> moment_changes(cells.size());
         for (size_t n = 0; n < accepted.size(); ++n)
         {
             auto& [duration, result] = accepted[n];
@@ -1323,9 +1353,11 @@ struct SourceEngine
                         total.pool_conversion_law_evaluated || receipt->pool_conversion_law_evaluated;
                     auto& changes = moment_changes[p];
                     const auto& step_changes = result.moment_changes[p];
-                    changes.count.append(step_changes.count);
+                    for (const double part : step_changes.count.components())
+                        changes.count += part;
                     for (size_t k = 0; k < changes.shape.size(); ++k)
-                        changes.shape[k].append(step_changes.shape[k]);
+                        for (const double part : step_changes.shape[k].components())
+                            changes.shape[k] += part;
                 }
         }
         for (size_t p = 0; p < cells.size(); ++p)

@@ -2,7 +2,6 @@
  * @brief Independent mass-coordinate inversion checks for the revision 0.2 arithmetic fixtures.
  */
 #include "equations/QbmmMoments.hh"
-#include "utils/testing_long_double.hh"
 
 #include <gtest/gtest.h>
 
@@ -23,10 +22,14 @@ R::QbmmMomentBlock integrate(std::span<const R::QbmmAtom> atoms)
     R::QbmmMomentBlock result{};
     for (unsigned k = 0; k < result.size(); ++k)
     {
-        long double integral = 0;
         for (const auto& [weight, mass] : atoms)
-            integral += static_cast<long double>(weight) * std::pow(static_cast<long double>(mass), k);
-        result[k] = static_cast<double>(integral);
+        {
+            int weight_exponent, mass_exponent;
+            const double mantissa_weight = std::frexp(weight, &weight_exponent);
+            const double mantissa_mass = std::frexp(mass, &mass_exponent);
+            result[k] += std::ldexp(
+                mantissa_weight * std::pow(mantissa_mass, k), weight_exponent + static_cast<int>(k) * mass_exponent);
+        }
     }
     return result;
 }
@@ -63,7 +66,6 @@ TEST(QbmmInversionTest, ExactAbsenceAndOnePositiveAtom)
 
 TEST(QbmmInversionTest, SubnormalThirdMomentMustRetainItsRelativeAccuracy)
 {
-    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     // In binary64, (2^-358)^3 is the smallest subnormal. The nearby mass
     // has a third moment 729/512 times as large, rounding to the same value.
     const double mass = std::ldexp(1., -358);
@@ -186,7 +188,6 @@ TEST(QbmmInversionTest, RankAndReconstructionSurviveCountAndCoordinateRescaling)
 
 TEST(QbmmInversionTest, JacobiVarianceOutsideDoubleRangeDoesNotRejectRepresentableAtoms)
 {
-    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     // The count cancels from b1, whose magnitude scales with the square of the
     // coordinate. Choose inverse count scaling to keep all four input moments finite.
     for (const auto [count_exponent, coordinate_exponent] : {std::pair{-640, 520}, std::pair{640, -550}})
@@ -194,7 +195,9 @@ TEST(QbmmInversionTest, JacobiVarianceOutsideDoubleRangeDoesNotRejectRepresentab
         SCOPED_TRACE(coordinate_exponent);
         const double w = std::ldexp(1., count_exponent), x = std::ldexp(1., coordinate_exponent);
         const std::array atoms{R::QbmmAtom{2 * w, x}, R::QbmmAtom{3 * w, 4 * x}};
-        const auto h = integrate(atoms);
+        const R::QbmmMomentBlock h{5 * w, std::ldexp(14., count_exponent + coordinate_exponent),
+            std::ldexp(50., count_exponent + 2 * coordinate_exponent),
+            std::ldexp(194., count_exponent + 3 * coordinate_exponent)};
         const auto q = R::invert_qbmm_moments(h);
         ASSERT_EQ(q.status, R::InversionStatus::TwoNodes);
         ASSERT_EQ(q.active_atoms, atoms.size());

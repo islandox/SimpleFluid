@@ -1,7 +1,6 @@
 #include "equations/QbmmLawInputs.hh"
 #include "equations/QbmmPopulationLawAdapters.hh"
 #include "equations/SpeciesBubbleProcesses.hh"
-#include "utils/testing_long_double.hh"
 
 #include <gtest/gtest.h>
 
@@ -50,7 +49,8 @@ struct QbmmImplicitFilmTest : testing::Test
 R::QbmmLawInputs snapshot(const R::QbmmPopulationSchema& family, std::span<const R::QbmmAtom> atoms,
     std::array<double, 2> diameters, std::optional<std::vector<double>> concentrations,
     std::optional<double> volume = liquid_volume, std::optional<double> duration = dt,
-    std::optional<std::vector<double>> dissolved_moles = {})
+    std::optional<std::vector<double>> dissolved_moles = {},
+    std::array<std::optional<R::QbmmCapillaryLawNode>, 2> capillary_nodes = {})
 {
     const auto quadrature = R::invert_qbmm_moments(R::qbmm_atom_moments(atoms));
     std::optional<R::QbmmGeometryView> geometry;
@@ -62,7 +62,8 @@ R::QbmmLawInputs snapshot(const R::QbmmPopulationSchema& family, std::span<const
     }
     return {quadrature, geometry, family.mass_scale_kg(), bulk_volume, 100000, 300, duration, atoms.empty() ? 0. : .2,
         {}, {}, std::move(concentrations), 300, {}, family.fingerprint(), family.catalog().fingerprint(),
-        family.population(), {}, {}, {}, volume, std::move(dissolved_moles)};
+        family.population(), {}, {}, {}, volume, std::move(dissolved_moles), {}, {}, {}, {}, {}, {},
+        std::move(capillary_nodes)};
 }
 
 R::QbmmFilmNodeValues law(double alpha, R::QbmmAtom atom, double diameter, double equilibrium_moles)
@@ -120,8 +121,7 @@ TEST_F(QbmmImplicitFilmTest, TwoNodesResolveStiffAbsorptionWithoutOvershootAndPr
         EXPECT_EQ(endpoint.receipts.size(), 2u);
 
         const double final_dissolved = endpoint.species.amount(*catalog, species_a, Phase::Dissolved);
-        if (SimpleFluid::Testing::extended_long_double_assertions_enabled())
-            EXPECT_GE(final_dissolved, equilibrium);
+        EXPECT_GE(final_dissolved, equilibrium);
         const double expected_offset = (dissolved - equilibrium) / (1 + 2 * alpha);
         EXPECT_NEAR(final_dissolved - equilibrium, expected_offset, 32 * std::numeric_limits<double>::epsilon());
         const double expected_transfer = alpha * expected_offset;
@@ -170,7 +170,7 @@ TEST_F(QbmmImplicitFilmTest, FrozenConvenienceUsesExactDissolvedStockAtSaturatio
     const std::array atoms{R::QbmmAtom{1, dissolved / 8}};
     const double concentration = dissolved / volume;
     // Reconstructing from the independently rounded concentration would overdraw the original donor.
-    ASSERT_GT(static_cast<double>(static_cast<long double>(volume) * concentration), dissolved);
+    ASSERT_GT(volume * concentration, dissolved);
     const auto input = snapshot(small, atoms, {.25, 0}, std::vector<double>{concentration, 0, 0}, volume, dt,
         std::vector<double>{dissolved, 0, 0});
     const std::array values{R::QbmmFilmNodeValues{0x1p80, 0}};
@@ -186,28 +186,23 @@ TEST_F(QbmmImplicitFilmTest, FrozenConvenienceUsesExactDissolvedStockAtSaturatio
 
 TEST_F(QbmmImplicitFilmTest, StiffNonreferenceFilmRetainsTransferWhenEndpointRoundsNearItsEquilibrium)
 {
-    for (const auto [count, coefficient] :
-        std::array{std::pair{693., 0x1.e1a235bab7461p+68}, std::pair{2541., 0x1.8a105a817eadbp+49}})
+    for (const double alpha : {0x1p54, 0x1p70})
     {
-        const long double alpha = coefficient * (std::numbers::pi_v<long double> * count);
-        const double dissolved = static_cast<double>(alpha);
-        // With equilibria 0 and 1 mol the upper driving difference is
-        // (D - alpha - 1)/(1+2*alpha), even when the rounded endpoint is 1.
-        const long double upper_transfer =
-            ((static_cast<long double>(dissolved) - alpha) - 1) * (alpha / (1 + 2 * alpha));
-        const double initial_mass = static_cast<double>(2 * std::max(1.L, std::abs(upper_transfer)) / count);
-        const std::array atoms{R::QbmmAtom{count, initial_mass}};
-        const std::vector<double> concentrations{dissolved, 0, 0};
-        const auto first = snapshot(small, atoms, {1, 0}, concentrations, 1., 1.);
-        const auto second = snapshot(upper, atoms, {1, 0}, concentrations, 1., 1.);
-        const std::array left{R::QbmmFilmNodeValues{coefficient, 0}};
-        const std::array right{R::QbmmFilmNodeValues{coefficient, 1}};
-        const auto operations = R::qbmm_implicit_film_transfer(
-            std::array{R::QbmmImplicitFilmFamily{small, first, species_a, dissolved, left},
-                R::QbmmImplicitFilmFamily{upper, second, species_a, dissolved, right}});
+        const std::array atoms{R::QbmmAtom{1, 1}};
+        const std::vector<double> concentrations{alpha, 0, 0};
+        const R::QbmmCapillaryLawNode node{100000, 0, 1, 0, 1, {}};
+        const auto first = snapshot(small, atoms, {1, 0}, concentrations, 1., 1., {}, {node, {}});
+        const auto second = snapshot(upper, atoms, {1, 0}, concentrations, 1., 1., {}, {node, {}});
+        const std::array left{R::QbmmFilmNodeValues{alpha, 0}};
+        const std::array right{R::QbmmFilmNodeValues{alpha, 1}};
+        const auto operations =
+            R::qbmm_implicit_film_transfer(std::array{R::QbmmImplicitFilmFamily{small, first, species_a, alpha, left},
+                R::QbmmImplicitFilmFamily{upper, second, species_a, alpha, right}});
         ASSERT_EQ(operations[0].size(), 1u);
         ASSERT_EQ(operations[1].size(), 1u);
-        EXPECT_NEAR(signed_amount(second, operations[1][0], 0), upper_transfer, std::abs(upper_transfer) * 5e-14L);
+        // D = alpha, so the upper transfer is -alpha/(1+2*alpha),
+        // within 2^-55 of -1/2 for these exactly represented inputs.
+        EXPECT_NEAR(signed_amount(second, operations[1][0], 0), -.5, 2.5e-14);
     }
 }
 
@@ -228,9 +223,9 @@ TEST_F(QbmmImplicitFilmTest, StiffCloseEquilibriaRetainTheirConcentrationDiffere
     ASSERT_EQ(operations[0].size(), 1u);
     ASSERT_EQ(operations[1].size(), 1u);
 
-    const long double alpha = coefficient * std::numbers::pi_v<long double> / volume;
-    const long double weighted_gap = alpha * volume * (equilibrium_upper - 1.);
-    const long double denominator = 1 + 2 * alpha;
+    const double alpha = 0x1p52;
+    const double weighted_gap = alpha * volume * (equilibrium_upper - 1.);
+    const double denominator = 1 + 2 * alpha;
     EXPECT_NEAR(signed_amount(first, operations[0][0], 0), (alpha / denominator) * weighted_gap, 3e-15);
     EXPECT_NEAR(signed_amount(second, operations[1][0], 0), -(1 + alpha) / denominator * weighted_gap, 3e-15);
 }
