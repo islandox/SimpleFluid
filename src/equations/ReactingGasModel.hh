@@ -36,6 +36,10 @@
 
 namespace SimpleFluid
 {
+namespace Reacting::eqmom_source_detail
+{
+struct SubstepSchedule;
+}
 namespace BubbleGasPhysics
 {
 struct PopulationNumberState;
@@ -673,7 +677,8 @@ private:
     // The flow owner supplies one borrowed geometry preview during an ALE trial.
     std::function<void(std::span<const Reacting::CellSpeciesState>, std::span<const double>,
         std::span<const real_t>, field_type&)> d_eqmom_transport;
-    std::span<std::vector<double>> d_eqmom_source_schedule; ///< One trial's chronological source grid per owner.
+    // Borrowed during the trial. Each owner's accuracy-tested source grid survives internal ALE replay.
+    std::span<Reacting::eqmom_source_detail::SubstepSchedule> d_eqmom_source_schedule;
     std::vector<std::unique_ptr<field_type>> d_additional_population_numbers;
     std::vector<std::unique_ptr<field_type>> d_bouss_diagnostics;
     std::vector<std::unique_ptr<field_type>> d_population_volume_fractions, d_population_slip_fields;

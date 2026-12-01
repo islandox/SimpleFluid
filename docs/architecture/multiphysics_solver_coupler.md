@@ -103,6 +103,16 @@ internal replay. The outward catch performs eager rollback; destruction does
 not initiate a transaction or MPI work. The implementation is included only by
 the compiled coupler `.tcc` and adds no persistent coupler state.
 
+With EQMOM source accuracy control enabled, each owned cell retains its
+accuracy-tested time intervals across internal correctors of the same step.
+Each corrector replays from the accepted physical state and re-evaluates the
+source error on those intervals. The grid stores each tested interval, and
+the accepted advance uses its two half steps. An interval may be split
+further when its accuracy test fails. The grid stays available when a cell
+temporarily has no bubbles or births. After the first corrector, a grid change
+on any rank restarts the shared convergence reference and Aitken history.
+Acceptance or rejection of the physical step discards the grid.
+
 ```cpp
 auto checkpoint = coupling.create_coupling_checkpoint();
 coupling.set_coupling_interval_energy(owned_energy_joules, interval_duration);

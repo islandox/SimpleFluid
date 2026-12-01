@@ -2159,14 +2159,14 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                         batch.start_time_s = environment.time;
                         batch.duration_s = dt;
                         batch.bulk_volume_m3 = volume;
-                        if (!d_eqmom_source_schedule.empty())
-                            d_eqmom_source_schedule[owned].clear();
                         if (numbers.front().number > 0 || !batch.birth_atoms.empty() || !batch.birth_kernels.empty())
                         {
                             const Reacting::EqmomPopulationState start{numbers.front().number, d_eqmom_shapes[owned]};
+                            auto* schedule = d_eqmom_source_schedule.empty() ? nullptr : &d_eqmom_source_schedule[owned];
                             auto result = accuracy > 0
                                 ? Reacting::eqmom_source_detail::advance_substepped(*model.schema, state, start, batch,
-                                      {.relative_tolerance = accuracy, .absolute_moment_tolerance = 0.}, stage_events)
+                                      {.relative_tolerance = accuracy, .absolute_moment_tolerance = 0.}, stage_events,
+                                      schedule)
                                 : Reacting::advance_eqmom_population(*model.schema, state, start, batch);
                             if (!result.accepted())
                                 throw std::runtime_error("Boussinesq EQMOM population source rejected: " + result.diagnostic);
@@ -2198,13 +2198,6 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                             d_eqmom_shapes[owned] = std::move(result.endpoint->population.shape);
                             substeps = result.replay.size();
                             populationLedger.retries = result.refinements;
-                            if (!d_eqmom_source_schedule.empty())
-                            {
-                                auto& schedule = d_eqmom_source_schedule[owned];
-                                schedule.reserve(substeps);
-                                for (const auto& record : result.replay)
-                                    schedule.push_back(record->duration_s);
-                            }
                         }
                     }
                     else if (accuracy > 0)
