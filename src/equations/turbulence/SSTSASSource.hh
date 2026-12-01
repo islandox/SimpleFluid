@@ -5,6 +5,7 @@
 #pragma once
 
 #include "equations/turbulence/SSTKOmegaEquation.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 
 #include <array>
 #include <limits>
@@ -89,7 +90,10 @@ public:
     real_t filter_width(real_t volume) const
     {
         turbulence_detail::require_positive(volume, "SAS cell volume");
-        return checked(static_cast<long double>(d_options.delta_multiplier) * std::cbrt(volume));
+        int exponent;
+        const auto width =
+            detail::binary64::normalized_ratio({d_options.delta_multiplier, std::cbrt(volume)}, {}, exponent);
+        return checked(width.value(), exponent);
     }
 
     SSTSASResult evaluate(const SSTSASInputs& in) const
@@ -100,60 +104,119 @@ public:
         for (const auto value : {in.strain_squared, in.velocity_laplacian_magnitude,
                                 in.grad_k_magnitude, in.grad_omega_magnitude})
             turbulence_detail::require_non_negative(value, "SAS invariant");
-        const long double b = static_cast<long double>(in.beta) / in.beta_star - in.gamma;
-        if (!std::isfinite(b) || b <= 0)
+        using detail::binary64::normalized_ratio;
+        // Keep the sign of beta - gamma*beta_star even when the product
+        // or the subsequent ratio cannot be materialized in binary64.
+        int beta_exponent, star_exponent, gamma_exponent;
+        const double beta = std::frexp(in.beta, &beta_exponent);
+        const double star = std::frexp(in.beta_star, &star_exponent);
+        const double gamma = std::frexp(in.gamma, &gamma_exponent);
+        const int scale = std::max(beta_exponent, star_exponent + gamma_exponent);
+        const double margin = std::fma(-std::scalbn(gamma, star_exponent + gamma_exponent - scale), star,
+            std::scalbn(beta, beta_exponent - scale));
+        if (!(margin > 0))
             throw std::invalid_argument("SAS requires beta/beta_star - gamma > 0.");
 
         SSTSASResult out;
         if (!d_options.enabled)
             return out;
-        const long double k = in.state.k, omega = in.state.omega;
-        const long double s = std::sqrt(static_cast<long double>(in.strain_squared));
-        const long double h = in.velocity_laplacian_magnitude;
-        const long double length = std::sqrt(k) / std::sqrt(std::sqrt(in.beta_star)) / omega;
-        const long double grid = d_options.cs * static_cast<long double>(in.delta)
-            * std::sqrt(static_cast<long double>(in.kappa) * d_options.zeta2 / b);
-        // Analytic H=0 limit: production is exactly zero. No dimensional epsilon.
-        const long double flow = h == 0 ? std::numeric_limits<long double>::infinity()
-                                        : in.kappa * s / h;
-        const long double lvk = std::max(flow, grid);
-        // Compute S/Lvk directly. This avoids both 0/0 and an overflowing L/Lvk.
-        const long double s_over_lvk = std::min(h / in.kappa, s / grid);
-        const long double amplitude = length * s_over_lvk;
-        const long double production = d_options.zeta2 * static_cast<long double>(in.kappa)
-                                       * amplitude * amplitude;
-        const long double normalized_gradient = std::max(
-            static_cast<long double>(in.grad_k_magnitude) / k,
-            static_cast<long double>(in.grad_omega_magnitude) / omega);
-        const long double damping = (2 * static_cast<long double>(d_options.c) / d_options.sigma_phi)
-                                    * k * normalized_gradient * normalized_gradient;
-        const long double raw = std::max(production - damping, 0.0L);
-        const long double cap = omega / d_options.cap_time_fraction / in.time_step;
-        out.L = checked(length);
-        // Largest finite real is the documented output encoding for an unbounded length.
-        out.Lvk_flow = display_length(flow);
-        out.Lvk_grid = checked(grid);
-        out.Lvk = display_length(lvk);
+
+        const double k = in.state.k, omega = in.state.omega;
+        const double s = std::sqrt(in.strain_squared), h = in.velocity_laplacian_magnitude;
+        int length_exponent, grid_exponent, flow_exponent = 0;
+        const double length =
+            normalized_ratio({std::sqrt(k)}, {std::sqrt(std::sqrt(in.beta_star)), omega}, length_exponent).value();
+        int root_exponent;
+        double root = normalized_ratio({in.kappa, d_options.zeta2, star}, {margin}, root_exponent).value();
+        root_exponent += star_exponent - scale;
+        if (root_exponent % 2 != 0)
+        {
+            root *= 2;
+            --root_exponent;
+        }
+        const double grid = normalized_ratio({d_options.cs, in.delta, std::sqrt(root)}, {}, grid_exponent).value();
+        grid_exponent += root_exponent / 2;
+
+        // The zero-curvature limit has unbounded flow length and zero production.
+        const double flow = h == 0 ? 0 : normalized_ratio({in.kappa, s}, {h}, flow_exponent).value();
+        out.grid_limiter_active = h != 0 && greater(grid, grid_exponent, flow, flow_exponent);
+        int production_exponent = 0;
+        detail::CompensatedSum<double> production;
+        if (h != 0 && s != 0)
+        {
+            if (out.grid_limiter_active)
+            {
+                production = normalized_ratio(
+                    {d_options.zeta2, in.kappa, length, length, s, s}, {grid, grid}, production_exponent);
+                production_exponent += 2 * (length_exponent - grid_exponent);
+            }
+            else
+            {
+                production = normalized_ratio({d_options.zeta2, length, length, h, h}, {in.kappa}, production_exponent);
+                production_exponent += 2 * length_exponent;
+            }
+        }
+        int k_gradient_exponent, omega_gradient_exponent;
+        const double k_gradient = normalized_ratio({in.grad_k_magnitude}, {k}, k_gradient_exponent).value();
+        const double omega_gradient =
+            normalized_ratio({in.grad_omega_magnitude}, {omega}, omega_gradient_exponent).value();
+        const bool use_k = greater(k_gradient, k_gradient_exponent, omega_gradient, omega_gradient_exponent);
+        const double gradient = use_k ? k_gradient : omega_gradient;
+        int damping_exponent;
+        const auto damping =
+            normalized_ratio({2, d_options.c, k, gradient, gradient}, {d_options.sigma_phi}, damping_exponent);
+        damping_exponent += 2 * (use_k ? k_gradient_exponent : omega_gradient_exponent);
+
+        // Subtract the product terms at a common scale before rounding the
+        // source or comparing it to the time cap.
+        const int raw_exponent = damping.value() == 0      ? production_exponent
+                                 : production.value() == 0 ? damping_exponent
+                                                           : std::max(production_exponent, damping_exponent);
+        detail::CompensatedSum<double> difference;
+        for (const double part : production.components())
+            difference += std::scalbn(part, production_exponent - raw_exponent);
+        for (const double part : damping.components())
+            difference += -std::scalbn(part, damping_exponent - raw_exponent);
+        const double raw = std::max(difference.value(), 0.);
+        int cap_exponent;
+        const double cap = normalized_ratio({omega}, {d_options.cap_time_fraction, in.time_step}, cap_exponent).value();
+        out.L = checked(length, length_exponent);
+        // Largest finite real encodes an unbounded flow length.
+        out.Lvk_flow = h == 0 ? std::numeric_limits<real_t>::max()
+                              : std::min(std::scalbn(flow, flow_exponent), std::numeric_limits<real_t>::max());
+        out.Lvk_grid = checked(grid, grid_exponent);
+        out.Lvk = std::max(out.Lvk_flow, out.Lvk_grid);
         out.delta = in.delta;
-        out.production = checked(production);
-        out.damping = checked(damping);
-        out.Q_raw = checked(raw);
-        out.Q_applied = checked(d_options.time_limiter ? std::min(raw, cap) : raw);
-        out.grid_limiter_active = grid > flow;
-        out.time_limiter_active = d_options.time_limiter && raw > cap;
+        out.production = checked(production.value(), production_exponent);
+        out.damping = checked(damping.value(), damping_exponent);
+        out.Q_raw = checked(raw, raw_exponent);
+        out.time_limiter_active = d_options.time_limiter && greater(raw, raw_exponent, cap, cap_exponent);
+        out.Q_applied = out.time_limiter_active ? checked(cap, cap_exponent) : out.Q_raw;
         return out;
     }
 
 private:
-    static real_t checked(long double value)
+    static bool greater(double a, int a_exponent, double b, int b_exponent)
     {
-        if (!std::isfinite(value) || value > std::numeric_limits<real_t>::max())
-            throw std::overflow_error("SAS result is not representable.");
-        return static_cast<real_t>(value);
+        if (a == 0 || b == 0)
+            return a > b;
+        int a_shift, b_shift;
+        a = std::frexp(a, &a_shift);
+        b = std::frexp(b, &b_shift);
+        const int ae = a_exponent + a_shift, be = b_exponent + b_shift;
+        return ae == be ? a > b : ae > be;
     }
-    static real_t display_length(long double value)
+
+    static real_t checked(double value, int exponent)
     {
-        return static_cast<real_t>(std::min(value, static_cast<long double>(std::numeric_limits<real_t>::max())));
+        try
+        {
+            return detail::binary64::checked_scale(value, exponent);
+        }
+        catch (const std::invalid_argument&)
+        {
+            throw std::overflow_error("SAS result is not representable.");
+        }
     }
     SSTSASOptions d_options;
 };

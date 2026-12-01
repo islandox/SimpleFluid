@@ -531,11 +531,12 @@ CaloricCell recover_enthalpy(const Solver::CellState& transported, std::span<con
         struct Sample
         {
             double enthalpy = 0;
-            long double derivative = 0, operand_scale = 0;
+            double derivative = 0, operand_scale = 0;
         };
         const auto evaluate = [&](double t, size_t slot)
         {
             Sample sample;
+            detail::CompensatedSum<double> derivative, operand_scale;
             for (size_t a = 0; a < count; ++a)
                 if (data[a].mass > 0 && (selected == count || selected == a))
                 {
@@ -544,9 +545,11 @@ CaloricCell recover_enthalpy(const Solver::CellState& transported, std::span<con
                     auto& point = caloric.points[slot];
                     point = phase.thermodynamics->evaluate(t, phase.absolute_pressure, caloric.composition);
                     sample.enthalpy += caloric.mass * point.enthalpy;
-                    sample.operand_scale += std::abs(caloric.mass * point.enthalpy);
-                    sample.derivative += heat_slope(point, phase.absolute_pressure, caloric.mass);
+                    operand_scale += std::abs(caloric.mass * point.enthalpy);
+                    derivative += heat_slope(point, phase.absolute_pressure, caloric.mass);
                 }
+            sample.derivative = derivative.value();
+            sample.operand_scale = operand_scale.value();
             return sample;
         };
         check(lo <= hi && std::isfinite(target), "Low-Mach enthalpy target or common caloric interval is invalid.");
@@ -596,8 +599,16 @@ CaloricCell recover_enthalpy(const Solver::CellState& transported, std::span<con
         if (target == maximum.enthalpy)
             return {hi, hi_slot};
         const auto use_lower = [&]
-        { return target - static_cast<long double>(minimum.enthalpy) <=
-                 static_cast<long double>(maximum.enthalpy) - target; };
+        {
+            const double left = target - minimum.enthalpy, right = maximum.enthalpy - target;
+            if (std::isfinite(left) && std::isfinite(right))
+                return left <= right;
+            detail::CompensatedSum<double> midpoint;
+            midpoint += std::scalbn(minimum.enthalpy, -1);
+            midpoint += std::scalbn(maximum.enthalpy, -1);
+            midpoint += -target;
+            return midpoint.value() >= 0;
+        };
         const double relative_tolerance = std::min(.5 * std::numeric_limits<double>::epsilon(),
             .0625 * std::min(options.conservation_relative_tolerance, options.thermal_relative_tolerance));
         double trial = seed > lo && seed < hi ? seed : std::midpoint(lo, hi);
@@ -609,9 +620,9 @@ CaloricCell recover_enthalpy(const Solver::CellState& transported, std::span<con
             const auto sample = seed_sample && trial == seed ? *seed_sample : evaluate(trial, trial_slot);
             seed_sample.reset();
             check(std::isfinite(sample.enthalpy), "Low-Mach enthalpy inversion returned nonfinite enthalpy.");
-            const long double residual = static_cast<long double>(sample.enthalpy) - target;
+            const double residual = static_cast<double>(sample.enthalpy) - target;
             const auto roundoff = .5 * std::numeric_limits<double>::epsilon() *
-                                  std::max(sample.operand_scale, std::abs(static_cast<long double>(target)));
+                                  std::max(sample.operand_scale, std::abs(static_cast<double>(target)));
             if (residual == 0 || (std::isfinite(sample.derivative) && sample.derivative > 0 &&
                     std::abs(residual) <= std::min(roundoff, (relative_tolerance * trial) * sample.derivative)))
                 return {trial, trial_slot};
@@ -633,7 +644,7 @@ CaloricCell recover_enthalpy(const Solver::CellState& transported, std::span<con
             const bool from_lower = use_lower();
             const auto& base = from_lower ? minimum : maximum;
             const double base_temperature = from_lower ? lo : hi;
-            const long double base_residual = static_cast<long double>(base.enthalpy) - target;
+            const double base_residual = static_cast<double>(base.enthalpy) - target;
             if (iteration % 2 == 0 && std::isfinite(base.derivative) && base.derivative > 0)
             {
                 const double next = static_cast<double>(base_temperature - base_residual / base.derivative);
@@ -2498,18 +2509,20 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                         number_flux.sync_ghosts();
                         double local_number_error = 0;
                         std::optional<LO> worst_number_cell;
-                        std::array<long double, 3> worst_number_operands{};
+                        std::array<double, 3> worst_number_operands{};
                         collective_detail::collective_local_validation(mesh, "Physical local population balance",
                             [&]
                             {
                                 for (size_t c = 0; c < nc; ++c)
                                 {
-                                    const long double flux = static_cast<long double>(dt) *
-                                                             FVM::cell_flux_balance(mesh, number_flux, static_cast<LO>(c));
-                                    const long double residual = static_cast<long double>(after[c]) - before[c] + flux;
-                                    const double error = source_stage_detail::normalized(residual,
-                                        std::abs(static_cast<long double>(after[c])) +
-                                            std::abs(static_cast<long double>(before[c])) + std::abs(flux),
+                                    const double rate = FVM::cell_flux_balance(mesh, number_flux, static_cast<LO>(c));
+                                    const double flux = dt * rate;
+                                    detail::CompensatedSum<double> residual;
+                                    residual += after[c];
+                                    residual += -before[c];
+                                    detail::binary64::append_product(residual, dt, rate);
+                                    const double error = source_stage_detail::normalized(residual.value(),
+                                        std::abs(after[c]) + std::abs(before[c]) + std::abs(flux),
                                         d->options.conservation_relative_tolerance);
                                     if (error > local_number_error)
                                     {
@@ -3974,8 +3987,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
             }
         }
         double old_mass = 0, new_mass = 0, external_mass = 0;
-        detail::CompensatedSum<long double> old_energy, new_energy, external_energy;
-        detail::CompensatedSum<long double> caloric_storage_scale, caloric_source_scale, energy_operand_scale;
+        detail::CompensatedSum<double> old_energy, new_energy, external_energy;
+        detail::CompensatedSum<double> caloric_storage_scale, caloric_source_scale, energy_operand_scale;
         std::vector<double> old_species, new_species, source_species;
         const bool split_impulse =
             result.body_acceleration_m_per_s2 && controller && controller->reacting_source_authority;
@@ -3991,7 +4004,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                 result.species_errors.resize(ns);
                 for (size_t c = 0; c < nc; ++c)
                 {
-                    detail::CompensatedSum<long double> cell_source_caloric;
+                    detail::CompensatedSum<double> cell_source_caloric;
                     for (size_t a = 0; a < np; ++a)
                     {
                         const double ma = phase_mass(accepted.cells[c].phases[a]),
@@ -4036,18 +4049,19 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                                                          : (!sources.empty() && !sources[c].internal_energy.empty()
                                                                    ? sources[c].internal_energy[a]
                                                                    : 0);
-                        double source_mass = 0;
+                        detail::CompensatedSum<double> source_mass;
                         if (!sources.empty() && !sources[c].species_moles.empty())
                             for (size_t species = 0; species < ns; ++species)
-                                source_mass += sources[c].species_moles[a][species] *
-                                               d->eos[a]->catalog().species()[species].molarMass;
+                                detail::binary64::append_product(source_mass, sources[c].species_moles[a][species],
+                                    d->eos[a]->catalog().species()[species].molarMass);
                         const double reference =
                             ma > 0 ? old_phase.internal_energy / ma : (mn > 0 ? new_phase.internal_energy / mn : 0);
-                        cell_source_caloric +=
-                            static_cast<long double>(source_energy) - static_cast<long double>(source_mass) * reference;
+                        cell_source_caloric += source_energy;
+                        for (const double part : source_mass.components())
+                            detail::binary64::append_product(cell_source_caloric, -part, reference);
                         energy_operand_scale += std::abs(old_phase.internal_energy) +
                                                 std::abs(new_phase.internal_energy) + std::abs(source_energy) +
-                                                std::abs(source_mass * reference);
+                                                std::abs(source_mass.value() * reference);
                         old_energy += accepted.cells[c].phases[a].internal_energy;
                         new_energy += trial.cells[c].phases[a].internal_energy;
                         external_energy += source_energy;
@@ -4143,7 +4157,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
         for (size_t a = 0; a < np; ++a)
             if (d->options.phase_roles[a].role == PhaseRole::DispersedGas)
             {
-                detail::CompensatedSum<long double> old_count, new_count, count_source, signed_residual;
+                detail::CompensatedSum<double> old_count, new_count, count_source, signed_residual;
                 collective_detail::collective_local_validation(mesh, "Population number budget operands",
                     [&]
                     {
@@ -4156,11 +4170,11 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                             new_count += new_number;
                             count_source += change;
                             // Retain small-cell cancellations before any positive total is narrowed or reduced.
-                            detail::CompensatedSum<long double> cell_residual;
+                            detail::CompensatedSum<double> cell_residual;
                             cell_residual += new_number;
-                            cell_residual += -static_cast<long double>(old_number);
-                            cell_residual += -static_cast<long double>(change);
-                            signed_residual += cell_residual.value();
+                            cell_residual += -static_cast<double>(old_number);
+                            cell_residual += -static_cast<double>(change);
+                            signed_residual.append(cell_residual);
                         }
                         check(std::isfinite(old_count.value()) && std::isfinite(new_count.value()) &&
                                   std::isfinite(count_source.value()) && std::isfinite(signed_residual.value()),

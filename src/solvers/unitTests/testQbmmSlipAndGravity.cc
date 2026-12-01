@@ -190,16 +190,16 @@ struct Fixture
         // Independent finite-volume hydrostatics: p[j+1]-p[j] = g*h*(rho[j]+rho[j+1])/2.
         // For rho=a+b*p this recurrence is affine in the unknown bottom pressure.
         // A pure isothermal gas reduces to p[j+1]=p[j]*(1-beta)/(1+beta).
-        std::array<long double, cells> a{}, b{}, slope{}, intercept{};
+        std::array<double, cells> a{}, b{}, slope{}, intercept{};
         for (size_t j = 0; j < cells; ++j)
         {
-            const long double alpha = .1L * (j + 1);
+            const double alpha = .1 * (j + 1);
             a[j] = spec.single_phase_gas ? 0 : spec.stratified ? (1 - alpha) * liquid_density : column_density();
             b[j] = spec.single_phase_gas ? molar_mass[0] / (gas_constant * temperature)
-                   : spec.stratified     ? alpha * .03L / (gas_constant * temperature)
+                   : spec.stratified     ? alpha * .03 / (gas_constant * temperature)
                                          : 0;
         }
-        const long double half_g_h = gravity / 8.;
+        const double half_g_h = gravity / 8.;
         slope[0] = 1;
         for (size_t j = 0; j + 1 < cells; ++j)
         {
@@ -207,8 +207,8 @@ struct Fixture
             slope[j + 1] = slope[j] * (1 + half_g_h * b[j]) / denominator;
             intercept[j + 1] = (intercept[j] * (1 + half_g_h * b[j]) + half_g_h * (a[j] + a[j + 1])) / denominator;
         }
-        const auto bottom = (cells * pressure - std::accumulate(intercept.begin(), intercept.end(), 0.L)) /
-                            std::accumulate(slope.begin(), slope.end(), 0.L);
+        const auto bottom = (cells * pressure - std::accumulate(intercept.begin(), intercept.end(), 0.)) /
+                            std::accumulate(slope.begin(), slope.end(), 0.);
         std::array<double, cells> result{};
         for (size_t j = 0; j < cells; ++j)
             result[j] = static_cast<double>(slope[j] * bottom + intercept[j]);
@@ -393,7 +393,7 @@ std::array<double, channels> values(
 }
 
 // Independent dense long-double elimination of the four-cell backward-Euler equations.
-std::vector<long double> solve(std::vector<long double> matrix, std::vector<long double> rhs)
+std::vector<double> solve(std::vector<double> matrix, std::vector<double> rhs)
 {
     const auto n = rhs.size();
     for (size_t p = 0; p < n; ++p)
@@ -513,7 +513,7 @@ void audit_transport(const Fixture& f, const Flow::Trial& trial, bool require_pa
         const auto packets = f.sum(packets_local), volumes = f.sum(volumes_local);
         const auto old_volume = f.sum(old_volume_local), adv_volume = f.sum(adv_volume_local);
         const auto volume_flux = f.sum(volume_flux_local);
-        std::vector<long double> matrix(cells * cells);
+        std::vector<double> matrix(cells * cells);
         for (size_t i = 0; i < cells; ++i)
             matrix[i * cells + i] = 1;
         for (size_t i = 0; i < cells; ++i)
@@ -521,15 +521,15 @@ void audit_transport(const Fixture& f, const Flow::Trial& trial, bool require_pa
             {
                 const auto rate = q[i * cells + j];
                 const auto donor = rate >= 0 ? i : j;
-                matrix[i * cells + donor] += static_cast<long double>(dt) * rate / volumes[donor];
-                matrix[j * cells + donor] -= static_cast<long double>(dt) * rate / volumes[donor];
+                matrix[i * cells + donor] += dt * rate / volumes[donor];
+                matrix[j * cells + donor] -= dt * rate / volumes[donor];
                 for (size_t k = 0; k < channels; ++k)
                     near_relative(
                         packets[(i * cells + j) * channels + k], rate * now[donor * channels + k] / volumes[donor]);
             }
         for (size_t k = 0; k < channels; ++k)
         {
-            std::vector<long double> rhs(cells);
+            std::vector<double> rhs(cells);
             double total_old = 0, total_now = 0;
             for (size_t i = 0; i < cells; ++i)
                 rhs[i] = old[i * channels + k];

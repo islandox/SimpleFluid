@@ -4,7 +4,6 @@
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "utils/testing_environment.hh"
-#include "utils/testing_long_double.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <cmath>
 #include <gtest/gtest.h>
@@ -368,7 +367,7 @@ void check_report(const Fixture& f, const Flow::State& state, const Flow::QbmmRe
         EXPECT_FALSE(global.minimum_hankel_margin);
         EXPECT_FALSE(global.minimum_shifted_hankel_margin);
     }
-    for (long double residual : global.maximum_reconstruction.relative)
+    for (const double residual : global.maximum_reconstruction.relative)
         EXPECT_LE(residual, R::qbmm_reconstruction_tolerance);
     EXPECT_EQ(global.population, "vapor");
     EXPECT_EQ(global.stamp, *state.qbmm_families[1]);
@@ -686,7 +685,6 @@ TEST(ReactingMixtureQbmmReleaseGateTest, TimestepAndSourceSubstepsConvergeAgains
 
 TEST(ReactingMixtureQbmmReleaseGateTest, EmptyOwnersParticipateInRejectionExtinctionAndCallbackFreeReplay)
 {
-    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     Fixture f(false);
     const auto comm = f.mesh->owned_cell_map()->getComm();
     EXPECT_EQ(f.sum(f.mesh->num_owned_cells() == 0), comm->getSize() - 1);

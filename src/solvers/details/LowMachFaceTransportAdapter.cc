@@ -6,7 +6,7 @@
 #include "solvers/details/LowMachQbmmState.hh"
 #include "solvers/details/LowMachRawSpeciesInventory.hh"
 #include "solvers/details/LowMachSourceStage.hh"
-#include "utils/CompensatedSum.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <Teuchos_OrdinalTraits.hpp>
 #include <Tpetra_MultiVector.hpp>
@@ -23,19 +23,20 @@ namespace SimpleFluid::Reacting::low_mach_faces
 {
 namespace
 {
-using Sum = SimpleFluid::detail::CompensatedSum<long double>;
+using Sum = SimpleFluid::detail::CompensatedSum<double>;
+using detail::binary64::append_product;
+using detail::binary64::product;
+using detail::binary64::product_terms;
 using MV = Pack::multi_vector_type;
 void require(bool valid, const char* message)
 {
     if (!valid)
         throw std::invalid_argument(message);
 }
-double narrow(long double value)
+double narrow(double value)
 {
-    const double result = static_cast<double>(value);
-    require(std::isfinite(value) && std::isfinite(result) && (value == 0 || result != 0),
-        "Face transport amount/energy is not finitely representable without underflow.");
-    return result;
+    require(std::isfinite(value), "Face transport amount/energy is not finitely representable without underflow.");
+    return value;
 }
 bool same(const DiffusionCompartment& a, const DiffusionCompartment& b)
 {
@@ -450,7 +451,7 @@ Receipt LowMachFaceTransportAdapter::preview_impl(const Flow::SourceStageContext
                     amounts[s] =
                         post_chemistry[c].amount(*catalog_, catalog_->species()[s].id, role.phase, role.population);
                     total += amounts[s];
-                    mass += static_cast<long double>(amounts[s]) * catalog_->species()[s].molarMass;
+                    append_product(mass, amounts[s], catalog_->species()[s].molarMass);
                     owned_samples->replaceLocalValue(row, s, amounts[s]);
                 }
                 double phase_volume = 0, phase_density = 0, temperature = 0;
@@ -488,9 +489,9 @@ Receipt LowMachFaceTransportAdapter::preview_impl(const Flow::SourceStageContext
                         // Only selected species need this compartment; other species can forbid it.
                         if (std::ranges::find(options_.diffusion->primary_species, catalog_->species()[s].id) !=
                             options_.diffusion->primary_species.end())
-                            concentration = narrow(static_cast<long double>(post_chemistry[c].amount(*catalog_,
-                                                       catalog_->species()[s].id, role.phase, role.population)) /
-                                                   phase_volume);
+                            concentration = product({post_chemistry[c].amount(*catalog_, catalog_->species()[s].id,
+                                                        role.phase, role.population)},
+                                phase_volume);
                     }
                     owned_samples->replaceLocalValue(row, ns + s, concentration);
                 }
@@ -604,10 +605,9 @@ Receipt LowMachFaceTransportAdapter::preview_impl(const Flow::SourceStageContext
                             "Molar conductance is invalid or selects an undeclared species.");
                         require(conductance[s] == 0 || (a.phase_volume > 0 && b.phase_volume > 0),
                             "Finite same-carrier diffusion contact requires both physical carrier phases.");
-                        flux[s] = narrow(static_cast<long double>(law.time_step) * conductance[s] *
-                                         (static_cast<long double>(a.concentrations[s]) - b.concentrations[s]));
+                        flux[s] = product({law.time_step, conductance[s], a.concentrations[s] - b.concentrations[s]});
                         owned_packets->replaceLocalValue(row, 1 + s, flux[s]);
-                        primary_mass += static_cast<long double>(flux[s]) * catalog_->species()[s].molarMass;
+                        append_product(primary_mass, flux[s], catalog_->species()[s].molarMass);
                         if (flux[s] != 0)
                         {
                             const double h = d.partial_molar_enthalpy(
@@ -617,9 +617,8 @@ Receipt LowMachFaceTransportAdapter::preview_impl(const Flow::SourceStageContext
                         }
                     }
                     const auto counter = catalog_->index(*d.binding.counterSpecies);
-                    const double n = primary_mass.value() == 0
-                                         ? 0
-                                         : narrow(-primary_mass.value() / catalog_->species()[counter].molarMass);
+                    const double n =
+                        detail::binary64::product({-primary_mass.value()}, catalog_->species()[counter].molarMass);
                     if (n != 0)
                     {
                         const double h =
@@ -634,14 +633,12 @@ Receipt LowMachFaceTransportAdapter::preview_impl(const Flow::SourceStageContext
                     require(std::isfinite(g) && g >= 0 && (g == 0 || (a.phase_volume > 0 && b.phase_volume > 0)),
                         "Fourier contact requires finite nonnegative conductance and two occupied selected phases.");
                     owned_packets->replaceLocalValue(row, conductance, g);
-                    const long double integrated_conductance = static_cast<long double>(law.time_step) * g;
-                    const double q =
-                        narrow(integrated_conductance * (static_cast<long double>(a.temperature) - b.temperature));
+                    const double q = product({law.time_step, g, a.temperature - b.temperature});
                     owned_packets->replaceLocalValue(row, heat_column, q);
                     if (g > 0)
                     {
                         const auto [decrease, increase] = source_stage_detail::fourier_temperature_bounds(
-                            a.temperature, b.temperature, integrated_conductance, radius_a, radius_b);
+                            a.temperature, b.temperature, g, radius_a, radius_b, law.time_step);
                         owned_packets->replaceLocalValue(row, heat_decrease, decrease);
                         owned_packets->replaceLocalValue(row, heat_increase, increase);
                     }
@@ -806,7 +803,7 @@ Receipt LowMachFaceTransportAdapter::preview_impl(const Flow::SourceStageContext
                                           double value, std::size_t offset)
             {
                 result.cells[c].material.push_back({id, compartment, value});
-                gross[c][offset + (value < 0 ? 1 : 0)] += std::abs(static_cast<long double>(value));
+                gross[c][offset + (value < 0 ? 1 : 0)] += std::abs(value);
             };
             for (std::size_t i = 0; i < result.raw_diffusion_faces.size(); ++i)
             {
@@ -834,7 +831,7 @@ Receipt LowMachFaceTransportAdapter::preview_impl(const Flow::SourceStageContext
                             event.counterMoles > 0 ? raw.ownerCounterMolarEnthalpy : raw.neighborCounterMolarEnthalpy});
                     }
                     const double q = sign * event.enthalpy;
-                    gross[*c][2 * ns + 2 + (q < 0 ? 1 : 0)] += std::abs(static_cast<long double>(q));
+                    gross[*c][2 * ns + 2 + (q < 0 ? 1 : 0)] += std::abs(q);
                 };
                 deposit(event.owner, -1);
                 deposit(event.neighbor, 1);
@@ -849,7 +846,7 @@ Receipt LowMachFaceTransportAdapter::preview_impl(const Flow::SourceStageContext
                     const double q = sign * face.energy;
                     result.cells[*c].fourier_energy.push_back(q);
                     const size_t direction = q < 0 ? 1 : 0;
-                    const long double magnitude = std::abs(static_cast<long double>(q));
+                    const double magnitude = std::abs(q);
                     gross[*c][2 * ns + 4 + direction] += magnitude;
                     fourier_resolution[*c].push_back({face.geometry_identity, q,
                         sign > 0 ? face.decrease : face.increase, sign > 0 ? face.increase : face.decrease});
@@ -867,7 +864,7 @@ Receipt LowMachFaceTransportAdapter::preview_impl(const Flow::SourceStageContext
                 for (const auto& term : result.cells[c].material)
                     material[catalog_->index(term.species)] += term.moles;
                 for (const auto& term : result.cells[c].diffusion_energy)
-                    energy += static_cast<long double>(term.moles) * term.molar_enthalpy;
+                    append_product(energy, term.moles, term.molar_enthalpy);
                 for (const auto q : result.cells[c].fourier_energy)
                     energy += q;
                 for (std::size_t s = 0; s < ns; ++s)

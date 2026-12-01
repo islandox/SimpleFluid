@@ -2,6 +2,7 @@
  * @brief Bounded prescribed-temperature pressure closure and accepted species accounting.
  */
 #include "solvers/ClosedMixtureHeadspaceModel.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -19,9 +20,7 @@ void require(bool valid, const char* message)
 }
 bool close(double a, double b, double tolerance)
 {
-    return std::isfinite(a) && std::isfinite(b) &&
-        std::abs(static_cast<long double>(a) - b) <=
-            tolerance * std::max(std::abs(static_cast<long double>(a)), std::abs(static_cast<long double>(b)));
+    return detail::binary64::close(a, b, tolerance);
 }
 } // namespace
 
@@ -68,12 +67,8 @@ ClosedMixtureHeadspaceModel::InventoryCandidate ClosedMixtureHeadspaceModel::pro
     InventoryCandidate result{d_moles, d_escaped, d_amount_sums, d_escape_sums};
     const auto add = [](auto& sums, auto& amounts, const auto& name, double amount)
     {
-        auto& accumulator = sums[name];
-        accumulator += amount;
-        const long double sum = accumulator.value();
-        const double stored = static_cast<double>(sum);
-        require(std::isfinite(sum) && std::isfinite(stored) && (sum == 0 || stored > 0),
-            "Headspace species addition exceeds representable storage.");
+        const double stored = detail::binary64::add_to_storage_sum(sums[name], amount);
+        require(std::isfinite(stored) && stored >= 0, "Headspace species addition exceeds representable storage.");
         amounts[name] = stored;
     };
     for (const auto& [name, amount] : escaped)
@@ -92,7 +87,7 @@ HeadspaceState ClosedMixtureHeadspaceModel::recover(real_t volume, real_t gas_te
         "A closed mixture headspace requires positive finite volume and temperature.");
     const auto& catalog = d_thermodynamics->catalog();
     std::vector<double> moles(catalog.species().size());
-    detail::CompensatedSum<long double> total, mass;
+    detail::binary64::Sum total, mass;
     for (const auto& [name, amount] : amounts)
     {
         const auto found = std::ranges::find(catalog.species(), name, &Reacting::SpeciesDefinition::name);
@@ -103,15 +98,35 @@ HeadspaceState ClosedMixtureHeadspaceModel::recover(real_t volume, real_t gas_te
             "A headspace species must permit a gas phase.");
         moles[catalog.index(found->id)] = amount;
         total += amount;
-        mass += static_cast<long double>(amount) * found->molarMass;
+        detail::binary64::append_product(mass, amount, found->molarMass);
     }
-    require(std::isfinite(total.value()) && total.value() > 0 && std::isfinite(mass.value()) && mass.value() > 0,
-        "A closed headspace needs a finite positive gas inventory.");
-    const double total_moles = static_cast<double>(total.value());
+    const double total_moles = total.value();
     require(std::isfinite(total_moles) && total_moles > 0, "Headspace molar total is not representable.");
+    int mass_shift = 0;
+    if (!std::isfinite(mass.value()) || mass.value() < 0x1p-968)
+    {
+        int exponent = -4096;
+        for (std::size_t s = 0; s < moles.size(); ++s)
+            if (moles[s] != 0)
+                exponent = std::max(exponent, std::ilogb(moles[s]) + std::ilogb(catalog.species()[s].molarMass));
+        mass_shift = -exponent;
+        mass = {};
+        for (std::size_t s = 0; s < moles.size(); ++s)
+            detail::binary64::append_scaled_product(mass, moles[s], catalog.species()[s].molarMass, mass_shift);
+    }
+    require(
+        std::isfinite(mass.value()) && mass.value() > 0, "A closed headspace needs a finite positive gas inventory.");
+    const auto [molar_high, molar_low] = total.components();
     for (auto& amount : moles)
     {
-        const auto fraction = static_cast<double>(static_cast<long double>(amount) / total.value());
+        double fraction = amount / total_moles;
+        if (std::isnormal(fraction))
+        {
+            detail::binary64::Sum defect;
+            defect += std::fma(-fraction, molar_high, amount);
+            detail::binary64::append_product(defect, -fraction, molar_low);
+            fraction += defect.value() / total_moles;
+        }
         require(amount == 0 || fraction > 0,
             "Headspace mole fraction is not representable; trace species cannot be dropped.");
         amount = fraction;
@@ -120,7 +135,22 @@ HeadspaceState ClosedMixtureHeadspaceModel::recover(real_t volume, real_t gas_te
     const auto volume_at = [&](double pressure)
     {
         const auto point = d_thermodynamics->evaluate(gas_temperature, pressure, moles);
-        const auto value = static_cast<double>(mass.value() / point.density);
+        require(std::isfinite(point.density) && point.density > 0, "Headspace EOS volume is not representable.");
+        auto volume_terms = mass;
+        double value;
+        if (mass_shift == 0 && detail::binary64::divide(volume_terms, point.density))
+            value = volume_terms.value();
+        else
+        {
+            int mass_exponent, density_exponent;
+            std::frexp(mass.value(), &mass_exponent);
+            const double density = std::frexp(point.density, &density_exponent);
+            volume_terms = {};
+            for (const double part : mass.components())
+                volume_terms += std::scalbn(part, -mass_exponent);
+            (void) detail::binary64::divide(volume_terms, density);
+            value = std::scalbn(volume_terms.value(), mass_exponent - density_exponent - mass_shift);
+        }
         require(std::isfinite(value) && value > 0, "Headspace EOS volume is not representable.");
         return value;
     };
@@ -164,7 +194,7 @@ void ClosedMixtureHeadspaceModel::initialize(real_t pool_volume, real_t supplied
     auto amounts = d_options.initial_moles;
     AmountSums accumulators;
     for (const auto& [name, amount] : amounts)
-        accumulators[name] += amount;
+        detail::binary64::add_to_storage_sum(accumulators[name], amount);
     d_moles.swap(amounts);
     d_amount_sums.swap(accumulators);
     d_escaped.clear();

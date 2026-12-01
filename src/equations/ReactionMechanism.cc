@@ -3,7 +3,7 @@
  */
 #include "equations/ReactionMechanism.hh"
 
-#include "utils/CompensatedSum.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 
 #include <algorithm>
 #include <bit>
@@ -17,8 +17,10 @@ namespace SimpleFluid::Reacting
 {
 namespace
 {
-using Sum = SimpleFluid::detail::CompensatedSum<long double>;
-using Amounts = std::vector<long double>;
+namespace B64 = SimpleFluid::detail::binary64;
+using B64::Sum;
+using Amounts = std::vector<double>;
+using Stocks = std::vector<Sum>;
 
 void require(bool condition, const char* message)
 {
@@ -75,35 +77,51 @@ std::uint64_t fingerprint(const std::vector<SpeciesDefinition>& species, std::ui
     }
     return hash;
 }
-double checked(long double value)
+double checked(double value)
 {
-    const auto result = static_cast<double>(value);
-    require(std::isfinite(value) && std::isfinite(result) && (value == 0.0L || result != 0.0),
-        "Reaction arithmetic is nonfinite or overflows/underflows storage.");
-    return result;
-}
-
-long double product(long double left, long double right)
-{
-    const auto value = left * right;
-    require(std::isfinite(value) && (left == 0 || right == 0 || value != 0),
-        "Reaction product overflows/underflows local arithmetic.");
+    require(std::isfinite(value), "Reaction arithmetic is nonfinite or overflows storage.");
     return value;
 }
 
-void add_product(Sum& sum, long double left, long double right)
+std::array<long double, 2> stored_components(const Sum& sum)
 {
-    const auto value = product(left, right);
-    sum += value;
-    // Accepted heat is formed from raw extent or power components; rounding
-    // those operands to storage precision can erase heat when opposite events cancel.
-    sum += std::fma(left, right, -value);
+    const auto [high, correction] = sum.components();
+    return {checked(high), checked(correction)};
 }
 
-void balanced(long double residual, long double scale, const char* message)
+Sum scaled_terms(const Sum& sum, double factor)
 {
-    constexpr long double tolerance = 1e-12L;
-    require(std::isfinite(residual) && std::isfinite(scale) && std::abs(residual) <= tolerance * scale, message);
+    // Preserve the residual when the leading component can be scaled normally.
+    auto scaled = sum;
+    if (B64::multiply(scaled, factor) && std::isfinite(scaled.value()))
+        return scaled;
+    const auto [high, correction] = sum.components();
+    if (high == 0)
+        return B64::product_terms({correction, factor});
+    scaled = B64::product_terms({high, factor});
+    if (correction != 0)
+        scaled.append(B64::product_terms({correction, factor}));
+    return scaled;
+}
+
+Sum half(const Sum& value)
+{
+    Sum result;
+    for (const double part : value.components())
+    {
+        const double weighted = part * .5;
+        require(weighted * 2 == part, "Weighted reaction event is not representable in local accumulation.");
+        result += weighted;
+    }
+    return result;
+}
+
+void balanced(double residual, double scale, const char* message)
+{
+    constexpr double tolerance = 1e-12;
+    require(std::isfinite(residual) && std::isfinite(scale) &&
+                (residual == 0 || (scale > 0 && std::abs(residual) / scale <= tolerance)),
+        message);
 }
 
 std::size_t slot(const SpeciesCatalog& catalog, const CellSpeciesState& state, SpeciesId species, SpeciesPhase phase,
@@ -179,12 +197,10 @@ struct Event
     struct Term
     {
         std::size_t slot;
-        long double moles;
+        Sum moles;
     };
     std::vector<Term> terms; ///< Sparse raw integrated stoichiometric/external molar events.
 };
-using Stocks = std::vector<Sum>;
-
 Amounts inventory_values(const Stocks& stocks)
 {
     Amounts result(stocks.size());
@@ -196,16 +212,15 @@ Amounts inventory_values(const Stocks& stocks)
     return result;
 }
 
-Event reaction_event(const ReactionMechanism& mechanism, const CellSpeciesState& topology, const Amounts& extents)
+Event reaction_event(const ReactionMechanism& mechanism, const CellSpeciesState& topology, const Stocks& extents)
 {
     Event result;
     for (std::size_t r = 0; r < mechanism.reactions().size(); ++r)
         for (const auto& term : mechanism.reactions()[r].changes)
         {
             const auto i = slot(mechanism.catalog(), topology, term.species, term.phase, term.population);
-            const long double delta = product(term.coefficient, extents[r]);
-            checked(delta);
-            if (delta != 0.0L)
+            const auto delta = scaled_terms(extents[r], term.coefficient);
+            if (checked(delta.value()) != 0.0)
                 result.terms.push_back({i, delta});
         }
     return result;
@@ -217,48 +232,36 @@ Stocks apply_event(const Stocks& initial, const Event& event)
     auto margins = initial;
     for (const auto& term : event.terms)
     {
-        result[term.slot] += term.moles;
-        if (term.moles < 0.0L)
-            margins[term.slot] += term.moles; // Never fund simultaneous outgoing demands with incoming credits.
+        result[term.slot].append(term.moles);
+        if (term.moles.value() < 0.0)
+            margins[term.slot].append(term.moles); // Never fund simultaneous outgoing demands with incoming credits.
     }
     for (std::size_t i = 0; i < initial.size(); ++i)
     {
         // The comparison is on the residual, not an already-rounded positive gross sum.
-        if (margins[i].value() < 0.0L)
+        if (checked(margins[i].value()) < 0.0)
             throw DonorExhaustion();
         checked(result[i].value());
-        if (result[i].value() < 0.0L)
+        if (result[i].value() < 0.0)
             throw DonorExhaustion();
     }
     return result;
 }
 
-Amounts rates(const ReactionMechanism& mechanism, const CellSpeciesState& state, const ReactionEnvironment& environment,
-    const ReactionRateProvider& provider)
+Stocks rate_extents(const ReactionMechanism& mechanism, const CellSpeciesState& state,
+    const ReactionEnvironment& environment, const ReactionRateProvider& provider, double step)
 {
     const ReactionContext context{mechanism.catalog(), state, environment};
     provider.validate(context);
     const auto supplied = provider.evaluate(context);
-    Amounts result(mechanism.reactions().size(), 0.0L);
+    Stocks result(mechanism.reactions().size());
     std::set<ReactionId> seen;
     for (const auto& rate : supplied)
     {
         require(seen.insert(rate.reaction).second, "A reaction rate was supplied more than once.");
         require(std::isfinite(rate.value), "Reaction rates must be finite.");
         const auto i = mechanism.index(rate.reaction);
-        result[i] = static_cast<long double>(rate.value) * volume(environment, rate.basis);
-        checked(result[i]);
-    }
-    return result;
-}
-
-Amounts multiply(const Amounts& values, double scale)
-{
-    Amounts result(values.size());
-    for (std::size_t i = 0; i < values.size(); ++i)
-    {
-        result[i] = values[i] * scale;
-        checked(result[i]);
+        result[i] = scaled_terms(B64::product_terms({rate.value, volume(environment, rate.basis)}), step);
     }
     return result;
 }
@@ -415,16 +418,12 @@ ReactionMechanism::ReactionMechanism(std::shared_ptr<const SpeciesCatalog> catal
                 "Reaction stoichiometry needs unique valid species compartments and finite nonzero coefficients.");
             consumes = consumes || term.coefficient < 0.0;
             produces = produces || term.coefficient > 0.0;
-            const long double weightedMass = static_cast<long double>(species.molarMass) * term.coefficient;
-            checked(weightedMass);
-            mass += weightedMass;
-            massScale += std::abs(weightedMass);
+            mass.append(B64::product_terms({species.molarMass, term.coefficient}));
+            massScale.append(B64::product_terms({species.molarMass, std::abs(term.coefficient)}));
             for (const auto& [element, count] : species.elements)
             {
-                const long double weightedCount = static_cast<long double>(count) * term.coefficient;
-                checked(weightedCount);
-                elements[element] += weightedCount;
-                elementScales[element] += std::abs(weightedCount);
+                elements[element].append(B64::product_terms({count, term.coefficient}));
+                elementScales[element].append(B64::product_terms({count, std::abs(term.coefficient)}));
             }
         }
         require(consumes && produces, "Internal reactions need both donors and products.");
@@ -495,8 +494,8 @@ ReactionAdvance advance_reactions(const ReactionMechanism& mechanism, const Cell
         environment.liquidVolume > 0.0 || std::none_of(initial.amounts.begin(), initial.amounts.begin() + liquidEntries,
                                               [](double value) { return value > 0.0; }),
         "Initially occupied liquid/dissolved species require positive physical liquid volume.");
-    require(environment.bulkVolume > 0.0 || std::none_of(initialValues.begin(), initialValues.end(),
-                                                [](long double value) { return value > 0.0L; }),
+    require(environment.bulkVolume > 0.0 ||
+                std::none_of(initialValues.begin(), initialValues.end(), [](double value) { return value > 0.0; }),
         "Occupied species inventories require positive physical bulk volume.");
     require(options.maximumSubstep > 0.0 && !std::isnan(options.maximumSubstep) && options.maximumSubsteps > 0,
         "Reaction subcycling needs a positive step size and a nonzero step limit.");
@@ -516,42 +515,44 @@ ReactionAdvance advance_reactions(const ReactionMechanism& mechanism, const Cell
     const auto count = flatten(initial).size();
     std::vector<Sum> chemical(count), external(count), extentSums(mechanism.reactions().size());
     std::vector<Sum> forwardExtents(mechanism.reactions().size()), reverseExtents(mechanism.reactions().size());
-    const auto record_direction = [&](std::size_t reaction, long double extent)
+    const auto record_direction = [&](std::size_t reaction, const Sum& extent)
     {
-        if (extent >= 0.0L)
-            forwardExtents[reaction] += extent;
+        if (extent.value() >= 0.0)
+            forwardExtents[reaction].append(extent);
         else
-            reverseExtents[reaction] += -extent;
+            for (const double part : extent.components())
+                reverseExtents[reaction] += -part;
     };
     Sum externalHeat, transferEnergy, externalMass;
     std::array<Sum, 3> momentum;
-    Amounts extents(mechanism.reactions().size(), 0.0L);
+    Stocks extents(mechanism.reactions().size());
     std::set<ReactionId> seen;
     for (const auto& extent : input.integratedExtents)
     {
         require(std::isfinite(extent.moles) && seen.insert(extent.reaction).second,
             "Integrated reaction extents must be finite and unique.");
-        extents[mechanism.index(extent.reaction)] = extent.moles;
+        extents[mechanism.index(extent.reaction)] += extent.moles;
     }
     auto combined = reaction_event(mechanism, initial, extents);
     for (const auto& term : combined.terms)
-        chemical[term.slot] += term.moles;
+        chemical[term.slot].append(term.moles);
     for (const auto& transfer : input.externalTransfers)
     {
         require(!transfer.reservoir.empty() && std::isfinite(transfer.moles) && std::isfinite(transfer.mass) &&
                     std::isfinite(transfer.energy) && mechanism.catalog().allows(transfer.species, transfer.phase),
             "External transfers need a reservoir, allowed species phase and finite physical budgets.");
         const auto i = slot(mechanism.catalog(), initial, transfer.species, transfer.phase, transfer.population);
-        const long double expected =
-            static_cast<long double>(transfer.moles) *
-            mechanism.catalog().species()[mechanism.catalog().index(transfer.species)].molarMass;
-        checked(expected);
-        balanced(static_cast<long double>(transfer.mass) - expected,
-            std::abs(expected) + std::abs(static_cast<long double>(transfer.mass)),
+        const auto expected = B64::product_terms(
+            {transfer.moles, mechanism.catalog().species()[mechanism.catalog().index(transfer.species)].molarMass});
+        Sum discrepancy;
+        discrepancy += transfer.mass;
+        for (const double part : expected.components())
+            discrepancy += -part;
+        balanced(discrepancy.value(), std::abs(expected.value()) + std::abs(transfer.mass),
             "External mass must match its signed species amount.");
         external[i] += transfer.moles;
         if (transfer.moles != 0.0)
-            combined.terms.push_back({i, static_cast<long double>(transfer.moles)});
+            combined.terms.push_back({i, B64::product_terms({transfer.moles})});
         transferEnergy += transfer.energy;
         externalMass += transfer.mass;
         for (std::size_t axis = 0; axis < 3; ++axis)
@@ -566,16 +567,14 @@ ReactionAdvance advance_reactions(const ReactionMechanism& mechanism, const Cell
     auto current = apply_event(initialStocks, combined);
     for (std::size_t r = 0; r < extents.size(); ++r)
     {
-        extentSums[r] += extents[r];
+        extentSums[r].append(extents[r]);
         record_direction(r, extents[r]);
     }
     if (input.heat.rate)
     {
         require(std::isfinite(input.heat.rate->value), "External heat rate must be finite.");
-        Sum power;
-        add_product(power, input.heat.rate->value, volume(environment, input.heat.rate->basis));
-        for (const auto part : power.components())
-            add_product(externalHeat, part, duration);
+        externalHeat.append(
+            B64::product_terms({input.heat.rate->value, volume(environment, input.heat.rate->basis), duration}));
     }
     if (input.heat.integratedEnergy)
     {
@@ -601,15 +600,13 @@ ReactionAdvance advance_reactions(const ReactionMechanism& mechanism, const Cell
                 const double stageEndTime = environment.time + (elapsed + step);
                 require(stageEndTime > stageEnvironment.time,
                     "Reaction substep cannot advance representable absolute callback time.");
-                const auto firstRates =
-                    rates(mechanism, store(initial, inventory_values(current)), stageEnvironment, *input.rates);
-                const auto firstExtents = multiply(firstRates, step);
+                const auto firstExtents = rate_extents(
+                    mechanism, store(initial, inventory_values(current)), stageEnvironment, *input.rates, step);
                 const auto firstEvent = reaction_event(mechanism, initial, firstExtents);
                 const auto stage = apply_event(current, firstEvent);
                 stageEnvironment.time = stageEndTime;
-                const auto secondRates =
-                    rates(mechanism, store(initial, inventory_values(stage)), stageEnvironment, *input.rates);
-                const auto secondExtents = multiply(secondRates, step);
+                const auto secondExtents = rate_extents(
+                    mechanism, store(initial, inventory_values(stage)), stageEnvironment, *input.rates, step);
                 const auto secondEvent = reaction_event(mechanism, initial, secondExtents);
                 static_cast<void>(apply_event(stage, secondEvent));
                 // Each Euler stage above reserves donors against its actual stage stocks.
@@ -620,16 +617,14 @@ ReactionAdvance advance_reactions(const ReactionMechanism& mechanism, const Cell
                 for (const auto* event : {&firstEvent, &secondEvent})
                     for (const auto& term : event->terms)
                     {
-                        const long double delta = term.moles * 0.5L;
-                        require(std::isfinite(delta) && (term.moles == 0.0L || delta != 0.0L),
-                            "Weighted reaction event is not representable in local accumulation.");
-                        acceptedChemical[term.slot] += delta;
-                        accepted[term.slot] += delta;
+                        const auto delta = half(term.moles);
+                        acceptedChemical[term.slot].append(delta);
+                        accepted[term.slot].append(delta);
                     }
                 for (const auto& stock : accepted)
                 {
                     checked(stock.value());
-                    if (stock.value() < 0.0L)
+                    if (stock.value() < 0.0)
                         throw DonorExhaustion();
                 }
                 current = std::move(accepted);
@@ -637,10 +632,11 @@ ReactionAdvance advance_reactions(const ReactionMechanism& mechanism, const Cell
                 for (std::size_t r = 0; r < extents.size(); ++r)
                 {
                     // Preserve the independent stage operands until final reporting.
-                    extentSums[r] += firstExtents[r] * 0.5L;
-                    extentSums[r] += secondExtents[r] * 0.5L;
-                    record_direction(r, firstExtents[r] * 0.5L);
-                    record_direction(r, secondExtents[r] * 0.5L);
+                    const auto first = half(firstExtents[r]), second = half(secondExtents[r]);
+                    extentSums[r].append(first);
+                    extentSums[r].append(second);
+                    record_direction(r, first);
+                    record_direction(r, second);
                 }
                 ++substeps;
                 elapsed = step == duration - elapsed ? duration : elapsed + step;
@@ -658,7 +654,7 @@ ReactionAdvance advance_reactions(const ReactionMechanism& mechanism, const Cell
     }
     ReactionAdvance result;
     require(environment.bulkVolume > 0.0 ||
-                std::none_of(current.begin(), current.end(), [](const Sum& value) { return value.value() > 0.0L; }),
+                std::none_of(current.begin(), current.end(), [](const Sum& value) { return value.value() > 0.0; }),
         "Produced species inventories require positive physical bulk volume.");
     result.state = store(initial, inventory_values(current));
     result.state.validate(mechanism.catalog());
@@ -674,32 +670,27 @@ ReactionAdvance advance_reactions(const ReactionMechanism& mechanism, const Cell
     local.schemaFingerprint = mechanism.catalog().fingerprint();
     local.postSourceAmounts.reserve(count);
     for (const auto& stock : current)
-    {
-        const auto parts = stock.components();
-        require(std::isfinite(parts[0]) && std::isfinite(parts[1]),
-            "Accepted raw source endpoint is nonfinite.");
-        local.postSourceAmounts.push_back(parts);
-    }
+        local.postSourceAmounts.push_back(stored_components(stock));
     local.chemicalChanges.reserve(count);
     const auto speciesCount = mechanism.catalog().species().size();
     std::size_t chemicalIndex = 0;
     for (std::size_t phase = 0; phase < static_cast<std::size_t>(SpeciesPhase::Count); ++phase)
         for (std::size_t s = 0; s < speciesCount; ++s)
         {
-            const auto value = chemicalValues[chemicalIndex++];
-            if (value != 0)
-                local.chemicalChanges.push_back(
-                    {mechanism.catalog().species()[s].id, static_cast<SpeciesPhase>(phase), {}, value});
+            for (const double part : chemical[chemicalIndex++].components())
+                if (part != 0)
+                    local.chemicalChanges.push_back(
+                        {mechanism.catalog().species()[s].id, static_cast<SpeciesPhase>(phase), {}, checked(part)});
         }
     for (const auto& population : initial.dispersedPopulations)
         for (std::size_t s = 0; s < speciesCount; ++s)
         {
-            const auto value = chemicalValues[chemicalIndex++];
-            if (value != 0)
-                local.chemicalChanges.push_back(
-                    {mechanism.catalog().species()[s].id, SpeciesPhase::Dispersed, population.id, value});
+            for (const double part : chemical[chemicalIndex++].components())
+                if (part != 0)
+                    local.chemicalChanges.push_back(
+                        {mechanism.catalog().species()[s].id, SpeciesPhase::Dispersed, population.id, checked(part)});
         }
-    local.externalHeat = externalHeat.components();
+    local.externalHeat = stored_components(externalHeat);
     local.reactionHeatContributions.reserve(extentSums.size());
 
     ledger.chemicalChange = store(zeros(initial), chemicalValues);
@@ -710,12 +701,9 @@ ReactionAdvance advance_reactions(const ReactionMechanism& mechanism, const Cell
         ledger.reactionExtents.push_back(checked(extentSums[r].value()));
         ledger.forwardReactionExtents.push_back(checked(forwardExtents[r].value()));
         ledger.reverseReactionExtents.push_back(checked(reverseExtents[r].value()));
-        Sum contribution;
-        for (const auto part : extentSums[r].components())
-            add_product(contribution, part, mechanism.reactions()[r].heatPerExtent);
-        local.reactionHeatContributions.push_back(contribution.components());
-        for (const auto part : contribution.components())
-            reactionHeat += part;
+        const auto contribution = scaled_terms(extentSums[r], mechanism.reactions()[r].heatPerExtent);
+        local.reactionHeatContributions.push_back(stored_components(contribution));
+        reactionHeat.append(contribution);
     }
     ledger.externalTransfers = input.externalTransfers;
     ledger.externalHeat = checked(externalHeat.value());
@@ -724,7 +712,7 @@ ReactionAdvance advance_reactions(const ReactionMechanism& mechanism, const Cell
     ledger.externalMass = checked(externalMass.value());
     for (std::size_t axis = 0; axis < 3; ++axis)
         ledger.externalMomentum[axis] = checked(momentum[axis].value());
-    checked(static_cast<long double>(ledger.externalHeat) + ledger.reactionHeat + ledger.transferEnergy);
+    (void) ledger.thermal_energy();
     ledger.substeps = substeps;
     ledger.retries = retries;
     return result;

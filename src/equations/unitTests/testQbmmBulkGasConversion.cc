@@ -5,7 +5,6 @@
 #include "equations/QbmmBulkGasPool.hh"
 #include "equations/QbmmLawInputs.hh"
 #include "equations/QbmmPopulationLawAdapters.hh"
-#include "utils/testing_long_double.hh"
 
 #include <gtest/gtest.h>
 
@@ -662,7 +661,6 @@ TEST_F(QbmmBulkGasConversionTest, LiquidTraceLawIsInactiveAtExactDryoutAndFailsM
 
 TEST_F(QbmmBulkGasConversionTest, PressureConditionedTransferClosesSpeciesPartialEnthalpyRedistributionAndVolumeWork)
 {
-    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     // Initial family has (2.5, 1.25) mol, empty pool. Drain one size-three bubble.
     // A passive, constant-volume liquid makes the aggregate gas fraction nontrivial.
     const auto deposited = advance(

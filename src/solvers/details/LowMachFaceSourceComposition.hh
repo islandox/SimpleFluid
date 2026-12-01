@@ -6,7 +6,7 @@
 #include "solvers/details/LowMachFaceTransportAdapter.hh"
 #include "solvers/details/LowMachRawSpeciesInventory.hh"
 #include "solvers/details/LowMachSourceStage.hh"
-#include "utils/CompensatedSum.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 #include <array>
 #include <cmath>
 #include <functional>
@@ -21,7 +21,7 @@ namespace SimpleFluid::Reacting::low_mach_faces
  */
 class SIMPLEFLUID_SOLVERS_LOCAL LocalSourceAccumulator
 {
-    using Sum = SimpleFluid::detail::CompensatedSum<long double>;
+    using Sum = SimpleFluid::detail::CompensatedSum<double>;
     std::vector<std::vector<std::vector<Sum>>> material_;
     std::vector<std::vector<Sum>> energy_;
     std::vector<Sum> declared_energy_;
@@ -29,12 +29,11 @@ class SIMPLEFLUID_SOLVERS_LOCAL LocalSourceAccumulator
     std::vector<std::vector<long double>> raw_declared_;
     std::vector<std::array<Sum, 3>> momentum_;
     std::vector<Flow::ExternalImpulseParts> impulse_parts_;
-    static double narrow(long double value)
+    static double narrow(double value)
     {
-        const double result = static_cast<double>(value);
-        if (!std::isfinite(value) || !std::isfinite(result) || (value != 0 && result == 0))
+        if (!std::isfinite(value))
             throw std::invalid_argument("Composed source packet is nonfinite or unrepresentable.");
-        return result;
+        return value;
     }
 
 public:
@@ -52,23 +51,36 @@ public:
     {
         if (!std::isfinite(moles))
             throw std::invalid_argument("Nonfinite raw material source.");
-        material_.at(c).at(phase).at(species) += moles;
+        for (const double term : detail::binary64::split_storage(moles))
+            material_.at(c).at(phase).at(species) += term;
     }
     /** Declare a physical raw energy channel before optional user allocation. */
     void declare_energy(std::size_t c, long double joules)
     {
         if (!std::isfinite(joules))
             throw std::invalid_argument("Nonfinite declared raw energy source.");
-        declared_energy_.at(c) += joules;
-        raw_declared_.at(c).push_back(joules);
+        const auto [high, correction] = detail::binary64::split_storage(joules);
+        auto& sum = declared_energy_.at(c);
+        auto& raw = raw_declared_.at(c);
+        sum += high;
+        sum += correction;
+        raw.push_back(high);
+        if (correction != 0)
+            raw.push_back(correction);
     }
     /** Add only an already allocated user result; original channels must be declared separately. */
     void add_allocated_energy(std::size_t c, std::size_t phase, long double joules)
     {
         if (!std::isfinite(joules))
             throw std::invalid_argument("Nonfinite allocated energy source.");
-        energy_.at(c).at(phase) += joules;
-        raw_energy_.at(c).at(phase).push_back(joules);
+        const auto [high, correction] = detail::binary64::split_storage(joules);
+        auto& sum = energy_.at(c).at(phase);
+        auto& raw = raw_energy_.at(c).at(phase);
+        sum += high;
+        sum += correction;
+        raw.push_back(high);
+        if (correction != 0)
+            raw.push_back(correction);
     }
     /** Default raw allocation both assigns and declares exactly the same physical channel. */
     void add_energy(std::size_t c, std::size_t phase, long double joules)
@@ -80,10 +92,11 @@ public:
     {
         if (!std::isfinite(impulse))
             throw std::invalid_argument("Nonfinite raw external impulse.");
-        momentum_.at(c).at(axis) += impulse;
+        for (const double term : detail::binary64::split_storage(impulse))
+            momentum_.at(c).at(axis) += term;
     }
     // The controller books gravity once, after every other physical momentum source.
-    void add_body_momentum(std::size_t c, std::size_t axis, long double impulse)
+    void add_body_momentum(std::size_t c, std::size_t axis, double impulse)
     {
         if (impulse_parts_.empty())
             impulse_parts_.resize(momentum_.size());
@@ -101,7 +114,9 @@ public:
             for (const auto& term : receipt.cells[c].material)
                 add_material(c, receipt.physical_phase, catalog.index(term.species), term.moles);
             for (const auto& term : receipt.cells[c].diffusion_energy)
-                add_energy(c, receipt.physical_phase, static_cast<long double>(term.moles) * term.molar_enthalpy);
+                for (const double part :
+                    detail::binary64::product_terms({term.moles, term.molar_enthalpy}).components())
+                    add_energy(c, receipt.physical_phase, part);
             for (const auto q : receipt.cells[c].fourier_energy)
                 add_energy(c, receipt.physical_phase, q);
             // The same-carrier barycentric diffusion convention contributes exactly no impulse.
@@ -124,12 +139,12 @@ public:
                     result[c].species_moles[p][s] = narrow(material_[c][p][s].value());
                 result[c].internal_energy[p] = narrow(energy_[c][p].value());
                 applied_energy += result[c].internal_energy[p];
-                applied_scale += std::abs(static_cast<long double>(result[c].internal_energy[p]));
+                applied_scale += std::abs(result[c].internal_energy[p]);
             }
-            const long double declared = declared_energy_[c].value();
-            Sum discrepancy;
-            discrepancy += applied_energy.value();
-            discrepancy += -declared;
+            const double declared = declared_energy_[c].value();
+            Sum discrepancy = applied_energy;
+            for (const double term : declared_energy_[c].components())
+                discrepancy += -term;
             const auto bound =
                 64 * std::numeric_limits<double>::epsilon() * (applied_scale.value() + std::abs(declared));
             if (!std::isfinite(declared) || !std::isfinite(applied_energy.value()) ||

@@ -13,6 +13,7 @@
 
 #include "geometry/mesh/FrontalDelaunay2D.hh"
 #include "geometry/mesh/PredicateSigns2D.hh"
+#include "utils/CompensatedSum.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -31,12 +32,9 @@ using SimpleFluid::Meshes::detail::PredicateSign;
 using SimpleFluid::Meshes::detail::orient2d_sign;
 using SimpleFluid::Meshes::detail::incircle_sign;
 
-long double orient2d(const Vec3& a, const Vec3& b, const Vec3& c)
+double orient2d(const Vec3& a, const Vec3& b, const Vec3& c)
 {
-    return (static_cast<long double>(b.x) - a.x)
-         * (static_cast<long double>(c.y) - a.y)
-         - (static_cast<long double>(b.y) - a.y)
-         * (static_cast<long double>(c.x) - a.x);
+    return std::fma(b.x - a.x, c.y - a.y, -(b.y - a.y) * (c.x - a.x));
 }
 
 bool opposite_strict(PredicateSign a, PredicateSign b)
@@ -126,12 +124,26 @@ SimpleFluid::Arr<Vec3> regular_loop(unsigned count, double radius)
     return result;
 }
 
-long double polygon_twice_area(const SimpleFluid::Arr<Vec3>& polygon)
+double annular_twice_area(const SimpleFluid::Arr<Vec3>& outer, const SimpleFluid::Arr<Vec3>& inner)
 {
-    long double area = 0.0L;
-    for (size_t i = 0; i < polygon.size(); ++i)
-        area += orient2d(polygon.front(), polygon[i], polygon[(i + 1) % polygon.size()]);
-    return area;
+    SimpleFluid::detail::CompensatedSum<double> area;
+    const auto append = [&](const auto& loop, double sign)
+    {
+        // Independent shoelace boundary, with signed original products.
+        for (size_t i = 0; i < loop.size(); ++i)
+        {
+            const auto& a = loop[i];
+            const auto& b = loop[(i + 1) % loop.size()];
+            const double left = a.x * b.y, right = a.y * b.x;
+            area += sign * left;
+            area += -sign * right;
+            area += sign * std::fma(a.x, b.y, -left);
+            area += -sign * std::fma(a.y, b.x, -right);
+        }
+    };
+    append(outer, 1);
+    append(inner, -1);
+    return area.value();
 }
 
 void expect_complete_annular_triangulation(
@@ -156,7 +168,7 @@ void expect_complete_annular_triangulation(
     }
     std::map<std::pair<unsigned, unsigned>, SimpleFluid::Arr<size_t>> adjacency;
     std::unordered_set<unsigned> used;
-    long double area = 0.0L;
+    SimpleFluid::detail::CompensatedSum<double> area;
     for (size_t t = 0; t < mesh.triangles.size(); ++t)
     {
         const auto& triangle = mesh.triangles[t];
@@ -180,7 +192,7 @@ void expect_complete_annular_triangulation(
                 && node < outer.size() + inner.size(); }));
     }
     EXPECT_EQ(used.size(), mesh.nodes.size());
-    EXPECT_NEAR(area, polygon_twice_area(outer) - polygon_twice_area(inner), 1.0e-12L);
+    EXPECT_NEAR(area.value(), annular_twice_area(outer, inner), 1.0e-12);
     size_t exterior_edges = 0;
     for (const auto& [edge, adjacent] : adjacency)
     {

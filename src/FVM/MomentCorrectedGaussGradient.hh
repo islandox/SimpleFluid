@@ -3,8 +3,9 @@
  * @brief  Linearity-preserving Gauss-linear reconstruction.
  */
 #pragma once
-#include "geometry/MeshConcepts.hh"
 #include "FVM/details/VectorLaplacian.hh"
+#include "geometry/MeshConcepts.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 
 namespace SimpleFluid::FVM
 {
@@ -31,15 +32,16 @@ void moment_corrected_gauss_cell_gradient(const Field& field,
     for (size_t owned=0; owned<mesh.num_owned_cells(); ++owned)
     {
         const auto cell=static_cast<lo>(owned);
-        const long double volume=geometry.volumes[owned];
+        const double volume = geometry.volumes[owned];
         if (!std::isfinite(volume) || volume<=0) throw std::invalid_argument("Gauss gradient requires positive finite volume.");
-        std::array<std::array<long double,3>,3> moment{};
-        std::array<std::array<long double,Components>,3> rhs{};
+        using Sum = SimpleFluid::detail::CompensatedSum<double>;
+        std::array<std::array<Sum, 3>, 3> moment_terms{};
+        std::array<std::array<Sum, Components>, 3> rhs_terms{};
         for (auto slot=geometry.face_offsets[owned]; slot<geometry.face_offsets[owned+1]; ++slot)
         {
             const auto& face=geometry.faces[slot]; const auto f=face.face_lid;
             typename MeshType::Vec3 direction{};
-            std::array<long double,Components> increment{};
+            std::array<double, Components> increment{};
             if (face.interior)
             {
                 const auto dp=mesh.cell_to_face_distance(f,cell), dn=mesh.cell_to_face_distance(f,face.other);
@@ -65,9 +67,11 @@ void moment_corrected_gauss_cell_gradient(const Field& field,
                         static_assert(Components==1 || Components==3);
                         if constexpr (Components==3)
                         {
-                            long double un=0;
-                            for(size_t c=0;c<3;++c) un+=normal.component(c)*values(cell,c);
-                            for(size_t c=0;c<3;++c) increment[c]=-normal.component(c)*un;
+                            Sum un;
+                            for (size_t c = 0; c < 3; ++c)
+                                SimpleFluid::detail::binary64::append_product(un, normal.component(c), values(cell, c));
+                            for (size_t c = 0; c < 3; ++c)
+                                increment[c] = -normal.component(c) * un.value();
                         }
                         else throw std::invalid_argument("Scalar Gauss gradients do not have a slip condition.");
                     }
@@ -93,12 +97,27 @@ void moment_corrected_gauss_cell_gradient(const Field& field,
             const auto area=detail::laplacian_face_area(mesh,f,cell);
             for(size_t i=0;i<3;++i)
             {
-                for(size_t j=0;j<3;++j) moment[i][j]+=static_cast<long double>(area.component(i))*direction.component(j)/volume;
-                for(size_t c=0;c<Components;++c) rhs[i][c]+=area.component(i)*increment[c]/volume;
+                for (size_t j = 0; j < 3; ++j)
+                    moment_terms[i][j].append(SimpleFluid::detail::binary64::product_terms(
+                        {area.component(i), direction.component(j)}, volume));
+                for (size_t c = 0; c < Components; ++c)
+                    rhs_terms[i][c].append(
+                        SimpleFluid::detail::binary64::product_terms({area.component(i), increment[c]}, volume));
             }
         }
-        long double scale=0;
-        for(const auto& row:moment) for(auto value:row) scale=std::max(scale,std::abs(value));
+        std::array<std::array<double, 3>, 3> moment{};
+        std::array<std::array<double, Components>, 3> rhs{};
+        double scale = 0;
+        for (size_t i = 0; i < 3; ++i)
+        {
+            for (size_t j = 0; j < 3; ++j)
+            {
+                moment[i][j] = moment_terms[i][j].value();
+                scale = std::max(scale, std::abs(moment[i][j]));
+            }
+            for (size_t c = 0; c < Components; ++c)
+                rhs[i][c] = rhs_terms[i][c].value();
+        }
         // Nonsymmetric moments require a pivoted solve, not a symmetric pseudoinverse.
         for(size_t pivot=0;pivot<3;++pivot)
         {
@@ -114,8 +133,10 @@ void moment_corrected_gauss_cell_gradient(const Field& field,
             for(size_t row=0;row<3;++row) if(row!=pivot)
             {
                 const auto factor=moment[row][pivot];
-                for(size_t j=0;j<3;++j) moment[row][j]-=factor*moment[pivot][j];
-                for(size_t c=0;c<Components;++c) rhs[row][c]-=factor*rhs[pivot][c];
+                for (size_t j = 0; j < 3; ++j)
+                    moment[row][j] = std::fma(-factor, moment[pivot][j], moment[row][j]);
+                for (size_t c = 0; c < Components; ++c)
+                    rhs[row][c] = std::fma(-factor, rhs[pivot][c], rhs[row][c]);
             }
         }
         for(size_t c=0;c<Components;++c) for(size_t i=0;i<3;++i)

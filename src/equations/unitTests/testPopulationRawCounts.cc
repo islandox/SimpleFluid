@@ -25,12 +25,12 @@ struct PureFixture
         return B::advance_multispecies_population_exchange(catalog, state, counts, environment, packet);
     }
 };
-long double replay(double stock, const B::PopulationNumberChangeReceipt& raw)
+double replay(double stock, const B::PopulationNumberChangeReceipt& raw)
 {
-    SimpleFluid::detail::CompensatedSum<long double> sum;
+    SimpleFluid::detail::CompensatedSum<double> sum;
     sum += stock;
-    sum += raw.high;
-    sum += raw.correction;
+    sum += static_cast<double>(raw.high);
+    sum += static_cast<double>(raw.correction);
     return sum.value();
 }
 TEST(PopulationRawCountsTest, OriginalOpposingHugeEventsRetainFiniteSignedChange)
@@ -39,7 +39,7 @@ TEST(PopulationRawCountsTest, OriginalOpposingHugeEventsRetainFiniteSignedChange
     const auto result = f.apply({{}, {{"bin", 1e20, 0}, {"bin", 0, 1e20}, {"bin", 1, 0}}});
     EXPECT_DOUBLE_EQ(result.numberChanges.front(), 1);
     ASSERT_EQ(result.localNumberChanges.size(), 1u);
-    EXPECT_EQ(result.localNumberChanges.front().high + result.localNumberChanges.front().correction, 1);
+    EXPECT_EQ(replay(0, result.localNumberChanges.front()), 1);
     EXPECT_DOUBLE_EQ(result.numbers.front().number, 1e20);
     EXPECT_EQ(f.counts.front().number, 1e20);
 }
@@ -80,7 +80,7 @@ TEST(PopulationRawCountsTest, CompleteMaterialReplacementRetainsRepresentableTin
     const auto result = f.apply(packet);
     EXPECT_DOUBLE_EQ(result.state.amount(f.catalog, gas, P::Dispersed, "bin"), tiny_gas);
     EXPECT_DOUBLE_EQ(result.numbers.front().number, tiny_count);
-    EXPECT_EQ(replay(2e8, result.localNumberChanges.front()), static_cast<long double>(tiny_count));
+    EXPECT_EQ(replay(2e8, result.localNumberChanges.front()), tiny_count);
     EXPECT_GT(result.numbers.front().number, 0);
 }
 TEST(PopulationRawCountsTest, UnrepresentablePositiveCountCannotEraseAnOccupiedGasPhase)

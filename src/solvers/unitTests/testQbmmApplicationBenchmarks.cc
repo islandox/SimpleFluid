@@ -514,8 +514,10 @@ FourierBalance checked_step(Fixture& f, Controller& controller, double dt)
                     throw std::runtime_error("Missing applied Fourier contact entries.");
                 std::ranges::sort(contacts, {}, [&](LO face) { return f.mesh->face_geometry_global_id(face); });
                 const auto first_contact = raw.end() - static_cast<std::ptrdiff_t>(contacts.size());
-                expect_relative(static_cast<double>(std::accumulate(raw.begin(), first_contact, 0.L)), external_heat,
-                    std::max(std::abs(external_heat), 1.), 1e-12);
+                detail::CompensatedSum<double> raw_prefix;
+                for (auto part = raw.begin(); part != first_contact; ++part)
+                    raw_prefix += static_cast<double>(*part);
+                expect_relative(raw_prefix.value(), external_heat, std::max(std::abs(external_heat), 1.), 1e-12);
                 for (size_t i = 0; i < contacts.size(); ++i)
                 {
                     const auto face = contacts[i];
@@ -977,18 +979,18 @@ TEST(QbmmApplicationBenchmarks, FourierSubnormalBoundsUseStrictComparison)
     // One temperature ULP transfers 1.25 heat quanta. Rounding both bounds
     // outward to two quanta would hide the change from one to five quanta.
     constexpr double conductance = 0x1.4p-1030;
-    const auto packet = [&](double owner)
+    const auto packet = [&](double owner, int heat_quanta)
     {
         const auto [decrease, increase] = Source::fourier_temperature_bounds(owner, 300., conductance);
-        const double energy = static_cast<double>(static_cast<long double>(conductance) * (owner - 300.));
         EXPECT_EQ(decrease, 0.);
         EXPECT_EQ(increase, 0.);
-        return std::array{Face{1, energy, decrease, increase}};
+        return std::array{Face{1, heat_quanta * quantum, decrease, increase}};
     };
-    const auto zero = packet(300.);
-    const auto small = packet(300. + u);
-    const auto large = packet(300. + 4 * u);
-    const auto negative = packet(300. - u);
+    // 1.25 and -1.25 quanta round to +/-1. Four temperature ULPs give 5.
+    const auto zero = packet(300., 0);
+    const auto small = packet(300. + u, 1);
+    const auto large = packet(300. + 4 * u, 5);
+    const auto negative = packet(300. - u, -1);
     ASSERT_EQ(zero[0].energy, 0.);
     ASSERT_EQ(small[0].energy, quantum);
     ASSERT_EQ(large[0].energy, 5 * quantum);

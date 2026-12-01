@@ -1,5 +1,6 @@
 /** @file OrthogonalMeshDecomposition.cc */
 #include "geometry/mesh/OrthogonalMeshDecomposition.hh"
+#include "geometry/details/GeometryArithmetic.hh"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -10,6 +11,9 @@ namespace SimpleFluid::Meshes
 {
 namespace
 {
+namespace Arithmetic = SimpleFluid::detail::geometry_arithmetic;
+using Arithmetic::Sum;
+
 std::vector<size_t> balanced_cuts(const std::vector<double>& edges, size_t parts)
 {
     const size_t cells = edges.size() - 1, base = cells / parts, remainder = cells % parts;
@@ -22,6 +26,9 @@ std::vector<size_t> balanced_cuts(const std::vector<double>& edges, size_t parts
             result[cut] = std::min(cut, cells);
         return result;
     }
+    const int shift = Arithmetic::coordinate_shift(std::max(std::abs(edges.front()), std::abs(edges.back())));
+    const double origin = std::scalbn(edges.front(), shift);
+    const auto width = [&](size_t edge) { return Arithmetic::difference(std::scalbn(edges[edge], shift), origin); };
     size_t used = 0;
     for (size_t block = 0; block < parts; ++block)
     {
@@ -29,14 +36,57 @@ std::vector<size_t> balanced_cuts(const std::vector<double>& edges, size_t parts
         const bool small = remainder - used <= remaining;
         const bool large = used < remainder;
         const size_t lower = result[block] + base, upper = lower + 1;
-        const long double target = static_cast<long double>(edges.front()) +
-                                   (static_cast<long double>(edges.back()) - edges.front()) * (block + 1) / parts;
-        const bool choose_large = large && (!small || std::abs(static_cast<long double>(edges[upper]) - target) <
-                                                          std::abs(static_cast<long double>(edges[lower]) - target));
+        bool choose_large = large;
+        if (large && small)
+        {
+            // Compare the uniform-width target with the midpoint of the two
+            // admissible cuts using their exact scaled differences. Ties take
+            // the smaller cut as in the original decomposition.
+            Sum margin;
+            Arithmetic::append_scaled(margin, width(cells), 2 * static_cast<double>(block + 1));
+            Arithmetic::append_scaled(margin, width(lower), -static_cast<double>(parts));
+            Arithmetic::append_scaled(margin, width(upper), -static_cast<double>(parts));
+            choose_large = margin.value() > 0;
+        }
         result[block + 1] = choose_large ? upper : lower;
         used += choose_large;
     }
     return result;
+}
+
+using Ratio = std::array<Sum, 2>;
+
+double ratio_difference(const Ratio& lhs, const Ratio& rhs)
+{
+    // Cross-multiply the widths, retaining the product errors and the
+    // coordinate difference residuals. Normalize only if a product could
+    // leave normal range, since only its sign is needed for ordering.
+    const auto compare = [](const Sum& a, const Sum& b, const Sum& c, const Sum& d)
+    {
+        Sum difference;
+        Arithmetic::append_product(difference, a, b);
+        Arithmetic::append_product(difference, c, d, -1);
+        return difference.value();
+    };
+    const bool left_zero = lhs[0].value() == 0 || rhs[1].value() == 0;
+    const bool right_zero = rhs[0].value() == 0 || lhs[1].value() == 0;
+    if (left_zero || right_zero)
+        return static_cast<int>(right_zero) - static_cast<int>(left_zero);
+    const double left = lhs[0].value() * rhs[1].value(), right = rhs[0].value() * lhs[1].value();
+    if (std::isnormal(left) && std::isnormal(right) && std::min(left, right) > 0x1p-900 &&
+        std::max(left, right) < 0x1p900)
+        return compare(lhs[0], rhs[1], rhs[0], lhs[1]);
+    const auto scale = [](const Sum& value, int exponent)
+    {
+        const auto [high, low] = value.components();
+        return Sum::from_components(std::scalbn(high, exponent), std::scalbn(low, exponent));
+    };
+    const int a = std::ilogb(lhs[0].value()), b = std::ilogb(rhs[1].value());
+    const int c = std::ilogb(rhs[0].value()), d = std::ilogb(lhs[1].value());
+    const int gap = a + b - c - d;
+    if (std::abs(gap) > 1)
+        return gap;
+    return compare(scale(lhs[0], -a + gap), scale(rhs[1], -b), scale(rhs[0], -c), scale(lhs[1], -d));
 }
 } // namespace
 
@@ -61,13 +111,37 @@ OrthogonalMeshDecomposition::OrthogonalMeshDecomposition(const OrthogonalIndexer
                        partitions / (*factors)[0] / (*factors)[1] != (*factors)[2]))
         throw std::invalid_argument("Orthogonal partition factors must multiply to the partition count.");
 
-    using Score = std::tuple<size_t, size_t, size_t, long double, long double, Shape>;
+    using CountScore = std::tuple<size_t, size_t, size_t>;
+    struct Score
+    {
+        CountScore counts;
+        Ratio aspect;
+        Sum surface;
+    };
     std::optional<Score> best;
+    double magnitude = 0;
+    for (const auto& edges : physical_edges)
+        magnitude = std::max({magnitude, std::abs(edges.front()), std::abs(edges.back())});
+    // Cross-products for ordering can use their own common unit. Shift the
+    // coordinate intervals only if subtracting opposite endpoints can overflow.
+    const int shift = magnitude > 0x1p1022 ? -2 : 0;
+    std::array<Sum, 3> widths;
+    std::array<int, 3> exponents;
+    for (size_t axis = 0; axis < 3; ++axis)
+    {
+        widths[axis] = Arithmetic::difference(
+            std::scalbn(physical_edges[axis].back(), shift), std::scalbn(physical_edges[axis].front(), shift));
+        exponents[axis] =
+            widths[axis].value() > 0 ? std::ilogb(widths[axis].value()) : std::numeric_limits<int>::min() / 4;
+    }
+    const int surface_exponent =
+        std::max({exponents[0] + exponents[1], exponents[1] + exponents[2], exponents[2] + exponents[0]});
+    const int surface_shift = surface_exponent > 900 || surface_exponent < -900 ? -surface_exponent : 0;
     const auto consider = [&](Shape shape)
     {
         Shape active{}, smallest{}, largest{};
         std::array<std::vector<size_t>, 3> cuts;
-        std::array<long double, 3> minimum_width{}, maximum_width{}, widths{};
+        std::array<Sum, 3> minimum_width{}, maximum_width{};
         for (size_t axis = 0; axis < 3; ++axis)
         {
             if (!allow_empty && shape[axis] > d_dimensions[axis])
@@ -76,33 +150,67 @@ OrthogonalMeshDecomposition::OrthogonalMeshDecomposition(const OrthogonalIndexer
             smallest[axis] = std::max(size_t{1}, d_dimensions[axis] / shape[axis]);
             largest[axis] = d_dimensions[axis] / shape[axis] + (d_dimensions[axis] % shape[axis] != 0);
             cuts[axis] = balanced_cuts(physical_edges[axis], shape[axis]);
-            minimum_width[axis] = std::numeric_limits<long double>::infinity();
-            widths[axis] = static_cast<long double>(physical_edges[axis].back()) - physical_edges[axis].front();
+            const auto width = [&](size_t begin, size_t end)
+            {
+                return Arithmetic::difference(
+                    std::scalbn(physical_edges[axis][end], shift), std::scalbn(physical_edges[axis][begin], shift));
+            };
+            minimum_width[axis] = widths[axis];
             for (size_t block = 0; block < shape[axis]; ++block)
             {
                 const auto begin = cuts[axis][block], end = cuts[axis][block + 1];
                 if (begin == end)
                     continue;
-                const long double width =
-                    static_cast<long double>(physical_edges[axis][end]) - physical_edges[axis][begin];
-                minimum_width[axis] = std::min(minimum_width[axis], width);
-                maximum_width[axis] = std::max(maximum_width[axis], width);
+                const auto span = width(begin, end);
+                const auto less = [](const Sum& a, const Sum& b)
+                {
+                    auto difference = a;
+                    for (double part : b.components())
+                        difference += -part;
+                    return difference.value() < 0;
+                };
+                if (less(span, minimum_width[axis]))
+                    minimum_width[axis] = span;
+                if (less(maximum_width[axis], span))
+                    maximum_width[axis] = span;
             }
         }
         const size_t owners = active[0] * active[1] * active[2];
         const size_t maximum = largest[0] * largest[1] * largest[2];
         const size_t minimum = smallest[0] * smallest[1] * smallest[2];
-        long double aspect = 1, surface = 0;
+        const auto one = Sum::from_components(1, 0);
+        Ratio aspect{one, one};
+        Sum surface;
         for (size_t axis = 0; axis < 3; ++axis)
         {
             for (size_t other = 0; other < 3; ++other)
                 if (axis != other)
-                    aspect = std::max(aspect, maximum_width[axis] / minimum_width[other]);
+                {
+                    const Ratio candidate{maximum_width[axis], minimum_width[other]};
+                    if (ratio_difference(candidate, aspect) > 0)
+                        aspect = candidate;
+                }
             const size_t interfaces = active[axis] > 1 ? active[axis] - (indexer.periodic_dimensions[axis] ? 0 : 1) : 0;
-            surface += interfaces * widths[(axis + 1) % 3] * widths[(axis + 2) % 3];
+            Sum face;
+            if (interfaces == 0)
+                continue;
+            for (const double first : widths[(axis + 1) % 3].components())
+                for (const double second : widths[(axis + 2) % 3].components())
+                    SimpleFluid::detail::binary64::append_scaled_product(face, first, second, surface_shift);
+            Arithmetic::append_scaled(surface, face, static_cast<double>(interfaces));
         }
-        const Score score{partitions - owners, maximum, maximum - minimum, aspect, surface, shape};
-        if (!best || score < *best)
+        const Score score{{partitions - owners, maximum, maximum - minimum}, aspect, surface};
+        auto wins_tie = [&]
+        {
+            const double aspect_order = ratio_difference(score.aspect, best->aspect);
+            if (aspect_order != 0)
+                return aspect_order < 0;
+            auto difference = score.surface;
+            for (const double part : best->surface.components())
+                difference += -part;
+            return difference.value() == 0 ? shape < d_factors : difference.value() < 0;
+        };
+        if (!best || score.counts < best->counts || (score.counts == best->counts && wins_tie()))
         {
             best = score;
             d_factors = shape;

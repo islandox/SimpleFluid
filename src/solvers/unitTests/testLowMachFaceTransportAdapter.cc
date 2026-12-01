@@ -364,11 +364,11 @@ TEST(LowMachFaceTransportTest, RawChemistryAndFourierChannelsComposeBeforeRoundi
                 initial.set_amount(*f.catalog, one, R::SpeciesPhase::Dissolved, transported[1]);
                 initial.set_amount(*f.catalog, two, R::SpeciesPhase::Dissolved, transported[2]);
                 std::vector<double> x(transported);
-                long double total = 0, mass = 0;
+                double total = 0, mass = 0;
                 for (std::size_t s = 0; s < x.size(); ++s)
                 {
                     total += x[s];
-                    mass += static_cast<long double>(x[s]) * f.catalog->species()[s].molarMass;
+                    mass += x[s] * f.catalog->species()[s].molarMass;
                 }
                 for (auto& value : x)
                     value = double(value / total);
@@ -710,6 +710,23 @@ TEST(LowMachFaceTransportTest, DefaultRawEnergyChannelsPreserveOneJouleAfterFace
     ASSERT_EQ(packets[0].internal_energy.size(), 1U);
     EXPECT_DOUBLE_EQ(packets[0].internal_energy[0], 1.);
 }
+TEST(LowMachFaceTransportTest, ComposedDiffusionEnergyRetainsTheExactProductResidual)
+{
+    const R::SpeciesCatalog catalog(
+        std::vector<R::SpeciesDefinition>{{73, "caloric carrier", .01, {{"X", 1}}, {R::SpeciesPhase::Liquid}}});
+    F::LocalSourceAccumulator sums;
+    sums.reset(1, 1, 1);
+    F::Receipt face;
+    face.physical_phase = 0;
+    face.cells.resize(1);
+    // (2^40+1)(2^40-1) - 2^80 is exactly -1 J.
+    face.cells[0].diffusion_energy = {{0x1p40 + 1, 0x1p40 - 1}};
+    face.cells[0].fourier_energy = {-0x1p80};
+    sums.add_faces(face, catalog);
+    const auto packets = sums.finalize();
+    EXPECT_EQ(packets.at(0).internal_energy.at(0), -1.);
+}
+
 TEST(LowMachFaceTransportTest, ReceiptBindsItsProducingAdapterAndPhysicalPhase)
 {
     Fixture f;
@@ -806,7 +823,7 @@ TEST(LowMachFaceTransportTest, NetSourceCannotEraseFiniteStockAfterHugeDepletion
 {
     F::LocalSourceAccumulator sums;
     sums.reset(1, 1, 1);
-    sums.add_material(0, 0, 0, -1e20L); // Chemistry exhausts the transported donor.
+    sums.add_material(0, 0, 0, -1e20);  // Chemistry exhausts the transported donor.
     sums.add_material(0, 0, 0, 1.);     // A later physical face stage credits one real mole.
     const auto packets = sums.finalize();
     EXPECT_DOUBLE_EQ(packets[0].species_moles[0][0], -1e20);

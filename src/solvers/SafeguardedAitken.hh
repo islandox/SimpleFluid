@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include "utils/details/Binary64Arithmetic.hh"
+
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -63,24 +65,58 @@ public:
         if ((!weights.empty() && weights.size() != residual.size()) ||
             (d_has_previous && d_previous.size() != residual.size()))
             throw std::invalid_argument("Aitken residual and weight layouts must remain compatible.");
-        std::array<long double, 4> products{};
+        std::array<detail::binary64::Sum, 4> products{}, small_products{};
         for (std::size_t i = 0; i < residual.size(); ++i)
         {
             const double weight = weights.empty() ? 1.0 : weights[i];
             if (!std::isfinite(residual[i]) || !std::isfinite(weight) || weight < 0.0)
                 throw std::invalid_argument("Aitken requires finite residuals and nonnegative finite weights.");
-            const long double current = residual[i];
-            const long double previous = d_has_previous ? d_previous[i] : 0.0L;
-            const long double difference = current - previous;
-            products[0] += weight * previous * difference;
-            products[1] += weight * difference * difference;
-            products[2] += weight * previous * previous;
-            products[3] += weight * current * current;
+            if (weight == 0)
+                continue;
+            const double current = residual[i];
+            const double previous = d_has_previous ? d_previous[i] : 0.;
+            const int difference_shift = std::isfinite(current - previous) ? 0 : 1;
+            detail::binary64::Sum difference;
+            difference += std::scalbn(current, -difference_shift);
+            difference += -std::scalbn(previous, -difference_shift);
+            const auto [high, correction] = difference.components();
+            const auto add = [&](std::size_t channel, double lhs, double rhs, int shift = 0)
+            {
+                if (lhs == 0 || rhs == 0)
+                    return;
+                const double weighted = weight * lhs;
+                const double term = weighted * rhs;
+                if (shift == 0 && std::isnormal(weighted) && std::isnormal(term) && std::abs(term) >= 0x1p-968)
+                {
+                    detail::binary64::append_product(products[channel], weighted, rhs);
+                    detail::binary64::append_product(products[channel], std::fma(weight, lhs, -weighted), rhs);
+                    return;
+                }
+                int w_exponent, l_exponent, r_exponent;
+                const double w = std::frexp(weight, &w_exponent);
+                const double l = std::frexp(lhs, &l_exponent);
+                const double r = std::frexp(rhs, &r_exponent);
+                const int exponent = w_exponent + l_exponent + r_exponent + shift;
+                const auto unit = detail::binary64::product_terms({w, l, r});
+                auto& sum = exponent < -965 ? small_products[channel] : products[channel];
+                const int subtotal_shift = exponent < -965 ? 512 : 0;
+                for (const double part : unit.components())
+                    sum += std::scalbn(part, exponent + subtotal_shift);
+            };
+            add(0, previous, high, difference_shift);
+            add(0, previous, correction, difference_shift);
+            add(1, high, high, 2 * difference_shift);
+            add(1, high, correction, 2 * difference_shift + 1);
+            add(1, correction, correction, 2 * difference_shift);
+            add(2, previous, previous);
+            add(3, current, current);
         }
         Products local{};
         for (std::size_t i = 0; i < local.size(); ++i)
         {
-            local[i] = static_cast<double>(products[i]);
+            for (const double part : small_products[i].components())
+                products[i] += std::scalbn(part, -512);
+            local[i] = products[i].value();
             if (!std::isfinite(local[i]))
                 throw std::overflow_error("Aitken local residual products overflowed.");
         }

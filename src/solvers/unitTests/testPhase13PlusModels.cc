@@ -1059,25 +1059,26 @@ TEST(Phase13PlusCouplingTest, FiniteSolventSourcesShareAuthoritativeVoidCapacity
     const auto volume = model.thermal_source().mesh().cell_volume(0);
     const auto margin = [&](const R::CellSpeciesState& state)
     {
-        SimpleFluid::detail::CompensatedSum<long double> remaining;
-        remaining += static_cast<long double>(volume) * bounds.alpha_max;
+        SimpleFluid::detail::CompensatedSum<double> remaining;
+        const auto appendProduct = [&](double lhs, double rhs)
+        {
+            const double rounded = lhs * rhs;
+            remaining += rounded;
+            remaining += std::fma(lhs, rhs, -rounded);
+        };
+        appendProduct(volume, bounds.alpha_max);
         for (std::size_t i = 0; i < mixture.catalog->species().size(); ++i)
         {
             const auto id = mixture.catalog->species()[i].id;
             for (const auto phase : {R::SpeciesPhase::Resolved, R::SpeciesPhase::Dispersed})
-                remaining += -static_cast<long double>(state.amount(*mixture.catalog, id, phase)) *
-                             mixture.reference->gasMolarVolumes[i];
+                appendProduct(-state.amount(*mixture.catalog, id, phase), mixture.reference->gasMolarVolumes[i]);
             for (const auto& population : state.dispersedPopulations)
-                remaining += -static_cast<long double>(population.amounts[i]) *
-                             mixture.reference->gasMolarVolumes[i];
+                appendProduct(-population.amounts[i], mixture.reference->gasMolarVolumes[i]);
         }
-        return remaining.value();
+        return remaining;
     };
-    const auto remaining = margin(model.cell_species_state(0));
-    EXPECT_GE(remaining, 0);
-    const long double volumePerExtent =
-        static_cast<long double>(mixture.reference->gasMolarVolumes[mixture.catalog->index(M::gas_one)]) +
-        mixture.reference->gasMolarVolumes[mixture.catalog->index(M::gas_two)];
+    auto remaining = margin(model.cell_species_state(0));
+    EXPECT_GE(remaining.value(), 0);
     coupling.step();
     EXPECT_NEAR(model.source_alpha_reaction().value(0), 0, 1e-13);
     EXPECT_NEAR(scalar.source_alpha_total().value(0), 0, 1e-13);
@@ -1087,8 +1088,15 @@ TEST(Phase13PlusCouplingTest, FiniteSolventSourcesShareAuthoritativeVoidCapacity
     // Stored rounding can leave a small real capacity remainder after the first
     // request. Any second admission must fit it and appear once in stoichiometry.
     EXPECT_GE(admitted, 0);
-    EXPECT_LE(static_cast<long double>(admitted) * volumePerExtent, remaining);
-    EXPECT_GE(margin(model.cell_species_state(0)), 0);
+    for (const auto id : {M::gas_one, M::gas_two})
+    {
+        const double molarVolume = mixture.reference->gasMolarVolumes[mixture.catalog->index(id)];
+        const double occupied = admitted * molarVolume;
+        remaining += -occupied;
+        remaining += -std::fma(admitted, molarVolume, -occupied);
+    }
+    EXPECT_GE(remaining.value(), 0);
+    EXPECT_GE(margin(model.cell_species_state(0)).value(), 0);
     EXPECT_DOUBLE_EQ(model.source_ledgers()[0].reactionExtents[0], admitted);
     EXPECT_DOUBLE_EQ(model.species_field(M::gas_two, R::SpeciesPhase::Resolved).value(0), product + admitted / volume);
 }

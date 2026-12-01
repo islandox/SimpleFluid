@@ -16,10 +16,9 @@ namespace SimpleFluid::detail::ale_species
 struct ConvergenceEntry
 {
     double value = 0;
-    long double cancellation_allowance = 0;
+    double cancellation_allowance = 0;
 
-    ConvergenceEntry(double raw_value = 0, long double allowance = 0)
-        : value(raw_value), cancellation_allowance(allowance)
+    ConvergenceEntry(double raw_value = 0, double allowance = 0) : value(raw_value), cancellation_allowance(allowance)
     {
     }
 };
@@ -31,18 +30,17 @@ struct ConvergenceEntry
  * Both signs must be present: an uncancelled tiny source gets no allowance.
  * This is an arithmetic comparison allowance, never an inventory/source edit.
  */
-inline long double source_cancellation_allowance(const Reacting::SpeciesCompartmentEvents& event)
+inline double source_cancellation_allowance(const Reacting::SpeciesCompartmentEvents& event)
 {
-    CompensatedSum<long double> allowance;
+    CompensatedSum<double> allowance;
     bool positive = false, negative = false;
     const auto add = [&](double value, bool& present)
     {
         if (!std::isfinite(value) || value < 0)
             throw std::runtime_error("ALE source convergence operands must be finite and nonnegative.");
         present = present || value > 0;
-        // Scale before summing so finite binary64 gross operands cannot overflow
-        // even on platforms where long double has binary64 range/precision.
-        allowance += static_cast<long double>(std::numeric_limits<double>::epsilon()) * value;
+        // Scale each operand before summing to keep a finite gross bound.
+        allowance += std::numeric_limits<double>::epsilon() * value;
     };
     for (const auto value : {event.chemical_production, event.external_supply, event.interphase_inflow})
         add(value, positive);
@@ -57,7 +55,7 @@ inline long double source_cancellation_allowance(const Reacting::SpeciesCompartm
  * subset transfers must not inflate uncertainty for unrelated tiny source nets.
  * Gas subsets and missing exact provenance retain zero allowance.
  */
-inline long double solution_subset_cancellation_allowance(const Reacting::SpeciesCatalog& catalog,
+inline double solution_subset_cancellation_allowance(const Reacting::SpeciesCatalog& catalog,
     Reacting::SpeciesId species, std::span<const Reacting::SpeciesCompartmentEvents> events)
 {
     using Phase = Reacting::SpeciesPhase;
@@ -86,17 +84,20 @@ inline double relative_change(const ConvergenceEntry& before, const ConvergenceE
     if (before.cancellation_allowance == 0 && after.cancellation_allowance == 0)
     {
         // Preserve the existing binary64 gate exactly for every stock, count,
-        // gross event and uncancelled net; only bounded cancellation uses wide arithmetic.
+        // gross event and uncancelled net; only bounded cancellation uses scaled arithmetic.
         const auto scale = std::max(std::abs(before.value), std::abs(after.value));
         return scale == 0 ? 0 : std::abs(after.value - before.value) / scale;
     }
-    const auto old_value = static_cast<long double>(before.value);
-    const auto new_value = static_cast<long double>(after.value);
-    const auto scale = std::max(std::abs(old_value), std::abs(new_value));
-    if (scale == 0)
+    const double scale = std::max(std::abs(before.value), std::abs(after.value));
+    if (scale == 0 || .5 * before.cancellation_allowance > scale || .5 * after.cancellation_allowance > scale)
         return 0;
-    const auto excess = std::max(0.L, std::abs(new_value - old_value) - before.cancellation_allowance -
-                                       after.cancellation_allowance);
-    return static_cast<double>(excess / scale);
+    const int shift = -std::ilogb(scale);
+    const double sign = after.value < before.value ? -1. : 1.;
+    CompensatedSum<double> excess;
+    excess += std::scalbn(sign * after.value, shift);
+    excess += std::scalbn(-sign * before.value, shift);
+    excess += -std::scalbn(before.cancellation_allowance, shift);
+    excess += -std::scalbn(after.cancellation_allowance, shift);
+    return std::max(0., excess.value()) / std::scalbn(scale, shift);
 }
 } // namespace SimpleFluid::detail::ale_species

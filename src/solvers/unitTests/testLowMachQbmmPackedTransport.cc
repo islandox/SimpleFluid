@@ -142,13 +142,14 @@ struct TwoCellBlock
                 const double delta = moving_stock ? (from_cell ? -.5 : .5) * sent : 0.;
                 expect_bits(after[q][c], before[q][c] + delta);
             }
-            long double initial = 0.;
+            double initial = 0.;
             if (moving_stock && sent != 0.)
             {
-                const long double magnitude = std::abs(sent);
-                initial = std::max(1.L / 3, magnitude / (2.L * std::abs(received) + magnitude)) / physical_tolerance;
+                const double magnitude = std::abs(sent);
+                initial = std::max(0x1.5555555555555p-2, magnitude / (2. * std::abs(received) + magnitude)) /
+                          physical_tolerance;
             }
-            expect_bits(component.initial_residual, static_cast<double>(initial));
+            expect_bits(component.initial_residual, initial);
             expect_bits(component.final_residual, 0.);
             EXPECT_EQ(component.linear.iterations, 0);
             EXPECT_TRUE(component.linear.converged);

@@ -29,8 +29,7 @@ TEST(ALESpeciesConvergenceTest, OpposingGrossOperandsBoundObservedNetCancellatio
     const auto event = cancelling_event();
     const double before = 1.08526096366957231e-21, after = -2.27309232329572005e-21;
     const auto old_entry = entry(before, event), new_entry = entry(after, event);
-    const auto expected = static_cast<long double>(std::numeric_limits<double>::epsilon()) *
-                          (static_cast<long double>(1e-5) + 1e-5L);
+    const double expected = std::scalbn(event.chemical_production, -51);
     EXPECT_NEAR(static_cast<double>(old_entry.cancellation_allowance / expected), 1, 1e-15);
     EXPECT_DOUBLE_EQ(A::relative_change(old_entry, new_entry), 0);
     EXPECT_DOUBLE_EQ(old_entry.value, before);
@@ -76,7 +75,7 @@ TEST(ALESpeciesConvergenceTest, OnlyMatchingSourceSignsContributeAndEscapeHasNoA
     event.chemical_consumption = 8;
     event.external_withdrawal = 16;
     event.interphase_outflow = 32;
-    const auto expected = 63.L * std::numeric_limits<double>::epsilon();
+    const auto expected = 63. * std::numeric_limits<double>::epsilon();
     EXPECT_EQ(A::source_cancellation_allowance(event), expected);
     event.physical_outflow = 1e100;
     EXPECT_EQ(A::source_cancellation_allowance(event), expected);
@@ -204,9 +203,11 @@ A::SnapshotMaximum dense_oracle(const DenseState& previous, const DenseState& cu
             residual = std::abs(after.value - before.value) / scale;
         else if (scale != 0)
         {
-            const long double delta = std::abs(static_cast<long double>(after.value) - before.value);
-            residual = static_cast<double>(
-                std::max(0.L, delta - before.cancellation_allowance - after.cancellation_allowance) / scale);
+            const double difference = std::signbit(before.value) == std::signbit(after.value)
+                                          ? std::abs(after.value - before.value) / scale
+                                          : std::abs(before.value / scale) + std::abs(after.value / scale);
+            residual = std::max(
+                0., (difference - before.cancellation_allowance / scale) - after.cancellation_allowance / scale);
         }
         if (residual > maximum.residual)
             maximum = {residual, index, before, after};
@@ -233,8 +234,8 @@ TEST(ALESpeciesConvergenceTest, StreamingMatchesDenseMaximaAndFirstTieAcrossCorr
     ASSERT_EQ(layout.allowances, 3U);
     DenseState previous(120);
     previous[4] = 1.0;
-    previous[109] = {2e-12, 2e-13L};
-    previous[119] = {1e-24, 1e-22L};
+    previous[109] = {0x1p-39, 0x1p-43};
+    previous[119] = {1e-24, 1e-22};
     auto reference = A::SnapshotReference::capture(layout, visit_fixture(previous));
     auto current = previous;
     const auto compare = [&] {
@@ -250,8 +251,8 @@ TEST(ALESpeciesConvergenceTest, StreamingMatchesDenseMaximaAndFirstTieAcrossCorr
     EXPECT_EQ(compare().index, 5U);
     current[5] = current[6] = 0.0;
     EXPECT_EQ(compare().index, 5U);
-    current[109] = {4e-12, 7e-13L};
-    current[119] = {-1e-24, 1e-22L};
+    current[109] = {0x1p-38, 0x1p-42};
+    current[119] = {-1e-24, 1e-22};
     EXPECT_EQ(compare().index, 109U);
     for (const auto after : {1.0 - 1e-10, std::nextafter(1.0 - 1e-10, 1.0)})
     {
@@ -288,7 +289,8 @@ TEST(ALESpeciesConvergenceTest, IncompleteOrInvalidStreamCannotPublishACandidate
     EXPECT_EQ(maximum.residual, .25);
     EXPECT_THROW(A::SnapshotReference::stage(capture(), layout, [](auto& sink) { sink.ordinary(4.); }, maximum),
         std::logic_error);
-    EXPECT_THROW(A::SnapshotReference::stage(capture(), layout, [](auto& sink) { sink.signed_net(1., 0.L); }, maximum),
+    EXPECT_THROW(A::SnapshotReference::stage(
+                     capture(), layout, [](auto& sink) { sink.signed_net(1., 0.); }, maximum),
         std::logic_error);
     auto retry = capture();
     auto trial = accepted;
@@ -314,12 +316,12 @@ TEST(ALESpeciesConvergenceTest, SnapshotSizesCountRankEventsOnceEvenWithoutOwned
         for (size_t event = 0; event < 42; ++event)
         {
             for (size_t field = 0; field < 7; ++field) sink.ordinary(0.);
-            sink.signed_net(0., 0.L);
+            sink.signed_net(0., 0.);
         }
         for (size_t subset = 0; subset < 7; ++subset)
         {
             sink.ordinary(0.);
-            sink.signed_net(subset == 6 ? last_net : 0., 0.L);
+            sink.signed_net(subset == 6 ? last_net : 0., 0.);
         }
     };
     auto ref = A::SnapshotReference::capture(empty_rank, [&](auto& sink) { emit(sink, 0.); });
@@ -349,20 +351,20 @@ TEST(ALESpeciesConvergenceTest, LiquidOnlyOmissionsReduceStorageButKeepDenseEven
             else
             {
                 for (std::size_t field = 0; field < 7; ++field) sink.ordinary(0.);
-                sink.signed_net(0., 0.L);
+                sink.signed_net(0., 0.);
             }
         }
         sink.skip(1);
-        sink.signed_net(solution_net, .125L);
+        sink.signed_net(solution_net, .125);
         sink.ordinary(0.);
-        sink.signed_net(solution_net, .125L);
+        sink.signed_net(solution_net, .125);
     };
     auto ref = A::SnapshotReference::capture(layout, [&](auto& sink) { emit(sink, 0.); });
     A::SnapshotMaximum maximum;
     ref = A::SnapshotReference::stage(std::move(ref), layout, [&](auto& sink) { emit(sink, 1.); }, maximum);
     EXPECT_EQ(maximum.index, 81U);
     EXPECT_EQ(maximum.residual, .75);
-    EXPECT_EQ(maximum.before.cancellation_allowance, .125L);
-    EXPECT_EQ(maximum.after.cancellation_allowance, .125L);
+    EXPECT_EQ(maximum.before.cancellation_allowance, .125);
+    EXPECT_EQ(maximum.after.cancellation_allowance, .125);
 }
 } // namespace

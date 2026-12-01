@@ -3,6 +3,7 @@
 #include "equations/CollectiveValidation.hh"
 #include "solvers/BelosLinearSolver.hh"
 #include "solvers/details/LowMachFaceTransportAdapter.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <array>
@@ -208,10 +209,12 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void correct_block(const Flow::Mesh& mesh, doub
             // A Jacobi sweep from zero stays below the nonnegative exact
             // response and needs no additional solve or unrelated radii.
             const auto& row = rows[c];
-            const long double scaled_radius =
-                (static_cast<long double>(row.caloric.capacity) / row.diagonal) * step * row.root_radius;
-            double radius = static_cast<double>(scaled_radius);
-            if (radius > scaled_radius)
+            const auto scaled_radius =
+                detail::binary64::product_terms({row.caloric.capacity, step, row.root_radius}, row.diagonal);
+            double radius = scaled_radius.value();
+            auto remainder = scaled_radius;
+            remainder += -radius;
+            if (remainder.value() < 0)
                 radius = std::nextafter(radius, 0.);
             for (std::size_t a = 0; a < guess.cells[c].phases.size(); ++a)
                 if ((!phase || a == *phase) && guess.cells[c].phases[a].temperature > 0)

@@ -933,6 +933,7 @@ void UnstructuredMesh::compute_face_geometry()
 
 void UnstructuredMesh::compute_polyhedral_cell_geometry()
 {
+    namespace Arithmetic = SimpleFluid::detail::geometry_arithmetic;
     using Edge = std::pair<NodeID, NodeID>;
     struct Incidence
     {
@@ -951,15 +952,26 @@ void UnstructuredMesh::compute_polyhedral_cell_geometry()
         Arr<Vec3> nodes;
         for (const auto node : cell.node_ids) nodes.push_back(d_nodes[node]);
         // Shift all moment calculations near the cell to limit cancellation.
-        const auto reference = nodes[0] + [&] {
-            Vec3 sum{};
-            for (const auto& node : nodes) sum = sum + (node - nodes[0]);
-            return sum / static_cast<real_t>(nodes.size());
-        }();
-        real_t scale = 0.0;
-        for (const auto& node : nodes) scale = std::max(scale, (node - reference).norm());
-        long double volume = 0.0L;
-        std::array<long double, 3> moment{};
+        double magnitude = 0;
+        for (const auto& node : nodes)
+            magnitude = std::max({magnitude, std::abs(node.x), std::abs(node.y), std::abs(node.z)});
+        const int shift = Arithmetic::coordinate_shift(magnitude);
+        const auto scaled = [&](const Vec3& node)
+        { return Vec3{std::scalbn(node.x, shift), std::scalbn(node.y, shift), std::scalbn(node.z, shift)}; };
+        const auto origin = scaled(nodes[0]);
+        std::array<Arithmetic::Sum, 3> average;
+        for (const auto& node : nodes)
+        {
+            const auto offset = scaled(node) - origin;
+            for (size_t k = 0; k < 3; ++k)
+                average[k] += offset.component(k) / static_cast<double>(nodes.size());
+        }
+        const auto reference = origin + Vec3{average[0].value(), average[1].value(), average[2].value()};
+        double scale = 0;
+        for (const auto& node : nodes)
+            scale = std::max(scale, (scaled(node) - reference).norm());
+        Arithmetic::Sum volume;
+        std::array<Arithmetic::Sum, 3> moment;
         for (size_t local_face = 0; local_face < cell.face_ids.size(); ++local_face)
         {
             const auto& face = d_faces[cell.face_ids[local_face]];
@@ -974,17 +986,16 @@ void UnstructuredMesh::compute_polyhedral_cell_geometry()
                 edge.faces.push_back(local_face);
                 vertex_faces[a].push_back(local_face);
             }
-            const auto a = d_nodes[loop[0]] - reference;
+            const auto a = scaled(d_nodes[loop[0]]) - reference;
             for (size_t i = 1; i + 1 < loop.size(); ++i)
             {
-                const auto b = d_nodes[loop[i]] - reference;
-                const auto c = d_nodes[loop[i + 1]] - reference;
-                const long double tetra = static_cast<long double>(a.dot(b.cross(c)))
-                                        * orientation / 6.0L;
-                volume += tetra;
+                const auto b = scaled(d_nodes[loop[i]]) - reference;
+                const auto c = scaled(d_nodes[loop[i + 1]]) - reference;
+                const auto tetra = Arithmetic::scalar_triple_product(a, b, c);
+                Arithmetic::append_scaled(volume, tetra, orientation);
                 for (size_t k = 0; k < 3; ++k)
-                    moment[k] += tetra * (static_cast<long double>(a.component(k))
-                                          + b.component(k) + c.component(k)) / 4.0L;
+                    for (const double coordinate : {a.component(k), b.component(k), c.component(k)})
+                        Arithmetic::append_scaled(moment[k], tetra, orientation * coordinate);
             }
         }
         Arr<Arr<size_t>> adjacent(cell.face_ids.size());
@@ -1020,13 +1031,14 @@ void UnstructuredMesh::compute_polyhedral_cell_geometry()
             if (visit(incident.front(), allowed) != allowed.size())
                 throw std::invalid_argument("UnstructuredMesh polyhedron has a non-manifold vertex.");
         }
-        const auto tolerance = 256.0L * std::numeric_limits<real_t>::epsilon()
-                             * scale * scale * scale;
-        if (!(volume > tolerance) || !std::isfinite(volume))
+        const auto tolerance = 256.0 * std::numeric_limits<real_t>::epsilon() * scale * scale * scale;
+        const double signed_volume = volume.value() / 6;
+        if (!(signed_volume > tolerance) || !std::isfinite(signed_volume))
             throw std::invalid_argument("UnstructuredMesh polyhedron has non-positive or degenerate signed volume.");
-        cell.volume = static_cast<real_t>(volume);
+        cell.volume = SimpleFluid::detail::binary64::checked_scale(signed_volume, -3 * shift);
         for (size_t k = 0; k < 3; ++k)
-            cell.center.component(k) = reference.component(k) + static_cast<real_t>(moment[k] / volume);
+            cell.center.component(k) =
+                std::scalbn(reference.component(k) + (moment[k].value() / volume.value()) / 4, -shift);
         if (!std::isfinite(cell.volume) || !std::isfinite(cell.center.x)
             || !std::isfinite(cell.center.y) || !std::isfinite(cell.center.z))
             throw std::invalid_argument("UnstructuredMesh polyhedral geometry is not finite.");

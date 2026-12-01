@@ -536,16 +536,19 @@ TEST(ReactingMixtureQbmmSubstepping, EmptyStagesPreservePredecessorAndTinySigned
         ASSERT_EQ(event.kind, R::QbmmEventKind::Shrinkage);
         ASSERT_EQ(event.donors.size(), 1u);
         ASSERT_EQ(event.products.size(), 1u);
-        const long double before = event.donors[0].atom.mass_over_scale, after = event.products[0].mass_over_scale;
-        EXPECT_EQ(static_cast<double>(after), std::nextafter(static_cast<double>(before), 0.));
-        const long double dm = (after - before) * event.donors[0].atom.count;
-        const std::array expected{dm * (after + before), dm * (after * after + after * before + before * before)};
+        const double before = event.donors[0].atom.mass_over_scale, after = event.products[0].mass_over_scale;
+        EXPECT_EQ(after, std::nextafter(before, 0.));
+        const double mass_change = (after - before) * event.donors[0].atom.count;
+        // The support changes by one ULP. The derivative at the predecessor
+        // gives the independent first variation of each moment; the ignored
+        // quadratic terms are below this check's relative budget.
+        const std::array expected{2 * before * mass_change, 3 * before * before * mass_change};
         for (size_t k = 0; k < expected.size(); ++k)
         {
-            EXPECT_NEAR(event.moment_change[k + 2], expected[k], 1e-14L * std::abs(expected[k]));
-            EXPECT_NEAR(receipt.event_shape_change[k], expected[k], 1e-14L * std::abs(expected[k]));
+            EXPECT_NEAR(event.moment_change[k + 2], expected[k], 1e-14 * std::abs(expected[k]));
+            EXPECT_NEAR(receipt.event_shape_change[k], expected[k], 1e-14 * std::abs(expected[k]));
             auto corrupted = event;
-            corrupted.moment_change[k + 2] *= .5L;
+            corrupted.moment_change[k + 2] = .5 * static_cast<double>(event.moment_change[k + 2]);
             std::array<R::qbmm_detail::SourceReceiptSum, 2> changes{};
             EXPECT_THROW(R::qbmm_detail::replay_source_event_moments(corrupted, changes), std::invalid_argument);
         }

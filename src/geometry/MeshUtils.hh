@@ -13,16 +13,19 @@
 
 #include "dataclass/typedefs.hh"
 #include "dataclass/vec3.hh"
+#include "geometry/details/GeometryArithmetic.hh"
 #include "utils/debug_check.hh"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <type_traits>
-#include <stdexcept>
 #include <vector>
 
 namespace SimpleFluid
@@ -183,12 +186,52 @@ inline Vec3 tetra_centroid(const Vec3& a, const Vec3& b, const Vec3& c, const Ve
              / static_cast<typename Vec3::scalar_t>(4);
 }
 
+namespace geometry_measure_detail
+{
+namespace Arithmetic = SimpleFluid::detail::geometry_arithmetic;
+
+template<class Point> std::array<int, 3> shifts(std::span<const Point> points)
+{
+    std::array<double, 3> magnitude{};
+    for (const auto& point : points)
+    {
+        magnitude[0] = std::max(magnitude[0], std::abs(static_cast<double>(point.x)));
+        magnitude[1] = std::max(magnitude[1], std::abs(static_cast<double>(point.y)));
+        magnitude[2] = std::max(magnitude[2], std::abs(static_cast<double>(point.z)));
+    }
+    return {Arithmetic::coordinate_shift(magnitude[0]), Arithmetic::coordinate_shift(magnitude[1]),
+        Arithmetic::coordinate_shift(magnitude[2])};
+}
+template<class Point> vec3<double> offset(const Point& point, const Point& origin, const std::array<int, 3>& shift)
+{
+    return {std::scalbn(point.x, shift[0]) - std::scalbn(origin.x, shift[0]),
+        std::scalbn(point.y, shift[1]) - std::scalbn(origin.y, shift[1]),
+        std::scalbn(point.z, shift[2]) - std::scalbn(origin.z, shift[2])};
+}
+
+template<class Point, size_t N>
+real_t tetrahedral_volume(std::span<const Point> points, const std::array<std::array<size_t, 4>, N>& tetrahedra)
+{
+    const auto shift = shifts(points);
+    Arithmetic::Sum volume;
+    for (const auto& tetrahedron : tetrahedra)
+    {
+        const auto& origin = points[tetrahedron[0]];
+        const auto b = offset(points[tetrahedron[1]], origin, shift);
+        const auto c = offset(points[tetrahedron[2]], origin, shift);
+        const auto d = offset(points[tetrahedron[3]], origin, shift);
+        const auto determinant = Arithmetic::scalar_triple_product(b, c, d);
+        Arithmetic::append_scaled(volume, determinant, determinant.value() < 0 ? -1 : 1);
+    }
+    return std::scalbn(volume.value() / 6, -shift[0] - shift[1] - shift[2]);
+}
+} // namespace geometry_measure_detail
+
 /**
  * @brief Estimate hexahedral cell volume using tetrahedral decomposition.
  *
- * Vertex coordinates are first shifted to the hexahedron's first vertex and
- * the tetrahedral fan is accumulated in long double, so meshes placed far
- * from the coordinate origin do not lose cancellation-limited low bits.
+ * Local tetrahedron coordinates and a compensated sum retain the represented
+ * volumes on meshes far from the coordinate origin.
  *
  * @param Vec3 Vector type used for point coordinates.
  * @param x Hexahedral vertex coordinates.
@@ -198,14 +241,6 @@ template <class Vec3>
 inline real_t hex_volume(const std::vector<Vec3>& x)
 {
     CHECK(x.size() >= 8);
-    using long_vec3 = vec3<long double>;
-    auto local = [&](size_t i)
-    {
-        return long_vec3{static_cast<long double>(x[i].x), static_cast<long double>(x[i].y),
-            static_cast<long double>(x[i].z)}
-             - long_vec3{static_cast<long double>(x[0].x), static_cast<long double>(x[0].y),
-                 static_cast<long double>(x[0].z)};
-    };
     constexpr std::array<std::array<size_t, 4>, 5> tetrahedra{{
         {{0, 1, 3, 4}},
         {{1, 2, 3, 6}},
@@ -213,16 +248,7 @@ inline real_t hex_volume(const std::vector<Vec3>& x)
         {{3, 4, 6, 7}},
         {{1, 3, 4, 6}},
     }};
-    long double volume = 0.0L;
-    for (const auto& tetrahedron : tetrahedra)
-    {
-        const auto a = local(tetrahedron[0]);
-        const auto b = local(tetrahedron[1]);
-        const auto c = local(tetrahedron[2]);
-        const auto d = local(tetrahedron[3]);
-        volume += std::abs((b - a).dot((c - a).cross(d - a))) / 6.0L;
-    }
-    return static_cast<real_t>(volume);
+    return geometry_measure_detail::tetrahedral_volume(std::span<const Vec3>(x.data(), 8), tetrahedra);
 }
 
 /**
@@ -276,8 +302,7 @@ inline Vec3 hex_centroid(const std::vector<Vec3>& x)
 /**
  * @brief Estimate wedge cell volume using tetrahedral decomposition.
  *
- * Vertex coordinates are first shifted to the wedge's first vertex and the
- * fan is accumulated in long double, mirroring @ref hex_volume.
+ * The volume uses the shifted, compensated tetrahedral fan in @ref hex_volume.
  *
  * @param Vec3 Vector type used for point coordinates.
  * @param x Wedge vertex coordinates.
@@ -287,29 +312,12 @@ template <class Vec3>
 inline real_t wedge_volume(const std::vector<Vec3>& x)
 {
     CHECK(x.size() >= 6);
-    using long_vec3 = vec3<long double>;
-    auto local = [&](size_t i)
-    {
-        return long_vec3{static_cast<long double>(x[i].x), static_cast<long double>(x[i].y),
-            static_cast<long double>(x[i].z)}
-             - long_vec3{static_cast<long double>(x[0].x), static_cast<long double>(x[0].y),
-                 static_cast<long double>(x[0].z)};
-    };
     constexpr std::array<std::array<size_t, 4>, 3> tetrahedra{{
         {{0, 1, 2, 3}},
         {{1, 2, 4, 3}},
         {{2, 4, 5, 3}},
     }};
-    long double volume = 0.0L;
-    for (const auto& tetrahedron : tetrahedra)
-    {
-        const auto a = local(tetrahedron[0]);
-        const auto b = local(tetrahedron[1]);
-        const auto c = local(tetrahedron[2]);
-        const auto d = local(tetrahedron[3]);
-        volume += std::abs((b - a).dot((c - a).cross(d - a))) / 6.0L;
-    }
-    return static_cast<real_t>(volume);
+    return geometry_measure_detail::tetrahedral_volume(std::span<const Vec3>(x.data(), 6), tetrahedra);
 }
 
 /**
@@ -398,9 +406,8 @@ inline Vec3 face_centroid(const std::vector<Vec3>& x)
 /**
  * @brief Compute the oriented area vector for a face.
  *
- * The fan is anchored at the first vertex (a local origin) and accumulated
- * in long double before one final cast, keeping far-from-origin meshes free
- * of cancellation-limited roundoff in the stored face geometry.
+ * The first vertex anchors the fan. Compensation retains product residuals
+ * when signed triangle contributions cancel.
  *
  * @tparam Vec3 Vector type used for point coordinates.
  * @param x Face vertex coordinates in order.
@@ -410,21 +417,29 @@ template <class Vec3>
 inline Vec3 face_area_vector(const std::vector<Vec3>& x)
 {
     CHECK(x.size() >= 3);
-    vec3<long double> area{};
+    namespace Arithmetic = geometry_measure_detail::Arithmetic;
+    const auto shift = geometry_measure_detail::shifts(std::span<const Vec3>(x));
+    std::array<Arithmetic::Sum, 3> area;
     for (size_t i = 1; i + 1 < x.size(); ++i)
     {
-        const vec3<long double> a{x[i].x - x[0].x, x[i].y - x[0].y, x[i].z - x[0].z};
-        const vec3<long double> b{x[i + 1].x - x[0].x, x[i + 1].y - x[0].y, x[i + 1].z - x[0].z};
-        area = area + a.cross(b) * (0.5L);
+        const auto a = geometry_measure_detail::offset(x[i], x[0], shift);
+        const auto b = geometry_measure_detail::offset(x[i + 1], x[0], shift);
+        for (size_t k = 0; k < 3; ++k)
+        {
+            const size_t first = (k + 1) % 3, second = (k + 2) % 3;
+            SimpleFluid::detail::binary64::append_product(area[k], a.component(first), b.component(second));
+            SimpleFluid::detail::binary64::append_product(area[k], -a.component(second), b.component(first));
+        }
     }
-    return {static_cast<real_t>(area.x), static_cast<real_t>(area.y), static_cast<real_t>(area.z)};
+    return {std::scalbn(area[0].value(), -1 - shift[1] - shift[2]),
+        std::scalbn(area[1].value(), -1 - shift[2] - shift[0]), std::scalbn(area[2].value(), -1 - shift[0] - shift[1])};
 }
 
 /**
  * @brief Signed-fan centroid of a simple planar polygon, including concavity.
  * The caller validates planarity and simplicity. Signed triangle weights are
  * essential: a fan from a concave polygon vertex can extend outside the face.
- * Moments are accumulated in long double around the first-vertex local origin.
+ * Project onto the largest area component to form local centroid weights.
  */
 template <class Vec3>
 inline Vec3 polygon_centroid(const std::vector<Vec3>& x)
@@ -435,17 +450,31 @@ inline Vec3 polygon_centroid(const std::vector<Vec3>& x)
     const auto area = area_vector.norm();
     if (!(area > 0.0) || !std::isfinite(area))
         throw std::invalid_argument("Cannot compute a degenerate polygon centroid.");
-    const auto normal = area_vector / area;
-    vec3<long double> moment{};
+    namespace Arithmetic = geometry_measure_detail::Arithmetic;
+    const std::array magnitudes{std::abs(area_vector.x), std::abs(area_vector.y), std::abs(area_vector.z)};
+    const size_t axis = std::ranges::max_element(magnitudes) - magnitudes.begin();
+    const size_t first = (axis + 1) % 3, second = (axis + 2) % 3;
+    const auto shift = geometry_measure_detail::shifts(std::span<const Vec3>(x));
+    Arithmetic::Sum weight;
+    std::array<Arithmetic::Sum, 3> moment;
     for (size_t i = 1; i + 1 < x.size(); ++i)
     {
-        const vec3<long double> a{x[i].x - x[0].x, x[i].y - x[0].y, x[i].z - x[0].z};
-        const vec3<long double> b{x[i + 1].x - x[0].x, x[i + 1].y - x[0].y, x[i + 1].z - x[0].z};
-        const auto weight = a.cross(b).dot(vec3<long double>{normal.x, normal.y, normal.z}) * (0.5L);
-        moment = moment + (a + b) * (weight / 3.0L);
+        const auto a = geometry_measure_detail::offset(x[i], x[0], shift);
+        const auto b = geometry_measure_detail::offset(x[i + 1], x[0], shift);
+        Arithmetic::Sum triangle;
+        SimpleFluid::detail::binary64::append_product(triangle, a.component(first), b.component(second));
+        SimpleFluid::detail::binary64::append_product(triangle, -a.component(second), b.component(first));
+        weight.append(triangle);
+        for (size_t k = 0; k < 3; ++k)
+        {
+            Arithmetic::append_scaled(moment[k], triangle, a.component(k));
+            Arithmetic::append_scaled(moment[k], triangle, b.component(k));
+        }
     }
-    return x[0] + Vec3{static_cast<real_t>(moment.x / area), static_cast<real_t>(moment.y / area),
-                       static_cast<real_t>(moment.z / area)};
+    const double denominator = 3 * weight.value();
+    return x[0] + Vec3{std::scalbn(moment[0].value() / denominator, -shift[0]),
+                      std::scalbn(moment[1].value() / denominator, -shift[1]),
+                      std::scalbn(moment[2].value() / denominator, -shift[2])};
 }
 
 /**

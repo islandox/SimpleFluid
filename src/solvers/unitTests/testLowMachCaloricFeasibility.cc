@@ -4,6 +4,7 @@
 #include "equations/ReactingThermodynamics.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "solvers/LowMachMixtureSolver.hh"
+#include "utils/CompensatedSum.hh"
 #include "utils/testing_environment.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <Teuchos_DefaultComm.hpp>
@@ -12,6 +13,7 @@
 #include <gtest/gtest.h>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <string>
 
 namespace
@@ -128,25 +130,55 @@ R::CaloricPressureDomain supplied_covolume_domain(const R::CaloricPressureQuery&
     if (query.phases.size() != 1)
         throw std::invalid_argument("Fixture certificate requires one physical phase.");
     const auto& phase = query.phases[0];
-    const long double n = phase.moles[0] + phase.moles[1], v = query.advected_volumes[0],
-                      offset = query.pressure_offsets[0];
     const auto& range = phase.thermodynamics->bounds();
-    const long double coefficient = v - n * b;
-    if (!(coefficient > 0))
+    const double v = query.advected_volumes[0], offset = query.pressure_offsets[0];
+    const double n = phase.moles[0] + phase.moles[1];
+    if (!(std::fma(-n, b, v) > 0.))
         throw std::invalid_argument("Fixture certificate derivative must be positive.");
-    const long double lower =
-        (n * ((cv + gas_constant) * range.minimum_temperature + b * offset) - phase.internal_energy - offset * v) /
-        coefficient;
-    const long double upper =
-        (n * ((cv + gas_constant) * range.maximum_temperature + b * offset) - phase.internal_energy - offset * v) /
-        coefficient;
-    double lo = std::max(query.pressure.lower, static_cast<double>(lower));
-    double hi = std::min(query.pressure.upper, static_cast<double>(upper));
-    if (static_cast<long double>(lo) < lower)
-        lo = std::nextafter(lo, std::numeric_limits<double>::infinity());
-    if (static_cast<long double>(hi) > upper)
-        hi = std::nextafter(hi, -std::numeric_limits<double>::infinity());
-    if (lo > hi)
+
+    // Evaluate U + (p + offset)*(V - n*b) - n*(cv + R)*T
+    // directly, using the analytic constitutive law and original operands.
+    const auto residual = [&](double temperature, double p)
+    {
+        detail::CompensatedSum<double> sum;
+        const auto add_product = [&](double a, double c)
+        {
+            const double product = a * c;
+            sum += product;
+            sum += std::fma(a, c, -product);
+        };
+        const auto add_triple = [&](double a, double c, double d)
+        {
+            const double product = a * c;
+            add_product(product, d);
+            add_product(std::fma(a, c, -product), d);
+        };
+        sum += phase.internal_energy;
+        add_product(p, v);
+        add_product(offset, v);
+        for (const double amount : phase.moles)
+        {
+            add_triple(-amount, b, p);
+            add_triple(-amount, b, offset);
+            add_triple(-amount, cv, temperature);
+            add_triple(-amount, gas_constant, temperature);
+        }
+        return sum.value();
+    };
+    const auto inward = [&](double t, double sign, double outside, double inside)
+    {
+        if (sign * residual(t, inside) < 0.)
+            return std::numeric_limits<double>::quiet_NaN();
+        if (sign * residual(t, outside) >= 0.)
+            return outside;
+        for (double trial = std::midpoint(outside, inside); trial != outside && trial != inside;
+            trial = std::midpoint(outside, inside))
+            (sign * residual(t, trial) < 0. ? outside : inside) = trial;
+        return inside;
+    };
+    const double lo = inward(range.minimum_temperature, 1., query.pressure.lower, query.pressure.upper);
+    const double hi = inward(range.maximum_temperature, -1., query.pressure.upper, query.pressure.lower);
+    if (std::isnan(lo) || std::isnan(hi) || lo > hi)
         return {R::CaloricDomainKnowledge::CertifiedEmpty, std::nullopt};
     return {R::CaloricDomainKnowledge::CertifiedConnected, R::CaloricPressureInterval{lo, hi}};
 }
@@ -226,6 +258,31 @@ TEST(LowMachCaloricFeasibilityTest, ExactlyEmptyPhaseNeverEvaluatesItsEOS)
     EXPECT_EQ(result.knowledge, R::CaloricDomainKnowledge::CertifiedConnected);
     EXPECT_EQ(calls, 0);
 }
+TEST(LowMachCaloricFeasibilityTest, DistinguishesAnEmptyDomainFromAnUnrepresentableRoot)
+{
+    // An absent phase supplies the exact affine equality p + offset = 1.
+    // No EOS contributes to this domain. The interval has two consecutive
+    // binary64 pressures; offsets place the roots exactly on or between them.
+    const double upper = std::nextafter(1., 2.);
+    const R::PhaseThermalState absent{ideal(), {0., 0.}, 0., -1., 0.};
+    const std::vector<R::PhaseThermalState> phases(2, absent);
+    const std::vector<double> volumes(2, 1.);
+    const auto evaluate = [&](const std::vector<double>& offsets)
+    {
+        const auto count = offsets.size();
+        return R::exact_caloric_pressure_domain({std::span(phases).first(count), std::span(volumes).first(count),
+            offsets, {1., upper}, R::PhaseThermalMode::SeparatePhaseTemperatures});
+    };
+
+    const auto endpoint = evaluate({-0x1p-52});
+    ASSERT_EQ(endpoint.knowledge, R::CaloricDomainKnowledge::CertifiedConnected);
+    ASSERT_TRUE(endpoint.interval);
+    EXPECT_EQ(endpoint.interval->lower, upper);
+    EXPECT_EQ(endpoint.interval->upper, upper);
+    EXPECT_EQ(evaluate({-0x1p-53}).knowledge, R::CaloricDomainKnowledge::Unresolved);
+    EXPECT_EQ(evaluate({-0x1p-54, -0x1.8p-53}).knowledge, R::CaloricDomainKnowledge::CertifiedEmpty);
+}
+
 TEST(LowMachCaloricFeasibilityTest, InitiallyInfeasibleAcceptedPressureFindsAlternateAndRetainsReplay)
 {
     for (const auto mode : {R::PhaseThermalMode::Equilibrium, R::PhaseThermalMode::SeparatePhaseTemperatures})

@@ -59,12 +59,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline double qbmm_face_packet(double flux, double tra
     return packet;
 }
 
-SIMPLEFLUID_SOLVERS_LOCAL inline void append_product(BlockSum& sum, double a, double b)
-{
-    const double high = a * b;
-    sum += high;
-    sum += std::fma(a, b, -high);
-}
+using SimpleFluid::detail::binary64::append_product;
 
 SIMPLEFLUID_SOLVERS_LOCAL inline double qbmm_closed_budget_tolerance(int ranks)
 {

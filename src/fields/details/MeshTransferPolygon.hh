@@ -3,13 +3,14 @@
  */
 #pragma once
 
-#include "utils/CompensatedSum.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 
 #include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
 #include <numbers>
+#include <numeric>
 #include <span>
 #include <vector>
 
@@ -17,32 +18,36 @@ namespace SimpleFluid::mesh_transfer_detail
 {
 
 using PolygonPoint = std::array<double, 2>;
-using WidePoint = std::array<long double, 2>;
+namespace binary64 = SimpleFluid::detail::binary64;
+using Sum = SimpleFluid::detail::CompensatedSum<double>;
 
-inline long double cross(WidePoint a, WidePoint b)
+inline double cross(PolygonPoint a, PolygonPoint b)
 {
-    return a[0] * b[1] - a[1] * b[0];
+    Sum result;
+    binary64::append_product(result, a[0], b[1]);
+    binary64::append_product(result, -a[1], b[0]);
+    return result.value();
 }
 
-inline long double dot(WidePoint a, WidePoint b)
+inline double dot(PolygonPoint a, PolygonPoint b)
 {
     return a[0] * b[0] + a[1] * b[1];
 }
 
-inline WidePoint wide(PolygonPoint p) { return {p[0], p[1]}; }
-
 // Translate the shoelace sum to the first vertex to avoid cancellation for
 // small cells far from the origin. This is geometry, never a volume correction.
-inline long double polygon_area(std::span<const PolygonPoint> polygon)
+inline double polygon_area(std::span<const PolygonPoint> polygon)
 {
     if (polygon.size() < 3) return 0;
-    long double twice = 0;
+    Sum twice;
     for (size_t i = 1; i + 1 < polygon.size(); ++i)
-        twice += cross({static_cast<long double>(polygon[i][0]) - polygon[0][0],
-                        static_cast<long double>(polygon[i][1]) - polygon[0][1]},
-                       {static_cast<long double>(polygon[i + 1][0]) - polygon[0][0],
-                        static_cast<long double>(polygon[i + 1][1]) - polygon[0][1]});
-    return twice / 2;
+    {
+        const PolygonPoint a{polygon[i][0] - polygon[0][0], polygon[i][1] - polygon[0][1]};
+        const PolygonPoint b{polygon[i + 1][0] - polygon[0][0], polygon[i + 1][1] - polygon[0][1]};
+        binary64::append_product(twice, a[0], b[1]);
+        binary64::append_product(twice, -a[1], b[0]);
+    }
+    return twice.value() / 2;
 }
 
 inline bool convex_polygon(std::span<const PolygonPoint> polygon)
@@ -54,8 +59,8 @@ inline bool convex_polygon(std::span<const PolygonPoint> polygon)
     {
         for (size_t j = 0; j < i; ++j)
             if (polygon[i] == polygon[j]) return false;
-        const auto a = wide(polygon[i]), b = wide(polygon[(i + 1) % polygon.size()]);
-        const WidePoint edge{b[0] - a[0], b[1] - a[1]};
+        const auto a = polygon[i], b = polygon[(i + 1) % polygon.size()];
+        const PolygonPoint edge{b[0] - a[0], b[1] - a[1]};
         if (!(dot(edge, edge) > 0)) return false;
         for (size_t j = 0; j < polygon.size(); ++j)
         {
@@ -63,8 +68,7 @@ inline bool convex_polygon(std::span<const PolygonPoint> polygon)
             // Fused multiply-subtract can round cross(edge, edge) below zero.
             if (j == i || j == (i + 1) % polygon.size()) continue;
             const auto vertex = polygon[j];
-            const WidePoint displacement{static_cast<long double>(vertex[0]) - a[0],
-                                         static_cast<long double>(vertex[1]) - a[1]};
+            const PolygonPoint displacement{vertex[0] - a[0], vertex[1] - a[1]};
             if (cross(edge, displacement) < 0) return false;
         }
     }
@@ -73,30 +77,31 @@ inline bool convex_polygon(std::span<const PolygonPoint> polygon)
 
 inline std::array<double, 2> polygon_radial_bounds(std::span<const PolygonPoint> polygon)
 {
-    long double lower2 = std::numeric_limits<long double>::infinity(), upper2 = 0;
+    double lower = std::numeric_limits<double>::infinity(), upper = 0;
     bool contains_origin = true;
     for (size_t i = 0; i < polygon.size(); ++i)
     {
-        const auto a = wide(polygon[i]), b = wide(polygon[(i + 1) % polygon.size()]);
-        const WidePoint edge{b[0] - a[0], b[1] - a[1]};
-        const long double t = std::clamp(-dot(a, edge) / dot(edge, edge), 0.0L, 1.0L);
-        const WidePoint closest{a[0] + t * edge[0], a[1] + t * edge[1]};
-        lower2 = std::min(lower2, dot(closest, closest));
-        upper2 = std::max(upper2, dot(a, a));
+        const auto a = polygon[i], b = polygon[(i + 1) % polygon.size()];
+        const PolygonPoint edge{b[0] - a[0], b[1] - a[1]};
+        const double t = std::clamp(-dot(a, edge) / dot(edge, edge), 0.0, 1.0);
+        const double nearest =
+            t <= 0. ? std::hypot(a[0], a[1])
+                    : (t >= 1. ? std::hypot(b[0], b[1]) : std::abs(cross(a, b)) / std::hypot(edge[0], edge[1]));
+        lower = std::min(lower, nearest);
+        upper = std::max(upper, std::hypot(a[0], a[1]));
         contains_origin = contains_origin && cross(a, b) >= 0;
     }
     // Search bounds must enclose the represented polygon despite narrowing.
-    const double lower = contains_origin ? 0 : static_cast<double>(std::sqrt(lower2));
-    const double upper = static_cast<double>(std::sqrt(upper2));
+    if (contains_origin)
+        lower = 0.;
     return {std::max(0.0, std::nextafter(lower, -std::numeric_limits<double>::infinity())),
             std::nextafter(upper, std::numeric_limits<double>::infinity())};
 }
 
 // Intersect a convex polygon with the half-plane cross(ray,p)*side >= 0.
-inline std::vector<WidePoint> clip_ray(std::span<const WidePoint> polygon,
-                                     WidePoint ray, long double side)
+inline std::vector<PolygonPoint> clip_ray(std::span<const PolygonPoint> polygon, PolygonPoint ray, double side)
 {
-    std::vector<WidePoint> result;
+    std::vector<PolygonPoint> result;
     if (polygon.empty()) return result;
     result.reserve(polygon.size() + 1);
     auto a = polygon.back();
@@ -107,8 +112,10 @@ inline std::vector<WidePoint> clip_ray(std::span<const WidePoint> polygon,
         if ((da < 0) != (db < 0))
         {
             const auto fraction = da / (da - db);
-            result.push_back({a[0] + fraction * (b[0] - a[0]),
-                              a[1] + fraction * (b[1] - a[1])});
+            // The crossing lies on the represented ray. Retain that
+            // constraint explicitly, especially for a very narrow wedge.
+            const double along = std::lerp(dot(ray, a), dot(ray, b), fraction);
+            result.push_back({along * ray[0], along * ray[1]});
         }
         if (db >= 0) result.push_back(b);
         a = b;
@@ -117,58 +124,67 @@ inline std::vector<WidePoint> clip_ray(std::span<const WidePoint> polygon,
     return result;
 }
 
-// Signed intersection area of the origin-edge triangle and a centered disk.
-// Split at exact line/circle roots, then integrate either the straight chord
-// (inside the disk) or the circular arc (outside). No polygonal circle proxy.
-inline long double disk_edge_area(WidePoint a, WidePoint b, long double radius)
+// Intersect an origin-edge triangle with both disks on the same line
+// intervals. Subtract the signed contributions before summing any polygon.
+// In particular, an interval outside both disks has one common arc angle.
+inline void annular_edge_area(
+    PolygonPoint a, PolygonPoint b, double inner, double outer, Sum& area, Sum& uncertain_magnitude)
 {
-    const WidePoint delta{b[0] - a[0], b[1] - a[1]};
-    const auto aa = dot(delta, delta);
-    if (!(aa > 0)) return 0;
-    const auto ab = dot(a, delta), rr = radius * radius;
-    const auto discriminant = ab * ab - aa * (dot(a, a) - rr);
-    std::array<long double, 4> cuts{0, 1, 0, 0};
+    const PolygonPoint delta{b[0] - a[0], b[1] - a[1]};
+    const double aa = dot(delta, delta);
+    if (!(aa > 0))
+        return;
+    const double ab = dot(a, delta), edge_cross = cross(a, b);
+    std::array<double, 6> cuts{0., 1.};
     size_t count = 2;
-    if (discriminant > 0)
+    const auto append_roots = [&](double radius)
     {
-        const auto root = std::sqrt(discriminant);
-        // Stable quadratic roots avoid subtracting nearly equal values when
-        // an endpoint is close to the circle. Their product is c/a.
-        const auto q = -ab - std::copysign(root, ab);
-        const std::array<long double, 2> roots{
-            q / aa, q == 0 ? -ab / aa : (dot(a, a) - rr) / q};
-        for (const auto t : roots)
-            if (t > 0 && t < 1) cuts[count++] = t;
-    }
+        if (radius == 0.)
+            return;
+        const double rr = radius * radius;
+        Sum discriminant;
+        binary64::append_product(discriminant, aa, rr);
+        binary64::append_product(discriminant, -edge_cross, edge_cross);
+        if (discriminant.value() <= 0.)
+            return;
+        const double root = std::sqrt(discriminant.value());
+        const double q = -ab - std::copysign(root, ab);
+        const double norm_a = std::hypot(a[0], a[1]);
+        const double c = (norm_a - radius) * (norm_a + radius);
+        for (const double t : {q / aa, q == 0. ? -ab / aa : c / q})
+            if (t > 0. && t < 1.)
+                cuts[count++] = t;
+    };
+    append_roots(inner);
+    append_roots(outer);
     std::sort(cuts.begin(), cuts.begin() + count);
-    long double result = 0;
+    const double annulus = (outer - inner) * (outer + inner);
     for (size_t i = 1; i < count; ++i)
     {
-        const auto t0 = cuts[i - 1], t1 = cuts[i];
-        if (!(t1 > t0)) continue;
-        const WidePoint p{a[0] + t0 * delta[0], a[1] + t0 * delta[1]};
-        const WidePoint q{a[0] + t1 * delta[0], a[1] + t1 * delta[1]};
-        const auto middle = (t0 + t1) / 2;
-        const WidePoint m{a[0] + middle * delta[0], a[1] + middle * delta[1]};
-        // A tangency at the midpoint has zero discriminant and no interior
-        // segment: its contribution follows the arc, not the straight chord.
-        result += dot(m, m) < rr ? cross(p, q) / 2
-                                 : rr * std::atan2(cross(p, q), dot(p, q)) / 2;
+        const double t0 = cuts[i - 1], t1 = cuts[i], width = t1 - t0;
+        if (!(width > 0))
+            continue;
+        const double middle = std::midpoint(t0, t1);
+        const PolygonPoint m{std::lerp(a[0], b[0], middle), std::lerp(a[1], b[1], middle)};
+        const double radius = std::hypot(m[0], m[1]);
+        if (radius < inner)
+            continue;
+        const PolygonPoint p{std::lerp(a[0], b[0], t0), std::lerp(a[1], b[1], t0)};
+        const PolygonPoint q{std::lerp(a[0], b[0], t1), std::lerp(a[1], b[1], t1)};
+        const double chord = width * edge_cross;
+        const double angle = std::atan2(chord, dot(p, q));
+        if (radius >= outer)
+        {
+            binary64::append_product(area, .5 * annulus, angle);
+            uncertain_magnitude += .5 * annulus * std::abs(angle);
+        }
+        else
+        {
+            binary64::append_product(area, .5 * width, edge_cross);
+            binary64::append_product(area, -.5 * inner * inner, angle);
+            uncertain_magnitude += .5 * (std::abs(chord) + inner * inner * std::abs(angle));
+        }
     }
-    return result;
-}
-
-inline long double disk_polygon_area(std::span<const WidePoint> polygon,
-                                     long double radius)
-{
-    if (!(radius > 0) || polygon.size() < 3) return 0;
-    SimpleFluid::detail::CompensatedSum<long double> sum;
-    for (size_t i = 0; i < polygon.size(); ++i)
-    {
-        const auto term = disk_edge_area(polygon[i], polygon[(i + 1) % polygon.size()], radius);
-        sum += term;
-    }
-    return sum.value();
 }
 
 inline double polygon_sector_area(std::span<const PolygonPoint> polygon,
@@ -176,30 +192,51 @@ inline double polygon_sector_area(std::span<const PolygonPoint> polygon,
                                   double angle, double width)
 {
     if (!(outer > inner) || !(width > 0)) return 0;
-    std::vector<WidePoint> original;
-    original.reserve(polygon.size());
-    for (const auto point : polygon) original.push_back(wide(point));
-    long double result = 0;
-    long double lower = angle, remaining = width;
-    // A sector wider than pi is nonconvex. Its <=pi wedges have disjoint
-    // interiors and can each be clipped with two oriented half-planes.
-    while (remaining > 0)
+    Sum result, magnitude;
+    const auto add_polygon = [&](std::span<const PolygonPoint> clipped)
     {
-        const auto span = std::min(remaining, std::numbers::pi_v<long double>);
-        const auto upper = lower + span;
-        auto clipped = clip_ray(original, {std::cos(lower), std::sin(lower)}, 1);
-        clipped = clip_ray(clipped, {std::cos(upper), std::sin(upper)}, -1);
-        result += disk_polygon_area(clipped, outer) - disk_polygon_area(clipped, inner);
-        remaining -= span;
-        lower = upper;
+        for (size_t i = 0; i < clipped.size(); ++i)
+            annular_edge_area(clipped[i], clipped[(i + 1) % clipped.size()], inner, outer, result, magnitude);
+    };
+    constexpr double pi = std::numbers::pi_v<double>;
+    if (width == 2 * pi)
+        add_polygon(polygon);
+    else
+    {
+        double lower = angle, remaining = width;
+        // Wider sectors are the union of disjoint convex wedges.
+        while (remaining > 0)
+        {
+            const double span = std::min(remaining, pi);
+            const double cosine = std::cos(lower), sine = std::sin(lower);
+            std::vector<PolygonPoint> local;
+            local.reserve(polygon.size());
+            for (const auto point : polygon)
+            {
+                Sum radial, transverse;
+                binary64::append_product(radial, cosine, point[0]);
+                binary64::append_product(radial, sine, point[1]);
+                binary64::append_product(transverse, cosine, point[1]);
+                binary64::append_product(transverse, -sine, point[0]);
+                local.push_back({radial.value(), transverse.value()});
+            }
+            // Rotate into the starting ray's frame so the closing ray is
+            // formed from the width itself. Lower+span can round to lower.
+            auto clipped = clip_ray(local, {1., 0.}, 1.);
+            const PolygonPoint closing =
+                span == pi ? PolygonPoint{-1., 0.} : PolygonPoint{std::cos(span), std::sin(span)};
+            clipped = clip_ray(clipped, closing, -1.);
+            add_polygon(clipped);
+            remaining -= span;
+            lower += span;
+        }
     }
-    // An empty intersection can leave a signed cancellation residual in the
-    // circular edge integrals. Bound this geometry roundoff explicitly; a
-    // larger negative result remains visible and fails collective validation.
-    const auto roundoff = 64 * std::numeric_limits<long double>::epsilon()
-        * static_cast<long double>(outer) * outer * (polygon.size() + 4);
-    if (result < 0 && result >= -roundoff) result = 0;
-    return static_cast<double>(result);
+    // Bound signed cancellation from rounded intersections, chord products
+    // and arc angles against their actual operands. Shared arcs contribute
+    // only the factored annular area to this magnitude.
+    const double roundoff = 32 * std::numeric_limits<double>::epsilon() * magnitude.value();
+    const double area = result.value();
+    return area < 0. && area >= -roundoff ? 0. : area;
 }
 
 } // namespace SimpleFluid::mesh_transfer_detail

@@ -2,7 +2,6 @@
 #include "ConditionedThermalTestSupport.hh"
 #include "equations/QbmmCapillaryThermodynamics.hh"
 #include "utils/testing_environment.hh"
-#include "utils/testing_long_double.hh"
 #include <gtest/gtest.h>
 #include <numbers>
 #include <numeric>
@@ -49,7 +48,8 @@ TEST(PressureConditionedThermalTest, CurvedEnthalpySharesEachTrialPointAndResolv
             if (expected == 1. || expected == 5.)
                 EXPECT_EQ(result.phases[0].temperature, expected);
             else
-                EXPECT_NEAR(result.phases[0].temperature, expected, 8 * std::numeric_limits<double>::epsilon() * expected);
+                EXPECT_NEAR(
+                    result.phases[0].temperature, expected, 8 * std::numeric_limits<double>::epsilon() * expected);
             EXPECT_NEAR(result.phases[0].internal_energy, h - 1., 16 * std::numeric_limits<double>::epsilon() * h);
             EXPECT_EQ(result.total_volume, 1.);
             EXPECT_EQ(result.pressure_work, 0.);
@@ -162,7 +162,7 @@ TEST(PressureConditionedThermalTest, PerSpeciesCaloricReferenceShiftsPreservePhy
 TEST(PressureConditionedThermalTest, RawLargeStaticCancellationRetainsIndependentFiniteHeatBeforeDynamicNarrowing)
 {
     Fixture f;
-    const auto plan = R::compile_interphase_plan(f.configuration, f.before, {{0}}, {{1e20L, -1e20L, 10}, {}, {}}, {10});
+    const auto plan = R::compile_interphase_plan(f.configuration, f.before, {{0}}, {{1e20, 10, -1e20}, {}, {}}, {10});
     const auto result = f.evaluate(plan, p_old);
     const double applied = std::accumulate(result.applied_phase_energy.begin(), result.applied_phase_energy.end(), 0.);
     EXPECT_NEAR(applied, 10, 2e-8);
@@ -506,8 +506,7 @@ TEST(PressureConditionedThermalTest, RawPredecessorDebitSurvivesCompilationAndPr
     configuration.phase_enthalpy = {partial, nullptr, nullptr};
     const auto shared = std::make_shared<const R::InterphaseConfiguration>(configuration);
     const std::vector<R::PhaseThermalState> before{
-        {f.gas, {1e20, 0}, p_old, 1e20 * cv * T0, T0}, {f.gas, {0, 0}, p_old, 0, 0},
-        {f.gas, {0, 0}, p_old, 0, 0}};
+        {f.gas, {1e20, 0}, p_old, 1e20 * cv * T0, T0}, {f.gas, {0, 0}, p_old, 0, 0}, {f.gas, {0, 0}, p_old, 0, 0}};
     std::vector<std::vector<std::array<long double, 2>>> raw(3, std::vector<std::array<long double, 2>>(2));
     raw[0][0] = {1e20, -1};
     EXPECT_THROW(
@@ -519,8 +518,7 @@ TEST(PressureConditionedThermalTest, RawPredecessorDebitSurvivesCompilationAndPr
     auto templates = before;
     for (std::size_t a = 0; a < templates.size(); ++a)
         templates[a].moles = forged.final_moles[a];
-    const std::vector<double> energy{1e20 * cv * T0, 0, 0},
-        volume{1e20 * gas_constant * T0 / p_old, 0, 0};
+    const std::vector<double> energy{1e20 * cv * T0, 0, 0}, volume{1e20 * gas_constant * T0 / p_old, 0, 0};
     EXPECT_THROW((void) R::interphase_pressure_bounds(forged, templates), std::invalid_argument);
     EXPECT_THROW((void) R::evaluate_pressure_conditioned_thermal(
                      forged, templates, energy, volume, p_old, R::PhaseThermalMode::Equilibrium),
@@ -536,12 +534,11 @@ TEST(PressureConditionedThermalTest, RawPredecessorCreditFundsHighAndCorrectionO
             [](double t, double, std::span<const double>)
             { return R::PartialMolarEnthalpyPoint{{cp * t, cp * t}, {cp, cp}, {0, 0}}; }});
     configuration.phase_enthalpy = {partial, nullptr, nullptr};
-    configuration.stages = {{"joint predecessor funding", R::InterphaseStageKind::Material,
-        {{44, 0, 1}, {44, 0, 2}}, {}}};
+    configuration.stages = {
+        {"joint predecessor funding", R::InterphaseStageKind::Material, {{44, 0, 1}, {44, 0, 2}}, {}}};
     const auto shared = std::make_shared<const R::InterphaseConfiguration>(configuration);
     const std::vector<R::PhaseThermalState> before{
-        {f.gas, {1e20, 0}, p_old, 1e20 * cv * T0, T0}, {f.gas, {0, 0}, p_old, 0, 0},
-        {f.gas, {0, 0}, p_old, 0, 0}};
+        {f.gas, {1e20, 0}, p_old, 1e20 * cv * T0, T0}, {f.gas, {0, 0}, p_old, 0, 0}, {f.gas, {0, 0}, p_old, 0, 0}};
     std::vector<std::vector<std::array<long double, 2>>> raw(3, std::vector<std::array<long double, 2>>(2));
     raw[0][0] = {1e20, 1};
     EXPECT_THROW(
@@ -551,8 +548,7 @@ TEST(PressureConditionedThermalTest, RawPredecessorCreditFundsHighAndCorrectionO
     auto templates = before;
     for (std::size_t a = 0; a < templates.size(); ++a)
         templates[a].moles = plan.final_moles[a];
-    const std::vector<double> energy{1e20 * cv * T0, 0, 0},
-        volume{1e20 * gas_constant * T0 / p_old, 0, 0};
+    const std::vector<double> energy{1e20 * cv * T0, 0, 0}, volume{1e20 * gas_constant * T0 / p_old, 0, 0};
     const auto evaluated = R::evaluate_pressure_conditioned_thermal(
         plan, templates, energy, volume, p_old, R::PhaseThermalMode::Equilibrium);
     EXPECT_DOUBLE_EQ(evaluated.phases[2].moles[0], 1);
@@ -757,7 +753,6 @@ struct CapillaryReplayCase
 
 TEST(PressureConditionedThermalTest, CapillaryNonidealNodeTransfersUsePredecessorAndUncompressedProductPressures)
 {
-    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     using F = CapillaryReplayCase;
     for (double shift : {0., 50000.})
     {
@@ -821,7 +816,6 @@ TEST(PressureConditionedThermalTest, CapillaryNonidealNodeTransfersUsePredecesso
 
 TEST(PressureConditionedThermalTest, CapillaryCompleteDisappearanceRedistributesOnlyAnalyticSignedResidual)
 {
-    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     using F = CapillaryReplayCase;
     F f(50000);
     const auto q = F::represented_donors();
@@ -862,7 +856,6 @@ TEST(PressureConditionedThermalTest, CapillaryCompleteDisappearanceRedistributes
 
 TEST(PressureConditionedThermalTest, CapillaryCompleteExternalDisappearanceRequiresDeclaredEnergyToCloseDonor)
 {
-    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     using F = CapillaryReplayCase;
     F f(50000);
     const auto q = F::represented_donors();

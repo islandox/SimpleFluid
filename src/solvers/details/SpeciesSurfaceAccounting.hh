@@ -4,6 +4,7 @@
 #pragma once
 #include "equations/SpeciesInventoryHistory.hh"
 #include "solvers/PlanarFreeSurfaceModel.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 #include <cmath>
 #include <limits>
 #include <span>
@@ -11,18 +12,21 @@
 
 namespace SimpleFluid::detail::surface_species
 {
-using Sum = ::SimpleFluid::detail::CompensatedSum<long double>;
+using binary64::Sum;
 SIMPLEFLUID_SOLVERS_LOCAL inline void require(bool valid, const char* message)
 {
     if (!valid)
         throw std::invalid_argument(message);
 }
-SIMPLEFLUID_SOLVERS_LOCAL inline double narrow(long double value)
+SIMPLEFLUID_SOLVERS_LOCAL inline double narrow(double value)
 {
-    const double stored = static_cast<double>(value);
-    require(std::isfinite(value) && std::isfinite(stored) && (value == 0 || stored != 0),
-        "Species surface amount is not representable.");
-    return stored;
+    require(std::isfinite(value), "Species surface amount is not representable.");
+    return value;
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL inline void add(GasMoleSums& sums, const std::string& name, double term)
+{
+    narrow(binary64::add_to_storage_sum(sums[name], term));
 }
 struct SIMPLEFLUID_SOLVERS_LOCAL Accounting
 {
@@ -50,10 +54,10 @@ struct SIMPLEFLUID_SOLVERS_LOCAL Accounting
             require(initial.contains(species.name) && std::isfinite(initial.at(species.name)) &&
                         initial.at(species.name) >= 0,
                 "Incomplete initial gas-subset inventory.");
-            production[species.name] += 0;
-            consumption[species.name] += 0;
-            net_source[species.name] += 0;
-            dissolved_outflow[species.name] += 0;
+            production.try_emplace(species.name);
+            consumption.try_emplace(species.name);
+            net_source.try_emplace(species.name);
+            dissolved_outflow.try_emplace(species.name);
         }
     }
     void require_before_advance(const Reacting::SpeciesEventReceipt& accepted, double clock) const
@@ -65,7 +69,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL Accounting
     {
         GasMolesBySpecies result;
         for (const auto& [name, sum] : sums)
-            result[name] = narrow(sum.value());
+            result[name] = narrow(binary64::storage_sum(sum.components()).value());
         return result;
     }
 
@@ -93,12 +97,12 @@ struct SIMPLEFLUID_SOLVERS_LOCAL Accounting
             const auto& definition = catalog.species().at(catalog.index(event.species));
             if (event.phase == Reacting::SpeciesPhase::Liquid)
                 continue;
-            result.production[definition.name] += event.chemical_production;
-            result.production[definition.name] += event.external_supply;
-            result.production[definition.name] += event.interphase_inflow;
-            result.consumption[definition.name] += event.chemical_consumption;
-            result.consumption[definition.name] += event.external_withdrawal;
-            result.consumption[definition.name] += event.interphase_outflow;
+            add(result.production, definition.name, event.chemical_production);
+            add(result.production, definition.name, event.external_supply);
+            add(result.production, definition.name, event.interphase_inflow);
+            add(result.consumption, definition.name, event.chemical_consumption);
+            add(result.consumption, definition.name, event.external_withdrawal);
+            add(result.consumption, definition.name, event.interphase_outflow);
         }
         require(subsets.size() == catalog.species().size(), "Missing signed accepted subset source budget.");
         for (std::size_t s = 0; s < subsets.size(); ++s)
@@ -108,10 +112,10 @@ struct SIMPLEFLUID_SOLVERS_LOCAL Accounting
             require(source.species == definition.id && std::isfinite(source.gas_source_moles) &&
                         std::isfinite(source.solution_source_moles),
                 "Foreign signed source subset schema.");
-            result.net_source[definition.name] += source.gas_source_moles;
-            mass_change += static_cast<long double>(source.solution_source_moles) * definition.molarMass;
+            add(result.net_source, definition.name, source.gas_source_moles);
+            binary64::append_product(mass_change, source.solution_source_moles, definition.molarMass);
         }
-        GasMoleSums escaped;
+        std::map<std::string, Sum> escaped;
         for (const auto& event : escape)
         {
             const auto& definition = catalog.species().at(catalog.index(event.species));
@@ -120,7 +124,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL Accounting
             if (event.phase == Reacting::SpeciesPhase::Dissolved || event.phase == Reacting::SpeciesPhase::Liquid)
                 mass_outflow += event.mass;
             if (event.phase == Reacting::SpeciesPhase::Dissolved)
-                result.dissolved_outflow[definition.name] += event.moles;
+                add(result.dissolved_outflow, definition.name, event.moles);
             else if (event.phase == Reacting::SpeciesPhase::Resolved ||
                      event.phase == Reacting::SpeciesPhase::Dispersed)
                 escaped[definition.name] += event.moles;

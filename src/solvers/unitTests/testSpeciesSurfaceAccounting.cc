@@ -151,7 +151,7 @@ TEST(SpeciesSurfaceAccountingTest, RepeatedSubUlpVentedEventsSurviveSurfaceRepla
         update.gas.net_source_moles->at("G_A") = (i + 1) * event;
         surface.update(update);
     }
-    const auto expected = static_cast<double>(.5L + 256.L * event);
+    const auto expected = std::fma(256., event, .5);
     EXPECT_DOUBLE_EQ(surface.diagnostics().vented_gas_moles.at("G_A"), expected);
     EXPECT_DOUBLE_EQ(surface.committedEscapedMoles().at("G_A"), expected);
     surface.restore(saved);
