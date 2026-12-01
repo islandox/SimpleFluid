@@ -9,6 +9,8 @@
  *
  */
 #pragma once
+
+#include "equations/EqmomMoments.hh"
 #include "utils/export_helper.hh"
 
 #include "geometry/MeshConcepts.hh"
@@ -198,6 +200,8 @@ public:
     const field_type& liquid_mass_density() const noexcept { return d_species_liquid_mass; }
     const field_type& pure_liquid_density() const noexcept { return d_species_liquid_density; }
     scalar_type liquid_volume(local_ordinal_type cell) const { return d_alpha_l.value(cell) * d_mesh->cell_volume(cell); }
+    /** Accepted compact shape in owned-cell order, empty for finite populations. */
+    [[nodiscard]] std::span<const Reacting::EqmomCompactShapeState> eqmom_shapes() const noexcept;
     /** Opaque complete model snapshot for an ALE outer-step transaction. */
     class StateSnapshot
     {
@@ -209,6 +213,7 @@ public:
         std::vector<Reacting::SpeciesSourceLedger> d_species_sources, d_species_populations, d_species_escapes;
         Reacting::history_detail::State d_species_history;
         std::vector<Reacting::BoussAcceptedReceipt> d_bouss_receipts;
+        std::vector<Reacting::EqmomCompactShapeState> d_eqmom_shapes;
         Reacting::SpeciesEventReceipt d_species_event_receipt;
         Reacting::PopulationNumberEscapeReceipt d_population_escape_receipt;
         std::vector<std::vector<scalar_type>> d_fields;
@@ -663,6 +668,11 @@ private:
     };
 
     std::vector<SpeciesFieldBundle> d_species_fields;
+    std::vector<Reacting::EqmomCompactShapeState> d_eqmom_shapes;
+    // The flow owner supplies one borrowed geometry preview during an ALE trial.
+    std::function<void(std::span<const Reacting::CellSpeciesState>, std::span<const double>,
+        std::span<const real_t>, field_type&)> d_eqmom_transport;
+    std::span<std::vector<double>> d_eqmom_source_schedule; ///< One trial's chronological source grid per owner.
     std::vector<std::unique_ptr<field_type>> d_additional_population_numbers;
     std::vector<std::unique_ptr<field_type>> d_bouss_diagnostics;
     std::vector<std::unique_ptr<field_type>> d_population_volume_fractions, d_population_slip_fields;

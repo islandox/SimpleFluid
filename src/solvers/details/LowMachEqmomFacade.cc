@@ -4,7 +4,6 @@
 #include "equations/CollectiveValidation.hh"
 #include "solvers/details/LowMachEqmomFacade.hh"
 #include "solvers/details/LowMachEqmomPlanarMotion.hh"
-#include "solvers/details/LowMachEqmomTransport.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <algorithm>
@@ -288,6 +287,8 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<unsigned char> select_escape_cap(const Eqm
             name_size = checked_eqmom_count(boundary.size());
             name.assign(boundary.begin(), boundary.end());
         });
+    collective_detail::require_uniform_value(mesh, static_cast<int>(axis), "EQMOM planar escape axis");
+    collective_detail::require_uniform_value(mesh, surface, "EQMOM planar escape surface");
     collective_detail::require_uniform_value(mesh, name_size, "EQMOM planar escape boundary name size");
     const auto& comm = *mesh.owned_cell_map()->getComm();
     Teuchos::broadcast(comm, 0, name_size, name.data());
@@ -325,6 +326,65 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<unsigned char> select_escape_cap(const Eqm
     Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, 1, &local_count, &global_count);
     require(global_count > 0, "EQMOM planar escape requires at least one owned cap face globally.");
     return selected;
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL std::vector<double> prepare_planar_transport(const EqmomMesh& mesh,
+    const EqmomSolverState& state, const EqmomSolverOptions& options, bool escape)
+{
+    std::vector<double> accepted_material_volumes;
+    collective_detail::collective_local_validation(mesh, "EQMOM planar accepted material volume",
+        [&]
+        {
+            if (escape)
+            {
+                const bool kinetic_drift = options.scheme == EqmomTransportScheme::KineticEuler &&
+                                           (options.slip || options.use_supplied_drift);
+                const bool linear_drift = (options.scheme == EqmomTransportScheme::RealizableLinearSSPRK2 ||
+                                              options.scheme == EqmomTransportScheme::TvdMc) &&
+                                          options.use_supplied_drift;
+                require((kinetic_drift || linear_drift) && !state.binding.surface_tension,
+                    "EQMOM planar escape requires kinetic slip or SSPRK2 supplied drift and a capillary-free family.");
+            }
+            const auto native = private_state(state);
+            accepted_material_volumes.reserve(native.cells.size());
+            for (const auto& cell : native.cells)
+                accepted_material_volumes.push_back(recover_eqmom_cell(native, cell).volume_m3);
+        });
+    return accepted_material_volumes;
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportResult transport_planar(const EqmomFaceField& absolute_carrier,
+    const EqmomSolverState& state, const FVM::ALEControlVolumeState& ale,
+    const EqmomPlanarTransportGeometry& old_geometry, double duration, const EqmomSolverOptions& options,
+    std::span<const double> accepted_material_volumes, bool split_carrier_material_volume = false)
+{
+    const auto& mesh = absolute_carrier.mesh();
+    ale.validate(mesh, duration);
+    std::optional<EqmomFaceField> relative;
+    collective_detail::collective_local_validation(mesh, "EQMOM relative carrier field allocation",
+        [&] { relative.emplace(absolute_carrier.mesh_ptr(), "eqmom_relative_carrier", false); });
+    collective_detail::collective_local_validation(mesh, "EQMOM canonical mesh-relative carrier flux",
+        [&]
+        {
+            require(old_geometry.mesh == &mesh && old_geometry.epoch == ale.old_geometry_epoch(),
+                "EQMOM accepted face geometry must match the origin of the live motion trial.");
+            const auto q = absolute_carrier.owned_read_view();
+            const auto relative_flux = relative->owned_write_view();
+            for (const auto f : absolute_carrier.owned_face_ids())
+            {
+                const double rate = std::fma(-1., ale.face_mesh_fluxes()[f], q(absolute_carrier.owned_row(f), 0));
+                require(std::isfinite(rate), "EQMOM planar relative flux is unrepresentable.");
+                relative_flux(relative->owned_row(f), 0) = rate;
+            }
+        });
+    relative->sync_ghosts();
+    std::optional<std::span<const unsigned char>> escape_faces;
+    if (old_geometry.escape_faces)
+        escape_faces.emplace(*old_geometry.escape_faces);
+    const bool axial_kinetic = old_geometry.axis == 2 && options.scheme == EqmomTransportScheme::KineticEuler;
+    const EqmomPlanarContext planar{ale, old_geometry.faces, accepted_material_volumes, escape_faces,
+        &absolute_carrier, split_carrier_material_volume, axial_kinetic};
+    return transport(*relative, state, duration, options, &planar);
 }
 } // namespace
 
@@ -376,70 +436,75 @@ EqmomAdvancementResult advance_fixed(
     return result;
 }
 
+EqmomPlanarTransportGeometry capture_planar_transport_geometry(const EqmomFaceField& face_layout, std::size_t axis,
+    double accepted_surface, std::optional<std::string_view> top_boundary)
+{
+    const auto& mesh = face_layout.mesh();
+    collective_detail::require_uniform_value(
+        mesh, static_cast<int>(top_boundary.has_value()), "EQMOM planar escape mode");
+    EqmomPlanarTransportGeometry old_geometry;
+    collective_detail::collective_local_validation(mesh, "EQMOM accepted planar face geometry",
+        [&]
+        {
+            old_geometry.mesh = &mesh;
+            old_geometry.epoch = mesh.geometry_epoch();
+            old_geometry.axis = axis;
+            old_geometry.faces = capture_eqmom_planar_faces(mesh);
+        });
+    if (top_boundary)
+    {
+        old_geometry.escape_faces =
+            select_escape_cap(face_layout, *top_boundary, axis, accepted_surface, old_geometry.top_face_rows);
+    }
+    return old_geometry;
+}
+
+EqmomPlanarTransportPreview preview_planar_transport(const EqmomFaceField& absolute_carrier,
+    const EqmomSolverState& state, const FVM::ALEControlVolumeState& ale,
+    const EqmomPlanarTransportGeometry& old_geometry, double duration_s, const EqmomSolverOptions& options,
+    bool split_carrier_material_volume)
+{
+    const auto& mesh = absolute_carrier.mesh();
+    require_advance(mesh, state, duration_s, options, true);
+    collective_detail::require_uniform_value(
+        mesh, static_cast<int>(split_carrier_material_volume), "EQMOM planar carrier material-volume split");
+    require(!split_carrier_material_volume || options.scheme == EqmomTransportScheme::KineticEuler,
+        "The EQMOM planar carrier material-volume split requires KineticEuler.");
+    const auto volumes = prepare_planar_transport(mesh, state, options, old_geometry.escape_faces.has_value());
+    auto candidate = transport_planar(
+        absolute_carrier, state, ale, old_geometry, duration_s, options, volumes, split_carrier_material_volume);
+    EqmomPlanarTransportPreview preview;
+    collective_detail::collective_local_validation(mesh, "EQMOM planar transport preview publication",
+        [&] { preview = {std::move(candidate), old_geometry.top_face_rows}; });
+    return preview;
+}
+
 EqmomPlanarEscapeResult advance_planar(const EqmomFaceField& absolute_carrier, const EqmomSolverState& state,
     EqmomPlanarMotion& motion, double target_surface, double duration_s, const EqmomSolverOptions& options,
     std::optional<std::string_view> top_boundary)
 {
     const auto& mesh = absolute_carrier.mesh();
     require_advance(mesh, state, duration_s, options, true);
-    collective_detail::require_uniform_value(
-        mesh, static_cast<int>(top_boundary.has_value()), "EQMOM planar escape mode");
     EqmomPlanarMotionAccess::Frame accepted;
-    std::vector<eqmom_transport_detail::EqmomPlanarFaceGeometry> old_faces;
-    std::vector<double> accepted_material_volumes;
-    std::unique_ptr<EqmomFaceField> relative;
-    collective_detail::collective_local_validation(mesh, "EQMOM planar accepted geometry and flux storage",
+    collective_detail::collective_local_validation(mesh, "EQMOM planar accepted motion",
         [&]
         {
             require(motion.mesh_ptr().get() == &mesh && !motion.has_active_trial() && std::isfinite(target_surface),
                 "EQMOM planar advancement requires the carrier's idle motion authority and finite target.");
-            if (top_boundary)
-            {
-                const bool kinetic_drift = options.scheme == EqmomTransportScheme::KineticEuler &&
-                                           (options.slip || options.use_supplied_drift);
-                const bool linear_drift = (options.scheme == EqmomTransportScheme::RealizableLinearSSPRK2 ||
-                                              options.scheme == EqmomTransportScheme::TvdMc) &&
-                                          options.use_supplied_drift;
-                require((kinetic_drift || linear_drift) && !state.binding.surface_tension,
-                    "EQMOM planar escape requires kinetic slip or SSPRK2 supplied drift and a capillary-free family.");
-            }
             accepted = EqmomPlanarMotionAccess::capture(motion);
-            old_faces = eqmom_transport_detail::capture_eqmom_planar_faces(mesh);
-            const auto native = private_state(state);
-            accepted_material_volumes.reserve(native.cells.size());
-            for (const auto& cell : native.cells)
-                accepted_material_volumes.push_back(eqmom_transport_detail::recover_eqmom_cell(native, cell).volume_m3);
-            relative = std::make_unique<EqmomFaceField>(absolute_carrier.mesh_ptr(), "eqmom_relative_carrier", false);
         });
+    const auto volumes = prepare_planar_transport(mesh, state, options, top_boundary.has_value());
     collective_detail::require_uniform_value(mesh, target_surface, "EQMOM planar target");
+    const auto axis = static_cast<std::size_t>(motion.options().axis);
+    auto old_geometry = capture_planar_transport_geometry(
+        absolute_carrier, axis, EqmomPlanarMotionAccess::accepted_surface(motion), top_boundary);
     EqmomPlanarEscapeResult result;
-    std::vector<unsigned char> selected;
-    std::optional<std::span<const unsigned char>> escape_faces;
-    if (top_boundary)
-    {
-        selected = select_escape_cap(absolute_carrier, *top_boundary, static_cast<std::size_t>(motion.options().axis),
-            EqmomPlanarMotionAccess::accepted_surface(motion), result.top_face_rows);
-        escape_faces.emplace(selected);
-    }
+    result.top_face_rows = std::move(old_geometry.top_face_rows);
     try
     {
         EqmomPlanarMotionAccess::begin(motion, target_surface, duration_s);
         const auto ale = FVM::make_validated_planar_ale_control_volume_state(mesh, motion);
-        collective_detail::collective_local_validation(mesh, "EQMOM canonical mesh-relative carrier flux",
-            [&]
-            {
-                const auto q = absolute_carrier.owned_read_view();
-                const auto relative_flux = relative->owned_write_view();
-                for (const auto f : absolute_carrier.owned_face_ids())
-                {
-                    const double rate = std::fma(-1., ale.face_mesh_fluxes()[f], q(absolute_carrier.owned_row(f), 0));
-                    require(std::isfinite(rate), "EQMOM planar relative flux is unrepresentable.");
-                    relative_flux(relative->owned_row(f), 0) = rate;
-                }
-            });
-        relative->sync_ghosts();
-        const EqmomPlanarContext planar{ale, old_faces, accepted_material_volumes, escape_faces, &absolute_carrier};
-        auto candidate = transport(*relative, state, duration_s, options, &planar);
+        auto candidate = transport_planar(absolute_carrier, state, ale, old_geometry, duration_s, options, volumes);
         collective_detail::collective_local_validation(mesh, "EQMOM planar pressure work and publication",
             [&]
             {

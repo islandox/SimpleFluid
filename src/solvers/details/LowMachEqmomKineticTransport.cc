@@ -315,11 +315,13 @@ SIMPLEFLUID_SOLVERS_LOCAL double reserve_samples(const Mesh& mesh, const std::ve
 
 struct SIMPLEFLUID_SOLVERS_LOCAL PacketLayout
 {
-    size_t volume, mass, momentum, drift_momentum, columns;
+    size_t volume, mass, momentum, drift_momentum, carrier_volume, columns;
+    bool split_carrier_volume;
 
-    explicit PacketLayout(size_t channels)
+    PacketLayout(size_t channels, bool split)
         : volume(channels), mass(volume + 1), momentum(mass + 1), drift_momentum(momentum + dimensions),
-          columns(drift_momentum + dimensions)
+          carrier_volume(drift_momentum + dimensions), columns(carrier_volume + static_cast<size_t>(split)),
+          split_carrier_volume(split)
     {
     }
 };
@@ -352,7 +354,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void add_sample_channels(const EqmomPopulationSchema& 
 }
 
 template<class Trace, class Speeds, class Packets>
-SIMPLEFLUID_SOLVERS_LOCAL void stage_packets(const Mesh& mesh, const EqmomStageGeometry& geometry,
+SIMPLEFLUID_SOLVERS_LOCAL void stage_packets(const Mesh& mesh, const Face& carrier, const EqmomStageGeometry& geometry,
     const EqmomPopulationSchema& schema, const EqmomExpandedLayout& layout, const PacketLayout& packet_layout,
     const Trace& trace, const Speeds& speeds, const Packets& packets, size_t capacity, double duration,
     std::vector<Sum>& receipts, std::vector<std::vector<double>>& escaped)
@@ -366,6 +368,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void stage_packets(const Mesh& mesh, const EqmomStageG
         const size_t active_directions = wall ? size_t(escape) : directions;
         const auto left = mesh.owner_cell(face);
         const auto right = wall ? LO{-1} : mesh.opposite_or_periodic_neighbor_cell(face, left);
+        const double carrier_rate = packet_layout.split_carrier_volume && !wall ? carrier.owned_value(face) : 0.;
         for (size_t side = 0; side < directions; ++side)
         {
             std::ranges::fill(sums, Sum{});
@@ -383,7 +386,16 @@ SIMPLEFLUID_SOLVERS_LOCAL void stage_packets(const Mesh& mesh, const EqmomStageG
                 const double mass = trace(donor, base + bubble_mass);
                 add_sample_channels(schema, layout, sums, moved, r, trace(donor, base + coordinate), mass,
                     trace(donor, base + bubble_energy));
-                add_product(sums[packet_layout.volume], moved, trace(donor, base + bubble_volume));
+                const double bubble_volume_m3 = trace(donor, base + bubble_volume);
+                add_product(sums[packet_layout.volume], moved, bubble_volume_m3);
+                if (carrier_rate != 0.)
+                {
+                    const double oriented_rate = side == 0 ? carrier_rate : -carrier_rate;
+                    const double portion_from_carrier =
+                        multiply_divide(duration, oriented_rate, trace(donor, bulk_volume));
+                    add_product(sums[packet_layout.carrier_volume],
+                        trace(donor, base + weight) * portion_from_carrier, bubble_volume_m3);
+                }
                 add_product(sums[packet_layout.mass], moved, mass);
                 const double moved_mass = moved * mass;
                 for (size_t axis = 0; axis < dimensions; ++axis)
@@ -540,6 +552,8 @@ SIMPLEFLUID_SOLVERS_LOCAL void publish_receipts(EqmomTransportResult& result, co
             for (size_t q = 0; q < layout.total_channels; ++q)
                 packet.channels[q] = amount(q);
             packet.material_volume_m3 = amount(packet_layout.volume);
+            if (packet_layout.split_carrier_volume)
+                packet.carrier_material_volume_m3 = amount(packet_layout.carrier_volume);
             packet.mass_kg = amount(packet_layout.mass);
             for (size_t axis = 0; axis < dimensions; ++axis)
             {
@@ -612,7 +626,7 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
                 result.state.cells[c].advected_material_volume_m3 = accepted_volume[c];
             result.owned_faces.resize(mesh.num_owned_faces());
             layout.emplace(*fields.schema);
-            packet_layout.emplace(layout->total_channels);
+            packet_layout.emplace(layout->total_channels, planar && planar->split_carrier_material_volume);
             packet_exchange.emplace(face_import, directions * packet_layout->columns);
             receipts.resize(mesh.num_owned_faces() * directions * packet_layout->columns);
             local.resize(fields.cells.size());
@@ -727,7 +741,7 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
         collective_detail::collective_local_validation(mesh, "EQMOM kinetic directional packets",
             [&]
             {
-                stage_packets(mesh, geometry, *fields.schema, *layout, *packet_layout, trace, speeds,
+                stage_packets(mesh, carrier, geometry, *fields.schema, *layout, *packet_layout, trace, speeds,
                     packet_exchange->write(), capacity, h, receipts, escaped);
             });
         packet_exchange->synchronize();

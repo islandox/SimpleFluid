@@ -34,6 +34,8 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomPlanarContext
     std::optional<std::span<const unsigned char>> escape_faces{};
     /** Preserve the absolute carrier operand when projecting supplied drift. */
     const Face* absolute_carrier = nullptr;
+    bool split_carrier_material_volume = false;
+    bool allow_cylindrical_azimuthal_periodicity = false;
 };
 
 /** Affine control-volume and face metrics evaluated at one explicit transport stage. */

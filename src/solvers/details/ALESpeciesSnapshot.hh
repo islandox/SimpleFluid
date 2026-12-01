@@ -21,7 +21,7 @@ struct SnapshotLayout
     std::size_t logical_cell_values{}, logical_event_end{}, logical_values{};
 
     static SnapshotLayout typed(std::size_t owned_cells, std::size_t species, std::size_t populations,
-        std::size_t events, std::size_t subsets, PhaseOmissions omitted = {})
+        std::size_t events, std::size_t subsets, PhaseOmissions omitted = {}, std::size_t eqmom_width = 0)
     {
         const auto add = [](std::size_t left, std::size_t right) {
             if (right > std::numeric_limits<std::size_t>::max() - left)
@@ -38,7 +38,8 @@ struct SnapshotLayout
         const auto compartments = add(4, populations);
         const auto inventories = multiply(compartments, species);
         const auto carried_and_heat = add(multiply(8, compartments), 3);
-        const auto per_cell = add(add(multiply(7, inventories), add(populations, 4)), multiply(2, carried_and_heat));
+        const auto per_cell = add(
+            add(add(multiply(7, inventories), add(populations, 4)), multiply(2, carried_and_heat)), eqmom_width);
         const auto omitted_per_cell = multiply(7, multiply(omitted.liquid_only_species, compartments - 1));
         const auto logical_cells = multiply(owned_cells, per_cell);
         const auto logical_event_end = add(logical_cells, multiply(8, events));

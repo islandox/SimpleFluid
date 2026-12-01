@@ -237,14 +237,18 @@ SIMPLEFLUID_SOLVERS_LOCAL bool required_transport_face(const Mesh& mesh, LO face
     return static_cast<std::size_t>(face) < mesh.num_owned_faces() || owned(owner) || owned(neighbor);
 }
 
-SIMPLEFLUID_SOLVERS_LOCAL void validate_eqmom_planar_topology(const Mesh& mesh)
+SIMPLEFLUID_SOLVERS_LOCAL void validate_eqmom_planar_topology(const Mesh& mesh, bool allow_cylindrical_azimuth)
 {
     mesh.visit(
-        [](const auto& native)
+        [allow_cylindrical_azimuth](const auto& native)
         {
             if constexpr (requires { native.indexer().periodic_dimensions[0]; })
                 for (std::size_t axis = 0; axis < 3; ++axis)
-                    require(!native.indexer().periodic_dimensions[axis],
+                    // An axial kinetic trial treats the full-ring seam as an ordinary
+                    // two-donor face, with no periodic reconstruction stencil.
+                    require(!native.indexer().periodic_dimensions[axis] ||
+                            (std::same_as<std::remove_cvref_t<decltype(native)>, Mesh::Cylindrical> &&
+                                allow_cylindrical_azimuth && axis == Mesh::Cylindrical::THETA),
                         "EQMOM planar transport requires closed native topology.");
             if constexpr (requires { native.indexer().axial_periodic; })
                 require(!native.indexer().axial_periodic, "EQMOM planar transport requires closed axial topology.");
@@ -534,7 +538,7 @@ void validate_eqmom_transport(const Mesh& mesh, const Face& carrier, const Eqmom
                 "EQMOM transport requires compatible fixed Cartesian or certified planar geometry and native stocks.");
             if (planar)
             {
-                validate_eqmom_planar_topology(mesh);
+                validate_eqmom_planar_topology(mesh, planar->allow_cylindrical_azimuthal_periodicity);
                 require(planar->old_faces.size() == mesh.num_faces(), "EQMOM old planar face layout differs.");
                 if (const auto& escape = planar->escape_faces)
                     require(allow_surface_escape && !fields.surface_tension && escape->size() == mesh.num_faces(),

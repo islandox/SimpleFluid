@@ -10,6 +10,7 @@
  */
 
 #include "equations/ReactingGasProperties.hh"
+#include "equations/BoussinesqEqmomOptions.hh"
 #include "equations/BoussFiniteVapor.hh"
 
 #include "dataclass/DatabaseOptionReader.hh"
@@ -189,6 +190,21 @@ ReactingGasOptions reacting_gas_options_from_database(const Database& database)
 void validate_reacting_gas_options(const ReactingGasOptions& options)
 {
     using namespace BubbleGasPhysics;
+    if (options.eqmom)
+    {
+        const auto& eqmom = *options.eqmom;
+        if (options.mode != ReactingGasMode::Species || !options.reaction_mechanism ||
+            !options.gas_thermodynamics || !options.liquid_thermodynamics ||
+            options.bouss_reference || options.bouss_sources || options.population_process ||
+            options.source_schedule != ReactingSourceSchedule::BeforeTemperature ||
+            options.micro_dissolution_frequency != 0 || options.large_dissolution_frequency != 0 ||
+            options.micro_conversion_frequency != 0 || !eqmom.schema || !eqmom.events || !eqmom.slip_speed ||
+            eqmom.schema->catalog_fingerprint() != options.reaction_mechanism->catalog().fingerprint() ||
+            options.population_ids.size() != 1 || options.population_ids.front() != eqmom.schema->population() ||
+            options.free_surface_patches.size() != 1)
+            throw std::invalid_argument("Boussinesq EQMOM requires one bound EOS population, its event and slip laws, "
+                                        "one vent cap, and no competing population sources.");
+    }
     if ((options.bouss_reference || options.bouss_sources) && !options.reaction_mechanism)
         throw std::invalid_argument("Bouss finite material sources require an explicit canonical reaction schema.");
     if (options.source_schedule != ReactingSourceSchedule::BeforeTemperature &&

@@ -2,6 +2,8 @@
  * @brief Schema-indexed conservative field and population execution.
  */
 #pragma once
+#include "equations/BoussinesqEqmomOptions.hh"
+#include "equations/details/EqmomPopulationStepper.hh"
 #include "geometry/MeshConcepts.hh"
 #include "utils/details/Binary64Arithmetic.hh"
 #include <bit>
@@ -170,6 +172,8 @@ inline std::uint64_t configuration_signature(const ReactingGasOptions& options)
     integer(static_cast<std::uint64_t>(options.surface_tension_mode));
     integer(static_cast<bool>(options.species_source));
     integer(static_cast<bool>(options.population_process));
+    if (options.eqmom)
+        integer(options.eqmom->schema->fingerprint());
     number(options.population_substep_relative_tolerance);
     integer(static_cast<bool>(options.initial_species_state));
     integer(static_cast<bool>(options.initial_population_numbers));
@@ -270,6 +274,7 @@ void ReactingGasModel<Pack, MeshType>::configure_species_fields()
             static_cast<unsigned long long>(reacting_species_detail::configuration_signature(d_options)),
             "Reacting species mechanism/property/source control-flow metadata");
     allocate_species_generation(true);
+    d_eqmom_shapes.clear();
     // Full configuration discards the prior physical event chain. The private
     // publication nonce allocator intentionally survives this reset.
     d_species_event_receipt = {false, 0, d_species_generation,
@@ -478,6 +483,9 @@ void ReactingGasModel<Pack, MeshType>::initialize_species(
                             (numbers.empty() || numbers.size() == states.size()),
                     "Species initialization must match owned cells.");
                 const auto& catalog = d_options.reaction_mechanism->catalog();
+                d_eqmom_shapes.clear();
+                if (d_options.eqmom)
+                    d_eqmom_shapes.resize(states.size());
                 for (std::size_t owned = 0; owned < states.size(); ++owned)
                 {
                     states[owned].validate(catalog);
@@ -501,6 +509,9 @@ void ReactingGasModel<Pack, MeshType>::initialize_species(
                         require(population.id == d_options.population_ids[p] && std::isfinite(count) && count >= 0.0 &&
                                     ((amount == 0.0 && count == 0.0) || (amount > 0.0 && count > 0.0)),
                             "Initialized bubble number and species inventory must be paired.");
+                        if (d_options.eqmom)
+                            d_eqmom_shapes[owned] = Reacting::eqmom_initialize_monodisperse(
+                                *d_options.eqmom->schema, count, population.amounts);
                     }
                 }
             });
@@ -636,7 +647,15 @@ std::vector<BubbleGasPhysics::PopulationCondition> ReactingGasModel<Pack, MeshTy
         BubbleGasPhysics::PopulationCondition condition{numbers[p].population, numbers[p].number};
         if (reacting_species_detail::total(amounts) > 0.0)
         {
-            if (d_options.bouss_reference)
+            if (d_options.eqmom)
+            {
+                condition.properties = d_options.gas_thermodynamics->evaluate(environment.temperature,
+                    environment.absolutePressure, reacting_species_detail::composition(amounts));
+                const auto volume = reacting_species_detail::mass(catalog, amounts) / condition.properties.density;
+                condition.radius = std::cbrt(3 * volume / (4 * std::numbers::pi * condition.number));
+                require(std::isfinite(condition.radius) && condition.radius > 0., "EQMOM mean bubble radius is invalid.");
+            }
+            else if (d_options.bouss_reference)
             {
                 const double volume =
                     reacting_species_detail::reference_gas_volume(*d_options.bouss_reference, amounts);
@@ -990,6 +1009,8 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                     "Prescribed-carrier gas references reject ALE storage.");
                 if (ale)
                     ale->validate(*d_mesh, dt);
+                require(!d_options.eqmom || (ale && d_eqmom_transport),
+                    "Boussinesq EQMOM requires a coupled planar ALE trial.");
             });
         d_last_statistics = {};
         d_species_thermal_source.put_scalar(0.0);
@@ -1135,7 +1156,9 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
             });
         // Build every population's drift from the same frozen transport predecessor.
         // Reconstructing all conditions inside a per-population loop repeats EOS/radius work quadratically.
-        collective_detail::collective_local_validation(*d_mesh, "Reacting mixture population slip",
+        const bool eqmom = static_cast<bool>(d_options.eqmom);
+        if (!eqmom)
+            collective_detail::collective_local_validation(*d_mesh, "Reacting mixture population slip",
             [&]
             {
                 for (std::size_t owned = 0; owned < volumes.size(); ++owned)
@@ -1170,7 +1193,7 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                     require(local_number_escape[p] >= 0, "Population escaped number must be nonnegative.");
                 });
         };
-        if (d_options.batched_species_transport || explicit_populations)
+        if (!eqmom && (d_options.batched_species_transport || explicit_populations))
         {
             if (workspace.population_fluxes.size() < d_options.population_ids.size())
             {
@@ -1314,7 +1337,7 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                     &workspace.zero_flux);
             }
 
-            if (!explicit_populations)
+            if (!eqmom && !explicit_populations)
             {
                 for (std::size_t p = 0; p < num_pops; ++p)
                 {
@@ -1455,7 +1478,7 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                 // Advecting resolved interfaces are owned by the VoF phase-flux backend.
                 transport_one(*species.phases[3], *species.escape, workspace.zero_flux, nullptr, false, false, 3, false);
             }
-            if (!explicit_populations)
+            if (!eqmom && !explicit_populations)
             {
                 for (std::size_t p = 0; p < d_options.population_ids.size(); ++p)
                 {
@@ -1474,7 +1497,14 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                 }
             }
         }
-        if (explicit_populations)
+        if (eqmom)
+        {
+            d_eqmom_transport(before, volumes, oldVolumes, d_escape_number_rate);
+            record_number_escape(0, d_escape_number_rate);
+            for (const auto& species : d_species_fields)
+                record_escape(species.id, P::Dispersed, d_options.population_ids.front(), *species.escape);
+        }
+        else if (explicit_populations)
         {
             for (std::size_t p = 0; p < d_options.population_ids.size(); ++p)
             {
@@ -1604,10 +1634,12 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
 
         // Exact owner-oriented carrier/slip volume ledger uses each population's
         // post-transport occupancy and the same combined-flux upwind selector.
-        d_transport_bubble_slip_volume_flux.put_scalar(0.0);
-        d_transport_bubble_carrier_volume_flux.put_scalar(0.0);
-        const int component = static_cast<int>(axis);
-        collective_detail::collective_local_validation(*d_mesh, "Reacting canonical mixture volume flux",
+        if (!eqmom)
+        {
+            d_transport_bubble_slip_volume_flux.put_scalar(0.0);
+            d_transport_bubble_carrier_volume_flux.put_scalar(0.0);
+            const int component = static_cast<int>(axis);
+            collective_detail::collective_local_validation(*d_mesh, "Reacting canonical mixture volume flux",
             [&]
             {
                 for (const auto face : d_transport_bubble_slip_volume_flux.owned_face_ids())
@@ -1644,6 +1676,7 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                         d_transport_bubble_carrier_volume_flux.owned_row(face), 0) = carrierSum;
                 }
             });
+        }
         species_step_sums interphase_step;
         std::vector<Reacting::CellSpeciesState> candidates;
         std::vector<Reacting::ReactionLocalReceipt> chemical_receipts;
@@ -2072,7 +2105,84 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                         numbers = std::move(acceptedNumbers);
                         return packet;
                     };
-                    if (accuracy > 0)
+                    if (eqmom)
+                    {
+                        const auto& model = *d_options.eqmom;
+                        const auto stage_events = [&](const Reacting::CellSpeciesState& stocks, double start, double step)
+                        {
+                            auto stage_environment = environment;
+                            stage_environment.time = start;
+                            std::vector<double> liquid(catalog.species().size());
+                            for (std::size_t s = 0; s < liquid.size(); ++s)
+                            {
+                                const auto id = catalog.species()[s].id;
+                                liquid[s] = stocks.amount(catalog, id, P::Liquid) +
+                                            stocks.amount(catalog, id, P::Dissolved);
+                            }
+                            const double liquid_mass = reacting_species_detail::mass(catalog, liquid);
+                            const double liquid_density = liquid_mass > 0
+                                ? reacting_species_detail::liquid_density(
+                                      d_options, environment.temperature, environment.absolutePressure, liquid)
+                                : 0.;
+                            stage_environment.liquidVolume = liquid_mass > 0 ? liquid_mass / liquid_density : 0.;
+                            return model.events({catalog, stocks, stage_environment}, step, liquid_density,
+                                material.dynamic_viscosity.value(cell));
+                        };
+                        auto batch = stage_events(state, environment.time, dt);
+                        batch.family_fingerprint = model.schema->fingerprint();
+                        batch.step_id = d_species_event_receipt.revision;
+                        batch.start_time_s = environment.time;
+                        batch.duration_s = dt;
+                        batch.bulk_volume_m3 = volume;
+                        if (!d_eqmom_source_schedule.empty())
+                            d_eqmom_source_schedule[owned].clear();
+                        if (numbers.front().number > 0 || !batch.birth_atoms.empty() || !batch.birth_kernels.empty())
+                        {
+                            const Reacting::EqmomPopulationState start{numbers.front().number, d_eqmom_shapes[owned]};
+                            auto result = accuracy > 0
+                                ? Reacting::eqmom_source_detail::advance_substepped(*model.schema, state, start, batch,
+                                      {.relative_tolerance = accuracy, .absolute_moment_tolerance = 0.}, stage_events)
+                                : Reacting::advance_eqmom_population(*model.schema, state, start, batch);
+                            if (!result.accepted())
+                                throw std::runtime_error("Boussinesq EQMOM population source rejected: " + result.diagnostic);
+                            BubbleGasPhysics::MultispeciesPopulationPacket packet;
+                            const std::string& population = d_options.population_ids.front();
+                            for (const auto& record : result.replay)
+                                for (const auto& event : record->allocations)
+                                    for (std::size_t s = 0; s < event.family_mole_change.size(); ++s)
+                                    {
+                                        const double amount = event.family_mole_change[s];
+                                        if (amount == 0.)
+                                            continue;
+                                        const auto* phase = event.counterpart
+                                            ? std::get_if<Reacting::EqmomPhaseExchange>(&*event.counterpart) : nullptr;
+                                        require(phase && *phase == Reacting::EqmomPhaseExchange::Dissolved,
+                                            "Boussinesq EQMOM source transfers require a dissolved counterpart.");
+                                        const auto id = catalog.species()[s].id;
+                                        changes[species_compartment_index(id, P::Dissolved, {})] += -amount;
+                                        changes[species_compartment_index(id, P::Dispersed, population)] += amount;
+                                        packet.transfers.push_back(amount > 0.
+                                                ? BubbleGasPhysics::SpeciesPhaseTransfer{
+                                                      id, P::Dissolved, P::Dispersed, {}, population, amount}
+                                                : BubbleGasPhysics::SpeciesPhaseTransfer{
+                                                      id, P::Dispersed, P::Dissolved, population, {}, -amount});
+                                    }
+                            recordInterphase(packet);
+                            state = std::move(result.endpoint->species);
+                            numbers.front().number = result.endpoint->population.number;
+                            d_eqmom_shapes[owned] = std::move(result.endpoint->population.shape);
+                            substeps = result.replay.size();
+                            populationLedger.retries = result.refinements;
+                            if (!d_eqmom_source_schedule.empty())
+                            {
+                                auto& schedule = d_eqmom_source_schedule[owned];
+                                schedule.reserve(substeps);
+                                for (const auto& record : result.replay)
+                                    schedule.push_back(record->duration_s);
+                            }
+                        }
+                    }
+                    else if (accuracy > 0)
                     {
                         // Refine the whole local grid so all packets in this cell use one schedule.
                         // Only a completed grid can publish events to the shared step ledger.
