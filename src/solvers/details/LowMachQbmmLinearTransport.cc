@@ -2,6 +2,7 @@
 
 #include "FVM/ALEControlVolumeState.hh"
 #include "equations/CollectiveValidation.hh"
+#include "equations/details/QbmmArithmetic.hh"
 #include "geometry/GeometryExecutionGuard.hh"
 #include "solvers/details/LowMachQbmmCapillaryRecovery.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
@@ -20,7 +21,6 @@ namespace
 {
 using namespace qbmm_explicit_detail;
 using Block = std::vector<double>;
-using WideBlock = std::vector<long double>;
 using Vec3 = Mesh::Vec3;
 
 struct FaceStencil
@@ -230,6 +230,41 @@ double product_difference(double a, double b, double c, double d, double left, d
     return fused(a, b, -right) + fused(-c, d, right);
 }
 
+// Compare two products in a common binary scale when either product or
+// its FMA residual could leave the normal range. The caller uses only the
+// sign or the ratio to the sum of the magnitudes.
+double cross_difference(double a, double b, double c, double d, double* gross = nullptr)
+{
+    double left = a * b, right = c * d;
+    if (!product_has_range(left, a, b) || !product_has_range(right, c, d) ||
+        (gross && std::max(std::abs(left), std::abs(right)) > std::numeric_limits<double>::max() / 2.))
+    {
+        // Match like factors so both cross-products receive the same scale.
+        const int a_shift = std::ilogb(std::max(std::abs(a), std::abs(c)));
+        const int b_shift = std::ilogb(std::max(std::abs(b), std::abs(d)));
+        a = std::scalbn(a, -a_shift);
+        c = std::scalbn(c, -a_shift);
+        b = std::scalbn(b, -b_shift);
+        d = std::scalbn(d, -b_shift);
+        left = a * b;
+        right = c * d;
+    }
+    if (gross)
+        *gross = std::abs(left) + std::abs(right);
+    return product_difference(a, b, c, d, left, right);
+}
+
+double product_quotient(double a, double b, double divisor)
+{
+    const double product = a * b;
+    if (std::isnormal(product) || a == 0. || b == 0.)
+        return product / divisor;
+    int a_shift, b_shift, divisor_shift;
+    const auto leading = std::frexp(a, &a_shift) * std::frexp(b, &b_shift);
+    const auto denominator = std::frexp(divisor, &divisor_shift);
+    return std::scalbn(leading / denominator, a_shift + b_shift - divisor_shift);
+}
+
 double local_substep_limit(const std::vector<CellStencil>& stencils, double cap, const PlanarTransportGeometry* planar)
 {
     double limit = std::numeric_limits<double>::infinity();
@@ -239,23 +274,15 @@ double local_substep_limit(const std::vector<CellStencil>& stencils, double cap,
         const auto rate = stencil.outgoing_rate.value();
         if (rate == 0.)
             continue;
-        long double numerator = static_cast<long double>(cap) * stencil.volume;
-        long double denominator = rate;
+        double denominator = rate;
         if (planar && planar->ale.old_cell_volumes()[c] > planar->ale.new_cell_volumes()[c])
         {
             // On contraction the minimum volume is at the end of this substep.
             // Rearrange h*rate <= cap*(V_start - h*(V_old - V_new)/dt).
-            const auto dt = planar->ale.time_step();
-            const auto contraction =
-                static_cast<long double>(planar->ale.old_cell_volumes()[c]) - planar->ale.new_cell_volumes()[c];
-            numerator *= dt;
-            denominator = rate * dt + cap * contraction;
+            const auto contraction = planar->ale.old_cell_volumes()[c] - planar->ale.new_cell_volumes()[c];
+            denominator += product_quotient(cap, contraction, planar->ale.time_step());
         }
-        const auto exact_bound = numerator / denominator;
-        double bound = static_cast<double>(exact_bound);
-        if (std::isfinite(bound) && bound > 0. && bound > exact_bound)
-            bound = std::nextafter(bound, 0.);
-        limit = std::min(limit, bound);
+        limit = std::min(limit, product_quotient(cap, stencil.volume, denominator));
     }
     return limit;
 }
@@ -270,28 +297,35 @@ double local_cfl(const std::vector<CellStencil>& stencils, double h, double cap,
             end_geometry ? std::min(stencil.volume, end_geometry->volume(static_cast<LO>(c))) : stencil.volume;
         require(std::isfinite(volume) && volume > 0, "Invalid QBMM linear interval volume.");
         const auto rate = stencil.outgoing_rate.value();
-        const auto swept = rate * h;
-        const auto allowed = static_cast<long double>(cap) * volume;
-        double fraction = static_cast<double>(swept / volume);
-        bool exceeds = swept > allowed;
-        if (fraction == cap && rate > 0.)
+        double fraction = product_quotient(rate, h, volume);
+        if (fraction >= std::nextafter(cap, 0.) && fraction <= cap && rate > 0.)
         {
-            const double narrow_rate = static_cast<double>(rate);
-            const double left = narrow_rate * h, right = cap * volume;
-            const auto difference =
-                narrow_rate == rate && product_has_range(left, narrow_rate, h) && product_has_range(right, cap, volume)
-                    ? product_difference(narrow_rate, h, cap, volume, left, right)
-                    : swept - allowed;
             // The rounded aggregate can hide positive outflow on another face.
             auto remainder = stencil.outgoing_rate;
             remainder += -rate;
+            const double swept = rate * h, allowed = cap * volume;
+            double difference;
+            double correction;
+            if (product_has_range(swept, rate, h) && product_has_range(allowed, cap, volume))
+            {
+                difference = product_difference(rate, h, cap, volume, swept, allowed);
+                correction = h * remainder.value();
+            }
+            else
+            {
+                const int rate_shift = std::ilogb(std::max(rate, cap));
+                const int volume_shift = std::ilogb(std::max(h, volume));
+                const double a = std::scalbn(rate, -rate_shift), c = std::scalbn(cap, -rate_shift);
+                const double b = std::scalbn(h, -volume_shift), d = std::scalbn(volume, -volume_shift);
+                difference = product_difference(a, b, c, d, a * b, c * d);
+                correction = b * std::scalbn(remainder.value(), -rate_shift);
+            }
             Accumulator excess;
             excess += difference;
-            excess += h * remainder.value();
-            exceeds = excess.value() > 0.;
+            excess += correction;
+            if (excess.value() > 0.)
+                fraction = std::nextafter(cap, std::numeric_limits<double>::infinity());
         }
-        if (exceeds)
-            fraction = std::max(fraction, std::nextafter(cap, std::numeric_limits<double>::infinity()));
         maximum = std::max(maximum, fraction);
     }
     return maximum;
@@ -307,12 +341,14 @@ void cell_block(const QbmmPopulationSchema& family, const Flow::CellState& stock
     block[W] = 0.;
 }
 
-long double material_mass(const QbmmPopulationSchema& family, std::span<const double> moles)
+Accumulator material_mass_terms(const QbmmPopulationSchema& family, std::span<const double> moles)
 {
-    Accumulator mass;
-    for (size_t s = 0; s < moles.size(); ++s)
-        mass += static_cast<long double>(moles[s]) * family.catalog().species()[s].molarMass;
-    return mass.value();
+    return qbmm_explicit_detail::material_mass_terms(moles, family.catalog());
+}
+
+double material_mass(const QbmmPopulationSchema& family, std::span<const double> moles)
+{
+    return material_mass_terms(family, moles).value();
 }
 
 std::span<const double> moles(const Block& block)
@@ -353,48 +389,48 @@ void check_realizable(const QbmmPopulationSchema& family, Block& block, const ch
     }
 }
 
-long double stock_difference(const CellStencil& stencil, size_t neighbor, double center, double other, bool singleton)
+double stock_difference(const CellStencil& stencil, size_t neighbor, double center, double other)
 {
     const double other_volume = stencil.neighbors[neighbor].volume;
     if (stencil.volume == other_volume)
-        return static_cast<long double>(other) - center;
+        return other - center;
 
     const double left = stencil.volume * other, right = other_volume * center;
     if (product_has_range(left, stencil.volume, other) && product_has_range(right, other_volume, center))
-    {
-        const double difference = product_difference(stencil.volume, other, other_volume, center, left, right);
-        const double rounded = difference / other_volume;
-        if (!singleton && std::isnormal(rounded))
-            return rounded;
-        return static_cast<long double>(difference) / other_volume;
-    }
-    return (static_cast<long double>(stencil.volume) * other - static_cast<long double>(other_volume) * center) /
-           other_volume;
+        return product_difference(stencil.volume, other, other_volume, center, left, right) / other_volume;
+
+    const int volume_shift = std::ilogb(std::max(stencil.volume, other_volume));
+    const double stock_magnitude = std::max(std::abs(center), std::abs(other));
+    if (stock_magnitude == 0.)
+        return 0.;
+    const int stock_shift = std::ilogb(stock_magnitude);
+    const double a = std::scalbn(stencil.volume, -volume_shift), c = std::scalbn(other_volume, -volume_shift);
+    const double b = std::scalbn(other, -stock_shift), d = std::scalbn(center, -stock_shift);
+    return std::scalbn(product_difference(a, b, c, d, a * b, c * d) / c, stock_shift);
 }
 
-long double density_jump(
-    const CellStencil& stencil, size_t neighbor, double center, double other, long double difference)
+double density_jump(const CellStencil& stencil, size_t neighbor, double center, double other, double difference)
 {
     const double other_volume = stencil.neighbors[neighbor].volume;
     // A constant density can differ in its last bits when each cell stores
     // its own rounded extensive amount. A zero-to-positive jump stays active.
     if (difference == 0.)
         return 0.;
-    const auto magnitude = static_cast<long double>(stencil.volume) * other / other_volume + center;
+    const auto magnitude = stencil.volume * other / other_volume + center;
     return relative_difference(difference, magnitude) > 2 * eps ? difference : 0.;
 }
 
-double unit_ratio(long double numerator, long double denominator)
+double unit_ratio(double numerator, double denominator)
 {
     if (numerator == 0. || denominator == 0.)
         return numerator == denominator ? 1. : 0.;
     if (std::signbit(numerator) != std::signbit(denominator))
         return 0.;
     const auto left = std::abs(numerator), right = std::abs(denominator);
-    return left >= right ? 1. : static_cast<double>(left / right);
+    return left >= right ? 1. : left / right;
 }
 
-double mc_factor(long double jump, long double projected)
+double mc_factor(double jump, double projected)
 {
     // r = upstream/jump, phi_MC = min(2r, (1+r)/2, 2).
     // Divide by the centered branch so the result scales the existing
@@ -403,13 +439,13 @@ double mc_factor(long double jump, long double projected)
     if (magnitude == 0.)
         return 0.;
     const auto minimum = std::numeric_limits<double>::min();
-    const auto small = [minimum](long double value) { return value != 0. && std::abs(value) < minimum; };
+    const auto small = [minimum](double value) { return value != 0. && std::abs(value) < minimum; };
     // Scale both operands when either lacks range or doubling can overflow.
     const int shift = small(jump) || small(projected) || magnitude > std::numeric_limits<double>::max() / 8.
                           ? -std::ilogb(magnitude)
                           : 0;
-    const double j = shift == 0 ? static_cast<double>(jump) : static_cast<double>(std::scalbn(jump, shift));
-    const double p = shift == 0 ? static_cast<double>(projected) : static_cast<double>(std::scalbn(projected, shift));
+    const double j = shift == 0 ? jump : std::scalbn(jump, shift);
+    const double p = shift == 0 ? projected : std::scalbn(projected, shift);
     // After rescaling, a still-tiny jump limits the MC factor by its ratio.
     // Evaluate that ratio before rounding the jump to subnormal precision.
     if (jump != 0. && !std::isnormal(j))
@@ -420,49 +456,40 @@ double mc_factor(long double jump, long double projected)
     return std::min(unit_ratio(2 * upstream, p), unit_ratio(2 * j, p));
 }
 
-long double project_column(
-    std::span<const WideBlock> increments, std::span<const double> weights, size_t column, bool singleton = false)
+double project_column(std::span<const Block> increments, std::span<const double> weights, size_t column)
 {
-    if (!singleton)
-    {
-        detail::CompensatedSum<double> projection;
-        bool native = true;
-        for (size_t k = 0; k < weights.size(); ++k)
-        {
-            if (weights[k] == 0. || increments[k][column] == 0.)
-                continue;
-            const double term = weights[k] * static_cast<double>(increments[k][column]);
-            if (!std::isnormal(term))
-            {
-                native = false;
-                break;
-            }
-            projection += term;
-        }
-        if (native && std::isfinite(projection.value()))
-            return projection.value();
-    }
-
-    // Keep the moment-ray tangent or a packet that is outside binary64
-    // intermediate range until reconstruction reaches the packet boundary.
-    long double wide = 0.;
+    Accumulator projection;
     for (size_t k = 0; k < weights.size(); ++k)
-        wide += weights[k] * increments[k][column];
-    return wide;
+    {
+        const double value = increments[k][column];
+        const double term = weights[k] * value;
+        projection += term;
+        projection += fused(weights[k], value, -term);
+    }
+    return projection.value();
 }
 
-double reconstruct_channel(double center, long double slope, double factor)
+double reconstruct_channel(double center, double slope, double factor)
 {
     if (factor == 0. || slope == 0.)
         return center;
-    const double narrow_slope = static_cast<double>(slope);
-    if (narrow_slope == slope)
-    {
-        const double value = fused(factor, narrow_slope, center);
-        if (std::isnormal(value))
-            return value;
-    }
-    return represented(center + factor * slope);
+    const double value = fused(factor, slope, center);
+    if (std::isnormal(value) || !std::isfinite(value))
+        return represented(value);
+    if (center == 0.)
+        return qbmm_detail::product({factor, slope}, 1., eps);
+
+    // Reconstruct from the original operands when the trace itself is
+    // subnormal. An exact cancellation is distinct from a trace lost to zero.
+    int slope_exponent, factor_exponent, center_exponent;
+    const auto slope_fraction = std::frexp(slope, &slope_exponent);
+    const auto factor_fraction = std::frexp(factor, &factor_exponent);
+    std::frexp(center, &center_exponent);
+    const int product_exponent = slope_exponent + factor_exponent;
+    const int exponent = std::max(product_exponent, center_exponent);
+    const double scaled = fused(
+        factor_fraction, std::scalbn(slope_fraction, product_exponent - exponent), std::scalbn(center, -exponent));
+    return qbmm_detail::checked_scale(scaled, exponent, eps);
 }
 
 bool limits_density(size_t channel)
@@ -478,14 +505,7 @@ struct DensityBounds
 
         bool operator<(const Stock& other) const
         {
-            const double left = amount * other.volume, right = other.amount * volume;
-            if (product_has_range(left, amount, other.volume) && product_has_range(right, other.amount, volume))
-            {
-                if (left != right)
-                    return left < right;
-                return product_difference(amount, other.volume, other.amount, volume, left, right) < 0.;
-            }
-            return static_cast<long double>(amount) * other.volume < static_cast<long double>(other.amount) * volume;
+            return cross_difference(amount, other.volume, other.amount, volume) < 0.;
         }
     };
     struct Channel
@@ -514,15 +534,15 @@ struct DensityBounds
         }
     }
 
-    void check(const Block& stock, long double volume) const
+    void check(const Block& stock, double volume) const
     {
         for (const auto& channel : channels)
         {
             const auto bounded = [&](const Stock& limit, double sign)
             {
-                const auto bound = volume * limit.amount;
-                const auto value = static_cast<long double>(stock[channel.column]) * limit.volume;
-                return sign * (value - bound) <= (2 * eps) * (value + bound);
+                double gross;
+                const auto excess = cross_difference(stock[channel.column], limit.volume, limit.amount, volume, &gross);
+                return sign * excess <= (2 * eps) * gross;
             };
             require(bounded(channel.minimum, -1.) && bounded(channel.maximum, 1.),
                 "QBMM TVD-MC density exceeds the donor stencil bounds.");
@@ -535,36 +555,65 @@ struct EnergyBounds
     struct Stock
     {
         double energy;
-        long double mass;
+        double mass;
+        double mass_correction;
+
+        static Stock from(const QbmmPopulationSchema& family, const Block& block)
+        {
+            const auto [high, correction] = material_mass_terms(family, moles(block)).components();
+            return {block[U], high, correction};
+        }
+
+        void scale(int energy_shift, int mass_shift)
+        {
+            energy = std::scalbn(energy, -energy_shift);
+            mass = std::scalbn(mass, -mass_shift);
+            mass_correction = std::scalbn(mass_correction, -mass_shift);
+        }
     };
     std::optional<Stock> minimum, maximum;
 
-    static long double difference(const Stock& lhs, const Stock& rhs)
+    static double difference(const Stock& lhs, const Stock& rhs)
     {
-        const double left_mass = static_cast<double>(lhs.mass), right_mass = static_cast<double>(rhs.mass);
-        if (left_mass == lhs.mass && right_mass == rhs.mass)
-        {
-            const double left = right_mass * lhs.energy, right = left_mass * rhs.energy;
-            if (product_has_range(left, right_mass, lhs.energy) && product_has_range(right, left_mass, rhs.energy))
-                return product_difference(right_mass, lhs.energy, left_mass, rhs.energy, left, right);
-        }
-        return rhs.mass * lhs.energy - lhs.mass * rhs.energy;
+        const double left = rhs.mass * lhs.energy, right = lhs.mass * rhs.energy;
+        Accumulator delta;
+        delta += product_difference(rhs.mass, lhs.energy, lhs.mass, rhs.energy, left, right);
+        delta += rhs.mass_correction * lhs.energy;
+        delta += -lhs.mass_correction * rhs.energy;
+        return delta.value();
+    }
+
+    static void scale_pair(Stock& lhs, Stock& rhs)
+    {
+        if (lhs.energy == 0. && rhs.energy == 0.)
+            return;
+        const int energy_shift = std::ilogb(std::max(std::abs(lhs.energy), std::abs(rhs.energy)));
+        const int mass_shift = std::ilogb(std::max(lhs.mass, rhs.mass));
+        lhs.scale(energy_shift, mass_shift);
+        rhs.scale(energy_shift, mass_shift);
+    }
+
+    static bool less(Stock lhs, Stock rhs)
+    {
+        scale_pair(lhs, rhs);
+        return difference(lhs, rhs) < 0.;
     }
 
     void include(const QbmmPopulationSchema& family, const Block& block)
     {
         if (block[H0] == 0)
             return;
-        const Stock stock{block[U], material_mass(family, moles(block))};
+        const auto stock = Stock::from(family, block);
         require(stock.mass > 0., "An occupied QBMM linear stencil stock needs positive mass.");
-        if (!minimum || difference(stock, *minimum) < 0.)
+        if (!minimum || less(stock, *minimum))
             minimum = stock;
-        if (!maximum || difference(stock, *maximum) > 0.)
+        if (!maximum || less(*maximum, stock))
             maximum = stock;
     }
 
-    static bool at_most(const Stock& lhs, const Stock& rhs, double relative_slack = 2 * eps)
+    static bool at_most(Stock lhs, Stock rhs, double relative_slack = 2 * eps)
     {
+        scale_pair(lhs, rhs);
         const auto excess = difference(lhs, rhs);
         if (excess <= 0.)
             return true;
@@ -588,7 +637,7 @@ struct EnergyBounds
 
     double reflected_slope_factor(const Stock& center, double energy_slope, double mass_slope, double factor) const
     {
-        const double mass = static_cast<double>(center.mass);
+        const double mass = center.mass;
         if (!std::isfinite(mass) || !std::isfinite(mass_slope) || !std::isfinite(energy_slope))
             return factor;
         // Keep both the trace and its reflection nonnegative in mass.
@@ -596,13 +645,16 @@ struct EnergyBounds
             factor = std::min(factor, mass / std::abs(mass_slope));
         const auto clip = [&](const Stock& bound, double sign)
         {
-            const double bound_mass = static_cast<double>(bound.mass);
-            const double left = energy_slope * bound_mass, right = mass_slope * bound.energy;
-            const double room = static_cast<double>(sign * difference(center, bound));
-            if (!std::isfinite(left) || !std::isfinite(right) || !std::isfinite(room))
-                return;
-            const double debit =
-                std::abs(product_difference(energy_slope, bound_mass, mass_slope, bound.energy, left, right));
+            auto origin = center;
+            auto edge = bound;
+            const int energy_shift =
+                std::ilogb(std::max({std::abs(origin.energy), std::abs(edge.energy), std::abs(energy_slope)}));
+            const int mass_shift = std::ilogb(std::max({origin.mass, edge.mass, std::abs(mass_slope)}));
+            origin.scale(energy_shift, mass_shift);
+            edge.scale(energy_shift, mass_shift);
+            const double room = sign * difference(origin, edge);
+            const Stock slope{std::scalbn(energy_slope, -energy_shift), std::scalbn(mass_slope, -mass_shift), 0.};
+            const double debit = std::abs(difference(slope, edge));
             if (debit > 0.)
                 factor = std::min(factor, std::max(0., room) / debit);
         };
@@ -615,16 +667,16 @@ struct EnergyBounds
     {
         if (block[H0] == 0)
             return;
-        const Stock stock{block[U], material_mass(family, moles(block))};
+        const auto stock = Stock::from(family, block);
         require(stock.mass > 0. && minimum && maximum && at_most(*minimum, stock) && at_most(stock, *maximum),
             "QBMM linear specific energy exceeds the occupied stencil bounds.");
     }
 };
 
 void tvd_factors(const QbmmPopulationSchema& family, const CellStencil& stencil, const Block& center,
-    std::span<const Block> neighbors, std::span<const WideBlock> increments, std::span<const WideBlock> slopes,
-    std::vector<WideBlock>& jumps, std::vector<EnergyBounds::Stock>& energy, std::vector<Vec3>& occupied_displacements,
-    std::vector<long double>& energy_jumps, std::vector<double>& energy_weights, std::vector<double>& factors,
+    std::span<const Block> neighbors, std::span<const Block> increments, std::span<const Block> slopes,
+    std::vector<Block>& jumps, std::vector<EnergyBounds::Stock>& energy, std::vector<Vec3>& occupied_displacements,
+    std::vector<double>& energy_jumps, std::vector<double>& energy_weights, std::vector<double>& factors,
     FaceOffsetFit& energy_fit)
 {
     std::ranges::fill(factors, 1.);
@@ -634,32 +686,47 @@ void tvd_factors(const QbmmPopulationSchema& family, const CellStencil& stencil,
     energy.clear();
     occupied_displacements.clear();
     energy_jumps.clear();
-    const EnergyBounds::Stock center_energy{center[U], material_mass(family, moles(center))};
+    auto center_energy = EnergyBounds::Stock::from(family, center);
+    double max_energy = std::abs(center_energy.energy), max_mass = center_energy.mass;
+    for (const auto& neighbor : neighbors)
+    {
+        energy.push_back(EnergyBounds::Stock::from(family, neighbor));
+        max_energy = std::max(max_energy, std::abs(energy.back().energy));
+        max_mass = std::max(max_mass, energy.back().mass);
+    }
+    const int energy_shift = max_energy == 0. ? 0 : std::ilogb(max_energy);
+    const int mass_shift = std::ilogb(max_mass);
+    center_energy.scale(energy_shift, mass_shift);
+    const auto moment_mass = [mass_shift](const Block& stock) { return std::scalbn(stock[H1], -mass_shift); };
     for (size_t k = 0; k < neighbors.size(); ++k)
     {
         const auto& neighbor = neighbors[k];
+        energy[k].scale(energy_shift, mass_shift);
         for (size_t q = 0; q < center.size(); ++q)
             if (limits_density(q))
                 jumps[k][q] = density_jump(stencil, k, center[q], neighbor[q], increments[k][q]);
 
-        energy.push_back({neighbor[U], material_mass(family, moles(neighbor))});
         if (neighbor[H0] == 0)
             continue;
         // Store the specific-energy difference times a common mass scale.
         // The common scale cancels in the MC ratio. A vacuum has no sample.
-        const auto& sample = energy.back();
+        const auto& sample = energy[k];
         energy_jumps.push_back(EnergyBounds::indistinguishable(center_energy, sample)
                                    ? 0.
-                                   : EnergyBounds::difference(sample, center_energy) / neighbor[H1]);
+                                   : EnergyBounds::difference(sample, center_energy) / moment_mass(neighbor));
         occupied_displacements.push_back(stencil.neighbors[k].displacement);
     }
     energy_fit.assign(occupied_displacements);
     const auto project_energy = [&]
     {
-        long double projection = 0.;
+        Accumulator projection;
         for (size_t k = 0; k < energy_weights.size(); ++k)
-            projection += energy_jumps[k] * energy_weights[k];
-        return projection;
+        {
+            const auto term = energy_jumps[k] * energy_weights[k];
+            projection += term;
+            projection += fused(energy_jumps[k], energy_weights[k], -term);
+        }
+        return projection.value();
     };
     for (size_t f = 0; f < stencil.traces.size(); ++f)
     {
@@ -690,7 +757,7 @@ void tvd_factors(const QbmmPopulationSchema& family, const CellStencil& stencil,
             continue;
 
         const auto jump = EnergyBounds::difference(downstream, center_energy);
-        const auto local_jump = jump / neighbors[adjacent][H1];
+        const auto local_jump = jump / moment_mass(neighbors[adjacent]);
         const auto projected = energy_fit.weights(stencil.neighbors[adjacent].displacement, energy_weights)
                                    ? project_energy()
                                    : local_jump;
@@ -699,7 +766,7 @@ void tvd_factors(const QbmmPopulationSchema& family, const CellStencil& stencil,
         if (factor == 0.)
             continue;
 
-        long double face_projection;
+        double face_projection;
         if (energy_fit.weights(face.offset, energy_weights))
             face_projection = project_energy();
         else
@@ -719,15 +786,15 @@ void tvd_factors(const QbmmPopulationSchema& family, const CellStencil& stencil,
         const auto cross_slope = [&](const EnergyBounds::Stock& reference)
         {
             const auto base = EnergyBounds::difference(center_energy, reference);
-            long double slope = 0.;
+            Accumulator slope;
             for (size_t k = 0; k < face.weights.size(); ++k)
             {
                 const auto diff = EnergyBounds::difference(energy[k], reference);
                 const auto other_volume = stencil.neighbors[k].volume;
-                const auto relative_volume = static_cast<long double>(stencil.volume) / other_volume;
-                slope += face.weights[k] * (diff * relative_volume - base);
+                const auto relative_volume = stencil.volume / other_volume;
+                slope += face.weights[k] * fused(diff, relative_volume, -base);
             }
-            return slope;
+            return slope.value();
         };
         const auto center_slope = cross_slope(center_energy);
         if (center_slope != 0. && std::signbit(center_slope) != std::signbit(jump))
@@ -735,9 +802,9 @@ void tvd_factors(const QbmmPopulationSchema& family, const CellStencil& stencil,
             factor = 0.;
             continue;
         }
-        const auto against_center = center_slope * neighbors[adjacent][H1];
-        const auto against_downstream = cross_slope(downstream) * center[H1];
-        const auto bound = jump * center[H1];
+        const auto against_center = center_slope * moment_mass(neighbors[adjacent]);
+        const auto against_downstream = cross_slope(downstream) * moment_mass(center);
+        const auto bound = jump * moment_mass(center);
         const auto slope = (1. - interpolation) * against_center + interpolation * against_downstream;
         if (slope != 0. && std::signbit(slope) == std::signbit(jump))
             factor = std::min(factor, unit_ratio(bound * interpolation, slope));
@@ -750,81 +817,97 @@ template<class View> void read_block(const View& view, LO row, size_t first, Blo
         block[q] = view(row, first + q);
 }
 
-bool loses_packet_precision(long double amount, double divisor, double rounded)
+// Run the admission predicate on the original factors. In particular the
+// exact half of denorm_min is nonzero even though its binary64 value is zero.
+bool loses_receipt_precision(std::initializer_list<double> factors, double dt, double divisor = 1.)
 {
-    if (amount == 0.)
+    try
+    {
+        (void) qbmm_detail::product(factors, divisor, eps);
+        (void) qbmm_detail::product(factors, divisor, eps, dt);
         return false;
-    if (rounded == 0.)
+    }
+    catch (const std::invalid_argument&)
+    {
         return true;
-    if (std::fpclassify(rounded) != FP_SUBNORMAL)
-        return false;
-    const auto error = amount - static_cast<long double>(rounded) * divisor;
-    return relative_difference(error, std::abs(amount)) > eps;
+    }
 }
 
-bool loses_receipt_precision(long double contribution, double dt)
+bool loses_packet_channel(double rounded, double reference_volume, double dt)
 {
-    return loses_packet_precision(contribution, 1., static_cast<double>(contribution)) ||
-           loses_packet_precision(contribution, dt, static_cast<double>(contribution / dt));
-}
-
-bool loses_interval_precision(long double amount, double dt)
-{
-    return loses_receipt_precision(amount * .5L, dt);
-}
-
-bool loses_packet_channel(long double amount, double divisor, double reference_volume, double dt)
-{
-    const double rounded = static_cast<double>(amount / divisor);
-    if (loses_packet_precision(amount, divisor, rounded))
+    try
+    {
+        (void) qbmm_detail::product({rounded}, reference_volume, eps);
+    }
+    catch (const std::invalid_argument&)
+    {
         return true;
-    if (!std::isfinite(rounded))
-        return false; // The regular packet certificate still rejects overflow.
-    const double concentration = static_cast<double>(static_cast<long double>(rounded) / reference_volume);
-    return !std::isfinite(concentration) || loses_packet_precision(rounded, reference_volume, concentration) ||
-           loses_interval_precision(rounded, dt);
+    }
+    return loses_receipt_precision({rounded, .5}, dt);
 }
 
-bool return_material_packet(const Block& trace, long double swept, double volume, double reference_volume, double dt)
+bool return_material_packet(
+    const Block& trace, double h, double outward, double volume, double reference_volume, double dt)
 {
     constexpr double count_floor = 1e-200, total_moles_floor = 1e-200, species_floor = 1e-220;
-    const auto below_floor = [volume](long double amount, double floor)
-    { return amount > 0. && amount < static_cast<long double>(floor) * volume; };
+    const auto below_floor = [](Accumulator amount, double floor)
+    {
+        if (amount.value() <= 0.)
+            return false;
+        amount += -floor;
+        return amount.value() < 0.;
+    };
     Accumulator total_moles;
     for (size_t q = 0; q < trace.size(); ++q)
     {
         if (q == W || trace[q] == 0.)
             continue;
-        const auto amount = swept * trace[q];
-        if (loses_packet_channel(amount, volume, reference_volume, dt) ||
+        Accumulator amount;
+        try
+        {
+            amount = qbmm_detail::product_terms({h, outward, trace[q]}, volume, eps);
+        }
+        catch (const std::invalid_argument&)
+        {
+            return true;
+        }
+        if (loses_packet_channel(amount.value(), reference_volume, dt) ||
             (q == H0 && below_floor(amount, count_floor)) || (q >= FirstSpecies && below_floor(amount, species_floor)))
             return true;
         if (q >= FirstSpecies)
-            total_moles += amount;
+            total_moles.append(amount);
     }
-    return below_floor(total_moles.value(), total_moles_floor);
+    return below_floor(total_moles, total_moles_floor);
 }
 
-long double material_volume(long double mass, double density)
+double material_volume(double mass, double density)
 {
-    return mass / density;
+    return qbmm_detail::product({mass}, density);
 }
 
-long double pressure_theta(long double mass, double h, double stage_weight, double donor_volume, double density)
+bool return_physical_packet(double mass, double half_stage_theta, double density, double caloric_specific,
+    const Vector& velocity, double reference_volume, double dt, double capillary_volume = 0.)
 {
-    return material_volume(mass, density) * (static_cast<long double>(h) * stage_weight / donor_volume);
-}
-
-bool return_physical_packet(long double mass, long double half_stage_theta, auto volume, auto caloric,
-    const Vector& velocity, double reference_volume, double dt)
-{
-    if (loses_packet_channel(volume, 1., reference_volume, dt) || loses_interval_precision(mass, dt) ||
-        loses_receipt_precision(half_stage_theta, dt))
+    double volume = capillary_volume;
+    if (density > 0.)
+    {
+        try
+        {
+            volume = qbmm_detail::product({mass}, density, eps);
+        }
+        catch (const std::invalid_argument&)
+        {
+            return true;
+        }
+    }
+    if (loses_packet_channel(volume, reference_volume, dt) || loses_receipt_precision({mass, .5}, dt) ||
+        loses_receipt_precision({half_stage_theta}, dt))
         return true;
-    if (loses_interval_precision(caloric, dt))
+    if (density > 0. ? loses_receipt_precision({mass, caloric_specific, .5}, dt)
+                     : loses_receipt_precision({caloric_specific, .5}, dt))
         return true;
     for (size_t axis = 0; axis < dimensions; ++axis)
-        if (loses_interval_precision(mass * velocity.component(axis), dt))
+        if (loses_receipt_precision({mass, velocity.component(axis), .5}, dt))
             return true;
     return false;
 }
@@ -882,13 +965,13 @@ CapillaryPacket recover_capillary_packet(Flow::CellState& cell, const Flow::Opti
 }
 
 void withdrawal(
-    const QbmmPopulationSchema& family, const Block& trace, long double swept, double volume, Block& transfer)
+    const QbmmPopulationSchema& family, const Block& trace, double h, double outward, double volume, Block& transfer)
 {
     for (size_t q = 0; q < transfer.size(); ++q)
     {
         if (q == H1 || q == W)
             continue; // H1 is derived below. W is the physical EOS volume packet.
-        transfer[q] = represented(swept * trace[q], volume);
+        transfer[q] = qbmm_detail::product({h, outward, trace[q]}, volume, eps);
     }
     // The transfer is the certified trace times the positive factor
     // h*phi/V. Its rounded channels are balance receipts. Re-inverting
@@ -896,13 +979,15 @@ void withdrawal(
     // across the shifted determinant boundary solely by rescaling it.
     transfer[W] = 0.;
     check_material_block(family, transfer);
-    const auto expected = swept * trace[H1];
-    const auto actual = static_cast<long double>(volume) * transfer[H1];
-    require(relative_difference(expected - actual, expected + actual) <= 2 * qbmm_reconstruction_tolerance,
+    const auto expected = qbmm_detail::product({h, outward, trace[H1]}, volume);
+    const auto actual = transfer[H1];
+    double gross;
+    const auto difference = cross_difference(expected, 1., actual, 1., &gross);
+    require(relative_difference(difference, gross) <= 2 * qbmm_reconstruction_tolerance,
         "QBMM linear species-derived H1 transfer differs from the certified face trace.");
 }
 
-bool preserves_singleton(const Block& center, const WideBlock& slope)
+bool preserves_singleton(const Block& center, const Block& slope)
 {
     // A positive measure left in a singleton donor and every positive
     // withdrawal must have its original support. The only slopes tangent
@@ -913,9 +998,9 @@ bool preserves_singleton(const Block& center, const WideBlock& slope)
     {
         if (q == U || q == W)
             continue;
-        const auto channel = static_cast<long double>(slope[q]) * center[H0];
-        const auto count = static_cast<long double>(slope[H0]) * center[q];
-        if (relative_difference(channel - count, std::abs(channel) + std::abs(count)) > 16 * eps)
+        double gross;
+        const auto difference = cross_difference(slope[q], center[H0], slope[H0], center[q], &gross);
+        if (relative_difference(difference, gross) > 16 * eps)
             return false;
     }
     return true;
@@ -934,12 +1019,12 @@ struct TraceScratch
     Block center, transfer, remainder;
     std::vector<Block> neighbors;
     std::vector<LimitedTrace> traces;
-    std::vector<WideBlock> increments, slopes, jumps;
+    std::vector<Block> increments, slopes, jumps;
     std::vector<Accumulator> retained;
     DensityBounds bounds;
     std::vector<EnergyBounds::Stock> energy;
     std::vector<Vec3> occupied_displacements;
-    std::vector<long double> energy_jumps;
+    std::vector<double> energy_jumps;
     std::vector<double> energy_weights, mc;
     PhaseThermalState thermal;
     Flow::CellState capillary_cell;
@@ -1020,28 +1105,30 @@ void limit_traces(const Flow::Options& options, size_t phase, const CellStencil&
         std::ranges::fill(slope, 0.);
     if (center[H0] != 0.)
     {
-        // The singleton tangent test compares small differences against one
-        // another. Keep extra mantissa bits through both subtractions so
-        // cancellation of large stocks cannot erase a valid weight slope.
+        // Use fused product residuals for the small stock differences used
+        // by the singleton tangent test.
         for (size_t k = 0; k < neighbors.size(); ++k)
             for (size_t q = 0; q < center.size(); ++q)
                 if (q != H1 && q != W)
-                    scratch.increments[k][q] = stock_difference(stencil, k, center[q], neighbors[k][q], singleton);
+                    scratch.increments[k][q] = stock_difference(stencil, k, center[q], neighbors[k][q]);
 
-        // Accumulate in donor-volume units without narrowing an intermediate
-        // density jump, which can exceed binary64 even with a finite trace.
+        // Accumulate weighted increments in donor-volume units.
         for (size_t f = 0; f < traces.size(); ++f)
             for (size_t q = 0; q < center.size(); ++q)
                 if (q != H1 && q != W)
-                    slopes[f][q] = project_column(scratch.increments, stencil.traces[f].weights, q, singleton);
+                    slopes[f][q] = project_column(scratch.increments, stencil.traces[f].weights, q);
     }
     if (tvd_mc)
         tvd_factors(family, stencil, center, neighbors, scratch.increments, slopes, scratch.jumps, scratch.energy,
             scratch.occupied_displacements, scratch.energy_jumps, scratch.energy_weights, scratch.mc,
             scratch.energy_fit);
     const auto rate = stencil.outgoing_rate.value();
-    const auto retained_volume = static_cast<long double>(stencil.volume) - h * rate;
-    require(retained_volume > 0., "QBMM linear all-face donor retention must be positive.");
+    Accumulator retained_volume;
+    retained_volume += fused(-h, rate, stencil.volume);
+    auto rate_remainder = stencil.outgoing_rate;
+    rate_remainder += -rate;
+    retained_volume += -h * rate_remainder.value();
+    require(retained_volume.value() > 0., "QBMM linear all-face donor retention must be positive.");
 
     const auto reconstruct = [&](size_t face, double factor)
     {
@@ -1068,8 +1155,7 @@ void limit_traces(const Flow::Options& options, size_t phase, const CellStencil&
     };
     const auto certify_donor = [&](double factor)
     {
-        Accumulator applied_retained_volume;
-        applied_retained_volume += retained_volume;
+        auto applied_retained_volume = retained_volume;
         auto& retained = scratch.retained;
         auto& transfer = scratch.transfer;
         std::ranges::fill(retained, Accumulator{});
@@ -1092,15 +1178,20 @@ void limit_traces(const Flow::Options& options, size_t phase, const CellStencil&
                     recover_capillary(trace, outward);
                 continue;
             }
-            const auto swept = static_cast<long double>(h) * outward;
             // The precision test uses the same reference on either side of a face,
             // including when the two stage volumes come from different MPI owners.
             const double reference_volume = std::min(stencil.volume, stencil.neighbors[face.neighbor].volume);
             trace.returned = tvd_mc && trace.block[H0] != 0 &&
-                             return_material_packet(trace.block, swept, stencil.volume, reference_volume, dt);
+                             return_material_packet(trace.block, h, outward, stencil.volume, reference_volume, dt);
             if (!trace.returned)
             {
-                withdrawal(family, trace.block, swept, stencil.volume, transfer);
+                withdrawal(family, trace.block, h, outward, stencil.volume, transfer);
+                // H1 is rebuilt from the rounded species packets and can
+                // differ from the trace-scaled H1 checked above.
+                trace.returned = tvd_mc && loses_packet_channel(transfer[H1], reference_volume, dt);
+            }
+            if (!trace.returned)
+            {
                 if (capillary)
                 {
                     recover_capillary(trace, outward);
@@ -1108,7 +1199,7 @@ void limit_traces(const Flow::Options& options, size_t phase, const CellStencil&
                     if (tvd_mc)
                         trace.returned = packet.loses_precision ||
                                          return_physical_packet(material_mass(family, moles(transfer)), packet.theta,
-                                             packet.volume, packet.caloric, velocity, reference_volume, dt);
+                                             0., packet.caloric, velocity, reference_volume, dt, packet.volume);
                     require(trace.returned || !packet.loses_precision,
                         "QBMM linear capillary transfer loses receipt precision.");
                 }
@@ -1116,17 +1207,27 @@ void limit_traces(const Flow::Options& options, size_t phase, const CellStencil&
                 {
                     trace.thermal =
                         trace_thermal(scratch.thermal, scratch.composition, thermal_guess, trace.block, pressure);
-                    const auto half_stage_theta = pressure_theta(
-                        material_mass(family, moles(trace.block)), h, .5, stencil.volume, trace.thermal->density);
-                    const auto mass = material_mass(family, moles(transfer));
-                    trace.returned =
-                        return_physical_packet(mass, half_stage_theta, material_volume(mass, trace.thermal->density),
-                            mass * trace.thermal->caloric_specific, velocity, reference_volume, dt);
+                    const auto density = trace.thermal->density;
+                    const auto trace_mass = material_mass(family, moles(trace.block));
+                    try
+                    {
+                        const auto half_stage_theta =
+                            qbmm_detail::product({trace_mass, h, .5}, stencil.volume, eps, density);
+                        const auto mass = material_mass(family, moles(transfer));
+                        trace.returned = return_physical_packet(mass, half_stage_theta, density,
+                            trace.thermal->caloric_specific, velocity, reference_volume, dt);
+                    }
+                    catch (const std::invalid_argument&)
+                    {
+                        trace.returned = true;
+                    }
                 }
             }
             if (trace.returned)
             {
+                const double swept = h * outward;
                 applied_retained_volume += swept;
+                applied_retained_volume += fused(h, outward, -swept);
                 continue;
             }
             for (size_t q = 0; q < center.size(); ++q)
@@ -1139,7 +1240,7 @@ void limit_traces(const Flow::Options& options, size_t phase, const CellStencil&
         auto& remainder = scratch.remainder;
         for (size_t q = 0; q < center.size(); ++q)
             if (q != H1 && q != W)
-                remainder[q] = represented(retained[q].value());
+                remainder[q] = represented(retained[q]);
         check_realizable(family, remainder, "retained donor stock");
         energy.check(family, remainder);
         if (tvd_mc)
@@ -1179,7 +1280,7 @@ void limit_traces(const Flow::Options& options, size_t phase, const CellStencil&
     if (initial > 0. && tvd_mc && limiter == TraceLimiter::AllIncident &&
         !EnergyBounds::indistinguishable(*energy.minimum, *energy.maximum))
     {
-        const EnergyBounds::Stock center_energy{center[U], material_mass(family, moles(center))};
+        auto center_energy = EnergyBounds::Stock::from(family, center);
         const auto& species = family.catalog().species();
         for (size_t f = 0; f < traces.size(); ++f)
         {
@@ -1188,12 +1289,11 @@ void limit_traces(const Flow::Options& options, size_t phase, const CellStencil&
                 continue;
             detail::CompensatedSum<double> mass_slope;
             for (size_t s = 0; s < species.size(); ++s)
-                mass_slope += static_cast<double>(slopes[f][FirstSpecies + s]) * species[s].molarMass;
+                mass_slope += slopes[f][FirstSpecies + s] * species[s].molarMass;
             // At most half the donor volume can leave. The retained stock is then
             // a nonnegative combination of the center and the reflected face stocks
             // for any subset of exporting faces. Certify the actual rounded packets below.
-            factor = energy.reflected_slope_factor(
-                center_energy, static_cast<double>(slopes[f][U]), mass_slope.value(), factor);
+            factor = energy.reflected_slope_factor(center_energy, slopes[f][U], mass_slope.value(), factor);
         }
     }
     const double factor = limit(certify_donor, initial);
@@ -1355,12 +1455,12 @@ void stage_packets(const Mesh& mesh, const Flow::Options& options, const Carrier
                             density = traces(face, first + columns.density());
                             require(std::isfinite(density) && density > 0, "Invalid QBMM linear face EOS density.");
                             const auto trace_mass = material_mass(family, moles(trace));
-                            interval.theta +=
-                                pressure_theta(trace_mass, h, outward == 0. ? .25 : .5, donor_volume, density);
+                            interval.theta.append(qbmm_detail::product_terms({trace_mass, h, outward == 0. ? .25 : .5},
+                                donor_volume, qbmm_reconstruction_tolerance, density));
                         }
                         if (outward > 0.)
                         {
-                            withdrawal(family, trace, static_cast<long double>(h) * outward, donor_volume, transfer);
+                            withdrawal(family, trace, h, outward, donor_volume, transfer);
                             const auto mass = material_mass(family, moles(transfer));
                             if (capillary)
                             {
@@ -1368,25 +1468,27 @@ void stage_packets(const Mesh& mesh, const Flow::Options& options, const Carrier
                                 transfer[W] = trace[W];
                                 require(std::isfinite(transfer[W]) && transfer[W] > 0.,
                                     "Invalid QBMM linear capillary face withdrawal.");
-                                caloric += traces(face, first + columns.caloric()) * .5;
+                                caloric.append(
+                                    qbmm_detail::product_terms({traces(face, first + columns.caloric()), .5}));
                             }
                             else
                             {
                                 transfer[W] = represented(material_volume(mass, density));
-                                caloric += mass * traces(face, first + columns.caloric()) * .5L;
+                                caloric.append(
+                                    qbmm_detail::product_terms({mass, traces(face, first + columns.caloric()), .5}));
                             }
-                            interval.momentum[side][Mass] += mass * (sign * .5);
+                            interval.momentum[side][Mass].append(qbmm_detail::product_terms({mass, sign * .5}));
                             for (size_t axis = 0; axis < dimensions; ++axis)
-                                interval.momentum[side][CarrierMomentum + axis] +=
-                                    mass * traces(face, first + columns.carrier() + axis) * (sign * .5);
-                            energy += .5L * std::abs(transfer[U]);
+                                interval.momentum[side][CarrierMomentum + axis].append(qbmm_detail::product_terms(
+                                    {mass, traces(face, first + columns.carrier() + axis), sign * .5}));
+                            energy += .5 * std::abs(transfer[U]);
                         }
                     }
                 }
                 for (size_t q = 0; q < columns.block; ++q)
                 {
                     packets(face, (a * sides + side) * columns.block + q) = transfer[q];
-                    interval.direction[side][q] += (sign * .5L) * transfer[q];
+                    interval.direction[side][q].append(qbmm_detail::product_terms({sign * .5, transfer[q]}));
                 }
             }
         }
@@ -1397,8 +1499,15 @@ double balance(double before, double after, Accumulator defect, const Accumulato
 {
     defect += before;
     defect += -after;
-    const auto scale = gross.value() + std::abs(static_cast<long double>(before)) + std::abs(after);
-    const double normalized = relative_difference(defect.value(), scale) / tolerance;
+    const auto gross_value = gross.value();
+    double scale = gross_value + std::abs(before) + std::abs(after);
+    auto change = defect.value();
+    if (std::isinf(scale) && std::isfinite(gross_value))
+    {
+        scale = std::scalbn(gross_value, -2) + std::scalbn(std::abs(before), -2) + std::scalbn(std::abs(after), -2);
+        change = std::scalbn(change, -2);
+    }
+    const double normalized = relative_difference(change, scale) / tolerance;
     require(normalized <= 1., "QBMM linear transport fails its represented cell/face balance.");
     return normalized;
 }
@@ -1421,8 +1530,8 @@ struct StepTransfer
 
     void add(double amount, double sign)
     {
-        net += static_cast<long double>(amount) * sign;
-        gross += static_cast<long double>(std::abs(amount)) * std::abs(sign);
+        net += amount * sign;
+        gross += std::abs(amount) * std::abs(sign);
     }
 };
 
@@ -1466,7 +1575,7 @@ void apply_stage(const Mesh& mesh, const Flow::Options& options, Flow::State& st
                     continue;
                 auto endpoint = stage_transfer[q].net;
                 endpoint += before[q];
-                after[q] = represented(endpoint.value());
+                after[q] = represented(endpoint);
             }
             check_realizable(family, after, "forward-Euler endpoint");
             for (size_t q = 0; q < width; ++q)
@@ -1503,7 +1612,7 @@ void complete_substep(const Flow::Options& options, const Flow::State& start, Fl
                 {
                     auto update = step[base + q].net;
                     update += before[q];
-                    after[q] = represented(update.value());
+                    after[q] = represented(update);
                 }
             check_realizable(family, after, "SSPRK2 endpoint");
             for (size_t q = 0; q < width; ++q)
@@ -1511,8 +1620,14 @@ void complete_substep(const Flow::Options& options, const Flow::State& start, Fl
                 {
                     const auto& transfer = step[base + q];
                     Accumulator half_change;
-                    half_change += -.5L * before[q];
-                    half_change += .5L * second_euler[q];
+                    const double first = before[q], second = second_euler[q];
+                    if (std::signbit(first) == std::signbit(second))
+                        half_change += .5 * (second - first);
+                    else
+                    {
+                        half_change += -.5 * first;
+                        half_change += .5 * second;
+                    }
                     const double residual =
                         std::max(balance(before[q], after[q], transfer.net, transfer.gross, tolerance),
                             balance(before[q], after[q], half_change, transfer.gross, tolerance));
@@ -1856,7 +1971,7 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
                     else
                     {
                         require(cell.work_volume.value() > 0., "QBMM linear material work volume is nonpositive.");
-                        result.advected_material_volumes[c][phase] = represented(cell.work_volume.value());
+                        result.advected_material_volumes[c][phase] = represented(cell.work_volume);
                     }
                 }
             for (size_t f = 0; f < nf; ++f)
@@ -1866,7 +1981,9 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
                 {
                     const auto& interval = faces[f * phases.size() + a];
                     forward.append(interval.momentum[0][Mass]);
-                    backward.append(interval.momentum[1][Mass]);
+                    const auto [negative_mass, correction] = interval.momentum[1][Mass].components();
+                    backward += -negative_mass;
+                    backward += -correction;
                     net_mass.append(interval.momentum[0][Mass]);
                     net_mass.append(interval.momentum[1][Mass]);
                     theta.append(interval.theta);
@@ -1876,14 +1993,14 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
                         face_receipt(interval, dt, transport_flux.local_value(static_cast<LO>(f)));
                 }
                 auto& physical = result.integrated_faces[f];
-                physical.forward_mass = rounded_rate(forward.value());
-                physical.backward_mass = rounded_rate(-backward.value());
-                physical.net_mass = rounded_rate(net_mass.value());
-                physical.theta = rounded_rate(theta.value());
-                physical.material_volume = rounded_rate(material_volume.value());
+                physical.forward_mass = rounded_rate(forward);
+                physical.backward_mass = rounded_rate(backward);
+                physical.net_mass = rounded_rate(net_mass);
+                physical.theta = rounded_rate(theta);
+                physical.material_volume = rounded_rate(material_volume);
             }
-            result.local_caloric_transport_magnitude = represented(caloric.value());
-            result.local_energy_transport_magnitude = represented(energy.value());
+            result.local_caloric_transport_magnitude = represented(caloric);
+            result.local_energy_transport_magnitude = represented(energy);
         });
     validate_closed_balances(
         mesh, options, accepted, candidate, phases, columns.block, accepted_material_volumes, result);

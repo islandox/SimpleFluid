@@ -1,5 +1,6 @@
 #include "solvers/details/LowMachQbmmKineticTransport.hh"
 #include "equations/CollectiveValidation.hh"
+#include "equations/details/QbmmArithmetic.hh"
 #include "solvers/details/LowMachQbmmCapillaryRecovery.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
 #include "solvers/details/LowMachQbmmState.hh"
@@ -15,7 +16,16 @@ namespace
 {
 using namespace qbmm_explicit_detail;
 using Evaluation = QbmmApplicabilityEvaluation;
-using CapillarySum = SimpleFluid::detail::CompensatedSum<double>;
+using Sum = SimpleFluid::detail::CompensatedSum<double>;
+using qbmm_detail::product;
+using qbmm_detail::product_terms;
+
+void add_product(Sum& sum, double left, double right)
+{
+    const double high = left * right;
+    sum += high;
+    sum += std::fma(left, right, -high);
+}
 
 constexpr size_t nodes = 2;
 
@@ -208,6 +218,59 @@ std::vector<UnresolvedOffset> unresolved_offsets(const Mesh& mesh)
     return unresolved;
 }
 
+template<class Area> double projected_speed(double phi, const Vector& slip, const Area& area)
+{
+    Accumulator projected;
+    projected += phi;
+    bool normal = true;
+    for (size_t axis = 0; axis < dimensions; ++axis)
+    {
+        const double velocity = slip.component(axis), measure = area.component(axis);
+        require(std::isfinite(velocity) && std::isfinite(measure), "Nonfinite QBMM kinetic slip projection operand.");
+        const double product = velocity * measure;
+        if (std::isnormal(product) || velocity == 0 || measure == 0)
+            add_product(projected, velocity, measure);
+        else
+            normal = false;
+    }
+    if (normal && std::isfinite(projected.value()))
+        return represented(projected);
+
+    // Individual slip contributions may cross the binary64 range even when
+    // their signed sum is representable. Retain them on a common binary scale.
+    std::array<double, dimensions> velocities{}, measures{};
+    std::array<int, dimensions> exponents{};
+    int phi_exponent;
+    const double carrier = std::frexp(phi, &phi_exponent);
+    int exponent = phi == 0 ? std::numeric_limits<int>::min() : phi_exponent;
+    for (size_t axis = 0; axis < dimensions; ++axis)
+    {
+        int ve, ae;
+        velocities[axis] = std::frexp(slip.component(axis), &ve);
+        measures[axis] = std::frexp(area.component(axis), &ae);
+        if (velocities[axis] != 0 && measures[axis] != 0)
+        {
+            exponents[axis] = ve + ae;
+            exponent = std::max(exponent, exponents[axis]);
+        }
+    }
+    projected = {};
+    if (phi != 0)
+        projected += std::scalbn(carrier, phi_exponent - exponent);
+    for (size_t axis = 0; axis < dimensions; ++axis)
+        if (velocities[axis] != 0 && measures[axis] != 0)
+            add_product(projected, std::scalbn(velocities[axis], exponents[axis] - exponent), measures[axis]);
+
+    if (exponent >= 0)
+        return qbmm_detail::checked_scale(projected.value(), exponent, eps);
+    const int divisor_exponent = std::min(-exponent, std::numeric_limits<double>::max_exponent - 1);
+    Accumulator numerator;
+    for (const double part : projected.components())
+        numerator += std::scalbn(part, exponent + divisor_exponent);
+    require(numerator.value() != 0 || projected.value() == 0, "QBMM kinetic transfer underflows binary64.");
+    return represented(numerator, std::scalbn(1., divisor_exponent));
+}
+
 template<class Trace, class Speeds>
 void stage_speeds(const Mesh& mesh, const Flow::Traits::scalar_face_type& carrier, const Trace& trace,
     const Speeds& speeds, size_t families)
@@ -235,29 +298,100 @@ void stage_speeds(const Mesh& mesh, const Flow::Traits::scalar_face_type& carrie
                     {
                         const auto atom = base + FirstAtom + i * AtomColumns;
                         const auto slip = trace_vector(trace, donor, atom + Slip);
-                        long double projected = phi;
-                        for (size_t axis = 0; axis < dimensions; ++axis)
-                        {
-                            const double velocity = slip.component(axis), measure = area.component(axis);
-                            const long double contribution = static_cast<long double>(velocity) * measure;
-                            const long double sum = projected + contribution;
-                            // Preserve the sign of a nearly cancelling carrier and slip contribution.
-                            if (contribution != 0 && std::abs(sum) <= eps * std::abs(projected))
-                            {
-                                const double bias = static_cast<double>(projected);
-                                projected = std::isfinite(bias)
-                                                ? (projected - bias) + std::fma(velocity, measure, bias)
-                                                : sum;
-                            }
-                            else
-                                projected = sum;
-                        }
-                        speed = represented(projected);
+                        speed = projected_speed(phi, slip, area);
                     }
                     speeds(face, outgoing_column(a, side, i)) = speed;
                 }
             }
     }
+}
+
+template<class Speeds>
+Sum outgoing_rates(const Mesh& mesh, LO cell, const Speeds& speeds, size_t family, size_t atom, int& exponent)
+{
+    const auto outgoing = [&](auto face)
+    {
+        const size_t side = mesh.owner_cell(face) == cell ? 0 : 1;
+        return active_speed(speeds(face, outgoing_column(family, side, atom)), side);
+    };
+    Sum rate;
+    double largest = 0;
+    for (const auto face : mesh.faces(cell))
+    {
+        const double speed = outgoing(face);
+        rate += speed;
+        largest = std::max(largest, speed);
+    }
+    exponent = 0;
+    if (largest > 0 && !std::isnormal(rate.value()))
+    {
+        // A sum of valid face speeds can overflow. Normalize by a power of two
+        // before summing, also covering rates made up entirely of subnormals.
+        exponent = std::ilogb(largest);
+        rate = {};
+        for (const auto face : mesh.faces(cell))
+            rate += std::scalbn(outgoing(face), -exponent);
+    }
+    return rate;
+}
+
+// With independent exponents for h, q, c and V, neither h*q nor c*V
+// underflows in the sign test. FMA retains the residual of each product.
+double reservation_margin(double h, const Sum& rate, int rate_exponent, double cap, double volume, int& exponent)
+{
+    int h_exponent, cap_exponent, volume_exponent;
+    const double hm = std::frexp(h, &h_exponent);
+    const double cm = std::frexp(cap, &cap_exponent);
+    const double vm = std::frexp(volume, &volume_exponent);
+    const auto [high, correction] = rate.components();
+    int shift;
+    const double rm = std::frexp(high, &shift);
+    const int used_exponent = h_exponent + rate_exponent + shift;
+    const int cap_volume_exponent = cap_exponent + volume_exponent;
+    exponent = std::max(used_exponent, cap_volume_exponent);
+    Sum margin;
+    add_product(margin, std::scalbn(cm, cap_volume_exponent - exponent), vm);
+    add_product(margin, -std::scalbn(hm, used_exponent - exponent), rm);
+    if (correction != 0)
+    {
+        int correction_exponent;
+        const double cm_rate = std::frexp(correction, &correction_exponent);
+        const double h_scaled = std::scalbn(hm, h_exponent + rate_exponent + correction_exponent - exponent);
+        // At an exact tie the correction decides even when its magnitude
+        // is outside the binary64 range of the comparison.
+        if (h_scaled * cm_rate == 0 && margin.value() == 0)
+            return std::copysign(std::numeric_limits<double>::denorm_min(), -correction);
+        add_product(margin, -h_scaled, cm_rate);
+    }
+    return margin.value();
+}
+
+double reservation_limit(const Sum& rate, int rate_exponent, double cap, double volume)
+{
+    int cap_exponent, volume_exponent, shift;
+    const double cm = std::frexp(cap, &cap_exponent);
+    const double vm = std::frexp(volume, &volume_exponent);
+    const double rm = std::frexp(rate.value(), &shift);
+    const double infinity = std::numeric_limits<double>::infinity();
+    const double largest = std::numeric_limits<double>::max();
+    double bound = std::min(largest, std::scalbn(cm * vm / rm, cap_exponent + volume_exponent - rate_exponent - shift));
+    const auto fits = [&](double duration)
+    {
+        int exponent;
+        return duration == 0 || reservation_margin(duration, rate, rate_exponent, cap, volume, exponent) >= 0;
+    };
+    while (!fits(bound))
+        bound = std::nextafter(bound, 0.);
+    // The rounded quotient can be on either side of the limit. Check the
+    // successor too, including when the quotient itself is subnormal.
+    while (bound < largest)
+    {
+        const double next = std::nextafter(bound, infinity);
+        if (!fits(next))
+            return bound;
+        bound = next;
+    }
+    return infinity;
 }
 
 template<class Speeds> double reserve(const Mesh& mesh, const Speeds& speeds, size_t families, double cfl)
@@ -266,89 +400,77 @@ template<class Speeds> double reserve(const Mesh& mesh, const Speeds& speeds, si
     for (size_t c = 0; c < mesh.num_owned_cells(); ++c)
     {
         const auto cell = static_cast<LO>(c);
-        const auto volume = mesh.cell_volume(cell);
+        const double volume = mesh.cell_volume(cell);
         require(std::isfinite(volume) && volume > 0, "Invalid QBMM kinetic bulk volume.");
-        const long double cap_volume = static_cast<long double>(cfl) * volume;
         for (size_t a = 0; a < families; ++a)
             for (size_t i = 0; i < nodes; ++i)
             {
-                Accumulator rate;
-                for (const auto face : mesh.faces(cell))
-                {
-                    const size_t direction = mesh.owner_cell(face) == cell ? 0 : 1;
-                    rate += active_speed(speeds(face, outgoing_column(a, direction, i)), direction);
-                }
-                const long double outgoing_rate = rate.value();
-                require(std::isfinite(outgoing_rate), "Nonfinite QBMM kinetic outgoing rate.");
-                if (outgoing_rate > 0)
-                {
-                    const long double duration = cap_volume / outgoing_rate;
-                    if (duration <= std::numeric_limits<double>::max())
-                    {
-                        double bound = static_cast<double>(duration);
-                        if (bound > duration)
-                            bound = std::nextafter(bound, 0.);
-                        local_limit = std::min(local_limit, bound);
-                    }
-                }
+                int exponent;
+                const Sum rate = outgoing_rates(mesh, cell, speeds, a, i, exponent);
+                require(std::isfinite(rate.value()), "Nonfinite QBMM kinetic outgoing rate.");
+                if (rate.value() > 0)
+                    local_limit = std::min(local_limit, reservation_limit(rate, exponent, cfl, volume));
             }
     }
     return local_limit;
 }
 
-template<class Speeds>
-double verify_reservations(
-    const Mesh& mesh, const Speeds& speeds, size_t families, double h, double cap, std::vector<long double>& remainders)
+double moved_atom_count(double h, double speed, double volume, double weight)
+{
+    return product({h, speed, weight}, volume, eps);
+}
+
+template<class Speeds, class Trace>
+double verify_reservations(const Mesh& mesh, const Speeds& speeds, const Trace& trace, size_t families, double h,
+    double cap, std::vector<double>& remainders)
 {
     double local_maximum = 0;
     for (size_t c = 0; c < mesh.num_owned_cells(); ++c)
     {
         const auto cell = static_cast<LO>(c);
-        const auto volume = mesh.cell_volume(cell);
+        const double volume = mesh.cell_volume(cell);
         for (size_t a = 0; a < families; ++a)
             for (size_t i = 0; i < nodes; ++i)
             {
-                Accumulator used, remainder;
-                remainder += 1.L;
-                for (const auto face : mesh.faces(cell))
+                auto& retained = remainders[(c * families + a) * nodes + i];
+                const size_t atom = a * trace_columns + FirstAtom + i * AtomColumns;
+                const double weight = trace(cell, atom + Weight);
+                retained = weight;
+                int rate_exponent;
+                const Sum rate = outgoing_rates(mesh, cell, speeds, a, i, rate_exponent);
+                if (rate.value() == 0)
+                    continue;
+                int exponent, volume_exponent;
+                const double margin = reservation_margin(h, rate, rate_exponent, cap, volume, exponent);
+                const double vm = std::frexp(volume, &volume_exponent);
+                const double remaining = std::scalbn(margin / vm, exponent - volume_exponent);
+                // Evaluate the reported fraction directly when cap minus
+                // remaining would lose most of its significant bits.
+                double actual = cap - remaining;
+                if (actual < .5 * cap)
                 {
-                    const size_t direction = mesh.owner_cell(face) == cell ? 0 : 1;
-                    const double speed = active_speed(speeds(face, outgoing_column(a, direction, i)), direction);
-                    const long double fraction = static_cast<long double>(h) * speed / volume;
-                    used += fraction;
-                    remainder += -fraction;
+                    int h_exponent, shift;
+                    const double hm = std::frexp(h, &h_exponent);
+                    const double rm = std::frexp(rate.value(), &shift);
+                    actual = std::scalbn(hm * rm / vm, h_exponent + rate_exponent + shift - volume_exponent);
                 }
-                auto excess = used;
-                excess += -cap;
-                const long double used_fraction = used.value();
-                const double actual = rounded_rate(used_fraction);
-                bool exceeds_cap = excess.value() > 0;
-                long double retained = remainder.value();
-                if (actual == cap && used_fraction > 0)
-                {
-                    // On the cap, retain product roundoff to distinguish a small
-                    // withdrawal excess from complete or almost complete evacuation.
-                    const double cap_volume = cap * volume;
-                    SimpleFluid::detail::CompensatedSum<double> margin;
-                    margin += cap_volume;
-                    margin += std::fma(cap, volume, -cap_volume);
+                // The constructive stock uses the represented allocations
+                // exchanged with the receivers. Keep the physical cap and
+                // the no-borrowing count check independent.
+                Sum stock;
+                stock += weight;
+                if (margin >= 0)
                     for (const auto face : mesh.faces(cell))
                     {
-                        const size_t direction = mesh.owner_cell(face) == cell ? 0 : 1;
-                        const double speed = active_speed(speeds(face, outgoing_column(a, direction, i)), direction);
-                        if (speed == 0)
-                            continue;
-                        const double swept_volume = h * speed;
-                        margin += -swept_volume;
-                        margin += -std::fma(h, speed, -swept_volume);
+                        const size_t side = mesh.owner_cell(face) == cell ? 0 : 1;
+                        const double speed = active_speed(speeds(face, outgoing_column(a, side, i)), side);
+                        stock += -moved_atom_count(h, speed, volume, weight);
                     }
-                    const double remaining_volume = margin.value();
-                    exceeds_cap = remaining_volume < 0;
-                    retained = (1.L - cap) + remaining_volume / volume;
-                }
-                remainders[(c * families + a) * nodes + i] = retained;
-                local_maximum = std::max(local_maximum,
-                    exceeds_cap ? std::nextafter(actual, std::numeric_limits<double>::infinity()) : actual);
+                retained = stock.value();
+                local_maximum = std::max(
+                    local_maximum, margin < 0 || retained < 0
+                                       ? std::nextafter(std::max(actual, cap), std::numeric_limits<double>::infinity())
+                                       : actual);
             }
     }
     return local_maximum;
@@ -360,26 +482,11 @@ void fill_species_packet(const QbmmPopulationSchema& family, double scaled_mass,
     constexpr double composition_tolerance = 64 * eps;
     const auto fractions = family.mass_fractions();
     const auto& species = family.catalog().species();
-    const long double mass = static_cast<long double>(scaled_mass) * family.mass_scale_kg();
     for (size_t s = 0; s < moles.size(); ++s)
-    {
-        if (fractions[s] == 0)
-        {
-            moles[s] = 0;
-            continue;
-        }
-        const long double amount = mass * fractions[s] / species[s].molarMass;
-        require(std::isfinite(amount) && amount <= std::numeric_limits<double>::max(),
-            "QBMM value exceeds the representable range.");
-        moles[s] = rounded_rate(amount);
-        require(moles[s] != 0, "A nonzero QBMM value underflows to zero.");
-        const long double represented_moles = moles[s];
-        require(std::abs(represented_moles - amount) <= composition_tolerance * std::max(represented_moles, amount),
-            "The QBMM value cannot be represented within the roundoff budget.");
-    }
+        moles[s] =
+            product({scaled_mass, family.mass_scale_kg(), fractions[s]}, species[s].molarMass, composition_tolerance);
     const double recovered = family.scaled_mass_change(moles);
-    require(std::abs(static_cast<long double>(recovered) - scaled_mass) <=
-                composition_tolerance * static_cast<long double>(std::max(recovered, scaled_mass)),
+    require(qbmm_detail::close(recovered, scaled_mass, composition_tolerance),
         "The QBMM packet cannot represent its requested mass.");
 }
 
@@ -393,9 +500,10 @@ double capillary_product(double multiplier, double value, const char* message)
 template<class Trace, class Speeds, class Packet>
 void stage_packets(const Mesh& mesh, const Flow::Options& options, const std::vector<size_t>& phases,
     const Trace& trace, const Speeds& speeds, const Packet& packet, size_t packet_columns,
-    std::vector<FaceInterval>& intervals, Accumulator& caloric, Accumulator& energy, double h,
+    std::vector<FaceInterval>& intervals, Accumulator& caloric, Accumulator& energy, double h, int pressure_shift,
     std::span<Accumulator> channels, std::span<double> moles)
 {
+    const double pressure_h = std::scalbn(h, pressure_shift);
     for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
     {
         const auto face = static_cast<LO>(f);
@@ -416,7 +524,7 @@ void stage_packets(const Mesh& mesh, const Flow::Options& options, const std::ve
                 const auto rank = static_cast<size_t>(trace(donor, base + Rank));
                 const size_t first = (a * sides + side) * packet_columns;
                 std::ranges::fill(channels, Accumulator{});
-                CapillarySum capillary_volume, capillary_energy;
+                Sum capillary_volume, capillary_energy;
                 for (size_t i = 0; !wall && i < rank; ++i)
                 {
                     const auto atom = base + FirstAtom + i * AtomColumns;
@@ -437,52 +545,45 @@ void stage_packets(const Mesh& mesh, const Flow::Options& options, const std::ve
                         const double fraction = qbmm_native_law_detail::kinetic_ratio(occupied, volume);
                         const double alpha = capillary_product((speed == 0 ? .5 : 1.) * fraction, h,
                             "QBMM kinetic capillary pressure coefficient is not representable.");
-                        interval.theta += alpha;
+                        interval.theta += std::scalbn(alpha, pressure_shift);
                         for (size_t axis = 0; axis < dimensions; ++axis)
-                            interval.slip += finite_rate(alpha * slip.component(axis) * area.component(axis),
+                        {
+                            const double slip_volume = finite_rate(alpha * slip.component(axis) * area.component(axis),
                                 "QBMM kinetic capillary slip volume is not representable.");
+                            interval.slip += std::scalbn(slip_volume, pressure_shift);
+                        }
                     }
                     else
                     {
                         require(std::isfinite(density) && density > 0, "Invalid QBMM kinetic packet divisor.");
                         const double scale = family.mass_scale_kg();
-                        const long double swept = static_cast<long double>(h) / volume;
-                        const long double alpha = swept * (speed == 0 ? .5L : 1.L) * weight * support * scale / density;
-                        interval.theta += alpha;
+                        const double side_weight = speed == 0 ? .5 : 1.;
+                        interval.theta.append(
+                            product_terms({pressure_h, side_weight, weight, support, scale}, volume, eps, density));
                         for (size_t axis = 0; axis < dimensions; ++axis)
-                            interval.slip += alpha * slip.component(axis) * area.component(axis);
+                            interval.slip.append(product_terms({pressure_h, side_weight, weight, support, scale,
+                                                                   slip.component(axis), area.component(axis)},
+                                volume, eps, density));
                     }
                     if (outward == 0)
                         continue;
                     const auto carrier = trace_vector(trace, donor, base + Carrier);
-                    const double count = represented(static_cast<long double>(h) * outward / volume * weight);
-                    const long double first_moment = static_cast<long double>(count) * support;
-                    const long double second_moment = first_moment * support;
-                    const double h1 = represented(first_moment);
+                    const double count = moved_atom_count(h, outward, volume, weight);
+                    const double h1 = product({count, support}, 1., eps);
                     channels[H0] += count;
                     channels[H1] += h1;
-                    channels[H2] += represented(second_moment);
-                    channels[H3] += represented(second_moment * support);
+                    channels[H2] += product({count, support, support}, 1., eps);
+                    channels[H3] += product({count, support, support, support}, 1., eps);
                     fill_species_packet(family, h1, moles);
                     auto& momentum = interval.momentum[side];
-                    Accumulator material;
                     for (size_t s = 0; s < moles.size(); ++s)
-                    {
                         channels[FirstSpecies + s] += moles[s];
-                        const double molar_mass = family.catalog().species()[s].molarMass;
-                        const long double species_mass = static_cast<long double>(moles[s]) * molar_mass;
-                        material += species_mass;
-                        if constexpr (std::numeric_limits<long double>::digits == std::numeric_limits<double>::digits)
-                        {
-                            // Preserve the product residual in the directional budget on binary64-only targets.
-                            momentum[Mass] += sign * species_mass;
-                            momentum[Mass] += sign * std::fma(moles[s], molar_mass, -static_cast<double>(species_mass));
-                        }
-                    }
-                    const long double mass = material.value();
-                    require(std::isfinite(mass) && mass > 0, "QBMM kinetic atom count and material transfer disagree.");
-                    if constexpr (std::numeric_limits<long double>::digits > std::numeric_limits<double>::digits)
-                        momentum[Mass] += sign * mass;
+                    const auto material = material_mass_terms(moles, family.catalog());
+                    auto [mass, correction] = material.components();
+                    require(std::isfinite(material.value()) && material.value() > 0,
+                        "QBMM kinetic atom count and material transfer disagree.");
+                    momentum[Mass] += sign * mass;
+                    momentum[Mass] += sign * correction;
                     if (capillary)
                     {
                         const double energy_packet = capillary_product(count, trace(donor, atom + NodeEnergy),
@@ -498,27 +599,36 @@ void stage_packets(const Mesh& mesh, const Flow::Options& options, const std::ve
                     {
                         const double donor_mass = trace(donor, base + MaterialMass);
                         require(std::isfinite(donor_mass) && donor_mass > 0, "Invalid QBMM kinetic packet divisor.");
-                        const long double energy_packet =
-                            static_cast<long double>(trace(donor, base + Energy)) / donor_mass * mass;
-                        channels[U] += energy_packet;
-                        energy += std::abs(energy_packet);
-                        channels[W] += mass / density;
-                        caloric += mass * trace(donor, base + CaloricSpecific);
+                        const double donor_energy = trace(donor, base + Energy);
+                        auto energy_packet = product_terms({donor_energy, mass}, donor_mass, eps);
+                        energy_packet += donor_energy * (correction / donor_mass);
+                        channels[U].append(energy_packet);
+                        const double energy_sign = std::copysign(1., donor_energy);
+                        for (const double part : energy_packet.components())
+                            energy += energy_sign * part;
+                        channels[W].append(product_terms({mass}, density, eps));
+                        channels[W] += correction / density;
+                        caloric.append(product_terms({mass, trace(donor, base + CaloricSpecific)}, 1., eps));
+                        caloric += correction * trace(donor, base + CaloricSpecific);
                     }
                     for (size_t axis = 0; axis < dimensions; ++axis)
                     {
-                        momentum[CarrierMomentum + axis] += sign * mass * carrier.component(axis);
-                        momentum[DriftMomentum + axis] += sign * mass * slip.component(axis);
+                        const double carrier_velocity = sign * carrier.component(axis);
+                        const double slip_velocity = sign * slip.component(axis);
+                        add_product(momentum[CarrierMomentum + axis], mass, carrier_velocity);
+                        add_product(momentum[CarrierMomentum + axis], correction, carrier_velocity);
+                        add_product(momentum[DriftMomentum + axis], mass, slip_velocity);
+                        add_product(momentum[DriftMomentum + axis], correction, slip_velocity);
                     }
                 }
                 if (capillary)
                 {
-                    channels[U] += capillary_energy.value();
-                    channels[W] += capillary_volume.value();
+                    channels[U].append(capillary_energy);
+                    channels[W].append(capillary_volume);
                 }
                 for (size_t q = 0; q < packet_columns; ++q)
                 {
-                    const double amount = represented(channels[q].value());
+                    const double amount = represented(channels[q]);
                     packet(face, first + q) = amount;
                     interval.direction[side][q] += sign * amount;
                 }
@@ -527,14 +637,19 @@ void stage_packets(const Mesh& mesh, const Flow::Options& options, const std::ve
     }
 }
 
-void compare(long double actual, long double constructive)
+void compare(double actual, const Accumulator& constructive)
 {
-    require(relative_difference(actual - constructive, actual + constructive) <= 2 * qbmm_reconstruction_tolerance,
+    auto defect = constructive;
+    defect += -actual;
+    const double scale = std::max(actual, constructive.value());
+    const double magnitude = scale > 0 ? actual / scale + constructive.value() / scale : 0.;
+    const double normalized = scale > 0 ? defect.value() / scale : defect.value();
+    require(relative_difference(normalized, magnitude) <= 2 * qbmm_reconstruction_tolerance,
         "QBMM kinetic canonical endpoint disagrees with the constructive measure.");
 }
 
-double updated_amount(double before, long double incoming, long double outgoing, const Accumulator& net, bool depleted,
-    bool nonnegative, double tolerance, double& maximum_residual)
+double updated_amount(double before, const Accumulator& incoming, const Accumulator& outgoing, const Accumulator& net,
+    bool depleted, bool nonnegative, double tolerance, double& maximum_residual)
 {
     auto result = net;
     result += before;
@@ -543,14 +658,18 @@ double updated_amount(double before, long double incoming, long double outgoing,
     // the donor before adopting the incoming measure, including exact vacuum.
     if (depleted)
     {
-        const long double remainder = before - outgoing;
-        const long double donor = std::abs(before) + std::abs(outgoing);
-        require(relative_difference(remainder, donor) <= 2 * qbmm_reconstruction_tolerance,
+        auto remainder = outgoing;
+        remainder += -before;
+        const double debit = outgoing.value();
+        const double scale = std::max(std::abs(before), std::abs(debit));
+        const double donor = scale > 0 ? std::abs(before) / scale + std::abs(debit) / scale : 0.;
+        const double normalized = scale > 0 ? remainder.value() / scale : remainder.value();
+        require(relative_difference(normalized, donor) <= 2 * qbmm_reconstruction_tolerance,
             "QBMM kinetic complete evacuation disagrees with the authoritative stock.");
     }
     else
         require(!nonnegative || result.value() >= 0, "QBMM kinetic withdrawal exceeds its canonical stock.");
-    const double actual = represented(depleted ? incoming : result.value());
+    const double actual = represented(depleted ? incoming : result);
     if (actual == before && before != 0)
     {
         const bool withdrawal = before > 0 ? net.value() < 0 : net.value() > 0;
@@ -558,9 +677,13 @@ double updated_amount(double before, long double incoming, long double outgoing,
     }
     auto defect = result;
     defect += -actual;
-    const long double magnitude = static_cast<long double>(std::abs(before)) + std::abs(actual) +
-                                  std::abs(incoming) + std::abs(outgoing);
-    const double residual = relative_difference(defect.value(), magnitude) / tolerance;
+    const double credit = incoming.value(), debit = outgoing.value();
+    const double scale = std::max({std::abs(before), std::abs(actual), std::abs(credit), std::abs(debit)});
+    const double magnitude = scale > 0 ? std::abs(before / scale) + std::abs(actual / scale) +
+                                             std::abs(credit / scale) + std::abs(debit / scale)
+                                       : 0.;
+    const double normalized = scale > 0 ? defect.value() / scale : defect.value();
+    const double residual = relative_difference(normalized, magnitude) / tolerance;
     require(residual <= 1, "QBMM kinetic component fails its canonical cell/face balance.");
     maximum_residual = std::max(maximum_residual, residual);
     return actual;
@@ -569,7 +692,7 @@ double updated_amount(double before, long double incoming, long double outgoing,
 template<class Trace, class Packet>
 void apply_packets(const Mesh& mesh, const Flow::Options& options, Flow::State& candidate,
     const std::vector<size_t>& phases, const Trace& trace, const Packet& packet, size_t packet_columns,
-    const std::vector<long double>& remainders, std::vector<CellInterval>& intervals, TransportResult& result,
+    const std::vector<double>& remainders, std::vector<CellInterval>& intervals, TransportResult& result,
     std::array<std::vector<Accumulator>, 3>& channels)
 {
     auto& [incoming, outgoing, net] = channels;
@@ -610,12 +733,10 @@ void apply_packets(const Mesh& mesh, const Flow::Options& options, Flow::State& 
                 exhausted &= remainder == 0;
                 const size_t atom = a * trace_columns + FirstAtom + i * AtomColumns;
                 const double support = trace(cell, atom + Support);
-                long double moment = remainder * trace(cell, atom + Weight);
-                for (auto& channel : constructive)
-                {
-                    channel += moment;
-                    moment *= support;
-                }
+                constructive[H0] += remainder;
+                constructive[H1].append(product_terms({remainder, support}));
+                constructive[H2].append(product_terms({remainder, support, support}));
+                constructive[H3].append(product_terms({remainder, support, support, support}));
             }
             for (size_t k = 0; k < constructive.size(); ++k)
                 constructive[k].append(incoming[k]);
@@ -626,8 +747,8 @@ void apply_packets(const Mesh& mesh, const Flow::Options& options, Flow::State& 
             const double tolerance = options.conservation_relative_tolerance;
             const auto update = [&](size_t channel, double before_amount, bool nonnegative, double& residual)
             {
-                return updated_amount(before_amount, incoming[channel].value(), outgoing[channel].value(), net[channel],
-                    exhausted, nonnegative, tolerance, residual);
+                return updated_amount(before_amount, incoming[channel], outgoing[channel], net[channel], exhausted,
+                    nonnegative, tolerance, residual);
             };
             *stock.phase_numbers[phase] = update(H0, before[0], true, result.maximum_population_residual);
             shape.H2 = update(H2, before[2], true, result.maximum_shape_residual);
@@ -638,7 +759,7 @@ void apply_packets(const Mesh& mesh, const Flow::Options& options, Flow::State& 
             const auto after =
                 qbmm_cell_moments(family, qbmm_native_law_detail::kinetic_cell_view(family, stock, phase));
             for (size_t k = 0; k < constructive.size(); ++k)
-                compare(after[k], constructive[k].value());
+                compare(after[k], constructive[k]);
             const auto quadrature = invert_qbmm_moments(after);
             if (!quadrature.valid())
                 throw std::invalid_argument(
@@ -671,7 +792,7 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
     TransportResult result;
     TraceScratch trace_scratch;
     std::vector<LawTrace> laws;
-    std::vector<long double> remainders;
+    std::vector<double> remainders;
     std::vector<FaceInterval> faces;
     std::vector<CellInterval> cells;
     std::vector<Accumulator> face_channels;
@@ -752,6 +873,9 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
     // this immutable family/catalog order, and the synchronized substep loop.
     collective_detail::require_uniform_value(mesh, corrector, "QBMM kinetic corrector index");
     collective_detail::require_uniform_value(mesh, dt, "QBMM kinetic requested interval");
+    // A short interval can have a representable pressure rate even when
+    // multiplying it by the duration would erase the integrated coefficient.
+    const int pressure_shift = std::max(0, -std::ilogb(dt) - 1);
     collective_detail::require_uniform_value(mesh, cap, "QBMM kinetic CFL cap");
     collective_detail::require_uniform_value(mesh, max_substeps, "QBMM kinetic substep cap");
     collective_detail::require_uniform_value(mesh, phases.size(), "QBMM kinetic family count");
@@ -823,7 +947,7 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
                 "QBMM kinetic subcycle has no representable time progress.");
             double local_cfl = 0;
             collective_detail::collective_local_validation(mesh, "QBMM kinetic fractions actually used",
-                [&] { local_cfl = verify_reservations(mesh, speed, phases.size(), h, cap, remainders); });
+                [&] { local_cfl = verify_reservations(mesh, speed, trace, phases.size(), h, cap, remainders); });
             const double used = maximum(local_cfl);
             if (used <= cap)
             {
@@ -846,8 +970,8 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
                         for (size_t i = 0; i < law.closure.active_atoms; ++i)
                         {
                             const auto atom = a * trace_columns + FirstAtom + i * AtomColumns;
-                            const double mass_kg = represented(static_cast<long double>(trace(cell, atom + Support)) *
-                                                               options.qbmm_families[phase]->mass_scale_kg());
+                            const double mass_kg = product(
+                                {trace(cell, atom + Support), options.qbmm_families[phase]->mass_scale_kg()}, 1., eps);
                             result.law_receipts.push_back(
                                 {mesh.cell_geometry_global_id(cell), phase, static_cast<size_t>(result.substeps), i, h,
                                     mass_kg, law.closure.node_velocities[i], law.observations[i]});
@@ -859,7 +983,7 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
             [&]
             {
                 stage_packets(mesh, options, phases, trace, speed, packets->write(), packet_columns, faces, caloric,
-                    energy, h, face_channels, species_packet);
+                    energy, h, pressure_shift, face_channels, species_packet);
             });
         packets->synchronize();
         collective_detail::collective_local_validation(mesh, "QBMM kinetic constructive compression and balances",
@@ -895,7 +1019,7 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
                         result.advected_material_volumes[c][phase] = 0;
                     }
                     else
-                        result.advected_material_volumes[c][phase] = represented(cell.work_volume.value());
+                        result.advected_material_volumes[c][phase] = represented(cell.work_volume);
                 }
             for (size_t f = 0; f < nf; ++f)
             {
@@ -915,22 +1039,22 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
                             drift[axis].append(interval.momentum[side][DriftMomentum + axis]);
                     }
                     result.owned_flux[phases[a]][f] =
-                        face_receipt(interval, dt, carrier_flux.local_value(static_cast<LO>(f)));
+                        face_receipt(interval, dt, carrier_flux.local_value(static_cast<LO>(f)), pressure_shift);
                 }
                 auto net_mass = mass[0];
                 net_mass.append(mass[1]);
                 auto& momentum = result.integrated_faces[f];
-                momentum.forward_mass = rounded_rate(mass[0].value());
-                momentum.backward_mass = rounded_rate(-mass[1].value());
-                momentum.net_mass = rounded_rate(net_mass.value());
-                momentum.theta = rounded_rate(theta.value());
-                momentum.slip = rounded_rate(slip.value());
-                momentum.material_volume = rounded_rate(material_volume.value());
+                momentum.forward_mass = rounded_rate(mass[0]);
+                momentum.backward_mass = -rounded_rate(mass[1]);
+                momentum.net_mass = rounded_rate(net_mass);
+                momentum.theta = std::scalbn(rounded_rate(theta), -pressure_shift);
+                momentum.slip = std::scalbn(rounded_rate(slip), -pressure_shift);
+                momentum.material_volume = rounded_rate(material_volume);
                 for (size_t axis = 0; axis < dimensions; ++axis)
-                    momentum.drift[axis] = rounded_rate(drift[axis].value());
+                    momentum.drift[axis] = rounded_rate(drift[axis]);
             }
-            result.local_caloric_transport_magnitude = represented(caloric.value());
-            result.local_energy_transport_magnitude = represented(energy.value());
+            result.local_caloric_transport_magnitude = represented(caloric);
+            result.local_energy_transport_magnitude = represented(energy);
         });
     validate_closed_balances(
         mesh, options, accepted, candidate, phases, packet_columns, accepted_material_volumes, result);

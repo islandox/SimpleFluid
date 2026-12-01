@@ -2,7 +2,9 @@
 
 #include "FVM/details/OperatorDetails.hh"
 #include "equations/CollectiveValidation.hh"
+#include "equations/details/QbmmArithmetic.hh"
 #include "geometry/mesh/PredicateSigns2D.hh"
+#include "solvers/details/LowMachQbmmBudget.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
 
 #include <algorithm>
@@ -325,7 +327,7 @@ bool FaceOffsetFit::weights(const Vec3& offset, std::vector<double>& result) con
         Accumulator defect;
         defect += -offset.component(i);
         for (size_t k = 0; k < samples.size(); ++k)
-            defect += static_cast<long double>(result[k]) * samples[k].displacement.component(i);
+            defect.append(qbmm_detail::product_terms({result[k], samples[k].displacement.component(i)}));
         resolved &= relative_difference(defect.value(), distance) <= 4096 * eps;
     }
     return resolved;
@@ -337,55 +339,68 @@ double finite_rate(double value, const char* message)
     return value;
 }
 
-double relative_difference(long double difference, long double magnitude)
+double relative_difference(double difference, double magnitude)
 {
-    constexpr double infinity = std::numeric_limits<double>::infinity();
-    if (!std::isfinite(difference) || !std::isfinite(magnitude))
-        return infinity;
-    if (difference == 0)
-        return 0;
-    if (magnitude <= 0)
-        return infinity;
-    const long double relative = std::abs(difference) / magnitude;
-    return relative <= std::numeric_limits<double>::max() ? static_cast<double>(relative) : infinity;
+    return qbmm_detail::budget_error(difference, magnitude);
 }
 
-static long double checked_rate(long double amount, long double duration, const char* message)
+Accumulator material_mass_terms(std::span<const double> moles, const SpeciesCatalog& catalog)
 {
-    require(std::isfinite(duration) && duration > 0, "Invalid QBMM kinetic packet divisor.");
-    const long double rate = amount / duration;
-    require(std::isfinite(rate) && std::abs(rate) <= std::numeric_limits<double>::max(), message);
-    return rate;
-}
+    Accumulator mass;
+    const auto& species = catalog.species();
+    bool scale = false;
+    for (size_t s = 0; s < moles.size(); ++s)
+    {
+        const double molar_mass = species[s].molarMass;
+        const double high = moles[s] * molar_mass;
+        if (moles[s] == 0)
+            continue;
+        if (!std::isnormal(high))
+        {
+            scale = true;
+            break;
+        }
+        mass += high;
+        mass += std::fma(moles[s], molar_mass, -high);
+    }
+    if (!scale)
+        return mass;
 
-double represented(long double amount, long double divisor)
-{
-    const long double rate = checked_rate(amount, divisor, "QBMM kinetic transfer overflows binary64.");
-    const double value = static_cast<double>(rate);
-    require(value != 0 || amount == 0, "QBMM kinetic transfer underflows binary64.");
-    if (std::fpclassify(value) == FP_SUBNORMAL)
-        require(relative_difference(value - rate, std::abs(rate)) <= eps, "QBMM kinetic transfer loses relative precision.");
-    return value;
-}
-
-double rounded_rate(long double amount, long double duration)
-{
-    return static_cast<double>(checked_rate(amount, duration, "QBMM kinetic face receipt overflows binary64."));
-}
-
-static double mass(const PhaseThermalState& phase)
-{
-    Accumulator sum;
-    const auto& species = phase.thermodynamics->catalog().species();
-    for (size_t s = 0; s < phase.moles.size(); ++s)
-        sum += static_cast<long double>(phase.moles[s]) * species[s].molarMass;
-    return represented(sum.value());
+    // The complete mass can fit even when a minor species contribution
+    // cannot be represented in kilograms. Sum in one binary unit.
+    int unit_exponent = std::numeric_limits<int>::min();
+    for (size_t s = 0; s < moles.size(); ++s)
+        if (moles[s] != 0)
+            unit_exponent = std::max(unit_exponent, std::ilogb(moles[s]) + std::ilogb(species[s].molarMass) + 2);
+    mass = {};
+    for (size_t s = 0; s < moles.size(); ++s)
+        if (moles[s] != 0)
+        {
+            int count_exponent, molar_exponent;
+            const double count = std::frexp(moles[s], &count_exponent);
+            const double molar_mass = std::frexp(species[s].molarMass, &molar_exponent);
+            const double left = std::scalbn(count, count_exponent + molar_exponent - unit_exponent);
+            const double high = left * molar_mass;
+            mass += high;
+            mass += std::fma(left, molar_mass, -high);
+        }
+    Accumulator result;
+    const double rounded = qbmm_detail::checked_scale(mass.value(), unit_exponent, eps);
+    const auto [high, correction] = mass.components();
+    if (std::isnormal(rounded) && std::isfinite(std::scalbn(high, unit_exponent)))
+    {
+        result += std::scalbn(high, unit_exponent);
+        result += std::scalbn(correction, unit_exponent);
+    }
+    else
+        result += rounded;
+    return result;
 }
 
 StageThermal thermal_trace(PhaseThermalState& phase, bool recover_arrival, std::vector<double>& composition)
 {
     StageThermal result;
-    result.material_mass = mass(phase);
+    result.material_mass = represented(material_mass_terms(phase.moles, phase.thermodynamics->catalog()));
     if (result.material_mass == 0)
         return result;
     if (recover_arrival)
@@ -404,12 +419,11 @@ StageThermal thermal_trace(PhaseThermalState& phase, bool recover_arrival, std::
     result.density = point.density;
     require(std::isfinite(point.density) && point.density > 0, "Invalid QBMM kinetic packet divisor.");
     const double volume = result.material_mass / point.density;
-    result.volume = std::isnormal(volume) ? volume
-                                         : represented(static_cast<long double>(result.material_mass) / point.density);
+    result.volume = std::isnormal(volume) ? volume : represented(result.material_mass, point.density);
     const double caloric = phase.temperature * point.internal_energy_temperature;
-    result.caloric_specific = std::isnormal(caloric)
-        ? caloric
-        : represented(static_cast<long double>(phase.temperature) * point.internal_energy_temperature);
+    result.caloric_specific =
+        std::isnormal(caloric) ? caloric
+                               : qbmm_detail::product({phase.temperature, point.internal_energy_temperature}, 1., eps);
     require(result.caloric_specific >= 0, "QBMM kinetic caloric transport characteristic is negative.");
     return result;
 }
@@ -431,21 +445,6 @@ double exact_interval_substep(double remaining, double limit)
     return h;
 }
 
-struct SIMPLEFLUID_SOLVERS_LOCAL ClosedBalance
-{
-    Accumulator change, magnitude;
-    double scale = 0;
-
-    void add(double before, double after)
-    {
-        change += after;
-        change += -before;
-        magnitude += std::abs(before);
-        magnitude += std::abs(after);
-        scale = std::max({scale, std::abs(before), std::abs(after)});
-    }
-};
-
 static Flow::QbmmDirectionalFlux direction_receipt(const FaceInterval& interval, size_t side, double dt)
 {
     Flow::QbmmDirectionalFlux result;
@@ -453,23 +452,23 @@ static Flow::QbmmDirectionalFlux direction_receipt(const FaceInterval& interval,
     const auto& momentum = interval.momentum[side];
     result.species_molar_flux.resize(channels.size() - FirstSpecies);
     for (size_t s = 0; s < result.species_molar_flux.size(); ++s)
-        result.species_molar_flux[s] = represented(channels[FirstSpecies + s].value(), dt);
+        result.species_molar_flux[s] = represented(channels[FirstSpecies + s], dt);
     for (size_t k = 0; k < result.moment_flux.size(); ++k)
-        result.moment_flux[k] = represented(channels[k].value(), dt);
-    result.integrated_count = represented(channels[H0].value());
-    result.integrated_mass = rounded_rate(momentum[Mass].value());
-    result.mass_flux = rounded_rate(momentum[Mass].value(), dt);
-    result.internal_energy_flux = represented(channels[U].value(), dt);
-    result.material_volume_flux = represented(channels[W].value(), dt);
+        result.moment_flux[k] = represented(channels[k], dt);
+    result.integrated_count = represented(channels[H0]);
+    result.integrated_mass = rounded_rate(momentum[Mass]);
+    result.mass_flux = rounded_rate(momentum[Mass], dt);
+    result.internal_energy_flux = represented(channels[U], dt);
+    result.material_volume_flux = represented(channels[W], dt);
     for (size_t axis = 0; axis < dimensions; ++axis)
     {
-        result.carrier_momentum_flux.component(axis) = rounded_rate(momentum[CarrierMomentum + axis].value(), dt);
-        result.drift_momentum_flux.component(axis) = rounded_rate(momentum[DriftMomentum + axis].value(), dt);
+        result.carrier_momentum_flux.component(axis) = rounded_rate(momentum[CarrierMomentum + axis], dt);
+        result.drift_momentum_flux.component(axis) = rounded_rate(momentum[DriftMomentum + axis], dt);
     }
     return result;
 }
 
-Flow::QbmmFaceFlux face_receipt(const FaceInterval& interval, double dt, double carrier_flux)
+Flow::QbmmFaceFlux face_receipt(const FaceInterval& interval, double dt, double carrier_flux, int pressure_shift)
 {
     Flow::QbmmFaceFlux result;
     result.kinetic.emplace(Flow::QbmmKineticFaceFlux{});
@@ -480,7 +479,7 @@ Flow::QbmmFaceFlux face_receipt(const FaceInterval& interval, double dt, double 
     {
         auto total = streams[0][channel];
         total.append(streams[1][channel]);
-        return rounded_rate(total.value(), dt);
+        return rounded_rate(total, dt);
     };
     result.species_molar_flux.resize(kinetic.forward.species_molar_flux.size());
     for (size_t s = 0; s < result.species_molar_flux.size(); ++s)
@@ -492,38 +491,51 @@ Flow::QbmmFaceFlux face_receipt(const FaceInterval& interval, double dt, double 
     for (size_t axis = 0; axis < dimensions; ++axis)
         result.derived_drift_momentum_flux.component(axis) = net(interval.momentum, DriftMomentum + axis);
 
-    const long double theta = interval.theta.value(), slip = interval.slip.value();
-    const long double forward_volume = interval.direction[0][W].value();
-    const long double backward_volume = interval.direction[1][W].value();
+    const auto& theta = interval.theta;
+    const auto& slip = interval.slip;
+    // A short interval can erase an integrated pressure coefficient before
+    // it becomes a finite average or multiplies a large carrier face rate.
+    const double pressure_duration = std::scalbn(dt, pressure_shift);
+    const double forward_volume = std::scalbn(interval.direction[0][W].value(), pressure_shift);
+    const double backward_volume = std::scalbn(interval.direction[1][W].value(), pressure_shift);
     auto packet = interval.direction[0][W];
     packet.append(interval.direction[1][W]);
-    result.material_volume_flux = rounded_rate(packet.value(), dt);
-    const long double physical_carrier = theta * carrier_flux;
-    const long double physical_defect = physical_carrier + slip - packet.value();
-    const long double physical_scale = std::abs(physical_carrier) + std::abs(slip) + forward_volume - backward_volume;
-    require(relative_difference(physical_defect, physical_scale) <= 2 * qbmm_reconstruction_tolerance,
+    result.material_volume_flux = rounded_rate(packet, dt);
+
+    Accumulator physical_carrier, physical_defect;
+    for (const double part : theta.components())
+    {
+        const double high = part * carrier_flux;
+        physical_carrier += high;
+        physical_carrier += std::fma(part, carrier_flux, -high);
+    }
+    physical_defect.append(physical_carrier);
+    physical_defect.append(slip);
+    for (const double part : packet.components())
+        physical_defect += -std::scalbn(part, pressure_shift);
+    const double physical_scale =
+        std::abs(physical_carrier.value()) + std::abs(slip.value()) + forward_volume - backward_volume;
+    require(relative_difference(physical_defect.value(), physical_scale) <= 2 * qbmm_reconstruction_tolerance,
         "QBMM kinetic pressure coefficients disagree with the directly transported volume packet.");
 
-    kinetic.theta = rounded_rate(theta, dt);
+    kinetic.theta = rounded_rate(theta, pressure_duration);
     require(kinetic.theta >= 0, "QBMM kinetic pressure coefficient is negative.");
-    kinetic.slip_volume_flux = rounded_rate(slip, dt);
-    // Coefficient rounding can lose material flux near the subnormal floor or
-    // when two normal operands almost cancel. Use a separate representation
-    // term at the frozen carrier flux, leaving physical slip independently recorded.
-    const auto imprecisely_rounded = [](double rounded, long double exact)
+    kinetic.slip_volume_flux = rounded_rate(slip, pressure_duration);
+    // Keep the coefficient rounding as a separate pressure packet at the frozen carrier flux.
+    const auto imprecisely_rounded = [](double rounded, double exact)
     { return std::fpclassify(rounded) == FP_SUBNORMAL || (rounded == 0 && exact != 0); };
     const double pressure_volume_flux = std::fma(kinetic.theta, carrier_flux, kinetic.slip_volume_flux);
-    const long double residual = static_cast<long double>(result.material_volume_flux) - pressure_volume_flux;
-    const long double direct_magnitude =
-        static_cast<long double>(kinetic.forward.material_volume_flux) - kinetic.backward.material_volume_flux;
-    if (imprecisely_rounded(kinetic.theta, theta) || imprecisely_rounded(kinetic.slip_volume_flux, slip) ||
+    const double residual = result.material_volume_flux - pressure_volume_flux;
+    const double direct_magnitude = kinetic.forward.material_volume_flux - kinetic.backward.material_volume_flux;
+    if (imprecisely_rounded(kinetic.theta, theta.value()) ||
+        imprecisely_rounded(kinetic.slip_volume_flux, slip.value()) ||
         relative_difference(residual, direct_magnitude) > 2 * qbmm_reconstruction_tolerance)
         kinetic.pressure_rounding_flux = rounded_rate(residual);
 
-    const long double defect = kinetic.pressure_rounding_flux - residual;
-    const long double pressure_carrier = static_cast<long double>(kinetic.theta) * carrier_flux;
-    const long double magnitude = std::abs(pressure_carrier) + std::abs(kinetic.slip_volume_flux) +
-                                  std::abs(kinetic.pressure_rounding_flux) + direct_magnitude;
+    const double defect = kinetic.pressure_rounding_flux - residual;
+    const double pressure_carrier = kinetic.theta * carrier_flux;
+    const double magnitude = std::abs(pressure_carrier) + std::abs(kinetic.slip_volume_flux) +
+                             std::abs(kinetic.pressure_rounding_flux) + direct_magnitude;
     require(relative_difference(defect, magnitude) <= 2 * qbmm_reconstruction_tolerance,
         "QBMM kinetic pressure split disagrees with the directly transported volume packet.");
     return result;
@@ -536,7 +548,7 @@ void validate_closed_balances(const Mesh& mesh, const Flow::Options& options, co
     const auto& comm = *mesh.owned_cell_map()->getComm();
     const size_t channels = phases.size() * packet_columns;
     const size_t operands = 2 * channels;
-    std::vector<ClosedBalance> budget;
+    std::vector<qbmm_detail::StockBudget> budget;
     std::vector<double> local_scale, scale, local, totals;
     collective_detail::collective_local_validation(mesh, "QBMM kinetic closed balance operands",
         [&]
@@ -561,14 +573,14 @@ void validate_closed_balances(const Mesh& mesh, const Flow::Options& options, co
                     const auto after =
                         qbmm_cell_moments(family, qbmm_native_law_detail::kinetic_cell_view(family, new_cell, p));
                     for (size_t k = 0; k < before.size(); ++k)
-                        packet[k].add(before[k], after[k]);
-                    packet[U].add(old_cell.phases[p].internal_energy, new_cell.phases[p].internal_energy);
-                    packet[W].add(accepted_volumes[c][p], result.advected_material_volumes[c][p]);
+                        packet[k].add({-before[k], after[k]});
+                    packet[U].add({-old_cell.phases[p].internal_energy, new_cell.phases[p].internal_energy});
+                    packet[W].add({-accepted_volumes[c][p], result.advected_material_volumes[c][p]});
                     for (size_t s = 0; s < old_cell.phases[p].moles.size(); ++s)
-                        packet[FirstSpecies + s].add(old_cell.phases[p].moles[s], new_cell.phases[p].moles[s]);
+                        packet[FirstSpecies + s].add({-old_cell.phases[p].moles[s], new_cell.phases[p].moles[s]});
                 }
             }
-            std::ranges::transform(budget, local_scale.begin(), &ClosedBalance::scale);
+            std::ranges::transform(budget, local_scale.begin(), &qbmm_detail::StockBudget::unit);
         });
     Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, static_cast<int>(channels), local_scale.data(), scale.data());
     collective_detail::collective_local_validation(mesh, "QBMM kinetic scaled closed balance",
@@ -577,8 +589,8 @@ void validate_closed_balances(const Mesh& mesh, const Flow::Options& options, co
             for (size_t q = 0; q < channels; ++q)
                 if (scale[q] > 0)
                 {
-                    local[2 * q] = rounded_rate(budget[q].change.value(), scale[q]);
-                    local[2 * q + 1] = rounded_rate(budget[q].magnitude.value(), scale[q]);
+                    local[2 * q] = budget[q].change.value() * (budget[q].unit / scale[q]);
+                    local[2 * q + 1] = budget[q].magnitude.value() * (budget[q].unit / scale[q]);
                 }
         });
     Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, static_cast<int>(operands), local.data(), totals.data());
