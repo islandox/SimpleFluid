@@ -2,9 +2,11 @@
 
 #include "FVM/ALEControlVolumeState.hh"
 #include "equations/CollectiveValidation.hh"
+#include "equations/details/BoussinesqEqmomGeometry.hh"
 #include "geometry/GeometryExecutionGuard.hh"
 #include "solvers/details/LowMachQbmmArithmetic.hh"
 #include "utils/CompensatedSum.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -44,7 +46,8 @@ SIMPLEFLUID_SOLVERS_LOCAL void validate_native(const EqmomFamilyCellState& cell)
                 cell.advected_material_volume_m3 >= 0 && finite_vector(cell.velocity) &&
                 (!cell.drift_velocity || finite_vector(*cell.drift_velocity)) &&
                 std::isfinite(cell.temperature_seed_K) && cell.temperature_seed_K >= 0 &&
-                std::isfinite(cell.carrier_pressure_pa) && cell.carrier_pressure_pa > 0,
+                std::isfinite(cell.carrier_pressure_pa) && cell.carrier_pressure_pa > 0 &&
+                std::isfinite(cell.prescribed_surface_tension_N_per_m) && cell.prescribed_surface_tension_N_per_m >= 0,
         "Invalid EQMOM native energy, work volume, velocity or thermodynamic seed.");
     require(cell.number > 0 || !(std::abs(cell.internal_energy_J) > 0),
         "An absent EQMOM family cannot carry internal energy.");
@@ -308,6 +311,29 @@ EqmomRecoveredCell recover_eqmom_cell(const EqmomTransportFieldState& fields, co
     const double mass = schema.scaled_mass(cell.species_moles) * schema.mass_scale_kg();
     require(std::isfinite(mass) && mass > 0, "EQMOM transport donor mass is unrepresentable.");
     const auto fractions = mole_fractions(schema);
+    if (cell.prescribed_surface_tension_N_per_m > 0)
+    {
+        EqmomRecoveredCell result{cell.temperature_seed_K, 0.0, mass, {}};
+        result.samples.reserve(rule.points.size());
+        Sum volumes, energies;
+        // This Boussinesq adapter supplies the carrier T. Its energy channel
+        // is a passive conservative tracer across substeps and cannot reset T.
+        const double specific_energy = cell.internal_energy_J / mass;
+        bouss_eqmom_detail::visit_capillary_samples(rule, *fields.gas, fractions, cell.temperature_seed_K,
+            cell.carrier_pressure_pa, cell.prescribed_surface_tension_N_per_m,
+            [&](const auto& sample, const auto& node)
+            {
+                SimpleFluid::detail::binary64::append_product(volumes, sample.weight, node.volume_m3);
+                SimpleFluid::detail::binary64::append_product(energies, sample.weight, node.internal_energy_J);
+                result.samples.push_back({sample, node.radius_m, node.volume_m3, specific_energy * sample.physical_mass_kg,
+                    node.absolute_pressure_pa, cell.temperature_seed_K});
+            });
+        result.volume_m3 = volumes.value();
+        result.prescribed_eos_internal_energy_J = energies.value();
+        require(std::isfinite(result.volume_m3) && result.volume_m3 > 0,
+            "Prescribed-carrier EQMOM volume is unrepresentable.");
+        return result;
+    }
     auto thermal = recover_temperature(fields, cell, expanded, rule, fractions, mass);
     EqmomRecoveredCell result{thermal.temperature, thermal.volume, mass, {}};
     result.samples.reserve(rule.points.size());
@@ -355,7 +381,9 @@ EqmomFamilyCellState commit_eqmom_cell(const EqmomTransportFieldState& fields, c
     result.shape = eqmom_pack_moments(schema, result.number, result.species_moles, moments);
     // The canonical encoding performs its own segmentwise round-trip check.
     // Recover the represented cell to certify the caloric and capillary domains.
-    result.temperature_seed_K = recover_eqmom_cell(fields, result).temperature_K;
+    const auto recovered = recover_eqmom_cell(fields, result);
+    if (result.prescribed_surface_tension_N_per_m == 0)
+        result.temperature_seed_K = recovered.temperature_K;
     return result;
 }
 

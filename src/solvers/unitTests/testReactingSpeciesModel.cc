@@ -1,6 +1,8 @@
+#include "equations/BoussinesqEqmomOptions.hh"
 #include "equations/BubblePopulationKinetics.hh"
 #include "equations/ReactingGasModel.hh"
 #include "equations/SpeciesBubbleProcesses.hh"
+#include "solvers/LowMachMixtureSolver.hh"
 #include "geometry/MeshHandle.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
@@ -10,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include <cmath>
+#include <limits>
 #include <numbers>
 
 namespace
@@ -146,6 +149,64 @@ struct Fixture
         return result;
     }
 };
+
+TEST(ReactingSpeciesModelTest, EqmomDerivedVolumeUsesTheConfiguredCapillaryLawInBothSegments)
+{
+    using P = R::SpeciesPhase;
+    using Flow = R::LowMachMixtureSolver;
+    constexpr double temperature = 300., pressure = 100000., sigma = .07, number_density = 1e9;
+    const auto sample_volume = [](double r) { return 4. * std::numbers::pi / 3. * r * r * r; };
+    for (const auto mode : {S::SurfaceTensionMode::Constant, S::SurfaceTensionMode::External})
+    {
+        auto selected = options();
+        auto catalog = schema();
+        const double molar_mass = catalog->species()[catalog->index(gasOne)].molarMass;
+        const auto moles_per_bubble = [&](double radius)
+        { return sample_volume(radius) * (pressure + 2. * sigma / radius) / (gasConstant * temperature); };
+        const double cut_mass = molar_mass * moles_per_bubble(1e-5);
+        auto eqmom = std::make_shared<R::BoussinesqEqmomOptions>();
+        eqmom->schema = std::make_shared<const R::EqmomPopulationSchema>(catalog, catalog->fingerprint(), "micro",
+            Flow::PhaseRoleDescriptor{Flow::PhaseRole::DispersedGas, "micro"}, cut_mass,
+            std::vector<R::EqmomMassFraction>{{donor, 0.}, {liquidProduct, 0.}, {gasOne, 1.}, {gasTwo, 0.}},
+            std::vector<R::EqmomSegmentSpec>{{0., cut_mass, R::EqmomKernelKind::Beta, 1, 4},
+                {cut_mass, std::numeric_limits<double>::infinity(), R::EqmomKernelKind::ShiftedGamma, 1, 4}});
+        eqmom->events = [](const auto&, double, double, double) { return R::EqmomEventBatch{}; };
+        eqmom->slip_speed = [](double, double, double) { return 0.; };
+        selected.eqmom = std::move(eqmom);
+        selected.population_ids = {"micro"};
+        selected.free_surface_patches = {"zmax"};
+        selected.surface_tension_mode = mode;
+        selected.surface_tension = mode == S::SurfaceTensionMode::Constant ? sigma : 0.;
+        selected.surface_tension_correlation = [](double t) { return sigma * t / temperature; };
+        Fixture fixture(selected, 2);
+        auto states = fixture.initial();
+        std::vector<std::vector<double>> counts;
+        std::vector<double> expected;
+        for (std::size_t c = 0; c < states.size(); ++c)
+        {
+            const auto cell = static_cast<Pack::local_ordinal_type>(c);
+            const bool beta = fixture.grid->cell_centroid(cell).z < .5;
+            const double radius = beta ? 2e-6 : 3e-5;
+            const double number = number_density * fixture.grid->cell_volume(cell);
+            counts.push_back({number});
+            states[c].dispersedPopulations.resize(1);
+            states[c].set_amount(*catalog, gasOne, P::Dispersed, number * moles_per_bubble(radius), "micro");
+            expected.push_back(number_density * sample_volume(radius));
+        }
+        fixture.model.initialize_species(states, counts);
+        fixture.model.initialize_state(0., fixture.temperature, fixture.pressure, fixture.velocity, fixture.material);
+        double local_volume = 0.;
+        for (std::size_t c = 0; c < states.size(); ++c)
+        {
+            const auto cell = static_cast<Pack::local_ordinal_type>(c);
+            EXPECT_NEAR(fixture.model.raw_bubble_volume_fraction().value(cell), expected[c], 1e-12 * expected[c]);
+            local_volume += expected[c] * fixture.grid->cell_volume(cell);
+        }
+        const double global_volume = fixture.sum(local_volume);
+        EXPECT_NEAR(fixture.model.evaluate_submerged_bubble_volume(selected.reference_pressure), global_volume,
+            1e-12 * global_volume);
+    }
+}
 
 TEST(ReactingSpeciesModelTest, AdaptiveImplicitFilmApproachesAnalyticEquilibriumAndRollsBackExhaustedGrid)
 {
