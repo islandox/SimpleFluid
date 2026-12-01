@@ -1,0 +1,19 @@
+/** @file BoussinesqEqmomOptions.hh
+ * @brief One fixed-composition EQMOM family in the finite-species Boussinesq model.
+ */
+#pragma once
+
+#include "equations/EqmomPopulationEvents.hh"
+
+namespace SimpleFluid::Reacting
+{
+struct BoussinesqEqmomOptions
+{
+    std::shared_ptr<const EqmomPopulationSchema> schema;
+    /** Construct local events at the current liquid temperature and carrier pressure. */
+    std::function<EqmomEventBatch(const ReactionContext&, double duration_s,
+        double liquid_density_kg_m3, double liquid_dynamic_viscosity_pa_s)> events;
+    /** Nonnegative terminal speed against gravity, evaluated for each quadrature point. */
+    std::function<double(double radius_m, double temperature_K, double gas_density_kg_m3)> slip_speed;
+};
+} // namespace SimpleFluid::Reacting

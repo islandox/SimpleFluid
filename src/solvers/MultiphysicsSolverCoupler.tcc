@@ -1742,6 +1742,10 @@ void MultiphysicsSolverCoupler<Pack>::validate_free_surface_configuration(
         throw std::invalid_argument("Reference-volume Bouss vapor has no supplied-EOS free-surface/ALE contract.");
 
     validate_free_surface_options(options);
+    if (d_reacting_gas_model && d_reacting_gas_model->options().eqmom &&
+        (!options.enabled || options.mode != FreeSurfaceMode::PlanarALE || options.headspace.mode != HeadspaceMode::Vented ||
+            d_reacting_gas_model->options().free_surface_patches.front() != options.ale.top_boundary))
+        throw std::invalid_argument("Boussinesq EQMOM requires vented planar ALE with a single matching top cap.");
     if (!options.enabled)
     {
         return;

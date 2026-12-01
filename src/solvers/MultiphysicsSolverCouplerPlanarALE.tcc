@@ -7,8 +7,10 @@
  * rollback or MPI work.
  */
 
+#include "equations/BoussinesqEqmomOptions.hh"
 #include "solvers/details/ALESpeciesSnapshot.hh"
 #include "solvers/details/ALESpeciesVisit.hh"
+#include "solvers/details/LowMachEqmomFacade.hh"
 
 namespace SimpleFluid
 {
@@ -17,6 +19,13 @@ namespace SimpleFluid
 template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALEStep
 {
     using GasReference = detail::ale_species::SnapshotReference;
+
+    struct EqmomTransportPlan
+    {
+        Reacting::eqmom_solver_detail::EqmomPlanarTransportGeometry geometry;
+        std::vector<double> temperature, pressure;
+        std::vector<std::vector<double>> source_schedule;
+    };
 
     /** Preview ownership lasts through commit or internal replay of one corrector. */
     struct TrialState
@@ -91,6 +100,7 @@ template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALES
     std::vector<scalar_type> target_guess, density_guess, heat_capacity_guess;
     GasReference previous_gas_state;
     std::optional<detail::ale_species::LiquidOnlySlots> gas_slots;
+    std::optional<EqmomTransportPlan> eqmom_transport;
     scalar_type accepted_mesh_level{}, top_area{}, candidate_level{}, mesh_volume_correction_rate{};
     scalar_type last_level_residual{}, last_target_change{}, last_continuity_maximum{};
     scalar_type last_level_tolerance{}, last_target_tolerance{}, last_pool_volume_mismatch{},
@@ -149,7 +159,8 @@ template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALES
         capture_geometry_and_energy();
         capture_thermal_state();
         initialize_iteration();
-        if (coupler.species_surface_enabled() &&
+        capture_eqmom_thermodynamic_state();
+        if (!eqmom_transport && coupler.species_surface_enabled() &&
             coupler.d_reacting_gas_model->options().population_substep_relative_tolerance > 0)
             collective_detail::collective_local_validation(*d_solver.d_mesh, "ALE population schedule", [&] {
                 population_substeps.assign(d_solver.d_mesh->num_owned_cells(), 1);
@@ -359,7 +370,40 @@ template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALES
                 omitted.gas_subsets += slots.liquid_only(catalog, subset.species);
         }
         return detail::ale_species::SnapshotLayout::typed(d_solver.d_mesh->num_owned_cells(),
-            catalog.species().size(), options.population_ids.size(), events.size(), subsets.size(), omitted);
+            catalog.species().size(), options.population_ids.size(), events.size(), subsets.size(), omitted,
+            options.eqmom ? options.eqmom->schema->total_moment_width() : 0);
+    }
+
+    /** @brief Save the accepted shared temperature and carrier pressure for every transport replay. */
+    void capture_eqmom_thermodynamic_state()
+    {
+        if (!coupler.species_surface_enabled() || !coupler.d_reacting_gas_model->options().eqmom)
+            return;
+        const auto& gas = *coupler.d_reacting_gas_model;
+        collective_detail::collective_local_validation(*d_solver.d_mesh, "ALE accepted EQMOM thermodynamic state",
+            [&]
+            {
+                if (!std::same_as<Pack, DefaultTpetraTypes> || !gas.options().gas_thermodynamics)
+                    throw std::invalid_argument("ALE EQMOM requires native field storage and gas thermodynamics.");
+                auto& plan = eqmom_transport.emplace();
+                const auto cells = d_solver.d_mesh->num_owned_cells();
+                plan.temperature.resize(cells);
+                plan.pressure.resize(cells);
+                if (gas.options().population_substep_relative_tolerance > 0)
+                    plan.source_schedule.resize(cells);
+                const auto temperature = d_solver.temperature().owned_read_view();
+                const auto pressure = gas.absolute_pressure().owned_read_view();
+                for (std::size_t row = 0; row < cells; ++row)
+                {
+                    const double accepted_temperature = temperature(row, 0);
+                    const double accepted_pressure = pressure(row, 0);
+                    if (!std::isfinite(accepted_temperature) || accepted_temperature <= 0. ||
+                        !std::isfinite(accepted_pressure) || accepted_pressure <= 0.)
+                        throw std::invalid_argument("Accepted ALE EQMOM temperature and pressure must be positive.");
+                    plan.temperature[row] = accepted_temperature;
+                    plan.pressure[row] = accepted_pressure;
+                }
+            });
     }
 
     /** @brief Visit authoritative inventory and feedback inputs in nonlinear convergence order. */
@@ -477,6 +521,14 @@ template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALES
         candidate_level = accepted_mesh_level + time_step * target_integral / top_area;
         {
             const auto geometry_timing = d_solver.d_solver_timings.scope(SolverPhase::ALEGeometry);
+            if constexpr (std::same_as<Pack, DefaultTpetraTypes>)
+            {
+                // A rollback restores the accepted coordinates and can advance the mesh epoch.
+                if (eqmom_transport)
+                    eqmom_transport->geometry = Reacting::eqmom_solver_detail::capture_planar_transport_geometry(
+                        d_solver.projected_face_fluxes(), static_cast<std::size_t>(coupler.d_ale_boundary->axis()),
+                        accepted_mesh_level, coupler.d_ale_boundary->name());
+            }
             coupler.d_ale_motion->begin_trial(candidate_level, time_step);
             coupler.d_active_ale.emplace(
                 FVM::make_validated_planar_ale_control_volume_state(*d_solver.d_mesh, *coupler.d_ale_motion));
@@ -578,6 +630,132 @@ template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALES
         coupler.d_ale_temperature_density = nullptr;
     }
 
+    /** @brief Transport the EQMOM family on the existing trial and publish its conservative packets. */
+    void advance_eqmom_transport(reacting_gas_model_type& gas, std::span<const Reacting::CellSpeciesState> before,
+        std::span<const double> volumes, std::span<const real_t> old_volumes, field_type& number_escape)
+        requires std::same_as<Pack, DefaultTpetraTypes>
+    {
+        using Sum = detail::CompensatedSum<double>;
+        using detail::binary64::product;
+        const auto& mesh = *d_solver.d_mesh;
+        const auto& carrier = d_solver.projected_face_fluxes();
+        const auto& plan = *eqmom_transport;
+        const auto& options = *gas.options().eqmom;
+        const auto& schema = *options.schema;
+        const auto& catalog = schema.catalog();
+        const auto species_count = catalog.species().size();
+        const auto axis = static_cast<std::size_t>(coupler.d_ale_boundary->axis());
+        Reacting::EqmomSolverState state;
+        Reacting::EqmomSolverOptions transport_options;
+        field_type* population_number = nullptr;
+        collective_detail::collective_local_validation(mesh, "ALE EQMOM native transport predecessor",
+            [&]
+            {
+                if (before.size() != volumes.size() || before.size() != gas.d_eqmom_shapes.size() ||
+                    before.size() != plan.temperature.size() || old_volumes.size() < before.size() || accepted_step < 0)
+                    throw std::invalid_argument("ALE EQMOM transport state differs from its accepted owned layout.");
+                state.binding.schema = options.schema;
+                state.binding.gas = gas.options().gas_thermodynamics;
+                state.time_s = accepted_time;
+                state.step = static_cast<std::uint64_t>(accepted_step);
+                state.cells.resize(before.size());
+                population_number = &gas.mutable_population_number(schema.population());
+                std::vector<double> fractions(species_count);
+                for (std::size_t row = 0; row < before.size(); ++row)
+                {
+                    const auto cell = static_cast<local_ordinal_type>(row);
+                    const auto& family = before[row].dispersedPopulations.at(0);
+                    if (family.id != schema.population() || family.amounts.size() != species_count)
+                        throw std::invalid_argument("ALE EQMOM transport population differs from its bound schema.");
+                    auto& stock = state.cells[row];
+                    stock.species_moles = family.amounts;
+                    stock.number = product({population_number->value(cell), old_volumes[row]});
+                    stock.shape = gas.d_eqmom_shapes[row];
+                    stock.temperature_seed_K = plan.temperature[row];
+                    stock.carrier_pressure_pa = plan.pressure[row];
+                    stock.velocity = d_solver.velocity().value(cell);
+                    Sum total_moles;
+                    for (const double amount : stock.species_moles)
+                        total_moles += amount;
+                    const auto moles = total_moles.value();
+                    if (moles > 0.)
+                    {
+                        for (std::size_t s = 0; s < species_count; ++s)
+                            fractions[s] = product({stock.species_moles[s]}, moles);
+                        const auto eos = state.binding.gas->evaluate(stock.temperature_seed_K,
+                            stock.carrier_pressure_pa, fractions);
+                        const double mass = product({schema.scaled_mass(stock.species_moles), schema.mass_scale_kg()});
+                        stock.internal_energy_J = product({mass, eos.internal_energy});
+                        stock.advected_material_volume_m3 = product({mass}, eos.density);
+                    }
+                }
+                transport_options.scheme = Reacting::EqmomTransportScheme::KineticEuler;
+                transport_options.slip = [&options, axis](const Reacting::EqmomSlipSample& sample, const auto&)
+                {
+                    const double density = product({sample.point.physical_mass_kg}, sample.volume_m3);
+                    const double speed = options.slip_speed(sample.radius_m, sample.temperature_K, density);
+                    if (!std::isfinite(speed) || speed < 0.)
+                        throw std::invalid_argument("ALE EQMOM terminal speed must be finite and nonnegative.");
+                    Reacting::EqmomVector slip{};
+                    slip.component(axis) = speed;
+                    return slip;
+                };
+            });
+        auto preview = Reacting::eqmom_solver_detail::preview_planar_transport(
+            carrier, state, *coupler.d_active_ale, plan.geometry, time_step, transport_options, true);
+        collective_detail::collective_local_validation(mesh, "ALE EQMOM transport publication",
+            [&]
+            {
+                const Reacting::eqmom_transport_detail::EqmomExpandedLayout layout(schema);
+                const auto& owned_faces = carrier.owned_face_ids();
+                std::vector<Sum> escaped_count(volumes.size());
+                std::vector<std::vector<Sum>> escaped_moles(species_count, std::vector<Sum>(volumes.size()));
+                for (const auto row : preview.top_face_rows)
+                {
+                    const auto cell = static_cast<std::size_t>(mesh.owner_cell(owned_faces.at(row)));
+                    const auto& packet = preview.transport.owned_faces.at(row).forward;
+                    for (std::size_t s = 0; s < species_count; ++s)
+                        escaped_moles[s].at(cell) += packet.channels[s];
+                    for (std::size_t r = 0; r < schema.segments().size(); ++r)
+                        escaped_count.at(cell) += packet.channels[layout.moment(r, 0)];
+                }
+                auto& carrier_flux = gas.d_transport_bubble_carrier_volume_flux;
+                auto& slip_flux = gas.d_transport_bubble_slip_volume_flux;
+                for (const auto face : owned_faces)
+                {
+                    const auto& packet = preview.transport.owned_faces.at(carrier.owned_row(face));
+                    const double carrier_volume =
+                        packet.forward.carrier_material_volume_m3 - packet.backward.carrier_material_volume_m3;
+                    Sum slip_volume;
+                    slip_volume += packet.forward.material_volume_m3;
+                    slip_volume += -packet.backward.material_volume_m3;
+                    slip_volume += -packet.forward.carrier_material_volume_m3;
+                    slip_volume += packet.backward.carrier_material_volume_m3;
+                    carrier_flux.set_owned_value(face, product({carrier_volume}, time_step));
+                    slip_flux.set_owned_value(face, product({slip_volume.value()}, time_step));
+                }
+                for (std::size_t row = 0; row < volumes.size(); ++row)
+                {
+                    const auto cell = static_cast<local_ordinal_type>(row);
+                    auto& stock = preview.transport.state.cells[row];
+                    const double volume = volumes[row];
+                    population_number->set_owned_value(cell, product({stock.number}, volume));
+                    number_escape.set_owned_value(cell,
+                        product({escaped_count[row].value()}, volume, detail::binary64::default_tolerance, time_step));
+                    gas.d_eqmom_shapes[row] = std::move(stock.shape);
+                    for (auto& species : gas.d_species_fields)
+                    {
+                        const auto s = catalog.index(species.id);
+                        species.populations.front()->set_owned_value(cell, product({stock.species_moles[s]}, volume));
+                        species.escape->set_owned_value(cell, product({escaped_moles[s][row].value()}, volume,
+                            detail::binary64::default_tolerance, time_step));
+                    }
+                }
+            });
+        gas.d_transport_bubble_carrier_volume_flux.sync_ghosts();
+        gas.d_transport_bubble_slip_volume_flux.sync_ghosts();
+    }
+
     /** @brief Advance reacting_gas with trial temperature, pressure, and relative transport. */
     void advance_gas()
     {
@@ -606,12 +784,34 @@ template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALES
                 auto& gas = *coupler.d_reacting_gas_model;
                 const bool monitor_schedule = typed && gas.options().population_substep_relative_tolerance > 0;
                 std::vector<std::size_t> previous_schedule;
+                std::vector<std::vector<double>> previous_eqmom_schedule;
                 if (monitor_schedule)
                     collective_detail::collective_local_validation(*d_solver.d_mesh, "ALE previous population schedule",
-                        [&] { previous_schedule = population_substeps; });
+                        [&]
+                        {
+                            if (eqmom_transport)
+                                previous_eqmom_schedule = eqmom_transport->source_schedule;
+                            else
+                                previous_schedule = population_substeps;
+                        });
                 gas.d_population_substep_schedule = population_substeps;
+                if (eqmom_transport)
+                    gas.d_eqmom_source_schedule = eqmom_transport->source_schedule;
                 try
                 {
+                    if constexpr (std::same_as<Pack, DefaultTpetraTypes>)
+                    {
+                        if (eqmom_transport)
+                        {
+                            collective_detail::collective_local_validation(
+                                *d_solver.d_mesh, "ALE EQMOM trial transport", [&]
+                                {
+                                    gas.d_eqmom_transport = [this, &gas](auto before, auto volumes, auto old_volumes,
+                                                                 field_type& number_escape)
+                                    { advance_eqmom_transport(gas, before, volumes, old_volumes, number_escape); };
+                                });
+                        }
+                    }
                     gas.advance(d_solver.d_time + time_step, time_step,
                         typed ? *thermal_guess : d_solver.temperature(), d_solver.pressure(), d_solver.velocity(),
                         *coupler.d_mesh_relative_face_flux, d_solver.stored_material_properties(), &*coupler.d_active_ale,
@@ -619,13 +819,18 @@ template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALES
                 }
                 catch (...)
                 {
+                    gas.d_eqmom_transport = nullptr;
+                    gas.d_eqmom_source_schedule = {};
                     gas.d_population_substep_schedule = {};
                     throw;
                 }
+                gas.d_eqmom_transport = nullptr;
+                gas.d_eqmom_source_schedule = {};
                 gas.d_population_substep_schedule = {};
                 if (monitor_schedule)
                 {
-                    const int local = previous_schedule != population_substeps;
+                    const int local = eqmom_transport ? previous_eqmom_schedule != eqmom_transport->source_schedule
+                                                      : previous_schedule != population_substeps;
                     int changed = 0;
                     Teuchos::reduceAll(*d_solver.d_mesh->owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 1,
                         &local, &changed);
