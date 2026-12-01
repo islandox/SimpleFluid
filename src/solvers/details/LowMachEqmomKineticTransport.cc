@@ -1,6 +1,9 @@
 #include "solvers/details/LowMachEqmomTransport.hh"
 
+#include "FVM/ALEControlVolumeState.hh"
 #include "equations/CollectiveValidation.hh"
+#include "geometry/GeometryExecutionGuard.hh"
+#include "solvers/details/LowMachQbmmArithmetic.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <algorithm>
@@ -40,6 +43,7 @@ enum SIMPLEFLUID_SOLVERS_LOCAL SampleColumn : size_t
 
 struct SIMPLEFLUID_SOLVERS_LOCAL LocalTrace
 {
+    double bulk_volume = 0.;
     std::vector<EqmomTransportSample> samples;
     std::vector<Vector> slips;
     std::vector<double> certified_rates;
@@ -135,15 +139,15 @@ SIMPLEFLUID_SOLVERS_LOCAL size_t sample_offset(size_t i)
 }
 
 template<class View>
-SIMPLEFLUID_SOLVERS_LOCAL void stage_traces(const Mesh& mesh, const EqmomTransportFieldState& state,
-    const std::vector<LocalTrace>& local, size_t capacity, const View& trace)
+SIMPLEFLUID_SOLVERS_LOCAL void stage_traces(
+    const EqmomTransportFieldState& state, const std::vector<LocalTrace>& local, size_t capacity, const View& trace)
 {
     for (size_t c = 0; c < local.size(); ++c)
     {
         const auto cell = static_cast<LO>(c);
         const auto& donor = local[c];
         trace(cell, active) = static_cast<double>(donor.samples.size());
-        trace(cell, bulk_volume) = mesh.cell_volume(cell);
+        trace(cell, bulk_volume) = donor.bulk_volume;
         for (size_t axis = 0; axis < dimensions; ++axis)
             trace(cell, velocity + axis) = state.cells[c].velocity.component(axis);
         for (size_t i = 0; i < capacity; ++i)
@@ -169,32 +173,44 @@ SIMPLEFLUID_SOLVERS_LOCAL void stage_traces(const Mesh& mesh, const EqmomTranspo
 }
 
 template<class Trace, class Speeds>
-SIMPLEFLUID_SOLVERS_LOCAL void stage_speeds(
-    const Mesh& mesh, const Face& carrier, const Trace& trace, const Speeds& speeds, size_t capacity)
+SIMPLEFLUID_SOLVERS_LOCAL void stage_speeds(const Mesh& mesh, const Face& carrier, const EqmomPlanarContext* planar,
+    const EqmomStageGeometry& geometry, const Trace& trace, const Speeds& speeds, size_t capacity)
 {
-    for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
+    for (const auto face : carrier.owned_face_ids())
     {
-        const auto face = static_cast<LO>(f);
         const bool wall = mesh.is_geometry_exterior_face(face);
+        const size_t active_directions = wall ? size_t(geometry.escape(face)) : directions;
         const auto left = mesh.owner_cell(face);
-        const auto right = wall ? left : mesh.opposite_or_periodic_neighbor_cell(face, left);
-        const auto area = mesh.face_area_vector(face);
-        const double phi = carrier.local_value(face);
+        const auto right = wall ? LO{-1} : mesh.opposite_or_periodic_neighbor_cell(face, left);
+        const auto area = geometry.area(face);
+        // Project against the original operands so a small slip can resolve carrier and sweep cancellation.
+        const double phi = planar ? planar->absolute_carrier->owned_value(face) : carrier.local_value(face);
+        const double sweep = planar ? planar->ale.face_mesh_fluxes()[face] : 0.;
         for (size_t side = 0; side < directions; ++side)
         {
             const auto donor = side == 0 ? left : right;
-            const auto count = static_cast<size_t>(trace(donor, active));
+            const auto count = side < active_directions ? static_cast<size_t>(trace(donor, active)) : 0;
             require(count <= capacity, "EQMOM kinetic donor mask exceeds the runtime halo width.");
             for (size_t i = 0; i < capacity; ++i)
             {
                 double outward = 0;
-                if (!wall && i < count)
+                if (i < count)
                 {
-                    Sum projected;
-                    projected += phi;
-                    for (size_t axis = 0; axis < dimensions; ++axis)
-                        add_product(projected, trace(donor, sample_offset(i) + slip + axis), area.component(axis));
-                    const double normal = projected.value();
+                    const auto base = sample_offset(i) + slip;
+                    double normal;
+                    if (planar)
+                    {
+                        const Vector drift{trace(donor, base), trace(donor, base + 1), trace(donor, base + 2)};
+                        normal = qbmm_explicit_detail::projected_rate(phi, area, drift, nullptr, sweep);
+                    }
+                    else
+                    {
+                        Sum projected;
+                        projected += phi;
+                        for (size_t axis = 0; axis < dimensions; ++axis)
+                            add_product(projected, trace(donor, base + axis), area.component(axis));
+                        normal = projected.value();
+                    }
                     require(std::isfinite(normal), "EQMOM kinetic projected sample speed is not finite.");
                     outward = std::max(0., side == 0 ? normal : -normal);
                 }
@@ -205,8 +221,8 @@ SIMPLEFLUID_SOLVERS_LOCAL void stage_speeds(
 }
 
 template<class Speeds>
-SIMPLEFLUID_SOLVERS_LOCAL double local_step_limit(const Mesh& mesh, const EqmomKineticOptions& options,
-    std::vector<LocalTrace>& local, const Speeds& speeds, size_t capacity)
+SIMPLEFLUID_SOLVERS_LOCAL double local_step_limit(const Mesh& mesh, const EqmomStageGeometry& geometry,
+    const EqmomKineticOptions& options, std::vector<LocalTrace>& local, const Speeds& speeds, size_t capacity)
 {
     double limit = std::numeric_limits<double>::infinity();
     for (size_t c = 0; c < local.size(); ++c)
@@ -216,17 +232,17 @@ SIMPLEFLUID_SOLVERS_LOCAL double local_step_limit(const Mesh& mesh, const EqmomK
         std::vector<Sum> sample_rates(donor.samples.size());
         Sum certified_rate;
         const auto faces = mesh.faces(cell);
+        const bool certify = options.continuous_normal_speed_bound && !donor.samples.empty();
         donor.certified_rates.clear();
-        if (options.continuous_normal_speed_bound && !donor.samples.empty())
+        if (certify)
             donor.certified_rates.reserve(faces.size());
         for (const auto face : faces)
         {
             const size_t side = mesh.owner_cell(face) == cell ? 0 : 1;
             double bound = 0;
-            const bool certify = options.continuous_normal_speed_bound && !donor.samples.empty();
-            if (certify && !mesh.is_geometry_exterior_face(face))
+            if (certify && (!mesh.is_geometry_exterior_face(face) || geometry.escape(face)))
             {
-                auto area = mesh.face_area_vector(face);
+                auto area = geometry.area(face);
                 if (side != 0)
                     for (size_t axis = 0; axis < dimensions; ++axis)
                         area.component(axis) = -area.component(axis);
@@ -251,7 +267,7 @@ SIMPLEFLUID_SOLVERS_LOCAL double local_step_limit(const Mesh& mesh, const EqmomK
         {
             require(std::isfinite(rate) && rate >= 0, "EQMOM kinetic all-face rate is not representable.");
             if (rate > 0)
-                limit = std::min(limit, multiply_divide(options.cfl, mesh.cell_volume(cell), rate));
+                limit = std::min(limit, multiply_divide(options.cfl, donor.bulk_volume, rate));
         };
         for (const auto& rate : sample_rates)
             limit_rate(rate.value());
@@ -269,8 +285,8 @@ SIMPLEFLUID_SOLVERS_LOCAL double reserve_samples(const Mesh& mesh, const std::ve
     for (size_t c = 0; c < local.size(); ++c)
     {
         const auto cell = static_cast<LO>(c);
-        const auto volume = mesh.cell_volume(cell);
         const auto& donor = local[c];
+        const auto volume = donor.bulk_volume;
         auto& remaining = remainders[c];
         remaining.resize(donor.samples.size());
         std::vector<Reservation> reserve(remaining.size());
@@ -336,23 +352,26 @@ SIMPLEFLUID_SOLVERS_LOCAL void add_sample_channels(const EqmomPopulationSchema& 
 }
 
 template<class Trace, class Speeds, class Packets>
-SIMPLEFLUID_SOLVERS_LOCAL void stage_packets(const Mesh& mesh, const EqmomPopulationSchema& schema,
-    const EqmomExpandedLayout& layout, const PacketLayout& packet_layout, const Trace& trace, const Speeds& speeds,
-    const Packets& packets, size_t capacity, double duration, std::vector<Sum>& receipts)
+SIMPLEFLUID_SOLVERS_LOCAL void stage_packets(const Mesh& mesh, const EqmomStageGeometry& geometry,
+    const EqmomPopulationSchema& schema, const EqmomExpandedLayout& layout, const PacketLayout& packet_layout,
+    const Trace& trace, const Speeds& speeds, const Packets& packets, size_t capacity, double duration,
+    std::vector<Sum>& receipts, std::vector<std::vector<double>>& escaped)
 {
     std::vector<Sum> sums(packet_layout.columns);
     for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
     {
         const auto face = static_cast<LO>(f);
         const bool wall = mesh.is_geometry_exterior_face(face);
+        const bool escape = geometry.escape(face);
+        const size_t active_directions = wall ? size_t(escape) : directions;
         const auto left = mesh.owner_cell(face);
-        const auto right = wall ? left : mesh.opposite_or_periodic_neighbor_cell(face, left);
+        const auto right = wall ? LO{-1} : mesh.opposite_or_periodic_neighbor_cell(face, left);
         for (size_t side = 0; side < directions; ++side)
         {
             std::ranges::fill(sums, Sum{});
             const auto donor = side == 0 ? left : right;
-            const auto count = static_cast<size_t>(trace(donor, active));
-            for (size_t i = 0; !wall && i < count; ++i)
+            const auto count = side < active_directions ? static_cast<size_t>(trace(donor, active)) : 0;
+            for (size_t i = 0; i < count; ++i)
             {
                 const double rate = speeds(face, side * capacity + i);
                 if (rate == 0)
@@ -384,13 +403,20 @@ SIMPLEFLUID_SOLVERS_LOCAL void stage_packets(const Mesh& mesh, const EqmomPopula
                 receipts[f * directions * packet_layout.columns + offset + q] += amount;
             }
         }
+        if (escape)
+        {
+            // The canonical forward packet is both the donor debit and the open-budget credit.
+            auto& stock = escaped.emplace_back(packet_layout.volume + 1);
+            for (size_t q = 0; q < stock.size(); ++q)
+                stock[q] = packets(face, q);
+        }
     }
 }
 
 template<class Packets>
 SIMPLEFLUID_SOLVERS_LOCAL void apply_packets(const Mesh& mesh, EqmomTransportFieldState& state,
     const EqmomExpandedLayout& layout, const PacketLayout& packet_layout, const std::vector<LocalTrace>& local,
-    const std::vector<std::vector<double>>& remainders, const Packets& packets)
+    const std::vector<std::vector<double>>& remainders, const Packets& packets, bool moving)
 {
     const auto& schema = *state.schema;
     std::vector<Sum> incoming(layout.total_channels), outgoing(layout.total_channels), net(layout.total_channels);
@@ -404,16 +430,19 @@ SIMPLEFLUID_SOLVERS_LOCAL void apply_packets(const Mesh& mesh, EqmomTransportFie
         std::ranges::fill(incoming, Sum{});
         std::ranges::fill(outgoing, Sum{});
         std::ranges::fill(net, Sum{});
-        bool changed = false;
-        Sum work_volume;
+        bool changed = false, has_incoming_sample = false;
+        Sum work_volume, outgoing_work_volume;
         work_volume += stock.advected_material_volume_m3;
         for (const auto face : mesh.faces(cell))
         {
             const size_t side = mesh.owner_cell(face) == cell ? 0 : 1;
             const size_t out = side * packet_layout.columns, in = (1 - side) * packet_layout.columns;
-            changed |= packets(face, out + packet_layout.mass) != 0 || packets(face, in + packet_layout.mass) != 0;
+            const bool incoming_sample = packets(face, in + packet_layout.mass) != 0;
+            has_incoming_sample |= incoming_sample;
+            changed |= packets(face, out + packet_layout.mass) != 0 || incoming_sample;
             work_volume += packets(face, in + packet_layout.volume);
             work_volume += -packets(face, out + packet_layout.volume);
+            outgoing_work_volume += packets(face, out + packet_layout.volume);
             for (size_t q = 0; q < layout.total_channels; ++q)
             {
                 const double credit = packets(face, in + q), debit = packets(face, out + q);
@@ -476,14 +505,27 @@ SIMPLEFLUID_SOLVERS_LOCAL void apply_packets(const Mesh& mesh, EqmomTransportFie
                 apply(layout.moment(r, k), retained_segment[r] == 0);
         apply(layout.internal_energy, !has_retained_sample);
 
-        stock = commit_eqmom_cell(state, stock, expanded, work_volume.value());
+        double volume = work_volume.value();
+        if (moving && !has_retained_sample && !has_incoming_sample)
+        {
+            // Complete depletion has no caloric owner for pressure work. Certify that its
+            // canonical material-volume debit agrees with the carried origin to roundoff.
+            const double scale = std::max(stock.advected_material_volume_m3, outgoing_work_volume.value());
+            require(std::isfinite(volume) && std::isfinite(scale) &&
+                        (volume == 0. || (scale > 0. && std::abs(volume) / scale <= tolerance)),
+                "EQMOM kinetic exhausted donor has inconsistent canonical work volume.");
+            volume = 0.;
+        }
+        stock = commit_eqmom_cell(state, stock, expanded, volume);
     }
 }
 
 SIMPLEFLUID_SOLVERS_LOCAL void publish_receipts(EqmomTransportResult& result, const EqmomExpandedLayout& layout,
-    const PacketLayout& packet_layout, const std::vector<Sum>& receipts)
+    const PacketLayout& packet_layout, const std::vector<Sum>& receipts, std::span<const unsigned char> escape_faces,
+    std::vector<std::vector<double>>& escaped)
 {
     for (size_t f = 0; f < result.owned_faces.size(); ++f)
+    {
         for (size_t side = 0; side < directions; ++side)
         {
             auto& packet = side == 0 ? result.owned_faces[f].forward : result.owned_faces[f].backward;
@@ -505,6 +547,13 @@ SIMPLEFLUID_SOLVERS_LOCAL void publish_receipts(EqmomTransportResult& result, co
                 packet.drift_momentum[axis] = amount(packet_layout.drift_momentum + axis);
             }
         }
+        if (!escape_faces.empty() && escape_faces[f])
+        {
+            const auto& forward = result.owned_faces[f].forward;
+            auto& stock = escaped.emplace_back(forward.channels);
+            stock.push_back(forward.material_volume_m3);
+        }
+    }
 }
 } // namespace kinetic
 
@@ -513,14 +562,27 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
     const EqmomPlanarContext* planar)
 {
     using namespace kinetic;
-    collective_detail::require_uniform_value(mesh, int(planar != nullptr), "EQMOM kinetic planar transport selection");
-    require(!planar, "KineticEuler EQMOM requires fixed geometry.");
-    validate_eqmom_transport(mesh, carrier, fields, duration_s);
+    validate_eqmom_transport(mesh, carrier, fields, duration_s, planar, true);
     collective_detail::collective_local_validation(mesh, "EQMOM kinetic options",
         [&]
         {
             require(std::isfinite(options.cfl) && options.cfl > 0 && options.cfl <= 1 && options.max_substeps > 0,
                 "Invalid EQMOM kinetic CFL or substep cap.");
+            if (planar)
+            {
+                require(planar->accepted_material_volumes.size() == fields.cells.size(),
+                    "EQMOM kinetic planar transport requires the accepted physical material-volume origin.");
+                require(planar->absolute_carrier && &planar->absolute_carrier->mesh() == &mesh,
+                    "EQMOM kinetic planar transport requires the original absolute carrier field.");
+                const auto execution = acquire_mesh_execution(mesh);
+                for (const auto face : carrier.owned_face_ids())
+                {
+                    const double phi = planar->absolute_carrier->owned_value(face);
+                    require(std::isfinite(phi) &&
+                                (!mesh.is_geometry_exterior_face(face) || phi == planar->ale.face_mesh_fluxes()[face]),
+                        "EQMOM kinetic planar carrier flux must be finite and mesh-following at physical boundaries.");
+                }
+            }
         });
     collective_detail::require_uniform_value(mesh, options.cfl, "EQMOM kinetic CFL cap");
     collective_detail::require_uniform_value(mesh, options.max_substeps, "EQMOM kinetic substep cap");
@@ -538,10 +600,16 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
     std::vector<LocalTrace> local;
     std::vector<Sum> receipts;
     std::vector<std::vector<double>> remainders;
+    const auto accepted_volume = planar ? planar->accepted_material_volumes : std::span<const double>{};
+    const auto escape_faces =
+        planar ? planar->escape_faces.value_or(std::span<const unsigned char>{}) : std::span<const unsigned char>{};
     collective_detail::collective_local_validation(mesh, "EQMOM kinetic buffers",
         [&]
         {
             result.state = fields;
+            // The planar interval starts from the accepted EOS volume for endpoint pressure work.
+            for (size_t c = 0; c < accepted_volume.size(); ++c)
+                result.state.cells[c].advected_material_volume_m3 = accepted_volume[c];
             result.owned_faces.resize(mesh.num_owned_faces());
             layout.emplace(*fields.schema);
             packet_layout.emplace(layout->total_channels);
@@ -557,14 +625,17 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
     {
         if (result.euler_stages >= options.max_substeps)
             throw std::runtime_error("EQMOM kinetic transport exhausted its substep cap.");
+        const EqmomStageGeometry geometry(mesh, planar, duration_s, remaining);
         int local_capacity = 0;
         collective_detail::collective_local_validation(mesh, "EQMOM kinetic donor recovery and sample slip",
             [&]
             {
+                const auto execution = acquire_mesh_execution(mesh);
                 for (size_t c = 0; c < local.size(); ++c)
                 {
                     const auto& stock = result.state.cells[c];
                     auto& donor = local[c];
+                    donor.bulk_volume = geometry.volume(static_cast<LO>(c));
                     donor.samples = recover_eqmom_cell(result.state, stock).samples;
                     donor.slips.resize(donor.samples.size());
                     require(donor.samples.size() <= layout->max_quadrature_points,
@@ -603,18 +674,26 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
                     speed_exchange.emplace(face_import, directions * capacity);
                     halo_capacity = capacity;
                 }
-                stage_traces(mesh, result.state, local, capacity, trace_exchange->write());
+                stage_traces(result.state, local, capacity, trace_exchange->write());
             });
         trace_exchange->synchronize();
         const auto trace = trace_exchange->read();
         collective_detail::collective_local_validation(mesh, "EQMOM kinetic canonical face speeds",
-            [&] { stage_speeds(mesh, carrier, trace, speed_exchange->write(), capacity); });
+            [&]
+            {
+                const auto execution = acquire_mesh_execution(mesh);
+                stage_speeds(mesh, carrier, planar, geometry, trace, speed_exchange->write(), capacity);
+            });
         speed_exchange->synchronize();
         const auto speeds = speed_exchange->read();
 
         double local_limit = 0;
         collective_detail::collective_local_validation(mesh, "EQMOM kinetic all-face donor rates",
-            [&] { local_limit = local_step_limit(mesh, options, local, speeds, capacity); });
+            [&]
+            {
+                const auto execution = acquire_mesh_execution(mesh);
+                local_limit = local_step_limit(mesh, geometry, options, local, speeds, capacity);
+            });
         double limit = 0;
         Teuchos::reduceAll(comm, Teuchos::REDUCE_MIN, 1, &local_limit, &limit);
         double h = select_eqmom_substep(remaining, limit);
@@ -641,11 +720,12 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
             h = refined;
         }
 
+        std::vector<std::vector<double>> escaped;
         collective_detail::collective_local_validation(mesh, "EQMOM kinetic directional packets",
             [&]
             {
-                stage_packets(mesh, *fields.schema, *layout, *packet_layout, trace, speeds, packet_exchange->write(),
-                    capacity, h, receipts);
+                stage_packets(mesh, geometry, *fields.schema, *layout, *packet_layout, trace, speeds,
+                    packet_exchange->write(), capacity, h, receipts, escaped);
             });
         packet_exchange->synchronize();
         EqmomTransportFieldState predecessor;
@@ -653,16 +733,18 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
             [&]
             {
                 predecessor = result.state;
-                apply_packets(mesh, result.state, *layout, *packet_layout, local, remainders, packet_exchange->read());
+                apply_packets(mesh, result.state, *layout, *packet_layout, local, remainders, packet_exchange->read(),
+                    geometry.moving());
                 result.substep_durations_s.push_back(h);
             });
-        check_eqmom_closed_budget(mesh, predecessor, result.state);
+        check_eqmom_budget(mesh, predecessor, result.state, {}, escaped);
         ++result.euler_stages;
         remaining -= h;
     }
-    collective_detail::collective_local_validation(
-        mesh, "EQMOM kinetic interval receipts", [&] { publish_receipts(result, *layout, *packet_layout, receipts); });
-    check_eqmom_closed_budget(mesh, fields, result.state);
+    std::vector<std::vector<double>> escaped;
+    collective_detail::collective_local_validation(mesh, "EQMOM kinetic interval receipts",
+        [&] { publish_receipts(result, *layout, *packet_layout, receipts, escape_faces, escaped); });
+    check_eqmom_budget(mesh, fields, result.state, accepted_volume, escaped);
     return result;
 }
 } // namespace SimpleFluid::Reacting::eqmom_transport_detail

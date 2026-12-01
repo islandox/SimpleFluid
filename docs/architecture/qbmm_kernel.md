@@ -1899,3 +1899,6 @@ identities, target law, and accepted wall interval. Forced images also bind
 the accepted impulse interval. Raw face receipts are available on a live
 accepted step. Portable restart retains the state and the interval diagnostics
 needed for continuation.
+
+The EQMOM facade has its own [planar kinetic and absorbing-cap contract](low_mach_reacting_flow.md#kinetic-euler-in-prescribed-eqmom-ale).
+Its portable v12 payload and size-resolved cap receipts belong to that facade.

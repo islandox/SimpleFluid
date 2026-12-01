@@ -157,7 +157,6 @@ SIMPLEFLUID_SOLVERS_LOCAL void require_advance(const EqmomMesh& mesh, const Eqmo
                 "Unknown EQMOM transport scheme.");
             require(options.scheme == KineticEuler || (!options.slip && !options.continuous_normal_speed_bound),
                 "Sample slip and its support bound require KineticEuler.");
-            require(!planar || options.scheme != KineticEuler, "KineticEuler has no prescribed planar ALE path.");
             require(options.planar_carrier_pressures_pa.empty() ||
                         (planar && options.planar_carrier_pressures_pa.size() == state.cells.size() &&
                             std::ranges::all_of(options.planar_carrier_pressures_pa,
@@ -394,10 +393,15 @@ EqmomPlanarEscapeResult advance_planar(const EqmomFaceField& absolute_carrier, c
             require(motion.mesh_ptr().get() == &mesh && !motion.has_active_trial() && std::isfinite(target_surface),
                 "EQMOM planar advancement requires the carrier's idle motion authority and finite target.");
             if (top_boundary)
-                require((options.scheme == EqmomTransportScheme::RealizableLinearSSPRK2 ||
-                            options.scheme == EqmomTransportScheme::TvdMc) &&
-                            options.use_supplied_drift && !state.binding.surface_tension,
-                    "EQMOM planar escape requires SSPRK2, supplied family drift and a capillary-free family.");
+            {
+                const bool kinetic_drift = options.scheme == EqmomTransportScheme::KineticEuler &&
+                                           (options.slip || options.use_supplied_drift);
+                const bool linear_drift = (options.scheme == EqmomTransportScheme::RealizableLinearSSPRK2 ||
+                                              options.scheme == EqmomTransportScheme::TvdMc) &&
+                                          options.use_supplied_drift;
+                require((kinetic_drift || linear_drift) && !state.binding.surface_tension,
+                    "EQMOM planar escape requires kinetic slip or SSPRK2 supplied drift and a capillary-free family.");
+            }
             accepted = EqmomPlanarMotionAccess::capture(motion);
             old_faces = eqmom_transport_detail::capture_eqmom_planar_faces(mesh);
             const auto native = private_state(state);
