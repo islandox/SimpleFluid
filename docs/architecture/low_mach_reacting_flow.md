@@ -478,6 +478,16 @@ Prescribed planar motion also requires zero normal cell drift at the wall.
 The portable restart binds the scheme and drift option and retains the
 prescribed cell velocities.
 
+The Celata2007 factory in `solvers/LowMachQbmmCelata2007Slip.hh` supplies an
+immutable `EqmomSolverOptions::slip` callback for fixed and prescribed-planar
+kinetic transport.
+It uses each sample's physical mass and EOS volume. A constant or deterministic
+liquid provider supplies density and viscosity, with an optional surface-tension
+override. Otherwise the callback evaluates the binding's surface-tension law
+at the recovered common gas temperature. `EqmomSlipSample` now carries that
+temperature as a trailing field. Rebuild compiled C++ consumers of the sample
+layout together with the library.
+
 The family evaluator and collective drift populator use the recovered EOS gas
 volume and mass. `VolumeMean` uses volume per bubble and `SauterMean` uses the
 weighted spherical area of the recovered quadrature. The populator can enforce
@@ -485,20 +495,46 @@ the impermeable-wall constraint while exempting a named escape cap. Its return
 value contains raw terminal diagnostics. The state receives the projected drift.
 The same drift state can be used by the existing linear and implicit schemes.
 
+### Kinetic Euler in prescribed EQMOM ALE
+
+Each Euler substep uses the interpolated control volume and face area at
+its start. The canonical interior rate combines the authoritative owned
+absolute carrier value, its certified mesh sweep, and the reconstructed
+sample's projected slip before selecting a donor. An impermeable exterior
+face supplies zero transport and the carrier follows the mesh. Samples in
+adjacent cells can retain a physical wall-normal slip.
+
+Kinetic Euler can use an immutable sample callback, the stored family drift,
+or zero slip in a closed domain. A continuous normal-speed bound, if supplied,
+sees the donor-oriented stage area and certifies the total outward rate on
+transporting faces. The joint sample reservation uses those stage rates and
+the donor bulk volume. Pressure-work recovery starts from the retained gas's
+transported internal energy and advected EOS volume. Physical velocity fields
+are prescribed inputs. The directional packets provide the associated mass,
+momentum and drift-momentum transfers to the caller.
+
+Portable EQMOM v12 uses base tag 7 for planar kinetic Euler with the existing
+capillary and supplied-drift flags. Transport and motion identities must match
+before restoration. The caller's transport identity describes the scheme's
+slip provider, policy controls and any outlet cap.
+
 ### Absorbing upper cap in prescribed EQMOM ALE
 
 `advance_eqmom_planar_ale_with_escape` selects the complete outward upper cap
 by its native boundary name. The carrier still follows the mesh at every
-exterior face. At the cap the gas-only relative rate is the positive part of
-the owning cell's supplied drift projected onto the stage area vector. A
-negative projection gives zero flux. The cap uses the stage cell average as
-its donor trace. This requires a capillary-free family, supplied drift, and
-one of the two SSPRK2 limiters. Other exterior faces remain impermeable.
+exterior face. The cap's gas-only relative rate is the positive part of the
+projected slip on the stage area vector. SSPRK2 uses supplied family drift
+and the stage cell average. Kinetic Euler uses each sample's slip or supplied
+family drift and emits a size-resolved packet. The cap has no air-side bubble
+donor. Both paths require a capillary-free family and preserve impermeable
+side and bottom walls.
 
 The cap contribution spends the same donor CFL and retained inventory budget
 as interior transfers. Every Euler stage debits the actual cap packet. The
 time-integrated packet uses the same half weights as the interior SSPRK2
-packets. The open transport balance includes species, every segment moment,
+packets or the full kinetic Euler substep weight. The cap participates in the
+same continuous-support and per-sample reservation checks as interior kinetic
+outflow. The open balance includes species, every segment moment,
 signed internal energy, and the donor EOS volume that was removed from
 the advected work volume. The retained gas then closes pressure work at the
 supplied endpoint pressure.

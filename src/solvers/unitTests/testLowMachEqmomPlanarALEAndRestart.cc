@@ -37,7 +37,8 @@ constexpr double inf = std::numeric_limits<double>::infinity();
 constexpr double relative_tolerance = 1e-11;
 constexpr SpeciesId species = 47;
 constexpr char population[] = "portable EQMOM gas";
-constexpr std::array planar_schemes{Scheme::NativeImplicit, Scheme::RealizableLinearSSPRK2, Scheme::TvdMc};
+constexpr std::array planar_schemes{
+    Scheme::NativeImplicit, Scheme::KineticEuler, Scheme::RealizableLinearSSPRK2, Scheme::TvdMc};
 
 template<class Value> Value reduce(const EqmomMesh& mesh, Teuchos::EReductionType operation, Value local)
 {
@@ -358,7 +359,7 @@ TEST(LowMachEqmomPlanarALEAndRestartTest, PrescribedPistonMatchesIndependentAdia
                         -pressure * volume_change, pressure * old_volume);
                 }
                 if (scheme != Scheme::NativeImplicit)
-                    EXPECT_EQ(result.euler_stages, 2u);
+                    EXPECT_EQ(result.euler_stages, scheme == Scheme::KineticEuler ? 1u : 2u);
                 for (const auto& packet : result.owned_faces)
                 {
                     near(packet.forward.mass_kg, 0., atoms.total_mass());
@@ -1069,7 +1070,7 @@ TEST(LowMachEqmomPlanarALEAndRestartTest, PlanarEscapeEnforcesTheEndpointStageCf
     near(result.advance.maximum_cfl, (dt / 2.) * drift / (target / start), dt);
 }
 
-TEST(LowMachEqmomPlanarALEAndRestartTest, MovingKineticRejectsBeforePublishingGeometry)
+TEST(LowMachEqmomPlanarALEAndRestartTest, MovingKineticRejectsIncompatibleCarrierWallFluxAndRollsBack)
 {
     Fixture f({0., 1.}, false);
     check_ranks(*f.mesh, 1);
@@ -1078,10 +1079,85 @@ TEST(LowMachEqmomPlanarALEAndRestartTest, MovingKineticRejectsBeforePublishingGe
     EqmomSolverOptions opts;
     opts.scheme = Scheme::KineticEuler;
     f.flux(1., .875);
+    for (const auto face : f.carrier.owned_face_ids())
+        if (is_upper_cap(f, face, 1.))
+            f.carrier.set_owned_value(face, f.carrier.owned_value(face) + .03125);
     EXPECT_ANY_THROW((void) advance_eqmom_planar_ale(f.carrier, f.state, motion, .875, dt, opts));
     EXPECT_EQ(f.mesh->geometry_epoch(), epoch);
     EXPECT_FALSE(motion.has_active_trial());
     near(motion.snapshot().surface_elevation(), 1., 1.);
+}
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, MovingKineticSuppliedDriftPreservesTheSweepOnAnOpposingInteriorFace)
+{
+    constexpr double start = 2., target = 2.5, duration = 8., absolute = 0x1p54;
+    constexpr double fraction = (target - start) / 2.;
+    Fixture f({0., 1., 2.}, false);
+    check_ranks(*f.mesh, 2);
+    for (auto& cell : f.state.cells)
+        cell.drift_velocity = EqmomVector{0., 0., -absolute};
+    for (const auto face : f.carrier.owned_face_ids())
+    {
+        const double axial_area = f.mesh->face_area_vector(face).z;
+        const double rate = f.mesh->is_interior_face(face) ? absolute
+                            : is_upper_cap(f, face, start) ? (target - start) / duration
+                                                           : 0.;
+        f.carrier.set_owned_value(face, rate * axial_area);
+    }
+    // Leave the input halo stale. The moving operator uses the original owned rate,
+    // whose cancellation with slip leaves a downward quarter-cell mesh sweep.
+    EqmomPlanarMotion motion(f.mesh);
+    const EqmomSolverOptions options{.scheme = Scheme::KineticEuler, .use_supplied_drift = true};
+    const auto result =
+        advance_eqmom_planar_ale_with_escape(f.carrier, f.state, motion, target, duration, "zmax", options);
+    EXPECT_EQ(result.advance.substep_durations_s, (std::vector<double>{duration}));
+    near(result.advance.maximum_cfl, fraction, fraction);
+    const double mass = Pivots{}.total_mass();
+    for (const auto face : f.carrier.owned_face_ids())
+    {
+        const auto& packet = result.advance.owned_faces.at(f.carrier.owned_row(face));
+        const bool forward = f.mesh->face_area_vector(face).z < 0.;
+        const auto& unused = forward ? packet.backward : packet.forward;
+        const auto& moved = forward ? packet.forward : packet.backward;
+        check_zero_packet(unused, *f.state.binding.schema);
+        if (f.mesh->is_interior_face(face))
+            near(moved.mass_kg, fraction * mass, mass);
+        else
+            check_zero_packet(moved, *f.state.binding.schema);
+    }
+}
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, MovingKineticCapCanExhaustItsOnlyDonorExactly)
+{
+    Fixture f({0., 1.}, false);
+    check_ranks(*f.mesh, 1);
+    for (auto& cell : f.state.cells)
+        cell.drift_velocity = EqmomVector{0., 0., 1. / dt};
+    EqmomPlanarMotion motion(f.mesh);
+    f.flux(1., 1.125);
+    const EqmomSolverOptions options{
+        .scheme = Scheme::KineticEuler, .use_supplied_drift = true, .kinetic_cfl = 1., .max_substeps = 1};
+    const auto result = advance_eqmom_planar_ale_with_escape(f.carrier, f.state, motion, 1.125, dt, "zmax", options);
+    EXPECT_EQ(result.advance.substep_durations_s, (std::vector<double>{dt}));
+    EXPECT_DOUBLE_EQ(result.advance.maximum_cfl, 1.);
+    const auto report = report_eqmom_state(*f.mesh, result.advance.state);
+    EXPECT_EQ(report.number, 0.);
+    EXPECT_EQ(report.mass_kg, 0.);
+    EXPECT_EQ(report.internal_energy_J, 0.);
+    EXPECT_EQ(report.advected_material_volume_m3, 0.);
+    double escaped_mass = 0., escaped_volume = 0.;
+    for (const auto row : result.top_face_rows)
+    {
+        const auto& packet = result.advance.owned_faces.at(row).forward;
+        escaped_mass += packet.mass_kg;
+        escaped_volume += packet.material_volume_m3;
+    }
+    const Pivots atoms;
+    near(reduce(*f.mesh, Teuchos::REDUCE_SUM, escaped_mass), atoms.total_mass(), atoms.total_mass());
+    const double volume = atoms.volume(t0, p0, false);
+    near(reduce(*f.mesh, Teuchos::REDUCE_SUM, escaped_volume), volume, volume);
+    for (const double work : result.advance.mechanical_work_J)
+        EXPECT_EQ(work, 0.);
 }
 
 TEST(LowMachEqmomPlanarALEAndRestartTest, FixedV12RestartsAllTransportSchemesAndContinues)
