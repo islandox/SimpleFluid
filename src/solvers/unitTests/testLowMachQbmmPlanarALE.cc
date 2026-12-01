@@ -77,7 +77,8 @@ struct Piston
     Flow::PlanarMotion motion;
 
     explicit Piston(Geometry geometry, const ArrReal& edges = {0, 1}, PlanarALEMeshMotionOptions motion_options = {},
-        double viscosity = 0, R::QbmmClosureVersions policies = {}, std::optional<SlopeLimiter> limiter = {})
+        double viscosity = 0, R::QbmmClosureVersions policies = {}, std::optional<SlopeLimiter> limiter = {},
+        bool supplied_slip = false)
         : mesh(make_mesh(geometry, edges)),
           catalog(std::make_shared<const R::SpeciesCatalog>(std::vector<R::SpeciesDefinition>{
               {47, "finite gas", molar_mass, {{"G", 1}}, {R::SpeciesPhase::Dispersed}}})),
@@ -89,7 +90,7 @@ struct Piston
                   ++eos_calls;
                   return std::pair{viscosity_at_pressure(pressure), 0.};
               })),
-          options(make_options(catalog, std::move(policies), limiter)), flow(mesh, {gas}, options),
+          options(make_options(catalog, std::move(policies), limiter, supplied_slip)), flow(mesh, {gas}, options),
           motion(mesh,
               [&]
               {
@@ -103,7 +104,7 @@ struct Piston
     }
 
     static Flow::Options make_options(const std::shared_ptr<const R::SpeciesCatalog>& catalog,
-        R::QbmmClosureVersions policies, std::optional<SlopeLimiter> limiter)
+        R::QbmmClosureVersions policies, std::optional<SlopeLimiter> limiter, bool supplied_slip)
     {
         Flow::Options options;
         options.use_multi_rhs_transport = RestartIO::use_multi_rhs_transport();
@@ -112,6 +113,8 @@ struct Piston
             options.qbmm_model.family_transport = R::QbmmModelOptions::FamilyTransport::RealizableLinearSSPRK2;
             options.qbmm_model.linear_slope_limiter = *limiter;
         }
+        if (supplied_slip)
+            options.qbmm_model.velocity = R::QbmmModelOptions::Velocity::SuppliedPhaseSlip;
         options.minimum_pressure = 20000;
         options.maximum_pressure = 1000000;
         options.linear.preconditioner = LinearPreconditioner::None;
@@ -123,7 +126,7 @@ struct Piston
         return options;
     }
 
-    void initialize()
+    void initialize(double interior_axial_drift = 0.)
     {
         Flow::State state;
         state.thermodynamic_pressure = p0;
@@ -137,6 +140,11 @@ struct Piston
             cell.phases = {{gas, {n}, p0, -4000 * n, t0}};
             cell.phase_numbers = {3 * w};
             cell.qbmm_shape = {Shape{11 * w, 29 * w}};
+            if (options.qbmm_model.velocity == R::QbmmModelOptions::Velocity::SuppliedPhaseSlip)
+            {
+                const double z = mesh->cell_centroid(static_cast<LO>(i)).z;
+                cell.drift_velocity = {{0., 0., z > .25 && z < .75 ? interior_axial_drift : 0.}};
+            }
         }
         flow.initialize(std::move(state));
     }
@@ -603,6 +611,7 @@ void expect_same_endpoint(const Piston& a, const Piston& b)
         EXPECT_EQ(l.phase_numbers, r.phase_numbers);
         EXPECT_EQ(l.qbmm_shape, r.qbmm_shape);
         EXPECT_EQ(l.velocity, r.velocity);
+        EXPECT_EQ(l.drift_velocity, r.drift_velocity);
         EXPECT_EQ(l.phases[0].moles, r.phases[0].moles);
         EXPECT_DOUBLE_EQ(l.phases[0].internal_energy, r.phases[0].internal_energy);
         EXPECT_DOUBLE_EQ(l.phases[0].temperature, r.phases[0].temperature);
@@ -612,6 +621,62 @@ void expect_same_endpoint(const Piston& a, const Piston& b)
     for (size_t i = 0; i < a.mesh->num_faces(); ++i)
         EXPECT_DOUBLE_EQ(
             a.flow.volume_flux().local_value(static_cast<LO>(i)), b.flow.volume_flux().local_value(static_cast<LO>(i)));
+}
+
+TEST(LowMachQbmmPlanarALETest, LinearClosedPistonSuppliedSlipBalancesAndRestarts)
+{
+    constexpr double speed = 0.00025;
+    const ArrReal edges{0., .25, .5, .75, 1.};
+    const PlanarALEMeshMotionOptions motion_options{.deformation_start_elevation = .125};
+    for (const auto limiter : {SlopeLimiter::RealizabilityOnly, SlopeLimiter::TvdMc})
+    {
+        SCOPED_TRACE(static_cast<int>(limiter));
+        Piston live(Geometry::CartesianZ, edges, motion_options, 0., {}, limiter, true);
+        live.initialize(speed);
+        const auto trial = live.flow.preview_ale(dt, live.motion, 1.0001);
+        double maximum_slip_volume_rate = 0.;
+        for (size_t f = 0; f < live.mesh->num_owned_faces(); ++f)
+        {
+            const auto face = static_cast<LO>(f);
+            const auto& receipt = trial.owned_phase_transport()[f];
+            const auto& family = receipt.qbmm_flux[0]->kinetic.value();
+            if (live.mesh->is_geometry_exterior_face(face))
+            {
+                EXPECT_EQ(family.slip_volume_flux, 0.);
+                EXPECT_EQ(receipt.material_volume_flux, 0.);
+                EXPECT_EQ(trial.owned_volume_flux()[f], receipt.mesh_volume_flux);
+                continue;
+            }
+
+            const auto interior_drift = [&](LO cell)
+            {
+                const double z = live.mesh->cell_centroid(cell).z;
+                return z > .25 && z < .75 ? speed : 0.;
+            };
+            const double owner_drift = interior_drift(live.mesh->owner_cell(face));
+            const double neighbor_drift = interior_drift(live.mesh->neighbor_cell(face));
+            const double slip_rate = .5 * (owner_drift + neighbor_drift) * live.mesh->face_area_vector(face).z;
+            EXPECT_NEAR(family.slip_volume_flux, family.theta * slip_rate, 2e-15);
+            EXPECT_NEAR(family.forward.drift_momentum_flux.z, family.forward.mass_flux * owner_drift, 2e-15);
+            EXPECT_NEAR(family.backward.drift_momentum_flux.z, family.backward.mass_flux * neighbor_drift, 2e-15);
+            maximum_slip_volume_rate = std::max(maximum_slip_volume_rate, std::abs(family.slip_volume_flux));
+        }
+        EXPECT_GT(live.maximum(maximum_slip_volume_rate), 1e-5);
+        EXPECT_LE(trial.diagnostics().maximum_continuity_residual, live.options.continuity_tolerance);
+        EXPECT_FALSE(live.motion.has_active_trial());
+        EXPECT_EQ(live.flow.state().time, 0.);
+        live.flow.commit_ale(trial, live.motion);
+
+        const auto archive = live.archive();
+        Piston shared_carrier(Geometry::CartesianZ, edges, motion_options, 0., {}, limiter);
+        EXPECT_ANY_THROW(shared_carrier.restore(archive));
+        Piston restored(Geometry::CartesianZ, edges, motion_options, 0., {}, limiter, true);
+        restored.restore(archive);
+        expect_same_endpoint(live, restored);
+        live.advance(.9999);
+        restored.advance(.9999);
+        expect_same_endpoint(live, restored);
+    }
 }
 
 TEST(LowMachQbmmPlanarALETest, RankLocalViscousRestartCandidateRejectsWithoutConsumingEarlierTrial)

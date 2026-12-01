@@ -19,6 +19,7 @@
 #include <numeric>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <tuple>
 #include <vector>
 
@@ -57,15 +58,20 @@ void check_ranks(const EqmomMesh& mesh, int columns)
     testing::Test::RecordProperty("empty_owners", empty);
 }
 
-std::shared_ptr<EqmomMesh> mesh_with_edges(ArrReal edges)
+std::shared_ptr<EqmomMesh> mesh_with_edges(ArrReal edges, bool transverse = false)
 {
     const int ranks = Tpetra::getDefaultComm()->getSize();
     EqmomMesh::DistributionOptions distribution;
     distribution.allow_empty_partitions = true;
-    distribution.orthogonal_partitions = std::array<std::size_t, 3>{1, 1, static_cast<std::size_t>(ranks)};
-    return std::make_shared<EqmomMesh>(
-        std::make_shared<EqmomMesh::Cartesian>(Vec3D<ArrReal>{ArrReal{0., 1.}, ArrReal{0., 1.}, std::move(edges)}),
-        distribution);
+    std::array<std::size_t, 3> partitions{1, 1, static_cast<std::size_t>(ranks)};
+    Vec3D<ArrReal> bounds{ArrReal{0., 1.}, ArrReal{0., 1.}, std::move(edges)};
+    if (transverse)
+    {
+        std::swap(partitions[0], partitions[2]);
+        std::swap(bounds[0], bounds[2]);
+    }
+    distribution.orthogonal_partitions = partitions;
+    return std::make_shared<EqmomMesh>(std::make_shared<EqmomMesh::Cartesian>(std::move(bounds)), distribution);
 }
 
 EqmomSegmentSpec beta(double lower, double upper, std::uint32_t count = 1, std::uint32_t order = 3)
@@ -283,6 +289,11 @@ void compare_receipts(const EqmomAdvancementResult& a, const EqmomAdvancementRes
             near(x.mass_kg, y.mass_kg, std::max(x.mass_kg, y.mass_kg));
             near(x.material_volume_m3, y.material_volume_m3, std::max(x.material_volume_m3, y.material_volume_m3));
             near(x.internal_energy_J, y.internal_energy_J, cv * t0 * y.mass_kg);
+            for (std::size_t axis = 0; axis < 3; ++axis)
+            {
+                near(x.momentum[axis], y.momentum[axis], y.mass_kg);
+                near(x.drift_momentum[axis], y.drift_momentum[axis], y.mass_kg);
+            }
             ASSERT_EQ(x.moments.moments.size(), y.moments.moments.size());
             for (std::size_t k = 0; k < x.moments.moments.size(); ++k)
                 near(x.moments.moments[k], y.moments.moments[k], y.mass_kg);
@@ -484,6 +495,578 @@ TEST(LowMachEqmomPlanarALEAndRestartTest, LinearUsesHalfWeightedPacketsAtMovingS
     EXPECT_EQ(reduce(*f.mesh, Teuchos::REDUCE_SUM, faces), 1);
     const auto report = report_eqmom_state(*f.mesh, result.state);
     near(report.advected_material_volume_m3, 2. * atoms.volume(t0, p0, false), atoms.volume(t0, p0, false));
+}
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, FixedLinearUsesDistanceWeightedDriftToReverseTheCarrierDonor)
+{
+    for (const auto scheme : {Scheme::RealizableLinearSSPRK2, Scheme::TvdMc})
+    {
+        SCOPED_TRACE(static_cast<unsigned>(scheme));
+        Fixture f({0., 1., 3., 4.}, false);
+        check_ranks(*f.mesh, 3);
+        const Pivots atoms;
+        const double mass = atoms.total_mass(), volume = atoms.volume(t0, p0, false);
+        for (std::size_t c = 0; c < f.state.cells.size(); ++c)
+        {
+            const bool center = f.mesh->cell_centroid(static_cast<LO>(c)).z == 2.;
+            f.state.cells[c] = initial_cell(f.state.binding, center ? 2. : 1.);
+            f.state.cells[c].drift_velocity = EqmomVector{0., 0., center ? .75 : 0.};
+        }
+        f.flux(4., 4., -.125);
+        const EqmomSolverOptions options{.scheme = scheme, .use_supplied_drift = true};
+        const auto moved = advance_eqmom_fixed(f.carrier, f.state, dt, options);
+        const auto shared = advance_eqmom_fixed(f.carrier, f.state, dt, {.scheme = scheme});
+        // The central velocity has weight 1/3 on each face. It adds 1/4
+        // to the negative carrier rate, so transport proceeds toward +z.
+        constexpr double beta = dt * .125;
+        EXPECT_EQ(moved.euler_stages, 2u);
+        near(moved.maximum_cfl, beta, beta);
+        // The left donor is the stage-two minimum. MC keeps its retained
+        // density inside the one-ring bounds, which pins its outgoing trace.
+        const double left_fraction = beta * (1. - beta / (scheme == Scheme::TvdMc ? 2. : 3.));
+        const double right_fraction = beta * (1. + beta / 3.);
+        const auto check_receipt = [&](const EqmomSolverPacket& packet, double fraction, double slip)
+        {
+            near(packet.mass_kg, fraction * mass, mass);
+            near(packet.internal_energy_J, fraction * mass * e0, mass);
+            near(packet.material_volume_m3, fraction * volume, volume);
+            near(packet.momentum[2], fraction * mass * (.25 + slip), mass);
+            near(packet.drift_momentum[2], fraction * mass * slip, mass);
+        };
+        for (const auto face : f.carrier.owned_face_ids())
+        {
+            const auto row = f.carrier.owned_row(face);
+            const auto& receipt = moved.owned_faces[row];
+            if (!f.mesh->is_interior_face(face))
+            {
+                EXPECT_EQ(receipt.forward.mass_kg, 0.);
+                EXPECT_EQ(receipt.backward.mass_kg, 0.);
+                continue;
+            }
+            const bool left = f.mesh->face_centroid(face).z == 1.;
+            const bool forward = f.mesh->face_area_vector(face).z > 0.;
+            check_receipt(
+                forward ? receipt.forward : receipt.backward, left ? left_fraction : right_fraction, left ? 0. : .75);
+            EXPECT_EQ((forward ? receipt.backward : receipt.forward).mass_kg, 0.);
+            const auto& shared_receipt = shared.owned_faces[row];
+            const auto& carrier_donor = forward ? shared_receipt.backward : shared_receipt.forward;
+            EXPECT_GT(carrier_donor.mass_kg, 0.);
+            EXPECT_EQ(carrier_donor.drift_momentum[2], 0.);
+            near(carrier_donor.momentum[2], .25 * carrier_donor.mass_kg, mass);
+        }
+        for (std::size_t c = 0; c < moved.state.cells.size(); ++c)
+        {
+            const double z = f.mesh->cell_centroid(static_cast<LO>(c)).z;
+            const double scale =
+                z < 1. ? 1. - left_fraction : (z > 3. ? 1. + right_fraction : 2. + left_fraction - right_fraction);
+            near(moved.state.cells[c].species_moles[0], scale * mass, mass);
+            near(moved.state.cells[c].advected_material_volume_m3, scale * volume, volume);
+        }
+
+        auto vacant_donors = f.state;
+        for (std::size_t c = 0; c < vacant_donors.cells.size(); ++c)
+            if (f.mesh->cell_centroid(static_cast<LO>(c)).z < 3.)
+            {
+                const auto drift = vacant_donors.cells[c].drift_velocity;
+                vacant_donors.cells[c] = initial_cell(f.state.binding, 0.);
+                vacant_donors.cells[c].drift_velocity = drift;
+            }
+        const auto unchanged = advance_eqmom_fixed(f.carrier, vacant_donors, dt, options);
+        for (const auto& face : unchanged.owned_faces)
+            for (const auto* packet : {&face.forward, &face.backward})
+            {
+                EXPECT_EQ(packet->mass_kg, 0.);
+                EXPECT_EQ(packet->internal_energy_J, 0.);
+                EXPECT_EQ(packet->material_volume_m3, 0.);
+            }
+    }
+}
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, PlanarLinearDriftCanReverseBetweenStagesAndRestart)
+{
+    constexpr double target = 1.5, pressure = 10., relative = -.625;
+    constexpr double rate = .125, beta = dt * rate;
+    const Pivots atoms;
+    const double mass = atoms.total_mass(), material_volume = atoms.volume(t0, p0, false);
+    for (const auto scheme : {Scheme::RealizableLinearSSPRK2, Scheme::TvdMc})
+    {
+        SCOPED_TRACE(static_cast<unsigned>(scheme));
+        Fixture live(mesh_with_edges({0., 1., 2., 3.}, true), false);
+        check_ranks(*live.mesh, 3);
+        EqmomPlanarMotion motion(live.mesh);
+        const auto set_flux = [](Fixture& f, double old_surface, double new_surface)
+        {
+            f.flux(old_surface, new_surface);
+            for (const auto face : f.carrier.owned_face_ids())
+                if (f.mesh->is_interior_face(face))
+                    f.carrier.set_owned_value(face, std::copysign(1., f.mesh->face_area_vector(face).x) * relative);
+            f.carrier.sync_ghosts();
+        };
+        for (std::size_t c = 0; c < live.state.cells.size(); ++c)
+        {
+            auto& cell = live.state.cells[c];
+            cell.velocity.x = -.25;
+            const bool center = live.mesh->cell_centroid(static_cast<LO>(c)).x == 1.5;
+            cell.drift_velocity = EqmomVector{center ? 1. : 0., 0., 0.};
+        }
+        set_flux(live, 1., target);
+        const std::vector<double> pressures(live.state.cells.size(), pressure);
+        const EqmomSolverOptions options{
+            .scheme = scheme, .use_supplied_drift = true, .planar_carrier_pressures_pa = pressures};
+        const auto moved = advance_eqmom_planar_ale(live.carrier, live.state, motion, target, dt, options);
+        EXPECT_EQ(moved.euler_stages, 2u);
+        near(moved.maximum_cfl, beta, beta);
+        // The transverse face area increases from 1 to 1.5. The family rate
+        // along +x is -1/8 at the first stage and +1/8 at the second stage.
+        // The stage-two densities fit the linear profile (1+beta, 1, 1-beta)/1.5.
+        // The left donor is now the maximum, so the MC retained-density bound
+        // pins its outgoing trace at the stage center.
+        const double backward = .5 * beta;
+        const double left_forward = .5 * beta * (1. + (scheme == Scheme::TvdMc ? beta : .5 * beta)) / target;
+        const double right_forward = .5 * beta * (1. - .5 * beta) / target;
+        const auto check_receipt = [&](const EqmomSolverPacket& packet, double fraction, double slip)
+        {
+            near(packet.mass_kg, fraction * mass, mass);
+            near(packet.internal_energy_J, fraction * mass * e0, mass);
+            near(packet.material_volume_m3, fraction * material_volume, material_volume);
+            near(packet.momentum[0], fraction * mass * (-.25 + slip), mass);
+            near(packet.drift_momentum[0], fraction * mass * slip, mass);
+        };
+        for (const auto face : live.carrier.owned_face_ids())
+        {
+            const auto& receipt = moved.owned_faces[live.carrier.owned_row(face)];
+            if (!live.mesh->is_interior_face(face))
+            {
+                EXPECT_EQ(receipt.forward.mass_kg, 0.);
+                EXPECT_EQ(receipt.backward.mass_kg, 0.);
+                continue;
+            }
+            const bool left = live.mesh->face_centroid(face).x == 1.;
+            const bool forward = live.mesh->face_area_vector(face).x > 0.;
+            check_receipt(
+                forward ? receipt.forward : receipt.backward, left ? left_forward : right_forward, left ? 0. : 1.);
+            check_receipt(forward ? receipt.backward : receipt.forward, backward, left ? 1. : 0.);
+        }
+        const double temperature = (cv * t0 + pressure * t0 / p0) / (cv + 1.);
+        for (std::size_t c = 0; c < moved.state.cells.size(); ++c)
+        {
+            const double x = live.mesh->cell_centroid(static_cast<LO>(c)).x;
+            const double scale = x < 1. ? 1. + backward - left_forward
+                                        : (x > 2. ? 1. - backward + right_forward : 1. + left_forward - right_forward);
+            const auto& cell = moved.state.cells[c];
+            near(cell.species_moles[0], scale * mass, mass);
+            near(cell.advected_material_volume_m3, scale * material_volume, material_volume);
+            near(cell.temperature_seed_K, temperature, t0);
+            near(moved.mechanical_work_J[c], scale * mass * cv * (temperature - t0), mass * cv * t0);
+        }
+
+        const auto format = restart_binding(scheme, true, true);
+        const auto bytes = serialize_eqmom_restart(*live.mesh, moved.state, format, &motion);
+        Fixture restored(mesh_with_edges({0., 1., 2., 3.}, true), false);
+        EqmomPlanarMotion restored_motion(restored.mesh);
+        EXPECT_ANY_THROW(restore_eqmom_restart(
+            *restored.mesh, bytes, restored.state, restart_binding(scheme, true), &restored_motion));
+        restore_eqmom_restart(*restored.mesh, bytes, restored.state, format, &restored_motion);
+        compare_state(moved.state, restored.state);
+        set_flux(live, target, target);
+        set_flux(restored, target, target);
+        const auto a = advance_eqmom_planar_ale(live.carrier, moved.state, motion, target, dt, options);
+        const auto b = advance_eqmom_planar_ale(restored.carrier, restored.state, restored_motion, target, dt, options);
+        compare_state(a.state, b.state);
+        compare_receipts(a, b);
+    }
+}
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, LinearSuppliedDriftKeepsWallsClosedAndRejectsNormalMovingSlip)
+{
+    Fixture f({0., 1., 2.}, false);
+    check_ranks(*f.mesh, 2);
+    const EqmomSolverOptions options{.scheme = Scheme::RealizableLinearSSPRK2, .use_supplied_drift = true};
+    const auto fixed = advance_eqmom_fixed(f.carrier, f.state, dt, options);
+    for (const auto face : f.carrier.owned_face_ids())
+        if (f.mesh->is_geometry_exterior_face(face))
+        {
+            const auto& receipt = fixed.owned_faces[f.carrier.owned_row(face)];
+            EXPECT_EQ(receipt.forward.mass_kg, 0.);
+            EXPECT_EQ(receipt.backward.mass_kg, 0.);
+        }
+    if (!f.state.cells.empty())
+        f.state.cells.front().drift_velocity.reset();
+    EXPECT_ANY_THROW((void) advance_eqmom_fixed(f.carrier, f.state, dt, options));
+
+    EqmomPlanarMotion motion(f.mesh);
+    const auto epoch = f.mesh->geometry_epoch();
+    for (auto& cell : f.state.cells)
+        cell.drift_velocity = EqmomVector{0., 0., .03125};
+    f.flux(2., 2.25);
+    EXPECT_ANY_THROW((void) advance_eqmom_planar_ale(f.carrier, f.state, motion, 2.25, dt, options));
+    EXPECT_EQ(f.mesh->geometry_epoch(), epoch);
+    EXPECT_FALSE(motion.has_active_trial());
+    near(motion.snapshot().surface_elevation(), 2., 2.);
+}
+
+void set_top_donor(Fixture& f, double speed)
+{
+    for (std::size_t c = 0; c < f.state.cells.size(); ++c)
+    {
+        const bool top = f.mesh->cell_centroid(static_cast<LO>(c)).z > 1.;
+        f.state.cells[c].drift_velocity = EqmomVector{0., 0., top ? speed : 0.};
+        f.state.cells[c].velocity = {-.5, .25, -.75};
+    }
+}
+
+bool is_upper_cap(const Fixture& f, LO face, double surface)
+{
+    return f.mesh->is_geometry_exterior_face(face) && f.mesh->face_centroid(face).z == surface;
+}
+
+void check_top_rows(const Fixture& f, const EqmomPlanarEscapeResult& result, double surface)
+{
+    std::vector<std::size_t> expected;
+    for (const auto face : f.carrier.owned_face_ids())
+        if (is_upper_cap(f, face, surface))
+            expected.push_back(f.carrier.owned_row(face));
+    EXPECT_EQ(reduce(*f.mesh, Teuchos::REDUCE_SUM, static_cast<int>(result.top_face_rows.size())), 1);
+    std::ranges::sort(expected);
+    auto actual = result.top_face_rows;
+    std::ranges::sort(actual);
+    EXPECT_EQ(actual, expected);
+}
+
+void check_zero_packet(const EqmomSolverPacket& packet, const EqmomPopulationSchema& schema)
+{
+    EXPECT_EQ(packet.mass_kg, 0.);
+    EXPECT_EQ(packet.internal_energy_J, 0.);
+    EXPECT_EQ(packet.material_volume_m3, 0.);
+    EXPECT_EQ(packet.momentum, (std::array<double, 3>{}));
+    EXPECT_EQ(packet.drift_momentum, (std::array<double, 3>{}));
+    EXPECT_EQ(packet.species_moles, (std::vector<double>{0.}));
+    EXPECT_EQ(packet.moments.moments, std::vector<double>(schema.total_moment_width()));
+}
+
+std::vector<double> pivot_moments(const EqmomPopulationSchema& schema, double scale)
+{
+    const Pivots atoms;
+    std::vector<double> expected;
+    for (const auto& segment : schema.segments())
+        for (std::uint32_t order = 0; order <= 2 * segment.primary_nodes; ++order)
+        {
+            const double width = std::isfinite(segment.upper_mass_kg) ? segment.upper_mass_kg - segment.lower_mass_kg
+                                                                      : schema.mass_scale_kg();
+            double moment = 0.;
+            for (std::size_t k = 0; k < atoms.mass.size(); ++k)
+                if (atoms.mass[k] >= segment.lower_mass_kg && atoms.mass[k] < segment.upper_mass_kg)
+                    moment += atoms.number[k] * std::pow((atoms.mass[k] - segment.lower_mass_kg) / width, order);
+            expected.push_back(scale * moment);
+        }
+    return expected;
+}
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, PlanarEscapeUsesStageCenterStocksAndContinuesAfterRestart)
+{
+    constexpr double target = 2.25, drift = .5, pressure = 6.;
+    constexpr double first = dt * drift, second = first / (target / 2.);
+    constexpr double escaped_fraction = .5 * (first + (1. - first) * second);
+    // At p = 6, E(T) + p V(T) equals E(T0) + p V(T0, p0) for the retained stock.
+    constexpr double temperature = (cv * t0 + pressure * t0 / p0) / (cv + 1.);
+    const Pivots atoms;
+    const double mass = atoms.total_mass(), volume = mass * t0 / p0;
+    for (const auto scheme : {Scheme::RealizableLinearSSPRK2, Scheme::TvdMc})
+    {
+        SCOPED_TRACE(static_cast<unsigned>(scheme));
+        Fixture live({0., 1., 2.}, false, true);
+        check_ranks(*live.mesh, 2);
+        set_top_donor(live, drift);
+        EqmomPlanarMotion motion(live.mesh);
+        const EqmomSolverState accepted = live.state;
+        const std::vector<double> pressures(live.state.cells.size(), pressure);
+        const EqmomSolverOptions options{
+            .scheme = scheme, .use_supplied_drift = true, .planar_carrier_pressures_pa = pressures};
+        // Equal-width cells give half the supplied top drift at the sole interior face.
+        live.flux(2., target, -.5 * drift);
+        const auto result =
+            advance_eqmom_planar_ale_with_escape(live.carrier, live.state, motion, target, dt, "zmax", options);
+        const auto& advance = result.advance;
+        check_top_rows(live, result, target);
+        compare_state(live.state, accepted);
+        EXPECT_FALSE(motion.has_active_trial());
+        EXPECT_EQ(motion.snapshot().surface_elevation(), target);
+        EXPECT_EQ(advance.state.step, 1u);
+        EXPECT_EQ(advance.state.time_s, dt);
+        EXPECT_EQ(advance.euler_stages, 2u);
+        EXPECT_EQ(advance.substep_durations_s, (std::vector<double>{dt}));
+        near(advance.maximum_cfl, first, first);
+
+        const auto& schema = *advance.state.binding.schema;
+        const auto expected_packet_moments = pivot_moments(schema, 2. * escaped_fraction);
+        for (const auto face : live.carrier.owned_face_ids())
+        {
+            const auto& receipt = advance.owned_faces.at(live.carrier.owned_row(face));
+            check_zero_packet(receipt.backward, schema);
+            if (!is_upper_cap(live, face, target))
+            {
+                check_zero_packet(receipt.forward, schema);
+                continue;
+            }
+            const auto& packet = receipt.forward;
+            const double escaped_mass = 2. * escaped_fraction * mass;
+            near(packet.mass_kg, escaped_mass, mass);
+            near(packet.species_moles.at(0), escaped_mass, mass);
+            near(packet.internal_energy_J, escaped_mass * e0, mass);
+            near(packet.material_volume_m3, 2. * escaped_fraction * volume, volume);
+            near(packet.momentum[0], -.5 * escaped_mass, mass);
+            near(packet.momentum[1], .25 * escaped_mass, mass);
+            near(packet.momentum[2], (-.75 + drift) * escaped_mass, mass);
+            EXPECT_EQ(packet.drift_momentum[0], 0.);
+            EXPECT_EQ(packet.drift_momentum[1], 0.);
+            near(packet.drift_momentum[2], drift * escaped_mass, mass);
+            EXPECT_EQ(packet.moments.moments.size(), expected_packet_moments.size());
+            for (std::size_t q = 0; q < expected_packet_moments.size(); ++q)
+                near(packet.moments.moments.at(q), expected_packet_moments[q], atoms.total_number());
+        }
+
+        for (std::size_t c = 0; c < advance.state.cells.size(); ++c)
+        {
+            const double z = live.mesh->cell_centroid(static_cast<LO>(c)).z;
+            const double retained = z > target / 2. ? 2. * (1. - escaped_fraction) : 1.;
+            const auto& cell = advance.state.cells[c];
+            const double retained_mass = retained * mass;
+            const double eos_volume = retained_mass * temperature / pressure;
+            const double work = -pressure * (eos_volume - retained * volume);
+            near(cell.number, retained * atoms.total_number(), atoms.total_number());
+            near(cell.species_moles.at(0), retained_mass, mass);
+            near(cell.internal_energy_J, retained_mass * e0 + work, mass);
+            near(cell.advected_material_volume_m3, retained * volume, volume);
+            near(cell.temperature_seed_K, temperature, t0);
+            EXPECT_EQ(cell.carrier_pressure_pa, pressure);
+            near(advance.mechanical_work_J.at(c), work, mass);
+            const auto actual = expanded(advance.state, cell);
+            const auto expected = pivot_moments(schema, retained);
+            EXPECT_EQ(actual.size(), expected.size());
+            for (std::size_t q = 0; q < expected.size(); ++q)
+                near(actual.at(q), expected[q], atoms.total_number());
+        }
+
+        const auto report = report_eqmom_state(*live.mesh, advance.state);
+        const double retained = 3. - 2. * escaped_fraction;
+        near(report.mass_kg, retained * mass, mass);
+        near(report.eos_volume_m3, retained * mass * temperature / pressure, volume);
+        near(report.advected_material_volume_m3, retained * volume, volume);
+
+        auto format = restart_binding(scheme, true, true);
+        format.transport_identity = "supplied drift with absorbing cap zmax";
+        const auto bytes = serialize_eqmom_restart(*live.mesh, advance.state, format, &motion);
+        Fixture restored({0., 1., 2.}, false);
+        EqmomPlanarMotion restored_motion(restored.mesh);
+        const auto accepted_receiver = restored.state;
+        const auto accepted_epoch = restored.mesh->geometry_epoch();
+        EXPECT_ANY_THROW(restore_eqmom_restart(
+            *restored.mesh, bytes, restored.state, restart_binding(scheme, true, true), &restored_motion));
+        compare_state(restored.state, accepted_receiver);
+        EXPECT_FALSE(restored_motion.has_active_trial());
+        EXPECT_EQ(restored_motion.snapshot().surface_elevation(), 2.);
+        EXPECT_EQ(restored.mesh->geometry_epoch(), accepted_epoch);
+        restore_eqmom_restart(*restored.mesh, bytes, restored.state, format, &restored_motion);
+        compare_state(advance.state, restored.state);
+        live.flux(target, target, -.5 * drift);
+        restored.flux(target, target, -.5 * drift);
+        const auto a =
+            advance_eqmom_planar_ale_with_escape(live.carrier, advance.state, motion, target, dt, "zmax", options);
+        const auto b = advance_eqmom_planar_ale_with_escape(
+            restored.carrier, restored.state, restored_motion, target, dt, "zmax", options);
+        compare_state(a.advance.state, b.advance.state);
+        compare_receipts(a.advance, b.advance);
+        EXPECT_EQ(a.top_face_rows, b.top_face_rows);
+    }
+}
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, PlanarEscapeKeepsInwardAndIdleCapsClosed)
+{
+    constexpr double target = 2.25;
+    for (const double drift : {-.5, 0.})
+    {
+        SCOPED_TRACE(drift);
+        Fixture f({0., 1., 2.}, false, true);
+        check_ranks(*f.mesh, 2);
+        set_top_donor(f, drift);
+        EqmomPlanarMotion motion(f.mesh);
+        f.flux(2., target, -.5 * drift);
+        const EqmomSolverOptions options{.scheme = Scheme::TvdMc, .use_supplied_drift = true};
+        const auto result =
+            advance_eqmom_planar_ale_with_escape(f.carrier, f.state, motion, target, dt, "zmax", options);
+        check_top_rows(f, result, target);
+        const auto& advance = result.advance;
+        EXPECT_EQ(advance.maximum_cfl, 0.);
+        for (const auto& receipt : advance.owned_faces)
+        {
+            check_zero_packet(receipt.forward, *f.state.binding.schema);
+            check_zero_packet(receipt.backward, *f.state.binding.schema);
+        }
+        auto expected = f.state;
+        expected.step = 1;
+        expected.time_s = dt;
+        compare_state(advance.state, expected);
+        for (const auto work : advance.mechanical_work_J)
+            near(work, 0., Pivots{}.total_mass() * cv * t0);
+    }
+}
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, PlanarEscapePreservesSweepAgainstOpposingCarrierAndDrift)
+{
+    constexpr double initial_surface = 2., target = 2.5, duration = 8.;
+    constexpr double absolute = 0x1p1022, drift = -0x1p1023;
+    constexpr double initial_fraction = (target - initial_surface) / 2.;
+    constexpr double final_fraction = initial_fraction / (target / initial_surface);
+    const double mass = Pivots{}.total_mass();
+    for (const auto scheme : {Scheme::RealizableLinearSSPRK2, Scheme::TvdMc})
+    {
+        SCOPED_TRACE(static_cast<unsigned>(scheme));
+        Fixture f({0., 1., 2.}, false);
+        check_ranks(*f.mesh, 2);
+        set_top_donor(f, drift);
+        for (std::size_t c = 0; c < f.state.cells.size(); ++c)
+            if (f.mesh->cell_centroid(static_cast<LO>(c)).z > 1.)
+                f.state.cells[c].velocity.z = drift;
+        for (const auto face : f.carrier.owned_face_ids())
+        {
+            const double axial_area = f.mesh->face_area_vector(face).z;
+            const double rate = f.mesh->is_interior_face(face)           ? absolute
+                                : is_upper_cap(f, face, initial_surface) ? (target - initial_surface) / duration
+                                                                         : 0.;
+            f.carrier.set_owned_value(face, rate * axial_area);
+        }
+        // The public planar adapter reads authoritative owned carrier values.
+        EqmomPlanarMotion motion(f.mesh);
+        const EqmomSolverOptions options{.scheme = scheme, .use_supplied_drift = true};
+        const auto result =
+            advance_eqmom_planar_ale_with_escape(f.carrier, f.state, motion, target, duration, "zmax", options);
+        const auto& advance = result.advance;
+        EXPECT_EQ(advance.euler_stages, 2u);
+        EXPECT_EQ(advance.substep_durations_s, (std::vector<double>{duration}));
+        EXPECT_EQ(advance.maximum_cfl, initial_fraction);
+        // Interior carrier and drift cancel exactly. The surviving mesh sweep moves gas downward.
+        // At stage two the MC retained bound pins the depleted donor to its center stock.
+        const double trace = scheme == Scheme::TvdMc ? 1. - initial_fraction : 1.;
+        const double transferred = .5 * (initial_fraction + final_fraction * trace) * mass;
+        for (const auto face : f.carrier.owned_face_ids())
+        {
+            const auto& receipt = advance.owned_faces.at(f.carrier.owned_row(face));
+            const bool interior = f.mesh->is_interior_face(face);
+            const bool forward = f.mesh->face_area_vector(face).z < 0.;
+            const auto& unused = forward ? receipt.backward : receipt.forward;
+            const auto& moved = forward ? receipt.forward : receipt.backward;
+            check_zero_packet(unused, *f.state.binding.schema);
+            if (!interior)
+            {
+                check_zero_packet(moved, *f.state.binding.schema);
+                continue;
+            }
+            near(moved.mass_kg, transferred, mass);
+            // The two equal velocities sum outside binary64. Their mass-weighted momentum fits.
+            const double momentum = std::scalbn(-transferred, 1024);
+            const double drift_momentum = std::scalbn(-transferred, 1023);
+            near(moved.momentum[2], momentum, momentum);
+            near(moved.drift_momentum[2], drift_momentum, drift_momentum);
+        }
+    }
+}
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, PlanarEscapeRejectsInvalidBoundaryFluxAndSharedDonorCfl)
+{
+    constexpr double target = 2.25, drift = .5;
+    Fixture f({0., 1., 2.}, false);
+    check_ranks(*f.mesh, 2);
+    set_top_donor(f, drift);
+    EqmomPlanarMotion motion(f.mesh);
+    const auto epoch = f.mesh->geometry_epoch();
+    // The top donor sends .5 through the cap and .25 to its lower neighbor.
+    // Each rate alone fits the low CFL cap over dt. Their sum requires two substeps.
+    f.flux(2., target, -.5);
+    const auto accepted = f.state;
+    EqmomSolverOptions options{
+        .scheme = Scheme::TvdMc, .use_supplied_drift = true, .linear_cfl = .15, .max_substeps = 1};
+    const auto expect_rejected = [&](std::string_view boundary)
+    {
+        EXPECT_ANY_THROW(
+            (void) advance_eqmom_planar_ale_with_escape(f.carrier, f.state, motion, target, dt, boundary, options));
+        EXPECT_FALSE(motion.has_active_trial());
+        EXPECT_EQ(f.mesh->geometry_epoch(), epoch);
+        EXPECT_EQ(motion.snapshot().surface_elevation(), 2.);
+        for (std::size_t c = 0; c < f.mesh->num_owned_cells(); ++c)
+            EXPECT_EQ(f.mesh->cell_volume(static_cast<LO>(c)), 1.);
+        compare_state(f.state, accepted);
+    };
+    expect_rejected("zmax");
+    options.linear_cfl = .25;
+    expect_rejected("zmin");
+    expect_rejected("xmin");
+    expect_rejected("missing boundary");
+    const auto& comm = *f.mesh->owned_cell_map()->getComm();
+    if (comm.getSize() > 1)
+        expect_rejected(comm.getRank() == 0 ? "zmax" : "zmin");
+
+    for (const auto face : f.carrier.owned_face_ids())
+        if (is_upper_cap(f, face, 2.))
+            f.carrier.set_owned_value(face, (target - 2.) / dt + .125);
+    f.carrier.sync_ghosts();
+    expect_rejected("zmax");
+
+    f.flux(2., target, -.5);
+    for (const auto face : f.carrier.owned_face_ids())
+        if (f.mesh->is_geometry_exterior_face(face) && f.mesh->face_centroid(face).z == 0.)
+            f.carrier.set_owned_value(face, .125);
+    f.carrier.sync_ghosts();
+    expect_rejected("zmax");
+
+    f.flux(2., target, -.5);
+    const auto result = advance_eqmom_planar_ale_with_escape(f.carrier, f.state, motion, target, dt, "zmax", options);
+    check_top_rows(f, result, target);
+    EXPECT_EQ(result.advance.euler_stages, 2u);
+    EXPECT_GT(result.advance.retained_limited_donors, 0u);
+    near(result.advance.maximum_cfl, dt * .75, dt);
+    Sum escape, interior;
+    for (const auto face : f.carrier.owned_face_ids())
+    {
+        const auto& receipt = result.advance.owned_faces.at(f.carrier.owned_row(face));
+        if (is_upper_cap(f, face, target))
+            escape += receipt.forward.mass_kg;
+        if (f.mesh->is_interior_face(face))
+            interior += receipt.forward.mass_kg + receipt.backward.mass_kg;
+    }
+    const double escaped = reduce(*f.mesh, Teuchos::REDUCE_SUM, escape.value());
+    const double mass = Pivots{}.total_mass();
+    // At the second stage the top donor is the density minimum. The MC retained
+    // bound pins its interior trace to the center too, so both receipts use one
+    // stage-center stock and differ only by their swept volumes.
+    constexpr double center_weight = .5 * dt * (1. + (1. - dt * .75) / (target / 2.));
+    near(escaped, center_weight * .5 * mass, mass);
+    near(reduce(*f.mesh, Teuchos::REDUCE_SUM, interior.value()), center_weight * .25 * mass, mass);
+    const auto report = report_eqmom_state(*f.mesh, result.advance.state);
+    near(report.mass_kg + escaped, 2. * mass, mass);
+}
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, PlanarEscapeEnforcesTheEndpointStageCfl)
+{
+    constexpr double start = 2., target = 1.5, drift = .5;
+    Fixture f({0., 1., 2.}, false);
+    check_ranks(*f.mesh, 2);
+    set_top_donor(f, drift);
+    f.flux(start, target, -.5 * drift);
+    EqmomPlanarMotion motion(f.mesh);
+    EqmomSolverOptions options{
+        .scheme = Scheme::TvdMc, .use_supplied_drift = true, .linear_cfl = .15, .max_substeps = 1};
+    // At the first stage the outgoing cap uses .125 of the original cell volume.
+    // The contracted end-stage cell would use 1/6 of its volume with the same substep.
+    EXPECT_ANY_THROW(
+        (void) advance_eqmom_planar_ale_with_escape(f.carrier, f.state, motion, target, dt, "zmax", options));
+    EXPECT_FALSE(motion.has_active_trial());
+    EXPECT_EQ(motion.snapshot().surface_elevation(), start);
+
+    options.max_substeps = 2;
+    const auto result = advance_eqmom_planar_ale_with_escape(f.carrier, f.state, motion, target, dt, "zmax", options);
+    EXPECT_EQ(result.advance.euler_stages, 4u);
+    EXPECT_EQ(result.advance.substep_durations_s, (std::vector<double>{dt / 2., dt / 2.}));
+    near(result.advance.maximum_cfl, (dt / 2.) * drift / (target / start), dt);
 }
 
 TEST(LowMachEqmomPlanarALEAndRestartTest, MovingKineticRejectsBeforePublishingGeometry)

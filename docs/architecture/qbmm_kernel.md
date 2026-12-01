@@ -319,11 +319,11 @@ fraction and an energy-balanced timestep give no empirical validity range for a 
 | Selection | Baseline contract and gate |
 | --- | --- |
 | Native mesh and boundaries | Closed, supported orthogonal native geometry with one carrier pressure and equilibrium temperature. Prescribed fixed-topology planar ALE supports Cartesian X/Y/Z, cylindrical axial Z on a nonperiodic sector, and `SemiStructuredXY_Z` axial Z. Moving geometry requires nonperiodic topology, zero mixture viscosity and native slip walls. General remap, AMR and open-reservoir face transport are outside this capability. |
-| Velocity and order | `NativeImplicit` admits `SharedCarrier` (default) and `SuppliedPhaseSlip`. Fixed closed Cartesian meshes and qualified cylinders admit `NodeDependentSlip` with `KineticEuler`. Cylindrical kinetic drift is axial. Closed orthogonal Cartesian, native cylindrical and cylindrical `SemiStructuredXY_Z` meshes admit `SharedCarrier` with `RealizableLinearSSPRK2` and either linear slope limiter, including prescribed planar motion. Unbound phases use transient backward Euler and upwind with carrier-grouped linear solves or scalar opt-out. Independent phase momentum, steady assembly, BDF2 and ordinary scalar high-order limiters reject. |
-| Gravity and applicability | Fixed native implicit transport, fixed closed Cartesian kinetic Euler, and fixed shared-carrier SSPRK2 on Cartesian or qualified cylindrical meshes admit optional SI acceleration. Fixed cylindrical kinetic Euler admits optional axial acceleration. Prescribed planar ALE admits acceleration for count-only flow, native implicit QBMM and shared-carrier SSPRK2 without pool conversion. A supplied zero vector selects the forced policy. Moving kinetic Euler and forced moving pools reject. Applicability ranges come from the supplied laws. |
+| Velocity and order | `NativeImplicit` admits `SharedCarrier` (default) and `SuppliedPhaseSlip`. Fixed closed Cartesian meshes and qualified cylinders admit `NodeDependentSlip` with `KineticEuler`. Cylindrical kinetic drift is axial. Closed orthogonal Cartesian, native cylindrical and cylindrical `SemiStructuredXY_Z` meshes admit both shared-carrier and supplied phase slip with `RealizableLinearSSPRK2` and either linear slope limiter, including prescribed planar motion. Unbound phases use transient backward Euler and upwind with carrier-grouped linear solves or scalar opt-out. Independent phase momentum, steady assembly, BDF2 and ordinary scalar high-order limiters reject. |
+| Gravity and applicability | Fixed native implicit transport, fixed closed Cartesian kinetic Euler, and fixed SSPRK2 on Cartesian or qualified cylindrical meshes admit optional SI acceleration. Fixed cylindrical kinetic Euler admits optional axial acceleration. Prescribed planar ALE admits acceleration for count-only flow, native implicit QBMM and SSPRK2 without pool conversion. A supplied zero vector selects the forced policy. Moving kinetic Euler and forced moving pools reject. Applicability ranges come from the supplied laws. |
 | Family schema | One named fixed-composition family per dispersed gas phase; catalog, family stamp, reference scale and phase ordering agree on all ranks. Variable composition, cross-family coalescence and unmigrated count-only state reject. |
 | Local material and topology | Constructive paired birth, growth, shrinkage, disappearance, coalescence and breakup. Transfers may involve the liquid carrier, a declared external reservoir, or the designated gas pool for a tagged birth or disappearance. Family material slots targeting passive background gas reject. Generic chemistry, face transport and interphase laws can act on their admitted unbound compartments. A legacy number law must name only unbound populations. Selective or unpaired family material returned by a law rejects the preview. |
-| Thermal and pool closures | Common temperature. Capillarity uses the mechanical gas-energy closure in both native implicit velocity modes and in shared-carrier SSPRK2 with either limiter on fixed and prescribed planar meshes. Fixed Cartesian and axial kinetic Euler use node-dependent slip. These modes admit optional gravity on their supported meshes. Each bound family needs an explicit surface-tension law. The explicit gas pool admits both native implicit velocity modes, fixed with optional acceleration or planar with absent acceleration. Capillarity with pool conversion, count-only dispersed phases or count-only migration rejects. Kinetic Euler remains fixed-mesh. Separate phase or node temperatures, full interfacial energy, and pool conversion with either explicit integrator reject. Passive background gas carries its own inventory. |
+| Thermal and pool closures | Common temperature. Capillarity uses the mechanical gas-energy closure in both native implicit and both SSPRK2 velocity modes on fixed and prescribed planar meshes, including either linear limiter. Fixed Cartesian and axial kinetic Euler use node-dependent slip. These modes admit optional gravity on their supported meshes. Each bound family needs an explicit surface-tension law. The explicit gas pool admits both native implicit velocity modes, fixed with optional acceleration or planar with absent acceleration. Capillarity with pool conversion, count-only dispersed phases or count-only migration rejects. Kinetic Euler remains fixed-mesh. Separate phase or node temperatures, full interfacial energy, and pool conversion with either explicit integrator reject. Passive background gas carries its own inventory. |
 | Transactions and restart | All owners use a common numerical configuration and controller selection. Commit publishes one retained trial. Rejection preserves accepted canonical state, histories and other compatible previews. Fixed-grid restart supports versions 1–5 under their original modes, version 7 for unforced Cartesian kinetic Euler, version 8 for unforced realizable linear SSPRK2 with the default limiter, and tagged version 9 for forced explicit, axial kinetic and TVD-MC SSPRK2 payloads. Unforced moving implicit restart uses version 6. Unforced moving linear restart uses version 9 tag 7. Forced moving implicit and linear restart use version 9 tags 12 and 13 respectively. Version 10 tags 8–11 bind the admitted pool modes. Version 11 binds fixed and prescribed planar capillarity, including explicitly configured identically zero laws. Moving records bind the original and accepted geometry, motion controls, partition, target policy and supplied physics. |
 
 The capillary path evaluates the dispersed gas EOS at each atom's internal
@@ -894,7 +894,7 @@ valid preview. The v7 continuation check retains absent forcing.
 ## Q7c realizable linear SSPRK(2,2) on fixed meshes
 
 Select `QbmmModelOptions::FamilyTransport::RealizableLinearSSPRK2` with
-`Velocity::SharedCarrier`. The family transport controls are separate from
+`Velocity::SharedCarrier` or `Velocity::SuppliedPhaseSlip`. The family transport controls are separate from
 `QbmmModelOptions::transport`, which keeps its `ScalarTransportDiscretization` type
 for the transient backward-Euler upwind background. The fixed mesh supplies oriented face
 rates, bulk volumes and physical centroids. Native cylindrical sectors use the volume
@@ -902,6 +902,17 @@ centroid of the sector and the surface centroid of each curved face. A polygonal
 `SemiStructuredXY_Z` cylinder uses the metrics of its extruded polygons. The native
 cylindrical mesh constructor requires a positive inner radius. A closed exterior wall has
 zero transport in both Runge–Kutta stages.
+
+Supplied slip is an immutable per-cell velocity \(\boldsymbol d_{a,c}\) in m/s shared by
+all atoms of family \(a\). At an interior face, the canonical owner projects the
+midpoint of the two adjacent cell drifts onto the oriented face area vector
+\(\boldsymbol A_f\). The resulting signed slip rate is
+\(s_{a,f}=\tfrac12(\boldsymbol d_{a,o}+\boldsymbol d_{a,n})\cdot\boldsymbol A_f\).
+The family advection rate is \(q_{a,f}=\phi_f^{\rm abs}+s_{a,f}\) on a fixed mesh.
+Different families can select different donors on one face. Shared-carrier transport
+sets \(s_{a,f}=0\). Both modes set every exterior family rate to zero.
+The supplied-slip projection adds the binary64 product residuals before selecting
+the donor so opposing carrier and drift rates retain their represented difference.
 
 ### Donor reconstruction and stage acceptance
 
@@ -923,10 +934,10 @@ across such a face rejects collectively.
 For a stage of duration \(h\), define the outgoing fractions and their donor total by
 
 \[
-c_{if}=h[\sigma_{if}\phi_f]_+/V_i,\qquad C_i=\sum_f c_{if}.
+c_{a,if}=h[\sigma_{if}q_{a,f}]_+/V_i,\qquad C_{a,i}=\sum_f c_{a,if}.
 \]
 
-Owners agree on a common substep with \(C_i\le\mathtt{linear\_cfl}\le1/2\).
+Owners agree on a common substep with \(C_{a,i}\le\mathtt{linear\_cfl}\le1/2\) for every family.
 The default cap is \(1/2\). Exhausting `maximum_linear_substeps` or losing representable
 time progress rejects the preview. Starting at one, the owner halves one common limiter
 \(\ell_i\) for all components and all outgoing faces, with zero available as the upwind
@@ -934,7 +945,7 @@ fallback. A candidate must certify every outgoing trace **and** the material lef
 
 \[
 T_{if}=B_i+\ell_i d_{if},\qquad
-R_i=B_i-\frac{\sum_f c_{if}\ell_i d_{if}}{1-C_i}.
+R_i=B_i-\frac{\sum_f c_{a,if}\ell_i d_{if}}{1-C_{a,i}}.
 \]
 
 A certificate checks the species mass relation under the Q1 binary64 policy, exact
@@ -951,15 +962,15 @@ a bound, the allowed cross-product defect is at most two binary64 epsilons times
 sum of the two product magnitudes. There is no absolute energy floor.
 
 The implementation represents a trace as \(V_iT_{if}\) and the retained stock as
-\(V_i(1-C_i)R_i\). Both scale factors are strictly positive. Retaining this scale through
+\(V_i(1-C_{a,i})R_i\). Both scale factors are strictly positive. Retaining this scale through
 the cone test and packet calculation avoids an independent division and rounding of
 each moment at a rank-one boundary. Species remain authoritative for the mass moment.
 A positive decomposition of a singleton can change its weight while retaining its
 support. A slope that would move that support uses the first-order fallback.
 
 Canonical face owners distribute the certified packets needed by incident cells. A
-forward-Euler stage combines \((1-C_i)R_i\) with
-\(\sum_{f\,\mathrm{in}}h|\phi_f| T_{jf}/V_i\). Each coefficient is
+forward-Euler stage combines \((1-C_{a,i})R_i\) with
+\(\sum_{f\,\mathrm{in}}h|q_{a,f}| T_{jf}/V_i\). Each coefficient is
 nonnegative even when the frozen carrier flux has nonzero divergence. SSPRK(2,2) applies
 this operation twice and takes half the starting stock plus half the second forward-Euler
 result. Both stages require certified represented endpoints.
@@ -978,16 +989,25 @@ state. The spatial accuracy qualification concerns this explicit advection opera
 Whole-step temporal accuracy also depends on the background flow, pressure and source
 integration.
 
-For an interior face with zero frozen carrier rate, both one-sided EOS traces contribute
+For an interior family face with zero family rate, both one-sided EOS traces contribute
 half their material-volume coefficient to the pressure derivative. Each side starts at
 the donor's accepted limiter and can reduce its slope to an admissible trace for this
 zero-rate face. An unresolved offset uses the stage-center value. These ties carry
-zero material, energy and momentum.
+zero material, energy and momentum. Each stage contributes the selected EOS
+fraction to the pressure derivative \(\theta\) and its product with \(s_{a,f}\) to the
+physical slip volume rate \(S\), with the same half-branch weights at a tie. Pressure
+is anchored at the directly transported material rate \(J_0\). The difference
+\(J_0-\theta\phi_f^{\rm rel}-S\) is retained separately as a representation residual.
+Each signed mass packet uses the selected donor's cell drift to form its drift
+momentum. The carrier momentum solve uses the directional mass rates and includes
+the drift-flux divergence and the change in stored drift momentum once.
 
 `owned_phase_transport()` exposes the final corrector's interval-averaged face rates.
 A live trial or its accepted report retains the interval packets. Owner-bound checkpoints
 preserve the accepted interval. For common-pressure configurations, portable version 8 binds the method, algorithm revision,
-CFL and subcycle cap at an accepted step boundary. A new process resumes from canonical
+CFL and subcycle cap at an accepted step boundary. The model stamp distinguishes
+linear supplied slip from both shared-carrier linear transport and implicit supplied
+slip. The canonical state retains the supplied cell velocities. A new process resumes from canonical
 state and accepted carrier flux on the same partition. It needs a single accepted time
 level. Raw historical face receipts follow the existing portable restart availability policy.
 
@@ -1370,22 +1390,27 @@ include the dedicated legacy circulation runs.
 
 ## Upstream adaptation #1b for prescribed planar SSPRK(2,2)
 
-Unforced `RealizableLinearSSPRK2` with `SharedCarrier` supports the Q7a
+Unforced `RealizableLinearSSPRK2` with either admitted velocity mode supports the Q7a
 prescribed planar geometry with either `RealizabilityOnly` or `TvdMc`. The
 qualified geometries are Cartesian X/Y/Z, the native cylindrical walled sector
 in Z, and cylindrical `SemiStructuredXY_Z` disk and annulus extrusions in Z.
 Motion requires nonperiodic topology, zero mixture viscosity and native slip
 walls. This unforced path uses homogeneous-Neumann pressure correction.
-Q8f supplies the separate forced `Interior` path. Moving kinetic Euler and
-supplied phase slip with linear transport reject. Background phases retain their two-volume,
+Q8f supplies the separate forced `Interior` path. Moving kinetic Euler rejects.
+Background phases retain their two-volume,
 backward-Euler upwind transport.
 
 The certified swept rates \(w_f\) and old and new bulk volumes satisfy
 \(D_c w = (V_c^{n+1}-V_c^n)/\Delta t\). Family transport freezes
 \(\phi_f^{\rm rel} = \phi_f^{\rm abs}- w_f\) per corrector. Equality of the
-absolute and swept rates gives exactly zero relative carrier flux. The two
-rates coincide on each closed boundary and all relative family transfers vanish
-there, including at the moving lid.
+absolute and swept rates gives exactly zero relative carrier flux. In the supplied-slip
+mode the family rate at stage time \(\tau\) is
+\(q_{a,f}(\tau)=\phi_f^{\rm abs}-w_f+s_{a,f}(\tau)\), with slip projected onto the
+oriented area vector interpolated between the accepted and trial geometries.
+Its sign can change between stages, including when the carrier rate stays fixed.
+The absolute carrier and swept rates coincide on each closed boundary. The planar
+wall policy requires tangential supplied velocities and every relative family transfer
+vanishes there, including at the moving lid.
 
 For a common subinterval \([\tau_a,\tau_b]\) of the step, let
 \(h=(\tau_b-\tau_a)\Delta t\) and \(V_c(\tau)=\operatorname{lerp}(V_c^n,V_c^{n+1},\tau)\).
@@ -1393,11 +1418,12 @@ The first Euler update uses \(V(\tau_a)\) and its cell and face centers. The
 second uses \(V(\tau_b)\) and its centers. Both updates act on extensive stocks.
 The second Euler result is averaged with the initial stock to obtain the
 accepted substep stock at \(V(\tau_b)\). The face transfers and pressure
-derivatives use \(h(F^{(1)}+F^{(2)})/2\). All outgoing faces count against the
-same donor budget
+derivatives use \(h(F^{(1)}+F^{(2)})/2\). All outgoing faces count against each
+family's donor budget at both endpoints of the substep
 \[
-\frac{ h \sum_f [\sigma_{cf}\phi_f^{\rm rel}]_+ }
-{\min\bigl(V_c(\tau_a), V_c(\tau_b)\bigr)} \leq \texttt{linear\_cfl} \leq \tfrac12.
+\frac{ h \sum_f [\sigma_{cf}q_{a,f}(\tau)]_+ }
+{V_c(\tau)} \leq \texttt{linear\_cfl} \leq \tfrac12,
+\qquad \tau\in\{\tau_a,\tau_b\}.
 \]
 The stage reconstructions use the physical centroid offsets of the same
 interpolated layer geometry. The MC cap, signed specific-energy bounds and
@@ -1806,6 +1832,5 @@ Existing v9 tags 7 and 12 retain their encodings. Rejection restores the
 accepted motion frame, including when archive validation fails after
 restaging an earlier surface.
 
-SSPRK2 with supplied phase slip or pool conversion rejects on fixed and
-moving meshes. Moving kinetic transport and forced planar pool
-conversion also reject.
+Pool conversion with SSPRK2 rejects on fixed and moving meshes. Moving kinetic
+transport and forced planar pool conversion also reject.

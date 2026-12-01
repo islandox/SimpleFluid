@@ -4,7 +4,7 @@
 #include "FVM/details/OperatorDetails.hh"
 #include "equations/CollectiveValidation.hh"
 #include "geometry/GeometryExecutionGuard.hh"
-#include "utils/CompensatedSum.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -35,9 +35,9 @@ struct SIMPLEFLUID_SOLVERS_LOCAL Neighbor
 struct SIMPLEFLUID_SOLVERS_LOCAL Outgoing
 {
     LO face;
-    size_t neighbor;
     double rate;
     size_t side;
+    bool center_trace;
     Block face_weights;
 };
 
@@ -47,6 +47,12 @@ struct SIMPLEFLUID_SOLVERS_LOCAL Stencil
     double rate;
     std::vector<Neighbor> neighbors;
     std::vector<Outgoing> outgoing;
+};
+
+struct SIMPLEFLUID_SOLVERS_LOCAL StageTransport
+{
+    std::vector<double> family_rates;
+    std::vector<Stencil> stencils;
 };
 
 struct SIMPLEFLUID_SOLVERS_LOCAL Packet
@@ -88,6 +94,13 @@ public:
     {
     }
 
+    [[nodiscard]] bool moving() const { return d_planar != nullptr; }
+
+    [[nodiscard]] bool escape(LO face) const
+    {
+        return d_planar && d_planar->escape_faces && (*d_planar->escape_faces)[face] != 0;
+    }
+
     [[nodiscard]] double volume(LO cell) const
     {
         return d_planar ? interpolate(d_planar->ale.old_cell_volumes()[cell], d_planar->ale.new_cell_volumes()[cell])
@@ -111,12 +124,58 @@ public:
         return interpolate(d_mesh.owner_cell(face) == cell ? previous.owner_to_face : previous.neighbor_to_face,
             eqmom_planar_face_offset(d_mesh, face, cell));
     }
+
+    [[nodiscard]] Vec3 area(LO face) const
+    {
+        const auto current = d_mesh.face_area_vector(face);
+        return d_planar ? interpolate(d_planar->old_faces[face].area, current) : current;
+    }
+
+    [[nodiscard]] double face_distance(LO face, LO cell) const
+    {
+        if (!d_planar)
+            return d_mesh.cell_to_face_distance(face, cell);
+        const auto offset = face_offset(face, cell);
+        return std::hypot(offset.x, offset.y, offset.z);
+    }
 };
 
 SIMPLEFLUID_SOLVERS_LOCAL void require_linear(bool condition, const char* message)
 {
     if (!condition)
         throw std::invalid_argument(message);
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL void import_family_rates(const Mesh& mesh, const Face& carrier, const StageGeometry& geometry,
+    const EqmomPlanarContext* planar, const MultiVector& overlap_drift, MultiVector& owned_rates,
+    MultiVector& overlap_rates, const Import& face_import)
+{
+    collective_detail::collective_local_validation(mesh, "EQMOM linear canonical family rates",
+        [&]
+        {
+            const auto execution = acquire_mesh_execution(mesh);
+            const auto drift = overlap_drift.getLocalViewHost(Tpetra::Access::ReadOnly);
+            const auto rates = owned_rates.getLocalViewHost(Tpetra::Access::OverwriteAll);
+            const auto velocity = [&](LO cell) { return Vector{drift(cell, 0), drift(cell, 1), drift(cell, 2)}; };
+            for (const auto face : carrier.owned_face_ids())
+            {
+                const auto row = carrier.owned_row(face);
+                const auto owner = mesh.owner_cell(face);
+                const auto area = geometry.area(face);
+                if (mesh.is_geometry_exterior_face(face))
+                {
+                    const double normal = geometry.moving() ? eqmom_normal_drift(area, velocity(owner)) : 0.;
+                    const bool escape = geometry.escape(face);
+                    require_linear(escape || normal == 0., "EQMOM linear walls require zero normal family drift.");
+                    rates(row, 0) = escape ? std::max(0., normal) : 0.;
+                    continue;
+                }
+                const auto neighbor = mesh.neighbor_cell(face);
+                rates(row, 0) = eqmom_family_face_rate(carrier, face, planar, area, velocity(owner), velocity(neighbor),
+                    geometry.face_distance(face, owner), geometry.face_distance(face, neighbor));
+            }
+        });
+    overlap_rates.doImport(owned_rates, face_import, Tpetra::REPLACE);
 }
 
 SIMPLEFLUID_SOLVERS_LOCAL double norm(const Vec3& v)
@@ -149,10 +208,9 @@ SIMPLEFLUID_SOLVERS_LOCAL Block fit_weights(const Stencil& stencil, std::span<co
 }
 
 SIMPLEFLUID_SOLVERS_LOCAL std::vector<Stencil> build_stencils(
-    const Mesh& mesh, const Face& carrier, const StageGeometry& geometry, bool mc)
+    const Mesh& mesh, std::span<const double> rates, const StageGeometry& geometry, bool mc)
 {
     std::vector<Stencil> stencils(mesh.num_owned_cells());
-    const auto flux = carrier.local_read_view();
     for (size_t c = 0; c < stencils.size(); ++c)
     {
         const auto cell = static_cast<LO>(c);
@@ -164,7 +222,16 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Stencil> build_stencils(
         for (const auto face : mesh.faces(cell))
         {
             if (mesh.is_geometry_exterior_face(face))
+            {
+                if (geometry.escape(face) && rates[face] > 0.)
+                {
+                    require_linear(mesh.owner_cell(face) == cell, "EQMOM escape face has an invalid donor.");
+                    rate += rates[face];
+                    // Absorption debits the donor's centered trace without adding a reconstruction neighbor.
+                    stencil.outgoing.push_back({face, rates[face], 0, true, {}});
+                }
                 continue;
+            }
             const auto neighbor = mesh.opposite_or_periodic_neighbor_cell(face, cell);
             require_linear(neighbor >= 0 && static_cast<size_t>(neighbor) < mesh.num_local_cells() && neighbor != cell,
                 "EQMOM linear reconstruction requires a distinct one-ring neighbor.");
@@ -179,18 +246,18 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Stencil> build_stencils(
                     normal_sums[i][j] += unit.component(i) * unit.component(j);
 
             const size_t side = mesh.owner_cell(face) == cell ? 0 : 1;
-            const double outward = (side == 0 ? 1. : -1.) * flux(face, 0);
-            require_linear(std::isfinite(outward), "Nonfinite EQMOM linear overlap carrier flux.");
+            const double outward = (side == 0 ? 1. : -1.) * rates[face];
+            require_linear(std::isfinite(outward), "Nonfinite EQMOM linear overlap family flux.");
             if (outward > 0.)
             {
                 rate += outward;
-                stencil.outgoing.push_back({face, stencil.neighbors.size(), outward, side, {}});
+                stencil.outgoing.push_back({face, outward, side, false, {}});
             }
             stencil.neighbors.push_back({neighbor, volume, displacement, {}});
         }
         stencil.rate = rate.value();
-        require_linear(std::isfinite(stencil.rate), "EQMOM linear outgoing carrier rate is unrepresentable.");
-        if (stencil.outgoing.empty())
+        require_linear(std::isfinite(stencil.rate), "EQMOM linear outgoing family rate is unrepresentable.");
+        if (std::ranges::all_of(stencil.outgoing, &Outgoing::center_trace))
             continue;
 
         std::array<std::array<double, dimensions>, dimensions> normal{};
@@ -206,7 +273,8 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Stencil> build_stencils(
             basis.push_back(FVM::detail::solve_3x3(matrix, direction));
         }
         for (auto& outgoing : stencil.outgoing)
-            outgoing.face_weights = fit_weights(stencil, basis, geometry.face_offset(outgoing.face, cell));
+            if (!outgoing.center_trace)
+                outgoing.face_weights = fit_weights(stencil, basis, geometry.face_offset(outgoing.face, cell));
         if (mc)
             for (auto& neighbor : stencil.neighbors)
                 neighbor.center_weights = fit_weights(stencil, basis, neighbor.displacement);
@@ -214,32 +282,35 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Stencil> build_stencils(
     return stencils;
 }
 
-/** Assess both endpoint volumes and both rounded products and their FMA residuals. */
-SIMPLEFLUID_SOLVERS_LOCAL std::array<double, 2> planar_interval_cfl(
-    std::span<const Stencil> stencils, const StageGeometry& end, double h, double cap)
+/** Check each stage using its own geometry and keep all outgoing-face terms at the CFL cap. */
+SIMPLEFLUID_SOLVERS_LOCAL std::array<double, 2> stage_cfl(std::span<const Stencil> stencils, double h, double cap)
 {
+    using detail::binary64::append_scaled_product;
     std::array<double, 2> result{};
-    for (size_t c = 0; c < stencils.size(); ++c)
+    for (const auto& stencil : stencils)
     {
-        const auto& stencil = stencils[c];
-        const double volume = std::min(stencil.volume, end.volume(static_cast<LO>(c)));
-        require_linear(std::isfinite(volume) && volume > 0., "Invalid EQMOM planar interval volume.");
-        const double allowed = cap * volume;
-        Sum balance, fractions;
-        balance += -allowed;
-        balance += -std::fma(cap, volume, -allowed);
+        if (stencil.outgoing.empty())
+            continue;
+        const double volume = stencil.volume;
+        Sum fractions;
         for (const auto& face : stencil.outgoing)
-        {
-            const double swept = h * face.rate;
-            require_linear(std::isfinite(swept), "Unrepresentable EQMOM planar swept volume.");
-            balance += swept;
-            balance += std::fma(h, face.rate, -swept);
             fractions += h * (face.rate / volume);
-        }
         const double used = fractions.value();
-        require_linear(std::isfinite(used), "Unrepresentable EQMOM planar interval CFL.");
+        if (!std::isfinite(used) || used > cap)
+        {
+            result[1] = 1.;
+            continue;
+        }
         result[0] = std::max(result[0], used);
-        if (used > cap || balance.value() > 0.)
+
+        // Normalize both sides with one binary scale before forming products.
+        // Raw cap*volume can round to zero or lose its residual at tiny volumes.
+        const int shift = -std::ilogb(cap) - std::ilogb(volume);
+        Sum balance;
+        append_scaled_product(balance, -cap, volume, shift);
+        for (const auto& face : stencil.outgoing)
+            append_scaled_product(balance, h, face.rate, shift);
+        if (balance.value() > 0.)
             result[1] = 1.;
     }
     return result;
@@ -341,7 +412,7 @@ SIMPLEFLUID_SOLVERS_LOCAL bool underresolved(double stock, double fraction, doub
 
 SIMPLEFLUID_SOLVERS_LOCAL Packet make_packet(const EqmomTransportFieldState& fields,
     const EqmomFamilyCellState& reference, const EqmomExpandedLayout& layout, const Stencil& stencil,
-    const Outgoing& face, const Block& trace, double h, bool mc)
+    const Outgoing& face, const Block& trace, double h, bool mc, bool with_drift)
 {
     Packet packet{Block(layout.total_channels + extras)};
     const double fraction = h * (face.rate / stencil.volume);
@@ -349,7 +420,7 @@ SIMPLEFLUID_SOLVERS_LOCAL Packet make_packet(const EqmomTransportFieldState& fie
     const auto certified =
         commit_eqmom_cell(fields, reference, std::span(trace).first(layout.total_channels), trace.back());
     const double mass = linear_mass(fields, trace);
-    const auto drift = certified.drift_velocity.value_or(Vector{});
+    const auto drift = with_drift ? *certified.drift_velocity : Vector{};
 
     bool return_packet = fraction == 0. && std::ranges::any_of(trace, [](double amount) { return amount != 0.; });
     const auto store = [&](size_t q, double stock, double weight)
@@ -363,10 +434,15 @@ SIMPLEFLUID_SOLVERS_LOCAL Packet make_packet(const EqmomTransportFieldState& fie
         store(q, trace[q], fraction);
     store(trace.size(), mass, fraction);
     const double moved_mass = packet.values[trace.size()];
-    for (size_t axis = 0; axis < dimensions; ++axis)
+    for (size_t axis = 0; axis < dimensions && moved_mass > 0.; ++axis)
     {
         const double drift_speed = drift.component(axis);
-        store(trace.size() + 1 + axis, certified.velocity.component(axis) + drift_speed, moved_mass);
+        const double carrier_speed = certified.velocity.component(axis);
+        const double speed = carrier_speed + drift_speed;
+        if (std::isfinite(speed))
+            store(trace.size() + 1 + axis, speed, moved_mass);
+        else
+            store(trace.size() + 1 + axis, std::midpoint(carrier_speed, drift_speed), 2. * moved_mass);
         store(trace.size() + 1 + dimensions + axis, drift_speed, moved_mass);
     }
     require_linear(!return_packet || mc, "EQMOM linear packet loses relative precision.");
@@ -403,7 +479,7 @@ template<class Operation> SIMPLEFLUID_SOLVERS_LOCAL bool certify_linear(double f
 template<class Stocks>
 SIMPLEFLUID_SOLVERS_LOCAL std::vector<Packet> limit_donor(const EqmomTransportFieldState& fields,
     const EqmomExpandedLayout& layout, const Stencil& stencil, LO cell, const Stocks& stocks, double h, bool mc,
-    Diagnostics& diagnostics)
+    bool with_drift, Diagnostics& diagnostics)
 {
     const size_t width = layout.total_channels + 1;
     const auto& reference = fields.cells[cell];
@@ -476,7 +552,8 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Packet> limit_donor(const EqmomTransportFi
                     for (size_t q = 0; q < width; ++q)
                         trace[q] = std::fma(factor, slopes[f][q], center[q]);
                     bounds.check(fields, trace, layout.internal_energy, 1., mc);
-                    packets[f] = make_packet(fields, reference, layout, stencil, stencil.outgoing[f], trace, h, mc);
+                    packets[f] =
+                        make_packet(fields, reference, layout, stencil, stencil.outgoing[f], trace, h, mc, with_drift);
                 }
             });
         if (traces_valid)
@@ -518,14 +595,17 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Packet> limit_donor(const EqmomTransportFi
     return packets;
 }
 
-SIMPLEFLUID_SOLVERS_LOCAL void linear_stage(const Mesh& mesh, const Face& carrier, EqmomTransportFieldState& stage,
-    const EqmomExpandedLayout& layout, std::span<const Stencil> stencils, double h, bool mc, const Import& cell_import,
-    const Import& face_import, MultiVector& owned_stocks, MultiVector& overlap_stocks, MultiVector& owned_packets,
-    MultiVector& overlap_packets, std::vector<std::vector<Sum>>& integrated, Diagnostics& diagnostics)
+SIMPLEFLUID_SOLVERS_LOCAL std::vector<Block> linear_stage(const Mesh& mesh, const Face& carrier,
+    EqmomTransportFieldState& stage, const EqmomExpandedLayout& layout, std::span<const Stencil> stencils,
+    std::span<const double> rates, std::span<const unsigned char> escape_faces, double h, bool mc, bool with_drift,
+    const Import& cell_import, const Import& face_import, MultiVector& owned_stocks, MultiVector& overlap_stocks,
+    MultiVector& owned_packets, MultiVector& overlap_packets, std::vector<std::vector<Sum>>& integrated,
+    Diagnostics& diagnostics)
 {
     const size_t stock_width = layout.total_channels + 1;
     const size_t packet_width = layout.total_channels + extras;
     const size_t slot_width = packet_width + 1;
+    std::vector<Block> escaped;
     collective_detail::collective_local_validation(mesh, "EQMOM linear owned stage stocks",
         [&]
         {
@@ -552,7 +632,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void linear_stage(const Mesh& mesh, const Face& carrie
                 if (stencil.outgoing.empty())
                     continue;
                 const auto packets =
-                    limit_donor(stage, layout, stencil, static_cast<LO>(c), stocks, h, mc, diagnostics);
+                    limit_donor(stage, layout, stencil, static_cast<LO>(c), stocks, h, mc, with_drift, diagnostics);
                 for (size_t f = 0; f < packets.size(); ++f)
                 {
                     const auto& face = stencil.outgoing[f];
@@ -570,11 +650,10 @@ SIMPLEFLUID_SOLVERS_LOCAL void linear_stage(const Mesh& mesh, const Face& carrie
         [&]
         {
             const auto packets = owned_packets.getLocalViewHost(Tpetra::Access::ReadOnly);
-            const auto flux = carrier.owned_read_view();
             for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
             {
                 const auto row = carrier.owned_row(static_cast<LO>(f));
-                const double rate = flux(row, 0);
+                const double rate = rates[f];
                 for (size_t side = 0; side < 2; ++side)
                 {
                     const size_t offset = side * slot_width;
@@ -586,6 +665,13 @@ SIMPLEFLUID_SOLVERS_LOCAL void linear_stage(const Mesh& mesh, const Face& carrie
                     diagnostics.returned += returned;
                     for (size_t q = 0; q < packet_width; ++q)
                         integrated[f][side * packet_width + q] += .5 * packets(row, offset + q);
+                }
+                if (!escape_faces.empty() && escape_faces[f] && rate > 0.)
+                {
+                    // The Euler budget uses the canonical debit before the SSP half weight.
+                    auto& stock = escaped.emplace_back(stock_width);
+                    for (size_t q = 0; q < stock_width; ++q)
+                        stock[q] = packets(row, q);
                 }
             }
         });
@@ -615,6 +701,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void linear_stage(const Mesh& mesh, const Face& carrie
                     commit_eqmom_cell(stage, stage.cells[c], std::span(next).first(layout.total_channels), next.back());
             }
         });
+    return escaped;
 }
 
 SIMPLEFLUID_SOLVERS_LOCAL void read_receipt(
@@ -640,7 +727,7 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
     const EqmomPlanarContext* planar)
 {
     using namespace linear_detail;
-    validate_eqmom_transport(mesh, carrier, fields, duration_s, planar);
+    validate_eqmom_transport(mesh, carrier, fields, duration_s, planar, options.use_supplied_drift);
     const bool mc = options.limiter == EqmomLinearLimiter::TvdMc;
     collective_detail::collective_local_validation(mesh, "EQMOM linear transport options",
         [&]
@@ -653,6 +740,8 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
     collective_detail::require_uniform_value(mesh, options.cfl, "EQMOM linear CFL cap");
     collective_detail::require_uniform_value(mesh, options.max_substeps, "EQMOM linear substep cap");
     collective_detail::require_uniform_value(mesh, static_cast<int>(options.limiter), "EQMOM linear limiter");
+    collective_detail::require_uniform_value(
+        mesh, static_cast<int>(options.use_supplied_drift), "EQMOM linear drift option");
 
     const auto owned_cell_map = mesh.owned_cell_map();
     const auto overlap_cell_map = mesh.overlap_cell_map();
@@ -661,9 +750,11 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
     const auto& comm = *owned_cell_map->getComm();
     std::optional<EqmomExpandedLayout> checked_layout;
     EqmomTransportResult result;
-    std::vector<Stencil> stencils;
+    std::vector<double> carrier_rates;
     std::vector<std::vector<Sum>> integrated;
     const auto accepted_volume = planar ? planar->accepted_material_volumes : std::span<const double>{};
+    const auto escape_faces =
+        planar ? planar->escape_faces.value_or(std::span<const unsigned char>{}) : std::span<const unsigned char>{};
     collective_detail::collective_local_validation(mesh, "EQMOM linear transport setup",
         [&]
         {
@@ -682,6 +773,7 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
     const Import cell_import(owned_cell_map, overlap_cell_map);
     const Import face_import(owned_face_map, overlap_face_map);
     std::optional<MultiVector> owned_stocks, overlap_stocks, owned_packets, overlap_packets;
+    std::optional<MultiVector> owned_drift, overlap_drift, owned_rates, overlap_rates;
     collective_detail::collective_local_validation(mesh, "EQMOM linear owner/ghost buffers",
         [&]
         {
@@ -689,35 +781,75 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
             overlap_stocks.emplace(overlap_cell_map, layout.total_channels + 1);
             owned_packets.emplace(owned_face_map, 2 * (packet_width + 1));
             overlap_packets.emplace(overlap_face_map, 2 * (packet_width + 1));
+            if (!options.use_supplied_drift)
+            {
+                carrier_rates.resize(mesh.num_faces());
+                const auto flux = carrier.local_read_view();
+                for (size_t f = 0; f < carrier_rates.size(); ++f)
+                    carrier_rates[f] = flux(f, 0);
+                return;
+            }
+
+            owned_drift.emplace(owned_cell_map, dimensions);
+            overlap_drift.emplace(overlap_cell_map, dimensions);
+            owned_rates.emplace(owned_face_map, 1);
+            overlap_rates.emplace(overlap_face_map, 1);
+            const auto drift = owned_drift->getLocalViewHost(Tpetra::Access::OverwriteAll);
+            for (size_t c = 0; c < fields.cells.size(); ++c)
+            {
+                const auto& cell = fields.cells[c];
+                require_linear(
+                    cell.drift_velocity.has_value(), "EQMOM supplied family drift is missing on an owned cell.");
+                for (size_t axis = 0; axis < dimensions; ++axis)
+                    drift(c, axis) = cell.drift_velocity->component(axis);
+            }
         });
-    const auto rebuild_stencils = [&](double remaining)
+    if (options.use_supplied_drift)
+        overlap_drift->doImport(*owned_drift, cell_import, Tpetra::REPLACE);
+
+    const auto rates_of = [&](const StageTransport& stage) -> const std::vector<double>&
+    { return options.use_supplied_drift ? stage.family_rates : carrier_rates; };
+    const auto build_stage = [&](double remaining)
     {
+        StageTransport stage;
+        const StageGeometry geometry(mesh, planar, duration_s, remaining);
+        if (options.use_supplied_drift)
+            import_family_rates(
+                mesh, carrier, geometry, planar, *overlap_drift, *owned_rates, *overlap_rates, face_import);
         collective_detail::collective_local_validation(mesh, "EQMOM linear stage geometry",
             [&]
             {
                 const auto execution = acquire_mesh_execution(mesh);
-                stencils = build_stencils(mesh, carrier, StageGeometry(mesh, planar, duration_s, remaining), mc);
+                if (options.use_supplied_drift)
+                {
+                    stage.family_rates.resize(mesh.num_faces());
+                    const auto rates = overlap_rates->getLocalViewHost(Tpetra::Access::ReadOnly);
+                    for (size_t f = 0; f < stage.family_rates.size(); ++f)
+                        stage.family_rates[f] = rates(f, 0);
+                }
+                stage.stencils = build_stencils(mesh, rates_of(stage), geometry, mc);
             });
+        return stage;
     };
-    const auto stage_maximum_rate = [&]
+    const auto stage_maximum_rate = [&](const StageTransport& stage)
     {
         double local = 0., maximum = 0.;
         collective_detail::collective_local_validation(mesh, "EQMOM linear scaled stage rates",
             [&]
             {
-                for (const auto& stencil : stencils)
+                for (const auto& stencil : stage.stencils)
                 {
                     const double scaled_rate = stencil.rate / stencil.volume;
                     require_linear(std::isfinite(scaled_rate) && (!(stencil.rate > 0.) || scaled_rate > 0.),
-                        "EQMOM linear scaled outgoing carrier rate is unrepresentable.");
+                        "EQMOM linear scaled outgoing family rate is unrepresentable.");
                     local = std::max(local, scaled_rate);
                 }
             });
         Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &local, &maximum);
         return maximum;
     };
-    rebuild_stencils(duration_s);
-    double maximum_rate = stage_maximum_rate();
+    auto stage = build_stage(duration_s);
+    double maximum_rate = stage_maximum_rate(stage);
     Diagnostics diagnostics;
     for (double remaining = duration_s; remaining > 0.;)
     {
@@ -725,34 +857,27 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
             "EQMOM linear transport exhausted its substep cap.");
         const double limit = maximum_rate > 0. ? options.cfl / maximum_rate : remaining;
         double h = select_eqmom_substep(remaining, std::min(remaining, limit));
-        double cfl = h * maximum_rate;
-        if (planar)
+        double cfl = 0.;
+        StageTransport end;
+        for (;;)
         {
-            for (;;)
+            if (planar)
+                end = build_stage(remaining - h);
+            auto local = stage_cfl(stage.stencils, h, options.cfl);
+            if (planar)
             {
-                std::array<double, 2> local{}, global{};
-                collective_detail::collective_local_validation(mesh, "EQMOM planar SSP interval CFL",
-                    [&]
-                    {
-                        local = planar_interval_cfl(
-                            stencils, StageGeometry(mesh, planar, duration_s, remaining - h), h, options.cfl);
-                    });
-                Teuchos::reduceAll(
-                    comm, Teuchos::REDUCE_MAX, checked_eqmom_count(local.size()), local.data(), global.data());
-                if (!(global[1] > 0.))
-                {
-                    cfl = global[0];
-                    break;
-                }
-                h = select_eqmom_substep(remaining, h * .5);
+                const auto second = stage_cfl(end.stencils, h, options.cfl);
+                local = {std::max(local[0], second[0]), std::max(local[1], second[1])};
             }
-        }
-        else
-        {
-            if (cfl > options.cfl)
-                h = select_eqmom_substep(remaining, h * .5);
-            cfl = h * maximum_rate;
-            require_linear(cfl <= options.cfl, "EQMOM linear transport selected a step above its donor CFL.");
+            std::array<double, 2> global{};
+            Teuchos::reduceAll(
+                comm, Teuchos::REDUCE_MAX, checked_eqmom_count(local.size()), local.data(), global.data());
+            if (!(global[1] > 0.))
+            {
+                cfl = global[0];
+                break;
+            }
+            h = select_eqmom_substep(remaining, h * .5);
         }
 
         std::vector<EqmomFamilyCellState> start;
@@ -766,14 +891,14 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
         {
             // The first Euler update advances extensive amounts to the end of
             // this subinterval. Their concentrations use that stage volume.
-            if (planar && rk == 1)
-                rebuild_stencils(remaining - h);
+            const auto& evaluation = planar && rk == 1 ? end : stage;
             EqmomTransportFieldState predecessor;
             collective_detail::collective_local_validation(
                 mesh, "EQMOM linear Euler budget stock", [&] { predecessor = result.state; });
-            linear_stage(mesh, carrier, result.state, layout, stencils, h, mc, cell_import, face_import, *owned_stocks,
-                *overlap_stocks, *owned_packets, *overlap_packets, integrated, diagnostics);
-            check_eqmom_closed_budget(mesh, predecessor, result.state);
+            const auto escaped = linear_stage(mesh, carrier, result.state, layout, evaluation.stencils,
+                rates_of(evaluation), escape_faces, h, mc, options.use_supplied_drift, cell_import, face_import,
+                *owned_stocks, *overlap_stocks, *owned_packets, *overlap_packets, integrated, diagnostics);
+            check_eqmom_budget(mesh, predecessor, result.state, {}, escaped);
             ++result.euler_stages;
         }
         collective_detail::collective_local_validation(mesh, "EQMOM linear certified SSPRK2 endpoint",
@@ -794,8 +919,12 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
         result.maximum_cfl = std::max(result.maximum_cfl, cfl);
         remaining -= h;
         if (planar && remaining > 0.)
-            maximum_rate = stage_maximum_rate();
+        {
+            stage = std::move(end);
+            maximum_rate = stage_maximum_rate(stage);
+        }
     }
+    std::vector<Block> escaped;
     collective_detail::collective_local_validation(mesh, "EQMOM linear integrated receipts",
         [&]
         {
@@ -805,6 +934,11 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
                 const auto values = std::span(integrated[f]);
                 read_receipt(receipt.forward, values.first(packet_width), layout.total_channels);
                 read_receipt(receipt.backward, values.last(packet_width), layout.total_channels);
+                if (!escape_faces.empty() && escape_faces[f])
+                {
+                    auto& stock = escaped.emplace_back(receipt.forward.channels);
+                    stock.push_back(receipt.forward.material_volume_m3);
+                }
             }
         });
     const std::array local_counts{diagnostics.limited, diagnostics.retained_limited, diagnostics.returned};
@@ -813,7 +947,7 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
     result.limited_donors = global_counts[0];
     result.retained_limited_donors = global_counts[1];
     result.returned_packets = global_counts[2];
-    check_eqmom_closed_budget(mesh, fields, result.state, accepted_volume);
+    check_eqmom_budget(mesh, fields, result.state, accepted_volume, escaped);
     return result;
 }
 } // namespace SimpleFluid::Reacting::eqmom_transport_detail

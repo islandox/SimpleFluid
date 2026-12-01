@@ -91,6 +91,7 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<double> face_rates(const Mesh& mesh, const
         {
             const auto drift = overlap_drift->getLocalViewHost(Tpetra::Access::ReadOnly);
             const auto write = owned_rates->getLocalViewHost(Tpetra::Access::OverwriteAll);
+            const auto velocity = [&](LO cell) { return Vector{drift(cell, 0), drift(cell, 1), drift(cell, 2)}; };
             for (const LO face : carrier.owned_face_ids())
             {
                 const auto row = carrier.owned_row(face);
@@ -103,13 +104,8 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<double> face_rates(const Mesh& mesh, const
                 if (mesh.is_geometry_exterior_face(face))
                 {
                     if (planar)
-                    {
-                        Sum wall_drift;
-                        for (std::size_t axis = 0; axis < 3; ++axis)
-                            add_product(wall_drift, area.component(axis), drift(owner, axis));
-                        require(!(std::abs(wall_drift.value()) > 0),
+                        require(eqmom_normal_drift(area, velocity(owner)) == 0.,
                             "EQMOM implicit planar walls require zero normal family drift.");
-                    }
                     write(row, 0) = 0.;
                     continue;
                 }
@@ -122,15 +118,8 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<double> face_rates(const Mesh& mesh, const
                     d0 = std::midpoint(distance(old.owner_to_face), d0);
                     d1 = std::midpoint(distance(old.neighbor_to_face), d1);
                 }
-                require(
-                    d0 > 0 && d1 > 0 && std::isfinite(d0 + d1), "EQMOM implicit drift needs finite face distances.");
-                const double weight = d0 / (d0 + d1);
-                Sum rate;
-                rate += carrier.local_value(face);
-                for (std::size_t j = 0; j < 3; ++j)
-                    add_product(rate, area.component(j), std::lerp(drift(owner, j), drift(neighbor, j), weight));
-                require(std::isfinite(rate.value()), "EQMOM implicit shared family drift rate is unrepresentable.");
-                write(row, 0) = rate.value();
+                write(row, 0) =
+                    eqmom_family_face_rate(carrier, face, planar, area, velocity(owner), velocity(neighbor), d0, d1);
             }
         });
     overlap_rates->doImport(*owned_rates, *workspace.face_import, Tpetra::REPLACE);

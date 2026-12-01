@@ -27,7 +27,6 @@ struct FaceStencil
 {
     LO face;
     size_t side;
-    double outward;
     std::vector<double> weights;
     size_t neighbor;
     std::vector<double> center_weights;
@@ -37,7 +36,7 @@ struct FaceStencil
 struct CellStencil
 {
     double volume = 0.;
-    Accumulator outgoing_rate;
+    std::vector<Accumulator> outgoing_rates;
     struct Neighbor
     {
         LO cell;
@@ -48,12 +47,23 @@ struct CellStencil
     std::vector<FaceStencil> traces;
 };
 
-struct CarrierRates
+struct FaceRates
 {
-    const Flow::Traits::scalar_face_type& absolute;
-    std::optional<decltype(std::declval<const Overlap&>().read())> relative;
+    using View = decltype(std::declval<const Overlap&>().read());
 
-    double local_value(LO face) const { return relative ? (*relative)(face, 0) : absolute.local_value(face); }
+    const Flow::Traits::scalar_face_type& absolute;
+    std::optional<View> relative, supplied;
+
+    double carrier(LO face) const { return relative ? (*relative)(face, 0) : absolute.local_value(face); }
+    size_t rate_count() const { return supplied ? supplied->extent(1) / 2 : 1; }
+    size_t rate_index(size_t family) const { return supplied ? family : 0; }
+    double rate(LO face, size_t family) const { return supplied ? (*supplied)(face, 2 * family) : carrier(face); }
+    double slip(LO face, size_t family) const { return supplied ? (*supplied)(face, 2 * family + 1) : 0.; }
+    double outward(const FaceStencil& face, size_t family) const
+    {
+        const double phi = rate(face.face, family);
+        return face.side == 0 ? phi : -phi;
+    }
 };
 
 Vec3 planar_face_offset(const Mesh& mesh, LO face, LO cell)
@@ -101,6 +111,12 @@ public:
                       : mesh.cell_volume(cell);
     }
 
+    Vec3 face_area_vector(LO face) const
+    {
+        const auto current = mesh.face_area_vector(face);
+        return planar ? interpolate(planar->old_faces[face].area_vector, current) : current;
+    }
+
     Vec3 cell_displacement(LO face, LO cell, LO neighbor, const Vec3& center, bool tvd_mc) const
     {
         if (planar)
@@ -123,14 +139,14 @@ public:
     }
 };
 
-void cell_stencils(const Mesh& mesh, const CarrierRates& flux, const StageGeometry& geometry, TraceLimiter limiter,
+void cell_stencils(const Mesh& mesh, const FaceRates& flux, const StageGeometry& geometry, TraceLimiter limiter,
     bool tvd_mc, std::vector<CellStencil>& stencils, std::vector<Vec3>& displacements, FaceOffsetFit& fit)
 {
     stencils.resize(mesh.num_owned_cells());
     for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
     {
         const auto face = static_cast<LO>(f);
-        const double phi = flux.local_value(face);
+        const double phi = flux.carrier(face);
         require(std::isfinite(phi) && (!mesh.is_geometry_exterior_face(face) || phi == 0),
             "QBMM linear carrier flux differs from a closed mesh.");
     }
@@ -142,7 +158,7 @@ void cell_stencils(const Mesh& mesh, const CarrierRates& flux, const StageGeomet
         stencil.volume = geometry.volume(cell);
         require(std::isfinite(stencil.volume) && stencil.volume > 0, "Invalid QBMM linear bulk volume.");
 
-        stencil.outgoing_rate = {};
+        stencil.outgoing_rates.assign(flux.rate_count(), Accumulator{});
         stencil.neighbors.clear();
         displacements.clear();
         for (const auto face : mesh.faces(cell))
@@ -165,25 +181,32 @@ void cell_stencils(const Mesh& mesh, const CarrierRates& flux, const StageGeomet
             if (mesh.is_geometry_exterior_face(face))
                 continue;
             const size_t neighbor = next_neighbor++;
-            const double phi = flux.local_value(face);
             const size_t side = mesh.owner_cell(face) == cell ? 0 : 1;
-            const double outward = side == 0 ? phi : -phi;
-            require(std::isfinite(outward), "Nonfinite QBMM linear overlap carrier flux.");
-            if (outward < 0 && limiter == TraceLimiter::Outgoing)
+            bool has_outflow = false, has_tie = false;
+            for (size_t a = 0; a < flux.rate_count(); ++a)
+            {
+                const double phi = flux.rate(face, a);
+                const double outward = side == 0 ? phi : -phi;
+                require(std::isfinite(outward), "Nonfinite QBMM linear overlap family rate.");
+                if (outward > 0.)
+                {
+                    stencil.outgoing_rates[a] += outward;
+                    has_outflow = true;
+                }
+                has_tie |= (outward == 0.);
+            }
+            if (!has_outflow && !has_tie && limiter == TraceLimiter::Outgoing)
                 continue;
             if (next_trace == stencil.traces.size())
                 stencil.traces.emplace_back();
             auto& wanted = stencil.traces[next_trace++];
             wanted.face = face;
             wanted.side = side;
-            wanted.outward = outward;
             wanted.neighbor = neighbor;
-            if (outward > 0.)
-                stencil.outgoing_rate += outward;
             wanted.offset = geometry.face_offset(face, cell, center, tvd_mc);
             const bool resolved = fit.weights(wanted.offset, wanted.weights);
             require(
-                resolved || outward <= 0, "QBMM linear one-ring geometry cannot reproduce this outgoing face offset.");
+                resolved || !has_outflow, "QBMM linear one-ring geometry cannot reproduce this outgoing face offset.");
             if (!resolved)
             {
                 // A non-transporting side may use its cell-center trace.
@@ -271,7 +294,9 @@ double local_substep_limit(const std::vector<CellStencil>& stencils, double cap,
     for (size_t c = 0; c < stencils.size(); ++c)
     {
         const auto& stencil = stencils[c];
-        const auto rate = stencil.outgoing_rate.value();
+        double rate = 0.;
+        for (const auto& outgoing : stencil.outgoing_rates)
+            rate = std::max(rate, outgoing.value());
         if (rate == 0.)
             continue;
         double denominator = rate;
@@ -287,6 +312,41 @@ double local_substep_limit(const std::vector<CellStencil>& stencils, double cap,
     return limit;
 }
 
+double donor_cfl(const Accumulator& outgoing_rate, double volume, double h, double cap)
+{
+    const auto rate = outgoing_rate.value();
+    double fraction = product_quotient(rate, h, volume);
+    if (fraction >= std::nextafter(cap, 0.) && fraction <= cap && rate > 0.)
+    {
+        // The rounded aggregate can hide positive outflow on another face.
+        auto remainder = outgoing_rate;
+        remainder += -rate;
+        const double swept = rate * h, allowed = cap * volume;
+        double difference;
+        double correction;
+        if (product_has_range(swept, rate, h) && product_has_range(allowed, cap, volume))
+        {
+            difference = product_difference(rate, h, cap, volume, swept, allowed);
+            correction = h * remainder.value();
+        }
+        else
+        {
+            const int rate_shift = std::ilogb(std::max(rate, cap));
+            const int volume_shift = std::ilogb(std::max(h, volume));
+            const double a = std::scalbn(rate, -rate_shift), c = std::scalbn(cap, -rate_shift);
+            const double b = std::scalbn(h, -volume_shift), d = std::scalbn(volume, -volume_shift);
+            difference = product_difference(a, b, c, d, a * b, c * d);
+            correction = b * std::scalbn(remainder.value(), -rate_shift);
+        }
+        Accumulator excess;
+        excess += difference;
+        excess += correction;
+        if (excess.value() > 0.)
+            fraction = std::nextafter(cap, std::numeric_limits<double>::infinity());
+    }
+    return fraction;
+}
+
 double local_cfl(const std::vector<CellStencil>& stencils, double h, double cap, const StageGeometry* end_geometry)
 {
     double maximum = 0;
@@ -296,37 +356,8 @@ double local_cfl(const std::vector<CellStencil>& stencils, double h, double cap,
         const double volume =
             end_geometry ? std::min(stencil.volume, end_geometry->volume(static_cast<LO>(c))) : stencil.volume;
         require(std::isfinite(volume) && volume > 0, "Invalid QBMM linear interval volume.");
-        const auto rate = stencil.outgoing_rate.value();
-        double fraction = product_quotient(rate, h, volume);
-        if (fraction >= std::nextafter(cap, 0.) && fraction <= cap && rate > 0.)
-        {
-            // The rounded aggregate can hide positive outflow on another face.
-            auto remainder = stencil.outgoing_rate;
-            remainder += -rate;
-            const double swept = rate * h, allowed = cap * volume;
-            double difference;
-            double correction;
-            if (product_has_range(swept, rate, h) && product_has_range(allowed, cap, volume))
-            {
-                difference = product_difference(rate, h, cap, volume, swept, allowed);
-                correction = h * remainder.value();
-            }
-            else
-            {
-                const int rate_shift = std::ilogb(std::max(rate, cap));
-                const int volume_shift = std::ilogb(std::max(h, volume));
-                const double a = std::scalbn(rate, -rate_shift), c = std::scalbn(cap, -rate_shift);
-                const double b = std::scalbn(h, -volume_shift), d = std::scalbn(volume, -volume_shift);
-                difference = product_difference(a, b, c, d, a * b, c * d);
-                correction = b * std::scalbn(remainder.value(), -rate_shift);
-            }
-            Accumulator excess;
-            excess += difference;
-            excess += correction;
-            if (excess.value() > 0.)
-                fraction = std::nextafter(cap, std::numeric_limits<double>::infinity());
-        }
-        maximum = std::max(maximum, fraction);
+        for (const auto& outgoing_rate : stencil.outgoing_rates)
+            maximum = std::max(maximum, donor_cfl(outgoing_rate, volume, h, cap));
     }
     return maximum;
 }
@@ -734,7 +765,7 @@ void tvd_factors(const QbmmPopulationSchema& family, const CellStencil& stencil,
     std::span<const Block> neighbors, std::span<const Block> increments, std::span<const Block> slopes,
     std::vector<Block>& jumps, std::vector<EnergyBounds::Stock>& energy, std::vector<Vec3>& occupied_displacements,
     std::vector<double>& energy_jumps, std::vector<double>& energy_weights, std::vector<double>& factors,
-    FaceOffsetFit& energy_fit)
+    FaceOffsetFit& energy_fit, const FaceRates& flux, size_t family_index, TraceLimiter limiter)
 {
     std::ranges::fill(factors, 1.);
     if (center[H0] == 0)
@@ -788,6 +819,8 @@ void tvd_factors(const QbmmPopulationSchema& family, const CellStencil& stencil,
     for (size_t f = 0; f < stencil.traces.size(); ++f)
     {
         const auto& face = stencil.traces[f];
+        if (limiter == TraceLimiter::Outgoing && flux.outward(face, family_index) < 0.)
+            continue;
         const auto adjacent = face.neighbor;
         auto& factor = factors[f];
         if (face.center_weights.empty())
@@ -943,7 +976,7 @@ double material_volume(double mass, double density)
 }
 
 bool return_physical_packet(double mass, double half_stage_theta, double density, double caloric_specific,
-    const Vector& velocity, double reference_volume, double dt, double capillary_volume = 0.)
+    const Vector& velocity, const Vector& drift, double reference_volume, double dt, double capillary_volume = 0.)
 {
     double volume = capillary_volume;
     if (density > 0.)
@@ -964,7 +997,8 @@ bool return_physical_packet(double mass, double half_stage_theta, double density
                      : loses_receipt_precision({caloric_specific, .5}, dt))
         return true;
     for (size_t axis = 0; axis < dimensions; ++axis)
-        if (loses_receipt_precision({mass, velocity.component(axis), .5}, dt))
+        if (loses_receipt_precision({mass, velocity.component(axis), .5}, dt) ||
+            loses_receipt_precision({mass, drift.component(axis), .5}, dt))
             return true;
     return false;
 }
@@ -1132,9 +1166,9 @@ struct TraceScratch
     }
 };
 
-void limit_traces(const Flow::Options& options, size_t phase, const CellStencil& stencil,
-    const PhaseThermalState& thermal_guess, const Vector& velocity, double pressure, double h, double dt,
-    TraceLimiter limiter, bool tvd_mc, TraceScratch& scratch)
+void limit_traces(const Flow::Options& options, size_t phase, size_t family_index, const CellStencil& stencil,
+    const FaceRates& flux, const PhaseThermalState& thermal_guess, const Vector& velocity, const Vector& drift,
+    double pressure, double h, double dt, TraceLimiter limiter, bool tvd_mc, TraceScratch& scratch)
 {
     const auto& family = *options.qbmm_families[phase];
     const bool capillary = qbmm_detail::active_capillary_family(options, phase);
@@ -1171,18 +1205,20 @@ void limit_traces(const Flow::Options& options, size_t phase, const CellStencil&
 
         // Accumulate weighted increments in donor-volume units.
         for (size_t f = 0; f < traces.size(); ++f)
-            for (size_t q = 0; q < center.size(); ++q)
-                if (q != H1 && q != W)
-                    slopes[f][q] = project_column(scratch.increments, stencil.traces[f].weights, q);
+            if (limiter == TraceLimiter::AllIncident || flux.outward(stencil.traces[f], family_index) >= 0.)
+                for (size_t q = 0; q < center.size(); ++q)
+                    if (q != H1 && q != W)
+                        slopes[f][q] = project_column(scratch.increments, stencil.traces[f].weights, q);
     }
     if (tvd_mc)
         tvd_factors(family, stencil, center, neighbors, scratch.increments, slopes, scratch.jumps, scratch.energy,
             scratch.occupied_displacements, scratch.energy_jumps, scratch.energy_weights, scratch.mc,
-            scratch.energy_fit);
-    const auto rate = stencil.outgoing_rate.value();
+            scratch.energy_fit, flux, family_index, limiter);
+    const auto& outgoing_rate = stencil.outgoing_rates[flux.rate_index(family_index)];
+    const auto rate = outgoing_rate.value();
     Accumulator retained_volume;
     retained_volume += fused(-h, rate, stencil.volume);
-    auto rate_remainder = stencil.outgoing_rate;
+    auto rate_remainder = outgoing_rate;
     rate_remainder += -rate;
     retained_volume += -h * rate_remainder.value();
     require(retained_volume.value() > 0., "QBMM linear all-face donor retention must be positive.");
@@ -1221,7 +1257,7 @@ void limit_traces(const Flow::Options& options, size_t phase, const CellStencil&
         for (size_t f = 0; f < traces.size(); ++f)
         {
             const auto& face = stencil.traces[f];
-            const auto outward = face.outward;
+            const auto outward = flux.outward(face, family_index);
             // The forced corrector certifies every potential donor trace with the same factor.
             // A vanishing rate can change direction without changing the set of trace constraints.
             if (outward > 0. || limiter == TraceLimiter::AllIncident)
@@ -1249,14 +1285,16 @@ void limit_traces(const Flow::Options& options, size_t phase, const CellStencil&
             }
             if (!trace.returned)
             {
+                const auto normal_slip = flux.slip(face.face, family_index);
                 if (capillary)
                 {
                     recover_capillary(trace, outward);
                     const auto& packet = trace.capillary;
                     if (tvd_mc)
                         trace.returned = packet.loses_precision ||
+                                         loses_receipt_precision({packet.theta, normal_slip}, dt) ||
                                          return_physical_packet(material_mass(family, moles(transfer)), packet.theta,
-                                             0., packet.caloric, velocity, reference_volume, dt, packet.volume);
+                                             0., packet.caloric, velocity, drift, reference_volume, dt, packet.volume);
                     require(trace.returned || !packet.loses_precision,
                         "QBMM linear capillary transfer loses receipt precision.");
                 }
@@ -1270,9 +1308,15 @@ void limit_traces(const Flow::Options& options, size_t phase, const CellStencil&
                     {
                         const auto half_stage_theta =
                             qbmm_detail::product({trace_mass, h, .5}, stencil.volume, eps, density);
+                        if (normal_slip != 0.)
+                        {
+                            const auto slip = qbmm_detail::product_terms(
+                                {trace_mass, h, .5, normal_slip}, stencil.volume, eps, density);
+                            (void) represented(slip, dt);
+                        }
                         const auto mass = material_mass(family, moles(transfer));
                         trace.returned = return_physical_packet(mass, half_stage_theta, density,
-                            trace.thermal->caloric_specific, velocity, reference_volume, dt);
+                            trace.thermal->caloric_specific, velocity, drift, reference_volume, dt);
                     }
                     catch (const std::invalid_argument&)
                     {
@@ -1331,7 +1375,7 @@ void limit_traces(const Flow::Options& options, size_t phase, const CellStencil&
     double initial = center[H0] != 0 ? 1. : 0.;
     if (singleton)
         for (size_t f = 0; f < traces.size(); ++f)
-            if ((stencil.traces[f].outward > 0 || limiter == TraceLimiter::AllIncident) &&
+            if ((flux.outward(stencil.traces[f], family_index) > 0 || limiter == TraceLimiter::AllIncident) &&
                 (!tvd_mc || scratch.mc[f] > 0) && !preserves_singleton(center, slopes[f]))
                 initial = 0.;
     if (initial > 0. && tvd_mc && limiter == TraceLimiter::AllIncident &&
@@ -1360,7 +1404,7 @@ void limit_traces(const Flow::Options& options, size_t phase, const CellStencil&
         bool complete = true;
         for (size_t f = 0; f < traces.size() && initial > 0.; ++f)
         {
-            const double outward = stencil.traces[f].outward;
+            const double outward = flux.outward(stencil.traces[f], family_index);
             if (outward <= 0. && limiter != TraceLimiter::AllIncident)
                 continue;
             EnergyBounds::Slope slope;
@@ -1409,7 +1453,7 @@ void limit_traces(const Flow::Options& options, size_t phase, const CellStencil&
     const double factor = limit(certify_donor, initial);
     if (limiter == TraceLimiter::Outgoing)
         for (size_t f = 0; f < traces.size(); ++f)
-            if (stencil.traces[f].outward == 0)
+            if (flux.outward(stencil.traces[f], family_index) == 0)
             {
                 // The unforced policy permits its two tied pressure traces to
                 // reduce their own slopes independently of the donor's outgoing traces.
@@ -1444,6 +1488,7 @@ struct TraceColumns
 {
     static constexpr double returned_marker = -1.;
     size_t block;
+    bool supplied_slip;
     size_t density() const { return block; }
     // Active families send their solved stage derivative instead of a uniform EOS density.
     size_t capillary_theta() const { return density(); }
@@ -1451,13 +1496,15 @@ struct TraceColumns
     size_t marker() const { return block + 2; }
     size_t volume() const { return block + 3; }
     size_t carrier() const { return block + 4; }
-    size_t width() const { return carrier() + dimensions; }
+    size_t drift() const { return carrier() + dimensions; }
+    size_t width() const { return supplied_slip ? drift() + dimensions : drift(); }
 };
 
 template<class Stocks, class Traces>
-void stage_traces(const Flow::Options& options, const Flow::State& guess, const std::vector<size_t>& phases,
-    const std::vector<CellStencil>& stencils, const TraceColumns& columns, const Stocks& stocks, const Traces& traces,
-    double h, double dt, TraceLimiter limiter, bool tvd_mc, TraceScratch& scratch)
+void stage_traces(const Flow::Options& options, const Flow::State& accepted, const Flow::State& guess,
+    const std::vector<size_t>& phases, const std::vector<CellStencil>& stencils, const FaceRates& flux,
+    const TraceColumns& columns, const Stocks& stocks, const Traces& traces, double h, double dt, TraceLimiter limiter,
+    bool tvd_mc, TraceScratch& scratch)
 {
     for (size_t c = 0; c < stencils.size(); ++c)
     {
@@ -1469,15 +1516,16 @@ void stage_traces(const Flow::Options& options, const Flow::State& guess, const 
         {
             const auto phase = phases[a];
             const bool capillary = qbmm_detail::active_capillary_family(options, phase);
+            const Vector drift = columns.supplied_slip ? accepted.cells[c].drift_velocity[phase] : Vector{};
             read_block(stocks, cell, a * columns.block, scratch.center);
             for (size_t k = 0; k < stencil.neighbors.size(); ++k)
                 read_block(stocks, stencil.neighbors[k].cell, a * columns.block, scratch.neighbors[k]);
-            limit_traces(options, phase, stencil, donor.phases[phase], donor.velocity, pressure, h, dt, limiter, tvd_mc,
-                scratch);
+            limit_traces(options, phase, a, stencil, flux, donor.phases[phase], donor.velocity, drift, pressure, h, dt,
+                limiter, tvd_mc, scratch);
             for (size_t f = 0; f < stencil.traces.size(); ++f)
             {
                 const auto& face = stencil.traces[f];
-                if (face.outward < 0.)
+                if (flux.outward(face, a) < 0.)
                     continue;
                 const auto first = (a * sides + face.side) * columns.width();
                 const auto& limited = scratch.traces[f];
@@ -1507,13 +1555,16 @@ void stage_traces(const Flow::Options& options, const Flow::State& guess, const 
                 traces(face.face, first + columns.volume()) = stencil.volume;
                 for (size_t axis = 0; axis < dimensions; ++axis)
                     traces(face.face, first + columns.carrier() + axis) = donor.velocity.component(axis);
+                if (columns.supplied_slip)
+                    for (size_t axis = 0; axis < dimensions; ++axis)
+                        traces(face.face, first + columns.drift() + axis) = drift.component(axis);
             }
         }
     }
 }
 
 template<class Traces, class Packets>
-void stage_packets(const Mesh& mesh, const Flow::Options& options, const CarrierRates& flux,
+void stage_packets(const Mesh& mesh, const Flow::Options& options, const FaceRates& flux,
     const std::vector<size_t>& phases, const TraceColumns& columns, const Traces& traces, const Packets& packets,
     std::vector<FaceInterval>& intervals, Accumulator& caloric, Accumulator& energy, double h, bool tvd_mc,
     unsigned long long& returned_packets, Block& trace, Block& transfer)
@@ -1522,9 +1573,10 @@ void stage_packets(const Mesh& mesh, const Flow::Options& options, const Carrier
     {
         const auto face = static_cast<LO>(f);
         const bool wall = mesh.is_geometry_exterior_face(face);
-        const double phi = flux.local_value(face);
         for (size_t a = 0; a < phases.size(); ++a)
         {
+            const double phi = flux.rate(face, a);
+            const double normal_slip = flux.slip(face, a);
             const auto phase = phases[a];
             const auto& family = *options.qbmm_families[phase];
             const bool capillary = qbmm_detail::active_capillary_family(options, phase);
@@ -1559,14 +1611,21 @@ void stage_packets(const Mesh& mesh, const Flow::Options& options, const Carrier
                             require(
                                 std::isfinite(theta) && theta > 0., "Invalid QBMM linear capillary face derivative.");
                             interval.theta += theta;
+                            if (normal_slip != 0.)
+                                interval.slip.append(qbmm_detail::product_terms({theta, normal_slip}));
                         }
                         else
                         {
                             density = traces(face, first + columns.density());
                             require(std::isfinite(density) && density > 0, "Invalid QBMM linear face EOS density.");
                             const auto trace_mass = material_mass(family, moles(trace));
-                            interval.theta.append(qbmm_detail::product_terms({trace_mass, h, outward == 0. ? .25 : .5},
-                                donor_volume, qbmm_reconstruction_tolerance, density));
+                            const double stage_weight = outward == 0. ? .25 : .5;
+                            interval.theta.append(qbmm_detail::product_terms(
+                                {trace_mass, h, stage_weight}, donor_volume, qbmm_reconstruction_tolerance, density));
+                            if (normal_slip != 0.)
+                                interval.slip.append(
+                                    qbmm_detail::product_terms({trace_mass, h, stage_weight, normal_slip}, donor_volume,
+                                        qbmm_reconstruction_tolerance, density));
                         }
                         if (outward > 0.)
                         {
@@ -1591,6 +1650,10 @@ void stage_packets(const Mesh& mesh, const Flow::Options& options, const Carrier
                             for (size_t axis = 0; axis < dimensions; ++axis)
                                 interval.momentum[side][CarrierMomentum + axis].append(qbmm_detail::product_terms(
                                     {mass, traces(face, first + columns.carrier() + axis), sign * .5}));
+                            if (columns.supplied_slip)
+                                for (size_t axis = 0; axis < dimensions; ++axis)
+                                    interval.momentum[side][DriftMomentum + axis].append(qbmm_detail::product_terms(
+                                        {mass, traces(face, first + columns.drift() + axis), sign * .5}));
                             energy += .5 * std::abs(transfer[U]);
                         }
                     }
@@ -1768,7 +1831,7 @@ std::vector<PlanarFaceGeometry> capture_planar_face_geometry(const Mesh& mesh)
         if (owner < 0 || neighbor < 0)
             continue; // Fringe faces have no owned row in the reconstruction.
         faces[f] = {mesh.cell_center_vector(face, owner), planar_face_offset(mesh, face, owner),
-            planar_face_offset(mesh, face, neighbor)};
+            planar_face_offset(mesh, face, neighbor), mesh.face_area_vector(face)};
     }
     return faces;
 }
@@ -1787,20 +1850,23 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
     const int max_substeps = options.qbmm_model.maximum_linear_substeps;
     const auto slope_limiter = options.qbmm_model.linear_slope_limiter;
     const bool tvd_mc = slope_limiter == QbmmModelOptions::LinearSlopeLimiter::TvdMc;
+    const auto velocity = options.qbmm_model.velocity;
+    const bool supplied_slip = velocity == QbmmModelOptions::Velocity::SuppliedPhaseSlip;
     const auto validate = [&](const char* context, auto&& operation)
     { collective_detail::collective_local_validation(mesh, context, operation); };
 
     collective_detail::require_uniform_value(mesh, int(planar != nullptr), "QBMM linear planar transport selection");
+    collective_detail::require_uniform_value(mesh, int(velocity), "QBMM linear velocity selection");
     if (planar)
         planar->ale.validate(mesh, dt);
-    CarrierRates transport_flux{carrier_flux, std::nullopt};
+    FaceRates transport_flux{carrier_flux, std::nullopt, std::nullopt};
 
     TransportResult result;
     std::vector<size_t> phases;
-    std::vector<CellStencil> stencils;
+    std::vector<CellStencil> stencils, end_stencils;
     std::vector<Vec3> displacements;
     FaceOffsetFit stencil_fit;
-    TraceColumns columns{};
+    TraceColumns columns{.block = 0, .supplied_slip = supplied_slip};
     std::vector<FaceInterval> faces;
     std::vector<CellInterval> volumes;
     Accumulator caloric, energy;
@@ -1818,6 +1884,8 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
                 "Invalid QBMM linear interval or CFL policy.");
             require(tvd_mc || slope_limiter == QbmmModelOptions::LinearSlopeLimiter::RealizabilityOnly,
                 "Invalid QBMM linear slope limiter.");
+            require(supplied_slip || velocity == QbmmModelOptions::Velocity::SharedCarrier,
+                "QBMM linear transport requires shared carrier or supplied phase slip.");
             for (size_t p = 0; p < np; ++p)
                 if (options.qbmm_families[p])
                 {
@@ -1841,9 +1909,6 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
                         capillary_cell.qbmm_shape[phase].emplace();
                     }
             }
-            if (!planar)
-                cell_stencils(mesh, transport_flux, StageGeometry(mesh, nullptr, dt, dt), limiter, tvd_mc, stencils,
-                    displacements, stencil_fit);
             result.owned_flux.resize(np);
             result.integrated_faces.resize(nf);
             result.advected_material_volumes = accepted_material_volumes;
@@ -1854,8 +1919,6 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
             second_euler.resize(columns.block);
             stage_transfer.resize(columns.block);
             step.resize(nc * phases.size() * columns.block);
-            if (!planar)
-                trace_scratch.resize(columns.block, stencils, tvd_mc);
             for (const auto p : phases)
                 result.owned_flux[p].resize(nf);
             for (auto& face : faces)
@@ -1893,7 +1956,8 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
             mesh, family.catalog().fingerprint(), "QBMM linear catalog fingerprint");
     }
     const Import cell_import(owned_cells, overlap_cells), face_import(owned_faces, overlap_faces);
-    std::optional<Overlap> stocks, packets, relative_carrier;
+    std::optional<Overlap> stocks, packets, relative_carrier, drifts;
+    std::array<std::optional<Overlap>, 2> supplied_rates;
     std::optional<MultiVector> donor_traces, canonical_traces;
     validate("QBMM linear owner/ghost buffers",
         [&]
@@ -1902,14 +1966,19 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
             packets.emplace(face_import, owned_faces, overlap_faces, phases.size() * sides * columns.block);
             donor_traces.emplace(overlap_faces, phases.size() * sides * columns.width());
             canonical_traces.emplace(owned_faces, phases.size() * sides * columns.width());
+            if (supplied_slip)
+            {
+                drifts.emplace(cell_import, owned_cells, overlap_cells, phases.size() * dimensions);
+                supplied_rates[0].emplace(face_import, owned_faces, overlap_faces, phases.size() * 2);
+                if (planar)
+                    supplied_rates[1].emplace(face_import, owned_faces, overlap_faces, phases.size() * 2);
+            }
         });
     if (planar)
     {
         validate("QBMM linear planar carrier and geometry",
             [&]
             {
-                require(options.qbmm_model.velocity == QbmmModelOptions::Velocity::SharedCarrier,
-                    "QBMM linear planar transport requires a shared carrier.");
                 require(
                     planar->old_faces.size() == mesh.num_faces(), "QBMM linear planar face geometry layout differs.");
                 const auto finite = [](const Vec3& value)
@@ -1918,7 +1987,7 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
                             [&](const PlanarFaceGeometry& face)
                             {
                                 return finite(face.owner_to_neighbor) && finite(face.owner_to_face) &&
-                                       finite(face.neighbor_to_face);
+                                       finite(face.neighbor_to_face) && finite(face.area_vector);
                             }),
                     "QBMM linear planar face geometry is nonfinite.");
                 relative_carrier.emplace(face_import, owned_faces, overlap_faces, 1);
@@ -1936,6 +2005,71 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
         relative_carrier->synchronize();
         transport_flux.relative = relative_carrier->read();
     }
+    if (supplied_slip)
+    {
+        validate("QBMM linear prescribed phase drift",
+            [&]
+            {
+                const auto values = drifts->write();
+                for (size_t c = 0; c < nc; ++c)
+                {
+                    require(
+                        accepted.cells[c].drift_velocity.size() == np, "QBMM linear prescribed drift layout differs.");
+                    for (size_t a = 0; a < phases.size(); ++a)
+                        for (size_t axis = 0; axis < dimensions; ++axis)
+                            values(c, a * dimensions + axis) =
+                                finite_rate(accepted.cells[c].drift_velocity[phases[a]].component(axis),
+                                    "QBMM linear prescribed drift is nonfinite.");
+                }
+            });
+        drifts->synchronize();
+    }
+    const auto set_supplied_rates = [&](const StageGeometry& geometry, Overlap& rates, FaceRates& flux)
+    {
+        flux.supplied.reset();
+        validate("QBMM linear canonical supplied-slip rates",
+            [&]
+            {
+                const auto execution = acquire_mesh_execution(mesh);
+                const auto values = rates.write();
+                const auto drift = drifts->read();
+                for (size_t f = 0; f < nf; ++f)
+                {
+                    const auto face = static_cast<LO>(f);
+                    if (mesh.is_geometry_exterior_face(face))
+                    {
+                        for (size_t a = 0; a < phases.size(); ++a)
+                        {
+                            values(face, 2 * a) = 0.;
+                            values(face, 2 * a + 1) = 0.;
+                        }
+                        continue;
+                    }
+                    const auto owner = mesh.owner_cell(face);
+                    const auto neighbor = mesh.opposite_or_periodic_neighbor_cell(face, owner);
+                    require(owner >= 0 && neighbor >= 0 && static_cast<size_t>(owner) < mesh.num_local_cells() &&
+                                static_cast<size_t>(neighbor) < mesh.num_local_cells(),
+                        "QBMM linear prescribed slip requires both adjacent cells.");
+                    const auto area = geometry.face_area_vector(face);
+                    const double carrier = carrier_flux.local_value(face);
+                    const double mesh_sweep = planar ? planar->ale.face_mesh_fluxes()[f] : 0.;
+                    for (size_t a = 0; a < phases.size(); ++a)
+                    {
+                        Vector owner_drift, neighbor_drift;
+                        for (size_t axis = 0; axis < dimensions; ++axis)
+                        {
+                            const auto column = a * dimensions + axis;
+                            owner_drift.component(axis) = drift(owner, column);
+                            neighbor_drift.component(axis) = drift(neighbor, column);
+                        }
+                        values(face, 2 * a) = projected_rate(carrier, area, owner_drift, &neighbor_drift, mesh_sweep);
+                        values(face, 2 * a + 1) = projected_rate(0., area, owner_drift, &neighbor_drift);
+                    }
+                }
+            });
+        rates.synchronize();
+        flux.supplied = rates.read();
+    };
 
     const auto maximum = [&](double value)
     {
@@ -1949,19 +2083,23 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
         validate("QBMM linear all-face CFL limit", [&] { local_limit = local_substep_limit(stencils, cap, planar); });
         Teuchos::reduceAll(comm, Teuchos::REDUCE_MIN, 1, &local_limit, &limit);
     };
-    const auto rebuild_stencils = [&](const StageGeometry& geometry)
+    const auto rebuild_stencils = [&](const StageGeometry& geometry, const FaceRates& flux, auto& cells)
     {
-        validate("QBMM linear planar stage geometry",
+        validate(planar ? "QBMM linear planar stage geometry" : "QBMM linear transport setup",
             [&]
             {
                 const auto execution = acquire_mesh_execution(mesh);
-                cell_stencils(mesh, transport_flux, geometry, limiter, tvd_mc, stencils, displacements, stencil_fit);
-                trace_scratch.resize(columns.block, stencils, tvd_mc);
+                cell_stencils(mesh, flux, geometry, limiter, tvd_mc, cells, displacements, stencil_fit);
             });
     };
-    if (planar)
-        rebuild_stencils(StageGeometry(mesh, planar, dt, dt));
-    else
+    size_t active_rates = 0;
+    const bool moving_slip = planar && supplied_slip;
+    const StageGeometry first_geometry(mesh, planar, dt, dt);
+    if (supplied_slip)
+        set_supplied_rates(first_geometry, *supplied_rates[active_rates], transport_flux);
+    rebuild_stencils(first_geometry, transport_flux, stencils);
+    validate("QBMM linear trace workspace", [&] { trace_scratch.resize(columns.block, stencils, tvd_mc); });
+    if (!planar)
         update_substep_limit();
 
     Flow::State start;
@@ -1973,17 +2111,25 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
         if (planar)
             update_substep_limit();
         double h = std::min(remaining, limit);
+        FaceRates end_flux = transport_flux;
         for (;;)
         {
             h = exact_interval_substep(remaining, h);
             require(h > 0 && (h == remaining || remaining - h < remaining),
                 "QBMM linear subcycle has no representable time progress.");
+            const StageGeometry end_geometry(mesh, planar, dt, remaining - h);
+            if (moving_slip)
+            {
+                set_supplied_rates(end_geometry, *supplied_rates[1 - active_rates], end_flux);
+                rebuild_stencils(end_geometry, end_flux, end_stencils);
+            }
             double local_used = 0;
             validate("QBMM linear fractions actually used",
                 [&]
                 {
-                    const StageGeometry end_geometry(mesh, planar, dt, remaining - h);
-                    local_used = local_cfl(stencils, h, cap, planar ? &end_geometry : nullptr);
+                    local_used = local_cfl(stencils, h, cap, planar && !moving_slip ? &end_geometry : nullptr);
+                    if (moving_slip)
+                        local_used = std::max(local_used, local_cfl(end_stencils, h, cap, nullptr));
                 });
             const double used = maximum(local_used);
             if (used <= cap)
@@ -1991,7 +2137,14 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
                 result.maximum_cfl = std::max(result.maximum_cfl, used);
                 break;
             }
-            h = std::nextafter(h, 0.);
+            const double smaller = std::nextafter(h, 0.);
+            if (moving_slip)
+            {
+                const double rescaled = h * (cap / used);
+                h = std::min(smaller, rescaled > 0. ? rescaled : h * .5);
+            }
+            else
+                h = smaller;
         }
 
         validate("QBMM linear SSPRK2 substep setup",
@@ -2006,7 +2159,17 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
             // The first Euler stock belongs to the end geometry. That stencil is also
             // the start geometry for the next substep after the extensive RK average.
             if (planar && rk_stage == 1)
-                rebuild_stencils(StageGeometry(mesh, planar, dt, remaining - h));
+            {
+                if (moving_slip)
+                {
+                    stencils.swap(end_stencils);
+                    active_rates = 1 - active_rates;
+                    transport_flux.supplied = end_flux.supplied;
+                }
+                else
+                    rebuild_stencils(StageGeometry(mesh, planar, dt, remaining - h), transport_flux, stencils);
+                validate("QBMM linear trace workspace", [&] { trace_scratch.resize(columns.block, stencils, tvd_mc); });
+            }
             validate("QBMM linear owned stage stocks",
                 [&] { stage_stocks(options, candidate, phases, columns.block, stocks->write(), before); });
             stocks->synchronize();
@@ -2019,9 +2182,9 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
                     canonical_traces->putScalar(0.);
                     try
                     {
-                        stage_traces(options, thermodynamic_guess, phases, stencils, columns, stocks->read(),
-                            donor_traces->getLocalViewHost(Tpetra::Access::ReadWrite), h, dt, limiter, tvd_mc,
-                            trace_scratch);
+                        stage_traces(options, accepted, thermodynamic_guess, phases, stencils, transport_flux, columns,
+                            stocks->read(), donor_traces->getLocalViewHost(Tpetra::Access::ReadWrite), h, dt, limiter,
+                            tvd_mc, trace_scratch);
                     }
                     catch (const std::exception& error)
                     {
@@ -2086,7 +2249,8 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
                 }
             for (size_t f = 0; f < nf; ++f)
             {
-                Accumulator forward, backward, net_mass, theta, material_volume;
+                Accumulator forward, backward, net_mass, theta, slip, material_volume;
+                std::array<Accumulator, dimensions> drift;
                 for (size_t a = 0; a < phases.size(); ++a)
                 {
                     const auto& interval = faces[f * phases.size() + a];
@@ -2097,17 +2261,27 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
                     net_mass.append(interval.momentum[0][Mass]);
                     net_mass.append(interval.momentum[1][Mass]);
                     theta.append(interval.theta);
+                    slip.append(interval.slip);
                     material_volume.append(interval.direction[0][W]);
                     material_volume.append(interval.direction[1][W]);
+                    if (supplied_slip)
+                        for (size_t axis = 0; axis < dimensions; ++axis)
+                        {
+                            drift[axis].append(interval.momentum[0][DriftMomentum + axis]);
+                            drift[axis].append(interval.momentum[1][DriftMomentum + axis]);
+                        }
                     result.owned_flux[phases[a]][f] =
-                        face_receipt(interval, dt, transport_flux.local_value(static_cast<LO>(f)));
+                        face_receipt(interval, dt, transport_flux.carrier(static_cast<LO>(f)));
                 }
                 auto& physical = result.integrated_faces[f];
                 physical.forward_mass = rounded_rate(forward);
                 physical.backward_mass = rounded_rate(backward);
                 physical.net_mass = rounded_rate(net_mass);
                 physical.theta = rounded_rate(theta);
+                physical.slip = rounded_rate(slip);
                 physical.material_volume = rounded_rate(material_volume);
+                for (size_t axis = 0; axis < dimensions; ++axis)
+                    physical.drift[axis] = rounded_rate(drift[axis]);
             }
             result.local_caloric_transport_magnitude = represented(caloric);
             result.local_energy_transport_magnitude = represented(energy);

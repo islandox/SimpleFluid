@@ -91,4 +91,64 @@ inline double represented(const Accumulator& amount, double divisor = 1.)
     }
     return rate;
 }
+
+template<class Area, class Vector>
+double projected_rate(double carrier, const Area& area, const Vector& owner,
+    std::type_identity_t<const Vector*> neighbor = nullptr, double mesh_sweep = 0.)
+{
+    using detail::binary64::append_product;
+    using detail::binary64::append_scaled_product;
+    if (!std::isfinite(carrier) || !std::isfinite(mesh_sweep))
+        throw std::invalid_argument("Nonfinite QBMM carrier or mesh sweep.");
+    const std::array velocities{&owner, neighbor};
+    const int weight_shift = neighbor ? -1 : 0;
+    Accumulator rate;
+    rate += carrier;
+    rate += -mesh_sweep;
+    bool normal = true;
+    const double carrier_scale = std::max(std::abs(carrier), std::abs(mesh_sweep));
+    int exponent = carrier_scale == 0. ? std::numeric_limits<int>::min() : std::ilogb(carrier_scale);
+    for (const auto* velocity : velocities)
+        if (velocity)
+            for (std::size_t axis = 0; axis < 3; ++axis)
+            {
+                const double u = velocity->component(axis), a = area.component(axis);
+                if (!std::isfinite(u) || !std::isfinite(a))
+                    throw std::invalid_argument("Nonfinite QBMM slip projection operand.");
+                if (u == 0. || a == 0.)
+                    continue;
+                exponent = std::max(exponent, std::ilogb(std::abs(u)) + std::ilogb(std::abs(a)) + weight_shift);
+                const double weighted_area = std::scalbn(a, weight_shift);
+                const double product = u * weighted_area;
+                // Reserve exponent range for the entire binary64 product residual.
+                if (std::abs(product) >= 0x1p-968 && std::isfinite(product) &&
+                    std::scalbn(weighted_area, -weight_shift) == a)
+                    append_product(rate, u, weighted_area);
+                else
+                    normal = false;
+            }
+    if (normal && std::isfinite(rate.value()))
+        return represented(rate);
+
+    // Scale the whole projection when a product may overflow or lose a
+    // residual. Keep the midpoint contributions separate so neither the
+    // interpolation nor the normal slip rounds before carrier cancellation.
+    rate = {};
+    rate += std::scalbn(carrier, -exponent);
+    rate += std::scalbn(-mesh_sweep, -exponent);
+    for (const auto* velocity : velocities)
+        if (velocity)
+            for (std::size_t axis = 0; axis < 3; ++axis)
+                append_scaled_product(rate, velocity->component(axis), area.component(axis), weight_shift - exponent);
+
+    if (exponent >= 0)
+        return qbmm_detail::checked_scale(rate.value(), exponent, eps);
+    const int divisor_exponent = std::min(-exponent, std::numeric_limits<double>::max_exponent - 1);
+    Accumulator numerator;
+    for (const double part : rate.components())
+        numerator += std::scalbn(part, exponent + divisor_exponent);
+    if (numerator.value() == 0. && rate.value() != 0.)
+        throw std::invalid_argument("QBMM slip projection underflows binary64.");
+    return represented(numerator, std::scalbn(1., divisor_exponent));
+}
 } // namespace SimpleFluid::Reacting::qbmm_explicit_detail

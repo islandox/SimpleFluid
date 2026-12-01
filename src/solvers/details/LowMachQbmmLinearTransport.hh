@@ -21,6 +21,7 @@ enum class TraceLimiter
 struct SIMPLEFLUID_SOLVERS_LOCAL PlanarFaceGeometry
 {
     Flow::Mesh::Vec3 owner_to_neighbor, owner_to_face, neighbor_to_face;
+    Flow::Mesh::Vec3 area_vector;
 };
 
 /** Capture accepted interior face offsets in local order, including partition faces. */
@@ -33,7 +34,9 @@ struct SIMPLEFLUID_SOLVERS_LOCAL PlanarTransportGeometry
     std::span<const PlanarFaceGeometry> old_faces;
 };
 
-/** The frozen carrier flux is absolute. Planar transport assembles its mesh-relative flux from the trial. */
+/** The frozen carrier flux is absolute. Planar transport subtracts the trial sweep and projects supplied slip
+ * onto the oriented area at each Runge–Kutta stage.
+ */
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL TransportResult transport(const SP<const Flow::Mesh>& mesh,
     const Flow::Options& options, const Flow::State& accepted, const Flow::State& thermodynamic_guess,
     Flow::State& candidate, const Flow::Traits::scalar_face_type& carrier_flux,
