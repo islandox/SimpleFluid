@@ -545,10 +545,10 @@ struct SourceEngine
             const auto slot = Faces::raw_amount_slot(
                 catalog, material, catalog.species()[s].id, {SpeciesPhase::Dispersed, family.population()});
             const auto& parts = raw_material.at(slot);
-            Sum change;
-            change += parts[0];
-            change += parts[1];
-            change += -static_cast<long double>(before.moles[s]);
+            qbmm_detail::SourceReceiptSum change;
+            for (const double part : split_qbmm_stock(parts))
+                change += part;
+            change += -before.moles[s];
             require(change.value() == 0, "An upstream raw material stage changed a QBMM family.");
         }
         return pre;
@@ -625,9 +625,8 @@ struct SourceEngine
         {
             if (!capillary)
             {
-                const long double mass =
-                    static_cast<long double>(family.scaled_mass(pre.species_moles)) * family.mass_scale_kg();
-                specific_volume = population_source_detail::narrow(rate.phase_volumes[p] / mass);
+                specific_volume = qbmm_detail::product({rate.phase_volumes[p]}, family.scaled_mass(pre.species_moles),
+                    qbmm_reconstruction_tolerance, family.mass_scale_kg());
             }
             temperature = rate.guess.phases[p].temperature;
         }
@@ -777,18 +776,12 @@ struct SourceEngine
     static qbmm_event_detail::RawSpeciesRow split_qbmm_stock(const qbmm_event_detail::RawSpeciesStorage& stock)
     {
         qbmm_event_detail::RawSpeciesRow result;
-        constexpr auto maximum = std::numeric_limits<double>::max();
         for (size_t i = 0; i < stock.size(); ++i)
         {
-            const auto part = stock[i];
-            require(std::isfinite(part) && part >= -maximum && part <= maximum,
-                "QBMM raw species predecessor component exceeds the binary64 range.");
-            const double leading = static_cast<double>(part);
-            const auto residual = part - leading;
-            const double trailing = static_cast<double>(residual);
-            require(trailing == residual, "QBMM raw species predecessor loses a nonzero binary64 residual.");
-            result[2 * i] = leading;
-            result[2 * i + 1] = trailing;
+            const auto [high, low] = qbmm_detail::split_source_storage(
+                stock[i], "QBMM raw species predecessor component cannot be represented in binary64.");
+            result[2 * i] = high;
+            result[2 * i + 1] = low;
         }
         return result;
     }
@@ -1048,7 +1041,7 @@ struct SourceEngine
             if (capillary)
                 capillary->endpoints.push_back({p, count, shape, events});
             if (!number_changes.empty())
-                number_changes[p] = population_source_detail::narrow(moments[0]);
+                number_changes[p] = qbmm_detail::source_receipt_number(moments[0]);
             const auto final = std::ranges::find(
                 endpoint_species.dispersedPopulations, family.population(), &SpeciesPopulationState::id);
             require(final != endpoint_species.dispersedPopulations.end(), "Missing constructive QBMM family endpoint.");
@@ -1183,15 +1176,36 @@ struct SourceEngine
     }
 
     bool qbmm_source_accurate(const QbmmSourceState& initial, const QbmmSourceState& coarse,
-        const QbmmSourceState& fine, long double step_fraction) const
+        const QbmmSourceState& fine, double step_fraction) const
     {
-        const auto tolerance = static_cast<long double>(options.qbmm_source_substep_relative_tolerance);
-        const auto resolved = [&](long double before, long double full, long double halves)
+        const double tolerance = options.qbmm_source_substep_relative_tolerance;
+        const auto within = [](double difference, double weight, double relative_tolerance, double scale)
         {
-            const auto error = std::abs(full - halves);
-            const auto stock = std::max({before, full, halves});
-            const auto increment = std::max(std::abs(full - before), std::abs(halves - before));
-            return error <= tolerance * stock || error * step_fraction <= tolerance * increment;
+            if (difference == 0 || weight == 0)
+                return true;
+            if (relative_tolerance == 0 || !std::isfinite(scale) || scale == 0)
+                return false;
+            const double left = difference * weight, right = relative_tolerance * scale;
+            if (left != right && std::isnormal(left) && std::isnormal(right))
+                return left < right;
+            // Rescale ties as well as nonnormal products so the FMA residuals
+            // can resolve the comparison without losing a subnormal difference.
+            int de, we, te, se;
+            const double d = std::frexp(difference, &de), w = std::frexp(weight, &we);
+            const double t = std::frexp(relative_tolerance, &te), s = std::frexp(scale, &se);
+            const int gap = de + we - te - se;
+            if (gap < -1 || gap > 1)
+                return gap < 0;
+            const double weighted = std::scalbn(d, gap);
+            const double a = weighted * w, b = t * s;
+            return a == b ? std::fma(weighted, w, -a) <= std::fma(t, s, -b) : a < b;
+        };
+        const auto resolved = [&](double before, double full, double halves)
+        {
+            const double error = std::abs(full - halves);
+            const double stock = std::max({before, full, halves});
+            const double increment = std::max(std::abs(full - before), std::abs(halves - before));
+            return within(error, 1, tolerance, stock) || within(error, step_fraction, tolerance, increment);
         };
         const auto& catalog = options.mechanism->catalog();
         for (size_t s = 0; s < catalog.species().size(); ++s)
@@ -1201,8 +1215,8 @@ struct SourceEngine
                 continue;
             const auto dissolved = [&](const auto& state)
             { return state.material.amount(catalog, id, SpeciesPhase::Dissolved); };
-            const long double before = dissolved(initial), full = dissolved(coarse), halves = dissolved(fine);
-            Sum stock;
+            const double before = dissolved(initial), full = dissolved(coarse), halves = dissolved(fine);
+            qbmm_detail::SourceReceiptSum stock;
             stock += before;
             auto maximum_error = std::abs(full - halves);
             auto maximum_endpoint = std::max(full, halves);
@@ -1211,8 +1225,8 @@ struct SourceEngine
                 const auto resolved_stock = [&](const auto& state)
                 { return state.material.amount(catalog, id, SpeciesPhase::Resolved); };
                 stock += resolved_stock(initial);
-                const long double a = resolved_stock(coarse);
-                const long double b = resolved_stock(fine);
+                const double a = resolved_stock(coarse);
+                const double b = resolved_stock(fine);
                 maximum_error = std::max(maximum_error, std::abs(a - b));
                 maximum_endpoint = std::max({maximum_endpoint, a, b});
             }
@@ -1223,17 +1237,18 @@ struct SourceEngine
                 const auto amount = [&](const auto& state)
                 { return state.material.amount(catalog, id, SpeciesPhase::Dispersed, family->population()); };
                 stock += amount(initial);
-                const long double a = amount(coarse);
-                const long double b = amount(fine);
+                const double a = amount(coarse);
+                const double b = amount(fine);
                 maximum_error = std::max(maximum_error, std::abs(a - b));
                 maximum_endpoint = std::max({maximum_endpoint, a, b});
             }
             if (stock.value() > 0)
             {
-                if (maximum_error > tolerance * stock.value())
+                if (!within(maximum_error, 1, tolerance, stock.value()))
                     return false;
             }
-            else if (maximum_error * step_fraction > tolerance * maximum_endpoint)
+            else if (!std::isfinite(stock.value()) ||
+                     !within(maximum_error, step_fraction, tolerance, maximum_endpoint))
                 return false;
         }
         for (size_t p = 0; p < initial.quadratures.size(); ++p)
@@ -1295,7 +1310,7 @@ struct SourceEngine
                     const double middle = elapsed + full_step.duration * .5;
                     advance_qbmm_source(context, c, advancing_step(elapsed, middle, n), caloric_guess, fine);
                     advance_qbmm_source(context, c, advancing_step(middle, end, n), caloric_guess, fine);
-                    if (!qbmm_source_accurate(state, coarse, fine, static_cast<long double>(full_step.duration) / dt))
+                    if (!qbmm_source_accurate(state, coarse, fine, full_step.duration / dt))
                         throw QbmmSourceRetry("QBMM source substep exceeds its local error tolerance.");
                     accepted.emplace_back(full_step.duration, std::move(full));
                     state = std::move(coarse);
@@ -1321,12 +1336,7 @@ struct SourceEngine
                                     (thermal_configuration && std::ranges::any_of(accepted, [](const auto& item)
                                                                   { return !item.second.tail.reservoirs.empty(); }));
         auto& cells = qbmm.cells[c];
-        struct AccumulatedMomentChanges
-        {
-            qbmm_detail::SourceReceiptSum count;
-            std::array<qbmm_detail::SourceReceiptSum, 2> shape;
-        };
-        std::vector<AccumulatedMomentChanges> moment_changes(cells.size());
+        std::vector<qbmm_event_detail::StageMomentChanges> moment_changes(cells.size());
         for (size_t n = 0; n < accepted.size(); ++n)
         {
             auto& [duration, result] = accepted[n];
@@ -1353,11 +1363,9 @@ struct SourceEngine
                         total.pool_conversion_law_evaluated || receipt->pool_conversion_law_evaluated;
                     auto& changes = moment_changes[p];
                     const auto& step_changes = result.moment_changes[p];
-                    for (const double part : step_changes.count.components())
-                        changes.count += part;
+                    changes.count.append(step_changes.count);
                     for (size_t k = 0; k < changes.shape.size(); ++k)
-                        for (const double part : step_changes.shape[k].components())
-                            changes.shape[k] += part;
+                        changes.shape[k].append(step_changes.shape[k]);
                 }
         }
         for (size_t p = 0; p < cells.size(); ++p)
@@ -1365,8 +1373,8 @@ struct SourceEngine
             {
                 const auto& changes = moment_changes[p];
                 for (size_t k = 0; k < changes.shape.size(); ++k)
-                    receipt->event_shape_change[k] = changes.shape[k].value();
-                qbmm.number_changes[c][p] = population_source_detail::narrow(changes.count.value());
+                    receipt->event_shape_change[k] = qbmm_detail::finite_source_number(changes.shape[k].value());
+                qbmm.number_changes[c][p] = qbmm_detail::finite_source_number(changes.count.value());
             }
         material = std::move(state.material);
         raw_material = std::move(state.raw_material);
@@ -1506,7 +1514,7 @@ struct SourceEngine
                                                          : tail.substeps.front().paired_amounts.size();
                 for (size_t i = 0; i < slots; ++i)
                 {
-                    Sum amount;
+                    qbmm_detail::SourceReceiptSum amount;
                     if (tail.substeps.empty())
                         for (double term : tail.paired_amounts[i])
                             amount += term;
@@ -1514,7 +1522,7 @@ struct SourceEngine
                         for (const auto& step : tail.substeps)
                             for (double term : step.paired_amounts.at(i))
                                 amount += term;
-                    paired.push_back(population_source_detail::narrow(amount.value()));
+                    paired.push_back(qbmm_detail::finite_source_number(amount.value()));
                 }
             }
             auto plan = compile_interphase_plan(thermal->configuration, guess.phases, std::move(generic.amounts),
@@ -1707,10 +1715,7 @@ struct SourceEngine
                             // Canonical endpoint differences include the Q1 reconstruction residual. Raw event
                             // deltas stay with the original receipts for the native replay and convergence checks.
                             const QbmmShapeState delta{
-                                population_source_detail::narrow(
-                                    static_cast<long double>(receipt.final_shape.H2) - before.H2),
-                                population_source_detail::narrow(
-                                    static_cast<long double>(receipt.final_shape.H3) - before.H3)};
+                                receipt.final_shape.H2 - before.H2, receipt.final_shape.H3 - before.H3};
                             validate_packet(before.H2, delta.H2, receipt.final_shape.H2);
                             validate_packet(before.H3, delta.H3, receipt.final_shape.H3);
                             source.qbmm_shape_changes[p] = delta;

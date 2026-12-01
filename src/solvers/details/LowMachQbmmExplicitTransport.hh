@@ -4,7 +4,7 @@
 #pragma once
 
 #include "solvers/LowMachMixtureSolver.hh"
-#include "utils/CompensatedSum.hh"
+#include "solvers/details/LowMachQbmmArithmetic.hh"
 
 #include <limits>
 
@@ -14,7 +14,6 @@ using Flow = LowMachMixtureSolver;
 using Mesh = Flow::Mesh;
 using LO = Flow::Pack::local_ordinal_type;
 using Vector = Flow::Vector;
-using Accumulator = SimpleFluid::detail::CompensatedSum<long double>;
 using MultiVector = Flow::Pack::multi_vector_type;
 using Map = Flow::Pack::map_type;
 using Import = Flow::Pack::import_type;
@@ -43,7 +42,6 @@ struct SIMPLEFLUID_SOLVERS_LOCAL TransportResult
     double local_caloric_transport_magnitude = 0, local_energy_transport_magnitude = 0;
 };
 
-inline constexpr double eps = std::numeric_limits<double>::epsilon();
 inline constexpr size_t sides = 2, dimensions = 3;
 
 enum PacketColumn : size_t
@@ -123,14 +121,14 @@ SIMPLEFLUID_SOLVERS_LOCAL void validate_axial_kinetic_geometry(const Mesh& mesh)
 
 SIMPLEFLUID_SOLVERS_LOCAL void require(bool valid, const char* message);
 SIMPLEFLUID_SOLVERS_LOCAL double finite_rate(double value, const char* message);
-SIMPLEFLUID_SOLVERS_LOCAL double relative_difference(long double difference, long double magnitude);
-SIMPLEFLUID_SOLVERS_LOCAL double represented(long double amount, long double divisor = 1.L);
-SIMPLEFLUID_SOLVERS_LOCAL double rounded_rate(long double amount, long double duration = 1.L);
+SIMPLEFLUID_SOLVERS_LOCAL double relative_difference(double difference, double magnitude);
+SIMPLEFLUID_SOLVERS_LOCAL Accumulator material_mass_terms(std::span<const double> moles, const SpeciesCatalog& catalog);
 SIMPLEFLUID_SOLVERS_LOCAL StageThermal thermal_trace(
     PhaseThermalState& phase, bool recover_arrival, std::vector<double>& composition);
 SIMPLEFLUID_SOLVERS_LOCAL double exact_interval_substep(double remaining, double limit);
 
-SIMPLEFLUID_SOLVERS_LOCAL Flow::QbmmFaceFlux face_receipt(const FaceInterval& interval, double dt, double carrier_flux);
+SIMPLEFLUID_SOLVERS_LOCAL Flow::QbmmFaceFlux face_receipt(
+    const FaceInterval& interval, double dt, double carrier_flux, int pressure_shift = 0);
 SIMPLEFLUID_SOLVERS_LOCAL void validate_closed_balances(const Mesh& mesh, const Flow::Options& options,
     const Flow::State& accepted, const Flow::State& candidate, const std::vector<size_t>& phases, size_t packet_columns,
     const std::vector<std::vector<double>>& accepted_volumes, const TransportResult& result);
