@@ -74,6 +74,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportSample
 {
     EqmomSecondaryPoint point;
     double radius_m = 0, volume_m3 = 0, internal_energy_J = 0, absolute_pressure_pa = 0; ///< Per bubble.
+    double temperature_K = 0;
 };
 
 struct SIMPLEFLUID_SOLVERS_LOCAL EqmomRecoveredCell

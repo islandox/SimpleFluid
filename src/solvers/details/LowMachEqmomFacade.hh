@@ -8,6 +8,8 @@
 
 namespace SimpleFluid::Reacting::eqmom_solver_detail
 {
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL eqmom_transport_detail::EqmomFamilyCellState private_cell(
+    const EqmomSolverCell& cell);
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL eqmom_transport_detail::EqmomTransportFieldState private_state(
     const EqmomSolverState& state);
 SIMPLEFLUID_SOLVERS_LOCAL void require_bindings(const EqmomMesh& mesh, const EqmomSolverState& state);

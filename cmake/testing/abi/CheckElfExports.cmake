@@ -1048,6 +1048,30 @@ simplefluid_require_reacting_api(
 # Q2 initialization, migration and fixed-mesh restart, plus four Q7a restart entry points.
 set(simplefluid_qbmm_state_public_symbol_budget 9)
 set(qbmm_flow "${qbmm_ns}LowMachMixtureSolver")
+set(simplefluid_celata_slip_public_symbol_budget 9)
+set(celata_options "${qbmm_ns}Celata2007SlipOptions const&")
+set(celata_qmom_liquid "${qbmm_ns}Celata2007QbmmLiquidProperties")
+set(celata_eqmom_liquid "${eqmom_ns}Celata2007EqmomLiquidProperties")
+set(celata_radius "${qbmm_ns}Celata2007FamilyRadiusMode")
+set(celata_wall "${qbmm_ns}Celata2007WallPolicy")
+simplefluid_require_reacting_api(
+    "^${qbmm_ns}evaluate_celata2007_slip[(]double, double, double, double, double, ${celata_options}[)]$" 1)
+simplefluid_require_reacting_api(
+    "^${qbmm_ns}evaluate_celata2007_qbmm_node_slip[(]${qbmm_ns}QbmmNodeSlipInput const&, ${qbmm_ns}SpeciesCatalog const&, ${celata_qmom_liquid} const&, ${celata_options}[)]$" 1)
+simplefluid_require_reacting_api(
+    "^${qbmm_ns}make_celata2007_qbmm_node_slip_law[(]${simplefluid_reacting_catalog_pointer_pattern}, ${celata_qmom_liquid}, ${qbmm_ns}Celata2007SlipOptions, ${simplefluid_surface_string}, ${simplefluid_stage3_size}, bool[)]$" 1)
+simplefluid_require_reacting_api(
+    "^${qbmm_ns}evaluate_celata2007_qbmm_family_slip[(]${qbmm_flow}::CellState const&, ${simplefluid_stage3_size}, ${qbmm_flow}::Options const&, double, ${celata_qmom_liquid} const&, ${celata_options}, ${celata_radius}[)]$" 1)
+simplefluid_require_reacting_api(
+    "^${qbmm_ns}populate_celata2007_qbmm_family_drift[(]${simplefluid_stage3_native_mesh} const&, ${qbmm_flow}::State&, ${simplefluid_stage3_size}, ${qbmm_flow}::Options const&, ${celata_qmom_liquid} const&, ${celata_options}, ${celata_radius}, ${celata_wall}[)]$" 1)
+simplefluid_require_reacting_api(
+    "^${eqmom_ns}evaluate_celata2007_eqmom_sample_slip[(]${eqmom_ns}EqmomSlipSample const&, ${eqmom_ns}EqmomSolverCell const&, ${eqmom_ns}EqmomSolverBinding const&, ${celata_eqmom_liquid} const&, ${celata_options}[)]$" 1)
+simplefluid_require_reacting_api(
+    "^${eqmom_ns}make_celata2007_eqmom_sample_slip[(]${eqmom_ns}EqmomSolverBinding, ${celata_eqmom_liquid}, ${eqmom_ns}Celata2007SlipOptions[)]$" 1)
+simplefluid_require_reacting_api(
+    "^${eqmom_ns}evaluate_celata2007_eqmom_family_slip[(]${eqmom_ns}EqmomSolverCell const&, ${eqmom_ns}EqmomSolverBinding const&, ${celata_eqmom_liquid} const&, ${celata_options}, ${celata_radius}[)]$" 1)
+simplefluid_require_reacting_api(
+    "^${eqmom_ns}populate_celata2007_eqmom_family_drift[(]${simplefluid_stage3_native_mesh} const&, ${eqmom_solver_state}&, ${celata_eqmom_liquid} const&, ${celata_options}, ${celata_radius}, ${celata_wall}, ${simplefluid_reacting_string_view_pattern}[)]$" 1)
 simplefluid_require_reacting_api(
     "^${qbmm_flow}::initialize_qbmm[(]${qbmm_flow}::State, ${qbmm_flow}::QbmmInitialization const&, ${simplefluid_stage3_controller_pointer}[)]$" 1)
 simplefluid_require_reacting_api(
@@ -1553,7 +1577,7 @@ math(EXPR simplefluid_api_symbol_lower_bound
 math(EXPR simplefluid_api_symbol_upper_bound
     "${simplefluid_preexisting_api_symbol_upper_bound} + ${simplefluid_qbmm_report_public_symbol_budget} + ${simplefluid_qbmm_transport_public_symbol_budget} + ${simplefluid_qbmm_source_public_symbol_budget} + ${simplefluid_qbmm_state_public_symbol_budget} + ${simplefluid_qbmm_public_symbol_budget} + ${simplefluid_eqmom_public_symbol_budget} + ${simplefluid_eqmom_sources_public_symbol_budget} + ${simplefluid_eqmom_capillary_public_symbol_budget} + ${simplefluid_eqmom_solver_public_symbol_budget} + ${simplefluid_reacting_schema_public_symbol_budget} + ${simplefluid_reacting_thermodynamic_public_symbol_budget} + ${simplefluid_species_adapters_public_symbol_budget} + ${simplefluid_low_mach_public_symbol_budget} + ${simplefluid_source_history_public_symbol_budget} + ${simplefluid_source_corrector_public_symbol_budget} + ${simplefluid_qbmm_step_size_rtti_budget} + ${simplefluid_caloric_domain_public_symbol_budget} + ${simplefluid_species_diffusion_public_symbol_budget} + ${simplefluid_population_events_public_symbol_budget} + ${simplefluid_population_process_public_symbol_budget} + ${simplefluid_species_surface_public_symbol_budget} + ${simplefluid_native_ale_public_symbol_budget} + ${simplefluid_conditioned_thermal_public_symbol_budget} + ${simplefluid_bouss_vapor_public_symbol_budget} + ${simplefluid_final_species_cleanup_symbol_delta} + ${simplefluid_relocated_fvm_solve_symbol_budget} - ${simplefluid_retired_mesh_exact_symbol_budget}")
 math(EXPR simplefluid_api_symbol_reviewed_maximum
-    "${simplefluid_api_symbol_upper_bound} - 3")
+    "${simplefluid_api_symbol_upper_bound} + ${simplefluid_celata_slip_public_symbol_budget} - 3")
 math(EXPR simplefluid_api_symbol_upper_bound
     "(${simplefluid_api_symbol_reviewed_maximum} * 110 + 99) / 100")
 if(simplefluid_api_symbol_count LESS simplefluid_api_symbol_lower_bound

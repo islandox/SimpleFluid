@@ -56,6 +56,7 @@ struct EqmomSlipSample
 {
     EqmomSecondaryPoint point;
     double radius_m, volume_m3, internal_energy_J, absolute_pressure_pa;
+    double temperature_K = 0; ///< Recovered common gas temperature, supplied by kinetic advancement.
 };
 
 struct EqmomSolverOptions
