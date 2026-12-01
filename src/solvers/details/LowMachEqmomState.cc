@@ -433,6 +433,67 @@ std::vector<EqmomPlanarFaceGeometry> capture_eqmom_planar_faces(const Mesh& mesh
     return result;
 }
 
+EqmomStageGeometry::EqmomStageGeometry(
+    const Mesh& mesh, const EqmomPlanarContext* planar, double duration, double remaining)
+    : d_mesh(mesh), d_planar(planar), d_from_old(remaining >= .5 * duration),
+      d_fraction((d_from_old ? duration - remaining : remaining) / duration)
+{
+}
+
+double EqmomStageGeometry::interpolate(double old_value, double new_value) const
+{
+    return d_from_old ? std::lerp(old_value, new_value, d_fraction) : std::lerp(new_value, old_value, d_fraction);
+}
+
+Mesh::Vec3 EqmomStageGeometry::interpolate(const Mesh::Vec3& old_value, const Mesh::Vec3& new_value) const
+{
+    return {interpolate(old_value.x, new_value.x), interpolate(old_value.y, new_value.y),
+        interpolate(old_value.z, new_value.z)};
+}
+
+bool EqmomStageGeometry::escape(LO face) const noexcept
+{
+    return d_planar && d_planar->escape_faces && (*d_planar->escape_faces)[face] != 0;
+}
+
+double EqmomStageGeometry::volume(LO cell) const
+{
+    return d_planar ? interpolate(d_planar->ale.old_cell_volumes()[cell], d_planar->ale.new_cell_volumes()[cell])
+                    : d_mesh.cell_volume(cell);
+}
+
+Mesh::Vec3 EqmomStageGeometry::area(LO face) const
+{
+    const auto current = d_mesh.face_area_vector(face);
+    return d_planar ? interpolate(d_planar->old_faces[face].area, current) : current;
+}
+
+Mesh::Vec3 EqmomStageGeometry::displacement(LO face, LO cell) const
+{
+    const auto current = d_mesh.cell_center_vector(face, cell);
+    if (!d_planar)
+        return current;
+    const auto& previous = d_planar->old_faces[face].owner_to_neighbor;
+    return interpolate(d_mesh.owner_cell(face) == cell ? previous : previous * -1., current);
+}
+
+Mesh::Vec3 EqmomStageGeometry::face_offset(LO face, LO cell) const
+{
+    if (!d_planar)
+        return d_mesh.face_center_vector(face, cell);
+    const auto& previous = d_planar->old_faces[face];
+    return interpolate(d_mesh.owner_cell(face) == cell ? previous.owner_to_face : previous.neighbor_to_face,
+        eqmom_planar_face_offset(d_mesh, face, cell));
+}
+
+double EqmomStageGeometry::face_distance(LO face, LO cell) const
+{
+    if (!d_planar)
+        return d_mesh.cell_to_face_distance(face, cell);
+    const auto offset = face_offset(face, cell);
+    return std::hypot(offset.x, offset.y, offset.z);
+}
+
 void validate_eqmom_transport(const Mesh& mesh, const Face& carrier, const EqmomTransportFieldState& fields,
     double duration_s, const EqmomPlanarContext* planar, bool allow_surface_escape)
 {
@@ -466,8 +527,8 @@ void validate_eqmom_transport(const Mesh& mesh, const Face& carrier, const Eqmom
                 require(planar->old_faces.size() == mesh.num_faces(), "EQMOM old planar face layout differs.");
                 if (const auto& escape = planar->escape_faces)
                     require(allow_surface_escape && !fields.surface_tension && escape->size() == mesh.num_faces(),
-                        "EQMOM planar surface escape requires shared-drift linear transport, no capillary law, "
-                        "and a local face mask.");
+                        "EQMOM planar surface escape requires explicit transport, no capillary law, and a local face "
+                        "mask.");
                 if (has_work_origin)
                     require(planar->accepted_material_volumes.size() == mesh.num_owned_cells() &&
                                 std::ranges::all_of(planar->accepted_material_volumes,

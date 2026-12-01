@@ -36,6 +36,29 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomPlanarContext
     const Face* absolute_carrier = nullptr;
 };
 
+/** Affine control-volume and face metrics evaluated at one explicit transport stage. */
+class SIMPLEFLUID_SOLVERS_LOCAL EqmomStageGeometry
+{
+public:
+    EqmomStageGeometry(const Mesh& mesh, const EqmomPlanarContext* planar, double duration, double remaining);
+    [[nodiscard]] bool moving() const noexcept { return d_planar != nullptr; }
+    [[nodiscard]] bool escape(LO face) const noexcept;
+    [[nodiscard]] double volume(LO cell) const;
+    [[nodiscard]] Mesh::Vec3 area(LO face) const;
+    [[nodiscard]] Mesh::Vec3 displacement(LO face, LO cell) const;
+    [[nodiscard]] Mesh::Vec3 face_offset(LO face, LO cell) const;
+    [[nodiscard]] double face_distance(LO face, LO cell) const;
+
+private:
+    [[nodiscard]] double interpolate(double old_value, double new_value) const;
+    [[nodiscard]] Mesh::Vec3 interpolate(const Mesh::Vec3& old_value, const Mesh::Vec3& new_value) const;
+
+    const Mesh& d_mesh;
+    const EqmomPlanarContext* d_planar;
+    bool d_from_old;
+    double d_fraction;
+};
+
 struct SIMPLEFLUID_SOLVERS_LOCAL EqmomExpandedLayout
 {
     explicit EqmomExpandedLayout(const EqmomPopulationSchema& schema);

@@ -177,8 +177,7 @@ SIMPLEFLUID_SOLVERS_LOCAL std::uint64_t payload_tag(const EqmomRestartBinding& c
             scheme = planar ? 4 : 0;
             break;
         case EqmomTransportScheme::KineticEuler:
-            require(!planar, "EQMOM v12 KineticEuler cannot be bound to moving geometry.");
-            scheme = 1;
+            scheme = planar ? 7 : 1;
             break;
         case EqmomTransportScheme::RealizableLinearSSPRK2:
             scheme = planar ? 5 : 2;

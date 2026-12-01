@@ -66,6 +66,7 @@ struct EqmomSolverOptions
     double kinetic_cfl = .9, linear_cfl = .5;
     std::size_t max_substeps = 4096;
     std::function<EqmomVector(const EqmomSlipSample&, const EqmomSolverCell&)> slip;
+    /** Certified total outward rate along a donor-oriented stage area, including any interior relative carrier rate. */
     std::function<double(std::size_t, const EqmomVector&)> continuous_normal_speed_bound;
     /** Optional prescribed endpoint pressure, in owned-cell order. The cell's pressure is the accepted pressure. */
     std::span<const double> planar_carrier_pressures_pa{};
@@ -170,9 +171,10 @@ struct EqmomStateReport
     const EqmomFaceField& absolute_carrier, const EqmomSolverState& state, EqmomPlanarMotion& motion,
     double target_surface, double duration_s, const EqmomSolverOptions& options = {});
 
-/** Prescribed planar SSPRK2 step with an absorbing upper cap identified by its native boundary name.
+/** Prescribed planar SSPRK2 or kinetic Euler step with an absorbing upper cap identified by its native boundary name.
  * The complete cap must face in the positive motion-axis direction. Supply a capillary-free family,
- * enabled cell drift, and absolute carrier flux equal to the mesh sweep at every exterior face.
+ * absolute carrier flux equal to the mesh sweep at every exterior face, and a drift model. SSPRK2 uses
+ * supplied cell drift. Kinetic Euler accepts either a sample slip law or supplied cell drift.
  * The caller credits the accepted cap packets to its gas receiver and checkpoints the receiver inventory.
  */
 [[nodiscard]] SIMPLEFLUID_SOLVERS_EXPORT EqmomPlanarEscapeResult advance_eqmom_planar_ale_with_escape(
