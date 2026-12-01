@@ -3,6 +3,7 @@
 #include "FVM/ALEControlVolumeState.hh"
 #include "equations/CollectiveValidation.hh"
 #include "geometry/GeometryExecutionGuard.hh"
+#include "solvers/details/LowMachQbmmArithmetic.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <algorithm>
@@ -387,6 +388,29 @@ Mesh::Vec3 eqmom_planar_face_offset(const Mesh& mesh, LO face, LO cell)
     return mesh.face_center_vector(face, cell);
 }
 
+double eqmom_normal_drift(const Mesh::Vec3& area, const Vector& drift)
+{
+    return qbmm_explicit_detail::projected_rate(0., area, drift);
+}
+
+double eqmom_family_face_rate(const Face& carrier, LO face, const EqmomPlanarContext* planar, const Mesh::Vec3& area,
+    const Vector& owner, const Vector& neighbor, double owner_distance, double neighbor_distance)
+{
+    const double distance = owner_distance + neighbor_distance;
+    require(owner_distance > 0. && neighbor_distance > 0. && std::isfinite(distance),
+        "EQMOM shared family drift needs finite positive face distances.");
+    const bool absolute = planar && planar->absolute_carrier;
+    const double carrier_rate = absolute ? planar->absolute_carrier->owned_value(face) : carrier.local_value(face);
+    const double mesh_sweep = absolute ? planar->ale.face_mesh_fluxes()[face] : 0.;
+    if (owner_distance == neighbor_distance)
+        return qbmm_explicit_detail::projected_rate(carrier_rate, area, owner, &neighbor, mesh_sweep);
+
+    const double weight = owner_distance / distance;
+    const Vector drift{std::lerp(owner.x, neighbor.x, weight), std::lerp(owner.y, neighbor.y, weight),
+        std::lerp(owner.z, neighbor.z, weight)};
+    return qbmm_explicit_detail::projected_rate(carrier_rate, area, drift, nullptr, mesh_sweep);
+}
+
 std::vector<EqmomPlanarFaceGeometry> capture_eqmom_planar_faces(const Mesh& mesh)
 {
     const auto execution = acquire_mesh_execution(mesh);
@@ -410,12 +434,14 @@ std::vector<EqmomPlanarFaceGeometry> capture_eqmom_planar_faces(const Mesh& mesh
 }
 
 void validate_eqmom_transport(const Mesh& mesh, const Face& carrier, const EqmomTransportFieldState& fields,
-    double duration_s, const EqmomPlanarContext* planar)
+    double duration_s, const EqmomPlanarContext* planar, bool allow_surface_escape)
 {
     collective_detail::require_uniform_value(mesh, int(planar != nullptr), "EQMOM planar transport selection");
     int has_work_origin = 0;
     if (planar)
     {
+        collective_detail::require_uniform_value(
+            mesh, int(planar->escape_faces.has_value()), "EQMOM planar transport surface escape");
         planar->ale.validate(mesh, duration_s);
         const int local = !planar->accepted_material_volumes.empty();
         Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 1, &local, &has_work_origin);
@@ -438,6 +464,10 @@ void validate_eqmom_transport(const Mesh& mesh, const Face& carrier, const Eqmom
             {
                 validate_eqmom_planar_topology(mesh);
                 require(planar->old_faces.size() == mesh.num_faces(), "EQMOM old planar face layout differs.");
+                if (const auto& escape = planar->escape_faces)
+                    require(allow_surface_escape && !fields.surface_tension && escape->size() == mesh.num_faces(),
+                        "EQMOM planar surface escape requires shared-drift linear transport, no capillary law, "
+                        "and a local face mask.");
                 if (has_work_origin)
                     require(planar->accepted_material_volumes.size() == mesh.num_owned_cells() &&
                                 std::ranges::all_of(planar->accepted_material_volumes,
@@ -458,6 +488,11 @@ void validate_eqmom_transport(const Mesh& mesh, const Face& carrier, const Eqmom
             {
                 const auto face = static_cast<LO>(f);
                 const auto owner = mesh.owner_cell(face), neighbor = mesh.neighbor_cell(face);
+                if (planar && planar->escape_faces && (*planar->escape_faces)[f] != 0)
+                    require(mesh.is_geometry_exterior_face(face) && mesh.is_boundary_face(face) &&
+                                (!mesh.is_owned_face(face) ||
+                                    (owner >= 0 && static_cast<std::size_t>(owner) < mesh.num_owned_cells())),
+                        "EQMOM escape faces require a physical boundary with a canonical donor.");
                 // The overlap can contain faces of ghost cells beyond the
                 // one-ring stencil. Only owned or incident faces carry packets here.
                 if (!required_transport_face(mesh, face, owner, neighbor))
@@ -470,7 +505,7 @@ void validate_eqmom_transport(const Mesh& mesh, const Face& carrier, const Eqmom
                     "EQMOM transport requires finite canonical face metrics and carrier flux.");
                 if (wall)
                     require(!(std::abs(rate) > 0) && (!planar || mesh.is_boundary_face(face)),
-                        "Closed EQMOM transport requires impermeable physical walls.");
+                        "EQMOM transport requires zero relative carrier flux on physical boundaries.");
                 else
                 {
                     require(mesh.is_interior_face(face) && owner >= 0 && neighbor >= 0 && owner != neighbor &&
@@ -487,6 +522,12 @@ void validate_eqmom_transport(const Mesh& mesh, const Face& carrier, const Eqmom
 
 void check_eqmom_closed_budget(const Mesh& mesh, const EqmomTransportFieldState& before,
     const EqmomTransportFieldState& after, std::span<const double> accepted_material_volumes)
+{
+    check_eqmom_budget(mesh, before, after, accepted_material_volumes, {});
+}
+
+void check_eqmom_budget(const Mesh& mesh, const EqmomTransportFieldState& before, const EqmomTransportFieldState& after,
+    std::span<const double> accepted_material_volumes, std::span<const std::vector<double>> escaped)
 {
     using Channels = std::vector<std::vector<double>>;
     Channels first, last;
@@ -517,6 +558,15 @@ void check_eqmom_closed_budget(const Mesh& mesh, const EqmomTransportFieldState&
                 first.push_back(std::move(old));
                 last.push_back(std::move(now));
             }
+            for (const auto& packet : escaped)
+            {
+                require(packet.size() == width, "Invalid EQMOM escaped budget packet layout.");
+                for (std::size_t k = 0; k < width; ++k)
+                {
+                    require(std::isfinite(packet[k]), "Nonfinite EQMOM escaped budget packet.");
+                    local_max[k] = std::max(local_max[k], std::abs(packet[k]));
+                }
+            }
         });
     const auto& comm = *mesh.owned_cell_map()->getComm();
     const auto width = scale.size();
@@ -534,6 +584,12 @@ void check_eqmom_closed_budget(const Mesh& mesh, const EqmomTransportFieldState&
             gross += std::abs(a);
             gross += std::abs(b);
         }
+        for (const auto& packet : escaped)
+        {
+            const double leaving = packet[k] / scale[k];
+            residual += leaving;
+            gross += std::abs(leaving);
+        }
         operands[k] = residual.value();
         operands[k + width] = gross.value();
     }
@@ -542,7 +598,7 @@ void check_eqmom_closed_budget(const Mesh& mesh, const EqmomTransportFieldState&
     for (std::size_t k = 0; k < width; ++k)
         require(std::isfinite(combined[k]) && std::isfinite(combined[k + width]) &&
                     std::abs(combined[k]) <= tolerance * combined[k + width],
-            "Closed EQMOM transport failed an extensive species, segment moment, energy or work-volume budget.");
+            "EQMOM transport failed an extensive species, segment moment, energy or work-volume budget.");
 }
 
 double select_eqmom_substep(double remaining, double limit)

@@ -15,7 +15,15 @@ EqmomAdvancementResult advance_eqmom_fixed(
 EqmomAdvancementResult advance_eqmom_planar_ale(const EqmomFaceField& carrier, const EqmomSolverState& state,
     EqmomPlanarMotion& motion, double target_surface, double duration_s, const EqmomSolverOptions& options)
 {
-    return eqmom_solver_detail::advance_planar(carrier, state, motion, target_surface, duration_s, options);
+    return eqmom_solver_detail::advance_planar(carrier, state, motion, target_surface, duration_s, options).advance;
+}
+
+EqmomPlanarEscapeResult advance_eqmom_planar_ale_with_escape(const EqmomFaceField& carrier,
+    const EqmomSolverState& state, EqmomPlanarMotion& motion, double target_surface, double duration_s,
+    std::string_view top_boundary, const EqmomSolverOptions& options)
+{
+    return eqmom_solver_detail::advance_planar(
+        carrier, state, motion, target_surface, duration_s, options, top_boundary);
 }
 
 std::vector<std::byte> serialize_eqmom_restart(const EqmomMesh& mesh, const EqmomSolverState& state,

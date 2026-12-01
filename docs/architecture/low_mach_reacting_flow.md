@@ -397,10 +397,10 @@ count-only flow and native implicit QBMM with either prescribed velocity
 mode. Forced moving material projection uses the interior cell gradient.
 Its absolute continuity target includes the divergence of the material
 fraction times the swept mesh rate. Pressure correction retains the
-prescribed absolute wall flux. Forced planar SSPRK2 with shared carrier
-uses the interior-gradient overload of the anchored relative material
-projection, with the same prescribed absolute wall flux. Forced moving
-pool conversion and moving kinetic transport reject.
+prescribed absolute wall flux. Forced planar SSPRK2 uses the interior-gradient
+overload of the anchored relative material projection and retains the
+prescribed absolute wall flux. Forced moving pool conversion and moving kinetic
+transport reject.
 
 Geometry epochs invalidate numerical caches on motion and rollback. A separate
 logical accepted-geometry identity lets earlier valid candidates survive a
@@ -421,6 +421,14 @@ linear limiter, substep policy, and returned-packet total.
 Species, phase internal energy, population number and momentum use accepted-old
 and trial-new control-volume storage with mesh-relative phase advection. The
 absolute carrier and phase-flux queries keep their existing meaning.
+With supplied family slip, SSPRK2 selects each bubble donor from the carrier
+rate minus the mesh sweep plus the projected family drift. Each Euler stage
+starts from frozen stocks. Species, moments, energy, material volume and
+momentum use the same donor. Transport can reach at most one adjacent cell per
+Euler stage, or two per SSPRK2 substep. Each nonlinear flow corrector
+recomputes transport from accepted stocks. A local population source may
+create material in its own cell.
+
 `PhaseFaceTransport::mesh_volume_flux` records swept volume rate, and
 `relative_phase_volume_flux` records actual phase advection. Physical boundary
 absolute carrier flux equals the prescribed swept rate, with zero relative
@@ -454,6 +462,45 @@ viscosity is rejected. Reservoir boundaries, free-surface target selection,
 capillarity, nonorthogonal and general composite motion require separate
 contracts and qualification. Fixed-grid capability does not establish support
 for those combinations.
+
+### Supplied drift in the EQMOM transport API
+
+Select `EqmomTransportScheme::RealizableLinearSSPRK2` or `TvdMc` and set
+`EqmomSolverOptions::use_supplied_drift`. Provide a finite `drift_velocity` in
+every owned cell. Each stage interpolates this family velocity to the canonical
+face and projects it on the stage face-area vector. It adds that rate to the
+carrier rate on a fixed mesh or the mesh-relative carrier rate during prescribed
+planar ALE. The sign of the resulting rate selects the upwind donor for all
+species and segment moments. Physical exterior faces have zero family flux.
+Prescribed planar motion also requires zero normal cell drift at the wall.
+The portable restart binds the scheme and drift option and retains the
+prescribed cell velocities.
+
+### Absorbing upper cap in prescribed EQMOM ALE
+
+`advance_eqmom_planar_ale_with_escape` selects the complete outward upper cap
+by its native boundary name. The carrier still follows the mesh at every
+exterior face. At the cap the gas-only relative rate is the positive part of
+the owning cell's supplied drift projected onto the stage area vector. A
+negative projection gives zero flux. The cap uses the stage cell average as
+its donor trace. This requires a capillary-free family, supplied drift, and
+one of the two SSPRK2 limiters. Other exterior faces remain impermeable.
+
+The cap contribution spends the same donor CFL and retained inventory budget
+as interior transfers. Every Euler stage debits the actual cap packet. The
+time-integrated packet uses the same half weights as the interior SSPRK2
+packets. The open transport balance includes species, every segment moment,
+signed internal energy, and the donor EOS volume that was removed from
+the advected work volume. The retained gas then closes pressure work at the
+supplied endpoint pressure.
+
+The result identifies the owned cap rows. Each row's `forward` packet carries
+the accepted escape and uses the same species, moment, energy, volume and
+momentum conventions as interior transport. Credit the exterior receiver once
+for the returned step. Include the outlet policy and cap name in the
+transport identity supplied to portable restart. A host that tracks cumulative
+air inventory checkpoints that inventory alongside the flow state. The cap
+height and carrier pressure remain prescribed inputs.
 
 ## Acceptance and replay
 

@@ -68,6 +68,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomLinearOptions
     double cfl = .5;
     std::size_t max_substeps = 4096;
     EqmomLinearLimiter limiter = EqmomLinearLimiter::RealizabilityOnly;
+    bool use_supplied_drift = false;
 };
 
 /** The carrier field supplies synchronized, canonical flux (relative to the mesh for a live planar trial).

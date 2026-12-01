@@ -218,59 +218,6 @@ std::vector<UnresolvedOffset> unresolved_offsets(const Mesh& mesh)
     return unresolved;
 }
 
-template<class Area> double projected_speed(double phi, const Vector& slip, const Area& area)
-{
-    Accumulator projected;
-    projected += phi;
-    bool normal = true;
-    for (size_t axis = 0; axis < dimensions; ++axis)
-    {
-        const double velocity = slip.component(axis), measure = area.component(axis);
-        require(std::isfinite(velocity) && std::isfinite(measure), "Nonfinite QBMM kinetic slip projection operand.");
-        const double product = velocity * measure;
-        if (std::isnormal(product) || velocity == 0 || measure == 0)
-            add_product(projected, velocity, measure);
-        else
-            normal = false;
-    }
-    if (normal && std::isfinite(projected.value()))
-        return represented(projected);
-
-    // Individual slip contributions may cross the binary64 range even when
-    // their signed sum is representable. Retain them on a common binary scale.
-    std::array<double, dimensions> velocities{}, measures{};
-    std::array<int, dimensions> exponents{};
-    int phi_exponent;
-    const double carrier = std::frexp(phi, &phi_exponent);
-    int exponent = phi == 0 ? std::numeric_limits<int>::min() : phi_exponent;
-    for (size_t axis = 0; axis < dimensions; ++axis)
-    {
-        int ve, ae;
-        velocities[axis] = std::frexp(slip.component(axis), &ve);
-        measures[axis] = std::frexp(area.component(axis), &ae);
-        if (velocities[axis] != 0 && measures[axis] != 0)
-        {
-            exponents[axis] = ve + ae;
-            exponent = std::max(exponent, exponents[axis]);
-        }
-    }
-    projected = {};
-    if (phi != 0)
-        projected += std::scalbn(carrier, phi_exponent - exponent);
-    for (size_t axis = 0; axis < dimensions; ++axis)
-        if (velocities[axis] != 0 && measures[axis] != 0)
-            add_product(projected, std::scalbn(velocities[axis], exponents[axis] - exponent), measures[axis]);
-
-    if (exponent >= 0)
-        return qbmm_detail::checked_scale(projected.value(), exponent, eps);
-    const int divisor_exponent = std::min(-exponent, std::numeric_limits<double>::max_exponent - 1);
-    Accumulator numerator;
-    for (const double part : projected.components())
-        numerator += std::scalbn(part, exponent + divisor_exponent);
-    require(numerator.value() != 0 || projected.value() == 0, "QBMM kinetic transfer underflows binary64.");
-    return represented(numerator, std::scalbn(1., divisor_exponent));
-}
-
 template<class Trace, class Speeds>
 void stage_speeds(const Mesh& mesh, const Flow::Traits::scalar_face_type& carrier, const Trace& trace,
     const Speeds& speeds, size_t families)
@@ -298,7 +245,7 @@ void stage_speeds(const Mesh& mesh, const Flow::Traits::scalar_face_type& carrie
                     {
                         const auto atom = base + FirstAtom + i * AtomColumns;
                         const auto slip = trace_vector(trace, donor, atom + Slip);
-                        speed = projected_speed(phi, slip, area);
+                        speed = projected_rate(phi, area, slip);
                     }
                     speeds(face, outgoing_column(a, side, i)) = speed;
                 }

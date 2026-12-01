@@ -1024,7 +1024,7 @@ simplefluid_require_reacting_api(
     "^${eqmom_ns}evaluate_eqmom_thermal_replay[(]${eqmom_ns}EqmomThermalReplayConfig const&, ${eqmom_ns}EqmomCellThermalInput const&, double[)]$" 1)
 
 # Fixed and prescribed-planar EQMOM solver facade and portable v12 archive.
-set(simplefluid_eqmom_solver_public_symbol_budget 6)
+set(simplefluid_eqmom_solver_public_symbol_budget 7)
 set(eqmom_solver_state "${eqmom_ns}EqmomSolverState")
 set(eqmom_solver_options "${eqmom_ns}EqmomSolverOptions")
 set(eqmom_restart_binding "${eqmom_ns}EqmomRestartBinding")
@@ -1034,6 +1034,8 @@ simplefluid_require_reacting_api(
     "^${eqmom_ns}advance_eqmom_fixed[(]${simplefluid_stage3_scalar_face} const&, ${eqmom_solver_state} const&, double, ${eqmom_solver_options} const&[)]$" 1)
 simplefluid_require_reacting_api(
     "^${eqmom_ns}advance_eqmom_planar_ale[(]${simplefluid_stage3_scalar_face} const&, ${eqmom_solver_state} const&, ${simplefluid_native_ale_motion}&, double, double, ${eqmom_solver_options} const&[)]$" 1)
+simplefluid_require_reacting_api(
+    "^${eqmom_ns}advance_eqmom_planar_ale_with_escape[(]${simplefluid_stage3_scalar_face} const&, ${eqmom_solver_state} const&, ${simplefluid_native_ale_motion}&, double, double, ${simplefluid_reacting_string_view_pattern}, ${eqmom_solver_options} const&[)]$" 1)
 simplefluid_require_reacting_api(
     "^${eqmom_ns}serialize_eqmom_restart[(]${simplefluid_stage3_native_mesh} const&, ${eqmom_solver_state} const&, ${eqmom_restart_binding} const&, ${simplefluid_native_ale_motion} const[*][)]$" 1)
 simplefluid_require_reacting_api(

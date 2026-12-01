@@ -79,22 +79,27 @@ struct Problem
 
     static double temperature(double a, double b, double u) { return a + b > 0. ? 2. + u / (2. * (a + b)) : 0.; }
 
-    void set(LO cell, const Stock& stock)
+    void set(LO cell, const Stock& stock, size_t phase = 0)
     {
         auto& value = state.cells[cell];
-        value.phases = {{gas, {stock[species_a], stock[species_b]}, pressure, stock[energy],
-            temperature(stock[species_a], stock[species_b], stock[energy])}};
-        value.phase_numbers = {stock[number]};
-        value.qbmm_shape = {R::QbmmShapeState{stock[h2], stock[h3]}};
-        volumes[cell][0] = stock[work];
+        value.phases.resize(options.qbmm_families.size());
+        value.phase_numbers.resize(options.qbmm_families.size());
+        value.qbmm_shape.resize(options.qbmm_families.size());
+        volumes[cell].resize(options.qbmm_families.size());
+        value.phases[phase] = {gas, {stock[species_a], stock[species_b]}, pressure, stock[energy],
+            temperature(stock[species_a], stock[species_b], stock[energy])};
+        value.phase_numbers[phase] = stock[number];
+        value.qbmm_shape[phase] = R::QbmmShapeState{stock[h2], stock[h3]};
+        volumes[cell][phase] = stock[work];
     }
 
-    Stock get(LO cell) const
+    Stock get(LO cell, size_t phase = 0) const
     {
         const auto& value = state.cells[cell];
-        const auto& thermal = value.phases[0];
-        return {*value.phase_numbers[0], thermal.moles[0] + 2. * thermal.moles[1], value.qbmm_shape[0]->H2,
-            value.qbmm_shape[0]->H3, thermal.moles[0], thermal.moles[1], thermal.internal_energy, volumes[cell][0]};
+        const auto& thermal = value.phases[phase];
+        return {*value.phase_numbers[phase], thermal.moles[0] + 2. * thermal.moles[1], value.qbmm_shape[phase]->H2,
+            value.qbmm_shape[phase]->H3, thermal.moles[0], thermal.moles[1], thermal.internal_energy,
+            volumes[cell][phase]};
     }
 
     Kernel::TransportResult advance(double dt, Kernel::TraceLimiter limiter = Kernel::TraceLimiter::Outgoing,
@@ -105,19 +110,17 @@ struct Problem
         state = std::move(candidate);
         volumes = result.advected_material_volumes;
         for (auto& cell : state.cells)
-        {
-            auto& phase = cell.phases[0];
-            phase.temperature = temperature(phase.moles[0], phase.moles[1], phase.internal_energy);
-        }
+            for (auto& phase : cell.phases)
+                phase.temperature = temperature(phase.moles[0], phase.moles[1], phase.internal_energy);
         return result;
     }
 
-    Stock totals() const
+    Stock totals(size_t phase = 0) const
     {
         Stock local{}, global{};
         for (size_t row = 0; row < state.cells.size(); ++row)
         {
-            const auto stock = get(static_cast<LO>(row));
+            const auto stock = get(static_cast<LO>(row), phase);
             for (size_t k = 0; k < stock.size(); ++k)
                 local[k] += stock[k];
         }
@@ -1463,6 +1466,198 @@ TEST(LowMachQbmmLinearTransportTest, EmptyOwnersParticipateWithAOneCellMesh)
     }
 }
 
+TEST(LowMachQbmmLinearTransportTest, SuppliedSlipReversesOneFamilyAndPreservesStationaryVacuum)
+{
+    const Stock initial = stock_from_weights({.5, .25});
+    const std::array<Vec, 4> drift_a{{{.5, 0., 0.}, {-.5, 0., 0.}, {-.25, .25, -.5}, {.25, 0., 0.}}};
+    const std::array<Vec, 4> drift_b{{{-.125, 0., 0.}, {.125, -.5, .25}, {.375, 0., 0.}, {-.375, 0., 0.}}};
+    const std::array donor_drift{drift_a[2], drift_b[1]};
+    const std::array<Vec, 2> donor_carrier{{{.5, -.125, .25}, {-.25, .5, .125}}};
+    constexpr std::array normal_slip{-.375, .25}, family_rate{-.25, .375};
+    for (const auto limiter : {Model::LinearSlopeLimiter::RealizabilityOnly, Model::LinearSlopeLimiter::TvdMc})
+    {
+        SCOPED_TRACE(int(limiter));
+        Problem op(mesh({0., 1., 2., 3., 4.}));
+        op.options.qbmm_model.velocity = Model::Velocity::SuppliedPhaseSlip;
+        op.options.qbmm_model.linear_slope_limiter = limiter;
+        op.options.phase_roles.push_back({Flow::PhaseRole::DispersedGas, "counterflow bubbles"});
+        op.options.qbmm_families.push_back(std::make_shared<const R::QbmmPopulationSchema>(op.species,
+            op.species->fingerprint(), "counterflow bubbles", op.options.phase_roles[1], 1.,
+            std::vector<R::QbmmMassFraction>{{47, .25}, {48, .75}}));
+        op.state.qbmm_families.push_back(Flow::qbmm_family_stamp(*op.options.qbmm_families.back()));
+        for (size_t c = 0; c < op.state.cells.size(); ++c)
+        {
+            const auto cell = static_cast<LO>(c);
+            const size_t x = op.grid->cell_geometry_global_id(cell);
+            op.set(cell, x == 2 ? initial : Stock{});
+            op.set(cell, x == 1 ? initial : Stock{}, 1);
+            op.state.cells[cell].drift_velocity = {drift_a[x], drift_b[x]};
+            if (x == 1 || x == 2)
+                op.state.cells[cell].velocity = donor_carrier[2 - x];
+        }
+        for (const auto face : op.flux.owned_face_ids())
+            if (op.grid->is_interior_face(face) && op.grid->face_centroid(face).x == 2.)
+                op.flux.set_owned_value(face, .125 * op.grid->face_area_vector(face).x);
+        op.flux.sync_ghosts();
+
+        const auto result = op.advance(1., Kernel::TraceLimiter::AllIncident);
+        EXPECT_EQ(result.substeps, 1);
+        EXPECT_DOUBLE_EQ(result.maximum_cfl, .375);
+        for (size_t a = 0; a < 2; ++a)
+            check_stock(op.totals(a), initial, 2e-14);
+        for (const auto face : op.flux.owned_face_ids())
+        {
+            const double sign = op.grid->face_area_vector(face).x;
+            const auto& integrated = result.integrated_faces[face];
+            if (op.flux.local_value(face) == 0.)
+            {
+                for (size_t a = 0; a < 2; ++a)
+                    EXPECT_EQ(rates(result.owned_flux[a][face]), Stock{});
+                EXPECT_EQ(integrated.slip, 0.);
+                EXPECT_EQ(integrated.drift, (std::array<double, 3>{}));
+                continue;
+            }
+            EXPECT_GT(integrated.forward_mass, 0.);
+            EXPECT_GT(integrated.backward_mass, 0.);
+            double slip = 0.;
+            Vec drift{};
+            for (size_t a = 0; a < 2; ++a)
+            {
+                const auto& packet = result.owned_flux[a][face];
+                const auto& receipt = packet.kinetic.value();
+                const double phi = sign * family_rate[a];
+                const auto& direction = phi > 0. ? receipt.forward : receipt.backward;
+                const auto& opposite = phi > 0. ? receipt.backward : receipt.forward;
+                EXPECT_GT(packet.derived_mass_flux * phi, 0.);
+                EXPECT_EQ(opposite.integrated_mass, 0.);
+                EXPECT_NEAR(packet.material_volume_flux, receipt.theta * phi, 2e-14);
+                EXPECT_NEAR(receipt.slip_volume_flux, receipt.theta * sign * normal_slip[a], 2e-14);
+                for (size_t axis = 0; axis < 3; ++axis)
+                {
+                    EXPECT_NEAR(direction.carrier_momentum_flux.component(axis),
+                        direction.mass_flux * donor_carrier[a].component(axis), 2e-14);
+                    EXPECT_NEAR(packet.derived_drift_momentum_flux.component(axis),
+                        direction.mass_flux * donor_drift[a].component(axis), 2e-14);
+                }
+                slip += receipt.slip_volume_flux;
+                drift = drift + packet.derived_drift_momentum_flux;
+            }
+            EXPECT_NEAR(integrated.slip, slip, 2e-14);
+            for (size_t axis = 0; axis < 3; ++axis)
+                EXPECT_NEAR(integrated.drift[axis], drift.component(axis), 2e-14);
+        }
+        for (size_t c = 0; c < op.state.cells.size(); ++c)
+        {
+            const auto cell = static_cast<LO>(c);
+            const size_t x = op.grid->cell_geometry_global_id(cell);
+            EXPECT_EQ(op.state.cells[cell].drift_velocity, (std::vector<Vec>{drift_a[x], drift_b[x]}));
+            for (size_t a = 0; a < 2; ++a)
+                if (x == 0 || x == 3)
+                    EXPECT_EQ(op.get(cell, a), Stock{});
+                else
+                    EXPECT_GT(op.get(cell, a)[number], 0.);
+        }
+    }
+}
+
+TEST(LowMachQbmmLinearTransportTest, SuppliedSlipKeepsTheDonorWhenCarrierCancelsTheRoundedProjection)
+{
+    struct Case
+    {
+        double area, left_drift, right_drift, rate;
+    };
+    constexpr std::array cases{// The exact product (1 + 2^-27)(1 - 2^-27) is 1 - 2^-54.
+        Case{1. - 0x1p-27, 1. + 0x1p-27, 1. + 0x1p-27, -0x1p-54},
+        // The exact midpoint of 1 + 2^-52 and 1 is 1 + 2^-53.
+        Case{1., 1. + 0x1p-52, 1., 0x1p-53}};
+    const Stock initial = stock_from_weights({1., 0.});
+    for (const auto& sample : cases)
+    {
+        SCOPED_TRACE(sample.rate);
+        Problem op(mesh({0., 1., 2.}, {0., sample.area}));
+        op.options.qbmm_model.velocity = Model::Velocity::SuppliedPhaseSlip;
+        for (size_t c = 0; c < op.state.cells.size(); ++c)
+        {
+            const auto cell = static_cast<LO>(c);
+            const bool left = op.grid->cell_geometry_global_id(cell) == 0;
+            op.set(cell, initial);
+            op.state.cells[cell].drift_velocity = {Vec{left ? sample.left_drift : sample.right_drift, 0., 0.}};
+        }
+        for (const auto face : op.flux.owned_face_ids())
+            if (op.grid->is_interior_face(face))
+                op.flux.set_owned_value(face, -op.grid->face_normal(face).x);
+        op.flux.sync_ghosts();
+
+        const auto result = op.advance(1.);
+        const double expected_cfl = std::abs(sample.rate) / sample.area;
+        EXPECT_DOUBLE_EQ(result.maximum_cfl / expected_cfl, 1.);
+        int interior_faces = 0;
+        for (const auto face : op.flux.owned_face_ids())
+        {
+            if (!op.grid->is_interior_face(face))
+                continue;
+            ++interior_faces;
+            const double orientation = op.grid->face_normal(face).x;
+            const double signed_fraction = orientation * sample.rate / sample.area;
+            const auto& packet = result.owned_flux[0][op.flux.owned_row(face)];
+            EXPECT_TRUE(packet.kinetic);
+            if (!packet.kinetic)
+                continue;
+            const auto& receipt = *packet.kinetic;
+            const auto& donor = signed_fraction > 0. ? receipt.forward : receipt.backward;
+            const auto& other = signed_fraction > 0. ? receipt.backward : receipt.forward;
+            EXPECT_DOUBLE_EQ(donor.mass_flux / (initial[mass] * signed_fraction), 1.);
+            EXPECT_EQ(other.integrated_mass, 0.);
+            const double donor_drift = sample.rate > 0. ? sample.left_drift : sample.right_drift;
+            EXPECT_DOUBLE_EQ(packet.derived_drift_momentum_flux.x / (donor.mass_flux * donor_drift), 1.);
+            EXPECT_DOUBLE_EQ(packet.material_volume_flux / (initial[work] * signed_fraction), 1.);
+            const double pressure_volume =
+                std::fma(receipt.theta, op.flux.local_value(face), receipt.slip_volume_flux) +
+                receipt.pressure_rounding_flux;
+            EXPECT_DOUBLE_EQ(pressure_volume / packet.material_volume_flux, 1.);
+        }
+        EXPECT_EQ(reduce(*op.grid, Teuchos::REDUCE_SUM, interior_faces), 1);
+    }
+}
+
+TEST(LowMachQbmmLinearTransportTest, TvdMcSuppliedSlipReturnsThePacketWhenItsPressureTermUnderflows)
+{
+    constexpr double least = std::numeric_limits<double>::denorm_min();
+    Problem op(mesh({0., 1., 2.}));
+    op.options.qbmm_model.velocity = Model::Velocity::SuppliedPhaseSlip;
+    op.options.qbmm_model.linear_slope_limiter = Model::LinearSlopeLimiter::TvdMc;
+    const Stock initial = stock_from_weights({1., 0.});
+    for (size_t c = 0; c < op.state.cells.size(); ++c)
+    {
+        const auto cell = static_cast<LO>(c);
+        const bool donor = op.grid->cell_geometry_global_id(cell) == 0;
+        op.set(cell, donor ? initial : Stock{});
+        // The donor carries zero drift momentum. The face midpoint is one
+        // binary64 quantum and the nonzero pressure derivative is below one.
+        op.state.cells[cell].drift_velocity = {Vec{donor ? 0. : 2. * least, 0., 0.}};
+    }
+    for (const auto face : op.flux.owned_face_ids())
+        if (op.grid->is_interior_face(face))
+            op.flux.set_owned_value(face, .25 * op.grid->face_normal(face).x);
+    op.flux.sync_ghosts();
+
+    const auto result = op.advance(1.);
+    EXPECT_DOUBLE_EQ(result.maximum_cfl, .25);
+    EXPECT_EQ(result.upstream_returned_packets, 2u);
+    EXPECT_EQ(op.totals(), initial);
+    for (const auto& packet : result.owned_flux[0])
+    {
+        EXPECT_EQ(rates(packet), Stock{});
+        EXPECT_TRUE(packet.kinetic);
+        if (packet.kinetic)
+            EXPECT_EQ(packet.kinetic->slip_volume_flux, 0.);
+    }
+
+    op.options.qbmm_model.linear_slope_limiter = Model::LinearSlopeLimiter::RealizabilityOnly;
+    EXPECT_THROW((void) op.advance(1.), std::exception);
+    EXPECT_EQ(op.totals(), initial);
+}
+
 TEST(LowMachQbmmLinearTransportTest, ZeroFluxPreservesSignedSubnormalEnergy)
 {
     // A one-cell, closed operator has no EOS face evaluation. Its stock
@@ -2137,6 +2332,76 @@ TEST(QbmmMovingLinearTransport, TranslatedCartesianRampReproducesThePhysicalFace
                     }
                 EXPECT_EQ(reduce(*op.grid, Teuchos::REDUCE_SUM, checked), 1);
             }
+}
+
+TEST(QbmmMovingLinearTransport, SuppliedSlipReconstructsBothDirectionsWhenFaceAreaChanges)
+{
+    constexpr double dt = .5, target = 2., carrier = -.375, relative_first = -.125, relative_second = .125;
+    const Stock initial = stock_from_weights({.5, .25});
+    constexpr std::array drift_x{0., .125, .375, 0.};
+    for (const auto limiter : moving_limiters)
+    {
+        SCOPED_TRACE(int(limiter));
+        Problem op(mesh({0., 1., 2., 3., 4.}));
+        op.options.qbmm_model.velocity = Model::Velocity::SuppliedPhaseSlip;
+        op.options.qbmm_model.linear_slope_limiter = limiter;
+        for (size_t c = 0; c < op.state.cells.size(); ++c)
+        {
+            const auto cell = static_cast<LO>(c);
+            const auto x = op.grid->cell_geometry_global_id(cell);
+            op.set(cell, x == 1 || x == 2 ? initial : Stock{});
+            op.state.cells[cell].drift_velocity = {Vec{drift_x[x], 0., 0.}};
+        }
+        const auto prescribed = [&](LO face)
+        { return op.grid->face_centroid(face).x >= 2. ? carrier * op.grid->face_normal(face).x : 0.; };
+        const auto result = move_column(op, Dimension::Z, target, dt, 0., prescribed);
+        ASSERT_EQ(result.substeps, 1);
+        EXPECT_DOUBLE_EQ(result.maximum_cfl, .09375);
+        check_stock(op.totals(), scaled(initial, 2.), 2e-13);
+
+        // The left and right neighboring faces can only draw from empty cells. At the center
+        // face the slip volume rate doubles, reversing the donor despite a fixed carrier rate.
+        // The unlimited linear trace adds a quarter of the opposite occupied cell's stock.
+        // MC bounds the outgoing trace by the largest stock density and leaves it at center.
+        const bool mc = limiter == Model::LinearSlopeLimiter::TvdMc;
+        const double first_trace = mc ? 1. : 1.25;
+        const double moved = -dt * relative_first * first_trace;
+        const double second_trace = (mc ? 1. + moved : 1.25 + .75 * moved) / target;
+        const double flux_coefficient = .5 * (relative_first * first_trace + relative_second * second_trace);
+        int central_faces = 0;
+        for (const auto face : op.flux.owned_face_ids())
+        {
+            if (!op.grid->is_interior_face(face) || op.grid->face_centroid(face).x != 2.)
+            {
+                EXPECT_EQ(rates(result.owned_flux[0][face]), Stock{});
+                continue;
+            }
+            ++central_faces;
+            const auto& packet = result.owned_flux[0][face];
+            const auto& directional = packet.kinetic.value();
+            const double sign = op.grid->face_normal(face).x;
+            const auto& first = sign > 0. ? directional.backward : directional.forward;
+            const auto& second = sign > 0. ? directional.forward : directional.backward;
+            EXPECT_NEAR(first.mass_flux, .5 * sign * relative_first * first_trace * initial[mass], 2e-13);
+            EXPECT_NEAR(second.mass_flux, .5 * sign * relative_second * second_trace * initial[mass], 2e-13);
+            EXPECT_NEAR(first.drift_momentum_flux.x, first.mass_flux * drift_x[2], 2e-13);
+            EXPECT_NEAR(second.drift_momentum_flux.x, second.mass_flux * drift_x[1], 2e-13);
+            check_stock(rates(packet), scaled(initial, sign * flux_coefficient), 2e-13);
+            EXPECT_NEAR(directional.theta, .5 * (first_trace + second_trace) * initial[work], 2e-13);
+            EXPECT_NEAR(directional.slip_volume_flux,
+                .5 * sign * (.25 * first_trace + .5 * second_trace) * initial[work], 2e-13);
+        }
+        EXPECT_EQ(reduce(*op.grid, Teuchos::REDUCE_SUM, central_faces), 1);
+        for (size_t c = 0; c < op.state.cells.size(); ++c)
+        {
+            const auto cell = static_cast<LO>(c);
+            const auto x = op.grid->cell_geometry_global_id(cell);
+            if (x == 0 || x == 3)
+                EXPECT_EQ(op.get(cell), Stock{});
+            else
+                check_stock(op.get(cell), scaled(initial, 1. + (x == 1 ? -dt : dt) * flux_coefficient), 2e-13);
+        }
+    }
 }
 
 TEST(QbmmMovingLinearTransport, SharpFrontAdvectsConservativelyWithBoundedMcDensities)

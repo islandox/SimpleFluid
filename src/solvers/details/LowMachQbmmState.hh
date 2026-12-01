@@ -148,8 +148,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_capability(const Flow::Options& o
     const bool axial_kinetic = uses_axial_kinetic_transport(options, mesh);
     using Velocity = QbmmModelOptions::Velocity;
     require((kinetic && model.velocity == Velocity::NodeDependentSlip) ||
-                (linear && model.velocity == Velocity::SharedCarrier) ||
-                (model.family_transport == QbmmModelOptions::FamilyTransport::NativeImplicit &&
+                ((linear || model.family_transport == QbmmModelOptions::FamilyTransport::NativeImplicit) &&
                     (model.velocity == Velocity::SharedCarrier || model.velocity == Velocity::SuppliedPhaseSlip)),
         "Native QBMM requires a compatible family integrator and velocity mode.");
     require(!model.bulk_gas_conversion ||
