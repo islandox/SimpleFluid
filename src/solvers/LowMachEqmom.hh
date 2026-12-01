@@ -7,6 +7,8 @@
 #include "equations/QbmmPopulationSchema.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 
+#include <string_view>
+
 namespace SimpleFluid::Reacting
 {
 using EqmomMesh = LowMachMixtureSolver::Mesh;
@@ -59,7 +61,7 @@ struct EqmomSlipSample
 struct EqmomSolverOptions
 {
     EqmomTransportScheme scheme = EqmomTransportScheme::NativeImplicit;
-    bool use_supplied_drift = false;
+    bool use_supplied_drift = false; ///< Use the prescribed cell drift when no kinetic sample law is supplied.
     double kinetic_cfl = .9, linear_cfl = .5;
     std::size_t max_substeps = 4096;
     std::function<EqmomVector(const EqmomSlipSample&, const EqmomSolverCell&)> slip;
@@ -91,13 +93,23 @@ struct EqmomAdvancementResult
     std::size_t euler_stages = 0, sweeps = 0, limited_donors = 0, retained_limited_donors = 0, returned_packets = 0;
 };
 
+struct EqmomPlanarEscapeResult
+{
+    EqmomAdvancementResult advance;
+    /** Owned rows of the designated cap, including zero packets. The forward packet is the integrated escape. */
+    std::vector<std::size_t> top_face_rows;
+};
+
 /** Identity of the immutable caller providers and intended continuation scheme. */
 struct EqmomRestartBinding
 {
     EqmomTransportScheme scheme = EqmomTransportScheme::NativeImplicit;
     bool use_supplied_drift = false;
     double time_step_s = 0;
-    std::string eos_identity, transport_identity, motion_identity;
+    std::string eos_identity;
+    /** Include the outlet policy and cap name for planar escape continuation. */
+    std::string transport_identity;
+    std::string motion_identity;
     std::uint64_t eos_revision = 1, transport_revision = 1, motion_revision = 1;
 };
 
@@ -156,6 +168,15 @@ struct EqmomStateReport
 [[nodiscard]] SIMPLEFLUID_SOLVERS_EXPORT EqmomAdvancementResult advance_eqmom_planar_ale(
     const EqmomFaceField& absolute_carrier, const EqmomSolverState& state, EqmomPlanarMotion& motion,
     double target_surface, double duration_s, const EqmomSolverOptions& options = {});
+
+/** Prescribed planar SSPRK2 step with an absorbing upper cap identified by its native boundary name.
+ * The complete cap must face in the positive motion-axis direction. Supply a capillary-free family,
+ * enabled cell drift, and absolute carrier flux equal to the mesh sweep at every exterior face.
+ * The caller credits the accepted cap packets to its gas receiver and checkpoints the receiver inventory.
+ */
+[[nodiscard]] SIMPLEFLUID_SOLVERS_EXPORT EqmomPlanarEscapeResult advance_eqmom_planar_ale_with_escape(
+    const EqmomFaceField& absolute_carrier, const EqmomSolverState& state, EqmomPlanarMotion& motion,
+    double target_surface, double duration_s, std::string_view top_boundary, const EqmomSolverOptions& options);
 
 /** Collective portable, partition-checked archive. Each rank owns one shard, including empty ranks. */
 [[nodiscard]] SIMPLEFLUID_SOLVERS_EXPORT std::vector<std::byte> serialize_eqmom_restart(const EqmomMesh& mesh,

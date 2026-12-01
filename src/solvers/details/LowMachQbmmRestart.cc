@@ -552,7 +552,7 @@ std::uint64_t restart_model_code(const Solver::Options& options)
         case QbmmModelOptions::Velocity::SharedCarrier:
             return uses_qbmm_linear_transport(model) ? 3 : 0;
         case QbmmModelOptions::Velocity::SuppliedPhaseSlip:
-            return 1;
+            return uses_qbmm_linear_transport(model) ? 4 : 1;
         case QbmmModelOptions::Velocity::NodeDependentSlip:
             check(uses_qbmm_kinetic_transport(model), "QBMM restart node slip requires the kinetic integrator.");
             return 2;

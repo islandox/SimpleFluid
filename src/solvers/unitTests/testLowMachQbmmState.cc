@@ -1417,7 +1417,7 @@ TEST(LowMachQbmmStateTest, PurePoolLawContractRejectsRuntimeAdmissionEvenWithCon
     }
 }
 
-TEST(LowMachQbmmStateTest, RealizableLinearRequiresSharedCarrierAndUniformControls)
+TEST(LowMachQbmmStateTest, RealizableLinearRequiresAdmittedVelocityAndUniformControls)
 {
     Fixture f;
     using Model = R::QbmmModelOptions;
@@ -1435,7 +1435,6 @@ TEST(LowMachQbmmStateTest, RealizableLinearRequiresSharedCarrierAndUniformContro
     rejects([](Model& model) { model.transport.time = FVM::ScalarTimeScheme::BDF2; });
     rejects([](Model& model) { model.transport.convection = FVM::ScalarConvectionScheme::BoundedLinearUpwind; });
     rejects([](Model& model) { model.transport.mode = FVM::AssemblyMode::Steady; });
-    rejects([](Model& model) { model.velocity = Model::Velocity::SuppliedPhaseSlip; });
     rejects([](Model& model) { model.velocity = Model::Velocity::NodeDependentSlip; });
     rejects([](Model& model) { model.velocity = Model::Velocity::IndependentPhaseMomentum; });
     rejects([](Model& model) { model.linear_cfl = std::nextafter(.5, 1.); });
@@ -1444,10 +1443,14 @@ TEST(LowMachQbmmStateTest, RealizableLinearRequiresSharedCarrierAndUniformContro
     configures_only_on_last_rank([](Flow::Options& options) { options.qbmm_families.clear(); });
     if (comm->getSize() > 1)
     {
+        rejects([](Model& model) { model.velocity = Model::Velocity::SuppliedPhaseSlip; });
         rejects([](Model& model) { model.linear_cfl = .25; });
         rejects([](Model& model) { --model.maximum_linear_substeps; });
         rejects([](Model& model) { model.family_transport = Model::FamilyTransport::NativeImplicit; });
     }
+    auto slip_options = f.options;
+    slip_options.qbmm_model.velocity = Model::Velocity::SuppliedPhaseSlip;
+    EXPECT_NO_THROW((void) Flow(f.mesh, f.eos, slip_options));
     auto flow = f.solver();
     flow->initialize(f.initial());
     const auto earlier = flow->preview(.01);

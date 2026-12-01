@@ -3046,7 +3046,6 @@ TEST(ReactingMixtureQbmmSourcesTest, ForcedKineticAcceptedControllerAndDiagnosti
 }
 TEST(ReactingMixtureQbmmSourcesTest, MovingLinearCapabilityRejectsUnsupportedOptionsOnEveryRank)
 {
-    using Velocity = R::QbmmModelOptions::Velocity;
     const auto motion = [](Fixture& f)
     {
         return std::make_shared<const R::MixturePlanarMotionProvider>(
@@ -3062,9 +3061,6 @@ TEST(ReactingMixtureQbmmSourcesTest, MovingLinearCapabilityRejectsUnsupportedOpt
         const auto epoch = f.mesh->geometry_epoch();
         auto flow_options = f.flow->options();
         const auto eos = std::vector{f.liquid, f.gas, f.gas, f.gas};
-        flow_options.qbmm_model.velocity = Velocity::SuppliedPhaseSlip;
-        EXPECT_THROW((void) Flow(f.mesh, eos, flow_options), std::exception);
-        flow_options = f.flow->options();
         flow_options.qbmm_model.bulk_gas_conversion = true;
         EXPECT_THROW((void) Flow(f.mesh, eos, flow_options), std::exception);
 
