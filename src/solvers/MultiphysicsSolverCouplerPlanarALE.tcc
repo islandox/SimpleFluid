@@ -647,6 +647,7 @@ template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALES
         const auto axis = static_cast<std::size_t>(coupler.d_ale_boundary->axis());
         Reacting::EqmomSolverState state;
         Reacting::EqmomSolverOptions transport_options;
+        std::vector<double> prescribed_surface_tension;
         field_type* population_number = nullptr;
         collective_detail::collective_local_validation(mesh, "ALE EQMOM native transport predecessor",
             [&]
@@ -660,6 +661,9 @@ template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALES
                 state.step = static_cast<std::uint64_t>(accepted_step);
                 state.cells.resize(before.size());
                 population_number = &gas.mutable_population_number(schema.population());
+                const auto& gas_options = gas.options();
+                if (gas_options.surface_tension_mode == SurfaceTensionMode::External || gas_options.surface_tension > 0)
+                    prescribed_surface_tension.resize(before.size());
                 std::vector<double> fractions(species_count);
                 for (std::size_t row = 0; row < before.size(); ++row)
                 {
@@ -678,7 +682,17 @@ template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALES
                     for (const double amount : stock.species_moles)
                         total_moles += amount;
                     const auto moles = total_moles.value();
-                    if (moles > 0.)
+                    double sigma = 0.;
+                    if (!prescribed_surface_tension.empty())
+                    {
+                        sigma = gas_options.surface_tension_mode == SurfaceTensionMode::External
+                                    ? gas_options.surface_tension_correlation(stock.temperature_seed_K)
+                                    : gas_options.surface_tension;
+                        if (!std::isfinite(sigma) || sigma < 0.)
+                            throw std::invalid_argument("ALE EQMOM surface tension must be finite and nonnegative.");
+                        prescribed_surface_tension[row] = sigma;
+                    }
+                    if (moles > 0. && sigma == 0.)
                     {
                         for (std::size_t s = 0; s < species_count; ++s)
                             fractions[s] = product({stock.species_moles[s]}, moles);
@@ -702,7 +716,7 @@ template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALES
                 };
             });
         auto preview = Reacting::eqmom_solver_detail::preview_planar_transport(
-            carrier, state, *coupler.d_active_ale, plan.geometry, time_step, transport_options, true);
+            carrier, state, *coupler.d_active_ale, plan.geometry, time_step, transport_options, true, prescribed_surface_tension);
         collective_detail::collective_local_validation(mesh, "ALE EQMOM transport publication",
             [&]
             {

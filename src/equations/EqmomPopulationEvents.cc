@@ -7,6 +7,7 @@
 
 #include <cmath>
 #include <numeric>
+#include <sstream>
 #include <stdexcept>
 
 namespace SimpleFluid::Reacting
@@ -1061,8 +1062,11 @@ void film(SourceWork& work, const CellSpeciesState& initial)
         }
         const double amount = transfer.value();
         const double mass = std::fma(amount / p.weight, molar_mass, p.physical_mass_kg);
-        require(std::isfinite(mass) && mass >= 0, SupportViolation,
-            "EQMOM implicit film exceeds the original bubble mass.");
+        require(std::isfinite(mass), IntegrationFailure, "EQMOM implicit film resize is nonfinite.");
+        if (mass < 0)
+            throw Failure{SpeciesDonorOverdraw, "EQMOM implicit film exceeds the original bubble mass.",
+                EqmomDonorShortfall{p.segment_index, i, law.species, SpeciesPhase::Dispersed, -amount,
+                    p.weight * (p.physical_mass_kg / molar_mass)}};
         require(agrees((mass - p.physical_mass_kg) / molar_mass, amount / p.weight, roundoff,
                     std::abs(p.physical_mass_kg / molar_mass)),
             IntegrationFailure, "EQMOM film resize does not represent the solved material exchange.");
@@ -1324,6 +1328,68 @@ struct StepAgreement
     bool moments, crossings;
 };
 
+EqmomPopulationAdvance exhausted_trial(const char* stage, const EqmomPopulationAdvance& failed)
+{
+    const char* status = "";
+    switch (failed.status)
+    {
+    case CountDonorOverdraw:
+        status = "CountDonorOverdraw";
+        break;
+    case SpeciesDonorOverdraw:
+        status = "SpeciesDonorOverdraw";
+        break;
+    case IntegrationFailure:
+        status = "IntegrationFailure";
+        break;
+    case UnrepresentableEndpoint:
+        status = "UnrepresentableEndpoint";
+        break;
+    case InconsistentEndpoint:
+        status = "InconsistentEndpoint";
+        break;
+    default:
+        break;
+    }
+    std::ostringstream message;
+    message.precision(std::numeric_limits<double>::max_digits10);
+    message << "EQMOM step doubling exhausted the configured refinements. " << stage << " rejected with " << status
+            << ": " << failed.diagnostic;
+    if (failed.shortfall)
+        message << " Requested " << failed.shortfall->requested << ", available " << failed.shortfall->available << '.';
+    return rejected(StepSizeExhausted, std::move(message).str(), failed.shortfall);
+}
+
+EqmomPopulationAdvance exhausted_comparison(
+    const EqmomPopulationAdvance& full, const EqmomPopulationAdvance& second, const StepAgreement& agreement)
+{
+    const auto& full_moments = full.endpoint->moments.moments;
+    const auto& refined_moments = second.endpoint->moments.moments;
+    double max_relative_error = 0;
+    std::size_t max_error_index = 0;
+    for (std::size_t i = 0; i < full_moments.size(); ++i)
+    {
+        const double scale = std::max(std::abs(full_moments[i]), std::abs(refined_moments[i]));
+        if (scale == 0)
+            continue;
+        const double relative_error = std::abs(full_moments[i] - refined_moments[i]) / scale;
+        if (relative_error > max_relative_error)
+        {
+            max_relative_error = relative_error;
+            max_error_index = i;
+        }
+    }
+    std::ostringstream message;
+    message.precision(std::numeric_limits<double>::max_digits10);
+    message << "EQMOM step doubling exhausted the configured refinements. Comparison failed";
+    if (!agreement.moments)
+        message << " the moment tolerance";
+    if (!agreement.crossings)
+        message << (agreement.moments ? " the gross crossing tolerance" : " and the gross crossing tolerance");
+    message << "; max relative moment error " << max_relative_error << " at moment index " << max_error_index << '.';
+    return rejected(StepSizeExhausted, std::move(message).str());
+}
+
 StepAgreement compare_steps(const EqmomPopulationAdvance& full, const EqmomPopulationAdvance& first,
     const EqmomPopulationAdvance& second, const EqmomSubstepControls& controls)
 {
@@ -1454,6 +1520,7 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
         auto first = run(stocks, state, left);
         if (!refineable(first.status))
             return first;
+        const bool exhausted = depth == controls.max_halvings;
         if (first.accepted())
         {
             auto second = run(first.endpoint->species, first.endpoint->population, right);
@@ -1464,13 +1531,20 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
                 const auto agreement = compare_steps(full, first, second, controls);
                 if (agreement.moments && agreement.crossings)
                     return join(schema, std::move(first), std::move(second));
-                if (!agreement.crossings && depth < controls.max_halvings)
+                if (exhausted)
+                    return exhausted_comparison(full, second, agreement);
+                if (!agreement.crossings)
                     ++crossing_refinements;
             }
+            if (exhausted && full.accepted())
+                return exhausted_trial("Second half-step", second);
         }
-        if (depth == controls.max_halvings)
-            return rejected(
-                StepSizeExhausted, "EQMOM step doubling exhausted the configured refinements.", full.shortfall);
+        if (exhausted)
+        {
+            if (!full.accepted())
+                return exhausted_trial("Full step", full);
+            return exhausted_trial("First half-step", first);
+        }
         ++refinements;
         first = self(self, stocks, state, left, depth + 1);
         if (!first.accepted())

@@ -83,6 +83,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomFamilyCellState
     Vector velocity{};
     std::optional<Vector> drift_velocity;
     double temperature_seed_K = 0, carrier_pressure_pa = 0;
+    double prescribed_surface_tension_N_per_m = 0; ///< Finite-rule geometry at the supplied carrier temperature.
 };
 
 struct SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportFieldState
@@ -107,6 +108,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomRecoveredCell
 {
     double temperature_K = 0, volume_m3 = 0, mass_kg = 0;
     std::vector<EqmomTransportSample> samples;
+    double prescribed_eos_internal_energy_J = 0; ///< Initializes the passive energy channel.
 };
 
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL std::vector<double> expand_eqmom_cell(

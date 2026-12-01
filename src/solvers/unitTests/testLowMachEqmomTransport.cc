@@ -535,6 +535,86 @@ TEST(LowMachEqmomTransportTest, ThermalMixingSeparatesEosVolumeFromAdvectedVolum
     }
 }
 
+TEST(LowMachEqmomTransportTest, PrescribedCarrierCapillarityUsesBetaAndGammaSampleVolumesForSlipPackets)
+{
+    Problem problem(cartesian({0., 1., 2.}), {beta(0., 1.), tail(1., 1, 4)});
+    check_ownership(*problem.mesh, 2, 2);
+    auto moments = problem.blank();
+    problem.uniform(moments, 0, .5);
+    auto gamma = moments.segment(*problem.fields.schema, 1);
+    double moment = .25;
+    for (std::size_t k = 0; k < gamma.size(); ++k)
+    {
+        gamma[k] = moment;
+        moment *= .25 * static_cast<double>(k + 1);
+    }
+    const auto rule = build_eqmom_quadrature(
+        *problem.fields.schema, moments, invert_eqmom_moments(*problem.fields.schema, moments));
+    ASSERT_GT(rule.segment(0).size(), 1u);
+    ASSERT_GT(rule.segment(1).size(), 1u);
+
+    constexpr double sigma = .375, dt = .25, sphere_factor = 4. * std::numbers::pi / 3.;
+    double expected_volume = 0., expected_packet_volume = 0.;
+    for (const auto& point : rule.points)
+    {
+        const double target = point.physical_mass_kg * reference_temperature;
+        double lo = 0., hi = std::cbrt(target / (sphere_factor * pressure));
+        for (int i = 0; i < 64; ++i)
+        {
+            const double r = std::midpoint(lo, hi);
+            if (sphere_factor * r * r * (pressure * r + 2. * sigma) < target)
+                lo = r;
+            else
+                hi = r;
+        }
+        const double r = std::midpoint(lo, hi);
+        const double volume = sphere_factor * r * r * r;
+        expected_volume += point.weight * volume;
+        expected_packet_volume += .25 * r * point.weight * volume * dt;
+    }
+    for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+    {
+        const bool donor = problem.mesh->cell_centroid(static_cast<LO>(c)).x < 1.;
+        problem.set(c, donor ? moments : problem.blank());
+        auto& cell = problem.fields.cells[c];
+        cell.temperature_seed_K = reference_temperature;
+        cell.prescribed_surface_tension_N_per_m = sigma;
+        const auto recovered = recover_eqmom_cell(problem.fields, cell);
+        if (donor)
+        {
+            EXPECT_LT(recovered.volume_m3, cell.advected_material_volume_m3);
+            EXPECT_NEAR(recovered.volume_m3, expected_volume, 4e-13 * expected_volume);
+        }
+        cell.advected_material_volume_m3 = recovered.volume_m3;
+    }
+
+    EqmomKineticOptions kinetic;
+    kinetic.slip = [](const EqmomTransportSample& sample, const EqmomFamilyCellState&)
+    { return Vector{.25 * sample.radius_m, 0., 0.}; };
+    const auto result = problem.advance(Method::Kinetic, dt, kinetic);
+    check_conservation(problem, result);
+    ASSERT_EQ(result.euler_stages, 1u);
+    for (const auto f : problem.carrier.owned_face_ids())
+        if (problem.mesh->is_interior_face(f))
+        {
+            const auto& receipt = result.owned_faces.at(problem.carrier.owned_row(f));
+            const bool forward = problem.mesh->face_area_vector(f).x > 0.;
+            EXPECT_NEAR((forward ? receipt.forward : receipt.backward).material_volume_m3,
+                expected_packet_volume, 4e-13 * expected_packet_volume);
+            EXPECT_EQ((forward ? receipt.backward : receipt.forward).material_volume_m3, 0.);
+        }
+    for (std::size_t c = 0; c < result.state.cells.size(); ++c)
+    {
+        const auto& cell = result.state.cells[c];
+        const bool donor = problem.mesh->cell_centroid(static_cast<LO>(c)).x < 1.;
+        const double expected = donor ? expected_volume - expected_packet_volume : expected_packet_volume;
+        EXPECT_NEAR(cell.advected_material_volume_m3, expected, 4e-13 * expected);
+        EXPECT_EQ(cell.temperature_seed_K, reference_temperature);
+        EXPECT_EQ(cell.prescribed_surface_tension_N_per_m, sigma);
+        EXPECT_GT(cell.number, 0.);
+    }
+}
+
 TEST(LowMachEqmomTransportTest, CapillaryPacketsUseCurvatureAndRequireContinuousAdmission)
 {
     Problem admitted(cartesian({0., 1., 2.}), {beta(.25, 1.), tail(1.)});
