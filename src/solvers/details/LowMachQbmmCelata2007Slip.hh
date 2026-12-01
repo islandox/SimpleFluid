@@ -4,6 +4,16 @@
 
 namespace SimpleFluid::Reacting::celata2007_detail
 {
+struct PhaseGeometry
+{
+    double mass = 0, volume = 0;
+};
+
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL double liquid_density(
+    const QbmmNodeSlipInput& input, const SpeciesCatalog& catalog);
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL double qbmm_atom_density(const QbmmNodeSlipInput& input);
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL PhaseGeometry phase_geometry(
+    const PhaseThermalState& phase, const SpeciesCatalog& catalog);
 SIMPLEFLUID_SOLVERS_LOCAL void validate_options(const Celata2007SlipOptions& options);
 SIMPLEFLUID_SOLVERS_LOCAL void validate_collective_options(
     const EqmomMesh& mesh, const Celata2007SlipOptions& options, Celata2007FamilyRadiusMode mode);

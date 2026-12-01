@@ -105,6 +105,17 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
         ENVIRONMENT "SIMPLEFLUID_EQMOM_E5_EXPECTED_RANKS=1")
   elseif(TEST_NAME STREQUAL "testLowMachQbmmCelata2007Slip")
     simplefluid_discover_tests(${TEST_NAME} PROPERTIES LABELS "qbmm\;eqmom\;low_mach\;slip")
+  elseif(TEST_NAME STREQUAL "testLowMachQbmmAlgebraicSlip")
+    simplefluid_discover_tests(${TEST_NAME} PROPERTIES LABELS "qbmm\;eqmom\;low_mach\;slip"
+      ENVIRONMENT "SIMPLEFLUID_ALGEBRAIC_SLIP_EXPECTED_RANKS=1")
+    foreach(ranks IN ITEMS 2 4)
+      set(test "LowMachQbmmAlgebraicSlip_${ranks}procs")
+      simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
+        LABELS "mpi;qbmm;eqmom;low_mach;slip;empty_rank" TIMEOUT 180)
+      if(TEST "${test}")
+        set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_ALGEBRAIC_SLIP_EXPECTED_RANKS=${ranks}")
+      endif()
+    endforeach()
   elseif(TEST_NAME STREQUAL "testLowMachEqmomPlanarCelata2007")
     simplefluid_discover_tests(${TEST_NAME}
       PROPERTIES LABELS "qbmm\;eqmom\;ale\;low_mach\;slip\;restart\;conservation"

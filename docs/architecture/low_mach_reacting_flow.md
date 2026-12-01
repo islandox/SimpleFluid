@@ -488,6 +488,15 @@ at the recovered common gas temperature. `EqmomSlipSample` now carries that
 temperature as a trailing field. Rebuild compiled C++ consumers of the sample
 layout together with the library.
 
+The unified algebraic provider can apply Richardson–Zaki correction to an
+EQMOM sample or family. The kinetic adapter supplies the recovered family EOS
+volume divided by its bulk volume at the start of each substep, including on
+moving meshes. It rejects a nonphysical fraction outside \([0,1)\) before the
+callback. The family evaluator uses the caller-supplied bulk volume, and the
+collective populator uses the native cell volume. `EqmomSlipSample` carries
+`gas_volume_fraction` as a trailing field. Rebuild compiled sample-layout
+consumers with the library.
+
 The family evaluator and collective drift populator use the recovered EOS gas
 volume and mass. `VolumeMean` uses volume per bubble and `SauterMean` uses the
 weighted spherical area of the recovered quadrature. The populator can enforce

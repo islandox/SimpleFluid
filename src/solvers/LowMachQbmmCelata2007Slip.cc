@@ -57,64 +57,17 @@ void validate_liquid(const Celata2007QbmmLiquidProperties& liquid)
     }
 }
 
-double liquid_density(const QbmmNodeSlipInput& input, const SpeciesCatalog& catalog)
-{
-    const auto species = catalog.species();
-    const auto& concentrations = input.carrier_liquid_concentration_mol_per_m3;
-    require(input.catalog_fingerprint == catalog.fingerprint() && concentrations &&
-                concentrations->size() == species.size(),
-        "Celata2007 needs a physical carrier-liquid concentration row in the bound catalog.");
-    binary64::Sum density;
-    for (std::size_t s = 0; s < species.size(); ++s)
-    {
-        const double amount = (*concentrations)[s];
-        require(std::isfinite(amount) && amount >= 0., "Celata2007 liquid concentration is invalid.");
-        density.append(binary64::product_terms({amount, species[s].molarMass}));
-    }
-    require(positive(density.value()), "Celata2007 carrier-liquid density must be finite and positive.");
-    return density.value();
-}
-
 Celata2007SlipEvaluation evaluate_qbmm(const QbmmNodeSlipInput& input, const SpeciesCatalog& catalog,
     const Celata2007QbmmLiquidProperties& liquid, const Celata2007SlipOptions& options, double rho_g)
 {
     require(positive(input.temperature_K), "Celata2007 QBMM needs positive finite gas temperature.");
-    const double rho_l = liquid_density(input, catalog);
+    const double rho_l = celata2007_detail::liquid_density(input, catalog);
     const double mu_l =
         std::holds_alternative<double>(liquid.mu_l) ? std::get<double>(liquid.mu_l) : std::get<1>(liquid.mu_l)(input);
     const double sigma = std::holds_alternative<double>(liquid.sigma)
                              ? std::get<double>(liquid.sigma)
                              : std::get<1>(liquid.sigma)->evaluate(input.temperature_K).sigma_N_per_m;
     return celata2007_detail::evaluate(input.diameter_m * .5, rho_l, rho_g, mu_l, sigma, options);
-}
-
-struct PhaseGeometry
-{
-    double mass = 0, volume = 0;
-};
-
-PhaseGeometry phase_geometry(const PhaseThermalState& phase, const SpeciesCatalog& catalog)
-{
-    require(phase.thermodynamics && phase.thermodynamics->catalog().fingerprint() == catalog.fingerprint() &&
-                phase.moles.size() == catalog.species().size(),
-        "Celata2007 phase EOS and catalog differ.");
-    binary64::Sum mass, amount;
-    for (std::size_t s = 0; s < phase.moles.size(); ++s)
-    {
-        const double moles = phase.moles[s];
-        require(std::isfinite(moles) && moles >= 0., "Celata2007 phase stock is invalid.");
-        amount += moles;
-        mass.append(binary64::product_terms({moles, catalog.species()[s].molarMass}));
-    }
-    if (amount.value() == 0.)
-        return {};
-    require(positive(amount.value()) && positive(mass.value()), "Celata2007 phase inventory is unrepresentable.");
-    std::vector<double> fraction;
-    fraction.reserve(phase.moles.size());
-    for (double moles : phase.moles)
-        fraction.push_back(moles / amount.value());
-    const auto point = phase.thermodynamics->evaluate(phase.temperature, phase.absolute_pressure, fraction);
-    return {mass.value(), binary64::product({mass.value()}, point.density)};
 }
 
 bool impermeable(const EqmomMesh& mesh, LO face, std::string_view top_boundary)
@@ -141,6 +94,69 @@ bool exactly_tangent(vec3<double> area, vec3<double> velocity)
 
 namespace celata2007_detail
 {
+double liquid_density(const QbmmNodeSlipInput& input, const SpeciesCatalog& catalog)
+{
+    const auto species = catalog.species();
+    const auto& concentrations = input.carrier_liquid_concentration_mol_per_m3;
+    require(input.catalog_fingerprint == catalog.fingerprint() && concentrations &&
+                concentrations->size() == species.size(),
+        "Celata2007 needs a physical carrier-liquid concentration row in the bound catalog.");
+    binary64::Sum density;
+    for (std::size_t s = 0; s < species.size(); ++s)
+    {
+        const double amount = (*concentrations)[s];
+        require(std::isfinite(amount) && amount >= 0., "Celata2007 liquid concentration is invalid.");
+        density.append(binary64::product_terms({amount, species[s].molarMass}));
+    }
+    require(positive(density.value()), "Celata2007 carrier-liquid density must be finite and positive.");
+    return density.value();
+}
+
+double qbmm_atom_density(const QbmmNodeSlipInput& input)
+{
+    require(positive(input.mass_kg_per_bubble) && positive(input.diameter_m) && positive(input.count),
+        "Celata2007 needs an occupied QMOM atom with finite positive mass, diameter and count.");
+    int exponent = 0;
+    const double diameter = input.diameter_m;
+    const auto density =
+        binary64::normalized_ratio({6., input.mass_kg_per_bubble}, {pi, diameter, diameter, diameter}, exponent);
+    const double rho_g = binary64::checked_scale(density.value(), exponent);
+    require(positive(rho_g), "Celata2007 QMOM atom density is unrepresentable.");
+    if (const auto* node = input.capillary_node)
+    {
+        const double area = binary64::product({pi, diameter, diameter});
+        require(positive(node->density_kg_per_m3) && positive(node->area_m2) &&
+                    binary64::close(node->density_kg_per_m3, rho_g, qbmm_reconstruction_tolerance) &&
+                    binary64::close(node->area_m2, area, qbmm_reconstruction_tolerance),
+            "Celata2007 QMOM atom diameter conflicts with capillary geometry.");
+    }
+    return rho_g;
+}
+
+PhaseGeometry phase_geometry(const PhaseThermalState& phase, const SpeciesCatalog& catalog)
+{
+    require(phase.thermodynamics && phase.thermodynamics->catalog().fingerprint() == catalog.fingerprint() &&
+                phase.moles.size() == catalog.species().size(),
+        "Celata2007 phase EOS and catalog differ.");
+    binary64::Sum mass, amount;
+    for (std::size_t s = 0; s < phase.moles.size(); ++s)
+    {
+        const double moles = phase.moles[s];
+        require(std::isfinite(moles) && moles >= 0., "Celata2007 phase stock is invalid.");
+        amount += moles;
+        mass.append(binary64::product_terms({moles, catalog.species()[s].molarMass}));
+    }
+    if (amount.value() == 0.)
+        return {};
+    require(positive(amount.value()) && positive(mass.value()), "Celata2007 phase inventory is unrepresentable.");
+    std::vector<double> fraction;
+    fraction.reserve(phase.moles.size());
+    for (double moles : phase.moles)
+        fraction.push_back(moles / amount.value());
+    const auto point = phase.thermodynamics->evaluate(phase.temperature, phase.absolute_pressure, fraction);
+    return {mass.value(), binary64::product({mass.value()}, point.density)};
+}
+
 void validate_options(const Celata2007SlipOptions& options)
 {
     require(finite(options.gravity_m_per_s2) && std::isfinite(magnitude(options.gravity_m_per_s2)),
@@ -306,23 +322,7 @@ Celata2007SlipEvaluation evaluate_celata2007_qbmm_node_slip(const QbmmNodeSlipIn
     const SpeciesCatalog& catalog, const Celata2007QbmmLiquidProperties& liquid, const Celata2007SlipOptions& options)
 {
     validate_liquid(liquid);
-    require(positive(input.mass_kg_per_bubble) && positive(input.diameter_m) && positive(input.count),
-        "Celata2007 needs an occupied QMOM atom with finite positive mass, diameter and count.");
-    int exponent = 0;
-    const double diameter = input.diameter_m;
-    const auto density =
-        binary64::normalized_ratio({6., input.mass_kg_per_bubble}, {pi, diameter, diameter, diameter}, exponent);
-    const double rho_g = binary64::checked_scale(density.value(), exponent);
-    require(positive(rho_g), "Celata2007 QMOM atom density is unrepresentable.");
-    if (const auto* node = input.capillary_node)
-    {
-        const double area = binary64::product({pi, diameter, diameter});
-        require(positive(node->density_kg_per_m3) && positive(node->area_m2) &&
-                    binary64::close(node->density_kg_per_m3, rho_g, qbmm_reconstruction_tolerance) &&
-                    binary64::close(node->area_m2, area, qbmm_reconstruction_tolerance),
-            "Celata2007 QMOM atom diameter conflicts with capillary geometry.");
-    }
-    return evaluate_qbmm(input, catalog, liquid, options, rho_g);
+    return evaluate_qbmm(input, catalog, liquid, options, celata2007_detail::qbmm_atom_density(input));
 }
 
 std::shared_ptr<const QbmmNodeSlipLaw> make_celata2007_qbmm_node_slip_law(std::shared_ptr<const SpeciesCatalog> catalog,
@@ -408,7 +408,7 @@ Celata2007SlipEvaluation evaluate_celata2007_qbmm_family_slip(const Flow::CellSt
         }
         else
         {
-            volume = phase_geometry(physical, catalog).volume;
+            volume = celata2007_detail::phase_geometry(physical, catalog).volume;
             if (p == phase)
                 geometry = qbmm_geometry(family, view, bulk_volume_m3, binary64::product({volume}, phase_mass));
         }
@@ -418,7 +418,7 @@ Celata2007SlipEvaluation evaluate_celata2007_qbmm_family_slip(const Flow::CellSt
     }
     require(liquid_phase.has_value(), "Celata2007 occupied QMOM family needs a carrier-liquid phase.");
     const auto& carrier = cell.phases[*liquid_phase];
-    const auto physical_liquid = phase_geometry(carrier, catalog);
+    const auto physical_liquid = celata2007_detail::phase_geometry(carrier, catalog);
     const auto concentration = qbmm_phase_concentrations(carrier.moles, physical_liquid.volume);
     const auto gas_concentration = qbmm_phase_concentrations(donor.moles, phase_volume);
     const double radius = celata2007_detail::family_radius(phase_volume,
