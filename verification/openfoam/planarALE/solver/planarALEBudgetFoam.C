@@ -149,12 +149,18 @@ int main(int argc, char* argv[])
             exactT += 2*b/(a+std::sqrt(a*a-4*beta*b));
         }
         scalar volume = 0, mass = 0, energy = 0, gcl = 0, temperatureError = 0;
-        long double energyAccumulator=0;
+        // Preserve cell energy contributions through the local sum before MPI reduction.
+        double energyHigh = 0, energyCompensation = 0;
         forAll(cellMass, celli)
         {
             volume += mesh.V()[celli];
             mass += rhoCp[celli]/cp*mesh.V()[celli];
-            energyAccumulator+=static_cast<long double>(rhoCp[celli])*mesh.V()[celli]*T[celli];
+            const double cellEnergy = static_cast<double>(rhoCp[celli])*mesh.V()[celli]*T[celli];
+            const double nextEnergy = energyHigh + cellEnergy;
+            energyCompensation += std::abs(energyHigh) >= std::abs(cellEnergy)
+                ? (energyHigh - nextEnergy) + cellEnergy
+                : (cellEnergy - nextEnergy) + energyHigh;
+            energyHigh = nextEnergy;
             const scalar z = mesh.C()[celli].z();
             const auto c=mesh.C()[celli];
             const label ix=grid.interval(grid.x,c.x()),iy=grid.interval(grid.y,c.y());
@@ -169,7 +175,7 @@ int main(int argc, char* argv[])
             temperatureError = max(temperatureError,
                 std::isfinite(error) ? mag(error) : std::numeric_limits<scalar>::infinity());
         }
-        energy=scalar(energyAccumulator);
+        energy = scalar(energyHigh + energyCompensation);
         reduce(volume, sumOp<scalar>());
         reduce(mass, sumOp<scalar>());
         reduce(energy, sumOp<scalar>());

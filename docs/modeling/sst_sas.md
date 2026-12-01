@@ -60,10 +60,12 @@ cross-diffusion/buoyancy splitting remain intact.
 The H_U=0 limit is evaluated analytically: P=0. There is **no curvature epsilon**
 with an implicit length or time scale. The equivalent computation
 `sqrt(S2)/Lvk = min(H_U/kappa, sqrt(S2)/Lvk_grid)` avoids 0/0 and overflow from
-forming a large L/Lvk ratio. Intermediate algebra uses long double and rejects
-unrepresentable finite-state results instead of turning invalid state into a
-plausible source. Unbounded or unrepresentably large diagnostic flow/selected lengths are encoded as the
-largest finite `real_t`; this encoding never enters the source calculation.
+forming a large L/Lvk ratio. The intermediate algebra uses binary64 fused
+multiply-add (FMA) and power-of-two scaling to form products and compare the
+production, damping, and timestep cap. Required finite results outside the
+representable range are rejected. Unbounded or unrepresentably large diagnostic
+flow and selected lengths use the largest finite `real_t` as their display
+value. The source calculation uses the scaled operands directly.
 Affine roundoff curvature gives quadratically small production, without a
 regularization-driven activation. Nonfinite state, inadmissible coefficients,
 B<=0, nonpositive volumes/filter widths/timesteps are errors.

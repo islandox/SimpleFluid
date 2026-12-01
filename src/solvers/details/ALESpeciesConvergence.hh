@@ -26,7 +26,7 @@ struct ConvergenceEntry
 /** Only the six source operands contribute. Physical escape is a separate event.
  * A binary64 rounded nonnegative operand has relative representation uncertainty
  * at most u/(1-u), u=epsilon/2. One epsilon per reported operand conservatively
- * encloses that uncertainty; compensated long-double sums retain its scale.
+ * encloses that uncertainty; compensated binary64 sums retain its scale.
  * Both signs must be present: an uncancelled tiny source gets no allowance.
  * This is an arithmetic comparison allowance, never an inventory/source edit.
  */
