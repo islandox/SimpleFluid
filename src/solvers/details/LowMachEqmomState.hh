@@ -98,6 +98,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportSample
     EqmomSecondaryPoint point;
     double radius_m = 0, volume_m3 = 0, internal_energy_J = 0, absolute_pressure_pa = 0; ///< Per bubble.
     double temperature_K = 0;
+    double gas_volume_fraction = 0;
 };
 
 struct SIMPLEFLUID_SOLVERS_LOCAL EqmomRecoveredCell
@@ -112,6 +113,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomRecoveredCell
     const EqmomFamilyCellState& reference, std::span<const double> expanded, double work_volume);
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL EqmomRecoveredCell recover_eqmom_cell(
     const EqmomTransportFieldState& fields, const EqmomFamilyCellState& cell);
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL double eqmom_gas_volume_fraction(double eos_volume, double bulk_volume);
 
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL int checked_eqmom_count(std::size_t size);
 SIMPLEFLUID_SOLVERS_LOCAL void sum_eqmom_budget(

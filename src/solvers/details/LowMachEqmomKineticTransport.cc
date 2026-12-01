@@ -636,14 +636,17 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
                     const auto& stock = result.state.cells[c];
                     auto& donor = local[c];
                     donor.bulk_volume = geometry.volume(static_cast<LO>(c));
-                    donor.samples = recover_eqmom_cell(result.state, stock).samples;
+                    auto recovered = recover_eqmom_cell(result.state, stock);
+                    const double gas_fraction = eqmom_gas_volume_fraction(recovered.volume_m3, donor.bulk_volume);
+                    donor.samples = std::move(recovered.samples);
                     donor.slips.resize(donor.samples.size());
                     require(donor.samples.size() <= layout->max_quadrature_points,
                         "EQMOM kinetic recovery exceeds the schema quadrature width.");
                     local_capacity = std::max(local_capacity, checked_eqmom_count(donor.samples.size()));
                     for (size_t i = 0; i < donor.samples.size(); ++i)
                     {
-                        const auto& sample = donor.samples[i];
+                        auto& sample = donor.samples[i];
+                        sample.gas_volume_fraction = gas_fraction;
                         donor.slips[i] =
                             options.slip ? options.slip(sample, stock) : stock.drift_velocity.value_or(Vector{});
                         for (size_t axis = 0; axis < dimensions; ++axis)

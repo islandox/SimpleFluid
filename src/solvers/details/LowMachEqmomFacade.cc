@@ -200,8 +200,9 @@ SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportResult transport(const EqmomFaceField& c
                 {
                     auto native = cell;
                     const auto public_state = public_cell(std::move(native));
-                    return options.slip({sample.point, sample.radius_m, sample.volume_m3, sample.internal_energy_J,
-                                            sample.absolute_pressure_pa, sample.temperature_K},
+                    return options.slip(
+                        {sample.point, sample.radius_m, sample.volume_m3, sample.internal_energy_J,
+                            sample.absolute_pressure_pa, sample.temperature_K, sample.gas_volume_fraction},
                         public_state);
                 };
             else if (!options.use_supplied_drift)
