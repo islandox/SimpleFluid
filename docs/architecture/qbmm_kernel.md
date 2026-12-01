@@ -421,6 +421,25 @@ range. `RejectOutside` enforces that range. At zero gravity the node metadata
 retains the diameter as a report-only range, and no experimental gate is
 applied. The standalone node evaluator returns the full correlation diagnostics.
 
+`solvers/LowMachQbmmAlgebraicSlip.hh` supplies the same node and family
+interfaces for a configurable drag model. Stokes uses its closed-form terminal
+speed and reports its range for terminal Reynolds number at most one.
+Schiller–Naumann uses the larger of sphere drag and the constant Newton drag
+coefficient 0.44. The constant branch extends the solve above the experimental
+range, which ends at terminal Reynolds number 1000. Tomiyama (1998) requires
+surface tension and reports applicability for the selected contamination state
+using terminal Reynolds, Eotvos and Morton numbers. Stokes and Schiller–Naumann
+can operate without surface tension. The unified Celata mode retains the
+existing Celata terminal solution.
+
+Richardson–Zaki is an optional correction after the terminal solve. Its
+default relative-velocity mode uses the exponent \(n-1\). Direct-exponent mode
+uses \(n\). The configured or Reynolds-dependent exponent cannot amplify slip.
+Both modes use the total physical gas EOS volume divided by the cell bulk
+volume. The optional void cap participates in the applicability gate.
+Diagnostics report the terminal and corrected speeds separately and retain the
+terminal Reynolds, Eotvos and Morton numbers.
+
 The default `Velocity::SharedCarrier` (also named `ZeroSlip`) requires zero drift.
 Set `Options::qbmm_model.velocity` to `QbmmModelOptions::Velocity::SuppliedPhaseSlip`
 and initialize `CellState::drift_velocity` in m/s, in physical phase order. The field is

@@ -355,6 +355,17 @@ EqmomFamilyCellState commit_eqmom_cell(const EqmomTransportFieldState& fields, c
     return result;
 }
 
+double eqmom_gas_volume_fraction(double eos_volume, double bulk_volume)
+{
+    require(std::isfinite(bulk_volume) && bulk_volume > 0., "EQMOM stage bulk volume must be finite and positive.");
+    require(std::isfinite(eos_volume) && eos_volume >= 0. && eos_volume < bulk_volume,
+        "EQMOM donor EOS gas volume fraction must be in [0, 1).");
+    const double fraction = eos_volume / bulk_volume;
+    require(fraction < 1. && (eos_volume == 0. || fraction > 0.),
+        "EQMOM donor EOS gas volume fraction is outside the representable interval.");
+    return fraction;
+}
+
 int checked_eqmom_count(std::size_t size)
 {
     require(size <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
