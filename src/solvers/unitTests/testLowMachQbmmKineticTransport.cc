@@ -3,7 +3,6 @@
 #include "QbmmKineticTestSupport.hh"
 #include "solvers/details/LowMachQbmmKineticTransport.hh"
 #include "utils/testing_environment.hh"
-#include "utils/testing_long_double.hh"
 
 #include <cmath>
 #include <iostream>
@@ -418,7 +417,6 @@ TEST(LowMachQbmmKineticTransportTest, ReservationRoundsDownWhenTheSweptProductTi
 
 TEST(LowMachQbmmKineticTransportTest, SubnormalReservationRateChoosesTheLargestSafeDuration)
 {
-    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     // The donor stock is deliberately large so even the smallest swept fraction has
     // a material-volume packet that passes the transport representation gate.
     Operator op(mesh({0., 4., 8.}), 8.);
@@ -642,32 +640,48 @@ TEST(LowMachQbmmKineticTransportTest, SubnormalThetaRoundingKeepsPhysicalSlipAnd
 
 TEST(LowMachQbmmKineticTransportTest, SubnormalSubstepSurvivesAnOutgoingRateBeyondBinary64)
 {
-    constexpr double width = 0x1p-20, rate = 0x1p1010, atom_count = 0x1p-32;
+    constexpr double width = 0x1p-20, rate = 0x1p1010;
     constexpr double h = 0x1p-1031, dt = 2. * h;
-    Operator op(mesh({0., width, 2. * width}), 8.);
-    record_ownership(*op.grid, 2);
-    const auto opts = options(op.species, [](const auto&) { return std::array{0., 0., 0.}; }, op.bounds, .5, 2);
-    op.fill(
-        opts,
-        [](auto x)
-        {
-            return x.x < width ? R::QbmmMomentBlock{atom_count, atom_count, atom_count, atom_count}
-                               : R::QbmmMomentBlock{};
-        },
-        [](auto) { return 1.; });
-    for (const auto face : op.carrier.owned_face_ids())
-        if (op.grid->is_interior_face(face))
-            op.carrier.set_owned_value(face, rate * op.grid->face_area_vector(face).x);
-    Flow::State candidate;
-    const auto result = op.advance(opts, candidate, dt);
-    EXPECT_EQ(std::fpclassify(h), FP_SUBNORMAL);
-    EXPECT_EQ(result.substep_durations, (std::vector{h, h}));
-    EXPECT_EQ(result.maximum_cfl, .5);
-    for (size_t c = 0; c < candidate.cells.size(); ++c)
+    // At the smaller stock the integrated pressure coefficient underflows,
+    // but its time average and the directly transported volume both fit.
+    for (const double atom_count : {0x1p-32, 0x1p-66})
     {
-        const bool donor = op.grid->cell_centroid(static_cast<LO>(c)).x < width;
-        const double expected = (donor ? .25 : .75) * atom_count;
-        EXPECT_EQ(stock(candidate.cells[c]), (R::QbmmMomentBlock{expected, expected, expected, expected}));
+        SCOPED_TRACE(atom_count);
+        Operator op(mesh({0., width, 2. * width}), 8.);
+        record_ownership(*op.grid, 2);
+        const auto opts = options(op.species, [](const auto&) { return std::array{0., 0., 0.}; }, op.bounds, .5, 2);
+        op.fill(
+            opts,
+            [=](auto x)
+            {
+                return x.x < width ? R::QbmmMomentBlock{atom_count, atom_count, atom_count, atom_count}
+                                   : R::QbmmMomentBlock{};
+            },
+            [](auto) { return 1.; });
+        for (const auto face : op.carrier.owned_face_ids())
+            if (op.grid->is_interior_face(face))
+                op.carrier.set_owned_value(face, rate * op.grid->face_area_vector(face).x);
+        Flow::State candidate;
+        const auto result = op.advance(opts, candidate, dt);
+        EXPECT_EQ(std::fpclassify(h), FP_SUBNORMAL);
+        EXPECT_EQ(result.substep_durations, (std::vector{h, h}));
+        EXPECT_EQ(result.maximum_cfl, .5);
+        op.interior_flux(result,
+            [&](auto, const auto& packet, const auto& normal)
+            {
+                // The two donor stocks are N and N/2. The time-averaged
+                // occupied fraction is therefore (3/4)*N/(8*width).
+                const double theta = .75 * atom_count / (8. * width);
+                EXPECT_EQ(packet.kinetic->theta, theta);
+                EXPECT_EQ(normal.x * packet.material_volume_flux, theta * rate);
+                EXPECT_EQ(packet.kinetic->pressure_rounding_flux, 0.);
+            });
+        for (size_t c = 0; c < candidate.cells.size(); ++c)
+        {
+            const bool donor = op.grid->cell_centroid(static_cast<LO>(c)).x < width;
+            const double expected = (donor ? .25 : .75) * atom_count;
+            EXPECT_EQ(stock(candidate.cells[c]), (R::QbmmMomentBlock{expected, expected, expected, expected}));
+        }
     }
 }
 

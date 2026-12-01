@@ -4,6 +4,7 @@
 #include "utils/testing_environment.hh"
 
 #include <Teuchos_DefaultComm.hpp>
+#include <limits>
 #include <map>
 
 namespace
@@ -549,6 +550,26 @@ TEST(ReactingMixtureQbmmSubstepping, EmptyStagesPreservePredecessorAndTinySigned
             EXPECT_THROW(R::qbmm_detail::replay_source_event_moments(corrupted, changes), std::invalid_argument);
         }
     }
+}
+
+TEST(ReactingMixtureQbmmSubstepping, ReplayRejectsGrossMomentRoundedToWrongSubnormal)
+{
+    constexpr double unit = std::numeric_limits<double>::denorm_min();
+    R::QbmmEventReceipt event;
+    event.kind = R::QbmmEventKind::Birth;
+    event.products = {{1, 0x1p-358}};
+    event.gross_created = {1, 0x1p-358, 0x1p-716, unit};
+    event.moment_change = event.gross_created;
+
+    std::array<R::qbmm_detail::SourceReceiptSum, 2> changes{};
+    ASSERT_NO_THROW(R::qbmm_detail::replay_source_event_moments(event, changes));
+    EXPECT_EQ(changes[1].value(), unit);
+
+    // The exact third moment is 1.5 units, so the rounded receipt loses one third.
+    event.products[0].count = 1.5;
+    event.gross_created = {1.5, 0x1.8p-358, 0x1.8p-716, 2 * unit};
+    event.moment_change = event.gross_created;
+    EXPECT_THROW(R::qbmm_detail::replay_source_event_moments(event, changes), std::invalid_argument);
 }
 
 TEST(ReactingMixtureQbmmSubstepping, CrossStageCancellationPreservesSubUlpCountSpeciesAndShapeChanges)

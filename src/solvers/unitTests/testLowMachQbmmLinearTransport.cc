@@ -6,7 +6,6 @@
 #include "geometry/mesh/SemiStructuredXY_Z.hh"
 #include "solvers/details/LowMachQbmmLinearTransport.hh"
 #include "utils/testing_environment.hh"
-#include "utils/testing_long_double.hh"
 
 #include <cmath>
 #include <cstdlib>
@@ -856,7 +855,6 @@ TEST(LowMachQbmmLinearTransportTest, TvdMcReturnsEntireTinyPacketExactlyInEither
 
 TEST(LowMachQbmmLinearTransportTest, TvdMcReturnsPacketWhenOnlyHalfItsThirdMomentUnderflows)
 {
-    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     // The stage transfer H3=2^-1074 is representable. Its half-stage receipt
     // is not. Count, both species, mass, signed energy, volume, and H2 are normal.
     const double m = std::ldexp(1., -330), dt = std::ldexp(1., -84);

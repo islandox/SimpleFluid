@@ -3,6 +3,7 @@
  */
 #pragma once
 #include "equations/QbmmBulkGasPool.hh"
+#include "equations/details/QbmmArithmetic.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 #include "solvers/details/LowMachQbmmExplicitTransport.hh"
 #include "solvers/details/LowMachSourceStage.hh"
@@ -351,15 +352,35 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_sources(
     }
 }
 
-SIMPLEFLUID_SOLVERS_LOCAL inline void validate_raw_value(long double actual, long double expected, const char* message)
+SIMPLEFLUID_SOLVERS_LOCAL inline void validate_raw_value(double actual, double expected, const char* message)
 {
-    require(std::isfinite(actual) && std::isfinite(expected) && (actual == 0) == (expected == 0) &&
-                std::abs(actual - expected) <=
-                    qbmm_reconstruction_tolerance * std::max(std::abs(actual), std::abs(expected)),
-        message);
+    require((actual == 0) == (expected == 0) && close(actual, expected), message);
 }
 
-using SourceReceiptSum = SimpleFluid::detail::CompensatedSum<long double>;
+using SourceReceiptSum = SimpleFluid::detail::CompensatedSum<double>;
+
+/** Read a wide ABI receipt or a legacy raw inventory component without erasing any of its residual. */
+SIMPLEFLUID_SOLVERS_LOCAL inline std::array<double, 2> split_source_storage(long double stored, const char* message)
+{
+    constexpr double maximum = std::numeric_limits<double>::max();
+    require(std::isfinite(stored) && stored >= -maximum && stored <= maximum, message);
+    const double high = static_cast<double>(stored);
+    const auto residual = stored - high;
+    const double low = static_cast<double>(residual);
+    require(low == residual, message);
+    return {high, low};
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL inline double source_receipt_number(long double stored)
+{
+    return split_source_storage(stored, "QBMM receipt value cannot be represented in binary64.")[0];
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL inline double finite_source_number(double value)
+{
+    require(std::isfinite(value), "QBMM source number is not finite.");
+    return value;
+}
 
 struct SourceReceiptEndpoint
 {
@@ -378,8 +399,9 @@ struct SourceReceiptGross
     {
         for (const auto& allocation : event.transfers)
         {
-            (allocation.into_family ? incoming_mass : outgoing_mass) +=
-                source_stage_detail::mass(allocation.transfer.moles, catalog);
+            auto& mass = allocation.into_family ? incoming_mass : outgoing_mass;
+            for (size_t s = 0; s < allocation.transfer.moles.size(); ++s)
+                mass.append(product_terms({allocation.transfer.moles[s], catalog.species()[s].molarMass}));
             if (const auto* reservoir = std::get_if<QbmmReservoirExchange>(&allocation.transfer.counterpart))
             {
                 const std::array channels{
@@ -391,35 +413,34 @@ struct SourceReceiptGross
         switch (event.kind)
         {
             case QbmmEventKind::Birth:
-                births += event.gross_created[0];
+                births += source_receipt_number(event.gross_created[0]);
                 break;
             case QbmmEventKind::Disappearance:
-                deaths += event.gross_consumed[0];
+                deaths += source_receipt_number(event.gross_consumed[0]);
                 break;
             case QbmmEventKind::Coalescence:
-                coalescence_pairs += event.gross_created[0];
+                coalescence_pairs += source_receipt_number(event.gross_created[0]);
                 break;
             case QbmmEventKind::Breakup:
-                breakup_parents += event.gross_consumed[0];
+                breakup_parents += source_receipt_number(event.gross_consumed[0]);
                 break;
             case QbmmEventKind::Growth:
             case QbmmEventKind::Shrinkage:
                 break;
         }
-        produced_H2 += event.gross_created[2];
-        consumed_H2 += event.gross_consumed[2];
-        produced_H3 += event.gross_created[3];
-        consumed_H3 += event.gross_consumed[3];
+        produced_H2 += source_receipt_number(event.gross_created[2]);
+        consumed_H2 += source_receipt_number(event.gross_consumed[2]);
+        produced_H3 += source_receipt_number(event.gross_created[3]);
+        consumed_H3 += source_receipt_number(event.gross_consumed[3]);
     }
 
     void append(std::vector<double>& row) const
     {
         const auto append_gross = [&](const SourceReceiptSum& sum)
         {
-            const double narrowed = static_cast<double>(sum.value());
-            require(narrowed >= 0, "QBMM gross activity must be nonnegative.");
-            validate_raw_value(narrowed, sum.value(), "QBMM gross activity is not representable.");
-            row.push_back(narrowed);
+            const double value = sum.value();
+            require(std::isfinite(value) && value >= 0, "QBMM gross activity must be finite and nonnegative.");
+            row.push_back(value);
         };
         for (const auto& sum : {births, deaths, coalescence_pairs, breakup_parents, incoming_mass, outgoing_mass,
                  produced_H2, consumed_H2, produced_H3, consumed_H3})
@@ -443,14 +464,6 @@ struct SIMPLEFLUID_SOLVERS_LOCAL SourceReceiptReplay
     }
 };
 
-SIMPLEFLUID_SOLVERS_LOCAL inline QbmmEventMoments source_atom_moments(long double count, double size)
-{
-    QbmmEventMoments moments{count};
-    for (size_t i = 1; i < moments.size(); ++i)
-        moments[i] = moments[i - 1] * size;
-    return moments;
-}
-
 /** Reconstruct the gross moments and signed shape evidence used across accepted stages. */
 SIMPLEFLUID_SOLVERS_LOCAL inline void replay_source_event_moments(
     const QbmmEventReceipt& event, std::array<SourceReceiptSum, 2>& changes)
@@ -459,54 +472,75 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void replay_source_event_moments(
     const bool use_atoms = event.kind == QbmmEventKind::Birth || event.kind == QbmmEventKind::Breakup;
     for (const auto& donor : event.donors)
     {
-        const auto moments = source_atom_moments(donor.atom.count, donor.atom.mass_over_scale);
+        const auto moments = atom_terms(donor.atom.count, donor.atom.mass_over_scale);
         for (size_t k = 0; k < moments.size(); ++k)
         {
-            consumed[k] += moments[k];
-            signed_moments[k] += -moments[k];
+            consumed[k].append(moments[k]);
+            for (const double part : moments[k].components())
+                signed_moments[k] += -part;
         }
         if (use_atoms)
             for (size_t k = 0; k < changes.size(); ++k)
-                changes[k] += -moments[k + 2];
+                for (const double part : moments[k + 2].components())
+                    changes[k] += -part;
     }
     for (const auto& product : event.products)
     {
-        const auto moments = source_atom_moments(product.count, product.mass_over_scale);
+        const auto moments = atom_terms(product.count, product.mass_over_scale);
         for (size_t k = 0; k < moments.size(); ++k)
         {
-            created[k] += moments[k];
-            signed_moments[k] += moments[k];
+            created[k].append(moments[k]);
+            signed_moments[k].append(moments[k]);
         }
         if (use_atoms)
             for (size_t k = 0; k < changes.size(); ++k)
-                changes[k] += moments[k + 2];
+                changes[k].append(moments[k + 2]);
     }
     for (size_t k = 0; k < signed_moments.size(); ++k)
     {
         require(consumed[k].value() >= 0 && created[k].value() >= 0, "QBMM gross atom moments must be nonnegative.");
-        validate_raw_value(event.gross_consumed[k], consumed[k].value(), "QBMM gross donor moments differ.");
-        validate_raw_value(event.gross_created[k], created[k].value(), "QBMM gross product moments differ.");
-        const auto scale = std::max(consumed[k].value(), created[k].value());
-        require(std::isfinite(event.moment_change[k]) && std::abs(event.moment_change[k] - signed_moments[k].value()) <=
-                                                             qbmm_reconstruction_tolerance * scale,
+        validate_raw_value(
+            source_receipt_number(event.gross_consumed[k]), consumed[k].value(), "QBMM gross donor moments differ.");
+        validate_raw_value(
+            source_receipt_number(event.gross_created[k]), created[k].value(), "QBMM gross product moments differ.");
+        const double scale = std::max(consumed[k].value(), created[k].value());
+        auto discrepancy = signed_moments[k];
+        discrepancy += -source_receipt_number(event.moment_change[k]);
+        const double error = std::abs(discrepancy.value());
+        require(error == 0 || (scale > 0 && error / scale <= qbmm_reconstruction_tolerance),
             "QBMM signed event moments disagree with the supplied atom allocations.");
     }
     if (use_atoms)
         return;
 
-    std::array<long double, 2> shape_change{signed_moments[2].value(), signed_moments[3].value()};
+    std::array<double, 2> shape_change{signed_moments[2].value(), signed_moments[3].value()};
     if (event.kind == QbmmEventKind::Growth || event.kind == QbmmEventKind::Shrinkage)
     {
         require(event.donors.size() == 1 && event.products.size() == 1,
             "QBMM resizing requires one donor and one product.");
         const auto& donor = event.donors.front().atom;
         const auto& product = event.products.front();
-        const long double a = donor.mass_over_scale, b = product.mass_over_scale;
+        const double a = donor.mass_over_scale, b = product.mass_over_scale;
         require(donor.count == product.count && (event.kind == QbmmEventKind::Growth ? b > a : b < a),
             "QBMM resizing must preserve count and change size in the specified direction.");
-        const long double dm = (b - a) * donor.count;
-        const auto left = dm * a, right = dm * b;
-        shape_change = {left + right, left * a + left * b + right * b};
+        // Factor out the size difference before cancellation. Normalize the
+        // size polynomial only when its own unweighted value may leave range.
+        const double difference = b - a, sum = a + b;
+        if (std::isnormal(a * a) && std::isnormal(b * b) && std::isfinite(std::fma(b, sum, a * a)))
+        {
+            SourceReceiptSum squares;
+            squares.append(product_terms({a, a}));
+            squares.append(product_terms({a, b}));
+            squares.append(product_terms({b, b}));
+            shape_change = {qbmm_detail::product({donor.count, difference, sum}),
+                qbmm_detail::product({donor.count, difference, squares.value()})};
+        }
+        else
+        {
+            const double size = std::max(a, b), ratio = std::min(a, b) / size;
+            shape_change = {qbmm_detail::product({donor.count, difference, size, 1 + ratio}),
+                qbmm_detail::product({donor.count, difference, size, size, std::fma(ratio, ratio, 1 + ratio)})};
+        }
     }
     else if (event.kind == QbmmEventKind::Coalescence)
     {
@@ -515,16 +549,16 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void replay_source_event_moments(
         const auto& first = event.donors.front().atom;
         const auto& second = event.donors.back().atom;
         const auto& product = event.products.front();
-        const long double a = first.mass_over_scale, b = second.mass_over_scale;
-        require(first.count == product.count && second.count == product.count &&
-                    static_cast<double>(a + b) == product.mass_over_scale,
+        const double a = first.mass_over_scale, b = second.mass_over_scale;
+        require(first.count == product.count && second.count == product.count && a + b == product.mass_over_scale,
             "QBMM coalescence must preserve pair count and combine both donor masses.");
-        const long double cross = (first.count * a) * b;
-        shape_change = {2 * cross, 3 * (cross * a + cross * b)};
+        shape_change = {qbmm_detail::product({first.count, a, b, 2}),
+            qbmm_detail::product({first.count, a, b, product.mass_over_scale, 3})};
     }
     for (size_t k = 0; k < changes.size(); ++k)
     {
-        validate_raw_value(event.moment_change[k + 2], shape_change[k], "QBMM signed event shape change differs.");
+        validate_raw_value(source_receipt_number(event.moment_change[k + 2]), shape_change[k],
+            "QBMM signed event shape change differs.");
         changes[k] += shape_change[k];
     }
 }
@@ -584,6 +618,13 @@ SIMPLEFLUID_SOLVERS_LOCAL inline SourceReceiptSum replay_source_substep(const Qb
     std::array<SourceReceiptSum, 2> remaining;
     std::array<SourceReceiptSum, 2> shape_changes;
     SourceReceiptSum count, represented_count, H1, H2, H3;
+    const auto append_moments = [&](double weight, double size)
+    {
+        const auto moments = atom_terms(weight, size);
+        H1.append(moments[1]);
+        H2.append(moments[2]);
+        H3.append(moments[3]);
+    };
     count += initial.count;
     auto margins = substepped && !pool ? replay.species_stocks : std::vector<SourceReceiptSum>{};
     auto& donor_stocks = pool ? replay.species_stocks : margins;
@@ -604,11 +645,11 @@ SIMPLEFLUID_SOLVERS_LOCAL inline SourceReceiptSum replay_source_substep(const Qb
                         donor.atom.mass_over_scale == pre.atoms[donor.index].mass_over_scale &&
                         std::isfinite(donor.atom.count) && donor.atom.count > 0,
                 "QBMM event donor differs from the substep predecessor quadrature.");
-            remaining[donor.index] += -static_cast<long double>(donor.atom.count);
+            remaining[donor.index] += -donor.atom.count;
             const auto retained = remaining[donor.index].value();
             require(std::isfinite(retained) && retained >= 0,
                 "QBMM source overdraws an original donor count.");
-            count += -static_cast<long double>(donor.atom.count);
+            count += -donor.atom.count;
         }
         for (const auto& product : event.products)
         {
@@ -616,11 +657,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline SourceReceiptSum replay_source_substep(const Qb
                         product.mass_over_scale > 0,
                 "QBMM event product requires finite positive count and size.");
             count += product.count;
-            const auto mass = static_cast<long double>(product.count) * product.mass_over_scale;
-            H1 += mass;
-            const auto sized = mass * product.mass_over_scale;
-            H2 += sized;
-            H3 += sized * product.mass_over_scale;
+            append_moments(product.count, product.mass_over_scale);
         }
         SourceReceiptSum material_change;
         for (const auto& allocation : event.transfers)
@@ -630,7 +667,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline SourceReceiptSum replay_source_substep(const Qb
             for (size_t s = 0; s < moles.size(); ++s)
             {
                 require(std::isfinite(moles[s]) && moles[s] >= 0, "QBMM event material transfer is invalid.");
-                const long double change = allocation.into_family ? moles[s] : -static_cast<long double>(moles[s]);
+                const double change = allocation.into_family ? moles[s] : -moles[s];
                 replay.species_changes[s] += change;
                 if (substepped && !pool)
                     replay.species_stocks[s] += change;
@@ -647,15 +684,15 @@ SIMPLEFLUID_SOLVERS_LOCAL inline SourceReceiptSum replay_source_substep(const Qb
                 validate_source_transfer(allocation, family, event.kind, pool);
                 const auto mass = family.scaled_mass(moles);
                 require(mass > 0, "QBMM event material transfer must have positive mass.");
-                material_change += allocation.into_family ? mass : -static_cast<long double>(mass);
+                material_change += allocation.into_family ? mass : -mass;
             }
         }
         if (substepped)
         {
             replay_source_event_moments(event, shape_changes);
-            validate_raw_value(event.material_mass_change_over_scale, material_change.value(),
+            validate_raw_value(source_receipt_number(event.material_mass_change_over_scale), material_change.value(),
                 "QBMM event material mass differs from the signed raw moles.");
-            validate_raw_value(event.moment_change[1], material_change.value(),
+            validate_raw_value(source_receipt_number(event.moment_change[1]), material_change.value(),
                 "QBMM event atom mass change differs from the signed raw moles.");
         }
         replay.gross.add(event, family.catalog());
@@ -670,14 +707,10 @@ SIMPLEFLUID_SOLVERS_LOCAL inline SourceReceiptSum replay_source_substep(const Qb
 
     for (size_t i = 0; i < pre.active_atoms; ++i)
     {
-        const long double size = pre.atoms[i].mass_over_scale;
-        const auto retained = remaining[i].value();
-        represented_count += static_cast<double>(retained);
-        const auto mass = retained * size;
-        H1 += mass;
-        const auto sized = mass * size;
-        H2 += sized;
-        H3 += sized * size;
+        const double retained = remaining[i].value();
+        represented_count += retained;
+        if (retained > 0)
+            append_moments(retained, pre.atoms[i].mass_over_scale);
     }
 
     validate_raw_value(final.shape.H2, H2.value(), "QBMM constructive H2 disagrees with raw atoms.");
@@ -687,8 +720,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline SourceReceiptSum replay_source_substep(const Qb
         for (size_t s = 0; s < final.moles.size(); ++s)
         {
             const auto stock = replay.species_stocks[s].value();
-            require(std::isfinite(stock) && stock >= 0 && static_cast<double>(stock) == final.moles[s] &&
-                        (stock == 0) == (final.moles[s] == 0),
+            require(std::isfinite(stock) && stock >= 0 && stock == final.moles[s],
                 "QBMM substep species endpoint differs from the sequential raw transfers.");
         }
         validate_raw_value(
@@ -704,11 +736,11 @@ SIMPLEFLUID_SOLVERS_LOCAL inline SourceReceiptSum replay_source_substep(const Qb
     for (const auto& event : events)
         for (const auto& product : event.products)
             represented_count += product.count;
-    if (represented_count.value() < .5L * initial.count)
+    if (represented_count.value() < initial.count / 2)
         count = represented_count;
     validate_raw_value(final.count, count.value(), "QBMM constructive count disagrees with raw atoms.");
     // Keep the compensation through subtraction to recover changes below the stored count's ULP.
-    count += -static_cast<long double>(initial.count);
+    count += -initial.count;
     return count;
 }
 
@@ -736,9 +768,9 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_source_receipt(const QbmmPopulati
     validate_packet(initial.count, number_change, final.count);
     validate_packet(initial.shape.H2, shape_change.H2, final.shape.H2);
     validate_packet(initial.shape.H3, shape_change.H3, final.shape.H3);
-    validate_raw_value(shape_change.H2, static_cast<long double>(final.shape.H2) - initial.shape.H2,
+    validate_raw_value(shape_change.H2, final.shape.H2 - initial.shape.H2,
         "QBMM signed H2 packet disagrees with the constructive delta.");
-    validate_raw_value(shape_change.H3, static_cast<long double>(final.shape.H3) - initial.shape.H3,
+    validate_raw_value(shape_change.H3, final.shape.H3 - initial.shape.H3,
         "QBMM signed H3 packet disagrees with the constructive delta.");
 
     SourceReceiptReplay replay(initial.moles);
@@ -778,7 +810,8 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_source_receipt(const QbmmPopulati
         validate_raw_value(number_change, count_change.value(),
             "QBMM signed count packet disagrees with the chronological event receipts.");
         for (size_t k = 0; k < replay.event_shape_change.size(); ++k)
-            validate_raw_value(receipt.event_shape_change[k], replay.event_shape_change[k].value(),
+            validate_raw_value(source_receipt_number(receipt.event_shape_change[k]),
+                replay.event_shape_change[k].value(),
                 "QBMM signed event shape change differs from the chronological event receipts.");
     }
     for (size_t s = 0; s < species; ++s)

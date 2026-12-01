@@ -1264,12 +1264,13 @@ std::vector<Solver::QbmmFaceFlux> LowMachMixtureSolver::Implementation::transpor
     auto block = transport_consistency_detail::enforce_block(mesh, old_amount, phase_flux, dt, amount, *system.matrix,
         *system.rhs, options.linear, options.conservation_relative_tolerance, species, ale,
         qbmm_block_workspaces[phase]);
-    std::array<long double, 2> local_h1{}, global_h1{};
+    std::array<double, 2> local_h1{}, global_h1{};
+    std::array<double, 1> local_h1_unit{}, global_h1_unit{};
+    std::array<qbmm_detail::StockBudget, 1> h1_budget;
     collective_detail::collective_local_validation(*mesh, "Native represented QBMM transport block",
         [&]
         {
             const auto& family = *options.qbmm_families[phase];
-            detail::CompensatedSum<long double> defect, magnitude;
             for (size_t c = 0; c < cells; ++c)
             {
                 auto& cell = candidate.cells[c];
@@ -1278,11 +1279,9 @@ std::vector<Solver::QbmmFaceFlux> LowMachMixtureSolver::Implementation::transpor
                 cell.phase_numbers[phase] = amount[species][c];
                 cell.qbmm_shape[phase] = QbmmShapeState{amount[species + 1][c], amount[species + 2][c]};
                 cell.phases[phase].internal_energy = amount[species + 3][c];
-                const long double old_h1 = family.scaled_mass(previous.cells[c].phases[phase].moles);
-                const long double new_h1 = family.scaled_mass(cell.phases[phase].moles);
-                defect += new_h1 - old_h1;
-                magnitude += old_h1;
-                magnitude += new_h1;
+                const double old_h1 = family.scaled_mass(previous.cells[c].phases[phase].moles);
+                const double new_h1 = family.scaled_mass(cell.phases[phase].moles);
+                h1_budget[0].add({new_h1, -old_h1});
             }
             // No source/thermodynamic callback may see a split or unrealizable block.
             qbmm_detail::validate_transport(options, candidate);
@@ -1324,11 +1323,11 @@ std::vector<Solver::QbmmFaceFlux> LowMachMixtureSolver::Implementation::transpor
                           absent == (packet.shape_flux.H3 == 0),
                     "QBMM canonical material and moment face packet presence differs.");
             }
-            local_h1 = {defect.value(), magnitude.value()};
         });
     const auto comm = mesh->owned_cell_map()->getComm();
-    transport_consistency_detail::sum_qbmm_budget(*comm, local_h1, global_h1);
-    check(source_stage_detail::normalized(global_h1[0], global_h1[1],
+    transport_consistency_detail::sum_qbmm_stock_budgets(
+        *comm, h1_budget, local_h1_unit, global_h1_unit, local_h1, global_h1);
+    check(qbmm_detail::budget_error(global_h1[0], global_h1[1],
               transport_consistency_detail::qbmm_closed_budget_tolerance(comm->getSize())) <= 1,
         "QBMM transport fails its closed derived H1 budget.");
     statistics.transport_consistency_refinements += block.sweeps;
@@ -4119,42 +4118,26 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
         for (size_t a = 0; a < qbmm_families.size(); ++a)
             if (qbmm_families[a])
             {
-                std::array<long double, 4> local{}, global{};
+                std::array<double, 4> local{}, global{};
+                std::array<double, 2> local_units{}, global_units{};
+                std::array<qbmm_detail::StockBudget, 2> shape_budget;
                 collective_detail::collective_local_validation(mesh, "QBMM final physical shape-budget operands",
                     [&]
                     {
-                        std::array<detail::CompensatedSum<long double>, 2> defect, magnitude;
                         for (size_t c = 0; c < nc; ++c)
                         {
                             const auto old_shape = *accepted.cells[c].qbmm_shape[a];
                             const auto new_shape = *trial.cells[c].qbmm_shape[a];
                             const auto source_shape = source_stage_detail::shape_packet(sources, c, a);
-                            const std::array<double, 2> old{old_shape.H2, old_shape.H3},
-                                now{new_shape.H2, new_shape.H3}, delta{source_shape.H2, source_shape.H3};
-                            for (size_t k = 0; k < 2; ++k)
-                            {
-                                detail::CompensatedSum<long double> cell_defect;
-                                cell_defect += now[k];
-                                cell_defect += -static_cast<long double>(old[k]);
-                                cell_defect += -static_cast<long double>(delta[k]);
-                                defect[k] += cell_defect.value();
-                                magnitude[k] += std::abs(static_cast<long double>(now[k]));
-                                magnitude[k] += std::abs(static_cast<long double>(old[k]));
-                                magnitude[k] += std::abs(static_cast<long double>(delta[k]));
-                            }
-                        }
-                        for (size_t k = 0; k < 2; ++k)
-                        {
-                            local[k] = defect[k].value();
-                            local[2 + k] = magnitude[k].value();
-                            check(std::isfinite(local[k]) && std::isfinite(local[2 + k]),
-                                "QBMM final physical shape-budget overflow.");
+                            shape_budget[0].add({new_shape.H2, -old_shape.H2, -source_shape.H2});
+                            shape_budget[1].add({new_shape.H3, -old_shape.H3, -source_shape.H3});
                         }
                     });
-                transport_consistency_detail::sum_qbmm_budget(*mesh.owned_cell_map()->getComm(), local, global);
+                transport_consistency_detail::sum_qbmm_stock_budgets(
+                    *mesh.owned_cell_map()->getComm(), shape_budget, local_units, global_units, local, global);
                 for (size_t k = 0; k < 2; ++k)
-                    check(source_stage_detail::normalized(
-                              global[k], global[2 + k], d->options.conservation_relative_tolerance) <= 1,
+                    check(qbmm_detail::budget_error(
+                              global[2 * k], global[2 * k + 1], d->options.conservation_relative_tolerance) <= 1,
                         "Low-Mach physical QBMM shape/source budget failed.");
             }
         for (size_t a = 0; a < np; ++a)

@@ -61,12 +61,11 @@ SIMPLEFLUID_SOLVERS_LOCAL inline PoolGross pool_gross(const QbmmBulkGasPoolBindi
                             {
                                 const double amount = allocation.transfer.moles[s];
                                 row[offset + 1 + s] += amount;
-                                row[offset + ns + 1] += static_cast<long double>(amount) * catalog.species()[s].molarMass;
+                                row[offset + ns + 1].append(product_terms({amount, catalog.species()[s].molarMass}));
                             }
-                            const long double H2 = static_cast<long double>(atom.count) * atom.mass_over_scale *
-                                                   atom.mass_over_scale;
-                            row[offset + ns + 2] += H2;
-                            row[offset + ns + 3] += H2 * atom.mass_over_scale;
+                            const auto moments = atom_terms(atom.count, atom.mass_over_scale);
+                            row[offset + ns + 2].append(moments[2]);
+                            row[offset + ns + 3].append(moments[3]);
                         }
                 }
                 require(!transferred || (thermal && thermal->cells[c].material_tail.paired_stage),
@@ -80,19 +79,22 @@ SIMPLEFLUID_SOLVERS_LOCAL inline PoolGross pool_gross(const QbmmBulkGasPoolBindi
                         if (slot.donor != pool.phase_index() && slot.recipient != pool.phase_index())
                             continue;
                         const size_t direction = slot.donor == pool.phase_index() ? 1 : 0;
-                        require(std::isfinite(event.carried_energy), "QBMM pool carried enthalpy must be finite.");
-                        row[direction * stride + ns + 4 + (event.carried_energy < 0)] +=
-                            std::abs(event.carried_energy);
-                        signed_energy[direction] += event.carried_energy;
+                        const auto parts = split_source_storage(
+                            event.carried_energy, "QBMM pool carried enthalpy cannot be represented in binary64.");
+                        const bool negative = parts[0] < 0;
+                        for (const double part : parts)
+                        {
+                            row[direction * stride + ns + 4 + negative] += negative ? -part : part;
+                            signed_energy[direction] += part;
+                        }
                     }
                 auto& values = result.rows[c];
                 values.resize(width);
                 for (size_t i = 0; i < width; ++i)
                 {
-                    const auto raw = row[i].value();
-                    values[i] = static_cast<double>(raw);
-                    validate_raw_value(values[i], raw, "QBMM pool gross packet is not representable.");
-                    require(values[i] >= 0, "QBMM pool gross packet must be nonnegative.");
+                    values[i] = row[i].value();
+                    require(std::isfinite(values[i]) && values[i] >= 0,
+                        "QBMM pool gross packet must be finite and nonnegative.");
                     total[i].append(row[i]);
                 }
             }
@@ -100,17 +102,13 @@ SIMPLEFLUID_SOLVERS_LOCAL inline PoolGross pool_gross(const QbmmBulkGasPoolBindi
             global.resize(width);
             for (size_t i = 0; i < width; ++i)
             {
-                local[i] = static_cast<double>(total[i].value());
-                validate_raw_value(local[i], total[i].value(), "QBMM pool local diagnostic is not representable.");
+                local[i] = finite_source_number(total[i].value());
             }
             for (auto& direction : result.totals.directions)
                 direction.species_moles.resize(ns);
             for (size_t d = 0; d < signed_energy.size(); ++d)
             {
-                const auto raw = signed_energy[d].value();
-                local_energy[d] = static_cast<double>(raw);
-                require(std::isfinite(raw) && std::isfinite(local_energy[d]),
-                    "QBMM signed local pool enthalpy is not representable.");
+                local_energy[d] = finite_source_number(signed_energy[d].value());
             }
         });
     const auto comm = mesh.owned_cell_map()->getComm();
