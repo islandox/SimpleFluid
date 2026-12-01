@@ -10,6 +10,7 @@
  */
 
 #include "geometry/BoundaryLayerMeshFactory.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 
 #include <algorithm>
 #include <array>
@@ -25,6 +26,14 @@ namespace
 {
 
 using Spec = BoundaryLayerMeshFactory::BoundaryLayerSpec;
+namespace B64 = detail::binary64;
+
+void grow_width(B64::Sum& width, double ratio)
+{
+    if (B64::multiply(width, ratio))
+        return;
+    width = B64::product_terms({width.value(), ratio});
+}
 
 /**
  * @brief Sum the cell widths in a geometric boundary-layer stack.
@@ -32,25 +41,26 @@ using Spec = BoundaryLayerMeshFactory::BoundaryLayerSpec;
  * @return Total stack thickness, or zero for a null specification.
  * @throws std::invalid_argument If the accumulated thickness is not finite.
  */
-long double layer_thickness(const Spec* spec)
+B64::Sum layer_thickness(const Spec* spec)
 {
+    B64::Sum thickness;
     if (spec == nullptr)
     {
-        return 0.0L;
+        return thickness;
     }
 
-    long double thickness = 0.0L;
-    long double width = spec->first_cell_height;
+    auto width = B64::Sum::from_components(spec->first_cell_height, 0);
     for (size_t layer = 0; layer < spec->count; ++layer)
     {
-        thickness += width;
-        width *= spec->growth_ratio;
-        if (!std::isfinite(thickness) || !std::isfinite(width))
+        thickness.append(width);
+        if (!std::isfinite(thickness.value()) || !std::isfinite(width.value()))
         {
             throw std::invalid_argument(
                 "Boundary-layer stack thickness is not finite for "
                 + spec->boundary_name + ".");
         }
+        if (layer + 1 < spec->count)
+            grow_width(width, spec->growth_ratio);
     }
     return thickness;
 }
@@ -245,12 +255,16 @@ ArrReal BoundaryLayerMeshFactory::refine_edges(
 
     const auto lower_bound = input_edges.front();
     const auto upper_bound = input_edges.back();
-    const auto domain_width =
-        static_cast<long double>(upper_bound) - lower_bound;
+    B64::Sum domain;
+    domain += upper_bound;
+    domain += -lower_bound;
+    const auto domain_width = domain.value();
     const auto lower_thickness = layer_thickness(lower);
     const auto upper_thickness = layer_thickness(upper);
-    if (!(domain_width > 0.0L)
-        || lower_thickness + upper_thickness >= domain_width)
+    for (const auto* thickness : {&lower_thickness, &upper_thickness})
+        for (const auto part : thickness->components())
+            domain += -part;
+    if (!(domain.value() > 0.0))
     {
         throw std::invalid_argument(
             "Boundary-layer stacks overlap on " + coordinate_name + ".");
@@ -283,22 +297,24 @@ ArrReal BoundaryLayerMeshFactory::refine_edges(
     append_edge(lower_bound);
     if (lower != nullptr)
     {
-        long double position = lower_bound;
-        long double width = lower->first_cell_height;
+        auto position = B64::Sum::from_components(lower_bound, 0);
+        auto width = B64::Sum::from_components(lower->first_cell_height, 0);
         for (size_t layer = 0; layer < lower->count; ++layer)
         {
-            position += width;
-            append_edge(static_cast<real_t>(position));
-            width *= lower->growth_ratio;
+            position.append(width);
+            append_edge(position.value());
+            if (layer + 1 < lower->count)
+                grow_width(width, lower->growth_ratio);
         }
     }
 
-    const auto lower_interface =
-        static_cast<real_t>(static_cast<long double>(lower_bound)
-                          + lower_thickness);
-    const auto upper_interface =
-        static_cast<real_t>(static_cast<long double>(upper_bound)
-                          - upper_thickness);
+    auto lower_front = B64::Sum::from_components(lower_bound, 0);
+    lower_front.append(lower_thickness);
+    auto upper_front = B64::Sum::from_components(upper_bound, 0);
+    for (const double part : upper_thickness.components())
+        upper_front += -part;
+    const auto lower_interface = lower_front.value();
+    const auto upper_interface = upper_front.value();
     for (size_t edge = 1; edge + 1 < input_edges.size(); ++edge)
     {
         if (input_edges[edge] > lower_interface + tolerance
@@ -311,20 +327,21 @@ ArrReal BoundaryLayerMeshFactory::refine_edges(
     if (upper != nullptr)
     {
         append_edge(upper_interface);
-        ArrReal widths;
+        Arr<B64::Sum> widths;
         widths.reserve(upper->count);
-        real_t width = upper->first_cell_height;
+        auto width = B64::Sum::from_components(upper->first_cell_height, 0);
         for (size_t layer = 0; layer < upper->count; ++layer)
         {
             widths.push_back(width);
-            width *= upper->growth_ratio;
+            if (layer + 1 < upper->count)
+                grow_width(width, upper->growth_ratio);
         }
 
-        long double position = upper_interface;
+        auto position = upper_front;
         for (auto iter = widths.rbegin(); iter != widths.rend(); ++iter)
         {
-            position += *iter;
-            append_edge(static_cast<real_t>(position));
+            position.append(*iter);
+            append_edge(position.value());
         }
         result.back() = upper_bound;
     }

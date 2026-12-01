@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <numbers>
 #include <vector>
 
@@ -136,4 +137,43 @@ TEST(RZAngularOverlapTest, RejectsUnsupportedGeometryAndReturnsZeroForEmptyCuts)
     EXPECT_EQ(Geometry::rz_angular_sector_volume(polygon, 0, 0.1, 0, 10, 0, 0.1, 1, 2), 0);
     EXPECT_EQ(Geometry::rz_angular_sector_volume(polygon, 0, 0.1, 0, 0.5, 0, 0.1, 0, 1), 0);
     EXPECT_EQ(Geometry::rz_angular_sector_volume(polygon, 0, 0.1, 3, 4, 0, 0.1, 0, 1), 0);
+}
+
+TEST(RZAngularOverlapTest, AdjacentApothemEndpointsHavePositiveStripVolume)
+{
+    const double hi = std::nextafter(1., 2.), half = .2;
+    const Polygon strip{{1., 0.}, {hi, 0.}, {hi, 1.}, {1., 1.}};
+    const double expected = (hi - 1.) * (hi + 1.) * std::tan(half);
+    EXPECT_DOUBLE_EQ(Geometry::rz_angular_volume(strip, -half, half), expected);
+    EXPECT_DOUBLE_EQ(Geometry::rz_angular_sector_volume(strip, -half, half, 0., 4., 0., 2. * pi, 0., 1.), expected);
+}
+
+TEST(RZAngularOverlapTest, AdjacentApothemTriangleSurvivesANearlyTangentialCircle)
+{
+    const double hi = std::nextafter(1., 2.), width = hi - 1.;
+    const Polygon triangle{{1., 0.}, {hi, 0.}, {hi, 1.}};
+    // In local apothem x, the unit-height squeeze has height x/width.
+    // The leading cap integral is 2*sqrt(2)/width times the integral
+    // of x*sqrt(width-x) from zero to width. Its relative omitted term
+    // is O(width) because sqrt(hi^2-a^2) factors at a=hi.
+    const double expected = (8. / 15.) * width * std::sqrt(2. * width);
+    const double actual = Geometry::rz_angular_sector_volume(triangle, -.2, .2, 0., hi, -.2, .2, 0., 1.);
+    EXPECT_NEAR(actual, expected, 32 * std::numeric_limits<double>::epsilon() * expected);
+}
+
+TEST(RZAngularOverlapTest, AdjacentCylinderRadiiRetainTheirAnnularArea)
+{
+    const double hi = std::nextafter(1., 2.);
+    const Polygon box{{-2., -2.}, {2., -2.}, {2., 2.}, {-2., 2.}};
+    const auto expected = pi * (hi - 1.) * (hi + 1.);
+    EXPECT_DOUBLE_EQ(Geometry::polygon_sector_area(box, 1., hi, 0., 2. * pi), expected);
+    EXPECT_DOUBLE_EQ(Geometry::polygon_sector_area(box, 1., hi, -.2, .4), expected * (.4 / (2. * pi)));
+}
+
+TEST(RZAngularOverlapTest, PolygonWedgeRetainsWidthBelowTheStartingAnglesUlp)
+{
+    const Polygon box{{-2., -2.}, {2., -2.}, {2., 2.}, {-2., 2.}};
+    const double width = 1e-18;
+    const double area = Geometry::polygon_sector_area(box, 1., 1.5, 1., width);
+    EXPECT_DOUBLE_EQ(area, .5 * (1.5 - 1.) * (1.5 + 1.) * width);
 }

@@ -6,7 +6,7 @@
 #include "equations/CollectiveValidation.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 #include "solvers/details/LowMachSourceStage.hh"
-#include "utils/CompensatedSum.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <array>
@@ -26,7 +26,7 @@ using Flow = LowMachMixtureSolver;
 using LO = Flow::Pack::local_ordinal_type;
 using Scalar = Flow::Traits::scalar_cell_type;
 using Face = Flow::Traits::scalar_face_type;
-using Sum = SimpleFluid::detail::CompensatedSum<long double>;
+using detail::binary64::Sum;
 enum class Quantity
 {
     Species,
@@ -39,30 +39,221 @@ struct Result
     int refinements = 0;
     double initial_residual = 0, final_residual = 0;
 };
-SIMPLEFLUID_SOLVERS_LOCAL inline double narrow(long double value)
-{
-    const double result = static_cast<double>(value);
-    if (!std::isfinite(value) || !std::isfinite(result) || (value != 0 && result == 0))
-        throw std::invalid_argument("Low-Mach transport packet is nonfinite or unrepresentable.");
-    return result;
-}
-
-SIMPLEFLUID_SOLVERS_LOCAL inline void require_transport_roundoff(double rounded, long double value, const char* message)
-{
-    if (value == 0 ||
-        std::abs((static_cast<long double>(rounded) - value) / value) > std::numeric_limits<double>::epsilon())
-        throw std::invalid_argument(message);
-}
-
 SIMPLEFLUID_SOLVERS_LOCAL inline double donor_packet(double phi, double trace, bool require_relative_roundoff = false)
 {
     const double packet = phi * trace;
     if (!std::isfinite(packet) || (phi != 0 && trace != 0 && packet == 0))
         throw std::invalid_argument("Canonical transport face packet is not representable.");
     if (require_relative_roundoff && std::fpclassify(packet) == FP_SUBNORMAL)
-        require_transport_roundoff(
-            packet, static_cast<long double>(phi) * trace, "QBMM canonical face packet loses relative precision.");
+        return detail::binary64::product({phi, trace}, 1., std::numeric_limits<double>::epsilon());
     return packet;
+}
+
+// Zero contributes no exponent bound. The finite inputs to the range
+// fallback have binary64 exponents, so adding their bounds cannot overflow int.
+inline constexpr int zero_exponent = -4096;
+SIMPLEFLUID_SOLVERS_LOCAL inline int exponent(double value)
+{
+    int result;
+    std::frexp(value, &result);
+    return value == 0 ? zero_exponent : result;
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL inline double represented_quotient(
+    const Sum& numerator, const Sum& denominator, int exponent_delta = 0)
+{
+    const double divisor = denominator.value();
+    const double amount = numerator.value();
+    if (!(divisor > 0) || !std::isfinite(divisor) || !std::isfinite(amount))
+        throw std::invalid_argument("Monotone transport row is not finitely representable.");
+    const double estimate = amount / divisor;
+    const auto [num_high, num_low] = numerator.components();
+    const auto [den_high, den_low] = denominator.components();
+    double quotient = estimate;
+    if (std::isnormal(estimate))
+    {
+        Sum defect;
+        defect += std::fma(-estimate, den_high, num_high);
+        defect += num_low;
+        detail::binary64::append_product(defect, -estimate, den_low);
+        quotient += defect.value() / divisor;
+    }
+    const double result = std::scalbn(quotient, exponent_delta);
+    if (!std::isfinite(result) || (amount != 0 && result == 0))
+        throw std::invalid_argument("Low-Mach transport packet is nonfinite or unrepresentable.");
+    return result;
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL inline double backward_euler_update(
+    double before, const Sum& incoming, const Sum& outgoing, double duration, double volume, int rate_exponent = 0)
+{
+    if (incoming.value() == 0 && outgoing.value() == 0)
+        return before;
+    Sum numerator, denominator;
+    if (rate_exponent == 0)
+    {
+        numerator += before;
+        denominator += volume;
+        for (const double part : incoming.components())
+            detail::binary64::append_product(numerator, duration, part);
+        for (const double part : outgoing.components())
+            detail::binary64::append_product(denominator, duration, part);
+        if (std::isfinite(numerator.value()) && std::isfinite(denominator.value()) &&
+            (incoming.value() == 0 || std::isnormal(duration * incoming.value())) &&
+            (outgoing.value() == 0 || std::isnormal(duration * outgoing.value())))
+        {
+            // Keep the usual result in its natural extensive units.
+            int volume_exponent;
+            const double volume_mantissa = std::frexp(volume, &volume_exponent);
+            const double direct = numerator.value() / denominator.value();
+            if (std::isnormal(direct) && std::isnormal(direct * volume))
+            {
+                Sum scaled_numerator;
+                for (const double part : numerator.components())
+                    detail::binary64::append_product(scaled_numerator, part, volume_mantissa);
+                if (std::isfinite(scaled_numerator.value()) &&
+                    std::isnormal(scaled_numerator.value() / denominator.value()))
+                    return represented_quotient(scaled_numerator, denominator, volume_exponent);
+            }
+        }
+    }
+
+    // Evaluate (old+dt*incoming)*V/(V+dt*outgoing) with independently
+    // normalized numerator and denominator before restoring their exponent.
+    const int duration_exponent = exponent(duration);
+    const int numerator_exponent =
+        std::max(exponent(before), duration_exponent + rate_exponent + exponent(incoming.value()));
+    const int denominator_exponent =
+        std::max(exponent(volume), duration_exponent + rate_exponent + exponent(outgoing.value()));
+    int volume_exponent;
+    const double volume_mantissa = std::frexp(volume, &volume_exponent);
+    numerator = {};
+    denominator = {};
+    numerator += std::scalbn(before, -numerator_exponent);
+    denominator += std::scalbn(volume, -denominator_exponent);
+    for (const double part : incoming.components())
+        detail::binary64::append_scaled_product(numerator, duration, part, rate_exponent - numerator_exponent);
+    for (const double part : outgoing.components())
+        detail::binary64::append_scaled_product(denominator, duration, part, rate_exponent - denominator_exponent);
+    Sum weighted;
+    for (const double part : numerator.components())
+        detail::binary64::append_product(weighted, part, volume_mantissa);
+    return represented_quotient(weighted, denominator, numerator_exponent + volume_exponent - denominator_exponent);
+}
+
+template<class PacketAt>
+double repair_row(const Flow::Mesh& mesh, LO cell, double before, const Sum& incoming, const Sum& outgoing,
+    double duration, double volume, const Face& phase_flux, PacketAt packet_at)
+{
+    if (std::isfinite(incoming.value()) && std::isfinite(outgoing.value()))
+        return backward_euler_update(before, incoming, outgoing, duration, volume);
+
+    // At least one rate sum overflowed. Revisit the original oriented packets
+    // in one common power-of-two unit before forming the finite BE quotient.
+    double maximum = 0;
+    const auto relevant_rate = [&](LO face)
+    {
+        const double sign = mesh.owner_cell(face) == cell ? 1. : -1.;
+        const double phi = sign * phase_flux.local_value(face);
+        return std::pair{phi < 0, phi < 0 ? -sign * packet_at(face) : phi};
+    };
+    for (const LO face : mesh.faces(cell))
+        maximum = std::max(maximum, std::abs(relevant_rate(face).second));
+    const int scale = exponent(maximum);
+    Sum normalized_incoming, normalized_outgoing;
+    for (const LO face : mesh.faces(cell))
+    {
+        const auto [is_incoming, rate] = relevant_rate(face);
+        (is_incoming ? normalized_incoming : normalized_outgoing) += std::scalbn(rate, -scale);
+    }
+    return backward_euler_update(before, normalized_incoming, normalized_outgoing, duration, volume, scale);
+}
+
+template<class VisitEntries> double stored_residual(double rhs, VisitEntries visit)
+{
+    Sum residual;
+    residual += rhs;
+    bool range = false;
+    visit(
+        [&](double value, double unknown)
+        {
+            const double product = value * unknown;
+            range |= value != 0 && unknown != 0 && !std::isnormal(product);
+            detail::binary64::append_product(residual, -value, unknown);
+        });
+    const double direct = residual.value();
+    if (!range && std::isfinite(direct))
+        return direct;
+    int scale = exponent(rhs);
+    visit([&](double value, double unknown) { scale = std::max(scale, exponent(value) + exponent(unknown)); });
+    residual = {};
+    Sum remaining;
+    const double scaled_rhs = std::scalbn(rhs, -scale);
+    if (std::isnormal(scaled_rhs))
+        residual += scaled_rhs;
+    else
+        remaining += rhs;
+    visit(
+        [&](double value, double unknown)
+        {
+            if (exponent(value) + exponent(unknown) - scale < std::numeric_limits<double>::min_exponent)
+                detail::binary64::append_product(remaining, -value, unknown);
+            else
+                detail::binary64::append_scaled_product(residual, -value, unknown, -scale);
+        });
+    const auto [high, correction] = residual.components();
+    const double raw_high = std::scalbn(high, scale), raw_correction = std::scalbn(correction, scale);
+    // Large normalized components can cancel before they fit in physical units.
+    if (std::isfinite(raw_high) && std::isfinite(raw_correction))
+    {
+        remaining += raw_high;
+        remaining += raw_correction;
+    }
+    else
+        remaining += std::scalbn(residual.value(), scale);
+    return remaining.value();
+}
+
+template<class VisitPackets>
+double transport_balance_error(double now, double before, double duration, double tolerance, VisitPackets visit)
+{
+    const auto evaluate = [&](int scale)
+    {
+        Sum defect, magnitude;
+        const auto stock = [&](double value)
+        {
+            defect += std::scalbn(value, -scale);
+            magnitude += std::scalbn(std::abs(value), -scale);
+        };
+        stock(now);
+        stock(-before);
+        bool range = false;
+        const auto add = [&](double rate)
+        {
+            if (scale == 0)
+            {
+                const double packet = duration * rate;
+                range |= rate != 0 && !std::isnormal(packet);
+                detail::binary64::append_product(defect, duration, rate);
+                detail::binary64::append_product(magnitude, duration, std::abs(rate));
+            }
+            else
+            {
+                detail::binary64::append_scaled_product(defect, duration, rate, -scale);
+                detail::binary64::append_scaled_product(magnitude, duration, std::abs(rate), -scale);
+            }
+        };
+        visit(add);
+        return std::pair{source_stage_detail::normalized(defect.value(), magnitude.value(), tolerance),
+            range || !std::isfinite(magnitude.value()) || std::fpclassify(magnitude.value()) == FP_SUBNORMAL};
+    };
+    const auto [error, range] = evaluate(0);
+    if (!range)
+        return error;
+    double max_packet = 0.;
+    visit([&](double rate) { max_packet = std::max(max_packet, std::abs(rate)); });
+    const int scale = std::max({exponent(now), exponent(before), exponent(duration) + exponent(max_packet)});
+    return evaluate(scale).first;
 }
 
 SIMPLEFLUID_SOLVERS_LOCAL inline bool zero_transport_row(const Flow::Mesh& mesh, const Face& phase_flux, LO cell)
@@ -171,37 +362,34 @@ SIMPLEFLUID_SOLVERS_LOCAL inline Result enforce(const SP<const Flow::Mesh>& grid
                 for (size_t c = 0; c < amount.size(); ++c)
                 {
                     const LO cell = static_cast<LO>(c);
-                    Sum balance, magnitude;
-                    for (const LO face : mesh.faces(cell))
+                    bool collect = true;
+                    const auto visit = [&](const auto& append)
                     {
-                        const double sign = mesh.owner_cell(face) == cell ? 1. : -1.;
-                        const double phi = sign * phase_flux.local_value(face);
-                        const double packet = sign * packets.local_value(face);
-                        balance += static_cast<long double>(dt) * packet;
-                        magnitude += std::abs(static_cast<long double>(dt) * packet);
-                        if (phi < 0)
-                            incoming[c] += -static_cast<long double>(packet);
-                        else
-                            outgoing[c] += phi;
-                    }
-                    Sum defect;
-                    defect += amount[c];
-                    defect += -static_cast<long double>(old_amount[c]);
-                    defect += balance.value();
-                    const long double scale = std::abs(static_cast<long double>(amount[c])) +
-                                              std::abs(static_cast<long double>(old_amount[c])) + magnitude.value();
-                    double cell_error = source_stage_detail::normalized(defect.value(), scale, physical_tolerance);
+                        const bool reserve = std::exchange(collect, false);
+                        for (const LO face : mesh.faces(cell))
+                        {
+                            const double sign = mesh.owner_cell(face) == cell ? 1. : -1.;
+                            const double packet = sign * packets.local_value(face);
+                            if (reserve)
+                            {
+                                const double phi = sign * phase_flux.local_value(face);
+                                if (phi < 0)
+                                    incoming[c] += -packet;
+                                else
+                                    outgoing[c] += phi;
+                            }
+                            append(packet);
+                        }
+                    };
+                    double cell_error =
+                        transport_balance_error(amount[c], old_amount[c], dt, physical_tolerance, visit);
                     if (quantity == Quantity::Population)
                     {
-                        // Preserve the pre-existing independently ordered count-balance gate too.
-                        const long double flux =
-                            static_cast<long double>(dt) * FVM::cell_flux_balance(mesh, packets, cell);
-                        const long double count_defect = static_cast<long double>(amount[c]) - old_amount[c] + flux;
-                        cell_error = std::max(
-                            cell_error, source_stage_detail::normalized(count_defect,
-                                            std::abs(static_cast<long double>(amount[c])) +
-                                                std::abs(static_cast<long double>(old_amount[c])) + std::abs(flux),
-                                            physical_tolerance));
+                        // Keep the independently ordered native count-balance gate.
+                        const double flux = FVM::cell_flux_balance(mesh, packets, cell);
+                        cell_error =
+                            std::max(cell_error, transport_balance_error(amount[c], old_amount[c], dt,
+                                                     physical_tolerance, [&](const auto& append) { append(flux); }));
                     }
                     local_error = std::max(local_error, cell_error);
                 }
@@ -213,7 +401,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline Result enforce(const SP<const Flow::Mesh>& grid
         if (error <= 1)
         {
             // Recheck the actual final represented field against the ORIGINAL stored CRS/RHS.
-            // Extended row accumulation matches the existing Belos accurate-residual policy.
+            // Retain the product residual of each represented matrix coefficient.
             collective_detail::collective_local_validation(mesh, "Final local transport stored-CRS residual",
                 [&]
                 {
@@ -223,18 +411,19 @@ SIMPLEFLUID_SOLVERS_LOCAL inline Result enforce(const SP<const Flow::Mesh>& grid
                     auto r = residual->getDataNonConst(0);
                     for (size_t c = 0; c < amount.size(); ++c)
                     {
-                        Sum value;
-                        value += b[c];
-                        for (auto entry = local.graph.row_map(c); entry < local.graph.row_map(c + 1); ++entry)
-                        {
-                            const auto gid = columns->getGlobalElement(local.graph.entries(entry));
-                            const LO column = mesh.overlap_cell_map()->getLocalElement(gid);
-                            if (column < 0 || static_cast<size_t>(column) >= mesh.num_local_cells())
-                                throw std::invalid_argument(
-                                    "Transport CRS column is absent from the native overlap map.");
-                            value += -static_cast<long double>(local.values(entry)) * concentration.local_value(column);
-                        }
-                        r[c] = static_cast<double>(value.value());
+                        r[c] = stored_residual(b[c],
+                            [&](const auto& add)
+                            {
+                                for (auto entry = local.graph.row_map(c); entry < local.graph.row_map(c + 1); ++entry)
+                                {
+                                    const auto gid = columns->getGlobalElement(local.graph.entries(entry));
+                                    const LO column = mesh.overlap_cell_map()->getLocalElement(gid);
+                                    if (column < 0 || static_cast<size_t>(column) >= mesh.num_local_cells())
+                                        throw std::invalid_argument(
+                                            "Transport CRS column is absent from the native overlap map.");
+                                    add(local.values(entry), concentration.local_value(column));
+                                }
+                            });
                         if (!std::isfinite(r[c]))
                             throw std::invalid_argument("Final transport true residual is nonfinite.");
                     }
@@ -262,13 +451,8 @@ SIMPLEFLUID_SOLVERS_LOCAL inline Result enforce(const SP<const Flow::Mesh>& grid
             {
                 for (size_t c = 0; c < amount.size(); ++c)
                 {
-                    Sum numerator;
-                    numerator += old_amount[c];
-                    numerator += static_cast<long double>(dt) * incoming[c].value();
-                    const long double denominator = 1 + static_cast<long double>(dt) * outgoing[c].value() / volume(c);
-                    if (!(denominator > 0) || !std::isfinite(denominator))
-                        throw std::invalid_argument("Monotone transport row is not finitely representable.");
-                    amount[c] = narrow(numerator.value() / denominator);
+                    amount[c] = repair_row(mesh, static_cast<LO>(c), old_amount[c], incoming[c], outgoing[c], dt,
+                        volume(c), phase_flux, [&](LO face) { return packets.local_value(face); });
                     if (nonnegative && amount[c] < 0)
                         throw std::invalid_argument("Monotone transport update is negative.");
                 }
@@ -597,48 +781,33 @@ SIMPLEFLUID_SOLVERS_LOCAL inline BatchedResult enforce_batch(const SP<const Flow
                     for (std::size_t c = 0; c < nc; ++c)
                     {
                         const LO cell = static_cast<LO>(c);
-                        Sum balance, magnitude;
-                        double pop_flux_sum = 0.0;
-                        for (const LO face : mesh.faces(cell))
+                        bool collect = true;
+                        double pop_flux_sum = 0.;
+                        const auto visit = [&](const auto& append)
                         {
-                            const double sign = mesh.owner_cell(face) == cell ? 1.0 : -1.0;
-                            const double phi = sign * phase_flux.local_value(face);
-                            const double raw_packet = face_local[face];
-                            const double packet = sign * raw_packet;
-                            pop_flux_sum += packet;
-                            balance += static_cast<long double>(dt) * packet;
-                            magnitude += std::abs(static_cast<long double>(dt) * packet);
-                            if (phi < 0)
+                            const bool reserve = std::exchange(collect, false);
+                            for (const LO face : mesh.faces(cell))
                             {
-                                incoming[k][c] += -static_cast<long double>(packet);
+                                const double sign = mesh.owner_cell(face) == cell ? 1. : -1.;
+                                const double packet = sign * face_local[face];
+                                if (reserve)
+                                {
+                                    const double phi = sign * phase_flux.local_value(face);
+                                    pop_flux_sum += packet;
+                                    if (phi < 0)
+                                        incoming[k][c] += -packet;
+                                    else
+                                        outgoing[k][c] += phi;
+                                }
+                                append(packet);
                             }
-                            else
-                            {
-                                outgoing[k][c] += phi;
-                            }
-                        }
-                        Sum defect;
-                        defect += new_amounts[k][c];
-                        defect += -static_cast<long double>(old_amounts[k][c]);
-                        defect += balance.value();
-                        const long double scale = std::abs(static_cast<long double>(new_amounts[k][c])) +
-                                                  std::abs(static_cast<long double>(old_amounts[k][c])) +
-                                                  magnitude.value();
-                        double cell_error =
-                            source_stage_detail::normalized(defect.value(), scale, physical_tolerance);
+                        };
+                        double cell_error = transport_balance_error(
+                            new_amounts[k][c], old_amounts[k][c], dt, physical_tolerance, visit);
                         if (quantities[k] == Quantity::Population)
-                        {
-                            const long double flux = static_cast<long double>(dt) * pop_flux_sum;
-                            const long double count_defect =
-                                static_cast<long double>(new_amounts[k][c]) - old_amounts[k][c] + flux;
                             cell_error = std::max(
-                                cell_error,
-                                source_stage_detail::normalized(
-                                    count_defect,
-                                    std::abs(static_cast<long double>(new_amounts[k][c])) +
-                                        std::abs(static_cast<long double>(old_amounts[k][c])) + std::abs(flux),
-                                    physical_tolerance));
-                        }
+                                cell_error, transport_balance_error(new_amounts[k][c], old_amounts[k][c], dt,
+                                                physical_tolerance, [&](const auto& append) { append(pop_flux_sum); }));
                         col_error = std::max(col_error, cell_error);
                     }
                     local_errors[k] = col_error;
@@ -681,20 +850,20 @@ SIMPLEFLUID_SOLVERS_LOCAL inline BatchedResult enforce_batch(const SP<const Flow
                         auto r = ws.residual_mv->getDataNonConst(k);
                         for (std::size_t c = 0; c < nc; ++c)
                         {
-                            Sum value;
-                            value += b[c];
-                            for (auto entry = local.graph.row_map(c); entry < local.graph.row_map(c + 1); ++entry)
-                            {
-                                const auto gid = columns->getGlobalElement(local.graph.entries(entry));
-                                const LO column = mesh.overlap_cell_map()->getLocalElement(gid);
-                                if (column < 0 || static_cast<std::size_t>(column) >= mesh.num_local_cells())
+                            r[c] = stored_residual(b[c],
+                                [&](const auto& add)
                                 {
-                                    throw std::invalid_argument(
-                                        "Transport CRS column is absent from the native overlap map.");
-                                }
-                                value += -static_cast<long double>(local.values(entry)) * conc_local[column];
-                            }
-                            r[c] = static_cast<double>(value.value());
+                                    for (auto entry = local.graph.row_map(c); entry < local.graph.row_map(c + 1);
+                                        ++entry)
+                                    {
+                                        const auto gid = columns->getGlobalElement(local.graph.entries(entry));
+                                        const LO column = mesh.overlap_cell_map()->getLocalElement(gid);
+                                        if (column < 0 || static_cast<std::size_t>(column) >= mesh.num_local_cells())
+                                            throw std::invalid_argument(
+                                                "Transport CRS column is absent from the native overlap map.");
+                                        add(local.values(entry), conc_local[column]);
+                                    }
+                                });
                             if (!std::isfinite(r[c]))
                             {
                                 throw std::invalid_argument("Final transport true residual is nonfinite.");
@@ -761,18 +930,11 @@ SIMPLEFLUID_SOLVERS_LOCAL inline BatchedResult enforce_batch(const SP<const Flow
                 for (const std::size_t k : to_refine)
                 {
                     const bool nonnegative = quantities[k] != Quantity::Energy;
+                    const auto face_local = ws.face_overlap->getData(k);
                     for (std::size_t c = 0; c < nc; ++c)
                     {
-                        Sum numerator;
-                        numerator += old_amounts[k][c];
-                        numerator += static_cast<long double>(dt) * incoming[k][c].value();
-                        const long double denominator =
-                            1 + static_cast<long double>(dt) * outgoing[k][c].value() / volume(c);
-                        if (!(denominator > 0) || !std::isfinite(denominator))
-                        {
-                            throw std::invalid_argument("Monotone transport row is not finitely representable.");
-                        }
-                        new_amounts[k][c] = narrow(numerator.value() / denominator);
+                        new_amounts[k][c] = repair_row(mesh, static_cast<LO>(c), old_amounts[k][c], incoming[k][c],
+                            outgoing[k][c], dt, volume(c), phase_flux, [&](LO face) { return face_local[face]; });
                         if (nonnegative && new_amounts[k][c] < 0)
                         {
                             throw std::invalid_argument("Monotone transport update is negative.");

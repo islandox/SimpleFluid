@@ -22,7 +22,7 @@
 #include "FVM/TransportSystem.hh"
 #include "FVM/details/StoredScalarGradientKernel.hh"
 #include "geometry/GeometryExecutionGuard.hh"
-#include "utils/CompensatedSum.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 
 #include <Teuchos_CommHelpers.hpp>
 
@@ -40,6 +40,29 @@
 
 namespace SimpleFluid
 {
+namespace reacting_species_detail
+{
+// Inventory balance failures enter the existing per-rank error slot before
+// the collective. An unrepresentable product cannot throw on one rank here.
+inline bool add_transport_inventory(detail::binary64::Sum& sum, double field, double measure)
+{
+    const double amount = field * measure;
+    if (std::isnormal(amount) || (std::isfinite(amount) && (field == 0 || measure == 0)))
+    {
+        detail::binary64::append_product(sum, field, measure);
+        return true;
+    }
+    try
+    {
+        sum.append(detail::binary64::product_terms({field, measure}));
+        return true;
+    }
+    catch (const std::invalid_argument&)
+    {
+        return false;
+    }
+}
+} // namespace reacting_species_detail
 
 /**
  * @brief Require a mesh before constructing model-owned fields.
@@ -265,22 +288,22 @@ template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
 auto ReactingGasModel<Pack, MeshType>::global_integral(
     const field_type& field, std::span<const real_t> cell_volumes) const -> scalar_type
 {
-    if (!cell_volumes.empty() && cell_volumes.size() != d_mesh->num_local_cells())
-    {
-        throw std::invalid_argument("Reacting integral volume span must use mesh-local cell order.");
-    }
-    detail::CompensatedSum<> local_integral;
-    {
-        const auto values = field.owned_read_view();
-        for (size_t owned = 0; owned < d_mesh->num_owned_cells(); ++owned)
+    detail::binary64::Sum local_integral;
+    collective_detail::collective_local_validation(*d_mesh, "Reacting field integral",
+        [&]
         {
-            const auto cell_lid = static_cast<local_ordinal_type>(owned);
-            const auto volume = cell_volumes.empty()
-                                    ? static_cast<scalar_type>(d_mesh->cell_volume(cell_lid))
-                                    : static_cast<scalar_type>(cell_volumes[owned]);
-            local_integral += static_cast<long double>(values(owned, 0)) * volume;
-        }
-    }
+            if (!cell_volumes.empty() && cell_volumes.size() != d_mesh->num_local_cells())
+                throw std::invalid_argument("Reacting integral volume span must use mesh-local cell order.");
+            const auto values = field.owned_read_view();
+            for (size_t owned = 0; owned < d_mesh->num_owned_cells(); ++owned)
+            {
+                const auto cell_lid = static_cast<local_ordinal_type>(owned);
+                const auto volume = cell_volumes.empty() ? d_mesh->cell_volume(cell_lid) : cell_volumes[owned];
+                local_integral.append(detail::binary64::product_terms({values(owned, 0), volume}));
+            }
+            if (!std::isfinite(local_integral.value()))
+                throw std::invalid_argument("Reacting local field integral exceeds binary64 range.");
+        });
     return global_sum(static_cast<scalar_type>(local_integral.value()));
 }
 
@@ -689,7 +712,7 @@ void ReactingGasModel<Pack, MeshType>::transport_scalar(field_type& field, scala
     };
     const auto transport_balance = [&]() -> TransportBalance
     {
-        std::array<detail::CompensatedSum<>, 3> accumulated;
+        std::array<detail::binary64::Sum, 3> accumulated;
         int invalid_candidate = 0;
         size_t first_invalid_row = d_mesh->num_owned_cells();
         {
@@ -722,8 +745,10 @@ void ReactingGasModel<Pack, MeshType>::transport_scalar(field_type& field, scala
                     : static_cast<scalar_type>(ale->new_cell_volumes()[owned]);
                 const auto old_volume = ale == nullptr ? new_volume
                     : static_cast<scalar_type>(ale->old_cell_volumes()[owned]);
-                accumulated[0] += static_cast<long double>(previous(owned, 0)) * old_volume;
-                accumulated[1] += static_cast<long double>(published_value(owned)) * new_volume;
+                invalid_candidate |=
+                    !reacting_species_detail::add_transport_inventory(accumulated[0], previous(owned, 0), old_volume);
+                invalid_candidate |= !reacting_species_detail::add_transport_inventory(
+                    accumulated[1], published_value(owned), new_volume);
             }
             for (const auto face : transport_flux.owned_face_ids())
             {
@@ -735,7 +760,8 @@ void ReactingGasModel<Pack, MeshType>::transport_scalar(field_type& field, scala
                 const auto boundary_rate = std::max(
                     flux(transport_flux.owned_row(face), 0), scalar_type{})
                     * advection(owner, 0) * primary;
-                accumulated[2] += static_cast<long double>(boundary_rate) * time_step;
+                invalid_candidate |=
+                    !reacting_species_detail::add_transport_inventory(accumulated[2], boundary_rate, time_step);
             }
         }
         const std::array<scalar_type, 4> local{
@@ -997,11 +1023,10 @@ void ReactingGasModel<Pack, MeshType>::prepare_transport_flux(face_flux_field_ty
 }
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
-void ReactingGasModel<Pack, MeshType>::transport_operator_group(std::size_t group_slot,
-    const FVM::OperatorGroup& group, const std::vector<FVM::TransportColumn>& plan_columns,
-    std::span<const BatchedColumnTarget> targets, scalar_type time_step, const face_flux_field_type& group_flux,
-    const FVM::ALEControlVolumeState* ale,
-    std::vector<std::vector<detail::CompensatedSum<long double>>>* liquid_molar_packets,
+void ReactingGasModel<Pack, MeshType>::transport_operator_group(std::size_t group_slot, const FVM::OperatorGroup& group,
+    const std::vector<FVM::TransportColumn>& plan_columns, std::span<const BatchedColumnTarget> targets,
+    scalar_type time_step, const face_flux_field_type& group_flux, const FVM::ALEControlVolumeState* ale,
+    std::vector<std::vector<detail::CompensatedSum<double>>>* liquid_molar_packets,
     const std::function<void(const BatchedColumnTarget&, const field_type&)>& escape_recorder)
 {
     const auto started = std::chrono::steady_clock::now();
@@ -1327,7 +1352,7 @@ void ReactingGasModel<Pack, MeshType>::transport_operator_group(std::size_t grou
                 const auto previous = target.field->owned_read_view();
                 const auto candidate = solution_mv.getData(k);
 
-                std::array<detail::CompensatedSum<>, 3> accumulated;
+                std::array<detail::binary64::Sum, 3> accumulated;
                 int invalid_candidate = 0;
                 const auto published_value = [&](std::size_t owned)
                 {
@@ -1357,8 +1382,10 @@ void ReactingGasModel<Pack, MeshType>::transport_operator_group(std::size_t grou
                     const auto old_volume = ale == nullptr
                         ? new_volume
                         : static_cast<scalar_type>(ale->old_cell_volumes()[owned]);
-                    accumulated[0] += static_cast<long double>(previous(owned, 0)) * old_volume;
-                    accumulated[1] += static_cast<long double>(published_value(owned)) * new_volume;
+                    invalid_candidate |= !reacting_species_detail::add_transport_inventory(
+                        accumulated[0], previous(owned, 0), old_volume);
+                    invalid_candidate |= !reacting_species_detail::add_transport_inventory(
+                        accumulated[1], published_value(owned), new_volume);
                 }
                 for (const auto face : group_flux.owned_face_ids())
                 {
@@ -1372,7 +1399,8 @@ void ReactingGasModel<Pack, MeshType>::transport_operator_group(std::size_t grou
                     const auto boundary_rate =
                         std::max(flux(group_flux.owned_row(face), 0), scalar_type{}) *
                         advection(owner, 0) * primary;
-                    accumulated[2] += static_cast<long double>(boundary_rate) * time_step;
+                    invalid_candidate |=
+                        !reacting_species_detail::add_transport_inventory(accumulated[2], boundary_rate, time_step);
                 }
                 local_stats[4 * k + 0] = static_cast<scalar_type>(accumulated[0].value());
                 local_stats[4 * k + 1] = static_cast<scalar_type>(accumulated[1].value());
@@ -2256,16 +2284,14 @@ void ReactingGasModel<Pack, MeshType>::transport_population_explicit(std::size_t
                 }
             }
             const double conc = val / v_ref;
-            if (!std::isfinite(conc) ||
-                static_cast<double>(static_cast<long double>(conc) * static_cast<long double>(v_ref)) == 0.0)
+            if (!std::isfinite(conc) || conc * v_ref == 0.0)
             {
                 return true;
             }
             if (escape_denom > 0.0)
             {
                 const double rate = val / escape_denom;
-                if (!std::isfinite(rate) || rate == 0.0 ||
-                    static_cast<double>(static_cast<long double>(rate) * static_cast<long double>(escape_denom)) == 0.0)
+                if (!std::isfinite(rate) || rate == 0.0 || rate * escape_denom == 0.0)
                 {
                     return true;
                 }

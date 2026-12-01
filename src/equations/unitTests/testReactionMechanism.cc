@@ -79,13 +79,12 @@ R::ReactionSourceInput decay(const R::SpeciesCatalog& schema, double k)
     return result;
 }
 
-long double mass(const R::SpeciesCatalog& schema, const R::CellSpeciesState& values)
+double mass(const R::SpeciesCatalog& schema, const R::CellSpeciesState& values)
 {
-    long double result = 0.0;
+    double result = 0.0;
     for (const auto& species : schema.species())
         for (std::size_t phase = 0; phase < 4; ++phase)
-            result += static_cast<long double>(species.molarMass) *
-                      values.phase_amount(schema, species.id, static_cast<R::SpeciesPhase>(phase));
+            result += species.molarMass * values.phase_amount(schema, species.id, static_cast<R::SpeciesPhase>(phase));
     return result;
 }
 
@@ -585,8 +584,7 @@ TEST(ReactionMechanismTest, RepeatedSubUlpConsumptionAccumulatesIntoRepresentabl
     const auto initial = state(*schema, 1e20);
     const auto result = R::advance_reactions(mechanism, initial, environment(), 10000.0, input, {1.0, 10000});
     EXPECT_DOUBLE_EQ(result.ledger.chemicalChange.amount(*schema, A, R::SpeciesPhase::Liquid), -10000.0);
-    EXPECT_DOUBLE_EQ(result.state.amount(*schema, A, R::SpeciesPhase::Liquid),
-        static_cast<double>(static_cast<long double>(1e20) - 10000.0L));
+    EXPECT_DOUBLE_EQ(result.state.amount(*schema, A, R::SpeciesPhase::Liquid), std::nextafter(1e20, 0.));
     EXPECT_LT(result.state.amount(*schema, A, R::SpeciesPhase::Liquid), 1e20);
     EXPECT_DOUBLE_EQ(result.state.amount(*schema, G1, R::SpeciesPhase::Dissolved), 10000.0);
     EXPECT_DOUBLE_EQ(result.state.amount(*schema, G2, R::SpeciesPhase::Dissolved), 10000.0);
@@ -757,11 +755,11 @@ TEST(ReactionMechanismTest, LocalAcceptedReceiptPreservesHeatAndMaterialLostByRo
     const auto& receipt = result.localReceipt;
     EXPECT_EQ(receipt.schemaFingerprint, schema->fingerprint());
     ASSERT_EQ(receipt.reactionHeatContributions.size(), 2U);
-    SimpleFluid::detail::CompensatedSum<long double> actual_heat;
+    SimpleFluid::detail::CompensatedSum<double> actual_heat;
     for (const auto& contribution : receipt.reactionHeatContributions)
         for (const auto part : contribution)
             actual_heat += part;
-    EXPECT_EQ(actual_heat.value(), 1.L);
+    EXPECT_EQ(actual_heat.value(), 1.);
     EXPECT_EQ(receipt.externalHeat, (std::array<long double, 2>{0, 0}));
     ASSERT_EQ(receipt.chemicalChanges.size(), 2U);
     EXPECT_EQ(receipt.chemicalChanges[0].species, 11U);
@@ -789,11 +787,11 @@ TEST(ReactionMechanismTest, LocalReceiptRetainsVolumetricHeatBeforeItsDoubleRepo
     const R::ReactionEnvironment environment{0., 300., 100000., 0., factor - 1.};
     const auto result = R::advance_reactions(mechanism, initial, environment, 1., input);
     EXPECT_DOUBLE_EQ(result.ledger.externalHeat, std::ldexp(1., 80));
-    SimpleFluid::detail::CompensatedSum<long double> residual;
+    SimpleFluid::detail::CompensatedSum<double> residual;
     for (const auto part : result.localReceipt.externalHeat)
         residual += part;
-    residual += -std::ldexp(1.L, 80);
-    EXPECT_EQ(residual.value(), -1.L);
+    residual += -0x1p80;
+    EXPECT_EQ(residual.value(), -1.);
     EXPECT_TRUE(result.localReceipt.chemicalChanges.empty());
     EXPECT_TRUE(result.localReceipt.reactionHeatContributions.empty());
     EXPECT_DOUBLE_EQ(result.ledger.reactionHeat, 0.);
@@ -962,8 +960,9 @@ TEST(ReactionMechanismTest, AcceptedSmallDepletionRemainsInTheNextEulerDonorMarg
     EXPECT_DOUBLE_EQ(initial.amount(*schema, margin_donor, R::SpeciesPhase::Liquid), 1e20);
 }
 
-TEST(ReactionMechanismTest, SSPRK2PrivateHalfEventsDoNotPrematurelyNarrowARepresentableFinalTransfer)
+TEST(ReactionMechanismTest, SSPRK2RejectsUnrepresentableIndividualHalfEvents)
 {
+    using P = R::SpeciesPhase;
     const auto schema = margin_schema();
     const R::ReactionMechanism mechanism(schema, margin_reactions());
     const double quantum = std::numeric_limits<double>::denorm_min();
@@ -973,19 +972,34 @@ TEST(ReactionMechanismTest, SSPRK2PrivateHalfEventsDoNotPrematurelyNarrowARepres
     R::ReactionSourceInput input;
     input.rates = std::move(provider);
     const auto initial = margin_state(*schema, 2 * quantum, 0.);
-    if constexpr (std::numeric_limits<long double>::min_exponent < std::numeric_limits<double>::min_exponent)
-    {
-        const auto result = R::advance_reactions(mechanism, initial, margin_environment, 1., input, {1., 4, 0});
-        EXPECT_EQ(result.state.amount(*schema, margin_donor, R::SpeciesPhase::Liquid), quantum);
-        EXPECT_EQ(result.state.amount(*schema, margin_sink, R::SpeciesPhase::Liquid), quantum);
-        EXPECT_EQ(result.ledger.reactionExtents[0], quantum);
-    }
-    else
-    {
-        // Without exponent headroom the half-event cannot be retained: reject rather than silently erase it.
-        EXPECT_THROW((void) R::advance_reactions(mechanism, initial, margin_environment, 1., input, {1., 4, 0}),
-            std::invalid_argument);
-    }
+    EXPECT_THROW((void) R::advance_reactions(mechanism, initial, margin_environment, 1., input, {1., 4, 0}),
+        std::invalid_argument);
+    EXPECT_EQ(initial.amount(*schema, margin_donor, P::Liquid), 2 * quantum);
+    EXPECT_EQ(initial.amount(*schema, margin_sink, P::Liquid), 0);
+}
+
+TEST(ReactionMechanismTest, RawChemicalChangeKeepsTheResidueOfALargeCompartmentTotal)
+{
+    using P = R::SpeciesPhase;
+    const auto schema = margin_schema();
+    const R::ReactionMechanism mechanism(schema, margin_reactions());
+    constexpr double large = 0x1p80;
+    const auto initial = margin_state(*schema, 2 * large, 0.);
+    R::ReactionSourceInput input;
+    input.integratedExtents = {{211, large}, {223, 1}};
+    const auto result = R::advance_reactions(mechanism, initial, margin_environment, 1., input);
+    EXPECT_EQ(result.ledger.chemicalChange.amount(*schema, margin_donor, P::Liquid), -large);
+    EXPECT_EQ(result.ledger.chemicalChange.amount(*schema, margin_sink, P::Liquid), large);
+    const auto& raw = result.localReceipt.chemicalChanges;
+    ASSERT_EQ(raw.size(), 4u);
+    EXPECT_EQ(raw[0].species, margin_donor);
+    EXPECT_EQ(raw[1].species, margin_donor);
+    EXPECT_EQ(raw[0].moles, -large);
+    EXPECT_EQ(raw[1].moles, -1);
+    EXPECT_EQ(raw[2].species, margin_sink);
+    EXPECT_EQ(raw[3].species, margin_sink);
+    EXPECT_EQ(raw[2].moles, large);
+    EXPECT_EQ(raw[3].moles, 1);
 }
 
 TEST(ReactionSourceLocationTest, PureInputsMayOmitLocationButPresentCoordinatesMustBeFinite)
@@ -1093,16 +1107,16 @@ TEST(ReactionMechanismTest, LocalPostSourceEndpointRetainsChemicalAndExternalSub
         ASSERT_EQ(result.localReceipt.postSourceAmounts.size(), initial.amounts.size());
         EXPECT_EQ(result.localReceipt.schemaFingerprint, schema->fingerprint());
         EXPECT_DOUBLE_EQ(result.state.amount(*schema, left, P::Liquid), 1e20);
-        SimpleFluid::detail::CompensatedSum<long double> next_donor;
+        SimpleFluid::detail::CompensatedSum<double> next_donor;
         const auto& stock = result.localReceipt.postSourceAmounts[schema->index(left)];
-        next_donor += stock[0];
-        next_donor += stock[1];
-        next_donor += -1e20L;
+        next_donor += static_cast<double>(stock[0]);
+        next_donor += static_cast<double>(stock[1]);
+        next_donor += -1e20;
         EXPECT_EQ(next_donor.value(), -1); // The rounded public endpoint alone cannot prove this.
-        SimpleFluid::detail::CompensatedSum<long double> product;
+        SimpleFluid::detail::CompensatedSum<double> product;
         const auto& funded = result.localReceipt.postSourceAmounts[schema->index(right)];
-        product += funded[0];
-        product += funded[1];
+        product += static_cast<double>(funded[0]);
+        product += static_cast<double>(funded[1]);
         EXPECT_EQ(product.value(), external ? 0 : 1);
     }
     EXPECT_DOUBLE_EQ(initial.amount(*schema, left, P::Liquid), 1e20);
@@ -1128,12 +1142,12 @@ TEST(ReactionMechanismTest, LocalPostSourceEndpointRetainsTinyCreditAfterComplet
     const auto result = R::advance_reactions(mechanism, initial, {0, 300, 100000, 1, 1}, .01, input);
     EXPECT_DOUBLE_EQ(result.state.amount(*schema, left, P::Liquid), credit);
     ASSERT_EQ(result.localReceipt.postSourceAmounts.size(), initial.amounts.size());
-    SimpleFluid::detail::CompensatedSum<long double> next_donor;
+    SimpleFluid::detail::CompensatedSum<double> next_donor;
     const auto& stock = result.localReceipt.postSourceAmounts[schema->index(left)];
-    next_donor += stock[0];
-    next_donor += stock[1];
-    EXPECT_EQ(next_donor.value(), static_cast<long double>(credit));
-    next_donor += -static_cast<long double>(credit);
+    next_donor += static_cast<double>(stock[0]);
+    next_donor += static_cast<double>(stock[1]);
+    EXPECT_EQ(next_donor.value(), credit);
+    next_donor += -credit;
     EXPECT_EQ(next_donor.value(), 0);
     EXPECT_DOUBLE_EQ(result.state.amount(*schema, right, P::Liquid), 1e20);
     EXPECT_DOUBLE_EQ(initial.amount(*schema, left, P::Liquid), 1e20);

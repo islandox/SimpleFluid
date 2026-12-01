@@ -2,6 +2,8 @@
  * @brief Factored radius-height topology with exact planar angular-sweep metrics.
  */
 #include "geometry/mesh/SweptRZRegionProviders.hh"
+#include "geometry/details/GeometryArithmetic.hh"
+#include "geometry/mesh/PredicateSigns2D.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -10,6 +12,7 @@
 
 namespace SimpleFluid::Meshes
 {
+namespace Arithmetic = SimpleFluid::detail::geometry_arithmetic;
 SweptRZGeometry::SweptRZGeometry(std::shared_ptr<const ExtrudedTopology> topology,
     Arr<Vec3> nodes, ArrReal theta)
     : d_topology(std::move(topology)), d_nodes(std::move(nodes)), d_theta(std::move(theta)),
@@ -43,7 +46,17 @@ SweptRZGeometry::SweptRZGeometry(std::shared_ptr<const ExtrudedTopology> topolog
         if (loop.size() != 3 && loop.size() != 4)
             throw std::invalid_argument("Swept RZ cells must be triangles or quadrilaterals.");
         const auto origin = d_nodes.at(loop[0]);
-        long double area2 = 0, mu6 = 0, mv6 = 0, muu12 = 0, muv24 = 0;
+        double radius_magnitude = 0, height_magnitude = 0;
+        for (const auto node : loop)
+        {
+            const auto& point = d_nodes.at(node);
+            radius_magnitude = std::max(radius_magnitude, point.x);
+            height_magnitude = std::max(height_magnitude, std::abs(point.y));
+        }
+        const int radius_shift = Arithmetic::coordinate_shift(radius_magnitude);
+        const int height_shift = Arithmetic::coordinate_shift(height_magnitude);
+        const double r0 = std::scalbn(origin.x, radius_shift), z0 = std::scalbn(origin.y, height_shift);
+        Arithmetic::Sum area2, mu6, mv6, muu12, muv24;
         for (size_t edge = 0; edge < loop.size(); ++edge)
         {
             const auto a = d_nodes.at(loop[edge]);
@@ -52,33 +65,42 @@ SweptRZGeometry::SweptRZGeometry(std::shared_ptr<const ExtrudedTopology> topolog
             {
                 if (other == edge || other == (edge + 1) % loop.size()) continue;
                 const auto c = d_nodes.at(loop[other]);
-                const auto turn = (static_cast<long double>(b.x) - a.x) * (c.y - a.y)
-                                - (static_cast<long double>(b.y) - a.y) * (c.x - a.x);
-                if (!(turn < 0))
+                if (detail::orient2d_sign(a, b, c) != detail::PredicateSign::Negative)
                     throw std::invalid_argument("Swept RZ base cells must be strictly convex and clockwise.");
             }
-            const long double u = static_cast<long double>(a.x) - origin.x;
-            const long double v = static_cast<long double>(a.y) - origin.y;
-            const long double w = static_cast<long double>(b.x) - origin.x;
-            const long double t = static_cast<long double>(b.y) - origin.y;
-            const auto cross = -(u * t - w * v); // Convert clockwise to positive moments.
-            area2 += cross;
-            mu6 += (u + w) * cross;
-            mv6 += (v + t) * cross;
-            muu12 += (u * u + u * w + w * w) * cross;
-            muv24 += (2 * u * v + u * t + w * v + 2 * w * t) * cross;
+            const auto u = Arithmetic::difference(std::scalbn(a.x, radius_shift), r0);
+            const auto v = Arithmetic::difference(std::scalbn(a.y, height_shift), z0);
+            const auto w = Arithmetic::difference(std::scalbn(b.x, radius_shift), r0);
+            const auto t = Arithmetic::difference(std::scalbn(b.y, height_shift), z0);
+            Arithmetic::Sum cross; // Convert clockwise to positive moments.
+            Arithmetic::append_product(cross, w, v);
+            Arithmetic::append_product(cross, u, t, -1);
+            area2.append(cross);
+            for (const auto* radial : {&u, &w})
+                Arithmetic::append_product(mu6, cross, *radial);
+            for (const auto* axial : {&v, &t})
+                Arithmetic::append_product(mv6, cross, *axial);
+            Arithmetic::Sum rr, rz;
+            Arithmetic::append_product(rr, u, u);
+            Arithmetic::append_product(rr, u, w);
+            Arithmetic::append_product(rr, w, w);
+            Arithmetic::append_product(rz, u, v, 2);
+            Arithmetic::append_product(rz, u, t);
+            Arithmetic::append_product(rz, w, v);
+            Arithmetic::append_product(rz, w, t, 2);
+            Arithmetic::append_product(muu12, rr, cross);
+            Arithmetic::append_product(muv24, rz, cross);
         }
-        const auto area = area2 / 2;
-        const auto mu = mu6 / 6;
-        const auto mv = mv6 / 6;
-        const auto radial = origin.x * area + mu;
-        const auto radial2 = static_cast<long double>(origin.x) * origin.x * area
-                           + 2 * origin.x * mu + muu12 / 12;
-        // Separate the height origin to retain small-cell precision far from z=0.
-        const auto weighted_height = origin.y + (origin.x * mv + muv24 / 24) / radial;
-        BaseMetrics metric{static_cast<real_t>(area), static_cast<real_t>(radial),
-            static_cast<real_t>(radial2 / radial), static_cast<real_t>(weighted_height),
-            static_cast<real_t>(origin.x + mu / area), static_cast<real_t>(origin.y + mv / area)};
+        const double area = area2.value() / 2;
+        const double mu = mu6.value() / 6, mv = mv6.value() / 6;
+        const double radial = std::fma(r0, area, mu);
+        // Form the radial-weighted offsets before adding the global origins.
+        const double weighted_radius = r0 + std::fma(r0, mu, muu12.value() / 12) / radial;
+        const double weighted_height = z0 + std::fma(r0, mv, muv24.value() / 24) / radial;
+        const BaseMetrics metric{std::scalbn(area, -radius_shift - height_shift),
+            std::scalbn(radial, -2 * radius_shift - height_shift), std::scalbn(weighted_radius, -radius_shift),
+            std::scalbn(weighted_height, -height_shift), std::scalbn(r0 + mu / area, -radius_shift),
+            std::scalbn(z0 + mv / area, -height_shift)};
         if (!(metric.area > 0) || !(metric.radial_moment > 0)
             || !std::isfinite(metric.area) || !std::isfinite(metric.radial_moment)
             || !std::isfinite(metric.radial_second_over_first)

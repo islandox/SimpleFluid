@@ -9,6 +9,7 @@
 #include "geometry/PlanarALEMeshMotion.hh"
 #include "geometry/mesh/FrontalDelaunay2D.hh"
 #include "geometry/mesh/MultiRegionMesh.hh"
+#include "utils/CompensatedSum.hh"
 #include "utils/testing_environment.hh"
 
 #include <Teuchos_CommHelpers.hpp>
@@ -258,7 +259,7 @@ TEST(AnnularSemiStructuredMeshFactoryTest, ContainsOnlyAnnularFluidAndPreservesN
         EXPECT_EQ(triangles, result.counts.bulk_xy_cells);
         expect_wall_quadrilaterals(native, result, options);
     }
-    long double total_volume = 0;
+    SimpleFluid::detail::CompensatedSum<double> total_volume;
     std::vector<unsigned> incidences(mesh.num_faces());
     size_t hex_cells = 0, prism_cells = 0;
     for (size_t c = 0; c < mesh.num_cells(); ++c)
@@ -281,7 +282,7 @@ TEST(AnnularSemiStructuredMeshFactoryTest, ContainsOnlyAnnularFluidAndPreservesN
         - result.counts.inner_angular_cells * std::tan(std::numbers::pi / result.counts.inner_angular_cells)
         * std::pow(options.inner_radius, 2);
     EXPECT_NEAR(result.cross_section_area, polygon_area, 1e-14);
-    EXPECT_NEAR(static_cast<double>(total_volume), result.cross_section_area * (options.top - options.bottom), 1e-14);
+    EXPECT_NEAR(total_volume.value(), result.cross_section_area * (options.top - options.bottom), 1e-14);
     EXPECT_GT(result.relative_area_deficit, 0);
     EXPECT_LT(result.cross_section_area, result.analytic_cross_section_area);
     std::set<std::string> names;
@@ -533,10 +534,10 @@ TEST(AnnularSemiStructuredMeshFactoryTest, CentimetreR100DefaultsMeetUnchangedAL
         }
     EXPECT_EQ(swept_regions, 2U);
     EXPECT_EQ(swept_cells, result.counts.corner_cells);
-    long double volume = 0;
+    SimpleFluid::detail::CompensatedSum<double> volume;
     for (size_t cell = 0; cell < result.mesh->num_cells(); ++cell)
         volume += result.mesh->cell_volume(cell);
-    EXPECT_NEAR(static_cast<double>(volume), result.cross_section_area * (options.top - options.bottom), 2e-13);
+    EXPECT_NEAR(volume.value(), result.cross_section_area * (options.top - options.bottom), 2e-13);
     const Mesh handle(result.mesh);
     const auto metrics = SimpleFluid::evaluate_mesh_quality(handle);
     const SimpleFluid::MeshQualityGate gate;
@@ -755,9 +756,9 @@ TEST(AnnularSemiStructuredMeshFactoryTest, CornerCoarseningTracksIndependentlySe
         for (const auto& region : result.mesh->regions())
             swept_regions += std::holds_alternative<SimpleFluid::Meshes::SweptRZRegion>(region);
         EXPECT_EQ(swept_regions, 1U);
-        long double volume = 0;
+        SimpleFluid::detail::CompensatedSum<double> volume;
         for (size_t cell = 0; cell < result.mesh->num_cells(); ++cell)
             volume += result.mesh->cell_volume(cell);
-        EXPECT_NEAR(static_cast<double>(volume), result.cross_section_area * (options.top - options.bottom), 1e-13);
+        EXPECT_NEAR(volume.value(), result.cross_section_area * (options.top - options.bottom), 1e-13);
     }
 }

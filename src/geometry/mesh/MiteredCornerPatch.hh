@@ -4,6 +4,7 @@
 #pragma once
 
 #include "geometry/MeshUtils.hh"
+#include "utils/CompensatedSum.hh"
 
 #include <algorithm>
 #include <array>
@@ -54,11 +55,20 @@ struct MiteredCornerPatch
     constexpr size_t index_limit = std::numeric_limits<unsigned>::max();
     if (n >= index_limit)
         throw std::overflow_error("Mitered corner offsets exceed supported node indices.");
-    const auto fits = [&](real_t low, real_t high) {
-        const long double scale = std::max({std::abs(static_cast<long double>(low)),
-            std::abs(static_cast<long double>(high)), static_cast<long double>(tangent_spacing)});
-        const long double roundoff = 8 * std::numeric_limits<real_t>::epsilon() * scale;
-        return static_cast<long double>(high) - low <= static_cast<long double>(tangent_spacing) + roundoff;
+    const auto fits = [&](real_t low, real_t high)
+    {
+        const real_t scale = std::max({std::abs(low), std::abs(high), tangent_spacing});
+        // Keep the gap and the spacing allowance separate. Near a subnormal
+        // allowance, rescale all operands before multiplying by epsilon.
+        const int shift = scale < 0x1p-970 ? 60 : 0;
+        SimpleFluid::detail::CompensatedSum<double> margin;
+        margin += std::scalbn(high, shift);
+        margin += -std::scalbn(low, shift);
+        margin += -std::scalbn(tangent_spacing, shift);
+        if (margin.value() <= 0)
+            return true;
+        margin += -8 * std::numeric_limits<real_t>::epsilon() * std::scalbn(scale, shift);
+        return margin.value() <= 0;
     };
     for (size_t i = 0; i < fine_offsets.size(); ++i)
     {

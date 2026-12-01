@@ -28,7 +28,7 @@ struct Entry
 {
     std::string identity;
     double value;
-    long double allowance = 0;
+    double allowance = 0;
     SlotKind kind = SlotKind::Ordinary;
     bool structural_zero = false;
     bool operator==(const Entry&) const = default;
@@ -52,7 +52,7 @@ inline void append_amounts(State& out, const std::string& prefix, const R::Speci
     for (std::size_t phase = 0; phase < phases.size(); ++phase)
         for (std::size_t i = 0; i < species.size(); ++i)
             out.push_back({prefix + phase_names[phase] + "/" + species[i].name,
-                state ? state->amounts.at(phase * species.size() + i) : 0., 0.L, SlotKind::Ordinary,
+                state ? state->amounts.at(phase * species.size() + i) : 0., 0., SlotKind::Ordinary,
                 phases[phase] != Phase::Liquid && liquid_only(species[i])});
     for (const auto& bin : bins)
     {
@@ -66,14 +66,14 @@ inline void append_amounts(State& out, const std::string& prefix, const R::Speci
         }
         for (std::size_t i = 0; i < species.size(); ++i)
             out.push_back({prefix + "population/" + bin + "/" + species[i].name,
-                population ? population->amounts.at(i) : 0., 0.L, SlotKind::Ordinary, liquid_only(species[i])});
+                population ? population->amounts.at(i) : 0., 0., SlotKind::Ordinary, liquid_only(species[i])});
     }
 }
 
 inline void append_carried(State& out, const std::string& prefix, const R::SpeciesSourceLedger* ledger, Phase phase,
     std::string_view population)
 {
-    std::array<detail::CompensatedSum<long double>, 8> sums{};
+    std::array<detail::CompensatedSum<double>, 8> sums{};
     if (ledger)
         for (const auto& packet : ledger->externalTransfers)
         {
@@ -82,9 +82,9 @@ inline void append_carried(State& out, const std::string& prefix, const R::Speci
             const std::array components{packet.energy, packet.momentum[0], packet.momentum[1], packet.momentum[2]};
             for (std::size_t i = 0; i < components.size(); ++i)
             {
-                const auto x = static_cast<long double>(components[i]);
-                sums[2 * i] += std::max(0.L, x);
-                sums[2 * i + 1] += std::max(0.L, -x);
+                const auto x = static_cast<double>(components[i]);
+                sums[2 * i] += std::max(0., x);
+                sums[2 * i + 1] += std::max(0., -x);
             }
         }
     constexpr std::array channels{"energy+", "energy-", "px+", "px-", "py+", "py-", "pz+", "pz-"};
@@ -92,16 +92,18 @@ inline void append_carried(State& out, const std::string& prefix, const R::Speci
         out.push_back({prefix + channels[i], static_cast<double>(sums[i].value())});
 }
 
-inline long double signed_allowance(const R::SpeciesCompartmentEvents& event)
+inline double signed_allowance(const R::SpeciesCompartmentEvents& event)
 {
     if (std::max({event.chemical_production, event.external_supply, event.interphase_inflow}) == 0 ||
         std::max({event.chemical_consumption, event.external_withdrawal, event.interphase_outflow}) == 0)
         return 0;
-    detail::CompensatedSum<long double> sum;
-    for (double gross : {event.chemical_production, event.external_supply, event.interphase_inflow,
-             event.chemical_consumption, event.external_withdrawal, event.interphase_outflow})
-        sum += static_cast<long double>(gross) * std::numeric_limits<double>::epsilon();
-    return sum.value();
+    std::array gross{event.chemical_production, event.external_supply, event.interphase_inflow,
+        event.chemical_consumption, event.external_withdrawal, event.interphase_outflow};
+    std::ranges::sort(gross);
+    detail::CompensatedSum<double> bound;
+    for (double term : gross)
+        bound += std::scalbn(term, -52);
+    return bound.value();
 }
 
 template<class Model, class Mesh> State capture(const Model& gas, const Mesh& mesh)
@@ -164,7 +166,7 @@ template<class Model, class Mesh> State capture(const Model& gas, const Mesh& me
     }
     for (const auto& subset : gas.species_subset_source_changes())
     {
-        long double allowance = 0;
+        double allowance = 0;
         const bool liquid = catalog.allows(subset.species, Phase::Liquid);
         if (liquid != catalog.allows(subset.species, Phase::Dissolved))
             for (const auto& event : events)
@@ -195,16 +197,20 @@ inline Maximum compare(const State& before, const State& after)
         if (before[i].identity != after[i].identity || before[i].kind != after[i].kind)
             throw std::logic_error("Dense ALE species slot changed at " + before[i].identity);
         const double a = before[i].value, b = after[i].value;
-        const long double da = before[i].allowance, db = after[i].allowance;
+        const double da = before[i].allowance, db = after[i].allowance;
         const double scale = std::max(std::abs(a), std::abs(b));
         if (!std::isfinite(scale) || !std::isfinite(a) || !std::isfinite(b))
             throw std::logic_error("Nonfinite dense ALE species value.");
         if (scale == 0)
             continue;
-        const double residual =
-            da == 0 && db == 0
-                ? std::abs(b - a) / scale
-                : static_cast<double>(std::max(0.L, std::abs(static_cast<long double>(b) - a) - da - db) / scale);
+        double residual = std::abs(b - a) / scale;
+        if (da != 0 || db != 0)
+        {
+            // Independent dense comparison in units of the larger stock.
+            const double difference = std::signbit(a) == std::signbit(b) ? std::abs(b - a) / scale
+                                                                         : std::abs(a / scale) + std::abs(b / scale);
+            residual = std::max(0., (difference - da / scale) - db / scale);
+        }
         if (residual > result.residual)
             result = {residual, i};
     }

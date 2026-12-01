@@ -779,18 +779,19 @@ auto PressureProjectionEquation<Pack, MeshType>::project_impl(field_type& pressu
         // Compensated local accumulation: the compatibility residual is a
         // near-zero difference of large fluxes, so its own reduction must not
         // contribute roundoff at the acceptance scale.
-        SimpleFluid::detail::CompensatedSum<long double> local_compatibility_residual;
-        SimpleFluid::detail::CompensatedSum<long double> local_compatibility_scale;
-        SimpleFluid::detail::CompensatedSum<long double> local_rhs_mean;
+        SimpleFluid::detail::CompensatedSum<double> local_compatibility_residual;
+        SimpleFluid::detail::CompensatedSum<double> local_compatibility_scale;
+        SimpleFluid::detail::CompensatedSum<double> local_rhs_mean;
         for (size_t owned = 0; owned < d_mesh->num_owned_cells(); ++owned)
         {
             const auto cell_lid = static_cast<local_ordinal_type>(owned);
             const auto balance =
                 d_flux_balance_cache.balance(predictor_flux_values, cell_lid);
             const auto target = continuity_target.integrated_rate(cell_lid);
-            local_compatibility_residual += static_cast<long double>(balance) - static_cast<long double>(target);
-            local_compatibility_scale += std::abs(static_cast<long double>(balance))
-                + std::abs(static_cast<long double>(target));
+            local_compatibility_residual += balance;
+            local_compatibility_residual += -target;
+            local_compatibility_scale += std::abs(balance);
+            local_compatibility_scale += std::abs(target);
             const auto row_gid = owned_map->getGlobalElement(cell_lid);
             const auto is_pressure_gauge = d_pressure_gauge_gid && row_gid == *d_pressure_gauge_gid;
             // Keep the time step on the equation's left side: the integral
@@ -799,7 +800,7 @@ auto PressureProjectionEquation<Pack, MeshType>::project_impl(field_type& pressu
             rhs_values(owned, 0) = is_pressure_gauge ? scalar_type{} : -balance + target;
             if (!is_pressure_gauge)
             {
-                local_rhs_mean += static_cast<long double>(rhs_values(owned, 0));
+                local_rhs_mean += rhs_values(owned, 0);
             }
         }
         const std::array<scalar_type, 3> local_values{

@@ -3,6 +3,7 @@
  */
 #pragma once
 #include "geometry/MeshConcepts.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 #include <bit>
 #include <utility>
 
@@ -10,12 +11,22 @@ namespace SimpleFluid
 {
 namespace reacting_species_detail
 {
-inline double narrow(long double value)
+namespace B64 = detail::binary64;
+
+inline double narrow(double value)
 {
-    const auto result = static_cast<double>(value);
-    if (!std::isfinite(value) || !std::isfinite(result) || (value != 0.0L && result == 0.0))
-        throw std::invalid_argument("Species field conversion overflows or underflows its physical amount.");
-    return result;
+    if (!std::isfinite(value))
+        throw std::invalid_argument("Species field conversion overflows its physical amount.");
+    return value;
+}
+
+inline double shifted_pressure(double pressure, double offset, double prior)
+{
+    B64::Sum sum;
+    sum += offset;
+    sum += -prior;
+    sum += pressure;
+    return narrow(sum.value());
 }
 inline void require(bool condition, const char* message)
 {
@@ -24,34 +35,34 @@ inline void require(bool condition, const char* message)
 }
 inline std::vector<double> composition(std::span<const double> amounts)
 {
-    detail::CompensatedSum<long double> total;
+    detail::CompensatedSum<double> total;
     for (const auto amount : amounts)
         total += amount;
     std::vector<double> result(amounts.size());
-    if (total.value() > 0.0L)
+    if (total.value() > 0.0)
         for (std::size_t i = 0; i < amounts.size(); ++i)
-            result[i] = narrow(static_cast<long double>(amounts[i]) / total.value());
+            result[i] = B64::product({amounts[i]}, total.value());
     return result;
 }
 inline double total(std::span<const double> amounts)
 {
-    detail::CompensatedSum<long double> sum;
+    detail::CompensatedSum<double> sum;
     for (const auto value : amounts)
         sum += value;
     return narrow(sum.value());
 }
 inline double mass(const Reacting::SpeciesCatalog& catalog, std::span<const double> amounts)
 {
-    detail::CompensatedSum<long double> sum;
+    detail::CompensatedSum<double> sum;
     for (std::size_t i = 0; i < amounts.size(); ++i)
-        sum += static_cast<long double>(amounts[i]) * catalog.species()[i].molarMass;
+        sum.append(B64::product_terms({amounts[i], catalog.species()[i].molarMass}));
     return narrow(sum.value());
 }
 inline double reference_gas_volume(const Reacting::BoussReferenceVolume& reference, std::span<const double> moles)
 {
-    detail::CompensatedSum<long double> sum;
+    detail::CompensatedSum<double> sum;
     for (std::size_t s = 0; s < moles.size(); ++s)
-        sum += static_cast<long double>(moles[s]) * reference.gasMolarVolumes.at(s);
+        sum.append(B64::product_terms({moles[s], reference.gasMolarVolumes.at(s)}));
     return narrow(sum.value());
 }
 inline double liquid_density(
@@ -81,7 +92,8 @@ inline bool population_stage_accurate(const Reacting::SpeciesCatalog& catalog,
             continue;
         const auto dissolved = [&](const auto& cell) { return cell.amount(catalog, species.id, P::Dissolved); };
         const auto index = catalog.index(species.id);
-        long double inventory = dissolved(initial);
+        B64::Sum inventory;
+        inventory += dissolved(initial);
         double error = std::abs(dissolved(coarse.state) - dissolved(fine.state));
         for (std::size_t p = 0; p < initial.dispersedPopulations.size(); ++p)
         {
@@ -89,7 +101,7 @@ inline bool population_stage_accurate(const Reacting::SpeciesCatalog& catalog,
             error = std::max(error, std::abs(coarse.state.dispersedPopulations[p].amounts[index] -
                 fine.state.dispersedPopulations[p].amounts[index]));
         }
-        if (error > tolerance * inventory)
+        if (error != 0 && (inventory.value() <= 0 || error / inventory.value() > tolerance))
             return false;
     }
     // A birth event can turn on at the half-stage. Scale this comparison by
@@ -397,7 +409,7 @@ template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
 Reacting::CellSpeciesState ReactingGasModel<Pack, MeshType>::cell_species_state(
     local_ordinal_type cell, double volume) const
 {
-    using reacting_species_detail::narrow;
+    using detail::binary64::product;
     using reacting_species_detail::require;
     require(species_enabled() && cell >= 0 && static_cast<std::size_t>(cell) < d_mesh->num_owned_cells() &&
                 std::isfinite(volume) && volume > 0.0,
@@ -410,15 +422,10 @@ Reacting::CellSpeciesState ReactingGasModel<Pack, MeshType>::cell_species_state(
     {
         for (std::size_t phase = 0; phase < 4; ++phase)
             result.set_amount(catalog, species.id, static_cast<Reacting::SpeciesPhase>(phase),
-                narrow(static_cast<long double>(
-                           species_field(species.id, static_cast<Reacting::SpeciesPhase>(phase)).value(cell)) *
-                       volume));
+                product({species_field(species.id, static_cast<Reacting::SpeciesPhase>(phase)).value(cell), volume}));
         for (const auto& id : d_options.population_ids)
             result.set_amount(catalog, species.id, Reacting::SpeciesPhase::Dispersed,
-                narrow(static_cast<long double>(
-                           species_field(species.id, Reacting::SpeciesPhase::Dispersed, id).value(cell)) *
-                       volume),
-                id);
+                product({species_field(species.id, Reacting::SpeciesPhase::Dispersed, id).value(cell), volume}), id);
     }
     result.validate(catalog);
     return result;
@@ -434,21 +441,20 @@ template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
 void ReactingGasModel<Pack, MeshType>::publish_species_states(
     std::span<const Reacting::CellSpeciesState> states, std::span<const double> volumes)
 {
+    using detail::binary64::product;
     const auto& catalog = d_options.reaction_mechanism->catalog();
     for (std::size_t owned = 0; owned < states.size(); ++owned)
         for (const auto& species : catalog.species())
         {
             for (std::size_t phase = 0; phase < 4; ++phase)
                 mutable_species_field(species.id, static_cast<Reacting::SpeciesPhase>(phase))
-                    .owned_write_view()(owned, 0) = reacting_species_detail::narrow(
-                    static_cast<long double>(
-                        states[owned].amount(catalog, species.id, static_cast<Reacting::SpeciesPhase>(phase))) /
-                    volumes[owned]);
+                    .owned_write_view()(owned, 0) =
+                    product({states[owned].amount(catalog, species.id, static_cast<Reacting::SpeciesPhase>(phase))},
+                        volumes[owned]);
             for (const auto& id : d_options.population_ids)
                 mutable_species_field(species.id, Reacting::SpeciesPhase::Dispersed, id).owned_write_view()(owned, 0) =
-                    reacting_species_detail::narrow(static_cast<long double>(states[owned].amount(
-                                                        catalog, species.id, Reacting::SpeciesPhase::Dispersed, id)) /
-                                                    volumes[owned]);
+                    product({states[owned].amount(catalog, species.id, Reacting::SpeciesPhase::Dispersed, id)},
+                        volumes[owned]);
         }
 }
 
@@ -577,8 +583,7 @@ std::vector<BubbleGasPhysics::PopulationNumberState> ReactingGasModel<Pack, Mesh
     std::vector<BubbleGasPhysics::PopulationNumberState> result;
     for (const auto& population : d_options.population_ids)
         result.push_back(
-            {population, reacting_species_detail::narrow(
-                             static_cast<long double>(population_number_field(population).value(cell)) * volume)});
+            {population, detail::binary64::product({population_number_field(population).value(cell), volume})});
     return result;
 }
 
@@ -896,14 +901,14 @@ BubbleGasPhysics::MultispeciesPopulationPacket ReactingGasModel<Pack, MeshType>:
         const bool initiallyOccupied = std::ranges::any_of(original, [](double moles) { return moles > 0; });
         if (!initiallyOccupied)
             continue;
-        std::vector<detail::CompensatedSum<long double>> endpoint(original.size());
+        std::vector<detail::CompensatedSum<double>> endpoint(original.size());
         for (std::size_t species = 0; species < original.size(); ++species)
             endpoint[species] += original[species];
         for (const auto& event : packet.transfers)
         {
             const auto species = chemistry.catalog.index(event.species);
             if (event.donor == P::Dispersed && event.donorPopulation == population.id)
-                endpoint[species] += -static_cast<long double>(event.moles);
+                endpoint[species] += -event.moles;
             if (event.receiver == P::Dispersed && event.receiverPopulation == population.id)
                 endpoint[species] += event.moles;
         }
@@ -911,21 +916,20 @@ BubbleGasPhysics::MultispeciesPopulationPacket ReactingGasModel<Pack, MeshType>:
             std::ranges::all_of(endpoint, [](const auto& moles) { return moles.value() == 0; });
         if (!completelyDissolved)
             continue;
-        detail::CompensatedSum<long double> remaining;
+        detail::CompensatedSum<double> remaining;
         remaining += population.number;
         for (const auto& event : packet.numberEvents)
             if (event.population == population.id)
             {
                 remaining += event.births;
-                remaining += -static_cast<long double>(event.deaths);
+                remaining += -event.deaths;
             }
         const auto death = remaining.value();
-        const double representedDeath = static_cast<double>(death);
-        require(std::isfinite(death) && death >= 0 && std::isfinite(representedDeath) &&
-                    static_cast<long double>(representedDeath) == death,
+        remaining += -death;
+        require(std::isfinite(death) && death >= 0 && remaining.value() == 0,
             "Declared complete dissolution needs a representable explicit remaining-count death.");
-        if (representedDeath > 0)
-            packet.numberEvents.push_back({population.id, 0, representedDeath});
+        if (death > 0)
+            packet.numberEvents.push_back({population.id, 0, death});
     }
     return packet;
 }
@@ -1036,7 +1040,7 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
             d_species_escape_ledgers[owned].externalChange = reacting_species_detail::zero_like(before[owned]);
             d_species_escape_ledgers[owned].chemicalChange = reacting_species_detail::zero_like(before[owned]);
         }
-        std::vector<detail::CompensatedSum<long double>> escapedEnergy(volumes.size()), escapedMass(volumes.size());
+        std::vector<detail::CompensatedSum<double>> escapedEnergy(volumes.size()), escapedMass(volumes.size());
         const auto property_for = [&](Reacting::SpeciesId id) -> const ReactingSpeciesProperties*
         {
             for (const auto& property : d_options.species_properties)
@@ -1054,14 +1058,15 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                     for (std::size_t owned = 0; owned < volumes.size(); ++owned)
                     {
                         const auto cell = static_cast<local_ordinal_type>(owned);
-                        const double amount = rates.value(cell) * volumes[owned] * dt;
+                        const double amount = detail::binary64::product({rates.value(cell), volumes[owned], dt});
                         if (amount == 0.0)
                             continue;
                         require(property && property->carried_molar_enthalpy,
                             "An escaping chemical species requires its supplied carried molar enthalpy closure.");
                         require(std::isfinite(amount) && amount > 0.0, "Escaping species amount is invalid.");
                         auto& ledger = d_species_escape_ledgers[owned];
-                        const double mass = amount * catalog.species()[catalog.index(id)].molarMass;
+                        const double mass =
+                            detail::binary64::product({amount, catalog.species()[catalog.index(id)].molarMass});
                         Reacting::ExternalSpeciesTransfer event{"physical boundary", id, phase, -amount, -mass, 0.0,
                             {-mass * velocity.owned_read_view()(owned, 0), -mass * velocity.owned_read_view()(owned, 1),
                                 -mass * velocity.owned_read_view()(owned, 2)},
@@ -1081,7 +1086,7 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                     }
                 });
         };
-        std::vector<std::vector<detail::CompensatedSum<long double>>> liquid_molar_packets;
+        std::vector<std::vector<detail::CompensatedSum<double>>> liquid_molar_packets;
         std::unique_ptr<face_flux_field_type> liquid_packet_scratch;
         collective_detail::collective_local_validation(*d_mesh, "Liquid canonical packet workspace",
             [&]
@@ -1152,14 +1157,14 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
             collective_detail::collective_local_validation(*d_mesh, "Population number boundary packet",
                 [&]
                 {
-                    detail::CompensatedSum<long double> escaped;
+                    detail::CompensatedSum<double> escaped;
                     for (std::size_t owned = 0; owned < volumes.size(); ++owned)
                     {
                         const auto cell = static_cast<local_ordinal_type>(owned);
                         const double rate = escape_field.value(cell);
                         require(
                             std::isfinite(rate) && rate >= 0, "Population escape rate must be finite/nonnegative.");
-                        escaped += static_cast<long double>(rate) * volumes[owned] * dt;
+                        escaped.append(detail::binary64::product_terms({rate, volumes[owned], dt}));
                     }
                     local_number_escape[p] = narrow(escaped.value());
                     require(local_number_escape[p] >= 0, "Population escaped number must be nonnegative.");
@@ -1513,14 +1518,14 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                     const auto environment =
                         species_environment(cell, time - dt, temperature.value(cell), volumes[owned]);
                     const Reacting::ReactionContext context{catalog, state, environment};
-                    std::array<detail::CompensatedSum<long double>, 3> momentum;
+                    std::array<detail::CompensatedSum<double>, 3> momentum;
                     for (auto& event : d_species_escape_ledgers[owned].externalTransfers)
                     {
                         const auto* property = property_for(event.species);
                         const double enthalpy =
                             property->carried_molar_enthalpy(context, event.phase, event.population);
                         require(std::isfinite(enthalpy), "Supplied boundary species enthalpy is invalid.");
-                        event.energy = narrow(static_cast<long double>(event.moles) * enthalpy);
+                        event.energy = detail::binary64::product({event.moles, enthalpy});
                         escapedEnergy[owned] += event.energy;
                         for (std::size_t component = 0; component < 3; ++component)
                             momentum[component] += event.momentum[component];
@@ -1557,7 +1562,7 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                         continue;
                     const auto donor = carrier >= 0 ? owner : neighbor;
                     std::vector<double> concentration(catalog.species().size());
-                    detail::CompensatedSum<long double> amount, dissolved, mass_rate;
+                    detail::CompensatedSum<double> amount, dissolved, mass_rate;
                     const auto face_row = d_transport_liquid_material_volume_flux.owned_row(face);
                     for (std::size_t i = 0; i < concentration.size(); ++i)
                     {
@@ -1567,7 +1572,8 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                             "Canonical liquid species packet has an inconsistent donor/orientation.");
                         concentration[i] = narrow(std::abs(signed_rate));
                         amount += std::abs(signed_rate);
-                        mass_rate += signed_rate * catalog.species()[i].molarMass;
+                        for (const double term : liquid_molar_packets[i][face_row].components())
+                            mass_rate.append(detail::binary64::product_terms({term, catalog.species()[i].molarMass}));
                         dissolved += species_field(id, P::Dissolved).local_value(donor);
                     }
                     if (d_options.solution_transport != ReactingTransportMode::Advective && dissolved.value() > 0)
@@ -1583,7 +1589,7 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                     const auto density =
                         reacting_species_detail::liquid_density(d_options, d_previous_temperature.local_value(donor),
                             d_absolute_pressure.local_value(donor), concentration);
-                    const double packet = narrow(mass_rate.value() / density);
+                    const double packet = detail::binary64::product({mass_rate.value()}, density);
                     require((carrier > 0 && packet >= 0) || (carrier < 0 && packet <= 0),
                         "Liquid material-volume packet changed canonical orientation.");
                     d_transport_liquid_material_volume_flux.owned_write_view()(
@@ -1706,38 +1712,38 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                         "Field thermal receipt does not match its mechanism/schema.");
                     if (d_options.source_schedule == ReactingSourceSchedule::PrescribedCarrierAfterTemperature)
                     {
-                        require(raw.externalHeat[0] + raw.externalHeat[1] == 0 &&
-                                    std::ranges::all_of(
-                                        raw.reactionHeatContributions, [](const auto& heat)
-                                        { return heat[0] + heat[1] == 0; }) &&
+                        require(detail::binary64::storage_sum(raw.externalHeat).value() == 0 &&
+                                    std::ranges::all_of(raw.reactionHeatContributions, [](const auto& heat)
+                                        { return detail::binary64::storage_sum(heat).value() == 0; }) &&
                                     std::ranges::all_of(chemistry.ledger.externalTransfers,
                                         [](const auto& transfer) { return transfer.energy == 0.0; }),
                             "Post-temperature gas references require exactly zero applied source heat "
                             "in every channel.");
                     }
-                    detail::CompensatedSum<long double> thermalEnergy;
+                    detail::CompensatedSum<double> thermalEnergy;
                     if (bouss)
                     {
                         for (const auto contribution : bouss->thermalContributions)
-                            thermalEnergy += contribution;
+                            for (const double term : detail::binary64::split_storage(contribution))
+                                thermalEnergy += term;
                     }
                     else
                     {
-                        for (const auto part : raw.externalHeat)
-                            thermalEnergy += part;
+                        thermalEnergy.append(detail::binary64::storage_sum(raw.externalHeat));
                         for (const auto& heat : raw.reactionHeatContributions)
-                            for (const auto part : heat)
-                                thermalEnergy += part;
+                            thermalEnergy.append(detail::binary64::storage_sum(heat));
                         for (const auto& transfer : chemistry.ledger.externalTransfers)
                             thermalEnergy += transfer.energy;
                     }
-                    const auto measure = static_cast<long double>(dt) * volumes[owned];
-                    require(std::isfinite(measure) && measure > 0,
-                        "Field thermal source needs a finite positive time-volume measure.");
-                    const auto powerDensity = thermalEnergy.value() / measure;
-                    require(thermalEnergy.value() == 0 || powerDensity != 0,
-                        "Field thermal source underflows its physical rate.");
-                    d_species_thermal_source.owned_write_view()(owned, 0) = narrow(powerDensity);
+                    const double volume = volumes[owned];
+                    require(std::isfinite(dt) && dt > 0 && std::isfinite(volume) && volume > 0,
+                        "Field thermal source needs finite positive time and volume.");
+                    const auto rate = [&](double amount, double factor = 1)
+                    {
+                        return detail::binary64::product(
+                            {amount, factor}, dt, detail::binary64::default_tolerance, volume);
+                    };
+                    d_species_thermal_source.owned_write_view()(owned, 0) = rate(thermalEnergy.value());
                     if (bouss)
                     {
                         const auto& vapor = bouss->vapor;
@@ -1746,9 +1752,9 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                                 ? d_options.bouss_reference
                                       ->gasMolarVolumes[catalog.index(d_options.bouss_sources->vapor->solvent)]
                                 : 0;
-                        const std::array<long double, 5> values{vapor.evaporation / measure,
-                            vapor.condensation / measure, vapor.latentEnergy / measure, vapor.sensibleEnergy / measure,
-                            (static_cast<long double>(vapor.evaporation) - vapor.condensation) * molarVolume / measure};
+                        const std::array values{rate(vapor.evaporation), rate(vapor.condensation),
+                            rate(vapor.latentEnergy), rate(vapor.sensibleEnergy),
+                            rate(vapor.evaporation - vapor.condensation, molarVolume)};
                         for (std::size_t field = 0; field < values.size(); ++field)
                             d_bouss_diagnostics[field]->owned_write_view()(owned, 0) = narrow(values[field]);
                     }
@@ -1759,12 +1765,10 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                                 species_compartment_index(transfer.species, transfer.donor, transfer.donorPopulation);
                             const auto receiver = species_compartment_index(
                                 transfer.species, transfer.receiver, transfer.receiverPopulation);
-                            interphase_step[donor].source_change += -static_cast<long double>(transfer.moles);
+                            interphase_step[donor].source_change += -transfer.moles;
                             interphase_step[receiver].source_change += transfer.moles;
                             const auto species = catalog.index(transfer.species);
-                            const long double intoGas = transfer.receiver == P::Liquid
-                                                            ? -static_cast<long double>(transfer.moles)
-                                                            : transfer.moles;
+                            const double intoGas = transfer.receiver == P::Liquid ? -transfer.moles : transfer.moles;
                             interphase_step[species].gas_subset_source += intoGas;
                             interphase_step[species].solution_subset_source += -intoGas;
                             interphase_step[donor].amount[Reacting::history_detail::InterphaseOutflow] +=
@@ -1777,7 +1781,7 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                     populationLedger.externalChange = reacting_species_detail::zero_like(state);
                     const auto populationInitial = state;
                     const auto initialNumbers = numbers;
-                    std::vector<detail::CompensatedSum<long double>> countEndpoints(numbers.size());
+                    std::vector<detail::CompensatedSum<double>> countEndpoints(numbers.size());
                     require(
                         transportedNumbers.size() == numbers.size(), "Bouss source changed population count shape.");
                     for (std::size_t p = 0; p < numbers.size(); ++p)
@@ -1793,14 +1797,14 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                                 numbers, event.population, &BubbleGasPhysics::PopulationNumberState::population);
                             require(found != numbers.end(), "Bouss count source names an unknown population.");
                             auto& endpoint = countEndpoints[static_cast<std::size_t>(found - numbers.begin())];
-                            endpoint += -static_cast<long double>(event.deaths);
+                            endpoint += -event.deaths;
                             endpoint += event.births;
                         }
                     for (std::size_t p = 0; p < numbers.size(); ++p)
                         require(
                             countEndpoints[p].value() >= 0 && narrow(countEndpoints[p].value()) == numbers[p].number,
                             "Bouss raw source count does not project to its actual count state.");
-                    std::vector<detail::CompensatedSum<long double>> changes(
+                    std::vector<detail::CompensatedSum<double>> changes(
                         state.amounts.size() + state.dispersedPopulations.size() * catalog.species().size());
                     auto materialEndpoints = changes;
                     require(raw.postSourceAmounts.size() == materialEndpoints.size(),
@@ -1810,16 +1814,15 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                         const auto& parts = raw.postSourceAmounts[slot];
                         require(std::isfinite(parts[0]) && std::isfinite(parts[1]),
                             "Raw source endpoint contains a nonfinite part.");
-                        materialEndpoints[slot] += parts[0];
-                        materialEndpoints[slot] += parts[1];
+                        materialEndpoints[slot] = detail::binary64::storage_sum(parts);
                     }
                     // Chemistry receipt excludes paired vapor. Append each
                     // actual source transfer once, before population donors.
                     if (bouss)
                         for (const auto& transfer : bouss->transfers)
                         {
-                            materialEndpoints[species_compartment_index(transfer.species, transfer.donor,
-                                transfer.donorPopulation)] += -static_cast<long double>(transfer.moles);
+                            materialEndpoints[species_compartment_index(
+                                transfer.species, transfer.donor, transfer.donorPopulation)] += -transfer.moles;
                             materialEndpoints[species_compartment_index(
                                 transfer.species, transfer.receiver, transfer.receiverPopulation)] += transfer.moles;
                         }
@@ -1901,7 +1904,7 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                                 transfer.species, transfer.donor, transfer.donorPopulation);
                             const auto receiver = species_compartment_index(
                                 transfer.species, transfer.receiver, transfer.receiverPopulation);
-                            interphase_step[donor].source_change += -static_cast<long double>(transfer.moles);
+                            interphase_step[donor].source_change += -transfer.moles;
                             interphase_step[receiver].source_change += transfer.moles;
                             const auto s = catalog.index(transfer.species);
                             const bool donor_gas = transfer.donor != P::Liquid;
@@ -1911,13 +1914,10 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                             const bool receiver_solution =
                                 transfer.receiver == P::Liquid || transfer.receiver == P::Dissolved;
                             if (donor_gas != receiver_gas)
-                                interphase_step[s].gas_subset_source +=
-                                    receiver_gas ? static_cast<long double>(transfer.moles)
-                                                 : -static_cast<long double>(transfer.moles);
+                                interphase_step[s].gas_subset_source += receiver_gas ? transfer.moles : -transfer.moles;
                             if (donor_solution != receiver_solution)
                                 interphase_step[s].solution_subset_source +=
-                                    receiver_solution ? static_cast<long double>(transfer.moles)
-                                                      : -static_cast<long double>(transfer.moles);
+                                    receiver_solution ? transfer.moles : -transfer.moles;
                             interphase_step[donor].amount[Reacting::history_detail::InterphaseOutflow] +=
                                 transfer.moles;
                             interphase_step[receiver].amount[Reacting::history_detail::InterphaseInflow] +=
@@ -1942,8 +1942,7 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                                 &BubbleGasPhysics::PopulationNumberState::population);
                             require(found != numbers.end() && std::isfinite(event.deaths) && event.deaths >= 0,
                                 "Population count donor event is invalid.");
-                            countDonors[static_cast<std::size_t>(found - numbers.begin())] +=
-                                -static_cast<long double>(event.deaths);
+                            countDonors[static_cast<std::size_t>(found - numbers.begin())] += -event.deaths;
                         }
                         for (const auto& donor : countDonors)
                             if (!std::isfinite(donor.value()) || donor.value() < 0)
@@ -1989,7 +1988,7 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                                 transfer.species, transfer.donor, transfer.donorPopulation);
                             const auto receiver = species_compartment_index(
                                 transfer.species, transfer.receiver, transfer.receiverPopulation);
-                            const auto amount = static_cast<long double>(transfer.moles);
+                            const auto amount = transfer.moles;
                             donorMargins[donor] += -amount; // Never credit incoming material to a gross donor.
                             acceptedMaterial[donor] += -amount;
                             acceptedMaterial[receiver] += amount;
@@ -2021,10 +2020,7 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                             require(std::isfinite(sequential) && sequential >= 0 &&
                                         ((value == 0) == (sequential == 0)),
                                 "Raw population material replay changed an empty/nonempty sequential state.");
-                            const long double scale =
-                                std::max(std::abs(wide), std::abs(static_cast<long double>(sequential)));
-                            require(std::abs(wide - sequential) <=
-                                        64 * std::numeric_limits<double>::epsilon() * scale,
+                            require(detail::binary64::close(wide, sequential, 64 * detail::binary64::epsilon),
                                 "Raw population material replay differs from its actual sequential state.");
                             return value;
                         };
@@ -2053,8 +2049,8 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                             const auto& raw = result.localNumberChanges[p];
                             require(std::isfinite(raw.high) && std::isfinite(raw.correction),
                                 "Population raw number receipt is nonfinite.");
-                            acceptedCounts[p] += raw.high;
-                            acceptedCounts[p] += raw.correction;
+                            acceptedCounts[p].append(
+                                detail::binary64::storage_sum(std::array{raw.high, raw.correction}));
                             const auto wide = acceptedCounts[p].value();
                             acceptedNumbers[p].number = narrow(wide);
                             if (acceptedNumbers[p].number < 0 || (wide > 0 && acceptedNumbers[p].number == 0))
@@ -2066,10 +2062,7 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                             require(std::isfinite(sequential) && sequential >= 0 &&
                                         ((acceptedNumbers[p].number == 0) == (sequential == 0)),
                                 "Population raw count replay changed an empty/nonempty sequential state.");
-                            const long double scale =
-                                std::max(std::abs(wide), std::abs(static_cast<long double>(sequential)));
-                            require(std::abs(wide - sequential) <=
-                                        64 * std::numeric_limits<double>::epsilon() * scale,
+                            require(detail::binary64::close(wide, sequential, 64 * detail::binary64::epsilon),
                                 "Population raw count replay differs from its actual sequential state.");
                         }
                         changes = std::move(acceptedChanges);
@@ -2163,7 +2156,7 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                     if (bouss)
                         for (const auto& transfer : bouss->transfers)
                         {
-                            const auto add = [&](P phase, std::string_view population, long double change)
+                            const auto add = [&](P phase, std::string_view population, double change)
                             {
                                 const auto species = catalog.index(transfer.species);
                                 double* target = nullptr;
@@ -2180,12 +2173,12 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                                         "Vapor phase receipt names an absent population.");
                                     target = &p->amounts[species];
                                 }
-                                detail::CompensatedSum<long double> amount;
+                                detail::CompensatedSum<double> amount;
                                 amount += *target;
                                 amount += change;
                                 *target = narrow(amount.value());
                             };
-                            add(transfer.donor, transfer.donorPopulation, -static_cast<long double>(transfer.moles));
+                            add(transfer.donor, transfer.donorPopulation, -transfer.moles);
                             add(transfer.receiver, transfer.receiverPopulation, transfer.moles);
                         }
                     populationLedger.substeps = substeps;
@@ -2215,28 +2208,29 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
         for (const auto& species : catalog.species())
         {
             std::array<double, 3> local{}, global{};
-            collective_detail::collective_local_validation(*d_mesh, "Reacting species closure input", [&]
-            {
-                std::array<detail::CompensatedSum<long double>, 3> sums;
-                for (std::size_t owned = 0; owned < volumes.size(); ++owned)
+            collective_detail::collective_local_validation(*d_mesh, "Reacting species closure input",
+                [&]
                 {
-                    const auto& after = candidates[owned];
-                    for (std::size_t p = 0; p < 4; ++p)
+                    std::array<detail::CompensatedSum<double>, 3> sums;
+                    for (std::size_t owned = 0; owned < volumes.size(); ++owned)
                     {
-                        const auto phase = static_cast<P>(p);
-                        sums[0] += before[owned].phase_amount(catalog, species.id, phase);
-                        sums[1] += after.phase_amount(catalog, species.id, phase);
-                        sums[2] += d_species_source_ledgers[owned].chemicalChange.phase_amount(
-                            catalog, species.id, phase);
-                        sums[2] += d_species_source_ledgers[owned].externalChange.phase_amount(
-                            catalog, species.id, phase);
-                        sums[2] += d_species_escape_ledgers[owned].externalChange.phase_amount(
-                            catalog, species.id, phase);
+                        const auto& after = candidates[owned];
+                        for (std::size_t p = 0; p < 4; ++p)
+                        {
+                            const auto phase = static_cast<P>(p);
+                            sums[0] += before[owned].phase_amount(catalog, species.id, phase);
+                            sums[1] += after.phase_amount(catalog, species.id, phase);
+                            sums[2] +=
+                                d_species_source_ledgers[owned].chemicalChange.phase_amount(catalog, species.id, phase);
+                            sums[2] +=
+                                d_species_source_ledgers[owned].externalChange.phase_amount(catalog, species.id, phase);
+                            sums[2] +=
+                                d_species_escape_ledgers[owned].externalChange.phase_amount(catalog, species.id, phase);
+                        }
                     }
-                }
-                for (std::size_t i = 0; i < local.size(); ++i)
-                    local[i] = narrow(sums[i].value());
-            });
+                    for (std::size_t i = 0; i < local.size(); ++i)
+                        local[i] = narrow(sums[i].value());
+                });
             Teuchos::reduceAll(
                 *d_mesh->owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, 3, local.data(), global.data());
             const double scale = std::max({std::abs(global[0]), std::abs(global[1]), std::abs(global[2])});
@@ -2286,7 +2280,7 @@ auto ReactingGasModel<Pack, MeshType>::evaluate_species_bubble_volume(
     scalar_type candidate_absolute_pressure_offset) const -> scalar_type
 {
     validate_species_pressure_metadata(candidate_absolute_pressure_offset);
-    detail::CompensatedSum<long double> local;
+    detail::CompensatedSum<double> local;
     scalar_type local_volume{};
     collective_detail::collective_local_validation(*d_mesh, "Reacting candidate mixture bubble volume",
         [&]
@@ -2301,9 +2295,8 @@ auto ReactingGasModel<Pack, MeshType>::evaluate_species_bubble_volume(
                 const double volume = d_mesh->cell_volume(cell);
                 const auto state = cell_species_state(cell, volume);
                 auto environment = species_environment(cell, 0.0, d_previous_temperature.value(cell), volume);
-                environment.absolutePressure = reacting_species_detail::narrow(
-                    static_cast<long double>(environment.absolutePressure) +
-                    candidate_absolute_pressure_offset - d_absolute_pressure_offset);
+                environment.absolutePressure = reacting_species_detail::shifted_pressure(
+                    environment.absolutePressure, candidate_absolute_pressure_offset, d_absolute_pressure_offset);
                 // Resolved inventory is stationary in this backend, but occupies
                 // EOS volume just as it does in alpha_g and pressure validation.
                 std::vector<double> resolved(catalog.species().size());

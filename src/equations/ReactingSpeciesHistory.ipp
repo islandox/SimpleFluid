@@ -28,7 +28,8 @@ void ReactingGasModel<Pack, MeshType>::publish_species_history(std::span<const R
     species_step_sums step, bool initialize, std::span<const Reacting::ReactionLocalReceipt> chemical_receipts)
 {
     namespace H = Reacting::history_detail;
-    using Sum = H::Sum;
+    namespace B64 = detail::binary64;
+    using B64::Sum;
     using reacting_species_detail::narrow;
     using reacting_species_detail::require;
     const auto& mechanism = *d_options.reaction_mechanism;
@@ -62,17 +63,26 @@ void ReactingGasModel<Pack, MeshType>::publish_species_history(std::span<const R
                         current[s] += state.phase_amount(
                             catalog, catalog.species()[s].id, static_cast<Reacting::SpeciesPhase>(phase));
             }
-            if (initialize)
-                candidate.initial_local = current;
-            const auto add = [&](std::size_t slot, H::EventMetric metric, long double amount)
+            auto initial = current;
+            std::vector<Sum> net_events(ns);
+            std::vector<std::array<Sum, H::CumulativeMetricCount>> cumulative(ns);
+            if (!initialize)
+                for (std::size_t s = 0; s < ns; ++s)
+                {
+                    initial[s] = B64::storage_sum(candidate.initial_local[s].components());
+                    net_events[s] = B64::storage_sum(candidate.net_local[s].components());
+                    for (std::size_t k = 0; k < H::CumulativeMetricCount; ++k)
+                        cumulative[s][k] = B64::storage_sum(candidate.cumulative_local[s][k].components());
+                }
+            const auto add = [&](std::size_t slot, H::EventMetric metric, double amount)
             {
                 require(std::isfinite(amount) && amount >= 0, "History event amount is invalid.");
                 step[slot].amount[metric] += amount;
             };
-            const auto total = [&](std::size_t s, H::CumulativeMetric metric, long double amount)
+            const auto total = [&](std::size_t s, H::CumulativeMetric metric, double amount)
             {
                 require(std::isfinite(amount) && amount >= 0, "Cumulative history amount is invalid.");
-                candidate.cumulative_local[s][metric] += amount;
+                cumulative[s][metric] += amount;
                 // Gross reporting totals never seed the independently accumulated signed net.
             };
             if (!initialize)
@@ -81,7 +91,7 @@ void ReactingGasModel<Pack, MeshType>::publish_species_history(std::span<const R
                             d_species_escape_ledgers.size() == states.size() &&
                             chemical_receipts.size() == states.size(),
                     "Accepted event ledgers/raw chemistry receipts have wrong owned size.");
-                std::vector<std::vector<std::pair<std::size_t, long double>>> net(mechanism.reactions().size());
+                std::vector<std::vector<std::pair<std::size_t, Sum>>> net(mechanism.reactions().size());
                 for (std::size_t r = 0; r < mechanism.reactions().size(); ++r)
                 {
                     std::vector<Sum> coefficients(ns);
@@ -89,7 +99,7 @@ void ReactingGasModel<Pack, MeshType>::publish_species_history(std::span<const R
                         coefficients[catalog.index(term.species)] += term.coefficient;
                     for (std::size_t s = 0; s < ns; ++s)
                         if (coefficients[s].value() != 0)
-                            net[r].push_back({s, coefficients[s].value()});
+                            net[r].push_back({s, coefficients[s]});
                 }
                 for (std::size_t cell = 0; cell < states.size(); ++cell)
                 {
@@ -99,16 +109,19 @@ void ReactingGasModel<Pack, MeshType>::publish_species_history(std::span<const R
                         "Accepted raw chemistry history belongs to another ordered schema.");
                     for (const auto& change : raw.chemicalChanges)
                     {
-                        require(std::isfinite(change.moles), "Raw accepted chemical change is nonfinite.");
+                        const auto parts = B64::split_storage(change.moles);
                         const auto slot = species_compartment_index(change.species, change.phase, change.population);
                         const auto s = catalog.index(change.species);
-                        step[slot].source_change += change.moles;
-                        candidate.net_local[s] += change.moles;
-                        if (change.phase != Reacting::SpeciesPhase::Liquid)
-                            step[s].gas_subset_source += change.moles;
-                        if (change.phase == Reacting::SpeciesPhase::Liquid ||
-                            change.phase == Reacting::SpeciesPhase::Dissolved)
-                            step[s].solution_subset_source += change.moles;
+                        for (const double part : parts)
+                        {
+                            step[slot].source_change += part;
+                            net_events[s] += part;
+                            if (change.phase != Reacting::SpeciesPhase::Liquid)
+                                step[s].gas_subset_source += part;
+                            if (change.phase == Reacting::SpeciesPhase::Liquid ||
+                                change.phase == Reacting::SpeciesPhase::Dissolved)
+                                step[s].solution_subset_source += part;
+                        }
                     }
                     require(source.forwardReactionExtents.size() == mechanism.reactions().size() &&
                                 source.reverseReactionExtents.size() == mechanism.reactions().size(),
@@ -122,30 +135,34 @@ void ReactingGasModel<Pack, MeshType>::publish_species_history(std::span<const R
                                     std::isfinite(source.reverseReactionExtents[r]) &&
                                     source.reverseReactionExtents[r] >= 0,
                             "Directional extents must be finite and nonnegative.");
-                        for (long double extent : {static_cast<long double>(source.forwardReactionExtents[r]),
-                                 -static_cast<long double>(source.reverseReactionExtents[r])})
+                        for (const double extent :
+                            {source.forwardReactionExtents[r], -source.reverseReactionExtents[r]})
                         {
                             for (const auto& term : mechanism.reactions()[r].changes)
                             {
-                                const long double delta = term.coefficient * extent;
-                                add(species_compartment_index(term.species, term.phase, term.population),
-                                    delta >= 0 ? H::ChemicalProduction : H::ChemicalConsumption, std::abs(delta));
+                                const auto slot = species_compartment_index(term.species, term.phase, term.population);
+                                const auto side = (term.coefficient < 0) == (extent < 0) ? H::ChemicalProduction
+                                                                                         : H::ChemicalConsumption;
+                                step[slot].amount[side].append(
+                                    B64::product_terms({std::abs(term.coefficient), std::abs(extent)}));
                             }
                             // Net species coefficients avoid treating phase relocation as molecular creation.
                             for (const auto& [s, coefficient] : net[r])
                             {
-                                const long double delta = coefficient * extent;
-                                total(s, delta >= 0 ? H::Produced : H::Consumed, std::abs(delta));
+                                const bool positive = (coefficient.value() < 0) == (extent < 0);
+                                auto& quantity = cumulative[s][positive ? H::Produced : H::Consumed];
+                                for (const double part : coefficient.components())
+                                    quantity.append(B64::product_terms({part, positive ? extent : -extent}));
                             }
                         }
                     }
                     for (const auto& transfer : source.externalTransfers)
                     {
-                        const auto amount = std::abs(static_cast<long double>(transfer.moles));
+                        const auto amount = std::abs(transfer.moles);
                         const auto slot =
                             species_compartment_index(transfer.species, transfer.phase, transfer.population);
                         const auto s = catalog.index(transfer.species);
-                        candidate.net_local[s] += transfer.moles;
+                        net_events[s] += transfer.moles;
                         step[slot].source_change += transfer.moles;
                         if (transfer.phase != Reacting::SpeciesPhase::Liquid)
                             step[s].gas_subset_source += transfer.moles;
@@ -163,39 +180,49 @@ void ReactingGasModel<Pack, MeshType>::publish_species_history(std::span<const R
                                     event.mass <= 0 && std::isfinite(event.energy),
                             "Invalid physical escape trace.");
                         const auto slot = species_compartment_index(event.species, event.phase, event.population);
-                        add(slot, H::PhysicalOutflow, -static_cast<long double>(event.moles));
-                        total(catalog.index(event.species), H::Escaped, -static_cast<long double>(event.moles));
-                        candidate.net_local[catalog.index(event.species)] += event.moles;
-                        step[slot].escaped_mass += -static_cast<long double>(event.mass);
-                        step[slot].escaped_enthalpy += -static_cast<long double>(event.energy);
+                        add(slot, H::PhysicalOutflow, -event.moles);
+                        total(catalog.index(event.species), H::Escaped, -event.moles);
+                        net_events[catalog.index(event.species)] += event.moles;
+                        step[slot].escaped_mass += -event.mass;
+                        step[slot].escaped_enthalpy += -event.energy;
                         for (std::size_t axis = 0; axis < 3; ++axis)
                         {
                             require(std::isfinite(event.momentum[axis]), "Nonfinite escape momentum trace.");
-                            step[slot].escaped_momentum[axis] += -static_cast<long double>(event.momentum[axis]);
+                            step[slot].escaped_momentum[axis] += -event.momentum[axis];
                         }
                     }
                 }
             }
-            const auto append = [&](long double value)
+            const auto append = [&](double value)
             {
                 require(std::isfinite(value), "History reduction input overflowed.");
                 local.push_back(narrow(value));
             };
+            const auto store = [](const Sum& amount)
+            {
+                const auto [high, correction] = amount.components();
+                return H::Sum::from_components(high, correction);
+            };
             for (std::size_t s = 0; s < ns; ++s)
             {
-                append(candidate.initial_local[s].value());
+                append(initial[s].value());
                 append(current[s].value());
-                append(candidate.net_local[s].value());
-                for (const auto& amount : candidate.cumulative_local[s])
-                    append(amount.value());
+                append(net_events[s].value());
+                candidate.initial_local[s] = store(initial[s]);
+                candidate.net_local[s] = store(net_events[s]);
+                for (std::size_t k = 0; k < H::CumulativeMetricCount; ++k)
+                {
+                    append(cumulative[s][k].value());
+                    candidate.cumulative_local[s][k] = store(cumulative[s][k]);
+                }
             }
             for (std::size_t s = 0; s < ns; ++s)
             {
                 Sum gas, solution;
                 for (std::size_t compartment = 0; compartment < compartments; ++compartment)
                 {
-                    gas += step[compartment * ns + s].gas_subset_source.value();
-                    solution += step[compartment * ns + s].solution_subset_source.value();
+                    gas.append(step[compartment * ns + s].gas_subset_source);
+                    solution.append(step[compartment * ns + s].solution_subset_source);
                 }
                 append(gas.value());
                 append(solution.value());
@@ -227,7 +254,7 @@ void ReactingGasModel<Pack, MeshType>::publish_species_history(std::span<const R
                 report.species = catalog.species()[s].id;
                 const auto initial = global[position++], current = global[position++];
                 const auto net_change = global[position++];
-                std::array<long double, H::CumulativeMetricCount> amounts;
+                std::array<double, H::CumulativeMetricCount> amounts;
                 for (auto& amount : amounts)
                     amount = global[position++];
                 report.initial_moles = narrow(initial);
@@ -244,8 +271,9 @@ void ReactingGasModel<Pack, MeshType>::publish_species_history(std::span<const R
                 residual += net_change;
                 residual += -current;
                 report.inventory_error = narrow(residual.value());
-                const auto scale = std::max<long double>({std::abs(initial), std::abs(current), std::abs(net_change)});
-                require(std::abs(residual.value()) <= 4096 * std::numeric_limits<double>::epsilon() * scale,
+                const auto scale = std::max({std::abs(initial), std::abs(current), std::abs(net_change)});
+                require(
+                    residual.value() == 0 || (scale > 0 && std::abs(residual.value()) / scale <= 4096 * B64::epsilon),
                     "Cumulative species history fails closure on its actual inventory scale.");
             }
             candidate.subset_step.resize(ns);
@@ -263,7 +291,7 @@ void ReactingGasModel<Pack, MeshType>::publish_species_history(std::span<const R
                                                    : Reacting::SpeciesPhase::Dispersed;
                     report.population = compartment < 4 ? std::string{} : d_options.population_ids[compartment - 4];
                     report.signed_source_change = narrow(global[position++]);
-                    std::array<long double, H::EventMetricCount> amount;
+                    std::array<double, H::EventMetricCount> amount;
                     for (auto& value : amount)
                         value = global[position++];
                     report.chemical_production = narrow(amount[H::ChemicalProduction]);

@@ -39,6 +39,15 @@ public:
     /** Preserve both native components when handing off a raw subtotal. */
     [[nodiscard]] std::array<Scalar, 2> components() const noexcept { return {d_sum, d_correction}; }
 
+    /** Restore a stored subtotal without rounding its components together. */
+    [[nodiscard]] static CompensatedSum from_components(Scalar sum, Scalar correction) noexcept
+    {
+        CompensatedSum result;
+        result.d_sum = sum;
+        result.d_correction = correction;
+        return result;
+    }
+
 private:
     Scalar d_sum{};
     Scalar d_correction{};

@@ -101,13 +101,18 @@ TEST(BoussFiniteVaporTest, SharedGasRequestAdmissionPrecedesVaporWithoutScalingA
     EXPECT_LE(accepted.vapor.evaporation, 1e-15);
     // Independently sum the actual stored products, without a capacity tolerance
     // or the production helper's rounded double volume report.
-    detail::CompensatedSum<long double> remaining;
-    remaining += static_cast<long double>(f.environment.bulkVolume) * .2;
+    detail::CompensatedSum<double> remaining;
+    const auto appendProduct = [&](double lhs, double rhs)
+    {
+        const double rounded = lhs * rhs;
+        remaining += rounded;
+        remaining += std::fma(lhs, rhs, -rounded);
+    };
+    appendProduct(f.environment.bulkVolume, .2);
     for (std::size_t i = 0; i < f.catalog->species().size(); ++i)
     {
         const auto id = f.catalog->species()[i].id;
-        remaining += -static_cast<long double>(accepted.state.amount(*f.catalog, id, P::Resolved)) *
-                     f.volumes.gasMolarVolumes[i];
+        appendProduct(-accepted.state.amount(*f.catalog, id, P::Resolved), f.volumes.gasMolarVolumes[i]);
     }
     EXPECT_GE(remaining.value(), 0);
     EXPECT_GT(accepted.admissions[0].admittedMoles, 0);
@@ -295,6 +300,78 @@ TEST(BoussFiniteVaporTest, RawGasCapacityDoesNotLoseOneMoleBesideHugeExistingSto
     EXPECT_THROW(f.step(1, .5, actual), std::invalid_argument);
     EXPECT_DOUBLE_EQ(f.initial.amount(*f.catalog, gasOne, P::Resolved), 1e20);
 }
+TEST(BoussFiniteVaporTest, CapacityProductCannotHideAnExactOneCubicMeterOverdraw)
+{
+    Fixture f;
+    constexpr double n = 0x1p40;
+    f.sources.vapor.reset();
+    f.environment.bulkVolume = (n + 1) * 0x1p41;
+    f.volumes.gasMolarVolumes[f.catalog->index(gasOne)] = n;
+    f.initial.set_amount(*f.catalog, gasOne, P::Resolved, n);
+    // The exact capacity is (N+1)(N-1)=N*N-1, while the existing
+    // gas occupies N*N. Both round to the same reported binary64 volume.
+    EXPECT_THROW(f.step(1, (n - 1) * 0x1p-41), std::invalid_argument);
+    EXPECT_NO_THROW(f.step(1, n * 0x1p-41));
+}
+TEST(BoussFiniteVaporTest, CapacityPreservesTheSignOfVolumesBelowOneQuantum)
+{
+    constexpr double quantum = std::numeric_limits<double>::denorm_min();
+    Fixture f;
+    f.sources.vapor.reset();
+    f.initial = R::CellSpeciesState(*f.catalog);
+    f.initial.set_amount(*f.catalog, gasOne, P::Resolved, quantum);
+    f.environment.bulkVolume = quantum;
+    // All three physical capacity margins are distinguishable even though
+    // neither positive occupancy product by itself narrows to a nonzero double.
+    f.volumes.gasMolarVolumes[f.catalog->index(gasOne)] = .25;
+    EXPECT_NO_THROW(f.step(1, .25));
+    EXPECT_THROW(f.step(1, 0), std::invalid_argument);
+    f.volumes.gasMolarVolumes[f.catalog->index(gasOne)] = .375;
+    EXPECT_THROW(f.step(1, .25), std::invalid_argument);
+}
+TEST(BoussFiniteVaporTest, FullNormalCapacityRejectsASeparateSubQuantumDebit)
+{
+    constexpr double quantum = std::numeric_limits<double>::denorm_min();
+    Fixture f;
+    f.sources.vapor.reset();
+    f.initial = R::CellSpeciesState(*f.catalog);
+    f.environment.bulkVolume = 2;
+    f.volumes.gasMolarVolumes[f.catalog->index(gasOne)] = 1.;
+    f.volumes.gasMolarVolumes[f.catalog->index(gasTwo)] = .25;
+    f.initial.set_amount(*f.catalog, gasOne, P::Resolved, 1.);
+    R::ReactionSourceInput actual;
+    actual.externalTransfers = {{"finite trace feed", gasTwo, P::Resolved, quantum, quantum, 0}};
+    EXPECT_THROW(f.step(1, .5, actual), std::invalid_argument);
+
+    // An equal and opposite raw change between already occupied stocks
+    // leaves both the unrounded and stored volume margins at exactly zero.
+    f.volumes.gasMolarVolumes[f.catalog->index(gasOne)] = .25;
+    f.initial.set_amount(*f.catalog, gasOne, P::Resolved, 2.);
+    f.initial.set_amount(*f.catalog, gasTwo, P::Resolved, 2.);
+    actual.externalTransfers.push_back({"finite trace exit", gasOne, P::Resolved, -quantum, -quantum, 0});
+    EXPECT_NO_THROW(f.step(1, .5, actual));
+}
+TEST(BoussFiniteVaporTest, RoundedSubnormalProductsCannotHideAnEighthQuantumOverdraw)
+{
+    constexpr double quantum = std::numeric_limits<double>::denorm_min();
+    Fixture f;
+    f.sources.vapor.reset();
+    f.initial = R::CellSpeciesState(*f.catalog);
+    f.environment.bulkVolume = 4;
+    f.volumes.gasMolarVolumes[f.catalog->index(gasOne)] = 1.;
+    f.volumes.gasMolarVolumes[f.catalog->index(gasTwo)] = .375;
+    f.initial.set_amount(*f.catalog, gasOne, P::Resolved, .5);
+    f.initial.set_amount(*f.catalog, gasTwo, P::Resolved, 4.);
+    R::ReactionSourceInput actual;
+    actual.externalTransfers = {{"finite trace exit", gasOne, P::Resolved, -quantum, -quantum, 0},
+        {"finite trace feed", gasTwo, P::Resolved, 2 * quantum, 2 * quantum, 0}};
+    // Reserving 0.75 quantum fits one quantum of headroom. Reserving 1.125
+    // does not. Both requests round to one quantum of volume, and neither
+    // changes the represented gas-stock values.
+    EXPECT_NO_THROW(f.step(1, .5, actual));
+    actual.externalTransfers[1].moles = actual.externalTransfers[1].mass = 3 * quantum;
+    EXPECT_THROW(f.step(1, .5, actual), std::invalid_argument);
+}
 TEST(BoussFiniteVaporTest, MicroLargeConversionPreservesEverySpeciesAndExplicitCounts)
 {
     Fixture f;
@@ -392,11 +469,12 @@ TEST(BoussFiniteVaporTest, WallBulkCannotSpendMoreThanSharedFiniteSolvent)
     auto wall = wall_budget(f, {{0, 91, 100}});
     const auto accepted =
         R::advance_bouss_sources(f.mechanism, f.volumes, f.sources, f.initial, {}, f.environment, 1, .9, {}, {}, &wall);
-    long double remaining = f.initial.amount(*f.catalog, solvent, P::Liquid);
+    detail::CompensatedSum<double> remaining;
+    remaining += f.initial.amount(*f.catalog, solvent, P::Liquid);
     for (const auto& origin : accepted.vapor.evaporationAdmissions)
-        remaining -= origin.admittedMoles;
-    EXPECT_GE(remaining, 0);
-    EXPECT_DOUBLE_EQ(accepted.state.amount(*f.catalog, solvent, P::Liquid), static_cast<double>(remaining));
+        remaining += -origin.admittedMoles;
+    EXPECT_GE(remaining.value(), 0);
+    EXPECT_DOUBLE_EQ(accepted.state.amount(*f.catalog, solvent, P::Liquid), remaining.value());
     EXPECT_NEAR(accepted.vapor.evaporationAdmissions[0].admittedMoles, .0015, 1e-17);
     EXPECT_NEAR(accepted.vapor.evaporationAdmissions[1].admittedMoles, .0015, 1e-17);
     EXPECT_NEAR(accepted.vapor.evaporation, .003, 1e-17);
@@ -487,10 +565,10 @@ TEST(BoussFiniteVaporTest, RawNumberReceiptRetainsSmallBirthAfterCompleteHugeCou
         R::advance_bouss_population_exchange(*f.catalog, f.volumes, f.initial, numbers, f.environment, .3, packet);
     EXPECT_DOUBLE_EQ(accepted.numbers[0].number, 1);
     ASSERT_EQ(accepted.localNumberChanges.size(), 1);
-    detail::CompensatedSum<long double> endpoint;
+    detail::CompensatedSum<double> endpoint;
     endpoint += numbers[0].number;
-    endpoint += accepted.localNumberChanges[0].high;
-    endpoint += accepted.localNumberChanges[0].correction;
+    endpoint += static_cast<double>(accepted.localNumberChanges[0].high);
+    endpoint += static_cast<double>(accepted.localNumberChanges[0].correction);
     EXPECT_EQ(endpoint.value(), 1.0L);
 }
 TEST(BoussFiniteVaporTest, RawActualDonorDebitCannotFundAMaximalAdmittedRequest)
@@ -527,10 +605,10 @@ TEST(BoussFiniteVaporTest, CompositeRawEndpointRetainsActualCreditAndAdmittedRea
     EXPECT_DOUBLE_EQ(accepted.admissions.front().admittedMoles, 1);
     const auto slot = static_cast<std::size_t>(P::Resolved) * f.catalog->species().size() + f.catalog->index(gasOne);
     ASSERT_EQ(accepted.chemistry.localReceipt.postSourceAmounts.size(), accepted.chemistry.state.amounts.size());
-    detail::CompensatedSum<long double> residual;
-    residual += accepted.chemistry.localReceipt.postSourceAmounts[slot][0];
-    residual += accepted.chemistry.localReceipt.postSourceAmounts[slot][1];
-    residual += -1e20L;
+    detail::CompensatedSum<double> residual;
+    residual += static_cast<double>(accepted.chemistry.localReceipt.postSourceAmounts[slot][0]);
+    residual += static_cast<double>(accepted.chemistry.localReceipt.postSourceAmounts[slot][1]);
+    residual += -1e20;
     EXPECT_EQ(residual.value(), 1.0L); // Exact actual chemistry1e20 plus admitted1, before coarse reporting.
 }
 TEST(BoussFiniteVaporTest, RawActualSolventWithdrawalCannotFundFullWallEvaporation)

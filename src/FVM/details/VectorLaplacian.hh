@@ -4,8 +4,11 @@
  */
 #pragma once
 
-#include "geometry/MeshConcepts.hh"
 #include "FVM/TransportSystem.hh"
+#include "geometry/MeshConcepts.hh"
+#include "utils/details/Binary64Arithmetic.hh"
+
+#include <numeric>
 
 namespace SimpleFluid::FVM
 {
@@ -67,13 +70,15 @@ void unit_vector_laplacian(const VectorField& velocity, const TensorField& gradi
         const auto volume = geometry.volumes[owned];
         if (!std::isfinite(volume) || volume <= 0)
             throw std::invalid_argument("Vector Laplacian requires finite positive volumes.");
-        std::array<long double, 3> sum{};
+        using Sum = SimpleFluid::detail::CompensatedSum<double>;
+        namespace binary64 = SimpleFluid::detail::binary64;
+        std::array<Sum, 3> sum{};
         for (size_t slot = geometry.face_offsets[owned]; slot < geometry.face_offsets[owned + 1]; ++slot)
         {
             const auto& face = geometry.faces[slot];
             const auto f = face.face_lid;
             typename MeshType::Vec3 direction{}, difference{};
-            long double coefficient{};
+            double coefficient{};
             if (face.interior)
             {
                 direction = mesh.cell_center_vector(f, cell);
@@ -94,10 +99,12 @@ void unit_vector_laplacian(const VectorField& velocity, const TensorField& gradi
                     const auto distance = detail::boundary_normal_distance(mesh, f, cell);
                     if (!std::isfinite(distance) || distance <= 0)
                         throw std::invalid_argument("Slip Laplacian requires a positive normal distance.");
-                    long double un = 0;
-                    for (size_t i = 0; i < 3; ++i) un += u(cell, i) * normal.component(i);
+                    Sum un;
+                    for (size_t i = 0; i < 3; ++i)
+                        binary64::append_product(un, u(cell, i), normal.component(i));
                     const auto area = detail::laplacian_face_area(mesh, f, cell).dot(normal);
-                    for (size_t i = 0; i < 3; ++i) sum[i] -= normal.component(i) * un * area / distance;
+                    for (size_t i = 0; i < 3; ++i)
+                        sum[i].append(binary64::product_terms({-normal.component(i), un.value(), area}, distance));
                     continue;
                 }
                 if (type != BoundaryConditionType::Dirichlet && type != BoundaryConditionType::NoSlip)
@@ -118,20 +125,19 @@ void unit_vector_laplacian(const VectorField& velocity, const TensorField& gradi
             const auto tangent = area - direction * static_cast<typename MeshType::scalar_type>(coefficient);
             for (size_t i = 0; i < 3; ++i)
             {
-                long double flux = coefficient * difference.component(i);
+                binary64::append_product(sum[i], coefficient, difference.component(i));
                 for (size_t j = 0; j < 3; ++j)
                 {
-                    const long double grad = face.interior
-                        ? (static_cast<long double>(g(cell, 3*i+j)) + g(face.other, 3*i+j)) / 2
-                        : g(cell, 3*i+j);
-                    flux += grad * tangent.component(j);
+                    const double grad = face.interior ? std::midpoint(static_cast<double>(g(cell, 3 * i + j)),
+                                                            static_cast<double>(g(face.other, 3 * i + j)))
+                                                      : g(cell, 3 * i + j);
+                    binary64::append_product(sum[i], grad, tangent.component(j));
                 }
-                sum[i] += flux;
             }
         }
         for (size_t i = 0; i < 3; ++i)
         {
-            const auto value = static_cast<typename MeshType::scalar_type>(sum[i] / volume);
+            const auto value = static_cast<typename MeshType::scalar_type>(sum[i].value() / volume);
             if (!std::isfinite(value))
                 throw std::invalid_argument("SAS vector Laplacian encountered nonfinite velocity/gradient or geometry.");
             lap(cell, i) = value;

@@ -1,10 +1,12 @@
 #include "equations/GrayDiffuseEnclosure.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 
 #include <Teuchos_LAPACK.hpp>
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <numeric>
 #include <stdexcept>
 #include <utility>
 
@@ -52,28 +54,31 @@ GrayDiffuseEnclosure::GrayDiffuseEnclosure(std::vector<real_t> areas,
             // Relative to the exchange itself: zero entries cannot hide a finite asymmetric entry.
             if (std::abs(a - b) > tolerance * std::max(a, b))
                 throw std::invalid_argument("Gray diffuse enclosure exchange areas violate reciprocity.");
-            exchange_[i * count + j] = exchange_[j * count + i] = 0.5 * a + 0.5 * b;
+            exchange_[i * count + j] = exchange_[j * count + i] = std::midpoint(a, b);
         }
     matrix_.resize(count * count);
     real_t norm = 0.0;
     for (std::size_t i = 0; i < count; ++i)
     {
-        long double row = 0.0;
+        detail::CompensatedSum<double> row;
+        const int scale = -std::ilogb(areas_[i]);
         for (std::size_t j = 0; j < count; ++j)
         {
-            row += exchange_[i * count + j];
-            matrix_[j * count + i] = (i == j ? 1.0 : 0.0) -
-                (1.0 - emissivities_[i]) * (exchange_[i * count + j] / areas_[i]);
+            row += std::scalbn(exchange_[i * count + j], scale);
+            matrix_[j * count + i] =
+                std::fma(emissivities_[i] - 1, exchange_[i * count + j] / areas_[i], i == j ? 1. : 0.);
         }
-        if (std::abs(row - areas_[i]) > tolerance * areas_[i])
+        const double scaled_area = std::scalbn(areas_[i], scale);
+        row += -scaled_area;
+        if (!std::isfinite(row.value()) || std::abs(row.value()) > tolerance * scaled_area)
             throw std::invalid_argument("Gray diffuse enclosure exchange areas do not close each row.");
     }
     for (std::size_t j = 0; j < count; ++j)
     {
-        real_t column = 0.0;
+        detail::CompensatedSum<double> column;
         for (std::size_t i = 0; i < count; ++i)
             column += std::abs(matrix_[j * count + i]);
-        norm = std::max(norm, column);
+        norm = std::max(norm, column.value());
     }
     lu_ = matrix_;
     pivots_.resize(count);
@@ -88,29 +93,29 @@ GrayDiffuseEnclosure::GrayDiffuseEnclosure(std::vector<real_t> areas,
     // allowance before screening; uncertain/reflective cases retain the
     // previous inverse-column metric and its unchanged rejection threshold.
     const auto epsilon = std::numeric_limits<real_t>::epsilon();
-    const long double roundoff = 64.0L * epsilon * count * count;
-    long double minimum_delta = std::numeric_limits<long double>::infinity();
-    long double norm_upper = 0.0L;
+    const double roundoff = 64.0 * epsilon * count * count;
+    double minimum_delta = std::numeric_limits<double>::infinity();
     for (std::size_t i = 0; i < count; ++i)
     {
-        long double off_diagonal = 0.0L;
+        detail::CompensatedSum<double> dominance, magnitude;
+        const double diagonal = std::abs(matrix_[i * count + i]);
+        dominance += diagonal;
+        magnitude += diagonal;
         for (std::size_t j = 0; j < count; ++j)
-            if (i != j) off_diagonal += std::abs(matrix_[j * count + i]);
-        const auto diagonal = static_cast<long double>(std::abs(matrix_[i * count + i]));
-        minimum_delta = std::min(minimum_delta,
-            diagonal - off_diagonal - roundoff * (diagonal + off_diagonal));
+            if (i != j)
+            {
+                const double off_diagonal = std::abs(matrix_[j * count + i]);
+                dominance += -off_diagonal;
+                magnitude += off_diagonal;
+            }
+        dominance += -roundoff * magnitude.value();
+        minimum_delta = std::min(minimum_delta, dominance.value());
     }
-    for (std::size_t j = 0; j < count; ++j)
-    {
-        long double column_sum = 0.0L;
-        for (std::size_t i = 0; i < count; ++i)
-            column_sum += std::abs(matrix_[j * count + i]);
-        norm_upper = std::max(norm_upper, column_sum * (1.0L + roundoff));
-    }
+    const double norm_upper = norm * (1 + roundoff);
     const auto threshold = 64.0 * epsilon;
     bool condition_is_estimate = false;
     const auto reciprocal_lower_bound = minimum_delta / (count * norm_upper);
-    if (minimum_delta > 0.0L && std::isfinite(reciprocal_lower_bound) && reciprocal_lower_bound > threshold)
+    if (minimum_delta > 0. && std::isfinite(reciprocal_lower_bound) && reciprocal_lower_bound > threshold)
     {
         std::vector<real_t> work(4 * count);
         std::vector<int> integer_work(count);
@@ -128,10 +133,10 @@ GrayDiffuseEnclosure::GrayDiffuseEnclosure(std::vector<real_t> areas,
             lapack.GETRS('N', n, 1, lu_.data(), n, pivots_.data(), column.data(), n, &info);
             if (info != 0)
                 throw std::runtime_error("Gray diffuse enclosure LAPACK condition solve failed.");
-            real_t sum = 0.0;
+            detail::CompensatedSum<double> sum;
             for (const auto value : column)
-                sum = checked(sum + std::abs(checked(value)));
-            inverse_norm = std::max(inverse_norm, sum);
+                sum += std::abs(checked(value));
+            inverse_norm = std::max(inverse_norm, checked(sum.value()));
         }
         reciprocal_condition_ = 1.0 / (norm * inverse_norm);
     }
@@ -177,31 +182,36 @@ GrayDiffuseEnclosureResult GrayDiffuseEnclosure::evaluate(std::span<const real_t
     real_t scale = 0.0;
     for (std::size_t i = 0; i < count; ++i)
     {
-        long double residual = -rhs[i], irradiation = 0.0;
-        real_t row_scale = std::abs(rhs[i]);
+        detail::CompensatedSum<double> residual, irradiation, row_scale;
+        residual += -rhs[i];
+        row_scale += std::abs(rhs[i]);
         for (std::size_t j = 0; j < count; ++j)
         {
             const auto radiosity = checked(result.radiosity_delta[j]);
-            irradiation += static_cast<long double>(exchange_[i * count + j] / areas_[i]) * radiosity;
-            residual += static_cast<long double>(matrix_[j * count + i]) * radiosity;
-            row_scale += std::abs(matrix_[j * count + i] * radiosity);
+            const auto coefficient = matrix_[j * count + i];
+            detail::binary64::append_product(irradiation, exchange_[i * count + j] / areas_[i], radiosity);
+            detail::binary64::append_product(residual, coefficient, radiosity);
+            detail::binary64::append_product(row_scale, std::abs(coefficient), std::abs(radiosity));
         }
-        result.irradiation_delta[i] = checked(static_cast<real_t>(irradiation));
+        result.irradiation_delta[i] = checked(irradiation.value());
         result.radiosity[i] = checked(reference_blackbody + result.radiosity_delta[i]);
         result.irradiation[i] = checked(reference_blackbody + result.irradiation_delta[i]);
-        result.equation_residual = std::max(result.equation_residual, checked(std::abs(static_cast<real_t>(residual))));
-        scale = std::max(scale, checked(row_scale));
+        result.equation_residual = std::max(result.equation_residual, checked(std::abs(residual.value())));
+        scale = std::max(scale, checked(row_scale.value()));
     }
     if (result.equation_residual > 256.0 * std::numeric_limits<real_t>::epsilon() * scale)
         throw std::runtime_error("Gray diffuse enclosure radiosity equation residual is too large.");
+    std::vector<detail::CompensatedSum<double>> heat_rate(count);
     for (std::size_t i = 0; i < count; ++i)
         for (auto j = i + 1; j < count; ++j)
         {
-            const auto heat = checked(exchange_[i * count + j] *
-                (result.radiosity_delta[i] - result.radiosity_delta[j]));
-            result.outward_heat_rate[i] = checked(result.outward_heat_rate[i] + heat);
-            result.outward_heat_rate[j] = checked(result.outward_heat_rate[j] - heat);
+            const double area = exchange_[i * count + j];
+            const double difference = result.radiosity_delta[i] - result.radiosity_delta[j];
+            detail::binary64::append_product(heat_rate[i], area, difference);
+            detail::binary64::append_product(heat_rate[j], -area, difference);
         }
+    for (std::size_t i = 0; i < count; ++i)
+        result.outward_heat_rate[i] = checked(heat_rate[i].value());
     return result;
 }
 } // namespace SimpleFluid

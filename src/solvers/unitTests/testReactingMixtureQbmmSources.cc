@@ -4,7 +4,6 @@
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "utils/testing_environment.hh"
-#include "utils/testing_long_double.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <bit>
@@ -555,7 +554,6 @@ TEST(ReactingMixtureQbmmSourcesTest, TwoNodeDisappearanceSpendsExactMaterialAndC
 
 TEST(ReactingMixtureQbmmSourcesTest, SameNodeCoalescenceAndBreakupRequireConvergedGrossTurnoverAtZeroNetSource)
 {
-    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     Fixture f({{4, 1}, {2, 2}}); // [6,8,12,20]. Each reaction is the other's exact inverse.
     const auto options = f.options(
         [](const auto& input)
@@ -593,7 +591,6 @@ TEST(ReactingMixtureQbmmSourcesTest, SameNodeCoalescenceAndBreakupRequireConverg
 
 TEST(ReactingMixtureQbmmSourcesTest, SignedEventChangeBelowStoredShapePrecisionStillControlsConvergence)
 {
-    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     Fixture f({{4, 1}, {2, 2}});
     constexpr double fraction = 0x1p-53;
     auto options = f.options(
@@ -706,11 +703,13 @@ TEST(ReactingMixtureQbmmSourcesTest, ReactionHeatFollowsTheMechanismAndEosConven
         EXPECT_NEAR(trial.diagnostics().net_thermal_energy, expected_heat, 2e-7);
         for (size_t c = 0; c < trial.state().cells.size(); ++c)
         {
-            long double energy_change = 0;
+            detail::CompensatedSum<double> energy_change;
             for (size_t p = 0; p < 4; ++p)
-                energy_change += static_cast<long double>(trial.state().cells[c].phases[p].internal_energy) -
-                                 f.flow->state().cells[c].phases[p].internal_energy;
-            EXPECT_NEAR(energy_change, expected_heat + trial.diagnostics().flow.pressure_work, 2e-4);
+            {
+                energy_change += trial.state().cells[c].phases[p].internal_energy;
+                energy_change += -f.flow->state().cells[c].phases[p].internal_energy;
+            }
+            EXPECT_NEAR(energy_change.value(), expected_heat + trial.diagnostics().flow.pressure_work, 2e-4);
             EXPECT_EQ(trial.state().cells[c].phases[1].moles[0], 5 * scale);
         }
     }

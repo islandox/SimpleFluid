@@ -591,7 +591,11 @@ void expect_transport_face_balances(const EmptyGasTransportFixture& f, const Sol
                                       : channel == 2 ? old.internal_energy
                                                      : independent_phase_volume(old);
                 const double after = amount(packet.cells[c].phases[a]);
-                long double integrated = 0., magnitude = 0.;
+                detail::CompensatedSum<double> defect, magnitude;
+                defect += after;
+                defect += -before;
+                magnitude += std::abs(before);
+                magnitude += std::abs(after);
                 for (std::size_t i = 0; i < f.grid->num_faces(); ++i)
                 {
                     const LO face = static_cast<LO>(i);
@@ -601,14 +605,15 @@ void expect_transport_face_balances(const EmptyGasTransportFixture& f, const Sol
                                          : 0;
                     if (sign)
                     {
-                        const long double contribution =
-                            static_cast<long double>(packet.time_step) * face_flux.local_value(face);
-                        integrated += sign * contribution;
+                        const double rate = face_flux.local_value(face);
+                        const double contribution = packet.time_step * rate;
+                        defect += sign * contribution;
+                        defect += sign * std::fma(packet.time_step, rate, -contribution);
                         magnitude += std::abs(contribution);
                     }
                 }
-                const long double residual = static_cast<long double>(after) - before + integrated;
-                const long double scale = std::abs(static_cast<long double>(before)) + std::abs(after) + magnitude;
+                const double residual = defect.value();
+                const double scale = magnitude.value();
                 if (scale == 0.)
                     EXPECT_EQ(residual, 0.);
                 else

@@ -15,6 +15,7 @@
 #include "geometry/mesh/OrthogonalCylindrial3D.hh"
 #include "solvers/BoussinesqSolver.hh"
 #include "solvers/MultiphysicsSolverCoupler.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 #include <memory>
 
 #include <Teuchos_CommHelpers.hpp>
@@ -282,25 +283,26 @@ void run_gas(const Options& options)
                         std::abs(h.inventory_error) <= 1e-10 * std::max(1., std::abs(h.initial_moles)),
                 "A finite species inventory closure failed");
         const double feed = reaction_rate * dt; // The physical fixed cube is exactly 1 m3.
-        const auto amplification = [](long double z) { return 1 - z + .5L * z * z; };
+        // The independently summed SSPRK2 stability polynomial is
+        // 1/2 + (1-z)^2/2 for the linear loss.
+        const auto amplification = [](double z) { return std::fma(.5 * (1 - z), 1 - z, .5); };
         const double full_step = settings.reaction_advance.maximumSubstep;
         const double final_step = dt - 99 * full_step;
-        const long double remaining =
-            feed * std::pow(amplification(reaction_frequency * static_cast<long double>(full_step)), 99) *
-            amplification(reaction_frequency * static_cast<long double>(final_step));
-        const double extent = static_cast<double>(static_cast<long double>(feed) - remaining);
+        const double remaining = feed * std::pow(amplification(reaction_frequency * full_step), 99) *
+                                 amplification(reaction_frequency * final_step);
+        const double extent = feed - remaining;
         for (const auto& h : gas.species_histories())
         {
             const double production =
                 h.species == M::reactant
-                    ? static_cast<double>(remaining)
+                    ? remaining
                     : (h.species == M::product || h.species == M::gas_one || h.species == M::gas_two ? extent : 0.);
             if (h.species == M::reactant)
             {
-                const auto endpoint_scale = std::max(remaining, static_cast<long double>(h.current_moles));
+                const auto endpoint_scale = std::max(remaining, h.current_moles);
                 const auto endpoint_bound = 4096 * std::numeric_limits<double>::epsilon() * endpoint_scale;
                 require(h.current_moles > 0 && h.current_moles < feed * .01 &&
-                            std::abs(static_cast<long double>(h.current_moles) - remaining) <= endpoint_bound &&
+                            std::abs(h.current_moles - remaining) <= endpoint_bound &&
                             std::abs(h.external_supply - feed) <= 1e-18,
                     "The stiff donor must retain its discrete SSPRK2 endpoint and actual predecessor feed");
             }
@@ -536,15 +538,15 @@ void run_ale(const Options& options)
     fields.emplace("liquid_inventory_kg_m3", &solver_coupling.liquid_mass_inventory().cellMassInventory());
     fields.emplace("power_W_m3", &solver_coupling.find_prescribed_heat_source()->field());
     write_fields(options, *mesh, fields, &solver.velocity());
-    long double local_energy = 0.0;
+    SimpleFluid::detail::CompensatedSum<double> local_energy;
     for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
     {
         const auto cell = static_cast<Local>(owned);
-        local_energy +=
-            static_cast<long double>(solver_coupling.liquid_mass_inventory().cellMassInventory().value(cell)) *
-            mesh->cell_volume(cell) * material.specific_heat_capacity * solver.temperature().value(cell);
+        local_energy.append(SimpleFluid::detail::binary64::product_terms(
+            {solver_coupling.liquid_mass_inventory().cellMassInventory().value(cell), mesh->cell_volume(cell),
+                material.specific_heat_capacity, solver.temperature().value(cell)}));
     }
-    const double total_energy = reduce(static_cast<double>(local_energy));
+    const double total_energy = reduce(local_energy.value());
     const double mass = solver_coupling.liquid_mass_inventory().totalMass();
     const double height = top();
     write_summary(options, *mesh, elapsed, cpu, advances, gas, solver.time(), mass, total_energy, height);

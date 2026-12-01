@@ -150,7 +150,7 @@ void visit_typed_gas_state(const Model& model, const Mesh& mesh, const LiquidOnl
             sink.ordinary(ledger ? ledger->reactionHeat : scalar_type{});
             sink.ordinary(ledger ? ledger->transferEnergy : scalar_type{});
             const auto compartments = std::size_t{4} + options.population_ids.size();
-            std::vector<detail::CompensatedSum<long double>> carried(8 * compartments);
+            std::vector<detail::CompensatedSum<double>> carried(8 * compartments);
             if (ledger)
                 for (const auto& event : ledger->externalTransfers)
                 {
@@ -166,10 +166,7 @@ void visit_typed_gas_state(const Model& model, const Mesh& mesh, const LiquidOnl
                     if (compartment >= compartments)
                         throw std::logic_error("ALE transfer budget has an invalid phase.");
                     const auto add = [&](std::size_t offset, double value)
-                    {
-                        carried[8 * compartment + offset + (value < 0 ? 1 : 0)] +=
-                            std::abs(static_cast<long double>(value));
-                    };
+                    { carried[8 * compartment + offset + (value < 0 ? 1 : 0)] += std::abs(value); };
                     add(0, event.energy);
                     for (std::size_t axis = 0; axis < 3; ++axis)
                         add(2 + 2 * axis, event.momentum[axis]);

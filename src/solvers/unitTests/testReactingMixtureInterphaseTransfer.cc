@@ -2,6 +2,7 @@
 #include "ConditionedThermalTestSupport.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
+#include "utils/CompensatedSum.hh"
 #include "utils/testing_environment.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <gtest/gtest.h>
@@ -360,19 +361,24 @@ TEST(ReactingMixtureInterphaseTransferTest, WholePlanCertificateCanProveEmptyWit
             [&](const R::ConditionedCaloricQuery& query)
             {
                 ++domain_calls;
-                long double target = 0, amount = 0, volume = 0;
+                detail::CompensatedSum<double> target, amount, volume;
                 for (size_t a = 0; a < query.plan.final_moles.size(); ++a)
                 {
                     target += query.advected_energy[a];
                     volume += query.advected_volumes[a];
                     for (auto e : query.plan.raw_static_energy[a])
-                        target += e;
+                    {
+                        const double represented = static_cast<double>(e);
+                        EXPECT_EQ(e, represented);
+                        target += represented;
+                    }
                     for (auto n : query.plan.final_moles[a])
                         amount += n;
                 }
-                target += (query.reference_pressure.lower + query.mechanical_offset) * volume;
-                const long double final_maximum = amount * Support::cp * 1200;
-                if (target > final_maximum)
+                // Closed-form constant-cp endpoint and all-cell pressure work.
+                target += (query.reference_pressure.lower + query.mechanical_offset) * volume.value();
+                const double final_maximum = amount.value() * Support::cp * 1200;
+                if (target.value() > final_maximum)
                     return R::CaloricPressureDomain{R::CaloricDomainKnowledge::CertifiedEmpty, std::nullopt};
                 return R::CaloricPressureDomain{};
             }});

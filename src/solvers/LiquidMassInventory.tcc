@@ -5,16 +5,33 @@
 #pragma once
 #include "utils/export_helper.hh"
 
-#include "geometry/MeshConcepts.hh"
 #include "FVM/TransportSystemFactory.hh"
 #include "equations/CollectiveValidation.hh"
+#include "geometry/MeshConcepts.hh"
 #include "solvers/PlanarFreeSurfaceModel.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 
 #include <iomanip>
 #include <sstream>
 
 namespace SimpleFluid
 {
+namespace
+{
+// These diagnostics reach an established collective validity check even
+// when one rank has an unrepresentable local extensive product.
+void add_inventory_product(detail::binary64::Sum& sum, std::initializer_list<double> factors, double divisor = 1.)
+{
+    try
+    {
+        sum.append(detail::binary64::product_terms(factors, divisor, std::numeric_limits<double>::infinity()));
+    }
+    catch (const std::invalid_argument&)
+    {
+        sum += std::numeric_limits<double>::quiet_NaN();
+    }
+}
+} // namespace
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
 void LiquidMassInventory<Pack, MeshType>::initializeFromSpecies(
@@ -45,7 +62,7 @@ void LiquidMassInventory<Pack, MeshType>::initializeFromSpecies(
         requireReplicated(*d_options.initial_liquid_mass, "configured initial mass");
     const auto count = d_mesh->num_owned_cells();
     std::vector<scalar_type> masses(count), densities(count), fractions(count);
-    std::array<detail::CompensatedSum<long double>, 2> accumulated;
+    std::array<detail::binary64::Sum, 2> accumulated;
     collective_detail::collective_local_validation(*d_mesh, "Liquid species initial physical fields",
         [&]
         {
@@ -60,14 +77,14 @@ void LiquidMassInventory<Pack, MeshType>::initializeFromSpecies(
                     (masses[owned] > 0.0 && densities[owned] <= 0.0))
                     throw std::invalid_argument(
                         "Occupied species liquid needs positive EOS density; empty liquid may have zero density.");
-                accumulated[0] += static_cast<long double>(masses[owned]) * volume;
+                add_inventory_product(accumulated[0], {masses[owned], volume});
                 if (masses[owned] > 0.0)
-                    accumulated[1] += static_cast<long double>(masses[owned]) / densities[owned] * volume;
+                    add_inventory_product(accumulated[1], {masses[owned], volume}, densities[owned]);
             }
             for (const auto& sum : accumulated)
             {
                 const auto value = static_cast<scalar_type>(sum.value());
-                if (!std::isfinite(value) || (sum.value() != 0.0L && value == 0.0))
+                if (!std::isfinite(value) || (sum.value() != 0. && value == 0.0))
                     throw std::invalid_argument("Species liquid initial mass/volume cannot be represented.");
             }
         });
@@ -156,7 +173,7 @@ auto LiquidMassInventory<Pack, MeshType>::previewSpeciesMass(const field_type& m
         ale->validate(*d_mesh);
     const auto count = d_mesh->num_owned_cells();
     std::vector<scalar_type> masses(count), densities(count);
-    std::array<detail::CompensatedSum<long double>, 3> accumulated;
+    std::array<detail::binary64::Sum, 3> accumulated;
     collective_detail::collective_local_validation(*d_mesh, "Liquid species follower physical fields",
         [&]
         {
@@ -174,15 +191,15 @@ auto LiquidMassInventory<Pack, MeshType>::previewSpeciesMass(const field_type& m
                     (masses[owned] > 0.0 && densities[owned] <= 0.0))
                     throw std::invalid_argument(
                         "Species liquid follower has invalid mass, EOS density or control volumes.");
-                accumulated[0] += static_cast<long double>(accepted) * oldVolume;
-                accumulated[1] += static_cast<long double>(masses[owned]) * newVolume;
+                add_inventory_product(accumulated[0], {accepted, oldVolume});
+                add_inventory_product(accumulated[1], {masses[owned], newVolume});
                 if (masses[owned] > 0.0)
-                    accumulated[2] += static_cast<long double>(masses[owned]) / densities[owned] * newVolume;
+                    add_inventory_product(accumulated[2], {masses[owned], newVolume}, densities[owned]);
             }
             for (const auto& sum : accumulated)
             {
                 const auto value = static_cast<scalar_type>(sum.value());
-                if (!std::isfinite(value) || (sum.value() != 0.0L && value == 0.0))
+                if (!std::isfinite(value) || (sum.value() != 0. && value == 0.0))
                     throw std::invalid_argument("Species follower mass/volume cannot be represented.");
             }
         });
@@ -197,7 +214,7 @@ auto LiquidMassInventory<Pack, MeshType>::previewSpeciesMass(const field_type& m
     if (std::abs(global[0] - d_diagnostics.total_mass) > speciesMassClosureTolerance(oldScale))
         throw std::logic_error("Accepted liquid species mass disagrees with its old-volume inventory; an ALE "
                                "descriptor is required after volume motion.");
-    detail::CompensatedSum<long double> residual;
+    detail::binary64::Sum residual;
     residual += global[0];
     residual += global_mass_change;
     residual += -global_boundary_outflow;
@@ -208,10 +225,10 @@ auto LiquidMassInventory<Pack, MeshType>::previewSpeciesMass(const field_type& m
             "Authoritative liquid species mass does not close its signed source and physical outflow budgets.");
     auto diagnostics = d_diagnostics;
     auto changes = d_species_change_sum, outflow = d_species_outflow_sum;
-    changes += global_mass_change;
-    outflow += global_boundary_outflow;
-    diagnostics.cumulative_species_mass_change = static_cast<scalar_type>(changes.value());
-    diagnostics.cumulative_species_outflow = static_cast<scalar_type>(outflow.value());
+    diagnostics.cumulative_species_mass_change =
+        static_cast<scalar_type>(detail::binary64::add_to_storage_sum(changes, global_mass_change));
+    diagnostics.cumulative_species_outflow =
+        static_cast<scalar_type>(detail::binary64::add_to_storage_sum(outflow, global_boundary_outflow));
     diagnostics.species_step_mass_change = global_mass_change;
     diagnostics.species_step_outflow = global_boundary_outflow;
     diagnostics.total_mass = global[1];
@@ -482,11 +499,11 @@ auto LiquidMassInventory<Pack, MeshType>::previewCellwiseAdvance(scalar_type tim
     // the fixed initial-mass gate fails over many weakly heated substeps.
     const auto measure_trial = [&]()
     {
-        detail::CompensatedSum<> local_mass_before{};
-        detail::CompensatedSum<> local_evaporated{};
-        detail::CompensatedSum<> local_condensed{};
-        detail::CompensatedSum<> local_mass_after{};
-        detail::CompensatedSum<> local_liquid_volume{};
+        detail::binary64::Sum local_mass_before{};
+        detail::binary64::Sum local_evaporated{};
+        detail::binary64::Sum local_condensed{};
+        detail::binary64::Sum local_mass_after{};
+        detail::binary64::Sum local_liquid_volume{};
         int invalid_trial_values = 0;
         {
             const auto old_mass = d_cell_mass_inventory.owned_read_view();
@@ -512,11 +529,11 @@ auto LiquidMassInventory<Pack, MeshType>::previewCellwiseAdvance(scalar_type tim
                     condensation_mass_rate == nullptr ? scalar_type{} : condensation_values(owned, 0);
                 invalid_trial_values = invalid_trial_values || !std::isfinite(mass_after) || mass_after < scalar_type{} ||
                                       !std::isfinite(density) || density <= scalar_type{};
-                local_mass_before += static_cast<long double>(mass_before) * old_volume;
-                local_evaporated += static_cast<long double>(evaporation) * new_volume * time_step;
-                local_condensed += static_cast<long double>(condensation) * new_volume * time_step;
-                local_mass_after += static_cast<long double>(mass_after) * new_volume;
-                local_liquid_volume += static_cast<long double>(mass_after) / density * new_volume;
+                add_inventory_product(local_mass_before, {mass_before, old_volume});
+                add_inventory_product(local_evaporated, {evaporation, new_volume, time_step});
+                add_inventory_product(local_condensed, {condensation, new_volume, time_step});
+                add_inventory_product(local_mass_after, {mass_after, new_volume});
+                add_inventory_product(local_liquid_volume, {mass_after, new_volume}, density);
             }
         }
         int any_invalid_trial = 0;
@@ -542,8 +559,12 @@ auto LiquidMassInventory<Pack, MeshType>::previewCellwiseAdvance(scalar_type tim
     };
     const auto mass_defect = [](const auto& totals)
     {
-        return static_cast<scalar_type>(static_cast<long double>(totals[0])
-            + totals[2] - totals[1] - totals[3]);
+        detail::binary64::Sum difference;
+        difference += totals[0];
+        difference += totals[2];
+        difference += -totals[1];
+        difference += -totals[3];
+        return static_cast<scalar_type>(difference.value());
     };
     const auto roundoff_tolerance = [](const auto& totals)
     {
@@ -645,7 +666,7 @@ auto LiquidMassInventory<Pack, MeshType>::refresh_cellwise_density_impl(const Ph
     if (preview.d_from_species)
     {
         std::vector<scalar_type> densities(d_mesh->num_owned_cells());
-        detail::CompensatedSum<long double> local_volume;
+        detail::binary64::Sum local_volume;
         collective_detail::collective_local_validation(*d_mesh, "Species liquid trial EOS refresh",
             [&]
             {
@@ -666,10 +687,10 @@ auto LiquidMassInventory<Pack, MeshType>::refresh_cellwise_density_impl(const Ph
                     if (!std::isfinite(densities[owned]) || densities[owned] <= 0.0)
                         throw std::invalid_argument(
                             "Occupied liquid trial requires a finite positive supplied EOS density.");
-                    local_volume += static_cast<long double>(mass) / densities[owned] * volume;
+                    add_inventory_product(local_volume, {mass, volume}, densities[owned]);
                 }
                 const auto value = static_cast<scalar_type>(local_volume.value());
-                if (!std::isfinite(value) || (local_volume.value() != 0.0L && value == 0.0))
+                if (!std::isfinite(value) || (local_volume.value() != 0. && value == 0.0))
                     throw std::invalid_argument("Refreshed species liquid volume cannot be represented.");
             });
         const auto volume = globalSum(static_cast<scalar_type>(local_volume.value()));
@@ -691,7 +712,7 @@ auto LiquidMassInventory<Pack, MeshType>::refresh_cellwise_density_impl(const Ph
     d_cellwise_trial_nonce = nonce;
     update_pure_liquid_density_impl(density);
 
-    detail::CompensatedSum<> local_volume;
+    detail::binary64::Sum local_volume;
     int invalid = 0;
     {
         const auto mass = d_trial_cell_mass_inventory.owned_read_view();
@@ -703,7 +724,7 @@ auto LiquidMassInventory<Pack, MeshType>::refresh_cellwise_density_impl(const Ph
             invalid |= !std::isfinite(mass(owned, 0)) || mass(owned, 0) < scalar_type{} ||
                        !std::isfinite(rho(owned, 0)) || rho(owned, 0) <= scalar_type{} ||
                        !std::isfinite(volume) || volume <= real_t{};
-            local_volume += static_cast<long double>(mass(owned, 0)) / rho(owned, 0) * volume;
+            add_inventory_product(local_volume, {mass(owned, 0), volume}, rho(owned, 0));
         }
     }
     requireCollectivelyValidDensity(invalid);
@@ -878,7 +899,7 @@ void LiquidMassInventory<Pack, MeshType>::updateVolumeFromStoredDensity()
 {
     if (d_options.mode == LiquidVolumeMode::CellMassInventory)
     {
-        detail::CompensatedSum<> local_liquid_volume{};
+        detail::binary64::Sum local_liquid_volume{};
         {
             const auto mass = d_cell_mass_inventory.owned_read_view();
             const auto pure_density = d_pure_liquid_density.owned_read_view();
@@ -889,7 +910,7 @@ void LiquidMassInventory<Pack, MeshType>::updateVolumeFromStoredDensity()
                 const auto density = pure_density(owned, 0);
                 const auto volume = static_cast<scalar_type>(d_mesh->cell_volume(cell));
                 if (mass_density > scalar_type{})
-                    local_liquid_volume += mass_density / density * volume;
+                    add_inventory_product(local_liquid_volume, {mass_density, volume}, density);
             }
         }
         d_diagnostics.liquid_volume = globalSum(static_cast<scalar_type>(local_liquid_volume.value()));
@@ -898,13 +919,13 @@ void LiquidMassInventory<Pack, MeshType>::updateVolumeFromStoredDensity()
                                                           : scalar_type{};
         return;
     }
-    detail::CompensatedSum<> local_specific_volume = {};
+    detail::binary64::Sum local_specific_volume = {};
     {
         const auto pure_density = d_pure_liquid_density.owned_read_view();
         for (size_t owned = 0; owned < d_reference_mass_fraction.size(); ++owned)
         {
             const auto density = pure_density(owned, 0);
-            local_specific_volume += d_reference_mass_fraction[owned] / density;
+            add_inventory_product(local_specific_volume, {d_reference_mass_fraction[owned]}, density);
         }
     }
     d_diagnostics.mass_weighted_specific_volume = globalSum(static_cast<scalar_type>(local_specific_volume.value()));
@@ -920,7 +941,7 @@ void LiquidMassInventory<Pack, MeshType>::updateMassBalance(diagnostics_type& di
     for (const auto value : values)
         if (!std::isfinite(value))
             throw std::logic_error("Liquid inventory cumulative mass budget is nonfinite.");
-    detail::CompensatedSum<long double> balance;
+    detail::binary64::Sum balance;
     balance += diagnostics.initial_mass;
     balance += diagnostics.cumulative_condensed_mass;
     balance += -diagnostics.cumulative_evaporated_mass;
@@ -1034,11 +1055,10 @@ void LiquidMassInventory<Pack, MeshType>::initialize_impl(scalar_type initial_li
     }
     requireCollectivelyValidDensity(local_invalid);
 
-    // Compensate local sums before rounding to the MPI scalar; long double
-    // alone provides no extra precision on Apple Arm64.
-    // Large cell counts otherwise inject a spurious volume source into ALE.
-    detail::CompensatedSum<> local_reference_mass = {};
-    detail::CompensatedSum<> local_mesh_volume = {};
+    // Compensate before narrowing to the MPI scalar to avoid a spurious
+    // volume source on meshes with many cells.
+    detail::binary64::Sum local_reference_mass = {};
+    detail::binary64::Sum local_mesh_volume = {};
     for (size_t owned = 0; owned < count; ++owned)
     {
         const auto cell = static_cast<local_ordinal_type>(owned);
@@ -1048,7 +1068,7 @@ void LiquidMassInventory<Pack, MeshType>::initialize_impl(scalar_type initial_li
             local_invalid = 1;
             continue;
         }
-        local_reference_mass += d_density_scratch[owned] * cell_volume;
+        add_inventory_product(local_reference_mass, {d_density_scratch[owned], cell_volume});
         local_mesh_volume += cell_volume;
     }
     requireCollectivelyValidDensity(local_invalid);

@@ -8,6 +8,7 @@
 #include "solvers/FieldStateTransaction.hh"
 #include "solvers/MultiphysicsSolverCoupler.hh"
 #include "solvers/SafeguardedAitken.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 
 #include <Teuchos_CommHelpers.hpp>
 
@@ -3904,10 +3905,10 @@ template<TpetraTypePack Pack> void MultiphysicsSolverCoupler<Pack>::prepare_bous
                         wall_flux->set_owned_value(face, outward);
                         trial->faces.push_back({batch_id, slot, owner, k, owned_k});
                         face_present[wall] = 1;
-                        const auto energy = static_cast<long double>(inward) * mesh.face_area(face) * time_step;
-                        if (!std::isfinite(energy) || (inward != 0 && energy == 0))
-                            throw std::invalid_argument(
-                                "Wall heat event overflows or underflows its extensive energy.");
+                        const double energy = detail::binary64::product(
+                            {static_cast<double>(inward), static_cast<double>(mesh.face_area(face)),
+                                static_cast<double>(time_step)},
+                            1., std::numeric_limits<double>::infinity());
                         trial->cells[static_cast<std::size_t>(owner)].packets.push_back(
                             {wall, static_cast<std::int64_t>(mesh.face_geometry_global_id(face)), energy});
                     }

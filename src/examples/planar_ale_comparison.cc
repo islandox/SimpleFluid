@@ -8,6 +8,7 @@
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "solvers/BoussinesqSolver.hh"
 #include "solvers/MultiphysicsSolverCoupler.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 
 #include <Tpetra_Core.hpp>
 
@@ -191,7 +192,7 @@ int run(const std::string& mode, const std::filesystem::path& output, const std:
         }
         double volume = 0.0;
         double energy = 0.0;
-        long double energy_accumulator = 0;
+        SimpleFluid::detail::CompensatedSum<double> energy_accumulator;
         double integrated_density = 0.0;
         double integrated_cp = 0.0;
         double integrated_mu = 0.0;
@@ -205,8 +206,8 @@ int run(const std::string& mode, const std::filesystem::path& output, const std:
             const auto cell = static_cast<Pack::local_ordinal_type>(owned);
             const double cell_volume = mesh->cell_volume(cell);
             volume += cell_volume;
-            energy_accumulator += static_cast<long double>(mass_density.value(cell)) * cell_volume * cp *
-                                  solver.temperature().value(cell);
+            energy_accumulator.append(SimpleFluid::detail::binary64::product_terms(
+                {mass_density.value(cell), cell_volume, cp, solver.temperature().value(cell)}));
             integrated_density += cell_volume * fields.density.value(cell);
             integrated_cp += cell_volume * fields.specific_heat_capacity.value(cell);
             integrated_mu += cell_volume * fields.dynamic_viscosity.value(cell);
@@ -230,7 +231,7 @@ int run(const std::string& mode, const std::filesystem::path& output, const std:
                 maximum_temperature_error, std::isfinite(temperature_error) ? std::abs(temperature_error)
                                                                             : std::numeric_limits<double>::infinity());
         }
-        energy = static_cast<double>(energy_accumulator);
+        energy = energy_accumulator.value();
         const std::array<double, 6> local_integrals{
             volume, energy, integrated_density, integrated_cp, integrated_mu, integrated_k};
         std::array<double, 6> global_integrals{};
