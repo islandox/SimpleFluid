@@ -663,6 +663,63 @@ struct EnergyBounds
         return factor;
     }
 
+    struct Slope
+    {
+        Accumulator energy, mass;
+    };
+
+    double directional_slope_factor(const Stock& center, const Slope& slope, double fraction, double factor) const
+    {
+        const auto [du, du_correction] = slope.energy.components();
+        const auto [dm, dm_correction] = slope.mass.components();
+        if (!std::isfinite(slope.energy.value()) || !std::isfinite(slope.mass.value()))
+            return factor; // Leave an out-of-range unlimited slope to the rounded certificate.
+        const auto constrain = [&](double room, double debit)
+        {
+            if (debit > 0. && room < debit)
+            {
+                const double bound = std::max(0., room) / debit;
+                if (bound < factor)
+                    factor = std::nextafter(bound, 0.);
+            }
+        };
+        const auto mass_shift = std::ilogb(std::max(center.mass, std::abs(dm)));
+        const double center_mass = std::scalbn(center.mass, -mass_shift);
+        const double mass_change = std::scalbn(dm, -mass_shift) + std::scalbn(dm_correction, -mass_shift);
+        constrain(fraction * (center_mass + std::scalbn(center.mass_correction, -mass_shift)), -mass_change);
+
+        const auto constrain_energy = [&](Stock edge, double sign)
+        {
+            const auto energy_scale = std::max({std::abs(center.energy), std::abs(edge.energy), std::abs(du)});
+            if (energy_scale == 0.)
+                return;
+            const auto e_shift = std::ilogb(energy_scale);
+            const auto m_shift = std::max(mass_shift, std::ilogb(edge.mass));
+            auto origin = center;
+            origin.scale(e_shift, m_shift);
+            edge.scale(e_shift, m_shift);
+            const auto margin = [&](double u, double u_correction, double m, double m_correction)
+            {
+                using detail::binary64::append_product;
+                Accumulator gap;
+                append_product(gap, u, edge.mass);
+                append_product(gap, u, edge.mass_correction);
+                append_product(gap, u_correction, edge.mass);
+                append_product(gap, u_correction, edge.mass_correction);
+                append_product(gap, -m, edge.energy);
+                append_product(gap, -m_correction, edge.energy);
+                return gap.value();
+            };
+            const double room = margin(origin.energy, 0., origin.mass, origin.mass_correction);
+            const double change = margin(std::scalbn(du, -e_shift), std::scalbn(du_correction, -e_shift),
+                std::scalbn(dm, -m_shift), std::scalbn(dm_correction, -m_shift));
+            constrain(sign * fraction * room, -sign * change);
+        };
+        constrain_energy(*minimum, 1.);
+        constrain_energy(*maximum, -1.);
+        return factor;
+    }
+
     void check(const QbmmPopulationSchema& family, const Block& block) const
     {
         if (block[H0] == 0)
@@ -1294,6 +1351,59 @@ void limit_traces(const Flow::Options& options, size_t phase, const CellStencil&
             // a nonnegative combination of the center and the reflected face stocks
             // for any subset of exporting faces. Certify the actual rounded packets below.
             factor = energy.reflected_slope_factor(center_energy, slopes[f][U], mass_slope.value(), factor);
+        }
+    }
+    if (initial > 0. && !tvd_mc && !EnergyBounds::indistinguishable(*energy.minimum, *energy.maximum))
+    {
+        const auto stock = EnergyBounds::Stock::from(family, center);
+        EnergyBounds::Slope retained_slope;
+        bool complete = true;
+        for (size_t f = 0; f < traces.size() && initial > 0.; ++f)
+        {
+            const double outward = stencil.traces[f].outward;
+            if (outward <= 0. && limiter != TraceLimiter::AllIncident)
+                continue;
+            EnergyBounds::Slope slope;
+            slope.energy += slopes[f][U];
+            try
+            {
+                slope.mass = material_mass_terms(family, moles(slopes[f]));
+            }
+            catch (const std::invalid_argument&)
+            {
+                // The unlimited mass slope need not fit even when a limited trace does.
+                complete = false;
+                break;
+            }
+            if (!std::isfinite(slope.energy.value()) || !std::isfinite(slope.mass.value()))
+            {
+                complete = false;
+                break;
+            }
+            initial = energy.directional_slope_factor(stock, slope, 1., initial);
+            if (outward > 0.)
+            {
+                // Retention is (1 - sum w_f) times the center minus the
+                // weighted slopes. Keep the weights in range for tiny rates.
+                int shift;
+                const auto weight = detail::binary64::normalized_ratio({-h, outward}, {stencil.volume}, shift);
+                for (const double part : weight.components())
+                {
+                    detail::binary64::append_scaled_product(retained_slope.energy, slopes[f][U], part, shift);
+                    for (const double mass : slope.mass.components())
+                        detail::binary64::append_scaled_product(retained_slope.mass, mass, part, shift);
+                }
+            }
+        }
+        if (complete && initial > 0.)
+        {
+            // With W = sum w_f and C the configured CFL cap, the retained
+            // stock is (C-W) times the center plus the signed affine stock
+            // bounded below. Keep the unused CFL share of the center for
+            // the next Euler stage instead of saturating its energy margin.
+            const double fraction =
+                std::min(1. - options.qbmm_model.linear_cfl, rounded_rate(retained_volume, stencil.volume));
+            initial = energy.directional_slope_factor(stock, retained_slope, fraction, initial);
         }
     }
     const double factor = limit(certify_donor, initial);

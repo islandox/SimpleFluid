@@ -481,6 +481,10 @@ TEST(LowMachFaceTransportTest, FourierInversionResolutionDistinguishesJitterFrom
         EXPECT_DOUBLE_EQ(accepted.fourier_uncertainty, 2 * .25 * (ulp + 2 * root_radius));
     const auto resolved = evaluate(8 * ulp, true);
     EXPECT_GT(f.sum(compare(resolved, isothermal).residual), 1.);
+    const auto reversed = evaluate(-8 * ulp, true);
+    for (const double residual :
+        {f.sum(compare(resolved, reversed).residual), f.sum(compare(reversed, resolved).residual)})
+        EXPECT_GT(residual, 1.);
 }
 
 TEST(LowMachFaceTransportTest, FourierThermalCorrectionKeepsInversionResolutionInItsConnectedContacts)

@@ -1225,6 +1225,114 @@ TEST(LowMachQbmmLinearTransportTest, SignedEnergyRemainderLimitsTheWholeBlockInB
     }
 }
 
+TEST(LowMachQbmmLinearTransportTest, RetainedSpecificEnergySlopeIsContinuousAcrossDyadicThreshold)
+{
+    constexpr double lower = .125, room = 3. * 0x1p-11, delta = 0x1p-40;
+    for (const double sign : {-1., 1.})
+    {
+        SCOPED_TRACE(sign);
+        const auto west = stock_from_atoms(.5, .25, sign * lower);
+        const auto center = stock_from_atoms(.25, .375, sign * (lower + room));
+        const auto east = stock_from_atoms(.75, .125, sign * (13. * lower));
+        const auto initial = [&](const Vec& position) -> const Stock&
+        {
+            if (position.y == 1.5)
+            {
+                if (position.x == .5)
+                    return west;
+                if (position.x == 2.5)
+                    return east;
+            }
+            return center;
+        };
+        std::array<std::array<Stock, 2>, 2> packets{};
+        for (size_t k = 0; k < packets.size(); ++k)
+        {
+            const double offset = k == 0 ? -delta : delta;
+            const std::array weights{.25 + offset, .25 - offset};
+            SCOPED_TRACE(weights[0]);
+            Problem op(
+                std::make_shared<Flow::Mesh>(std::make_shared<Flow::Mesh::Cartesian>(Vec3D<ArrReal>{
+                                                 ArrReal{0., 1., 2., 3.}, ArrReal{0., 1., 2., 3.}, ArrReal{0., 1.}}),
+                    Flow::Mesh::DistributionOptions{.allow_empty_partitions = true}));
+            op.options.qbmm_model.linear_cfl = .5;
+            for (size_t row = 0; row < op.state.cells.size(); ++row)
+            {
+                const auto cell = static_cast<LO>(row);
+                op.set(cell, initial(op.grid->cell_centroid(cell)));
+            }
+            const auto outgoing_axis = [&](LO face) -> std::optional<size_t>
+            {
+                const auto position = op.grid->face_centroid(face);
+                if (position.x == 2. && position.y == 1.5)
+                    return 0;
+                if (position.x == 1.5 && position.y == 2.)
+                    return 1;
+                return {};
+            };
+            for (const auto face : op.flux.owned_face_ids())
+                if (const auto axis = outgoing_axis(face))
+                    op.flux.set_owned_value(face, weights[*axis] * op.grid->face_normal(face).component(*axis));
+            op.flux.sync_ghosts();
+
+            // The total swept fraction is 1/2. The north trace has zero slope, so the
+            // stage-one retained margin is room/2 - w_east*theta*(3/8).
+            // Stage two starts on the bound and any positive factor spends its margin.
+            const double factor = .5 * room / (weights[0] * .375);
+            EXPECT_EQ(factor > 0x1p-7, k == 0);
+            std::array<Stock, 2> expected{};
+            for (size_t q = 0; q < center.size(); ++q)
+            {
+                const std::array first{
+                    weights[0] * (center[q] + factor * (east[q] - west[q]) / 4.), weights[1] * center[q]};
+                const double retained = center[q] - first[0] - first[1];
+                for (size_t axis = 0; axis < first.size(); ++axis)
+                    expected[axis][q] = .5 * (first[axis] + weights[axis] * retained);
+            }
+            const auto result = op.advance(1.);
+            EXPECT_EQ(result.substeps, 1);
+            EXPECT_DOUBLE_EQ(result.maximum_cfl, .5);
+            EXPECT_LE(result.maximum_stage_residual, 1.);
+            EXPECT_LE(result.maximum_step_residual, 1.);
+
+            std::array<Stock, 2> local{};
+            for (const auto face : op.flux.owned_face_ids())
+                if (const auto axis = outgoing_axis(face))
+                {
+                    local[*axis] = rates(result.owned_flux.at(0).at(op.flux.owned_row(face)));
+                    for (double& amount : local[*axis])
+                        amount *= op.grid->face_normal(face).component(*axis);
+                }
+            for (size_t axis = 0; axis < local.size(); ++axis)
+            {
+                auto& packet = packets[k][axis];
+                Teuchos::reduceAll(*op.grid->owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, int(packet.size()),
+                    local[axis].data(), packet.data());
+                check_stock(packet, expected[axis], 2e-13);
+            }
+            for (size_t row = 0; row < op.state.cells.size(); ++row)
+            {
+                const auto cell = static_cast<LO>(row);
+                const auto position = op.grid->cell_centroid(cell);
+                auto endpoint = initial(position);
+                const bool donor = position.x == 1.5 && position.y == 1.5;
+                for (size_t q = 0; q < endpoint.size(); ++q)
+                {
+                    if (donor)
+                        endpoint[q] -= expected[0][q] + expected[1][q];
+                    if (position.x == 2.5 && position.y == 1.5)
+                        endpoint[q] += expected[0][q];
+                    if (position.x == 1.5 && position.y == 2.5)
+                        endpoint[q] += expected[1][q];
+                }
+                check_stock(op.get(cell), endpoint, 2e-13);
+            }
+        }
+        for (size_t axis = 0; axis < packets[0].size(); ++axis)
+            check_stock(packets[0][axis], packets[1][axis], 1e-11);
+    }
+}
+
 struct LineStage
 {
     std::vector<Weights> cells, face_rates;
