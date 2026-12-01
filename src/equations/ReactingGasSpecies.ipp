@@ -3,6 +3,7 @@
  */
 #pragma once
 #include "equations/BoussinesqEqmomOptions.hh"
+#include "equations/details/BoussinesqEqmomGeometry.hh"
 #include "equations/details/EqmomPopulationStepper.hh"
 #include "geometry/MeshConcepts.hh"
 #include "utils/details/Binary64Arithmetic.hh"
@@ -632,7 +633,7 @@ Reacting::ReactionEnvironment ReactingGasModel<Pack, MeshType>::species_environm
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
 std::vector<BubbleGasPhysics::PopulationCondition> ReactingGasModel<Pack, MeshType>::population_conditions(
     const Reacting::CellSpeciesState& state, const std::vector<BubbleGasPhysics::PopulationNumberState>& numbers,
-    const Reacting::ReactionEnvironment& environment) const
+    const Reacting::ReactionEnvironment& environment, std::span<const Reacting::EqmomCompactShapeState> eqmom_shapes) const
 {
     using reacting_species_detail::require;
     std::vector<BubbleGasPhysics::PopulationCondition> result;
@@ -649,9 +650,31 @@ std::vector<BubbleGasPhysics::PopulationCondition> ReactingGasModel<Pack, MeshTy
         {
             if (d_options.eqmom)
             {
-                condition.properties = d_options.gas_thermodynamics->evaluate(environment.temperature,
-                    environment.absolutePressure, reacting_species_detail::composition(amounts));
-                const auto volume = reacting_species_detail::mass(catalog, amounts) / condition.properties.density;
+                const auto fractions = reacting_species_detail::composition(amounts);
+                const double mass = reacting_species_detail::mass(catalog, amounts);
+                double volume = 0.0;
+                if (sigma > 0.0)
+                {
+                    require(eqmom_shapes.size() == numbers.size(), "EQMOM geometry requires its current family shape.");
+                    const auto& schema = *d_options.eqmom->schema;
+                    const auto expanded = Reacting::eqmom_unpack_moments(schema, condition.number, amounts,
+                        eqmom_shapes[p]);
+                    const auto rule = Reacting::build_eqmom_quadrature(
+                        schema, expanded, Reacting::invert_eqmom_moments(schema, expanded));
+                    detail::CompensatedSum<double> volumes;
+                    Reacting::bouss_eqmom_detail::visit_capillary_samples(rule, *d_options.gas_thermodynamics,
+                        fractions, environment.temperature, environment.absolutePressure, sigma,
+                        [&](const auto& sample, const auto& bubble)
+                        { detail::binary64::append_product(volumes, sample.weight, bubble.volume_m3); });
+                    volume = volumes.value();
+                    condition.properties.density = mass / volume;
+                }
+                else
+                {
+                    condition.properties = d_options.gas_thermodynamics->evaluate(
+                        environment.temperature, environment.absolutePressure, fractions);
+                    volume = mass / condition.properties.density;
+                }
                 condition.radius = std::cbrt(3 * volume / (4 * std::numbers::pi * condition.number));
                 require(std::isfinite(condition.radius) && condition.radius > 0., "EQMOM mean bubble radius is invalid.");
             }
@@ -701,7 +724,9 @@ void ReactingGasModel<Pack, MeshType>::reconstruct_species_derived(
                 const auto state = cell_species_state(cell, volume);
                 const auto numbers = cell_population_numbers(cell, volume);
                 const auto environment = species_environment(cell, 0.0, temperature.value(cell), volume);
-                const auto populations = population_conditions(state, numbers, environment);
+                const auto shapes = d_options.eqmom ? std::span(&d_eqmom_shapes.at(owned), 1)
+                                                     : std::span<const Reacting::EqmomCompactShapeState>{};
+                const auto populations = population_conditions(state, numbers, environment, shapes);
                 std::vector<double> liquid(catalog.species().size()), dissolved(catalog.species().size()),
                     resolved(catalog.species().size());
                 for (std::size_t i = 0; i < catalog.species().size(); ++i)
@@ -2418,8 +2443,10 @@ auto ReactingGasModel<Pack, MeshType>::evaluate_species_bubble_volume(
                                  ->evaluate(environment.temperature, environment.absolutePressure,
                                      reacting_species_detail::composition(resolved))
                                  .density;
-                const auto conditions =
-                    population_conditions(state, cell_population_numbers(cell, volume), environment);
+                const auto shapes = d_options.eqmom ? std::span(&d_eqmom_shapes.at(owned), 1)
+                                                     : std::span<const Reacting::EqmomCompactShapeState>{};
+                const auto conditions = population_conditions(
+                    state, cell_population_numbers(cell, volume), environment, shapes);
                 for (std::size_t p = 0; p < conditions.size(); ++p)
                     if (reacting_species_detail::total(state.dispersedPopulations[p].amounts) > 0.0)
                         local += reacting_species_detail::mass(catalog, state.dispersedPopulations[p].amounts) /

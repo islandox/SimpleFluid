@@ -33,6 +33,18 @@ submerged volume. Candidate surface/headspace pressure queries evaluate Resolved
 gas with its mixture EOS at that pressure, and Dispersed gas with its existing
 Laplace/EOS radius closure; zero dispersed populations do not remove Resolved
 occupancy. Dissolved gas remains part of the liquid EOS volume.
+The prescribed-carrier EQMOM adapter evaluates each occupied secondary sample
+at the coupled liquid temperature and pressure. Positive surface tension from
+the configured constant or correlation sets the internal gas pressure through
+the EOS and Laplace relation. Summing quadrature weight times bubble volume
+gives the family volume. Its representative radius is the radius of a sphere
+with that volume divided by the family count. The kinetic ALE slip law and
+material-volume packets use each donor sample's own radius, volume and gas
+density. The transported volume ledger starts from the same capillary sum and
+carries it with the conservative packets. Zero surface tension retains the
+common-pressure geometry. This prescribed-carrier adapter uses the finite
+quadrature rule and does not require a caloric pressure-work solve.
+
 Solution mass includes Liquid and Dissolved. These overlapping subsets have
 independent signed source packets. Raw accepted keyed chemical changes,
 individual reservoir transfers and paired interphase events feed these packets

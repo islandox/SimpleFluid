@@ -604,7 +604,8 @@ private:
         local_ordinal_type cell, double time, double temperature, double bulk_volume) const;
     SIMPLEFLUID_EQUATIONS_LOCAL std::vector<BubbleGasPhysics::PopulationCondition> population_conditions(
         const Reacting::CellSpeciesState& state, const std::vector<BubbleGasPhysics::PopulationNumberState>& numbers,
-        const Reacting::ReactionEnvironment& environment) const;
+        const Reacting::ReactionEnvironment& environment,
+        std::span<const Reacting::EqmomCompactShapeState> eqmom_shapes = {}) const;
     SIMPLEFLUID_EQUATIONS_LOCAL double population_slip_speed(const BubbleGasPhysics::PopulationCondition& condition,
         const Reacting::ReactionEnvironment& environment, double liquid_density, double liquid_viscosity) const;
     SIMPLEFLUID_EQUATIONS_LOCAL BubbleGasPhysics::MultispeciesPopulationPacket population_packet(

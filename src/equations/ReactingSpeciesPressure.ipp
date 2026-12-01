@@ -101,7 +101,9 @@ void ReactingGasModel<Pack, MeshType>::validate_species_candidate_pressure(scala
                                 ((amount == 0 && numbers[p].number == 0) || (amount > 0 && numbers[p].number > 0)),
                         "Candidate bubble amount/count pairing is invalid.");
                 }
-                const auto conditions = population_conditions(state, numbers, environment);
+                const auto shapes = d_options.eqmom ? std::span(&d_eqmom_shapes.at(owned), 1)
+                                                     : std::span<const Reacting::EqmomCompactShapeState>{};
+                const auto conditions = population_conditions(state, numbers, environment, shapes);
                 detail::CompensatedSum<double> gas;
                 std::vector<double> resolved(catalog.species().size());
                 for (std::size_t s = 0; s < resolved.size(); ++s)

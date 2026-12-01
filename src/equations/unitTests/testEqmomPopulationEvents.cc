@@ -32,7 +32,8 @@ struct PhaseBinding
 };
 
 EqmomPopulationSchema make_family(
-    const std::vector<double>& edges, std::vector<unsigned> orders = {}, std::optional<double> regime_boundary = {})
+    const std::vector<double>& edges, std::vector<unsigned> orders = {}, std::optional<double> regime_boundary = {},
+    unsigned secondary_count = 0)
 {
     const auto catalog = std::make_shared<const SpeciesCatalog>(std::vector<SpeciesDefinition>{
         {7, "A", 1., {{"A", 1}}, {Phase::Dissolved, Phase::Dispersed, Phase::Resolved}}});
@@ -42,7 +43,7 @@ EqmomPopulationSchema make_family(
     for (std::size_t r = 0; r < orders.size(); ++r)
         specs.push_back({edges.at(r), edges.at(r + 1),
             std::isfinite(edges[r + 1]) ? EqmomKernelKind::Beta : EqmomKernelKind::ShiftedGamma, orders[r],
-            orders[r] + 1,
+            secondary_count ? secondary_count : orders[r] + 1,
             regime_boundary ? static_cast<unsigned>(edges[r] >= *regime_boundary) : static_cast<std::uint32_t>(r)});
     return {catalog, catalog->fingerprint(), "bubbles", PhaseBinding{}, 1., {{7, 1.}}, std::move(specs),
         edges.front() == 0 ? EqmomLowerBoundaryPolicy::OpenZero : EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum,
@@ -171,6 +172,46 @@ TEST(EqmomGrowthTest, TranslatesContinuousSlabInBothDirectionsAcrossUnequalSegme
         }
     }
     RecordProperty("max_swept_count_error", ::testing::PrintToString(max_swept_error));
+}
+
+TEST(EqmomGrowthTest, ConservesCountAndMaterialAcrossBetaAndShiftedGammaInterface)
+{
+    const auto s = make_family({0, 1, inf}, {}, {}, 4);
+    const double gamma_width = s.segment_width_kg(1);
+    const Initial beta = slab(s, 0., 1.);
+    const Initial gamma = initial(s, 1., 1. + gamma_width, {{0., 0., 0., 1., 1., 2.}});
+    for (const double displacement : {.125, -.125})
+    {
+        SCOPED_TRACE(displacement);
+        const bool forward = displacement > 0;
+        const auto& pre = forward ? beta : gamma;
+        auto b = batch(s, std::abs(displacement));
+        b.growth = speeds(s, {std::copysign(1., displacement)});
+        const auto result = advance_eqmom_population(s, pre.species, pre.population, b);
+        ASSERT_TRUE(result.accepted()) << result.diagnostic;
+        const auto& e = *result.endpoint;
+        const double swept = forward ? displacement : -std::expm1(displacement / gamma_width);
+        const double net = std::copysign(swept, displacement);
+        EXPECT_NEAR(e.population.number, 1., 2e-12);
+        EXPECT_NEAR(e.moments.segment(s, 1)[0], forward ? swept : 1. - swept, 2e-12);
+        EXPECT_NEAR(mass(s, e), (forward ? .5 : 1. + gamma_width) + displacement, 2e-12);
+        EXPECT_NEAR(e.species.amount(s.catalog(), 7, Phase::Dissolved), 64. - displacement, 2e-12);
+        ASSERT_EQ(result.crossings.size(), 1u);
+        const auto& receipt = result.crossings.front();
+        EXPECT_EQ(receipt.right_segment, 1u);
+        EXPECT_NEAR(receipt.forward_count, forward ? swept : 0., 2e-12);
+        EXPECT_NEAR(receipt.backward_count, forward ? 0. : swept, 2e-12);
+        EXPECT_NEAR(receipt.net_count, net, 2e-12);
+        for (const double value : receipt.scaled_moments)
+            EXPECT_NEAR(value, net, 2e-12);
+        ASSERT_EQ(receipt.left_incidence.size(), 3u);
+        ASSERT_EQ(receipt.right_incidence.size(), 3u);
+        for (const double value : receipt.left_incidence)
+            EXPECT_NEAR(value, -net, 2e-12);
+        EXPECT_NEAR(receipt.right_incidence[0], net, 2e-12);
+        EXPECT_EQ(receipt.right_incidence[1], 0.);
+        EXPECT_EQ(receipt.right_incidence[2], 0.);
+    }
 }
 
 TEST(EqmomGrowthTest, ChainsReceivingSpeedsAcrossEmptySegmentsAndResolvesEndpointOwnership)
@@ -647,6 +688,35 @@ TEST(EqmomPopulationEventsTest, StiffFilmUsesSharedDissolvedStockAndSuppliedArea
     EXPECT_NEAR(update.endpoint->quadrature.points[0].physical_mass_kg, .5 + .25 * exchange, 5e-14);
     EXPECT_NEAR(update.endpoint->quadrature.points[1].physical_mass_kg, 2. + .75 * exchange, 5e-14);
 }
+
+TEST(EqmomPopulationEventsTest, FilmOverdrawRetriesWithoutAcceptingNegativeDonorMass)
+{
+    SourceTestCell cell;
+    const auto initial = cell.mono(.5, 0.);
+    auto batch = cell.batch();
+    batch.film = EqmomImplicitFilm{9, 1., [](const EqmomSecondaryPoint& point, std::uint32_t)
+    { return EqmomFilmValues{4. * point.physical_mass_kg, 1., 1.}; }};
+
+    const auto coarse = advance_eqmom_population(cell.schema, cell.species, initial, batch);
+    ASSERT_EQ(coarse.status, EqmomEventStatus::SpeciesDonorOverdraw);
+    ASSERT_TRUE(coarse.shortfall);
+    EXPECT_NEAR(coarse.shortfall->requested, 2. / 3., 2e-15);
+    EXPECT_EQ(coarse.shortfall->available, .5);
+    EXPECT_EQ(coarse.shortfall->phase, SpeciesPhase::Dispersed);
+    EXPECT_FALSE(coarse.endpoint);
+    EXPECT_TRUE(coarse.replay.empty());
+
+    const auto refined = advance_eqmom_population_substepped(cell.schema, cell.species, initial, batch);
+    ASSERT_TRUE(refined.accepted()) << refined.diagnostic;
+    EXPECT_GT(refined.refinements, 0u);
+    EXPECT_EQ(refined.endpoint->population.number, 1.);
+    const auto& species = refined.endpoint->species;
+    const double dispersed =
+        species.amount(*cell.catalog, 9, SpeciesPhase::Dispersed, cell.schema.population());
+    EXPECT_GT(dispersed, 0.);
+    EXPECT_LT(dispersed, .5);
+    EXPECT_NEAR(dispersed + species.amount(*cell.catalog, 9, SpeciesPhase::Dissolved), .5, 2e-14);
+}
 } // namespace
 } // namespace SimpleFluid::Reacting
 
@@ -698,6 +768,42 @@ TEST(EqmomPopulationEventsTest, StepDoublingCommitsChronologicalReceiptsAndRefin
         EXPECT_TRUE(refined.replay.empty());
         EXPECT_FALSE(refined.endpoint);
     }
+}
+
+TEST(EqmomPopulationEventsTest, StepDoublingExhaustionReportsRejectedTrialAndMomentComparison)
+{
+    SourceTestCell cell;
+    const auto atom = cell.mono(.5, 0.);
+    auto single = cell.batch();
+    EqmomSubstepControls controls;
+    controls.max_halvings = 0;
+    single.disappearance =
+        EqmomDisappearanceLaw{[](double, std::uint32_t) { return 1.5; }, {1.5, 1.5}, EqmomPhaseExchange::Dissolved};
+    const auto failed = advance_eqmom_population_substepped(cell.schema, cell.species, atom, single, controls);
+    EXPECT_EQ(failed.status, Status::StepSizeExhausted);
+    EXPECT_EQ(failed.attempted_steps, 3u);
+    EXPECT_TRUE(failed.diagnostic.contains(
+        "Full step rejected with CountDonorOverdraw: Joint EQMOM withdrawals exceed the frozen donor count."));
+    ASSERT_TRUE(failed.shortfall);
+    EXPECT_EQ(failed.shortfall->requested, 1.5);
+    EXPECT_EQ(failed.shortfall->available, 1.);
+    EXPECT_TRUE(failed.replay.empty());
+    EXPECT_FALSE(failed.endpoint);
+
+    single.disappearance =
+        EqmomDisappearanceLaw{[](double, std::uint32_t) { return .5; }, {.5, .5}, EqmomPhaseExchange::Dissolved};
+    const auto disagreed = advance_eqmom_population_substepped(cell.schema, cell.species, atom, single, controls);
+    EXPECT_EQ(disagreed.status, Status::StepSizeExhausted);
+    EXPECT_EQ(disagreed.attempted_steps, 3u);
+    EXPECT_TRUE(disagreed.diagnostic.contains("Comparison failed the moment tolerance"));
+    const std::string label = "max relative moment error ";
+    const auto pos = disagreed.diagnostic.find(label);
+    ASSERT_NE(pos, std::string::npos) << disagreed.diagnostic;
+    EXPECT_NEAR(std::stod(disagreed.diagnostic.substr(pos + label.size())), 1. / 9., 1e-14);
+    EXPECT_TRUE(disagreed.diagnostic.ends_with("at moment index 0."));
+    EXPECT_TRUE(disagreed.crossings.empty());
+    EXPECT_TRUE(disagreed.replay.empty());
+    EXPECT_FALSE(disagreed.endpoint);
 }
 
 TEST(EqmomPopulationEventsTest, RestrictedMomentsRetainNarrowBetaWindowsAndFarGammaTails)
