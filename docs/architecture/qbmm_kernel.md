@@ -414,31 +414,47 @@ projects the drift stored in the state onto the common wall tangent space. An
 oblique projection that cannot satisfy the stored exact wall constraints gives
 zero drift in that cell.
 
-All closures use the existing Celata rise solve and SI gravity. A vacant
+The Celata closures use the existing Celata rise solve and SI gravity. A vacant
 family or zero buoyancy gives zero velocity. An occupied sphere with nonzero
 gravity reports the combined experimental diameter, Reynolds and Eotvos
 range. `RejectOutside` enforces that range. At zero gravity the node metadata
 retains the diameter as a report-only range, and no experimental gate is
 applied. The standalone node evaluator returns the full correlation diagnostics.
 
-`solvers/LowMachQbmmAlgebraicSlip.hh` supplies the same node and family
-interfaces for a configurable drag model. Stokes uses its closed-form terminal
-speed and reports its range for terminal Reynolds number at most one.
-Schiller–Naumann uses the larger of sphere drag and the constant Newton drag
-coefficient 0.44. The constant branch extends the solve above the experimental
-range, which ends at terminal Reynolds number 1000. Tomiyama (1998) requires
-surface tension and reports applicability for the selected contamination state
-using terminal Reynolds, Eotvos and Morton numbers. Stokes and Schiller–Naumann
-can operate without surface tension. The unified Celata mode retains the
-existing Celata terminal solution.
+`solvers/LowMachQbmmAlgebraicSlip.hh` supplies node and family interfaces for
+the models below. Ranges use the uncorrected terminal Reynolds number
+\(\mathrm{Re}_\infty\) and physical diameter, Eötvös and Morton numbers. The
+default `ReportOnly` gate records applicability. `RejectOutside` rejects an
+occupied evaluation outside its applicable range. Nonphysical inputs fail
+validation under either gate. See the [closure references](../references/README.md#algebraic-slip-closures).
 
-Richardson–Zaki is an optional correction after the terminal solve. Its
-default relative-velocity mode uses the exponent \(n-1\). Direct-exponent mode
-uses \(n\). The configured or Reynolds-dependent exponent cannot amplify slip.
-Both modes use the total physical gas EOS volume divided by the cell bulk
-volume. The optional void cap participates in the applicability gate.
-Diagnostics report the terminal and corrected speeds separately and retain the
-terminal Reynolds, Eotvos and Morton numbers.
+| Model | Terminal drag and applicability |
+| --- | --- |
+| `Stokes` | Closed-form terminal speed with \(C_D=24/\mathrm{Re}\). Applicable for \(\mathrm{Re}_\infty\le 1\). Surface tension is optional. |
+| `SchillerNaumann` | Continuous sphere drag with a 0.44 floor. The Newton branch extends the solve past the applicability limit \(\mathrm{Re}_\infty\le1000\). Surface tension is optional. |
+| `Tomiyama1998Pure`, `Tomiyama1998SlightlyContaminated`, `Tomiyama1998FullyContaminated` | Three sphere branches share the deformation floor \((8/3)\mathrm{Eo}/(\mathrm{Eo}+4)\). Surface tension is required. The configured ranges are \(0.01\le\mathrm{Eo}\le10^3\), \(10^{-14}\le\mathrm{Mo}\le10^7\), and \(10^{-3}\le\mathrm{Re}_\infty\le10^5\). |
+| `Celata2007` | Uses the existing Celata terminal solve with required surface tension and ranges of 0.5–4 mm in diameter, 200–1500 in \(\mathrm{Re}_\infty\), and 0.1–3.5 in \(\mathrm{Eo}\). |
+
+Richardson–Zaki is an optional correction after the terminal solve. For gas
+volume fraction \(\alpha_g\), `RelativeVelocity` (default) multiplies terminal
+speed by \((1-\alpha_g)^{n-1}\) and `DirectExponent` uses \((1-\alpha_g)^n\).
+A constant override requires \(n\ge1\) in relative mode and \(n\ge0\) in
+direct mode. Otherwise the implemented exponent uses the following intervals.
+
+| Terminal Reynolds range | \(n\) |
+| --- | --- |
+| \(\mathrm{Re}_\infty < 0.2\) | \(4.65\) |
+| \(0.2\le\mathrm{Re}_\infty < 1\) | \(4.35\,\mathrm{Re}_\infty^{-0.03}\) |
+| \(1\le\mathrm{Re}_\infty <500\) | \(4.45\,\mathrm{Re}_\infty^{-0.1}\) |
+| \(500\le\mathrm{Re}_\infty\) | \(2.39\) |
+
+QMOM uses total physical gas EOS volume divided by cell bulk volume, including
+unbound gas. The fraction must be finite and in \([0,1)\). The optional void
+cap participates in the applicability gate. Diagnostics retain the terminal
+Reynolds, Eötvös and Morton numbers alongside terminal and corrected speeds.
+Node callbacks receive stage conditions. The family-drift populator evaluates
+the current owned state and supplies a drift held through the advance, with
+optional projection at impermeable walls.
 
 The default `Velocity::SharedCarrier` (also named `ZeroSlip`) requires zero drift.
 Set `Options::qbmm_model.velocity` to `QbmmModelOptions::Velocity::SuppliedPhaseSlip`
