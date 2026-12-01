@@ -97,12 +97,6 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<int> binding_bytes(const EqmomSolverBindin
     return bytes;
 }
 
-SIMPLEFLUID_SOLVERS_LOCAL EqmomFamilyCellState private_cell(const EqmomSolverCell& cell)
-{
-    return {cell.species_moles, cell.number, cell.internal_energy_J, cell.shape, cell.advected_material_volume_m3,
-        cell.velocity, cell.drift_velocity, cell.temperature_seed_K, cell.carrier_pressure_pa};
-}
-
 SIMPLEFLUID_SOLVERS_LOCAL EqmomSolverCell public_cell(EqmomFamilyCellState&& cell)
 {
     return {std::move(cell.species_moles), cell.number, cell.internal_energy_J, std::move(cell.shape),
@@ -208,7 +202,7 @@ SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportResult transport(const EqmomFaceField& c
                     auto native = cell;
                     const auto public_state = public_cell(std::move(native));
                     return options.slip({sample.point, sample.radius_m, sample.volume_m3, sample.internal_energy_J,
-                                            sample.absolute_pressure_pa},
+                                            sample.absolute_pressure_pa, sample.temperature_K},
                         public_state);
                 };
             else if (!options.use_supplied_drift)
@@ -333,6 +327,12 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<unsigned char> select_escape_cap(const Eqm
     return selected;
 }
 } // namespace
+
+EqmomFamilyCellState private_cell(const EqmomSolverCell& cell)
+{
+    return {cell.species_moles, cell.number, cell.internal_energy_J, cell.shape, cell.advected_material_volume_m3,
+        cell.velocity, cell.drift_velocity, cell.temperature_seed_K, cell.carrier_pressure_pa};
+}
 
 eqmom_transport_detail::EqmomTransportFieldState private_state(const EqmomSolverState& state)
 {

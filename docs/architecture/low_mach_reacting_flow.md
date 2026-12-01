@@ -476,6 +476,13 @@ Prescribed planar motion also requires zero normal cell drift at the wall.
 The portable restart binds the scheme and drift option and retains the
 prescribed cell velocities.
 
+The family evaluator and collective drift populator use the recovered EOS gas
+volume and mass. `VolumeMean` uses volume per bubble and `SauterMean` uses the
+weighted spherical area of the recovered quadrature. The populator can enforce
+the impermeable-wall constraint while exempting a named escape cap. Its return
+value contains raw terminal diagnostics. The state receives the projected drift.
+The same drift state can be used by the existing linear and implicit schemes.
+
 ### Absorbing upper cap in prescribed EQMOM ALE
 
 `advance_eqmom_planar_ale_with_escape` selects the complete outward upper cap

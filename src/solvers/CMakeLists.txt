@@ -1,6 +1,8 @@
 set(SIMPLEFLUID_SOLVER_SOURCES
     LowMachMixtureSolver.cc
     LowMachEqmom.cc
+    LowMachQbmmCelata2007Slip.cc
+    details/LowMachQbmmCelata2007Eqmom.cc
     details/LowMachEqmomFacade.cc
     details/LowMachEqmomReport.cc
     details/LowMachEqmomRestart.cc
