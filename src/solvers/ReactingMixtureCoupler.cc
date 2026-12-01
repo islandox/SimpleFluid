@@ -2195,6 +2195,8 @@ struct ReactingMixtureCoupler::Implementation
                 {
                     const auto& model = flow->options().qbmm_model;
                     signature << ":kinetic-euler-v1:" << model.kinetic_cfl << ':' << model.maximum_kinetic_substeps;
+                    if (options.planar_motion)
+                        signature << ":planar-kinetic:" << qbmm_planar_kinetic_transport_revision;
                     if (options.body_acceleration)
                         signature << ":balanced-kinetic-pressure:" << Solver::balanced_kinetic_pressure_revision;
                     for (const auto& binding : flow->options().qbmm_node_slip_laws)

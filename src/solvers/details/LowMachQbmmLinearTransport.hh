@@ -32,6 +32,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL PlanarTransportGeometry
 {
     const FVM::ALEControlVolumeState& ale;
     std::span<const PlanarFaceGeometry> old_faces;
+    std::span<const Flow::Mesh::Vec3> old_cell_centers{}; ///< Owned-cell order, used by staged kinetic callbacks.
 };
 
 /** The frozen carrier flux is absolute. Planar transport subtracts the trial sweep and projects supplied slip

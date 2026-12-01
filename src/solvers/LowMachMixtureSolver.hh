@@ -95,12 +95,12 @@ public:
         QbmmModelOptions qbmm_model;
         std::vector<std::shared_ptr<const QbmmNodeSlipLaw>>
             qbmm_node_slip_laws; ///< Kinetic-only, EOS-indexed and nonnull precisely for bound families.
-        /** Physical provider identities for forced restart, in EOS phase order including empty phases.
+        /** Physical provider identities for forced, capillary and planar kinetic portable restart, in EOS phase order.
          * A built-in ideal gas supplies its intrinsic data. Declare the immutable evaluator for any other EOS,
          * including a liquid property evaluator, and for a built-in ideal gas's optional transport law.
          */
         std::vector<std::optional<ThermalLawIdentity>> qbmm_eos_law_identities;
-        std::optional<ThermalLawIdentity> qbmm_mixture_viscosity_identity; ///< Binds supplied viscosity in forced restart.
+        std::optional<ThermalLawIdentity> qbmm_mixture_viscosity_identity; ///< Identity of the supplied viscosity law.
         std::shared_ptr<const QbmmBulkGasPoolBinding> qbmm_bulk_gas_pool;
         std::vector<std::shared_ptr<const SurfaceTensionLaw>>
             qbmm_surface_tension_laws; ///< EOS-indexed when enabled, with one law per bound family.
@@ -916,7 +916,7 @@ private:
     SIMPLEFLUID_SOLVERS_LOCAL Trial preview_impl(double time_step, const std::vector<CellSources>& fixed_sources,
         std::shared_ptr<const SourceStageProvider> provider, const ControllerLease* controller,
         const FVM::ALEControlVolumeState* ale = nullptr, bool coherent_qbmm = false,
-        const qbmm_linear_detail::PlanarTransportGeometry* linear_geometry = nullptr);
+        const qbmm_linear_detail::PlanarTransportGeometry* explicit_geometry = nullptr);
     SIMPLEFLUID_SOLVERS_LOCAL Trial preview_planar_impl(double time_step, PlanarMotion& motion, double target_surface,
         const std::vector<CellSources>& fixed_sources, std::shared_ptr<const SourceStageProvider> provider,
         const ControllerLease* controller, bool coherent_qbmm = false);

@@ -3075,18 +3075,21 @@ TEST(ReactingMixtureQbmmSourcesTest, MovingLinearCapabilityRejectsUnsupportedOpt
         EXPECT_EQ(f.mesh->geometry_epoch(), epoch);
     }
 
-    Fixture kinetic({{4, 1}}, false, false, R::EnergyConvention::IncludesFormationEnergy, {}, liquid_moles, true);
+    Fixture kinetic({{4, 1}}, false, false, R::EnergyConvention::IncludesFormationEnergy, {}, liquid_moles, true, true,
+        FamilyTransport::KineticEuler, Flow::Vector{0., 0., -.5});
     auto options = kinetic.options([](const auto&) { return Ops{}; });
     options.planar_motion = motion(kinetic);
-    const auto checkpoint = kinetic.flow->serialize_qbmm_restart();
+    const auto accepted = kinetic.flow->state();
     const auto epoch = kinetic.mesh->geometry_epoch();
-    for (const auto& force : std::array<std::optional<Flow::Vector>, 3>{
-             std::nullopt, Flow::Vector{}, Flow::Vector{0., 0., -.5}})
+    for (const auto& force :
+        std::array<std::optional<Flow::Vector>, 3>{std::nullopt, Flow::Vector{}, Flow::Vector{0., 0., -1.}})
     {
         options.body_acceleration = force;
         EXPECT_THROW((void) Coupler(kinetic.flow, options), std::exception);
     }
-    EXPECT_EQ(kinetic.flow->serialize_qbmm_restart(), checkpoint);
+    options.body_acceleration = Flow::Vector{0., 0., -.5};
+    EXPECT_NO_THROW((void) Coupler(kinetic.flow, options));
+    expect_same_state(kinetic.flow->state(), accepted);
     EXPECT_EQ(kinetic.mesh->geometry_epoch(), epoch);
 }
 } // namespace

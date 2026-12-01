@@ -493,7 +493,7 @@ TEST(LowMachQbmmKineticTest, RejectsUnsupportedModePairsAndUnqualifiedPhysicsWit
 
     Flow::PlanarMotion motion(f.grid);
     const auto epoch = f.grid->geometry_epoch();
-    EXPECT_THROW((void) f.flow.preview_ale(f.dt, motion, 1.001), std::exception);
+    EXPECT_THROW((void) f.flow.preview_ale(f.dt, motion, 0.), std::exception);
     EXPECT_FALSE(motion.has_active_trial());
     EXPECT_EQ(f.grid->geometry_epoch(), epoch);
     for (const double acceleration : {0., -1.})

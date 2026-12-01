@@ -1,8 +1,11 @@
 #include "solvers/details/LowMachQbmmKineticTransport.hh"
+
+#include "FVM/ALEControlVolumeState.hh"
 #include "equations/CollectiveValidation.hh"
 #include "equations/details/QbmmArithmetic.hh"
 #include "solvers/details/LowMachQbmmCapillaryRecovery.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
+#include "solvers/details/LowMachQbmmLinearTransport.hh"
 #include "solvers/details/LowMachQbmmState.hh"
 
 #include <algorithm>
@@ -19,6 +22,7 @@ using Evaluation = QbmmApplicabilityEvaluation;
 using Sum = SimpleFluid::detail::CompensatedSum<double>;
 using qbmm_detail::product;
 using qbmm_detail::product_terms;
+using qbmm_linear_detail::PlanarTransportGeometry;
 
 void add_product(Sum& sum, double left, double right)
 {
@@ -28,6 +32,74 @@ void add_product(Sum& sum, double left, double right)
 }
 
 constexpr size_t nodes = 2;
+
+class StageGeometry
+{
+    const Mesh& mesh;
+    const PlanarTransportGeometry* planar;
+    bool from_old;
+    double fraction;
+
+    double interpolate(double old_value, double new_value) const
+    {
+        return from_old ? std::lerp(old_value, new_value, fraction) : std::lerp(new_value, old_value, fraction);
+    }
+
+    Mesh::Vec3 interpolate(const Mesh::Vec3& old_value, const Mesh::Vec3& new_value) const
+    {
+        return {interpolate(old_value.x, new_value.x), interpolate(old_value.y, new_value.y),
+            interpolate(old_value.z, new_value.z)};
+    }
+
+public:
+    StageGeometry(const Mesh& mesh_, const PlanarTransportGeometry* planar_, double dt, double remaining)
+        : mesh(mesh_), planar(planar_), from_old(remaining >= dt * .5),
+          fraction((from_old ? dt - remaining : remaining) / dt)
+    {
+    }
+
+    double volume(LO cell) const
+    {
+        return planar ? interpolate(planar->ale.old_cell_volumes()[cell], planar->ale.new_cell_volumes()[cell])
+                      : mesh.cell_volume(cell);
+    }
+
+    ReactionLocation location(LO cell) const
+    {
+        auto result = qbmm_native_law_detail::kinetic_location(mesh, cell);
+        if (planar)
+            for (size_t axis = 0; axis < dimensions; ++axis)
+                result.centroid[axis] =
+                    interpolate(planar->old_cell_centers[cell].component(axis), result.centroid[axis]);
+        return result;
+    }
+
+    double sweep(LO face) const { return planar ? planar->ale.face_mesh_fluxes()[face] : 0.; }
+
+    Mesh::Vec3 area_vector(LO face) const
+    {
+        const auto current = mesh.face_area_vector(face);
+        return planar ? interpolate(planar->old_faces[face].area_vector, current) : current;
+    }
+
+    Mesh::Vec3 cell_displacement(LO face, LO cell) const
+    {
+        const auto current = mesh.cell_center_vector(face, cell);
+        if (!planar)
+            return current;
+        const auto old = planar->old_faces[face].owner_to_neighbor;
+        return interpolate(mesh.owner_cell(face) == cell ? old : old * -1., current);
+    }
+
+    Mesh::Vec3 face_offset(LO face, LO cell, const Mesh::Vec3& center) const
+    {
+        if (!planar)
+            return mesh.face_centroid(face) - center;
+        const auto& old = planar->old_faces[face];
+        return interpolate(mesh.owner_cell(face) == cell ? old.owner_to_face : old.neighbor_to_face,
+            mesh.face_center_vector(face, cell));
+    }
+};
 
 // Index the columns shared by all kinetic families in each synchronized exchange.
 enum TraceColumn : size_t
@@ -88,16 +160,16 @@ struct TraceScratch
 };
 
 template<class View>
-void stage_traces(const Mesh& mesh, const Flow::Options& options, const Flow::State& accepted, const Flow::State& guess,
-    const Flow::State& candidate, const std::vector<size_t>& phases, const View& trace,
-    std::vector<LawTrace>& law_traces, TraceScratch& scratch)
+void stage_traces(const Mesh& mesh, const StageGeometry& geometry, const Flow::Options& options,
+    const Flow::State& accepted, const Flow::State& guess, const Flow::State& candidate,
+    const std::vector<size_t>& phases, const View& trace, std::vector<LawTrace>& law_traces, TraceScratch& scratch)
 {
     auto& [donor, thermal, volumes, composition, capillary] = scratch;
     for (size_t c = 0; c < candidate.cells.size(); ++c)
     {
         const auto cell = static_cast<LO>(c);
-        const double bulk_volume = mesh.cell_volume(cell);
-        const auto location = qbmm_native_law_detail::kinetic_location(mesh, cell);
+        const double bulk_volume = geometry.volume(cell);
+        const auto location = geometry.location(cell);
         donor = guess.cells[c];
         const auto& stock = candidate.cells[c];
         const double pressure = guess.thermodynamic_pressure + donor.mechanical_pressure;
@@ -190,7 +262,7 @@ struct UnresolvedOffset
     size_t side;
 };
 
-std::vector<UnresolvedOffset> unresolved_offsets(const Mesh& mesh)
+std::vector<UnresolvedOffset> unresolved_offsets(const Mesh& mesh, const StageGeometry& geometry)
 {
     std::vector<UnresolvedOffset> unresolved;
     std::vector<Mesh::Vec3> displacements;
@@ -209,28 +281,30 @@ std::vector<UnresolvedOffset> unresolved_offsets(const Mesh& mesh)
         displacements.clear();
         for (const auto face : mesh.faces(cell))
             if (!mesh.is_geometry_exterior_face(face))
-                displacements.push_back(mesh.cell_center_vector(face, cell));
+                displacements.push_back(geometry.cell_displacement(face, cell));
         fit.assign(displacements);
         for (const auto face : mesh.faces(cell))
-            if (!mesh.is_geometry_exterior_face(face) && !fit.weights(mesh.face_centroid(face) - center, weights))
+            if (!mesh.is_geometry_exterior_face(face) &&
+                !fit.weights(geometry.face_offset(face, cell, center), weights))
                 unresolved.push_back({face, mesh.owner_cell(face) == cell ? 0u : 1u});
     }
     return unresolved;
 }
 
 template<class Trace, class Speeds>
-void stage_speeds(const Mesh& mesh, const Flow::Traits::scalar_face_type& carrier, const Trace& trace,
-    const Speeds& speeds, size_t families)
+void stage_speeds(const Mesh& mesh, const StageGeometry& geometry, const Flow::Traits::scalar_face_type& carrier,
+    const Trace& trace, const Speeds& speeds, size_t families)
 {
     for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
     {
         const auto face = static_cast<LO>(f);
         const bool wall = mesh.is_geometry_exterior_face(face);
         const double phi = carrier.local_value(face);
-        require(std::isfinite(phi) && (!wall || phi == 0), "QBMM kinetic carrier flux differs from a closed mesh.");
+        const double sweep = geometry.sweep(face);
+        require(std::isfinite(phi) && (!wall || phi == sweep), "QBMM kinetic carrier flux differs from a closed mesh.");
         const auto left = mesh.owner_cell(face);
         const auto right = wall ? left : mesh.opposite_or_periodic_neighbor_cell(face, left);
-        const auto area = mesh.face_area_vector(face);
+        const auto area = geometry.area_vector(face);
         for (size_t a = 0; a < families; ++a)
             for (size_t side = 0; side < sides; ++side)
             {
@@ -245,7 +319,7 @@ void stage_speeds(const Mesh& mesh, const Flow::Traits::scalar_face_type& carrie
                     {
                         const auto atom = base + FirstAtom + i * AtomColumns;
                         const auto slip = trace_vector(trace, donor, atom + Slip);
-                        speed = projected_rate(phi, area, slip);
+                        speed = projected_rate(phi, area, slip, nullptr, sweep);
                     }
                     speeds(face, outgoing_column(a, side, i)) = speed;
                 }
@@ -341,13 +415,14 @@ double reservation_limit(const Sum& rate, int rate_exponent, double cap, double 
     return infinity;
 }
 
-template<class Speeds> double reserve(const Mesh& mesh, const Speeds& speeds, size_t families, double cfl)
+template<class Speeds, class Trace>
+double reserve(const Mesh& mesh, const Speeds& speeds, const Trace& trace, size_t families, double cfl)
 {
     double local_limit = std::numeric_limits<double>::infinity();
     for (size_t c = 0; c < mesh.num_owned_cells(); ++c)
     {
         const auto cell = static_cast<LO>(c);
-        const double volume = mesh.cell_volume(cell);
+        const double volume = trace(cell, BulkVolume);
         require(std::isfinite(volume) && volume > 0, "Invalid QBMM kinetic bulk volume.");
         for (size_t a = 0; a < families; ++a)
             for (size_t i = 0; i < nodes; ++i)
@@ -375,7 +450,7 @@ double verify_reservations(const Mesh& mesh, const Speeds& speeds, const Trace& 
     for (size_t c = 0; c < mesh.num_owned_cells(); ++c)
     {
         const auto cell = static_cast<LO>(c);
-        const double volume = mesh.cell_volume(cell);
+        const double volume = trace(cell, BulkVolume);
         for (size_t a = 0; a < families; ++a)
             for (size_t i = 0; i < nodes; ++i)
             {
@@ -445,10 +520,10 @@ double capillary_product(double multiplier, double value, const char* message)
 }
 
 template<class Trace, class Speeds, class Packet>
-void stage_packets(const Mesh& mesh, const Flow::Options& options, const std::vector<size_t>& phases,
-    const Trace& trace, const Speeds& speeds, const Packet& packet, size_t packet_columns,
-    std::vector<FaceInterval>& intervals, Accumulator& caloric, Accumulator& energy, double h, int pressure_shift,
-    std::span<Accumulator> channels, std::span<double> moles)
+void stage_packets(const Mesh& mesh, const StageGeometry& geometry, const Flow::Options& options,
+    const std::vector<size_t>& phases, const Trace& trace, const Speeds& speeds, const Packet& packet,
+    size_t packet_columns, std::vector<FaceInterval>& intervals, Accumulator& caloric, Accumulator& energy, double h,
+    int pressure_shift, std::span<Accumulator> channels, std::span<double> moles)
 {
     const double pressure_h = std::scalbn(h, pressure_shift);
     for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
@@ -457,7 +532,7 @@ void stage_packets(const Mesh& mesh, const Flow::Options& options, const std::ve
         const bool wall = mesh.is_geometry_exterior_face(face);
         const auto left = mesh.owner_cell(face);
         const auto right = wall ? left : mesh.opposite_or_periodic_neighbor_cell(face, left);
-        const auto area = mesh.face_area_vector(face);
+        const auto area = geometry.area_vector(face);
         for (size_t a = 0; a < phases.size(); ++a)
         {
             const auto& family = *options.qbmm_families[phases[a]];
@@ -727,7 +802,8 @@ void apply_packets(const Mesh& mesh, const Flow::Options& options, Flow::State& 
 
 TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options& options, const Flow::State& accepted,
     const Flow::State& thermodynamic_guess, Flow::State& candidate, const Flow::Traits::scalar_face_type& carrier_flux,
-    const std::vector<std::vector<double>>& accepted_material_volumes, double dt, size_t corrector)
+    const std::vector<std::vector<double>>& accepted_material_volumes, double dt, size_t corrector,
+    const PlanarTransportGeometry* planar)
 {
     const auto& mesh = *grid;
     const auto owned_cells = mesh.owned_cell_map(), overlap_cells = mesh.overlap_cell_map();
@@ -748,7 +824,11 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
     Accumulator caloric, energy;
     const double cap = options.qbmm_model.kinetic_cfl;
     const int max_substeps = options.qbmm_model.maximum_kinetic_substeps;
+    const bool axial = qbmm_detail::uses_axial_kinetic_transport(options, mesh);
     std::vector<UnresolvedOffset> unresolved;
+    collective_detail::require_uniform_value(mesh, int(planar != nullptr), "QBMM kinetic planar transport selection");
+    if (planar)
+        planar->ale.validate(mesh, dt);
     collective_detail::collective_local_validation(mesh, "QBMM kinetic transport setup",
         [&]
         {
@@ -757,11 +837,34 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
                 "QBMM kinetic owned-cell layout differs.");
             require(std::isfinite(dt) && dt > 0 && std::isfinite(cap) && cap > 0 && cap <= 1 && max_substeps > 0,
                 "Invalid QBMM kinetic interval or CFL policy.");
-            if (qbmm_detail::uses_axial_kinetic_transport(options, mesh))
+            if (axial || planar)
+                qbmm_detail::validate_capability(options, mesh, planar != nullptr, {}, false);
+            if (planar)
             {
-                qbmm_detail::validate_capability(options, mesh, false, {}, false);
-                unresolved = unresolved_offsets(mesh);
+                require(planar->old_faces.size() == mesh.num_faces() && planar->old_cell_centers.size() == nc,
+                    "QBMM kinetic planar accepted geometry layout differs.");
+                const auto finite = [](const Mesh::Vec3& value)
+                { return std::isfinite(value.x) && std::isfinite(value.y) && std::isfinite(value.z); };
+                require(std::ranges::all_of(planar->old_cell_centers, finite) &&
+                            std::ranges::all_of(planar->old_faces,
+                                [&](const auto& face)
+                                {
+                                    return finite(face.owner_to_neighbor) && finite(face.owner_to_face) &&
+                                           finite(face.neighbor_to_face) && finite(face.area_vector);
+                                }),
+                    "QBMM kinetic planar accepted geometry is nonfinite.");
+                for (size_t f = 0; f < nf; ++f)
+                {
+                    const auto face = static_cast<LO>(f);
+                    const double phi = carrier_flux.local_value(face);
+                    const double sweep = planar->ale.face_mesh_fluxes()[f];
+                    require(std::isfinite(phi - sweep), "QBMM kinetic relative carrier flux is nonfinite.");
+                    require(!mesh.is_geometry_exterior_face(face) || (mesh.is_boundary_face(face) && phi == sweep),
+                        "QBMM kinetic planar transport requires impermeable physical walls.");
+                }
             }
+            else if (axial)
+                unresolved = unresolved_offsets(mesh, StageGeometry(mesh, nullptr, dt, dt));
             for (size_t p = 0; p < nphase; ++p)
                 if (options.qbmm_families[p])
                 {
@@ -857,29 +960,32 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
     {
         if (result.substeps >= max_substeps)
             throw std::runtime_error("QBMM kinetic transport exhausted its subcycle cap.");
+        const StageGeometry geometry(mesh, planar, dt, remaining);
         collective_detail::collective_local_validation(mesh, "QBMM kinetic owned donor laws and caloric traces",
             [&]
             {
-                stage_traces(mesh, options, accepted, thermodynamic_guess, candidate, phases, traces->write(), laws,
-                    trace_scratch);
+                stage_traces(mesh, geometry, options, accepted, thermodynamic_guess, candidate, phases, traces->write(),
+                    laws, trace_scratch);
             });
         traces->synchronize();
         const auto trace = traces->read();
         collective_detail::collective_local_validation(mesh, "QBMM kinetic canonical face speeds",
-            [&] { stage_speeds(mesh, carrier_flux, trace, speeds->write(), phases.size()); });
+            [&] { stage_speeds(mesh, geometry, carrier_flux, trace, speeds->write(), phases.size()); });
         speeds->synchronize();
         const auto speed = speeds->read();
         double local_limit = std::numeric_limits<double>::infinity();
         collective_detail::collective_local_validation(mesh, "QBMM kinetic all-face owner reserved rates",
             [&]
             {
+                if (planar && axial)
+                    unresolved = unresolved_offsets(mesh, geometry);
                 for (const auto& offset : unresolved)
                     for (size_t a = 0; a < phases.size(); ++a)
                         for (size_t i = 0; i < nodes; ++i)
                             require(
                                 active_speed(speed(offset.face, outgoing_column(a, offset.side, i)), offset.side) == 0.,
                                 "QBMM kinetic one-ring geometry cannot reproduce this outgoing face offset.");
-                local_limit = reserve(mesh, speed, phases.size(), cap);
+                local_limit = reserve(mesh, speed, trace, phases.size(), cap);
             });
         // The minimum of cap / max_local(sum |q| / V) is the same limit as
         // the global maximum outgoing rate. Reducing the reciprocal bound
@@ -929,8 +1035,8 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
         collective_detail::collective_local_validation(mesh, "QBMM kinetic canonical directional packets",
             [&]
             {
-                stage_packets(mesh, options, phases, trace, speed, packets->write(), packet_columns, faces, caloric,
-                    energy, h, pressure_shift, face_channels, species_packet);
+                stage_packets(mesh, geometry, options, phases, trace, speed, packets->write(), packet_columns, faces,
+                    caloric, energy, h, pressure_shift, face_channels, species_packet);
             });
         packets->synchronize();
         collective_detail::collective_local_validation(mesh, "QBMM kinetic constructive compression and balances",
@@ -970,6 +1076,11 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
                 }
             for (size_t f = 0; f < nf; ++f)
             {
+                const auto face = static_cast<LO>(f);
+                // The physical slip coefficient excludes mesh motion. The pressure split is
+                // anchored at the same carrier-relative rate used by the mixture projection.
+                const double carrier =
+                    carrier_flux.local_value(face) - (planar ? planar->ale.face_mesh_fluxes()[f] : 0.);
                 std::array<Accumulator, sides> mass;
                 std::array<Accumulator, dimensions> drift;
                 Accumulator theta, slip, material_volume;
@@ -985,8 +1096,7 @@ TransportResult transport(const SP<const Flow::Mesh>& grid, const Flow::Options&
                         for (size_t axis = 0; axis < dimensions; ++axis)
                             drift[axis].append(interval.momentum[side][DriftMomentum + axis]);
                     }
-                    result.owned_flux[phases[a]][f] =
-                        face_receipt(interval, dt, carrier_flux.local_value(static_cast<LO>(f)), pressure_shift);
+                    result.owned_flux[phases[a]][f] = face_receipt(interval, dt, carrier, pressure_shift);
                 }
                 auto net_mass = mass[0];
                 net_mass.append(mass[1]);
