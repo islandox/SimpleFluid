@@ -1041,12 +1041,15 @@ void film(SourceWork& work, const CellSpeciesState& initial)
     const double solved = dissolved_endpoint.value() / denominator.value();
     require(nonnegative(solved), IntegrationFailure, "Unrepresentable EQMOM implicit dissolved endpoint.");
     Sum net;
+    const double lower_mass = schema.segments().front().lower_mass_kg;
+    bool all_exit_lower = schema.lower_boundary_policy() == EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum;
     for (std::size_t i = 0; i < samples.size(); ++i)
     {
         const auto& p = work.pre.rule.points[i];
         const auto& local = samples[i];
         if (!(local.alpha > 0))
         {
+            all_exit_lower = false;
             work.retain(p.segment_index, p.local_coordinate, p.weight);
             continue;
         }
@@ -1072,6 +1075,7 @@ void film(SourceWork& work, const CellSpeciesState& initial)
             IntegrationFailure, "EQMOM film resize does not represent the solved material exchange.");
         work.debit(p.segment_index, p.local_coordinate, p.weight);
         const auto destination = schema.owning_segment(mass);
+        all_exit_lower &= mass < lower_mass;
         if (mass > 0)
             work.product(mass, p.weight, p.segment_index, false);
         else
@@ -1100,6 +1104,24 @@ void film(SourceWork& work, const CellSpeciesState& initial)
         audited += -part;
     require(agrees(audited.value(), solved, roundoff, available), InconsistentEndpoint,
         "EQMOM film exchange disagrees with the shared dissolved solve.");
+
+    if (all_exit_lower)
+    {
+        // Each frozen donor has exited. The film and outlet packets partition
+        // its sampled inventory, while the native stock owns the exact debit.
+        const double original = work.pre.moles[species];
+        Sum partition;
+        partition.append(work.family.debit[species]);
+        for (const double part : work.family.credit[species].components())
+            partition += -part;
+        require(agrees(work.family.reserved_debit[species].value(), original, roundoff) &&
+                    agrees(partition.value(), original, roundoff),
+            InconsistentEndpoint, "EQMOM film and outlet packets do not account for the exhausted original stock.");
+        work.family.credit[species] = Sum{};
+        work.family.debit[species] = Sum{};
+        work.family.debit[species] += original;
+        work.family.reserved_debit[species] = work.family.debit[species];
+    }
 }
 
 EqmomInterfaceReceipt crossing(const EqmomPopulationSchema& schema, std::size_t index, const Sum& f, const Sum& b)
