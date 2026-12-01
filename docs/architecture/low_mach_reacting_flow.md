@@ -397,10 +397,9 @@ count-only flow and native implicit QBMM with either prescribed velocity
 mode. Forced moving material projection uses the interior cell gradient.
 Its absolute continuity target includes the divergence of the material
 fraction times the swept mesh rate. Pressure correction retains the
-prescribed absolute wall flux. Forced planar SSPRK2 uses the interior-gradient
-overload of the anchored relative material projection and retains the
-prescribed absolute wall flux. Forced moving pool conversion and moving kinetic
-transport reject.
+prescribed absolute wall flux. Forced planar SSPRK2 and kinetic Euler use the interior-gradient overload of
+the anchored relative material projection and retain the prescribed absolute
+wall flux. Forced moving pool conversion rejects.
 
 Geometry epochs invalidate numerical caches on motion and rollback. A separate
 logical accepted-geometry identity lets earlier valid candidates survive a
@@ -417,6 +416,9 @@ physical provider identities, accepted motion interval, and split impulse
 ledger. The receiving controller must be initialized with matching authority.
 Tag 13 carries that provenance for forced planar SSPRK2 and binds its
 linear limiter, substep policy, and returned-packet total.
+Portable v12 tags 24–27 carry planar QMOM kinetic Euler with optional
+body acceleration and optional capillarity. They bind the prescribed motion,
+physical providers, node-slip law signatures, and kinetic substep controls.
 
 Species, phase internal energy, population number and momentum use accepted-old
 and trial-new control-volume storage with mesh-relative phase advection. The

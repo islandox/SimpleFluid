@@ -884,7 +884,11 @@ TEST(QbmmCapillaryPlanarALE, DistinctArchiveVersionsAndUnsupportedCapabilitiesRe
     auto initial = f.flow->state();
     initial.qbmm_families[1] = Flow::qbmm_family_stamp(*options.qbmm_families[1]);
     kinetic.initialize(std::move(initial));
-    EXPECT_THROW((void) kinetic.preview_ale(dt, *f.motion, .999), std::exception);
+    const auto trial = kinetic.preview_ale(dt, *f.motion, .999);
+    EXPECT_GT(trial.diagnostics().kinetic_substeps, 0);
     near(f.height(), 1., 1.);
+    const auto image = kinetic.serialize_qbmm_restart(*f.motion);
+    EXPECT_EQ(word(image, 1), 12u);
+    EXPECT_EQ(word(image, 2), 26u);
 }
 } // namespace

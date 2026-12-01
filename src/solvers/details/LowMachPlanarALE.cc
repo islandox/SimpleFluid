@@ -134,6 +134,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt,
     const auto force = d->active_body_acceleration ? acceleration_vector(d->active_body_acceleration)
                                                    : (provider ? provider->body_acceleration : std::nullopt);
     const bool linear = uses_qbmm_linear_transport(d->options.qbmm_model);
+    const bool kinetic = uses_qbmm_kinetic_transport(d->options.qbmm_model);
+    const bool explicit_family = linear || kinetic;
     collective_detail::collective_local_validation(mesh, "Prescribed planar preview input",
         [&]
         {
@@ -159,6 +161,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt,
                 const LO face = static_cast<LO>(f);
                 if (!mesh.is_geometry_exterior_face(face))
                     continue;
+                // Cell-supplied phase drift is a wall contract. Kinetic node
+                // velocities are interior constitutive values, with zero wall packets.
                 for (const auto& slip : d->accepted.cells[mesh.owner_cell(face)].drift_velocity)
                     check(slip.dot(mesh.face_area_vector(face)) == 0.,
                         "Impermeable wall requires zero normal phase slip.");
@@ -173,14 +177,21 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt,
     auto certificate = capture_accepted_geometry(motion);
     std::vector<double> accepted_flux;
     std::vector<qbmm_linear_detail::PlanarFaceGeometry> old_faces;
+    std::vector<Mesh::Vec3> old_cell_centers;
     collective_detail::collective_local_validation(mesh, "Planar accepted absolute flux receipt",
         [&]
         {
             accepted_flux.resize(mesh.num_owned_faces());
             for (size_t f = 0; f < accepted_flux.size(); ++f)
                 accepted_flux[f] = d->flux.local_value(static_cast<LO>(f));
-            if (linear)
+            if (explicit_family)
                 old_faces = qbmm_linear_detail::capture_planar_face_geometry(mesh);
+            if (kinetic)
+            {
+                old_cell_centers.reserve(mesh.num_owned_cells());
+                for (size_t c = 0; c < mesh.num_owned_cells(); ++c)
+                    old_cell_centers.push_back(mesh.cell_centroid(static_cast<LO>(c)));
+            }
             certificate->target_surface = target_surface;
             certificate->time_step = dt;
         });
@@ -203,9 +214,9 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt,
                 certificate->new_geometry_epoch = ale.new_geometry_epoch();
             });
         d->refresh_numeric_geometry();
-        const qbmm_linear_detail::PlanarTransportGeometry geometry{ale, old_faces};
+        const qbmm_linear_detail::PlanarTransportGeometry geometry{ale, old_faces, old_cell_centers};
         result = preview_impl(
-            dt, sources, std::move(provider), controller, &ale, coherent_qbmm, linear ? &geometry : nullptr);
+            dt, sources, std::move(provider), controller, &ale, coherent_qbmm, explicit_family ? &geometry : nullptr);
         result.ale_geometry = certificate;
     }
     catch (...)
