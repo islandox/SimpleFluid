@@ -103,7 +103,7 @@ TEST(RZAngularOverlapTest, AngularWrapAndTargetSplitsAreAdditive)
 
 TEST(RZAngularOverlapTest, ConvexityAcceptsObliqueEdgesAndRejectsInvalidWinding)
 {
-    // On binary64 long-double targets, FMA can make an oblique edge's
+    // With binary64 arithmetic, FMA can make an oblique edge's
     // determinant with itself negative even though the polygon is convex.
     Polygon polygon{{0.04, 0.1}, {0.0564140625, 0.1}, {0.051, 0.1164140625}, {0.04, 0.11}};
     for (size_t start = 0; start < polygon.size(); ++start)

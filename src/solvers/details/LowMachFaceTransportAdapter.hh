@@ -43,7 +43,7 @@ struct MolarTerm
 };
 struct MolarEnthalpyTerm
 {
-    double moles = 0, molar_enthalpy = 0; ///< Root accumulates long-double products before final narrowing.
+    double moles = 0, molar_enthalpy = 0; ///< Root accumulates binary64 products and their residuals.
 };
 struct RawCellReceipt
 {
