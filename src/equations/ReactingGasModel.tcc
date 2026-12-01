@@ -1810,6 +1810,12 @@ ReactingGasModel<Pack, MeshType>::state_fields() const
 }
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+std::span<const Reacting::EqmomCompactShapeState> ReactingGasModel<Pack, MeshType>::eqmom_shapes() const noexcept
+{
+    return d_eqmom_shapes;
+}
+
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
 auto ReactingGasModel<Pack, MeshType>::snapshot() const -> StateSnapshot
 {
     StateSnapshot result;
@@ -1824,6 +1830,7 @@ auto ReactingGasModel<Pack, MeshType>::snapshot() const -> StateSnapshot
     result.d_species_escapes = d_species_escape_ledgers;
     result.d_species_history = d_species_history;
     result.d_bouss_receipts = d_bouss_receipts;
+    result.d_eqmom_shapes = d_eqmom_shapes;
     result.d_species_event_receipt = d_species_event_receipt;
     result.d_population_escape_receipt = d_population_escape_receipt;
     for (const auto* field : state_fields())
@@ -1960,6 +1967,7 @@ void ReactingGasModel<Pack, MeshType>::restore_state(
     d_species_escape_ledgers = snapshot.d_species_escapes;
     d_species_history = snapshot.d_species_history;
     d_bouss_receipts = snapshot.d_bouss_receipts;
+    d_eqmom_shapes = snapshot.d_eqmom_shapes;
     d_species_event_receipt = snapshot.d_species_event_receipt;
     d_population_escape_receipt = snapshot.d_population_escape_receipt;
     d_history_initialized = snapshot.d_history_initialized;

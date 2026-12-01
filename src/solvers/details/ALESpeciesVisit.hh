@@ -1,5 +1,6 @@
 #pragma once
 
+#include "equations/BoussinesqEqmomOptions.hh"
 #include "equations/ReactionMechanism.hh"
 #include "solvers/details/ALESpeciesConvergence.hh"
 #include "solvers/details/SpeciesSurfaceAccounting.hh"
@@ -112,6 +113,15 @@ void visit_typed_gas_state(const Model& model, const Mesh& mesh, const LiquidOnl
         for (const auto& population : options.population_ids)
             sink.ordinary(
                 model.population_number_field(population).value(cell) * mesh.cell_volume(cell));
+        if (options.eqmom)
+        {
+            const auto& schema = *options.eqmom->schema;
+            const double number = model.population_number_field(schema.population()).value(cell) * mesh.cell_volume(cell);
+            const auto moments = Reacting::eqmom_unpack_moments(schema, number,
+                species.dispersedPopulations.front().amounts, model.eqmom_shapes()[owned]);
+            for (const double moment : moments.moments)
+                sink.ordinary(moment);
+        }
         // The subtractive material-volume diagnostic does not drive the ALE target.
         // Exact old/new material volumes and transport packets have their own physical gate.
         if (!std::isfinite(model.material_volume_source().value(cell)))

@@ -457,6 +457,40 @@ TEST(LowMachEqmomPlanarALEAndRestartTest, AxialPlanarMeshesConserveGclAndCanonic
         }
 }
 
+TEST(LowMachEqmomPlanarALEAndRestartTest, KineticTransportsAcrossTheCylindricalAzimuthalSeam)
+{
+    constexpr double pi = std::numbers::pi;
+    constexpr double rate = .125, old_bulk_volume = 1.5 * pi;
+    EqmomMesh::DistributionOptions distribution;
+    distribution.allow_empty_partitions = true;
+    const auto mesh = std::make_shared<EqmomMesh>(std::make_shared<EqmomMesh::Cylindrical>(
+        Vec3D<ArrReal>{ArrReal{1., 2.}, ArrReal{0., pi, 2. * pi}, ArrReal{0., 1.}}), distribution);
+    Fixture f(mesh, false);
+    check_ranks(*mesh, 2);
+    EqmomPlanarMotion motion(mesh);
+    int local_seams = 0;
+    for (const auto face : f.carrier.owned_face_ids())
+    {
+        const bool seam = mesh->is_interior_face(face) && mesh->face_centroid(face).x > 0.;
+        f.carrier.set_owned_value(face, seam ? rate : 0.);
+        local_seams += static_cast<int>(seam);
+    }
+    ASSERT_EQ(reduce(*mesh, Teuchos::REDUCE_SUM, local_seams), 1);
+    f.carrier.sync_ghosts();
+    const auto moved = advance_eqmom_planar_ale(f.carrier, f.state, motion, 1., dt,
+        {.scheme = Scheme::KineticEuler});
+    Sum forward, backward;
+    for (const auto& face : moved.owned_faces)
+    {
+        forward += face.forward.mass_kg;
+        backward += face.backward.mass_kg;
+    }
+    const double mass = Pivots{}.total_mass();
+    near(reduce(*mesh, Teuchos::REDUCE_SUM, forward.value()), dt * rate / old_bulk_volume * mass, mass);
+    near(reduce(*mesh, Teuchos::REDUCE_SUM, backward.value()), 0., mass);
+    near(report_eqmom_state(*mesh, moved.state).mass_kg, 2. * mass, mass);
+}
+
 TEST(LowMachEqmomPlanarALEAndRestartTest, LinearUsesHalfWeightedPacketsAtMovingStageVolumes)
 {
     Fixture f({0., 1., 2.}, false);

@@ -117,6 +117,7 @@ namespace Reacting
 {
 struct BoussReferenceVolume;
 struct BoussCoordinatedSources;
+struct BoussinesqEqmomOptions;
 } // namespace Reacting
 /** Explicit species film-transfer data; zero diffusivity disables that process. */
 enum class ReactingBulkDiffusionMode
@@ -175,6 +176,7 @@ struct ReactingGasOptions
     std::function<BubbleGasPhysics::MultispeciesPopulationPacket(
         const BubbleGasPhysics::MultispeciesPopulationContext&, double)>
         population_process;
+    std::shared_ptr<const Reacting::BoussinesqEqmomOptions> eqmom;
     /// Full-stage versus two-half-stage error relative to cell inventories. Zero keeps the legacy schedule.
     double population_substep_relative_tolerance = 0.0;
     Reacting::ReactionAdvanceOptions reaction_advance;

@@ -17,6 +17,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomDirectionalPacket
     std::vector<double> channels; ///< Integrated in this direction over the requested time interval.
     double material_volume_m3 = 0, mass_kg = 0;
     std::array<double, 3> momentum{}, drift_momentum{};
+    double carrier_material_volume_m3 = 0; ///< Signed along this packet's direction, when requested.
 };
 
 struct SIMPLEFLUID_SOLVERS_LOCAL EqmomFaceReceipt

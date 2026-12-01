@@ -2,6 +2,7 @@
 
 #include "equations/EqmomCharacteristics.hh"
 #include "equations/EqmomSourceMeasure.hh"
+#include "equations/details/EqmomPopulationStepper.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <cmath>
@@ -1409,9 +1410,9 @@ EqmomPopulationAdvance advance_eqmom_population(const EqmomPopulationSchema& sch
     }
 }
 
-EqmomPopulationAdvance advance_eqmom_population_substepped(const EqmomPopulationSchema& schema,
+EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopulationSchema& schema,
     const CellSpeciesState& species, const EqmomPopulationState& population, const EqmomEventBatch& batch,
-    const EqmomSubstepControls& controls)
+    const EqmomSubstepControls& controls, const StageEvents& stage_events)
 {
     if (!(controls.relative_tolerance > 0 && controls.relative_tolerance < 1 &&
             nonnegative(controls.absolute_moment_tolerance) && controls.max_halvings <= 20))
@@ -1422,6 +1423,16 @@ EqmomPopulationAdvance advance_eqmom_population_substepped(const EqmomPopulation
     {
         if (attempts > std::numeric_limits<std::uint64_t>::max() - batch.substep_id)
             return rejected(InvalidInput, "Overflowed EQMOM substep sequence.");
+        if (stage_events)
+        {
+            auto events = stage_events(stocks, trial.start_time_s, trial.duration_s);
+            events.family_fingerprint = trial.family_fingerprint;
+            events.step_id = trial.step_id;
+            events.start_time_s = trial.start_time_s;
+            events.duration_s = trial.duration_s;
+            events.bulk_volume_m3 = trial.bulk_volume_m3;
+            trial = std::move(events);
+        }
         trial.substep_id = batch.substep_id + attempts++;
         return advance_eqmom_population(schema, stocks, state, trial, controls.source);
     };
@@ -1482,5 +1493,12 @@ EqmomPopulationAdvance advance_eqmom_population_substepped(const EqmomPopulation
     {
         return rejected(failure.status, failure.message, failure.shortfall);
     }
+}
+
+EqmomPopulationAdvance advance_eqmom_population_substepped(const EqmomPopulationSchema& schema,
+    const CellSpeciesState& species, const EqmomPopulationState& population, const EqmomEventBatch& batch,
+    const EqmomSubstepControls& controls)
+{
+    return eqmom_source_detail::advance_substepped(schema, species, population, batch, controls, {});
 }
 } // namespace SimpleFluid::Reacting
