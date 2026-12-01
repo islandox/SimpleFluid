@@ -1,7 +1,7 @@
 /** Pressure-conditioned local interphase thermal recovery and conservative receipts. */
 #include "equations/QbmmCapillaryThermodynamics.hh"
 #include "equations/details/PressureConditionedThermalResolution.hh"
-#include "utils/CompensatedSum.hh"
+#include "equations/details/ThermalArithmetic.hh"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -18,53 +18,21 @@ void require(bool valid, const char* message)
     if (!valid)
         throw std::invalid_argument(message);
 }
-/** Feed high AND correction when merging accumulators; never collapse positive totals
- * before a later cancellation. Original event channels remain retained separately.
- */
-struct Acc
+using Acc = thermal_arithmetic::Sum;
+namespace binary64 = SimpleFluid::detail::binary64;
+
+double narrow(double value)
 {
-    long double high = 0, low = 0, magnitude = 0, inherited_roundoff = 0;
-    std::size_t terms = 0;
-    void add(long double value)
-    {
-        require(std::isfinite(value), "Nonfinite raw thermal operand.");
-        const auto next = high + value;
-        low += std::abs(high) >= std::abs(value) ? (high - next) + value : (value - next) + high;
-        high = next;
-        magnitude += std::abs(value);
-        ++terms;
-        require(
-            std::isfinite(high) && std::isfinite(low) && std::isfinite(magnitude), "Raw thermal accumulator overflow.");
-    }
-    long double error_bound() const
-    {
-        const long double eps = std::numeric_limits<long double>::epsilon();
-        return inherited_roundoff + 16 * eps * eps * static_cast<long double>(terms) * terms * magnitude +
-               4 * eps * std::abs(value());
-    }
-    void append(const Acc& other, long double sign = 1)
-    {
-        add(sign * other.high);
-        add(sign * other.low);
-        inherited_roundoff += std::abs(sign) * other.error_bound();
-    }
-    long double value() const { return high + low; }
-};
-double narrow(long double value)
-{
-    const double result = static_cast<double>(value);
-    require(std::isfinite(value) && std::isfinite(result) && (value == 0 || result != 0),
-        "Thermal quantity is not representable.");
-    return result;
+    require(std::isfinite(value), "Thermal quantity is not representable.");
+    return value;
 }
-double narrow_bound(long double value)
+
+double narrow_bound(double value)
 {
     require(std::isfinite(value) && value >= 0, "Invalid numerical thermal error bound.");
-    double result = static_cast<double>(value);
-    if (static_cast<long double>(result) < value)
-        result = std::nextafter(result, std::numeric_limits<double>::infinity());
-    require(std::isfinite(result), "Thermal error bound is not representable.");
-    return result; // Directed rounding of a numerical bound, never a physical energy/count floor.
+    const double upper = value == 0. ? 0. : std::nextafter(value, std::numeric_limits<double>::infinity());
+    require(std::isfinite(upper), "Thermal error bound is not representable.");
+    return upper;
 }
 void valid_bounds(const ThermodynamicBounds& b)
 {
@@ -77,7 +45,7 @@ void valid_bounds(const ThermodynamicBounds& b)
 struct PreparedStock
 {
     std::vector<double> x;
-    long double mass = 0;
+    Acc mass;
 };
 void prepare_stock(PreparedStock& result, const SpeciesCatalog& catalog, std::span<const double> moles)
 {
@@ -86,43 +54,55 @@ void prepare_stock(PreparedStock& result, const SpeciesCatalog& catalog, std::sp
     for (size_t i = 0; i < moles.size(); ++i)
     {
         amount.add(moles[i]);
-        mass.add(static_cast<long double>(moles[i]) * catalog.species()[i].molarMass);
+        mass.add_product(moles[i], catalog.species()[i].molarMass);
     }
-    result.mass = mass.value();
-    require(result.mass > 0, "Occupied phase mass is not representable.");
+    result.mass = mass;
+    require(result.mass.value() > 0, "Occupied phase mass is not representable.");
     result.x.resize(moles.size());
     const auto total_amount = amount.value();
     for (size_t i = 0; i < moles.size(); ++i)
-        result.x[i] = static_cast<double>(moles[i] / total_amount);
+        result.x[i] = moles[i] / total_amount;
 }
 struct Point
 {
-    long double H = 0, Ht = 0, Hp = 0, V = 0, Vt = 0, Vp = 0, U = 0, caloric = 0;
-    double viscosity = 0;
+    Acc H, V;
+    double Ht = 0., Hp = 0., Vt = 0., Vp = 0., U = 0., caloric = 0., viscosity = 0.;
 };
 struct EnthalpySample
 {
     double temperature;
-    long double enthalpy, slope, physical_scale, operand_scale, error, roundoff;
+    double slope, physical_scale, operand_scale, error, roundoff;
     size_t slot;
 };
 Point point(const MixtureThermodynamics& eos, const PreparedStock& stock, double t, double p)
 {
     const auto properties = eos.evaluate(t, p, stock.x);
-    const long double rho = properties.density, rho2 = rho * rho;
+    const double rho = properties.density;
+    const double mass = stock.mass.value();
     Point result;
-    result.H = stock.mass * properties.enthalpy;
-    result.U = stock.mass * properties.internal_energy;
-    result.Ht = stock.mass * (properties.internal_energy_temperature - p * properties.density_temperature / rho2);
-    result.Hp = stock.mass * (properties.internal_energy_pressure + 1 / rho - p * properties.density_pressure / rho2);
-    result.V = stock.mass / rho;
-    result.Vt = -stock.mass * properties.density_temperature / rho2;
-    result.Vp = -stock.mass * properties.density_pressure / rho2;
-    result.caloric = std::abs(t * stock.mass * properties.internal_energy_temperature);
+    result.H.add_scaled(stock.mass, properties.enthalpy);
+    Acc u;
+    u.add_scaled(stock.mass, properties.internal_energy);
+    result.U = u.value();
+    const auto [volume, volume_correction] = binary64::product_terms({mass}, rho).components();
+    result.V.add(volume);
+    result.V.add(volume_correction);
+    const auto volume_derivative = [&](double density_partial)
+    { return binary64::product({-mass, density_partial}, rho, std::numeric_limits<double>::epsilon(), rho); };
+    result.Vt = volume_derivative(properties.density_temperature);
+    result.Vp = volume_derivative(properties.density_pressure);
+    Acc Ht, Hp;
+    Ht.add_scaled(stock.mass, properties.internal_energy_temperature);
+    Ht.add_product(p, result.Vt);
+    Hp.add_scaled(stock.mass, properties.internal_energy_pressure);
+    Hp.append(result.V);
+    Hp.add_product(p, result.Vp);
+    result.Ht = Ht.value();
+    result.Hp = Hp.value();
+    result.caloric = std::abs(binary64::product({t, mass, properties.internal_energy_temperature}));
     result.viscosity = properties.dynamic_viscosity;
-    require(std::isfinite(result.H) && std::isfinite(result.U) && std::isfinite(result.Ht) && result.Ht > 0 &&
-                std::isfinite(result.Hp) && std::isfinite(result.V) && result.V > 0 && std::isfinite(result.Vt) &&
-                std::isfinite(result.Vp),
+    require(std::isfinite(result.U) && std::isfinite(result.Ht) && result.Ht > 0 && std::isfinite(result.Hp) &&
+                result.V.value() > 0 && std::isfinite(result.Vt) && std::isfinite(result.Vp),
         "Invalid thermal EOS enthalpy/volume derivatives.");
     return result;
 }
@@ -224,16 +204,17 @@ QbmmCapillaryNodeState capillary_node(const CapillaryAnchor& anchor, const Mixtu
 Point capillary_point(CapillaryAnchor& anchor, const MixtureThermodynamics& eos, double temperature, double pressure,
     CapillarySample& sample)
 {
-    ScalarSum H, Ht, Hp, V, Vt, Vp, U, caloric, viscosity;
+    Acc H, V;
+    ScalarSum Ht, Hp, Vt, Vp, U, caloric, viscosity;
     for (size_t i = 0; i < anchor.atoms.active_atoms; ++i)
     {
         auto& node = sample.nodes[i];
         node = capillary_node(anchor, eos, anchor.atoms.atoms[i], temperature, pressure, anchor.seeds[i]);
         anchor.seeds[i].pressure_seed_pa = node.absolute_pressure_pa;
-        H += node.count * node.carrier_enthalpy_J;
+        H.add_product(node.count, node.carrier_enthalpy_J);
         Ht += node.count * node.dcarrier_enthalpy_dT;
         Hp += node.count * node.dcarrier_enthalpy_dp_l;
-        V += node.count * node.volume_m3;
+        V.add_product(node.count, node.volume_m3);
         Vt += node.count * node.dvolume_dT;
         Vp += node.count * node.dvolume_dp_l;
         U += node.count * node.internal_energy_J;
@@ -241,9 +222,9 @@ Point capillary_point(CapillaryAnchor& anchor, const MixtureThermodynamics& eos,
     }
     for (const auto& node : std::span(sample.nodes).first(anchor.atoms.active_atoms))
         viscosity += ((node.count * node.volume_m3) / V.value()) * node.point.dynamic_viscosity;
-    const Point result{H.value(), Ht.value(), Hp.value(), V.value(), Vt.value(), Vp.value(), U.value(), caloric.value(),
-        viscosity.value()};
-    if (!(result.V > 0 && result.Ht > 0) ||
+    const Point result{
+        H, V, Ht.value(), Hp.value(), Vt.value(), Vp.value(), U.value(), caloric.value(), viscosity.value()};
+    if (!(result.V.value() > 0 && result.Ht > 0) ||
         !std::ranges::all_of(std::array{H.value(), Ht.value(), Hp.value(), V.value(), Vt.value(), Vp.value(), U.value(),
                                  caloric.value(), result.viscosity},
             [](double value) { return std::isfinite(value); }))
@@ -316,9 +297,8 @@ void endpoint_matches(double applied, double raw)
 {
     Acc residual;
     residual.add(applied);
-    residual.add(-static_cast<long double>(raw));
-    const auto bound = 64 * std::numeric_limits<double>::epsilon() *
-                       (std::abs(static_cast<long double>(applied)) + std::abs(static_cast<long double>(raw)));
+    residual.add(-raw);
+    const auto bound = 64 * std::numeric_limits<double>::epsilon() * (std::abs(applied) + std::abs(raw));
     require(applied >= 0 && raw >= 0 && (applied == 0) == (raw == 0) && std::abs(residual.value()) <= bound,
         "Applied thermal material endpoint differs from frozen finite events.");
 }
@@ -448,14 +428,14 @@ template<class Tail> MaterialPackets material_packets(const Tail& tail)
 
 class ThermalMaterialStocks
 {
-    using Sum = SimpleFluid::detail::CompensatedSum<long double>;
+    using Sum = Acc;
     const SpeciesCatalog& catalog;
     std::vector<std::vector<Sum>> amounts;
 
-    static void add(Sum& stock, long double value)
+    static void add(Sum& stock, double value)
     {
         require(std::isfinite(value), "Nonfinite raw thermal operand.");
-        stock += value;
+        stock.add(value);
         require(std::isfinite(stock.value()), "Raw thermal accumulator overflow.");
     }
 
@@ -479,8 +459,8 @@ public:
                     add(amounts[p][s], before[p][s]);
                 else
                 {
-                    add(amounts[p][s], raw[p][s][0]);
-                    add(amounts[p][s], raw[p][s][1]);
+                    amounts[p][s].add_storage(raw[p][s][0]);
+                    amounts[p][s].add_storage(raw[p][s][1]);
                     const auto value = amounts[p][s].value();
                     require(value >= 0 && narrow(value) == before[p][s],
                         "Raw thermal predecessor does not project to its actual represented phase.");
@@ -498,7 +478,7 @@ public:
             for (size_t s = 0; s < amounts[p].size(); ++s)
             {
                 result[p][s] = narrow(amounts[p][s].value());
-                require(result[p][s] >= 0, "Negative interphase material endpoint.");
+                require(result[p][s] >= amounts[p][s].lost, "Negative or unresolved interphase material endpoint.");
             }
         }
         return result;
@@ -516,8 +496,8 @@ public:
         {
             require(std::isfinite(amount) && amount >= 0, "Material event amount must be finite nonnegative mol.");
             const auto s = catalog.index(slot.species);
-            add(margins.at(slot.donor).at(s), -static_cast<long double>(amount));
-            add(next.at(slot.donor).at(s), -static_cast<long double>(amount));
+            add(margins.at(slot.donor).at(s), -amount);
+            add(next.at(slot.donor).at(s), -amount);
             add(next.at(slot.recipient).at(s), amount);
         };
         for (size_t i = 0; i < events.size(); ++i)
@@ -553,8 +533,8 @@ public:
             }
         for (const auto& phase : margins)
             for (const auto& stock : phase)
-                require(
-                    stock.value() >= 0, "Interphase gross outgoing events overdraw their actual predecessor donor.");
+                require(stock.value() >= stock.lost,
+                    "Interphase gross outgoing events overdraw their actual predecessor donor.");
         amounts = std::move(next);
         return project();
     }
@@ -741,10 +721,10 @@ FrozenInterphasePlan compile_interphase_plan(std::shared_ptr<const InterphaseCon
     {
         result.pre_moles.push_back(pre_phases[p].moles);
         for (auto e : result.raw_static_energy[p])
-            allocated.add(e);
+            allocated.add_storage(e);
     }
     for (auto e : result.raw_declared_energy)
-        declared.add(e);
+        declared.add_storage(e);
     Acc mismatch;
     mismatch.append(allocated);
     mismatch.append(declared, -1);
@@ -813,7 +793,8 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
     result.viscosities.resize(np);
     result.caloric_scales.resize(np);
     std::vector<Acc> sources(np), targets(np), material(np), heat(np), equilibrium(np), empty_roundoff(np);
-    std::vector<long double> target_derivative(np), last_caloric(np), temperature_derivative(np);
+    std::vector<Acc> target_derivative(np);
+    std::vector<double> last_caloric(np), temperature_derivative(np);
     ThermalMaterialStocks stocks(catalog, plan);
     auto moles = stocks.project();
     std::vector<CapillaryAnchor> capillary;
@@ -834,12 +815,12 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
             throw std::invalid_argument("Upstream depleted phase has unowned pressure-dependent volume work; a "
                                         "chemistry/face thermal trace is required.");
         targets[a].add(advected_energy[a]);
-        targets[a].add(static_cast<long double>(pressure) * advected_volumes[a]);
-        result.pressure_operands += std::abs(pressure * advected_volumes[a]);
+        targets[a].add_product(pressure, advected_volumes[a]);
+        result.pressure_operands += binary64::product({pressure, advected_volumes[a]});
         for (auto value : plan.raw_static_energy[a])
-            sources[a].add(value);
+            sources[a].add_storage(value);
         targets[a].append(sources[a]);
-        target_derivative[a] = advected_volumes[a];
+        target_derivative[a].add(advected_volumes[a]);
     }
     std::vector<PreparedStock> prepared(np);
     std::vector<Point> points(np);
@@ -892,8 +873,8 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
             }
             else
             {
-                const long double value = targets[a].value();
-                const long double bound =
+                const double value = targets[a].value();
+                const double bound =
                     32 * std::numeric_limits<double>::epsilon() * targets[a].magnitude + targets[a].error_bound();
                 if (external_depletion[a] && std::abs(value) > bound)
                     throw ThermalCaloricRangeError("Declared reservoir energy does not close the empty capillary "
@@ -902,7 +883,7 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
                 if (value != 0)
                 {
                     require(
-                        last_caloric[a] > 0 && bound <= .25L * controls.physical_relative_tolerance * last_caloric[a],
+                        last_caloric[a] > 0 && bound <= .25 * controls.physical_relative_tolerance * last_caloric[a],
                         "Empty-phase cancellation is too ill-conditioned for requested caloric accuracy.");
                     empty_roundoff[a].add(-value);
                     targets[a].add(-value);
@@ -913,7 +894,7 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
                 result.phases[a].absolute_pressure = pressure;
                 temperature_derivative[a] = 0;
                 if (capillary[a].binding)
-                    target_derivative[a] = 0; // The empty family carries no caloric tangent into a later birth.
+                    target_derivative[a] = {}; // The empty family carries no caloric tangent into a later birth.
                 points[a] = {};
             }
         }
@@ -940,7 +921,7 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
             const auto evaluate = [&](double t, size_t slot)
             {
                 Acc enthalpy;
-                long double slope = 0, physical_scale = 0;
+                Acc slope, physical_scale;
                 for (size_t a = 0; a < np; ++a)
                     if (includes(a))
                     {
@@ -948,26 +929,26 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
                         state = capillary[a].binding
                                     ? sample_phase(a, t, trial_capillary[a][slot])
                                     : point(*final_templates[a].thermodynamics, prepared[a], t, pressure);
-                        enthalpy.add(state.H);
-                        slope += state.Ht;
-                        physical_scale += std::abs(t * state.Ht);
+                        enthalpy.append(state.H);
+                        slope.add(state.Ht);
+                        physical_scale.add_product(t, std::abs(state.Ht));
                     }
                 Acc residual;
                 residual.append(enthalpy);
                 residual.append(target, -1);
                 const auto roundoff = 32 * std::numeric_limits<double>::epsilon() * std::abs(enthalpy.value()) +
                                       enthalpy.error_bound() + target.error_bound() + residual.error_bound();
-                return EnthalpySample{t, enthalpy.value(), slope, physical_scale,
+                return EnthalpySample{t, slope.value(), physical_scale.value(),
                     std::max(enthalpy.magnitude, target.magnitude), residual.value(), roundoff, slot};
             };
             const auto check_conditioning = [&](const EnthalpySample& sample)
             {
                 require(sample.roundoff <=
-                            .25L * std::min(controls.physical_relative_tolerance, controls.caloric_relative_tolerance) *
+                            .25 * std::min(controls.physical_relative_tolerance, controls.caloric_relative_tolerance) *
                                 sample.physical_scale,
                     "Caloric reference/operands cannot resolve requested conditioned temperature accuracy.");
             };
-            const auto finish = [&](const EnthalpySample& sample, long double radius = 0.)
+            const auto finish = [&](const EnthalpySample& sample, double radius = 0.)
             {
                 check_conditioning(sample);
                 const double resolved = temperature_resolution.empty() ? 0. : narrow_bound(radius);
@@ -986,9 +967,8 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
             {
                 const auto resolved_tolerance = [&](const EnthalpySample& sample)
                 {
-                    const double scale = static_cast<double>(sample.physical_scale);
-                    return std::min(.5 * std::numeric_limits<double>::epsilon() *
-                                        std::min(static_cast<double>(sample.operand_scale), scale),
+                    const double scale = sample.physical_scale;
+                    return std::min(.5 * std::numeric_limits<double>::epsilon() * std::min(sample.operand_scale, scale),
                         .0625 * std::min(controls.physical_relative_tolerance, controls.caloric_relative_tolerance) *
                             scale);
                 };
@@ -1032,7 +1012,7 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
                     double t = std::midpoint(lo, hi);
                     if (iteration % 2 == 0)
                     {
-                        const double next = best.temperature - static_cast<double>(best.error / best.slope);
+                        const double next = best.temperature - (best.error / best.slope);
                         if (next > lo && next < hi)
                             t = next;
                     }
@@ -1069,7 +1049,7 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
             }
             auto lower = evaluate(lo, 0);
             auto upper = lo == hi ? lower : evaluate(hi, 1);
-            if (target.value() < lower.enthalpy || target.value() > upper.enthalpy)
+            if (lower.error > 0. || upper.error < 0.)
                 throw ThermalCaloricRangeError(
                     "Conditioned phase enthalpy is outside supplied caloric validity bounds.");
             if (lower.error == 0)
@@ -1111,7 +1091,7 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
                 const auto& base = std::abs(lower.error) <= std::abs(upper.error) ? lower : upper;
                 if (iteration % 2 == 0 && std::isfinite(base.slope) && base.slope > 0)
                 {
-                    double next = static_cast<double>(base.temperature - base.error / base.slope);
+                    double next = base.temperature - base.error / base.slope;
                     // If Newton rounds back to its base, try the nearest interior point in that direction.
                     if (next == base.temperature)
                         next = std::nextafter(base.temperature, base.temperature == lo ? hi : lo);
@@ -1122,7 +1102,7 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
             throw std::runtime_error("Bounded conditioned enthalpy inversion did not converge.");
         };
         const double common = mode == PhaseThermalMode::Equilibrium ? invert(np, common_lower, common_upper) : 0;
-        long double Ht = 0, Hp = 0, derivative = 0;
+        Acc slope, thermal_rhs;
         for (size_t a = 0; a < np; ++a)
             if (occupied[a])
             {
@@ -1133,28 +1113,31 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
                 result.phases[a].temperature = t;
                 result.phases[a].absolute_pressure = pressure;
                 result.phases[a].internal_energy = narrow(points[a].U);
-                Ht += points[a].Ht;
-                Hp += points[a].Hp;
-                derivative += target_derivative[a];
+                Acc phase_rhs = target_derivative[a];
+                phase_rhs.add(-points[a].Hp);
+                slope.add(points[a].Ht);
+                thermal_rhs.append(phase_rhs);
                 if (mode == PhaseThermalMode::SeparatePhaseTemperatures)
-                    temperature_derivative[a] = (target_derivative[a] - points[a].Hp) / points[a].Ht;
+                    temperature_derivative[a] = phase_rhs.value() / points[a].Ht;
             }
         if (mode == PhaseThermalMode::Equilibrium)
         {
-            const auto common_derivative = (derivative - Hp) / Ht;
+            const auto common_derivative = thermal_rhs.value() / slope.value();
             for (size_t a = 0; a < np; ++a)
                 if (occupied[a])
                 {
                     temperature_derivative[a] = common_derivative;
                     Acc allocation;
-                    allocation.add(points[a].H);
+                    allocation.append(points[a].H);
                     allocation.append(targets[a], -1);
                     // Merge raw high/correction, not a prematurely collapsed allocation endpoint.
                     sources[a].append(allocation);
                     equilibrium[a].append(allocation);
                     targets[a] = {};
-                    targets[a].add(points[a].H);
-                    target_derivative[a] = points[a].Ht * common_derivative + points[a].Hp;
+                    targets[a].append(points[a].H);
+                    target_derivative[a] = {};
+                    target_derivative[a].add_product(points[a].Ht, common_derivative);
+                    target_derivative[a].add(points[a].Hp);
                 }
         }
         ThermalAnchorReceipt anchor;
@@ -1166,7 +1149,7 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
             require(std::isfinite(temperature_derivative[a]), "Nonfinite full thermal pressure tangent.");
             anchor.temperature_pressure_derivative[a] = narrow(temperature_derivative[a]);
             anchor.temperature[a] = result.phases[a].temperature;
-            anchor.enthalpy[a] = points[a].H;
+            anchor.enthalpy[a] = points[a].H.value();
         }
         result.anchors.push_back(std::move(anchor));
     };
@@ -1252,14 +1235,14 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
         std::vector<PartialMolarEnthalpyPoint> properties(np);
         std::vector<int> evaluated(np, 0);
         std::vector<std::array<std::optional<PartialMolarEnthalpyPoint>, 2>> intrinsic(capillary_step ? np : 0);
-        const auto add_transfer = [&](size_t donor, size_t recipient, long double energy)
+        const auto add_transfer = [&](size_t donor, size_t recipient, const Acc& energy)
         {
-            targets[donor].add(-energy);
-            targets[recipient].add(energy);
-            sources[donor].add(-energy);
-            sources[recipient].add(energy);
-            material[donor].add(-energy);
-            material[recipient].add(energy);
+            targets[donor].append(energy, -1.);
+            targets[recipient].append(energy);
+            sources[donor].append(energy, -1.);
+            sources[recipient].append(energy);
+            material[donor].append(energy, -1.);
+            material[recipient].append(energy);
         };
         for (size_t i = 0; i < amounts.size(); ++i)
         {
@@ -1277,8 +1260,7 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
                 const auto t = result.phases[a].temperature;
                 if (t < law.bounds.minimum_temperature || t > law.bounds.maximum_temperature ||
                     pressure < law.bounds.minimum_pressure || pressure > law.bounds.maximum_pressure)
-                    throw ThermalCaloricRangeError(
-                        "Occupied donor anchor lies outside supplied partial-h law domain.");
+                    throw ThermalCaloricRangeError("Occupied donor anchor lies outside supplied partial-h law domain.");
                 properties[a] = law.evaluate(t, pressure, prepared[a].x);
                 const auto& h = properties[a];
                 require(h.value.size() == catalog.species().size() && h.temperature.size() == h.value.size() &&
@@ -1287,14 +1269,14 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
                 Acc euler, temperature, pressure_partial;
                 for (size_t k = 0; k < h.value.size(); ++k)
                 {
-                    require(std::isfinite(h.value[k]) && std::isfinite(h.temperature[k]) &&
-                                std::isfinite(h.pressure[k]),
+                    require(
+                        std::isfinite(h.value[k]) && std::isfinite(h.temperature[k]) && std::isfinite(h.pressure[k]),
                         "Nonfinite supplied partial enthalpy or derivative.");
-                    euler.add(static_cast<long double>(moles[a][k]) * h.value[k]);
-                    temperature.add(static_cast<long double>(moles[a][k]) * h.temperature[k]);
-                    pressure_partial.add(static_cast<long double>(moles[a][k]) * h.pressure[k]);
+                    euler.add_product(moles[a][k], h.value[k]);
+                    temperature.add_product(moles[a][k], h.temperature[k]);
+                    pressure_partial.add_product(moles[a][k], h.pressure[k]);
                 }
-                const auto compatible = [&](const Acc& sum, long double expected, long double physical)
+                const auto compatible = [&](const Acc& sum, double expected, double physical)
                 {
                     Acc residual;
                     residual.append(sum);
@@ -1302,17 +1284,17 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
                     const auto roundoff = 64 * std::numeric_limits<double>::epsilon() *
                                               std::max(std::abs(expected), std::abs(sum.value())) +
                                           residual.error_bound();
-                    require(roundoff <= .25L * controls.physical_relative_tolerance * physical,
+                    require(roundoff <= .25 * controls.physical_relative_tolerance * physical,
                         "Partial-h consistency is too poorly conditioned for requested caloric accuracy.");
-                    require(
-                        std::abs(residual.value()) <= controls.physical_relative_tolerance * physical + roundoff,
+                    require(std::abs(residual.value()) <= controls.physical_relative_tolerance * physical + roundoff,
                         "Supplied partial-h violates full donor Euler or temperature/pressure derivative "
                         "identity.");
                 };
-                compatible(euler, points[a].H, points[a].caloric);
+                compatible(euler, points[a].H.value(), points[a].caloric);
                 compatible(temperature, points[a].Ht, points[a].Ht);
                 // A genuinely zero pressure derivative must be zero within its independent operand roundoff.
-                compatible(pressure_partial, points[a].Hp, std::max(std::abs(points[a].Hp), std::abs(points[a].V)));
+                compatible(
+                    pressure_partial, points[a].Hp, std::max(std::abs(points[a].Hp), std::abs(points[a].V.value())));
                 evaluated[a] = 1;
             }
             const auto species = catalog.index(slot.species);
@@ -1366,14 +1348,14 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
                         products.push_back({binding->phase, binding->transfer, species, result.material_events.size(),
                             &event.products[binding->transfer]});
                     }
-                    const double energy = amount * receipt.molar_enthalpy, tangent = amount * h_prime;
-                    require(std::isfinite(energy) && std::isfinite(tangent),
-                        "Capillary carried energy is unrepresentable.");
+                    Acc energy, tangent;
+                    energy.add_product(amount, receipt.molar_enthalpy);
+                    tangent.add_product(amount, h_prime);
                     add_transfer(a, slot.recipient, energy);
-                    target_derivative[a] -= tangent;
-                    target_derivative[slot.recipient] += tangent;
-                    receipt.carried_energy = energy;
-                    receipt.carried_energy_pressure_derivative = tangent;
+                    target_derivative[a].append(tangent, -1.);
+                    target_derivative[slot.recipient].append(tangent);
+                    receipt.carried_energy = energy.value();
+                    receipt.carried_energy_pressure_derivative = tangent.value();
                     result.material_events.push_back(std::move(receipt));
                 }
                 continue;
@@ -1381,21 +1363,21 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
             Acc slot_energy, slot_tangent;
             const auto transfer = [&](double amount)
             {
-                const long double energy = static_cast<long double>(amount) * h.value[species];
-                const long double tangent =
-                    static_cast<long double>(amount) *
-                    (h.temperature[species] * temperature_derivative[a] + h.pressure[species]);
+                Acc energy, tangent;
+                energy.add_product(amount, h.value[species]);
+                tangent.add_product(h.temperature[species], temperature_derivative[a]);
+                tangent.add(h.pressure[species]);
                 add_transfer(a, slot.recipient, energy);
-                slot_energy.add(energy);
-                slot_tangent.add(tangent);
+                slot_energy.append(energy);
+                slot_tangent.add_scaled(tangent, amount);
             };
             if (packets)
                 for (double amount : packets->paired_amounts[i])
                     transfer(amount);
             else
                 transfer(amounts[i]);
-            target_derivative[a] -= slot_tangent.value();
-            target_derivative[slot.recipient] += slot_tangent.value();
+            target_derivative[a].append(slot_tangent, -1.);
+            target_derivative[slot.recipient].append(slot_tangent);
             result.material_events.push_back({j, i, h.value[species], h.temperature[species], h.pressure[species],
                 narrow(temperature_derivative[a]), slot_energy.value(), slot_tangent.value(), substep, {}, {}, {}});
         }
@@ -1447,8 +1429,8 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
                         sources[*receiver].add(gamma);
                         capillary_redistribution[a].add(-gamma);
                         capillary_redistribution[*receiver].add(gamma);
-                        target_derivative[a] -= tangent;
-                        target_derivative[*receiver] += tangent;
+                        target_derivative[a].add(-tangent);
+                        target_derivative[*receiver].add(tangent);
                         result.capillary_redistribution.push_back(
                             {j, a, *receiver, donor.index, substep, gamma, tangent});
                     }
@@ -1512,23 +1494,24 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
                             }
                         };
                         const auto lower = boundary(lo), upper = boundary(hi);
-                        heat_margin[a].add(points[a].H);
-                        heat_margin[a].add(-lower.H);
-                        heat_headroom[a].add(upper.H);
-                        heat_headroom[a].add(-points[a].H);
+                        heat_margin[a].append(points[a].H);
+                        heat_margin[a].append(lower.H, -1.);
+                        heat_headroom[a].append(upper.H);
+                        heat_headroom[a].append(points[a].H, -1.);
                         heat_active[a] = 1;
                     }
-                heat_margin[donor].add(-std::abs(static_cast<long double>(q)));
-                heat_headroom[receiver].add(-std::abs(static_cast<long double>(q)));
+                heat_margin[donor].add(-std::abs(q));
+                heat_headroom[receiver].add(-std::abs(q));
             }
             for (size_t a = 0; a < np; ++a)
-                if (heat_active[a] && (heat_margin[a].value() < 0 || heat_headroom[a].value() < 0))
+                if (heat_active[a] &&
+                    (heat_margin[a].value() < heat_margin[a].lost || heat_headroom[a].value() < heat_headroom[a].lost))
                     throw ThermalCaloricRangeError(
                         "Joint interphase heat lies outside bounded donor/receiver caloric capacity.");
             for (size_t i = 0; i < amounts.size(); ++i)
             {
                 const auto& slot = stage.heat[i];
-                const long double q = amounts[i];
+                const double q = amounts[i];
                 require(std::isfinite(q), "Nonfinite frozen interphase heat.");
                 if (q == 0)
                     continue;
@@ -1579,7 +1562,7 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
     if (capillary_enabled)
         result.raw_capillary_redistribution.resize(np);
     for (auto e : plan.raw_declared_energy)
-        declared_total.add(e);
+        declared_total.add_storage(e);
     for (const auto& exchange : material_tail.reservoirs)
         declared_total.add(exchange.energy);
     for (const auto& step : material_tail.substeps)
@@ -1587,7 +1570,7 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
             declared_total.add(exchange.energy);
     for (size_t a = 0; a < np; ++a)
     {
-        result.volumes[a] = narrow(points[a].V);
+        result.volumes[a] = narrow(points[a].V.value());
         result.total_volume += result.volumes[a];
         result.viscosities[a] = points[a].viscosity;
         result.caloric_scales[a] = narrow(points[a].caloric);
@@ -1597,11 +1580,8 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
             result.raw_capillary_redistribution[a] = narrow(capillary_redistribution[a].value());
             redistribution_pair.append(capillary_redistribution[a]);
         }
-        if (capillary[a].binding)
-            volume_derivative.add(
-                std::fma(narrow(points[a].Vt), narrow(temperature_derivative[a]), narrow(points[a].Vp)));
-        else
-            volume_derivative.add(points[a].Vp + points[a].Vt * temperature_derivative[a]);
+        volume_derivative.add(points[a].Vp);
+        volume_derivative.add_product(points[a].Vt, temperature_derivative[a]);
         result.applied_phase_energy[a] = narrow(sources[a].value());
         result.raw_applied_phase_energy[a] = {sources[a].high, sources[a].low};
         raw_roundoff.add(sources[a].error_bound());
@@ -1612,27 +1592,28 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
         result.raw_material_enthalpy[a] = material[a].value();
         result.raw_conductive_heat[a] = heat[a].value();
         result.raw_equilibrium_redistribution[a] = equilibrium[a].value();
-        const long double w = -static_cast<long double>(pressure) * (points[a].V - advected_volumes[a]);
-        work.add(w);
+        Acc volume_change = points[a].V, phase_work;
+        volume_change.add(-advected_volumes[a]);
+        phase_work.add_scaled(volume_change, -pressure);
+        work.append(phase_work);
+        const double w = phase_work.value();
         work_magnitude.add(std::abs(w));
-        pressure_operands.add(std::abs(pressure * points[a].V));
+        pressure_operands.add_product(pressure, result.volumes[a]);
         caloric.add(points[a].caloric);
         energy_error.add(result.phases[a].internal_energy);
-        energy_error.add(-static_cast<long double>(advected_energy[a]));
+        energy_error.add(-advected_energy[a]);
         energy_error.append(sources[a], -1);
-        energy_error.add(-w);
+        energy_error.append(phase_work, -1.);
         energy_error.append(empty_roundoff[a], -1);
         total_roundoff.append(empty_roundoff[a]);
         operand_bound.add(
             sources[a].error_bound() + 32 * std::numeric_limits<double>::epsilon() *
-                                           (std::abs(static_cast<long double>(result.phases[a].internal_energy)) +
-                                               std::abs(static_cast<long double>(advected_energy[a])) +
+                                           (std::abs(result.phases[a].internal_energy) + std::abs(advected_energy[a]) +
                                                std::abs(sources[a].value()) + std::abs(w)));
     }
     if (capillary_enabled)
         result.total_volume = capillary_volumes.value();
-    const long double physical_budget =
-        controls.physical_relative_tolerance * (caloric.value() + work_magnitude.value());
+    const double physical_budget = controls.physical_relative_tolerance * (caloric.value() + work_magnitude.value());
     Acc declared_error;
     declared_error.append(applied_total);
     declared_error.append(declared_total, -1);
@@ -1643,7 +1624,7 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
     require(std::abs(equilibrium_pair.value()) <= physical_budget + operand_bound.value() &&
                 std::abs(declared_error.value()) <= physical_budget + operand_bound.value(),
         "Conditioned equilibrium allocation changed declared physical energy.");
-    require(operand_bound.value() <= .25L * physical_budget,
+    require(operand_bound.value() <= .25 * physical_budget,
         "Conditioned thermal reference cannot resolve requested physical energy accuracy.");
     require(
         std::abs(energy_error.value()) <=
@@ -1716,8 +1697,8 @@ CaloricPressureInterval interphase_pressure_bounds(
             if (tail.paired_stage == j && !tail.substeps.empty())
                 continue;
             include_donors(stage, plan.amounts[j]);
-            moles = stocks.apply(&stage, plan.amounts[j],
-                tail.paired_stage == j ? std::optional{material_packets(tail)} : std::nullopt);
+            moles = stocks.apply(
+                &stage, plan.amounts[j], tail.paired_stage == j ? std::optional{material_packets(tail)} : std::nullopt);
         }
         include_phases();
     }

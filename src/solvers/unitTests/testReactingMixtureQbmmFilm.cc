@@ -266,7 +266,7 @@ TEST(ReactingMixtureQbmmFilm, ReorderedPhysicalFamiliesShareTheSameDonor)
             const auto other = std::ranges::find(roles, name, &Flow::PhaseRoleDescriptor::identity);
             ASSERT_NE(other, roles.end());
             const size_t q = other - roles.begin();
-            const auto compare_energy = [](long double actual, long double expected)
+            const auto compare_energy = [](double actual, double expected)
             { EXPECT_NEAR(actual, expected, 64 * std::numeric_limits<double>::epsilon() * std::abs(expected)); };
             compare_energy(left.phases[p].internal_energy, right.phases[q].internal_energy);
             compare_energy(left_thermal.raw_material_enthalpy[p], right_thermal.raw_material_enthalpy[q]);

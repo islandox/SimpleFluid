@@ -7,6 +7,7 @@
 #include "solvers/BelosLinearSolver.hh"
 #include "solvers/DICPreconditioner.hh"
 #include "solvers/ScaledLinearOperator.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 
 #include <BelosBiCGStabSolMgr.hpp>
 #include <BelosPseudoBlockCGSolMgr.hpp>
@@ -34,6 +35,80 @@ namespace SimpleFluid
 
 namespace
 {
+
+template<class Visit> double accurate_crs_row(double rhs, double operator_scale, Visit visit)
+{
+    using detail::binary64::Sum;
+    bool finite = std::isfinite(rhs) && std::isfinite(operator_scale);
+    bool needs_scaling = false;
+    Sum residual;
+    residual += rhs;
+    visit(
+        [&](double coefficient, double unknown)
+        {
+            finite &= std::isfinite(coefficient) && std::isfinite(unknown);
+            if (coefficient == 0 || unknown == 0 || operator_scale == 0)
+                return;
+            const double ax = coefficient * unknown;
+            const double scaled_ax = operator_scale * ax;
+            if (!std::isnormal(ax) || !std::isnormal(scaled_ax) || std::abs(scaled_ax) < 0x1p-968)
+            {
+                needs_scaling = true;
+                return;
+            }
+            detail::binary64::append_product(residual, -operator_scale, ax);
+            detail::binary64::append_product(residual, -operator_scale, std::fma(coefficient, unknown, -ax));
+        });
+    if (!finite)
+        return std::numeric_limits<double>::quiet_NaN();
+    if (!needs_scaling && std::isfinite(residual.value()))
+        return residual.value();
+
+    // Keep the triple product in a common binary unit if A*x or its scaled
+    // term leaves range. A separate lower range keeps a small b (or small
+    // matrix term) available after very large products cancel.
+    const auto exponent_of = [](double x) { return x == 0 ? -4096 : std::ilogb(x) + 1; };
+    const int scale_exponent = exponent_of(operator_scale);
+    int exponent = exponent_of(rhs);
+    visit(
+        [&](double coefficient, double unknown)
+        {
+            if (coefficient != 0 && unknown != 0 && operator_scale != 0)
+                exponent = std::max(exponent, scale_exponent + exponent_of(coefficient) + exponent_of(unknown));
+        });
+    residual = {};
+    Sum lower;
+    const double rhs_scaled = std::scalbn(rhs, -exponent);
+    if (std::isnormal(rhs_scaled))
+        residual += rhs_scaled;
+    else
+        lower += rhs;
+    visit(
+        [&](double coefficient, double unknown)
+        {
+            if (coefficient == 0 || unknown == 0 || operator_scale == 0)
+                return;
+            int term_exponent;
+            const auto term =
+                detail::binary64::normalized_ratio({-operator_scale, coefficient, unknown}, {}, term_exponent);
+            const bool separated = term_exponent - exponent < std::numeric_limits<double>::min_exponent;
+            for (const double part : term.components())
+                if (separated)
+                    lower += std::scalbn(part, term_exponent);
+                else
+                    residual += std::scalbn(part, term_exponent - exponent);
+        });
+    const auto [high, correction] = residual.components();
+    const double raw_high = std::scalbn(high, exponent), raw_correction = std::scalbn(correction, exponent);
+    if (std::isfinite(raw_high) && std::isfinite(raw_correction))
+    {
+        lower += raw_high;
+        lower += raw_correction;
+    }
+    else
+        lower += std::scalbn(residual.value(), exponent);
+    return lower.value();
+}
 
 template<TpetraTypePack Pack>
 class CountingLinearOperator final : public Pack::operator_type
@@ -3209,18 +3284,12 @@ bool BelosLinearSolver<Pack>::accurate_crs_residual(const Teuchos::RCP<const ope
             auto r_values = residual.getDataNonConst(column);
             for (size_t row = 0; row < rhs.getLocalLength(); ++row)
             {
-                long double sum = b_values[row], correction = 0;
-                for (auto entry = local.graph.row_map(row); entry < local.graph.row_map(row + 1); ++entry)
-                {
-                    const auto term = -static_cast<long double>(crs_scale)
-                        * (static_cast<long double>(local.values(entry))
-                            * static_cast<long double>(x_values[local.graph.entries(entry)]));
-                    const auto next = sum + term;
-                    correction += std::abs(sum) >= std::abs(term)
-                        ? (sum - next) + term : (term - next) + sum;
-                    sum = next;
-                }
-                r_values[row] = static_cast<scalar_type>(sum + correction);
+                r_values[row] = static_cast<scalar_type>(accurate_crs_row(b_values[row], crs_scale,
+                    [&](const auto& add)
+                    {
+                        for (auto entry = local.graph.row_map(row); entry < local.graph.row_map(row + 1); ++entry)
+                            add(local.values(entry), x_values[local.graph.entries(entry)]);
+                    }));
             }
         }
         return true;

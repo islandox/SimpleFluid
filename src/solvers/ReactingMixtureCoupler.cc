@@ -13,7 +13,7 @@
 #include "solvers/details/LowMachQbmmControllerRestart.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
 #include "solvers/details/LowMachQbmmState.hh"
-#include "utils/CompensatedSum.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <cmath>
@@ -31,7 +31,9 @@ namespace SimpleFluid::Reacting
 {
 namespace
 {
-using Sum = detail::CompensatedSum<long double>;
+using Sum = detail::CompensatedSum<double>;
+using detail::binary64::append_product;
+using detail::binary64::split_storage;
 using Solver = LowMachMixtureSolver;
 namespace Faces = low_mach_faces;
 using qbmm_configuration_detail::capillary_transport_only;
@@ -240,7 +242,7 @@ struct SourceEngine
                 for (size_t i = 0; i < ns; ++i)
                 {
                     moles += phase.moles.at(i);
-                    phase_mass += static_cast<long double>(phase.moles[i]) * catalog.species()[i].molarMass;
+                    append_product(phase_mass, phase.moles[i], catalog.species()[i].molarMass);
                 }
                 if (moles.value() > 0)
                 {
@@ -367,11 +369,9 @@ struct SourceEngine
                         catalog.index(change.species), change.moles);
             }
             Sum declared_heat;
-            for (const auto part : raw.externalHeat)
-                declared_heat += part;
+            declared_heat.append(detail::binary64::storage_sum(raw.externalHeat));
             for (const auto& heat : raw.reactionHeatContributions)
-                for (const auto part : heat)
-                    declared_heat += part;
+                declared_heat.append(detail::binary64::storage_sum(heat));
 
             if (options.partition_heat)
             {
@@ -392,11 +392,12 @@ struct SourceEngine
                     require(std::isfinite(parts[p]), "Phase heat allocation is nonfinite.");
                     stage.sums.add_allocated_energy(c, p, parts[p]);
                     allocated += parts[p];
-                    scale += std::abs(static_cast<long double>(parts[p]));
+                    scale += std::abs(parts[p]);
                 }
-                require(
-                    std::abs(allocated.value() - declared_heat.value()) <=
-                        64 * std::numeric_limits<double>::epsilon() * (scale.value() + std::abs(declared_heat.value())),
+                for (const double term : declared_heat.components())
+                    allocated += -term;
+                require(std::abs(allocated.value()) <= 64 * std::numeric_limits<double>::epsilon() *
+                                                           (scale.value() + std::abs(declared_heat.value())),
                     "Phase heat allocation does not conserve its original budget.");
             }
             else
@@ -472,7 +473,7 @@ struct SourceEngine
             for (size_t i = 0; i < phase.moles.size(); ++i)
             {
                 moles += phase.moles[i];
-                mass += static_cast<long double>(phase.moles[i]) * catalog.species()[i].molarMass;
+                append_product(mass, phase.moles[i], catalog.species()[i].molarMass);
             }
             if (moles.value() == 0)
                 continue;
@@ -778,8 +779,7 @@ struct SourceEngine
         qbmm_event_detail::RawSpeciesRow result;
         for (size_t i = 0; i < stock.size(); ++i)
         {
-            const auto [high, low] = qbmm_detail::split_source_storage(
-                stock[i], "QBMM raw species predecessor component cannot be represented in binary64.");
+            const auto [high, low] = split_storage(stock[i]);
             result[2 * i] = high;
             result[2 * i + 1] = low;
         }
@@ -1807,12 +1807,13 @@ struct SourceEngine
                     const auto& descriptor = catalog.species()[species];
                     const auto moles = passive ? transport.cells[cell].phases[p].moles[species]
                         : endpoints[cell].amount(catalog, descriptor.id, compartment(phase, species), phase.population);
-                    mass += static_cast<long double>(moles) * descriptor.molarMass;
+                    append_product(mass, moles, descriptor.molarMass);
                 }
             }
             for (size_t axis = 0; axis < 3; ++axis)
             {
-                const auto impulse = mass.value() * options.body_acceleration->component(axis) * transport.time_step;
+                const auto impulse = detail::binary64::product(
+                    {mass.value(), options.body_acceleration->component(axis), transport.time_step});
                 sums.add_body_momentum(cell, axis, impulse);
                 gross[cell].push_back(population_source_detail::narrow(std::abs(impulse)));
             }
@@ -1845,8 +1846,7 @@ struct SourceEngine
             events[r] += ledger.forwardReactionExtents.at(r);
             events[nr + r] += ledger.reverseReactionExtents.at(r);
         }
-        auto add_signed = [&](size_t offset, double value)
-        { events[offset + (value < 0 ? 1 : 0)] += std::abs(static_cast<long double>(value)); };
+        auto add_signed = [&](size_t offset, double value) { events[offset + (value < 0 ? 1 : 0)] += std::abs(value); };
         for (const auto& transfer : ledger.externalTransfers)
         {
             const auto p = phase_for(transfer.species, transfer.phase, transfer.population);
@@ -2385,7 +2385,7 @@ struct ReactingMixtureCoupler::Implementation
                                         const auto& species = options.mechanism->catalog().species();
                                         for (size_t i = 0; i < species.size(); ++i)
                                         {
-                                            const long double moles = raw.transfer.moles.at(i);
+                                            const double moles = raw.transfer.moles.at(i);
                                             sums[3 * nr + 3] +=
                                                 (raw.into_family ? moles : -moles) * species[i].molarMass;
                                         }
@@ -2453,9 +2453,9 @@ struct ReactingMixtureCoupler::Implementation
                             for (const auto& event : qbmm[c][p]->events)
                             {
                                 if (event.kind == QbmmEventKind::Birth)
-                                    totals[p] += event.gross_created[0];
+                                    totals[p] += qbmm_detail::source_receipt_number(event.gross_created[0]);
                                 if (event.kind == QbmmEventKind::Disappearance)
-                                    totals[np + p] += event.gross_consumed[0];
+                                    totals[np + p] += qbmm_detail::source_receipt_number(event.gross_consumed[0]);
                             }
                     }
                 }

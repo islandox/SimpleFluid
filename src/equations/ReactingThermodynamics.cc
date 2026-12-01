@@ -1,4 +1,5 @@
 #include "equations/ReactingThermodynamics.hh"
+#include "equations/details/ThermalArithmetic.hh"
 
 #include <algorithm>
 #include <array>
@@ -51,8 +52,8 @@ struct IdealGasEvaluator
         const double e = reference_e + sensible_e;
         const double h = reference_e + (sensible_e + gas_constant * t);
         const double rho = p * molecular_weight / (gas_constant * t);
-        MixtureThermodynamicPoint result{rho, e / molecular_weight, h / molecular_weight,
-            cv / molecular_weight, 0, -rho / t, rho / p, {}, {}};
+        MixtureThermodynamicPoint result{
+            rho, e / molecular_weight, h / molecular_weight, cv / molecular_weight, 0, -rho / t, rho / p, {}, {}};
         if (transport)
             std::tie(result.dynamic_viscosity, result.thermal_conductivity) = transport(t, p, x);
         for (double fraction : x)
@@ -153,7 +154,7 @@ template<class Evaluate> double invert_energy(double lower, double upper, double
         // A steep tangent and a distant hot endpoint cannot justify a large local energy error.
         const double energy_budget = resolution * std::max(std::abs(target), std::abs(sample.energy));
         if (residual == 0 || (finite(sample.slope) && sample.slope > 0 &&
-                std::abs(residual) <= std::min(temperature_budget * sample.slope, energy_budget)))
+                                 std::abs(residual) <= std::min(temperature_budget * sample.slope, energy_budget)))
             return trial;
         if (residual < 0)
         {
@@ -354,6 +355,8 @@ std::shared_ptr<const MixtureThermodynamics> make_linear_compressible_mixture_li
 
 namespace
 {
+using Margin = thermal_arithmetic::Sum;
+
 struct CaloricGroup
 {
     std::vector<std::size_t> phases;
@@ -364,8 +367,15 @@ struct CaloricDescription
     CaloricPressureInterval pressure;
     std::vector<Composition> mixtures;
     std::vector<CaloricGroup> groups;
-    bool empty = false;
+    bool empty = false, unresolved = false;
 };
+
+std::pair<double, double> shift_pressure_bound(double bound, double offset)
+{
+    const double shifted = bound - offset;
+    return {shifted, std::isfinite(shifted) ? thermal_arithmetic::sum_residual(bound, -offset, shifted) : 0.};
+}
+
 CaloricDescription describe_caloric_query(const CaloricPressureQuery& query)
 {
     require(!query.phases.empty() && query.phases.size() == query.advected_volumes.size() &&
@@ -377,7 +387,7 @@ CaloricDescription describe_caloric_query(const CaloricPressureQuery& query)
                 query.pressure.lower <= query.pressure.upper,
         "Invalid caloric query pressure interval.");
     CaloricDescription result;
-    result.pressure = query.pressure;
+    std::pair<double, double> lower{query.pressure.lower, 0.}, upper{query.pressure.upper, 0.};
     result.mixtures.reserve(query.phases.size());
     CaloricGroup common;
     common.maximum_temperature = std::numeric_limits<double>::infinity();
@@ -393,10 +403,8 @@ CaloricDescription describe_caloric_query(const CaloricPressureQuery& query)
         const auto& bounds = phase.thermodynamics->bounds();
         if (result.mixtures.back().amount > 0)
         {
-            result.pressure.lower =
-                std::max(result.pressure.lower, bounds.minimum_pressure - query.pressure_offsets[a]);
-            result.pressure.upper =
-                std::min(result.pressure.upper, bounds.maximum_pressure - query.pressure_offsets[a]);
+            lower = std::max(lower, shift_pressure_bound(bounds.minimum_pressure, query.pressure_offsets[a]));
+            upper = std::min(upper, shift_pressure_bound(bounds.maximum_pressure, query.pressure_offsets[a]));
             if (query.mode == PhaseThermalMode::Equilibrium)
             {
                 common.phases.push_back(a);
@@ -414,93 +422,209 @@ CaloricDescription describe_caloric_query(const CaloricPressureQuery& query)
         result.empty = common.minimum_temperature > common.maximum_temperature;
         result.groups.push_back(std::move(common));
     }
-    result.empty = result.empty || result.pressure.lower > result.pressure.upper;
+    result.empty = result.empty || lower > upper;
+    const double infinity = std::numeric_limits<double>::infinity();
+    result.pressure.lower = lower.second > 0. ? std::nextafter(lower.first, infinity) : lower.first;
+    result.pressure.upper = upper.second < 0. ? std::nextafter(upper.first, -infinity) : upper.first;
+    result.unresolved = !result.empty && result.pressure.lower > result.pressure.upper;
     return result;
 }
-CaloricPressureMargins caloric_margins(
+
+struct CaloricGroupMargins
+{
+    Margin lower, upper, volume;
+};
+
+std::vector<CaloricGroupMargins> caloric_margins(
     const CaloricPressureQuery& query, const CaloricDescription& description, double p0)
 {
-    require(!description.empty && finite(p0) && p0 >= description.pressure.lower && p0 <= description.pressure.upper,
+    require(!description.empty && !description.unresolved && finite(p0) && p0 >= description.pressure.lower &&
+                p0 <= description.pressure.upper,
         "Caloric margin query is outside the supplied pressure/temperature domain.");
-    CaloricPressureMargins result;
+    std::vector<CaloricGroupMargins> result;
+    result.reserve(description.groups.size());
     for (const auto& group : description.groups)
     {
-        long double target = 0, low = 0, high = 0;
+        Margin target, low, high, volume;
         for (const auto a : group.phases)
         {
             const auto& phase = query.phases[a];
-            const double pressure = p0 + query.pressure_offsets[a];
-            target += static_cast<long double>(phase.internal_energy) +
-                      static_cast<long double>(pressure) * query.advected_volumes[a];
+            const double offset = query.pressure_offsets[a], swept = query.advected_volumes[a];
+            const double pressure = p0 + offset;
+            target.add(phase.internal_energy);
+            target.add_product(p0, swept);
+            target.add_product(offset, swept);
+            volume.add(swept);
             const auto& mix = description.mixtures[a];
             if (mix.amount == 0)
                 continue;
             const auto low_point = phase.thermodynamics->evaluate(group.minimum_temperature, pressure, mix.fractions);
             const auto high_point = phase.thermodynamics->evaluate(group.maximum_temperature, pressure, mix.fractions);
             require(high_point.enthalpy >= low_point.enthalpy, "Caloric endpoint enthalpy is not monotone.");
-            low += static_cast<long double>(mix.mass) * low_point.enthalpy;
-            high += static_cast<long double>(mix.mass) * high_point.enthalpy;
+            low.add_product(mix.mass, low_point.enthalpy);
+            high.add_product(mix.mass, high_point.enthalpy);
         }
-        require(std::isfinite(target) && std::isfinite(low) && std::isfinite(high), "Caloric margin overflow.");
-        result.lower.push_back(target - low);
-        result.upper.push_back(high - target);
+        Margin lower = target, upper = high;
+        lower.append(low, -1.);
+        upper.append(target, -1.);
+        result.push_back({lower, upper, volume});
     }
     return result;
 }
+
+enum class MarginSign
+{
+    Negative,
+    Zero,
+    Positive,
+    Unresolved
+};
+
+MarginSign margin_sign(const Margin& margin)
+{
+    const auto rounded = margin.value();
+    const auto error = margin.error_bound();
+    if (rounded > error)
+        return MarginSign::Positive;
+    if (rounded < -error)
+        return MarginSign::Negative;
+    return rounded == 0. && error == 0. ? MarginSign::Zero : MarginSign::Unresolved;
+}
+
 struct AffineCaloricConstraint
 {
-    long double constant = 0, coefficient = 0;
+    Margin margin, coefficient;
 };
-CaloricPressureDomain intersect_affine_caloric_constraints(
-    CaloricPressureInterval supplied, std::span<const AffineCaloricConstraint> constraints)
+
+Margin at_pressure(const AffineCaloricConstraint& constraint, double pressure, double anchor)
 {
-    // The constraints carry wide endpoint energy margins. Keep their signs and the
-    // inward-rounded interval when thermal validity spans only adjacent pressures.
-    long double lower = supplied.lower, upper = supplied.upper;
-    for (const auto constraint : constraints)
+    const double distance = pressure - anchor;
+    Margin result = constraint.margin;
+    result.add_scaled(constraint.coefficient, distance);
+    result.add_scaled(constraint.coefficient, thermal_arithmetic::sum_residual(pressure, -anchor, distance));
+    return result;
+}
+
+MarginSign compare_roots(
+    const AffineCaloricConstraint& left, const AffineCaloricConstraint& right, double pressure, double anchor)
+{
+    if (left.coefficient.lost != 0. || right.coefficient.lost != 0.)
+        return MarginSign::Unresolved;
+    const auto l = at_pressure(left, pressure, anchor);
+    const auto r = at_pressure(right, pressure, anchor);
+    const bool same_sign = std::signbit(left.coefficient.value()) == std::signbit(right.coefficient.value());
+    const double sign = same_sign ? 1. : -1.;
+    Margin difference;
+    difference.add_scaled(r, sign * left.coefficient.high);
+    difference.add_scaled(r, sign * left.coefficient.low);
+    difference.add_scaled(l, -sign * right.coefficient.high);
+    difference.add_scaled(l, -sign * right.coefficient.low);
+    return margin_sign(difference);
+}
+
+CaloricPressureDomain intersect_affine_caloric_constraints(
+    CaloricPressureInterval supplied, double anchor, std::span<const AffineCaloricConstraint> constraints)
+{
+    const CaloricPressureDomain empty{CaloricDomainKnowledge::CertifiedEmpty, std::nullopt};
+    const CaloricPressureDomain unresolved{CaloricDomainKnowledge::Unresolved, std::nullopt};
+    double lower = supplied.lower, upper = supplied.upper;
+    double lower_outside = -std::numeric_limits<double>::infinity();
+    double upper_outside = +std::numeric_limits<double>::infinity();
+    const AffineCaloricConstraint* limiting_lower = nullptr;
+    const AffineCaloricConstraint* limiting_upper = nullptr;
+    for (const auto& constraint : constraints)
     {
-        require(std::isfinite(constraint.constant) && std::isfinite(constraint.coefficient),
-            "Nonfinite affine caloric constraint.");
-        const auto at_lower = std::fma(constraint.coefficient, lower, constraint.constant);
-        const auto at_upper = std::fma(constraint.coefficient, upper, constraint.constant);
-        require(std::isfinite(at_lower) && std::isfinite(at_upper), "Affine caloric margin overflow.");
-        if (constraint.coefficient == 0)
-        {
-            if (constraint.constant < 0)
-                return {CaloricDomainKnowledge::CertifiedEmpty, std::nullopt};
+        const auto slope = margin_sign(constraint.coefficient);
+        if (slope == MarginSign::Unresolved)
+            return unresolved;
+        const bool increasing = slope != MarginSign::Negative;
+        const auto sign = [&](double p) { return margin_sign(at_pressure(constraint, p, anchor)); };
+        double outside = increasing ? supplied.lower : supplied.upper;
+        double inside = increasing ? supplied.upper : supplied.lower;
+        const auto inside_sign = sign(inside), outside_sign = sign(outside);
+        if (inside_sign == MarginSign::Negative)
+            return empty;
+        if (outside_sign == MarginSign::Positive || outside_sign == MarginSign::Zero)
             continue;
-        }
-        if (constraint.coefficient > 0)
-        {
-            if (at_upper < 0)
-                return {CaloricDomainKnowledge::CertifiedEmpty, std::nullopt};
-            if (at_lower < 0)
-                lower = std::max(lower, -constraint.constant / constraint.coefficient);
-        }
+        if (inside_sign == MarginSign::Unresolved || outside_sign == MarginSign::Unresolved)
+            return unresolved;
+        if (slope == MarginSign::Zero)
+            return empty;
+
+        // Use the anchored root only as a trial. Every accepted or rejected
+        // endpoint is certified against the original compensated constraint.
+        double trial = std::clamp(
+            anchor - constraint.margin.value() / constraint.coefficient.value(), supplied.lower, supplied.upper);
+        if (inside_sign == MarginSign::Zero)
+            outside = std::nextafter(inside, outside);
         else
+            for (;;)
+            {
+                if (trial == inside || trial == outside)
+                    trial = std::midpoint(inside, outside);
+                if (trial == inside || trial == outside)
+                    break;
+                const auto trial_sign = sign(trial);
+                if (trial_sign == MarginSign::Unresolved)
+                    return unresolved;
+                if (trial_sign == MarginSign::Negative)
+                    outside = trial;
+                else
+                {
+                    inside = trial;
+                    if (trial_sign == MarginSign::Zero)
+                    {
+                        outside = std::nextafter(inside, outside);
+                        break;
+                    }
+                }
+                trial = std::nextafter(inside, outside);
+                if (trial == outside)
+                    break;
+                // In the usual case the approximate root is already within
+                // one ulp. Fall back to a bracket search for a poorly scaled root.
+                if (std::abs(trial - outside) > 4. * std::abs(inside - trial))
+                    trial = std::midpoint(inside, outside);
+            }
+        if (increasing && inside >= lower)
         {
-            if (at_lower < 0)
-                return {CaloricDomainKnowledge::CertifiedEmpty, std::nullopt};
-            if (at_upper < 0)
-                upper = std::min(upper, -constraint.constant / constraint.coefficient);
+            if (inside > lower || !limiting_lower ||
+                compare_roots(constraint, *limiting_lower, inside, anchor) == MarginSign::Positive)
+                limiting_lower = &constraint;
+            lower_outside = std::max(lower_outside, outside);
+            lower = inside;
         }
-        if (lower > upper)
-            return {CaloricDomainKnowledge::CertifiedEmpty, std::nullopt};
+        else if (!increasing && inside <= upper)
+        {
+            if (inside < upper || !limiting_upper ||
+                compare_roots(constraint, *limiting_upper, inside, anchor) == MarginSign::Negative)
+                limiting_upper = &constraint;
+            upper_outside = std::min(upper_outside, outside);
+            upper = inside;
+        }
     }
-    double lo = static_cast<double>(lower), hi = static_cast<double>(upper);
-    if (static_cast<long double>(lo) < lower)
-        lo = std::nextafter(lo, std::numeric_limits<double>::infinity());
-    if (static_cast<long double>(hi) > upper)
-        hi = std::nextafter(hi, -std::numeric_limits<double>::infinity());
-    if (lo > hi)
-        return {CaloricDomainKnowledge::Unresolved, std::nullopt};
-    return {CaloricDomainKnowledge::CertifiedConnected, CaloricPressureInterval{lo, hi}};
+    if (lower <= upper)
+        return {CaloricDomainKnowledge::CertifiedConnected, CaloricPressureInterval{lower, upper}};
+    if (lower_outside >= upper_outside)
+        return empty;
+    if (!limiting_lower || !limiting_upper)
+        return unresolved;
+
+    // Both roots lie in the same gap between represented pressures.
+    // A continuous overlap in that gap has no usable binary64 anchor.
+    return compare_roots(*limiting_lower, *limiting_upper, upper, anchor) == MarginSign::Positive ? empty : unresolved;
 }
 } // namespace
 
 CaloricPressureMargins evaluate_caloric_pressure_margins(const CaloricPressureQuery& query, double pressure)
 {
-    return caloric_margins(query, describe_caloric_query(query), pressure);
+    CaloricPressureMargins result;
+    for (const auto& margins : caloric_margins(query, describe_caloric_query(query), pressure))
+    {
+        result.lower.push_back(margins.lower.value());
+        result.upper.push_back(margins.upper.value());
+    }
+    return result;
 }
 
 CaloricPressureDomain exact_caloric_pressure_domain(const CaloricPressureQuery& query)
@@ -508,6 +632,8 @@ CaloricPressureDomain exact_caloric_pressure_domain(const CaloricPressureQuery& 
     const auto description = describe_caloric_query(query);
     if (description.empty)
         return {CaloricDomainKnowledge::CertifiedEmpty, std::nullopt};
+    if (description.unresolved)
+        return {CaloricDomainKnowledge::Unresolved, std::nullopt};
     for (std::size_t a = 0; a < query.phases.size(); ++a)
         if (description.mixtures[a].amount > 0 && query.phases[a].thermodynamics->enthalpy_pressure_dependence() !=
                                                       EnthalpyPressureDependence::PressureIndependent)
@@ -515,15 +641,15 @@ CaloricPressureDomain exact_caloric_pressure_domain(const CaloricPressureQuery& 
     const double anchor = description.pressure.lower;
     const auto margins = caloric_margins(query, description, anchor);
     std::vector<AffineCaloricConstraint> constraints;
-    for (std::size_t g = 0; g < description.groups.size(); ++g)
+    constraints.reserve(2 * margins.size());
+    for (const auto& group : margins)
     {
-        long double volume = 0;
-        for (const auto a : description.groups[g].phases)
-            volume += query.advected_volumes[a];
-        constraints.push_back({std::fma(-volume, static_cast<long double>(anchor), margins.lower[g]), volume});
-        constraints.push_back({std::fma(volume, static_cast<long double>(anchor), margins.upper[g]), -volume});
+        Margin negative_volume;
+        negative_volume.append(group.volume, -1.);
+        constraints.push_back({group.lower, group.volume});
+        constraints.push_back({group.upper, negative_volume});
     }
-    return intersect_affine_caloric_constraints(description.pressure, constraints);
+    return intersect_affine_caloric_constraints(description.pressure, anchor, constraints);
 }
 
 PhaseThermalRecovery recover_phase_temperatures(
@@ -561,8 +687,8 @@ PhaseThermalRecovery recover_phase_temperatures(
     auto phase_energy = [&](std::size_t i, double t)
     {
         const auto point = phases[i].thermodynamics->evaluate(t, phases[i].absolute_pressure, mixtures[i].fractions);
-        return CaloricSample{mixtures[i].mass * point.internal_energy,
-            mixtures[i].mass * point.internal_energy_temperature};
+        return CaloricSample{
+            mixtures[i].mass * point.internal_energy, mixtures[i].mass * point.internal_energy_temperature};
     };
     double common_t = 0;
     if (mode == PhaseThermalMode::Equilibrium)

@@ -877,23 +877,21 @@ TEST(ReactingGasModelTest, ExactInactiveMatchesContinuousProductionAndDecay)
             continue;
         }
         f.advance(dt, dt);
-        const long double source = 2e-7L * 1e5L, x = static_cast<long double>(dt) / lifetime;
-        const long double retained = source * lifetime * (-std::expm1(-x));
-        const long double gas = 3e-6L * std::exp(-x) + retained;
-        const long double r = p.nucleation_radius;
-        const long double per_bubble = 4 * std::numbers::pi_v<long double> / 3 *
-                                       (p.pressure * r * r * r + 2 * p.sigma * r * r) /
-                                       (GeneralGas::gas_constant * 300.L);
-        const long double count = 2e8L * std::exp(-x) + retained / per_bubble;
-        const long double source_decay =
-            x < 1e-3L ? source * dt * (x / 2 - x * x / 6 + x * x * x / 24) : source * dt - retained;
-        const long double dissolved = 3e-6L * (-std::expm1(-x)) + source_decay;
+        const double source = 2e-7 * 1e5, x = dt / lifetime;
+        const double retained = source * lifetime * (-std::expm1(-x));
+        const double gas = 3e-6 * std::exp(-x) + retained;
+        const double r = p.nucleation_radius;
+        const double per_bubble = 4 * std::numbers::pi_v<double> / 3 * (p.pressure * r * r * r + 2 * p.sigma * r * r) /
+                                  (GeneralGas::gas_constant * 300.);
+        const double count = 2e8 * std::exp(-x) + retained / per_bubble;
+        const double source_decay =
+            x < 1e-3 ? source * dt * (x / 2 - x * x / 6 + x * x * x / 24) : source * dt - retained;
+        const double dissolved = 3e-6 * (-std::expm1(-x)) + source_decay;
         EXPECT_NEAR(f.model.species_field(GeneralGas::one, GeneralGas::Phase::Dispersed, "micro").value(0), gas,
-            std::max(1e-315, static_cast<double>(gas) * 2e-12));
-        EXPECT_NEAR(f.model.population_number_field("micro").value(0), count,
-            std::max(1e-290, static_cast<double>(count) * 2e-12));
+            std::max(1e-315, gas * 2e-12));
+        EXPECT_NEAR(f.model.population_number_field("micro").value(0), count, std::max(1e-290, count * 2e-12));
         EXPECT_NEAR(f.model.species_field(GeneralGas::one, GeneralGas::Phase::Dissolved).value(0), dissolved,
-            std::max(1e-30, static_cast<double>(dissolved) * 2e-12));
+            std::max(1e-30, dissolved * 2e-12));
         EXPECT_NEAR(GeneralGas::history(f.model).external_supply, 2e-7 * 1e5 * dt, 1e-15);
     }
 }

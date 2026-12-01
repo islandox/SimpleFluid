@@ -230,14 +230,13 @@ struct MatrixClosure
 MatrixClosure matrix_conservation_residuals(const Pack::matrix_type& matrix)
 {
     MatrixClosure result;
-    std::vector<SimpleFluid::detail::CompensatedSum<long double>> column_sums(
-        matrix.getColMap()->getLocalNumElements());
+    std::vector<SimpleFluid::detail::CompensatedSum<double>> column_sums(matrix.getColMap()->getLocalNumElements());
     for (size_t row = 0; row < matrix.getLocalNumRows(); ++row)
     {
         typename Pack::matrix_type::local_inds_host_view_type columns;
         typename Pack::matrix_type::values_host_view_type values;
         matrix.getLocalRowView(static_cast<typename Pack::local_ordinal_type>(row), columns, values);
-        SimpleFluid::detail::CompensatedSum<long double> row_sum;
+        SimpleFluid::detail::CompensatedSum<double> row_sum;
         real diagonal = 0.0;
         for (size_t entry = 0; entry < columns.extent(0); ++entry)
         {
@@ -877,11 +876,12 @@ FullOperatorMetrics full_operator_metrics(const SP<const Handle>& mesh, const st
     // Pairwise flux cancellation (the matrix-free column-sum lock): the
     // global sum over all rows vanishes bit-exactly when every face flux
     // enters its two rows with identical bits, including across ranks.
-    SimpleFluid::detail::CompensatedSum<long double> local_sum;
+    SimpleFluid::detail::CompensatedSum<double> local_sum;
     real local_magnitude = 0.0;
     for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
     {
-        local_sum += static_cast<long double>(row_view[owned]) - static_cast<long double>(correction_rows[owned]);
+        local_sum += row_view[owned];
+        local_sum += -correction_rows[owned];
         local_magnitude += std::abs(row_view[owned]) + row_magnitudes[owned];
     }
     const std::array<real, 2> local_values{
@@ -1232,7 +1232,7 @@ TEST(PressurePoissonClosureTest, MeanProjectionGuardIsInvariantToCellCount)
         // mean-projection guard decision.
         const auto base_rhs =
             SimpleFluid::detail::PressureProjectionEquationTestAccess<Pack>::projection_base_rhs(equation);
-        SimpleFluid::detail::CompensatedSum<long double> sum;
+        SimpleFluid::detail::CompensatedSum<double> sum;
         const auto values = base_rhs->getData();
         for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
         {
@@ -1242,7 +1242,7 @@ TEST(PressurePoissonClosureTest, MeanProjectionGuardIsInvariantToCellCount)
                 EXPECT_EQ(values[owned], 0.0);
                 continue;
             }
-            sum += static_cast<long double>(values[owned]);
+            sum += values[owned];
         }
         const auto floor =
             static_cast<real>(64) * std::numeric_limits<real>::epsilon() * magnitude;

@@ -207,7 +207,7 @@ std::vector<Geometry> geometry(const Mesh& mesh, bool conservative, bool& valid)
                     if (!valid) continue;
                     rz_overlap_detail::validate(g.polygon, g[6], g[7]);
                     const auto volume = rz_angular_volume_validated(g.polygon, g[6], g[7]);
-                    valid = valid && std::abs(volume - g[3]) <= 1e-10L * g[3];
+                    valid = valid && std::abs(volume - g[3]) <= 1e-10 * g[3];
                     g[4] = std::max(0.0, std::nextafter(g[4], -std::numeric_limits<double>::infinity()));
                     g[5] = std::nextafter(g[5], std::numeric_limits<double>::infinity());
                 }
@@ -236,8 +236,8 @@ std::vector<Geometry> geometry(const Mesh& mesh, bool conservative, bool& valid)
                 valid = valid && convex_polygon(g.polygon) && g[9] > g[8];
                 if (!valid) continue;
                 const auto area = polygon_area(g.polygon);
-                const auto geometric_volume = area * (static_cast<long double>(g[9]) - g[8]);
-                valid = valid && std::abs(geometric_volume - g[3]) <= 1e-10L * g[3];
+                const auto geometric_volume = area * (g[9] - g[8]);
+                valid = valid && std::abs(geometric_volume - g[3]) <= 1e-10 * g[3];
                 g[6] = static_cast<double>(area);
                 const auto radial = polygon_radial_bounds(g.polygon);
                 g[4] = radial[0];
@@ -253,25 +253,36 @@ std::vector<Geometry> geometry(const Mesh& mesh, bool conservative, bool& valid)
 inline double angular_intersection(double a_lower, double a_upper,
                                    double b_lower, double b_upper)
 {
-    // Each arc is represented once and intersects at most the central image
-    // and one adjacent periodic image. Use extended precision for seam sums;
-    // no angular quadrature or symmetry multiplier is involved.
-    const long double period = angular_period;
-    const long double a0 = normalized_angle(a_lower);
-    const long double b0 = normalized_angle(b_lower);
-    const long double aw = std::min(period,
-        static_cast<long double>(a_upper) - a_lower);
-    const long double bw = std::min(period,
-        static_cast<long double>(b_upper) - b_lower);
-    if (aw <= 0 || bw <= 0) return 0;
-    long double overlap = 0;
-    for (int image = -1; image <= 1; ++image)
+    // Work in arc A's coordinate. The overlap is computed from widths
+    // and a signed start, avoiding an absolute endpoint near the seam.
+    const double aw = std::min(angular_period, a_upper - a_lower);
+    const double bw = std::min(angular_period, b_upper - b_lower);
+    if (aw <= 0. || bw <= 0.)
+        return 0.;
+    Sum displacement;
+    displacement += std::remainder(b_lower, angular_period);
+    displacement += -std::remainder(a_lower, angular_period);
+    Sum overlap;
+    for (int image : {-1, 0, 1})
     {
-        const long double start = b0 + image * period;
-        overlap += std::max(0.0L,
-            std::min(a0 + aw, start + bw) - std::max(a0, start));
+        auto start = displacement;
+        start += image * angular_period;
+        const double offset = start.value();
+        if (offset >= 0.)
+        {
+            Sum available;
+            available += aw;
+            for (const double part : start.components())
+                available += -part;
+            overlap += std::max(0., std::min(available.value(), bw));
+        }
+        else
+        {
+            start += bw;
+            overlap += std::max(0., std::min(aw, start.value()));
+        }
     }
-    return static_cast<double>(overlap);
+    return overlap.value();
 }
 
 inline double intersection(const Geometry& a, const Geometry& b)
@@ -310,10 +321,10 @@ inline double intersection(const Geometry& a, const Geometry& b)
         if (polygon[4] >= sector[4] && polygon[5] <= sector[5]
             && width <= std::numbers::pi_v<double>)
         {
-            const long double lower = sector[6], upper = sector[7];
-            const WidePoint first{std::cos(lower), std::sin(lower)}, last{std::cos(upper), std::sin(upper)};
+            const double lower = sector[6], upper = sector[7];
+            const PolygonPoint first{std::cos(lower), std::sin(lower)}, last{std::cos(upper), std::sin(upper)};
             const bool inside = std::all_of(polygon.polygon.begin(), polygon.polygon.end(),
-                [&](PolygonPoint p) { return cross(first, wide(p)) >= 0 && cross(last, wide(p)) <= 0; });
+                [&](PolygonPoint p) { return cross(first, p) >= 0 && cross(last, p) <= 0; });
             if (inside) return polygon[6] * (zhi - zlo);
         }
         const auto area = polygon_sector_area(polygon.polygon, sector[4], sector[5],

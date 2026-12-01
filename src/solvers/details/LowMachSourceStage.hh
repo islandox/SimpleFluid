@@ -3,7 +3,7 @@
  */
 #pragma once
 #include "solvers/LowMachMixtureSolver.hh"
-#include "utils/CompensatedSum.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -24,15 +24,15 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_source_endpoint(double transporte
     require(
         std::isfinite(transported) && transported >= 0 && std::isfinite(packet) && std::isfinite(actual) && actual >= 0,
         "Nonfinite or negative source endpoint input.");
-    SimpleFluid::detail::CompensatedSum<long double> replay;
+    SimpleFluid::detail::CompensatedSum<double> replay;
     replay += transported;
     replay += packet;
     const auto recovered = replay.value();
-    const auto endpoint = static_cast<long double>(actual);
-    SimpleFluid::detail::CompensatedSum<long double> error;
-    error += recovered;
+    const auto endpoint = static_cast<double>(actual);
+    auto error = replay;
     error += -endpoint;
-    const auto bound = 64 * std::numeric_limits<double>::epsilon() * (std::abs(recovered) + std::abs(endpoint));
+    constexpr double eps = std::numeric_limits<double>::epsilon();
+    const auto bound = 64 * eps * std::abs(recovered) + 64 * eps * std::abs(endpoint);
     require(std::isfinite(recovered) && recovered >= 0 && (recovered == 0) == (actual == 0) &&
                 std::isfinite(error.value()) && std::isfinite(bound) && std::abs(error.value()) <= bound,
         "Rounded source packet cannot replay its actual sequential endpoint.");
@@ -40,24 +40,24 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_source_endpoint(double transporte
 /** Check the binary64 net projection of an independently replayed material endpoint. */
 SIMPLEFLUID_SOLVERS_LOCAL inline void validate_source_projection(double transported, double packet, double endpoint)
 {
-    SimpleFluid::detail::CompensatedSum<long double> error;
+    SimpleFluid::detail::CompensatedSum<double> error;
     error += transported;
     error += packet;
-    error += -static_cast<long double>(endpoint);
+    error += -static_cast<double>(endpoint);
     const auto bound = 64 * std::numeric_limits<double>::epsilon() *
                        std::max({std::abs(transported), std::abs(packet), std::abs(endpoint)});
     require(std::isfinite(transported) && transported >= 0 && std::isfinite(packet) &&
                 std::isfinite(endpoint) && endpoint >= 0 && std::abs(error.value()) <= bound,
         "Rounded source packet differs from the authoritative material endpoint.");
 }
-SIMPLEFLUID_SOLVERS_LOCAL inline long double mass(std::span<const double> moles, const SpeciesCatalog& catalog)
+SIMPLEFLUID_SOLVERS_LOCAL inline double mass(std::span<const double> moles, const SpeciesCatalog& catalog)
 {
-    long double total = 0;
+    detail::CompensatedSum<double> total;
     for (size_t s = 0; s < moles.size(); ++s)
-        total += static_cast<long double>(moles[s]) * catalog.species()[s].molarMass;
-    return total;
+        detail::binary64::append_product(total, moles[s], catalog.species()[s].molarMass);
+    return total.value();
 }
-SIMPLEFLUID_SOLVERS_LOCAL inline double normalized(long double difference, long double scale, double tolerance)
+SIMPLEFLUID_SOLVERS_LOCAL inline double normalized(double difference, double scale, double tolerance)
 {
     if (difference == 0)
         return 0;
@@ -122,7 +122,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_fourier_resolution(
             require(channel >= first_available && channel < events[c].size() && events[c].size() - channel >= 2,
                 "Fourier gross resolution channel pair is invalid or overlaps.");
             first_available = channel + 2;
-            std::array<SimpleFluid::detail::CompensatedSum<long double>, 2> gross;
+            std::array<SimpleFluid::detail::CompensatedSum<double>, 2> gross;
             const auto faces = stage.faces();
             for (size_t i = 0; i < faces.size(); ++i)
             {
@@ -132,7 +132,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_fourier_resolution(
                 require(std::isfinite(face.energy) && std::isfinite(face.decrease) && face.decrease >= 0 &&
                             std::isfinite(face.increase) && face.increase >= 0,
                     "Fourier packet and temperature resolution must be finite, with nonnegative bounds.");
-                gross[face.energy < 0 ? 1 : 0] += std::abs(static_cast<long double>(face.energy));
+                gross[face.energy < 0 ? 1 : 0] += std::abs(static_cast<double>(face.energy));
             }
             for (size_t sign = 0; sign < gross.size(); ++sign)
                 require(static_cast<double>(gross[sign].value()) == events[c][channel + sign],
@@ -141,34 +141,47 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_fourier_resolution(
     }
 }
 
-SIMPLEFLUID_SOLVERS_LOCAL inline double outward_temperature_resolution(long double value)
-{
-    // Use strict comparison for subnormal bounds. Also exclude the smallest
-    // normal value, which a subnormal product can round to when long double
-    // has binary64 precision. Out-of-range bounds likewise grant no allowance.
-    if (value <= std::numeric_limits<double>::min() || value > std::numeric_limits<double>::max())
-        return 0;
-    const auto rounded = static_cast<double>(value);
-    return rounded < value ? std::nextafter(rounded, std::numeric_limits<double>::infinity()) : rounded;
-}
-
-SIMPLEFLUID_SOLVERS_LOCAL inline std::array<double, 2> fourier_temperature_bounds(
-    double owner, double neighbor, long double integrated_conductance,
-    double owner_resolution = 0., double neighbor_resolution = 0.)
+SIMPLEFLUID_SOLVERS_LOCAL inline std::array<double, 2> fourier_temperature_bounds(double owner, double neighbor,
+    double conductance, double owner_resolution = 0., double neighbor_resolution = 0., double step = 1.)
 {
     const auto spacing = [](double temperature)
     {
-        const long double below = temperature - std::nextafter(temperature, 0.);
+        const double below = temperature - std::nextafter(temperature, 0.);
         const double above = std::nextafter(temperature, std::numeric_limits<double>::infinity());
-        return std::array{below, std::isfinite(above) ? static_cast<long double>(above) - temperature : below};
+        return std::array{below, std::isfinite(above) ? above - temperature : below};
     };
     const auto [owner_down, owner_up] = spacing(owner);
     const auto [neighbor_down, neighbor_up] = spacing(neighbor);
-    // The faces use owner minus neighbor. Each binary64 operand extends to
-    // the midpoint toward its adjacent value, plus its inversion resolution.
-    const long double inversion = static_cast<long double>(owner_resolution) + neighbor_resolution;
-    return {outward_temperature_resolution(integrated_conductance * ((owner_down + neighbor_up) * .5L + inversion)),
-        outward_temperature_resolution(integrated_conductance * ((owner_up + neighbor_down) * .5L + inversion))};
+    if (!(std::isfinite(conductance) && conductance > 0 && std::isfinite(step) && step > 0))
+        return {};
+    int conductance_exponent, step_exponent;
+    const double g = std::frexp(conductance, &conductance_exponent);
+    const double h = std::frexp(step, &step_exponent);
+    const auto bound = [&](double owner_spacing, double neighbor_spacing)
+    {
+        const double largest = std::max({owner_spacing, neighbor_spacing, owner_resolution, neighbor_resolution});
+        if (!(largest > 0) || !std::isfinite(largest))
+            return 0.;
+        const int shift = std::ilogb(largest);
+        detail::CompensatedSum<double> uncertainty;
+        for (const double spacing : {owner_spacing, neighbor_spacing})
+            uncertainty.append(detail::binary64::product_terms({g, h, std::scalbn(spacing, -shift - 1)}));
+        for (const double resolution : {owner_resolution, neighbor_resolution})
+            uncertainty.append(detail::binary64::product_terms({g, h, std::scalbn(resolution, -shift)}));
+
+        const int exponent = shift + conductance_exponent + step_exponent;
+        const double value = std::scalbn(uncertainty.value(), exponent);
+        // Subnormal uncertainty grants no allowance, including a value just
+        // below the normal range that rounds to the smallest normal.
+        if (!(value > std::numeric_limits<double>::min()) || !std::isfinite(value))
+            return 0.;
+        uncertainty += -std::scalbn(value, -exponent);
+        const double result =
+            uncertainty.value() > 0 ? std::nextafter(value, std::numeric_limits<double>::infinity()) : value;
+        return std::isfinite(result) ? result : 0.;
+    };
+    // Owner minus neighbor extends to their facing midpoints.
+    return {bound(owner_down, neighbor_up), bound(owner_up, neighbor_down)};
 }
 
 struct GrossComparison
@@ -218,15 +231,18 @@ SIMPLEFLUID_SOLVERS_LOCAL inline GrossComparison fourier_face_error(
         }
         const auto& greater = now.energy > old.energy ? now : old;
         const auto& lesser = now.energy > old.energy ? old : now;
-        const long double high = greater.energy, low = lesser.energy;
-        const long double decrease = greater.decrease, increase = lesser.increase;
-        // Half-scale only at extreme magnitudes so even binary64 long double
-        // can subtract a reversal or sum its bounds without overflow.
-        constexpr long double half_maximum = std::numeric_limits<long double>::max() / 2;
-        const long double factor =
-            std::max({static_cast<long double>(scale), decrease, increase}) > half_maximum ? .5L : 1.L;
-        const long double uncertainty = factor * decrease + factor * increase;
-        const long double gap = std::max(0.L, (factor * high - factor * low) - uncertainty);
+        const double high = greater.energy, low = lesser.energy;
+        const double decrease = greater.decrease, increase = lesser.increase;
+        // One quarter scale accommodates both signed packets and both bounds.
+        constexpr double quarter_maximum = std::numeric_limits<double>::max() / 4;
+        const double factor = std::max({scale, decrease, increase}) > quarter_maximum ? .25 : 1.;
+        const double uncertainty = factor * decrease + factor * increase;
+        detail::CompensatedSum<double> excess;
+        excess += factor * high;
+        excess += -factor * low;
+        excess += -factor * decrease;
+        excess += -factor * increase;
+        const double gap = std::max(0., excess.value());
         maximum.include({normalized(gap, factor * scale, tolerance),
             static_cast<double>(std::min(uncertainty, factor * std::numeric_limits<double>::max()) / factor), witness});
     }
@@ -241,7 +257,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline double event_error(
     for (size_t c = 0; c < current.size(); ++c)
         for (size_t i = 0; i < current[c].size(); ++i)
         {
-            const long double now = current[c][i], old = previous[c][i];
+            const double now = current[c][i], old = previous[c][i];
             maximum = std::max(maximum, normalized(now - old, std::max(now, old), tolerance));
         }
     return maximum;
@@ -285,7 +301,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline GrossComparison event_error(const std::vector<s
                 .fourier_stage = std::nullopt, .channel_metadata = channel, .channel = i,
                 .current_direction = channel.direction, .previous_direction = channel.direction,
                 .current_packet = now, .previous_packet = old, .scale = scale, .relative_tolerance = tolerance};
-            maximum.include({normalized(static_cast<long double>(now) - old, scale, tolerance), 0, witness});
+            maximum.include({normalized(static_cast<double>(now) - old, scale, tolerance), 0, witness});
         }
     }
     return maximum;
@@ -315,9 +331,9 @@ SIMPLEFLUID_SOLVERS_LOCAL inline double shape_source_error(std::span<const Flow:
             const auto now = shape_packet(current, c, a), old = shape_packet(previous, c, a);
             maximum = std::max({maximum,
                 normalized(
-                    static_cast<long double>(now.H2) - old.H2, std::max(std::abs(now.H2), std::abs(old.H2)), tolerance),
-                normalized(static_cast<long double>(now.H3) - old.H3, std::max(std::abs(now.H3), std::abs(old.H3)),
-                    tolerance)});
+                    static_cast<double>(now.H2) - old.H2, std::max(std::abs(now.H2), std::abs(old.H2)), tolerance),
+                normalized(
+                    static_cast<double>(now.H3) - old.H3, std::max(std::abs(now.H3), std::abs(old.H3)), tolerance)});
             // Compare the raw integrated event algebra too. A small event can be below
             // the ULP of a large stored shape moment in both consecutive candidates.
             for (size_t k = 0; k < 2; ++k)
@@ -377,7 +393,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_phase_numbers(
 }
 struct SIMPLEFLUID_SOLVERS_LOCAL CaloricReference
 {
-    long double energy = 0, capacity = 0;
+    double energy = 0, capacity = 0;
     bool available = false;
 };
 SIMPLEFLUID_SOLVERS_LOCAL inline CaloricReference caloric_reference(const Flow::TransportPhaseInventory& transported,
@@ -391,23 +407,24 @@ SIMPLEFLUID_SOLVERS_LOCAL inline CaloricReference caloric_reference(const Flow::
                                                                         : nullptr;
     if (!phase)
         return {};
-    const long double phase_mass = phase == &guess ? guess_mass : accepted_mass;
+    const double phase_mass = phase == &guess ? guess_mass : accepted_mass;
     CaloricReference result;
-    result.energy = stage_mass > 0 ? static_cast<long double>(transported.internal_energy) / stage_mass
-                                   : static_cast<long double>(phase->internal_energy) / phase_mass;
+    result.energy = stage_mass > 0 ? static_cast<double>(transported.internal_energy) / stage_mass
+                                   : static_cast<double>(phase->internal_energy) / phase_mass;
     if (recovered_capacity)
         result.capacity = *recovered_capacity;
     else
     {
-        long double total = 0;
+        detail::CompensatedSum<double> total;
         for (const double n : phase->moles)
             total += n;
         std::vector<double> x;
         x.reserve(phase->moles.size());
         for (const double n : phase->moles)
-            x.push_back(static_cast<double>(static_cast<long double>(n) / total));
+            x.push_back(n / total.value());
         const auto point = phase->thermodynamics->evaluate(phase->temperature, phase->absolute_pressure, x);
-        result.capacity = phase_mass * phase->temperature * point.internal_energy_temperature;
+        result.capacity =
+            detail::binary64::product({phase_mass, phase->temperature, point.internal_energy_temperature});
     }
     result.available = true;
     require(std::isfinite(result.energy) && std::isfinite(result.capacity) && result.capacity > 0,
@@ -426,23 +443,25 @@ SIMPLEFLUID_SOLVERS_LOCAL inline double source_error(std::span<const Flow::CellS
         for (size_t a = 0; a < transported.cells[c].phases.size(); ++a)
         {
             const auto& catalog = guess.cells[c].phases[a].thermodynamics->catalog();
-            const long double number_now = number_packet(current, c, a), number_old = number_packet(previous, c, a);
+            const double number_now = number_packet(current, c, a), number_old = number_packet(previous, c, a);
             maximum = std::max(
                 maximum, normalized(number_now - number_old, std::max(std::abs(number_now), std::abs(number_old)),
                              options.source_relative_tolerance));
-            long double mass_current = 0, mass_previous = 0;
+            detail::CompensatedSum<double> mass_current, mass_previous, mass_change;
             bool active = false;
             for (size_t s = 0; s < catalog.species().size(); ++s)
             {
-                const long double now = species_packet(current, c, a, s), old = species_packet(previous, c, a, s);
+                const double now = species_packet(current, c, a, s), old = species_packet(previous, c, a, s);
                 active = active || now != 0 || old != 0;
                 maximum = std::max(maximum,
                     normalized(now - old, std::max(std::abs(now), std::abs(old)), options.source_relative_tolerance));
-                mass_current += now * catalog.species()[s].molarMass;
-                mass_previous += old * catalog.species()[s].molarMass;
+                const double molar_mass = catalog.species()[s].molarMass;
+                detail::binary64::append_product(mass_current, now, molar_mass);
+                detail::binary64::append_product(mass_previous, old, molar_mass);
+                detail::binary64::append_product(mass_change, now, molar_mass);
+                detail::binary64::append_product(mass_change, -old, molar_mass);
             }
-            const long double energy_current = energy_packet(current, c, a),
-                              energy_previous = energy_packet(previous, c, a);
+            const double energy_current = energy_packet(current, c, a), energy_previous = energy_packet(previous, c, a);
             active = active || energy_current != 0 || energy_previous != 0;
             if (!active)
                 continue;
@@ -459,18 +478,29 @@ SIMPLEFLUID_SOLVERS_LOCAL inline double source_error(std::span<const Flow::CellS
             }
             // A common additive mass-energy reference cancels before comparison.
             // No absolute one-joule floor, and no formation-offset-sized tolerance.
-            const long double now = energy_current - mass_current * reference.energy;
-            const long double old = energy_previous - mass_previous * reference.energy;
-            const long double difference =
-                (energy_current - energy_previous) - (mass_current - mass_previous) * reference.energy;
+            const auto shifted = [&](double energy, const detail::binary64::Sum& mass)
+            {
+                detail::binary64::Sum result;
+                result += energy;
+                for (const double term : mass.components())
+                    detail::binary64::append_product(result, -reference.energy, term);
+                return result;
+            };
+            const double now = shifted(energy_current, mass_current).value();
+            const double old = shifted(energy_previous, mass_previous).value();
+            detail::binary64::Sum difference;
+            difference += energy_current;
+            difference += -energy_previous;
+            for (const double term : mass_change.components())
+                detail::binary64::append_product(difference, -reference.energy, term);
             maximum = std::max(
-                maximum, normalized(difference, reference.capacity + std::abs(now) + std::abs(old),
+                maximum, normalized(difference.value(), reference.capacity + std::abs(now) + std::abs(old),
                              std::min(options.source_relative_tolerance, options.conservation_relative_tolerance)));
         }
         for (size_t axis = 0; axis < 3; ++axis)
         {
-            const long double now = current.empty() ? 0 : current[c].momentum.component(axis);
-            const long double old = previous.empty() ? 0 : previous[c].momentum.component(axis);
+            const double now = current.empty() ? 0 : current[c].momentum.component(axis);
+            const double old = previous.empty() ? 0 : previous[c].momentum.component(axis);
             maximum = std::max(maximum,
                 normalized(now - old, std::max(std::abs(now), std::abs(old)), options.source_relative_tolerance));
         }
@@ -503,39 +533,50 @@ SIMPLEFLUID_SOLVERS_LOCAL inline double transport_error(const Flow::TransportSna
             const auto& catalog = guess.cells[c].phases[a].thermodynamics->catalog();
             for (size_t s = 0; s < now.moles.size(); ++s)
                 maximum = std::max(maximum,
-                    normalized(static_cast<long double>(now.moles[s]) - old.moles[s],
+                    normalized(static_cast<double>(now.moles[s]) - old.moles[s],
                         std::max(std::abs(now.moles[s]), std::abs(old.moles[s])), options.source_relative_tolerance));
             const auto& guess_phase = guess.cells[c].phases[a];
             std::optional<double> capacity;
             if (!guess_capacities.empty())
                 capacity = guess_phase.temperature > 0 ? guess_capacities[c][a] : accepted_capacities[c][a];
             const auto reference = caloric_reference(now, guess_phase, accepted.cells[c].phases[a], capacity);
-            const long double delta_mass = mass(now.moles, catalog) - mass(old.moles, catalog);
-            const long double delta_energy = static_cast<long double>(now.internal_energy) - old.internal_energy;
+            detail::binary64::Sum delta_mass, difference;
+            for (size_t s = 0; s < now.moles.size(); ++s)
+            {
+                const double molar_mass = catalog.species()[s].molarMass;
+                detail::binary64::append_product(delta_mass, now.moles[s], molar_mass);
+                detail::binary64::append_product(delta_mass, -old.moles[s], molar_mass);
+            }
+            difference += now.internal_energy;
+            difference += -old.internal_energy;
             if (reference.available)
+            {
+                for (const double term : delta_mass.components())
+                    detail::binary64::append_product(difference, -reference.energy, term);
                 maximum = std::max(
-                    maximum, normalized(delta_energy - delta_mass * reference.energy, reference.capacity,
+                    maximum, normalized(difference.value(), reference.capacity,
                                  std::min(options.source_relative_tolerance, options.conservation_relative_tolerance)));
-            else if (delta_energy != 0 || delta_mass != 0)
+            }
+            else if (difference.value() != 0 || delta_mass.value() != 0)
                 maximum = std::numeric_limits<double>::infinity();
-            maximum = std::max(maximum,
-                normalized(static_cast<long double>(now.advected_material_volume) - old.advected_material_volume,
-                    std::max(std::abs(now.advected_material_volume), std::abs(old.advected_material_volume)),
-                    options.volume_relative_tolerance));
+            maximum = std::max(
+                maximum, normalized(static_cast<double>(now.advected_material_volume) - old.advected_material_volume,
+                             std::max(std::abs(now.advected_material_volume), std::abs(old.advected_material_volume)),
+                             options.volume_relative_tolerance));
             require(now.population_number.has_value() == old.population_number.has_value(),
                 "Population ownership changed within an immutable transport preview.");
             if (now.population_number)
-                maximum = std::max(
-                    maximum, normalized(static_cast<long double>(*now.population_number) - *old.population_number,
-                                 std::max(std::abs(*now.population_number), std::abs(*old.population_number)),
-                                 options.source_relative_tolerance));
+                maximum =
+                    std::max(maximum, normalized(static_cast<double>(*now.population_number) - *old.population_number,
+                                          std::max(std::abs(*now.population_number), std::abs(*old.population_number)),
+                                          options.source_relative_tolerance));
             require(now.qbmm_shape.has_value() == old.qbmm_shape.has_value(),
                 "QBMM shape ownership changed within an immutable transport preview.");
             if (now.qbmm_shape)
                 for (auto moment : {&QbmmShapeState::H2, &QbmmShapeState::H3})
                 {
-                    const long double latest = (*now.qbmm_shape).*moment;
-                    const long double prior = (*old.qbmm_shape).*moment;
+                    const double latest = (*now.qbmm_shape).*moment;
+                    const double prior = (*old.qbmm_shape).*moment;
                     maximum = std::max(maximum,
                         normalized(latest - prior, std::max(latest, prior), options.source_relative_tolerance));
                 }
@@ -553,24 +594,30 @@ SIMPLEFLUID_SOLVERS_LOCAL inline double thermal_error(
             const auto& now = current.cells[c].phases[a];
             const auto& old = previous.cells[c].phases[a];
             maximum =
-                std::max(maximum, normalized(static_cast<long double>(now.temperature) - old.temperature,
+                std::max(maximum, normalized(static_cast<double>(now.temperature) - old.temperature,
                                       std::max(now.temperature, old.temperature), options.thermal_relative_tolerance));
             if (now.temperature > 0 || old.temperature > 0)
             {
                 maximum = std::max(maximum,
-                    normalized(static_cast<long double>(now.absolute_pressure) - old.absolute_pressure,
+                    normalized(static_cast<double>(now.absolute_pressure) - old.absolute_pressure,
                         std::max(now.absolute_pressure, old.absolute_pressure), options.thermal_relative_tolerance));
                 // The stored pressure is the carrier pressure, including for phases with a node EOS pressure jump.
-                const long double actual =
-                    static_cast<long double>(current.thermodynamic_pressure) + current.cells[c].mechanical_pressure;
-                const long double prior =
-                    static_cast<long double>(previous.thermodynamic_pressure) + previous.cells[c].mechanical_pressure;
-                maximum = std::max(maximum, normalized(actual - prior, std::max(std::abs(actual), std::abs(prior)),
-                                                options.thermal_relative_tolerance));
-                maximum = std::max(
-                    maximum, normalized(static_cast<long double>(now.absolute_pressure) - actual,
-                                 std::max(std::abs(actual), std::abs(static_cast<long double>(now.absolute_pressure))),
-                                 options.thermal_relative_tolerance));
+                const double actual = current.thermodynamic_pressure + current.cells[c].mechanical_pressure;
+                const double prior = previous.thermodynamic_pressure + previous.cells[c].mechanical_pressure;
+                detail::CompensatedSum<double> pressure_change, pressure_error;
+                pressure_change += current.thermodynamic_pressure;
+                pressure_change += -previous.thermodynamic_pressure;
+                pressure_change += current.cells[c].mechanical_pressure;
+                pressure_change += -previous.cells[c].mechanical_pressure;
+                pressure_error += now.absolute_pressure;
+                pressure_error += -current.thermodynamic_pressure;
+                pressure_error += -current.cells[c].mechanical_pressure;
+                maximum =
+                    std::max(maximum, normalized(pressure_change.value(), std::max(std::abs(actual), std::abs(prior)),
+                                          options.thermal_relative_tolerance));
+                maximum = std::max(maximum,
+                    normalized(pressure_error.value(), std::max(std::abs(actual), std::abs(now.absolute_pressure)),
+                        options.thermal_relative_tolerance));
             }
         }
     return maximum;

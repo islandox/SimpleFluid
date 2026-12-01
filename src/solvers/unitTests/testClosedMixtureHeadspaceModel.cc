@@ -114,12 +114,12 @@ TEST(ClosedMixtureHeadspaceModelTest, SubUlpEscapesAccumulateAcrossAcceptedSteps
     for (int step = 0; step < 256; ++step)
         model.commit(model.trialState(.5, 300., escaped), escaped);
     EXPECT_DOUBLE_EQ(model.accumulatedEscapedMoles().at("G1"), 256. * amount);
-    const double expected = static_cast<double>(.5L + 256.L * amount);
+    const double expected = std::fma(256., amount, .5);
     EXPECT_DOUBLE_EQ(model.headspaceMoles().at("G1"), expected);
     auto clone = model.clone();
     for (int step = 0; step < 256; ++step)
         clone->commit(clone->trialState(.5, 300., escaped), escaped);
-    EXPECT_DOUBLE_EQ(clone->headspaceMoles().at("G1"), static_cast<double>(.5L + 512.L * amount));
+    EXPECT_DOUBLE_EQ(clone->headspaceMoles().at("G1"), std::fma(512., amount, .5));
     EXPECT_DOUBLE_EQ(model.headspaceMoles().at("G1"), expected);
 }
 
@@ -167,7 +167,7 @@ TEST(ClosedMixtureHeadspaceModelTest, FailedTrialsAndCommitsDoNotConsumeSubUlpEv
         EXPECT_DOUBLE_EQ(model.trialState(.5, 300., escaped).pressure, trial.pressure);
         model.commit(trial, escaped);
     }
-    EXPECT_DOUBLE_EQ(model.headspaceMoles().at("G1"), static_cast<double>(.5L + 256.L * amount));
+    EXPECT_DOUBLE_EQ(model.headspaceMoles().at("G1"), std::fma(256., amount, .5));
     EXPECT_DOUBLE_EQ(model.accumulatedEscapedMoles().at("G1"), 256. * amount);
     const auto before = model.headspaceMoles();
     EXPECT_ANY_THROW(model.initialize(1., 300.));
@@ -236,7 +236,7 @@ TEST(ClosedMixtureHeadspaceModelTest, SuppliedPressureBoundsAndCapacityAreHardLi
     // this exercises the root endpoint rather than weakening its bracket.
     auto eos = provider();
     const auto initial = options();
-    const long double mass = .5L * .020 + 1.5L * .040;
+    const double mass = std::fma(1.5, .040, .5 * .020);
     const std::vector<double> x{.25, .75};
     const double upper = eos->bounds().maximum_pressure;
     const double at_upper = static_cast<double>(mass / eos->evaluate(300., upper, x).density);
@@ -292,7 +292,7 @@ TEST(ClosedMixtureHeadspaceModelTest, CloneRetainsCompensationBelowPublishedInve
     auto clone = model.clone();
     for (int step = 0; step < 2; ++step)
         clone->commit(clone->trialState(.5, 300., escaped), escaped);
-    EXPECT_DOUBLE_EQ(clone->headspaceMoles().at("G1"), static_cast<double>(.5L + 9.L * amount));
+    EXPECT_DOUBLE_EQ(clone->headspaceMoles().at("G1"), std::fma(9., amount, .5));
     EXPECT_GT(clone->headspaceMoles().at("G1"), model.headspaceMoles().at("G1"));
     EXPECT_DOUBLE_EQ(model.accumulatedEscapedMoles().at("G1"), 7. * amount);
 }

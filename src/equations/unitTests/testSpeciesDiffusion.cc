@@ -51,13 +51,12 @@ R::CanonicalDiffusionFace face()
     result.neighborVelocity = {-1., 0., 0.};
     return result;
 }
-long double mass(const R::SpeciesCatalog& catalog, const R::CellSpeciesState& values)
+double mass(const R::SpeciesCatalog& catalog, const R::CellSpeciesState& values)
 {
-    long double result = 0.;
+    double result = 0.;
     for (const auto& species : catalog.species())
         for (std::size_t p = 0; p < 4; ++p)
-            result += static_cast<long double>(species.molarMass) *
-                      values.phase_amount(catalog, species.id, static_cast<P>(p));
+            result += species.molarMass * values.phase_amount(catalog, species.id, static_cast<P>(p));
     return result;
 }
 
@@ -104,7 +103,7 @@ TEST(SpeciesDiffusionTest, TwoSolutesAndFiniteCounterUseOneOppositeSignedDonorEn
     EXPECT_NEAR(result.state[0].amount(*catalog, two, P::Dissolved), 2.1, 1e-15);
     EXPECT_NEAR(result.state[1].amount(*catalog, counter, P::Liquid), 99.9, 1e-13);
     for (std::size_t c = 0; c < initial.size(); ++c)
-        EXPECT_NEAR(static_cast<double>(mass(*catalog, result.state[c]) - mass(*catalog, initial[c])), 0., 3e-16);
+        EXPECT_NEAR(mass(*catalog, result.state[c]) - mass(*catalog, initial[c]), 0., 3e-16);
     // Applying cell-net moles times each local h would spuriously create 29 J.
     EXPECT_DOUBLE_EQ(result.cells[0].enthalpy + result.cells[1].enthalpy, 0.);
     EXPECT_EQ(initial[0].amounts, state(*catalog).amounts);
@@ -267,7 +266,7 @@ TEST(SpeciesDiffusionTest, CanonicalOrderingAndCompensatedEventsRetainRepeatedSu
     EXPECT_EQ(first.state[0].amounts, replay.state[0].amounts);
     EXPECT_EQ(first.cells[0].change.amounts, replay.cells[0].change.amounts);
     EXPECT_DOUBLE_EQ(first.cells[0].change.amount(*catalog, one, P::Dissolved), -10000.);
-    EXPECT_DOUBLE_EQ(first.state[0].amount(*catalog, one, P::Dissolved), static_cast<double>(1e20L - 10000.L));
+    EXPECT_DOUBLE_EQ(first.state[0].amount(*catalog, one, P::Dissolved), std::nextafter(1e20, 0.));
     EXPECT_LT(first.state[0].amount(*catalog, one, P::Dissolved), 1e20);
     EXPECT_DOUBLE_EQ(first.state[1].amount(*catalog, one, P::Dissolved), 10000.);
     EXPECT_DOUBLE_EQ(first.cells[1].change.amount(*catalog, counter, P::Liquid), -20000.);
@@ -282,6 +281,38 @@ TEST(SpeciesDiffusionTest, NonrepresentableMassTransfersRejectInsteadOfUnderflow
     EXPECT_THROW((void) R::preview_species_diffusion(*catalog, initial, binding(*catalog), std::span{&packet, 1}),
         std::invalid_argument);
     EXPECT_DOUBLE_EQ(initial[0].amount(*catalog, one, P::Dissolved), std::numeric_limits<double>::denorm_min());
+}
+
+TEST(SpeciesDiffusionTest, SubnormalCounterChecksUnroundedMassBeforeAdmitting)
+{
+    constexpr double quantum = std::numeric_limits<double>::denorm_min();
+    auto packet = face();
+    packet.moles = {0, 3 * quantum, 0};
+    packet.ownerMolarEnthalpy = packet.neighborMolarEnthalpy = {0, 0, 0};
+    packet.ownerCounterMolarEnthalpy = packet.neighborCounterMolarEnthalpy = 0;
+    packet.ownerVelocity = packet.neighborVelocity = {};
+    const std::array packets{packet};
+    for (double counterMass : {1., 1.25})
+    {
+        auto definitions = schema()->species();
+        definitions[0].molarMass = counterMass;
+        definitions[1].molarMass = 1.25;
+        const R::SpeciesCatalog catalog(std::move(definitions));
+        const std::array owned{state(catalog), state(catalog)};
+        if (counterMass == 1.)
+        {
+            // The true primary mass is 3.75 quanta. The represented counter
+            // would transfer four, violating the unchanged relative balance.
+            EXPECT_THROW(
+                R::preview_species_diffusion(catalog, owned, binding(catalog), packets), std::invalid_argument);
+        }
+        else
+        {
+            const auto result = R::preview_species_diffusion(catalog, owned, binding(catalog), packets);
+            EXPECT_EQ(result.faces.front().counterMoles, -3 * quantum);
+            EXPECT_EQ(result.faces.front().massResidual, 0.);
+        }
+    }
 }
 
 TEST(SpeciesDiffusionTest, CounterSelectionIsRequiredEvenWhenZeroIsAValidCatalogId)
@@ -375,6 +406,29 @@ TEST(SpeciesDiffusionTest, OpposingLargeFaceHeatRetainsIndependentRawJouleInEach
     // Each public face total is rounded; it must not seed the physical cell sum.
     EXPECT_DOUBLE_EQ(result.faces[0].enthalpy, huge);
     EXPECT_DOUBLE_EQ(result.faces[1].enthalpy, -huge);
+}
+
+TEST(SpeciesDiffusionTest, CancellingFaceProductsRetainTheirExactOneJouleDifference)
+{
+    const auto catalog = schema();
+    constexpr double n = 0x1p40;
+    const std::vector initial{state(*catalog, 4 * n, 2 * n, 0), state(*catalog, 4 * n, 2 * n, 0)};
+    auto outgoing = face(), incoming = face();
+    outgoing.identity = 1;
+    incoming.identity = 2;
+    outgoing.moles = {0, n + 1, 0};
+    incoming.moles = {0, -n, 0};
+    outgoing.ownerMolarEnthalpy = {0, n - 1, 0};
+    incoming.neighborMolarEnthalpy = {0, n, 0};
+    outgoing.ownerCounterMolarEnthalpy = outgoing.neighborCounterMolarEnthalpy = 0;
+    incoming.ownerCounterMolarEnthalpy = incoming.neighborCounterMolarEnthalpy = 0;
+    const auto result =
+        R::preview_species_diffusion(*catalog, initial, binding(*catalog), std::vector{outgoing, incoming});
+    EXPECT_EQ(result.faces[0].enthalpy, n * n);
+    EXPECT_EQ(result.faces[1].enthalpy, -n * n);
+    // (N+1)(N-1) - N*N = -1 even though both products round to N*N.
+    EXPECT_EQ(result.cells[0].enthalpy, 1);
+    EXPECT_EQ(result.cells[1].enthalpy, -1);
 }
 
 TEST(SpeciesDiffusionTest, CompleteLargeDepletionThenFiniteCreditRetainsPositiveEndpoint)

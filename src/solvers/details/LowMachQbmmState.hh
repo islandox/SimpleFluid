@@ -362,13 +362,14 @@ using SourceReceiptSum = SimpleFluid::detail::CompensatedSum<double>;
 /** Read a wide ABI receipt or a legacy raw inventory component without erasing any of its residual. */
 SIMPLEFLUID_SOLVERS_LOCAL inline std::array<double, 2> split_source_storage(long double stored, const char* message)
 {
-    constexpr double maximum = std::numeric_limits<double>::max();
-    require(std::isfinite(stored) && stored >= -maximum && stored <= maximum, message);
-    const double high = static_cast<double>(stored);
-    const auto residual = stored - high;
-    const double low = static_cast<double>(residual);
-    require(low == residual, message);
-    return {high, low};
+    try
+    {
+        return detail::binary64::split_storage(stored);
+    }
+    catch (const std::invalid_argument&)
+    {
+        throw std::invalid_argument(message);
+    }
 }
 
 SIMPLEFLUID_SOLVERS_LOCAL inline double source_receipt_number(long double stored)

@@ -215,7 +215,7 @@ TEST(LowMachALEConservationTest, MovingCounterflowKeepsNonunitDonorsAndSeparates
         double maximum = 0;
         Teuchos::reduceAll(*mesh->owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 1, &theta_max, &maximum);
         EXPECT_GT(maximum, 1.1);
-        detail::CompensatedSum<long double> energy, work, operands;
+        detail::CompensatedSum<double> energy, work, operands;
         double old_number = 0, new_number = 0;
         for (size_t c = 0; c < accepted.cells.size(); ++c)
         {
@@ -234,10 +234,16 @@ TEST(LowMachALEConservationTest, MovingCounterflowKeepsNonunitDonorsAndSeparates
                 old_volume += old;
                 final_volume += final;
                 advected_volume += advected;
-                energy += static_cast<long double>(now.internal_energy) - before.internal_energy;
-                work += -static_cast<long double>(now.absolute_pressure) * (final - advected);
-                operands += std::abs(static_cast<long double>(now.absolute_pressure) * final) +
-                            std::abs(static_cast<long double>(now.absolute_pressure) * advected);
+                energy += now.internal_energy;
+                energy += -before.internal_energy;
+                const double before_work = now.absolute_pressure * advected;
+                const double after_work = now.absolute_pressure * final;
+                work += before_work;
+                work += -after_work;
+                work += std::fma(now.absolute_pressure, advected, -before_work);
+                work += std::fma(-now.absolute_pressure, final, after_work);
+                operands += std::abs(before_work);
+                operands += std::abs(after_work);
             }
             const double new_cv = snapshot.new_control_volumes[c];
             EXPECT_NEAR(final_volume, new_cv, controls.volume_relative_tolerance * new_cv);

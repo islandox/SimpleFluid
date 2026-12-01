@@ -14,12 +14,11 @@
 namespace SimpleFluid::Reacting::population_source_detail
 {
 using Flow = LowMachMixtureSolver;
-SIMPLEFLUID_SOLVERS_LOCAL inline double narrow(long double value)
+SIMPLEFLUID_SOLVERS_LOCAL inline double narrow(double value)
 {
-    const double result = static_cast<double>(value);
-    if (!std::isfinite(value) || !std::isfinite(result) || (value != 0 && result == 0))
-        throw std::invalid_argument("Population event count is nonfinite or unrepresentable.");
-    return result;
+    if (!std::isfinite(value))
+        throw std::invalid_argument("Population event sum is not representable in binary64.");
+    return value;
 }
 /** Independent before-birth donor reservation. Repeated event names accumulate;
  * gross deaths cannot borrow incoming births. Empty gas requires explicit death,
@@ -31,7 +30,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline MixturePopulationEventReceipt apply(std::span<c
 {
     if (roles.size() != before.size() || occupied.size() != roles.size())
         throw std::invalid_argument("Population event physical-phase layout differs.");
-    using Sum = SimpleFluid::detail::CompensatedSum<long double>;
+    using Sum = SimpleFluid::detail::CompensatedSum<double>;
     std::vector<Sum> births(roles.size()), deaths(roles.size()), deltas(roles.size()), endpoints(roles.size()),
         margins(roles.size());
     for (std::size_t p = 0; p < roles.size(); ++p)
@@ -59,10 +58,10 @@ SIMPLEFLUID_SOLVERS_LOCAL inline MixturePopulationEventReceipt apply(std::span<c
         deaths[p] += event.deaths;
         // Never collapse positive gross reports before signed cancellation or donor reservation.
         deltas[p] += event.births;
-        deltas[p] += -static_cast<long double>(event.deaths);
+        deltas[p] += -event.deaths;
         endpoints[p] += event.births;
-        endpoints[p] += -static_cast<long double>(event.deaths);
-        margins[p] += -static_cast<long double>(event.deaths); // Incoming births NEVER credit this margin.
+        endpoints[p] += -event.deaths;
+        margins[p] += -event.deaths; // Incoming births NEVER credit this margin.
     }
     MixturePopulationEventReceipt receipt;
     receipt.events = std::move(events);

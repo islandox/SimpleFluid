@@ -13,6 +13,7 @@
 
 #include <algorithm>
 #include <array>
+#include <limits>
 #include <optional>
 #include <string>
 #include <typeinfo>
@@ -67,6 +68,13 @@ TEST(PressureGeometryAccessTest, TangentialFaceUsesTheDistanceFallbackWithContra
     EXPECT_EQ(FVM::detail::pressure_area_projection(
                   MeshUtils::Vec3{c, 1., c}, MeshUtils::Vec3{d, 0x1p-150, -d}),
         0x1p-150);
+}
+
+TEST(PressureGeometryAccessTest, TwoHalfQuantaRetainAPositiveProjection)
+{
+    const double least = std::numeric_limits<double>::denorm_min();
+    EXPECT_EQ(
+        FVM::detail::pressure_area_projection(MeshUtils::Vec3{least, least, 0.}, MeshUtils::Vec3{.5, .5, 0.}), least);
 }
 
 /** Hide the lease entry to exercise the legacy fallback and per-query validation. */

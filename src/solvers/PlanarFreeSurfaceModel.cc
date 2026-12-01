@@ -1,3 +1,4 @@
+#include "utils/details/Binary64Arithmetic.hh"
 /**
  * @file PlanarFreeSurfaceModel.cc
  * @brief Fixed-grid planar liquid-level and ideal-gas headspace models.
@@ -76,10 +77,9 @@ void add_compensated_moles(GasMolesBySpecies& values, GasMoleSums& sums, const G
     static_cast<void>(sum_moles(events));
     for (const auto& [name, amount] : events)
     {
-        sums[name] += amount;
-        const auto exact = sums[name].value();
-        const real_t stored = static_cast<real_t>(exact);
-        if (!std::isfinite(exact) || !std::isfinite(stored) || (exact != 0 && stored == 0))
+        const auto value = detail::binary64::add_to_storage_sum(sums[name], amount);
+        const real_t stored = static_cast<real_t>(value);
+        if (!std::isfinite(value) || !std::isfinite(stored) || (value != 0 && stored == 0))
             throw std::overflow_error("Accepted species accumulation is not representable.");
         values[name] = stored;
     }
@@ -383,13 +383,20 @@ void validate_gas_inventory(const FreeSurfaceGasInventory& gas)
         };
         for (const auto& name : names)
         {
-            const long double produced = value(gas.generated_moles, name), consumed = value(gas.consumed_moles, name);
-            const long double net = value(*gas.net_source_moles, name);
+            const double produced = value(gas.generated_moles, name), consumed = value(gas.consumed_moles, name);
+            const double net = value(*gas.net_source_moles, name);
             // Only representation consistency of rounded gross reports uses this
             // operand bound; physical closure below uses the authoritative net.
-            const auto representation =
-                8 * std::numeric_limits<real_t>::epsilon() * (std::abs(produced) + std::abs(consumed) + std::abs(net));
-            if (name.empty() || !std::isfinite(net) || std::abs(net - (produced - consumed)) > representation)
+            const auto scale = std::max({produced, consumed, std::abs(net)});
+            const auto normalizer = scale > 0 && std::isfinite(scale) ? std::ilogb(scale) : 0;
+            const auto scaled = [=](double term) { return std::scalbn(term, -normalizer); };
+            detail::binary64::Sum defect;
+            defect += scaled(net);
+            defect += -scaled(produced);
+            defect += scaled(consumed);
+            const auto representation = 8 * std::numeric_limits<real_t>::epsilon() *
+                                        (scaled(produced) + scaled(consumed) + std::abs(scaled(net)));
+            if (name.empty() || !std::isfinite(net) || std::abs(defect.value()) > representation)
                 throw std::invalid_argument("Signed gas source disagrees with its rounded gross event reports.");
         }
     }
@@ -458,21 +465,30 @@ void validate_gas_inventory(const FreeSurfaceGasInventory& gas)
     GasMolesBySpecies closure;
     for (const auto& name : species)
     {
-        detail::CompensatedSum<long double> balance;
-        balance += value_or_zero(initial, name);
-        if (gas.net_source_moles)
-            balance += value_or_zero(*gas.net_source_moles, name);
-        else
+        const std::array operands{value_or_zero(initial, name),
+            gas.net_source_moles ? value_or_zero(*gas.net_source_moles, name)
+                                 : value_or_zero(gas.generated_moles, name),
+            gas.net_source_moles ? 0. : -value_or_zero(gas.consumed_moles, name),
+            -value_or_zero(gas.dissolved_moles, name), -value_or_zero(gas.submerged_moles, name),
+            -value_or_zero(headspace, name), -value_or_zero(vented, name), -value_or_zero(gas.other_sink_moles, name)};
+        detail::binary64::Sum balance;
+        for (const double term : operands)
+            balance += term;
+        double amount = balance.value();
+        if (!std::isfinite(amount))
         {
-            balance += value_or_zero(gas.generated_moles, name);
-            balance += -static_cast<long double>(value_or_zero(gas.consumed_moles, name));
+            // Individual inventories are finite, but a signed prefix can
+            // overflow before the matching sink arrives.
+            double maximum = 0;
+            for (const double term : operands)
+                maximum = std::max(maximum, std::abs(term));
+            const int exponent = std::ilogb(maximum);
+            balance = {};
+            for (const double term : operands)
+                balance += std::scalbn(term, -exponent);
+            amount = std::scalbn(balance.value(), exponent);
         }
-        balance += -static_cast<long double>(value_or_zero(gas.dissolved_moles, name));
-        balance += -static_cast<long double>(value_or_zero(gas.submerged_moles, name));
-        balance += -static_cast<long double>(value_or_zero(headspace, name));
-        balance += -static_cast<long double>(value_or_zero(vented, name));
-        balance += -static_cast<long double>(value_or_zero(gas.other_sink_moles, name));
-        closure[name] = static_cast<real_t>(balance.value());
+        closure[name] = static_cast<real_t>(amount);
         if (!std::isfinite(closure[name]))
             throw std::overflow_error("Gas closure overflow.");
     }

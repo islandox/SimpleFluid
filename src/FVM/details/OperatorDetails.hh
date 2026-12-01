@@ -13,10 +13,10 @@
 #include "geometry/GeometryExecutionGuard.hh"
 #include "geometry/MeshTraverse.hh"
 
-#include "equations/BoundaryConditions.hh"
 #include "FVM/FaceCoefficientInterpolation.hh"
+#include "equations/BoundaryConditions.hh"
 #include "geometry/MeshUtils.hh"
-#include "utils/CompensatedSum.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 
 #include <algorithm>
 #include <array>
@@ -633,18 +633,68 @@ inline auto pressure_area_projection(const VectorType& area, const VectorType& d
         std::isnormal(magnitude))
         return projection;
 
-    // A partly contracted dot can report either sign at exact tangency.
-    // Retain all three rounded products and their errors before deciding the sign.
-    SimpleFluid::detail::CompensatedSum<long double> products, roundoff;
+    // An error-free expansion retains the separate products even when
+    // a small component lies between two exactly opposing rounded products.
+    std::array<double, 6> expansion{};
+    std::size_t terms = 0;
+    const auto append = [&](double operand)
+    {
+        std::size_t kept = 0;
+        for (std::size_t i = 0; i < terms; ++i)
+        {
+            const double entry = expansion[i];
+            const double next = operand + entry;
+            const double residual =
+                std::abs(operand) >= std::abs(entry) ? (operand - next) + entry : (entry - next) + operand;
+            if (residual != 0.)
+                expansion[kept++] = residual;
+            operand = next;
+        }
+        if (operand != 0.)
+            expansion[kept++] = operand;
+        terms = kept;
+    };
+    int largest_exponent = std::numeric_limits<int>::min();
+    bool rescale = false;
     for (std::size_t axis = 0; axis < 3; ++axis)
     {
-        const long double a = area.component(axis), d = delta.component(axis);
-        const long double product = a * d;
-        products += product;
-        roundoff += std::fma(a, d, -product);
+        const double a = area.component(axis), d = delta.component(axis);
+        if (!std::isfinite(a) || !std::isfinite(d))
+            return projection;
+        if (a == 0. || d == 0.)
+            continue;
+        largest_exponent = std::max(largest_exponent, std::ilogb(a) + std::ilogb(d));
+        const double product = a * d;
+        rescale |= std::abs(product) < 0x1p-968 || !std::isfinite(product);
     }
-    products.append(roundoff);
-    return static_cast<Scalar>(products.value());
+    if (largest_exponent == std::numeric_limits<int>::min())
+        return Scalar{};
+    const int scale = (!std::isfinite(magnitude) || (rescale && largest_exponent < -968)) ? largest_exponent : 0;
+    for (std::size_t axis = 0; axis < 3; ++axis)
+    {
+        const double a = area.component(axis), d = delta.component(axis);
+        if (a == 0. || d == 0.)
+            continue;
+        if (scale == 0)
+        {
+            const double high = a * d;
+            append(high);
+            append(std::fma(a, d, -high));
+        }
+        else
+        {
+            int a_exponent, d_exponent;
+            const double left = std::frexp(a, &a_exponent), right = std::frexp(d, &d_exponent);
+            const double high = left * right;
+            const int exponent = a_exponent + d_exponent - scale;
+            append(std::scalbn(high, exponent));
+            append(std::scalbn(std::fma(left, right, -high), exponent));
+        }
+    }
+    double result = 0.;
+    for (std::size_t i = 0; i < terms; ++i)
+        result += expansion[i];
+    return static_cast<Scalar>(std::scalbn(result, scale));
 }
 
 /** @brief Pressure implicit coefficient across an interior or periodic face. */

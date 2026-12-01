@@ -3503,14 +3503,14 @@ struct ObservedGasSlots
             SCOPED_TRACE(testing::Message() << "rank " << rank << ", skipped slot " << ordinal << " " << slot.identity);
             EXPECT_TRUE(slot.structural_zero);
             EXPECT_EQ(slot.value, 0.);
-            EXPECT_EQ(slot.allowance, 0.L);
+            EXPECT_EQ(slot.allowance, 0.);
         }
     }
 
     void ordinary(double value) { emitted(Dense::SlotKind::Ordinary, value, 0); }
-    void signed_net(double value, long double allowance) { emitted(Dense::SlotKind::SignedNet, value, allowance); }
+    void signed_net(double value, double allowance) { emitted(Dense::SlotKind::SignedNet, value, allowance); }
 
-    void emitted(Dense::SlotKind kind, double value, long double allowance)
+    void emitted(Dense::SlotKind kind, double value, double allowance)
     {
         ASSERT_LT(ordinal, dense.size());
         const auto& slot = dense[ordinal];
@@ -3522,7 +3522,7 @@ struct ObservedGasSlots
         EXPECT_EQ(allowance, slot.allowance);
         if (slot.value == 0.)
             EXPECT_EQ(std::signbit(value), std::signbit(slot.value));
-        if (slot.allowance == 0.L)
+        if (slot.allowance == 0.)
             EXPECT_EQ(std::signbit(allowance), std::signbit(slot.allowance));
     }
 };
@@ -3647,7 +3647,7 @@ TEST(ALESpeciesDenseOracleTest, VisitsNamedSlotsForChemistryPopulationExchangeAn
     const auto subset = std::ranges::find(populated, "subset/finite_reactant/solution", &Dense::Entry::identity);
     ASSERT_NE(subset, populated.end());
     EXPECT_LT(subset->value, 0.);
-    EXPECT_GT(subset->allowance, 0.L);
+    EXPECT_GT(subset->allowance, 0.);
 }
 
 TEST(ALESpeciesDenseOracleTest, SuccessiveMixedPopulationTrialsMatchDenseResidualHistory)
@@ -3748,7 +3748,7 @@ TEST(ALESpeciesDenseOracleTest, DissolvedOnlyGrossEventsStraddleTheGasGateAfterL
         {
             EXPECT_FALSE(tracer_net->structural_zero);
             EXPECT_EQ(tracer_net->value, 0.);
-            EXPECT_GT(tracer_net->allowance, 0.L);
+            EXPECT_GT(tracer_net->allowance, 0.);
         }
         coupling.set_ale_convergence_observer([&](const auto& row) { trace.observe(row); });
         coupling.step();

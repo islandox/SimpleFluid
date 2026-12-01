@@ -35,7 +35,7 @@ auto ReactingGasModel<Pack, MeshType>::evaluate_liquid_volume(scalar_type pressu
 {
     using reacting_species_detail::require;
     validate_species_pressure_metadata(pressure_offset);
-    detail::CompensatedSum<long double> local;
+    detail::CompensatedSum<double> local;
     collective_detail::collective_local_validation(*d_mesh, "Reacting candidate liquid volume",
         [&]
         {
@@ -47,7 +47,7 @@ auto ReactingGasModel<Pack, MeshType>::evaluate_liquid_volume(scalar_type pressu
                 std::vector<double> liquid(catalog.species().size());
                 for (std::size_t s = 0; s < liquid.size(); ++s)
                 {
-                    detail::CompensatedSum<long double> amount;
+                    detail::CompensatedSum<double> amount;
                     amount += state.amount(catalog, catalog.species()[s].id, Reacting::SpeciesPhase::Liquid);
                     amount += state.amount(catalog, catalog.species()[s].id, Reacting::SpeciesPhase::Dissolved);
                     liquid[s] = reacting_species_detail::narrow(amount.value());
@@ -55,9 +55,8 @@ auto ReactingGasModel<Pack, MeshType>::evaluate_liquid_volume(scalar_type pressu
                 // An exactly empty phase has no fictitious EOS state.
                 if (reacting_species_detail::total(liquid) == 0)
                     continue;
-                const auto pressure =
-                    reacting_species_detail::narrow(static_cast<long double>(d_absolute_pressure.value(cell)) +
-                                                    pressure_offset - d_absolute_pressure_offset);
+                const auto pressure = reacting_species_detail::shifted_pressure(
+                    d_absolute_pressure.value(cell), pressure_offset, d_absolute_pressure_offset);
                 const auto point = d_options.liquid_thermodynamics->evaluate(
                     d_previous_temperature.value(cell), pressure, reacting_species_detail::composition(liquid));
                 const auto volume = reacting_species_detail::mass(catalog, liquid) / point.density;
@@ -92,9 +91,8 @@ void ReactingGasModel<Pack, MeshType>::validate_species_candidate_pressure(scala
                 const auto volume = d_mesh->cell_volume(cell);
                 const auto state = cell_species_state(cell, volume);
                 auto environment = species_environment(cell, 0, d_previous_temperature.value(cell), volume);
-                environment.absolutePressure =
-                    reacting_species_detail::narrow(static_cast<long double>(environment.absolutePressure) +
-                                                    pressure_offset - d_absolute_pressure_offset);
+                environment.absolutePressure = reacting_species_detail::shifted_pressure(
+                    environment.absolutePressure, pressure_offset, d_absolute_pressure_offset);
                 const auto numbers = cell_population_numbers(cell, volume);
                 for (std::size_t p = 0; p < numbers.size(); ++p)
                 {
@@ -104,7 +102,7 @@ void ReactingGasModel<Pack, MeshType>::validate_species_candidate_pressure(scala
                         "Candidate bubble amount/count pairing is invalid.");
                 }
                 const auto conditions = population_conditions(state, numbers, environment);
-                detail::CompensatedSum<long double> gas;
+                detail::CompensatedSum<double> gas;
                 std::vector<double> resolved(catalog.species().size());
                 for (std::size_t s = 0; s < resolved.size(); ++s)
                 {
@@ -113,17 +111,20 @@ void ReactingGasModel<Pack, MeshType>::validate_species_candidate_pressure(scala
                         "Candidate dispersed inventory must name a population.");
                 }
                 if (reacting_species_detail::total(resolved) > 0)
-                    gas += reacting_species_detail::mass(catalog, resolved) /
-                           d_options.gas_thermodynamics
-                               ->evaluate(environment.temperature, environment.absolutePressure,
-                                   reacting_species_detail::composition(resolved))
-                               .density;
+                    gas.append(detail::binary64::product_terms({reacting_species_detail::mass(catalog, resolved)},
+                        d_options.gas_thermodynamics
+                            ->evaluate(environment.temperature, environment.absolutePressure,
+                                reacting_species_detail::composition(resolved))
+                            .density));
                 for (std::size_t p = 0; p < conditions.size(); ++p)
                     if (reacting_species_detail::total(state.dispersedPopulations[p].amounts) > 0)
-                        gas += reacting_species_detail::mass(catalog, state.dispersedPopulations[p].amounts) /
-                               conditions[p].properties.density;
+                        gas.append(detail::binary64::product_terms(
+                            {reacting_species_detail::mass(catalog, state.dispersedPopulations[p].amounts)},
+                            conditions[p].properties.density));
                 const auto fraction = gas.value() / volume;
-                require(std::isfinite(fraction) && fraction >= 0 && fraction <= d_options.alpha_max,
+                auto margin = gas;
+                detail::binary64::append_product(margin, -d_options.alpha_max, volume);
+                require(std::isfinite(fraction) && fraction >= 0 && margin.value() <= 0,
                     "Candidate gas occupancy exceeds configured phase capacity.");
             }
         });
@@ -146,9 +147,8 @@ void ReactingGasModel<Pack, MeshType>::set_species_absolute_pressure_offset(scal
                 for (std::size_t owned = 0; owned < d_mesh->num_owned_cells(); ++owned)
                 {
                     const auto cell = static_cast<local_ordinal_type>(owned);
-                    d_absolute_pressure.owned_write_view()(owned, 0) =
-                        reacting_species_detail::narrow(static_cast<long double>(d_absolute_pressure.value(cell)) +
-                                                        pressure_offset - d_absolute_pressure_offset);
+                    d_absolute_pressure.owned_write_view()(owned, 0) = reacting_species_detail::shifted_pressure(
+                        d_absolute_pressure.value(cell), pressure_offset, d_absolute_pressure_offset);
                 }
                 d_absolute_pressure_offset = pressure_offset;
             });

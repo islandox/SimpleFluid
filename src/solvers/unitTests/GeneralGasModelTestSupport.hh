@@ -75,9 +75,8 @@ inline double radius(double n, double number, double temperature, double pressur
         "Oracle gas/count pair is invalid.");
     if (n == 0)
         return 0;
-    const long double rhs =
-        3 * static_cast<long double>(n) * gas_constant * temperature / (4 * std::numbers::pi_v<long double> * number);
-    long double lo = 0, hi = .1;
+    const double rhs = 3 * n * gas_constant * temperature / (4 * std::numbers::pi_v<double> * number);
+    double lo = 0, hi = .1;
     M::require(pressure * hi * hi * hi + 2 * sigma * hi * hi >= rhs, "Oracle radius exceeds declared domain.");
     for (int i = 0; i < 160; ++i)
     {
@@ -222,7 +221,7 @@ template<class Power> ReactingGasOptions options(const Parameters& p, const Powe
         for (std::size_t component = 0; component < 2; ++component)
         {
             const double n = supplied(c, dt, component);
-            const bool small_loss = p.micro_decay_time && static_cast<long double>(dt) / *p.micro_decay_time < .5L;
+            const bool small_loss = p.micro_decay_time && dt / *p.micro_decay_time < .5;
             if (n > 0)
                 input.externalTransfers.push_back({"test.declared_external_gas_feed", component == 0 ? one : two,
                     small_loss && p.nucleate_supplied_gas ? Phase::Dispersed : Phase::Dissolved, n,
@@ -241,22 +240,21 @@ template<class Power> ReactingGasOptions options(const Parameters& p, const Powe
             const auto found = std::find_if(c.populations.begin(), c.populations.end(),
                 [&](const auto& population) { return population.id == p.nucleation_population; });
             M::require(found != c.populations.end(), "Configured supplied population is absent.");
-            const long double x = p.micro_decay_time ? static_cast<long double>(dt) / *p.micro_decay_time : 0;
-            const long double retention = std::exp(-x), loss = -std::expm1(-x);
-            const long double fraction = x == 0 ? 1 : -std::expm1(-x) / x;
-            const double conversion =
-                std::exp(-static_cast<double>(x)) * -std::expm1(-p.micro_conversion_frequency * dt);
+            const double x = p.micro_decay_time ? dt / *p.micro_decay_time : 0;
+            const double retention = std::exp(-x), loss = -std::expm1(-x);
+            const double fraction = x == 0 ? 1 : -std::expm1(-x) / x;
+            const double conversion = std::exp(-x) * -std::expm1(-p.micro_conversion_frequency * dt);
             const double old_count = found->number;
-            long double births = 0;
+            double births = 0;
             const double mol_per_birth = nucleation_moles(p, c.chemistry);
             for (std::size_t component = 0; component < 2; ++component)
             {
                 const auto species = component == 0 ? one : two;
                 const double source = p.nucleate_supplied_gas ? supplied(c.chemistry, dt, component) : 0;
-                const bool small_loss = p.micro_decay_time && x < .5L;
-                const long double original =
+                const bool small_loss = p.micro_decay_time && x < .5;
+                const double original =
                     c.chemistry.state.amount(c.chemistry.catalog, species, Phase::Dispersed, p.nucleation_population) -
-                    (small_loss ? static_cast<long double>(source) : 0.L);
+                    (small_loss ? source : 0.);
                 M::require(original >= 0, "External feed partition exceeded its actual supplied stage stock.");
                 if (loss > 0 && original > 0)
                     packet.transfers.push_back({species, Phase::Dispersed, Phase::Dissolved, p.nucleation_population,
@@ -264,7 +262,7 @@ template<class Power> ReactingGasOptions options(const Parameters& p, const Powe
                 if (conversion > 0 && original > 0)
                     packet.transfers.push_back({species, Phase::Dispersed, Phase::Dispersed, "micro", "large",
                         static_cast<double>(original * conversion)});
-                const long double added = static_cast<long double>(source) * fraction;
+                const double added = source * fraction;
                 M::require(
                     source == 0 || fraction > 0, "Positive continuous gas retention underflows local arithmetic.");
                 M::require(source == 0 || added > 0, "Positive supplied gas birth underflows local arithmetic.");
@@ -272,10 +270,10 @@ template<class Power> ReactingGasOptions options(const Parameters& p, const Powe
                 {
                     // Retain the independently small positive continuous-source decay channel.
                     // Avoid subtracting a rounded near-total retained birth from full production.
-                    const long double loss_fraction =
-                        x < 1e-3L ? x / 2 - x * x / 6 + x * x * x / 24 - x * x * x * x / 120 : 1 - fraction;
-                    const long double decayed = static_cast<long double>(source) * loss_fraction;
-                    const double narrowed = static_cast<double>(decayed);
+                    const double loss_fraction =
+                        x < 1e-3 ? x / 2 - x * x / 6 + x * x * x / 24 - x * x * x * x / 120 : 1 - fraction;
+                    const double decayed = source * loss_fraction;
+                    const double narrowed = decayed;
                     M::require(decayed == 0 || narrowed > 0, "Supplied source decay is not representable.");
                     if (narrowed > 0)
                         packet.transfers.push_back(
@@ -283,7 +281,7 @@ template<class Power> ReactingGasOptions options(const Parameters& p, const Powe
                 }
                 else
                 {
-                    const double narrowed = static_cast<double>(added);
+                    const double narrowed = added;
                     M::require(added == 0 || narrowed > 0,
                         "Supplied gas birth cannot be represented without losing material.");
                     if (narrowed > 0)
@@ -292,8 +290,7 @@ template<class Power> ReactingGasOptions options(const Parameters& p, const Powe
                 }
                 births += added / mol_per_birth;
             }
-            packet.numberEvents.push_back(
-                {p.nucleation_population, static_cast<double>(births), static_cast<double>(old_count * loss)});
+            packet.numberEvents.push_back({p.nucleation_population, births, static_cast<double>(old_count * loss)});
             if (conversion > 0)
             {
                 packet.numberEvents.push_back({"micro", 0, old_count * conversion});
@@ -406,20 +403,22 @@ template<class Model> const R::SpeciesInventoryHistory& history(const Model& mod
 }
 template<class Field> double integral(const Field& field)
 {
-    detail::CompensatedSum<long double> local;
+    detail::CompensatedSum<double> local;
     for (std::size_t i = 0; i < field.mesh().num_owned_cells(); ++i)
-        local += static_cast<long double>(field.value(static_cast<LO>(i))) *
-                 field.mesh().cell_volume(static_cast<LO>(i));
-    const long double local_value = local.value();
-    // Two double channels carry the high part and local narrowing residual.
-    const double high = static_cast<double>(local_value);
-    const std::array<double, 2> wire{high, static_cast<double>(local_value - static_cast<long double>(high))};
+    {
+        const double value = field.value(static_cast<LO>(i));
+        const double volume = field.mesh().cell_volume(static_cast<LO>(i));
+        const double product = value * volume;
+        local += product;
+        local += std::fma(value, volume, -product);
+    }
+    const auto wire = local.components();
     std::array<double, 2> global{};
     Teuchos::reduceAll(*field.mesh().owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, 2, wire.data(), global.data());
-    detail::CompensatedSum<long double> result;
+    detail::CompensatedSum<double> result;
     result += global[0];
     result += global[1];
-    return static_cast<double>(result.value());
+    return result.value();
 }
 template<class Model> double compartment(const Model& model, R::SpeciesId id, Phase phase, std::string_view pop = {})
 {

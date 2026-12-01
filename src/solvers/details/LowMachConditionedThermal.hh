@@ -122,11 +122,12 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_batch(const PressureConditionedTh
             validate_reservoirs(step.reservoirs);
         for (size_t a = 0; a < np; ++a)
         {
-            SimpleFluid::detail::CompensatedSum<long double> raw;
+            SimpleFluid::detail::CompensatedSum<double> raw;
             for (auto value : plan.raw_static_energy[a])
             {
                 require(std::isfinite(value), "Nonfinite raw static thermal channel.");
-                raw += value;
+                for (const double term : detail::binary64::split_storage(value))
+                    raw += term;
             }
             for (const auto& exchange : plan.material_tail.reservoirs)
                 if (exchange.phase == a)
@@ -151,10 +152,9 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_batch(const PressureConditionedTh
                 }
                 const double actual = before + source_stage_detail::species_packet(sources, c, a, i),
                              expected = plan.final_moles[a][i];
-                const long double scale =
-                    std::abs(static_cast<long double>(actual)) + std::abs(static_cast<long double>(expected));
+                const double scale = std::abs(static_cast<double>(actual)) + std::abs(static_cast<double>(expected));
                 require(std::isfinite(actual) && actual >= 0 && expected >= 0 && (actual == 0) == (expected == 0) &&
-                            std::abs(static_cast<long double>(actual) - expected) <=
+                            std::abs(static_cast<double>(actual) - expected) <=
                                 64 * std::numeric_limits<double>::epsilon() * scale,
                     "Conditioned material plan differs from the actual static packet endpoint.");
             }
@@ -165,26 +165,28 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_batch(const PressureConditionedTh
  * additive caloric shift cancels identically between raw energy and reference stock.
  * EOS provider failures stay hard errors; none is interpreted as a search signal.
  */
-SIMPLEFLUID_SOLVERS_LOCAL inline long double reference_energy(
+SIMPLEFLUID_SOLVERS_LOCAL inline detail::binary64::Sum reference_energy(
     const PhaseThermalState& phase, std::span<const double> moles)
 {
-    SimpleFluid::detail::CompensatedSum<long double> amount, mass;
+    detail::CompensatedSum<double> amount, mass;
     const auto& catalog = phase.thermodynamics->catalog();
     for (size_t i = 0; i < moles.size(); ++i)
     {
         amount += moles[i];
-        mass += static_cast<long double>(moles[i]) * catalog.species()[i].molarMass;
+        detail::binary64::append_product(mass, moles[i], catalog.species()[i].molarMass);
     }
     if (amount.value() == 0)
-        return 0;
+        return {};
     auto x = std::vector<double>(moles.begin(), moles.end());
     for (auto& value : x)
-        value = static_cast<double>(value / amount.value());
+        value /= amount.value();
     const auto& b = phase.thermodynamics->bounds();
-    return mass.value() *
-           phase.thermodynamics
-               ->evaluate(b.minimum_temperature, std::midpoint(b.minimum_pressure, b.maximum_pressure), x)
-               .internal_energy;
+    const auto point =
+        phase.thermodynamics->evaluate(b.minimum_temperature, std::midpoint(b.minimum_pressure, b.maximum_pressure), x);
+    detail::binary64::Sum result;
+    for (const double part : mass.components())
+        detail::binary64::append_product(result, part, point.internal_energy);
+    return result;
 }
 SIMPLEFLUID_SOLVERS_LOCAL inline double convergence(const PressureConditionedThermalBatch& current,
     const PressureConditionedThermalBatch& previous, std::span<const PressureConditionedThermalEvaluation> now,
@@ -209,31 +211,47 @@ SIMPLEFLUID_SOLVERS_LOCAL inline double convergence(const PressureConditionedThe
             require(a.amounts[j].size() == b.amounts[j].size(), "Conditioned immutable event-slot dimensions changed.");
             for (size_t i = 0; i < a.amounts[j].size(); ++i)
                 maximum = std::max(
-                    maximum, normalized(static_cast<long double>(a.amounts[j][i]) - b.amounts[j][i],
+                    maximum, normalized(static_cast<double>(a.amounts[j][i]) - b.amounts[j][i],
                                  std::max(std::abs(a.amounts[j][i]), std::abs(b.amounts[j][i])), relative_tolerance));
         }
-        const long double caloric =
+        const double caloric =
             now[c].caloric_scale + old[c].caloric_scale + now[c].work_magnitude + old[c].work_magnitude;
         for (size_t p = 0; p < a.pre_moles.size(); ++p)
         {
-            SimpleFluid::detail::CompensatedSum<long double> raw_change, evaluated_change;
+            SimpleFluid::detail::CompensatedSum<double> raw_change, evaluated_change;
             for (auto value : a.raw_static_energy[p])
-                raw_change += value;
+                for (const double term : detail::binary64::split_storage(value))
+                    raw_change += term;
             for (auto value : b.raw_static_energy[p])
-                raw_change += -value;
+                for (const double term : detail::binary64::split_storage(value))
+                    raw_change += -term;
             // Remove only the numerical reference-gauge composition change, keeping all physical sensible heat.
-            raw_change += -reference_energy(now[c].phases[p], a.pre_moles[p]);
-            raw_change += reference_energy(now[c].phases[p], transported.cells[c].phases[p].moles);
-            raw_change += reference_energy(old[c].phases[p], b.pre_moles[p]);
-            raw_change += -reference_energy(old[c].phases[p], previous_transport.cells[c].phases[p].moles);
+            for (const double term : reference_energy(now[c].phases[p], a.pre_moles[p]).components())
+                raw_change += -term;
+            for (const double term :
+                reference_energy(now[c].phases[p], transported.cells[c].phases[p].moles).components())
+                raw_change += term;
+            for (const double term : reference_energy(old[c].phases[p], b.pre_moles[p]).components())
+                raw_change += term;
+            for (const double term :
+                reference_energy(old[c].phases[p], previous_transport.cells[c].phases[p].moles).components())
+                raw_change += -term;
             for (auto value : now[c].raw_applied_phase_energy[p])
-                evaluated_change += value;
+                for (const double term : detail::binary64::split_storage(value))
+                    evaluated_change += term;
             for (auto value : old[c].raw_applied_phase_energy[p])
-                evaluated_change += -value;
-            evaluated_change += -reference_energy(now[c].phases[p], now[c].phases[p].moles);
-            evaluated_change += reference_energy(now[c].phases[p], transported.cells[c].phases[p].moles);
-            evaluated_change += reference_energy(old[c].phases[p], old[c].phases[p].moles);
-            evaluated_change += -reference_energy(old[c].phases[p], previous_transport.cells[c].phases[p].moles);
+                for (const double term : detail::binary64::split_storage(value))
+                    evaluated_change += -term;
+            for (const double term : reference_energy(now[c].phases[p], now[c].phases[p].moles).components())
+                evaluated_change += -term;
+            for (const double term :
+                reference_energy(now[c].phases[p], transported.cells[c].phases[p].moles).components())
+                evaluated_change += term;
+            for (const double term : reference_energy(old[c].phases[p], old[c].phases[p].moles).components())
+                evaluated_change += term;
+            for (const double term :
+                reference_energy(old[c].phases[p], previous_transport.cells[c].phases[p].moles).components())
+                evaluated_change += -term;
             maximum = std::max(maximum, normalized(raw_change.value(), caloric, relative_tolerance));
             maximum = std::max(maximum, normalized(evaluated_change.value(), caloric, relative_tolerance));
         }

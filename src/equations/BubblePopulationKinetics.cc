@@ -15,28 +15,8 @@ namespace SimpleFluid::BubbleGasPhysics
 {
 namespace
 {
-using Sum = detail::CompensatedSum<real_t>;
+using Sum = detail::CompensatedSum<double>;
 constexpr real_t ledger_tolerance = 1e-12;
-
-/** Preserve event components until after cancellation with the original stock. */
-class CountSum
-{
-public:
-    void add(long double value)
-    {
-        const auto next = high_ + value;
-        if (std::abs(high_) >= std::abs(value))
-            correction_ += (high_ - next) + value;
-        else
-            correction_ += (value - next) + high_;
-        high_ = next;
-    }
-    [[nodiscard]] long double value() const { return high_ + correction_; }
-    [[nodiscard]] PopulationNumberChangeReceipt receipt() const { return {high_, correction_}; }
-
-private:
-    long double high_ = 0, correction_ = 0;
-};
 
 void require(bool valid, const char* message)
 {
@@ -526,7 +506,7 @@ MultispeciesPopulationResult advance_multispecies_population_exchange(const Reac
     initial.validate(catalog);
     require(numbers.size() == initial.dispersedPopulations.size(),
         "Every dispersed population needs one explicit number inventory.");
-    std::vector<CountSum> endpoints(numbers.size()), changes(numbers.size()), deathMargins(numbers.size());
+    std::vector<Sum> endpoints(numbers.size()), changes(numbers.size()), deathMargins(numbers.size());
     std::vector<bool> hasBirth(numbers.size(), false);
     const auto population_index = [&](std::string_view id)
     {
@@ -539,8 +519,8 @@ MultispeciesPopulationResult advance_multispecies_population_exchange(const Reac
     {
         require(numbers[i].population == initial.dispersedPopulations[i].id && nonnegative(numbers[i].number),
             "Population numbers must match unique species population order and be finite/nonnegative.");
-        endpoints[i].add(numbers[i].number);
-        deathMargins[i].add(numbers[i].number);
+        endpoints[i] += numbers[i].number;
+        deathMargins[i] += numbers[i].number;
     }
     for (const auto& event : packet.numberEvents)
     {
@@ -549,11 +529,11 @@ MultispeciesPopulationResult advance_multispecies_population_exchange(const Reac
         const auto i = population_index(event.population);
         // Original events feed independent endpoint/change/death-margin sums.
         // No incoming birth finances any gross death, regardless of event order.
-        endpoints[i].add(event.births);
-        endpoints[i].add(-static_cast<long double>(event.deaths));
-        changes[i].add(event.births);
-        changes[i].add(-static_cast<long double>(event.deaths));
-        deathMargins[i].add(-static_cast<long double>(event.deaths));
+        endpoints[i] += event.births;
+        endpoints[i] += -event.deaths;
+        changes[i] += event.births;
+        changes[i] += -event.deaths;
+        deathMargins[i] += -event.deaths;
         hasBirth[i] = hasBirth[i] || event.births > 0;
     }
     for (const auto& margin : deathMargins)
@@ -597,19 +577,19 @@ MultispeciesPopulationResult advance_multispecies_population_exchange(const Reac
         }
         else
         {
-            const auto number = static_cast<double>(endpoints[i].value());
+            const auto number = endpoints[i].value();
             require_result(std::isfinite(number) && number > 0,
                 "Nonempty gas populations require a representable positive paired bubble number.");
             result.numbers[i].number = number;
         }
-        const auto change = changes[i].receipt();
-        require_result(std::isfinite(change.high) && std::isfinite(change.correction),
-            "Population local number-change receipt is nonfinite.");
-        const auto report = static_cast<double>(changes[i].value());
+        const auto [high, correction] = changes[i].components();
+        require_result(
+            std::isfinite(high) && std::isfinite(correction), "Population local number-change receipt is nonfinite.");
+        const auto report = changes[i].value();
         require_result(std::isfinite(report), "Population number-change report overflows its representation.");
         require_result(!hasBirth[i] || moles.value() > 0, "A bubble birth must carry a positive gas inventory.");
         result.numberChanges[i] = report;
-        result.localNumberChanges[i] = change;
+        result.localNumberChanges[i] = {high, correction};
     }
     return result;
 }

@@ -10,8 +10,8 @@
  */
 
 #include "geometry/mesh/FrontalDelaunay2D.hh"
+#include "geometry/details/GeometryArithmetic.hh"
 #include "geometry/mesh/PredicateSigns2D.hh"
-#include "utils/CompensatedSum.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -34,6 +34,7 @@ using Triangle = FrontalDelaunay2D::Triangle;
 using detail::PredicateSign;
 using detail::orient2d_sign;
 using detail::incircle_sign;
+namespace Arithmetic = SimpleFluid::detail::geometry_arithmetic;
 
 /** @brief Canonically ordered node pair used as an undirected edge key. */
 struct Edge
@@ -53,21 +54,6 @@ struct Edge
 Edge normalized_edge(unsigned node0, unsigned node1)
 {
     return node0 < node1 ? Edge{node0, node1} : Edge{node1, node0};
-}
-
-/**
- * @brief Evaluate a numerical signed twice-area measure in XY.
- * @param a First point.
- * @param b Second point.
- * @param c Third point.
- * @return Positive for counter-clockwise order and negative for clockwise.
- */
-long double signed_twice_area_measure(const Vec3& a, const Vec3& b, const Vec3& c)
-{
-    return (static_cast<long double>(b.x) - a.x)
-         * (static_cast<long double>(c.y) - a.y)
-         - (static_cast<long double>(b.y) - a.y)
-         * (static_cast<long double>(c.x) - a.x);
 }
 
 /**
@@ -419,8 +405,8 @@ void verify_boundary_edges(const FrontalDelaunay2D::Result& mesh)
     }
 }
 
-/** @brief Validate a fixed strictly convex CCW loop and return twice its area. */
-long double validate_fixed_loop(const Arr<Vec3>& loop)
+/** @brief Validate a fixed strictly convex CCW loop and append its signed fan. */
+void append_fixed_loop(const Arr<Vec3>& loop, Arithmetic::Sum& net, double orientation)
 {
     if (loop.size() < 3)
     {
@@ -435,7 +421,7 @@ long double validate_fixed_loop(const Arr<Vec3>& loop)
                 "FrontalDelaunay2D fixed loop has a non-finite coordinate.");
         }
     }
-    SimpleFluid::detail::CompensatedSum<long double> area;
+    Arithmetic::Sum area;
     for (size_t edge = 0; edge < loop.size(); ++edge)
     {
         const auto& a = loop[edge];
@@ -455,14 +441,15 @@ long double validate_fixed_loop(const Arr<Vec3>& loop)
                     "FrontalDelaunay2D fixed loops must be strictly convex and CCW.");
             }
         }
-        area += signed_twice_area_measure(loop.front(), a, b);
+        const auto triangle = Arithmetic::signed_xy_area_twice(loop.front(), a, b);
+        area.append(triangle);
+        Arithmetic::append_scaled(net, triangle, orientation);
     }
-    if (!(area.value() > 0.0L) || !std::isfinite(area.value()))
+    if (!(area.value() > 0) || !std::isfinite(area.value()))
     {
         throw std::invalid_argument(
             "FrontalDelaunay2D fixed loop area must be positive and finite.");
     }
-    return area.value();
 }
 
 /** @brief Whether two open segments cross away from their endpoints. */
@@ -629,7 +616,9 @@ void legalize_free_edges(Arr<Triangle>& triangles, const Arr<Vec3>& nodes,
 {
     // Only edges affected by segment recovery can need legalization. Rebuild
     // adjacency after each flip to keep stale triangle references impossible.
-    const auto flip_limit = 16.0L * triangles.size() * triangles.size();
+    const auto count = triangles.size();
+    const auto maximum = std::numeric_limits<size_t>::max();
+    const auto flip_limit = count != 0 && count > maximum / count / 16 ? maximum : 16 * count * count;
     size_t flips = 0;
     while (true)
     {
@@ -776,7 +765,7 @@ FrontalDelaunay2D::Result FrontalDelaunay2D::triangulate(
         point.z = 0.0;
     }
 
-    SimpleFluid::detail::CompensatedSum<long double> area_sum;
+    Arithmetic::Sum area_sum;
     bool saw_strict_corner = false;
     for (size_t vertex = 0; vertex < boundary.size(); ++vertex)
     {
@@ -787,7 +776,7 @@ FrontalDelaunay2D::Result FrontalDelaunay2D::triangulate(
             throw std::invalid_argument(
                 "FrontalDelaunay2D polygon contains a zero-length edge.");
         }
-        area_sum += signed_twice_area_measure(boundary.front(), current, next);
+        area_sum.append(Arithmetic::signed_xy_area_twice(boundary.front(), current, next));
 
         const auto turn = orient2d_sign(
             current, next, boundary[(vertex + 2) % boundary.size()]);
@@ -926,8 +915,9 @@ FrontalDelaunay2D::Result FrontalDelaunay2D::triangulate_annulus(
     validate_target_length(target_edge_length);
     validate_boundary_name(outer_name);
     validate_boundary_name(inner_name);
-    const auto outer_area = validate_fixed_loop(outer_boundary);
-    const auto inner_area = validate_fixed_loop(inner_boundary);
+    Arithmetic::Sum annular_area;
+    append_fixed_loop(outer_boundary, annular_area, 1);
+    append_fixed_loop(inner_boundary, annular_area, -1);
     for (const auto& point : inner_boundary)
     {
         for (size_t edge = 0; edge < outer_boundary.size(); ++edge)
@@ -941,18 +931,25 @@ FrontalDelaunay2D::Result FrontalDelaunay2D::triangulate_annulus(
             }
         }
     }
-    const auto twice_area = outer_area - inner_area;
+    const double twice_area = annular_area.value();
     const auto boundary_count = outer_boundary.size() + inner_boundary.size();
-    const auto estimated_nodes = static_cast<long double>(boundary_count)
-        + 16.0L * std::ceil(twice_area
-            / (static_cast<long double>(target_edge_length) * target_edge_length));
-    if (!std::isfinite(estimated_nodes)
-        || estimated_nodes > std::numeric_limits<unsigned>::max() - 3U)
-    {
-        throw std::overflow_error(
-            "FrontalDelaunay2D requested annular spacing exceeds its node ID range.");
-    }
-    const auto maximum_nodes = static_cast<size_t>(estimated_nodes);
+    constexpr auto node_limit = std::numeric_limits<unsigned>::max() - 3U;
+    constexpr auto spacing_error = "FrontalDelaunay2D requested annular spacing exceeds its node ID range.";
+    if (boundary_count > node_limit)
+        throw std::overflow_error(spacing_error);
+    const int shift = Arithmetic::coordinate_shift(target_edge_length);
+    const double spacing = std::scalbn(target_edge_length, shift);
+    Arithmetic::Sum area_in_spacing_unit;
+    for (const double part : annular_area.components())
+        area_in_spacing_unit += std::scalbn(part, 2 * shift);
+    Arithmetic::Sum spacing_squared;
+    SimpleFluid::detail::binary64::append_product(spacing_squared, spacing, spacing);
+    const auto block_limit = (node_limit - boundary_count) / 16;
+    const auto blocks = std::max(
+        size_t{1}, Arithmetic::interval_ceiling(area_in_spacing_unit, spacing_squared, block_limit, spacing_error));
+    if (blocks > block_limit)
+        throw std::overflow_error(spacing_error);
+    const auto maximum_nodes = boundary_count + 16 * blocks;
     Result result;
     result.nodes.reserve(boundary_count);
     result.boundary_edges.reserve(boundary_count);
@@ -1048,24 +1045,22 @@ FrontalDelaunay2D::Result FrontalDelaunay2D::triangulate_annulus(
                              result.boundary_edges, fixed_edges);
     legalize_free_edges(result.triangles, result.nodes, fixed_edges);
     verify_boundary_edges(result);
-    SimpleFluid::detail::CompensatedSum<long double> triangle_area;
+    Arithmetic::Sum area_discrepancy = annular_area;
     for (const auto& triangle : result.triangles)
     {
-        const auto area = signed_twice_area_measure(result.nodes[triangle[0]],
-                                   result.nodes[triangle[1]],
-                                   result.nodes[triangle[2]]);
+        const auto area = Arithmetic::signed_xy_area_twice(
+            result.nodes[triangle[0]], result.nodes[triangle[1]], result.nodes[triangle[2]]);
         if (orient2d_sign(result.nodes[triangle[0]], result.nodes[triangle[1]],
                           result.nodes[triangle[2]]) != PredicateSign::Positive)
         {
             throw std::runtime_error(
                 "FrontalDelaunay2D annular triangle has non-positive area.");
         }
-        triangle_area += area;
+        Arithmetic::append_scaled(area_discrepancy, area, -1);
     }
-    const auto area_tolerance = 4096.0L * std::numeric_limits<real_t>::epsilon()
-                            * twice_area;
-    if (std::abs(triangle_area.value() - twice_area) > area_tolerance
-        || result.triangles.size() != 2U * result.nodes.size() - boundary_count)
+    if (!(twice_area > 0) ||
+        std::abs(area_discrepancy.value()) / twice_area > 4096 * std::numeric_limits<real_t>::epsilon() ||
+        result.triangles.size() != 2U * result.nodes.size() - boundary_count)
     {
         throw std::runtime_error(
             "FrontalDelaunay2D annular triangulation does not cover its polygon domain.");

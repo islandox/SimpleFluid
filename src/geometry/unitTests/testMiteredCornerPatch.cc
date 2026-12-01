@@ -4,6 +4,8 @@
 #include <gtest/gtest.h>
 
 #include "geometry/mesh/MiteredCornerPatch.hh"
+#include "geometry/mesh/PredicateSigns2D.hh"
+#include "utils/CompensatedSum.hh"
 
 #include <algorithm>
 #include <array>
@@ -55,33 +57,32 @@ void check_patch(const MiteredCornerPatch& patch, const ArrReal& offsets, double
     struct Use { size_t cell; unsigned from, to; };
     std::map<std::pair<unsigned, unsigned>, std::vector<Use>> edges;
     std::set<unsigned> used_nodes;
-    long double total_area = 0;
+    SimpleFluid::detail::CompensatedSum<double> total_area;
     for (size_t c = 0; c < patch.cells.size(); ++c)
     {
         const auto& cell = patch.cells[c];
         ASSERT_EQ(cell.size(), 4U);
         ASSERT_EQ(std::set<unsigned>(cell.begin(), cell.end()).size(), 4U);
         for (const auto node : cell) { ASSERT_LT(node, patch.nodes.size()); used_nodes.insert(node); }
-        long double twice_area = 0;
+        SimpleFluid::detail::CompensatedSum<double> twice_area;
         for (size_t i = 0; i < 4; ++i)
         {
             const auto from = cell[i], to = cell[(i + 1) % 4];
             const auto& a = patch.nodes[from]; const auto& b = patch.nodes[to];
-            twice_area += static_cast<long double>(a.x) * b.y - static_cast<long double>(b.x) * a.y;
+            twice_area += std::fma(a.x, b.y, -b.x * a.y);
             edges[std::minmax(from, to)].push_back({c, from, to});
             for (const auto node : cell)
             {
                 const auto& p = patch.nodes[node];
-                const long double cross = (static_cast<long double>(b.x) - a.x) * (static_cast<long double>(p.y) - a.y)
-                    - (static_cast<long double>(b.y) - a.y) * (static_cast<long double>(p.x) - a.x);
-                EXPECT_GE(cross, -64 * std::numeric_limits<long double>::epsilon() * h * h);
+                using namespace SimpleFluid::Meshes::detail;
+                EXPECT_NE(orient2d_sign(a, b, p), PredicateSign::Negative);
             }
         }
-        EXPECT_GT(twice_area, 0);
-        total_area += twice_area / 2;
+        EXPECT_GT(twice_area.value(), 0);
+        total_area += twice_area.value() / 2;
     }
     EXPECT_EQ(used_nodes.size(), patch.nodes.size());
-    EXPECT_NEAR(static_cast<double>(total_area), h * h, 1e-12 * h * h);
+    EXPECT_NEAR(total_area.value(), h * h, 1e-12 * h * h);
     std::vector<std::vector<size_t>> neighbors(patch.cells.size());
     for (const auto& [edge, uses] : edges)
     {
@@ -194,4 +195,14 @@ TEST(MiteredCornerPatchTest, RejectsInvalidOffsetsAndUnattainableSpacing)
     for (const double spacing : {0.0, -1.0, nan, inf})
         EXPECT_THROW((void)mitered_corner_patch({0, 1}, spacing), std::invalid_argument);
     EXPECT_THROW((void)mitered_corner_patch({0, 1, 3}, 1.5), std::invalid_argument);
+}
+
+TEST(MiteredCornerPatchTest, SpacingChecksTheGapBeforeBinary64Rounding)
+{
+    constexpr double epsilon = std::numeric_limits<double>::epsilon();
+    constexpr double high = 1 + 9 * epsilon;
+    // These represented coordinates leave exact gaps of 1 + 8 eps and
+    // 1 + 8.125 eps. Their binary64 differences round to the same value.
+    EXPECT_NO_THROW((void) mitered_corner_patch({0, epsilon, high}, 1));
+    EXPECT_THROW((void) mitered_corner_patch({0, .875 * epsilon, high}, 1), std::invalid_argument);
 }

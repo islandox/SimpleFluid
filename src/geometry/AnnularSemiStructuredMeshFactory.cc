@@ -3,6 +3,7 @@
  */
 #include "geometry/AnnularSemiStructuredMeshFactory.hh"
 #include "geometry/BoundaryLayerMeshFactory.hh"
+#include "geometry/details/GeometryArithmetic.hh"
 #include "geometry/mesh/FrontalDelaunay2D.hh"
 #include "geometry/mesh/MiteredCornerPatch.hh"
 #include "geometry/mesh/SweptRZRegionProviders.hh"
@@ -28,6 +29,8 @@ namespace SimpleFluid
 namespace
 {
 constexpr size_t index_limit = std::numeric_limits<unsigned>::max();
+namespace Arithmetic = detail::geometry_arithmetic;
+namespace B64 = detail::binary64;
 
 size_t checked_product(size_t left, size_t right, size_t limit, const char* description)
 {
@@ -43,12 +46,26 @@ void checked_add(size_t& total, size_t value, const char* description)
     total += value;
 }
 
-size_t interval_count(long double length, real_t spacing)
+size_t interval_count(const Arithmetic::Sum& length, real_t spacing)
 {
-    const auto count = std::ceil(length / static_cast<long double>(spacing));
-    if (!std::isfinite(count) || count > static_cast<long double>(index_limit - 1))
-        throw std::overflow_error("Annular mesh spacing requests too many intervals.");
-    return std::max(size_t{1}, static_cast<size_t>(count));
+    return std::max(size_t{1}, Arithmetic::interval_ceiling(length, Arithmetic::Sum::from_components(spacing, 0),
+                                   index_limit - 1, "Annular mesh spacing requests too many intervals."));
+}
+
+Arithmetic::Sum circumference(real_t radius)
+{
+    // The lower word of pi resolves counts when the scaled quotient lies
+    // within one binary64 unit of an integer.
+    constexpr double pi_tail = 0x1.1a62633145c07p-53;
+    Arithmetic::Sum length;
+    B64::append_product(length, 2 * std::numbers::pi, radius);
+    B64::append_product(length, 2 * pi_tail, radius);
+    return length;
+}
+
+double annular_area(real_t inner, real_t outer)
+{
+    return B64::product({std::numbers::pi, outer - inner, outer + inner});
 }
 
 /** Subdivide only the single bulk interval, preserving all graded wall widths. */
@@ -58,7 +75,7 @@ ArrReal subdivide_bulk(const ArrReal& graded, size_t lower_layers, size_t upper_
         throw std::logic_error("Annular boundary-layer construction lost the bulk interval.");
     const auto low = graded[lower_layers];
     const auto high = graded[lower_layers + 1];
-    const auto bulk = interval_count(static_cast<long double>(high) - low, spacing);
+    const auto bulk = interval_count(Arithmetic::difference(high, low), spacing);
     if (lower_layers > index_limit - upper_layers - 1
         || bulk > index_limit - lower_layers - upper_layers - 1)
         throw std::overflow_error("Annular mesh axis exceeds supported IDs.");
@@ -67,8 +84,7 @@ ArrReal subdivide_bulk(const ArrReal& graded, size_t lower_layers, size_t upper_
     result.insert(result.end(), graded.begin(), graded.begin() + lower_layers + 1);
     for (size_t i = 1; i < bulk; ++i)
     {
-        const auto value = static_cast<real_t>(static_cast<long double>(low)
-            + (static_cast<long double>(high) - low) * i / bulk);
+        const auto value = std::lerp(low, high, static_cast<double>(i) / static_cast<double>(bulk));
         if (!(value > result.back() && value < high))
             throw std::invalid_argument("Annular bulk coordinates cannot be represented distinctly.");
         result.push_back(value);
@@ -100,11 +116,8 @@ void AnnularSemiStructuredMeshFactory::validate_options(const Options& options)
         if (count > index_limit - 1)
             throw std::overflow_error("Annular angular count exceeds supported IDs.");
     }
-    const auto area = std::numbers::pi_v<long double>
-        * (static_cast<long double>(options.outer_radius) - options.inner_radius)
-        * (static_cast<long double>(options.outer_radius) + options.inner_radius);
-    if (!std::isfinite(area) || area > std::numeric_limits<real_t>::max()
-        || static_cast<real_t>(area) <= 0)
+    const double area = annular_area(options.inner_radius, options.outer_radius);
+    if (!(area > 0) || !std::isfinite(area))
         throw std::invalid_argument("Annular cross-section area must be finite and representable.");
 }
 
@@ -120,8 +133,7 @@ auto AnnularSemiStructuredMeshFactory::plan_layout() const -> Layout
     auto angular = o.outer_angular_cells;
     if (!angular)
     {
-        angular = std::max(size_t{8}, interval_count(
-            2 * std::numbers::pi_v<long double> * o.outer_radius, o.xy_spacing));
+        angular = std::max(size_t{8}, interval_count(circumference(o.outer_radius), o.xy_spacing));
         if (angular % 2) ++angular;
     }
     const auto half_angle = std::numbers::pi_v<real_t> / angular;
@@ -152,12 +164,14 @@ auto AnnularSemiStructuredMeshFactory::plan_layout() const -> Layout
     auto& count = layout.counts;
     count.angular_cells = angular;
     count.outer_angular_cells = angular;
-    count.radial_cells = layers(o.refine_inner) + layers(o.refine_outer)
-        + interval_count(static_cast<long double>(radial[layers(o.refine_inner) + 1])
-            - radial[layers(o.refine_inner)], o.xy_spacing);
-    count.axial_cells = layers(o.refine_bottom) + layers(o.refine_top)
-        + interval_count(static_cast<long double>(axial[layers(o.refine_bottom) + 1])
-            - axial[layers(o.refine_bottom)], o.z_spacing);
+    count.radial_cells =
+        layers(o.refine_inner) + layers(o.refine_outer) +
+        interval_count(
+            Arithmetic::difference(radial[layers(o.refine_inner) + 1], radial[layers(o.refine_inner)]), o.xy_spacing);
+    count.axial_cells =
+        layers(o.refine_bottom) + layers(o.refine_top) +
+        interval_count(
+            Arithmetic::difference(axial[layers(o.refine_bottom) + 1], axial[layers(o.refine_bottom)]), o.z_spacing);
     if (count.axial_cells >= index_limit)
         throw std::overflow_error("Annular axial node count exceeds supported IDs.");
     count.coarse_xy_cells = checked_product(angular, count.radial_cells, index_limit, "XY sector count");
@@ -176,12 +190,12 @@ auto AnnularSemiStructuredMeshFactory::plan_layout() const -> Layout
         // The inner polygon circumscribes its circle. Size from the largest
         // ring in that stack, including its circumradius correction, so its
         // bulk-facing edges also respect the requested circumferential size.
-        const long double apothem = layout.radial_apothems[inner_layers];
-        inner_angular = std::max(size_t{8}, interval_count(
-            2 * std::numbers::pi_v<long double> * apothem, o.xy_spacing));
+        const auto length = circumference(layout.radial_apothems[inner_layers]);
+        inner_angular = std::max(size_t{8}, interval_count(length, o.xy_spacing));
         if (inner_angular % 2) ++inner_angular;
-        while (2 * std::numbers::pi_v<long double> * apothem /
-               (inner_angular * std::cos(std::numbers::pi_v<long double> / inner_angular)) > o.xy_spacing)
+        while ((length.value() / static_cast<double>(inner_angular)) /
+                   std::cos(std::numbers::pi / static_cast<double>(inner_angular)) >
+               o.xy_spacing)
         {
             if (inner_angular > index_limit - 3)
                 throw std::overflow_error("Annular inner angular count exceeds supported IDs.");
@@ -560,20 +574,18 @@ auto AnnularSemiStructuredMeshFactory::build() const -> Result
     result.mesh = std::make_shared<Composite>(std::move(regions), std::move(interfaces),
         Meshes::InterfaceTolerance{}, Composite::BoundaryNamePolicy::MergeMatchingNames);
     // Native reference XY area; the miter patches partition the same vessel.
-    long double twice_area = 0;
+    Arithmetic::Sum twice_area;
     for (const auto& cell : layout.xy_cells)
-        for (size_t j = 0; j < cell.size(); ++j)
+        for (size_t j = 1; j + 1 < cell.size(); ++j)
         {
+            const auto& origin = layout.xy_nodes[cell.front()];
             const auto& a = layout.xy_nodes[cell[j]];
-            const auto& b = layout.xy_nodes[cell[(j + 1) % cell.size()]];
-            twice_area += static_cast<long double>(a.x) * b.y - static_cast<long double>(a.y) * b.x;
+            const auto& b = layout.xy_nodes[cell[j + 1]];
+            twice_area.append(Arithmetic::signed_xy_area_twice(origin, a, b));
         }
-    const auto area = twice_area / 2;
     const auto& o = d_options;
-    result.cross_section_area = static_cast<real_t>(area);
-    result.analytic_cross_section_area = static_cast<real_t>(std::numbers::pi_v<long double>
-        * (static_cast<long double>(o.outer_radius) - o.inner_radius)
-        * (static_cast<long double>(o.outer_radius) + o.inner_radius));
+    result.cross_section_area = twice_area.value() / 2;
+    result.analytic_cross_section_area = annular_area(o.inner_radius, o.outer_radius);
     result.relative_area_deficit = 1 - result.cross_section_area / result.analytic_cross_section_area;
     result.axial_fractions.reserve(layout.z_edges.size());
     for (const auto z : layout.z_edges) result.axial_fractions.push_back((z - o.bottom) / (o.top - o.bottom));

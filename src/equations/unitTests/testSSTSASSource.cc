@@ -106,3 +106,33 @@ TEST(SSTSASSourceTest, UsesCoordinatedParentCoefficients)
         EXPECT_GT(result.Q_applied, 0);
     }
 }
+
+TEST(SSTSASSourceTest, ReportedLengthsAndProductionSurviveUnrepresentableIntermediateRatios)
+{
+    auto options = SSTSASOptions{};
+    options.cs = options.zeta2 = 1.;
+    const SSTSASSource source(options);
+    auto input = SSTSASInputs{.state = {1., 1.},
+        .beta_star = std::numeric_limits<double>::denorm_min(),
+        .beta = 1.,
+        .gamma = 1.,
+        .kappa = 1.};
+    const auto flat = source.evaluate(input);
+    EXPECT_DOUBLE_EQ(flat.Lvk_grid, 0x1p-537);
+    EXPECT_EQ(flat.Q_raw, 0.);
+    EXPECT_EQ(flat.Lvk_flow, std::numeric_limits<double>::max());
+
+    input.state = {0x1p-1000, 0x1p200};
+    input.strain_squared = 0x1p200;
+    input.velocity_laplacian_magnitude = 0x1p200;
+    input.delta = 0x1p-500;
+    input.beta_star = 1.;
+    input.beta = 2.;
+    input.kappa = 0x1p-900;
+    const auto active = source.evaluate(input);
+    EXPECT_EQ(active.Lvk_flow, 0x1p-1000);
+    EXPECT_EQ(active.Lvk_grid, 0x1p-950);
+    EXPECT_TRUE(active.grid_limiter_active);
+    EXPECT_EQ(active.Q_raw, 0x1p-200);
+    EXPECT_EQ(active.Q_applied, active.Q_raw);
+}

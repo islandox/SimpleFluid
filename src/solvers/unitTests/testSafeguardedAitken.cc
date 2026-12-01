@@ -50,6 +50,20 @@ TEST(SafeguardedAitkenTest, PartitionsAndZeroWeightedReplicasUseOneGlobalFactor)
     }
 }
 
+TEST(SafeguardedAitkenTest, WeightedSecantSurvivesAnUnrepresentableRawDifference)
+{
+    SimpleFluid::SafeguardedAitken iteration;
+    constexpr double large = 0x1p1023;
+    constexpr double tiny_weight = std::numeric_limits<double>::denorm_min();
+    const std::array weights{tiny_weight, 0.};
+    const auto first = iteration.prepare(std::array{large, large}, weights);
+    EXPECT_EQ(first, (SimpleFluid::SafeguardedAitken::Products{0., 0x1p972, 0., 0x1p972}));
+    EXPECT_EQ(iteration.finish(first), 1.);
+    const auto second = iteration.prepare(std::array{-large, -large}, weights);
+    EXPECT_EQ(second, (SimpleFluid::SafeguardedAitken::Products{-0x1p973, 0x1p974, 0x1p972, 0x1p972}));
+    EXPECT_EQ(iteration.finish(second), .5);
+}
+
 TEST(SafeguardedAitkenTest, DegeneracyGrowthAndInvalidSecantsUseFallbackAndRestart)
 {
     SafeguardedAitken acceleration;

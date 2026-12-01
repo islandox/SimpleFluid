@@ -962,7 +962,7 @@ void audit_arriving_phase_transport(
     const double dt = snapshot.time_step;
     std::vector<double> old_amount(2), new_amount(2);
     double local_old_mass = 0, local_new_mass = 0;
-    detail::CompensatedSum<long double> local_energy_change, local_work, local_pressure_operands;
+    detail::CompensatedSum<double> local_energy_change, local_work, local_pressure_operands;
     Flow::Vector local_old_momentum{}, local_new_momentum{}, local_momentum_scale{};
     collective_detail::collective_local_validation(mesh, "Independent phase receipt and EOS budget audit",
         [&]
@@ -987,12 +987,16 @@ void audit_arriving_phase_transport(
                     advected_volume += captured_advected;
                     local_old_mass += mass(old);
                     local_new_mass += mass(now);
-                    local_energy_change += static_cast<long double>(now.internal_energy) - old.internal_energy;
-                    local_work +=
-                        -static_cast<long double>(now.absolute_pressure) * (actual_volume - captured_advected);
-                    local_pressure_operands +=
-                        std::abs(static_cast<long double>(now.absolute_pressure) * actual_volume) +
-                        std::abs(static_cast<long double>(now.absolute_pressure) * captured_advected);
+                    local_energy_change += now.internal_energy;
+                    local_energy_change += -old.internal_energy;
+                    const double before_work = now.absolute_pressure * captured_advected;
+                    const double after_work = now.absolute_pressure * actual_volume;
+                    local_work += before_work;
+                    local_work += -after_work;
+                    local_work += std::fma(now.absolute_pressure, captured_advected, -before_work);
+                    local_work += std::fma(-now.absolute_pressure, actual_volume, after_work);
+                    local_pressure_operands += std::abs(before_work);
+                    local_pressure_operands += std::abs(after_work);
                     for (size_t i = 0; i < 2; ++i)
                     {
                         old_amount[i] += old.moles[i];

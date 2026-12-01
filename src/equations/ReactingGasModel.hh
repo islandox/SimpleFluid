@@ -523,7 +523,7 @@ private:
     void transport_operator_group(std::size_t group_slot, const FVM::OperatorGroup& group,
         const std::vector<FVM::TransportColumn>& plan_columns, std::span<const BatchedColumnTarget> targets,
         scalar_type time_step, const face_flux_field_type& group_flux, const FVM::ALEControlVolumeState* ale,
-        std::vector<std::vector<detail::CompensatedSum<long double>>>* liquid_molar_packets,
+        std::vector<std::vector<detail::CompensatedSum<double>>>* liquid_molar_packets,
         const std::function<void(const BatchedColumnTarget&, const field_type&)>& escape_recorder);
 
     SIMPLEFLUID_EQUATIONS_LOCAL
@@ -562,7 +562,15 @@ private:
         std::vector<std::unique_ptr<field_type>> populations;
         std::unique_ptr<field_type> escape;
     };
-    using species_step_sums = std::vector<Reacting::history_detail::CompartmentSums>;
+    struct SpeciesStepCompartment
+    {
+        using Sum = detail::CompensatedSum<double>;
+        std::array<Sum, Reacting::history_detail::EventMetricCount> amount;
+        Sum source_change, gas_subset_source, solution_subset_source;
+        Sum escaped_mass, escaped_enthalpy;
+        std::array<Sum, 3> escaped_momentum;
+    };
+    using species_step_sums = std::vector<SpeciesStepCompartment>;
     SIMPLEFLUID_EQUATIONS_LOCAL std::size_t species_compartment_index(
         Reacting::SpeciesId species, Reacting::SpeciesPhase phase, std::string_view population) const;
     SIMPLEFLUID_EQUATIONS_LOCAL void publish_species_history(std::span<const Reacting::CellSpeciesState> states,

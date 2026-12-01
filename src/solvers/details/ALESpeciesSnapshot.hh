@@ -77,7 +77,8 @@ class SnapshotReference
         SnapshotReference ref;
         ref.layout_ = layout;
         if (layout.values) ref.values_ = std::make_unique_for_overwrite<double[]>(layout.values);
-        if (layout.allowances) ref.allowances_ = std::make_unique_for_overwrite<long double[]>(layout.allowances);
+        if (layout.allowances)
+            ref.allowances_ = std::make_unique_for_overwrite<double[]>(layout.allowances);
         Cursor<false> cursor(ref);
         visit(cursor);
         cursor.finish();
@@ -118,7 +119,7 @@ class SnapshotReference
             ref.values_[index++] = value;
             ++ordinal;
         }
-        void signed_net(double value, long double allowance)
+        void signed_net(double value, double allowance)
         {
             if (index >= ref.layout_.values || ordinal >= ref.layout_.logical_values || !ref.layout_.signed_slot(ordinal)
                 || signed_index >= ref.layout_.allowances)
@@ -148,6 +149,6 @@ class SnapshotReference
 
     SnapshotLayout layout_;
     std::unique_ptr<double[]> values_;
-    std::unique_ptr<long double[]> allowances_;
+    std::unique_ptr<double[]> allowances_;
 };
 }

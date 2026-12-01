@@ -4,7 +4,6 @@
 #include "solvers/LowMachMixtureSolver.hh"
 #include "solvers/details/LowMachQbmmState.hh"
 #include "utils/testing_environment.hh"
-#include "utils/testing_long_double.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <array>
@@ -443,7 +442,6 @@ TEST(LowMachQbmmTransportTest, TwoCellsIncludeActualEmptyOwnersWithTinyStocksAnd
 
 TEST(LowMachQbmmTransportTest, SubnormalFacePacketsRequireRelativePrecisionAndRetainExactRates)
 {
-    SIMPLEFLUID_REQUIRE_EXTENDED_LONG_DOUBLE_TEST();
     constexpr double quantum = std::numeric_limits<double>::denorm_min();
     constexpr double rate = 8 * quantum;
     for (const bool exactly_representable : {false, true})

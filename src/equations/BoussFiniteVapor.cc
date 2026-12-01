@@ -1,5 +1,5 @@
 #include "equations/BoussFiniteVapor.hh"
-#include "utils/CompensatedSum.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 
 #include <algorithm>
 #include <array>
@@ -17,7 +17,7 @@ namespace SimpleFluid::Reacting
 {
 namespace
 {
-using Sum = detail::CompensatedSum<long double>;
+using namespace detail::binary64;
 using Key = std::tuple<SpeciesId, SpeciesPhase, std::string>;
 void require(bool value, const char* message)
 {
@@ -32,43 +32,110 @@ bool nonnegative(double value)
 {
     return std::isfinite(value) && value >= 0;
 }
-double narrow(long double value)
+double narrow(double value)
 {
-    const double result = static_cast<double>(value);
-    require(std::isfinite(value) && std::isfinite(result) && (value == 0 || result != 0),
-        "Bouss material/energy receipt cannot be represented.");
+    require(std::isfinite(value), "Bouss material/energy receipt cannot be represented.");
+    return value;
+}
+
+double admitted(const Sum& bound)
+{
+    double result = narrow(bound.value());
+    require(result >= 0, "Invalid Bouss admission bound.");
+    auto margin = bound;
+    margin += -result;
+    if (margin.value() < 0)
+        result = std::nextafter(result, 0.);
+    require(bound.value() == 0 || result > 0, "Bouss admission underflows its positive physical event.");
     return result;
 }
-double admitted(long double value)
+
+double admitted(double value)
 {
-    require(std::isfinite(value) && value >= 0, "Invalid Bouss admission bound.");
-    double result = narrow(value);
-    if (static_cast<long double>(result) > value)
-        result = std::nextafter(result, 0.0);
-    require(value == 0 || result > 0, "Bouss admission underflows its positive physical event.");
+    Sum bound;
+    bound += value;
+    return admitted(bound);
+}
+
+Sum quotient_terms(const Sum& numerator, double divisor)
+{
+    const double quotient = product({numerator.value()}, divisor);
+    Sum result;
+    result += quotient;
+    if (std::isnormal(quotient))
+    {
+        const auto [high, correction] = numerator.components();
+        Sum error;
+        error += std::fma(-quotient, divisor, high);
+        error += correction;
+        result += error.value() / divisor;
+    }
     return result;
 }
+
+double bounded_quotient(const Sum& numerator, double divisor, double bound, int shift = 0)
+{
+    if (bound == 0 || numerator.value() == 0)
+        return 0.;
+    if (shift == 0)
+    {
+        if (numerator.value() / divisor > bound)
+            return bound;
+        return std::min(bound, admitted(quotient_terms(numerator, divisor)));
+    }
+    // The numerator is a gas capacity in a power-of-two volume unit.
+    // Estimate in normal units, then verify the actual physical debit there.
+    int divisor_exponent;
+    const double mantissa = std::frexp(divisor, &divisor_exponent);
+    double amount = std::min(bound, std::scalbn(numerator.value() / mantissa, -shift - divisor_exponent));
+    require(amount > 0, "Bouss admission underflows its positive physical event.");
+    const auto fits = [&](double candidate)
+    {
+        auto margin = numerator;
+        append_scaled_product(margin, -candidate, divisor, shift);
+        return margin.value() >= 0;
+    };
+    while (!fits(amount))
+        amount = std::nextafter(amount, 0.);
+    require(amount > 0, "Bouss admission underflows its positive physical event.");
+    return amount;
+}
+
+int capacity_shift(double volume, double fraction)
+{
+    if (fraction == 0 || volume * fraction >= 0x1p-968)
+        return 0;
+    // Preserve both terms of a small product before testing its strict sign.
+    return -(std::ilogb(volume) + std::ilogb(fraction));
+}
+
 bool gas(SpeciesPhase phase)
 {
     return phase == SpeciesPhase::Dispersed || phase == SpeciesPhase::Resolved;
 }
+
 using RawAmount = std::array<long double, 2>;
-void add_raw(RawAmount& total, long double value)
+
+void append_storage(Sum& sum, long double storage)
 {
-    const auto next = total[0] + value;
-    if (std::abs(total[0]) >= std::abs(value))
-        total[1] += (total[0] - next) + value;
-    else
-        total[1] += (value - next) + total[0];
-    total[0] = next;
+    for (const double part : split_storage(storage))
+        sum += part;
 }
-long double raw_value(const RawAmount& value)
+
+RawAmount stored_parts(const Sum& sum)
 {
-    Sum result;
-    result += value[0];
-    result += value[1];
-    return result.value();
+    const auto [high, correction] = sum.components();
+    return {high, correction};
 }
+
+void append_heat_terms(std::vector<long double>& events, const Sum& heat)
+{
+    const auto [high, correction] = heat.components();
+    events.push_back(high);
+    if (correction != 0)
+        events.push_back(correction);
+}
+
 std::vector<double> flattened(const CellSpeciesState& state)
 {
     auto result = state.amounts;
@@ -99,53 +166,121 @@ void validate_raw_stock(const ReactionAdvance& advance)
     for (std::size_t i = 0; i < represented.size(); ++i)
     {
         const auto& parts = advance.localReceipt.postSourceAmounts[i];
-        const auto amount = raw_value(parts);
+        const auto amount = storage_sum(parts).value();
         require(std::isfinite(parts[0]) && std::isfinite(parts[1]) && amount >= 0 && narrow(amount) == represented[i],
             "Bouss raw post-chemistry stock does not project to its actual state.");
     }
 }
 Sum volume_margin(const SpeciesCatalog& catalog, const BoussReferenceVolume& volumes, const CellSpeciesState& state,
-    long double capacity)
+    const Sum& capacity, int shift, const std::vector<RawAmount>* raw = nullptr)
 {
-    Sum margin;
-    margin += capacity;
-    for (std::size_t s = 0; s < catalog.species().size(); ++s)
+    Sum margin = capacity;
+    // A full normal-range capacity can still be crossed by a separate
+    // represented species stock whose occupied-volume product loses its
+    // residual below binary64. Lift such products before testing the sign.
+    constexpr int subnormal_shift = std::numeric_limits<double>::max_exponent - 2;
+    Sum subnormal_balance;
+    bool unresolved_debit = false;
+    const auto append = [&](double amount, double molarVolume)
+    {
+        if (shift == 0 && amount != 0 && molarVolume > 0 && std::abs(amount * molarVolume) < 0x1p-968)
+        {
+            Sum term;
+            append_scaled_product(term, -amount, molarVolume, subnormal_shift);
+            unresolved_debit |= amount > 0 && term.value() == 0;
+            subnormal_balance.append(term);
+        }
+        else
+            append_scaled_product(margin, -amount, molarVolume, shift);
+    };
+    const std::size_t count = catalog.species().size();
+    const auto withdraw = [&](std::size_t species, std::size_t slot, double amount)
+    {
+        const double molarVolume = volumes.gasMolarVolumes[species];
+        if (raw)
+        {
+            const auto stock = storage_sum(raw->at(slot));
+            // Recenter before scaling so a canceled high part cannot overflow.
+            const double center = stock.value();
+            auto low = stock;
+            low += -center;
+            append(center, molarVolume);
+            append(low.value(), molarVolume);
+            return center > 0 && molarVolume > 0;
+        }
+        append(amount, molarVolume);
+        return amount > 0 && molarVolume > 0;
+    };
+    bool occupied = false;
+    for (std::size_t s = 0; s < count; ++s)
     {
         const auto id = catalog.species()[s].id;
-        margin +=
-            -static_cast<long double>(state.amount(catalog, id, SpeciesPhase::Resolved)) * volumes.gasMolarVolumes[s];
-        margin +=
-            -static_cast<long double>(state.amount(catalog, id, SpeciesPhase::Dispersed)) * volumes.gasMolarVolumes[s];
-        for (const auto& population : state.dispersedPopulations)
-            margin += -static_cast<long double>(population.amounts[s]) * volumes.gasMolarVolumes[s];
+        for (const auto phase : {SpeciesPhase::Resolved, SpeciesPhase::Dispersed})
+            occupied |= withdraw(s, static_cast<std::size_t>(phase) * count + s, state.amount(catalog, id, phase));
+        for (std::size_t p = 0; p < state.dispersedPopulations.size(); ++p)
+            occupied |= withdraw(s, state.amounts.size() + p * count + s, state.dispersedPopulations[p].amounts[s]);
     }
+    if (subnormal_balance.value() != 0 || unresolved_debit)
+    {
+        const double center = margin.value();
+        const double scaled = std::scalbn(center, subnormal_shift);
+        if (std::isfinite(scaled))
+        {
+            margin += -center;
+            subnormal_balance += scaled;
+            subnormal_balance += std::scalbn(margin.value(), subnormal_shift);
+            const double checked = subnormal_balance.value();
+            double amount = std::scalbn(checked, -subnormal_shift);
+            if (amount == 0 && (checked < 0 || (checked == 0 && unresolved_debit)))
+                amount = -std::numeric_limits<double>::denorm_min();
+            else if (amount > 0 && std::scalbn(amount, subnormal_shift) > checked)
+                amount = std::nextafter(amount, 0.);
+            margin = {};
+            if (std::isnormal(amount))
+                for (const double part : subnormal_balance.components())
+                    margin += std::scalbn(part, -subnormal_shift);
+            else
+                margin += amount;
+        }
+        else
+            for (const double part : subnormal_balance.components())
+                margin += std::scalbn(part, -subnormal_shift);
+    }
+    if (capacity.value() == 0 && occupied && margin.value() == 0)
+        margin += -std::numeric_limits<double>::denorm_min();
     return margin;
 }
+
 Sum free_volume(const SpeciesCatalog& catalog, const BoussReferenceVolume& volumes, const CellSpeciesState& state,
-    long double capacity)
+    const Sum& capacity, int shift)
 {
-    auto margin = volume_margin(catalog, volumes, state, capacity);
+    auto margin = volume_margin(catalog, volumes, state, capacity, shift);
     require(margin.value() >= 0, "Actual Bouss gas inventory exceeds shared scalar capacity.");
     return margin;
 }
-void debit_gas_budget(
-    Sum& margin, const SpeciesCatalog& catalog, const BoussReferenceVolume& volumes, const ReactionAdvance& advance)
+
+Sum raw_free_volume(const SpeciesCatalog& catalog, const BoussReferenceVolume& volumes, const ReactionAdvance& advance,
+    const Sum& capacity, int shift)
 {
-    for (const auto& change : advance.localReceipt.chemicalChanges)
-        if (gas(change.phase))
-            margin += -change.moles * volumes.gasMolarVolumes[catalog.index(change.species)];
-    for (const auto& change : advance.ledger.externalTransfers)
-        if (gas(change.phase))
-            margin += -static_cast<long double>(change.moles) * volumes.gasMolarVolumes[catalog.index(change.species)];
+    auto margin =
+        volume_margin(catalog, volumes, advance.state, capacity, shift, &advance.localReceipt.postSourceAmounts);
     require(margin.value() >= 0, "Actual source events exceed Bouss gas capacity, including sub-ULP material events.");
+    return margin;
 }
+
 void append_heat(std::vector<long double>& events, const ReactionAdvance& advance)
 {
+    const auto append = [&](long double storage)
+    {
+        Sum heat;
+        append_storage(heat, storage);
+        append_heat_terms(events, heat);
+    };
     for (const auto part : advance.localReceipt.externalHeat)
-        events.push_back(part);
+        append(part);
     for (const auto& value : advance.localReceipt.reactionHeatContributions)
         for (const auto part : value)
-            events.push_back(part);
+            append(part);
     for (const auto& transfer : advance.ledger.externalTransfers)
         events.push_back(transfer.energy);
 }
@@ -161,15 +296,17 @@ void combine(ReactionAdvance& first, const ReactionAdvance& second, const Specie
     {
         // Keep earlier sub-ULP material while appending the next kernel's actual
         // event delta: its raw final stock minus its actual rounded input.
-        add_raw(rawEndpoint[i], second.localReceipt.postSourceAmounts[i][0]);
-        add_raw(rawEndpoint[i], second.localReceipt.postSourceAmounts[i][1]);
-        add_raw(rawEndpoint[i], -static_cast<long double>(input[i]));
+        auto delta = storage_sum(second.localReceipt.postSourceAmounts[i]);
+        delta += -input[i];
+        auto endpoint = storage_sum(rawEndpoint[i]);
+        endpoint.append(delta);
+        rawEndpoint[i] = stored_parts(endpoint);
     }
     first.state = second.state;
     std::size_t slot = 0;
     const auto publish = [&](double& value)
     {
-        const auto amount = raw_value(rawEndpoint[slot++]);
+        const auto amount = storage_sum(rawEndpoint[slot++]).value();
         require(std::isfinite(amount) && amount >= 0, "Admitted chemistry overdraws raw prior stock.");
         value = narrow(amount);
     };
@@ -197,12 +334,13 @@ void combine(ReactionAdvance& first, const ReactionAdvance& second, const Specie
             narrow(add(first.ledger.forwardReactionExtents[r], second.ledger.forwardReactionExtents[r]));
         first.ledger.reverseReactionExtents[r] =
             narrow(add(first.ledger.reverseReactionExtents[r], second.ledger.reverseReactionExtents[r]));
-        for (const auto part : second.localReceipt.reactionHeatContributions[r])
-            add_raw(first.localReceipt.reactionHeatContributions[r], part);
+        auto heat = storage_sum(first.localReceipt.reactionHeatContributions[r]);
+        heat.append(storage_sum(second.localReceipt.reactionHeatContributions[r]));
+        first.localReceipt.reactionHeatContributions[r] = stored_parts(heat);
     }
     std::map<Key, Sum> changes;
     for (const auto& entry : first.localReceipt.chemicalChanges)
-        changes[{entry.species, entry.phase, entry.population}] += entry.moles;
+        append_storage(changes[{entry.species, entry.phase, entry.population}], entry.moles);
     std::fill(first.ledger.chemicalChange.amounts.begin(), first.ledger.chemicalChange.amounts.end(), 0);
     for (auto& population : first.ledger.chemicalChange.dispersedPopulations)
         std::fill(population.amounts.begin(), population.amounts.end(), 0);
@@ -224,7 +362,7 @@ void combine(ReactionAdvance& first, const ReactionAdvance& second, const Specie
     Sum reactionHeat;
     for (const auto& value : first.localReceipt.reactionHeatContributions)
         for (const auto part : value)
-            reactionHeat += part;
+            append_storage(reactionHeat, part);
     first.ledger.reactionHeat = narrow(reactionHeat.value());
     first.ledger.substeps += second.ledger.substeps;
     first.ledger.retries += second.ledger.retries;
@@ -261,8 +399,8 @@ std::vector<BubbleGasPhysics::PopulationNumberState> advance_numbers(const Speci
         require(index.contains(event.population) && nonnegative(event.births) && nonnegative(event.deaths),
             "Bouss population event is invalid.");
         const auto p = index.at(event.population);
-        margins[p] += -static_cast<long double>(event.deaths); // Never borrow births.
-        endpoints[p] += -static_cast<long double>(event.deaths);
+        margins[p] += -event.deaths; // Never borrow births.
+        endpoints[p] += -event.deaths;
         endpoints[p] += event.births;
     }
     for (std::size_t p = 0; p < initial.size(); ++p)
@@ -403,13 +541,12 @@ double bouss_gas_volume(
     for (std::size_t s = 0; s < catalog.species().size(); ++s)
     {
         const auto id = catalog.species()[s].id;
-        value += static_cast<long double>(state.phase_amount(catalog, id, SpeciesPhase::Resolved)) *
-                 volumes.gasMolarVolumes.at(s);
-        // Avoid aggregating rounded phase_amount for independently retained named bins.
-        value +=
-            static_cast<long double>(state.amount(catalog, id, SpeciesPhase::Dispersed)) * volumes.gasMolarVolumes[s];
+        const double molarVolume = volumes.gasMolarVolumes[s];
+        append_product(value, state.amount(catalog, id, SpeciesPhase::Resolved), molarVolume);
+        // Avoid aggregating a rounded total across independently retained named bins.
+        append_product(value, state.amount(catalog, id, SpeciesPhase::Dispersed), molarVolume);
         for (const auto& p : state.dispersedPopulations)
-            value += static_cast<long double>(p.amounts[s]) * volumes.gasMolarVolumes[s];
+            append_product(value, p.amounts[s], molarVolume);
     }
     return narrow(value.value());
 }
@@ -423,8 +560,8 @@ double bouss_liquid_volume(
     Sum value;
     for (const auto& species : catalog.species())
         for (const auto phase : {SpeciesPhase::Liquid, SpeciesPhase::Dissolved})
-            value += static_cast<long double>(state.amount(catalog, species.id, phase)) * species.molarMass /
-                     volumes.liquidDensity;
+            value.append(
+                product_terms({state.amount(catalog, species.id, phase), species.molarMass}, volumes.liquidDensity));
     return narrow(value.value());
 }
 BubbleGasPhysics::MultispeciesPopulationResult advance_bouss_population_exchange(const SpeciesCatalog& catalog,
@@ -451,17 +588,19 @@ BubbleGasPhysics::MultispeciesPopulationResult advance_bouss_population_exchange
     validate_bouss_reference(transferMechanism, volumes);
     require(positive(environment.bulkVolume) && nonnegative(alphaMaximum) && alphaMaximum < 1,
         "Bouss population packet requires a finite reference volume/capacity.");
-    auto capacity =
-        free_volume(catalog, volumes, initial, static_cast<long double>(environment.bulkVolume) * alphaMaximum);
+    Sum capacity;
+    const int volume_shift = capacity_shift(environment.bulkVolume, alphaMaximum);
+    append_scaled_product(capacity, environment.bulkVolume, alphaMaximum, volume_shift);
+    (void) free_volume(catalog, volumes, initial, capacity, volume_shift);
     const auto material = advance_reactions(transferMechanism, initial, environment, 0, input);
-    debit_gas_budget(capacity, catalog, volumes, material);
+    (void) raw_free_volume(catalog, volumes, material, capacity, volume_shift);
     auto acceptedNumbers = advance_numbers(catalog, initial, material.state, numbers, packet.numberEvents);
     std::vector<Sum> changes(numbers.size());
     for (const auto& event : packet.numberEvents)
         for (std::size_t p = 0; p < numbers.size(); ++p)
             if (numbers[p].population == event.population)
             {
-                changes[p] += -static_cast<long double>(event.deaths);
+                changes[p] += -event.deaths;
                 changes[p] += event.births;
             }
     std::vector<double> numberChanges;
@@ -470,22 +609,11 @@ BubbleGasPhysics::MultispeciesPopulationResult advance_bouss_population_exchange
     // Requires the separately owned field raw-count receipt API. Feed every
     // original signed event before a reporting sum can erase a small remainder.
     std::vector<BubbleGasPhysics::PopulationNumberChangeReceipt> rawChanges(numbers.size());
-    const auto add = [](auto& sum, long double value)
+    for (std::size_t p = 0; p < numbers.size(); ++p)
     {
-        const auto next = sum.high + value;
-        if (std::abs(sum.high) >= std::abs(value))
-            sum.correction += (sum.high - next) + value;
-        else
-            sum.correction += (value - next) + sum.high;
-        sum.high = next;
-    };
-    for (const auto& event : packet.numberEvents)
-        for (std::size_t p = 0; p < numbers.size(); ++p)
-            if (numbers[p].population == event.population)
-            {
-                add(rawChanges[p], -static_cast<long double>(event.deaths));
-                add(rawChanges[p], event.births);
-            }
+        const auto [high, correction] = changes[p].components();
+        rawChanges[p] = {high, correction};
+    }
     return {
         material.state, std::move(acceptedNumbers), material.ledger, std::move(numberChanges), std::move(rawChanges)};
 }
@@ -515,8 +643,10 @@ BoussSourceAdvance advance_bouss_sources(const ReactionMechanism& mechanism, con
     require(positive(duration) && positive(environment.bulkVolume) && nonnegative(alphaMaximum) && alphaMaximum < 1,
         "Bouss admission needs positive duration/reference CV and a valid scalar capacity.");
     const auto& catalog = mechanism.catalog();
-    const long double capacity = static_cast<long double>(environment.bulkVolume) * alphaMaximum;
-    auto capacityMargin = free_volume(catalog, volumes, initial, capacity);
+    Sum capacity;
+    const int volume_shift = capacity_shift(environment.bulkVolume, alphaMaximum);
+    append_scaled_product(capacity, environment.bulkVolume, alphaMaximum, volume_shift);
+    (void) free_volume(catalog, volumes, initial, capacity, volume_shift);
     (void) advance_numbers(catalog, initial, initial, numbers, {}); // Validate before any supplied callback.
 
     BoussSourceAdvance result;
@@ -524,8 +654,9 @@ BoussSourceAdvance advance_bouss_sources(const ReactionMechanism& mechanism, con
     append_heat(result.thermalContributions, result.chemistry);
     validate_raw_stock(result.chemistry);
     auto state = result.chemistry.state;
-    debit_gas_budget(capacityMargin, catalog, volumes, result.chemistry); // Actual source never receives scaling.
-    (void) free_volume(catalog, volumes, state, capacity);
+    auto capacityMargin = raw_free_volume(catalog, volumes, result.chemistry, capacity, volume_shift);
+    // The actual source is admitted without scaling.
+    (void) free_volume(catalog, volumes, state, capacity, volume_shift);
     // Chemistry is one preceding atomic stage. All constitutively admitted gas
     // requests and vapor then share one donor reservation seeded from its actual
     // accepted endpoint. No admitted request/vapor credit funds another outgoing
@@ -538,16 +669,14 @@ BoussSourceAdvance advance_bouss_sources(const ReactionMechanism& mechanism, con
             const auto phase = static_cast<SpeciesPhase>(p);
             const auto& parts =
                 result.chemistry.localReceipt.postSourceAmounts[raw_index(catalog, state, species.id, phase, {})];
-            donorMargins[{species.id, phase, {}}] += parts[0];
-            donorMargins[{species.id, phase, {}}] += parts[1];
+            donorMargins[{species.id, phase, {}}] = storage_sum(parts);
         }
         for (const auto& population : state.dispersedPopulations)
         {
             const auto& parts =
                 result.chemistry.localReceipt
                     .postSourceAmounts[raw_index(catalog, state, species.id, SpeciesPhase::Dispersed, population.id)];
-            donorMargins[{species.id, SpeciesPhase::Dispersed, population.id}] += parts[0];
-            donorMargins[{species.id, SpeciesPhase::Dispersed, population.id}] += parts[1];
+            donorMargins[{species.id, SpeciesPhase::Dispersed, population.id}] = storage_sum(parts);
         }
     }
     auto admissionEnvironment = environment;
@@ -565,14 +694,12 @@ BoussSourceAdvance advance_bouss_sources(const ReactionMechanism& mechanism, con
             for (const auto& term : reaction.changes)
             {
                 if (gas(term.phase))
-                    gasGrowth += static_cast<long double>(term.coefficient) *
-                                 volumes.gasMolarVolumes[catalog.index(term.species)];
+                    append_product(gasGrowth, term.coefficient, volumes.gasMolarVolumes[catalog.index(term.species)]);
                 if (term.coefficient < 0)
-                    demand[{term.species, term.phase, term.population}] += -static_cast<long double>(term.coefficient);
+                    demand[{term.species, term.phase, term.population}] += -term.coefficient;
             }
             require(gasGrowth.value() > 0, "Only net gas-producing reactions may request Bouss admission.");
-            long double limit = request.moles;
-            limit = std::min(limit, capacityMargin.value() / gasGrowth.value());
+            double limit = bounded_quotient(capacityMargin, gasGrowth.value(), request.moles, volume_shift);
             for (const auto& [key, amount] : demand)
                 limit = std::min(limit, donorMargins.at(key).value() / amount.value());
             double accepted = admitted(limit);
@@ -585,7 +712,7 @@ BoussSourceAdvance advance_bouss_sources(const ReactionMechanism& mechanism, con
                         if (term.coefficient < 0)
                         {
                             auto& margin = margins.at({term.species, term.phase, term.population});
-                            margin += static_cast<long double>(extent) * term.coefficient;
+                            append_product(margin, extent, term.coefficient);
                             require(margin.value() >= 0,
                                 "Admitted gas request exhausts a raw finite donor; event needs a "
                                 "smaller representable extent.");
@@ -606,14 +733,15 @@ BoussSourceAdvance advance_bouss_sources(const ReactionMechanism& mechanism, con
                     ReactionSourceInput input;
                     input.integratedExtents.push_back({request.reaction, extent});
                     auto next = advance_reactions(mechanism, state, admissionEnvironment, duration, input, options);
-                    auto nextCapacity = capacityMargin;
-                    debit_gas_budget(nextCapacity, catalog, volumes, next);
                     auto aggregate = result.chemistry;
                     combine(aggregate, next, catalog);
+                    auto nextCapacity = volume_margin(catalog, volumes, aggregate.state, capacity, volume_shift,
+                        &aggregate.localReceipt.postSourceAmounts);
                     return RequestTrial{std::move(next), std::move(aggregate), std::move(nextCapacity)};
                 };
                 auto trial = preview(accepted);
-                if (volume_margin(catalog, volumes, trial.aggregate.state, capacity).value() < 0)
+                if (trial.capacity.value() < 0 ||
+                    volume_margin(catalog, volumes, trial.aggregate.state, capacity, volume_shift).value() < 0)
                 {
                     // Event-space admission can fit while rounding each stored
                     // product independently crosses the same strict capacity.
@@ -627,7 +755,9 @@ BoussSourceAdvance advance_bouss_sources(const ReactionMechanism& mechanism, con
                         if (middle == low || middle == high)
                             break;
                         auto candidate = preview(middle);
-                        if (volume_margin(catalog, volumes, candidate.aggregate.state, capacity).value() >= 0)
+                        if (candidate.capacity.value() >= 0 &&
+                            volume_margin(catalog, volumes, candidate.aggregate.state, capacity, volume_shift)
+                                    .value() >= 0)
                         {
                             low = middle;
                             feasible = std::move(candidate);
@@ -649,7 +779,7 @@ BoussSourceAdvance advance_bouss_sources(const ReactionMechanism& mechanism, con
                     result.chemistry = std::move(trial.aggregate);
                     state = result.chemistry.state;
                     admissionEnvironment.liquidVolume = bouss_liquid_volume(catalog, volumes, state);
-                    (void) free_volume(catalog, volumes, state, capacity);
+                    (void) free_volume(catalog, volumes, state, capacity, volume_shift);
                 }
             }
             result.admissions.push_back({request.reaction, request.moles, accepted});
@@ -657,19 +787,17 @@ BoussSourceAdvance advance_bouss_sources(const ReactionMechanism& mechanism, con
     }
     Sum thermal;
     for (const auto event : result.thermalContributions)
-        thermal += event;
+        append_storage(thermal, event);
     if (sources.vapor)
     {
         const auto& vapor = *sources.vapor;
         const auto species = catalog.index(vapor.solvent);
         const double molarMass = catalog.species()[species].molarMass;
-        const long double capacityT =
-            static_cast<long double>(environment.bulkVolume) * volumes.thermalDensity * volumes.heatCapacity;
-        const long double delta = environment.temperature - vapor.saturationTemperature;
-        const long double sensible = capacityT * std::abs(delta);
-        const long double latentPerMole = static_cast<long double>(vapor.latentHeat) * molarMass;
-        const long double coolingPerMole =
-            static_cast<long double>(vapor.latentHeat - vapor.sensibleCorrection) * molarMass;
+        const double delta = environment.temperature - vapor.saturationTemperature;
+        const auto sensible =
+            product_terms({environment.bulkVolume, volumes.thermalDensity, volumes.heatCapacity, std::abs(delta)});
+        const double latentPerMole = product({vapor.latentHeat, molarMass});
+        const double coolingPerMole = product({vapor.latentHeat - vapor.sensibleCorrection, molarMass});
         require(vapor.walls.empty() ||
                     (wallHeat && wallHeat->producer &&
                         wallHeat->configurationSignature == bouss_configuration_signature(volumes, sources) &&
@@ -686,10 +814,8 @@ BoussSourceAdvance advance_bouss_sources(const ReactionMechanism& mechanism, con
         const auto& vaporParts =
             result.chemistry.localReceipt
                 .postSourceAmounts[raw_index(catalog, state, vapor.solvent, vapor.vaporPhase, vapor.population)];
-        liquidStock += liquidParts[0];
-        liquidStock += liquidParts[1];
-        vaporStock += vaporParts[0];
-        vaporStock += vaporParts[1];
+        liquidStock = storage_sum(liquidParts);
+        vaporStock = storage_sum(vaporParts);
         auto& liquidDonor = donorMargins.at({vapor.solvent, SpeciesPhase::Liquid, {}});
         auto& vaporDonor = donorMargins.at({vapor.solvent, vapor.vaporPhase, vapor.population});
         const auto transfer = [&](bool evaporation, double amount)
@@ -697,58 +823,60 @@ BoussSourceAdvance advance_bouss_sources(const ReactionMechanism& mechanism, con
             if (amount == 0)
                 return;
             auto& margin = evaporation ? liquidDonor : vaporDonor;
-            margin += -static_cast<long double>(amount);
+            margin += -amount;
             require(margin.value() >= 0, "Combined admitted vapor proposals overdraw the raw donor margin.");
-            liquidStock += (evaporation ? -1.0L : 1.0L) * amount;
-            vaporStock += (evaporation ? 1.0L : -1.0L) * amount;
-            capacityMargin += (evaporation ? -1.0L : 1.0L) * amount * volumes.gasMolarVolumes[species];
+            const double sign = evaporation ? -1. : 1.;
+            liquidStock += sign * amount;
+            vaporStock += -sign * amount;
+            append_scaled_product(capacityMargin, sign * amount, volumes.gasMolarVolumes[species], volume_shift);
             require(liquidStock.value() >= 0 && vaporStock.value() >= 0 && capacityMargin.value() >= 0,
                 "Combined vapor material/capacity endpoint is infeasible.");
             result.transfers.push_back({vapor.solvent, evaporation ? SpeciesPhase::Liquid : vapor.vaporPhase,
                 evaporation ? vapor.vaporPhase : SpeciesPhase::Liquid, evaporation ? "" : vapor.population,
                 evaporation ? vapor.population : "", amount});
-            const long double sign = evaporation ? -1 : 1;
-            const long double latent = sign * amount * molarMass * vapor.latentHeat;
-            const long double correction = -sign * amount * molarMass * vapor.sensibleCorrection;
-            latentEnergy += latent;
-            sensibleEnergy += correction;
-            result.vapor.thermalContributions.push_back(latent);
-            result.vapor.thermalContributions.push_back(correction);
-            result.thermalContributions.push_back(latent);
-            result.thermalContributions.push_back(correction);
-            thermal += latent;
-            thermal += correction;
+            const auto latent = product_terms({sign, amount, molarMass, vapor.latentHeat});
+            const auto correction = product_terms({-sign, amount, molarMass, vapor.sensibleCorrection});
+            latentEnergy.append(latent);
+            sensibleEnergy.append(correction);
+            append_heat_terms(result.vapor.thermalContributions, latent);
+            append_heat_terms(result.vapor.thermalContributions, correction);
+            append_heat_terms(result.thermalContributions, latent);
+            append_heat_terms(result.thermalContributions, correction);
+            thermal.append(latent);
+            thermal.append(correction);
         };
         // Condensation reserves only the actual pre-admission vapor. Its incoming
         // liquid is deliberately not credited to the shared outgoing solvent margin.
         if (vapor.bulkEnabled && delta < 0)
         {
-            const long double requested = sensible * duration / vapor.timeScale / latentPerMole;
-            require(std::isfinite(requested), "Bouss condensation request overflows.");
+            const auto requested = product_terms({sensible.value(), duration}, vapor.timeScale,
+                std::numeric_limits<double>::epsilon() * 128, latentPerMole);
             // Accepted source heating already spends the initial subcooling.
             // Preserve raw channels so a small remaining budget survives large
             // canceling heats. Cooling cannot enlarge the constitutive request.
-            Sum subcooling;
-            subcooling += sensible;
+            auto subcooling = sensible;
             for (const auto event : result.thermalContributions)
-                subcooling += -event;
-            const auto available = std::clamp(subcooling.value(), 0.0L, sensible);
-            const long double limit = std::min({requested, vaporDonor.value(),
-                static_cast<long double>(state.amount(catalog, vapor.solvent, vapor.vaporPhase, vapor.population)),
-                available / coolingPerMole});
-            result.vapor.requestedCondensation = narrow(requested);
-            result.vapor.condensation = admitted(limit);
+                for (const double part : split_storage(event))
+                    subcooling += -part;
+            if (subcooling.value() < 0)
+                subcooling = {};
+            else if (subcooling.value() >= sensible.value() && thermal.value() <= 0)
+                subcooling = sensible;
+            const double limit = std::min({admitted(requested), vaporDonor.value(),
+                state.amount(catalog, vapor.solvent, vapor.vaporPhase, vapor.population)});
+            result.vapor.requestedCondensation = narrow(requested.value());
+            result.vapor.condensation = bounded_quotient(subcooling, coolingPerMole, limit);
             transfer(false, result.vapor.condensation);
         }
         std::vector<BoussEvaporationAdmission> proposals;
         Sum requestedMoles, allocatedWallHeat;
         if (vapor.bulkEnabled && delta > 0)
         {
-            const auto request = sensible * duration / vapor.timeScale / latentPerMole;
-            require(std::isfinite(request), "Bouss bulk evaporation request overflows.");
+            const auto request = product_terms({sensible.value(), duration}, vapor.timeScale,
+                std::numeric_limits<double>::epsilon() * 128, latentPerMole);
             // The bulk constitutive request cannot spend more than its own
             // initial sensible superheat, even when wall heat is also present.
-            const double requested = admitted(std::min(request, sensible / coolingPerMole));
+            const double requested = bounded_quotient(sensible, coolingPerMole, admitted(request));
             proposals.push_back({false, {}, 0, requested});
             requestedMoles += requested;
         }
@@ -759,49 +887,51 @@ BoussSourceAdvance advance_bouss_sources(const ReactionMechanism& mechanism, con
                     packet.wall < vapor.walls.size() && std::isfinite(packet.inwardEnergy) && packet.inwardEnergy >= 0,
                     "Malformed certified wall heat event.");
                 const auto& binding = vapor.walls[packet.wall];
-                const long double allocated = packet.inwardEnergy * binding.evaporationFraction;
-                const auto requested = admitted(allocated / latentPerMole);
-                proposals.push_back(
-                    {true, binding.patch, packet.geometryFace, requested, 0, packet.inwardEnergy, allocated});
+                Sum allocated;
+                for (const double part : split_storage(packet.inwardEnergy))
+                    append_product(allocated, part, binding.evaporationFraction);
+                const auto requested = admitted(quotient_terms(allocated, latentPerMole));
+                proposals.push_back({true, binding.patch, packet.geometryFace, requested, 0,
+                    narrow(static_cast<double>(packet.inwardEnergy)), allocated.value()});
                 requestedMoles += requested;
-                allocatedWallHeat += allocated;
+                allocatedWallHeat.append(allocated);
             }
-        long double scale = 1, admittedTotal = requestedMoles.value();
+        double scale = 1, admittedTotal = requestedMoles.value();
         if (requestedMoles.value() > 0)
         {
-            scale = std::min(scale, liquidDonor.value() / requestedMoles.value());
-            scale =
-                std::min(scale, static_cast<long double>(state.amount(catalog, vapor.solvent, SpeciesPhase::Liquid)) /
-                                    requestedMoles.value());
-            scale =
-                std::min(scale, capacityMargin.value() / (requestedMoles.value() * volumes.gasMolarVolumes[species]));
-            const long double superheat = delta > 0 ? sensible : 0;
-            // Wall latent allowance is delivered by that SAME boundary owner;
-            // this packet is never added again to the thermal source.
-            const auto available =
-                std::max(0.0L, superheat + std::min(0.0L, thermal.value()) + allocatedWallHeat.value());
-            scale = std::min(scale, available / (requestedMoles.value() * coolingPerMole));
+            Sum available;
+            if (delta > 0)
+                available.append(sensible);
+            if (thermal.value() < 0)
+                available.append(thermal);
+            // The boundary owner delivers the wall allowance once.
+            available.append(allocatedWallHeat);
+            if (available.value() < 0)
+                available = {};
             admittedTotal = std::min({requestedMoles.value(), liquidDonor.value(),
-                static_cast<long double>(state.amount(catalog, vapor.solvent, SpeciesPhase::Liquid)),
-                capacityMargin.value() / volumes.gasMolarVolumes[species], available / coolingPerMole});
+                state.amount(catalog, vapor.solvent, SpeciesPhase::Liquid)});
+            admittedTotal =
+                bounded_quotient(capacityMargin, volumes.gasMolarVolumes[species], admittedTotal, volume_shift);
+            admittedTotal = bounded_quotient(available, coolingPerMole, admittedTotal);
+            scale = admittedTotal / requestedMoles.value();
         }
         require(std::isfinite(scale) && scale >= 0 && scale <= 1, "Invalid joint wall/bulk admission scale.");
         const auto fits_evaporation = [&](double amount)
         {
             auto nextCapacity = capacityMargin;
-            nextCapacity += -static_cast<long double>(amount) * volumes.gasMolarVolumes[species];
+            append_scaled_product(nextCapacity, -amount, volumes.gasMolarVolumes[species], volume_shift);
             auto nextVapor = vaporStock;
             nextVapor += amount;
             auto represented = state;
             represented.set_amount(
                 catalog, vapor.solvent, vapor.vaporPhase, narrow(nextVapor.value()), vapor.population);
-            return nextCapacity.value() >= 0 && volume_margin(catalog, volumes, represented, capacity).value() >= 0;
+            return nextCapacity.value() >= 0 &&
+                   volume_margin(catalog, volumes, represented, capacity, volume_shift).value() >= 0;
         };
         for (auto& proposal : proposals)
         {
-            proposal.admittedMoles = proposals.size() == 1
-                                         ? admitted(admittedTotal)
-                                         : admitted(static_cast<long double>(proposal.requestedMoles) * scale);
+            proposal.admittedMoles = proposals.size() == 1 ? admitted(admittedTotal)
+                                                           : admitted(product_terms({proposal.requestedMoles, scale}));
             if (!fits_evaporation(proposal.admittedMoles))
             {
                 // As for gas requests, admit only an extent whose raw event and
@@ -832,7 +962,7 @@ BoussSourceAdvance advance_bouss_sources(const ReactionMechanism& mechanism, con
         state.set_amount(catalog, vapor.solvent, vapor.vaporPhase, narrow(vaporStock.value()), vapor.population);
     }
     state.validate(catalog);
-    (void) free_volume(catalog, volumes, state, capacity);
+    (void) free_volume(catalog, volumes, state, capacity, volume_shift);
     const ReactionContext transported{catalog, initial, environment};
     if (sources.populationEvents)
         result.numberEvents = sources.populationEvents({transported, state, numbers, result.admissions, result.vapor});

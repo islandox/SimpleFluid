@@ -293,7 +293,8 @@ struct ReactionCompartmentChange
 
 /** Local composition receipt from the kernel's actual accepted sums.
  * These channels precede double reporting: do not reconstruct them from reactionExtents.
- * chemicalChanges contains only nonzero entries in state phase/catalog/population order.
+ * chemicalChanges contains only nonzero terms in state phase/catalog/population order.
+ * A compartment can contribute two terms. Replay both, in order, into the same accumulator.
  * Heat channels retain high and correction separately, including when long double equals double.
  * reactionHeatContributions is in mechanism order and contains accepted extent * heatPerExtent.
  * External material/energy/momentum packets retain their individual ledger.externalTransfers records.
