@@ -15,6 +15,9 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
   get_filename_component(TEST_NAME "${TEST_SRC}" NAME_WE)
   add_executable(${TEST_NAME} "${TEST_SRC}")
   target_link_libraries(${TEST_NAME} SimpleFluid::Solvers GTest::gtest_main)
+  if(TEST_NAME STREQUAL "testLowMachQbmmCelata2007Slip")
+    target_sources(${TEST_NAME} PRIVATE Celata2007EqmomSlipTests.cc)
+  endif()
   if(TEST_NAME STREQUAL "testLowMachFaceTransportAdapter")
     # Exercise the private adapter directly without exporting it from the DSO.
     target_sources(${TEST_NAME} PRIVATE ../details/LowMachFaceTransportAdapter.cc)
@@ -100,6 +103,8 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
     simplefluid_discover_tests(${TEST_NAME}
       PROPERTIES LABELS "qbmm\;eqmom\;ale\;restart\;low_mach\;conservation"
         ENVIRONMENT "SIMPLEFLUID_EQMOM_E5_EXPECTED_RANKS=1")
+  elseif(TEST_NAME STREQUAL "testLowMachQbmmCelata2007Slip")
+    simplefluid_discover_tests(${TEST_NAME} PROPERTIES LABELS "qbmm\;eqmom\;low_mach\;slip")
   elseif(TEST_NAME STREQUAL "testLowMachEqmomTransport")
     simplefluid_discover_tests(${TEST_NAME}
       PROPERTIES LABELS "qbmm\;eqmom\;low_mach\;conservation"
@@ -197,6 +202,9 @@ endforeach()
 
 # Packed family transport on native overlap maps.
 foreach(ranks IN ITEMS 2 4)
+    simplefluid_add_mpi_test(NAME "LowMachQbmmCelata2007Slip_${ranks}procs"
+        TARGET testLowMachQbmmCelata2007Slip PROCS "${ranks}"
+        LABELS "mpi;low_mach;qbmm;eqmom;slip;empty_rank" TIMEOUT 180)
     set(test "LowMachEqmomPlanarALEAndRestart_${ranks}procs")
     simplefluid_add_mpi_test(NAME "${test}" TARGET testLowMachEqmomPlanarALEAndRestart PROCS "${ranks}"
         LABELS "mpi;low_mach;eqmom;ale;restart;qbmm;conservation;empty_rank" TIMEOUT 180)

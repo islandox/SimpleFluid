@@ -394,6 +394,33 @@ The refinement case varies the flow step and the chemistry substep independently
 
 ## Q6 supplied slip, force and constitutive contracts
 
+`solvers/LowMachQbmmCelata2007Slip.hh` provides an opt-in Celata2007 provider.
+`make_celata2007_qbmm_node_slip_law` supplies the native kinetic callback. Copy
+its metadata into the family schema and use an identity and revision that bind
+the caller's property and gravity inputs. The optional body-force binding
+requires the reacting controller's acceleration to match the supplied gravity.
+The node law uses the bulk-liquid concentration and catalog molar masses for
+liquid density, and uses each atom's physical spherical diameter and mass for
+gas density. The capillary trace also certifies the diameter against the node's
+area and density. Liquid viscosity and surface tension are supplied explicitly.
+
+`evaluate_celata2007_qbmm_family_slip` and `populate_celata2007_qbmm_family_drift`
+use the gas EOS volume and total mass. The equivalent radius is the sphere
+radius of the mean bubble volume by default. `SauterMean` uses three times the
+family volume divided by its quadrature area. The collective populator updates
+one family slot in a caller-owned `SuppliedPhaseSlip` state after validation on
+all ranks. It returns raw terminal diagnostics. `ZeroNormalAtImpermeableWalls`
+projects the drift stored in the state onto the common wall tangent space. An
+oblique projection that cannot satisfy the stored exact wall constraints gives
+zero drift in that cell.
+
+All closures use the existing Celata rise solve and SI gravity. A vacant
+family or zero buoyancy gives zero velocity. An occupied sphere with nonzero
+gravity reports the combined experimental diameter, Reynolds and Eotvos
+range. `RejectOutside` enforces that range. At zero gravity the node metadata
+retains the diameter as a report-only range, and no experimental gate is
+applied. The standalone node evaluator returns the full correlation diagnostics.
+
 The default `Velocity::SharedCarrier` (also named `ZeroSlip`) requires zero drift.
 Set `Options::qbmm_model.velocity` to `QbmmModelOptions::Velocity::SuppliedPhaseSlip`
 and initialize `CellState::drift_velocity` in m/s, in physical phase order. The field is

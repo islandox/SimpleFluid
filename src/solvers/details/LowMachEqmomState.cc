@@ -310,8 +310,8 @@ EqmomRecoveredCell recover_eqmom_cell(const EqmomTransportFieldState& fields, co
     if (thermal.capillary)
     {
         for (const auto& p : thermal.capillary->points)
-            result.samples.push_back(
-                {p.sample, p.node.radius_m, p.node.volume_m3, p.node.internal_energy_J, p.node.absolute_pressure_pa});
+            result.samples.push_back({p.sample, p.node.radius_m, p.node.volume_m3, p.node.internal_energy_J,
+                p.node.absolute_pressure_pa, thermal.temperature});
     }
     else
     {
@@ -323,8 +323,8 @@ EqmomRecoveredCell recover_eqmom_cell(const EqmomTransportFieldState& fields, co
                         (std::abs(energy) > 0 || !(std::abs(thermal.ordinary.internal_energy) > 0)),
                 "EQMOM transport sample energy or volume is unrepresentable.");
             constexpr double sphere_factor = (4. / 3.) * std::numbers::pi;
-            result.samples.push_back(
-                {p, std::cbrt(volume) / std::cbrt(sphere_factor), volume, energy, cell.carrier_pressure_pa});
+            result.samples.push_back({p, std::cbrt(volume) / std::cbrt(sphere_factor), volume, energy,
+                cell.carrier_pressure_pa, thermal.temperature});
         }
     }
     return result;
