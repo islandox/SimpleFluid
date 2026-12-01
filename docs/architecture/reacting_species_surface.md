@@ -40,11 +40,14 @@ before narrowing; subtracting rounded gross production/consumption cannot recove
 small net changes. Gross reports remain provenance. Cumulative species net history
 also uses signed accepted events independently of its gross reports.
 
-Local accumulation retains the reaction kernel's `long double` receipt precision;
-public packets and MPI reductions retain their supported scalar representation.
-This is not an exact-arithmetic claim across arbitrary event magnitudes or MPI
-cancellation. Nonfinite or unrepresentable required packets reject rather than
-being silently removed.
+Public and raw receipt fields keep their `long double` types and existing
+two-part storage where declared. Local accumulation uses compensated binary64
+arithmetic through `CompensatedSum<double>` and the private
+`Binary64Arithmetic` helpers. Readers check and split wide storage before
+accumulating it. Public packets and MPI reductions use their supported scalar
+representation. Cancellation across arbitrary event magnitudes or ranks can
+still lose precision. The solver rejects nonfinite or unrepresentable required
+packets.
 
 Only accepted physical Resolved/Dispersed escape packets enter the headspace or
 vent. Dissolved outflow is a separate physical sink and contributes to solution
@@ -85,10 +88,10 @@ carried-transfer budgets are unchanged. This selection uses the catalog, not the
 current amounts: a permitted slot still participates when zero or when its ledger
 row is absent. Physical fields and receipt histories remain unchanged.
 
-Only retained signed compartment and solution-subset entries have an auxiliary
-`long double` allowance. Largest-residual diagnostics still use the original
-catalog/compartment ordinal, not a packed array index. No current-value array is
-materialized.
+The ALE snapshot stores an auxiliary `double` cancellation allowance for each
+retained signed compartment and solution-subset entry. Largest-residual
+diagnostics use the original catalog and compartment ordinals. The solver
+compares current values as it visits them.
 
 The first corrector consumes the accepted reference; a subsequent corrector
 consumes its predecessor. As each slot is visited, the solver compares it

@@ -392,7 +392,7 @@ std::array<double, channels> values(
         shape.H3, energy};
 }
 
-// Independent dense long-double elimination of the four-cell backward-Euler equations.
+// Independent dense elimination of the four-cell backward-Euler equations.
 std::vector<double> solve(std::vector<double> matrix, std::vector<double> rhs)
 {
     const auto n = rhs.size();

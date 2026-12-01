@@ -90,7 +90,8 @@ composition and mass before receipts accumulate, so opposite selective transfers
 in the check.
 
 The kernel reserves all internal species donors and original atom counts before adding products.
-Donor margins and endpoint receipts use the reacting code's compensated long-double summation.
+The kernel computes donor margins and endpoint receipts with compensated binary64 sums.
+Public receipt fields retain their existing `long double` storage types.
 Each original stock seeds its accumulator. A negative compensated remainder rejects the batch,
 including when a small prior withdrawal is below the precision of the rounded gross count.
 The checks and signed diagnostics use the retained event contributions. For a count depletion
@@ -263,8 +264,9 @@ candidate. Exhausting the linear iteration budget rejects the preview.
 species, H0, H2, H3, and energy rates used in the balance. Multiply a rate by the trial time
 step for its integrated face packet. With QBMM enabled, only bound physical phases have an
 engaged receipt. Every signed species receipt must meet its family's fixed composition rule.
-A nonzero subnormal donor concentration, face rate, history term or sweep result must agree
-with its extended-precision value to within one binary64 epsilon in relative terms.
+A nonzero subnormal donor concentration, face rate, history term or sweep result must pass
+a relative error check of one binary64 epsilon. The check evaluates the original operands
+at a power-of-two scale before testing the loss from rounding to the subnormal range.
 The reacting controller exposes the same face span through its trial.
 The pre-source endpoint remains available in `Trial::transport_snapshot()`. Each source
 corrector reconstructs its family there and compares successive transported shape
