@@ -231,11 +231,12 @@ void check_conservation(const Problem& problem, const EqmomTransportResult& resu
 
 TEST(LowMachEqmomTransportTest, ClosedRecirculationPreservesContinuousAndEndpointSegments)
 {
-    Problem problem(cartesian({0., 1., 2.}, {0., 1., 2.}), {beta(0., 1.), tail(1.)});
+    Problem problem(cartesian({0., 1., 2.}, {0., 1., 2.}), {beta(.5, 1.), beta(1., 2.), tail(2.)});
     check_ownership(*problem.mesh, 4, 2);
     auto moments = problem.blank();
     problem.uniform(moments, 0, .5);
-    problem.atom(moments, 1, .25, 0.);
+    problem.uniform(moments, 1, .25);
+    problem.atom(moments, 2, .25, 0.);
     for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
         problem.set(c, moments);
 
@@ -264,12 +265,57 @@ TEST(LowMachEqmomTransportTest, ClosedRecirculationPreservesContinuousAndEndpoin
             EXPECT_NEAR(recovered.temperature_K, reference_temperature, 5e-13);
             const auto inverted = invert_eqmom_moments(*result.state.schema,
                 eqmom_unpack_moments(*result.state.schema, cell.number, cell.species_moles, cell.shape));
-            EXPECT_EQ(inverted.segments.at(1).status, EqmomInversionStatus::EndpointDirac);
+            EXPECT_EQ(inverted.segments.at(0).status, EqmomInversionStatus::OneKernel);
+            EXPECT_EQ(inverted.segments.at(1).status, EqmomInversionStatus::OneKernel);
+            EXPECT_EQ(inverted.segments.at(2).status, EqmomInversionStatus::EndpointDirac);
         }
         if (method == Method::Linear)
             EXPECT_EQ(result.euler_stages, 2u);
         if (method == Method::Implicit)
             EXPECT_LE(result.maximum_stored_matrix_residual, 2e-13);
+    }
+}
+
+TEST(LowMachEqmomTransportTest, ClosedMinimumDiracCrossesIntoAnEmptyCell)
+{
+    constexpr double minimum_mass = .5, initial_count = .5, rate = .25, dt = .5;
+    Problem problem(cartesian({0., 1., 2.}, {0., 1., 2.}), {beta(minimum_mass, 1.), tail(1.)});
+    check_ownership(*problem.mesh, 4, 2);
+    const auto empty = problem.blank();
+    auto initial = empty;
+    problem.atom(initial, 0, initial_count, 0.);
+    for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+    {
+        const auto center = problem.mesh->cell_centroid(static_cast<LO>(c));
+        problem.set(c, center.x < 1. && center.y < 1. ? initial : empty);
+    }
+    for (const auto face : problem.carrier.owned_face_ids())
+        problem.flux_between(face, rate, [](const Vector& center) { return center.x < 1.; });
+
+    for (const auto method : methods)
+    {
+        SCOPED_TRACE(static_cast<int>(method));
+        const auto result = problem.advance(method, dt);
+        check_conservation(problem, result);
+        for (std::size_t c = 0; c < result.state.cells.size(); ++c)
+        {
+            const auto center = problem.mesh->cell_centroid(static_cast<LO>(c));
+            const auto& cell = result.state.cells[c];
+            const auto moments = eqmom_unpack_moments(*result.state.schema, cell.number, cell.species_moles, cell.shape);
+            if (center.y > 1.)
+            {
+                EXPECT_EQ(cell.number, 0.);
+                EXPECT_EQ(moments.moments, empty.moments);
+                continue;
+            }
+            EXPECT_GT(cell.number, 0.);
+            EXPECT_LT(cell.number, initial_count);
+            EXPECT_EQ(cell.species_moles.at(0), minimum_mass * cell.number);
+            EXPECT_EQ(moments.segment(*result.state.schema, 0).front(), cell.number);
+            EXPECT_TRUE(std::ranges::all_of(std::span(moments.moments).subspan(1), [](double m) { return m == 0.; }));
+            const auto inverted = invert_eqmom_moments(*result.state.schema, moments);
+            EXPECT_EQ(inverted.segments.at(0).status, EqmomInversionStatus::EndpointDirac);
+        }
     }
 }
 

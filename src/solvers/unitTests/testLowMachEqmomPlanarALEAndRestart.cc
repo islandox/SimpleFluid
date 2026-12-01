@@ -165,9 +165,8 @@ struct Pivots
     }
 };
 
-EqmomSolverCell initial_cell(const EqmomSolverBinding& family, double scale = 1.)
+EqmomSolverCell initial_cell(const EqmomSolverBinding& family, double scale = 1., const Pivots& atoms = {})
 {
-    const Pivots atoms;
     EqmomExpandedMoments moments{std::vector<double>(family.schema->total_moment_width())};
     for (std::size_t i = 0; i < atoms.mass.size(); ++i)
     {
@@ -1232,12 +1231,16 @@ TEST(LowMachEqmomPlanarALEAndRestartTest, FixedV12RestartsAllTransportSchemesAnd
 
 TEST(LowMachEqmomPlanarALEAndRestartTest, PlanarV12RestoresFreshMotionAndContinues)
 {
+    Pivots atoms;
+    atoms.mass[0] = 1.;
     for (const auto scheme : planar_schemes)
     {
         SCOPED_TRACE(static_cast<unsigned>(scheme));
         constexpr double first = 1.875, second = 2.125, relative = .0625;
         Fixture live({0., 1., 2.}, true);
         check_ranks(*live.mesh, 2);
+        for (auto& cell : live.state.cells)
+            cell = initial_cell(live.state.binding, 1., atoms);
         EqmomPlanarMotion live_motion(live.mesh);
         EqmomSolverOptions opts;
         opts.scheme = scheme;
@@ -1249,6 +1252,14 @@ TEST(LowMachEqmomPlanarALEAndRestartTest, PlanarV12RestoresFreshMotionAndContinu
         EqmomPlanarMotion restored_motion(restored.mesh);
         restore_eqmom_restart(*restored.mesh, bytes, restored.state, format, &restored_motion);
         compare_state(live.state, restored.state);
+        for (const auto& cell : restored.state.cells)
+        {
+            const auto& schema = *restored.state.binding.schema;
+            const auto moments = eqmom_unpack_moments(schema, cell.number, cell.species_moles, cell.shape);
+            const auto inverted = invert_eqmom_moments(schema, moments);
+            EXPECT_EQ(inverted.segments.at(0).status, EqmomInversionStatus::EndpointDirac);
+            EXPECT_EQ(inverted.segments.at(0).components.front().physical_mean_kg, atoms.mass[0]);
+        }
         near(restored_motion.snapshot().surface_elevation(), first, first);
         live.flux(first, second, relative);
         restored.flux(first, second, relative);
@@ -1257,7 +1268,7 @@ TEST(LowMachEqmomPlanarALEAndRestartTest, PlanarV12RestoresFreshMotionAndContinu
         compare_state(a.state, b.state);
         compare_receipts(a, b);
         for (std::size_t i = 0; i < a.mechanical_work_J.size(); ++i)
-            near(a.mechanical_work_J[i], b.mechanical_work_J[i], p0 * Pivots{}.volume(t0, p0, true));
+            near(a.mechanical_work_J[i], b.mechanical_work_J[i], p0 * atoms.volume(t0, p0, true));
         near(restored_motion.snapshot().surface_elevation(), second, second);
     }
 }

@@ -45,6 +45,12 @@ carries it with the conservative packets. Zero surface tension retains the
 common-pressure geometry. This prescribed-carrier adapter uses the finite
 quadrature rule and does not require a caloric pressure-work solve.
 
+For a closed positive lower mass, film shrinkage below the minimum removes
+the sample's bubble count. The film receipt accounts for the resize and the
+lower outlet transfers the residual inventory to its declared phase. If all
+samples exit through that boundary, the source verifies the receipts against the
+original native inventory and debits the full inventory before adding new births.
+
 Solution mass includes Liquid and Dissolved. These overlapping subsets have
 independent signed source packets. Raw accepted keyed chemical changes,
 individual reservoir transfers and paired interphase events feed these packets

@@ -717,6 +717,129 @@ TEST(EqmomPopulationEventsTest, FilmOverdrawRetriesWithoutAcceptingNegativeDonor
     EXPECT_LT(dispersed, .5);
     EXPECT_NEAR(dispersed + species.amount(*cell.catalog, 9, SpeciesPhase::Dissolved), .5, 2e-14);
 }
+
+TEST(EqmomPopulationEventsTest, ClosedFilmOutletAccountsForEveryExtinctSample)
+{
+    const auto schema = make_family({.5, 1.5});
+    auto pre = slab(schema, .5, .75);
+    pre.species.set_amount(schema.catalog(), 7, Phase::Dissolved, 0.);
+    auto events = batch(schema, 1.);
+    events.film = EqmomImplicitFilm{7, 1., [](const EqmomSecondaryPoint&, std::uint32_t)
+    { return EqmomFilmValues{1., 1., .375}; }};
+
+    const auto missing = advance_eqmom_population(schema, pre.species, pre.population, events);
+    EXPECT_EQ(missing.status, Status::MissingBoundaryOutlet) << missing.diagnostic;
+    EXPECT_FALSE(missing.endpoint);
+    EXPECT_TRUE(missing.replay.empty());
+    events.lower_outlet = EqmomPhaseExchange::BulkGas;
+    const auto result = advance_eqmom_population(schema, pre.species, pre.population, events);
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    EXPECT_EQ(result.endpoint->population.number, 0.);
+    EXPECT_EQ(mass(schema, *result.endpoint), 0.);
+    EXPECT_TRUE(result.endpoint->quadrature.points.empty());
+    EXPECT_NEAR(result.endpoint->species.amount(schema.catalog(), 7, Phase::Dissolved), .075, 2e-15);
+    EXPECT_NEAR(result.endpoint->species.amount(schema.catalog(), 7, Phase::Resolved), .08125, 2e-15);
+    ASSERT_EQ(result.replay.size(), 1u);
+    const auto& record = *result.replay.front();
+    ASSERT_GT(record.predecessor_samples.size(), 1u);
+    EXPECT_EQ(record.allocations.size(), 2 * record.predecessor_samples.size());
+    std::size_t films = 0, outlets = 0;
+    Sum outlet_count, film_moles, outlet_moles;
+    for (const auto& event : record.allocations)
+    {
+        ASSERT_EQ(event.family_mole_change.size(), 1u);
+        ASSERT_TRUE(event.counterpart);
+        const auto* phase = std::get_if<EqmomPhaseExchange>(&*event.counterpart);
+        ASSERT_NE(phase, nullptr);
+        if (event.kind == EqmomAllocationKind::Film)
+        {
+            ++films;
+            EXPECT_EQ(*phase, EqmomPhaseExchange::Dissolved);
+            EXPECT_NEAR(event.product_mass_kg, event.donor_mass_kg - .3, 2e-15);
+            film_moles += event.family_mole_change.front();
+        }
+        else
+        {
+            ASSERT_EQ(event.kind, EqmomAllocationKind::LowerOutlet);
+            ++outlets;
+            EXPECT_EQ(*phase, EqmomPhaseExchange::BulkGas);
+            EXPECT_GT(event.donor_mass_kg, 0.);
+            EXPECT_LT(event.donor_mass_kg, .5);
+            outlet_count += event.count;
+            outlet_moles += event.family_mole_change.front();
+        }
+    }
+    EXPECT_EQ(films, record.predecessor_samples.size());
+    EXPECT_EQ(outlets, films);
+    EXPECT_NEAR(outlet_count.value(), pre.population.number, 2e-15);
+    EXPECT_NEAR(film_moles.value(), -.075, 2e-15);
+    EXPECT_NEAR(outlet_moles.value(), -.08125, 2e-15);
+    EXPECT_TRUE(std::ranges::all_of(result.endpoint->population.shape.extra_scalars,
+        [](double value) { return value == 0; }));
+
+    events.lower_outlet = EqmomPhaseExchange::Dissolved;
+    const auto dissolved = advance_eqmom_population(schema, pre.species, pre.population, events);
+    ASSERT_TRUE(dissolved.accepted()) << dissolved.diagnostic;
+    EXPECT_EQ(dissolved.endpoint->population.number, 0.);
+    EXPECT_EQ(mass(schema, *dissolved.endpoint), 0.);
+    EXPECT_NEAR(dissolved.endpoint->species.amount(schema.catalog(), 7, Phase::Dissolved), .15625, 2e-15);
+    EXPECT_EQ(dissolved.endpoint->species.amount(schema.catalog(), 7, Phase::Resolved), 0.);
+}
+
+TEST(EqmomPopulationEventsTest, ClosedFilmOutletExtinctionSurvivesStepDoubling)
+{
+    const auto schema = make_family({.5, 1.5});
+    auto pre = dirac(schema, .75);
+    pre.species.set_amount(schema.catalog(), 7, Phase::Dissolved, 0.);
+    auto events = batch(schema, 1.);
+    events.lower_outlet = EqmomPhaseExchange::Dissolved;
+    events.film = EqmomImplicitFilm{7, 1., [](const EqmomSecondaryPoint&, std::uint32_t)
+    { return EqmomFilmValues{1., 1., .6}; }};
+    EqmomSubstepControls controls;
+    controls.absolute_moment_tolerance = 0.;
+    const auto result = advance_eqmom_population_substepped(schema, pre.species, pre.population, events, controls);
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    EXPECT_EQ(result.endpoint->population.number, 0.);
+    EXPECT_EQ(mass(schema, *result.endpoint), 0.);
+    EXPECT_EQ(result.endpoint->species.amount(schema.catalog(), 7, Phase::Dissolved), .75);
+    ASSERT_EQ(result.replay.size(), 2u);
+    const auto& first = *result.replay[0];
+    const auto& second = *result.replay[1];
+    EXPECT_EQ(first.successor_moments.moments.front(), 1.);
+    EXPECT_EQ(second.predecessor_moments.moments, first.successor_moments.moments);
+    EXPECT_EQ(second.successor_moments.moments.front(), 0.);
+    const auto outlet =
+        std::ranges::find(second.allocations, EqmomAllocationKind::LowerOutlet, &EqmomFrozenAllocationReceipt::kind);
+    ASSERT_NE(outlet, second.allocations.end());
+    EXPECT_EQ(outlet->count, 1.);
+    EXPECT_NEAR(outlet->donor_mass_kg, .55 - (.6 - .2) / 3., 2e-15);
+}
+
+TEST(EqmomPopulationEventsTest, FilmExactlyAtZeroNeedsNoMaterialOutlet)
+{
+    const auto schema = make_family({.5, 1.5});
+    auto pre = dirac(schema, .75);
+    pre.species.set_amount(schema.catalog(), 7, Phase::Dissolved, 0.);
+    auto events = batch(schema, 1.);
+    events.film = EqmomImplicitFilm{7, 1., [](const EqmomSecondaryPoint&, std::uint32_t)
+    { return EqmomFilmValues{1., 1., 1.5}; }};
+
+    const auto result = advance_eqmom_population(schema, pre.species, pre.population, events);
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    EXPECT_EQ(result.endpoint->population.number, 0.);
+    EXPECT_EQ(mass(schema, *result.endpoint), 0.);
+    EXPECT_EQ(result.endpoint->species.amount(schema.catalog(), 7, Phase::Dissolved), .75);
+    ASSERT_EQ(result.replay.size(), 1u);
+    const auto& allocations = result.replay.front()->allocations;
+    ASSERT_EQ(allocations.size(), 2u);
+    const auto outlet = std::ranges::find(allocations, EqmomAllocationKind::LowerOutlet,
+        &EqmomFrozenAllocationReceipt::kind);
+    ASSERT_NE(outlet, allocations.end());
+    EXPECT_EQ(outlet->count, 1.);
+    EXPECT_EQ(outlet->donor_mass_kg, 0.);
+    EXPECT_FALSE(outlet->counterpart);
+    EXPECT_TRUE(outlet->family_mole_change.empty());
+}
 } // namespace
 } // namespace SimpleFluid::Reacting
 
