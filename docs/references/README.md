@@ -27,3 +27,18 @@ The repository owner supplied these PDFs, which are retained under their
 original filenames. Imported empirical correlations must cite the equation
 and page in these local copies and keep their published unit conventions
 explicit at the property-function boundary.
+
+## Algebraic slip closures
+
+- L. Schiller and A. Naumann (1933), “Über die grundlegenden Berechnungen bei
+  der Schwerkraftaufbereitung,” *Zeitschrift des Vereines Deutscher Ingenieure*
+  77, 318–320. [Archive finding aid](https://archives.uah.edu/repositories/2/archival_objects/34692)
+  and [journal record](https://ndlsearch.ndl.go.jp/en/books/R100000136-I1572824500882154240).
+- J. F. Richardson and W. N. Zaki (1954), “Sedimentation and fluidisation:
+  Part I,” *Transactions of the Institution of Chemical Engineers* 32, 35–53.
+  [1997 reprint](https://doi.org/10.1016/S0263-8762(97)80006-8) in
+  *Chemical Engineering Research and Design* 75, S82–S100.
+- A. Tomiyama, I. Kataoka, I. Zun, and T. Sakaguchi (1998), “Drag Coefficients
+  of Single Bubbles under Normal and Micro Gravity Conditions,” *JSME
+  International Journal Series B Fluids and Thermal Engineering* 41(2),
+  472–479. [Publisher DOI](https://doi.org/10.1299/jsmeb.41.472).
