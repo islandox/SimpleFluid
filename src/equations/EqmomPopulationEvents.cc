@@ -5,6 +5,7 @@
 #include "equations/details/EqmomPopulationStepper.hh"
 #include "utils/CompensatedSum.hh"
 
+#include <bit>
 #include <cmath>
 #include <numeric>
 #include <sstream>
@@ -1500,13 +1501,14 @@ EqmomPopulationAdvance advance_eqmom_population(const EqmomPopulationSchema& sch
 
 EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopulationSchema& schema,
     const CellSpeciesState& species, const EqmomPopulationState& population, const EqmomEventBatch& batch,
-    const EqmomSubstepControls& controls, const StageEvents& stage_events)
+    const EqmomSubstepControls& controls, const StageEvents& stage_events, SubstepSchedule* schedule)
 {
     if (!(controls.relative_tolerance > 0 && controls.relative_tolerance < 1 &&
             nonnegative(controls.absolute_moment_tolerance) && controls.max_halvings <= 20))
         return rejected(InvalidInput, "Invalid EQMOM step-doubling controls.");
 
-    std::size_t attempts = 0, refinements = 0, crossing_refinements = 0;
+    SubstepSchedule accepted_schedule;
+    std::size_t next_leaf = 0, attempts = 0, refinements = 0, crossing_refinements = 0;
     const auto run = [&](const CellSpeciesState& stocks, const EqmomPopulationState& state, EqmomEventBatch trial)
     {
         if (attempts > std::numeric_limits<std::uint64_t>::max() - batch.substep_id)
@@ -1525,11 +1527,31 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
         return advance_eqmom_population(schema, stocks, state, trial, controls.source);
     };
     const auto solve = [&](auto&& self, const CellSpeciesState& stocks, const EqmomPopulationState& state,
-                           const EqmomEventBatch& interval, unsigned depth) -> EqmomPopulationAdvance
+                           const EqmomEventBatch& interval, unsigned depth, std::uint32_t node,
+                           bool retain_partition) -> EqmomPopulationAdvance
     {
-        auto full = run(stocks, state, interval);
-        if (!refineable(full.status))
-            return full;
+        const bool exhausted = depth == controls.max_halvings;
+        if (retain_partition)
+        {
+            require(next_leaf < schedule->leaves.size(), InvalidInput, "Incomplete EQMOM substep schedule.");
+            const auto leaf = schedule->leaves[next_leaf];
+            const int leaf_depth = std::bit_width(leaf) - 1;
+            require(leaf_depth >= static_cast<int>(depth) && leaf_depth <= static_cast<int>(controls.max_halvings) &&
+                    (leaf >> (leaf_depth - depth)) == node,
+                InvalidInput, "Invalid EQMOM substep schedule.");
+            if (leaf == node)
+            {
+                ++next_leaf;
+                retain_partition = false;
+            }
+        }
+        EqmomPopulationAdvance full;
+        if (!retain_partition)
+        {
+            full = run(stocks, state, interval);
+            if (!refineable(full.status))
+                return full;
+        }
         const double end = interval.start_time_s + interval.duration_s;
         const double mid = std::midpoint(interval.start_time_s, end);
         if (!(mid > interval.start_time_s && mid < end))
@@ -1539,39 +1561,47 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
         left.duration_s = mid - interval.start_time_s;
         right.start_time_s = mid;
         right.duration_s = end - mid;
-        auto first = run(stocks, state, left);
-        if (!refineable(first.status))
-            return first;
-        const bool exhausted = depth == controls.max_halvings;
-        if (first.accepted())
+        if (!retain_partition)
         {
-            auto second = run(first.endpoint->species, first.endpoint->population, right);
-            if (!refineable(second.status))
-                return second;
-            if (full.accepted() && second.accepted())
+            auto first = run(stocks, state, left);
+            if (!refineable(first.status))
+                return first;
+            if (first.accepted())
             {
-                const auto agreement = compare_steps(full, first, second, controls);
-                if (agreement.moments && agreement.crossings)
-                    return join(schema, std::move(first), std::move(second));
-                if (exhausted)
-                    return exhausted_comparison(full, second, agreement);
-                if (!agreement.crossings)
-                    ++crossing_refinements;
+                auto second = run(first.endpoint->species, first.endpoint->population, right);
+                if (!refineable(second.status))
+                    return second;
+                if (full.accepted() && second.accepted())
+                {
+                    const auto agreement = compare_steps(full, first, second, controls);
+                    if (agreement.moments && agreement.crossings)
+                    {
+                        if (schedule && node != 1)
+                            accepted_schedule.leaves.push_back(node);
+                        return join(schema, std::move(first), std::move(second));
+                    }
+                    if (exhausted)
+                        return exhausted_comparison(full, second, agreement);
+                    if (!agreement.crossings)
+                        ++crossing_refinements;
+                }
+                if (exhausted && full.accepted())
+                    return exhausted_trial("Second half-step", second);
             }
-            if (exhausted && full.accepted())
-                return exhausted_trial("Second half-step", second);
+            if (exhausted)
+            {
+                if (!full.accepted())
+                    return exhausted_trial("Full step", full);
+                return exhausted_trial("First half-step", first);
+            }
+            ++refinements;
         }
-        if (exhausted)
-        {
-            if (!full.accepted())
-                return exhausted_trial("Full step", full);
-            return exhausted_trial("First half-step", first);
-        }
-        ++refinements;
-        first = self(self, stocks, state, left, depth + 1);
+        auto first = self(self, stocks, state, left, depth + 1, 2 * node, retain_partition);
         if (!first.accepted())
             return first;
-        auto second = self(self, first.endpoint->species, first.endpoint->population, right, depth + 1);
+        auto second =
+            self(self, first.endpoint->species, first.endpoint->population, right, depth + 1, 2 * node + 1,
+                retain_partition);
         if (!second.accepted())
             return second;
         return join(schema, std::move(first), std::move(second));
@@ -1579,7 +1609,12 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
 
     try
     {
-        auto result = solve(solve, species, population, batch, 0);
+        auto result = solve(solve, species, population, batch, 0, 1, schedule && !schedule->leaves.empty());
+        if (result.accepted() && schedule)
+        {
+            require(next_leaf == schedule->leaves.size(), InvalidInput, "Extra leaves in EQMOM substep schedule.");
+            *schedule = std::move(accepted_schedule);
+        }
         result.attempted_steps = attempts;
         result.refinements = refinements;
         result.crossing_refinements = crossing_refinements;

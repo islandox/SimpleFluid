@@ -10,10 +10,12 @@
 #include "GeneralGasModelTestSupport.hh"
 #include "ReactingMixtureTestSupport.hh"
 #include "SurfaceGasFixtureSupport.hh"
+#include "equations/BoussinesqEqmomOptions.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "geometry/mesh/OrthogonalCylindrial3D.hh"
 #include "geometry/mesh/SemiStructuredXY_Z.hh"
 #include "solvers/BoussinesqSolver.hh"
+#include "solvers/LowMachMixtureSolver.hh"
 #include "solvers/MultiphysicsSolverCoupler.hh"
 #include "solvers/details/ALESpeciesVisit.hh"
 #include "utils/testing_environment.hh"
@@ -3980,6 +3982,116 @@ TEST(BoussinesqSpeciesPlanarALETest, RankLocalSourceFailureAfterMotionRestoresGe
     configured.solver->set_time_step(1e-3);
     EXPECT_NO_THROW(coupling.step());
     EXPECT_EQ(gas.species_event_receipt().revision, receipt.revision + 1);
+}
+
+TEST(BoussinesqSpeciesPlanarALETest, EqmomRefinedSourceGridSurvivesCorrectorReplayAndFailedStep)
+{
+    namespace M = SimpleFluid::Testing::ReactingMixture;
+    namespace R = SimpleFluid::Reacting;
+    constexpr double dt = .01, cut_mass = 1e-11;
+    M::Mixture mixture(false, false, R::EnergyConvention::SensibleEnergy, 0);
+    mixture.liquid = R::make_linear_compressible_mixture_liquid(
+        mixture.catalog, M::bounds, [](std::span<const double>)
+        { return R::LinearCompressibleMixtureLiquid{300, 101325, 10, 100000, 1e-3, 1e-9, 0, .01, 0}; },
+        R::EnergyConvention::SensibleEnergy);
+    M::InitialMixture seed;
+    seed.populations = {{"micro", 1e4, 1e-9, 1.}};
+    auto settings = M::field_options(mixture, seed, 0., .4);
+    settings.reference_pressure = 101325;
+    settings.rise_velocity_mode = SimpleFluid::BubbleRiseVelocityMode::ZeroSlip;
+    settings.free_surface_patches = {"zmax"};
+    settings.population_substep_relative_tolerance = .01;
+    auto eqmom = std::make_shared<R::BoussinesqEqmomOptions>();
+    using Flow = R::LowMachMixtureSolver;
+    std::vector<R::EqmomMassFraction> fractions;
+    for (const auto& species : mixture.catalog->species())
+        fractions.push_back({species.id, species.id == M::gas_one ? 1. : 0.});
+    eqmom->schema = std::make_shared<const R::EqmomPopulationSchema>(mixture.catalog, mixture.catalog->fingerprint(),
+        "micro", Flow::PhaseRoleDescriptor{Flow::PhaseRole::DispersedGas, "micro"}, cut_mass, std::move(fractions),
+        std::vector<R::EqmomSegmentSpec>{{0., cut_mass, R::EqmomKernelKind::Beta, 1, 4},
+            {cut_mass, std::numeric_limits<double>::infinity(), R::EqmomKernelKind::ShiftedGamma, 1, 4}});
+    std::size_t coarse_disagreement_calls = 0;
+    std::size_t full_interval_calls = 0;
+    eqmom->events = [&](const R::ReactionContext&, double duration, double, double)
+    {
+        R::EqmomEventBatch batch;
+        if (duration > .75 * dt)
+        {
+            ++full_interval_calls;
+            // Manufacture a disagreement in the coarse accuracy probe. The
+            // shorter physical stages have no disappearance and preserve stock.
+            if (coarse_disagreement_calls > 0)
+            {
+                --coarse_disagreement_calls;
+                batch.disappearance =
+                    R::EqmomDisappearanceLaw{[](double, std::uint32_t) { return 50.; }, {50., 50.}};
+            }
+        }
+        return batch;
+    };
+    eqmom->slip_speed = [](double, double, double) { return 0.; };
+    settings.eqmom = eqmom;
+
+    auto configured = TypedSpeciesSurface::make_with_settings(settings, 60);
+    auto& coupling = *configured.coupling;
+    auto& gas = *coupling.find_reacting_gas_model();
+    auto checkpoint = coupling.create_coupling_checkpoint();
+    const M::SavedReactingState<TypedSpeciesSurface::Model> saved(gas);
+    const auto receipt = gas.species_event_receipt();
+    const auto history = coupling.free_surface_history().size();
+    const auto level = top_elevation(*configured.mesh);
+    const auto cells = configured.mesh->num_owned_cells();
+    const auto rank = configured.mesh->owned_cell_map()->getComm()->getRank();
+    for (const bool reject : {true, false})
+    {
+        SCOPED_TRACE(reject);
+        coarse_disagreement_calls = 0;
+        full_interval_calls = 0;
+        std::vector<int> checked_correctors;
+        coupling.set_ale_convergence_observer([&](const auto& observation)
+        {
+            checked_correctors.push_back(observation.corrector);
+            if (checked_correctors.size() == 1)
+            {
+                EXPECT_EQ(observation.corrector, 1);
+                EXPECT_NE(observation.blocking_mask, 0u);
+                EXPECT_EQ(full_interval_calls, 2 * cells); // Event discovery and root accuracy probe.
+                full_interval_calls = 0;
+                coarse_disagreement_calls = 2 * cells;
+            }
+            else if (checked_correctors.size() == 2)
+            {
+                EXPECT_EQ(observation.corrector, 3);
+                // Corrector 2 discovers events and tests the original root.
+                // Corrector 3 only discovers events at the root. Its accuracy
+                // probes begin on the retained pair of shorter gates.
+                EXPECT_EQ(full_interval_calls, 3 * cells);
+                EXPECT_EQ(coarse_disagreement_calls, 0u);
+                if (reject && rank == 0)
+                    throw std::runtime_error("manufactured stable-grid observer failure");
+            }
+        });
+        if (reject)
+        {
+            EXPECT_THROW(coupling.step(), std::runtime_error);
+            saved.expect_restored(gas);
+            EXPECT_EQ(gas.species_event_receipt(), receipt);
+            EXPECT_DOUBLE_EQ(configured.solver->time(), 0.);
+            EXPECT_DOUBLE_EQ(top_elevation(*configured.mesh), level);
+            EXPECT_EQ(coupling.free_surface_history().size(), history);
+            coupling.restore_coupling_checkpoint(checkpoint);
+        }
+        else
+        {
+            EXPECT_NO_THROW(coupling.step());
+            EXPECT_EQ(gas.species_event_receipt().revision, receipt.revision + 1);
+            EXPECT_DOUBLE_EQ(configured.solver->time(), dt);
+            EXPECT_EQ(coupling.free_surface_history().size(), history + 1);
+        }
+        ASSERT_GE(checked_correctors.size(), 2u);
+        coupling.set_ale_convergence_observer({});
+    }
+    coupling.accept_coupling_checkpoint(checkpoint);
 }
 
 } // namespace

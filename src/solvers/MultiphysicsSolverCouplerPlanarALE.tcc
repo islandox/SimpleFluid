@@ -8,6 +8,7 @@
  */
 
 #include "equations/BoussinesqEqmomOptions.hh"
+#include "equations/details/EqmomPopulationStepper.hh"
 #include "solvers/details/ALESpeciesSnapshot.hh"
 #include "solvers/details/ALESpeciesVisit.hh"
 #include "solvers/details/LowMachEqmomFacade.hh"
@@ -24,7 +25,7 @@ template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALES
     {
         Reacting::eqmom_solver_detail::EqmomPlanarTransportGeometry geometry;
         std::vector<double> temperature, pressure;
-        std::vector<std::vector<double>> source_schedule;
+        std::vector<Reacting::eqmom_source_detail::SubstepSchedule> source_schedule;
     };
 
     /** Preview ownership lasts through commit or internal replay of one corrector. */
@@ -798,7 +799,7 @@ template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALES
                 auto& gas = *coupler.d_reacting_gas_model;
                 const bool monitor_schedule = typed && gas.options().population_substep_relative_tolerance > 0;
                 std::vector<std::size_t> previous_schedule;
-                std::vector<std::vector<double>> previous_eqmom_schedule;
+                std::vector<Reacting::eqmom_source_detail::SubstepSchedule> previous_eqmom_schedule;
                 if (monitor_schedule)
                     collective_detail::collective_local_validation(*d_solver.d_mesh, "ALE previous population schedule",
                         [&]
