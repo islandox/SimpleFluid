@@ -1,7 +1,9 @@
 /** Exact controls for the same synchronized kinetic operator used by the native corrector. */
+#include "FVM/ALEControlVolumeState.hh"
 #include "QbmmCylindricalTestMesh.hh"
 #include "QbmmKineticTestSupport.hh"
 #include "solvers/details/LowMachQbmmKineticTransport.hh"
+#include "solvers/details/LowMachQbmmLinearTransport.hh"
 #include "utils/testing_environment.hh"
 
 #include <cmath>
@@ -176,6 +178,75 @@ TEST(LowMachQbmmKineticTransportTest, TwoSizeColumnHasAnalyticUpwardMomentRates)
             }
         });
     record_maximum(*grid, "maximum_analytic_moment_rate_error", error);
+}
+
+TEST(LowMachQbmmKineticTransportTest, PlanarSubcyclesUseStageAreasVolumesAndCentroids)
+{
+    const auto ranks = static_cast<std::size_t>(Tpetra::getDefaultComm()->getSize());
+    for (std::size_t moving_axis = 0; moving_axis < 3; ++moving_axis)
+    {
+        SCOPED_TRACE(moving_axis);
+        const std::size_t transport_axis = (moving_axis + 1) % 3;
+        Vec3D<ArrReal> edges{ArrReal{0., 1.}, ArrReal{0., 1.}, ArrReal{0., 1.}};
+        edges[transport_axis].push_back(2.);
+        std::array<std::size_t, 3> partitions{1, 1, 1};
+        partitions[transport_axis] = ranks;
+        auto grid = std::make_shared<Flow::Mesh>(std::make_shared<Flow::Mesh::Cartesian>(edges),
+            Flow::Mesh::DistributionOptions{.allow_empty_partitions = true, .orthogonal_partitions = partitions});
+        record_ownership(*grid, 2);
+        Operator op(grid);
+        auto opts = options(
+            op.species,
+            [moving_axis, transport_axis](const R::QbmmNodeSlipInput& atom)
+            {
+                if (!atom.location || atom.location->centroid[moving_axis] != .5 * atom.bulk_volume_m3)
+                    throw std::invalid_argument("Kinetic test law received a centroid from a different stage.");
+                std::array<double, 3> slip{};
+                slip[transport_axis] = .5;
+                return slip;
+            },
+            op.bounds);
+        opts.qbmm_model.kinetic_cfl = .375;
+        op.fill(
+            opts, [&](auto x)
+            { return x.component(transport_axis) < 1. ? R::QbmmMomentBlock{1., 1., 1., 1.} : R::QbmmMomentBlock{}; },
+            [](auto) { return 1.; });
+
+        std::vector<R::qbmm_linear_detail::PlanarFaceGeometry> old_faces(grid->num_faces());
+        for (std::size_t f = 0; f < old_faces.size(); ++f)
+            old_faces[f].area_vector = grid->face_area_vector(static_cast<LO>(f));
+        std::vector<Flow::Mesh::Vec3> old_centers;
+        for (std::size_t c = 0; c < grid->num_owned_cells(); ++c)
+            old_centers.push_back(grid->cell_centroid(static_cast<LO>(c)));
+        Flow::PlanarMotion motion(grid, {.axis = static_cast<Dimension>(moving_axis)});
+        motion.begin_trial(2., 1.);
+        const auto ale = FVM::make_validated_planar_ale_control_volume_state(*grid, motion);
+        for (const auto f : op.carrier.owned_face_ids())
+            op.carrier.set_owned_value(
+                f, ale.face_mesh_fluxes()[f] +
+                       (grid->is_interior_face(f) ? .25 * grid->face_normal(f).component(transport_axis) : 0.));
+        op.carrier.sync_ghosts();
+        auto endpoint = op.accepted;
+        const R::qbmm_linear_detail::PlanarTransportGeometry planar{ale, old_faces, old_centers};
+        const auto result = Kernel::transport(
+            grid, opts, op.accepted, op.accepted, endpoint, op.carrier, op.occupied_volume, 1., 0, &planar);
+
+        // A/V=1 at both stages, while the frozen carrier flux sees V=1 then V=1.5.
+        // The first stage sends 3/8; the second sends (5/8)*(1/3) of the initial inventory.
+        EXPECT_EQ(result.substep_durations, (std::vector<double>{.5, .5}));
+        EXPECT_DOUBLE_EQ(result.maximum_cfl, .375);
+        op.interior_flux(result,
+            [&](auto, const auto& p, auto area)
+            {
+                const double sign = std::copysign(1., area.component(transport_axis));
+                EXPECT_NEAR(sign * p.population_number_flux, 7. / 12., 2e-14);
+                EXPECT_NEAR(sign * p.derived_mass_flux, 7. / 12., 2e-14);
+                EXPECT_NEAR(sign * p.shape_flux.H2, 7. / 12., 2e-14);
+                EXPECT_NEAR(sign * p.shape_flux.H3, 7. / 12., 2e-14);
+                EXPECT_NEAR(sign * p.material_volume_flux, 7. / 48., 2e-14);
+            });
+        motion.rollback_trial();
+    }
 }
 
 TEST(QbmmCylindricalKineticMetric, AnalyticMomentRatesAndSideMetrics)

@@ -742,7 +742,7 @@ bool LowMachMixtureSolver::Implementation::requires_matching_qbmm_controller() c
            (options.qbmm_model.capillarity && accepted_qbmm_controller) ||
            (options.qbmm_bulk_gas_pool && diagnostics.correctors > 0) ||
            (accepted_qbmm_controller && diagnostics.kinetic_substeps > 0 &&
-               qbmm_detail::uses_axial_kinetic_transport(options, *mesh));
+               (accepted_planar_motion || qbmm_detail::uses_axial_kinetic_transport(options, *mesh)));
 }
 
 void LowMachMixtureSolver::Implementation::validate_forced_linear_geometry() const
@@ -2104,7 +2104,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_with_qbmm_sources(
 LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const std::vector<CellSources>& fixed_sources,
     std::shared_ptr<const SourceStageProvider> provider, const ControllerLease* controller,
     const FVM::ALEControlVolumeState* ale, bool coherent_qbmm,
-    const qbmm_linear_detail::PlanarTransportGeometry* linear_geometry)
+    const qbmm_linear_detail::PlanarTransportGeometry* explicit_geometry)
 {
     std::vector<CellSources> sources;
     const auto& mesh = *d->mesh;
@@ -2137,8 +2137,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
         [&]
         {
             qbmm_detail::validate_capability(d->options, mesh, ale != nullptr, force);
-            check(bool(linear_geometry) == (ale && linear),
-                "Moving linear QBMM requires both accepted and trial geometry for stage reconstruction.");
+            check(bool(explicit_geometry) == (ale && explicit_family),
+                "Moving explicit QBMM requires accepted and trial geometry for its stages.");
             check(!forced_explicit_family || (coherent_qbmm && d->active_qbmm_controller),
                 "Explicit QBMM body acceleration requires the matching reacting controller.");
             check((!coherent_qbmm && !balanced_planar) || acceleration_components(force) == d->active_body_acceleration,
@@ -2376,9 +2376,9 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                     linear ? qbmm_linear_detail::transport(d->mesh, d->options, accepted, thermodynamic_guess, trial,
                                  d->trial_flux, old_volumes, dt, corrector,
                                  forced_explicit_family ? TraceLimiter::AllIncident : TraceLimiter::Outgoing,
-                                 linear_geometry)
+                                 explicit_geometry)
                            : qbmm_kinetic_detail::transport(d->mesh, d->options, accepted, thermodynamic_guess, trial,
-                                 d->trial_flux, old_volumes, dt, corrector);
+                                 d->trial_flux, old_volumes, dt, corrector, explicit_geometry);
                 qbmm_face_flux = std::move(transported.owned_flux);
                 explicit_faces = std::move(transported.integrated_faces);
                 adv_volumes = std::move(transported.advected_material_volumes);

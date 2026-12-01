@@ -171,7 +171,6 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_capability(const Flow::Options& o
         validate_force(*force);
     if (moving)
     {
-        require(!kinetic, "Planar ALE excludes kinetic family transport.");
         require(!force || !model.bulk_gas_conversion,
             "Planar ALE with supplied acceleration excludes BulkGas conversion.");
         mesh.visit(

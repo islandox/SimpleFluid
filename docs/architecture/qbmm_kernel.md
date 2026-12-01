@@ -319,12 +319,12 @@ fraction and an energy-balanced timestep give no empirical validity range for a 
 | Selection | Baseline contract and gate |
 | --- | --- |
 | Native mesh and boundaries | Closed, supported orthogonal native geometry with one carrier pressure and equilibrium temperature. Prescribed fixed-topology planar ALE supports Cartesian X/Y/Z, cylindrical axial Z on a nonperiodic sector, and `SemiStructuredXY_Z` axial Z. Moving geometry requires nonperiodic topology, zero mixture viscosity and native slip walls. General remap, AMR and open-reservoir face transport are outside this capability. |
-| Velocity and order | `NativeImplicit` admits `SharedCarrier` (default) and `SuppliedPhaseSlip`. Fixed closed Cartesian meshes and qualified cylinders admit `NodeDependentSlip` with `KineticEuler`. Cylindrical kinetic drift is axial. Closed orthogonal Cartesian, native cylindrical and cylindrical `SemiStructuredXY_Z` meshes admit both shared-carrier and supplied phase slip with `RealizableLinearSSPRK2` and either linear slope limiter, including prescribed planar motion. Unbound phases use transient backward Euler and upwind with carrier-grouped linear solves or scalar opt-out. Independent phase momentum, steady assembly, BDF2 and ordinary scalar high-order limiters reject. |
-| Gravity and applicability | Fixed native implicit transport, fixed closed Cartesian kinetic Euler, and fixed SSPRK2 on Cartesian or qualified cylindrical meshes admit optional SI acceleration. Fixed cylindrical kinetic Euler admits optional axial acceleration. Prescribed planar ALE admits acceleration for count-only flow, native implicit QBMM and SSPRK2 without pool conversion. A supplied zero vector selects the forced policy. Moving kinetic Euler and forced moving pools reject. Applicability ranges come from the supplied laws. |
+| Velocity and order | `NativeImplicit` admits `SharedCarrier` (default) and `SuppliedPhaseSlip`. Closed Cartesian meshes and qualified cylinders admit `NodeDependentSlip` with `KineticEuler` on fixed and prescribed planar geometry. Cylindrical kinetic drift is axial. Closed orthogonal Cartesian, native cylindrical and cylindrical `SemiStructuredXY_Z` meshes admit both shared-carrier and supplied phase slip with `RealizableLinearSSPRK2` and either linear slope limiter, including prescribed planar motion. Unbound phases use transient backward Euler and upwind with carrier-grouped linear solves or scalar opt-out. Independent phase momentum, steady assembly, BDF2 and ordinary scalar high-order limiters reject. |
+| Gravity and applicability | Fixed native implicit transport, fixed closed Cartesian kinetic Euler, and fixed SSPRK2 on Cartesian or qualified cylindrical meshes admit optional SI acceleration. Fixed cylindrical kinetic Euler admits optional axial acceleration. Prescribed planar ALE admits acceleration for count-only flow, native implicit QBMM, SSPRK2 and kinetic Euler without pool conversion. A supplied zero vector selects the forced policy. Forced moving pools reject. Applicability ranges come from the supplied laws. |
 | Family schema | One named fixed-composition family per dispersed gas phase; catalog, family stamp, reference scale and phase ordering agree on all ranks. Variable composition, cross-family coalescence and unmigrated count-only state reject. |
 | Local material and topology | Constructive paired birth, growth, shrinkage, disappearance, coalescence and breakup. Transfers may involve the liquid carrier, a declared external reservoir, or the designated gas pool for a tagged birth or disappearance. Family material slots targeting passive background gas reject. Generic chemistry, face transport and interphase laws can act on their admitted unbound compartments. A legacy number law must name only unbound populations. Selective or unpaired family material returned by a law rejects the preview. |
-| Thermal and pool closures | Common temperature. Capillarity uses the mechanical gas-energy closure in both native implicit and both SSPRK2 velocity modes on fixed and prescribed planar meshes, including either linear limiter. Fixed Cartesian and axial kinetic Euler use node-dependent slip. These modes admit optional gravity on their supported meshes. Each bound family needs an explicit surface-tension law. The explicit gas pool admits both native implicit velocity modes, fixed with optional acceleration or planar with absent acceleration. Capillarity with pool conversion, count-only dispersed phases or count-only migration rejects. Kinetic Euler remains fixed-mesh. Separate phase or node temperatures, full interfacial energy, and pool conversion with either explicit integrator reject. Passive background gas carries its own inventory. |
-| Transactions and restart | All owners use a common numerical configuration and controller selection. Commit publishes one retained trial. Rejection preserves accepted canonical state, histories and other compatible previews. Fixed-grid restart supports versions 1–5 under their original modes, version 7 for unforced Cartesian kinetic Euler, version 8 for unforced realizable linear SSPRK2 with the default limiter, and tagged version 9 for forced explicit, axial kinetic and TVD-MC SSPRK2 payloads. Unforced moving implicit restart uses version 6. Unforced moving linear restart uses version 9 tag 7. Forced moving implicit and linear restart use version 9 tags 12 and 13 respectively. Version 10 tags 8–11 bind the admitted pool modes. Version 11 binds fixed and prescribed planar capillarity, including explicitly configured identically zero laws. Moving records bind the original and accepted geometry, motion controls, partition, target policy and supplied physics. |
+| Thermal and pool closures | Common temperature. Native implicit transport, SSPRK2 with either limiter, and kinetic Euler use the mechanical gas-energy closure for capillarity on supported fixed and prescribed planar meshes. Fixed Cartesian and axial kinetic Euler use node-dependent slip. These modes admit optional gravity on their supported meshes. Each bound family needs an explicit surface-tension law. The explicit gas pool admits both native implicit velocity modes, fixed with optional acceleration or planar with absent acceleration. Capillarity with pool conversion, count-only dispersed phases or count-only migration rejects. Separate phase or node temperatures, full interfacial energy, and pool conversion with either explicit integrator reject. Passive background gas carries its own inventory. |
+| Transactions and restart | All owners use a common numerical configuration and controller selection. Commit publishes one retained trial. Rejection preserves accepted canonical state, histories and other compatible previews. Fixed-grid restart supports versions 1–5 under their original modes, version 7 for unforced Cartesian kinetic Euler, version 8 for unforced realizable linear SSPRK2 with the default limiter, and tagged version 9 for forced explicit, axial kinetic and TVD-MC SSPRK2 payloads. Unforced moving implicit restart uses version 6. Unforced moving linear restart uses version 9 tag 7. Forced moving implicit and linear restart use version 9 tags 12 and 13 respectively. Version 10 tags 8–11 bind the admitted pool modes. Version 11 binds fixed and prescribed planar capillarity, including explicitly configured identically zero laws. Version 12 tags 24–27 bind planar kinetic Euler. Moving records bind the original and accepted geometry, motion controls, partition, target policy and supplied physics. |
 
 The capillary path evaluates the dispersed gas EOS at each atom's internal
 Laplace pressure. Phase state stores the carrier pressure, which also owns
@@ -1423,7 +1423,7 @@ qualified geometries are Cartesian X/Y/Z, the native cylindrical walled sector
 in Z, and cylindrical `SemiStructuredXY_Z` disk and annulus extrusions in Z.
 Motion requires nonperiodic topology, zero mixture viscosity and native slip
 walls. This unforced path uses homogeneous-Neumann pressure correction.
-Q8f supplies the separate forced `Interior` path. Moving kinetic Euler rejects.
+Q8f supplies the separate forced `Interior` path.
 Background phases retain their two-volume,
 backward-Euler upwind transport.
 
@@ -1803,7 +1803,7 @@ accepted interval. Legacy v5–v9 payloads use their original encodings.
 Count-only low-Mach flow and `NativeImplicit` QBMM with `SharedCarrier` or
 `SuppliedPhaseSlip` admit supplied acceleration on Q7a planar geometry.
 An explicitly supplied zero vector selects the same forced pressure policy.
-Moving `KineticEuler` and forced moving pool conversion reject. Forced
+Forced moving pool conversion rejects. Forced
 moving SSPRK2 follows the separate Q8f contract below.
 
 The implicit material projection uses absolute carrier flux and
@@ -1859,5 +1859,43 @@ Existing v9 tags 7 and 12 retain their encodings. Rejection restores the
 accepted motion frame, including when archive validation fails after
 restaging an earlier surface.
 
-Pool conversion with SSPRK2 rejects on fixed and moving meshes. Moving kinetic
-transport and forced planar pool conversion also reject.
+Pool conversion with SSPRK2 rejects on fixed and moving meshes. Forced planar
+pool conversion rejects.
+
+## Prescribed planar kinetic Euler
+
+Select `KineticEuler` and `NodeDependentSlip` on a closed nonperiodic Cartesian
+mesh with planar X, Y or Z motion, or on a qualified native cylindrical sector
+or cylindrical `SemiStructuredXY_Z` mesh with axial Z motion. Cylindrical node
+slip and optional body acceleration are axial. The moving solver requires
+inviscid slip walls. Planar kinetic transport supports the mechanical
+gas-energy capillary closure and uses the existing reacting-controller
+authority for an applied body force.
+
+Each Euler substep uses its start-of-substep cell volume, cell centroid and
+oriented face area from interpolation between accepted and trial geometry.
+The owner forms each node's signed interior rate from absolute carrier flux,
+the certified interval mesh sweep and the stage area dotted with node slip.
+The binary64 projection retains opposite-sign terms until donor selection.
+All outgoing incidences spend one donor reservation per atom. The same stage
+volume basis determines the extensive material and momentum packets. A moving
+wall requires absolute carrier flux equal to its sweep and carries zero kinetic
+flux. The one-sided constitutive node velocity remains available in cells next
+to that wall. Cell-supplied phase drift still obeys the impermeable-wall normal
+constraint.
+
+The time-integrated material packet anchors the relative pressure projection
+and supplies the advected material volume for pressure work. Forced motion uses
+the interior pressure gradient and the split body, other and pressure impulses.
+The native motion transaction publishes retained kinetic closures and interval
+receipts on commit. A failed or speculative advance restores the accepted
+geometry epoch, geometry history, state and fields.
+
+Portable version 12 assigns tags 24 and 25 to unforced and forced planar
+kinetic Euler. Tags 26 and 27 add the capillary law configuration to those
+same modes. These images bind the kinetic revision, CFL and substep controls,
+node-slip law signatures and acceleration dependencies, physical provider
+identities, target law, and accepted wall interval. Forced images also bind
+the accepted impulse interval. Raw face receipts are available on a live
+accepted step. Portable restart retains the state and the interval diagnostics
+needed for continuation.

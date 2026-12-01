@@ -7,9 +7,10 @@
 namespace SimpleFluid::Reacting
 {
 /** The implicit integrator admits shared carrier and supplied phase slip on fixed meshes and supported planar ALE.
- * KineticEuler admits fixed closed Cartesian meshes with node-dependent slip and optional body acceleration.
- * It also admits orthogonal native cylindrical meshes and polygonal disk or annulus extrusions with axial
- * node slip and axial body acceleration. Carrier velocities have Cartesian components in all three directions.
+ * KineticEuler admits node-dependent slip and optional body acceleration on fixed closed Cartesian meshes
+ * and supported prescribed planar ALE. Native cylindrical meshes and polygonal disk or annulus extrusions
+ * require axial node slip and axial body acceleration. Carrier velocities have Cartesian components in all
+ * three directions.
  * RealizableLinearSSPRK2 admits shared carrier and supplied phase slip on closed supported meshes. Supplied
  * acceleration is supported on Cartesian meshes, native cylindrical meshes, and polygonal disk/annulus extrusions, with
  * the Q7a geometry constraints on prescribed planar ALE. The solver checks this collectively, including empty owners.
@@ -23,7 +24,7 @@ struct QbmmModelOptions
         SharedCarrier, ///< Exactly zero drift on every physical phase.
         ZeroSlip = SharedCarrier,
         SuppliedPhaseSlip, ///< Immutable per-cell phase drift; all family atoms share its velocity, m/s.
-        NodeDependentSlip, ///< Fixed kinetic transport with one immutable law per family.
+        NodeDependentSlip, ///< Kinetic transport with one immutable law per family.
         IndependentPhaseMomentum
     };
     enum class FamilyTransport
@@ -55,6 +56,7 @@ struct QbmmModelOptions
 inline constexpr int qbmm_linear_transport_revision = 1; ///< Legacy linear family restart revision.
 inline constexpr int qbmm_linear_tvd_mc_revision = 2;     ///< Tagged linear family restart with TVD-MC.
 inline constexpr int qbmm_planar_linear_transport_revision = 1; ///< Tagged moving-grid linear family restart.
+inline constexpr int qbmm_planar_kinetic_transport_revision = 1; ///< Tagged moving-grid kinetic family restart.
 
 [[nodiscard]] constexpr bool uses_qbmm_kinetic_transport(const QbmmModelOptions& model) noexcept
 {

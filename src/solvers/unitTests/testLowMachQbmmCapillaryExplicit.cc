@@ -783,7 +783,7 @@ TEST(QbmmCapillaryExplicit, ZeroTensionRecoversTheLegacyExplicitFlow)
     }
 }
 
-TEST(QbmmCapillaryExplicit, KineticAlePoolConversionAndLegacyRestartRejectBeforePublication)
+TEST(QbmmCapillaryExplicit, IncompressibleAlePoolConversionAndLegacyRestartRejectBeforePublication)
 {
     for (auto mode : modes)
     {
@@ -792,6 +792,7 @@ TEST(QbmmCapillaryExplicit, KineticAlePoolConversionAndLegacyRestartRejectBefore
         const auto revision = v.flow->state().revision;
         if (mode == Mode::Kinetic)
         {
+            // No dispersed volume is available to accommodate the prescribed compression.
             Flow::PlanarMotion motion(v.grid);
             EXPECT_THROW((void) v.flow->preview_ale(dt, motion, .95), std::exception);
         }

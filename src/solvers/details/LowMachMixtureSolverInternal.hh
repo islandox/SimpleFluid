@@ -180,7 +180,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::Implementation
     }
     bool preserves_planar_trial() const noexcept
     {
-        return uses_qbmm_linear_transport(options.qbmm_model) || options.qbmm_bulk_gas_pool ||
+        return uses_qbmm_explicit_transport(options.qbmm_model) || options.qbmm_bulk_gas_pool ||
                options.qbmm_model.capillarity || active_body_acceleration || diagnostics.body_acceleration_m_per_s2;
     }
     bool has_tvd_mc_controller_history() const noexcept
