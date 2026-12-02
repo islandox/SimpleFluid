@@ -4,6 +4,7 @@
 #include "utils/details/Binary64Arithmetic.hh"
 
 #include <numeric>
+#include <optional>
 
 namespace SimpleFluid::Reacting::eqmom_coordinate_detail
 {
@@ -223,11 +224,15 @@ public:
         return mass_product_ratio(increment, 1, 1, d_width, unit_exponent);
     }
 
-    [[nodiscard]] double affine_local_slope_to(const EqmomSegmentCoordinate& target, double mass_slope) const
+    [[nodiscard]] std::optional<double> affine_local_slope_to(
+        const EqmomSegmentCoordinate& target, double mass_slope, bool pure_dilation) const
     {
-        if (cubic() || target.cubic())
-            throw std::invalid_argument("EQMOM affine kg projection requires physical-mass coordinates.");
-        return mass_slope * d_width / target.d_width;
+        if (cubic() != target.cubic() || (cubic() && !pure_dilation))
+            return {};
+        const double slope = cubic() ? bracketed_cubic_root(mass_slope) : mass_slope;
+        const double local =
+            cubic() ? mass_product_ratio(slope, d_width, 1., target.d_width) : slope * d_width / target.d_width;
+        return local;
     }
 
     [[nodiscard]] double scaled_pivot_to_local(double mass_over_scale, double mass_scale_kg, double mass_kg) const

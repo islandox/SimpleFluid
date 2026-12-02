@@ -5,6 +5,11 @@
 
 #include "equations/EqmomPopulationEvents.hh"
 
+namespace SimpleFluid::Reacting::eqmom_kernel_detail
+{
+class KernelSchema;
+}
+
 namespace SimpleFluid::Reacting::EqmomCharacteristicDetail
 {
 struct Rejection
@@ -34,12 +39,13 @@ struct Characteristic
     std::vector<Crossing> crossings;
     std::optional<double> affine_slope;
     std::vector<double> turning_masses; ///< Interior time-group endpoints for gross material replay.
+    bool pure_dilation = false;         ///< The traced affine map has zero intercept in kg.
 };
 
 [[nodiscard]] Characteristic trace(const EqmomPopulationSchema& schema, const EqmomGrowthLaw& law,
     std::size_t source_segment, double mass, double start, double duration, double relative_tolerance);
 
 /** Return interior donor cuts in the source segment's local coordinate. */
-[[nodiscard]] std::vector<double> preimage_cuts(const EqmomPopulationSchema& schema, const EqmomGrowthLaw& law,
-    std::size_t source_segment, double start, double duration, double relative_tolerance);
+[[nodiscard]] std::vector<double> preimage_cuts(const eqmom_kernel_detail::KernelSchema& kernel,
+    const EqmomGrowthLaw& law, std::size_t source_segment, double start, double duration, double relative_tolerance);
 } // namespace SimpleFluid::Reacting::EqmomCharacteristicDetail

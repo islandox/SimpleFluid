@@ -15,6 +15,16 @@ list(FILTER TEST_SOURCES EXCLUDE REGEX
      ".*/testSolidHeatConductionMultiRank\\.cc$")
 list(FILTER TEST_SOURCES EXCLUDE REGEX
      ".*/testTurbulenceModelMultiRank\\.cc$")
+# Exercise the private coordinate-aware source pipeline without exporting
+# its entry points or duplicating the public v1 definitions in the tests.
+add_library(SimpleFluidEqmomSourceTestProvider STATIC
+  ../EqmomPopulationSchema.cc ../EqmomInversion.cc ../EqmomQuadrature.cc
+  ../EqmomCharacteristics.cc ../EqmomSourceMeasure.cc ../EqmomPopulationEvents.cc
+  ../EqmomCapillaryThermodynamics.cc ../EqmomThermalReplay.cc)
+target_link_libraries(SimpleFluidEqmomSourceTestProvider PRIVATE SimpleFluid::Equations)
+target_compile_definitions(SimpleFluidEqmomSourceTestProvider PRIVATE SIMPLEFLUID_EQMOM_TEST_PROVIDER)
+simplefluid_debug_symbols_target(SimpleFluidEqmomSourceTestProvider TESTS)
+
 foreach(TEST_SRC IN LISTS TEST_SOURCES)
   get_filename_component(TEST_NAME "${TEST_SRC}" NAME_WE)
   add_executable(${TEST_NAME} "${TEST_SRC}")
@@ -24,6 +34,9 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
     # declarations continue to link to the production DSO.
     target_sources(${TEST_NAME} PRIVATE ../EqmomPopulationSchema.cc ../EqmomInversion.cc ../EqmomQuadrature.cc)
     target_compile_definitions(${TEST_NAME} PRIVATE SIMPLEFLUID_EQMOM_TEST_PROVIDER)
+  endif()
+  if(TEST_NAME MATCHES "^testEqmom(PopulationEvents|CapillaryThermodynamics)$")
+    target_link_libraries(${TEST_NAME} SimpleFluidEqmomSourceTestProvider)
   endif()
   if(TEST_NAME STREQUAL "testNativeMeshFactory")
     target_link_libraries(${TEST_NAME} SimpleFluid::Solvers)
