@@ -27,6 +27,7 @@ set(SIMPLEFLUID_EQUATION_SOURCES
     details/EqmomSegmentCoordinate.cc
     EqmomInversion.cc
     details/EqmomCenteredInversion.cc
+    EqmomBetaReduction.cc
     EqmomQuadrature.cc
     EqmomSourceMeasure.cc
     EqmomCharacteristics.cc

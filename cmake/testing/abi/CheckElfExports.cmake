@@ -970,7 +970,7 @@ simplefluid_require_reacting_api(
 simplefluid_require_reacting_api("^${qbmm_ns}qbmm_geometry[(]${qbmm_ns}QbmmCapillaryFamilyState const&, double[)]$" 1)
 
 # The configurable EQMOM facade has its own symbol budget.
-set(simplefluid_eqmom_public_symbol_budget 13)
+set(simplefluid_eqmom_public_symbol_budget 14)
 set(eqmom_ns "SimpleFluid::Reacting::")
 set(eqmom_schema "${eqmom_ns}EqmomPopulationSchema")
 set(eqmom_expanded "${eqmom_ns}EqmomExpandedMoments")
@@ -1001,6 +1001,8 @@ simplefluid_require_reacting_api(
     "^${eqmom_ns}invert_eqmom_moments[(]${eqmom_schema} const&, ${eqmom_expanded} const&[)]$" 1)
 simplefluid_require_reacting_api(
     "^${eqmom_ns}build_eqmom_quadrature[(]${eqmom_schema} const&, ${eqmom_expanded} const&, ${eqmom_ns}EqmomFamilyInversion const&[)]$" 1)
+simplefluid_require_reacting_api(
+    "^${eqmom_ns}propose_eqmom_mass_preserving_beta1[(]${eqmom_stock}, ${eqmom_expanded} const&, ${simplefluid_stage3_size}, ${eqmom_ns}EqmomBetaReductionPolicy const&[)]$" 1)
 
 # Constructive EQMOM equation sources and restricted component measures.
 set(simplefluid_eqmom_sources_public_symbol_budget 3)
