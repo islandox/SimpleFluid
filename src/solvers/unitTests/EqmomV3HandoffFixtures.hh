@@ -6,7 +6,7 @@
 
 namespace SimpleFluid::Reacting::eqmom_test
 {
-inline constexpr EqmomClosureVersions centered_versions{3, 2, 2};
+inline constexpr EqmomClosureVersions centered_versions{.inversion = EqmomInversionVersion::StrictCentered};
 
 inline EqmomPopulationEndpoint targeted_birth_endpoint(
     const EqmomPopulationSchema& schema, double number, double target_kg, EqmomBetaBirthWidth width)

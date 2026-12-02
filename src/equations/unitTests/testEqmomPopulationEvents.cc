@@ -1418,7 +1418,8 @@ TEST(EqmomTargetedBirthTest, AffineAndCubicTargetMassWithResolvedCutDistances)
     {
         const double lower = b * b * b, upper = (b + 1) * (b + 1) * (b + 1);
         const auto cubic = eqmom_test::with_coordinates(
-            make_family({lower, upper, inf}, {2, 1}), std::array{cube, physical}, EqmomClosureVersions{3, 2, 2});
+            make_family({lower, upper, inf}, {2, 1}), std::array{cube, physical},
+            EqmomClosureVersions{.inversion = EqmomInversionVersion::StrictCentered});
         for (const auto width : {absolute_birth, relative_birth})
             for (const double mean : {.25, .75, 1 - 0x1p-16})
             {
@@ -1452,8 +1453,8 @@ TEST(EqmomTargetedBirthTest, AffineAndCubicTargetMassWithResolvedCutDistances)
 
 TEST(EqmomTargetedBirthTest, RelativeMicrobubbleWidthReplaysWhereExtremeAbsoluteWidthHitsTheBoundary)
 {
-    const auto schema =
-        eqmom_test::with_coordinates(make_family({0., 1.}, {2}), std::array{cube}, EqmomClosureVersions{3, 2, 2});
+    const auto schema = eqmom_test::with_coordinates(make_family({0., 1.}, {2}), std::array{cube},
+        EqmomClosureVersions{.inversion = EqmomInversionVersion::StrictCentered});
     const auto empty = coordinate_atom(schema, 0., 0.);
     constexpr double target = 1e-18;
     auto events = batch(schema, .5);
@@ -1506,8 +1507,8 @@ TEST(EqmomTargetedBirthTest, RelativeMicrobubbleWidthReplaysWhereExtremeAbsolute
 
 TEST(EqmomTargetedBirthTest, WidthPoliciesReplayAtMatchedTargetsAcrossUnitShape)
 {
-    const auto schema =
-        eqmom_test::with_coordinates(make_family({0., 1.}, {2}), std::array{cube}, EqmomClosureVersions{3, 2, 2});
+    const auto schema = eqmom_test::with_coordinates(make_family({0., 1.}, {2}), std::array{cube},
+        EqmomClosureVersions{.inversion = EqmomInversionVersion::StrictCentered});
     const auto empty = coordinate_atom(schema, 0., 0.);
     for (const double mean : {.005, .01, .03})
     {
@@ -1535,8 +1536,8 @@ TEST(EqmomTargetedBirthTest, WidthPoliciesReplayAtMatchedTargetsAcrossUnitShape)
 
 TEST(EqmomCoordinateSourceTest, NarrowSkewedBetaReplayResolvesTheOuterTail)
 {
-    const auto schema =
-        eqmom_test::with_coordinates(make_family({0., 1.}, {2}), std::array{cube}, EqmomClosureVersions{3, 2, 2});
+    const auto schema = eqmom_test::with_coordinates(make_family({0., 1.}, {2}), std::array{cube},
+        EqmomClosureVersions{.inversion = EqmomInversionVersion::StrictCentered});
     const auto empty = coordinate_atom(schema, 0., 0.);
     constexpr double mean = 9.9e-7, width = .01 * mean;
     auto events = batch(schema, 1.);
