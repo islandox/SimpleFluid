@@ -1,5 +1,5 @@
 /** @file LowMachEqmomRestart.hh
- * @brief Private v12 EQMOM archive implementation.
+ * @brief Private v13 EQMOM archive implementation.
  */
 #pragma once
 

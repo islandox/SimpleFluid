@@ -151,8 +151,20 @@ struct Problem
         {
             const auto block = moments.segment(*fields.schema, r);
             count += block[0];
-            mass += std::fma(
-                fields.schema->segment_width_kg(r), block[1], fields.schema->segments()[r].lower_mass_kg * block[0]);
+            const auto& spec = fields.schema->segments()[r];
+            const double width = fields.schema->segment_physical_scale_kg(r);
+            if (spec.coordinate == EqmomCoordinateKind::PhysicalMass)
+                mass += std::fma(width, block[1], spec.lower_mass_kg * block[0]);
+            else
+            {
+                // Analytical oracle in root mass. The production code keeps
+                // coefficients in a binary scale and contracts them separately.
+                const double b = std::cbrt(spec.lower_mass_kg);
+                const double a =
+                    std::isfinite(spec.upper_mass_kg) ? std::cbrt(spec.upper_mass_kg) - b : std::cbrt(width);
+                mass += spec.lower_mass_kg * block[0] + 3 * b * b * a * block[1] + 3 * b * a * a * block[2] +
+                        a * a * a * block[3];
+            }
         }
         auto& cell = fields.cells.at(c);
         cell.number = count.value();
@@ -273,6 +285,60 @@ TEST(LowMachEqmomTransportTest, ClosedRecirculationPreservesContinuousAndEndpoin
             EXPECT_EQ(result.euler_stages, 2u);
         if (method == Method::Implicit)
             EXPECT_LE(result.maximum_stored_matrix_residual, 2e-13);
+    }
+}
+
+TEST(LowMachEqmomTransportTest, AllSchemesConserveMixedDirectionalPacketsAndEveryLocalOrder)
+{
+    auto cubic = beta(0., 8., 2, 3);
+    cubic.coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
+    Problem problem(cartesian({0., 1., 2.}, {0., 1., 2.}), {cubic, beta(8., 12.)});
+    check_ownership(*problem.mesh, 4, 2);
+    auto moments = problem.blank();
+    problem.uniform(moments, 0, .125);
+    problem.uniform(moments, 1, .03125);
+    for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+        problem.set(c, moments);
+    for (const LO face : problem.carrier.owned_face_ids())
+    {
+        if (!problem.mesh->is_interior_face(face))
+            continue;
+        const auto center = problem.mesh->face_centroid(face);
+        const auto area = problem.mesh->face_area_vector(face);
+        problem.carrier.set_owned_value(
+            face, .25 * (area.x * (center.y < 1. ? 1. : -1.) + area.y * (center.x < 1. ? -1. : 1.)));
+    }
+    constexpr double dt = .5, family_kg = .125 * 8 / 4 + .03125 * 10;
+    const EqmomExpandedLayout layout(*problem.fields.schema);
+    ASSERT_EQ(layout.total_moment_width, 8u);
+    for (const auto [method, mc] : {std::pair{Method::Implicit, false}, std::pair{Method::Kinetic, false},
+             std::pair{Method::Linear, false}, std::pair{Method::Linear, true}})
+    {
+        SCOPED_TRACE(::testing::Message() << static_cast<int>(method) << ' ' << mc);
+        EqmomLinearOptions linear;
+        if (mc)
+            linear.limiter = EqmomLinearLimiter::TvdMc;
+        const auto swept = problem.advance(method, dt, {}, linear);
+        check_conservation(problem, swept);
+        for (const LO face : problem.carrier.owned_face_ids())
+        {
+            const double flux = problem.carrier.owned_value(face);
+            const auto& receipt = swept.owned_faces[problem.carrier.owned_row(face)];
+            for (const bool forward : {true, false})
+            {
+                const auto& packet = forward ? receipt.forward : receipt.backward;
+                const double amount = (forward ? flux > 0 : flux < 0) ? dt * std::abs(flux) : 0;
+                const double kg = amount * family_kg;
+                EXPECT_NEAR(packet.mass_kg, kg, 4096 * std::numeric_limits<double>::epsilon() * kg);
+                EXPECT_NEAR(packet.channels.front(), kg, 4096 * std::numeric_limits<double>::epsilon() * kg);
+                for (std::size_t k = 0; k < moments.moments.size(); ++k)
+                {
+                    const double expected = amount * moments.moments[k];
+                    EXPECT_NEAR(packet.channels[layout.species_count + k], expected,
+                        4096 * std::numeric_limits<double>::epsilon() * expected);
+                }
+            }
+        }
     }
 }
 

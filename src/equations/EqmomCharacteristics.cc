@@ -1,6 +1,6 @@
 #include "equations/EqmomCharacteristics.hh"
 
-#include "equations/details/EqmomKernel.hh"
+#include "equations/details/EqmomSegmentCoordinate.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <algorithm>
@@ -290,7 +290,7 @@ Characteristic trace_between(const EqmomPopulationSchema& schema, const EqmomGro
             const double remaining = duration - elapsed.value();
             const Advance advance = exact ? affine_advance(rate, result.mass, remaining, direction)
                                           : numerical_advance(rate, result.mass, time, group_end,
-                                                schema.segment_width_kg(segment), tolerance);
+                                                schema.segment_physical_scale_kg(segment), tolerance);
             elapsed += advance.elapsed;
             result.mass = advance.mass;
             if (result.affine_slope)
@@ -355,13 +355,12 @@ Characteristic trace(const EqmomPopulationSchema& schema, const EqmomGrowthLaw& 
     return trace_between(schema, law, source_segment, mass, start, start + duration, relative_tolerance);
 }
 
-std::vector<double> preimage_cuts(const eqmom_kernel_detail::KernelSchema& kernel, const EqmomGrowthLaw& law,
+std::vector<double> preimage_cuts(const EqmomPopulationSchema& schema, const EqmomGrowthLaw& law,
     std::size_t source_segment, double start, double duration, double relative_tolerance)
 {
-    const auto& schema = kernel.population();
     const auto segments = schema.segments();
     const auto& donor = segments[source_segment];
-    const auto coordinate = kernel.coordinate(source_segment);
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, source_segment};
     const double end = start + duration;
     std::vector<double> cuts;
     auto add_preimage = [&](std::size_t segment, double mass, double time)

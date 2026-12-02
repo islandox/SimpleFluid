@@ -30,6 +30,7 @@ struct EqmomQuadratureRule
     double max_relative_moment_error{};
     std::size_t max_moment_error_segment{};
     std::size_t max_moment_error_order{};
+    std::vector<double> relative_mass_errors; ///< Segment kg contractions against the frozen rule.
 
     /** Active points from the given segment, in primary component and increasing local coordinate order. */
     [[nodiscard]] std::span<const EqmomSecondaryPoint> segment(std::size_t index) const

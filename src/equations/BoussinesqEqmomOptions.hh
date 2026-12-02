@@ -9,6 +9,7 @@ namespace SimpleFluid::Reacting
 {
 struct BoussinesqEqmomOptions
 {
+    /** Sizes and coordinates of all transported segment blocks. Mass boundaries are in kg. */
     std::shared_ptr<const EqmomPopulationSchema> schema;
     /** Construct local events at the current liquid temperature and carrier pressure. */
     std::function<EqmomEventBatch(const ReactionContext&, double duration_s,

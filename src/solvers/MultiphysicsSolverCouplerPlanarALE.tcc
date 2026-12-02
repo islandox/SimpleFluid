@@ -370,9 +370,10 @@ template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALES
             for (const auto& subset : subsets)
                 omitted.gas_subsets += slots.liquid_only(catalog, subset.species);
         }
-        return detail::ale_species::SnapshotLayout::typed(d_solver.d_mesh->num_owned_cells(),
-            catalog.species().size(), options.population_ids.size(), events.size(), subsets.size(), omitted,
-            options.eqmom ? options.eqmom->schema->total_moment_width() : 0);
+        return detail::ale_species::SnapshotLayout::typed(d_solver.d_mesh->num_owned_cells(), catalog.species().size(),
+            options.population_ids.size(), events.size(), subsets.size(), omitted,
+            options.eqmom ? options.eqmom->schema->total_moment_width() : 0,
+            options.eqmom ? options.eqmom->schema->fingerprint() : 0);
     }
 
     /** @brief Save the accepted shared temperature and carrier pressure for every transport replay. */

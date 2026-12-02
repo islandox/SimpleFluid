@@ -1,4 +1,5 @@
 #include "solvers/details/LowMachEqmomTransport.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 
 #include "FVM/ALEControlVolumeState.hh"
 #include "equations/CollectiveValidation.hh"
@@ -319,7 +320,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void finish_implicit(const Mesh& mesh, const Face& car
     const transport_consistency_detail::BatchedWorkspace& workspace, std::span<const double> accepted_material_volumes,
     EqmomTransportResult& result)
 {
-    constexpr std::size_t donor_columns = 7; // Volume density, carrier velocity and separately prescribed slip.
+    constexpr std::size_t donor_columns = 8; // Volume and sample kg densities, carrier velocity and slip.
     std::optional<MultiVector> donor_owned, donor_overlap, volume_owned, volume_overlap;
     collective_detail::collective_local_validation(mesh, "EQMOM implicit converged donor recovery",
         [&]
@@ -339,6 +340,11 @@ SIMPLEFLUID_SOLVERS_LOCAL void finish_implicit(const Mesh& mesh, const Face& car
                     commit_eqmom_cell(fields, fields.cells[i], amount, fields.cells[i].advected_material_volume_m3);
                 const auto donor = recover_eqmom_cell(fields, candidate);
                 write(i, 0) = donor.volume_m3 / buffers.rows[i].volume;
+                Sum measured_mass;
+                for (const auto& sample : donor.samples)
+                    detail::binary64::append_product(measured_mass, sample.point.weight, sample.point.physical_mass_kg);
+                write(i, 7) = measured_mass.value() / buffers.rows[i].volume;
+                (void) certify_eqmom_channels(*fields.schema, layout, amount, measured_mass.value(), 2e-13);
                 for (std::size_t j = 0; j < 3; ++j)
                 {
                     write(i, 1 + j) = candidate.velocity.component(j);
@@ -374,8 +380,8 @@ SIMPLEFLUID_SOLVERS_LOCAL void finish_implicit(const Mesh& mesh, const Face& car
                 write(row, 0) = forward ? packet.material_volume_m3 : -packet.material_volume_m3;
                 for (std::size_t k = 0; k < layout.total_channels; ++k)
                     packet.channels[k] = forward ? q(row, k) : -q(row, k);
-                packet.mass_kg = fields.schema->scaled_mass(std::span(packet.channels).first(layout.species_count)) *
-                                 fields.schema->mass_scale_kg();
+                packet.mass_kg = (duration * std::abs(phi)) * trace(donor, 7);
+                (void) certify_eqmom_channels(*fields.schema, layout, packet.channels, packet.mass_kg, 2e-13);
                 require(std::isfinite(packet.mass_kg) && std::isfinite(packet.material_volume_m3),
                     "EQMOM implicit physical face receipt is unrepresentable.");
                 for (std::size_t j = 0; j < 3; ++j)

@@ -1,6 +1,6 @@
 #include "equations/EqmomMoments.hh"
 
-#include "equations/details/EqmomKernel.hh"
+#include "equations/details/EqmomSegmentCoordinate.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <cmath>
@@ -12,16 +12,13 @@ namespace SimpleFluid::Reacting
 {
 namespace
 {
+using eqmom_coordinate_detail::EqmomSegmentCoordinate;
 using enum EqmomInversionStatus;
 using Block = std::array<double, 5>;
-using eqmom_kernel_detail::KernelSchema;
 using Sum = detail::CompensatedSum<double>;
 constexpr double epsilon = std::numeric_limits<double>::epsilon();
 constexpr double rank_tolerance = 64 * epsilon;
 constexpr double reconstruction_tolerance = 512 * epsilon;
-// Relative root resolution and separation in the computed closure polynomial.
-// Rounding in the input moments can further limit the recovered width's accuracy.
-constexpr double width_resolution = 1e-7;
 
 struct Coordinates
 {
@@ -99,16 +96,16 @@ bool in_support(const EqmomPopulationSchema& schema, std::size_t r, double local
 }
 
 template<EqmomKernelKind Kernel>
-EqmomSegmentInversion certify(const KernelSchema& kernel, std::size_t r, const Coordinates& c, std::size_t orders,
-    const Fit& fit, EqmomInversionStatus status)
+EqmomSegmentInversion certify(const EqmomPopulationSchema& schema, std::size_t r, const Coordinates& c,
+    std::size_t orders, const Fit& fit, EqmomInversionStatus status)
 {
     EqmomSegmentInversion result;
     const double width = std::scalbn(fit.width, c.exponent);
     if (!std::isfinite(width) || (fit.width > 0 && !(width > 0)))
         return rejected(IllConditioned);
 
-    const auto mapping = kernel.coordinate(r);
-    const double expected_mass = kernel.legacy_encoding() ? 0 : mapping.segment_mass_kg(c.normalized, c.exponent);
+    const auto mapping = EqmomSegmentCoordinate{schema, r};
+    const double expected_mass = mapping.segment_mass_kg(c.normalized, c.exponent);
     const int mass_units = expected_mass > 0 && std::isfinite(expected_mass) ? std::ilogb(expected_mass) : 0;
     double previous_abscissa = 0;
     Sum physical_mass;
@@ -120,7 +117,7 @@ EqmomSegmentInversion certify(const KernelSchema& kernel, std::size_t r, const C
         if (!(weight > 0) || !std::isfinite(weight) || (fit.means[i] > 0 && !(local > 0)))
             return rejected(IllConditioned);
         const double abscissa = mapping.local_to_physical_mass_kg(local);
-        if (!in_support(kernel.population(), r, local, abscissa, !(width > 0)))
+        if (!in_support(schema, r, local, abscissa, !(width > 0)))
             return rejected(SupportViolation);
         if (i > 0 && !(abscissa > previous_abscissa))
             return rejected(IllConditioned);
@@ -147,11 +144,13 @@ EqmomSegmentInversion certify(const KernelSchema& kernel, std::size_t r, const C
         if (!std::isfinite(mean_kg) || !(mean_kg > 0))
             return rejected(ReconstructionFailure);
         result.components[i] = {weight, local, mean_kg, width};
-        if (!kernel.legacy_encoding())
-            detail::binary64::append_scaled_product(physical_mass, fraction, mean_kg, -mass_units);
+        detail::binary64::append_scaled_product(physical_mass, fraction, mean_kg, -mass_units);
     }
-    if (!kernel.legacy_encoding() && !detail::binary64::close(physical_mass.value(),
-                                         std::scalbn(expected_mass, -mass_units), reconstruction_tolerance))
+    const double kg = std::scalbn(expected_mass, -mass_units);
+    if (!(std::isfinite(kg) && kg > 0) || !std::isfinite(physical_mass.value()))
+        return rejected(ReconstructionFailure);
+    result.relative_mass_error = std::abs(physical_mass.value() - kg) / kg;
+    if (!(result.relative_mass_error <= reconstruction_tolerance))
         return rejected(ReconstructionFailure);
 
     for (std::size_t k = 0; k < orders; ++k)
@@ -212,23 +211,24 @@ double variance(const Block& m)
 }
 
 template<EqmomKernelKind Kernel>
-EqmomSegmentInversion invert_one(const KernelSchema& kernel, std::size_t r, const Coordinates& c, std::size_t orders)
+EqmomSegmentInversion invert_one(
+    const EqmomPopulationSchema& schema, std::size_t r, const Coordinates& c, std::size_t orders)
 {
     const auto& m = c.normalized;
     if (!(m[1] > 0))
-        return certify<Kernel>(kernel, r, c, orders, {{0, 0}, {1, 0}, 1, 0}, EndpointDirac);
+        return certify<Kernel>(schema, r, c, orders, {{0, 0}, {1, 0}, 1, 0}, EndpointDirac);
     const double v = variance(m);
     if (v < -rank_tolerance * m[2])
         return rejected(InconsistentRank);
     if (v <= rank_tolerance * m[2])
-        return certify<Kernel>(kernel, r, c, orders, {{m[1], 0}, {1, 0}, 1, 0}, Dirac);
+        return certify<Kernel>(schema, r, c, orders, {{m[1], 0}, {1, 0}, 1, 0}, Dirac);
     const double denominator = Kernel == EqmomKernelKind::Beta ? c.beta_localizer[0] : m[1];
     if (!(denominator > 0))
         return rejected(SupportViolation);
     const double width = v / denominator;
     if (!(width > 0) || !std::isfinite(width))
         return rejected(IllConditioned);
-    return certify<Kernel>(kernel, r, c, orders, {{m[1], 0}, {1, 0}, 1, width}, OneKernel);
+    return certify<Kernel>(schema, r, c, orders, {{m[1], 0}, {1, 0}, 1, width}, OneKernel);
 }
 
 // Recover the eigenvalues of the two-point symmetric Jacobi matrix. The
@@ -254,7 +254,7 @@ Fit wheeler(const Block& m, double width)
 }
 
 template<EqmomKernelKind Kernel>
-EqmomSegmentInversion certify_atomic(const KernelSchema& kernel, std::size_t r, const Coordinates& c)
+EqmomSegmentInversion certify_atomic(const EqmomPopulationSchema& schema, std::size_t r, const Coordinates& c)
 {
     const auto& m = c.normalized;
     const double scale = std::scalbn(1.0, c.exponent);
@@ -270,7 +270,7 @@ EqmomSegmentInversion certify_atomic(const KernelSchema& kernel, std::size_t r, 
     const auto fit = wheeler(m, 0);
     if (fit.size && fit.means[0] > 0)
     {
-        const auto interior = certify<Kernel>(kernel, r, c, 5, fit, AtomicPair);
+        const auto interior = certify<Kernel>(schema, r, c, 5, fit, AtomicPair);
         if (interior.valid())
             return interior;
     }
@@ -280,7 +280,7 @@ EqmomSegmentInversion certify_atomic(const KernelSchema& kernel, std::size_t r, 
         const double right = m[1] / high;
         if (high > m[1] && right > 0 && right < 1)
         {
-            const auto endpoint = certify<Kernel>(kernel, r, c, 5, {{0, high}, {1 - right, right}, 2, 0}, AtomicPair);
+            const auto endpoint = certify<Kernel>(schema, r, c, 5, {{0, high}, {1 - right, right}, 2, 0}, AtomicPair);
             if (endpoint.valid() || endpoint.status == SupportViolation)
                 return endpoint;
         }
@@ -534,7 +534,7 @@ std::optional<WidthInterval> enclose_width_root(const Polynomial& p, const Polyn
     const double radius = 2 * (evaluation_error(p, errors, u) + std::abs(evaluate(p, u))) / gradient;
     const double lo = std::nextafter(u - radius, 0.);
     const double hi = std::nextafter(u + radius, 1.);
-    if (!(lo > 0 && hi < 1 && radius <= width_resolution * u))
+    if (!(lo > 0 && hi < 1))
         return {};
 
     // A uniform Lipschitz bound on p' over [0,1] certifies a single
@@ -600,14 +600,35 @@ RootSupport support_over_width(const Coordinates& c, const std::array<Polynomial
     return lower;
 }
 
+MatrixRank raw_hankel_rank(const Coordinates& c)
+{
+    const auto rank = hankel_rank(c.normalized);
+    if (rank == MatrixRank::Singular)
+        return rank;
+    // The correlations in the raw Hankel test divide by Schur pivots.
+    // For a close atomic pair this can amplify input rounding. Enclose the
+    // determinant in the original normalized moments before classifying
+    // the rank boundary. The candidate still needs the full forward test.
+    std::array<Enclosure, 5> m;
+    for (std::size_t k = 0; k < m.size(); ++k)
+        m[k] = {c.normalized[k], c.uncertainty[k]};
+    const auto v = m[2] + Enclosure{-1} * (m[1] * m[1]);
+    const auto w = m[4] + Enclosure{-1} * (m[2] * m[2]);
+    const auto xy = m[3] + Enclosure{-1} * (m[1] * m[2]);
+    const auto det = v * w + Enclosure{-1} * (xy * xy);
+    if (v.value > v.error && w.value > w.error && std::abs(det.value) <= det.error)
+        return MatrixRank::Singular;
+    return rank;
+}
+
 template<EqmomKernelKind Kernel>
-EqmomSegmentInversion invert_two(const KernelSchema& kernel, std::size_t r, const Coordinates& c)
+EqmomSegmentInversion invert_two(const EqmomPopulationSchema& schema, std::size_t r, const Coordinates& c)
 {
     const auto& m = c.normalized;
     const double input_variance = variance(m);
     if (!(m[1] > 0) || input_variance <= rank_tolerance * m[2])
     {
-        if (!kernel.legacy_encoding() && m[1] > 0)
+        if (m[1] > 0)
         {
             const auto first = Enclosure{m[1], c.uncertainty[1]};
             const auto second = Enclosure{m[2], c.uncertainty[2]};
@@ -615,10 +636,10 @@ EqmomSegmentInversion invert_two(const KernelSchema& kernel, std::size_t r, cons
             if (input_variance > bound.error + std::abs(input_variance - bound.value))
                 return rejected(IllConditioned);
         }
-        return invert_one<Kernel>(kernel, r, c, 5);
+        return invert_one<Kernel>(schema, r, c, 5);
     }
 
-    const auto hankel = hankel_rank(m);
+    const auto hankel = raw_hankel_rank(c);
     if (hankel == MatrixRank::Invalid)
         return rejected(InconsistentRank);
 
@@ -640,26 +661,23 @@ EqmomSegmentInversion invert_two(const KernelSchema& kernel, std::size_t r, cons
         {
             // When L_x is singular, its second row is m2/m1 times its
             // first row. The appended (m3,m4) column must share that range.
-            if (!kernel.legacy_encoding())
-            {
-                const double predicted = eqmom_coordinate_detail::mass_product_ratio(m[2], m[3], 1., m[1]);
-                if (!detail::binary64::close(m[4], predicted, rank_tolerance))
-                    return rejected(InconsistentRank);
-            }
+            const double predicted = eqmom_coordinate_detail::mass_product_ratio(m[2], m[3], 1., m[1]);
+            if (!detail::binary64::close(m[4], predicted, rank_tolerance))
+                return rejected(InconsistentRank);
             if (hankel != MatrixRank::Singular)
-                return rejected(kernel.legacy_encoding() ? InconsistentRank : IllConditioned);
+                return rejected(IllConditioned);
         }
     }
     if (hankel == MatrixRank::Singular)
     {
-        const auto atomic = certify_atomic<Kernel>(kernel, r, c);
+        const auto atomic = certify_atomic<Kernel>(schema, r, c);
         return atomic.valid() || atomic.status == SupportViolation ? atomic : rejected(IllConditioned);
     }
 
     // Prefer the certified lower-rank density. In particular, a Beta kernel
     // itself admits an equivalent mixture of two Betas with incremented
     // shape parameters. Width uniqueness applies at full component rank.
-    const auto single = invert_one<Kernel>(kernel, r, c, 5);
+    const auto single = invert_one<Kernel>(schema, r, c, 5);
     if (single.valid())
         return single;
     const double width_limit = variance(m) / (Kernel == EqmomKernelKind::Beta ? c.beta_localizer[0] : m[1]);
@@ -682,101 +700,65 @@ EqmomSegmentInversion invert_two(const KernelSchema& kernel, std::size_t r, cons
 
     const auto roots = isolate(closure, 4);
     auto accepted = rejected(NoAdmissibleWidth);
-    double accepted_u = 1;
     const auto slope = derivative(closure);
+    const auto errors = closure_coefficient_errors<Kernel>(c, width_limit, b, closure);
+    if (!std::ranges::all_of(errors.closure, [](double value) { return std::isfinite(value); }))
+        return rejected(IllConditioned);
+
     bool unresolved = false;
-    const bool certified_width = !kernel.legacy_encoding();
     std::optional<WidthInterval> accepted_interval;
-    WidthErrors errors{};
-    if (certified_width)
-    {
-        errors = closure_coefficient_errors<Kernel>(c, width_limit, b, closure);
-        if (!std::ranges::all_of(errors.closure, [](double value) { return std::isfinite(value); }))
-            return rejected(IllConditioned);
-        const auto extrema = isolate(slope, 3);
-        for (std::size_t i = 0; i < extrema.size; ++i)
-        {
-            const double u = extrema.values[i];
-            if (std::abs(evaluate(closure, u)) <= evaluation_error(closure, errors.closure, u))
-                unresolved = true;
-        }
-        // Rank-one and atomic endpoints have already had a full forward
-        // test. An uncertain endpoint sign can still hide another root.
-        for (double u : {0., 1.})
-            if (std::abs(evaluate(closure, u)) <= evaluation_error(closure, errors.closure, u))
-                unresolved = true;
-    }
+    const auto extrema = isolate(slope, 3);
+    const auto unresolved_sign = [&](double u)
+    { return std::abs(evaluate(closure, u)) <= evaluation_error(closure, errors.closure, u); };
+    for (std::size_t i = 0; i < extrema.size; ++i)
+        unresolved |= unresolved_sign(extrema.values[i]);
+    // The rank-one and atomic endpoints have already had a forward test.
+    unresolved |= unresolved_sign(0) || unresolved_sign(1);
     for (std::size_t i = 0; i < roots.size; ++i)
     {
         const double u = roots.values[i];
         if (!(u > 0 && u < 1))
             continue;
-        std::optional<WidthInterval> interval;
-        if (certified_width)
+        const auto interval = enclose_width_root(closure, errors.closure, u);
+        if (!interval)
         {
-            interval = enclose_width_root(closure, errors.closure, u);
-            if (!interval)
-            {
-                unresolved = true;
-                continue;
-            }
-            const auto support = support_over_width<Kernel>(c, b, errors, u, *interval);
-            if (support != RootSupport::Admissible)
-            {
-                unresolved = unresolved || support == RootSupport::Unresolved;
-                continue;
-            }
+            unresolved = true;
+            continue;
+        }
+        const auto support = support_over_width<Kernel>(c, b, errors, u, *interval);
+        if (support != RootSupport::Admissible)
+        {
+            unresolved |= support == RootSupport::Unresolved;
+            continue;
         }
         const Block moments{1, m[1], evaluate(b[2], u), evaluate(b[3], u), evaluate(b[4], u)};
         const auto fit = wheeler(moments, u * width_limit);
         if (!fit.size || !(fit.width > 0))
         {
-            unresolved = unresolved || certified_width;
+            unresolved = true;
             continue;
         }
-        const auto candidate = certify<Kernel>(kernel, r, c, 5, fit, TwoKernels);
+        const auto candidate = certify<Kernel>(schema, r, c, 5, fit, TwoKernels);
         if (!candidate.valid())
-        {
-            unresolved = unresolved || certified_width;
-            continue;
-        }
-        if (interval)
-        {
-            if (accepted_interval)
-            {
-                if (accepted_interval->upper < interval->lower || interval->upper < accepted_interval->lower)
-                    return rejected(AmbiguousWidth);
-                unresolved = true;
-                continue;
-            }
-            accepted = candidate;
-            accepted_interval = interval;
-            continue;
-        }
-
-        Sum magnitude;
-        double power = 1;
-        for (const double coefficient : closure)
-        {
-            magnitude += std::abs(coefficient) * power;
-            power *= u;
-        }
-        const double derivative_at_root = std::abs(evaluate(slope, u));
-        if (!(derivative_at_root > 0) || 32 * epsilon * magnitude.value() > width_resolution * (derivative_at_root * u))
         {
             unresolved = true;
             continue;
         }
-        if (accepted.valid() && std::abs(u - accepted_u) > width_resolution * std::max(u, accepted_u))
-            return rejected(AmbiguousWidth);
+        if (accepted_interval)
+        {
+            if (accepted_interval->upper < interval->lower || interval->upper < accepted_interval->lower)
+                return rejected(AmbiguousWidth);
+            unresolved = true;
+            continue;
+        }
         accepted = candidate;
-        accepted_u = u;
+        accepted_interval = interval;
     }
     return unresolved ? rejected(IllConditioned) : accepted;
 }
 
 template<EqmomKernelKind Kernel, std::size_t Nodes>
-EqmomSegmentInversion invert(const KernelSchema& kernel, std::size_t r, std::span<const double> input)
+EqmomSegmentInversion invert(const EqmomPopulationSchema& schema, std::size_t r, std::span<const double> input)
 {
     if (input.size() != 2 * Nodes + 1 ||
         !std::ranges::all_of(input, [](double m) { return std::isfinite(m) && m >= 0; }))
@@ -805,50 +787,34 @@ EqmomSegmentInversion invert(const KernelSchema& kernel, std::size_t r, std::spa
         if (!std::isfinite(c.normalized[k]) || (input[k] > 0 && !(c.normalized[k] > 0)))
             return rejected(IllConditioned);
     if constexpr (Nodes == 1)
-        return invert_one<Kernel>(kernel, r, c, input.size());
+        return invert_one<Kernel>(schema, r, c, input.size());
     else
-        return invert_two<Kernel>(kernel, r, c);
+        return invert_two<Kernel>(schema, r, c);
 }
 } // namespace
 
-namespace eqmom_kernel_detail
+EqmomSegmentInversion invert_eqmom_segment(
+    const EqmomPopulationSchema& schema, std::size_t r, std::span<const double> moments)
 {
-EqmomSegmentInversion invert_segment(const KernelSchema& kernel, std::size_t r, std::span<const double> moments)
-{
-    const auto& schema = kernel.population();
     if (r >= schema.segments().size())
         return rejected(InvalidInput);
     const auto& spec = schema.segments()[r];
     if (spec.kernel == EqmomKernelKind::Beta)
-        return spec.primary_nodes == 1 ? invert<EqmomKernelKind::Beta, 1>(kernel, r, moments)
-                                       : invert<EqmomKernelKind::Beta, 2>(kernel, r, moments);
-    return spec.primary_nodes == 1 ? invert<EqmomKernelKind::ShiftedGamma, 1>(kernel, r, moments)
-                                   : invert<EqmomKernelKind::ShiftedGamma, 2>(kernel, r, moments);
+        return spec.primary_nodes == 1 ? invert<EqmomKernelKind::Beta, 1>(schema, r, moments)
+                                       : invert<EqmomKernelKind::Beta, 2>(schema, r, moments);
+    return spec.primary_nodes == 1 ? invert<EqmomKernelKind::ShiftedGamma, 1>(schema, r, moments)
+                                   : invert<EqmomKernelKind::ShiftedGamma, 2>(schema, r, moments);
 }
 
-EqmomFamilyInversion invert_moments(const KernelSchema& kernel, const EqmomExpandedMoments& expanded)
+EqmomFamilyInversion invert_eqmom_moments(const EqmomPopulationSchema& schema, const EqmomExpandedMoments& expanded)
 {
-    const auto& schema = kernel.population();
     EqmomFamilyInversion result;
     result.segments.reserve(schema.segments().size());
     const bool valid_width = expanded.moments.size() == schema.total_moment_width();
     for (std::size_t r = 0; r < schema.segments().size(); ++r)
         result.segments.push_back(
-            valid_width ? invert_segment(kernel, r, expanded.segment(schema, r)) : rejected(InvalidInput));
+            valid_width ? invert_eqmom_segment(schema, r, expanded.segment(schema, r)) : rejected(InvalidInput));
     return result;
 }
-} // namespace eqmom_kernel_detail
 
-#ifndef SIMPLEFLUID_EQMOM_TEST_PROVIDER
-EqmomSegmentInversion invert_eqmom_segment(
-    const EqmomPopulationSchema& schema, std::size_t r, std::span<const double> moments)
-{
-    return invert_segment(KernelSchema{schema}, r, moments);
-}
-
-EqmomFamilyInversion invert_eqmom_moments(const EqmomPopulationSchema& schema, const EqmomExpandedMoments& expanded)
-{
-    return invert_moments(KernelSchema{schema}, expanded);
-}
-#endif
 } // namespace SimpleFluid::Reacting

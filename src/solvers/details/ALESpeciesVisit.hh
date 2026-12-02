@@ -119,6 +119,8 @@ void visit_typed_gas_state(const Model& model, const Mesh& mesh, const LiquidOnl
             const double number = model.population_number_field(schema.population()).value(cell) * mesh.cell_volume(cell);
             const auto moments = Reacting::eqmom_unpack_moments(schema, number,
                 species.dispersedPopulations.front().amounts, model.eqmom_shapes()[owned]);
+            // The expanded block includes every segment's own order range,
+            // even when native number and kg have converged.
             for (const double moment : moments.moments)
                 sink.ordinary(moment);
         }

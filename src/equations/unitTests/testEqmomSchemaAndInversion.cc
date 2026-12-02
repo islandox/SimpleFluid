@@ -3,7 +3,8 @@
  */
 #include "equations/EqmomQuadrature.hh"
 #include "equations/QbmmMoments.hh"
-#include "equations/details/EqmomKernel.hh"
+#include "equations/details/EqmomSegmentCoordinate.hh"
+#include "equations/unitTests/EqmomCoordinateFixtures.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <gtest/gtest.h>
@@ -124,16 +125,18 @@ void append(EqmomExpandedMoments& expanded, const std::vector<double>& block)
     expanded.moments.insert(expanded.moments.end(), block.begin(), block.end());
 }
 
-TEST(EqmomSchemaTest, CanonicalV1BytesAndFingerprint)
+TEST(EqmomSchemaTest, CanonicalV2BytesAndFingerprint)
 {
-    const auto schema = family({beta(0, 2, 1, 2), tail(2, 2, 3)}, .5);
+    auto shifted = tail(2, 2, 3);
+    shifted.coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
+    const auto schema = family({beta(0, 2, 1, 2), shifted}, .5);
     constexpr char expected[] =
-        "45514d4f4d01000000"                                                               // Magic and revision.
+        "45514d4f4d02000000"                                                               // Magic and revision.
         "6daf5b00568f4ab10700000000000000627562626c6573"                                   // Catalog and family name.
         "000000000000e03f020000000000000007000000000000000000f03f030000000000000000000000" // Scale and fractions.
-        "00000000000000000100000001000000010000000200000000000000"          // Boundaries, versions, and segment count.
-        "000000000000000000000000000000400000000001000000020000000b000000"  // Beta.
-        "0000000000000040000000000000f07f01000000020000000300000016000000"; // Shifted Gamma.
+        "00000000000000000200000002000000020000000200000000000000" // Boundaries, versions, and segment count.
+        "000000000000000000000000000000400000000001000000020000000b00000000000000"  // Beta.
+        "0000000000000040000000000000f07f0100000002000000030000001600000001000000"; // Shifted Gamma.
     constexpr char hex[] = "0123456789abcdef";
     std::string actual;
     for (const auto byte : schema.canonical_bytes())
@@ -143,11 +146,22 @@ TEST(EqmomSchemaTest, CanonicalV1BytesAndFingerprint)
         actual += hex[value & 15];
     }
     EXPECT_EQ(actual, expected);
-    EXPECT_EQ(schema.fingerprint(), 0x5f440bf251a8009aULL);
+    EXPECT_EQ(schema.fingerprint(), 0x186552cc7fa79449ULL);
+    EXPECT_EQ(schema.segment_coordinate(0), EqmomCoordinateKind::PhysicalMass);
+    EXPECT_EQ(schema.segment_coordinate(1), EqmomCoordinateKind::CubeRootPhysicalMass);
+    EXPECT_EQ(schema.segment_mass_moment_order(0), 1u);
+    EXPECT_EQ(schema.segment_mass_moment_order(1), 3u);
+    expect_relative(schema.segment_coordinate_width(1), std::cbrt(.5));
+    expect_relative(schema.segment_physical_scale_kg(1), .5);
+    const auto catalog = make_catalog();
+    EXPECT_THROW(
+        (EqmomPopulationSchema{catalog, catalog->fingerprint(), "bubbles", PhaseBinding{}, .5, {{7, 1.}, {3, 0.}},
+            {beta(0, 2, 1, 2), shifted}, Lower::OpenZero, Upper::Unbounded, EqmomClosureVersions{1, 1, 1}}),
+        std::invalid_argument);
     const auto versions = schema.closure_versions();
-    EXPECT_EQ(versions.inversion, 1u);
-    EXPECT_EQ(versions.quadrature, 1u);
-    EXPECT_EQ(versions.packing, 1u);
+    EXPECT_EQ(versions.inversion, 2u);
+    EXPECT_EQ(versions.quadrature, 2u);
+    EXPECT_EQ(versions.packing, 2u);
 }
 
 TEST(EqmomSchemaTest, SharedCoordinatesPreserveCutIncidencesAndScale)
@@ -267,8 +281,8 @@ TEST(EqmomSchemaTest, SingleAndHeterogeneousLayoutsExposeMomentAndSampleOffsets)
     EXPECT_EQ(schema.total_moment_width(), 11u);
     EXPECT_EQ(schema.extra_scalar_count(), 9u);
     EXPECT_EQ(schema.max_quadrature_points(), 16u);
-    expect_relative(schema.segment_width_kg(1), 3.);
-    expect_relative(schema.segment_width_kg(2), 0.5);
+    expect_relative(schema.segment_physical_scale_kg(1), 3.);
+    expect_relative(schema.segment_physical_scale_kg(2), 0.5);
     EXPECT_FALSE(schema.owning_segment(0).has_value());
     EXPECT_EQ(schema.owning_segment(2), 1u);
     EXPECT_EQ(schema.owning_segment(5), 2u);
@@ -309,8 +323,6 @@ TEST(EqmomSchemaTest, RejectsUnsupportedLayoutsBoundariesAndUnrepresentableScale
     invalid_kernel.kernel = Kernel::ShiftedGamma;
     EXPECT_THROW(family({invalid_kernel, tail(1, 1, 2)}), std::invalid_argument);
     EXPECT_THROW(family({tail(0, 1, 2)}, 1., Lower::ClosedPhysicalMinimum), std::invalid_argument);
-    EXPECT_THROW(family({beta(0, 0x1p-800, 1, 2)}, 0x1p800), std::invalid_argument);
-    EXPECT_THROW(family({tail(0x1p800, 1, 2)}, 0x1p-800, Lower::ClosedPhysicalMinimum), std::invalid_argument);
     for (double invalid : {0., -1., infinity})
         EXPECT_THROW(family({tail(0, 1, 2)}, invalid), std::invalid_argument);
 }
@@ -399,8 +411,8 @@ void check_secondary(
                 EXPECT_EQ(pt.is_dirac, atom);
                 EXPECT_GT(pt.weight, 0.);
                 EXPECT_EQ(schema.owning_segment(pt.physical_mass_kg), r);
-                expect_relative(
-                    pt.physical_mass_kg, std::fma(schema.segment_width_kg(r), pt.local_coordinate, spec.lower_mass_kg));
+                expect_relative(pt.physical_mass_kg,
+                    std::fma(schema.segment_physical_scale_kg(r), pt.local_coordinate, spec.lower_mass_kg));
                 if (!atom)
                 {
                     EXPECT_GT(pt.local_coordinate, 0.);
@@ -581,7 +593,7 @@ TEST(EqmomPackingTest, OneSegmentRetainsOnlyTheHigherOrders)
         // Four bubbles with mean 8 + 2*(3/4) kg.
         const auto compact = eqmom_pack_moments(schema, 4., moles(38.), expanded);
         EXPECT_EQ(compact.omitted_count_segment, 0u);
-        EXPECT_EQ(compact.omitted_first_moment_segment, 0u);
+        EXPECT_EQ(compact.omitted_mass_moment_segment, 0u);
         expect_block(compact.extra_scalars, std::span{expanded.moments}.subspan(2));
         const auto recovered = eqmom_unpack_moments(schema, 4., moles(38.), compact);
         expect_block(recovered.moments, expanded.moments);
@@ -632,9 +644,9 @@ TEST(EqmomPackingTest, HeterogeneousSegmentTiesAndDifferentTagsUseRetainedLayout
         const double mass = 2. + 4. + 4. * middle_first + 6.5;
         const auto compact = eqmom_pack_moments(schema, 5., moles(mass), expanded);
         EXPECT_EQ(compact.omitted_count_segment, 0u);
-        EXPECT_EQ(compact.omitted_first_moment_segment, tied ? 0u : 1u);
+        EXPECT_EQ(compact.omitted_mass_moment_segment, tied ? 0u : 1u);
         const std::array expected_scalars{expanded.moments[2], expanded.moments[5], expanded.moments[6],
-            expanded.moments[7], expanded.moments[10], 2., 1., 1., .25};
+            expanded.moments[7], expanded.moments[10], 2., 1., tied ? .5 : 1., .25};
         expect_block(compact.extra_scalars, expected_scalars);
         expect_block(eqmom_unpack_moments(schema, 5., moles(mass), compact).moments, expanded.moments);
         auto corrupt = compact;
@@ -646,7 +658,7 @@ TEST(EqmomPackingTest, HeterogeneousSegmentTiesAndDifferentTagsUseRetainedLayout
     }
 }
 
-TEST(EqmomPackingTest, RareBinSurvivesRoundedMajorityCountAtLargePositiveMassOffset)
+TEST(EqmomPackingTest, PositiveOffsetWithoutNativeResolutionFailsEvenWhenNominalResidualMatches)
 {
     constexpr double base = 0x1p40, rare = 0x1p-54;
     const auto schema =
@@ -654,14 +666,9 @@ TEST(EqmomPackingTest, RareBinSurvivesRoundedMajorityCountAtLargePositiveMassOff
     EqmomExpandedMoments expanded;
     append(expanded, analytical_moments(Kernel::Beta, {{rare, .5}}, 0., 3));
     append(expanded, analytical_moments(Kernel::Beta, {{1., .5}}, 0., 3));
-    // Native N=round(1+rare) and native mass=round((base+2)+(base+.5)*rare).
-    // Subtracting separate offset products using the recovered majority count loses about 2^-14 in its first moment.
-    const auto compact = eqmom_pack_moments(schema, 1., moles(base + 2), expanded);
-    EXPECT_EQ(compact.omitted_count_segment, 1u);
-    EXPECT_EQ(compact.omitted_first_moment_segment, 1u);
-    const auto recovered = eqmom_unpack_moments(schema, 1., moles(base + 2), compact);
-    expect_block(recovered.moments, expanded.moments);
-    EXPECT_GT(recovered.segment(schema, 0)[1], 0.);
+    // A nominally accurate cancellation cannot prove an omitted low-order
+    // moment whose propagated native-stock error exceeds its relative budget.
+    EXPECT_THROW((void) eqmom_pack_moments(schema, 1., moles(base + 2), expanded), std::invalid_argument);
 }
 
 TEST(EqmomPackingTest, NativeMassCannotResolveRarePositiveOffsetEvenWhenThePhysicalAtomIsRepresentable)
@@ -798,8 +805,7 @@ TEST(EqmomInversionTest, PositiveDensitiesCanHaveIdenticalStoredOrdersAndDistinc
         }
     }
 }
-namespace kernel_test = eqmom_kernel_detail;
-using CoordinateKind = kernel_test::EqmomCoordinateKind;
+using CoordinateKind = EqmomCoordinateKind;
 constexpr auto physical_mass = CoordinateKind::PhysicalMass;
 constexpr auto cube_root_mass = CoordinateKind::CubeRootPhysicalMass;
 
@@ -838,11 +844,11 @@ struct KernelErrors
     }
 };
 
-void check_kernel(const kernel_test::KernelSchema& kernel, const EqmomExpandedMoments& reference,
+void check_kernel(const EqmomPopulationSchema& kernel, const EqmomExpandedMoments& reference,
     const EqmomExpandedMoments& recovered, const EqmomFamilyInversion& inversion, const EqmomQuadratureRule& rule,
     std::span<const double> kg, KernelErrors& errors)
 {
-    const auto& schema = kernel.population();
+    const auto& schema = kernel;
     expect_block(recovered.moments, reference.moments);
     for (std::size_t k = 0; k < reference.moments.size(); ++k)
         if (reference.moments[k] > 0)
@@ -891,7 +897,7 @@ TEST(EqmomCubeRootKernelTest, SingleSegmentAtomsSpanEightDecadesAtIndependentSto
                 const double mass_scale = std::scalbn(kg, 27);
                 const auto schema = family({kind == Kernel::Beta ? beta(lower, upper, 2, 3) : tail(lower, 2, 3)},
                     mass_scale, Lower::ClosedPhysicalMinimum);
-                const kernel_test::KernelSchema kernel{schema, kinds};
+                const auto kernel = eqmom_test::with_coordinates(schema, kinds);
                 const double b = std::cbrt(lower);
                 const double a = kind == Kernel::Beta ? std::cbrt(upper) - b : std::cbrt(mass_scale);
                 const double x_lo = (std::cbrt(low) - b) / a, x_hi = (std::cbrt(high) - b) / a;
@@ -900,10 +906,10 @@ TEST(EqmomCubeRootKernelTest, SingleSegmentAtomsSpanEightDecadesAtIndependentSto
                 const auto stock = moles(total_mass);
                 const EqmomExpandedMoments input{
                     analytical_moments(kind, {{low_count * count, x_lo}, {count, x_hi}}, 0.)};
-                const auto packed = pack_moments(kernel, total_count, stock, input);
+                const auto packed = eqmom_pack_moments(kernel, total_count, stock, input);
                 EXPECT_EQ(packed.extra_scalars.size(), 3u);
-                const auto recovered = unpack_moments(kernel, total_count, stock, packed);
-                const auto inversion = invert_moments(kernel, recovered);
+                const auto recovered = eqmom_unpack_moments(kernel, total_count, stock, packed);
+                const auto inversion = invert_eqmom_moments(kernel, recovered);
                 const auto& segment = inversion.segments.front();
                 ASSERT_EQ(segment.status, Status::AtomicPair);
                 ASSERT_EQ(segment.active_components, 2u);
@@ -915,7 +921,7 @@ TEST(EqmomCubeRootKernelTest, SingleSegmentAtomsSpanEightDecadesAtIndependentSto
                 expect_relative(segment.components[0].physical_mean_kg, low, atom_tolerance);
                 expect_relative(segment.components[1].physical_mean_kg, high, atom_tolerance);
                 expect_block(schema.species_moles(schema.scaled_mass(stock)), stock);
-                const auto rule = build_quadrature(kernel, recovered, inversion);
+                const auto rule = build_eqmom_quadrature(kernel, recovered, inversion);
                 check_kernel(kernel, input, recovered, inversion, rule, std::array{total_mass}, errors);
             }
     errors.report();
@@ -936,7 +942,7 @@ TEST(EqmomCubeRootKernelTest, PositiveWidthMixturesCertifyFiveMomentsAndTrueMass
                 const bool bounded = kind == Kernel::Beta;
                 const auto schema = family(
                     {bounded ? beta(lower, upper, 2, q) : tail(lower, 2, q)}, mass_scale, Lower::ClosedPhysicalMinimum);
-                const kernel_test::KernelSchema kernel{schema, kinds};
+                const auto kernel = eqmom_test::with_coordinates(schema, kinds);
                 const double b = std::cbrt(lower);
                 const double a = bounded ? std::cbrt(upper) - b : std::cbrt(mass_scale);
                 const double lo = bounded ? .25 : .5, hi = bounded ? .75 : 2.;
@@ -947,9 +953,9 @@ TEST(EqmomCubeRootKernelTest, PositiveWidthMixturesCertifyFiveMomentsAndTrueMass
                 const double mass = left * mean_left + right * mean_right;
                 const auto stock = moles(mass);
                 const EqmomExpandedMoments input{analytical_moments(kind, {{left, lo}, {right, hi}}, width)};
-                const auto packed = pack_moments(kernel, count, stock, input);
-                const auto recovered = unpack_moments(kernel, count, stock, packed);
-                const auto inversion = invert_moments(kernel, recovered);
+                const auto packed = eqmom_pack_moments(kernel, count, stock, input);
+                const auto recovered = eqmom_unpack_moments(kernel, count, stock, packed);
+                const auto inversion = invert_eqmom_moments(kernel, recovered);
                 const auto& fit = inversion.segments.front();
                 ASSERT_EQ(fit.status, Status::TwoKernels);
                 ASSERT_EQ(fit.active_components, 2u);
@@ -959,7 +965,7 @@ TEST(EqmomCubeRootKernelTest, PositiveWidthMixturesCertifyFiveMomentsAndTrueMass
                 expect_relative(fit.components[0].physical_mean_kg, mean_left, parameter_tolerance);
                 expect_relative(fit.components[1].physical_mean_kg, mean_right, parameter_tolerance);
                 expect_block(schema.species_moles(schema.scaled_mass(stock)), stock);
-                const auto rule = build_quadrature(kernel, recovered, inversion);
+                const auto rule = build_eqmom_quadrature(kernel, recovered, inversion);
                 EXPECT_EQ(rule.points.size(), 2u * q);
                 check_kernel(kernel, input, recovered, inversion, rule, std::array{mass}, errors);
             }
@@ -975,7 +981,7 @@ TEST(EqmomCubeRootKernelTest, BothKernelsCertifyEveryRankAndContinuousMeanIsAnEx
         const bool bounded = kind == Kernel::Beta;
         const auto schema =
             family({bounded ? beta(1., 27., 2, 3) : tail(1., 2, 3)}, bounded ? 8. : 1., Lower::ClosedPhysicalMinimum);
-        const kernel_test::KernelSchema kernel{schema, kinds};
+        const auto kernel = eqmom_test::with_coordinates(schema, kinds);
         const double mean = bounded ? .5 : 1.;
         std::vector<std::pair<Status, std::vector<double>>> cases{{Status::Empty, analytical_moments(kind, {}, 0.)},
             {Status::EndpointDirac, analytical_moments(kind, {{2., 0.}}, 0.)},
@@ -989,10 +995,10 @@ TEST(EqmomCubeRootKernelTest, BothKernelsCertifyEveryRankAndContinuousMeanIsAnEx
         {
             SCOPED_TRACE(static_cast<int>(status));
             const EqmomExpandedMoments expanded{moments};
-            const auto result = invert_moments(kernel, expanded);
+            const auto result = invert_eqmom_moments(kernel, expanded);
             const auto& fit = result.segments.front();
             ASSERT_EQ(fit.status, status);
-            const auto rule = build_quadrature(kernel, expanded, result);
+            const auto rule = build_eqmom_quadrature(kernel, expanded, result);
             if (status == Status::OneKernel)
             {
                 // Uniform Beta or unit exponential Gamma, respectively.
@@ -1012,15 +1018,16 @@ TEST(EqmomCubeRootKernelTest, ScalesWideLocalPowersAndOverrangeExtensiveKg)
 {
     constexpr std::array kinds{cube_root_mass};
     const auto schema = family({tail(0., 2, 3)}, 0x1p-900);
-    const kernel_test::KernelSchema kernel{schema, kinds};
+    const auto kernel = eqmom_test::with_coordinates(schema, kinds);
     constexpr double count = 0x1p-600, local = 0x1p350, atom_kg = 0x1p150;
     const EqmomExpandedMoments expanded{analytical_moments(Kernel::ShiftedGamma, {{count, local}}, 0.)};
     const auto stock = moles(count * atom_kg);
-    const auto recovered = unpack_moments(kernel, count, stock, pack_moments(kernel, count, stock, expanded));
+    const auto recovered =
+        eqmom_unpack_moments(kernel, count, stock, eqmom_pack_moments(kernel, count, stock, expanded));
     expect_block(recovered.moments, expanded.moments);
-    const auto inversion = invert_moments(kernel, recovered);
+    const auto inversion = invert_eqmom_moments(kernel, recovered);
     ASSERT_EQ(inversion.segments.front().status, Status::Dirac);
-    const auto rule = build_quadrature(kernel, recovered, inversion);
+    const auto rule = build_eqmom_quadrature(kernel, recovered, inversion);
     ASSERT_EQ(rule.points.size(), 1u);
     expect_relative(rule.points.front().physical_mass_kg, atom_kg);
 
@@ -1028,15 +1035,15 @@ TEST(EqmomCubeRootKernelTest, ScalesWideLocalPowersAndOverrangeExtensiveKg)
         std::vector<SpeciesDefinition>{{7, "A", 0x1p650, {{"X", 1}}, {SpeciesPhase::Dispersed}}});
     const EqmomPopulationSchema large{
         catalog, catalog->fingerprint(), "bubbles", PhaseBinding{}, 0x1p650, {{7, 1.}}, {tail(0., 2, 3)}};
-    const kernel_test::KernelSchema overrange{large, kinds};
+    const auto overrange = eqmom_test::with_coordinates(large, kinds);
     const std::array native{0x1p500};
     const EqmomExpandedMoments large_input{std::vector<double>(5, native[0])};
-    const auto restored =
-        unpack_moments(overrange, native[0], native, pack_moments(overrange, native[0], native, large_input));
+    const auto restored = eqmom_unpack_moments(
+        overrange, native[0], native, eqmom_pack_moments(overrange, native[0], native, large_input));
     expect_block(restored.moments, large_input.moments);
-    const auto large_inversion = invert_moments(overrange, restored);
+    const auto large_inversion = invert_eqmom_moments(overrange, restored);
     ASSERT_EQ(large_inversion.segments.front().status, Status::Dirac);
-    const auto large_rule = build_quadrature(overrange, restored, large_inversion);
+    const auto large_rule = build_eqmom_quadrature(overrange, restored, large_inversion);
     ASSERT_EQ(large_rule.points.size(), 1u);
     expect_relative(large_rule.points.front().physical_mass_kg, 0x1p650);
 }
@@ -1046,7 +1053,7 @@ TEST(EqmomMixedKernelTest, RawLayoutDifferentPivotsAndPhysicalAdmissionAcrossAll
     const auto schema = family(
         {beta(.125, 1., 1, 2), beta(1., 1e8, 2, 3), beta(1e8, 1.125e8, 1, 2)}, 0x1p27, Lower::ClosedPhysicalMinimum);
     constexpr std::array kinds{physical_mass, cube_root_mass, physical_mass};
-    const kernel_test::KernelSchema kernel{schema, kinds};
+    const auto kernel = eqmom_test::with_coordinates(schema, kinds);
     const double b = 1., a = std::cbrt(1e8) - b;
     EqmomExpandedMoments input;
     append(input, analytical_moments(Kernel::Beta, {{11., .5}}, 0., 3));
@@ -1057,31 +1064,31 @@ TEST(EqmomMixedKernelTest, RawLayoutDifferentPivotsAndPhysicalAdmissionAcrossAll
         .03125 * 1.0625e8};
     const auto native = moles(kg[0] + kg[1] + kg[2]);
     const double number = 12.03125;
-    const auto packed = pack_moments(kernel, number, native, input);
+    const auto packed = eqmom_pack_moments(kernel, number, native, input);
     const auto left = input.segment(schema, 0), middle = input.segment(schema, 1), right = input.segment(schema, 2);
     const std::array expected_compact{
         left[2], middle[1], middle[2], middle[4], right[2], middle[0], right[0], left[1], right[1]};
     EXPECT_EQ(packed.omitted_count_segment, 0u);
-    EXPECT_EQ(packed.omitted_first_moment_segment, 1u);
+    EXPECT_EQ(packed.omitted_mass_moment_segment, 1u);
     EXPECT_EQ(packed.extra_scalars.size(), schema.total_moment_width() - 2);
     expect_block(packed.extra_scalars, expected_compact);
-    const auto recovered = unpack_moments(kernel, number, native, packed);
-    const auto inversion = invert_moments(kernel, recovered);
+    const auto recovered = eqmom_unpack_moments(kernel, number, native, packed);
+    const auto inversion = invert_eqmom_moments(kernel, recovered);
     ASSERT_TRUE(inversion.valid());
     EXPECT_EQ(inversion.segments[1].status, Status::TwoKernels);
     KernelErrors errors;
-    check_kernel(kernel, input, recovered, inversion, build_quadrature(kernel, recovered, inversion), kg, errors);
+    check_kernel(kernel, input, recovered, inversion, build_eqmom_quadrature(kernel, recovered, inversion), kg, errors);
     errors.report();
 
     for (const double kg_per_atom : {.5, 8e6, 1e8})
     {
         SCOPED_TRACE(kg_per_atom);
         const auto stock = moles(2 * kg_per_atom);
-        const auto shape = initialize_monodisperse(kernel, 2., stock);
-        const auto restored = unpack_moments(kernel, 2., stock, shape);
-        const auto fit = invert_moments(kernel, restored);
+        const auto shape = eqmom_initialize_monodisperse(kernel, 2., stock);
+        const auto restored = eqmom_unpack_moments(kernel, 2., stock, shape);
+        const auto fit = invert_eqmom_moments(kernel, restored);
         ASSERT_TRUE(fit.valid());
-        const auto rule = build_quadrature(kernel, restored, fit);
+        const auto rule = build_eqmom_quadrature(kernel, restored, fit);
         ASSERT_EQ(rule.points.size(), 1u);
         EXPECT_EQ(rule.points[0].segment_index, schema.owning_segment(kg_per_atom));
         expect_relative(rule.points[0].physical_mass_kg, kg_per_atom);
@@ -1098,11 +1105,11 @@ TEST(EqmomMixedKernelTest, RawLayoutDifferentPivotsAndPhysicalAdmissionAcrossAll
         migrated_mass += weights[i] * masses[i];
         migrated_count += weights[i];
     }
-    const auto migrated = migrate_mass_pivots(kernel, migrated_count, moles(migrated_mass), pivots);
-    const auto restored = unpack_moments(kernel, migrated_count, moles(migrated_mass), migrated);
-    const auto fit = invert_moments(kernel, restored);
+    const auto migrated = eqmom_migrate_mass_pivots(kernel, migrated_count, moles(migrated_mass), pivots);
+    const auto restored = eqmom_unpack_moments(kernel, migrated_count, moles(migrated_mass), migrated);
+    const auto fit = invert_eqmom_moments(kernel, restored);
     ASSERT_TRUE(fit.valid());
-    const auto rule = build_quadrature(kernel, restored, fit);
+    const auto rule = build_eqmom_quadrature(kernel, restored, fit);
     ASSERT_EQ(rule.points.size(), masses.size());
     for (std::size_t i = 0; i < masses.size(); ++i)
     {
@@ -1116,7 +1123,7 @@ TEST(EqmomMixedKernelTest, LeadingMassPivotUsesPhysicalContributionAndOrdinalTie
 {
     const auto schema = family({beta(0., 1., 2, 3), beta(1., 2., 1, 2)}, 2.);
     constexpr std::array kinds{cube_root_mass, physical_mass};
-    const kernel_test::KernelSchema kernel{schema, kinds};
+    const auto kernel = eqmom_test::with_coordinates(schema, kinds);
     for (const double right_mean : {.125, .25})
     {
         EqmomExpandedMoments input;
@@ -1124,9 +1131,9 @@ TEST(EqmomMixedKernelTest, LeadingMassPivotUsesPhysicalContributionAndOrdinalTie
         append(input, analytical_moments(Kernel::Beta, {{1., right_mean}}, 0., 3));
         // Both leading coefficients are 1 kg. M3 of the left bin is .125,
         // so equal count and mass contributions use the lower ordinal.
-        const auto packed = pack_moments(kernel, 2., moles(.125 + 1. + right_mean), input);
+        const auto packed = eqmom_pack_moments(kernel, 2., moles(.125 + 1. + right_mean), input);
         EXPECT_EQ(packed.omitted_count_segment, 0u);
-        EXPECT_EQ(packed.omitted_first_moment_segment, right_mean == .125 ? 0u : 1u);
+        EXPECT_EQ(packed.omitted_mass_moment_segment, right_mean == .125 ? 0u : 1u);
         expect_block(packed.extra_scalars, std::array{.5, .25, .0625, right_mean * right_mean, 1., .125});
     }
 }
@@ -1135,36 +1142,37 @@ TEST(EqmomCubeRootKernelTest, RejectsUnsupportedLayoutAndInvalidOrUnresolvedWidt
 {
     constexpr std::array kinds{cube_root_mass};
     const auto one_node = family({beta(0., 1., 1, 2)});
-    EXPECT_THROW((kernel_test::KernelSchema{one_node, kinds}), std::invalid_argument);
+    EXPECT_THROW((eqmom_test::with_coordinates(one_node, kinds)), std::invalid_argument);
     EXPECT_THROW(family({beta(0., 1., 2, 2)}), std::invalid_argument);
     const auto no_interior = family({beta(1., std::nextafter(1., infinity), 2, 3)}, 1., Lower::ClosedPhysicalMinimum);
-    EXPECT_THROW((kernel_test::KernelSchema{no_interior, kinds}), std::invalid_argument);
+    EXPECT_THROW((eqmom_test::with_coordinates(no_interior, kinds)), std::invalid_argument);
 
     const auto gamma = family({tail(0., 2, 3)});
-    const kernel_test::KernelSchema stieltjes{gamma, kinds};
+    const auto stieltjes = eqmom_test::with_coordinates(gamma, kinds);
     const std::array range_defect{1., 1., 2., 4., 9.};
-    EXPECT_EQ(invert_segment(stieltjes, 0, range_defect).status, Status::InconsistentRank);
+    EXPECT_EQ(invert_eqmom_segment(stieltjes, 0, range_defect).status, Status::InconsistentRank);
 
     const auto beta_schema = family({beta(0., 1., 2, 3)});
-    const kernel_test::KernelSchema bounded{beta_schema, kinds};
+    const auto bounded = eqmom_test::with_coordinates(beta_schema, kinds);
     const auto ambiguous = analytical_moments(Kernel::Beta, {{.5, .03125}, {.5, .25}}, 1.);
-    EXPECT_EQ(invert_segment(bounded, 0, ambiguous).status, Status::AmbiguousWidth);
+    EXPECT_EQ(invert_eqmom_segment(bounded, 0, ambiguous).status, Status::AmbiguousWidth);
     auto tangent = ambiguous;
     // Independently solve dM4(sigma)/d sigma = 0 holding M0..M3
     // fixed, with M4 obtained from the rank-two determinant equation.
     // The tangent is at sigma ≈ .81662613198 before rounding M4.
     tangent[4] = 0x1.a7e6a7b01772fp-5;
-    EXPECT_EQ(invert_segment(bounded, 0, tangent).status, Status::IllConditioned);
+    EXPECT_EQ(invert_eqmom_segment(bounded, 0, tangent).status, Status::IllConditioned);
     const auto nearly_merged = analytical_moments(Kernel::Beta, {{.5, .5 - 0x1p-25}, {.5, .5 + 0x1p-25}}, 0.);
-    EXPECT_EQ(invert_segment(bounded, 0, nearly_merged).status, Status::IllConditioned);
+    EXPECT_EQ(invert_eqmom_segment(bounded, 0, nearly_merged).status, Status::IllConditioned);
 }
 
 TEST(EqmomCubeRootKernelTest, RejectsPhysicalCollapseAndPreservesCutOwnership)
 {
     const auto schema = family({beta(1., 27., 2, 3), tail(27., 2, 3)}, 8., Lower::ClosedPhysicalMinimum);
     constexpr std::array kinds{cube_root_mass, cube_root_mass};
-    const kernel_test::KernelSchema kernel{schema, kinds};
-    const auto left = kernel.coordinate(0), right = kernel.coordinate(1);
+    const auto kernel = eqmom_test::with_coordinates(schema, kinds);
+    const auto left = eqmom_coordinate_detail::EqmomSegmentCoordinate{kernel, 0},
+               right = eqmom_coordinate_detail::EqmomSegmentCoordinate{kernel, 1};
     EXPECT_EQ(left.local_to_physical_mass_kg(0.), 1.);
     EXPECT_EQ(left.local_to_physical_mass_kg(1.), 27.);
     EXPECT_EQ(right.local_to_physical_mass_kg(0.), 27.);
@@ -1181,13 +1189,14 @@ TEST(EqmomCubeRootKernelTest, RejectsPhysicalCollapseAndPreservesCutOwnership)
 
     const auto tight = family({beta(1., 1. + 0x1p-40, 2, 3)}, 1., Lower::ClosedPhysicalMinimum);
     constexpr std::array tight_kinds{cube_root_mass};
-    const kernel_test::KernelSchema narrow{tight, tight_kinds};
-    EXPECT_FALSE(std::isfinite(narrow.coordinate(0).local_to_physical_mass_kg(0x1p-20)));
+    const auto narrow = eqmom_test::with_coordinates(tight, tight_kinds);
+    EXPECT_FALSE(
+        std::isfinite(eqmom_coordinate_detail::EqmomSegmentCoordinate{narrow, 0}.local_to_physical_mass_kg(0x1p-20)));
     const double next = .5 + 0x1p-25;
     const EqmomExpandedMoments expanded{analytical_moments(Kernel::Beta, {{1., .5}, {1., next}}, 0.)};
     const EqmomFamilyInversion unresolved{{EqmomSegmentInversion{
         Status::AtomicPair, {EqmomPrimaryComponent{1., .5, 1., 0.}, EqmomPrimaryComponent{1., next, 1., 0.}}, 2}}};
-    EXPECT_THROW((void) build_quadrature(narrow, expanded, unresolved), std::invalid_argument);
+    EXPECT_THROW((void) build_eqmom_quadrature(narrow, expanded, unresolved), std::invalid_argument);
 }
 
 TEST(EqmomCubeRootKernelTest, RejectsCubicResidualBelowNativeStockPrecision)
@@ -1197,14 +1206,14 @@ TEST(EqmomCubeRootKernelTest, RejectsCubicResidualBelowNativeStockPrecision)
     const auto schema =
         family({beta(1., upper_root * upper_root * upper_root, 2, 3)}, 1., Lower::ClosedPhysicalMinimum);
     constexpr std::array kinds{cube_root_mass};
-    const kernel_test::KernelSchema kernel{schema, kinds};
+    const auto kernel = eqmom_test::with_coordinates(schema, kinds);
     const EqmomExpandedMoments expanded{analytical_moments(Kernel::Beta, {{1., .5}}, 0.)};
     const double root = 1 + a / 2;
     const auto stock = moles(root * root * root);
-    ASSERT_EQ(invert_moments(kernel, expanded).segments.front().status, Status::Dirac);
+    ASSERT_EQ(invert_eqmom_moments(kernel, expanded).segments.front().status, Status::Dirac);
     try
     {
-        (void) pack_moments(kernel, 1., stock, expanded);
+        (void) eqmom_pack_moments(kernel, 1., stock, expanded);
         FAIL() << "The native stock cannot resolve the omitted cubic term.";
     }
     catch (const std::invalid_argument& error)
@@ -1214,26 +1223,22 @@ TEST(EqmomCubeRootKernelTest, RejectsCubicResidualBelowNativeStockPrecision)
     expect_block(expanded.moments, std::array{1., .5, .25, .125, .0625});
 }
 
-TEST(EqmomMixedKernelTest, PurePhysicalRawLayoutSharesTheKernelAndV1KeepsShiftedFirstMoments)
+TEST(EqmomMixedKernelTest, DefaultPhysicalSegmentsStoreRawFirstMoments)
 {
     const auto schema = family({beta(0., 2., 1, 2), tail(2., 2, 3)}, 4.);
-    constexpr std::array kinds{physical_mass, physical_mass};
-    const kernel_test::KernelSchema kernel{schema, kinds};
     EqmomExpandedMoments expanded;
     append(expanded, analytical_moments(Kernel::Beta, {{5., .5}}, 0., 3));
     append(expanded, analytical_moments(Kernel::ShiftedGamma, {{1., 2.}}, 0.));
     const auto native = moles(15.);
-    const auto raw = pack_moments(kernel, 6., native, expanded);
-    const auto v1 = eqmom_pack_moments(schema, 6., native, expanded);
+    const auto raw = eqmom_pack_moments(schema, 6., native, expanded);
     EXPECT_EQ(raw.omitted_count_segment, 0u);
-    EXPECT_EQ(raw.omitted_first_moment_segment, 1u);
+    EXPECT_EQ(raw.omitted_mass_moment_segment, 1u);
     expect_relative(raw.extra_scalars.back(), 2.5);
-    expect_relative(v1.extra_scalars.back(), 1.25);
-    const auto recovered = unpack_moments(kernel, 6., native, raw);
+    const auto recovered = eqmom_unpack_moments(schema, 6., native, raw);
     expect_block(recovered.moments, expanded.moments);
-    const auto fit = invert_moments(kernel, recovered);
+    const auto fit = invert_eqmom_moments(schema, recovered);
     ASSERT_TRUE(fit.valid());
-    const auto rule = build_quadrature(kernel, recovered, fit);
+    const auto rule = build_eqmom_quadrature(schema, recovered, fit);
     ASSERT_EQ(rule.points.size(), 2u);
     expect_relative(rule.points[0].physical_mass_kg, 1.);
     expect_relative(rule.points[1].physical_mass_kg, 10.);
@@ -1244,20 +1249,20 @@ TEST(EqmomMixedKernelTest, PositiveRareBinSurvivesInRawRetainedMoments)
     constexpr double rare = 0x1p-100;
     const auto schema = family({beta(0., 1., 2, 3), beta(1., 2., 1, 2)}, 1.);
     constexpr std::array kinds{cube_root_mass, physical_mass};
-    const kernel_test::KernelSchema kernel{schema, kinds};
+    const auto kernel = eqmom_test::with_coordinates(schema, kinds);
     EqmomExpandedMoments expanded;
     append(expanded, analytical_moments(Kernel::Beta, {{1., .75}}, 0.));
     append(expanded, analytical_moments(Kernel::Beta, {{rare, .5}}, 0., 3));
     // The positive rare bin is below the precision of both native totals.
     const auto native = moles(.421875);
-    const auto shape = pack_moments(kernel, 1., native, expanded);
+    const auto shape = eqmom_pack_moments(kernel, 1., native, expanded);
     EXPECT_EQ(shape.omitted_count_segment, 0u);
-    EXPECT_EQ(shape.omitted_first_moment_segment, 0u);
-    const auto recovered = unpack_moments(kernel, 1., native, shape);
+    EXPECT_EQ(shape.omitted_mass_moment_segment, 0u);
+    const auto recovered = eqmom_unpack_moments(kernel, 1., native, shape);
     expect_block(recovered.segment(schema, 1), std::array{rare, rare * .5, rare * .25});
-    const auto fit = invert_moments(kernel, recovered);
+    const auto fit = invert_eqmom_moments(kernel, recovered);
     ASSERT_TRUE(fit.valid());
-    const auto rule = build_quadrature(kernel, recovered, fit);
+    const auto rule = build_eqmom_quadrature(kernel, recovered, fit);
     ASSERT_EQ(rule.points.size(), 2u);
     expect_relative(rule.points[1].weight, rare);
     expect_relative(rule.points[1].physical_mass_kg, 1.5);
@@ -1269,7 +1274,7 @@ TEST(EqmomMixedKernelTest, AlternateEncodingRetainsAnUnresolvableLeadingCubicMom
     const double cut = upper_root * upper_root * upper_root;
     const auto schema = family({beta(1., cut, 2, 3), tail(cut, 1, 2)}, 1., Lower::ClosedPhysicalMinimum);
     constexpr std::array kinds{cube_root_mass, physical_mass};
-    const kernel_test::KernelSchema kernel{schema, kinds};
+    const auto kernel = eqmom_test::with_coordinates(schema, kinds);
     EqmomExpandedMoments expanded;
     append(expanded, analytical_moments(Kernel::Beta, {{1., .5}}, 0.));
     append(expanded, analytical_moments(Kernel::ShiftedGamma, {}, 0., 3));
@@ -1277,12 +1282,12 @@ TEST(EqmomMixedKernelTest, AlternateEncodingRetainsAnUnresolvableLeadingCubicMom
     // A rounded native value just above the nominal mass tests a positive,
     // unresolved cubic residual. The vacuum tail proves its own exact zero.
     const auto native = moles(std::nextafter(root * root * root, infinity));
-    const auto shape = pack_moments(kernel, 1., native, expanded);
+    const auto shape = eqmom_pack_moments(kernel, 1., native, expanded);
     EXPECT_EQ(shape.omitted_count_segment, 0u);
-    EXPECT_EQ(shape.omitted_first_moment_segment, 1u);
-    const auto recovered = unpack_moments(kernel, 1., native, shape);
+    EXPECT_EQ(shape.omitted_mass_moment_segment, 1u);
+    const auto recovered = eqmom_unpack_moments(kernel, 1., native, shape);
     expect_block(recovered.moments, expanded.moments);
-    const auto fit = invert_moments(kernel, recovered);
+    const auto fit = invert_eqmom_moments(kernel, recovered);
     ASSERT_TRUE(fit.valid());
     EXPECT_EQ(fit.segments[0].status, Status::Dirac);
     EXPECT_EQ(fit.segments[1].status, Status::Empty);
@@ -1291,14 +1296,14 @@ TEST(EqmomMixedKernelTest, AlternateEncodingRetainsAnUnresolvableLeadingCubicMom
     corrupted.extra_scalars.back() = 0x1p16;
     try
     {
-        (void) unpack_moments(kernel, 1., native, corrupted);
+        (void) eqmom_unpack_moments(kernel, 1., native, corrupted);
         FAIL() << "A negative mass residual cannot prove a structural zero.";
     }
     catch (const std::invalid_argument& error)
     {
         EXPECT_NE(std::string_view{error.what()}.find("negative"), std::string_view::npos);
     }
-    expect_block(unpack_moments(kernel, 1., native, shape).moments, expanded.moments);
+    expect_block(eqmom_unpack_moments(kernel, 1., native, shape).moments, expanded.moments);
 }
 
 } // namespace

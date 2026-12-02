@@ -21,7 +21,7 @@ using Bytes = std::vector<std::byte>;
 using MotionAccess = eqmom_solver_detail::EqmomPlanarMotionAccess;
 
 constexpr std::uint64_t magic = 0x0000004d4f4d5145ULL;
-constexpr std::uint64_t version = 12;
+constexpr std::uint64_t version = 13;
 constexpr std::size_t word_size = sizeof(std::uint64_t);
 constexpr std::uint64_t fnv_basis = 14695981039346656037ULL;
 constexpr std::uint64_t fnv_prime = 1099511628211ULL;
@@ -36,13 +36,13 @@ SIMPLEFLUID_SOLVERS_LOCAL void require(bool condition, const char* message)
 
 SIMPLEFLUID_SOLVERS_LOCAL std::size_t add_size(std::size_t a, std::size_t b)
 {
-    require(a <= std::numeric_limits<std::size_t>::max() - b, "EQMOM v12 length overflows.");
+    require(a <= std::numeric_limits<std::size_t>::max() - b, "EQMOM v13 length overflows.");
     return a + b;
 }
 
 SIMPLEFLUID_SOLVERS_LOCAL std::size_t multiply_size(std::size_t a, std::size_t b)
 {
-    require(!b || a <= std::numeric_limits<std::size_t>::max() / b, "EQMOM v12 row extent overflows.");
+    require(!b || a <= std::numeric_limits<std::size_t>::max() / b, "EQMOM v13 row extent overflows.");
     return a * b;
 }
 
@@ -59,7 +59,7 @@ public:
 
     void number(double value)
     {
-        require(std::isfinite(value), "EQMOM v12 contains a nonfinite numeric field.");
+        require(std::isfinite(value), "EQMOM v13 contains a nonfinite numeric field.");
         word(std::bit_cast<std::uint64_t>(value));
     }
 
@@ -93,7 +93,7 @@ public:
 
     [[nodiscard]] std::uint64_t word()
     {
-        require(remaining.size() >= word_size, "Truncated EQMOM v12 word.");
+        require(remaining.size() >= word_size, "Truncated EQMOM v13 word.");
         std::uint64_t result = 0;
         for (std::size_t i = 0; i < word_size; ++i)
             result |= std::to_integer<std::uint64_t>(remaining[i]) << (8 * i);
@@ -104,14 +104,14 @@ public:
     [[nodiscard]] bool flag()
     {
         const auto value = word();
-        require(value <= 1, "Invalid EQMOM v12 flag.");
+        require(value <= 1, "Invalid EQMOM v13 flag.");
         return value != 0;
     }
 
     [[nodiscard]] double number()
     {
         const double value = std::bit_cast<double>(word());
-        require(std::isfinite(value), "EQMOM v12 contains a nonfinite numeric field.");
+        require(std::isfinite(value), "EQMOM v13 contains a nonfinite numeric field.");
         return value;
     }
 
@@ -186,7 +186,7 @@ SIMPLEFLUID_SOLVERS_LOCAL std::uint64_t payload_tag(const EqmomRestartBinding& c
             scheme = planar ? 6 : 3;
             break;
         default:
-            throw std::invalid_argument("Unknown EQMOM v12 transport scheme.");
+            throw std::invalid_argument("Unknown EQMOM v13 transport scheme.");
     }
     return scheme | (capillary ? 0x8 : 0) | (config.use_supplied_drift ? 0x10 : 0);
 }
@@ -196,10 +196,10 @@ SIMPLEFLUID_SOLVERS_LOCAL Bytes provider_binding(
 {
     require(binding.schema && binding.gas && binding.gas->kind() == EOSKind::Gas &&
                 binding.schema->catalog_fingerprint() == binding.gas->catalog().fingerprint(),
-        "EQMOM v12 requires the configured family gas catalog.");
+        "EQMOM v13 requires the configured family gas catalog.");
     require(!restart.eos_identity.empty() && !restart.transport_identity.empty() && restart.eos_revision > 0 &&
                 restart.transport_revision > 0 && restart.time_step_s > 0 && std::isfinite(restart.time_step_s),
-        "EQMOM v12 requires EOS and transport identities, revisions, and a positive timestep.");
+        "EQMOM v13 requires EOS and transport identities, revisions, and a positive timestep.");
     Writer output;
     output.word(payload_tag(restart, motion != nullptr, static_cast<bool>(binding.surface_tension)));
     output.number(restart.time_step_s);
@@ -239,7 +239,7 @@ SIMPLEFLUID_SOLVERS_LOCAL Bytes provider_binding(
     output.word(binding.branch.internal_pressure_interval.has_value());
     if (const auto interval = binding.branch.internal_pressure_interval)
     {
-        require(interval->lower > 0 && interval->lower <= interval->upper, "Invalid EQMOM v12 branch interval.");
+        require(interval->lower > 0 && interval->lower <= interval->upper, "Invalid EQMOM v13 branch interval.");
         output.number(interval->lower);
         output.number(interval->upper);
     }
@@ -248,7 +248,7 @@ SIMPLEFLUID_SOLVERS_LOCAL Bytes provider_binding(
     if (motion)
     {
         require(!restart.motion_identity.empty() && restart.motion_revision > 0,
-            "Planar EQMOM v12 requires a motion identity and positive revision.");
+            "Planar EQMOM v13 requires a motion identity and positive revision.");
         output.text(restart.motion_identity);
         output.word(restart.motion_revision);
         output.text(motion->mesh_family());
@@ -431,7 +431,7 @@ SIMPLEFLUID_SOLVERS_LOCAL ArchiveLayout layout_for(const EqmomMesh& mesh, const 
 SIMPLEFLUID_SOLVERS_LOCAL void write_cell(Writer& writer, const EqmomSolverCell& cell, const ArchiveLayout& layout)
 {
     require(cell.species_moles.size() == layout.species && cell.shape.extra_scalars.size() == layout.extra,
-        "Invalid native EQMOM v12 cell width.");
+        "Invalid native EQMOM v13 cell width.");
     for (const double n : cell.species_moles)
         writer.number(n);
     writer.number(cell.number);
@@ -441,7 +441,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void write_cell(Writer& writer, const EqmomSolverCell&
     if (layout.segments > 1)
     {
         writer.word(cell.shape.omitted_count_segment);
-        writer.word(cell.shape.omitted_first_moment_segment);
+        writer.word(cell.shape.omitted_mass_moment_segment);
     }
     writer.number(cell.advected_material_volume_m3);
     writer.vector(cell.velocity);
@@ -462,7 +462,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void read_cell(Reader& reader, const ArchiveLayout& la
         for (std::size_t i = 0; i < n; ++i)
         {
             const double value = reader.number();
-            require(value >= 0, "Negative EQMOM v12 species or shape stock.");
+            require(value >= 0, "Negative EQMOM v13 species or shape stock.");
             if (destination)
                 (*destination)[i] = value;
         }
@@ -470,28 +470,28 @@ SIMPLEFLUID_SOLVERS_LOCAL void read_cell(Reader& reader, const ArchiveLayout& la
     fill(layout.species, cell ? &cell->species_moles : nullptr);
     const double number = reader.number(), energy = reader.number();
     fill(layout.extra, cell ? &cell->shape.extra_scalars : nullptr);
-    std::uint64_t omitted_count = 0, omitted_first = 0;
+    std::uint64_t omitted_count = 0, omitted_mass = 0;
     if (layout.segments > 1)
     {
         omitted_count = reader.word();
-        omitted_first = reader.word();
-        require(omitted_count < layout.segments && omitted_first < layout.segments &&
+        omitted_mass = reader.word();
+        require(omitted_count < layout.segments && omitted_mass < layout.segments &&
                     omitted_count <= std::numeric_limits<std::uint32_t>::max() &&
-                    omitted_first <= std::numeric_limits<std::uint32_t>::max(),
-            "Invalid EQMOM v12 omitted-segment tag.");
+                    omitted_mass <= std::numeric_limits<std::uint32_t>::max(),
+            "Invalid EQMOM v13 omitted-segment tag.");
     }
     const double work_volume = reader.number();
     const EqmomVector velocity = reader.vector();
     const auto drift = reader.flag() ? std::optional{reader.vector()} : std::nullopt;
     const double seed = reader.number(), pressure = reader.number();
     require(number >= 0 && work_volume >= 0 && seed >= 0 && pressure > 0,
-        "Invalid EQMOM v12 native stock, temperature seed, or pressure.");
+        "Invalid EQMOM v13 native stock, temperature seed, or pressure.");
     if (!cell)
         return;
     cell->number = number;
     cell->internal_energy_J = energy;
     cell->shape.omitted_count_segment = static_cast<std::uint32_t>(omitted_count);
-    cell->shape.omitted_first_moment_segment = static_cast<std::uint32_t>(omitted_first);
+    cell->shape.omitted_mass_moment_segment = static_cast<std::uint32_t>(omitted_mass);
     cell->advected_material_volume_m3 = work_volume;
     cell->velocity = velocity;
     cell->drift_velocity = drift;
@@ -510,18 +510,21 @@ SIMPLEFLUID_SOLVERS_LOCAL ArchiveFrame preflight(const EqmomMesh& mesh, std::spa
     const EqmomPopulationSchema& schema, const EqmomRestartBinding& restart, const Bytes& binding,
     const EqmomPlanarMotion* motion, bool capillary)
 {
-    require(payload.size() >= 5 * word_size, "Truncated EQMOM v12 archive.");
+    require(payload.size() >= 5 * word_size, "Truncated EQMOM v13 archive.");
     const auto data = payload.first(payload.size() - word_size);
     Reader trailer(payload.last(word_size));
-    trailer.expect_word(checksum(data), "EQMOM v12 checksum mismatch.");
+    trailer.expect_word(checksum(data), "EQMOM v13 checksum mismatch.");
 
     Reader reader(data);
-    reader.expect_word(magic, "Wrong EQMOM v12 archive magic.");
-    reader.expect_word(version, "Unsupported EQMOM restart version.");
-    reader.expect_word(payload_tag(restart, motion != nullptr, capillary), "Incompatible EQMOM v12 payload tag.");
-    reader.expect_blob(schema.canonical_bytes(), "EQMOM v12 canonical population schema differs.");
-    reader.expect_blob(binding, "EQMOM v12 physical provider or motion binding differs.");
-    reader.expect_word(partition_fingerprint(mesh), "EQMOM v12 partition or topology differs.");
+    reader.expect_word(magic, "Wrong EQMOM v13 archive magic.");
+    const auto revision = reader.word();
+    require(revision != 12,
+        "EQMOM restart v12 is incompatible with the rev 2 population schema. A v13 archive is required.");
+    require(revision == version, "Unsupported EQMOM restart version.");
+    reader.expect_word(payload_tag(restart, motion != nullptr, capillary), "Incompatible EQMOM v13 payload tag.");
+    reader.expect_blob(schema.canonical_bytes(), "EQMOM v13 canonical population schema differs.");
+    reader.expect_blob(binding, "EQMOM v13 physical provider or motion binding differs.");
+    reader.expect_word(partition_fingerprint(mesh), "EQMOM v13 partition or topology differs.");
 
     ArchiveFrame frame{};
     frame.geometry = reader.word();
@@ -531,18 +534,18 @@ SIMPLEFLUID_SOLVERS_LOCAL ArchiveFrame preflight(const EqmomMesh& mesh, std::spa
     if (motion)
         frame.surface = reader.number();
     const auto layout = layout_for(mesh, schema);
-    reader.expect_word(layout.cells, "EQMOM v12 owned-cell count differs.");
-    require(frame.time >= 0, "Invalid EQMOM v12 time.");
+    reader.expect_word(layout.cells, "EQMOM v13 owned-cell count differs.");
+    require(frame.time >= 0, "Invalid EQMOM v13 time.");
     const auto min_row = layout.minimum_row_words();
     const auto min_bytes = multiply_size(multiply_size(layout.cells, min_row), word_size);
     const auto max_bytes = multiply_size(multiply_size(layout.cells, add_size(min_row, 3)), word_size);
     require(reader.remaining.size() >= min_bytes && reader.remaining.size() <= max_bytes,
-        "Invalid EQMOM v12 cell data length.");
+        "Invalid EQMOM v13 cell data length.");
 
     frame.cells = reader.remaining;
     for (std::size_t c = 0; c < layout.cells; ++c)
         read_cell(reader, layout, nullptr);
-    require(reader.remaining.empty(), "Trailing bytes in EQMOM v12 cell data.");
+    require(reader.remaining.empty(), "Trailing bytes in EQMOM v13 cell data.");
     return frame;
 }
 
@@ -552,7 +555,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void validate_caloric(const EqmomSolverState& state, c
     for (const auto& cell : local.cells)
     {
         require(!restart.use_supplied_drift || cell.drift_velocity.has_value(),
-            "EQMOM v12 prescribed family drift is absent on an owned cell.");
+            "EQMOM v13 prescribed family drift is absent on an owned cell.");
         (void) eqmom_transport_detail::recover_eqmom_cell(local, cell);
     }
 }
@@ -560,29 +563,29 @@ SIMPLEFLUID_SOLVERS_LOCAL void validate_caloric(const EqmomSolverState& state, c
 SIMPLEFLUID_SOLVERS_LOCAL void agree_on_frame(
     const EqmomMesh& mesh, double time, std::uint64_t step, std::uint64_t epoch, std::optional<double> surface)
 {
-    collective_detail::require_uniform_value(mesh, std::bit_cast<unsigned long long>(time), "EQMOM v12 time");
-    collective_detail::require_uniform_value(mesh, static_cast<unsigned long long>(step), "EQMOM v12 step");
-    collective_detail::require_uniform_value(mesh, static_cast<unsigned long long>(epoch), "EQMOM v12 geometry frame");
+    collective_detail::require_uniform_value(mesh, std::bit_cast<unsigned long long>(time), "EQMOM v13 time");
+    collective_detail::require_uniform_value(mesh, static_cast<unsigned long long>(step), "EQMOM v13 step");
+    collective_detail::require_uniform_value(mesh, static_cast<unsigned long long>(epoch), "EQMOM v13 geometry frame");
     if (surface)
         collective_detail::require_uniform_value(
-            mesh, std::bit_cast<unsigned long long>(*surface), "EQMOM v12 accepted surface");
+            mesh, std::bit_cast<unsigned long long>(*surface), "EQMOM v13 accepted surface");
 }
 } // namespace
 
 std::vector<std::byte> serialize(const EqmomMesh& mesh, const EqmomSolverState& state,
     const EqmomRestartBinding& restart, const EqmomPlanarMotion* motion)
 {
-    collective_detail::require_uniform_value(mesh, static_cast<int>(motion != nullptr), "EQMOM v12 planar mode");
+    collective_detail::require_uniform_value(mesh, static_cast<int>(motion != nullptr), "EQMOM v13 planar mode");
     Bytes providers;
     double surface = 0;
     std::uint64_t epoch = 0;
-    collective_detail::collective_local_validation(mesh, "EQMOM v12 serialization binding",
+    collective_detail::collective_local_validation(mesh, "EQMOM v13 serialization binding",
         [&]
         {
             require(!motion || (motion->mesh_ptr().get() == &mesh && !motion->has_active_trial()),
-                "EQMOM v12 serialization requires idle planar motion on the supplied mesh.");
+                "EQMOM v13 serialization requires idle planar motion on the supplied mesh.");
             require(std::isfinite(state.time_s) && state.time_s >= 0 && state.cells.size() == mesh.num_owned_cells(),
-                "Invalid EQMOM v12 accepted clock or owned cells.");
+                "Invalid EQMOM v13 accepted clock or owned cells.");
             providers = provider_binding(state.binding, restart, motion);
             epoch = mesh.geometry_epoch();
             if (motion)
@@ -591,12 +594,12 @@ std::vector<std::byte> serialize(const EqmomMesh& mesh, const EqmomSolverState& 
     if (motion)
         (void) motion->snapshot();
     const auto schema = state.binding.schema->canonical_bytes();
-    require_uniform_bytes(mesh, schema, "EQMOM v12 population schemas disagree across ranks");
-    require_uniform_bytes(mesh, providers, "EQMOM v12 provider bindings disagree across ranks");
+    require_uniform_bytes(mesh, schema, "EQMOM v13 population schemas disagree across ranks");
+    require_uniform_bytes(mesh, providers, "EQMOM v13 provider bindings disagree across ranks");
     agree_on_frame(mesh, state.time_s, state.step, epoch, motion ? std::optional{surface} : std::nullopt);
 
     Writer writer;
-    collective_detail::collective_local_validation(mesh, "EQMOM v12 accepted archive",
+    collective_detail::collective_local_validation(mesh, "EQMOM v13 accepted archive",
         [&]
         {
             validate_caloric(state, restart);
@@ -628,15 +631,15 @@ std::vector<std::byte> serialize(const EqmomMesh& mesh, const EqmomSolverState& 
 void restore(const EqmomMesh& mesh, std::span<const std::byte> payload, EqmomSolverState& receiver,
     const EqmomRestartBinding& restart, EqmomPlanarMotion* motion)
 {
-    collective_detail::require_uniform_value(mesh, static_cast<int>(motion != nullptr), "EQMOM v12 planar mode");
+    collective_detail::require_uniform_value(mesh, static_cast<int>(motion != nullptr), "EQMOM v13 planar mode");
     Bytes providers;
     ArchiveFrame frame{};
     double current_surface = 0;
-    collective_detail::collective_local_validation(mesh, "EQMOM v12 restore preflight",
+    collective_detail::collective_local_validation(mesh, "EQMOM v13 restore preflight",
         [&]
         {
             require(!motion || (motion->mesh_ptr().get() == &mesh && !motion->has_active_trial()),
-                "EQMOM v12 restoration requires idle planar motion on the supplied mesh.");
+                "EQMOM v13 restoration requires idle planar motion on the supplied mesh.");
             providers = provider_binding(receiver.binding, restart, motion);
             frame = preflight(mesh, payload, *receiver.binding.schema, restart, providers, motion,
                 static_cast<bool>(receiver.binding.surface_tension));
@@ -644,23 +647,23 @@ void restore(const EqmomMesh& mesh, std::span<const std::byte> payload, EqmomSol
                 current_surface = MotionAccess::accepted_surface(*motion);
         });
     require_uniform_bytes(
-        mesh, receiver.binding.schema->canonical_bytes(), "EQMOM v12 population schemas disagree across ranks");
-    require_uniform_bytes(mesh, providers, "EQMOM v12 provider bindings disagree across ranks");
+        mesh, receiver.binding.schema->canonical_bytes(), "EQMOM v13 population schemas disagree across ranks");
+    require_uniform_bytes(mesh, providers, "EQMOM v13 provider bindings disagree across ranks");
     agree_on_frame(mesh, frame.time, frame.step, frame.epoch, motion ? std::optional{frame.surface} : std::nullopt);
     if (motion)
     {
         collective_detail::require_uniform_value(
-            mesh, std::bit_cast<unsigned long long>(current_surface), "EQMOM v12 current surface");
+            mesh, std::bit_cast<unsigned long long>(current_surface), "EQMOM v13 current surface");
         (void) motion->snapshot();
     }
 
     EqmomSolverState candidate;
     const bool stage_geometry = motion && current_surface != frame.surface;
-    collective_detail::collective_local_validation(mesh, "EQMOM v12 candidate material",
+    collective_detail::collective_local_validation(mesh, "EQMOM v13 candidate material",
         [&]
         {
             if (!stage_geometry)
-                require(geometry_fingerprint(mesh) == frame.geometry, "EQMOM v12 geometry differs.");
+                require(geometry_fingerprint(mesh) == frame.geometry, "EQMOM v13 geometry differs.");
             candidate.binding = receiver.binding;
             candidate.time_s = frame.time;
             candidate.step = frame.step;
@@ -676,15 +679,15 @@ void restore(const EqmomMesh& mesh, std::span<const std::byte> payload, EqmomSol
     {
         std::optional<decltype(MotionAccess::capture(*motion))> accepted;
         collective_detail::collective_local_validation(
-            mesh, "EQMOM v12 accepted motion checkpoint", [&] { accepted.emplace(MotionAccess::capture(*motion)); });
+            mesh, "EQMOM v13 accepted motion checkpoint", [&] { accepted.emplace(MotionAccess::capture(*motion)); });
         try
         {
             MotionAccess::stage_restart(*motion, frame.surface);
-            collective_detail::collective_local_validation(mesh, "EQMOM v12 target geometry",
+            collective_detail::collective_local_validation(mesh, "EQMOM v13 target geometry",
                 [&]
                 {
                     require(geometry_fingerprint(mesh) == frame.geometry,
-                        "EQMOM v12 staged geometry differs from the archived frame.");
+                        "EQMOM v13 staged geometry differs from the archived frame.");
                 });
             motion->accept_trial();
         }
