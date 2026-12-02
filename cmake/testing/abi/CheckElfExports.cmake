@@ -1005,9 +1005,11 @@ simplefluid_require_reacting_api(
     "^${eqmom_ns}propose_eqmom_mass_preserving_beta1[(]${eqmom_stock}, ${eqmom_expanded} const&, ${simplefluid_stage3_size}, ${eqmom_ns}EqmomBetaReductionPolicy const&[)]$" 1)
 
 # Constructive EQMOM equation sources and restricted component measures.
-set(simplefluid_eqmom_sources_public_symbol_budget 3)
+set(simplefluid_eqmom_sources_public_symbol_budget 4)
 simplefluid_require_reacting_api(
     "^${eqmom_ns}eqmom_restricted_moments[(]${eqmom_ns}EqmomKernelKind, ${eqmom_ns}EqmomPrimaryComponent const&, double, double[)]$" 1)
+simplefluid_require_reacting_api(
+    "^${eqmom_ns}make_eqmom_beta_birth_for_mean_mass[(]${eqmom_schema} const&, double, double, ${eqmom_ns}EqmomBetaBirthWidth, ${simplefluid_stage3_std}variant<${eqmom_ns}EqmomPhaseExchange, ${eqmom_ns}EqmomReservoirExchange>[)]$" 1)
 set(eqmom_source_predecessor "${eqmom_schema} const&, ${eqmom_ns}CellSpeciesState const&, ${eqmom_ns}EqmomPopulationState const&, ${eqmom_ns}EqmomEventBatch const&")
 simplefluid_require_reacting_api(
     "^${eqmom_ns}advance_eqmom_population[(]${eqmom_source_predecessor}, ${eqmom_ns}EqmomSourceControls const&[)]$" 1)
