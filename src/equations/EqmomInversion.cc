@@ -787,7 +787,7 @@ EqmomSegmentInversion invert(const EqmomPopulationSchema& schema, std::size_t r,
     for (std::size_t k = 1; k < input.size(); ++k)
         if (!std::isfinite(c.normalized[k]) || (input[k] > 0 && !(c.normalized[k] > 0)))
             return rejected(IllConditioned);
-    if (schema.closure_versions().inversion == 3)
+    if (schema.closure_versions().inversion == EqmomInversionVersion::StrictCentered)
         return eqmom_inversion_detail::invert_centered(schema, r, input, c.exponent);
     if constexpr (Nodes == 1)
         return invert_one<Kernel>(schema, r, c, input.size());

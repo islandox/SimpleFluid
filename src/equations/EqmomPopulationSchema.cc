@@ -145,7 +145,10 @@ EqmomPopulationSchema::EqmomPopulationSchema(std::shared_ptr<const SpeciesCatalo
     require(dispersed_phase && !d_population.empty() && d_population == phase_identity,
         "An EQMOM family requires a matching named dispersed gas phase.");
     require(std::isfinite(d_mass_scale) && d_mass_scale > 0, "Invalid EQMOM mass scale.");
-    require((versions.inversion == 2 || versions.inversion == 3) && versions.quadrature == 2 && versions.packing == 2,
+    require((versions.inversion == EqmomInversionVersion::LegacyContinuation ||
+                versions.inversion == EqmomInversionVersion::StrictCentered) &&
+                versions.quadrature == EqmomQuadratureVersion::Gaussian &&
+                versions.packing == EqmomPackingVersion::CompactShape,
         "Unknown EQMOM closure policy version.");
 
     const auto& species = d_catalog->species();
@@ -229,9 +232,9 @@ EqmomPopulationSchema::EqmomPopulationSchema(std::shared_ptr<const SpeciesCatalo
     }
     encode(static_cast<std::uint32_t>(lower), 4);
     encode(static_cast<std::uint32_t>(upper), 4);
-    encode(versions.inversion, 4);
-    encode(versions.quadrature, 4);
-    encode(versions.packing, 4);
+    encode(static_cast<std::uint32_t>(versions.inversion), 4);
+    encode(static_cast<std::uint32_t>(versions.quadrature), 4);
+    encode(static_cast<std::uint32_t>(versions.packing), 4);
     encode(d_segments.size());
     for (const auto& segment : d_segments)
     {
