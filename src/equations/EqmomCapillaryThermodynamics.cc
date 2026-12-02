@@ -1,6 +1,6 @@
 #include "equations/EqmomCapillaryThermodynamics.hh"
 
-#include "equations/details/EqmomSourceKernel.hh"
+#include "equations/details/EqmomSegmentCoordinate.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <algorithm>
@@ -15,7 +15,7 @@ namespace SimpleFluid::Reacting
 {
 namespace
 {
-using eqmom_kernel_detail::KernelSchema;
+using eqmom_coordinate_detail::EqmomSegmentCoordinate;
 using Sum = detail::CompensatedSum<double>;
 constexpr double epsilon = std::numeric_limits<double>::epsilon();
 
@@ -35,16 +35,15 @@ public:
     using std::domain_error::domain_error;
 };
 
-EqmomFamilyInversion validate_frozen_family(const KernelSchema& kernel, double number,
+EqmomFamilyInversion validate_frozen_family(const EqmomPopulationSchema& schema, double number,
     std::span<const double> species_moles, const EqmomExpandedMoments& moments, const EqmomQuadratureRule& rule,
     const MixtureThermodynamics& gas)
 {
-    const auto& schema = kernel.population();
     if (gas.kind() != EOSKind::Gas || schema.catalog_fingerprint() != gas.catalog().fingerprint())
         throw std::invalid_argument("EQMOM capillary recovery requires a gas EOS with the population catalog.");
-    (void) pack_moments(kernel, number, species_moles, moments);
-    auto inversion = invert_moments(kernel, moments);
-    const auto expected = build_quadrature(kernel, moments, inversion);
+    (void) eqmom_pack_moments(schema, number, species_moles, moments);
+    auto inversion = invert_eqmom_moments(schema, moments);
+    const auto expected = build_eqmom_quadrature(schema, moments, inversion);
     // E2 records store the frozen points. Rebuild the certificate from the
     // associated moments so diagnostic metadata is never a replay input.
     if (rule.segment_offsets != expected.segment_offsets || rule.points.size() != expected.points.size())
@@ -170,16 +169,15 @@ void accumulate_geometry(EqmomCapillarySegmentState& state, std::span<const Eqmo
         throw CapillaryRangeError("EQMOM occupied capillary geometry is unrepresentable.");
 }
 
-EqmomCapillaryFamilyState evaluate_family(const KernelSchema& kernel, double number, double total_mass,
+EqmomCapillaryFamilyState evaluate_family(const EqmomPopulationSchema& schema, double number, double total_mass,
     const EqmomExpandedMoments& moments, const EqmomQuadratureRule& rule, const EqmomFamilyInversion& inversion,
     const MixtureThermodynamics& gas, std::span<const double> fractions, const SurfaceTensionLaw& law,
     double temperature, double pressure, const QbmmCapillaryBranchOptions& branch, EqmomCapillaryDomainPolicy domain,
     QbmmCapillaryEnergyBasis basis)
 {
-    const auto& schema = kernel.population();
     EqmomCapillaryFamilyState result;
     result.energy_basis = basis;
-    result.schema_fingerprint = kernel.fingerprint();
+    result.schema_fingerprint = schema.fingerprint();
     result.segments.resize(schema.segments().size());
     if (!(number > 0))
         return result;
@@ -257,7 +255,7 @@ EqmomCapillaryFamilyState evaluate_family(const KernelSchema& kernel, double num
         }
         const auto block = moments.segment(schema, r);
         segment.total_count = block[0];
-        segment.total_mass_kg = kernel.coordinate(r).segment_mass_kg(block);
+        segment.total_mass_kg = EqmomSegmentCoordinate{schema, r}.segment_mass_kg(block);
         if (!positive(segment.total_mass_kg))
             throw std::invalid_argument("EQMOM segment mass is unrepresentable.");
         result.continuous = result.continuous || segment.continuous;
@@ -363,14 +361,14 @@ struct EquilibriumTrial
     double energy_resolution = 0;
 };
 
-EquilibriumTrial sample_equilibrium(const KernelSchema& kernel, const EqmomCapillaryEquilibriumInput& input,
+EquilibriumTrial sample_equilibrium(const EqmomPopulationSchema& schema, const EqmomCapillaryEquilibriumInput& input,
     const EqmomFamilyInversion& inversion, double family_mass, std::span<const double> gas_fractions,
     std::span<const PhaseComposition> compositions, double pressure, double temperature)
 {
     EquilibriumTrial trial;
     auto& result = trial.state;
     result.temperature_K = temperature;
-    result.family = evaluate_family(kernel, input.number, family_mass, input.moments, input.rule, inversion, input.gas,
+    result.family = evaluate_family(schema, input.number, family_mass, input.moments, input.rule, inversion, input.gas,
         gas_fractions, input.surface_tension, temperature, pressure, input.branch, input.domain, input.basis);
     result.phases.assign(input.other_phases.begin(), input.other_phases.end());
     result.phase_volumes_m3.resize(compositions.size());
@@ -558,11 +556,10 @@ EqmomCapillaryEquilibriumState solve_temperature(double lower, double upper, dou
 }
 } // namespace
 
-EqmomCapillaryGeometryView eqmom_kernel_detail::capillary_geometry(
-    const KernelSchema& kernel, const EqmomCapillaryFamilyState& family, double cell_volume_m3)
+EqmomCapillaryGeometryView eqmom_capillary_geometry(
+    const EqmomPopulationSchema& schema, const EqmomCapillaryFamilyState& family, double cell_volume_m3)
 {
-    const auto& schema = kernel.population();
-    if (!positive(cell_volume_m3) || family.schema_fingerprint != kernel.fingerprint() ||
+    if (!positive(cell_volume_m3) || family.schema_fingerprint != schema.fingerprint() ||
         family.segments.size() != schema.segments().size() || family.sample_count != family.points.size())
         throw std::invalid_argument("EQMOM geometry needs a positive cell volume and a compatible capillary family.");
     EqmomCapillaryGeometryView result;
@@ -582,33 +579,31 @@ EqmomCapillaryGeometryView eqmom_kernel_detail::capillary_geometry(
     return result;
 }
 
-EqmomCapillaryFamilyState eqmom_kernel_detail::solve_capillary_family(const KernelSchema& kernel, double number,
+EqmomCapillaryFamilyState solve_eqmom_capillary_family(const EqmomPopulationSchema& schema, double number,
     std::span<const double> species_moles, const EqmomExpandedMoments& moments, const EqmomQuadratureRule& rule,
     const MixtureThermodynamics& gas, const SurfaceTensionLaw& surface_tension, double temperature_K,
     double carrier_pressure_pa, QbmmCapillaryBranchOptions branch, EqmomCapillaryDomainPolicy domain,
     QbmmCapillaryEnergyBasis basis)
 {
-    const auto& schema = kernel.population();
     validate_qbmm_capillary_energy_basis(basis);
-    const auto inversion = validate_frozen_family(kernel, number, species_moles, moments, rule, gas);
+    const auto inversion = validate_frozen_family(schema, number, species_moles, moments, rule, gas);
     const double total_mass = schema.scaled_mass(species_moles) * schema.mass_scale_kg();
     const auto fractions = number > 0 ? mole_fractions(schema) : std::vector<double>{};
-    return evaluate_family(kernel, number, total_mass, moments, rule, inversion, gas, fractions, surface_tension,
+    return evaluate_family(schema, number, total_mass, moments, rule, inversion, gas, fractions, surface_tension,
         temperature_K, carrier_pressure_pa, branch, domain, basis);
 }
 
-EqmomCapillaryEquilibriumState eqmom_kernel_detail::solve_capillary_equilibrium(
-    const KernelSchema& kernel, const EqmomCapillaryEquilibriumInput& input, double carrier_pressure_pa)
+EqmomCapillaryEquilibriumState solve_eqmom_capillary_equilibrium(
+    const EqmomCapillaryEquilibriumInput& input, double carrier_pressure_pa)
 {
-    if (&kernel.population() != &input.schema)
-        throw std::invalid_argument("EQMOM equilibrium input is bound to a different population schema.");
+    const auto& schema = input.schema;
     validate_qbmm_capillary_energy_basis(input.basis);
     if (!positive(carrier_pressure_pa) || !std::isfinite(input.advected_energy_J) || !nonnegative(input.work_volume_m3))
         throw std::invalid_argument(
             "EQMOM equilibrium needs finite energy and work volume and positive carrier pressure.");
 
     const auto inversion =
-        validate_frozen_family(kernel, input.number, input.species_moles, input.moments, input.rule, input.gas);
+        validate_frozen_family(schema, input.number, input.species_moles, input.moments, input.rule, input.gas);
     const double family_mass = input.schema.scaled_mass(input.species_moles) * input.schema.mass_scale_kg();
     const auto gas_fractions = input.number > 0 ? mole_fractions(input.schema) : std::vector<double>{};
 
@@ -663,7 +658,7 @@ EqmomCapillaryEquilibriumState eqmom_kernel_detail::solve_capillary_equilibrium(
         [&](double temperature)
         {
             return sample_equilibrium(
-                kernel, input, inversion, family_mass, gas_fractions, compositions, carrier_pressure_pa, temperature);
+                schema, input, inversion, family_mass, gas_fractions, compositions, carrier_pressure_pa, temperature);
         });
     result.dtemperature_dp_l = -result.dresidual_dp_l / result.dresidual_dT;
     result.compressibility_m3_per_Pa =
@@ -673,27 +668,4 @@ EqmomCapillaryEquilibriumState eqmom_kernel_detail::solve_capillary_equilibrium(
         throw std::domain_error("EQMOM equilibrium pressure response is nonphysical or unrepresentable.");
     return result;
 }
-#ifndef SIMPLEFLUID_EQMOM_TEST_PROVIDER
-EqmomCapillaryGeometryView eqmom_capillary_geometry(
-    const EqmomPopulationSchema& schema, const EqmomCapillaryFamilyState& family, double cell_volume_m3)
-{
-    return capillary_geometry(KernelSchema{schema}, family, cell_volume_m3);
-}
-
-EqmomCapillaryFamilyState solve_eqmom_capillary_family(const EqmomPopulationSchema& schema, double number,
-    std::span<const double> species_moles, const EqmomExpandedMoments& moments, const EqmomQuadratureRule& rule,
-    const MixtureThermodynamics& gas, const SurfaceTensionLaw& surface_tension, double temperature_K,
-    double carrier_pressure_pa, QbmmCapillaryBranchOptions branch, EqmomCapillaryDomainPolicy domain,
-    QbmmCapillaryEnergyBasis basis)
-{
-    return solve_capillary_family(KernelSchema{schema}, number, species_moles, moments, rule, gas, surface_tension,
-        temperature_K, carrier_pressure_pa, branch, domain, basis);
-}
-
-EqmomCapillaryEquilibriumState solve_eqmom_capillary_equilibrium(
-    const EqmomCapillaryEquilibriumInput& input, double carrier_pressure_pa)
-{
-    return solve_capillary_equilibrium(KernelSchema{input.schema}, input, carrier_pressure_pa);
-}
-#endif
 } // namespace SimpleFluid::Reacting

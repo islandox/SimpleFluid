@@ -24,6 +24,7 @@ set(SIMPLEFLUID_EQUATION_SOURCES
     BubblePopulationKinetics.cc
     SpeciesBubbleProcesses.cc
     EqmomPopulationSchema.cc
+    details/EqmomSegmentCoordinate.cc
     EqmomInversion.cc
     EqmomQuadrature.cc
     EqmomSourceMeasure.cc

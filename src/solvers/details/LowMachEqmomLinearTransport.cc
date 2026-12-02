@@ -349,7 +349,7 @@ SIMPLEFLUID_SOLVERS_LOCAL Packet make_packet(const EqmomTransportFieldState& fie
     require_linear(std::isfinite(fraction) && fraction >= 0., "Invalid EQMOM linear swept fraction.");
     const auto certified =
         commit_eqmom_cell(fields, reference, std::span(trace).first(layout.total_channels), trace.back());
-    const double mass = linear_mass(fields, trace);
+    const double mass = certify_eqmom_channels(*fields.schema, layout, trace).moment_kg;
     const auto drift = with_drift ? *certified.drift_velocity : Vector{};
 
     bool return_packet = fraction == 0. && std::ranges::any_of(trace, [](double amount) { return amount != 0.; });
@@ -376,10 +376,15 @@ SIMPLEFLUID_SOLVERS_LOCAL Packet make_packet(const EqmomTransportFieldState& fie
         store(trace.size() + 1 + dimensions + axis, drift_speed, moved_mass);
     }
     require_linear(!return_packet || mc, "EQMOM linear packet loses relative precision.");
+    if (!return_packet)
+        (void) certify_eqmom_channels(*fields.schema, layout, packet.values, moved_mass);
     if (return_packet)
     {
+        // The unscaled trace has passed shape and kg admission above. A
+        // return here is solely a representability decision for its sweep.
         packet.returned = true;
         std::ranges::fill(packet.values, 0.);
+        (void) certify_eqmom_channels(*fields.schema, layout, packet.values, 0.);
     }
     return packet;
 }
@@ -491,8 +496,9 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Packet> limit_donor(const EqmomTransportFi
             const bool remainder_valid = certify_linear(factor,
                 [&]
                 {
-                    Sum retained_fraction;
+                    Sum retained_fraction, retained_mass;
                     retained_fraction += 1.;
+                    retained_mass += certify_eqmom_channels(*fields.schema, layout, center).moment_kg;
                     for (size_t q = 0; q < width; ++q)
                     {
                         retained[q] = {};
@@ -503,6 +509,7 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Packet> limit_donor(const EqmomTransportFi
                         if (packets[f].returned)
                             continue;
                         retained_fraction += -h * (stencil.outgoing[f].rate / stencil.volume);
+                        retained_mass += -packets[f].values[width];
                         for (size_t q = 0; q < width; ++q)
                             retained[q] += -packets[f].values[q];
                     }
@@ -511,6 +518,7 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Packet> limit_donor(const EqmomTransportFi
                     for (size_t q = 0; q < width; ++q)
                         remainder[q] = retained[q].value();
                     bounds.check(fields, remainder, layout.internal_energy, retained_fraction.value(), mc);
+                    (void) certify_eqmom_channels(*fields.schema, layout, remainder, retained_mass.value());
                     static_cast<void>(commit_eqmom_cell(
                         fields, reference, std::span(remainder).first(layout.total_channels), remainder.back()));
                 });
@@ -864,6 +872,10 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
                 const auto values = std::span(integrated[f]);
                 read_receipt(receipt.forward, values.first(packet_width), layout.total_channels);
                 read_receipt(receipt.backward, values.last(packet_width), layout.total_channels);
+                (void) certify_eqmom_channels(
+                    *fields.schema, layout, receipt.forward.channels, receipt.forward.mass_kg);
+                (void) certify_eqmom_channels(
+                    *fields.schema, layout, receipt.backward.channels, receipt.backward.mass_kg);
                 if (!escape_faces.empty() && escape_faces[f])
                 {
                     auto& stock = escaped.emplace_back(receipt.forward.channels);

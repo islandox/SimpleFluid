@@ -8,6 +8,7 @@
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <limits>
 #include <memory>
 #include <numbers>
 #include <optional>
@@ -43,17 +44,20 @@ constexpr double radius_mass(double radius)
     return gas_density * sphere_volume(radius);
 }
 
-EqmomSolverBinding make_binding()
+EqmomSolverBinding make_binding(bool mixed = false)
 {
     const auto catalog = std::make_shared<const SpeciesCatalog>(
         std::vector<SpeciesDefinition>{{species, "gas", molar_mass, {{"G", 1}}, {SpeciesPhase::Dispersed}}});
     const double mass = radius_mass(radii.front());
+    const EqmomSegmentSpec first = mixed ? EqmomSegmentSpec{0., 2. * mass, EqmomKernelKind::Beta, 2, 3, 1,
+                                               EqmomCoordinateKind::CubeRootPhysicalMass}
+                                         : EqmomSegmentSpec{.5 * mass, 2. * mass, EqmomKernelKind::Beta, 1, 3, 1};
     return {std::make_shared<const EqmomPopulationSchema>(catalog, catalog->fingerprint(), "Celata gas",
                 LowMachMixtureSolver::PhaseRoleDescriptor{LowMachMixtureSolver::PhaseRole::DispersedGas, "Celata gas"},
                 mass, std::vector<EqmomMassFraction>{{species, 1.}},
-                std::vector<EqmomSegmentSpec>{{.5 * mass, 2. * mass, EqmomKernelKind::Beta, 1, 3, 1},
-                    {2. * mass, 10. * mass, EqmomKernelKind::Beta, 1, 3, 2}},
-                EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::FiniteOutletRequired),
+                std::vector<EqmomSegmentSpec>{first, {2. * mass, 10. * mass, EqmomKernelKind::Beta, 1, 3, 2}},
+                mixed ? EqmomLowerBoundaryPolicy::OpenZero : EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum,
+                EqmomUpperBoundaryPolicy::FiniteOutletRequired),
         make_ideal_gas_mixture(catalog, {{20., temperature, 200.}}, {250., 400., 5.e4, 2.e6},
             EnergyConvention::IncludesFormationEnergy, gas_constant),
         {}, {}, {}};
@@ -67,8 +71,10 @@ EqmomSolverCell make_cell(const EqmomSolverBinding& binding, double scale = 1.)
     for (std::size_t r = 0; r < radii.size(); ++r)
     {
         const double atom_mass = radius_mass(radii[r]);
-        const double y =
-            (atom_mass - binding.schema->segments()[r].lower_mass_kg) / binding.schema->segment_width_kg(r);
+        const auto& segment = binding.schema->segments()[r];
+        const double y = segment.coordinate == EqmomCoordinateKind::CubeRootPhysicalMass
+                             ? std::cbrt(atom_mass / segment.upper_mass_kg)
+                             : (atom_mass - segment.lower_mass_kg) / binding.schema->segment_physical_scale_kg(r);
         double moment = scale * counts[r];
         cell.number += moment;
         mass += moment * atom_mass;
@@ -168,94 +174,105 @@ TEST(Celata2007EqmomSlipTest, SampleDensityLiquidProvidersAndKineticFactory)
 
 TEST(Celata2007EqmomSlipTest, FamilyRadiusUsesRecoveredVolumeAndWeightedArea)
 {
-    const auto binding = make_binding();
-    auto cell = make_cell(binding);
-    cell.advected_material_volume_m3 *= 1.25;
-    const auto evaluate_liquid = [](const EqmomSolverCell& stock, double t)
+    for (const bool mixed : {false, true})
     {
-        EXPECT_GT(stock.number, 0.);
-        EXPECT_NEAR(t, temperature, 1.e-11);
-        return Celata2007LiquidProperties{liquid_density, viscosity, tension};
-    };
-    const Celata2007EqmomLiquidProperties liquid{.source = evaluate_liquid};
-    const double volume = counts[0] * sphere_volume(radii[0]) + counts[1] * sphere_volume(radii[1]);
-    const double area = 4. * std::numbers::pi * (counts[0] * radii[0] * radii[0] + counts[1] * radii[1] * radii[1]);
-    const auto volume_mean = evaluate_celata2007_eqmom_family_slip(cell, binding, liquid, axial_rise);
-    const auto sauter_mean = evaluate_celata2007_eqmom_family_slip(
-        cell, binding, liquid, axial_rise, Celata2007FamilyRadiusMode::SauterMean);
-    EXPECT_TRUE(volume_mean.occupied);
-    EXPECT_TRUE(sauter_mean.occupied);
-    EXPECT_NEAR(volume_mean.radius, std::cbrt(3. * volume / (4. * std::numbers::pi * (counts[0] + counts[1]))), 1.e-15);
-    EXPECT_NEAR(sauter_mean.radius, 3. * volume / area, 1.e-15);
-    EXPECT_GT(sauter_mean.radius, volume_mean.radius);
-    EXPECT_NEAR(volume_mean.rho_g, gas_density, 1.e-12);
-    EXPECT_NEAR(sauter_mean.rho_g, gas_density, 1.e-12);
+        SCOPED_TRACE(mixed);
+        const auto binding = make_binding(mixed);
+        auto cell = make_cell(binding);
+        cell.advected_material_volume_m3 *= 1.25;
+        const auto evaluate_liquid = [](const EqmomSolverCell& stock, double t)
+        {
+            EXPECT_GT(stock.number, 0.);
+            EXPECT_NEAR(t, temperature, 1.e-11);
+            return Celata2007LiquidProperties{liquid_density, viscosity, tension};
+        };
+        const Celata2007EqmomLiquidProperties liquid{.source = evaluate_liquid};
+        const double volume = counts[0] * sphere_volume(radii[0]) + counts[1] * sphere_volume(radii[1]);
+        const double area = 4. * std::numbers::pi * (counts[0] * radii[0] * radii[0] + counts[1] * radii[1] * radii[1]);
+        const auto volume_mean = evaluate_celata2007_eqmom_family_slip(cell, binding, liquid, axial_rise);
+        const auto sauter_mean = evaluate_celata2007_eqmom_family_slip(
+            cell, binding, liquid, axial_rise, Celata2007FamilyRadiusMode::SauterMean);
+        EXPECT_TRUE(volume_mean.occupied);
+        EXPECT_TRUE(sauter_mean.occupied);
+        const double expected_radius = std::cbrt(3. * volume / (4. * std::numbers::pi * (counts[0] + counts[1])));
+        EXPECT_NEAR(
+            volume_mean.radius, expected_radius, 512 * std::numeric_limits<double>::epsilon() * expected_radius);
+        EXPECT_NEAR(sauter_mean.radius, 3. * volume / area,
+            512 * std::numeric_limits<double>::epsilon() * (3. * volume / area));
+        EXPECT_GT(sauter_mean.radius, volume_mean.radius);
+        EXPECT_NEAR(volume_mean.rho_g, gas_density, 1.e-12);
+        EXPECT_NEAR(sauter_mean.rho_g, gas_density, 1.e-12);
 
-    const auto empty = make_cell(binding, 0.);
-    for (const auto mode : {Celata2007FamilyRadiusMode::VolumeMean, Celata2007FamilyRadiusMode::SauterMean})
-    {
-        const auto vacant = evaluate_celata2007_eqmom_family_slip(empty, binding, liquid, axial_rise, mode);
-        EXPECT_FALSE(vacant.occupied);
-        EXPECT_EQ(vacant.radius, 0.);
-        EXPECT_EQ(vacant.speed, 0.);
-        EXPECT_EQ(vacant.velocity.z, 0.);
+        const auto empty = make_cell(binding, 0.);
+        for (const auto mode : {Celata2007FamilyRadiusMode::VolumeMean, Celata2007FamilyRadiusMode::SauterMean})
+        {
+            const auto vacant = evaluate_celata2007_eqmom_family_slip(empty, binding, liquid, axial_rise, mode);
+            EXPECT_FALSE(vacant.occupied);
+            EXPECT_EQ(vacant.radius, 0.);
+            EXPECT_EQ(vacant.speed, 0.);
+            EXPECT_EQ(vacant.velocity.z, 0.);
+        }
     }
 }
 
 TEST(Celata2007EqmomSlipTest, WallProjectionKeepsOnlyTheNamedCapOpen)
 {
-    const auto mesh = make_column({0., 1., 2., 3.});
-    EqmomSolverState state{make_binding()};
-    state.cells.assign(mesh->num_owned_cells(), make_cell(state.binding));
-    const Celata2007SlipOptions options{.gravity_m_per_s2 = {3., -4., -12.}};
-    using enum Celata2007WallPolicy;
-    constexpr auto mode = Celata2007FamilyRadiusMode::VolumeMean;
-    const auto raw = populate_celata2007_eqmom_family_drift(*mesh, state, constant_liquid, options);
-    const auto check_published = [&](const auto& diagnostics, bool project, bool open_top)
+    for (const bool mixed : {false, true})
     {
-        ASSERT_EQ(diagnostics.size(), state.cells.size());
+        SCOPED_TRACE(mixed);
+        const auto mesh = make_column({0., 1., 2., 3.});
+        EqmomSolverState state{make_binding(mixed)};
+        state.cells.assign(mesh->num_owned_cells(), make_cell(state.binding));
+        const Celata2007SlipOptions options{.gravity_m_per_s2 = {3., -4., -12.}};
+        using enum Celata2007WallPolicy;
+        constexpr auto mode = Celata2007FamilyRadiusMode::VolumeMean;
+        const auto raw = populate_celata2007_eqmom_family_drift(*mesh, state, constant_liquid, options);
+        const auto check_published = [&](const auto& diagnostics, bool project, bool open_top)
+        {
+            ASSERT_EQ(diagnostics.size(), state.cells.size());
+            for (std::size_t c = 0; c < state.cells.size(); ++c)
+            {
+                const auto z = mesh->cell_centroid(static_cast<LO>(c)).z;
+                const bool axial_wall = z < 1. || (!open_top && z > 2.);
+                const auto& terminal = diagnostics[c].velocity;
+                ASSERT_TRUE(state.cells[c].drift_velocity.has_value());
+                const auto& published = *state.cells[c].drift_velocity;
+                EXPECT_LT(terminal.x, 0.);
+                EXPECT_GT(terminal.y, 0.);
+                EXPECT_GT(terminal.z, 0.);
+                EXPECT_EQ(published.x, project ? 0. : terminal.x);
+                EXPECT_EQ(published.y, project ? 0. : terminal.y);
+                EXPECT_EQ(published.z, project && axial_wall ? 0. : terminal.z);
+            }
+        };
+        check_published(raw, false, false);
+        const auto closed = populate_celata2007_eqmom_family_drift(
+            *mesh, state, constant_liquid, options, mode, ZeroNormalAtImpermeableWalls);
+        check_published(closed, true, false);
+        const auto open = populate_celata2007_eqmom_family_drift(
+            *mesh, state, constant_liquid, options, mode, ZeroNormalAtImpermeableWalls, "zmax");
+        check_published(open, true, true);
+
+        const auto accepted = state.cells;
+        for (std::size_t c = 0; c < state.cells.size(); ++c)
+            if (mesh->cell_centroid(static_cast<LO>(c)).z > 2.)
+                state.cells[c].velocity.z = 1.;
+        const auto fail_on_top = [](const EqmomSolverCell& cell, double)
+        {
+            if (cell.velocity.z == 1.)
+                throw std::runtime_error("Intentional failure in the top cell");
+            return Celata2007LiquidProperties{liquid_density, viscosity, tension};
+        };
+        const Celata2007EqmomLiquidProperties failing{.source = fail_on_top};
+        // The raw policy would change the accepted projected drift in the other cells.
+        EXPECT_THROW((void) populate_celata2007_eqmom_family_drift(*mesh, state, failing, options), std::runtime_error);
         for (std::size_t c = 0; c < state.cells.size(); ++c)
         {
-            const auto z = mesh->cell_centroid(static_cast<LO>(c)).z;
-            const bool axial_wall = z < 1. || (!open_top && z > 2.);
-            const auto& terminal = diagnostics[c].velocity;
-            ASSERT_TRUE(state.cells[c].drift_velocity.has_value());
-            const auto& published = *state.cells[c].drift_velocity;
-            EXPECT_LT(terminal.x, 0.);
-            EXPECT_GT(terminal.y, 0.);
-            EXPECT_GT(terminal.z, 0.);
-            EXPECT_DOUBLE_EQ(published.x, project ? 0. : terminal.x);
-            EXPECT_DOUBLE_EQ(published.y, project ? 0. : terminal.y);
-            EXPECT_DOUBLE_EQ(published.z, project && axial_wall ? 0. : terminal.z);
+            ASSERT_TRUE(state.cells[c].drift_velocity && accepted[c].drift_velocity);
+            EXPECT_EQ(state.cells[c].drift_velocity->x, accepted[c].drift_velocity->x);
+            EXPECT_EQ(state.cells[c].drift_velocity->y, accepted[c].drift_velocity->y);
+            EXPECT_EQ(state.cells[c].drift_velocity->z, accepted[c].drift_velocity->z);
         }
-    };
-    check_published(raw, false, false);
-    const auto closed = populate_celata2007_eqmom_family_drift(
-        *mesh, state, constant_liquid, options, mode, ZeroNormalAtImpermeableWalls);
-    check_published(closed, true, false);
-    const auto open = populate_celata2007_eqmom_family_drift(
-        *mesh, state, constant_liquid, options, mode, ZeroNormalAtImpermeableWalls, "zmax");
-    check_published(open, true, true);
-
-    const auto accepted = state.cells;
-    for (std::size_t c = 0; c < state.cells.size(); ++c)
-        if (mesh->cell_centroid(static_cast<LO>(c)).z > 2.)
-            state.cells[c].velocity.z = 1.;
-    const auto fail_on_top = [](const EqmomSolverCell& cell, double)
-    {
-        if (cell.velocity.z == 1.)
-            throw std::runtime_error("Intentional failure in the top cell");
-        return Celata2007LiquidProperties{liquid_density, viscosity, tension};
-    };
-    const Celata2007EqmomLiquidProperties failing{.source = fail_on_top};
-    // The raw policy would change the accepted projected drift in the other cells.
-    EXPECT_THROW((void) populate_celata2007_eqmom_family_drift(*mesh, state, failing, options), std::runtime_error);
-    for (std::size_t c = 0; c < state.cells.size(); ++c)
-    {
-        ASSERT_TRUE(state.cells[c].drift_velocity && accepted[c].drift_velocity);
-        EXPECT_DOUBLE_EQ(state.cells[c].drift_velocity->x, accepted[c].drift_velocity->x);
-        EXPECT_DOUBLE_EQ(state.cells[c].drift_velocity->y, accepted[c].drift_velocity->y);
-        EXPECT_DOUBLE_EQ(state.cells[c].drift_velocity->z, accepted[c].drift_velocity->z);
     }
 }
 

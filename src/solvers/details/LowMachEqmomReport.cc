@@ -108,6 +108,8 @@ SIMPLEFLUID_SOLVERS_LOCAL EqmomOwnedCellReport evaluate(const Mesh& mesh, std::s
     require(std::isfinite(volume) && volume > 0, "EQMOM report needs positive native cell volumes.");
     const auto recovered = recover_eqmom_cell(fields, cell);
     const auto moments = eqmom_unpack_moments(schema, cell.number, cell.species_moles, cell.shape);
+    const double closure_mass_error =
+        certify_eqmom_mass(schema, cell.species_moles, moments.moments, recovered.mass_kg).relative_error;
     const auto inversion = invert_eqmom_moments(schema, moments);
     const auto rule = build_eqmom_quadrature(schema, moments, inversion);
 
@@ -163,8 +165,9 @@ SIMPLEFLUID_SOLVERS_LOCAL EqmomOwnedCellReport evaluate(const Mesh& mesh, std::s
         totals.budget[offset + 2] += geometry.area;
         if (!geometry.observed.absent)
             totals.stability[r] = std::min(totals.stability[r], geometry.stability);
-        const double residual = std::max(*std::ranges::max_element(inverted.relative_moment_errors),
-            *std::ranges::max_element(rule.relative_moment_errors[r]));
+        const double residual = std::max({*std::ranges::max_element(inverted.relative_moment_errors),
+            *std::ranges::max_element(rule.relative_moment_errors[r]), inverted.relative_mass_error,
+            rule.relative_mass_errors[r], closure_mass_error});
         totals.residual[r] = std::max(totals.residual[r], residual);
         result.segments.push_back({inverted.status, {block.begin(), block.end()}, std::move(geometry.observed),
             residual, geometry.stability, geometry.volume, geometry.area});
@@ -230,6 +233,7 @@ EqmomStateReport report(const EqmomMesh& mesh, const EqmomSolverState& state)
             const double minimum = *std::ranges::min_element(global_stability);
             result.minimum_stability_margin = std::isfinite(minimum) ? minimum : 0.;
             result.segments.resize(l.segments);
+            Sum moment_mass;
             for (std::size_t r = 0; r < l.segments; ++r)
             {
                 auto& segment = result.segments[r];
@@ -239,11 +243,16 @@ EqmomStateReport report(const EqmomMesh& mesh, const EqmomSolverState& state)
                 segment.number = segment.moments.front();
                 const auto offset = l.physical + 3 * r;
                 segment.mass_kg = global_budget[offset];
+                moment_mass += segment.mass_kg;
                 segment.eos_volume_m3 = global_budget[offset + 1];
                 segment.area_m2 = global_budget[offset + 2];
                 segment.maximum_relative_residual = global_residual[r];
                 segment.minimum_stability_margin = std::isfinite(global_stability[r]) ? global_stability[r] : 0.;
             }
+            result.moment_mass_kg = moment_mass.value();
+            require(SimpleFluid::detail::binary64::close(
+                        result.mass_kg, result.moment_mass_kg, 4096 * SimpleFluid::detail::binary64::epsilon),
+                "EQMOM global native species and contracted segment kg differ.");
         });
     return result;
 }

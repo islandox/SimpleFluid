@@ -59,12 +59,6 @@ inline Sum native_mass_above_reference(const EqmomPopulationSchema& schema, std:
     return residual;
 }
 
-enum class EqmomCoordinateKind
-{
-    PhysicalMass,
-    CubeRootPhysicalMass
-};
-
 // A binary-scaled value whose exponent may be outside the kg storage range.
 struct ScaledMass
 {
@@ -137,36 +131,15 @@ inline double difference_of_cubes_ratio(double difference, double left, double r
 class EqmomSegmentCoordinate
 {
 public:
-    EqmomSegmentCoordinate(const EqmomPopulationSchema& schema, std::size_t r,
-        EqmomCoordinateKind kind = EqmomCoordinateKind::PhysicalMass)
-        : d_spec(schema.segments()[r]), d_kind(kind), d_width(schema.segment_width_kg(r))
+    EqmomSegmentCoordinate(const EqmomPopulationSchema& schema, std::size_t r)
+        : d_spec(schema.d_segments.at(r)), d_layout(schema.d_layout.at(r))
     {
-        if (!cubic())
-            return;
-        if (d_spec.primary_nodes != 2 || d_spec.quadrature_order < 3)
-            throw std::invalid_argument("EQMOM cube-root mass requires two primary nodes and quadrature order >= 3.");
-        d_origin = bracketed_cubic_root(d_spec.lower_mass_kg);
-        if (d_spec.kernel == EqmomKernelKind::Beta)
-        {
-            d_upper_root = bracketed_cubic_root(d_spec.upper_mass_kg);
-            if (std::nextafter(d_spec.lower_mass_kg, d_spec.upper_mass_kg) == d_spec.upper_mass_kg)
-                throw std::invalid_argument("EQMOM cube-root segment has no representable interior kg mass.");
-            d_width = difference_of_cubes_ratio(d_width, d_upper_root, d_origin);
-        }
-        else
-            d_width = bracketed_cubic_root(schema.mass_scale_kg());
-        if (!std::isfinite(d_width) || d_width <= 0 || !(d_origin + d_width > d_origin))
-            throw std::invalid_argument("Unresolvable EQMOM cube-root coordinate width.");
-        d_cubic_coefficients = {ScaledMass::product({3., d_origin, d_origin, d_width}),
-            ScaledMass::product({3., d_origin, d_width, d_width}), ScaledMass::product({d_width, d_width, d_width})};
     }
 
-    static double physical_mass_width_kg(const EqmomSegmentSpec& spec, double mass_scale_kg)
-    {
-        return spec.kernel == EqmomKernelKind::Beta ? spec.upper_mass_kg - spec.lower_mass_kg : mass_scale_kg;
-    }
+    [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL static EqmomPopulationSchema::SegmentLayout make_layout(
+        const EqmomSegmentSpec& spec, double mass_scale_kg, std::size_t moment_offset, std::size_t sample_offset);
 
-    [[nodiscard]] bool cubic() const { return d_kind == EqmomCoordinateKind::CubeRootPhysicalMass; }
+    [[nodiscard]] bool cubic() const { return d_spec.coordinate == EqmomCoordinateKind::CubeRootPhysicalMass; }
     [[nodiscard]] std::size_t mass_order() const { return cubic() ? 3 : 1; }
     [[nodiscard]] double lower_mass_kg() const { return d_spec.lower_mass_kg; }
 
@@ -177,14 +150,14 @@ public:
         if (local == 1 && d_spec.kernel == EqmomKernelKind::Beta)
             return d_spec.upper_mass_kg;
         if (!cubic())
-            return std::fma(d_width, local, d_spec.lower_mass_kg);
+            return std::fma(d_layout.coordinate_width, local, d_spec.lower_mass_kg);
         if (!std::isfinite(local) || local < 0)
             return std::numeric_limits<double>::quiet_NaN();
         // Expand the increment ax [3b² + ax (3b + ax)] about the exact
         // lower endpoint. Each power combines its exponent with the coefficient.
-        auto linear = d_cubic_coefficients[0].times(local);
-        auto quadratic = d_cubic_coefficients[1].times(local).times(local);
-        auto cubic_term = d_cubic_coefficients[2].times(local).times(local).times(local);
+        auto linear = coefficient(1).times(local);
+        auto quadratic = coefficient(2).times(local).times(local);
+        auto cubic_term = coefficient(3).times(local).times(local).times(local);
         const std::array terms{ScaledMass::product({d_spec.lower_mass_kg}), linear, quadratic, cubic_term};
         const double mass = sum_mass_kg(terms);
         if (d_spec.kernel != EqmomKernelKind::Beta || local < 1)
@@ -205,7 +178,8 @@ public:
             mass_kg > std::midpoint(d_spec.lower_mass_kg, d_spec.upper_mass_kg))
         {
             const double root = bracketed_cubic_root(mass_kg);
-            const double distance = difference_of_cubes_ratio(d_spec.upper_mass_kg - mass_kg, d_upper_root, root);
+            const double distance =
+                difference_of_cubes_ratio(d_spec.upper_mass_kg - mass_kg, d_layout.upper_root, root);
             local = 1 - mass_increment_to_local(distance);
         }
         else
@@ -221,7 +195,7 @@ public:
     {
         if (!std::isfinite(increment) || increment == 0)
             return increment;
-        return mass_product_ratio(increment, 1, 1, d_width, unit_exponent);
+        return mass_product_ratio(increment, 1, 1, d_layout.coordinate_width, unit_exponent);
     }
 
     [[nodiscard]] std::optional<double> affine_local_slope_to(
@@ -231,7 +205,8 @@ public:
             return {};
         const double slope = cubic() ? bracketed_cubic_root(mass_slope) : mass_slope;
         const double local =
-            cubic() ? mass_product_ratio(slope, d_width, 1., target.d_width) : slope * d_width / target.d_width;
+            cubic() ? mass_product_ratio(slope, d_layout.coordinate_width, 1., target.d_layout.coordinate_width)
+                    : slope * d_layout.coordinate_width / target.d_layout.coordinate_width;
         return local;
     }
 
@@ -262,26 +237,20 @@ public:
         if (order == 0)
             return ScaledMass::product({d_spec.lower_mass_kg, moment});
         if (!cubic())
-            return ScaledMass::product({d_width, moment});
-        return d_cubic_coefficients[order - 1].times(moment);
+            return ScaledMass::product({d_layout.coordinate_width, moment});
+        return coefficient(order).times(moment);
     }
 
     [[nodiscard]] double recover_mass_moment(double residual, int units) const
     {
         if (!cubic())
             return mass_increment_to_local(residual, units);
-        const auto& leading = d_cubic_coefficients.back();
+        const auto leading = coefficient(3);
         return mass_product_ratio(residual, 1, 1, leading.mantissa.value(), units - leading.exponent);
     }
 
     void append_mass_to(Sum& sum, std::span<const double> moments, int unit_exponent) const
     {
-        if (!cubic())
-        {
-            append_native_mass_product(sum, d_spec.lower_mass_kg, moments[0], unit_exponent);
-            append_native_mass_product(sum, d_width, moments[1], unit_exponent);
-            return;
-        }
         for (std::size_t k = 0; k <= mass_order(); ++k)
             mass_term(k, moments[k]).append_to(sum, unit_exponent);
     }
@@ -319,7 +288,7 @@ private:
         if (!std::isfinite(mass_kg))
             return mass_kg;
         const double root = std::copysign(bracketed_cubic_root(std::abs(mass_kg)), mass_kg);
-        const double increment = difference_of_cubes_ratio(difference, root, d_origin);
+        const double increment = difference_of_cubes_ratio(difference, root, d_layout.coordinate_origin);
         return mass_increment_to_local(increment);
     }
 
@@ -337,10 +306,13 @@ private:
         return std::scalbn(sum.value(), units);
     }
 
+    [[nodiscard]] ScaledMass coefficient(std::size_t order) const
+    {
+        const auto& stored = d_layout.cubic_coefficients[order - 1];
+        return {Sum::from_components(stored.mantissa[0], stored.mantissa[1]), stored.exponent};
+    }
+
     const EqmomSegmentSpec& d_spec;
-    EqmomCoordinateKind d_kind;
-    double d_width;
-    double d_origin = 0, d_upper_root = 0;
-    std::array<ScaledMass, 3> d_cubic_coefficients{};
+    const EqmomPopulationSchema::SegmentLayout& d_layout;
 };
 } // namespace SimpleFluid::Reacting::eqmom_coordinate_detail

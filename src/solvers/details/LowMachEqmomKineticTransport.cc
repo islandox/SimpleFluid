@@ -359,6 +359,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void stage_packets(const Mesh& mesh, const Face& carri
     const Trace& trace, const Speeds& speeds, const Packets& packets, size_t capacity, double duration,
     std::vector<Sum>& receipts, std::vector<std::vector<double>>& escaped)
 {
+    std::vector<double> directional_channels(layout.total_channels);
     std::vector<Sum> sums(packet_layout.columns);
     for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
     {
@@ -406,6 +407,9 @@ SIMPLEFLUID_SOLVERS_LOCAL void stage_packets(const Mesh& mesh, const Face& carri
                     add_product(sums[packet_layout.drift_momentum + axis], moved_mass, drift);
                 }
             }
+            for (size_t q = 0; q < directional_channels.size(); ++q)
+                directional_channels[q] = sums[q].value();
+            (void) certify_eqmom_channels(schema, layout, directional_channels, sums[packet_layout.mass].value());
             const size_t offset = side * packet_layout.columns;
             for (size_t q = 0; q < sums.size(); ++q)
             {
@@ -434,6 +438,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void apply_packets(const Mesh& mesh, EqmomTransportFie
     std::vector<Sum> incoming(layout.total_channels), outgoing(layout.total_channels), net(layout.total_channels);
     std::vector<Sum> retained(layout.total_channels);
     std::vector<unsigned char> retained_segment(schema.segments().size());
+    std::vector<double> retained_channels(layout.total_channels);
     constexpr double tolerance = 8192 * std::numeric_limits<double>::epsilon();
     for (size_t c = 0; c < local.size(); ++c)
     {
@@ -469,7 +474,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void apply_packets(const Mesh& mesh, EqmomTransportFie
 
         std::ranges::fill(retained, Sum{});
         std::ranges::fill(retained_segment, 0);
-        Sum caloric_magnitude;
+        Sum caloric_magnitude, retained_kg;
         bool has_retained_sample = false;
         for (size_t i = 0; i < local[c].samples.size(); ++i)
         {
@@ -481,9 +486,14 @@ SIMPLEFLUID_SOLVERS_LOCAL void apply_packets(const Mesh& mesh, EqmomTransportFie
                 continue;
             has_retained_sample = true;
             retained_segment[point.segment_index] = 1;
+            add_product(retained_kg, count, point.physical_mass_kg);
             add_sample_channels(schema, layout, retained, count, point.segment_index, point.local_coordinate,
                 point.physical_mass_kg, sample.internal_energy_J);
         }
+
+        for (size_t q = 0; q < retained.size(); ++q)
+            retained_channels[q] = retained[q].value();
+        (void) certify_eqmom_channels(schema, layout, retained_channels, retained_kg.value());
 
         auto expanded = expand_eqmom_cell(state, stock);
         const auto apply = [&](size_t q, bool exhausted)
@@ -536,6 +546,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void publish_receipts(EqmomTransportResult& result, co
     const PacketLayout& packet_layout, const std::vector<Sum>& receipts, std::span<const unsigned char> escape_faces,
     std::vector<std::vector<double>>& escaped)
 {
+    const auto& schema = *result.state.schema;
     for (size_t f = 0; f < result.owned_faces.size(); ++f)
     {
         for (size_t side = 0; side < directions; ++side)
@@ -555,6 +566,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void publish_receipts(EqmomTransportResult& result, co
             if (packet_layout.split_carrier_volume)
                 packet.carrier_material_volume_m3 = amount(packet_layout.carrier_volume);
             packet.mass_kg = amount(packet_layout.mass);
+            (void) certify_eqmom_channels(schema, layout, packet.channels, packet.mass_kg);
             for (size_t axis = 0; axis < dimensions; ++axis)
             {
                 packet.momentum[axis] = amount(packet_layout.momentum + axis);

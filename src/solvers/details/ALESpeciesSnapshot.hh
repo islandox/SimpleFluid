@@ -3,6 +3,7 @@
 #include "solvers/details/ALESpeciesConvergence.hh"
 
 #include <cstddef>
+#include <cstdint>
 #include <limits>
 #include <memory>
 #include <stdexcept>
@@ -19,9 +20,11 @@ struct SnapshotLayout
 {
     std::size_t cell_values{}, values{}, allowances{};
     std::size_t logical_cell_values{}, logical_event_end{}, logical_values{};
+    std::uint64_t eqmom_schema_fingerprint{};
 
     static SnapshotLayout typed(std::size_t owned_cells, std::size_t species, std::size_t populations,
-        std::size_t events, std::size_t subsets, PhaseOmissions omitted = {}, std::size_t eqmom_width = 0)
+        std::size_t events, std::size_t subsets, PhaseOmissions omitted = {}, std::size_t eqmom_width = 0,
+        std::uint64_t eqmom_fingerprint = 0)
     {
         const auto add = [](std::size_t left, std::size_t right) {
             if (right > std::numeric_limits<std::size_t>::max() - left)
@@ -47,7 +50,8 @@ struct SnapshotLayout
         const auto cell_values = multiply(owned_cells, per_cell - omitted_per_cell);
         const auto retained_events = events - omitted.nonliquid_events;
         return {cell_values, add(add(cell_values, multiply(8, retained_events)), subset_slots - omitted.gas_subsets),
-            add(retained_events, subsets), logical_cells, logical_event_end, add(logical_event_end, subset_slots)};
+            add(retained_events, subsets), logical_cells, logical_event_end, add(logical_event_end, subset_slots),
+            eqmom_fingerprint};
     }
 
     bool operator==(const SnapshotLayout&) const = default;

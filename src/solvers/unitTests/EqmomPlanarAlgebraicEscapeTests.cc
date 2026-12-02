@@ -194,18 +194,23 @@ Inventory inventory(const EqmomStateReport& report)
     return stock;
 }
 
-EqmomSolverBinding make_binding()
+EqmomSolverBinding make_binding(bool mixed = false)
 {
     const auto catalog = std::make_shared<const SpeciesCatalog>(
         std::vector<SpeciesDefinition>{{47, "G", molar_mass[0], {{"G", 1}}, {SpeciesPhase::Dispersed}},
             {48, "H", molar_mass[1], {{"H", 1}}, {SpeciesPhase::Dispersed}}});
     constexpr char family[] = "Algebraic planar gas";
-    return {std::make_shared<const EqmomPopulationSchema>(catalog, catalog->fingerprint(), family,
-                LowMachMixtureSolver::PhaseRoleDescriptor{LowMachMixtureSolver::PhaseRole::DispersedGas, family},
-                mass_scale, std::vector<EqmomMassFraction>{{47, mass_fraction[0]}, {48, mass_fraction[1]}},
-                std::vector<EqmomSegmentSpec>{{.5 * mass_scale, 2. * mass_scale, EqmomKernelKind::Beta, 1, 3, 1},
-                    {2. * mass_scale, 10. * mass_scale, EqmomKernelKind::Beta, 1, 3, 2}},
-                EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::FiniteOutletRequired),
+    const EqmomSegmentSpec first =
+        mixed ? EqmomSegmentSpec{0., 2. * mass_scale, EqmomKernelKind::Beta, 2, 3, 1,
+                    EqmomCoordinateKind::CubeRootPhysicalMass}
+              : EqmomSegmentSpec{.5 * mass_scale, 2. * mass_scale, EqmomKernelKind::Beta, 1, 3, 1};
+    return {
+        std::make_shared<const EqmomPopulationSchema>(catalog, catalog->fingerprint(), family,
+            LowMachMixtureSolver::PhaseRoleDescriptor{LowMachMixtureSolver::PhaseRole::DispersedGas, family},
+            mass_scale, std::vector<EqmomMassFraction>{{47, mass_fraction[0]}, {48, mass_fraction[1]}},
+            std::vector<EqmomSegmentSpec>{first, {2. * mass_scale, 10. * mass_scale, EqmomKernelKind::Beta, 1, 3, 2}},
+            mixed ? EqmomLowerBoundaryPolicy::OpenZero : EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum,
+            EqmomUpperBoundaryPolicy::FiniteOutletRequired),
         make_ideal_gas_mixture(catalog, {{cv, t0, u0}, {cv, t0, u0}}, {250., 400., 50000., 150000.},
             EnergyConvention::IncludesFormationEnergy, gas_constant),
         {}, {}, {}};
@@ -383,6 +388,60 @@ Interval check_balance(const Vessel& vessel, const Inventory& before, const Eqmo
     after += escaped;
     check_stock(after, before, before);
     return {escaped, work, volume_change};
+}
+
+TEST(LowMachEqmomPlanarAlgebraicSlip, MixedCoordinateCapEscapeUsesPhysicalSampleKgAndVolumes)
+{
+    Vessel vessel;
+    vessel.state.binding = make_binding(true);
+    const auto& schema = *vessel.state.binding.schema;
+    const std::array weights{low_stock * count[0], low_stock * count[1]};
+    const std::array kg{rho_g * sphere_volume(radius[0]), rho_g * sphere_volume(radius[1])};
+    const std::array coordinate{std::cbrt(kg[0] / (2 * mass_scale)), (kg[1] - 2 * mass_scale) / (8 * mass_scale)};
+    EqmomExpandedMoments moments{std::vector<double>(schema.total_moment_width())};
+    for (std::size_t r = 0; r < weights.size(); ++r)
+    {
+        auto term = weights[r];
+        for (double& value : moments.segment(schema, r))
+        {
+            value = term;
+            term *= coordinate[r];
+        }
+    }
+    for (auto& cell : vessel.state.cells)
+        cell.shape = eqmom_pack_moments(schema, cell.number, cell.species_moles, moments);
+    const double initial_kg = weights[0] * kg[0] + weights[1] * kg[1];
+    const double alpha = (initial_kg / rho_g) / depth;
+    constexpr auto model = Model::SchillerNaumann;
+    const std::array escaped_count{weights[0] * dt * hindered_speed(model, radius[0], alpha, {}) / depth,
+        weights[1] * dt * hindered_speed(model, radius[1], alpha, {}) / depth};
+    const double expected_kg = escaped_count[0] * kg[0] + escaped_count[1] * kg[1];
+
+    vessel.flux(first_surface);
+    const auto result = vessel.advance(first_surface, p0, vessel.kinetic(model));
+    double local_kg = 0;
+    for (const auto row : result.top_face_rows)
+    {
+        const auto& face = result.advance.owned_faces.at(row);
+        const auto& packet = face.forward;
+        near(packet.mass_kg, expected_kg, expected_kg, slip_tolerance);
+        near(packet.material_volume_m3, expected_kg / rho_g, expected_kg / rho_g, slip_tolerance);
+        EXPECT_EQ(face.backward.mass_kg, 0.);
+        EXPECT_EQ(packet.moments.moments.size(), 8u);
+        for (std::size_t r = 0; r < weights.size(); ++r)
+        {
+            const auto block = packet.moments.segment(schema, r);
+            for (std::size_t k = 0; k < block.size(); ++k)
+            {
+                const double expected = escaped_count[r] * std::pow(coordinate[r], k);
+                near(block[k], expected, expected, slip_tolerance);
+            }
+        }
+        local_kg += packet.mass_kg;
+    }
+    near(vessel.sum(local_kg), expected_kg, expected_kg, slip_tolerance);
+    const auto report = report_eqmom_state(*vessel.mesh, result.advance.state);
+    near(report.moment_mass_kg + expected_kg, layers * initial_kg, layers * initial_kg);
 }
 
 TEST(LowMachEqmomPlanarAlgebraicSlip, KineticMovingEscapeResolvesDragAndHindranceBySize)

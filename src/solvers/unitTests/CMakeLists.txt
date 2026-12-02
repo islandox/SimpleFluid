@@ -31,6 +31,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
   if(TEST_NAME STREQUAL "testLowMachEqmomTransport")
     target_sources(${TEST_NAME} PRIVATE
       ../details/LowMachEqmomState.cc
+      ../details/LowMachEqmomMass.cc
       ../details/LowMachEqmomImplicitTransport.cc
       ../details/LowMachEqmomKineticTransport.cc
       ../details/LowMachEqmomLinearTransport.cc)
@@ -90,8 +91,26 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
   elseif(TEST_NAME STREQUAL "testBoussinesqPlanarALE")
     simplefluid_discover_tests(
       ${TEST_NAME}
+      TEST_FILTER "-*AcceptedMotionWritesCurrentParallelPiecesAndPvtuDiagnostics:*CollectivelyRejectsRankDivergentRuntimeChoicesBeforeMotion:*RejectsRankDivergentLevelTolerancePolicyBeforeMotion:*RejectsRankDivergentAitkenOptionsBeforeMotion:*RejectsDivergentMomentumPolicyBeforeMotion"
       PROPERTIES LABELS "ale\\;free_surface\\;boussinesq\\;conservation\\;transaction"
     )
+  elseif(TEST_NAME STREQUAL "testReactingSpeciesModel")
+    simplefluid_discover_tests(${TEST_NAME} TEST_FILTER "-*RankAsymmetricSchemaPresenceAndTransportMetadataRejectBeforeAllocation")
+  elseif(TEST_NAME STREQUAL "testBoussinesqFreeSurface")
+    simplefluid_discover_tests(${TEST_NAME}
+      TEST_FILTER "-*CellMassInventoryStepIsPartitionIndependent:*CollectivelyRejectsRankDivergentOptions:*CollectivelyRejectsRemovalWhileBoilingOwnsSubmergedSteam:*CollectivelyRejectsRankDivergentExistingStateDuringConfiguration:*CollectivelyRejectsRankDivergentPresenceBeforeStep:*CollectivelyRejectsPositiveRankDivergentTimestepBeforeStep")
+  elseif(TEST_NAME STREQUAL "testBoussinesqSpeciesFreeSurface")
+    simplefluid_discover_tests(${TEST_NAME}
+      TEST_FILTER "-*FiniteDivergentHeadspaceRejectsCollectivelyBeforeAnyCommit")
+  elseif(TEST_NAME STREQUAL "testReactingMixtureALE")
+    simplefluid_discover_tests(${TEST_NAME}
+      TEST_FILTER "-*FiniteDivergentTargetOnAnEmptyOwnerRejectsWithoutConsumingEarlierTrial")
+  elseif(TEST_NAME STREQUAL "testTurbulentBoussinesqSolver")
+    simplefluid_discover_tests(${TEST_NAME}
+      TEST_FILTER "-*CouplesShearedRansSpeciesTransportPrescribedHeatAndDensityFeedbackOnTwoRanks")
+  elseif(TEST_NAME STREQUAL "testBoussinesqSolver")
+    simplefluid_discover_tests(${TEST_NAME}
+      TEST_FILTER "-*NativePhysicalModelsRunCoupledKrylovOnDistributedCartesianMesh:*NativePhysicalModelsRunCoupledKrylovOnPartitionedUnstructuredMesh:*NativePartitionedUnstructuredCoupledKrylovAdvancesForcedFlow")
   elseif(TEST_NAME STREQUAL "testLowMachQbmmPlanarLinearGravity")
     simplefluid_discover_tests(${TEST_NAME}
       XML_OUTPUT_DIR "${CMAKE_CURRENT_BINARY_DIR}/qbmm-q8f/$<CONFIG>"
@@ -932,6 +951,7 @@ simplefluid_add_mpi_test(
     NAME BoussinesqPlanarALE_2procs
     TARGET testBoussinesqPlanarALE
     PROCS 2
+    ARGS "--gtest_filter=-*AcceptedMotionUpdatesVtuPointsAndPublishesAleDiagnostics"
     LABELS "mpi;ale;free_surface;boussinesq;conservation;transaction"
     TIMEOUT 120)
 

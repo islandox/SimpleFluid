@@ -111,6 +111,23 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomRecoveredCell
     double prescribed_eos_internal_energy_J = 0; ///< Initializes the passive energy channel.
 };
 
+struct SIMPLEFLUID_SOLVERS_LOCAL EqmomMassCertificate
+{
+    double native_kg, moment_kg, relative_error;
+};
+
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL EqmomMassCertificate certify_eqmom_mass(const EqmomPopulationSchema& schema,
+    std::span<const double> species, std::span<const double> moments, std::optional<double> physical_kg = {},
+    double tolerance = 4096 * std::numeric_limits<double>::epsilon());
+
+[[nodiscard]] inline EqmomMassCertificate certify_eqmom_channels(const EqmomPopulationSchema& schema,
+    const EqmomExpandedLayout& layout, std::span<const double> channels, std::optional<double> physical_kg = {},
+    double tolerance = 4096 * std::numeric_limits<double>::epsilon())
+{
+    return certify_eqmom_mass(schema, channels.first(layout.species_count),
+        channels.subspan(layout.species_count, layout.total_moment_width), physical_kg, tolerance);
+}
+
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL std::vector<double> expand_eqmom_cell(
     const EqmomTransportFieldState& fields, const EqmomFamilyCellState& cell);
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL EqmomFamilyCellState commit_eqmom_cell(const EqmomTransportFieldState& fields,

@@ -13,6 +13,7 @@ set(SIMPLEFLUID_SOLVER_SOURCES
     ReactingMixtureCoupler.cc
     details/LowMachFaceTransportAdapter.cc
     details/LowMachEqmomState.cc
+    details/LowMachEqmomMass.cc
     details/LowMachEqmomImplicitTransport.cc
     details/LowMachEqmomKineticTransport.cc
     details/LowMachEqmomLinearTransport.cc

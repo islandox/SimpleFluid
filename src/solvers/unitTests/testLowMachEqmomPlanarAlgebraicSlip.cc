@@ -468,7 +468,7 @@ TEST(LowMachEqmomPlanarAlgebraicSlip, ClosedKineticDragModelsSortAndConserve)
     }
 }
 
-TEST(LowMachEqmomPlanarAlgebraicSlip, ClosedKineticRollbackAndV12Continuation)
+TEST(LowMachEqmomPlanarAlgebraicSlip, ClosedKineticRollbackAndV13Continuation)
 {
     Column live;
     const EqmomRestartBinding binding{EqmomTransportScheme::KineticEuler, false, dt, "two-species ideal gas",
@@ -485,7 +485,7 @@ TEST(LowMachEqmomPlanarAlgebraicSlip, ClosedKineticRollbackAndV12Continuation)
     EXPECT_GE(archived.size(), 24u);
     if (archived.size() >= 24)
     {
-        EXPECT_EQ(archived[8], std::byte{12});
+        EXPECT_EQ(archived[8], std::byte{13});
         EXPECT_EQ(archived[16], std::byte{7});
     }
 

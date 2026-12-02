@@ -2,7 +2,8 @@
 
 #include "equations/EqmomCharacteristics.hh"
 #include "equations/EqmomSourceMeasure.hh"
-#include "equations/details/EqmomSourceKernel.hh"
+#include "equations/details/EqmomPopulationStepper.hh"
+#include "equations/details/EqmomSourceReceipts.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <bit>
@@ -15,9 +16,9 @@ namespace SimpleFluid::Reacting
 {
 namespace
 {
+using eqmom_coordinate_detail::EqmomSegmentCoordinate;
 using eqmom_coordinate_detail::ScaledMass;
-using eqmom_kernel_detail::KernelSchema;
-using eqmom_kernel_detail::scaled_material;
+using eqmom_source_detail::scaled_material;
 using Sum = detail::CompensatedSum<double>;
 using Block = std::array<double, 5>;
 using MomentSums = std::vector<Sum>;
@@ -78,28 +79,16 @@ double local_upper(const EqmomSegmentSpec& segment)
     return segment.kernel == EqmomKernelKind::Beta ? 1 : std::numeric_limits<double>::infinity();
 }
 
-void add_atom(const KernelSchema& kernel, std::span<Sum> sums, std::size_t r, double y, double count)
+void add_atom(const EqmomPopulationSchema& schema, std::span<Sum> sums, std::size_t r, double y, double count)
 {
-    const auto& schema = kernel.population();
     auto block = sums.subspan(schema.moment_offset(r), schema.moment_width(r));
-    if (!kernel.legacy_encoding())
+    auto term = ScaledMass::product({count});
+    for (auto& moment : block)
     {
-        auto term = ScaledMass::product({count});
-        for (auto& moment : block)
-        {
-            const double amount = term.in_units(0);
-            require(std::isfinite(amount) && (amount != 0 || count == 0 || y == 0), IntegrationFailure,
-                "Unrepresentable EQMOM source moment product.");
-            term.append_to(moment, 0);
-            term = term.times(y);
-        }
-        return;
-    }
-    for (auto& sum : block)
-    {
-        require(std::isfinite(count), IntegrationFailure, "Nonfinite EQMOM source moment.");
-        sum += count;
-        count *= y;
+        const double amount = term.in_units(0);
+        require(std::isfinite(amount), IntegrationFailure, "Nonfinite EQMOM source moment product.");
+        term.append_to(moment, 0);
+        term = term.times(y);
     }
 }
 
@@ -130,19 +119,18 @@ struct Frozen
     double scaled_mass = 0, number = 0;
 };
 
-Frozen freeze(const KernelSchema& kernel, const CellSpeciesState& species, const EqmomPopulationState& state)
+Frozen freeze(const EqmomPopulationSchema& schema, const CellSpeciesState& species, const EqmomPopulationState& state)
 {
-    const auto& schema = kernel.population();
     species.validate(schema.catalog());
     Frozen frozen;
     for (const auto& s : schema.catalog().species())
         frozen.moles.push_back(species.amount(schema.catalog(), s.id, SpeciesPhase::Dispersed, schema.population()));
     frozen.scaled_mass = schema.scaled_mass(frozen.moles);
     frozen.number = state.number;
-    frozen.moments = unpack_moments(kernel, state.number, frozen.moles, state.shape);
-    frozen.inversion = invert_moments(kernel, frozen.moments);
+    frozen.moments = eqmom_unpack_moments(schema, state.number, frozen.moles, state.shape);
+    frozen.inversion = invert_eqmom_moments(schema, frozen.moments);
     require(frozen.inversion.valid(), InvalidState, "EQMOM source predecessor inversion is inadmissible.");
-    frozen.rule = build_quadrature(kernel, frozen.moments, frozen.inversion);
+    frozen.rule = build_eqmom_quadrature(schema, frozen.moments, frozen.inversion);
     return frozen;
 }
 
@@ -167,7 +155,6 @@ struct Stocks
 
 struct SourceWork
 {
-    const KernelSchema& kernel;
     const EqmomPopulationSchema& schema;
     const EqmomEventBatch& batch;
     const EqmomSourceControls& controls;
@@ -179,13 +166,13 @@ struct SourceWork
     Sum born, coalesced, broken, disappeared, outlet;
     EqmomSubstepReplayRecord record;
 
-    SourceWork(const KernelSchema& k, const EqmomEventBatch& b, const EqmomSourceControls& c, const Frozen& f)
-        : kernel(k), schema(k.population()), batch(b), controls(c), pre(f), endpoint(schema.total_moment_width()),
-          consumed(endpoint.size()), created(endpoint.size()), expected_pairs(endpoint.size()),
-          actual_pairs(endpoint.size()), family(f.moles.size()), dissolved(f.moles.size()), bulk(f.moles.size()),
-          external(f.moles.size()), forward(schema.segments().size() - 1), backward(forward.size())
+    SourceWork(const EqmomPopulationSchema& s, const EqmomEventBatch& b, const EqmomSourceControls& c, const Frozen& f)
+        : schema(s), batch(b), controls(c), pre(f), endpoint(schema.total_moment_width()), consumed(endpoint.size()),
+          created(endpoint.size()), expected_pairs(endpoint.size()), actual_pairs(endpoint.size()),
+          family(f.moles.size()), dissolved(f.moles.size()), bulk(f.moles.size()), external(f.moles.size()),
+          forward(schema.segments().size() - 1), backward(forward.size())
     {
-        record.family_fingerprint = kernel.fingerprint();
+        record.family_fingerprint = schema.fingerprint();
         record.step_id = b.step_id;
         record.substep_id = b.substep_id;
         record.start_time_s = b.start_time_s;
@@ -225,14 +212,14 @@ struct SourceWork
             family.reserved_debit[i] += packet[i];
     }
 
-    void retain(std::size_t segment, double local, double count) { add_atom(kernel, endpoint, segment, local, count); }
+    void retain(std::size_t segment, double local, double count) { add_atom(schema, endpoint, segment, local, count); }
 
-    void debit(std::size_t segment, double local, double count) { add_atom(kernel, consumed, segment, local, count); }
+    void debit(std::size_t segment, double local, double count) { add_atom(schema, consumed, segment, local, count); }
 
     void produce(std::size_t segment, double local, double count)
     {
-        add_atom(kernel, endpoint, segment, local, count);
-        add_atom(kernel, created, segment, local, count);
+        add_atom(schema, endpoint, segment, local, count);
+        add_atom(schema, created, segment, local, count);
     }
 
     void terminal(
@@ -249,7 +236,7 @@ struct SourceWork
         }
         const auto& handler = lower ? batch.lower_outlet : batch.upper_outlet;
         require(handler.has_value(), MissingBoundaryOutlet, "EQMOM terminal material has no declared counterpart.");
-        material(std::move(allocation), *handler, -scaled_material(kernel, count, mass), {}, reserve_family);
+        material(std::move(allocation), *handler, -scaled_material(schema, count, mass), {}, reserve_family);
     }
 
     void product(double mass, double count, std::size_t donor, bool reserve_family = true)
@@ -257,7 +244,7 @@ struct SourceWork
         require(std::isfinite(mass) && mass > 0, SupportViolation,
             "EQMOM source product mass must be positive and finite.");
         if (const auto r = schema.owning_segment(mass))
-            produce(*r, kernel.coordinate(*r).physical_mass_kg_to_local(mass), count);
+            produce(*r, EqmomSegmentCoordinate{schema, *r}.physical_mass_kg_to_local(mass), count);
         else
             terminal(mass < schema.segments().front().lower_mass_kg ? Terminal::Lower : Terminal::Upper, mass, count,
                 donor, reserve_family);
@@ -299,16 +286,17 @@ void panels(EqmomKernelKind kind, const EqmomPrimaryComponent& component, Cuts c
         action(cuts[k - 1], cuts[k], false);
 }
 
-std::vector<Measure> panel_rule(const KernelSchema& kernel, std::size_t r, const EqmomPrimaryComponent& component,
-    double lower, double upper, bool atom, unsigned refinement = 0, bool cluster_upper = false)
+std::vector<Measure> panel_rule(const EqmomPopulationSchema& schema, std::size_t r,
+    const EqmomPrimaryComponent& component, double lower, double upper, bool atom, unsigned refinement = 0,
+    bool cluster_upper = false)
 {
     if (atom)
         return {{component.local_mean, component.weight}};
     try
     {
-        const auto coordinate = kernel.coordinate(r);
-        return eqmom_source_detail::positive_rule(kernel.population().segments()[r].kernel, component, lower, upper,
-            refinement, kernel.legacy_encoding() ? nullptr : &coordinate, cluster_upper);
+        const auto coordinate = EqmomSegmentCoordinate{schema, r};
+        return eqmom_source_detail::positive_rule(
+            schema.segments()[r].kernel, component, lower, upper, coordinate, refinement, cluster_upper);
     }
     catch (const std::invalid_argument& error)
     {
@@ -448,13 +436,14 @@ void add_product_signature(const SourceWork& work, std::span<Sum> signature, dou
 {
     require(std::isfinite(mass) && mass >= 0, SupportViolation, "Invalid EQMOM mapped product mass.");
     if (const auto owner = work.schema.owning_segment(mass))
-        add_atom(work.kernel, signature, *owner, work.kernel.coordinate(*owner).physical_mass_kg_to_local(mass), count);
+        add_atom(work.schema, signature, *owner,
+            EqmomSegmentCoordinate{work.schema, *owner}.physical_mass_kg_to_local(mass), count);
     else
     {
         const auto width = work.schema.total_moment_width();
         const auto slot = mass < work.schema.segments().front().lower_mass_kg || mass == 0 ? width : width + 2;
         signature[slot] += count;
-        signature[slot + 1] += scaled_material(work.kernel, count, mass);
+        signature[slot + 1] += scaled_material(work.schema, count, mass);
     }
 }
 
@@ -469,11 +458,9 @@ std::vector<Outcome> daughter_rule(const SourceWork& work, double mass, std::siz
     std::vector<Outcome> outcomes;
     if (law.daughter_density)
     {
-        const bool mapped = !work.kernel.legacy_encoding();
         const auto destination_width = work.schema.total_moment_width() + 4;
         Cuts cuts{0, 1};
-        if (mapped)
-            cuts.push_back(.5);
+        cuts.push_back(.5);
         const auto add_boundary = [&](double boundary)
         {
             const double eta = boundary / mass;
@@ -491,7 +478,7 @@ std::vector<Outcome> daughter_rule(const SourceWork& work, double mass, std::siz
         {
             const double mid = std::midpoint(start, end);
             const double half = (end - start) / 2;
-            MomentSums sums(9 + (mapped ? 2 * destination_width : 0));
+            MomentSums sums(9 + 2 * destination_width);
             for (std::size_t i = 0; i < gauss_points.size(); ++i)
                 for (const double sign : {-1., 1.})
                 {
@@ -499,12 +486,12 @@ std::vector<Outcome> daughter_rule(const SourceWork& work, double mass, std::siz
                     double eta = u, jacobian = 1;
                     // The cube-root destination has an integrable endpoint
                     // singularity at zero daughter kg. Integrate in its root.
-                    if (mapped && lo == 0)
+                    if (lo == 0)
                     {
                         eta = hi * u * u * u;
                         jacobian = 3 * hi * u * u;
                     }
-                    else if (mapped && hi == 1)
+                    else if (hi == 1)
                     {
                         eta = std::fma(-(1 - lo) * u * u, u, 1.);
                         jacobian = 3 * (1 - lo) * u * u;
@@ -524,15 +511,11 @@ std::vector<Outcome> daughter_rule(const SourceWork& work, double mass, std::siz
                             sums[k] += first;
                             sums[k + 4] += second;
                         }
-                        if (mapped)
-                        {
-                            const double first_mass = eta * mass;
-                            const auto mapped_moments = std::span{sums}.subspan(9);
-                            add_product_signature(
-                                work, mapped_moments.first(destination_width), first_mass, probability);
-                            add_product_signature(
-                                work, mapped_moments.subspan(destination_width), mass - first_mass, probability);
-                        }
+                        const double first_mass = eta * mass;
+                        const auto mapped_moments = std::span{sums}.subspan(9);
+                        add_product_signature(work, mapped_moments.first(destination_width), first_mass, probability);
+                        add_product_signature(
+                            work, mapped_moments.subspan(destination_width), mass - first_mass, probability);
                     }
                 }
             return sums;
@@ -562,7 +545,7 @@ std::vector<Outcome> daughter_rule(const SourceWork& work, double mass, std::siz
         for (std::size_t i = 1; i < cuts.size(); ++i)
         {
             const double lo = cuts[i - 1], hi = cuts[i];
-            const bool root_map = mapped && (lo == 0 || hi == 1);
+            const bool root_map = lo == 0 || hi == 1;
             append(append, lo, hi, root_map ? 0. : lo, root_map ? 1. : hi, work.controls.max_panel_refinements);
         }
     }
@@ -589,11 +572,9 @@ void breakup(SourceWork& work, std::size_t r, double y, double x, double count, 
 {
     if (!(count > 0))
         return;
-    const auto outcomes = work.kernel.legacy_encoding() ? daughter_rule(work, x, r) : std::vector<Outcome>{};
-    const auto daughters = work.kernel.legacy_encoding() ? std::span<const Outcome>{outcomes} : planned;
     work.debit(r, y, count);
     work.broken += count;
-    for (const auto& [eta, probability] : daughters)
+    for (const auto& [eta, probability] : planned)
     {
         const double events = count * probability;
         require(events > 0 && std::isfinite(events), IntegrationFailure, "Unrepresentable EQMOM breakup allocation.");
@@ -614,7 +595,8 @@ void grow(SourceWork& work, std::size_t r, double y, double x, double count, con
     {
         work.debit(r, y, count);
         if (end.segment)
-            work.produce(*end.segment, work.kernel.coordinate(*end.segment).physical_mass_kg_to_local(end.mass), count);
+            work.produce(*end.segment,
+                EqmomSegmentCoordinate{work.schema, *end.segment}.physical_mass_kg_to_local(end.mass), count);
         else
             work.terminal(end.terminal, end.mass, count, r, false);
         for (const auto& crossing : end.crossings)
@@ -628,7 +610,7 @@ void grow(SourceWork& work, std::size_t r, double y, double x, double count, con
     {
         if (after != before)
             work.material({EqmomAllocationKind::Growth, count, r, {}, before, 0, after}, work.batch.growth->counterpart,
-                scaled_material(work.kernel, count, after - before), {}, false);
+                scaled_material(work.schema, count, after - before), {}, false);
         before = after;
         minimum = std::min(minimum, after);
     };
@@ -637,15 +619,13 @@ void grow(SourceWork& work, std::size_t r, double y, double x, double count, con
     allocate_leg(end.mass);
     // A chained terminal releases the material owned by this very trajectory,
     // including any earlier gain along it. Other events still see only original stocks.
-    work.reserve_original_material(scaled_material(work.kernel, count, end.segment ? x - minimum : x));
+    work.reserve_original_material(scaled_material(work.schema, count, end.segment ? x - minimum : x));
     if (end.mass == x && end.turning_masses.empty() && (!end.crossings.empty() || !end.segment))
         work.record.allocations.push_back({EqmomAllocationKind::Growth, count, r, {}, x, 0, end.mass});
 }
 
-double weighted_count(const SourceWork& work, double weight, double fraction)
+double weighted_count(double weight, double fraction)
 {
-    if (work.kernel.legacy_encoding())
-        return weight * fraction;
     return detail::binary64::product({weight, fraction});
 }
 
@@ -662,8 +642,8 @@ std::vector<DonorPoint> plan_donor_panel(const SourceWork& work, std::size_t r, 
 {
     std::vector<DonorPoint> rule;
     const auto& spec = work.schema.segments()[r];
-    const auto coordinate = work.kernel.coordinate(r);
-    for (const auto& point : panel_rule(work.kernel, r, component, lo, hi, atom, refinement))
+    const auto coordinate = EqmomSegmentCoordinate{work.schema, r};
+    for (const auto& point : panel_rule(work.schema, r, component, lo, hi, atom, refinement))
     {
         const double x = coordinate.local_to_physical_mass_kg(point.local);
         require(work.schema.owning_segment(x) == r, SupportViolation, "EQMOM donor quadrature left its segment.");
@@ -685,7 +665,7 @@ std::vector<DonorPoint> plan_donor_panel(const SourceWork& work, std::size_t r, 
             else
                 donor.route = work.trace(r, x);
         }
-        if (!work.kernel.legacy_encoding() && fraction.breakup > 0)
+        if (fraction.breakup > 0)
             donor.daughters = daughter_rule(work, x, r);
         rule.push_back(std::move(donor));
     }
@@ -697,11 +677,10 @@ std::vector<double> route_signature(const SourceWork& work, const std::vector<Do
     const auto width = work.schema.total_moment_width();
     const auto interfaces = work.forward.size();
     const auto extra = width + 2 * interfaces;
-    const bool mapped = !work.kernel.legacy_encoding();
     const auto material = extra + 22;
     const auto daughter_offset = material + 4;
     const auto product_width = width + 4;
-    MomentSums values_by_route(mapped ? daughter_offset + 2 * product_width : material);
+    MomentSums values_by_route(daughter_offset + 2 * product_width);
     for (const auto& point : points)
     {
         const std::array fractions{point.fraction.coalescence, point.fraction.breakup, point.fraction.disappearance,
@@ -713,7 +692,7 @@ std::vector<double> route_signature(const SourceWork& work, const std::vector<Do
                 values_by_route[extra + 4 * k + operation] += weighted_power * fractions[operation];
             weighted_power *= point.local;
         }
-        if (mapped && point.fraction.breakup > 0)
+        if (point.fraction.breakup > 0)
             for (const auto& outcome : point.daughters)
             {
                 const double count =
@@ -726,30 +705,27 @@ std::vector<double> route_signature(const SourceWork& work, const std::vector<Do
         if (!point.route)
             continue;
         const auto& route = *point.route;
-        const double count = weighted_count(work, point.weight, point.fraction.growth);
+        const double count = weighted_count(point.weight, point.fraction.growth);
         for (const auto& crossing : route.crossings)
             values_by_route[width + (crossing.forward ? 0 : interfaces) + crossing.boundary_index - 1] += count;
         if (route.segment)
-            add_atom(work.kernel, values_by_route, *route.segment,
-                work.kernel.coordinate(*route.segment).physical_mass_kg_to_local(route.mass), count);
+            add_atom(work.schema, values_by_route, *route.segment,
+                EqmomSegmentCoordinate{work.schema, *route.segment}.physical_mass_kg_to_local(route.mass), count);
         else
             values_by_route[extra + (route.terminal == Terminal::Lower ? 20 : 21)] += count;
-        if (mapped)
+        double before = point.mass;
+        const auto transfer = [&](double after)
         {
-            double before = point.mass;
-            const auto transfer = [&](double after)
-            {
-                const double diff = after - before;
-                values_by_route[material + (diff < 0)] += scaled_material(work.kernel, count, std::abs(diff));
-                before = after;
-            };
-            for (const double turn : route.turning_masses)
-                transfer(turn);
-            transfer(route.mass);
-            if (!route.segment)
-                values_by_route[material + (route.terminal == Terminal::Lower ? 2 : 3)] +=
-                    scaled_material(work.kernel, count, route.mass);
-        }
+            const double diff = after - before;
+            values_by_route[material + (diff < 0)] += scaled_material(work.schema, count, std::abs(diff));
+            before = after;
+        };
+        for (const double turn : route.turning_masses)
+            transfer(turn);
+        transfer(route.mass);
+        if (!route.segment)
+            values_by_route[material + (route.terminal == Terminal::Lower ? 2 : 3)] +=
+                scaled_material(work.schema, count, route.mass);
     }
     return values(values_by_route);
 }
@@ -767,8 +743,8 @@ std::optional<AffineProjection> affine_projection(const SourceWork& work, std::s
     const auto target = *route.segment;
     const auto& schema = work.schema;
     const double fraction = points.front().fraction.growth;
-    const auto source_coordinate = work.kernel.coordinate(source);
-    const auto target_coordinate = work.kernel.coordinate(target);
+    const auto source_coordinate = EqmomSegmentCoordinate{work.schema, source};
+    const auto target_coordinate = EqmomSegmentCoordinate{work.schema, target};
     const auto local_slope =
         source_coordinate.affine_local_slope_to(target_coordinate, *route.affine_slope, route.pure_dilation);
     if (!local_slope)
@@ -835,16 +811,15 @@ void donor_panel(
     const double center = atom                ? component.local_mean
                           : std::isfinite(hi) ? std::midpoint(lo, hi)
                                               : lo + component.width;
-    const double anchor = work.kernel.coordinate(r).local_to_physical_mass_kg(center);
+    const double anchor = EqmomSegmentCoordinate{work.schema, r}.local_to_physical_mass_kg(center);
     std::optional<Characteristic> affine;
     if (work.batch.growth && !work.batch.growth->rate && !atom)
     {
         const auto at_center = work.trace(r, anchor);
-        if (at_center.affine_slope &&
-            (work.kernel.legacy_encoding() ||
-                (at_center.segment && at_center.turning_masses.empty() &&
-                    work.kernel.coordinate(r).affine_local_slope_to(
-                        work.kernel.coordinate(*at_center.segment), *at_center.affine_slope, at_center.pure_dilation))))
+        if (at_center.affine_slope && at_center.segment && at_center.turning_masses.empty() &&
+            EqmomSegmentCoordinate{work.schema, r}.affine_local_slope_to(
+                EqmomSegmentCoordinate{work.schema, *at_center.segment}, *at_center.affine_slope,
+                at_center.pure_dilation))
             affine = at_center;
     }
     auto points = plan_donor_panel(work, r, component, lo, hi, atom, 0, affine ? &*affine : nullptr, anchor);
@@ -906,22 +881,21 @@ void donor_panel(
     {
         const auto& f = point.fraction;
         if (f.stationary > 0)
-            work.retain(r, point.local, weighted_count(work, point.weight, f.stationary));
+            work.retain(r, point.local, weighted_count(point.weight, f.stationary));
         if (point.route)
-            grow(work, r, point.local, point.mass, weighted_count(work, point.weight, f.growth), *point.route,
+            grow(work, r, point.local, point.mass, weighted_count(point.weight, f.growth), *point.route,
                 projection.has_value());
         if (f.coalescence > 0)
-            add_atom(
-                work.kernel, work.expected_pairs, r, point.local, weighted_count(work, point.weight, f.coalescence));
+            add_atom(work.schema, work.expected_pairs, r, point.local, weighted_count(point.weight, f.coalescence));
         if (f.disappearance > 0)
         {
-            const double count = weighted_count(work, point.weight, f.disappearance);
+            const double count = weighted_count(point.weight, f.disappearance);
             work.debit(r, point.local, count);
             work.disappeared += count;
             work.material({EqmomAllocationKind::Disappearance, count, r, {}, point.mass},
-                work.batch.disappearance->counterpart, -scaled_material(work.kernel, count, point.mass));
+                work.batch.disappearance->counterpart, -scaled_material(work.schema, count, point.mass));
         }
-        breakup(work, r, point.local, point.mass, weighted_count(work, point.weight, f.breakup), point.daughters);
+        breakup(work, r, point.local, point.mass, weighted_count(point.weight, f.breakup), point.daughters);
     }
 }
 
@@ -942,11 +916,11 @@ void integrate_donors(SourceWork& work)
             continue;
         Cuts cuts;
         if (b.growth)
-            cuts = EqmomCharacteristicDetail::preimage_cuts(work.kernel, *b.growth, r, b.start_time_s, b.duration_s,
+            cuts = EqmomCharacteristicDetail::preimage_cuts(work.schema, *b.growth, r, b.start_time_s, b.duration_s,
                 work.controls.integration_relative_tolerance / 16);
         if (b.breakup)
         {
-            const auto coordinate = work.kernel.coordinate(r);
+            const auto coordinate = EqmomSegmentCoordinate{work.schema, r};
             const auto split_parent = [&](double boundary)
             {
                 const auto split = [&](double mass)
@@ -990,15 +964,15 @@ void integrate_pairs(SourceWork& work)
     {
         const auto& spec = segments[segment];
         if (kg > spec.lower_mass_kg && kg < spec.upper_mass_kg)
-            cut(cuts, 0, local_upper(spec), work.kernel.coordinate(segment).physical_mass_kg_to_local(kg));
+            cut(cuts, 0, local_upper(spec), EqmomSegmentCoordinate{work.schema, segment}.physical_mass_kg_to_local(kg));
     };
     const auto publish =
         [&](std::size_t r, std::size_t s, double x, double y, double x_local, double y_local, double count)
     {
         work.debit(r, x_local, count);
         work.debit(s, y_local, count);
-        add_atom(work.kernel, work.actual_pairs, r, x_local, count);
-        add_atom(work.kernel, work.actual_pairs, s, y_local, count);
+        add_atom(work.schema, work.actual_pairs, r, x_local, count);
+        add_atom(work.schema, work.actual_pairs, s, y_local, count);
         work.coalesced += count;
         work.record.allocations.push_back({EqmomAllocationKind::Coalescence, count, r, s, x, y, x + y});
         work.product(x + y, count, r);
@@ -1011,12 +985,11 @@ void integrate_pairs(SourceWork& work)
     for (std::size_t r = 0; r < segments.size(); ++r)
     {
         const auto& left = work.pre.inversion.segments[r];
-        const auto left_coordinate = work.kernel.coordinate(r);
+        const auto left_coordinate = EqmomSegmentCoordinate{work.schema, r};
         for (std::size_t s = r; s < segments.size(); ++s)
         {
             const auto& right = work.pre.inversion.segments[s];
-            const auto right_coordinate = work.kernel.coordinate(s);
-            const double rate_scale = (r == s ? 0.5 : 1) * (work.batch.duration_s / work.batch.bulk_volume_m3);
+            const auto right_coordinate = EqmomSegmentCoordinate{work.schema, s};
             for (const auto& a : std::span{left.components}.first(left.active_components))
                 for (const auto& b : std::span{right.components}.first(right.active_components))
                 {
@@ -1041,7 +1014,7 @@ void integrate_pairs(SourceWork& work)
                             [&](double al, double au, bool atom_a)
                             {
                                 const bool cluster = std::ranges::find(cubic_edges, au) != cubic_edges.end();
-                                for (const auto& p : panel_rule(work.kernel, r, a, al, au, atom_a, refinement, cluster))
+                                for (const auto& p : panel_rule(work.schema, r, a, al, au, atom_a, refinement, cluster))
                                 {
                                     const double x = left_coordinate.local_to_physical_mass_kg(p.local);
                                     Cuts inner;
@@ -1052,19 +1025,14 @@ void integrate_pairs(SourceWork& work)
                                         [&](double bl, double bu, bool atom_b)
                                         {
                                             for (const auto& q :
-                                                panel_rule(work.kernel, s, b, bl, bu, atom_b, refinement))
+                                                panel_rule(work.schema, s, b, bl, bu, atom_b, refinement))
                                             {
                                                 const double y = right_coordinate.local_to_physical_mass_kg(q.local);
                                                 const double rate = kernel_value(law, x, y);
-                                                const double count =
-                                                    work.kernel.legacy_encoding()
-                                                        ? (p.weight * rate_scale) * q.weight * rate
-                                                        : detail::binary64::product(
-                                                              {p.weight, q.weight, rate, work.batch.duration_s,
-                                                                  r == s ? .5 : 1.},
-                                                              work.batch.bulk_volume_m3);
-                                                require(nonnegative(count) &&
-                                                            (work.kernel.legacy_encoding() || count > 0 || rate == 0),
+                                                const double count = detail::binary64::product(
+                                                    {p.weight, q.weight, rate, work.batch.duration_s, r == s ? .5 : 1.},
+                                                    work.batch.bulk_volume_m3);
+                                                require(nonnegative(count) && (count > 0 || rate == 0),
                                                     IntegrationFailure, "Invalid or unresolved EQMOM pair count.");
                                                 if (count > 0)
                                                     emit(Pair{x, y, p.local, q.local, count});
@@ -1073,7 +1041,7 @@ void integrate_pairs(SourceWork& work)
                                 }
                             });
                     };
-                    if (work.kernel.legacy_encoding() || (a.width == 0 && b.width == 0))
+                    if (a.width == 0 && b.width == 0)
                     {
                         integrate(0, [&](const Pair& p) { publish(r, s, p.x, p.y, p.x_local, p.y_local, p.count); });
                         continue;
@@ -1085,8 +1053,8 @@ void integrate_pairs(SourceWork& work)
                         integrate(refinement,
                             [&](const Pair& p)
                             {
-                                add_atom(work.kernel, channels.first(width), r, p.x_local, p.count);
-                                add_atom(work.kernel, channels.subspan(width, width), s, p.y_local, p.count);
+                                add_atom(work.schema, channels.first(width), r, p.x_local, p.count);
+                                add_atom(work.schema, channels.subspan(width, width), s, p.y_local, p.count);
                                 add_product_signature(work, channels.subspan(2 * width), p.x + p.y, p.count);
                                 pairs.push_back(p);
                             });
@@ -1129,9 +1097,9 @@ void births(SourceWork& work)
         const double count = work.batch.duration_s * birth.number_per_s;
         require(count > 0 && std::isfinite(count), IntegrationFailure, "Unrepresentable EQMOM birth count.");
         work.born += count;
-        work.produce(*r, work.kernel.coordinate(*r).physical_mass_kg_to_local(birth.mass_kg), count);
+        work.produce(*r, EqmomSegmentCoordinate{work.schema, *r}.physical_mass_kg_to_local(birth.mass_kg), count);
         work.material({EqmomAllocationKind::Birth, count, {}, {}, 0, 0, birth.mass_kg}, birth.counterpart,
-            scaled_material(work.kernel, count, birth.mass_kg));
+            scaled_material(work.schema, count, birth.mass_kg));
     }
     for (const auto& birth : work.batch.birth_kernels)
     {
@@ -1146,7 +1114,7 @@ void births(SourceWork& work)
         require(component.weight > 0 && std::isfinite(component.weight), IntegrationFailure,
             "Unrepresentable EQMOM birth count.");
         const bool atomic = !(component.width > 0);
-        const auto coordinate = work.kernel.coordinate(r);
+        const auto coordinate = EqmomSegmentCoordinate{work.schema, r};
         const double representative = coordinate.local_to_physical_mass_kg(component.local_mean);
         require(schema.owning_segment(representative) == r, SupportViolation,
             "EQMOM birth mean has no owner in its declared segment.");
@@ -1154,25 +1122,17 @@ void births(SourceWork& work)
         add_block(schema, work.endpoint, r, exact);
         add_block(schema, work.created, r, exact);
         work.born += exact[0];
-        const bool legacy = work.kernel.legacy_encoding();
-        const int units = legacy ? 0 : coordinate.contraction_exponent(exact);
+        const int units = coordinate.contraction_exponent(exact);
         Sum extensive_mass, replay_mass;
-        if (legacy)
-            extensive_mass += coordinate.segment_mass_kg(exact);
-        else
-            for (std::size_t k = 0; k <= coordinate.mass_order(); ++k)
-                coordinate.mass_term(k, exact[k]).append_to(extensive_mass, units);
+        coordinate.append_mass_to(extensive_mass, exact, units);
         // Freeze positive samples for thermal replay of the birth packet.
-        for (const auto& p : panel_rule(work.kernel, r, component, 0, local_upper(spec), atomic))
+        for (const auto& p : panel_rule(work.schema, r, component, 0, local_upper(spec), atomic))
         {
             const double mass = coordinate.local_to_physical_mass_kg(p.local);
             require(schema.owning_segment(mass) == r, SupportViolation, "EQMOM birth sample left its segment.");
-            if (legacy)
-                add_product(replay_mass, p.weight, mass);
-            else
-                ScaledMass::product({p.weight, mass}).append_to(replay_mass, units);
+            ScaledMass::product({p.weight, mass}).append_to(replay_mass, units);
             work.material({EqmomAllocationKind::Birth, p.weight, {}, {}, 0, 0, mass}, birth.counterpart,
-                scaled_material(work.kernel, p.weight, mass));
+                scaled_material(work.schema, p.weight, mass));
         }
         require(agrees(replay_mass.value(), extensive_mass.value(), roundoff), IntegrationFailure,
             "EQMOM birth replay did not reproduce the integrated material.");
@@ -1272,17 +1232,14 @@ void film(SourceWork& work, const CellSpeciesState& initial)
             work.material({EqmomAllocationKind::Film, p.weight, p.segment_index, {}, p.physical_mass_kg, 0, mass},
                 EqmomPhaseExchange::Dissolved, 0, packet, false);
         };
-        if (!work.kernel.legacy_encoding())
-            record_resize();
+        record_resize();
         if (mass > 0)
             work.product(mass, p.weight, p.segment_index, false);
         else
             work.terminal(Terminal::Lower, mass, p.weight, p.segment_index, false);
         const double from_original = destination ? std::max(0., p.physical_mass_kg - mass) : p.physical_mass_kg;
-        work.reserve_original_material(scaled_material(work.kernel, p.weight, from_original));
+        work.reserve_original_material(scaled_material(work.schema, p.weight, from_original));
         net += amount;
-        if (work.kernel.legacy_encoding())
-            record_resize();
         if (mass > p.physical_mass_kg)
             for (std::size_t r = p.segment_index + 1; r < schema.segments().size(); ++r)
             {
@@ -1320,9 +1277,8 @@ void film(SourceWork& work, const CellSpeciesState& initial)
     }
 }
 
-EqmomInterfaceReceipt crossing(const KernelSchema& kernel, std::size_t index, const Sum& f, const Sum& b)
+EqmomInterfaceReceipt crossing(const EqmomPopulationSchema& schema, std::size_t index, const Sum& f, const Sum& b)
 {
-    const auto& schema = kernel.population();
     EqmomInterfaceReceipt receipt;
     const auto r = index + 1;
     receipt.right_segment = r;
@@ -1344,7 +1300,7 @@ EqmomInterfaceReceipt crossing(const KernelSchema& kernel, std::size_t index, co
     receipt.left_incidence.assign(schema.moment_width(r - 1), -receipt.net_count);
     receipt.right_incidence.assign(schema.moment_width(r), 0);
     receipt.right_incidence.front() = receipt.net_count;
-    require(eqmom_kernel_detail::crossing_mass_balances(kernel, receipt), InconsistentEndpoint,
+    require(eqmom_source_detail::crossing_mass_balances(schema, receipt), InconsistentEndpoint,
         "EQMOM crossing local incidences do not cancel in physical kg.");
     return receipt;
 }
@@ -1436,15 +1392,17 @@ EqmomPopulationAdvance finish(SourceWork& work, const CellSpeciesState& initial)
 
     try
     {
-        endpoint.population.shape = pack_moments(work.kernel, endpoint.population.number, moles, endpoint.moments);
-        endpoint.moments = unpack_moments(work.kernel, endpoint.population.number, moles, endpoint.population.shape);
-        const auto inversion = invert_moments(work.kernel, endpoint.moments);
+        endpoint.population.shape =
+            eqmom_pack_moments(work.schema, endpoint.population.number, moles, endpoint.moments);
+        endpoint.moments =
+            eqmom_unpack_moments(work.schema, endpoint.population.number, moles, endpoint.population.shape);
+        const auto inversion = invert_eqmom_moments(work.schema, endpoint.moments);
         for (std::size_t r = 0; r < inversion.segments.size(); ++r)
             if (!inversion.segments[r].valid())
                 throw Failure{UnrepresentableEndpoint,
                     "EQMOM endpoint inversion rejected segment " + std::to_string(r) + " with status " +
                         std::to_string(static_cast<int>(inversion.segments[r].status)) + "."};
-        endpoint.quadrature = build_quadrature(work.kernel, endpoint.moments, inversion);
+        endpoint.quadrature = build_eqmom_quadrature(work.schema, endpoint.moments, inversion);
     }
     catch (const std::invalid_argument& error)
     {
@@ -1457,7 +1415,7 @@ EqmomPopulationAdvance finish(SourceWork& work, const CellSpeciesState& initial)
     work.record.coalescence_count = work.coalesced.value();
     work.record.breakup_count = work.broken.value();
     for (std::size_t k = 0; k < work.forward.size(); ++k)
-        work.record.crossings.push_back(crossing(work.kernel, k, work.forward[k], work.backward[k]));
+        work.record.crossings.push_back(crossing(work.schema, k, work.forward[k], work.backward[k]));
     EqmomPopulationAdvance result;
     result.status = Accepted;
     result.endpoint = std::move(endpoint);
@@ -1466,11 +1424,11 @@ EqmomPopulationAdvance finish(SourceWork& work, const CellSpeciesState& initial)
     return result;
 }
 
-void validate_batch(const KernelSchema& kernel, const EqmomEventBatch& batch, const EqmomSourceControls& controls)
+void validate_batch(
+    const EqmomPopulationSchema& schema, const EqmomEventBatch& batch, const EqmomSourceControls& controls)
 {
-    const auto& schema = kernel.population();
     const double end = batch.start_time_s + batch.duration_s;
-    require(batch.family_fingerprint == kernel.fingerprint() && std::isfinite(batch.start_time_s) &&
+    require(batch.family_fingerprint == schema.fingerprint() && std::isfinite(batch.start_time_s) &&
                 batch.duration_s > 0 && std::isfinite(end) && end > batch.start_time_s &&
                 std::isfinite(batch.bulk_volume_m3) && batch.bulk_volume_m3 > 0,
         InvalidInput, "Invalid EQMOM event batch provenance, time or volume.");
@@ -1636,7 +1594,8 @@ StepAgreement compare_steps(const EqmomPopulationAdvance& full, const EqmomPopul
     return {moments, true};
 }
 
-EqmomPopulationAdvance join(const KernelSchema& kernel, EqmomPopulationAdvance first, EqmomPopulationAdvance second)
+EqmomPopulationAdvance join(
+    const EqmomPopulationSchema& schema, EqmomPopulationAdvance first, EqmomPopulationAdvance second)
 {
     for (std::size_t i = 0; i < first.crossings.size(); ++i)
     {
@@ -1645,7 +1604,7 @@ EqmomPopulationAdvance join(const KernelSchema& kernel, EqmomPopulationAdvance f
         forward += second.crossings[i].forward_count;
         backward += first.crossings[i].backward_count;
         backward += second.crossings[i].backward_count;
-        first.crossings[i] = crossing(kernel, i, forward, backward);
+        first.crossings[i] = crossing(schema, i, forward, backward);
     }
     first.endpoint = std::move(second.endpoint);
     first.replay.insert(first.replay.end(), std::make_move_iterator(second.replay.begin()),
@@ -1654,18 +1613,17 @@ EqmomPopulationAdvance join(const KernelSchema& kernel, EqmomPopulationAdvance f
 }
 } // namespace
 
-EqmomPopulationAdvance eqmom_kernel_detail::advance_population(const KernelSchema& kernel,
-    const CellSpeciesState& species, const EqmomPopulationState& population, const EqmomEventBatch& batch,
-    const EqmomSourceControls& controls)
+EqmomPopulationAdvance advance_eqmom_population(const EqmomPopulationSchema& schema, const CellSpeciesState& species,
+    const EqmomPopulationState& population, const EqmomEventBatch& batch, const EqmomSourceControls& controls)
 {
     EqmomEventStatus exception_status = InvalidInput;
     try
     {
-        validate_batch(kernel, batch, controls);
+        validate_batch(schema, batch, controls);
         exception_status = InvalidState;
-        const auto frozen = freeze(kernel, species, population);
+        const auto frozen = freeze(schema, species, population);
         exception_status = InvalidInput;
-        SourceWork work(kernel, batch, controls, frozen);
+        SourceWork work(schema, batch, controls, frozen);
         certify_support(work);
         if (batch.film)
             film(work, species);
@@ -1697,13 +1655,12 @@ EqmomPopulationAdvance eqmom_kernel_detail::advance_population(const KernelSchem
     }
 }
 
-EqmomPopulationAdvance eqmom_kernel_detail::advance_substepped(const KernelSchema& kernel,
+EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopulationSchema& schema,
     const CellSpeciesState& species, const EqmomPopulationState& population, const EqmomEventBatch& batch,
     const EqmomSubstepControls& controls, const eqmom_source_detail::StageEvents& stage_events,
     eqmom_source_detail::SubstepSchedule* schedule)
 {
     using eqmom_source_detail::SubstepSchedule;
-    const auto& schema = kernel.population();
     if (!(controls.relative_tolerance > 0 && controls.relative_tolerance < 1 &&
             nonnegative(controls.absolute_moment_tolerance) && controls.max_halvings <= 20))
         return rejected(InvalidInput, "Invalid EQMOM step-doubling controls.");
@@ -1725,7 +1682,7 @@ EqmomPopulationAdvance eqmom_kernel_detail::advance_substepped(const KernelSchem
             trial = std::move(events);
         }
         trial.substep_id = batch.substep_id + attempts++;
-        return advance_population(kernel, stocks, state, trial, controls.source);
+        return advance_eqmom_population(schema, stocks, state, trial, controls.source);
     };
     const auto solve = [&](auto&& self, const CellSpeciesState& stocks, const EqmomPopulationState& state,
                            const EqmomEventBatch& interval, unsigned depth, std::uint32_t node,
@@ -1779,7 +1736,7 @@ EqmomPopulationAdvance eqmom_kernel_detail::advance_substepped(const KernelSchem
                     {
                         if (schedule && node != 1)
                             accepted_schedule.leaves.push_back(node);
-                        return join(kernel, std::move(first), std::move(second));
+                        return join(schema, std::move(first), std::move(second));
                     }
                     if (exhausted)
                         return exhausted_comparison(full, second, agreement);
@@ -1805,7 +1762,7 @@ EqmomPopulationAdvance eqmom_kernel_detail::advance_substepped(const KernelSchem
                 retain_partition);
         if (!second.accepted())
             return second;
-        return join(kernel, std::move(first), std::move(second));
+        return join(schema, std::move(first), std::move(second));
     };
 
     try
@@ -1827,25 +1784,10 @@ EqmomPopulationAdvance eqmom_kernel_detail::advance_substepped(const KernelSchem
     }
 }
 
-#ifndef SIMPLEFLUID_EQMOM_TEST_PROVIDER
-EqmomPopulationAdvance advance_eqmom_population(const EqmomPopulationSchema& schema, const CellSpeciesState& species,
-    const EqmomPopulationState& population, const EqmomEventBatch& batch, const EqmomSourceControls& controls)
-{
-    return advance_population(KernelSchema{schema}, species, population, batch, controls);
-}
-
-EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopulationSchema& schema,
-    const CellSpeciesState& species, const EqmomPopulationState& population, const EqmomEventBatch& batch,
-    const EqmomSubstepControls& controls, const StageEvents& stage_events, SubstepSchedule* schedule)
-{
-    return eqmom_kernel_detail::advance_substepped(
-        KernelSchema{schema}, species, population, batch, controls, stage_events, schedule);
-}
 EqmomPopulationAdvance advance_eqmom_population_substepped(const EqmomPopulationSchema& schema,
     const CellSpeciesState& species, const EqmomPopulationState& population, const EqmomEventBatch& batch,
     const EqmomSubstepControls& controls)
 {
     return eqmom_source_detail::advance_substepped(schema, species, population, batch, controls, {});
 }
-#endif
 } // namespace SimpleFluid::Reacting

@@ -331,6 +331,27 @@ TEST(ALESpeciesConvergenceTest, SnapshotSizesCountRankEventsOnceEvenWithoutOwned
     EXPECT_EQ(maximum.residual, 1.);
 }
 
+TEST(ALESpeciesConvergenceTest, MixedSnapshotRetainsFourthMomentAtFixedNumberAndKg)
+{
+    const auto stock = A::SnapshotLayout::typed(1, 1, 1, 0, 0);
+    const auto mixed = A::SnapshotLayout::typed(1, 1, 1, 0, 0, {}, 8, 17);
+    const auto different_basis = A::SnapshotLayout::typed(1, 1, 1, 0, 0, {}, 8, 18);
+    ASSERT_EQ(mixed.cell_values, stock.cell_values + 8);
+    EXPECT_NE(mixed, different_basis);
+    const auto emit = [&](auto& sink, double fourth)
+    {
+        for (std::size_t k = 0; k < stock.values; ++k)
+            sink.ordinary(0.);
+        for (const double moment : std::array{1., .5, .3333333333333333, .25, fourth, 1., .5, .25})
+            sink.ordinary(moment);
+    };
+    auto reference = A::SnapshotReference::capture(mixed, [&](auto& sink) { emit(sink, .2); });
+    A::SnapshotMaximum maximum;
+    reference = A::SnapshotReference::stage(std::move(reference), mixed, [&](auto& sink) { emit(sink, .21); }, maximum);
+    EXPECT_EQ(maximum.index, stock.values + 4);
+    EXPECT_GT(maximum.residual, 0.);
+}
+
 TEST(ALESpeciesConvergenceTest, LiquidOnlyOmissionsReduceStorageButKeepDenseEventOrdinals)
 {
     const auto sized = A::SnapshotLayout::typed(153458, 7, 2, 42, 7, {6, 30, 6});
