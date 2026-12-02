@@ -488,6 +488,170 @@ TEST(LowMachEqmomTransportTest, LinearInMassCounterflowHasIndependentDirectional
     }
 }
 
+TEST(LowMachEqmomTransportTest, MixedAffineLocalSlipIntegratesBothDirectionsAtMinimumOrder)
+{
+    auto cubic = beta(1., 27., 2, 3);
+    cubic.coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
+    Problem problem(cartesian({0., 1., 2.}), {cubic, beta(27., 35., 1, 2)});
+    check_ownership(*problem.mesh, 2, 2);
+    constexpr double number = 1. / 32, dt = .25, speed = 1. / 16;
+    auto initial = problem.blank();
+    problem.uniform(initial, 0, number);
+    problem.uniform(initial, 1, number);
+    for (std::size_t cell = 0; cell < problem.fields.cells.size(); ++cell)
+        problem.set(cell, initial);
+    EqmomKineticOptions options;
+    options.slip = [](const EqmomTransportSample& sample, const EqmomFamilyCellState&)
+    {
+        const auto x = sample.point.local_coordinate;
+        return Vector{sample.point.segment_index == 0 ? speed * (1. + x) : -speed * (2. - x), 0., 0.};
+    };
+    const auto transported = problem.advance(Method::Kinetic, dt, options);
+    ASSERT_EQ(transported.substep_durations_s.size(), 1u);
+    check_conservation(problem, transported);
+
+    // For uniform x on [0,1], integrate x^k times the signed-speed magnitude.
+    // The two integrals at k=0 agree, while each physical kg packet differs.
+    constexpr std::array cubic_kg{1., 6., 12., 8.}; // (1+2x)^3
+    constexpr std::array affine_kg{27., 8.};
+    const EqmomExpandedLayout layout(*problem.fields.schema);
+    double maximum_error = 0;
+    const auto check_positive = [&](double actual, double expected)
+    {
+        ASSERT_GT(expected, 0.);
+        const double error = std::abs(actual - expected) / expected;
+        EXPECT_LE(error, 4096 * epsilon);
+        maximum_error = std::max(maximum_error, error);
+    };
+    for (const LO face : problem.carrier.owned_face_ids())
+    {
+        const auto& receipt = transported.owned_faces.at(problem.carrier.owned_row(face));
+        if (!problem.mesh->is_interior_face(face))
+        {
+            EXPECT_EQ(receipt.forward.mass_kg, 0.);
+            EXPECT_EQ(receipt.backward.mass_kg, 0.);
+            continue;
+        }
+        const auto normal = problem.mesh->face_area_vector(face);
+        const auto& positive = normal.x > 0 ? receipt.forward : receipt.backward;
+        const auto& negative = normal.x > 0 ? receipt.backward : receipt.forward;
+        const double factor = number * dt * speed * std::abs(normal.x);
+        const auto packet_moment = [&](bool forward, std::size_t k)
+        {
+            const double a = 1. / (k + 1), b = 1. / (k + 2);
+            return factor * (forward ? a + b : 2 * a - b);
+        };
+        Sum positive_kg, negative_kg;
+        for (std::size_t k = 0; k < cubic_kg.size(); ++k)
+            positive_kg += cubic_kg[k] * packet_moment(true, k);
+        for (std::size_t k = 0; k < affine_kg.size(); ++k)
+            negative_kg += affine_kg[k] * packet_moment(false, k);
+        for (std::size_t r = 0; r < 2; ++r)
+            for (std::size_t k = 0; k < problem.fields.schema->moment_width(r); ++k)
+            {
+                const auto column = layout.moment(r, k);
+                check_positive((r == 0 ? positive : negative).channels[column], packet_moment(r == 0, k));
+                EXPECT_EQ((r == 0 ? negative : positive).channels[column], 0.);
+            }
+        check_positive(positive.mass_kg, positive_kg.value());
+        check_positive(negative.mass_kg, negative_kg.value());
+        check_positive(positive.channels.front(), positive_kg.value());
+        check_positive(negative.channels.front(), negative_kg.value());
+        check_positive(positive.material_volume_m3, positive_kg.value() * reference_temperature / pressure);
+        check_positive(negative.material_volume_m3, negative_kg.value() * reference_temperature / pressure);
+        EXPECT_NEAR(positive.channels[layout.moment(0, 0)] - negative.channels[layout.moment(1, 0)], 0.,
+            4096 * epsilon * (packet_moment(true, 0) + packet_moment(false, 0)));
+        EXPECT_GT(negative.mass_kg, positive.mass_kg);
+    }
+    std::ostringstream metric;
+    metric << std::scientific << reduce(*problem.mesh, Teuchos::REDUCE_MAX, maximum_error);
+    testing::Test::RecordProperty("max_affine_local_directional_relative_error", metric.str());
+}
+
+TEST(LowMachEqmomTransportTest, CubicAffineKgSlipNeedsFourPointsForDegreeSeven)
+{
+    constexpr double stock = 1. / 32, dt = .125, speed = .125, slope = .03125;
+    constexpr std::array coefficient{1., 6., 12., 8.}; // kg = (1+2x)^3.
+    std::array<double, 2> relative_error{};
+    for (unsigned q : {3u, 4u})
+    {
+        SCOPED_TRACE(q);
+        auto spec = beta(1., 27., 2, q);
+        spec.coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
+        Problem problem(cartesian({0., 1., 2.}, {0., 1., 2.}), {spec});
+        check_ownership(*problem.mesh, 4, 2);
+        auto initial = problem.blank();
+        problem.uniform(initial, 0, stock);
+        for (std::size_t cell = 0; cell < problem.fields.cells.size(); ++cell)
+        {
+            const auto position = problem.mesh->cell_centroid(static_cast<LO>(cell));
+            problem.set(
+                cell, initial, reference_temperature, {}, {position.y < 1. ? 1. : -1., position.x < 1. ? -1. : 1., 0.});
+        }
+        // Recirculate each size independently. The transported measure stays
+        // uniform, so any fourth-moment discrepancy is from the face rule.
+        EqmomKineticOptions options;
+        options.slip = [](const EqmomTransportSample& sample, const EqmomFamilyCellState& donor)
+        {
+            const double magnitude = speed + slope * sample.point.physical_mass_kg;
+            return Vector{magnitude * donor.velocity.x, magnitude * donor.velocity.y, 0.};
+        };
+        const auto result = problem.advance(Method::Kinetic, dt, options);
+        ASSERT_EQ(result.substep_durations_s.size(), 1u);
+        check_conservation(problem, result);
+
+        // The q=3 reference is the analytic uniform Gauss rule. For q=4
+        // integrate the polynomial directly, including the degree-seven term.
+        const double offset = std::sqrt(3. / 5.) / 2;
+        const std::array x{.5 - offset, .5, .5 + offset};
+        constexpr std::array w{5. / 18., 4. / 9., 5. / 18.};
+        const auto integrated = [&](std::size_t k)
+        {
+            Sum weighted;
+            weighted += speed / (k + 1);
+            for (std::size_t j = 0; j < coefficient.size(); ++j)
+                weighted += slope * coefficient[j] / (k + j + 1);
+            return stock * dt * weighted.value();
+        };
+        const auto reference = [&](std::size_t k)
+        {
+            if (q == 4)
+                return integrated(k);
+            Sum weighted;
+            for (std::size_t j = 0; j < x.size(); ++j)
+                weighted += w[j] * std::pow(x[j], k) * (speed + slope * std::pow(1 + 2 * x[j], 3));
+            return stock * dt * weighted.value();
+        };
+        const EqmomExpandedLayout layout(*problem.fields.schema);
+        for (const LO face : problem.carrier.owned_face_ids())
+        {
+            if (!problem.mesh->is_interior_face(face))
+                continue;
+            const auto& receipt = result.owned_faces.at(problem.carrier.owned_row(face));
+            const auto area = problem.mesh->face_area_vector(face);
+            const auto center = problem.mesh->face_centroid(face);
+            const double orientation = area.x * (center.y < 1. ? 1. : -1.) + area.y * (center.x < 1. ? -1. : 1.);
+            const auto& packet = orientation > 0 ? receipt.forward : receipt.backward;
+            Sum mass;
+            for (std::size_t k = 0; k < 5; ++k)
+                EXPECT_NEAR(packet.channels[layout.moment(0, k)], reference(k), 4096 * epsilon * reference(k));
+            for (std::size_t k = 0; k < coefficient.size(); ++k)
+                mass += coefficient[k] * reference(k);
+            EXPECT_NEAR(packet.mass_kg, mass.value(), 4096 * epsilon * mass.value());
+            EXPECT_NEAR(packet.channels.front(), mass.value(), 4096 * epsilon * mass.value());
+            relative_error[q - 3] = std::abs(packet.channels[layout.moment(0, 4)] - integrated(4)) / integrated(4);
+        }
+        relative_error[q - 3] = reduce(*problem.mesh, Teuchos::REDUCE_MAX, relative_error[q - 3]);
+    }
+    EXPECT_GT(relative_error[0], 4096 * epsilon);
+    EXPECT_LE(relative_error[1], 4096 * epsilon);
+    std::ostringstream degree_seven, fourth_order_rule;
+    degree_seven << std::scientific << relative_error[0];
+    fourth_order_rule << std::scientific << relative_error[1];
+    testing::Test::RecordProperty("degree_seven_q3_relative_integration_error", degree_seven.str());
+    testing::Test::RecordProperty("degree_seven_q4_relative_integration_error", fourth_order_rule.str());
+}
+
 TEST(LowMachEqmomTransportTest, NearUnitCflReservesOneFrozenDonorAgainstTwoFaces)
 {
     Problem problem(cartesian({0., 1., 2., 3.}), {beta(0., 1.), tail(1.)});

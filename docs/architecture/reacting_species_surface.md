@@ -33,6 +33,15 @@ submerged volume. Candidate surface/headspace pressure queries evaluate Resolved
 gas with its mixture EOS at that pressure, and Dispersed gas with its existing
 Laplace/EOS radius closure; zero dispersed populations do not remove Resolved
 occupancy. Dissolved gas remains part of the liquid EOS volume.
+The prescribed-carrier EQMOM family uses the
+[revision-2 sectional schema](qbmm_kernel.md#piecewise-eqmom). Each segment
+selects its own physical-mass or cube-root-mass basis. The model retains
+native count and moles plus the compact raw shape, and carries the full local
+moment width through source, transport and corrector replay. Atomic births
+supply physical kg. Continuous birth laws supply rate, local mean and width
+and derive physical kg from the segment functional. The dissolved
+counterpart uses that same material packet.
+
 The prescribed-carrier EQMOM adapter evaluates each occupied secondary sample
 at the coupled liquid temperature and pressure. Positive surface tension from
 the configured constant or correlation sets the internal gas pressure through

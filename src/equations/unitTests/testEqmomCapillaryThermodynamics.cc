@@ -19,6 +19,7 @@
 #include <numbers>
 #include <numeric>
 #include <span>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -875,6 +876,12 @@ TEST(EqmomCoordinateCapillaryTest, CubicAndMixedZeroTensionGeometryMatchesAnalyt
     const Population material(8);
     const auto gas = gas_eos(material, 0.);
     SurfaceTensionLaw zero{"zero", 1, 250., 480., false, [](double) { return SurfaceTensionPoint{0., 0.}; }};
+    double maximum_geometry_error = 0., maximum_tangent_error = 0.;
+    const auto check_geometry = [&](double actual, double expected, double budget = 2e-12)
+    {
+        near_fraction(actual, expected, budget);
+        maximum_geometry_error = std::max(maximum_geometry_error, std::abs(actual - expected) / std::abs(expected));
+    };
     for (const auto right : {Kind::CubeRootPhysicalMass, Kind::PhysicalMass})
     {
         SCOPED_TRACE(static_cast<int>(right));
@@ -910,12 +917,12 @@ TEST(EqmomCoordinateCapillaryTest, CubicAndMixedZeroTensionGeometryMatchesAnalyt
         const double left_area = area_scale * left_count * (7. / 4);
         const double right_area = area_scale * right_count * (cube ? 28. / 3 : (3. / 5) * (1024. - 32.) / 56.);
         const double expected_volume = (left_mass + right_mass) / rho;
-        near_fraction(common.total_volume_m3, expected_volume, 2e-12);
-        near_fraction(common.total_area_m2, left_area + right_area, 2e-12);
-        near_fraction(common.segments[0].total_mass_kg, left_mass, 2e-12);
-        near_fraction(common.segments[1].total_mass_kg, right_mass, 2e-12);
+        check_geometry(common.total_volume_m3, expected_volume, 2e-12);
+        check_geometry(common.total_area_m2, left_area + right_area, 2e-12);
+        check_geometry(common.segments[0].total_mass_kg, left_mass, 2e-12);
+        check_geometry(common.segments[1].total_mass_kg, right_mass, 2e-12);
         const auto geometry = eqmom_capillary_geometry(coordinate, common, 1.);
-        near_fraction(geometry.d32, 6 * expected_volume / (left_area + right_area), 2e-12);
+        check_geometry(geometry.d32, 6 * expected_volume / (left_area + right_area), 2e-12);
 
         constexpr double sigma = .02, sigma_T = -5e-5;
         const SurfaceTensionLaw law{"coordinate-linear", 1, 250., 480., false,
@@ -924,8 +931,8 @@ TEST(EqmomCoordinateCapillaryTest, CubicAndMixedZeroTensionGeometryMatchesAnalyt
         for (const auto& point : curved.points)
         {
             const auto ref = radius_cubic(point.sample.physical_mass_kg, reference_T, reference_p, sigma, sigma_T, 0.);
-            near_fraction(point.node.radius_m, ref.r);
-            near_fraction(point.node.absolute_pressure_pa, ref.q);
+            check_geometry(point.node.radius_m, ref.r, 2e-11);
+            check_geometry(point.node.absolute_pressure_pa, ref.q, 2e-11);
         }
 
         // The centered p and T differences should show second-order decay
@@ -946,8 +953,14 @@ TEST(EqmomCoordinateCapillaryTest, CubicAndMixedZeroTensionGeometryMatchesAnalyt
             EXPECT_LT(errors[1], .5 * errors[0]);
             EXPECT_LT(errors[2], .5 * errors[1]);
             EXPECT_LT(errors[2], 2e-5);
+            maximum_tangent_error = std::max(maximum_tangent_error, errors[2]);
         }
     }
+    std::ostringstream geometry, tangent;
+    geometry << std::scientific << maximum_geometry_error;
+    tangent << std::scientific << maximum_tangent_error;
+    testing::Test::RecordProperty("max_capillary_geometry_relative_error", geometry.str());
+    testing::Test::RecordProperty("max_capillary_fd_tangent_relative_error", tangent.str());
 }
 
 TEST(EqmomCoordinateThermalReplayTest, MixedChronologicalCrossingReconcilesEnergyAndRejectsChangedAllocations)
@@ -1015,7 +1028,13 @@ TEST(EqmomCoordinateThermalReplayTest, MixedChronologicalCrossingReconcilesEnerg
     const double final_volume = target.volume + remaining_liquid * liquid_volume(p0);
     const double final_energy = target.internal_energy + remaining_liquid * liquid_energy(t, p0, 0.);
     near(recovered.final.total_volume_m3, final_volume);
-    near(final_energy + p0 * (final_volume - volume), advected);
+    const double work = p0 * (final_volume - volume);
+    const double energy_scale = std::abs(final_energy) + std::abs(work) + std::abs(advected);
+    const double energy_error = std::abs(final_energy + work - advected) / energy_scale;
+    EXPECT_LE(energy_error, 2e-11);
+    std::ostringstream metric;
+    metric << std::scientific << energy_error;
+    testing::Test::RecordProperty("max_replay_work_relative_error", metric.str());
 
     constexpr double dp = 25.;
     const auto plus = evaluate_plan(plan, p0 + dp);

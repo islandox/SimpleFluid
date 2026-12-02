@@ -465,6 +465,28 @@ capillarity, nonorthogonal and general composite motion require separate
 contracts and qualification. Fixed-grid capability does not establish support
 for those combinations.
 
+### EQMOM transport and physical mass
+
+The [piecewise EQMOM schema](qbmm_kernel.md#piecewise-eqmom) supplies
+each segment's coordinate and moment width. One expanded packet carries
+catalog-order species moles, all segment-local moments, and signed internal
+energy. Fixed meshes and prescribed planar ALE use the same moment-to-kg
+functional. `LowMachEqmomMass` certifies each directional and cap packet
+against its species products and physical kg, and checks retained donor stocks
+and accepted cells. Opposite-direction transfers have separate certificates.
+The collective report publishes native family kg, the sum of segment
+contractions, and the worst normalized moment or mass certificate residual.
+
+`NativeImplicit` advances all channels with one backward-Euler operator.
+It retains per-channel scaling, cell and face balances, global checks, and the
+stored CRS residual gate with a maximum tolerance of \(2\times10^{-13}\).
+Converged face and cell channels reconcile with the physical donor kg.
+`RealizableLinearSSPRK2` and `TvdMc` share a donor limiter across species,
+moments, energy and work volume. Acceptance checks the traces, retained
+stock and both Euler stages before forming the half-weighted state. A TvdMc
+packet return requires a certified unscaled trace and an unrepresentable
+sweep. It leaves an untouched donor and a zero receipt.
+
 ### Supplied drift in the EQMOM transport API
 
 Select `EqmomTransportScheme::RealizableLinearSSPRK2` or `TvdMc` and set
@@ -527,11 +549,6 @@ transported internal energy and advected EOS volume. Physical velocity fields
 are prescribed inputs. The directional packets provide the associated mass,
 momentum and drift-momentum transfers to the caller.
 
-Portable EQMOM v12 uses base tag 7 for planar kinetic Euler with the existing
-capillary and supplied-drift flags. Transport and motion identities must match
-before restoration. The caller's transport identity describes the scheme's
-slip provider, policy controls and any outlet cap.
-
 ### Absorbing upper cap in prescribed EQMOM ALE
 
 `advance_eqmom_planar_ale_with_escape` selects the complete outward upper cap
@@ -548,7 +565,9 @@ as interior transfers. Every Euler stage debits the actual cap packet. The
 time-integrated packet uses the same half weights as the interior SSPRK2
 packets or the full kinetic Euler substep weight. The cap participates in the
 same continuous-support and per-sample reservation checks as interior kinetic
-outflow. The open balance includes species, every segment moment,
+outflow. The cap packet's moment contraction, native species kg and carried
+physical kg pass the same directional certificate. The open balance includes
+species, every segment moment,
 signed internal energy, and the donor EOS volume that was removed from
 the advected work volume. The retained gas then closes pressure work at the
 supplied endpoint pressure.
@@ -560,6 +579,23 @@ for the returned step. Include the outlet policy and cap name in the
 transport identity supplied to portable restart. A host that tracks cumulative
 air inventory checkpoints that inventory alongside the flow state. The cap
 height and carrier pressure remain prescribed inputs.
+
+### EQMOM restart and migration
+
+EQMOM v13 binds canonical schema revision 2, provider and transport identities,
+partition metadata, and the accepted geometry frame. The compact row stores
+raw shape values and both omission indices for a multi-segment family, and
+infers zero indices for a single segment. Collective preflight rejects a
+valid v12 archive, malformed rows or tags, mismatched providers or cap, and
+incompatible geometry before changing the receiver or motion.
+
+Discrete QBMM migration first certifies all legacy mass-coordinate moments.
+It converts each certified pivot to physical kg before applying the receiving
+segment coordinate. The recovered zero-width measures must preserve the
+distinct kg masses and weights, including the right ownership of an exact
+cut. Migration carries the native species and energy and certifies the
+receiving thermodynamic state. Rebuild downstream C++ consumers with the
+revision-2 aggregate layouts.
 
 ## Acceptance and replay
 
