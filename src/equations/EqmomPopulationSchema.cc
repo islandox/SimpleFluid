@@ -2,12 +2,13 @@
 
 #include "equations/EqmomMoments.hh"
 #include "equations/QbmmMoments.hh"
-#include "equations/details/EqmomSegmentCoordinate.hh"
+#include "equations/details/EqmomKernel.hh"
 
 #include <algorithm>
 #include <bit>
 #include <cmath>
 #include <functional>
+#include <sstream>
 #include <stdexcept>
 
 namespace SimpleFluid::Reacting
@@ -21,6 +22,7 @@ using eqmom_coordinate_detail::mass_product_ratio;
 using eqmom_coordinate_detail::mass_unit_exponent;
 using eqmom_coordinate_detail::native_mass_above_reference;
 using eqmom_coordinate_detail::Sum;
+using eqmom_kernel_detail::KernelSchema;
 constexpr double composition_tolerance = 64 * std::numeric_limits<double>::epsilon();
 constexpr double packing_tolerance = 256 * std::numeric_limits<double>::epsilon();
 
@@ -54,17 +56,28 @@ void validate_block(const EqmomPopulationSchema& schema, std::size_t r, std::spa
         require((higher > 0) == shifted, "Inconsistent or unrepresentable EQMOM moment occupancy.");
 }
 
-void reconcile_native(
-    const EqmomPopulationSchema& schema, double number, double mass, const EqmomExpandedMoments& expanded)
+int reconciliation_units(const KernelSchema& kernel, double scaled_mass)
 {
-    const int units = mass_unit_exponent(schema);
+    const int units = mass_unit_exponent(kernel.population());
+    return kernel.legacy_encoding() || !(scaled_mass > 0) ? units : units + std::ilogb(scaled_mass);
+}
+
+void reconcile_native(const KernelSchema& kernel, double number, double mass, const EqmomExpandedMoments& expanded)
+{
+    const auto& schema = kernel.population();
+    const int units = reconciliation_units(kernel, mass);
     Sum count_sum, mass_sum;
     for (std::size_t r = 0; r < schema.segments().size(); ++r)
     {
         const auto block = expanded.segment(schema, r);
         validate_block(schema, r, block);
         count_sum += block[0];
-        EqmomSegmentCoordinate{schema, r}.append_mass_to(mass_sum, block, units);
+        const auto coordinate = kernel.coordinate(r);
+        if (kernel.legacy_encoding())
+            coordinate.append_mass_to(mass_sum, block, units);
+        else
+            for (std::size_t k = 0; k <= coordinate.mass_order(); ++k)
+                coordinate.mass_term(k, block[k]).append_to(mass_sum, units);
     }
     require(
         agrees(number, count_sum.value(), packing_tolerance) &&
@@ -87,6 +100,7 @@ struct AtomicStock
 {
     double source = 0;
     double local = 0;
+    double mass_kg = 0;
     Sum count;
 };
 
@@ -96,12 +110,13 @@ struct AtomicSegment
     std::size_t size = 0;
 };
 
-EqmomCompactShapeState pack_atoms(const EqmomPopulationSchema& schema, double number, std::span<const double> moles,
+EqmomCompactShapeState pack_atoms(const KernelSchema& kernel, double number, std::span<const double> moles,
     const EqmomExpandedMoments& moments, std::span<AtomicSegment> expected)
 {
-    auto result = eqmom_pack_moments(schema, number, moles, moments);
-    const auto recovered = eqmom_unpack_moments(schema, number, moles, result);
-    const auto inversion = invert_eqmom_moments(schema, recovered);
+    const auto& schema = kernel.population();
+    auto result = pack_moments(kernel, number, moles, moments);
+    const auto recovered = unpack_moments(kernel, number, moles, result);
+    const auto inversion = invert_moments(kernel, recovered);
     require(inversion.valid(), "Unrepresentable EQMOM atomic initialization or migration.");
     for (std::size_t r = 0; r < expected.size(); ++r)
     {
@@ -115,12 +130,17 @@ EqmomCompactShapeState pack_atoms(const EqmomPopulationSchema& schema, double nu
             require(!(component.width > 0) && agrees(component.local_mean, atoms[i].local, packing_tolerance) &&
                         agrees(component.weight, atoms[i].count.value(), packing_tolerance),
                 "EQMOM migration cannot preserve a zero-width atom's support or count.");
+            if (!kernel.legacy_encoding())
+                require(schema.owning_segment(component.physical_mean_kg) == r &&
+                            agrees(component.physical_mean_kg, atoms[i].mass_kg, packing_tolerance),
+                    "EQMOM migration cannot preserve a zero-width atom's physical mass.");
         }
     }
     return result;
 }
 } // namespace
 
+#ifndef SIMPLEFLUID_EQMOM_TEST_PROVIDER
 EqmomPopulationSchema::EqmomPopulationSchema(std::shared_ptr<const SpeciesCatalog> catalog,
     std::uint64_t catalog_fingerprint, std::string population, std::string_view phase_identity, bool dispersed_phase,
     double mass_scale_kg, std::vector<EqmomMassFraction> fractions, std::vector<EqmomSegmentSpec> segments,
@@ -296,11 +316,66 @@ std::vector<double> EqmomPopulationSchema::species_moles(double scaled_mass) con
     return moles;
 }
 
-EqmomExpandedMoments eqmom_unpack_moments(const EqmomPopulationSchema& schema, double number,
-    std::span<const double> moles, const EqmomCompactShapeState& shape)
+#endif
+
+namespace eqmom_kernel_detail
 {
-    const std::size_t segments = schema.segments().size();
+namespace
+{
+// Bound the uncertainty of independently rounded native stocks and retained
+// moments in the same binary unit as the residual. The factors account for
+// normalization, difference of boundaries, and the cubic coefficient products.
+// Accumulate in units of epsilon so the bound itself does not underflow.
+double absolute_stock_uncertainty(double value)
+{
+    // Express half a subnormal quantum in units of binary64 epsilon.
+    const double magnitude = std::abs(value);
+    return magnitude > 0 ? std::max(magnitude, 0x1p-1023) : 0;
+}
+
+struct MassResidual
+{
+    Sum value, uncertainty;
+    int units;
+
+    static double coefficient_uncertainty(const EqmomSegmentCoordinate& coordinate)
+    {
+        // Cubic coefficients contain up to three root/width factors. The
+        // allowance covers their brackets, the width denominator and the
+        // compensated product. Affine coefficients have one subtraction.
+        return coordinate.cubic() ? 32. : 4.;
+    }
+
+    void subtract(const EqmomSegmentCoordinate& coordinate, std::size_t order, double moment)
+    {
+        coordinate.mass_term(order, -moment).append_to(value, units);
+        coordinate.mass_term(order, absolute_stock_uncertainty(moment))
+            .times(coefficient_uncertainty(coordinate))
+            .append_to(uncertainty, units);
+    }
+};
+
+[[noreturn]] void unresolved_mass(
+    std::size_t segment, std::size_t order, const char* reason, double residual, const MassResidual& mass)
+{
+    std::ostringstream message;
+    message << "EQMOM mass residual for segment " << segment << " order " << order << ' ' << reason << " (residual "
+            << residual << ", bound " << mass.uncertainty.value() * std::numeric_limits<double>::epsilon()
+            << ", both in 2^" << mass.units << " kg units).";
+    throw std::invalid_argument(message.str());
+}
+
+constexpr double max_residual_uncertainty = packing_tolerance / std::numeric_limits<double>::epsilon();
+
+EqmomExpandedMoments unpack_and_certify(const KernelSchema& kernel, double number, std::span<const double> moles,
+    const EqmomCompactShapeState& shape, double& relative_uncertainty)
+{
+    using eqmom_coordinate_detail::ScaledMass;
+    const auto& schema = kernel.population();
+    const auto segments = schema.segments().size();
     const auto i = shape.omitted_count_segment;
+    // The public v1 field name is retained. The private layout interprets
+    // this ordinal as the segment omitting its own mass order.
     const auto j = shape.omitted_first_moment_segment;
     require(std::isfinite(number) && number >= 0 && i < segments && j < segments &&
                 shape.extra_scalars.size() == schema.extra_scalar_count() &&
@@ -312,13 +387,30 @@ EqmomExpandedMoments eqmom_unpack_moments(const EqmomPopulationSchema& schema, d
     EqmomExpandedMoments expanded{std::vector<double>(schema.total_moment_width())};
     std::size_t cursor = 0;
     for (std::size_t r = 0; r < segments; ++r)
-        for (double& higher : expanded.segment(schema, r).subspan(2))
-            higher = shape.extra_scalars[cursor++];
+    {
+        auto block = expanded.segment(schema, r);
+        const auto p = kernel.coordinate(r).mass_order();
+        for (std::size_t k = 1; k < block.size(); ++k)
+            if (k != p)
+                block[k] = shape.extra_scalars[cursor++];
+    }
 
+    const bool legacy = kernel.legacy_encoding();
     const double reference = schema.segments()[i].lower_mass_kg;
-    const int units = mass_unit_exponent(schema);
-    auto residual = native_mass_above_reference(schema, moles, number, reference, units);
-    Sum omitted_count;
+    const int units = reconciliation_units(kernel, mass);
+    MassResidual residual{native_mass_above_reference(schema, moles, number, reference, units, legacy), {}, units};
+    if (!legacy)
+    {
+        for (std::size_t s = 0; s < moles.size(); ++s)
+        {
+            const double molar_mass = schema.catalog().species()[s].molarMass;
+            ScaledMass::product({4., absolute_stock_uncertainty(moles[s]), molar_mass})
+                .append_to(residual.uncertainty, units);
+        }
+        ScaledMass::product({4., reference, absolute_stock_uncertainty(number)}).append_to(residual.uncertainty, units);
+    }
+
+    Sum omitted_count, retained_count;
     omitted_count += number;
     for (std::size_t r = 0; r < segments; ++r)
     {
@@ -327,68 +419,192 @@ EqmomExpandedMoments eqmom_unpack_moments(const EqmomPopulationSchema& schema, d
         const double count = shape.extra_scalars[cursor++];
         expanded.segment(schema, r)[0] = count;
         omitted_count += -count;
-        EqmomSegmentCoordinate{schema, r}.subtract_lower_offset(residual, reference, count, units);
+        const auto coordinate = kernel.coordinate(r);
+        coordinate.subtract_lower_offset(residual.value, reference, count, units, legacy);
+        if (!legacy)
+        {
+            retained_count += absolute_stock_uncertainty(count);
+            ScaledMass::product(
+                {4., std::abs(coordinate.lower_mass_kg() - reference), absolute_stock_uncertainty(count)})
+                .append_to(residual.uncertainty, units);
+        }
     }
-    expanded.segment(schema, i)[0] = omitted_count.value();
+    const double recovered_count = omitted_count.value();
+    double count_condition = 0;
+    if (!legacy && (number != 0 || recovered_count != 0))
+    {
+        require(std::isfinite(recovered_count) && recovered_count > 0,
+            "EQMOM omitted count is negative, zero, or nonfinite in an occupied stock.");
+        count_condition =
+            4 * (absolute_stock_uncertainty(number) / recovered_count + retained_count.value() / recovered_count);
+        require(
+            count_condition <= max_residual_uncertainty, "Unresolved EQMOM omitted count at native-stock precision.");
+    }
+    expanded.segment(schema, i)[0] = recovered_count;
     for (std::size_t r = 0; r < segments; ++r)
     {
+        const auto coordinate = kernel.coordinate(r);
+        auto block = expanded.segment(schema, r);
+        const auto p = coordinate.mass_order();
+        for (std::size_t k = 1; k < p; ++k)
+            residual.subtract(coordinate, k, block[k]);
         if (r == j)
             continue;
-        const double t = shape.extra_scalars[cursor++];
-        const double local_first = t / schema.segment_scale(r);
-        require(!(t > 0) || local_first > 0, "Unrepresentable EQMOM retained first moment.");
-        expanded.segment(schema, r)[1] = local_first;
-        append_native_mass_product(residual, -t, schema.mass_scale_kg(), units);
+        const double stored = shape.extra_scalars[cursor++];
+        block[p] = legacy ? stored / schema.segment_scale(r) : stored;
+        require(!(stored > 0) || block[p] > 0, "Unrepresentable EQMOM retained first moment.");
+        if (legacy)
+            append_native_mass_product(residual.value, -stored, schema.mass_scale_kg(), units);
+        else
+            residual.subtract(coordinate, p, stored);
     }
-    const double physical_first = residual.value();
-    const double local_first = EqmomSegmentCoordinate{schema, j}.mass_increment_to_local(physical_first, units);
-    require(std::isfinite(physical_first) && physical_first >= 0 && (!(physical_first > 0) || local_first > 0),
-        "Unrepresentable EQMOM omitted first moment.");
-    expanded.segment(schema, j)[1] = local_first;
-    reconcile_native(schema, number, mass, expanded);
+
+    const auto coordinate = kernel.coordinate(j);
+    const auto p = coordinate.mass_order();
+    const double physical_residual = residual.value.value();
+    auto pivot_block = expanded.segment(schema, j);
+    const auto reject = [&](const char* why)
+    {
+        if (legacy)
+            throw std::invalid_argument("Unrepresentable EQMOM omitted first moment.");
+        unresolved_mass(j, p, why, physical_residual, residual);
+    };
+    if (!std::isfinite(physical_residual) || physical_residual < 0)
+        reject("is negative or nonfinite");
+    double mass_condition = 0;
+    const bool structural_zero =
+        !legacy && std::ranges::all_of(pivot_block.subspan(1), [](double m) { return m == 0; });
+    if (structural_zero)
+    {
+        // Other stored orders prove either vacancy or an owned-lower atom.
+        // Reconciliation still checks the independent number and kg stocks.
+        if (!(physical_residual <= residual.uncertainty.value() * std::numeric_limits<double>::epsilon()))
+            reject("disagrees with an exactly zero mass moment");
+    }
+    else
+    {
+        if (!legacy)
+        {
+            mass_condition =
+                residual.uncertainty.value() / physical_residual + MassResidual::coefficient_uncertainty(coordinate);
+            if (!(physical_residual > 0 && mass_condition <= max_residual_uncertainty))
+                reject("is unresolved at native-stock precision");
+        }
+        const double local = coordinate.recover_mass_moment(physical_residual, units);
+        if (!std::isfinite(local) || (physical_residual > 0 && !(local > 0)))
+            reject("cannot be represented in local coordinates");
+        if (!legacy && !agrees(coordinate.mass_term(p, local).in_units(units), physical_residual, packing_tolerance))
+            reject("does not survive the leading-coefficient division");
+        pivot_block[p] = local;
+    }
+    reconcile_native(kernel, number, mass, expanded);
+    relative_uncertainty = std::max(count_condition, mass_condition);
     return expanded;
 }
+} // namespace
 
-EqmomCompactShapeState eqmom_pack_moments(const EqmomPopulationSchema& schema, double number,
-    std::span<const double> moles, const EqmomExpandedMoments& expanded)
+EqmomExpandedMoments unpack_moments(
+    const KernelSchema& kernel, double number, std::span<const double> moles, const EqmomCompactShapeState& shape)
 {
+    double uncertainty;
+    return unpack_and_certify(kernel, number, moles, shape, uncertainty);
+}
+
+EqmomCompactShapeState pack_moments(
+    const KernelSchema& kernel, double number, std::span<const double> moles, const EqmomExpandedMoments& expanded)
+{
+    const auto& schema = kernel.population();
     require(std::isfinite(number) && number >= 0 && expanded.moments.size() == schema.total_moment_width(),
         "Invalid EQMOM expanded state.");
     const double mass = schema.scaled_mass(moles);
-    reconcile_native(schema, number, mass, expanded);
-    const std::size_t segments = schema.segments().size();
+    reconcile_native(kernel, number, mass, expanded);
+    const auto segments = schema.segments().size();
+    const bool legacy = kernel.legacy_encoding();
+    const int units = reconciliation_units(kernel, mass);
+
     EqmomCompactShapeState shape;
     shape.extra_scalars.reserve(schema.extra_scalar_count());
-    std::vector<double> shifted(segments);
+    std::vector<double> counts(segments), mass_contributions(segments), retained_mass(segments);
     for (std::size_t r = 0; r < segments; ++r)
     {
+        const auto coordinate = kernel.coordinate(r);
         const auto block = expanded.segment(schema, r);
-        shape.extra_scalars.insert(shape.extra_scalars.end(), block.begin() + 2, block.end());
-        shifted[r] = schema.segment_scale(r) * block[1];
-        require(std::isfinite(shifted[r]) && (!(block[1] > 0) || shifted[r] > 0),
-            "Unrepresentable EQMOM shifted first moment.");
-        if (block[0] > expanded.segment(schema, shape.omitted_count_segment)[0])
-            shape.omitted_count_segment = static_cast<std::uint32_t>(r);
-        if (shifted[r] > shifted[shape.omitted_first_moment_segment])
-            shape.omitted_first_moment_segment = static_cast<std::uint32_t>(r);
+        const auto p = coordinate.mass_order();
+        for (std::size_t k = 1; k < block.size(); ++k)
+            if (k != p)
+                shape.extra_scalars.push_back(block[k]);
+        counts[r] = block[0];
+        retained_mass[r] = legacy ? schema.segment_scale(r) * block[p] : block[p];
+        require(std::isfinite(retained_mass[r]) && (!(block[p] > 0) || retained_mass[r] > 0),
+            legacy ? "Unrepresentable EQMOM shifted first moment." : "Unrepresentable EQMOM retained mass moment.");
+        mass_contributions[r] = legacy ? retained_mass[r] : coordinate.mass_term(p, block[p]).in_units(units);
     }
-    for (std::size_t r = 0; r < segments; ++r)
-        if (r != shape.omitted_count_segment)
-            shape.extra_scalars.push_back(expanded.segment(schema, r)[0]);
-    for (std::size_t r = 0; r < segments; ++r)
-        if (r != shape.omitted_first_moment_segment)
-            shape.extra_scalars.push_back(shifted[r]);
 
-    const auto recovered = eqmom_unpack_moments(schema, number, moles, shape);
-    for (std::size_t k = 0; k < expanded.moments.size(); ++k)
-        require(agrees(expanded.moments[k], recovered.moments[k], packing_tolerance),
-            "EQMOM packing loses a segment-local moment.");
-    return shape;
+    const auto raw_size = shape.extra_scalars.size();
+    const auto try_pivots = [&](std::size_t count_pivot, std::size_t mass_pivot)
+    {
+        shape.extra_scalars.resize(raw_size);
+        shape.omitted_count_segment = static_cast<std::uint32_t>(count_pivot);
+        shape.omitted_first_moment_segment = static_cast<std::uint32_t>(mass_pivot);
+        for (std::size_t r = 0; r < segments; ++r)
+            if (r != count_pivot)
+                shape.extra_scalars.push_back(counts[r]);
+        for (std::size_t r = 0; r < segments; ++r)
+            if (r != mass_pivot)
+                shape.extra_scalars.push_back(retained_mass[r]);
+        double uncertainty;
+        const auto recovered = unpack_and_certify(kernel, number, moles, shape, uncertainty);
+        for (std::size_t k = 0; k < expanded.moments.size(); ++k)
+            require(agrees(expanded.moments[k], recovered.moments[k], packing_tolerance),
+                "EQMOM packing loses a segment-local moment.");
+        return uncertainty;
+    };
+
+    const auto largest = [](std::span<const double> values)
+    { return static_cast<std::size_t>(std::ranges::max_element(values) - values.begin()); };
+    const auto first_count = largest(counts);
+    const auto first_mass = largest(mass_contributions);
+    try
+    {
+        try_pivots(first_count, first_mass);
+        return shape;
+    }
+    catch (const std::invalid_argument&)
+    {
+        if (legacy || segments == 1)
+            throw;
+        // Alternative encodings must pass the same gates. Prefer the
+        // smallest propagated relative uncertainty, with ordinal ties.
+        std::optional<EqmomCompactShapeState> best;
+        double best_uncertainty = std::numeric_limits<double>::infinity();
+        for (std::size_t i = 0; i < segments; ++i)
+            for (std::size_t j = 0; j < segments; ++j)
+            {
+                if ((i == first_count && j == first_mass) || !(counts[i] > 0))
+                    continue;
+                try
+                {
+                    const double uncertainty = try_pivots(i, j);
+                    if (uncertainty < best_uncertainty)
+                    {
+                        best = shape;
+                        best_uncertainty = uncertainty;
+                    }
+                }
+                catch (const std::invalid_argument&)
+                {
+                    // The preferred pair's diagnostic is retained on exhaustion.
+                }
+            }
+        if (best)
+            return std::move(*best);
+        throw;
+    }
 }
 
-EqmomCompactShapeState eqmom_initialize_monodisperse(
-    const EqmomPopulationSchema& schema, double number, std::span<const double> moles)
+EqmomCompactShapeState initialize_monodisperse(const KernelSchema& kernel, double number, std::span<const double> moles)
 {
+    const auto& schema = kernel.population();
     const double scaled_mass = schema.scaled_mass(moles);
     require(std::isfinite(number) && number >= 0 && (number > 0) == (scaled_mass > 0),
         "Invalid EQMOM monodisperse native stock.");
@@ -399,14 +615,18 @@ EqmomCompactShapeState eqmom_initialize_monodisperse(
         const int units = mass_unit_exponent(schema);
         Sum mass;
         append_species_mass(mass, schema, moles, units);
-        const auto r = schema.owning_segment(mass_product_ratio(mass.value(), 1, 1, number, units));
+        const double mass_kg = mass_product_ratio(mass.value(), 1, 1, number, units);
+        const auto r = schema.owning_segment(mass_kg);
         require(r.has_value(), "EQMOM monodisperse mass is outside the family support.");
         const double lower = schema.segments()[*r].lower_mass_kg;
         const double residual = native_mass_above_reference(schema, moles, number, lower, units).value();
-        const double local_first = EqmomSegmentCoordinate{schema, *r}.mass_increment_to_local(residual, units);
-        const double y = local_first / number;
+        const auto mapping = kernel.coordinate(*r);
+        const double local_first = mapping.cubic() ? 0 : mapping.mass_increment_to_local(residual, units);
+        const double y = mapping.cubic() ? mapping.physical_mass_kg_to_local(mass_kg) : local_first / number;
         require(std::isfinite(y) && y >= 0 && (!(local_first > 0) || y > 0),
             "Unrepresentable EQMOM monodisperse coordinate.");
+        require(kernel.legacy_encoding() || mass_kg != lower || residual == 0,
+            "EQMOM monodisperse native mass rounds onto a physical cut.");
         auto block = expanded.segment(schema, *r);
         std::array<Sum, 5> moments;
         accumulate_atom(moments, block.size(), number, y);
@@ -415,14 +635,16 @@ EqmomCompactShapeState eqmom_initialize_monodisperse(
         auto& entry = expected[*r];
         entry.size = 1;
         entry.atoms[0].local = y;
+        entry.atoms[0].mass_kg = mass_kg;
         entry.atoms[0].count += number;
     }
-    return pack_atoms(schema, number, moles, expanded, expected);
+    return pack_atoms(kernel, number, moles, expanded, expected);
 }
 
-EqmomCompactShapeState eqmom_migrate_mass_pivots(
-    const EqmomPopulationSchema& schema, double number, std::span<const double> moles, std::span<const QbmmAtom> pivots)
+EqmomCompactShapeState migrate_mass_pivots(
+    const KernelSchema& kernel, double number, std::span<const double> moles, std::span<const QbmmAtom> pivots)
 {
+    const auto& schema = kernel.population();
     std::vector<std::array<Sum, 5>> moments(schema.segments().size());
     std::vector<AtomicSegment> expected(schema.segments().size());
     for (const auto& pivot : pivots)
@@ -434,8 +656,8 @@ EqmomCompactShapeState eqmom_migrate_mass_pivots(
         const auto r = schema.owning_segment(mass);
         require(r.has_value(), "EQMOM pivot is outside the family support.");
         const auto& segment = schema.segments()[*r];
-        const double local = EqmomSegmentCoordinate{schema, *r}.scaled_pivot_to_local(
-            pivot.mass_over_scale, schema.mass_scale_kg(), mass);
+        const double local =
+            kernel.coordinate(*r).scaled_pivot_to_local(pivot.mass_over_scale, schema.mass_scale_kg(), mass);
         auto& entry = expected[*r];
         const auto known = std::span{entry.atoms}.first(entry.size);
         const auto existing = std::ranges::find(known, pivot.mass_over_scale, &AtomicStock::source);
@@ -447,6 +669,7 @@ EqmomCompactShapeState eqmom_migrate_mass_pivots(
             auto& atom = entry.atoms[entry.size++];
             atom.source = pivot.mass_over_scale;
             atom.local = local;
+            atom.mass_kg = mass;
             atom.count += pivot.count;
         }
         accumulate_atom(moments[*r], schema.moment_width(*r), pivot.count, local);
@@ -458,6 +681,33 @@ EqmomCompactShapeState eqmom_migrate_mass_pivots(
         for (std::size_t k = 0; k < block.size(); ++k)
             block[k] = moments[r][k].value();
     }
-    return pack_atoms(schema, number, moles, expanded, expected);
+    return pack_atoms(kernel, number, moles, expanded, expected);
 }
+} // namespace eqmom_kernel_detail
+
+#ifndef SIMPLEFLUID_EQMOM_TEST_PROVIDER
+EqmomCompactShapeState eqmom_pack_moments(const EqmomPopulationSchema& schema, double number,
+    std::span<const double> moles, const EqmomExpandedMoments& expanded)
+{
+    return pack_moments(KernelSchema{schema}, number, moles, expanded);
+}
+
+EqmomExpandedMoments eqmom_unpack_moments(const EqmomPopulationSchema& schema, double number,
+    std::span<const double> moles, const EqmomCompactShapeState& shape)
+{
+    return unpack_moments(KernelSchema{schema}, number, moles, shape);
+}
+
+EqmomCompactShapeState eqmom_initialize_monodisperse(
+    const EqmomPopulationSchema& schema, double number, std::span<const double> moles)
+{
+    return initialize_monodisperse(KernelSchema{schema}, number, moles);
+}
+
+EqmomCompactShapeState eqmom_migrate_mass_pivots(
+    const EqmomPopulationSchema& schema, double number, std::span<const double> moles, std::span<const QbmmAtom> pivots)
+{
+    return migrate_mass_pivots(KernelSchema{schema}, number, moles, pivots);
+}
+#endif
 } // namespace SimpleFluid::Reacting
