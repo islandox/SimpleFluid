@@ -248,13 +248,15 @@ without building a monolithic coupled CRS matrix. This algebraic representation
 is independent of geometric mesh composition; scalar face-based matrix-free
 transport remains separate work.
 
+Choose an existing `<output-dir>` for the diffusion example.
+
 ```sh
 cmake --preset GCC-ninja-multi
 cmake --build --preset GCC-Debug --target testMultiRegionMesh testMultiRegionMeshMultiRank testMultiRegionOperators testMultiRegionTransportMultiRank testMultiRegionALE testCoupledSolverBackends testBoussinesqPlanarALE region_diffusion -j 4
 ctest --preset GCC-Debug -R '^(RegionProvidersTest|MultiRegionMeshTest|MultiRegionOperatorsTest|MultiRegionALETest|MultiRegionFlowTest)\.|CoupledSolverBackendsTest\.MultiRegion|BoussinesqPlanarALESupportMatrixTest\.AcceptsCompositeAxialMotion' --parallel 4
 ctest --preset GCC-Debug -R '^(MultiRegionMesh|MultiRegionTransport|MultiRegionALE|MultiRegionFlow|MultiRegionSolverALE)_(2|4)procs$'
-build/gcc/bin/Debug/region_diffusion /tmp/region_diffusion.vtu
-mpiexec -n 4 build/gcc/bin/Debug/region_diffusion /tmp/region_diffusion.vtu
+build/gcc/bin/Debug/region_diffusion "<output-dir>/region_diffusion.vtu"
+mpiexec -n 4 build/gcc/bin/Debug/region_diffusion "<output-dir>/region_diffusion.vtu"
 build/gcc/bin/Debug/region_mesh_scaling 8
 ```
 
@@ -272,12 +274,13 @@ changes; symbol export checks do not certify class-layout ABI compatibility.
 
 ## Per-rank partition diagnostics
 
-Build the opt-in diagnostic with an optimized configuration:
+Build the opt-in diagnostic with an optimized configuration and choose a
+fresh `<output-dir>`.
 
 ~~~bash
 cmake --build --preset GCC-RelWithDebInfo --target region_partition_benchmark
 python3 verification/run_region_partition_diagnostics.py \
-  --output build/region-partition-diagnostics \
+  --output "<output-dir>" \
   --sizes 40 64 --ranks 1 2 4 --repeats 5
 ~~~
 
@@ -321,11 +324,12 @@ and construct fields and caches after the new maps are finalized.
 The September 18, 2026 partition measurements identified a row-capacity
 regression.
 
-For hardware-thread scaling on the six-core/twelve-thread qualification host:
+For hardware-thread scaling on the six-core/twelve-thread qualification host,
+choose a separate `<output-dir>`.
 
 ~~~bash
 python3 verification/run_region_partition_diagnostics.py \
-  --output build/region-partition-hwthreads \
+  --output "<output-dir>" \
   --sizes 64 --ranks 1 2 4 6 12 --repeats 7 \
   --mpi-args="--use-hwthread-cpus --map-by core --bind-to hwthread --report-bindings"
 ~~~

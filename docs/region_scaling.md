@@ -61,6 +61,7 @@ MPI local ownership/overlap indexing is present from construction.
 
 The following commands use the repository's shared environment. Configure again
 after adding the target. Set `SIMPLEFLUID_COMPILER=LLVM` to use the second compiler.
+Replace `<output-dir>` with a fresh output directory.
 
 ```sh
 export SIMPLEFLUID_BUILD_CONFIG=Release
