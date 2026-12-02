@@ -46,6 +46,12 @@ Explicit two-stage SSPRK(2,2) reconstruction over one-ring cell halos using bulk
 - **Prescribed Planar ALE:** Certified swept volume rates $w_f$ satisfy $D_c w = (V_c^{n+1} - V_c^n)/\Delta t$. Families advance on mesh-relative fluxes $\phi_p^{\mathrm{rel}} = \phi_c^{\mathrm{abs}} + \phi_p^{\mathrm{slip}} - w$ using accepted-old and trial-new storage (`RealizableLinearSSPRK2` and `KineticEuler` interpolate stage volumes, centroids, and face areas between accepted and trial geometries). Moving walls enforce $\phi_c^{\mathrm{abs}} = w$ with zero relative transport; continuity enforces the full relative target and charges $-p(W^{\mathrm{final}} - W^{\mathrm{adv}})$ once. Previews own their geometry certificates and restore accepted epochs, wall history, and absolute fluxes on rollback or rejection.
 - **`BulkGas` Pool Runtime:** `bulk_gas_conversion = true` with `Options::qbmm_bulk_gas_pool` admits `NativeImplicit` (`SharedCarrier` or `SuppliedPhaseSlip`) on fixed meshes (forced or unforced) and unforced planar ALE. Forced planar pools, `KineticEuler`, `RealizableLinearSSPRK2`, and capillarity reject pool conversion.
 
+## Strict EQMOM Handoffs
+
+The fixed and prescribed planar EQMOM entry points recover each family using the inversion version encoded in its schema. An application can supply a canonical stock from `make_eqmom_beta_birth_for_mean_mass` through an accepted source endpoint, or explicitly apply an accepted `propose_eqmom_mass_preserving_beta1` result before handing it to transport. Automatic runtime projection is disabled. Stage reconstruction, donor validation, and publication certify the supplied raw orders under the bound policy.
+
+The v3 qualification fixtures cover fixed cubic-coordinate birth and reduction stocks in `NativeImplicit`, `KineticEuler`, and both SSPRK2 limiters. They check directional native species, kg and all raw orders, including retained donor stocks. A broadened v3 birth also supplies the closed planar piston with zero and active capillarity and the capillary-free absorbing-cap cases with kinetic or supplied linear drift. The piston fixtures check work volume, pressure work, accepted geometry epoch, and rollback after a kinetic callback rejects on one rank. These cases exercise the documented support combinations.
+
 ---
 
 **Related Contracts:** [QBMM/EQMOM Kernel](qbmm_kernel.md) · [Restart & Reporting](qbmm_restart_and_reporting.md) · [Low-Mach Reacting Flow](low_mach_reacting_flow.md) · [QBMM Qualification](../verification/qbmm_qualification.md)

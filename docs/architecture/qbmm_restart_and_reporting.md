@@ -25,6 +25,10 @@ This contract governs native QBMM/EQMOM state ownership, preview/commit transact
 | **v12** | **24–27** | Prescribed planar `KineticEuler`: **24–25:** unforced/forced non-capillary; **26–27:** unforced/forced capillary. |
 | **v13** | — | Piecewise EQMOM canonical schema revision 2 (per-segment coordinate tags, compact shape rows, omission indices). The receiver must match the encoded closure versions, either `{2, 2, 2}` or `{3, 2, 2}`. Rejects v12 before receiver mutation. See [low_mach_reacting_flow.md#eqmom-restart-and-migration](low_mach_reacting_flow.md#eqmom-restart-and-migration). |
 
+Matching v13 archives with centered inversion retain the same compact rows, provider binding, and geometry frame as the legacy policy. Their canonical schema blob distinguishes the policies. Both directions of a policy mismatch reject during collective preflight before receiver state or geometry changes, including when the only mismatched shard belongs to an empty owner. A successful portable restore supplies the accepted stock and local geometry for the next step. In-memory planar restore publishes a fresh local geometry epoch to invalidate old views.
+
+Qualification compares uninterrupted continuation against in-memory checkpoints and separate writer and reader processes for cubic, broadened v3 stocks. The portable comparison includes exact v13 bytes, directional packets, work and transport diagnostics. The in-memory comparison accounts for the intentionally advanced local epoch. The legacy v13 continuation, v12 rejection, and malformed-row controls remain in the same suite.
+
 ## Reporting and Diagnostics
 
 Call `qbmm_report()` (accepted state) or `qbmm_report(trial)` (retained candidate) collectively on either `LowMachMixtureSolver` or `ReactingMixtureCoupler`. Reports are immutable value snapshots that evaluate constitutive properties at retained $(p, T)$ without invoking kinetic/population callbacks; foreign, stale, or rank-mismatched trial selections reject collectively.

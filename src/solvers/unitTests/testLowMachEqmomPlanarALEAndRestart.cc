@@ -2,6 +2,8 @@
 /** Independent public-ABI oracles for planar EQMOM, portable state, and collective reporting. */
 #include "geometry/mesh/MultiRegionMesh.hh"
 #include "solvers/LowMachEqmom.hh"
+#include "solvers/unitTests/EqmomV3HandoffFixtures.hh"
+#include "solvers/unitTests/QbmmRestartTestSupport.hh"
 #include "utils/CompensatedSum.hh"
 #include "utils/testing_environment.hh"
 
@@ -52,6 +54,8 @@ void check_ranks(const EqmomMesh& mesh, int columns)
 {
     const int ranks = mesh.owned_cell_map()->getComm()->getSize();
     const char* expected = std::getenv("SIMPLEFLUID_EQMOM_E5_EXPECTED_RANKS");
+    if (!expected)
+        expected = std::getenv("SIMPLEFLUID_EQMOM_V13_RANKS");
     EXPECT_EQ(ranks, expected ? std::stoi(expected) : 1);
     const int empty = reduce(mesh, Teuchos::REDUCE_SUM, static_cast<int>(mesh.num_owned_cells() == 0));
     EXPECT_EQ(empty, std::max(0, ranks - columns));
@@ -98,15 +102,17 @@ LowMachMixtureSolver::PhaseRoleDescriptor phase()
 }
 
 EqmomSolverBinding binding(const std::shared_ptr<const SpeciesCatalog>& species_catalog, bool capillary,
-    std::vector<EqmomSegmentSpec> segments = {beta(1., 2.), beta(2., 4., 2, 5), gamma(4.)}, double scale = 1.)
+    std::vector<EqmomSegmentSpec> segments = {beta(1., 2.), beta(2., 4., 2, 5), gamma(4.)}, double scale = 1.,
+    EqmomClosureVersions versions = {})
 {
     const auto upper = std::isfinite(segments.back().upper_mass_kg) ? EqmomUpperBoundaryPolicy::FiniteOutletRequired
                                                                     : EqmomUpperBoundaryPolicy::Unbounded;
     const auto lower = segments.front().lower_mass_kg > 0 ? EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum
                                                           : EqmomLowerBoundaryPolicy::OpenZero;
     EqmomSolverBinding value;
-    value.schema = std::make_shared<const EqmomPopulationSchema>(species_catalog, species_catalog->fingerprint(),
-        population, phase(), scale, std::vector<EqmomMassFraction>{{species, 1.}}, std::move(segments), lower, upper);
+    value.schema =
+        std::make_shared<const EqmomPopulationSchema>(species_catalog, species_catalog->fingerprint(), population,
+            phase(), scale, std::vector<EqmomMassFraction>{{species, 1.}}, std::move(segments), lower, upper, versions);
     value.gas = make_ideal_gas_mixture(
         species_catalog, {{cv, t0, e0}}, {.25, 10., 1., 40.}, EnergyConvention::IncludesFormationEnergy, 1.);
     if (capillary)
@@ -1478,6 +1484,331 @@ std::vector<std::uint64_t> geometry_stamp(const EqmomMesh& mesh, const EqmomPlan
         for (double d : span)
             store(d);
     return result;
+}
+
+std::vector<std::byte> step_receipt_bytes(const EqmomAdvancementResult& result)
+{
+    namespace IO = Testing::QbmmRestart;
+    std::vector<std::byte> bytes;
+    const auto word = [&](std::uint64_t v) { IO::append_restart_word(bytes, v); };
+    const auto real = [&](double v) { word(std::bit_cast<std::uint64_t>(v)); };
+    const auto block = [&](std::span<const double> values)
+    {
+        word(values.size());
+        for (const auto value : values)
+            real(value);
+    };
+    word(result.owned_faces.size());
+    for (const auto& face : result.owned_faces)
+        for (const auto* packet : {&face.forward, &face.backward})
+        {
+            block(packet->species_moles);
+            block(packet->moments.moments);
+            block(packet->momentum);
+            block(packet->drift_momentum);
+            real(packet->internal_energy_J);
+            real(packet->material_volume_m3);
+            real(packet->mass_kg);
+        }
+    block(result.mechanical_work_J);
+    block(result.substep_durations_s);
+    for (const double number :
+        {result.maximum_cfl, result.maximum_balance_residual, result.maximum_stored_matrix_residual})
+        real(number);
+    for (const auto count : {result.euler_stages, result.sweeps, result.limited_donors, result.retained_limited_donors,
+             result.returned_packets})
+        word(count);
+    return bytes;
+}
+
+constexpr double birth_kg = .400390625; // Integral on [0,1] of (1/8 + x)^3.
+constexpr double birth_count = .5;
+
+EqmomPopulationEndpoint prepare_planar_birth(
+    Fixture& fixture, EqmomClosureVersions versions = eqmom_test::centered_versions)
+{
+    auto cubic = beta(.001953125, 1.423828125, 2, 4); // exact root origin 1/8, root width 1
+    cubic.coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
+    const bool capillary = static_cast<bool>(fixture.state.binding.surface_tension);
+    fixture.state.binding = binding(fixture.species_catalog, capillary, {cubic}, 1., versions);
+    const auto& schema = *fixture.state.binding.schema;
+    auto source = eqmom_test::targeted_birth_endpoint(
+        schema, birth_count, birth_kg, {EqmomBetaBirthWidthBasis::AbsoluteLocal, .5});
+    const auto& native = source.species.dispersedPopulations.front().amounts;
+    Sum volume;
+    for (const auto& sample : source.quadrature.points)
+        volume += sample.weight * sphere_volume(sample.physical_mass_kg, t0, p0, capillary ? sigma0 : 0.);
+    for (auto& cell : fixture.state.cells)
+        cell = {native, source.population.number, native[0] * e0, source.population.shape, volume.value(), {},
+            EqmomVector{0., 0., .5}, t0, p0};
+    return source;
+}
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, V3BroadenedBirthClosedPistonWorkAndLateRollback)
+{
+    constexpr double target = .875;
+    constexpr double gas_mass = birth_count * birth_kg;
+    for (const bool capillary : {false, true})
+        for (const auto scheme : planar_schemes)
+        {
+            SCOPED_TRACE(::testing::Message() << capillary << ' ' << static_cast<int>(scheme));
+            Fixture live({0., 1.}, capillary);
+            check_ranks(*live.mesh, 1);
+            const auto source = prepare_planar_birth(live);
+            const auto physical_volume = [&](double t, double p)
+            {
+                Sum total;
+                for (const auto& sample : source.quadrature.points)
+                    total += sample.weight * sphere_volume(sample.physical_mass_kg, t, p, capillary ? sigma0 : 0.);
+                return total.value();
+            };
+            const double work_volume = physical_volume(t0, p0), change = (target - 1.) * work_volume;
+            const auto temperature = [&](double p) { return t0 - p * change / (cv * gas_mass); };
+            double lo = 4., hi = 16.;
+            for (int i = 0; i < 64; ++i)
+            {
+                const double p = std::midpoint(lo, hi);
+                if (physical_volume(temperature(p), p) > target * work_volume)
+                    lo = p;
+                else
+                    hi = p;
+            }
+            const double p = std::midpoint(lo, hi);
+            const std::vector<double> pressures(live.state.cells.size(), p);
+            EqmomSolverOptions options{.scheme = scheme, .planar_carrier_pressures_pa = pressures};
+            EqmomPlanarMotion motion(live.mesh);
+            const auto old_epoch = live.mesh->geometry_epoch();
+            live.flux(1., target);
+            auto advanced = advance_eqmom_planar_ale(live.carrier, live.state, motion, target, dt, options);
+            const auto report = report_eqmom_state(*live.mesh, advanced.state);
+            EXPECT_EQ(live.mesh->geometry_epoch(), old_epoch + 1);
+            EXPECT_EQ(motion.diagnostics().new_geometry_epoch, live.mesh->geometry_epoch());
+            EXPECT_EQ(motion.snapshot().surface_elevation(), target);
+            EXPECT_EQ(report.segments[0].status_counts[4], 1u);
+            near(report.mass_kg, gas_mass, gas_mass);
+            near(report.moment_mass_kg, gas_mass, gas_mass);
+            near(report.eos_volume_m3, target * work_volume, work_volume);
+            near(report.advected_material_volume_m3, work_volume, work_volume);
+            for (std::size_t c = 0; c < advanced.state.cells.size(); ++c)
+            {
+                const auto& cell = advanced.state.cells[c];
+                near(cell.temperature_seed_K, temperature(p), t0);
+                near(advanced.mechanical_work_J[c], -p * change, p0 * work_volume);
+                near(cell.internal_energy_J - gas_mass * e0, -p * change, p0 * work_volume);
+            }
+
+            // Throw from a local kinetic callback after entering the trial
+            // geometry. Empty owners must reach the same collective rollback.
+            const auto format = restart_binding(scheme, true);
+            const auto accepted = serialize_eqmom_restart(*live.mesh, advanced.state, format, &motion);
+            const auto stamp = geometry_stamp(*live.mesh, motion);
+            const auto receipt = step_receipt_bytes(advanced);
+            bool injected = false;
+            EqmomSolverOptions reject{.scheme = Scheme::KineticEuler};
+            reject.slip = [&](const EqmomSlipSample&, const EqmomSolverCell&) -> EqmomVector
+            {
+                if (live.mesh->owned_cell_map()->getComm()->getRank() == 0)
+                {
+                    injected = true;
+                    EXPECT_TRUE(motion.has_active_trial());
+                    throw std::runtime_error("one-rank kinetic rejection");
+                }
+                return {};
+            };
+            live.flux(target, 1.);
+            EXPECT_ANY_THROW((void) advance_eqmom_planar_ale(live.carrier, advanced.state, motion, 1., dt, reject));
+            EXPECT_EQ(reduce(*live.mesh, Teuchos::REDUCE_SUM, static_cast<int>(injected)), 1);
+            EXPECT_EQ(geometry_stamp(*live.mesh, motion), stamp);
+            EXPECT_EQ(serialize_eqmom_restart(*live.mesh, advanced.state, format, &motion), accepted);
+            EXPECT_EQ(step_receipt_bytes(advanced), receipt);
+        }
+}
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, V3BroadenedBirthEscapesThroughTheAdmittedCap)
+{
+    constexpr double ratio = 1.125, rate = .5, pressure = 6.;
+    constexpr double first = rate * dt;
+    constexpr double gas_mass = birth_count * birth_kg, gas_volume = gas_mass * t0 / p0;
+    constexpr double temperature = (cv * t0 + pressure * t0 / p0) / (cv + 1.);
+    for (const auto scheme : {Scheme::KineticEuler, Scheme::RealizableLinearSSPRK2, Scheme::TvdMc})
+    {
+        SCOPED_TRACE(static_cast<int>(scheme));
+        const bool kinetic = scheme == Scheme::KineticEuler;
+        const int cells = kinetic ? 1 : 2;
+        const double target = ratio * cells;
+        Fixture f(kinetic ? ArrReal{0., 1.} : ArrReal{0., 1., 2.}, false);
+        check_ranks(*f.mesh, cells);
+        const auto birth = prepare_planar_birth(f);
+        const double lost = kinetic ? first : .5 * (first + (1 - first) * first / ratio);
+        for (std::size_t c = 0; c < f.state.cells.size(); ++c)
+            if (!kinetic && f.mesh->cell_centroid(static_cast<LO>(c)).z < 1.)
+                f.state.cells[c].drift_velocity = EqmomVector{};
+        const std::vector<double> pressures(f.state.cells.size(), pressure);
+        const EqmomSolverOptions options{
+            .scheme = scheme, .use_supplied_drift = true, .planar_carrier_pressures_pa = pressures};
+        EqmomPlanarMotion motion(f.mesh);
+        const auto epoch = f.mesh->geometry_epoch();
+        f.flux(cells, target, kinetic ? 0. : -rate / 2.);
+        const auto result =
+            advance_eqmom_planar_ale_with_escape(f.carrier, f.state, motion, target, dt, "zmax", options);
+        check_top_rows(f, result, target);
+        EXPECT_EQ(f.mesh->geometry_epoch(), epoch + 1);
+        const auto& schema = *f.state.binding.schema;
+        for (const auto face : f.carrier.owned_face_ids())
+        {
+            const auto& receipt = result.advance.owned_faces[f.carrier.owned_row(face)];
+            check_zero_packet(receipt.backward, schema);
+            if (is_upper_cap(f, face, target))
+            {
+                const auto& packet = receipt.forward;
+                near(packet.mass_kg, lost * gas_mass, gas_mass);
+                near(packet.species_moles[0], lost * gas_mass, gas_mass);
+                near(packet.material_volume_m3, lost * gas_volume, gas_volume);
+                for (std::size_t k = 0; k < birth.moments.moments.size(); ++k)
+                    near(packet.moments.moments[k], lost * birth.moments.moments[k], birth_count);
+            }
+            else
+                check_zero_packet(receipt.forward, schema);
+        }
+        const auto report = report_eqmom_state(*f.mesh, result.advance.state);
+        EXPECT_EQ(report.segments[0].status_counts[4], static_cast<unsigned long long>(cells));
+        near(report.mass_kg, (cells - lost) * gas_mass, gas_mass);
+        near(report.advected_material_volume_m3, (cells - lost) * gas_volume, gas_volume);
+        const double eos_volume = (cells - lost) * gas_mass * temperature / pressure;
+        near(report.eos_volume_m3, eos_volume, gas_volume);
+        for (std::size_t c = 0; c < result.advance.state.cells.size(); ++c)
+        {
+            const auto& retained = result.advance.state.cells[c];
+            const bool cap_donor = kinetic || f.mesh->cell_centroid(static_cast<LO>(c)).z > target / 2.;
+            const double remaining = cap_donor ? 1 - lost : 1.;
+            const auto actual = expanded(result.advance.state, retained);
+            for (std::size_t k = 0; k < actual.size(); ++k)
+                near(actual[k], remaining * birth.moments.moments[k], birth_count);
+            const double local_eos = remaining * gas_mass * temperature / pressure;
+            near(
+                result.advance.mechanical_work_J[c], -pressure * (local_eos - remaining * gas_volume), p0 * gas_volume);
+        }
+    }
+}
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, V13RejectsBothInversionPolicyMismatchesBeforeMutation)
+{
+    for (const bool receiver_v3 : {false, true})
+    {
+        SCOPED_TRACE(receiver_v3);
+        Fixture writer({0., 1.}, true), receiver({0., 1.}, true);
+        check_ranks(*writer.mesh, 1);
+        const auto legacy = EqmomClosureVersions{};
+        (void) prepare_planar_birth(writer, receiver_v3 ? legacy : eqmom_test::centered_versions);
+        (void) prepare_planar_birth(receiver, receiver_v3 ? eqmom_test::centered_versions : legacy);
+        ASSERT_NE(writer.state.binding.schema->fingerprint(), receiver.state.binding.schema->fingerprint());
+        EqmomPlanarMotion producer(writer.mesh), destination(receiver.mesh);
+        const auto format = restart_binding(Scheme::NativeImplicit, true);
+        writer.flux(1., .875);
+        writer.state = advance_eqmom_planar_ale(writer.carrier, writer.state, producer, .875, dt).state;
+        const auto incompatible = serialize_eqmom_restart(*writer.mesh, writer.state, format, &producer);
+        receiver.flux(1., .9375);
+        const auto prior = advance_eqmom_planar_ale(receiver.carrier, receiver.state, destination, .9375, dt);
+        receiver.state = prior.state;
+        const auto accepted = serialize_eqmom_restart(*receiver.mesh, receiver.state, format, &destination);
+        const auto stamp = geometry_stamp(*receiver.mesh, destination);
+        const auto receipts = step_receipt_bytes(prior);
+        const auto& comm = *receiver.mesh->owned_cell_map()->getComm();
+        for (const bool only_last_rank : {false, true})
+        {
+            const bool send_mismatch = !only_last_rank || comm.getRank() == comm.getSize() - 1;
+            if (only_last_rank && send_mismatch && comm.getSize() > 1)
+                EXPECT_EQ(receiver.mesh->num_owned_cells(), 0u);
+            try
+            {
+                restore_eqmom_restart(
+                    *receiver.mesh, send_mismatch ? incompatible : accepted, receiver.state, format, &destination);
+                ADD_FAILURE() << "Accepted a different v13 inversion policy.";
+            }
+            catch (const std::exception& error)
+            {
+                if (send_mismatch)
+                    EXPECT_NE(std::string_view{error.what()}.find("canonical population schema differs"),
+                        std::string_view::npos);
+            }
+            EXPECT_EQ(geometry_stamp(*receiver.mesh, destination), stamp);
+            EXPECT_EQ(serialize_eqmom_restart(*receiver.mesh, receiver.state, format, &destination), accepted);
+            EXPECT_EQ(step_receipt_bytes(prior), receipts);
+        }
+    }
+}
+
+std::vector<std::byte> archive_without_local_epoch(std::vector<std::byte> bytes)
+{
+    const std::size_t provider_size = 32 + word_at(bytes, 24);
+    const std::size_t epoch = provider_size + 8 + word_at(bytes, provider_size) + 16;
+    // In-memory restore advances the epoch to invalidate retained mesh views.
+    set_word(bytes, epoch, 0);
+    refresh_checksum(bytes);
+    return bytes;
+}
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, V3PortableProcessAndInMemoryCheckpointContinueBitwise)
+{
+    namespace IO = Testing::QbmmRestart;
+    const char* writer = std::getenv("SIMPLEFLUID_EQMOM_V13_WRITE");
+    const char* reader = std::getenv("SIMPLEFLUID_EQMOM_V13_READ");
+    for (const auto scheme : planar_schemes)
+    {
+        SCOPED_TRACE(static_cast<int>(scheme));
+        constexpr double first = .875, second = 1.125;
+        Fixture reference({0., 1.}, true), restored({0., 1.}, true);
+        check_ranks(*reference.mesh, 1);
+        (void) prepare_planar_birth(reference);
+        (void) prepare_planar_birth(restored);
+        EqmomPlanarMotion reference_motion(reference.mesh), restored_motion(restored.mesh);
+        const auto format = restart_binding(scheme, true);
+        const std::string shard = ".scheme" + std::to_string(static_cast<int>(scheme));
+        const auto& comm = *reference.mesh->owned_cell_map()->getComm();
+        const auto advance = [&](Fixture& fixture, EqmomPlanarMotion& motion, double from, double to, double pressure)
+        {
+            fixture.flux(from, to);
+            const std::vector<double> pressures(fixture.state.cells.size(), pressure);
+            return advance_eqmom_planar_ale(fixture.carrier, fixture.state, motion, to, dt,
+                {.scheme = scheme, .planar_carrier_pressures_pa = pressures});
+        };
+
+        std::vector<std::byte> saved, expected, expected_receipts;
+        if (reader)
+        {
+            saved = IO::read_restart(comm, reader, (shard + ".saved").c_str());
+            expected = IO::read_restart(comm, reader, (shard + ".continued").c_str());
+            expected_receipts = IO::read_restart(comm, reader, (shard + ".receipts").c_str());
+        }
+        else
+        {
+            reference.state = advance(reference, reference_motion, 1., first, 7.).state;
+            const auto motion_checkpoint = reference_motion.snapshot();
+            const auto state_checkpoint = reference.state;
+            saved = serialize_eqmom_restart(*reference.mesh, reference.state, format, &reference_motion);
+            const auto uninterrupted = advance(reference, reference_motion, first, second, 9.);
+            expected = serialize_eqmom_restart(*reference.mesh, uninterrupted.state, format, &reference_motion);
+            expected_receipts = step_receipt_bytes(uninterrupted);
+            reference_motion.restore(motion_checkpoint);
+            reference.state = state_checkpoint;
+            const auto repeated = advance(reference, reference_motion, first, second, 9.);
+            EXPECT_EQ(step_receipt_bytes(repeated), expected_receipts);
+            EXPECT_EQ(archive_without_local_epoch(
+                          serialize_eqmom_restart(*reference.mesh, repeated.state, format, &reference_motion)),
+                archive_without_local_epoch(expected));
+            if (writer)
+            {
+                IO::write_restart(comm, writer, (shard + ".saved").c_str(), saved);
+                IO::write_restart(comm, writer, (shard + ".continued").c_str(), expected);
+                IO::write_restart(comm, writer, (shard + ".receipts").c_str(), expected_receipts);
+            }
+        }
+        restore_eqmom_restart(*restored.mesh, saved, restored.state, format, &restored_motion);
+        EXPECT_EQ(serialize_eqmom_restart(*restored.mesh, restored.state, format, &restored_motion), saved);
+        const auto resumed = advance(restored, restored_motion, first, second, 9.);
+        EXPECT_EQ(step_receipt_bytes(resumed), expected_receipts);
+        EXPECT_EQ(serialize_eqmom_restart(*restored.mesh, resumed.state, format, &restored_motion), expected);
+    }
 }
 
 TEST(LowMachEqmomPlanarALEAndRestartTest, V13ChecksummedTamperingFailsCollectivelyWithoutChangingReceiver)
