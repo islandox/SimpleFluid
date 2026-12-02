@@ -4140,7 +4140,7 @@ TEST(BoussinesqSpeciesPlanarALETest, EqmomMassTargetedNucleationUsesTheActualCel
             {0., cut_mass, R::EqmomKernelKind::Beta, 2, 3, 0, R::EqmomCoordinateKind::CubeRootPhysicalMass},
             {cut_mass, std::numeric_limits<double>::infinity(), R::EqmomKernelKind::ShiftedGamma, 1, 2}},
         R::EqmomLowerBoundaryPolicy::OpenZero, R::EqmomUpperBoundaryPolicy::Unbounded,
-        R::EqmomClosureVersions{3, 2, 2});
+        R::EqmomClosureVersions{.inversion = R::EqmomInversionVersion::StrictCentered});
     const auto& schema = *eqmom->schema;
     std::size_t callbacks = 0;
     eqmom->events = [&](const R::ReactionContext& context, double, double, double)

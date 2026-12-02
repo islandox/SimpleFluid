@@ -35,6 +35,7 @@ using Upper = EqmomUpperBoundaryPolicy;
 using Sum = SimpleFluid::detail::CompensatedSum<double>;
 constexpr double infinity = std::numeric_limits<double>::infinity();
 constexpr double epsilon = std::numeric_limits<double>::epsilon();
+constexpr EqmomClosureVersions centered_versions{.inversion = EqmomInversionVersion::StrictCentered};
 
 struct PhaseBinding
 {
@@ -156,15 +157,10 @@ TEST(EqmomSchemaTest, CanonicalV2BytesAndFingerprint)
     EXPECT_EQ(schema.segment_mass_moment_order(1), 3u);
     expect_relative(schema.segment_coordinate_width(1), std::cbrt(.5));
     expect_relative(schema.segment_physical_scale_kg(1), .5);
-    const auto catalog = make_catalog();
-    EXPECT_THROW(
-        (EqmomPopulationSchema{catalog, catalog->fingerprint(), "bubbles", PhaseBinding{}, .5, {{7, 1.}, {3, 0.}},
-            {beta(0, 2, 1, 2), shifted}, Lower::OpenZero, Upper::Unbounded, EqmomClosureVersions{1, 1, 1}}),
-        std::invalid_argument);
     const auto versions = schema.closure_versions();
-    EXPECT_EQ(versions.inversion, 2u);
-    EXPECT_EQ(versions.quadrature, 2u);
-    EXPECT_EQ(versions.packing, 2u);
+    EXPECT_EQ(versions.inversion, EqmomInversionVersion::LegacyContinuation);
+    EXPECT_EQ(versions.quadrature, EqmomQuadratureVersion::Gaussian);
+    EXPECT_EQ(versions.packing, EqmomPackingVersion::CompactShape);
 }
 
 TEST(EqmomSchemaTest, CenteredInversionVersionIsBoundInRevisionTwoBytes)
@@ -173,18 +169,22 @@ TEST(EqmomSchemaTest, CenteredInversionVersionIsBoundInRevisionTwoBytes)
     const auto legacy = family({beta(0, 2, 1, 2), tail(2, 2, 3)}, .5);
     constexpr std::array coordinates{PhysicalMass, CubeRootPhysicalMass};
     const auto v2 = eqmom_test::with_coordinates(legacy, coordinates);
-    const auto v3 = eqmom_test::with_coordinates(v2, coordinates, EqmomClosureVersions{3, 2, 2});
+    const auto v3 = eqmom_test::with_coordinates(v2, coordinates, centered_versions);
     const auto copy = eqmom_test::with_coordinates(v3, coordinates);
     ASSERT_EQ(v2.canonical_bytes().size(), v3.canonical_bytes().size());
     EXPECT_EQ(std::to_integer<unsigned>(v3.canonical_bytes()[5]), 2u);
     EXPECT_EQ(std::ranges::count_if(std::views::iota(std::size_t{0}, v2.canonical_bytes().size()),
                   [&](std::size_t i) { return v2.canonical_bytes()[i] != v3.canonical_bytes()[i]; }),
         1);
-    EXPECT_NE(v3.fingerprint(), v2.fingerprint());
+    EXPECT_EQ(v3.fingerprint(), 0x5ada16cade896af8ULL);
     EXPECT_EQ(copy.fingerprint(), v3.fingerprint());
-    EXPECT_EQ(copy.closure_versions().inversion, 3u);
-    for (const auto invalid : {EqmomClosureVersions{1, 2, 2}, EqmomClosureVersions{4, 2, 2},
-             EqmomClosureVersions{3, 3, 2}, EqmomClosureVersions{3, 2, 3}})
+    EXPECT_EQ(copy.closure_versions().inversion, EqmomInversionVersion::StrictCentered);
+    for (const auto invalid : {EqmomClosureVersions{.inversion = static_cast<EqmomInversionVersion>(1)},
+             EqmomClosureVersions{.inversion = static_cast<EqmomInversionVersion>(4)},
+             EqmomClosureVersions{.inversion = EqmomInversionVersion::StrictCentered,
+                 .quadrature = static_cast<EqmomQuadratureVersion>(3)},
+             EqmomClosureVersions{.inversion = EqmomInversionVersion::StrictCentered,
+                 .packing = static_cast<EqmomPackingVersion>(3)}})
         EXPECT_THROW((void) eqmom_test::with_coordinates(v2, coordinates, invalid), std::invalid_argument);
 }
 
@@ -606,8 +606,8 @@ TEST(EqmomInversionTest, DistinctAdmissibleBetaWidthsForTheSameFiveMomentsAreRej
         {{.813158238227385, .06209328329652042}, {1. - .813158238227385, .4824046524381369}}, .7267315539291065);
     expect_block(second, first);
     EXPECT_EQ(invert_eqmom_segment(schema, 0, first).status, Status::AmbiguousWidth);
-    const auto centered = eqmom_test::with_coordinates(
-        schema, std::array{EqmomCoordinateKind::PhysicalMass}, EqmomClosureVersions{3, 2, 2});
+    const auto centered =
+        eqmom_test::with_coordinates(schema, std::array{EqmomCoordinateKind::PhysicalMass}, centered_versions);
     EXPECT_EQ(invert_eqmom_segment(centered, 0, first).status, Status::AmbiguousWidth);
 }
 
@@ -711,7 +711,7 @@ TEST(EqmomCenteredInversionTest, ExactSmallMeansAcrossCoordinatesCountsAndOffset
             for (const double alpha : {0., 1., 0x1p10, 0x1p20})
             {
                 const auto v2 = conditioning_schema(kernel, coordinate, alpha, 2, {});
-                const auto v3 = conditioning_schema(kernel, coordinate, alpha, 2, {3, 2, 2});
+                const auto v3 = conditioning_schema(kernel, coordinate, alpha, 2, centered_versions);
                 for (const int exponent : {-4, -12, -24, -40})
                     for (const double count : {0x1p-700, 1., 0x1p700})
                     {
@@ -751,7 +751,7 @@ TEST(EqmomCenteredInversionTest, ThreeOrdersResolveSmallVarianceAndScaledEndpoin
     for (const auto kernel : {Kernel::Beta, Kernel::ShiftedGamma})
     {
         const auto v2 = conditioning_schema(kernel, EqmomCoordinateKind::PhysicalMass, 0, 1, {});
-        const auto v3 = conditioning_schema(kernel, EqmomCoordinateKind::PhysicalMass, 0, 1, {3, 2, 2});
+        const auto v3 = conditioning_schema(kernel, EqmomCoordinateKind::PhysicalMass, 0, 1, centered_versions);
         for (const double count : {0x1p-700, 1., 0x1p700})
             for (const int exponent : {-4, -12, -24, -40})
             {
@@ -787,7 +787,7 @@ TEST(EqmomCenteredInversionTest, ReflectedBetaMixturesExposeFourthOrderInputLimi
         for (const double alpha : {0., 1., 0x1p10, 0x1p20})
         {
             const auto v2 = conditioning_schema(Kernel::Beta, coordinate, alpha, 2, {});
-            const auto v3 = conditioning_schema(Kernel::Beta, coordinate, alpha, 2, {3, 2, 2});
+            const auto v3 = conditioning_schema(Kernel::Beta, coordinate, alpha, 2, centered_versions);
             for (const int exponent : {-4, -12, -24, -40})
                 for (const double count : {0x1p-700, 1., 0x1p700})
                 {
@@ -836,7 +836,7 @@ TEST(EqmomCenteredInversionTest, RareTailAndNearZeroWidthsPreserveIndependentNod
         for (const auto coordinate : {PhysicalMass, CubeRootPhysicalMass})
         {
             const auto v2 = conditioning_schema(kernel, coordinate, 0, 2, {});
-            const auto v3 = conditioning_schema(kernel, coordinate, 0, 2, {3, 2, 2});
+            const auto v3 = conditioning_schema(kernel, coordinate, 0, 2, centered_versions);
             for (const auto test : {ConditioningCase{kernel, 0x1p-48, .5, 1 - 0x1p-24, 0},
                      ConditioningCase{kernel, .25, .625, .25, 0x1p-25},
                      ConditioningCase{kernel, .125 - 0x1p-9, .125 + 0x1p-9, .25, 0x1p-38},
@@ -879,7 +879,7 @@ TEST(EqmomCenteredInversionTest, ResolvesReflectedWidthsWithNonDyadicMeanQuotien
     for (const auto coordinate : {PhysicalMass, CubeRootPhysicalMass})
     {
         const auto v2 = conditioning_schema(test.kernel, coordinate, 1, 2, {});
-        const auto v3 = conditioning_schema(test.kernel, coordinate, 1, 2, {3, 2, 2});
+        const auto v3 = conditioning_schema(test.kernel, coordinate, 1, 2, centered_versions);
         for (const double count : {0x1p-700, 1., 3.25, 0x1p700})
         {
             SCOPED_TRACE(count);
@@ -906,7 +906,7 @@ TEST(EqmomCenteredInversionTest, RetainsSubnormalExtensiveOrdersThroughBinaryPre
     ASSERT_TRUE(std::ranges::all_of(raw, [](double order) { return std::fpclassify(order) == FP_SUBNORMAL; }));
     for (const auto coordinate : {PhysicalMass, CubeRootPhysicalMass})
     {
-        const auto schema = conditioning_schema(test.kernel, coordinate, 0, 2, {3, 2, 2});
+        const auto schema = conditioning_schema(test.kernel, coordinate, 0, 2, centered_versions);
         const auto result = invert_eqmom_segment(schema, 0, raw);
         ASSERT_EQ(result.status, Status::TwoKernels);
         expect_exact_forward(test.kernel, coordinate, 0, raw, result);
@@ -924,7 +924,7 @@ TEST(EqmomCenteredInversionTest, RawExponentCanExceedTheRangeOfADyadicDouble)
     const auto exact = exact_kernel(Kernel::ShiftedGamma, count, mean, mean);
     const std::array raw{exact[0].convert_to<double>(), exact[1].convert_to<double>(), exact[2].convert_to<double>()};
     ASSERT_EQ(std::ilogb(raw[1]) - std::ilogb(raw[0]), 1024);
-    for (const auto versions : {EqmomClosureVersions{2, 2, 2}, EqmomClosureVersions{3, 2, 2}})
+    for (const auto versions : {EqmomClosureVersions{}, centered_versions})
     {
         const auto schema = family({tail(0, 1, 2)}, mass_scale, Lower::OpenZero, versions);
         const auto result = invert_eqmom_segment(schema, 0, raw);
@@ -943,8 +943,8 @@ TEST(EqmomCenteredInversionTest, EndpointAndSingularRangeCertificates)
     for (const auto kernel : {Kernel::Beta, Kernel::ShiftedGamma})
         for (const auto coordinate : {PhysicalMass, CubeRootPhysicalMass})
         {
-            const auto open = conditioning_schema(kernel, coordinate, 0, 2, {3, 2, 2});
-            const auto owned = conditioning_schema(kernel, coordinate, 1, 2, {3, 2, 2});
+            const auto open = conditioning_schema(kernel, coordinate, 0, 2, centered_versions);
+            const auto owned = conditioning_schema(kernel, coordinate, 1, 2, centered_versions);
             const std::array empty{0., 0., 0., 0., 0.}, lower{1., 0., 0., 0., 0.};
             EXPECT_EQ(invert_eqmom_segment(open, 0, empty).status, Status::Empty);
             EXPECT_EQ(invert_eqmom_segment(open, 0, lower).status, Status::SupportViolation);
@@ -1016,7 +1016,7 @@ TEST(EqmomBetaReductionTest, QuadraticMatchesIndependentBetaIntegralsAcrossWidth
     using enum EqmomCoordinateKind;
     for (const double alpha : {0., 1., 0x1p10, 0x1p20})
     {
-        const auto schema = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, alpha, 2, {3, 2, 2});
+        const auto schema = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, alpha, 2, centered_versions);
         for (const double width : {0x1p-30, 0x1p-16, 0x1p-6, .25, 1., 16., 0x1p20})
         {
             SCOPED_TRACE(::testing::Message() << "alpha " << alpha << " width " << width);
@@ -1035,7 +1035,7 @@ TEST(EqmomBetaReductionTest, QuadraticMatchesIndependentBetaIntegralsAcrossWidth
     }
     // At p=1/8 and sigma=5/4 the t-polynomial's linear coefficient
     // is negative, and the Jensen excess is below the upper deficit.
-    const auto schema = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, 0, 2, {3, 2, 2});
+    const auto schema = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, 0, 2, centered_versions);
     const auto raw = rounded_block(exact_kernel(Kernel::Beta, 1, .125, 1.25));
     const auto result =
         propose_eqmom_mass_preserving_beta1(schema, 1, moles(raw[3]), expanded_block(raw), 0, reduction_band);
@@ -1046,7 +1046,7 @@ TEST(EqmomBetaReductionTest, QuadraticMatchesIndependentBetaIntegralsAcrossWidth
 TEST(EqmomBetaReductionTest, JensenAndBernoulliBoundariesDeclineWithExactFirstMomentEvidence)
 {
     using enum EqmomCoordinateKind;
-    const auto schema = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, 0, 2, {3, 2, 2});
+    const auto schema = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, 0, 2, centered_versions);
     const auto reason_for = [&](const ExactBlock& exact)
     {
         const auto expanded = expanded_block(rounded_block(exact));
@@ -1080,7 +1080,7 @@ TEST(EqmomBetaReductionTest, JensenAndBernoulliBoundariesDeclineWithExactFirstMo
     const auto beyond_upper = reason_for({1, Rational(3) / 8, Rational(3) / 8, Rational(1) / 2, Rational(1) / 2});
     EXPECT_EQ(beyond_upper.reason, ReductionReason::InfeasibleMass);
 
-    const auto owned = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, 1, 2, {3, 2, 2});
+    const auto owned = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, 1, 2, centered_versions);
     const auto endpoint =
         propose_eqmom_mass_preserving_beta1(owned, 1, moles(1), expanded_block({1, 0, 0, 0, 0}), 0, reduction_band);
     EXPECT_EQ(endpoint.receipt.predecessor_status, Status::EndpointDirac);
@@ -1092,7 +1092,7 @@ TEST(EqmomBetaReductionTest, ResolvesTheMassRootBeforeNormalizingTinyCoordinateP
 {
     auto segment = beta(0, 0x1p600, 2, 3);
     segment.coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
-    const auto schema = family({segment}, 1, Lower::OpenZero, {3, 2, 2});
+    const auto schema = family({segment}, 1, Lower::OpenZero, centered_versions);
     constexpr double count = 0x1p700, mean = 0x1p-400, width = 0x1p-402;
     const auto exact = exact_kernel(Kernel::Beta, count, mean, width);
     const auto raw = rounded_block(exact);
@@ -1109,7 +1109,7 @@ TEST(EqmomBetaReductionTest, ResolvesTheMassRootBeforeNormalizingTinyCoordinateP
 TEST(EqmomBetaReductionTest, AtomicPairSharingUniformMassAndMeanIsNotAOneKernelCandidate)
 {
     using enum EqmomCoordinateKind;
-    const auto schema = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, 0, 2, {3, 2, 2});
+    const auto schema = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, 0, 2, centered_versions);
     // Equal weights at 1/2 +/- 1/sqrt(12) have rational moments
     // through degree four, including the same cubic kg as the uniform.
     const ExactBlock atoms{1, Rational(1) / 2, Rational(1) / 3, Rational(1) / 4, Rational(7) / 36};
@@ -1127,7 +1127,7 @@ TEST(EqmomBetaReductionTest, AtomicPairSharingUniformMassAndMeanIsNotAOneKernelC
 TEST(EqmomBetaReductionTest, AppliesUnimodalityBetweenPrimaryAndDefectGates)
 {
     using enum EqmomCoordinateKind;
-    const auto schema = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, 0, 2, {3, 2, 2});
+    const auto schema = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, 0, 2, centered_versions);
     const auto get = [&](ConditioningCase test, EqmomBetaReductionPolicy policy = reduction_band)
     {
         const auto block = rounded_mixture(test, 1);
@@ -1159,7 +1159,7 @@ TEST(EqmomBetaReductionTest, InclusiveThresholdsRejectTheAdjacentLowerDouble)
     using enum EqmomCoordinateKind;
     using Policy = EqmomBetaReductionPolicy;
     using Receipt = EqmomBetaReductionReceipt;
-    const auto schema = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, 0, 2, {3, 2, 2});
+    const auto schema = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, 0, 2, centered_versions);
     const auto prior = rounded_mixture(reduction_mixture(), 1);
     const auto propose = [&](Policy policy)
     { return propose_eqmom_mass_preserving_beta1(schema, 1, moles(prior[3]), expanded_block(prior), 0, policy); };
@@ -1198,7 +1198,7 @@ TEST(EqmomBetaReductionTest, KeepsFamilyStocksAndSiblingOrdersThroughClosedLoop)
     auto left = beta(0, 1, 2, 3);
     left.coordinate = CubeRootPhysicalMass;
     const EqmomPopulationSchema schema{catalog, catalog->fingerprint(), "bubbles", PhaseBinding{}, .125,
-        {{7, .5}, {3, .5}}, {left, tail(1, 1, 2)}, Lower::OpenZero, Upper::Unbounded, EqmomClosureVersions{3, 2, 2}};
+        {{7, .5}, {3, .5}}, {left, tail(1, 1, 2)}, Lower::OpenZero, Upper::Unbounded, centered_versions};
     const auto prior = rounded_mixture(reduction_mixture(), 1);
     auto expanded = expanded_block(prior);
     append(expanded, analytical_moments(Kernel::ShiftedGamma, {{.25, .25}}, .0625, 3));
@@ -1248,7 +1248,7 @@ TEST(EqmomBetaReductionTest, KeepsFamilyStocksAndSiblingOrdersThroughClosedLoop)
 TEST(EqmomBetaReductionTest, ReconcilesNativeMassAndRejectsLostExactCountAcrossPacking)
 {
     using enum EqmomCoordinateKind;
-    const auto schema = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, 0, 2, {3, 2, 2});
+    const auto schema = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, 0, 2, centered_versions);
     const auto prior = rounded_mixture(reduction_mixture(), 1);
     const auto expanded = expanded_block(prior);
     const auto wrong_mass =
@@ -1267,7 +1267,7 @@ TEST(EqmomBetaReductionTest, DeclinesWhenTheReconciledFamilyCannotBuildSecondary
 {
     auto segment = beta(0, 1, 2, 3);
     segment.coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
-    const auto schema = family({segment, tail(1, 1, 2)}, .125, Lower::OpenZero, {3, 2, 2});
+    const auto schema = family({segment, tail(1, 1, 2)}, .125, Lower::OpenZero, centered_versions);
     const auto prior = rounded_mixture(reduction_mixture(), 1);
     auto expanded = expanded_block(prior);
     // The primary mean maps to the next kg above the tail cut. The lower
@@ -1294,7 +1294,7 @@ TEST(EqmomBetaReductionTest, LargeOffsetsRetainTheMassRootEvenWhenNativePackingC
     for (const double alpha : {1., 0x1p10, 0x1p20})
     {
         SCOPED_TRACE(alpha);
-        const auto schema = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, alpha, 2, {3, 2, 2});
+        const auto schema = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, alpha, 2, centered_versions);
         const auto native = moles(oracle_mass(Kernel::Beta, CubeRootPhysicalMass, alpha, exact).convert_to<double>());
         const auto proposed = propose_eqmom_mass_preserving_beta1(schema, 1, native, expanded, 0, {1, 1, 1});
         EXPECT_EQ(proposed.receipt.predecessor_status, Status::TwoKernels);
@@ -1314,7 +1314,7 @@ TEST(EqmomBetaReductionTest, OffsetSegmentConservesTheSignedQuadraticAndCubicMas
     using enum EqmomCoordinateKind;
     auto segment = beta(1, 8, 2, 3);
     segment.coordinate = CubeRootPhysicalMass;
-    const auto schema = family({segment, tail(8, 1, 2)}, 1., Lower::ClosedPhysicalMinimum, {3, 2, 2});
+    const auto schema = family({segment, tail(8, 1, 2)}, 1., Lower::ClosedPhysicalMinimum, centered_versions);
     const auto target = rounded_mixture(reduction_mixture(), 1);
     auto prior = expanded_block(target);
     append(prior, analytical_moments(Kernel::ShiftedGamma, {{.25, 128.}}, 1., 3));
@@ -1342,9 +1342,9 @@ TEST(EqmomBetaReductionTest, OffsetSegmentConservesTheSignedQuadraticAndCubicMas
 TEST(EqmomBetaReductionTest, RejectsUnsupportedLayoutsVacancyAndInvalidPolicy)
 {
     using enum EqmomCoordinateKind;
-    const auto cubic = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, 0, 2, {3, 2, 2});
-    const auto affine = conditioning_schema(Kernel::Beta, PhysicalMass, 0, 2, {3, 2, 2});
-    const auto gamma = conditioning_schema(Kernel::ShiftedGamma, CubeRootPhysicalMass, 0, 2, {3, 2, 2});
+    const auto cubic = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, 0, 2, centered_versions);
+    const auto affine = conditioning_schema(Kernel::Beta, PhysicalMass, 0, 2, centered_versions);
+    const auto gamma = conditioning_schema(Kernel::ShiftedGamma, CubeRootPhysicalMass, 0, 2, centered_versions);
     const auto vacancy = expanded_block({});
     for (const auto [schema, reason] :
         {std::pair{&cubic, ReductionReason::Empty}, std::pair{&affine, ReductionReason::UnsupportedCoordinate},
@@ -1937,7 +1937,7 @@ TEST(EqmomCubeRootKernelTest, RejectsUnsupportedLayoutAndInvalidOrUnresolvedWidt
     // The tangent is at sigma ≈ .81662613198 before rounding M4.
     tangent[4] = 0x1.a7e6a7b01772fp-5;
     EXPECT_EQ(invert_eqmom_segment(bounded, 0, tangent).status, Status::IllConditioned);
-    const auto centered = eqmom_test::with_coordinates(bounded, kinds, EqmomClosureVersions{3, 2, 2});
+    const auto centered = eqmom_test::with_coordinates(bounded, kinds, centered_versions);
     EXPECT_EQ(invert_eqmom_segment(centered, 0, tangent).status, Status::IllConditioned);
     const auto nearly_merged = analytical_moments(Kernel::Beta, {{.5, .5 - 0x1p-25}, {.5, .5 + 0x1p-25}}, 0.);
     EXPECT_EQ(invert_eqmom_segment(bounded, 0, nearly_merged).status, Status::IllConditioned);
@@ -1989,7 +1989,7 @@ TEST(EqmomCubeRootKernelTest, RejectsCubicResidualBelowNativeStockPrecision)
     const double root = 1 + a / 2;
     const auto stock = moles(root * root * root);
     ASSERT_EQ(invert_eqmom_moments(kernel, expanded).segments.front().status, Status::Dirac);
-    const auto centered = eqmom_test::with_coordinates(kernel, kinds, EqmomClosureVersions{3, 2, 2});
+    const auto centered = eqmom_test::with_coordinates(kernel, kinds, centered_versions);
     EXPECT_EQ(invert_eqmom_moments(centered, expanded).segments.front().status, Status::Dirac);
     EXPECT_THROW((void) eqmom_pack_moments(centered, 1., stock, expanded), std::invalid_argument);
     try
@@ -2072,7 +2072,7 @@ TEST(EqmomMixedKernelTest, AlternateEncodingRetainsAnUnresolvableLeadingCubicMom
     ASSERT_TRUE(fit.valid());
     EXPECT_EQ(fit.segments[0].status, Status::Dirac);
     EXPECT_EQ(fit.segments[1].status, Status::Empty);
-    const auto centered = eqmom_test::with_coordinates(kernel, kinds, EqmomClosureVersions{3, 2, 2});
+    const auto centered = eqmom_test::with_coordinates(kernel, kinds, centered_versions);
     const auto centered_shape = eqmom_pack_moments(centered, 1., native, expanded);
     EXPECT_EQ(centered_shape.omitted_count_segment, shape.omitted_count_segment);
     EXPECT_EQ(centered_shape.omitted_mass_moment_segment, shape.omitted_mass_moment_segment);

@@ -55,10 +55,28 @@ struct EqmomSegmentSpec
     EqmomCoordinateKind coordinate = EqmomCoordinateKind::PhysicalMass;
 };
 
+// The enumerator values are the canonical schema's wire tags.
+enum class EqmomInversionVersion : std::uint32_t
+{
+    LegacyContinuation = 2,
+    StrictCentered = 3
+};
+
+enum class EqmomQuadratureVersion : std::uint32_t
+{
+    Gaussian = 2 ///< Jacobi for Beta kernels and Laguerre for ShiftedGamma kernels.
+};
+
+enum class EqmomPackingVersion : std::uint32_t
+{
+    CompactShape = 2 ///< Reconstructs omitted moments from native count and species mass.
+};
+
 struct EqmomClosureVersions
 {
-    // Inversion 3 opts into strict centered inversion. The default preserves legacy continuation.
-    std::uint32_t inversion = 2, quadrature = 2, packing = 2;
+    EqmomInversionVersion inversion = EqmomInversionVersion::LegacyContinuation;
+    EqmomQuadratureVersion quadrature = EqmomQuadratureVersion::Gaussian;
+    EqmomPackingVersion packing = EqmomPackingVersion::CompactShape;
 };
 
 namespace eqmom_coordinate_detail
