@@ -63,11 +63,15 @@ With $p_r = 1$ (physical mass) or $p_r = 3$ (cube-root mass), compact shape stor
 
 Occupied segments scale normalized moments $h_k = M_k / M_0$, check bounded-support Beta localizers or shifted-Gamma range conditions, bracket width roots within variance limits (`OneKernel` and zero-width states require full forward certificates), and certify primary orders and kg at $512\epsilon$ plus positive-weight secondary Jacobi/Laguerre quadrature rules at $4096\epsilon$.
 
+EQMOM kernel arithmetic uses IEEE binary64, with compensated sums and fused multiply-add residuals. Closure versions `{3, 2, 2}` opt into strict centered primary inversion. After the raw binary exponent prepass, the inverter centers at the quotient $p=M_1/M_0$, retaining its division residual in the binomial transform. It scales the centered block by a power of two from the resolved fourth central moment, or from variance for a three-order block. When spread is unresolved it can use an informative cubic mass-equivalent coordinate from the segment's own kg contraction, or retain the raw binary scale. Input rounding cells and arithmetic error bound the shifted Hankel and support tests independently of the forward tolerance.
+
+The centered Beta and ShiftedGamma conditional recurrences give a triangular deconvolution in the shifted basis. For two primary components, the normalized width search encloses crossings, checks the full admissible interval for competing or unresolved roots, and checks the primary support localizers over each enclosed width. A centered two-node Jacobi solve recovers the local means. The existing raw-order and kg certificate evaluates the returned binary64 components. The strict query can reject when rounded inputs cannot resolve rank, support, or width, or when physical kg cannot distinguish the nodes. Compact encoding and secondary quadrature retain their own representability checks.
+
 ### Source, Thermodynamic, and Archive Boundaries
 
 Characteristics trace growth in kg and map cut preimages and final masses into receiving bases; affine projection applies to affine physical-to-physical routes and cubic dilations while nonlinear routes refine mapped output; coalescence and breakup split cut domains and certify destination moments and donor marginals. Accepted source records retain bidirectional cut crossings, and thermal replay reconstructs signed local moments before accepting chronological successors.
 
-Canonical schema revision 2 encodes per-segment coordinate tags and binds `EqmomClosureVersions{2, 2, 2}` from canonical kg inputs (not derived roots). See [the solver and restart contract](low_mach_reacting_flow.md#eqmom-restart-and-migration) for EQMOM archive v13 admission and discrete migration.
+Canonical schema revision 2 encodes per-segment coordinate tags, canonical kg inputs, and the closure versions. `{2, 2, 2}` remains the default and selects legacy inversion. `{3, 2, 2}` selects centered inversion and has a distinct fingerprint. EQMOM archive v13 requires matching canonical schema bytes on restore. See [the solver and restart contract](low_mach_reacting_flow.md#eqmom-restart-and-migration).
 
 ---
 

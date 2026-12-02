@@ -23,7 +23,7 @@ This contract governs native QBMM/EQMOM state ownership, preview/commit transact
 | **v10** | **8–11** | `BulkGas` pool conversion (`qbmm_bulk_gas_pool`, directional pool totals): **8:** fixed unforced `SharedCarrier`; **9:** unforced planar ALE; **10:** fixed forced modes; **11:** fixed unforced `SuppliedPhaseSlip`. |
 | **v11** | **14–23** | Active capillarity (surface-tension law metadata/basis, zero-tension allowed): **14–15:** fixed `NativeImplicit`; **16–17:** fixed Cartesian/axial `KineticEuler`; **18–19:** fixed SSPRK2 (`RealizabilityOnly` / `TvdMc`); **20–21:** planar `NativeImplicit`; **22–23:** planar SSPRK2 (`RealizabilityOnly` / `TvdMc`). |
 | **v12** | **24–27** | Prescribed planar `KineticEuler`: **24–25:** unforced/forced non-capillary; **26–27:** unforced/forced capillary. |
-| **v13** | — | Piecewise EQMOM canonical schema revision 2 (`EqmomClosureVersions{2,2,2}`, per-segment coordinate tags, compact shape rows, omission indices); rejects v12 before receiver mutation. See [low_mach_reacting_flow.md#eqmom-restart-and-migration](low_mach_reacting_flow.md#eqmom-restart-and-migration). |
+| **v13** | — | Piecewise EQMOM canonical schema revision 2 (per-segment coordinate tags, compact shape rows, omission indices). The receiver must match the encoded closure versions, either `{2, 2, 2}` or `{3, 2, 2}`. Rejects v12 before receiver mutation. See [low_mach_reacting_flow.md#eqmom-restart-and-migration](low_mach_reacting_flow.md#eqmom-restart-and-migration). |
 
 ## Reporting and Diagnostics
 
