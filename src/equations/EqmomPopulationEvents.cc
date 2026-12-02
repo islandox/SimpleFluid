@@ -3,6 +3,7 @@
 #include "equations/EqmomCharacteristics.hh"
 #include "equations/EqmomSourceMeasure.hh"
 #include "equations/details/EqmomPopulationStepper.hh"
+#include "equations/details/EqmomSegmentCoordinate.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <bit>
@@ -15,6 +16,7 @@ namespace SimpleFluid::Reacting
 {
 namespace
 {
+using eqmom_coordinate_detail::EqmomSegmentCoordinate;
 using Sum = detail::CompensatedSum<double>;
 using Block = std::array<double, 5>;
 using MomentSums = std::vector<Sum>;
@@ -68,16 +70,6 @@ std::vector<double> values(const MomentSums& sums)
         result.push_back(sum.value());
     }
     return result;
-}
-
-double physical_mass(const EqmomPopulationSchema& schema, std::size_t r, double y)
-{
-    return std::fma(schema.segment_width_kg(r), y, schema.segments()[r].lower_mass_kg);
-}
-
-double local_mass(const EqmomPopulationSchema& schema, std::size_t r, double mass)
-{
-    return (mass - schema.segments()[r].lower_mass_kg) / schema.segment_width_kg(r);
 }
 
 double local_upper(const EqmomSegmentSpec& segment)
@@ -248,7 +240,7 @@ struct SourceWork
         require(std::isfinite(mass) && mass > 0, SupportViolation,
             "EQMOM source product mass must be positive and finite.");
         if (const auto r = schema.owning_segment(mass))
-            produce(*r, local_mass(schema, *r, mass), count);
+            produce(*r, EqmomSegmentCoordinate{schema, *r}.physical_mass_kg_to_local(mass), count);
         else
             terminal(mass < schema.segments().front().lower_mass_kg ? Terminal::Lower : Terminal::Upper, mass, count,
                 donor, reserve_family);
@@ -552,7 +544,8 @@ void grow(SourceWork& work, std::size_t r, double y, double x, double count, con
     {
         work.debit(r, y, count);
         if (end.segment)
-            work.produce(*end.segment, local_mass(work.schema, *end.segment, end.mass), count);
+            work.produce(*end.segment,
+                EqmomSegmentCoordinate{work.schema, *end.segment}.physical_mass_kg_to_local(end.mass), count);
         else
             work.terminal(end.terminal, end.mass, count, r, false);
         for (const auto& crossing : end.crossings)
@@ -592,9 +585,10 @@ std::vector<DonorPoint> plan_donor_panel(const SourceWork& work, std::size_t r, 
 {
     std::vector<DonorPoint> rule;
     const auto& spec = work.schema.segments()[r];
+    const EqmomSegmentCoordinate coordinate{work.schema, r};
     for (const auto& point : panel_rule(spec.kernel, component, lo, hi, atom, refinement))
     {
-        const double x = physical_mass(work.schema, r, point.local);
+        const double x = coordinate.local_to_physical_mass_kg(point.local);
         require(work.schema.owning_segment(x) == r, SupportViolation, "EQMOM donor quadrature left its segment.");
         auto fraction = fractions(work, r, x);
         DonorPoint donor{point.local, x, point.weight, fraction, {}};
@@ -643,8 +637,8 @@ std::vector<double> route_signature(const SourceWork& work, const std::vector<Do
         for (const auto& crossing : route.crossings)
             values_by_route[width + (crossing.forward ? 0 : interfaces) + crossing.boundary_index - 1] += count;
         if (route.segment)
-            add_atom(work.schema, values_by_route, *route.segment, local_mass(work.schema, *route.segment, route.mass),
-                count);
+            add_atom(work.schema, values_by_route, *route.segment,
+                EqmomSegmentCoordinate{work.schema, *route.segment}.physical_mass_kg_to_local(route.mass), count);
         else
             values_by_route[extra + (route.terminal == Terminal::Lower ? 20 : 21)] += count;
     }
@@ -664,16 +658,17 @@ std::optional<AffineProjection> affine_projection(const SourceWork& work, std::s
     const auto target = *route.segment;
     const auto& schema = work.schema;
     const double fraction = points.front().fraction.growth;
-    const double derivative = *route.affine_slope * schema.segment_width_kg(source) / schema.segment_width_kg(target);
-    const double intercept =
-        std::fma(-derivative, local_mass(schema, source, anchor), local_mass(schema, target, route.mass));
+    const EqmomSegmentCoordinate source_coordinate{schema, source}, target_coordinate{schema, target};
+    const double derivative = source_coordinate.affine_local_slope_to(target_coordinate, *route.affine_slope);
+    const double intercept = std::fma(-derivative, source_coordinate.physical_mass_kg_to_local(anchor),
+        target_coordinate.physical_mass_kg_to_local(route.mass));
     std::array<Sum, 5> replay_before, replay_after;
     for (const auto& p : points)
     {
         if (!p.route || p.route->segment != route.segment || p.fraction.growth != fraction)
             return {};
         double before = p.weight * fraction, after = before;
-        const double y = local_mass(schema, target, p.route->mass);
+        const double y = target_coordinate.physical_mass_kg_to_local(p.route->mass);
         for (std::size_t k = 0; k < replay_before.size(); ++k)
         {
             replay_before[k] += before;
@@ -726,7 +721,7 @@ void donor_panel(
     const double center = atom                ? component.local_mean
                           : std::isfinite(hi) ? std::midpoint(lo, hi)
                                               : lo + component.width;
-    const double anchor = physical_mass(work.schema, r, center);
+    const double anchor = EqmomSegmentCoordinate{work.schema, r}.local_to_physical_mass_kg(center);
     std::optional<Characteristic> affine;
     if (work.batch.growth && !work.batch.growth->rate && !atom)
     {
@@ -832,10 +827,11 @@ void integrate_donors(SourceWork& work)
                 work.controls.integration_relative_tolerance / 16);
         if (b.breakup)
         {
+            const EqmomSegmentCoordinate coordinate{work.schema, r};
             const auto split_parent = [&](double boundary)
             {
                 const auto split = [&](double mass)
-                { cut(cuts, 0, local_upper(spec), local_mass(work.schema, r, mass)); };
+                { cut(cuts, 0, local_upper(spec), coordinate.physical_mass_kg_to_local(mass)); };
                 split(boundary);
                 for (const auto& daughter : b.breakup->daughters)
                 {
@@ -874,9 +870,11 @@ void integrate_pairs(SourceWork& work)
     for (std::size_t r = 0; r < segments.size(); ++r)
     {
         const auto& left = work.pre.inversion.segments[r];
+        const EqmomSegmentCoordinate left_coordinate{work.schema, r};
         for (std::size_t s = r; s < segments.size(); ++s)
         {
             const auto& right = work.pre.inversion.segments[s];
+            const EqmomSegmentCoordinate right_coordinate{work.schema, s};
             const double rate_scale = (r == s ? 0.5 : 1) * (work.batch.duration_s / work.batch.bulk_volume_m3);
             for (const auto& a : std::span{left.components}.first(left.active_components))
                 for (const auto& b : std::span{right.components}.first(right.active_components))
@@ -889,29 +887,31 @@ void integrate_pairs(SourceWork& work)
                             segments[r].upper_mass_kg + upper_y,
                             [&](double boundary)
                             {
-                                cut(outer, 0, local_upper(segments[r]), local_mass(work.schema, r, boundary - lower_y));
-                                cut(outer, 0, local_upper(segments[r]), local_mass(work.schema, r, boundary - upper_y));
+                                cut(outer, 0, local_upper(segments[r]),
+                                    left_coordinate.physical_mass_kg_to_local(boundary - lower_y));
+                                cut(outer, 0, local_upper(segments[r]),
+                                    left_coordinate.physical_mass_kg_to_local(boundary - upper_y));
                             });
                     panels(segments[r].kernel, a, std::move(outer),
                         [&](double al, double au, bool atom_a)
                         {
                             for (const auto& p : panel_rule(segments[r].kernel, a, al, au, atom_a))
                             {
-                                const double x = physical_mass(work.schema, r, p.local);
+                                const double x = left_coordinate.local_to_physical_mass_kg(p.local);
                                 Cuts inner;
                                 if (b.width > 0)
                                     relevant_boundaries(work.schema, x + lower_y, x + upper_y,
                                         [&](double boundary)
                                         {
                                             cut(inner, 0, local_upper(segments[s]),
-                                                local_mass(work.schema, s, boundary - x));
+                                                right_coordinate.physical_mass_kg_to_local(boundary - x));
                                         });
                                 panels(segments[s].kernel, b, std::move(inner),
                                     [&](double bl, double bu, bool atom_b)
                                     {
                                         for (const auto& q : panel_rule(segments[s].kernel, b, bl, bu, atom_b))
                                         {
-                                            const double y = physical_mass(work.schema, s, q.local);
+                                            const double y = right_coordinate.local_to_physical_mass_kg(q.local);
                                             const double count =
                                                 (p.weight * rate_scale) * q.weight * kernel_value(law, x, y);
                                             require(
@@ -951,7 +951,7 @@ void births(SourceWork& work)
         const double count = work.batch.duration_s * birth.number_per_s;
         require(count > 0 && std::isfinite(count), IntegrationFailure, "Unrepresentable EQMOM birth count.");
         work.born += count;
-        work.produce(*r, local_mass(schema, *r, birth.mass_kg), count);
+        work.produce(*r, EqmomSegmentCoordinate{schema, *r}.physical_mass_kg_to_local(birth.mass_kg), count);
         work.material({EqmomAllocationKind::Birth, count, {}, {}, 0, 0, birth.mass_kg}, birth.counterpart,
             count * (birth.mass_kg / schema.mass_scale_kg()));
     }
@@ -968,19 +968,20 @@ void births(SourceWork& work)
         require(component.weight > 0 && std::isfinite(component.weight), IntegrationFailure,
             "Unrepresentable EQMOM birth count.");
         const bool atomic = !(component.width > 0);
-        const double representative = physical_mass(schema, r, component.local_mean);
+        const EqmomSegmentCoordinate coordinate{schema, r};
+        const double representative = coordinate.local_to_physical_mass_kg(component.local_mean);
         require(schema.owning_segment(representative) == r, SupportViolation,
             "EQMOM birth mean has no owner in its declared segment.");
         const auto exact = eqmom_restricted_moments(spec.kernel, component, 0, local_upper(spec));
         add_block(schema, work.endpoint, r, exact);
         add_block(schema, work.created, r, exact);
         work.born += exact[0];
-        const double extensive_mass = std::fma(schema.segment_width_kg(r), exact[1], spec.lower_mass_kg * exact[0]);
+        const double extensive_mass = coordinate.segment_mass_kg(exact);
         // Freeze positive samples for thermal replay of the birth packet.
         Sum replay_mass;
         for (const auto& p : panel_rule(spec.kernel, component, 0, local_upper(spec), atomic))
         {
-            const double mass = physical_mass(schema, r, p.local);
+            const double mass = coordinate.local_to_physical_mass_kg(p.local);
             require(schema.owning_segment(mass) == r, SupportViolation, "EQMOM birth sample left its segment.");
             add_product(replay_mass, p.weight, mass);
             work.material({EqmomAllocationKind::Birth, p.weight, {}, {}, 0, 0, mass}, birth.counterpart,

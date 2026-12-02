@@ -3,6 +3,7 @@
  */
 #include "equations/EqmomQuadrature.hh"
 #include "equations/QbmmMoments.hh"
+#include "equations/details/EqmomSegmentCoordinate.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <gtest/gtest.h>
@@ -120,6 +121,126 @@ std::vector<double> analytical_moments(
 void append(EqmomExpandedMoments& expanded, const std::vector<double>& block)
 {
     expanded.moments.insert(expanded.moments.end(), block.begin(), block.end());
+}
+
+TEST(EqmomSchemaTest, CanonicalV1BytesAndFingerprint)
+{
+    const auto schema = family({beta(0, 2, 1, 2), tail(2, 2, 3)}, .5);
+    constexpr char expected[] =
+        "45514d4f4d01000000"                                                               // Magic and revision.
+        "6daf5b00568f4ab10700000000000000627562626c6573"                                   // Catalog and family name.
+        "000000000000e03f020000000000000007000000000000000000f03f030000000000000000000000" // Scale and fractions.
+        "00000000000000000100000001000000010000000200000000000000"          // Boundaries, versions, and segment count.
+        "000000000000000000000000000000400000000001000000020000000b000000"  // Beta.
+        "0000000000000040000000000000f07f01000000020000000300000016000000"; // Shifted Gamma.
+    constexpr char hex[] = "0123456789abcdef";
+    std::string actual;
+    for (const auto byte : schema.canonical_bytes())
+    {
+        const auto value = std::to_integer<unsigned>(byte);
+        actual += hex[value >> 4];
+        actual += hex[value & 15];
+    }
+    EXPECT_EQ(actual, expected);
+    EXPECT_EQ(schema.fingerprint(), 0x5f440bf251a8009aULL);
+    const auto versions = schema.closure_versions();
+    EXPECT_EQ(versions.inversion, 1u);
+    EXPECT_EQ(versions.quadrature, 1u);
+    EXPECT_EQ(versions.packing, 1u);
+}
+
+TEST(EqmomSchemaTest, SharedCoordinatesPreserveCutIncidencesAndScale)
+{
+    using eqmom_coordinate_detail::EqmomSegmentCoordinate;
+    for (const int exponent : {-900, 0, 900})
+    {
+        SCOPED_TRACE(exponent);
+        const double kg = std::scalbn(1., exponent);
+        const double cut = 3 * kg;
+        const auto schema = family({beta(kg, cut, 1, 2), tail(cut, 2, 3)}, 4 * kg, Lower::ClosedPhysicalMinimum);
+        const EqmomSegmentCoordinate bounded{schema, 0}, tail_coordinate{schema, 1};
+
+        EXPECT_EQ(bounded.local_to_physical_mass_kg(0), kg);
+        EXPECT_EQ(bounded.local_to_physical_mass_kg(1), cut);
+        EXPECT_EQ(tail_coordinate.local_to_physical_mass_kg(0), cut);
+        EXPECT_EQ(bounded.physical_mass_kg_to_local(kg), 0.);
+        EXPECT_EQ(bounded.physical_mass_kg_to_local(cut), 1.);
+        EXPECT_EQ(tail_coordinate.physical_mass_kg_to_local(cut), 0.);
+
+        const double below = std::nextafter(cut, kg);
+        const double above = std::nextafter(cut, infinity);
+        EXPECT_EQ(schema.owning_segment(below), 0u);
+        EXPECT_EQ(schema.owning_segment(above), 1u);
+        const double left = bounded.physical_mass_kg_to_local(below);
+        const double right = tail_coordinate.physical_mass_kg_to_local(above);
+        ASSERT_LT(left, 1.);
+        ASSERT_GT(right, 0.);
+        const double below_round_trip = bounded.local_to_physical_mass_kg(left);
+        const double above_round_trip = tail_coordinate.local_to_physical_mass_kg(right);
+        EXPECT_LT(below_round_trip, cut);
+        EXPECT_GT(above_round_trip, cut);
+        expect_relative(below_round_trip, below);
+        expect_relative(above_round_trip, above);
+        expect_relative(bounded.physical_mass_kg_to_local(1.5 * kg), .25);
+        expect_relative(bounded.local_to_physical_mass_kg(.25), 1.5 * kg);
+        expect_relative(tail_coordinate.physical_mass_kg_to_local(11 * kg), 2.);
+        expect_relative(tail_coordinate.local_to_physical_mass_kg(2), 11 * kg);
+    }
+}
+
+TEST(EqmomSchemaTest, SharedMassContractionMatchesIndependentPhysicalAtoms)
+{
+    using eqmom_coordinate_detail::EqmomSegmentCoordinate;
+    for (const int exponent : {-900, 0, 900})
+    {
+        SCOPED_TRACE(exponent);
+        const double kg = std::scalbn(1., exponent);
+        const auto schema = family({beta(kg, 3 * kg, 1, 2), tail(3 * kg, 2, 3)}, 4 * kg, Lower::ClosedPhysicalMinimum);
+        const auto beta_moments = analytical_moments(Kernel::Beta, {{2., .25}, {3., .75}}, 0., 3);
+        const auto tail_moments = analytical_moments(Kernel::ShiftedGamma, {{4., .25}, {1., 2.}}, 0.);
+        // The atoms have masses (1.5, 2.5) kg and (4, 11) kg in the reference units.
+        const double beta_mass = (2 * 1.5 + 3 * 2.5) * kg;
+        const double tail_mass = (4 * 4. + 11.) * kg;
+        const EqmomSegmentCoordinate bounded{schema, 0}, tail_coordinate{schema, 1};
+        expect_relative(bounded.segment_mass_kg(beta_moments), beta_mass);
+        expect_relative(tail_coordinate.segment_mass_kg(tail_moments), tail_mass);
+
+        const int mass_units = eqmom_coordinate_detail::mass_unit_exponent(schema);
+        Sum scaled;
+        bounded.append_mass_to(scaled, beta_moments, mass_units);
+        tail_coordinate.append_mass_to(scaled, tail_moments, mass_units);
+        expect_relative(std::scalbn(scaled.value(), mass_units), beta_mass + tail_mass);
+    }
+}
+
+TEST(EqmomSchemaTest, SharedMassContractionRoundsTheTotalAtTheSubnormalBoundary)
+{
+    constexpr double lower = std::numeric_limits<double>::min();
+    constexpr double count = 0x1p-53;
+    const auto schema = family({beta(lower, 3 * lower, 1, 2)}, lower, Lower::ClosedPhysicalMinimum);
+    const std::array moments{count, count / 2, count / 4};
+    // Each affine contribution is half a subnormal unit. The physical atom
+    // at the midpoint has a representable total mass of count * (2 * lower).
+    const double expected = count * (2 * lower);
+    const auto coordinate = eqmom_coordinate_detail::EqmomSegmentCoordinate{schema, 0};
+    ASSERT_GT(expected, 0.);
+    expect_relative(coordinate.segment_mass_kg(moments) / expected, 1.);
+}
+
+TEST(EqmomPackingTest, NativeMassResidualRetainsTheSpeciesProductCorrection)
+{
+    constexpr double increment = 0x1p-52;
+    constexpr double reference = 1 + 2 * increment;
+    const auto catalog = std::make_shared<const SpeciesCatalog>(
+        std::vector<SpeciesDefinition>{{7, "A", 1 + increment, {{"X", 1}}, {SpeciesPhase::Dispersed}}});
+    const EqmomPopulationSchema schema{catalog, catalog->fingerprint(), "bubbles", PhaseBinding{}, 1.75, {{7, 1.}},
+        {tail(reference, 1, 2)}, Lower::ClosedPhysicalMinimum};
+    const std::array stock{1 + increment};
+    const int units = eqmom_coordinate_detail::mass_unit_exponent(schema);
+    // (1 + increment)^2 - (1 + 2 * increment) = increment^2. The rounded
+    // kg product already lost the term this residual is meant to preserve.
+    const auto residual = eqmom_coordinate_detail::native_mass_above_reference(schema, stock, 1., reference, units);
+    expect_relative(std::scalbn(residual.value(), units), increment * increment);
 }
 
 TEST(EqmomSchemaTest, SingleAndHeterogeneousLayoutsExposeMomentAndSampleOffsets)
