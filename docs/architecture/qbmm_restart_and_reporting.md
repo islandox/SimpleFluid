@@ -1,0 +1,41 @@
+# QBMM Transactions, Portable Restart, and Reporting Contract
+
+This contract governs native QBMM/EQMOM state ownership, preview/commit transactions, portable archive compatibility (versions 1–13), and collective diagnostic reporting.
+
+## Native State Ownership and Checkpoints
+
+- **Configuration & Initialization:** `Options::qbmm_families` supplies one slot per physical EOS phase (`nullptr` leaves unbound phases on count-only/bulk paths). Construction validates catalog/family fingerprints, phase bindings, reference masses, and linear tolerances collectively across all ranks (including empty owners). `State::qbmm_families` stores metadata while `qbmm_shape` owns $H_2, H_3$ per cell (disengaged on unbound phases, engaged zero on absent families). Count-only states migrate explicitly via `initialize_qbmm` (monodisperse or positive atom list matching species and count).
+- **Preview & Commit Atomicity:** `Trial` owns candidate state, integrated source packets, `transport_snapshot()`, and inversion statuses. Multiple compatible previews from the same accepted generation may coexist; commit, initialize, restore, or ownership changes invalidate older trials. Commit publishes retained state, fluxes, diagnostics, and interval receipts atomically without re-invoking user kinetic, EOS, or target callbacks. Reacquire borrowed host/device views after publication.
+- **In-Memory Checkpoints:** `checkpoint()` and `restore()` retain canonical state, generation, diagnostics, face-flux history, raw interval receipts, and motion history. `restore_qbmm_checkpoint` migrates a count-only solver's private checkpoint onto a live fixed mesh (use the reacting controller's overload when body acceleration is present so forcing history is preserved).
+
+## Portable Restart Wire Matrix
+
+`serialize_qbmm_restart()` and `restore_qbmm_restart()` are collective little-endian per-rank archives requiring the same partition and matching supplied physics (opaque EOS/viscosity callbacks must declare `ThermalLawIdentity` in `Options::qbmm_eos_law_identities` and `qbmm_mixture_viscosity_identity`). Prior raw interval receipts are unavailable after portable restore until a fresh step advances.
+
+| Version | Tags | Scope and Bound Metadata |
+| --- | --- | --- |
+| **v1–v4** | — | Legacy fixed-grid implicit; v2 adds shape-source residual, v3 adds shape-transport residual, v4 adds reacting-controller fingerprint & balances (still readable; v1–v3 lack controller stamp). |
+| **v5** | — | Adds `Velocity` mode (`SharedCarrier` / `SuppliedPhaseSlip`), stored drift vectors, Fourier comparison bounds, and acceleration signature separation. |
+| **v6** | — | Unforced `NativeImplicit` prescribed planar ALE (reference/accepted geometry, deformation controls, GCL tolerances, accepted wall interval, target policy). |
+| **v7** | — | Unforced fixed Cartesian `KineticEuler` + `NodeDependentSlip` (node-law metadata, CFL/substep policy, endpoint node velocities, drift momentum, EOS volumes). |
+| **v8** | — | Unforced fixed `RealizableLinearSSPRK2` with default `RealizabilityOnly` limiter (algorithm revision, CFL/substep cap, `SharedCarrier` vs `SuppliedPhaseSlip`). |
+| **v9** | **3–7, 12–13** | **3:** fixed forced Cartesian `KineticEuler`; **4:** fixed forced `AllIncident` `RealizableLinearSSPRK2` (linear rev 1); **5:** fixed cylindrical `KineticEuler` (unforced/forced); **6:** fixed `TvdMc` SSPRK2 (linear rev 2, returned-packet count); **7:** unforced planar `RealizableLinearSSPRK2` (`PlanarLinear`); **12:** forced planar `NativeImplicit`; **13:** forced planar `RealizableLinearSSPRK2`. |
+| **v10** | **8–11** | `BulkGas` pool conversion (`qbmm_bulk_gas_pool`, directional pool totals): **8:** fixed unforced `SharedCarrier`; **9:** unforced planar ALE; **10:** fixed forced modes; **11:** fixed unforced `SuppliedPhaseSlip`. |
+| **v11** | **14–23** | Active capillarity (surface-tension law metadata/basis, zero-tension allowed): **14–15:** fixed `NativeImplicit`; **16–17:** fixed Cartesian/axial `KineticEuler`; **18–19:** fixed SSPRK2 (`RealizabilityOnly` / `TvdMc`); **20–21:** planar `NativeImplicit`; **22–23:** planar SSPRK2 (`RealizabilityOnly` / `TvdMc`). |
+| **v12** | **24–27** | Prescribed planar `KineticEuler`: **24–25:** unforced/forced non-capillary; **26–27:** unforced/forced capillary. |
+| **v13** | — | Piecewise EQMOM canonical schema revision 2 (`EqmomClosureVersions{2,2,2}`, per-segment coordinate tags, compact shape rows, omission indices); rejects v12 before receiver mutation. See [low_mach_reacting_flow.md#eqmom-restart-and-migration](low_mach_reacting_flow.md#eqmom-restart-and-migration). |
+
+## Reporting and Diagnostics
+
+Call `qbmm_report()` (accepted state) or `qbmm_report(trial)` (retained candidate) collectively on either `LowMachMixtureSolver` or `ReactingMixtureCoupler`. Reports are immutable value snapshots that evaluate constitutive properties at retained $(p, T)$ without invoking kinetic/population callbacks; foreign, stale, or rank-mismatched trial selections reject collectively.
+
+| Report Section | Ownership, Units, and Semantics |
+| --- | --- |
+| **Canonical moments & densities** | `species_ids`, ordered `species_moles` (mol/cell), scaled `moments` ($H_0\text{–}H_3$, with $H_1$ from species), bulk `mass_moment_density_si[k]` ($\mathrm{kg}^k/\mathrm{m}^3$), and `binary64` diagnostics (quiet NaN if unrepresentable, exact zero on vacuum). |
+| **Phase & mixture views** | Bulk vs. EOS-volume concentrations/densities, `carrier_velocity`, `mass_weighted_drift`, `barycentric_velocity`, dispersed/pool/passive/total gas fractions, and common cell temperature (disengaged phase fields on absence). |
+| **Quadrature, capillarity & linear/kinetic stats** | Inversion rank, Jacobi conditioning, reconstruction residuals, equivalent-sphere radii/$d_{32}$, `closure_evaluated` vs `closure_validated = false`; capillary node pressures, surface energy, min stability margin, $V_b - W_{\mathrm{adv}}$; `linear_substeps`, `linear_stages`, `maximum_linear_cfl`, `linear_upstream_returned_packets`, `qbmm_block_transport`, `transport_multi_rhs`, `maximum_qbmm_source_substeps`, `qbmm_source_substep_retries`. |
+| **Interval balances & policies** | Local Q1/pool event receipts, 18 gross family channels, `balanced_linear_pressure_policy`, `forced_linear_thermal_policy`, global species/mass/element/energy defects (with explicit external reservoir & pressure-work accounting). |
+
+---
+
+**Related Contracts:** [QBMM/EQMOM Kernel](qbmm_kernel.md) · [Transport & Coupling](qbmm_transport_and_coupling.md) · [Low-Mach Reacting Flow](low_mach_reacting_flow.md#eqmom-restart-and-migration) · [QBMM Qualification](../verification/qbmm_qualification.md)
