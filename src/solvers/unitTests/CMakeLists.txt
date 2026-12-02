@@ -257,6 +257,10 @@ foreach(_species_surface_ranks IN ITEMS 2 4)
         TARGET testBoussinesqPlanarALE PROCS ${_species_surface_ranks}
         ARGS "--gtest_filter=BoussinesqSpeciesPlanarALETest.*"
         LABELS "mpi;species;ale;boussinesq;conservation;transaction;empty_rank" TIMEOUT 120)
+    if(TEST BoussinesqSpeciesPlanarALE_${_species_surface_ranks}procs)
+        set_tests_properties(BoussinesqSpeciesPlanarALE_${_species_surface_ranks}procs PROPERTIES
+            ENVIRONMENT "SIMPLEFLUID_BOUSS_EQMOM_RANKS=${_species_surface_ranks}")
+    endif()
 endforeach()
 
 simplefluid_add_mpi_test(NAME ALESpeciesDenseOracle_2procs
@@ -346,6 +350,9 @@ add_qbmm_restart_tests(QbmmCapillaryRestart testLowMachQbmmCapillaryRestart
 add_qbmm_restart_tests(QbmmCapillaryPlanarALERestart testLowMachQbmmCapillaryPlanarALE
     QbmmCapillaryPlanarALE.PortableContinuation SIMPLEFLUID_CAPILLARY_ALE_RESTART
     "low_mach;reacting;qbmm;capillary;ale;restart;transaction;empty_rank")
+add_qbmm_restart_tests(LowMachEqmomV13Fresh testLowMachEqmomPlanarALEAndRestart
+    LowMachEqmomPlanarALEAndRestartTest.V3PortableProcessAndInMemoryCheckpointContinueBitwise SIMPLEFLUID_EQMOM_V13
+    "low_mach;eqmom;capillary;ale;restart;transaction;empty_rank")
 
 foreach(ranks IN ITEMS 2 4)
     foreach(group IN ITEMS QbmmPlanarLinearGravity QbmmPlanarLinearGravityReference)
