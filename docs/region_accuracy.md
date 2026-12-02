@@ -102,19 +102,10 @@ solver regression tests.
 
 ## Measured results
 
-On 2026-09-10 the final working-tree implementation passed all three tests at one,
-two and four ranks in each of the following configurations, including every
-runner serial/MPI comparison:
-
-| Compiler/configuration | Retained report |
-|---|---|
-| GNU 16.2.1, Debug | `/tmp/region-accuracy-gcc-debug/accuracy.json` |
-| GNU 16.2.1, Release | `/tmp/region-accuracy-gcc-release/accuracy.json` |
-| Clang 22.1.8 with libc++, Debug | `/tmp/region-accuracy-llvm-debug/accuracy.json` |
-
-The reports record executable hashes and full diagnostics. Temporary artifacts
-are local observations; the commands below recreate them. The following table
-summarizes all three configurations:
+On 2026-09-10 the final working-tree implementation passed all three tests at
+one, two and four ranks with GNU 16.2.1 Debug and Release, and with Clang 22.1.8
+Debug using libc++. Every runner comparison between serial and MPI also
+passed. The recorded measurements span all three configurations.
 
 | Metric | Result over the tested cases/ranks |
 |---|---:|
@@ -139,7 +130,8 @@ The periodic results agree across all three rank counts:
 
 ## Reproduction
 
-Build only the focused target using the chosen existing toolchain environment:
+Build only the focused target using the chosen existing toolchain environment.
+Replace `<output-dir>` with a fresh output directory.
 
 ```sh
 export SIMPLEFLUID_COMPILER=GCC
@@ -149,7 +141,7 @@ export_build_env "$PWD"
 simplefluid_build_target testRegionQualification 4
 python3 verification/run_region_accuracy.py \
   --executable build/gcc/bin/unitTests/FVM/Debug/testRegionQualification \
-  --output /tmp/region-accuracy-gcc-debug
+  --output "<output-dir>"
 ```
 
 Use `SIMPLEFLUID_BUILD_CONFIG=Release` with the corresponding Release binary, or

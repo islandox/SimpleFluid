@@ -61,6 +61,7 @@ MPI local ownership/overlap indexing is present from construction.
 
 The following commands use the repository's shared environment. Configure again
 after adding the target. Set `SIMPLEFLUID_COMPILER=LLVM` to use the second compiler.
+Replace `<output-dir>` with a fresh output directory.
 
 ```sh
 export SIMPLEFLUID_BUILD_CONFIG=Release
@@ -70,7 +71,7 @@ cmake --preset "$SIMPLEFLUID_CONFIGURE_PRESET"
 simplefluid_build_target region_scaling_benchmark 4
 python3 verification/run_region_scaling.py \
   --binary "$SIMPLEFLUID_BIN_DIR/region_scaling_benchmark" \
-  --output /tmp/region-scaling-release \
+  --output "<output-dir>" \
   --cells 8,16,32 --regions 1,2,4,8,16 --ranks 1,2,4 \
   --fixed-cells 16 --fixed-regions 2 --fixed-ranks 1 \
   --samples 3 --repeats 5 --mpi-args '--bind-to core'
@@ -115,11 +116,11 @@ were at most `9.97e-11`, and all analytical maximum solution errors were at most
 passed. The two flattened MPI matrix cases were explicitly unsupported; a
 separate two-rank invocation verified the executable's rejection status 77.
 
-[The recorded CSV](region_scaling_release.csv) retains every phase's median,
-minimum and maximum, including storage and rank maxima. The `main` and `large`
-series are single samples, so their minima and maxima are identical. The
-following table reports the repeated region-count sweep; brackets contain the
-three-sample minimum and maximum, in milliseconds.
+The measurements included each phase's median, minimum and maximum, along
+with storage and rank maxima. The `main` and `large` series are single samples,
+so their minima and maxima are identical. The table reports the repeated
+region-count sweep. Brackets contain the three-sample minimum and maximum
+in milliseconds.
 
 | R | Provider traversal | Canonical handle traversal | Diffusion assembly |
 | ---: | ---: | ---: | ---: |
@@ -170,25 +171,18 @@ across representations, with the main CPU difference in mesh traversal and
 assembly. Larger production workloads and alternative distributed layouts remain
 outside this qualification.
 
-The retained manifests, exact commands, source patches/new files, library hashes,
-JSONL, geometry VTU output, and full CSV records are in:
-
-- `/tmp/region-scaling-gcc-release-main`
-- `/tmp/region-scaling-gcc-release-large`
-- `/tmp/region-scaling-gcc-release-region-repeats`
-
-To reproduce the measured axes, use the environment/build commands above and
-invoke the runner with these arguments, choosing new output directories:
+To reproduce the measured axes, use the environment and build commands above.
+Supply a distinct new directory for each `<output-dir>`.
 
 ```sh
 python3 verification/run_region_scaling.py --binary "$SIMPLEFLUID_BIN_DIR/region_scaling_benchmark" \
-  --output /tmp/region-scaling-main-new --cells 16,32 --regions 1,2,8,32 --ranks 1,2,4 \
+  --output "<output-dir>" --cells 16,32 --regions 1,2,8,32 --ranks 1,2,4 \
   --fixed-cells 32 --fixed-regions 2 --fixed-ranks 1 --samples 1 --repeats 5 --mpi-args '--bind-to core'
 python3 verification/run_region_scaling.py --binary "$SIMPLEFLUID_BIN_DIR/region_scaling_benchmark" \
-  --output /tmp/region-scaling-large-new --cells 64 --regions 2 --ranks 1 \
+  --output "<output-dir>" --cells 64 --regions 2 --ranks 1 \
   --fixed-cells 64 --fixed-regions 2 --fixed-ranks 1 --samples 1 --repeats 5 \
   --modes native composite flattened materialized --timeout 300
 python3 verification/run_region_scaling.py --binary "$SIMPLEFLUID_BIN_DIR/region_scaling_benchmark" \
-  --output /tmp/region-scaling-repeat-new --cells 32 --regions 1,2,8,32 --ranks 1 \
+  --output "<output-dir>" --cells 32 --regions 1,2,8,32 --ranks 1 \
   --fixed-cells 32 --fixed-regions 2 --fixed-ranks 1 --samples 3 --repeats 5 --modes composite
 ```

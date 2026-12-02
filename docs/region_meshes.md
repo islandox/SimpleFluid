@@ -248,13 +248,15 @@ without building a monolithic coupled CRS matrix. This algebraic representation
 is independent of geometric mesh composition; scalar face-based matrix-free
 transport remains separate work.
 
+Choose an existing `<output-dir>` for the diffusion example.
+
 ```sh
 cmake --preset GCC-ninja-multi
 cmake --build --preset GCC-Debug --target testMultiRegionMesh testMultiRegionMeshMultiRank testMultiRegionOperators testMultiRegionTransportMultiRank testMultiRegionALE testCoupledSolverBackends testBoussinesqPlanarALE region_diffusion -j 4
 ctest --preset GCC-Debug -R '^(RegionProvidersTest|MultiRegionMeshTest|MultiRegionOperatorsTest|MultiRegionALETest|MultiRegionFlowTest)\.|CoupledSolverBackendsTest\.MultiRegion|BoussinesqPlanarALESupportMatrixTest\.AcceptsCompositeAxialMotion' --parallel 4
 ctest --preset GCC-Debug -R '^(MultiRegionMesh|MultiRegionTransport|MultiRegionALE|MultiRegionFlow|MultiRegionSolverALE)_(2|4)procs$'
-build/gcc/bin/Debug/region_diffusion /tmp/region_diffusion.vtu
-mpiexec -n 4 build/gcc/bin/Debug/region_diffusion /tmp/region_diffusion.vtu
+build/gcc/bin/Debug/region_diffusion "<output-dir>/region_diffusion.vtu"
+mpiexec -n 4 build/gcc/bin/Debug/region_diffusion "<output-dir>/region_diffusion.vtu"
 build/gcc/bin/Debug/region_mesh_scaling 8
 ```
 
@@ -275,12 +277,13 @@ changes; symbol export checks do not certify class-layout ABI compatibility.
 
 ## Per-rank partition diagnostics
 
-Build the opt-in diagnostic with an optimized configuration:
+Build the opt-in diagnostic with an optimized configuration and choose a
+fresh `<output-dir>`.
 
 ~~~bash
 cmake --build --preset GCC-RelWithDebInfo --target region_partition_benchmark
 python3 verification/run_region_partition_diagnostics.py \
-  --output build/region-partition-diagnostics \
+  --output "<output-dir>" \
   --sizes 40 64 --ranks 1 2 4 --repeats 5
 ~~~
 
@@ -321,14 +324,15 @@ handles. A future partitioning implementation must preserve or replace the
 region-native traversal contract, update cell/face ownership and halos together,
 and construct fields and caches after the new maps are finalized.
 
-Measured results and the row-capacity regression found by this assessment are
-recorded in the [2026-09-18 partition report](qualification/region_partition_20260918/report.md).
+The September 18, 2026 partition measurements identified a row-capacity
+regression.
 
-For hardware-thread scaling on the six-core/twelve-thread qualification host:
+For hardware-thread scaling on the six-core/twelve-thread qualification host,
+choose a separate `<output-dir>`.
 
 ~~~bash
 python3 verification/run_region_partition_diagnostics.py \
-  --output build/region-partition-hwthreads \
+  --output "<output-dir>" \
   --sizes 64 --ranks 1 2 4 6 12 --repeats 7 \
   --mpi-args="--use-hwthread-cpus --map-by core --bind-to hwthread --report-bindings"
 ~~~
@@ -336,7 +340,6 @@ python3 verification/run_region_partition_diagnostics.py \
 On this host the mapping gives six ranks one hardware thread per physical core,
 and twelve ranks distinct hardware threads across all six cores. Check the
 binding report on another topology rather than assuming the same placement.
-The 64³ base mesh keeps at least 21,845 owned cells per rank at twelve ranks;
-40³ would violate the 10,000-cell floor. See the
-[hardware-thread scaling report](qualification/region_partition_hwthreads_20260919/report.md)
-for the measured six-versus-twelve-rank comparison.
+The September 19, 2026 hardware-thread scaling run compared six and twelve
+ranks. The 64³ base mesh keeps at least 21,845 owned cells per rank at twelve
+ranks. A 40³ mesh would violate the 10,000-cell floor.

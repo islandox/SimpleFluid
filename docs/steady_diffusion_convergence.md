@@ -79,21 +79,17 @@ These are solver regression checks, not a physical validation claim.
 On September 11, 2026, LLVM Debug and GCC Release each passed all nine tests in
 serial and at two and four MPI ranks. Every participating rank reported zero
 failures. The runs used the default OpenMPI transports with host networking.
-The [LLVM manifest](qualification/region_production/llvm_debug/testSteadyDiffusionConvergence_physical_rhs_manifest.json)
-and [GCC manifest](qualification/region_production/gcc_release/testSteadyDiffusionConvergence_physical_rhs_manifest.json)
-record the exact commands and binary/library hashes; adjacent logs and
-per-rank GoogleTest XML retain the results. The
-[native symbol audit](qualification/region_production/llvm_debug/steady_diffusion_native_symbols.txt)
-confirms that the FVM static archive defines both original native helper
-signatures and both overloads accepting explicit convergence controls.
+The qualification recorded commands and binary and library hashes for both
+toolchains. The LLVM Debug symbol audit confirmed that the FVM static archive
+defined both original native helper signatures and both overloads accepting
+explicit convergence controls.
 
 ## Ownership
 
-The paragraphs above record the qualification that ran while these entry points
-were still compiled into `libSimpleFluidFVM`; the historical manifests and
-symbol audit are left as recorded. Current ownership is different: the steady
-solve entry points, the implicit-correction loop, and the native helper
-signatures they use now live in `libSimpleFluidSolvers`
+The qualification above predates the move of these entry points from
+`libSimpleFluidFVM` to `libSimpleFluidSolvers`. The solver library now owns the
+steady solve entry points, the implicit-correction loop, and the native helper
+signatures they use
 (`solvers/NonOrthogonalDiffusionSolve.hh` and `solvers/details/SteadyDiffusionConvergence.hh`).
 `libSimpleFluidFVM` exports only the assemblers, residuals, and RHS corrections
 they call, and must link without any symbol that only the solver DSO defines.

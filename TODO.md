@@ -429,9 +429,7 @@ Keep this phase independent of the new physics so solver performance changes can
       by a competing build were excluded. Preserve arithmetic, traversal order,
       collective failure handling, and physical gates in any requalification;
       do not treat the inclusive phase reduction as an established wall-time
-      speedup. The patch and evidence remain in the external host's local, untracked
-      directory `build/next-optimization-20261010/`: `C2.patch`,
-      `C2-comparison.json`, `C2-decision.json`, and `report.json`.
+      speedup.
 
 The timing ceiling is a smoke-regression guard, not a claim of comparable
 performance across different machines. Release scaling and profiling remain

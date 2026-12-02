@@ -33,7 +33,8 @@ Kokkos Serial. Each JSONL is a **separate process**, with identical closed-wall
 fixed-grid orthogonal momentum physics, precision, tolerance `1e-9`, maximum
 400 iterations, block size 4 and `Num Blocks=min(100,global cells)`. The
 preconditioner is the unchanged Ifpack2 one-sweep Jacobi / MueLu Schur
-preconditioner (full reuse). See each file's metadata for compiler and type sizes.
+preconditioner (full reuse). The benchmark emits compiler and type-size
+metadata with each run.
 
 Each process assembles, warms apply once, times 20 applications, solves, then
 performs three timestep updates (factor 1.1), resetting initial fields to the
@@ -43,10 +44,11 @@ not a time-accurate physical benchmark. No reference matrix is assembled in
 composite processes. Benchmark processes run sequentially after builds/tests.
 
 The subsequent `6033af4` correction refreshes MueLu numeric state with `RP`
-reuse. The `full`-reuse timings and failed pilot here are historical. See
-[the current solver qualification](../../architecture/coupled_solver_backend_validation.md)
-for the corrected convergence tests and expanded solver/mesh coverage, and
-[the post-fix measurements](RP_RESULTS.md) for successful 512/1,728-cell runs.
+reuse. The `full`-reuse timings and failed pilot here predate that change.
+Commit `58065c0d` records corrected convergence tests, expanded solver and
+mesh coverage, and successful 512- and 1,728-cell runs. The
+[coupled operator backend contract](../../architecture/coupled_operator_backends.md)
+describes the current reuse policy.
 
 ## Serial measurements
 
@@ -120,10 +122,10 @@ allocations were measured on this CPU-only build.
 
 ## Larger pilot and limits
 
-`assembled-cached_products-8-serial-failed.jsonl` is an explicitly failed
-512-cell pilot, not part of the successful comparison tables. With the same
-400-iteration cap it converged initially but a later update stopped at a true
-relative residual about `5.96e-5`. An earlier 100-iteration pilot also failed.
+The 512-cell assembled pilot with cached products failed and was excluded
+from the comparison tables. With the same 400-iteration cap it converged
+initially but a later update stopped at a true relative residual of about
+`5.96e-5`. An earlier 100-iteration pilot also failed.
 No claim is made that the new backend fixes that baseline convergence problem.
 No million-cell test was enabled or run. The accepted 100^3 CLI size is opt-in
 and remains unqualified here.
@@ -160,15 +162,17 @@ same invocation with `assembled|block_composite`, `cached_products|streamed_prod
 and sizes 4 and 6; use `-n 2` with size 6 for the distributed table):
 
 ```sh
-mpiexec -n 1 build/gcc/bin/Debug/coupled_operator_memory assembled 6 cached_products
-mpiexec -n 1 build/gcc/bin/Debug/coupled_operator_memory block_composite 6 streamed_products
+output_dir="<output-dir>"
+mkdir -p "$output_dir"
+mpiexec -n 1 build/gcc/bin/Debug/coupled_operator_memory assembled 6 cached_products \
+  > "$output_dir/assembled.jsonl"
+mpiexec -n 1 build/gcc/bin/Debug/coupled_operator_memory block_composite 6 streamed_products \
+  > "$output_dir/block-composite.jsonl"
 python src/benchmarks/summarize_coupled_memory.py \
-  docs/benchmarks/coupled_operator/assembled-cached_products-6-serial.jsonl \
-  docs/benchmarks/coupled_operator/block_composite-streamed_products-6-serial.jsonl
+  "$output_dir/assembled.jsonl" "$output_dir/block-composite.jsonl"
 ```
 
 The comparison script validates mesh/rank/build/type/solver metadata and rejects
 incomplete runs, then emits per-checkpoint absolute and percentage differences.
-`comparison-216-serial.json` and `comparison-216-mpi2.json` are captured outputs.
-All other successful raw JSONL files include initial setup, warmed application,
-first solve, all three updates, and post-clear state.
+Successful runs include initial setup, warmed application, first solve, all
+three updates, and post-clear state.

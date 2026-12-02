@@ -253,21 +253,15 @@ The structured query adapters retain checked native ownership and displacement
 arithmetic, including provider periodic-image geometry. Their narrow inlining
 controls avoid the measured regression from outlined query chains.
 
-The initial typed-range qualification is recorded in
-`build/verification/layered-xy-interior-range-20261013/REPORT.txt`.
-That qualification found no statistically clear traversal improvement over the
-preceding retained-XY implementation on the large cases. LS refresh took about
-5–7% longer; Gauss refresh differences were not statistically clear. The report
-also retains the original-control comparison and exact correctness gates.
-The split-only intermediate is preserved in
-`build/verification/layered-xy-split-cells-20261013/STATUS.txt`.
-The initial structured and XY/Z one-pass qualification, including its structured
-LS regression and code-generation diagnosis, is recorded in
-`build/verification/structured-onepass-20261014/REPORT.txt`. The compact-range
-intermediate is preserved in
-`build/verification/structured-onepass-fixed-20261014/STATUS.txt`. The final
-structured query inlining and XY/Z one-pass qualification are recorded in
-`build/verification/structured-onepass-fused-20261014/REPORT.txt`.
+Initial typed-range qualification included comparisons with the original
+control and exact correctness gates. On the large cases, it found no
+statistically clear traversal improvement over the preceding retained-XY
+implementation. LS refresh took about 5–7% longer. Gauss refresh differences
+were also statistically unclear. The split-cell intermediate preceded the
+structured and XY/Z one-pass implementation. Initial one-pass qualification
+identified a structured LS regression associated with code generation. The
+compact-range intermediate preceded final qualification of the structured
+query inlining and XY/Z one-pass traversal.
 
 ## Cell-face incidence
 
@@ -379,9 +373,9 @@ with topology across epochs. Normal pressure-flux execution uses none of these
 accessors. `has_materialized_face_geometry()` exposes whether the ordered view
 was requested; shared workspaces observe the same optional materialization.
 
-The original batched comparison and profiling evidence remain in
-`build/verification/face-flux-unbatched-20261013/`. Direct-range measurements use
-an independent campaign directory and the same original unbatched control.
+The batched comparison included profiling. The subsequent direct-range
+measurements used a separate campaign with the same original unbatched
+control.
 
 ## Gradient construction and refresh
 
@@ -404,9 +398,8 @@ cell reordering remains unsupported. Both paths retain existing field-local
 maps, reject missing halo neighbours, and leave implicit connectivity and
 indexer materialization untouched. Multiregion numerical cache storage and
 gradient application are unchanged.
-The matched construction/refresh qualification, including Cartesian composite,
-stitched XY/Z, coarse/fine, periodic and native-control gates, is recorded in
-`build/verification/multiregion-traverse-20261013/REPORT.txt`.
+The matched construction and refresh qualification included Cartesian
+composite, stitched XY/Z, coarse/fine, periodic and native-control cases.
 
 Least-squares normal matrices still accumulate directions in original mixed
 face order. Independent inverse applications then fill separate interior and
@@ -440,11 +433,8 @@ Public construction and refresh entry points remain available. Cache object
 layouts now include traversal state, so downstream users must rebuild against
 the updated headers and libraries. Export-symbol checks do not establish
 binary layout compatibility. Matched measurements of the generic migration
-and the structured specialization are retained in
-`build/verification/traverse-extension-20261013/REPORT.txt` and
-`build/verification/structured-traverse-canonical-20261013/REPORT.txt`.
-These separate initial cache construction, retained-plan refresh, and cached or
-uncached gradient evaluation.
+and structured specialization distinguished initial cache construction,
+retained-plan refresh, and cached and uncached gradient evaluation.
 
 ### Structured numerical gradient storage
 
@@ -479,10 +469,9 @@ and other unsupported layouts keep the generic numerical representation.
 `legacy_geometry_materialized()` reports whether compatibility geometry has
 been requested. `numerical_storage_bytes()` estimates native numerical storage,
 excluding allocator overhead and explicitly requested compatibility arrays.
-The matched cache-layout qualification is retained in
-`build/verification/structured-gradient-cache-final-20261013/REPORT.txt`.
-It separates fresh evaluation, evaluation after a fixed geometry refresh, and
-cache construction/refresh with fixed iteration counts in both variants.
+The matched cache-layout qualification distinguished fresh evaluation,
+evaluation after a fixed geometry refresh, and cache construction and refresh
+with fixed iteration counts in both variants.
 These byte estimates describe the stated retained capacities, including shared topology
 where specified; they are not total process RSS or additive totals across snapshots
 sharing storage.
@@ -515,14 +504,9 @@ cache topology once, as well as metric payload. The provider rejects side patch 
 `zmin` and `zmax`. Refresh publishes immutable snapshots
 only after successful rebuilding under the geometry lease. The orthogonal
 compact representation and mapped/composite fallback remain separate.
-The matched XY/Z qualification and focused validation are retained in
-`build/verification/semistructured-xy-z-20261013/REPORT.txt`.
-The follow-up Gauss payload reservation comparison is retained in
-`build/verification/layered-gauss-reserve-20261013/REPORT.txt`.
-The retained Gauss topology qualification is recorded in
-`build/verification/layered-gauss-retained-topology-20261013/REPORT.txt`.
-The retained XY incidence/run comparison is recorded in
-`build/verification/layered-xy-incidence-runs-20261013/REPORT.txt`.
+Matched XY/Z qualification included focused validation. Follow-up
+comparisons evaluated Gauss payload reservation, retained Gauss topology, and
+retained XY incidence runs.
 
 Layered incidence references resolve owner/neighbour IDs directly from the
 provider's existing `SemiStructMeshTopo::side_face()` entries using the decoded
@@ -533,10 +517,8 @@ LS directions
 use the decoded current/opposite cell pair and the provider's live centroid
 subtraction, so geometry values are never retained. Ordinary global face
 references, orthogonal paths and mapped fallbacks keep their existing queries.
-The split-cell and XY adjacency qualification is recorded in
-`build/verification/layered-xy-adjacency-20261013/REPORT.txt`.
-The follow-up removal of duplicate adjacency storage is recorded in
-`build/verification/layered-xy-direct-topology-20261013/REPORT.txt`.
+Qualification covered split cells and XY adjacency, followed by the removal
+of duplicate adjacency storage.
 
 ## Transport system construction
 

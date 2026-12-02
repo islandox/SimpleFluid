@@ -125,36 +125,32 @@ assembly ratios in the same binary were 4.53 and 6.21.
   parity. New gradient/transport suites are reported separately above. The full
   unrelated suite and hosted CI were not run.
 
-Compact durable summaries are in [qualification/region_cfd_execution](qualification/region_cfd_execution/).
-Full manifests, exact commands, hashes, unchanged input/reference checksums,
-source patches/new source files, CSVs, logs and captured profiles remain under
-`build/verification/region-native-20260911/`. The original protected artifacts
-remain under `build/verification/region-operator-20260911/` and
-`build/performance-51cbca3/`. The candidate uses the separate
-`build/performance-region-native-20260911/` tree: GNU 16.2.1, Release/LTO, Kokkos
-Serial, Open MPI 5.0.10 and the existing IF97 headers.
+The qualification checked that input and reference checksums stayed unchanged.
+The candidate used a separate build with GNU 16.2.1, Release/LTO, Kokkos Serial,
+Open MPI 5.0.10, and the same IF97 headers.
 
-Reproduce with fresh output directories and the retained reference tree:
+Reproduce with a separate build tree, the original reference inputs and a fresh
+output directory. Replace the placeholders with absolute paths.
 
 ```sh
-cmake --preset GCC-ninja-multi -B build/performance-region-native-20260911 \
+build_dir="<build-dir>"
+cmake --preset GCC-ninja-multi -B "$build_dir" \
   -DSIMPLEFLUID_ENABLE_IF97=ON \
-  -DSIMPLEFLUID_IF97_INCLUDE_DIR="$PWD/build/gcc/_deps/simplefluid_if97-src" \
+  -DSIMPLEFLUID_IF97_INCLUDE_DIR="<if97-include-dir>" \
   -DSIMPLEFLUID_BUILD_BENCHMARKS=ON
-cmake --build build/performance-region-native-20260911 --config Release \
+cmake --build "$build_dir" --config Release \
   --target bottom_heated_bubbly_convection -j 4
 source verification/environments.sh
-SIMPLEFLUID_BUILD_DIR="$PWD/build/performance-region-native-20260911" \
+SIMPLEFLUID_BUILD_DIR="$build_dir" \
   SIMPLEFLUID_BUILD_CONFIG=Release export_build_env "$PWD"
 python3 verification/run_region_cfd_qualification.py \
-  --reference-root build/verification/region-operator-20260911 \
-  --build-dir build/performance-region-native-20260911 \
-  --output build/verification/region-native-new \
+  --reference-root "<reference-dir>" \
+  --build-dir "$build_dir" \
+  --output "<output-dir>" \
   --cells 10752 98304 --variants piso iso1piso isopiso --repeats 3
 ```
 
 The runner binds two ranks to physical cores and sets OpenMP/BLAS thread counts
 to one. Use `--profile --repeats 1` in a separate output directory for profiles;
 never overlap builds, tests, profile analysis or other timing jobs with measured
-windows. The scalar runner and its independent reproduction commands are in the
-retained `scalar/REPORT.md`.
+windows.
