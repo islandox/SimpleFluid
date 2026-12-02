@@ -44,7 +44,11 @@ not a time-accurate physical benchmark. No reference matrix is assembled in
 composite processes. Benchmark processes run sequentially after builds/tests.
 
 The subsequent fix refreshes MueLu numeric state with `RP`
-reuse. The full-reuse timings and failed pilot here predate that correction.
+reuse. The `full`-reuse timings and failed pilot here predate that change.
+Subsequent convergence tests covered more solvers and meshes, including
+successful 512- and 1,728-cell runs. The
+[coupled operator backend contract](../../architecture/coupled_operator_backends.md)
+describes the current reuse policy.
 
 ## Serial measurements
 

@@ -276,7 +276,8 @@ transition, or new boiling/turbulent heat-flux closures.
 
 ## Reproduction and evidence
 
-From the repository root, with the configured dependencies:
+From the repository root, use the configured dependencies and choose an
+existing `<output-dir>` for the activation example.
 
 ```sh
 cmake --preset GCC-ninja-multi -DSIMPLEFLUID_MAX_TEST_PROCS=2
@@ -284,7 +285,7 @@ cmake --build --preset GCC-Debug --parallel 2 --target testSSTSASSource testSSTS
 ctest --test-dir build/gcc -C Debug -R 'SSTSAS|sst_sas_activation' --output-on-failure
 python3 verification/sst_sas/pointwise_reference.py --check
 python3 verification/sst_sas/compare_serial_mpi.py build/gcc/bin/Debug/sst_sas_activation
-build/gcc/bin/Debug/sst_sas_activation /tmp/sas_activation.vtu
+build/gcc/bin/Debug/sst_sas_activation "<output-dir>/sas_activation.vtu"
 ```
 
 The last command writes the existing parallel VTU/PVTU output with all SAS
