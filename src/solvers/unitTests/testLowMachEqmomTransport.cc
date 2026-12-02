@@ -1,5 +1,7 @@
 /** Independent fixed-grid oracles for heterogeneous EQMOM transport. */
+#include "equations/EqmomBetaReduction.hh"
 #include "solvers/details/LowMachEqmomTransport.hh"
+#include "solvers/unitTests/EqmomV3HandoffFixtures.hh"
 #include "utils/CompensatedSum.hh"
 #include "utils/testing_environment.hh"
 
@@ -16,6 +18,7 @@
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace SimpleFluid::Reacting::eqmom_transport_detail
@@ -95,7 +98,8 @@ struct Problem
     Face carrier;
     EqmomTransportFieldState fields;
 
-    Problem(std::shared_ptr<Mesh> mesh_, std::vector<EqmomSegmentSpec> specs, bool nonlinear = false)
+    Problem(std::shared_ptr<Mesh> mesh_, std::vector<EqmomSegmentSpec> specs, bool nonlinear = false,
+        EqmomClosureVersions versions = {})
         : mesh(std::move(mesh_)), carrier(mesh, 0., "eqmom_test_oriented_carrier_flux")
     {
         const auto catalog = std::make_shared<const SpeciesCatalog>(
@@ -106,7 +110,7 @@ struct Problem
                                                                      : EqmomUpperBoundaryPolicy::Unbounded;
         fields.schema = std::make_shared<const EqmomPopulationSchema>(catalog, catalog->fingerprint(),
             "test EQMOM family", Flow::PhaseRoleDescriptor{Flow::PhaseRole::DispersedGas, "test EQMOM family"}, 1.,
-            std::vector<EqmomMassFraction>{{47, 1.}}, std::move(specs), lower, upper);
+            std::vector<EqmomMassFraction>{{47, 1.}}, std::move(specs), lower, upper, versions);
         constexpr ThermodynamicBounds bounds{.5, 8., 4., 16.};
         if (nonlinear)
         {
@@ -337,6 +341,135 @@ TEST(LowMachEqmomTransportTest, AllSchemesConserveMixedDirectionalPacketsAndEver
                     EXPECT_NEAR(packet.channels[layout.species_count + k], expected,
                         4096 * std::numeric_limits<double>::epsilon() * expected);
                 }
+            }
+        }
+    }
+}
+
+TEST(LowMachEqmomTransportTest, V3TransportsTargetedBirthAndExplicitReductionWithDirectionalBalances)
+{
+    auto segment = beta(0., 8., 2, 4);
+    segment.coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
+    constexpr double dt = .25, rate = .5, cfl = rate * dt;
+    for (const bool reduced : {false, true})
+    {
+        SCOPED_TRACE(reduced);
+        Problem f(cartesian({0., 1., 2.}), {segment}, false, eqmom_test::centered_versions);
+        check_ownership(*f.mesh, 2, 2);
+        const auto& schema = *f.fields.schema;
+        EqmomPopulationState stock;
+        EqmomExpandedMoments raw;
+        std::vector<double> native;
+        if (reduced)
+        {
+            // Exact-rational rising-factorial mixture, rounded once per order.
+            // Means .6-(1-w)*2^-6 and .6+w*2^-6, w=2^-10, width=.001.
+            const EqmomExpandedMoments original{
+                {1., 0x1.3333333333333p-1, 0x1.70e2c10bb4e9dp-2, 0x1.bb40a581911abp-3, 0x1.0a7b7a95f31f2p-3}};
+            native = {8 * original.moments[3]};
+            const auto proposal = propose_eqmom_mass_preserving_beta1(
+                schema, 1., native, original, 0, EqmomBetaReductionPolicy::qualification());
+            ASSERT_TRUE(proposal.candidate) << static_cast<int>(proposal.receipt.reason);
+            raw = proposal.candidate->expanded;
+            stock = {1., proposal.candidate->compact};
+            EXPECT_NE(raw.moments[4], original.moments[4]);
+        }
+        else
+        {
+            // Uniform local Beta with E[m]=8 E[x^3]=2 kg.
+            const auto source =
+                eqmom_test::targeted_birth_endpoint(schema, 1., 2., {EqmomBetaBirthWidthBasis::AbsoluteLocal, .5});
+            stock = source.population;
+            raw = source.moments;
+            native = source.species.dispersedPopulations.front().amounts;
+            EXPECT_EQ(native, (std::vector<double>{2.}));
+            const std::array uniform{1., .5, 1. / 3., .25, .2};
+            check_block(raw.moments, uniform, 0.);
+        }
+
+        for (const bool reverse : {false, true})
+        {
+            SCOPED_TRACE(reverse);
+            const auto is_donor = [reverse](const Vector& center) { return (center.x < 1.) != reverse; };
+            for (std::size_t c = 0; c < f.fields.cells.size(); ++c)
+            {
+                f.set(c, f.blank());
+                if (is_donor(f.mesh->cell_centroid(static_cast<LO>(c))))
+                {
+                    auto& cell = f.fields.cells[c];
+                    cell.number = stock.number;
+                    cell.shape = stock.shape;
+                    cell.species_moles = native;
+                    cell.internal_energy_J = native[0] * reference_energy;
+                    cell.advected_material_volume_m3 = native[0] * reference_temperature / pressure;
+                    cell.temperature_seed_K = reference_temperature;
+                }
+            }
+            for (const auto face : f.carrier.owned_face_ids())
+                f.flux_between(face, rate, is_donor);
+
+            for (const auto [method, mc, moved] :
+                {std::tuple{Method::Implicit, false, cfl / (1. + cfl)}, std::tuple{Method::Kinetic, false, cfl},
+                    // Realizability-only reconstruction uses the midpoint
+                    // trace in both stages, since the two-cell total is fixed.
+                    std::tuple{Method::Linear, false, .5 * cfl},
+                    // MC pins the trace to the donor-center stock to preserve
+                    // the retained donor's density maximum in each stage.
+                    std::tuple{Method::Linear, true, cfl * (1. - .5 * cfl)}})
+            {
+                SCOPED_TRACE(::testing::Message() << static_cast<int>(method) << ' ' << mc);
+                EqmomLinearOptions linear;
+                if (mc)
+                    linear.limiter = EqmomLinearLimiter::TvdMc;
+                const auto result = f.advance(method, dt, {}, linear);
+                check_conservation(f, result);
+                for (const auto face : f.carrier.owned_face_ids())
+                {
+                    const double flux = f.carrier.owned_value(face);
+                    const auto& receipt = result.owned_faces[f.carrier.owned_row(face)];
+                    for (const bool forward : {false, true})
+                    {
+                        const double fraction = (forward ? flux > 0 : flux < 0) ? moved : 0.;
+                        const auto& packet = forward ? receipt.forward : receipt.backward;
+                        // The MC retained-density guard acts on the donor
+                        // stock scale. The idle direction has exact zero.
+                        const double tolerance = fraction > 0. ? 3e-12 : 0.;
+                        EXPECT_NEAR(packet.mass_kg, fraction * native[0], tolerance * native[0]);
+                        EXPECT_NEAR(packet.channels[0], fraction * native[0], tolerance * native[0]);
+                        for (std::size_t k = 0; k < raw.moments.size(); ++k)
+                            EXPECT_NEAR(packet.channels[1 + k], fraction * raw.moments[k], tolerance * raw.moments[k]);
+                    }
+                }
+                for (std::size_t c = 0; c < result.state.cells.size(); ++c)
+                {
+                    const auto& cell = result.state.cells[c];
+                    const bool donor = is_donor(f.mesh->cell_centroid(static_cast<LO>(c)));
+                    const double fraction = donor ? 1. - moved : moved;
+                    const auto actual = eqmom_unpack_moments(schema, cell.number, cell.species_moles, cell.shape);
+                    EXPECT_EQ(invert_eqmom_segment(schema, 0, actual.moments).status, EqmomInversionStatus::OneKernel);
+                    EXPECT_NEAR(cell.species_moles[0], fraction * native[0], 3e-12 * native[0]);
+                    for (std::size_t k = 0; k < raw.moments.size(); ++k)
+                        EXPECT_NEAR(actual.moments[k], fraction * raw.moments[k], 3e-12 * raw.moments[k]);
+                }
+
+                // Corrupt only the owner's input. All ranks, including empty
+                // owners, must reject before returning a transport result.
+                const auto accepted = f.fields.cells;
+                const bool reject_here = f.mesh->owned_cell_map()->getComm()->getRank() == 0;
+                if (reject_here)
+                    f.fields.cells.at(0).shape.omitted_mass_moment_segment = 1;
+                EXPECT_ANY_THROW((void) f.advance(method, dt, {}, linear));
+                for (std::size_t c = 0; c < accepted.size(); ++c)
+                {
+                    const auto& cell = f.fields.cells[c];
+                    EXPECT_EQ(cell.number, accepted[c].number);
+                    EXPECT_EQ(cell.species_moles, accepted[c].species_moles);
+                    EXPECT_EQ(cell.shape.extra_scalars, accepted[c].shape.extra_scalars);
+                    EXPECT_EQ(cell.shape.omitted_mass_moment_segment,
+                        reject_here && c == 0 ? 1u : accepted[c].shape.omitted_mass_moment_segment);
+                    EXPECT_EQ(cell.internal_energy_J, accepted[c].internal_energy_J);
+                }
+                f.fields.cells = accepted;
             }
         }
     }

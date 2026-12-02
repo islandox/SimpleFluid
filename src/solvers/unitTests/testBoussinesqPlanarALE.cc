@@ -27,6 +27,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <filesystem>
 #include <fstream>
 #include <iomanip>
@@ -4159,6 +4160,14 @@ TEST(BoussinesqSpeciesPlanarALETest, EqmomMassTargetedNucleationUsesTheActualCel
     auto& gas = *coupling.find_reacting_gas_model();
     coupling.step();
     const auto& comm = *configured.mesh->owned_cell_map()->getComm();
+    if (const char* required = std::getenv("SIMPLEFLUID_BOUSS_EQMOM_RANKS"))
+        EXPECT_EQ(comm.getSize(), std::stoi(required));
+    const int local_empty = configured.mesh->num_owned_cells() == 0 ? 1 : 0;
+    int empty_owners = 0;
+    Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, 1, &local_empty, &empty_owners);
+    EXPECT_GE(empty_owners, std::max(0, comm.getSize() - 2));
+    testing::Test::RecordProperty("actual_mpi_ranks", comm.getSize());
+    testing::Test::RecordProperty("empty_owners", empty_owners);
     const int local_callbacks = callbacks > 0 ? 1 : 0;
     int any_callbacks = 0;
     Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &local_callbacks, &any_callbacks);

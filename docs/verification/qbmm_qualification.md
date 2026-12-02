@@ -29,6 +29,12 @@ This contract defines the numerical oracles, convergence gates, and distributed 
 - **Checkpoint & Portable Restart Parity:** Verify uninterrupted continuation vs. in-memory `checkpoint()`/`restore()` vs. fresh-process `serialize_qbmm_restart()`/`restore_qbmm_restart()` across supported versions (v5–v13), and maintain legacy wire-format continuation regressions.
 - **Negative-Control Rejections:** Verify collective rejection (preserving accepted state and prior compatible previews intact) for corrupted shards, schema/catalog/limiter/acceleration/EOS-identity mismatches, transverse slip on cylindrical `KineticEuler`, and v12 archives loaded into v13 EQMOM receivers.
 
+## Phase 4 Strict EQMOM Coverage
+
+The focused serial and registered MPI-2/MPI-4 fixtures cover the v3 cubic birth and explicit Beta reduction as transport inputs, all four fixed schemes, closed planar work with zero and active capillarity, and the admitted capillary-free planar escape schemes. They check native species, kg, raw orders, retained donors, empty-owner participation, and late one-rank rejection. The Boussinesq cases also exercise the volumetric nucleation callback, the fourth-moment escape oracle, and rollback. Runtime projection remains disabled.
+
+Separate v13 writer and reader fixtures run under the same partition size at one, two, and four ranks. They compare uninterrupted and fresh-process v3 archives and continuation receipts exactly. In-memory restore reproduces the continuation state and receipts with a fresh local geometry epoch. Both legacy-to-centered and centered-to-legacy archive transfers are rejected before mutation. These tests qualify the supplied discrete cases and leave `closure_validated = false`.
+
 ---
 
 **Related Contracts:** [QBMM/EQMOM Kernel](../architecture/qbmm_kernel.md) · [Transport & Coupling](../architecture/qbmm_transport_and_coupling.md) · [Restart & Reporting](../architecture/qbmm_restart_and_reporting.md) · [Modeling Specification](../modeling/qbmm_reacting_bubbles.md)
