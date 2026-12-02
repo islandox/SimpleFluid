@@ -963,6 +963,51 @@ TEST(EqmomCoordinateCapillaryTest, CubicAndMixedZeroTensionGeometryMatchesAnalyt
     testing::Test::RecordProperty("max_capillary_fd_tangent_relative_error", tangent.str());
 }
 
+TEST(EqmomTargetedBirthThermalReplayTest, BroadenedBirthReplaysChronologicallyWithCapillaryPressure)
+{
+    using namespace replay_reference;
+    const Case c(true);
+    constexpr double target = 1.375 * xscale;
+    CellSpeciesState stocks(*c.catalog);
+    stocks.dispersedPopulations.push_back({c.schema.population(), {0.}});
+    stocks.set_amount(*c.catalog, 1, SpeciesPhase::Dissolved, 8. * xscale / molecular_weight);
+    const std::vector<double> native{0.};
+    const EqmomPopulationState empty{0., eqmom_initialize_monodisperse(c.schema, 0., native)};
+    auto initial = eqmom_unpack_moments(c.schema, 0., native, empty.shape);
+    auto initial_rule = build_eqmom_quadrature(c.schema, initial, invert_eqmom_moments(c.schema, initial));
+
+    EqmomEventBatch events;
+    events.family_fingerprint = c.schema.fingerprint();
+    events.step_id = 91;
+    events.duration_s = 1.;
+    events.birth_kernels = {make_eqmom_beta_birth_for_mean_mass(c.schema, 1., target,
+        {EqmomBetaBirthWidthBasis::FractionOfNearestEndpointDistance, .01}, EqmomPhaseExchange::Dissolved)};
+    const auto update = advance_eqmom_population_substepped(c.schema, stocks, empty, events);
+    ASSERT_TRUE(update.accepted()) << update.diagnostic;
+    ASSERT_EQ(update.replay.size(), 2u);
+    EXPECT_TRUE(update.replay.front()->predecessor_samples.empty());
+    EXPECT_EQ(update.replay.back()->predecessor_samples.size(), 3u);
+    EXPECT_EQ(update.replay.back()->start_time_s, .5);
+    const auto& endpoint = *update.endpoint;
+    const Plan plan{{0., native, std::move(initial), std::move(initial_rule)},
+        {endpoint.population.number, dispersed(c, endpoint.species), endpoint.moments, endpoint.quadrature},
+        update.replay};
+    const auto replay = evaluate(c, plan, p0);
+    ASSERT_EQ(replay.anchors.size(), 2u);
+    EXPECT_EQ(endpoint.population.number, 1.);
+    near(replay.final.family.total_mass_kg, target);
+    near(replay.final.phases[0].moles[0] * molecular_weight, 8. * xscale - target);
+
+    Sum capillary_volume;
+    for (const auto& sample : endpoint.quadrature.points)
+    {
+        const auto reference = bubble(sample.physical_mass_kg, replay.final.temperature_K, p0, 0.);
+        EXPECT_GT(reference.q, p0);
+        capillary_volume += sample.weight * reference.volume;
+    }
+    near(replay.final.family.total_volume_m3, capillary_volume.value());
+}
+
 TEST(EqmomCoordinateThermalReplayTest, MixedChronologicalCrossingReconcilesEnergyAndRejectsChangedAllocations)
 {
     using namespace replay_reference;

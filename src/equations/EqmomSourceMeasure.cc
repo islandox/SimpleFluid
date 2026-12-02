@@ -431,16 +431,16 @@ std::vector<MeasureNode> positive_rule(EqmomKernelKind kind, const EqmomPrimaryC
         const double deviation = kernel.beta ? std::sqrt(mean * (1 - mean)) * std::sqrt(width / (1 + width))
                                              : std::sqrt(mean) * std::sqrt(width);
         std::vector<double> cuts{lo, hi};
-        for (const double offset : {-8.0, -2.0, 0.0, 2.0, 8.0})
+        const auto insert_cut = [&](double offset)
         {
             const double cut = std::fma(offset, deviation, mean);
             if (lo < cut && cut < hi)
                 cuts.push_back(cut);
-        }
+        };
+        for (const double offset : {-8.0, -2.0, 0.0, 2.0, 8.0})
+            insert_cut(offset);
         if (!kernel.beta && lo < width && width < hi)
             cuts.push_back(width);
-        std::ranges::sort(cuts);
-        cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
 
         constexpr double epsilon = std::numeric_limits<double>::epsilon();
         const double tolerance = std::ldexp(4e-12, -static_cast<int>(refinement));
@@ -451,23 +451,41 @@ std::vector<MeasureNode> positive_rule(EqmomKernelKind kind, const EqmomPrimaryC
         const double coordinate_roundoff = deviation > 0 ? 8 * epsilon * std::max(1., mean / deviation) : 8 * epsilon;
         const unsigned subdivisions = 1u << refinement;
         std::vector<MeasureNode> nodes;
-        for (std::size_t i = 1; i < cuts.size(); ++i)
+        const auto integrate = [&]
         {
-            const Panel panel{
-                kernel, cuts[i - 1], cuts[i], std::max(width, deviation), cluster_upper && i + 1 == cuts.size()};
-            for (unsigned j = 0; j < subdivisions; ++j)
+            std::ranges::sort(cuts);
+            cuts.erase(std::unique(cuts.begin(), cuts.end()), cuts.end());
+            nodes.clear();
+            for (std::size_t i = 1; i < cuts.size(); ++i)
             {
-                const double left = static_cast<double>(j) / subdivisions;
-                const double right = static_cast<double>(j + 1) / subdivisions;
-                const auto whole = evaluate_panel(panel, left, right, component.weight, nullptr);
-                append_panel(panel, left, right, component.weight, whole, reference,
-                    tolerance / (static_cast<double>(cuts.size()) * subdivisions), coordinate_roundoff, 24, nodes);
+                const Panel panel{
+                    kernel, cuts[i - 1], cuts[i], std::max(width, deviation), cluster_upper && i + 1 == cuts.size()};
+                for (unsigned j = 0; j < subdivisions; ++j)
+                {
+                    const double left = static_cast<double>(j) / subdivisions;
+                    const double right = static_cast<double>(j + 1) / subdivisions;
+                    const auto whole = evaluate_panel(panel, left, right, component.weight, nullptr);
+                    append_panel(panel, left, right, component.weight, whole, reference,
+                        tolerance / (static_cast<double>(cuts.size()) * subdivisions), coordinate_roundoff, 24, nodes);
+                }
             }
+            Sums sums;
+            for (const auto& node : nodes)
+                add_moments(sums, node.local, node.weight);
+            return moments(sums);
+        };
+        auto raw = integrate();
+        if (kernel.beta && kernel.a >= 1 && kernel.b >= 1 && !converged(raw, reference, reference, tolerance * 8))
+        {
+            // For a narrow skewed Beta, both rules on a long outer panel
+            // can miss the same tail just beyond eight deviations. Resolve
+            // that tail before retrying the unchanged analytic certificate.
+            const auto original_cuts = cuts.size();
+            for (const double offset : {-32., -16., 16., 32.})
+                insert_cut(offset);
+            if (cuts.size() > original_cuts)
+                raw = integrate();
         }
-        Sums sums;
-        for (const auto& node : nodes)
-            add_moments(sums, node.local, node.weight);
-        const auto raw = moments(sums);
         if (!converged(raw, reference, reference, tolerance * 8))
             throw std::invalid_argument("EQMOM positive rule failed restricted-moment reproduction.");
         match_native_moments(nodes, reference, raw, coordinate);
