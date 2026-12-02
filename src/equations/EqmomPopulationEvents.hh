@@ -47,7 +47,7 @@ struct EqmomAffineGrowth
 
 struct EqmomGrowthLaw
 {
-    /// dx/dt at physical mass, regime tag, and absolute time. Supply either this or the affine table.
+    /// Physical mass rate dm/dt in kg/s at mass in kg, regime tag, and absolute time.
     std::function<double(double, std::uint32_t, double)> rate;
     std::vector<EqmomAffineGrowth> affine;
     std::vector<double> time_breaks_s;     ///< Jump or reversal times of the general law.
@@ -138,7 +138,8 @@ struct EqmomInterfaceReceipt
 {
     std::size_t right_segment = 0;
     double boundary_mass_kg = 0, forward_count = 0, backward_count = 0, net_count = 0;
-    std::array<double, 5> scaled_moments{};
+    std::array<double, 5> scaled_moments{}; ///< Net count times physical (m_cut / m_ref)^k.
+    // Left at x=1 and right at x=0, each with its own stored moment width.
     std::vector<double> left_incidence, right_incidence;
 };
 

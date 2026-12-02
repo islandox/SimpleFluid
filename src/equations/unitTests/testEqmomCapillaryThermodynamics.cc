@@ -4,6 +4,7 @@
 #include "equations/EqmomCapillaryThermodynamics.hh"
 #include "equations/EqmomThermalReplay.hh"
 #include "equations/PressureConditionedThermal.hh"
+#include "equations/details/EqmomSourceKernel.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <gtest/gtest.h>
@@ -860,4 +861,188 @@ TEST(EqmomThermalReplayTest, LowerTerminalRedistributesOnlyTheSurvivingTerminalM
     near(removed.value(), 1.5 * xscale / molecular_weight);
 }
 } // namespace replay_reference
+} // namespace SimpleFluid::Reacting
+
+namespace SimpleFluid::Reacting
+{
+namespace
+{
+TEST(EqmomCoordinateCapillaryTest, CubicAndMixedZeroTensionGeometryMatchesAnalyticMassAndRootArea)
+{
+    using namespace family_reference;
+    namespace kernel = eqmom_kernel_detail;
+    using Kind = kernel::EqmomCoordinateKind;
+    const Population material(8);
+    const auto gas = gas_eos(material, 0.);
+    SurfaceTensionLaw zero{"zero", 1, 250., 480., false, [](double) { return SurfaceTensionPoint{0., 0.}; }};
+    for (const auto right : {Kind::CubeRootPhysicalMass, Kind::PhysicalMass})
+    {
+        SCOPED_TRACE(static_cast<int>(right));
+        const bool cube = right == Kind::CubeRootPhysicalMass;
+        const EqmomPopulationSchema schema{material.species, material.species->fingerprint(), "bubbles", GasBinding{},
+            mass_scale, {{7, 1.}},
+            {{mass_scale / 8, 8 * mass_scale, EqmomKernelKind::Beta, 2, 3, 0},
+                {8 * mass_scale, 64 * mass_scale, EqmomKernelKind::Beta, cube ? 2u : 1u, cube ? 3u : 24u, 1}},
+            EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::FiniteOutletRequired};
+        const std::array kinds{Kind::CubeRootPhysicalMass, right};
+        const kernel::KernelSchema coordinate{schema, kinds};
+        const double left_count = count_scale, right_count = count_scale / 64;
+        EqmomExpandedMoments moments;
+        for (const auto [count, width] : {std::pair{left_count, 5u}, std::pair{right_count, cube ? 5u : 3u}})
+            for (unsigned k = 0; k < width; ++k)
+                moments.moments.push_back(count / (k + 1));
+
+        // Left uniform root abscissae span [1/2,2]; the right is either
+        // uniform on roots [2,4] or uniform in kg on [8,64].
+        const double count = left_count + right_count;
+        const double left_mass = left_count * (85. / 32) * mass_scale;
+        const double right_mass = right_count * (cube ? 30. : 36.) * mass_scale;
+        const std::array moles{(left_mass + right_mass) / molar_mass};
+        const auto fit = invert_moments(coordinate, moments);
+        ASSERT_TRUE(fit.valid());
+        const auto rule = build_quadrature(coordinate, moments, fit);
+        const auto solve = [&](const SurfaceTensionLaw& law, double p, double t)
+        { return solve_capillary_family(coordinate, count, moles, moments, rule, gas, law, t, p); };
+
+        const auto common = solve(zero, reference_p, reference_T);
+        const double rho = reference_p / (R * reference_T);
+        const auto area_scale = std::cbrt(36 * pi) * std::pow(mass_scale / rho, 2. / 3);
+        const double left_area = area_scale * left_count * (7. / 4);
+        const double right_area = area_scale * right_count * (cube ? 28. / 3 : (3. / 5) * (1024. - 32.) / 56.);
+        const double expected_volume = (left_mass + right_mass) / rho;
+        near_fraction(common.total_volume_m3, expected_volume, 2e-12);
+        near_fraction(common.total_area_m2, left_area + right_area, 2e-12);
+        near_fraction(common.segments[0].total_mass_kg, left_mass, 2e-12);
+        near_fraction(common.segments[1].total_mass_kg, right_mass, 2e-12);
+        const auto geometry = capillary_geometry(coordinate, common, 1.);
+        near_fraction(geometry.d32, 6 * expected_volume / (left_area + right_area), 2e-12);
+
+        constexpr double sigma = .02, sigma_T = -5e-5;
+        const SurfaceTensionLaw law{"coordinate-linear", 1, 250., 480., false,
+            [](double t) { return SurfaceTensionPoint{std::fma(sigma_T, t - reference_T, sigma), sigma_T}; }};
+        const auto curved = solve(law, reference_p, reference_T);
+        for (const auto& point : curved.points)
+        {
+            const auto ref = radius_cubic(point.sample.physical_mass_kg, reference_T, reference_p, sigma, sigma_T, 0.);
+            near_fraction(point.node.radius_m, ref.r);
+            near_fraction(point.node.absolute_pressure_pa, ref.q);
+        }
+
+        // The centered p and T differences should show second-order decay
+        // before rounding dominates. Compare the finest step to the tangent.
+        for (const bool pressure : {true, false})
+        {
+            const double exact = pressure ? curved.dtotal_volume_dp_l : curved.dtotal_volume_dT;
+            std::array<double, 3> errors{};
+            for (unsigned i = 0; i < errors.size(); ++i)
+            {
+                const double h = std::ldexp(pressure ? 800. : 8., -static_cast<int>(i));
+                const double dp = pressure ? h : 0., dt = pressure ? 0. : h;
+                const auto plus = solve(law, reference_p + dp, reference_T + dt);
+                const auto minus = solve(law, reference_p - dp, reference_T - dt);
+                const double derivative = (plus.total_volume_m3 - minus.total_volume_m3) / (2 * h);
+                errors[i] = std::abs(derivative - exact) / std::abs(exact);
+            }
+            EXPECT_LT(errors[1], .5 * errors[0]);
+            EXPECT_LT(errors[2], .5 * errors[1]);
+            EXPECT_LT(errors[2], 2e-5);
+        }
+    }
+}
+
+TEST(EqmomCoordinateThermalReplayTest, MixedChronologicalCrossingReconcilesEnergyAndRejectsChangedAllocations)
+{
+    using namespace replay_reference;
+    namespace kernel = eqmom_kernel_detail;
+    using Kind = kernel::EqmomCoordinateKind;
+    const Case c;
+    constexpr std::array kinds{Kind::PhysicalMass, Kind::CubeRootPhysicalMass};
+    const kernel::KernelSchema coordinate{c.schema, kinds};
+    constexpr double original_mass = 1.5 * xscale, final_mass = 25. * xscale, liquid_kg = 64. * xscale;
+    CellSpeciesState species(*c.catalog);
+    std::vector<double> native{original_mass / molecular_weight};
+    species.dispersedPopulations.push_back({c.schema.population(), native});
+    species.set_amount(*c.catalog, 1, SpeciesPhase::Dissolved, liquid_kg / molecular_weight);
+    const EqmomPopulationState original{1., initialize_monodisperse(coordinate, 1., native)};
+    auto moments = unpack_moments(coordinate, 1., native, original.shape);
+    auto rule = build_quadrature(coordinate, moments, invert_moments(coordinate, moments));
+
+    EqmomEventBatch batch;
+    batch.family_fingerprint = coordinate.fingerprint();
+    batch.step_id = 11;
+    batch.duration_s = 1.;
+    batch.growth.emplace();
+    batch.growth->affine = {{11, 0., final_mass - original_mass, 0.}, {22, 0., final_mass - original_mass, 0.}};
+    const auto growth = advance_population(coordinate, species, original, batch);
+    ASSERT_TRUE(growth.accepted()) << growth.diagnostic;
+    auto next = *growth.endpoint;
+    batch.growth.reset();
+    batch.start_time_s = 1.;
+    batch.substep_id = 1;
+    const auto stationary = advance_population(coordinate, next.species, next.population, batch);
+    ASSERT_TRUE(stationary.accepted()) << stationary.diagnostic;
+    next = *stationary.endpoint;
+    const Plan plan{{1., native, std::move(moments), std::move(rule)},
+        {next.population.number, dispersed(c, next.species), next.moments, next.quadrature},
+        {growth.replay.front(), stationary.replay.front()}};
+
+    const auto gas_eos = gas(c, 0.);
+    const auto liquid_eos = liquid(c, 0.);
+    const auto gas_h = gas_enthalpy(c, 0.);
+    const auto liquid_h = liquid_enthalpy(c, 0.);
+    const std::array counterparts{EqmomThermalCounterpartBinding{EqmomPhaseExchange::Dissolved, 0, &liquid_h}};
+    EqmomThermalReplayConfig config{c.schema, *gas_eos, c.surface, gas_h, counterparts, {}};
+    config.domain.unbounded_tail_certified = true;
+    const std::array phases{PhaseThermalState{liquid_eos, {liquid_kg / molecular_weight}, p0}};
+    const auto seed = bubble(original_mass, t0, p0, 0.);
+    const double advected = seed.internal_energy + liquid_kg * liquid_energy(t0, p0, 0.);
+    const double volume = seed.volume + liquid_kg * liquid_volume(p0);
+    const auto evaluate_plan = [&](const Plan& replay, double pressure)
+    {
+        const EqmomCellThermalInput input{
+            replay.before.view(), replay.after.view(), phases, replay.substeps, advected, volume};
+        return evaluate_thermal_replay(coordinate, config, input, pressure);
+    };
+    const auto recovered = evaluate_plan(plan, p0);
+    ASSERT_EQ(recovered.anchors.size(), 2u);
+    ASSERT_EQ(recovered.interfaces.size(), 1u);
+    near(recovered.interfaces[0].forward_count, 1.);
+    EXPECT_EQ(recovered.interfaces[0].redistribution_J, 0.);
+    near(recovered.final.family.total_mass_kg, final_mass);
+    near(recovered.final.phases[0].moles[0] * molecular_weight, liquid_kg - (final_mass - original_mass));
+    const double t = recovered.final.temperature_K;
+    const auto target = bubble(final_mass, t, p0, 0.);
+    const double remaining_liquid = liquid_kg - (final_mass - original_mass);
+    const double final_volume = target.volume + remaining_liquid * liquid_volume(p0);
+    const double final_energy = target.internal_energy + remaining_liquid * liquid_energy(t, p0, 0.);
+    near(recovered.final.total_volume_m3, final_volume);
+    near(final_energy + p0 * (final_volume - volume), advected);
+
+    constexpr double dp = 25.;
+    const auto plus = evaluate_plan(plan, p0 + dp);
+    const auto minus = evaluate_plan(plan, p0 - dp);
+    near((minus.final.total_volume_m3 - plus.final.total_volume_m3) / (2 * dp),
+        recovered.final.compressibility_m3_per_Pa, 1e-6);
+
+    Plan altered = plan;
+    auto record = std::make_shared<EqmomSubstepReplayRecord>(*plan.substeps.front());
+    ASSERT_EQ(record->allocations.size(), 1u);
+    record->allocations[0].product_mass_kg += xscale;
+    record->allocations[0].family_mole_change[0] += xscale / molecular_weight;
+    altered.substeps.front() = record;
+    try
+    {
+        (void) evaluate_plan(altered, p0);
+        FAIL() << "Changed physical allocations cannot pass the local moment audit.";
+    }
+    catch (const std::invalid_argument& error)
+    {
+        EXPECT_NE(std::string_view{error.what()}.find("signed local moment ledger"), std::string_view::npos);
+    }
+    record = std::make_shared<EqmomSubstepReplayRecord>(*plan.substeps.front());
+    record->family_fingerprint = c.schema.fingerprint();
+    altered.substeps.front() = record;
+    EXPECT_THROW((void) evaluate_plan(altered, p0), std::invalid_argument);
+}
+} // namespace
 } // namespace SimpleFluid::Reacting

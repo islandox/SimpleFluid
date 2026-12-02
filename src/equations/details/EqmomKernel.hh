@@ -31,6 +31,20 @@ public:
 
     [[nodiscard]] const EqmomPopulationSchema& population() const { return d_population; }
     [[nodiscard]] bool legacy_encoding() const { return d_coordinates.empty(); }
+
+    // Bind private source/replay artifacts to both the physical metadata
+    // and the transported basis. The public schema wire identity stays v1.
+    [[nodiscard]] std::uint64_t fingerprint() const
+    {
+        auto hash = d_population.fingerprint();
+        if (!legacy_encoding())
+        {
+            hash = (hash ^ 2) * 1099511628211ULL;
+            for (const auto& mapping : d_coordinates)
+                hash = (hash ^ static_cast<unsigned>(mapping.cubic())) * 1099511628211ULL;
+        }
+        return hash;
+    }
     [[nodiscard]] EqmomSegmentCoordinate coordinate(std::size_t r) const
     {
         return legacy_encoding() ? EqmomSegmentCoordinate{d_population, r} : d_coordinates[r];
