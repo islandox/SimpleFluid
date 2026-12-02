@@ -1,5 +1,6 @@
 #include "equations/EqmomCharacteristics.hh"
 
+#include "equations/details/EqmomSegmentCoordinate.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <algorithm>
@@ -343,7 +344,7 @@ std::vector<double> preimage_cuts(const EqmomPopulationSchema& schema, const Eqm
 {
     const auto segments = schema.segments();
     const auto& donor = segments[source_segment];
-    const double width = schema.segment_width_kg(source_segment);
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, source_segment};
     const double end = start + duration;
     std::vector<double> cuts;
     auto add_preimage = [&](std::size_t segment, double mass, double time)
@@ -366,7 +367,7 @@ std::vector<double> preimage_cuts(const EqmomPopulationSchema& schema, const Eqm
             }
         }
         if (initial.mass > donor.lower_mass_kg && initial.mass < donor.upper_mass_kg)
-            cuts.push_back((initial.mass - donor.lower_mass_kg) / width);
+            cuts.push_back(coordinate.physical_mass_kg_to_local(initial.mass));
     };
 
     auto add_boundary = [&](std::size_t right, double mass, double begin, double time)

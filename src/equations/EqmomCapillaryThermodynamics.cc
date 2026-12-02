@@ -1,5 +1,6 @@
 #include "equations/EqmomCapillaryThermodynamics.hh"
 
+#include "equations/details/EqmomSegmentCoordinate.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <algorithm>
@@ -253,7 +254,7 @@ EqmomCapillaryFamilyState evaluate_family(const EqmomPopulationSchema& schema, d
         }
         const auto block = moments.segment(schema, r);
         segment.total_count = block[0];
-        segment.total_mass_kg = std::fma(schema.segment_width_kg(r), block[1], bounds.lower_mass_kg * block[0]);
+        segment.total_mass_kg = eqmom_coordinate_detail::EqmomSegmentCoordinate{schema, r}.segment_mass_kg(block);
         if (!positive(segment.total_mass_kg))
             throw std::invalid_argument("EQMOM segment mass is unrepresentable.");
         result.continuous = result.continuous || segment.continuous;
