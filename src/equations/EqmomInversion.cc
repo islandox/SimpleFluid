@@ -1,5 +1,6 @@
 #include "equations/EqmomMoments.hh"
 
+#include "equations/details/EqmomCenteredInversion.hh"
 #include "equations/details/EqmomSegmentCoordinate.hh"
 #include "utils/CompensatedSum.hh"
 
@@ -786,12 +787,28 @@ EqmomSegmentInversion invert(const EqmomPopulationSchema& schema, std::size_t r,
     for (std::size_t k = 1; k < input.size(); ++k)
         if (!std::isfinite(c.normalized[k]) || (input[k] > 0 && !(c.normalized[k] > 0)))
             return rejected(IllConditioned);
+    if (schema.closure_versions().inversion == 3)
+        return eqmom_inversion_detail::invert_centered(schema, r, input, c.exponent);
     if constexpr (Nodes == 1)
         return invert_one<Kernel>(schema, r, c, input.size());
     else
         return invert_two<Kernel>(schema, r, c);
 }
 } // namespace
+
+EqmomSegmentInversion eqmom_inversion_detail::certify_centered(const EqmomPopulationSchema& schema, std::size_t r,
+    std::span<const double> input, const PrimaryFit& fit, EqmomInversionStatus status)
+{
+    const auto c = coordinates(input);
+    const Fit scaled{{std::scalbn(fit.means[0], -c.exponent), std::scalbn(fit.means[1], -c.exponent)}, fit.fractions,
+        fit.size, std::scalbn(fit.width, -c.exponent)};
+    if ((fit.width > 0 && !(scaled.width > 0)) || (fit.means[0] != 0 && scaled.means[0] == 0) ||
+        (fit.means[1] != 0 && scaled.means[1] == 0))
+        return rejected(IllConditioned);
+    return schema.segments()[r].kernel == EqmomKernelKind::Beta
+               ? certify<EqmomKernelKind::Beta>(schema, r, c, input.size(), scaled, status)
+               : certify<EqmomKernelKind::ShiftedGamma>(schema, r, c, input.size(), scaled, status);
+}
 
 EqmomSegmentInversion invert_eqmom_segment(
     const EqmomPopulationSchema& schema, std::size_t r, std::span<const double> moments)

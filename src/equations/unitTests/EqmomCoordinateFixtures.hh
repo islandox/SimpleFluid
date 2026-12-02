@@ -2,12 +2,13 @@
 
 #include "equations/EqmomPopulationSchema.hh"
 
+#include <optional>
 #include <stdexcept>
 
 namespace SimpleFluid::Reacting::eqmom_test
 {
-inline EqmomPopulationSchema with_coordinates(
-    const EqmomPopulationSchema& base, std::span<const EqmomCoordinateKind> coordinates)
+inline EqmomPopulationSchema with_coordinates(const EqmomPopulationSchema& base,
+    std::span<const EqmomCoordinateKind> coordinates, std::optional<EqmomClosureVersions> versions = std::nullopt)
 {
     struct Phase
     {
@@ -28,6 +29,7 @@ inline EqmomPopulationSchema with_coordinates(
         fractions.push_back({base.catalog().species()[s].id, base.mass_fractions()[s]});
     return {std::make_shared<const SpeciesCatalog>(base.catalog()), base.catalog_fingerprint(), base.population(),
         Phase{Phase::Role::DispersedGas, base.population()}, base.mass_scale_kg(), std::move(fractions),
-        std::move(specs), base.lower_boundary_policy(), base.upper_boundary_policy()};
+        std::move(specs), base.lower_boundary_policy(), base.upper_boundary_policy(),
+        versions.value_or(base.closure_versions())};
 }
 } // namespace SimpleFluid::Reacting::eqmom_test

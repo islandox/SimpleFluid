@@ -57,6 +57,7 @@ struct EqmomSegmentSpec
 
 struct EqmomClosureVersions
 {
+    // Inversion 3 opts into strict centered inversion. The default preserves legacy continuation.
     std::uint32_t inversion = 2, quadrature = 2, packing = 2;
 };
 

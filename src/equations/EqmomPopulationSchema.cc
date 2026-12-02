@@ -145,7 +145,7 @@ EqmomPopulationSchema::EqmomPopulationSchema(std::shared_ptr<const SpeciesCatalo
     require(dispersed_phase && !d_population.empty() && d_population == phase_identity,
         "An EQMOM family requires a matching named dispersed gas phase.");
     require(std::isfinite(d_mass_scale) && d_mass_scale > 0, "Invalid EQMOM mass scale.");
-    require(versions.inversion == 2 && versions.quadrature == 2 && versions.packing == 2,
+    require((versions.inversion == 2 || versions.inversion == 3) && versions.quadrature == 2 && versions.packing == 2,
         "Unknown EQMOM closure policy version.");
 
     const auto& species = d_catalog->species();
