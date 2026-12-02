@@ -1935,5 +1935,106 @@ the accepted impulse interval. Raw face receipts are available on a live
 accepted step. Portable restart retains the state and the interval diagnostics
 needed for continuation.
 
-The EQMOM facade has its own [planar kinetic and absorbing-cap contract](low_mach_reacting_flow.md#kinetic-euler-in-prescribed-eqmom-ale).
-Its portable v12 payload and size-resolved cap receipts belong to that facade.
+## Piecewise EQMOM
+
+`EqmomPopulationSchema` binds one fixed-composition dispersed family to an
+ordered partition in physical kg. Finite segments use Beta kernels. An
+unbounded final segment uses ShiftedGamma. Each internal cut belongs to its
+right segment. A positive lower minimum may own an atom, while an open zero
+endpoint excludes massless bubbles. A finite upper cap requires an outlet.
+
+### Coordinates and native stock
+
+Each `EqmomSegmentSpec` selects its own `EqmomCoordinateKind`. The default
+`PhysicalMass` uses one or two primary nodes and $m=m_l+a x$, with
+$a=m_u-m_l$ for Beta and $a=\texttt{mass\_scale\_kg}$ for the tail.
+`CubeRootPhysicalMass` requires two primary nodes. It uses
+$s=m^{1/3}=b+a x$ with $b=m_l^{1/3}$ and
+$a=m_u^{1/3}-b$ for Beta or $a=\texttt{mass\_scale\_kg}^{1/3}$ for the
+tail. The secondary order satisfies $N<q\leq64$, so cubic segments have
+$q\geq3$. Local support is $[0,1)$ for Beta and $[0,\infty)$ for the
+tail. The mass limits, ownership queries, and reference mass retain their kg
+units. Coordinate origin and width queries use the selected basis.
+
+The cubic map brackets the cube root using a binary-scaled cube residual.
+Its width and inverse use differences of cubes, including
+$$
+s-b=\frac{m-m_l}{s^2+s b+b^2}.
+$$
+The forward map evaluates the increment about the stored lower kg endpoint.
+Both finite endpoints map to their canonical kg values. A strict interior
+coordinate that rounds onto a cut, unresolved coordinate width, or collapsed
+physical nodes cannot be published.
+
+For segment $r$, $M_{r,k}=\int_r x^k\,dN$ for $0\leq k<W_r=2N_r+1$.
+The kg functional $B_r$ is
+$$
+B_r =
+\begin{cases}
+m_l M_{r,0}+a M_{r,1}, & \text{physical mass},\\
+m_l M_{r,0}+3b^2a M_{r,1}+3ba^2 M_{r,2}+a^3 M_{r,3}, & \text{cube-root mass}.
+\end{cases}
+$$
+Native count and catalog-ordered species moles remain authoritative.
+Their identities are $N=\sum_r M_{r,0}$ and
+$G=\sum_j n_j\mathcal W_j=\sum_r B_r$, with species molar masses
+$\mathcal W_j$. Binary-scaled products and compensated sums preserve these
+identities within the admission budgets even when an isolated coefficient
+product is outside binary64 kg range.
+
+### Compact shape and closure certificates
+
+Let $p_r=1$ for physical mass and $p_r=3$ for cube-root mass. The compact
+vector has exactly $(\sum_r W_r)-2$ raw doubles in three groups.
+
+1. For each segment in ordinal order, append local moments in ascending order
+   excluding zero and $p_r$.
+2. Append the counts for every segment except `omitted_count_segment`.
+3. Append the raw order-$p_r$ moments except in `omitted_mass_moment_segment`.
+
+The preferred pivots are largest count and largest leading kg contribution,
+with ordinal tie breaks. Recovery works directly from the species products and
+a kg residual about the omitted count segment's lower boundary. Each candidate
+passes a propagated resolution check and a componentwise $256\epsilon$
+pack round trip. Another pivot pair can encode the same state when it passes
+those same checks. A negative or unresolved residual rejects.
+
+For an occupied segment the inversion scales the normalized local moments
+$h_k=M_k/M_0$. The five-moment Beta path checks bounded-support localizers.
+ShiftedGamma checks that $(h_3,h_4)$ lies in the range of the shifted
+localizer with rows $(h_1,h_2)$ and $(h_2,h_3)$ when that localizer is
+singular. The two-node solve encloses width roots within their variance
+limit, checks support over the candidate intervals, and rejects unresolved
+or distinct admissible widths. The canonical `OneKernel` and zero-width
+states require their full forward certificates. Primary components are
+ordered by local mean and mapped abscissa. For a continuous component,
+`physical_mean_kg` is the expectation of the kg polynomial under the kernel.
+
+The primary forward certificate covers every stored order and kg at
+$512\epsilon$. Secondary Jacobi or Laguerre rules have positive weights
+and certify every stored order and their independent weighted physical kg
+sum at $4096\epsilon$. They supply physical masses to geometry, slip and
+material laws.
+
+### Source, thermodynamic, and archive boundaries
+
+Characteristics trace growth in kg and map cut preimages and final masses
+into the receiving local basis. Restricted source rules match count and kg
+while checking all local moments. Affine projection applies to affine
+physical-to-physical routes and cubic dilations. Nonlinear routes refine the
+mapped output. Coalescence and breakup split their physical cut domains and
+certify destination moments and donor marginals. Film and capillary recovery
+consume the physical samples. Capillary volume, area and derivatives come
+from the per-sample EOS/Laplace solve.
+
+Accepted source records preserve both gross crossing directions. The local
+incidences contract to the same kg mass at a shared cut. Thermal replay
+reconstructs signed local moments from the physical allocations before
+accepting chronological successor stocks and energy/work ledgers.
+
+Canonical schema revision 2 encodes a coordinate tag for each segment and
+binds `EqmomClosureVersions{2,2,2}`. Canonical kg inputs determine the bytes;
+derived roots do not enter the encoding. The
+[solver and restart contract](low_mach_reacting_flow.md#eqmom-restart-and-migration)
+uses EQMOM archive v13 and rejects v12 before receiver mutation. Rebuild
+compiled C++ consumers with the revision-2 schema and shape layouts.

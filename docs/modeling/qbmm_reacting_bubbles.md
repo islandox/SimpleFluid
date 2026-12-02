@@ -26,7 +26,38 @@ The principal outputs are conservative species inventories, phase masses and occ
 
 Three decisions remain separate: the population representation, the flow/thermodynamic backend, and the physical closures. Selecting QMOM changes the first. It does not add a gas momentum equation, establish a high-void drag law, or supply reaction and phase-change kinetics.
 
-### 1.2 Existing foundation and proposed increment
+### Sectional EQMOM for wide mass ranges
+
+A sectional EQMOM family can mix physical-mass and cube-root-mass segments.
+The cuts, kinetic laws, transfer laws, and equations of state continue to use
+physical $m$ in kg. A segment describes its number measure in a local
+dimensionless coordinate $x$, obtained by an affine map in $m$ or in
+$s=m^{1/3}$. For a common gas density, $s$ is proportional to bubble
+diameter, and the spherical area is proportional to $s^2$.
+
+A physical-mass segment has $m=m_l+a x$. Its number and mass invariants use
+only $M_0$ and $M_1$, so a modest-span segment can use one primary node
+and three moments to reduce closure and sampling work. It can also use two
+primary nodes and five moments when more shape information is needed.
+
+A cube-root segment uses $s=b+a x$ and $m=(b+a x)^3$. Mass is a cubic
+functional of $M_0,\ldots,M_3$. Two primary nodes and five moments are
+the smallest EQMOM order that retains the cubic mass term through mixing
+and sources. A $10^8$ kg mass ratio gives a root-mass ratio of about
+$464$, which reduces the dynamic range of the powers used in inversion.
+The coordinate still requires resolved width, roots, and native-stock
+reconciliation. A wide-span cubic segment can sit beside modest-span
+three-moment physical-mass segments in the same family.
+
+Both bases preserve number and physical kg on their admitted states. For
+zero surface tension and common gas density, the exact physical volume is
+$G/\rho_g$ and the area is
+$(36\pi)^{1/3}\rho_g^{-2/3}\int s^2\,dN$.
+Positive tension uses a separate physical EOS/Laplace solve for each
+sample. See [the piecewise EQMOM contract](../architecture/qbmm_kernel.md#piecewise-eqmom)
+for closure, compact storage, and boundary ownership.
+
+## 1.2 Existing foundation and proposed increment
 
 **[C]** `Reacting::SpeciesCatalog`, `ReactionMechanism`, and `CellSpeciesState` already provide supplied chemistry, finite extensive species amounts, and named population counts. `MixtureThermodynamics` supplies phase properties. `LowMachMixtureSolver` and `ReactingMixtureCoupler` already own native conservative species, phase internal energy, momentum, pressure/volume closure, and transport-first source coupling. The initial QMOM path extends this flow core. It does not replace it. [C1–C4]
 

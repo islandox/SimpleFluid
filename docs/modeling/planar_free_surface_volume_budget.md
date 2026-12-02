@@ -389,6 +389,15 @@ same carrier-plus-slip donor/flux. On the moving top, only physical transport
 relative to that face is escape. Swept mesh volume is not escaped material.
 The exact accepted packets are transferred once after all supported gates pass.
 
+For [sectional EQMOM](../architecture/qbmm_kernel.md#piecewise-eqmom), each
+cap packet retains the local moment orders of its donor segments. Its
+physical kg is the sum of the linear mass contractions in physical-mass
+segments and the cubic contractions in root-mass segments. This sum
+reconciles with the native species kg in the same directional packet. The
+cap and interior fluxes share one donor reservation. Escape removes the
+certified EOS volume and its associated carried energy and momentum, while
+the headspace or vent receives the accepted species once.
+
 ### Separate boiling approximations
 
 The retained standalone `BoilingSourceModel` uses an explicit fixed-saturation,

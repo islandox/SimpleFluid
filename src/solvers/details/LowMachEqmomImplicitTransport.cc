@@ -344,7 +344,8 @@ SIMPLEFLUID_SOLVERS_LOCAL void finish_implicit(const Mesh& mesh, const Face& car
                 for (const auto& sample : donor.samples)
                     detail::binary64::append_product(measured_mass, sample.point.weight, sample.point.physical_mass_kg);
                 write(i, 7) = measured_mass.value() / buffers.rows[i].volume;
-                (void) certify_eqmom_channels(*fields.schema, layout, amount, measured_mass.value(), 2e-13);
+                (void) certify_eqmom_channels(
+                    *fields.schema, layout, amount, measured_mass.value(), eqmom_implicit_tolerance_ceiling);
                 for (std::size_t j = 0; j < 3; ++j)
                 {
                     write(i, 1 + j) = candidate.velocity.component(j);
@@ -381,7 +382,8 @@ SIMPLEFLUID_SOLVERS_LOCAL void finish_implicit(const Mesh& mesh, const Face& car
                 for (std::size_t k = 0; k < layout.total_channels; ++k)
                     packet.channels[k] = forward ? q(row, k) : -q(row, k);
                 packet.mass_kg = (duration * std::abs(phi)) * trace(donor, 7);
-                (void) certify_eqmom_channels(*fields.schema, layout, packet.channels, packet.mass_kg, 2e-13);
+                (void) certify_eqmom_channels(
+                    *fields.schema, layout, packet.channels, packet.mass_kg, eqmom_implicit_tolerance_ceiling);
                 require(std::isfinite(packet.mass_kg) && std::isfinite(packet.material_volume_m3),
                     "EQMOM implicit physical face receipt is unrepresentable.");
                 for (std::size_t j = 0; j < 3; ++j)
@@ -422,8 +424,8 @@ EqmomTransportResult transport_eqmom_implicit(const Mesh& mesh, const Face& carr
     collective_detail::collective_local_validation(mesh, "EQMOM implicit options",
         [&]
         {
-            require(std::isfinite(options.tolerance) && options.tolerance > 0 && options.tolerance <= 2e-13 &&
-                        options.max_sweeps > 0,
+            require(std::isfinite(options.tolerance) && options.tolerance > 0 &&
+                        options.tolerance <= eqmom_implicit_tolerance_ceiling && options.max_sweeps > 0,
                 "EQMOM implicit sweep tolerance or limit is invalid.");
         });
     collective_detail::require_uniform_value(mesh, options.tolerance, "EQMOM implicit tolerance");

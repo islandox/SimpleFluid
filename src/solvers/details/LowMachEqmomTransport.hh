@@ -34,9 +34,13 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportResult
     std::size_t euler_stages = 0, sweeps = 0, limited_donors = 0, retained_limited_donors = 0, returned_packets = 0;
 };
 
+// Use the same binary64 ceiling for a stored option and an x87 comparison.
+// This is the nearest double to 2e-13.
+inline constexpr double eqmom_implicit_tolerance_ceiling = 0x1.c25c268497682p-43;
+
 struct SIMPLEFLUID_SOLVERS_LOCAL EqmomImplicitOptions
 {
-    double tolerance = 2e-13;
+    double tolerance = eqmom_implicit_tolerance_ceiling;
     std::size_t max_sweeps = 4096;
     bool use_supplied_drift = false; ///< Interpolate the prescribed family drift onto interior faces.
 };
