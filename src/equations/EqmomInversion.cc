@@ -1,5 +1,6 @@
 #include "equations/EqmomMoments.hh"
 
+#include "equations/details/EqmomSegmentCoordinate.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <cmath>
@@ -12,6 +13,7 @@ namespace
 {
 using enum EqmomInversionStatus;
 using Block = std::array<double, 5>;
+using eqmom_coordinate_detail::EqmomSegmentCoordinate;
 using Sum = detail::CompensatedSum<double>;
 constexpr double epsilon = std::numeric_limits<double>::epsilon();
 constexpr double rank_tolerance = 64 * epsilon;
@@ -104,7 +106,7 @@ EqmomSegmentInversion certify(const EqmomPopulationSchema& schema, std::size_t r
         const double local = std::scalbn(fit.means[i], c.exponent);
         if (!(weight > 0) || !std::isfinite(weight) || (fit.means[i] > 0 && !(local > 0)))
             return rejected(IllConditioned);
-        const double mass = std::fma(schema.segment_width_kg(r), local, schema.segments()[r].lower_mass_kg);
+        const double mass = EqmomSegmentCoordinate{schema, r}.local_to_physical_mass_kg(local);
         if (!in_support(schema, r, local, mass, !(width > 0)))
             return rejected(SupportViolation);
         if (i > 0 && !(mass > result.components[i - 1].physical_mean_kg))

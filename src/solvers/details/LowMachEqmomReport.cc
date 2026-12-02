@@ -1,6 +1,7 @@
 #include "solvers/details/LowMachEqmomReport.hh"
 
 #include "equations/CollectiveValidation.hh"
+#include "equations/details/EqmomSegmentCoordinate.hh"
 #include "solvers/details/LowMachEqmomFacade.hh"
 #include "utils/CompensatedSum.hh"
 
@@ -48,7 +49,7 @@ SIMPLEFLUID_SOLVERS_LOCAL Geometry ordinary_geometry(const EqmomPopulationSchema
     auto& observed = result.observed;
     observed.absent = false;
     observed.number_density = moments[0] / volume;
-    observed.mass_kg = std::fma(schema.segment_width_kg(r), moments[1], segment.lower_mass_kg * moments[0]);
+    observed.mass_kg = eqmom_coordinate_detail::EqmomSegmentCoordinate{schema, r}.segment_mass_kg(moments);
     observed.min_quadrature_diameter_m = infinity;
     observed.support_min_mass_kg = continuous ? segment.lower_mass_kg : infinity;
     observed.support_max_mass_kg = continuous ? segment.upper_mass_kg : 0.;

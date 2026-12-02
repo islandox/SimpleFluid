@@ -1,6 +1,7 @@
 #include "equations/EqmomQuadrature.hh"
 
 #include "equations/EqmomPopulationSchema.hh"
+#include "equations/details/EqmomSegmentCoordinate.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <algorithm>
@@ -204,7 +205,7 @@ EqmomQuadratureRule build_eqmom_quadrature(
         const auto& spec = segments[segment];
         const auto& inverted = inversion.segments[segment];
         const bool bounded = spec.kernel == EqmomKernelKind::Beta;
-        const double physical_scale = bounded ? schema.segment_width_kg(segment) : schema.mass_scale_kg();
+        const eqmom_coordinate_detail::EqmomSegmentCoordinate mapping{schema, segment};
         if (inverted.active_components > spec.primary_nodes || inverted.active_components > inverted.components.size())
             throw std::invalid_argument("EQMOM secondary quadrature has an invalid active component count.");
         const bool owns_lower = schema.segment_owns_lower(segment);
@@ -218,7 +219,7 @@ EqmomQuadratureRule build_eqmom_quadrature(
                 second_component_begin = begin;
             const auto append_point = [&](double coordinate, double weight)
             {
-                const auto mass = std::fma(physical_scale, coordinate, spec.lower_mass_kg);
+                const auto mass = mapping.local_to_physical_mass_kg(coordinate);
                 const bool valid_local = std::isfinite(coordinate) &&
                                          (coordinate > 0 || (is_dirac && owns_lower && coordinate == 0)) &&
                                          (!bounded || coordinate < 1);

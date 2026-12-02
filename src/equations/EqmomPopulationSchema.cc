@@ -2,7 +2,7 @@
 
 #include "equations/EqmomMoments.hh"
 #include "equations/QbmmMoments.hh"
-#include "utils/CompensatedSum.hh"
+#include "equations/details/EqmomSegmentCoordinate.hh"
 
 #include <algorithm>
 #include <bit>
@@ -14,7 +14,13 @@ namespace SimpleFluid::Reacting
 {
 namespace
 {
-using Sum = detail::CompensatedSum<double>;
+using eqmom_coordinate_detail::append_native_mass_product;
+using eqmom_coordinate_detail::append_species_mass;
+using eqmom_coordinate_detail::EqmomSegmentCoordinate;
+using eqmom_coordinate_detail::mass_product_ratio;
+using eqmom_coordinate_detail::mass_unit_exponent;
+using eqmom_coordinate_detail::native_mass_above_reference;
+using eqmom_coordinate_detail::Sum;
 constexpr double composition_tolerance = 64 * std::numeric_limits<double>::epsilon();
 constexpr double packing_tolerance = 256 * std::numeric_limits<double>::epsilon();
 
@@ -33,37 +39,6 @@ bool agrees(double lhs, double rhs, double tolerance)
     return !(scale > 0) || std::abs(lhs - rhs) / scale <= tolerance;
 }
 
-// Accumulate physical mass in units of a power of two near x*. This
-// preserves the cancellation of physical boundaries and admits scaled stocks
-// whose intermediate kg/cell products would overflow or underflow.
-int mass_unit_exponent(const EqmomPopulationSchema& schema)
-{
-    int exponent;
-    const double mantissa = std::frexp(schema.mass_scale_kg(), &exponent);
-    return mantissa == 0.5 ? exponent - 1 : exponent;
-}
-
-void add_product(Sum& sum, double a, double b, int unit_exponent)
-{
-    int a_exp, b_exp;
-    const double a_mantissa = std::frexp(a, &a_exp), b_mantissa = std::frexp(b, &b_exp);
-    const int exponent = a_exp + b_exp - unit_exponent;
-    const double product = a_mantissa * b_mantissa;
-    const double leading = std::scalbn(product, exponent);
-    require(std::isfinite(leading) && (std::abs(leading) > 0 || !(std::abs(a) > 0 && std::abs(b) > 0)),
-        "Unrepresentable EQMOM mass product.");
-    sum += leading;
-    sum += std::scalbn(std::fma(a_mantissa, b_mantissa, -product), exponent);
-}
-
-double product_ratio(double a, double b, double c, double divisor, int exponent = 0)
-{
-    int a_exp, b_exp, c_exp, divisor_exp;
-    const double mantissa =
-        std::frexp(a, &a_exp) * std::frexp(b, &b_exp) * std::frexp(c, &c_exp) / std::frexp(divisor, &divisor_exp);
-    return std::scalbn(mantissa, exponent + a_exp + b_exp + c_exp - divisor_exp);
-}
-
 void validate_block(const EqmomPopulationSchema& schema, std::size_t r, std::span<const double> block)
 {
     require(std::ranges::all_of(block, [](double x) { return std::isfinite(x) && x >= 0; }),
@@ -79,34 +54,6 @@ void validate_block(const EqmomPopulationSchema& schema, std::size_t r, std::spa
         require((higher > 0) == shifted, "Inconsistent or unrepresentable EQMOM moment occupancy.");
 }
 
-void add_species_mass(Sum& sum, const EqmomPopulationSchema& schema, std::span<const double> moles, int unit_exponent)
-{
-    const auto& species = schema.catalog().species();
-    for (std::size_t s = 0; s < moles.size(); ++s)
-        add_product(sum, moles[s], species[s].molarMass, unit_exponent);
-}
-
-// Compute the physical residual before division by x*. Keep both the product
-// residuals and the roundoff in differences of widely separated boundaries.
-Sum mass_above_reference(const EqmomPopulationSchema& schema, std::span<const double> moles, double number,
-    double reference, int unit_exponent)
-{
-    Sum residual;
-    add_species_mass(residual, schema, moles, unit_exponent);
-    add_product(residual, -reference, number, unit_exponent);
-    return residual;
-}
-
-void subtract_offset(Sum& residual, double lower, double reference, double count, int unit_exponent)
-{
-    const double difference = lower - reference;
-    const double negative_reference = difference - lower;
-    const double correction = (lower - (difference - negative_reference)) - (reference + negative_reference);
-    add_product(residual, -difference, count, unit_exponent);
-    // The correction is already a roundoff term. Underflow here cannot remove the leading product.
-    residual += product_ratio(-correction, count, 1, 1, -unit_exponent);
-}
-
 void reconcile_native(
     const EqmomPopulationSchema& schema, double number, double mass, const EqmomExpandedMoments& expanded)
 {
@@ -117,11 +64,11 @@ void reconcile_native(
         const auto block = expanded.segment(schema, r);
         validate_block(schema, r, block);
         count_sum += block[0];
-        add_product(mass_sum, schema.segments()[r].lower_mass_kg, block[0], units);
-        add_product(mass_sum, schema.segment_width_kg(r), block[1], units);
+        EqmomSegmentCoordinate{schema, r}.append_mass_to(mass_sum, block, units);
     }
-    require(agrees(number, count_sum.value(), packing_tolerance) &&
-                agrees(mass, product_ratio(mass_sum.value(), 1, 1, schema.mass_scale_kg(), units), packing_tolerance),
+    require(
+        agrees(number, count_sum.value(), packing_tolerance) &&
+            agrees(mass, mass_product_ratio(mass_sum.value(), 1, 1, schema.mass_scale_kg(), units), packing_tolerance),
         "EQMOM moments do not reconcile with native count and species mass.");
 }
 
@@ -235,7 +182,7 @@ EqmomPopulationSchema::EqmomPopulationSchema(std::shared_ptr<const SpeciesCatalo
         require(segment.primary_nodes == 1 || segment.primary_nodes == 2, "EQMOM supports one or two primary nodes.");
         require(segment.quadrature_order > segment.primary_nodes && segment.quadrature_order <= max_quadrature_order,
             "Invalid EQMOM secondary quadrature order.");
-        const double width = bounded ? segment.upper_mass_kg - segment.lower_mass_kg : d_mass_scale;
+        const double width = EqmomSegmentCoordinate::physical_mass_width_kg(segment, d_mass_scale);
         const double scale = width / d_mass_scale;
         const double offset = segment.lower_mass_kg / d_mass_scale;
         require(std::isfinite(width) && std::isfinite(scale) && scale > 0 && std::isfinite(offset) &&
@@ -320,13 +267,13 @@ double EqmomPopulationSchema::scaled_mass_change(std::span<const double> moles) 
             "EQMOM species must be finite and zero for inactive fractions.");
     const int units = mass_unit_exponent(*this);
     Sum total;
-    add_species_mass(total, *this, moles, units);
+    append_species_mass(total, *this, moles, units);
     const double mass = total.value();
-    const double scaled = product_ratio(mass, 1, 1, d_mass_scale, units);
+    const double scaled = mass_product_ratio(mass, 1, 1, d_mass_scale, units);
     require(
         std::isfinite(scaled) && (std::abs(scaled) > 0 || !(std::abs(mass) > 0)), "Unrepresentable EQMOM scaled mass.");
     for (std::size_t s = 0; s < moles.size(); ++s)
-        require(agrees(moles[s], product_ratio(mass, d_fractions[s], 1, d_catalog->species()[s].molarMass, units),
+        require(agrees(moles[s], mass_product_ratio(mass, d_fractions[s], 1, d_catalog->species()[s].molarMass, units),
                     composition_tolerance),
             "EQMOM species packet violates fixed composition.");
     return scaled;
@@ -340,7 +287,7 @@ std::vector<double> EqmomPopulationSchema::species_moles(double scaled_mass) con
     {
         if (d_fractions[s] > 0 && std::abs(scaled_mass) > 0)
         {
-            moles[s] = product_ratio(scaled_mass, d_mass_scale, d_fractions[s], d_catalog->species()[s].molarMass);
+            moles[s] = mass_product_ratio(scaled_mass, d_mass_scale, d_fractions[s], d_catalog->species()[s].molarMass);
             require(std::isfinite(moles[s]) && std::abs(moles[s]) > 0, "Unrepresentable EQMOM mole stock.");
         }
     }
@@ -370,7 +317,7 @@ EqmomExpandedMoments eqmom_unpack_moments(const EqmomPopulationSchema& schema, d
 
     const double reference = schema.segments()[i].lower_mass_kg;
     const int units = mass_unit_exponent(schema);
-    auto residual = mass_above_reference(schema, moles, number, reference, units);
+    auto residual = native_mass_above_reference(schema, moles, number, reference, units);
     Sum omitted_count;
     omitted_count += number;
     for (std::size_t r = 0; r < segments; ++r)
@@ -380,7 +327,7 @@ EqmomExpandedMoments eqmom_unpack_moments(const EqmomPopulationSchema& schema, d
         const double count = shape.extra_scalars[cursor++];
         expanded.segment(schema, r)[0] = count;
         omitted_count += -count;
-        subtract_offset(residual, schema.segments()[r].lower_mass_kg, reference, count, units);
+        EqmomSegmentCoordinate{schema, r}.subtract_lower_offset(residual, reference, count, units);
     }
     expanded.segment(schema, i)[0] = omitted_count.value();
     for (std::size_t r = 0; r < segments; ++r)
@@ -391,10 +338,10 @@ EqmomExpandedMoments eqmom_unpack_moments(const EqmomPopulationSchema& schema, d
         const double local_first = t / schema.segment_scale(r);
         require(!(t > 0) || local_first > 0, "Unrepresentable EQMOM retained first moment.");
         expanded.segment(schema, r)[1] = local_first;
-        add_product(residual, -t, schema.mass_scale_kg(), units);
+        append_native_mass_product(residual, -t, schema.mass_scale_kg(), units);
     }
     const double physical_first = residual.value();
-    const double local_first = product_ratio(physical_first, 1, 1, schema.segment_width_kg(j), units);
+    const double local_first = EqmomSegmentCoordinate{schema, j}.mass_increment_to_local(physical_first, units);
     require(std::isfinite(physical_first) && physical_first >= 0 && (!(physical_first > 0) || local_first > 0),
         "Unrepresentable EQMOM omitted first moment.");
     expanded.segment(schema, j)[1] = local_first;
@@ -451,12 +398,12 @@ EqmomCompactShapeState eqmom_initialize_monodisperse(
     {
         const int units = mass_unit_exponent(schema);
         Sum mass;
-        add_species_mass(mass, schema, moles, units);
-        const auto r = schema.owning_segment(product_ratio(mass.value(), 1, 1, number, units));
+        append_species_mass(mass, schema, moles, units);
+        const auto r = schema.owning_segment(mass_product_ratio(mass.value(), 1, 1, number, units));
         require(r.has_value(), "EQMOM monodisperse mass is outside the family support.");
         const double lower = schema.segments()[*r].lower_mass_kg;
-        const double residual = mass_above_reference(schema, moles, number, lower, units).value();
-        const double local_first = product_ratio(residual, 1, 1, schema.segment_width_kg(*r), units);
+        const double residual = native_mass_above_reference(schema, moles, number, lower, units).value();
+        const double local_first = EqmomSegmentCoordinate{schema, *r}.mass_increment_to_local(residual, units);
         const double y = local_first / number;
         require(std::isfinite(y) && y >= 0 && (!(local_first > 0) || y > 0),
             "Unrepresentable EQMOM monodisperse coordinate.");
@@ -487,12 +434,8 @@ EqmomCompactShapeState eqmom_migrate_mass_pivots(
         const auto r = schema.owning_segment(mass);
         require(r.has_value(), "EQMOM pivot is outside the family support.");
         const auto& segment = schema.segments()[*r];
-        const double shifted = std::fma(pivot.mass_over_scale, schema.mass_scale_kg(), -segment.lower_mass_kg);
-        const double local = shifted / schema.segment_width_kg(*r);
-        require(std::isfinite(local) && local >= 0 && (!(shifted > 0) || local > 0) &&
-                    (mass != segment.lower_mass_kg || !(std::abs(shifted) > 0)) &&
-                    (segment.kernel != EqmomKernelKind::Beta || local < 1),
-            "EQMOM pivot has an ambiguous boundary or unrepresentable local coordinate.");
+        const double local = EqmomSegmentCoordinate{schema, *r}.scaled_pivot_to_local(
+            pivot.mass_over_scale, schema.mass_scale_kg(), mass);
         auto& entry = expected[*r];
         const auto known = std::span{entry.atoms}.first(entry.size);
         const auto existing = std::ranges::find(known, pivot.mass_over_scale, &AtomicStock::source);
