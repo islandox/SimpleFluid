@@ -240,9 +240,9 @@ jobs:
       shell: bash
       run: |
         sudo apt-get install -y --no-install-recommends abigail-tools
-        abidiff --version
-        abi_help="$(abidiff --help)"
-        grep -Fq -- '--fail-no-debug-info' <<< "$abi_help"
+        # Work around abidiff --help returning 3 by probing the required flag
+        # before --version stops argument parsing.
+        abidiff --fail-no-debug-info --version
         ld_help="$(ld --help)"
         grep -Fq -- '--dependency-file' <<< "$ld_help"
         echo "launcher=python3;$GITHUB_WORKSPACE/.github/scripts/ci-abi-link-cache.py" >> "$GITHUB_OUTPUT"
