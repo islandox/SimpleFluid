@@ -1,6 +1,8 @@
 # Unit tests for equation classes
 
 file(GLOB TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test*.cc")
+# Use the existing Boost dependency for the independent exact-rational moment oracle.
+find_package(Boost CONFIG REQUIRED)
 # Check standalone public headers without a PCH.
 set_source_files_properties(testFrameworkConcepts.cc testQbmmCapillaryThermodynamics.cc
     testEqmomSchemaAndInversion.cc testEqmomPopulationEvents.cc testEqmomCapillaryThermodynamics.cc
@@ -21,6 +23,9 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
   target_link_libraries(${TEST_NAME} SimpleFluid::Equations GTest::gtest_main)
   if(TEST_NAME STREQUAL "testNativeMeshFactory")
     target_link_libraries(${TEST_NAME} SimpleFluid::Solvers)
+  endif()
+  if(TEST_NAME STREQUAL "testEqmomSchemaAndInversion")
+    target_link_libraries(${TEST_NAME} Boost::headers)
   endif()
   simplefluid_configure_test_executable(${TEST_NAME})
   if(TEST_NAME STREQUAL "testAnalyticalConvergence")

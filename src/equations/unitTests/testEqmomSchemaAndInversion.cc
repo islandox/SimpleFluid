@@ -7,6 +7,7 @@
 #include "equations/unitTests/EqmomCoordinateFixtures.hh"
 #include "utils/CompensatedSum.hh"
 
+#include <boost/multiprecision/cpp_int.hpp>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -62,13 +63,14 @@ EqmomSegmentSpec tail(double lo, std::uint32_t n, std::uint32_t q)
     return {lo, infinity, Kernel::ShiftedGamma, n, q, 22};
 }
 
-EqmomPopulationSchema family(std::vector<EqmomSegmentSpec> specs, double scale = 1., Lower lower = Lower::OpenZero)
+EqmomPopulationSchema family(std::vector<EqmomSegmentSpec> specs, double scale = 1., Lower lower = Lower::OpenZero,
+    EqmomClosureVersions versions = {})
 {
     const auto catalog = make_catalog();
     const auto upper =
         !specs.empty() && std::isfinite(specs.back().upper_mass_kg) ? Upper::FiniteOutletRequired : Upper::Unbounded;
     return {catalog, catalog->fingerprint(), "bubbles", PhaseBinding{}, scale, {{7, 1.}, {3, 0.}}, std::move(specs),
-        lower, upper};
+        lower, upper, versions};
 }
 
 // A has molar mass 1 kg/mol and is the family's only constituent.
@@ -162,6 +164,27 @@ TEST(EqmomSchemaTest, CanonicalV2BytesAndFingerprint)
     EXPECT_EQ(versions.inversion, 2u);
     EXPECT_EQ(versions.quadrature, 2u);
     EXPECT_EQ(versions.packing, 2u);
+}
+
+TEST(EqmomSchemaTest, CenteredInversionVersionIsBoundInRevisionTwoBytes)
+{
+    using enum EqmomCoordinateKind;
+    const auto legacy = family({beta(0, 2, 1, 2), tail(2, 2, 3)}, .5);
+    constexpr std::array coordinates{PhysicalMass, CubeRootPhysicalMass};
+    const auto v2 = eqmom_test::with_coordinates(legacy, coordinates);
+    const auto v3 = eqmom_test::with_coordinates(v2, coordinates, EqmomClosureVersions{3, 2, 2});
+    const auto copy = eqmom_test::with_coordinates(v3, coordinates);
+    ASSERT_EQ(v2.canonical_bytes().size(), v3.canonical_bytes().size());
+    EXPECT_EQ(std::to_integer<unsigned>(v3.canonical_bytes()[5]), 2u);
+    EXPECT_EQ(std::ranges::count_if(std::views::iota(std::size_t{0}, v2.canonical_bytes().size()),
+                  [&](std::size_t i) { return v2.canonical_bytes()[i] != v3.canonical_bytes()[i]; }),
+        1);
+    EXPECT_NE(v3.fingerprint(), v2.fingerprint());
+    EXPECT_EQ(copy.fingerprint(), v3.fingerprint());
+    EXPECT_EQ(copy.closure_versions().inversion, 3u);
+    for (const auto invalid : {EqmomClosureVersions{1, 2, 2}, EqmomClosureVersions{4, 2, 2},
+             EqmomClosureVersions{3, 3, 2}, EqmomClosureVersions{3, 2, 3}})
+        EXPECT_THROW((void) eqmom_test::with_coordinates(v2, coordinates, invalid), std::invalid_argument);
 }
 
 TEST(EqmomSchemaTest, SharedCoordinatesPreserveCutIncidencesAndScale)
@@ -582,6 +605,380 @@ TEST(EqmomInversionTest, DistinctAdmissibleBetaWidthsForTheSameFiveMomentsAreRej
         {{.813158238227385, .06209328329652042}, {1. - .813158238227385, .4824046524381369}}, .7267315539291065);
     expect_block(second, first);
     EXPECT_EQ(invert_eqmom_segment(schema, 0, first).status, Status::AmbiguousWidth);
+    const auto centered = eqmom_test::with_coordinates(
+        schema, std::array{EqmomCoordinateKind::PhysicalMass}, EqmomClosureVersions{3, 2, 2});
+    EXPECT_EQ(invert_eqmom_segment(centered, 0, first).status, Status::AmbiguousWidth);
+}
+
+using Rational = boost::multiprecision::cpp_rational;
+using ExactBlock = std::array<Rational, 5>;
+
+// Compute the rising-factorial moments and mixture in exact rational arithmetic.
+// Conversion of the complete extensive order is the only binary64 rounding.
+ExactBlock exact_kernel(Kernel kernel, double count, double mean, double width)
+{
+    ExactBlock moments{Rational(count)};
+    for (std::size_t k = 1; k < moments.size(); ++k)
+    {
+        const Rational offset = Rational(k - 1) * Rational(width);
+        moments[k] = moments[k - 1] * (Rational(mean) + offset);
+        if (kernel == Kernel::Beta)
+            moments[k] /= 1 + offset;
+    }
+    return moments;
+}
+
+struct ConditioningCase
+{
+    Kernel kernel;
+    double low, high, low_fraction, width;
+};
+
+std::array<double, 5> rounded_mixture(ConditioningCase test, double count)
+{
+    const auto a = exact_kernel(test.kernel, test.low_fraction * count, test.low, test.width);
+    const auto b = exact_kernel(test.kernel, (1 - test.low_fraction) * count, test.high, test.width);
+    std::array<double, 5> moments;
+    for (std::size_t k = 0; k < moments.size(); ++k)
+        moments[k] = Rational(a[k] + b[k]).convert_to<double>();
+    return moments;
+}
+
+EqmomPopulationSchema conditioning_schema(
+    Kernel kernel, EqmomCoordinateKind coordinate, double alpha, unsigned nodes, EqmomClosureVersions versions)
+{
+    const double lower = alpha * alpha * alpha;
+    const double root_upper = alpha + 1;
+    auto spec = kernel == Kernel::Beta ? beta(lower, root_upper * root_upper * root_upper, nodes, nodes + 1)
+                                       : tail(lower, nodes, nodes + 1);
+    spec.coordinate = coordinate;
+    return family({spec}, 1, alpha == 0 ? Lower::OpenZero : Lower::ClosedPhysicalMinimum, versions);
+}
+
+Rational oracle_mass(Kernel kernel, EqmomCoordinateKind coordinate, double alpha, const ExactBlock& raw)
+{
+    const Rational a(alpha), origin = a * a * a;
+    if (coordinate == EqmomCoordinateKind::CubeRootPhysicalMass)
+        return origin * raw[0] + 3 * a * a * raw[1] + 3 * a * raw[2] + raw[3];
+    const Rational scale = kernel == Kernel::Beta ? 1 + 3 * a * (a + 1) : Rational(1);
+    return origin * raw[0] + scale * raw[1];
+}
+
+double oracle_abscissa(Kernel kernel, EqmomCoordinateKind coordinate, double alpha, double x)
+{
+    return oracle_mass(kernel, coordinate, alpha, exact_kernel(kernel, 1., x, 0.)).convert_to<double>();
+}
+
+void expect_certificate(const EqmomSegmentInversion& result, std::size_t orders)
+{
+    ASSERT_TRUE(result.valid());
+    EXPECT_LE(result.relative_mass_error, 512 * epsilon);
+    for (std::size_t k = 0; k < orders; ++k)
+        EXPECT_LE(result.relative_moment_errors[k], 512 * epsilon);
+}
+
+void expect_exact_forward(Kernel kernel, EqmomCoordinateKind coordinate, double alpha, std::span<const double> raw,
+    const EqmomSegmentInversion& result)
+{
+    expect_certificate(result, raw.size());
+    ExactBlock expected{}, reconstructed{};
+    for (std::size_t k = 0; k < raw.size(); ++k)
+        expected[k] = Rational(raw[k]);
+    for (std::size_t i = 0; i < result.active_components; ++i)
+    {
+        const auto& component = result.components[i];
+        const auto moments = exact_kernel(kernel, component.weight, component.local_mean, component.width);
+        const double physical_mean =
+            (oracle_mass(kernel, coordinate, alpha, moments) / moments[0]).convert_to<double>();
+        expect_relative(component.physical_mean_kg, physical_mean, 512 * epsilon);
+        for (std::size_t k = 0; k < raw.size(); ++k)
+            reconstructed[k] += moments[k];
+    }
+    for (std::size_t k = 0; k < raw.size(); ++k)
+        expect_relative(reconstructed[k].convert_to<double>(), raw[k], 512 * epsilon);
+    const Rational expected_kg = oracle_mass(kernel, coordinate, alpha, expected);
+    const Rational actual_kg = oracle_mass(kernel, coordinate, alpha, reconstructed);
+    EXPECT_LE((boost::multiprecision::abs(actual_kg - expected_kg) / expected_kg).convert_to<double>(), 512 * epsilon);
+}
+
+TEST(EqmomCenteredInversionTest, ExactSmallMeansAcrossCoordinatesCountsAndOffsets)
+{
+    using enum EqmomCoordinateKind;
+    std::array<int, 2> accepted{};
+    for (const auto kernel : {Kernel::Beta, Kernel::ShiftedGamma})
+        for (const auto coordinate : {PhysicalMass, CubeRootPhysicalMass})
+            for (const double alpha : {0., 1., 0x1p10, 0x1p20})
+            {
+                const auto v2 = conditioning_schema(kernel, coordinate, alpha, 2, {});
+                const auto v3 = conditioning_schema(kernel, coordinate, alpha, 2, {3, 2, 2});
+                for (const int exponent : {-4, -12, -24, -40})
+                    for (const double count : {0x1p-700, 1., 0x1p700})
+                    {
+                        SCOPED_TRACE(::testing::Message() << "kernel " << static_cast<int>(kernel) << " coordinate "
+                                                          << static_cast<int>(coordinate) << " alpha " << alpha
+                                                          << " exponent " << exponent << " count " << count);
+                        const double p = std::scalbn(1., exponent);
+                        const ConditioningCase test{kernel, .5 * p, 1.25 * p, .25, .125 * p};
+                        const auto raw = rounded_mixture(test, count);
+                        const auto old = invert_eqmom_segment(v2, 0, raw);
+                        const auto centered = invert_eqmom_segment(v3, 0, raw);
+                        accepted[0] += old.valid();
+                        accepted[1] += centered.valid();
+                        const double lo = oracle_abscissa(kernel, coordinate, alpha, test.low);
+                        const double hi = oracle_abscissa(kernel, coordinate, alpha, test.high);
+                        if (!(lo > v3.segments()[0].lower_mass_kg && hi > lo))
+                        {
+                            EXPECT_FALSE(centered.valid());
+                            continue;
+                        }
+                        ASSERT_EQ(centered.status, Status::TwoKernels);
+                        expect_exact_forward(kernel, coordinate, alpha, raw, centered);
+                        expect_relative(centered.components[0].local_mean, test.low, 2e-9);
+                        expect_relative(centered.components[1].local_mean, test.high, 2e-9);
+                        expect_relative(centered.components[0].weight, .25 * count, 2e-9);
+                        expect_relative(centered.components[1].weight, .75 * count, 2e-9);
+                        for (const auto& component : centered.components)
+                            expect_relative(component.width, test.width, 2e-9);
+                    }
+            }
+    RecordProperty("v2_accepted", accepted[0]);
+    RecordProperty("v3_accepted", accepted[1]);
+}
+
+TEST(EqmomCenteredInversionTest, ThreeOrdersResolveSmallVarianceAndScaledEndpoints)
+{
+    for (const auto kernel : {Kernel::Beta, Kernel::ShiftedGamma})
+    {
+        const auto v2 = conditioning_schema(kernel, EqmomCoordinateKind::PhysicalMass, 0, 1, {});
+        const auto v3 = conditioning_schema(kernel, EqmomCoordinateKind::PhysicalMass, 0, 1, {3, 2, 2});
+        for (const double count : {0x1p-700, 1., 0x1p700})
+            for (const int exponent : {-4, -12, -24, -40})
+            {
+                const double delta = std::scalbn(1., exponent);
+                const double mean = kernel == Kernel::Beta ? 1 - delta : delta;
+                const auto exact = exact_kernel(kernel, count, mean, delta / 4);
+                const std::array raw{
+                    exact[0].convert_to<double>(), exact[1].convert_to<double>(), exact[2].convert_to<double>()};
+                const auto legacy = invert_eqmom_segment(v2, 0, raw);
+                const auto result = invert_eqmom_segment(v3, 0, raw);
+                SCOPED_TRACE(exponent);
+                if (kernel == Kernel::Beta && exponent == -40)
+                {
+                    // The second order rounds to the same value as the atom's.
+                    EXPECT_EQ(result.status, Status::Dirac);
+                    EXPECT_EQ(legacy.status, Status::Dirac);
+                    continue;
+                }
+                ASSERT_EQ(result.status, Status::OneKernel);
+                expect_certificate(result, raw.size());
+                expect_relative(result.components[0].local_mean, mean);
+                expect_relative(result.components[0].width, delta / 4, 1e-6);
+                if (kernel == Kernel::Beta && exponent == -24)
+                    EXPECT_EQ(legacy.status, Status::Dirac);
+            }
+    }
+}
+
+TEST(EqmomCenteredInversionTest, ReflectedBetaMixturesExposeFourthOrderInputLimit)
+{
+    using enum EqmomCoordinateKind;
+    for (const auto coordinate : {PhysicalMass, CubeRootPhysicalMass})
+        for (const double alpha : {0., 1., 0x1p10, 0x1p20})
+        {
+            const auto v2 = conditioning_schema(Kernel::Beta, coordinate, alpha, 2, {});
+            const auto v3 = conditioning_schema(Kernel::Beta, coordinate, alpha, 2, {3, 2, 2});
+            for (const int exponent : {-4, -12, -24, -40})
+                for (const double count : {0x1p-700, 1., 0x1p700})
+                {
+                    SCOPED_TRACE(::testing::Message() << "coordinate " << static_cast<int>(coordinate) << " alpha "
+                                                      << alpha << " exponent " << exponent << " count " << count);
+                    const double delta = std::scalbn(1., exponent);
+                    const ConditioningCase test{Kernel::Beta, 1 - 1.25 * delta, 1 - .5 * delta, .75, delta / 8};
+                    const auto raw = rounded_mixture(test, count);
+                    const auto old = invert_eqmom_segment(v2, 0, raw);
+                    const auto centered = invert_eqmom_segment(v3, 0, raw);
+                    if (exponent == -4)
+                    {
+                        EXPECT_EQ(old.status, Status::TwoKernels);
+                        ASSERT_EQ(centered.status, Status::TwoKernels);
+                        expect_exact_forward(test.kernel, coordinate, alpha, raw, centered);
+                        expect_relative(1 - centered.components[0].local_mean, 1 - test.low, 2e-8);
+                        expect_relative(1 - centered.components[1].local_mean, 1 - test.high, 2e-8);
+                        expect_relative(centered.components[0].weight, .75 * count, 2e-8);
+                        expect_relative(centered.components[0].width, test.width, 2e-8);
+                    }
+                    else if (exponent == -40)
+                    {
+                        // At this separation the supplied orders are also those of a Dirac.
+                        const double p = std::fma(.75, test.low, .25 * test.high);
+                        const auto endpoint =
+                            oracle_abscissa(test.kernel, coordinate, alpha, p) < v3.segments()[0].upper_mass_kg
+                                ? Status::Dirac
+                                : Status::SupportViolation;
+                        EXPECT_EQ(old.status, endpoint);
+                        EXPECT_EQ(centered.status, endpoint);
+                    }
+                    else
+                    {
+                        EXPECT_EQ(old.status, exponent == -12 ? Status::AtomicPair : Status::Dirac);
+                        EXPECT_EQ(centered.status, Status::IllConditioned);
+                    }
+                }
+        }
+}
+
+TEST(EqmomCenteredInversionTest, RareTailAndNearZeroWidthsPreserveIndependentNodes)
+{
+    using enum EqmomCoordinateKind;
+    std::array<int, 2> accepted{};
+    for (const auto kernel : {Kernel::Beta, Kernel::ShiftedGamma})
+        for (const auto coordinate : {PhysicalMass, CubeRootPhysicalMass})
+        {
+            const auto v2 = conditioning_schema(kernel, coordinate, 0, 2, {});
+            const auto v3 = conditioning_schema(kernel, coordinate, 0, 2, {3, 2, 2});
+            for (const auto test : {ConditioningCase{kernel, 0x1p-48, .5, 1 - 0x1p-24, 0},
+                     ConditioningCase{kernel, .25, .625, .25, 0x1p-25},
+                     ConditioningCase{kernel, .125 - 0x1p-9, .125 + 0x1p-9, .25, 0x1p-38},
+                     ConditioningCase{kernel, .5 - 0x1p-8, .5 + 0x1p-8, .25, 0},
+                     ConditioningCase{kernel, .5 - 0x1p-20, .5 + 0x1p-20, .25, 0}})
+                for (const double count : {0x1p-700, 1., 0x1p700})
+                {
+                    SCOPED_TRACE(::testing::Message() << "kernel " << static_cast<int>(kernel) << " coordinate "
+                                                      << static_cast<int>(coordinate) << " low " << test.low
+                                                      << " width " << test.width << " count " << count);
+                    const auto raw = rounded_mixture(test, count);
+                    const auto old = invert_eqmom_segment(v2, 0, raw);
+                    const auto centered = invert_eqmom_segment(v3, 0, raw);
+                    accepted[0] += old.valid();
+                    accepted[1] += centered.valid();
+                    if (test.high - test.low < 0x1p-18)
+                    {
+                        EXPECT_EQ(centered.status, Status::IllConditioned);
+                        continue;
+                    }
+                    ASSERT_EQ(centered.status, test.width > 0 ? Status::TwoKernels : Status::AtomicPair);
+                    expect_exact_forward(kernel, coordinate, 0, raw, centered);
+                    expect_relative(centered.components[0].local_mean, test.low, 2e-7);
+                    expect_relative(centered.components[1].local_mean, test.high, 2e-7);
+                    expect_relative(centered.components[0].weight, test.low_fraction * count, 2e-7);
+                    expect_relative(centered.components[1].weight, (1 - test.low_fraction) * count, 2e-7);
+                    if (test.width == 0x1p-38)
+                        EXPECT_EQ(old.status, Status::IllConditioned);
+                    expect_relative(centered.components[0].width, test.width, test.width == 0x1p-38 ? .02 : 2e-6);
+                }
+        }
+    RecordProperty("v2_accepted", accepted[0]);
+    RecordProperty("v3_accepted", accepted[1]);
+}
+
+TEST(EqmomCenteredInversionTest, ResolvesReflectedWidthsWithNonDyadicMeanQuotient)
+{
+    using enum EqmomCoordinateKind;
+    constexpr ConditioningCase test{Kernel::Beta, 0x1.fbp-1, 0x1.fep-1, .125, 0x1.47ae147ae147bp-14};
+    for (const auto coordinate : {PhysicalMass, CubeRootPhysicalMass})
+    {
+        const auto v2 = conditioning_schema(test.kernel, coordinate, 1, 2, {});
+        const auto v3 = conditioning_schema(test.kernel, coordinate, 1, 2, {3, 2, 2});
+        for (const double count : {0x1p-700, 1., 3.25, 0x1p700})
+        {
+            SCOPED_TRACE(count);
+            const auto raw = rounded_mixture(test, count);
+            EXPECT_EQ(invert_eqmom_segment(v2, 0, raw).status, Status::IllConditioned);
+            const auto centered = invert_eqmom_segment(v3, 0, raw);
+            ASSERT_EQ(centered.status, Status::TwoKernels);
+            expect_exact_forward(test.kernel, coordinate, 1, raw, centered);
+            expect_relative(1 - centered.components[0].local_mean, 1 - test.low, 2e-5);
+            expect_relative(1 - centered.components[1].local_mean, 1 - test.high, 2e-5);
+            expect_relative(centered.components[0].weight, test.low_fraction * count, 2e-5);
+            expect_relative(centered.components[0].width, test.width, 5e-4);
+        }
+    }
+}
+
+TEST(EqmomCenteredInversionTest, RetainsSubnormalExtensiveOrdersThroughBinaryPrepass)
+{
+    using enum EqmomCoordinateKind;
+    constexpr ConditioningCase test{Kernel::ShiftedGamma, .25, .5, .25, .03125};
+    constexpr double count = 0x1p-1030;
+    const auto raw = rounded_mixture(test, count);
+    // All five exact dyadic orders fit on the subnormal lattice.
+    ASSERT_TRUE(std::ranges::all_of(raw, [](double order) { return std::fpclassify(order) == FP_SUBNORMAL; }));
+    for (const auto coordinate : {PhysicalMass, CubeRootPhysicalMass})
+    {
+        const auto schema = conditioning_schema(test.kernel, coordinate, 0, 2, {3, 2, 2});
+        const auto result = invert_eqmom_segment(schema, 0, raw);
+        ASSERT_EQ(result.status, Status::TwoKernels);
+        expect_exact_forward(test.kernel, coordinate, 0, raw, result);
+        expect_relative(result.components[0].local_mean, test.low, 1e-9);
+        expect_relative(result.components[1].local_mean, test.high, 1e-9);
+        expect_relative(result.components[0].width, test.width, 1e-9);
+    }
+}
+
+TEST(EqmomCenteredInversionTest, RawExponentCanExceedTheRangeOfADyadicDouble)
+{
+    constexpr double count = 3 * std::numeric_limits<double>::denorm_min();
+    constexpr double mean = 0x1.8p1023;
+    constexpr double mass_scale = 0x1p-1000;
+    const auto exact = exact_kernel(Kernel::ShiftedGamma, count, mean, mean);
+    const std::array raw{exact[0].convert_to<double>(), exact[1].convert_to<double>(), exact[2].convert_to<double>()};
+    ASSERT_EQ(std::ilogb(raw[1]) - std::ilogb(raw[0]), 1024);
+    for (const auto versions : {EqmomClosureVersions{2, 2, 2}, EqmomClosureVersions{3, 2, 2}})
+    {
+        const auto schema = family({tail(0, 1, 2)}, mass_scale, Lower::OpenZero, versions);
+        const auto result = invert_eqmom_segment(schema, 0, raw);
+        ASSERT_EQ(result.status, Status::OneKernel);
+        expect_certificate(result, raw.size());
+        EXPECT_EQ(result.components[0].weight, count);
+        expect_relative(result.components[0].local_mean, mean);
+        expect_relative(result.components[0].width, mean);
+        expect_relative(result.components[0].physical_mean_kg, 0x1.8p23);
+    }
+}
+
+TEST(EqmomCenteredInversionTest, EndpointAndSingularRangeCertificates)
+{
+    using enum EqmomCoordinateKind;
+    for (const auto kernel : {Kernel::Beta, Kernel::ShiftedGamma})
+        for (const auto coordinate : {PhysicalMass, CubeRootPhysicalMass})
+        {
+            const auto open = conditioning_schema(kernel, coordinate, 0, 2, {3, 2, 2});
+            const auto owned = conditioning_schema(kernel, coordinate, 1, 2, {3, 2, 2});
+            const std::array empty{0., 0., 0., 0., 0.}, lower{1., 0., 0., 0., 0.};
+            EXPECT_EQ(invert_eqmom_segment(open, 0, empty).status, Status::Empty);
+            EXPECT_EQ(invert_eqmom_segment(open, 0, lower).status, Status::SupportViolation);
+            EXPECT_EQ(invert_eqmom_segment(owned, 0, lower).status, Status::EndpointDirac);
+            const auto pair = rounded_mixture({kernel, 0, .5, .75, 0}, 1.);
+            EXPECT_EQ(invert_eqmom_segment(open, 0, pair).status, Status::SupportViolation);
+            const auto atomic = invert_eqmom_segment(owned, 0, pair);
+            ASSERT_EQ(atomic.status, Status::AtomicPair);
+            EXPECT_EQ(atomic.components[0].local_mean, 0.);
+            EXPECT_EQ(atomic.components[0].physical_mean_kg, 1.);
+            expect_certificate(atomic, pair.size());
+
+            const auto single = rounded_mixture({kernel, .5, .5, .25, .125}, 1.);
+            const auto one = invert_eqmom_segment(owned, 0, single);
+            ASSERT_EQ(one.status, Status::OneKernel);
+            expect_certificate(one, single.size());
+            const EqmomExpandedMoments expanded{{single.begin(), single.end()}};
+            EXPECT_NO_THROW((void) build_eqmom_quadrature(owned, expanded, {{one}}));
+            auto corrupted = single;
+            corrupted[4] = 0.;
+            EXPECT_EQ(invert_eqmom_segment(open, 0, corrupted).status, Status::InconsistentRank);
+            corrupted[4] = -1.;
+            EXPECT_EQ(invert_eqmom_segment(open, 0, corrupted).status, Status::InvalidInput);
+
+            if (kernel == Kernel::Beta)
+            {
+                const auto upper = rounded_mixture({kernel, .5, 1, .25, 0}, 1.);
+                EXPECT_EQ(invert_eqmom_segment(owned, 0, upper).status, Status::SupportViolation);
+            }
+            else
+            {
+                const std::array range_defect{1., 1., 2., 4., 9.};
+                EXPECT_EQ(invert_eqmom_segment(open, 0, range_defect).status, Status::InconsistentRank);
+            }
+        }
 }
 
 TEST(EqmomPackingTest, OneSegmentRetainsOnlyTheHigherOrders)
@@ -1162,8 +1559,11 @@ TEST(EqmomCubeRootKernelTest, RejectsUnsupportedLayoutAndInvalidOrUnresolvedWidt
     // The tangent is at sigma ≈ .81662613198 before rounding M4.
     tangent[4] = 0x1.a7e6a7b01772fp-5;
     EXPECT_EQ(invert_eqmom_segment(bounded, 0, tangent).status, Status::IllConditioned);
+    const auto centered = eqmom_test::with_coordinates(bounded, kinds, EqmomClosureVersions{3, 2, 2});
+    EXPECT_EQ(invert_eqmom_segment(centered, 0, tangent).status, Status::IllConditioned);
     const auto nearly_merged = analytical_moments(Kernel::Beta, {{.5, .5 - 0x1p-25}, {.5, .5 + 0x1p-25}}, 0.);
     EXPECT_EQ(invert_eqmom_segment(bounded, 0, nearly_merged).status, Status::IllConditioned);
+    EXPECT_EQ(invert_eqmom_segment(centered, 0, nearly_merged).status, Status::IllConditioned);
 }
 
 TEST(EqmomCubeRootKernelTest, RejectsPhysicalCollapseAndPreservesCutOwnership)
@@ -1211,6 +1611,9 @@ TEST(EqmomCubeRootKernelTest, RejectsCubicResidualBelowNativeStockPrecision)
     const double root = 1 + a / 2;
     const auto stock = moles(root * root * root);
     ASSERT_EQ(invert_eqmom_moments(kernel, expanded).segments.front().status, Status::Dirac);
+    const auto centered = eqmom_test::with_coordinates(kernel, kinds, EqmomClosureVersions{3, 2, 2});
+    EXPECT_EQ(invert_eqmom_moments(centered, expanded).segments.front().status, Status::Dirac);
+    EXPECT_THROW((void) eqmom_pack_moments(centered, 1., stock, expanded), std::invalid_argument);
     try
     {
         (void) eqmom_pack_moments(kernel, 1., stock, expanded);
@@ -1291,6 +1694,14 @@ TEST(EqmomMixedKernelTest, AlternateEncodingRetainsAnUnresolvableLeadingCubicMom
     ASSERT_TRUE(fit.valid());
     EXPECT_EQ(fit.segments[0].status, Status::Dirac);
     EXPECT_EQ(fit.segments[1].status, Status::Empty);
+    const auto centered = eqmom_test::with_coordinates(kernel, kinds, EqmomClosureVersions{3, 2, 2});
+    const auto centered_shape = eqmom_pack_moments(centered, 1., native, expanded);
+    EXPECT_EQ(centered_shape.omitted_count_segment, shape.omitted_count_segment);
+    EXPECT_EQ(centered_shape.omitted_mass_moment_segment, shape.omitted_mass_moment_segment);
+    EXPECT_EQ(centered_shape.extra_scalars, shape.extra_scalars);
+    const auto centered_raw = eqmom_unpack_moments(centered, 1., native, centered_shape);
+    expect_block(centered_raw.moments, expanded.moments);
+    EXPECT_TRUE(invert_eqmom_moments(centered, centered_raw).valid());
 
     auto corrupted = shape;
     corrupted.extra_scalars.back() = 0x1p16;
