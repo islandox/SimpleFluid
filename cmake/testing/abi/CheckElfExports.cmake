@@ -1023,7 +1023,9 @@ simplefluid_require_reacting_api(
 simplefluid_require_reacting_api(
     "^${eqmom_ns}evaluate_eqmom_thermal_replay[(]${eqmom_ns}EqmomThermalReplayConfig const&, ${eqmom_ns}EqmomCellThermalInput const&, double[)]$" 1)
 
-# Fixed and prescribed-planar EQMOM solver facade and portable v12 archive.
+# Fixed and prescribed-planar EQMOM solver facade and v13 archive.
+# Revision 2 changes aggregate layouts. Segment coordinate queries are inline,
+# so the exact exported EQMOM signatures and budgets remain the same.
 set(simplefluid_eqmom_solver_public_symbol_budget 7)
 set(simplefluid_bouss_eqmom_public_symbol_budget 1)
 simplefluid_require_reacting_api(

@@ -1,7 +1,7 @@
 #include "equations/EqmomQuadrature.hh"
 
 #include "equations/EqmomPopulationSchema.hh"
-#include "equations/details/EqmomKernel.hh"
+#include "equations/details/EqmomSegmentCoordinate.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <algorithm>
@@ -186,12 +186,9 @@ void verify_segment(EqmomQuadratureRule& rule, std::size_t segment, std::span<co
 
 } // namespace
 
-namespace eqmom_kernel_detail
+EqmomQuadratureRule build_eqmom_quadrature(
+    const EqmomPopulationSchema& schema, const EqmomExpandedMoments& moments, const EqmomFamilyInversion& inversion)
 {
-EqmomQuadratureRule build_quadrature(
-    const KernelSchema& kernel, const EqmomExpandedMoments& moments, const EqmomFamilyInversion& inversion)
-{
-    const auto& schema = kernel.population();
     const auto segments = schema.segments();
     if (moments.moments.size() != schema.total_moment_width())
         throw std::invalid_argument("EQMOM secondary quadrature has an incompatible moment layout.");
@@ -202,13 +199,14 @@ EqmomQuadratureRule build_quadrature(
     rule.points.reserve(schema.max_quadrature_points());
     rule.segment_offsets.reserve(segments.size() + 1);
     rule.relative_moment_errors.resize(segments.size());
+    rule.relative_mass_errors.resize(segments.size());
     rule.segment_offsets.push_back(0);
     for (std::size_t segment = 0; segment < segments.size(); ++segment)
     {
         const auto& spec = segments[segment];
         const auto& inverted = inversion.segments[segment];
         const bool bounded = spec.kernel == EqmomKernelKind::Beta;
-        const auto mapping = kernel.coordinate(segment);
+        const eqmom_coordinate_detail::EqmomSegmentCoordinate mapping{schema, segment};
         if (inverted.active_components > spec.primary_nodes || inverted.active_components > inverted.components.size())
             throw std::invalid_argument("EQMOM secondary quadrature has an invalid active component count.");
         const bool owns_lower = schema.segment_owns_lower(segment);
@@ -279,31 +277,23 @@ EqmomQuadratureRule build_quadrature(
         rule.segment_offsets.push_back(rule.points.size());
         const auto block = moments.segment(schema, segment);
         verify_segment(rule, segment, block);
-        if (!kernel.legacy_encoding())
-        {
-            const int units = mapping.contraction_exponent(block);
-            detail::binary64::Sum expected, measured;
-            for (std::size_t k = 0; k <= mapping.mass_order(); ++k)
-                mapping.mass_term(k, block[k]).append_to(expected, units);
-            for (const auto& node : rule.segment(segment))
-                eqmom_coordinate_detail::ScaledMass::product({node.weight, node.physical_mass_kg})
-                    .append_to(measured, units);
-            if (!detail::binary64::close(measured.value(), expected.value(), moment_tolerance))
-                throw std::invalid_argument(
-                    "EQMOM secondary quadrature cannot reconstruct physical kg mass of segment " +
-                    std::to_string(segment) + ".");
-        }
+        const int units = mapping.contraction_exponent(block);
+        detail::binary64::Sum expected, measured;
+        for (std::size_t k = 0; k <= mapping.mass_order(); ++k)
+            mapping.mass_term(k, block[k]).append_to(expected, units);
+        for (const auto& node : rule.segment(segment))
+            eqmom_coordinate_detail::ScaledMass::product({node.weight, node.physical_mass_kg})
+                .append_to(measured, units);
+        const double kg = expected.value(), sample_kg = measured.value();
+        const double error =
+            kg > 0 ? std::abs(sample_kg - kg) / kg : (sample_kg == 0 ? 0. : std::numeric_limits<double>::infinity());
+        if (!std::isfinite(kg) || !std::isfinite(sample_kg) || !(error <= moment_tolerance))
+            throw std::invalid_argument("EQMOM secondary quadrature cannot reconstruct physical kg mass of segment " +
+                                        std::to_string(segment) + ".");
+        rule.relative_mass_errors[segment] = error;
     }
     return rule;
 }
 
-} // namespace eqmom_kernel_detail
 
-#ifndef SIMPLEFLUID_EQMOM_TEST_PROVIDER
-EqmomQuadratureRule build_eqmom_quadrature(
-    const EqmomPopulationSchema& schema, const EqmomExpandedMoments& moments, const EqmomFamilyInversion& inversion)
-{
-    return eqmom_kernel_detail::build_quadrature(eqmom_kernel_detail::KernelSchema{schema}, moments, inversion);
-}
-#endif
 } // namespace SimpleFluid::Reacting

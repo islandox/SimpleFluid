@@ -5,6 +5,7 @@
 
 #include "equations/ReactionMechanism.hh"
 
+#include <array>
 #include <cstddef>
 #include <limits>
 #include <optional>
@@ -20,6 +21,11 @@ enum class EqmomKernelKind : std::uint32_t
 {
     Beta,
     ShiftedGamma
+};
+enum class EqmomCoordinateKind : std::uint32_t
+{
+    PhysicalMass = 0,
+    CubeRootPhysicalMass = 1
 };
 enum class EqmomLowerBoundaryPolicy : std::uint32_t
 {
@@ -46,16 +52,23 @@ struct EqmomSegmentSpec
     std::uint32_t primary_nodes;
     std::uint32_t quadrature_order; ///< Gaussian points per continuous component.
     std::uint32_t law_regime_tag = 0;
+    EqmomCoordinateKind coordinate = EqmomCoordinateKind::PhysicalMass;
 };
 
 struct EqmomClosureVersions
 {
-    std::uint32_t inversion = 1, quadrature = 1, packing = 1;
+    std::uint32_t inversion = 2, quadrature = 2, packing = 2;
 };
+
+namespace eqmom_coordinate_detail
+{
+class EqmomSegmentCoordinate;
+}
 
 class EqmomPopulationSchema
 {
 public:
+    static constexpr std::uint32_t encoding_revision = 2;
     static constexpr std::uint32_t max_quadrature_order = 64;
 
     /** Bind to a host phase descriptor with matching identity and role DispersedGas. */
@@ -93,9 +106,17 @@ public:
     [[nodiscard]] std::size_t extra_scalar_count() const noexcept { return d_moment_width - 2; }
     [[nodiscard]] std::size_t sample_offset(std::size_t r) const { return d_layout.at(r).sample_offset; }
     [[nodiscard]] std::size_t max_quadrature_points() const noexcept { return d_sample_capacity; }
-    [[nodiscard]] double segment_width_kg(std::size_t r) const { return d_layout.at(r).width_kg; }
-    [[nodiscard]] double segment_scale(std::size_t r) const { return d_layout.at(r).scale; }
-    [[nodiscard]] double segment_offset(std::size_t r) const { return d_layout.at(r).offset; }
+    [[nodiscard]] EqmomCoordinateKind segment_coordinate(std::size_t r) const { return d_segments.at(r).coordinate; }
+    [[nodiscard]] std::size_t segment_mass_moment_order(std::size_t r) const
+    {
+        return segment_coordinate(r) == EqmomCoordinateKind::PhysicalMass ? 1 : 3;
+    }
+
+    /** Physical support width for Beta, reference mass for a tail. Always in kg. */
+    [[nodiscard]] double segment_physical_scale_kg(std::size_t r) const { return d_layout.at(r).physical_scale_kg; }
+    /** Affine origin and width in the selected basis, kg or kg^(1/3). */
+    [[nodiscard]] double segment_coordinate_origin(std::size_t r) const { return d_layout.at(r).coordinate_origin; }
+    [[nodiscard]] double segment_coordinate_width(std::size_t r) const { return d_layout.at(r).coordinate_width; }
     [[nodiscard]] bool segment_owns_lower(std::size_t r) const noexcept
     {
         return r > 0 || d_lower == EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum;
@@ -118,10 +139,17 @@ private:
         std::vector<EqmomSegmentSpec> segments, EqmomLowerBoundaryPolicy lower, EqmomUpperBoundaryPolicy upper,
         EqmomClosureVersions versions);
 
+    friend class eqmom_coordinate_detail::EqmomSegmentCoordinate;
     struct SegmentLayout
     {
         std::size_t moment_offset, sample_offset;
-        double width_kg, scale, offset;
+        double physical_scale_kg, coordinate_origin, coordinate_width, upper_root = 0;
+        struct Coefficient
+        {
+            std::array<double, 2> mantissa;
+            int exponent;
+        };
+        std::array<Coefficient, 3> cubic_coefficients{};
     };
 
     std::shared_ptr<const SpeciesCatalog> d_catalog;

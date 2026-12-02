@@ -12,12 +12,14 @@ namespace SimpleFluid::Reacting
 {
 struct QbmmAtom;
 
-/** Orders 2..2N for each segment, retained counts, then retained shifted first moments. */
+/** Raw local orders except zero and the segment mass order, retained counts,
+ * then retained mass-order moments. Each group is stored in segment order.
+ */
 struct EqmomCompactShapeState
 {
     std::vector<double> extra_scalars;
     std::uint32_t omitted_count_segment = 0;
-    std::uint32_t omitted_first_moment_segment = 0;
+    std::uint32_t omitted_mass_moment_segment = 0;
 };
 
 struct EqmomExpandedMoments
@@ -63,6 +65,7 @@ struct EqmomSegmentInversion
     std::array<EqmomPrimaryComponent, 2> components{};
     std::size_t active_components = 0;
     std::array<double, 5> relative_moment_errors{};
+    double relative_mass_error = 0;
 
     [[nodiscard]] bool valid() const noexcept
     {

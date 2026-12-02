@@ -4,7 +4,8 @@
 #include "equations/EqmomCapillaryThermodynamics.hh"
 #include "equations/EqmomThermalReplay.hh"
 #include "equations/PressureConditionedThermal.hh"
-#include "equations/details/EqmomSourceKernel.hh"
+#include "equations/details/EqmomSourceReceipts.hh"
+#include "equations/unitTests/EqmomCoordinateFixtures.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <gtest/gtest.h>
@@ -870,8 +871,7 @@ namespace
 TEST(EqmomCoordinateCapillaryTest, CubicAndMixedZeroTensionGeometryMatchesAnalyticMassAndRootArea)
 {
     using namespace family_reference;
-    namespace kernel = eqmom_kernel_detail;
-    using Kind = kernel::EqmomCoordinateKind;
+    using Kind = EqmomCoordinateKind;
     const Population material(8);
     const auto gas = gas_eos(material, 0.);
     SurfaceTensionLaw zero{"zero", 1, 250., 480., false, [](double) { return SurfaceTensionPoint{0., 0.}; }};
@@ -885,7 +885,7 @@ TEST(EqmomCoordinateCapillaryTest, CubicAndMixedZeroTensionGeometryMatchesAnalyt
                 {8 * mass_scale, 64 * mass_scale, EqmomKernelKind::Beta, cube ? 2u : 1u, cube ? 3u : 24u, 1}},
             EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::FiniteOutletRequired};
         const std::array kinds{Kind::CubeRootPhysicalMass, right};
-        const kernel::KernelSchema coordinate{schema, kinds};
+        const auto coordinate = eqmom_test::with_coordinates(schema, kinds);
         const double left_count = count_scale, right_count = count_scale / 64;
         EqmomExpandedMoments moments;
         for (const auto [count, width] : {std::pair{left_count, 5u}, std::pair{right_count, cube ? 5u : 3u}})
@@ -898,11 +898,11 @@ TEST(EqmomCoordinateCapillaryTest, CubicAndMixedZeroTensionGeometryMatchesAnalyt
         const double left_mass = left_count * (85. / 32) * mass_scale;
         const double right_mass = right_count * (cube ? 30. : 36.) * mass_scale;
         const std::array moles{(left_mass + right_mass) / molar_mass};
-        const auto fit = invert_moments(coordinate, moments);
+        const auto fit = invert_eqmom_moments(coordinate, moments);
         ASSERT_TRUE(fit.valid());
-        const auto rule = build_quadrature(coordinate, moments, fit);
+        const auto rule = build_eqmom_quadrature(coordinate, moments, fit);
         const auto solve = [&](const SurfaceTensionLaw& law, double p, double t)
-        { return solve_capillary_family(coordinate, count, moles, moments, rule, gas, law, t, p); };
+        { return solve_eqmom_capillary_family(coordinate, count, moles, moments, rule, gas, law, t, p); };
 
         const auto common = solve(zero, reference_p, reference_T);
         const double rho = reference_p / (R * reference_T);
@@ -914,7 +914,7 @@ TEST(EqmomCoordinateCapillaryTest, CubicAndMixedZeroTensionGeometryMatchesAnalyt
         near_fraction(common.total_area_m2, left_area + right_area, 2e-12);
         near_fraction(common.segments[0].total_mass_kg, left_mass, 2e-12);
         near_fraction(common.segments[1].total_mass_kg, right_mass, 2e-12);
-        const auto geometry = capillary_geometry(coordinate, common, 1.);
+        const auto geometry = eqmom_capillary_geometry(coordinate, common, 1.);
         near_fraction(geometry.d32, 6 * expected_volume / (left_area + right_area), 2e-12);
 
         constexpr double sigma = .02, sigma_T = -5e-5;
@@ -953,19 +953,18 @@ TEST(EqmomCoordinateCapillaryTest, CubicAndMixedZeroTensionGeometryMatchesAnalyt
 TEST(EqmomCoordinateThermalReplayTest, MixedChronologicalCrossingReconcilesEnergyAndRejectsChangedAllocations)
 {
     using namespace replay_reference;
-    namespace kernel = eqmom_kernel_detail;
-    using Kind = kernel::EqmomCoordinateKind;
+    using Kind = EqmomCoordinateKind;
     const Case c;
     constexpr std::array kinds{Kind::PhysicalMass, Kind::CubeRootPhysicalMass};
-    const kernel::KernelSchema coordinate{c.schema, kinds};
+    const auto coordinate = eqmom_test::with_coordinates(c.schema, kinds);
     constexpr double original_mass = 1.5 * xscale, final_mass = 25. * xscale, liquid_kg = 64. * xscale;
     CellSpeciesState species(*c.catalog);
     std::vector<double> native{original_mass / molecular_weight};
     species.dispersedPopulations.push_back({c.schema.population(), native});
     species.set_amount(*c.catalog, 1, SpeciesPhase::Dissolved, liquid_kg / molecular_weight);
-    const EqmomPopulationState original{1., initialize_monodisperse(coordinate, 1., native)};
-    auto moments = unpack_moments(coordinate, 1., native, original.shape);
-    auto rule = build_quadrature(coordinate, moments, invert_moments(coordinate, moments));
+    const EqmomPopulationState original{1., eqmom_initialize_monodisperse(coordinate, 1., native)};
+    auto moments = eqmom_unpack_moments(coordinate, 1., native, original.shape);
+    auto rule = build_eqmom_quadrature(coordinate, moments, invert_eqmom_moments(coordinate, moments));
 
     EqmomEventBatch batch;
     batch.family_fingerprint = coordinate.fingerprint();
@@ -973,13 +972,13 @@ TEST(EqmomCoordinateThermalReplayTest, MixedChronologicalCrossingReconcilesEnerg
     batch.duration_s = 1.;
     batch.growth.emplace();
     batch.growth->affine = {{11, 0., final_mass - original_mass, 0.}, {22, 0., final_mass - original_mass, 0.}};
-    const auto growth = advance_population(coordinate, species, original, batch);
+    const auto growth = advance_eqmom_population(coordinate, species, original, batch);
     ASSERT_TRUE(growth.accepted()) << growth.diagnostic;
     auto next = *growth.endpoint;
     batch.growth.reset();
     batch.start_time_s = 1.;
     batch.substep_id = 1;
-    const auto stationary = advance_population(coordinate, next.species, next.population, batch);
+    const auto stationary = advance_eqmom_population(coordinate, next.species, next.population, batch);
     ASSERT_TRUE(stationary.accepted()) << stationary.diagnostic;
     next = *stationary.endpoint;
     const Plan plan{{1., native, std::move(moments), std::move(rule)},
@@ -991,7 +990,7 @@ TEST(EqmomCoordinateThermalReplayTest, MixedChronologicalCrossingReconcilesEnerg
     const auto gas_h = gas_enthalpy(c, 0.);
     const auto liquid_h = liquid_enthalpy(c, 0.);
     const std::array counterparts{EqmomThermalCounterpartBinding{EqmomPhaseExchange::Dissolved, 0, &liquid_h}};
-    EqmomThermalReplayConfig config{c.schema, *gas_eos, c.surface, gas_h, counterparts, {}};
+    EqmomThermalReplayConfig config{coordinate, *gas_eos, c.surface, gas_h, counterparts, {}};
     config.domain.unbounded_tail_certified = true;
     const std::array phases{PhaseThermalState{liquid_eos, {liquid_kg / molecular_weight}, p0}};
     const auto seed = bubble(original_mass, t0, p0, 0.);
@@ -1001,7 +1000,7 @@ TEST(EqmomCoordinateThermalReplayTest, MixedChronologicalCrossingReconcilesEnerg
     {
         const EqmomCellThermalInput input{
             replay.before.view(), replay.after.view(), phases, replay.substeps, advected, volume};
-        return evaluate_thermal_replay(coordinate, config, input, pressure);
+        return evaluate_eqmom_thermal_replay(config, input, pressure);
     };
     const auto recovered = evaluate_plan(plan, p0);
     ASSERT_EQ(recovered.anchors.size(), 2u);

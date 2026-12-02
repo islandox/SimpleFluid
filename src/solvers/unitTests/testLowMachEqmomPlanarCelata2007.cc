@@ -489,7 +489,7 @@ TEST(LowMachEqmomPlanarCelata2007, KineticEscapeBalancesAndContinues)
     EXPECT_GE(bytes.size(), 24u);
     if (bytes.size() >= 24)
     {
-        EXPECT_EQ(bytes[8], std::byte{12});
+        EXPECT_EQ(bytes[8], std::byte{13});
         EXPECT_EQ(bytes[16], std::byte{7});
     }
     Vessel resumed;

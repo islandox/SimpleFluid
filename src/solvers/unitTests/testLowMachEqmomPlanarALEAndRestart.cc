@@ -1,3 +1,4 @@
+#include "solvers/unitTests/EqmomRestartV12Fixture.hh"
 /** Independent public-ABI oracles for planar EQMOM, portable state, and collective reporting. */
 #include "geometry/mesh/MultiRegionMesh.hh"
 #include "solvers/LowMachEqmom.hh"
@@ -171,8 +172,17 @@ EqmomSolverCell initial_cell(const EqmomSolverBinding& family, double scale = 1.
     for (std::size_t i = 0; i < atoms.mass.size(); ++i)
     {
         const auto r = family.schema->owning_segment(atoms.mass[i]).value();
-        const double y =
-            (atoms.mass[i] - family.schema->segments()[r].lower_mass_kg) / family.schema->segment_width_kg(r);
+        const auto& segment = family.schema->segments()[r];
+        double y;
+        if (segment.coordinate == EqmomCoordinateKind::PhysicalMass)
+            y = (atoms.mass[i] - segment.lower_mass_kg) / family.schema->segment_physical_scale_kg(r);
+        else
+        {
+            const double lower_root = std::cbrt(segment.lower_mass_kg);
+            const double width = std::isfinite(segment.upper_mass_kg) ? std::cbrt(segment.upper_mass_kg) - lower_root
+                                                                      : std::cbrt(family.schema->mass_scale_kg());
+            y = (std::cbrt(atoms.mass[i]) - lower_root) / width;
+        }
         double power = scale * atoms.number[i];
         for (double& value : moments.segment(*family.schema, r))
         {
@@ -1193,7 +1203,7 @@ TEST(LowMachEqmomPlanarALEAndRestartTest, MovingKineticCapCanExhaustItsOnlyDonor
         EXPECT_EQ(work, 0.);
 }
 
-TEST(LowMachEqmomPlanarALEAndRestartTest, FixedV12RestartsAllTransportSchemesAndContinues)
+TEST(LowMachEqmomPlanarALEAndRestartTest, FixedV13RestartsAllTransportSchemesAndContinues)
 {
     for (const auto scheme :
         {Scheme::NativeImplicit, Scheme::KineticEuler, Scheme::RealizableLinearSSPRK2, Scheme::TvdMc})
@@ -1229,7 +1239,45 @@ TEST(LowMachEqmomPlanarALEAndRestartTest, FixedV12RestartsAllTransportSchemesAnd
     }
 }
 
-TEST(LowMachEqmomPlanarALEAndRestartTest, PlanarV12RestoresFreshMotionAndContinues)
+TEST(LowMachEqmomPlanarALEAndRestartTest, MixedV13PlanarRestartContinuesAndReportsContractedKg)
+{
+    Fixture live({0., 1., 2.}, false);
+    Fixture readback({0., 1., 2.}, false);
+    check_ranks(*live.mesh, 2);
+    auto cubic = beta(0., 2., 2, 3);
+    cubic.coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
+    for (auto* fixture : {&live, &readback})
+    {
+        fixture->state.binding = binding(fixture->species_catalog, false, {cubic, beta(2., 4., 2, 5), gamma(4.)});
+        for (auto& cell : fixture->state.cells)
+            cell = initial_cell(fixture->state.binding);
+    }
+    constexpr double first = 1.875, second = 2.125, relative = .0625;
+    EqmomPlanarMotion live_motion(live.mesh), read_motion(readback.mesh);
+    EqmomSolverOptions options;
+    options.scheme = Scheme::KineticEuler;
+    const auto format = restart_binding(options.scheme, true);
+    live.flux(2., first, relative);
+    live.state = advance_eqmom_planar_ale(live.carrier, live.state, live_motion, first, dt, options).state;
+    const auto bytes = serialize_eqmom_restart(*live.mesh, live.state, format, &live_motion);
+    restore_eqmom_restart(*readback.mesh, bytes, readback.state, format, &read_motion);
+    compare_state(live.state, readback.state);
+    live.flux(first, second, relative);
+    readback.flux(first, second, relative);
+    const auto a = advance_eqmom_planar_ale(live.carrier, live.state, live_motion, second, dt, options);
+    const auto b = advance_eqmom_planar_ale(readback.carrier, readback.state, read_motion, second, dt, options);
+    compare_state(a.state, b.state);
+    compare_receipts(a, b);
+    const auto report = report_eqmom_state(*live.mesh, a.state);
+    const Pivots atoms;
+    near(report.mass_kg, 2 * atoms.total_mass(), atoms.total_mass());
+    near(report.moment_mass_kg, 2 * atoms.total_mass(), atoms.total_mass());
+    ASSERT_EQ(report.segments.size(), 3u);
+    EXPECT_EQ(report.segments[0].moments.size(), 5u);
+    near(report.segments[0].mass_kg, 2 * atoms.number[0] * atoms.mass[0], atoms.total_mass());
+}
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, PlanarV13RestoresFreshMotionAndContinues)
 {
     Pivots atoms;
     atoms.mass[0] = 1.;
@@ -1331,7 +1379,7 @@ std::vector<std::uint64_t> geometry_stamp(const EqmomMesh& mesh, const EqmomPlan
     return result;
 }
 
-TEST(LowMachEqmomPlanarALEAndRestartTest, V12ChecksummedTamperingFailsCollectivelyWithoutChangingReceiver)
+TEST(LowMachEqmomPlanarALEAndRestartTest, V13ChecksummedTamperingFailsCollectivelyWithoutChangingReceiver)
 {
     Fixture live({0., 1.}, true);
     check_ranks(*live.mesh, 1);
@@ -1348,9 +1396,9 @@ TEST(LowMachEqmomPlanarALEAndRestartTest, V12ChecksummedTamperingFailsCollective
     const auto initial = serialize_eqmom_restart(*dest.mesh, dest.state, format, &stationary);
     const auto stamp = geometry_stamp(*dest.mesh, stationary);
     ASSERT_GE(bytes.size(), 40u);
-    EXPECT_EQ(word_at(bytes, 8), 12u);
+    EXPECT_EQ(word_at(bytes, 8), 13u);
     const auto schema_bytes = live.state.binding.schema->canonical_bytes();
-    constexpr std::size_t schema_offset = 32, segment_width = 32;
+    constexpr std::size_t schema_offset = 32, segment_width = 36;
     ASSERT_EQ(word_at(bytes, 24), schema_bytes.size());
     ASSERT_TRUE(std::ranges::equal(
         std::span<const std::byte>{bytes}.subspan(schema_offset, schema_bytes.size()), schema_bytes));
@@ -1368,9 +1416,10 @@ TEST(LowMachEqmomPlanarALEAndRestartTest, V12ChecksummedTamperingFailsCollective
         EXPECT_EQ(dest.mesh->num_owned_cells(), 0u);
 
     // Semantic mutations carry a valid checksum. The first segment's word offsets
-    // are its lower bound, kind, primary count, order, and physical law tag.
+    // are its lower bound, kernel kind, node count, order, law tag and coordinate.
     const std::array mutations{first_segment, first_segment + 16, first_segment + 20, first_segment + 24,
-        first_segment + 28, std::size_t{16}, std::size_t{24}, partition_digest, geometry_digest, bytes.size() - 1};
+        first_segment + 28, first_segment + 32, std::size_t{16}, std::size_t{24}, partition_digest, geometry_digest,
+        bytes.size() - 1};
     for (const std::size_t offset : mutations)
     {
         SCOPED_TRACE(offset);
@@ -1385,6 +1434,63 @@ TEST(LowMachEqmomPlanarALEAndRestartTest, V12ChecksummedTamperingFailsCollective
         EXPECT_TRUE(geometry_stamp(*dest.mesh, stationary) == stamp);
         EXPECT_TRUE(serialize_eqmom_restart(*dest.mesh, dest.state, format, &stationary) == initial);
     }
+
+    // A rank with a real cell sends a corrupted omission tag. The other
+    // archives remain valid and all receivers must roll back together.
+    for (std::size_t tag = 0; tag < 2; ++tag)
+    {
+        auto bad = bytes;
+        if (comm.getRank() == 0)
+        {
+            ASSERT_GT(dest.mesh->num_owned_cells(), 0u);
+            const auto& schema = *live.state.binding.schema;
+            const auto row = geometry_digest + 6 * 8;
+            const auto offset = row + 8 * (schema.catalog().species().size() + 2 + schema.extra_scalar_count() + tag);
+            ASSERT_LT(offset + 8, bad.size());
+            set_word(bad, offset, schema.segments().size());
+            refresh_checksum(bad);
+        }
+        EXPECT_ANY_THROW(restore_eqmom_restart(*dest.mesh, bad, dest.state, format, &stationary));
+        EXPECT_TRUE(geometry_stamp(*dest.mesh, stationary) == stamp);
+        EXPECT_TRUE(serialize_eqmom_restart(*dest.mesh, dest.state, format, &stationary) == initial);
+    }
+}
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, ValidV12IsRejectedCollectivelyBeforeMutation)
+{
+    Fixture receiver({0., 1.}, true);
+    check_ranks(*receiver.mesh, 1);
+    EqmomPlanarMotion motion(receiver.mesh);
+    const auto format = restart_binding(Scheme::NativeImplicit, true);
+    receiver.flux(1., .9375);
+    receiver.state = advance_eqmom_planar_ale(receiver.carrier, receiver.state, motion, .9375, dt).state;
+    const auto initial = serialize_eqmom_restart(*receiver.mesh, receiver.state, format, &motion);
+    const auto geometry = geometry_stamp(*receiver.mesh, motion);
+
+    constexpr auto hex = eqmom_test::planar_v12_hex;
+    const auto digit = [](char ch) { return ch <= '9' ? ch - '0' : ch - 'a' + 10; };
+    std::vector<std::byte> old;
+    old.reserve(hex.size() / 2);
+    for (std::size_t i = 0; i < hex.size(); i += 2)
+        old.push_back(static_cast<std::byte>((digit(hex[i]) << 4) | digit(hex[i + 1])));
+    ASSERT_EQ(word_at(old, 8), 12u);
+    auto checksummed = old;
+    refresh_checksum(checksummed);
+    ASSERT_EQ(checksummed, old);
+    const auto& comm = *receiver.mesh->owned_cell_map()->getComm();
+    const auto& trial = comm.getRank() == 0 ? old : initial;
+    try
+    {
+        restore_eqmom_restart(*receiver.mesh, trial, receiver.state, format, &motion);
+        FAIL() << "Accepted a valid v12 archive after the public cutover.";
+    }
+    catch (const std::exception& error)
+    {
+        if (comm.getRank() == 0)
+            EXPECT_NE(std::string_view{error.what()}.find("v12"), std::string_view::npos);
+    }
+    EXPECT_EQ(geometry_stamp(*receiver.mesh, motion), geometry);
+    EXPECT_EQ(serialize_eqmom_restart(*receiver.mesh, receiver.state, format, &motion), initial);
 }
 
 std::array<double, 4> legacy_moments(std::span<const QbmmAtom> atoms)
@@ -1432,50 +1538,70 @@ TEST(LowMachEqmomPlanarALEAndRestartTest, MigrationPreservesDiscreteMomentsAndCa
     const auto species_catalog = catalog();
     const QbmmPopulationSchema old(
         species_catalog, species_catalog->fingerprint(), population, phase(), 1., {{species, 1.}});
-    constexpr std::array atoms{QbmmAtom{.5, 1.5}, QbmmAtom{.25, 2.5}};
-    const auto exact = legacy_moments(atoms);
-    const auto oracle_cell = legacy_cell(atoms, 1., true);
-    for (const bool together : {false, true})
-        for (const bool supplied : {false, true})
-        {
-            SCOPED_TRACE(together);
-            SCOPED_TRACE(supplied);
-            const auto target = binding(species_catalog, true,
-                together ? std::vector{beta(1., 3., 2, 5), gamma(3.)} : std::vector{beta(1., 2.), gamma(2.)}, .5);
-            const std::vector input(mesh->num_owned_cells(), legacy_cell(atoms, 1., supplied));
-            const auto migrated = migrate_qbmm_to_eqmom(*mesh, old, input, target);
-            const auto report = report_eqmom_state(*mesh, migrated);
-            near(report.number, 2. * exact[0], exact[0]);
-            near(report.mass_kg, 2. * exact[1], exact[1]);
-            near(report.internal_energy_J, 2. * oracle_cell.internal_energy_J, exact[1] * cv * t0);
-            near(report.eos_volume_m3, 2. * oracle_cell.advected_material_volume_m3,
-                oracle_cell.advected_material_volume_m3);
-            if (together)
-                EXPECT_EQ(report.segments.front().status_counts[3], 2u);
-            else
+    for (const int cubic_bins : {0, 1, 2})
+    {
+        SCOPED_TRACE(cubic_bins);
+        // Keep the two cubic abscissae well separated for this positive
+        // migration fixture. The pointwise mass and weight gates stay fixed.
+        const std::array atoms{QbmmAtom{.5, cubic_bins ? .25 : 1.5}, QbmmAtom{.25, 2.5}};
+        const auto exact = legacy_moments(atoms);
+        const auto oracle_cell = legacy_cell(atoms, 1., true);
+        for (const bool together : {false, true})
+            for (const bool supplied : {false, true})
             {
-                EXPECT_EQ(report.segments.front().status_counts[1], 2u);
-                EXPECT_EQ(report.segments.back().status_counts[1], 2u);
-            }
-            for (const auto& c : migrated.cells)
-            {
-                near(c.temperature_seed_K, t0, t0);
-                near(c.advected_material_volume_m3, oracle_cell.advected_material_volume_m3,
+                SCOPED_TRACE(together);
+                SCOPED_TRACE(supplied);
+                auto segments =
+                    together ? std::vector{beta(1., 3., 2, 5), gamma(3.)} : std::vector{beta(1., 2.), gamma(2.)};
+                if (cubic_bins > 0)
+                {
+                    segments.front().lower_mass_kg = 0.;
+                    segments.front().primary_nodes = 2;
+                    segments.front().coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
+                }
+                if (cubic_bins == 2)
+                {
+                    segments.back().primary_nodes = 2;
+                    segments.back().coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
+                }
+                const auto target = binding(species_catalog, true, std::move(segments), .5);
+                const std::vector input(mesh->num_owned_cells(), legacy_cell(atoms, 1., supplied));
+                EqmomSolverState migrated;
+                ASSERT_NO_THROW(migrated = migrate_qbmm_to_eqmom(*mesh, old, input, target));
+                const auto report = report_eqmom_state(*mesh, migrated);
+                near(report.number, 2. * exact[0], exact[0]);
+                near(report.mass_kg, 2. * exact[1], exact[1]);
+                near(report.internal_energy_J, 2. * oracle_cell.internal_energy_J, exact[1] * cv * t0);
+                near(report.eos_volume_m3, 2. * oracle_cell.advected_material_volume_m3,
                     oracle_cell.advected_material_volume_m3);
-                ASSERT_TRUE(c.drift_velocity.has_value());
-                near(c.velocity.z, -.25, .25);
-                near(c.drift_velocity->x, .125, .125);
-                const auto m = eqmom_unpack_moments(*target.schema, c.number, c.species_moles, c.shape);
-                const auto rule = build_eqmom_quadrature(*target.schema, m, invert_eqmom_moments(*target.schema, m));
-                ASSERT_EQ(rule.points.size(), atoms.size());
-                std::vector<QbmmAtom> represented;
-                for (const auto& point : rule.points)
-                    represented.push_back({point.weight, point.physical_mass_kg});
-                const auto recovered = legacy_moments(represented);
-                for (std::size_t k = 0; k < recovered.size(); ++k)
-                    near(recovered[k], exact[k], exact[k]);
+                if (together)
+                    EXPECT_EQ(report.segments.front().status_counts[3], 2u);
+                else
+                {
+                    EXPECT_EQ(report.segments.front().status_counts[1], 2u);
+                    EXPECT_EQ(report.segments.back().status_counts[1], 2u);
+                }
+                for (const auto& c : migrated.cells)
+                {
+                    near(c.temperature_seed_K, t0, t0);
+                    near(c.advected_material_volume_m3, oracle_cell.advected_material_volume_m3,
+                        oracle_cell.advected_material_volume_m3);
+                    ASSERT_TRUE(c.drift_velocity.has_value());
+                    near(c.velocity.z, -.25, .25);
+                    near(c.drift_velocity->x, .125, .125);
+                    const auto m = eqmom_unpack_moments(*target.schema, c.number, c.species_moles, c.shape);
+                    const auto rule =
+                        build_eqmom_quadrature(*target.schema, m, invert_eqmom_moments(*target.schema, m));
+                    ASSERT_EQ(rule.points.size(), atoms.size());
+                    std::vector<QbmmAtom> represented;
+                    for (const auto& point : rule.points)
+                        represented.push_back({point.weight, point.physical_mass_kg});
+                    const auto recovered = legacy_moments(represented);
+                    for (std::size_t k = 0; k < recovered.size(); ++k)
+                        near(recovered[k], exact[k], exact[k]);
+                }
             }
-        }
+    }
 }
 
 TEST(LowMachEqmomPlanarALEAndRestartTest, MigrationRejectsSingleRankCapacityFailureAndAmbiguousBoundary)

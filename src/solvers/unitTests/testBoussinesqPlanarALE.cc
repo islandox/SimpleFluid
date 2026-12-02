@@ -4008,7 +4008,8 @@ TEST(BoussinesqSpeciesPlanarALETest, EqmomRefinedSourceGridSurvivesCorrectorRepl
         fractions.push_back({species.id, species.id == M::gas_one ? 1. : 0.});
     eqmom->schema = std::make_shared<const R::EqmomPopulationSchema>(mixture.catalog, mixture.catalog->fingerprint(),
         "micro", Flow::PhaseRoleDescriptor{Flow::PhaseRole::DispersedGas, "micro"}, cut_mass, std::move(fractions),
-        std::vector<R::EqmomSegmentSpec>{{0., cut_mass, R::EqmomKernelKind::Beta, 1, 4},
+        std::vector<R::EqmomSegmentSpec>{
+            {0., cut_mass, R::EqmomKernelKind::Beta, 2, 4, 0, R::EqmomCoordinateKind::CubeRootPhysicalMass},
             {cut_mass, std::numeric_limits<double>::infinity(), R::EqmomKernelKind::ShiftedGamma, 1, 4}});
     std::size_t coarse_disagreement_calls = 0;
     std::size_t full_interval_calls = 0;

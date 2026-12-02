@@ -308,7 +308,7 @@ EqmomRecoveredCell recover_eqmom_cell(const EqmomTransportFieldState& fields, co
 
     const auto inversion = invert_eqmom_moments(schema, expanded);
     const auto rule = build_eqmom_quadrature(schema, expanded, inversion);
-    const double mass = schema.scaled_mass(cell.species_moles) * schema.mass_scale_kg();
+    const double mass = certify_eqmom_mass(schema, cell.species_moles, expanded.moments).native_kg;
     require(std::isfinite(mass) && mass > 0, "EQMOM transport donor mass is unrepresentable.");
     const auto fractions = mole_fractions(schema);
     if (cell.prescribed_surface_tension_N_per_m > 0)
@@ -368,6 +368,7 @@ EqmomFamilyCellState commit_eqmom_cell(const EqmomTransportFieldState& fields, c
     const EqmomExpandedLayout layout(schema);
     require(expanded.size() == layout.total_channels && std::isfinite(work_volume) && work_volume >= 0,
         "Invalid EQMOM candidate channel layout or negative work volume.");
+    (void) certify_eqmom_channels(schema, layout, expanded);
     EqmomFamilyCellState result = reference;
     result.species_moles.assign(expanded.begin(), expanded.begin() + layout.species_count);
     const auto moment_slice = expanded.subspan(layout.species_count, layout.total_moment_width);

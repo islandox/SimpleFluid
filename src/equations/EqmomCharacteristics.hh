@@ -5,11 +5,6 @@
 
 #include "equations/EqmomPopulationEvents.hh"
 
-namespace SimpleFluid::Reacting::eqmom_kernel_detail
-{
-class KernelSchema;
-}
-
 namespace SimpleFluid::Reacting::EqmomCharacteristicDetail
 {
 struct Rejection
@@ -46,6 +41,6 @@ struct Characteristic
     std::size_t source_segment, double mass, double start, double duration, double relative_tolerance);
 
 /** Return interior donor cuts in the source segment's local coordinate. */
-[[nodiscard]] std::vector<double> preimage_cuts(const eqmom_kernel_detail::KernelSchema& kernel,
-    const EqmomGrowthLaw& law, std::size_t source_segment, double start, double duration, double relative_tolerance);
+[[nodiscard]] std::vector<double> preimage_cuts(const EqmomPopulationSchema& schema, const EqmomGrowthLaw& law,
+    std::size_t source_segment, double start, double duration, double relative_tolerance);
 } // namespace SimpleFluid::Reacting::EqmomCharacteristicDetail

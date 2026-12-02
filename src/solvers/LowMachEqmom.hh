@@ -159,6 +159,7 @@ struct EqmomStateReport
     std::vector<double> species_moles;
     double number = 0, mass_kg = 0, internal_energy_J = 0, eos_volume_m3 = 0, advected_material_volume_m3 = 0;
     double minimum_stability_margin = 0, maximum_relative_residual = 0;
+    double moment_mass_kg = 0; ///< Sum of the reported segment kg contractions.
 };
 
 /** Collective advance on the carrier field's fixed mesh. The input state remains borrowed. */

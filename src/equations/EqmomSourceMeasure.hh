@@ -38,6 +38,7 @@ struct MeasureNode
 
 /** Positive rule checked through order four against the restricted measure. */
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> positive_rule(EqmomKernelKind kernel,
-    const EqmomPrimaryComponent& component, double lo, double hi, unsigned refinement = 0,
-    const eqmom_coordinate_detail::EqmomSegmentCoordinate* coordinate = nullptr, bool cluster_upper = false);
+    const EqmomPrimaryComponent& component, double lo, double hi,
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, unsigned refinement = 0,
+    bool cluster_upper = false);
 } // namespace SimpleFluid::Reacting::eqmom_source_detail
