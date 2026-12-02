@@ -28,3 +28,13 @@ struct SubstepSchedule
     const EqmomEventBatch& interval, const EqmomSubstepControls& controls, const StageEvents& stage_events,
     SubstepSchedule* schedule = nullptr);
 } // namespace SimpleFluid::Reacting::eqmom_source_detail
+
+namespace SimpleFluid::Reacting::eqmom_kernel_detail
+{
+class KernelSchema;
+
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL EqmomPopulationAdvance advance_substepped(const KernelSchema& kernel,
+    const CellSpeciesState& species, const EqmomPopulationState& population, const EqmomEventBatch& interval,
+    const EqmomSubstepControls& controls, const eqmom_source_detail::StageEvents& stage_events,
+    eqmom_source_detail::SubstepSchedule* schedule = nullptr);
+} // namespace SimpleFluid::Reacting::eqmom_kernel_detail

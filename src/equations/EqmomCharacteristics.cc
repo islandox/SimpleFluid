@@ -1,6 +1,6 @@
 #include "equations/EqmomCharacteristics.hh"
 
-#include "equations/details/EqmomSegmentCoordinate.hh"
+#include "equations/details/EqmomKernel.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <algorithm>
@@ -23,6 +23,21 @@ struct Rate
     {
         const auto match = std::ranges::find(law.affine, segment.law_regime_tag, &EqmomAffineGrowth::law_regime_tag);
         return match == law.affine.end() ? nullptr : &*match;
+    }
+
+    static bool is_dilation(const EqmomAffineGrowth* model)
+    {
+        if (!model)
+            return true;
+        const double speed = model->speed_kg_per_s;
+        if (speed == 0)
+            return model->reference_mass_kg == 0 || model->slope_per_s == 0;
+        const int units = std::ilogb(std::abs(speed));
+        SimpleFluid::detail::CompensatedSum<double> intercept;
+        intercept += std::scalbn(speed, -units);
+        eqmom_coordinate_detail::ScaledMass::product({-model->slope_per_s, model->reference_mass_kg})
+            .append_to(intercept, units);
+        return intercept.value() == 0;
     }
 
     double operator()(double mass, double time) const
@@ -249,7 +264,7 @@ Characteristic trace_between(const EqmomPopulationSchema& schema, const EqmomGro
 {
     const auto segments = schema.segments();
     const double direction = end >= start ? 1.0 : -1.0;
-    Characteristic result{mass, segment, Terminal::None, {}, 1.0};
+    Characteristic result{mass, segment, Terminal::None, {}, 1.0, {}, true};
     std::optional<double> common_slope;
     const auto groups = group_ends(law, start, end);
     double begin = start;
@@ -270,6 +285,7 @@ Characteristic trace_between(const EqmomPopulationSchema& schema, const EqmomGro
             if (!exact || (common_slope && *common_slope != slope))
                 result.affine_slope.reset();
             common_slope = slope;
+            result.pure_dilation = result.pure_dilation && result.affine_slope.has_value() && Rate::is_dilation(model);
             const double time = group_time(begin, group_end, direction, elapsed.value());
             const double remaining = duration - elapsed.value();
             const Advance advance = exact ? affine_advance(rate, result.mass, remaining, direction)
@@ -339,12 +355,13 @@ Characteristic trace(const EqmomPopulationSchema& schema, const EqmomGrowthLaw& 
     return trace_between(schema, law, source_segment, mass, start, start + duration, relative_tolerance);
 }
 
-std::vector<double> preimage_cuts(const EqmomPopulationSchema& schema, const EqmomGrowthLaw& law,
+std::vector<double> preimage_cuts(const eqmom_kernel_detail::KernelSchema& kernel, const EqmomGrowthLaw& law,
     std::size_t source_segment, double start, double duration, double relative_tolerance)
 {
+    const auto& schema = kernel.population();
     const auto segments = schema.segments();
     const auto& donor = segments[source_segment];
-    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, source_segment};
+    const auto coordinate = kernel.coordinate(source_segment);
     const double end = start + duration;
     std::vector<double> cuts;
     auto add_preimage = [&](std::size_t segment, double mass, double time)

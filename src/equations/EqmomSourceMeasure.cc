@@ -1,5 +1,6 @@
 #include "equations/EqmomSourceMeasure.hh"
 
+#include "equations/details/EqmomSegmentCoordinate.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <boost/math/special_functions/beta.hpp>
@@ -121,10 +122,10 @@ struct Panel
     Kernel kernel;
     double lo, hi, tail_scale;
     double power = 1, leading_exponent = 0, amplitude = 0;
-    bool lower_power = false;
+    bool lower_power = false, cluster_upper = false;
 
-    Panel(Kernel measure, double left, double right, double infinite_scale)
-        : kernel(measure), lo(left), hi(right), tail_scale(infinite_scale)
+    Panel(Kernel measure, double left, double right, double infinite_scale, bool cluster = false)
+        : kernel(measure), lo(left), hi(right), tail_scale(infinite_scale), cluster_upper(cluster)
     {
         const bool upper_power = kernel.beta && hi == 1 && endpoint_power(kernel.b) > 1;
         lower_power = lo == 0 && std::isfinite(hi) && endpoint_power(kernel.a) > 1;
@@ -140,6 +141,18 @@ struct Panel
     }
 
     [[nodiscard]] MeasureNode evaluate(double t) const
+    {
+        if (!cluster_upper)
+            return evaluate_parameter(t);
+        // A sliding cut through a zero-origin cubic right donor opens
+        // as (hi-x)^(1/3). Pull back the outer rule to a cubic parameter.
+        const double distance = 1 - t;
+        auto node = evaluate_parameter(std::fma(-distance * distance, distance, 1.));
+        node.weight *= 3 * distance * distance;
+        return node;
+    }
+
+    [[nodiscard]] MeasureNode evaluate_parameter(double t) const
     {
         if (!std::isfinite(hi))
         {
@@ -250,7 +263,7 @@ void append_panel(const Panel& panel, double left, double right, double count, M
 // Match the independently integrated count and first moment with a
 // positive affine tilt of the Gaussian weights. These two orders feed
 // the native stock reconstruction. Certify every order after the tilt.
-void match_native_moments(std::vector<MeasureNode>& nodes, const Moments& target, const Moments& raw)
+void match_v1_moments(std::vector<MeasureNode>& nodes, const Moments& target, const Moments& raw)
 {
     if (!(raw[0] > 0))
         throw std::invalid_argument("EQMOM restricted quadrature has no representable weight.");
@@ -285,8 +298,79 @@ void match_native_moments(std::vector<MeasureNode>& nodes, const Moments& target
             throw std::invalid_argument("EQMOM restricted moment matching cannot preserve positive weights.");
     }
 }
+using eqmom_coordinate_detail::EqmomSegmentCoordinate;
+using eqmom_coordinate_detail::ScaledMass;
+using eqmom_coordinate_detail::Sum;
+
+void match_native_moments(std::vector<MeasureNode>& nodes, const Moments& target, const Moments& raw,
+    const EqmomSegmentCoordinate& coordinate)
+{
+    if (!(raw[0] > 0) || nodes.empty())
+        throw std::invalid_argument("EQMOM restricted quadrature has no representable weight.");
+    const int units = coordinate.contraction_exponent(target);
+    Sum exact, raw_mass;
+    for (std::size_t k = 0; k <= coordinate.mass_order(); ++k)
+        coordinate.mass_term(k, target[k]).append_to(exact, units);
+
+    std::vector<double> masses;
+    masses.reserve(nodes.size());
+    for (const auto& node : nodes)
+    {
+        const double kg = coordinate.local_to_physical_mass_kg(node.local);
+        if (!(std::isfinite(kg) && kg > 0))
+            throw std::invalid_argument("EQMOM source quadrature has an unresolved physical abscissa.");
+        masses.push_back(kg);
+        ScaledMass::product({kg, node.weight}).append_to(raw_mass, units);
+    }
+    const auto [lo, hi] = std::ranges::minmax_element(masses);
+    const double origin = std::midpoint(*lo, *hi), scale = *hi - *lo;
+    if (!(scale > 0))
+        throw std::invalid_argument("EQMOM continuous source panel has no resolved physical mass variance.");
+
+    for (double& mass : masses)
+        mass = (mass - origin) / scale;
+    Sum first, second;
+    for (std::size_t i = 0; i < nodes.size(); ++i)
+        detail::binary64::append_product(first, nodes[i].weight / raw[0], masses[i]);
+    const double center = first.value();
+    for (std::size_t i = 0; i < nodes.size(); ++i)
+    {
+        const double z = masses[i] - center;
+        detail::binary64::append_product(second, nodes[i].weight / raw[0], z * z);
+    }
+    const double variance = second.value();
+    if (!(std::isfinite(variance) && variance > 0))
+        throw std::invalid_argument("EQMOM continuous source panel has unresolved centered mass variance.");
+
+    const double normalizer = target[0] / raw[0];
+    constexpr double mass_tolerance = 16 * std::numeric_limits<double>::epsilon();
+    double tilt = 0;
+    if (!detail::binary64::close(raw_mass.value() * normalizer, exact.value(), mass_tolerance))
+    {
+        // Carry the subtotal correction across the subtraction of two
+        // independently integrated extensive physical masses.
+        Sum residual = exact;
+        for (double part : raw_mass.components())
+            detail::binary64::append_product(residual, -normalizer, part);
+        const double desired = eqmom_coordinate_detail::mass_product_ratio(residual.value(), 1., 1., scale, units);
+        tilt = (desired / target[0]) / variance;
+    }
+
+    Sum verified;
+    for (std::size_t i = 0; i < nodes.size(); ++i)
+    {
+        auto& node = nodes[i];
+        node.weight *= normalizer * std::fma(tilt, masses[i] - center, 1.);
+        if (!(std::isfinite(node.weight) && node.weight > 0))
+            throw std::invalid_argument("EQMOM physical mass matching cannot certify positive quadrature weights.");
+        ScaledMass::product({coordinate.local_to_physical_mass_kg(node.local), node.weight}).append_to(verified, units);
+    }
+    if (!detail::binary64::close(verified.value(), exact.value(), mass_tolerance))
+        throw std::invalid_argument("EQMOM restricted rule does not reproduce the physical kg integral.");
+}
 } // namespace
 
+#ifndef SIMPLEFLUID_EQMOM_TEST_PROVIDER
 std::array<double, 5> eqmom_restricted_moments(
     EqmomKernelKind kind, const EqmomPrimaryComponent& component, double lo, double hi)
 {
@@ -339,6 +423,7 @@ std::array<double, 5> eqmom_restricted_moments(
         throw std::invalid_argument(error.what());
     }
 }
+#endif
 } // namespace SimpleFluid::Reacting
 
 namespace SimpleFluid::Reacting::eqmom_source_detail
@@ -363,8 +448,8 @@ double density(EqmomKernelKind kind, const EqmomPrimaryComponent& component, dou
     }
 }
 
-std::vector<MeasureNode> positive_rule(
-    EqmomKernelKind kind, const EqmomPrimaryComponent& component, double lo, double hi, unsigned refinement)
+std::vector<MeasureNode> positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component, double lo,
+    double hi, unsigned refinement, const EqmomSegmentCoordinate* coordinate, bool cluster_upper)
 {
     const auto reference = eqmom_restricted_moments(kind, component, lo, hi);
     if (!(reference[0] > 0))
@@ -408,7 +493,8 @@ std::vector<MeasureNode> positive_rule(
         std::vector<MeasureNode> nodes;
         for (std::size_t i = 1; i < cuts.size(); ++i)
         {
-            const Panel panel{kernel, cuts[i - 1], cuts[i], std::max(width, deviation)};
+            const Panel panel{
+                kernel, cuts[i - 1], cuts[i], std::max(width, deviation), cluster_upper && i + 1 == cuts.size()};
             for (unsigned j = 0; j < subdivisions; ++j)
             {
                 const double left = static_cast<double>(j) / subdivisions;
@@ -424,13 +510,16 @@ std::vector<MeasureNode> positive_rule(
         const auto raw = moments(sums);
         if (!converged(raw, reference, reference, tolerance * 8))
             throw std::invalid_argument("EQMOM positive rule failed restricted-moment reproduction.");
-        match_native_moments(nodes, reference, raw);
+        if (coordinate)
+            match_native_moments(nodes, reference, raw, *coordinate);
+        else
+            match_v1_moments(nodes, reference, raw);
         Sums matched;
         for (const auto& node : nodes)
             add_moments(matched, node.local, node.weight);
         const auto certified = moments(matched);
         if (std::abs(certified[0] - reference[0]) > 16 * epsilon * reference[0] ||
-            std::abs(certified[1] - reference[1]) > 16 * epsilon * reference[1] ||
+            (!coordinate && std::abs(certified[1] - reference[1]) > 16 * epsilon * reference[1]) ||
             !converged(certified, reference, reference, tolerance * 8))
             throw std::invalid_argument("EQMOM positive rule failed its moment-matched certificate.");
         std::ranges::sort(nodes, {}, &MeasureNode::local);

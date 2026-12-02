@@ -19,6 +19,11 @@ namespace SimpleFluid::Reacting
     EqmomKernelKind kernel, const EqmomPrimaryComponent& component, double lower_local, double upper_local);
 } // namespace SimpleFluid::Reacting
 
+namespace SimpleFluid::Reacting::eqmom_coordinate_detail
+{
+class EqmomSegmentCoordinate;
+}
+
 namespace SimpleFluid::Reacting::eqmom_source_detail
 {
 struct MeasureNode
@@ -32,6 +37,7 @@ struct MeasureNode
     EqmomKernelKind kernel, const EqmomPrimaryComponent& component, double local);
 
 /** Positive rule checked through order four against the restricted measure. */
-[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> positive_rule(
-    EqmomKernelKind kernel, const EqmomPrimaryComponent& component, double lo, double hi, unsigned refinement = 0);
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> positive_rule(EqmomKernelKind kernel,
+    const EqmomPrimaryComponent& component, double lo, double hi, unsigned refinement = 0,
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate* coordinate = nullptr, bool cluster_upper = false);
 } // namespace SimpleFluid::Reacting::eqmom_source_detail

@@ -1,4 +1,4 @@
-#include "equations/EqmomThermalReplay.hh"
+#include "equations/details/EqmomSourceKernel.hh"
 
 #include "equations/PressureConditionedThermal.hh"
 #include "utils/CompensatedSum.hh"
@@ -13,6 +13,7 @@ namespace SimpleFluid::Reacting
 {
 namespace
 {
+using eqmom_kernel_detail::KernelSchema;
 using Sum = detail::CompensatedSum<double>;
 constexpr double roundoff = 4096 * std::numeric_limits<double>::epsilon();
 // The E2 signed moment check admits integration error on the individual segment scale.
@@ -422,8 +423,9 @@ double validate_allocation(
     return 0;
 }
 
-void replay_allocation(const Anchor& anchor, const EqmomFrozenAllocationReceipt& allocation, std::size_t substep,
-    std::size_t ordinal, StageMaterial& changes, ExternalEnergy& external, EqmomThermalReplayEvaluation& result)
+void replay_allocation(const KernelSchema& kernel, const Anchor& anchor, const EqmomFrozenAllocationReceipt& allocation,
+    std::size_t substep, std::size_t ordinal, StageMaterial& changes, ExternalEnergy& external,
+    EqmomThermalReplayEvaluation& result)
 {
     const auto& config = anchor.config;
     const auto& schema = config.schema;
@@ -441,7 +443,7 @@ void replay_allocation(const Anchor& anchor, const EqmomFrozenAllocationReceipt&
         }
 
     const auto& moles = allocation.family_mole_change;
-    const double expected = allocation.count * (mass_change / schema.mass_scale_kg());
+    const double expected = eqmom_kernel_detail::scaled_material(kernel, allocation.count, mass_change);
     if (!allocation.counterpart)
     {
         require(moles.empty() && !(std::abs(mass_change) > 0), "EQMOM frozen material change must name a counterpart.");
@@ -454,9 +456,10 @@ void replay_allocation(const Anchor& anchor, const EqmomFrozenAllocationReceipt&
     const auto* reservoir = std::get_if<EqmomReservoirExchange>(&*allocation.counterpart);
     const EqmomThermalCounterpartBinding* bound_phase = phase ? &phase_binding(config, *phase) : nullptr;
     const EqmomThermalReservoirBinding* bound_reservoir = reservoir ? &reservoir_binding(config, *reservoir) : nullptr;
-    const double film_scale = allocation.kind == EqmomAllocationKind::Film
-                                  ? allocation.count * (allocation.donor_mass_kg / schema.mass_scale_kg())
-                                  : 0;
+    const double film_scale =
+        allocation.kind == EqmomAllocationKind::Film
+            ? eqmom_kernel_detail::scaled_material(kernel, allocation.count, allocation.donor_mass_kg)
+            : 0;
     require(close(signed_mass, expected, roundoff, film_scale),
         "EQMOM frozen species packet disagrees with its mass change.");
     require((mass_change > 0 && signed_mass > 0) || (mass_change < 0 && signed_mass < 0) ||
@@ -539,8 +542,8 @@ void replay_allocation(const Anchor& anchor, const EqmomFrozenAllocationReceipt&
     result.materials.push_back(std::move(receipt));
 }
 
-void replay_crossings(const Anchor& anchor, const EqmomSubstepReplayRecord& record, std::size_t substep,
-    EqmomThermalReplayEvaluation& result)
+void replay_crossings(const KernelSchema& kernel, const Anchor& anchor, const EqmomSubstepReplayRecord& record,
+    std::size_t substep, EqmomThermalReplayEvaluation& result)
 {
     const auto& schema = anchor.config.schema;
     require(record.crossings.size() == schema.segments().size() - 1, "EQMOM frozen interface layout differs.");
@@ -567,6 +570,8 @@ void replay_crossings(const Anchor& anchor, const EqmomSubstepReplayRecord& reco
         for (std::size_t k = 0; k < c.right_incidence.size(); ++k)
             require(close(c.right_incidence[k], k ? 0 : c.net_count), "Invalid right EQMOM crossing incidence.");
 
+        require(eqmom_kernel_detail::crossing_mass_balances(kernel, c),
+            "EQMOM frozen interface incidences do not cancel in physical kg.");
         if (gross_scale > 0)
         {
             // Both incidences share this exact physical mass, composition,
@@ -615,11 +620,12 @@ EqmomQuadratureRule successor_predecessor_rule(
     return rule;
 }
 
-void validate_record(const EqmomPopulationSchema& schema, const EqmomSubstepReplayRecord& record,
+void validate_record(const KernelSchema& kernel, const EqmomSubstepReplayRecord& record,
     const EqmomSubstepReplayRecord* previous, const EqmomExpandedMoments& expected)
 {
+    const auto& schema = kernel.population();
     const double end = record.start_time_s + record.duration_s;
-    require(record.family_fingerprint == schema.fingerprint() && std::isfinite(record.start_time_s) &&
+    require(record.family_fingerprint == kernel.fingerprint() && std::isfinite(record.start_time_s) &&
                 positive(record.duration_s) && std::isfinite(end) && end > record.start_time_s,
         "Invalid EQMOM frozen substep provenance.");
     if (previous)
@@ -648,6 +654,44 @@ void validate_record(const EqmomPopulationSchema& schema, const EqmomSubstepRepl
     }
 }
 
+void validate_mapped_allocations(const KernelSchema& kernel, const EqmomSubstepReplayRecord& record)
+{
+    if (kernel.legacy_encoding())
+        return;
+    const auto& schema = kernel.population();
+    std::vector<Sum> delta(schema.total_moment_width()), magnitudes(delta.size());
+    const auto apply = [&](double kg, double count)
+    {
+        if (const auto owner = schema.owning_segment(kg))
+        {
+            const double x = kernel.coordinate(*owner).physical_mass_kg_to_local(kg);
+            auto term = eqmom_coordinate_detail::ScaledMass::product({count});
+            for (std::size_t k = 0; k < schema.moment_width(*owner); ++k)
+            {
+                const auto i = schema.moment_offset(*owner) + k;
+                const double amount = term.in_units(0);
+                require(std::isfinite(amount), "Unrepresentable coordinate-aware EQMOM replay moment product.");
+                term.append_to(delta[i], 0);
+                magnitudes[i] += std::abs(amount);
+                term = term.times(x);
+            }
+        }
+    };
+    for (const auto& a : record.allocations)
+    {
+        // Masses outside the family never enter its moment stock. An
+        // owned lower endpoint enters the resize ledger before its outlet debit.
+        apply(a.donor_mass_kg, -a.count);
+        apply(a.second_donor_mass_kg, -a.count);
+        apply(a.product_mass_kg, a.count);
+        apply(a.second_product_mass_kg, a.count);
+    }
+    for (std::size_t k = 0; k < delta.size(); ++k)
+        require(
+            close(delta[k].value(), record.signed_moment_change.moments[k], moment_tolerance, magnitudes[k].value()),
+            "EQMOM frozen physical allocations do not reproduce the signed local moment ledger.");
+}
+
 void update_stocks(std::vector<double>& family, std::vector<PhaseThermalState>& phases, const StageMaterial& changes)
 {
     const auto apply = [](double before, const Sum& delta)
@@ -674,9 +718,9 @@ void update_stocks(std::vector<double>& family, std::vector<PhaseThermalState>& 
     }
 }
 
-EqmomCapillaryEquilibriumState equilibrium(const EqmomThermalReplayConfig& config, const EqmomCellThermalInput& input,
-    const EqmomFrozenThermalStock& stock, std::span<const PhaseThermalState> phases, const ExternalEnergy& external,
-    double pressure, std::optional<double> seed)
+EqmomCapillaryEquilibriumState equilibrium(const KernelSchema& kernel, const EqmomThermalReplayConfig& config,
+    const EqmomCellThermalInput& input, const EqmomFrozenThermalStock& stock, std::span<const PhaseThermalState> phases,
+    const ExternalEnergy& external, double pressure, std::optional<double> seed)
 {
     EqmomCapillaryEquilibriumInput trial{config.schema, stock.number, stock.species_moles, stock.moments, stock.rule,
         config.gas, config.surface_tension, phases, input.advected_energy_J, input.work_volume_m3};
@@ -697,13 +741,14 @@ EqmomCapillaryEquilibriumState equilibrium(const EqmomThermalReplayConfig& confi
     trial.basis = config.basis;
     trial.temperature_bracket_K = config.temperature_bracket_K;
     trial.temperature_seed_K = seed;
-    return solve_eqmom_capillary_equilibrium(trial, pressure);
+    return solve_capillary_equilibrium(kernel, trial, pressure);
 }
 } // namespace
 
-EqmomThermalReplayEvaluation evaluate_eqmom_thermal_replay(
+EqmomThermalReplayEvaluation eqmom_kernel_detail::evaluate_thermal_replay(const KernelSchema& kernel,
     const EqmomThermalReplayConfig& config, const EqmomCellThermalInput& input, double carrier_pressure_pa)
 {
+    require(&kernel.population() == &config.schema, "EQMOM replay is bound to a different population schema.");
     validate_config(config, input);
     const auto& schema = config.schema;
     require(positive(carrier_pressure_pa) &&
@@ -730,7 +775,7 @@ EqmomThermalReplayEvaluation evaluate_eqmom_thermal_replay(
     {
         require(static_cast<bool>(input.substeps[j]), "Missing EQMOM frozen substep.");
         const auto& record = *input.substeps[j];
-        validate_record(schema, record, previous, *moments);
+        validate_record(kernel, record, previous, *moments);
 
         EqmomQuadratureRule intermediate_rule;
         const EqmomQuadratureRule* rule = &input.predecessor.rule;
@@ -743,19 +788,20 @@ EqmomThermalReplayEvaluation evaluate_eqmom_thermal_replay(
             rule = &intermediate_rule;
         }
         const EqmomFrozenThermalStock stock{number, family, record.predecessor_moments, *rule};
-        const auto state = equilibrium(config, input, stock, phases, external, carrier_pressure_pa, seed);
+        const auto state = equilibrium(kernel, config, input, stock, phases, external, carrier_pressure_pa, seed);
         seed = state.temperature_K;
         result.anchors.push_back({record.step_id, record.substep_id, state.temperature_K, state.dtemperature_dp_l,
             state.total_volume_m3, state.total_internal_energy_J});
         const Anchor anchor{config, state, fractions, carrier_pressure_pa};
-        replay_crossings(anchor, record, j, result);
+        replay_crossings(kernel, anchor, record, j, result);
         StageMaterial changes(family.size(), phases.size());
         for (std::size_t i = 0; i < record.allocations.size(); ++i)
         {
             require(number > 0 || record.allocations[i].kind == EqmomAllocationKind::Birth,
                 "An empty EQMOM predecessor has no original material allocation.");
-            replay_allocation(anchor, record.allocations[i], j, i, changes, external, result);
+            replay_allocation(kernel, anchor, record.allocations[i], j, i, changes, external, result);
         }
+        validate_mapped_allocations(kernel, record);
         for (const auto& [mass, count] : changes.outside_products)
         {
             const auto terminal = changes.terminal_counts.find(mass);
@@ -784,9 +830,16 @@ EqmomThermalReplayEvaluation evaluate_eqmom_thermal_replay(
         moments->moments, input.successor.moments.moments, "EQMOM replay final moments do not match the successor.");
     match_stocks(
         input.successor.species_moles, family, "EQMOM replay species packets do not recover final native stock.");
-    result.final = equilibrium(config, input, input.successor, phases, external, carrier_pressure_pa, seed);
+    result.final = equilibrium(kernel, config, input, input.successor, phases, external, carrier_pressure_pa, seed);
     result.external_energy_J = external.value.value();
     result.external_energy_pressure_tangent = external.tangent.value();
     return result;
 }
+#ifndef SIMPLEFLUID_EQMOM_TEST_PROVIDER
+EqmomThermalReplayEvaluation evaluate_eqmom_thermal_replay(
+    const EqmomThermalReplayConfig& config, const EqmomCellThermalInput& input, double carrier_pressure_pa)
+{
+    return evaluate_thermal_replay(KernelSchema{config.schema}, config, input, carrier_pressure_pa);
+}
+#endif
 } // namespace SimpleFluid::Reacting
