@@ -19,6 +19,12 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
   get_filename_component(TEST_NAME "${TEST_SRC}" NAME_WE)
   add_executable(${TEST_NAME} "${TEST_SRC}")
   target_link_libraries(${TEST_NAME} SimpleFluid::Equations GTest::gtest_main)
+  if(TEST_NAME STREQUAL "testEqmomSchemaAndInversion")
+    # Compile the hidden Phase 2 providers for the private seam. Public v1
+    # declarations continue to link to the production DSO.
+    target_sources(${TEST_NAME} PRIVATE ../EqmomPopulationSchema.cc ../EqmomInversion.cc ../EqmomQuadrature.cc)
+    target_compile_definitions(${TEST_NAME} PRIVATE SIMPLEFLUID_EQMOM_TEST_PROVIDER)
+  endif()
   if(TEST_NAME STREQUAL "testNativeMeshFactory")
     target_link_libraries(${TEST_NAME} SimpleFluid::Solvers)
   endif()
