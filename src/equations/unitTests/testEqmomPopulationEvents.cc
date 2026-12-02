@@ -7,6 +7,7 @@
 #include "equations/unitTests/EqmomCoordinateFixtures.hh"
 #include "utils/CompensatedSum.hh"
 
+#include <boost/multiprecision/cpp_int.hpp>
 #include <gtest/gtest.h>
 
 #include <algorithm>
@@ -1388,5 +1389,294 @@ TEST(EqmomCoordinateSourceTest, StiffFilmAndOutletExhaustOriginalCubicStockBefor
             withdrawal += entry.family_mole_change.at(0);
     near_source(withdrawal.value(), -.75);
 }
+using WidthBasis = EqmomBetaBirthWidthBasis;
+using Rational = boost::multiprecision::cpp_rational;
+constexpr EqmomBetaBirthWidth relative_birth{WidthBasis::FractionOfNearestEndpointDistance, .01};
+constexpr EqmomBetaBirthWidth absolute_birth{WidthBasis::AbsoluteLocal, .01};
+constexpr double birth_roundoff = 64 * std::numeric_limits<double>::epsilon();
+
+Rational cubic_birth_mass(double origin, double mean, double width)
+{
+    // Independent beta-integral oracle with exact binary64 inputs and a=1.
+    const Rational b(origin), p(mean), s(width);
+    const Rational k2 = p * (p + s) / (1 + s), k3 = k2 * (p + 2 * s) / (1 + 2 * s);
+    return b * b * b + 3 * b * b * p + 3 * b * k2 + k3;
+}
+
+TEST(EqmomTargetedBirthTest, AffineAndCubicTargetMassWithResolvedCutDistances)
+{
+    const auto affine = make_family({2., 6., inf});
+    const auto birth =
+        make_eqmom_beta_birth_for_mean_mass(affine, 2., 3.5, relative_birth, EqmomPhaseExchange::Dissolved);
+    EXPECT_EQ(birth.segment, 0u);
+    EXPECT_EQ(birth.rate.local_mean, .375);
+    EXPECT_EQ(birth.rate.width, .01 * .375);
+    EXPECT_EQ(birth.rate.weight, 2.);
+    EXPECT_EQ(birth.target_mean_mass_kg, 3.5);
+
+    for (const double b : {0., 1., 0x1p10, 0x1p20})
+    {
+        const double lower = b * b * b, upper = (b + 1) * (b + 1) * (b + 1);
+        const auto cubic = eqmom_test::with_coordinates(
+            make_family({lower, upper, inf}, {2, 1}), std::array{cube, physical}, EqmomClosureVersions{3, 2, 2});
+        for (const auto width : {absolute_birth, relative_birth})
+            for (const double mean : {.25, .75, 1 - 0x1p-16})
+            {
+                SCOPED_TRACE(::testing::Message()
+                             << "b " << b << " mean " << mean << " basis " << static_cast<int>(width.basis));
+                const double sigma =
+                    width.basis == WidthBasis::AbsoluteLocal ? width.value : width.value * std::min(mean, 1 - mean);
+                const double target = cubic_birth_mass(b, mean, sigma).convert_to<double>();
+                const auto resolved =
+                    make_eqmom_beta_birth_for_mean_mass(cubic, 2., target, width, EqmomPhaseExchange::Dissolved);
+                EXPECT_NEAR(resolved.rate.local_mean, mean, birth_roundoff * (1 + b));
+                near_source(cubic_birth_mass(b, resolved.rate.local_mean, resolved.rate.width).convert_to<double>(),
+                    target, birth_roundoff);
+            }
+        for (const double target :
+            {lower, upper, std::nextafter(lower, upper), std::nextafter(upper, lower), 2 * upper, inf, -1.})
+            EXPECT_THROW((void) make_eqmom_beta_birth_for_mean_mass(
+                             cubic, 1., target, relative_birth, EqmomPhaseExchange::Dissolved),
+                std::invalid_argument);
+    }
+    EXPECT_THROW(
+        (void) make_eqmom_beta_birth_for_mean_mass(affine, -1., 3.5, relative_birth, EqmomPhaseExchange::Dissolved),
+        std::invalid_argument);
+    EXPECT_THROW((void) make_eqmom_beta_birth_for_mean_mass(
+                     affine, 1., 3.5, {WidthBasis::AbsoluteLocal, 0.}, EqmomPhaseExchange::Dissolved),
+        std::invalid_argument);
+    EXPECT_THROW((void) make_eqmom_beta_birth_for_mean_mass(
+                     affine, 1., 3.5, {static_cast<WidthBasis>(-1), .01}, EqmomPhaseExchange::Dissolved),
+        std::invalid_argument);
+}
+
+TEST(EqmomTargetedBirthTest, RelativeMicrobubbleWidthReplaysWhereExtremeAbsoluteWidthHitsTheBoundary)
+{
+    const auto schema =
+        eqmom_test::with_coordinates(make_family({0., 1.}, {2}), std::array{cube}, EqmomClosureVersions{3, 2, 2});
+    const auto empty = coordinate_atom(schema, 0., 0.);
+    constexpr double target = 1e-18;
+    auto events = batch(schema, .5);
+    const auto make = [&](EqmomBetaBirthWidth width)
+    { return make_eqmom_beta_birth_for_mean_mass(schema, 2., target, width, EqmomReservoirExchange{"birth"}); };
+    for (const double fraction : {.005, .01, .025})
+    {
+        SCOPED_TRACE(fraction);
+        const auto relative = make({WidthBasis::FractionOfNearestEndpointDistance, fraction});
+        near_source(relative.rate.local_mean / relative.rate.width, 1 / fraction, birth_roundoff);
+        near_source(cubic_birth_mass(0., relative.rate.local_mean, relative.rate.width).convert_to<double>(), target,
+            birth_roundoff);
+        events.birth_kernels = {relative};
+        const auto result = advance_eqmom_population(schema, empty.species, empty.population, events);
+        ASSERT_TRUE(result.accepted()) << result.diagnostic;
+        EXPECT_EQ(result.endpoint->population.number, 1.);
+        near_source(mass(schema, *result.endpoint), target, birth_roundoff);
+        Sum count, mass_replay, mol;
+        for (const auto& sample : result.replay.front()->allocations)
+        {
+            EXPECT_EQ(sample.kind, EqmomAllocationKind::Birth);
+            EXPECT_GT(sample.count, 0.);
+            EXPECT_GT(sample.product_mass_kg, 0.);
+            count += sample.count;
+            mass_replay += sample.count * sample.product_mass_kg;
+            mol += sample.family_mole_change[0];
+        }
+        near_source(count.value(), 1., birth_roundoff);
+        near_source(mass_replay.value(), target, birth_roundoff);
+        near_source(mol.value(), target, birth_roundoff);
+    }
+
+    const auto absolute = make(absolute_birth);
+    EXPECT_LT(absolute.rate.local_mean / absolute.rate.width, 1e-12);
+    near_source(cubic_birth_mass(0., absolute.rate.local_mean, absolute.rate.width).convert_to<double>(), target,
+        birth_roundoff);
+    EqmomExpandedMoments raw;
+    const auto block = eqmom_restricted_moments(EqmomKernelKind::Beta, absolute.rate, 0., 1.);
+    raw.moments.assign(block.begin(), block.end());
+    const auto inv = invert_eqmom_moments(schema, raw);
+    ASSERT_TRUE(inv.valid());
+    EXPECT_NO_THROW((void) build_eqmom_quadrature(schema, raw, inv));
+    events.birth_kernels = {absolute};
+    const auto rejected = advance_eqmom_population(schema, empty.species, empty.population, events);
+    EXPECT_EQ(rejected.status, Status::IntegrationFailure);
+    EXPECT_NE(rejected.diagnostic.find("rounded to a support boundary"), std::string::npos);
+    EXPECT_FALSE(rejected.endpoint);
+    EXPECT_TRUE(rejected.replay.empty());
+}
+
+TEST(EqmomTargetedBirthTest, WidthPoliciesReplayAtMatchedTargetsAcrossUnitShape)
+{
+    const auto schema =
+        eqmom_test::with_coordinates(make_family({0., 1.}, {2}), std::array{cube}, EqmomClosureVersions{3, 2, 2});
+    const auto empty = coordinate_atom(schema, 0., 0.);
+    for (const double mean : {.005, .01, .03})
+    {
+        SCOPED_TRACE(mean);
+        const double target = cubic_birth_mass(0., mean, .01).convert_to<double>();
+        for (const auto width : {absolute_birth, relative_birth})
+        {
+            SCOPED_TRACE(static_cast<int>(width.basis));
+            const auto birth =
+                make_eqmom_beta_birth_for_mean_mass(schema, 1., target, width, EqmomPhaseExchange::Dissolved);
+            if (width.basis == WidthBasis::AbsoluteLocal)
+                near_source(birth.rate.local_mean / birth.rate.width, mean / .01, birth_roundoff);
+            else
+                near_source(birth.rate.local_mean / birth.rate.width, 100., birth_roundoff);
+            auto events = batch(schema, 1.);
+            events.birth_kernels = {birth};
+            const auto result = advance_eqmom_population(schema, empty.species, empty.population, events);
+            ASSERT_TRUE(result.accepted()) << result.diagnostic;
+            EXPECT_EQ(result.endpoint->population.number, 1.);
+            near_source(mass(schema, *result.endpoint), target, birth_roundoff);
+            EXPECT_EQ(result.endpoint->quadrature.points.size(), 3u);
+        }
+    }
+}
+
+TEST(EqmomCoordinateSourceTest, NarrowSkewedBetaReplayResolvesTheOuterTail)
+{
+    const auto schema =
+        eqmom_test::with_coordinates(make_family({0., 1.}, {2}), std::array{cube}, EqmomClosureVersions{3, 2, 2});
+    const auto empty = coordinate_atom(schema, 0., 0.);
+    constexpr double mean = 9.9e-7, width = .01 * mean;
+    auto events = batch(schema, 1.);
+    events.birth_kernels = {{0, {1., mean, 9., width}, EqmomReservoirExchange{"raw birth"}}};
+    const auto result = advance_eqmom_population(schema, empty.species, empty.population, events);
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    const Rational p(mean), s(width);
+    const Rational k3 = cubic_birth_mass(0., mean, width);
+    const Rational k4 = k3 * (p + 3 * s) / (1 + 3 * s);
+    Sum fourth;
+    for (const auto& sample : result.replay.front()->allocations)
+    {
+        const double x = std::cbrt(sample.product_mass_kg);
+        fourth += sample.count * x * sample.product_mass_kg;
+    }
+    near_source(fourth.value(), k4.convert_to<double>(), 3.2e-11 + 8 * std::numeric_limits<double>::epsilon());
+    near_source(mass(schema, *result.endpoint), k3.convert_to<double>(), birth_roundoff);
+}
+
+TEST(EqmomTargetedBirthTest, ReservesExactTargetSpeciesAndKeepsChronologicalHalfSteps)
+{
+    const std::vector phases{Phase::Dissolved, Phase::Dispersed, Phase::Resolved};
+    const auto catalog = std::make_shared<const SpeciesCatalog>(std::vector<SpeciesDefinition>{
+        {7, "A", 2., {{"A", 1}}, phases}, {8, "B", 4., {{"B", 1}}, phases}, {9, "C", 8., {{"C", 1}}, phases}});
+    const EqmomPopulationSchema schema{catalog, catalog->fingerprint(), "bubbles", PhaseBinding{}, 1.,
+        {{7, .25}, {8, .75}, {9, 0.}}, {{0., 1., EqmomKernelKind::Beta, 1, 3}}, EqmomLowerBoundaryPolicy::OpenZero,
+        EqmomUpperBoundaryPolicy::FiniteOutletRequired};
+    const EqmomPopulationState empty{0., eqmom_initialize_monodisperse(schema, 0., std::array{0., 0., 0.})};
+    CellSpeciesState stocks(*catalog);
+    stocks.dispersedPopulations.push_back({schema.population(), {0., 0., 0.}});
+    constexpr double target = .375;
+    const std::array packet{target * .25 / 2., target * .75 / 4., 0.};
+    for (std::size_t s = 0; s < packet.size(); ++s)
+        stocks.set_amount(*catalog, static_cast<SpeciesId>(7 + s), Phase::Dissolved, packet[s]);
+    auto events = batch(schema, .5);
+    const auto birth =
+        make_eqmom_beta_birth_for_mean_mass(schema, 2., target, relative_birth, EqmomPhaseExchange::Dissolved);
+    events.birth_kernels = {birth};
+    const auto complete = advance_eqmom_population(schema, stocks, empty, events);
+    ASSERT_TRUE(complete.accepted()) << complete.diagnostic;
+    EXPECT_EQ(complete.endpoint->population.number, 1.);
+    std::array<Sum, 3> replay_moles{};
+    for (const auto& sample : complete.replay.front()->allocations)
+        for (std::size_t s = 0; s < packet.size(); ++s)
+            replay_moles[s] += sample.family_mole_change[s];
+    for (std::size_t s = 0; s < packet.size(); ++s)
+    {
+        const auto id = static_cast<SpeciesId>(7 + s);
+        EXPECT_EQ(complete.endpoint->species.amount(*catalog, id, Phase::Dissolved), 0.);
+        EXPECT_EQ(complete.endpoint->species.amount(*catalog, id, Phase::Dispersed, schema.population()), packet[s]);
+        near_source(replay_moles[s].value(), packet[s], birth_roundoff);
+    }
+
+    const auto refined = advance_eqmom_population_substepped(schema, stocks, empty, events);
+    ASSERT_TRUE(refined.accepted()) << refined.diagnostic;
+    ASSERT_EQ(refined.replay.size(), 2u);
+    EXPECT_EQ(refined.replay[1]->start_time_s, .25);
+    EXPECT_EQ(refined.replay[0]->successor_moments.moments, refined.replay[1]->predecessor_moments.moments);
+    EXPECT_EQ(refined.endpoint->population.number, 1.);
+    near_source(refined.endpoint->moments.moments, complete.endpoint->moments.moments, birth_roundoff);
+
+    auto short_stocks = stocks;
+    short_stocks.set_amount(*catalog, 8, Phase::Dissolved, std::nextafter(packet[1], 0.));
+    const auto shortfall = advance_eqmom_population(schema, short_stocks, empty, events);
+    EXPECT_EQ(shortfall.status, Status::SpeciesDonorOverdraw);
+    ASSERT_TRUE(shortfall.shortfall);
+    EXPECT_EQ(shortfall.shortfall->species, 8);
+    EXPECT_FALSE(shortfall.endpoint);
+    EXPECT_TRUE(shortfall.replay.empty());
+
+    events.birth_kernels.push_back(birth);
+    const auto competing = advance_eqmom_population(schema, stocks, empty, events);
+    EXPECT_EQ(competing.status, Status::SpeciesDonorOverdraw);
+    EXPECT_FALSE(competing.endpoint);
+    events.birth_kernels = {birth};
+    auto opposing = birth;
+    events.birth_kernels.front().target_mean_mass_kg = target * 1.01;
+    opposing.target_mean_mass_kg = target * .99;
+    events.birth_kernels.push_back(opposing);
+    const auto changed = advance_eqmom_population(schema, stocks, empty, events);
+    EXPECT_EQ(changed.status, Status::IntegrationFailure);
+    EXPECT_FALSE(changed.endpoint);
+
+    events.birth_kernels = {
+        make_eqmom_beta_birth_for_mean_mass(schema, 0., target, relative_birth, EqmomPhaseExchange::Dissolved)};
+    const auto zero = advance_eqmom_population(schema, stocks, empty, events);
+    ASSERT_TRUE(zero.accepted()) << zero.diagnostic;
+    EXPECT_EQ(zero.endpoint->population.number, 0.);
+    EXPECT_TRUE(zero.replay.front()->allocations.empty());
+    EXPECT_EQ(zero.endpoint->species.amount(*catalog, 8, Phase::Dissolved), packet[1]);
+}
+
+TEST(EqmomTargetedBirthTest, BroadenedPredecessorFeedsGrowthCoalescenceBreakupAndFilm)
+{
+    const auto schema = make_family({0., 1., inf});
+    const auto empty = coordinate_atom(schema, 0., 0.);
+    constexpr double kg = .5;
+    auto events = batch(schema, 1.);
+    events.birth_kernels = {make_eqmom_beta_birth_for_mean_mass(
+        schema, 1., kg, {WidthBasis::AbsoluteLocal, .5}, EqmomPhaseExchange::Dissolved)};
+    const auto born = advance_eqmom_population(schema, empty.species, empty.population, events);
+    ASSERT_TRUE(born.accepted()) << born.diagnostic;
+    EXPECT_GT(born.endpoint->quadrature.points.size(), 1u);
+    auto next = batch(schema, .5);
+    next.start_time_s = 1.;
+    next.substep_id = 1;
+    const auto step = [&](const EqmomEventBatch& next_events)
+    { return advance_eqmom_population(schema, born.endpoint->species, born.endpoint->population, next_events); };
+
+    next.growth.emplace();
+    next.growth->affine = {{0, 0., 0., .0625}, {1, 0., 0., .0625}};
+    const auto grown = step(next);
+    ASSERT_TRUE(grown.accepted()) << grown.diagnostic;
+    near_source(grown.endpoint->population.number, 1., 2e-9);
+    near_source(mass(schema, *grown.endpoint), kg * std::exp(.03125), 2e-9);
+    EXPECT_EQ(grown.replay.front()->predecessor_samples.size(), born.endpoint->quadrature.points.size());
+
+    next.growth.reset();
+    next.coalescence.constant = .125;
+    const auto merged = step(next);
+    ASSERT_TRUE(merged.accepted()) << merged.diagnostic;
+    near_source(merged.endpoint->population.number, 1 - .03125, 2e-9);
+    near_source(mass(schema, *merged.endpoint), kg, 2e-9);
+
+    next.coalescence = {};
+    next.breakup = EqmomBreakupLaw{[](double, std::uint32_t) { return .125; }, {.125, .125}, {}, {{.5, 1.}}};
+    const auto split = step(next);
+    ASSERT_TRUE(split.accepted()) << split.diagnostic;
+    near_source(split.endpoint->population.number, 1 + .0625, 2e-9);
+    near_source(mass(schema, *split.endpoint), kg, 2e-9);
+
+    next.breakup.reset();
+    const double dissolved = 64. - kg;
+    next.film = EqmomImplicitFilm{7, 1.,
+        [dissolved](const EqmomSecondaryPoint&, std::uint32_t) { return EqmomFilmValues{.25, 1., dissolved + .125}; }};
+    const auto film = step(next);
+    ASSERT_TRUE(film.accepted()) << film.diagnostic;
+    near_source(film.endpoint->population.number, 1., 2e-9);
+    near_source(mass(schema, *film.endpoint), kg - (.125 * .125) / (1 + .125), 2e-9);
+}
+
 } // namespace
 } // namespace SimpleFluid::Reacting

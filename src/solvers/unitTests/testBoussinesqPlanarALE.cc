@@ -4111,6 +4111,78 @@ TEST(BoussinesqSpeciesPlanarALETest, ContinuousBirthAtEqualNumberAndKgHasShapeDe
     testing::Test::RecordProperty("max_host_birth_moment_relative_error", metric.str());
 }
 
+TEST(BoussinesqSpeciesPlanarALETest, EqmomMassTargetedNucleationUsesTheActualCellVolume)
+{
+    namespace M = SimpleFluid::Testing::ReactingMixture;
+    namespace R = SimpleFluid::Reacting;
+    constexpr double dt = .01, cut_mass = 1e-11, target = cut_mass / 8, volumetric_rate = 2.5e5;
+    M::Mixture mixture(false, false, R::EnergyConvention::SensibleEnergy, 0);
+    mixture.liquid = R::make_linear_compressible_mixture_liquid(
+        mixture.catalog, M::bounds, [](std::span<const double>)
+        { return R::LinearCompressibleMixtureLiquid{300, 101325, 10, 100000, 1e-3, 1e-9, 0, .01, 0}; },
+        R::EnergyConvention::SensibleEnergy);
+    M::InitialMixture seed;
+    seed.populations = {{"micro", 0., 0., 1.}};
+    auto options = M::field_options(mixture, seed);
+    options.reference_pressure = 101325.;
+    options.rise_velocity_mode = SimpleFluid::BubbleRiseVelocityMode::ZeroSlip;
+    options.free_surface_patches = {"zmax"};
+    options.population_substep_relative_tolerance = .01;
+    auto eqmom = std::make_shared<R::BoussinesqEqmomOptions>();
+    using Flow = R::LowMachMixtureSolver;
+    std::vector<R::EqmomMassFraction> fractions;
+    for (const auto& species : mixture.catalog->species())
+        fractions.push_back({species.id, species.id == M::gas_one ? 1. : 0.});
+    eqmom->schema = std::make_shared<const R::EqmomPopulationSchema>(mixture.catalog, mixture.catalog->fingerprint(),
+        "micro", Flow::PhaseRoleDescriptor{Flow::PhaseRole::DispersedGas, "micro"}, cut_mass, std::move(fractions),
+        std::vector<R::EqmomSegmentSpec>{
+            {0., cut_mass, R::EqmomKernelKind::Beta, 2, 3, 0, R::EqmomCoordinateKind::CubeRootPhysicalMass},
+            {cut_mass, std::numeric_limits<double>::infinity(), R::EqmomKernelKind::ShiftedGamma, 1, 2}},
+        R::EqmomLowerBoundaryPolicy::OpenZero, R::EqmomUpperBoundaryPolicy::Unbounded,
+        R::EqmomClosureVersions{3, 2, 2});
+    const auto& schema = *eqmom->schema;
+    std::size_t callbacks = 0;
+    eqmom->events = [&](const R::ReactionContext& context, double, double, double)
+    {
+        ++callbacks;
+        R::EqmomEventBatch events;
+        events.birth_kernels.push_back(R::make_eqmom_beta_birth_for_mean_mass(schema,
+            volumetric_rate * context.environment.bulkVolume, target,
+            {R::EqmomBetaBirthWidthBasis::FractionOfNearestEndpointDistance, .01}, R::EqmomPhaseExchange::Dissolved));
+        return events;
+    };
+    eqmom->slip_speed = [](double, double, double) { return 0.; };
+    options.eqmom = eqmom;
+
+    auto configured = TypedSpeciesSurface::make_with_settings(options, 60);
+    auto& coupling = *configured.coupling;
+    auto& gas = *coupling.find_reacting_gas_model();
+    coupling.step();
+    const auto& comm = *configured.mesh->owned_cell_map()->getComm();
+    const int local_callbacks = callbacks > 0 ? 1 : 0;
+    int any_callbacks = 0;
+    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &local_callbacks, &any_callbacks);
+    EXPECT_EQ(any_callbacks, 1);
+    for (std::size_t c = 0; c < configured.mesh->num_owned_cells(); ++c)
+    {
+        const auto cell = static_cast<Pack::local_ordinal_type>(c);
+        const double density = gas.population_number_field("micro").value(cell);
+        const double count = density * configured.mesh->cell_volume(cell);
+        EXPECT_NEAR(density, volumetric_rate * dt, 2e-9 * volumetric_rate * dt);
+        const auto state = gas.cell_species_state(cell);
+        const auto& moles = state.dispersedPopulations.front().amounts;
+        EXPECT_NEAR(schema.scaled_mass(moles), count * target / cut_mass, 2e-10 * count * target / cut_mass);
+        const auto expanded = eqmom_unpack_moments(schema, count, moles, gas.eqmom_shapes()[c]);
+        const auto inv = invert_eqmom_moments(schema, expanded);
+        ASSERT_TRUE(inv.valid());
+        ASSERT_EQ(inv.segments[0].status, R::EqmomInversionStatus::OneKernel);
+        const auto& primary = inv.segments[0].components.front();
+        EXPECT_NEAR(primary.physical_mean_kg, target, 2e-10 * target);
+        EXPECT_LT(primary.local_mean, .5);
+        EXPECT_NEAR(primary.width / primary.local_mean, .01, 2e-10);
+    }
+}
+
 TEST(BoussinesqSpeciesPlanarALETest, EqmomRefinedSourceGridSurvivesCorrectorReplayAndFailedStep)
 {
     namespace M = SimpleFluid::Testing::ReactingMixture;

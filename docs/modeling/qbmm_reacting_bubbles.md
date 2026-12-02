@@ -41,6 +41,12 @@ For zero surface tension and common gas density $\rho_g$, exact volume is $G / \
   - **Coalescence & Breakup:** Coalescence of masses $x, y$ changes moments by $\Delta H_k = E[((x+y)/x_*)^k - (x/x_*)^k - (y/x_*)^k]$ ($\Delta H_0 = -E$, $\Delta H_1 = 0$), reserving two donor counts for same-node pairs. Breakup conserves mass ($\sum_j b_j x_j = x$) while modifying count and higher moments. Neither event conserves interfacial area.
 - **Unresolved `BulkGas` Pool:** `SpeciesPhase::Resolved` bound to `PhaseRole::BulkGas` stores gas material and energy without bubble-size moments. Dispersed-to-pool drains remove matching atoms and count-death provenance; pool-to-dispersed births draw from an occupied compatible pool using an explicit birth spectrum. Exchange area is a supplied closure, not inferred from pool volume.
 
+### Mass-Targeted EQMOM Nucleation
+
+`make_eqmom_beta_birth_for_mean_mass` takes a per-cell count rate, expected physical kg per bubble, a counterpart, and an explicit local width law. A volumetric rate is multiplied by the actual bulk cell volume once. For a `PhysicalMass` segment the coordinate mean is affine in the target. A `CubeRootPhysicalMass` segment solves for the mean of the cubic mass functional. This accounts for the second and third coordinate moments of the birth spectrum.
+
+`AbsoluteLocal` supplies $\sigma$ directly. `FractionOfNearestEndpointDistance` supplies $\rho$ for $\sigma=\rho\min(\xi,1-\xi)$. For example, $\rho=0.01$ gives about 10% coordinate coefficient of variation near the lower cut and both Beta shapes are at least 100. At $m_*/a^3=10^{-18}$ on a zero-origin cubic segment, this width yields $\xi\simeq9.90\times10^{-7}$. Absolute $\sigma=0.01$ at the same target gives $\xi\simeq5.15\times10^{-15}$ and can leave the positive source rule unable to represent interior samples. The caller supplies the width law and its physical justification.
+
 ## Thermodynamics, Capillarity, and Algebraic Slip Closures
 
 - **Common-Pressure vs. Capillary Closures:** Under common absolute pressure and zero surface tension, each node has volume $v_a = x_a v_b(p, T, Y_b)$, total phase volume $V_b = M_b v_b$, equivalent-sphere radius $r_a = (3 v_a / 4\pi)^{1/3}$, interfacial area $A_b = \sum_a N_a 4\pi r_a^2$, and Sauter mean diameter $d_{32} = 6 V_b / A_b$. Under active capillarity, each atom evaluates the gas EOS at its internal Laplace pressure $p_a = p_l + 2\sigma / r_a$ using the mechanical gas-energy basis; complete disappearance into liquid redistributes the mechanical residual $-2\sigma A / 3$ to liquid.

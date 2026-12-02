@@ -6,6 +6,7 @@
 #include "equations/EqmomQuadrature.hh"
 
 #include <functional>
+#include <optional>
 #include <variant>
 
 namespace SimpleFluid::Reacting
@@ -68,7 +69,28 @@ struct EqmomBirthKernel
     std::size_t segment;
     EqmomPrimaryComponent rate; ///< weight is count/s. Supply a local mean and width.
     EqmomTransferCounterpart counterpart;
+    std::optional<double> target_mean_mass_kg = std::nullopt; ///< Material authority for a targeted birth.
 };
+
+enum class EqmomBetaBirthWidthBasis
+{
+    AbsoluteLocal,
+    FractionOfNearestEndpointDistance
+};
+
+struct EqmomBetaBirthWidth
+{
+    EqmomBetaBirthWidthBasis basis;
+    double value;
+};
+
+/** Build a continuous Beta birth with the supplied expected kg per bubble.
+ * The target must lie strictly inside a finite Beta segment. Zero rate is an empty event.
+ * @throws std::invalid_argument For invalid inputs or an unresolved positive-rate mass solve.
+ */
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_EXPORT EqmomBirthKernel make_eqmom_beta_birth_for_mean_mass(
+    const EqmomPopulationSchema& schema, double number_per_s, double target_mean_mass_kg, EqmomBetaBirthWidth width,
+    EqmomTransferCounterpart counterpart);
 
 struct EqmomCoalescenceLaw
 {

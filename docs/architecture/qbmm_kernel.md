@@ -79,6 +79,8 @@ An accepted candidate supplies a compact state and its reconciled expanded block
 
 Characteristics trace growth in kg and map cut preimages and final masses into receiving bases; affine projection applies to affine physical-to-physical routes and cubic dilations while nonlinear routes refine mapped output; coalescence and breakup split cut domains and certify destination moments and donor marginals. Accepted source records retain bidirectional cut crossings, and thermal replay reconstructs signed local moments before accepting chronological successors.
 
+The mass-targeted Beta birth builder brackets an interior mean for a finite segment. It compares binary-scaled mass increments above the exact lower cut or deficits from the upper cut, retaining the stored cubic coefficient products. Rates are per cell and a zero rate is empty. The target reserves the integrated native species packet, and the analytic product and frozen positive replay must each certify kg and species at $64\epsilon$ per event. The positive replay retains its source certificates. A targeted full-support Beta whose adaptive tail packets cannot represent moles can use a certified Gaussian replay of the same kernel. Positive samples that round onto a support boundary reject. The legacy raw birth takes its material authority from the supplied kernel's actual moments.
+
 Canonical schema revision 2 encodes per-segment coordinate tags, canonical kg inputs, and the closure versions. `{2, 2, 2}` remains the default and selects legacy inversion. `{3, 2, 2}` selects centered inversion and has a distinct fingerprint. EQMOM archive v13 requires matching canonical schema bytes on restore. See [the solver and restart contract](low_mach_reacting_flow.md#eqmom-restart-and-migration).
 
 ---
