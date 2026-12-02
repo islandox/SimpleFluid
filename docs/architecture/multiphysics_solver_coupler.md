@@ -103,6 +103,13 @@ internal replay. The outward catch performs eager rollback; destruction does
 not initiate a transaction or MPI work. The implementation is included only by
 the compiled coupler `.tcc` and adds no persistent coupler state.
 
+The EQMOM corrector snapshot binds the revision-2 schema fingerprint and
+allocates `total_moment_width()` entries per owned cell in addition to the
+species and count channels. `ALESpeciesVisit` expands the compact stock and
+visits every stored order of every segment. Equal native number and kg can
+still produce a shape residual and a different slip or escape response.
+Empty owners participate in the same convergence and source-grid checks.
+
 With EQMOM source accuracy control enabled, each owned cell retains its
 accuracy-tested time intervals across internal correctors of the same step.
 Each corrector replays from the accepted physical state and re-evaluates the

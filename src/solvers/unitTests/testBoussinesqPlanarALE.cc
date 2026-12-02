@@ -5,6 +5,7 @@
 
 #include "solvers/unitTests/CoupledBackendTestSupport.hh"
 #include <gtest/gtest.h>
+#include <sstream>
 
 #include "ALESpeciesDenseOracle.hh"
 #include "GeneralGasModelTestSupport.hh"
@@ -3979,9 +3980,135 @@ TEST(BoussinesqSpeciesPlanarALETest, RankLocalSourceFailureAfterMotionRestoresGe
         EXPECT_DOUBLE_EQ(configured.mesh->cell_volume(static_cast<Pack::local_ordinal_type>(c)), volumes[c]);
     // Remain below the manufactured duration threshold while resolving the
     // accepted volume increment before division by dt on double-only platforms.
-    configured.solver->set_time_step(1e-3);
+    configured.solver->set_time_step(std::nextafter(1e-3, 0.));
     EXPECT_NO_THROW(coupling.step());
     EXPECT_EQ(gas.species_event_receipt().revision, receipt.revision + 1);
+}
+
+TEST(BoussinesqSpeciesPlanarALETest, ContinuousBirthAtEqualNumberAndKgHasShapeDependentCapEscape)
+{
+    namespace M = SimpleFluid::Testing::ReactingMixture;
+    namespace R = SimpleFluid::Reacting;
+    constexpr double dt = .01, cut_mass = 1e-11, rate = 2.5e5;
+    constexpr double birth_count = rate * dt;
+    // Beta(2,2) and Beta(3/4,1) both have E[x^3]=1/5. Their
+    // fourth moments are 1/7 and 3/19, respectively.
+    constexpr std::array shapes{std::array{2., 2.}, std::array{.75, 1.}};
+    constexpr std::array fourth{1. / 7, 3. / 19};
+    std::array<double, 2> escape{};
+    double worst_local_moment_error = 0.;
+    for (std::size_t variant = 0; variant < shapes.size(); ++variant)
+    {
+        SCOPED_TRACE(variant);
+        const auto [a, b] = shapes[variant];
+        M::Mixture mixture(false, false, R::EnergyConvention::SensibleEnergy, 0);
+        mixture.liquid = R::make_linear_compressible_mixture_liquid(
+            mixture.catalog, M::bounds, [](std::span<const double>)
+            { return R::LinearCompressibleMixtureLiquid{300, 101325, 10, 100000, 1e-3, 1e-9, 0, .01, 0}; },
+            R::EnergyConvention::SensibleEnergy);
+        M::InitialMixture seed;
+        seed.populations = {{"micro", 0., 0., 1.}};
+        auto options = M::field_options(mixture, seed);
+        options.reference_pressure = 101325.;
+        options.rise_velocity_mode = SimpleFluid::BubbleRiseVelocityMode::ZeroSlip;
+        options.free_surface_patches = {"zmax"};
+        options.population_substep_relative_tolerance = .01;
+        bool birth = true;
+        auto eqmom = std::make_shared<R::BoussinesqEqmomOptions>();
+        using Flow = R::LowMachMixtureSolver;
+        std::vector<R::EqmomMassFraction> fractions;
+        for (const auto& species : mixture.catalog->species())
+            fractions.push_back({species.id, species.id == M::gas_one ? 1. : 0.});
+        eqmom->schema =
+            std::make_shared<const R::EqmomPopulationSchema>(mixture.catalog, mixture.catalog->fingerprint(), "micro",
+                Flow::PhaseRoleDescriptor{Flow::PhaseRole::DispersedGas, "micro"}, cut_mass, std::move(fractions),
+                std::vector<R::EqmomSegmentSpec>{
+                    {0., cut_mass, R::EqmomKernelKind::Beta, 2, 3, 0, R::EqmomCoordinateKind::CubeRootPhysicalMass},
+                    {cut_mass, std::numeric_limits<double>::infinity(), R::EqmomKernelKind::ShiftedGamma, 1, 2}});
+        eqmom->events = [&](const R::ReactionContext&, double, double, double)
+        {
+            R::EqmomEventBatch event;
+            if (birth)
+                event.birth_kernels.push_back(
+                    {0, {rate, a / (a + b), 0., 1 / (a + b)}, R::EqmomPhaseExchange::Dissolved});
+            return event;
+        };
+        // At zero tension and common T,p, radius is proportional to x.
+        // The first nonzero cap kg flux is therefore proportional to E[x^4].
+        eqmom->slip_speed = [&](double radius, double, double) { return birth ? 0. : 100 * radius; };
+        options.eqmom = eqmom;
+
+        auto configured = TypedSpeciesSurface::make_with_settings(options, 60);
+        const auto& comm = *configured.mesh->owned_cell_map()->getComm();
+        auto& coupling = *configured.coupling;
+        auto& gas = *coupling.find_reacting_gas_model();
+        coupling.step();
+        EXPECT_TRUE(std::ranges::none_of(gas.physical_escape_events(),
+            [](const auto& event) { return event.phase == R::SpeciesPhase::Dispersed && event.moles > 0.; }));
+        const auto baseline_vent = coupling.free_surface_diagnostics().vented_gas_moles;
+        const auto gas_one_vented = [](const auto& vent)
+        {
+            const auto found = vent.find("gas_one");
+            return found != vent.end() ? found->second : 0.;
+        };
+        const auto& schema = *eqmom->schema;
+        for (std::size_t c = 0; c < configured.mesh->num_owned_cells(); ++c)
+        {
+            const auto cell = static_cast<Pack::local_ordinal_type>(c);
+            const auto count = gas.population_number_field("micro").value(cell) * configured.mesh->cell_volume(cell);
+            const auto state = gas.cell_species_state(cell);
+            const auto& moles = state.dispersedPopulations.front().amounts;
+            EXPECT_NEAR(count, birth_count, 2e-10 * birth_count);
+            EXPECT_NEAR(schema.scaled_mass(moles), birth_count / 5, 2e-10 * birth_count / 5);
+            const auto expanded = eqmom_unpack_moments(schema, count, moles, gas.eqmom_shapes()[c]);
+            const auto block = expanded.segment(schema, 0);
+            double expected = birth_count;
+            for (unsigned k = 0; k < block.size(); ++k)
+            {
+                SCOPED_TRACE(k);
+                const double error = std::abs(block[k] - expected) / expected;
+                EXPECT_LE(error, 2e-10);
+                worst_local_moment_error = std::max(worst_local_moment_error, error);
+                expected *= (a + k) / (a + b + k);
+            }
+        }
+
+        auto checkpoint = coupling.create_coupling_checkpoint();
+        const auto previous_receipt = gas.species_event_receipt();
+        birth = false;
+        const auto advance = [&]
+        {
+            coupling.step();
+            EXPECT_EQ(gas.species_event_receipt().revision, previous_receipt.revision + 1);
+            double escaped = 0.;
+            for (const auto& event : gas.physical_escape_events())
+                if (event.species == M::gas_one && event.phase == R::SpeciesPhase::Dispersed)
+                    escaped += event.moles;
+            EXPECT_GT(escaped, 0.);
+            const auto vented = coupling.free_surface_diagnostics().vented_gas_moles;
+            const double before = gas_one_vented(baseline_vent);
+            const double after = gas_one_vented(vented);
+            EXPECT_NEAR(after - before, escaped,
+                4096 * std::numeric_limits<double>::epsilon() * (std::abs(before) + std::abs(after) + escaped));
+            return escaped;
+        };
+        escape[variant] = advance();
+        coupling.restore_coupling_checkpoint(checkpoint);
+        EXPECT_EQ(gas.species_event_receipt(), previous_receipt);
+        EXPECT_EQ(coupling.free_surface_diagnostics().vented_gas_moles, baseline_vent);
+        const auto replay = advance();
+        EXPECT_NEAR(replay, escape[variant], 2e-10 * escape[variant]);
+        coupling.accept_coupling_checkpoint(checkpoint);
+        double global_error = 0;
+        Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &worst_local_moment_error, &global_error);
+        worst_local_moment_error = global_error;
+    }
+    // Require a resolved change with the predicted sign. The margin allows
+    // for the independently converged carrier and geometry trial responses.
+    EXPECT_GT(escape[1] - escape[0], .5 * (fourth[1] / fourth[0] - 1) * escape[0]);
+    std::ostringstream metric;
+    metric << std::scientific << worst_local_moment_error;
+    testing::Test::RecordProperty("max_host_birth_moment_relative_error", metric.str());
 }
 
 TEST(BoussinesqSpeciesPlanarALETest, EqmomRefinedSourceGridSurvivesCorrectorReplayAndFailedStep)
@@ -4058,15 +4185,15 @@ TEST(BoussinesqSpeciesPlanarALETest, EqmomRefinedSourceGridSurvivesCorrectorRepl
                 EXPECT_NE(observation.blocking_mask, 0u);
                 EXPECT_EQ(full_interval_calls, 2 * cells); // Event discovery and root accuracy probe.
                 full_interval_calls = 0;
-                coarse_disagreement_calls = 2 * cells;
+                coarse_disagreement_calls = rank == 0 ? 2 * cells : 0;
             }
             else if (checked_correctors.size() == 2)
             {
                 EXPECT_EQ(observation.corrector, 3);
                 // Corrector 2 discovers events and tests the original root.
-                // Corrector 3 only discovers events at the root. Its accuracy
-                // probes begin on the retained pair of shorter gates.
-                EXPECT_EQ(full_interval_calls, 3 * cells);
+                // Rank zero has a retained pair of shorter intervals.
+                // Other ranks still discover and test the original root.
+                EXPECT_EQ(full_interval_calls, (rank == 0 ? 3 : 4) * cells);
                 EXPECT_EQ(coarse_disagreement_calls, 0u);
                 if (reject && rank == 0)
                     throw std::runtime_error("manufactured stable-grid observer failure");

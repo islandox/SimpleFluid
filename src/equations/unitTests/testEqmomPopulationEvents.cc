@@ -14,6 +14,7 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <sstream>
 
 namespace SimpleFluid::Reacting
 {
@@ -1073,6 +1074,7 @@ TEST(EqmomCoordinateSourceTest, PhysicalTranslationUsesDestinationMomentsAcrossC
 {
     constexpr double displacement = .25;
     constexpr double tolerance = 8e-10;
+    double maximum_error = 0.;
     for (const auto receiver : {cube, physical})
     {
         SCOPED_TRACE(static_cast<int>(receiver));
@@ -1109,6 +1111,7 @@ TEST(EqmomCoordinateSourceTest, PhysicalTranslationUsesDestinationMomentsAcrossC
                 const double reference = integrate_simpson(a, b, 4096, function);
                 near_source(integrate_simpson(a, b, 2048, function), reference, tolerance / 16);
                 near_source(moments[k], reference, tolerance);
+                maximum_error = std::max(maximum_error, std::abs(moments[k] - reference) / reference);
             }
         }
         EXPECT_EQ(result.crossings[0].left_incidence.size(), 5u);
@@ -1117,6 +1120,9 @@ TEST(EqmomCoordinateSourceTest, PhysicalTranslationUsesDestinationMomentsAcrossC
         // A nonlinear transported-coordinate map needs a comparison rule.
         EXPECT_GT(result.replay[0]->donor_evaluations, result.replay[0]->allocations.size());
     }
+    std::ostringstream metric;
+    metric << std::scientific << maximum_error;
+    testing::Test::RecordProperty("max_translation_moment_relative_error", metric.str());
 }
 
 TEST(EqmomCoordinateSourceTest, PhysicalAtomEntersAWideCubicSegmentInKg)
