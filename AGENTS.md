@@ -36,7 +36,7 @@ Tpetra, and MPI. Google Test supplies unit tests.
 | `src/examples`, `src/benchmarks` | Applications, verification workloads, and benchmarks |
 | `cmake` | Shared build, dependency, testing, and ABI policy |
 | `verification/openfoam` | External comparison cases and launchers |
-| `docs/architecture`, `docs/modeling` | API/algorithm contracts and physical assumptions |
+| `docs/architecture`, `docs/modeling`, `docs/guides`, `docs/verification` | API/algorithm contracts, physical assumptions, guides, and qualification gates |
 
 Keep dependencies directed from applications toward lower-level components.
 Use existing `simplefluid_` CMake helpers and component targets; see
@@ -77,7 +77,7 @@ Multi-config executable paths include the configuration, such as
   the intended tests actually ran with the required number of ranks.
 - Shared-library, visibility, explicit-instantiation, or toolchain changes need
   the relevant ABI/export tests, including `simplefluid_elf_export_boundary`
-  on supported ELF builds. See [docs/trilinos_backend.md](docs/trilinos_backend.md).
+  on supported ELF builds. See [the Trilinos backend guide](docs/guides/trilinos_backend.md).
 - SimpleFluid-side OpenFOAM launchers must source
   `verification/environments.sh`, call `export_build_env`, build through
   `simplefluid_build_target`, and resolve binaries with `simplefluid_executable`.
@@ -91,7 +91,7 @@ Multi-config executable paths include the configuration, such as
   queries, `.ipp` inline/caller-dependent definitions, and compiled `.tcc`/`.cc`
   implementations with supported explicit instantiations. Check the owning
   module before moving definitions; custom template consumers may need their
-  own implementation provider. See [docs/mesh_traverse.md](docs/mesh_traverse.md).
+  own implementation provider. See [the mesh traversal guide](docs/guides/mesh_traverse.md).
 - Keep native `MeshHandle`/`FieldStored` execution native. Preserve legacy
   `Mesh` compatibility and caller object identity where that path is supported.
 - Preserve owned/ghost maps, local/global indexing, canonical face identity,
@@ -113,6 +113,37 @@ Multi-config executable paths include the configuration, such as
 - Honor documented support/rejection matrices. Component coverage does not
   establish support for every mesh, physics combination, or MPI rank count.
 
+## Active contracts and loop circuit-breakers
+
+When working on reacting multiphase, QBMM/EQMOM, or planar-ALE paths, read the
+active detailed contracts alongside `MAINTENANCE.md`:
+- [QBMM/EQMOM kernel contract](docs/architecture/qbmm_kernel.md), [transport & coupling](docs/architecture/qbmm_transport_and_coupling.md), and [restart & reporting](docs/architecture/qbmm_restart_and_reporting.md)
+- [QBMM reacting bubble modeling specification](docs/modeling/qbmm_reacting_bubbles.md) and [qualification contract](docs/verification/qbmm_qualification.md)
+- [Planar free-surface volume budget and ALE contract](docs/modeling/planar_free_surface_volume_budget.md)
+
+To prevent multi-hour review-debug-verification loops, strictly enforce these
+stopping and triage rules:
+
+- **Two-attempt cap on budget and symbol gates:** If a change passes functional
+  and numerical correctness but fails a fixed memory/budget cap or an ELF export
+  ceiling (`CheckElfExports.cmake` / `CheckFvmExports.cmake`) after **at most
+  two focused optimization attempts**, **STOP** rewriting data structures or
+  ownership graphs. Report the exact measured vs. allowed telemetry (`used`,
+  `request`, `limit`, or symbol count) to the user and ask whether to adjust the
+  gate or pursue a separate structural refactor.
+- **Preserve intentional negative-control oracles:** Before altering shared
+  operators to make a failing test pass, verify whether the test intentionally
+  asserts rejection (such as an incompatible restart archive, schema/donor
+  overdraw, or lower-order baseline comparison).
+- **Fast inner-loop verification first:** During iterative debugging, build only
+  the single affected test target and run the narrowest
+  `--gtest_filter='<Suite.Case>'` in serial or 2-rank MPI with `--timeout 60`
+  before launching long multi-rank campaigns.
+- **MPI sandbox socket failures:** If `mpiexec` fails before `main()` due to
+  PMIx or local socket creation restrictions in a sandboxed runner, classify it
+  immediately as an environment/launcher restriction (rerun with host socket
+  permissions or report it), never as a solver deadlock or code regression.
+
 ## Commit messages
 
 Follow the [commit-message format and workflow](MAINTENANCE.md#commit-messages)
@@ -121,9 +152,11 @@ when drafting messages or preparing an authorized commit.
 ## Documentation and handoff
 
 Update public contracts with behavior changes. Keep architecture in
-`docs/architecture`, physical assumptions in `docs/modeling`, and outstanding
-work in `TODO.md`. Keep dated run logs, profiles, hashes, and timing samples in
-local build artifacts rather than adding per-iteration review diaries.
+`docs/architecture`, physical assumptions in `docs/modeling`, implementation
+guides in `docs/guides`, qualification gates in `docs/verification`, and
+outstanding work in `TODO.md`. Keep dated run logs, profiles, hashes, and
+timing samples in local build artifacts rather than adding per-iteration review
+diaries.
 
 For numerical or performance work, compare matched cases and record provenance,
 conservation/accuracy results, and measurement limits. Distinguish implemented,
