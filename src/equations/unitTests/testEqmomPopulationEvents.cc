@@ -3,6 +3,7 @@
  */
 #include "equations/EqmomPopulationEvents.hh"
 #include "equations/EqmomSourceMeasure.hh"
+#include "equations/details/EqmomGaussianRule.hh"
 #include "equations/details/EqmomSourceReceipts.hh"
 #include "equations/unitTests/EqmomCoordinateFixtures.hh"
 #include "utils/CompensatedSum.hh"
@@ -1038,12 +1039,14 @@ TEST(EqmomPopulationEventsTest, StepDoublingCommitsChronologicalReceiptsAndRefin
     const EqmomPopulationState slab{1., eqmom_pack_moments(cell.schema, 1., std::array{.5}, uniform)};
     auto reversing = cell.batch();
     reversing.growth.emplace();
-    reversing.growth->rate = [](double, std::uint32_t, double t) { return t < .5 ? .25 : -.25; };
+    // Translate a tenth of the uniform slab through the interface on each leg.
+    constexpr double speed = .2;
+    reversing.growth->rate = [](double, std::uint32_t, double t) { return t < .5 ? speed : -speed; };
     reversing.growth->time_breaks_s = {.5};
     const auto full = advance_eqmom_population(cell.schema, cell.species, slab, reversing);
     ASSERT_TRUE(full.accepted()) << full.diagnostic;
-    EXPECT_NEAR(full.crossings.front().forward_count, .125, 2e-12);
-    EXPECT_NEAR(full.crossings.front().backward_count, .125, 2e-12);
+    EXPECT_NEAR(full.crossings.front().forward_count, speed / 2, 2e-12);
+    EXPECT_NEAR(full.crossings.front().backward_count, speed / 2, 2e-12);
     EXPECT_NEAR(full.crossings.front().net_count, 0., 2e-12);
     controls.relative_tolerance = .001;
     controls.max_halvings = 2;
@@ -1720,6 +1723,170 @@ void check_film_group(const EqmomFilmMaterialGroup& group, const Rational& expec
     near_source(group.family_moles, expected_moles.convert_to<double>(), 32 * std::numeric_limits<double>::epsilon());
 }
 
+EqmomPopulationSchema r196_source_schema()
+{
+    const auto catalog = std::make_shared<const SpeciesCatalog>(std::vector<SpeciesDefinition>{
+        {7, "H2", .002, {{"H", 2}}, {Phase::Dissolved, Phase::Dispersed}}});
+    constexpr double lower = 1.8667888253607224e-22;
+    constexpr double split = 4.4078864244546934e-14;
+    return {catalog, catalog->fingerprint(), "bubbles", PhaseBinding{}, 2.1411969704311708e-21, {{7, 1.}},
+        {{lower, split, EqmomKernelKind::Beta, 2, 4, 0, cube},
+            {split, inf, EqmomKernelKind::ShiftedGamma, 2, 4, 0, cube}},
+        EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::Unbounded,
+        {.inversion = EqmomInversionVersion::StrictCentered}};
+}
+
+TEST(EqmomEndpointQuadratureTest, ShiftedJacobiReproducesBetaPolynomialMoments)
+{
+    constexpr double epsilon = std::numeric_limits<double>::epsilon();
+    for (const double shape : {1.e-3, .05, .14847442703902963, .15, 1.25, 3.75})
+    {
+        SCOPED_TRACE(shape);
+        const double width = 1 / (1 + shape);
+        auto matrix = eqmom_quadrature_detail::shifted_beta_jacobi(6, shape * width, width);
+        const auto vectors = eqmom_quadrature_detail::first_eigenvector_components(matrix);
+        std::array<Sum, 12> sums;
+        for (std::size_t i = 0; i < vectors.size(); ++i)
+        {
+            const double x = matrix.diagonal[i];
+            double weight = vectors[i] * vectors[i];
+            EXPECT_GT(x, 0.);
+            EXPECT_LT(x, 1.);
+            EXPECT_GT(weight, 0.);
+            for (auto& sum : sums)
+            {
+                sum += weight;
+                weight *= x;
+            }
+        }
+        for (std::size_t k = 0; k < sums.size(); ++k)
+            near_source(sums[k].value(), shape / (shape + static_cast<double>(k)), 128 * epsilon);
+    }
+}
+
+void check_endpoint_panel(const EqmomPopulationSchema& schema, std::size_t segment,
+    const EqmomPrimaryComponent& component, double lo, double hi, unsigned refinement = 0, bool cluster_upper = false)
+{
+    const auto& spec = schema.segments()[segment];
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, segment};
+    const auto expected = eqmom_restricted_moments(spec.kernel, component, lo, hi);
+    const auto rule = eqmom_source_detail::positive_rule(spec.kernel, component, lo, hi, coordinate, refinement,
+        cluster_upper);
+    ASSERT_FALSE(rule.empty());
+    std::array<Sum, 5> sums;
+    Sum kg;
+    for (const auto& node : rule)
+    {
+        EXPECT_GT(node.local, lo);
+        EXPECT_LT(node.local, hi);
+        EXPECT_GT(node.weight, 0.);
+        const double mass = coordinate.local_to_physical_mass_kg(node.local);
+        EXPECT_TRUE(std::isfinite(mass));
+        EXPECT_GT(mass, spec.lower_mass_kg);
+        EXPECT_LT(mass, spec.upper_mass_kg);
+        kg += node.weight * mass;
+        double moment = node.weight;
+        for (auto& sum : sums)
+        {
+            sum += moment;
+            moment *= node.local;
+        }
+    }
+    constexpr double epsilon = std::numeric_limits<double>::epsilon();
+    near_source(sums.front().value(), expected.front(), 16 * epsilon);
+    for (std::size_t k = 1; k < sums.size(); ++k)
+        near_source(sums[k].value(), expected[k], std::ldexp(32e-12, -static_cast<int>(refinement)) + 8 * epsilon);
+    near_source(kg.value(), coordinate.segment_mass_kg(expected), 16 * epsilon);
+}
+
+TEST(EqmomEndpointQuadratureTest, ResolvesBothR196Cell24421ExitPanels)
+{
+    const auto schema = r196_source_schema();
+    const EqmomPrimaryComponent component{213336516.11505118, 5.9553681932012659e-05, 0., 0.00040110396867440158};
+    for (const double hi : {2.7619902829614217e-07, 8.8385716196195865e-04})
+    {
+        SCOPED_TRACE(hi);
+        ASSERT_NO_THROW(check_endpoint_panel(schema, 0, component, 0., hi));
+    }
+}
+
+TEST(EqmomEndpointQuadratureTest, PreservesStep10Cell24420DissolutionPanel)
+{
+    const auto schema = r196_source_schema();
+    // Both kernels in the retained step-10 witness share the same exit cut.
+    constexpr double width = 0.00032198392595018428;
+    for (const auto& component : {EqmomPrimaryComponent{16925054144.503691, .0021011392297231655, 0., width},
+             EqmomPrimaryComponent{41005.715787725516, .024908307017646035, 0., width}})
+    {
+        SCOPED_TRACE(component.local_mean);
+        ASSERT_NO_THROW(check_endpoint_panel(schema, 0, component, 0., .00022731795328063481));
+    }
+}
+
+TEST(EqmomEndpointQuadratureTest, ResolvesSingularEndpointsThroughSubdivision)
+{
+    const auto schema = r196_source_schema();
+    for (const double shape : {.05, 1.e-3})
+    {
+        SCOPED_TRACE(shape);
+        ASSERT_NO_THROW(check_endpoint_panel(schema, 0, {1., shape / 3., 0., 1. / 3.}, 0., 1e-6, 2));
+    }
+    ASSERT_NO_THROW(check_endpoint_panel(schema, 0, {1., 1. - .15 / 3., 0., 1. / 3.}, 1 - 1e-5, 1., 2));
+    ASSERT_NO_THROW(check_endpoint_panel(schema, 1, {1., .15 / 3., 0., 1. / 3.}, 0., 1e-5, 2));
+    // Width=1/3 puts all default mean/deviation cuts outside this thin interval,
+    // so the two endpoint features occur on the same original panel.
+    ASSERT_NO_THROW(check_endpoint_panel(schema, 0, {1., .05 / 3., 0., 1. / 3.}, 0., 1e-6, 2, true));
+    // Both endpoint rules contribute to this full-support restriction.
+    ASSERT_NO_THROW(check_endpoint_panel(schema, 0, {1., .5, 0., 4.}, 0., 1.));
+}
+
+TEST(EqmomEndpointQuadratureTest, ContinuousFilmAdvancesR196Cell24421Predecessor)
+{
+    const auto schema = r196_source_schema();
+    constexpr std::array moles{1.7563154854486969e-07};
+    constexpr double number = 11988217459.369318;
+    constexpr double dissolved = 1.1548680896268904e-05;
+    const EqmomExpandedMoments moments{{number, 80708572.975836486, 585165.236212736,
+        4476.0607363849058, 36.018157837789573, 0., 0., 0., 0., 0.}};
+    CellSpeciesState stocks(schema.catalog());
+    stocks.dispersedPopulations = {{schema.population(), {moles.front()}}};
+    stocks.set_amount(schema.catalog(), 7, Phase::Dissolved, dissolved);
+    const EqmomPopulationState state{number, eqmom_pack_moments(schema, number, moles, moments)};
+    ASSERT_EQ(invert_eqmom_moments(schema, eqmom_unpack_moments(schema, number, moles, state.shape))
+                  .segments.front().status, EqmomInversionStatus::TwoKernels);
+
+    auto events = batch(schema, 2.4414062500810463e-08);
+    events.start_time_s = .022409375000000002;
+    events.bulk_volume_m3 = 5.5420367348708313e-07;
+    events.lower_outlet = EqmomPhaseExchange::Dissolved;
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 0};
+    constexpr double liquid_volume = 5.5307086739056725e-07;
+    constexpr double coefficient = 1e-6 / number;
+    constexpr double molar_mass = .002;
+    // Controlled film law with the captured exit scale, independent of the host correlations.
+    const double shrink = coordinate.local_to_physical_mass_kg(1.7676737810953099e-05) - coordinate.lower_mass_kg();
+    const double equilibrium = (dissolved + shrink / (molar_mass * coefficient)) / liquid_volume;
+    const double rate = coefficient * liquid_volume / events.duration_s;
+    events.film = EqmomImplicitFilm{7, liquid_volume, [=](const EqmomSecondaryPoint&, std::uint32_t)
+    { return EqmomFilmValues{rate, 1., equilibrium}; }};
+    const auto full = advance_eqmom_population(schema, stocks, state, events);
+    ASSERT_TRUE(full.accepted()) << full.diagnostic;
+    ASSERT_EQ(full.replay.size(), 1u);
+    ASSERT_TRUE(full.replay.front()->dissolved_film);
+    EXPECT_TRUE(full.replay.front()->dissolved_film->includes_lower_outlet);
+    EXPECT_GT(full.endpoint->population.number, 0.);
+    EXPECT_LT(full.endpoint->population.number, number);
+    const auto& endpoint = full.endpoint->species;
+    const double end_dissolved = endpoint.amount(schema.catalog(), 7, Phase::Dissolved);
+    const double end_dispersed = endpoint.amount(schema.catalog(), 7, Phase::Dispersed, schema.population());
+    EXPECT_GT(end_dissolved, dissolved);
+    near_source(end_dissolved + end_dispersed, dissolved + moles.front(), 64 * std::numeric_limits<double>::epsilon());
+
+    const auto adaptive = advance_eqmom_population_substepped(schema, stocks, state, events,
+        {.relative_tolerance = .02, .absolute_moment_tolerance = 0.});
+    ASSERT_TRUE(adaptive.accepted()) << adaptive.diagnostic;
+}
+
 TEST(EqmomCoordinateSourceTest, ContinuousFilmGroupsUnrepresentableTerminalNodesByRoute)
 {
     constexpr double lower = 1.8667888253607224e-22, upper = 4.4078864244546934e-14;
@@ -1956,7 +2123,7 @@ TEST(EqmomTargetedBirthTest, AffineAndCubicTargetMassWithResolvedCutDistances)
         std::invalid_argument);
 }
 
-TEST(EqmomTargetedBirthTest, RelativeMicrobubbleWidthReplaysWhereExtremeAbsoluteWidthHitsTheBoundary)
+TEST(EqmomTargetedBirthTest, MicrobubbleBirthWidthsReplayConservativeMomentsAtTheLowerEndpoint)
 {
     const auto schema = eqmom_test::with_coordinates(make_family({0., 1.}, {2}), std::array{cube},
         EqmomClosureVersions{.inversion = EqmomInversionVersion::StrictCentered});
@@ -2003,11 +2170,20 @@ TEST(EqmomTargetedBirthTest, RelativeMicrobubbleWidthReplaysWhereExtremeAbsolute
     ASSERT_TRUE(inv.valid());
     EXPECT_NO_THROW((void) build_eqmom_quadrature(schema, raw, inv));
     events.birth_kernels = {absolute};
-    const auto rejected = advance_eqmom_population(schema, empty.species, empty.population, events);
-    EXPECT_EQ(rejected.status, Status::IntegrationFailure);
-    EXPECT_NE(rejected.diagnostic.find("rounded to a support boundary"), std::string::npos);
-    EXPECT_FALSE(rejected.endpoint);
-    EXPECT_TRUE(rejected.replay.empty());
+    const auto result = advance_eqmom_population(schema, empty.species, empty.population, events);
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    near_source(result.endpoint->population.number, 1., birth_roundoff);
+    near_source(mass(schema, *result.endpoint), target, birth_roundoff);
+    std::array<double, 5> expected;
+    for (std::size_t k = 0; k < expected.size(); ++k)
+        expected[k] = events.duration_s * block[k];
+    near_source(result.endpoint->moments.segment(schema, 0), expected, birth_roundoff);
+    for (const auto& sample : result.replay.front()->allocations)
+    {
+        EXPECT_EQ(sample.kind, EqmomAllocationKind::Birth);
+        EXPECT_GT(sample.product_mass_kg, 0.);
+        EXPECT_GT(sample.count, 0.);
+    }
 }
 
 TEST(EqmomTargetedBirthTest, WidthPoliciesReplayAtMatchedTargetsAcrossUnitShape)
