@@ -3,6 +3,7 @@
 #include "FVM/ALEControlVolumeState.hh"
 #include "equations/CollectiveValidation.hh"
 #include "equations/details/BoussinesqEqmomGeometry.hh"
+#include "equations/details/EqmomBetaReductionApply.hh"
 #include "geometry/GeometryExecutionGuard.hh"
 #include "solvers/details/LowMachQbmmArithmetic.hh"
 #include "utils/CompensatedSum.hh"
@@ -297,16 +298,12 @@ std::vector<double> expand_eqmom_cell(const EqmomTransportFieldState& fields, co
     return values;
 }
 
-EqmomRecoveredCell recover_eqmom_cell(const EqmomTransportFieldState& fields, const EqmomFamilyCellState& cell)
+namespace
 {
-    validate_binding(fields);
-    validate_native(cell);
+EqmomRecoveredCell recover_expanded_cell(const EqmomTransportFieldState& fields, const EqmomFamilyCellState& cell,
+    const EqmomExpandedMoments& expanded, const EqmomFamilyInversion& inversion)
+{
     const auto& schema = *fields.schema;
-    const auto expanded = eqmom_unpack_moments(schema, cell.number, cell.species_moles, cell.shape);
-    if (!(cell.number > 0))
-        return {};
-
-    const auto inversion = invert_eqmom_moments(schema, expanded);
     const auto rule = build_eqmom_quadrature(schema, expanded, inversion);
     const double mass = certify_eqmom_mass(schema, cell.species_moles, expanded.moments).native_kg;
     require(std::isfinite(mass) && mass > 0, "EQMOM transport donor mass is unrepresentable.");
@@ -359,9 +356,22 @@ EqmomRecoveredCell recover_eqmom_cell(const EqmomTransportFieldState& fields, co
     }
     return result;
 }
+} // namespace
+
+EqmomRecoveredCell recover_eqmom_cell(const EqmomTransportFieldState& fields, const EqmomFamilyCellState& cell)
+{
+    validate_binding(fields);
+    validate_native(cell);
+    const auto& schema = *fields.schema;
+    const auto expanded = eqmom_unpack_moments(schema, cell.number, cell.species_moles, cell.shape);
+    if (!(cell.number > 0))
+        return {};
+    return recover_expanded_cell(fields, cell, expanded, invert_eqmom_moments(schema, expanded));
+}
 
 EqmomFamilyCellState commit_eqmom_cell(const EqmomTransportFieldState& fields, const EqmomFamilyCellState& reference,
-    std::span<const double> expanded, double work_volume)
+    std::span<const double> expanded, double work_volume, const EqmomBetaReductionPolicy* beta_reduction,
+    std::span<Sum> reduction_changes)
 {
     validate_binding(fields);
     const auto& schema = *fields.schema;
@@ -382,7 +392,39 @@ EqmomFamilyCellState commit_eqmom_cell(const EqmomTransportFieldState& fields, c
     result.shape = eqmom_pack_moments(schema, result.number, result.species_moles, moments);
     // The canonical encoding performs its own segmentwise round-trip check.
     // Recover the represented cell to certify the caloric and capillary domains.
-    const auto recovered = recover_eqmom_cell(fields, result);
+    const auto recovered = [&]
+    {
+        if (!beta_reduction || !(result.number > 0))
+            return recover_eqmom_cell(fields, result);
+        validate_native(result);
+        auto canonical = eqmom_unpack_moments(schema, result.number, result.species_moles, result.shape);
+        auto inversion = invert_eqmom_moments(schema, canonical);
+        if (!inversion.valid())
+        {
+            const auto transported = canonical;
+            if (eqmom_reduction_detail::apply(schema, result.number, result.species_moles, *beta_reduction,
+                    canonical, result.shape, &inversion))
+            {
+                require(reduction_changes.size() == layout.total_channels,
+                    "EQMOM kinetic reduction requires a matching transport budget.");
+                for (std::size_t r = 0; r < schema.segments().size(); ++r)
+                {
+                    const auto before = transported.segment(schema, r);
+                    const auto after = canonical.segment(schema, r);
+                    for (std::size_t k = 0; k < before.size(); ++k)
+                        if (before[k] != after[k])
+                        {
+                            require(k >= 2 && k <= 4, "EQMOM kinetic reduction changed a protected moment.");
+                            auto& change = reduction_changes[layout.moment(r, k)];
+                            change += after[k];
+                            change += -before[k];
+                        }
+                }
+                inversion = invert_eqmom_moments(schema, canonical);
+            }
+        }
+        return recover_expanded_cell(fields, result, canonical, inversion);
+    }();
     if (result.prescribed_surface_tension_N_per_m == 0)
         result.temperature_seed_K = recovered.temperature_K;
     return result;
@@ -632,7 +674,8 @@ void check_eqmom_closed_budget(const Mesh& mesh, const EqmomTransportFieldState&
 }
 
 void check_eqmom_budget(const Mesh& mesh, const EqmomTransportFieldState& before, const EqmomTransportFieldState& after,
-    std::span<const double> accepted_material_volumes, std::span<const std::vector<double>> escaped)
+    std::span<const double> accepted_material_volumes, std::span<const std::vector<double>> escaped,
+    std::span<const Sum> reduction_changes)
 {
     using Channels = std::vector<std::vector<double>>;
     Channels first, last;
@@ -646,6 +689,8 @@ void check_eqmom_budget(const Mesh& mesh, const EqmomTransportFieldState& before
                 "Invalid EQMOM budget cell or schema layout.");
             const EqmomExpandedLayout layout(*before.schema);
             const auto width = layout.total_channels + 1;
+            require(reduction_changes.empty() || reduction_changes.size() == layout.total_channels,
+                "Invalid EQMOM reduction budget layout.");
             (void) checked_eqmom_count(2 * width);
             local_max.assign(width, 0.);
             scale.resize(width);
@@ -672,6 +717,12 @@ void check_eqmom_budget(const Mesh& mesh, const EqmomTransportFieldState& before
                     local_max[k] = std::max(local_max[k], std::abs(packet[k]));
                 }
             }
+            for (std::size_t k = 0; k < reduction_changes.size(); ++k)
+                for (const double part : reduction_changes[k].components())
+                {
+                    require(std::isfinite(part), "Nonfinite EQMOM reduction budget change.");
+                    local_max[k] = std::max(local_max[k], std::abs(part));
+                }
         });
     const auto& comm = *mesh.owned_cell_map()->getComm();
     const auto width = scale.size();
@@ -695,6 +746,9 @@ void check_eqmom_budget(const Mesh& mesh, const EqmomTransportFieldState& before
             residual += leaving;
             gross += std::abs(leaving);
         }
+        if (k < reduction_changes.size())
+            for (const double part : reduction_changes[k].components())
+                residual += -part / scale[k];
         operands[k] = residual.value();
         operands[k + width] = gross.value();
     }

@@ -3,6 +3,7 @@
  */
 #pragma once
 
+#include "equations/EqmomBetaReduction.hh"
 #include "solvers/details/LowMachEqmomState.hh"
 
 namespace SimpleFluid::Reacting::transport_consistency_detail
@@ -60,6 +61,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomKineticOptions
      * Without this callback the CFL applies to the represented active secondary rule.
      */
     std::function<double(std::size_t owned_cell, const Vector& outward_area)> continuous_normal_speed_bound;
+    std::optional<EqmomBetaReductionPolicy> beta_reduction{};
 };
 
 enum class SIMPLEFLUID_SOLVERS_LOCAL EqmomLinearLimiter

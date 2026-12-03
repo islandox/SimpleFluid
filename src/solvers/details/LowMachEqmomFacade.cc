@@ -180,7 +180,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void require_advance(const EqmomMesh& mesh, const Eqmo
 
 SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportResult transport(const EqmomFaceField& carrier,
     const EqmomTransportFieldState& state, double duration, const EqmomSolverOptions& options,
-    const EqmomPlanarContext* planar)
+    const EqmomPlanarContext* planar, const EqmomBetaReductionPolicy* beta_reduction = nullptr)
 {
     const auto& mesh = carrier.mesh();
     EqmomKineticOptions kinetic;
@@ -192,6 +192,8 @@ SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportResult transport(const EqmomFaceField& c
             kinetic.cfl = options.kinetic_cfl;
             kinetic.max_substeps = options.max_substeps;
             kinetic.continuous_normal_speed_bound = options.continuous_normal_speed_bound;
+            if (beta_reduction)
+                kinetic.beta_reduction = *beta_reduction;
             if (options.slip)
                 kinetic.slip = [&](const EqmomTransportSample& sample, const EqmomFamilyCellState& cell)
                 {
@@ -377,7 +379,7 @@ SIMPLEFLUID_SOLVERS_LOCAL PlanarTransportPredecessor prepare_planar_transport(co
 SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportResult transport_planar(const EqmomFaceField& absolute_carrier,
     const PlanarTransportPredecessor& predecessor, const FVM::ALEControlVolumeState& ale,
     const EqmomPlanarTransportGeometry& old_geometry, double duration, const EqmomSolverOptions& options,
-    bool split_carrier_material_volume = false)
+    bool split_carrier_material_volume = false, const EqmomBetaReductionPolicy* beta_reduction = nullptr)
 {
     const auto& mesh = absolute_carrier.mesh();
     ale.validate(mesh, duration);
@@ -405,7 +407,7 @@ SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportResult transport_planar(const EqmomFaceF
     const bool axial_kinetic = old_geometry.axis == 2 && options.scheme == EqmomTransportScheme::KineticEuler;
     const EqmomPlanarContext planar{ale, old_geometry.faces, predecessor.material_volumes, escape_faces,
         &absolute_carrier, split_carrier_material_volume, axial_kinetic};
-    return transport(*relative, predecessor.native, duration, options, &planar);
+    return transport(*relative, predecessor.native, duration, options, &planar, beta_reduction);
 }
 } // namespace
 
@@ -486,7 +488,8 @@ EqmomPlanarTransportGeometry capture_planar_transport_geometry(const EqmomFaceFi
 EqmomPlanarTransportPreview preview_planar_transport(const EqmomFaceField& absolute_carrier,
     const EqmomSolverState& state, const FVM::ALEControlVolumeState& ale,
     const EqmomPlanarTransportGeometry& old_geometry, double duration_s, const EqmomSolverOptions& options,
-    bool split_carrier_material_volume, std::span<const double> prescribed_surface_tension)
+    bool split_carrier_material_volume, std::span<const double> prescribed_surface_tension,
+    const EqmomBetaReductionPolicy* beta_reduction)
 {
     const auto& mesh = absolute_carrier.mesh();
     require_advance(mesh, state, duration_s, options, true);
@@ -497,7 +500,8 @@ EqmomPlanarTransportPreview preview_planar_transport(const EqmomFaceField& absol
     const auto predecessor = prepare_planar_transport(
         mesh, state, options, old_geometry.escape_faces.has_value(), prescribed_surface_tension);
     auto candidate = transport_planar(
-        absolute_carrier, predecessor, ale, old_geometry, duration_s, options, split_carrier_material_volume);
+        absolute_carrier, predecessor, ale, old_geometry, duration_s, options, split_carrier_material_volume,
+        beta_reduction);
     EqmomPlanarTransportPreview preview;
     collective_detail::collective_local_validation(mesh, "EQMOM planar transport preview publication",
         [&] { preview = {std::move(candidate), old_geometry.top_face_rows}; });

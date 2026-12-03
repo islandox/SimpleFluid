@@ -4,6 +4,7 @@
 #pragma once
 #include "equations/BoussinesqEqmomOptions.hh"
 #include "equations/details/BoussinesqEqmomGeometry.hh"
+#include "equations/details/BoussinesqEqmomReduction.hh"
 #include "equations/details/EqmomPopulationStepper.hh"
 #include "geometry/MeshConcepts.hh"
 #include "utils/details/Binary64Arithmetic.hh"
@@ -2163,17 +2164,25 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                         {
                             const Reacting::EqmomPopulationState start{numbers.front().number, d_eqmom_shapes[owned]};
                             auto* schedule = d_eqmom_source_schedule.empty() ? nullptr : &d_eqmom_source_schedule[owned];
+                            const auto* beta_reduction = model.beta_reduction ? &*model.beta_reduction : nullptr;
                             auto result = accuracy > 0
                                 ? Reacting::eqmom_source_detail::advance_substepped(*model.schema, state, start, batch,
                                       {.relative_tolerance = accuracy, .absolute_moment_tolerance = 0.}, stage_events,
-                                      schedule)
-                                : Reacting::advance_eqmom_population(*model.schema, state, start, batch);
+                                      schedule, beta_reduction)
+                                : Reacting::eqmom_source_detail::advance_once(
+                                      *model.schema, state, start, batch, {}, beta_reduction);
                             if (!result.accepted())
                                 throw std::runtime_error("Boussinesq EQMOM population source rejected: " + result.diagnostic);
                             BubbleGasPhysics::MultispeciesPopulationPacket packet;
                             const std::string& population = d_options.population_ids.front();
+                            detail::CompensatedSum<double> lower_exits;
                             for (const auto& record : result.replay)
+                            {
+                                populationLedger.eqmom_reduced_substeps += record->beta_reduction.has_value();
                                 for (const auto& event : record->allocations)
+                                {
+                                    if (event.kind == Reacting::EqmomAllocationKind::LowerOutlet)
+                                        lower_exits += event.count;
                                     for (std::size_t s = 0; s < event.family_mole_change.size(); ++s)
                                     {
                                         const double amount = event.family_mole_change[s];
@@ -2192,6 +2201,9 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                                                 : BubbleGasPhysics::SpeciesPhaseTransfer{
                                                       id, P::Dispersed, P::Dissolved, population, {}, -amount});
                                     }
+                                }
+                            }
+                            populationLedger.eqmom_lower_exit_count = lower_exits.value();
                             recordInterphase(packet);
                             state = std::move(result.endpoint->species);
                             numbers.front().number = result.endpoint->population.number;
@@ -2317,12 +2329,24 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                     d_species_escape_ledgers[owned].transferEnergy = narrow(escapedEnergy[owned].value());
                 }
             });
-        collective_detail::collective_local_validation(
-            *d_mesh, "Reacting species field publication", [&] { publish_species_states(candidates, volumes); });
-        for (std::size_t owned = 0; owned < volumes.size(); ++owned)
-            for (std::size_t p = 0; p < d_options.population_ids.size(); ++p)
-                mutable_population_number(d_options.population_ids[p]).owned_write_view()(owned, 0) =
-                    candidateNumbers[owned][p].number / volumes[owned];
+        collective_detail::collective_local_validation(*d_mesh, "Reacting species field publication", [&]
+        {
+            publish_species_states(candidates, volumes);
+            for (std::size_t owned = 0; owned < volumes.size(); ++owned)
+            {
+                for (std::size_t p = 0; p < d_options.population_ids.size(); ++p)
+                    mutable_population_number(d_options.population_ids[p]).owned_write_view()(owned, 0) =
+                        candidateNumbers[owned][p].number / volumes[owned];
+                if (eqmom && d_options.eqmom->beta_reduction && candidateNumbers[owned].front().number > 0)
+                {
+                    const auto cell = static_cast<local_ordinal_type>(owned);
+                    const auto stored = cell_species_state(cell, volumes[owned]);
+                    const double number = cell_population_numbers(cell, volumes[owned]).front().number;
+                    Reacting::boussinesq_eqmom_detail::apply_beta_reduction(*d_options.eqmom, number,
+                        stored.dispersedPopulations.front().amounts, d_eqmom_shapes[owned]);
+                }
+            }
+        });
         reconstruct_species_derived(temperature);
         d_last_statistics.void_volume = global_integral(d_alpha_g);
         for (std::size_t owned = 0; owned < volumes.size(); ++owned)

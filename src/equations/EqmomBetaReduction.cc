@@ -1,6 +1,7 @@
 #include "equations/EqmomBetaReduction.hh"
 
 #include "equations/EqmomQuadrature.hh"
+#include "equations/details/EqmomCenteredInversion.hh"
 #include "equations/details/EqmomSegmentCoordinate.hh"
 
 #include <bit>
@@ -573,7 +574,14 @@ Reason reduce(const EqmomPopulationSchema& schema, double number, std::span<cons
     if (fit.status == Status::OneKernel)
         return Reason::AlreadyOneKernel;
     if (fit.status != Status::TwoKernels)
-        return Reason::InvalidPredecessor;
+    {
+        if (fit.status != Status::IllConditioned && fit.status != Status::AmbiguousWidth)
+            return Reason::InvalidPredecessor;
+        const auto bound = eqmom_inversion_detail::beta_between_primary_bound(schema, r, before);
+        if (!bound || *bound > policy.maximum_between_primary_fraction)
+            return Reason::InvalidPredecessor;
+        receipt.between_primary_fraction = *bound;
+    }
     if (!width || !stock.variance.positive() || !stock.fourth.positive())
         return Reason::UnresolvedMass;
     if (const auto native = reconcile_native_gap(schema, moles, expanded, r, stock); native != Reason::Accepted)
@@ -582,7 +590,8 @@ Reason reduce(const EqmomPopulationSchema& schema, double number, std::span<cons
             std::isfinite(receipt.lambda) && std::isfinite(receipt.nu)))
         return Reason::NonUnimodal;
 
-    receipt.between_primary_fraction = between_primary_fraction(fit, stock, before[0]);
+    if (fit.status == Status::TwoKernels)
+        receipt.between_primary_fraction = between_primary_fraction(fit, stock, before[0]);
     receipt.new_moments = beta_block(before, stock.mean().value, receipt.width);
     if (!certify_mass(receipt, coordinate))
         return Reason::MassConservation;

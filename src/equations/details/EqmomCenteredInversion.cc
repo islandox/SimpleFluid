@@ -387,6 +387,19 @@ Value evaluate(const Polynomial& p, double x)
     return result;
 }
 
+Polynomial complement_width(const Polynomial& polynomial, Value at_limit)
+{
+    Polynomial reversed{at_limit};
+    for (std::size_t k = 1; k < reversed.size(); ++k)
+    {
+        for (std::size_t j = k; j < polynomial.size(); ++j)
+            reversed[k] = reversed[k] + Value{static_cast<double>(binomial[j][k])} * polynomial[j];
+        if (k % 2)
+            reversed[k] = -reversed[k];
+    }
+    return reversed;
+}
+
 double evaluate_nominal(const Polynomial& p, double x)
 {
     return std::fma(
@@ -673,8 +686,10 @@ EqmomSegmentInversion invert_positive(
     const auto third_at_one = evaluate(primary[3], 1), fourth_at_one = evaluate(primary[4], 1);
     // A resolved variance by itself cannot distinguish a narrow kernel
     // from merged primary atoms when the fourth order has lost its spread.
-    if (y[4].sign() > 0 && single.width > 0 && std::isfinite(single.width) && lower == Rank::Positive &&
-        third_at_one.finite() && fourth_at_one.finite() && !third_at_one.sign() && !fourth_at_one.sign())
+    const bool single_supported =
+        y[4].sign() > 0 && single.width > 0 && std::isfinite(single.width) && lower == Rank::Positive;
+    if (single_supported && third_at_one.finite() && fourth_at_one.finite() && !third_at_one.sign() &&
+        !fourth_at_one.sign())
     {
         const auto result = certificate(single, OneKernel);
         if (result.valid())
@@ -683,60 +698,132 @@ EqmomSegmentInversion invert_positive(
     if (hankel != Rank::Positive || lower != Rank::Positive || y[4].sign() <= 0)
         return reject(IllConditioned);
 
-    const auto& d2 = primary[2];
-    const auto& d3 = primary[3];
-    const auto closure = d2 * (primary[4] - d2 * d2) - d3 * d3;
-    if (!std::ranges::all_of(closure, &Value::finite))
-        return reject(IllConditioned);
-    const auto slope = derivative(closure);
-    const auto roots = isolate(closure, 4);
-    auto accepted = reject(NoAdmissibleWidth);
-    bool unresolved = false;
-    int budget = 1024;
-    double left = 0;
-    for (std::size_t i = 0; i < roots.size; ++i)
+    const auto solve_width = [&](const Polynomial& d2, const Polynomial& d3, const Polynomial& d4,
+                                 bool from_variance_limit) -> EqmomSegmentInversion
     {
-        const double u = roots.values[i];
-        const auto interval = enclose_root(closure, slope, u);
-        if (!interval || interval->lo <= left)
+        const auto closure = d2 * (d4 - d2 * d2) - d3 * d3;
+        if (!std::ranges::all_of(closure, &Value::finite))
+            return reject(IllConditioned);
+        const auto slope = derivative(closure);
+        const auto roots = isolate(closure, 4);
+        auto accepted = reject(NoAdmissibleWidth);
+        bool unresolved = false;
+        int budget = 1024;
+        double left = 0;
+        for (std::size_t i = 0; i < roots.size; ++i)
         {
-            unresolved = true;
-            continue;
+            const double u = roots.values[i];
+            const auto interval = enclose_root(closure, slope, u);
+            if (!interval || interval->lo <= left)
+            {
+                unresolved = true;
+                continue;
+            }
+            unresolved |= !excludes_roots(closure, slope, {left, interval->lo}, evaluate(closure, left).sign(), budget);
+            left = interval->hi;
+            auto variance = y[2] * Value{from_variance_limit ? u : 1 - u};
+            variance.arithmetic_error += (interval->hi - interval->lo) * (y[2].value + y[2].error());
+            const auto third = evaluate_over(d3, u, *interval);
+            const auto support = primary_support(c, variance, third, beta);
+            if (support == Rank::Excluded)
+                continue;
+            if (support != Rank::Positive || variance.sign() <= 0)
+            {
+                unresolved = true;
+                continue;
+            }
+            const double width = (from_variance_limit ? 1 - u : u) * local_limit.value;
+            const auto fit = jacobi(c, variance.value, third.value, width, beta);
+            if (!fit.size || !(fit.width > 0))
+            {
+                unresolved = true;
+                continue;
+            }
+            const auto candidate = certificate(fit, TwoKernels);
+            if (!candidate.valid())
+            {
+                unresolved = true;
+                continue;
+            }
+            if (accepted.valid())
+                return reject(AmbiguousWidth);
+            accepted = candidate;
         }
-        unresolved |= !excludes_roots(closure, slope, {left, interval->lo}, evaluate(closure, left).sign(), budget);
-        left = interval->hi;
-        auto variance = y[2] * Value{1 - u};
-        variance.arithmetic_error += (interval->hi - interval->lo) * (y[2].value + y[2].error());
-        const auto third = evaluate_over(d3, u, *interval);
-        const auto support = primary_support(c, variance, third, beta);
-        if (support == Rank::Excluded)
-            continue;
-        if (support != Rank::Positive || variance.sign() <= 0)
-        {
-            unresolved = true;
-            continue;
-        }
-        const double width = u * local_limit.value;
-        const auto fit = jacobi(c, variance.value, third.value, width, beta);
-        if (!fit.size || !(fit.width > 0))
-        {
-            unresolved = true;
-            continue;
-        }
-        const auto candidate = certificate(fit, TwoKernels);
-        if (!candidate.valid())
-        {
-            unresolved = true;
-            continue;
-        }
-        if (accepted.valid())
-            return reject(AmbiguousWidth);
-        accepted = candidate;
+        unresolved |= !excludes_roots(closure, slope, {left, 1}, evaluate(closure, left).sign(), budget);
+        return unresolved ? reject(IllConditioned) : accepted;
+    };
+
+    // In v = 1 - u the primary variance is exactly y2*v. Form the closure
+    // in this basis before multiplying its factors. Evaluating the expanded
+    // closure in u near 1 loses that small factor and obscures resolved roots.
+    auto result = solve_width(primary[2], primary[3], primary[4], false);
+    if (result.status == IllConditioned && beta &&
+        schema.segments()[r].coordinate == EqmomCoordinateKind::CubeRootPhysicalMass)
+        result = solve_width(Polynomial{Value{}, y[2]}, complement_width(primary[3], third_at_one),
+            complement_width(primary[4], fourth_at_one), true);
+
+    // Near the variance limit, a rounded raw block can reproduce a single
+    // kernel even when the deconvolved width cannot certify a two-kernel fit.
+    if (single_supported && (result.status == IllConditioned || result.status == NoAdmissibleWidth))
+    {
+        const auto candidate = certificate(single, OneKernel);
+        if (candidate.valid())
+            return candidate;
     }
-    unresolved |= !excludes_roots(closure, slope, {left, 1}, evaluate(closure, left).sign(), budget);
-    return unresolved ? reject(IllConditioned) : accepted;
+    return result;
 }
 } // namespace
+
+std::optional<double> beta_between_primary_bound(
+    const EqmomPopulationSchema& schema, std::size_t r, std::span<const double> input)
+{
+    if (input.size() != 5 || !(input[0] > 0) || !(input[1] > 0))
+        return {};
+    const int count_exponent = std::ilogb(input[0]);
+    int exponent = (std::ilogb(input[1]) - count_exponent);
+    for (std::size_t k = 2; k < input.size(); ++k)
+        if (input[k] > 0)
+            exponent = std::max(exponent, (std::ilogb(input[k]) - count_exponent) / static_cast<int>(k));
+    const auto c = center(schema, r, input, exponent, true);
+    const auto& y = c.y;
+    const Value L{c.scale};
+    const Value x = scale_binary(c.mean, c.raw_exponent);
+    const Value dx = scale_binary(L, c.raw_exponent);
+    const Value asymmetry = c.complement - x;
+
+    // The degree-four Hausdorff moment test requires both the 3x3 moment
+    // matrix and the 2x2 X(1-X) localizer. In the centered basis the former
+    // reduces to this Schur complement of its leading unit entry.
+    if (localizer(y[2], y[3], y[4] - y[2] * y[2]) != Rank::Positive ||
+        localizer(c.beta_denominator, L * (asymmetry * y[2] - dx * y[3]),
+            c.mean * c.complement * y[2] + L * (asymmetry * y[3] - dx * y[4])) != Rank::Positive)
+        return {};
+    const Value limit = L * L * y[2] / c.beta_denominator;
+    if (limit.sign() <= 0)
+        return {};
+
+    // A common-width Beta mixture has primary variance y2*v with
+    // v = 1 - width/variance_limit, and its rank-two Hankel determinant
+    // vanishes. Exclude all such roots on [bound, 1] using the same
+    // roundoff enclosures as inversion. A small one-kernel defect alone
+    // cannot bound the primary variance of a competing width.
+    const auto primary = deconvolve(c, limit, true);
+    const Polynomial d2{Value{}, y[2]};
+    const auto d3 = complement_width(primary[3], evaluate(primary[3], 1));
+    const auto d4 = complement_width(primary[4], evaluate(primary[4], 1));
+    const auto closure = d2 * (d4 - d2 * d2) - d3 * d3;
+    const auto slope = derivative(closure);
+    double bound = 1.;
+    for (int i = 0; i < 52; ++i)
+    {
+        const double trial = .5 * bound;
+        int budget = 1024;
+        if (!excludes_roots(closure, slope, {trial, 1}, evaluate(closure, 1).sign(), budget))
+            break;
+        bound = trial;
+    }
+    return bound;
+}
 
 EqmomSegmentInversion invert_centered(
     const EqmomPopulationSchema& schema, std::size_t r, std::span<const double> input, int raw_exponent)

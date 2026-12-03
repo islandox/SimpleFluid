@@ -33,7 +33,8 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomPlanarTransportPreview
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL EqmomPlanarTransportPreview preview_planar_transport(
     const EqmomFaceField& absolute_carrier, const EqmomSolverState& accepted, const FVM::ALEControlVolumeState& ale,
     const EqmomPlanarTransportGeometry& old_geometry, double duration_s, const EqmomSolverOptions& options,
-    bool split_carrier_material_volume = false, std::span<const double> prescribed_surface_tension = {});
+    bool split_carrier_material_volume = false, std::span<const double> prescribed_surface_tension = {},
+    const EqmomBetaReductionPolicy* beta_reduction = nullptr);
 
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL eqmom_transport_detail::EqmomFamilyCellState private_cell(
     const EqmomSolverCell& cell);
