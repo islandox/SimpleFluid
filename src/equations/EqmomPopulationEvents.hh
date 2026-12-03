@@ -186,7 +186,17 @@ struct EqmomFrozenAllocationReceipt
     std::optional<std::size_t> donor_segment, second_donor_segment;
     double donor_mass_kg = 0, second_donor_mass_kg = 0, product_mass_kg = 0, second_product_mass_kg = 0;
     std::optional<EqmomTransferCounterpart> counterpart;
-    std::vector<double> family_mole_change; ///< Signed catalog-ordered exchange with the declared counterpart.
+    /// Signed catalog-ordered exchange. For grouped film and lower-outlet nodes this is a diagnostic rounding.
+    std::vector<double> family_mole_change;
+};
+
+struct EqmomFilmMaterialGroup
+{
+    double family_moles = 0;
+    std::array<double, 2> signed_kg_mantissa{};
+    int kg_exponent = 0;
+
+    bool operator==(const EqmomFilmMaterialGroup&) const = default;
 };
 
 struct EqmomDissolvedFilmReceipt
@@ -194,6 +204,9 @@ struct EqmomDissolvedFilmReceipt
     SpeciesId species;
     bool exhausted_original_stock = false;
     bool includes_lower_outlet = false; ///< The continuous solve includes the lower terminal in its dissolved balance.
+    /// Uptake, surviving shrinkage, then complete lower exits. The dissolved entries have the opposite sign.
+    /// The kg expansion retains the paired transfer including any part below the native mole lattice.
+    std::optional<std::array<EqmomFilmMaterialGroup, 3>> grouped_material;
 };
 
 struct EqmomBetaReductionReplay

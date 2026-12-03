@@ -18,6 +18,66 @@ using eqmom_coordinate_detail::EqmomSegmentCoordinate;
     return amount;
 }
 
+inline double film_node_moles(
+    const EqmomPopulationSchema& schema, std::size_t species, double count, double signed_per_bubble_kg)
+{
+    return eqmom_coordinate_detail::mass_product_ratio(
+        count, signed_per_bubble_kg, 1., schema.catalog().species()[species].molarMass);
+}
+
+/// Each route has one sign. Keep the compensated sum in the largest product's
+/// binary units so values below the kg and native-mole lattices can be booked.
+class FilmMaterial
+{
+public:
+    void add(double count, double donor_kg, double product_kg, double lower_cut_kg)
+    {
+        const bool exits = product_kg < lower_cut_kg;
+        const double change = exits ? -donor_kg : product_kg - donor_kg;
+        if (change == 0)
+            return;
+        auto& route = d_routes[exits ? 2 : change < 0 ? 1 : 0];
+        const auto term = eqmom_coordinate_detail::ScaledMass::product({count, change});
+        if (route.mantissa.value() == 0)
+            route.exponent = term.exponent;
+        if (term.exponent > route.exponent)
+        {
+            const auto [high, low] = route.mantissa.components();
+            const int shift = route.exponent - term.exponent;
+            route.mantissa = eqmom_coordinate_detail::Sum::from_components(
+                std::scalbn(high, shift), std::scalbn(low, shift));
+            route.exponent = term.exponent;
+        }
+        term.append_to(route.mantissa, route.exponent);
+    }
+
+    [[nodiscard]] std::array<EqmomFilmMaterialGroup, 3> groups(
+        const EqmomPopulationSchema& schema, std::size_t species) const
+    {
+        std::array<EqmomFilmMaterialGroup, 3> result{};
+        const double molar_mass = schema.catalog().species()[species].molarMass;
+        for (std::size_t i = 0; i < result.size(); ++i)
+        {
+            const auto& route = d_routes[i];
+            const double mantissa = route.mantissa.value();
+            using eqmom_coordinate_detail::mass_product_ratio;
+            const double native = mass_product_ratio(mantissa, 1., 1., molar_mass, route.exponent);
+            if (!std::isfinite(native))
+                throw std::invalid_argument("Unrepresentable EQMOM grouped film moles.");
+            const double scaled = mass_product_ratio(mantissa, 1., 1., schema.mass_scale_kg(), route.exponent);
+            // Use the ordinary composition certificate where both lattices resolve the packet.
+            // For a smaller packet its paired scaled balance retains the part lost at native rounding.
+            const double moles = std::isnormal(scaled) && std::isnormal(native)
+                                     ? schema.species_moles(scaled)[species] : native;
+            result[i] = {moles, route.mantissa.components(), route.exponent};
+        }
+        return result;
+    }
+
+private:
+    std::array<eqmom_coordinate_detail::ScaledMass, 3> d_routes{};
+};
+
 [[nodiscard]] inline bool crossing_mass_balances(
     const EqmomPopulationSchema& schema, const EqmomInterfaceReceipt& receipt)
 {

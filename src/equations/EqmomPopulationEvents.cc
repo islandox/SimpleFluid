@@ -21,6 +21,8 @@ namespace
 using eqmom_coordinate_detail::EqmomSegmentCoordinate;
 using eqmom_coordinate_detail::ScaledMass;
 using eqmom_source_detail::scaled_material;
+using eqmom_source_detail::FilmMaterial;
+using eqmom_source_detail::film_node_moles;
 namespace binary64 = detail::binary64;
 using Sum = detail::CompensatedSum<double>;
 using Block = std::array<double, 5>;
@@ -1542,7 +1544,7 @@ public:
     ContinuousFilm(const SourceWork& w, std::size_t s, double old_moles)
         : work(w), law(*w.batch.film), coordinate(w.schema, 0), available(old_moles),
           molar_mass(w.schema.catalog().species()[s].molarMass), lower(coordinate.lower_mass_kg()),
-          limit(old_moles + w.pre.moles[s])
+          limit(old_moles + w.pre.moles[s]), species(s)
     {
         const auto& inverted = work.pre.inversion.segments[0];
         const auto primary = std::span{inverted.components}.first(inverted.active_components);
@@ -1642,6 +1644,7 @@ private:
     const EqmomImplicitFilm& law;
     EqmomSegmentCoordinate coordinate;
     double available, molar_mass, lower, limit;
+    std::size_t species;
     std::vector<FilmComponent> components;
     mutable std::vector<std::unordered_map<double, FilmProbe>> rates;
 
@@ -1741,6 +1744,7 @@ private:
         points.clear();
         samples.clear();
         Sum balance, slope;
+        FilmMaterial material;
         balance += dissolved;
         balance += -available;
         slope += 1.;
@@ -1753,13 +1757,9 @@ private:
             const double amount = point.weight * per_bubble;
             points.push_back(point);
             samples.push_back({p.alpha, p.equilibrium, amount, exhausted ? 0. : mass, exhausted, per_bubble});
-            if (mass < lower)
-                balance += -point.weight * (point.physical_mass_kg / molar_mass);
-            else
-            {
-                balance += amount;
+            material.add(point.weight, point.physical_mass_kg, exhausted ? 0. : mass, lower);
+            if (mass >= lower)
                 slope += point.weight * p.alpha;
-            }
             return mass;
         };
         for (const auto& component : components)
@@ -1798,6 +1798,8 @@ private:
                                  values.transfer_area_m2;
             add(p, {p.local_coordinate, p.physical_mass_kg, alpha, values.equilibrium_mol_per_m3});
         }
+        for (const auto& group : material.groups(work.schema, species))
+            balance += group.family_moles;
         return {balance.value(), slope.value()};
     }
 
@@ -1943,6 +1945,8 @@ void film(SourceWork& work, const CellSpeciesState& initial)
             work.record.dissolved_film->includes_lower_outlet = true;
         }
     }
+    const bool grouped = !continuous_points.empty();
+    FilmMaterial material;
     Sum net;
     const double lower_mass = schema.segments().front().lower_mass_kg;
     bool all_exit_lower = complete_dissolution ||
@@ -1978,30 +1982,47 @@ void film(SourceWork& work, const CellSpeciesState& initial)
         work.debit(p.segment_index, p.local_coordinate, p.weight);
         const auto destination = schema.owning_segment(mass);
         all_exit_lower &= mass < lower_mass || (complete_dissolution && mass == 0);
-        const auto record_resize = [&]
+        EqmomFrozenAllocationReceipt resize{
+            EqmomAllocationKind::Film, p.weight, p.segment_index, {}, p.physical_mass_kg, 0, mass};
+        std::vector<double> packet(work.pre.moles.size());
+        if (grouped)
         {
-            std::vector<double> packet(work.pre.moles.size());
-            packet[species] = amount;
-            work.material({EqmomAllocationKind::Film, p.weight, p.segment_index, {}, p.physical_mass_kg, 0, mass},
-                EqmomPhaseExchange::Dissolved, 0, packet, false);
-        };
-        record_resize();
-        if (!continuous_points.empty() && mass > 0 && mass < lower_mass)
-        {
-            // Use the identical terminal packet for the solve audit and donor reservation.
-            const auto material = schema.species_moles(scaled_material(schema, p.weight, mass));
-            net += -material[species];
+            material.add(p.weight, p.physical_mass_kg, mass, lower_mass);
+            packet[species] = film_node_moles(schema, species, p.weight, mass - p.physical_mass_kg);
+            resize.counterpart = EqmomPhaseExchange::Dissolved;
+            resize.family_mole_change = std::move(packet);
+            work.record.allocations.push_back(std::move(resize));
         }
-        if (mass > 0)
+        else
+        {
+            packet[species] = amount;
+            work.material(std::move(resize), EqmomPhaseExchange::Dissolved, 0, packet, false);
+            net += amount;
+        }
+
+        if (grouped && mass > 0 && mass < lower_mass)
+        {
+            work.outlet += p.weight;
+            EqmomFrozenAllocationReceipt terminal{EqmomAllocationKind::LowerOutlet, p.weight, p.segment_index, {}, mass};
+            terminal.counterpart = EqmomPhaseExchange::Dissolved;
+            terminal.family_mole_change.resize(work.pre.moles.size());
+            terminal.family_mole_change[species] = film_node_moles(schema, species, p.weight, -mass);
+            work.record.allocations.push_back(std::move(terminal));
+        }
+        else if (mass > 0)
             work.product(mass, p.weight, p.segment_index, false);
         else
             work.terminal(Terminal::Lower, mass, p.weight, p.segment_index, false);
-        const double from_original = destination ? std::max(0., p.physical_mass_kg - mass) : p.physical_mass_kg;
-        if (local.exhausted)
-            work.family.reserved_debit[species] += -amount;
-        else
-            work.reserve_original_material(scaled_material(work.schema, p.weight, from_original));
-        net += amount;
+
+        // With grouped film, only an upper exit reserves original inventory outside the shared dissolved route.
+        if (!grouped || (!destination && mass >= lower_mass))
+        {
+            const double from_original = destination ? std::max(0., p.physical_mass_kg - mass) : p.physical_mass_kg;
+            if (local.exhausted)
+                work.family.reserved_debit[species] += -amount;
+            else
+                work.reserve_original_material(scaled_material(work.schema, p.weight, from_original));
+        }
         if (mass > p.physical_mass_kg)
             for (std::size_t r = p.segment_index + 1; r < schema.segments().size(); ++r)
             {
@@ -2012,6 +2033,18 @@ void film(SourceWork& work, const CellSpeciesState& initial)
         else if (destination != p.segment_index)
             for (std::size_t r = p.segment_index; r > 0 && mass < schema.segments()[r].lower_mass_kg; --r)
                 work.backward[r - 1] += p.weight;
+    }
+    if (grouped)
+    {
+        auto groups = material.groups(schema, species);
+        std::vector<double> packet(work.pre.moles.size());
+        for (const auto& group : groups)
+        {
+            packet[species] = group.family_moles;
+            work.exchange(packet, EqmomPhaseExchange::Dissolved);
+            net += group.family_moles;
+        }
+        work.record.dissolved_film->grouped_material = groups;
     }
     Sum audited;
     audited += available;
