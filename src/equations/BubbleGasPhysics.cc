@@ -134,6 +134,28 @@ BubbleMassTransferResult finalize_bubble_mass_transfer(BubbleMassTransferResult 
     return result;
 }
 
+real_t rigid_feng_sherwood(real_t peclet)
+{
+    const auto low = [](real_t pe)
+    {
+        const auto logarithmic = pe == 0.0 ? 0.0 : pe * pe * std::log(pe);
+        return 2.0 + 0.5 * pe + (1.0 / 8.0) * logarithmic;
+    };
+    // Clift, Grace and Weber (1978), Eq. (3-49), for a rigid sphere.
+    const auto middle = [](real_t pe) { return 1.0 + std::cbrt(1.0 + pe); };
+    const auto high = [](real_t pe) { return 1.49 * std::pow(pe / 2.0, 0.322); };
+    const auto smoothstep = [](real_t t) { return t * t * (3.0 - 2.0 * t); };
+    if (peclet <= 0.3)
+        return low(peclet);
+    if (peclet < 1.0)
+        return std::lerp(low(peclet), middle(peclet), smoothstep((peclet - 0.3) / (1.0 - 0.3)));
+    if (peclet <= 200.0)
+        return middle(peclet);
+    if (peclet < 250.0)
+        return std::lerp(middle(peclet), high(peclet), smoothstep((peclet - 200.0) / (250.0 - 200.0)));
+    return high(peclet);
+}
+
 BubbleMassTransferResult feng_michaelides_bubble_mass_transfer(
     BubbleMassTransferResult result)
 {
@@ -142,21 +164,21 @@ BubbleMassTransferResult feng_michaelides_bubble_mass_transfer(
     // high-Pe numerical fit. Eq. (11) uses radius Pe_a = U R / D, while
     // Eq. (A-12) uses diameter-averaged Sh.
     // sigma = mu_l/mu_s: sigma -> infinity gives the inviscid mobile
-    // endpoint; sigma = 0 gives the rigid endpoint. The paper supplies
-    // no bridge between the small-Pe asymptote and high-Pe fit.
+    // endpoint; sigma = 0 gives the rigid endpoint.
     const auto radius_peclet = result.peclet / 2.0;
     const bool clean = result.model == BubbleMassTransferMode::FengMichaelidesClean;
-    if (result.reynolds >= 1.0
-        || (result.peclet >= 1.0
-            && (radius_peclet < 100.0 || radius_peclet > 5000.0)))
+    if (result.reynolds >= 1.0 || radius_peclet > 5000.0
+        || (clean && result.peclet >= 1.0 && radius_peclet < 100.0))
     {
         std::ostringstream message;
         message.precision(17);
         message << (clean ? "fengMichaelidesClean" : "fengMichaelidesRigid")
-                << " requires Re_d < 1 and either 0 <= Pe_d < 1 "
-                   "(low-Pe asymptote) or 100 <= Pe_a <= 5000 "
-                   "(high-Pe fit, Pe_a = Pe_d/2): R="
-                << result.radius << " m, d=" << result.diameter << " m, u_rel="
+                << " requires Re_d < 1 and ";
+        if (clean)
+            message << "either 0 <= Pe_d < 1 (low-Pe asymptote) or 100 <= Pe_a <= 5000 (high-Pe fit, Pe_a = Pe_d/2)";
+        else
+            message << "0 <= Pe_d <= 10000 (Pe_a <= 5000, Pe_a = Pe_d/2)";
+        message << ": R=" << result.radius << " m, d=" << result.diameter << " m, u_rel="
                 << result.relative_speed << " m/s, rho_l=" << result.liquid_density
                 << " kg/m3, mu_l=" << result.dynamic_viscosity << " Pa s, D_m="
                 << result.diffusivity << " m2/s, Re_d=" << result.reynolds
@@ -164,14 +186,20 @@ BubbleMassTransferResult feng_michaelides_bubble_mass_transfer(
                 << ", Pe_a=" << radius_peclet;
         throw std::domain_error(message.str());
     }
+    if (!clean)
+    {
+        result.sherwood = rigid_feng_sherwood(result.peclet);
+        result.applicability = result.peclet <= 0.3 ? BubbleMassTransferApplicability::SourceLowPeAsymptotic
+                                                   : BubbleMassTransferApplicability::SourceFitOperationalWindow;
+        return result;
+    }
     if (result.peclet < 1.0)
     {
-        // Eq. (4) with sigma -> infinity (clean) or sigma = 0 (rigid).
+        // Eq. (4) with sigma -> infinity (clean).
         // lim_{Pe->0} Pe^2 log(Pe) = 0; avoid log(0) explicitly.
         const auto logarithmic = result.peclet == 0.0
             ? 0.0 : result.peclet * result.peclet * std::log(result.peclet);
-        result.sherwood = 2.0 + 0.5 * result.peclet
-            + (clean ? 1.0 / 12.0 : 1.0 / 8.0) * logarithmic;
+        result.sherwood = 2.0 + 0.5 * result.peclet + (1.0 / 12.0) * logarithmic;
         result.applicability = BubbleMassTransferApplicability::SourceLowPeAsymptotic;
     }
     else
@@ -179,7 +207,7 @@ BubbleMassTransferResult feng_michaelides_bubble_mass_transfer(
         // The Pe_a >= 100 gate is inferred from Table 1 fit residuals;
         // Re_d < 1 is an operational Stokes assumption, not a source
         // validation over a rectangular Re-by-Sc domain.
-        result.sherwood = 1.49 * std::pow(radius_peclet, clean ? 0.435 : 0.322);
+        result.sherwood = 1.49 * std::pow(radius_peclet, 0.435);
         result.applicability = BubbleMassTransferApplicability::SourceFitOperationalWindow;
     }
     return result;

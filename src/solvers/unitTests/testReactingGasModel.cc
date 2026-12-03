@@ -622,6 +622,7 @@ TEST(ReactingGasModelTest, HighScFengEndpointsTransferAndConserveAtPrescribedSli
     for (std::size_t index = 0; index < cases.size(); ++index)
     {
         const auto [mode, exponent] = cases[index];
+        const double slip = index == 0 ? .005625 : .0045;
         GeneralGas::Parameters p;
         p.temperature = 298.85;
         p.density = 1546.23563;
@@ -632,15 +633,15 @@ TEST(ReactingGasModelTest, HighScFengEndpointsTransferAndConserveAtPrescribedSli
         p.molar_one[1] = .0002947014976484349;
         p.controls.mass_transfer_mode = mode;
         p.controls.rise_velocity_mode = SimpleFluid::BubbleRiseVelocityMode::ConstantSlip;
-        p.controls.constant_slip_velocity = .0045;
+        p.controls.constant_slip_velocity = slip;
         GeneralGas::Fixture<Mesh> f(make_single_cell_mesh(), p);
         f.initialize();
         const auto start = f.model.snapshot();
         const double before = f.model.global_species_moles(GeneralGas::one);
         constexpr double dt = 1e-6;
         const auto observed = GeneralGas::advance_film(f, dt, dt).front();
-        const double pe = .0045 * observed.radius / 4.5e-9, re = 2 * p.density * .0045 * observed.radius / p.viscosity;
-        ASSERT_GE(pe, 100);
+        const double pe = slip * observed.radius / 4.5e-9, re = 2 * p.density * slip * observed.radius / p.viscosity;
+        ASSERT_GE(pe, index == 0 ? 125 : 100);
         ASSERT_LE(pe, 5000);
         ASSERT_LT(re, 1);
         coefficients[index] = observed.coefficient;
@@ -671,6 +672,7 @@ TEST(ReactingGasModelTest, HighScFengLowPecletEndpointsTransferAndConserve)
     for (std::size_t index = 0; index < cases.size(); ++index)
     {
         const auto [mode, logarithmic] = cases[index];
+        const double slip = index == 0 ? 3.75e-6 : 9.375e-6;
         GeneralGas::Parameters p;
         p.temperature = 298.85;
         p.density = 1546.23563;
@@ -681,15 +683,15 @@ TEST(ReactingGasModelTest, HighScFengLowPecletEndpointsTransferAndConserve)
         p.molar_one[1] = .0002947014976484349;
         p.controls.mass_transfer_mode = mode;
         p.controls.rise_velocity_mode = SimpleFluid::BubbleRiseVelocityMode::ConstantSlip;
-        p.controls.constant_slip_velocity = 9.375e-6;
+        p.controls.constant_slip_velocity = slip;
         GeneralGas::Fixture<Mesh> f(make_single_cell_mesh(), p);
         f.initialize();
         const double before = f.model.global_species_moles(GeneralGas::one);
         const auto observed = GeneralGas::advance_film(f, 1e-6, 1e-6).front();
-        const double pe = 2 * 9.375e-6 * observed.radius / 4.5e-9;
+        const double pe = 2 * slip * observed.radius / 4.5e-9;
         ASSERT_GT(pe, 0);
-        ASSERT_LT(pe, 1);
-        EXPECT_NEAR(pe, .5, 1e-8);
+        ASSERT_LT(pe, index == 0 ? .3 : 1.);
+        EXPECT_NEAR(pe, index == 0 ? .2 : .5, 1e-8);
         coefficients[index] = observed.coefficient;
         EXPECT_NEAR(observed.coefficient,
             (2 + .5 * pe + logarithmic * pe * pe * std::log(pe)) * 4.5e-9 / (2 * observed.radius), 1e-12);
@@ -703,11 +705,12 @@ TEST(ReactingGasModelTest, HighScFengLowPecletEndpointsTransferAndConserve)
 /** One selected law must retain the local Pe regime in every active field cell. */
 TEST(ReactingGasModelTest, FengFieldSelectionKeepsBothPecletRegimesCellLocal)
 {
+    constexpr double fit_diffusivity = 3.6e-9, low_diffusivity = 4e-6;
     GeneralGas::Parameters p;
     p.temperature = 298.85;
     p.density = 1546.23563;
     p.viscosity = .00243878721;
-    p.diffusivity_one = [](const auto& c) { return c.environment.temperature < 299 ? 4.5e-9 : 2e-6; };
+    p.diffusivity_one = [](const auto& c) { return c.environment.temperature < 299 ? fit_diffusivity : low_diffusivity; };
     p.dissolved_one = 10;
     p.number_density[1] = 1e6;
     p.molar_one[1] = .0002947014976484349;
@@ -723,19 +726,19 @@ TEST(ReactingGasModelTest, FengFieldSelectionKeepsBothPecletRegimesCellLocal)
     ASSERT_EQ(values.size(), 2u);
     for (std::size_t row = 0; row < values.size(); ++row)
     {
-        const double D = row == 0 ? 4.5e-9 : 2e-6, r = values[row].radius, pe = 2 * .0045 * r / D;
+        const double D = row == 0 ? fit_diffusivity : low_diffusivity, r = values[row].radius, pe = 2 * .0045 * r / D;
         EXPECT_LT(2 * p.density * .0045 * r / p.viscosity, 1);
         double expected = 0;
         if (row == 0)
         {
-            EXPECT_GE(pe / 2, 100);
+            EXPECT_GE(pe / 2, 125);
             EXPECT_LE(pe / 2, 5000);
             expected = 1.49 * std::pow(pe / 2, .322) * D / (2 * r);
         }
         else
         {
             EXPECT_GT(pe, 0);
-            EXPECT_LT(pe, 1);
+            EXPECT_LE(pe, .3);
             expected = (2 + .5 * pe + .125 * pe * pe * std::log(pe)) * D / (2 * r);
         }
         EXPECT_NEAR(values[row].coefficient, expected, expected * 1e-11);

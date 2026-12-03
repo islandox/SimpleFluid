@@ -15,6 +15,7 @@
 #include "equations/ReactingGasProperties.hh"
 #include "equations/ReactingThermodynamics.hh"
 
+#include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
@@ -282,9 +283,10 @@ TEST(ReactingGasPropertiesTest, FengEndpointsConvertRadiusPecletAndMatchPublishe
     constexpr double diffusivity = 4.5e-9;        // m2/s
     constexpr double radius = 1.0e-4;             // m
     constexpr double slip = 0.0045;               // m/s, source Pe_a = U R / D = 100
+    constexpr double rigid_slip = 1.3 * slip;
     const auto rigid = Physics::bubble_mass_transfer(
         SimpleFluid::BubbleMassTransferMode::FengMichaelidesRigid,
-        diffusivity, radius, density, viscosity, slip);
+        diffusivity, radius, density, viscosity, rigid_slip);
     const auto clean = Physics::bubble_mass_transfer(
         SimpleFluid::BubbleMassTransferMode::FengMichaelidesClean,
         diffusivity, radius, density, viscosity, -slip);
@@ -292,35 +294,34 @@ TEST(ReactingGasPropertiesTest, FengEndpointsConvertRadiusPecletAndMatchPublishe
     // Eq. (11) defines radius Pe_a. The public result uses diameter Pe_d;
     // Eq. (19) and Table 1 already report diameter Sherwood numbers.
     constexpr double source_radius_peclet = 100.0;
-    const auto expected_rigid_sh = 1.49 * std::pow(source_radius_peclet, 0.322);
+    constexpr double rigid_radius_peclet = 130.0;
+    const auto expected_rigid_sh = 1.49 * std::pow(rigid_radius_peclet, 0.322);
     const auto expected_clean_sh = 1.49 * std::pow(source_radius_peclet, 0.435);
     for (const auto* result : {&rigid, &clean})
     {
         EXPECT_EQ(result->applicability,
                   Physics::BubbleMassTransferApplicability::SourceFitOperationalWindow);
         EXPECT_DOUBLE_EQ(result->diameter, 2.0e-4);
-        EXPECT_DOUBLE_EQ(result->relative_speed, slip);
-        EXPECT_NEAR(result->reynolds, 0.5706164364376832, 1.0e-12);
+        EXPECT_DOUBLE_EQ(result->relative_speed, result == &rigid ? rigid_slip : slip);
+        EXPECT_NEAR(result->reynolds, result == &rigid ? 1.3 * 0.5706164364376832 : 0.5706164364376832, 1.0e-12);
         EXPECT_NEAR(result->schmidt, 350.4981406574711, 1.0e-10);
-        EXPECT_NEAR(result->peclet, 200.0, 1.0e-12);
+        EXPECT_NEAR(result->peclet, result == &rigid ? 260.0 : 200.0, 1.0e-12);
         EXPECT_NEAR(result->peclet, result->reynolds * result->schmidt, 1.0e-12);
         EXPECT_NEAR(result->coefficient, result->sherwood * diffusivity / (2.0 * radius), 1.0e-17);
     }
     EXPECT_NEAR(rigid.sherwood, expected_rigid_sh, 1.0e-12);
     EXPECT_NEAR(clean.sherwood, expected_clean_sh, 1.0e-12);
-    // Table 1 Stokes calculations at Pe_a=100 are 6.86 (sigma=0) and
-    // 10.91 (sigma=infinity). Eq. (19) is a fit, so compare within 5%.
-    EXPECT_LT(std::abs(rigid.sherwood - 6.86) / 6.86, 0.05);
+    // The Table 1 Stokes calculation at Pe_a=100 for sigma=infinity is 10.91.
     EXPECT_LT(std::abs(clean.sherwood - 10.91) / 10.91, 0.05);
     EXPECT_GT(clean.sherwood, rigid.sherwood);
     // The finite-Pe fit exponents are 0.322/0.435, not exact 1/3 or 1/2 asymptotes.
-    EXPECT_GT(std::abs(rigid.sherwood - 1.49 * std::pow(100.0, 1.0 / 3.0)),
+    EXPECT_GT(std::abs(rigid.sherwood - 1.49 * std::pow(rigid_radius_peclet, 1.0 / 3.0)),
               0.01 * rigid.sherwood);
     EXPECT_GT(std::abs(clean.sherwood - 1.49 * std::sqrt(100.0)),
               0.01 * clean.sherwood);
 }
 
-/** The Winter2022 reference D remains high-Sc at a source-supported Pe_a=100. */
+/** The Winter2022 reference D remains high-Sc in the high-Pe branches. */
 TEST(ReactingGasPropertiesTest, FengEndpointsAcceptWinterReferenceBeyondLegacyScGuard)
 {
     constexpr double density = 1546.23563;
@@ -335,16 +336,18 @@ TEST(ReactingGasPropertiesTest, FengEndpointsAcceptWinterReferenceBeyondLegacySc
     for (const auto [model, exponent] : {std::pair{SimpleFluid::BubbleMassTransferMode::FengMichaelidesRigid, 0.322},
              std::pair{SimpleFluid::BubbleMassTransferMode::FengMichaelidesClean, 0.435}})
     {
+        const auto rigid = model == SimpleFluid::BubbleMassTransferMode::FengMichaelidesRigid;
+        const double radius_pe = rigid ? 125.0 : 100.0;
         const auto result = Physics::bubble_mass_transfer(
-            model, winter_diffusivity, radius, density, viscosity, slip);
+            model, winter_diffusivity, radius, density, viscosity, rigid ? 1.25 * slip : slip);
         EXPECT_EQ(result.applicability,
                   Physics::BubbleMassTransferApplicability::SourceFitOperationalWindow);
         EXPECT_NEAR(result.schmidt, 303.983088698633, 1.0e-10);
-        EXPECT_NEAR(result.reynolds, 0.6579313370892116, 1.0e-12);
-        EXPECT_NEAR(result.peclet, 200.0, 1.0e-12);
-        EXPECT_NEAR(result.sherwood, 1.49 * std::pow(100.0, exponent), 1.0e-12);
+        EXPECT_NEAR(result.reynolds, rigid ? 1.25 * 0.6579313370892116 : 0.6579313370892116, 1.0e-12);
+        EXPECT_NEAR(result.peclet, 2.0 * radius_pe, 1.0e-12);
+        EXPECT_NEAR(result.sherwood, 1.49 * std::pow(radius_pe, exponent), 1.0e-12);
         EXPECT_NEAR(result.coefficient,
-                    1.49 * std::pow(100.0, exponent) * winter_diffusivity / (2.0 * radius),
+                    1.49 * std::pow(radius_pe, exponent) * winter_diffusivity / (2.0 * radius),
                     1.0e-17);
     }
 }
@@ -367,22 +370,21 @@ TEST(ReactingGasPropertiesTest, FengLowPecletEndpointsApproachSphericalDiffusion
         EXPECT_NEAR(zero.coefficient, diffusivity / radius, 1.0e-18);
     }
 
-    // Public Pe_d=0.5; the p. 64 Eq. (4) correction is 1/8 for sigma=0
-    // and 1/12 for sigma->infinity. These are mathematical fit checks, not
-    // independent physical validation of the low-Pe asymptotic expansion.
+    // Exercise pure Eq. (4) at Pe_d=0.2 (rigid) and Pe_d=0.5 (clean).
     constexpr double slip = 1.125e-5;
     const auto rigid = Physics::bubble_mass_transfer(
         SimpleFluid::BubbleMassTransferMode::FengMichaelidesRigid,
-        diffusivity, radius, density, viscosity, slip);
+        diffusivity, radius, density, viscosity, 0.4 * slip);
     const auto clean = Physics::bubble_mass_transfer(
         SimpleFluid::BubbleMassTransferMode::FengMichaelidesClean,
         diffusivity, radius, density, viscosity, slip);
     constexpr double peclet_d = 0.5;
-    const auto rigid_expected = 2.0 + peclet_d / 2.0
-        + (1.0 / 8.0) * peclet_d * peclet_d * std::log(peclet_d);
+    constexpr double rigid_pe = 0.2;
+    const auto rigid_expected = 2.0 + rigid_pe / 2.0
+        + (1.0 / 8.0) * rigid_pe * rigid_pe * std::log(rigid_pe);
     const auto clean_expected = 2.0 + peclet_d / 2.0
         + (1.0 / 12.0) * peclet_d * peclet_d * std::log(peclet_d);
-    EXPECT_NEAR(rigid.peclet, peclet_d, 1.0e-14);
+    EXPECT_NEAR(rigid.peclet, rigid_pe, 1.0e-14);
     EXPECT_NEAR(clean.peclet, peclet_d, 1.0e-14);
     EXPECT_NEAR(rigid.sherwood, rigid_expected, 1.0e-14);
     EXPECT_NEAR(clean.sherwood, clean_expected, 1.0e-14);
@@ -401,15 +403,15 @@ TEST(ReactingGasPropertiesTest, FengEndpointsEnforceOperationalWindowAndPhysical
     for (const auto model : {BubbleMassTransferMode::FengMichaelidesRigid,
                              BubbleMassTransferMode::FengMichaelidesClean})
     {
-        // Pe_a=99, with Re_d<1.
-        EXPECT_THROW(Physics::bubble_mass_transfer(model, diffusivity, radius,
-            density, viscosity, 0.004455), std::domain_error);
-        // No verified interpolation connects Eq. (4) at Pe_d<1 to Eq. (19)
-        // at Pe_a>=100, so the operational gap remains explicit.
-        EXPECT_THROW(Physics::bubble_mass_transfer(model, diffusivity, radius,
-            density, viscosity, 2.25e-5), std::domain_error); // Pe_d=1.
-        EXPECT_THROW(Physics::bubble_mass_transfer(model, diffusivity, radius,
-            density, viscosity, 0.0044775), std::domain_error); // Pe_d=199.
+        if (model == BubbleMassTransferMode::FengMichaelidesClean)
+        {
+            EXPECT_THROW(Physics::bubble_mass_transfer(model, diffusivity, radius,
+                density, viscosity, 0.004455), std::domain_error); // Pe_a=99.
+            EXPECT_THROW(Physics::bubble_mass_transfer(model, diffusivity, radius,
+                density, viscosity, 2.25e-5), std::domain_error); // Pe_d=1.
+            EXPECT_THROW(Physics::bubble_mass_transfer(model, diffusivity, radius,
+                density, viscosity, 0.0044775), std::domain_error); // Pe_d=199.
+        }
         // Pe_a=5001, with Re_d<1; isolate the upper Pe gate from the Re gate.
         EXPECT_THROW(Physics::bubble_mass_transfer(model, 1.0e-12, radius,
             density, viscosity, 5.001e-5), std::domain_error);
@@ -425,6 +427,87 @@ TEST(ReactingGasPropertiesTest, FengEndpointsEnforceOperationalWindowAndPhysical
         EXPECT_THROW(Physics::bubble_mass_transfer(model, diffusivity, radius,
             density, viscosity, std::numeric_limits<double>::infinity()), std::invalid_argument);
     }
+}
+
+auto rigid_feng_transfer_at(double peclet)
+{
+    // Powers of two make the diameter-based Pe round-trip exact at seams.
+    return Physics::bubble_mass_transfer(
+        SimpleFluid::BubbleMassTransferMode::FengMichaelidesRigid, 1.0, 0.5, 1.0, 16384.0, peclet);
+}
+
+TEST(ReactingGasPropertiesTest, RigidFengMatchesCliftGraceWeberAndBothBlendMidpoints)
+{
+    using Applicability = Physics::BubbleMassTransferApplicability;
+    for (const double pe : {1.0, 11.794858388613111, 100.0, 200.0})
+    {
+        SCOPED_TRACE(pe);
+        const auto result = rigid_feng_transfer_at(pe);
+        EXPECT_DOUBLE_EQ(result.peclet, pe);
+        EXPECT_DOUBLE_EQ(result.sherwood, 1.0 + std::cbrt(1.0 + pe));
+        EXPECT_EQ(result.applicability, Applicability::SourceFitOperationalWindow);
+    }
+    // The cubic Hermite weight is exactly one half at each midpoint.
+    constexpr double low_pe = 0.65, high_pe = 225.0;
+    const double low = 2.0 + low_pe / 2.0 + low_pe * low_pe * std::log(low_pe) / 8.0;
+    const double high = 1.49 * std::pow(high_pe / 2.0, 0.322);
+    EXPECT_DOUBLE_EQ(rigid_feng_transfer_at(low_pe).sherwood,
+        (low + 1.0 + std::cbrt(1.0 + low_pe)) / 2.0);
+    EXPECT_DOUBLE_EQ(rigid_feng_transfer_at(high_pe).sherwood,
+        (1.0 + std::cbrt(1.0 + high_pe) + high) / 2.0);
+    EXPECT_EQ(rigid_feng_transfer_at(low_pe).applicability, Applicability::SourceFitOperationalWindow);
+    EXPECT_EQ(rigid_feng_transfer_at(high_pe).applicability, Applicability::SourceFitOperationalWindow);
+}
+
+TEST(ReactingGasPropertiesTest, RigidFengIsValueAndSlopeContinuousAtEachSeam)
+{
+    using Applicability = Physics::BubbleMassTransferApplicability;
+    const auto sh = [](double pe) { return rigid_feng_transfer_at(pe).sherwood; };
+    const double infinity = std::numeric_limits<double>::infinity();
+    for (const double seam : {0.3, 1.0, 200.0, 250.0})
+    {
+        SCOPED_TRACE(seam);
+        const double value = sh(seam), h = 1.0e-5 * std::max(1.0, seam);
+        EXPECT_DOUBLE_EQ(sh(std::nextafter(seam, 0.0)), value);
+        EXPECT_DOUBLE_EQ(sh(std::nextafter(seam, infinity)), value);
+        // Second-order one-sided differences isolate the slope on each branch.
+        const double left = (4.0 * (value - sh(seam - h)) - (value - sh(seam - 2.0 * h))) / (2.0 * h);
+        const double right = (4.0 * (sh(seam + h) - value) - (sh(seam + 2.0 * h) - value)) / (2.0 * h);
+        EXPECT_GT(left, 0.0);
+        EXPECT_NEAR(left, right, 2.0e-7 * left);
+    }
+    EXPECT_EQ(rigid_feng_transfer_at(0.3).applicability, Applicability::SourceLowPeAsymptotic);
+    EXPECT_EQ(rigid_feng_transfer_at(std::nextafter(0.3, infinity)).applicability,
+        Applicability::SourceFitOperationalWindow);
+}
+
+TEST(ReactingGasPropertiesTest, RigidFengRetainsSpecifiedBlendShapeAndOperationalLimits)
+{
+    // The specified low-Pe blend has a shallow local decrease.
+    const double before_dip = rigid_feng_transfer_at(0.8033).sherwood;
+    const double in_dip = rigid_feng_transfer_at(0.85).sherwood;
+    EXPECT_NEAR(before_dip, 2.249293413157511, 1.0e-14);
+    EXPECT_NEAR(in_dip, 2.249176011792724, 1.0e-14);
+    EXPECT_LT(in_dip, before_dip);
+
+    constexpr int samples_per_interval = 1000;
+    for (const auto [from, to] : {std::pair{0.0, 0.3}, std::pair{1.0, 200.0}, std::pair{200.0, 250.0},
+             std::pair{250.0, 10000.0}})
+    {
+        double previous = rigid_feng_transfer_at(from).sherwood;
+        for (int i = 1; i <= samples_per_interval; ++i)
+        {
+            const double pe = from + (to - from) * (static_cast<double>(i) / samples_per_interval);
+            const double value = rigid_feng_transfer_at(pe).sherwood;
+            ASSERT_GT(value, previous) << "Pe_d=" << pe;
+            previous = value;
+        }
+    }
+    EXPECT_DOUBLE_EQ(rigid_feng_transfer_at(10000.0).sherwood, 1.49 * std::pow(5000.0, 0.322));
+    EXPECT_THROW(rigid_feng_transfer_at(std::nextafter(10000.0, std::numeric_limits<double>::infinity())),
+        std::domain_error);
+    EXPECT_THROW(Physics::bubble_mass_transfer(
+        SimpleFluid::BubbleMassTransferMode::FengMichaelidesRigid, 1.0, 0.5, 1.0, 1.0, 1.0), std::domain_error);
 }
 
 /** Invalid SI inputs are distinct from finite states outside a model domain. */
