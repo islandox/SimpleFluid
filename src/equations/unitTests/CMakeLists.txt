@@ -27,6 +27,10 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
   if(TEST_NAME STREQUAL "testEqmomSchemaAndInversion" OR TEST_NAME STREQUAL "testEqmomPopulationEvents")
     target_link_libraries(${TEST_NAME} Boost::headers)
   endif()
+  if(TEST_NAME STREQUAL "testEqmomPopulationEvents")
+    # Exercise the private source rule directly without adding an ELF export.
+    target_sources(${TEST_NAME} PRIVATE ../EqmomSourceMeasure.cc)
+  endif()
   simplefluid_configure_test_executable(${TEST_NAME})
   if(TEST_NAME STREQUAL "testAnalyticalConvergence")
     simplefluid_discover_tests(

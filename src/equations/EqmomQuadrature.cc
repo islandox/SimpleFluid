@@ -2,6 +2,7 @@
 
 #include "equations/EqmomPopulationSchema.hh"
 #include "equations/details/EqmomCenteredInversion.hh"
+#include "equations/details/EqmomGaussianRule.hh"
 #include "equations/details/EqmomSegmentCoordinate.hh"
 #include "utils/CompensatedSum.hh"
 
@@ -18,130 +19,34 @@ namespace
 constexpr double epsilon = std::numeric_limits<double>::epsilon();
 constexpr double moment_tolerance = 4096 * epsilon;
 
-struct JacobiMatrix
-{
-    std::vector<double> diagonal;
-    std::vector<double> off_diagonal;
-    double scale;
-};
+using eqmom_quadrature_detail::first_eigenvector_components;
+using eqmom_quadrature_detail::JacobiMatrix;
 
 JacobiMatrix jacobi_matrix(const EqmomSegmentSpec& spec, const EqmomPrimaryComponent& component)
 {
     const auto order = spec.quadrature_order;
-    JacobiMatrix matrix{std::vector<double>(order), std::vector<double>(order), 1.0};
     const double mean = component.local_mean;
     const double width = component.width;
     if (spec.kernel == EqmomKernelKind::Beta)
+        return eqmom_quadrature_detail::shifted_beta_jacobi(order, mean, width);
+
+    JacobiMatrix matrix{std::vector<double>(order), std::vector<double>(order), 1.0};
+    // The shifted Gamma recurrence in y has diagonal mean + 2*n*width
+    // and squared off-diagonal n*width*(mean + (n-1)*width). Keep both
+    // terms scaled for QL, without forming alpha, Gamma(alpha), or a
+    // potentially overflowing or underflowing squared off-diagonal.
+    matrix.scale = std::max(mean, width);
+    const double scaled_mean = mean / matrix.scale;
+    const double scaled_width = width / matrix.scale;
+    matrix.diagonal[0] = scaled_mean;
+    for (std::size_t n = 1; n < order; ++n)
     {
-        // Use the shifted Jacobi recurrence in y, with alpha = mean / width and
-        // beta = (1 - mean) / width. Each ratio uses the same scale on both
-        // sides, so neither shape parameter nor the beta normalizer is needed.
-        // At n = 0, cancel alpha + beta - 1 analytically. At n = 1,
-        // cancel alpha + beta in C_1; both cancellations also cover precision 1.
-        const double precision = width > 1 ? 1 / width : 1;
-        const double index_scale = std::min(width, 1.0);
-        const double alpha = mean * precision;
-        const double beta = (1 - mean) * precision;
-        double previous_a = mean;
-        matrix.diagonal[0] = mean;
-        for (std::size_t n = 1; n < order; ++n)
-        {
-            const double index = static_cast<double>(n);
-            const double denominator = std::fma(2 * index, index_scale, precision);
-            const double middle = std::fma(2 * index - 1, index_scale, precision);
-            const double a = (std::fma(index, index_scale, alpha) / denominator) *
-                             (std::fma(index - 1, index_scale, precision) / middle);
-            const double c_first = (index * index_scale) / middle;
-            const double c_second =
-                n == 1 ? 1 - mean
-                       : std::fma(index - 1, index_scale, beta) / std::fma(2 * index - 2, index_scale, precision);
-            matrix.diagonal[n] = std::fma(c_first, c_second, a);
-            matrix.off_diagonal[n - 1] = std::sqrt(previous_a) * std::sqrt(c_first) * std::sqrt(c_second);
-            previous_a = a;
-        }
-    }
-    else
-    {
-        // The shifted Gamma recurrence in y has diagonal mean + 2*n*width
-        // and squared off-diagonal n*width*(mean + (n-1)*width). Keep both
-        // terms scaled for QL, without forming alpha, Gamma(alpha), or a
-        // potentially overflowing or underflowing squared off-diagonal.
-        matrix.scale = std::max(mean, width);
-        const double scaled_mean = mean / matrix.scale;
-        const double scaled_width = width / matrix.scale;
-        matrix.diagonal[0] = scaled_mean;
-        for (std::size_t n = 1; n < order; ++n)
-        {
-            const double index = static_cast<double>(n);
-            matrix.diagonal[n] = std::fma(2 * index, scaled_width, scaled_mean);
-            matrix.off_diagonal[n - 1] =
-                std::sqrt(index * scaled_width) * std::sqrt(std::fma(index - 1, scaled_width, scaled_mean));
-        }
+        const double index = static_cast<double>(n);
+        matrix.diagonal[n] = std::fma(2 * index, scaled_width, scaled_mean);
+        matrix.off_diagonal[n - 1] =
+            std::sqrt(index * scaled_width) * std::sqrt(std::fma(index - 1, scaled_width, scaled_mean));
     }
     return matrix;
-}
-
-/** Implicit QL on the symmetric tridiagonal, applying each rotation to e_0. */
-std::vector<double> first_eigenvector_components(JacobiMatrix& matrix)
-{
-    auto& d = matrix.diagonal;
-    auto& e = matrix.off_diagonal;
-    const auto size = d.size();
-    std::vector<double> first(size, 0.0);
-    first[0] = 1.0;
-    for (std::size_t lo = 0; lo < size; ++lo)
-    {
-        std::size_t iterations = 0;
-        for (;;)
-        {
-            auto hi = lo;
-            // A geometric-mean split test preserves couplings between very
-            // differently scaled diagonal entries, as when Gamma shape is tiny.
-            while (hi + 1 < size &&
-                   std::abs(e[hi]) > epsilon * std::sqrt(std::abs(d[hi])) * std::sqrt(std::abs(d[hi + 1])))
-                ++hi;
-            if (hi == lo)
-                break;
-            if (++iterations > 64)
-                throw std::invalid_argument("EQMOM secondary quadrature did not converge.");
-
-            const double half_difference = 0.5 * (d[lo + 1] - d[lo]);
-            const double norm = std::hypot(half_difference, e[lo]);
-            double shift = d[hi] - d[lo] + e[lo] * (e[lo] / (half_difference + std::copysign(norm, half_difference)));
-            double sine = 1.0;
-            double cosine = 1.0;
-            double correction = 0.0;
-            for (std::size_t i = hi; i-- > lo;)
-            {
-                const double f = sine * e[i];
-                const double b = cosine * e[i];
-                const double rotation = std::hypot(f, shift);
-                e[i + 1] = rotation;
-                if (rotation == 0)
-                {
-                    sine = 0;
-                    cosine = 1;
-                }
-                else
-                {
-                    sine = f / rotation;
-                    cosine = shift / rotation;
-                }
-                shift = d[i + 1] - correction;
-                const double step = std::fma(2 * cosine, b, (d[i] - shift) * sine);
-                correction = sine * step;
-                d[i + 1] = shift + correction;
-                shift = std::fma(cosine, step, -b);
-                const double previous = first[i + 1];
-                first[i + 1] = std::fma(sine, first[i], cosine * previous);
-                first[i] = std::fma(cosine, first[i], -sine * previous);
-            }
-            d[lo] -= correction;
-            e[lo] = shift;
-            e[hi] = 0;
-        }
-    }
-    return first;
 }
 
 void verify_segment(EqmomQuadratureRule& rule, std::size_t segment, std::span<const double> moments)

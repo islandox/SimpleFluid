@@ -1,5 +1,6 @@
 #include "equations/EqmomSourceMeasure.hh"
 
+#include "equations/details/EqmomGaussianRule.hh"
 #include "equations/details/EqmomSegmentCoordinate.hh"
 #include "utils/CompensatedSum.hh"
 
@@ -10,6 +11,7 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 
 namespace SimpleFluid::Reacting
@@ -101,107 +103,191 @@ constexpr std::array gauss_x{0.095012509837637440, 0.28160355077925891, 0.458016
 constexpr std::array gauss_w{0.18945061045506850, 0.18260341504492359, 0.16915651939500254, 0.14959598881657673,
     0.12462897125553387, 0.095158511682492785, 0.062253523938647893, 0.027152459411754095};
 
-// An integer leading exponent leaves only the smooth factor of the density
-// in the endpoint correction after taking the power substitution.
-double endpoint_power(double shape)
+// Integer powers already resolve with Gauss-Legendre in the linear coordinate.
+bool needs_endpoint_rule(double shape)
 {
-    // Near-integer shapes already resolve on the linear coordinate. A high
-    // power on a thin cut can map interior Gaussian nodes to its endpoint.
     const double integer = std::round(shape);
-    if (integer >= 1 && std::abs(shape - integer) <= 8 * std::numeric_limits<double>::epsilon() * shape)
-        return 1;
-    if (shape < 1)
-        return 1 / shape;
-    if (shape < 4)
-        return std::ceil(4 * shape) / shape;
-    return 1;
+    return shape < 4 &&
+           !(integer >= 1 && std::abs(shape - integer) <= 8 * std::numeric_limits<double>::epsilon() * shape);
 }
+
+// log(Gamma(other + shape) / Gamma(other)), for shape in (0, 4).
+double log_beta_ratio(double shape, double other)
+{
+    // Raise a small denominator shape before evaluating the ratio, so a
+    // subnormal denominator never requires an unrepresentable inverse.
+    if (other < 1)
+        return std::log(other) - std::log(other + shape) -
+               std::log(boost::math::tgamma_delta_ratio(1 + other, shape, Binary64{}));
+    return -std::log(boost::math::tgamma_delta_ratio(other, shape, Binary64{}));
+}
+
+/** Normalized Beta(shape, 1) rule and the smooth kernel remainder at one endpoint. */
+class EndpointRule
+{
+public:
+    EndpointRule(const Kernel& kernel, bool right)
+        : shape(right ? kernel.b : kernel.a), other(right ? kernel.a : kernel.b),
+          scale(kernel.scale), beta(kernel.beta), reflect(right),
+          large_other(beta && other > 0x1p52),
+          log_normalizer((beta && !large_other ? log_beta_ratio(shape, other) : 0.) -
+                         boost::math::lgamma(shape + 1, Binary64{}))
+    {
+        const double width = 1 / (1 + shape);
+        auto matrix = eqmom_quadrature_detail::shifted_beta_jacobi(nodes.size(), shape * width, width);
+        const auto first = eqmom_quadrature_detail::first_eigenvector_components(matrix);
+        for (std::size_t i = 0; i < nodes.size(); ++i)
+        {
+            const double u = matrix.diagonal[i];
+            const double weight = first[i] * first[i];
+            if (!(u > 0 && u < 1 && std::isfinite(weight) && weight > 0))
+                throw std::invalid_argument("Unrepresentable EQMOM endpoint quadrature rule.");
+            nodes[i] = {u, weight};
+        }
+    }
+
+    [[nodiscard]] double log_amplitude(double length) const
+    {
+        if (beta)
+        {
+            // Beyond this precision the scaled Gamma ratio is other^shape
+            // to binary64 accuracy. Combine the scales before taking logs.
+            const double scaled = large_other ? length * other : length;
+            return std::fma(shape, std::log(scaled), log_normalizer);
+        }
+        const double ratio = length / scale;
+        const double log_ratio = std::isnormal(ratio) ? std::log(ratio) : std::log(length) - std::log(scale);
+        return std::fma(shape, log_ratio, log_normalizer);
+    }
+
+    [[nodiscard]] double coordinate(double distance) const { return reflect ? 1 - distance : distance; }
+
+    [[nodiscard]] double log_remainder(double distance) const
+    {
+        return beta ? (other - 1) * std::log1p(-distance) : -distance / scale;
+    }
+
+    [[nodiscard]] double weighted_pdf(const Kernel& kernel, double distance, double jacobian) const
+    {
+        return reflect ? boost::math::ibeta_derivative(shape, other, distance, Binary64{}) * jacobian
+                       : kernel.weighted_pdf(distance, jacobian);
+    }
+
+    [[nodiscard]] double length(double lo, double hi) const { return reflect ? 1 - lo : hi; }
+
+    std::array<MeasureNode, 6> nodes;
+
+private:
+    double shape, other, scale;
+    bool beta, reflect, large_other;
+    double log_normalizer;
+};
 
 struct Panel
 {
     Kernel kernel;
     double lo, hi, tail_scale;
-    double power = 1, leading_exponent = 0, amplitude = 0;
-    bool lower_power = false, cluster_upper = false;
+    bool cluster_upper;
+    const EndpointRule* endpoint;
 
-    Panel(Kernel measure, double left, double right, double infinite_scale, bool cluster = false)
-        : kernel(measure), lo(left), hi(right), tail_scale(infinite_scale), cluster_upper(cluster)
-    {
-        const bool upper_power = kernel.beta && hi == 1 && endpoint_power(kernel.b) > 1;
-        lower_power = lo == 0 && std::isfinite(hi) && endpoint_power(kernel.a) > 1;
-        if (lower_power && upper_power)
-            throw std::invalid_argument("EQMOM endpoint regularization requires a split panel.");
-        if (lower_power || upper_power)
-        {
-            const double shape = lower_power ? kernel.a : kernel.b;
-            power = endpoint_power(shape);
-            leading_exponent = shape < 1 ? 0 : std::ceil(4 * shape) - 1;
-            amplitude = kernel.weighted_pdf(lower_power ? hi : lo, hi - lo) * power;
-        }
-    }
+    [[nodiscard]] double end() const { return endpoint ? endpoint->length(lo, hi) : 1.; }
 
     [[nodiscard]] MeasureNode evaluate(double t) const
     {
-        if (!cluster_upper)
-            return evaluate_parameter(t);
-        // A sliding cut through a zero-origin cubic right donor opens
-        // as (hi-x)^(1/3). Pull back the outer rule to a cubic parameter.
-        const double distance = 1 - t;
-        auto node = evaluate_parameter(std::fma(-distance * distance, distance, 1.));
-        node.weight *= 3 * distance * distance;
-        return node;
-    }
-
-    [[nodiscard]] MeasureNode evaluate_parameter(double t) const
-    {
+        double jacobian = 1.;
+        if (cluster_upper)
+        {
+            // A sliding cut through a zero-origin cubic right donor opens
+            // as (hi-x)^(1/3).
+            const double distance = 1 - t;
+            t = std::fma(-distance * distance, distance, 1.);
+            jacobian = 3 * distance * distance;
+        }
         if (!std::isfinite(hi))
         {
             const double remaining = 1 - t;
             const double x = std::fma(t / remaining, tail_scale, lo);
             if (!std::isfinite(x))
                 throw std::invalid_argument("Unrepresentable EQMOM tail quadrature node.");
-            return {x, kernel.weighted_pdf(x, tail_scale / (remaining * remaining))};
-        }
-        if (lower_power)
-        {
-            const double x = hi * std::pow(t, power);
-            const double correction =
-                kernel.beta ? (kernel.b - 1) * (std::log1p(-x) - std::log1p(-hi)) : (hi - x) / kernel.scale;
-            return {x, amplitude * std::exp(std::fma(leading_exponent, std::log(t), correction))};
-        }
-        if (power != 1)
-        {
-            const double x = std::fma(-(1 - lo), std::pow(1 - t, power), 1.0);
-            const double correction = (kernel.a - 1) * (std::log(x) - std::log(lo));
-            return {x, amplitude * std::exp(std::fma(leading_exponent, std::log1p(-t), correction))};
+            return {x, kernel.weighted_pdf(x, tail_scale / (remaining * remaining)) * jacobian};
         }
         const double x = std::fma(hi - lo, t, lo);
-        return {x, kernel.weighted_pdf(x, hi - lo)};
+        return {x, kernel.weighted_pdf(x, hi - lo) * jacobian};
+    }
+};
+
+/** Cache the endpoint rules across subdivisions and any retry with more interior cuts. */
+struct EndpointRules
+{
+    std::optional<EndpointRule> lower, upper;
+
+    template<class Integrate>
+    void panels(const Kernel& kernel, double lo, double hi, double tail_scale, bool cluster_upper, Integrate integrate)
+    {
+        const bool left = lo == 0 && std::isfinite(hi) && needs_endpoint_rule(kernel.a);
+        const bool right = kernel.beta && hi == 1 && needs_endpoint_rule(kernel.b);
+        if (left && !lower)
+            lower.emplace(kernel, false);
+        if (right && !upper)
+            upper.emplace(kernel, true);
+        if (left && (right || cluster_upper))
+        {
+            const double mid = std::midpoint(lo, hi);
+            integrate(Panel{kernel, lo, mid, tail_scale, false, &*lower});
+            integrate(Panel{kernel, mid, hi, tail_scale, cluster_upper && !right, right ? &*upper : nullptr});
+        }
+        else
+        {
+            integrate(Panel{kernel, lo, hi, tail_scale, cluster_upper && !right,
+                left ? &*lower : right ? &*upper : nullptr});
+        }
     }
 };
 
 Moments evaluate_panel(const Panel& panel, double left, double right, double count, std::vector<MeasureNode>* nodes)
 {
     Sums sums;
-    const double half = (right - left) / 2;
-    const double center = std::midpoint(left, right);
-    for (std::size_t i = 0; i < gauss_x.size(); ++i)
+    const auto add = [&](MeasureNode node)
     {
-        for (const double sign : {-1.0, 1.0})
+        if (node.weight == 0)
+            return;
+        if (!(node.weight > 0) || !(node.local >= panel.lo && node.local <= panel.hi))
+            throw std::invalid_argument("Unrepresentable EQMOM measure quadrature.");
+        if (nodes != nullptr)
         {
-            auto node = panel.evaluate(std::fma(sign * half, gauss_x[i], center));
-            node.weight *= (gauss_w[i] * half) * count;
-            if (node.weight == 0)
-                continue;
-            if (!(node.weight > 0) || !(node.local >= panel.lo && node.local <= panel.hi))
-                throw std::invalid_argument("Unrepresentable EQMOM measure quadrature.");
-            if (nodes != nullptr)
+            if ((panel.lo == 0 && node.local == 0) || (panel.kernel.beta && panel.hi == 1 && node.local == 1))
+                throw std::invalid_argument("EQMOM continuous quadrature rounded to a support boundary.");
+            nodes->push_back(node);
+        }
+        add_moments(sums, node.local, node.weight);
+    };
+
+    if (panel.endpoint && left == 0)
+    {
+        const auto& rule = *panel.endpoint;
+        const double log_amplitude = rule.log_amplitude(right) + std::log(count);
+        for (const auto& base : rule.nodes)
+        {
+            const double distance = right * base.local;
+            add({rule.coordinate(distance),
+                std::exp(log_amplitude + rule.log_remainder(distance) + std::log(base.weight))});
+        }
+    }
+    else
+    {
+        const double half = (right - left) / 2;
+        const double center = std::midpoint(left, right);
+        for (std::size_t i = 0; i < gauss_x.size(); ++i)
+        {
+            for (const double sign : {-1.0, 1.0})
             {
-                if ((panel.lo == 0 && node.local == 0) || (panel.kernel.beta && panel.hi == 1 && node.local == 1))
-                    throw std::invalid_argument("EQMOM continuous quadrature rounded to a support boundary.");
-                nodes->push_back(node);
+                const double t = std::fma(sign * half, gauss_x[i], center);
+                auto node = panel.endpoint
+                    ? MeasureNode{panel.endpoint->coordinate(t), panel.endpoint->weighted_pdf(panel.kernel, t, 1.)}
+                    : panel.evaluate(t);
+                node.weight *= (gauss_w[i] * half) * count;
+                add(node);
             }
-            add_moments(sums, node.local, node.weight);
         }
     }
     return moments(sums);
@@ -231,14 +317,20 @@ double interval_probability(const Kernel& kernel, double lo, double hi)
 
     // In a narrow interval, subtraction of nearly equal CDF values loses
     // relative accuracy even if both CDF evaluations are individually accurate.
-    const Panel panel{kernel, lo, hi, kernel.scale};
-    const auto whole = evaluate_panel(panel, 0, 1, 1, nullptr);
-    const double left = evaluate_panel(panel, 0, 0.5, 1, nullptr)[0];
-    const double right = evaluate_panel(panel, 0.5, 1, 1, nullptr)[0];
-    const double split = left + right;
-    if (std::abs(whole[0] - split) > 1e-11 * split)
-        throw std::invalid_argument("Unresolved EQMOM narrow restriction.");
-    return split;
+    EndpointRules rules;
+    detail::CompensatedSum<double> integral;
+    rules.panels(kernel, lo, hi, kernel.scale, false, [&](const Panel& panel)
+    {
+        const double end = panel.end();
+        const double whole = evaluate_panel(panel, 0, end, 1, nullptr)[0];
+        const double left = evaluate_panel(panel, 0, end / 2, 1, nullptr)[0];
+        const double right = evaluate_panel(panel, end / 2, end, 1, nullptr)[0];
+        const double split = left + right;
+        if (std::abs(whole - split) > 1e-11 * split)
+            throw std::invalid_argument("Unresolved EQMOM narrow restriction.");
+        integral += split;
+    });
+    return integral.value();
 }
 
 void append_panel(const Panel& panel, double left, double right, double count, Moments whole, const Moments& reference,
@@ -451,6 +543,7 @@ std::vector<MeasureNode> positive_rule(EqmomKernelKind kind, const EqmomPrimaryC
         const double coordinate_roundoff = deviation > 0 ? 8 * epsilon * std::max(1., mean / deviation) : 8 * epsilon;
         const unsigned subdivisions = 1u << refinement;
         std::vector<MeasureNode> nodes;
+        EndpointRules rules;
         const auto integrate = [&]
         {
             std::ranges::sort(cuts);
@@ -458,16 +551,20 @@ std::vector<MeasureNode> positive_rule(EqmomKernelKind kind, const EqmomPrimaryC
             nodes.clear();
             for (std::size_t i = 1; i < cuts.size(); ++i)
             {
-                const Panel panel{
-                    kernel, cuts[i - 1], cuts[i], std::max(width, deviation), cluster_upper && i + 1 == cuts.size()};
-                for (unsigned j = 0; j < subdivisions; ++j)
-                {
-                    const double left = static_cast<double>(j) / subdivisions;
-                    const double right = static_cast<double>(j + 1) / subdivisions;
-                    const auto whole = evaluate_panel(panel, left, right, component.weight, nullptr);
-                    append_panel(panel, left, right, component.weight, whole, reference,
-                        tolerance / (static_cast<double>(cuts.size()) * subdivisions), coordinate_roundoff, 24, nodes);
-                }
+                rules.panels(kernel, cuts[i - 1], cuts[i], std::max(width, deviation),
+                    cluster_upper && i + 1 == cuts.size(), [&](const Panel& panel)
+                    {
+                        const double end = panel.end();
+                        for (unsigned j = 0; j < subdivisions; ++j)
+                        {
+                            const double left = (static_cast<double>(j) / subdivisions) * end;
+                            const double right = (static_cast<double>(j + 1) / subdivisions) * end;
+                            const auto whole = evaluate_panel(panel, left, right, component.weight, nullptr);
+                            append_panel(panel, left, right, component.weight, whole, reference,
+                                tolerance / (static_cast<double>(cuts.size()) * subdivisions), coordinate_roundoff,
+                                24, nodes);
+                        }
+                    });
             }
             Sums sums;
             for (const auto& node : nodes)
