@@ -104,7 +104,7 @@ enum class BubbleMassTransferMode
     Hughmark,             ///< Historical model, requiring Sc < 250.
     SphericalDiffusion,   ///< Steady diffusion-only reference: Sh = 2.
     FengMichaelidesClean, ///< Feng 2000 inviscid, mobile-interface endpoint.
-    FengMichaelidesRigid  ///< Feng 2000 rigid, immobilized-interface endpoint.
+    FengMichaelidesRigid  ///< Rigid Feng 2000 endpoint with a C1-blended Clift–Grace–Weber intermediate-Pe bridge.
 };
 
 namespace BubbleGasPhysics
@@ -257,9 +257,9 @@ enum class BubbleMassTransferApplicability
 {
     HughmarkSchmidtDomain,  ///< Existing Sc guard passed; no new Re qualification.
     DiffusionOnlyReference, ///< Steady radial diffusion with Pe = 0.
-    SourceLowPeAsymptotic, ///< Feng 2000 p. 64 Eq. (4), Pe_d < 1.
-    SourceFitOperationalWindow, ///< Feng 2000 p. 67 Eq. (19), gated high Pe.
-    MixedSourceRegimes ///< Aggregate only: low-Pe and high-Pe evaluations occurred.
+    SourceLowPeAsymptotic, ///< Feng Eq. (4), clean Pe_d < 1 or rigid Pe_d <= 0.3.
+    SourceFitOperationalWindow, ///< Feng high-Pe fit and, for the rigid endpoint, the bridge and its blends.
+    MixedSourceRegimes ///< Aggregate only: both the low-Pe and operational-window categories occurred.
 };
 
 /** @brief Diameter-based dimensionless groups and liquid-side coefficient. */
