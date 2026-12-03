@@ -810,6 +810,87 @@ TEST(EqmomThermalReplayTest, ContinuousFilmPreimageReplaysNativeStockAndOutlet)
     EXPECT_NEAR(family_transfer.value(), plan.after.moles.front() - moles.front(), 8e-14 * unit);
 }
 
+TEST(EqmomThermalReplayTest, GroupedContinuousFilmReplaysSubnormalTerminalDonors)
+{
+    constexpr double lower = 1.8667888253607224e-22, upper = 4.4078864244546934e-14;
+    const Case c(lower, upper);
+    EqmomExpandedMoments moments{{16925095150.219479, 35562916.611163676, 86168.876583120276, 236.97773400716682,
+        .7411198845625353}};
+    const double count = moments.moments[0];
+    const double gas_kg = 2.2110369169724574e-08 * .002;
+    const std::vector moles{gas_kg / molecular_weight};
+    const EqmomPopulationState state{count, eqmom_pack_moments(c.schema, count, moles, moments)};
+    moments = eqmom_unpack_moments(c.schema, count, moles, state.shape);
+    const auto inversion = invert_eqmom_moments(c.schema, moments);
+    ASSERT_EQ(inversion.segments.front().status, EqmomInversionStatus::TwoKernels);
+    auto rule = build_eqmom_quadrature(c.schema, moments, inversion);
+
+    CellSpeciesState stocks(*c.catalog);
+    stocks.dispersedPopulations.push_back({c.schema.population(), moles});
+    constexpr double dissolved = 1.1672479627067517e-05 * .002 / molecular_weight;
+    stocks.set_amount(*c.catalog, 1, SpeciesPhase::Dissolved, dissolved);
+    EqmomEventBatch film;
+    film.family_fingerprint = c.schema.fingerprint();
+    film.duration_s = 1.;
+    film.lower_outlet = EqmomPhaseExchange::Dissolved;
+    const double root = std::lerp(std::cbrt(lower), std::cbrt(upper), .00022731795328063481);
+    const double shrink = root * root * root - lower;
+    const double coefficient = 1e-6 / count;
+    const double equilibrium = dissolved + shrink / (molecular_weight * coefficient);
+    film.film = EqmomImplicitFilm{1, 1., [=](const EqmomSecondaryPoint&, std::uint32_t)
+    { return EqmomFilmValues{coefficient, 1., equilibrium}; }};
+    const auto advance = advance_eqmom_population(c.schema, stocks, state, film);
+    ASSERT_TRUE(advance.accepted()) << advance.diagnostic;
+    ASSERT_EQ(advance.replay.size(), 1u);
+    const auto& record = *advance.replay.front();
+    ASSERT_TRUE(record.dissolved_film && record.dissolved_film->grouped_material);
+    const auto& endpoint = *advance.endpoint;
+    Plan plan{{count, moles, std::move(moments), std::move(rule)},
+        {endpoint.population.number, dispersed(c, endpoint.species), endpoint.moments, endpoint.quadrature},
+        advance.replay};
+
+    const auto replay = evaluate(c, plan, p0, 0., 0., dissolved);
+    EXPECT_EQ(replay.anchors.size(), 1u);
+    ASSERT_EQ(replay.materials.size(), record.allocations.size());
+    Sum removed;
+    bool retained_underflowed_terminal = false;
+    for (const auto& entry : replay.materials)
+    {
+        if (entry.kind != EqmomAllocationKind::LowerOutlet)
+            continue;
+        const auto& allocation = record.allocations.at(entry.allocation);
+        removed += allocation.count;
+        ASSERT_EQ(entry.donors.size(), 1u);
+        EXPECT_EQ(entry.donors.front().node.count, allocation.count);
+        EXPECT_EQ(entry.donors.front().node.mass_kg, allocation.donor_mass_kg);
+        if (std::fpclassify(allocation.count) == FP_SUBNORMAL && allocation.family_mole_change.front() == 0.)
+            retained_underflowed_terminal = true;
+    }
+    EXPECT_TRUE(retained_underflowed_terminal);
+    near(removed.value() + plan.after.number, count);
+    const double dissolved_after = endpoint.species.amount(*c.catalog, 1, SpeciesPhase::Dissolved);
+    near(replay.final.phases.front().moles.front(), dissolved_after);
+    near(plan.after.moles.front() + dissolved_after, moles.front() + dissolved);
+    EXPECT_EQ(replay.external_energy_J, 0.);
+    EXPECT_EQ(replay.external_energy_pressure_tangent, 0.);
+
+    const double liquid_before_kg = dissolved * molecular_weight;
+    const double liquid_after_kg = dissolved_after * molecular_weight;
+    const double gas_after_kg = plan.after.moles.front() * molecular_weight;
+    const double initial_enthalpy = gas_kg * ((gas_cv + gas_r) * t0 + covolume * p0) +
+                                   liquid_before_kg * (liquid_cv * t0 + liquid_v0 * p0);
+    const double heat_capacity = gas_after_kg * (gas_cv + gas_r) + liquid_after_kg * liquid_cv;
+    const double expected_temperature =
+        (initial_enthalpy - p0 * (gas_after_kg * covolume + liquid_after_kg * liquid_v0)) / heat_capacity;
+    near(replay.final.temperature_K, expected_temperature);
+
+    auto tampered = std::make_shared<EqmomSubstepReplayRecord>(record);
+    auto& lower_group = (*tampered->dissolved_film->grouped_material)[2];
+    lower_group.signed_kg_mantissa[0] *= .99;
+    plan.substeps.front() = tampered;
+    EXPECT_THROW(evaluate(c, plan, p0, 0., 0., dissolved), std::invalid_argument);
+}
+
 TEST(EqmomThermalReplayTest, ThreeKernelPredecessorKeepsContinuousFilmAndThermalLedgers)
 {
     // Binary rescaling leaves the cubic R196 shape unchanged and moves its

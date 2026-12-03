@@ -1697,6 +1697,205 @@ TEST(EqmomCoordinateSourceTest, StiffFilmAndOutletExhaustOriginalCubicStockBefor
 }
 using WidthBasis = EqmomBetaBirthWidthBasis;
 using Rational = boost::multiprecision::cpp_rational;
+
+void check_film_group(const EqmomFilmMaterialGroup& group, const Rational& expected_kg, double molar_mass)
+{
+    if (expected_kg == 0)
+    {
+        EXPECT_EQ(group.family_moles, 0.);
+        EXPECT_EQ(group.signed_kg_mantissa, (std::array{0., 0.}));
+        return;
+    }
+
+    Rational represented_kg = Rational(group.signed_kg_mantissa[0]) + Rational(group.signed_kg_mantissa[1]);
+    const boost::multiprecision::cpp_int scale = boost::multiprecision::cpp_int(1) << std::abs(group.kg_exponent);
+    if (group.kg_exponent < 0)
+        represented_kg /= scale;
+    else
+        represented_kg *= scale;
+    const Rational relative_error = (represented_kg - expected_kg) / expected_kg;
+    EXPECT_LE(std::abs(relative_error.convert_to<double>()), 32 * std::numeric_limits<double>::epsilon());
+
+    const Rational expected_moles = expected_kg / Rational(molar_mass);
+    near_source(group.family_moles, expected_moles.convert_to<double>(), 32 * std::numeric_limits<double>::epsilon());
+}
+
+TEST(EqmomCoordinateSourceTest, ContinuousFilmGroupsUnrepresentableTerminalNodesByRoute)
+{
+    constexpr double lower = 1.8667888253607224e-22, upper = 4.4078864244546934e-14;
+    constexpr double reference = 2.1411969704311708e-21, molar_mass = .002;
+    const auto catalog = std::make_shared<const SpeciesCatalog>(std::vector<SpeciesDefinition>{
+        {7, "A", molar_mass, {{"A", 1}}, {Phase::Dissolved, Phase::Dispersed}}});
+    const EqmomPopulationSchema schema(catalog, catalog->fingerprint(), "bubbles", PhaseBinding{}, reference, {{7, 1.}},
+        {{lower, upper, EqmomKernelKind::Beta, 2, 4, 0, cube},
+            {upper, inf, EqmomKernelKind::ShiftedGamma, 2, 4, 0, cube}},
+        EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::Unbounded,
+        {.inversion = EqmomInversionVersion::StrictCentered});
+    enum class NativeTail
+    {
+        Underflow,
+        SubnormalRoundTrip
+    };
+    struct Predecessor
+    {
+        std::array<double, 5> moments;
+        double gas_moles, dissolved_moles, cut;
+        EqmomInversionStatus inversion;
+        NativeTail tail;
+    };
+    // Cubic predecessor moments with two and three active Beta kernels. A constant per-bubble
+    // shrinkage puts the lower cut through the relevant tail without relying on a film correlation.
+    const std::array predecessors{
+        Predecessor{{16925095150.219479, 35562916.611163676, 86168.876583120276, 236.97773400716682,
+                        .7411198845625353},
+            2.2110369169724574e-08, 1.1672479627067517e-05, .00022731795328063481,
+            EqmomInversionStatus::TwoKernels, NativeTail::Underflow},
+        Predecessor{{8966336796.7105637, 18494943.939917658, 39967.19852104086, 90.715773580746557,
+                        .22150205271147222},
+            1.0283972711470266e-08, 1.169316709416458e-05, .0003850907175829265,
+            EqmomInversionStatus::TwoKernels, NativeTail::SubnormalRoundTrip},
+        Predecessor{{9691967030.5506783, 19834877.465351786, 42978.545175369378, 98.463953430893568,
+                        .24326935313510334},
+            1.1074265934949484e-08, 1.169237556398571e-05, .00022720207141800906,
+            EqmomInversionStatus::ThreeKernels, NativeTail::Underflow}};
+    for (const auto& before : predecessors)
+    {
+        SCOPED_TRACE(before.moments[0]);
+        CellSpeciesState stocks(*catalog);
+        const std::array moles{before.gas_moles};
+        stocks.dispersedPopulations = {{schema.population(), {moles.front()}}};
+        stocks.set_amount(*catalog, 7, Phase::Dissolved, before.dissolved_moles);
+        EqmomExpandedMoments moments;
+        moments.moments.resize(schema.total_moment_width());
+        std::ranges::copy(before.moments, moments.moments.begin());
+        const double count = before.moments[0];
+        const EqmomPopulationState state{count, eqmom_pack_moments(schema, count, moles, moments)};
+        moments = eqmom_unpack_moments(schema, count, moles, state.shape);
+        const auto inversion = invert_eqmom_moments(schema, moments);
+        ASSERT_EQ(inversion.segments.front().status, before.inversion);
+
+        auto events = batch(schema, 1.);
+        events.lower_outlet = EqmomPhaseExchange::Dissolved;
+        const double root = std::lerp(std::cbrt(lower), std::cbrt(upper), before.cut);
+        const double shrink = root * root * root - lower;
+        const double coefficient = 1e-6 / count;
+        const double equilibrium = before.dissolved_moles + shrink / (molar_mass * coefficient);
+        events.film = EqmomImplicitFilm{7, 1., [=](const EqmomSecondaryPoint&, std::uint32_t)
+        { return EqmomFilmValues{coefficient, 1., equilibrium}; }};
+        const auto result = advance_eqmom_population(schema, stocks, state, events);
+        ASSERT_TRUE(result.accepted()) << result.diagnostic;
+        ASSERT_EQ(result.replay.size(), 1u);
+        const auto& record = *result.replay.front();
+        ASSERT_TRUE(record.dissolved_film && record.dissolved_film->includes_lower_outlet);
+        ASSERT_TRUE(record.dissolved_film->grouped_material);
+        EXPECT_EQ(record.predecessor_samples.size(), 4 * inversion.segments.front().active_components);
+
+        const auto& grouped = *record.dissolved_film->grouped_material;
+        Rational surviving_kg, lower_kg;
+        Sum film_count, lower_count, native_exchange;
+        bool has_unrepresentable_node = false;
+        for (const auto& allocation : record.allocations)
+        {
+            if (allocation.kind == EqmomAllocationKind::Film)
+            {
+                film_count += allocation.count;
+                const Rational donor(allocation.donor_mass_kg), product(allocation.product_mass_kg);
+                if (allocation.product_mass_kg < lower)
+                    lower_kg -= Rational(allocation.count) * donor;
+                else
+                    surviving_kg += Rational(allocation.count) * (product - donor);
+            }
+            else if (allocation.kind == EqmomAllocationKind::LowerOutlet)
+            {
+                lower_count += allocation.count;
+                const Rational exact_kg = Rational(allocation.donor_mass_kg) * Rational(allocation.count);
+                const Rational scaled_kg = exact_kg / Rational(reference);
+                const Rational moles = exact_kg / Rational(molar_mass);
+                const double native_moles = moles.convert_to<double>();
+                if (scaled_kg.convert_to<double>() == 0. || exact_kg == 0)
+                    continue;
+                if (before.tail == NativeTail::Underflow && native_moles == 0.)
+                {
+                    has_unrepresentable_node = true;
+                    EXPECT_EQ(allocation.family_mole_change.at(0), 0.);
+                }
+                else if (before.tail == NativeTail::SubnormalRoundTrip && std::fpclassify(native_moles) == FP_SUBNORMAL)
+                {
+                    const Rational error = (Rational(native_moles) - moles) / moles;
+                    if (std::abs(error.convert_to<double>()) > 1e-10)
+                    {
+                        has_unrepresentable_node = true;
+                        EXPECT_LT(allocation.family_mole_change.at(0), 0.);
+                    }
+                }
+            }
+        }
+        EXPECT_TRUE(has_unrepresentable_node);
+        EXPECT_GT(lower_count.value(), 0.);
+        EXPECT_LT(result.endpoint->population.number, count);
+        near_source(film_count.value(), count);
+        near_source(result.endpoint->population.number + lower_count.value(), count);
+        check_film_group(grouped[0], Rational(0), molar_mass);
+        check_film_group(grouped[1], surviving_kg, molar_mass);
+        check_film_group(grouped[2], lower_kg, molar_mass);
+        native_exchange += grouped[1].family_moles;
+        native_exchange += grouped[2].family_moles;
+        near_source(mass(schema, *result.endpoint) - native_exchange.value(), before.gas_moles);
+        near_source(result.endpoint->species.amount(*catalog, 7, Phase::Dissolved) + native_exchange.value(),
+            before.dissolved_moles);
+    }
+}
+
+TEST(EqmomCoordinateSourceTest, ContinuousFilmRetainsAWholeRouteBelowNativeMoleRange)
+{
+    constexpr double molar_mass = 0x1p1020, lower = 0x1p-32, count = 0x1p-30;
+    const auto catalog = std::make_shared<const SpeciesCatalog>(std::vector<SpeciesDefinition>{
+        {7, "A", molar_mass, {{"A", 1}}, {Phase::Dissolved, Phase::Dispersed}}});
+    const EqmomPopulationSchema schema(catalog, catalog->fingerprint(), "bubbles", PhaseBinding{}, 1., {{7, 1.}},
+        {{lower, 2 * lower, EqmomKernelKind::Beta, 1, 3, 0}, {2 * lower, 2., EqmomKernelKind::Beta, 1, 3, 1}},
+        EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::FiniteOutletRequired);
+
+    const EqmomExpandedMoments moments{{count, .5 * count, count / 3., 1., .5, 1. / 3.}};
+    const double gas_moles = (1. + lower + 1.5 * lower * count) / molar_mass;
+    CellSpeciesState stocks(*catalog);
+    stocks.dispersedPopulations = {{schema.population(), {gas_moles}}};
+    stocks.set_amount(*catalog, 7, Phase::Dissolved, 1.);
+    const EqmomPopulationState state{1. + count,
+        eqmom_pack_moments(schema, 1. + count, std::array{gas_moles}, moments)};
+
+    auto events = batch(schema, 1.);
+    events.lower_outlet = EqmomPhaseExchange::Dissolved;
+    events.film = EqmomImplicitFilm{7, 1., [](const EqmomSecondaryPoint&, std::uint32_t tag)
+    { return tag == 0 ? EqmomFilmValues{0x1p-1054, 1., 2.} : EqmomFilmValues{1., 1., 1.}; }};
+    const auto result = advance_eqmom_population(schema, stocks, state, events);
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    ASSERT_EQ(result.replay.size(), 1u);
+    const auto& record = *result.replay.front();
+    ASSERT_TRUE(record.dissolved_film && record.dissolved_film->includes_lower_outlet);
+    ASSERT_TRUE(record.dissolved_film->grouped_material);
+    const auto& grouped = *record.dissolved_film->grouped_material;
+
+    // The small segment has uniform unit-coordinate density. Its first quarter leaves,
+    // and the remaining three quarters each lose one quarter of the bin width.
+    check_film_group(grouped[0], Rational(0), molar_mass);
+    check_film_group(grouped[1], -Rational(count) * Rational(lower) * Rational(3, 16), molar_mass);
+    check_film_group(grouped[2], -Rational(count) * Rational(lower) * Rational(9, 32), molar_mass);
+    EXPECT_EQ(grouped[1].family_moles, 0.);
+    EXPECT_EQ(grouped[2].family_moles, 0.);
+    near_source(result.endpoint->moments.segment(schema, 0).front(), .75 * count);
+    EXPECT_EQ(mass(schema, *result.endpoint), gas_moles);
+    EXPECT_EQ(result.endpoint->species.amount(*catalog, 7, Phase::Dissolved), 1.);
+    Sum terminal_count;
+    for (const auto& allocation : record.allocations)
+        if (allocation.kind == EqmomAllocationKind::LowerOutlet)
+        {
+            terminal_count += allocation.count;
+            EXPECT_GT(allocation.donor_mass_kg, 0.);
+            EXPECT_EQ(allocation.family_mole_change.at(0), 0.);
+        }
+    near_source(terminal_count.value(), .25 * count);
+}
+
 constexpr EqmomBetaBirthWidth relative_birth{WidthBasis::FractionOfNearestEndpointDistance, .01};
 constexpr EqmomBetaBirthWidth absolute_birth{WidthBasis::AbsoluteLocal, .01};
 constexpr double birth_roundoff = 64 * std::numeric_limits<double>::epsilon();

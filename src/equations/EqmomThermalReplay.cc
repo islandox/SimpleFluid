@@ -256,6 +256,29 @@ struct Energy
     double value, tangent;
 };
 
+struct FilmEnthalpyPacket
+{
+    std::size_t species;
+    double count, signed_kg_per_bubble, molar_mass;
+};
+
+Energy carried_energy(
+    const FilmEnthalpyPacket& packet, std::span<const double> enthalpy, std::span<const double> tangent)
+{
+    const auto scale = [&](double partial)
+    {
+        require(std::isfinite(partial), "Nonfinite EQMOM film enthalpy or total pressure tangent.");
+        int exponent;
+        const auto product = detail::binary64::normalized_ratio(
+            {packet.count, packet.signed_kg_per_bubble, partial}, {packet.molar_mass}, exponent);
+        return std::scalbn(product.value(), exponent);
+    };
+    const Energy result{scale(enthalpy[packet.species]), scale(tangent[packet.species])};
+    require(std::isfinite(result.value) && std::isfinite(result.tangent),
+        "EQMOM carried film energy or total pressure tangent is unrepresentable.");
+    return result;
+}
+
 Energy carried_energy(
     std::span<const double> signed_moles, std::span<const double> enthalpy, std::span<const double> tangent)
 {
@@ -272,14 +295,15 @@ Energy carried_energy(
 
 Energy ordinary_energy(const EqmomThermalReplayConfig& config, const MixtureThermodynamics& eos,
     const PartialMolarEnthalpyLaw& law, std::span<const double> fractions, double molar_mass,
-    std::span<const double> signed_moles, double temperature, double pressure, double temperature_tangent)
+    std::span<const double> signed_moles, double temperature, double pressure, double temperature_tangent,
+    const FilmEnthalpyPacket* film = nullptr)
 {
     const auto point = intrinsic_enthalpy(law, eos.evaluate(temperature, pressure, fractions), fractions, molar_mass,
         temperature, pressure, config.euler_relative_tolerance);
     std::vector<double> tangent(point.pressure.size());
     for (std::size_t i = 0; i < tangent.size(); ++i)
         tangent[i] = std::fma(point.temperature[i], temperature_tangent, point.pressure[i]);
-    return carried_energy(signed_moles, point.value, tangent);
+    return film ? carried_energy(*film, point.value, tangent) : carried_energy(signed_moles, point.value, tangent);
 }
 
 struct Anchor
@@ -328,6 +352,102 @@ struct StageMaterial
     {
     }
 };
+
+void validate_film_packet(const EqmomPopulationSchema& schema, const EqmomFrozenAllocationReceipt& a,
+    std::size_t species, double signed_kg_per_bubble)
+{
+    const auto* phase = a.counterpart ? std::get_if<EqmomPhaseExchange>(&*a.counterpart) : nullptr;
+    require(phase && *phase == EqmomPhaseExchange::Dissolved,
+        "EQMOM grouped film exchange has a foreign counterpart.");
+    const auto& moles = a.family_mole_change;
+    require(moles.size() == schema.catalog().species().size(), "EQMOM grouped film observation has the wrong layout.");
+    const double expected = eqmom_source_detail::film_node_moles(schema, species, a.count, signed_kg_per_bubble);
+    for (std::size_t s = 0; s < moles.size(); ++s)
+        require(moles[s] == (s == species ? expected : 0.),
+            "EQMOM grouped film observation disagrees with its physical allocation.");
+}
+
+std::size_t book_grouped_film(const EqmomThermalReplayConfig& config, const EqmomSubstepReplayRecord& record,
+    std::span<const double> family, double number, StageMaterial& changes)
+{
+    using enum EqmomAllocationKind;
+    const auto& schema = config.schema;
+    const auto& film = *record.dissolved_film;
+    const auto species = schema.catalog().index(film.species);
+    require(film.includes_lower_outlet &&
+                schema.lower_boundary_policy() == EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum &&
+                schema.catalog().allows(film.species, SpeciesPhase::Dissolved),
+        "Invalid EQMOM grouped film provenance.");
+    for (std::size_t s = 0; s < family.size(); ++s)
+        require((schema.mass_fractions()[s] > 0) == (s == species),
+            "EQMOM grouped film exchange requires a pure transferred species.");
+    const auto phase = phase_binding(config, EqmomPhaseExchange::Dissolved).phase_index;
+    const double lower = schema.segments().front().lower_mass_kg;
+    eqmom_source_detail::FilmMaterial material;
+    Sum terminal_count, original_debit;
+    for (std::size_t i = 0; i < record.allocations.size(); ++i)
+    {
+        const auto& allocation = record.allocations[i];
+        require(allocation.kind != LowerOutlet, "EQMOM grouped lower outlet has no matching film allocation.");
+        if (allocation.kind != Film)
+            continue;
+        const double donor = allocation.donor_mass_kg, product = allocation.product_mass_kg;
+        require(positive(allocation.count) && positive(donor) && nonnegative(product),
+            "Invalid EQMOM grouped film allocation.");
+        validate_film_packet(schema, allocation, species, product - donor);
+        material.add(allocation.count, donor, product, lower);
+        if (product < lower)
+        {
+            require(++i < record.allocations.size(), "EQMOM grouped film allocation lacks a lower outlet.");
+            const auto& terminal = record.allocations[i];
+            require(terminal.kind == LowerOutlet && terminal.count == allocation.count &&
+                        terminal.donor_mass_kg == product && terminal.donor_segment == allocation.donor_segment,
+                "EQMOM grouped film and lower outlet do not have identical terminal geometry and count.");
+            if (product > 0)
+                validate_film_packet(schema, terminal, species, -product);
+            else
+                require(!terminal.counterpart && terminal.family_mole_change.empty(),
+                    "EQMOM zero-mass grouped lower outlet must carry only its count.");
+            terminal_count += terminal.count;
+        }
+        else if (!schema.owning_segment(product))
+        {
+            const double scaled = eqmom_source_detail::scaled_material(schema, allocation.count, donor);
+            original_debit += schema.species_moles(scaled)[species];
+        }
+    }
+    const auto groups = material.groups(schema, species);
+    require(*film.grouped_material == groups, "EQMOM grouped film receipt disagrees with its physical allocations.");
+    Sum net;
+    for (const auto& group : groups)
+    {
+        const double moles = group.family_moles;
+        net += moles;
+        if (moles < 0)
+            original_debit += -moles;
+    }
+    if (film.exhausted_original_stock)
+    {
+        require(close(terminal_count.value(), number, moment_tolerance) && close(net.value(), -family[species]),
+            "EQMOM grouped film and outlets do not account for the exhausted original stock.");
+        net = {};
+        net += -family[species];
+    }
+    else
+    {
+        Sum available;
+        available += family[species];
+        for (const double part : original_debit.components())
+            available += -part;
+        require(nonnegative(available.value()), "EQMOM grouped film overdraws the original family donor.");
+    }
+    changes.family[species].append(net);
+    for (const double part : net.components())
+        changes.phases[phase][species] += -part;
+    if (net.value() > 0)
+        changes.ordinary_withdrawals[phase][species].append(net);
+    return species;
+}
 
 struct ExternalEnergy
 {
@@ -429,7 +549,8 @@ double validate_allocation(
 
 void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor,
     const EqmomFrozenAllocationReceipt& allocation, std::size_t substep, std::size_t ordinal, StageMaterial& changes,
-    ExternalEnergy& external, EqmomThermalReplayEvaluation& result, const EqmomDissolvedFilmReceipt* dissolved_film)
+    ExternalEnergy& external, EqmomThermalReplayEvaluation& result, const EqmomDissolvedFilmReceipt* dissolved_film,
+    std::optional<std::size_t> grouped_film_species)
 {
     const auto& config = anchor.config;
     const double mass_change = validate_allocation(schema, allocation, changes);
@@ -446,7 +567,6 @@ void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor
         }
 
     const auto& moles = allocation.family_mole_change;
-    const double expected = eqmom_source_detail::scaled_material(schema, allocation.count, mass_change);
     if (!allocation.counterpart)
     {
         require(moles.empty() && !(std::abs(mass_change) > 0), "EQMOM frozen material change must name a counterpart.");
@@ -454,51 +574,67 @@ void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor
         return;
     }
 
-    const double signed_mass = schema.scaled_mass_change(moles);
     const auto* phase = std::get_if<EqmomPhaseExchange>(&*allocation.counterpart);
     const auto* reservoir = std::get_if<EqmomReservoirExchange>(&*allocation.counterpart);
     const EqmomThermalCounterpartBinding* bound_phase = phase ? &phase_binding(config, *phase) : nullptr;
     const EqmomThermalReservoirBinding* bound_reservoir = reservoir ? &reservoir_binding(config, *reservoir) : nullptr;
-    const double film_scale =
-        allocation.kind == EqmomAllocationKind::Film
-            ? eqmom_source_detail::scaled_material(schema, allocation.count, allocation.donor_mass_kg)
-            : 0;
-    require(close(signed_mass, expected, roundoff, film_scale),
-        "EQMOM frozen species packet disagrees with its mass change.");
-    require((mass_change > 0 && signed_mass > 0) || (mass_change < 0 && signed_mass < 0) ||
-                (allocation.kind == EqmomAllocationKind::Film && !(std::abs(mass_change) > 0)),
-        "EQMOM frozen material packet sign disagrees with its allocation.");
-    receipt.family_mole_change = moles;
     const bool shared_film = dissolved_film && allocation.kind == EqmomAllocationKind::Film;
     const bool shared_outlet = dissolved_film && allocation.kind == EqmomAllocationKind::LowerOutlet;
-    if (shared_film || shared_outlet)
+    const bool grouped = grouped_film_species && (shared_film || shared_outlet);
+    std::optional<FilmEnthalpyPacket> film_packet;
+    double signed_mass = mass_change;
+    if (grouped)
     {
-        require(phase && *phase == EqmomPhaseExchange::Dissolved,
-            "EQMOM joint film exchange has a foreign counterpart.");
-        const auto s = schema.catalog().index(dissolved_film->species);
-        auto& net = shared_film ? changes.shared_film : changes.shared_lower_outlet;
-        net += moles[s];
+        // Geometry supplies the energy even when the observational packet rounds to zero moles.
+        const auto species = *grouped_film_species;
+        film_packet = FilmEnthalpyPacket{species, allocation.count, mass_change,
+            schema.catalog().species()[species].molarMass};
     }
-    for (std::size_t s = 0; s < moles.size(); ++s)
+    else
     {
-        changes.family[s] += moles[s];
-        if (bound_phase)
+        signed_mass = schema.scaled_mass_change(moles);
+        const double expected = eqmom_source_detail::scaled_material(schema, allocation.count, mass_change);
+        const double film_scale =
+            allocation.kind == EqmomAllocationKind::Film
+                ? eqmom_source_detail::scaled_material(schema, allocation.count, allocation.donor_mass_kg)
+                : 0;
+        require(close(signed_mass, expected, roundoff, film_scale),
+            "EQMOM frozen species packet disagrees with its mass change.");
+        require((mass_change > 0 && signed_mass > 0) || (mass_change < 0 && signed_mass < 0) ||
+                    (allocation.kind == EqmomAllocationKind::Film && !(std::abs(mass_change) > 0)),
+            "EQMOM frozen material packet sign disagrees with its allocation.");
+        if (shared_film || shared_outlet)
         {
-            require(!(std::abs(moles[s]) > 0) ||
-                        schema.catalog().allows(schema.catalog().species()[s].id, species_phase(*phase)),
-                "EQMOM frozen packet species is excluded from its phase counterpart.");
-            changes.phases[bound_phase->phase_index][s] += -moles[s];
-            if (moles[s] > 0 && !(shared_film && schema.catalog().species()[s].id == dissolved_film->species))
-                changes.ordinary_withdrawals[bound_phase->phase_index][s] += moles[s];
+            require(phase && *phase == EqmomPhaseExchange::Dissolved,
+                "EQMOM joint film exchange has a foreign counterpart.");
+            const auto s = schema.catalog().index(dissolved_film->species);
+            auto& net = shared_film ? changes.shared_film : changes.shared_lower_outlet;
+            net += moles[s];
+        }
+        for (std::size_t s = 0; s < moles.size(); ++s)
+        {
+            changes.family[s] += moles[s];
+            if (bound_phase)
+            {
+                require(!(std::abs(moles[s]) > 0) ||
+                            schema.catalog().allows(schema.catalog().species()[s].id, species_phase(*phase)),
+                    "EQMOM frozen packet species is excluded from its phase counterpart.");
+                changes.phases[bound_phase->phase_index][s] += -moles[s];
+                if (moles[s] > 0 && !(shared_film && schema.catalog().species()[s].id == dissolved_film->species))
+                    changes.ordinary_withdrawals[bound_phase->phase_index][s] += moles[s];
+            }
         }
     }
+    receipt.family_mole_change = moles;
 
     Energy transfer{0, 0};
     if (signed_mass < 0)
     {
         require(!receipt.donors.empty(), "EQMOM frozen material loss has no gas donor anchor.");
         const auto& donor = receipt.donors.front();
-        transfer = carried_energy(moles, donor.molar_enthalpy, donor.enthalpy_pressure_tangent);
+        transfer = film_packet
+            ? carried_energy(*film_packet, donor.molar_enthalpy, donor.enthalpy_pressure_tangent)
+            : carried_energy(moles, donor.molar_enthalpy, donor.enthalpy_pressure_tangent);
     }
     else if (signed_mass > 0)
     {
@@ -510,7 +646,8 @@ void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor
             const auto& donor = anchor.cell.phases.at(bound_phase->phase_index);
             const auto composition = ordinary_composition(schema.catalog(), donor.moles);
             transfer = ordinary_energy(config, *donor.thermodynamics, *bound_phase->enthalpy, composition.fractions,
-                composition.molar_mass, moles, temperature, anchor.pressure, temperature_tangent);
+                composition.molar_mass, moles, temperature, anchor.pressure, temperature_tangent,
+                film_packet ? &*film_packet : nullptr);
         }
         else
         {
@@ -804,12 +941,15 @@ EqmomThermalReplayEvaluation evaluate_eqmom_thermal_replay(
         const Anchor anchor{config, state, fractions, carrier_pressure_pa};
         replay_crossings(schema, anchor, record, j, result);
         StageMaterial changes(family.size(), phases.size());
+        std::optional<std::size_t> grouped_film_species;
+        if (record.dissolved_film && record.dissolved_film->grouped_material)
+            grouped_film_species = book_grouped_film(config, record, family, number, changes);
         for (std::size_t i = 0; i < record.allocations.size(); ++i)
         {
             require(number > 0 || record.allocations[i].kind == EqmomAllocationKind::Birth,
                 "An empty EQMOM predecessor has no original material allocation.");
             replay_allocation(schema, anchor, record.allocations[i], j, i, changes, external, result,
-                record.dissolved_film ? &*record.dissolved_film : nullptr);
+                record.dissolved_film ? &*record.dissolved_film : nullptr, grouped_film_species);
         }
         validate_mapped_allocations(schema, record);
         for (const auto& [mass, count] : changes.outside_products)
@@ -831,7 +971,7 @@ EqmomThermalReplayEvaluation evaluate_eqmom_thermal_replay(
                 balance += -part;
         require(close(next_number, balance.value(), moment_tolerance, std::max(number, changes.created.value())),
             "EQMOM frozen allocation count does not recover the successor.");
-        if (const auto& film = record.dissolved_film)
+        if (const auto& film = record.dissolved_film; film && !grouped_film_species)
         {
             const auto s = schema.catalog().index(film->species);
             const auto phase = phase_binding(config, EqmomPhaseExchange::Dissolved).phase_index;
