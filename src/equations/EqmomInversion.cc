@@ -31,7 +31,7 @@ struct Coordinates
 
 struct Fit
 {
-    std::array<double, 2> means{}, fractions{};
+    std::array<double, 3> means{}, fractions{};
     std::size_t size = 0;
     double width = 0; // Same binary exponent as the normalized means.
 };
@@ -800,11 +800,15 @@ EqmomSegmentInversion eqmom_inversion_detail::certify_centered(const EqmomPopula
     std::span<const double> input, const PrimaryFit& fit, EqmomInversionStatus status)
 {
     const auto c = coordinates(input);
-    const Fit scaled{{std::scalbn(fit.means[0], -c.exponent), std::scalbn(fit.means[1], -c.exponent)}, fit.fractions,
-        fit.size, std::scalbn(fit.width, -c.exponent)};
-    if ((fit.width > 0 && !(scaled.width > 0)) || (fit.means[0] != 0 && scaled.means[0] == 0) ||
-        (fit.means[1] != 0 && scaled.means[1] == 0))
+    Fit scaled{{}, fit.fractions, fit.size, std::scalbn(fit.width, -c.exponent)};
+    if (fit.width > 0 && !(scaled.width > 0))
         return rejected(IllConditioned);
+    for (std::size_t i = 0; i < fit.size; ++i)
+    {
+        scaled.means[i] = std::scalbn(fit.means[i], -c.exponent);
+        if (fit.means[i] != 0 && scaled.means[i] == 0)
+            return rejected(IllConditioned);
+    }
     return schema.segments()[r].kernel == EqmomKernelKind::Beta
                ? certify<EqmomKernelKind::Beta>(schema, r, c, input.size(), scaled, status)
                : certify<EqmomKernelKind::ShiftedGamma>(schema, r, c, input.size(), scaled, status);

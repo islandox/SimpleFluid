@@ -228,9 +228,8 @@ EqmomCapillaryFamilyState evaluate_family(const EqmomPopulationSchema& schema, d
         if (samples.empty())
             continue;
         const auto& bounds = schema.segments()[r];
-        const auto status = inversion.segments[r].status;
         segment.occupied = true;
-        segment.continuous = status == EqmomInversionStatus::OneKernel || status == EqmomInversionStatus::TwoKernels;
+        segment.continuous = inversion.segments[r].components.front().width > 0;
         if (segment.continuous)
         {
             segment.support_lower_mass_kg = bounds.lower_mass_kg;

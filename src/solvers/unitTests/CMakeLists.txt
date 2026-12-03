@@ -29,7 +29,11 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
     set_source_files_properties(testLowMachEqmomPlanarALEAndRestart.cc PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
   endif()
   if(TEST_NAME STREQUAL "testLowMachEqmomTransport")
+    # The private transport sources call the same image-local EQMOM recovery as the solver.
     target_sources(${TEST_NAME} PRIVATE
+      ../../equations/EqmomBetaReduction.cc
+      ../../equations/EqmomInversion.cc
+      ../../equations/details/EqmomCenteredInversion.cc
       ../details/LowMachEqmomState.cc
       ../details/LowMachEqmomMass.cc
       ../details/LowMachEqmomImplicitTransport.cc
