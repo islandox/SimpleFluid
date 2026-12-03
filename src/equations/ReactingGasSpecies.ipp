@@ -2175,14 +2175,37 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                                 throw std::runtime_error("Boussinesq EQMOM population source rejected: " + result.diagnostic);
                             BubbleGasPhysics::MultispeciesPopulationPacket packet;
                             const std::string& population = d_options.population_ids.front();
+                            const auto book_exchange = [&](std::size_t s, double amount)
+                            {
+                                if (amount == 0.)
+                                    return;
+                                const auto id = catalog.species()[s].id;
+                                changes[species_compartment_index(id, P::Dissolved, {})] += -amount;
+                                changes[species_compartment_index(id, P::Dispersed, population)] += amount;
+                                packet.transfers.push_back(amount > 0.
+                                        ? BubbleGasPhysics::SpeciesPhaseTransfer{
+                                              id, P::Dissolved, P::Dispersed, {}, population, amount}
+                                        : BubbleGasPhysics::SpeciesPhaseTransfer{
+                                              id, P::Dispersed, P::Dissolved, population, {}, -amount});
+                            };
                             detail::CompensatedSum<double> lower_exits;
                             for (const auto& record : result.replay)
                             {
                                 populationLedger.eqmom_reduced_substeps += record->beta_reduction.has_value();
+                                const bool grouped = record->dissolved_film && record->dissolved_film->grouped_material;
+                                if (grouped)
+                                {
+                                    const auto s = catalog.index(record->dissolved_film->species);
+                                    for (const auto& group : *record->dissolved_film->grouped_material)
+                                        book_exchange(s, group.family_moles);
+                                }
                                 for (const auto& event : record->allocations)
                                 {
                                     if (event.kind == Reacting::EqmomAllocationKind::LowerOutlet)
                                         lower_exits += event.count;
+                                    if (grouped && (event.kind == Reacting::EqmomAllocationKind::Film ||
+                                                       event.kind == Reacting::EqmomAllocationKind::LowerOutlet))
+                                        continue;
                                     for (std::size_t s = 0; s < event.family_mole_change.size(); ++s)
                                     {
                                         const double amount = event.family_mole_change[s];
@@ -2192,14 +2215,7 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                                             ? std::get_if<Reacting::EqmomPhaseExchange>(&*event.counterpart) : nullptr;
                                         require(phase && *phase == Reacting::EqmomPhaseExchange::Dissolved,
                                             "Boussinesq EQMOM source transfers require a dissolved counterpart.");
-                                        const auto id = catalog.species()[s].id;
-                                        changes[species_compartment_index(id, P::Dissolved, {})] += -amount;
-                                        changes[species_compartment_index(id, P::Dispersed, population)] += amount;
-                                        packet.transfers.push_back(amount > 0.
-                                                ? BubbleGasPhysics::SpeciesPhaseTransfer{
-                                                      id, P::Dissolved, P::Dispersed, {}, population, amount}
-                                                : BubbleGasPhysics::SpeciesPhaseTransfer{
-                                                      id, P::Dispersed, P::Dissolved, population, {}, -amount});
+                                        book_exchange(s, amount);
                                     }
                                 }
                             }
