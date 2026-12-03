@@ -1,4 +1,4 @@
-#include "equations/EqmomBetaReduction.hh"
+#include "equations/details/EqmomBetaReductionApply.hh"
 
 #include "equations/EqmomQuadrature.hh"
 #include "equations/details/EqmomCenteredInversion.hh"
@@ -8,6 +8,7 @@
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace SimpleFluid::Reacting
 {
@@ -269,7 +270,7 @@ double upper_ratio(double numerator, double denominator)
 double between_primary_fraction(const EqmomSegmentInversion& fit, const Stock& stock, double count)
 {
     Estimate between;
-    for (const auto& component : fit.components)
+    for (const auto& component : std::span{fit.components}.first(fit.active_components))
     {
         const auto delta = scale_binary(Estimate{component.local_mean}, -stock.exponent) - stock.scaled_mean;
         between = between + normalized_moment(component.weight, count) * delta * delta;
@@ -357,7 +358,7 @@ bool certify_mass(EqmomBetaReductionReceipt& receipt, const EqmomSegmentCoordina
 }
 
 Reason reconcile_native_gap(const EqmomPopulationSchema& schema, std::span<const double> moles,
-    const EqmomExpandedMoments& expanded, std::size_t segment, const Stock& stock)
+    const EqmomExpandedMoments& expanded, std::size_t segment, const Stock& stock, bool require_positive = false)
 {
     const auto block = expanded.segment(schema, segment);
     const auto mapping = EqmomSegmentCoordinate{schema, segment};
@@ -426,16 +427,19 @@ Reason reconcile_native_gap(const EqmomPopulationSchema& schema, std::span<const
     if (!std::isfinite(native.error) || !std::isfinite(shape_gap.error) || (native - shape_gap).lower() > 0 ||
         (native - shape_gap).upper() < 0)
         return Reason::NativeMassMismatch;
+    if (require_positive && !native.positive())
+        return Reason::UnresolvedMass;
     return Reason::Accepted;
 }
 
-Reason certify_rule(const EqmomPopulationSchema& schema, const EqmomExpandedMoments& state, std::size_t segment)
+Reason certify_rule(const EqmomPopulationSchema& schema, const EqmomExpandedMoments& state, std::size_t segment,
+    bool require_unimodal)
 {
     const auto inversion = invert_eqmom_moments(schema, state);
     if (!inversion.valid() || inversion.segments[segment].status != Status::OneKernel)
         return Reason::InversionFailure;
     const auto& component = inversion.segments[segment].components.front();
-    if (!(component.local_mean > component.width && 1 - component.local_mean > component.width))
+    if (require_unimodal && !(component.local_mean > component.width && 1 - component.local_mean > component.width))
         return Reason::NonUnimodal;
     try
     {
@@ -449,7 +453,7 @@ Reason certify_rule(const EqmomPopulationSchema& schema, const EqmomExpandedMome
 }
 
 Reason certify_candidate(const EqmomPopulationSchema& schema, double number, std::span<const double> moles,
-    const EqmomExpandedMoments& before, const Stock& stock, const EqmomBetaReductionPolicy& policy,
+    const EqmomExpandedMoments& before, const Stock& stock, const EqmomBetaReductionPolicy* policy,
     EqmomBetaReductionProposal& proposal)
 {
     auto& receipt = proposal.receipt;
@@ -477,13 +481,17 @@ Reason certify_candidate(const EqmomPopulationSchema& schema, double number, std
             return Reason::InvariantChanged;
     if (!mass_conserved)
         return Reason::MassConservation;
-    measure_defects(receipt, stock);
-    if (const auto reason = defect_reason(receipt, policy); reason != Reason::Accepted)
-        return reason;
-    if (const auto reason = certify_rule(schema, recovered, r); reason != Reason::Accepted)
+    if (policy)
+    {
+        measure_defects(receipt, stock);
+        if (const auto reason = defect_reason(receipt, *policy); reason != Reason::Accepted)
+            return reason;
+    }
+    const bool require_unimodal = policy != nullptr;
+    if (const auto reason = certify_rule(schema, recovered, r, require_unimodal); reason != Reason::Accepted)
         return reason;
     if (expanded.moments != recovered.moments)
-        if (const auto reason = certify_rule(schema, expanded, r); reason != Reason::Accepted)
+        if (const auto reason = certify_rule(schema, expanded, r, require_unimodal); reason != Reason::Accepted)
             return reason;
     proposal.candidate.emplace(EqmomBetaReductionCandidate{std::move(recovered), std::move(compact)});
     return Reason::Accepted;
@@ -497,7 +505,8 @@ bool valid_policy(const EqmomBetaReductionPolicy& policy)
 }
 
 Reason reduce(const EqmomPopulationSchema& schema, double number, std::span<const double> moles,
-    const EqmomExpandedMoments& expanded, const EqmomBetaReductionPolicy& policy, EqmomBetaReductionProposal& proposal)
+    const EqmomExpandedMoments& expanded, const EqmomBetaReductionPolicy& policy, EqmomBetaReductionProposal& proposal,
+    bool recover_extreme_spike = false)
 {
     auto& receipt = proposal.receipt;
     const auto r = receipt.segment;
@@ -573,7 +582,9 @@ Reason reduce(const EqmomPopulationSchema& schema, double number, std::span<cons
     }
     if (fit.status == Status::OneKernel)
         return Reason::AlreadyOneKernel;
-    if (fit.status != Status::TwoKernels)
+    const bool extreme_spike = recover_extreme_spike && fit.status == Status::NoAdmissibleWidth &&
+        eqmom_inversion_detail::is_center_pinned_beta_support_failure(schema, r, before);
+    if (!extreme_spike && fit.status != Status::TwoKernels)
     {
         if (fit.status != Status::IllConditioned && fit.status != Status::AmbiguousWidth)
             return Reason::InvalidPredecessor;
@@ -582,12 +593,14 @@ Reason reduce(const EqmomPopulationSchema& schema, double number, std::span<cons
             return Reason::InvalidPredecessor;
         receipt.between_primary_fraction = *bound;
     }
-    if (!width || !stock.variance.positive() || !stock.fourth.positive())
+    if (!width || !stock.variance.positive() || (!extreme_spike && !stock.fourth.positive()))
         return Reason::UnresolvedMass;
-    if (const auto native = reconcile_native_gap(schema, moles, expanded, r, stock); native != Reason::Accepted)
+    if (const auto native = reconcile_native_gap(schema, moles, expanded, r, stock, extreme_spike);
+        native != Reason::Accepted)
         return native;
-    if (!(stock.mean().lower() > width->upper && stock.complement.lower() > width->upper &&
-            std::isfinite(receipt.lambda) && std::isfinite(receipt.nu)))
+    if (!(receipt.lambda > 0 && receipt.nu > 0 && std::isfinite(receipt.lambda) && std::isfinite(receipt.nu)))
+        return Reason::NonUnimodal;
+    if (!extreme_spike && !(stock.mean().lower() > width->upper && stock.complement.lower() > width->upper))
         return Reason::NonUnimodal;
 
     if (fit.status == Status::TwoKernels)
@@ -595,10 +608,15 @@ Reason reduce(const EqmomPopulationSchema& schema, double number, std::span<cons
     receipt.new_moments = beta_block(before, stock.mean().value, receipt.width);
     if (!certify_mass(receipt, coordinate))
         return Reason::MassConservation;
-    measure_defects(receipt, stock);
-    if (const auto reason = defect_reason(receipt, policy); reason != Reason::Accepted)
-        return reason;
-    return certify_candidate(schema, number, moles, expanded, stock, policy, proposal);
+    // The opt-in recovery preserves the native stock even when the computed
+    // atomic shoulders leave the segment and the ordinary defect gates cannot apply.
+    if (!extreme_spike)
+    {
+        measure_defects(receipt, stock);
+        if (const auto reason = defect_reason(receipt, policy); reason != Reason::Accepted)
+            return reason;
+    }
+    return certify_candidate(schema, number, moles, expanded, stock, extreme_spike ? nullptr : &policy, proposal);
 }
 } // namespace
 
@@ -610,5 +628,35 @@ EqmomBetaReductionProposal propose_eqmom_mass_preserving_beta1(const EqmomPopula
     result.receipt.segment = segment;
     result.receipt.reason = reduce(schema, number, species_moles, expanded, policy, result);
     return result;
+}
+
+bool eqmom_reduction_detail::apply(const EqmomPopulationSchema& schema, double number, std::span<const double> moles,
+    const EqmomBetaReductionPolicy& policy, EqmomExpandedMoments& expanded, EqmomCompactShapeState& compact,
+    const EqmomFamilyInversion* unresolved)
+{
+    bool reduced = false;
+    for (std::size_t r = 0; r < schema.segments().size(); ++r)
+    {
+        const auto& spec = schema.segments()[r];
+        if (spec.kernel != EqmomKernelKind::Beta || spec.coordinate != EqmomCoordinateKind::CubeRootPhysicalMass ||
+            !std::isfinite(spec.upper_mass_kg))
+            continue;
+        const auto status = unresolved ? unresolved->segments[r].status : Status::InvalidInput;
+        if (unresolved && status != Status::IllConditioned && status != Status::AmbiguousWidth &&
+            status != Status::NoAdmissibleWidth)
+            continue;
+
+        EqmomBetaReductionProposal result;
+        result.receipt.segment = r;
+        result.receipt.reason =
+            reduce(schema, number, moles, expanded, policy, result, status == Status::NoAdmissibleWidth);
+        if (result.candidate)
+        {
+            compact = std::move(result.candidate->compact);
+            expanded = std::move(result.candidate->expanded);
+            reduced = true;
+        }
+    }
+    return reduced;
 }
 } // namespace SimpleFluid::Reacting

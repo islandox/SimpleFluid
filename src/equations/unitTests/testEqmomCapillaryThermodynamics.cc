@@ -520,6 +520,15 @@ struct Case
     {
     }
 
+    Case(double lower, double upper)
+        : schema(catalog, catalog->fingerprint(), "replay", GasRole{}, xscale, {{1, 1.}},
+              {{lower, upper, EqmomKernelKind::Beta, 2, 4, 11, EqmomCoordinateKind::CubeRootPhysicalMass}},
+              EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::FiniteOutletRequired,
+              {.inversion = EqmomInversionVersion::StrictCentered}),
+          surface("zero-replay-tension", 1, 270., 520., true, [](double) { return SurfaceTensionPoint{}; })
+    {
+    }
+
     SurfaceTensionLaw surface{"linear-replay-tension", 1, 270., 520., false,
         [](double t) { return SurfaceTensionPoint{std::fma(tension_T, t - t0, tension0), tension_T}; }};
 };
@@ -586,10 +595,10 @@ struct Bubble
     double radius, volume, q, internal_energy;
 };
 
-Bubble bubble(double mass, double t, double p, double reference)
+Bubble bubble(double mass, double t, double p, double reference, bool with_surface_tension = true)
 {
     const auto sphere = [](double r) { return (4. / 3.) * pi * r * r * r; };
-    const double sigma = std::fma(tension_T, t - t0, tension0);
+    const double sigma = with_surface_tension ? std::fma(tension_T, t - t0, tension0) : 0.;
     double low = 0;
     double high = std::cbrt((3. / (4. * pi)) * mass * (covolume + gas_r * t / (p + stiffening)));
     for (unsigned k = 0; k < 80; ++k)
@@ -701,7 +710,8 @@ Plan source_plan(const Case& c, bool lower_dissolution = false, bool complete_fi
 }
 
 EqmomThermalReplayEvaluation evaluate(
-    const Case& c, const Plan& plan, double pressure, double formation_reference = 0, double enthalpy_partial_error = 0)
+    const Case& c, const Plan& plan, double pressure, double formation_reference = 0, double enthalpy_partial_error = 0,
+    double dissolved_moles = 8. * xscale / molecular_weight)
 {
     const auto gas_eos = gas(c, formation_reference);
     const auto liquid_eos = liquid(c, formation_reference);
@@ -711,13 +721,14 @@ EqmomThermalReplayEvaluation evaluate(
     const std::array reservoirs{EqmomThermalReservoirBinding{"vent"}};
     EqmomThermalReplayConfig config{c.schema, *gas_eos, c.surface, gas_h, counterparts, reservoirs};
     config.domain.unbounded_tail_certified = true;
-    const std::array phases{PhaseThermalState{liquid_eos, {8. * xscale / molecular_weight}, p0}};
+    const std::array phases{PhaseThermalState{liquid_eos, {dissolved_moles}, p0}};
+    const double liquid_kg = dissolved_moles * molecular_weight;
     Sum energy, volume;
-    energy += 8. * xscale * liquid_energy(t0, p0, formation_reference);
-    volume += 8. * xscale * liquid_volume(p0);
+    energy += liquid_kg * liquid_energy(t0, p0, formation_reference);
+    volume += liquid_kg * liquid_volume(p0);
     for (const auto& sample : plan.before.rule.points)
     {
-        const auto initial = bubble(sample.physical_mass_kg, t0, p0, formation_reference);
+        const auto initial = bubble(sample.physical_mass_kg, t0, p0, formation_reference, !c.surface.identically_zero);
         energy += sample.weight * initial.internal_energy;
         volume += sample.weight * initial.volume;
     }
@@ -797,6 +808,94 @@ TEST(EqmomThermalReplayTest, ContinuousFilmPreimageReplaysNativeStockAndOutlet)
     }
     EXPECT_NEAR(removed.value(), cut, 8e-14);
     EXPECT_NEAR(family_transfer.value(), plan.after.moles.front() - moles.front(), 8e-14 * unit);
+}
+
+TEST(EqmomThermalReplayTest, ThreeKernelPredecessorKeepsContinuousFilmAndThermalLedgers)
+{
+    // Binary rescaling leaves the cubic R196 shape unchanged and moves its
+    // total dispersed mass to the order of the thermal fixture's mass scale.
+    constexpr double lower = 1.8667888253607224e-22 * 0x1p12;
+    constexpr double upper = 4.4078864244546934e-14 * 0x1p12;
+    const Case c(lower, upper);
+    EqmomExpandedMoments moments{{5584887298.8971109, 11552542.618324278, 24719.065804378894,
+        54.651170875624373, .12570934819896568}};
+    for (auto& value : moments.moments)
+        value *= 0x1p-32;
+    const auto count = moments.moments[0];
+    const double b = std::cbrt(lower), a = std::cbrt(upper) - b;
+    const auto& m = moments.moments;
+    const double kg = lower * m[0] + 3 * b * b * a * m[1] + 3 * b * a * a * m[2] + a * a * a * m[3];
+    const std::vector moles{kg / molecular_weight};
+    const EqmomPopulationState population{count, eqmom_pack_moments(c.schema, count, moles, moments)};
+    moments = eqmom_unpack_moments(c.schema, count, moles, population.shape);
+    const auto inversion = invert_eqmom_moments(c.schema, moments);
+    ASSERT_EQ(inversion.segments[0].status, EqmomInversionStatus::ThreeKernels);
+    auto rule = build_eqmom_quadrature(c.schema, moments, inversion);
+    ASSERT_EQ(rule.points.size(), 12u);
+
+    constexpr double dissolved = 512. * xscale / molecular_weight;
+    CellSpeciesState stocks(*c.catalog);
+    stocks.dispersedPopulations.push_back({c.schema.population(), moles});
+    stocks.set_amount(*c.catalog, 1, SpeciesPhase::Dissolved, dissolved);
+    EqmomEventBatch film;
+    film.family_fingerprint = c.schema.fingerprint();
+    film.duration_s = 1.;
+    film.lower_outlet = EqmomPhaseExchange::Dissolved;
+    const double coefficient = .01 / count;
+    const double cut_root = b + a * .0012;
+    const double target_shrinkage = cut_root * cut_root * cut_root - lower;
+    const double equilibrium = dissolved + target_shrinkage / (coefficient * molecular_weight);
+    film.film = EqmomImplicitFilm{1, 1., [=](const EqmomSecondaryPoint&, std::uint32_t)
+    { return EqmomFilmValues{coefficient, 1., equilibrium}; }};
+    const auto advance = advance_eqmom_population(c.schema, stocks, population, film);
+    ASSERT_TRUE(advance.accepted()) << advance.diagnostic;
+    ASSERT_EQ(advance.replay.size(), 1u);
+    const auto& record = *advance.replay.front();
+    ASSERT_TRUE(record.dissolved_film && record.dissolved_film->includes_lower_outlet);
+    EXPECT_EQ(record.predecessor_samples.size(), 12u);
+    const auto& endpoint = *advance.endpoint;
+    EXPECT_GT(endpoint.population.number, 0.);
+    EXPECT_LT(endpoint.population.number, count);
+    const Plan plan{{count, moles, std::move(moments), std::move(rule)},
+        {endpoint.population.number, dispersed(c, endpoint.species), endpoint.moments, endpoint.quadrature},
+        advance.replay};
+    const auto replay = evaluate(c, plan, p0, 0., 0., dissolved);
+    EXPECT_EQ(replay.final.family.points.size(), endpoint.quadrature.points.size());
+    Sum removed, family_transfer;
+    for (const auto& allocation : replay.materials)
+    {
+        if (allocation.kind == EqmomAllocationKind::LowerOutlet)
+        {
+            const auto& physical = record.allocations.at(allocation.allocation);
+            if (physical.donor_mass_kg > 0.)
+            {
+                ASSERT_EQ(allocation.donors.size(), 1u);
+                EXPECT_EQ(allocation.donors.front().node.count, physical.count);
+            }
+            else
+                EXPECT_TRUE(allocation.donors.empty()); // Film exhaustion already removed the mass.
+            removed += physical.count;
+        }
+        if (!allocation.family_mole_change.empty())
+            family_transfer += allocation.family_mole_change.front();
+    }
+    EXPECT_GT(removed.value(), 0.);
+    near(removed.value() + endpoint.population.number, count);
+    near(plan.after.moles.front() - family_transfer.value(), moles.front());
+    near(plan.after.moles.front() + replay.final.phases.front().moles.front(), moles.front() + dissolved);
+    EXPECT_EQ(replay.external_energy_J, 0.);
+
+    // At constant pressure with zero tension, the energy and work balance
+    // conserves the sum of the stiffened-gas and liquid enthalpies.
+    const double liquid_before = dissolved * molecular_weight;
+    const double gas_after = plan.after.moles.front() * molecular_weight;
+    const double liquid_after = liquid_before + kg - gas_after;
+    const double heat_capacity_after = gas_after * (gas_cv + gas_r) + liquid_after * liquid_cv;
+    const double initial_enthalpy = kg * ((gas_cv + gas_r) * t0 + covolume * p0) +
+                                  liquid_before * (liquid_cv * t0 + liquid_v0 * p0);
+    const double expected_temperature = (initial_enthalpy - p0 * (gas_after * covolume + liquid_v0 * liquid_after)) /
+                                        heat_capacity_after;
+    near(replay.final.temperature_K, expected_temperature);
 }
 
 TEST(EqmomThermalReplayTest, NonidealChronologicalPlanCarriesTotalTangentsAndChecksRawProducts)

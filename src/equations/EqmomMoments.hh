@@ -51,7 +51,8 @@ enum class EqmomInversionStatus
     IllConditioned,
     NoAdmissibleWidth,
     AmbiguousWidth,
-    ReconstructionFailure
+    ReconstructionFailure,
+    ThreeKernels
 };
 
 struct EqmomPrimaryComponent
@@ -62,7 +63,7 @@ struct EqmomPrimaryComponent
 struct EqmomSegmentInversion
 {
     EqmomInversionStatus status = EqmomInversionStatus::InvalidInput;
-    std::array<EqmomPrimaryComponent, 2> components{};
+    std::array<EqmomPrimaryComponent, 3> components{};
     std::size_t active_components = 0;
     std::array<double, 5> relative_moment_errors{};
     double relative_mass_error = 0;
@@ -71,7 +72,7 @@ struct EqmomSegmentInversion
     {
         using enum EqmomInversionStatus;
         return status == Empty || status == Dirac || status == EndpointDirac || status == AtomicPair ||
-               status == OneKernel || status == TwoKernels;
+               status == OneKernel || status == TwoKernels || status == ThreeKernels;
     }
 };
 

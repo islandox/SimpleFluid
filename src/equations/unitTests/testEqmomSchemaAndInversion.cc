@@ -488,7 +488,8 @@ TEST(EqmomInversionTest, FiveMomentsIdentifySeparatedAndCloseAsymmetricMixturesA
                 const auto& segment = inversion.segments[r];
                 ASSERT_EQ(segment.status, Status::TwoKernels);
                 ASSERT_EQ(segment.active_components, 2u);
-                auto components = segment.components;
+                auto storage = segment.components;
+                auto components = std::span{storage}.first(segment.active_components);
                 std::ranges::sort(components, {}, &EqmomPrimaryComponent::local_mean);
                 const double lo = r == 0 ? beta_low : gamma_low, hi = r == 0 ? beta_high : gamma_high;
                 // Conditioning of the fourth-moment inversion deteriorates with the separation of the means.
@@ -739,7 +740,8 @@ TEST(EqmomCenteredInversionTest, ExactSmallMeansAcrossCoordinatesCountsAndOffset
                         expect_relative(centered.components[1].local_mean, test.high, 2e-9);
                         expect_relative(centered.components[0].weight, .25 * count, 2e-9);
                         expect_relative(centered.components[1].weight, .75 * count, 2e-9);
-                        for (const auto& component : centered.components)
+                        const auto components = std::span{centered.components}.first(centered.active_components);
+                        for (const auto& component : components)
                             expect_relative(component.width, test.width, 2e-9);
                     }
             }
@@ -1061,6 +1063,108 @@ std::array<double, 5> rounded_block(const ExactBlock& block)
     std::array<double, 5> raw{};
     std::ranges::transform(block, raw.begin(), [](const Rational& order) { return order.convert_to<double>(); });
     return raw;
+}
+
+TEST(EqmomCenteredInversionTest, RecoversR196CubicBetaWithoutAnOuterPhantom)
+{
+    constexpr double lower = 1.8667888253607224e-22, upper = 4.4078864244546934e-14;
+    auto segment = beta(lower, upper, 2, 4);
+    segment.coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
+    const auto schema = family({segment}, 2.1411969704311708e-21, Lower::ClosedPhysicalMinimum, centered_versions);
+    const long double b = std::cbrt(static_cast<long double>(lower));
+    const long double a = std::cbrt(static_cast<long double>(upper)) - b;
+    const std::array<Rational, 4> kg_coefficients{Rational(lower), Rational(3 * b * b * a),
+        Rational(3 * b * a * a), Rational(a * a * a)};
+    const auto kg = [&](const ExactBlock& block)
+    {
+        Rational result = 0;
+        for (std::size_t k = 0; k < kg_coefficients.size(); ++k)
+            result += kg_coefficients[k] * block[k];
+        return result;
+    };
+
+    // The first endpoint had no admissible common width. The second had a far
+    // primary with weight 0.0044 and mean 0.691, despite M0 near 5.6e9.
+    constexpr std::array blocks{
+        std::array{5584887298.8971109, 11552542.618324278, 24719.065804378894, 54.651170875624373,
+            0.12570934819896568},
+        std::array{5576335696.6164341, 11535720.048694275, 24682.427499500573, 54.564468182215606,
+            0.12549079379388767}};
+    EXPECT_EQ(schema.moment_width(0), 5u);
+    EXPECT_EQ(schema.max_quadrature_points(), 12u);
+    for (const auto& raw : blocks)
+    {
+        SCOPED_TRACE(raw[0]);
+        const auto reconstructed = invert_eqmom_segment(schema, 0, raw);
+        ASSERT_EQ(reconstructed.status, Status::ThreeKernels);
+        ASSERT_EQ(reconstructed.active_components, 3u);
+        expect_certificate(reconstructed, raw.size());
+        const auto& components = reconstructed.components;
+        EXPECT_EQ(components[1].local_mean, raw[1] / raw[0]);
+        EXPECT_LT(components[0].local_mean, components[1].local_mean);
+        EXPECT_LT(components[1].local_mean, components[2].local_mean);
+
+        ExactBlock primary{};
+        for (const auto& component : components)
+        {
+            EXPECT_GT(component.weight, 0.);
+            EXPECT_GT(component.width, 0.);
+            EXPECT_GT(component.local_mean, component.width);
+            EXPECT_GT(1 - component.local_mean, component.width);
+            EXPECT_LT(component.local_mean, .005);
+            const auto integrated = exact_kernel(Kernel::Beta, component.weight, component.local_mean, component.width);
+            expect_relative(component.physical_mean_kg, Rational(kg(integrated) / integrated[0]).convert_to<double>(),
+                512 * epsilon);
+            for (std::size_t k = 0; k < raw.size(); ++k)
+                primary[k] += integrated[k];
+        }
+
+        ExactBlock secondary{};
+        Rational secondary_kg = 0;
+        const auto rule = build_eqmom_quadrature(schema, expanded_block(raw), {{reconstructed}});
+        ASSERT_EQ(rule.points.size(), 12u);
+        for (const auto& point : rule.points)
+        {
+            EXPECT_GT(point.weight, 0.);
+            EXPECT_FALSE(point.is_dirac);
+            EXPECT_GT(point.local_coordinate, 0.);
+            EXPECT_LT(point.local_coordinate, 1.);
+            EXPECT_GT(point.physical_mass_kg, lower);
+            EXPECT_LT(point.physical_mass_kg, upper);
+            EXPECT_LT(point.local_coordinate, .1);
+            const auto point_moments = exact_kernel(Kernel::Beta, point.weight, point.local_coordinate, 0.);
+            secondary_kg += Rational(point.weight) * Rational(point.physical_mass_kg);
+            for (std::size_t k = 0; k < raw.size(); ++k)
+                secondary[k] += point_moments[k];
+        }
+        for (std::size_t k = 0; k < raw.size(); ++k)
+        {
+            SCOPED_TRACE(k);
+            expect_relative(primary[k].convert_to<double>(), raw[k], 512 * epsilon);
+            expect_relative(secondary[k].convert_to<double>(), raw[k], 512 * epsilon);
+        }
+        const double expected_kg = kg(exact_block(raw)).convert_to<double>();
+        expect_relative(kg(primary).convert_to<double>(), expected_kg, 512 * epsilon);
+        expect_relative(secondary_kg.convert_to<double>(), expected_kg, 512 * epsilon);
+    }
+
+    const auto& raw = blocks.front();
+    const auto base = invert_eqmom_segment(schema, 0, raw);
+    ASSERT_EQ(base.status, Status::ThreeKernels);
+    for (const double perturbation : {-1e-8, 1e-8})
+    {
+        auto moved = raw;
+        moved[4] *= 1 + perturbation;
+        const auto fit = invert_eqmom_segment(schema, 0, moved);
+        ASSERT_EQ(fit.status, Status::ThreeKernels);
+        ASSERT_EQ(fit.active_components, 3u);
+        for (std::size_t k = 0; k < fit.active_components; ++k)
+        {
+            SCOPED_TRACE(k);
+            expect_relative(fit.components[k].width, base.components[k].width, 1e-3);
+            expect_relative(fit.components[k].local_mean, base.components[k].local_mean, 1e-3);
+        }
+    }
 }
 
 TEST(EqmomBetaReductionTest, QuadraticMatchesIndependentBetaIntegralsAcrossWidthsAndOffsets)
