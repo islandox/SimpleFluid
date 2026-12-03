@@ -1544,7 +1544,8 @@ public:
           molar_mass(w.schema.catalog().species()[s].molarMass), lower(coordinate.lower_mass_kg()),
           limit(old_moles + w.pre.moles[s])
     {
-        const auto& primary = work.pre.inversion.segments[0].components;
+        const auto& inverted = work.pre.inversion.segments[0];
+        const auto primary = std::span{inverted.components}.first(inverted.active_components);
         rates.resize(primary.size());
         for (std::size_t i = 0; i < primary.size(); ++i)
         {

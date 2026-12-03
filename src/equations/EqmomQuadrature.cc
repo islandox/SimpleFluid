@@ -1,6 +1,7 @@
 #include "equations/EqmomQuadrature.hh"
 
 #include "equations/EqmomPopulationSchema.hh"
+#include "equations/details/EqmomCenteredInversion.hh"
 #include "equations/details/EqmomSegmentCoordinate.hh"
 #include "utils/CompensatedSum.hh"
 
@@ -207,17 +208,20 @@ EqmomQuadratureRule build_eqmom_quadrature(
         const auto& inverted = inversion.segments[segment];
         const bool bounded = spec.kernel == EqmomKernelKind::Beta;
         const eqmom_coordinate_detail::EqmomSegmentCoordinate mapping{schema, segment};
-        if (inverted.active_components > spec.primary_nodes || inverted.active_components > inverted.components.size())
+        const bool three = inverted.status == EqmomInversionStatus::ThreeKernels;
+        if (inverted.active_components > inverted.components.size() ||
+            (three ? inverted.active_components != 3 ||
+                         !eqmom_inversion_detail::supports_center_pinned_beta(spec, schema.closure_versions().inversion)
+                   : inverted.active_components > spec.primary_nodes))
             throw std::invalid_argument("EQMOM secondary quadrature has an invalid active component count.");
         const bool owns_lower = schema.segment_owns_lower(segment);
-        std::size_t second_component_begin = rule.points.size();
+        std::array<std::size_t, std::tuple_size_v<decltype(inverted.components)> + 1> component_offsets{};
         for (std::size_t primary = 0; primary < inverted.active_components; ++primary)
         {
             const auto& component = inverted.components[primary];
             const bool is_dirac = component.width == 0;
             const auto begin = rule.points.size();
-            if (primary == 1)
-                second_component_begin = begin;
+            component_offsets[primary] = begin;
             const auto append_point = [&](double coordinate, double weight)
             {
                 const auto mass = mapping.local_to_physical_mass_kg(coordinate);
@@ -256,24 +260,25 @@ EqmomQuadratureRule build_eqmom_quadrature(
                         throw std::invalid_argument("EQMOM secondary quadrature physical nodes have collapsed.");
             }
         }
-        if (inverted.active_components == 2)
-        {
-            // Coincident local nodes can share a mass, but different local
-            // nodes must remain distinct after mapping to the physical axis.
-            auto left = rule.segment_offsets.back();
-            auto right = second_component_begin;
-            while (left < second_component_begin && right < rule.points.size())
+        component_offsets[inverted.active_components] = rule.points.size();
+        // Coincident local nodes can share a mass. Different local nodes
+        // must remain distinct across every pair of primary components.
+        for (std::size_t i = 0; i < inverted.active_components; ++i)
+            for (std::size_t j = i + 1; j < inverted.active_components; ++j)
             {
-                const auto& a = rule.points[left];
-                const auto& b = rule.points[right];
-                if (a.physical_mass_kg == b.physical_mass_kg && a.local_coordinate != b.local_coordinate)
-                    throw std::invalid_argument("EQMOM secondary quadrature physical nodes have collapsed.");
-                if (a.physical_mass_kg <= b.physical_mass_kg)
-                    ++left;
-                else
-                    ++right;
+                auto left = component_offsets[i], right = component_offsets[j];
+                while (left < component_offsets[i + 1] && right < component_offsets[j + 1])
+                {
+                    const auto& a = rule.points[left];
+                    const auto& b = rule.points[right];
+                    if (a.physical_mass_kg == b.physical_mass_kg && a.local_coordinate != b.local_coordinate)
+                        throw std::invalid_argument("EQMOM secondary quadrature physical nodes have collapsed.");
+                    if (a.physical_mass_kg <= b.physical_mass_kg)
+                        ++left;
+                    else
+                        ++right;
+                }
             }
-        }
         rule.segment_offsets.push_back(rule.points.size());
         const auto block = moments.segment(schema, segment);
         verify_segment(rule, segment, block);

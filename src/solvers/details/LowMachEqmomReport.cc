@@ -18,6 +18,7 @@ namespace
 using namespace eqmom_transport_detail;
 using Sum = SimpleFluid::detail::CompensatedSum<double>;
 constexpr double infinity = std::numeric_limits<double>::infinity();
+constexpr auto status_count = std::tuple_size_v<decltype(EqmomSegmentGlobalReport::status_counts)>;
 
 SIMPLEFLUID_SOLVERS_LOCAL void require(bool condition, const char* diagnostic)
 {
@@ -88,7 +89,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL ReportLayout
           moments(number + 5), physical(moments + schema.total_moment_width()), end(physical + 3 * segments)
     {
         (void) checked_eqmom_count(end);
-        (void) checked_eqmom_count(6 * segments);
+        (void) checked_eqmom_count(status_count * segments);
     }
 };
 
@@ -140,9 +141,11 @@ SIMPLEFLUID_SOLVERS_LOCAL EqmomOwnedCellReport evaluate(const Mesh& mesh, std::s
     {
         const auto& inverted = inversion.segments[r];
         const auto block = moments.segment(schema, r);
-        const auto status = static_cast<std::size_t>(inverted.status);
-        require(status < 6, "EQMOM report contains an inadmissible segment.");
-        ++totals.classifications[6 * r + status];
+        const auto classification = inverted.status == EqmomInversionStatus::ThreeKernels
+                                        ? status_count - 1
+                                        : static_cast<std::size_t>(inverted.status);
+        require(inverted.valid(), "EQMOM report contains an inadmissible segment.");
+        ++totals.classifications[status_count * r + classification];
 
         Geometry geometry;
         if (curved)
@@ -155,8 +158,7 @@ SIMPLEFLUID_SOLVERS_LOCAL EqmomOwnedCellReport evaluate(const Mesh& mesh, std::s
             const auto samples =
                 std::span(recovered.samples)
                     .subspan(rule.segment_offsets[r], rule.segment_offsets[r + 1] - rule.segment_offsets[r]);
-            const bool continuous = inverted.status == EqmomInversionStatus::OneKernel ||
-                                    inverted.status == EqmomInversionStatus::TwoKernels;
+            const bool continuous = !samples.empty() && !samples.front().point.is_dirac;
             geometry = ordinary_geometry(schema, r, block, samples, continuous, volume);
         }
         const auto offset = layout.physical + 3 * r;
@@ -191,7 +193,7 @@ EqmomStateReport report(const EqmomMesh& mesh, const EqmomSolverState& state)
             layout.emplace(*state.binding.schema);
             const auto fields = private_state(state);
             const auto segments = layout->segments;
-            local = {std::vector<Sum>(layout->end), std::vector<unsigned long long>(6 * segments),
+            local = {std::vector<Sum>(layout->end), std::vector<unsigned long long>(status_count * segments),
                 std::vector<double>(segments), std::vector<double>(segments, infinity)};
             global_counts.resize(local.classifications.size());
             global_budget.resize(layout->end);
@@ -237,7 +239,7 @@ EqmomStateReport report(const EqmomMesh& mesh, const EqmomSolverState& state)
             for (std::size_t r = 0; r < l.segments; ++r)
             {
                 auto& segment = result.segments[r];
-                std::copy_n(global_counts.begin() + 6 * r, 6, segment.status_counts.begin());
+                std::copy_n(global_counts.begin() + status_count * r, status_count, segment.status_counts.begin());
                 const auto start = global_budget.begin() + l.moments + schema.moment_offset(r);
                 segment.moments.assign(start, start + schema.moment_width(r));
                 segment.number = segment.moments.front();

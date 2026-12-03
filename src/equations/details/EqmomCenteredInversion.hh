@@ -8,13 +8,23 @@ namespace SimpleFluid::Reacting::eqmom_inversion_detail
 {
 struct PrimaryFit
 {
-    std::array<double, 2> means{}, fractions{};
+    std::array<double, 3> means{}, fractions{};
     std::size_t size = 0;
     double width = 0;
 };
 
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL inline bool supports_center_pinned_beta(
+    const EqmomSegmentSpec& spec, EqmomInversionVersion version)
+{
+    return version == EqmomInversionVersion::StrictCentered && spec.kernel == EqmomKernelKind::Beta &&
+           spec.coordinate == EqmomCoordinateKind::CubeRootPhysicalMass && spec.primary_nodes == 2;
+}
+
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL EqmomSegmentInversion invert_centered(
     const EqmomPopulationSchema& schema, std::size_t segment, std::span<const double> input, int raw_exponent);
+
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL bool is_center_pinned_beta_support_failure(
+    const EqmomPopulationSchema& schema, std::size_t segment, std::span<const double> input);
 
 /** Certify interior Beta moment realizability and bound the between-primary
  * variance fraction of every compatible common-width two-node representation.

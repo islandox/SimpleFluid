@@ -145,8 +145,8 @@ struct EqmomOwnedCellReport
 
 struct EqmomSegmentGlobalReport
 {
-    /** In order Empty, Dirac, EndpointDirac, AtomicPair, OneKernel, TwoKernels. */
-    std::array<unsigned long long, 6> status_counts{};
+    /** In order Empty, Dirac, EndpointDirac, AtomicPair, OneKernel, TwoKernels, ThreeKernels. */
+    std::array<unsigned long long, 7> status_counts{};
     std::vector<double> moments;
     double number = 0, mass_kg = 0, eos_volume_m3 = 0, area_m2 = 0;
     double maximum_relative_residual = 0, minimum_stability_margin = 0;

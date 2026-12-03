@@ -550,6 +550,16 @@ Rank primary_support(const Centered& c, Value variance, Value third, bool beta)
     return lower == Rank::Positive && upper == Rank::Positive ? Rank::Positive : Rank::Boundary;
 }
 
+Rank beta_joint_support(const Centered& c)
+{
+    const auto& y = c.y;
+    const Value L{c.scale};
+    const Value dx = scale_binary(L, c.raw_exponent);
+    const Value asymmetry = c.complement - scale_binary(c.mean, c.raw_exponent);
+    return localizer(c.beta_denominator, L * (asymmetry * y[2] - dx * y[3]),
+        c.mean * c.complement * y[2] + L * (asymmetry * y[3] - dx * y[4]));
+}
+
 double local_mean(const Centered& c, double z)
 {
     auto sum = c.mean_parts;
@@ -599,6 +609,111 @@ PrimaryFit jacobi(const Centered& c, double variance, double third, double width
     return {{x_low, x_high}, {high / (high - low), -low / (high - low)}, 2, width};
 }
 
+PrimaryFit center_pinned(const Centered& c, double mean, Value d2, Value d3, Value d4, double width)
+{
+    if (d2.sign() <= 0 || localizer(d2, d3, d4 - d2 * d2) != Rank::Positive)
+        return {};
+
+    const auto variance = Sum::from_components(d2.value, 0);
+    const auto third = Sum::from_components(d3.value, 0);
+    const auto negative_third = Sum::from_components(-d3.value, 0);
+    auto cross = multiply(variance, Sum::from_components(d4.value, 0));
+    cross.append(multiply(third, negative_third));
+    auto determinant = cross;
+    determinant.append(multiply(multiply(variance, variance), Sum::from_components(-d2.value, 0)));
+    const double q = (cross.value() / d2.value) / d2.value;
+    if (!(q > 0 && determinant.value() > 0))
+        return {};
+
+    const double half = (d3.value / d2.value) / 2;
+    const double far = half + std::copysign(std::hypot(half, std::sqrt(q)), half);
+    const double near = -q / far;
+    const double left = std::min(far, near), right = std::max(far, near), span = right - left;
+    if (!(left < 0 && right > 0 && std::isfinite(span)))
+        return {};
+    return {{local_mean(c, left), mean, local_mean(c, right)},
+        {(d2.value / -left) / span, determinant.value() / cross.value(), (d2.value / right) / span}, 3, width};
+}
+
+bool interior_shoulders(const PrimaryFit& fit, double margin)
+{
+    const auto& x = fit.means;
+    return fit.size == 3 && x[0] > margin && x[0] < x[1] && x[1] < x[2] && x[2] < 1 - margin;
+}
+
+double first_nonpositive_width(const Polynomial& constraint)
+{
+    if (!(constraint[0].value > 0))
+        return 0;
+    const auto slope = derivative(constraint);
+    const auto extrema = isolate(slope, 3);
+    double lo = 0;
+    // Bracket the first exit from the admissible interval containing u=0.
+    // The extrema also detect a loss of admissibility that recovers before u=1.
+    for (std::size_t i = 0; i <= extrema.size; ++i)
+    {
+        const double hi = i < extrema.size ? extrema.values[i] : 1;
+        const double value = evaluate_nominal(constraint, hi);
+        if (value <= 0)
+            return value == 0 ? hi : crossing(constraint, slope, {lo, hi});
+        lo = hi;
+    }
+    return 1;
+}
+
+EqmomSegmentInversion try_center_pinned(const EqmomPopulationSchema& schema, std::size_t r,
+    std::span<const double> input, const Centered& c, const Primary& d, Value limit, Value local_limit)
+{
+    const double mean = input[1] / input[0];
+    const auto atomic = center_pinned(c, mean, c.y[2], c.y[3], c.y[4], 0);
+    if (!interior_shoulders(atomic, 0))
+        return reject(NoAdmissibleWidth);
+
+    const auto cross = d[2] * d[4] - d[3] * d[3];
+    const double hankel_end = first_nonpositive_width(cross - d[2] * d[2] * d[2]);
+    const auto shoulder_end = [&](Value endpoint, Value slope, Value scale)
+    {
+        // The endpoint lies beyond the shoulder when the quadratic in
+        // its centered coordinate is positive, on the corresponding side
+        // of the pinned center. Multiply by d2^2 to avoid dividing by
+        // the primary variance as u tends to 1.
+        const double units = std::max({std::abs(endpoint.value), std::abs(slope.value), scale.value});
+        const Value unit{units};
+        const Polynomial distance = Polynomial{endpoint / unit, slope / unit} * d[2];
+        const Polynomial offset{scale / unit};
+        return first_nonpositive_width(distance * (distance - d[3] * offset) - cross * offset * offset);
+    };
+    const Value L{c.scale}, dx = scale_binary(L, c.raw_exponent);
+    for (const bool unimodal : {true, false})
+    {
+        const auto lo_slope = unimodal ? limit : Value{};
+        const auto hi_slope = unimodal ? -local_limit : Value{};
+        const double end = std::min({hankel_end, shoulder_end(-c.mean, lo_slope, L),
+            shoulder_end(c.complement, hi_slope, dx)});
+        const double u = end * .5;
+        const double width = u * local_limit.value;
+        if (!(width > 0))
+            continue;
+        const auto fit = center_pinned(c, mean, c.y[2] * Value{1 - u}, evaluate(d[3], u), evaluate(d[4], u), width);
+        if (interior_shoulders(fit, unimodal ? width : 0))
+        {
+            const auto candidate = certify_centered(schema, r, input, fit, ThreeKernels);
+            if (candidate.valid())
+                return candidate;
+        }
+    }
+    return certify_centered(schema, r, input, atomic, ThreeKernels);
+}
+
+bool has_phantom_node(const EqmomSegmentInversion& result, double mean, double spread)
+{
+    const auto& a = result.components[0];
+    const auto& b = result.components[1];
+    const double ratio = std::min(a.weight, b.weight) / std::max(a.weight, b.weight);
+    const double distance = std::max(std::abs(a.local_mean - mean), std::abs(b.local_mean - mean));
+    return ratio / (1 + ratio) < 1e-6 && distance > 20 * spread;
+}
+
 EqmomSegmentInversion invert_positive(
     const EqmomPopulationSchema& schema, std::size_t r, std::span<const double> input, const Centered& c, bool beta)
 {
@@ -631,11 +746,7 @@ EqmomSegmentInversion invert_positive(
     {
         if (lower == Rank::Excluded)
             return reject(SupportViolation);
-        const Value x = scale_binary(c.mean, c.raw_exponent);
-        const Value dx = scale_binary(L, c.raw_exponent);
-        const Value asymmetry = c.complement - x;
-        const auto support = localizer(denominator, L * (asymmetry * y[2] - dx * y[3]),
-            c.mean * c.complement * y[2] + L * (asymmetry * y[3] - dx * y[4]));
+        const auto support = beta_joint_support(c);
         if (support == Rank::Excluded)
             return reject(SupportViolation);
         if (support == Rank::Unresolved || (support == Rank::Boundary && hankel == Rank::Positive))
@@ -770,9 +881,40 @@ EqmomSegmentInversion invert_positive(
         if (candidate.valid())
             return candidate;
     }
+    if (supports_center_pinned_beta(schema.segments()[r], schema.closure_versions().inversion))
+    {
+        const bool phantom = result.status == TwoKernels && has_phantom_node(result, input[1] / input[0],
+            std::scalbn(c.scale * std::sqrt(y[2].value), c.raw_exponent));
+        if ((phantom || result.status == NoAdmissibleWidth) && primary_support(c, y[2], y[3], true) == Rank::Positive)
+        {
+            const auto candidate = try_center_pinned(schema, r, input, c, primary, limit, local_limit);
+            if (candidate.valid() &&
+                (!phantom || candidate.components[2].local_mean - candidate.components[0].local_mean <
+                                 result.components[1].local_mean - result.components[0].local_mean))
+                return candidate;
+        }
+    }
     return result;
 }
 } // namespace
+
+bool is_center_pinned_beta_support_failure(
+    const EqmomPopulationSchema& schema, std::size_t r, std::span<const double> input)
+{
+    if (r >= schema.segments().size() ||
+        !supports_center_pinned_beta(schema.segments()[r], schema.closure_versions().inversion) || input.size() != 5 ||
+        !std::ranges::all_of(input, [](double x) { return std::isfinite(x) && x > 0; }))
+        return false;
+    const int count_exponent = std::ilogb(input[0]);
+    int exponent = std::ilogb(input[1]) - count_exponent;
+    for (std::size_t k = 2; k < input.size(); ++k)
+        exponent = std::max(exponent, (std::ilogb(input[k]) - count_exponent) / static_cast<int>(k));
+    const auto c = center(schema, r, input, exponent, true);
+    if (primary_support(c, c.y[2], c.y[3], true) != Rank::Positive || beta_joint_support(c) != Rank::Positive)
+        return false;
+    const auto atomic = center_pinned(c, input[1] / input[0], c.y[2], c.y[3], c.y[4], 0);
+    return atomic.size == 3 && (atomic.means[0] <= 0 || atomic.means[2] >= 1);
+}
 
 std::optional<double> beta_between_primary_bound(
     const EqmomPopulationSchema& schema, std::size_t r, std::span<const double> input)
@@ -787,16 +929,11 @@ std::optional<double> beta_between_primary_bound(
     const auto c = center(schema, r, input, exponent, true);
     const auto& y = c.y;
     const Value L{c.scale};
-    const Value x = scale_binary(c.mean, c.raw_exponent);
-    const Value dx = scale_binary(L, c.raw_exponent);
-    const Value asymmetry = c.complement - x;
 
     // The degree-four Hausdorff moment test requires both the 3x3 moment
     // matrix and the 2x2 X(1-X) localizer. In the centered basis the former
     // reduces to this Schur complement of its leading unit entry.
-    if (localizer(y[2], y[3], y[4] - y[2] * y[2]) != Rank::Positive ||
-        localizer(c.beta_denominator, L * (asymmetry * y[2] - dx * y[3]),
-            c.mean * c.complement * y[2] + L * (asymmetry * y[3] - dx * y[4])) != Rank::Positive)
+    if (localizer(y[2], y[3], y[4] - y[2] * y[2]) != Rank::Positive || beta_joint_support(c) != Rank::Positive)
         return {};
     const Value limit = L * L * y[2] / c.beta_denominator;
     if (limit.sign() <= 0)

@@ -1565,6 +1565,107 @@ TEST(EqmomCoordinateSourceTest, SubstepsReduceCertifiedBetaBeforeTheNextReplayPr
         EqmomInversionStatus::OneKernel);
 }
 
+TEST(EqmomCoordinateSourceTest, ExtremeSpikeRecoveryPreservesNativeStockAndPhysicalReplay)
+{
+    constexpr std::array coordinates{cube, physical, physical, physical, physical, physical};
+    constexpr double first_cut = 2. + 0x1p-8, second_cut = first_cut + 0x1p-6;
+    const auto schema = eqmom_test::with_coordinates(
+        make_family({0., 1., 2., first_cut, second_cut, second_cut + 1., inf}, {2, 1, 1, 1, 1, 1}, {}, 4),
+        coordinates, EqmomClosureVersions{.inversion = EqmomInversionVersion::StrictCentered});
+    // Three positive interior atoms. Their pure moment closure has no supported
+    // common-width solution and the atomic mean-pinned left shoulder is negative.
+    constexpr std::array atoms{std::pair{.8125, 0x1p-8}, std::pair{.140625, 13. / 64.},
+        std::pair{.046875, 63. / 64.}};
+    constexpr auto raw = [&]
+    {
+        std::array<double, 5> block{};
+        for (const auto [count, x] : atoms)
+        {
+            double order = count;
+            for (auto& moment : block)
+            {
+                moment += order;
+                order *= x;
+            }
+        }
+        return block;
+    }();
+    using Inversion = EqmomInversionStatus;
+    ASSERT_EQ(invert_eqmom_segment(schema, 0, raw).status, Inversion::NoAdmissibleWidth);
+    constexpr std::size_t sibling = 5;
+    constexpr double sibling_mass = 4., transported_distance = 2.;
+    constexpr double incoming_kg = transported_distance + raw[3] + sibling_mass;
+    constexpr double endpoint_kg = raw[3] + sibling_mass;
+    EqmomExpandedMoments incoming{std::vector<double>(schema.total_moment_width())};
+    const auto insert_atom = [&](std::size_t segment, double count, double kg)
+    {
+        const auto& bin = schema.segments()[segment];
+        const double x = (kg - bin.lower_mass_kg) / schema.segment_physical_scale_kg(segment);
+        std::ranges::copy(std::array{count, count * x, count * x * x}, incoming.segment(schema, segment).begin());
+    };
+    for (std::size_t i = 0; i < atoms.size(); ++i)
+    {
+        const auto [count, x] = atoms[i];
+        insert_atom(i + 2, count, transported_distance + x * x * x);
+    }
+    insert_atom(sibling, 1., sibling_mass);
+    const auto pre = coordinate_initial(schema, 2., incoming_kg, incoming);
+    const auto frozen = eqmom_unpack_moments(schema, 2., std::array{incoming_kg}, pre.population.shape);
+    const auto initial_fit = invert_eqmom_moments(schema, frozen);
+    for (std::size_t bin = 2; bin <= sibling; ++bin)
+        ASSERT_EQ(initial_fit.segments[bin].status, Inversion::Dirac) << bin;
+
+    // The first half moves the three atoms into the same cubic bin. Rates
+    // vanish during the rest of the interval, so the recovered shape is the
+    // second chronological predecessor and the full/half endpoints coincide.
+    auto events = batch(schema, 1.);
+    events.growth.emplace();
+    events.growth->rate = [](double, std::uint32_t regime, double t)
+    { return regime < sibling && t < .5 ? -4. : 0.; };
+    events.growth->time_breaks_s = {.5};
+    const auto rejected = advance_eqmom_population(schema, pre.species, pre.population, events);
+    EXPECT_EQ(rejected.status, Status::UnrepresentableEndpoint) << rejected.diagnostic;
+    EXPECT_FALSE(rejected.endpoint);
+    EXPECT_TRUE(rejected.replay.empty());
+
+    EqmomSubstepControls controls;
+    controls.max_halvings = 0;
+    controls.beta_reduction = EqmomBetaReductionPolicy::qualification();
+    const auto accepted = advance_eqmom_population_substepped(schema, pre.species, pre.population, events, controls);
+    ASSERT_TRUE(accepted.accepted()) << accepted.diagnostic;
+    ASSERT_EQ(accepted.replay.size(), 2u);
+    const auto& first = *accepted.replay[0];
+    const auto& second = *accepted.replay[1];
+    ASSERT_TRUE(first.beta_reduction);
+    EXPECT_FALSE(second.beta_reduction);
+    const auto& original = first.beta_reduction->physical_successor;
+    near_source(original.segment(schema, 0), raw, 3e-8);
+    EXPECT_EQ(invert_eqmom_moments(schema, original).segments[0].status, Inversion::NoAdmissibleWidth);
+    const auto replacement = first.successor_moments.segment(schema, 0);
+    for (const auto order : {0u, 1u})
+        EXPECT_EQ(replacement[order], original.segment(schema, 0)[order]);
+    EXPECT_GT(std::abs(replacement[2] - original.segment(schema, 0)[2]), .001);
+    EXPECT_GT(std::abs(replacement[4] - original.segment(schema, 0)[4]), .001);
+    for (std::size_t segment = 1; segment < schema.segments().size(); ++segment)
+        EXPECT_TRUE(
+            std::ranges::equal(first.successor_moments.segment(schema, segment), original.segment(schema, segment)));
+    near_source(first.beta_reduction->species_moles.at(0), endpoint_kg);
+    EXPECT_EQ(first.successor_moments.moments, second.predecessor_moments.moments);
+    EXPECT_DOUBLE_EQ(second.start_time_s, .5);
+    ASSERT_EQ(invert_eqmom_moments(schema, accepted.endpoint->moments).segments[0].status, Inversion::OneKernel);
+    EXPECT_EQ(accepted.endpoint->quadrature.segment(0).size(), 4u);
+    EXPECT_EQ(accepted.endpoint->population.number, 2.);
+    near_source(mass(schema, *accepted.endpoint), endpoint_kg);
+    near_source(accepted.endpoint->species.amount(schema.catalog(), 7, Phase::Dissolved), 64. + transported_distance);
+    Sum growth_moles;
+    for (const auto& entry : first.allocations)
+    {
+        ASSERT_EQ(entry.kind, EqmomAllocationKind::Growth);
+        growth_moles += entry.family_mole_change.at(0);
+    }
+    near_source(growth_moles.value(), -transported_distance);
+}
+
 TEST(EqmomCoordinateSourceTest, StiffFilmAndOutletExhaustOriginalCubicStockBeforeBirth)
 {
     const auto schema = make_family({.015625, 1., 9.}, {2, 1});
