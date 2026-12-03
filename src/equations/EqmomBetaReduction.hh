@@ -72,7 +72,9 @@ struct EqmomBetaReductionProposal
     std::optional<EqmomBetaReductionCandidate> candidate;
 };
 
-/** Propose a one-kernel replacement from a strictly certified two-kernel cubic Beta predecessor.
+/** Propose a one-kernel replacement from a cubic Beta predecessor.
+ * With an unresolved or ambiguous width, the raw stock needs positive moment and support matrices
+ * and a conservative bound on the between-primary variance of every compatible width.
  * A populated candidate certifies the supplied native count and species against both the original
  * and proposed stock. The selected segment retains its exact stored M0 and M1 and all siblings
  * retain their exact raw blocks. A decline carries its reason and any diagnostics computed so far.

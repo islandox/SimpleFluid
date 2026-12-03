@@ -3,6 +3,8 @@
  */
 #pragma once
 
+#include "equations/EqmomBetaReduction.hh"
+
 #include "equations/EqmomQuadrature.hh"
 
 #include <functional>
@@ -187,6 +189,20 @@ struct EqmomFrozenAllocationReceipt
     std::vector<double> family_mole_change; ///< Signed catalog-ordered exchange with the declared counterpart.
 };
 
+struct EqmomDissolvedFilmReceipt
+{
+    SpeciesId species;
+    bool exhausted_original_stock = false;
+    bool includes_lower_outlet = false; ///< The continuous solve includes the lower terminal in its dissolved balance.
+};
+
+struct EqmomBetaReductionReplay
+{
+    EqmomBetaReductionPolicy policy;
+    EqmomExpandedMoments physical_successor;
+    std::vector<double> species_moles;
+};
+
 struct EqmomSubstepReplayRecord
 {
     std::uint64_t family_fingerprint = 0, step_id = 0, substep_id = 0;
@@ -196,6 +212,8 @@ struct EqmomSubstepReplayRecord
     std::vector<EqmomFrozenAllocationReceipt> allocations;
     EqmomExpandedMoments predecessor_moments, successor_moments, signed_moment_change;
     std::vector<EqmomInterfaceReceipt> crossings;
+    std::optional<EqmomDissolvedFilmReceipt> dissolved_film;
+    std::optional<EqmomBetaReductionReplay> beta_reduction;
 };
 
 struct EqmomDonorShortfall
@@ -237,6 +255,7 @@ struct EqmomSubstepControls
     EqmomSourceControls source;
     double relative_tolerance = 1e-3, absolute_moment_tolerance = 1e-12;
     unsigned max_halvings = 12;
+    std::optional<EqmomBetaReductionPolicy> beta_reduction{};
 };
 
 /** Advance once from one frozen predecessor. Endpoints and replay records are published together on acceptance. */

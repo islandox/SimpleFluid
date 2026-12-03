@@ -634,7 +634,7 @@ std::vector<double> dispersed(const Case& c, const CellSpeciesState& state)
     return {state.amount(*c.catalog, 1, SpeciesPhase::Dispersed, c.schema.population())};
 }
 
-Plan source_plan(const Case& c, bool lower_dissolution = false)
+Plan source_plan(const Case& c, bool lower_dissolution = false, bool complete_film = false)
 {
     constexpr double mass = 1.5 * xscale;
     CellSpeciesState species(*c.catalog);
@@ -661,6 +661,15 @@ Plan source_plan(const Case& c, bool lower_dissolution = false)
         plan.after = {count.number, dispersed(c, species), advance.endpoint->moments, advance.endpoint->quadrature};
     };
 
+    if (complete_film)
+    {
+        EqmomEventBatch film;
+        film.lower_outlet = EqmomPhaseExchange::Dissolved;
+        film.film = EqmomImplicitFilm{1, 1., [](const EqmomSecondaryPoint&, std::uint32_t)
+        { return EqmomFilmValues{1., 1., 16. * xscale / molecular_weight}; }};
+        step(film);
+        return plan;
+    }
     EqmomEventBatch growth;
     growth.growth.emplace();
     const double speed = (lower_dissolution ? -.5 : .75) * xscale;
@@ -728,6 +737,66 @@ EqmomThermalReplayEvaluation evaluate(
 void near(double actual, double expected, double relative = 2e-11)
 {
     EXPECT_NEAR(actual, expected, relative * std::abs(expected));
+}
+
+TEST(EqmomThermalReplayTest, CompleteFilmDissolutionReplaysExactVacuum)
+{
+    const Case c;
+    const auto plan = source_plan(c, false, true);
+    ASSERT_EQ(plan.after.number, 0.);
+    ASSERT_TRUE(plan.substeps.front()->dissolved_film);
+    EXPECT_TRUE(plan.substeps.front()->dissolved_film->exhausted_original_stock);
+    const auto replay = evaluate(c, plan, p0);
+    ASSERT_EQ(replay.materials.size(), 2u);
+    EXPECT_TRUE(replay.materials.front().products.empty());
+    EXPECT_NEAR(replay.materials.front().family_mole_change.front(), -1.5 * xscale / molecular_weight,
+        8 * std::numeric_limits<double>::epsilon() * xscale / molecular_weight);
+    EXPECT_EQ(replay.materials.back().kind, EqmomAllocationKind::LowerOutlet);
+    EXPECT_TRUE(replay.final.family.points.empty());
+}
+
+TEST(EqmomThermalReplayTest, ContinuousFilmPreimageReplaysNativeStockAndOutlet)
+{
+    const Case c;
+    const double unit = xscale / molecular_weight;
+    constexpr double cut = .25;
+    CellSpeciesState stocks(*c.catalog);
+    stocks.dispersedPopulations.push_back({c.schema.population(), {1.5 * unit}});
+    stocks.set_amount(*c.catalog, 1, SpeciesPhase::Dissolved, 8. * unit);
+    auto moles = dispersed(c, stocks);
+    EqmomExpandedMoments moments;
+    moments.moments.resize(c.schema.total_moment_width());
+    auto beta = moments.segment(c.schema, 0);
+    beta[0] = 1.;
+    beta[1] = .5;
+    beta[2] = 1. / 3.;
+    const EqmomPopulationState predecessor{1., eqmom_pack_moments(c.schema, 1., moles, moments)};
+    moments = eqmom_unpack_moments(c.schema, 1., moles, predecessor.shape);
+    auto rule = build_eqmom_quadrature(c.schema, moments, invert_eqmom_moments(c.schema, moments));
+    EqmomEventBatch film;
+    film.family_fingerprint = c.schema.fingerprint();
+    film.duration_s = 1.;
+    film.lower_outlet = EqmomPhaseExchange::Dissolved;
+    film.film = EqmomImplicitFilm{1, 1., [unit](const EqmomSecondaryPoint&, std::uint32_t)
+    { return EqmomFilmValues{1., 1., (8. + 3. * cut - .5 * cut * cut) * unit}; }};
+    const auto advance = advance_eqmom_population(c.schema, stocks, predecessor, film);
+    ASSERT_TRUE(advance.accepted()) << advance.diagnostic;
+    const auto& endpoint = *advance.endpoint;
+    EXPECT_NEAR(endpoint.population.number, 1. - cut, 8e-14);
+    const Plan plan{{1., moles, moments, rule},
+        {endpoint.population.number, dispersed(c, endpoint.species), endpoint.moments, endpoint.quadrature},
+        advance.replay};
+    const auto replay = evaluate(c, plan, p0);
+    Sum removed, family_transfer;
+    for (const auto& allocation : replay.materials)
+    {
+        if (allocation.kind == EqmomAllocationKind::LowerOutlet)
+            removed += allocation.donors.front().node.count;
+        if (!allocation.family_mole_change.empty())
+            family_transfer += allocation.family_mole_change.front();
+    }
+    EXPECT_NEAR(removed.value(), cut, 8e-14);
+    EXPECT_NEAR(family_transfer.value(), plan.after.moles.front() - moles.front(), 8e-14 * unit);
 }
 
 TEST(EqmomThermalReplayTest, NonidealChronologicalPlanCarriesTotalTangentsAndChecksRawProducts)

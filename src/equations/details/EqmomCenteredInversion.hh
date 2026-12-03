@@ -2,6 +2,8 @@
 
 #include "equations/EqmomMoments.hh"
 
+#include <optional>
+
 namespace SimpleFluid::Reacting::eqmom_inversion_detail
 {
 struct PrimaryFit
@@ -13,6 +15,12 @@ struct PrimaryFit
 
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL EqmomSegmentInversion invert_centered(
     const EqmomPopulationSchema& schema, std::size_t segment, std::span<const double> input, int raw_exponent);
+
+/** Certify interior Beta moment realizability and bound the between-primary
+ * variance fraction of every compatible common-width two-node representation.
+ */
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::optional<double> beta_between_primary_bound(
+    const EqmomPopulationSchema& schema, std::size_t segment, std::span<const double> input);
 
 // The candidate is in binary64 local coordinates. The certificate independently
 // scales the original raw block and evaluates the published candidate in those units.

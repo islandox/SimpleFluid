@@ -245,6 +245,81 @@ void check_conservation(const Problem& problem, const EqmomTransportResult& resu
     check_block(after, before, std::abs(before[0]), 3e-12);
 }
 
+TEST(LowMachEqmomTransportTest, KineticCommitAuditsOptInReductionOfAnUnresolvedBetaMixture)
+{
+    auto segment = beta(1.8185412232057999e-22, 4.38038928024053e-14, 2, 4);
+    segment.coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
+    Problem problem(cartesian({0., 1., 2.}), {segment}, false, eqmom_test::centered_versions);
+    check_ownership(*problem.mesh, 2, 2);
+
+    // Separate the two analytic components of the recorded annular mixture.
+    // Advect half the right stock into the left cell at a common node speed.
+    constexpr double width = 2.0259606598918381e-5;
+    constexpr std::array count{32961961874012.293, 2 * 49337418390.339386};
+    constexpr std::array mean{.0020669115882407778, .0020871425432731165};
+    for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+    {
+        const std::size_t side = problem.mesh->cell_centroid(static_cast<LO>(c)).x > 1. ? 1 : 0;
+        auto moments = problem.blank();
+        double order = count[side];
+        for (std::size_t k = 0; k < moments.moments.size(); ++k)
+        {
+            moments.moments[k] = order;
+            order *= std::fma(static_cast<double>(k), width, mean[side]) /
+                     std::fma(static_cast<double>(k), width, 1.);
+        }
+        problem.set(c, moments, reference_temperature, {}, {static_cast<double>(side), 0., 0.});
+    }
+
+    const auto stock_before = problem.fields.cells;
+    EqmomKineticOptions kinetic;
+    kinetic.slip = [](const EqmomTransportSample&, const EqmomFamilyCellState& cell)
+    { return Vector{-.5 * cell.velocity.x, 0., 0.}; };
+    EXPECT_THROW((void) problem.advance(Method::Kinetic, 1., kinetic), std::exception);
+    for (std::size_t c = 0; c < stock_before.size(); ++c)
+    {
+        const auto& current = problem.fields.cells[c];
+        EXPECT_EQ(current.number, stock_before[c].number);
+        EXPECT_EQ(current.species_moles, stock_before[c].species_moles);
+        EXPECT_EQ(current.internal_energy_J, stock_before[c].internal_energy_J);
+        EXPECT_EQ(current.advected_material_volume_m3, stock_before[c].advected_material_volume_m3);
+        EXPECT_EQ(current.shape.extra_scalars, stock_before[c].shape.extra_scalars);
+    }
+
+    kinetic.beta_reduction = EqmomBetaReductionPolicy::qualification();
+    const auto result = problem.advance(Method::Kinetic, 1., kinetic);
+    ASSERT_EQ(result.euler_stages, 1u);
+    const EqmomExpandedLayout layout(*result.state.schema);
+    const auto before = totals(*problem.mesh, problem.fields);
+    const auto after = totals(*problem.mesh, result.state);
+    for (std::size_t k : {std::size_t{0}, layout.moment(0, 0), layout.moment(0, 1), layout.internal_energy})
+        EXPECT_NEAR(after[k], before[k], 64 * epsilon * std::abs(before[k]));
+    const auto volume = [](const auto& state)
+    {
+        Sum total;
+        for (const auto& cell : state.cells)
+            total += cell.advected_material_volume_m3;
+        return total.value();
+    };
+    const double old_volume = reduce(*problem.mesh, Teuchos::REDUCE_SUM, volume(problem.fields));
+    const double new_volume = reduce(*problem.mesh, Teuchos::REDUCE_SUM, volume(result.state));
+    EXPECT_NEAR(new_volume, old_volume, 64 * epsilon * old_volume);
+    int reduced_cells = 0;
+    for (std::size_t c = 0; c < result.state.cells.size(); ++c)
+    {
+        if (problem.mesh->cell_centroid(static_cast<LO>(c)).x >= 1.)
+            continue;
+        const auto& cell = result.state.cells[c];
+        EXPECT_NEAR(cell.number, count[0] + .5 * count[1], 64 * epsilon * cell.number);
+        const auto canonical = eqmom_unpack_moments(*result.state.schema, cell.number, cell.species_moles, cell.shape);
+        const auto inversion = invert_eqmom_moments(*result.state.schema, canonical);
+        EXPECT_EQ(inversion.segments.front().status, EqmomInversionStatus::OneKernel);
+        EXPECT_TRUE(inversion.valid());
+        ++reduced_cells;
+    }
+    EXPECT_EQ(reduce(*problem.mesh, Teuchos::REDUCE_SUM, reduced_cells), 1);
+}
+
 TEST(LowMachEqmomTransportTest, ClosedRecirculationPreservesContinuousAndEndpointSegments)
 {
     Problem problem(cartesian({0., 1., 2.}, {0., 1., 2.}), {beta(.5, 1.), beta(1., 2.), tail(2.)});

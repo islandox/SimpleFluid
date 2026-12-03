@@ -2,6 +2,7 @@
 
 #include "equations/EqmomCharacteristics.hh"
 #include "equations/EqmomSourceMeasure.hh"
+#include "equations/details/EqmomBetaReductionApply.hh"
 #include "equations/details/EqmomPopulationStepper.hh"
 #include "equations/details/EqmomSourceReceipts.hh"
 #include "utils/CompensatedSum.hh"
@@ -11,6 +12,7 @@
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
+#include <unordered_map>
 
 namespace SimpleFluid::Reacting
 {
@@ -1495,6 +1497,320 @@ void births(SourceWork& work)
     }
 }
 
+struct FilmSample
+{
+    double alpha, equilibrium;
+    double amount = 0., mass = 0.;
+    bool exhausted = false;
+    double per_bubble_amount = 0.;
+};
+
+EqmomFilmValues film_values(const SourceWork& work, const EqmomSecondaryPoint& point)
+{
+    const auto values = work.batch.film->values(point, work.schema.segments()[point.segment_index].law_regime_tag);
+    require(nonnegative(values.coefficient_m_per_s) && nonnegative(values.transfer_area_m2) &&
+                nonnegative(values.equilibrium_mol_per_m3),
+        InvalidInput, "Invalid EQMOM frozen film properties.");
+    return values;
+}
+
+struct FilmProbe
+{
+    double local, mass, alpha, equilibrium;
+
+    double endpoint(double moles, double liquid_volume, double molar_mass) const
+    {
+        const double amount = alpha * std::fma(-liquid_volume, equilibrium, moles);
+        const double result = std::fma(amount, molar_mass, mass);
+        require(std::isfinite(result), IntegrationFailure, "EQMOM continuous film resize is nonfinite.");
+        return result;
+    }
+};
+
+struct FilmComponent
+{
+    std::size_t index;
+    const EqmomPrimaryComponent* component;
+    std::vector<FilmProbe> probes;
+};
+
+// The canonical predecessor quadrature remains the thermal state anchor.
+// These positive restricted rules are donor atoms for the film allocations only.
+class ContinuousFilm
+{
+public:
+    ContinuousFilm(const SourceWork& w, std::size_t s, double old_moles)
+        : work(w), law(*w.batch.film), coordinate(w.schema, 0), available(old_moles),
+          molar_mass(w.schema.catalog().species()[s].molarMass), lower(coordinate.lower_mass_kg()),
+          limit(old_moles + w.pre.moles[s])
+    {
+        const auto& primary = work.pre.inversion.segments[0].components;
+        rates.resize(primary.size());
+        for (std::size_t i = 0; i < primary.size(); ++i)
+        {
+            if (!(primary[i].width > 0))
+                continue;
+            const auto& kernel = primary[i];
+            const auto [lower_local, upper_local] = represented_support(kernel);
+            Cuts knots{lower_local, kernel.local_mean, upper_local};
+            for (const auto& p : work.pre.rule.segment(0))
+                if (p.primary_component_index == i)
+                    cut(knots, lower_local, upper_local, p.local_coordinate);
+            sort_cuts(knots);
+            FilmComponent entry{i, &primary[i], {}};
+            for (std::size_t j = 0; j < knots.size(); ++j)
+            {
+                if (j)
+                    entry.probes.push_back(probe(i, std::midpoint(knots[j - 1], knots[j])));
+                entry.probes.push_back(probe(i, knots[j]));
+            }
+            components.push_back(std::move(entry));
+        }
+    }
+
+    bool crosses_lower(double dissolved, std::span<const FilmSample> frozen) const
+    {
+        for (const auto& component : components)
+        {
+            const auto below = [&](const auto& p) { return endpoint(p, dissolved) < lower; };
+            if (!std::ranges::any_of(component.probes, below) ||
+                !std::ranges::any_of(component.probes, [&](const auto& p) { return !below(p); }))
+                continue;
+            Cuts cuts;
+            preimages(component, dissolved, lower, cuts);
+            if (cuts.size() != 1)
+                return true;
+            const auto& kernel = *component.component;
+            const auto full = eqmom_restricted_moments(EqmomKernelKind::Beta, kernel, 0., 1.);
+            const bool left_exits = below(component.probes.front());
+            const auto left = eqmom_restricted_moments(EqmomKernelKind::Beta, kernel, 0., cuts.front());
+            const auto right = eqmom_restricted_moments(EqmomKernelKind::Beta, kernel, cuts.front(), 1.);
+            if (left != full && right != full)
+                return true;
+            const bool represented_exit = left == full ? left_exits : !left_exits;
+            // Keep the frozen rule when the cut is in a tail that contributes
+            // no represented raw moment and the existing samples agree.
+            for (std::size_t i = 0; i < frozen.size(); ++i)
+            {
+                const auto& p = work.pre.rule.points[i];
+                const double mass = frozen[i].alpha > 0 ? frozen[i].mass : p.physical_mass_kg;
+                if (p.segment_index == 0 && p.primary_component_index == component.index &&
+                    ((mass < lower) != represented_exit))
+                    return true;
+            }
+        }
+        return false;
+    }
+
+    double solve(double initial, std::vector<EqmomSecondaryPoint>& points, std::vector<FilmSample>& samples) const
+    {
+        // The bracket contains the entire original native species inventory.
+        // Atomic jumps are retained. If one skips zero, no continuous root
+        // can certify that substep and the source integrator can refine it.
+        require(nonnegative(limit), IntegrationFailure, "Unrepresentable EQMOM continuous film inventory.");
+        double lo = 0., hi = limit;
+        double dissolved = std::clamp(initial, lo, hi);
+        double last = dissolved, last_residual = 0.;
+        constexpr double epsilon = std::numeric_limits<double>::epsilon();
+        for (unsigned iteration = 0; iteration < 80; ++iteration)
+        {
+            const auto [residual, slope] = evaluate(dissolved, points, samples);
+            if (std::abs(residual) <= 8 * epsilon * std::max(available, dissolved))
+            {
+                certify_predecessor(points);
+                return dissolved;
+            }
+            if (residual < 0)
+                lo = dissolved;
+            else
+                hi = dissolved;
+            const double secant = iteration && residual != last_residual
+                ? dissolved - residual * ((dissolved - last) / (residual - last_residual))
+                : dissolved - residual / slope;
+            last = dissolved;
+            last_residual = residual;
+            if (std::nextafter(lo, hi) >= hi)
+                break;
+            dissolved = lo < secant && secant < hi ? secant : std::midpoint(lo, hi);
+        }
+        throw Failure{IntegrationFailure, "EQMOM continuous film has no certified dissolved root."};
+    }
+
+private:
+    const SourceWork& work;
+    const EqmomImplicitFilm& law;
+    EqmomSegmentCoordinate coordinate;
+    double available, molar_mass, lower, limit;
+    std::vector<FilmComponent> components;
+    mutable std::vector<std::unordered_map<double, FilmProbe>> rates;
+
+    static std::pair<double, double> represented_support(const EqmomPrimaryComponent& kernel)
+    {
+        const double mean = kernel.local_mean, width = kernel.width;
+        const double deviation = std::sqrt(mean * (1 - mean)) * std::sqrt(width / (1 + width));
+        const auto full = eqmom_restricted_moments(EqmomKernelKind::Beta, kernel, 0., 1.);
+        for (double radius = 8 * deviation; radius > 0 && radius < 1.; radius *= 1.5)
+        {
+            const double lo = std::max(0., mean - radius);
+            const double hi = std::min(1., mean + radius);
+            // Omit only tails whose removal leaves every represented
+            // raw order exactly unchanged, including count and cubic mass.
+            if (eqmom_restricted_moments(EqmomKernelKind::Beta, kernel, lo, hi) == full)
+                return {lo, hi};
+        }
+        return {0., 1.};
+    }
+
+    FilmProbe probe(std::size_t component, double local) const
+    {
+        auto& values_at = rates[component];
+        if (const auto found = values_at.find(local); found != values_at.end())
+            return found->second;
+        const double mass = coordinate.local_to_physical_mass_kg(local);
+        require(std::isfinite(mass) && mass > 0, IntegrationFailure,
+            "EQMOM continuous film has an unresolved physical abscissa.");
+        const auto values = film_values(work, {0, component, mass, local, 1., false});
+        const double alpha = (work.batch.duration_s / law.liquid_volume_m3) * values.coefficient_m_per_s *
+                             values.transfer_area_m2;
+        require(nonnegative(alpha), IntegrationFailure, "Unrepresentable EQMOM continuous film coefficient.");
+        return values_at.emplace(local, FilmProbe{local, mass, alpha, values.equilibrium_mol_per_m3}).first->second;
+    }
+
+    double endpoint(const FilmProbe& p, double dissolved) const
+    {
+        return p.endpoint(dissolved, law.liquid_volume_m3, molar_mass);
+    }
+
+    void preimages(const FilmComponent& component, double dissolved, double boundary, Cuts& cuts) const
+    {
+        for (std::size_t j = 1; j < component.probes.size(); ++j)
+        {
+            auto left = component.probes[j - 1].local;
+            auto right = component.probes[j].local;
+            const bool below = endpoint(component.probes[j - 1], dissolved) < boundary;
+            if (below == (endpoint(component.probes[j], dissolved) < boundary))
+                continue;
+            while (std::nextafter(left, right) < right)
+            {
+                const double mid = std::midpoint(left, right);
+                if ((endpoint(probe(component.index, mid), dissolved) < boundary) == below)
+                    left = mid;
+                else
+                    right = mid;
+            }
+            cut(cuts, component.probes.front().local, component.probes.back().local, std::midpoint(left, right));
+        }
+    }
+
+    std::vector<Measure> restricted_rule(
+        const EqmomPrimaryComponent& component, double lo, double hi, unsigned retries) const
+    {
+        try
+        {
+            return panel_rule(work.schema, 0, component, lo, hi, false);
+        }
+        catch (Failure& failure)
+        {
+            if (failure.status != IntegrationFailure)
+                throw;
+            // A cut just above zero can leave a steep density on an
+            // interior panel. Resolve its small-scale variation separately
+            // using the same positive-rule and native-moment certificates.
+            const double mid = lo > 0 && lo < hi / 16 ? std::sqrt(lo) * std::sqrt(hi) : std::midpoint(lo, hi);
+            if (retries > 0 && lo < mid && mid < hi)
+            {
+                auto left = restricted_rule(component, lo, mid, retries - 1);
+                auto right = restricted_rule(component, mid, hi, retries - 1);
+                left.insert(left.end(), right.begin(), right.end());
+                return left;
+            }
+            std::ostringstream diagnostic;
+            diagnostic.precision(17);
+            diagnostic << failure.message << " Film panel [" << lo << ',' << hi << "] with weight="
+                       << component.weight << " mean=" << component.local_mean << " width=" << component.width
+                       << " start_s=" << work.batch.start_time_s << " dt_s=" << work.batch.duration_s;
+            failure.message = std::move(diagnostic).str();
+            throw;
+        }
+    }
+
+    std::pair<double, double> evaluate(double dissolved, std::vector<EqmomSecondaryPoint>& points,
+        std::vector<FilmSample>& samples) const
+    {
+        points.clear();
+        samples.clear();
+        Sum balance, slope;
+        balance += dissolved;
+        balance += -available;
+        slope += 1.;
+        const auto add = [&](const EqmomSecondaryPoint& point, const FilmProbe& p)
+        {
+            const double exchange = p.alpha * std::fma(-law.liquid_volume_m3, p.equilibrium, dissolved);
+            const double mass = endpoint(p, dissolved);
+            const bool exhausted = mass <= 0 && p.alpha > 0;
+            const double per_bubble = exhausted ? -(point.physical_mass_kg / molar_mass) : exchange;
+            const double amount = point.weight * per_bubble;
+            points.push_back(point);
+            samples.push_back({p.alpha, p.equilibrium, amount, exhausted ? 0. : mass, exhausted, per_bubble});
+            if (mass < lower)
+                balance += -point.weight * (point.physical_mass_kg / molar_mass);
+            else
+            {
+                balance += amount;
+                slope += point.weight * p.alpha;
+            }
+            return mass;
+        };
+        for (const auto& component : components)
+        {
+            Cuts cuts{component.probes.front().local, component.probes.back().local};
+            preimages(component, dissolved, lower, cuts);
+            for (const auto& segment : work.schema.segments().subspan(1))
+                preimages(component, dissolved, segment.lower_mass_kg, cuts);
+            const double upper = work.schema.segments().back().upper_mass_kg;
+            if (std::isfinite(upper))
+                preimages(component, dissolved, upper, cuts);
+            sort_cuts(cuts);
+            for (std::size_t j = 1; j < cuts.size(); ++j)
+            {
+                const double lo = cuts[j - 1], hi = cuts[j];
+                const double representative = endpoint(probe(component.index, std::midpoint(lo, hi)), dissolved);
+                for (const auto& node : restricted_rule(*component.component, lo, hi, work.controls.max_panel_refinements))
+                {
+                    const auto p = probe(component.index, node.local);
+                    const EqmomSecondaryPoint point{0, component.index, p.mass, p.local, node.weight, false};
+                    const double mass = add(point, p);
+                    require((mass < lower) == (representative < lower), IntegrationFailure,
+                        "EQMOM continuous film panel straddles the lower boundary.");
+                    require(work.schema.owning_segment(mass) == work.schema.owning_segment(representative),
+                        IntegrationFailure, "EQMOM continuous film panel straddles a segment boundary.");
+                }
+            }
+        }
+        const auto& first = work.pre.inversion.segments[0].components;
+        for (const auto& p : work.pre.rule.points)
+        {
+            if (p.segment_index == 0 && first[p.primary_component_index].width > 0)
+                continue;
+            const auto values = film_values(work, p);
+            const double alpha = (work.batch.duration_s / law.liquid_volume_m3) * values.coefficient_m_per_s *
+                                 values.transfer_area_m2;
+            add(p, {p.local_coordinate, p.physical_mass_kg, alpha, values.equilibrium_mol_per_m3});
+        }
+        return {balance.value(), slope.value()};
+    }
+
+    void certify_predecessor(std::span<const EqmomSecondaryPoint> points) const
+    {
+        MomentSums reconstructed(work.schema.total_moment_width());
+        for (const auto& point : points)
+            add_atom(work.schema, reconstructed, point.segment_index, point.local_coordinate, point.weight);
+        for (std::size_t k = 0; k < reconstructed.size(); ++k)
+            require(agrees(reconstructed[k].value(), work.pre.moments.moments[k], roundoff), IntegrationFailure,
+                "EQMOM continuous film panels do not reproduce the predecessor moments.");
+    }
+};
+
 void film(SourceWork& work, const CellSpeciesState& initial)
 {
     const auto& law = *work.batch.film;
@@ -1508,49 +1824,131 @@ void film(SourceWork& work, const CellSpeciesState& initial)
         "The EQMOM film species must be allowed in Dissolved.");
     const double available = initial.amount(catalog, law.species, SpeciesPhase::Dissolved);
     const double molar_mass = catalog.species()[species].molarMass;
-    struct FilmSample
-    {
-        double alpha, equilibrium;
-    };
+    const auto* lower_outlet = work.batch.lower_outlet
+        ? std::get_if<EqmomPhaseExchange>(&*work.batch.lower_outlet) : nullptr;
+    const bool complete_dissolution = lower_outlet && *lower_outlet == EqmomPhaseExchange::Dissolved;
     std::vector<FilmSample> samples;
-    double largest_alpha = 1;
+    std::size_t active = 0;
     for (const auto& point : work.pre.rule.points)
     {
-        const auto values = law.values(point, schema.segments()[point.segment_index].law_regime_tag);
-        require(nonnegative(values.coefficient_m_per_s) && nonnegative(values.transfer_area_m2) &&
-                    nonnegative(values.equilibrium_mol_per_m3),
-            InvalidInput, "Invalid EQMOM frozen film properties.");
+        const auto values = film_values(work, point);
         const double alpha = ((work.batch.duration_s / law.liquid_volume_m3) * point.weight) *
                              values.coefficient_m_per_s * values.transfer_area_m2;
         require(nonnegative(alpha), IntegrationFailure, "Unrepresentable EQMOM film coefficient.");
         samples.push_back({alpha, values.equilibrium_mol_per_m3});
-        largest_alpha = std::max(largest_alpha, alpha);
+        active += alpha > 0;
     }
 
-    if (std::ranges::none_of(samples, [](const auto& sample) { return sample.alpha > 0; }))
+    if (active == 0)
     {
         for (std::size_t k = 0; k < work.endpoint.size(); ++k)
             work.endpoint[k] += work.pre.moments.moments[k];
         return;
     }
 
-    Sum denominator, dissolved_endpoint;
-    denominator += 1 / largest_alpha;
-    dissolved_endpoint += available / largest_alpha;
-    for (const auto& sample : samples)
+    if (complete_dissolution)
+        work.record.dissolved_film = EqmomDissolvedFilmReceipt{law.species};
+    Sum released;
+    double solved = available;
+    while (active > 0)
     {
-        const double coefficient = sample.alpha / largest_alpha;
-        denominator += coefficient;
-        add_product(dissolved_endpoint, coefficient * law.liquid_volume_m3, sample.equilibrium);
+        double largest_alpha = 1;
+        for (const auto& sample : samples)
+            if (!sample.exhausted)
+                largest_alpha = std::max(largest_alpha, sample.alpha);
+        Sum denominator, dissolved_endpoint;
+        denominator += 1 / largest_alpha;
+        dissolved_endpoint += available / largest_alpha;
+        for (const double part : released.components())
+            dissolved_endpoint += part / largest_alpha;
+        for (const auto& sample : samples)
+            if (!sample.exhausted)
+            {
+                const double coefficient = sample.alpha / largest_alpha;
+                denominator += coefficient;
+                add_product(dissolved_endpoint, coefficient * law.liquid_volume_m3, sample.equilibrium);
+            }
+        solved = dissolved_endpoint.value() / denominator.value();
+        require(nonnegative(solved), IntegrationFailure, "Unrepresentable EQMOM implicit dissolved endpoint.");
+
+        for (std::size_t i = 0; i < samples.size(); ++i)
+        {
+            auto& local = samples[i];
+            if (local.exhausted || !(local.alpha > 0))
+                continue;
+            const auto& p = work.pre.rule.points[i];
+            // Recenter at this sample's equilibrium to retain the transfer even
+            // when the rounded dissolved endpoint is indistinguishable from equilibrium.
+            const double response = (local.alpha / largest_alpha) / denominator.value();
+            Sum transfer;
+            transfer += response * std::fma(-law.liquid_volume_m3, local.equilibrium, available);
+            for (const double part : released.components())
+                add_product(transfer, response, part);
+            for (const auto& other : samples)
+                if (!other.exhausted)
+                {
+                    const double difference = (other.equilibrium - local.equilibrium) * law.liquid_volume_m3;
+                    add_product(transfer, response * other.alpha, difference);
+                }
+            local.amount = transfer.value();
+            local.mass = std::fma(local.amount / p.weight, molar_mass, p.physical_mass_kg);
+            require(std::isfinite(local.mass), IntegrationFailure, "EQMOM implicit film resize is nonfinite.");
+            if (!complete_dissolution && local.mass < 0)
+                throw Failure{SpeciesDonorOverdraw, "EQMOM implicit film exceeds the original bubble mass.",
+                    EqmomDonorShortfall{p.segment_index, i, law.species, SpeciesPhase::Dispersed, -local.amount,
+                        p.weight * (p.physical_mass_kg / molar_mass)}};
+        }
+
+        const auto prior_active = active;
+        if (complete_dissolution)
+            for (std::size_t i = 0; i < samples.size(); ++i)
+            {
+                auto& sample = samples[i];
+                if (sample.exhausted || !(sample.alpha > 0))
+                    continue;
+                const auto& p = work.pre.rule.points[i];
+                const double inventory = p.weight * (p.physical_mass_kg / molar_mass);
+                if (sample.mass <= 0 || sample.amount <= -inventory)
+                {
+                    sample.exhausted = true;
+                    sample.mass = 0.;
+                    sample.amount = -inventory;
+                    released += inventory;
+                    --active;
+                }
+            }
+        // Replacing an unlimited withdrawal with the available inventory
+        // lowers the dissolved solution, so exhausted samples remain exhausted.
+        if (active == prior_active)
+            break;
+        if (active == 0)
+        {
+            Sum endpoint = released;
+            endpoint += available;
+            solved = endpoint.value();
+            require(nonnegative(solved), IntegrationFailure, "Unrepresentable EQMOM implicit dissolved endpoint.");
+        }
     }
-    const double solved = dissolved_endpoint.value() / denominator.value();
-    require(nonnegative(solved), IntegrationFailure, "Unrepresentable EQMOM implicit dissolved endpoint.");
+    std::vector<EqmomSecondaryPoint> continuous_points;
+    std::span<const EqmomSecondaryPoint> points = work.pre.rule.points;
+    if (complete_dissolution && schema.lower_boundary_policy() == EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum &&
+        schema.segments().front().kernel == EqmomKernelKind::Beta)
+    {
+        const ContinuousFilm continuous(work, species, available);
+        if (continuous.crosses_lower(solved, samples))
+        {
+            solved = continuous.solve(solved, continuous_points, samples);
+            points = continuous_points;
+            work.record.dissolved_film->includes_lower_outlet = true;
+        }
+    }
     Sum net;
     const double lower_mass = schema.segments().front().lower_mass_kg;
-    bool all_exit_lower = schema.lower_boundary_policy() == EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum;
+    bool all_exit_lower = complete_dissolution ||
+                          schema.lower_boundary_policy() == EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum;
     for (std::size_t i = 0; i < samples.size(); ++i)
     {
-        const auto& p = work.pre.rule.points[i];
+        const auto& p = points[i];
         const auto& local = samples[i];
         if (!(local.alpha > 0))
         {
@@ -1558,29 +1956,27 @@ void film(SourceWork& work, const CellSpeciesState& initial)
             work.retain(p.segment_index, p.local_coordinate, p.weight);
             continue;
         }
-        // Recenter near the individual equilibrium so a stiff coefficient
-        // can recover the transfer when the rounded dissolved endpoint equals equilibrium.
-        const double response = (local.alpha / largest_alpha) / denominator.value();
-        Sum transfer;
-        transfer += response * std::fma(-law.liquid_volume_m3, local.equilibrium, available);
-        for (const auto& other : samples)
+        const double amount = local.amount;
+        const double mass = local.mass;
+        // In a continuous panel, dividing a rounded native tail packet by
+        // its tiny weight can lose the accuracy of the per-bubble solve.
+        const double per_bubble = continuous_points.empty() ? amount / p.weight : local.per_bubble_amount;
+        if (!agrees((mass - p.physical_mass_kg) / molar_mass, per_bubble, roundoff,
+                std::abs(p.physical_mass_kg / molar_mass)))
         {
-            const double difference = (other.equilibrium - local.equilibrium) * law.liquid_volume_m3;
-            add_product(transfer, response * other.alpha, difference);
+            if (continuous_points.empty())
+                throw Failure{IntegrationFailure, "EQMOM film resize does not represent the solved material exchange."};
+            std::ostringstream diagnostic;
+            diagnostic.precision(17);
+            diagnostic << "EQMOM film resize does not represent the solved material exchange. "
+                       << "count=" << p.weight << " old_kg=" << p.physical_mass_kg << " new_kg=" << mass
+                       << " native_moles=" << amount << " moles_per_bubble=" << per_bubble
+                       << " start_s=" << work.batch.start_time_s << " dt_s=" << work.batch.duration_s;
+            throw Failure{IntegrationFailure, std::move(diagnostic).str()};
         }
-        const double amount = transfer.value();
-        const double mass = std::fma(amount / p.weight, molar_mass, p.physical_mass_kg);
-        require(std::isfinite(mass), IntegrationFailure, "EQMOM implicit film resize is nonfinite.");
-        if (mass < 0)
-            throw Failure{SpeciesDonorOverdraw, "EQMOM implicit film exceeds the original bubble mass.",
-                EqmomDonorShortfall{p.segment_index, i, law.species, SpeciesPhase::Dispersed, -amount,
-                    p.weight * (p.physical_mass_kg / molar_mass)}};
-        require(agrees((mass - p.physical_mass_kg) / molar_mass, amount / p.weight, roundoff,
-                    std::abs(p.physical_mass_kg / molar_mass)),
-            IntegrationFailure, "EQMOM film resize does not represent the solved material exchange.");
         work.debit(p.segment_index, p.local_coordinate, p.weight);
         const auto destination = schema.owning_segment(mass);
-        all_exit_lower &= mass < lower_mass;
+        all_exit_lower &= mass < lower_mass || (complete_dissolution && mass == 0);
         const auto record_resize = [&]
         {
             std::vector<double> packet(work.pre.moles.size());
@@ -1589,12 +1985,21 @@ void film(SourceWork& work, const CellSpeciesState& initial)
                 EqmomPhaseExchange::Dissolved, 0, packet, false);
         };
         record_resize();
+        if (!continuous_points.empty() && mass > 0 && mass < lower_mass)
+        {
+            // Use the identical terminal packet for the solve audit and donor reservation.
+            const auto material = schema.species_moles(scaled_material(schema, p.weight, mass));
+            net += -material[species];
+        }
         if (mass > 0)
             work.product(mass, p.weight, p.segment_index, false);
         else
             work.terminal(Terminal::Lower, mass, p.weight, p.segment_index, false);
         const double from_original = destination ? std::max(0., p.physical_mass_kg - mass) : p.physical_mass_kg;
-        work.reserve_original_material(scaled_material(work.schema, p.weight, from_original));
+        if (local.exhausted)
+            work.family.reserved_debit[species] += -amount;
+        else
+            work.reserve_original_material(scaled_material(work.schema, p.weight, from_original));
         net += amount;
         if (mass > p.physical_mass_kg)
             for (std::size_t r = p.segment_index + 1; r < schema.segments().size(); ++r)
@@ -1613,6 +2018,15 @@ void film(SourceWork& work, const CellSpeciesState& initial)
         audited += -part;
     require(agrees(audited.value(), solved, roundoff, available), InconsistentEndpoint,
         "EQMOM film exchange disagrees with the shared dissolved solve.");
+    if (complete_dissolution)
+    {
+        // Only net uptake from the jointly solved film exchange is an
+        // original dissolved donor reservation. Later births reserve separately.
+        auto& reserved = work.dissolved.reserved_debit[species];
+        reserved = {};
+        if (net.value() > 0)
+            reserved.append(net);
+    }
 
     if (all_exit_lower)
     {
@@ -1630,6 +2044,11 @@ void film(SourceWork& work, const CellSpeciesState& initial)
         work.family.debit[species] = Sum{};
         work.family.debit[species] += original;
         work.family.reserved_debit[species] = work.family.debit[species];
+        if (complete_dissolution)
+        {
+            work.dissolved.credit[species] = work.family.debit[species];
+            work.record.dissolved_film->exhausted_original_stock = true;
+        }
     }
 }
 
@@ -1680,7 +2099,25 @@ double finish_stock(const Stocks& stocks, std::size_t i, double original, Specie
     return remaining.value();
 }
 
-EqmomPopulationAdvance finish(SourceWork& work, const CellSpeciesState& initial)
+std::string endpoint_witness(const SourceWork& work, const EqmomPopulationEndpoint& endpoint,
+    std::span<const double> moles)
+{
+    std::ostringstream diagnostic;
+    diagnostic.precision(std::numeric_limits<double>::max_digits10);
+    Sum mass;
+    for (std::size_t s = 0; s < moles.size(); ++s)
+        mass += moles[s] * work.schema.catalog().species()[s].molarMass;
+    diagnostic << " start_s=" << work.batch.start_time_s << " duration_s=" << work.batch.duration_s
+               << " before_count=" << work.pre.number << " after_count=" << endpoint.population.number
+               << " after_mass_kg=" << mass.value()
+               << " born=" << work.born.value() << " terminal_count=" << work.outlet.value() << " after_moments=";
+    for (const auto value : endpoint.moments.moments)
+        diagnostic << value << ',';
+    return std::move(diagnostic).str();
+}
+
+EqmomPopulationAdvance finish(SourceWork& work, const CellSpeciesState& initial,
+    const EqmomBetaReductionPolicy* beta_reduction, bool reduce_resolved)
 {
     const auto& schema = work.schema;
     const auto& catalog = schema.catalog();
@@ -1752,19 +2189,34 @@ EqmomPopulationAdvance finish(SourceWork& work, const CellSpeciesState& initial)
             eqmom_pack_moments(work.schema, endpoint.population.number, moles, endpoint.moments);
         endpoint.moments =
             eqmom_unpack_moments(work.schema, endpoint.population.number, moles, endpoint.population.shape);
-        const auto inversion = invert_eqmom_moments(work.schema, endpoint.moments);
+        auto inversion = invert_eqmom_moments(work.schema, endpoint.moments);
+        const bool resolved = inversion.valid();
+        if (resolved)
+            endpoint.quadrature = build_eqmom_quadrature(work.schema, endpoint.moments, inversion);
+        if (beta_reduction && endpoint.population.number > 0 && (!resolved || reduce_resolved))
+        {
+            auto physical_successor = endpoint.moments;
+            if (eqmom_reduction_detail::apply(schema, endpoint.population.number, moles, *beta_reduction,
+                    endpoint.moments, endpoint.population.shape, resolved ? nullptr : &inversion))
+            {
+                inversion = invert_eqmom_moments(schema, endpoint.moments);
+                endpoint.quadrature = build_eqmom_quadrature(schema, endpoint.moments, inversion);
+                work.record.beta_reduction = EqmomBetaReductionReplay{
+                    *beta_reduction, std::move(physical_successor), moles};
+            }
+        }
         for (std::size_t r = 0; r < inversion.segments.size(); ++r)
             if (!inversion.segments[r].valid())
                 throw Failure{UnrepresentableEndpoint,
                     "EQMOM endpoint inversion rejected segment " + std::to_string(r) + " with status " +
-                        std::to_string(static_cast<int>(inversion.segments[r].status)) + "."};
-        endpoint.quadrature = build_eqmom_quadrature(work.schema, endpoint.moments, inversion);
+                        std::to_string(static_cast<int>(inversion.segments[r].status)) + "." +
+                        endpoint_witness(work, endpoint, moles)};
     }
     catch (const std::invalid_argument& error)
     {
         EqmomPopulationAdvance failed;
         failed.status = UnrepresentableEndpoint;
-        failed.diagnostic = error.what();
+        failed.diagnostic = std::string(error.what()) + endpoint_witness(work, endpoint, moles);
         return failed;
     }
     work.record.successor_moments = endpoint.moments;
@@ -2014,8 +2466,9 @@ EqmomBirthKernel make_eqmom_beta_birth_for_mean_mass(const EqmomPopulationSchema
     return birth;
 }
 
-EqmomPopulationAdvance advance_eqmom_population(const EqmomPopulationSchema& schema, const CellSpeciesState& species,
-    const EqmomPopulationState& population, const EqmomEventBatch& batch, const EqmomSourceControls& controls)
+EqmomPopulationAdvance eqmom_source_detail::advance_once(const EqmomPopulationSchema& schema, const CellSpeciesState& species,
+    const EqmomPopulationState& population, const EqmomEventBatch& batch, const EqmomSourceControls& controls,
+    const EqmomBetaReductionPolicy* beta_reduction, bool reduce_resolved)
 {
     EqmomEventStatus exception_status = InvalidInput;
     try
@@ -2034,7 +2487,7 @@ EqmomPopulationAdvance advance_eqmom_population(const EqmomPopulationSchema& sch
             integrate_pairs(work);
         }
         births(work);
-        auto result = finish(work, species);
+        auto result = finish(work, species, beta_reduction, reduce_resolved);
         result.attempted_steps = 1;
         return result;
     }
@@ -2056,10 +2509,17 @@ EqmomPopulationAdvance advance_eqmom_population(const EqmomPopulationSchema& sch
     }
 }
 
+EqmomPopulationAdvance advance_eqmom_population(const EqmomPopulationSchema& schema, const CellSpeciesState& species,
+    const EqmomPopulationState& population, const EqmomEventBatch& batch, const EqmomSourceControls& controls)
+{
+    return eqmom_source_detail::advance_once(schema, species, population, batch, controls);
+}
+
 EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopulationSchema& schema,
     const CellSpeciesState& species, const EqmomPopulationState& population, const EqmomEventBatch& batch,
     const EqmomSubstepControls& controls, const eqmom_source_detail::StageEvents& stage_events,
-    eqmom_source_detail::SubstepSchedule* schedule)
+    eqmom_source_detail::SubstepSchedule* schedule, const EqmomBetaReductionPolicy* beta_reduction,
+    bool reduce_resolved)
 {
     using eqmom_source_detail::SubstepSchedule;
     if (!(controls.relative_tolerance > 0 && controls.relative_tolerance < 1 &&
@@ -2083,7 +2543,7 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
             trial = std::move(events);
         }
         trial.substep_id = batch.substep_id + attempts++;
-        return advance_eqmom_population(schema, stocks, state, trial, controls.source);
+        return advance_once(schema, stocks, state, trial, controls.source, beta_reduction, reduce_resolved);
     };
     const auto solve = [&](auto&& self, const CellSpeciesState& stocks, const EqmomPopulationState& state,
                            const EqmomEventBatch& interval, unsigned depth, std::uint32_t node,
@@ -2189,6 +2649,7 @@ EqmomPopulationAdvance advance_eqmom_population_substepped(const EqmomPopulation
     const CellSpeciesState& species, const EqmomPopulationState& population, const EqmomEventBatch& batch,
     const EqmomSubstepControls& controls)
 {
-    return eqmom_source_detail::advance_substepped(schema, species, population, batch, controls, {});
+    return eqmom_source_detail::advance_substepped(schema, species, population, batch, controls, {}, nullptr,
+        controls.beta_reduction ? &*controls.beta_reduction : nullptr, true);
 }
 } // namespace SimpleFluid::Reacting
