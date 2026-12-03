@@ -1531,9 +1531,22 @@ struct FilmProbe
 
 struct FilmComponent
 {
+    struct Node
+    {
+        const FilmProbe* probe;
+        double weight;
+    };
+    struct Panel
+    {
+        double lo, hi;
+        std::vector<Node> nodes;
+    };
+
     std::size_t index;
     const EqmomPrimaryComponent* component;
     std::vector<FilmProbe> probes;
+    std::vector<Panel> panels;
+    eqmom_source_detail::PositiveRuleCache positive_rules;
 };
 
 // The canonical predecessor quadrature remains the thermal state anchor.
@@ -1560,7 +1573,7 @@ public:
                 if (p.primary_component_index == i)
                     cut(knots, lower_local, upper_local, p.local_coordinate);
             sort_cuts(knots);
-            FilmComponent entry{i, &primary[i], {}};
+            FilmComponent entry{i, &primary[i], {}, {}, {lower_local, upper_local, {}}};
             for (std::size_t j = 0; j < knots.size(); ++j)
             {
                 if (j)
@@ -1571,7 +1584,7 @@ public:
         }
     }
 
-    bool crosses_lower(double dissolved, std::span<const FilmSample> frozen) const
+    bool crosses_lower(double dissolved, std::span<const FilmSample> frozen)
     {
         for (const auto& component : components)
         {
@@ -1580,7 +1593,33 @@ public:
                 !std::ranges::any_of(component.probes, [&](const auto& p) { return !below(p); }))
                 continue;
             Cuts cuts;
-            preimages(component, dissolved, lower, cuts);
+            const auto masses = endpoint_masses(component, dissolved);
+            if (allow_acceleration && std::ranges::is_sorted(masses))
+            {
+                try
+                {
+                    allow_acceleration = preimages(component, masses, dissolved, lower, cuts, true);
+                }
+                catch (const Failure&)
+                {
+                    allow_acceleration = false;
+                }
+                catch (const std::invalid_argument&)
+                {
+                    allow_acceleration = false;
+                }
+                catch (const std::out_of_range&)
+                {
+                    allow_acceleration = false;
+                }
+            }
+            else
+                allow_acceleration = false;
+            if (!allow_acceleration)
+            {
+                cuts.clear();
+                preimages(component, masses, dissolved, lower, cuts, false);
+            }
             if (cuts.size() != 1)
                 return true;
             const auto& kernel = *component.component;
@@ -1605,21 +1644,71 @@ public:
         return false;
     }
 
-    double solve(double initial, std::vector<EqmomSecondaryPoint>& points, std::vector<FilmSample>& samples) const
+    double solve(double initial, std::vector<EqmomSecondaryPoint>& points, std::vector<FilmSample>& samples)
     {
         // The bracket contains the entire original native species inventory.
         // Atomic jumps are retained. If one skips zero, no continuous root
         // can certify that substep and the source integrator can refine it.
         require(nonnegative(limit), IntegrationFailure, "Unrepresentable EQMOM continuous film inventory.");
+        if (allow_acceleration)
+        {
+            try
+            {
+                if (const auto solved = solve_bracketed(initial, points, samples, true))
+                    return *solved;
+            }
+            catch (const Failure&)
+            {
+                // The original discrete solve remains authoritative on an
+                // unrepresentable trial or a failed panel certificate.
+            }
+            catch (const std::invalid_argument&)
+            {
+                // An analytic restriction or an extra probe can be unresolved.
+            }
+            catch (const std::out_of_range&)
+            {
+                // A tabulated law can also reject a speculative abscissa.
+            }
+        }
+        if (const auto solved = solve_bracketed(initial, points, samples, false))
+            return *solved;
+        throw Failure{IntegrationFailure, "EQMOM continuous film has no certified dissolved root."};
+    }
+
+private:
+    const SourceWork& work;
+    const EqmomImplicitFilm& law;
+    EqmomSegmentCoordinate coordinate;
+    double available, molar_mass, lower, limit;
+    std::size_t species;
+    bool allow_acceleration = true;
+    std::vector<FilmComponent> components;
+    mutable std::vector<std::unordered_map<double, FilmProbe>> rates;
+
+    static bool converged(double residual, double available, double dissolved)
+    {
+        constexpr double epsilon = std::numeric_limits<double>::epsilon();
+        return std::abs(residual) <= 8 * epsilon * std::max(available, dissolved);
+    }
+
+    std::optional<double> solve_bracketed(
+        double initial, std::vector<EqmomSecondaryPoint>& points, std::vector<FilmSample>& samples, bool accelerated)
+    {
         double lo = 0., hi = limit;
         double dissolved = std::clamp(initial, lo, hi);
         double last = dissolved, last_residual = 0.;
-        constexpr double epsilon = std::numeric_limits<double>::epsilon();
+        std::vector<Cuts> partitions(components.size());
         for (unsigned iteration = 0; iteration < 80; ++iteration)
         {
-            const auto [residual, slope] = evaluate(dissolved, points, samples);
-            if (std::abs(residual) <= 8 * epsilon * std::max(available, dissolved))
+            if (!locate_panels(dissolved, partitions, accelerated))
+                return {};
+            const auto [residual, slope] = evaluate(dissolved, partitions, points, samples, accelerated);
+            if (converged(residual, available, dissolved))
             {
+                if (accelerated &&
+                    !converged(evaluate(dissolved, partitions, points, samples, false).first, available, dissolved))
+                    return {};
                 certify_predecessor(points);
                 return dissolved;
             }
@@ -1636,17 +1725,8 @@ public:
                 break;
             dissolved = lo < secant && secant < hi ? secant : std::midpoint(lo, hi);
         }
-        throw Failure{IntegrationFailure, "EQMOM continuous film has no certified dissolved root."};
+        return {};
     }
-
-private:
-    const SourceWork& work;
-    const EqmomImplicitFilm& law;
-    EqmomSegmentCoordinate coordinate;
-    double available, molar_mass, lower, limit;
-    std::size_t species;
-    std::vector<FilmComponent> components;
-    mutable std::vector<std::unordered_map<double, FilmProbe>> rates;
 
     static std::pair<double, double> represented_support(const EqmomPrimaryComponent& kernel)
     {
@@ -1665,7 +1745,7 @@ private:
         return {0., 1.};
     }
 
-    FilmProbe probe(std::size_t component, double local) const
+    const FilmProbe& probe(std::size_t component, double local) const
     {
         auto& values_at = rates[component];
         if (const auto found = values_at.find(local); found != values_at.end())
@@ -1685,38 +1765,104 @@ private:
         return p.endpoint(dissolved, law.liquid_volume_m3, molar_mass);
     }
 
-    void preimages(const FilmComponent& component, double dissolved, double boundary, Cuts& cuts) const
+    std::vector<double> endpoint_masses(const FilmComponent& component, double dissolved) const
+    {
+        std::vector<double> masses;
+        masses.reserve(component.probes.size());
+        for (const auto& point : component.probes)
+            masses.push_back(endpoint(point, dissolved));
+        return masses;
+    }
+
+    bool preimages(const FilmComponent& component, std::span<const double> masses, double dissolved, double boundary,
+        Cuts& cuts, bool accelerated) const
     {
         for (std::size_t j = 1; j < component.probes.size(); ++j)
         {
             auto left = component.probes[j - 1].local;
             auto right = component.probes[j].local;
-            const bool below = endpoint(component.probes[j - 1], dissolved) < boundary;
-            if (below == (endpoint(component.probes[j], dissolved) < boundary))
+            double left_mass = masses[j - 1], right_mass = masses[j];
+            const bool below = left_mass < boundary;
+            if (below == (right_mass < boundary))
                 continue;
+            double f_left = left_mass - boundary, f_right = right_mass - boundary;
+            int last_side = 0;
+            unsigned interpolation_attempts = 0;
             while (std::nextafter(left, right) < right)
             {
-                const double mid = std::midpoint(left, right);
-                if ((endpoint(probe(component.index, mid), dissolved) < boundary) == below)
+                double mid = std::midpoint(left, right);
+                if (accelerated && interpolation_attempts++ < 16)
+                {
+                    const double scale = std::max(std::abs(f_left), std::abs(f_right));
+                    const double fraction = (f_left / scale) / ((f_left / scale) - (f_right / scale));
+                    double secant = std::lerp(left, right, fraction);
+                    // A rounded secant can land on the endpoint of a flat
+                    // residual. Test its interior neighbor before bisecting.
+                    if (secant == right && last_side != 1)
+                        secant = std::nextafter(right, left);
+                    if (left < secant && secant < right)
+                        mid = secant;
+                }
+                const double mass = endpoint(probe(component.index, mid), dissolved);
+                if (accelerated && !(left_mass <= mass && mass <= right_mass))
+                    return false;
+                if ((mass < boundary) == below)
+                {
                     left = mid;
+                    left_mass = mass;
+                    f_left = mass - boundary;
+                    f_right *= last_side == -1 ? .5 : 1.;
+                    last_side = -1;
+                }
                 else
+                {
                     right = mid;
+                    right_mass = mass;
+                    f_right = mass - boundary;
+                    f_left *= last_side == 1 ? .5 : 1.;
+                    last_side = 1;
+                }
             }
             cut(cuts, component.probes.front().local, component.probes.back().local, std::midpoint(left, right));
         }
+        return true;
     }
 
-    std::vector<Measure> restricted_rule(
-        const EqmomPrimaryComponent& component, double lo, double hi, unsigned retries) const
+    bool locate_panels(double dissolved, std::span<Cuts> partitions, bool accelerated) const
+    {
+        for (std::size_t i = 0; i < components.size(); ++i)
+        {
+            const auto& component = components[i];
+            const auto masses = endpoint_masses(component, dissolved);
+            if (accelerated && !std::ranges::is_sorted(masses))
+                return false;
+            auto& cuts = partitions[i];
+            cuts.assign({component.probes.front().local, component.probes.back().local});
+            if (!preimages(component, masses, dissolved, lower, cuts, accelerated))
+                return false;
+            const auto lower_partitions = cuts.size();
+            for (const auto& segment : work.schema.segments().subspan(1))
+                if (!preimages(component, masses, dissolved, segment.lower_mass_kg, cuts, accelerated))
+                    return false;
+            const double upper = work.schema.segments().back().upper_mass_kg;
+            if (std::isfinite(upper) && !preimages(component, masses, dissolved, upper, cuts, accelerated))
+                return false;
+            if (accelerated && (lower_partitions > 3 || cuts.size() != lower_partitions))
+                return false;
+            sort_cuts(cuts);
+        }
+        return true;
+    }
+
+    std::vector<Measure> restricted_rule(FilmComponent& component, double lo, double hi, unsigned retries) const
     {
         try
         {
-            return panel_rule(work.schema, 0, component, lo, hi, false);
+            return eqmom_source_detail::cached_positive_rule(
+                EqmomKernelKind::Beta, *component.component, lo, hi, coordinate, component.positive_rules);
         }
-        catch (Failure& failure)
+        catch (const std::invalid_argument& failure)
         {
-            if (failure.status != IntegrationFailure)
-                throw;
             // A cut just above zero can leave a steep density on an
             // interior panel. Resolve its small-scale variation separately
             // using the same positive-rule and native-moment certificates.
@@ -1730,16 +1876,16 @@ private:
             }
             std::ostringstream diagnostic;
             diagnostic.precision(17);
-            diagnostic << failure.message << " Film panel [" << lo << ',' << hi << "] with weight="
-                       << component.weight << " mean=" << component.local_mean << " width=" << component.width
+            diagnostic << failure.what() << " Film panel [" << lo << ',' << hi << "] with weight="
+                       << component.component->weight << " mean=" << component.component->local_mean
+                       << " width=" << component.component->width
                        << " start_s=" << work.batch.start_time_s << " dt_s=" << work.batch.duration_s;
-            failure.message = std::move(diagnostic).str();
-            throw;
+            throw Failure{IntegrationFailure, std::move(diagnostic).str()};
         }
     }
 
-    std::pair<double, double> evaluate(double dissolved, std::vector<EqmomSecondaryPoint>& points,
-        std::vector<FilmSample>& samples) const
+    std::pair<double, double> evaluate(double dissolved, std::span<const Cuts> partitions,
+        std::vector<EqmomSecondaryPoint>& points, std::vector<FilmSample>& samples, bool trial)
     {
         points.clear();
         samples.clear();
@@ -1750,35 +1896,69 @@ private:
         slope += 1.;
         const auto add = [&](const EqmomSecondaryPoint& point, const FilmProbe& p)
         {
-            const double exchange = p.alpha * std::fma(-law.liquid_volume_m3, p.equilibrium, dissolved);
             const double mass = endpoint(p, dissolved);
             const bool exhausted = mass <= 0 && p.alpha > 0;
-            const double per_bubble = exhausted ? -(point.physical_mass_kg / molar_mass) : exchange;
-            const double amount = point.weight * per_bubble;
-            points.push_back(point);
-            samples.push_back({p.alpha, p.equilibrium, amount, exhausted ? 0. : mass, exhausted, per_bubble});
+            if (!trial)
+            {
+                const double exchange = p.alpha * std::fma(-law.liquid_volume_m3, p.equilibrium, dissolved);
+                const double per_bubble = exhausted ? -(point.physical_mass_kg / molar_mass) : exchange;
+                const double amount = point.weight * per_bubble;
+                points.push_back(point);
+                samples.push_back({p.alpha, p.equilibrium, amount, exhausted ? 0. : mass, exhausted, per_bubble});
+            }
             material.add(point.weight, point.physical_mass_kg, exhausted ? 0. : mass, lower);
             if (mass >= lower)
                 slope += point.weight * p.alpha;
             return mass;
         };
-        for (const auto& component : components)
+        for (std::size_t i = 0; i < components.size(); ++i)
         {
-            Cuts cuts{component.probes.front().local, component.probes.back().local};
-            preimages(component, dissolved, lower, cuts);
-            for (const auto& segment : work.schema.segments().subspan(1))
-                preimages(component, dissolved, segment.lower_mass_kg, cuts);
-            const double upper = work.schema.segments().back().upper_mass_kg;
-            if (std::isfinite(upper))
-                preimages(component, dissolved, upper, cuts);
-            sort_cuts(cuts);
+            auto& component = components[i];
+            const auto& cuts = partitions[i];
+            std::vector<FilmComponent::Panel> panels;
+            panels.reserve(cuts.size() - 1);
             for (std::size_t j = 1; j < cuts.size(); ++j)
             {
                 const double lo = cuts[j - 1], hi = cuts[j];
                 const double representative = endpoint(probe(component.index, std::midpoint(lo, hi)), dissolved);
-                for (const auto& node : restricted_rule(*component.component, lo, hi, work.controls.max_panel_refinements))
+                // A monotone map with one lower cut has no surviving mass or
+                // fixed-route slope on its left panel. Debit the original kg.
+                if (trial && cuts.size() == 3 && j == 1 && representative < lower)
                 {
-                    const auto p = probe(component.index, node.local);
+                    const auto moments = eqmom_restricted_moments(EqmomKernelKind::Beta, *component.component, lo, hi);
+                    if (moments[0] == 0 && std::ranges::any_of(moments, [](double m) { return m > 0; }))
+                        throw Failure{IntegrationFailure, "EQMOM lower-exit count underflowed."};
+                    material.subtract_lower_exit_mass(coordinate, moments);
+                    continue;
+                }
+                auto& panel = panels.emplace_back(lo, hi);
+                const auto previous = std::ranges::find_if(component.panels, [=](const auto& saved)
+                    { return saved.lo == lo && saved.hi == hi; });
+                if (previous != component.panels.end())
+                {
+                    panel.nodes = std::move(previous->nodes);
+                    component.panels.erase(previous);
+                }
+                else
+                {
+                    // Native weight matching applies to the entire restriction.
+                    // The unchanged abscissae can still retain their film probes.
+                    std::span<const FilmComponent::Node> cached;
+                    const auto previous_survivors = std::ranges::find(component.panels, hi, &FilmComponent::Panel::hi);
+                    if (previous_survivors != component.panels.end())
+                        cached = previous_survivors->nodes;
+                    for (const auto& node : restricted_rule(component, lo, hi, work.controls.max_panel_refinements))
+                    {
+                        while (!cached.empty() && cached.front().probe->local < node.local)
+                            cached = cached.subspan(1);
+                        const auto* p = !cached.empty() && cached.front().probe->local == node.local
+                            ? cached.front().probe : &probe(component.index, node.local);
+                        panel.nodes.push_back({p, node.weight});
+                    }
+                }
+                for (const auto& node : panel.nodes)
+                {
+                    const auto& p = *node.probe;
                     const EqmomSecondaryPoint point{0, component.index, p.mass, p.local, node.weight, false};
                     const double mass = add(point, p);
                     require((mass < lower) == (representative < lower), IntegrationFailure,
@@ -1787,6 +1967,7 @@ private:
                         IntegrationFailure, "EQMOM continuous film panel straddles a segment boundary.");
                 }
             }
+            component.panels = std::move(panels);
         }
         const auto& first = work.pre.inversion.segments[0].components;
         for (const auto& p : work.pre.rule.points)
@@ -1937,7 +2118,7 @@ void film(SourceWork& work, const CellSpeciesState& initial)
     if (complete_dissolution && schema.lower_boundary_policy() == EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum &&
         schema.segments().front().kernel == EqmomKernelKind::Beta)
     {
-        const ContinuousFilm continuous(work, species, available);
+        ContinuousFilm continuous(work, species, available);
         if (continuous.crosses_lower(solved, samples))
         {
             solved = continuous.solve(solved, continuous_points, samples);

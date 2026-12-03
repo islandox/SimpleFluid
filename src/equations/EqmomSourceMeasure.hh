@@ -41,4 +41,34 @@ struct MeasureNode
     const EqmomPrimaryComponent& component, double lo, double hi,
     const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, unsigned refinement = 0,
     bool cluster_upper = false);
+
+/** Workspace for the fixed primary kernel of one continuous film component. */
+struct PositiveRuleCache
+{
+    using Moments = std::array<double, 5>;
+
+    struct Decision
+    {
+        Moments whole, split;
+        unsigned depth;
+        bool accepted;
+    };
+
+    struct Panel
+    {
+        double lo, hi;
+        std::vector<Decision> decisions;
+        std::vector<MeasureNode> nodes;
+    };
+
+    double support_lo, support_hi;
+    std::vector<Panel> panels;
+};
+
+/** Reuse raw stationary-panel results after checking the original adaptive
+ * decisions against the current interval reference. Match native moments on
+ * the assembled restriction every time. The cache is bound to this kernel. */
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> cached_positive_rule(
+    EqmomKernelKind kernel, const EqmomPrimaryComponent& component, double lo, double hi,
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, PositiveRuleCache& cache);
 } // namespace SimpleFluid::Reacting::eqmom_source_detail

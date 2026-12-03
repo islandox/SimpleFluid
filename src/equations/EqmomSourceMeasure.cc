@@ -9,6 +9,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <iterator>
 #include <limits>
 #include <numeric>
 #include <optional>
@@ -20,6 +21,7 @@ namespace
 {
 using Binary64 = boost::math::policies::policy<boost::math::policies::promote_double<false>>;
 using eqmom_source_detail::MeasureNode;
+using eqmom_source_detail::PositiveRuleCache;
 using Moments = std::array<double, 5>;
 using Sums = std::array<detail::CompensatedSum<double>, 5>;
 
@@ -333,8 +335,11 @@ double interval_probability(const Kernel& kernel, double lo, double hi)
     return integral.value();
 }
 
+constexpr unsigned maximum_panel_depth = 24;
+
 void append_panel(const Panel& panel, double left, double right, double count, Moments whole, const Moments& reference,
-    double tolerance, double coordinate_roundoff, unsigned depth, std::vector<MeasureNode>& nodes)
+    double tolerance, double coordinate_roundoff, unsigned depth, std::vector<MeasureNode>& nodes,
+    std::vector<PositiveRuleCache::Decision>* decisions)
 {
     const double middle = std::midpoint(left, right);
     const auto first = evaluate_panel(panel, left, middle, count, nullptr);
@@ -342,15 +347,20 @@ void append_panel(const Panel& panel, double left, double right, double count, M
     Moments split{};
     for (std::size_t k = 0; k < split.size(); ++k)
         split[k] = first[k] + second[k];
-    if (converged(split, whole, reference, tolerance, coordinate_roundoff))
+    const bool accepted = converged(split, whole, reference, tolerance, coordinate_roundoff);
+    if (decisions)
+        decisions->push_back({whole, split, maximum_panel_depth - depth, accepted});
+    if (accepted)
     {
         evaluate_panel(panel, left, right, count, &nodes);
         return;
     }
     if (depth == 0)
         throw std::invalid_argument("EQMOM positive quadrature did not converge.");
-    append_panel(panel, left, middle, count, first, reference, tolerance / 2, coordinate_roundoff, depth - 1, nodes);
-    append_panel(panel, middle, right, count, second, reference, tolerance / 2, coordinate_roundoff, depth - 1, nodes);
+    append_panel(panel, left, middle, count, first, reference, tolerance / 2, coordinate_roundoff, depth - 1, nodes,
+        decisions);
+    append_panel(panel, middle, right, count, second, reference, tolerance / 2, coordinate_roundoff, depth - 1, nodes,
+        decisions);
 }
 using eqmom_coordinate_detail::EqmomSegmentCoordinate;
 using eqmom_coordinate_detail::ScaledMass;
@@ -381,15 +391,13 @@ void match_native_moments(std::vector<MeasureNode>& nodes, const Moments& target
     if (!(scale > 0))
         throw std::invalid_argument("EQMOM continuous source panel has no resolved physical mass variance.");
 
-    for (double& mass : masses)
-        mass = (mass - origin) / scale;
     Sum first, second;
     for (std::size_t i = 0; i < nodes.size(); ++i)
-        detail::binary64::append_product(first, nodes[i].weight / raw[0], masses[i]);
+        detail::binary64::append_product(first, nodes[i].weight / raw[0], (masses[i] - origin) / scale);
     const double center = first.value();
     for (std::size_t i = 0; i < nodes.size(); ++i)
     {
-        const double z = masses[i] - center;
+        const double z = (masses[i] - origin) / scale - center;
         detail::binary64::append_product(second, nodes[i].weight / raw[0], z * z);
     }
     const double variance = second.value();
@@ -414,10 +422,10 @@ void match_native_moments(std::vector<MeasureNode>& nodes, const Moments& target
     for (std::size_t i = 0; i < nodes.size(); ++i)
     {
         auto& node = nodes[i];
-        node.weight *= normalizer * std::fma(tilt, masses[i] - center, 1.);
+        node.weight *= normalizer * std::fma(tilt, (masses[i] - origin) / scale - center, 1.);
         if (!(std::isfinite(node.weight) && node.weight > 0))
             throw std::invalid_argument("EQMOM physical mass matching cannot certify positive quadrature weights.");
-        ScaledMass::product({coordinate.local_to_physical_mass_kg(node.local), node.weight}).append_to(verified, units);
+        ScaledMass::product({masses[i], node.weight}).append_to(verified, units);
     }
     if (!detail::binary64::close(verified.value(), exact.value(), mass_tolerance))
         throw std::invalid_argument("EQMOM restricted rule does not reproduce the physical kg integral.");
@@ -500,8 +508,11 @@ double density(EqmomKernelKind kind, const EqmomPrimaryComponent& component, dou
     }
 }
 
-std::vector<MeasureNode> positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component, double lo,
-    double hi, const EqmomSegmentCoordinate& coordinate, unsigned refinement, bool cluster_upper)
+namespace
+{
+std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component,
+    double lo, double hi, const EqmomSegmentCoordinate& coordinate, unsigned refinement, bool cluster_upper,
+    PositiveRuleCache* cache)
 {
     const auto reference = eqmom_restricted_moments(kind, component, lo, hi);
     if (!(reference[0] > 0))
@@ -551,20 +562,51 @@ std::vector<MeasureNode> positive_rule(EqmomKernelKind kind, const EqmomPrimaryC
             nodes.clear();
             for (std::size_t i = 1; i < cuts.size(); ++i)
             {
-                rules.panels(kernel, cuts[i - 1], cuts[i], std::max(width, deviation),
-                    cluster_upper && i + 1 == cuts.size(), [&](const Panel& panel)
-                    {
-                        const double end = panel.end();
-                        for (unsigned j = 0; j < subdivisions; ++j)
+                const double left_cut = cuts[i - 1], right_cut = cuts[i];
+                const double panel_tolerance = tolerance / (static_cast<double>(cuts.size()) * subdivisions);
+                const auto integrate_panel = [&](std::vector<MeasureNode>& output,
+                                                 std::vector<PositiveRuleCache::Decision>* decisions)
+                {
+                    rules.panels(kernel, left_cut, right_cut, std::max(width, deviation),
+                        cluster_upper && i + 1 == cuts.size(), [&](const Panel& panel)
                         {
-                            const double left = (static_cast<double>(j) / subdivisions) * end;
-                            const double right = (static_cast<double>(j + 1) / subdivisions) * end;
-                            const auto whole = evaluate_panel(panel, left, right, component.weight, nullptr);
-                            append_panel(panel, left, right, component.weight, whole, reference,
-                                tolerance / (static_cast<double>(cuts.size()) * subdivisions), coordinate_roundoff,
-                                24, nodes);
-                        }
-                    });
+                            const double end = panel.end();
+                            for (unsigned j = 0; j < subdivisions; ++j)
+                            {
+                                const double left = (static_cast<double>(j) / subdivisions) * end;
+                                const double right = (static_cast<double>(j + 1) / subdivisions) * end;
+                                const auto whole = evaluate_panel(panel, left, right, component.weight, nullptr);
+                                append_panel(panel, left, right, component.weight, whole, reference, panel_tolerance,
+                                    coordinate_roundoff, maximum_panel_depth, output, decisions);
+                            }
+                        });
+                };
+                if (!cache || (left_cut == lo && lo != cache->support_lo) ||
+                    (right_cut == hi && hi != cache->support_hi))
+                {
+                    integrate_panel(nodes, nullptr);
+                    continue;
+                }
+                auto previous = std::ranges::find_if(cache->panels, [&](const auto& panel)
+                    { return panel.lo == left_cut && panel.hi == right_cut; });
+                if (previous == cache->panels.end() ||
+                    !std::ranges::all_of(previous->decisions, [&](const auto& decision)
+                    {
+                        return decision.accepted == converged(decision.split, decision.whole, reference,
+                            std::ldexp(panel_tolerance, -static_cast<int>(decision.depth)), coordinate_roundoff);
+                    }))
+                {
+                    PositiveRuleCache::Panel panel{left_cut, right_cut, {}, {}};
+                    integrate_panel(panel.nodes, &panel.decisions);
+                    if (previous == cache->panels.end())
+                    {
+                        cache->panels.push_back(std::move(panel));
+                        previous = std::prev(cache->panels.end());
+                    }
+                    else
+                        *previous = std::move(panel);
+                }
+                nodes.insert(nodes.end(), previous->nodes.begin(), previous->nodes.end());
             }
             Sums sums;
             for (const auto& node : nodes)
@@ -600,5 +642,18 @@ std::vector<MeasureNode> positive_rule(EqmomKernelKind kind, const EqmomPrimaryC
     {
         throw std::invalid_argument(error.what());
     }
+}
+} // namespace
+
+std::vector<MeasureNode> positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component, double lo,
+    double hi, const EqmomSegmentCoordinate& coordinate, unsigned refinement, bool cluster_upper)
+{
+    return integrate_positive_rule(kind, component, lo, hi, coordinate, refinement, cluster_upper, nullptr);
+}
+
+std::vector<MeasureNode> cached_positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component, double lo,
+    double hi, const EqmomSegmentCoordinate& coordinate, PositiveRuleCache& cache)
+{
+    return integrate_positive_rule(kind, component, lo, hi, coordinate, 0, false, &cache);
 }
 } // namespace SimpleFluid::Reacting::eqmom_source_detail

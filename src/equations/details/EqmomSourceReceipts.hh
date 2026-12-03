@@ -36,19 +36,15 @@ public:
         const double change = exits ? -donor_kg : product_kg - donor_kg;
         if (change == 0)
             return;
-        auto& route = d_routes[exits ? 2 : change < 0 ? 1 : 0];
-        const auto term = eqmom_coordinate_detail::ScaledMass::product({count, change});
-        if (route.mantissa.value() == 0)
-            route.exponent = term.exponent;
-        if (term.exponent > route.exponent)
-        {
-            const auto [high, low] = route.mantissa.components();
-            const int shift = route.exponent - term.exponent;
-            route.mantissa = eqmom_coordinate_detail::Sum::from_components(
-                std::scalbn(high, shift), std::scalbn(low, shift));
-            route.exponent = term.exponent;
-        }
-        term.append_to(route.mantissa, route.exponent);
+        append(d_routes[exits ? 2 : change < 0 ? 1 : 0],
+            eqmom_coordinate_detail::ScaledMass::product({count, change}));
+    }
+
+    void subtract_lower_exit_mass(const EqmomSegmentCoordinate& coordinate, std::span<const double> moments)
+    {
+        for (std::size_t k = 0; k <= coordinate.mass_order(); ++k)
+            if (moments[k] > 0)
+                append(d_routes[2], coordinate.mass_term(k, -moments[k]));
     }
 
     [[nodiscard]] std::array<EqmomFilmMaterialGroup, 3> groups(
@@ -75,6 +71,21 @@ public:
     }
 
 private:
+    static void append(eqmom_coordinate_detail::ScaledMass& route, const eqmom_coordinate_detail::ScaledMass& term)
+    {
+        if (route.mantissa.value() == 0)
+            route.exponent = term.exponent;
+        if (term.exponent > route.exponent)
+        {
+            const auto [high, low] = route.mantissa.components();
+            const int shift = route.exponent - term.exponent;
+            route.mantissa = eqmom_coordinate_detail::Sum::from_components(
+                std::scalbn(high, shift), std::scalbn(low, shift));
+            route.exponent = term.exponent;
+        }
+        term.append_to(route.mantissa, route.exponent);
+    }
+
     std::array<eqmom_coordinate_detail::ScaledMass, 3> d_routes{};
 };
 

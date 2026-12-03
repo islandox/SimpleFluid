@@ -319,13 +319,37 @@ BubbleMassTransferResult bubble_mass_transfer(
         diffusivity, radius, liquid_density, dynamic_viscosity, relative_speed);
 }
 
+namespace
+{
+constexpr real_t celata_reynolds_exponent = 0.687;
+
+real_t celata_deformed_drag(real_t eotvos)
+{
+    return 8.0 * eotvos / (3.0 * (eotvos + 4.0));
+}
+
+struct CelataDrag
+{
+    real_t coefficient;
+    real_t force_log_slope;
+};
+
+CelataDrag celata_drag(real_t reynolds, real_t deformed)
+{
+    const auto correction = 0.15 * std::pow(reynolds, celata_reynolds_exponent);
+    const auto spherical = 24.0 * (1.0 + correction) / reynolds;
+    if (spherical < deformed)
+        return {deformed, 2.0};
+    // The spherical drag force scales as u (1 + 0.15 Re^0.687).
+    return {spherical, 1.0 + celata_reynolds_exponent * (correction / (1.0 + correction))};
+}
+} // namespace
+
 real_t celata2007_drag_coefficient(real_t reynolds, real_t eotvos)
 {
     require_positive(reynolds, "bubble Reynolds number");
     require_non_negative(eotvos, "bubble Eotvos number");
-    const auto spherical = 24.0 * (1.0 + 0.15 * std::pow(reynolds, 0.687)) / reynolds;
-    const auto deformed = 8.0 * eotvos / (3.0 * (eotvos + 4.0));
-    return std::max(spherical, deformed);
+    return celata_drag(reynolds, celata_deformed_drag(eotvos)).coefficient;
 }
 
 BubbleRiseVelocityResult
@@ -353,14 +377,20 @@ celata2007_bubble_rise_velocity(real_t radius, real_t liquid_density, real_t gas
     const auto density_difference = liquid_density - gas_density;
     const auto eotvos = 4.0 * gravity * radius * radius * density_difference / surface_tension;
     const auto velocity_scale = 8.0 * radius * gravity / 3.0;
+    const auto deformed = celata_deformed_drag(eotvos);
+    auto reynolds_at = [&](real_t velocity)
+    {
+        return 2.0 * liquid_density * velocity * radius / dynamic_viscosity;
+    };
     auto evaluate = [&](real_t velocity)
     {
-        const auto reynolds = 2.0 * liquid_density * velocity * radius / dynamic_viscosity;
-        const auto drag_coefficient = celata2007_drag_coefficient(reynolds, eotvos);
-        return std::pair{drag_coefficient * velocity * velocity - velocity_scale, drag_coefficient};
+        const auto reynolds = require_positive(reynolds_at(velocity), "bubble Reynolds number");
+        require_non_negative(eotvos, "bubble Eotvos number");
+        const auto drag = celata_drag(reynolds, deformed);
+        return std::pair{drag.coefficient * velocity * velocity - velocity_scale, drag};
     };
 
-    auto lower = std::numeric_limits<real_t>::min();
+    constexpr auto minimum = std::numeric_limits<real_t>::min();
     auto upper = std::max(std::sqrt(velocity_scale), 1.0e-8);
     auto upper_evaluation = evaluate(upper);
     for (int expansion = 0; upper_evaluation.first < 0.0 && expansion < 64; ++expansion)
@@ -369,41 +399,132 @@ celata2007_bubble_rise_velocity(real_t radius, real_t liquid_density, real_t gas
         upper_evaluation = evaluate(upper);
     }
 
-    BubbleRiseVelocityResult result;
-    result.eotvos = eotvos;
     if (upper_evaluation.first < 0.0)
     {
+        BubbleRiseVelocityResult result;
+        result.eotvos = eotvos;
         result.velocity = upper;
         result.residual = upper_evaluation.first;
-        result.drag_coefficient = upper_evaluation.second;
+        result.drag_coefficient = upper_evaluation.second.coefficient;
         result.converged = false;
         return result;
     }
 
-    for (int iteration = 1; iteration <= max_iterations; ++iteration)
+    const auto diameter = 2.0 * radius;
+    const bool experimental_size_and_eotvos =
+        diameter >= 0.5e-3 && diameter <= 4.0e-3 && eotvos >= 0.1 && eotvos <= 3.5;
+    auto solve = [&](bool accelerate)
     {
-        result.velocity = 0.5 * (lower + upper);
-        const auto evaluation = evaluate(result.velocity);
-        result.residual = evaluation.first;
-        result.drag_coefficient = evaluation.second;
-        result.iterations = iteration;
-        if (std::abs(result.residual) <= relative_tolerance * velocity_scale)
+        auto lower = minimum;
+        auto higher = upper;
+        auto velocity = 0.5 * (lower + higher);
+        real_t physical_lower = 0.0;
+        real_t lower_weight = 0.0;
+        auto upper_weight = upper_evaluation.first;
+        int previous_side = 0;
+        const auto admissible = [&](real_t candidate)
         {
-            result.reynolds = 2.0 * liquid_density * result.velocity * radius / dynamic_viscosity;
-            const auto diameter = 2.0 * radius;
-            result.within_experimental_range =
-                diameter >= 0.5e-3 && diameter <= 4.0e-3 && result.reynolds >= 200.0 &&
-                result.reynolds <= 1500.0 && result.eotvos >= 0.1 && result.eotvos <= 3.5;
-            return result;
+            if (!(candidate > lower && candidate < higher))
+                return false;
+            const auto reynolds = reynolds_at(candidate);
+            return std::isfinite(reynolds) && reynolds > 0.0;
+        };
+        BubbleRiseVelocityResult result;
+        result.eotvos = eotvos;
+        for (int iteration = 1; iteration <= max_iterations; ++iteration)
+        {
+            const auto [residual, drag] = evaluate(velocity);
+            result.velocity = velocity;
+            result.residual = residual;
+            result.drag_coefficient = drag.coefficient;
+            result.iterations = iteration;
+            if (std::abs(result.residual) <= relative_tolerance * velocity_scale)
+            {
+                result.reynolds = reynolds_at(velocity);
+                result.within_experimental_range = experimental_size_and_eotvos &&
+                    result.reynolds >= 200.0 && result.reynolds <= 1500.0;
+                return result;
+            }
+            const int side = result.residual < 0.0 ? -1 : 1;
+            if (side < 0)
+            {
+                lower = velocity;
+                lower_weight = residual;
+                if (previous_side == side)
+                    upper_weight *= 0.5;
+            }
+            else
+            {
+                higher = velocity;
+                upper_weight = residual;
+                if (previous_side == side)
+                    lower_weight *= 0.5;
+            }
+            previous_side = side;
+
+            if (accelerate)
+            {
+                if (iteration == 1)
+                {
+                    // Retain the original midpoint trial for every budget.
+                    // Then use the spherical Stokes/power bounds and the exact
+                    // deformation speed to tighten the established bracket.
+                    const auto stokes = velocity_scale / 24.0 * reynolds_at(1.0);
+                    const auto correction = 1.0 + 0.15 * std::pow(reynolds_at(stokes), celata_reynolds_exponent);
+                    const auto sphere_upper = stokes / std::pow(correction, 1.0 / (1.0 + celata_reynolds_exponent));
+                    const auto deformation_speed = deformed > 0.0 ? std::sqrt(velocity_scale / deformed) : higher;
+                    const auto seed = std::min(sphere_upper, deformation_speed);
+                    physical_lower = std::min(stokes / correction, deformation_speed);
+                    if (admissible(seed))
+                    {
+                        velocity = seed;
+                        continue;
+                    }
+                }
+                if (iteration <= 2 && side > 0 && admissible(physical_lower))
+                {
+                    velocity = physical_lower;
+                    continue;
+                }
+                const auto force = drag.coefficient * velocity * velocity;
+                const auto candidate = velocity - velocity * (result.residual / force) / drag.force_log_slope;
+                if (admissible(candidate))
+                {
+                    velocity = candidate;
+                    continue;
+                }
+                const auto interpolated = std::lerp(lower, higher, -lower_weight / (upper_weight - lower_weight));
+                if (admissible(interpolated))
+                {
+                    velocity = interpolated;
+                    continue;
+                }
+            }
+            velocity = 0.5 * (lower + higher);
         }
-        if (result.residual < 0.0)
-            lower = result.velocity;
-        else
-            upper = result.velocity;
+        result.reynolds = reynolds_at(result.velocity);
+        result.converged = false;
+        return result;
+    };
+
+    bool accelerate = max_iterations > 1 && std::isfinite(upper_evaluation.first);
+    if (accelerate && experimental_size_and_eotvos)
+    {
+        const auto near_reynolds_limit = [&](real_t limit)
+        {
+            const auto velocity = limit / reynolds_at(1.0);
+            const auto reynolds = reynolds_at(velocity);
+            if (!(std::isfinite(reynolds) && reynolds > 0.0))
+                return false;
+            const auto residual = evaluate(velocity).first;
+            return std::abs(residual) <=
+                (relative_tolerance + 16.0 * std::numeric_limits<real_t>::epsilon()) * velocity_scale;
+        };
+        // If the force tolerance can admit either side of a Reynolds gate,
+        // retain the bisection decision using the caller's single budget.
+        accelerate = !near_reynolds_limit(200.0) && !near_reynolds_limit(1500.0);
     }
-    result.reynolds = 2.0 * liquid_density * result.velocity * radius / dynamic_viscosity;
-    result.converged = false;
-    return result;
+    return solve(accelerate);
 }
 
 BubbleRadiusResult solve_bubble_radius(real_t moles_per_bubble, real_t liquid_pressure,
@@ -426,12 +547,14 @@ BubbleRadiusResult solve_bubble_radius(real_t moles_per_bubble, real_t liquid_pr
         throw std::invalid_argument("invalid bubble-radius solver bounds.");
     }
 
+    constexpr auto sphere_factor = 4.0 * std::numbers::pi / 3.0;
     const auto rhs = moles_per_bubble * gas_constant * temperature;
+    const auto laplace_factor = 2.0 * surface_tension;
     auto residual = [&](real_t radius)
     {
-        return 4.0 * std::numbers::pi / 3.0 *
+        return sphere_factor *
                    (liquid_pressure * radius * radius * radius +
-                    2.0 * surface_tension * radius * radius) -
+                    laplace_factor * radius * radius) -
                rhs;
     };
     auto lower = min_radius;
@@ -444,20 +567,48 @@ BubbleRadiusResult solve_bubble_radius(real_t moles_per_bubble, real_t liquid_pr
                 lower_residual > 0.0 ? lower_residual : upper_residual, 0, false};
     }
 
+    auto radius = 0.5 * (lower + upper);
+    const bool accelerate = max_iterations > 1 && std::isfinite(lower_residual) && std::isfinite(upper_residual);
     BubbleRadiusResult result;
     for (int iteration = 1; iteration <= max_iterations; ++iteration)
     {
-        result.radius = 0.5 * (lower + upper);
-        result.residual = residual(result.radius);
+        result.radius = radius;
+        result.residual = residual(radius);
         result.iterations = iteration;
         if (std::abs(result.residual) <= relative_tolerance * std::max(rhs, 1.0e-300))
         {
             return result;
         }
         if (result.residual < 0.0)
-            lower = result.radius;
+            lower = radius;
         else
-            upper = result.radius;
+            upper = radius;
+
+        if (accelerate)
+        {
+            if (iteration == 1)
+            {
+                // With either term omitted the remaining pressure term gives
+                // an upper estimate inside the original physical bracket.
+                const auto volume_pressure = rhs / sphere_factor;
+                const auto pressure_radius = std::cbrt(volume_pressure / liquid_pressure);
+                const auto seed = laplace_factor > 0.0 ?
+                    std::min(pressure_radius, std::sqrt(volume_pressure / laplace_factor)) : pressure_radius;
+                if (seed > lower && seed < upper)
+                {
+                    radius = seed;
+                    continue;
+                }
+            }
+            const auto slope = sphere_factor * radius * (3.0 * liquid_pressure * radius + 2.0 * laplace_factor);
+            const auto candidate = radius - result.residual / slope;
+            if (candidate > lower && candidate < upper)
+            {
+                radius = candidate;
+                continue;
+            }
+        }
+        radius = 0.5 * (lower + upper);
     }
     result.converged = false;
     return result;
