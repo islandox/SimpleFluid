@@ -8,6 +8,7 @@
  */
 
 #include "equations/BoussinesqEqmomOptions.hh"
+#include "equations/details/BoussinesqEqmomReduction.hh"
 #include "equations/details/EqmomPopulationStepper.hh"
 #include "solvers/details/ALESpeciesSnapshot.hh"
 #include "solvers/details/ALESpeciesVisit.hh"
@@ -718,7 +719,8 @@ template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALES
                 };
             });
         auto preview = Reacting::eqmom_solver_detail::preview_planar_transport(
-            carrier, state, *coupler.d_active_ale, plan.geometry, time_step, transport_options, true, prescribed_surface_tension);
+            carrier, state, *coupler.d_active_ale, plan.geometry, time_step, transport_options, true,
+            prescribed_surface_tension, options.beta_reduction ? &*options.beta_reduction : nullptr);
         collective_detail::collective_local_validation(mesh, "ALE EQMOM transport publication",
             [&]
             {
@@ -758,7 +760,6 @@ template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALES
                     population_number->set_owned_value(cell, product({stock.number}, volume));
                     number_escape.set_owned_value(cell,
                         product({escaped_count[row].value()}, volume, detail::binary64::default_tolerance, time_step));
-                    gas.d_eqmom_shapes[row] = std::move(stock.shape);
                     for (auto& species : gas.d_species_fields)
                     {
                         const auto s = catalog.index(species.id);
@@ -766,6 +767,16 @@ template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALES
                         species.escape->set_owned_value(cell, product({escaped_moles[s][row].value()}, volume,
                             detail::binary64::default_tolerance, time_step));
                     }
+                    if (options.beta_reduction && stock.number > 0)
+                    {
+                        // Certify the handoff against the native stocks recovered
+                        // from the fields after rounding to stored densities.
+                        const auto stored = gas.cell_species_state(cell, volume);
+                        const double stored_number = gas.cell_population_numbers(cell, volume).front().number;
+                        Reacting::boussinesq_eqmom_detail::apply_beta_reduction(options, stored_number,
+                            stored.dispersedPopulations.front().amounts, stock.shape);
+                    }
+                    gas.d_eqmom_shapes[row] = std::move(stock.shape);
                 }
             });
         gas.d_transport_bubble_carrier_volume_flux.sync_ghosts();

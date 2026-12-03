@@ -4192,6 +4192,150 @@ TEST(BoussinesqSpeciesPlanarALETest, EqmomMassTargetedNucleationUsesTheActualCel
     }
 }
 
+TEST(BoussinesqSpeciesPlanarALETest, EqmomTrialReductionKeepsResolvedBetaAcrossCorrectorReplay)
+{
+    namespace M = SimpleFluid::Testing::ReactingMixture;
+    namespace R = SimpleFluid::Reacting;
+    using Status = R::EqmomInversionStatus;
+    constexpr double dt = .01, cut_mass = 1e-11, volumetric_rate = 2.5e5;
+    constexpr double width = .001, fraction = 0x1p-10, separation = 0x1p-6;
+    constexpr std::array weights{fraction, 1 - fraction};
+    constexpr std::array means{.6 - (1 - fraction) * separation, .6 + fraction * separation};
+    std::array<double, 2> component_masses{};
+    double mean_mass = 0.;
+    for (std::size_t i = 0; i < weights.size(); ++i)
+    {
+        component_masses[i] = cut_mass * means[i] * (means[i] + width) * (means[i] + 2 * width) /
+                              ((1 + width) * (1 + 2 * width));
+        mean_mass += weights[i] * component_masses[i];
+    }
+
+    std::vector<R::EqmomCompactShapeState> default_shapes;
+    for (const bool reduce : {false, true})
+    {
+        SCOPED_TRACE(reduce);
+        M::Mixture mixture(false, false, R::EnergyConvention::SensibleEnergy, 0);
+        mixture.liquid = R::make_linear_compressible_mixture_liquid(mixture.catalog, M::bounds,
+            [](std::span<const double>)
+            { return R::LinearCompressibleMixtureLiquid{300, 101325, 10, 100000, 1e-3, 1e-9, 0, .01, 0}; },
+            R::EnergyConvention::SensibleEnergy);
+        M::InitialMixture seed;
+        seed.populations = {{"micro", 0., 0., 1.}};
+        auto settings = M::field_options(mixture, seed);
+        settings.reference_pressure = 101325.;
+        settings.rise_velocity_mode = SimpleFluid::BubbleRiseVelocityMode::ZeroSlip;
+        settings.free_surface_patches = {"zmax"};
+        auto eqmom = std::make_shared<R::BoussinesqEqmomOptions>();
+        EXPECT_FALSE(eqmom->beta_reduction.has_value());
+        if (reduce)
+            eqmom->beta_reduction = R::EqmomBetaReductionPolicy::qualification();
+        using Flow = R::LowMachMixtureSolver;
+        std::vector<R::EqmomMassFraction> fractions;
+        for (const auto& species : mixture.catalog->species())
+            fractions.push_back({species.id, species.id == M::gas_one ? 1. : 0.});
+        eqmom->schema = std::make_shared<const R::EqmomPopulationSchema>(mixture.catalog, mixture.catalog->fingerprint(),
+            "micro", Flow::PhaseRoleDescriptor{Flow::PhaseRole::DispersedGas, "micro"}, cut_mass, std::move(fractions),
+            std::vector<R::EqmomSegmentSpec>{
+                {0., cut_mass, R::EqmomKernelKind::Beta, 2, 4, 0, R::EqmomCoordinateKind::CubeRootPhysicalMass},
+                {cut_mass, std::numeric_limits<double>::infinity(), R::EqmomKernelKind::ShiftedGamma, 1, 2}},
+            R::EqmomLowerBoundaryPolicy::OpenZero, R::EqmomUpperBoundaryPolicy::Unbounded,
+            R::EqmomClosureVersions{.inversion = R::EqmomInversionVersion::StrictCentered});
+        eqmom->events = [&](const R::ReactionContext& context, double, double, double)
+        {
+            R::EqmomEventBatch batch;
+            const double rate = volumetric_rate * context.environment.bulkVolume;
+            for (std::size_t i = 0; i < weights.size(); ++i)
+                batch.birth_kernels.push_back(R::make_eqmom_beta_birth_for_mean_mass(*eqmom->schema,
+                    rate * weights[i], component_masses[i], {R::EqmomBetaBirthWidthBasis::AbsoluteLocal, width},
+                    R::EqmomPhaseExchange::Dissolved));
+            return batch;
+        };
+        eqmom->slip_speed = [](double, double, double) { return 0.; };
+        settings.eqmom = eqmom;
+
+        auto configured = TypedSpeciesSurface::make_with_settings(settings, 60);
+        auto& coupling = *configured.coupling;
+        auto& gas = *coupling.find_reacting_gas_model();
+        const auto& comm = *configured.mesh->owned_cell_map()->getComm();
+        const auto& schema = *eqmom->schema;
+        const auto gas_species = schema.catalog().index(M::gas_one);
+        const auto molar_mass = schema.mixture_molar_mass_kg_per_mol();
+        auto checkpoint = coupling.create_coupling_checkpoint();
+        const M::SavedReactingState<TypedSpeciesSurface::Model> before(gas);
+        const std::vector initial_shapes(gas.eqmom_shapes().begin(), gas.eqmom_shapes().end());
+        const auto expect_shapes = [&](const std::vector<R::EqmomCompactShapeState>& expected)
+        {
+            ASSERT_EQ(gas.eqmom_shapes().size(), expected.size());
+            for (std::size_t c = 0; c < expected.size(); ++c)
+            {
+                const auto& actual = gas.eqmom_shapes()[c];
+                EXPECT_EQ(actual.extra_scalars, expected[c].extra_scalars);
+                EXPECT_EQ(actual.omitted_count_segment, expected[c].omitted_count_segment);
+                EXPECT_EQ(actual.omitted_mass_moment_segment, expected[c].omitted_mass_moment_segment);
+            }
+        };
+        int checked = 0;
+        coupling.set_ale_convergence_observer([&](const auto&)
+        {
+            if (++checked == 2 && comm.getRank() == 0)
+                throw std::runtime_error("manufactured rejection after EQMOM corrector replay");
+        });
+        EXPECT_THROW(coupling.step(), std::runtime_error);
+        EXPECT_EQ(checked, 2);
+        EXPECT_DOUBLE_EQ(configured.solver->time(), 0.);
+        before.expect_restored(gas);
+        expect_shapes(initial_shapes);
+
+        checked = 0;
+        coupling.set_ale_convergence_observer([&](const auto&) { ++checked; });
+        ASSERT_NO_THROW(coupling.step());
+        EXPECT_GE(checked, 2);
+        EXPECT_DOUBLE_EQ(configured.solver->time(), dt);
+        std::vector<double> accepted_counts;
+        std::vector<R::CellSpeciesState> accepted_species;
+        for (std::size_t c = 0; c < configured.mesh->num_owned_cells(); ++c)
+        {
+            const auto cell = static_cast<Pack::local_ordinal_type>(c);
+            const double count = gas.population_number_field("micro").value(cell) * configured.mesh->cell_volume(cell);
+            const double expected_count = dt * volumetric_rate * configured.mesh->cell_volume(cell);
+            const double expected_mass = expected_count * mean_mass;
+            const auto state = gas.cell_species_state(cell);
+            const auto& moles = state.dispersedPopulations.front().amounts;
+            EXPECT_NEAR(count, expected_count, 2e-10 * expected_count);
+            EXPECT_NEAR(moles[gas_species] * molar_mass, expected_mass, 2e-10 * expected_mass);
+            const auto moments = R::eqmom_unpack_moments(schema, count, moles, gas.eqmom_shapes()[c]);
+            const auto inversion = R::invert_eqmom_moments(schema, moments);
+            EXPECT_EQ(inversion.segments[0].status, Status::TwoKernels);
+            EXPECT_EQ(gas.population_ledgers()[c].eqmom_reduced_substeps, 0u);
+            const auto eligible = R::propose_eqmom_mass_preserving_beta1(
+                schema, count, moles, moments, 0, R::EqmomBetaReductionPolicy::qualification());
+            EXPECT_TRUE(eligible.candidate.has_value());
+            EXPECT_NEAR(cut_mass * moments.segment(schema, 0)[3], expected_mass, 2e-10 * expected_mass);
+            accepted_counts.push_back(count);
+            accepted_species.push_back(state);
+        }
+        const std::vector accepted_shapes(gas.eqmom_shapes().begin(), gas.eqmom_shapes().end());
+        if (reduce)
+            expect_shapes(default_shapes);
+        else
+            default_shapes = accepted_shapes;
+        coupling.restore_coupling_checkpoint(checkpoint);
+        before.expect_restored(gas);
+        expect_shapes(initial_shapes);
+        ASSERT_NO_THROW(coupling.step());
+        EXPECT_DOUBLE_EQ(configured.solver->time(), dt);
+        for (std::size_t c = 0; c < accepted_counts.size(); ++c)
+        {
+            const auto cell = static_cast<Pack::local_ordinal_type>(c);
+            EXPECT_DOUBLE_EQ(gas.population_number_field("micro").value(cell) * configured.mesh->cell_volume(cell),
+                accepted_counts[c]);
+            M::expect_same_species_state(gas.cell_species_state(cell), accepted_species[c]);
+        }
+        expect_shapes(accepted_shapes);
+        coupling.accept_coupling_checkpoint(checkpoint);
+    }
+}
+
 TEST(BoussinesqSpeciesPlanarALETest, EqmomRefinedSourceGridSurvivesCorrectorReplayAndFailedStep)
 {
     namespace M = SimpleFluid::Testing::ReactingMixture;

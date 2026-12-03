@@ -277,6 +277,8 @@ struct SpeciesSourceLedger
     std::array<double, 3> externalMomentum{};
     std::size_t substeps = 0;
     std::size_t retries = 0;
+    double eqmom_lower_exit_count = 0.;
+    std::size_t eqmom_reduced_substeps = 0;
     [[nodiscard]] SIMPLEFLUID_EQUATIONS_EXPORT double thermal_energy() const;
 };
 

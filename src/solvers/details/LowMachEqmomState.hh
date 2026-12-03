@@ -5,9 +5,15 @@
 
 #include "equations/EqmomCapillaryThermodynamics.hh"
 #include "solvers/LowMachMixtureSolver.hh"
+#include "utils/CompensatedSum.hh"
 
 #include <optional>
 #include <span>
+
+namespace SimpleFluid::Reacting
+{
+struct EqmomBetaReductionPolicy;
+}
 
 namespace SimpleFluid::Reacting::eqmom_transport_detail
 {
@@ -131,7 +137,9 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomMassCertificate
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL std::vector<double> expand_eqmom_cell(
     const EqmomTransportFieldState& fields, const EqmomFamilyCellState& cell);
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL EqmomFamilyCellState commit_eqmom_cell(const EqmomTransportFieldState& fields,
-    const EqmomFamilyCellState& reference, std::span<const double> expanded, double work_volume);
+    const EqmomFamilyCellState& reference, std::span<const double> expanded, double work_volume,
+    const EqmomBetaReductionPolicy* beta_reduction = nullptr,
+    std::span<detail::CompensatedSum<double>> reduction_changes = {});
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL EqmomRecoveredCell recover_eqmom_cell(
     const EqmomTransportFieldState& fields, const EqmomFamilyCellState& cell);
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL double eqmom_gas_volume_fraction(double eos_volume, double bulk_volume);
@@ -151,9 +159,11 @@ SIMPLEFLUID_SOLVERS_LOCAL void validate_eqmom_transport(const Mesh& mesh, const 
     double owner_distance, double neighbor_distance);
 SIMPLEFLUID_SOLVERS_LOCAL void check_eqmom_closed_budget(const Mesh& mesh, const EqmomTransportFieldState& before,
     const EqmomTransportFieldState& after, std::span<const double> accepted_material_volumes = {});
-/** Escaped packets contain expanded channels followed by the transported material volume. */
+/** Escaped packets contain expanded channels followed by the transported material volume.
+ * Signed reduction changes account for certified shape changes in the expanded channels.
+ */
 SIMPLEFLUID_SOLVERS_LOCAL void check_eqmom_budget(const Mesh& mesh, const EqmomTransportFieldState& before,
     const EqmomTransportFieldState& after, std::span<const double> accepted_material_volumes,
-    std::span<const std::vector<double>> escaped);
+    std::span<const std::vector<double>> escaped, std::span<const detail::CompensatedSum<double>> reduction_changes = {});
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL double select_eqmom_substep(double remaining, double limit);
 } // namespace SimpleFluid::Reacting::eqmom_transport_detail

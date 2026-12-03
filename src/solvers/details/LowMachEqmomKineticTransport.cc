@@ -432,7 +432,8 @@ SIMPLEFLUID_SOLVERS_LOCAL void stage_packets(const Mesh& mesh, const Face& carri
 template<class Packets>
 SIMPLEFLUID_SOLVERS_LOCAL void apply_packets(const Mesh& mesh, EqmomTransportFieldState& state,
     const EqmomExpandedLayout& layout, const PacketLayout& packet_layout, const std::vector<LocalTrace>& local,
-    const std::vector<std::vector<double>>& remainders, const Packets& packets, bool moving)
+    const std::vector<std::vector<double>>& remainders, const Packets& packets, bool moving,
+    const EqmomBetaReductionPolicy* beta_reduction, std::span<Sum> reduction_changes)
 {
     const auto& schema = *state.schema;
     std::vector<Sum> incoming(layout.total_channels), outgoing(layout.total_channels), net(layout.total_channels);
@@ -538,7 +539,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void apply_packets(const Mesh& mesh, EqmomTransportFie
                 "EQMOM kinetic exhausted donor has inconsistent canonical work volume.");
             volume = 0.;
         }
-        stock = commit_eqmom_cell(state, stock, expanded, volume);
+        stock = commit_eqmom_cell(state, stock, expanded, volume, beta_reduction, reduction_changes);
     }
 }
 
@@ -615,6 +616,17 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
     collective_detail::require_uniform_value(mesh, int(bool(options.slip)), "EQMOM kinetic slip callback");
     collective_detail::require_uniform_value(
         mesh, int(bool(options.continuous_normal_speed_bound)), "EQMOM kinetic support certificate");
+    const auto* beta_reduction = options.beta_reduction ? &*options.beta_reduction : nullptr;
+    collective_detail::require_uniform_value(mesh, int(beta_reduction != nullptr), "EQMOM kinetic Beta reduction");
+    if (beta_reduction)
+    {
+        collective_detail::require_uniform_value(mesh, beta_reduction->maximum_between_primary_fraction,
+            "EQMOM kinetic Beta reduction primary variance fraction");
+        collective_detail::require_uniform_value(mesh, beta_reduction->maximum_raw_defect,
+            "EQMOM kinetic Beta reduction raw defect");
+        collective_detail::require_uniform_value(mesh, beta_reduction->maximum_central_defect,
+            "EQMOM kinetic Beta reduction central defect");
+    }
 
     const Import cell_import(mesh.owned_cell_map(), mesh.overlap_cell_map());
     const Import face_import(mesh.owned_face_map(), mesh.overlap_face_map());
@@ -625,6 +637,7 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
     std::optional<Exchange> trace_exchange, speed_exchange, packet_exchange;
     std::vector<LocalTrace> local;
     std::vector<Sum> receipts;
+    std::vector<Sum> stage_reduction, interval_reduction;
     std::vector<std::vector<double>> remainders;
     const auto accepted_volume = planar ? planar->accepted_material_volumes : std::span<const double>{};
     const auto escape_faces =
@@ -638,6 +651,11 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
                 result.state.cells[c].advected_material_volume_m3 = accepted_volume[c];
             result.owned_faces.resize(mesh.num_owned_faces());
             layout.emplace(*fields.schema);
+            if (beta_reduction)
+            {
+                stage_reduction.resize(layout->total_channels);
+                interval_reduction.resize(layout->total_channels);
+            }
             packet_layout.emplace(layout->total_channels, planar && planar->split_carrier_material_volume);
             packet_exchange.emplace(face_import, directions * packet_layout->columns);
             receipts.resize(mesh.num_owned_faces() * directions * packet_layout->columns);
@@ -762,18 +780,21 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
             [&]
             {
                 predecessor = result.state;
+                std::ranges::fill(stage_reduction, Sum{});
                 apply_packets(mesh, result.state, *layout, *packet_layout, local, remainders, packet_exchange->read(),
-                    geometry.moving());
+                    geometry.moving(), beta_reduction, stage_reduction);
                 result.substep_durations_s.push_back(h);
             });
-        check_eqmom_budget(mesh, predecessor, result.state, {}, escaped);
+        check_eqmom_budget(mesh, predecessor, result.state, {}, escaped, stage_reduction);
+        for (std::size_t k = 0; k < stage_reduction.size(); ++k)
+            interval_reduction[k].append(stage_reduction[k]);
         ++result.euler_stages;
         remaining -= h;
     }
     std::vector<std::vector<double>> escaped;
     collective_detail::collective_local_validation(mesh, "EQMOM kinetic interval receipts",
         [&] { publish_receipts(result, *layout, *packet_layout, receipts, escape_faces, escaped); });
-    check_eqmom_budget(mesh, fields, result.state, accepted_volume, escaped);
+    check_eqmom_budget(mesh, fields, result.state, accepted_volume, escaped, interval_reduction);
     return result;
 }
 } // namespace SimpleFluid::Reacting::eqmom_transport_detail

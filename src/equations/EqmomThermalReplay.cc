@@ -1,5 +1,6 @@
 #include "equations/EqmomThermalReplay.hh"
 
+#include "equations/details/EqmomBetaReductionApply.hh"
 #include "equations/details/EqmomSourceReceipts.hh"
 
 #include "equations/PressureConditionedThermal.hh"
@@ -319,6 +320,7 @@ struct StageMaterial
     std::vector<Sum> family;
     std::vector<std::vector<Sum>> phases, ordinary_withdrawals;
     Sum coalesced, broken, created, removed;
+    Sum shared_film, shared_lower_outlet;
     std::map<double, Sum> outside_products, terminal_counts;
 
     StageMaterial(std::size_t species, std::size_t ordinary)
@@ -427,7 +429,7 @@ double validate_allocation(
 
 void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor,
     const EqmomFrozenAllocationReceipt& allocation, std::size_t substep, std::size_t ordinal, StageMaterial& changes,
-    ExternalEnergy& external, EqmomThermalReplayEvaluation& result)
+    ExternalEnergy& external, EqmomThermalReplayEvaluation& result, const EqmomDissolvedFilmReceipt* dissolved_film)
 {
     const auto& config = anchor.config;
     const double mass_change = validate_allocation(schema, allocation, changes);
@@ -467,6 +469,16 @@ void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor
                 (allocation.kind == EqmomAllocationKind::Film && !(std::abs(mass_change) > 0)),
         "EQMOM frozen material packet sign disagrees with its allocation.");
     receipt.family_mole_change = moles;
+    const bool shared_film = dissolved_film && allocation.kind == EqmomAllocationKind::Film;
+    const bool shared_outlet = dissolved_film && allocation.kind == EqmomAllocationKind::LowerOutlet;
+    if (shared_film || shared_outlet)
+    {
+        require(phase && *phase == EqmomPhaseExchange::Dissolved,
+            "EQMOM joint film exchange has a foreign counterpart.");
+        const auto s = schema.catalog().index(dissolved_film->species);
+        auto& net = shared_film ? changes.shared_film : changes.shared_lower_outlet;
+        net += moles[s];
+    }
     for (std::size_t s = 0; s < moles.size(); ++s)
     {
         changes.family[s] += moles[s];
@@ -476,7 +488,7 @@ void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor
                         schema.catalog().allows(schema.catalog().species()[s].id, species_phase(*phase)),
                 "EQMOM frozen packet species is excluded from its phase counterpart.");
             changes.phases[bound_phase->phase_index][s] += -moles[s];
-            if (moles[s] > 0)
+            if (moles[s] > 0 && !(shared_film && schema.catalog().species()[s].id == dissolved_film->species))
                 changes.ordinary_withdrawals[bound_phase->phase_index][s] += moles[s];
         }
     }
@@ -638,10 +650,12 @@ void validate_record(const EqmomPopulationSchema& schema, const EqmomSubstepRepl
     match_stocks(expected.moments, record.predecessor_moments.moments,
         "EQMOM frozen predecessor differs from the chronological material state.");
     const auto& before = record.predecessor_moments.moments;
-    const auto& after = record.successor_moments.moments;
+    const auto& successor = record.successor_moments.moments;
+    const auto& after = record.beta_reduction ? record.beta_reduction->physical_successor.moments : successor;
     const auto& change = record.signed_moment_change.moments;
     require(after.size() == schema.total_moment_width() && before.size() == after.size() &&
-                change.size() == after.size() && std::ranges::all_of(after, nonnegative),
+                change.size() == after.size() && successor.size() == after.size() &&
+                std::ranges::all_of(after, nonnegative) && std::ranges::all_of(successor, nonnegative),
         "Invalid EQMOM frozen successor layout.");
     for (std::size_t i = 0; i < after.size(); ++i)
     {
@@ -794,7 +808,8 @@ EqmomThermalReplayEvaluation evaluate_eqmom_thermal_replay(
         {
             require(number > 0 || record.allocations[i].kind == EqmomAllocationKind::Birth,
                 "An empty EQMOM predecessor has no original material allocation.");
-            replay_allocation(schema, anchor, record.allocations[i], j, i, changes, external, result);
+            replay_allocation(schema, anchor, record.allocations[i], j, i, changes, external, result,
+                record.dissolved_film ? &*record.dissolved_film : nullptr);
         }
         validate_mapped_allocations(schema, record);
         for (const auto& [mass, count] : changes.outside_products)
@@ -816,7 +831,44 @@ EqmomThermalReplayEvaluation evaluate_eqmom_thermal_replay(
                 balance += -part;
         require(close(next_number, balance.value(), moment_tolerance, std::max(number, changes.created.value())),
             "EQMOM frozen allocation count does not recover the successor.");
+        if (const auto& film = record.dissolved_film)
+        {
+            const auto s = schema.catalog().index(film->species);
+            const auto phase = phase_binding(config, EqmomPhaseExchange::Dissolved).phase_index;
+            Sum joint_exchange = changes.shared_film;
+            if (film->includes_lower_outlet)
+                joint_exchange.append(changes.shared_lower_outlet);
+            if (joint_exchange.value() > 0)
+                changes.ordinary_withdrawals[phase][s].append(joint_exchange);
+            if (film->exhausted_original_stock)
+            {
+                Sum sampled = changes.shared_film;
+                sampled.append(changes.shared_lower_outlet);
+                require(close(changes.removed.value(), number, moment_tolerance) &&
+                            close(sampled.value(), -family[s]),
+                    "EQMOM frozen film and outlets do not account for the exhausted original stock.");
+                Sum correction;
+                correction += -family[s];
+                for (const auto part : sampled.components())
+                    correction += -part;
+                changes.family[s].append(correction);
+                for (const auto part : correction.components())
+                    changes.phases[phase][s] += -part;
+            }
+        }
         update_stocks(family, phases, changes);
+        if (const auto& reduction = record.beta_reduction)
+        {
+            match_stocks(reduction->species_moles, family, "EQMOM Beta reduction has foreign native stocks.");
+            auto expanded = reduction->physical_successor;
+            const auto inversion = invert_eqmom_moments(schema, expanded);
+            EqmomCompactShapeState compact;
+            require(eqmom_reduction_detail::apply(
+                        schema, next_number, reduction->species_moles, reduction->policy, expanded, compact,
+                        inversion.valid() ? nullptr : &inversion) &&
+                        expanded.moments == record.successor_moments.moments,
+                "EQMOM frozen Beta reduction does not certify the successor.");
+        }
         number = next_number;
         moments = &record.successor_moments;
         previous = &record;

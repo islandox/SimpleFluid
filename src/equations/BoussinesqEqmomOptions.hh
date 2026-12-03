@@ -3,7 +3,10 @@
  */
 #pragma once
 
+#include "equations/EqmomBetaReduction.hh"
 #include "equations/EqmomPopulationEvents.hh"
+
+#include <optional>
 
 namespace SimpleFluid::Reacting
 {
@@ -16,5 +19,7 @@ struct BoussinesqEqmomOptions
         double liquid_density_kg_m3, double liquid_dynamic_viscosity_pa_s)> events;
     /** Nonnegative terminal speed against gravity, evaluated for each quadrature point. */
     std::function<double(double radius_m, double temperature_K, double gas_density_kg_m3)> slip_speed;
+    /** Opt in to certified one-kernel reductions at Boussinesq publication boundaries. */
+    std::optional<EqmomBetaReductionPolicy> beta_reduction{};
 };
 } // namespace SimpleFluid::Reacting
