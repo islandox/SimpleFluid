@@ -531,6 +531,12 @@ struct Case
     {
     }
 
+    explicit Case(EqmomPopulationSchema family, SurfaceTensionLaw law)
+        : catalog(std::make_shared<const SpeciesCatalog>(family.catalog())), schema(std::move(family)),
+          surface(std::move(law))
+    {
+    }
+
     SurfaceTensionLaw surface{"linear-replay-tension", 1, 270., 520., false,
         [](double t) { return SurfaceTensionPoint{std::fma(tension_T, t - t0, tension0), tension_T}; }};
 };
@@ -574,21 +580,22 @@ std::shared_ptr<const MixtureThermodynamics> liquid(const Case& c, double refere
 PartialMolarEnthalpyLaw gas_enthalpy(const Case& c, double ref, double extra_pressure = 0)
 {
     return {{"nonideal-gas-h", 1, c.catalog->fingerprint()}, limits,
-        [ref, extra_pressure](double t, double p, std::span<const double>)
+        [ref, extra_pressure, weight = c.schema.mixture_molar_mass_kg_per_mol()](
+            double t, double p, std::span<const double>)
         {
-            return PartialMolarEnthalpyPoint{{molecular_weight * (std::fma(gas_cv + gas_r, t, covolume * p) + ref)},
-                {molecular_weight * (gas_cv + gas_r)}, {molecular_weight * (covolume + extra_pressure)}};
+            return PartialMolarEnthalpyPoint{{weight * (std::fma(gas_cv + gas_r, t, covolume * p) + ref)},
+                {weight * (gas_cv + gas_r)}, {weight * (covolume + extra_pressure)}};
         }};
 }
 
 PartialMolarEnthalpyLaw liquid_enthalpy(const Case& c, double ref)
 {
     return {{"compressible-liquid-h", 1, c.catalog->fingerprint()}, limits,
-        [ref](double t, double p, std::span<const double>)
+        [ref, weight = c.schema.mixture_molar_mass_kg_per_mol()](double t, double p, std::span<const double>)
         {
             return PartialMolarEnthalpyPoint{
-                {molecular_weight * std::fma(p, liquid_volume(p), liquid_energy(t, p, ref))},
-                {molecular_weight * liquid_cv}, {molecular_weight * liquid_volume(p)}};
+                {weight * std::fma(p, liquid_volume(p), liquid_energy(t, p, ref))},
+                {weight * liquid_cv}, {weight * liquid_volume(p)}};
         }};
 }
 
@@ -597,10 +604,10 @@ struct Bubble
     double radius, volume, q, internal_energy;
 };
 
-Bubble bubble(double mass, double t, double p, double reference, bool with_surface_tension = true)
+Bubble bubble(double mass, double t, double p, double reference, std::optional<double> surface_tension = {})
 {
     const auto sphere = [](double r) { return (4. / 3.) * pi * r * r * r; };
-    const double sigma = with_surface_tension ? std::fma(tension_T, t - t0, tension0) : 0.;
+    const double sigma = surface_tension.value_or(std::fma(tension_T, t - t0, tension0));
     double low = 0;
     double high = std::cbrt((3. / (4. * pi)) * mass * (covolume + gas_r * t / (p + stiffening)));
     for (unsigned k = 0; k < 80; ++k)
@@ -724,13 +731,14 @@ EqmomThermalReplayEvaluation evaluate(
     EqmomThermalReplayConfig config{c.schema, *gas_eos, c.surface, gas_h, counterparts, reservoirs};
     config.domain.unbounded_tail_certified = true;
     const std::array phases{PhaseThermalState{liquid_eos, {dissolved_moles}, p0}};
-    const double liquid_kg = dissolved_moles * molecular_weight;
+    const double liquid_kg = dissolved_moles * c.schema.mixture_molar_mass_kg_per_mol();
     Sum energy, volume;
     energy += liquid_kg * liquid_energy(t0, p0, formation_reference);
     volume += liquid_kg * liquid_volume(p0);
+    const double sigma = c.surface.evaluate(t0).sigma_N_per_m;
     for (const auto& sample : plan.before.rule.points)
     {
-        const auto initial = bubble(sample.physical_mass_kg, t0, p0, formation_reference, !c.surface.identically_zero);
+        const auto initial = bubble(sample.physical_mass_kg, t0, p0, formation_reference, sigma);
         energy += sample.weight * initial.internal_energy;
         volume += sample.weight * initial.volume;
     }
@@ -988,6 +996,104 @@ TEST(EqmomThermalReplayTest, SingularR196ExitReplaysRestrictedInventoryAndReject
     (*tampered->dissolved_film->grouped_material)[2].signed_kg_mantissa[1] += .01;
     plan.substeps.front() = std::move(tampered);
     EXPECT_THROW(evaluate(c, plan, p0, 0., 0., dissolved), std::invalid_argument);
+}
+
+TEST(EqmomThermalReplayTest, R196CelataFilmPreservesBothExitLegsAndCapillaryRedistribution)
+{
+    struct Reference
+    {
+        std::array<double, 4> energy, tangent; // Uptake, surviving shrinkage, exiting film, terminal removal.
+        double gamma, gamma_tangent;
+    };
+    // Frozen nonideal replay on the full positive allocations at 6fb29030.
+    const std::array references{
+        Reference{{4.0182486702358638e-7, -1.4512629773514979e-7, -2.0856428466678595e-11, -3.9108193658392585e-11},
+            {7.7665031649550204e-16, -4.823037981180861e-16, -6.9405276973786668e-20, -1.3021371089006639e-19},
+            -2.2042919565582399e-13, 9.6562562553780139e-19},
+        Reference{{3.1168774614314389e-7, -1.9431062927976532e-10, -4.2266497604219122e-10, -1.233469232430643e-8},
+            {3.2728501876897521e-15, -2.3112210914862043e-18, -5.0278075882684953e-18, -1.4672906867224818e-16},
+            -6.8285215017570209e-11, 2.9920955498981464e-16},
+        Reference{{3.919951908745122e-5, -2.9047768922934959e-10, -2.0981170015315615e-8, -4.3012335272040219e-11},
+            {4.1161115568461626e-13, -3.4537852907919773e-18, -2.4957027450148683e-16, -5.1178873415313328e-19},
+            -2.9074943875607571e-13, 1.2694469759729846e-18}};
+
+    // A weak finite tension admits every positive terminal mass on the test EOS branch,
+    // including the wide trial's small surviving products next to complete exhaustion.
+    const SurfaceTensionLaw tension{"weak-linear-tension", 1, 270., 520., false,
+        [](double t) { return SurfaceTensionPoint{std::fma(-1e-7, t - t0, 5e-5), -1e-7}; }};
+    const Case c(eqmom_test::r196_source_schema(), tension);
+    for (std::size_t i = 0; i < references.size(); ++i)
+    {
+        const auto& trial = eqmom_test::r196_film_trials.at(i);
+        const auto& reference = references[i];
+        SCOPED_TRACE(trial.name);
+        const auto advance = eqmom_test::advance_r196_film(c.schema, trial);
+        ASSERT_TRUE(advance.accepted()) << advance.diagnostic;
+        ASSERT_EQ(advance.replay.size(), 1u);
+        const auto& record = *advance.replay.front();
+        const auto& endpoint = *advance.endpoint;
+        const auto& before = record.predecessor_moments;
+        const auto before_rule = build_eqmom_quadrature(c.schema, before, invert_eqmom_moments(c.schema, before));
+        const Plan plan{{trial.cell.moments.front(), {trial.cell.gas_moles}, before, before_rule},
+            {endpoint.population.number, endpoint.species.dispersedPopulations.at(0).amounts, endpoint.moments,
+                endpoint.quadrature}, advance.replay};
+        const auto replay = evaluate(c, plan, p0, 0., 0., trial.cell.dissolved_moles);
+        ASSERT_EQ(replay.anchors.size(), 1u);
+        ASSERT_EQ(replay.materials.size(), record.allocations.size());
+        near(replay.final.phases.at(0).moles.at(0), endpoint.species.amount(*c.catalog, 7, SpeciesPhase::Dissolved));
+        EXPECT_EQ(replay.external_energy_J, 0.);
+        EXPECT_EQ(replay.external_energy_pressure_tangent, 0.);
+
+        // Cancellation in total enthalpy can hide a change in the small outlet leg.
+        std::array<Sum, 4> energy, tangent;
+        Sum gamma, gamma_tangent;
+        std::size_t positive_outlets = 0;
+        for (std::size_t j = 0; j < record.allocations.size(); ++j)
+        {
+            const auto& allocation = record.allocations[j];
+            const auto& material = replay.materials[j];
+            EXPECT_EQ(material.kind, allocation.kind);
+            EXPECT_EQ(material.family_energy_J, -material.counterpart_energy_J);
+            EXPECT_EQ(material.family_energy_pressure_tangent, -material.counterpart_energy_pressure_tangent);
+            std::size_t leg = 0;
+            if (allocation.kind == EqmomAllocationKind::LowerOutlet)
+            {
+                leg = 3;
+                if (allocation.donor_mass_kg > 0.)
+                    ++positive_outlets;
+                else
+                    EXPECT_TRUE(material.donors.empty());
+            }
+            else
+            {
+                ASSERT_EQ(allocation.kind, EqmomAllocationKind::Film);
+                if (allocation.product_mass_kg < c.schema.segments().front().lower_mass_kg)
+                    leg = 2;
+                else if (allocation.product_mass_kg < allocation.donor_mass_kg)
+                    leg = 1;
+            }
+            energy[leg] += material.family_energy_J;
+            tangent[leg] += material.family_energy_pressure_tangent;
+        }
+        ASSERT_EQ(replay.disappearances.size(), positive_outlets);
+        for (const auto& outlet : replay.disappearances)
+        {
+            const auto& allocation = record.allocations.at(outlet.allocation);
+            ASSERT_EQ(allocation.kind, EqmomAllocationKind::LowerOutlet);
+            EXPECT_EQ(outlet.mass_kg, allocation.donor_mass_kg);
+            EXPECT_EQ(outlet.count, allocation.count);
+            gamma += outlet.recipient_energy_J;
+            gamma_tangent += outlet.recipient_energy_pressure_tangent;
+        }
+        for (std::size_t leg = 0; leg < energy.size(); ++leg)
+        {
+            SCOPED_TRACE(leg);
+            near(energy[leg].value(), reference.energy[leg]);
+            near(tangent[leg].value(), reference.tangent[leg]);
+        }
+        near(gamma.value(), reference.gamma);
+        near(gamma_tangent.value(), reference.gamma_tangent);
+    }
 }
 
 TEST(EqmomThermalReplayTest, ThreeKernelPredecessorKeepsContinuousFilmAndThermalLedgers)

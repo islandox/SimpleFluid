@@ -592,6 +592,148 @@ TEST(ReactingGasPropertiesTest, CelataRiseVelocityBalancesDrag)
         std::abs(result.residual), 1.0e-9 * velocity_scale);
 }
 
+double reference_celata_drag(double reynolds, double eotvos)
+{
+    return std::max(24.0 * (1.0 + 0.15 * std::pow(reynolds, 0.687)) / reynolds,
+        8.0 * eotvos / (3.0 * (eotvos + 4.0)));
+}
+
+struct CelataReference
+{
+    double velocity;
+    double reynolds;
+    bool within_experimental_range;
+    int iterations;
+};
+
+CelataReference bisect_celata(double radius, double density, double viscosity, double eotvos,
+    double gravity, double tolerance, int max_iterations)
+{
+    const auto scale = 8.0 * radius * gravity / 3.0;
+    auto reynolds_at = [&](double velocity) { return 2.0 * density * velocity * radius / viscosity; };
+    auto residual = [&](double velocity)
+    { return reference_celata_drag(reynolds_at(velocity), eotvos) * velocity * velocity - scale; };
+    auto lower = std::numeric_limits<double>::min();
+    auto upper = std::max(std::sqrt(scale), 1.0e-8);
+    for (int expansion = 0; residual(upper) < 0.0 && expansion < 64; ++expansion)
+        upper *= 2.0;
+    for (int iteration = 1; iteration <= max_iterations; ++iteration)
+    {
+        const auto velocity = 0.5 * (lower + upper);
+        const auto defect = residual(velocity);
+        if (std::abs(defect) <= tolerance * scale)
+        {
+            const auto reynolds = reynolds_at(velocity);
+            const bool experimental = 2.0 * radius >= 0.5e-3 && 2.0 * radius <= 4.0e-3 &&
+                reynolds >= 200.0 && reynolds <= 1500.0 && eotvos >= 0.1 && eotvos <= 3.5;
+            return {velocity, reynolds, experimental, iteration};
+        }
+        if (defect < 0.0)
+            lower = velocity;
+        else
+            upper = velocity;
+    }
+    return {};
+}
+
+TEST(ReactingGasPropertiesTest, CelataAccelerationMatchesBisectionAcrossDragRegimes)
+{
+    constexpr double density = 998.0, gas_density = 1.2, gravity = 9.80665, tolerance = 1.0e-10;
+    for (int quarter_decade = -28; quarter_decade <= -8; ++quarter_decade)
+    {
+        const auto radius = std::pow(10.0, quarter_decade / 4.0);
+        for (const auto viscosity : {5.0e-7, 1.0e-5, 1.0e-3, 1.0e-1, 10.0})
+            for (const auto tension : {1.0e-4, 4.0e-3, 0.072, 1.0, 1.0e6})
+            {
+                SCOPED_TRACE(testing::Message() << radius << ", " << viscosity << ", " << tension);
+                const auto eotvos = 4.0 * gravity * radius * radius * (density - gas_density) / tension;
+                const auto scale = 8.0 * radius * gravity / 3.0;
+                const auto expected = bisect_celata(radius, density, viscosity, eotvos, gravity, tolerance, 100);
+                const auto result = Physics::celata2007_bubble_rise_velocity(
+                    radius, density, gas_density, viscosity, tension, gravity, 100, tolerance);
+
+                ASSERT_GT(expected.iterations, 0);
+                ASSERT_TRUE(result.converged);
+                EXPECT_LE(result.iterations, 8);
+                EXPECT_NEAR(result.velocity / expected.velocity, 1.0, 2.1 * tolerance);
+                EXPECT_NEAR(result.reynolds / expected.reynolds, 1.0, 2.1 * tolerance);
+                EXPECT_DOUBLE_EQ(result.eotvos, eotvos);
+                EXPECT_DOUBLE_EQ(result.drag_coefficient, reference_celata_drag(result.reynolds, eotvos));
+                const auto residual = result.drag_coefficient * result.velocity * result.velocity - scale;
+                EXPECT_NEAR(result.residual / scale, residual / scale, 2.0 * std::numeric_limits<double>::epsilon());
+                EXPECT_LE(std::abs(result.residual) / scale, tolerance);
+                EXPECT_EQ(result.within_experimental_range, expected.within_experimental_range);
+            }
+    }
+}
+
+TEST(ReactingGasPropertiesTest, CelataPreservesExperimentalReynoldsBoundaryDecisions)
+{
+    constexpr double radius = 0.001, density = 998.0, gas_density = 1.2;
+    constexpr double gravity = 9.80665, tension = 0.072, tolerance = 1.0e-10;
+    const auto eotvos = 4.0 * gravity * radius * radius * (density - gas_density) / tension;
+    const auto scale = 8.0 * radius * gravity / 3.0;
+    for (const auto boundary : {200.0, 1500.0})
+        for (const auto offset : {-1.0e-8, -1.0e-12, 0.0, 1.0e-12, 1.0e-8})
+        {
+            SCOPED_TRACE(testing::Message() << boundary << ", " << offset);
+            const auto reynolds = boundary * (1.0 + offset);
+            const auto velocity = std::sqrt(scale / reference_celata_drag(reynolds, eotvos));
+            const auto viscosity = 2.0 * density * velocity * radius / reynolds;
+            const auto expected = bisect_celata(radius, density, viscosity, eotvos, gravity, tolerance, 100);
+            const auto result = Physics::celata2007_bubble_rise_velocity(
+                radius, density, gas_density, viscosity, tension, gravity, 100, tolerance);
+            ASSERT_GT(expected.iterations, 0);
+            ASSERT_TRUE(result.converged);
+            EXPECT_EQ(result.within_experimental_range, expected.within_experimental_range);
+            if (offset == 0.0)
+            {
+                const auto short_solve = Physics::celata2007_bubble_rise_velocity(
+                    radius, density, gas_density, viscosity, tension, gravity, 8, tolerance);
+                EXPECT_FALSE(short_solve.converged);
+                EXPECT_EQ(short_solve.iterations, 8);
+            }
+        }
+}
+
+TEST(ReactingGasPropertiesTest, CelataResolvesDragBranchSwitchAndRespectsIterationBudget)
+{
+    constexpr double radius = 0.001, density = 998.0, gas_density = 1.2;
+    constexpr double gravity = 9.80665, target_reynolds = 500.0, tolerance = 1.0e-10;
+    const auto scale = 8.0 * radius * gravity / 3.0;
+    const auto spherical = reference_celata_drag(target_reynolds, 0.0);
+    const auto eotvos = 12.0 * spherical / (8.0 - 3.0 * spherical);
+    const auto tension = 4.0 * gravity * radius * radius * (density - gas_density) / eotvos;
+    for (const auto offset : {-1.0e-8, 0.0, 1.0e-8})
+    {
+        const auto reynolds = target_reynolds * (1.0 + offset);
+        const auto velocity = std::sqrt(scale / reference_celata_drag(reynolds, eotvos));
+        const auto viscosity = 2.0 * density * velocity * radius / reynolds;
+        const auto result = Physics::celata2007_bubble_rise_velocity(
+            radius, density, gas_density, viscosity, tension, gravity, 8, tolerance);
+        ASSERT_TRUE(result.converged);
+        EXPECT_NEAR(result.velocity / velocity, 1.0, 1.1 * tolerance);
+        EXPECT_LE(std::abs(result.residual) / scale, tolerance);
+    }
+
+    const auto short_solve = Physics::celata2007_bubble_rise_velocity(
+        radius, density, gas_density, 0.001, tension, gravity, 1, tolerance);
+    EXPECT_FALSE(short_solve.converged);
+    EXPECT_EQ(short_solve.iterations, 1);
+    EXPECT_FALSE(short_solve.within_experimental_range);
+    // The viscosity places the root at the original first bracket midpoint.
+    for (const int budget : {1, 2, 100})
+    {
+        const auto midpoint = Physics::celata2007_bubble_rise_velocity(
+            radius, density, gas_density, .015314723610823627, .072, gravity, budget, tolerance);
+        EXPECT_TRUE(midpoint.converged);
+        EXPECT_EQ(midpoint.iterations, 1);
+    }
+    EXPECT_EQ(Physics::celata2007_bubble_rise_velocity(0.0, density, gas_density, 0.001, tension).iterations, 0);
+    EXPECT_THROW(Physics::celata2007_bubble_rise_velocity(radius, density, density, 0.001, tension),
+        std::invalid_argument);
+}
+
 /** @brief Verifies that the computed bubble radius satisfies the equation of state. */
 TEST(ReactingGasPropertiesTest, BubbleRadiusSolvesEos)
 {
@@ -617,6 +759,78 @@ TEST(ReactingGasPropertiesTest, BubbleRadiusSolvesEos)
         temperature, 1.0e-8, 1.0e-2);
     EXPECT_TRUE(larger.converged);
     EXPECT_GT(larger.radius, result.radius);
+}
+
+TEST(ReactingGasPropertiesTest, BubbleRadiusAccelerationMeetsCapillaryResidual)
+{
+    constexpr auto tolerance = 8.0 * std::numeric_limits<double>::epsilon();
+    constexpr double gas_constant = 8.314462618, temperature = 300.0;
+    for (const auto radius : {1.0e-7, 1.0e-6, 1.0e-5, 1.0e-4, 1.0e-3, 1.0e-2})
+        for (const auto pressure : {1.0e2, 1.0e5, 1.0e9})
+            for (const auto tension : {0.0, 0.07, 3.0, 0.5 * pressure * radius})
+            {
+                SCOPED_TRACE(testing::Message() << radius << ", " << pressure << ", " << tension);
+                const auto lhs = [&](double r)
+                { return 4.0 * std::numbers::pi / 3.0 * (pressure * r * r * r + 2.0 * tension * r * r); };
+                const auto moles = lhs(radius) / (gas_constant * temperature);
+                const auto rhs = moles * gas_constant * temperature;
+                const auto result = Physics::solve_bubble_radius(
+                    moles, pressure, tension, gas_constant, temperature, 1.0e-12, 0.1, 100, tolerance);
+                ASSERT_TRUE(result.converged);
+                EXPECT_LE(result.iterations, 7);
+                EXPECT_NEAR(result.radius / radius, 1.0, tolerance);
+                EXPECT_NEAR(result.residual / rhs, (lhs(result.radius) - rhs) / rhs,
+                    2.0 * std::numeric_limits<double>::epsilon());
+                EXPECT_LE(std::abs(result.residual) / rhs, tolerance);
+            }
+}
+
+TEST(ReactingGasPropertiesTest, BubbleRadiusPreservesBoundsAndNonconvergence)
+{
+    constexpr double pressure = 1.0, tension = 0.5, gas_constant = 1.0, temperature = 1.0;
+    constexpr double lower = 0.5, upper = 2.0;
+    const auto moles_at = [&](double r)
+    { return 4.0 * std::numbers::pi / 3.0 * (pressure * r * r * r + 2.0 * tension * r * r); };
+    const auto solve = [&](double moles, int iterations = 100, double tolerance = 1.0e-12)
+    {
+        return Physics::solve_bubble_radius(
+            moles, pressure, tension, gas_constant, temperature, lower, upper, iterations, tolerance);
+    };
+    const auto vacant = solve(0.0);
+    EXPECT_TRUE(vacant.converged);
+    EXPECT_EQ(vacant.radius, 0.0);
+    EXPECT_EQ(vacant.iterations, 0);
+
+    const auto below = solve(moles_at(0.25));
+    const auto above = solve(moles_at(4.0));
+    EXPECT_FALSE(below.converged);
+    EXPECT_FALSE(above.converged);
+    EXPECT_EQ(below.radius, lower);
+    EXPECT_EQ(above.radius, upper);
+    EXPECT_GT(below.residual, 0.0);
+    EXPECT_LT(above.residual, 0.0);
+    EXPECT_EQ(below.iterations, 0);
+    EXPECT_EQ(above.iterations, 0);
+
+    for (const auto bound : {lower, upper})
+    {
+        SCOPED_TRACE(bound);
+        const auto inward = std::nextafter(bound, bound == lower ? upper : lower);
+        const auto result = solve(moles_at(inward));
+        ASSERT_TRUE(result.converged);
+        EXPECT_NEAR(result.radius / bound, 1.0, 1.0e-12);
+    }
+    const auto short_solve = solve(moles_at(1.0), 1);
+    EXPECT_FALSE(short_solve.converged);
+    EXPECT_EQ(short_solve.radius, 0.5 * (lower + upper));
+    EXPECT_EQ(short_solve.iterations, 1);
+    for (const int budget : {1, 2, 100})
+    {
+        const auto midpoint = solve(moles_at(0.5 * (lower + upper)), budget);
+        EXPECT_TRUE(midpoint.converged);
+        EXPECT_EQ(midpoint.iterations, 1);
+    }
+    EXPECT_FALSE(solve(moles_at(1.0), 4, -1.0).converged);
 }
 
 /** @brief Verifies expected bubble-radius trends with thermodynamic state. */
