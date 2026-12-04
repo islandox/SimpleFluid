@@ -295,19 +295,29 @@ double EqmomPopulationSchema::scaled_mass_change(std::span<const double> moles) 
 
 std::vector<double> EqmomPopulationSchema::species_moles(double scaled_mass) const
 {
-    require(std::isfinite(scaled_mass), "EQMOM species packet requires a finite mass.");
     std::vector<double> moles(d_fractions.size());
+    eqmom_coordinate_detail::species_moles(*this, scaled_mass, moles);
+    return moles;
+}
+
+void eqmom_coordinate_detail::species_moles(
+    const EqmomPopulationSchema& schema, double scaled_mass, std::span<double> moles)
+{
+    require(std::isfinite(scaled_mass), "EQMOM species packet requires a finite mass.");
     for (std::size_t s = 0; s < moles.size(); ++s)
     {
-        if (d_fractions[s] > 0 && std::abs(scaled_mass) > 0)
+        const double fraction = schema.mass_fractions()[s];
+        if (fraction > 0 && std::abs(scaled_mass) > 0)
         {
-            moles[s] = mass_product_ratio(scaled_mass, d_mass_scale, d_fractions[s], d_catalog->species()[s].molarMass);
+            moles[s] = mass_product_ratio(
+                scaled_mass, schema.mass_scale_kg(), fraction, schema.catalog().species()[s].molarMass);
             require(std::isfinite(moles[s]) && std::abs(moles[s]) > 0, "Unrepresentable EQMOM mole stock.");
         }
+        else
+            moles[s] = 0;
     }
-    require(agrees(scaled_mass_change(moles), scaled_mass, composition_tolerance),
+    require(agrees(schema.scaled_mass_change(moles), scaled_mass, composition_tolerance),
         "EQMOM moles do not reproduce the requested mass.");
-    return moles;
 }
 
 namespace

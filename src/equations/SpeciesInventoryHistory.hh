@@ -2,10 +2,16 @@
  * @brief Catalog-keyed accepted source histories and distinct physical escape traces.
  */
 #pragma once
+#include "equations/BubblePopulationKinetics.hh"
 #include "equations/ReactionMechanism.hh"
 #include "utils/CompensatedSum.hh"
+#include "utils/details/Binary64Arithmetic.hh"
+#include "utils/export_helper.hh"
 #include <array>
+#include <cmath>
+#include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace SimpleFluid::Reacting
@@ -175,3 +181,105 @@ struct State
 };
 } // namespace history_detail
 } // namespace SimpleFluid::Reacting
+
+namespace SimpleFluid::reacting_species_detail
+{
+template<class PhaseDensity, class PopulationDensity>
+SIMPLEFLUID_EQUATIONS_LOCAL Reacting::CellSpeciesState read_species_state(const Reacting::SpeciesCatalog& catalog,
+    const std::vector<std::string>& populations, double volume, PhaseDensity phase_density,
+    PopulationDensity population_density)
+{
+    using detail::binary64::product;
+    Reacting::CellSpeciesState result(catalog);
+    for (const auto& id : populations)
+        result.dispersedPopulations.push_back({id, std::vector<double>(catalog.species().size())});
+    for (std::size_t s = 0; s < catalog.species().size(); ++s)
+    {
+        const auto id = catalog.species()[s].id;
+        for (std::size_t p = 0; p < 4; ++p)
+            result.set_amount(catalog, id, static_cast<Reacting::SpeciesPhase>(p),
+                product({phase_density(s, p), volume}));
+        for (std::size_t p = 0; p < populations.size(); ++p)
+            result.set_amount(catalog, id, Reacting::SpeciesPhase::Dispersed,
+                product({population_density(s, p), volume}), populations[p]);
+    }
+    result.validate(catalog);
+    return result;
+}
+
+// Keep the views in the immutable sweep that acquired them. FieldStored cell
+// fields use the mesh-local owned prefix as their row order, including when the
+// input mesh has separate source geometry IDs or a noncontiguous global map.
+template<class Model> class SIMPLEFLUID_EQUATIONS_LOCAL OwnedSpeciesReadView
+{
+    using Field = typename Model::field_type;
+    using View = decltype(std::declval<const Field&>().owned_read_view());
+
+public:
+    OwnedSpeciesReadView(const Model& model, std::size_t owned_cells)
+        : d_catalog(model.options().reaction_mechanism->catalog()), d_populations(model.options().population_ids),
+          d_owned_cells(owned_cells)
+    {
+        if (owned_cells == 0)
+            return;
+        d_fields.reserve(d_catalog.species().size() * (4 + d_populations.size()));
+        for (const auto& species : d_catalog.species())
+        {
+            for (std::size_t p = 0; p < 4; ++p)
+                d_fields.push_back(model.species_field(species.id, static_cast<Reacting::SpeciesPhase>(p))
+                                       .owned_read_view());
+            for (const auto& population : d_populations)
+                d_fields.push_back(model.species_field(species.id, Reacting::SpeciesPhase::Dispersed, population)
+                                       .owned_read_view());
+        }
+    }
+
+    Reacting::CellSpeciesState state(std::size_t row, double volume) const
+    {
+        if (row >= d_owned_cells || !std::isfinite(volume) || volume <= 0.0)
+            throw std::invalid_argument("Species state conversion requires an owned cell and positive bulk volume.");
+        const auto stride = 4 + d_populations.size();
+        return read_species_state(d_catalog, d_populations, volume,
+            [&](std::size_t s, std::size_t p) { return d_fields[s * stride + p](row, 0); },
+            [&](std::size_t s, std::size_t p) { return d_fields[s * stride + 4 + p](row, 0); });
+    }
+
+private:
+    const Reacting::SpeciesCatalog& d_catalog;
+    const std::vector<std::string>& d_populations;
+    std::size_t d_owned_cells;
+    std::vector<View> d_fields;
+};
+
+template<class Model> class SIMPLEFLUID_EQUATIONS_LOCAL OwnedPopulationNumberReadView
+{
+    using Field = typename Model::field_type;
+    using View = decltype(std::declval<const Field&>().owned_read_view());
+
+public:
+    OwnedPopulationNumberReadView(const Model& model, std::size_t owned_cells)
+        : d_populations(model.options().population_ids)
+    {
+        if (owned_cells == 0)
+            return;
+        d_fields.reserve(d_populations.size());
+        for (const auto& population : d_populations)
+            d_fields.push_back(model.population_number_field(population).owned_read_view());
+    }
+
+    auto density(std::size_t row, std::size_t population) const { return d_fields[population](row, 0); }
+
+    std::vector<BubbleGasPhysics::PopulationNumberState> numbers(std::size_t row, double volume) const
+    {
+        std::vector<BubbleGasPhysics::PopulationNumberState> result;
+        result.reserve(d_populations.size());
+        for (std::size_t p = 0; p < d_populations.size(); ++p)
+            result.push_back({d_populations[p], detail::binary64::product({density(row, p), volume})});
+        return result;
+    }
+
+private:
+    const std::vector<std::string>& d_populations;
+    std::vector<View> d_fields;
+};
+} // namespace SimpleFluid::reacting_species_detail

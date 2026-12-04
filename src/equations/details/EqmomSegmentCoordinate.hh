@@ -28,6 +28,10 @@ inline double mass_product_ratio(double a, double b, double c, double divisor, i
     return std::scalbn(mantissa, exponent + a_exp + b_exp + c_exp - divisor_exp);
 }
 
+// The caller provides one entry per catalog species.
+SIMPLEFLUID_EQUATIONS_LOCAL void species_moles(
+    const EqmomPopulationSchema& schema, double scaled_mass, std::span<double> moles);
+
 inline void append_native_mass_product(Sum& sum, double a, double b, int unit_exponent, bool check_term_range = true)
 {
     int a_exp, b_exp;

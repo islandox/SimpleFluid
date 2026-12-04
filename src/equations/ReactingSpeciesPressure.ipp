@@ -40,10 +40,14 @@ auto ReactingGasModel<Pack, MeshType>::evaluate_liquid_volume(scalar_type pressu
         [&]
         {
             const auto& catalog = d_options.reaction_mechanism->catalog();
-            for (std::size_t owned = 0; owned < d_mesh->num_owned_cells(); ++owned)
+            const auto owned_cells = d_mesh->num_owned_cells();
+            const reacting_species_detail::OwnedSpeciesReadView species_view(*this, owned_cells);
+            const auto pressures = d_absolute_pressure.owned_read_view();
+            const auto temperatures = d_previous_temperature.owned_read_view();
+            for (std::size_t owned = 0; owned < owned_cells; ++owned)
             {
                 const auto cell = static_cast<local_ordinal_type>(owned);
-                const auto state = cell_species_state(cell);
+                const auto state = species_view.state(owned, d_mesh->cell_volume(cell));
                 std::vector<double> liquid(catalog.species().size());
                 for (std::size_t s = 0; s < liquid.size(); ++s)
                 {
@@ -56,9 +60,9 @@ auto ReactingGasModel<Pack, MeshType>::evaluate_liquid_volume(scalar_type pressu
                 if (reacting_species_detail::total(liquid) == 0)
                     continue;
                 const auto pressure = reacting_species_detail::shifted_pressure(
-                    d_absolute_pressure.value(cell), pressure_offset, d_absolute_pressure_offset);
+                    pressures(owned, 0), pressure_offset, d_absolute_pressure_offset);
                 const auto point = d_options.liquid_thermodynamics->evaluate(
-                    d_previous_temperature.value(cell), pressure, reacting_species_detail::composition(liquid));
+                    temperatures(owned, 0), pressure, reacting_species_detail::composition(liquid));
                 const auto volume = reacting_species_detail::mass(catalog, liquid) / point.density;
                 require(std::isfinite(volume) && volume > 0, "Candidate liquid EOS returned invalid volume.");
                 local += volume;
@@ -85,15 +89,19 @@ void ReactingGasModel<Pack, MeshType>::validate_species_candidate_pressure(scala
         [&]
         {
             const auto& catalog = d_options.reaction_mechanism->catalog();
-            for (std::size_t owned = 0; owned < d_mesh->num_owned_cells(); ++owned)
+            const auto owned_cells = d_mesh->num_owned_cells();
+            const reacting_species_detail::OwnedSpeciesReadView species_view(*this, owned_cells);
+            const reacting_species_detail::OwnedPopulationNumberReadView number_view(*this, owned_cells);
+            const auto temperatures = d_previous_temperature.owned_read_view();
+            for (std::size_t owned = 0; owned < owned_cells; ++owned)
             {
                 const auto cell = static_cast<local_ordinal_type>(owned);
                 const auto volume = d_mesh->cell_volume(cell);
-                const auto state = cell_species_state(cell, volume);
-                auto environment = species_environment(cell, 0, d_previous_temperature.value(cell), volume);
+                const auto state = species_view.state(owned, volume);
+                auto environment = species_environment(cell, 0, temperatures(owned, 0), volume);
                 environment.absolutePressure = reacting_species_detail::shifted_pressure(
                     environment.absolutePressure, pressure_offset, d_absolute_pressure_offset);
-                const auto numbers = cell_population_numbers(cell, volume);
+                const auto numbers = number_view.numbers(owned, volume);
                 for (std::size_t p = 0; p < numbers.size(); ++p)
                 {
                     const auto amount = reacting_species_detail::total(state.dispersedPopulations[p].amounts);

@@ -416,26 +416,19 @@ template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
 Reacting::CellSpeciesState ReactingGasModel<Pack, MeshType>::cell_species_state(
     local_ordinal_type cell, double volume) const
 {
-    using detail::binary64::product;
     using reacting_species_detail::require;
     require(species_enabled() && cell >= 0 && static_cast<std::size_t>(cell) < d_mesh->num_owned_cells() &&
                 std::isfinite(volume) && volume > 0.0,
         "Species state conversion requires an owned cell and positive bulk volume.");
     const auto& catalog = d_options.reaction_mechanism->catalog();
-    Reacting::CellSpeciesState result(catalog);
-    for (const auto& id : d_options.population_ids)
-        result.dispersedPopulations.push_back({id, std::vector<double>(catalog.species().size())});
-    for (const auto& species : catalog.species())
-    {
-        for (std::size_t phase = 0; phase < 4; ++phase)
-            result.set_amount(catalog, species.id, static_cast<Reacting::SpeciesPhase>(phase),
-                product({species_field(species.id, static_cast<Reacting::SpeciesPhase>(phase)).value(cell), volume}));
-        for (const auto& id : d_options.population_ids)
-            result.set_amount(catalog, species.id, Reacting::SpeciesPhase::Dispersed,
-                product({species_field(species.id, Reacting::SpeciesPhase::Dispersed, id).value(cell), volume}), id);
-    }
-    result.validate(catalog);
-    return result;
+    return reacting_species_detail::read_species_state(catalog, d_options.population_ids, volume,
+        [&](std::size_t s, std::size_t p)
+        { return species_field(catalog.species()[s].id, static_cast<Reacting::SpeciesPhase>(p)).value(cell); },
+        [&](std::size_t s, std::size_t p)
+        {
+            return species_field(catalog.species()[s].id, Reacting::SpeciesPhase::Dispersed,
+                d_options.population_ids[p]).value(cell);
+        });
 }
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
@@ -718,12 +711,17 @@ void ReactingGasModel<Pack, MeshType>::reconstruct_species_derived(
         [&]
         {
             const auto& catalog = d_options.reaction_mechanism->catalog();
-            for (std::size_t owned = 0; owned < d_mesh->num_owned_cells(); ++owned)
+            const auto owned_cells = d_mesh->num_owned_cells();
+            // Only species and counts are immutable here. Temperature can alias
+            // d_previous_temperature, and species_environment also reads d_alpha_l.
+            const reacting_species_detail::OwnedSpeciesReadView species_view(*this, owned_cells);
+            const reacting_species_detail::OwnedPopulationNumberReadView number_view(*this, owned_cells);
+            for (std::size_t owned = 0; owned < owned_cells; ++owned)
             {
                 const auto cell = static_cast<local_ordinal_type>(owned);
                 const double volume = volumes.empty() ? d_mesh->cell_volume(cell) : volumes[owned];
-                const auto state = cell_species_state(cell, volume);
-                const auto numbers = cell_population_numbers(cell, volume);
+                const auto state = species_view.state(owned, volume);
+                const auto numbers = number_view.numbers(owned, volume);
                 const auto environment = species_environment(cell, 0.0, temperature.value(cell), volume);
                 const auto shapes = d_options.eqmom ? std::span(&d_eqmom_shapes.at(owned), 1)
                                                      : std::span<const Reacting::EqmomCompactShapeState>{};
@@ -1067,13 +1065,15 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                 volumes.resize(d_mesh->num_owned_cells());
                 before.reserve(volumes.size());
                 beforeNumbers.reserve(volumes.size());
+                const reacting_species_detail::OwnedSpeciesReadView species_view(*this, volumes.size());
+                const reacting_species_detail::OwnedPopulationNumberReadView number_view(*this, volumes.size());
                 for (std::size_t owned = 0; owned < volumes.size(); ++owned)
                 {
                     const auto cell = static_cast<local_ordinal_type>(owned);
                     volumes[owned] = ale ? ale->new_cell_volumes()[owned] : d_mesh->cell_volume(cell);
                     const double oldVolume = ale ? oldVolumes[owned] : volumes[owned];
-                    before.push_back(cell_species_state(cell, oldVolume));
-                    beforeNumbers.push_back(cell_population_numbers(cell, oldVolume));
+                    before.push_back(species_view.state(owned, oldVolume));
+                    beforeNumbers.push_back(number_view.numbers(owned, oldVolume));
                 }
             });
         if (!d_transport_workspace)
@@ -1102,10 +1102,11 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                 [&]
                 {
                     const auto* property = property_for(id);
+                    const auto rates_view = rates.owned_read_view();
+                    const auto velocity_view = velocity.owned_read_view();
                     for (std::size_t owned = 0; owned < volumes.size(); ++owned)
                     {
-                        const auto cell = static_cast<local_ordinal_type>(owned);
-                        const double amount = detail::binary64::product({rates.value(cell), volumes[owned], dt});
+                        const double amount = detail::binary64::product({rates_view(owned, 0), volumes[owned], dt});
                         if (amount == 0.0)
                             continue;
                         require(property && property->carried_molar_enthalpy,
@@ -1115,8 +1116,8 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                         const double mass =
                             detail::binary64::product({amount, catalog.species()[catalog.index(id)].molarMass});
                         Reacting::ExternalSpeciesTransfer event{"physical boundary", id, phase, -amount, -mass, 0.0,
-                            {-mass * velocity.owned_read_view()(owned, 0), -mass * velocity.owned_read_view()(owned, 1),
-                                -mass * velocity.owned_read_view()(owned, 2)},
+                            {-mass * velocity_view(owned, 0), -mass * velocity_view(owned, 1),
+                                -mass * velocity_view(owned, 2)},
                             std::string(population)};
                         ledger.externalTransfers.push_back(event);
                         escapedMass[owned] += event.mass;
@@ -1207,10 +1208,10 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                 [&]
                 {
                     detail::CompensatedSum<double> escaped;
+                    const auto rates = escape_field.owned_read_view();
                     for (std::size_t owned = 0; owned < volumes.size(); ++owned)
                     {
-                        const auto cell = static_cast<local_ordinal_type>(owned);
-                        const double rate = escape_field.value(cell);
+                        const double rate = rates(owned, 0);
                         require(
                             std::isfinite(rate) && rate >= 0, "Population escape rate must be finite/nonnegative.");
                         escaped.append(detail::binary64::product_terms({rate, volumes[owned], dt}));
@@ -1567,10 +1568,11 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
         collective_detail::collective_local_validation(*d_mesh, "Reacting transported mixture boundary energy",
             [&]
             {
+                const reacting_species_detail::OwnedSpeciesReadView species_view(*this, volumes.size());
                 for (std::size_t owned = 0; owned < volumes.size(); ++owned)
                 {
                     const auto cell = static_cast<local_ordinal_type>(owned);
-                    const auto state = cell_species_state(cell, volumes[owned]);
+                    const auto state = species_view.state(owned, volumes[owned]);
                     const auto environment =
                         species_environment(cell, time - dt, temperature.value(cell), volumes[owned]);
                     const Reacting::ReactionContext context{catalog, state, environment};
@@ -1721,11 +1723,13 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
         collective_detail::collective_local_validation(*d_mesh, "Reacting joint species and population preview",
             [&]
             {
+                const reacting_species_detail::OwnedSpeciesReadView species_view(*this, volumes.size());
+                const reacting_species_detail::OwnedPopulationNumberReadView number_view(*this, volumes.size());
                 for (std::size_t owned = 0; owned < volumes.size(); ++owned)
                 {
                     const auto cell = static_cast<local_ordinal_type>(owned);
-                    auto state = cell_species_state(cell, volumes[owned]);
-                    auto numbers = cell_population_numbers(cell, volumes[owned]);
+                    auto state = species_view.state(owned, volumes[owned]);
+                    auto numbers = number_view.numbers(owned, volumes[owned]);
                     const auto transportedNumbers = numbers;
                     auto environment = species_environment(cell, time - dt, temperature.value(cell), volumes[owned]);
                     transportedGas[owned] = d_alpha_g.value(cell);
@@ -2165,12 +2169,13 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                             const Reacting::EqmomPopulationState start{numbers.front().number, d_eqmom_shapes[owned]};
                             auto* schedule = d_eqmom_source_schedule.empty() ? nullptr : &d_eqmom_source_schedule[owned];
                             const auto* beta_reduction = model.beta_reduction ? &*model.beta_reduction : nullptr;
+                            Reacting::eqmom_source_detail::BoussinesqSourceReceipts receipts;
                             auto result = accuracy > 0
                                 ? Reacting::eqmom_source_detail::advance_substepped(*model.schema, state, start, batch,
                                       {.relative_tolerance = accuracy, .absolute_moment_tolerance = 0.}, stage_events,
-                                      schedule, beta_reduction)
+                                      schedule, beta_reduction, false, &receipts)
                                 : Reacting::eqmom_source_detail::advance_once(
-                                      *model.schema, state, start, batch, {}, beta_reduction);
+                                      *model.schema, state, start, batch, {}, beta_reduction, false, &receipts);
                             if (!result.accepted())
                                 throw std::runtime_error("Boussinesq EQMOM population source rejected: " + result.diagnostic);
                             BubbleGasPhysics::MultispeciesPopulationPacket packet;
@@ -2188,43 +2193,17 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                                         : BubbleGasPhysics::SpeciesPhaseTransfer{
                                               id, P::Dispersed, P::Dissolved, population, {}, -amount});
                             };
-                            detail::CompensatedSum<double> lower_exits;
-                            for (const auto& record : result.replay)
-                            {
-                                populationLedger.eqmom_reduced_substeps += record->beta_reduction.has_value();
-                                const bool grouped = record->dissolved_film && record->dissolved_film->grouped_material;
-                                if (grouped)
-                                {
-                                    const auto s = catalog.index(record->dissolved_film->species);
-                                    for (const auto& group : *record->dissolved_film->grouped_material)
-                                        book_exchange(s, group.family_moles);
-                                }
-                                for (const auto& event : record->allocations)
-                                {
-                                    if (event.kind == Reacting::EqmomAllocationKind::LowerOutlet)
-                                        lower_exits += event.count;
-                                    if (grouped && (event.kind == Reacting::EqmomAllocationKind::Film ||
-                                                       event.kind == Reacting::EqmomAllocationKind::LowerOutlet))
-                                        continue;
-                                    for (std::size_t s = 0; s < event.family_mole_change.size(); ++s)
-                                    {
-                                        const double amount = event.family_mole_change[s];
-                                        if (amount == 0.)
-                                            continue;
-                                        const auto* phase = event.counterpart
-                                            ? std::get_if<Reacting::EqmomPhaseExchange>(&*event.counterpart) : nullptr;
-                                        require(phase && *phase == Reacting::EqmomPhaseExchange::Dissolved,
-                                            "Boussinesq EQMOM source transfers require a dissolved counterpart.");
-                                        book_exchange(s, amount);
-                                    }
-                                }
-                            }
-                            populationLedger.eqmom_lower_exit_count = lower_exits.value();
+                            require(receipts.dissolved_counterparts,
+                                "Boussinesq EQMOM source transfers require a dissolved counterpart.");
+                            for (const auto& exchange : receipts.exchanges)
+                                book_exchange(exchange.species, exchange.family_moles);
+                            populationLedger.eqmom_reduced_substeps += receipts.reduced_substeps;
+                            populationLedger.eqmom_lower_exit_count = receipts.lower_exit_count;
                             recordInterphase(packet);
                             state = std::move(result.endpoint->species);
                             numbers.front().number = result.endpoint->population.number;
                             d_eqmom_shapes[owned] = std::move(result.endpoint->population.shape);
-                            substeps = result.replay.size();
+                            substeps = receipts.substeps;
                             populationLedger.retries = result.refinements;
                         }
                     }
@@ -2457,12 +2436,16 @@ auto ReactingGasModel<Pack, MeshType>::evaluate_species_bubble_volume(
                 throw std::invalid_argument(
                     "Mixture volume evaluation requires initialized state and finite pressure offset.");
             const auto& catalog = d_options.reaction_mechanism->catalog();
-            for (std::size_t owned = 0; owned < d_mesh->num_owned_cells(); ++owned)
+            const auto owned_cells = d_mesh->num_owned_cells();
+            const reacting_species_detail::OwnedSpeciesReadView species_view(*this, owned_cells);
+            const reacting_species_detail::OwnedPopulationNumberReadView number_view(*this, owned_cells);
+            const auto temperature = d_previous_temperature.owned_read_view();
+            for (std::size_t owned = 0; owned < owned_cells; ++owned)
             {
                 const auto cell = static_cast<local_ordinal_type>(owned);
                 const double volume = d_mesh->cell_volume(cell);
-                const auto state = cell_species_state(cell, volume);
-                auto environment = species_environment(cell, 0.0, d_previous_temperature.value(cell), volume);
+                const auto state = species_view.state(owned, volume);
+                auto environment = species_environment(cell, 0.0, temperature(owned, 0), volume);
                 environment.absolutePressure = reacting_species_detail::shifted_pressure(
                     environment.absolutePressure, candidate_absolute_pressure_offset, d_absolute_pressure_offset);
                 // Resolved inventory is stationary in this backend, but occupies
@@ -2479,7 +2462,7 @@ auto ReactingGasModel<Pack, MeshType>::evaluate_species_bubble_volume(
                 const auto shapes = d_options.eqmom ? std::span(&d_eqmom_shapes.at(owned), 1)
                                                      : std::span<const Reacting::EqmomCompactShapeState>{};
                 const auto conditions = population_conditions(
-                    state, cell_population_numbers(cell, volume), environment, shapes);
+                    state, number_view.numbers(owned, volume), environment, shapes);
                 for (std::size_t p = 0; p < conditions.size(); ++p)
                     if (reacting_species_detail::total(state.dispersedPopulations[p].amounts) > 0.0)
                         local += reacting_species_detail::mass(catalog, state.dispersedPopulations[p].amounts) /
