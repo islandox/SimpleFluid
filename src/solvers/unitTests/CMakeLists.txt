@@ -11,6 +11,20 @@ list(FILTER TEST_SOURCES EXCLUDE REGEX
      ".*/testPlanarFreeSurfaceModelMultiRank\\.cc$")
 list(FILTER TEST_SOURCES EXCLUDE REGEX
      ".*/testDICPreconditionerMultiRank\\.cc$")
+list(FILTER TEST_SOURCES EXCLUDE REGEX ".*/testEqmomNodePreview[.]cc$")
+if(MPI_CXX_FOUND)
+  add_executable(testEqmomNodePreview testEqmomNodePreview.cc ../../equations/details/EqmomNodePreview.cc)
+  target_link_libraries(testEqmomNodePreview PRIVATE SimpleFluid::Solvers GTest::gtest Threads::Threads)
+  simplefluid_configure_test_executable(testEqmomNodePreview)
+  foreach(ranks IN ITEMS 2 4)
+    simplefluid_add_mpi_test(NAME EqmomNodePreview_${ranks}procs TARGET testEqmomNodePreview
+        PROCS ${ranks} LABELS "eqmom;collective;transaction" TIMEOUT 60)
+  endforeach()
+  simplefluid_add_mpi_test(NAME EqmomNodePreviewIdle_4procs TARGET testEqmomNodePreview
+      PROCS 4 ARGS --idle LABELS "eqmom;collective" TIMEOUT 60)
+  simplefluid_add_mpi_test(NAME EqmomNodePreview_SingleThread_2procs TARGET testEqmomNodePreview
+      PROCS 2 ARGS --single LABELS "eqmom;collective" TIMEOUT 60)
+endif()
 foreach(TEST_SRC IN LISTS TEST_SOURCES)
   get_filename_component(TEST_NAME "${TEST_SRC}" NAME_WE)
   add_executable(${TEST_NAME} "${TEST_SRC}")
@@ -1071,4 +1085,14 @@ foreach(_semi_ranks IN ITEMS 2 4)
     simplefluid_add_mpi_test(NAME SemiStructuredVolumeContinuity_${_semi_ranks}procs
         TARGET testVolumeContinuityModel PROCS ${_semi_ranks}
         LABELS "mpi;semi_structured;ale;continuity;transaction;empty_rank" TIMEOUT 120)
+endforeach()
+
+foreach(_eqmom_preview_ranks IN ITEMS 2 4)
+    set(_name EqmomPreparedPublication_${_eqmom_preview_ranks}procs)
+    simplefluid_add_mpi_test(NAME ${_name} TARGET testBoussinesqPlanarALE PROCS ${_eqmom_preview_ranks}
+        ARGS "--gtest_filter=ReactingSpeciesModelTest.PreparedPreviewPreservesPublicationOrderAndRollback"
+        LABELS "eqmom;ale;conservation;transaction" TIMEOUT 90)
+    if(TEST "${_name}")
+        set_tests_properties("${_name}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_EQMOM_TEST_FUNNELED=1;OMP_NUM_THREADS=1")
+    endif()
 endforeach()

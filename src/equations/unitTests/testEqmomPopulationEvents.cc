@@ -5,6 +5,7 @@
 #include "equations/EqmomSourceMeasure.hh"
 #include "equations/details/EqmomGaussianRule.hh"
 #include "equations/details/EqmomPopulationStepper.hh"
+#include "equations/details/EqmomPreviewTask.hh"
 #include "equations/details/EqmomSourceReceipts.hh"
 #include "equations/unitTests/EqmomCoordinateFixtures.hh"
 #include "utils/CompensatedSum.hh"
@@ -14,6 +15,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -2981,6 +2983,99 @@ TEST(EqmomPredecessorReuseTest, MatchesIndependentlyFrozenVacuumThreePrimaryBeta
                 std::ranges::equal_to{}, point, point));
         }
     }
+}
+
+TEST(EqmomPreviewTaskTest, DetachedEqualsSerial)
+{
+    namespace E = eqmom_source_detail;
+    const auto schema = std::make_shared<const EqmomPopulationSchema>(eqmom_test::r196_source_schema());
+    const auto vacuum = initial(*schema, 0., 0., {std::vector<double>(schema->total_moment_width())});
+    const auto occupied = initial(*schema, 9691967030.5506783, 1.1074265934949484e-08,
+        {{9691967030.5506783, 19834877.465351786, 42978.545175369378, 98.463953430893568,
+            .24326935313510334, 0., 0., 0., 0., 0.}});
+    const auto& capture = eqmom_test::step10_cell24420;
+    EqmomExpandedMoments raw{std::vector<double>(schema->total_moment_width())};
+    std::ranges::copy(capture.moments, raw.segment(*schema, 0).begin());
+    const auto two = initial(*schema, capture.moments.front(), capture.gas_moles, raw);
+    const EqmomExpandedMoments gamma_raw{{0., 0., 0., 0., 0., 1., .5, .3125, .234375, .205078125}};
+    const double gamma_kg = eqmom_coordinate_detail::EqmomSegmentCoordinate{*schema, 1}.segment_mass_kg(
+        gamma_raw.segment(*schema, 1));
+    const auto gamma = initial(*schema, 1., gamma_kg / schema->mixture_molar_mass_kg_per_mol(), gamma_raw);
+    const auto same_bits = [](double left, double right)
+    { return std::bit_cast<std::uint64_t>(left) == std::bit_cast<std::uint64_t>(right); };
+    const std::array cases{std::pair{&vacuum, false}, std::pair{&vacuum, true},
+        std::pair{&two, false}, std::pair{&occupied, false}, std::pair{&gamma, false}};
+    for (const auto [input, birth] : cases)
+        for (const double accuracy : {0., .02})
+        {
+            auto events = batch(*schema, 1e-5);
+            if (birth)
+                events.birth_kernels = {make_eqmom_beta_birth_for_mean_mass(
+                    *schema, 1123580636038866.8, 2.2767777218502192e-21,
+                    {EqmomBetaBirthWidthBasis::FractionOfNearestEndpointDistance, .01}, EqmomPhaseExchange::Dissolved)};
+            const E::StageEvents stages = [events](const CellSpeciesState&, double, double) { return events; };
+            E::EqmomPreviewTask task{schema, input->species, input->population, events, stages,
+                E::SubstepSchedule{}, EqmomBetaReductionPolicy::qualification(), accuracy};
+            auto serial_schedule = *task.schedule;
+            E::BoussinesqSourceReceipts receipts;
+            const auto serial = accuracy > 0
+                ? E::advance_substepped(*schema, input->species, input->population, events,
+                      {.relative_tolerance = accuracy, .absolute_moment_tolerance = 0.}, stages,
+                      &serial_schedule, &*task.reduction, false, &receipts)
+                : E::advance_once(*schema, input->species, input->population, events, {}, &*task.reduction,
+                      false, &receipts);
+            ASSERT_TRUE(serial.accepted()) << serial.diagnostic;
+            const auto result = E::evaluate_eqmom_preview(task);
+            EXPECT_TRUE(std::ranges::equal(result.advance.endpoint->moments.moments,
+                serial.endpoint->moments.moments, same_bits));
+            const auto& a = result.advance.endpoint->population;
+            const auto& b = serial.endpoint->population;
+            EXPECT_EQ(a.number, b.number);
+            EXPECT_TRUE(std::ranges::equal(a.shape.extra_scalars, b.shape.extra_scalars, same_bits));
+            EXPECT_EQ(a.shape.omitted_count_segment, b.shape.omitted_count_segment);
+            EXPECT_EQ(a.shape.omitted_mass_moment_segment, b.shape.omitted_mass_moment_segment);
+            EXPECT_TRUE(std::ranges::equal(result.advance.endpoint->species.amounts,
+                serial.endpoint->species.amounts, same_bits));
+            EXPECT_EQ(mass(*schema, *result.advance.endpoint), mass(*schema, *serial.endpoint));
+            EXPECT_EQ(result.receipts.exchanges, receipts.exchanges);
+            EXPECT_EQ(result.receipts.lower_exit_count, receipts.lower_exit_count);
+            EXPECT_EQ(result.receipts.substeps, receipts.substeps);
+            EXPECT_EQ(result.receipts.reduced_substeps, receipts.reduced_substeps);
+            EXPECT_EQ(*task.schedule, serial_schedule);
+        }
+}
+
+TEST(EqmomPreviewTaskTest, DetachedFilmRetainsGrossRoutesAndNativeStocks)
+{
+    namespace E = eqmom_source_detail;
+    const auto schema = std::make_shared<const EqmomPopulationSchema>(make_family({1., 2., inf}, {1, 1}, {}, 3));
+    auto pre = slab(*schema, 1., 2.);
+    pre.species.set_amount(schema->catalog(), 7, Phase::Dissolved, 8.);
+    auto events = batch(*schema, 1.);
+    events.lower_outlet = EqmomPhaseExchange::Dissolved;
+    events.film = EqmomImplicitFilm{7, 1., [](const EqmomSecondaryPoint& point, std::uint32_t)
+    {
+        constexpr double solved = 8. + 313. / 2304.;
+        const double x = point.local_coordinate;
+        const double change = (2. / 3.) * (x - 3. / 8.) * (7. / 8. - x);
+        return EqmomFilmValues{1., 1., solved - change};
+    }};
+    E::EqmomPreviewTask task{schema, pre.species, pre.population, events, {}, {}, {}, 0.};
+    E::BoussinesqSourceReceipts receipts;
+    const auto ordinary = E::advance_once(*schema, pre.species, pre.population, events, {}, nullptr, false, &receipts);
+    ASSERT_TRUE(ordinary.accepted()) << ordinary.diagnostic;
+    const auto detached = E::evaluate_eqmom_preview(task);
+    ASSERT_TRUE(detached.advance.endpoint);
+    EXPECT_EQ(detached.advance.endpoint->moments.moments, ordinary.endpoint->moments.moments);
+    EXPECT_EQ(detached.receipts.exchanges, receipts.exchanges);
+    ASSERT_EQ(detached.receipts.exchanges.size(), 3u);
+    constexpr std::array moles{1. / 72., -13. / 768., -17. / 128.};
+    for (std::size_t i = 0; i < moles.size(); ++i)
+        near_source(detached.receipts.exchanges[i].family_moles, moles[i], 2e-11);
+    near_source(detached.advance.endpoint->population.number, 7. / 8., source_roundoff);
+    near_source(mass(*schema, *detached.advance.endpoint) +
+            detached.advance.endpoint->species.amount(schema->catalog(), 7, Phase::Dissolved),
+        9.5, 8 * std::numeric_limits<double>::epsilon());
 }
 
 } // namespace

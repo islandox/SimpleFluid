@@ -79,3 +79,40 @@ The v3 qualification fixtures cover fixed cubic-coordinate birth and reduction s
 ---
 
 **Related Contracts:** [QBMM/EQMOM Kernel](qbmm_kernel.md) · [Restart & Reporting](qbmm_restart_and_reporting.md) · [Low-Mach Reacting Flow](low_mach_reacting_flow.md) · [QBMM Qualification](../verification/qbmm_qualification.md)
+
+## Shared-node EQMOM source previews
+
+`SIMPLEFLUID_EQMOM_NODE_MODE=off|sleep|threads` selects the private execution
+policy for the native Boussinesq planar-ALE source preview. The default is
+`off`. `sleep` runs the enrolled calculation on its owner thread and uses a
+sleep-backed parent failure reduction. `threads` also assigns physical cores
+to the active owners on each node. The policy requires a matching prepared
+heat and chemistry package, its original EOS and mechanism identities, and
+MPI initialized on the calling thread with at least `MPI_THREAD_FUNNELED`.
+Unsupported packages use the original path.
+
+Set `SIMPLEFLUID_EQMOM_NODE_CORE_CAP` to the per-node physical core limit.
+For broader launcher bindings, `SIMPLEFLUID_EQMOM_NODE_CPUS` takes the
+job-authorized Linux OS CPU list, for example `0-11` for six SMT2 cores.
+Without an explicit list, the lease is limited to the union of disjoint
+single-core bindings in the participating communicator. Linux topology and
+the common effective cgroup allocation constrain the grant. An unavailable
+grant selects serial work with the sleep fence. A wholly vacant preview
+requires no node setup, helpers, or affinity changes.
+
+The owner snapshots heat and viscosity, performs chemistry and builds the
+root batch. A worker takes one detached cell at a time with its own native
+stocks, stage events, and tentative dyadic schedule. The owner books the
+individual exchanges in owned order and swaps accepted schedules after
+publication. Workers use the owner's floating-point controls and never call
+MPI or access solver fields. The step restores affinities after each wave
+and explicitly closes the helper pool and node communicator on acceptance
+or coherent rejection. Core assignments are static during a preview.
+
+The Linux fence can use a process-shared 32-bit futex as a local arrival
+hint. MPI still supplies completion and failure status. A 100 ms watchdog
+services MPI while another local owner computes. Portable polling sleeps
+for 8–50 µs during remaining MPI waits. Set
+`SIMPLEFLUID_EQMOM_NODE_DISABLE_FUTEX=1` to measure portable polling and
+`SIMPLEFLUID_EQMOM_NODE_TRACE=1` to record lane allocation and fence wall
+and thread CPU time.

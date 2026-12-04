@@ -6,8 +6,11 @@
 #include "equations/details/BoussinesqEqmomGeometry.hh"
 #include "equations/details/BoussinesqEqmomReduction.hh"
 #include "equations/details/EqmomPopulationStepper.hh"
+#include "equations/details/EqmomNodePreview.hh"
+#include "equations/details/EqmomPreviewTask.hh"
 #include "geometry/MeshConcepts.hh"
 #include "utils/details/Binary64Arithmetic.hh"
+#include <atomic>
 #include <bit>
 #include <utility>
 
@@ -1709,24 +1712,168 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
         std::vector<Reacting::CellSpeciesState> candidates;
         std::vector<Reacting::ReactionLocalReceipt> chemical_receipts;
         std::vector<std::vector<BubbleGasPhysics::PopulationNumberState>> candidateNumbers;
-        std::vector<double> transportedGas(volumes.size()), transportedMaterial(volumes.size());
-        d_species_source_ledgers.resize(volumes.size());
-        d_species_population_ledgers.resize(volumes.size());
-        if (d_options.bouss_reference)
-            d_bouss_receipts.resize(volumes.size());
+        std::vector<double> transportedGas, transportedMaterial;
         collective_detail::collective_local_validation(*d_mesh, "Reacting history scratch",
             [&]
             {
                 interphase_step.resize(catalog.species().size() * (4 + d_options.population_ids.size()));
                 chemical_receipts.resize(volumes.size());
+                transportedGas.resize(volumes.size());
+                transportedMaterial.resize(volumes.size());
+                d_species_source_ledgers.resize(volumes.size());
+                d_species_population_ledgers.resize(volumes.size());
+                if (d_options.bouss_reference)
+                    d_bouss_receipts.resize(volumes.size());
             });
-        collective_detail::collective_local_validation(*d_mesh, "Reacting joint species and population preview",
-            [&]
+        namespace Eqmom = Reacting::eqmom_source_detail;
+        const auto* event_capability = eqmom ? d_options.eqmom->events.template target<Eqmom::PreparedEqmomEventsV1>()
+                                             : nullptr;
+        Eqmom::EqmomNodePreview* node = nullptr;
+        if constexpr (std::same_as<Pack, DefaultTpetraTypes> && std::same_as<MeshType, MeshHandle<Pack>>)
+            node = Eqmom::EqmomNodePreview::current(this);
+        const bool prepared = node && node->permits(Eqmom::admits_prepared_eqmom(d_options, event_capability));
+
+        struct SourceJob
+        {
+            std::size_t owned;
+            Eqmom::EqmomPreviewTask task;
+            std::vector<BubbleGasPhysics::PopulationNumberState> numbers;
+            Reacting::SpeciesSourceLedger ledger;
+            std::vector<detail::CompensatedSum<double>> changes;
+            Eqmom::EqmomPreviewResult result;
+            std::exception_ptr failure;
+        };
+        std::vector<SourceJob> jobs;
+        std::vector<std::uint64_t> weights;
+        std::size_t visiting = volumes.size();
+        const auto recordInterphase = [&](const auto& packet)
+        {
+            // Only accepted packets enter gross interphase histories. Rejected retries
+            // cannot debit donors or increment diagnostic events.
+            for (const auto& transfer : packet.transfers)
             {
+                const auto donor = species_compartment_index(
+                    transfer.species, transfer.donor, transfer.donorPopulation);
+                const auto receiver = species_compartment_index(
+                    transfer.species, transfer.receiver, transfer.receiverPopulation);
+                interphase_step[donor].source_change += -transfer.moles;
+                interphase_step[receiver].source_change += transfer.moles;
+                const auto s = catalog.index(transfer.species);
+                const bool donor_gas = transfer.donor != P::Liquid;
+                const bool receiver_gas = transfer.receiver != P::Liquid;
+                const bool donor_solution =
+                    transfer.donor == P::Liquid || transfer.donor == P::Dissolved;
+                const bool receiver_solution =
+                    transfer.receiver == P::Liquid || transfer.receiver == P::Dissolved;
+                if (donor_gas != receiver_gas)
+                    interphase_step[s].gas_subset_source += receiver_gas ? transfer.moles : -transfer.moles;
+                if (donor_solution != receiver_solution)
+                    interphase_step[s].solution_subset_source +=
+                        receiver_solution ? transfer.moles : -transfer.moles;
+                interphase_step[donor].amount[Reacting::history_detail::InterphaseOutflow] +=
+                    transfer.moles;
+                interphase_step[receiver].amount[Reacting::history_detail::InterphaseInflow] +=
+                    transfer.moles;
+            }
+        };
+        const auto apply_eqmom = [&](std::size_t owned, auto& state, auto& numbers,
+                                     auto& populationLedger, auto& changes, std::size_t& substeps,
+                                     const auto& receipts, auto& result)
+        {
+            BubbleGasPhysics::MultispeciesPopulationPacket packet;
+            const std::string& population = d_options.population_ids.front();
+            const auto book_exchange = [&](std::size_t s, double amount)
+            {
+                if (amount == 0.)
+                    return;
+                const auto id = catalog.species()[s].id;
+                changes[species_compartment_index(id, P::Dissolved, {})] += -amount;
+                changes[species_compartment_index(id, P::Dispersed, population)] += amount;
+                packet.transfers.push_back(amount > 0.
+                        ? BubbleGasPhysics::SpeciesPhaseTransfer{
+                              id, P::Dissolved, P::Dispersed, {}, population, amount}
+                        : BubbleGasPhysics::SpeciesPhaseTransfer{
+                              id, P::Dispersed, P::Dissolved, population, {}, -amount});
+            };
+            require(receipts.dissolved_counterparts,
+                "Boussinesq EQMOM source transfers require a dissolved counterpart.");
+            for (const auto& exchange : receipts.exchanges)
+                book_exchange(exchange.species, exchange.family_moles);
+            populationLedger.eqmom_reduced_substeps += receipts.reduced_substeps;
+            populationLedger.eqmom_lower_exit_count = receipts.lower_exit_count;
+            recordInterphase(packet);
+            state = std::move(result.endpoint->species);
+            numbers.front().number = result.endpoint->population.number;
+            d_eqmom_shapes[owned] = std::move(result.endpoint->population.shape);
+            substeps = receipts.substeps;
+            populationLedger.retries = result.refinements;
+        };
+        const auto finalize_cell = [&](std::size_t owned, auto& state, auto& numbers,
+                                       auto& populationLedger, const auto& changes, std::size_t substeps,
+                                       const auto& bouss, bool detached)
+        {
+            std::size_t i = 0;
+            for (auto& value : populationLedger.chemicalChange.amounts)
+                value = narrow(changes[i++].value());
+            for (auto& population : populationLedger.chemicalChange.dispersedPopulations)
+                for (auto& value : population.amounts)
+                    value = narrow(changes[i++].value());
+            if (bouss)
+                for (const auto& transfer : bouss->transfers)
+                {
+                    const auto add = [&](P phase, std::string_view population, double change)
+                    {
+                        const auto species = catalog.index(transfer.species);
+                        double* target = nullptr;
+                        if (population.empty())
+                            target = &populationLedger.chemicalChange
+                                          .amounts[static_cast<std::size_t>(phase) * catalog.species().size() +
+                                                   species];
+                        else
+                        {
+                            const auto p =
+                                std::ranges::find(populationLedger.chemicalChange.dispersedPopulations,
+                                    population, &Reacting::SpeciesPopulationState::id);
+                            require(p != populationLedger.chemicalChange.dispersedPopulations.end(),
+                                "Vapor phase receipt names an absent population.");
+                            target = &p->amounts[species];
+                        }
+                        detail::CompensatedSum<double> amount;
+                        amount += *target;
+                        amount += change;
+                        *target = narrow(amount.value());
+                    };
+                    add(transfer.donor, transfer.donorPopulation, -transfer.moles);
+                    add(transfer.receiver, transfer.receiverPopulation, transfer.moles);
+                }
+            populationLedger.substeps = substeps;
+            d_species_population_ledgers[owned] = std::move(populationLedger);
+            if (detached)
+            {
+                candidates[owned] = std::move(state);
+                candidateNumbers[owned] = std::move(numbers);
+            }
+            else
+            {
+                candidates.push_back(std::move(state));
+                candidateNumbers.push_back(std::move(numbers));
+            }
+            d_species_escape_ledgers[owned].externalMass = narrow(escapedMass[owned].value());
+            d_species_escape_ledgers[owned].transferEnergy = narrow(escapedEnergy[owned].value());
+        };
+        const auto visit =
+            [&](bool detached)
+            {
+                if (detached)
+                {
+                    candidates.resize(volumes.size());
+                    candidateNumbers.resize(volumes.size());
+                }
                 const reacting_species_detail::OwnedSpeciesReadView species_view(*this, volumes.size());
                 const reacting_species_detail::OwnedPopulationNumberReadView number_view(*this, volumes.size());
                 for (std::size_t owned = 0; owned < volumes.size(); ++owned)
                 {
+                    visiting = owned;
                     const auto cell = static_cast<local_ordinal_type>(owned);
                     auto state = species_view.state(owned, volumes[owned]);
                     auto numbers = number_view.numbers(owned, volumes[owned]);
@@ -1957,36 +2104,6 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                             : BubbleGasPhysics::advance_multispecies_population_exchange(
                                   catalog, stageState, stageNumbers, stageEnvironment, packet);
                     };
-                    const auto recordInterphase = [&](const auto& packet)
-                    {
-                        // Only accepted packets enter gross interphase histories. Rejected retries
-                        // cannot debit donors or increment diagnostic events.
-                        for (const auto& transfer : packet.transfers)
-                        {
-                            const auto donor = species_compartment_index(
-                                transfer.species, transfer.donor, transfer.donorPopulation);
-                            const auto receiver = species_compartment_index(
-                                transfer.species, transfer.receiver, transfer.receiverPopulation);
-                            interphase_step[donor].source_change += -transfer.moles;
-                            interphase_step[receiver].source_change += transfer.moles;
-                            const auto s = catalog.index(transfer.species);
-                            const bool donor_gas = transfer.donor != P::Liquid;
-                            const bool receiver_gas = transfer.receiver != P::Liquid;
-                            const bool donor_solution =
-                                transfer.donor == P::Liquid || transfer.donor == P::Dissolved;
-                            const bool receiver_solution =
-                                transfer.receiver == P::Liquid || transfer.receiver == P::Dissolved;
-                            if (donor_gas != receiver_gas)
-                                interphase_step[s].gas_subset_source += receiver_gas ? transfer.moles : -transfer.moles;
-                            if (donor_solution != receiver_solution)
-                                interphase_step[s].solution_subset_source +=
-                                    receiver_solution ? transfer.moles : -transfer.moles;
-                            interphase_step[donor].amount[Reacting::history_detail::InterphaseOutflow] +=
-                                transfer.moles;
-                            interphase_step[receiver].amount[Reacting::history_detail::InterphaseInflow] +=
-                                transfer.moles;
-                        }
-                    };
                     const auto accuracy = d_options.population_substep_relative_tolerance;
                     std::size_t substeps = 0;
                     const auto hasEvents = [](const auto& packet)
@@ -2158,16 +2275,41 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                             return model.events({catalog, stocks, stage_environment}, step, liquid_density,
                                 material.dynamic_viscosity.value(cell));
                         };
-                        auto batch = stage_events(state, environment.time, dt);
+                        Eqmom::StageEvents stages;
+                        if (detached)
+                            stages = Eqmom::prepare_eqmom_stages(event_capability->liquid, environment,
+                                material.dynamic_viscosity.value(cell),
+                                event_capability->prepare({catalog, state, environment}));
+                        auto batch = detached ? stages(state, environment.time, dt)
+                                              : stage_events(state, environment.time, dt);
                         batch.family_fingerprint = model.schema->fingerprint();
                         batch.step_id = d_species_event_receipt.revision;
                         batch.start_time_s = environment.time;
                         batch.duration_s = dt;
                         batch.bulk_volume_m3 = volume;
-                        if (numbers.front().number > 0 || !batch.birth_atoms.empty() || !batch.birth_kernels.empty())
+                        if (Eqmom::active_eqmom_source(numbers.front().number, batch))
                         {
                             const Reacting::EqmomPopulationState start{numbers.front().number, d_eqmom_shapes[owned]};
                             auto* schedule = d_eqmom_source_schedule.empty() ? nullptr : &d_eqmom_source_schedule[owned];
+                            if (detached)
+                            {
+                                const auto count = schedule ? schedule->leaves.size() : 0;
+                                weights.push_back(std::max<std::size_t>(1, count));
+                                try
+                                {
+                                    jobs.push_back({owned,
+                                        {model.schema, std::move(state), start, std::move(batch), std::move(stages),
+                                            schedule ? std::optional{*schedule} : std::nullopt,
+                                            model.beta_reduction, accuracy},
+                                        std::move(numbers), std::move(populationLedger), std::move(changes), {}, {}});
+                                }
+                                catch (...)
+                                {
+                                    weights.pop_back();
+                                    throw;
+                                }
+                                continue;
+                            }
                             const auto* beta_reduction = model.beta_reduction ? &*model.beta_reduction : nullptr;
                             Reacting::eqmom_source_detail::BoussinesqSourceReceipts receipts;
                             auto result = accuracy > 0
@@ -2178,33 +2320,7 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                                       *model.schema, state, start, batch, {}, beta_reduction, false, &receipts);
                             if (!result.accepted())
                                 throw std::runtime_error("Boussinesq EQMOM population source rejected: " + result.diagnostic);
-                            BubbleGasPhysics::MultispeciesPopulationPacket packet;
-                            const std::string& population = d_options.population_ids.front();
-                            const auto book_exchange = [&](std::size_t s, double amount)
-                            {
-                                if (amount == 0.)
-                                    return;
-                                const auto id = catalog.species()[s].id;
-                                changes[species_compartment_index(id, P::Dissolved, {})] += -amount;
-                                changes[species_compartment_index(id, P::Dispersed, population)] += amount;
-                                packet.transfers.push_back(amount > 0.
-                                        ? BubbleGasPhysics::SpeciesPhaseTransfer{
-                                              id, P::Dissolved, P::Dispersed, {}, population, amount}
-                                        : BubbleGasPhysics::SpeciesPhaseTransfer{
-                                              id, P::Dispersed, P::Dissolved, population, {}, -amount});
-                            };
-                            require(receipts.dissolved_counterparts,
-                                "Boussinesq EQMOM source transfers require a dissolved counterpart.");
-                            for (const auto& exchange : receipts.exchanges)
-                                book_exchange(exchange.species, exchange.family_moles);
-                            populationLedger.eqmom_reduced_substeps += receipts.reduced_substeps;
-                            populationLedger.eqmom_lower_exit_count = receipts.lower_exit_count;
-                            recordInterphase(packet);
-                            state = std::move(result.endpoint->species);
-                            numbers.front().number = result.endpoint->population.number;
-                            d_eqmom_shapes[owned] = std::move(result.endpoint->population.shape);
-                            substeps = receipts.substeps;
-                            populationLedger.retries = result.refinements;
+                            apply_eqmom(owned, state, numbers, populationLedger, changes, substeps, receipts, result);
                         }
                     }
                     else if (accuracy > 0)
@@ -2282,48 +2398,79 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                             }
                         }
                     }
-                    std::size_t i = 0;
-                    for (auto& value : populationLedger.chemicalChange.amounts)
-                        value = narrow(changes[i++].value());
-                    for (auto& population : populationLedger.chemicalChange.dispersedPopulations)
-                        for (auto& value : population.amounts)
-                            value = narrow(changes[i++].value());
-                    if (bouss)
-                        for (const auto& transfer : bouss->transfers)
-                        {
-                            const auto add = [&](P phase, std::string_view population, double change)
-                            {
-                                const auto species = catalog.index(transfer.species);
-                                double* target = nullptr;
-                                if (population.empty())
-                                    target = &populationLedger.chemicalChange
-                                                  .amounts[static_cast<std::size_t>(phase) * catalog.species().size() +
-                                                           species];
-                                else
-                                {
-                                    const auto p =
-                                        std::ranges::find(populationLedger.chemicalChange.dispersedPopulations,
-                                            population, &Reacting::SpeciesPopulationState::id);
-                                    require(p != populationLedger.chemicalChange.dispersedPopulations.end(),
-                                        "Vapor phase receipt names an absent population.");
-                                    target = &p->amounts[species];
-                                }
-                                detail::CompensatedSum<double> amount;
-                                amount += *target;
-                                amount += change;
-                                *target = narrow(amount.value());
-                            };
-                            add(transfer.donor, transfer.donorPopulation, -transfer.moles);
-                            add(transfer.receiver, transfer.receiverPopulation, transfer.moles);
-                        }
-                    populationLedger.substeps = substeps;
-                    d_species_population_ledgers[owned] = std::move(populationLedger);
-                    candidates.push_back(std::move(state));
-                    candidateNumbers.push_back(std::move(numbers));
-                    d_species_escape_ledgers[owned].externalMass = narrow(escapedMass[owned].value());
-                    d_species_escape_ledgers[owned].transferEnergy = narrow(escapedEnergy[owned].value());
+                    finalize_cell(owned, state, numbers, populationLedger, changes, substeps, bouss, detached);
+                }
+            };
+        const auto report_failure = [&]() noexcept
+        {
+            if (event_capability && event_capability->report_failure && visiting < volumes.size())
+                try { event_capability->report_failure(visiting); }
+                catch (...) {}
+        };
+        if (prepared)
+        {
+            std::exception_ptr failure;
+            try { visit(true); }
+            catch (...) { failure = std::current_exception(); }
+
+            std::atomic<std::size_t> cutoff{jobs.size()};
+            node->run(weights, [&](std::size_t index) noexcept
+            {
+                if (index >= cutoff.load(std::memory_order_relaxed))
+                    return;
+                auto& job = jobs[index];
+                try { job.result = Eqmom::evaluate_eqmom_preview(job.task); }
+                catch (...)
+                {
+                    job.failure = std::current_exception();
+                    auto limit = cutoff.load(std::memory_order_relaxed);
+                    while (index < limit && !cutoff.compare_exchange_weak(limit, index, std::memory_order_relaxed))
+                    {
+                    }
                 }
             });
+
+            // Preparation can fail after a lower ordinal was admitted. Fold
+            // those jobs first, including owner-side post-source validation.
+            const auto prepared_ordinal = visiting;
+            bool job_failed = false;
+            for (auto& job : jobs)
+            {
+                visiting = job.owned;
+                try
+                {
+                    if (job.failure)
+                        std::rethrow_exception(job.failure);
+                    std::size_t substeps = 0;
+                    apply_eqmom(job.owned, job.task.stocks, job.numbers, job.ledger, job.changes,
+                        substeps, job.result.receipts, job.result.advance);
+                    finalize_cell(job.owned, job.task.stocks, job.numbers, job.ledger, job.changes,
+                        substeps, std::optional<Reacting::BoussSourceAdvance>{}, true);
+                }
+                catch (...)
+                {
+                    failure = std::current_exception();
+                    job_failed = true;
+                    break;
+                }
+            }
+            if (!job_failed)
+                visiting = prepared_ordinal;
+            if (failure)
+                report_failure();
+            node->finish(failure);
+        }
+        else
+            collective_detail::collective_local_validation(*d_mesh, "Reacting joint species and population preview",
+                [&]
+                {
+                    try { visit(false); }
+                    catch (...)
+                    {
+                        report_failure();
+                        throw;
+                    }
+                });
         collective_detail::collective_local_validation(*d_mesh, "Reacting species field publication", [&]
         {
             publish_species_states(candidates, volumes);
@@ -2415,6 +2562,9 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
         d_liquid_transport_volume_receipt.event = d_species_event_receipt;
         number_escape.event = d_species_event_receipt;
         d_population_escape_receipt = std::move(number_escape);
+        for (auto& job : jobs)
+            if (job.task.schedule)
+                d_eqmom_source_schedule[job.owned].leaves.swap(job.task.schedule->leaves);
     }
     catch (...)
     {
