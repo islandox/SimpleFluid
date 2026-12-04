@@ -197,12 +197,14 @@ struct Panel
     [[nodiscard]] MeasureNode evaluate(double t) const
     {
         double jacobian = 1.;
+        double distance = 0., distance_squared = 0.;
         if (cluster_upper)
         {
             // A sliding cut through a zero-origin cubic right donor opens
             // as (hi-x)^(1/3).
-            const double distance = 1 - t;
-            t = std::fma(-distance * distance, distance, 1.);
+            distance = 1 - t;
+            distance_squared = distance * distance;
+            t = std::fma(-distance_squared, distance, 1.);
             jacobian = 3 * distance * distance;
         }
         if (!std::isfinite(hi))
@@ -213,8 +215,17 @@ struct Panel
                 throw std::invalid_argument("Unrepresentable EQMOM tail quadrature node.");
             return {x, kernel.weighted_pdf(x, tail_scale / (remaining * remaining)) * jacobian};
         }
-        const double x = std::fma(hi - lo, t, lo);
-        return {x, kernel.weighted_pdf(x, hi - lo) * jacobian};
+        const double length = hi - lo;
+        const double x = std::fma(length, t, lo);
+        if (kernel.beta && lo >= .5)
+        {
+            // Both endpoint complements are exact here. Form the small
+            // distance before rounding the abscissa back to the x coordinate.
+            const double u = cluster_upper ? std::fma(length, distance_squared * distance, 1 - hi)
+                                           : std::fma(-length, t, 1 - lo);
+            return {x, boost::math::ibeta_derivative(kernel.b, kernel.a, u, Binary64{}) * length * jacobian};
+        }
+        return {x, kernel.weighted_pdf(x, length) * jacobian};
     }
 };
 
