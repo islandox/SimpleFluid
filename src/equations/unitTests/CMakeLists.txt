@@ -36,6 +36,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       ../EqmomPopulationSchema.cc
       ../EqmomBetaReduction.cc
       ../EqmomInversion.cc
+      ../details/EqmomPreviewTask.cc
       ../details/EqmomCenteredInversion.cc
       ../details/EqmomSegmentCoordinate.cc)
   endif()

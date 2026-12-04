@@ -10,6 +10,7 @@
 #include "equations/BoussinesqEqmomOptions.hh"
 #include "equations/details/BoussinesqEqmomReduction.hh"
 #include "equations/details/EqmomPopulationStepper.hh"
+#include "equations/details/EqmomNodePreview.hh"
 #include "solvers/details/ALESpeciesSnapshot.hh"
 #include "solvers/details/ALESpeciesVisit.hh"
 #include "solvers/details/LowMachEqmomFacade.hh"
@@ -1517,6 +1518,25 @@ template<TpetraTypePack Pack> void MultiphysicsSolverCoupler<Pack>::step_planar_
     }
 
     PlanarALEStep transaction(*this);
+    if constexpr (std::same_as<Pack, DefaultTpetraTypes>)
+    {
+        if (d_reacting_gas_model && d_reacting_gas_model->options().eqmom)
+        {
+            Reacting::eqmom_source_detail::EqmomNodePreview preview(
+                d_solver->d_mesh->owned_cell_map()->getComm(), d_reacting_gas_model.get());
+            try
+            {
+                transaction.run();
+            }
+            catch (...)
+            {
+                preview.close_collectively();
+                throw;
+            }
+            preview.close_collectively();
+            return;
+        }
+    }
     transaction.run();
 }
 

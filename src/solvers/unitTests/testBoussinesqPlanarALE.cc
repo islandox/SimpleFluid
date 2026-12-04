@@ -12,6 +12,10 @@
 #include "ReactingMixtureTestSupport.hh"
 #include "SurfaceGasFixtureSupport.hh"
 #include "equations/BoussinesqEqmomOptions.hh"
+#include "equations/details/PreparedEqmomEvents.hh"
+#include <chrono>
+#include <thread>
+#include "geometry/MeshReorderingFactory.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "geometry/mesh/OrthogonalCylindrial3D.hh"
 #include "geometry/mesh/SemiStructuredXY_Z.hh"
@@ -75,7 +79,39 @@ using Source = SimpleFluid::VolumetricScalarSource<Pack, Handle>;
 using Coupling = SimpleFluid::PressureVelocityCoupling;
 namespace SurfaceGas = SimpleFluid::Testing::SurfaceGas;
 
-testing::Environment* const kokkos_environment = testing::AddGlobalTestEnvironment(new utils_test::KokkosEnvironment);
+class PlanarALETestEnvironment : public utils_test::KokkosEnvironment
+{
+public:
+    void SetUp() override
+    {
+#ifdef HAVE_TEUCHOS_MPI
+        int initialized = 0;
+        MPI_Initialized(&initialized);
+        if (!initialized && std::getenv("SIMPLEFLUID_EQMOM_TEST_FUNNELED"))
+        {
+            utils_test::configure_openmpi_local_test_backend();
+            int level = MPI_THREAD_SINGLE;
+            ASSERT_EQ(MPI_Init_thread(nullptr, nullptr, MPI_THREAD_FUNNELED, &level), MPI_SUCCESS);
+            owns_mpi_ = true;
+            ASSERT_GE(level, MPI_THREAD_FUNNELED);
+        }
+#endif
+        utils_test::KokkosEnvironment::SetUp();
+    }
+
+    void TearDown() override
+    {
+        utils_test::KokkosEnvironment::TearDown();
+#ifdef HAVE_TEUCHOS_MPI
+        if (owns_mpi_)
+            MPI_Finalize();
+#endif
+    }
+
+private:
+    bool owns_mpi_ = false;
+};
+testing::Environment* const kokkos_environment = testing::AddGlobalTestEnvironment(new PlanarALETestEnvironment);
 
 /** Build a unit-area, two-cell vertical column on the default communicator. */
 SimpleFluid::SP<Handle> make_column()
@@ -3421,13 +3457,24 @@ double global_mass(const Model& model)
     Teuchos::reduceAll(*field.mesh().owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, 1, &local, &global);
     return global;
 }
-ConfiguredCase make_with_settings(const SimpleFluid::ReactingGasOptions& settings, int maximum_correctors)
+ConfiguredCase make_with_settings(
+    const SimpleFluid::ReactingGasOptions& settings, int maximum_correctors, std::size_t cells = 2, bool reordered = false)
 {
     Handle::DistributionOptions distribution;
     distribution.allow_empty_partitions = true;
+    std::vector<double> edges(cells + 1);
+    for (std::size_t i = 0; i <= cells; ++i)
+        edges[i] = static_cast<double>(i) / static_cast<double>(cells);
     auto geometry = std::make_shared<SimpleFluid::Meshes::OrthogonalCartesian3D>(
-        SimpleFluid::Vec3D<SimpleFluid::ArrReal>{{{0., 1.}, {0., 1.}, {0., .5, 1.}}});
+        SimpleFluid::Vec3D<SimpleFluid::ArrReal>{{{0., 1.}, {0., 1.}, edges}});
     auto grid = std::make_shared<Handle>(std::move(geometry), distribution);
+    if (reordered)
+    {
+        auto layout = SimpleFluid::MeshReorderingFactory<Pack>::selected_cells_first(std::move(grid),
+            [](auto geometry_id, const auto&) { return geometry_id % 2 != 0; });
+        grid = std::const_pointer_cast<Handle>(std::move(layout.mesh));
+    }
+
     // Resolve the small bubble displacement against the much larger finite liquid inventory.
     // Physical convergence/conservation tolerances retain the common fixture's original values.
     SimpleFluid::LinearSolverOptions linear;
@@ -4190,6 +4237,142 @@ TEST(BoussinesqSpeciesPlanarALETest, EqmomMassTargetedNucleationUsesTheActualCel
         EXPECT_LT(primary.local_mean, .5);
         EXPECT_NEAR(primary.width / primary.local_mean, .01, 2e-10);
     }
+}
+
+TEST(ReactingSpeciesModelTest, PreparedPreviewPreservesPublicationOrderAndRollback)
+{
+    namespace M = SimpleFluid::Testing::ReactingMixture;
+    namespace R = SimpleFluid::Reacting;
+    namespace E = R::eqmom_source_detail;
+    using Flow = R::LowMachMixtureSolver;
+    constexpr double cut_mass = 1e-11, target = cut_mass / 8;
+    M::Mixture mixture(false, false, R::EnergyConvention::SensibleEnergy, 0);
+    mixture.liquid = R::make_linear_compressible_mixture_liquid(
+        mixture.catalog, M::bounds, [](std::span<const double>)
+        { return R::LinearCompressibleMixtureLiquid{300, 101325, 10, 100000, 1e-3, 1e-9, 0, .01, 0}; },
+        R::EnergyConvention::SensibleEnergy);
+    M::InitialMixture seed;
+    seed.populations = {{"micro", 0., 0., 1.}};
+    auto options = M::field_options(mixture, seed);
+    options.reference_pressure = 101325.;
+    options.rise_velocity_mode = SimpleFluid::BubbleRiseVelocityMode::ZeroSlip;
+    options.free_surface_patches = {"zmax"};
+    options.population_substep_relative_tolerance = .01;
+    auto model = std::make_shared<R::BoussinesqEqmomOptions>();
+    std::vector<R::EqmomMassFraction> fractions;
+    for (const auto& species : mixture.catalog->species())
+        fractions.push_back({species.id, species.id == M::gas_one ? 1. : 0.});
+    model->schema = std::make_shared<const R::EqmomPopulationSchema>(mixture.catalog, mixture.catalog->fingerprint(),
+        "micro", Flow::PhaseRoleDescriptor{Flow::PhaseRole::DispersedGas, "micro"}, cut_mass, std::move(fractions),
+        std::vector<R::EqmomSegmentSpec>{
+            {0., cut_mass, R::EqmomKernelKind::Beta, 2, 3, 0, R::EqmomCoordinateKind::CubeRootPhysicalMass},
+            {cut_mass, std::numeric_limits<double>::infinity(), R::EqmomKernelKind::ShiftedGamma, 1, 2}},
+        R::EqmomLowerBoundaryPolicy::OpenZero, R::EqmomUpperBoundaryPolicy::Unbounded,
+        R::EqmomClosureVersions{.inversion = R::EqmomInversionVersion::StrictCentered});
+    model->slip_speed = [](double, double, double) { return 0.; };
+    enum class Fault { None, Source, Publication };
+    const int owner_rank = Tpetra::getDefaultComm()->getRank();
+    const auto events = [schema = model->schema, owner_rank](const R::ReactionContext& context, double duration,
+                            std::size_t owned, Fault fault)
+    {
+        if (owner_rank != 0)
+            return R::EqmomEventBatch{};
+        if (duration < .009)
+        {
+            if (owned == 0)
+                std::this_thread::sleep_for(std::chrono::milliseconds(2));
+            if (fault == Fault::Source || (fault == Fault::Publication && owned > 0))
+                throw std::runtime_error("prepared cell " + std::to_string(owned));
+        }
+        R::EqmomEventBatch result;
+        const R::EqmomTransferCounterpart donor = fault == Fault::Publication && owned == 0
+            ? R::EqmomTransferCounterpart{R::EqmomReservoirExchange{"synthetic donor"}}
+            : R::EqmomTransferCounterpart{R::EqmomPhaseExchange::Dissolved};
+        result.birth_kernels.push_back(R::make_eqmom_beta_birth_for_mean_mass(*schema,
+            (250000. + 100 * owned) * context.environment.bulkVolume, target,
+            {R::EqmomBetaBirthWidthBasis::FractionOfNearestEndpointDistance, .01}, donor));
+        return result;
+    };
+    const auto identity = std::make_shared<const int>(0);
+    const auto ordinary_source = options.species_source;
+    options.species_source = E::PreparedEqmomChemistryV1{identity,
+        [ordinary_source](const R::ReactionContext& context, double dt)
+        { return ordinary_source ? ordinary_source(context, dt) : R::ReactionSourceInput{}; }};
+    Fault fault = Fault::None;
+    std::optional<std::size_t> failed;
+    auto ordinary = [events, &fault](const R::ReactionContext& context, double dt, double, double)
+    { return events(context, dt, *context.environment.location->ownedCell, fault); };
+
+    model->events = E::PreparedEqmomEventsV1{ordinary,
+        [events, &fault](const R::ReactionContext& context) -> E::EqmomEvents
+        {
+            return [events, owned = *context.environment.location->ownedCell, fail = fault](
+                       const R::ReactionContext& stage, double dt, double, double)
+            { return events(stage, dt, owned, fail); };
+        },
+        options.liquid_thermodynamics, options.gas_thermodynamics, options.reaction_mechanism, identity,
+        [&](std::size_t owned) { failed = owned; }};
+    options.eqmom = model;
+
+    const auto* previous = std::getenv("SIMPLEFLUID_EQMOM_NODE_MODE");
+    const std::optional<std::string> mode = previous ? std::optional<std::string>{previous} : std::nullopt;
+    setenv("SIMPLEFLUID_EQMOM_NODE_MODE", "off", 1);
+    auto serial = TypedSpeciesSurface::make_with_settings(options, 60, 8, true);
+    serial.coupling->step();
+    setenv("SIMPLEFLUID_EQMOM_NODE_MODE", "threads", 1);
+    auto candidate = TypedSpeciesSurface::make_with_settings(options, 60, 8, true);
+    auto& gas = *candidate.coupling->find_reacting_gas_model();
+    const auto accepted = gas.species_event_receipt();
+    for (const auto injection : {Fault::Source, Fault::Publication})
+    {
+        fault = injection;
+        failed.reset();
+        try
+        {
+            candidate.coupling->step();
+            ADD_FAILURE() << "Manufactured source failure was accepted.";
+        }
+        catch (const std::invalid_argument& error)
+        {
+            EXPECT_EQ(owner_rank, 0);
+            EXPECT_EQ(injection, Fault::Publication);
+            EXPECT_STREQ(error.what(), "Boussinesq EQMOM source transfers require a dissolved counterpart.");
+        }
+        catch (const std::runtime_error& error)
+        {
+            if (owner_rank == 0)
+            {
+                EXPECT_EQ(injection, Fault::Source);
+                EXPECT_STREQ(error.what(), "prepared cell 0");
+            }
+            else
+                EXPECT_STREQ(error.what(), "Reacting joint species and population preview failed on another rank.");
+        }
+        EXPECT_EQ(gas.species_event_receipt(), accepted);
+        EXPECT_EQ(candidate.solver->time(), 0.);
+        if (owner_rank == 0 && candidate.mesh->num_owned_cells())
+            EXPECT_EQ(failed, 0);
+        else
+            EXPECT_FALSE(failed.has_value());
+    }
+    fault = Fault::None;
+    candidate.coupling->step();
+    const auto& reference = *serial.coupling->find_reacting_gas_model();
+    EXPECT_EQ(gas.species_step_events(), reference.species_step_events());
+    EXPECT_EQ(gas.species_subset_source_changes(), reference.species_subset_source_changes());
+    ASSERT_EQ(gas.eqmom_shapes().size(), reference.eqmom_shapes().size());
+    for (std::size_t owned = 0; owned < gas.eqmom_shapes().size(); ++owned)
+    {
+        const auto cell = static_cast<Pack::local_ordinal_type>(owned);
+        EXPECT_EQ(gas.population_number_field("micro").value(cell),
+            reference.population_number_field("micro").value(cell));
+        EXPECT_EQ(gas.cell_species_state(cell).amounts, reference.cell_species_state(cell).amounts);
+        EXPECT_EQ(gas.eqmom_shapes()[owned].extra_scalars, reference.eqmom_shapes()[owned].extra_scalars);
+        EXPECT_EQ(gas.population_ledgers()[owned].substeps, reference.population_ledgers()[owned].substeps);
+        EXPECT_EQ(gas.thermal_source().value(cell), reference.thermal_source().value(cell));
+    }
+    if (mode) setenv("SIMPLEFLUID_EQMOM_NODE_MODE", mode->c_str(), 1);
+    else unsetenv("SIMPLEFLUID_EQMOM_NODE_MODE");
 }
 
 TEST(BoussinesqSpeciesPlanarALETest, EqmomTrialReductionKeepsResolvedBetaAcrossCorrectorReplay)
