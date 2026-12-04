@@ -838,6 +838,92 @@ TEST(EqmomThermalReplayTest, ContinuousFilmPreimageReplaysNativeStockAndOutlet)
     EXPECT_NEAR(family_transfer.value(), plan.after.moles.front() - moles.front(), 8e-14 * unit);
 }
 
+TEST(EqmomThermalReplayTest, ContinuousFilmResolvesBothGrossTransferDirections)
+{
+    const Case c;
+    constexpr double unit = xscale / molecular_weight;
+    constexpr double lower_exit = 1. / 8, first_zero = 3. / 8, second_zero = 7. / 8;
+    // For a uniform Beta on donor mass xscale*(1+x), prescribe the solved mass
+    // change (2/3)*(x-first_zero)*(second_zero-x) in units of xscale. The
+    // mapped mass is increasing, crosses the lower outlet at x=1/8, and stays
+    // below the upper segment boundary. Integrate the quadratic over each
+    // surviving route and debit the original donor mass on [0,1/8].
+    constexpr std::array expected{1. / 72, -13. / 768, -17. / 128};
+    constexpr double dissolved = 8. * unit, solved = (8. + 313. / 2304) * unit;
+    const std::vector moles{1.5 * unit};
+    EqmomExpandedMoments moments;
+    moments.moments.resize(c.schema.total_moment_width());
+    auto beta = moments.segment(c.schema, 0);
+    beta[0] = 1.;
+    beta[1] = .5;
+    beta[2] = 1. / 3.;
+    const EqmomPopulationState predecessor{1., eqmom_pack_moments(c.schema, 1., moles, moments)};
+    moments = eqmom_unpack_moments(c.schema, 1., moles, predecessor.shape);
+    const auto rule = build_eqmom_quadrature(c.schema, moments, invert_eqmom_moments(c.schema, moments));
+    EqmomEventBatch film;
+    film.family_fingerprint = c.schema.fingerprint();
+    film.duration_s = 1.;
+    film.lower_outlet = EqmomPhaseExchange::Dissolved;
+    film.film = EqmomImplicitFilm{1, 1., [](const EqmomSecondaryPoint& point, std::uint32_t)
+    {
+        const double x = point.local_coordinate;
+        const double change = (2. / 3) * (x - first_zero) * (second_zero - x);
+        return EqmomFilmValues{1., 1., std::fma(-change, unit, solved)};
+    }};
+
+    for (const double starting_moles : {dissolved, std::nextafter(dissolved, 2 * dissolved)})
+    {
+        CellSpeciesState stocks(*c.catalog);
+        stocks.dispersedPopulations.push_back({c.schema.population(), moles});
+        stocks.set_amount(*c.catalog, 1, SpeciesPhase::Dissolved, starting_moles);
+        const auto advance = advance_eqmom_population(c.schema, stocks, predecessor, film);
+        ASSERT_TRUE(advance.accepted()) << advance.diagnostic;
+        ASSERT_EQ(advance.replay.size(), 1u);
+        const auto& record = *advance.replay.front();
+        ASSERT_TRUE(record.dissolved_film && record.dissolved_film->grouped_material);
+        ASSERT_TRUE(record.dissolved_film->includes_lower_outlet);
+        const auto& groups = *record.dissolved_film->grouped_material;
+        for (std::size_t leg = 0; leg < expected.size(); ++leg)
+            near(groups[leg].family_moles, expected[leg] * unit);
+
+        const auto& endpoint = *advance.endpoint;
+        const double dissolved_after = endpoint.species.amount(*c.catalog, 1, SpeciesPhase::Dissolved);
+        near(endpoint.population.number, 1. - lower_exit);
+        near(dissolved_after, solved);
+        Plan plan{{1., moles, moments, rule},
+            {endpoint.population.number, dispersed(c, endpoint.species), endpoint.moments, endpoint.quadrature},
+            advance.replay};
+        EXPECT_DOUBLE_EQ(dissolved_after + plan.after.moles.front(), starting_moles + moles.front());
+
+        const auto replay = evaluate(c, plan, p0, 0., 0., starting_moles);
+        ASSERT_EQ(replay.anchors.size(), 1u);
+        ASSERT_EQ(replay.materials.size(), record.allocations.size());
+        ASSERT_FALSE(replay.disappearances.empty());
+        EXPECT_TRUE(replay.interfaces.empty());
+        EXPECT_DOUBLE_EQ(replay.final.phases.front().moles.front(), dissolved_after);
+        EXPECT_EQ(replay.external_energy_J, 0.);
+        EXPECT_EQ(replay.external_energy_pressure_tangent, 0.);
+        std::array<Sum, 3> replayed;
+        for (const auto& material : replay.materials)
+        {
+            const auto& physical = record.allocations.at(material.allocation);
+            ASSERT_EQ(material.family_mole_change.size(), 1u);
+            const double change = material.family_mole_change.front();
+            const bool exits = material.kind == EqmomAllocationKind::LowerOutlet || physical.product_mass_kg < xscale;
+            replayed[exits ? 2 : change < 0 ? 1 : 0] += change;
+            EXPECT_EQ(material.family_energy_J, -material.counterpart_energy_J);
+            EXPECT_EQ(material.family_energy_pressure_tangent, -material.counterpart_energy_pressure_tangent);
+        }
+        for (std::size_t leg = 0; leg < replayed.size(); ++leg)
+            near(replayed[leg].value(), expected[leg] * unit);
+
+        auto tampered = std::make_shared<EqmomSubstepReplayRecord>(record);
+        (*tampered->dissolved_film->grouped_material)[0].signed_kg_mantissa[0] *= 1.01;
+        plan.substeps.front() = std::move(tampered);
+        EXPECT_THROW(evaluate(c, plan, p0, 0., 0., starting_moles), std::invalid_argument);
+    }
+}
+
 TEST(EqmomThermalReplayTest, GroupedContinuousFilmReplaysSubnormalTerminalDonors)
 {
     constexpr double lower = 1.8667888253607224e-22, upper = 4.4078864244546934e-14;
@@ -1002,19 +1088,19 @@ TEST(EqmomThermalReplayTest, R196CelataFilmPreservesBothExitLegsAndCapillaryRedi
 {
     struct Reference
     {
-        std::array<double, 4> energy, tangent; // Uptake, surviving shrinkage, exiting film, terminal removal.
+        std::array<double, 2> exit_energy, exit_tangent; // Exiting film, terminal removal.
         double gamma, gamma_tangent;
     };
-    // Frozen nonideal replay on the full positive allocations at 6fb29030.
+    // Frozen nonideal replay of the lower exit at 6fb29030.
     const std::array references{
-        Reference{{4.0182486702358638e-7, -1.4512629773514979e-7, -2.0856428466678595e-11, -3.9108193658392585e-11},
-            {7.7665031649550204e-16, -4.823037981180861e-16, -6.9405276973786668e-20, -1.3021371089006639e-19},
+        Reference{{-2.0856428466678595e-11, -3.9108193658392585e-11},
+            {-6.9405276973786668e-20, -1.3021371089006639e-19},
             -2.2042919565582399e-13, 9.6562562553780139e-19},
-        Reference{{3.1168774614314389e-7, -1.9431062927976532e-10, -4.2266497604219122e-10, -1.233469232430643e-8},
-            {3.2728501876897521e-15, -2.3112210914862043e-18, -5.0278075882684953e-18, -1.4672906867224818e-16},
+        Reference{{-4.2266497604219122e-10, -1.233469232430643e-8},
+            {-5.0278075882684953e-18, -1.4672906867224818e-16},
             -6.8285215017570209e-11, 2.9920955498981464e-16},
-        Reference{{3.919951908745122e-5, -2.9047768922934959e-10, -2.0981170015315615e-8, -4.3012335272040219e-11},
-            {4.1161115568461626e-13, -3.4537852907919773e-18, -2.4957027450148683e-16, -5.1178873415313328e-19},
+        Reference{{-2.0981170015315615e-8, -4.3012335272040219e-11},
+            {-2.4957027450148683e-16, -5.1178873415313328e-19},
             -2.9074943875607571e-13, 1.2694469759729846e-18}};
 
     // A weak finite tension admits every positive terminal mass on the test EOS branch,
@@ -1046,8 +1132,14 @@ TEST(EqmomThermalReplayTest, R196CelataFilmPreservesBothExitLegsAndCapillaryRedi
 
         // Cancellation in total enthalpy can hide a change in the small outlet leg.
         std::array<Sum, 4> energy, tangent;
+        std::array<Sum, 2> surviving_energy, surviving_tangent;
         Sum gamma, gamma_tangent;
         std::size_t positive_outlets = 0;
+        const double temperature = replay.anchors.front().temperature_K;
+        const double temperature_prime = replay.anchors.front().dtemperature_dp_l;
+        near(temperature, t0);
+        const auto [sigma, d_sigma_dT] = tension.evaluate(temperature);
+        const double sigma_prime = d_sigma_dT * temperature_prime;
         for (std::size_t j = 0; j < record.allocations.size(); ++j)
         {
             const auto& allocation = record.allocations[j];
@@ -1074,6 +1166,28 @@ TEST(EqmomThermalReplayTest, R196CelataFilmPreservesBothExitLegsAndCapillaryRedi
             }
             energy[leg] += material.family_energy_J;
             tangent[leg] += material.family_energy_pressure_tangent;
+            // Compute each surviving allocation's enthalpy from its physical
+            // kg and the original donor EOS at the common thermal anchor.
+            const double kg = allocation.count * (allocation.product_mass_kg - allocation.donor_mass_kg);
+            if (leg == 0)
+            {
+                surviving_energy[leg] += kg * (liquid_energy(temperature, p0, 0.) + p0 * liquid_volume(p0));
+                surviving_tangent[leg] += kg * (liquid_cv * temperature_prime + liquid_volume(p0));
+            }
+            else if (leg == 1)
+            {
+                const double mass = allocation.donor_mass_kg;
+                const auto donor = bubble(mass, temperature, p0, 0., sigma);
+                const double r = donor.radius, area = 4 * pi * r * r;
+                const double free_volume = donor.volume - mass * covolume;
+                const double laplace_slope = 2 * sigma / (r * r);
+                const double pressure_term = 1 + 2 * sigma_prime / r;
+                const double radius_prime = (mass * gas_r * temperature_prime - free_volume * pressure_term) /
+                                            (area * (donor.q + stiffening) - free_volume * laplace_slope);
+                const double pressure_prime = pressure_term - laplace_slope * radius_prime;
+                surviving_energy[leg] += kg * ((gas_cv + gas_r) * temperature + covolume * donor.q);
+                surviving_tangent[leg] += kg * ((gas_cv + gas_r) * temperature_prime + covolume * pressure_prime);
+            }
         }
         ASSERT_EQ(replay.disappearances.size(), positive_outlets);
         for (const auto& outlet : replay.disappearances)
@@ -1088,8 +1202,17 @@ TEST(EqmomThermalReplayTest, R196CelataFilmPreservesBothExitLegsAndCapillaryRedi
         for (std::size_t leg = 0; leg < energy.size(); ++leg)
         {
             SCOPED_TRACE(leg);
-            near(energy[leg].value(), reference.energy[leg]);
-            near(tangent[leg].value(), reference.tangent[leg]);
+            if (leg < surviving_energy.size())
+            {
+                EXPECT_GT(std::abs(surviving_energy[leg].value()), 0.);
+                near(energy[leg].value(), surviving_energy[leg].value());
+                near(tangent[leg].value(), surviving_tangent[leg].value());
+            }
+            else
+            {
+                near(energy[leg].value(), reference.exit_energy[leg - surviving_energy.size()]);
+                near(tangent[leg].value(), reference.exit_tangent[leg - surviving_tangent.size()]);
+            }
         }
         near(gamma.value(), reference.gamma);
         near(gamma_tangent.value(), reference.gamma_tangent);
