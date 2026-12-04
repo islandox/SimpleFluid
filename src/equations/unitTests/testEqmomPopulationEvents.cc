@@ -2061,6 +2061,42 @@ TEST(EqmomEndpointQuadratureTest, ResolvesBothR196Cell24421ExitPanels)
     }
 }
 
+TEST(EqmomEndpointQuadratureTest, ResolvesR196Step17Cell17161FilmPanel)
+{
+    const auto schema = eqmom_test::r196_source_schema();
+    constexpr EqmomPrimaryComponent component{14.976010428665468, .97221290294173435, 0., .0015462746621959687};
+    for (const bool cluster_upper : {false, true})
+    {
+        SCOPED_TRACE(cluster_upper);
+        ASSERT_NO_THROW(check_endpoint_panel(
+            schema, 0, component, .99999989541611134, .99999989705023462, 0, cluster_upper));
+    }
+}
+
+TEST(EqmomEndpointQuadratureTest, ResolvesNearOneBetaInteriorWithBothPanelMappings)
+{
+    const auto schema = eqmom_test::r196_source_schema();
+    constexpr EqmomPrimaryComponent component{1., .5, 0., .03125}; // Beta(16, 16).
+    constexpr double lo = 1 - 6e-10, hi = 1 - 2e-10;
+    for (const bool cluster_upper : {false, true})
+    {
+        SCOPED_TRACE(cluster_upper);
+        ASSERT_NO_THROW(check_endpoint_panel(schema, 0, component, lo, hi, 0, cluster_upper));
+    }
+}
+
+TEST(EqmomEndpointQuadratureTest, NearOneNarrowBetaRestrictionMatchesPolynomialIntegral)
+{
+    constexpr EqmomPrimaryComponent component{1., .5, 0., .03125}; // Beta(16, 16).
+    constexpr double lo = 0x1.ffffffff24171p-1, hi = 0x1.ffffffff24190p-1;
+    // Integrate u^15 (1-u)^(15+k) by binomial expansion on the exact
+    // endpoint complements and divide by B(16, 16).
+    constexpr std::array expected{1.655415872917515867e-155, 1.655415872751971417e-155,
+        1.655415872586426967e-155, 1.655415872420882517e-155, 1.655415872255338067e-155};
+    const auto moments = eqmom_restricted_moments(EqmomKernelKind::Beta, component, lo, hi);
+    near_source(moments, expected, 3e-13);
+}
+
 TEST(EqmomEndpointQuadratureTest, PreservesStep10Cell24420DissolutionPanel)
 {
     const auto schema = eqmom_test::r196_source_schema();
