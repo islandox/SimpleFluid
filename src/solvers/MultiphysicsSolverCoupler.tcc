@@ -4,6 +4,7 @@
  */
 #include "FVM/BoundaryCache.hh"
 #include "equations/BoussFiniteVapor.hh"
+#include "equations/SpeciesInventoryHistory.hh"
 #include "solvers/BoussinesqSolver.hh"
 #include "solvers/FieldStateTransaction.hh"
 #include "solvers/MultiphysicsSolverCoupler.hh"
@@ -2469,9 +2470,12 @@ FreeSurfaceGasInventory MultiphysicsSolverCoupler<Pack>::current_species_surface
             if (ns > std::size_t(std::numeric_limits<int>::max()) / stride)
                 throw std::invalid_argument("Species surface reduction exceeds MPI ordinal range.");
             sums.resize(ns * stride);
-            for (std::size_t owned = 0; owned < mesh.num_owned_cells(); ++owned)
+            const auto owned_cells = mesh.num_owned_cells();
+            const reacting_species_detail::OwnedSpeciesReadView species_view(*d_reacting_gas_model, owned_cells);
+            for (std::size_t owned = 0; owned < owned_cells; ++owned)
             {
-                const auto state = d_reacting_gas_model->cell_species_state(static_cast<local_ordinal_type>(owned));
+                const auto cell = static_cast<local_ordinal_type>(owned);
+                const auto state = species_view.state(owned, mesh.cell_volume(cell));
                 for (std::size_t s = 0; s < ns; ++s)
                 {
                     const auto id = catalog.species()[s].id;

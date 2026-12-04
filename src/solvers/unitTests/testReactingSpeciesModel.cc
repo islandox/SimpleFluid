@@ -4,6 +4,7 @@
 #include "equations/SpeciesBubbleProcesses.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 #include "geometry/MeshHandle.hh"
+#include "geometry/MeshReorderingFactory.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
 #include "utils/testing_environment.hh"
@@ -149,6 +150,134 @@ struct Fixture
         return result;
     }
 };
+
+struct CountedSpeciesFields
+{
+    struct field_type
+    {
+        const Field& field;
+        std::size_t& acquisitions;
+
+        auto owned_read_view() const
+        {
+            ++acquisitions;
+            return field.owned_read_view();
+        }
+    };
+
+    const Model& model;
+    mutable std::size_t acquisitions = 0;
+
+    const S::ReactingGasOptions& options() const { return model.options(); }
+    field_type species_field(R::SpeciesId species, R::SpeciesPhase phase, std::string_view population = {}) const
+    {
+        return {model.species_field(species, phase, population), acquisitions};
+    }
+    field_type population_number_field(std::string_view population) const
+    {
+        return {model.population_number_field(population), acquisitions};
+    }
+};
+
+void check_owned_species_sweep(const std::shared_ptr<const Mesh>& grid)
+{
+    using P = R::SpeciesPhase;
+    auto selected = options();
+    Model model(grid, selected);
+    Field temperature(grid, 300., "T"), pressure(grid, 0., "p");
+    Velocity velocity(grid, S::vec3<double>{}, "U");
+    S::MaterialPropertyFields<Pack, Mesh> material(grid, material_options(), S::TimeStepperOptions{});
+    const auto& catalog = selected.reaction_mechanism->catalog();
+    const auto owned_cells = grid->num_owned_cells();
+    std::vector<R::CellSpeciesState> initial;
+    std::vector<std::vector<double>> numbers;
+    double local_liquid_mass = 0;
+    const auto sample = [&](Pack::local_ordinal_type cell)
+    { return std::ldexp(1. + grid->cell_centroid(cell).x + grid->cell_centroid(cell).z, -12); };
+    for (std::size_t owned = 0; owned < owned_cells; ++owned)
+    {
+        const auto cell = static_cast<Pack::local_ordinal_type>(owned);
+        const double volume = grid->cell_volume(cell);
+        const double amount = sample(cell) * volume;
+        auto& state = initial.emplace_back(catalog);
+        state.dispersedPopulations = {{"micro", std::vector<double>(4)}, {"large", std::vector<double>(4)}};
+        state.set_amount(catalog, donor, P::Liquid, 90000. * volume);
+        state.set_amount(catalog, liquidProduct, P::Liquid, 2. * amount);
+        state.set_amount(catalog, gasOne, P::Dissolved, 3. * amount);
+        state.set_amount(catalog, gasTwo, P::Resolved, 5. * amount);
+        state.set_amount(catalog, gasTwo, P::Dispersed, 7. * amount, "micro");
+        state.set_amount(catalog, gasOne, P::Dispersed, 11. * amount, "large");
+        numbers.push_back({32. * volume, 128. * volume});
+        local_liquid_mass += 900. * volume + .004 * (2. * amount) + .002 * (3. * amount);
+    }
+    model.initialize_species(initial, numbers);
+    model.initialize_state(0., temperature, pressure, velocity, material);
+    const auto checkpoint = model.snapshot();
+    const auto check_sweep = [&]
+    {
+        const CountedSpeciesFields counted{model};
+        const S::reacting_species_detail::OwnedSpeciesReadView species(counted, owned_cells);
+        const S::reacting_species_detail::OwnedPopulationNumberReadView population_numbers(counted, owned_cells);
+        const auto fields = catalog.species().size() * (4U + selected.population_ids.size()) +
+                            selected.population_ids.size();
+        const auto expected_acquisitions = owned_cells == 0 ? 0U : fields;
+        EXPECT_EQ(counted.acquisitions, expected_acquisitions);
+        for (std::size_t owned = 0; owned < owned_cells; ++owned)
+        {
+            const auto cell = static_cast<Pack::local_ordinal_type>(owned);
+            const double volume = grid->cell_volume(cell);
+            const auto state = species.state(owned, volume);
+            EXPECT_EQ(state.amounts, initial[owned].amounts);
+            EXPECT_EQ(state.amounts, model.cell_species_state(cell).amounts);
+            const auto counts = population_numbers.numbers(owned, volume);
+            for (std::size_t p = 0; p < selected.population_ids.size(); ++p)
+            {
+                EXPECT_EQ(counts[p].population, selected.population_ids[p]);
+                EXPECT_EQ(counts[p].number, numbers[owned][p]);
+                EXPECT_EQ(state.dispersedPopulations[p].id, selected.population_ids[p]);
+                EXPECT_EQ(state.dispersedPopulations[p].amounts, initial[owned].dispersedPopulations[p].amounts);
+            }
+            EXPECT_EQ(species.state(owned, 2. * volume).amount(catalog, gasOne, P::Dissolved),
+                2. * initial[owned].amount(catalog, gasOne, P::Dissolved));
+        }
+        EXPECT_EQ(counted.acquisitions, expected_acquisitions);
+        EXPECT_THROW(species.state(owned_cells, 1.), std::invalid_argument);
+    };
+    check_sweep();
+
+    const auto& dissolved = model.species_field(gasOne, P::Dissolved);
+    for (std::size_t ghost = owned_cells; ghost < grid->num_local_cells(); ++ghost)
+    {
+        const auto cell = static_cast<Pack::local_ordinal_type>(ghost);
+        EXPECT_EQ(dissolved.local_value(cell), 3. * sample(cell));
+        EXPECT_THROW(model.cell_species_state(cell, grid->cell_volume(cell)), std::invalid_argument);
+    }
+    double liquid_mass = 0;
+    Teuchos::reduceAll(*grid->owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, 1, &local_liquid_mass, &liquid_mass);
+    EXPECT_NEAR(model.evaluate_liquid_volume(selected.reference_pressure), liquid_mass / 1000.,
+        1e-13 * liquid_mass / 1000.);
+    const auto old_gas_volume = model.global_submerged_bubble_volume();
+    model.set_absolute_pressure_offset(selected.reference_pressure + 50000.);
+    EXPECT_LT(model.global_submerged_bubble_volume(), old_gas_volume);
+    model.restore(checkpoint);
+    EXPECT_EQ(model.global_submerged_bubble_volume(), old_gas_volume);
+    check_sweep();
+}
+
+TEST(ReactingSpeciesModelTest, OwnedSpeciesSweepPreservesOwnersAndRollback)
+{
+    const auto comm = Tpetra::getDefaultComm();
+    check_owned_species_sweep(mesh(2)); // Two owners, ghosts, and empty partitions with four ranks.
+    if (comm->getSize() <= 2)
+    {
+        auto native = S::test::build_mesh<Pack>(S::test::make_two_hex_database());
+        auto reordered = S::MeshReorderingFactory<Pack>::selected_cells_first(std::move(native),
+            [](auto source, const auto&) { return source == 1; });
+        if (comm->getSize() == 1)
+            EXPECT_EQ(reordered.mesh->cell_geometry_global_id(0), 1);
+        check_owned_species_sweep(reordered.mesh);
+    }
+}
 
 TEST(ReactingSpeciesModelTest, EqmomDerivedVolumeUsesTheConfiguredCapillaryLawInBothSegments)
 {

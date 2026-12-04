@@ -28,8 +28,16 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
     target_link_libraries(${TEST_NAME} Boost::headers)
   endif()
   if(TEST_NAME STREQUAL "testEqmomPopulationEvents")
-    # Exercise the private source rule directly without adding an ELF export.
-    target_sources(${TEST_NAME} PRIVATE ../EqmomSourceMeasure.cc)
+    # Exercise the production stepper and source rule without exporting private entry points.
+    target_sources(${TEST_NAME} PRIVATE
+      ../EqmomPopulationEvents.cc
+      ../EqmomSourceMeasure.cc
+      ../EqmomCharacteristics.cc
+      ../EqmomPopulationSchema.cc
+      ../EqmomBetaReduction.cc
+      ../EqmomInversion.cc
+      ../details/EqmomCenteredInversion.cc
+      ../details/EqmomSegmentCoordinate.cc)
   endif()
   simplefluid_configure_test_executable(${TEST_NAME})
   if(TEST_NAME STREQUAL "testAnalyticalConvergence")
