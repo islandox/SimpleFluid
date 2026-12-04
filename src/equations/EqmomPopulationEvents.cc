@@ -9,10 +9,14 @@
 
 #include <bit>
 #include <cmath>
+#include <cstddef>
+#include <memory>
+#include <memory_resource>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
 #include <unordered_map>
+#include <utility>
 
 namespace SimpleFluid::Reacting
 {
@@ -23,6 +27,7 @@ using eqmom_coordinate_detail::ScaledMass;
 using eqmom_source_detail::scaled_material;
 using eqmom_source_detail::FilmMaterial;
 using eqmom_source_detail::film_node_moles;
+using eqmom_source_detail::BoussinesqSourceReceipts;
 namespace binary64 = detail::binary64;
 using Sum = detail::CompensatedSum<double>;
 using Block = std::array<double, 5>;
@@ -118,26 +123,75 @@ SpeciesPhase exchange_phase(EqmomPhaseExchange phase)
 
 struct Frozen
 {
-    std::vector<double> moles;
-    EqmomExpandedMoments moments;
-    EqmomFamilyInversion inversion;
-    EqmomQuadratureRule rule;
-    double scaled_mass = 0, number = 0;
+    const std::vector<double>& moles;
+    const EqmomExpandedMoments& moments;
+    const EqmomFamilyInversion& inversion;
+    const EqmomQuadratureRule& rule;
+    double scaled_mass, number;
 };
 
-Frozen freeze(const EqmomPopulationSchema& schema, const CellSpeciesState& species, const EqmomPopulationState& state)
+struct ClosureProof
+{
+    std::uint64_t fingerprint = 0;
+    EqmomPopulationState population;
+    std::vector<double> moles;
+    double scaled_mass = 0;
+    EqmomFamilyInversion inversion;
+
+    [[nodiscard]] bool matches(const EqmomPopulationSchema& schema, const EqmomPopulationState& state,
+        std::span<const double> stocks) const
+    {
+        const auto same_bits = [](double a, double b)
+        { return std::bit_cast<std::uint64_t>(a) == std::bit_cast<std::uint64_t>(b); };
+        return fingerprint == schema.fingerprint() && same_bits(population.number, state.number) &&
+               population.shape.omitted_count_segment == state.shape.omitted_count_segment &&
+               population.shape.omitted_mass_moment_segment == state.shape.omitted_mass_moment_segment &&
+               std::ranges::equal(population.shape.extra_scalars, state.shape.extra_scalars, same_bits) &&
+               std::ranges::equal(moles, stocks, same_bits);
+    }
+};
+
+struct ClosureView
+{
+    const ClosureProof* proof = nullptr;
+    const EqmomExpandedMoments* moments = nullptr;
+    const EqmomQuadratureRule* rule = nullptr;
+
+    [[nodiscard]] Frozen frozen() const
+    {
+        return {proof->moles, *moments, proof->inversion, *rule, proof->scaled_mass, proof->population.number};
+    }
+};
+
+struct ClosureStorage
+{
+    ClosureProof proof;
+    EqmomExpandedMoments moments;
+    EqmomQuadratureRule rule;
+
+    [[nodiscard]] ClosureView view() const { return {&proof, &moments, &rule}; }
+};
+
+std::vector<double> native_stock(const EqmomPopulationSchema& schema, const CellSpeciesState& species)
 {
     species.validate(schema.catalog());
-    Frozen frozen;
+    std::vector<double> moles;
+    moles.reserve(schema.catalog().species().size());
     for (const auto& s : schema.catalog().species())
-        frozen.moles.push_back(species.amount(schema.catalog(), s.id, SpeciesPhase::Dispersed, schema.population()));
-    frozen.scaled_mass = schema.scaled_mass(frozen.moles);
-    frozen.number = state.number;
-    frozen.moments = eqmom_unpack_moments(schema, state.number, frozen.moles, state.shape);
-    frozen.inversion = invert_eqmom_moments(schema, frozen.moments);
-    require(frozen.inversion.valid(), InvalidState, "EQMOM source predecessor inversion is inadmissible.");
-    frozen.rule = build_eqmom_quadrature(schema, frozen.moments, frozen.inversion);
-    return frozen;
+        moles.push_back(species.amount(schema.catalog(), s.id, SpeciesPhase::Dispersed, schema.population()));
+    return moles;
+}
+
+ClosureStorage freeze(
+    const EqmomPopulationSchema& schema, const EqmomPopulationState& state, std::vector<double> moles)
+{
+    const double scaled_mass = schema.scaled_mass(moles);
+    auto moments = eqmom_unpack_moments(schema, state.number, moles, state.shape);
+    auto inversion = invert_eqmom_moments(schema, moments);
+    require(inversion.valid(), InvalidState, "EQMOM source predecessor inversion is inadmissible.");
+    auto rule = build_eqmom_quadrature(schema, moments, inversion);
+    return {{schema.fingerprint(), state, std::move(moles), scaled_mass, std::move(inversion)},
+        std::move(moments), std::move(rule)};
 }
 
 struct Stocks
@@ -159,6 +213,27 @@ struct Stocks
     }
 };
 
+struct CompactStepReceipts
+{
+    std::array<BoussinesqSourceReceipts::Exchange, 3> grouped_exchanges{};
+    std::vector<BoussinesqSourceReceipts::Exchange> exchanges;
+    std::vector<double> lower_exits;
+    bool reduced = false, dissolved_counterparts = true;
+
+    void append_to(BoussinesqSourceReceipts& result, Sum& lower_exits_total) const
+    {
+        for (const auto& exchange : grouped_exchanges)
+            if (exchange.family_moles != 0)
+                result.exchanges.push_back(exchange);
+        result.exchanges.insert(result.exchanges.end(), exchanges.begin(), exchanges.end());
+        for (const double count : lower_exits)
+            lower_exits_total += count;
+        ++result.substeps;
+        result.reduced_substeps += reduced;
+        result.dissolved_counterparts &= dissolved_counterparts;
+    }
+};
+
 struct SourceWork
 {
     const EqmomPopulationSchema& schema;
@@ -170,14 +245,21 @@ struct SourceWork
     MomentSums external;
     std::vector<Sum> forward, backward;
     Sum born, coalesced, broken, disappeared, outlet;
+    bool retain_replay;
+    CompactStepReceipts* compact;
     EqmomSubstepReplayRecord record;
+    std::vector<double> material_packet;
 
-    SourceWork(const EqmomPopulationSchema& s, const EqmomEventBatch& b, const EqmomSourceControls& c, const Frozen& f)
+    SourceWork(const EqmomPopulationSchema& s, const EqmomEventBatch& b, const EqmomSourceControls& c, const Frozen& f,
+        bool replay, CompactStepReceipts* receipts)
         : schema(s), batch(b), controls(c), pre(f), endpoint(schema.total_moment_width()), consumed(endpoint.size()),
           created(endpoint.size()), expected_pairs(endpoint.size()), actual_pairs(endpoint.size()),
           family(f.moles.size()), dissolved(f.moles.size()), bulk(f.moles.size()), external(f.moles.size()),
-          forward(schema.segments().size() - 1), backward(forward.size())
+          forward(schema.segments().size() - 1), backward(forward.size()), retain_replay(replay), compact(receipts),
+          material_packet(f.moles.size())
     {
+        if (!retain_replay)
+            return;
         record.family_fingerprint = schema.fingerprint();
         record.step_id = b.step_id;
         record.substep_id = b.substep_id;
@@ -207,21 +289,51 @@ struct SourceWork
         }
     }
 
+    void receipt(EqmomFrozenAllocationReceipt allocation, const EqmomTransferCounterpart* counterpart = nullptr,
+        std::span<const double> packet = {}, bool grouped = false)
+    {
+        if (retain_replay)
+        {
+            if (counterpart)
+                allocation.counterpart = *counterpart;
+            if (!packet.empty())
+                allocation.family_mole_change.assign(packet.begin(), packet.end());
+            record.allocations.push_back(std::move(allocation));
+            return;
+        }
+        if (!compact)
+            return;
+        if (allocation.kind == EqmomAllocationKind::LowerOutlet)
+            compact->lower_exits.push_back(allocation.count);
+        if (grouped)
+            return;
+        const auto* phase = counterpart ? std::get_if<EqmomPhaseExchange>(counterpart) : nullptr;
+        for (std::size_t s = 0; s < packet.size(); ++s)
+        {
+            if (packet[s] == 0)
+                continue;
+            compact->dissolved_counterparts &= phase && *phase == EqmomPhaseExchange::Dissolved;
+            compact->exchanges.push_back({s, packet[s]});
+        }
+    }
+
     void material(EqmomFrozenAllocationReceipt allocation, const EqmomTransferCounterpart& counterpart,
         double scaled_mass_change, std::span<const double> supplied = {}, bool reserve_family = true)
     {
-        allocation.counterpart = counterpart;
-        allocation.family_mole_change = supplied.empty() ? schema.species_moles(scaled_mass_change)
-                                                         : std::vector<double>(supplied.begin(), supplied.end());
-        exchange(allocation.family_mole_change, counterpart, reserve_family);
-        record.allocations.push_back(std::move(allocation));
+        if (supplied.empty())
+        {
+            eqmom_coordinate_detail::species_moles(schema, scaled_mass_change, material_packet);
+            supplied = material_packet;
+        }
+        exchange(supplied, counterpart, reserve_family);
+        receipt(std::move(allocation), &counterpart, supplied);
     }
 
     void reserve_original_material(double scaled_mass)
     {
-        const auto packet = schema.species_moles(scaled_mass);
-        for (std::size_t i = 0; i < packet.size(); ++i)
-            family.reserved_debit[i] += packet[i];
+        eqmom_coordinate_detail::species_moles(schema, scaled_mass, material_packet);
+        for (std::size_t i = 0; i < material_packet.size(); ++i)
+            family.reserved_debit[i] += material_packet[i];
     }
 
     void retain(std::size_t segment, double local, double count) { add_atom(schema, endpoint, segment, local, count); }
@@ -243,7 +355,7 @@ struct SourceWork
             lower ? EqmomAllocationKind::LowerOutlet : EqmomAllocationKind::UpperOutlet, count, donor, {}, mass};
         if (lower && !(mass > 0))
         {
-            record.allocations.push_back(std::move(allocation));
+            receipt(std::move(allocation));
             return;
         }
         const auto& handler = lower ? batch.lower_outlet : batch.upper_outlet;
@@ -592,7 +704,7 @@ void breakup(SourceWork& work, std::size_t r, double y, double x, double count, 
         require(events > 0 && std::isfinite(events), IntegrationFailure, "Unrepresentable EQMOM breakup allocation.");
         const double first = eta * x;
         const double second = x - first;
-        work.record.allocations.push_back({EqmomAllocationKind::Breakup, events, r, {}, x, 0, first, second});
+        work.receipt({EqmomAllocationKind::Breakup, events, r, {}, x, 0, first, second});
         work.product(first, events, r);
         work.product(second, events, r);
     }
@@ -633,7 +745,7 @@ void grow(SourceWork& work, std::size_t r, double y, double x, double count, con
     // including any earlier gain along it. Other events still see only original stocks.
     work.reserve_original_material(scaled_material(work.schema, count, end.segment ? x - minimum : x));
     if (end.mass == x && end.turning_masses.empty() && (!end.crossings.empty() || !end.segment))
-        work.record.allocations.push_back({EqmomAllocationKind::Growth, count, r, {}, x, 0, end.mass});
+        work.receipt({EqmomAllocationKind::Growth, count, r, {}, x, 0, end.mass});
 }
 
 double weighted_count(double weight, double fraction)
@@ -986,7 +1098,7 @@ void integrate_pairs(SourceWork& work)
         add_atom(work.schema, work.actual_pairs, r, x_local, count);
         add_atom(work.schema, work.actual_pairs, s, y_local, count);
         work.coalesced += count;
-        work.record.allocations.push_back({EqmomAllocationKind::Coalescence, count, r, s, x, y, x + y});
+        work.receipt({EqmomAllocationKind::Coalescence, count, r, s, x, y, x + y});
         work.product(x + y, count, r);
     };
     struct Pair
@@ -1275,7 +1387,7 @@ bool agrees_with_birth_target(double actual, double expected)
 }
 
 void targeted_birth_material(SourceWork& work, const EqmomBirthKernel& birth, double count, int units,
-    const Sum& analytic_mass, const Sum& replay_mass, std::size_t first)
+    const Sum& analytic_mass, const Sum& replay_mass, std::span<const Measure> samples, std::span<double> native_packets)
 {
     const double target = *birth.target_mean_mass_kg;
     const double target_kg = ScaledMass::product({count, target}).in_units(units);
@@ -1291,11 +1403,12 @@ void targeted_birth_material(SourceWork& work, const EqmomBirthKernel& birth, do
     for (std::size_t s = 0; s < species.size(); ++s)
         packet.push_back(binary64::product({count, target, fractions[s]}, species[s].molarMass, target_roundoff));
 
-    const auto allocations = std::span{work.record.allocations}.subspan(first);
+    const auto packet_at = [&](std::size_t i)
+    { return native_packets.subspan(i * species.size(), species.size()); };
     MomentSums moles(species.size());
-    for (const auto& sample : allocations)
+    for (std::size_t i = 0; i < samples.size(); ++i)
         for (std::size_t s = 0; s < species.size(); ++s)
-            moles[s] += sample.family_mole_change[s];
+            moles[s] += packet_at(i)[s];
 
     const auto check_moles = [&]
     {
@@ -1324,25 +1437,28 @@ void targeted_birth_material(SourceWork& work, const EqmomBirthKernel& birth, do
         }
         return true;
     };
+    const auto coordinate = EqmomSegmentCoordinate{schema, birth.segment};
     if (!within_target())
     {
         // A common scale preserves fixed composition on every sample.
         // The small downward margin covers rounding of the scaled packets.
         factor *= 1 - 4 * binary64::epsilon;
         std::ranges::fill(moles, Sum{});
-        for (auto& sample : allocations)
+        for (std::size_t i = 0; i < samples.size(); ++i)
         {
+            auto sampled_packet = packet_at(i);
             for (std::size_t s = 0; s < species.size(); ++s)
             {
-                auto& amount = sample.family_mole_change[s];
+                auto& amount = sampled_packet[s];
                 const double scaled = factor * amount;
                 require(amount == 0 || scaled > 0, IntegrationFailure,
                     "EQMOM targeted birth replay lost a positive material sample.");
                 amount = scaled;
                 moles[s] += amount;
             }
-            const double material = scaled_material(schema, sample.count, sample.product_mass_kg);
-            require(binary64::close(schema.scaled_mass(sample.family_mole_change), material, roundoff),
+            const double mass = coordinate.local_to_physical_mass_kg(samples[i].local);
+            const double material = scaled_material(schema, samples[i].weight, mass);
+            require(binary64::close(schema.scaled_mass(sampled_packet), material, roundoff),
                 IntegrationFailure, "EQMOM targeted birth adjusted packet differs from its physical sample.");
         }
         check_moles();
@@ -1350,6 +1466,13 @@ void targeted_birth_material(SourceWork& work, const EqmomBirthKernel& birth, do
             "EQMOM targeted birth replay cannot fit its exact target donor packet.");
     }
     work.exchange(packet, birth.counterpart);
+    if (work.retain_replay || work.compact)
+        for (std::size_t i = 0; i < samples.size(); ++i)
+        {
+            const double mass = coordinate.local_to_physical_mass_kg(samples[i].local);
+            work.receipt({EqmomAllocationKind::Birth, samples[i].weight, {}, {}, 0, 0, mass},
+                &birth.counterpart, packet_at(i));
+        }
 }
 
 std::vector<Measure> gaussian_birth_replay(const EqmomPopulationSchema& schema, std::size_t segment,
@@ -1426,9 +1549,8 @@ void births(SourceWork& work)
         const int units = coordinate.contraction_exponent(exact);
         Sum extensive_mass, replay_mass;
         coordinate.append_mass_to(extensive_mass, exact, units);
-        // Freeze positive samples for thermal replay of the birth packet.
-        const auto first = work.record.allocations.size();
         std::vector<Measure> samples;
+        std::vector<double> native_packets;
         try
         {
             samples = panel_rule(work.schema, r, component, 0, local_upper(spec), atomic);
@@ -1447,8 +1569,12 @@ void births(SourceWork& work)
         }
         const auto record_samples = [&]
         {
-            for (const auto& p : samples)
+            const std::size_t width = work.pre.moles.size();
+            if (birth.target_mean_mass_kg)
+                native_packets.resize(samples.size() * width);
+            for (std::size_t i = 0; i < samples.size(); ++i)
             {
+                const auto& p = samples[i];
                 const double mass = coordinate.local_to_physical_mass_kg(p.local);
                 require(schema.owning_segment(mass) == r, SupportViolation, "EQMOM birth sample left its segment.");
                 if (birth.target_mean_mass_kg)
@@ -1456,15 +1582,12 @@ void births(SourceWork& work)
                         "EQMOM targeted birth sample rounded onto a physical cut.");
                 ScaledMass::product({p.weight, mass}).append_to(replay_mass, units);
                 const double material = scaled_material(work.schema, p.weight, mass);
-                EqmomFrozenAllocationReceipt allocation{EqmomAllocationKind::Birth, p.weight, {}, {}, 0, 0, mass};
                 if (birth.target_mean_mass_kg)
-                {
-                    allocation.counterpart = birth.counterpart;
-                    allocation.family_mole_change = schema.species_moles(material);
-                    work.record.allocations.push_back(std::move(allocation));
-                }
+                    eqmom_coordinate_detail::species_moles(schema, material,
+                        std::span{native_packets}.subspan(i * width, width));
                 else
-                    work.material(std::move(allocation), birth.counterpart, material);
+                    work.material({EqmomAllocationKind::Birth, p.weight, {}, {}, 0, 0, mass},
+                        birth.counterpart, material);
             }
         };
         try
@@ -1478,7 +1601,6 @@ void births(SourceWork& work)
             // Full support has a Gaussian rule for the same kernel. Use it
             // if individual adaptive tail packets cannot represent moles.
             // A source-rule support failure is handled before this retry.
-            work.record.allocations.resize(first);
             replay_mass = {};
             try
             {
@@ -1495,7 +1617,8 @@ void births(SourceWork& work)
         require(agrees(replay_mass.value(), extensive_mass.value(), roundoff), IntegrationFailure,
             "EQMOM birth replay did not reproduce the integrated material.");
         if (birth.target_mean_mass_kg)
-            targeted_birth_material(work, birth, component.weight, units, extensive_mass, replay_mass, first);
+            targeted_birth_material(work, birth, component.weight, units, extensive_mass, replay_mass,
+                samples, native_packets);
     }
 }
 
@@ -1507,13 +1630,92 @@ struct FilmSample
     double per_bubble_amount = 0.;
 };
 
-EqmomFilmValues film_values(const SourceWork& work, const EqmomSecondaryPoint& point)
+// This table belongs to one full/first-half comparison within one cell.
+// Stage-dependent film alpha, root and terminal decisions stay in each attempt.
+class FilmCoefficientReuse
 {
-    const auto values = work.batch.film->values(point, work.schema.segments()[point.segment_index].law_regime_tag);
-    require(nonnegative(values.coefficient_m_per_s) && nonnegative(values.transfer_area_m2) &&
-                nonnegative(values.equilibrium_mol_per_m3),
-        InvalidInput, "Invalid EQMOM frozen film properties.");
-    return values;
+public:
+    bool begin(const EqmomImplicitFilm& film)
+    {
+        // A library that cannot recognize hidden RTTI across images simply uses
+        // the supplied callback with its ordinary evaluation semantics.
+        const auto* law = film.values.target<eqmom_source_detail::FrozenMassFilmLaw>();
+        if (std::exchange(first_, false))
+        {
+            if (!law)
+                return false;
+            law_ = *law;
+            species_ = film.species;
+            return true;
+        }
+        collect_ = false;
+        return table_ && law && species_ == film.species && law_->matches(*law);
+    }
+
+    template<class Evaluate>
+    EqmomFilmValues values(double mass, std::uint32_t regime, Evaluate&& evaluate)
+    {
+        if (!table_)
+            table_ = std::make_unique<Table>();
+        auto& table = *table_;
+        const auto bits = std::bit_cast<std::uint64_t>(mass);
+        constexpr auto mask = max_entries * 2 - 1;
+        // Mix the significand and exponent before indexing the power-of-two table.
+        auto hash = bits ^ (static_cast<std::uint64_t>(regime) << 32);
+        hash ^= hash >> 33;
+        hash *= 0xff51afd7ed558ccdULL;
+        hash ^= hash >> 33;
+        auto slot = static_cast<std::size_t>(hash) & mask;
+        while (const auto index = table.index[slot])
+        {
+            const auto& entry = table.entries[index - 1];
+            if (entry.mass_bits == bits && entry.regime == regime)
+                return entry.values;
+            slot = (slot + 1) & mask;
+        }
+        const auto values = evaluate();
+        if (collect_ && table.size < max_entries)
+        {
+            table.entries[table.size++] = {bits, regime, values};
+            table.index[slot] = static_cast<std::uint16_t>(table.size);
+        }
+        return values;
+    }
+
+private:
+    static constexpr std::size_t max_entries = 512;
+    struct Entry
+    {
+        std::uint64_t mass_bits;
+        std::uint32_t regime;
+        EqmomFilmValues values;
+    };
+    struct Table
+    {
+        // A nonzero index is installed only after storing its corresponding entry.
+        Table() {}
+        std::array<std::uint16_t, 2 * max_entries> index{};
+        std::array<Entry, max_entries> entries;
+        std::size_t size = 0;
+    };
+    std::unique_ptr<Table> table_;
+    std::optional<eqmom_source_detail::FrozenMassFilmLaw> law_;
+    SpeciesId species_{};
+    bool first_ = true, collect_ = true;
+};
+
+EqmomFilmValues film_values(const SourceWork& work, const EqmomSecondaryPoint& point, FilmCoefficientReuse* reuse)
+{
+    const auto regime = work.schema.segments()[point.segment_index].law_regime_tag;
+    const auto evaluate = [&]
+    {
+        const auto values = work.batch.film->values(point, regime);
+        require(nonnegative(values.coefficient_m_per_s) && nonnegative(values.transfer_area_m2) &&
+                    nonnegative(values.equilibrium_mol_per_m3),
+            InvalidInput, "Invalid EQMOM frozen film properties.");
+        return values;
+    };
+    return reuse ? reuse->values(point.physical_mass_kg, regime, evaluate) : evaluate();
 }
 
 struct FilmProbe
@@ -1549,21 +1751,57 @@ struct FilmComponent
     eqmom_source_detail::PositiveRuleCache positive_rules;
 };
 
+// A typical active attempt inserts about 350 probe nodes. Bound the pooled
+// storage itself; a larger map keeps its ordinary allocation and lifetime.
+class FilmProbeStorage final : public std::pmr::memory_resource
+{
+    alignas(std::max_align_t) std::array<std::byte, 24 * 1024> buffer;
+    std::size_t used = 0;
+
+    void* do_allocate(std::size_t bytes, std::size_t alignment) override
+    {
+        const auto size = std::max(bytes, std::size_t{1});
+        auto space = buffer.size() - used;
+        void* next = buffer.data() + used;
+        if (std::align(alignment, size, next, space))
+        {
+            used = buffer.size() - space + size;
+            return next;
+        }
+        return std::pmr::new_delete_resource()->allocate(bytes, alignment);
+    }
+
+    void do_deallocate(void* address, std::size_t bytes, std::size_t alignment) override
+    {
+        const std::less<const void*> before;
+        if (before(address, buffer.data()) || !before(address, buffer.data() + buffer.size()))
+            std::pmr::new_delete_resource()->deallocate(address, bytes, alignment);
+    }
+
+    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
+
+public:
+    FilmProbeStorage() = default;
+    FilmProbeStorage(const FilmProbeStorage&) = delete;
+    FilmProbeStorage& operator=(const FilmProbeStorage&) = delete;
+};
+
 // The canonical predecessor quadrature remains the thermal state anchor.
 // These positive restricted rules are donor atoms for the film allocations only.
 class ContinuousFilm
 {
 public:
-    ContinuousFilm(const SourceWork& w, std::size_t s, double old_moles)
-        : work(w), law(*w.batch.film), coordinate(w.schema, 0), available(old_moles),
+    ContinuousFilm(const SourceWork& w, std::size_t s, double old_moles, FilmCoefficientReuse* reuse)
+        : work(w), law(*w.batch.film), coefficient_reuse(reuse), coordinate(w.schema, 0), available(old_moles),
           molar_mass(w.schema.catalog().species()[s].molarMass), lower(coordinate.lower_mass_kg()),
           limit(old_moles + w.pre.moles[s]), species(s)
     {
         const auto& inverted = work.pre.inversion.segments[0];
         const auto primary = std::span{inverted.components}.first(inverted.active_components);
-        rates.resize(primary.size());
+        rates.reserve(primary.size());
         for (std::size_t i = 0; i < primary.size(); ++i)
         {
+            rates.emplace_back(&probe_storage);
             if (!(primary[i].width > 0))
                 continue;
             const auto& kernel = primary[i];
@@ -1679,12 +1917,16 @@ public:
 private:
     const SourceWork& work;
     const EqmomImplicitFilm& law;
+    FilmCoefficientReuse* coefficient_reuse;
     EqmomSegmentCoordinate coordinate;
     double available, molar_mass, lower, limit;
     std::size_t species;
     bool allow_acceleration = true;
     std::vector<FilmComponent> components;
-    mutable std::vector<std::unordered_map<double, FilmProbe>> rates;
+    // Probes live through both root methods. A map rehash preserves references to
+    // them, and the attempt releases all node storage together after the solve.
+    FilmProbeStorage probe_storage;
+    mutable std::vector<std::pmr::unordered_map<double, FilmProbe>> rates;
 
     static bool converged(double residual, double available, double dissolved)
     {
@@ -1753,7 +1995,7 @@ private:
         const double mass = coordinate.local_to_physical_mass_kg(local);
         require(std::isfinite(mass) && mass > 0, IntegrationFailure,
             "EQMOM continuous film has an unresolved physical abscissa.");
-        const auto values = film_values(work, {0, component, mass, local, 1., false});
+        const auto values = film_values(work, {0, component, mass, local, 1., false}, coefficient_reuse);
         const double alpha = (work.batch.duration_s / law.liquid_volume_m3) * values.coefficient_m_per_s *
                              values.transfer_area_m2;
         require(nonnegative(alpha), IntegrationFailure, "Unrepresentable EQMOM continuous film coefficient.");
@@ -1974,7 +2216,7 @@ private:
         {
             if (p.segment_index == 0 && first[p.primary_component_index].width > 0)
                 continue;
-            const auto values = film_values(work, p);
+            const auto values = film_values(work, p, coefficient_reuse);
             const double alpha = (work.batch.duration_s / law.liquid_volume_m3) * values.coefficient_m_per_s *
                                  values.transfer_area_m2;
             add(p, {p.local_coordinate, p.physical_mass_kg, alpha, values.equilibrium_mol_per_m3});
@@ -1995,7 +2237,7 @@ private:
     }
 };
 
-void film(SourceWork& work, const CellSpeciesState& initial)
+void film(SourceWork& work, const CellSpeciesState& initial, FilmCoefficientReuse* reuse)
 {
     const auto& law = *work.batch.film;
     const auto& schema = work.schema;
@@ -2011,11 +2253,13 @@ void film(SourceWork& work, const CellSpeciesState& initial)
     const auto* lower_outlet = work.batch.lower_outlet
         ? std::get_if<EqmomPhaseExchange>(&*work.batch.lower_outlet) : nullptr;
     const bool complete_dissolution = lower_outlet && *lower_outlet == EqmomPhaseExchange::Dissolved;
+    if (reuse && !reuse->begin(law))
+        reuse = nullptr;
     std::vector<FilmSample> samples;
     std::size_t active = 0;
     for (const auto& point : work.pre.rule.points)
     {
-        const auto values = film_values(work, point);
+        const auto values = film_values(work, point, reuse);
         const double alpha = ((work.batch.duration_s / law.liquid_volume_m3) * point.weight) *
                              values.coefficient_m_per_s * values.transfer_area_m2;
         require(nonnegative(alpha), IntegrationFailure, "Unrepresentable EQMOM film coefficient.");
@@ -2030,7 +2274,7 @@ void film(SourceWork& work, const CellSpeciesState& initial)
         return;
     }
 
-    if (complete_dissolution)
+    if (complete_dissolution && work.retain_replay)
         work.record.dissolved_film = EqmomDissolvedFilmReceipt{law.species};
     Sum released;
     double solved = available;
@@ -2118,17 +2362,20 @@ void film(SourceWork& work, const CellSpeciesState& initial)
     if (complete_dissolution && schema.lower_boundary_policy() == EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum &&
         schema.segments().front().kernel == EqmomKernelKind::Beta)
     {
-        ContinuousFilm continuous(work, species, available);
+        ContinuousFilm continuous(work, species, available, reuse);
         if (continuous.crosses_lower(solved, samples))
         {
             solved = continuous.solve(solved, continuous_points, samples);
             points = continuous_points;
-            work.record.dissolved_film->includes_lower_outlet = true;
+            if (work.retain_replay)
+                work.record.dissolved_film->includes_lower_outlet = true;
         }
     }
     const bool grouped = !continuous_points.empty();
     FilmMaterial material;
     Sum net;
+    const EqmomTransferCounterpart dissolved_counterpart = EqmomPhaseExchange::Dissolved;
+    std::vector<double> packet(work.pre.moles.size());
     const double lower_mass = schema.segments().front().lower_mass_kg;
     bool all_exit_lower = complete_dissolution ||
                           schema.lower_boundary_policy() == EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum;
@@ -2165,19 +2412,19 @@ void film(SourceWork& work, const CellSpeciesState& initial)
         all_exit_lower &= mass < lower_mass || (complete_dissolution && mass == 0);
         EqmomFrozenAllocationReceipt resize{
             EqmomAllocationKind::Film, p.weight, p.segment_index, {}, p.physical_mass_kg, 0, mass};
-        std::vector<double> packet(work.pre.moles.size());
         if (grouped)
         {
             material.add(p.weight, p.physical_mass_kg, mass, lower_mass);
-            packet[species] = film_node_moles(schema, species, p.weight, mass - p.physical_mass_kg);
-            resize.counterpart = EqmomPhaseExchange::Dissolved;
-            resize.family_mole_change = std::move(packet);
-            work.record.allocations.push_back(std::move(resize));
+            if (work.retain_replay)
+            {
+                packet[species] = film_node_moles(schema, species, p.weight, mass - p.physical_mass_kg);
+                work.receipt(std::move(resize), &dissolved_counterpart, packet);
+            }
         }
         else
         {
             packet[species] = amount;
-            work.material(std::move(resize), EqmomPhaseExchange::Dissolved, 0, packet, false);
+            work.material(std::move(resize), dissolved_counterpart, 0, packet, false);
             net += amount;
         }
 
@@ -2185,10 +2432,9 @@ void film(SourceWork& work, const CellSpeciesState& initial)
         {
             work.outlet += p.weight;
             EqmomFrozenAllocationReceipt terminal{EqmomAllocationKind::LowerOutlet, p.weight, p.segment_index, {}, mass};
-            terminal.counterpart = EqmomPhaseExchange::Dissolved;
-            terminal.family_mole_change.resize(work.pre.moles.size());
-            terminal.family_mole_change[species] = film_node_moles(schema, species, p.weight, -mass);
-            work.record.allocations.push_back(std::move(terminal));
+            if (work.retain_replay)
+                packet[species] = film_node_moles(schema, species, p.weight, -mass);
+            work.receipt(std::move(terminal), &dissolved_counterpart, packet, true);
         }
         else if (mass > 0)
             work.product(mass, p.weight, p.segment_index, false);
@@ -2218,14 +2464,16 @@ void film(SourceWork& work, const CellSpeciesState& initial)
     if (grouped)
     {
         auto groups = material.groups(schema, species);
-        std::vector<double> packet(work.pre.moles.size());
-        for (const auto& group : groups)
+        for (std::size_t i = 0; i < groups.size(); ++i)
         {
-            packet[species] = group.family_moles;
-            work.exchange(packet, EqmomPhaseExchange::Dissolved);
-            net += group.family_moles;
+            packet[species] = groups[i].family_moles;
+            work.exchange(packet, dissolved_counterpart);
+            net += packet[species];
+            if (work.compact)
+                work.compact->grouped_exchanges[i] = {species, packet[species]};
         }
-        work.record.dissolved_film->grouped_material = groups;
+        if (work.retain_replay)
+            work.record.dissolved_film->grouped_material = groups;
     }
     Sum audited;
     audited += available;
@@ -2262,7 +2510,8 @@ void film(SourceWork& work, const CellSpeciesState& initial)
         if (complete_dissolution)
         {
             work.dissolved.credit[species] = work.family.debit[species];
-            work.record.dissolved_film->exhausted_original_stock = true;
+            if (work.retain_replay)
+                work.record.dissolved_film->exhausted_original_stock = true;
         }
     }
 }
@@ -2332,7 +2581,7 @@ std::string endpoint_witness(const SourceWork& work, const EqmomPopulationEndpoi
 }
 
 EqmomPopulationAdvance finish(SourceWork& work, const CellSpeciesState& initial,
-    const EqmomBetaReductionPolicy* beta_reduction, bool reduce_resolved)
+    const EqmomBetaReductionPolicy* beta_reduction, bool reduce_resolved, ClosureProof* successor)
 {
     const auto& schema = work.schema;
     const auto& catalog = schema.catalog();
@@ -2384,13 +2633,15 @@ EqmomPopulationAdvance finish(SourceWork& work, const CellSpeciesState& initial,
         InconsistentEndpoint, "EQMOM event counts do not reproduce the constructive endpoint.");
 
     auto& signed_change = work.record.signed_moment_change.moments;
-    signed_change.reserve(work.endpoint.size());
+    if (work.retain_replay)
+        signed_change.reserve(work.endpoint.size());
     for (std::size_t k = 0; k < work.endpoint.size(); ++k)
     {
         Sum change = work.created[k];
         for (const double part : work.consumed[k].components())
             change += -part;
-        signed_change.push_back(change.value());
+        if (work.retain_replay)
+            signed_change.push_back(change.value());
         change += work.pre.moments.moments[k];
         const double scale = std::max(work.consumed[k].value(), work.created[k].value());
         require(
@@ -2410,14 +2661,17 @@ EqmomPopulationAdvance finish(SourceWork& work, const CellSpeciesState& initial,
             endpoint.quadrature = build_eqmom_quadrature(work.schema, endpoint.moments, inversion);
         if (beta_reduction && endpoint.population.number > 0 && (!resolved || reduce_resolved))
         {
-            auto physical_successor = endpoint.moments;
+            auto physical_successor = work.retain_replay ? endpoint.moments : EqmomExpandedMoments{};
             if (eqmom_reduction_detail::apply(schema, endpoint.population.number, moles, *beta_reduction,
                     endpoint.moments, endpoint.population.shape, resolved ? nullptr : &inversion))
             {
                 inversion = invert_eqmom_moments(schema, endpoint.moments);
                 endpoint.quadrature = build_eqmom_quadrature(schema, endpoint.moments, inversion);
-                work.record.beta_reduction = EqmomBetaReductionReplay{
-                    *beta_reduction, std::move(physical_successor), moles};
+                if (work.retain_replay)
+                    work.record.beta_reduction = EqmomBetaReductionReplay{
+                        *beta_reduction, std::move(physical_successor), moles};
+                if (work.compact)
+                    work.compact->reduced = true;
             }
         }
         for (std::size_t r = 0; r < inversion.segments.size(); ++r)
@@ -2426,6 +2680,12 @@ EqmomPopulationAdvance finish(SourceWork& work, const CellSpeciesState& initial,
                     "EQMOM endpoint inversion rejected segment " + std::to_string(r) + " with status " +
                         std::to_string(static_cast<int>(inversion.segments[r].status)) + "." +
                         endpoint_witness(work, endpoint, moles)};
+        if (successor)
+        {
+            // This proof describes only the reconciled compact endpoint, including any shape reduction.
+            const double scaled_mass = schema.scaled_mass(moles);
+            *successor = {schema.fingerprint(), endpoint.population, std::move(moles), scaled_mass, std::move(inversion)};
+        }
     }
     catch (const std::invalid_argument& error)
     {
@@ -2434,16 +2694,19 @@ EqmomPopulationAdvance finish(SourceWork& work, const CellSpeciesState& initial,
         failed.diagnostic = std::string(error.what()) + endpoint_witness(work, endpoint, moles);
         return failed;
     }
-    work.record.successor_moments = endpoint.moments;
-    work.record.coalescence_count = work.coalesced.value();
-    work.record.breakup_count = work.broken.value();
-    for (std::size_t k = 0; k < work.forward.size(); ++k)
-        work.record.crossings.push_back(crossing(work.schema, k, work.forward[k], work.backward[k]));
     EqmomPopulationAdvance result;
     result.status = Accepted;
+    for (std::size_t k = 0; k < work.forward.size(); ++k)
+        result.crossings.push_back(crossing(work.schema, k, work.forward[k], work.backward[k]));
+    if (work.retain_replay)
+    {
+        work.record.successor_moments = endpoint.moments;
+        work.record.coalescence_count = work.coalesced.value();
+        work.record.breakup_count = work.broken.value();
+        work.record.crossings = result.crossings;
+        result.replay.push_back(std::make_shared<const EqmomSubstepReplayRecord>(std::move(work.record)));
+    }
     result.endpoint = std::move(endpoint);
-    result.crossings = work.record.crossings;
-    result.replay.push_back(std::make_shared<const EqmomSubstepReplayRecord>(std::move(work.record)));
     return result;
 }
 
@@ -2681,28 +2944,49 @@ EqmomBirthKernel make_eqmom_beta_birth_for_mean_mass(const EqmomPopulationSchema
     return birth;
 }
 
-EqmomPopulationAdvance eqmom_source_detail::advance_once(const EqmomPopulationSchema& schema, const CellSpeciesState& species,
+namespace
+{
+struct TrialStorage
+{
+    bool replay = true;
+    CompactStepReceipts* compact = nullptr;
+    std::optional<ClosureStorage>* shared = nullptr;
+    ClosureView borrowed{};
+    ClosureProof* successor = nullptr;
+    FilmCoefficientReuse* film_reuse = nullptr;
+};
+
+EqmomPopulationAdvance advance_trial(const EqmomPopulationSchema& schema, const CellSpeciesState& species,
     const EqmomPopulationState& population, const EqmomEventBatch& batch, const EqmomSourceControls& controls,
-    const EqmomBetaReductionPolicy* beta_reduction, bool reduce_resolved)
+    const EqmomBetaReductionPolicy* beta_reduction, bool reduce_resolved, const TrialStorage& trial)
 {
     EqmomEventStatus exception_status = InvalidInput;
     try
     {
         validate_batch(schema, batch, controls);
         exception_status = InvalidState;
-        const auto frozen = freeze(schema, species, population);
+        std::optional<ClosureStorage> local;
+        auto& storage = trial.shared ? *trial.shared : local;
+        auto closure = storage ? storage->view() : trial.borrowed;
+        auto stocks = native_stock(schema, species);
+        if (!closure.proof || !closure.proof->matches(schema, population, stocks))
+        {
+            storage = freeze(schema, population, std::move(stocks));
+            closure = storage->view();
+        }
+        const auto frozen = closure.frozen();
         exception_status = InvalidInput;
-        SourceWork work(schema, batch, controls, frozen);
+        SourceWork work(schema, batch, controls, frozen, trial.replay, trial.compact);
         certify_support(work);
         if (batch.film)
-            film(work, species);
+            film(work, species, trial.film_reuse);
         else
         {
             integrate_donors(work);
             integrate_pairs(work);
         }
         births(work);
-        auto result = finish(work, species, beta_reduction, reduce_resolved);
+        auto result = finish(work, species, beta_reduction, reduce_resolved, trial.successor);
         result.attempted_steps = 1;
         return result;
     }
@@ -2723,6 +3007,26 @@ EqmomPopulationAdvance eqmom_source_detail::advance_once(const EqmomPopulationSc
         return rejected(exception_status, error.what());
     }
 }
+} // namespace
+
+EqmomPopulationAdvance eqmom_source_detail::advance_once(const EqmomPopulationSchema& schema,
+    const CellSpeciesState& species, const EqmomPopulationState& population, const EqmomEventBatch& batch,
+    const EqmomSourceControls& controls, const EqmomBetaReductionPolicy* beta_reduction, bool reduce_resolved,
+    BoussinesqSourceReceipts* receipts)
+{
+    CompactStepReceipts compact;
+    auto result = advance_trial(schema, species, population, batch, controls, beta_reduction, reduce_resolved,
+        {.replay = !receipts, .compact = receipts ? &compact : nullptr});
+    if (result.accepted() && receipts)
+    {
+        BoussinesqSourceReceipts accepted;
+        Sum lower_exits;
+        compact.append_to(accepted, lower_exits);
+        accepted.lower_exit_count = lower_exits.value();
+        *receipts = std::move(accepted);
+    }
+    return result;
+}
 
 EqmomPopulationAdvance advance_eqmom_population(const EqmomPopulationSchema& schema, const CellSpeciesState& species,
     const EqmomPopulationState& population, const EqmomEventBatch& batch, const EqmomSourceControls& controls)
@@ -2734,7 +3038,7 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
     const CellSpeciesState& species, const EqmomPopulationState& population, const EqmomEventBatch& batch,
     const EqmomSubstepControls& controls, const eqmom_source_detail::StageEvents& stage_events,
     eqmom_source_detail::SubstepSchedule* schedule, const EqmomBetaReductionPolicy* beta_reduction,
-    bool reduce_resolved)
+    bool reduce_resolved, BoussinesqSourceReceipts* receipts)
 {
     using eqmom_source_detail::SubstepSchedule;
     if (!(controls.relative_tolerance > 0 && controls.relative_tolerance < 1 &&
@@ -2742,8 +3046,11 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
         return rejected(InvalidInput, "Invalid EQMOM step-doubling controls.");
 
     SubstepSchedule accepted_schedule;
+    BoussinesqSourceReceipts accepted_receipts;
+    Sum lower_exits;
     std::size_t next_leaf = 0, attempts = 0, refinements = 0, crossing_refinements = 0;
-    const auto run = [&](const CellSpeciesState& stocks, const EqmomPopulationState& state, EqmomEventBatch trial)
+    const auto run = [&](const CellSpeciesState& stocks, const EqmomPopulationState& state, EqmomEventBatch trial,
+                         const TrialStorage& storage)
     {
         if (attempts > std::numeric_limits<std::uint64_t>::max() - batch.substep_id)
             return rejected(InvalidInput, "Overflowed EQMOM substep sequence.");
@@ -2758,7 +3065,7 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
             trial = std::move(events);
         }
         trial.substep_id = batch.substep_id + attempts++;
-        return advance_once(schema, stocks, state, trial, controls.source, beta_reduction, reduce_resolved);
+        return advance_trial(schema, stocks, state, trial, controls.source, beta_reduction, reduce_resolved, storage);
     };
     const auto solve = [&](auto&& self, const CellSpeciesState& stocks, const EqmomPopulationState& state,
                            const EqmomEventBatch& interval, unsigned depth, std::uint32_t node,
@@ -2780,9 +3087,12 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
             }
         }
         EqmomPopulationAdvance full;
+        std::optional<ClosureStorage> shared;
+        std::optional<FilmCoefficientReuse> film_reuse;
         if (!retain_partition)
         {
-            full = run(stocks, state, interval);
+            film_reuse.emplace();
+            full = run(stocks, state, interval, {.replay = false, .shared = &shared, .film_reuse = &*film_reuse});
             if (!refineable(full.status))
                 return full;
         }
@@ -2797,12 +3107,21 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
         right.duration_s = end - mid;
         if (!retain_partition)
         {
-            auto first = run(stocks, state, left);
+            CompactStepReceipts first_compact;
+            ClosureProof successor;
+            auto first = run(stocks, state, left, {.replay = !receipts,
+                .compact = receipts ? &first_compact : nullptr, .shared = &shared, .successor = &successor,
+                .film_reuse = &*film_reuse});
+            film_reuse.reset();
+            shared.reset();
             if (!refineable(first.status))
                 return first;
             if (first.accepted())
             {
-                auto second = run(first.endpoint->species, first.endpoint->population, right);
+                CompactStepReceipts second_compact;
+                auto second = run(first.endpoint->species, first.endpoint->population, right, {.replay = !receipts,
+                    .compact = receipts ? &second_compact : nullptr,
+                    .borrowed = {&successor, &first.endpoint->moments, &first.endpoint->quadrature}});
                 if (!refineable(second.status))
                     return second;
                 if (full.accepted() && second.accepted())
@@ -2812,6 +3131,11 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
                     {
                         if (schedule && node != 1)
                             accepted_schedule.leaves.push_back(node);
+                        if (receipts)
+                        {
+                            first_compact.append_to(accepted_receipts, lower_exits);
+                            second_compact.append_to(accepted_receipts, lower_exits);
+                        }
                         return join(schema, std::move(first), std::move(second));
                     }
                     if (exhausted)
@@ -2848,6 +3172,11 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
         {
             require(next_leaf == schedule->leaves.size(), InvalidInput, "Extra leaves in EQMOM substep schedule.");
             *schedule = std::move(accepted_schedule);
+        }
+        if (result.accepted() && receipts)
+        {
+            accepted_receipts.lower_exit_count = lower_exits.value();
+            *receipts = std::move(accepted_receipts);
         }
         result.attempted_steps = attempts;
         result.refinements = refinements;

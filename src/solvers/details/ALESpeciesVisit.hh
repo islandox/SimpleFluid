@@ -2,6 +2,7 @@
 
 #include "equations/BoussinesqEqmomOptions.hh"
 #include "equations/ReactionMechanism.hh"
+#include "equations/SpeciesInventoryHistory.hh"
 #include "solvers/details/ALESpeciesConvergence.hh"
 #include "solvers/details/SpeciesSurfaceAccounting.hh"
 #include "utils/CompensatedSum.hh"
@@ -103,20 +104,30 @@ void visit_typed_gas_state(const Model& model, const Mesh& mesh, const LiquidOnl
             plan.visit_nonliquid(sink, [&](std::size_t i) { return value_at(offset + i); });
         }
     };
-    for (std::size_t owned = 0; owned < mesh.num_owned_cells(); ++owned)
+    const auto owned_cells = mesh.num_owned_cells();
+    const reacting_species_detail::OwnedSpeciesReadView species_view(model, owned_cells);
+    const reacting_species_detail::OwnedPopulationNumberReadView number_view(model, owned_cells);
+    const auto material_volume = model.material_volume_source().owned_read_view();
+    const std::array fields{model.thermal_source().owned_read_view(), model.liquid_mass_density().owned_read_view(),
+        model.pure_liquid_density().owned_read_view(), model.absolute_pressure().owned_read_view()};
+    for (std::size_t owned = 0; owned < owned_cells; ++owned)
     {
         const auto cell = static_cast<typename Model::local_ordinal_type>(owned);
-        const auto species = model.cell_species_state(cell);
+        const auto volume = mesh.cell_volume(cell);
+        const auto species = species_view.state(owned, volume);
         visit_base_amounts([&](std::size_t i) { return species.amounts[i]; });
         for (const auto& population : species.dispersedPopulations)
             plan.visit_nonliquid(sink, [&](std::size_t i) { return population.amounts[i]; });
-        for (const auto& population : options.population_ids)
-            sink.ordinary(
-                model.population_number_field(population).value(cell) * mesh.cell_volume(cell));
+        for (std::size_t p = 0; p < options.population_ids.size(); ++p)
+            sink.ordinary(number_view.density(owned, p) * volume);
         if (options.eqmom)
         {
             const auto& schema = *options.eqmom->schema;
-            const double number = model.population_number_field(schema.population()).value(cell) * mesh.cell_volume(cell);
+            const auto population = std::ranges::find(options.population_ids, schema.population());
+            if (population == options.population_ids.end())
+                throw std::invalid_argument("Unknown population number field.");
+            const auto index = static_cast<std::size_t>(population - options.population_ids.begin());
+            const double number = number_view.density(owned, index) * volume;
             const auto moments = Reacting::eqmom_unpack_moments(schema, number,
                 species.dispersedPopulations.front().amounts, model.eqmom_shapes()[owned]);
             // The expanded block includes every segment's own order range,
@@ -126,11 +137,10 @@ void visit_typed_gas_state(const Model& model, const Mesh& mesh, const LiquidOnl
         }
         // The subtractive material-volume diagnostic does not drive the ALE target.
         // Exact old/new material volumes and transport packets have their own physical gate.
-        if (!std::isfinite(model.material_volume_source().value(cell)))
+        if (!std::isfinite(material_volume(owned, 0)))
             throw std::runtime_error("ALE material-volume diagnostic is nonfinite.");
-        for (const auto* field : {&model.thermal_source(), &model.liquid_mass_density(),
-                 &model.pure_liquid_density(), &model.absolute_pressure()})
-            sink.ordinary(field->value(cell));
+        for (const auto& field : fields)
+            sink.ordinary(field(owned, 0));
         const auto append_delta = [&](const Reacting::CellSpeciesState* delta)
         {
             if (delta && (delta->amounts.size() != species.amounts.size() ||

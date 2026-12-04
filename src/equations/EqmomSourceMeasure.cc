@@ -246,7 +246,13 @@ struct EndpointRules
     }
 };
 
-Moments evaluate_panel(const Panel& panel, double left, double right, double count, std::vector<MeasureNode>* nodes)
+struct PanelNodes
+{
+    std::array<MeasureNode, 2 * gauss_x.size()> values;
+    std::size_t used = 0;
+};
+
+Moments evaluate_panel(const Panel& panel, double left, double right, double count, PanelNodes* nodes)
 {
     Sums sums;
     const auto add = [&](MeasureNode node)
@@ -256,11 +262,7 @@ Moments evaluate_panel(const Panel& panel, double left, double right, double cou
         if (!(node.weight > 0) || !(node.local >= panel.lo && node.local <= panel.hi))
             throw std::invalid_argument("Unrepresentable EQMOM measure quadrature.");
         if (nodes != nullptr)
-        {
-            if ((panel.lo == 0 && node.local == 0) || (panel.kernel.beta && panel.hi == 1 && node.local == 1))
-                throw std::invalid_argument("EQMOM continuous quadrature rounded to a support boundary.");
-            nodes->push_back(node);
-        }
+            nodes->values[nodes->used++] = node;
         add_moments(sums, node.local, node.weight);
     };
 
@@ -337,13 +339,14 @@ double interval_probability(const Kernel& kernel, double lo, double hi)
 
 constexpr unsigned maximum_panel_depth = 24;
 
-void append_panel(const Panel& panel, double left, double right, double count, Moments whole, const Moments& reference,
-    double tolerance, double coordinate_roundoff, unsigned depth, std::vector<MeasureNode>& nodes,
-    std::vector<PositiveRuleCache::Decision>* decisions)
+void append_panel(const Panel& panel, double left, double right, double count, const Moments& whole,
+    const PanelNodes& candidates, const Moments& reference, double tolerance, double coordinate_roundoff,
+    unsigned depth, std::vector<MeasureNode>& nodes, std::vector<PositiveRuleCache::Decision>* decisions)
 {
     const double middle = std::midpoint(left, right);
-    const auto first = evaluate_panel(panel, left, middle, count, nullptr);
-    const auto second = evaluate_panel(panel, middle, right, count, nullptr);
+    PanelNodes left_nodes, right_nodes;
+    const auto first = evaluate_panel(panel, left, middle, count, &left_nodes);
+    const auto second = evaluate_panel(panel, middle, right, count, &right_nodes);
     Moments split{};
     for (std::size_t k = 0; k < split.size(); ++k)
         split[k] = first[k] + second[k];
@@ -352,15 +355,22 @@ void append_panel(const Panel& panel, double left, double right, double count, M
         decisions->push_back({whole, split, maximum_panel_depth - depth, accepted});
     if (accepted)
     {
-        evaluate_panel(panel, left, right, count, &nodes);
+        // A coarse candidate may round to a support boundary and still subdivide successfully.
+        for (std::size_t i = 0; i < candidates.used; ++i)
+        {
+            const auto& node = candidates.values[i];
+            if ((panel.lo == 0 && node.local == 0) || (panel.kernel.beta && panel.hi == 1 && node.local == 1))
+                throw std::invalid_argument("EQMOM continuous quadrature rounded to a support boundary.");
+            nodes.push_back(node);
+        }
         return;
     }
     if (depth == 0)
         throw std::invalid_argument("EQMOM positive quadrature did not converge.");
-    append_panel(panel, left, middle, count, first, reference, tolerance / 2, coordinate_roundoff, depth - 1, nodes,
-        decisions);
-    append_panel(panel, middle, right, count, second, reference, tolerance / 2, coordinate_roundoff, depth - 1, nodes,
-        decisions);
+    append_panel(panel, left, middle, count, first, left_nodes, reference, tolerance / 2, coordinate_roundoff,
+        depth - 1, nodes, decisions);
+    append_panel(panel, middle, right, count, second, right_nodes, reference, tolerance / 2, coordinate_roundoff,
+        depth - 1, nodes, decisions);
 }
 using eqmom_coordinate_detail::EqmomSegmentCoordinate;
 using eqmom_coordinate_detail::ScaledMass;
@@ -575,9 +585,10 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
                             {
                                 const double left = (static_cast<double>(j) / subdivisions) * end;
                                 const double right = (static_cast<double>(j + 1) / subdivisions) * end;
-                                const auto whole = evaluate_panel(panel, left, right, component.weight, nullptr);
-                                append_panel(panel, left, right, component.weight, whole, reference, panel_tolerance,
-                                    coordinate_roundoff, maximum_panel_depth, output, decisions);
+                                PanelNodes candidates;
+                                const auto whole = evaluate_panel(panel, left, right, component.weight, &candidates);
+                                append_panel(panel, left, right, component.weight, whole, candidates, reference,
+                                    panel_tolerance, coordinate_roundoff, maximum_panel_depth, output, decisions);
                             }
                         });
                 };
