@@ -133,9 +133,8 @@ EqmomQuadratureRule build_eqmom_quadrature(
                 const bool valid_local = std::isfinite(coordinate) &&
                                          (coordinate > 0 || (is_dirac && owns_lower && coordinate == 0)) &&
                                          (!bounded || coordinate < 1);
-                const bool valid_mass = std::isfinite(mass) && mass > 0 &&
-                                        (mass > spec.lower_mass_kg || (is_dirac && owns_lower && coordinate == 0)) &&
-                                        mass < spec.upper_mass_kg;
+                const bool valid_mass = schema.segment_supports_mass(segment, mass) &&
+                                        (mass > spec.lower_mass_kg || (is_dirac && coordinate == 0));
                 if (!valid_local || !valid_mass)
                     throw std::invalid_argument(
                         "EQMOM secondary quadrature point is outside its representable support.");

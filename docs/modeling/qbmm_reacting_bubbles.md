@@ -28,9 +28,11 @@ with bulk-volume moment densities $m_{bk} = x_*^k H_{bk} / V_c$ ($\mathrm{kg}^k 
 
 ### Sectional EQMOM for Wide Mass Ranges
 
-A sectional EQMOM family partitions physical bubble mass $m$ (kg) across ordered finite Beta segments and an optional unbounded ShiftedGamma tail. Each segment uses an affine dimensionless coordinate $x$:
+A sectional EQMOM family represents physical bubble mass $m$ (kg) across ordered finite Beta segments and an optional unbounded ShiftedGamma tail. Each segment uses an affine dimensionless coordinate $x$:
 - **`PhysicalMass`:** $m = m_l + ax$ with one or two primary nodes (3 or 5 moments), preserving number and mass linearly through $M_0$ and $M_1$.
 - **`CubeRootPhysicalMass`:** $s = m^{1/3} = b + ax$ with two primary nodes (5 moments), retaining the cubic mass functional through mixing and sources while compressing large mass ratios (e.g., $10^8$ kg ratio $\to \approx 464$ root-mass ratio).
+
+The opt-in cubic Beta/Gamma overlap keeps the Beta upper mass fixed and shifts the Gamma origin into the Beta support. The total distribution is the sum of the two native unweighted distributions. Each segment retains its own label and native moment block. The Hermite weights in the packet rule describe displacement-based source transfer. Stationary bubbles retain their segment labels.
 
 For zero surface tension and common gas density $\rho_g$, exact volume is $G / \rho_g$ and interfacial area is $(36\pi)^{1/3} \rho_g^{-2/3} \int s^2 \, dN$. Positive surface tension uses a separate physical EOS/Laplace solve per sample. See [the piecewise EQMOM contract](../architecture/qbmm_kernel.md#piecewise-eqmom).
 
