@@ -3454,7 +3454,6 @@ TEST(EqmomOverlapTest, ChainSupportsMixedAndTouchingJoinsWithoutChangingHardCutI
 
 TEST(EqmomOverlapTest, TwoJoinFilmRoutesBothDirectionsThroughAnEmptyMiddleSegment)
 {
-    const auto schema = overlapping_family(); // Also exercise the full-exit path below on both chains.
     const auto chain = overlap_family(make_eqmom_overlapping_segments(chain_specs(), {.75, .75}));
     for (const auto [from, to, donor, forward] : {std::tuple{.875, 1.75, 0u, true}, {2.25, .875, 2u, false}})
     {
@@ -3525,9 +3524,18 @@ TEST(EqmomOverlapTest, TwoJoinFilmRoutesBothDirectionsThroughAnEmptyMiddleSegmen
             EXPECT_EQ(detached.advance.crossings[i].right_incidence, preview.crossings[i].right_incidence);
         }
     }
-    for (const auto* family : {&schema, &chain})
+}
+
+TEST(EqmomOverlapTest, CompleteFilmDissolutionFromEitherSideReturnsOnlyToTheLiquid)
+{
+    const auto pair = overlapping_family();
+    const auto chain = overlap_family(make_eqmom_overlapping_segments(chain_specs(), {.75, .75}));
+    for (const auto& [family, kg, donor] :
+        {std::tuple{&pair, 8., 0u}, {&pair, 125., 1u}, {&chain, physical_cube(.875), 0u}, {&chain, 125., 2u}})
     {
-        const auto pre = dirac(*family, 125.);
+        SCOPED_TRACE(kg);
+        const auto pre = dirac(*family, kg);
+        ASSERT_EQ(family->owning_segment(kg), donor);
         auto events = batch(*family, 1.);
         events.lower_outlet = EqmomPhaseExchange::Dissolved;
         events.film = EqmomImplicitFilm{
@@ -3535,7 +3543,8 @@ TEST(EqmomOverlapTest, TwoJoinFilmRoutesBothDirectionsThroughAnEmptyMiddleSegmen
         const auto exited = advance_eqmom_population(*family, pre.species, pre.population, events);
         ASSERT_TRUE(exited.accepted()) << exited.diagnostic;
         EXPECT_EQ(exited.endpoint->population.number, 0.);
-        EXPECT_EQ(exited.endpoint->species.amount(family->catalog(), 7, Phase::Dissolved), 189.);
+        EXPECT_EQ(mass(*family, *exited.endpoint), 0.);
+        EXPECT_EQ(exited.endpoint->species.amount(family->catalog(), 7, Phase::Dissolved), 64. + kg);
         for (const auto& traffic : exited.crossings)
             EXPECT_EQ(traffic.forward_count + traffic.backward_count, 0.);
     }
@@ -3710,7 +3719,10 @@ TEST(EqmomOverlapTest, UnlabeledBirthUsesFinalSizeAndDeclaredKernelKeepsItsLabel
 TEST(EqmomOverlapTest, ContinuousBetaAndGammaFilmMakeRealizableReceivingMeasures)
 {
     const auto chain = overlap_family(make_eqmom_overlapping_segments(chain_specs(), {.75, .75}));
-    double min_hankel = inf, min_localizer = inf;
+    double min_hankel = inf, min_localizer = inf, min_receiving_abscissa = inf;
+    double max_count_defect = 0., max_kg_defect = 0.;
+    std::vector<unsigned> inversion_status;
+    std::vector<std::vector<double>> inversion_widths;
     for (const auto& [donor, target, alpha, beta, change] : {std::tuple{0u, 1u, 1.5, .75, .4}, {0u, 1u, 1.5, 1.25, .4},
              {1u, 2u, 1.75, 1.25, 1.}, {2u, 1u, .75, 0., -1.}, {2u, 1u, 1.25, 0., -1.}})
     {
@@ -3737,9 +3749,12 @@ TEST(EqmomOverlapTest, ContinuousBetaAndGammaFilmMakeRealizableReceivingMeasures
         const auto routed = advance_eqmom_population(chain, pre.species, pre.population, events);
         ASSERT_TRUE(routed.accepted()) << routed.diagnostic;
         near_source(routed.endpoint->population.number, 1., source_roundoff);
-        near_source(mass(chain, *routed.endpoint), kg + change, source_roundoff);
-        near_source(
-            routed.endpoint->species.amount(chain.catalog(), 7, Phase::Dissolved), 64. - change, source_roundoff);
+        const double gas = mass(chain, *routed.endpoint);
+        const double liquid = routed.endpoint->species.amount(chain.catalog(), 7, Phase::Dissolved);
+        near_source(gas, kg + change, source_roundoff);
+        near_source(liquid, 64. - change, source_roundoff);
+        max_count_defect = std::max(max_count_defect, std::abs(routed.endpoint->population.number - 1.));
+        max_kg_defect = std::max(max_kg_defect, std::abs((gas + liquid) - (kg + 64.)) / (kg + 64.));
         const auto recipient = routed.endpoint->moments.segment(chain, target);
         ASSERT_GT(recipient[0], 0.);
         const double h1 = recipient[1] / recipient[0], h2 = recipient[2] / recipient[0];
@@ -3755,17 +3770,28 @@ TEST(EqmomOverlapTest, ContinuousBetaAndGammaFilmMakeRealizableReceivingMeasures
         min_localizer = std::min(min_localizer, localizer);
         const auto fit = invert_eqmom_moments(chain, routed.endpoint->moments);
         ASSERT_TRUE(fit.valid());
+        const auto& receiving = fit.segments[target];
+        inversion_status.push_back(static_cast<unsigned>(receiving.status));
+        auto& component_widths = inversion_widths.emplace_back();
+        for (const auto& kernel : std::span{receiving.components}.first(receiving.active_components))
+            component_widths.push_back(kernel.width);
         ASSERT_FALSE(routed.endpoint->quadrature.segment(target).empty());
         for (const auto& point : routed.endpoint->quadrature.segment(target))
         {
             EXPECT_GT(point.weight, 0.);
             EXPECT_GT(point.local_coordinate, 0.);
+            min_receiving_abscissa = std::min(min_receiving_abscissa, point.local_coordinate);
             if (target == 1)
                 EXPECT_LT(point.local_coordinate, 1.);
         }
     }
     RecordProperty("min_normalized_Hankel", ::testing::PrintToString(min_hankel));
     RecordProperty("min_normalized_localizer", ::testing::PrintToString(min_localizer));
+    RecordProperty("min_receiving_local_abscissa", ::testing::PrintToString(min_receiving_abscissa));
+    RecordProperty("max_count_defect", ::testing::PrintToString(max_count_defect));
+    RecordProperty("max_relative_gas_plus_liquid_kg_defect", ::testing::PrintToString(max_kg_defect));
+    RecordProperty("receiver_inversion_status", ::testing::PrintToString(inversion_status));
+    RecordProperty("receiver_local_kernel_widths", ::testing::PrintToString(inversion_widths));
 }
 
 TEST(EqmomOverlapTest, MonotoneSubstepsPreserveAnalyticLabelWeightsAcrossTwoJoins)

@@ -22,8 +22,9 @@ AMR, and their geometry/remap work are maintained separately.
    conservative coupling before widening its support matrix.
 8. Close the remaining foundational validation gaps: Ghia cavity profile checks
    and bundled OpenFOAM centerline tolerances.
-9. Qualify the nonlinear EQMOM overlap reversal against independently refined
-   particle histories through near-cut native inversion and tail quadrature.
+9. Resolve the nonlinear EQMOM overlap reversal limits in native inversion
+   and tail quadrature. Qualify physical moments and directional transfer
+   against independently refined particle histories and the hard-cut baseline.
 
 ### Status map
 
