@@ -128,15 +128,15 @@ double log_beta_ratio(double shape, double other)
 class EndpointRule
 {
 public:
-    EndpointRule(const Kernel& kernel, bool right)
-        : shape(right ? kernel.b : kernel.a), other(right ? kernel.a : kernel.b),
-          scale(kernel.scale), beta(kernel.beta), reflect(right),
-          large_other(beta && other > 0x1p52),
-          log_normalizer((beta && !large_other ? log_beta_ratio(shape, other) : 0.) -
-                         boost::math::lgamma(shape + 1, Binary64{}))
+    EndpointRule(const Kernel& kernel, bool right, bool cubic = false)
+        : shape(right ? kernel.b : kernel.a), other(right ? kernel.a : kernel.b), scale(kernel.scale),
+          beta(kernel.beta), reflect(right), large_other(beta && other > 0x1p52),
+          log_normalizer(
+              (beta && !large_other ? log_beta_ratio(shape, other) : 0.) - boost::math::lgamma(shape + 1, Binary64{}))
     {
-        const double width = 1 / (1 + shape);
-        auto matrix = eqmom_quadrature_detail::shifted_beta_jacobi(nodes.size(), shape * width, width);
+        const double power = cubic ? 3 * shape : shape;
+        const double width = 1 / (1 + power);
+        auto matrix = eqmom_quadrature_detail::shifted_beta_jacobi(nodes.size(), power * width, width);
         const auto first = eqmom_quadrature_detail::first_eigenvector_components(matrix);
         for (std::size_t i = 0; i < nodes.size(); ++i)
         {
@@ -191,11 +191,23 @@ struct Panel
     double lo, hi, tail_scale;
     bool cluster_upper;
     const EndpointRule* endpoint;
+    bool cluster_lower = false, cubic_endpoint = false;
 
-    [[nodiscard]] double end() const { return endpoint ? endpoint->length(lo, hi) : 1.; }
+    [[nodiscard]] double end() const { return endpoint && !cubic_endpoint ? endpoint->length(lo, hi) : 1.; }
+
+    [[nodiscard]] double endpoint_distance(double t) const
+    {
+        return cubic_endpoint ? endpoint->length(lo, hi) * t * t * t : t;
+    }
 
     [[nodiscard]] MeasureNode evaluate(double t) const
     {
+        if (endpoint)
+        {
+            const double distance = endpoint_distance(t);
+            const double jacobian = cubic_endpoint ? (3 * t * t) * endpoint->length(lo, hi) : 1.;
+            return {endpoint->coordinate(distance), endpoint->weighted_pdf(kernel, distance, jacobian)};
+        }
         double jacobian = 1.;
         double distance = 0., distance_squared = 0.;
         if (cluster_upper)
@@ -206,6 +218,11 @@ struct Panel
             distance_squared = distance * distance;
             t = std::fma(-distance_squared, distance, 1.);
             jacobian = 3 * distance * distance;
+        }
+        else if (cluster_lower)
+        {
+            jacobian = 3 * t * t;
+            t = t * t * t;
         }
         if (!std::isfinite(hi))
         {
@@ -232,28 +249,35 @@ struct Panel
 /** Cache the endpoint rules across subdivisions and any retry with more interior cuts. */
 struct EndpointRules
 {
-    std::optional<EndpointRule> lower, upper;
+    std::optional<EndpointRule> lower, upper, cubic_lower, cubic_upper;
 
     template<class Integrate>
-    void panels(const Kernel& kernel, double lo, double hi, double tail_scale, bool cluster_upper, Integrate integrate)
+    void panels(const Kernel& kernel, double lo, double hi, double tail_scale, bool cluster_upper, Integrate integrate,
+        bool mapped_at_lower = false, bool mapped_at_upper = false)
     {
         const bool left = lo == 0 && std::isfinite(hi) && needs_endpoint_rule(kernel.a);
         const bool right = kernel.beta && hi == 1 && needs_endpoint_rule(kernel.b);
-        if (left && !lower)
-            lower.emplace(kernel, false);
-        if (right && !upper)
-            upper.emplace(kernel, true);
-        if (left && (right || cluster_upper))
+        if ((left && (right || cluster_upper || mapped_at_upper)) || (mapped_at_lower && (right || mapped_at_upper)))
         {
             const double mid = std::midpoint(lo, hi);
-            integrate(Panel{kernel, lo, mid, tail_scale, false, &*lower});
-            integrate(Panel{kernel, mid, hi, tail_scale, cluster_upper && !right, right ? &*upper : nullptr});
+            if (!(lo < mid && mid < hi))
+                throw std::invalid_argument("EQMOM endpoint panel has no representable subdivision.");
+            panels(kernel, lo, mid, tail_scale, false, integrate, mapped_at_lower, false);
+            panels(kernel, mid, hi, tail_scale, cluster_upper, integrate, false, mapped_at_upper);
+            return;
         }
-        else
-        {
-            integrate(Panel{kernel, lo, hi, tail_scale, cluster_upper && !right,
-                left ? &*lower : right ? &*upper : nullptr});
-        }
+        const bool cubic = (left && mapped_at_lower) || (right && mapped_at_upper);
+        auto& lower_rule = cubic ? cubic_lower : lower;
+        auto& upper_rule = cubic ? cubic_upper : upper;
+        if (left && !lower_rule)
+            lower_rule.emplace(kernel, false, cubic);
+        if (right && !upper_rule)
+            upper_rule.emplace(kernel, true, cubic);
+        integrate(Panel{kernel, lo, hi, tail_scale, (cluster_upper || mapped_at_upper) && !right,
+            left    ? &*lower_rule
+            : right ? &*upper_rule
+                    : nullptr,
+            mapped_at_lower && !left, cubic});
     }
 };
 
@@ -280,10 +304,12 @@ Moments evaluate_panel(const Panel& panel, double left, double right, double cou
     if (panel.endpoint && left == 0)
     {
         const auto& rule = *panel.endpoint;
-        const double log_amplitude = rule.log_amplitude(right) + std::log(count);
+        const double length = panel.endpoint_distance(right);
+        const double log_amplitude = rule.log_amplitude(length) + std::log(count);
         for (const auto& base : rule.nodes)
         {
-            const double distance = right * base.local;
+            const double u = base.local;
+            const double distance = length * (panel.cubic_endpoint ? u * u * u : u);
             add({rule.coordinate(distance),
                 std::exp(log_amplitude + rule.log_remainder(distance) + std::log(base.weight))});
         }
@@ -297,9 +323,7 @@ Moments evaluate_panel(const Panel& panel, double left, double right, double cou
             for (const double sign : {-1.0, 1.0})
             {
                 const double t = std::fma(sign * half, gauss_x[i], center);
-                auto node = panel.endpoint
-                    ? MeasureNode{panel.endpoint->coordinate(t), panel.endpoint->weighted_pdf(panel.kernel, t, 1.)}
-                    : panel.evaluate(t);
+                auto node = panel.evaluate(t);
                 node.weight *= (gauss_w[i] * half) * count;
                 add(node);
             }
@@ -533,7 +557,7 @@ namespace
 {
 std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component,
     double lo, double hi, const EqmomSegmentCoordinate& coordinate, unsigned refinement, bool cluster_upper,
-    PositiveRuleCache* cache)
+    PositiveRuleCache* cache, bool mapped_at_lower = false, bool mapped_at_upper = false)
 {
     const auto reference = eqmom_restricted_moments(kind, component, lo, hi);
     if (!(reference[0] > 0))
@@ -585,11 +609,12 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
             {
                 const double left_cut = cuts[i - 1], right_cut = cuts[i];
                 const double panel_tolerance = tolerance / (static_cast<double>(cuts.size()) * subdivisions);
-                const auto integrate_panel = [&](std::vector<MeasureNode>& output,
-                                                 std::vector<PositiveRuleCache::Decision>* decisions)
+                const auto integrate_panel =
+                    [&](std::vector<MeasureNode>& output, std::vector<PositiveRuleCache::Decision>* decisions)
                 {
-                    rules.panels(kernel, left_cut, right_cut, std::max(width, deviation),
-                        cluster_upper && i + 1 == cuts.size(), [&](const Panel& panel)
+                    rules.panels(
+                        kernel, left_cut, right_cut, std::max(width, deviation), cluster_upper && i + 1 == cuts.size(),
+                        [&](const Panel& panel)
                         {
                             const double end = panel.end();
                             for (unsigned j = 0; j < subdivisions; ++j)
@@ -601,7 +626,8 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
                                 append_panel(panel, left, right, component.weight, whole, candidates, reference,
                                     panel_tolerance, coordinate_roundoff, maximum_panel_depth, output, decisions);
                             }
-                        });
+                        },
+                        mapped_at_lower && i == 1, mapped_at_upper && i + 1 == cuts.size());
                 };
                 if (!cache || (left_cut == lo && lo != cache->support_lo) ||
                     (right_cut == hi && hi != cache->support_hi))
@@ -671,6 +697,12 @@ std::vector<MeasureNode> positive_rule(EqmomKernelKind kind, const EqmomPrimaryC
     double hi, const EqmomSegmentCoordinate& coordinate, unsigned refinement, bool cluster_upper)
 {
     return integrate_positive_rule(kind, component, lo, hi, coordinate, refinement, cluster_upper, nullptr);
+}
+
+std::vector<MeasureNode> mapped_zero_positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component,
+    double lo, double hi, const EqmomSegmentCoordinate& coordinate, bool at_lower, bool at_upper)
+{
+    return integrate_positive_rule(kind, component, lo, hi, coordinate, 0, false, nullptr, at_lower, at_upper);
 }
 
 std::vector<MeasureNode> cached_positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component, double lo,

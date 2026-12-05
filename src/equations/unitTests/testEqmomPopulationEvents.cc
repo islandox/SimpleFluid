@@ -3570,6 +3570,123 @@ TEST(EqmomOverlapTest, FiniteUpperOutletReportsTraversedJoinsAndDebitsMaterialOn
     EXPECT_EQ(allocations.back().family_mole_change, (std::vector{-64.}));
 }
 
+TEST(EqmomOverlapTest, SharedFilmRetainsTransferBelowOneDissolvedStockUlp)
+{
+    const auto chain = overlap_family(make_eqmom_overlapping_segments(chain_specs(), {.75, .75}));
+    constexpr double available = 0x1p50;
+    for (const bool grows : {true, false})
+    {
+        SCOPED_TRACE(grows);
+        const double before = physical_cube(grows ? .875 : 1.015625);
+        const double equilibrium = std::nextafter(available, grows ? 0. : inf);
+        // One active unit-weight donor with unit coefficient solves delta_m = (n_old - n_eq)/2.
+        const double change = (available - equilibrium) / 2;
+        const double after = before + change;
+        auto pre = with_reference_atom(chain, before);
+        pre.species.set_amount(chain.catalog(), 7, Phase::Dissolved, available);
+        auto events = batch(chain, 1.);
+        events.film = EqmomImplicitFilm{7, 1., [=](const EqmomSecondaryPoint& point, std::uint32_t)
+            { return EqmomFilmValues{point.physical_mass_kg < 32. ? 1. : 0., 1., equilibrium}; }};
+        const auto result = advance_eqmom_population(chain, pre.species, pre.population, events);
+        ASSERT_TRUE(result.accepted()) << result.diagnostic;
+        near_source(mass(chain, *result.endpoint), 16. + after, source_roundoff);
+        EXPECT_EQ(result.endpoint->species.amount(chain.catalog(), 7, Phase::Dissolved), available);
+        const auto& traffic = result.crossings[0];
+        const auto phi = [](double kg)
+        {
+            const double s = (std::cbrt(kg) - .75) / .25;
+            return s * s * (3 - 2 * s);
+        };
+        const double count = grows ? (phi(after) - phi(before)) / (1 - phi(before)) : 1 - phi(after);
+        near_source(grows ? traffic.forward_count : traffic.backward_count, count, source_roundoff);
+        near_source((grows ? traffic.left_incidence : traffic.right_incidence).front(), count * after, source_roundoff);
+    }
+}
+
+TEST(EqmomOverlapTest, NonmonotoneFilmFindsBothSidesOfACutAndDissolvesTheLowerPanel)
+{
+    const auto chain = overlap_family(make_eqmom_overlapping_segments(chain_specs(), {.75, .75}));
+    EqmomExpandedMoments raw{std::vector<double>(chain.total_moment_width())};
+    auto beta = raw.segment(chain, 0);
+    for (std::size_t k = 0; k < beta.size(); ++k)
+        beta[k] = 1. / (k + 1);
+    const auto pre = initial(chain, 1., .25, raw);
+
+    // The parabola has two preimages of each positive band edge, distinct
+    // from the original edge. Its integral over [.25, 1] is 81/128 kg.
+    const auto image = [](double u) { return 9 * (u - .25) * (1 - u); };
+    constexpr double gas = 81. / 128, liquid = 64.25 - gas;
+    auto events = batch(chain, 1.);
+    events.lower_outlet = EqmomPhaseExchange::Dissolved;
+    events.film = EqmomImplicitFilm{7, 1., [=](const EqmomSecondaryPoint& point, std::uint32_t)
+        { return EqmomFilmValues{1., 1., liquid + point.physical_mass_kg - image(point.local_coordinate)}; }};
+    const auto result = advance_eqmom_population(chain, pre.species, pre.population, events);
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    near_source(mass(chain, *result.endpoint), gas, source_roundoff);
+    near_source(result.endpoint->population.number, .75, source_roundoff);
+    near_source(result.endpoint->species.amount(chain.catalog(), 7, Phase::Dissolved), liquid, source_roundoff);
+
+    const auto transfer = [&](double before)
+    {
+        const double kg = image(before);
+        if (kg <= std::max(physical_cube(before), physical_cube(.75)))
+            return 0.;
+        if (kg >= 1.)
+            return 1.;
+        const auto stay = [](double u)
+        {
+            const double s = std::clamp((u - .75) / .25, 0., 1.);
+            return (1 - s) * (1 - s) * (1 + 2 * s);
+        };
+        return 1 - stay(std::cbrt(kg)) / stay(before);
+    };
+    const double count = integrate_simpson(.25, 1., 1 << 17, transfer);
+    const double kg = integrate_simpson(.25, 1., 1 << 17, [&](double u) { return image(u) * transfer(u); });
+    const auto& traffic = result.crossings[0];
+    near_source(traffic.forward_count, count, 2e-9);
+    near_source(traffic.left_incidence.front(), kg, 2e-9);
+    EXPECT_EQ(traffic.backward_count, 0.);
+    EXPECT_EQ(result.crossings[1].forward_count, 0.);
+    RecordProperty("forward_count", ::testing::PrintToString(traffic.forward_count));
+    RecordProperty("forward_kg", ::testing::PrintToString(traffic.left_incidence.front()));
+}
+
+TEST(EqmomOverlapTest, MappedZeroRuleCombinesCubicClusteringWithNativeEndpointPowers)
+{
+    const auto schema = overlapping_family();
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 0};
+    constexpr double length = .25;
+    for (const double shape : {.5, 1.5})
+        for (const bool upper : {false, true})
+        {
+            SCOPED_TRACE(shape);
+            SCOPED_TRACE(upper);
+            // Beta(shape, 1) and its reflection have the exact endpoint density shape*d^(shape-1).
+            const double width = 1 / (1 + shape);
+            const EqmomPrimaryComponent component{1., upper ? width : shape * width, 0., width};
+            const double lo = upper ? 1 - length : 0., hi = upper ? 1. : length;
+            const auto nodes = eqmom_source_detail::mapped_zero_positive_rule(
+                EqmomKernelKind::Beta, component, lo, hi, coordinate, !upper, upper);
+            std::array<Sum, 5> moments;
+            for (const auto& node : nodes)
+            {
+                EXPECT_GT(node.weight, 0.);
+                const double x = std::cbrt(upper ? 1 - node.local : node.local);
+                double contribution = node.weight;
+                for (auto& order : moments)
+                {
+                    order += contribution;
+                    contribution *= x;
+                }
+            }
+            for (std::size_t k = 0; k < moments.size(); ++k)
+            {
+                const double exponent = shape + static_cast<double>(k) / 3;
+                near_source(moments[k].value(), shape * std::pow(length, exponent) / exponent, 2e-11);
+            }
+        }
+}
+
 TEST(EqmomOverlapTest, UnlabeledBirthUsesFinalSizeAndDeclaredKernelKeepsItsLabel)
 {
     const auto chain = overlap_family(make_eqmom_overlapping_segments(chain_specs(), {.75, .75}));
