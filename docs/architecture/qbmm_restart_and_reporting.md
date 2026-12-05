@@ -27,7 +27,9 @@ This contract governs native QBMM/EQMOM state ownership, preview/commit transact
 
 Matching v13 archives with centered inversion retain the same compact rows, provider binding, and geometry frame as the legacy policy. Their canonical schema blob distinguishes the policies. Both directions of a policy mismatch reject during collective preflight before receiver state or geometry changes, including when the only mismatched shard belongs to an empty owner. A successful portable restore supplies the accepted stock and local geometry for the next step. In-memory planar restore publishes a fresh local geometry epoch to invalidate old views.
 
-The schema blob stores both segments' kg endpoints, including the Gamma lower cut of an overlapping pair. Changing that cut changes the canonical bytes used in v13 restore preflight. Setting the Gamma cut to the exact Beta upper kg endpoint preserves the corresponding hard-cut encoding. Legacy unlabeled pivots use the original Beta upper cut for assignment.
+The schema blob stores every segment's kg endpoints. Changing an interior overlap changes the canonical bytes used in v13 restore preflight. Configuring exact equal endpoints preserves the corresponding hard-cut encoding. Legacy unlabeled pivots use the original Beta upper cuts for assignment.
+
+For overlap chains, frozen film destinations record the original donor label, final label, count, and pre- and post-step kg. Thermal replay debits the original native moment block and credits the final blocks. Intermediate joins report paired traffic at actual post-step kg and contribute zero net family force. Directional kg and count remain separately observable across substeps, including when net count is zero.
 
 Qualification compares uninterrupted continuation against in-memory checkpoints and separate writer and reader processes for cubic, broadened v3 stocks. The portable comparison includes exact v13 bytes, directional packets, work and transport diagnostics. The in-memory comparison accounts for the intentionally advanced local epoch. The legacy v13 continuation, v12 rejection, and malformed-row controls remain in the same suite.
 

@@ -30,9 +30,10 @@ inline double film_node_moles(
 class FilmMaterial
 {
 public:
-    void add(double count, double donor_kg, double product_kg, double lower_cut_kg)
+    void add(double count, double donor_kg, double product_kg, double lower_cut_kg, bool inclusive_lower = false)
     {
-        const bool exits = product_kg < lower_cut_kg;
+        const bool exits =
+            product_kg < lower_cut_kg || (inclusive_lower && product_kg == lower_cut_kg && product_kg < donor_kg);
         const double change = exits ? -donor_kg : product_kg - donor_kg;
         if (change == 0)
             return;

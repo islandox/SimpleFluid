@@ -1,9 +1,11 @@
 #include "equations/EqmomPopulationEvents.hh"
 
 #include "equations/EqmomCharacteristics.hh"
+#include "equations/EqmomJoinTransfers.hh"
 #include "equations/EqmomSourceMeasure.hh"
 #include "equations/details/EqmomBetaReductionApply.hh"
 #include "equations/details/EqmomCenteredInversion.hh"
+#include "equations/details/EqmomOverlap.hh"
 #include "equations/details/EqmomPopulationStepper.hh"
 #include "equations/details/EqmomSourceReceipts.hh"
 #include "utils/CompensatedSum.hh"
@@ -25,10 +27,12 @@ namespace
 {
 using eqmom_coordinate_detail::EqmomSegmentCoordinate;
 using eqmom_coordinate_detail::ScaledMass;
-using eqmom_source_detail::scaled_material;
-using eqmom_source_detail::FilmMaterial;
-using eqmom_source_detail::film_node_moles;
 using eqmom_source_detail::BoussinesqSourceReceipts;
+using eqmom_source_detail::EqmomOverlap;
+using eqmom_source_detail::film_node_moles;
+using eqmom_source_detail::FilmMaterial;
+using eqmom_source_detail::OverlapOutlet;
+using eqmom_source_detail::scaled_material;
 namespace binary64 = detail::binary64;
 using Sum = detail::CompensatedSum<double>;
 using Block = std::array<double, 5>;
@@ -242,23 +246,27 @@ struct SourceWork
     const EqmomEventBatch& batch;
     const EqmomSourceControls& controls;
     const Frozen& pre;
+    std::optional<EqmomOverlap> overlap;
     MomentSums endpoint, consumed, created, expected_pairs, actual_pairs;
     Stocks family, dissolved, bulk;
     MomentSums external;
-    std::vector<Sum> forward, backward;
+    MomentSums forward, backward;
+    std::vector<eqmom_join_detail::TransferSum> forward_kg, backward_kg, net_kg;
     Sum born, coalesced, broken, disappeared, outlet;
-    bool retain_replay;
+    bool retain_replay, exact_film_identity = false;
     CompactStepReceipts* compact;
     EqmomSubstepReplayRecord record;
     std::vector<double> material_packet;
 
     SourceWork(const EqmomPopulationSchema& s, const EqmomEventBatch& b, const EqmomSourceControls& c, const Frozen& f,
         bool replay, CompactStepReceipts* receipts, const std::optional<EqmomQuadratureRule>& thermal_anchor)
-        : schema(s), batch(b), controls(c), pre(f), endpoint(schema.total_moment_width()), consumed(endpoint.size()),
-          created(endpoint.size()), expected_pairs(endpoint.size()), actual_pairs(endpoint.size()),
-          family(f.moles.size()), dissolved(f.moles.size()), bulk(f.moles.size()), external(f.moles.size()),
-          forward(schema.has_overlap() ? 0 : schema.segments().size() - 1), backward(forward.size()),
-          retain_replay(replay), compact(receipts),
+        : schema(s), batch(b), controls(c), pre(f),
+          overlap(s.has_overlap() ? std::optional<EqmomOverlap>{std::in_place, s} : std::nullopt),
+          endpoint(schema.total_moment_width()), consumed(endpoint.size()), created(endpoint.size()),
+          expected_pairs(endpoint.size()), actual_pairs(endpoint.size()), family(f.moles.size()),
+          dissolved(f.moles.size()), bulk(f.moles.size()), external(f.moles.size()),
+          forward(schema.segments().size() - 1), backward(forward.size()), forward_kg(overlap ? forward.size() : 0),
+          backward_kg(forward_kg.size()), net_kg(forward_kg.size()), retain_replay(replay), compact(receipts),
           material_packet(f.moles.size())
     {
         if (!retain_replay)
@@ -349,6 +357,12 @@ struct SourceWork
         add_atom(schema, created, segment, local, count);
     }
 
+    void product_destination(std::size_t segment, double mass, double count)
+    {
+        if (overlap && retain_replay)
+            receipt({EqmomAllocationKind::ProductDestination, count, {}, segment, 0, 0, mass});
+    }
+
     void terminal(
         Terminal terminal, double mass, double count, std::optional<std::size_t> donor, bool reserve_family = true)
     {
@@ -370,7 +384,20 @@ struct SourceWork
     {
         require(std::isfinite(mass) && mass > 0, SupportViolation,
             "EQMOM source product mass must be positive and finite.");
-        if (const auto r = schema.owning_segment(mass))
+        if (overlap)
+        {
+            const auto route = overlap->product(mass, count);
+            route.for_each(
+                [&](std::size_t target, double weight)
+                {
+                    produce(target, EqmomSegmentCoordinate{schema, target}.physical_mass_kg_to_local(mass), weight);
+                    product_destination(target, mass, weight);
+                });
+            if (route.outlet != OverlapOutlet::None)
+                terminal(route.outlet == OverlapOutlet::Lower ? Terminal::Lower : Terminal::Upper, mass, count, donor,
+                    reserve_family);
+        }
+        else if (const auto r = schema.owning_segment(mass))
             produce(*r, EqmomSegmentCoordinate{schema, *r}.physical_mass_kg_to_local(mass), count);
         else
             terminal(mass < schema.segments().front().lower_mass_kg ? Terminal::Lower : Terminal::Upper, mass, count,
@@ -385,6 +412,23 @@ struct SourceWork
 };
 
 using Cuts = std::vector<double>;
+
+template<class Action> void for_each_join(std::size_t donor, std::size_t recipient, Action action)
+{
+    for (std::size_t join = std::min(donor, recipient); join < std::max(donor, recipient); ++join)
+        action(join, donor < recipient);
+}
+
+template<class Action> void for_each_support_edge(const EqmomPopulationSchema& schema, Action action)
+{
+    const auto segments = schema.segments();
+    for (const auto& s : segments)
+        action(s.lower_mass_kg);
+    if (schema.has_overlap())
+        for (const auto& s : segments.first(segments.size() - 1))
+            action(s.upper_mass_kg);
+    action(segments.back().upper_mass_kg);
+}
 
 void sort_cuts(Cuts& cuts)
 {
@@ -562,16 +606,29 @@ struct Outcome
 void add_product_signature(const SourceWork& work, std::span<Sum> signature, double mass, double count)
 {
     require(std::isfinite(mass) && mass >= 0, SupportViolation, "Invalid EQMOM mapped product mass.");
-    if (const auto owner = work.schema.owning_segment(mass))
-        add_atom(work.schema, signature, *owner,
-            EqmomSegmentCoordinate{work.schema, *owner}.physical_mass_kg_to_local(mass), count);
-    else
+    if (count == 0)
+        return;
+    const auto add = [&](std::size_t r, double weight)
     {
-        const auto width = work.schema.total_moment_width();
-        const auto slot = mass < work.schema.segments().front().lower_mass_kg || mass == 0 ? width : width + 2;
-        signature[slot] += count;
-        signature[slot + 1] += scaled_material(work.schema, count, mass);
+        add_atom(
+            work.schema, signature, r, EqmomSegmentCoordinate{work.schema, r}.physical_mass_kg_to_local(mass), weight);
+    };
+    if (work.overlap)
+    {
+        const auto route = work.overlap->product(mass, count);
+        route.for_each(add);
+        if (route.outlet == OverlapOutlet::None)
+            return;
     }
+    else if (const auto owner = work.schema.owning_segment(mass))
+    {
+        add(*owner, count);
+        return;
+    }
+    const auto width = work.schema.total_moment_width();
+    const auto slot = mass < work.schema.segments().front().lower_mass_kg || mass == 0 ? width : width + 2;
+    signature[slot] += count;
+    signature[slot + 1] += scaled_material(work.schema, count, mass);
 }
 
 bool same_signature(std::span<const double> old, std::span<const double> newer, double tolerance)
@@ -594,9 +651,7 @@ std::vector<Outcome> daughter_rule(const SourceWork& work, double mass, std::siz
             cut(cuts, 0, 1, eta);
             cut(cuts, 0, 1, 1 - eta);
         };
-        for (const auto& s : work.schema.segments())
-            add_boundary(s.lower_mass_kg);
-        add_boundary(work.schema.segments().back().upper_mass_kg);
+        for_each_support_edge(work.schema, add_boundary);
         sort_cuts(cuts);
 
         // Compare the weight and the daughter powers on each side of every output cut.
@@ -1059,9 +1114,7 @@ void integrate_donors(SourceWork& work)
                     split(boundary / (1 - daughter.fraction));
                 }
             };
-            for (const auto& s : work.schema.segments())
-                split_parent(s.lower_mass_kg);
-            split_parent(work.schema.segments().back().upper_mass_kg);
+            for_each_support_edge(work.schema, split_parent);
         }
         for (const auto& component : std::span{segment.components}.first(segment.active_components))
             panels(spec.kernel, component, cuts,
@@ -1076,6 +1129,10 @@ void relevant_boundaries(const EqmomPopulationSchema& schema, double lower_mass,
     for (auto next = std::ranges::upper_bound(segments, lower_mass, {}, &EqmomSegmentSpec::lower_mass_kg);
         next != segments.end() && next->lower_mass_kg < upper_mass; ++next)
         action(next->lower_mass_kg);
+    if (schema.has_overlap())
+        for (auto next = std::ranges::upper_bound(segments, lower_mass, {}, &EqmomSegmentSpec::upper_mass_kg);
+            next < segments.end() - 1 && next->upper_mass_kg < upper_mass; ++next)
+            action(next->upper_mass_kg);
     const auto upper = segments.back().upper_mass_kg;
     if (upper > lower_mass && upper < upper_mass)
         action(upper);
@@ -1475,6 +1532,7 @@ void targeted_birth_material(SourceWork& work, const EqmomBirthKernel& birth, do
             const double mass = coordinate.local_to_physical_mass_kg(samples[i].local);
             work.receipt({EqmomAllocationKind::Birth, samples[i].weight, {}, {}, 0, 0, mass},
                 &birth.counterpart, packet_at(i));
+            work.product_destination(birth.segment, mass, samples[i].weight);
         }
 }
 
@@ -1514,7 +1572,10 @@ std::optional<EqmomPrimaryComponent> births(SourceWork& work, bool handoff)
         const double count = work.batch.duration_s * birth.number_per_s;
         require(count > 0 && std::isfinite(count), IntegrationFailure, "Unrepresentable EQMOM birth count.");
         work.born += count;
-        work.produce(*r, EqmomSegmentCoordinate{work.schema, *r}.physical_mass_kg_to_local(birth.mass_kg), count);
+        if (work.overlap)
+            work.product(birth.mass_kg, count, *r);
+        else
+            work.produce(*r, EqmomSegmentCoordinate{work.schema, *r}.physical_mass_kg_to_local(birth.mass_kg), count);
         work.material({EqmomAllocationKind::Birth, count, {}, {}, 0, 0, birth.mass_kg}, birth.counterpart,
             scaled_material(work.schema, count, birth.mass_kg));
     }
@@ -1598,8 +1659,11 @@ std::optional<EqmomPrimaryComponent> births(SourceWork& work, bool handoff)
                     eqmom_coordinate_detail::species_moles(schema, material,
                         std::span{native_packets}.subspan(i * width, width));
                 else
+                {
                     work.material({EqmomAllocationKind::Birth, p.weight, {}, {}, 0, 0, mass},
                         birth.counterpart, material);
+                    work.product_destination(r, mass, p.weight);
+                }
             }
         };
         try
@@ -1762,7 +1826,7 @@ struct FilmComponent
         std::vector<Node> nodes;
     };
 
-    std::size_t index;
+    std::size_t segment, index, probe_index;
     const EqmomPrimaryComponent* component;
     std::vector<FilmProbe> probes;
     std::vector<Panel> panels;
@@ -1813,37 +1877,65 @@ class ContinuousFilm
         Cuts cuts;
         bool has_lower_cut = false;
     };
+    struct RoutedNode
+    {
+        const FilmProbe* probe;
+        double weight, mass;
+    };
 
 public:
     ContinuousFilm(const SourceWork& w, std::size_t s, double old_moles, FilmCoefficientReuse* reuse)
-        : work(w), law(*w.batch.film), coefficient_reuse(reuse), coordinate(w.schema, 0), available(old_moles),
-          molar_mass(w.schema.catalog().species()[s].molarMass), lower(coordinate.lower_mass_kg()),
+        : work(w), law(*w.batch.film), coefficient_reuse(reuse), available(old_moles),
+          molar_mass(w.schema.catalog().species()[s].molarMass), lower(w.schema.segments().front().lower_mass_kg),
           limit(old_moles + w.pre.moles[s]), species(s)
     {
-        const auto& inverted = work.pre.inversion.segments[0];
-        const auto primary = std::span{inverted.components}.first(inverted.active_components);
-        rates.reserve(primary.size());
-        for (std::size_t i = 0; i < primary.size(); ++i)
+        const std::size_t donors = work.overlap ? work.schema.segments().size() : 1;
+        if (work.overlap)
         {
-            rates.emplace_back(&probe_storage);
-            if (!(primary[i].width > 0))
-                continue;
-            const auto& kernel = primary[i];
-            const auto [lower_local, upper_local] = represented_support(kernel);
-            Cuts knots{lower_local, kernel.local_mean, upper_local};
-            for (const auto& p : work.pre.rule.segment(0))
-                if (p.primary_component_index == i)
-                    cut(knots, lower_local, upper_local, p.local_coordinate);
-            sort_cuts(knots);
-            FilmComponent entry{i, &primary[i], {}, {}, {lower_local, upper_local, {}}};
-            for (std::size_t j = 0; j < knots.size(); ++j)
-            {
-                if (j)
-                    entry.probes.push_back(probe(i, std::midpoint(knots[j - 1], knots[j])));
-                entry.probes.push_back(probe(i, knots[j]));
-            }
-            components.push_back(std::move(entry));
+            allow_acceleration = false;
+            for_each_support_edge(work.schema,
+                [&](double kg)
+                {
+                    if (std::isfinite(kg))
+                        edges.push_back(kg);
+                });
+            sort_cuts(edges);
         }
+        for (std::size_t r = 0; r < donors; ++r)
+        {
+            const auto coordinate = EqmomSegmentCoordinate{work.schema, r};
+            const auto& spec = work.schema.segments()[r];
+            const auto& inverted = work.pre.inversion.segments[r];
+            const auto primary = std::span{inverted.components}.first(inverted.active_components);
+            for (std::size_t i = 0; i < primary.size(); ++i)
+            {
+                const auto& kernel = primary[i];
+                if (!(kernel.width > 0))
+                    continue;
+                const auto [lower_local, upper_local] = represented_support(spec.kernel, kernel);
+                FilmComponent entry{r, i, rates.size(), &kernel, {}, {}, {lower_local, upper_local, {}}};
+                rates.emplace_back(&probe_storage);
+                Cuts knots{lower_local, kernel.local_mean, upper_local};
+                for (const auto& p : work.pre.rule.segment(r))
+                    if (p.primary_component_index == i)
+                        cut(knots, lower_local, upper_local, p.local_coordinate);
+                for (const double kg : edges)
+                    if (spec.lower_mass_kg < kg && kg < spec.upper_mass_kg)
+                        cut(knots, lower_local, upper_local, coordinate.physical_mass_kg_to_local(kg));
+                sort_cuts(knots);
+                for (std::size_t j = 0; j < knots.size(); ++j)
+                {
+                    if (j)
+                        entry.probes.push_back(probe(entry, std::midpoint(knots[j - 1], knots[j])));
+                    entry.probes.push_back(probe(entry, knots[j]));
+                }
+                components.push_back(std::move(entry));
+            }
+        }
+        if (work.overlap)
+            for (const auto& point : work.pre.rule.points)
+                if (point.is_dirac)
+                    atoms.emplace_back(&point, freeze_probe(point));
     }
 
     bool crosses_lower(double dissolved, std::span<const FilmSample> frozen)
@@ -1943,11 +2035,12 @@ private:
     const SourceWork& work;
     const EqmomImplicitFilm& law;
     FilmCoefficientReuse* coefficient_reuse;
-    EqmomSegmentCoordinate coordinate;
     double available, molar_mass, lower, limit;
     std::size_t species;
     bool allow_acceleration = true;
+    Cuts edges;
     std::vector<FilmComponent> components;
+    std::vector<std::pair<const EqmomSecondaryPoint*, FilmProbe>> atoms;
     // Probes live through both root methods. A map rehash preserves references to
     // them, and the attempt releases all node storage together after the solve.
     FilmProbeStorage probe_storage;
@@ -1995,9 +2088,22 @@ private:
         return {};
     }
 
-    static std::pair<double, double> represented_support(const EqmomPrimaryComponent& kernel)
+    static std::pair<double, double> represented_support(EqmomKernelKind kind, const EqmomPrimaryComponent& kernel)
     {
         const double mean = kernel.local_mean, width = kernel.width;
+        if (kind == EqmomKernelKind::ShiftedGamma)
+        {
+            const double tail = std::numeric_limits<double>::infinity();
+            const auto full = eqmom_restricted_moments(kind, kernel, 0., tail);
+            for (double extent = 16 * std::max(width, std::sqrt(mean) * std::sqrt(width));
+                std::isfinite(mean + extent) && extent > 0; extent *= 2)
+            {
+                const double hi = mean + extent;
+                if (hi > mean && eqmom_restricted_moments(kind, kernel, 0., hi) == full)
+                    return {0., hi};
+            }
+            throw Failure{IntegrationFailure, "EQMOM film could not bound the represented Gamma tail."};
+        }
         const double deviation = std::sqrt(mean * (1 - mean)) * std::sqrt(width / (1 + width));
         const auto full = eqmom_restricted_moments(EqmomKernelKind::Beta, kernel, 0., 1.);
         for (double radius = 8 * deviation; radius > 0 && radius < 1.; radius *= 1.5)
@@ -2012,19 +2118,30 @@ private:
         return {0., 1.};
     }
 
-    const FilmProbe& probe(std::size_t component, double local) const
+    const FilmProbe& probe(const FilmComponent& component, double local) const
     {
-        auto& values_at = rates[component];
+        auto& values_at = rates[component.probe_index];
         if (const auto found = values_at.find(local); found != values_at.end())
             return found->second;
+        const auto coordinate = EqmomSegmentCoordinate{work.schema, component.segment};
         const double mass = coordinate.local_to_physical_mass_kg(local);
-        require(std::isfinite(mass) && mass > 0, IntegrationFailure,
-            "EQMOM continuous film has an unresolved physical abscissa.");
-        const auto values = film_values(work, {0, component, mass, local, 1., false}, coefficient_reuse);
+        require(nonnegative(mass), IntegrationFailure, "EQMOM continuous film has an unresolved physical abscissa.");
+        // A probe at the excluded zero endpoint uses the first positive kg for the law.
+        const double law_mass = mass == 0 ? std::numeric_limits<double>::denorm_min() : mass;
+        const double law_local = mass == 0 ? coordinate.physical_mass_kg_to_local(law_mass) : local;
+        auto p = freeze_probe({component.segment, component.index, law_mass, law_local, 1., false});
+        p.local = local;
+        p.mass = mass;
+        return values_at.emplace(local, p).first->second;
+    }
+
+    FilmProbe freeze_probe(const EqmomSecondaryPoint& point) const
+    {
+        const auto values = film_values(work, point, coefficient_reuse);
         const double alpha = (work.batch.duration_s / law.liquid_volume_m3) * values.coefficient_m_per_s *
                              values.transfer_area_m2;
         require(nonnegative(alpha), IntegrationFailure, "Unrepresentable EQMOM continuous film coefficient.");
-        return values_at.emplace(local, FilmProbe{local, mass, alpha, values.equilibrium_mol_per_m3}).first->second;
+        return {point.local_coordinate, point.physical_mass_kg, alpha, values.equilibrium_mol_per_m3};
     }
 
     double endpoint(const FilmProbe& p, double dissolved) const
@@ -2044,12 +2161,14 @@ private:
 
     template<class ValueAt>
     bool preimages(const FilmComponent& component, std::span<const double> values, ValueAt value_at, double boundary,
-        Cuts& cuts, bool accelerated) const
+        Cuts& cuts, bool accelerated, std::span<const FilmProbe> brackets = {}) const
     {
-        for (std::size_t j = 1; j < component.probes.size(); ++j)
+        if (brackets.empty())
+            brackets = component.probes;
+        for (std::size_t j = 1; j < brackets.size(); ++j)
         {
-            auto left = component.probes[j - 1].local;
-            auto right = component.probes[j].local;
+            auto left = brackets[j - 1].local;
+            auto right = brackets[j].local;
             double left_value = values[j - 1], right_value = values[j];
             const bool below = left_value < boundary;
             if (below == (right_value < boundary))
@@ -2072,7 +2191,7 @@ private:
                     if (left < secant && secant < right)
                         mid = secant;
                 }
-                const double value = value_at(probe(component.index, mid));
+                const double value = value_at(probe(component, mid));
                 const auto [min, max] = std::minmax(left_value, right_value);
                 if (accelerated && !(min <= value && value <= max))
                     return false;
@@ -2093,7 +2212,7 @@ private:
                     last_side = 1;
                 }
             }
-            cut(cuts, component.probes.front().local, component.probes.back().local, std::midpoint(left, right));
+            cut(cuts, brackets.front().local, brackets.back().local, std::midpoint(left, right));
         }
         return true;
     }
@@ -2114,12 +2233,27 @@ private:
                 return false;
             const auto lower_partitions = cuts.size();
             has_lower_cut = lower_partitions == 3;
-            for (const auto& segment : work.schema.segments().subspan(1))
-                if (!preimages(component, masses, mass_at, segment.lower_mass_kg, cuts, accelerated))
+            if (work.overlap)
+            {
+                const auto mapping = EqmomSegmentCoordinate{work.schema, component.segment};
+                for (const double kg : edges)
+                {
+                    if (component.probes.front().mass < kg && kg < component.probes.back().mass)
+                        cut(cuts, component.probes.front().local, component.probes.back().local,
+                            mapping.physical_mass_kg_to_local(kg));
+                    if (kg != lower && !preimages(component, masses, mass_at, kg, cuts, accelerated))
+                        return false;
+                }
+            }
+            else
+            {
+                for (const auto& segment : work.schema.segments().subspan(1))
+                    if (!preimages(component, masses, mass_at, segment.lower_mass_kg, cuts, accelerated))
+                        return false;
+                const double upper = work.schema.segments().back().upper_mass_kg;
+                if (std::isfinite(upper) && !preimages(component, masses, mass_at, upper, cuts, accelerated))
                     return false;
-            const double upper = work.schema.segments().back().upper_mass_kg;
-            if (std::isfinite(upper) && !preimages(component, masses, mass_at, upper, cuts, accelerated))
-                return false;
+            }
             if (accelerated && (lower_partitions > 3 || cuts.size() != lower_partitions))
                 return false;
 
@@ -2150,10 +2284,12 @@ private:
 
     std::vector<Measure> restricted_rule(FilmComponent& component, double lo, double hi, unsigned retries) const
     {
+        const auto kind = work.schema.segments()[component.segment].kernel;
+        const auto coordinate = EqmomSegmentCoordinate{work.schema, component.segment};
         try
         {
             return eqmom_source_detail::cached_positive_rule(
-                EqmomKernelKind::Beta, *component.component, lo, hi, coordinate, component.positive_rules);
+                kind, *component.component, lo, hi, coordinate, component.positive_rules);
         }
         catch (const std::invalid_argument& failure)
         {
@@ -2178,6 +2314,136 @@ private:
         }
     }
 
+    std::vector<RoutedNode> routed_nodes(
+        FilmComponent& component, double lo, double hi, double dissolved, unsigned remaining) const
+    {
+        const auto nodes = restricted_rule(component, lo, hi, remaining);
+        std::vector<RoutedNode> points;
+        points.reserve(nodes.size());
+        for (const auto& node : nodes)
+        {
+            const auto& p = probe(component, node.local);
+            points.push_back({&p, node.weight, endpoint(p, dissolved)});
+        }
+        return points;
+    }
+
+    std::vector<double> routed_signature(const FilmComponent& component, std::span<const RoutedNode> nodes) const
+    {
+        const auto orders = work.schema.total_moment_width();
+        const auto joins = work.forward.size();
+        MomentSums sums(orders + 4 * joins + 5);
+        for (const auto& node : nodes)
+        {
+            const auto& p = *node.probe;
+            const double mass = std::max(0., node.mass);
+            const auto route = work.overlap->route(component.segment, p.mass, mass, node.weight);
+            const auto traffic = [&](std::size_t recipient, double weight)
+            {
+                for_each_join(component.segment, recipient,
+                    [&](std::size_t join, bool forward)
+                    {
+                        const auto offset = orders + 4 * join + (forward ? 0 : 2);
+                        sums[offset] += weight;
+                        add_product(sums[offset + 1], weight, mass);
+                    });
+            };
+            route.for_each(
+                [&](std::size_t r, double weight)
+                {
+                    const auto local = mass == p.mass
+                                           ? p.local
+                                           : EqmomSegmentCoordinate{work.schema, r}.physical_mass_kg_to_local(mass);
+                    add_atom(work.schema, sums, r, local, weight);
+                    traffic(r, weight);
+                });
+            const auto material = orders + 4 * joins;
+            if (route.outlet == OverlapOutlet::Lower)
+            {
+                sums[material + 2] += node.weight;
+                add_product(sums[material + 3], node.weight, p.mass);
+            }
+            else
+            {
+                const double change = mass - p.mass;
+                add_product(sums[material + (change < 0)], node.weight, std::abs(change));
+                if (route.outlet == OverlapOutlet::Upper)
+                {
+                    sums[material + 4] += node.weight;
+                    traffic(work.schema.segments().size() - 1, node.weight);
+                }
+            }
+        }
+        return values(sums);
+    }
+
+    Cuts resolve_interior_breaks(
+        const FilmComponent& component, std::span<const RoutedNode> fine, double dissolved) const
+    {
+        Cuts cuts;
+        if (fine.size() < 2)
+            return cuts;
+        const auto [least, greatest] = std::ranges::minmax_element(fine, {}, &RoutedNode::mass);
+        const auto mass_at = [&](const FilmProbe& p) { return endpoint(p, dissolved); };
+        const auto drive_at = [&](const FilmProbe& p) { return p.driving_force(dissolved, law.liquid_volume_m3); };
+        std::vector<FilmProbe> brackets;
+        std::vector<double> masses, drives;
+        brackets.reserve(fine.size());
+        masses.reserve(fine.size());
+        drives.reserve(fine.size());
+        for (const auto& node : fine)
+        {
+            brackets.push_back(*node.probe);
+            masses.push_back(node.mass);
+            drives.push_back(drive_at(*node.probe));
+        }
+        for (const double kg : edges)
+            if (least->mass < kg && kg <= greatest->mass)
+                preimages(component, masses, mass_at, kg, cuts, false, brackets);
+        const auto [min_drive, max_drive] = std::ranges::minmax(drives);
+        if (min_drive < 0 && max_drive > 0)
+            preimages(component, drives, drive_at, 0., cuts, false, brackets);
+        sort_cuts(cuts);
+        return cuts;
+    }
+
+    std::vector<RoutedNode> routed_rule(FilmComponent& component, double lo, double hi, double dissolved,
+        unsigned remaining, std::vector<RoutedNode> coarse) const
+    {
+        if (coarse.empty())
+            return coarse;
+        const double mid = std::midpoint(lo, hi);
+        require(remaining > 0 && lo < mid && mid < hi, IntegrationFailure,
+            "EQMOM film quadrature did not resolve destination moments and gross join transfers.");
+        auto left = routed_nodes(component, lo, mid, dissolved, remaining - 1);
+        auto right = routed_nodes(component, mid, hi, dissolved, remaining - 1);
+        std::vector<RoutedNode> fine;
+        fine.reserve(left.size() + right.size());
+        fine.insert(fine.end(), left.begin(), left.end());
+        fine.insert(fine.end(), right.begin(), right.end());
+        auto breaks = resolve_interior_breaks(component, fine, dissolved);
+        if (!breaks.empty())
+        {
+            fine.clear();
+            breaks.push_back(hi);
+            for (const double end : breaks)
+            {
+                auto rule = routed_rule(component, lo, end, dissolved, remaining - 1,
+                    routed_nodes(component, lo, end, dissolved, remaining - 1));
+                fine.insert(fine.end(), rule.begin(), rule.end());
+                lo = end;
+            }
+            return fine;
+        }
+        if (same_signature(routed_signature(component, coarse), routed_signature(component, fine),
+                work.controls.integration_relative_tolerance))
+            return fine;
+        left = routed_rule(component, lo, mid, dissolved, remaining - 1, std::move(left));
+        right = routed_rule(component, mid, hi, dissolved, remaining - 1, std::move(right));
+        left.insert(left.end(), right.begin(), right.end());
+        return left;
+    }
+
     std::pair<double, double> evaluate(double dissolved, std::span<const Partition> partitions,
         std::vector<EqmomSecondaryPoint>& points, std::vector<FilmSample>& samples, bool trial)
     {
@@ -2188,9 +2454,8 @@ private:
         balance += dissolved;
         balance += -available;
         slope += 1.;
-        const auto add = [&](const EqmomSecondaryPoint& point, const FilmProbe& p)
+        const auto add = [&](const EqmomSecondaryPoint& point, const FilmProbe& p, double mass)
         {
-            const double mass = endpoint(p, dissolved);
             const bool exhausted = mass <= 0 && p.alpha > 0;
             if (!trial)
             {
@@ -2200,26 +2465,39 @@ private:
                 points.push_back(point);
                 samples.push_back({p.alpha, p.equilibrium, amount, exhausted ? 0. : mass, exhausted, per_bubble});
             }
-            material.add(point.weight, point.physical_mass_kg, exhausted ? 0. : mass, lower);
-            if (mass >= lower)
+            material.add(point.weight, point.physical_mass_kg, exhausted ? 0. : mass, lower, work.overlap.has_value());
+            if (mass >= lower && !(work.overlap && mass == lower && mass < point.physical_mass_kg))
                 slope += point.weight * p.alpha;
             return mass;
         };
         for (std::size_t i = 0; i < components.size(); ++i)
         {
             auto& component = components[i];
+            const auto coordinate = EqmomSegmentCoordinate{work.schema, component.segment};
+            const auto kind = work.schema.segments()[component.segment].kernel;
             const auto& [cuts, has_lower_cut] = partitions[i];
             std::vector<FilmComponent::Panel> panels;
             panels.reserve(cuts.size() - 1);
             for (std::size_t j = 1; j < cuts.size(); ++j)
             {
                 const double lo = cuts[j - 1], hi = cuts[j];
-                const double representative = endpoint(probe(component.index, std::midpoint(lo, hi)), dissolved);
+                if (work.overlap)
+                {
+                    const auto depth = work.controls.max_panel_refinements;
+                    auto coarse = routed_nodes(component, lo, hi, dissolved, depth);
+                    for (const auto& node : routed_rule(component, lo, hi, dissolved, depth, std::move(coarse)))
+                    {
+                        const auto& p = *node.probe;
+                        add({component.segment, component.index, p.mass, p.local, node.weight, false}, p, node.mass);
+                    }
+                    continue;
+                }
+                const double representative = endpoint(probe(component, std::midpoint(lo, hi)), dissolved);
                 // A monotone map with one lower cut has no surviving mass or
                 // fixed-route slope on its left panel. Debit the original kg.
                 if (trial && has_lower_cut && representative < lower)
                 {
-                    const auto moments = eqmom_restricted_moments(EqmomKernelKind::Beta, *component.component, lo, hi);
+                    const auto moments = eqmom_restricted_moments(kind, *component.component, lo, hi);
                     if (moments[0] == 0 && std::ranges::any_of(moments, [](double m) { return m > 0; }))
                         throw Failure{IntegrationFailure, "EQMOM lower-exit count underflowed."};
                     material.subtract_lower_exit_mass(coordinate, moments);
@@ -2246,15 +2524,17 @@ private:
                         while (!cached.empty() && cached.front().probe->local < node.local)
                             cached = cached.subspan(1);
                         const auto* p = !cached.empty() && cached.front().probe->local == node.local
-                            ? cached.front().probe : &probe(component.index, node.local);
+                                            ? cached.front().probe
+                                            : &probe(component, node.local);
                         panel.nodes.push_back({p, node.weight});
                     }
                 }
                 for (const auto& node : panel.nodes)
                 {
                     const auto& p = *node.probe;
-                    const EqmomSecondaryPoint point{0, component.index, p.mass, p.local, node.weight, false};
-                    const double mass = add(point, p);
+                    const EqmomSecondaryPoint point{
+                        component.segment, component.index, p.mass, p.local, node.weight, false};
+                    const double mass = add(point, p, endpoint(p, dissolved));
                     require((mass < lower) == (representative < lower), IntegrationFailure,
                         "EQMOM continuous film panel straddles the lower boundary.");
                     require(work.schema.owning_segment(mass) == work.schema.owning_segment(representative),
@@ -2263,16 +2543,18 @@ private:
             }
             component.panels = std::move(panels);
         }
-        const auto& first = work.pre.inversion.segments[0].components;
-        for (const auto& p : work.pre.rule.points)
-        {
-            if (p.segment_index == 0 && first[p.primary_component_index].width > 0)
-                continue;
-            const auto values = film_values(work, p, coefficient_reuse);
-            const double alpha = (work.batch.duration_s / law.liquid_volume_m3) * values.coefficient_m_per_s *
-                                 values.transfer_area_m2;
-            add(p, {p.local_coordinate, p.physical_mass_kg, alpha, values.equilibrium_mol_per_m3});
-        }
+        if (work.overlap)
+            for (const auto& [point, node] : atoms)
+                add(*point, node, endpoint(node, dissolved));
+        else
+            for (const auto& p : work.pre.rule.points)
+            {
+                if (p.segment_index == 0 &&
+                    work.pre.inversion.segments[0].components[p.primary_component_index].width > 0)
+                    continue;
+                const auto node = freeze_probe(p);
+                add(p, node, endpoint(node, dissolved));
+            }
         for (const auto& group : material.groups(work.schema, species))
             balance += group.family_moles;
         return {balance.value(), slope.value()};
@@ -2291,6 +2573,7 @@ private:
 
 void film(SourceWork& work, const CellSpeciesState& initial, FilmCoefficientReuse* reuse)
 {
+    work.exact_film_identity = work.overlap.has_value();
     const auto& law = *work.batch.film;
     const auto& schema = work.schema;
     const auto& catalog = schema.catalog();
@@ -2309,28 +2592,29 @@ void film(SourceWork& work, const CellSpeciesState& initial, FilmCoefficientReus
         reuse = nullptr;
     std::vector<FilmSample> samples;
     std::size_t active = 0;
-    for (const auto& point : work.pre.rule.points)
-    {
-        const auto values = film_values(work, point, reuse);
-        const double alpha = ((work.batch.duration_s / law.liquid_volume_m3) * point.weight) *
-                             values.coefficient_m_per_s * values.transfer_area_m2;
-        require(nonnegative(alpha), IntegrationFailure, "Unrepresentable EQMOM film coefficient.");
-        samples.push_back({alpha, values.equilibrium_mol_per_m3});
-        active += alpha > 0;
-    }
+    if (!work.overlap)
+        for (const auto& point : work.pre.rule.points)
+        {
+            const auto values = film_values(work, point, reuse);
+            const double alpha = ((work.batch.duration_s / law.liquid_volume_m3) * point.weight) *
+                                 values.coefficient_m_per_s * values.transfer_area_m2;
+            require(nonnegative(alpha), IntegrationFailure, "Unrepresentable EQMOM film coefficient.");
+            samples.push_back({alpha, values.equilibrium_mol_per_m3});
+            active += alpha > 0;
+        }
 
-    if (active == 0)
+    if (active == 0 && (!work.overlap || work.pre.number == 0))
     {
         for (std::size_t k = 0; k < work.endpoint.size(); ++k)
             work.endpoint[k] += work.pre.moments.moments[k];
         return;
     }
 
-    if (complete_dissolution && work.retain_replay)
+    if ((complete_dissolution || work.overlap) && work.retain_replay)
         work.record.dissolved_film = EqmomDissolvedFilmReceipt{law.species};
     Sum released;
     double solved = available;
-    while (active > 0)
+    while (active > 0 && !work.overlap)
     {
         double largest_alpha = 1;
         for (const auto& sample : samples)
@@ -2411,8 +2695,17 @@ void film(SourceWork& work, const CellSpeciesState& initial, FilmCoefficientReus
     }
     std::vector<EqmomSecondaryPoint> continuous_points;
     std::span<const EqmomSecondaryPoint> points = work.pre.rule.points;
-    if (complete_dissolution && schema.lower_boundary_policy() == EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum &&
-        schema.segments().front().kernel == EqmomKernelKind::Beta)
+    if (work.overlap)
+    {
+        ContinuousFilm continuous(work, species, available, reuse);
+        solved = continuous.solve(available, continuous_points, samples);
+        points = continuous_points;
+        if (work.retain_replay)
+            work.record.dissolved_film->includes_lower_outlet = true;
+    }
+    else if (complete_dissolution &&
+             schema.lower_boundary_policy() == EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum &&
+             schema.segments().front().kernel == EqmomKernelKind::Beta)
     {
         ContinuousFilm continuous(work, species, available, reuse);
         if (continuous.crosses_lower(solved, samples))
@@ -2429,7 +2722,7 @@ void film(SourceWork& work, const CellSpeciesState& initial, FilmCoefficientReus
     const EqmomTransferCounterpart dissolved_counterpart = EqmomPhaseExchange::Dissolved;
     std::vector<double> packet(work.pre.moles.size());
     const double lower_mass = schema.segments().front().lower_mass_kg;
-    bool all_exit_lower = complete_dissolution ||
+    bool all_exit_lower = work.overlap.has_value() || complete_dissolution ||
                           schema.lower_boundary_policy() == EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum;
     for (std::size_t i = 0; i < samples.size(); ++i)
     {
@@ -2443,6 +2736,13 @@ void film(SourceWork& work, const CellSpeciesState& initial, FilmCoefficientReus
         }
         const double amount = local.amount;
         const double mass = local.mass;
+        if (work.overlap && mass == p.physical_mass_kg)
+        {
+            all_exit_lower = false;
+            work.retain(p.segment_index, p.local_coordinate, p.weight);
+            continue;
+        }
+        work.exact_film_identity = false;
         // In a continuous panel, dividing a rounded native tail packet by
         // its tiny weight can lose the accuracy of the per-bubble solve.
         const double per_bubble = continuous_points.empty() ? amount / p.weight : local.per_bubble_amount;
@@ -2460,13 +2760,21 @@ void film(SourceWork& work, const CellSpeciesState& initial, FilmCoefficientReus
             throw Failure{IntegrationFailure, std::move(diagnostic).str()};
         }
         work.debit(p.segment_index, p.local_coordinate, p.weight);
+        const auto route = work.overlap
+                               ? std::optional{work.overlap->route(p.segment_index, p.physical_mass_kg, mass, p.weight)}
+                               : std::nullopt;
+        const bool lower_exit = route ? route->outlet == OverlapOutlet::Lower : mass < lower_mass;
+        const bool upper_exit = route && route->outlet == OverlapOutlet::Upper;
+        if (route && lower_exit && mass > 0)
+            require(complete_dissolution, MissingBoundaryOutlet,
+                "EQMOM overlap film lower exit requires a dissolved outlet.");
         const auto destination = schema.owning_segment(mass);
-        all_exit_lower &= mass < lower_mass || (complete_dissolution && mass == 0);
+        all_exit_lower &= lower_exit || (complete_dissolution && mass == 0);
         EqmomFrozenAllocationReceipt resize{
             EqmomAllocationKind::Film, p.weight, p.segment_index, {}, p.physical_mass_kg, 0, mass};
         if (grouped)
         {
-            material.add(p.weight, p.physical_mass_kg, mass, lower_mass);
+            material.add(p.weight, p.physical_mass_kg, mass, lower_mass, route.has_value());
             if (work.retain_replay)
             {
                 packet[species] = film_node_moles(schema, species, p.weight, mass - p.physical_mass_kg);
@@ -2480,7 +2788,7 @@ void film(SourceWork& work, const CellSpeciesState& initial, FilmCoefficientReus
             net += amount;
         }
 
-        if (grouped && mass > 0 && mass < lower_mass)
+        if (grouped && mass > 0 && lower_exit)
         {
             work.outlet += p.weight;
             EqmomFrozenAllocationReceipt terminal{EqmomAllocationKind::LowerOutlet, p.weight, p.segment_index, {}, mass};
@@ -2488,13 +2796,43 @@ void film(SourceWork& work, const CellSpeciesState& initial, FilmCoefficientReus
                 packet[species] = film_node_moles(schema, species, p.weight, -mass);
             work.receipt(std::move(terminal), &dissolved_counterpart, packet, true);
         }
+        else if (route && !lower_exit)
+        {
+            const auto record_route = [&](std::optional<std::size_t> target, double weight)
+            {
+                for_each_join(p.segment_index, target.value_or(schema.segments().size() - 1),
+                    [&](std::size_t join, bool forward)
+                    {
+                        (forward ? work.forward : work.backward)[join] += weight;
+                        (forward ? work.forward_kg : work.backward_kg)[join].add({weight, mass});
+                        work.net_kg[join].add({forward ? weight : -weight, mass});
+                    });
+                if (work.retain_replay)
+                    work.receipt({EqmomAllocationKind::FilmDestination, weight, p.segment_index, target,
+                        p.physical_mass_kg, 0, mass});
+            };
+            if (upper_exit)
+            {
+                if (p.segment_index + 1 < schema.segments().size())
+                    record_route(std::nullopt, p.weight);
+                work.terminal(Terminal::Upper, mass, p.weight, p.segment_index, false);
+            }
+            else
+                route->for_each(
+                    [&](std::size_t target, double weight)
+                    {
+                        const auto local = EqmomSegmentCoordinate{schema, target}.physical_mass_kg_to_local(mass);
+                        work.produce(target, local, weight);
+                        record_route(target, weight);
+                    });
+        }
         else if (mass > 0)
             work.product(mass, p.weight, p.segment_index, false);
         else
             work.terminal(Terminal::Lower, mass, p.weight, p.segment_index, false);
 
         // With grouped film, only an upper exit reserves original inventory outside the shared dissolved route.
-        if (!grouped || (!destination && mass >= lower_mass))
+        if (!grouped || (route ? upper_exit : !destination && mass >= lower_mass))
         {
             const double from_original = destination ? std::max(0., p.physical_mass_kg - mass) : p.physical_mass_kg;
             if (local.exhausted)
@@ -2502,6 +2840,8 @@ void film(SourceWork& work, const CellSpeciesState& initial, FilmCoefficientReus
             else
                 work.reserve_original_material(scaled_material(work.schema, p.weight, from_original));
         }
+        if (route)
+            continue;
         if (mass > p.physical_mass_kg)
             for (std::size_t r = p.segment_index + 1; r < schema.segments().size(); ++r)
             {
@@ -2533,7 +2873,7 @@ void film(SourceWork& work, const CellSpeciesState& initial, FilmCoefficientReus
         audited += -part;
     require(agrees(audited.value(), solved, roundoff, available), InconsistentEndpoint,
         "EQMOM film exchange disagrees with the shared dissolved solve.");
-    if (complete_dissolution)
+    if (complete_dissolution || work.overlap)
     {
         // Only net uptake from the jointly solved film exchange is an
         // original dissolved donor reservation. Later births reserve separately.
@@ -2559,7 +2899,7 @@ void film(SourceWork& work, const CellSpeciesState& initial, FilmCoefficientReus
         work.family.debit[species] = Sum{};
         work.family.debit[species] += original;
         work.family.reserved_debit[species] = work.family.debit[species];
-        if (complete_dissolution)
+        if (complete_dissolution || work.overlap)
         {
             work.dissolved.credit[species] = work.family.debit[species];
             if (work.retain_replay)
@@ -2593,6 +2933,23 @@ EqmomInterfaceReceipt crossing(const EqmomPopulationSchema& schema, std::size_t 
     receipt.right_incidence.front() = receipt.net_count;
     require(eqmom_source_detail::crossing_mass_balances(schema, receipt), InconsistentEndpoint,
         "EQMOM crossing local incidences do not cancel in physical kg.");
+    return receipt;
+}
+
+EqmomInterfaceReceipt overlap_crossing(std::size_t index, double forward, double backward, double net,
+    double forward_kg, double backward_kg, double net_scaled_kg)
+{
+    EqmomInterfaceReceipt receipt;
+    receipt.right_segment = index + 1;
+    receipt.forward_count = forward;
+    receipt.backward_count = backward;
+    receipt.net_count = net;
+    receipt.left_incidence = {forward_kg};
+    receipt.right_incidence = {backward_kg};
+    receipt.scaled_moments = {net, net_scaled_kg};
+    require(nonnegative(forward) && nonnegative(backward) && nonnegative(forward_kg) && nonnegative(backward_kg) &&
+                std::isfinite(net) && std::isfinite(net_scaled_kg),
+        IntegrationFailure, "Unrepresentable EQMOM overlap join traffic.");
     return receipt;
 }
 
@@ -2660,7 +3017,7 @@ bool certify_newborn(const EqmomPopulationSchema& schema, const EqmomExpandedMom
     return true;
 }
 
-EqmomPopulationAdvance finish(SourceWork& work, const CellSpeciesState& initial,
+EqmomPopulationAdvance finish(SourceWork& work, const CellSpeciesState& initial, const EqmomPopulationState& original,
     const EqmomBetaReductionPolicy* beta_reduction, bool reduce_resolved, ClosureProof* successor,
     const std::optional<EqmomPrimaryComponent>& newborn)
 {
@@ -2730,20 +3087,29 @@ EqmomPopulationAdvance finish(SourceWork& work, const CellSpeciesState& initial,
             InconsistentEndpoint, "EQMOM signed local source moments do not balance the positive endpoint.");
     }
 
+    const bool identity = work.exact_film_identity && work.born.value() == 0;
     try
     {
-        endpoint.population.shape =
-            eqmom_pack_moments(work.schema, endpoint.population.number, moles, endpoint.moments);
-        endpoint.moments =
-            eqmom_unpack_moments(work.schema, endpoint.population.number, moles, endpoint.population.shape);
-        auto inversion = invert_eqmom_moments(work.schema, endpoint.moments);
+        if (identity)
+        {
+            endpoint.population = original;
+            endpoint.moments = work.pre.moments;
+        }
+        else
+        {
+            endpoint.population.shape =
+                eqmom_pack_moments(work.schema, endpoint.population.number, moles, endpoint.moments);
+            endpoint.moments =
+                eqmom_unpack_moments(work.schema, endpoint.population.number, moles, endpoint.population.shape);
+        }
+        auto inversion = identity ? work.pre.inversion : invert_eqmom_moments(work.schema, endpoint.moments);
         const bool resolved = inversion.valid();
         std::optional<EqmomQuadratureRule> thermal_anchor;
         // Keep the native admissibility decision. The birth proof only
         // chooses among certified closures of the same packed endpoint.
         if (resolved)
         {
-            auto canonical = build_eqmom_quadrature(schema, endpoint.moments, inversion);
+            auto canonical = identity ? work.pre.rule : build_eqmom_quadrature(schema, endpoint.moments, inversion);
             if (!newborn || !certify_newborn(schema, endpoint.moments, *newborn, inversion, endpoint.quadrature))
                 endpoint.quadrature = std::move(canonical);
             else if (work.retain_replay)
@@ -2790,7 +3156,19 @@ EqmomPopulationAdvance finish(SourceWork& work, const CellSpeciesState& initial,
     EqmomPopulationAdvance result;
     result.status = Accepted;
     for (std::size_t k = 0; k < work.forward.size(); ++k)
-        result.crossings.push_back(crossing(work.schema, k, work.forward[k], work.backward[k]));
+    {
+        if (work.overlap)
+        {
+            Sum net = work.forward[k];
+            for (const double part : work.backward[k].components())
+                net += -part;
+            result.crossings.push_back(overlap_crossing(k, work.forward[k].value(), work.backward[k].value(),
+                net.value(), work.forward_kg[k].value(), work.backward_kg[k].value(),
+                work.net_kg[k].value(1., schema.mass_scale_kg())));
+        }
+        else
+            result.crossings.push_back(crossing(schema, k, work.forward[k], work.backward[k]));
+    }
     if (work.retain_replay)
     {
         work.record.successor_moments = endpoint.moments;
@@ -2814,10 +3192,8 @@ void validate_batch(
     require(controls.integration_relative_tolerance >= roundoff && controls.integration_relative_tolerance < 1 &&
                 controls.max_panel_refinements <= max_admitted_panel_refinements,
         InvalidInput, "Invalid EQMOM panel integration controls.");
-    require(!schema.has_overlap() ||
-                (!batch.growth && !batch.film && !batch.breakup && !batch.disappearance &&
-                    !has_coalescence(batch.coalescence) && batch.birth_atoms.empty() && batch.birth_kernels.empty()),
-        InvalidInput, "EQMOM population events require a hard cut until overlap routing is available.");
+    require(!schema.has_overlap() || !batch.growth, InvalidInput,
+        "EQMOM overlap uses implicit film; characteristic growth requires hard cuts.");
     if (batch.film)
     {
         require(!batch.growth && !has_coalescence(batch.coalescence) && !batch.breakup && !batch.disappearance,
@@ -2973,6 +3349,10 @@ StepAgreement compare_steps(const EqmomPopulationAdvance& full, const EqmomPopul
         backward += b.backward_count;
         if (!close(f.forward_count, forward.value()) || !close(f.backward_count, backward.value()))
             return {moments, false};
+        if (f.boundary_mass_kg == 0 &&
+            (!close(f.left_incidence.front(), a.left_incidence.front() + b.left_incidence.front()) ||
+                !close(f.right_incidence.front(), a.right_incidence.front() + b.right_incidence.front())))
+            return {moments, false};
     }
     return {moments, true};
 }
@@ -2987,7 +3367,19 @@ EqmomPopulationAdvance join(
         forward += second.crossings[i].forward_count;
         backward += first.crossings[i].backward_count;
         backward += second.crossings[i].backward_count;
-        first.crossings[i] = crossing(schema, i, forward, backward);
+        if (schema.has_overlap())
+        {
+            Sum forward_kg, backward_kg;
+            forward_kg += first.crossings[i].left_incidence.front();
+            forward_kg += second.crossings[i].left_incidence.front();
+            backward_kg += first.crossings[i].right_incidence.front();
+            backward_kg += second.crossings[i].right_incidence.front();
+            first.crossings[i] = overlap_crossing(i, forward.value(), backward.value(),
+                first.crossings[i].net_count + second.crossings[i].net_count, forward_kg.value(), backward_kg.value(),
+                first.crossings[i].scaled_moments[1] + second.crossings[i].scaled_moments[1]);
+        }
+        else
+            first.crossings[i] = crossing(schema, i, forward, backward);
     }
     first.endpoint = std::move(second.endpoint);
     first.replay.insert(first.replay.end(), std::make_move_iterator(second.replay.begin()),
@@ -3083,7 +3475,7 @@ EqmomPopulationAdvance advance_trial(const EqmomPopulationSchema& schema, const 
             integrate_pairs(work);
         }
         const auto newborn = births(work, trial.successor != nullptr);
-        auto result = finish(work, species, beta_reduction, reduce_resolved, trial.successor, newborn);
+        auto result = finish(work, species, population, beta_reduction, reduce_resolved, trial.successor, newborn);
         result.attempted_steps = 1;
         return result;
     }

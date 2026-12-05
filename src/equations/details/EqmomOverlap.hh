@@ -2,6 +2,11 @@
 
 #include "equations/details/EqmomSegmentCoordinate.hh"
 
+#include <array>
+#include <numeric>
+#include <optional>
+#include <vector>
+
 namespace SimpleFluid::Reacting::eqmom_source_detail
 {
 /** A positive packet or an exact donor remainder, emitted as positive binary64 packets. */
@@ -49,44 +54,26 @@ inline OverlapPacketSplit split_overlap_weight(double weight, double smaller_wei
     return smaller_transfers ? OverlapPacketSplit{rest, part} : OverlapPacketSplit{part, rest};
 }
 
-/** The two-segment displacement rule, using physical kg for source and destination masses. */
-class EqmomOverlap
+/** The two-segment displacement rule for one smooth join. */
+class OverlapBand
 {
 public:
-    explicit EqmomOverlap(const EqmomPopulationSchema& schema) : d_schema(schema)
+    OverlapBand(double lower_mass, double upper_mass, double lower_root)
+        : d_lower_mass(lower_mass), d_upper_mass(upper_mass), d_lower_root(lower_root),
+          d_upper_root(eqmom_coordinate_detail::bracketed_cubic_root(upper_mass)),
+          d_width(eqmom_coordinate_detail::difference_of_cubes_ratio(upper_mass - lower_mass, d_upper_root, lower_root))
     {
-        if (!schema.has_overlap())
-            throw std::invalid_argument("EQMOM packet overlap requires distinct overlap cuts.");
-        d_lower_mass = schema.segments().back().lower_mass_kg;
-        d_upper_mass = schema.segments().front().upper_mass_kg;
-        d_lower_root = schema.segment_coordinate_origin(1);
-        d_upper_root = eqmom_coordinate_detail::bracketed_cubic_root(d_upper_mass);
-        d_width =
-            eqmom_coordinate_detail::difference_of_cubes_ratio(d_upper_mass - d_lower_mass, d_upper_root, d_lower_root);
     }
 
-    [[nodiscard]] OverlapPacketSplit split(std::size_t donor, double before, double after, double weight) const
+    [[nodiscard]] OverlapPacketSplit split_interior(bool forward, double before, double after, double weight) const
     {
         using eqmom_coordinate_detail::bracketed_cubic_root;
         using eqmom_coordinate_detail::difference_of_cubes_ratio;
-        if (!d_schema.segment_supports_mass(donor, before) || !std::isfinite(after) ||
-            !(weight > 0 && std::isfinite(weight)))
-            throw std::invalid_argument("Invalid EQMOM overlap donor, post-step mass or packet weight.");
-        if (after < before && after <= d_schema.segments().front().lower_mass_kg)
-            return {{}, {}, weight};
-
-        const bool beta = donor == 0;
-        const bool toward_other = beta ? after > before : after < before;
-        if (!toward_other || (beta ? after <= d_lower_mass : after >= d_upper_mass))
-            return {{weight}, {}};
-        if (beta ? after >= d_upper_mass : after <= d_lower_mass)
-            return {{}, {weight}};
-
-        // Reflect Gamma shrinkage so both directions advance toward progress = 1.
+        // Reflect shrinkage so both directions advance toward progress = 1.
         const double end_root = bracketed_cubic_root(after);
-        const auto end = position(after, end_root, beta);
+        const auto end = position(after, end_root, forward);
         const double end_factor = 1 + 2 * end.progress;
-        if (beta ? before <= d_lower_mass : before >= d_upper_mass)
+        if (forward ? before <= d_lower_mass : before >= d_upper_mass)
         {
             const double transfer_factor = 1 + 2 * end.remaining;
             if (end.progress <= end.remaining)
@@ -97,7 +84,7 @@ public:
         }
 
         const double start_root = bracketed_cubic_root(before);
-        const auto start = position(before, start_root, beta);
+        const auto start = position(before, start_root, forward);
         const double start_factor = 1 + 2 * start.progress;
         const double ratio = end.remaining / start.remaining;
         if (ratio * ratio * end_factor / start_factor < 0.5)
@@ -115,20 +102,25 @@ public:
             true);
     }
 
+    [[nodiscard]] OverlapPacketSplit product(double mass, double weight) const
+    {
+        return split_interior(true, d_lower_mass, mass, weight);
+    }
+
 private:
     struct Position
     {
         double progress, remaining;
     };
 
-    [[nodiscard]] Position position(double mass, double root, bool beta) const
+    [[nodiscard]] Position position(double mass, double root, bool forward) const
     {
         using eqmom_coordinate_detail::difference_of_cubes_ratio;
         const bool nearer_lower = root - d_lower_root <= d_upper_root - root;
         const double distance = nearer_lower ? difference_of_cubes_ratio(mass - d_lower_mass, root, d_lower_root)
                                              : difference_of_cubes_ratio(d_upper_mass - mass, d_upper_root, root);
         const double near = distance / d_width;
-        return nearer_lower == beta ? Position{near, 1 - near} : Position{1 - near, near};
+        return nearer_lower == forward ? Position{near, 1 - near} : Position{1 - near, near};
     }
 
     static double weight_ratio(std::initializer_list<double> factors, std::initializer_list<double> divisors = {})
@@ -138,7 +130,119 @@ private:
         return std::scalbn(mantissa.value(), exponent);
     }
 
-    const EqmomPopulationSchema& d_schema;
     double d_lower_mass, d_upper_mass, d_lower_root, d_upper_root, d_width;
+};
+
+enum class OverlapOutlet
+{
+    None,
+    Lower,
+    Upper
+};
+
+struct OverlapRoute
+{
+    std::size_t first_segment = 0;
+    std::array<OverlapPacketWeight, 2> weights{};
+    OverlapOutlet outlet = OverlapOutlet::None;
+
+    template<class Emit> void for_each(Emit&& emit) const
+    {
+        for (std::size_t i = 0; i < weights.size(); ++i)
+            weights[i].for_each([&](double weight) { emit(first_segment + i, weight); });
+    }
+};
+
+/** Displacement and product rules on an ordered chain of EQMOM joins. */
+class EqmomOverlap
+{
+public:
+    explicit EqmomOverlap(const EqmomPopulationSchema& schema) : d_schema(schema), d_bands(schema.segments().size() - 1)
+    {
+        const auto segments = schema.segments();
+        for (std::size_t left = 0; left < d_bands.size(); ++left)
+            if (schema.join_has_overlap(left))
+                d_bands[left].emplace(segments[left + 1].lower_mass_kg, segments[left].upper_mass_kg,
+                    schema.segment_coordinate_origin(left + 1));
+    }
+
+    [[nodiscard]] OverlapRoute route(std::size_t donor, double before, double after, double weight) const
+    {
+        if (!d_schema.segment_supports_mass(donor, before) || !std::isfinite(after) ||
+            !(weight > 0 && std::isfinite(weight)))
+            throw std::invalid_argument("Invalid EQMOM overlap donor, post-step mass or packet weight.");
+
+        const auto segments = d_schema.segments();
+        std::size_t current = donor;
+        if (after > before)
+        {
+            if (after >= segments.back().upper_mass_kg)
+                return {.outlet = OverlapOutlet::Upper};
+            while (after >= segments[current].upper_mass_kg)
+                ++current;
+            if (current < d_bands.size() && d_bands[current] && after > segments[current + 1].lower_mass_kg)
+            {
+                const auto split = d_bands[current]->split_interior(true, before, after, weight);
+                return {current, {split.staying, split.transferred}};
+            }
+        }
+        else if (after < before)
+        {
+            if (after <= segments.front().lower_mass_kg)
+                return {.outlet = OverlapOutlet::Lower};
+            while (current > 0)
+            {
+                const auto& band = d_bands[current - 1];
+                const double lower = segments[current].lower_mass_kg;
+                if (after < lower || (band && after == lower))
+                    --current;
+                else if (band && after < segments[current - 1].upper_mass_kg)
+                {
+                    const auto split = band->split_interior(false, before, after, weight);
+                    return {current - 1, {split.transferred, split.staying}};
+                }
+                else
+                    break;
+            }
+        }
+        return {current, {OverlapPacketWeight{weight}, {}}};
+    }
+
+    [[nodiscard]] OverlapRoute product(double mass, double weight) const
+    {
+        if (!(std::isfinite(mass) && mass >= 0 && weight > 0 && std::isfinite(weight)))
+            throw std::invalid_argument("Invalid EQMOM product mass or packet weight.");
+        const auto recipient = d_schema.owning_segment(mass);
+        if (!recipient)
+            return {.outlet = mass <= d_schema.segments().front().lower_mass_kg ? OverlapOutlet::Lower
+                                                                                : OverlapOutlet::Upper};
+        const auto left = *recipient;
+        if (left < d_bands.size() && d_bands[left] && mass > d_schema.segments()[left + 1].lower_mass_kg)
+        {
+            const auto split = d_bands[left]->product(mass, weight);
+            return {left, {split.staying, split.transferred}};
+        }
+        return {left, {OverlapPacketWeight{weight}, {}}};
+    }
+
+    /** Two-segment view of the chain rule. */
+    [[nodiscard]] OverlapPacketSplit split(std::size_t donor, double before, double after, double weight) const
+    {
+        if (d_bands.size() != 1 || !d_bands.front())
+            throw std::invalid_argument("The EQMOM two-segment split requires one smooth join.");
+        const auto routed = route(donor, before, after, weight);
+        if (routed.outlet == OverlapOutlet::Lower)
+            return {{}, {}, weight};
+        if (routed.outlet == OverlapOutlet::Upper)
+            throw std::invalid_argument("The EQMOM two-segment split requires an unbounded destination.");
+        auto weights = routed.weights;
+        if (routed.first_segment == 1)
+            weights = {OverlapPacketWeight{}, weights.front()};
+        return {weights[donor], weights[1 - donor]};
+    }
+
+private:
+    const EqmomPopulationSchema& d_schema;
+    std::vector<std::optional<OverlapBand>> d_bands;
 };
 } // namespace SimpleFluid::Reacting::eqmom_source_detail

@@ -650,11 +650,9 @@ SIMPLEFLUID_SOLVERS_LOCAL EqmomSolverCell migrate_cell(
         const double physical = atom.mass_over_scale * legacy.mass_scale_kg();
         const auto segment = schema.owning_segment(physical);
         require(segment.has_value(), "Discrete migration pivot is outside the target family support.");
-        const auto& bounds = schema.segments()[*segment];
         // Multiplication rounding can erase which side of a mass boundary
         // the legacy atom occupies. Reject before converting its scale.
-        const bool on_cut = physical == bounds.lower_mass_kg ||
-                            (schema.has_overlap() && physical == schema.segments().front().upper_mass_kg);
+        const bool on_cut = physical == schema.segment_assignment_lower_mass_kg(*segment);
         require(!on_cut ||
                     !(std::abs(std::fma(atom.mass_over_scale, legacy.mass_scale_kg(), -physical)) > 0),
             "Discrete migration pivot lies ambiguously on an EQMOM segment boundary.");
