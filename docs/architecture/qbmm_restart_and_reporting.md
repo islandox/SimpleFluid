@@ -27,6 +27,8 @@ This contract governs native QBMM/EQMOM state ownership, preview/commit transact
 
 Matching v13 archives with centered inversion retain the same compact rows, provider binding, and geometry frame as the legacy policy. Their canonical schema blob distinguishes the policies. Both directions of a policy mismatch reject during collective preflight before receiver state or geometry changes, including when the only mismatched shard belongs to an empty owner. A successful portable restore supplies the accepted stock and local geometry for the next step. In-memory planar restore publishes a fresh local geometry epoch to invalidate old views.
 
+The schema blob stores both segments' kg endpoints, including the Gamma lower cut of an overlapping pair. Changing that cut changes the canonical bytes used in v13 restore preflight. Setting the Gamma cut to the exact Beta upper kg endpoint preserves the corresponding hard-cut encoding. Legacy unlabeled pivots use the original Beta upper cut for assignment.
+
 Qualification compares uninterrupted continuation against in-memory checkpoints and separate writer and reader processes for cubic, broadened v3 stocks. The portable comparison includes exact v13 bytes, directional packets, work and transport diagnostics. The in-memory comparison accounts for the intentionally advanced local epoch. The legacy v13 continuation, v12 rejection, and malformed-row controls remain in the same suite.
 
 ## Reporting and Diagnostics

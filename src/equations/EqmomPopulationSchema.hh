@@ -6,10 +6,12 @@
 #include "equations/ReactionMechanism.hh"
 
 #include <array>
+#include <cmath>
 #include <cstddef>
 #include <limits>
 #include <optional>
 #include <span>
+#include <stdexcept>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -54,6 +56,28 @@ struct EqmomSegmentSpec
     std::uint32_t law_regime_tag = 0;
     EqmomCoordinateKind coordinate = EqmomCoordinateKind::PhysicalMass;
 };
+
+/** Set the Gamma lower cut to a fraction of the Beta upper cut in cube-root mass.
+ * The schema validates the resulting native segment layouts. A fraction of one gives the exact hard cut.
+ */
+[[nodiscard]] inline std::vector<EqmomSegmentSpec> make_eqmom_overlapping_segments(
+    EqmomSegmentSpec beta, EqmomSegmentSpec gamma, double lower_root_fraction = 0.75)
+{
+    if (!(lower_root_fraction > 0 && lower_root_fraction <= 1 && std::isfinite(beta.upper_mass_kg) &&
+            beta.upper_mass_kg > beta.lower_mass_kg && beta.lower_mass_kg >= 0))
+        throw std::invalid_argument("Invalid EQMOM overlap fraction or Beta cuts.");
+    gamma.lower_mass_kg = beta.upper_mass_kg;
+    if (lower_root_fraction < 1)
+    {
+        int mass_exponent, fraction_exponent;
+        const double mass = std::frexp(beta.upper_mass_kg, &mass_exponent);
+        const double fraction = std::frexp(lower_root_fraction, &fraction_exponent);
+        gamma.lower_mass_kg = std::scalbn(mass * fraction * fraction * fraction, mass_exponent + 3 * fraction_exponent);
+        if (!(gamma.lower_mass_kg > beta.lower_mass_kg && gamma.lower_mass_kg < beta.upper_mass_kg))
+            throw std::invalid_argument("EQMOM overlap fraction does not resolve an interior Gamma cut.");
+    }
+    return {beta, gamma};
+}
 
 // The enumerator values are the canonical schema's wire tags.
 enum class EqmomInversionVersion : std::uint32_t
@@ -141,7 +165,22 @@ public:
         return r > 0 || d_lower == EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum;
     }
 
-    /** The owner of a represented physical mass on the half-open partition, or no owner. */
+    [[nodiscard]] bool has_overlap() const noexcept
+    {
+        return d_segments.size() == 2 && d_segments[1].lower_mass_kg < d_segments[0].upper_mass_kg;
+    }
+
+    /** Native support of a sample with a known segment, including admitted lower endpoints. */
+    [[nodiscard]] bool segment_supports_mass(std::size_t r, double mass_kg) const noexcept
+    {
+        if (r >= d_segments.size())
+            return false;
+        const auto& spec = d_segments[r];
+        return mass_kg > 0 && mass_kg < spec.upper_mass_kg &&
+               (mass_kg > spec.lower_mass_kg || (mass_kg == spec.lower_mass_kg && segment_owns_lower(r)));
+    }
+
+    /** Assign an unlabeled mass. Within an overlap, the Beta upper cut still belongs to Gamma. */
     [[nodiscard]] SIMPLEFLUID_EQUATIONS_EXPORT std::optional<std::size_t> owning_segment(double mass_kg) const noexcept;
 
     /** Nonnegative catalog-order stock and signed fixed-composition packet conversions.
