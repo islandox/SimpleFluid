@@ -22,9 +22,8 @@ AMR, and their geometry/remap work are maintained separately.
    conservative coupling before widening its support matrix.
 8. Close the remaining foundational validation gaps: Ghia cavity profile checks
    and bundled OpenFOAM centerline tolerances.
-9. Wire the cubic Beta/Gamma overlap packet rule into implicit film, thermal
-   replay, and birth, coalescence, and breakup routing. Qualify the integrated
-   source, transport, and restart paths.
+9. Qualify the nonlinear EQMOM overlap reversal against independently refined
+   particle histories through near-cut native inversion and tail quadrature.
 
 ### Status map
 

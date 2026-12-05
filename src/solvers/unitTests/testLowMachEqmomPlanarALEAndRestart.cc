@@ -1738,6 +1738,163 @@ TEST(LowMachEqmomPlanarALEAndRestartTest, V13RejectsBothInversionPolicyMismatche
     }
 }
 
+std::vector<std::byte> archive_without_local_epoch(std::vector<std::byte> bytes);
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, OverlapChainKeepsLabelsAcrossAdvectionAndV13Restart)
+{
+    constexpr double pi = std::numbers::pi, rate = .125, bulk_volume = 1.5 * pi;
+    const auto ring = []
+    {
+        EqmomMesh::DistributionOptions distribution;
+        distribution.allow_empty_partitions = true;
+        return std::make_shared<EqmomMesh>(std::make_shared<EqmomMesh::Cylindrical>(Vec3D<ArrReal>{
+                                               ArrReal{1., 2.}, ArrReal{0., pi, 2. * pi}, ArrReal{0., 1.}}),
+            distribution);
+    };
+    Fixture live(ring(), false), resumed(ring(), false);
+    check_ranks(*live.mesh, 2);
+
+    // Root-mass bands [2,3], [3,4], and [4,5] touch. Each band's midpoint
+    // carries unequal counts in the two possible labels.
+    std::vector segments{beta(1., 27., 2, 4), beta(8., 64., 2, 4), beta(27., 125., 2, 4), gamma(64.)};
+    for (auto& segment : segments)
+    {
+        segment.coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
+        segment.primary_nodes = 2;
+    }
+    const auto prepare = [&](Fixture& fixture)
+    {
+        fixture.state.binding = binding(fixture.species_catalog, false, segments);
+        for (const auto face : fixture.carrier.owned_face_ids())
+        {
+            if (!fixture.mesh->is_interior_face(face))
+                continue;
+            const auto center = fixture.mesh->face_centroid(face), area = fixture.mesh->face_area_vector(face);
+            // Prescribe the same clockwise circulation rate at both periodic faces.
+            fixture.carrier.set_owned_value(face, std::copysign(rate, center.y * area.x - center.x * area.y));
+        }
+        fixture.carrier.sync_ghosts();
+    };
+    prepare(live);
+    prepare(resumed);
+    const auto& schema = *live.state.binding.schema;
+    ASSERT_EQ(schema.extra_scalar_count(), 18u);
+    // The far Gamma atom supplies a resolved cubic residual for compact recovery.
+    constexpr std::array<std::size_t, 7> labels{0, 1, 1, 2, 2, 3, 3};
+    constexpr std::array roots{2.5, 2.5, 3.5, 3.5, 4.5, 4.5, 16.};
+    constexpr std::array locals{.75, .25, .75, .25, .75, .5, 12.};
+    constexpr std::array counts{0x1p-5, 0x1p-7, 0x1p-6, 0x1p-8, 0x1p-9, 0x1p-6, 0x1p-11};
+    std::array<double, 4> mass{};
+    EqmomExpandedMoments expected{std::vector<double>(schema.total_moment_width())};
+    for (std::size_t a = 0; a < labels.size(); ++a)
+    {
+        mass[labels[a]] += counts[a] * roots[a] * roots[a] * roots[a];
+        double moment = counts[a];
+        for (double& value : expected.segment(schema, labels[a]))
+        {
+            value += moment;
+            moment *= locals[a];
+        }
+    }
+    EqmomSolverCell uniform;
+    uniform.number = std::accumulate(counts.begin(), counts.end(), 0.);
+    uniform.species_moles = {std::accumulate(mass.begin(), mass.end(), 0.)};
+    uniform.shape = eqmom_pack_moments(schema, uniform.number, uniform.species_moles, expected);
+    uniform.internal_energy_J = uniform.species_moles[0] * e0;
+    uniform.advected_material_volume_m3 = uniform.species_moles[0] * t0 / p0;
+    uniform.temperature_seed_K = t0;
+    uniform.carrier_pressure_pa = p0;
+    std::ranges::fill(live.state.cells, uniform);
+
+    const EqmomSolverOptions options{.scheme = Scheme::KineticEuler};
+    const auto format = restart_binding(options.scheme, true);
+    EqmomPlanarMotion live_motion(live.mesh), resumed_motion(resumed.mesh);
+    const auto first = advance_eqmom_planar_ale(live.carrier, live.state, live_motion, 1., dt, options);
+    const auto saved = serialize_eqmom_restart(*live.mesh, first.state, format, &live_motion);
+    const auto canonical = schema.canonical_bytes();
+    ASSERT_EQ(word_at(saved, 8), 13u);
+    ASSERT_EQ(word_at(saved, 24), canonical.size());
+    EXPECT_TRUE(std::ranges::equal(std::span{saved}.subspan(32, canonical.size()), canonical));
+    const auto local_epoch = resumed.mesh->geometry_epoch();
+    restore_eqmom_restart(*resumed.mesh, saved, resumed.state, format, &resumed_motion);
+    EXPECT_EQ(resumed.mesh->geometry_epoch(), local_epoch);
+    EXPECT_EQ(
+        archive_without_local_epoch(serialize_eqmom_restart(*resumed.mesh, resumed.state, format, &resumed_motion)),
+        archive_without_local_epoch(saved));
+
+    const auto uninterrupted = advance_eqmom_planar_ale(live.carrier, first.state, live_motion, 1., dt, options);
+    const auto continued = advance_eqmom_planar_ale(resumed.carrier, resumed.state, resumed_motion, 1., dt, options);
+    resumed.state = continued.state;
+    const auto accepted = serialize_eqmom_restart(*resumed.mesh, resumed.state, format, &resumed_motion);
+    EXPECT_EQ(
+        archive_without_local_epoch(serialize_eqmom_restart(*live.mesh, uninterrupted.state, format, &live_motion)),
+        archive_without_local_epoch(accepted));
+    EXPECT_EQ(step_receipt_bytes(uninterrupted), step_receipt_bytes(continued));
+
+    for (const auto* result : {&first, &continued})
+    {
+        int local_moving_faces = 0;
+        const double fraction = dt * rate / bulk_volume;
+        for (const auto& face : result->owned_faces)
+            for (const auto* packet : {&face.forward, &face.backward})
+                if (packet->mass_kg > 0)
+                {
+                    ++local_moving_faces;
+                    near(packet->mass_kg, fraction * uniform.species_moles[0], fraction * uniform.species_moles[0]);
+                    EXPECT_EQ(packet->moments.moments.size(), expected.moments.size());
+                    const auto width = std::min(packet->moments.moments.size(), expected.moments.size());
+                    for (std::size_t k = 0; k < width; ++k)
+                        near(
+                            packet->moments.moments[k], fraction * expected.moments[k], fraction * expected.moments[k]);
+                }
+        EXPECT_EQ(reduce(*live.mesh, Teuchos::REDUCE_SUM, local_moving_faces), 2);
+        for (const auto& cell : result->state.cells)
+        {
+            const auto raw = expanded(result->state, cell);
+            EXPECT_EQ(raw.size(), expected.moments.size());
+            for (std::size_t k = 0; k < std::min(raw.size(), expected.moments.size()); ++k)
+                near(raw[k], expected.moments[k], expected.moments[k]);
+        }
+    }
+    const auto report = report_eqmom_state(*resumed.mesh, resumed.state);
+    ASSERT_EQ(report.segments.size(), mass.size());
+    for (std::size_t r = 0; r < mass.size(); ++r)
+        near(report.segments[r].mass_kg, 2 * mass[r], 2 * mass[r]);
+
+    // Write a valid archive with a different middle join. A single sender
+    // presents the incompatible shard, including on an empty owner at four ranks.
+    segments[2].lower_mass_kg = 3.25 * 3.25 * 3.25;
+    EqmomSolverState changed{binding(live.species_catalog, false, segments)};
+    EXPECT_NE(changed.binding.schema->fingerprint(), schema.fingerprint());
+    EqmomSolverCell empty;
+    empty.species_moles = {0.};
+    empty.temperature_seed_K = t0;
+    empty.carrier_pressure_pa = p0;
+    const auto& changed_schema = *changed.binding.schema;
+    empty.shape = eqmom_pack_moments(
+        changed_schema, 0., empty.species_moles, {std::vector<double>(changed_schema.total_moment_width())});
+    changed.cells.assign(live.mesh->num_owned_cells(), empty);
+    const auto incompatible = serialize_eqmom_restart(*live.mesh, changed, format, &live_motion);
+    const auto stamp = geometry_stamp(*resumed.mesh, resumed_motion);
+    const auto& comm = *resumed.mesh->owned_cell_map()->getComm();
+    const bool sender = comm.getRank() + 1 == comm.getSize();
+    if (sender && comm.getSize() == 4)
+        EXPECT_EQ(resumed.mesh->num_owned_cells(), 0u);
+    try
+    {
+        restore_eqmom_restart(*resumed.mesh, sender ? incompatible : accepted, resumed.state, format, &resumed_motion);
+        ADD_FAILURE() << "Accepted an archive with a different middle EQMOM join.";
+    }
+    catch (const std::exception& error)
+    {
+        if (sender)
+            EXPECT_NE(
+                std::string_view{error.what()}.find("canonical population schema differs"), std::string_view::npos);
+    }
+    EXPECT_EQ(serialize_eqmom_restart(*resumed.mesh, resumed.state, format, &resumed_motion), accepted);
+    EXPECT_EQ(geometry_stamp(*resumed.mesh, resumed_motion), stamp);
+}
+
 std::vector<std::byte> archive_without_local_epoch(std::vector<std::byte> bytes)
 {
     const std::size_t provider_size = 32 + word_at(bytes, 24);

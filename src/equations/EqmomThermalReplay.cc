@@ -1,6 +1,8 @@
 #include "equations/EqmomThermalReplay.hh"
 
+#include "equations/EqmomJoinTransfers.hh"
 #include "equations/details/EqmomBetaReductionApply.hh"
+#include "equations/details/EqmomOverlap.hh"
 #include "equations/details/EqmomSourceReceipts.hh"
 
 #include "equations/PressureConditionedThermal.hh"
@@ -11,6 +13,7 @@
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <tuple>
 
 namespace SimpleFluid::Reacting
 {
@@ -353,6 +356,12 @@ struct StageMaterial
     }
 };
 
+bool film_lower_exit(const EqmomPopulationSchema& schema, double donor, double product)
+{
+    const double minimum = schema.segments().front().lower_mass_kg;
+    return product < minimum || (schema.has_overlap() && product == minimum && product < donor);
+}
+
 void validate_film_packet(const EqmomPopulationSchema& schema, const EqmomFrozenAllocationReceipt& a,
     std::size_t species, double signed_kg_per_bubble)
 {
@@ -375,7 +384,8 @@ std::size_t book_grouped_film(const EqmomThermalReplayConfig& config, const Eqmo
     const auto& film = *record.dissolved_film;
     const auto species = schema.catalog().index(film.species);
     require(film.includes_lower_outlet &&
-                schema.lower_boundary_policy() == EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum &&
+                (schema.has_overlap() ||
+                    schema.lower_boundary_policy() == EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum) &&
                 schema.catalog().allows(film.species, SpeciesPhase::Dissolved),
         "Invalid EQMOM grouped film provenance.");
     for (std::size_t s = 0; s < family.size(); ++s)
@@ -395,8 +405,8 @@ std::size_t book_grouped_film(const EqmomThermalReplayConfig& config, const Eqmo
         require(positive(allocation.count) && positive(donor) && nonnegative(product),
             "Invalid EQMOM grouped film allocation.");
         validate_film_packet(schema, allocation, species, product - donor);
-        material.add(allocation.count, donor, product, lower);
-        if (product < lower)
+        material.add(allocation.count, donor, product, lower, schema.has_overlap());
+        if (film_lower_exit(schema, donor, product))
         {
             require(++i < record.allocations.size(), "EQMOM grouped film allocation lacks a lower outlet.");
             const auto& terminal = record.allocations[i];
@@ -562,7 +572,8 @@ void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor
         if (mass > 0)
         {
             receipt.products.push_back(anchor.gas_point(mass, allocation.count));
-            if (!schema.owning_segment(mass))
+            if (!schema.owning_segment(mass) || (allocation.kind == EqmomAllocationKind::Film &&
+                                                    film_lower_exit(schema, allocation.donor_mass_kg, mass)))
                 changes.outside_products[mass] += allocation.count;
         }
 
@@ -692,11 +703,71 @@ void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor
     result.materials.push_back(std::move(receipt));
 }
 
+void replay_routed_crossings(const EqmomPopulationSchema& schema, const Anchor& anchor,
+    const EqmomSubstepReplayRecord& record, std::size_t substep, EqmomThermalReplayEvaluation& result)
+{
+    struct Traffic
+    {
+        std::array<eqmom_join_detail::TransferSum, 2> count, kg;
+        eqmom_join_detail::TransferSum net_count, net_kg;
+    };
+    std::vector<Traffic> traffic(record.crossings.size());
+    for (const auto& route : record.allocations)
+    {
+        if (route.kind != EqmomAllocationKind::FilmDestination)
+            continue;
+        const auto final = eqmom_join_detail::film_recipient(schema, route);
+        const auto donor = *route.donor_segment;
+        if (final == donor)
+            continue;
+        const bool forward = final > donor;
+        const auto point = anchor.gas_point(route.product_mass_kg, route.count);
+        for (std::size_t i = std::min(final, donor); i < std::max(final, donor); ++i)
+        {
+            const auto direction = forward ? 0 : 1;
+            const double signed_count = forward ? route.count : -route.count;
+            auto& join = traffic[i];
+            join.count[direction].add({route.count});
+            join.kg[direction].add({route.count, route.product_mass_kg});
+            join.net_count.add({signed_count});
+            join.net_kg.add({signed_count, route.product_mass_kg});
+            result.interfaces.push_back(
+                {substep, i + 1, forward ? route.count : 0., forward ? 0. : route.count, point});
+        }
+    }
+    for (std::size_t i = 0; i < traffic.size(); ++i)
+    {
+        const auto& join = traffic[i];
+        const auto& c = record.crossings[i];
+        const double forward_count = join.count[0].value(), backward_count = join.count[1].value();
+        const double forward_kg = join.kg[0].value(), backward_kg = join.kg[1].value();
+        const double gross_count = std::max(forward_count, backward_count);
+        const double gross_scaled_mass =
+            std::min(std::numeric_limits<double>::max(), std::max(forward_kg, backward_kg) / schema.mass_scale_kg());
+        require(
+            c.right_segment == i + 1 && c.boundary_mass_kg == 0 && nonnegative(c.forward_count) &&
+                nonnegative(c.backward_count) && close(c.forward_count, forward_count) &&
+                close(c.backward_count, backward_count) &&
+                close(c.net_count, join.net_count.value(), roundoff, gross_count) && c.left_incidence.size() == 1 &&
+                c.right_incidence.size() == 1 && nonnegative(c.left_incidence.front()) &&
+                nonnegative(c.right_incidence.front()) && close(c.left_incidence.front(), forward_kg) &&
+                close(c.right_incidence.front(), backward_kg) && c.scaled_moments[0] == c.net_count &&
+                close(
+                    c.scaled_moments[1], join.net_kg.value(1., schema.mass_scale_kg()), roundoff, gross_scaled_mass) &&
+                std::ranges::all_of(std::span{c.scaled_moments}.subspan(2), [](double value) { return value == 0; }),
+            "EQMOM frozen join traffic disagrees with its routed film allocations.");
+    }
+}
+
 void replay_crossings(const EqmomPopulationSchema& schema, const Anchor& anchor, const EqmomSubstepReplayRecord& record,
     std::size_t substep, EqmomThermalReplayEvaluation& result)
 {
-    const auto interfaces = schema.has_overlap() ? 0 : schema.segments().size() - 1;
-    require(record.crossings.size() == interfaces, "EQMOM frozen interface layout differs.");
+    require(record.crossings.size() == schema.segments().size() - 1, "EQMOM frozen interface layout differs.");
+    if (schema.has_overlap())
+    {
+        replay_routed_crossings(schema, anchor, record, substep, result);
+        return;
+    }
     for (std::size_t i = 0; i < record.crossings.size(); ++i)
     {
         const auto right = i + 1;
@@ -807,10 +878,11 @@ void validate_record(const EqmomPopulationSchema& schema, const EqmomSubstepRepl
 
 void validate_mapped_allocations(const EqmomPopulationSchema& schema, const EqmomSubstepReplayRecord& record)
 {
+    using enum EqmomAllocationKind;
     std::vector<Sum> delta(schema.total_moment_width()), magnitudes(delta.size());
-    const auto apply = [&](double kg, double count)
+    const auto apply = [&](std::optional<std::size_t> owner, double kg, double count)
     {
-        if (const auto owner = schema.owning_segment(kg))
+        if (owner)
         {
             const double x = EqmomSegmentCoordinate{schema, *owner}.physical_mass_kg_to_local(kg);
             auto term = eqmom_coordinate_detail::ScaledMass::product({count});
@@ -825,14 +897,110 @@ void validate_mapped_allocations(const EqmomPopulationSchema& schema, const Eqmo
             }
         }
     };
-    for (const auto& a : record.allocations)
+    if (schema.has_overlap())
     {
-        // Masses outside the family never enter its moment stock. An
-        // owned lower endpoint enters the resize ledger before its outlet debit.
-        apply(a.donor_mass_kg, -a.count);
-        apply(a.second_donor_mass_kg, -a.count);
-        apply(a.product_mass_kg, a.count);
-        apply(a.second_product_mass_kg, a.count);
+        const eqmom_source_detail::EqmomOverlap routing(schema);
+        using FilmBranch = std::tuple<std::size_t, std::optional<std::size_t>, double, double, double>;
+        std::vector<FilmBranch> expected_film, recorded_film;
+        using Terminal = std::tuple<EqmomAllocationKind, std::size_t, double>;
+        std::map<Terminal, std::array<Sum, 2>> terminals;
+        std::map<double, std::array<Sum, 2>> products;
+        const auto last = schema.segments().size() - 1;
+        for (const auto& a : record.allocations)
+        {
+            const auto expect_product = [&](double kg)
+            {
+                if (schema.owning_segment(kg))
+                    products[kg][0] += a.count;
+                else
+                {
+                    const auto kind = kg < schema.segments().front().lower_mass_kg ? LowerOutlet : UpperOutlet;
+                    terminals[{kind, *a.donor_segment, kg}][0] += a.count;
+                }
+            };
+            switch (a.kind)
+            {
+                case Film: {
+                    if (a.product_mass_kg == a.donor_mass_kg)
+                        break;
+                    const auto donor = *a.donor_segment;
+                    apply(donor, a.donor_mass_kg, -a.count);
+                    const auto route = routing.route(donor, a.donor_mass_kg, a.product_mass_kg, a.count);
+                    if (route.outlet == eqmom_source_detail::OverlapOutlet::None)
+                    {
+                        route.for_each([&](std::size_t final, double count)
+                            { expected_film.emplace_back(donor, final, a.donor_mass_kg, a.product_mass_kg, count); });
+                    }
+                    else
+                    {
+                        const bool upper = route.outlet == eqmom_source_detail::OverlapOutlet::Upper;
+                        terminals[{upper ? UpperOutlet : LowerOutlet, donor, a.product_mass_kg}][0] += a.count;
+                        if (upper && donor < last)
+                            expected_film.emplace_back(
+                                donor, std::nullopt, a.donor_mass_kg, a.product_mass_kg, a.count);
+                    }
+                    break;
+                }
+                case FilmDestination:
+                    (void) eqmom_join_detail::film_recipient(schema, a);
+                    recorded_film.emplace_back(
+                        *a.donor_segment, a.second_donor_segment, a.donor_mass_kg, a.product_mass_kg, a.count);
+                    apply(a.second_donor_segment, a.product_mass_kg, a.count);
+                    break;
+                case ProductDestination:
+                    require(!a.donor_segment && a.second_donor_segment && !a.counterpart &&
+                                a.family_mole_change.empty() && positive(a.count) &&
+                                schema.segment_supports_mass(*a.second_donor_segment, a.product_mass_kg),
+                        "Invalid EQMOM frozen product destination.");
+                    validate_unused(a.donor_mass_kg);
+                    validate_unused(a.second_donor_mass_kg);
+                    validate_unused(a.second_product_mass_kg);
+                    products[a.product_mass_kg][1] += a.count;
+                    apply(a.second_donor_segment, a.product_mass_kg, a.count);
+                    break;
+                case Birth:
+                    products[a.product_mass_kg][0] += a.count;
+                    break;
+                case Coalescence:
+                    apply(a.donor_segment, a.donor_mass_kg, -a.count);
+                    apply(a.second_donor_segment, a.second_donor_mass_kg, -a.count);
+                    expect_product(a.product_mass_kg);
+                    break;
+                case Breakup:
+                    apply(a.donor_segment, a.donor_mass_kg, -a.count);
+                    expect_product(a.product_mass_kg);
+                    expect_product(a.second_product_mass_kg);
+                    break;
+                case Disappearance:
+                    apply(a.donor_segment, a.donor_mass_kg, -a.count);
+                    break;
+                case LowerOutlet:
+                case UpperOutlet:
+                    terminals[{a.kind, *a.donor_segment, a.donor_mass_kg}][1] += a.count;
+                    break;
+                case Growth:
+                    throw std::invalid_argument("EQMOM growth characteristics require hard cuts.");
+            }
+        }
+        std::ranges::sort(expected_film);
+        std::ranges::sort(recorded_film);
+        require(expected_film == recorded_film, "EQMOM frozen film destinations disagree with the displacement rule.");
+        for (const auto& [mass, count] : products)
+            require(close(count[0].value(), count[1].value()), "EQMOM product destinations do not recover count.");
+        for (const auto& [terminal, count] : terminals)
+            require(close(count[0].value(), count[1].value()), "EQMOM terminal destinations do not recover count.");
+    }
+    else
+    {
+        const auto apply_owned = [&](double kg, double count) { apply(schema.owning_segment(kg), kg, count); };
+        for (const auto& a : record.allocations)
+        {
+            // An owned lower endpoint enters the resize ledger before its outlet debit.
+            apply_owned(a.donor_mass_kg, -a.count);
+            apply_owned(a.second_donor_mass_kg, -a.count);
+            apply_owned(a.product_mass_kg, a.count);
+            apply_owned(a.second_product_mass_kg, a.count);
+        }
     }
     for (std::size_t k = 0; k < delta.size(); ++k)
         require(
@@ -940,19 +1108,23 @@ EqmomThermalReplayEvaluation evaluate_eqmom_thermal_replay(
         result.anchors.push_back({record.step_id, record.substep_id, state.temperature_K, state.dtemperature_dp_l,
             state.total_volume_m3, state.total_internal_energy_J});
         const Anchor anchor{config, state, fractions, carrier_pressure_pa};
-        replay_crossings(schema, anchor, record, j, result);
         StageMaterial changes(family.size(), phases.size());
         std::optional<std::size_t> grouped_film_species;
         if (record.dissolved_film && record.dissolved_film->grouped_material)
             grouped_film_species = book_grouped_film(config, record, family, number, changes);
         for (std::size_t i = 0; i < record.allocations.size(); ++i)
         {
-            require(number > 0 || record.allocations[i].kind == EqmomAllocationKind::Birth,
+            const auto& allocation = record.allocations[i];
+            if (schema.has_overlap() && (allocation.kind == EqmomAllocationKind::FilmDestination ||
+                                            allocation.kind == EqmomAllocationKind::ProductDestination))
+                continue;
+            require(number > 0 || allocation.kind == EqmomAllocationKind::Birth,
                 "An empty EQMOM predecessor has no original material allocation.");
-            replay_allocation(schema, anchor, record.allocations[i], j, i, changes, external, result,
+            replay_allocation(schema, anchor, allocation, j, i, changes, external, result,
                 record.dissolved_film ? &*record.dissolved_film : nullptr, grouped_film_species);
         }
         validate_mapped_allocations(schema, record);
+        replay_crossings(schema, anchor, record, j, result);
         for (const auto& [mass, count] : changes.outside_products)
         {
             const auto terminal = changes.terminal_counts.find(mass);

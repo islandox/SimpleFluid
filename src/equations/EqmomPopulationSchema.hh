@@ -4,10 +4,12 @@
 #pragma once
 
 #include "equations/ReactionMechanism.hh"
+#include "equations/details/EqmomCoordinateArithmetic.hh"
 
 #include <array>
 #include <cmath>
 #include <cstddef>
+#include <initializer_list>
 #include <limits>
 #include <optional>
 #include <span>
@@ -57,26 +59,67 @@ struct EqmomSegmentSpec
     EqmomCoordinateKind coordinate = EqmomCoordinateKind::PhysicalMass;
 };
 
-/** Set the Gamma lower cut to a fraction of the Beta upper cut in cube-root mass.
- * The schema validates the resulting native segment layouts. A fraction of one gives the exact hard cut.
+namespace eqmom_coordinate_detail
+{
+inline void validate_segment_join(std::span<const EqmomSegmentSpec> segments, std::size_t right)
+{
+    const auto& previous = segments[right - 1];
+    const auto& segment = segments[right];
+    if (!(previous.lower_mass_kg < segment.lower_mass_kg && previous.upper_mass_kg < segment.upper_mass_kg &&
+            segment.lower_mass_kg <= previous.upper_mass_kg))
+        throw std::invalid_argument("EQMOM segments must be strictly ordered and cover the whole family support.");
+    if (right >= 2 && segment.lower_mass_kg < segments[right - 2].upper_mass_kg)
+        throw std::invalid_argument("EQMOM segments cannot overlap three ways.");
+    if (segment.lower_mass_kg < previous.upper_mass_kg &&
+        (previous.coordinate != EqmomCoordinateKind::CubeRootPhysicalMass ||
+            segment.coordinate != EqmomCoordinateKind::CubeRootPhysicalMass))
+        throw std::invalid_argument("Smooth EQMOM joins require two cube-root mass coordinates.");
+}
+} // namespace eqmom_coordinate_detail
+
+/** Set each right lower cut to a fraction of the adjacent left upper cut in cube-root mass.
+ * Supply one fraction per join. A fraction of one gives the exact hard cut.
  */
 [[nodiscard]] inline std::vector<EqmomSegmentSpec> make_eqmom_overlapping_segments(
-    EqmomSegmentSpec beta, EqmomSegmentSpec gamma, double lower_root_fraction = 0.75)
+    std::vector<EqmomSegmentSpec> segments, std::span<const double> lower_root_fractions)
 {
-    if (!(lower_root_fraction > 0 && lower_root_fraction <= 1 && std::isfinite(beta.upper_mass_kg) &&
-            beta.upper_mass_kg > beta.lower_mass_kg && beta.lower_mass_kg >= 0))
-        throw std::invalid_argument("Invalid EQMOM overlap fraction or Beta cuts.");
-    gamma.lower_mass_kg = beta.upper_mass_kg;
-    if (lower_root_fraction < 1)
+    using namespace eqmom_coordinate_detail;
+    if (segments.empty() || lower_root_fractions.size() != segments.size() - 1 ||
+        !(segments.front().lower_mass_kg >= 0 && segments.front().lower_mass_kg < segments.front().upper_mass_kg))
+        throw std::invalid_argument("Invalid EQMOM segments or number of overlap fractions.");
+    for (std::size_t right = 1; right < segments.size(); ++right)
     {
-        int mass_exponent, fraction_exponent;
-        const double mass = std::frexp(beta.upper_mass_kg, &mass_exponent);
-        const double fraction = std::frexp(lower_root_fraction, &fraction_exponent);
-        gamma.lower_mass_kg = std::scalbn(mass * fraction * fraction * fraction, mass_exponent + 3 * fraction_exponent);
-        if (!(gamma.lower_mass_kg > beta.lower_mass_kg && gamma.lower_mass_kg < beta.upper_mass_kg))
-            throw std::invalid_argument("EQMOM overlap fraction does not resolve an interior Gamma cut.");
+        const double fraction = lower_root_fractions[right - 1], upper = segments[right - 1].upper_mass_kg;
+        if (!(fraction > 0 && fraction <= 1 && std::isfinite(upper)))
+            throw std::invalid_argument("Invalid EQMOM overlap fraction or left upper cut.");
+        double& lower = segments[right].lower_mass_kg;
+        lower = upper;
+        if (fraction < 1)
+        {
+            int mass_exponent, fraction_exponent;
+            const double kg = std::frexp(upper, &mass_exponent);
+            const double root_fraction = std::frexp(fraction, &fraction_exponent);
+            lower =
+                std::scalbn(kg * root_fraction * root_fraction * root_fraction, mass_exponent + 3 * fraction_exponent);
+            if (!(lower < upper &&
+                    resolvable_overlap_width(lower, upper, bracketed_cubic_root(lower), bracketed_cubic_root(upper))))
+                throw std::invalid_argument("EQMOM overlap fraction does not resolve a cube-root band.");
+        }
+        validate_segment_join(segments, right);
     }
-    return {beta, gamma};
+    return segments;
+}
+
+[[nodiscard]] inline std::vector<EqmomSegmentSpec> make_eqmom_overlapping_segments(
+    std::vector<EqmomSegmentSpec> segments, std::initializer_list<double> lower_root_fractions)
+{
+    return make_eqmom_overlapping_segments(std::move(segments), std::span<const double>{lower_root_fractions});
+}
+
+[[nodiscard]] inline std::vector<EqmomSegmentSpec> make_eqmom_overlapping_segments(
+    EqmomSegmentSpec left, EqmomSegmentSpec right, double lower_root_fraction = 0.75)
+{
+    return make_eqmom_overlapping_segments({left, right}, {lower_root_fraction});
 }
 
 // The enumerator values are the canonical schema's wire tags.
@@ -165,9 +208,24 @@ public:
         return r > 0 || d_lower == EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum;
     }
 
+    [[nodiscard]] bool join_has_overlap(std::size_t left) const noexcept
+    {
+        return left < d_segments.size() - 1 && d_segments[left + 1].lower_mass_kg < d_segments[left].upper_mass_kg;
+    }
+
     [[nodiscard]] bool has_overlap() const noexcept
     {
-        return d_segments.size() == 2 && d_segments[1].lower_mass_kg < d_segments[0].upper_mass_kg;
+        for (std::size_t left = 0; left + 1 < d_segments.size(); ++left)
+            if (join_has_overlap(left))
+                return true;
+        return false;
+    }
+
+    /** An unlabeled segment starts at the preceding upper cut. */
+    [[nodiscard]] double segment_assignment_lower_mass_kg(std::size_t r) const
+    {
+        const auto& segment = d_segments.at(r);
+        return r == 0 ? segment.lower_mass_kg : d_segments[r - 1].upper_mass_kg;
     }
 
     /** Native support of a sample with a known segment, including admitted lower endpoints. */
@@ -180,7 +238,7 @@ public:
                (mass_kg > spec.lower_mass_kg || (mass_kg == spec.lower_mass_kg && segment_owns_lower(r)));
     }
 
-    /** Assign an unlabeled mass. Within an overlap, the Beta upper cut still belongs to Gamma. */
+    /** Assign an unlabeled mass by the original upper cuts. Each cut belongs to the segment on its right. */
     [[nodiscard]] SIMPLEFLUID_EQUATIONS_EXPORT std::optional<std::size_t> owning_segment(double mass_kg) const noexcept;
 
     /** Nonnegative catalog-order stock and signed fixed-composition packet conversions.

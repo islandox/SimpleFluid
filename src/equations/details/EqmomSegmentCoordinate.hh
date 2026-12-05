@@ -20,14 +20,6 @@ inline int mass_unit_exponent(const EqmomPopulationSchema& schema)
     return mantissa == 0.5 ? exponent - 1 : exponent;
 }
 
-inline double mass_product_ratio(double a, double b, double c, double divisor, int exponent = 0)
-{
-    int a_exp, b_exp, c_exp, divisor_exp;
-    const double mantissa =
-        std::frexp(a, &a_exp) * std::frexp(b, &b_exp) * std::frexp(c, &c_exp) / std::frexp(divisor, &divisor_exp);
-    return std::scalbn(mantissa, exponent + a_exp + b_exp + c_exp - divisor_exp);
-}
-
 // The caller provides one entry per catalog species.
 SIMPLEFLUID_EQUATIONS_LOCAL void species_moles(
     const EqmomPopulationSchema& schema, double scaled_mass, std::span<double> moles);
@@ -96,41 +88,6 @@ struct ScaledMass
 
     [[nodiscard]] double in_units(int units) const { return std::scalbn(mantissa.value(), exponent - units); }
 };
-
-inline double cube_residual(double root, double mass)
-{
-    const double square = root * root;
-    return std::fma(root, std::fma(root, root, -square), std::fma(root, square, -mass));
-}
-
-inline double bracketed_cubic_root(double mass)
-{
-    if (mass == 0)
-        return 0;
-    int exponent;
-    std::frexp(mass, &exponent);
-    const int units = exponent / 3;
-    const double scaled = std::scalbn(mass, -3 * units);
-    double seed = std::cbrt(scaled);
-    seed -= cube_residual(seed, scaled) / (3 * seed * seed);
-    const double lower = std::nextafter(seed, 0.);
-    const double upper = std::nextafter(seed, std::numeric_limits<double>::infinity());
-    if (!(cube_residual(lower, scaled) <= 0 && cube_residual(upper, scaled) >= 0))
-        throw std::invalid_argument("EQMOM cube root failed its binary-scaled residual bracket.");
-    return std::scalbn(seed, units);
-}
-
-// The inversion evaluates this denominator in root-mass units. Scaling also
-// covers a near-cut difference whose numerator is subnormal in kg.
-inline double difference_of_cubes_ratio(double difference, double left, double right)
-{
-    int units;
-    std::frexp(std::max(std::abs(left), std::abs(right)), &units);
-    const double a = std::scalbn(left, -units);
-    const double b = std::scalbn(right, -units);
-    const double denominator = std::fma(a, a, std::fma(a, b, b * b));
-    return mass_product_ratio(difference, 1, 1, denominator, -2 * units);
-}
 
 class EqmomSegmentCoordinate
 {

@@ -162,8 +162,10 @@ struct EqmomInterfaceReceipt
 {
     std::size_t right_segment = 0;
     double boundary_mass_kg = 0, forward_count = 0, backward_count = 0, net_count = 0;
-    std::array<double, 5> scaled_moments{}; ///< Net count times physical (m_cut / m_ref)^k.
-    // Left at x=1 and right at x=0, each with its own stored moment width.
+    // Hard cuts store net count times (m_cut / m_ref)^k with native incidences at x=1 and x=0.
+    // Overlap chains use boundary_mass_kg=0 and store net count and net kg/m_ref in the first two orders.
+    std::array<double, 5> scaled_moments{};
+    // On an overlap chain these vectors each hold one directional kg total, forward and backward respectively.
     std::vector<double> left_incidence, right_incidence;
 };
 
@@ -176,7 +178,9 @@ enum class EqmomAllocationKind
     Breakup,
     Disappearance,
     LowerOutlet,
-    UpperOutlet
+    UpperOutlet,
+    FilmDestination,   ///< Routed branch of Film, with no additional material exchange.
+    ProductDestination ///< Routed birth, coalescence product, or breakup daughter.
 };
 
 struct EqmomFrozenAllocationReceipt
@@ -184,6 +188,8 @@ struct EqmomFrozenAllocationReceipt
     EqmomAllocationKind kind;
     double count = 0;
     std::optional<std::size_t> donor_segment, second_donor_segment;
+    // Destination receipts use second_donor_segment for the final segment. A FilmDestination without a
+    // final segment traverses the remaining joins before leaving through the upper outlet.
     double donor_mass_kg = 0, second_donor_mass_kg = 0, product_mass_kg = 0, second_product_mass_kg = 0;
     std::optional<EqmomTransferCounterpart> counterpart;
     /// Signed catalog-ordered exchange. For grouped film and lower-outlet nodes this is a diagnostic rounding.
