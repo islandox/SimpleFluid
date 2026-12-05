@@ -653,12 +653,16 @@ SIMPLEFLUID_SOLVERS_LOCAL EqmomSolverCell migrate_cell(
         const auto& bounds = schema.segments()[*segment];
         // Multiplication rounding can erase which side of a mass boundary
         // the legacy atom occupies. Reject before converting its scale.
-        require(physical != bounds.lower_mass_kg ||
+        const bool on_cut = physical == bounds.lower_mass_kg ||
+                            (schema.has_overlap() && physical == schema.segments().front().upper_mass_kg);
+        require(!on_cut ||
                     !(std::abs(std::fma(atom.mass_over_scale, legacy.mass_scale_kg(), -physical)) > 0),
             "Discrete migration pivot lies ambiguously on an EQMOM segment boundary.");
         const double scaled = physical / schema.mass_scale_kg();
         require(std::isfinite(scaled) && scaled > 0 && match(scaled * schema.mass_scale_kg(), physical),
             "Discrete migration pivot is unrepresentable in the target mass scale.");
+        require(!schema.has_overlap() || schema.owning_segment(scaled * schema.mass_scale_kg()) == segment,
+            "Discrete migration rescaling changes the EQMOM segment assignment.");
         masses.emplace_back(physical, atom.count);
         atom.mass_over_scale = scaled;
     }

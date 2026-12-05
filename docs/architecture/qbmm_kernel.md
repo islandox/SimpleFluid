@@ -37,7 +37,9 @@ The pure kernel belongs to `SIMPLEFLUID_EQUATION_SOURCES` (`SimpleFluid::Equatio
 
 ## Piecewise EQMOM
 
-`EqmomPopulationSchema` binds one fixed-composition dispersed family to an ordered partition in physical kg using finite Beta segments and an optional unbounded ShiftedGamma tail. Each internal cut belongs to its right segment; a positive lower minimum may own an atom, an open zero endpoint excludes massless bubbles, and a finite upper cap requires an outlet.
+`EqmomPopulationSchema` binds one fixed-composition dispersed family to ordered supports in physical kg using finite Beta segments and an optional unbounded ShiftedGamma tail. On the standard contiguous layout each internal cut belongs to its right segment. A positive lower minimum may own an atom, an open zero endpoint excludes massless bubbles, and a finite upper cap requires an outlet.
+
+One finite cubic Beta followed by one unbounded cubic ShiftedGamma can share support when the Gamma lower kg cut is strictly inside the Beta interval and the root-mass overlap width is representable. Supply the cuts directly or use `make_eqmom_overlapping_segments(beta, gamma, lower_root_fraction)`. The builder defaults to a Gamma root-mass origin of $0.75\,m_{\mathrm{Beta,upper}}^{1/3}$ and preserves the exact Beta upper kg cut at fraction one. `segment_supports_mass` checks the native support of a labeled sample. `owning_segment` assigns unlabeled initialization and legacy pivots at the original Beta upper cut, with Gamma owning the cut itself.
 
 ### Coordinates and Native Stock
 
@@ -86,6 +88,8 @@ An accepted candidate supplies a compact state and its reconciled expanded block
 ### Source, Thermodynamic, and Archive Boundaries
 
 Characteristics trace growth in kg and map cut preimages and final masses into receiving bases; affine projection applies to affine physical-to-physical routes and cubic dilations while nonlinear routes refine mapped output; coalescence and breakup split cut domains and certify destination moments and donor marginals. Accepted source records retain bidirectional cut crossings, and thermal replay reconstructs signed local moments before accepting chronological successors.
+
+The private overlap packet rule uses cubic Hermite survival ratios in root-mass coordinates. Beta growth can transfer to Gamma, and Gamma shrinkage can transfer to Beta. A stationary packet retains its label, including at an admitted closed minimum. A shrinking packet reaching the family minimum goes directly to the dissolved outlet. The rule evaluates the smaller weight directly and emits the exact binary64 donor remainder as positive packets. Source batches with population events currently require a hard cut while overlap-aware film, replay, and product routing are pending.
 
 On a finite Beta integration panel within the upper half of the support, the density uses the reflected Beta shapes and a distance formed directly from the complementary panel endpoints. Restricted moments and native kg still use the local abscissa. The narrow-interval CDF fallback uses the same density evaluation, and right endpoint rules also integrate in distance from the upper cut.
 

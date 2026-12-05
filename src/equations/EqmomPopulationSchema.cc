@@ -125,7 +125,7 @@ EqmomCompactShapeState pack_atoms(const EqmomPopulationSchema& schema, double nu
             require(!(component.width > 0) && agrees(component.local_mean, atoms[i].local, packing_tolerance) &&
                         agrees(component.weight, atoms[i].count.value(), packing_tolerance),
                 "EQMOM migration cannot preserve a zero-width atom's support or count.");
-            require(schema.owning_segment(component.physical_mean_kg) == r &&
+            require(schema.segment_supports_mass(r, component.physical_mean_kg) &&
                         agrees(component.physical_mean_kg, atoms[i].mass_kg, packing_tolerance),
                 "EQMOM migration cannot preserve a zero-width atom's physical mass.");
         }
@@ -188,9 +188,10 @@ EqmomPopulationSchema::EqmomPopulationSchema(std::shared_ptr<const SpeciesCatalo
         auto& segment = d_segments[r];
         const bool bounded = std::isfinite(segment.upper_mass_kg);
         require(std::isfinite(segment.lower_mass_kg) && segment.lower_mass_kg >= 0 &&
-                    segment.upper_mass_kg > segment.lower_mass_kg &&
-                    (r == 0 || segment.lower_mass_kg == d_segments[r - 1].upper_mass_kg),
-            "EQMOM segments must be contiguous and strictly ordered.");
+                    segment.upper_mass_kg > segment.lower_mass_kg,
+            "EQMOM segment endpoints must be strictly ordered.");
+        require(r == 0 || segment.lower_mass_kg == d_segments[r - 1].upper_mass_kg || has_overlap(),
+            "EQMOM segments must meet or form an admitted overlap.");
         require((bounded && segment.kernel == EqmomKernelKind::Beta) ||
                     (!bounded && segment.upper_mass_kg == infinity && r == d_segments.size() - 1 &&
                         segment.kernel == EqmomKernelKind::ShiftedGamma),
@@ -211,6 +212,23 @@ EqmomPopulationSchema::EqmomPopulationSchema(std::shared_ptr<const SpeciesCatalo
             EqmomSegmentCoordinate::make_layout(segment, d_mass_scale, d_moment_width, d_sample_capacity));
         d_moment_width += moment_width;
         d_sample_capacity += samples;
+    }
+    if (has_overlap())
+    {
+        const auto& beta = d_segments.front();
+        const auto& gamma = d_segments.back();
+        require(beta.kernel == EqmomKernelKind::Beta && gamma.kernel == EqmomKernelKind::ShiftedGamma &&
+                    beta.coordinate == EqmomCoordinateKind::CubeRootPhysicalMass &&
+                    gamma.coordinate == EqmomCoordinateKind::CubeRootPhysicalMass &&
+                    beta.lower_mass_kg < gamma.lower_mass_kg,
+            "EQMOM overlap requires a cubic Beta followed by a cubic ShiftedGamma with an interior lower cut.");
+        const double lower_root = d_layout.back().coordinate_origin;
+        const double upper_root = d_layout.front().upper_root;
+        const double width = eqmom_coordinate_detail::difference_of_cubes_ratio(
+            beta.upper_mass_kg - gamma.lower_mass_kg, upper_root, lower_root);
+        require(std::nextafter(gamma.lower_mass_kg, beta.upper_mass_kg) < beta.upper_mass_kg &&
+                    std::isfinite(width) && lower_root + width > lower_root,
+            "Unresolvable EQMOM cube-root overlap width.");
     }
 
     const auto encode = [this](std::uint64_t value, unsigned bytes = 8)
@@ -261,6 +279,11 @@ std::optional<std::size_t> EqmomPopulationSchema::owning_segment(double mass_kg)
 {
     if (!(mass_kg > 0) || !(mass_kg < d_segments.back().upper_mass_kg))
         return std::nullopt;
+    if (has_overlap())
+    {
+        const std::size_t r = mass_kg < d_segments.front().upper_mass_kg ? 0 : 1;
+        return segment_supports_mass(r, mass_kg) ? std::optional{r} : std::nullopt;
+    }
     const auto first_above = std::ranges::upper_bound(d_segments, mass_kg, {}, &EqmomSegmentSpec::lower_mass_kg);
     if (first_above == d_segments.begin())
         return std::nullopt;
@@ -593,6 +616,9 @@ EqmomCompactShapeState eqmom_initialize_monodisperse(
         const double mass_kg = mass_product_ratio(mass.value(), 1, 1, number, units);
         const auto r = schema.owning_segment(mass_kg);
         require(r.has_value(), "EQMOM monodisperse mass is outside the family support.");
+        if (schema.has_overlap() && mass_kg == schema.segments().front().upper_mass_kg)
+            require(native_mass_above_reference(schema, moles, number, mass_kg, units).value() == 0,
+                "EQMOM monodisperse native mass rounds onto the assignment cut.");
         const double lower = schema.segments()[*r].lower_mass_kg;
         const double residual = native_mass_above_reference(schema, moles, number, lower, units).value();
         const auto mapping = EqmomSegmentCoordinate{schema, *r};
@@ -628,6 +654,9 @@ EqmomCompactShapeState eqmom_migrate_mass_pivots(
         const double mass = pivot.mass_over_scale * schema.mass_scale_kg();
         const auto r = schema.owning_segment(mass);
         require(r.has_value(), "EQMOM pivot is outside the family support.");
+        if (schema.has_overlap() && mass == schema.segments().front().upper_mass_kg)
+            require(std::fma(pivot.mass_over_scale, schema.mass_scale_kg(), -mass) == 0,
+                "EQMOM pivot rounds onto the assignment cut.");
         const auto& segment = schema.segments()[*r];
         const double local = EqmomSegmentCoordinate{schema, *r}.scaled_pivot_to_local(
             pivot.mass_over_scale, schema.mass_scale_kg(), mass);

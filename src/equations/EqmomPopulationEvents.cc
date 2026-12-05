@@ -257,7 +257,8 @@ struct SourceWork
         : schema(s), batch(b), controls(c), pre(f), endpoint(schema.total_moment_width()), consumed(endpoint.size()),
           created(endpoint.size()), expected_pairs(endpoint.size()), actual_pairs(endpoint.size()),
           family(f.moles.size()), dissolved(f.moles.size()), bulk(f.moles.size()), external(f.moles.size()),
-          forward(schema.segments().size() - 1), backward(forward.size()), retain_replay(replay), compact(receipts),
+          forward(schema.has_overlap() ? 0 : schema.segments().size() - 1), backward(forward.size()),
+          retain_replay(replay), compact(receipts),
           material_packet(f.moles.size())
     {
         if (!retain_replay)
@@ -772,7 +773,7 @@ std::vector<DonorPoint> plan_donor_panel(const SourceWork& work, std::size_t r, 
     for (const auto& point : panel_rule(work.schema, r, component, lo, hi, atom, refinement))
     {
         const double x = coordinate.local_to_physical_mass_kg(point.local);
-        require(work.schema.owning_segment(x) == r, SupportViolation, "EQMOM donor quadrature left its segment.");
+        require(work.schema.segment_supports_mass(r, x), SupportViolation, "EQMOM donor quadrature left its segment.");
         auto fraction = fractions(work, r, x);
         DonorPoint donor{point.local, x, point.weight, fraction, {}};
         if (fraction.growth > 0)
@@ -1546,8 +1547,8 @@ std::optional<EqmomPrimaryComponent> births(SourceWork& work, bool handoff)
                 InvalidInput, "EQMOM targeted birth requires an interior finite Beta mass.");
         const auto coordinate = EqmomSegmentCoordinate{work.schema, r};
         const double representative = coordinate.local_to_physical_mass_kg(component.local_mean);
-        require(schema.owning_segment(representative) == r, SupportViolation,
-            "EQMOM birth mean has no owner in its declared segment.");
+        require(schema.segment_supports_mass(r, representative), SupportViolation,
+            "EQMOM birth mean is outside its declared segment.");
         const auto exact = birth.target_mean_mass_kg
                                ? beta_birth_moments(component)
                                : eqmom_restricted_moments(spec.kernel, component, 0, local_upper(spec));
@@ -1587,7 +1588,7 @@ std::optional<EqmomPrimaryComponent> births(SourceWork& work, bool handoff)
             {
                 const auto& p = samples[i];
                 const double mass = coordinate.local_to_physical_mass_kg(p.local);
-                require(schema.owning_segment(mass) == r, SupportViolation, "EQMOM birth sample left its segment.");
+                require(schema.segment_supports_mass(r, mass), SupportViolation, "EQMOM birth sample left its segment.");
                 if (birth.target_mean_mass_kg)
                     require(mass > spec.lower_mass_kg && mass < spec.upper_mass_kg, SupportViolation,
                         "EQMOM targeted birth sample rounded onto a physical cut.");
@@ -2813,6 +2814,10 @@ void validate_batch(
     require(controls.integration_relative_tolerance >= roundoff && controls.integration_relative_tolerance < 1 &&
                 controls.max_panel_refinements <= max_admitted_panel_refinements,
         InvalidInput, "Invalid EQMOM panel integration controls.");
+    require(!schema.has_overlap() ||
+                (!batch.growth && !batch.film && !batch.breakup && !batch.disappearance &&
+                    !has_coalescence(batch.coalescence) && batch.birth_atoms.empty() && batch.birth_kernels.empty()),
+        InvalidInput, "EQMOM population events require a hard cut until overlap routing is available.");
     if (batch.film)
     {
         require(!batch.growth && !has_coalescence(batch.coalescence) && !batch.breakup && !batch.disappearance,

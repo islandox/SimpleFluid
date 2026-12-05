@@ -466,7 +466,7 @@ void validate_segment(
     require(segment && *segment < schema.segments().size() && positive(mass),
         "Invalid EQMOM frozen donor segment or mass.");
     if (original)
-        require(schema.owning_segment(mass) == segment, "EQMOM frozen donor mass does not belong to its segment.");
+        require(schema.segment_supports_mass(*segment, mass), "EQMOM frozen donor mass is outside its segment.");
 }
 
 void validate_unused(double mass)
@@ -695,7 +695,8 @@ void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor
 void replay_crossings(const EqmomPopulationSchema& schema, const Anchor& anchor, const EqmomSubstepReplayRecord& record,
     std::size_t substep, EqmomThermalReplayEvaluation& result)
 {
-    require(record.crossings.size() == schema.segments().size() - 1, "EQMOM frozen interface layout differs.");
+    const auto interfaces = schema.has_overlap() ? 0 : schema.segments().size() - 1;
+    require(record.crossings.size() == interfaces, "EQMOM frozen interface layout differs.");
     for (std::size_t i = 0; i < record.crossings.size(); ++i)
     {
         const auto right = i + 1;

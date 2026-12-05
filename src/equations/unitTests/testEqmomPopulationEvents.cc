@@ -3,7 +3,9 @@
  */
 #include "equations/EqmomPopulationEvents.hh"
 #include "equations/EqmomSourceMeasure.hh"
+#include "equations/QbmmMoments.hh"
 #include "equations/details/EqmomGaussianRule.hh"
+#include "equations/details/EqmomOverlap.hh"
 #include "equations/details/EqmomPopulationStepper.hh"
 #include "equations/details/EqmomPreviewTask.hh"
 #include "equations/details/EqmomSourceReceipts.hh"
@@ -20,6 +22,7 @@
 #include <limits>
 #include <numeric>
 #include <sstream>
+#include <tuple>
 
 namespace SimpleFluid::Reacting
 {
@@ -3112,6 +3115,277 @@ TEST(EqmomPreviewTaskTest, DetachedFilmRetainsGrossRoutesAndNativeStocks)
     near_source(mass(*schema, *detached.advance.endpoint) +
             detached.advance.endpoint->species.amount(schema->catalog(), 7, Phase::Dissolved),
         9.5, 8 * std::numeric_limits<double>::epsilon());
+}
+
+std::vector<EqmomSegmentSpec> cubic_segments()
+{
+    using Coordinate = EqmomCoordinateKind;
+    return {{1., 64., EqmomKernelKind::Beta, 2, 3, 0, Coordinate::CubeRootPhysicalMass},
+        {64., inf, EqmomKernelKind::ShiftedGamma, 2, 4, 1, Coordinate::CubeRootPhysicalMass}};
+}
+
+EqmomPopulationSchema overlap_family(std::vector<EqmomSegmentSpec> specs, double scale = 1.)
+{
+    const auto catalog = std::make_shared<const SpeciesCatalog>(std::vector<SpeciesDefinition>{
+        {7, "A", 1., {{"A", 1}}, {Phase::Dissolved, Phase::Dispersed, Phase::Resolved}}});
+    const auto lower = specs.front().lower_mass_kg == 0 ? EqmomLowerBoundaryPolicy::OpenZero
+                                                        : EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum;
+    const auto upper = std::isfinite(specs.back().upper_mass_kg) ? EqmomUpperBoundaryPolicy::FiniteOutletRequired
+                                                                 : EqmomUpperBoundaryPolicy::Unbounded;
+    return {
+        catalog, catalog->fingerprint(), "bubbles", PhaseBinding{}, scale, {{7, 1.}}, std::move(specs), lower, upper};
+}
+
+EqmomPopulationSchema overlapping_family()
+{
+    const auto specs = cubic_segments();
+    return overlap_family(make_eqmom_overlapping_segments(specs.front(), specs.back()));
+}
+
+TEST(EqmomOverlapTest, SchemaSeparatesNativeSupportFromUnlabeledAssignment)
+{
+    const auto specs = cubic_segments();
+    const auto hard_cut = overlap_family(specs);
+    const auto equal_cut = overlap_family(make_eqmom_overlapping_segments(specs.front(), specs.back(), 1.));
+    const auto overlap = overlapping_family();
+    ASSERT_TRUE(overlap.has_overlap());
+    EXPECT_FALSE(equal_cut.has_overlap());
+    EXPECT_TRUE(std::ranges::equal(hard_cut.canonical_bytes(), equal_cut.canonical_bytes()));
+    EXPECT_EQ(hard_cut.fingerprint(), equal_cut.fingerprint());
+    EXPECT_FALSE(std::ranges::equal(hard_cut.canonical_bytes(), overlap.canonical_bytes()));
+    EXPECT_NE(hard_cut.fingerprint(), overlap.fingerprint());
+    EXPECT_EQ(overlap.closure_versions().inversion, hard_cut.closure_versions().inversion);
+    EXPECT_EQ(overlap.segments()[0].upper_mass_kg, 64.);
+    EXPECT_EQ(overlap.segments()[1].lower_mass_kg, 27.);
+    EXPECT_TRUE(overlap.segment_supports_mass(0, 1.));
+    EXPECT_TRUE(overlap.segment_supports_mass(0, 27.));
+    EXPECT_TRUE(overlap.segment_supports_mass(1, 27.));
+    EXPECT_FALSE(overlap.segment_supports_mass(0, 64.));
+    EXPECT_FALSE(overlap.segment_supports_mass(1, std::nextafter(27., 0.)));
+    EXPECT_FALSE(overlap.segment_supports_mass(1, inf));
+    EXPECT_FALSE(overlap.segment_supports_mass(2, 64.));
+    EXPECT_EQ(overlap.owning_segment(27.), 0u);
+    EXPECT_EQ(overlap.owning_segment(std::nextafter(64., 0.)), 0u);
+    EXPECT_EQ(overlap.owning_segment(64.), 1u);
+    EXPECT_EQ(hard_cut.owning_segment(64.), 1u);
+}
+
+TEST(EqmomOverlapTest, RejectsGapsInvalidOverlapLayoutsAndUnresolvedWidths)
+{
+    const auto specs = cubic_segments();
+    for (const double cut : {std::nextafter(64., inf), 1., .5, std::nextafter(64., 0.)})
+    {
+        auto invalid = specs;
+        invalid[1].lower_mass_kg = cut;
+        EXPECT_THROW((void) overlap_family(invalid), std::invalid_argument);
+    }
+    auto invalid = make_eqmom_overlapping_segments(specs.front(), specs.back());
+    invalid[1].coordinate = EqmomCoordinateKind::PhysicalMass;
+    EXPECT_THROW((void) overlap_family(invalid), std::invalid_argument);
+    invalid[1] = {27., 125., EqmomKernelKind::Beta, 2, 3, 0, EqmomCoordinateKind::CubeRootPhysicalMass};
+    EXPECT_THROW((void) overlap_family(invalid), std::invalid_argument);
+    invalid.push_back(specs.back());
+    invalid.back().lower_mass_kg = 125.;
+    EXPECT_THROW((void) overlap_family(invalid), std::invalid_argument);
+    for (const double fraction : {0., -.5, .25, std::nextafter(1., inf), inf})
+        EXPECT_THROW(
+            (void) make_eqmom_overlapping_segments(specs.front(), specs.back(), fraction), std::invalid_argument);
+}
+
+TEST(EqmomOverlapTest, InitializationAndMigrationKeepTheOriginalCut)
+{
+    const auto schema = overlapping_family();
+    for (const auto [kg, segment] : {std::pair{27., 0u}, {42.875, 0u}, {64., 1u}})
+    {
+        SCOPED_TRACE(kg);
+        const std::array native{kg};
+        const auto initialized = eqmom_initialize_monodisperse(schema, 1., native);
+        const auto migrated = eqmom_migrate_mass_pivots(schema, 1., native, std::array{QbmmAtom{1., kg}});
+        for (const auto* shape : {&initialized, &migrated})
+        {
+            const auto raw = eqmom_unpack_moments(schema, 1., native, *shape);
+            const auto fit = invert_eqmom_moments(schema, raw);
+            ASSERT_TRUE(fit.valid());
+            const auto rule = build_eqmom_quadrature(schema, raw, fit);
+            ASSERT_EQ(rule.points.size(), 1u);
+            EXPECT_EQ(rule.points.front().segment_index, segment);
+            near_source(rule.points.front().physical_mass_kg, kg, source_roundoff);
+        }
+    }
+    constexpr double scale = 1. + 0x1p-27, pivot = 64. * (1. - 0x1p-27);
+    const auto scaled =
+        overlap_family(make_eqmom_overlapping_segments(cubic_segments()[0], cubic_segments()[1]), scale);
+    ASSERT_EQ(pivot * scale, 64.);
+    ASSERT_LT(std::fma(pivot, scale, -64.), 0.);
+    EXPECT_THROW((void) eqmom_migrate_mass_pivots(scaled, 1., std::array{64.}, std::array{QbmmAtom{1., pivot}}),
+        std::invalid_argument);
+}
+
+TEST(EqmomOverlapTest, LabeledGammaSurvivesInBandAndUnwiredSourcesReject)
+{
+    const auto schema = overlapping_family();
+    // Gamma local mean 1/2 has root mass 3.5. Unlabeled assignment at that size would choose Beta.
+    const EqmomExpandedMoments raw{{0., 0., 0., 0., 0., 1., .5, .25, .125, .0625}};
+    const auto pre = initial(schema, 1., 42.875, raw);
+    auto events = batch(schema, 1.);
+    const auto unchanged = advance_eqmom_population(schema, pre.species, pre.population, events);
+    ASSERT_TRUE(unchanged.accepted()) << unchanged.diagnostic;
+    EXPECT_EQ(unchanged.endpoint->moments.moments, raw.moments);
+    EXPECT_TRUE(unchanged.crossings.empty());
+    ASSERT_EQ(unchanged.replay.size(), 1u);
+    EXPECT_TRUE(unchanged.replay.front()->crossings.empty());
+    ASSERT_EQ(unchanged.endpoint->quadrature.points.size(), 1u);
+    EXPECT_EQ(unchanged.endpoint->quadrature.points.front().segment_index, 1u);
+    events.film =
+        EqmomImplicitFilm{7, 1., [](const EqmomSecondaryPoint&, std::uint32_t) { return EqmomFilmValues{1., 1., 1.}; }};
+    const auto rejected = advance_eqmom_population(schema, pre.species, pre.population, events);
+    EXPECT_EQ(rejected.status, Status::InvalidInput);
+    EXPECT_FALSE(rejected.endpoint);
+}
+
+Rational exact_overlap_weight(const eqmom_source_detail::OverlapPacketWeight& branch)
+{
+    Rational total;
+    branch.for_each(
+        [&](double part)
+        {
+            EXPECT_GT(part, 0.);
+            EXPECT_TRUE(std::isfinite(part));
+            total += Rational(part);
+        });
+    return total;
+}
+
+TEST(EqmomOverlapTest, PositiveSubpacketsBalanceExactlyAcrossTheBinary64Range)
+{
+    using eqmom_source_detail::split_overlap_weight;
+    for (const auto [weight, small] : {std::pair{1., 0x1p-60}, {1., std::numeric_limits<double>::denorm_min()},
+             {std::numeric_limits<double>::max(), 0x1p-1000}, {1., 0x1.8p-54}, {0x1p-1072, 0x1p-1074}, {1., .5}})
+        for (const bool smaller_transfers : {false, true})
+        {
+            SCOPED_TRACE(weight);
+            SCOPED_TRACE(small);
+            const auto split = split_overlap_weight(weight, small, smaller_transfers);
+            const Rational staying = exact_overlap_weight(split.staying);
+            const Rational transferred = exact_overlap_weight(split.transferred);
+            EXPECT_EQ(staying + transferred, Rational(weight));
+            EXPECT_EQ(smaller_transfers ? transferred : staying, Rational(small));
+            EXPECT_EQ(split.dissolved, 0.);
+        }
+}
+
+TEST(EqmomOverlapTest, DirectionalHardBranchesAndClosedMinimum)
+{
+    const auto schema = overlapping_family();
+    const eqmom_source_detail::EqmomOverlap overlap(schema);
+    for (const auto [donor, before, after, staying, transferred, dissolved] :
+        {std::tuple{0u, 8., 27., 2., 0., 0.}, {0u, 8., 64., 0., 2., 0.}, {0u, 42.875, 125., 0., 2., 0.},
+            {1u, 125., 64., 2., 0., 0.}, {1u, 125., 27., 0., 2., 0.}, {1u, 42.875, 8., 0., 2., 0.},
+            {0u, 42.875, 32., 2., 0., 0.}, {1u, 42.875, 50., 2., 0., 0.}, {0u, 42.875, 42.875, 2., 0., 0.},
+            {1u, 42.875, 42.875, 2., 0., 0.}, {1u, 27., 27., 2., 0., 0.}, {0u, 1., 1., 2., 0., 0.},
+            {0u, 8., 1., 0., 0., 2.}, {1u, 42.875, .5, 0., 0., 2.}})
+    {
+        SCOPED_TRACE(donor);
+        SCOPED_TRACE(before);
+        SCOPED_TRACE(after);
+        const auto split = overlap.split(donor, before, after, 2.);
+        EXPECT_EQ(exact_overlap_weight(split.staying), Rational(staying));
+        EXPECT_EQ(exact_overlap_weight(split.transferred), Rational(transferred));
+        EXPECT_EQ(split.dissolved, dissolved);
+    }
+}
+
+Rational overlap_survival(std::size_t donor, double root)
+{
+    const Rational s = std::clamp(root - 3., 0., 1.);
+    const Rational gamma = s * s * (3 - 2 * s);
+    return donor == 0 ? Rational(1 - gamma) : gamma;
+}
+
+TEST(EqmomOverlapTest, HermiteTransferAndSurvivalMatchRationalRootMassOracles)
+{
+    const auto schema = overlapping_family();
+    const eqmom_source_detail::EqmomOverlap overlap(schema);
+    constexpr double tolerance = 32 * std::numeric_limits<double>::epsilon();
+    const auto kg = [](double root) { return root * root * root; };
+    for (const auto [donor, before, after] : {std::tuple{0u, 2., 3.125}, {0u, 3., 3.875}, {0u, 3.25, 3.375},
+             {0u, 3.25, 3.9375}, {1u, 5., 3.875}, {1u, 4., 3.125}, {1u, 3.75, 3.625}, {1u, 3.75, 3.0625}})
+    {
+        SCOPED_TRACE(before);
+        SCOPED_TRACE(after);
+        constexpr double weight = 1.625;
+        const Rational stay = Rational(weight) * overlap_survival(donor, after) / overlap_survival(donor, before);
+        const Rational transfer = Rational(weight) - stay;
+        const auto split = overlap.split(donor, kg(before), kg(after), weight);
+        const Rational staying = exact_overlap_weight(split.staying);
+        const Rational transferred = exact_overlap_weight(split.transferred);
+        EXPECT_EQ(staying + transferred, Rational(weight));
+        near_source(staying.convert_to<double>(), stay.convert_to<double>(), tolerance);
+        near_source(transferred.convert_to<double>(), transfer.convert_to<double>(), tolerance);
+    }
+    for (const std::size_t donor : {0, 1})
+    {
+        const double from = donor == 0 ? 3.125 : 3.875;
+        const double to = donor == 0 ? 3.875 : 3.125;
+        const Rational expected = overlap_survival(donor, to) / overlap_survival(donor, from);
+        for (const unsigned substeps : {1, 2, 4, 8, 16})
+        {
+            double staying = 1.;
+            for (unsigned i = 0; i < substeps; ++i)
+            {
+                const double begin = from + (to - from) * i / substeps;
+                const double end = from + (to - from) * (i + 1) / substeps;
+                const auto split = overlap.split(donor, kg(begin), kg(end), staying);
+                staying = exact_overlap_weight(split.staying).convert_to<double>();
+            }
+            near_source(staying, expected.convert_to<double>(), 2 * tolerance);
+        }
+    }
+}
+
+TEST(EqmomOverlapTest, AdjacentMassesRetainTransfersAndSurvivalAtBothEdges)
+{
+    const auto schema = overlapping_family();
+    const eqmom_source_detail::EqmomOverlap overlap(schema);
+    constexpr double tolerance = 64 * std::numeric_limits<double>::epsilon();
+    const double above_lower = std::nextafter(27., inf), below_upper = std::nextafter(64., 0.);
+    // The first derivative of the cube root at either exact endpoint gives the distance to one ULP.
+    const double lower_distance = (above_lower - 27.) / 27., upper_distance = (64. - below_upper) / 48.;
+    const double lower_small = 3 * lower_distance * lower_distance, upper_small = 3 * upper_distance * upper_distance;
+    for (const auto [donor, before, after, transmits, expected] :
+        {std::tuple{0u, 27., above_lower, true, lower_small}, {1u, 64., below_upper, true, upper_small},
+            {0u, 42.875, below_upper, false, 2 * upper_small}, {1u, 42.875, above_lower, false, 2 * lower_small}})
+    {
+        const auto split = overlap.split(donor, before, after, 1.);
+        const Rational stay = exact_overlap_weight(split.staying), transfer = exact_overlap_weight(split.transferred);
+        EXPECT_EQ(stay + transfer, Rational(1));
+        near_source((transmits ? transfer : stay).convert_to<double>(), expected, tolerance);
+    }
+    constexpr double mid = 42.875;
+    for (const std::size_t donor : {0, 1})
+    {
+        const double after = std::nextafter(mid, donor == 0 ? inf : 0.);
+        const auto split = overlap.split(donor, mid, after, 1.);
+        const double expected = 3 * std::abs(after - mid) / (3 * 3.5 * 3.5);
+        near_source(exact_overlap_weight(split.transferred).convert_to<double>(), expected, tolerance);
+    }
+}
+
+TEST(EqmomOverlapTest, ScalesSmallBranchBeforeItsProbabilityUnderflows)
+{
+    auto specs = cubic_segments();
+    specs[0].lower_mass_kg = 0.;
+    specs[0].upper_mass_kg = 0x1p900;
+    specs[1].lower_mass_kg = std::numeric_limits<double>::denorm_min();
+    const auto schema = overlap_family(specs, 0x1p900);
+    const eqmom_source_detail::EqmomOverlap overlap(schema);
+    const double lo = specs[1].lower_mass_kg;
+    const auto split = overlap.split(0, lo, 2 * lo, 0x1p900);
+    const Rational transfer = exact_overlap_weight(split.transferred);
+    EXPECT_EQ(exact_overlap_weight(split.staying) + transfer, Rational(0x1p900));
+    const double delta = std::cbrt(2.) - 1.;
+    near_source(transfer.convert_to<double>(), std::scalbn(3 * delta * delta, -416),
+        64 * std::numeric_limits<double>::epsilon());
 }
 
 } // namespace
