@@ -2,10 +2,11 @@
  * @brief Radius-space, continuum and frozen-rule references for local EQMOM capillary recovery.
  */
 #include "equations/EqmomCapillaryThermodynamics.hh"
+#include "equations/EqmomJoinTransfers.hh"
 #include "equations/EqmomSourceMeasure.hh"
 #include "equations/EqmomThermalReplay.hh"
-#include "equations/details/EqmomSegmentCoordinate.hh"
 #include "equations/PressureConditionedThermal.hh"
+#include "equations/details/EqmomSegmentCoordinate.hh"
 #include "equations/details/EqmomSourceReceipts.hh"
 #include "equations/unitTests/EqmomCoordinateFixtures.hh"
 #include "utils/CompensatedSum.hh"
@@ -774,6 +775,90 @@ TEST(EqmomThermalReplayTest, CompleteFilmDissolutionReplaysExactVacuum)
         8 * std::numeric_limits<double>::epsilon() * xscale / molecular_weight);
     EXPECT_EQ(replay.materials.back().kind, EqmomAllocationKind::LowerOutlet);
     EXPECT_TRUE(replay.final.family.points.empty());
+}
+
+TEST(EqmomThermalReplayTest, OverlapRoutesUseFinalPhysicalMassAtEachJoin)
+{
+    const Case base;
+    constexpr auto cubic = EqmomCoordinateKind::CubeRootPhysicalMass;
+    const Case c({base.catalog, base.catalog->fingerprint(), "replay", GasRole{}, xscale, {{1, 1.}},
+                     {{xscale / 8, xscale, EqmomKernelKind::Beta, 2, 4, 11, cubic},
+                         {.421875 * xscale, 8. * xscale, EqmomKernelKind::Beta, 2, 4, 22, cubic},
+                         {3.375 * xscale, std::numeric_limits<double>::infinity(), EqmomKernelKind::ShiftedGamma, 2, 4,
+                             33, cubic}},
+                     EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum},
+        base.surface);
+    // The roots are 7/8 and 7/4 in units of xscale^(1/3). The final root is midway
+    // through the second overlap, so both joins carry material at that same final mass.
+    constexpr double before_mass = (343. / 512.) * xscale, after_mass = (343. / 64.) * xscale;
+    constexpr double dissolved = 64. * xscale / molecular_weight;
+    constexpr double uptake = (after_mass - before_mass) / molecular_weight;
+    const std::vector<double> native{before_mass / molecular_weight};
+    CellSpeciesState species(*c.catalog);
+    species.dispersedPopulations.push_back({c.schema.population(), native});
+    species.set_amount(*c.catalog, 1, SpeciesPhase::Dissolved, dissolved);
+    const EqmomPopulationState original{1., eqmom_initialize_monodisperse(c.schema, 1., native)};
+    auto moments = eqmom_unpack_moments(c.schema, 1., native, original.shape);
+    auto rule = build_eqmom_quadrature(c.schema, moments, invert_eqmom_moments(c.schema, moments));
+    EqmomEventBatch film;
+    film.family_fingerprint = c.schema.fingerprint();
+    film.duration_s = 1.;
+    film.film = EqmomImplicitFilm{1, 1.,
+        [](const EqmomSecondaryPoint&, std::uint32_t) { return EqmomFilmValues{1., 1., dissolved - 2 * uptake}; }};
+    const auto advance = advance_eqmom_population(c.schema, species, original, film);
+    ASSERT_TRUE(advance.accepted()) << advance.diagnostic;
+    const auto& endpoint = *advance.endpoint;
+    const Plan plan{{1., native, std::move(moments), std::move(rule)},
+        {endpoint.population.number, dispersed(c, endpoint.species), endpoint.moments, endpoint.quadrature},
+        advance.replay};
+    const auto recovered = evaluate(c, plan, p0, 0., 0., dissolved);
+    ASSERT_EQ(recovered.materials.size(), 1u);
+    EXPECT_EQ(recovered.materials.front().kind, EqmomAllocationKind::Film);
+    near(recovered.materials.front().family_mole_change.front(), uptake);
+    near(recovered.final.family.total_mass_kg, after_mass);
+    near(recovered.final.phases[0].moles[0], dissolved - uptake);
+    std::array<Sum, 2> thermal_counts;
+    for (const auto& receipt : recovered.interfaces)
+    {
+        thermal_counts.at(receipt.right_segment - 1) += receipt.forward_count;
+        EXPECT_EQ(receipt.backward_count, 0.);
+        near(receipt.common_state.node.mass_kg, after_mass);
+        EXPECT_EQ(receipt.redistribution_J, 0.);
+    }
+    const auto transfers = evaluate_eqmom_join_transfers(c.schema, advance.replay,
+        [&](std::size_t label, double mass)
+        {
+            EXPECT_EQ(label, 0u);
+            near(mass, before_mass);
+            return std::array{2., 0., -3.};
+        });
+    ASSERT_EQ(transfers.joins.size(), 2u);
+    EXPECT_EQ(transfers.duration_s, 1.);
+    for (std::size_t i = 0; i < transfers.joins.size(); ++i)
+    {
+        const double expected_count = i == 0 ? 1. : .5;
+        const auto& traffic = transfers.joins[i].forward;
+        near(thermal_counts[i].value(), expected_count);
+        near(traffic.count, expected_count);
+        near(traffic.mass_kg, expected_count * after_mass);
+        near(traffic.species_moles.front(), expected_count * after_mass / molecular_weight);
+        near(traffic.impulse_kg_m_per_s[0], 2. * expected_count * after_mass);
+        near(traffic.impulse_kg_m_per_s[2], -3. * expected_count * after_mass);
+        const auto gain = traffic.recipient_force_N(transfers.duration_s);
+        const auto loss = traffic.donor_force_N(transfers.duration_s);
+        for (std::size_t d = 0; d < gain.size(); ++d)
+            EXPECT_EQ(gain[d] + loss[d], 0.);
+        EXPECT_EQ(transfers.joins[i].backward.count, 0.);
+    }
+
+    auto tampered = plan;
+    auto record = std::make_shared<EqmomSubstepReplayRecord>(*plan.substeps.front());
+    auto route = std::ranges::find(
+        record->allocations, EqmomAllocationKind::FilmDestination, &EqmomFrozenAllocationReceipt::kind);
+    ASSERT_NE(route, record->allocations.end());
+    route->count = std::nextafter(route->count, 0.);
+    tampered.substeps.front() = record;
+    EXPECT_THROW((void) evaluate(c, tampered, p0, 0., 0., dissolved), std::invalid_argument);
 }
 
 TEST(EqmomThermalReplayTest, ContinuousFilmPreimageReplaysNativeStockAndOutlet)
