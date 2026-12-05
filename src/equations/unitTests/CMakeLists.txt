@@ -6,6 +6,7 @@ find_package(Boost CONFIG REQUIRED)
 # Check standalone public headers without a PCH.
 set_source_files_properties(testFrameworkConcepts.cc testQbmmCapillaryThermodynamics.cc
     testEqmomSchemaAndInversion.cc testEqmomPopulationEvents.cc testEqmomCapillaryThermodynamics.cc
+    EqmomOverlapBalanceTests.cc EqmomOverlapScalingTests.cc
     PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 list(FILTER TEST_SOURCES EXCLUDE REGEX
      ".*/testBoussinesqModelMultiRank\\.cc$")
@@ -30,6 +31,8 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
   if(TEST_NAME STREQUAL "testEqmomPopulationEvents")
     # Exercise the production stepper and source rule without exporting private entry points.
     target_sources(${TEST_NAME} PRIVATE
+      EqmomOverlapBalanceTests.cc
+      EqmomOverlapScalingTests.cc
       ../EqmomPopulationEvents.cc
       ../EqmomSourceMeasure.cc
       ../EqmomCharacteristics.cc
