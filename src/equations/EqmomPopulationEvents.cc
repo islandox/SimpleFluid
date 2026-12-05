@@ -1798,19 +1798,7 @@ EqmomFilmValues film_values(const SourceWork& work, const EqmomSecondaryPoint& p
 struct FilmProbe
 {
     double local, mass, alpha, equilibrium;
-
-    double driving_force(double moles, double liquid_volume) const
-    {
-        return std::fma(-liquid_volume, equilibrium, moles);
-    }
-
-    double endpoint(double moles, double liquid_volume, double molar_mass) const
-    {
-        const double amount = alpha * driving_force(moles, liquid_volume);
-        const double result = std::fma(amount, molar_mass, mass);
-        require(std::isfinite(result), IntegrationFailure, "EQMOM continuous film resize is nonfinite.");
-        return result;
-    }
+    Sum initial_drive;
 };
 
 struct FilmComponent
@@ -1887,7 +1875,7 @@ public:
     ContinuousFilm(const SourceWork& w, std::size_t s, double old_moles, FilmCoefficientReuse* reuse)
         : work(w), law(*w.batch.film), coefficient_reuse(reuse), available(old_moles),
           molar_mass(w.schema.catalog().species()[s].molarMass), lower(w.schema.segments().front().lower_mass_kg),
-          limit(old_moles + w.pre.moles[s]), species(s)
+          limit(w.overlap ? w.pre.moles[s] : old_moles + w.pre.moles[s]), species(s)
     {
         const std::size_t donors = work.overlap ? work.schema.segments().size() : 1;
         if (work.overlap)
@@ -2027,7 +2015,11 @@ public:
             }
         }
         if (const auto solved = solve_bracketed(initial, points, samples, false))
-            return *solved;
+        {
+            const double stock = work.overlap ? available + *solved : *solved;
+            require(nonnegative(stock), IntegrationFailure, "Unrepresentable EQMOM continuous film dissolved stock.");
+            return stock;
+        }
         throw Failure{IntegrationFailure, "EQMOM continuous film has no certified dissolved root."};
     }
 
@@ -2046,16 +2038,20 @@ private:
     FilmProbeStorage probe_storage;
     mutable std::vector<std::pmr::unordered_map<double, FilmProbe>> rates;
 
-    static bool converged(double residual, double available, double dissolved)
+    bool converged(double residual, double dissolved) const
     {
         constexpr double epsilon = std::numeric_limits<double>::epsilon();
-        return std::abs(residual) <= 8 * epsilon * std::max(available, dissolved);
+        const double scale =
+            work.overlap ? std::max(work.pre.moles[species], std::abs(dissolved)) : std::max(available, dissolved);
+        return std::abs(residual) <= 8 * epsilon * scale;
     }
 
     std::optional<double> solve_bracketed(
         double initial, std::vector<EqmomSecondaryPoint>& points, std::vector<FilmSample>& samples, bool accelerated)
     {
-        double lo = 0., hi = limit;
+        // An overlap trial is the change in dissolved moles. Keep the increment on its
+        // own binary64 scale even if the published liquid stock rounds to its old value.
+        double lo = work.overlap ? -available : 0., hi = limit;
         double dissolved = std::clamp(initial, lo, hi);
         double last = dissolved, last_residual = 0.;
         std::vector<Partition> partitions(components.size());
@@ -2064,10 +2060,9 @@ private:
             if (!locate_panels(dissolved, partitions, accelerated))
                 return {};
             const auto [residual, slope] = evaluate(dissolved, partitions, points, samples, accelerated);
-            if (converged(residual, available, dissolved))
+            if (converged(residual, dissolved))
             {
-                if (accelerated &&
-                    !converged(evaluate(dissolved, partitions, points, samples, false).first, available, dissolved))
+                if (accelerated && !converged(evaluate(dissolved, partitions, points, samples, false).first, dissolved))
                     return {};
                 certify_predecessor(points);
                 return dissolved;
@@ -2141,12 +2136,44 @@ private:
         const double alpha = (work.batch.duration_s / law.liquid_volume_m3) * values.coefficient_m_per_s *
                              values.transfer_area_m2;
         require(nonnegative(alpha), IntegrationFailure, "Unrepresentable EQMOM continuous film coefficient.");
-        return {point.local_coordinate, point.physical_mass_kg, alpha, values.equilibrium_mol_per_m3};
+        FilmProbe probe{point.local_coordinate, point.physical_mass_kg, alpha, values.equilibrium_mol_per_m3, {}};
+        if (work.overlap && alpha > 0)
+        {
+            const double equilibrium_moles = law.liquid_volume_m3 * probe.equilibrium;
+            if (std::isfinite(equilibrium_moles))
+            {
+                probe.initial_drive += available;
+                probe.initial_drive += -equilibrium_moles;
+                probe.initial_drive += std::fma(-law.liquid_volume_m3, probe.equilibrium, equilibrium_moles);
+            }
+            else
+                probe.initial_drive += std::fma(-law.liquid_volume_m3, probe.equilibrium, available);
+        }
+        return probe;
+    }
+
+    double driving_force(const FilmProbe& p, double dissolved) const
+    {
+        if (!work.overlap)
+            return std::fma(-law.liquid_volume_m3, p.equilibrium, dissolved);
+        if (p.alpha == 0)
+            return 0.;
+        Sum drive = p.initial_drive;
+        drive += dissolved;
+        return drive.value();
     }
 
     double endpoint(const FilmProbe& p, double dissolved) const
     {
-        return p.endpoint(dissolved, law.liquid_volume_m3, molar_mass);
+        const double mass = std::fma(p.alpha * driving_force(p, dissolved), molar_mass, p.mass);
+        require(std::isfinite(mass), IntegrationFailure, "EQMOM continuous film resize is nonfinite.");
+        return mass;
+    }
+
+    bool has_zero_origin_cubic_destination() const
+    {
+        return work.overlap && lower == 0 &&
+               work.schema.segment_coordinate(0) == EqmomCoordinateKind::CubeRootPhysicalMass;
     }
 
     template<class ValueAt>
@@ -2220,7 +2247,7 @@ private:
     bool locate_panels(double dissolved, std::span<Partition> partitions, bool accelerated) const
     {
         const auto mass_at = [&](const FilmProbe& p) { return endpoint(p, dissolved); };
-        const auto driving_force = [&](const FilmProbe& p) { return p.driving_force(dissolved, law.liquid_volume_m3); };
+        const auto drive_at = [&](const FilmProbe& p) { return driving_force(p, dissolved); };
         for (std::size_t i = 0; i < components.size(); ++i)
         {
             const auto& component = components[i];
@@ -2263,18 +2290,18 @@ private:
             for (const auto& point : component.probes)
                 if (point.alpha > 0)
                 {
-                    const double drive = driving_force(point);
+                    const double drive = drive_at(point);
                     min_drive = std::min(min_drive, drive);
                     max_drive = std::max(max_drive, drive);
                 }
             if (min_drive < 0 && max_drive > 0)
             {
-                const auto drives = probe_values(component, driving_force);
+                const auto drives = probe_values(component, drive_at);
                 const auto mass_partitions = cuts.size();
-                if (!preimages(component, drives, driving_force, 0., cuts, accelerated))
+                if (!preimages(component, drives, drive_at, 0., cuts, accelerated))
                 {
                     cuts.resize(mass_partitions);
-                    preimages(component, drives, driving_force, 0., cuts, false);
+                    preimages(component, drives, drive_at, 0., cuts, false);
                 }
             }
             sort_cuts(cuts);
@@ -2282,12 +2309,16 @@ private:
         return true;
     }
 
-    std::vector<Measure> restricted_rule(FilmComponent& component, double lo, double hi, unsigned retries) const
+    std::vector<Measure> restricted_rule(FilmComponent& component, double lo, double hi, unsigned retries,
+        bool at_zero_lower = false, bool at_zero_upper = false) const
     {
         const auto kind = work.schema.segments()[component.segment].kernel;
         const auto coordinate = EqmomSegmentCoordinate{work.schema, component.segment};
         try
         {
+            if (at_zero_lower || at_zero_upper)
+                return eqmom_source_detail::mapped_zero_positive_rule(
+                    kind, *component.component, lo, hi, coordinate, at_zero_lower, at_zero_upper);
             return eqmom_source_detail::cached_positive_rule(
                 kind, *component.component, lo, hi, coordinate, component.positive_rules);
         }
@@ -2299,8 +2330,8 @@ private:
             const double mid = lo > 0 && lo < hi / 16 ? std::sqrt(lo) * std::sqrt(hi) : std::midpoint(lo, hi);
             if (retries > 0 && lo < mid && mid < hi)
             {
-                auto left = restricted_rule(component, lo, mid, retries - 1);
-                auto right = restricted_rule(component, mid, hi, retries - 1);
+                auto left = restricted_rule(component, lo, mid, retries - 1, at_zero_lower, false);
+                auto right = restricted_rule(component, mid, hi, retries - 1, false, at_zero_upper);
                 left.insert(left.end(), right.begin(), right.end());
                 return left;
             }
@@ -2317,7 +2348,20 @@ private:
     std::vector<RoutedNode> routed_nodes(
         FilmComponent& component, double lo, double hi, double dissolved, unsigned remaining) const
     {
-        const auto nodes = restricted_rule(component, lo, hi, remaining);
+        // At a simple zero of the mapped kg, the new cubic coordinate varies
+        // as the cube root of distance from the donor cut. Cluster also when
+        // a zero just outside the panel makes the mapped coordinate steep.
+        bool at_lower = false, at_upper = false;
+        if (has_zero_origin_cubic_destination())
+        {
+            const double middle = endpoint(probe(component, std::midpoint(lo, hi)), dissolved);
+            if (middle > 0)
+            {
+                at_lower = endpoint(probe(component, lo), dissolved) < middle / 4;
+                at_upper = endpoint(probe(component, hi), dissolved) < middle / 4;
+            }
+        }
+        const auto nodes = restricted_rule(component, lo, hi, remaining, at_lower, at_upper);
         std::vector<RoutedNode> points;
         points.reserve(nodes.size());
         for (const auto& node : nodes)
@@ -2385,7 +2429,7 @@ private:
             return cuts;
         const auto [least, greatest] = std::ranges::minmax_element(fine, {}, &RoutedNode::mass);
         const auto mass_at = [&](const FilmProbe& p) { return endpoint(p, dissolved); };
-        const auto drive_at = [&](const FilmProbe& p) { return p.driving_force(dissolved, law.liquid_volume_m3); };
+        const auto drive_at = [&](const FilmProbe& p) { return driving_force(p, dissolved); };
         std::vector<FilmProbe> brackets;
         std::vector<double> masses, drives;
         brackets.reserve(fine.size());
@@ -2413,8 +2457,15 @@ private:
         if (coarse.empty())
             return coarse;
         const double mid = std::midpoint(lo, hi);
-        require(remaining > 0 && lo < mid && mid < hi, IntegrationFailure,
-            "EQMOM film quadrature did not resolve destination moments and gross join transfers.");
+        if (!(remaining > 0 && lo < mid && mid < hi))
+        {
+            std::ostringstream diagnostic;
+            diagnostic.precision(std::numeric_limits<double>::max_digits10);
+            diagnostic << "EQMOM film quadrature did not resolve destination moments and gross join transfers on donor "
+                       << component.segment << ", primary " << component.index << ", panel [" << lo << ", " << hi
+                       << "] at dissolved increment " << dissolved << '.';
+            throw Failure{IntegrationFailure, std::move(diagnostic).str()};
+        }
         auto left = routed_nodes(component, lo, mid, dissolved, remaining - 1);
         auto right = routed_nodes(component, mid, hi, dissolved, remaining - 1);
         std::vector<RoutedNode> fine;
@@ -2452,14 +2503,15 @@ private:
         Sum balance, slope;
         FilmMaterial material;
         balance += dissolved;
-        balance += -available;
+        if (!work.overlap)
+            balance += -available;
         slope += 1.;
         const auto add = [&](const EqmomSecondaryPoint& point, const FilmProbe& p, double mass)
         {
             const bool exhausted = mass <= 0 && p.alpha > 0;
             if (!trial)
             {
-                const double exchange = p.alpha * p.driving_force(dissolved, law.liquid_volume_m3);
+                const double exchange = p.alpha * driving_force(p, dissolved);
                 const double per_bubble = exhausted ? -(point.physical_mass_kg / molar_mass) : exchange;
                 const double amount = point.weight * per_bubble;
                 points.push_back(point);
@@ -2698,7 +2750,7 @@ void film(SourceWork& work, const CellSpeciesState& initial, FilmCoefficientReus
     if (work.overlap)
     {
         ContinuousFilm continuous(work, species, available, reuse);
-        solved = continuous.solve(available, continuous_points, samples);
+        solved = continuous.solve(0., continuous_points, samples);
         points = continuous_points;
         if (work.retain_replay)
             work.record.dissolved_film->includes_lower_outlet = true;

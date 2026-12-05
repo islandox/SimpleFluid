@@ -42,6 +42,11 @@ struct MeasureNode
     const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, unsigned refinement = 0,
     bool cluster_upper = false);
 
+/** Restricted source rule with cubic clustering at or near preimages of zero physical mass. */
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> mapped_zero_positive_rule(EqmomKernelKind kernel,
+    const EqmomPrimaryComponent& component, double lo, double hi,
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, bool at_lower, bool at_upper);
+
 /** Workspace for the fixed primary kernel of one continuous film component. */
 struct PositiveRuleCache
 {
