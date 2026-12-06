@@ -47,7 +47,8 @@ struct PopulationNumberState;
 struct PopulationCondition;
 } // namespace BubbleGasPhysics
 template<TpetraTypePack Pack> class SIMPLEFLUID_SOLVERS_EXPORT MultiphysicsSolverCoupler;
-template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType> class ReactingGasTransportDriver;
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+class SIMPLEFLUID_SOLVERS_EXPORT ReactingGasTransportDriver;
 /** Local elapsed times; reduce across ranks when exporting diagnostics. */
 struct ReactingTransportWork
 {

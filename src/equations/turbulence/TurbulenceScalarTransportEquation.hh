@@ -33,7 +33,8 @@ struct PositivityClippingStatistics
     real_t volume_integral = 0;
 };
 
-template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType> class TurbulenceScalarSolveDriver;
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+class SIMPLEFLUID_SOLVERS_EXPORT TurbulenceScalarSolveDriver;
 
 /**
  * @brief Dynamic boundary and adjacent-cell data for a turbulence scalar.
