@@ -374,11 +374,19 @@ double interval_probability(const Kernel& kernel, double lo, double hi)
 
 constexpr unsigned maximum_panel_depth = 24;
 
+struct PanelSubdivisionFailure : std::invalid_argument
+{
+    using std::invalid_argument::invalid_argument;
+};
+
 void append_panel(const Panel& panel, double left, double right, double count, const Moments& whole,
     const PanelNodes& candidates, const Moments& reference, double tolerance, double coordinate_roundoff,
-    unsigned depth, std::vector<MeasureNode>& nodes, std::vector<PositiveRuleCache::Decision>* decisions)
+    unsigned depth, std::vector<MeasureNode>& nodes, std::vector<PositiveRuleCache::Decision>* decisions,
+    unsigned* negligible_splits_left)
 {
     const double middle = std::midpoint(left, right);
+    if (!(left < middle && middle < right))
+        throw PanelSubdivisionFailure("EQMOM positive quadrature panel has no representable subdivision.");
     PanelNodes left_nodes, right_nodes;
     const auto first = evaluate_panel(panel, left, middle, count, &left_nodes);
     const auto second = evaluate_panel(panel, middle, right, count, &right_nodes);
@@ -401,11 +409,17 @@ void append_panel(const Panel& panel, double left, double right, double count, c
         return;
     }
     if (depth == 0)
-        throw std::invalid_argument("EQMOM positive quadrature did not converge.");
+        throw PanelSubdivisionFailure("EQMOM positive quadrature did not converge.");
+    if (negligible_splits_left)
+    {
+        if (*negligible_splits_left == 0)
+            throw PanelSubdivisionFailure("EQMOM subnormal tail exhausted its subdivision budget.");
+        --*negligible_splits_left;
+    }
     append_panel(panel, left, middle, count, first, left_nodes, reference, tolerance / 2, coordinate_roundoff,
-        depth - 1, nodes, decisions);
+        depth - 1, nodes, decisions, negligible_splits_left);
     append_panel(panel, middle, right, count, second, right_nodes, reference, tolerance / 2, coordinate_roundoff,
-        depth - 1, nodes, decisions);
+        depth - 1, nodes, decisions, negligible_splits_left);
 }
 using eqmom_coordinate_detail::EqmomSegmentCoordinate;
 using eqmom_coordinate_detail::ScaledMass;
@@ -555,6 +569,31 @@ double density(EqmomKernelKind kind, const EqmomPrimaryComponent& component, dou
 
 namespace
 {
+bool negligible_subnormal_tail(
+    Kernel kernel, const EqmomPrimaryComponent& component, const Moments& restricted, double lo, double hi)
+{
+    constexpr double normal_minimum = std::numeric_limits<double>::min();
+    if (component.weight < normal_minimum ||
+        !std::ranges::all_of(restricted, [](double order) { return order < normal_minimum; }))
+        return false;
+
+    // The fraction of each parent moment in the panel is a probability under
+    // the kernel with its first shape increased by the order. Bound this
+    // probability with one enclosing tail, before multiplying by any extensive
+    // moments. All coefficients of the native physical kg functional are
+    // nonnegative, so the same relative bound applies to that contraction.
+    constexpr double negligible_fraction = 0x1p-1000;
+    const double shape = kernel.a;
+    for (std::size_t order = 0; order < restricted.size(); ++order)
+    {
+        kernel.a = shape + static_cast<double>(order);
+        const double bound = std::min(kernel.tail(hi, false), kernel.tail(lo, true));
+        if (!(bound >= 0 && bound <= negligible_fraction))
+            return false;
+    }
+    return true;
+}
+
 std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component,
     double lo, double hi, const EqmomSegmentCoordinate& coordinate, unsigned refinement, bool cluster_upper,
     PositiveRuleCache* cache, bool mapped_at_lower = false, bool mapped_at_upper = false)
@@ -571,9 +610,15 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
     if (refinement > 8)
         throw std::invalid_argument("EQMOM measure quadrature refinement exceeds its bound.");
 
+    bool negligible = false;
     try
     {
         const auto kernel = kernel_parameters(kind, component);
+        negligible = negligible_subnormal_tail(kernel, component, reference, lo, hi);
+        // If a tolerance rounds to zero in this tail, the represented coarse
+        // and split moments still need to agree. Bound the subdivision work
+        // without changing those comparisons or bypassing successful rules.
+        unsigned negligible_splits_left = 64;
         const double mean = component.local_mean;
         const double width = component.width;
         const double deviation = kernel.beta ? std::sqrt(mean * (1 - mean)) * std::sqrt(width / (1 + width))
@@ -624,7 +669,8 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
                                 PanelNodes candidates;
                                 const auto whole = evaluate_panel(panel, left, right, component.weight, &candidates);
                                 append_panel(panel, left, right, component.weight, whole, candidates, reference,
-                                    panel_tolerance, coordinate_roundoff, maximum_panel_depth, output, decisions);
+                                    panel_tolerance, coordinate_roundoff, maximum_panel_depth, output, decisions,
+                                    negligible ? &negligible_splits_left : nullptr);
                             }
                         },
                         mapped_at_lower && i == 1, mapped_at_upper && i + 1 == cuts.size());
@@ -674,7 +720,13 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
                 raw = integrate();
         }
         if (!converged(raw, reference, reference, tolerance * 8))
+        {
+            // Preserve every successfully certified rule. Even a subnormal
+            // donor tail can affect a later rounding tie in stock recovery.
+            if (negligible)
+                return {};
             throw std::invalid_argument("EQMOM positive rule failed restricted-moment reproduction.");
+        }
         match_native_moments(nodes, reference, raw, coordinate);
         Sums matched;
         for (const auto& node : nodes)
@@ -685,6 +737,12 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
             throw std::invalid_argument("EQMOM positive rule failed its moment-matched certificate.");
         std::ranges::sort(nodes, {}, &MeasureNode::local);
         return nodes;
+    }
+    catch (const PanelSubdivisionFailure&)
+    {
+        if (negligible)
+            return {};
+        throw;
     }
     catch (const std::runtime_error& error)
     {
