@@ -2,12 +2,15 @@
  * @brief Native conservative multicomponent low-Mach flow with supplied caloric mixture EOS.
  */
 #pragma once
-#include "equations/LowMachPressureEquation.hh"
+#include "FVM/ALEControlVolumeState.hh"
+#include "dataclass/LinearSolverOptions.hh"
 #include "equations/PressureConditionedThermal.hh"
 #include "equations/ReactionMechanism.hh"
 #include "MoM/QbmmCapillaryThermodynamics.hh"
 #include "MoM/QbmmPopulationEvents.hh"
 #include "MoM/QbmmPopulationSchema.hh"
+#include "fields/MeshFieldTraits.hh"
+#include "geometry/MeshHandle.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
 #include "materials/PhaseThermodynamics.hh"
 #include "solvers/QbmmModelOptions.hh"

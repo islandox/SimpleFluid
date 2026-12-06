@@ -14,7 +14,7 @@
 #include "dataclass/BoundaryConditions.hh"
 #include "equations/IncompressibleMomentumEquation.hh"
 #include "solvers/MomentumSolveDriver.hh"
-#include "equations/PressureProjectionEquation.hh"
+#include "solvers/PressureProjectionDriver.hh"
 #include "equations/TimeStepperOptions.hh"
 #include "fields/CellField.hh"
 #include "fields/FaceField.hh"
@@ -60,6 +60,7 @@ public:
     using velocity_boundary_cache_type = FVM::FieldStoredVelocityBoundaryCache<Pack, mesh_type>;
     using momentum_equation_type = IncompressibleMomentumEquation<Pack, mesh_type>;
     using pressure_projection_type = PressureProjectionEquation<Pack, mesh_type>;
+    using pressure_projection_driver_type = PressureProjectionDriver<Pack, mesh_type>;
     using native_coupled_solver_type = CoupledPressureVelocitySolver<Pack, mesh_type>;
     using scalar_type = typename Pack::scalar_type;
     using local_ordinal_type = typename Pack::local_ordinal_type;
@@ -381,7 +382,7 @@ protected:
      *     repeat while (corrector <\nn_non_orthogonal_correctors?) is (yes)
      *   endif
      *   while (corrector < fixed pressure count?) is (yes)
-     *     :PressureProjectionEquation::project();
+     *     :PressureProjectionDriver::project();
      *     note right
      *       Solve pressure correction;
      *       accumulate physical pressure;
@@ -395,7 +396,7 @@ protected:
      * @endif
      *
      * @see CoupledPressureVelocitySolver
-     * @see PressureProjectionEquation
+     * @see PressureProjectionDriver
      */
     void solve_pressure_velocity_coupling();
     /** Validate mode collectively before a driver mutates timestep state. */
@@ -435,6 +436,9 @@ protected:
     void retain_mutable_mesh_handle(SP<mesh_type> mesh);
 
     pressure_projection_type& native_pressure_projection();
+    pressure_projection_driver_type& native_pressure_projection_driver() noexcept { return d_pressure_driver; }
+    SIMPLEFLUID_SOLVERS_LOCAL
+    void invalidate_pressure_predictor() noexcept { d_pressure_driver.invalidate_predictor(); }
     native_coupled_solver_type& native_coupled_pressure_velocity_solver();
     velocity_boundary_cache_type& native_velocity_boundary_cache();
     native_face_flux_workspace_type& native_pressure_face_flux_workspace();
@@ -480,6 +484,7 @@ protected:
     SP<const mesh_type> d_mesh;
     SP<mesh_type> d_mutable_mesh;
     MomentumSolveDriver<Pack, mesh_type> d_momentum_driver;
+    pressure_projection_driver_type d_pressure_driver;
     Problem<Pack> d_problem;
     std::optional<LinearSolverOptions> d_momentum_linear_options;
     SolverTimings d_solver_timings;
@@ -516,7 +521,7 @@ private:
         ProgressStream& progress_output,
         int total_steps) const;
     SIMPLEFLUID_SOLVERS_LOCAL
-    typename PressureProjectionEquation<Pack>::ProjectionResult
+    typename pressure_projection_driver_type::ProjectionResult
     run_pressure_correction(bool reuse_cached_predictor_flux);
     SIMPLEFLUID_SOLVERS_LOCAL
     void solve_coupled_krylov();

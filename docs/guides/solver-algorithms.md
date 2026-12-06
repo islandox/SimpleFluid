@@ -18,7 +18,7 @@ through the solver API. See [solver phase timings](solver_timings.md) for
 | Diagram | API entry point | Implementation source |
 |---|---|---|
 | Shared time/pseudo-time lifecycle | @ref SimpleFluid::FluidSolver "FluidSolver" `run()` / `step()` | `src/solvers/FluidSolver.tcc` |
-| Coupling dispatch; segregated corrector detail | @ref SimpleFluid::FluidSolver "FluidSolver" `solve_pressure_velocity_coupling()` | `src/solvers/FluidSolver.tcc`, `src/solvers/PressureProjectionEquation.tcc` |
+| Coupling dispatch and segregated correctors | @ref SimpleFluid::FluidSolver "FluidSolver" `solve_pressure_velocity_coupling()` | `src/solvers/FluidSolver.tcc`, `src/solvers/PressureProjectionDriver.tcc` |
 | Monolithic assembly and Krylov solve | @ref SimpleFluid::CoupledPressureVelocitySolver "CoupledPressureVelocitySolver" | `src/solvers/CoupledPressureVelocitySolver.tcc` |
 | Isothermal flow and optional turbulence | @ref SimpleFluid::IncompressibleIsothermalSolver "IncompressibleIsothermalSolver" `step()` | `src/solvers/IncompressibleIsothermalSolver.tcc` |
 | Boussinesq multiphysics timestep | @ref SimpleFluid::MultiphysicsSolverCoupler "MultiphysicsSolverCoupler" `step()` (calls the referenced Boussinesq equation stages) | `src/solvers/MultiphysicsSolverCoupler.tcc` |
@@ -53,6 +53,13 @@ through the solver API. See [solver phase timings](solver_timings.md) for
 
 ## Corrected pressure projection
 
+`PressureProjectionEquation` supplies the pressure boundaries, continuity
+target, gauge, nonorthogonal action, and physical recovery.
+`PressureProjectionDriver` owns the pressure matrices, linear solver, and
+corrector state. It publishes velocity, pressure in Pa, and absolute face
+flux after candidate reconstruction and collective residual evaluation.
+Fixed-flux callbacks apply to both the predictor and the final flux.
+
 `PressureProjectionMethod::Anderson` is the default. `FullOperator` applies
 the corrected operator `A-C` inside Krylov using a compact pressure matrix
 and a reconstructed face-flux correction. `AssembledFullOperator` instead
@@ -85,13 +92,25 @@ with the signed, owner-published face corrections. Sparse multiplication imports
 remote reconstruction rows, including pressure columns beyond the immediate
 cell halo. The pressure gauge row receives no nonorthogonal correction.
 
-Adjacent PISO corrections on the same trial geometry share the matrix: changes
-to the predictor, target or prescribed flux value update the RHS, not its graph.
-Motion and rollback rebuild the two temporary factors and refresh values in
-the final product graph. The equation retains the reconstruction map and
-face-import plan for its mesh and partition; a changed fixed-flux boundary
-mask can require a new product graph. The assembled stencil is wider than the compact stencil,
-so compare setup plus all solves on a geometry, not just time per matrix apply.
+Adjacent PISO corrections on the same trial geometry share the matrix when
+only predictor, target, or prescribed flux values change. Reusing the
+predictor also requires the same pressure and velocity fields with unchanged
+values, boundary data, target and fixed-flux generations, timestep,
+reference density, and pressure gradient scheme. Failure, motion, and
+rollback invalidate that reuse. Motion and rollback rebuild the two
+temporary factors and refresh values in the final product graph. The driver
+retains the reconstruction map and face-import plan for its mesh and
+partition. A changed fixed-flux boundary mask can require a new product graph.
+The assembled stencil is wider than the compact stencil, so setup and all
+solves on one geometry contribute to its cost.
+
+The production projection passes a `VolumeContinuityTarget` even when its
+integrated rate is zero and checks the global compatibility of a gauged
+system. Coupled assembly also passes the explicit target and uses physical
+distance weights. The historical targetless coupled overload retains
+arithmetic interpolation. The compiled provider covers `DefaultTpetraTypes`
+with `MeshHandle`. A custom specialization supplies the equation and driver
+`.tcc` implementations with the matching FVM providers.
 
 ## Maintenance
 

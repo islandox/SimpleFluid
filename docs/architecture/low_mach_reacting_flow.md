@@ -12,6 +12,19 @@ The `Reacting::LowMachMixtureSolver` framework provides a unified, conservative 
 
 To ensure stability at small time steps in dense mixtures, the mechanical pressure correction accounts for the caloric volume response ($\chi = -dV/dp$ at fixed inventory). This removes explicit pressure-volume feedback instability.
 
+`Reacting::LowMachPressureEquation` freezes the face mobility, material
+flux law, integrated target, and EOS susceptibility for each projection.
+Typed modes carry the required predictor, anchor, and reference flux fields
+for fixed-grid and moving-control-volume requests. Recovery evaluates the
+same flux law used for linear assembly.
+
+`Reacting::LowMachPressureDriver` assembles fresh scalar rows and solves for
+the mechanical pressure increment. Its result reports the linearized and
+physical continuity residuals and the thermodynamic pressure increment
+needed to preserve absolute pressure when restoring the mechanical gauge.
+The outer EOS iteration and final acceptance remain in
+`Reacting::LowMachMixtureSolver`.
+
 - **Pressure Matrix:** The pressure system incorporates $\chi/dt$ to provide numerical stability.
 - **Accuracy Gates:** The system uses normalized RHS true-residual checks. Pressure Krylov solvers are subject to absolute physical residuals rather than arbitrary RHS-relative thresholds, ensuring that roundoff in tiny fluxes does not drive unnecessary iterations.
 - **Continuity Requirements:** Final flow acceptance is subject to nonlinear EOS occupancy and physical continuity residuals.
