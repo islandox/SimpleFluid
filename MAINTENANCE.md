@@ -271,6 +271,8 @@ Important entry points for a manual review are:
   the matrix and RHS for solving. `src/solvers/CoupledEquation.hh` and
   `src/solvers/Problem.hh` own coupled assembly and registered systems.
 - `src/solvers/FluidSolver.hh` for incompressible flow orchestration.
+- `src/solvers/PressureProjectionDriver.hh` and `src/solvers/LowMachPressureDriver.hh`
+  for pressure solve policy and publication after physical recovery.
 - `src/solvers/BoussinesqSolver.hh` for thermal and multiphysics integration.
 - `src/equations/SolidHeatConductionEquation.hh` for zero-advection physical
   heat conduction in a solid region.

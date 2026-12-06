@@ -94,8 +94,7 @@ public:
 
     bool pressure_preconditioner_reuse_enabled()
     {
-        return native_pressure_projection()
-            .linear_solver_options().reuse_preconditioner;
+        return native_pressure_projection_driver().linear_solver_options().reuse_preconditioner;
     }
 
     auto runtime_mesh_handle() const

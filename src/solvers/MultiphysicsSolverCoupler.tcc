@@ -3652,8 +3652,8 @@ template<TpetraTypePack Pack> void MultiphysicsSolverCoupler<Pack>::step()
         }
         if (transactional_physics)
         {
+            d_solver->invalidate_pressure_predictor();
             physics_rollback.restore();
-
         }
         if (!transactional_physics && (free_surface_active || (nonlinear_flow && flow_accepted)))
         {

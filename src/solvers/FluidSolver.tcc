@@ -11,6 +11,7 @@
 
 #include "geometry/MeshConcepts.hh"
 #include "FluidSolver.hh"
+#include "equations/EquationValidation.hh"
 #include "solvers/CoupledNonlinearProblem.hh"
 
 #include <Teuchos_CommHelpers.hpp>
@@ -275,6 +276,7 @@ FluidSolver<Pack>::FluidSolver(
     SP<mesh_type> mutable_mesh)
     : d_mesh(require_mesh_handle(std::move(mesh))),
       d_momentum_driver(d_mesh),
+      d_pressure_driver(d_mesh),
       d_problem(d_mesh,
                 std::move(boundary_conditions),
                 time_options,
@@ -293,9 +295,9 @@ FluidSolver<Pack>::FluidSolver(
     auto pressure_linear_options = d_problem.linear_options();
     pressure_linear_options.preconditioner =
         LinearPreconditioner::MueLu;
-    // The pressure-Poisson matrix is cached by PressureProjectionEquation and
-    // remains numerically unchanged until rebuild_matrix() replaces it.
+    // Reuse the pressure preconditioner while the compact operator is unchanged.
     pressure_linear_options.reuse_preconditioner = true;
+    d_pressure_driver.set_linear_solver_options(pressure_linear_options);
     d_problem.add_field(ScalarCellFieldDescriptor<Pack>("pressure"));
     d_problem.add_field(
         ScalarCellFieldDescriptor<Pack>("pressure_correction"));
@@ -320,7 +322,7 @@ FluidSolver<Pack>::FluidSolver(
             d_problem.template emplace_object<momentum_equation_type>("momentum_equation", d_mesh);
         }
         d_problem.template emplace_object<pressure_projection_type>("pressure_projection", d_mesh,
-            pressure_linear_options, d_problem.boundary_conditions().pressure,
+            d_problem.boundary_conditions().pressure,
             d_problem.time_options().pressure_gradient_scheme);
         d_problem.template emplace_object<native_coupled_solver_type>(
             "coupled_pressure_velocity_solver", d_mesh, d_momentum_driver.assembly_workspace());
@@ -379,7 +381,7 @@ void FluidSolver<Pack>::refresh_pressure_velocity_geometry_state()
         // Both owners use the same immutable metrics and keep separate scratch.
         native_pressure_projection().d_face_flux_workspace.refresh_geometry(
             native_pressure_face_flux_workspace().shared_geometry());
-        native_pressure_projection().refresh_geometry();
+        d_pressure_driver.refresh_geometry(native_pressure_projection());
         native_coupled_pressure_velocity_solver().clear_cache();
     }
     d_vtu_topology.reset();
@@ -456,8 +458,7 @@ auto FluidSolver<Pack>::pressure_linear_solver_options() const noexcept
     -> const LinearSolverOptions&
 {
 
-    return d_problem.template object<pressure_projection_type>(
-        "pressure_projection").linear_solver_options();
+    return d_pressure_driver.linear_solver_options();
 }
 
 /** Validate the entire policy collectively before publishing an override. */
@@ -495,10 +496,7 @@ template<TpetraTypePack Pack>
 void FluidSolver<Pack>::set_pressure_linear_solver_options(
     LinearSolverOptions options)
 {
-    {
-        native_pressure_projection().set_linear_solver_options(
-            std::move(options));
-    }
+    d_pressure_driver.set_linear_solver_options(std::move(options));
 }
 
 /** @brief Return the corrected pressure-projection algorithm. */
@@ -506,15 +504,14 @@ template<TpetraTypePack Pack>
 PressureProjectionMethod FluidSolver<Pack>::pressure_projection_method() const noexcept
 {
 
-    return d_problem.template object<pressure_projection_type>(
-        "pressure_projection").projection_method();
+    return d_pressure_driver.projection_method();
 }
 
 /** @brief Select the corrected pressure-projection algorithm. */
 template<TpetraTypePack Pack>
 void FluidSolver<Pack>::set_pressure_projection_method(PressureProjectionMethod method)
 {
-    native_pressure_projection().set_projection_method(method);
+    d_pressure_driver.set_projection_method(native_pressure_projection(), method);
 }
 
 /** @brief Return the mapped-mesh momentum equation. */
@@ -750,6 +747,7 @@ template<TpetraTypePack Pack>
 auto FluidSolver<Pack>::run_momentum_predictor() -> LinearSolveSummary
 {
     const auto phase_timing = this->d_solver_timings.scope(SolverPhase::Momentum);
+    invalidate_pressure_predictor();
     {
         const auto velocity_values = velocity().owned_read_view();
         auto predictor_values = predictor_velocity().owned_write_view();
@@ -768,6 +766,7 @@ auto FluidSolver<Pack>::run_momentum_predictor() -> LinearSolveSummary
     d_mesh->sync_periodic_boundaries(predictor_velocity());
 
     auto& projection = native_pressure_projection();
+    projection.validate_fixed_boundary_flux_provider();
     const auto predictor_boundary_cache =
         projection.pressure_flux_boundary_cache(native_velocity_boundary_cache());
     FVM::pressure_weighted_face_fluxes(
@@ -800,24 +799,25 @@ auto FluidSolver<Pack>::run_momentum_predictor() -> LinearSolveSummary
 template<TpetraTypePack Pack>
 auto FluidSolver<Pack>::run_pressure_correction(
     bool reuse_cached_predictor_flux)
-    -> typename PressureProjectionEquation<Pack>::ProjectionResult
+    -> typename pressure_projection_driver_type::ProjectionResult
 {
     const auto phase_timing = this->d_solver_timings.scope(SolverPhase::PressureProjection);
 
-    auto& projection = native_pressure_projection();
+    const auto& equation = native_pressure_projection();
+    auto& projection = d_pressure_driver;
     const auto* target = volume_continuity_target();
     const auto native_result = target != nullptr
         ? (reuse_cached_predictor_flux
-                  ? projection.project_reusing_cached_predictor(pressure(), pressure_correction(),
+                  ? projection.project_reusing_cached_predictor(equation, pressure(), pressure_correction(),
                         d_problem.time_options().time_step, pressure_reference_density(),
                         native_velocity_boundary_cache(), velocity(), *target)
-                  : projection.project(pressure(), pressure_correction(), d_problem.time_options().time_step,
+                  : projection.project(equation, pressure(), pressure_correction(), d_problem.time_options().time_step,
                         pressure_reference_density(), native_velocity_boundary_cache(), velocity(), *target))
         : (reuse_cached_predictor_flux
-                  ? projection.project_reusing_cached_predictor(pressure(), pressure_correction(),
+                  ? projection.project_reusing_cached_predictor(equation, pressure(), pressure_correction(),
                         d_problem.time_options().time_step, pressure_reference_density(),
                         native_velocity_boundary_cache(), velocity())
-                  : projection.project(pressure(), pressure_correction(), d_problem.time_options().time_step,
+                  : projection.project(equation, pressure(), pressure_correction(), d_problem.time_options().time_step,
                         pressure_reference_density(), native_velocity_boundary_cache(), velocity()));
     projected_face_fluxes().data().update(
         scalar_type{1},
@@ -1153,7 +1153,7 @@ void FluidSolver<Pack>::solve_pressure_velocity_coupling()
         ++d_last_step_statistics.nonlinear_iterations;
         d_last_step_statistics.add(run_momentum_predictor());
 
-        typename PressureProjectionEquation<Pack>::ProjectionResult result;
+        typename pressure_projection_driver_type::ProjectionResult result;
         for (int corrector = 0;
              corrector < pressure_corrections;
              ++corrector)
@@ -1242,6 +1242,7 @@ void FluidSolver<Pack>::set_volume_continuity_target(const continuity_target_typ
 template<TpetraTypePack Pack> void FluidSolver<Pack>::clear_volume_continuity_target() noexcept
 {
     d_volume_continuity_target.reset();
+    invalidate_pressure_predictor();
 }
 
 /**

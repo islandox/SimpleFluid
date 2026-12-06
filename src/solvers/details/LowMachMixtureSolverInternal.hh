@@ -9,6 +9,7 @@
 #include "solvers/BelosLinearSolver.hh"
 #include "materials/MixtureTransportProperties.hh"
 #include "solvers/LowMachMixtureSolver.hh"
+#include "solvers/LowMachPressureDriver.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "solvers/VariableDensityMomentumDriver.hh"
 #include "utils/CompensatedSum.hh"
@@ -210,6 +211,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::Implementation
     VariableDensityMomentumEquation<Pack, Mesh> momentum;
     VariableDensityMomentumDriver<Pack, Mesh> momentum_driver;
     std::optional<LowMachPressureEquation> pressure;
+    std::optional<LowMachPressureDriver> pressure_driver;
     static Options validate_mesh_options(const Mesh& mesh, Options options);
     Implementation(
         SP<const Mesh> grid, std::vector<std::shared_ptr<const MixtureThermodynamics>> providers, Options controls);

@@ -1,6 +1,7 @@
 #include <gtest/gtest.h>
 
 #include "equations/PressureProjectionEquation.hh"
+#include "solvers/PressureProjectionDriver.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
 #include "utils/testing_environment.hh"
@@ -30,25 +31,25 @@ struct BelosLinearSolverTestAccess
 };
 
 template<TpetraTypePack Pack>
-struct PressureProjectionEquationTestAccess
+struct PressureProjectionDriverTestAccess
 {
-    using Equation = PressureProjectionEquation<Pack>;
+    using Driver = PressureProjectionDriver<Pack>;
     using BelosAccess = BelosLinearSolverTestAccess<Pack>;
-    static auto assembled(const Equation& equation) { return equation.d_assembled_matrix.getConst(); }
-    static void double_assembled_values(Equation& equation) { equation.d_assembled_matrix->scale(2.0); }
-    static auto compact(const Equation& equation) { return equation.d_cached_pressure_matrix.getConst(); }
-    static auto graphs(const Equation& equation) { return equation.d_assembled_graph_builds; }
-    static auto values(const Equation& equation) { return equation.d_assembled_value_builds; }
-    static auto backend(const Equation& equation) { return BelosAccess::backend(equation.d_linear_solver); }
-    static auto preconditioner_kind(const Equation& equation)
+    static auto assembled(const Driver& driver) { return driver.d_assembled_matrix.getConst(); }
+    static void double_assembled_values(Driver& driver) { driver.d_assembled_matrix->scale(2.0); }
+    static auto compact(const Driver& driver) { return driver.d_cached_pressure_matrix.getConst(); }
+    static auto graphs(const Driver& driver) { return driver.d_assembled_graph_builds; }
+    static auto values(const Driver& driver) { return driver.d_assembled_value_builds; }
+    static auto backend(const Driver& driver) { return BelosAccess::backend(driver.d_linear_solver); }
+    static auto preconditioner_kind(const Driver& driver)
     {
-        return BelosAccess::preconditioner_kind(equation.d_linear_solver);
+        return BelosAccess::preconditioner_kind(driver.d_linear_solver);
     }
-    static auto problem(const Equation& equation) { return BelosAccess::problem(equation.d_linear_solver); }
-    static auto setups(const Equation& equation) { return BelosAccess::setups(equation.d_linear_solver); }
-    static auto preconditioning_matrix(const Equation& equation)
+    static auto problem(const Driver& driver) { return BelosAccess::problem(driver.d_linear_solver); }
+    static auto setups(const Driver& driver) { return BelosAccess::setups(driver.d_linear_solver); }
+    static auto preconditioning_matrix(const Driver& driver)
     {
-        return BelosAccess::preconditioning_matrix(equation.d_linear_solver);
+        return BelosAccess::preconditioning_matrix(driver.d_linear_solver);
     }
 };
 }
@@ -59,7 +60,8 @@ using namespace SimpleFluid;
 using Pack = DefaultTpetraTypes;
 using Mesh = MeshHandle<Pack>;
 using Equation = PressureProjectionEquation<Pack>;
-using Access = detail::PressureProjectionEquationTestAccess<Pack>;
+using Driver = PressureProjectionDriver<Pack>;
+using Access = detail::PressureProjectionDriverTestAccess<Pack>;
 using Method = PressureProjectionMethod;
 using Local = Pack::local_ordinal_type;
 using Global = Pack::global_ordinal_type;
@@ -140,15 +142,16 @@ double global_sum(const Mesh& mesh, double local)
     return total;
 }
 
-void compare_projection(const SP<Mesh>& mesh, Equation& assembled, double forcing,
+void compare_projection(const SP<Mesh>& mesh, const Equation& assembled_equation, Driver& assembled, double forcing,
     bool accumulated = false, bool fixed_outlet = false, double outlet_amplitude = 0.0)
 {
     const auto conditions = boundary_conditions();
     auto gradient_boundaries = conditions.pressure;
     if (fixed_outlet && !accumulated) gradient_boundaries["outlet"] = {BoundaryConditionType::Neumann, 0.0};
     const auto boundaries = FVM::cache_velocity_boundary_conditions<Pack>(mesh, conditions);
-    Equation reference(mesh, linear_options(), conditions.pressure);
-    reference.set_projection_method(Method::FullOperator);
+    Equation reference(mesh, conditions.pressure);
+    Driver reference_driver(mesh, linear_options());
+    reference_driver.set_projection_method(reference, Method::FullOperator);
     if (fixed_outlet) fix_outlet(reference, mesh, 1, outlet_amplitude);
 
     Equation::field_type pressure(mesh, "p"), increment(mesh, "dp"), ref_pressure(mesh, "ref_p"),
@@ -191,13 +194,14 @@ void compare_projection(const SP<Mesh>& mesh, Equation& assembled, double forcin
     reconstruct();
     const double initial = std::sqrt(norm_squared(true));
     ASSERT_GT(initial, 1e-4);
-    const auto project = [&](Equation& equation, auto& total, auto& correction, auto& predictor)
+    const auto project = [&](const Equation& equation, Driver& driver, auto& total, auto& correction,
+                             auto& predictor)
     {
-        return accumulated ? equation.project(total, correction, dt, rho, boundaries, predictor)
-                           : equation.project(total, dt, rho, boundaries, predictor);
+        return accumulated ? driver.project(equation, total, correction, dt, rho, boundaries, predictor)
+                           : driver.project(equation, total, dt, rho, boundaries, predictor);
     };
-    const auto result = project(assembled, pressure, increment, velocity);
-    const auto expected = project(reference, ref_pressure, ref_increment, ref_velocity);
+    const auto result = project(assembled_equation, assembled, pressure, increment, velocity);
+    const auto expected = project(reference, reference_driver, ref_pressure, ref_increment, ref_velocity);
     EXPECT_TRUE(result.linear_solve.converged);
     EXPECT_TRUE(expected.linear_solve.converged);
     EXPECT_GT(result.linear_solve.iterations, 0);
@@ -239,13 +243,13 @@ void compare_projection(const SP<Mesh>& mesh, Equation& assembled, double forcin
     {
         EXPECT_NEAR(assembled.corrected_face_fluxes().value(face), flux.value(face), 2e-13);
         EXPECT_NEAR(assembled.corrected_face_fluxes().value(face),
-            reference.corrected_face_fluxes().value(face), 2e-10);
+            reference_driver.corrected_face_fluxes().value(face), 2e-10);
     }
-    EXPECT_EQ(Access::preconditioning_matrix(reference).get(), Access::compact(reference).get());
+    EXPECT_EQ(Access::preconditioning_matrix(reference_driver).get(), Access::compact(reference_driver).get());
     EXPECT_NE(Access::assembled(assembled).get(), Access::compact(assembled).get());
 }
 
-void check_basis_actions(const SP<Mesh>& mesh, const Equation& equation, bool fixed_outlet = false,
+void check_basis_actions(const SP<Mesh>& mesh, const Driver& driver, bool fixed_outlet = false,
     bool accumulated = false)
 {
     auto conditions = boundary_conditions();
@@ -258,9 +262,9 @@ void check_basis_actions(const SP<Mesh>& mesh, const Equation& equation, bool fi
     FaceField<Pack> flux(mesh, "basis_flux");
     const auto map = mesh->owned_cell_map();
     Pack::vector_type action(map), scaled_action(map);
-    const auto matrix = Access::assembled(equation);
+    const auto matrix = Access::assembled(driver);
     ASSERT_EQ(global_sum(*mesh, matrix.is_null()), 0.0);
-    const auto problem = Access::problem(equation);
+    const auto problem = Access::problem(driver);
     ASSERT_EQ(global_sum(*mesh, problem.is_null()), 0.0);
     const auto solve_operator = problem->getOperator();
     ASSERT_EQ(global_sum(*mesh, solve_operator.is_null()), 0.0);
@@ -298,13 +302,13 @@ void check_basis_actions(const SP<Mesh>& mesh, const Equation& equation, bool fi
         EXPECT_GT(global_sum(*mesh, extended_remote_max), 1e-8);
 }
 
-void check_muelu_compact_rows(const Mesh& mesh, const Equation& equation, bool pinned)
+void check_muelu_compact_rows(const Mesh& mesh, const Driver& driver, bool pinned)
 {
-    EXPECT_EQ(Access::backend(equation), LinearSolverBackend::BiCGStab);
-    EXPECT_EQ(Access::preconditioner_kind(equation), LinearPreconditioner::MueLuSymmetric);
-    const auto selected = Teuchos::rcp_dynamic_cast<const Pack::matrix_type>(Access::preconditioning_matrix(equation));
+    EXPECT_EQ(Access::backend(driver), LinearSolverBackend::BiCGStab);
+    EXPECT_EQ(Access::preconditioner_kind(driver), LinearPreconditioner::MueLuSymmetric);
+    const auto selected = Teuchos::rcp_dynamic_cast<const Pack::matrix_type>(Access::preconditioning_matrix(driver));
     ASSERT_EQ(global_sum(mesh, selected.is_null()), 0.0);
-    EXPECT_NE(selected.get(), Access::assembled(equation).get());
+    EXPECT_NE(selected.get(), Access::assembled(driver).get());
     const auto map = mesh.owned_cell_map();
     ASSERT_TRUE(selected->getRowMap()->isSameAs(*map));
     const auto gauge = map->getMinAllGlobalIndex();
@@ -366,8 +370,9 @@ TEST(AssembledPressureProjectionTest, EmptyRankParticipatesInSingleCellProduct)
     const auto boundaries = FVM::cache_velocity_boundary_conditions<Pack>(mesh, conditions);
     LinearSolverOptions options;
     options.preconditioner = LinearPreconditioner::None;
-    Equation equation(mesh, options, conditions.pressure);
-    equation.set_projection_method(Method::AssembledFullOperator);
+    Equation equation(mesh, conditions.pressure);
+    Driver driver(mesh, options);
+    driver.set_projection_method(equation, Method::AssembledFullOperator);
     Teuchos::RCP<const Pack::graph_type> original_graph;
     Pack::vector_type probe(map), action(map);
     probe.putScalar(3.0);
@@ -375,18 +380,19 @@ TEST(AssembledPressureProjectionTest, EmptyRankParticipatesInSingleCellProduct)
     for (size_t pass = 1; pass <= 2; ++pass)
     {
         SCOPED_TRACE(pass);
-        if (pass == 2) equation.refresh_geometry();
+        if (pass == 2) driver.refresh_geometry(equation);
         Equation::field_type pressure(mesh, "pressure");
         Equation::velocity_field_type velocity(mesh, "velocity");
-        const auto result = equation.project(pressure, dt, rho, boundaries, velocity, [](Local) { return 1.0; });
+        const auto result = driver.project(
+            equation, pressure, dt, rho, boundaries, velocity, [](Local) { return 1.0; });
         EXPECT_TRUE(result.linear_solve.converged);
         EXPECT_NEAR(result.linear_solve.rhs_norm, dt, 1e-13);
 
-        const auto matrix = Access::assembled(equation);
+        const auto matrix = Access::assembled(driver);
         ASSERT_EQ(global_sum(*mesh, matrix.is_null()), 0.0);
         EXPECT_EQ(matrix->getLocalNumRows(), map->getLocalNumElements());
-        EXPECT_EQ(Access::graphs(equation), 1U);
-        EXPECT_EQ(Access::values(equation), pass);
+        EXPECT_EQ(Access::graphs(driver), 1U);
+        EXPECT_EQ(Access::values(driver), pass);
         if (pass == 1) original_graph = matrix->getCrsGraph();
         else EXPECT_EQ(matrix->getCrsGraph(), original_graph);
 
@@ -430,14 +436,15 @@ TEST(AssembledPressureProjectionTest, FullOperatorsSkipRoundoffRhsAndSolveAboveF
         for (const auto method : {Method::FullOperator, Method::AssembledFullOperator})
         {
             SCOPED_TRACE(static_cast<int>(method));
-            Equation equation(mesh, options, conditions.pressure);
-            equation.set_projection_method(method);
+            Equation equation(mesh, conditions.pressure);
+            Driver driver(mesh, options);
+            driver.set_projection_method(equation, method);
             Equation::field_type pressure(mesh, "pressure");
             Equation::velocity_field_type velocity(mesh, "velocity");
-            const auto result = equation.project(pressure, dt, rho, boundaries, velocity, target);
+            const auto result = driver.project(equation, pressure, dt, rho, boundaries, velocity, target);
             EXPECT_TRUE(result.linear_solve.converged);
             EXPECT_DOUBLE_EQ(result.linear_solve.rhs_norm, right_rate);
-            EXPECT_EQ(Access::values(equation), method == Method::AssembledFullOperator && !skip ? 1U : 0U);
+            EXPECT_EQ(Access::values(driver), method == Method::AssembledFullOperator && !skip ? 1U : 0U);
             if (skip)
             {
                 EXPECT_EQ(result.linear_solve.iterations, 0);
@@ -458,7 +465,7 @@ TEST(AssembledPressureProjectionTest, FullOperatorsSkipRoundoffRhsAndSolveAboveF
                 EXPECT_NEAR(pressure.value(cell), expected_pressure, expected_pressure * options.tolerance);
                 const double expected_balance = skip && mesh->cell_centroid(cell).x >= 1.0
                     ? 0.0 : target.integrated_rate(cell);
-                const auto balance = FVM::cell_flux_balance<Pack>(*mesh, equation.corrected_face_fluxes(), cell);
+                const auto balance = FVM::cell_flux_balance<Pack>(*mesh, driver.corrected_face_fluxes(), cell);
                 EXPECT_NEAR(balance, expected_balance, options.tolerance * right_rate);
             }
             EXPECT_LE(result.continuity, skip ? right_rate : options.tolerance * right_rate);
@@ -469,24 +476,25 @@ TEST(AssembledPressureProjectionTest, FullOperatorsSkipRoundoffRhsAndSolveAboveF
 TEST(AssembledPressureProjectionTest, SkewStencilMatchesEveryBasisAndReusesRhsOnlySetup)
 {
     const auto mesh = make_mesh();
-    Equation equation(mesh, linear_options(), boundary_conditions().pressure);
-    equation.set_projection_method(Method::AssembledFullOperator);
-    compare_projection(mesh, equation, 0.3);
-    EXPECT_EQ(Access::preconditioning_matrix(equation).get(), Access::assembled(equation).get());
-    check_basis_actions(mesh, equation);
-    const auto first = Access::assembled(equation);
+    Equation equation(mesh, boundary_conditions().pressure);
+    Driver driver(mesh, linear_options());
+    driver.set_projection_method(equation, Method::AssembledFullOperator);
+    compare_projection(mesh, equation, driver, 0.3);
+    EXPECT_EQ(Access::preconditioning_matrix(driver).get(), Access::assembled(driver).get());
+    check_basis_actions(mesh, driver);
+    const auto first = Access::assembled(driver);
     ASSERT_EQ(global_sum(*mesh, first.is_null()), 0.0);
     const auto graph = first->getCrsGraph();
-    EXPECT_EQ(Access::graphs(equation), 1U);
-    EXPECT_EQ(Access::values(equation), 1U);
-    compare_projection(mesh, equation, -1.1);
-    const auto second = Access::assembled(equation);
+    EXPECT_EQ(Access::graphs(driver), 1U);
+    EXPECT_EQ(Access::values(driver), 1U);
+    compare_projection(mesh, equation, driver, -1.1);
+    const auto second = Access::assembled(driver);
     ASSERT_EQ(global_sum(*mesh, second.is_null()), 0.0);
     EXPECT_EQ(second, first);
     EXPECT_EQ(second->getCrsGraph(), graph);
-    EXPECT_EQ(Access::graphs(equation), 1U);
-    EXPECT_EQ(Access::values(equation), 1U);
-    EXPECT_EQ(Access::setups(equation), 1U);
+    EXPECT_EQ(Access::graphs(driver), 1U);
+    EXPECT_EQ(Access::values(driver), 1U);
+    EXPECT_EQ(Access::setups(driver), 1U);
 }
 
 TEST(AssembledPressureProjectionTest, BiCGStabWithCorrectedILUTMatchesMatrixFreeReference)
@@ -497,15 +505,16 @@ TEST(AssembledPressureProjectionTest, BiCGStabWithCorrectedILUTMatchesMatrixFree
 
     auto options = linear_options();
     options.backend = LinearSolverBackend::BiCGStab;
-    Equation equation(mesh, options, boundary_conditions().pressure);
-    equation.set_projection_method(Method::AssembledFullOperator);
-    compare_projection(mesh, equation, 0.3, /*accumulated=*/true);
+    Equation equation(mesh, boundary_conditions().pressure);
+    Driver driver(mesh, options);
+    driver.set_projection_method(equation, Method::AssembledFullOperator);
+    compare_projection(mesh, equation, driver, 0.3, /*accumulated=*/true);
 
-    EXPECT_EQ(Access::backend(equation), LinearSolverBackend::BiCGStab);
-    const auto corrected = Access::assembled(equation);
+    EXPECT_EQ(Access::backend(driver), LinearSolverBackend::BiCGStab);
+    const auto corrected = Access::assembled(driver);
     EXPECT_FALSE(corrected.is_null());
-    EXPECT_EQ(Access::preconditioning_matrix(equation).get(), corrected.get());
-    EXPECT_EQ(Access::setups(equation), 1U);
+    EXPECT_EQ(Access::preconditioning_matrix(driver).get(), corrected.get());
+    EXPECT_EQ(Access::setups(driver), 1U);
 }
 
 TEST(AssembledPressureProjectionTest, BiCGStabMueLuSymmetricKeepsDirichletCompactRowsUnpinned)
@@ -514,11 +523,12 @@ TEST(AssembledPressureProjectionTest, BiCGStabMueLuSymmetricKeepsDirichletCompac
     auto options = linear_options();
     options.backend = LinearSolverBackend::BiCGStab;
     options.preconditioner = LinearPreconditioner::MueLuSymmetric;
-    Equation equation(mesh, options, boundary_conditions().pressure);
-    equation.set_projection_method(Method::AssembledFullOperator);
-    compare_projection(mesh, equation, 0.3, /*accumulated=*/true);
-    check_muelu_compact_rows(*mesh, equation, /*pinned=*/false);
-    check_basis_actions(mesh, equation);
+    Equation equation(mesh, boundary_conditions().pressure);
+    Driver driver(mesh, options);
+    driver.set_projection_method(equation, Method::AssembledFullOperator);
+    compare_projection(mesh, equation, driver, 0.3, /*accumulated=*/true);
+    check_muelu_compact_rows(*mesh, driver, /*pinned=*/false);
+    check_basis_actions(mesh, driver);
 }
 
 TEST(AssembledPressureProjectionTest, BiCGStabMueLuSymmetricEliminatesGaugeAcrossSetupReuseAndRefresh)
@@ -528,47 +538,49 @@ TEST(AssembledPressureProjectionTest, BiCGStabMueLuSymmetricEliminatesGaugeAcros
     auto options = linear_options();
     options.backend = LinearSolverBackend::BiCGStab;
     options.preconditioner = LinearPreconditioner::MueLuSymmetric;
-    Equation equation(mesh, options, boundary_conditions().pressure);
-    equation.set_projection_method(Method::AssembledFullOperator);
+    Equation equation(mesh, boundary_conditions().pressure);
+    Driver driver(mesh, options);
+    driver.set_projection_method(equation, Method::AssembledFullOperator);
     fix_outlet(equation, mesh, 1, 0.0);
     const auto project = [&](double forcing)
     {
-        compare_projection(mesh, equation, forcing, /*accumulated=*/false, /*fixed_outlet=*/true);
+        compare_projection(mesh, equation, driver, forcing, /*accumulated=*/false, /*fixed_outlet=*/true);
     };
     project(0.3);
-    check_muelu_compact_rows(*mesh, equation, /*pinned=*/true);
-    check_basis_actions(mesh, equation, /*fixed_outlet=*/true);
-    EXPECT_EQ(Access::setups(equation), 1U);
+    check_muelu_compact_rows(*mesh, driver, /*pinned=*/true);
+    check_basis_actions(mesh, driver, /*fixed_outlet=*/true);
+    EXPECT_EQ(Access::setups(driver), 1U);
     project(-1.1);
-    EXPECT_EQ(Access::setups(equation), 1U);
+    EXPECT_EQ(Access::setups(driver), 1U);
 
     PlanarALEMeshMotion<Pack> motion(mesh);
     motion.begin_trial(0.81, dt);
-    equation.refresh_geometry();
+    driver.refresh_geometry(equation);
     project(0.7);
-    check_muelu_compact_rows(*mesh, equation, /*pinned=*/true);
-    check_basis_actions(mesh, equation, /*fixed_outlet=*/true);
-    EXPECT_EQ(Access::setups(equation), 2U);
+    check_muelu_compact_rows(*mesh, driver, /*pinned=*/true);
+    check_basis_actions(mesh, driver, /*fixed_outlet=*/true);
+    EXPECT_EQ(Access::setups(driver), 2U);
 
     options.preconditioner = LinearPreconditioner::ILUT;
-    equation.set_linear_solver_options(options);
+    driver.set_linear_solver_options(options);
     project(0.3);
-    EXPECT_EQ(Access::preconditioning_matrix(equation).get(), Access::assembled(equation).get());
+    EXPECT_EQ(Access::preconditioning_matrix(driver).get(), Access::assembled(driver).get());
     options.preconditioner = LinearPreconditioner::MueLuSymmetric;
-    equation.set_linear_solver_options(options);
+    driver.set_linear_solver_options(options);
     project(-1.1);
-    check_muelu_compact_rows(*mesh, equation, /*pinned=*/true);
-    EXPECT_EQ(Access::setups(equation), 4U);
+    check_muelu_compact_rows(*mesh, driver, /*pinned=*/true);
+    EXPECT_EQ(Access::setups(driver), 4U);
 }
 
 TEST(AssembledPressureProjectionTest, MovingAndRollbackRefreshValuesOnTheSameGraph)
 {
     const auto mesh = make_mesh();
     PlanarALEMeshMotion<Pack> motion(mesh);
-    Equation equation(mesh, linear_options(), boundary_conditions().pressure);
-    equation.set_projection_method(Method::AssembledFullOperator);
-    compare_projection(mesh, equation, 0.7);
-    const auto first = Access::assembled(equation);
+    Equation equation(mesh, boundary_conditions().pressure);
+    Driver driver(mesh, linear_options());
+    driver.set_projection_method(equation, Method::AssembledFullOperator);
+    compare_projection(mesh, equation, driver, 0.7);
+    const auto first = Access::assembled(driver);
     ASSERT_EQ(global_sum(*mesh, first.is_null()), 0.0);
     const auto graph = first->getCrsGraph();
     const auto map = mesh->owned_cell_map();
@@ -581,15 +593,15 @@ TEST(AssembledPressureProjectionTest, MovingAndRollbackRefreshValuesOnTheSameGra
     first->apply(probe, original);
     const auto refresh = [&](size_t builds)
     {
-        equation.refresh_geometry();
-        compare_projection(mesh, equation, 0.7);
-        check_basis_actions(mesh, equation);
-        const auto matrix = Access::assembled(equation);
+        driver.refresh_geometry(equation);
+        compare_projection(mesh, equation, driver, 0.7);
+        check_basis_actions(mesh, driver);
+        const auto matrix = Access::assembled(driver);
         ASSERT_EQ(global_sum(*mesh, matrix.is_null()), 0.0);
         EXPECT_EQ(matrix->getCrsGraph(), graph);
-        EXPECT_EQ(Access::graphs(equation), 1U);
-        EXPECT_EQ(Access::values(equation), builds);
-        EXPECT_EQ(Access::setups(equation), builds);
+        EXPECT_EQ(Access::graphs(driver), 1U);
+        EXPECT_EQ(Access::values(driver), builds);
+        EXPECT_EQ(Access::setups(driver), builds);
         matrix->apply(probe, current);
         current.update(-1.0, original, 1.0);
     };
@@ -604,71 +616,74 @@ TEST(AssembledPressureProjectionTest, MovingAndRollbackRefreshValuesOnTheSameGra
 TEST(AssembledPressureProjectionTest, FixedFluxSwitchesBetweenPhysicalAndCorrectionGradientMaps)
 {
     const auto mesh = make_mesh();
-    Equation equation(mesh, linear_options(), boundary_conditions().pressure);
-    equation.set_projection_method(Method::AssembledFullOperator);
+    Equation equation(mesh, boundary_conditions().pressure);
+    Driver driver(mesh, linear_options());
+    driver.set_projection_method(equation, Method::AssembledFullOperator);
     fix_outlet(equation, mesh, 1, 0.0);
     std::size_t expected_setups = 0;
     for (const bool accumulated : {false, true, false})
     {
         SCOPED_TRACE(accumulated);
-        compare_projection(mesh, equation, 0.7, accumulated, true);
+        compare_projection(mesh, equation, driver, 0.7, accumulated, true);
         ++expected_setups;
-        EXPECT_EQ(Access::setups(equation), expected_setups);
-        EXPECT_EQ(Access::preconditioning_matrix(equation).get(), Access::assembled(equation).get());
-        check_basis_actions(mesh, equation, true, accumulated);
+        EXPECT_EQ(Access::setups(driver), expected_setups);
+        EXPECT_EQ(Access::preconditioning_matrix(driver).get(), Access::assembled(driver).get());
+        check_basis_actions(mesh, driver, true, accumulated);
     }
-    const auto builds = Access::values(equation), graphs = Access::graphs(equation);
+    const auto builds = Access::values(driver), graphs = Access::graphs(driver);
     fix_outlet(equation, mesh, 2, 0.015);
-    compare_projection(mesh, equation, 0.7, false, true, 0.015);
-    EXPECT_EQ(Access::values(equation), builds);
-    EXPECT_EQ(Access::graphs(equation), graphs);
-    EXPECT_EQ(Access::setups(equation), expected_setups);
+    compare_projection(mesh, equation, driver, 0.7, false, true, 0.015);
+    EXPECT_EQ(Access::values(driver), builds);
+    EXPECT_EQ(Access::graphs(driver), graphs);
+    EXPECT_EQ(Access::setups(driver), expected_setups);
 }
 
 TEST(AssembledPressureProjectionTest, SwitchingPreconditionersKeepsTheCorrectedOperator)
 {
     const auto mesh = make_mesh();
     auto options = linear_options();
-    Equation equation(mesh, options, boundary_conditions().pressure);
-    equation.set_projection_method(Method::AssembledFullOperator);
-    compare_projection(mesh, equation, 0.3);
-    const auto corrected = Access::assembled(equation);
+    Equation equation(mesh, boundary_conditions().pressure);
+    Driver driver(mesh, options);
+    driver.set_projection_method(equation, Method::AssembledFullOperator);
+    compare_projection(mesh, equation, driver, 0.3);
+    const auto corrected = Access::assembled(driver);
     ASSERT_EQ(global_sum(*mesh, corrected.is_null()), 0.0);
-    EXPECT_EQ(Access::preconditioning_matrix(equation).get(), corrected.get());
+    EXPECT_EQ(Access::preconditioning_matrix(driver).get(), corrected.get());
 
     options.preconditioner = LinearPreconditioner::SymmetricGaussSeidel;
-    equation.set_linear_solver_options(options);
-    compare_projection(mesh, equation, 0.7);
-    EXPECT_EQ(Access::preconditioning_matrix(equation).get(), Access::compact(equation).get());
+    driver.set_linear_solver_options(options);
+    compare_projection(mesh, equation, driver, 0.7);
+    EXPECT_EQ(Access::preconditioning_matrix(driver).get(), Access::compact(driver).get());
 
     options.preconditioner = LinearPreconditioner::ILUT;
-    equation.set_linear_solver_options(options);
-    compare_projection(mesh, equation, -1.1);
-    EXPECT_EQ(Access::preconditioning_matrix(equation).get(), corrected.get());
-    EXPECT_EQ(Access::values(equation), 1U);
-    EXPECT_EQ(Access::setups(equation), 3U);
+    driver.set_linear_solver_options(options);
+    compare_projection(mesh, equation, driver, -1.1);
+    EXPECT_EQ(Access::preconditioning_matrix(driver).get(), corrected.get());
+    EXPECT_EQ(Access::values(driver), 1U);
+    EXPECT_EQ(Access::setups(driver), 3U);
 }
 
 TEST(AssembledPressureProjectionTest, IndependentlyRejectsAConvergedButMisScaledMatrix)
 {
     const auto mesh = make_mesh();
     const auto conditions = boundary_conditions();
-    Equation equation(mesh, linear_options(), conditions.pressure);
-    equation.set_projection_method(Method::AssembledFullOperator);
+    Equation equation(mesh, conditions.pressure);
+    Driver driver(mesh, linear_options());
+    driver.set_projection_method(equation, Method::AssembledFullOperator);
     const auto boundaries = FVM::cache_velocity_boundary_conditions<Pack>(mesh, conditions);
     Equation::field_type pressure(mesh, "pressure");
     Equation::velocity_field_type velocity(mesh, "velocity");
     const auto source = [](Local) { return 1.0; };
-    const auto baseline = equation.project(pressure, dt, rho, boundaries, velocity, source);
+    const auto baseline = driver.project(equation, pressure, dt, rho, boundaries, velocity, source);
     ASSERT_TRUE(baseline.linear_solve.converged);
     ASSERT_GT(baseline.linear_solve.rhs_norm, 0.0);
-    ASSERT_EQ(global_sum(*mesh, Access::assembled(equation).is_null()), 0.0);
-    Access::double_assembled_values(equation);
+    ASSERT_EQ(global_sum(*mesh, Access::assembled(driver).is_null()), 0.0);
+    Access::double_assembled_values(driver);
     velocity.owned_data().putScalar(0.0);
     velocity.sync_ghosts();
     try
     {
-        equation.project(pressure, dt, rho, boundaries, velocity, source);
+        driver.project(equation, pressure, dt, rho, boundaries, velocity, source);
         ADD_FAILURE() << "Krylov can solve 2*A but its solution has half the required physical correction";
     }
     catch (const std::runtime_error& error)
@@ -676,7 +691,7 @@ TEST(AssembledPressureProjectionTest, IndependentlyRejectsAConvergedButMisScaled
         EXPECT_NE(std::string_view(error.what()).find("corrected pressure residual"), std::string_view::npos)
             << error.what();
     }
-    EXPECT_EQ(Access::values(equation), 1U);
+    EXPECT_EQ(Access::values(driver), 1U);
 }
 
 TEST(AssembledPressureProjectionTest, RejectsUnsupportedGradientAndCg)
@@ -684,17 +699,20 @@ TEST(AssembledPressureProjectionTest, RejectsUnsupportedGradientAndCg)
     const auto mesh = make_mesh();
     auto options = linear_options();
     options.preconditioner = LinearPreconditioner::None;
-    Equation gauss(mesh, options, {}, FVM::CellGradientScheme::GaussLinear);
-    EXPECT_THROW(gauss.set_projection_method(Method::AssembledFullOperator), std::invalid_argument);
-    EXPECT_EQ(gauss.projection_method(), Method::Anderson);
-    Equation least_squares(mesh, options);
-    least_squares.set_projection_method(Method::AssembledFullOperator);
+    Equation gauss(mesh, {}, FVM::CellGradientScheme::GaussLinear);
+    Driver gauss_driver(mesh, options);
+    EXPECT_THROW(gauss_driver.set_projection_method(gauss, Method::AssembledFullOperator), std::invalid_argument);
+    EXPECT_EQ(gauss_driver.projection_method(), Method::Anderson);
+    Equation least_squares(mesh);
+    Driver least_squares_driver(mesh, options);
+    least_squares_driver.set_projection_method(least_squares, Method::AssembledFullOperator);
     options.backend = LinearSolverBackend::Cg;
-    EXPECT_THROW(least_squares.set_linear_solver_options(options), std::invalid_argument);
-    EXPECT_EQ(least_squares.linear_solver_options().backend, LinearSolverBackend::Gmres);
-    least_squares.set_projection_method(Method::Anderson);
-    least_squares.set_linear_solver_options(options);
-    EXPECT_THROW(least_squares.set_projection_method(Method::AssembledFullOperator), std::invalid_argument);
-    EXPECT_EQ(least_squares.projection_method(), Method::Anderson);
+    EXPECT_THROW(least_squares_driver.set_linear_solver_options(options), std::invalid_argument);
+    EXPECT_EQ(least_squares_driver.linear_solver_options().backend, LinearSolverBackend::Gmres);
+    least_squares_driver.set_projection_method(least_squares, Method::Anderson);
+    least_squares_driver.set_linear_solver_options(options);
+    EXPECT_THROW(least_squares_driver.set_projection_method(least_squares, Method::AssembledFullOperator),
+        std::invalid_argument);
+    EXPECT_EQ(least_squares_driver.projection_method(), Method::Anderson);
 }
 }

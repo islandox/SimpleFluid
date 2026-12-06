@@ -229,11 +229,11 @@ set(simplefluid_forbidden_api_patterns
     "^SimpleFluid::ReactingGasModel<.*>[ ]*::(synchronize_void_fraction|set_skip_zero_auxiliary_transport|enable_donor_hydrogen_deficit_tracking|dissolved_hydrogen|donor_hydrogen_deficit|bubble_slip_volume_flux|cumulative_hydrogen_produced|dissolved_hydrogen_inventory|global_dissolved_hydrogen_moles|global_submerged_hydrogen_moles|global_microbubble_hydrogen_moles|global_large_bubble_hydrogen_moles|cumulative_dissolved_hydrogen_outflow|global_submerged_bubble_hydrogen_moles|donor_hydrogen_deficit_tracking_enabled|cumulative_submerged_bubble_hydrogen_escaped)[(]"
     "^SimpleFluid::NOXNonlinearSolver::Impl::"
     "SimpleFluid::LiquidMassInventory<.*>[ ]*::speciesMassClosureTolerance[(]"
-    "^SimpleFluid::Reacting::(LowMachMixtureSolver|LowMachPressureEquation|ReactingMixtureCoupler)::Implementation::"
+    "^SimpleFluid::Reacting::(LowMachMixtureSolver|LowMachPressureEquation|LowMachPressureDriver|ReactingMixtureCoupler)::Implementation::"
     "^SimpleFluid::Reacting::ReactingMixtureCoupler::Trial::Data::"
     "^SimpleFluid::Reacting::LowMachMixtureSolver::(require_controller|release_controller|preview_impl|preview_planar_impl|preview_ale_with_qbmm_sources|capture_accepted_geometry|restore_accepted_after_motion|rollback_failed_planar_restore|checkpoint_state|prepare_qbmm_publication|serialize_qbmm_restart_impl|restore_qbmm_restart_impl)[(]"
     "^SimpleFluid::Reacting::LowMachMixtureSolver::SourceCorrectorExhausted::SourceCorrectorExhausted[(]"
-    "^SimpleFluid::Reacting::LowMachPressureEquation::project_impl[(]"
+    "^SimpleFluid::Reacting::LowMachPressureEquation::project[^ (]*[(]"
     "^SimpleFluid::Reacting::source_stage_detail::"
     "^SimpleFluid::Reacting::history_detail::"
     "^SimpleFluid::Reacting::low_mach_faces::"
@@ -280,7 +280,8 @@ set(simplefluid_forbidden_api_patterns
     "^SimpleFluid::SolidHeatConductionEquation<.*>[ ]*::(advance[^ (]*|prepare_advance|prepared_[^ (]*)[(]"
     "SimpleFluid::FVM::detail::PrescribedFluxResponsePlan<"
     "^SimpleFluid::CoupledPressureVelocitySolver<.*>[ ]*::prepare_numeric_generation[(]"
-    "SimpleFluid::PressureProjectionEquation<.*>[ ]*::(require_owned_cell_map|project_impl)[(]"
+    "^SimpleFluid::PressureProjectionEquation<.*>[ ]*::(require_owned_cell_map|project[^ (]*|solve|rebuild_matrix)[(]"
+    "^SimpleFluid::PressureProjectionDriver<.*>[ ]*::(require_owned_cell_map|project_impl)[(]"
     "SimpleFluid::TurbulenceModel<.*>[ ]*::State::"
     "SimpleFluid::TurbulenceModel<.*>[ ]*::(require_state|stage_effective_properties|stage_menter_eddy_viscosity|commit_effective_properties)[(]"
     "SimpleFluid::TurbulenceWallTreatment<.*>[ ]*::Evaluation::(Evaluation|check_owned_cell)[(]"
@@ -347,8 +348,6 @@ set(simplefluid_required_api_patterns
     "^SimpleFluid::MultiphysicsSolverCoupler<.*>[ ]*::set_thermal_step_participant[(]"
     "^SimpleFluid::IncompressibleIsothermalSolver<.*>[ ]*::step[(][)]$"
     "^SimpleFluid::TurbulenceModel<.*>[ ]*::advance[(]"
-    "^SimpleFluid::PressureProjectionEquation<.*>[ ]*::project[(]"
-    "^SimpleFluid::PressureProjectionEquation<.*SimpleFluid::MeshHandle<.*>[ ]*::project[(]"
     "^SimpleFluid::CoupledPressureVelocitySolver<.*>[ ]*::solve[(]"
     "^SimpleFluid::CoupledPressureVelocitySolver<.*SimpleFluid::MeshHandle<.*>[ ]*::solve[(]"
     "^SimpleFluid::VentedLumpedCavityModel::preview[(]"
@@ -633,8 +632,27 @@ simplefluid_require_reacting_api(
     "^SimpleFluid::Reacting::LowMachPressureEquation::LowMachPressureEquation[(]${simplefluid_stage3_std}shared_ptr<${simplefluid_stage3_native_mesh} const>[)]$" 2)
 simplefluid_require_reacting_api(
     "^SimpleFluid::Reacting::LowMachPressureEquation::~LowMachPressureEquation[(][)]$" 2)
+set(simplefluid_low_mach_pressure_equation "SimpleFluid::Reacting::LowMachPressureEquation")
+set(simplefluid_low_mach_pressure_driver "SimpleFluid::Reacting::LowMachPressureDriver")
+set(simplefluid_low_mach_pressure_modes)
+foreach(simplefluid_low_mach_mode IN ITEMS Closed ClosedWithEos Material KineticMaterial MaterialALE AnchoredMaterialALE)
+    list(APPEND simplefluid_low_mach_pressure_modes "${simplefluid_low_mach_pressure_equation}::${simplefluid_low_mach_mode}")
+endforeach()
+list(JOIN simplefluid_low_mach_pressure_modes ", " simplefluid_low_mach_pressure_mode_list)
+set(simplefluid_low_mach_pressure_mode
+    "${simplefluid_stage3_std}variant<${simplefluid_low_mach_pressure_mode_list}>")
+set(simplefluid_low_mach_pressure_input
+    "${simplefluid_low_mach_pressure_equation}::Input const&, ${simplefluid_low_mach_pressure_mode} const&")
 simplefluid_require_reacting_api(
-    "^SimpleFluid::Reacting::LowMachPressureEquation::project[(]${simplefluid_stage3_scalar_cell} const&, double, ${simplefluid_reacting_const_double_span}, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face}&, ${simplefluid_stage3_scalar_cell}&, ${simplefluid_stage3_vector_cell}&, SimpleFluid::LinearSolverOptions const&, double[)]$" 1)
+    "^${simplefluid_low_mach_pressure_equation}::close[(]${simplefluid_low_mach_pressure_input}, double[)] const$" 1)
+simplefluid_require_reacting_api(
+    "^${simplefluid_low_mach_pressure_equation}::recover_candidate[(]${simplefluid_low_mach_pressure_equation}::Closure const&, ${simplefluid_stage3_scalar_cell} const&, ${simplefluid_low_mach_pressure_equation}::State const&, ${simplefluid_low_mach_pressure_equation}::RecoveryScratch const&[)] const$" 1)
+simplefluid_require_reacting_api(
+    "^${simplefluid_low_mach_pressure_driver}::LowMachPressureDriver[(]${simplefluid_stage3_std}shared_ptr<${simplefluid_stage3_native_mesh} const>[)]$" 2)
+simplefluid_require_reacting_api(
+    "^${simplefluid_low_mach_pressure_driver}::~LowMachPressureDriver[(][)]$" 2)
+simplefluid_require_reacting_api(
+    "^${simplefluid_low_mach_pressure_driver}::project[(]${simplefluid_low_mach_pressure_equation} const&, ${simplefluid_low_mach_pressure_input}, ${simplefluid_low_mach_pressure_equation}::State const&, SimpleFluid::LinearSolverOptions const&, double[)]$" 1)
 
 simplefluid_require_reacting_api(
     "^SimpleFluid::Reacting::ReactingMixtureCoupler::ReactingMixtureCoupler[(]${simplefluid_stage3_std}shared_ptr<SimpleFluid::Reacting::LowMachMixtureSolver>, SimpleFluid::Reacting::ReactingMixtureOptions[)]$" 2)
@@ -698,10 +716,6 @@ simplefluid_require_reacting_api(
     "^SimpleFluid::Reacting::LowMachMixtureSolver::preview_with_sources[(]double, ${simplefluid_stage3_std}shared_ptr<SimpleFluid::Reacting::LowMachMixtureSolver::SourceStageProvider const>, ${simplefluid_stage3_controller_pointer}[)]$" 1)
 simplefluid_require_reacting_api(
     "^SimpleFluid::Reacting::ReactingMixtureCoupler::Trial::transport_snapshot[(][)] const$" 1)
-simplefluid_require_reacting_api(
-    "^SimpleFluid::Reacting::LowMachPressureEquation::project_with_eos[(]${simplefluid_stage3_scalar_cell} const&, double, ${simplefluid_reacting_const_double_span}, ${simplefluid_reacting_const_double_span}, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face}&, ${simplefluid_stage3_scalar_cell}&, ${simplefluid_stage3_vector_cell}&, SimpleFluid::LinearSolverOptions const&, double[)]$" 1)
-simplefluid_require_reacting_api(
-    "^SimpleFluid::Reacting::LowMachPressureEquation::project_material_with_eos[(]${simplefluid_stage3_scalar_cell} const&, double, ${simplefluid_reacting_const_double_span}, ${simplefluid_reacting_const_double_span}, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face}&, ${simplefluid_stage3_scalar_cell}&, ${simplefluid_stage3_vector_cell}&, SimpleFluid::LinearSolverOptions const&, double[)]$" 1)
 foreach(simplefluid_stage4_mesh_kind IN ITEMS native)
     set(simplefluid_stage4_model
         "SimpleFluid::ReactingGasModel<SimpleFluid::TpetraTypes<.*>, ${simplefluid_stage3_${simplefluid_stage4_mesh_kind}_mesh}[ ]*>")
@@ -791,10 +805,6 @@ simplefluid_require_reacting_api(
     "^SimpleFluid::Reacting::LowMachMixtureSolver::checkpoint[(]${simplefluid_native_ale_motion} const&[)] const$" 1)
 simplefluid_require_reacting_api(
     "^SimpleFluid::Reacting::LowMachMixtureSolver::restore[(]SimpleFluid::Reacting::LowMachMixtureSolver::Checkpoint const&, ${simplefluid_native_ale_motion}&, ${simplefluid_stage3_controller_pointer}[)]$" 1)
-simplefluid_require_reacting_api(
-    "^SimpleFluid::Reacting::LowMachPressureEquation::project_material_ale_with_eos[(]${simplefluid_stage3_scalar_cell} const&, double, ${simplefluid_reacting_const_double_span}, ${simplefluid_reacting_const_double_span}, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face}&, ${simplefluid_stage3_scalar_cell}&, ${simplefluid_stage3_vector_cell}&, SimpleFluid::FVM::ALEControlVolumeState const&, SimpleFluid::LinearSolverOptions const&, double[)]$" 1)
-simplefluid_require_reacting_api(
-    "^SimpleFluid::Reacting::LowMachPressureEquation::project_material_ale_with_eos[(]${simplefluid_stage3_scalar_cell} const&, double, ${simplefluid_reacting_const_double_span}, ${simplefluid_reacting_const_double_span}, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face}&, ${simplefluid_stage3_scalar_cell}&, ${simplefluid_stage3_vector_cell}&, SimpleFluid::FVM::ALEControlVolumeState const&, SimpleFluid::LinearSolverOptions const&, double, SimpleFluid::Reacting::LowMachPressureEquation::CellPressureGradient[)]$" 1)
 
 # Pressure-conditioned local thermal transfer: four pure kernels, two receipt
 # queries and the three definitions of the typed caloric-range error.
@@ -1132,26 +1142,9 @@ simplefluid_require_reacting_api(
 set(simplefluid_qbmm_transport_public_symbol_budget 1)
 simplefluid_require_reacting_api("^${qbmm_ns}ReactingMixtureCoupler::Trial::owned_phase_transport[(][)] const$" 1)
 
-# Q6's body-forced velocity correction is an explicit fixed-material projection overload.
-math(EXPR simplefluid_qbmm_transport_public_symbol_budget "${simplefluid_qbmm_transport_public_symbol_budget} + 1")
-simplefluid_require_reacting_api(
-    "^${qbmm_ns}LowMachPressureEquation::project_material_with_eos[(]${simplefluid_stage3_scalar_cell} const&, double, ${simplefluid_reacting_const_double_span}, ${simplefluid_reacting_const_double_span}, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face}&, ${simplefluid_stage3_scalar_cell}&, ${simplefluid_stage3_vector_cell}&, SimpleFluid::LinearSolverOptions const&, double, ${qbmm_ns}LowMachPressureEquation::CellPressureGradient[)]$" 1)
-# Fixed kinetic projection takes the measured material flux at its frozen carrier flux.
-math(EXPR simplefluid_qbmm_transport_public_symbol_budget "${simplefluid_qbmm_transport_public_symbol_budget} + 1")
-simplefluid_require_reacting_api(
-    "^${qbmm_ns}LowMachPressureEquation::project_kinetic_material_with_eos[(]${simplefluid_stage3_scalar_cell} const&, double, ${simplefluid_reacting_const_double_span}, ${simplefluid_reacting_const_double_span}, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face}&, ${simplefluid_stage3_scalar_cell}&, ${simplefluid_stage3_vector_cell}&, SimpleFluid::LinearSolverOptions const&, double[)]$" 1)
-# Q8b adds the cell-gradient policy to fixed anchored projection.
-math(EXPR simplefluid_qbmm_transport_public_symbol_budget "${simplefluid_qbmm_transport_public_symbol_budget} + 1")
-simplefluid_require_reacting_api(
-    "^${qbmm_ns}LowMachPressureEquation::project_kinetic_material_with_eos[(]${simplefluid_stage3_scalar_cell} const&, double, ${simplefluid_reacting_const_double_span}, ${simplefluid_reacting_const_double_span}, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face}&, ${simplefluid_stage3_scalar_cell}&, ${simplefluid_stage3_vector_cell}&, SimpleFluid::LinearSolverOptions const&, double, ${qbmm_ns}LowMachPressureEquation::CellPressureGradient[)]$" 1)
-
-# Moving linear transport projects the relative material anchor with absolute carrier rates.
-math(EXPR simplefluid_qbmm_transport_public_symbol_budget "${simplefluid_qbmm_transport_public_symbol_budget} + 1")
-simplefluid_require_reacting_api(
-    "^${qbmm_ns}LowMachPressureEquation::project_anchored_material_ale_with_eos[(]${simplefluid_stage3_scalar_cell} const&, double, ${simplefluid_reacting_const_double_span}, ${simplefluid_reacting_const_double_span}, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face}&, ${simplefluid_stage3_scalar_cell}&, ${simplefluid_stage3_vector_cell}&, SimpleFluid::FVM::ALEControlVolumeState const&, SimpleFluid::LinearSolverOptions const&, double, ${qbmm_ns}LowMachPressureEquation::CellPressureGradient[)]$" 1)
-math(EXPR simplefluid_qbmm_transport_public_symbol_budget "${simplefluid_qbmm_transport_public_symbol_budget} + 1")
-simplefluid_require_reacting_api(
-    "^${qbmm_ns}LowMachPressureEquation::project_anchored_material_ale_with_eos[(]${simplefluid_stage3_scalar_cell} const&, double, ${simplefluid_reacting_const_double_span}, ${simplefluid_reacting_const_double_span}, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face} const&, ${simplefluid_stage3_scalar_face}&, ${simplefluid_stage3_scalar_cell}&, ${simplefluid_stage3_vector_cell}&, SimpleFluid::FVM::ALEControlVolumeState const&, SimpleFluid::LinearSolverOptions const&, double[)]$" 1)
+# Keep the fixed allowance for the five historical QBMM projection
+# signatures. Phase 2B checks the typed alternatives at the driver seam.
+math(EXPR simplefluid_qbmm_transport_public_symbol_budget "${simplefluid_qbmm_transport_public_symbol_budget} + 5")
 
 # Q5 accepted and trial reporting entry points on the native flow and its controller.
 set(simplefluid_qbmm_report_public_symbol_budget 4)
@@ -1271,7 +1264,7 @@ foreach(simplefluid_exact_mesh_specialization_pattern
     # Geometry refresh, continuity-target projection/assembly, and fixed-flux
     # control remain public for the native mesh specialization.
     foreach(simplefluid_geometry_equation
-            IN ITEMS IncompressibleMomentumEquation PressureProjectionEquation TemperatureDiffusionEquation
+            IN ITEMS IncompressibleMomentumEquation TemperatureDiffusionEquation
                      ReactingGasModel ScalarVoidFractionModel)
         simplefluid_require_exact_api(
             "^SimpleFluid::${simplefluid_geometry_equation}<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*::refresh_geometry[(][)]$"
@@ -1286,9 +1279,6 @@ foreach(simplefluid_exact_mesh_specialization_pattern
             "^SimpleFluid::${simplefluid_geometry_equation}<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*::refresh_geometry[(].*shared_ptr<SimpleFluid::FVM::TransportGeometryCache<${simplefluid_exact_mesh_specialization_pattern}[ ]*::SharedGeometry const>[)]$"
             1)
     endforeach()
-    simplefluid_require_exact_api(
-        "^SimpleFluid::PressureProjectionEquation<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*::project[(].*SimpleFluid::VolumeContinuityTarget<.*> const&[)]$"
-        2)
     simplefluid_require_exact_api(
         "^SimpleFluid::CoupledPressureVelocitySolver<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*::assemble[(].*SimpleFluid::VolumeContinuityTarget<.*> const&.*SimpleFluid::FVM::ALEControlVolumeState const[*][)] const$"
         3)
@@ -1358,16 +1348,69 @@ simplefluid_require_exact_api(
 simplefluid_require_exact_api(
     "^SimpleFluid::PlanarFreeSurfaceModel::restore[(]SimpleFluid::PlanarFreeSurfaceModel::StateSnapshot const&[)]$" 1)
 
-# Intentional private test seam: testPhysicalEquations calls these two member
-# overloads from a separate executable, so the explicit MeshHandle
-# instantiation must remain dynamically linkable. Keep exactly two exports;
-# do not treat this as permission to export other private equation helpers.
+# Native projection keeps the accumulated and correction-only endpoints
+# distinct. Anchor both explicit-target signatures and both historical
+# zero-target signatures. The source overload remains separately callable.
+# Pack and mesh patterns stop at argument references so the one-pressure
+# anchors cannot also match the two-pressure overloads.
+set(simplefluid_projection_pack "SimpleFluid::TpetraTypes<[^()&]*>")
+set(simplefluid_projection_mesh "SimpleFluid::MeshHandle<${simplefluid_projection_pack}[ ]*>")
+set(simplefluid_projection_equation
+    "SimpleFluid::PressureProjectionEquation<${simplefluid_projection_pack}, ${simplefluid_projection_mesh}[ ]*>")
+set(simplefluid_projection_driver
+    "SimpleFluid::PressureProjectionDriver<${simplefluid_projection_pack}, ${simplefluid_projection_mesh}[ ]*>")
+set(simplefluid_projection_bc
+    "SimpleFluid::FVM::FieldStoredVelocityBoundaryCache<${simplefluid_projection_pack}, ${simplefluid_projection_mesh}[ ]*>")
+set(simplefluid_projection_target
+    "SimpleFluid::VolumeContinuityTarget<${simplefluid_projection_pack}, ${simplefluid_projection_mesh}[ ]*>")
+set(simplefluid_projection_scalar_cell
+    "SimpleFluid::FieldStored<SimpleFluid::Field<double, SimpleFluid::CellLocation>, ${simplefluid_projection_pack}, ${simplefluid_projection_mesh}[ ]*>")
+set(simplefluid_projection_vector_cell
+    "SimpleFluid::FieldStored<SimpleFluid::Field<SimpleFluid::vec3<double>, SimpleFluid::CellLocation>, ${simplefluid_projection_pack}, ${simplefluid_projection_mesh}[ ]*>")
+set(simplefluid_projection_scalar_face
+    "SimpleFluid::FieldStored<SimpleFluid::Field<double, SimpleFluid::FaceLocation>, ${simplefluid_projection_pack}, ${simplefluid_projection_mesh}[ ]*>")
+set(simplefluid_prepared_projection "${simplefluid_projection_equation}::PreparedProjection")
+set(simplefluid_projection_vector "Tpetra::Vector<double, int, long long, [^()&]*>")
+set(simplefluid_projection_operator "Tpetra::Operator<double, int, long long, [^()&]*>")
 simplefluid_require_exact_api(
-    "^SimpleFluid::PressureProjectionEquation<.*SimpleFluid::MeshHandle<.*>[ ]*::project_reusing_cached_predictor[(].*, ${simplefluid_stage3_vector_cell}&[)]$"
-    1)
+    "^${simplefluid_projection_equation}::prepare_projection[(]double, double, ${simplefluid_projection_bc} const&, ${simplefluid_projection_target} const&, bool, bool, ${simplefluid_stage3_std}optional<long long>[)] const$" 1)
 simplefluid_require_exact_api(
-    "^SimpleFluid::PressureProjectionEquation<.*SimpleFluid::MeshHandle<.*>[ ]*::project_reusing_cached_predictor[(].*, SimpleFluid::VolumeContinuityTarget<.*> const&[)]$"
-    1)
+    "^${simplefluid_projection_equation}::apply_non_orthogonal_correction[(]${simplefluid_prepared_projection} const&, ${simplefluid_projection_scalar_cell}&, ${simplefluid_projection_vector}&[)] const$" 1)
+simplefluid_require_exact_api(
+    "^${simplefluid_projection_equation}::evaluate_full_defect[(]${simplefluid_prepared_projection} const&, ${simplefluid_projection_operator} const&, ${simplefluid_projection_vector} const&, ${simplefluid_projection_scalar_cell}&, ${simplefluid_projection_vector}&, ${simplefluid_projection_vector}&[)] const$" 1)
+simplefluid_require_exact_api(
+    "^${simplefluid_projection_equation}::recover_candidate[(]${simplefluid_prepared_projection} const&, ${simplefluid_projection_scalar_cell}&, ${simplefluid_projection_vector_cell}&, ${simplefluid_projection_scalar_cell}[*], ${simplefluid_projection_scalar_face}&[)] const$" 1)
+set(simplefluid_projection_inputs
+    "double, double, ${simplefluid_projection_bc} const&, ${simplefluid_projection_vector_cell}&")
+set(simplefluid_projection_single "${simplefluid_projection_equation} const&, ${simplefluid_projection_scalar_cell}&")
+set(simplefluid_projection_accumulated "${simplefluid_projection_single}, ${simplefluid_projection_scalar_cell}&")
+simplefluid_require_exact_api("^${simplefluid_projection_driver}::project[(]" 5)
+foreach(simplefluid_projection_fields IN ITEMS "${simplefluid_projection_single}" "${simplefluid_projection_accumulated}")
+    simplefluid_require_exact_api(
+        "^${simplefluid_projection_driver}::project[(]${simplefluid_projection_fields}, ${simplefluid_projection_inputs}[)]$" 1)
+    simplefluid_require_exact_api(
+        "^${simplefluid_projection_driver}::project[(]${simplefluid_projection_fields}, ${simplefluid_projection_inputs}, ${simplefluid_projection_target} const&[)]$" 1)
+endforeach()
+simplefluid_require_exact_api(
+    "^${simplefluid_projection_driver}::project[(]${simplefluid_projection_single}, ${simplefluid_projection_inputs}, ${simplefluid_stage3_std}function<double [(]int[)]> const&[)]$" 1)
+
+# The two private replay methods remain linkable to the test-only accessor.
+simplefluid_require_exact_api(
+    "^${simplefluid_projection_driver}::project_reusing_cached_predictor[(]${simplefluid_projection_accumulated}, ${simplefluid_projection_inputs}[)]$" 1)
+simplefluid_require_exact_api(
+    "^${simplefluid_projection_driver}::project_reusing_cached_predictor[(]${simplefluid_projection_accumulated}, ${simplefluid_projection_inputs}, ${simplefluid_projection_target} const&[)]$" 1)
+simplefluid_require_exact_api(
+    "^${simplefluid_projection_driver}::PressureProjectionDriver[(]${simplefluid_stage3_std}shared_ptr<${simplefluid_projection_mesh} const>, SimpleFluid::LinearSolverOptions[)]$" 2)
+simplefluid_require_exact_api(
+    "^${simplefluid_projection_driver}::set_projection_method[(]${simplefluid_projection_equation} const&, SimpleFluid::PressureProjectionMethod[)]$" 1)
+simplefluid_require_exact_api(
+    "^${simplefluid_projection_driver}::set_linear_solver_options[(]SimpleFluid::LinearSolverOptions[)]$" 1)
+simplefluid_require_exact_api(
+    "^${simplefluid_projection_driver}::refresh_geometry[(]${simplefluid_projection_equation} const&[)]$" 1)
+simplefluid_require_exact_api(
+    "^${simplefluid_projection_driver}::rebuild_matrix[(]${simplefluid_projection_equation} const&[)] const$" 1)
+simplefluid_require_exact_api(
+    "^${simplefluid_projection_driver}::solve[(]${simplefluid_projection_scalar_cell}&[)]$" 1)
 
 set(simplefluid_missing_exact_api_patterns)
 list(LENGTH simplefluid_required_exact_api_patterns
