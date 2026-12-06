@@ -4,11 +4,12 @@
 #pragma once
 #include "equations/LowMachPressureEquation.hh"
 #include "equations/PressureConditionedThermal.hh"
+#include "equations/ReactionMechanism.hh"
 #include "MoM/QbmmCapillaryThermodynamics.hh"
 #include "MoM/QbmmPopulationEvents.hh"
 #include "MoM/QbmmPopulationSchema.hh"
-#include "equations/ReactingThermodynamics.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
+#include "materials/PhaseThermodynamics.hh"
 #include "solvers/QbmmModelOptions.hh"
 #include "utils/export_helper.hh"
 #include <array>

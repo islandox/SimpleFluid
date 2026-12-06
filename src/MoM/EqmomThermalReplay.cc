@@ -5,7 +5,7 @@
 #include "MoM/details/EqmomOverlap.hh"
 #include "MoM/details/EqmomSourceReceipts.hh"
 
-#include "equations/PressureConditionedThermal.hh"
+#include "materials/PartialMolarEnthalpy.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <algorithm>

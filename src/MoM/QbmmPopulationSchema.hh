@@ -5,7 +5,7 @@
 
 #include "MoM/QbmmConstitutiveLaws.hh"
 #include "MoM/quadratures/QbmmMoments.hh"
-#include "equations/ReactionMechanism.hh"
+#include "materials/SpeciesState.hh"
 
 #include <algorithm>
 #include <cstdint>

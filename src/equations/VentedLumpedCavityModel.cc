@@ -1,5 +1,6 @@
 #include "equations/VentedLumpedCavityModel.hh"
 #include "equations/ConvectionBoundary.hh"
+#include "materials/GasInventoryProperties.hh"
 
 #include <cmath>
 #include <algorithm>
@@ -35,18 +36,22 @@ void VentedLumpedCavityModel::set_state(VentedLumpedCavityState state)
     if (!positive(state.volume) || !positive(state.temperature) ||
         state.temperature < d_options.minimum_temperature || state.temperature > d_options.maximum_temperature)
         throw std::invalid_argument("Vented cavity state lies outside its physical temperature/volume range.");
-    if (!positive(finite(d_options.ambient_pressure * state.volume / d_options.dry_air_gas_constant / state.temperature)))
+    if (!positive(finite(gas_inventory_detail::vented_dry_air_mass(d_options.ambient_pressure, state.volume,
+        d_options.dry_air_gas_constant, state.temperature))))
         throw std::invalid_argument("Vented cavity requires a representable positive dry-air mass.");
-    finite(d_options.ambient_pressure * state.volume * d_options.dry_air_cp / d_options.dry_air_gas_constant);
+    finite(gas_inventory_detail::vented_dry_air_enthalpy(d_options.ambient_pressure, state.volume,
+        d_options.dry_air_cp, d_options.dry_air_gas_constant));
     d_state = state;
 }
 real_t VentedLumpedCavityModel::dry_air_mass() const
 {
-    return d_options.ambient_pressure * d_state.volume / d_options.dry_air_gas_constant / d_state.temperature;
+    return gas_inventory_detail::vented_dry_air_mass(d_options.ambient_pressure, d_state.volume,
+        d_options.dry_air_gas_constant, d_state.temperature);
 }
 real_t VentedLumpedCavityModel::enthalpy() const
 {
-    return d_options.ambient_pressure * d_state.volume * d_options.dry_air_cp / d_options.dry_air_gas_constant;
+    return gas_inventory_detail::vented_dry_air_enthalpy(d_options.ambient_pressure, d_state.volume,
+        d_options.dry_air_cp, d_options.dry_air_gas_constant);
 }
 real_t VentedLumpedCavityModel::internal_energy() const { return enthalpy() - pressure() * d_state.volume; }
 

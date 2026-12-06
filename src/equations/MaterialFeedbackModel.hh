@@ -16,11 +16,11 @@
 #include "dataclass/DatabaseOptionReader.hh"
 #include "equations/BoussinesqModel.hh"
 #include "fields/MeshFieldTraits.hh"
+#include "materials/BoussinesqProperties.hh"
 
 #include <Teuchos_CommHelpers.hpp>
 
 #include <algorithm>
-#include <cmath>
 #include <map>
 #include <stdexcept>
 #include <string>
@@ -28,42 +28,6 @@
 
 namespace SimpleFluid
 {
-
-/**
- * @brief Density update modes for thermal and void feedback.
- */
-enum class DensityFeedbackMode
-{
-    Constant,                  ///< Preserve the reference density.
-    BoussinesqTemperatureOnly, ///< Apply temperature-dependent liquid density.
-    BoussinesqVoid,            ///< Blend Boussinesq liquid and gas densities.
-    Mixture                    ///< Blend constant liquid and gas densities.
-};
-
-/**
- * @brief Dynamic-viscosity update modes.
- */
-enum class ViscosityFeedbackMode
-{
-    Constant ///< Preserve the reference dynamic viscosity.
-};
-
-/**
- * @brief Runtime controls for material-property feedback.
- */
-struct MaterialFeedbackOptions
-{
-    DensityFeedbackMode density_mode = DensityFeedbackMode::Constant;
-    ViscosityFeedbackMode viscosity_mode = ViscosityFeedbackMode::Constant;
-    real_t reference_density = 1.0;
-    real_t liquid_density = 1.0; ///< Constant liquid density for mixture mode.
-    real_t gas_density = 1.0; ///< Gas density used by void-aware modes.
-    real_t reference_temperature = 0.0;
-    real_t thermal_expansion = 0.0;
-    real_t reference_dynamic_viscosity = 1.0;
-    real_t min_density = 1.0e-12; ///< Positive density floor.
-    real_t min_viscosity = 0.0; ///< Non-negative viscosity floor.
-};
 
 /**
  * @brief Parse a database density-feedback mode string.
@@ -102,47 +66,6 @@ inline ViscosityFeedbackMode parse_viscosity_feedback_mode(
 }
 
 /**
- * @brief Validate material-feedback constants and floors.
- *
- * @param options Candidate feedback configuration.
- */
-inline void validate_material_feedback_options(
-    const MaterialFeedbackOptions& options)
-{
-    const real_t values[] = {
-        options.reference_density,
-        options.liquid_density,
-        options.gas_density,
-        options.reference_temperature,
-        options.thermal_expansion,
-        options.reference_dynamic_viscosity,
-        options.min_density,
-        options.min_viscosity};
-    for (const auto value : values)
-    {
-        if (!std::isfinite(value))
-        {
-            throw std::invalid_argument(
-                "Material feedback options must be finite.");
-        }
-    }
-    if (options.reference_density <= 0.0
-        || options.liquid_density <= 0.0
-        || options.gas_density <= 0.0
-        || options.min_density <= 0.0)
-    {
-        throw std::invalid_argument(
-            "Material feedback density values must be positive.");
-    }
-    if (options.reference_dynamic_viscosity < 0.0
-        || options.min_viscosity < 0.0)
-    {
-        throw std::invalid_argument(
-            "Material feedback viscosity values cannot be negative.");
-    }
-}
-
-/**
  * @brief Parse material-feedback options from model, time, and database state.
  *
  * @param database Database containing optional feedback keys.
@@ -166,8 +89,8 @@ inline MaterialFeedbackOptions material_feedback_options_from_database(
     options.thermal_expansion = time_options.thermal_expansion;
     options.reference_dynamic_viscosity =
         model_options.dynamic_viscosity.value_or(
-            model_options.reference_density
-          * time_options.kinematic_viscosity);
+            boussinesq_properties::dynamic_viscosity(
+                model_options.reference_density, time_options.kinematic_viscosity));
     options.density_mode = parse_density_feedback_mode(
         reader.value_or<std::string>(
             "density_feedback_model", "constant"));
@@ -272,30 +195,7 @@ public:
      */
     [[nodiscard]] scalar_type pure_liquid_density(scalar_type temperature) const
     {
-        if (!std::isfinite(temperature))
-        {
-            throw std::invalid_argument("Pure-liquid density requires a finite temperature.");
-        }
-
-        scalar_type density = d_options.reference_density;
-        switch (d_options.density_mode)
-        {
-            case DensityFeedbackMode::Constant:
-                density = d_options.reference_density;
-                break;
-            case DensityFeedbackMode::BoussinesqTemperatureOnly:
-            case DensityFeedbackMode::BoussinesqVoid:
-                density = boussinesq_liquid_density(temperature);
-                break;
-            case DensityFeedbackMode::Mixture:
-                density = d_options.liquid_density;
-                break;
-        }
-        if (!std::isfinite(density) || density <= scalar_type{})
-        {
-            throw std::runtime_error("Pure-liquid density is non-positive or non-finite.");
-        }
-        return density;
+        return boussinesq_properties::pure_liquid_density(d_options, temperature);
     }
 
     /**
@@ -395,8 +295,7 @@ public:
                     const auto density = std::max(
                         density_value(context, cell_lid, alpha),
                         d_options.min_density);
-                    const auto viscosity = std::max(
-                        viscosity_value(), d_options.min_viscosity);
+                    const auto viscosity = boussinesq_properties::constant_viscosity(d_options);
                     d_density_feedback.set_owned_value(cell_lid, density);
                     d_viscosity_feedback.set_owned_value(cell_lid, viscosity);
                     material.density.set_owned_value(cell_lid, density);
@@ -430,28 +329,13 @@ private:
             case DensityFeedbackMode::BoussinesqVoid:
             {
                 const auto liquid = pure_liquid_density(context.temperature.value(cell_lid));
-                return liquid * (1.0 - alpha)
-                     + d_options.gas_density * alpha;
+                return boussinesq_properties::void_weighted_density(liquid, d_options.gas_density, alpha);
             }
             case DensityFeedbackMode::Mixture:
-                return d_options.liquid_density * (1.0 - alpha)
-                     + d_options.gas_density * alpha;
+                return boussinesq_properties::void_weighted_density(
+                    d_options.liquid_density, d_options.gas_density, alpha);
         }
         return d_options.reference_density;
-    }
-
-    scalar_type boussinesq_liquid_density(
-        scalar_type temperature) const
-    {
-        return d_options.reference_density
-             * (1.0 - d_options.thermal_expansion
-                      * (temperature
-                         - d_options.reference_temperature));
-    }
-
-    scalar_type viscosity_value() const
-    {
-        return d_options.reference_dynamic_viscosity;
     }
 
     SP<const mesh_type> d_mesh;

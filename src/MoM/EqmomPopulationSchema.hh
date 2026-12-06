@@ -3,7 +3,7 @@
  */
 #pragma once
 
-#include "equations/ReactionMechanism.hh"
+#include "materials/SpeciesState.hh"
 #include "MoM/quadratures/details/EqmomCoordinateArithmetic.hh"
 
 #include <array>
@@ -11,6 +11,7 @@
 #include <cstddef>
 #include <initializer_list>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <stdexcept>

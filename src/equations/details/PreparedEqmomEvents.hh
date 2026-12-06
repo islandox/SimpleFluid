@@ -1,8 +1,9 @@
 #pragma once
 
 #include "equations/BoussinesqEqmomOptions.hh"
+#include "equations/ReactionMechanism.hh"
 #include "equations/ReactingGasProperties.hh"
-#include "equations/ReactingThermodynamics.hh"
+#include "materials/MixtureThermodynamics.hh"
 
 namespace SimpleFluid::Reacting::eqmom_source_detail
 {

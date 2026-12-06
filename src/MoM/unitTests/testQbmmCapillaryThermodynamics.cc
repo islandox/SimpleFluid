@@ -4,7 +4,7 @@
 #include "MoM/QbmmCapillaryThermodynamics.hh"
 
 #include "MoM/QbmmPopulationSchema.hh"
-#include "equations/ReactingThermodynamics.hh"
+#include "materials/PhaseThermodynamics.hh"
 
 #include <gtest/gtest.h>
 

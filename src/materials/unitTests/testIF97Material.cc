@@ -4,7 +4,7 @@
 #include "geometry/MeshHandle.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
-#include "materials/IF97Material.hh"
+#include "equations/IF97Material.hh"
 #include "utils/testing_environment.hh"
 
 #include <gtest/gtest.h>

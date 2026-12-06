@@ -70,7 +70,7 @@ a single coefficient as the nonlinear IF97 equation of state.
 
 ## Material fields and solver integration
 
-`materials/IF97Material.hh` provides initial `BoussinesqModelOptions` and an
+`equations/IF97Material.hh` provides initial `BoussinesqModelOptions` and an
 isobaric, pure-liquid callback. Link both `SimpleFluid::IF97` and
 `SimpleFluid::Equations` when using this adapter.
 

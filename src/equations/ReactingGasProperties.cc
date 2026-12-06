@@ -74,6 +74,12 @@ void require_history(const ReactingGasOptions& options)
 
 } // namespace
 
+real_t BubbleGasPhysics::surface_tension(const ReactingGasOptions& options, real_t temperature_kelvin)
+{
+    return gas_liquid_properties::positive_surface_tension(
+        options.surface_tension_mode, options.surface_tension, options.surface_tension_correlation, temperature_kelvin);
+}
+
 ReactingGasOptions reacting_gas_options_from_database(const Database& database)
 {
     // Flat configuration has no chemistry catalog/provider factory. Enabling it

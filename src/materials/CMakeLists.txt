@@ -4,6 +4,18 @@ add_library(SimpleFluid::Materials ALIAS SimpleFluidMaterials)
 target_include_directories(SimpleFluidMaterials INTERFACE "${PROJECT_SOURCE_DIR}/src")
 target_compile_features(SimpleFluidMaterials INTERFACE cxx_std_20)
 
+set(SIMPLEFLUID_MATERIALS_SOURCES
+    SpeciesState.cc
+    MixtureThermodynamics.cc
+    PhaseThermodynamics.cc
+    SurfaceTensionLaw.cc
+    GasLiquidProperties.cc
+    GasInventoryProperties.cc
+)
+simplefluid_absolute_sources(SIMPLEFLUID_MATERIALS_SOURCES)
+simplefluid_debug_symbols_sources("MATERIALS;SOLVERS" ${SIMPLEFLUID_MATERIALS_SOURCES})
+set(SIMPLEFLUID_MATERIALS_SOURCES "${SIMPLEFLUID_MATERIALS_SOURCES}" PARENT_SCOPE)
+
 if(NOT SIMPLEFLUID_ENABLE_IF97)
     return()
 endif()

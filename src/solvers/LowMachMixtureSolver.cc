@@ -46,29 +46,8 @@ namespace low_mach_detail
 double effective_mixture_viscosity(const Solver::Options& options, std::span<const PhaseThermalState> phases,
     std::span<const double> volumes, bool inviscid_required, std::span<const double> recovered_viscosities)
 {
-    double viscosity = 0;
-    if (options.mixture_dynamic_viscosity)
-        viscosity = options.mixture_dynamic_viscosity(phases, volumes);
-    else
-    {
-        size_t populated = 0;
-        for (size_t a = 0; a < phases.size(); ++a)
-            if (volumes[a] > 0)
-            {
-                const auto& phase = phases[a];
-                const double phase_viscosity =
-                    recovered_viscosities.empty()
-                        ? phase.thermodynamics->evaluate(phase.temperature, phase.absolute_pressure, fractions(phase))
-                              .dynamic_viscosity
-                        : recovered_viscosities[a];
-                if (++populated == 1)
-                    viscosity = phase_viscosity;
-                else
-                    check(phase_viscosity == 0 && viscosity == 0,
-                        "Multiphase viscous flow requires a supplied mixture-viscosity closure.");
-            }
-    }
-    check(std::isfinite(viscosity) && viscosity >= 0, "Invalid supplied mixture viscosity.");
+    const double viscosity = mixture_transport_detail::dynamic_viscosity(
+        phases, volumes, options.mixture_dynamic_viscosity, recovered_viscosities);
     if (inviscid_required)
         check(viscosity == 0., "Prescribed closed ALE requires an inviscid/slip wall policy.");
     return viscosity;

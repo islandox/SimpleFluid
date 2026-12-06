@@ -5,10 +5,10 @@
 #include "MoM/EqmomJoinTransfers.hh"
 #include "MoM/quadratures/EqmomSourceMeasure.hh"
 #include "MoM/EqmomThermalReplay.hh"
-#include "equations/PressureConditionedThermal.hh"
 #include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
 #include "MoM/details/EqmomSourceReceipts.hh"
 #include "MoM/unitTests/EqmomCoordinateFixtures.hh"
+#include "materials/PartialMolarEnthalpy.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <gtest/gtest.h>

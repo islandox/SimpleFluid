@@ -4,6 +4,7 @@
 #pragma once
 #include "utils/export_helper.hh"
 #include "equations/BubblePopulationKinetics.hh"
+#include "materials/ReferenceVolumeProperties.hh"
 
 #include <functional>
 #include <memory>
@@ -11,19 +12,6 @@
 
 namespace SimpleFluid::Reacting
 {
-/** This is a scalar-volume approximation, not a mixture EOS or phase-U owner.
- * Additive gas molar volumes are supplied in catalog order. Forbidden gas species
- * have zero entries. The liquid reference density and thermal rho_ref/cp are fixed.
- * Carried sensible enthalpy remains a trace; only declared heat below debits cp*T.
- */
-struct BoussReferenceVolume
-{
-    std::string identity;
-    std::uint64_t revision = 0, schemaFingerprint = 0;
-    double liquidDensity = 0, thermalDensity = 0, heatCapacity = 0;
-    std::vector<double> gasMolarVolumes; ///< m3/mol, independent of temperature and pressure.
-};
-
 /** Requests, unlike actual ReactionSourceInput extents, explicitly authorize
  * ordered capacity admission in the returned order, with joint donor reservation
  * across all requests and vapor (no admitted incoming credit). Only forward,

@@ -6,10 +6,14 @@
 #include "MoM/quadratures/EqmomBetaReduction.hh"
 #include "MoM/EqmomPopulationEvents.hh"
 
+#include <functional>
+#include <memory>
 #include <optional>
 
 namespace SimpleFluid::Reacting
 {
+struct ReactionContext;
+
 struct BoussinesqEqmomOptions
 {
     /** Sizes and coordinates of all transported segment blocks. Mass boundaries are in kg. */
