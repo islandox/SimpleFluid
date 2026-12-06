@@ -836,7 +836,7 @@ template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALES
                                 });
                         }
                     }
-                    gas.advance(d_solver.d_time + time_step, time_step,
+                    coupler.d_reacting_gas_transport_driver->advance(d_solver.d_time + time_step, time_step,
                         typed ? *thermal_guess : d_solver.temperature(), d_solver.pressure(), d_solver.velocity(),
                         *coupler.d_mesh_relative_face_flux, d_solver.stored_material_properties(), &*coupler.d_active_ale,
                         coupler.d_free_surface_options.gravity_axis);

@@ -5,6 +5,7 @@
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "geometry/mesh/SemiStructuredXY_Z.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
+#include "solvers/ReactingGasTransportDriver.hh"
 #include "utils/testing_environment.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
@@ -148,6 +149,7 @@ struct FieldFixture
     S::SP<Mesh> grid;
     Chemistry chemistry;
     Model model;
+    S::ReactingGasTransportDriver<Pack, Mesh> driver{model};
     Model::field_type temperature, pressure;
     Model::velocity_field_type velocity;
     Model::face_flux_field_type relative_flux;
@@ -161,7 +163,7 @@ struct FieldFixture
     }
     void advance(double dt, const S::FVM::ALEControlVolumeState* ale = nullptr)
     {
-        model.advance(dt, dt, temperature, pressure, velocity, relative_flux, material, ale);
+        driver.advance(dt, dt, temperature, pressure, velocity, relative_flux, material, ale);
     }
     void expect_source(double dt) const
     {

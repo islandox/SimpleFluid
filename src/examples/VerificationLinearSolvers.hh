@@ -61,11 +61,11 @@ struct LinearSolverControls
         print("pressure", pressure);
     }
 
-    template<class GasModel> void apply_gas(GasModel& model) const
+    template<class GasTransportDriver> void apply_gas(GasTransportDriver& driver) const
     {
-        auto options = model.transport_linear_solver_options();
+        auto options = driver.transport_linear_solver_options();
         apply_transport(options);
-        model.set_transport_linear_solver_options(options);
+        driver.set_transport_linear_solver_options(options);
         print("gas", options);
     }
 

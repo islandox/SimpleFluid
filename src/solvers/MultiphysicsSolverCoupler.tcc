@@ -598,7 +598,11 @@ auto MultiphysicsSolverCoupler<Pack>::configure_reacting_gas(const ReactingGasOp
     else
         ensure_scalar_void_fraction_model();
     if (!d_reacting_gas_model)
-        d_reacting_gas_model = std::make_unique<reacting_gas_model_type>(d_solver->d_mesh, options);
+    {
+        auto model = std::make_unique<reacting_gas_model_type>(d_solver->d_mesh, options);
+        d_reacting_gas_transport_driver.emplace(*model);
+        d_reacting_gas_model = std::move(model);
+    }
     else
         d_reacting_gas_model->configure(options);
     if (options.mode == ReactingGasMode::Species && d_solver->d_primary_fields_initialized)
@@ -660,6 +664,7 @@ template<TpetraTypePack Pack> bool MultiphysicsSolverCoupler<Pack>::remove_react
     {
         remove_free_surface_model();
     }
+    d_reacting_gas_transport_driver.reset();
     d_reacting_gas_model.reset();
     return true;
 }
@@ -686,6 +691,19 @@ template<TpetraTypePack Pack>
 auto MultiphysicsSolverCoupler<Pack>::find_reacting_gas_model() const noexcept -> const reacting_gas_model_type*
 {
     return d_reacting_gas_model.get();
+}
+
+template<TpetraTypePack Pack>
+auto MultiphysicsSolverCoupler<Pack>::find_reacting_gas_transport_driver() noexcept -> reacting_gas_transport_driver_type*
+{
+    return d_reacting_gas_transport_driver ? &*d_reacting_gas_transport_driver : nullptr;
+}
+
+template<TpetraTypePack Pack>
+auto MultiphysicsSolverCoupler<Pack>::find_reacting_gas_transport_driver() const noexcept
+    -> const reacting_gas_transport_driver_type*
+{
+    return d_reacting_gas_transport_driver ? &*d_reacting_gas_transport_driver : nullptr;
 }
 
 /**
@@ -3064,7 +3082,7 @@ bool MultiphysicsSolverCoupler<Pack>::advance_pre_temperature_models(scalar_type
                         d_reacting_gas_model->species_event_receipt(), d_solver->d_time);
                 });
         const auto gas_timing = d_solver->d_solver_timings.scope(SolverPhase::Gas);
-        d_reacting_gas_model->advance(d_solver->d_time + time_step, time_step, d_solver->temperature(),
+        d_reacting_gas_transport_driver->advance(d_solver->d_time + time_step, time_step, d_solver->temperature(),
             d_solver->pressure(), d_solver->velocity(), d_solver->projected_face_fluxes(),
             d_solver->stored_material_properties());
     }
@@ -3108,7 +3126,7 @@ void MultiphysicsSolverCoupler<Pack>::advance_post_temperature_models(
     {
         {
             const auto gas_timing = d_solver->d_solver_timings.scope(SolverPhase::Gas);
-            d_reacting_gas_model->advance(d_solver->d_time + time_step, time_step, d_solver->temperature(),
+            d_reacting_gas_transport_driver->advance(d_solver->d_time + time_step, time_step, d_solver->temperature(),
                 d_solver->pressure(), d_solver->velocity(), d_solver->projected_face_fluxes(),
                 d_solver->stored_material_properties());
         }

@@ -5,6 +5,7 @@
 #include "equations/ReactingGasModel.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
+#include "solvers/ReactingGasTransportDriver.hh"
 #include "utils/testing_environment.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <gtest/gtest.h>
@@ -30,6 +31,7 @@ struct Fixture
     std::shared_ptr<const R::SpeciesCatalog> catalog;
     ReactingGasOptions options;
     std::unique_ptr<Model> model;
+    std::unique_ptr<ReactingGasTransportDriver<Pack, Mesh>> driver;
     std::unique_ptr<Model::field_type> temperature, pressure;
     std::unique_ptr<Model::velocity_field_type> velocity;
     std::unique_ptr<Model::face_flux_field_type> flux;
@@ -68,6 +70,7 @@ struct Fixture
             return source;
         };
         model = std::make_unique<Model>(grid, options);
+        driver = std::make_unique<ReactingGasTransportDriver<Pack, Mesh>>(*model);
         temperature = std::make_unique<Model::field_type>(grid, 300., "T");
         pressure = std::make_unique<Model::field_type>(grid, 0., "p");
         velocity = std::make_unique<Model::velocity_field_type>(grid, vec3<double>{}, "U");
@@ -106,7 +109,7 @@ struct Fixture
 TEST(SpeciesLiquidVolumePacketTest, UsesCorrectedUpwindMolesAndPreSourceNonlinearComposition)
 {
     Fixture f;
-    f.model->advance(dt, dt, *f.temperature, *f.pressure, *f.velocity, *f.flux, *f.material);
+    f.driver->advance(dt, dt, *f.temperature, *f.pressure, *f.velocity, *f.flux, *f.material);
     const double expected = q / (1 + q * dt / volume);
     const auto& packet = f.model->transported_liquid_material_volume_flux();
     const auto& receipt = f.model->liquid_transport_volume_receipt();
@@ -141,7 +144,7 @@ TEST(SpeciesLiquidVolumePacketTest, UsesCorrectedUpwindMolesAndPreSourceNonlinea
 TEST(SpeciesLiquidVolumePacketTest, PressureThermalRefreshAndSnapshotDoNotInventNewTransport)
 {
     Fixture f;
-    f.model->advance(dt, dt, *f.temperature, *f.pressure, *f.velocity, *f.flux, *f.material);
+    f.driver->advance(dt, dt, *f.temperature, *f.pressure, *f.velocity, *f.flux, *f.material);
     const auto accepted = f.model->snapshot();
     const auto receipt = f.model->species_event_receipt();
     const auto packet_receipt = f.model->liquid_transport_volume_receipt();
