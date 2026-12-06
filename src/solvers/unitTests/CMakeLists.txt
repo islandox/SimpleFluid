@@ -1099,6 +1099,6 @@ foreach(_eqmom_preview_ranks IN ITEMS 2 4)
         ARGS "--gtest_filter=ReactingSpeciesModelTest.PreparedPreviewPreservesPublicationOrderAndRollback"
         LABELS "eqmom;ale;conservation;transaction" TIMEOUT 90)
     if(TEST "${_name}")
-        set_tests_properties("${_name}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_EQMOM_TEST_FUNNELED=1;OMP_NUM_THREADS=1")
+        set_tests_properties("${_name}" PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1")
     endif()
 endforeach()

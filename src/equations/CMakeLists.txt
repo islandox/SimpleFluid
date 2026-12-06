@@ -30,6 +30,7 @@ set(SIMPLEFLUID_EQUATION_SOURCES
     BubblePopulationKinetics.cc
     SpeciesBubbleProcesses.cc
     details/EqmomPreviewTask.cc
+    details/PreparedEqmomEvents.cc
     explicit_instantiation/SolidHeatConductionEquation.cc
     explicit_instantiation/MappedTemperatureDiffusionEquation.cc
     explicit_instantiation/TemperatureFluxResponse.cc
