@@ -2,7 +2,7 @@
  * @file PlanarALEBoundary.cc
  * @brief  Explicit template instantiations.
  */
-#include "solvers/PlanarALEBoundary.tcc"
+#include "equations/PlanarALEBoundary.tcc"
 
 namespace SimpleFluid
 {

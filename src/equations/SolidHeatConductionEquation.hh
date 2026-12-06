@@ -8,11 +8,11 @@
 #include "FVM/BoundaryCache.hh"
 #include "FVM/Operators.hh"
 #include "utils/export_helper.hh"
-#include "equations/BoundaryConditions.hh"
+#include "dataclass/BoundaryConditions.hh"
 #include "equations/TemperatureDiffusionEquation.hh"
 #include "fields/MeshFieldTraits.hh"
 #include "geometry/SolidSubdomain.hh"
-#include "solvers/BelosLinearSolver.hh"
+#include "dataclass/LinearSolverOptions.hh"
 
 #include <functional>
 #include <memory>

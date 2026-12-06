@@ -13,6 +13,7 @@
 
 #include "geometry/MeshFactory.hh"
 #include "solvers/FluidSolver.hh"
+#include "solvers/FluidStepStatistics.hh"
 #include "solvers/SteadyStateSearch.hh"
 #include "utils/testing_environment.hh"
 

@@ -12,6 +12,7 @@
 #include "geometry/MeshConcepts.hh"
 #include <gtest/gtest.h>
 
+#include "dataclass/BoundaryConditions.hh"
 #include "equations/BoussinesqMomentumEquation.hh"
 #include "equations/PressureProjectionEquation.hh"
 #include "equations/TemperatureDiffusionEquation.hh"
@@ -22,7 +23,7 @@
 #include "geometry/unitTests/test_skewed_prism_mesh_helpers.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
-#include "utils/ErrorNorms.hh"
+#include "fields/ErrorNorms.hh"
 #include "utils/testing_environment.hh"
 
 #include <algorithm>

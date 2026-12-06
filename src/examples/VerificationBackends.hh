@@ -4,14 +4,17 @@
 #pragma once
 
 #include "VerificationMesh.hh"
+#include "dataclass/LinearSolverOptions.hh"
 #include "equations/TimeStepperOptions.hh"
 #include "geometry/MeshHandle.hh"
 #include "geometry/mesh/MultiRegionMesh.hh"
-#include "solvers/BelosLinearSolver.hh"
 
+#include <algorithm>
 #include <cctype>
 #include <cmath>
 #include <optional>
+#include <stdexcept>
+#include <string>
 #include <string_view>
 
 namespace SimpleFluid::Verification

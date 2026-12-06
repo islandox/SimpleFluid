@@ -10,7 +10,7 @@
  */
 #pragma once
 
-#include "equations/BoundaryConditions.hh"
+#include "dataclass/BoundaryConditions.hh"
 #include "fields/VectorCellField.hh"
 
 #include <cstddef>

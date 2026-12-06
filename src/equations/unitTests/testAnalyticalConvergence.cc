@@ -11,11 +11,11 @@
 
 #include <gtest/gtest.h>
 
-#include "equations/BoundaryConditions.hh"
+#include "dataclass/BoundaryConditions.hh"
 #include "equations/TemperatureDiffusionEquation.hh"
 #include "fields/CellField.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
-#include "utils/ErrorNorms.hh"
+#include "fields/ErrorNorms.hh"
 #include "utils/testing_environment.hh"
 
 #include <array>

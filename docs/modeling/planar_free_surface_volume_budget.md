@@ -25,6 +25,13 @@ capture. Numerical conservation and solver-contract checks do not physically
 validate pool trajectories or an application chemistry. VoF and bounded
 floating-point/exact-rational VoF/general-AMR geometry remain deferred.
 
+The vessel map and headspace contracts are declared in
+`equations/PlanarFreeSurfaceClosure.hh`. The moving wall and physical
+continuity ledger are declared in `equations/PlanarALEBoundary.hh` and
+`equations/VolumeContinuityModel.hh`. The surface transaction enters through
+`solvers/PlanarFreeSurfaceModel.hh`, and cellwise liquid transport enters
+through `solvers/LiquidMassInventory.hh`.
+
 ## Optional ALE relaxation acceleration
 
 `PlanarALEOptions::aitken` defaults to `false`. The fixed `relaxation` factor

@@ -10,7 +10,7 @@
 #include "FVM/ALEControlVolumeState.hh"
 #include "FVM/FaceFlux.hh"
 #include "geometry/MeshHandle.hh"
-#include "solvers/PlanarFreeSurfaceModel.hh"
+#include "equations/PlanarFreeSurfaceClosure.hh"
 
 #include <Teuchos_CommHelpers.hpp>
 
@@ -37,7 +37,7 @@ namespace SimpleFluid
  * the mesh communicator. Every rank must supply a non-null mesh, and boundary
  * controls and vessel-map evaluations must agree exactly across ranks.
  */
-template<TpetraTypePack Pack = DefaultTpetraTypes> class SIMPLEFLUID_SOLVERS_EXPORT PlanarALEBoundary
+template<TpetraTypePack Pack = DefaultTpetraTypes> class SIMPLEFLUID_EQUATIONS_EXPORT PlanarALEBoundary
 {
 public:
     using mesh_type = MeshHandle<Pack>;
@@ -82,10 +82,10 @@ public:
     }
 
 private:
-    SIMPLEFLUID_SOLVERS_LOCAL
+    SIMPLEFLUID_EQUATIONS_LOCAL
     void validate_collective_controls() const;
 
-    SIMPLEFLUID_SOLVERS_LOCAL
+    SIMPLEFLUID_EQUATIONS_LOCAL
     void validate(const VesselVolumeMap& volume_map);
 
     SP<const mesh_type> d_mesh;

@@ -14,6 +14,7 @@
 #include "geometry/MeshFactory.hh"
 #include "solvers/BoussinesqSolver.hh"
 #include "solvers/FluidSolver.hh"
+#include "solvers/FluidStepStatistics.hh"
 #include "solvers/SolverProgress.hh"
 #include "utils/testing_environment.hh"
 

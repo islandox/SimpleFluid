@@ -17,7 +17,7 @@
 #include "FVM/FaceFlux.hh"
 #include "dataclass/Database.hh"
 #include "dataclass/vec3.hh"
-#include "equations/BoundaryConditions.hh"
+#include "dataclass/BoundaryConditions.hh"
 #include "equations/BoussinesqModel.hh"
 #include "equations/turbulence/TurbulenceEquations.hh"
 #include "equations/turbulence/SSTSASSource.hh"
@@ -26,7 +26,7 @@
 #include "fields/MeshFieldTraits.hh"
 #include "geometry/MeshHandle.hh"
 #include "geometry/WallYPlusStatistics.hh"
-#include "solvers/BelosLinearSolver.hh"
+#include "dataclass/LinearSolverOptions.hh"
 
 #include <map>
 #include <memory>

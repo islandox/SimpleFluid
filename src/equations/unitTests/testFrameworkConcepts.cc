@@ -12,7 +12,8 @@
 #include "geometry/mesh/ExplicitRegionProvider.hh"
 #include "geometry/mesh/ExtrudedRegionProviders.hh"
 #include "geometry/mesh/SweptRZRegionProviders.hh"
-#include "problems/Problem.hh"
+#include "solvers/AssembledEquation.hh"
+#include "solvers/Problem.hh"
 #include "utils/testing_environment.hh"
 
 #include <gtest/gtest.h>
@@ -208,7 +209,9 @@ static_assert(!CanBindField<Descriptor, WrongMeshMetric>);
 template<class F>
 concept CanFormEquation = requires { typename Equation<F, Pack>; };
 template<class F>
-concept CanFormAssembledEquation = requires { typename AssembledEquation<F, Pack>; };
+concept CanFormAssembledEquation = requires(const Equation<F, Pack>& equation) {
+    { assemble_equation(equation) } -> std::same_as<AssembledEquation<F, Pack>>;
+};
 template<class F>
 concept CanLookupProblemField = requires(Problem<Pack>& problem) { problem.template field<F>(std::string{}); };
 static_assert(CanFormEquation<ScalarCellFieldStored<Pack>>);

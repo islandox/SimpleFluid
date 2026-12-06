@@ -7,6 +7,14 @@ sensible-temperature fields. This path uses the existing reference-density,
 liquid sensible-energy approximation. It does not own the native low-Mach
 phase-energy equations or a headspace energy equation.
 
+`equations/PlanarFreeSurfaceClosure.hh` owns the vessel map, physical inputs,
+headspace interface, and surface diagnostics. `equations/ClosedMixtureHeadspaceClosure.hh`
+owns the mixture inventory and supplied-pressure EOS evaluation. The
+`solvers/PlanarFreeSurfaceModel.hh` and `solvers/ClosedMixtureHeadspaceModel.hh`
+facades coordinate pressure closure and accepted state. The transported
+species follower shares the conservation gates in `equations/LiquidMassBalance.hh`
+through `solvers/LiquidMassInventory.hh`.
+
 The field source context explicitly uses
 `ReactionVolumeClosure::ReferenceControlVolume`. Its actual EOS liquid volume
 sets liquid-based reaction rates; its prescribed geometric cell volume sets

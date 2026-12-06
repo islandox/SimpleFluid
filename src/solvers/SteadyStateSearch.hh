@@ -14,7 +14,7 @@
 
 #include "geometry/MeshConcepts.hh"
 #include "dataclass/typedefs.hh"
-#include "equations/PressureVelocityCoupling.hh"
+#include "solvers/FluidStepStatistics.hh"
 #include "fields/CellField.hh"
 #include "fields/FieldStored.hh"
 #include "fields/VectorCellField.hh"

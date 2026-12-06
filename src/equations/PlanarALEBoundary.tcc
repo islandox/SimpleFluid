@@ -4,7 +4,7 @@
  */
 #pragma once
 
-#include "solvers/PlanarALEBoundary.hh"
+#include "equations/PlanarALEBoundary.hh"
 
 namespace SimpleFluid
 {

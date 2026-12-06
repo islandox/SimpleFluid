@@ -15,7 +15,7 @@
 #include "FVM/BoundaryCache.hh"
 #include "FVM/ALEControlVolumeState.hh"
 #include "FVM/Operators.hh"
-#include "equations/BoundaryConditions.hh"
+#include "dataclass/BoundaryConditions.hh"
 #include "equations/BoussinesqModel.hh"
 #include "equations/EquationValidation.hh"
 #include "fields/CellField.hh"

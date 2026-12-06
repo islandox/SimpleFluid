@@ -1,6 +1,6 @@
 #pragma once
 
-#include "AssembledPressureFaces.hh"
+#include "solvers/details/AssembledPressureFaces.hh"
 #include "FVM/details/CachedGradientRows.hh"
 #include "equations/CollectiveValidation.hh"
 

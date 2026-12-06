@@ -9,6 +9,7 @@
  *
  */
 
+#include "solvers/FluidStepStatistics.hh"
 #include "solvers/SteadyStateSearch.hh"
 #include "solvers/SteadyStateSearch.tcc"
 #include "dataclass/TpetraTypes.hh"

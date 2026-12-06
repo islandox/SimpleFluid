@@ -9,7 +9,7 @@
 #include "utils/export_helper.hh"
 
 #include "dataclass/TpetraTypes.hh"
-#include "equations/BoundaryConditions.hh"
+#include "dataclass/BoundaryConditions.hh"
 
 namespace SimpleFluid::FVM::detail
 {

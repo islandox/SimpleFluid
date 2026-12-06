@@ -13,7 +13,7 @@
 #include "utils/export_helper.hh"
 
 #include "geometry/MeshConcepts.hh"
-#include "equations/BoundaryConditions.hh"
+#include "dataclass/BoundaryConditions.hh"
 #include "FVM/details/MatrixOperatorsImpl.hh"
 #include "fields/FaceField.hh"
 #include "fields/FieldStored.hh"

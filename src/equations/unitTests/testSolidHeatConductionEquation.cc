@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include "FVM/details/OperatorDetails.hh"
+#include "equations/ConvectionBoundary.hh"
 #include "equations/SolidHeatConductionEquation.hh"
 #include "geometry/MeshHandle.hh"
 #include "geometry/mesh/PartitionedMeshBase.hh"

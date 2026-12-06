@@ -10,10 +10,10 @@
  */
 
 #include "geometry/MeshConcepts.hh"
-#include "PressureProjectionEquation.hh"
-#include "PressureProjectionOperator.hh"
+#include "equations/PressureProjectionEquation.hh"
+#include "solvers/details/PressureProjectionOperator.hh"
 #include "solvers/ScaledLinearOperator.hh"
-#include "AssembledPressureOperator.hh"
+#include "solvers/details/AssembledPressureOperator.hh"
 #include "equations/CollectiveValidation.hh"
 #include "utils/CompensatedSum.hh"
 

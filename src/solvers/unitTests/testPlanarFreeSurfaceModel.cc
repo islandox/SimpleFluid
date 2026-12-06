@@ -8,6 +8,7 @@
 #include "geometry/MeshHandle.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
+#include "solvers/LiquidMassInventory.hh"
 #include "solvers/PlanarFreeSurfaceModel.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
 #include "utils/testing_environment.hh"

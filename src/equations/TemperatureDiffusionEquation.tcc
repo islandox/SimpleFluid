@@ -15,6 +15,7 @@
 #include "FVM/details/PrescribedFluxResponse.hh"
 #include "TemperatureDiffusionEquation.hh"
 #include "equations/CollectiveValidation.hh"
+#include "equations/ConvectionBoundary.hh"
 
 #include <Teuchos_CommHelpers.hpp>
 

@@ -8,7 +8,7 @@
 #include "utils/export_helper.hh"
 
 #include "FVM/CellGradientScheme.hh"
-#include "equations/BoundaryConditions.hh"
+#include "dataclass/BoundaryConditions.hh"
 #include "fields/FieldStored.hh"
 
 #include <cstddef>

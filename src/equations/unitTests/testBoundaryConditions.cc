@@ -11,7 +11,7 @@
 
 #include <gtest/gtest.h>
 
-#include "equations/BoundaryConditions.hh"
+#include "dataclass/BoundaryConditions.hh"
 
 namespace
 {

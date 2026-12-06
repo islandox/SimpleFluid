@@ -1,4 +1,5 @@
 #include "equations/VentedLumpedCavityModel.hh"
+#include "equations/ConvectionBoundary.hh"
 
 #include <cmath>
 #include <algorithm>

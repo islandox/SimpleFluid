@@ -70,7 +70,7 @@ template<class Scalar> struct VolumeSourceDiagnostics
  * an explicit outward boundary term.
  */
 template<TpetraTypePack Pack = DefaultTpetraTypes, SimpleFluid::MeshType MeshType = MeshHandle<Pack>>
-class SIMPLEFLUID_SOLVERS_EXPORT VolumeContinuityModel
+class SIMPLEFLUID_EQUATIONS_EXPORT VolumeContinuityModel
 {
 public:
     using mesh_type = MeshType;

@@ -11,12 +11,14 @@
 
 #pragma once
 
-#include "solvers/BelosLinearSolver.hh"
+#include "equations/Equation.hh"
 #include "fields/FieldConcepts.hh"
+#include "solvers/BelosLinearSolver.hh"
 
 #include <Teuchos_RCP.hpp>
 
 #include <stdexcept>
+#include <string>
 #include <utility>
 
 namespace SimpleFluid
@@ -102,4 +104,15 @@ private:
     BelosLinearSolver<Pack> d_solver;
 };
 
+/**
+ * @brief Assemble interior operators and boundary conditions.
+ * @param options Linear solver configuration retained by the result.
+ * @return Matrix, right-hand side, and shared solution field ready to solve.
+ */
+template<FieldType Field, TpetraTypePack Pack>
+AssembledEquation<Field, Pack>
+assemble_equation(const Equation<Field, Pack>& equation, LinearSolverOptions options = {});
+
 } // namespace SimpleFluid
+
+#include "solvers/AssembledEquation.tcc"

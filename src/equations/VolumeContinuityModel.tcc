@@ -5,7 +5,7 @@
 #pragma once
 
 #include "geometry/MeshConcepts.hh"
-#include "solvers/VolumeContinuityModel.hh"
+#include "equations/VolumeContinuityModel.hh"
 #include "geometry/GeometryExecutionGuard.hh"
 
 namespace SimpleFluid

@@ -12,7 +12,7 @@
 #include "geometry/MeshConcepts.hh"
 #include "FVM/AssemblyCallbacks.hh"
 #include "FVM/DiffusionSystem.hh"
-#include "FVM/NonOrthogonalConvergenceOptions.hh"
+#include "solvers/NonOrthogonalConvergenceOptions.hh"
 #include "FVM/NonOrthogonalTreatment.hh"
 #include "FVM/NonOrthogonalCorrection.hh"
 #include "FVM/details/OperatorDetails.hh"

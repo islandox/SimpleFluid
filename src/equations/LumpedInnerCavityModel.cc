@@ -1,6 +1,7 @@
 #include "equations/LumpedInnerCavityModel.hh"
 
 #include "equations/GrayDiffuseEnclosure.hh"
+#include "equations/ConvectionBoundary.hh"
 
 #include <algorithm>
 #include <cmath>

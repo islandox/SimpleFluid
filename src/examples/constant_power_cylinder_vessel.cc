@@ -10,6 +10,7 @@
  *
  */
 
+#include "dataclass/BoundaryConditions.hh"
 #include "equations/BoussFiniteVapor.hh"
 #include "examples/ExampleRunner.hh"
 #include "examples/ReactingMixtureExampleSupport.hh"
