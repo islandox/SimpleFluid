@@ -1,6 +1,6 @@
 #include "geometry/MeshConcepts.hh"
 #include "equations/LumpedInnerCavityCoupling.hh"
-#include "equations/SolidHeatConductionEquation.hh"
+#include "solvers/SolidHeatSolveDriver.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
 #include "utils/testing_environment.hh"
@@ -209,6 +209,7 @@ TEST(LumpedInnerCavityCouplingTest, SolidRefreshBalancesCavityEnergyAndPreserves
     BoundaryConditionSet bc;
     bc.temperature["ymax"] = {BoundaryConditionType::Dirichlet, 1000.0}; // Replaced by flux override.
     SolidHeatConductionEquation<Pack> conduction(solid, bc);
+    SolidHeatSolveDriver<Pack> conduction_driver(solid);
     using Cache = SolidHeatConductionEquation<Pack>::boundary_cache_type;
     Cache initial_flux{{}, solid};
     for (const auto& [id, faces] : solid->boundary_batches())
@@ -221,7 +222,7 @@ TEST(LumpedInnerCavityCouplingTest, SolidRefreshBalancesCavityEnergyAndPreserves
         const auto trial = cavity.preview(0.1, batch);
         refresh_inner_cavity_boundary_conditions(conduction, flux, trial.exchange);
         EXPECT_EQ(conduction.boundary_heat_flux().get(), flux.get());
-        EXPECT_TRUE(conduction.advance(wall, 0.1, mat, wall).converged);
+        EXPECT_TRUE(conduction_driver.advance(conduction, wall, 0.1, mat, wall).converged);
         cavity.set_state(trial.state);
         EXPECT_NEAR(energy(wall) + cavity.internal_energy(), initial, 1e-6);
         for (const auto& [id, faces] : solid->boundary_batches())
@@ -411,6 +412,7 @@ TEST(LumpedInnerCavityCouplingTest, PhysicalTemperatureFluxUpdatesAreTransaction
     Faces carrier(m, 0.0, "carrier_flux");
     auto mat = material(m);
     TemperatureDiffusionEquation<Pack, Mesh> equation(m, {});
+    TemperatureSolveDriver<Pack, Mesh> equation_driver(m);
     FVM::MeshBoundaryCache<Pack, Mesh> flux{{}, m};
     for (const auto& [id, batch] : m->boundary_batches())
         if (m->boundary_batch_name(id) == "ymax")
@@ -424,8 +426,9 @@ TEST(LumpedInnerCavityCouplingTest, PhysicalTemperatureFluxUpdatesAreTransaction
     LinearSolverOptions linear;
     linear.preconditioner = LinearPreconditioner::Jacobi;
     linear.reuse_preconditioner = true;
-    EXPECT_TRUE(equation
+    EXPECT_TRUE(equation_driver
             .advance_physical(
+                equation,
                 temperature, carrier, 0.1, mat, temperature, [](int) { return 0.0; },
                 FVM::NonOrthogonalTreatment::Implicit, linear, &conductivity)
             .converged);
@@ -434,21 +437,24 @@ TEST(LumpedInnerCavityCouplingTest, PhysicalTemperatureFluxUpdatesAreTransaction
         std::fill(values.begin(), values.end(), 20.0);
     equation.set_boundary_heat_flux(flux); // Same support, changed RHS only.
     conductivity.put_scalar(8.0);
-    EXPECT_TRUE(equation
+    EXPECT_TRUE(equation_driver
             .advance_physical(
+                equation,
                 temperature, carrier, 0.2, mat, temperature, [](int) { return 0.0; },
                 FVM::NonOrthogonalTreatment::Implicit, linear, &conductivity)
             .converged);
     EXPECT_NEAR(energy(temperature), initial - 50.0, 1e-6);
-    EXPECT_ANY_THROW(equation.advance_semi_implicit(temperature, carrier, 0.1, 1.0, temperature));
+    EXPECT_ANY_THROW(equation_driver.advance_semi_implicit(equation, temperature, carrier, 0.1, 1.0, temperature));
     conductivity.put_scalar(0.0);
-    EXPECT_ANY_THROW(equation.advance_physical(
+    EXPECT_ANY_THROW(equation_driver.advance_physical(
+        equation,
         temperature, carrier, 0.1, mat, temperature, [](int) { return 0.0; }, FVM::NonOrthogonalTreatment::Implicit, {},
         &conductivity));
     const auto saved = energy(temperature);
     equation.set_boundary_heat_flux({{}, m});
-    EXPECT_TRUE(equation
+    EXPECT_TRUE(equation_driver
             .advance_physical(
+                equation,
                 temperature, carrier, 0.1, mat, temperature, [](int) { return 0.0; },
                 FVM::NonOrthogonalTreatment::Implicit)
             .converged);

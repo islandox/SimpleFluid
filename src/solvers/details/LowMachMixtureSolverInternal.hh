@@ -10,6 +10,7 @@
 #include "materials/MixtureTransportProperties.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
+#include "solvers/VariableDensityMomentumDriver.hh"
 #include "utils/CompensatedSum.hh"
 #include <array>
 #include <cmath>
@@ -207,6 +208,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::Implementation
     std::vector<transport_consistency_detail::BatchedWorkspace> qbmm_block_workspaces;
     std::vector<FVM::CarrierMultiVectorBuffer<Pack>> carrier_buffers;
     VariableDensityMomentumEquation<Pack, Mesh> momentum;
+    VariableDensityMomentumDriver<Pack, Mesh> momentum_driver;
     std::optional<LowMachPressureEquation> pressure;
     static Options validate_mesh_options(const Mesh& mesh, Options options);
     Implementation(

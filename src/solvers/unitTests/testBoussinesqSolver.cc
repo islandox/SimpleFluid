@@ -1914,8 +1914,10 @@ TEST(BoussinesqSolverTest, SegregatedAndCoupledMomentumCarryEffectiveTransposeSt
 
     auto zero_source = [](Mesh::local_ordinal_type) { return SimpleFluid::VectorCellField<Pack>::vec_type{}; };
     SimpleFluid::BoussinesqMomentumEquation<Pack> momentum_equation(mesh);
-    const auto segregated = momentum_equation.assemble_physical_system(velocity, zero_fluxes, temperature,
-        boundary_cache, time_options, material, 1.0, false, zero_source, &velocity, &effective_viscosity);
+    SimpleFluid::MomentumAssemblyWorkspace<Pack> workspace(mesh);
+    const auto segregated = workspace.assemble(momentum_equation.close_physical(
+        {{velocity, zero_fluxes, boundary_cache, time_options, zero_source}, temperature, material, 1.0, false,
+            &effective_viscosity}), &velocity);
 
     SimpleFluid::CoupledPressureVelocitySolver<Pack> coupled_solver(mesh);
     const auto molecular = coupled_solver.assemble(momentum_equation, velocity, pressure, temperature, zero_fluxes,

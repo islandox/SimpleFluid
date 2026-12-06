@@ -25,6 +25,10 @@ set(SIMPLEFLUID_SOLVER_SOURCES
     details/LowMachQbmmReport.cc
     details/LowMachQbmmRestart.cc
     explicit_instantiation/LiquidMassInventory.cc
+    explicit_instantiation/MomentumSolveDriver.cc
+    explicit_instantiation/VariableDensityMomentumDriver.cc
+    explicit_instantiation/TemperatureSolveDriver.cc
+    explicit_instantiation/SolidHeatSolveDriver.cc
     explicit_instantiation/PressureProjectionEquation.cc
     explicit_instantiation/CoupledBlockOperator.cc
     explicit_instantiation/BelosLinearSolver.cc
@@ -84,9 +88,9 @@ endif()
 # without serializing unrelated solver compilation or changing their ownership.
 if(CMAKE_VERSION VERSION_GREATER_EQUAL "4.2")
     set_property(GLOBAL APPEND PROPERTY JOB_POOLS simplefluid_temperature_compile=1)
-    foreach(equation_source IN LISTS SIMPLEFLUID_EQUATION_SOURCES)
-        if(equation_source MATCHES "/explicit_instantiation/(Mapped)?Temperature[^/]*[.]cc$")
-            set_property(SOURCE "${equation_source}" PROPERTY JOB_POOL_COMPILE simplefluid_temperature_compile)
+    foreach(temperature_source IN LISTS SIMPLEFLUID_EQUATION_SOURCES SIMPLEFLUID_SOLVER_SOURCES)
+        if(temperature_source MATCHES "(^|/)explicit_instantiation/((Mapped)?Temperature[^/]*|SolidHeat[^/]*)[.]cc$")
+            set_property(SOURCE "${temperature_source}" PROPERTY JOB_POOL_COMPILE simplefluid_temperature_compile)
         endif()
     endforeach()
 endif()

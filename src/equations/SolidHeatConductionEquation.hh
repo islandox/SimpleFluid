@@ -12,7 +12,6 @@
 #include "equations/TemperatureDiffusionEquation.hh"
 #include "fields/MeshFieldTraits.hh"
 #include "geometry/SolidSubdomain.hh"
-#include "dataclass/LinearSolverOptions.hh"
 
 #include <functional>
 #include <memory>
@@ -21,7 +20,7 @@ namespace SimpleFluid
 {
 
 /**
- * @brief Solve transient heat conduction in a solid region.
+ * @brief Close transient heat conduction in a solid region.
  *
  * The equation advances
  * @f[
@@ -32,9 +31,7 @@ namespace SimpleFluid
  * implementation supplies an identically zero flux field to the shared
  * physical-temperature transport path.
  *
- * The caller owns accepted temperature and material-property storage.  A
- * converged candidate is published to the output field only after the linear
- * solve succeeds.
+ * The caller owns accepted temperature and material-property storage.
  *
  * @tparam Pack Tpetra type pack used for distributed storage.
  * @tparam MeshType Solid mesh view; defaults to SolidSubdomain.
@@ -66,37 +63,20 @@ public:
     void set_boundary_heat_flux_snapshot(SP<const boundary_cache_type> heat_flux);
     SP<const boundary_cache_type> boundary_heat_flux() const noexcept;
 
-    /** @brief Advance conduction without volumetric heat generation. */
-    LinearSolveStatistics advance(const field_type& old_temperature, scalar_type time_step,
-        const material_type& material, field_type& temperature,
-        FVM::NonOrthogonalTreatment treatment = FVM::NonOrthogonalTreatment::Implicit,
-        const LinearSolverOptions& linear_options = {}, const field_type* thermal_conductivity_override = nullptr,
-        const boundary_cache_type* boundary_thermal_conductivity = nullptr,
-        FVM::FaceCoefficientInterpolation coefficient_interpolation =
-            FVM::FaceCoefficientInterpolation::Harmonic) const;
 
-    /** @brief Advance conduction with volumetric power density in W/m^3. */
-    LinearSolveStatistics advance(const field_type& old_temperature, scalar_type time_step,
-        const material_type& material, field_type& temperature, const source_type& power_density,
-        FVM::NonOrthogonalTreatment treatment = FVM::NonOrthogonalTreatment::Implicit,
-        const LinearSolverOptions& linear_options = {}, const field_type* thermal_conductivity_override = nullptr,
-        const boundary_cache_type* boundary_thermal_conductivity = nullptr,
-        FVM::FaceCoefficientInterpolation coefficient_interpolation =
-            FVM::FaceCoefficientInterpolation::Harmonic) const;
+    using temperature_equation_type = TemperatureDiffusionEquation<Pack, mesh_type>;
 
-    /** Freeze baseline and physical coefficients for repeated boundary-affine solves.
-     * Mesh, boundary support/types and Robin coefficients stay fixed during a session.
-     */
-    void prepare_advance(const field_type& old_temperature, scalar_type time_step, const material_type& material,
-        FVM::NonOrthogonalTreatment treatment = FVM::NonOrthogonalTreatment::Implicit,
-        const field_type* thermal_conductivity_override = nullptr,
-        const boundary_cache_type* boundary_thermal_conductivity = nullptr,
-        FVM::FaceCoefficientInterpolation coefficient_interpolation = FVM::FaceCoefficientInterpolation::Harmonic);
-    LinearSolveStatistics advance_prepared(field_type& temperature, const source_type& power_density = {},
-        const field_type* initial_guess = nullptr, const LinearSolverOptions& linear_options = {}) const;
-    Teuchos::RCP<const typename Pack::vector_type> prepared_rhs(const source_type& power_density = {}) const;
-    Teuchos::RCP<const typename Pack::vector_type> prepared_boundary_response(const boundary_cache_type& flux_increment) const;
-    Teuchos::RCP<const typename Pack::matrix_type> prepared_operator() const;
+    typename temperature_equation_type::PhysicalInput physical_request(const field_type& old_temperature,
+        scalar_type time_step, const material_type& material, const source_type& power_density,
+        FVM::NonOrthogonalTreatment treatment, const field_type* conductivity,
+        const boundary_cache_type* boundary_conductivity, FVM::FaceCoefficientInterpolation interpolation) const;
+
+    typename temperature_equation_type::PreparedPhysicalStep prepare_physical(const field_type& old_temperature,
+        scalar_type time_step, const material_type& material, FVM::NonOrthogonalTreatment treatment,
+        const field_type* conductivity, const boundary_cache_type* boundary_conductivity,
+        FVM::FaceCoefficientInterpolation interpolation) const;
+
+    const temperature_equation_type& temperature_equation() const noexcept { return *d_temperature_equation; }
 
 private:
     SP<const mesh_type> d_mesh;

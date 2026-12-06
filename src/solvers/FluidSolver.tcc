@@ -274,6 +274,7 @@ FluidSolver<Pack>::FluidSolver(
     bool register_momentum_equation,
     SP<mesh_type> mutable_mesh)
     : d_mesh(require_mesh_handle(std::move(mesh))),
+      d_momentum_driver(d_mesh),
       d_problem(d_mesh,
                 std::move(boundary_conditions),
                 time_options,
@@ -321,7 +322,8 @@ FluidSolver<Pack>::FluidSolver(
         d_problem.template emplace_object<pressure_projection_type>("pressure_projection", d_mesh,
             pressure_linear_options, d_problem.boundary_conditions().pressure,
             d_problem.time_options().pressure_gradient_scheme);
-        d_problem.template emplace_object<native_coupled_solver_type>("coupled_pressure_velocity_solver", d_mesh);
+        d_problem.template emplace_object<native_coupled_solver_type>(
+            "coupled_pressure_velocity_solver", d_mesh, d_momentum_driver.assembly_workspace());
     }
     d_problem.template emplace_object<residual_type>("pressure_velocity_residuals");
 }
@@ -732,14 +734,10 @@ auto FluidSolver<Pack>::advance_momentum() -> LinearSolveSummary
                 * (-inverse_reference_density)};
     };
 
-    return native_momentum_equation().advance_velocity(
-        velocity(),
-        old_face_fluxes(),
-        native_velocity_boundary_cache(),
-        d_problem.time_options(),
-        velocity(),
-        pressure_source,
-        momentum_linear_solver_options());
+    return d_momentum_driver.advance(native_momentum_equation(),
+        typename momentum_equation_type::NormalizedInputs{
+            velocity(), old_face_fluxes(), native_velocity_boundary_cache(), d_problem.time_options(), pressure_source},
+        velocity(), momentum_linear_solver_options());
 }
 
 /**

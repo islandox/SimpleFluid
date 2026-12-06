@@ -7,7 +7,7 @@
 
 #include "FVM/details/OperatorDetails.hh"
 #include "equations/ConvectionBoundary.hh"
-#include "equations/SolidHeatConductionEquation.hh"
+#include "solvers/SolidHeatSolveDriver.hh"
 #include "geometry/MeshHandle.hh"
 #include "geometry/mesh/PartitionedMeshBase.hh"
 #include "parallel/MeshPartitioner.hh"
@@ -114,10 +114,11 @@ TEST(SolidHeatConductionEquationTest, ConvectionIncludesWallResistanceAndReusesM
     {
         Field temperature(mesh, 400.0, "solid_temperature");
         Equation equation(mesh, boundaries);
-        EXPECT_TRUE(equation.advance(temperature, 1.0, material, temperature, treatment).converged);
+        SimpleFluid::SolidHeatSolveDriver<Pack> equation_driver(mesh);
+        EXPECT_TRUE(equation_driver.advance(equation, temperature, 1.0, material, temperature, treatment).converged);
         // Unit cell: k/d=2, h=2 -> H=1, rho cp V/dt=1.
         EXPECT_NEAR(temperature.value(0), 350.0, 1e-10);
-        EXPECT_TRUE(equation.advance(temperature, 1.0, material, temperature, treatment).converged);
+        EXPECT_TRUE(equation_driver.advance(equation, temperature, 1.0, material, temperature, treatment).converged);
         EXPECT_NEAR(temperature.value(0), 325.0, 1e-10);
     }
 }
@@ -131,17 +132,19 @@ TEST(SolidHeatConductionEquationTest, ConvectionHeatingInsulationAndConductivity
     boundaries.convection["xmax"].heat_transfer_coefficient = 2.0;
     Field temperature(mesh, 200.0, "solid_temperature");
     Equation equation(mesh, boundaries);
-    equation.advance(temperature, 1.0, material, temperature);
+    SimpleFluid::SolidHeatSolveDriver<Pack> equation_driver(mesh);
+    equation_driver.advance(equation, temperature, 1.0, material, temperature);
     EXPECT_NEAR(temperature.value(0), 250.0, 1e-10);
     boundaries.convection["xmax"].heat_transfer_coefficient = 0.0;
     equation.set_boundary_conditions(boundaries);
-    equation.advance(temperature, 1.0, material, temperature);
+    equation_driver.advance(equation, temperature, 1.0, material, temperature);
     EXPECT_NEAR(temperature.value(0), 250.0, 1e-10);
 
     boundaries.convection["xmax"].heat_transfer_coefficient = 2.0;
     equation.set_boundary_conditions(boundaries);
     Field conductivity(mesh, 4.0, "override_conductivity");
-    equation.advance(
+    equation_driver.advance(
+        equation,
         temperature, 1.0, material, temperature, SimpleFluid::FVM::NonOrthogonalTreatment::Implicit, {}, &conductivity);
     EXPECT_NEAR(temperature.value(0), (250.0 + 1.6 * 300.0) / 2.6, 1e-10);
 }
@@ -154,25 +157,26 @@ TEST(SolidHeatConductionEquationTest, ConvectionHonorsBoundaryConductivityAndLim
     SimpleFluid::BoundaryConditionSet boundaries;
     boundaries.convection["xmax"].heat_transfer_coefficient = 2.0;
     Equation equation(mesh, boundaries);
+    SimpleFluid::SolidHeatSolveDriver<Pack> equation_driver(mesh);
     Equation::boundary_cache_type conductivity{{}, mesh};
     for (const auto& [batch_id, batch] : mesh->boundary_batches())
         if (mesh->boundary_batch_name(batch_id) == "xmax")
             conductivity.value[batch_id] = SimpleFluid::ArrReal(batch.face_lids.size(), 4.0);
     Field temperature(mesh, 400.0, "solid_temperature");
-    equation.advance(temperature, 1.0, material, temperature, SimpleFluid::FVM::NonOrthogonalTreatment::Implicit, {},
-        nullptr, &conductivity);
+    equation_driver.advance(equation, temperature, 1.0, material, temperature,
+        SimpleFluid::FVM::NonOrthogonalTreatment::Implicit, {}, nullptr, &conductivity);
     EXPECT_NEAR(temperature.value(0), (400.0 + 1.6 * 300.0) / 2.6, 1e-10);
     for (auto& [batch_id, values] : conductivity.value)
         std::fill(values.begin(), values.end(), 0.0);
     const auto saved = temperature.value(0);
-    equation.advance(temperature, 1.0, material, temperature, SimpleFluid::FVM::NonOrthogonalTreatment::Implicit, {},
-        nullptr, &conductivity);
+    equation_driver.advance(equation, temperature, 1.0, material, temperature,
+        SimpleFluid::FVM::NonOrthogonalTreatment::Implicit, {}, nullptr, &conductivity);
     EXPECT_NEAR(temperature.value(0), saved, 1e-10);
     boundaries.convection["xmax"].heat_transfer_coefficient = 1e14;
     equation.set_boundary_conditions(boundaries);
     temperature.set_owned_value(0, 400.0);
     temperature.sync_ghosts();
-    equation.advance(temperature, 1.0, material, temperature);
+    equation_driver.advance(equation, temperature, 1.0, material, temperature);
     EXPECT_NEAR(temperature.value(0), 1000.0 / 3.0, 1e-10);
 }
 
@@ -191,6 +195,7 @@ TEST(SolidHeatConductionEquationTest, CorrelationBoundaryUpdatesWithTemperature)
     boundary.thermal_expansion = 1.0 / 300.0;
     Field temperature(mesh, 400.0, "solid_temperature");
     Equation equation(mesh, boundaries);
+    SimpleFluid::SolidHeatSolveDriver<Pack> equation_driver(mesh);
     double previous_h = 1e10;
     for (int step = 0; step < 3; ++step)
     {
@@ -198,7 +203,7 @@ TEST(SolidHeatConductionEquationTest, CorrelationBoundaryUpdatesWithTemperature)
         const auto h = SimpleFluid::evaluate_convection_at_cell(boundary, old, 2.0).heat_transfer_coefficient;
         EXPECT_LT(h, previous_h);
         previous_h = h;
-        equation.advance(temperature, 1.0, material, temperature);
+        equation_driver.advance(equation, temperature, 1.0, material, temperature);
         const auto next = temperature.value(0);
         const auto surface = (2.0 * next + h * 300.0) / (2.0 + h);
         EXPECT_NEAR(old - next, h * (surface - 300.0), 1e-10);
@@ -234,8 +239,9 @@ TEST(SolidHeatConductionEquationTest, InsulatedCellAddsVolumetricPower)
     auto material = make_material(mesh, density, heat_capacity, 1.0);
     SimpleFluid::BoundaryConditionSet boundaries;
     Equation equation(mesh, boundaries);
+    SimpleFluid::SolidHeatSolveDriver<Pack> equation_driver(mesh);
 
-    const auto statistics = equation.advance(temperature, time_step, material, temperature,
+    const auto statistics = equation_driver.advance(equation, temperature, time_step, material, temperature,
         [power_density](Pack::local_ordinal_type) { return power_density; });
 
     EXPECT_TRUE(statistics.converged);
@@ -276,8 +282,9 @@ TEST(SolidHeatConductionEquationTest, CutInterfaceAppliesDirichletTemperature)
     SimpleFluid::BoundaryConditionSet boundaries;
     boundaries.temperature["solid_interface"] = {SimpleFluid::BoundaryConditionType::Dirichlet, interface_temperature};
     Equation equation(mesh, boundaries);
+    SimpleFluid::SolidHeatSolveDriver<Pack> equation_driver(mesh);
 
-    const auto statistics = equation.advance(temperature, time_step, material, temperature);
+    const auto statistics = equation_driver.advance(equation, temperature, time_step, material, temperature);
 
     const auto volume = mesh->cell_volume(owner);
     const auto transient = density * heat_capacity * volume / time_step;
@@ -336,7 +343,8 @@ TEST(SolidHeatConductionEquationTest, SolvesCylindricalVesselWall)
     boundaries.temperature["rmin"] = {SimpleFluid::BoundaryConditionType::Dirichlet, inner_temperature};
     boundaries.temperature["rmax"] = {SimpleFluid::BoundaryConditionType::Dirichlet, outer_temperature};
     Equation equation(mesh, boundaries);
-    const auto statistics = equation.advance(temperature, time_step, material, temperature);
+    SimpleFluid::SolidHeatSolveDriver<Pack> equation_driver(mesh);
+    const auto statistics = equation_driver.advance(equation, temperature, time_step, material, temperature);
 
     const auto inner_storage = density * heat_capacity * mesh->cell_volume(inner) / time_step;
     const auto outer_storage = density * heat_capacity * mesh->cell_volume(outer) / time_step;
@@ -373,13 +381,14 @@ TEST(SolidHeatConductionEquationTest, UpdatesBoundaryConditionsBetweenSteps)
     SimpleFluid::BoundaryConditionSet boundaries;
     boundaries.temperature["xmin"] = {SimpleFluid::BoundaryConditionType::Dirichlet, 300.0};
     Equation equation(mesh, boundaries);
-    const auto unchanged = equation.advance(temperature, 0.1, material, temperature);
+    SimpleFluid::SolidHeatSolveDriver<Pack> equation_driver(mesh);
+    const auto unchanged = equation_driver.advance(equation, temperature, 0.1, material, temperature);
     EXPECT_TRUE(unchanged.converged);
     EXPECT_NEAR(temperature.value(0), 300.0, 1.0e-12);
 
     boundaries.temperature["xmin"].value = 400.0;
     equation.set_boundary_conditions(boundaries);
-    const auto heated = equation.advance(temperature, 0.1, material, temperature);
+    const auto heated = equation_driver.advance(equation, temperature, 0.1, material, temperature);
     EXPECT_TRUE(heated.converged);
     EXPECT_GT(temperature.value(0), 300.0);
 }
@@ -402,11 +411,12 @@ TEST(SolidHeatConductionEquationTest, RejectedSolvePreservesAcceptedTemperature)
     auto material = make_material(mesh, 1.0, 1.0, 1.0);
     SimpleFluid::BoundaryConditionSet boundaries;
     Equation equation(mesh, boundaries);
+    SimpleFluid::SolidHeatSolveDriver<Pack> equation_driver(mesh);
     SimpleFluid::LinearSolverOptions linear_options;
     linear_options.max_iterations = 1;
     linear_options.tolerance = 1.0e-14;
 
-    EXPECT_THROW(equation.advance(temperature, 1.0, material, temperature,
+    EXPECT_THROW(equation_driver.advance(equation, temperature, 1.0, material, temperature,
                      SimpleFluid::FVM::NonOrthogonalTreatment::Implicit, linear_options),
         std::runtime_error);
 
@@ -424,20 +434,21 @@ TEST(SolidHeatConductionEquationTest, PreparedFreezesBaselineAndCoefficientsAndW
     SimpleFluid::BoundaryConditionSet boundaries;
     boundaries.convection["xmax"].heat_transfer_coefficient = 2.0;
     Equation equation(mesh, boundaries);
+    SimpleFluid::SolidHeatSolveDriver<Pack> equation_driver(mesh);
     Field baseline(mesh, 400.0, "baseline"), candidate(mesh, 0.0, "candidate");
     // dt*G/C=4: an explicit contact iteration would not be contractive.
-    equation.prepare_advance(baseline, 4.0, material);
-    const auto rhs = equation.prepared_rhs();
-    const auto matrix = equation.prepared_operator();
+    equation_driver.prepare_advance(equation, baseline, 4.0, material);
+    const auto rhs = equation_driver.prepared_rhs(equation);
+    const auto matrix = equation_driver.prepared_operator(equation);
     baseline.owned_data().putScalar(900.0);
     material.density.owned_data().putScalar(17.0);
-    EXPECT_TRUE(equation.advance_prepared(candidate).converged);
+    EXPECT_TRUE(equation_driver.advance_prepared(equation, candidate).converged);
     EXPECT_NEAR(candidate.value(0), 320.0, 1e-10);
-    const auto repeated = equation.advance_prepared(candidate, {}, &candidate);
+    const auto repeated = equation_driver.advance_prepared(equation, candidate, {}, &candidate);
     EXPECT_TRUE(repeated.converged);
     EXPECT_NEAR(candidate.value(0), 320.0, 1e-10);
-    EXPECT_EQ(matrix.get(), equation.prepared_operator().get());
-    EXPECT_NEAR(rhs->norm2(), equation.prepared_rhs()->norm2(), 1e-12);
+    EXPECT_EQ(matrix.get(), equation_driver.prepared_operator(equation).get());
+    EXPECT_NEAR(rhs->norm2(), equation_driver.prepared_rhs(equation)->norm2(), 1e-12);
 }
 
 TEST(SolidHeatConductionEquationTest, PreparedFluxResponseHasNoLargeBaselineCancellation)
@@ -446,27 +457,28 @@ TEST(SolidHeatConductionEquationTest, PreparedFluxResponseHasNoLargeBaselineCanc
         [](Pack::global_ordinal_type, const SolidMesh::Vec3&) { return true; });
     auto material = make_material(mesh, 1.0, 1.0, 2.0);
     Equation equation(mesh, {});
+    SimpleFluid::SolidHeatSolveDriver<Pack> equation_driver(mesh);
     Equation::boundary_cache_type flux{{}, mesh};
     for (const auto& [batch_id, batch] : mesh->boundary_batches())
         if (mesh->boundary_batch_name(batch_id) == "xmax")
             flux.value[batch_id] = SimpleFluid::ArrReal(batch.face_lids.size(), 0.0);
     equation.set_boundary_heat_flux(flux);
     Field baseline(mesh, 1e12, "baseline"), candidate(mesh, 0.0, "candidate");
-    equation.prepare_advance(baseline, 1e-10, material);
-    const auto rhs = equation.prepared_rhs();
-    const auto matrix = equation.prepared_operator();
+    equation_driver.prepare_advance(equation, baseline, 1e-10, material);
+    const auto rhs = equation_driver.prepared_rhs(equation);
+    const auto matrix = equation_driver.prepared_operator(equation);
     for (auto& [batch_id, values] : flux.value) std::fill(values.begin(), values.end(), 3.0);
-    const auto response = equation.prepared_boundary_response(flux);
+    const auto response = equation_driver.prepared_boundary_response(equation, flux);
     EXPECT_NEAR(response->norm2(), 3.0, 1e-12);
     EXPECT_NEAR(response->getData()[0], -3.0, 1e-12);
-    EXPECT_EQ(matrix.get(), equation.prepared_operator().get());
+    EXPECT_EQ(matrix.get(), equation_driver.prepared_operator(equation).get());
     EXPECT_EQ(equation.boundary_heat_flux()->value.begin()->second.front(), 0.0);
-    EXPECT_EQ(rhs->norm2(), equation.prepared_rhs()->norm2());
+    EXPECT_EQ(rhs->norm2(), equation_driver.prepared_rhs(equation)->norm2());
     Equation::boundary_cache_type changed{{}, mesh};
     EXPECT_NO_THROW(equation.set_boundary_heat_flux(changed));
-    EXPECT_THROW(equation.prepared_rhs(), std::logic_error);
-    equation.prepare_advance(baseline, 1e-10, material);
-    EXPECT_NO_THROW(equation.prepared_rhs());
+    EXPECT_THROW(equation_driver.prepared_rhs(equation), std::logic_error);
+    equation_driver.prepare_advance(equation, baseline, 1e-10, material);
+    EXPECT_NO_THROW(equation_driver.prepared_rhs(equation));
 }
 
 TEST(SolidHeatConductionEquationTest, PreparedSkewedRHSMatchesFullReassembly)
@@ -476,6 +488,8 @@ TEST(SolidHeatConductionEquationTest, PreparedSkewedRHSMatchesFullReassembly)
         [](Pack::global_ordinal_type, const SolidMesh::Vec3&) { return true; });
     auto material = make_material(mesh, 2.0, 3.0, 4.0);
     Equation prepared(mesh, {}), fresh(mesh, {});
+    SimpleFluid::SolidHeatSolveDriver<Pack> prepared_driver(mesh);
+    SimpleFluid::SolidHeatSolveDriver<Pack> fresh_driver(mesh);
     Equation::boundary_cache_type flux{{}, mesh};
     for (const auto& [id, batch] : mesh->boundary_batches())
         if (mesh->boundary_batch_name(id) == "ymax")
@@ -488,26 +502,26 @@ TEST(SolidHeatConductionEquationTest, PreparedSkewedRHSMatchesFullReassembly)
         baseline.set_owned_value(cell, 310.0 + 2.0 * mesh->cell_centroid(cell).x);
     }
     baseline.sync_ghosts();
-    prepared.prepare_advance(baseline, 0.1, material);
-    prepared.prepared_rhs();
-    const auto matrix = prepared.prepared_operator();
+    prepared_driver.prepare_advance(prepared, baseline, 0.1, material);
+    prepared_driver.prepared_rhs(prepared);
+    const auto matrix = prepared_driver.prepared_operator(prepared);
     for (const double value : {2.0, -3.0, 0.25})
     {
         for (auto& [id, values] : flux.value) std::fill(values.begin(), values.end(), value);
         prepared.set_boundary_heat_flux(flux);
         fresh.set_boundary_heat_flux(flux);
-        EXPECT_TRUE(prepared.advance_prepared(cached, {}, &cached).converged);
-        EXPECT_TRUE(fresh.advance(baseline, 0.1, material, reference).converged);
+        EXPECT_TRUE(prepared_driver.advance_prepared(prepared, cached, {}, &cached).converged);
+        EXPECT_TRUE(fresh_driver.advance(fresh, baseline, 0.1, material, reference).converged);
         for (size_t local = 0; local < mesh->num_owned_cells(); ++local)
             EXPECT_NEAR(cached.value(static_cast<Pack::local_ordinal_type>(local)),
                 reference.value(static_cast<Pack::local_ordinal_type>(local)), 1e-8);
-        EXPECT_EQ(matrix.get(), prepared.prepared_operator().get());
+        EXPECT_EQ(matrix.get(), prepared_driver.prepared_operator(prepared).get());
     }
-    const auto physical_rhs = prepared.prepared_rhs();
-    const auto response = prepared.prepared_boundary_response(flux);
+    const auto physical_rhs = prepared_driver.prepared_rhs(prepared);
+    const auto response = prepared_driver.prepared_boundary_response(prepared, flux);
     for (auto& [id, values] : flux.value) std::fill(values.begin(), values.end(), 0.0);
     prepared.set_boundary_heat_flux(flux);
-    const auto zero_rhs = prepared.prepared_rhs();
+    const auto zero_rhs = prepared_driver.prepared_rhs(prepared);
     auto difference = Teuchos::rcp(new Pack::vector_type(*physical_rhs, Teuchos::Copy));
     difference->update(-1.0, *zero_rhs, 1.0);
     difference->update(-1.0, *response, 1.0);
@@ -543,12 +557,14 @@ TEST(SolidHeatConductionEquationTest, PreparedBoundaryResponseMatchesHomogeneous
         for (auto interpolation : {SimpleFluid::FVM::FaceCoefficientInterpolation::Harmonic,
                  SimpleFluid::FVM::FaceCoefficientInterpolation::Linear}) {
             Equation prepared(mesh,boundaries), full(mesh,homogeneous);
+            SimpleFluid::SolidHeatSolveDriver<Pack> prepared_driver(mesh);
+            SimpleFluid::SolidHeatSolveDriver<Pack> full_driver(mesh);
             prepared.set_boundary_heat_flux(flux); full.set_boundary_heat_flux(flux);
-            prepared.prepare_advance(old,.1,material,treatment,nullptr,&boundary_k,interpolation);
-            full.prepare_advance(zero,.1,material,treatment,nullptr,&boundary_k,interpolation);
-            const auto baseline_rhs = prepared.prepared_rhs();
+            prepared_driver.prepare_advance(prepared, old,.1,material,treatment,nullptr,&boundary_k,interpolation);
+            full_driver.prepare_advance(full, zero,.1,material,treatment,nullptr,&boundary_k,interpolation);
+            const auto baseline_rhs = prepared_driver.prepared_rhs(prepared);
             const auto baseline_norm = baseline_rhs->norm2();
-            const auto matrix = prepared.prepared_operator();
+            const auto matrix = prepared_driver.prepared_operator(prepared);
             Teuchos::RCP<const Pack::vector_type> retained;
             double retained_norm = 0.;
             for (double sign : {1.,-2.,.25}) {
@@ -558,13 +574,13 @@ TEST(SolidHeatConductionEquationTest, PreparedBoundaryResponseMatchesHomogeneous
                     for (size_t slot = 0; slot < values.size(); ++slot)
                         values[slot] = sign*(.3 + mesh->face_centroid(faces[slot]).x);
                 }
-                const auto response = prepared.prepared_boundary_response(increment);
+                const auto response = prepared_driver.prepared_boundary_response(prepared, increment);
                 full.set_boundary_heat_flux(increment);
-                const auto reference = full.prepared_rhs();
+                const auto reference = full_driver.prepared_rhs(full);
                 Pack::vector_type error(*response,Teuchos::Copy);
                 error.update(-1.,*reference,1.);
                 EXPECT_LT(error.normInf(),1e-11);
-                EXPECT_EQ(matrix.get(),prepared.prepared_operator().get());
+                EXPECT_EQ(matrix.get(),prepared_driver.prepared_operator(prepared).get());
                 EXPECT_EQ(baseline_norm,baseline_rhs->norm2());
                 if (!retained.is_null()) EXPECT_EQ(retained_norm,retained->norm2());
                 retained = response;retained_norm = response->norm2();
@@ -572,10 +588,10 @@ TEST(SolidHeatConductionEquationTest, PreparedBoundaryResponseMatchesHomogeneous
             auto invalid = flux;
             if (Tpetra::getDefaultComm()->getRank() == 0 && !invalid.value.empty())
                 invalid.value.begin()->second.front() = std::numeric_limits<double>::quiet_NaN();
-            EXPECT_THROW(prepared.prepared_boundary_response(invalid),std::exception);
-            EXPECT_DOUBLE_EQ(prepared.prepared_boundary_response(flux)->norm2(),0.);
+            EXPECT_THROW(prepared_driver.prepared_boundary_response(prepared, invalid),std::exception);
+            EXPECT_DOUBLE_EQ(prepared_driver.prepared_boundary_response(prepared, flux)->norm2(),0.);
             prepared.set_boundary_conditions(boundaries);
-            EXPECT_THROW(prepared.prepared_boundary_response(flux),std::logic_error);
+            EXPECT_THROW(prepared_driver.prepared_boundary_response(prepared, flux),std::logic_error);
         }
 }
 
@@ -586,20 +602,21 @@ TEST(SolidHeatConductionEquationTest, PreparedBoundaryResponseRejectsNonzeroFlux
         [](Pack::global_ordinal_type, const SolidMesh::Vec3&) { return true; });
     auto material = make_material(mesh,2.,3.,0.);
     Equation equation(mesh,{});
+    SimpleFluid::SolidHeatSolveDriver<Pack> equation_driver(mesh);
     Equation::boundary_cache_type flux{{},mesh};
     for (const auto& [id,batch] : mesh->boundary_batches())
         if (mesh->boundary_batch_name(id) == "ymax")
             flux.value[id] = SimpleFluid::ArrReal(batch.face_lids.size(),0.);
     equation.set_boundary_heat_flux(flux);
     Field baseline(mesh,300.,"zero_k_response");
-    equation.prepare_advance(baseline,.1,material);
-    equation.prepared_rhs();
-    EXPECT_DOUBLE_EQ(equation.prepared_boundary_response(flux)->norm2(),0.);
+    equation_driver.prepare_advance(equation, baseline,.1,material);
+    equation_driver.prepared_rhs(equation);
+    EXPECT_DOUBLE_EQ(equation_driver.prepared_boundary_response(equation, flux)->norm2(),0.);
     if (Tpetra::getDefaultComm()->getRank() == 0)
         for (auto& [id,values] : flux.value) std::fill(values.begin(),values.end(),1.);
-    EXPECT_THROW(equation.prepared_boundary_response(flux),std::exception);
+    EXPECT_THROW(equation_driver.prepared_boundary_response(equation, flux),std::exception);
     Equation::boundary_cache_type empty{{},mesh};
-    EXPECT_DOUBLE_EQ(equation.prepared_boundary_response(empty)->norm2(),0.);
+    EXPECT_DOUBLE_EQ(equation_driver.prepared_boundary_response(equation, empty)->norm2(),0.);
 }
 
 TEST(SolidHeatConductionEquationTest, PreparedBoundaryResponseSupportsEmptySolidRanks)
@@ -613,18 +630,20 @@ TEST(SolidHeatConductionEquationTest, PreparedBoundaryResponseSupportsEmptySolid
     EXPECT_EQ(total_empty,comm->getSize()-1);
     auto material = make_material(mesh,2.,3.,4.);
     Equation prepared(mesh,{}), full(mesh,{});
+    SimpleFluid::SolidHeatSolveDriver<Pack> prepared_driver(mesh);
+    SimpleFluid::SolidHeatSolveDriver<Pack> full_driver(mesh);
     Equation::boundary_cache_type flux{{},mesh};
     for (const auto& [id,batch] : mesh->boundary_batches())
         if (mesh->boundary_batch_name(id) == "ymax")
             flux.value[id] = SimpleFluid::ArrReal(batch.face_lids.size(),0.);
     prepared.set_boundary_heat_flux(flux);full.set_boundary_heat_flux(flux);
     Field baseline(mesh,300.,"empty_rank_baseline"), zero(mesh,0.,"empty_rank_zero");
-    prepared.prepare_advance(baseline,.1,material);full.prepare_advance(zero,.1,material);
-    prepared.prepared_rhs();
+    prepared_driver.prepare_advance(prepared, baseline,.1,material);full_driver.prepare_advance(full, zero,.1,material);
+    prepared_driver.prepared_rhs(prepared);
     for (auto& [id,values] : flux.value) std::fill(values.begin(),values.end(),3.);
     full.set_boundary_heat_flux(flux);
-    const auto response = prepared.prepared_boundary_response(flux);
-    const auto reference = full.prepared_rhs();
+    const auto response = prepared_driver.prepared_boundary_response(prepared, flux);
+    const auto reference = full_driver.prepared_rhs(full);
     Pack::vector_type error(*response,Teuchos::Copy);error.update(-1.,*reference,1.);
     EXPECT_LT(error.norm2(),1e-12);
     EXPECT_GT(response->norm2(),0.);
@@ -648,20 +667,21 @@ TEST(SolidHeatConductionEquationTest, PreparedBoundaryResponseFreezesExteriorCon
         boundary.thermal_diffusivity = 2.3e-5;
         boundary.thermal_expansion = 1.0 / 300.0;
         Equation equation(mesh, boundaries);
+        SimpleFluid::SolidHeatSolveDriver<Pack> equation_driver(mesh);
         Equation::boundary_cache_type flux{{}, mesh};
         for (const auto& [id, batch] : mesh->boundary_batches())
             if (mesh->boundary_batch_name(id) == "xmin")
                 flux.value[id] = SimpleFluid::ArrReal(batch.face_lids.size(), 0.0);
         equation.set_boundary_heat_flux(flux);
         Field baseline(mesh, 400.0, "baseline");
-        equation.prepare_advance(baseline, 1.0, material);
-        const auto rhs = equation.prepared_rhs();
-        const auto matrix = equation.prepared_operator();
+        equation_driver.prepare_advance(equation, baseline, 1.0, material);
+        const auto rhs = equation_driver.prepared_rhs(equation);
+        const auto matrix = equation_driver.prepared_operator(equation);
         for (auto& [id, values] : flux.value) std::fill(values.begin(), values.end(), 3.0);
-        const auto response = equation.prepared_boundary_response(flux);
+        const auto response = equation_driver.prepared_boundary_response(equation, flux);
         EXPECT_NEAR(response->getData()[0], -3.0, 1e-12);
-        EXPECT_EQ(matrix.get(), equation.prepared_operator().get());
-        EXPECT_EQ(rhs->norm2(), equation.prepared_rhs()->norm2());
+        EXPECT_EQ(matrix.get(), equation_driver.prepared_operator(equation).get());
+        EXPECT_EQ(rhs->norm2(), equation_driver.prepared_rhs(equation)->norm2());
     }
 }
 
@@ -671,20 +691,22 @@ TEST(SolidHeatConductionEquationTest, PreparedZeroConductivityRetainsOperator)
         [](Pack::global_ordinal_type, const SolidMesh::Vec3&) { return true; });
     auto material = make_material(mesh, 2.0, 3.0, 0.0);
     Equation equation(mesh, {});
+    SimpleFluid::SolidHeatSolveDriver<Pack> equation_driver(mesh);
     Field baseline(mesh, 400.0, "baseline"), candidate(mesh, 0.0, "candidate");
-    equation.prepare_advance(baseline, 1.0, material);
-    equation.prepared_rhs();
-    const auto matrix = equation.prepared_operator();
-    EXPECT_NO_THROW(equation.prepared_rhs());
-    EXPECT_TRUE(equation.advance_prepared(candidate).converged);
-    EXPECT_TRUE(equation.advance_prepared(candidate, {}, &candidate).converged);
+    equation_driver.prepare_advance(equation, baseline, 1.0, material);
+    equation_driver.prepared_rhs(equation);
+    const auto matrix = equation_driver.prepared_operator(equation);
+    EXPECT_NO_THROW(equation_driver.prepared_rhs(equation));
+    EXPECT_TRUE(equation_driver.advance_prepared(equation, candidate).converged);
+    EXPECT_TRUE(equation_driver.advance_prepared(equation, candidate, {}, &candidate).converged);
     EXPECT_NEAR(candidate.value(0), 400.0, 1e-10);
-    EXPECT_EQ(matrix.get(), equation.prepared_operator().get());
+    EXPECT_EQ(matrix.get(), equation_driver.prepared_operator(equation).get());
 }
 
 TEST(SolidHeatConductionEquationTest, PreparedTemperatureCopyUsesItsOwnOwnerAfterOriginalDestruction)
 {
     using TemperatureEquation = SimpleFluid::TemperatureDiffusionEquation<Pack, ParentMesh>;
+    using TemperatureDriver = SimpleFluid::TemperatureSolveDriver<Pack, ParentMesh>;
     using TemperatureField = SimpleFluid::ScalarCellFieldStored<Pack, ParentMesh>;
     auto source = SimpleFluid::test::build_mesh<Pack>(SimpleFluid::test::make_single_hex_database());
     SimpleFluid::SP<const ParentMesh> mesh = std::make_shared<ParentMesh>(*source);
@@ -698,29 +720,32 @@ TEST(SolidHeatConductionEquationTest, PreparedTemperatureCopyUsesItsOwnOwnerAfte
     SimpleFluid::BoundaryConditionSet boundaries;
     boundaries.convection["xmax"].heat_transfer_coefficient = 2.0;
     std::unique_ptr<TemperatureEquation> copied;
+    std::unique_ptr<TemperatureDriver> copied_driver;
     {
         TemperatureEquation original(mesh, boundaries);
-        original.prepare_physical_advance(baseline, zero_flux, 1.0, material);
+        TemperatureDriver original_driver(mesh);
+        original_driver.prepare_physical_advance(original, baseline, zero_flux, 1.0, material);
         copied = std::make_unique<TemperatureEquation>(original);
-        const auto rhs = copied->prepared_rhs();
+        copied_driver = std::make_unique<TemperatureDriver>(original_driver);
+        const auto rhs = copied_driver->prepared_rhs(*copied);
         ASSERT_FALSE(rhs.is_null());
         EXPECT_NEAR(rhs->getData()[0], 700.0, 1e-10);
-        EXPECT_TRUE(original.prepared_operator().is_null());
-        EXPECT_TRUE(copied->advance_prepared(candidate).converged);
+        EXPECT_TRUE(original_driver.prepared_operator(original).is_null());
+        EXPECT_TRUE(copied_driver->advance_prepared(*copied, candidate).converged);
         EXPECT_NEAR(candidate.value(0), 350.0, 1e-10);
     }
-    // The callable retains frozen inputs, and receives the invoking owner.
-    // Neither it nor a later solve depends on the original object's lifetime.
+    // The copied driver retains frozen inputs independently of the original objects.
     baseline.owned_data().putScalar(900.0);
     material.density.owned_data().putScalar(17.0);
-    EXPECT_NO_THROW(copied->prepared_rhs());
-    EXPECT_TRUE(copied->advance_prepared(candidate, {}, &candidate).converged);
+    EXPECT_NO_THROW(copied_driver->prepared_rhs(*copied));
+    EXPECT_TRUE(copied_driver->advance_prepared(*copied, candidate, {}, &candidate).converged);
     EXPECT_NEAR(candidate.value(0), 350.0, 1e-10);
 }
 
 TEST(SolidHeatConductionEquationTest, PreparedTemperatureCopyDetachesPreviouslyAssembledOperator)
 {
     using TemperatureEquation = SimpleFluid::TemperatureDiffusionEquation<Pack, ParentMesh>;
+    using TemperatureDriver = SimpleFluid::TemperatureSolveDriver<Pack, ParentMesh>;
     using TemperatureField = SimpleFluid::ScalarCellFieldStored<Pack, ParentMesh>;
     auto source = SimpleFluid::test::build_mesh<Pack>(SimpleFluid::test::make_single_hex_database());
     SimpleFluid::SP<const ParentMesh> mesh = std::make_shared<ParentMesh>(*source);
@@ -734,22 +759,24 @@ TEST(SolidHeatConductionEquationTest, PreparedTemperatureCopyDetachesPreviouslyA
     SimpleFluid::BoundaryConditionSet boundaries;
     boundaries.convection["xmax"].heat_transfer_coefficient = 2.0;
     TemperatureEquation original(mesh, boundaries);
-    original.prepare_physical_advance(baseline, zero_flux, 1.0, material);
-    ASSERT_TRUE(original.advance_prepared(candidate).converged);
+    TemperatureDriver original_driver(mesh);
+    original_driver.prepare_physical_advance(original, baseline, zero_flux, 1.0, material);
+    ASSERT_TRUE(original_driver.advance_prepared(original, candidate).converged);
     TemperatureEquation copied(original);
-    const auto original_matrix = original.prepared_operator();
+    TemperatureDriver copied_driver(original_driver);
+    const auto original_matrix = original_driver.prepared_operator(original);
     // Repreparing the original may refill its existing matrix in place.
     // The copy must detach it and rebuild from its own frozen coefficients.
     material.density.owned_data().putScalar(2.0);
-    original.prepare_physical_advance(baseline, zero_flux, 1.0, material);
-    const auto original_rhs = original.prepared_rhs();
+    original_driver.prepare_physical_advance(original, baseline, zero_flux, 1.0, material);
+    const auto original_rhs = original_driver.prepared_rhs(original);
     EXPECT_NEAR(original_rhs->getData()[0], 1100.0, 1e-10);
-    const auto copied_rhs = copied.prepared_rhs();
+    const auto copied_rhs = copied_driver.prepared_rhs(copied);
     ASSERT_FALSE(copied_rhs.is_null());
     EXPECT_NEAR(copied_rhs->getData()[0], 700.0, 1e-10);
-    EXPECT_NE(original_matrix.get(), copied.prepared_operator().get());
-    EXPECT_TRUE(copied.advance_prepared(candidate).converged);
+    EXPECT_NE(original_matrix.get(), copied_driver.prepared_operator(copied).get());
+    EXPECT_TRUE(copied_driver.advance_prepared(copied, candidate).converged);
     EXPECT_NEAR(candidate.value(0), 350.0, 1e-10);
-    EXPECT_TRUE(original.advance_prepared(candidate).converged);
+    EXPECT_TRUE(original_driver.advance_prepared(original, candidate).converged);
     EXPECT_NEAR(candidate.value(0), 1100.0 / 3.0, 1e-10);
 }

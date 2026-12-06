@@ -12,6 +12,7 @@
 #include "geometry/unitTests/test_skewed_prism_mesh_helpers.hh"
 #include "parallel/MeshPartitioner.hh"
 #include "solvers/CoupledPressureVelocitySolver.hh"
+#include "solvers/MomentumSolveDriver.hh"
 #include "utils/testing_environment.hh"
 #include <cmath>
 #include <gtest/gtest.h>
@@ -236,7 +237,8 @@ TEST_P(CompositeMeshTest, ReferenceSolveAndRetainedGenerations)
     BoundaryConditionSet boundaries;
     const auto boundary = FVM::cache_velocity_boundary_conditions<Pack>(mesh, boundaries);
     IncompressibleMomentumEquation<Pack, Handle> equation(mesh);
-    Solver solver(mesh);
+    MomentumSolveDriver<Pack> driver(mesh);
+    Solver solver(mesh, driver.assembly_workspace());
     TimeStepperOptions options;
     options.time_step = .02;
     auto reference = solver.assemble(equation, velocity, pressure, flux, boundary, boundaries, options, 7.0);
@@ -278,14 +280,31 @@ TEST_P(CompositeMeshTest, ReferenceSolveAndRetainedGenerations)
     composite.linear_operator->apply(x, b);
     expect_near(a, b, 100.0);
     expect_near(saved_rhs, *composite.rhs);
-    // Retain only the operator across cache clearing and an equation update.
-    auto retained = composite.linear_operator;
-    composite = {};
+    // Only one rank retains the block operator after clearing the coupled cache.
+    auto retained_momentum = updated.momentum;
+    const bool retain_operator = mesh->owned_cell_map()->getComm()->getRank() == 0;
+    auto retained = retain_operator ? updated.linear_operator : Teuchos::null;
+    MV momentum_probe(retained_momentum->getDomainMap(), 2), retained_action(retained_momentum->getRangeMap(), 2);
+    MV current_action(retained_momentum->getRangeMap(), 2);
+    fill(momentum_probe);
+    retained_momentum->apply(momentum_probe, retained_action);
+    updated = {};
     solver.clear_cache();
+
+    options.time_step *= 2;
+    VectorCellFieldStored<Pack> segregated_velocity(mesh, "segregated_u");
+    const auto segregated = driver.advance(
+        equation, decltype(equation)::NormalizedInputs{velocity, flux, boundary, options}, segregated_velocity, linear);
+    EXPECT_TRUE(segregated.converged);
+    retained_momentum->apply(momentum_probe, current_action);
+    expect_near(retained_action, current_action, 100.0);
+
     options.time_step *= 2;
     updated = solver.assemble(equation, velocity, pressure, flux, boundary, boundaries, options, 7.0);
-    retained->apply(x, b);
-    expect_near(a, b, 100.0);
+    EXPECT_NE(updated.momentum.getRawPtr(), retained_momentum.getRawPtr());
+    retained_momentum->apply(momentum_probe, current_action);
+    expect_near(retained_action, current_action, 100.0);
+    EXPECT_EQ(retained.is_null(), !retain_operator);
 }
 TEST(CoupledBlockOperatorTest, ProductionReuseAndStorageRelease)
 {
