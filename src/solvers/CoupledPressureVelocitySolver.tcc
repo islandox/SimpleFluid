@@ -16,7 +16,9 @@
 #include "FVM/FaceFlux.hh"
 #include "FVM/TransportSystem.hh"
 #include "equations/BoussinesqMomentumEquation.hh"
+#include "equations/EquationValidation.hh"
 #include "equations/IncompressibleMomentumEquation.hh"
+#include "solvers/MomentumSolveDriver.hh"
 #include "parallel/CommunicatorCompatibility.hh"
 
 #include <BelosTpetraAdapter.hpp>
@@ -906,7 +908,24 @@ bool CoupledPressureVelocitySolver<Pack, MeshType>::StaticGeometryCache::empty()
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
 CoupledPressureVelocitySolver<Pack, MeshType>::CoupledPressureVelocitySolver(SP<const mesh_type> mesh)
+    : CoupledPressureVelocitySolver(std::move(mesh), nullptr)
+{
+}
+
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+CoupledPressureVelocitySolver<Pack, MeshType>::CoupledPressureVelocitySolver(
+    SP<const mesh_type> mesh, MomentumAssemblyWorkspace<Pack, mesh_type>& momentum)
+    : CoupledPressureVelocitySolver(std::move(mesh), &momentum)
+{
+}
+
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+CoupledPressureVelocitySolver<Pack, MeshType>::CoupledPressureVelocitySolver(
+    SP<const mesh_type> mesh, MomentumAssemblyWorkspace<Pack, mesh_type>* momentum)
     : d_mesh(EquationValidation::require_non_null_mesh(std::move(mesh), "CoupledPressureVelocitySolver")),
+      d_owned_momentum_workspace(
+          momentum == nullptr ? std::make_unique<MomentumAssemblyWorkspace<Pack, mesh_type>>(d_mesh) : nullptr),
+      d_momentum_workspace(momentum == nullptr ? *d_owned_momentum_workspace : *momentum),
       d_coupled_map(detail::make_coupled_map<Pack>(*d_mesh)),
       d_boundary_locations(FVM::detail::boundary_face_locations(*d_mesh)),
       d_geometry_epoch(mesh_geometry_epoch(*d_mesh))
@@ -1422,7 +1441,7 @@ CoupledPressureVelocitySolver<Pack, MeshType>::assemble(const momentum_equation_
                                     "field when boundary viscosity data is supplied.");
     }
 
-    prepare_numeric_generation(momentum_equation, time_options, purpose);
+    prepare_numeric_generation(time_options, purpose);
     const auto* correction_field =
         time_options.non_orthogonal_treatment == FVM::NonOrthogonalTreatment::Implicit ? nullptr : &velocity;
     auto turbulence_source = [&](local_ordinal_type cell_lid)
@@ -1432,26 +1451,18 @@ CoupledPressureVelocitySolver<Pack, MeshType>::assemble(const momentum_equation_
                    : turbulent_kinetic_energy_gradient->value(cell_lid) * scalar_type{-2.0 / 3.0};
     };
 
-    typename momentum_equation_type::system_type momentum;
-    if (dynamic_viscosity_override != nullptr)
-    {
-        momentum = momentum_equation.assemble_physical_system(velocity, face_fluxes, velocity_boundary_cache,
-            time_options, *dynamic_viscosity_override, reference_density, turbulence_source, correction_field,
-            boundary_dynamic_viscosity);
-    }
-    else if (turbulent_kinetic_energy_gradient != nullptr)
-    {
-        momentum = momentum_equation.assemble_system(
-            velocity, face_fluxes, velocity_boundary_cache, time_options, turbulence_source, correction_field);
-    }
-    else
-    {
-        momentum = momentum_equation.assemble_system(
-            velocity, face_fluxes, velocity_boundary_cache, time_options, correction_field);
-    }
+    const typename momentum_equation_type::NormalizedInputs transport{
+        velocity, face_fluxes, velocity_boundary_cache, time_options, turbulence_source};
+    const auto momentum =
+        dynamic_viscosity_override != nullptr
+            ? d_momentum_workspace.assemble(momentum_equation.close_physical({transport, *dynamic_viscosity_override,
+                                                reference_density, boundary_dynamic_viscosity}),
+                  correction_field)
+            : d_momentum_workspace.assemble(momentum_equation.close_normalized(transport), correction_field);
+
     auto coupled = assemble_coupled_system(momentum, velocity, pressure, velocity_boundary_cache, boundary_conditions,
         time_options, reference_density, zero_target, false, purpose);
-    momentum_equation.protect_numeric_generation(coupled.numeric_lease);
+    d_momentum_workspace.protect_numeric_generation(coupled.numeric_lease);
     return coupled;
 }
 
@@ -1482,7 +1493,7 @@ CoupledPressureVelocitySolver<Pack, MeshType>::assemble(const momentum_equation_
                                     "field when boundary viscosity data is supplied.");
     }
 
-    prepare_numeric_generation(momentum_equation, time_options, purpose);
+    prepare_numeric_generation(time_options, purpose);
     const auto* correction_field =
         time_options.non_orthogonal_treatment == FVM::NonOrthogonalTreatment::Implicit ? nullptr : &velocity;
     auto turbulence_source = [&](local_ordinal_type cell_lid)
@@ -1492,26 +1503,18 @@ CoupledPressureVelocitySolver<Pack, MeshType>::assemble(const momentum_equation_
                    : turbulent_kinetic_energy_gradient->value(cell_lid) * scalar_type{-2.0 / 3.0};
     };
 
-    typename momentum_equation_type::system_type momentum;
-    if (dynamic_viscosity_override != nullptr)
-    {
-        momentum = momentum_equation.assemble_physical_system(velocity, face_fluxes, velocity_boundary_cache,
-            time_options, *dynamic_viscosity_override, reference_density, turbulence_source, correction_field,
-            boundary_dynamic_viscosity, ale);
-    }
-    else if (turbulent_kinetic_energy_gradient != nullptr)
-    {
-        momentum = momentum_equation.assemble_system(
-            velocity, face_fluxes, velocity_boundary_cache, time_options, turbulence_source, correction_field, ale);
-    }
-    else
-    {
-        momentum = momentum_equation.assemble_system(
-            velocity, face_fluxes, velocity_boundary_cache, time_options, correction_field, ale);
-    }
+    const typename momentum_equation_type::NormalizedInputs transport{
+        velocity, face_fluxes, velocity_boundary_cache, time_options, turbulence_source, ale};
+    const auto momentum =
+        dynamic_viscosity_override != nullptr
+            ? d_momentum_workspace.assemble(momentum_equation.close_physical({transport, *dynamic_viscosity_override,
+                                                reference_density, boundary_dynamic_viscosity}),
+                  correction_field)
+            : d_momentum_workspace.assemble(momentum_equation.close_normalized(transport), correction_field);
+
     auto coupled = assemble_coupled_system(momentum, velocity, pressure, velocity_boundary_cache, boundary_conditions,
         time_options, reference_density, continuity_target, true, purpose);
-    momentum_equation.protect_numeric_generation(coupled.numeric_lease);
+    d_momentum_workspace.protect_numeric_generation(coupled.numeric_lease);
     return coupled;
 }
 
@@ -1540,7 +1543,7 @@ CoupledPressureVelocitySolver<Pack, MeshType>::assemble(const boussinesq_momentu
             *d_mesh, *turbulent_kinetic_energy_gradient, "CoupledPressureVelocitySolver");
     }
 
-    prepare_numeric_generation(momentum_equation, time_options, purpose);
+    prepare_numeric_generation(time_options, purpose);
     const auto* correction_field =
         time_options.non_orthogonal_treatment == FVM::NonOrthogonalTreatment::Implicit ? nullptr : &velocity;
     auto turbulence_source = [&](local_ordinal_type cell_lid) -> typename velocity_field_type::vec_type
@@ -1549,27 +1552,17 @@ CoupledPressureVelocitySolver<Pack, MeshType>::assemble(const boussinesq_momentu
                    ? typename velocity_field_type::vec_type{}
                    : turbulent_kinetic_energy_gradient->value(cell_lid) * scalar_type{-2.0 / 3.0};
     };
-    typename BoussinesqMomentumEquation<Pack>::system_type momentum;
-    if (material != nullptr)
-    {
-        momentum = momentum_equation.assemble_physical_system(velocity, face_fluxes, temperature,
-            velocity_boundary_cache, time_options, *material, reference_density, density_feedback_enabled,
-            turbulence_source, correction_field, dynamic_viscosity_override, boundary_dynamic_viscosity);
-    }
-    else if (turbulent_kinetic_energy_gradient != nullptr)
-    {
-        momentum = momentum_equation.assemble_system(velocity, face_fluxes, temperature, velocity_boundary_cache,
-            time_options, turbulence_source, correction_field);
-    }
-    else
-    {
-        momentum = momentum_equation.assemble_system(
-            velocity, face_fluxes, temperature, velocity_boundary_cache, time_options, correction_field);
-    }
+    const typename momentum_equation_type::NormalizedInputs transport{
+        velocity, face_fluxes, velocity_boundary_cache, time_options, turbulence_source};
+    const auto momentum = material != nullptr
+        ? d_momentum_workspace.assemble(momentum_equation.close_physical({transport, temperature, *material,
+              reference_density, density_feedback_enabled, dynamic_viscosity_override, boundary_dynamic_viscosity}),
+              correction_field)
+        : d_momentum_workspace.assemble(momentum_equation.close_normalized({transport, temperature}), correction_field);
 
     auto coupled = assemble_coupled_system(momentum, velocity, pressure, velocity_boundary_cache, boundary_conditions,
         time_options, reference_density, zero_target, false, purpose);
-    momentum_equation.protect_numeric_generation(coupled.numeric_lease);
+    d_momentum_workspace.protect_numeric_generation(coupled.numeric_lease);
     return coupled;
 }
 
@@ -1598,7 +1591,7 @@ CoupledPressureVelocitySolver<Pack, MeshType>::assemble(const boussinesq_momentu
             *d_mesh, *turbulent_kinetic_energy_gradient, "CoupledPressureVelocitySolver");
     }
 
-    prepare_numeric_generation(momentum_equation, time_options, purpose);
+    prepare_numeric_generation(time_options, purpose);
     const auto* correction_field =
         time_options.non_orthogonal_treatment == FVM::NonOrthogonalTreatment::Implicit ? nullptr : &velocity;
     auto turbulence_source = [&](local_ordinal_type cell_lid) -> typename velocity_field_type::vec_type
@@ -1607,27 +1600,17 @@ CoupledPressureVelocitySolver<Pack, MeshType>::assemble(const boussinesq_momentu
                    ? typename velocity_field_type::vec_type{}
                    : turbulent_kinetic_energy_gradient->value(cell_lid) * scalar_type{-2.0 / 3.0};
     };
-    typename BoussinesqMomentumEquation<Pack>::system_type momentum;
-    if (material != nullptr)
-    {
-        momentum = momentum_equation.assemble_physical_system(velocity, face_fluxes, temperature,
-            velocity_boundary_cache, time_options, *material, reference_density, density_feedback_enabled,
-            turbulence_source, correction_field, dynamic_viscosity_override, boundary_dynamic_viscosity, ale);
-    }
-    else if (turbulent_kinetic_energy_gradient != nullptr)
-    {
-        momentum = momentum_equation.assemble_system(velocity, face_fluxes, temperature, velocity_boundary_cache,
-            time_options, turbulence_source, correction_field, ale);
-    }
-    else
-    {
-        momentum = momentum_equation.assemble_system(
-            velocity, face_fluxes, temperature, velocity_boundary_cache, time_options, correction_field, ale);
-    }
+    const typename momentum_equation_type::NormalizedInputs transport{
+        velocity, face_fluxes, velocity_boundary_cache, time_options, turbulence_source, ale};
+    const auto momentum = material != nullptr
+        ? d_momentum_workspace.assemble(momentum_equation.close_physical({transport, temperature, *material,
+              reference_density, density_feedback_enabled, dynamic_viscosity_override, boundary_dynamic_viscosity}),
+              correction_field)
+        : d_momentum_workspace.assemble(momentum_equation.close_normalized({transport, temperature}), correction_field);
 
     auto coupled = assemble_coupled_system(momentum, velocity, pressure, velocity_boundary_cache, boundary_conditions,
         time_options, reference_density, continuity_target, true, purpose);
-    momentum_equation.protect_numeric_generation(coupled.numeric_lease);
+    d_momentum_workspace.protect_numeric_generation(coupled.numeric_lease);
     return coupled;
 }
 
@@ -1679,7 +1662,7 @@ bool CoupledPressureVelocitySolver<Pack, MeshType>::has_external_generation() co
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
 void CoupledPressureVelocitySolver<Pack, MeshType>::prepare_numeric_generation(
-    const momentum_equation_type& equation, const TimeStepperOptions& options, CoupledAssemblyPurpose purpose) const
+    const TimeStepperOptions& options, CoupledAssemblyPurpose purpose) const
 {
     // Validate before any momentum mutation, including ranks with no boundary.
     const int requested[] = {static_cast<int>(options.coupled_operator_backend), static_cast<int>(purpose)};
@@ -1728,7 +1711,6 @@ void CoupledPressureVelocitySolver<Pack, MeshType>::prepare_numeric_generation(
         (options.coupled_operator_backend != d_cached_system.operator_backend ||
             options.pressure_gradient_scheme != d_static_geometry.gradient_scheme))
         invalidate_cache();
-    static_cast<void>(equation);
 }
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>

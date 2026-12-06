@@ -2,7 +2,7 @@
  * @brief Native temperature response parity and direct coefficient-view contracts.
  */
 #include "FVM/TransportSystemFactory.hh"
-#include "equations/TemperatureDiffusionEquation.hh"
+#include "solvers/TemperatureSolveDriver.hh"
 #include "geometry/mesh/PartitionedMeshBase.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
 #include "parallel/MeshPartitioner.hh"
@@ -99,12 +99,14 @@ TEST(TemperaturePreparedResponseTest, NativeResponseMatchesPowerAndHomogeneousSk
             for (auto interpolation : {FaceCoefficientInterpolation::Harmonic, FaceCoefficientInterpolation::Linear})
             {
                 Equation equation(mesh, boundaries);
+                TemperatureSolveDriver<Pack, Handle> equation_driver(mesh);
                 equation.set_boundary_heat_flux(support);
-                equation.prepare_physical_advance(
+                equation_driver.prepare_physical_advance(
+                    equation,
                     baseline, flux, 0.1, material, treatment, nullptr, &boundary_k, interpolation);
-                const auto baseline_rhs = equation.prepared_rhs();
+                const auto baseline_rhs = equation_driver.prepared_rhs(equation);
                 const auto baseline_norm = baseline_rhs->norm2();
-                const auto matrix = equation.prepared_operator();
+                const auto matrix = equation_driver.prepared_operator(equation);
                 const auto matrix_norm = matrix->getFrobeniusNorm();
                 Teuchos::RCP<const Pack::vector_type> retained;
                 double retained_norm = 0.0;
@@ -123,7 +125,7 @@ TEST(TemperaturePreparedResponseTest, NativeResponseMatchesPowerAndHomogeneousSk
                                 expected[owner] -= values[slot] * mesh->face_area(faces[slot]);
                         }
                     }
-                    const auto response = equation.prepared_boundary_response(increment);
+                    const auto response = equation_driver.prepared_boundary_response(equation, increment);
                     EXPECT_GT(response->normInf(), 1e-6);
                     if (!skewed)
                         for (size_t row = 0; row < expected.size(); ++row)
@@ -151,7 +153,7 @@ TEST(TemperaturePreparedResponseTest, NativeResponseMatchesPowerAndHomogeneousSk
                     Pack::vector_type error(*response, Teuchos::Copy);
                     error.update(-1.0, *reference.rhs, 1.0);
                     EXPECT_LT(error.normInf(), 1e-11);
-                    EXPECT_EQ(matrix.get(), equation.prepared_operator().get());
+                    EXPECT_EQ(matrix.get(), equation_driver.prepared_operator(equation).get());
                     EXPECT_EQ(matrix_norm, matrix->getFrobeniusNorm());
                     EXPECT_EQ(baseline_norm, baseline_rhs->norm2());
                     if (!retained.is_null())

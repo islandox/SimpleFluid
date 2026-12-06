@@ -5,7 +5,7 @@
 
 #include <gtest/gtest.h>
 
-#include "equations/SolidHeatConductionEquation.hh"
+#include "solvers/SolidHeatSolveDriver.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "utils/testing_environment.hh"
 
@@ -74,14 +74,15 @@ TEST(SolidHeatConductionMultiRankTest, ConvectionConservesEnergyAndFailsCollecti
     // Both cut faces see the same exterior; each unit cell has one such face.
     boundaries.convection["solid_interface"].heat_transfer_coefficient = 2.0;
     SimpleFluid::SolidHeatConductionEquation<Pack> equation(mesh, boundaries);
-    equation.advance(temperature, 1.0, material, temperature);
+    SimpleFluid::SolidHeatSolveDriver<Pack> equation_driver(mesh);
+    equation_driver.advance(equation, temperature, 1.0, material, temperature);
     EXPECT_NEAR(temperature.value(0), 350.0, 1e-10);
     EXPECT_NEAR(global_energy(temperature), 700.0, 1e-10);
     Field old_temperature(mesh, 400.0, "old_temperature");
     if (comm->getRank() == 0)
         old_temperature.set_owned_value(0, -1.0);
     old_temperature.sync_ghosts();
-    EXPECT_ANY_THROW(equation.advance(old_temperature, 1.0, material, temperature));
+    EXPECT_ANY_THROW(equation_driver.advance(equation, old_temperature, 1.0, material, temperature));
     EXPECT_NEAR(temperature.value(0), 350.0, 1e-10);
     if (comm->getRank() == 0)
         boundaries.convection["solid_interface"].ambient_temperature = 310.0;
@@ -106,8 +107,9 @@ TEST(SolidHeatConductionMultiRankTest, ConservesEnergyAcrossPartitionedSolidCell
     auto material = make_material(mesh);
     SimpleFluid::BoundaryConditionSet boundaries;
     SimpleFluid::SolidHeatConductionEquation<Pack> equation(mesh, boundaries);
-    const auto statistics =
-        equation.advance(temperature, 0.1, material, temperature, SimpleFluid::FVM::NonOrthogonalTreatment::Implicit);
+    SimpleFluid::SolidHeatSolveDriver<Pack> equation_driver(mesh);
+    const auto statistics = equation_driver.advance(
+        equation, temperature, 0.1, material, temperature, SimpleFluid::FVM::NonOrthogonalTreatment::Implicit);
 
     EXPECT_TRUE(statistics.converged);
     EXPECT_NEAR(global_energy(temperature), energy_before, 1.0e-10);
@@ -138,10 +140,11 @@ TEST(SolidHeatConductionMultiRankTest, SupportsRanksWithoutSolidCells)
     auto material = make_material(mesh, 0.0);
     SimpleFluid::BoundaryConditionSet boundaries;
     SimpleFluid::SolidHeatConductionEquation<Pack> equation(mesh, boundaries);
-    const auto first_statistics =
-        equation.advance(temperature, 0.5, material, temperature, [](Pack::local_ordinal_type) { return 16.0; });
-    const auto second_statistics =
-        equation.advance(temperature, 0.5, material, temperature, [](Pack::local_ordinal_type) { return 16.0; });
+    SimpleFluid::SolidHeatSolveDriver<Pack> equation_driver(mesh);
+    const auto first_statistics = equation_driver.advance(
+        equation, temperature, 0.5, material, temperature, [](Pack::local_ordinal_type) { return 16.0; });
+    const auto second_statistics = equation_driver.advance(
+        equation, temperature, 0.5, material, temperature, [](Pack::local_ordinal_type) { return 16.0; });
     EXPECT_TRUE(first_statistics.converged);
     EXPECT_TRUE(second_statistics.converged);
 
@@ -161,13 +164,14 @@ TEST(SolidHeatConductionMultiRankTest, RejectsRankLocalMissingSource)
     auto material = make_material(mesh);
     SimpleFluid::BoundaryConditionSet boundaries;
     SimpleFluid::SolidHeatConductionEquation<Pack> equation(mesh, boundaries);
+    SimpleFluid::SolidHeatSolveDriver<Pack> equation_driver(mesh);
     SimpleFluid::SolidHeatConductionEquation<Pack>::source_type source;
     if (rank == 0)
     {
         source = [](Pack::local_ordinal_type) { return 0.0; };
     }
 
-    EXPECT_ANY_THROW(equation.advance(temperature, 0.1, material, temperature, source));
+    EXPECT_ANY_THROW(equation_driver.advance(equation, temperature, 0.1, material, temperature, source));
 }
 
 /** @brief Conductivity-override selection must agree on every rank. */
@@ -181,9 +185,10 @@ TEST(SolidHeatConductionMultiRankTest, RejectsRankInconsistentConductivityOverri
     auto material = make_material(mesh);
     SimpleFluid::BoundaryConditionSet boundaries;
     SimpleFluid::SolidHeatConductionEquation<Pack> equation(mesh, boundaries);
+    SimpleFluid::SolidHeatSolveDriver<Pack> equation_driver(mesh);
     const Field* override_on_this_rank = rank == 0 ? &conductivity_override : nullptr;
 
-    EXPECT_THROW(equation.advance(temperature, 0.1, material, temperature,
+    EXPECT_THROW(equation_driver.advance(equation, temperature, 0.1, material, temperature,
                      SimpleFluid::FVM::NonOrthogonalTreatment::Implicit, {}, override_on_this_rank),
         std::invalid_argument);
 }
@@ -198,10 +203,11 @@ TEST(SolidHeatConductionMultiRankTest, RejectsRankInconsistentBoundaryConductivi
     auto material = make_material(mesh);
     SimpleFluid::BoundaryConditionSet boundaries;
     SimpleFluid::SolidHeatConductionEquation<Pack> equation(mesh, boundaries);
+    SimpleFluid::SolidHeatSolveDriver<Pack> equation_driver(mesh);
     SimpleFluid::FVM::FieldStoredBoundaryCache<Pack, SolidMesh> cache{{}, mesh};
     const auto* cache_on_this_rank = rank == 0 ? &cache : nullptr;
 
-    EXPECT_THROW(equation.advance(temperature, 0.1, material, temperature,
+    EXPECT_THROW(equation_driver.advance(equation, temperature, 0.1, material, temperature,
                      SimpleFluid::FVM::NonOrthogonalTreatment::Implicit, {}, nullptr, cache_on_this_rank),
         std::invalid_argument);
 }

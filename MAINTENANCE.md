@@ -274,6 +274,9 @@ Important entry points for a manual review are:
 - `src/solvers/BoussinesqSolver.hh` for thermal and multiphysics integration.
 - `src/equations/SolidHeatConductionEquation.hh` for zero-advection physical
   heat conduction in a solid region.
+- `src/solvers/MomentumSolveDriver.hh`, `src/solvers/VariableDensityMomentumDriver.hh`,
+  `src/solvers/TemperatureSolveDriver.hh`, and `src/solvers/SolidHeatSolveDriver.hh`
+  for persistent assembly, warm starts, linear solves, and candidate publication.
 
 Template declarations and definitions are intentionally split among `.hh`,
 `.tcc`, `.ipp`, and `FVM/details` files in several modules. Public FVM headers
@@ -588,7 +591,7 @@ scalar block applications own halo communication. Do not allocate a coupled
 CRS graph to recover its column map. Existing assembled systems retain both
 handles as aliases of the same allocation.
 
-The equation's weak `NumericAssemblyLease` prevents in-place momentum updates
+The momentum assembly workspace's weak `NumericAssemblyLease` prevents in-place momentum updates
 while a caller retains a coupled generation. Only the solver's collective
 ownership check may release protection; it accounts for the assembled alias
 and dormant Belos iteration. Cache clearing must leave retained generations

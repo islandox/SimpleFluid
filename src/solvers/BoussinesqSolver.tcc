@@ -108,7 +108,8 @@ BoussinesqSolver<Pack>::BoussinesqSolver(SP<const MeshHandle<Pack>> mesh, Bounda
     bool physical_model_enabled, PhysicalModelTag)
     : base_type(std::move(mesh), std::move(boundary_conditions), time_options, linear_options,
           typename base_type::DeferredMomentumEquationTag{}),
-      d_model_options(std::move(model_options)), d_physical_model_enabled(physical_model_enabled)
+      d_temperature_driver(d_mesh), d_model_options(std::move(model_options)),
+      d_physical_model_enabled(physical_model_enabled)
 {
     detail::validate_model_options(d_model_options, d_problem.time_options());
 
@@ -519,18 +520,21 @@ template<TpetraTypePack Pack> auto BoussinesqSolver<Pack>::advance_momentum() ->
         return acceleration;
     };
 
+    const typename momentum_equation_type::NormalizedInputs transport{velocity(), *momentum_flux,
+        boussinesq_velocity_boundary_cache(), d_problem.time_options(), pressure_source, ale};
+    auto& equation = boussinesq_momentum_equation();
     if (physical_transport_enabled())
     {
-        return boussinesq_momentum_equation().advance_velocity_physical(velocity(), *momentum_flux, temperature(),
-            boussinesq_velocity_boundary_cache(), d_problem.time_options(), stored_material_properties(),
-            d_model_options.reference_density, d_model_options.density_feedback_enabled, velocity(), pressure_source,
-            this->momentum_linear_solver_options(),
+        return this->d_momentum_driver.advance(equation, typename boussinesq_momentum_equation_type::PhysicalInputs{
+            transport, temperature(), stored_material_properties(), d_model_options.reference_density,
+            d_model_options.density_feedback_enabled,
             turbulence != nullptr ? &turbulence->effective_dynamic_viscosity() : nullptr,
-            turbulence != nullptr ? turbulence->effective_dynamic_viscosity_boundary_cache() : nullptr, ale);
+            turbulence != nullptr ? turbulence->effective_dynamic_viscosity_boundary_cache() : nullptr},
+            velocity(), this->momentum_linear_solver_options());
     }
-    return boussinesq_momentum_equation().advance_velocity(velocity(), *momentum_flux, temperature(),
-        boussinesq_velocity_boundary_cache(), d_problem.time_options(), velocity(), pressure_source,
-        this->momentum_linear_solver_options(), ale);
+    return this->d_momentum_driver.advance(equation,
+        typename boussinesq_momentum_equation_type::NormalizedInputs{transport, temperature()},
+        velocity(), this->momentum_linear_solver_options());
 }
 
 /**
@@ -791,7 +795,8 @@ void BoussinesqSolver<Pack>::advance_temperature_transport(
             return total;
         };
         const auto& transport_flux = (transport.flux ? *transport.flux : projected_face_fluxes());
-        temperature_statistics = temperature_equation().advance_physical(temperature(), transport_flux, time_step,
+        temperature_statistics = d_temperature_driver.advance_physical(
+            temperature_equation(), temperature(), transport_flux, time_step,
             stored_material_properties(), temperature(), total_power_density,
             d_problem.time_options().non_orthogonal_treatment, d_problem.linear_options(),
             turbulence != nullptr ? &turbulence->effective_thermal_conductivity() : nullptr,
@@ -801,7 +806,8 @@ void BoussinesqSolver<Pack>::advance_temperature_transport(
     }
     else
     {
-        temperature_statistics = temperature_equation().advance_semi_implicit(temperature(), projected_face_fluxes(),
+        temperature_statistics = d_temperature_driver.advance_semi_implicit(
+            temperature_equation(), temperature(), projected_face_fluxes(),
             time_step, d_problem.time_options().thermal_diffusivity, temperature(),
             d_problem.time_options().non_orthogonal_treatment, d_problem.linear_options());
     }
@@ -1335,11 +1341,11 @@ auto BoussinesqSolver<Pack>::evaluate_diagnostics(const SolverDiagnosticsOptions
         for(size_t i=0;i<ale->new_density.size();++i) diagnostic_density->set_owned_value(static_cast<local_ordinal_type>(i),ale->new_density[i]);
         diagnostic_density->sync_ghosts();
     }
-    const auto system=original.assemble_steady_physical(t,flux,d_problem.time_options().time_step,material,power,
-        d_problem.time_options().non_orthogonal_treatment,
+    const auto system = d_temperature_driver.assemble_steady_physical(original, t, flux,
+        d_problem.time_options().time_step, material, power, d_problem.time_options().non_orthogonal_treatment,
         rebuilt ? &rebuilt->effective_thermal_conductivity() : nullptr,
         rebuilt ? rebuilt->effective_thermal_conductivity_boundary_cache() : nullptr,
-        d_problem.time_options().coefficient_interpolation,diagnostic_density ? &*diagnostic_density : nullptr);
+        d_problem.time_options().coefficient_interpolation, diagnostic_density ? &*diagnostic_density : nullptr);
     std::vector<scalar_type> volumes(d_mesh->num_owned_cells());
     for(size_t i=0;i<volumes.size();++i) volumes[i]=d_mesh->cell_volume(static_cast<local_ordinal_type>(i));
     result.temperature=FVM::steady_residual_report<Pack>(*system.matrix,*system.rhs,t.owned_data(),volumes,{},true);

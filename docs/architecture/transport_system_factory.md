@@ -196,10 +196,41 @@ the owning assembly path.
 the complete temperature RHS. Native refresh retains the physical-temperature
 restriction to Backward Euler and first-order upwind; advanced scalar schemes
 require `assemble()`. Steady/transient mode remains the caller's existing
-operator selection. Refresh does not prove that the supplied matrix represents
-the requested operator. The equation retains responsibility for prepared
-operator eligibility, cache ownership, invalidation, and failure cleanup, and
-must reassemble whenever the matrix would change.
+operator selection. `TemperatureSolveDriver` advances the physical operator
+generation on every matrix assembly, including in-place reassembly. A
+prepared RHS refresh requires that generation and the same frozen
+coefficient, boundary, and geometry data. Changed frozen data require a new
+prepared request. Warm starts are selected independently of this reuse check.
+
+## Momentum and heat requests
+
+The momentum and heat equations expose typed closures for synchronous use.
+`MomentumSolveDriver` consumes normalized acceleration or dimensional
+stress inputs. Its workspace serves both the segregated predictor and the
+coupled block builder. A retained coupled operator keeps a strong lease on
+its momentum generation. Assembly detaches writable storage collectively
+when that generation is still in use.
+
+`VariableDensityMomentumDriver` calls `close_component` for each axis and
+stages all three components before publishing velocity. The closure provides
+signed mass advection and a separate optional common rate for bidirectional
+exchange. The common rate can be positive with zero signed mass flux.
+
+`TemperatureDiffusionEquation` provides normalized scalar and physical
+temperature terms. A prepared physical request owns its accepted baseline
+and coefficients. The temperature driver checks the frozen boundary support,
+types, and Robin coefficients before using an existing matrix. Prescribed
+flux increments are assembled directly as homogeneous RHS responses.
+`SolidHeatSolveDriver` uses the same thermal driver on a solid subdomain with
+the zero-advection request supplied by `SolidHeatConductionEquation`.
+Steady residual assembly uses separate storage from the live solve and
+omits transient storage.
+
+The compiled drivers use `DefaultTpetraTypes`. Momentum and fluid temperature
+use `MeshHandle`. Solid heat uses `SolidSubdomain` and its corresponding
+temperature driver specialization. A consumer instantiating another pack or
+mesh supplies its own provider using the relevant equation and driver
+`.tcc` files and matching FVM providers.
 
 ## Grouped examples
 

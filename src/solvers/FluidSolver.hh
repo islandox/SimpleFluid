@@ -13,6 +13,7 @@
 
 #include "dataclass/BoundaryConditions.hh"
 #include "equations/IncompressibleMomentumEquation.hh"
+#include "solvers/MomentumSolveDriver.hh"
 #include "equations/PressureProjectionEquation.hh"
 #include "equations/TimeStepperOptions.hh"
 #include "fields/CellField.hh"
@@ -478,6 +479,7 @@ protected:
     void record_diagnostic_pressure_correction();
     SP<const mesh_type> d_mesh;
     SP<mesh_type> d_mutable_mesh;
+    MomentumSolveDriver<Pack, mesh_type> d_momentum_driver;
     Problem<Pack> d_problem;
     std::optional<LinearSolverOptions> d_momentum_linear_options;
     SolverTimings d_solver_timings;

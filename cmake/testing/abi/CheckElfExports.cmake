@@ -274,6 +274,12 @@ set(simplefluid_forbidden_api_patterns
     "SimpleFluid::PlanarFreeSurfaceModel::(solveClosure|solveVented|solveClosed|evaluateClosedTrial|makeDiagnostics|validateUpdate)[(]"
     "SimpleFluid::BoussinesqMomentumEquation<.*>[ ]*::select_dynamic_viscosity[(]"
     "SimpleFluid::IncompressibleMomentumEquation<.*>[ ]*::validate_transport_inputs[(]"
+    "^SimpleFluid::(IncompressibleMomentumEquation|BoussinesqMomentumEquation|VariableDensityMomentumEquation)<.*>[ ]*::advance[^ (]*[(]"
+    "^SimpleFluid::(IncompressibleMomentumEquation|BoussinesqMomentumEquation)<.*>[ ]*::assemble(_physical)?_system[(]"
+    "^SimpleFluid::TemperatureDiffusionEquation<.*>[ ]*::(advance_semi_implicit[^ (]*|advance_physical|advance_prepared|prepare_physical_advance|prepared_[^ (]*|assemble_steady_physical)[(]"
+    "^SimpleFluid::SolidHeatConductionEquation<.*>[ ]*::(advance[^ (]*|prepare_advance|prepared_[^ (]*)[(]"
+    "SimpleFluid::FVM::detail::PrescribedFluxResponsePlan<"
+    "^SimpleFluid::CoupledPressureVelocitySolver<.*>[ ]*::prepare_numeric_generation[(]"
     "SimpleFluid::PressureProjectionEquation<.*>[ ]*::(require_owned_cell_map|project_impl)[(]"
     "SimpleFluid::TurbulenceModel<.*>[ ]*::State::"
     "SimpleFluid::TurbulenceModel<.*>[ ]*::(require_state|stage_effective_properties|stage_menter_eddy_viscosity|commit_effective_properties)[(]"
@@ -343,14 +349,9 @@ set(simplefluid_required_api_patterns
     "^SimpleFluid::TurbulenceModel<.*>[ ]*::advance[(]"
     "^SimpleFluid::PressureProjectionEquation<.*>[ ]*::project[(]"
     "^SimpleFluid::PressureProjectionEquation<.*SimpleFluid::MeshHandle<.*>[ ]*::project[(]"
-    "^SimpleFluid::IncompressibleMomentumEquation<.*>[ ]*::advance_velocity[(]"
-    "^SimpleFluid::IncompressibleMomentumEquation<.*SimpleFluid::MeshHandle<.*>[ ]*::advance_velocity[(]"
     "^SimpleFluid::CoupledPressureVelocitySolver<.*>[ ]*::solve[(]"
     "^SimpleFluid::CoupledPressureVelocitySolver<.*SimpleFluid::MeshHandle<.*>[ ]*::solve[(]"
-    "^SimpleFluid::TemperatureDiffusionEquation<.*SimpleFluid::MeshHandle<.*>[ ]*::advance_physical[(]"
-    "^SimpleFluid::SolidHeatConductionEquation<.*SimpleFluid::SolidSubdomain<.*>[ ]*::advance[(]"
     "^SimpleFluid::VentedLumpedCavityModel::preview[(]"
-    "^SimpleFluid::BoussinesqMomentumEquation<.*SimpleFluid::MeshHandle<.*>[ ]*::advance_velocity_physical[(]"
     "^SimpleFluid::TurbulenceModel<.*SimpleFluid::MeshHandle<.*>[ ]*::advance[(]"
     "^SimpleFluid::AdaptiveSteadyStateController::observe[(]"
     "^SimpleFluid::AdaptiveSteadyStateController::observe[(].*, bool, bool[)]$"
@@ -577,12 +578,9 @@ simplefluid_require_population_process(make_population_conversion_process
 simplefluid_require_population_process(make_film_transfer_process
     "${simplefluid_surface_string}, ${simplefluid_bubble_film_law_vector}")
 
-# Native low-Mach flow owns 48 public definitions including the Q7b momentum overload:
-# LowMachMixtureSolver (19) plus its move-only ControllerLease (5),
-# LowMachPressureEquation (5), ReactingMixtureCoupler including Trial queries
-# (14), and VariableDensityMomentumEquation (5 for the native mesh).
-# Complete/base constructors and nonvirtual destructors each have two entries.
-# Inline trial/checkpoint storage and private implementation helpers are not API.
+# Keep the fixed reviewed low-Mach allowance, including its original five
+# variable-density momentum definitions. The phase 2A closure and driver
+# entry points are checked individually against the existing image ceiling.
 set(simplefluid_low_mach_public_symbol_budget 48)
 set(simplefluid_stage3_size "(unsigned long|unsigned long long)")
 set(simplefluid_stage3_native_mesh
@@ -659,35 +657,32 @@ foreach(simplefluid_stage3_trial_query IN ITEMS state diagnostics local_sources)
         "^SimpleFluid::Reacting::ReactingMixtureCoupler::Trial::${simplefluid_stage3_trial_query}[(][)] const$" 1)
 endforeach()
 
-# Review this template family independently of the reacting namespace: only the
-# constructor, geometry refresh and conservative advance are public definitions.
+# Review both variable-density momentum owners independently of the reacting
+# namespace. Keep the scratch implementation out of the dynamic interface.
 set(simplefluid_reviewed_variable_density_api_patterns)
 macro(simplefluid_require_variable_density_api simplefluid_pattern simplefluid_count)
     list(APPEND simplefluid_reviewed_variable_density_api_patterns "${simplefluid_pattern}")
     simplefluid_require_exact_api("${simplefluid_pattern}" "${simplefluid_count}")
 endmacro()
-set(simplefluid_stage3_force
-    "${simplefluid_stage3_std}function<SimpleFluid::vec3<double> [(]int[)]>")
-set(simplefluid_stage3_boundary
-    "${simplefluid_stage3_std}function<SimpleFluid::BoundaryCondition [(]int, ${simplefluid_stage3_size}, ${simplefluid_stage3_size}[)]>")
-set(simplefluid_stage3_boundary_value
-    "${simplefluid_stage3_std}function<double [(]int, ${simplefluid_stage3_size}, ${simplefluid_stage3_size}[)]>")
 foreach(simplefluid_stage3_mesh_kind IN ITEMS native)
     set(simplefluid_stage3_momentum_mesh "${simplefluid_stage3_native_mesh}")
-    set(simplefluid_stage3_momentum_scalar "${simplefluid_stage3_scalar_cell}")
     set(simplefluid_stage3_momentum_vector "${simplefluid_stage3_vector_cell}")
-    set(simplefluid_stage3_momentum_face "${simplefluid_stage3_scalar_face}")
     set(simplefluid_stage3_momentum_class
         "SimpleFluid::VariableDensityMomentumEquation<SimpleFluid::TpetraTypes<.*>, ${simplefluid_stage3_momentum_mesh}[ ]*>")
+    set(simplefluid_stage3_momentum_driver
+        "SimpleFluid::VariableDensityMomentumDriver<SimpleFluid::TpetraTypes<.*>, ${simplefluid_stage3_momentum_mesh}[ ]*>")
     simplefluid_require_variable_density_api(
         "^${simplefluid_stage3_momentum_class}::VariableDensityMomentumEquation[(]${simplefluid_stage3_std}shared_ptr<${simplefluid_stage3_momentum_mesh} const>[)]$" 2)
     simplefluid_require_variable_density_api(
-        "^${simplefluid_stage3_momentum_class}::refresh_geometry[(][)]$" 1)
+        "^${simplefluid_stage3_momentum_class}::prepare_step[(]${simplefluid_stage3_momentum_class}::StepInputs const&, ${simplefluid_stage3_momentum_class}::ComponentScratch&[)] const$" 1)
     simplefluid_require_variable_density_api(
-        "^${simplefluid_stage3_momentum_class}::advance[(]${simplefluid_stage3_momentum_vector} const&, ${simplefluid_stage3_momentum_scalar} const&, ${simplefluid_stage3_momentum_scalar} const&, ${simplefluid_stage3_momentum_face} const&, ${simplefluid_stage3_momentum_scalar} const&, double, ${simplefluid_stage3_momentum_vector}&, ${simplefluid_stage3_force}, ${simplefluid_stage3_boundary}, ${simplefluid_stage3_boundary_value}, SimpleFluid::LinearSolverOptions const&, SimpleFluid::FVM::NonOrthogonalTreatment, SimpleFluid::FVM::ALEControlVolumeState const[*][)]$" 1)
-    # Q7b adds the optional two-way carrier mass coefficient while keeping the original entry point.
+        "^${simplefluid_stage3_momentum_class}::close_component[(]${simplefluid_stage3_size}, ${simplefluid_stage3_momentum_class}::StepInputs const&, ${simplefluid_stage3_momentum_class}::ComponentScratch&[)] const$" 1)
     simplefluid_require_variable_density_api(
-        "^${simplefluid_stage3_momentum_class}::advance[(]${simplefluid_stage3_momentum_vector} const&, ${simplefluid_stage3_momentum_scalar} const&, ${simplefluid_stage3_momentum_scalar} const&, ${simplefluid_stage3_momentum_face} const&, ${simplefluid_stage3_momentum_scalar} const&, double, ${simplefluid_stage3_momentum_vector}&, ${simplefluid_stage3_force}, ${simplefluid_stage3_boundary}, ${simplefluid_stage3_boundary_value}, SimpleFluid::LinearSolverOptions const&, SimpleFluid::FVM::NonOrthogonalTreatment, SimpleFluid::FVM::ALEControlVolumeState const[*], ${simplefluid_stage3_momentum_face} const[*][)]$" 1)
+        "^${simplefluid_stage3_momentum_driver}::VariableDensityMomentumDriver[(]${simplefluid_stage3_std}shared_ptr<${simplefluid_stage3_momentum_mesh} const>[)]$" 2)
+    simplefluid_require_variable_density_api(
+        "^${simplefluid_stage3_momentum_driver}::refresh_geometry[(][)]$" 1)
+    simplefluid_require_variable_density_api(
+        "^${simplefluid_stage3_momentum_driver}::advance[(]${simplefluid_stage3_momentum_class} const&, ${simplefluid_stage3_momentum_class}::StepInputs const&, ${simplefluid_stage3_momentum_vector}&, SimpleFluid::LinearSolverOptions const&[)]$" 1)
 endforeach()
 
 # Transport-first source evaluation and accepted species-history reporting add
@@ -1201,52 +1196,77 @@ simplefluid_require_exact_api(
 simplefluid_require_exact_api(
     "^SimpleFluid::BoussinesqSolver<.*>[ ]*::BoussinesqSolver[(].*shared_ptr<SimpleFluid::MeshHandle<.*> >, SimpleFluid::BoundaryConditionSet, SimpleFluid::TimeStepperOptions, SimpleFluid::LinearSolverOptions, SimpleFluid::BoussinesqModelOptions[)]$"
     2)
+simplefluid_require_exact_api(
+    "^SimpleFluid::RetryableMomentumNonconvergence::RetryableMomentumNonconvergence[(]char const[*][)]$" 2)
+simplefluid_require_exact_api(
+    "^SimpleFluid::RetryableMomentumNonconvergence::~RetryableMomentumNonconvergence[(][)]$" 3)
+foreach(simplefluid_momentum_exception_entry IN ITEMS "typeinfo" "typeinfo name" "vtable")
+    simplefluid_require_exact_api(
+        "^${simplefluid_momentum_exception_entry} for SimpleFluid::RetryableMomentumNonconvergence$" 1)
+endforeach()
 
-# Anchor every native pre-ALE endpoint and its ALEControlVolumeState peer.
-# The retired Mesh specialization is forbidden above.
+set(simplefluid_solid_heat_driver
+    "SimpleFluid::SolidHeatSolveDriver<.*SimpleFluid::SolidSubdomain<.*>[ ]*>")
+set(simplefluid_solid_heat_equation
+    "SimpleFluid::SolidHeatConductionEquation<.*SimpleFluid::SolidSubdomain<.*>[ ]*>")
+simplefluid_require_exact_api(
+    "^${simplefluid_solid_heat_driver}::advance[(]${simplefluid_solid_heat_equation} const&, .*SimpleFluid::FVM::FaceCoefficientInterpolation[)] const$" 2)
+simplefluid_require_exact_api(
+    "^${simplefluid_solid_heat_driver}::prepare_advance[(]${simplefluid_solid_heat_equation} const&, .*SimpleFluid::FVM::FaceCoefficientInterpolation[)]$" 1)
+foreach(simplefluid_heat_query IN ITEMS advance_prepared prepared_rhs prepared_boundary_response)
+    simplefluid_require_exact_api(
+        "^${simplefluid_solid_heat_driver}::${simplefluid_heat_query}[(]${simplefluid_solid_heat_equation} const&, .*[)] const$" 1)
+endforeach()
+simplefluid_require_exact_api(
+    "^${simplefluid_solid_heat_driver}::prepared_operator[(]${simplefluid_solid_heat_equation} const&[)] const$" 1)
+
+# The migrated momentum and heat APIs accept both fixed-grid and ALE
+# inputs. Anchor their native driver methods and physical closure types.
 set(simplefluid_exact_mesh_specialization_patterns
     "SimpleFluid::MeshHandle<.*>")
 foreach(simplefluid_exact_mesh_specialization_pattern
         IN LISTS simplefluid_exact_mesh_specialization_patterns)
-    set(simplefluid_native_vector_pointer_pattern
-        "${simplefluid_stage3_vector_cell} const[*]")
-    set(simplefluid_native_boundary_pointer_pattern
-        "SimpleFluid::FieldStoredBoundaryCache<SimpleFluid::TpetraTypes<.*>, ${simplefluid_stage3_native_mesh}[ ]*> const[*]")
-
     foreach(simplefluid_momentum_equation
             IN ITEMS IncompressibleMomentumEquation BoussinesqMomentumEquation)
+        set(simplefluid_momentum_type
+            "SimpleFluid::${simplefluid_momentum_equation}<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*>")
+        foreach(simplefluid_momentum_input IN ITEMS Normalized Physical)
+            string(TOLOWER "${simplefluid_momentum_input}" simplefluid_momentum_closure)
+            simplefluid_require_exact_api(
+                "^${simplefluid_momentum_type}::close_${simplefluid_momentum_closure}[(]${simplefluid_momentum_type}::${simplefluid_momentum_input}Inputs const&[)] const$" 1)
+            simplefluid_require_exact_api(
+                "^SimpleFluid::MomentumSolveDriver<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*>::advance[(]${simplefluid_momentum_type} const&, ${simplefluid_momentum_type}::${simplefluid_momentum_input}Inputs const&, ${simplefluid_stage3_vector_cell}&, SimpleFluid::LinearSolverOptions const&[)]$" 1)
+        endforeach()
+    endforeach()
+    foreach(simplefluid_momentum_input IN ITEMS Normalized Physical)
         simplefluid_require_exact_api(
-            "^SimpleFluid::${simplefluid_momentum_equation}<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*::advance_velocity[(].*SimpleFluid::LinearSolverOptions const&[)] const$"
-            2)
-        simplefluid_require_exact_api(
-            "^SimpleFluid::${simplefluid_momentum_equation}<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*::advance_velocity[(].*SimpleFluid::LinearSolverOptions const&, SimpleFluid::FVM::ALEControlVolumeState const[*][)] const$"
-            2)
-        simplefluid_require_exact_api(
-            "^SimpleFluid::${simplefluid_momentum_equation}<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*::assemble_system[(].*, ${simplefluid_native_vector_pointer_pattern}[)] const$"
-            2)
-        simplefluid_require_exact_api(
-            "^SimpleFluid::${simplefluid_momentum_equation}<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*::assemble_system[(].*SimpleFluid::FVM::ALEControlVolumeState const[*][)] const$"
-            2)
-        simplefluid_require_exact_api(
-            "^SimpleFluid::${simplefluid_momentum_equation}<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*::advance_velocity_physical[(].*, ${simplefluid_native_boundary_pointer_pattern}[)] const$"
-            1)
-        simplefluid_require_exact_api(
-            "^SimpleFluid::${simplefluid_momentum_equation}<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*::advance_velocity_physical[(].*SimpleFluid::FVM::ALEControlVolumeState const[*][)] const$"
-            1)
-        simplefluid_require_exact_api(
-            "^SimpleFluid::${simplefluid_momentum_equation}<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*::assemble_physical_system[(].*, ${simplefluid_native_boundary_pointer_pattern}[)] const$"
-            1)
-        simplefluid_require_exact_api(
-            "^SimpleFluid::${simplefluid_momentum_equation}<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*::assemble_physical_system[(].*SimpleFluid::FVM::ALEControlVolumeState const[*][)] const$"
-            1)
+            "^SimpleFluid::MomentumAssemblyWorkspace<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*>::assemble[(]SimpleFluid::IncompressibleMomentumEquation<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*>::Closed${simplefluid_momentum_input}Step const&, ${simplefluid_stage3_vector_cell} const[*][)]$" 1)
     endforeach()
 
     simplefluid_require_exact_api(
-        "^SimpleFluid::TemperatureDiffusionEquation<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*::advance_physical[(].*SimpleFluid::FVM::FaceCoefficientInterpolation[)] const$"
+        "^SimpleFluid::TemperatureSolveDriver<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*>::advance_physical[(]SimpleFluid::TemperatureDiffusionEquation<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*> const&, .*SimpleFluid::FVM::FaceCoefficientInterpolation[)] const$"
         1)
     simplefluid_require_exact_api(
-        "^SimpleFluid::TemperatureDiffusionEquation<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*::advance_physical[(].*SimpleFluid::FVM::FaceCoefficientInterpolation, SimpleFluid::FVM::ALEControlVolumeState const[*], .* const[*], .* const[*], .* const[*][)] const$"
+        "^SimpleFluid::TemperatureSolveDriver<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*>::advance_physical[(]SimpleFluid::TemperatureDiffusionEquation<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*> const&, .*SimpleFluid::FVM::FaceCoefficientInterpolation, SimpleFluid::FVM::ALEControlVolumeState const[*], .* const[*], .* const[*], .* const[*][)] const$"
         1)
+    set(simplefluid_heat_equation "SimpleFluid::TemperatureDiffusionEquation<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*>")
+    set(simplefluid_heat_driver "SimpleFluid::TemperatureSolveDriver<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*>")
+    simplefluid_require_exact_api(
+        "^${simplefluid_heat_equation}::close_scalar[(]${simplefluid_heat_equation}::ScalarInput const&[)] const$" 1)
+    simplefluid_require_exact_api(
+        "^${simplefluid_heat_equation}::close_physical[(]${simplefluid_heat_equation}::PhysicalInput const&, SimpleFluid::FVM::AssemblyMode[)] const$" 1)
+    simplefluid_require_exact_api(
+        "^${simplefluid_heat_equation}::prepare_physical[(].*SimpleFluid::FVM::FaceCoefficientInterpolation[)] const$" 1)
+    simplefluid_require_exact_api(
+        "^${simplefluid_heat_driver}::advance[(]${simplefluid_heat_equation} const&, ${simplefluid_heat_equation}::PhysicalInput const&, ${simplefluid_stage3_scalar_cell}&, SimpleFluid::LinearSolverOptions const&[)] const$" 1)
+    simplefluid_require_exact_api(
+        "^${simplefluid_heat_driver}::prepare[(]${simplefluid_heat_equation} const&, ${simplefluid_heat_equation}::PreparedPhysicalStep[)]$" 1)
+    foreach(simplefluid_heat_query IN ITEMS advance_prepared prepared_rhs prepared_boundary_response)
+        simplefluid_require_exact_api(
+            "^${simplefluid_heat_driver}::${simplefluid_heat_query}[(]${simplefluid_heat_equation} const&, .*[)] const$" 1)
+    endforeach()
+    simplefluid_require_exact_api(
+        "^${simplefluid_heat_driver}::prepared_operator[(]${simplefluid_heat_equation} const&[)] const$" 1)
 
     # Geometry refresh, continuity-target projection/assembly, and fixed-flux
     # control remain public for the native mesh specialization.
@@ -1570,7 +1590,7 @@ foreach(simplefluid_demangled_symbol IN LISTS simplefluid_demangled_symbols)
             "Unreviewed reacting RTTI definition: ${simplefluid_demangled_symbol}")
     endif()
 
-    if(simplefluid_demangled_symbol MATCHES "^SimpleFluid::VariableDensityMomentumEquation<")
+    if(simplefluid_demangled_symbol MATCHES "^SimpleFluid::VariableDensityMomentum(Equation|Driver)<")
         set(simplefluid_reviewed_variable_density_api FALSE)
         foreach(simplefluid_variable_density_api_pattern
                 IN LISTS simplefluid_reviewed_variable_density_api_patterns)

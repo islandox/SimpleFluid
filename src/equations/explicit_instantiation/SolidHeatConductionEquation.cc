@@ -9,5 +9,6 @@
 
 namespace SimpleFluid
 {
+template class TemperatureDiffusionEquation<DefaultTpetraTypes, SolidSubdomain<DefaultTpetraTypes>>;
 template class SolidHeatConductionEquation<DefaultTpetraTypes, SolidSubdomain<DefaultTpetraTypes>>;
 } // namespace SimpleFluid

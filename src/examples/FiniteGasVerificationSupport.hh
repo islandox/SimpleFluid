@@ -5,6 +5,7 @@
 #pragma once
 #include "ReactingMixtureExampleSupport.hh"
 #include "equations/ReactingGasModel.hh"
+#include "materials/PhaseThermodynamics.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <array>

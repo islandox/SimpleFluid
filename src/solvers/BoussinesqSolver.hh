@@ -12,7 +12,7 @@
 
 #include "FVM/TransportSystem.hh"
 #include "equations/BoussinesqMomentumEquation.hh"
-#include "equations/TemperatureDiffusionEquation.hh"
+#include "solvers/TemperatureSolveDriver.hh"
 #include "equations/turbulence/TurbulenceModel.hh"
 #include "solvers/FluidSolver.hh"
 
@@ -270,6 +270,7 @@ private:
     SIMPLEFLUID_SOLVERS_LOCAL void refresh_physical_models();
     SIMPLEFLUID_SOLVERS_LOCAL void validate_step_state() const;
 
+    mutable TemperatureSolveDriver<Pack, mesh_type> d_temperature_driver;
     BoussinesqModelOptions d_model_options;
     bool d_physical_model_enabled = false;
     bool d_primary_fields_initialized = false;

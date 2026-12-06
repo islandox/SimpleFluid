@@ -13,6 +13,7 @@
 
 #include "dataclass/BoundaryConditions.hh"
 #include "equations/IncompressibleMomentumEquation.hh"
+#include "solvers/MomentumSolveDriver.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
 #include "geometry/unitTests/test_skewed_prism_mesh_helpers.hh"
 #include "utils/testing_environment.hh"
@@ -34,12 +35,11 @@ struct BelosLinearSolverTestAccess
 };
 /** @brief Test-only access to transport numeric preconditioner setup counts. */
 template<TpetraTypePack Pack>
-struct TransportEquationTestAccess
+struct MomentumSolveDriverTestAccess
 {
-    template<class Equation>
-    static std::size_t preconditioner_setup_count(const Equation& equation) noexcept
+    static std::size_t preconditioner_setup_count(const MomentumSolveDriver<Pack>& driver) noexcept
     {
-        return BelosLinearSolverTestAccess<Pack>::preconditioner_setup_count(equation.d_linear_solver);
+        return BelosLinearSolverTestAccess<Pack>::preconditioner_setup_count(driver.d_linear_solver);
     }
 };
 }
@@ -120,8 +120,11 @@ TEST(IncompressibleMomentumEquationTest, AdvancesVelocityFromSource)
     };
 
     SimpleFluid::IncompressibleMomentumEquation<Pack> equation(mesh);
-    equation.advance_velocity(
-        velocity, zero_fluxes, boundary_cache, options, velocity, source);
+    SimpleFluid::MomentumSolveDriver<Pack> equation_driver(mesh);
+    equation_driver.advance(equation,
+        SimpleFluid::IncompressibleMomentumEquation<Pack>::NormalizedInputs{
+            velocity, zero_fluxes, boundary_cache, options, source},
+        velocity);
 
     EXPECT_NEAR(velocity.value(0).x, 0.1, 1.0e-12);
     EXPECT_NEAR(velocity.value(0).y, 0.2, 1.0e-12);
@@ -153,9 +156,11 @@ TEST(IncompressibleMomentumEquationTest, AdvancesPhysicalMomentum)
     };
 
     SimpleFluid::IncompressibleMomentumEquation<Pack> equation(mesh);
-    equation.advance_velocity_physical(
-        velocity, zero_fluxes, boundary_cache, options, dynamic_viscosity,
-        10.0, velocity, acceleration);
+    SimpleFluid::MomentumSolveDriver<Pack> equation_driver(mesh);
+    equation_driver.advance(equation,
+        SimpleFluid::IncompressibleMomentumEquation<Pack>::PhysicalInputs{
+            {velocity, zero_fluxes, boundary_cache, options, acceleration}, dynamic_viscosity, 10.0},
+        velocity);
 
     EXPECT_NEAR(velocity.value(0).x, -0.4, 1.0e-12);
     EXPECT_NEAR(velocity.value(0).y, 0.2, 1.0e-12);
@@ -193,10 +198,11 @@ TEST(IncompressibleMomentumEquationTest,
     linear_options.tolerance = 1.0e-12;
 
     SimpleFluid::IncompressibleMomentumEquation<Pack> equation(mesh);
-    const auto summary = equation.advance_velocity_physical(
-        old_velocity, zero_fluxes, boundary_cache, options,
-        dynamic_viscosity, 10.0, velocity, zero_acceleration,
-        linear_options);
+    SimpleFluid::MomentumSolveDriver<Pack> equation_driver(mesh);
+    const auto summary = equation_driver.advance(equation,
+        SimpleFluid::IncompressibleMomentumEquation<Pack>::PhysicalInputs{
+            {old_velocity, zero_fluxes, boundary_cache, options, zero_acceleration}, dynamic_viscosity, 10.0},
+        velocity, linear_options);
 
     EXPECT_TRUE(summary.converged);
     EXPECT_EQ(summary.iterations, 0);
@@ -236,10 +242,11 @@ TEST(IncompressibleMomentumEquationTest,
     linear_options.tolerance = 1.0e-12;
 
     SimpleFluid::IncompressibleMomentumEquation<Pack> equation(mesh);
-    const auto summary = equation.advance_velocity_physical(
-        velocity, zero_fluxes, boundary_cache, options,
-        dynamic_viscosity, 10.0, velocity, acceleration,
-        linear_options);
+    SimpleFluid::MomentumSolveDriver<Pack> equation_driver(mesh);
+    const auto summary = equation_driver.advance(equation,
+        SimpleFluid::IncompressibleMomentumEquation<Pack>::PhysicalInputs{
+            {velocity, zero_fluxes, boundary_cache, options, acceleration}, dynamic_viscosity, 10.0},
+        velocity, linear_options);
 
     EXPECT_TRUE(summary.converged);
     EXPECT_NEAR(velocity.value(0).x, 0.0, 1.0e-12);
@@ -293,11 +300,11 @@ TEST(IncompressibleMomentumEquationTest,
     linear_options.tolerance = 1.0e-14;
 
     SimpleFluid::IncompressibleMomentumEquation<Pack> equation(mesh);
-    EXPECT_THROW(
-        equation.advance_velocity_physical(
-            velocity, zero_fluxes, boundary_cache, options,
-            dynamic_viscosity, 1.0, velocity, zero_acceleration,
-            linear_options),
+    SimpleFluid::MomentumSolveDriver<Pack> equation_driver(mesh);
+    EXPECT_THROW(equation_driver.advance(equation,
+                     SimpleFluid::IncompressibleMomentumEquation<Pack>::PhysicalInputs{
+                         {velocity, zero_fluxes, boundary_cache, options, zero_acceleration}, dynamic_viscosity, 1.0},
+                     velocity, linear_options),
         SimpleFluid::RetryableMomentumNonconvergence);
 
     for (size_t local = 0; local < mesh->num_local_cells(); ++local)
@@ -339,8 +346,9 @@ TEST(IncompressibleMomentumEquationTest,
     const auto transient = mesh->cell_volume(0) / options.time_step;
 
     SimpleFluid::IncompressibleMomentumEquation<Pack> equation(mesh);
-    const auto constant_viscosity_system = equation.assemble_system(
-        velocity, zero_fluxes, boundary_cache, options);
+    SimpleFluid::MomentumAssemblyWorkspace<Pack> equation_workspace(mesh);
+    const auto constant_viscosity_system = equation_workspace.assemble(
+        equation.close_normalized({velocity, zero_fluxes, boundary_cache, options}));
     EXPECT_NEAR(
         local_matrix_entry(*constant_viscosity_system.matrix, 0, 0),
         transient,
@@ -352,10 +360,8 @@ TEST(IncompressibleMomentumEquationTest,
     {
         return {};
     };
-    const auto physical_viscosity_system =
-        equation.assemble_physical_system(
-            velocity, zero_fluxes, boundary_cache, options,
-            dynamic_viscosity, 1.0, zero_acceleration);
+    const auto physical_viscosity_system = equation_workspace.assemble(equation.close_physical(
+        {{velocity, zero_fluxes, boundary_cache, options, zero_acceleration}, dynamic_viscosity, 1.0}));
     EXPECT_NEAR(
         local_matrix_entry(*physical_viscosity_system.matrix, 0, 0),
         transient,
@@ -403,14 +409,15 @@ TEST(IncompressibleMomentumEquationTest,
         SimpleFluid::FVM::NonOrthogonalTreatment::Explicit;
 
     SimpleFluid::IncompressibleMomentumEquation<Pack> equation(mesh);
-    const auto orthogonal = equation.assemble_system(
-        velocity, zero_fluxes, boundary_cache, options, &velocity);
+    SimpleFluid::MomentumAssemblyWorkspace<Pack> equation_workspace(mesh);
+    const auto orthogonal = equation_workspace.assemble(
+        equation.close_normalized({velocity, zero_fluxes, boundary_cache, options}), &velocity);
     const auto* const orthogonal_storage = orthogonal.matrix.get();
 
     options.non_orthogonal_treatment =
         SimpleFluid::FVM::NonOrthogonalTreatment::Hybrid;
-    const auto first = equation.assemble_system(
-        velocity, zero_fluxes, boundary_cache, options, &velocity);
+    const auto first = equation_workspace.assemble(
+        equation.close_normalized({velocity, zero_fluxes, boundary_cache, options}), &velocity);
     EXPECT_NE(first.matrix.get(), orthogonal_storage);
     std::vector<std::array<Pack::scalar_type, 3>> first_rhs(
         mesh->num_owned_cells());
@@ -442,8 +449,8 @@ TEST(IncompressibleMomentumEquationTest,
     }
     const auto* const matrix_storage = first.matrix.get();
 
-    const auto second = equation.assemble_system(
-        velocity, zero_fluxes, boundary_cache, options, &velocity);
+    const auto second = equation_workspace.assemble(
+        equation.close_normalized({velocity, zero_fluxes, boundary_cache, options}), &velocity);
     EXPECT_EQ(second.matrix.get(), matrix_storage);
     for (Mesh::local_ordinal_type row = 0;
          row < static_cast<Mesh::local_ordinal_type>(
@@ -476,13 +483,14 @@ TEST(IncompressibleMomentumEquationTest,
     // and reuse the expanded non-orthogonal graph.
     SimpleFluid::IncompressibleMomentumEquation<Pack>
         coefficient_transition(mesh);
+    SimpleFluid::MomentumAssemblyWorkspace<Pack> coefficient_transition_workspace(mesh);
     options.kinematic_viscosity = 0.0;
-    const auto zero_diffusion = coefficient_transition.assemble_system(
-        velocity, zero_fluxes, boundary_cache, options, &velocity);
+    const auto zero_diffusion = coefficient_transition_workspace.assemble(
+        coefficient_transition.close_normalized({velocity, zero_fluxes, boundary_cache, options}), &velocity);
     options.kinematic_viscosity = 0.7;
     const auto positive_diffusion =
-        coefficient_transition.assemble_system(
-            velocity, zero_fluxes, boundary_cache, options, &velocity);
+        coefficient_transition_workspace.assemble(
+            coefficient_transition.close_normalized({velocity, zero_fluxes, boundary_cache, options}), &velocity);
     EXPECT_NE(
         positive_diffusion.matrix.get(),
         zero_diffusion.matrix.get());
@@ -521,19 +529,19 @@ TEST(IncompressibleMomentumEquationTest,
     };
 
     SimpleFluid::IncompressibleMomentumEquation<Pack> equation(mesh);
-    const auto first = equation.assemble_system(
-        velocity, zero_fluxes, boundary_cache, options, zero_source);
+    SimpleFluid::MomentumAssemblyWorkspace<Pack> equation_workspace(mesh);
+    const auto first = equation_workspace.assemble(
+        equation.close_normalized({velocity, zero_fluxes, boundary_cache, options, zero_source}));
     ASSERT_TRUE(first.matrix->isFillComplete());
     const auto* const first_storage = first.matrix.get();
 
     EXPECT_THROW(
-        equation.assemble_system(
-            velocity, zero_fluxes, boundary_cache, options,
-            throwing_source),
+        equation_workspace.assemble(
+            equation.close_normalized({velocity, zero_fluxes, boundary_cache, options, throwing_source})),
         std::runtime_error);
 
-    const auto third = equation.assemble_system(
-        velocity, zero_fluxes, boundary_cache, options, zero_source);
+    const auto third = equation_workspace.assemble(
+        equation.close_normalized({velocity, zero_fluxes, boundary_cache, options, zero_source}));
     EXPECT_TRUE(third.matrix->isFillComplete());
     EXPECT_NE(third.matrix.get(), first_storage);
 }
@@ -565,6 +573,7 @@ TEST(IncompressibleMomentumEquationTest, MixedRankViscosityAndChangedTimeStepMat
     linear_options.reuse_preconditioner = true;
     auto acceleration = [](Mesh::local_ordinal_type) -> VectorFieldType::vec_type { return {0.1, 0.2, 0.3}; };
     SimpleFluid::IncompressibleMomentumEquation<Pack> reused(mesh);
+    SimpleFluid::MomentumSolveDriver<Pack> reused_driver(mesh);
     for (int step = 0; step < 3; ++step)
     {
         if (step == 2)
@@ -574,13 +583,20 @@ TEST(IncompressibleMomentumEquationTest, MixedRankViscosityAndChangedTimeStepMat
             viscosity.sync_ghosts();
         }
         options.time_step = 0.1 + 0.03 * step;
-        const auto previous_setups = SimpleFluid::detail::TransportEquationTestAccess<Pack>::preconditioner_setup_count(reused);
+        const auto previous_setups =
+            SimpleFluid::detail::MomentumSolveDriverTestAccess<Pack>::preconditioner_setup_count(reused_driver);
         SimpleFluid::IncompressibleMomentumEquation<Pack> fresh(mesh);
-        reused.advance_velocity_physical(old_velocity, zero_flux, boundary_cache, options, viscosity,
-            1.0, velocity, acceleration, linear_options);
-        fresh.advance_velocity_physical(old_velocity, zero_flux, boundary_cache, options, viscosity,
-            1.0, fresh_velocity, acceleration, linear_options);
-        EXPECT_GT(SimpleFluid::detail::TransportEquationTestAccess<Pack>::preconditioner_setup_count(reused), previous_setups);
+        SimpleFluid::MomentumSolveDriver<Pack> fresh_driver(mesh);
+        reused_driver.advance(reused,
+            SimpleFluid::IncompressibleMomentumEquation<Pack>::PhysicalInputs{
+                {old_velocity, zero_flux, boundary_cache, options, acceleration}, viscosity, 1.0},
+            velocity, linear_options);
+        fresh_driver.advance(fresh,
+            SimpleFluid::IncompressibleMomentumEquation<Pack>::PhysicalInputs{
+                {old_velocity, zero_flux, boundary_cache, options, acceleration}, viscosity, 1.0},
+            fresh_velocity, linear_options);
+        EXPECT_GT(SimpleFluid::detail::MomentumSolveDriverTestAccess<Pack>::preconditioner_setup_count(reused_driver),
+            previous_setups);
         for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
         {
             const auto cell = static_cast<Mesh::local_ordinal_type>(owned);
@@ -606,6 +622,7 @@ TEST(IncompressibleMomentumEquationTest, EmptyOwnedRanksParticipateInImplicitCoe
     options.non_orthogonal_treatment = SimpleFluid::FVM::NonOrthogonalTreatment::Implicit;
     auto acceleration = [](Mesh::local_ordinal_type) -> VectorFieldType::vec_type { return {1.0, 2.0, 3.0}; };
     SimpleFluid::IncompressibleMomentumEquation<Pack> equation(mesh);
+    SimpleFluid::MomentumSolveDriver<Pack> equation_driver(mesh);
     for (int step = 0; step < 3; ++step)
     {
         if (step == 2)
@@ -614,8 +631,10 @@ TEST(IncompressibleMomentumEquationTest, EmptyOwnedRanksParticipateInImplicitCoe
                 viscosity.set_owned_value(static_cast<Mesh::local_ordinal_type>(owned), 0.2);
             viscosity.sync_ghosts();
         }
-        equation.advance_velocity_physical(old_velocity, flux, boundary_cache, options, viscosity,
-            1.0, velocity, acceleration);
+        equation_driver.advance(equation,
+            SimpleFluid::IncompressibleMomentumEquation<Pack>::PhysicalInputs{
+                {old_velocity, flux, boundary_cache, options, acceleration}, viscosity, 1.0},
+            velocity);
         for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
         {
             const auto value = velocity.value(static_cast<Mesh::local_ordinal_type>(owned));
