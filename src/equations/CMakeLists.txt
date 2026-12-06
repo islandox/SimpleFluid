@@ -37,6 +37,7 @@ set(SIMPLEFLUID_EQUATION_SOURCES
     explicit_instantiation/TurbulenceScalarTransportEquation.cc
     turbulence/TurbulenceWallTreatment.cc
     turbulence/WallDistanceEquation.cc
+    explicit_instantiation/PoissonWallDistanceEquation.cc
 )
 simplefluid_absolute_sources(SIMPLEFLUID_EQUATION_SOURCES)
 simplefluid_debug_symbols_sources("EQUATIONS;SOLVERS" ${SIMPLEFLUID_EQUATION_SOURCES})

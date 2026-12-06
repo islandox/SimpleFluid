@@ -11,7 +11,7 @@
 
 #include <gtest/gtest.h>
 
-#include "equations/turbulence/TurbulenceModel.hh"
+#include "solvers/TurbulenceSolveDriver.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
 #include "utils/testing_environment.hh"
 
@@ -92,9 +92,10 @@ TEST(TurbulenceModelMultiRankTest, RankLocalMaterialFailureThrowsCoherentlyWitho
 
     SimpleFluid::BoundaryConditionSet boundaries;
     Model model(mesh, boundaries);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
     SimpleFluid::TurbulenceModelOptions options;
     options.model = SimpleFluid::TurbulenceModelType::StandardKEpsilon;
-    EXPECT_ANY_THROW(model.configure(options, material, 1.0));
+    EXPECT_ANY_THROW(model_driver.configure(model, options, material, 1.0));
     EXPECT_FALSE(model.enabled());
 }
 
@@ -112,8 +113,9 @@ TEST(TurbulenceModelMultiRankTest, RankLocalScalarSourceFailurePreservesAccepted
     { return rank == 0 && cell_lid == 0 ? -1.0 : 0.0; };
     const auto zero = [](Pack::local_ordinal_type) { return 0.0; };
 
+    SimpleFluid::TurbulenceScalarSolveDriver<Pack> scalar_driver(mesh);
     EXPECT_ANY_THROW(
-        equation.advance(state, zero_flux, 0.1, diffusivity, state, source, zero, 1.0e-12));
+        scalar_driver.advance(equation, state, zero_flux, 0.1, diffusivity, state, source, zero, 1.0e-12));
     for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
     {
         EXPECT_DOUBLE_EQ(state.value(static_cast<Pack::local_ordinal_type>(owned)), 1.0);
@@ -129,11 +131,12 @@ TEST(TurbulenceModelMultiRankTest, RejectsRankInconsistentModelSelectionBeforeSt
     const auto rank = mesh->owned_cell_map()->getComm()->getRank();
     SimpleFluid::BoundaryConditionSet boundaries;
     Model model(mesh, boundaries);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
     SimpleFluid::TurbulenceModelOptions options;
     options.model = rank == 0 ? SimpleFluid::TurbulenceModelType::Laminar
                               : SimpleFluid::TurbulenceModelType::StandardKEpsilon;
 
-    EXPECT_ANY_THROW(model.configure(options, material, 1.0));
+    EXPECT_ANY_THROW(model_driver.configure(model, options, material, 1.0));
     EXPECT_FALSE(model.enabled());
 }
 
@@ -148,6 +151,7 @@ TEST(TurbulenceModelMultiRankTest, RejectsRankInconsistentWallTreatmentBeforeSta
     boundaries.velocity["xmin"] = {
         SimpleFluid::BoundaryConditionType::NoSlip, {}};
     Model model(mesh, boundaries);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
     SimpleFluid::TurbulenceModelOptions options;
     options.model = SimpleFluid::TurbulenceModelType::StandardKEpsilon;
     if (rank == 0)
@@ -157,7 +161,7 @@ TEST(TurbulenceModelMultiRankTest, RejectsRankInconsistentWallTreatmentBeforeSta
         options.wall_options.boundary_names = {"xmin"};
     }
 
-    EXPECT_ANY_THROW(model.configure(options, material, 1.0));
+    EXPECT_ANY_THROW(model_driver.configure(model, options, material, 1.0));
     EXPECT_FALSE(model.enabled());
 }
 
@@ -172,6 +176,7 @@ TEST(TurbulenceModelMultiRankTest, RejectsRankInconsistentWallConstantsBeforeSta
     boundaries.velocity["xmin"] = {
         SimpleFluid::BoundaryConditionType::NoSlip, {}};
     Model model(mesh, boundaries);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
     SimpleFluid::TurbulenceModelOptions options;
     options.model = SimpleFluid::TurbulenceModelType::StandardKEpsilon;
     options.wall_treatment =
@@ -180,7 +185,7 @@ TEST(TurbulenceModelMultiRankTest, RejectsRankInconsistentWallConstantsBeforeSta
     if (rank == 0)
         options.wall_options.c_mu = 0.08;
 
-    EXPECT_ANY_THROW(model.configure(options, material, 1.0));
+    EXPECT_ANY_THROW(model_driver.configure(model, options, material, 1.0));
     EXPECT_FALSE(model.enabled());
 }
 
@@ -193,13 +198,14 @@ TEST(TurbulenceModelMultiRankTest, RankLocalDatabaseParseFailureThrowsCoherently
     const auto rank = mesh->owned_cell_map()->getComm()->getRank();
     SimpleFluid::BoundaryConditionSet boundaries;
     Model model(mesh, boundaries);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
     SimpleFluid::Database database;
     database.set(
         "turbulence_model",
         rank == 0 ? std::string{"notAModel"}
                   : std::string{"standardKEpsilon"});
 
-    EXPECT_ANY_THROW(model.configure(database, material, 1.0));
+    EXPECT_ANY_THROW(model_driver.configure(model, database, material, 1.0));
     EXPECT_FALSE(model.enabled());
 }
 
@@ -214,6 +220,7 @@ TEST(TurbulenceModelMultiRankTest, StandardKEpsilonAndSSTAdvanceUniformDistribut
         auto material = make_material(mesh);
         SimpleFluid::BoundaryConditionSet boundaries;
         Model model(mesh, boundaries);
+        SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
         SimpleFluid::TurbulenceModelOptions options;
         options.model = type;
         options.initial_turbulent_kinetic_energy = 0.1;
@@ -223,13 +230,13 @@ TEST(TurbulenceModelMultiRankTest, StandardKEpsilonAndSSTAdvanceUniformDistribut
         {
             options.initial_wall_distance = 0.25;
         }
-        model.configure(options, material, 1.0);
+        model_driver.configure(model, options, material, 1.0);
 
         SimpleFluid::VectorCellField<Pack> velocity(mesh, "velocity");
         SimpleFluid::FaceField<Pack> zero_flux(mesh, 0.0, "projected_face_flux");
         const auto boundary_cache =
             SimpleFluid::FVM::cache_velocity_boundary_conditions<Pack>(mesh, boundaries);
-        const auto summary = model.advance(velocity, zero_flux, boundary_cache, 1.0e-3, material,
+        const auto summary = model_driver.advance(model, velocity, zero_flux, boundary_cache, 1.0e-3, material,
                                            1.0, SimpleFluid::FVM::NonOrthogonalTreatment::Explicit);
 
         EXPECT_TRUE(summary.converged);
@@ -254,12 +261,13 @@ TEST(TurbulenceModelMultiRankTest, WallDistanceReplacementSynchronizesOwnedInput
     auto material = make_material(mesh);
     SimpleFluid::BoundaryConditionSet boundaries;
     Model model(mesh, boundaries);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
     SimpleFluid::TurbulenceModelOptions options;
     options.model = SimpleFluid::TurbulenceModelType::SSTKOmega;
     options.initial_turbulent_kinetic_energy = 0.1;
     options.initial_specific_dissipation_rate = 1.0;
     options.initial_wall_distance = 0.25;
-    model.configure(options, material, 1.0);
+    model_driver.configure(model, options, material, 1.0);
 
     FieldType replacement(mesh, 0.4, "replacement_wall_distance");
     long long local_stale_ghosts = 0;
@@ -322,6 +330,7 @@ TEST(TurbulenceModelMultiRankTest,
         boundaries.velocity["xmin"] = {
             SimpleFluid::BoundaryConditionType::NoSlip, {}};
         Model model(mesh, boundaries);
+        SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
         SimpleFluid::TurbulenceModelOptions options;
         options.model = wall_case.model;
         options.initial_turbulent_kinetic_energy = 0.1;
@@ -331,7 +340,7 @@ TEST(TurbulenceModelMultiRankTest,
         options.wall_options.boundary_names = {"xmin"};
         if (wall_case.model == SimpleFluid::TurbulenceModelType::SSTKOmega)
             options.initial_wall_distance = 0.25;
-        model.configure(options, material, 1.0);
+        model_driver.configure(model, options, material, 1.0);
 
         SimpleFluid::VectorCellField<Pack> velocity(mesh, "velocity");
         for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
@@ -343,7 +352,7 @@ TEST(TurbulenceModelMultiRankTest,
         SimpleFluid::FaceField<Pack> zero_flux(mesh, 0.0, "projected_face_flux");
         const auto boundary_cache =
             SimpleFluid::FVM::cache_velocity_boundary_conditions<Pack>(mesh, boundaries);
-        const auto summary = model.advance(
+        const auto summary = model_driver.advance(model,
             velocity, zero_flux, boundary_cache, 1.0e-4, material, 1.0,
             SimpleFluid::FVM::NonOrthogonalTreatment::Explicit);
 

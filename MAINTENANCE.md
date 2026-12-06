@@ -215,7 +215,9 @@ enums also live in `dataclass/`. The Belos wrapper, the compiled
 diffusion solve entry points are compiled into `SimpleFluidSolvers`;
 `solvers/NonOrthogonalDiffusionSolve.hh` keeps the `SimpleFluid::FVM` namespace
 and header-visible names for source compatibility, so including it is how a
-caller reaches a steady solve. This boundary is not cosmetic: `libSimpleFluidFVM`
+caller reaches a steady solve. `solvers/SteadyDiagnostics.hh` also retains the
+`SimpleFluid::FVM` namespace for its header-only steady residual reductions.
+`libSimpleFluidFVM`
 has to link on its own, because macOS `ld64` rejects undefined symbols in a
 dylib while Linux ELF tolerates them, and the tolerated state is exactly what
 previously hid an FVM-to-solver reference until CI reached macOS. Keep the
@@ -234,6 +236,23 @@ bridges. Changes to explicit instantiations, visibility, or the shared PCH must
 retain that audit.
 The shared ownership and export audit prevent duplicate runtime ownership and missing
 consumer symbols.
+
+For standalone scalar transport, pair `ScalarSourceDecayTransport` with
+`ScalarSourceDecayDriver` and `ScalarVoidFractionModel` with
+`ScalarVoidFractionDriver`. Physical models own accepted fields and snapshots.
+Drivers retain weighted transport workspaces and publish a step after all
+group balances and candidate checks pass. The void model's `mirror` operation
+copies the supplied gas fraction and reconstructs its liquid complement.
+
+Use `WallDistanceSolveDriver` to execute a `PoissonWallDistanceEquation`. For
+RANS, `TurbulenceSolveDriver` configures a `TurbulenceModel`, initializes
+automatic wall distance, and retains a scalar solve workspace for each
+transported field. It publishes the pair and derived quantities together.
+Steady turbulence diagnostics assemble storage-free systems in scratch storage.
+The GCC and LLVM builds provide the five drivers for the native
+`DefaultTpetraTypes, MeshHandle<DefaultTpetraTypes>` specialization. For another
+supported pack and mesh, a custom provider includes the corresponding equation
+and driver implementation fragments and instantiates the required types.
 
 Important entry points for a manual review are:
 

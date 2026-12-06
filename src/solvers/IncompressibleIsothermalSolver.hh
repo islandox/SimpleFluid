@@ -11,7 +11,7 @@
 #pragma once
 
 #include "equations/BoussinesqModel.hh"
-#include "equations/turbulence/TurbulenceModel.hh"
+#include "solvers/TurbulenceSolveDriver.hh"
 #include "solvers/FluidSolver.hh"
 
 #include <string>
@@ -97,7 +97,7 @@ public:
      * endif
      * :solve_pressure_velocity_coupling();
      * if (turbulence enabled?) then (yes)
-     *   :TurbulenceModel::advance() with\nprojected_face_fluxes;
+     *   :TurbulenceSolveDriver::advance() with\nprojected_face_fluxes;
      *   :Accumulate turbulence linear statistics;
      * endif
      * :finish_step();
@@ -140,6 +140,9 @@ protected:
     using base_type::d_problem;
 
 private:
+    using turbulence_driver_type = TurbulenceSolveDriver<Pack, mesh_type>;
+    turbulence_driver_type d_turbulence_driver;
+
     using base_type::begin_step;
     using base_type::collect_scalar_field;
     using base_type::d_last_step_statistics;

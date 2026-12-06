@@ -106,7 +106,7 @@ reference's independently configured SAS and SST constants.
 
 `TimeStepperOptions::physical_time` defaults to true. A false value rejects
 active SAS before either supported solver starts its trial step. Direct
-`TurbulenceModel::advance` callers likewise supply the physical-time boolean
+`TurbulenceSolveDriver::advance` callers likewise supply the physical-time boolean
 (last argument, default true) and an actual physical timestep. The repository's
 pitzDaily and Shiri pseudo-transient search drivers explicitly call
 `validate_time_mode(false)`. Such searches may produce an SST initialization,
@@ -202,8 +202,9 @@ viscosity, or manual reduction of nu_t is introduced.
 
 ## Accepted steps and diagnostics
 
-`TurbulenceModel.tcc` computes SAS once from the pre-transport k/omega and the
-current projected velocity. Both turbulence solves follow the complete
+`TurbulenceModel` computes SAS once from the pre-transport k/omega and the
+current projected velocity. `TurbulenceSolveDriver` advances k and then omega
+with separate persistent workspaces. Both solves follow the complete
 pressure-velocity correction loop, once per physical step. Their old-time
 fields remain the preceding accepted k/omega. The post-solve closure refresh
 updates viscosity and effective properties without re-evaluating SAS or

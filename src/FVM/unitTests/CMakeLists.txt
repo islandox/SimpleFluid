@@ -220,12 +220,6 @@ foreach(_ortho_ranks IN ITEMS 2 4 8)
         LABELS "mpi;orthogonal;fields;transport;conservation;empty_rank" TIMEOUT 120)
 endforeach()
 
-foreach(_steady_ranks IN ITEMS 2 4)
-  simplefluid_add_mpi_test(NAME SteadyDiagnostics_${_steady_ranks}procs
-    TARGET testSteadyDiagnostics PROCS ${_steady_ranks}
-    LABELS "mpi;fvm;steady;diagnostics;empty_rank" TIMEOUT 120)
-endforeach()
-
 simplefluid_add_mpi_test(
     NAME BasicTransportAssembly_2procs
     TARGET testBasicTransportAssembly

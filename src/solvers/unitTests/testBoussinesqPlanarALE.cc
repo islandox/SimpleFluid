@@ -22,6 +22,7 @@
 #include "solvers/BoussinesqSolver.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 #include "solvers/MultiphysicsSolverCoupler.hh"
+#include "solvers/ScalarVoidFractionDriver.hh"
 #include "solvers/details/ALESpeciesVisit.hh"
 #include "utils/testing_environment.hh"
 
@@ -1511,6 +1512,7 @@ TEST(BoussinesqPlanarALETest, PublicScalarVoidRestoreRefreshesRollbackGeometry)
     SimpleFluid::ScalarVoidFractionOptions options;
     options.alpha_diffusivity = 0.1;
     SimpleFluid::ScalarVoidFractionModel<Pack, Handle> model(mesh, options);
+    SimpleFluid::ScalarVoidFractionDriver<Pack, Handle> driver(mesh);
     ScalarField initial(mesh, "initial_alpha");
     for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
     {
@@ -1520,18 +1522,25 @@ TEST(BoussinesqPlanarALETest, PublicScalarVoidRestoreRefreshesRollbackGeometry)
     initial.sync_ghosts();
     model.initialize_from(initial);
     const auto accepted = model.snapshot();
-    model.update_explicit(0.1, nullptr, nullptr);
+    driver.advance(model, 0.1, nullptr, nullptr);
     const auto expected = capture_owned_values(model.alpha_g());
-    model.restore(accepted);
+    const auto expected_liquid = capture_owned_values(model.alpha_l());
+    const auto expected_source = capture_owned_values(model.source_alpha_total());
     SimpleFluid::PlanarALEMeshMotion<Pack> motion(mesh);
     motion.begin_trial(1.2, 0.1);
-    model.refresh_geometry();
-    model.update_explicit(0.1, nullptr, nullptr);
+    ScalarField source(mesh, 0.1, "alpha_source");
+    EXPECT_THROW(driver.advance(model, 0.1, &source, nullptr), std::invalid_argument);
+    expect_owned_values(model.alpha_g(), expected);
+    expect_owned_values(model.alpha_l(), expected_liquid);
+    expect_owned_values(model.source_alpha_total(), expected_source);
+    driver.refresh_geometry();
+    model.restore(accepted);
+    driver.advance(model, 0.1, nullptr, nullptr);
     motion.rollback_trial();
-    // The public restore alone must refresh rollback metrics and invalidate
-    // trial diffusion state; no additional caller refresh is supplied.
+    // The next driver advance observes the public restore and refreshes the
+    // rollback geometry before assembling diffusion.
     ASSERT_NO_THROW(model.restore(accepted));
-    ASSERT_NO_THROW(model.update_explicit(0.1, nullptr, nullptr));
+    ASSERT_NO_THROW(driver.advance(model, 0.1, nullptr, nullptr));
     expect_owned_values(model.alpha_g(), expected);
     SimpleFluid::ScalarVoidFractionModel<Pack, Handle> foreign(mesh, options);
     EXPECT_THROW(model.restore(foreign.snapshot()), std::invalid_argument);

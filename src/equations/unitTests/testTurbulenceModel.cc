@@ -11,7 +11,8 @@
 
 #include <gtest/gtest.h>
 
-#include "equations/turbulence/TurbulenceModel.hh"
+#include "solvers/TurbulenceSolveDriver.hh"
+#include "solvers/WallDistanceSolveDriver.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
@@ -133,7 +134,8 @@ TEST(TurbulenceModelTest, AdvancesStandardKEpsilonOnNativeMeshHandle)
     NativeMaterial material(mesh, material_options, time_options);
 
     NativeModel model(mesh, boundary_conditions);
-    model.configure(
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
+    model_driver.configure(model,
         make_model_options(ModelType::StandardKEpsilon), material,
         reference_density);
 
@@ -144,14 +146,14 @@ TEST(TurbulenceModelTest, AdvancesStandardKEpsilonOnNativeMeshHandle)
         SimpleFluid::FVM::cache_velocity_boundary_conditions<Pack>(
             mesh, boundary_conditions);
 
-    const auto summary = model.advance(
+    const auto summary = model_driver.advance(model,
         velocity, face_fluxes, velocity_boundary_cache, 0.1, material,
         reference_density,
         SimpleFluid::FVM::NonOrthogonalTreatment::Explicit);
 
     EXPECT_TRUE(summary.converged);
     EXPECT_EQ(summary.solves, 2);
-    auto diagnostic = model.evaluate_diagnostics(velocity, face_fluxes, velocity_boundary_cache,
+    auto diagnostic = model_driver.evaluate_diagnostics(model, velocity, face_fluxes, velocity_boundary_cache,
         0.1, material, reference_density, SimpleFluid::FVM::NonOrthogonalTreatment::Explicit);
     EXPECT_EQ(diagnostic.k.pde.included_count, mesh->num_owned_cells());
     EXPECT_TRUE(std::isfinite(diagnostic.k.pde.dimensionless));
@@ -183,6 +185,7 @@ TEST(TurbulenceModelTest, ConfiguresEveryClosureExposesFamilyFieldsAndDisablesCl
     auto material = make_material(mesh);
     SimpleFluid::BoundaryConditionSet boundary_conditions;
     Model model(mesh, boundary_conditions);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
 
     EXPECT_FALSE(model.enabled());
     EXPECT_EQ(model.type(), ModelType::Laminar);
@@ -195,7 +198,7 @@ TEST(TurbulenceModelTest, ConfiguresEveryClosureExposesFamilyFieldsAndDisablesCl
     for (const auto& entry : active_models)
     {
         SCOPED_TRACE(entry.name);
-        model.configure(make_model_options(entry.type), material, reference_density);
+        model_driver.configure(model, make_model_options(entry.type), material, reference_density);
 
         ASSERT_TRUE(model.enabled());
         EXPECT_EQ(model.type(), entry.type);
@@ -256,6 +259,7 @@ TEST(TurbulenceModelTest, EveryClosureInitializesPositiveEddyViscosityAndEffecti
     auto material = make_material(mesh);
     SimpleFluid::BoundaryConditionSet boundary_conditions;
     Model model(mesh, boundary_conditions);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
 
     for (const auto& entry : active_models)
     {
@@ -266,7 +270,7 @@ TEST(TurbulenceModelTest, EveryClosureInitializesPositiveEddyViscosityAndEffecti
         {
             auto options = make_model_options(entry.type);
             options.gradient_scheme = scheme;
-            model.configure(options, material, reference_density);
+            model_driver.configure(model, options, material, reference_density);
 
             const auto nu_t = model.turbulent_kinematic_viscosity().value(0);
             ASSERT_TRUE(std::isfinite(nu_t));
@@ -305,9 +309,10 @@ TEST(TurbulenceModelTest, GaussRestartGradientsRefreshAfterMotionAndRollback)
     NativeModel::material_type material(mesh, material_options, SimpleFluid::TimeStepperOptions{});
     SimpleFluid::BoundaryConditionSet boundaries;
     NativeModel model(mesh, boundaries);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
     auto options = make_model_options(ModelType::SSTKOmega);
     options.gradient_scheme = SimpleFluid::FVM::CellGradientScheme::GaussLinear;
-    model.configure(options, material, reference_density);
+    model_driver.configure(model, options, material, reference_density);
     NativeModel::field_type k(mesh, "restart_k"), omega(mesh, "restart_omega"), nu_t(mesh, .012, "restart_nu_t");
     NativeModel::velocity_field_type velocity(mesh, "restart_velocity"), expected(mesh, "expected_gradient");
     SimpleFluid::PlanarALEMeshMotion<Pack> motion(mesh);
@@ -346,9 +351,10 @@ TEST(TurbulenceModelTest, RestoresTransportedStateTransactionally)
     auto material = make_material(mesh);
     SimpleFluid::BoundaryConditionSet boundary_conditions;
     Model model(mesh, boundary_conditions);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
     const auto options =
         make_model_options(ModelType::StandardKEpsilon);
-    model.configure(options, material, reference_density);
+    model_driver.configure(model, options, material, reference_density);
 
     FieldType k(mesh, 0.4, "restart_k");
     FieldType epsilon(mesh, 0.08, "restart_epsilon");
@@ -393,9 +399,10 @@ TEST(TurbulenceModelTest, ConfigureRejectsEffectivePropertyOverflowAndPreservesA
     auto material = make_material(mesh);
     SimpleFluid::BoundaryConditionSet boundary_conditions;
     Model model(mesh, boundary_conditions);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
 
     const auto active_options = make_model_options(ModelType::StandardKEpsilon);
-    model.configure(active_options, material, reference_density);
+    model_driver.configure(model, active_options, material, reference_density);
 
     const auto* const active_k = &model.turbulent_kinetic_energy();
     const auto* const active_epsilon = model.dissipation_rate();
@@ -409,7 +416,7 @@ TEST(TurbulenceModelTest, ConfigureRejectsEffectivePropertyOverflowAndPreservesA
     overflowing_options.initial_turbulent_kinetic_energy = 10.0;
     overflowing_options.initial_dissipation_rate = 1.0e-3;
     EXPECT_ANY_THROW(
-        model.configure(overflowing_options, material, std::numeric_limits<double>::max()));
+        model_driver.configure(model, overflowing_options, material, std::numeric_limits<double>::max()));
 
     EXPECT_TRUE(model.enabled());
     EXPECT_EQ(model.type(), ModelType::StandardKEpsilon);
@@ -434,8 +441,9 @@ TEST(TurbulenceModelTest, ConfigureRejectsUnsafeActiveScalarBoundaryData)
         auto mesh = make_single_cell_mesh();
         auto material = make_material(mesh);
         Model model(mesh, boundaries);
+        SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
         EXPECT_THROW(
-            model.configure(
+            model_driver.configure(model,
                 make_model_options(ModelType::StandardKEpsilon),
                 material,
                 reference_density),
@@ -468,7 +476,8 @@ TEST(TurbulenceModelTest, RefreshRejectsEffectivePropertyOverflowWithoutPartialP
     auto material = make_material(mesh);
     SimpleFluid::BoundaryConditionSet boundary_conditions;
     Model model(mesh, boundary_conditions);
-    model.configure(make_model_options(ModelType::StandardKEpsilon), material, reference_density);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
+    model_driver.configure(model, make_model_options(ModelType::StandardKEpsilon), material, reference_density);
 
     std::array<double, 2> initial_mu_eff{};
     std::array<double, 2> initial_lambda_eff{};
@@ -513,21 +522,22 @@ TEST(TurbulenceModelTest, BSLAndSSTValidateConfiguredAndReplacementWallDistance)
         auto material = make_material(mesh);
         SimpleFluid::BoundaryConditionSet boundary_conditions;
         Model model(mesh, boundary_conditions);
+        SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
 
         auto missing_distance = make_model_options(type);
         missing_distance.initial_wall_distance.reset();
-        EXPECT_THROW(model.configure(missing_distance, material, reference_density),
+        EXPECT_THROW(model_driver.configure(model, missing_distance, material, reference_density),
                      std::invalid_argument);
 
         for (const auto distance : invalid_distances)
         {
             auto invalid_options = make_model_options(type);
             invalid_options.initial_wall_distance = distance;
-            EXPECT_THROW(model.configure(invalid_options, material, reference_density),
+            EXPECT_THROW(model_driver.configure(model, invalid_options, material, reference_density),
                          std::invalid_argument);
         }
 
-        model.configure(make_model_options(type), material, reference_density);
+        model_driver.configure(model, make_model_options(type), material, reference_density);
         FieldType valid_distance(mesh, 0.125, "wall_distance");
         EXPECT_NO_THROW(model.set_wall_distance(
             valid_distance, material, reference_density));
@@ -570,7 +580,8 @@ TEST(TurbulenceModelTest, SetWallDistanceTransactionallyRefreshesSSTDerivedPrope
     auto options = make_model_options(ModelType::SSTKOmega);
     options.initial_wall_distance = 1.0e6;
     Model model(mesh, boundary_conditions);
-    model.configure(options, material, reference_density);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
+    model_driver.configure(model, options, material, reference_density);
 
     VectorFieldType velocity(mesh, "velocity");
     for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
@@ -587,7 +598,7 @@ TEST(TurbulenceModelTest, SetWallDistanceTransactionallyRefreshesSSTDerivedPrope
             mesh, boundary_conditions);
     SimpleFluid::FaceField<Pack> zero_fluxes(
         mesh, 0.0, "projected_face_fluxes");
-    const auto summary = model.advance(
+    const auto summary = model_driver.advance(model,
         velocity, zero_fluxes, velocity_boundary_cache, 1.0e-8,
         material, reference_density,
         SimpleFluid::FVM::NonOrthogonalTreatment::Explicit);
@@ -768,8 +779,9 @@ TEST(TurbulenceModelTest, AutomaticWallDistanceImmediatelyInitializesSSTDerivedP
         500;
 
     Model automatic_model(mesh, boundary_conditions);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(automatic_model)::mesh_type> automatic_model_driver;
     ASSERT_NO_THROW(
-        automatic_model.configure(
+        automatic_model_driver.configure(automatic_model,
             automatic_options, material, reference_density));
     ASSERT_NE(automatic_model.wall_distance(), nullptr);
 
@@ -781,8 +793,9 @@ TEST(TurbulenceModelTest, AutomaticWallDistanceImmediatelyInitializesSSTDerivedP
     auto explicit_options = automatic_options;
     explicit_options.initial_wall_distance = 1.0e6;
     Model explicit_model(mesh, boundary_conditions);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(explicit_model)::mesh_type> explicit_model_driver;
     ASSERT_NO_THROW(
-        explicit_model.configure(
+        explicit_model_driver.configure(explicit_model,
             explicit_options, material, reference_density));
     const auto placeholder_nu_t =
         explicit_model.turbulent_kinematic_viscosity().value(0);
@@ -843,7 +856,8 @@ TEST(TurbulenceModelTest, RefreshTransactionallyRecomputesSSTEddyViscosity)
     options.initial_specific_dissipation_rate = 0.01;
     options.initial_wall_distance = 0.5;
     Model model(mesh, boundary_conditions);
-    model.configure(options, material, reference_density);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
+    model_driver.configure(model, options, material, reference_density);
 
     const auto initial_nu_t =
         model.turbulent_kinematic_viscosity().value(0);
@@ -921,6 +935,7 @@ TEST(TurbulenceModelTest, SetWallDistanceRejectsDisabledAndNonMenterModelsWithou
     auto material = make_material(mesh);
     SimpleFluid::BoundaryConditionSet boundary_conditions;
     Model model(mesh, boundary_conditions);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
     FieldType distance(mesh, 0.25, "wall_distance");
 
     EXPECT_THROW(
@@ -928,7 +943,7 @@ TEST(TurbulenceModelTest, SetWallDistanceRejectsDisabledAndNonMenterModelsWithou
             distance, material, reference_density),
         std::logic_error);
 
-    model.configure(
+    model_driver.configure(model,
         make_model_options(ModelType::StandardKEpsilon), material,
         reference_density);
     ASSERT_NE(model.dissipation_rate(), nullptr);
@@ -983,17 +998,18 @@ TEST(TurbulenceModelTest, AutomaticWallDistanceUsesUnionOfAllNoSlipWalls)
     options.wall_distance_equation.linear_solver.max_iterations = 500;
 
     Model model(mesh, boundary_conditions);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
     ASSERT_NO_THROW(
-        model.configure(options, material, reference_density));
+        model_driver.configure(model, options, material, reference_density));
     ASSERT_NE(model.wall_distance(), nullptr);
 
     FieldType union_distance(mesh, "union_wall_distance");
     FieldType explicit_only_distance(mesh, "explicit_only_wall_distance");
     SimpleFluid::PoissonWallDistanceEquation<Pack> equation(mesh);
-    equation.solve(
+    SimpleFluid::WallDistanceSolveDriver<Pack>{}.solve(equation,
         {"xmin", "xmax"}, union_distance,
         options.wall_distance_equation);
-    equation.solve(
+    SimpleFluid::WallDistanceSolveDriver<Pack>{}.solve(equation,
         {"xmin"}, explicit_only_distance,
         options.wall_distance_equation);
 
@@ -1029,8 +1045,9 @@ TEST(TurbulenceModelTest, AutomaticWallDistanceRejectsNonNoSlipAnchor)
     options.wall_distance_boundaries = {"xmin"};
 
     Model model(mesh, boundary_conditions);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
     EXPECT_THROW(
-        model.configure(options, material, reference_density),
+        model_driver.configure(model, options, material, reference_density),
         std::invalid_argument);
     EXPECT_FALSE(model.enabled());
 }
@@ -1055,8 +1072,9 @@ TEST(TurbulenceModelTest, AutomaticWallDistanceConfiguresOnSkewedMesh)
     options.wall_distance_equation.linear_solver.tolerance = 1.0e-12;
 
     Model model(mesh, boundary_conditions);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
     ASSERT_NO_THROW(
-        model.configure(options, material, reference_density));
+        model_driver.configure(model, options, material, reference_density));
     ASSERT_NE(model.wall_distance(), nullptr);
     for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
     {
@@ -1094,7 +1112,8 @@ TEST(TurbulenceModelTest, EveryClosureAdvancesBothTransportEquations)
             SimpleFluid::BoundaryConditionType::Dirichlet, 2.2};
 
         Model model(mesh, boundary_conditions);
-        model.configure(make_model_options(entry.type), material, reference_density);
+        SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
+        model_driver.configure(model, make_model_options(entry.type), material, reference_density);
 
         double maximum_initial_k_gradient = 0.0;
         for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
@@ -1121,7 +1140,7 @@ TEST(TurbulenceModelTest, EveryClosureAdvancesBothTransportEquations)
         SimpleFluid::FaceField<Pack> zero_fluxes(mesh, 0.0, "projected_face_fluxes");
 
         const auto summary =
-            model.advance(velocity, zero_fluxes, boundary_cache, 1.0e-4, material,
+            model_driver.advance(model, velocity, zero_fluxes, boundary_cache, 1.0e-4, material,
                           reference_density, SimpleFluid::FVM::NonOrthogonalTreatment::Explicit);
 
         ASSERT_TRUE(summary.converged);
@@ -1161,8 +1180,9 @@ TEST(TurbulenceModelTest, StandardKEpsilonAdvanceUsesBoundaryAwareShearAndReport
     ASSERT_TRUE(boundary_conditions.turbulence.dissipation_rate.empty());
 
     Model model(mesh, boundary_conditions);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
     const auto options = make_model_options(ModelType::StandardKEpsilon);
-    model.configure(options, material, reference_density);
+    model_driver.configure(model, options, material, reference_density);
 
     VectorFieldType velocity(mesh, "velocity");
     for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
@@ -1179,7 +1199,7 @@ TEST(TurbulenceModelTest, StandardKEpsilonAdvanceUsesBoundaryAwareShearAndReport
     SimpleFluid::LinearSolverOptions linear_options;
     linear_options.tolerance = 1.0e-12;
 
-    const auto summary = model.advance(
+    const auto summary = model_driver.advance(model,
         velocity, zero_fluxes, velocity_boundary_cache, 1.0e-2, material, reference_density,
         SimpleFluid::FVM::NonOrthogonalTreatment::Explicit, linear_options);
 
@@ -1224,7 +1244,8 @@ TEST(TurbulenceModelTest, HighReWallTreatmentConstrainsEpsilonAndPublishesFacePr
         SimpleFluid::TurbulenceWallTreatmentType::StandardHighReKEpsilon;
     options.wall_options.boundary_names = {"xmin"};
     Model model(mesh, boundary_conditions);
-    model.configure(options, material, reference_density);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
+    model_driver.configure(model, options, material, reference_density);
 
     ASSERT_NE(model.wall_y_plus(), nullptr);
     EXPECT_EQ(model.output_fields().at("wall_y_plus"), model.wall_y_plus());
@@ -1249,7 +1270,7 @@ TEST(TurbulenceModelTest, HighReWallTreatmentConstrainsEpsilonAndPublishesFacePr
         std::pow(options.wall_options.c_mu, 0.75) *
         initial_k * std::sqrt(initial_k) /
         (options.wall_options.kappa * 0.5);
-    const auto summary = model.advance(
+    const auto summary = model_driver.advance(model,
         velocity, zero_fluxes, velocity_cache, 1.0e-4, material,
         reference_density, SimpleFluid::FVM::NonOrthogonalTreatment::Explicit);
 
@@ -1282,7 +1303,7 @@ TEST(TurbulenceModelTest, HighReWallTreatmentConstrainsEpsilonAndPublishesFacePr
         std::pow(options.wall_options.c_mu, 0.75) *
         k_before_second * std::sqrt(k_before_second) /
         (options.wall_options.kappa * 0.5);
-    const auto second_summary = model.advance(
+    const auto second_summary = model_driver.advance(model,
         velocity, zero_fluxes, velocity_cache, 1.0e-4, material,
         reference_density, SimpleFluid::FVM::NonOrthogonalTreatment::Explicit);
 
@@ -1329,7 +1350,8 @@ TEST(TurbulenceModelTest,
                 ResolvedLowReKEpsilon;
         options.wall_options.boundary_names = {"xmin"};
         Model model(mesh, boundary_conditions);
-        model.configure(options, material, reference_density);
+        SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
+        model_driver.configure(model, options, material, reference_density);
 
         const auto* wall_mu =
             model.effective_dynamic_viscosity_boundary_cache();
@@ -1357,7 +1379,7 @@ TEST(TurbulenceModelTest,
             2.0 * molecular_nu *
             options.initial_turbulent_kinetic_energy /
             (wall_distance * wall_distance);
-        const auto summary = model.advance(
+        const auto summary = model_driver.advance(model,
             velocity, zero_fluxes, velocity_cache, 1.0e-6, material,
             reference_density,
             SimpleFluid::FVM::NonOrthogonalTreatment::Explicit);
@@ -1394,7 +1416,8 @@ TEST(TurbulenceModelTest, AdvanceRollsBackFieldsAndWallPublicationAfterLateFailu
         SimpleFluid::TurbulenceWallTreatmentType::StandardHighReKEpsilon;
     options.wall_options.boundary_names = {"xmin"};
     Model model(mesh, boundary_conditions);
-    model.configure(options, material, reference_density);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
+    model_driver.configure(model, options, material, reference_density);
 
     VectorFieldType velocity(mesh, "velocity");
     for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
@@ -1410,7 +1433,7 @@ TEST(TurbulenceModelTest, AdvanceRollsBackFieldsAndWallPublicationAfterLateFailu
     SimpleFluid::FaceField<Pack> zero_fluxes(
         mesh, 0.0, "projected_face_fluxes");
     ASSERT_TRUE(
-        model.advance(
+        model_driver.advance(model,
                  velocity, zero_fluxes, velocity_cache, 1.0e-4,
                  material, reference_density,
                  SimpleFluid::FVM::NonOrthogonalTreatment::Explicit)
@@ -1422,6 +1445,9 @@ TEST(TurbulenceModelTest, AdvanceRollsBackFieldsAndWallPublicationAfterLateFailu
     std::array<double, 2> accepted_mu_eff{};
     std::array<double, 2> accepted_lambda_eff{};
     std::array<double, 2> accepted_y_plus{};
+    std::array<std::array<double, 4>, 2> accepted_coefficients{};
+    const std::array coefficients{model.turbulent_kinetic_energy_source(), model.turbulent_kinetic_energy_sink(),
+        model.secondary_source(), model.secondary_sink()};
     std::array<VectorFieldType::vec_type, 2> accepted_k_gradient{};
     ASSERT_NE(model.dissipation_rate(), nullptr);
     ASSERT_NE(model.wall_y_plus(), nullptr);
@@ -1443,6 +1469,8 @@ TEST(TurbulenceModelTest, AdvanceRollsBackFieldsAndWallPublicationAfterLateFailu
             model.wall_y_plus()->value(cell_lid);
         accepted_k_gradient[owned] =
             model.turbulent_kinetic_energy_gradient().value(cell_lid);
+        for (size_t index = 0; index < coefficients.size(); ++index)
+            accepted_coefficients[owned][index] = coefficients[index]->value(cell_lid);
     }
     const auto accepted_statistics =
         model.wall_y_plus_statistics();
@@ -1466,7 +1494,7 @@ TEST(TurbulenceModelTest, AdvanceRollsBackFieldsAndWallPublicationAfterLateFailu
     velocity.sync_ghosts();
 
     EXPECT_THROW(
-        model.advance(
+        model_driver.advance(model,
             velocity, zero_fluxes, velocity_cache, 1.0e-4,
             rejected_material, reference_density,
             SimpleFluid::FVM::NonOrthogonalTreatment::Explicit),
@@ -1523,6 +1551,8 @@ TEST(TurbulenceModelTest, AdvanceRollsBackFieldsAndWallPublicationAfterLateFailu
         EXPECT_DOUBLE_EQ(
             model.wall_y_plus()->value(cell_lid),
             accepted_y_plus[owned]);
+        for (size_t index = 0; index < coefficients.size(); ++index)
+            EXPECT_DOUBLE_EQ(coefficients[index]->value(cell_lid), accepted_coefficients[owned][index]);
         const auto gradient =
             model.turbulent_kinetic_energy_gradient().value(cell_lid);
         EXPECT_DOUBLE_EQ(
@@ -1554,7 +1584,8 @@ TEST(TurbulenceModelTest, KEpsilonWallCmuAlsoConfiguresItsStandardClosure)
         options.wall_options.c_mu = 0.08;
 
         Model model(mesh, boundary_conditions);
-        model.configure(options, material, reference_density);
+        SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
+        model_driver.configure(model, options, material, reference_density);
 
         const auto expected_nu_t =
             options.wall_options.c_mu *
@@ -1582,7 +1613,8 @@ TEST(TurbulenceModelTest, ResolvedSSTWallTreatmentKeepsWallTransportMolecular)
         SimpleFluid::TurbulenceWallTreatmentType::ResolvedLowReSST;
     options.wall_options.boundary_names = {"xmin"};
     Model model(mesh, boundary_conditions);
-    model.configure(options, material, reference_density);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
+    model_driver.configure(model, options, material, reference_density);
 
     const auto* wall_mu = model.effective_dynamic_viscosity_boundary_cache();
     const auto* wall_lambda = model.effective_thermal_conductivity_boundary_cache();
@@ -1598,7 +1630,7 @@ TEST(TurbulenceModelTest, ResolvedSSTWallTreatmentKeepsWallTransportMolecular)
         SimpleFluid::FVM::cache_velocity_boundary_conditions<Pack>(
             mesh, boundary_conditions);
     SimpleFluid::FaceField<Pack> zero_fluxes(mesh, 0.0, "projected_face_fluxes");
-    const auto summary = model.advance(
+    const auto summary = model_driver.advance(model,
         velocity, zero_fluxes, velocity_cache, 1.0e-6, material,
         reference_density, SimpleFluid::FVM::NonOrthogonalTreatment::Explicit);
 
@@ -1627,7 +1659,8 @@ TEST(TurbulenceModelTest, WallTreatmentRejectsUnknownAndNonNoSlipBoundaries)
     SimpleFluid::BoundaryConditionSet slip;
     slip.velocity["xmin"] = {SimpleFluid::BoundaryConditionType::Slip, {}};
     Model slip_model(mesh, slip);
-    EXPECT_THROW(slip_model.configure(options, material, reference_density),
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(slip_model)::mesh_type> slip_model_driver;
+    EXPECT_THROW(slip_model_driver.configure(slip_model, options, material, reference_density),
                  std::invalid_argument);
 
     options.wall_options.boundary_names = {"notAPatch"};
@@ -1635,7 +1668,8 @@ TEST(TurbulenceModelTest, WallTreatmentRejectsUnknownAndNonNoSlipBoundaries)
     missing.velocity["notAPatch"] = {
         SimpleFluid::BoundaryConditionType::NoSlip, {}};
     Model missing_model(mesh, missing);
-    EXPECT_THROW(missing_model.configure(options, material, reference_density),
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(missing_model)::mesh_type> missing_model_driver;
+    EXPECT_THROW(missing_model_driver.configure(missing_model, options, material, reference_density),
                  std::invalid_argument);
 }
 
@@ -1655,12 +1689,13 @@ TEST(TurbulenceModelTest, NativeSteadyDiagnosticsCoverEveryClosureWithoutChangin
     {
         SCOPED_TRACE(static_cast<int>(type));
         Model model(mesh, boundaries);
+        SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
         auto options = make_model_options(type);
         options.initial_wall_distance = 0.25;
-        model.configure(options, material, reference_density);
+        model_driver.configure(model, options, material, reference_density);
         const auto k = model.turbulent_kinetic_energy().value(0);
         const auto nu = model.turbulent_kinematic_viscosity().value(0);
-        auto diagnostic = model.evaluate_diagnostics(velocity, flux, cache, 0.1,
+        auto diagnostic = model_driver.evaluate_diagnostics(model, velocity, flux, cache, 0.1,
             material, reference_density, SimpleFluid::FVM::NonOrthogonalTreatment::Explicit,
             nullptr, true, true);
         EXPECT_EQ(diagnostic.k.pde.included_count, 1);
@@ -1673,17 +1708,18 @@ TEST(TurbulenceModelTest, NativeSteadyDiagnosticsCoverEveryClosureWithoutChangin
         {
             EXPECT_FALSE(model.sas_statistics().valid);
             EXPECT_TRUE(diagnostic.model->sas_statistics().valid);
-            EXPECT_THROW(model.evaluate_diagnostics(velocity, flux, cache, 0.1,
+            EXPECT_THROW(model_driver.evaluate_diagnostics(model, velocity, flux, cache, 0.1,
                 material, reference_density, SimpleFluid::FVM::NonOrthogonalTreatment::Explicit,
                 nullptr, false), std::invalid_argument);
         }
 
         EXPECT_TRUE(std::isfinite(diagnostic.model->effective_dynamic_viscosity().value(0)));
         Model baseline(mesh, boundaries);
-        baseline.configure(options, material, reference_density);
-        model.advance(velocity, flux, cache, 0.1, material, reference_density,
+        SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(baseline)::mesh_type> baseline_driver;
+        baseline_driver.configure(baseline, options, material, reference_density);
+        model_driver.advance(model, velocity, flux, cache, 0.1, material, reference_density,
             SimpleFluid::FVM::NonOrthogonalTreatment::Explicit);
-        baseline.advance(velocity, flux, cache, 0.1, material, reference_density,
+        baseline_driver.advance(baseline, velocity, flux, cache, 0.1, material, reference_density,
             SimpleFluid::FVM::NonOrthogonalTreatment::Explicit);
         EXPECT_DOUBLE_EQ(model.turbulent_kinetic_energy().value(0),
                          baseline.turbulent_kinetic_energy().value(0));
@@ -1709,11 +1745,12 @@ TEST(TurbulenceModelTest, DiagnosticsKeepWallRowsSeparateAndWallCachesIndependen
                           SimpleFluid::TurbulenceWallTreatmentType::ResolvedLowReKEpsilon})
     {
         Model model(mesh, boundaries);
+        SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
         auto options = make_model_options(ModelType::StandardKEpsilon);
         options.wall_treatment = treatment;
         options.wall_options.boundary_names = {"xmin"};
-        model.configure(options, material, reference_density);
-        auto diagnostics = model.evaluate_diagnostics(velocity, flux, cache, 0.1,
+        model_driver.configure(model, options, material, reference_density);
+        auto diagnostics = model_driver.evaluate_diagnostics(model, velocity, flux, cache, 0.1,
             material, reference_density, SimpleFluid::FVM::NonOrthogonalTreatment::Explicit);
         EXPECT_EQ(diagnostics.secondary.pde.included_count, 0);
         EXPECT_EQ(diagnostics.secondary.constraints.included_count, 1);
@@ -1731,14 +1768,15 @@ TEST(TurbulenceModelTest, AcceptedClippingRecordsStaySeparateAndSurviveDiagnosti
     auto material = make_material(mesh);
     SimpleFluid::BoundaryConditionSet boundaries;
     Model model(mesh, boundaries);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
     auto options = make_model_options(ModelType::StandardKEpsilon);
     options.min_turbulent_kinetic_energy = 0.19;
     options.min_dissipation_rate = 0.049;
-    model.configure(options, material, reference_density);
+    model_driver.configure(model, options, material, reference_density);
     VectorFieldType velocity(mesh, "velocity");
     SimpleFluid::FaceField<Pack> flux(mesh, 0.0, "flux");
     const auto cache = SimpleFluid::FVM::cache_velocity_boundary_conditions<Pack>(mesh, boundaries);
-    model.advance(velocity, flux, cache, 1.0, material, reference_density,
+    model_driver.advance(model, velocity, flux, cache, 1.0, material, reference_density,
         SimpleFluid::FVM::NonOrthogonalTreatment::Explicit);
     const auto before = model.clipping_statistics_by_field();
     EXPECT_EQ(before.k.count, 1);
@@ -1746,7 +1784,7 @@ TEST(TurbulenceModelTest, AcceptedClippingRecordsStaySeparateAndSurviveDiagnosti
     EXPECT_GT(before.k.max_correction, 0);
     EXPECT_GT(before.secondary.max_correction, 0);
     const auto snapshot = model.snapshot();
-    model.evaluate_diagnostics(velocity, flux, cache, 1.0, material, reference_density,
+    model_driver.evaluate_diagnostics(model, velocity, flux, cache, 1.0, material, reference_density,
         SimpleFluid::FVM::NonOrthogonalTreatment::Explicit);
     EXPECT_DOUBLE_EQ(model.clipping_statistics_by_field().k.volume_integral, before.k.volume_integral);
     EXPECT_DOUBLE_EQ(model.clipping_statistics_by_field().secondary.volume_integral, before.secondary.volume_integral);

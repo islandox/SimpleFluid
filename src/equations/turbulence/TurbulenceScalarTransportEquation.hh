@@ -12,17 +12,15 @@
 #pragma once
 #include "utils/export_helper.hh"
 
-#include "geometry/MeshConcepts.hh"
-#include "FVM/TransportSystem.hh"
-#include "FVM/SteadyDiagnostics.hh"
+#include "FVM/TransportAssemblyPacks.hh"
 #include "dataclass/BoundaryConditions.hh"
-#include "equations/EquationValidation.hh"
 #include "fields/MeshFieldTraits.hh"
+#include "geometry/MeshConcepts.hh"
 #include "geometry/MeshHandle.hh"
-#include "solvers/BelosLinearSolver.hh"
 
 #include <functional>
 #include <optional>
+#include <span>
 
 namespace SimpleFluid
 {
@@ -35,17 +33,7 @@ struct PositivityClippingStatistics
     real_t volume_integral = 0;
 };
 
-template<class Scalar> struct TurbulenceScalarDiagnostics
-{
-    FVM::SteadyResidualReport<Scalar> pde;
-    /** Density/RMS units are transported scalar; signed_sum is mismatch times volume. */
-    FVM::SteadyResidualReport<Scalar> constraints;
-};
-
-namespace detail
-{
-template<TpetraTypePack Pack> struct TransportEquationTestAccess;
-}
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType> class TurbulenceScalarSolveDriver;
 
 /**
  * @brief Dynamic boundary and adjacent-cell data for a turbulence scalar.
@@ -84,7 +72,7 @@ struct TurbulenceScalarBoundaryOverrides
 /**
  * @brief Semi-implicit transport equation for a positive turbulence scalar.
  *
- * The equation advances a density-divided scalar with unit storage and
+ * The equation closes a density-divided scalar with unit storage and
  * advection weights, variable cell diffusivity, an explicit source, and a
  * linearized implicit sink. The accepted field is replaced only after a
  * converged candidate has been validated and floored.
@@ -114,42 +102,36 @@ public:
     explicit TurbulenceScalarTransportEquation(SP<const mesh_type> mesh,
                                                BoundaryConditionMap boundary_conditions = {});
 
-    /**
-     * @brief Advance one accepted scalar state through a transport solve.
-     *
-     * The explicit source and implicit sink have units of scalar/time and
-     * 1/time, respectively. Both must be finite and non-negative in every
-     * owned cell. The solved candidate is clamped to @p positive_floor before
-     * it atomically replaces @p state.
-     *
-     * @return Linear-solver convergence statistics.
-     * @throws std::invalid_argument for invalid inputs.
-     * @throws std::runtime_error if the solve fails or returns non-finite data.
-     */
-    LinearSolveStatistics
-    advance(const field_type& old_state, const face_field_type& face_fluxes, scalar_type time_step,
-            const field_type& effective_diffusivity, field_type& state,
-            const scalar_provider_type& explicit_source, const scalar_provider_type& implicit_sink,
-            scalar_type positive_floor,
-            FVM::NonOrthogonalTreatment treatment = FVM::NonOrthogonalTreatment::Explicit,
-            const LinearSolverOptions& linear_options = {},
-            const boundary_overrides_type* boundary_overrides = nullptr,
-            FVM::FaceCoefficientInterpolation coefficient_interpolation =
-                FVM::FaceCoefficientInterpolation::Harmonic) const;
+    struct TransportInput
+    {
+        const field_type& old_state;
+        const face_field_type& face_fluxes;
+        scalar_type time_step;
+        const field_type& effective_diffusivity;
+        const scalar_provider_type& explicit_source;
+        const scalar_provider_type& implicit_sink;
+        scalar_type positive_floor;
+        FVM::NonOrthogonalTreatment treatment = FVM::NonOrthogonalTreatment::Explicit;
+        const boundary_overrides_type* boundary_overrides = nullptr;
+        FVM::FaceCoefficientInterpolation coefficient_interpolation = FVM::FaceCoefficientInterpolation::Harmonic;
+        FVM::AssemblyMode mode = FVM::AssemblyMode::Transient;
+    };
+
+    /** Closed transport packs borrow mesh fields for synchronous assembly. */
+    struct ClosedStep
+    {
+        FVM::WeightedScalarTerms<Pack, mesh_type> terms;
+        FVM::CoefficientTransportBoundary<Pack, mesh_type> boundary;
+        FVM::WeightedScalarAssemblyOptions<Pack, mesh_type> options;
+        bool all_diffusivities_positive;
+    };
+
+    /** Validate and freeze source, sink and boundary callbacks. Steady mode omits storage. */
+    ClosedStep close(const TransportInput& input, const field_type* destination = nullptr) const;
 
     /** Collectively reduce accepted local floor corrections only when requested. */
     PositivityClippingStatistics clipping_statistics() const;
     const PositivityClippingStatistics& local_clipping_statistics() const noexcept { return d_clipping; }
-
-    /** Storage-free assembly in independent storage; fixed wall rows are separate. */
-    TurbulenceScalarDiagnostics<scalar_type> evaluate_diagnostics(
-        const field_type& values, const face_field_type& face_fluxes,
-        const field_type& effective_diffusivity,
-        const scalar_provider_type& explicit_source, const scalar_provider_type& implicit_sink,
-        scalar_type positive_floor, FVM::NonOrthogonalTreatment treatment,
-        const boundary_overrides_type* boundary_overrides = nullptr,
-        FVM::FaceCoefficientInterpolation coefficient_interpolation = FVM::FaceCoefficientInterpolation::Harmonic,
-        bool include_cells = false) const;
 
     /** @brief Return the configured scalar boundary conditions. */
     const BoundaryConditionMap& boundary_conditions() const noexcept
@@ -158,24 +140,16 @@ public:
     }
 
 private:
-    LinearSolveStatistics run(
-        const field_type& old_state, const face_field_type& face_fluxes, scalar_type time_step,
-        const field_type& effective_diffusivity, field_type& state,
-        const scalar_provider_type& explicit_source, const scalar_provider_type& implicit_sink,
-        scalar_type positive_floor, FVM::NonOrthogonalTreatment treatment,
-        const LinearSolverOptions& linear_options, const boundary_overrides_type* boundary_overrides,
-        FVM::FaceCoefficientInterpolation coefficient_interpolation,
-        TurbulenceScalarDiagnostics<scalar_type>* diagnostics, bool include_cells) const;
-    mutable PositivityClippingStatistics d_clipping;
-    friend struct detail::TransportEquationTestAccess<Pack>;
+    friend class TurbulenceScalarSolveDriver<Pack, mesh_type>;
+
+    SIMPLEFLUID_EQUATIONS_LOCAL PositivityClippingStatistics validate_and_floor(
+        field_type& candidate, bool converged, scalar_type positive_floor,
+        std::span<const typename mesh_type::scalar_type> volumes) const;
+
     SP<const mesh_type> d_mesh;
-    FVM::TransportGeometryCache<mesh_type> d_transport_geometry_cache;
     BoundaryConditionMap d_boundary_conditions;
     field_type d_unit_weight;
-    mutable field_type d_candidate;
-    mutable Teuchos::RCP<typename Pack::matrix_type> d_cached_transport_matrix;
-    mutable bool d_cached_graph_supports_non_orthogonal_correction = false;
-    mutable BelosLinearSolver<Pack> d_linear_solver;
+    mutable PositivityClippingStatistics d_clipping;
 };
 
 extern template class TurbulenceScalarTransportEquation<
