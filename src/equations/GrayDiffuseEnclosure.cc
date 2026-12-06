@@ -1,8 +1,6 @@
 #include "equations/GrayDiffuseEnclosure.hh"
 #include "utils/details/Binary64Arithmetic.hh"
 
-#include <Teuchos_LAPACK.hpp>
-
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -57,7 +55,6 @@ GrayDiffuseEnclosure::GrayDiffuseEnclosure(std::vector<real_t> areas,
             exchange_[i * count + j] = exchange_[j * count + i] = std::midpoint(a, b);
         }
     matrix_.resize(count * count);
-    real_t norm = 0.0;
     for (std::size_t i = 0; i < count; ++i)
     {
         detail::CompensatedSum<double> row;
@@ -73,76 +70,6 @@ GrayDiffuseEnclosure::GrayDiffuseEnclosure(std::vector<real_t> areas,
         if (!std::isfinite(row.value()) || std::abs(row.value()) > tolerance * scaled_area)
             throw std::invalid_argument("Gray diffuse enclosure exchange areas do not close each row.");
     }
-    for (std::size_t j = 0; j < count; ++j)
-    {
-        detail::CompensatedSum<double> column;
-        for (std::size_t i = 0; i < count; ++i)
-            column += std::abs(matrix_[j * count + i]);
-        norm = std::max(norm, column.value());
-    }
-    lu_ = matrix_;
-    pivots_.resize(count);
-    const int n = static_cast<int>(count);
-    const Teuchos::LAPACK<int, real_t> lapack;
-    int info = 0;
-    lapack.GETRF(n, n, lu_.data(), n, pivots_.data(), &info);
-    if (info != 0)
-        throw std::domain_error("Gray diffuse enclosure LAPACK factorization failed or is singular.");
-    // Strict row diagonal dominance bounds ||A^-1||inf by 1/min(delta).
-    // Therefore ||A^-1||1 <= n/min(delta). Use a conservative roundoff
-    // allowance before screening; uncertain/reflective cases retain the
-    // previous inverse-column metric and its unchanged rejection threshold.
-    const auto epsilon = std::numeric_limits<real_t>::epsilon();
-    const double roundoff = 64.0 * epsilon * count * count;
-    double minimum_delta = std::numeric_limits<double>::infinity();
-    for (std::size_t i = 0; i < count; ++i)
-    {
-        detail::CompensatedSum<double> dominance, magnitude;
-        const double diagonal = std::abs(matrix_[i * count + i]);
-        dominance += diagonal;
-        magnitude += diagonal;
-        for (std::size_t j = 0; j < count; ++j)
-            if (i != j)
-            {
-                const double off_diagonal = std::abs(matrix_[j * count + i]);
-                dominance += -off_diagonal;
-                magnitude += off_diagonal;
-            }
-        dominance += -roundoff * magnitude.value();
-        minimum_delta = std::min(minimum_delta, dominance.value());
-    }
-    const double norm_upper = norm * (1 + roundoff);
-    const auto threshold = 64.0 * epsilon;
-    bool condition_is_estimate = false;
-    const auto reciprocal_lower_bound = minimum_delta / (count * norm_upper);
-    if (minimum_delta > 0. && std::isfinite(reciprocal_lower_bound) && reciprocal_lower_bound > threshold)
-    {
-        std::vector<real_t> work(4 * count);
-        std::vector<int> integer_work(count);
-        lapack.GECON('1', n, lu_.data(), n, norm, &reciprocal_condition_, work.data(), integer_work.data(), &info);
-        condition_is_estimate = info == 0 && std::isfinite(reciprocal_condition_) && reciprocal_condition_ > threshold;
-    }
-    if (!condition_is_estimate)
-    {
-        std::vector<real_t> column(count);
-        real_t inverse_norm = 0.0;
-        for (std::size_t j = 0; j < count; ++j)
-        {
-            std::fill(column.begin(), column.end(), 0.0);
-            column[j] = 1.0;
-            lapack.GETRS('N', n, 1, lu_.data(), n, pivots_.data(), column.data(), n, &info);
-            if (info != 0)
-                throw std::runtime_error("Gray diffuse enclosure LAPACK condition solve failed.");
-            detail::CompensatedSum<double> sum;
-            for (const auto value : column)
-                sum += std::abs(checked(value));
-            inverse_norm = std::max(inverse_norm, checked(sum.value()));
-        }
-        reciprocal_condition_ = 1.0 / (norm * inverse_norm);
-    }
-    if (!std::isfinite(reciprocal_condition_) ||
-        reciprocal_condition_ <= threshold)
-        throw std::domain_error("Gray diffuse enclosure is numerically singular.");
 }
 
 real_t GrayDiffuseEnclosure::blackbody_delta(real_t temperature, real_t reference_temperature)
@@ -153,14 +80,12 @@ real_t GrayDiffuseEnclosure::blackbody_delta(real_t temperature, real_t referenc
         (temperature * temperature + reference_temperature * reference_temperature));
 }
 
-GrayDiffuseEnclosureResult GrayDiffuseEnclosure::evaluate(std::span<const real_t> emission,
+std::vector<real_t> GrayDiffuseEnclosure::make_rhs(std::span<const real_t> emission,
     real_t reference_blackbody) const
 {
     if (emission.size() != size() || !std::isfinite(reference_blackbody) || reference_blackbody < 0.0)
         throw std::invalid_argument("Gray diffuse enclosure requires matching emission size and finite nonnegative reference.");
     const auto count = size();
-    GrayDiffuseEnclosureResult result;
-    result.radiosity_delta.resize(count);
     std::vector<real_t> rhs(count);
     for (std::size_t i = 0; i < count; ++i)
     {
@@ -168,13 +93,15 @@ GrayDiffuseEnclosureResult GrayDiffuseEnclosure::evaluate(std::span<const real_t
             throw std::invalid_argument("Gray diffuse enclosure requires finite nonnegative absolute emission.");
         rhs[i] = checked(emissivities_[i] * emission[i]);
     }
-    result.radiosity_delta = rhs;
-    const int n = static_cast<int>(count);
-    const Teuchos::LAPACK<int, real_t> lapack;
-    int info = 0;
-    lapack.GETRS('N', n, 1, lu_.data(), n, pivots_.data(), result.radiosity_delta.data(), n, &info);
-    if (info != 0)
-        throw std::runtime_error("Gray diffuse enclosure LAPACK radiosity solve failed.");
+    return rhs;
+}
+
+GrayDiffuseEnclosureResult GrayDiffuseEnclosure::evaluate_radiosity(std::span<const real_t> rhs,
+    std::vector<real_t> radiosity_delta, real_t reference_blackbody) const
+{
+    const auto count = size();
+    GrayDiffuseEnclosureResult result;
+    result.radiosity_delta = std::move(radiosity_delta);
     result.irradiation_delta.assign(count, 0.0);
     result.outward_heat_rate.assign(count, 0.0);
     result.radiosity.resize(count);

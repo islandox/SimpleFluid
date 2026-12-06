@@ -51,6 +51,10 @@ set(SIMPLEFLUID_SOLVER_SOURCES
     explicit_instantiation/IncompressibleIsothermalSolver.cc
     PlanarFreeSurfaceModel.cc
     ClosedMixtureHeadspaceModel.cc
+    GrayDiffuseEnclosureDriver.cc
+    LumpedInnerCavityDriver.cc
+    VentedLumpedCavityDriver.cc
+    LumpedInnerCavityCouplingDriver.cc
     SteadyStateSearch.cc
 )
 

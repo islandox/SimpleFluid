@@ -31,8 +31,8 @@ Tpetra, and MPI. Google Test supplies unit tests.
 | `src/fields` | Mesh-aware field storage and transfer |
 | `src/FVM` | Reconstruction, fluxes, and discrete operators |
 | `src/MoM`, `src/MoM/quadratures` | QBMM/EQMOM populations and the quadrature, inversion, and measure core |
-| `src/equations` | Equation specifications, physical closures, and ALE boundary and continuity models |
-| `src/solvers` | Equation assembly, linear and nonlinear solves, time integration, and coupled transactions |
+| `src/equations` | Closed physical equations, local constitutive closures, and ALE boundary and continuity models |
+| `src/solvers` | Numerical assembly, linear and nonlinear solves, matrix factorization, implicit time stepping, and coupled transactions |
 | `src/materials` | Host-independent thermophysical laws and species state, material interfaces, and optional water properties |
 | `src/*/unitTests` | Component tests and their CMake registration |
 | `src/examples`, `src/benchmarks` | Applications, verification workloads, and benchmarks |
@@ -51,6 +51,10 @@ fragments and relative includes. Generic
 equation descriptions live in `equations/Equation.hh`. Assembly and the
 problem registry are entered through `solvers/AssembledEquation.hh` and
 `solvers/Problem.hh`.
+
+Pure local 0D/1D constitutive roots belong with their physical laws in
+`equations/` or `materials/`. Radiosity solves and implicit cavity time
+advancement belong in `solvers/`.
 
 Production materials depend on foundational data and utilities. Use
 `SimpleFluid::Materials` for the lightweight material interface and

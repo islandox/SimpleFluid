@@ -6,7 +6,6 @@
 #include "utils/export_helper.hh"
 #include "dataclass/BoundaryConditions.hh"
 
-#include <concepts>
 #include <functional>
 #include <memory>
 #include <span>
@@ -15,8 +14,6 @@
 
 namespace SimpleFluid
 {
-
-class InnerCavityFieldInput;
 
 enum class CavityMoistureExchange
 {
@@ -124,12 +121,9 @@ struct LumpedInnerCavityStep
  * enclosure. A nonempty row-major view-factor matrix must close and obey area
  * reciprocity. An empty matrix explicitly disables radiation.
  *
- * advance() uses backward Euler for mass and internal energy, with h and film
- * transfer conductance frozen at the old air temperature. preview() is pure;
- * failed advances preserve state. Callers own liquid/condensate inventories,
- * surface thermal solves and coupled-step acceptance. Scalar-surface calls
- * leave MPI reductions to callers; field-batch calls handle them collectively. See
- * docs/modeling/lumped_inner_cavity.md for the conservation/coupling contract.
+ * The model owns the accepted air state and evaluates the exchange laws and
+ * trial balances. See docs/modeling/lumped_inner_cavity.md for the
+ * conservation and coupling contract.
  */
 class SIMPLEFLUID_EQUATIONS_EXPORT LumpedInnerCavityModel
 {
@@ -146,32 +140,40 @@ public:
     real_t relative_humidity() const; ///< Fraction; may exceed one (no bulk fog model).
     real_t internal_energy() const;   ///< J, using the documented common enthalpy reference.
 
-    LumpedInnerCavityExchange evaluate(
-        std::span<const InnerCavitySurface> surfaces, std::span<const real_t> view_factors = {}) const;
-    LumpedInnerCavityStep preview(real_t time_step, std::span<const InnerCavitySurface> surfaces,
-        std::span<const real_t> view_factors = {}) const;
-    LumpedInnerCavityStep advance(
-        real_t time_step, std::span<const InnerCavitySurface> surfaces, std::span<const real_t> view_factors = {});
-
-    // Definitions live in LumpedInnerCavityCoupling.hh. Constrained templates
-    // preserve the original evaluate({}) / preview(dt, {}) overloads.
-    template<class Batch>
-        requires std::same_as<Batch, InnerCavityFieldInput>
-    LumpedInnerCavityExchange evaluate(const Batch& batch, std::span<const real_t> view_factors = {}) const;
-    template<class Batch>
-        requires std::same_as<Batch, InnerCavityFieldInput>
-    LumpedInnerCavityStep preview(
-        real_t time_step, const Batch& batch, std::span<const real_t> view_factors = {}) const;
-    template<class Batch>
-        requires std::same_as<Batch, InnerCavityFieldInput>
-    LumpedInnerCavityStep advance(real_t time_step, const Batch& batch, std::span<const real_t> view_factors = {});
-
 private:
-    friend class InnerCavityFieldInput;
-    LumpedInnerCavityExchange evaluate_samples(
-        std::span<const cavity_detail::SurfaceSample> surfaces, std::span<const real_t> view_factors) const;
-    LumpedInnerCavityStep preview_samples(real_t time_step, std::span<const cavity_detail::SurfaceSample> surfaces,
-        std::span<const real_t> view_factors) const;
+    friend class LumpedInnerCavityDriver;
+    struct PreparedSurface
+    {
+        real_t h, heat_conductance, mass_conductance, equilibrium_pressure, hv, hl;
+        real_t radiation = 0.0;
+    };
+
+    struct RadiationInput
+    {
+        std::vector<real_t> areas, exchange_areas, emissivities, emission;
+        real_t reference_blackbody;
+    };
+
+    SIMPLEFLUID_EQUATIONS_LOCAL static real_t finite(real_t value);
+    SIMPLEFLUID_EQUATIONS_LOCAL static real_t mass_rate(
+        const InnerCavitySurface& surface, const PreparedSurface& prepared, real_t vapor_pressure);
+    SIMPLEFLUID_EQUATIONS_LOCAL static real_t vapor_mass_residual(real_t pressure_per_mass, real_t mass,
+        real_t old_mass, real_t dt, std::span<const cavity_detail::SurfaceSample> surfaces,
+        std::span<const PreparedSurface> prepared);
+    SIMPLEFLUID_EQUATIONS_LOCAL void validate_trial_state(const LumpedInnerCavityState& state) const;
+    SIMPLEFLUID_EQUATIONS_LOCAL std::vector<PreparedSurface> prepare_surfaces(
+        std::span<const cavity_detail::SurfaceSample> surfaces, std::span<const real_t> factors) const;
+    SIMPLEFLUID_EQUATIONS_LOCAL static RadiationInput prepare_radiation(
+        std::span<const cavity_detail::SurfaceSample> surfaces, std::span<const real_t> factors);
+    SIMPLEFLUID_EQUATIONS_LOCAL LumpedInnerCavityExchange exchange(real_t temperature, real_t mass,
+        std::span<const cavity_detail::SurfaceSample> surfaces, std::span<const PreparedSurface> prepared) const;
+    SIMPLEFLUID_EQUATIONS_LOCAL LumpedInnerCavityStep evaluate_trial(real_t temperature, real_t mass,
+        real_t old_mass, real_t old_energy, real_t dt, std::span<const cavity_detail::SurfaceSample> surfaces,
+        std::span<const PreparedSurface> prepared) const;
+    SIMPLEFLUID_EQUATIONS_LOCAL void validate_trial_balance(
+        const LumpedInnerCavityStep& step, real_t old_mass, real_t old_energy, real_t dt) const;
+    void commit_validated_state(LumpedInnerCavityState state) noexcept { d_state = state; }
+
     LumpedInnerCavityOptions d_options;
     LumpedInnerCavityState d_state;
 };
