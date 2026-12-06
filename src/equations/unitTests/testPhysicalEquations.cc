@@ -16,6 +16,7 @@
 #include "equations/BoussinesqMomentumEquation.hh"
 #include "solvers/MomentumSolveDriver.hh"
 #include "equations/PressureProjectionEquation.hh"
+#include "solvers/PressureProjectionDriver.hh"
 #include "solvers/TemperatureSolveDriver.hh"
 #include "fields/FaceField.hh"
 #include "fields/VectorCellField.hh"
@@ -85,46 +86,48 @@ struct TemperatureSolveDriverTestAccess
  * @tparam Pack Tpetra type pack used by the equation.
  */
 template<TpetraTypePack Pack>
-struct PressureProjectionEquationTestAccess
+struct PressureProjectionDriverTestAccess
 {
     template<SimpleFluid::MeshType Mesh>
     static Teuchos::RCP<const typename Pack::matrix_type> pressure_matrix(
-        const PressureProjectionEquation<Pack, Mesh>& equation)
+        const PressureProjectionDriver<Pack, Mesh>& driver)
     {
-        return equation.d_cached_pressure_matrix;
+        return driver.d_cached_pressure_matrix;
     }
 
     template<SimpleFluid::MeshType Mesh>
     static std::size_t preconditioner_setup_count(
-        const PressureProjectionEquation<Pack, Mesh>& equation) noexcept
+        const PressureProjectionDriver<Pack, Mesh>& driver) noexcept
     {
         return BelosLinearSolverTestAccess<Pack>::
-            preconditioner_setup_count(equation.d_linear_solver);
+            preconditioner_setup_count(driver.d_linear_solver);
     }
 
     static std::size_t predictor_flux_reuse_count(
-        const PressureProjectionEquation<Pack>& equation) noexcept
+        const PressureProjectionDriver<Pack>& driver) noexcept
     {
-        return equation.d_cached_predictor_flux_reuse_count;
+        return driver.d_cached_predictor_flux_reuse_count;
     }
 
     static real_t rhs_norm_reference(
-        const PressureProjectionEquation<Pack>& equation) noexcept
+        const PressureProjectionDriver<Pack>& driver) noexcept
     {
-        return equation.d_rhs_norm_reference;
+        return driver.d_rhs_norm_reference;
     }
 
     static auto project_reusing_cached_predictor(
-        PressureProjectionEquation<Pack>& equation,
+        PressureProjectionDriver<Pack>& driver,
+        const PressureProjectionEquation<Pack>& equation,
         CellField<Pack>& pressure,
         CellField<Pack>& pressure_correction,
         typename Pack::scalar_type time_step,
         typename Pack::scalar_type reference_density,
         const FVM::VelocityBoundaryCache<Pack>& velocity_boundary_cache,
         VectorCellField<Pack>& velocity)
-        -> typename PressureProjectionEquation<Pack>::ProjectionResult
+        -> typename PressureProjectionDriver<Pack>::ProjectionResult
     {
-        return equation.project_reusing_cached_predictor(
+        return driver.project_reusing_cached_predictor(
+            equation,
             pressure,
             pressure_correction,
             time_step,
@@ -134,7 +137,8 @@ struct PressureProjectionEquationTestAccess
     }
 
     static auto project_reusing_cached_predictor(
-        PressureProjectionEquation<Pack>& equation,
+        PressureProjectionDriver<Pack>& driver,
+        const PressureProjectionEquation<Pack>& equation,
         CellField<Pack>& pressure,
         CellField<Pack>& pressure_correction,
         typename Pack::scalar_type time_step,
@@ -143,9 +147,10 @@ struct PressureProjectionEquationTestAccess
         VectorCellField<Pack>& velocity,
         const typename PressureProjectionEquation<Pack>::
             continuity_target_type& continuity_target)
-        -> typename PressureProjectionEquation<Pack>::ProjectionResult
+        -> typename PressureProjectionDriver<Pack>::ProjectionResult
     {
-        return equation.project_reusing_cached_predictor(
+        return driver.project_reusing_cached_predictor(
+            equation,
             pressure,
             pressure_correction,
             time_step,
@@ -976,8 +981,8 @@ TEST(PhysicalEquationsTest, PressureProjectionSolvesIdentitySystem)
     SimpleFluid::LinearSolverOptions options;
     options.tolerance = 1.0e-12;
 
-    SimpleFluid::PressureProjectionEquation<Pack> equation(mesh, options);
-    equation.solve(pressure);
+    SimpleFluid::PressureProjectionDriver<Pack> driver(mesh, options);
+    driver.solve(pressure);
 
     EXPECT_NEAR(pressure.value(0), 0.0, 1.0e-12);
 }
@@ -986,10 +991,10 @@ TEST(PhysicalEquationsTest, PressureProjectionSolvesIdentitySystem)
 TEST(PhysicalEquationsTest, PressureProjectionUsesMueLuByDefault)
 {
     auto mesh = make_2x2x2_mesh();
-    SimpleFluid::PressureProjectionEquation<Pack> equation(mesh);
+    SimpleFluid::PressureProjectionDriver<Pack> driver(mesh);
 
     EXPECT_EQ(
-        equation.linear_solver_options().preconditioner,
+        driver.linear_solver_options().preconditioner,
         SimpleFluid::LinearPreconditioner::MueLu);
 }
 
@@ -1000,7 +1005,8 @@ template<SimpleFluid::MeshType TestMeshType>
 void expect_cg_pressure_projection_matches_gmres(SimpleFluid::SP<const TestMeshType> mesh)
 {
     using Equation = SimpleFluid::PressureProjectionEquation<Pack, TestMeshType>;
-    using Access = SimpleFluid::detail::PressureProjectionEquationTestAccess<Pack>;
+    using Driver = SimpleFluid::PressureProjectionDriver<Pack, TestMeshType>;
+    using Access = SimpleFluid::detail::PressureProjectionDriverTestAccess<Pack>;
     using CellField = typename Equation::field_type;
     using VectorField = typename Equation::velocity_field_type;
     const auto row_map = mesh->owned_cell_map();
@@ -1018,16 +1024,17 @@ void expect_cg_pressure_projection_matches_gmres(SimpleFluid::SP<const TestMeshT
         const auto cache = SimpleFluid::FVM::cache_velocity_boundary_conditions<Pack>(mesh, boundary_conditions);
         SimpleFluid::LinearSolverOptions options;
         options.tolerance = 1.0e-12;
-        Equation equation(mesh, options, boundary_conditions.pressure);
+        Equation equation(mesh, boundary_conditions.pressure);
+        Driver driver(mesh, options);
         std::vector<Pack::scalar_type> rates(cells, 0.0);
         rates.front() = 0.075;
         rates.back() = -0.075;
         const typename Equation::continuity_target_type target(mesh, rates, 1);
         CellField gmres_pressure(mesh, "gmres_pressure");
         VectorField gmres_velocity(mesh, SimpleFluid::vec3{}, "gmres_velocity");
-        const auto gmres_result = equation.project(gmres_pressure, 0.2, 997.0, cache, gmres_velocity, target);
+        const auto gmres_result = driver.project(equation, gmres_pressure, 0.2, 997.0, cache, gmres_velocity, target);
         ASSERT_TRUE(gmres_result.linear_solve.converged);
-        const auto gmres_matrix = Access::pressure_matrix(equation);
+        const auto gmres_matrix = Access::pressure_matrix(driver);
         Pack::vector_type probe(row_map, true);
         Pack::vector_type before(row_map, true);
         probe.putScalar(1.0);
@@ -1035,13 +1042,13 @@ void expect_cg_pressure_projection_matches_gmres(SimpleFluid::SP<const TestMeshT
 
         options.backend = SimpleFluid::LinearSolverBackend::Cg;
         options.preconditioner = SimpleFluid::LinearPreconditioner::DIC;
-        equation.set_linear_solver_options(options);
-        EXPECT_EQ(Access::pressure_matrix(equation), gmres_matrix);
+        driver.set_linear_solver_options(options);
+        EXPECT_EQ(Access::pressure_matrix(driver), gmres_matrix);
         CellField cg_pressure(mesh, "cg_pressure");
         VectorField cg_velocity(mesh, SimpleFluid::vec3{}, "cg_velocity");
-        const auto cg_result = equation.project(cg_pressure, 0.2, 997.0, cache, cg_velocity, target);
+        const auto cg_result = driver.project(equation, cg_pressure, 0.2, 997.0, cache, cg_velocity, target);
         ASSERT_TRUE(cg_result.linear_solve.converged);
-        const auto cg_matrix = Access::pressure_matrix(equation);
+        const auto cg_matrix = Access::pressure_matrix(driver);
         ASSERT_FALSE(cg_matrix.is_null());
         EXPECT_EQ(cg_matrix.getRawPtr(), gmres_matrix.getRawPtr());
 
@@ -1074,10 +1081,10 @@ void expect_cg_pressure_projection_matches_gmres(SimpleFluid::SP<const TestMeshT
         // Going back to GMRES must restore the nonsymmetric gauge coefficients.
         options.backend = SimpleFluid::LinearSolverBackend::Gmres;
         options.preconditioner = SimpleFluid::LinearPreconditioner::None;
-        equation.set_linear_solver_options(options);
-        EXPECT_EQ(Access::pressure_matrix(equation), cg_matrix);
-        equation.rebuild_matrix();
-        const auto rebuilt = Access::pressure_matrix(equation);
+        driver.set_linear_solver_options(options);
+        EXPECT_EQ(Access::pressure_matrix(driver), cg_matrix);
+        driver.rebuild_matrix(equation);
+        const auto rebuilt = Access::pressure_matrix(driver);
         Pack::vector_type after(row_map, true);
         rebuilt->apply(probe, after);
         after.update(-1.0, before, 1.0);
@@ -1120,21 +1127,22 @@ TEST(PhysicalEquationsTest,
     options.tolerance = 1.0e-12;
     options.preconditioner = SimpleFluid::LinearPreconditioner::MueLu;
     options.reuse_preconditioner = true;
-    SimpleFluid::PressureProjectionEquation<Pack> equation(mesh, options);
+    SimpleFluid::PressureProjectionEquation<Pack> equation(mesh);
+    SimpleFluid::PressureProjectionDriver<Pack> driver(mesh, options);
     const auto setup_count = [&]()
     {
         return SimpleFluid::detail::
-            PressureProjectionEquationTestAccess<Pack>::
-                preconditioner_setup_count(equation);
+            PressureProjectionDriverTestAccess<Pack>::
+                preconditioner_setup_count(driver);
     };
 
-    equation.project(pressure, 0.1, 1.0, cache, velocity);
+    driver.project(equation, pressure, 0.1, 1.0, cache, velocity);
     EXPECT_EQ(setup_count(), 1U);
-    equation.project(pressure, 0.1, 1.0, cache, velocity);
+    driver.project(equation, pressure, 0.1, 1.0, cache, velocity);
     EXPECT_EQ(setup_count(), 1U);
 
-    equation.rebuild_matrix();
-    equation.project(pressure, 0.1, 1.0, cache, velocity);
+    driver.rebuild_matrix(equation);
+    driver.project(equation, pressure, 0.1, 1.0, cache, velocity);
     EXPECT_EQ(setup_count(), 2U);
 }
 
@@ -1143,7 +1151,8 @@ TEST(PhysicalEquationsTest, PressureProjectionALERefreshMatchesFreshSetup)
 {
     using Handle = SimpleFluid::MeshHandle<Pack>;
     using Equation = SimpleFluid::PressureProjectionEquation<Pack, Handle>;
-    using Access = SimpleFluid::detail::PressureProjectionEquationTestAccess<Pack>;
+    using Driver = SimpleFluid::PressureProjectionDriver<Pack, Handle>;
+    using Access = SimpleFluid::detail::PressureProjectionDriverTestAccess<Pack>;
     auto geometry = std::make_shared<Handle::Cartesian>(
         SimpleFluid::Vec3D<SimpleFluid::ArrReal>{{{0.0, 1.0}, {0.0, 1.0}, {0.0, 1.0, 2.0}}});
     auto mesh = std::make_shared<Handle>(geometry);
@@ -1154,7 +1163,8 @@ TEST(PhysicalEquationsTest, PressureProjectionALERefreshMatchesFreshSetup)
     options.preconditioner = SimpleFluid::LinearPreconditioner::MueLu;
     options.reuse_preconditioner = true;
     options.tolerance = 1.0e-12;
-    Equation equation(mesh, options, bcs.pressure);
+    Equation equation(mesh, bcs.pressure);
+    Driver driver(mesh, options);
     const auto set_flux = [](Equation& projection, std::uint64_t generation)
     {
         projection.set_fixed_boundary_flux_provider({"zmax"},
@@ -1164,7 +1174,8 @@ TEST(PhysicalEquationsTest, PressureProjectionALERefreshMatchesFreshSetup)
     bool fixed_flux = true;
     const auto compare_fresh = [&]()
     {
-        Equation fresh(mesh, options, bcs.pressure);
+        Equation fresh(mesh, bcs.pressure);
+        Driver fresh_driver(mesh, options);
         if (fixed_flux) set_flux(fresh, 1);
         typename Equation::field_type reused_pressure(mesh, "reused_pressure");
         typename Equation::field_type fresh_pressure(mesh, "fresh_pressure");
@@ -1182,13 +1193,13 @@ TEST(PhysicalEquationsTest, PressureProjectionALERefreshMatchesFreshSetup)
         fresh_velocity.sync_ghosts();
         const auto cache = SimpleFluid::FVM::cache_velocity_boundary_conditions<Pack>(
             std::shared_ptr<const Handle>(mesh), bcs);
-        const auto reused_result = equation.project(reused_pressure, 0.1, 1.0, cache, reused_velocity);
-        const auto fresh_result = fresh.project(fresh_pressure, 0.1, 1.0, cache, fresh_velocity);
+        const auto reused_result = driver.project(equation, reused_pressure, 0.1, 1.0, cache, reused_velocity);
+        const auto fresh_result = fresh_driver.project(fresh, fresh_pressure, 0.1, 1.0, cache, fresh_velocity);
         ASSERT_TRUE(reused_result.linear_solve.converged);
         ASSERT_TRUE(fresh_result.linear_solve.converged);
         EXPECT_NEAR(reused_result.continuity, fresh_result.continuity, 1.0e-12);
-        const auto actual = Access::pressure_matrix(equation);
-        const auto expected = Access::pressure_matrix(fresh);
+        const auto actual = Access::pressure_matrix(driver);
+        const auto expected = Access::pressure_matrix(fresh_driver);
         for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
         {
             const auto cell = static_cast<Pack::local_ordinal_type>(owned);
@@ -1207,44 +1218,44 @@ TEST(PhysicalEquationsTest, PressureProjectionALERefreshMatchesFreshSetup)
         }
     };
     compare_fresh();
-    const auto original_matrix = Access::pressure_matrix(equation);
-    EXPECT_EQ(Access::preconditioner_setup_count(equation), 1U);
+    const auto original_matrix = Access::pressure_matrix(driver);
+    EXPECT_EQ(Access::preconditioner_setup_count(driver), 1U);
     equation.clear_fixed_boundary_flux_provider();
     set_flux(equation, 2);
-    equation.refresh_geometry();
+    driver.refresh_geometry(equation);
     compare_fresh();
-    EXPECT_EQ(Access::pressure_matrix(equation), original_matrix);
-    EXPECT_EQ(Access::preconditioner_setup_count(equation), 1U);
+    EXPECT_EQ(Access::pressure_matrix(driver), original_matrix);
+    EXPECT_EQ(Access::preconditioner_setup_count(driver), 1U);
 
     const auto checkpoint = motion.snapshot();
     motion.begin_trial(3.0, 0.1);
-    equation.refresh_geometry();
+    driver.refresh_geometry(equation);
     compare_fresh();
-    EXPECT_EQ(Access::pressure_matrix(equation), original_matrix);
-    EXPECT_EQ(Access::preconditioner_setup_count(equation), 2U);
+    EXPECT_EQ(Access::pressure_matrix(driver), original_matrix);
+    EXPECT_EQ(Access::preconditioner_setup_count(driver), 2U);
     motion.rollback_trial();
-    equation.refresh_geometry();
+    driver.refresh_geometry(equation);
     compare_fresh();
-    EXPECT_EQ(Access::pressure_matrix(equation), original_matrix);
-    EXPECT_EQ(Access::preconditioner_setup_count(equation), 3U);
+    EXPECT_EQ(Access::pressure_matrix(driver), original_matrix);
+    EXPECT_EQ(Access::preconditioner_setup_count(driver), 3U);
 
     // A new epoch at identical restored coordinates keeps the numeric setup.
     motion.restore(checkpoint);
-    equation.refresh_geometry();
+    driver.refresh_geometry(equation);
     compare_fresh();
-    EXPECT_EQ(Access::preconditioner_setup_count(equation), 3U);
+    EXPECT_EQ(Access::preconditioner_setup_count(driver), 3U);
     options.backend = SimpleFluid::LinearSolverBackend::Cg;
-    equation.set_linear_solver_options(options);
+    driver.set_linear_solver_options(options);
     compare_fresh();
-    EXPECT_EQ(Access::pressure_matrix(equation), original_matrix);
-    EXPECT_EQ(Access::preconditioner_setup_count(equation), 4U);
+    EXPECT_EQ(Access::pressure_matrix(driver), original_matrix);
+    EXPECT_EQ(Access::preconditioner_setup_count(driver), 4U);
 
     // Reopening the Dirichlet outlet removes the gauge and changes its graph.
     equation.clear_fixed_boundary_flux_provider();
     fixed_flux = false;
     compare_fresh();
-    EXPECT_NE(Access::pressure_matrix(equation), original_matrix);
-    EXPECT_EQ(Access::preconditioner_setup_count(equation), 5U);
+    EXPECT_NE(Access::pressure_matrix(driver), original_matrix);
+    EXPECT_EQ(Access::preconditioner_setup_count(driver), 5U);
 }
 
 /** @brief A changed map cannot reuse pressure entries or mutate a foreign matrix. */
@@ -1312,21 +1323,23 @@ TEST(PhysicalEquationsTest,
     SimpleFluid::LinearSolverOptions options;
     options.tolerance = 1.0e-12;
     options.preconditioner = SimpleFluid::LinearPreconditioner::None;
-    SimpleFluid::PressureProjectionEquation<Pack> reconstructed_equation(
-        mesh, options, bcs.pressure);
-    SimpleFluid::PressureProjectionEquation<Pack> reused_equation(
-        mesh, options, bcs.pressure);
+    SimpleFluid::PressureProjectionEquation<Pack> reconstructed_equation(mesh, bcs.pressure);
+    SimpleFluid::PressureProjectionDriver<Pack> reconstructed_driver(mesh, options);
+    SimpleFluid::PressureProjectionEquation<Pack> reused_equation(mesh, bcs.pressure);
+    SimpleFluid::PressureProjectionDriver<Pack> reused_driver(mesh, options);
 
     constexpr double time_step = 0.1;
     constexpr double reference_density = 1000.0;
-    reconstructed_equation.project(
+    reconstructed_driver.project(
+        reconstructed_equation,
         reconstructed_pressure,
         reconstructed_correction,
         time_step,
         reference_density,
         velocity_cache,
         reconstructed_velocity);
-    reused_equation.project(
+    reused_driver.project(
+        reused_equation,
         reused_pressure,
         reused_correction,
         time_step,
@@ -1334,12 +1347,13 @@ TEST(PhysicalEquationsTest,
         velocity_cache,
         reused_velocity);
     const auto first_rhs_norm =
-        SimpleFluid::detail::PressureProjectionEquationTestAccess<Pack>::
-            rhs_norm_reference(reused_equation);
+        SimpleFluid::detail::PressureProjectionDriverTestAccess<Pack>::
+            rhs_norm_reference(reused_driver);
     ASSERT_GT(first_rhs_norm, 0.0);
 
     const auto reconstructed_result =
-        reconstructed_equation.project(
+        reconstructed_driver.project(
+            reconstructed_equation,
             reconstructed_pressure,
             reconstructed_correction,
             time_step,
@@ -1347,9 +1361,9 @@ TEST(PhysicalEquationsTest,
             velocity_cache,
             reconstructed_velocity);
     const auto reused_result =
-        SimpleFluid::detail::PressureProjectionEquationTestAccess<Pack>::
+        SimpleFluid::detail::PressureProjectionDriverTestAccess<Pack>::
             project_reusing_cached_predictor(
-                reused_equation,
+                reused_driver, reused_equation,
                 reused_pressure,
                 reused_correction,
                 time_step,
@@ -1360,12 +1374,12 @@ TEST(PhysicalEquationsTest,
     EXPECT_TRUE(reconstructed_result.linear_solve.converged);
     EXPECT_TRUE(reused_result.linear_solve.converged);
     EXPECT_DOUBLE_EQ(
-        SimpleFluid::detail::PressureProjectionEquationTestAccess<Pack>::
-            rhs_norm_reference(reused_equation),
+        SimpleFluid::detail::PressureProjectionDriverTestAccess<Pack>::
+            rhs_norm_reference(reused_driver),
         first_rhs_norm);
     EXPECT_EQ(
-        SimpleFluid::detail::PressureProjectionEquationTestAccess<Pack>::
-            predictor_flux_reuse_count(reused_equation),
+        SimpleFluid::detail::PressureProjectionDriverTestAccess<Pack>::
+            predictor_flux_reuse_count(reused_driver),
         1U);
     EXPECT_EQ(
         reconstructed_result.linear_solve.iterations,
@@ -1396,8 +1410,8 @@ TEST(PhysicalEquationsTest,
     }
 
     const auto& reconstructed_fluxes =
-        reconstructed_equation.corrected_face_fluxes();
-    const auto& reused_fluxes = reused_equation.corrected_face_fluxes();
+        reconstructed_driver.corrected_face_fluxes();
+    const auto& reused_fluxes = reused_driver.corrected_face_fluxes();
     for (size_t face = 0; face < mesh->num_faces(); ++face)
     {
         const auto face_lid =
@@ -1427,6 +1441,7 @@ TEST(PhysicalEquationsTest, PressureProjectionAddsSourceTermToPoissonRhs)
         SimpleFluid::FVM::cache_velocity_boundary_conditions<Pack>(
             mesh, bcs);
     SimpleFluid::PressureProjectionEquation<Pack> equation(mesh);
+    SimpleFluid::PressureProjectionDriver<Pack> driver(mesh);
     auto source =
         [](Mesh::local_ordinal_type cell_lid) -> Pack::scalar_type
     {
@@ -1434,7 +1449,8 @@ TEST(PhysicalEquationsTest, PressureProjectionAddsSourceTermToPoissonRhs)
     };
 
     constexpr double reference_density = 1000.0;
-    equation.project(
+    driver.project(
+        equation,
         pressure,
         1.0,
         reference_density,
@@ -1464,20 +1480,21 @@ TEST(PhysicalEquationsTest,
     SimpleFluid::LinearSolverOptions options;
     options.tolerance = 1.0e-12;
     options.preconditioner = SimpleFluid::LinearPreconditioner::None;
-    SimpleFluid::PressureProjectionEquation<Pack> equation(
-        mesh, options, bcs.pressure);
+    SimpleFluid::PressureProjectionEquation<Pack> equation(mesh, bcs.pressure);
+    SimpleFluid::PressureProjectionDriver<Pack> driver(mesh, options);
     const std::vector<Pack::scalar_type> target_values{0.075, 0.125};
     const SimpleFluid::VolumeContinuityTarget<Pack> target(
         mesh, target_values, 41);
 
-    const auto result = equation.project(
+    const auto result = driver.project(
+        equation,
         pressure, 0.2, 997.0, cache, velocity, target);
 
     ASSERT_TRUE(result.linear_solve.converged);
     Pack::scalar_type expected_norm_squared{};
     Pack::scalar_type expected_maximum{};
     Pack::scalar_type expected_scale_squared{};
-    const auto& fluxes = equation.corrected_face_fluxes();
+    const auto& fluxes = driver.corrected_face_fluxes();
     for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
     {
         const auto cell_lid =
@@ -1522,10 +1539,11 @@ TEST(PhysicalEquationsTest,
         SimpleFluid::FVM::cache_velocity_boundary_conditions<Pack>(
             mesh, bcs);
     SimpleFluid::PressureProjectionEquation<Pack> equation(mesh);
+    SimpleFluid::PressureProjectionDriver<Pack> driver(mesh);
     const SimpleFluid::VolumeContinuityTarget<Pack> target(
         mesh, std::vector<Pack::scalar_type>{0.25}, 3);
 
-    EXPECT_THROW(equation.project(pressure, 0.1, 1.0, cache, velocity, target), std::invalid_argument);
+    EXPECT_THROW(driver.project(equation, pressure, 0.1, 1.0, cache, velocity, target), std::invalid_argument);
 }
 
 /** @brief Preserve permissive compatibility behavior of legacy zero-target APIs. */
@@ -1540,7 +1558,8 @@ TEST(PhysicalEquationsTest, LegacyZeroTargetPressureProjectionAllowsGlobalBounda
         FieldType pressure(mesh, "pressure");
         VectorFieldType velocity(mesh, SimpleFluid::vec3{}, "velocity");
         SimpleFluid::PressureProjectionEquation<Pack> equation(mesh);
-        const auto result = equation.project(pressure, 0.1, 1.0, cache, velocity);
+        SimpleFluid::PressureProjectionDriver<Pack> driver(mesh);
+        const auto result = driver.project(equation, pressure, 0.1, 1.0, cache, velocity);
         EXPECT_GT(result.continuity_residuals.maximum, 0.0);
     }
 
@@ -1549,11 +1568,12 @@ TEST(PhysicalEquationsTest, LegacyZeroTargetPressureProjectionAllowsGlobalBounda
         FieldType pressure_correction(mesh, "pressure_correction");
         VectorFieldType velocity(mesh, SimpleFluid::vec3{}, "velocity");
         SimpleFluid::PressureProjectionEquation<Pack> equation(mesh);
-        const auto first = equation.project(pressure, pressure_correction, 0.1, 1.0, cache, velocity);
+        SimpleFluid::PressureProjectionDriver<Pack> driver(mesh);
+        const auto first = driver.project(equation, pressure, pressure_correction, 0.1, 1.0, cache, velocity);
         EXPECT_GT(first.continuity_residuals.maximum, 0.0);
         const auto reused =
-            SimpleFluid::detail::PressureProjectionEquationTestAccess<Pack>::project_reusing_cached_predictor(
-                equation, pressure, pressure_correction, 0.1, 1.0, cache, velocity);
+            SimpleFluid::detail::PressureProjectionDriverTestAccess<Pack>::project_reusing_cached_predictor(
+                driver, equation, pressure, pressure_correction, 0.1, 1.0, cache, velocity);
         EXPECT_GT(reused.continuity_residuals.maximum, 0.0);
     }
 }
@@ -1570,20 +1590,49 @@ TEST(PhysicalEquationsTest, PressureProjectionPredictorReuseRequiresSameTargetGe
     SimpleFluid::LinearSolverOptions options;
     options.tolerance = 1.0e-12;
     options.preconditioner = SimpleFluid::LinearPreconditioner::None;
-    SimpleFluid::PressureProjectionEquation<Pack> equation(mesh, options);
+    SimpleFluid::PressureProjectionEquation<Pack> equation(mesh);
+    SimpleFluid::PressureProjectionDriver<Pack> driver(mesh, options);
     const std::vector<Pack::scalar_type> values{0.05, -0.05};
     const SimpleFluid::VolumeContinuityTarget<Pack> target(mesh, values, 11);
 
-    equation.project(pressure, pressure_correction, 0.1, 1000.0, cache, velocity, target);
-    EXPECT_NO_THROW(SimpleFluid::detail::PressureProjectionEquationTestAccess<Pack>::project_reusing_cached_predictor(
-        equation, pressure, pressure_correction, 0.1, 1000.0, cache, velocity, target));
+    driver.project(equation, pressure, pressure_correction, 0.1, 1000.0, cache, velocity, target);
+    EXPECT_NO_THROW(SimpleFluid::detail::PressureProjectionDriverTestAccess<Pack>::project_reusing_cached_predictor(
+        driver, equation, pressure, pressure_correction, 0.1, 1000.0, cache, velocity, target));
     EXPECT_EQ(
-        SimpleFluid::detail::PressureProjectionEquationTestAccess<Pack>::predictor_flux_reuse_count(equation), 1U);
+        SimpleFluid::detail::PressureProjectionDriverTestAccess<Pack>::predictor_flux_reuse_count(driver), 1U);
 
     const SimpleFluid::VolumeContinuityTarget<Pack> next_target(mesh, values, 12);
-    EXPECT_THROW(SimpleFluid::detail::PressureProjectionEquationTestAccess<Pack>::project_reusing_cached_predictor(
-                     equation, pressure, pressure_correction, 0.1, 1000.0, cache, velocity, next_target),
+    EXPECT_THROW(SimpleFluid::detail::PressureProjectionDriverTestAccess<Pack>::project_reusing_cached_predictor(
+                     driver, equation, pressure, pressure_correction, 0.1, 1000.0, cache, velocity, next_target),
         std::logic_error);
+}
+
+TEST(PhysicalEquationsTest, PressureProjectionPredictorReuseRequiresSameUnchangedFields)
+{
+    auto mesh = SimpleFluid::test::build_mesh<Pack>(SimpleFluid::test::make_box_database(2, 1, 1, 0.5));
+    FieldType pressure(mesh, 0.0, "pressure"), correction(mesh, "correction");
+    FieldType distinct_pressure(mesh, 0.0, "distinct_pressure");
+    VectorFieldType velocity(mesh, SimpleFluid::vec3{}, "velocity");
+    const auto boundaries = SimpleFluid::FVM::cache_velocity_boundary_conditions<Pack>(
+        mesh, SimpleFluid::BoundaryConditionSet{});
+    const SimpleFluid::VolumeContinuityTarget<Pack> target(mesh, std::vector<Pack::scalar_type>{0.0, 0.0}, 1);
+    SimpleFluid::PressureProjectionEquation<Pack> equation(mesh);
+    SimpleFluid::PressureProjectionDriver<Pack> driver(mesh);
+    using Access = SimpleFluid::detail::PressureProjectionDriverTestAccess<Pack>;
+    const auto reuse = [&](FieldType& accumulated)
+    {
+        return Access::project_reusing_cached_predictor(
+            driver, equation, accumulated, correction, 0.1, 1.0, boundaries, velocity, target);
+    };
+
+    driver.project(equation, pressure, correction, 0.1, 1.0, boundaries, velocity, target);
+    EXPECT_THROW(reuse(distinct_pressure), std::logic_error);
+    driver.project(equation, pressure, correction, 0.1, 1.0, boundaries, velocity, target);
+    pressure.set_owned_value(0, 1.0);
+    pressure.sync_ghosts();
+    EXPECT_THROW(reuse(pressure), std::logic_error);
+    EXPECT_DOUBLE_EQ(pressure.value(0), 1.0);
+    EXPECT_EQ(Access::predictor_flux_reuse_count(driver), 0U);
 }
 
 /** @brief Verifies a fixed moving-boundary flux survives projection exactly. */
@@ -1604,8 +1653,8 @@ TEST(PhysicalEquationsTest, PressureProjectionPreservesRegisteredFixedBoundaryFl
     SimpleFluid::LinearSolverOptions options;
     options.tolerance = 1.0e-12;
     options.preconditioner = SimpleFluid::LinearPreconditioner::None;
-    SimpleFluid::PressureProjectionEquation<Pack> equation(
-        mesh, options, bcs.pressure);
+    SimpleFluid::PressureProjectionEquation<Pack> equation(mesh, bcs.pressure);
+    SimpleFluid::PressureProjectionDriver<Pack> driver(mesh, options);
     constexpr Pack::scalar_type fixed_flux = 0.25;
     equation.set_fixed_boundary_flux_provider(
         {"zmax"},
@@ -1617,7 +1666,8 @@ TEST(PhysicalEquationsTest, PressureProjectionPreservesRegisteredFixedBoundaryFl
     const SimpleFluid::VolumeContinuityTarget<Pack> target(
         mesh, std::vector<Pack::scalar_type>{fixed_flux}, 7);
 
-    const auto result = equation.project(
+    const auto result = driver.project(
+        equation,
         pressure, 0.1, 1000.0, cache, velocity, target);
 
     bool found_top = false;
@@ -1632,7 +1682,7 @@ TEST(PhysicalEquationsTest, PressureProjectionPreservesRegisteredFixedBoundaryFl
             if (mesh->is_owned_face(face_lid))
             {
                 EXPECT_DOUBLE_EQ(
-                    equation.corrected_face_fluxes().value(face_lid),
+                    driver.corrected_face_fluxes().value(face_lid),
                     fixed_flux);
                 found_top = true;
             }
@@ -1661,8 +1711,8 @@ TEST(PhysicalEquationsTest,
     SimpleFluid::LinearSolverOptions options;
     options.tolerance = 1.0e-12;
     options.preconditioner = SimpleFluid::LinearPreconditioner::None;
-    SimpleFluid::PressureProjectionEquation<Pack> equation(
-        mesh, options, bcs.pressure);
+    SimpleFluid::PressureProjectionEquation<Pack> equation(mesh, bcs.pressure);
+    SimpleFluid::PressureProjectionDriver<Pack> driver(mesh, options);
     auto source =
         [](Mesh::local_ordinal_type cell_lid) -> Pack::scalar_type
     {
@@ -1670,7 +1720,8 @@ TEST(PhysicalEquationsTest,
     };
 
     constexpr double reference_density = 1000.0;
-    equation.project(
+    driver.project(
+        equation,
         pressure,
         1.0,
         reference_density,
@@ -1725,11 +1776,12 @@ TEST(PhysicalEquationsTest, PressureProjectionReducesFluxDivergence)
     SimpleFluid::LinearSolverOptions options;
     options.tolerance = 1.0e-12;
 
-    SimpleFluid::PressureProjectionEquation<Pack> equation(mesh, options);
+    SimpleFluid::PressureProjectionEquation<Pack> equation(mesh);
+    SimpleFluid::PressureProjectionDriver<Pack> driver(mesh, options);
     const auto cache =
         SimpleFluid::FVM::cache_velocity_boundary_conditions<Pack>(
             mesh, bcs);
-    equation.project(pressure, 0.1, 1.0, cache, velocity);
+    driver.project(equation, pressure, 0.1, 1.0, cache, velocity);
 
     const auto after = divergence_norm();
     EXPECT_LT(after, before);

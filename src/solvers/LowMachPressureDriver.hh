@@ -1,0 +1,38 @@
+/** @file LowMachPressureDriver.hh
+ * @brief Native scalar solve and publication for the low-Mach pressure projection.
+ */
+#pragma once
+#include "dataclass/LinearSolverOptions.hh"
+#include "equations/LowMachPressureEquation.hh"
+
+namespace SimpleFluid::Reacting
+{
+class SIMPLEFLUID_SOLVERS_EXPORT LowMachPressureDriver
+{
+public:
+    using Equation = LowMachPressureEquation;
+
+    struct Result : Equation::PhysicalResiduals
+    {
+        LinearSolveStatistics linear;
+        double linear_rhs_norm_floor = 0; ///< True-residual normalization floor, integrated m3/s.
+    };
+
+    explicit LowMachPressureDriver(SP<const Equation::Mesh> mesh);
+    ~LowMachPressureDriver();
+    LowMachPressureDriver(const LowMachPressureDriver&) = delete;
+    LowMachPressureDriver& operator=(const LowMachPressureDriver&) = delete;
+
+    /** Assemble a fresh native operator, solve from zero and publish only validated candidates.
+     * With EOS linearization the caller converges physical continuity and nonlinear occupancy,
+     * and adds any returned thermodynamic pressure increment to its uniform pressure.
+     * All ranks participate, including owners with empty target and susceptibility spans.
+     */
+    Result project(const Equation& equation, const Equation::Input& input, const Equation::Mode& mode,
+        const Equation::State& state, const LinearSolverOptions& options = {}, double continuity_tolerance = 1e-10);
+
+private:
+    struct SIMPLEFLUID_SOLVERS_LOCAL Implementation;
+    std::unique_ptr<Implementation> d;
+};
+} // namespace SimpleFluid::Reacting

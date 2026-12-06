@@ -6,6 +6,7 @@
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "geometry/mesh/SemiStructuredXY_Z.hh"
 #include "solvers/LowMachMixtureSolver.hh"
+#include "solvers/LowMachPressureDriver.hh"
 #include "utils/testing_environment.hh"
 #include <algorithm>
 #include <array>
@@ -1067,6 +1068,7 @@ TEST(LowMachPressureEquationTest, ManufacturedPotentialProjectsAcrossFringesAndC
         SCOPED_TRACE(semi ? "decomposed XY/Z geometry with separate algebraic IDs" : "extended Cartesian halo");
         auto grid = extended_mesh(semi);
         Pressure equation(grid);
+        R::LowMachPressureDriver driver(grid);
         Pressure::ScalarField density(grid, 2.0, "projection_density"), pressure(grid, 0.0, "projection_pressure");
         Pressure::VectorField velocity(grid, "projection_velocity");
         Pressure::FaceField predictor(grid, 0.0, "projection_predictor"), corrected(grid, 7.0, "projection_output");
@@ -1118,8 +1120,8 @@ TEST(LowMachPressureEquationTest, ManufacturedPotentialProjectsAcrossFringesAndC
             EXPECT_GT(different_ids, 0);
         }
         std::vector<double> target(grid->num_owned_cells(), 0);
-        const auto result =
-            equation.project(density, .01, target, predictor, corrected, pressure, velocity, options().linear);
+        const auto result = driver.project(equation, {density, .01, target, predictor}, Pressure::Closed{},
+            {corrected, pressure, velocity}, options().linear);
         EXPECT_LE(result.maximum_continuity_residual, options().continuity_tolerance);
         for (size_t c = 0; c < target.size(); ++c)
             EXPECT_NEAR(pressure.value(static_cast<LO>(c)), gauge_value - potential(static_cast<LO>(c)), 1e-8);
@@ -1133,8 +1135,8 @@ TEST(LowMachPressureEquationTest, ManufacturedPotentialProjectsAcrossFringesAndC
             flux_before.push_back(corrected.value(face));
         if (!target.empty())
             target[0] = 1;
-        EXPECT_THROW(
-            (void) equation.project(density, .01, target, predictor, corrected, pressure, velocity, options().linear),
+        EXPECT_THROW((void) driver.project(equation, {density, .01, target, predictor}, Pressure::Closed{},
+                         {corrected, pressure, velocity}, options().linear),
             std::exception);
         for (size_t c = 0; c < target.size(); ++c)
             EXPECT_DOUBLE_EQ(pressure.value(static_cast<LO>(c)), pressure_before[c]);
@@ -1333,6 +1335,7 @@ TEST(LowMachMixtureSolverTest, FixedGeometryRejectsChangedEpochBeforeInitializat
     const auto gas = ideal(catalog());
     Solver solver(grid, {gas}, options());
     R::LowMachPressureEquation pressure_equation(grid);
+    R::LowMachPressureDriver pressure_driver(grid);
     PlanarALEMeshMotion<Solver::Pack> motion(grid);
     motion.begin_trial(1.1, .01);
     EXPECT_THROW(solver.initialize(state(*grid, gas)), std::exception);
@@ -1347,8 +1350,8 @@ TEST(LowMachMixtureSolverTest, FixedGeometryRejectsChangedEpochBeforeInitializat
     velocity.sync_ghosts();
     predictor.sync_ghosts();
     const std::vector<double> target(grid->num_owned_cells(), 0);
-    EXPECT_THROW((void) pressure_equation.project(
-                     density, .01, target, predictor, corrected, pressure, velocity, options().linear),
+    EXPECT_THROW((void) pressure_driver.project(pressure_equation, {density, .01, target, predictor},
+                     Pressure::Closed{}, {corrected, pressure, velocity}, options().linear),
         std::exception);
     for (const auto face : corrected.owned_face_ids())
         EXPECT_DOUBLE_EQ(corrected.value(face), 9);

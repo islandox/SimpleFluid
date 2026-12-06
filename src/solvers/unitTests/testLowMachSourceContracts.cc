@@ -4,6 +4,7 @@
 #include "equations/CollectiveValidation.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "solvers/LowMachMixtureSolver.hh"
+#include "solvers/LowMachPressureDriver.hh"
 #include "utils/CompensatedSum.hh"
 #include "utils/testing_environment.hh"
 #include <Teuchos_CommHelpers.hpp>
@@ -638,6 +639,7 @@ TEST(LowMachSourceContractsTest, EOSTangentProjectionMatchesIndependentTwoCellHe
     Fixture fixture(2);
     using Pressure = R::LowMachPressureEquation;
     Pressure equation(fixture.mesh);
+    R::LowMachPressureDriver driver(fixture.mesh);
     Pressure::ScalarField rho(fixture.mesh, 800, "helmholtz_density"), pressure(fixture.mesh, 7, "helmholtz_pressure");
     Pressure::VectorField velocity(fixture.mesh, "helmholtz_velocity");
     Pressure::FaceField predictor(fixture.mesh, 0.0, "helmholtz_predictor"),
@@ -668,8 +670,8 @@ TEST(LowMachSourceContractsTest, EOSTangentProjectionMatchesIndependentTwoCellHe
     LinearSolverOptions linear;
     linear.preconditioner = LinearPreconditioner::None;
     linear.tolerance = 1e-12;
-    const auto result =
-        equation.project_with_eos(rho, dt, target, chi, predictor, corrected, pressure, velocity, linear);
+    const auto result = driver.project(equation, {rho, dt, target, predictor}, Pressure::ClosedWithEos{chi},
+        {corrected, pressure, velocity}, linear);
     EXPECT_NEAR(result.thermodynamic_pressure_increment, expected_gauge, 1e-12);
     EXPECT_LE(result.maximum_linearized_continuity_residual, 1e-12);
     EXPECT_GT(result.maximum_continuity_residual, .01); // Intermediate Newton step is not a physical acceptance.
@@ -699,6 +701,7 @@ TEST(LowMachSourceContractsTest, ZeroEOSSusceptibilityRecoversTheOriginalConserv
     Fixture fixture(2);
     using Pressure = R::LowMachPressureEquation;
     Pressure equation(fixture.mesh);
+    R::LowMachPressureDriver driver(fixture.mesh);
     Pressure::ScalarField rho(fixture.mesh, 800, "limit_density"), old_p(fixture.mesh, 0.0, "limit_old_p"),
         new_p(fixture.mesh, 0.0, "limit_new_p");
     Pressure::VectorField old_u(fixture.mesh, "limit_old_u"), new_u(fixture.mesh, "limit_new_u");
@@ -719,8 +722,10 @@ TEST(LowMachSourceContractsTest, ZeroEOSSusceptibilityRecoversTheOriginalConserv
     LinearSolverOptions linear;
     linear.preconditioner = LinearPreconditioner::None;
     linear.tolerance = 1e-12;
-    const auto original = equation.project(rho, 1e-4, zero, predictor, old_flux, old_p, old_u, linear);
-    const auto limiting = equation.project_with_eos(rho, 1e-4, zero, zero, predictor, new_flux, new_p, new_u, linear);
+    const auto original =
+        driver.project(equation, {rho, 1e-4, zero, predictor}, Pressure::Closed{}, {old_flux, old_p, old_u}, linear);
+    const auto limiting = driver.project(equation, {rho, 1e-4, zero, predictor}, Pressure::ClosedWithEos{zero},
+        {new_flux, new_p, new_u}, linear);
     EXPECT_DOUBLE_EQ(limiting.thermodynamic_pressure_increment, 0);
     EXPECT_LE(original.maximum_continuity_residual, 1e-10);
     EXPECT_LE(limiting.maximum_continuity_residual, 1e-10);
@@ -740,6 +745,7 @@ TEST(LowMachSourceContractsTest, InvalidEOSSusceptibilityRejectsCollectivelyBefo
     Fixture fixture(2);
     using Pressure = R::LowMachPressureEquation;
     Pressure equation(fixture.mesh);
+    R::LowMachPressureDriver driver(fixture.mesh);
     Pressure::ScalarField rho(fixture.mesh, 800, "invalid_chi_density"),
         pressure(fixture.mesh, 3, "invalid_chi_pressure");
     Pressure::VectorField velocity(fixture.mesh, "invalid_chi_velocity");
@@ -758,7 +764,8 @@ TEST(LowMachSourceContractsTest, InvalidEOSSusceptibilityRejectsCollectivelyBefo
         auto chi = target;
         if (comm->getRank() == 0)
             chi.at(0) = invalid;
-        EXPECT_THROW((void) equation.project_with_eos(rho, 1e-4, target, chi, predictor, corrected, pressure, velocity),
+        EXPECT_THROW((void) driver.project(equation, {rho, 1e-4, target, predictor}, Pressure::ClosedWithEos{chi},
+                         {corrected, pressure, velocity}),
             std::exception);
         for (size_t c = 0; c < target.size(); ++c)
             EXPECT_DOUBLE_EQ(pressure.value(static_cast<LO>(c)), 3);

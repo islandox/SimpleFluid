@@ -25,6 +25,7 @@
 #include "FVM/CellOperators.hh"
 #include "FVM/details/FieldStoredFaceFlux.hh"
 #include "equations/PressureProjectionEquation.hh"
+#include "solvers/PressureProjectionDriver.hh"
 #include "fields/FieldStored.hh"
 #include "fields/VectorCellField.hh"
 #include "geometry/MeshHandle.hh"
@@ -49,12 +50,12 @@ namespace SimpleFluid::detail
 
 /** @brief Test-only access to the pressure projection's post-guard RHS. */
 template<TpetraTypePack Pack>
-struct PressureProjectionEquationTestAccess
+struct PressureProjectionDriverTestAccess
 {
     static Teuchos::RCP<const typename Pack::vector_type> projection_base_rhs(
-        const PressureProjectionEquation<Pack>& equation)
+        const PressureProjectionDriver<Pack>& driver)
     {
-        return equation.d_non_orthogonal_base_rhs;
+        return driver.d_non_orthogonal_base_rhs;
     }
 };
 
@@ -566,10 +567,11 @@ TEST(PressurePoissonClosureTest, ColdStartZeroRhsPreservesAccumulatedPressure)
     const auto cache = FVM::cache_velocity_boundary_conditions<Pack>(mesh, boundary_conditions);
     LinearSolverOptions options;
     options.tolerance = 1.0e-10;
-    PressureProjectionEquation<Pack> equation(mesh, options);
+    PressureProjectionEquation<Pack> equation(mesh);
+    PressureProjectionDriver<Pack> driver(mesh, options);
 
     const auto small_time_step = 1.0e-6;
-    const auto result = equation.project(pressure, correction, small_time_step, 1000.0, cache, velocity);
+    const auto result = driver.project(equation, pressure, correction, small_time_step, 1000.0, cache, velocity);
 
     EXPECT_TRUE(result.linear_solve.converged);
     EXPECT_EQ(result.linear_solve.iterations, 0);
@@ -602,7 +604,8 @@ TEST(PressurePoissonClosureTest, ColdStartTinyRhsExitsWithinTolerance)
     const auto cache = FVM::cache_velocity_boundary_conditions<Pack>(mesh, boundary_conditions);
     LinearSolverOptions options;
     options.tolerance = 1.0e-10;
-    PressureProjectionEquation<Pack> equation(mesh, options);
+    PressureProjectionEquation<Pack> equation(mesh);
+    PressureProjectionDriver<Pack> driver(mesh, options);
 
     // A tiny globally compatible integrated target: ||b|| ~ 1e-14.
     std::vector<real> rates(mesh->num_owned_cells());
@@ -611,7 +614,8 @@ TEST(PressurePoissonClosureTest, ColdStartTinyRhsExitsWithinTolerance)
     const VolumeContinuityTarget<Pack> target(mesh, rates, 1);
 
     const auto small_time_step = 1.0e-6;
-    const auto result = equation.project(pressure, correction, small_time_step, 1000.0, cache, velocity, target);
+    const auto result =
+        driver.project(equation, pressure, correction, small_time_step, 1000.0, cache, velocity, target);
 
     EXPECT_TRUE(result.linear_solve.converged);
     EXPECT_LT(result.linear_solve.iterations, 200);
@@ -988,9 +992,10 @@ TEST(PressurePoissonClosureTest, SmallTimeStepTargetIsSolvedNotShortCircuited)
         const auto cache = FVM::cache_velocity_boundary_conditions<Pack>(mesh, boundary_conditions);
         LinearSolverOptions options;
         options.tolerance = 1.0e-10;
-        PressureProjectionEquation<Pack> equation(mesh, options);
+        PressureProjectionEquation<Pack> equation(mesh);
+        PressureProjectionDriver<Pack> driver(mesh, options);
         const VolumeContinuityTarget<Pack> target(mesh, rates, 1);
-        return equation.project(pressure, correction, time_step, 1000.0, cache, velocity, target);
+        return driver.project(equation, pressure, correction, time_step, 1000.0, cache, velocity, target);
     };
 
     const auto coarse_step = project_with(1.0e-3);
@@ -1164,8 +1169,9 @@ TEST(PressurePoissonClosureTest, MultiRankShiftedClosureAndColdStart)
     const auto cache = FVM::cache_velocity_boundary_conditions<Pack>(mesh, boundary_conditions);
     LinearSolverOptions options;
     options.tolerance = 1.0e-10;
-    PressureProjectionEquation<Pack> equation(mesh, options);
-    const auto result = equation.project(pressure, correction, 1.0e-6, 1000.0, cache, velocity);
+    PressureProjectionEquation<Pack> equation(mesh);
+    PressureProjectionDriver<Pack> driver(mesh, options);
+    const auto result = driver.project(equation, pressure, correction, 1.0e-6, 1000.0, cache, velocity);
     EXPECT_TRUE(result.linear_solve.converged);
     EXPECT_EQ(result.linear_solve.iterations, 0);
     for (size_t cell = 0; cell < mesh->num_owned_cells(); ++cell)
@@ -1223,15 +1229,16 @@ TEST(PressurePoissonClosureTest, MeanProjectionGuardIsInvariantToCellCount)
         const auto cache = FVM::cache_velocity_boundary_conditions<Pack>(mesh, boundary_conditions);
         LinearSolverOptions options;
         options.tolerance = 1.0e-10;
-        PressureProjectionEquation<Pack> equation(mesh, options);
+        PressureProjectionEquation<Pack> equation(mesh);
+        PressureProjectionDriver<Pack> driver(mesh, options);
         const VolumeContinuityTarget<Pack> target(mesh, rates, 1);
-        const auto result = equation.project(pressure, correction, 1.0e-3, 1000.0, cache, velocity, target);
+        const auto result = driver.project(equation, pressure, correction, 1.0e-3, 1000.0, cache, velocity, target);
         EXPECT_TRUE(result.linear_solve.converged);
 
         // The base RHS is exactly what the Krylov solve received after the
         // mean-projection guard decision.
         const auto base_rhs =
-            SimpleFluid::detail::PressureProjectionEquationTestAccess<Pack>::projection_base_rhs(equation);
+            SimpleFluid::detail::PressureProjectionDriverTestAccess<Pack>::projection_base_rhs(driver);
         SimpleFluid::detail::CompensatedSum<double> sum;
         const auto values = base_rhs->getData();
         for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
@@ -1342,11 +1349,12 @@ TEST(PressurePoissonClosureTest, BothMethodsAcceptCompatibleCounterexampleWithTr
         const auto cache = FVM::cache_velocity_boundary_conditions<Pack>(mesh, boundary_conditions);
         LinearSolverOptions options;
         options.tolerance = 1.0e-10;
-        PressureProjectionEquation<Pack> equation(mesh, options, pressure_conditions);
+        PressureProjectionEquation<Pack> equation(mesh, pressure_conditions);
+        PressureProjectionDriver<Pack> driver(mesh, options);
         equation.set_fixed_boundary_flux_provider({"coarse/zmax", "fine/zmax"}, top_flux, 1);
-        equation.set_projection_method(method);
+        driver.set_projection_method(equation, method);
         const VolumeContinuityTarget<Pack> target(mesh, rates, 1);
-        const auto outcome = equation.project(pressure, correction, 1.0e-3, 1000.0, cache, velocity,
+        const auto outcome = driver.project(equation, pressure, correction, 1.0e-3, 1000.0, cache, velocity,
             target);
         return outcome;
     };
@@ -1380,7 +1388,7 @@ TEST(PressurePoissonClosureTest, SmallTimeStepCorrectionVectorAndContinuityAccur
         rates[cell] = cell + 1 < rates.size() ? (cell % 2 == 0 ? 1.0 : -1.0) * 1.0e-7 : 0.0;
 
     const auto project_with = [&](real time_step, std::vector<real>& corrections,
-        typename PressureProjectionEquation<Pack>::ProjectionResult& result)
+        typename PressureProjectionDriver<Pack>::ProjectionResult& result)
     {
         CellField<Pack> pressure(mesh, "pressure");
         CellField<Pack> correction(mesh, "correction");
@@ -1396,16 +1404,17 @@ TEST(PressurePoissonClosureTest, SmallTimeStepCorrectionVectorAndContinuityAccur
         const auto cache = FVM::cache_velocity_boundary_conditions<Pack>(mesh, boundary_conditions);
         LinearSolverOptions options;
         options.tolerance = 1.0e-10;
-        PressureProjectionEquation<Pack> equation(mesh, options);
+        PressureProjectionEquation<Pack> equation(mesh);
+        PressureProjectionDriver<Pack> driver(mesh, options);
         const VolumeContinuityTarget<Pack> target(mesh, rates, 1);
-        result = equation.project(pressure, correction, time_step, 1000.0, cache, velocity, target);
+        result = driver.project(equation, pressure, correction, time_step, 1000.0, cache, velocity, target);
         corrections.clear();
         for (size_t cell = 0; cell < mesh->num_owned_cells(); ++cell)
             corrections.push_back(correction.local_value(static_cast<Pack::local_ordinal_type>(cell)));
     };
 
-    typename PressureProjectionEquation<Pack>::ProjectionResult coarse_result{};
-    typename PressureProjectionEquation<Pack>::ProjectionResult fine_result{};
+    typename PressureProjectionDriver<Pack>::ProjectionResult coarse_result{};
+    typename PressureProjectionDriver<Pack>::ProjectionResult fine_result{};
     std::vector<real> coarse;
     std::vector<real> fine;
     project_with(1.0e-3, coarse, coarse_result);
@@ -1479,9 +1488,10 @@ TEST(PressurePoissonClosureTest, MultiRankDifferingAbsoluteToleranceIsRejected)
     // Rank-dependent absolute tolerance: policy validation must reject the
     // mismatch collectively on every rank before any solver collective.
     options.absolute_tolerance = comm->getRank() == 0 ? 0.0 : 1.0e-12;
-    PressureProjectionEquation<Pack> equation(mesh, options);
+    PressureProjectionEquation<Pack> equation(mesh);
+    PressureProjectionDriver<Pack> driver(mesh, options);
     const VolumeContinuityTarget<Pack> target(mesh, std::vector<real>(mesh->num_owned_cells(), 0.0), 1);
-    EXPECT_THROW(static_cast<void>(equation.project(pressure, correction, 1.0e-3, 1000.0, cache, velocity,
+    EXPECT_THROW(static_cast<void>(driver.project(equation, pressure, correction, 1.0e-3, 1000.0, cache, velocity,
         target)), std::invalid_argument);
 }
 

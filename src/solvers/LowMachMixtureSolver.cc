@@ -1,6 +1,7 @@
 /** @file LowMachMixtureSolver.cc
  * @brief Conservative native mixture transport, thermodynamic closure and immutable advancement.
  */
+#include "FVM/ALEControlVolumeState.hh"
 #include "FVM/CarrierTransportPlan.hh"
 #include "FVM/CellOperators.hh"
 #include "FVM/TransportSystem.hh"
@@ -782,7 +783,7 @@ LowMachMixtureSolver::Implementation::Implementation(
       pressure_gradient(mesh, "mechanical_pressure_gradient"), published_u(mesh, "accepted_velocity"),
       flux(mesh, 0.0, "accepted_volume_flux"), trial_flux(mesh, 0.0, "trial_volume_flux"),
       mass_flux(mesh, 0.0, "actual_mass_flux"), geometry(*mesh), gradient_cache(mesh), momentum(mesh),
-      momentum_driver(mesh), pressure(std::in_place, mesh)
+      momentum_driver(mesh), pressure(std::in_place, mesh), pressure_driver(std::in_place, mesh)
 {
     collective_detail::collective_local_validation(*mesh, "Low-Mach mixture options",
         [&]
@@ -1057,6 +1058,7 @@ void LowMachMixtureSolver::Implementation::refresh_numeric_geometry()
     // Inline storage removes a rank-local outer allocation before the pressure
     // constructor enters its field/cache communication.
     pressure.emplace(mesh);
+    pressure_driver.emplace(mesh);
     epoch = mesh_geometry_epoch(*mesh);
 }
 
@@ -3757,26 +3759,25 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                         }
                     }
                 });
-            const auto projected = [&]
+            using Pressure = LowMachPressureEquation;
+            const Pressure::Mode pressure_mode = [&]() -> Pressure::Mode
             {
-                if (explicit_family && ale)
-                    return d->pressure->project_anchored_material_ale_with_eos(d->rho, dt, target,
-                        volume_susceptibility, carrier_fraction, material_pressure_rate, d->trial_flux, predictor,
-                        d->trial_flux, d->mechanical_pressure, d->u, *ale, d->options.linear,
-                        d->options.continuity_tolerance, cell_gradient);
                 if (explicit_family)
-                    return d->pressure->project_kinetic_material_with_eos(d->rho, dt, target, volume_susceptibility,
-                        carrier_fraction, material_pressure_rate, d->trial_flux, predictor, d->trial_flux,
-                        d->mechanical_pressure, d->u, d->options.linear, d->options.continuity_tolerance,
-                        cell_gradient);
+                {
+                    const Pressure::KineticMaterial anchored{
+                        volume_susceptibility, carrier_fraction, material_pressure_rate, d->trial_flux};
+                    if (ale)
+                        return Pressure::AnchoredMaterialALE{anchored, *ale};
+                    return anchored;
+                }
+                const Pressure::Material material{volume_susceptibility, carrier_fraction, material_pressure_rate};
                 if (ale)
-                    return d->pressure->project_material_ale_with_eos(d->rho, dt, target, volume_susceptibility,
-                        carrier_fraction, material_pressure_rate, predictor, d->trial_flux, d->mechanical_pressure,
-                        d->u, *ale, d->options.linear, d->options.continuity_tolerance, cell_gradient);
-                return d->pressure->project_material_with_eos(d->rho, dt, target, volume_susceptibility,
-                    carrier_fraction, material_pressure_rate, predictor, d->trial_flux, d->mechanical_pressure, d->u,
-                    d->options.linear, d->options.continuity_tolerance, cell_gradient);
+                    return Pressure::MaterialALE{material, *ale};
+                return material;
             }();
+            const auto projected = d->pressure_driver->project(*d->pressure,
+                {d->rho, dt, target, predictor, cell_gradient}, pressure_mode,
+                {d->trial_flux, d->mechanical_pressure, d->u}, d->options.linear, d->options.continuity_tolerance);
             trial.thermodynamic_pressure += projected.thermodynamic_pressure_increment;
             check(std::isfinite(trial.thermodynamic_pressure), "Uniform pressure gauge increment overflow.");
             result.pressure_linear = projected.linear;

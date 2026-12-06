@@ -12,6 +12,7 @@
 #include <gtest/gtest.h>
 
 #include "equations/PressureProjectionEquation.hh"
+#include "solvers/PressureProjectionDriver.hh"
 #include "solvers/details/PressureProjectionOperator.hh"
 #include "fields/FaceField.hh"
 #include "fields/VectorCellField.hh"
@@ -38,21 +39,23 @@ namespace SimpleFluid::detail
 {
 
 template<TpetraTypePack Pack>
-struct PressureProjectionEquationTestAccess
+struct PressureProjectionDriverTestAccess
 {
     static Teuchos::RCP<const typename Pack::matrix_type> pressure_matrix(
-        const PressureProjectionEquation<Pack>& equation)
+        const PressureProjectionDriver<Pack>& driver)
     {
-        return equation.d_cached_pressure_matrix;
+        return driver.d_cached_pressure_matrix;
     }
 
-    static auto reuse_predictor(PressureProjectionEquation<Pack>& equation,
+    static auto reuse_predictor(PressureProjectionDriver<Pack>& driver,
+        const PressureProjectionEquation<Pack>& equation,
         CellField<Pack>& pressure, CellField<Pack>& correction,
         typename Pack::scalar_type time_step, typename Pack::scalar_type density,
-        const FVM::VelocityBoundaryCache<Pack>& boundaries, VectorCellField<Pack>& velocity)
+        const FVM::VelocityBoundaryCache<Pack>& boundaries, VectorCellField<Pack>& velocity,
+        const auto&... target)
     {
-        return equation.project_reusing_cached_predictor(
-            pressure, correction, time_step, density, boundaries, velocity);
+        return driver.project_reusing_cached_predictor(
+            equation, pressure, correction, time_step, density, boundaries, velocity, target...);
     }
 };
 
@@ -106,6 +109,18 @@ void expect_replicated(const Teuchos::Comm<int>& comm, scalar_type value)
         1.0e-12 * std::max<scalar_type>(1.0, std::abs(maximum)));
 }
 
+std::vector<scalar_type> projection_field_values(const auto& field)
+{
+    std::vector<scalar_type> values;
+    for (const auto& view : {field.owned_read_view(), field.local_read_view()})
+    {
+        for (size_t row = 0; row < view.extent(0); ++row)
+            for (size_t component = 0; component < view.extent(1); ++component)
+                values.push_back(view(row, component));
+    }
+    return values;
+}
+
 } // namespace
 
 /** @brief CG removes the gauge column even on its neighboring MPI rank. */
@@ -127,24 +142,25 @@ TEST(PressureProjectionMultiRankTest, CgEliminatesRemoteGaugeColumnAndMatchesGmr
     const auto cache = SimpleFluid::FVM::cache_velocity_boundary_conditions<Pack>(mesh, boundary_conditions);
     SimpleFluid::LinearSolverOptions options;
     options.tolerance = 1.0e-12;
-    SimpleFluid::PressureProjectionEquation<Pack> equation(mesh, options);
+    SimpleFluid::PressureProjectionEquation<Pack> equation(mesh);
+    SimpleFluid::PressureProjectionDriver<Pack> driver(mesh, options);
     TestScalarField gmres_pressure(mesh, "gmres_pressure");
     VectorFieldType gmres_velocity(mesh, SimpleFluid::vec3{}, "gmres_velocity");
-    const auto gmres = equation.project(gmres_pressure, 0.1, 1.0, cache, gmres_velocity, target);
+    const auto gmres = driver.project(equation, gmres_pressure, 0.1, 1.0, cache, gmres_velocity, target);
     ASSERT_TRUE(gmres.linear_solve.converged);
 
     options.backend = SimpleFluid::LinearSolverBackend::Cg;
-    equation.set_linear_solver_options(options);
+    driver.set_linear_solver_options(options);
     TestScalarField cg_pressure(mesh, "cg_pressure");
     VectorFieldType cg_velocity(mesh, SimpleFluid::vec3{}, "cg_velocity");
-    const auto cg = equation.project(cg_pressure, 0.1, 1.0, cache, cg_velocity, target);
+    const auto cg = driver.project(equation, cg_pressure, 0.1, 1.0, cache, cg_velocity, target);
     ASSERT_TRUE(cg.linear_solve.converged);
     EXPECT_NEAR(cg_pressure.value(0), gmres_pressure.value(0), 1.0e-12);
     EXPECT_NEAR(cg.continuity, gmres.continuity, 1.0e-12);
     EXPECT_NEAR(cg.continuity, 0.0, 1.0e-12);
 
     int local_interior_rows = 0, local_ghost_owner_rows = 0;
-    const auto& corrected_flux = equation.corrected_face_fluxes();
+    const auto& corrected_flux = driver.corrected_face_fluxes();
     for (const auto face : corrected_flux.owned_face_ids())
     {
         if (!mesh->is_interior_face(face)) continue;
@@ -162,7 +178,7 @@ TEST(PressureProjectionMultiRankTest, CgEliminatesRemoteGaugeColumnAndMatchesGmr
     Pack::vector_type unit_gauge(row_map, true);
     Pack::vector_type gauge_column(row_map, true);
     unit_gauge.replaceLocalValue(0, row_gid == gauge ? scalar_type{1} : scalar_type{});
-    const auto matrix = SimpleFluid::detail::PressureProjectionEquationTestAccess<Pack>::pressure_matrix(equation);
+    const auto matrix = SimpleFluid::detail::PressureProjectionDriverTestAccess<Pack>::pressure_matrix(driver);
     matrix->apply(unit_gauge, gauge_column);
     gauge_column.update(-1.0, unit_gauge, 1.0);
     EXPECT_NEAR(gauge_column.norm2(), 0.0, 1.0e-14);
@@ -218,8 +234,8 @@ TEST(PressureProjectionMultiRankTest,
     linear_options.tolerance = 1.0e-12;
     linear_options.preconditioner =
         SimpleFluid::LinearPreconditioner::None;
-    SimpleFluid::PressureProjectionEquation<Pack> equation(
-        mesh, linear_options);
+    SimpleFluid::PressureProjectionEquation<Pack> equation(mesh);
+    SimpleFluid::PressureProjectionDriver<Pack> driver(mesh, linear_options);
 
     auto source =
         [&](Mesh::local_ordinal_type cell_lid) -> scalar_type
@@ -231,7 +247,8 @@ TEST(PressureProjectionMultiRankTest,
     };
 
     constexpr scalar_type time_step = 1.0;
-    const auto result = equation.project(
+    const auto result = driver.project(
+        equation,
         pressure,
         time_step,
         scalar_type{1},
@@ -343,19 +360,20 @@ TEST(PressureProjectionMultiRankTest,
     linear_options.tolerance = 1.0e-12;
     linear_options.preconditioner =
         SimpleFluid::LinearPreconditioner::None;
-    SimpleFluid::PressureProjectionEquation<Pack> equation(
-        mesh, linear_options);
+    SimpleFluid::PressureProjectionEquation<Pack> equation(mesh);
+    SimpleFluid::PressureProjectionDriver<Pack> driver(mesh, linear_options);
     const SimpleFluid::VolumeContinuityTarget<Pack> target(
         mesh, target_values, 23);
 
-    const auto result = equation.project(
+    const auto result = driver.project(
+        equation,
         pressure, scalar_type{0.1}, scalar_type{1}, boundary_cache,
         velocity, target);
 
     scalar_type local_norm_squared{};
     scalar_type local_scale_squared{};
     scalar_type local_maximum{};
-    const auto& fluxes = equation.corrected_face_fluxes();
+    const auto& fluxes = driver.corrected_face_fluxes();
     for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
     {
         const auto cell_lid =
@@ -410,13 +428,14 @@ TEST(PressureProjectionMultiRankTest,
         SimpleFluid::FVM::cache_velocity_boundary_conditions<Pack>(
             mesh, boundary_conditions);
     SimpleFluid::PressureProjectionEquation<Pack> equation(mesh);
+    SimpleFluid::PressureProjectionDriver<Pack> driver(mesh);
     const SimpleFluid::VolumeContinuityTarget<Pack> target(
         mesh,
         std::vector<scalar_type>(mesh->num_owned_cells(), scalar_type{}),
         static_cast<std::uint64_t>(comm->getRank()));
 
     EXPECT_THROW(
-        equation.project(pressure, scalar_type{0.1}, scalar_type{1},
+        driver.project(equation, pressure, scalar_type{0.1}, scalar_type{1},
             boundary_cache, velocity, target),
         std::invalid_argument);
 }
@@ -463,8 +482,8 @@ TEST(PressureProjectionMultiRankTest,
     linear_options.tolerance = 1.0e-12;
     linear_options.preconditioner =
         SimpleFluid::LinearPreconditioner::None;
-    SimpleFluid::PressureProjectionEquation<Pack> equation(
-        mesh, linear_options, boundary_conditions.pressure);
+    SimpleFluid::PressureProjectionEquation<Pack> equation(mesh, boundary_conditions.pressure);
+    SimpleFluid::PressureProjectionDriver<Pack> driver(mesh, linear_options);
     equation.set_fixed_boundary_flux_provider(
         {"xmax"},
         [](int, size_t, Mesh::local_ordinal_type)
@@ -475,7 +494,8 @@ TEST(PressureProjectionMultiRankTest,
     const SimpleFluid::VolumeContinuityTarget<Pack> target(
         mesh, target_values, 29);
 
-    const auto result = equation.project(
+    const auto result = driver.project(
+        equation,
         pressure, scalar_type{0.1}, scalar_type{1}, boundary_cache,
         velocity, target);
 
@@ -491,7 +511,7 @@ TEST(PressureProjectionMultiRankTest,
             if (mesh->is_owned_face(face_lid))
             {
                 EXPECT_DOUBLE_EQ(
-                    equation.corrected_face_fluxes().value(face_lid),
+                    driver.corrected_face_fluxes().value(face_lid),
                     fixed_flux);
                 ++local_fixed_faces;
             }
@@ -502,6 +522,161 @@ TEST(PressureProjectionMultiRankTest,
     EXPECT_NEAR(result.continuity_residuals.l2, 0.0, 1.0e-10);
     EXPECT_NEAR(result.continuity_residuals.maximum, 0.0, 1.0e-10);
     expect_replicated(*comm, result.continuity_residuals.l2);
+}
+
+TEST(PressureProjectionMultiRankTest, FinalFluxCallbackFailurePreservesAcceptedStateAndReplays)
+{
+    using namespace SimpleFluid;
+    using Local = Pack::local_ordinal_type;
+    const auto mesh = test::build_mesh<Pack>(test::make_box_database(4, 1, 1, 0.25));
+    const auto comm = mesh->owned_cell_map()->getComm();
+    if (comm->getSize() != 2) GTEST_SKIP() << "Requires exactly two MPI ranks.";
+    ASSERT_GT(global_min(*comm, mesh->num_owned_cells()), 0U);
+
+    constexpr double dt = 0.125;
+    constexpr double density = 7.0;
+    constexpr double outlet_flux = 0.125;
+    constexpr double transfer = 0.03125;
+    BoundaryConditionSet conditions;
+    conditions.pressure["xmax"] = {BoundaryConditionType::Dirichlet, 2.0};
+    const auto boundaries = FVM::cache_velocity_boundary_conditions<Pack>(mesh, conditions);
+    const auto outlet_rate = [&](Local cell)
+    {
+        return mesh->cell_centroid(cell).x > 0.75 ? outlet_flux : 0.0;
+    };
+    const auto accepted_target = VolumeContinuityTarget<Pack>::from_integrated_rate_provider(mesh, outlet_rate, 1);
+    const auto new_target = VolumeContinuityTarget<Pack>::from_integrated_rate_provider(mesh,
+        [&](Local cell)
+        {
+            const auto x = mesh->cell_centroid(cell).x;
+            const auto source = x < 0.25 ? transfer : 0.0;
+            const auto sink = x > 0.75 ? transfer : 0.0;
+            return outlet_rate(cell) + source - sink;
+        }, 2);
+
+    LinearSolverOptions options;
+    options.tolerance = 1e-12;
+    options.preconditioner = LinearPreconditioner::None;
+    for (const auto method : {PressureProjectionMethod::Anderson, PressureProjectionMethod::FullOperator,
+                              PressureProjectionMethod::AssembledFullOperator})
+    {
+        SCOPED_TRACE(static_cast<int>(method));
+        PressureProjectionEquation<Pack> equation(mesh, conditions.pressure);
+        PressureProjectionDriver<Pack> driver(mesh, options);
+        driver.set_projection_method(equation, method);
+        int callback_calls = 0;
+        bool fail_final_flux = false;
+        // Only the owner of the single outlet face invokes the provider. Its first
+        // call supplies the predictor and its second call supplies the final flux.
+        equation.set_fixed_boundary_flux_provider({"xmax"},
+            [&](int, size_t, Local)
+            {
+                ++callback_calls;
+                if (fail_final_flux && callback_calls == 2)
+                    throw std::runtime_error("injected final pressure flux failure");
+                return outlet_flux;
+            }, 1);
+
+        TestScalarField pressure(mesh, 2.0, "pressure"), correction(mesh, "correction");
+        VectorFieldType velocity(mesh, vec3{}, "velocity");
+        const auto baseline = driver.project(
+            equation, pressure, correction, dt, density, boundaries, velocity, accepted_target);
+        ASSERT_TRUE(baseline.linear_solve.converged);
+        ASSERT_EQ(global_sum(*comm, callback_calls), 2);
+        ASSERT_EQ(global_sum(*comm, static_cast<int>(callback_calls != 0)), 1);
+        const auto accepted_pressure = projection_field_values(pressure);
+        const auto accepted_correction = projection_field_values(correction);
+        const auto accepted_velocity = projection_field_values(velocity);
+        const auto accepted_flux = projection_field_values(driver.corrected_face_fluxes());
+
+        TestScalarField expected_pressure(mesh, "expected_pressure"), expected_correction(mesh, "expected_correction");
+        VectorFieldType expected_velocity(mesh, "expected_velocity");
+        expected_pressure.owned_data().update(1.0, pressure.owned_data(), 0.0);
+        expected_velocity.owned_data().update(1.0, velocity.owned_data(), 0.0);
+        expected_pressure.sync_ghosts();
+        expected_velocity.sync_ghosts();
+
+        callback_calls = 0;
+        fail_final_flux = true;
+        EXPECT_THROW(driver.project(equation, pressure, correction, dt, density, boundaries, velocity, new_target),
+            std::runtime_error);
+        EXPECT_EQ(global_sum(*comm, callback_calls), 2);
+        EXPECT_EQ(projection_field_values(pressure), accepted_pressure);
+        EXPECT_EQ(projection_field_values(correction), accepted_correction);
+        EXPECT_EQ(projection_field_values(velocity), accepted_velocity);
+        EXPECT_EQ(projection_field_values(driver.corrected_face_fluxes()), accepted_flux);
+        EXPECT_THROW(detail::PressureProjectionDriverTestAccess<Pack>::reuse_predictor(
+                         driver, equation, pressure, correction, dt, density, boundaries, velocity, accepted_target),
+            std::logic_error);
+        EXPECT_EQ(global_sum(*comm, callback_calls), 2);
+
+        callback_calls = 0;
+        fail_final_flux = false;
+        const auto replay =
+            driver.project(equation, pressure, correction, dt, density, boundaries, velocity, new_target);
+        EXPECT_EQ(global_sum(*comm, callback_calls), 2);
+        PressureProjectionDriver<Pack> reference(mesh, options);
+        reference.set_projection_method(equation, method);
+        const auto expected = reference.project(equation, expected_pressure, expected_correction,
+            dt, density, boundaries, expected_velocity, new_target);
+        ASSERT_TRUE(expected.linear_solve.converged);
+        ASSERT_TRUE(replay.linear_solve.converged);
+        EXPECT_GT(expected.pressure_correction, 1e-4);
+        EXPECT_GT(replay.linear_solve.iterations, 0);
+        EXPECT_NEAR(replay.pressure_correction, expected.pressure_correction, 1e-12);
+        EXPECT_NEAR(replay.continuity, 0.0, 1e-12);
+        for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
+        {
+            const auto cell = static_cast<Local>(owned);
+            EXPECT_NEAR(pressure.value(cell), expected_pressure.value(cell), 1e-12);
+            EXPECT_NEAR(correction.value(cell), expected_correction.value(cell), 1e-12);
+            const auto error = velocity.value(cell) - expected_velocity.value(cell);
+            EXPECT_NEAR(std::sqrt(error.dot(error)), 0.0, 1e-12);
+            EXPECT_NEAR(FVM::cell_flux_balance<Pack>(*mesh, driver.corrected_face_fluxes(), cell),
+                new_target.integrated_rate(cell), 1e-12);
+        }
+        const auto& replayed_flux = driver.corrected_face_fluxes();
+        const auto& expected_flux = reference.corrected_face_fluxes();
+        for (const auto face : replayed_flux.owned_face_ids())
+            EXPECT_NEAR(replayed_flux.value(face), expected_flux.value(face), 1e-12);
+    }
+}
+
+TEST(PressureProjectionMultiRankTest, AliasedPressureOutputsAreRejectedCollectively)
+{
+    using namespace SimpleFluid;
+    const auto mesh = test::build_mesh<Pack>(test::make_box_database(4, 1, 1, 0.25));
+    const auto comm = mesh->owned_cell_map()->getComm();
+    const BoundaryConditionSet conditions;
+    const auto boundaries = FVM::cache_velocity_boundary_conditions<Pack>(mesh, conditions);
+    PressureProjectionEquation<Pack> equation(mesh);
+    PressureProjectionDriver<Pack> driver(mesh);
+    TestScalarField pressure(mesh, 2.0, "pressure"), correction(mesh, -1.0, "correction");
+    VectorFieldType velocity(mesh, vec3{}, "velocity");
+    const auto accepted_pressure = projection_field_values(pressure);
+    const auto accepted_correction = projection_field_values(correction);
+    const auto accepted_velocity = projection_field_values(velocity);
+    const auto accepted_flux = projection_field_values(driver.corrected_face_fluxes());
+
+    auto& correction_output = comm->getRank() == 0 ? pressure : correction;
+    const auto project_aliased = [&]
+    {
+        return driver.project(equation, pressure, correction_output, 0.125, 7.0, boundaries, velocity);
+    };
+    if (comm->getRank() == 0)
+    {
+        EXPECT_THROW(project_aliased(), std::invalid_argument);
+    }
+    else
+    {
+        EXPECT_THROW(project_aliased(), std::runtime_error);
+    }
+    EXPECT_EQ(projection_field_values(pressure), accepted_pressure);
+    EXPECT_EQ(projection_field_values(correction), accepted_correction);
+    EXPECT_EQ(projection_field_values(velocity), accepted_velocity);
+    EXPECT_EQ(projection_field_values(driver.corrected_face_fluxes()), accepted_flux);
+    const auto result = driver.project(equation, pressure, correction, 0.125, 7.0, boundaries, velocity);
+    EXPECT_TRUE(result.linear_solve.converged);
 }
 
 /** @brief Verifies coherent rejection of incompatible pressure-velocity boundaries on all ranks. */
@@ -581,19 +756,22 @@ TEST(PressureProjectionMultiRankTest,
     options.tolerance = 1.0e-12;
     options.max_iterations = 100;
     options.preconditioner = SimpleFluid::LinearPreconditioner::None;
-    SimpleFluid::PressureProjectionEquation<Pack> gmres_equation(mesh, options);
+    const SimpleFluid::PressureProjectionEquation<Pack> equation(mesh);
+    SimpleFluid::PressureProjectionDriver<Pack> gmres_driver(mesh, options);
     TestScalarField gmres_pressure(mesh, "distributed_gmres_pressure");
     VectorFieldType gmres_velocity(mesh, SimpleFluid::vec3{}, "distributed_gmres_velocity");
-    const auto gmres = gmres_equation.project(
+    const auto gmres = gmres_driver.project(
+        equation,
         gmres_pressure, 0.1, 1.0, boundary_cache, gmres_velocity, target);
     ASSERT_TRUE(gmres.linear_solve.converged);
 
     options.backend = SimpleFluid::LinearSolverBackend::Cg;
     options.preconditioner = SimpleFluid::LinearPreconditioner::DIC;
-    SimpleFluid::PressureProjectionEquation<Pack> dic_equation(mesh, options);
+    SimpleFluid::PressureProjectionDriver<Pack> dic_driver(mesh, options);
     TestScalarField dic_pressure(mesh, "distributed_dic_pressure");
     VectorFieldType dic_velocity(mesh, SimpleFluid::vec3{}, "distributed_dic_velocity");
-    const auto dic = dic_equation.project(
+    const auto dic = dic_driver.project(
+        equation,
         dic_pressure, 0.1, 1.0, boundary_cache, dic_velocity, target);
     ASSERT_TRUE(dic.linear_solve.converged);
     EXPECT_LE(dic.linear_solve.achieved_tolerance, options.tolerance);
@@ -603,7 +781,7 @@ TEST(PressureProjectionMultiRankTest,
     EXPECT_NEAR(dic.continuity, gmres.continuity, 1.0e-11);
 
     const auto matrix =
-        SimpleFluid::detail::PressureProjectionEquationTestAccess<Pack>::pressure_matrix(dic_equation);
+        SimpleFluid::detail::PressureProjectionDriverTestAccess<Pack>::pressure_matrix(dic_driver);
     int local_remote_entries = 0;
     for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
     {
@@ -613,7 +791,7 @@ TEST(PressureProjectionMultiRankTest,
         const auto velocity_difference = dic_velocity.value(row) - gmres_velocity.value(row);
         EXPECT_NEAR(velocity_difference.dot(velocity_difference), 0.0, 1.0e-20);
         const auto balance = SimpleFluid::FVM::cell_flux_balance<Pack>(
-            *mesh, dic_equation.corrected_face_fluxes(), row);
+            *mesh, dic_driver.corrected_face_fluxes(), row);
         EXPECT_NEAR(balance, rates[owned], 1.0e-11);
 
         typename Pack::matrix_type::local_inds_host_view_type columns;
@@ -637,8 +815,8 @@ TEST(PressureProjectionMultiRankTest,
     {
         const auto face_lid = static_cast<Pack::local_ordinal_type>(face);
         if (mesh->is_owned_face(face_lid))
-            EXPECT_NEAR(dic_equation.corrected_face_fluxes().value(face_lid),
-                        gmres_equation.corrected_face_fluxes().value(face_lid), 1.0e-11);
+            EXPECT_NEAR(dic_driver.corrected_face_fluxes().value(face_lid),
+                        gmres_driver.corrected_face_fluxes().value(face_lid), 1.0e-11);
     }
 }
 
@@ -684,9 +862,10 @@ TEST(PressureProjectionMultiRankTest, SkewProjectionMatchesReconstructedFluxAndC
             options.backend = SimpleFluid::LinearSolverBackend::BiCGStab;
             options.preconditioner = SimpleFluid::LinearPreconditioner::ILUT;
         }
-        SimpleFluid::PressureProjectionEquation<Pack> equation(mesh,options);
-        equation.set_projection_method(method);
-        const auto result=equation.project(pressure,0.1,1.0,boundaries,velocity);
+        SimpleFluid::PressureProjectionEquation<Pack> equation(mesh);
+        SimpleFluid::PressureProjectionDriver<Pack> driver(mesh, options);
+        driver.set_projection_method(equation, method);
+        const auto result = driver.project(equation, pressure, 0.1, 1.0, boundaries, velocity);
         ASSERT_TRUE(result.linear_solve.converged);
         EXPECT_GT(result.pressure_correction,1e-4);
         SimpleFluid::FaceField<Pack> reconstructed(mesh,"skew_independent_final_flux");
@@ -698,7 +877,7 @@ TEST(PressureProjectionMultiRankTest, SkewProjectionMatchesReconstructedFluxAndC
         {
             const auto cell=static_cast<Mesh::local_ordinal_type>(owned);
             const auto balance=SimpleFluid::FVM::cell_flux_balance<Pack>(
-                *mesh,equation.corrected_face_fluxes(),cell);
+                *mesh,driver.corrected_face_fluxes(),cell);
             const auto independent=SimpleFluid::FVM::cell_flux_balance<Pack>(*mesh,reconstructed,cell);
             squared+=balance*balance;
             reconstructed_squared+=independent*independent;
@@ -710,7 +889,7 @@ TEST(PressureProjectionMultiRankTest, SkewProjectionMatchesReconstructedFluxAndC
         {
             const auto face=static_cast<Mesh::local_ordinal_type>(local);
             if (mesh->is_owned_face(face))
-                EXPECT_NEAR(equation.corrected_face_fluxes().value(face),reconstructed.value(face),1e-12);
+                EXPECT_NEAR(driver.corrected_face_fluxes().value(face),reconstructed.value(face),1e-12);
         }
     }
 }
@@ -789,9 +968,10 @@ TEST(PressureProjectionMultiRankTest, NativeSkewOutletProjectionIsConservativeAc
             options.backend = SimpleFluid::LinearSolverBackend::BiCGStab;
             options.preconditioner = SimpleFluid::LinearPreconditioner::ILUT;
         }
-        PressureProjectionEquation<Pack,Native> equation(mesh,options,conditions.pressure);
-        equation.set_projection_method(method);
-        const auto result=equation.project(pressure,0.1,1.0,cache,velocity);
+        PressureProjectionEquation<Pack, Native> equation(mesh, conditions.pressure);
+        PressureProjectionDriver<Pack, Native> driver(mesh, options);
+        driver.set_projection_method(equation, method);
+        const auto result = driver.project(equation, pressure, 0.1, 1.0, cache, velocity);
         ASSERT_TRUE(result.linear_solve.converged);
         EXPECT_GT(result.pressure_correction,1e-4);
         ScalarFaceFieldStored<Pack> independent(mesh,"native_skew_reconstructed_flux");
@@ -800,7 +980,7 @@ TEST(PressureProjectionMultiRankTest, NativeSkewOutletProjectionIsConservativeAc
         for(size_t owned=0;owned<mesh->num_owned_cells();++owned)
         {
             const auto cell=static_cast<Pack::local_ordinal_type>(owned);
-            const auto q=FVM::cell_flux_balance<Pack>(*mesh,equation.corrected_face_fluxes(),cell);
+            const auto q=FVM::cell_flux_balance<Pack>(*mesh,driver.corrected_face_fluxes(),cell);
             const auto r=FVM::cell_flux_balance<Pack>(*mesh,independent,cell);
             squared+=q*q; reconstructed_squared+=r*r;
         }
@@ -810,7 +990,7 @@ TEST(PressureProjectionMultiRankTest, NativeSkewOutletProjectionIsConservativeAc
         EXPECT_NEAR(result.continuity,norm,1e-13);
         expect_replicated(*comm,result.continuity);
         for(const auto face:independent.owned_face_ids())
-            EXPECT_NEAR(equation.corrected_face_fluxes().local_value(face),independent.local_value(face),1e-12);
+            EXPECT_NEAR(driver.corrected_face_fluxes().local_value(face),independent.local_value(face),1e-12);
     }
 }
 
@@ -973,8 +1153,9 @@ TEST(PressureProjectionMultiRankTest, AccumulatedPressureFixedFluxMatchesPhysica
                 linear.backend = SimpleFluid::LinearSolverBackend::BiCGStab;
                 linear.preconditioner = SimpleFluid::LinearPreconditioner::ILUT;
             }
-            PressureProjectionEquation<Pack> equation(mesh, linear, conditions.pressure, scheme);
-            equation.set_projection_method(method);
+            PressureProjectionEquation<Pack> equation(mesh, conditions.pressure, scheme);
+            PressureProjectionDriver<Pack> driver(mesh, linear);
+            driver.set_projection_method(equation, method);
             equation.set_fixed_boundary_flux_provider({"xmax"},
                 [](int, size_t, Pack::local_ordinal_type) { return 0.0; }, 1);
             const auto override_outlet = [&](FaceField<Pack>& flux)
@@ -997,7 +1178,7 @@ TEST(PressureProjectionMultiRankTest, AccumulatedPressureFixedFluxMatchesPhysica
                 initial_square += balance*balance;
             }
             ASSERT_GT(initial_square, 1e-6);
-            const auto projected = equation.project(pressure, correction, 0.13, 7.0, boundaries, velocity);
+            const auto projected = driver.project(equation, pressure, correction, 0.13, 7.0, boundaries, velocity);
             ASSERT_TRUE(projected.linear_solve.converged);
             EXPECT_GT(projected.pressure_correction, 1e-7);
             const auto check = [&]
@@ -1014,7 +1195,7 @@ TEST(PressureProjectionMultiRankTest, AccumulatedPressureFixedFluxMatchesPhysica
                 {
                     const auto face = static_cast<Pack::local_ordinal_type>(local);
                     if (mesh->is_owned_face(face))
-                        EXPECT_NEAR(equation.corrected_face_fluxes().value(face), independent.value(face), 2e-12);
+                        EXPECT_NEAR(driver.corrected_face_fluxes().value(face), independent.value(face), 2e-12);
                 }
                 EXPECT_NEAR(correction.value(0), 0.0, 1e-14);
             };
@@ -1028,11 +1209,11 @@ TEST(PressureProjectionMultiRankTest, AccumulatedPressureFixedFluxMatchesPhysica
                 previous_pressure.push_back(pressure.value(cell));
                 previous_velocity.push_back(velocity.value(cell));
                 if (mesh->owned_cell_map()->getGlobalElement(cell) == 0) continue;
-                const auto rhs = FVM::cell_flux_balance<Pack>(*mesh, equation.corrected_face_fluxes(), cell) / 0.13;
+                const auto rhs = FVM::cell_flux_balance<Pack>(*mesh, driver.corrected_face_fluxes(), cell) / 0.13;
                 remaining_rhs_squared += rhs * rhs;
             }
-            const auto reused = detail::PressureProjectionEquationTestAccess<Pack>::reuse_predictor(
-                equation, pressure, correction, 0.13, 7.0, boundaries, velocity);
+            const auto reused = detail::PressureProjectionDriverTestAccess<Pack>::reuse_predictor(
+                driver, equation, pressure, correction, 0.13, 7.0, boundaries, velocity);
             EXPECT_TRUE(reused.linear_solve.converged);
             if (method == PressureProjectionMethod::FullOperator)
             {
@@ -1152,29 +1333,30 @@ TEST(PressureProjectionMultiRankTest, FullOperatorSelectionValidatesCollectively
     const auto mesh = test::build_mesh<Pack>(test::make_box_database(4, 1, 1, 0.25));
     const auto comm = mesh->owned_cell_map()->getComm();
     LinearSolverOptions options;
-    PressureProjectionEquation<Pack> equation(mesh, options);
-    equation.set_projection_method(PressureProjectionMethod::FullOperator);
+    PressureProjectionEquation<Pack> equation(mesh);
+    PressureProjectionDriver<Pack> driver(mesh, options);
+    driver.set_projection_method(equation, PressureProjectionMethod::FullOperator);
     options.backend = LinearSolverBackend::Cg;
-    EXPECT_THROW(equation.set_linear_solver_options(options), std::invalid_argument);
-    EXPECT_EQ(equation.linear_solver_options().backend, LinearSolverBackend::Gmres);
-    EXPECT_EQ(equation.projection_method(), PressureProjectionMethod::FullOperator);
-    equation.set_projection_method(PressureProjectionMethod::Anderson);
-    equation.set_linear_solver_options(options);
-    EXPECT_THROW(equation.set_projection_method(PressureProjectionMethod::FullOperator), std::invalid_argument);
-    EXPECT_EQ(equation.projection_method(), PressureProjectionMethod::Anderson);
+    EXPECT_THROW(driver.set_linear_solver_options(options), std::invalid_argument);
+    EXPECT_EQ(driver.linear_solver_options().backend, LinearSolverBackend::Gmres);
+    EXPECT_EQ(driver.projection_method(), PressureProjectionMethod::FullOperator);
+    driver.set_projection_method(equation, PressureProjectionMethod::Anderson);
+    driver.set_linear_solver_options(options);
+    EXPECT_THROW(driver.set_projection_method(equation, PressureProjectionMethod::FullOperator), std::invalid_argument);
+    EXPECT_EQ(driver.projection_method(), PressureProjectionMethod::Anderson);
     options.backend = LinearSolverBackend::BiCGStab;
     options.preconditioner = LinearPreconditioner::ILUT;
-    equation.set_linear_solver_options(options);
+    driver.set_linear_solver_options(options);
     const auto invalid = comm->getRank() == 0 ? static_cast<PressureProjectionMethod>(-1)
                                               : PressureProjectionMethod::Anderson;
-    EXPECT_THROW(equation.set_projection_method(invalid), std::invalid_argument);
-    EXPECT_EQ(equation.projection_method(), PressureProjectionMethod::Anderson);
+    EXPECT_THROW(driver.set_projection_method(equation, invalid), std::invalid_argument);
+    EXPECT_EQ(driver.projection_method(), PressureProjectionMethod::Anderson);
     if (comm->getSize() > 1)
     {
         const auto divergent = comm->getRank() == 0 ? PressureProjectionMethod::FullOperator
                                                    : PressureProjectionMethod::Anderson;
-        EXPECT_THROW(equation.set_projection_method(divergent), std::invalid_argument);
-        EXPECT_EQ(equation.projection_method(), PressureProjectionMethod::Anderson);
+        EXPECT_THROW(driver.set_projection_method(equation, divergent), std::invalid_argument);
+        EXPECT_EQ(driver.projection_method(), PressureProjectionMethod::Anderson);
     }
 }
 
@@ -1187,18 +1369,19 @@ TEST(PressureProjectionMultiRankTest, FullOperatorAcceptsZeroCorrectionAndDefers
     LinearSolverOptions options;
     options.backend = LinearSolverBackend::BiCGStab;
     options.preconditioner = LinearPreconditioner::ILUT;
-    PressureProjectionEquation<Pack> equation(mesh, options);
-    equation.set_projection_method(PressureProjectionMethod::FullOperator);
+    PressureProjectionEquation<Pack> equation(mesh);
+    PressureProjectionDriver<Pack> driver(mesh, options);
+    driver.set_projection_method(equation, PressureProjectionMethod::FullOperator);
     TestScalarField pressure(mesh, "zero_full_pressure");
     VectorFieldType velocity(mesh, vec3{}, "zero_full_velocity");
     const BoundaryConditionSet conditions;
     const auto boundaries = FVM::cache_velocity_boundary_conditions<Pack>(mesh, conditions);
-    const auto result = equation.project(pressure, 0.1, 1.0, boundaries, velocity);
+    const auto result = driver.project(equation, pressure, 0.1, 1.0, boundaries, velocity);
     EXPECT_TRUE(result.linear_solve.converged);
     EXPECT_EQ(result.linear_solve.iterations, 0);
     EXPECT_DOUBLE_EQ(result.linear_solve.achieved_tolerance, 0.0);
     EXPECT_DOUBLE_EQ(result.continuity, 0.0);
     options.max_iterations = 0;
-    EXPECT_NO_THROW(equation.set_linear_solver_options(options));
-    EXPECT_THROW(equation.project(pressure, 0.1, 1.0, boundaries, velocity), std::invalid_argument);
+    EXPECT_NO_THROW(driver.set_linear_solver_options(options));
+    EXPECT_THROW(driver.project(equation, pressure, 0.1, 1.0, boundaries, velocity), std::invalid_argument);
 }
