@@ -187,7 +187,7 @@ struct TurbulenceBuoyancyContext
 };
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
-class TurbulenceSolveDriver;
+class SIMPLEFLUID_SOLVERS_EXPORT TurbulenceSolveDriver;
 
 /**
  * @brief Owns turbulence state, two scalar transport equations, and effective properties.

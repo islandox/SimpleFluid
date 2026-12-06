@@ -18,8 +18,9 @@
 namespace SimpleFluid
 {
 
-template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType> class PressureProjectionDriver;
-template<TpetraTypePack Pack> class FluidSolver;
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+class SIMPLEFLUID_SOLVERS_EXPORT PressureProjectionDriver;
+template<TpetraTypePack Pack> class SIMPLEFLUID_SOLVERS_EXPORT FluidSolver;
 
 /**
  * @brief Pressure boundary data, discrete pressure actions and physical recovery.
