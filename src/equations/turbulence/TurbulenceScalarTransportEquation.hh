@@ -15,7 +15,7 @@
 #include "geometry/MeshConcepts.hh"
 #include "FVM/TransportSystem.hh"
 #include "FVM/SteadyDiagnostics.hh"
-#include "equations/BoundaryConditions.hh"
+#include "dataclass/BoundaryConditions.hh"
 #include "equations/EquationValidation.hh"
 #include "fields/MeshFieldTraits.hh"
 #include "geometry/MeshHandle.hh"

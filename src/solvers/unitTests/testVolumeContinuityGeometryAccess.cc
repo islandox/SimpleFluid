@@ -1,7 +1,7 @@
 /** @file testVolumeContinuityGeometryAccess.cc
  * @brief Preview traversal parity, scoped geometry access and collective failure.
  */
-#include "solvers/VolumeContinuityModel.hh"
+#include "equations/VolumeContinuityModel.hh"
 #include "VolumeContinuityObservedMesh.hh"
 #include "geometry/mesh/MultiRegionMesh.hh"
 #include "geometry/PlanarALEMeshMotion.hh"

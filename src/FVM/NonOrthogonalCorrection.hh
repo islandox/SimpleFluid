@@ -19,7 +19,7 @@
 #include "FVM/details/FieldStoredNonOrthogonalDiffusion.hh"
 #include "FVM/details/OperatorDetails.hh"
 #include "utils/export_helper.hh"
-#include "equations/BoundaryConditions.hh"
+#include "dataclass/BoundaryConditions.hh"
 #include "fields/CellField.hh"
 #include "fields/TensorCellField.hh"
 #include "fields/VectorCellField.hh"

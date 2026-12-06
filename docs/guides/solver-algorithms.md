@@ -18,7 +18,7 @@ through the solver API. See [solver phase timings](solver_timings.md) for
 | Diagram | API entry point | Implementation source |
 |---|---|---|
 | Shared time/pseudo-time lifecycle | @ref SimpleFluid::FluidSolver "FluidSolver" `run()` / `step()` | `src/solvers/FluidSolver.tcc` |
-| Coupling dispatch; segregated corrector detail | @ref SimpleFluid::FluidSolver "FluidSolver" `solve_pressure_velocity_coupling()` | `src/solvers/FluidSolver.tcc`, `src/equations/PressureProjectionEquation.tcc` |
+| Coupling dispatch; segregated corrector detail | @ref SimpleFluid::FluidSolver "FluidSolver" `solve_pressure_velocity_coupling()` | `src/solvers/FluidSolver.tcc`, `src/solvers/PressureProjectionEquation.tcc` |
 | Monolithic assembly and Krylov solve | @ref SimpleFluid::CoupledPressureVelocitySolver "CoupledPressureVelocitySolver" | `src/solvers/CoupledPressureVelocitySolver.tcc` |
 | Isothermal flow and optional turbulence | @ref SimpleFluid::IncompressibleIsothermalSolver "IncompressibleIsothermalSolver" `step()` | `src/solvers/IncompressibleIsothermalSolver.tcc` |
 | Boussinesq multiphysics timestep | @ref SimpleFluid::MultiphysicsSolverCoupler "MultiphysicsSolverCoupler" `step()` (calls the referenced Boussinesq equation stages) | `src/solvers/MultiphysicsSolverCoupler.tcc` |

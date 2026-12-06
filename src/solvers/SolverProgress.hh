@@ -10,7 +10,7 @@
  */
 #pragma once
 
-#include "equations/PressureVelocityCoupling.hh"
+#include "solvers/FluidStepStatistics.hh"
 
 #include <iomanip>
 #include <ostream>

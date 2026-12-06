@@ -15,7 +15,7 @@
 #include "solvers/FieldStateTransaction.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
-#include "problems/Problem.hh"
+#include "solvers/Problem.hh"
 #include "utils/testing_environment.hh"
 
 namespace

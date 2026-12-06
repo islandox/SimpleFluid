@@ -4,7 +4,7 @@
 #pragma once
 
 #include "utils/export_helper.hh"
-#include "equations/ConvectionBoundary.hh"
+#include "dataclass/BoundaryConditions.hh"
 
 #include <concepts>
 #include <functional>

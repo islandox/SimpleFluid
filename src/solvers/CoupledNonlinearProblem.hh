@@ -6,12 +6,12 @@
 #include "utils/export_helper.hh"
 #include "FVM/BoundaryCache.hh"
 #include "dataclass/TpetraTypes.hh"
-#include "equations/BoundaryConditions.hh"
+#include "dataclass/BoundaryConditions.hh"
 #include "equations/BoussinesqModel.hh"
 #include "equations/TimeStepperOptions.hh"
 #include "equations/VolumeContinuityTarget.hh"
 #include "fields/MeshFieldTraits.hh"
-#include "solvers/NonlinearSolverOptions.hh"
+#include "dataclass/NonlinearSolverOptions.hh"
 #include "solvers/NoxNonlinearSolver.hh"
 
 #include <memory>

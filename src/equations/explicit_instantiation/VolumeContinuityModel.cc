@@ -2,7 +2,7 @@
  * @file VolumeContinuityModel.cc
  * @brief  Explicit template instantiations.
  */
-#include "solvers/VolumeContinuityModel.tcc"
+#include "equations/VolumeContinuityModel.tcc"
 
 namespace SimpleFluid
 {

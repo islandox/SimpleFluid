@@ -16,7 +16,12 @@ set(SIMPLEFLUID_EQUATION_SOURCES
     GrayDiffuseEnclosure.cc
     VentedLumpedCavityModel.cc
     LumpedInnerCavityCoupling.cc
-    explicit_instantiation/PressureProjectionEquation.cc
+    PlanarFreeSurfaceClosure.cc
+    ClosedMixtureHeadspaceClosure.cc
+    Celata2007Slip.cc
+    AlgebraicPopulationSlip.cc
+    explicit_instantiation/VolumeContinuityModel.cc
+    explicit_instantiation/PlanarALEBoundary.cc
     BubbleGasPhysics.cc
     BubbleAlgebraicSlip.cc
     BoussFiniteVapor.cc

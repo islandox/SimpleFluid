@@ -8,7 +8,7 @@
 
 #include "FVM/details/OperatorDetails.hh"
 #include "dataclass/TpetraTypes.hh"
-#include "equations/BoundaryConditions.hh"
+#include "dataclass/BoundaryConditions.hh"
 
 #include <algorithm>
 #include <cstddef>

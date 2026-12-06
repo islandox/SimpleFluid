@@ -3,7 +3,7 @@
  */
 #include "FVM/ALEControlVolumeState.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
-#include "solvers/VolumeContinuityModel.hh"
+#include "equations/VolumeContinuityModel.hh"
 #include "utils/testing_environment.hh"
 
 #include <gtest/gtest.h>

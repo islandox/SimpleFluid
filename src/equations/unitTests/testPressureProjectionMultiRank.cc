@@ -12,7 +12,7 @@
 #include <gtest/gtest.h>
 
 #include "equations/PressureProjectionEquation.hh"
-#include "equations/PressureProjectionOperator.hh"
+#include "solvers/details/PressureProjectionOperator.hh"
 #include "fields/FaceField.hh"
 #include "fields/VectorCellField.hh"
 #include "FVM/Operators.hh"

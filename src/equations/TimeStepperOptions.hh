@@ -13,11 +13,11 @@
 #include "FVM/CellGradientScheme.hh"
 #include "FVM/FaceCoefficientInterpolation.hh"
 #include "FVM/NonOrthogonalTreatment.hh"
+#include "dataclass/CoupledOperatorBackend.hh"
+#include "dataclass/NonlinearSolverOptions.hh"
+#include "dataclass/PressureVelocityCoupling.hh"
 #include "dataclass/typedefs.hh"
 #include "dataclass/vec3.hh"
-#include "equations/CoupledOperatorBackend.hh"
-#include "equations/PressureVelocityCoupling.hh"
-#include "solvers/NonlinearSolverOptions.hh"
 
 namespace SimpleFluid
 {

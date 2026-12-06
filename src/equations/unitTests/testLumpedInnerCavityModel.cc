@@ -1,4 +1,5 @@
 #include "equations/LumpedInnerCavityModel.hh"
+#include "equations/ConvectionBoundary.hh"
 
 #include <gtest/gtest.h>
 

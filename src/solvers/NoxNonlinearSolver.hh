@@ -5,7 +5,7 @@
 
 #include "utils/export_helper.hh"
 #include "dataclass/TpetraTypes.hh"
-#include "solvers/NonlinearSolverOptions.hh"
+#include "dataclass/NonlinearSolverOptions.hh"
 
 #include <cstddef>
 #include <functional>

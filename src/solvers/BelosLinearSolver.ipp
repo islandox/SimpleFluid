@@ -9,16 +9,6 @@
 namespace SimpleFluid
 {
 
-inline void LinearSolveSummary::add(const LinearSolveStatistics& statistics)
-{
-    converged = converged && statistics.converged;
-    ++solves;
-    iterations += statistics.iterations;
-    achieved_tolerance =
-        std::max(achieved_tolerance, statistics.achieved_tolerance);
-}
-
-
 template <TpetraTypePack Pack>
 void BelosLinearSolver<Pack>::validate_options(const LinearSolverOptions& options)
 {

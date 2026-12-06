@@ -14,7 +14,7 @@
 #include "geometry/MeshTraverse.hh"
 
 #include "FVM/FaceCoefficientInterpolation.hh"
-#include "equations/BoundaryConditions.hh"
+#include "dataclass/BoundaryConditions.hh"
 #include "geometry/MeshUtils.hh"
 #include "utils/details/Binary64Arithmetic.hh"
 

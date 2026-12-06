@@ -4,7 +4,7 @@
 #pragma once
 
 #include "FVM/AssemblyCallbacks.hh"
-#include "FVM/NonOrthogonalConvergenceOptions.hh"
+#include "solvers/NonOrthogonalConvergenceOptions.hh"
 #include "FVM/NonOrthogonalTreatment.hh"
 #include "fields/FieldStored.hh"
 #include "geometry/MeshConcepts.hh"

@@ -12,6 +12,7 @@
 #pragma once
 
 #include "geometry/MeshConcepts.hh"
+#include "solvers/FluidStepStatistics.hh"
 #include "solvers/SteadyStateSearch.hh"
 
 #include <Teuchos_CommHelpers.hpp>

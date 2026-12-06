@@ -4,7 +4,7 @@
 #pragma once
 
 #include "FVM/details/OperatorDetails.hh"
-#include "equations/BoundaryConditions.hh"
+#include "dataclass/BoundaryConditions.hh"
 #include "equations/CollectiveValidation.hh"
 
 #include <Kokkos_Core.hpp>

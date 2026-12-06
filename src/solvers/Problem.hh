@@ -11,12 +11,13 @@
 
 #pragma once
 
-#include "equations/BoundaryConditions.hh"
+#include "dataclass/BoundaryConditions.hh"
+#include "dataclass/LinearSolverOptions.hh"
 #include "equations/TimeStepperOptions.hh"
-#include "fields/FieldStored.hh"
 #include "fields/FieldConcepts.hh"
+#include "fields/FieldStored.hh"
 #include "geometry/MeshHandle.hh"
-#include "solvers/BelosLinearSolver.hh"
+#include "solvers/AssembledEquation.hh"
 
 #include <memory>
 #include <stdexcept>
@@ -210,8 +211,7 @@ public:
     auto& assemble(const std::string& equation_name,
                    const std::string& assembled_name)
     {
-        auto assembled =
-            object<EquationType>(equation_name).assemble(d_linear_options);
+        auto assembled = assemble_registered(object<EquationType>(equation_name), d_linear_options);
         using AssembledType = decltype(assembled);
         return emplace_object<AssembledType>(
             assembled_name, std::move(assembled));
@@ -234,6 +234,19 @@ public:
     }
 
 private:
+    template<FieldType Field, TpetraTypePack EquationPack>
+    static auto assemble_registered(const Equation<Field, EquationPack>& equation, const LinearSolverOptions& options)
+    {
+        return assemble_equation(equation, options);
+    }
+
+    template<class EquationType>
+        requires requires(EquationType& equation, LinearSolverOptions& options) { equation.assemble(options); }
+    static auto assemble_registered(EquationType& equation, LinearSolverOptions& options)
+    {
+        return equation.assemble(options);
+    }
+
     /** @brief Type-erased registry entry with exact runtime type metadata. */
     struct ObjectEntry
     {

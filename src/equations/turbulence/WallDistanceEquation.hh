@@ -17,7 +17,7 @@
 #include "dataclass/typedefs.hh"
 #include "fields/MeshFieldTraits.hh"
 #include "geometry/MeshHandle.hh"
-#include "solvers/BelosLinearSolver.hh"
+#include "dataclass/LinearSolverOptions.hh"
 
 namespace SimpleFluid
 {

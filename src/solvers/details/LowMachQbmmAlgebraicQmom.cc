@@ -1,12 +1,13 @@
 #include "solvers/details/LowMachQbmmAlgebraicSlip.hh"
 
 #include "equations/CollectiveValidation.hh"
+#include "equations/details/AlgebraicPopulationSlip.hh"
+#include "equations/details/Celata2007Slip.hh"
 #include "solvers/details/LowMachQbmmCelata2007Slip.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
 #include "utils/details/Binary64Arithmetic.hh"
 
 #include <cmath>
-#include <stdexcept>
 
 namespace SimpleFluid::Reacting
 {
@@ -21,87 +22,14 @@ bool positive(double value)
 {
     return std::isfinite(value) && value > 0.;
 }
-
-void validate_liquid(const AlgebraicQbmmLiquidProperties& liquid, AlgebraicBubbleSlipModel model)
-{
-    if (const auto* value = std::get_if<double>(&liquid.mu_l))
-        require(positive(*value), "Algebraic QMOM slip needs positive finite liquid viscosity.");
-    else
-        require(bool(std::get<1>(liquid.mu_l)), "Algebraic QMOM slip needs a liquid viscosity evaluator.");
-
-    require(liquid.sigma || !algebraic_slip_detail::needs_surface_tension(model),
-        "This algebraic QMOM slip model needs surface tension.");
-    if (!liquid.sigma)
-        return;
-    if (const auto* value = std::get_if<double>(&*liquid.sigma))
-        require(positive(*value), "Algebraic QMOM slip needs positive finite surface tension.");
-    else
-    {
-        const auto& law = std::get<1>(*liquid.sigma);
-        require(law && !law->identically_zero, "Algebraic QMOM slip needs a positive surface-tension provider.");
-    }
-}
-
-AlgebraicSlipEvaluation evaluate_qbmm(const QbmmNodeSlipInput& input, const SpeciesCatalog& catalog,
-    const AlgebraicQbmmLiquidProperties& liquid, const AlgebraicSlipOptions& options, double rho_g)
-{
-    require(positive(input.temperature_K), "Algebraic QMOM slip needs positive finite gas temperature.");
-    const double rho_l = celata2007_detail::liquid_density(input, catalog);
-    const auto* constant_viscosity = std::get_if<double>(&liquid.mu_l);
-    const double mu_l = constant_viscosity ? *constant_viscosity : std::get<1>(liquid.mu_l)(input);
-    std::optional<double> sigma;
-    if (liquid.sigma)
-    {
-        const auto* constant_tension = std::get_if<double>(&*liquid.sigma);
-        sigma = constant_tension ? *constant_tension
-                                 : std::get<1>(*liquid.sigma)->evaluate(input.temperature_K).sigma_N_per_m;
-    }
-    return evaluate_algebraic_bubble_slip(
-        input.diameter_m * .5, rho_l, rho_g, mu_l, sigma, input.gas_volume_fraction, options);
-}
 } // namespace
-
-AlgebraicSlipEvaluation evaluate_algebraic_qbmm_node_slip(const QbmmNodeSlipInput& input, const SpeciesCatalog& catalog,
-    const AlgebraicQbmmLiquidProperties& liquid, const AlgebraicSlipOptions& options)
-{
-    algebraic_slip_detail::validate_options(options);
-    validate_liquid(liquid, options.model);
-    return evaluate_qbmm(input, catalog, liquid, options, celata2007_detail::qbmm_atom_density(input));
-}
-
-std::shared_ptr<const QbmmNodeSlipLaw> make_algebraic_qbmm_node_slip_law(std::shared_ptr<const SpeciesCatalog> catalog,
-    AlgebraicQbmmLiquidProperties liquid, AlgebraicSlipOptions options, std::string identity, std::uint64_t revision,
-    bool bind_body_acceleration)
-{
-    require(bool(catalog), "Algebraic QMOM node slip needs a catalog.");
-    algebraic_slip_detail::validate_options(options);
-    validate_liquid(liquid, options.model);
-    const auto gate = options.gravity_m_per_s2 == vec3<double>{} ? QbmmApplicabilityGate::ReportOnly : options.gate;
-    QbmmLawMetadata metadata{std::move(identity), revision, QbmmLawKind::NodeSlip,
-        "Algebraic terminal rise of a spherical atom using SI liquid properties and total gas volume fraction", "m/s",
-        gate, true, {}};
-    if (options.model == AlgebraicBubbleSlipModel::Celata2007)
-        metadata.ranges.push_back({QbmmRangeVariable::DiameterM, .5e-3, 4.e-3, {}});
-    validate_qbmm_law_metadata(metadata, catalog->species().size());
-    const auto acceleration = bind_body_acceleration ? std::optional{options.gravity_m_per_s2} : std::nullopt;
-    return std::make_shared<const QbmmNodeSlipLaw>(QbmmNodeSlipLaw{std::move(metadata),
-        [catalog = std::move(catalog), liquid = std::move(liquid), options, acceleration](
-            const QbmmNodeSlipInput& input)
-        {
-            require(!acceleration || input.body_acceleration_m_per_s2 == acceleration,
-                "Algebraic QMOM node input disagrees with its bound body acceleration.");
-            const auto result = evaluate_algebraic_qbmm_node_slip(input, *catalog, liquid, options);
-            return std::array{result.velocity.x, result.velocity.y, result.velocity.z};
-        },
-        acceleration});
-}
 
 AlgebraicSlipEvaluation evaluate_algebraic_qbmm_family_slip(const Flow::CellState& cell, std::size_t phase,
     const Flow::Options& flow_options, double bulk_volume_m3, const AlgebraicQbmmLiquidProperties& liquid,
     const AlgebraicSlipOptions& options, AlgebraicFamilyRadiusMode radius_mode)
 {
     algebraic_slip_detail::validate_options(options);
-    validate_liquid(liquid, options.model);
+    algebraic_slip_detail::validate_liquid(liquid, options.model);
     require(positive(bulk_volume_m3) && phase < cell.phases.size() &&
                 flow_options.qbmm_families.size() == cell.phases.size() &&
                 flow_options.phase_roles.size() == cell.phases.size() && flow_options.qbmm_families[phase] &&
@@ -183,7 +111,7 @@ AlgebraicSlipEvaluation evaluate_algebraic_qbmm_family_slip(const Flow::CellStat
         binary64::product({gas_volume.value()}, bulk_volume_m3), geometry.number_density, geometry.area_density,
         *gas_concentration, std::span<const double>(*concentration), carrier.temperature, family.fingerprint(),
         catalog.fingerprint(), family.population(), {}};
-    return evaluate_qbmm(input, catalog, liquid, options, rho_g);
+    return algebraic_slip_detail::evaluate_qbmm(input, catalog, liquid, options, rho_g);
 }
 
 std::vector<AlgebraicSlipEvaluation> populate_algebraic_qbmm_family_drift(const Flow::Mesh& mesh, Flow::State& state,
@@ -199,7 +127,7 @@ std::vector<AlgebraicSlipEvaluation> populate_algebraic_qbmm_family_drift(const 
         [&]
         {
             const auto execution = acquire_mesh_execution(mesh);
-            validate_liquid(liquid, options.model);
+            algebraic_slip_detail::validate_liquid(liquid, options.model);
             require(state.cells.size() == mesh.num_owned_cells() &&
                         flow_options.qbmm_model.velocity == QbmmModelOptions::Velocity::SuppliedPhaseSlip &&
                         phase < flow_options.qbmm_families.size() && flow_options.qbmm_families[phase],

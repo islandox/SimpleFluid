@@ -1,4 +1,5 @@
 #include "equations/LumpedInnerCavityCoupling.hh"
+#include "equations/ConvectionBoundary.hh"
 
 #include <iomanip>
 #include <limits>

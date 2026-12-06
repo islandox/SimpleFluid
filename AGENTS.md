@@ -31,7 +31,8 @@ Tpetra, and MPI. Google Test supplies unit tests.
 | `src/fields` | Mesh-aware field storage and transfer |
 | `src/FVM` | Reconstruction, fluxes, and discrete operators |
 | `src/MoM`, `src/MoM/quadratures` | QBMM/EQMOM populations and the quadrature, inversion, and measure core |
-| `src/equations`, `src/solvers` | Physical equations, time integration, and coupling |
+| `src/equations` | Equation specifications, physical closures, and ALE boundary and continuity models |
+| `src/solvers` | Equation assembly, linear and nonlinear solves, time integration, and coupled transactions |
 | `src/materials` | Material interfaces and optional water properties |
 | `src/*/unitTests` | Component tests and their CMake registration |
 | `src/examples`, `src/benchmarks` | Applications, verification workloads, and benchmarks |
@@ -43,6 +44,13 @@ Keep dependencies directed from applications toward lower-level components.
 Use existing `simplefluid_` CMake helpers and component targets; see
 [cmake/README.md](cmake/README.md). Register new sources and explicit
 instantiations in the owning target.
+
+Boundary and solver-option value types live in `dataclass/`. Keep production
+FVM independent of `equations/` and `solvers/`, including implementation
+fragments and relative includes. Generic
+equation descriptions live in `equations/Equation.hh`. Assembly and the
+problem registry are entered through `solvers/AssembledEquation.hh` and
+`solvers/Problem.hh`.
 
 ## Build and focused tests
 

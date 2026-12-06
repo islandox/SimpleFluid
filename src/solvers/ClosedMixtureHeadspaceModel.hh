@@ -2,9 +2,8 @@
  * @brief Isothermal composition-aware headspace closure with an explicit supplied gas EOS.
  */
 #pragma once
+#include "equations/PlanarFreeSurfaceClosure.hh"
 #include "equations/ReactingThermodynamics.hh"
-#include "solvers/PlanarFreeSurfaceModel.hh"
-#include "utils/CompensatedSum.hh"
 
 namespace SimpleFluid
 {
@@ -38,15 +37,8 @@ public:
     [[nodiscard]] const GasMolesBySpecies& accumulatedEscapedMoles() const noexcept;
 
 private:
-    using AmountSums = std::map<std::string, detail::CompensatedSum<long double>>;
-    struct InventoryCandidate
-    {
-        GasMolesBySpecies moles, escaped;
-        AmountSums amount_sums, escape_sums;
-    };
-    SIMPLEFLUID_SOLVERS_LOCAL InventoryCandidate prospective(const GasMolesBySpecies& escaped) const;
-    SIMPLEFLUID_SOLVERS_LOCAL HeadspaceState recover(real_t volume, real_t temperature,
-        const GasMolesBySpecies& amounts) const;
+    using AmountSums = GasMoleSums;
+
     std::shared_ptr<const Reacting::MixtureThermodynamics> d_thermodynamics;
     GasMolesBySpecies d_moles, d_escaped, d_empty_vent;
     AmountSums d_amount_sums, d_escape_sums;

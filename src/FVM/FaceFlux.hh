@@ -15,7 +15,7 @@
 #include "utils/export_helper.hh"
 
 #include "FVM/ALEControlVolumeState.hh"
-#include "equations/BoundaryConditions.hh"
+#include "dataclass/BoundaryConditions.hh"
 #include "fields/CellField.hh"
 #include "fields/FaceField.hh"
 #include "fields/VectorCellField.hh"

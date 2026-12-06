@@ -18,7 +18,7 @@
 #include "FVM/GaussLinearGradientCache.hh"
 #include "FVM/details/FieldStoredCellOperators.hh"
 #include "FVM/details/OperatorDetails.hh"
-#include "equations/BoundaryConditions.hh"
+#include "dataclass/BoundaryConditions.hh"
 #include "fields/CellField.hh"
 #include "fields/FaceField.hh"
 #include "fields/TensorCellField.hh"

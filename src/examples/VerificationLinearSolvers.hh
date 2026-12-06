@@ -3,7 +3,7 @@
  */
 #pragma once
 
-#include "solvers/BelosLinearSolver.hh"
+#include "dataclass/LinearSolverOptions.hh"
 
 #include <filesystem>
 #include <fstream>

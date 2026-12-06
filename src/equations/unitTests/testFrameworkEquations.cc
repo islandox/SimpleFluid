@@ -12,11 +12,12 @@
 #include <gtest/gtest.h>
 
 #include "FVM/DiffusionSystem.hh"
-#include "equations/CoupledEquation.hh"
 #include "equations/Equation.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
-#include "problems/Problem.hh"
+#include "solvers/AssembledEquation.hh"
+#include "solvers/CoupledEquation.hh"
+#include "solvers/Problem.hh"
 #include "utils/testing_environment.hh"
 
 #include <array>
@@ -164,7 +165,7 @@ TEST(FrameworkEquationTest, SolvesScalarDiffusionOnCartesianHandle)
             return batch_id == 1 ? 1.0 : 0.0;
         });
 
-    auto assembled = equation.assemble();
+    auto assembled = SimpleFluid::assemble_equation(equation);
     ASSERT_TRUE(assembled.solve());
     EXPECT_NEAR(temperature->value(0), 0.25, 1.0e-12);
     EXPECT_NEAR(temperature->value(1), 0.75, 1.0e-12);
@@ -184,7 +185,7 @@ TEST(FrameworkEquationTest, MatchesExistingDiffusionAssembly)
     ScalarEquation equation(field);
     equation.add_lhs(
         SimpleFluid::FVM::DiffusionOperator<Pack>{2.0});
-    auto generic = equation.assemble();
+    auto generic = SimpleFluid::assemble_equation(equation);
 
     auto existing = SimpleFluid::FVM::diffusion_system<Pack>(
         *source_mesh,
@@ -227,7 +228,7 @@ TEST(FrameworkEquationTest, AccumulatesMultipleDiffusionTermsAtBoundaries)
     combined.add_lhs(SimpleFluid::FVM::DiffusionOperator<Pack>{2.0});
     set_nonzero_boundary_providers(combined);
 
-    expect_systems_equal(split.assemble(), combined.assemble());
+    expect_systems_equal(SimpleFluid::assemble_equation(split), SimpleFluid::assemble_equation(combined));
 }
 
 /** @brief Verifies every additive convection term reaches boundary assembly. */
@@ -256,7 +257,7 @@ TEST(FrameworkEquationTest, AccumulatesMultipleConvectionTermsAtBoundaries)
             [sign](int) { return sign * 2.0; }});
         set_nonzero_boundary_providers(combined);
 
-        expect_systems_equal(split.assemble(), combined.assemble());
+        expect_systems_equal(SimpleFluid::assemble_equation(split), SimpleFluid::assemble_equation(combined));
     }
 }
 
@@ -276,7 +277,7 @@ TEST(FrameworkEquationTest, SolvesVectorTransientEquation)
                 return static_cast<double>(component + 1);
             }});
 
-    auto assembled = equation.assemble();
+    auto assembled = SimpleFluid::assemble_equation(equation);
     ASSERT_TRUE(assembled.solve());
     const auto result = velocity->value(0);
     EXPECT_NEAR(result.x, 1.0, 1.0e-12);
@@ -303,10 +304,37 @@ TEST(FrameworkEquationTest, ProblemAssemblesAndSolvesNamedEquation)
 
     using Assembled =
         SimpleFluid::AssembledEquation<ScalarStored, Pack>;
-    problem.assemble<ScalarEquation>(
+    auto& assembled = problem.assemble<ScalarEquation>(
         "temperature_equation", "temperature_system");
+    EXPECT_EQ(&assembled.solution(), &field);
     EXPECT_TRUE(problem.solve<Assembled>("temperature_system"));
     EXPECT_DOUBLE_EQ(field.value(0), 4.0);
+}
+
+TEST(FrameworkEquationTest, ProblemAssemblesRegisteredCustomEquation)
+{
+    struct CustomEquation
+    {
+        struct System
+        {
+            bool solve() const { return max_iterations == 7; }
+
+            int max_iterations;
+        };
+
+        System assemble(const SimpleFluid::LinearSolverOptions& options) const
+        {
+            return {options.max_iterations};
+        }
+    };
+
+    SimpleFluid::Problem<Pack> problem(make_cartesian_handle());
+    problem.linear_options().max_iterations = 7;
+    problem.add_equation("custom_equation", CustomEquation{});
+    auto& assembled = problem.assemble<CustomEquation>("custom_equation", "custom_system");
+    EXPECT_EQ(assembled.max_iterations, 7);
+    EXPECT_EQ(&assembled, &problem.object<CustomEquation::System>("custom_system"));
+    EXPECT_TRUE(problem.solve<CustomEquation::System>("custom_system"));
 }
 
 /** @brief Verifies structural validation of coupled equation blocks. */
@@ -334,15 +362,15 @@ TEST(FrameworkEquationTest, ValidatesCoupledBlockStructure)
         [scalar_equation]
         {
             return SimpleFluid::make_assembled_equation_model<
-                decltype(scalar_equation.assemble()), Pack>(
-                    scalar_equation.assemble());
+                decltype(SimpleFluid::assemble_equation(scalar_equation)), Pack>(
+                    SimpleFluid::assemble_equation(scalar_equation));
         });
     coupled.add_diagonal(
         [vector_equation]
         {
             return SimpleFluid::make_assembled_equation_model<
-                decltype(vector_equation.assemble()), Pack>(
-                    vector_equation.assemble());
+                decltype(SimpleFluid::assemble_equation(vector_equation)), Pack>(
+                    SimpleFluid::assemble_equation(vector_equation));
         });
 
     auto assembled = coupled.assemble();
@@ -384,8 +412,8 @@ TEST(FrameworkEquationTest, DispatchesCustomCoupledBackend)
         [scalar_equation]
         {
             return SimpleFluid::make_assembled_equation_model<
-                decltype(scalar_equation.assemble()), Pack>(
-                    scalar_equation.assemble());
+                decltype(SimpleFluid::assemble_equation(scalar_equation)), Pack>(
+                    SimpleFluid::assemble_equation(scalar_equation));
         });
     EXPECT_THROW(
         coupled.add_off_diagonal({1, 0, off_diagonal}).assemble(),
@@ -398,8 +426,8 @@ TEST(FrameworkEquationTest, DispatchesCustomCoupledBackend)
             [scalar_equation]
             {
                 return SimpleFluid::make_assembled_equation_model<
-                    decltype(scalar_equation.assemble()), Pack>(
-                        scalar_equation.assemble());
+                    decltype(SimpleFluid::assemble_equation(scalar_equation)), Pack>(
+                        SimpleFluid::assemble_equation(scalar_equation));
             });
     }
     two_block.add_off_diagonal({0, 1, off_diagonal});
@@ -460,18 +488,18 @@ TEST(FrameworkEquationTest, RejectsTermsOnWrongSideAndRobinBoundaries)
     source_on_lhs.add_lhs(
         SimpleFluid::FVM::SourceOperator<Pack>{
             [](int, size_t) { return 1.0; }});
-    EXPECT_THROW(source_on_lhs.assemble(), std::invalid_argument);
+    EXPECT_THROW(SimpleFluid::assemble_equation(source_on_lhs), std::invalid_argument);
 
     ScalarEquation transient_on_rhs(make_field());
     transient_on_rhs.add_rhs(
         SimpleFluid::FVM::TransientOperator<Pack>{
             1.0, [](int, size_t) { return 1.0; }});
-    EXPECT_THROW(transient_on_rhs.assemble(), std::invalid_argument);
+    EXPECT_THROW(SimpleFluid::assemble_equation(transient_on_rhs), std::invalid_argument);
 
     ScalarEquation coupling(make_field());
     coupling.add_lhs(
         SimpleFluid::FVM::GradientOperator{"pressure"});
-    EXPECT_THROW(coupling.assemble(), std::logic_error);
+    EXPECT_THROW(SimpleFluid::assemble_equation(coupling), std::logic_error);
 
     ScalarEquation robin(make_field());
     robin.add_lhs(
@@ -479,5 +507,5 @@ TEST(FrameworkEquationTest, RejectsTermsOnWrongSideAndRobinBoundaries)
     robin.set_boundary_providers(
         [](int) { return SimpleFluid::BoundaryConditionType::Robin; },
         [](int, size_t, size_t) { return 0.0; });
-    EXPECT_THROW(robin.assemble(), std::runtime_error);
+    EXPECT_THROW(SimpleFluid::assemble_equation(robin), std::runtime_error);
 }

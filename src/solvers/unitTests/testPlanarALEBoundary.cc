@@ -7,8 +7,8 @@
 
 #include "FVM/FaceFlux.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
-#include "solvers/PlanarALEBoundary.hh"
-#include "solvers/VolumeContinuityModel.hh"
+#include "equations/PlanarALEBoundary.hh"
+#include "equations/VolumeContinuityModel.hh"
 #include "utils/testing_environment.hh"
 
 #include <Teuchos_CommHelpers.hpp>

@@ -3,7 +3,7 @@
  */
 #pragma once
 
-#include "dataclass/typedefs.hh"
+#include "dataclass/BoundaryConditions.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -11,45 +11,10 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
-#include <unordered_map>
 #include <vector>
 
 namespace SimpleFluid
 {
-
-enum class ConvectionCorrelation
-{
-    Constant,
-    ChurchillChuVerticalPlate,
-    ChurchillBernsteinCylinder
-};
-
-/**
- * @brief Exterior heat loss q_out = h (T_surface - T_ambient).
- *
- * Ambient properties are caller-supplied film-temperature values, distinct
- * from the material inside the modeled domain. Correlations return a mean
- * coefficient, used facewise with the specified full height or diameter.
- * No material-property law, geometry inference, or mixed-convection blend
- * is implied. See docs/modeling/exterior_convection.md for applicability.
- */
-struct ConvectionBoundary
-{
-    ConvectionCorrelation correlation = ConvectionCorrelation::Constant;
-    real_t ambient_temperature = 300.0;      ///< K
-    real_t heat_transfer_coefficient = 0.0;  ///< Constant h, W/(m^2 K)
-    real_t characteristic_length = 1.0;      ///< Plate height or cylinder diameter, m
-    real_t fluid_thermal_conductivity = 0.0; ///< Exterior fluid k, W/(m K)
-    real_t kinematic_viscosity = 0.0;        ///< Exterior fluid nu, m^2/s
-    real_t thermal_diffusivity = 0.0;        ///< Exterior fluid alpha, m^2/s
-    real_t thermal_expansion = 0.0;          ///< Exterior fluid beta, 1/K
-    real_t gravity = 9.80665;                ///< Magnitude, m/s^2
-    real_t free_stream_speed = 0.0;          ///< Crossflow speed, m/s
-
-    bool operator==(const ConvectionBoundary&) const = default;
-};
-
-using ConvectionBoundaryMap = std::unordered_map<std::string, ConvectionBoundary>;
 
 namespace convection_detail
 {
