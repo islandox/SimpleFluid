@@ -3,8 +3,8 @@
  */
 #pragma once
 
-#include "equations/EqmomCapillaryThermodynamics.hh"
-#include "equations/QbmmPopulationSchema.hh"
+#include "MoM/EqmomCapillaryThermodynamics.hh"
+#include "MoM/QbmmPopulationSchema.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 
 #include <string_view>

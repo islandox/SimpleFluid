@@ -9,8 +9,8 @@
 
 #include "equations/BoussinesqEqmomOptions.hh"
 #include "equations/details/BoussinesqEqmomReduction.hh"
-#include "equations/details/EqmomPopulationStepper.hh"
-#include "equations/details/EqmomNodePreview.hh"
+#include "MoM/details/EqmomPopulationStepper.hh"
+#include "MoM/details/EqmomNodePreview.hh"
 #include "solvers/details/ALESpeciesSnapshot.hh"
 #include "solvers/details/ALESpeciesVisit.hh"
 #include "solvers/details/LowMachEqmomFacade.hh"

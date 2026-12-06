@@ -2,8 +2,8 @@
  * @brief Private validation of native QBMM phase bindings and canonical stock.
  */
 #pragma once
-#include "equations/QbmmBulkGasPool.hh"
-#include "equations/details/QbmmArithmetic.hh"
+#include "MoM/QbmmBulkGasPool.hh"
+#include "MoM/quadratures/details/QbmmArithmetic.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 #include "solvers/details/LowMachQbmmExplicitTransport.hh"
 #include "solvers/details/LowMachSourceStage.hh"

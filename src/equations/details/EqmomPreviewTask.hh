@@ -1,6 +1,6 @@
 #pragma once
 
-#include "equations/details/EqmomPopulationStepper.hh"
+#include "MoM/details/EqmomPopulationStepper.hh"
 #include "equations/details/PreparedEqmomEvents.hh"
 
 namespace SimpleFluid::Reacting::eqmom_source_detail

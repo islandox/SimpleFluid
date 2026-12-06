@@ -3,7 +3,7 @@
 #include "FVM/ALEControlVolumeState.hh"
 #include "equations/CollectiveValidation.hh"
 #include "equations/details/BoussinesqEqmomGeometry.hh"
-#include "equations/details/EqmomBetaReductionApply.hh"
+#include "MoM/quadratures/details/EqmomBetaReductionApply.hh"
 #include "geometry/GeometryExecutionGuard.hh"
 #include "solvers/details/LowMachQbmmArithmetic.hh"
 #include "utils/CompensatedSum.hh"

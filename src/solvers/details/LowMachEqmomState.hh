@@ -3,7 +3,7 @@
  */
 #pragma once
 
-#include "equations/EqmomCapillaryThermodynamics.hh"
+#include "MoM/EqmomCapillaryThermodynamics.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 #include "utils/CompensatedSum.hh"
 

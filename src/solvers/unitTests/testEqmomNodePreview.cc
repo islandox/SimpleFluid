@@ -1,4 +1,4 @@
-#include "equations/details/EqmomNodePreview.hh"
+#include "MoM/details/EqmomNodePreview.hh"
 
 #include <Teuchos_DefaultMpiComm.hpp>
 #include <gtest/gtest.h>

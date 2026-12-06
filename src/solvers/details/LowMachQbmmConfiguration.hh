@@ -3,7 +3,7 @@
  */
 #pragma once
 
-#include "equations/QbmmBulkGasPool.hh"
+#include "MoM/QbmmBulkGasPool.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "utils/export_helper.hh"
 #include <cstddef>

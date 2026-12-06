@@ -2,7 +2,7 @@
  * @brief One positive backward-Euler map and stored-operator checks for a complete native QBMM family.
  */
 #pragma once
-#include "equations/details/QbmmArithmetic.hh"
+#include "MoM/quadratures/details/QbmmArithmetic.hh"
 #include "solvers/details/LowMachQbmmArithmetic.hh"
 #include "solvers/details/LowMachQbmmBudget.hh"
 #include "solvers/details/LowMachTransportConsistency.hh"

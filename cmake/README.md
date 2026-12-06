@@ -226,6 +226,7 @@ IPO use it for compressed Debug IPO links as well.
 | `MESH` | Mesh archive sources |
 | `IO`, `PARALLEL` | Their sources inside the mesh archive; then `MESH` |
 | `FIELDS`, `FVM` | Remaining sources in those components |
+| `MOM` | Moment-method sources inside the solver DSO, then `EQUATIONS`, then `SOLVERS` |
 | `EQUATIONS` | Equation sources inside the solver DSO; then `SOLVERS` |
 | `SOLVERS` | Remaining solver sources |
 | `NOX` | The `NoxNonlinearSolver.cc` adapter, including its disabled-feature fallback; then `SOLVERS` |
@@ -236,6 +237,10 @@ IPO use it for compressed Debug IPO links as well.
 
 The `PLIC`, `SWEPT_VOLUME`, and `EXPERIMENTAL_VOF` cache entries are reserved
 for the VoF branches; this branch has no compiled sources in those scopes.
+
+`SimpleFluid::MoM` and `SimpleFluid::Equations` both link through
+`SimpleFluidSolvers`. MoM tests use the standard test helpers and are emitted
+under `bin/unitTests/MoM`.
 
 The first non-`INHERIT` setting wins: explicit source module, its fallback
 component from the table, target module, then global. Tests that compile a

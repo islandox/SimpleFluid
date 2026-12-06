@@ -3,7 +3,7 @@
  */
 #pragma once
 
-#include "equations/QbmmLawInputs.hh"
+#include "MoM/QbmmLawInputs.hh"
 #include "solvers/details/LowMachQbmmExplicitTransport.hh"
 #include "solvers/details/LowMachQbmmState.hh"
 #include "utils/CompensatedSum.hh"

@@ -2,7 +2,7 @@
 
 #include "FVM/ALEControlVolumeState.hh"
 #include "equations/CollectiveValidation.hh"
-#include "equations/details/QbmmArithmetic.hh"
+#include "MoM/quadratures/details/QbmmArithmetic.hh"
 #include "geometry/GeometryExecutionGuard.hh"
 #include "solvers/details/LowMachQbmmCapillaryRecovery.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"

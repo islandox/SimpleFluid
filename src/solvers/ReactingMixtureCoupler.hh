@@ -3,7 +3,7 @@
  */
 #pragma once
 #include "equations/BubblePopulationKinetics.hh"
-#include "equations/QbmmPopulationEvents.hh"
+#include "MoM/QbmmPopulationEvents.hh"
 #include "equations/ReactionMechanism.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 #include "solvers/MixtureFaceTransport.hh"

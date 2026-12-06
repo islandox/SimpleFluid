@@ -44,13 +44,13 @@ set(SIMPLEFLUID_SOLVER_SOURCES
     SteadyStateSearch.cc
 )
 
-# Keep equations and solvers in one physical DSO to preserve cross-layer type
-# identity. The FVM DSO below it now supplies the canonical Kokkos runtime
+# Keep MoM, equations, and solvers in one physical DSO to preserve cross-layer
+# type identity. The FVM DSO below it supplies the canonical Kokkos runtime
 # bridge on ELF when Trilinos is static; the version map localizes the other
-# embedded vendor implementations. The logical equation and solver targets
-# remain separate.
+# embedded vendor implementations.
 add_library(SimpleFluidSolvers SHARED
     ${SIMPLEFLUID_EQUATION_SOURCES}
+    ${SIMPLEFLUID_MOM_SOURCES}
     ${SIMPLEFLUID_SOLVER_SOURCES}
 )
 add_library(SimpleFluid::Solvers ALIAS SimpleFluidSolvers)

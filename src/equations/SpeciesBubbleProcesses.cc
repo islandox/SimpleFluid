@@ -1,6 +1,6 @@
 #include "equations/SpeciesBubbleProcesses.hh"
 
-#include "equations/details/ImplicitPopulationFilm.hh"
+#include "MoM/details/ImplicitPopulationFilm.hh"
 
 #include <algorithm>
 #include <cmath>

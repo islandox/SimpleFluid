@@ -12,6 +12,11 @@ SimpleFluid provides:
 
 ## Documentation
 
+The moment-method sources and tests live in `src/MoM`, with quadrature and
+inversion under `src/MoM/quadratures`. Downstream CMake targets can link
+`SimpleFluid::MoM` through the shared solver library. See the
+[QBMM/EQMOM kernel contract](docs/architecture/qbmm_kernel.md).
+
 For deep-dive architectural and modeling details, refer to the documentation:
 
 | Category | Description |

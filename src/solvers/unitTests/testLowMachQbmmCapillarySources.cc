@@ -1,5 +1,5 @@
 /** Native controller capillary sources checked against independent closed-cell thermodynamics. */
-#include "equations/QbmmLawInputs.hh"
+#include "MoM/QbmmLawInputs.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "utils/testing_environment.hh"

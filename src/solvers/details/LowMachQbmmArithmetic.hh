@@ -1,6 +1,6 @@
 #pragma once
 
-#include "equations/details/QbmmArithmetic.hh"
+#include "MoM/quadratures/details/QbmmArithmetic.hh"
 
 #include <bit>
 

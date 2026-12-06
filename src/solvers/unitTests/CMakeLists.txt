@@ -13,7 +13,7 @@ list(FILTER TEST_SOURCES EXCLUDE REGEX
      ".*/testDICPreconditionerMultiRank\\.cc$")
 list(FILTER TEST_SOURCES EXCLUDE REGEX ".*/testEqmomNodePreview[.]cc$")
 if(MPI_CXX_FOUND)
-  add_executable(testEqmomNodePreview testEqmomNodePreview.cc ../../equations/details/EqmomNodePreview.cc)
+  add_executable(testEqmomNodePreview testEqmomNodePreview.cc ../../MoM/details/EqmomNodePreview.cc)
   target_link_libraries(testEqmomNodePreview PRIVATE SimpleFluid::Solvers GTest::gtest Threads::Threads)
   simplefluid_configure_test_executable(testEqmomNodePreview)
   foreach(ranks IN ITEMS 2 4)
@@ -45,9 +45,9 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
   if(TEST_NAME STREQUAL "testLowMachEqmomTransport")
     # The private transport sources call the same image-local EQMOM recovery as the solver.
     target_sources(${TEST_NAME} PRIVATE
-      ../../equations/EqmomBetaReduction.cc
-      ../../equations/EqmomInversion.cc
-      ../../equations/details/EqmomCenteredInversion.cc
+      ../../MoM/quadratures/EqmomBetaReduction.cc
+      ../../MoM/quadratures/EqmomInversion.cc
+      ../../MoM/quadratures/details/EqmomCenteredInversion.cc
       ../details/LowMachEqmomState.cc
       ../details/LowMachEqmomMass.cc
       ../details/LowMachEqmomImplicitTransport.cc

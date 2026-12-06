@@ -1,5 +1,5 @@
 /** Source-free native capillary pressure, material transport, and configuration boundaries. */
-#include "equations/QbmmBulkGasPool.hh"
+#include "MoM/QbmmBulkGasPool.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "utils/testing_environment.hh"
