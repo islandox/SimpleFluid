@@ -3,13 +3,16 @@
  */
 #include <gtest/gtest.h>
 #include "materials/MaterialProvider.hh"
+#include "materials/SharedMaterialProvider.hh"
 
 #include <atomic>
 #include <cstring>
+#include <memory>
 
 namespace
 {
 using Provider = SimpleFluid::MaterialProvider;
+using SharedProvider = SimpleFluid::SharedMaterialProvider;
 using Input = Provider::Input;
 using Properties = Provider::Properties;
 
@@ -69,6 +72,20 @@ sf_material_provider descriptor(const Context& context, size_t composition_count
     return {SF_MATERIAL_ABI_VERSION_1, sizeof(sf_material_provider), "test material", composition_count,
         SF_MATERIAL_CAP_AFFINE_DENSITY_TEMPERATURE | SF_MATERIAL_CAP_CONSTANT_CP_MU_K, &context, evaluate};
 }
+
+struct Owner
+{
+    std::shared_ptr<const int> module;
+    std::string name;
+    Context context{};
+
+    sf_material_provider descriptor() const
+    {
+        auto result = ::descriptor(context, 2);
+        result.name = name.c_str();
+        return result;
+    }
+};
 
 Input state(double temperature = 300)
 {
@@ -172,6 +189,78 @@ TEST(MaterialProviderTest, DoesNotPublishPartialFailuresOrInvalidResults)
     EXPECT_EQ(outputs[2].density, 1192);
 }
 
+TEST(MaterialProviderTest, StagedInputRejectionLeavesScratchUntouched)
+{
+    Context context;
+    const Provider provider(descriptor(context, 2));
+    const std::array<double, 2> valid{2, 0.5};
+    const std::array<double, 2> invalid{1, std::numeric_limits<double>::quiet_NaN()};
+    const std::array<Input, 2> inputs{
+        Input{300, 101325, valid.data(), valid.size()}, Input{310, 101325, invalid.data(), invalid.size()}};
+    std::array<Properties, 2> scratch;
+    scratch.fill({-17, -17, -17, -17, -17});
+
+    try
+    {
+        provider.evaluate_staged(inputs, scratch);
+        FAIL() << "Expected an invalid input error";
+    }
+    catch (const std::invalid_argument& error)
+    {
+        EXPECT_NE(std::string_view(error.what()).find("input 1: composition contains a non-finite value"),
+                  std::string_view::npos);
+    }
+    EXPECT_EQ(context.calls.load(), 0U);
+    for (const auto& output : scratch) expect_sentinel(output);
+}
+
+TEST(MaterialProviderTest, StagedBatchDetectsOmittedDerivativeWhenScratchIsReused)
+{
+    Context context;
+    const Provider provider(descriptor(context));
+    std::array<Input, 2> inputs{state(), state(310)};
+    std::array<Properties, 2> scratch;
+    provider.evaluate_staged(inputs, scratch);
+    EXPECT_EQ(context.calls.load(), 1U);
+    EXPECT_EQ(scratch[0].density_temperature_derivative, -0.4);
+    EXPECT_EQ(scratch[1].density_temperature_derivative, -0.4);
+
+    inputs[1] = state(320);
+    context.omit_derivative = true;
+    try
+    {
+        provider.evaluate_staged(inputs, scratch);
+        FAIL() << "Expected an unwritten output error";
+    }
+    catch (const std::runtime_error& error)
+    {
+        EXPECT_NE(std::string_view(error.what()).find("output 0: invalid density temperature derivative"),
+                  std::string_view::npos);
+    }
+    EXPECT_EQ(context.calls.load(), 2U);
+    EXPECT_EQ(scratch[1].density, 1192);
+    EXPECT_TRUE(std::isnan(scratch[0].density_temperature_derivative));
+    EXPECT_TRUE(std::isnan(scratch[1].density_temperature_derivative));
+}
+
+TEST(MaterialProviderTest, StagedFailureCanLeavePartialResultsAndClearsUnwrittenRows)
+{
+    Context context;
+    const Provider provider(descriptor(context));
+    const std::array<Input, 2> inputs{state(), state(310)};
+    std::array<Properties, 2> scratch;
+    provider.evaluate_staged(inputs, scratch);
+    context.status = SF_MATERIAL_EVALUATION_FAILED;
+    EXPECT_THROW(provider.evaluate_staged(inputs, scratch), std::runtime_error);
+    EXPECT_EQ(context.calls.load(), 2U);
+    EXPECT_EQ(scratch[0].density, 1200);
+    EXPECT_TRUE(std::isnan(scratch[1].density));
+    EXPECT_TRUE(std::isnan(scratch[1].specific_heat_capacity));
+    EXPECT_TRUE(std::isnan(scratch[1].dynamic_viscosity));
+    EXPECT_TRUE(std::isnan(scratch[1].thermal_conductivity));
+    EXPECT_TRUE(std::isnan(scratch[1].density_temperature_derivative));
+}
+
 TEST(MaterialProviderTest, RejectsEachInvalidOrUnwrittenProperty)
 {
     Context context;
@@ -248,9 +337,54 @@ TEST(MaterialProviderTest, HandlesEmptyBatchesWithoutCallbackAndRejectsMismatche
     const Provider provider(descriptor(context));
     EXPECT_TRUE(provider.evaluate(std::span<const Input>{}).empty());
     provider.evaluate(std::span<const Input>{}, std::span<Properties>{});
+    provider.evaluate_staged({}, {});
     std::array<Properties, 1> outputs{};
     EXPECT_THROW(provider.evaluate(std::span<const Input>{}, outputs), std::invalid_argument);
+    EXPECT_THROW(provider.evaluate_staged({}, outputs), std::invalid_argument);
     EXPECT_EQ(context.calls.load(), 0U);
+}
+
+TEST(MaterialProviderTest, SharedProviderCopyKeepsDescriptorOwnerAndModuleAlive)
+{
+    auto module = std::make_shared<const int>(1);
+    auto owner = std::make_shared<const Owner>(module, "shared test material");
+    const std::weak_ptr<const int> module_lifetime = module;
+    const std::weak_ptr<const Owner> owner_lifetime = owner;
+    {
+        const auto provider = [&]
+        {
+            const SharedProvider original(owner);
+            const SharedProvider copy(original);
+            return copy;
+        }();
+        owner.reset();
+        module.reset();
+        EXPECT_FALSE(owner_lifetime.expired());
+        EXPECT_FALSE(module_lifetime.expired());
+        EXPECT_EQ(provider.name(), "shared test material");
+        EXPECT_EQ(provider.composition_count(), 2U);
+        EXPECT_TRUE(provider.has_capability(SF_MATERIAL_CAP_AFFINE_DENSITY_TEMPERATURE));
+        EXPECT_EQ(provider.capabilities(), provider.provider().capabilities());
+        const std::array<double, 2> composition{2, 0.5};
+        const std::array<Input, 1> inputs{Input{310, 101325, composition.data(), composition.size()}};
+        std::array<SharedProvider::properties_type, 1> scratch;
+        provider.evaluate_staged(inputs, scratch);
+        EXPECT_EQ(scratch.front().density, 1198);
+        EXPECT_EQ(scratch.front().density_temperature_derivative, -0.4);
+    }
+    EXPECT_TRUE(owner_lifetime.expired());
+    EXPECT_TRUE(module_lifetime.expired());
+}
+
+TEST(MaterialProviderTest, SharedProviderRequiresAnOwnerAndValidatesItsDescriptor)
+{
+    const std::shared_ptr<const Owner> empty;
+    EXPECT_THROW((SharedProvider(empty)), std::invalid_argument);
+    const Owner unowned{nullptr, "unowned test material"};
+    const std::shared_ptr<const Owner> alias(empty, &unowned);
+    EXPECT_THROW((SharedProvider(alias)), std::invalid_argument);
+    const auto unnamed = std::make_shared<const Owner>(nullptr, "");
+    EXPECT_THROW((SharedProvider(unnamed)), std::invalid_argument);
 }
 
 TEST(MaterialProviderTest, ExpansionHelperRetainsSignAndRejectsNonfiniteResults)

@@ -2,7 +2,7 @@
 
 file(GLOB TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test*.cc")
 # Check standalone public headers without a PCH.
-set_source_files_properties(testFrameworkConcepts.cc PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+set_source_files_properties(testFrameworkConcepts.cc testMaterialFieldUpdater.cc PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 list(FILTER TEST_SOURCES EXCLUDE REGEX
      ".*/testBoussinesqModelMultiRank\\.cc$")
 list(FILTER TEST_SOURCES EXCLUDE REGEX
@@ -40,6 +40,7 @@ add_executable(
 target_link_libraries(
   testBoussinesqModelMultiRank
   SimpleFluid::Equations
+  SimpleFluid::Solvers
   GTest::gtest_main)
 simplefluid_configure_test_executable(testBoussinesqModelMultiRank)
 

@@ -24,15 +24,16 @@ namespace SimpleFluid
  * @brief Borrow a material provider while staging and validating its results.
  *
  * The descriptor's fields are copied. Its name, context and callback code
- * remain borrowed and must outlive this object. Evaluations use only local
- * temporary storage, so concurrent calls are safe when the provider honors
- * the ABI's thread-safety contract. No solver or material field is updated.
+ * remain borrowed and must outlive this object. Evaluations with independent
+ * output storage can run concurrently when the provider honors the ABI's
+ * thread-safety contract.
  */
 class MaterialProvider
 {
 public:
     using Input = sf_material_input;
     using Properties = sf_material_properties;
+    using properties_type = Properties;
 
     explicit MaterialProvider(const sf_material_provider& descriptor)
     {
@@ -57,50 +58,39 @@ public:
     /** @brief Evaluate and validate one material state. */
     Properties evaluate(const Input& input) const
     {
-        auto result = evaluate(std::span<const Input>(&input, 1));
-        return result.front();
+        Properties result;
+        evaluate_staged(std::span<const Input>(&input, 1), std::span<Properties>(&result, 1));
+        return result;
     }
 
     /** @brief Return a fully validated batch; an empty batch skips the callback. */
     std::vector<Properties> evaluate(std::span<const Input> inputs) const
     {
-        if (!inputs.empty() && !inputs.data()) invalid("input array is null");
-        for (size_t i = 0; i < inputs.size(); ++i) validate_input(inputs[i], i);
-        if (inputs.empty()) return {};
-        const auto missing = std::numeric_limits<double>::quiet_NaN();
-        std::vector<Properties> staged(inputs.size(), Properties{missing, missing, missing, missing, missing});
-        std::array<char, 512> error{};
-        int status;
-        try
-        {
-            status = d_provider.evaluate(d_provider.context, inputs.size(), inputs.data(),
-                                         staged.data(), error.data(), error.size());
-        }
-        catch (const std::exception& exception)
-        {
-            throw std::runtime_error(label() + "callback violated the no-exception contract: " + exception.what());
-        }
-        catch (...)
-        {
-            throw std::runtime_error(label() + "callback violated the no-exception contract");
-        }
-        // Even a nonconforming provider cannot make diagnostic reading escape
-        // this buffer. Its outputs remain staged until all checks complete.
-        error.back() = '\0';
-        if (status != SF_MATERIAL_SUCCESS)
-            throw std::runtime_error(label() + "evaluation failed with status " + std::to_string(status)
-                + (error.front() ? ": " + std::string(error.data()) : std::string{}));
-        for (size_t i = 0; i < staged.size(); ++i) validate_properties(staged[i], i);
+        validate_inputs(inputs);
+        std::vector<Properties> staged(inputs.size());
+        evaluate_validated(inputs, staged);
         return staged;
     }
 
     /** @brief Publish a batch only after every result is valid. */
     void evaluate(std::span<const Input> inputs, std::span<Properties> outputs) const
     {
-        if (inputs.size() != outputs.size()) invalid("input and output counts differ");
-        if (!outputs.empty() && !outputs.data()) invalid("output array is null");
+        validate_output_span(inputs, outputs);
         const auto staged = evaluate(inputs);
         std::copy(staged.begin(), staged.end(), outputs.begin());
+    }
+
+    /**
+     * @brief Evaluate a batch into unpublished scratch, which may change on failure.
+     *
+     * Scratch must have one slot per input and be separate from input and
+     * composition storage. An empty batch skips the callback.
+     */
+    void evaluate_staged(std::span<const Input> inputs, std::span<Properties> staged) const
+    {
+        validate_output_span(inputs, staged);
+        validate_inputs(inputs);
+        evaluate_validated(inputs, staged);
     }
 
     /** @brief Isobaric expansion coefficient -(d rho/dT)/rho, in 1/K. */
@@ -125,19 +115,63 @@ private:
     std::string label() const { return "Material provider '" + std::string(name()) + "': "; }
     [[noreturn]] void invalid(std::string message) const
     { throw std::invalid_argument(label() + std::move(message)); }
+
+    void validate_output_span(std::span<const Input> inputs, std::span<Properties> outputs) const
+    {
+        if (inputs.size() != outputs.size()) invalid("input and output counts differ");
+        if (!outputs.empty() && !outputs.data()) invalid("output array is null");
+    }
+
+    void validate_inputs(std::span<const Input> inputs) const
+    {
+        if (!inputs.empty() && !inputs.data()) invalid("input array is null");
+        for (size_t i = 0; i < inputs.size(); ++i) validate_input(inputs[i], i);
+    }
+
     void validate_input(const Input& input, size_t index) const
     {
-        const auto prefix = "input " + std::to_string(index) + ": ";
+        const auto fail = [&](std::string_view reason)
+        { invalid("input " + std::to_string(index) + ": " + std::string(reason)); };
         if (!(input.temperature_kelvin > 0) || !std::isfinite(input.temperature_kelvin))
-            invalid(prefix + "temperature must be finite and positive in kelvin");
+            fail("temperature must be finite and positive in kelvin");
         if (!(input.absolute_pressure_pascal > 0) || !std::isfinite(input.absolute_pressure_pascal))
-            invalid(prefix + "absolute pressure must be finite and positive in pascal");
+            fail("absolute pressure must be finite and positive in pascal");
         if (input.composition_count != d_provider.composition_count)
-            invalid(prefix + "composition count does not match provider schema");
-        if (input.composition_count && !input.composition) invalid(prefix + "composition array is null");
+            fail("composition count does not match provider schema");
+        if (input.composition_count && !input.composition) fail("composition array is null");
         for (size_t i = 0; i < input.composition_count; ++i)
-            if (!std::isfinite(input.composition[i])) invalid(prefix + "composition contains a non-finite value");
+            if (!std::isfinite(input.composition[i])) fail("composition contains a non-finite value");
     }
+
+    void evaluate_validated(std::span<const Input> inputs, std::span<Properties> staged) const
+    {
+        if (inputs.empty()) return;
+        const auto missing = std::numeric_limits<double>::quiet_NaN();
+        std::fill(staged.begin(), staged.end(), Properties{missing, missing, missing, missing, missing});
+        std::array<char, 512> error{};
+        int status;
+        try
+        {
+            status = d_provider.evaluate(d_provider.context, inputs.size(), inputs.data(),
+                                         staged.data(), error.data(), error.size());
+        }
+        catch (const std::exception& exception)
+        {
+            throw std::runtime_error(label() + "callback violated the no-exception contract: " + exception.what());
+        }
+        catch (...)
+        {
+            throw std::runtime_error(label() + "callback violated the no-exception contract");
+        }
+        // Even a nonconforming provider cannot make diagnostic reading escape
+        // this buffer. Its outputs remain staged until all checks complete.
+        error.back() = '\0';
+        if (status != SF_MATERIAL_SUCCESS)
+            throw std::runtime_error(label() + "evaluation failed with status " + std::to_string(status)
+                + (error.front() ? ": " + std::string(error.data()) : std::string{}));
+        for (size_t i = 0; i < staged.size(); ++i) validate_properties(staged[i], i);
+    }
+
     void validate_properties(const Properties& p, size_t index) const
     {
         const auto fail = [&](std::string_view property)

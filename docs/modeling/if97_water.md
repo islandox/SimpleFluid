@@ -86,12 +86,20 @@ solver.set_material_updater(
 
 The callback updates density, heat capacity, dynamic viscosity, and thermal
 conductivity from cell temperatures at the prescribed pressure. It ignores
-the gauge-pressure field. It validates all owned states before publishing
-any values on that rank and performs no communication; the existing
-`MaterialPropertyFields::update()` handles collective errors and ghost
-synchronization. This local staging does not add a distributed transaction
-to the generic callback interface. Solver-owned rollback remains necessary
-after a failed global update.
+the gauge-pressure field. The wrapper uses `materials/IF97LiquidProvider.hh`
+to evaluate the native liquid branch in owned-cell order. The reference
+options and the updater evaluate the four field coefficients. Request
+`IF97Water::liquid_thermal_expansion` separately for a reference-state
+expansion coefficient.
+
+The updater checks the mesh of the context and fields on each call. It reuses
+scratch across calls, and callback copies share the pressure configuration
+with independent scratch. It validates all owned states before publishing on
+that rank. `MaterialPropertyFields::update()` handles collective errors and
+ghost synchronization. After collective rejection, a successful peer may
+have written owned values. The coupler restores the accepted material fields
+and ghosts as part of the step transaction. Standalone callers can obtain the
+same guarantee with a collective snapshot and restore.
 
 Install callbacks before free-surface liquid-mass initialization. Do not
 also install `MaterialFeedbackModel` modes that overwrite their density or
