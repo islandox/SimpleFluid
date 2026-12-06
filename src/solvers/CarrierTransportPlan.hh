@@ -1,4 +1,4 @@
-/** @file FVM/CarrierTransportPlan.hh
+/** @file solvers/CarrierTransportPlan.hh
  * @brief Physical carrier vs numerical operator-group planning and MultiVector pack/unpack buffers.
  */
 #pragma once

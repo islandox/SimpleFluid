@@ -256,7 +256,9 @@ TEST(BoussinesqSpeciesFreeSurfaceTest, RejectsManuallyAdvancedModelWithoutLosing
     Fixture f(false);
     f.configure_surface(f.surface_options());
     const auto surface = f.coupling->free_surface_diagnostics();
-    f.gas->advance(.001, .001, f.solver->temperature(), f.solver->pressure(), f.solver->velocity(),
+    auto* driver = f.coupling->find_reacting_gas_transport_driver();
+    ASSERT_NE(driver, nullptr);
+    driver->advance(.001, .001, f.solver->temperature(), f.solver->pressure(), f.solver->velocity(),
         f.solver->pressure_corrected_face_fluxes(), f.solver->material_properties(), nullptr);
     const auto receipt = f.gas->species_event_receipt();
     const M::SavedReactingState<Model> saved(*f.gas);
@@ -313,7 +315,9 @@ TEST(BoussinesqSpeciesFreeSurfaceTest, ModelOnlyRestoreCannotReuseAConsumedLogic
     const auto consumed = f.gas->species_event_receipt();
     const auto surface = f.coupling->free_surface_diagnostics();
     f.gas->restore(before);
-    f.gas->advance(.001, .001, f.solver->temperature(), f.solver->pressure(), f.solver->velocity(),
+    auto* driver = f.coupling->find_reacting_gas_transport_driver();
+    ASSERT_NE(driver, nullptr);
+    driver->advance(.001, .001, f.solver->temperature(), f.solver->pressure(), f.solver->velocity(),
         f.solver->pressure_corrected_face_fluxes(), f.solver->material_properties(), nullptr);
     const auto replacement = f.gas->species_event_receipt();
     EXPECT_EQ(replacement.revision, consumed.revision);
@@ -478,7 +482,9 @@ TEST(BoussinesqSpeciesFreeSurfaceTest, ConstantPressureStepPreservesLastStatisti
 
     // Direct species advancement must also keep last_statistics().void_volume populated
     // without waiting for an external pressure-offset mutation.
-    f.gas->advance(0.002, 0.001, f.solver->temperature(), f.solver->pressure(), f.solver->velocity(),
+    auto* driver = f.coupling->find_reacting_gas_transport_driver();
+    ASSERT_NE(driver, nullptr);
+    driver->advance(0.002, 0.001, f.solver->temperature(), f.solver->pressure(), f.solver->velocity(),
         f.solver->pressure_corrected_face_fluxes(), f.solver->material_properties(), nullptr);
     const double after_advance_void = f.gas->global_submerged_bubble_volume();
     EXPECT_GT(after_advance_void, 0.0);

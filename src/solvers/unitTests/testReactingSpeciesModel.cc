@@ -7,6 +7,7 @@
 #include "geometry/MeshReorderingFactory.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
+#include "solvers/ReactingGasTransportDriver.hh"
 #include "utils/testing_environment.hh"
 
 #include <Teuchos_CommHelpers.hpp>
@@ -103,6 +104,7 @@ struct Fixture
     std::shared_ptr<Mesh> grid;
     S::ReactingGasOptions settings;
     Model model;
+    S::ReactingGasTransportDriver<Pack, Mesh> driver{model};
     Field temperature, pressure;
     Velocity velocity;
     Flux flux;
@@ -142,7 +144,7 @@ struct Fixture
         model.initialize_species(states, numbers);
         model.initialize_state(0., temperature, pressure, velocity, material);
     }
-    void advance(double dt = .01) { model.advance(dt, dt, temperature, pressure, velocity, flux, material); }
+    void advance(double dt = .01) { driver.advance(dt, dt, temperature, pressure, velocity, flux, material); }
     double sum(double local) const
     {
         double result = 0.;
@@ -753,7 +755,7 @@ TEST(ReactingSpeciesModelTest, ALEUsesAcceptedOldAndTrialNewVolumesAndRestoresAc
         motion.begin_trial(1.1, .1);
         const auto ale = S::FVM::make_ale_control_volume_state(*fixture.grid, motion);
         fixture.model.refresh_geometry();
-        fixture.model.advance(
+        fixture.driver.advance(
             .1, .1, fixture.temperature, fixture.pressure, fixture.velocity, fixture.flux, fixture.material, &ale);
         EXPECT_NEAR(fixture.model.global_species_moles(gasOne), .1, 2e-12);
         EXPECT_NEAR(fixture.model.global_species_moles(gasTwo), .1, 2e-12);
@@ -784,6 +786,7 @@ TEST(ReactingSpeciesModelTest, FactoryNativeMeshExecutesTheSameSchemaIndexedSour
     };
     auto grid = S::test::build_mesh<Pack>(S::test::make_single_hex_database());
     S::ReactingGasModel<Pack> model(grid, selected);
+    S::ReactingGasTransportDriver<Pack, Mesh> driver(model);
     S::CellField<Pack> temperature(grid, "T"), pressure(grid, "p");
     S::VectorCellField<Pack> velocity(grid, "U");
     S::FaceField<Pack> flux(grid, "phi");
@@ -803,7 +806,7 @@ TEST(ReactingSpeciesModelTest, FactoryNativeMeshExecutesTheSameSchemaIndexedSour
     }
     model.initialize_species(states);
     model.initialize_state(0., temperature, pressure, velocity, material);
-    model.advance(.1, .1, temperature, pressure, velocity, flux, material);
+    driver.advance(.1, .1, temperature, pressure, velocity, flux, material);
     EXPECT_NEAR(model.global_species_moles(gasOne), .3, 1e-12);
     EXPECT_NEAR(model.global_species_moles(gasTwo), .3, 1e-12);
     EXPECT_NEAR(model.global_species_moles(donor), 99999.7, 1e-9);
@@ -850,7 +853,7 @@ TEST(ReactingSpeciesModelTest, StationaryResolvedCompartmentRetainsExtensiveMole
     motion.begin_trial(1.1, .1);
     const auto ale = S::FVM::make_ale_control_volume_state(*fixture.grid, motion);
     fixture.model.refresh_geometry();
-    fixture.model.advance(
+    fixture.driver.advance(
         .1, .1, fixture.temperature, fixture.pressure, fixture.velocity, fixture.flux, fixture.material, &ale);
     EXPECT_NEAR(fixture.model.global_species_moles(gasOne), .01, 1e-12);
     EXPECT_NEAR(fixture.model.global_species_moles(donor), 100000., 1e-9);

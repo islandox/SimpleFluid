@@ -4,6 +4,7 @@
 #include "ReactingMixtureTestSupport.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "solvers/MultiphysicsSolverCoupler.hh"
+#include "solvers/ReactingGasTransportDriver.hh"
 #include "utils/testing_environment.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
@@ -281,6 +282,7 @@ TEST(ReactingReferenceScheduleTest, PopulationEscapeUsesIndependentNumberFluxAnd
     selected.population_process = {};
     selected.population_advection_scheme = PopulationAdvectionScheme::ImplicitUpwind;
     ReactingGasModel<Pack, Mesh> gas(f.grid, selected);
+    ReactingGasTransportDriver<Pack, Mesh> driver(gas);
     gas.initialize_state(
         0, f.flow->temperature(), f.flow->pressure(), f.flow->velocity(), f.flow->material_properties());
     ScalarFaceFieldStored<Pack, Mesh> carrier(f.grid, 0.0, "zero_carrier");
@@ -289,7 +291,7 @@ TEST(ReactingReferenceScheduleTest, PopulationEscapeUsesIndependentNumberFluxAnd
     EXPECT_FALSE(initial_receipt.event.accepted);
     auto advance = [&](double time, double dt)
     {
-        gas.advance(time, dt, f.flow->temperature(), f.flow->pressure(), f.flow->velocity(), carrier,
+        driver.advance(time, dt, f.flow->temperature(), f.flow->pressure(), f.flow->velocity(), carrier,
             f.flow->material_properties());
     };
     advance(.1, .1);
@@ -337,6 +339,7 @@ TEST(ReactingReferenceScheduleTest, PopulationEscapeUsesIndependentNumberFluxAnd
     auto explicit_opt = selected;
     explicit_opt.population_advection_scheme = PopulationAdvectionScheme::ExplicitSspRk2Mc;
     ReactingGasModel<Pack, Mesh> explicit_gas(f.grid, explicit_opt);
+    ReactingGasTransportDriver<Pack, Mesh> explicit_driver(explicit_gas);
     explicit_gas.initialize_state(
         0, f.flow->temperature(), f.flow->pressure(), f.flow->velocity(), f.flow->material_properties());
     ScalarFaceFieldStored<Pack, Mesh> bad_carrier(f.grid, 0.0, "bad_carrier");
@@ -354,7 +357,7 @@ TEST(ReactingReferenceScheduleTest, PopulationEscapeUsesIndependentNumberFluxAnd
     bad_carrier.sync_ghosts();
     try
     {
-        explicit_gas.advance(.1, .1, f.flow->temperature(), f.flow->pressure(), f.flow->velocity(),
+        explicit_driver.advance(.1, .1, f.flow->temperature(), f.flow->pressure(), f.flow->velocity(),
             bad_carrier, f.flow->material_properties());
         FAIL() << "Expected nonfinite population flux exception.";
     }

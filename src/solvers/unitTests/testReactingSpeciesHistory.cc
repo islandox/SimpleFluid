@@ -3,6 +3,7 @@
 #include "geometry/MeshHandle.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
+#include "solvers/ReactingGasTransportDriver.hh"
 #include "utils/testing_environment.hh"
 
 #include <Teuchos_CommHelpers.hpp>
@@ -99,6 +100,7 @@ struct Fixture
     std::shared_ptr<Mesh> grid;
     S::ReactingGasOptions settings;
     Model model;
+    S::ReactingGasTransportDriver<Pack, Mesh> driver{model};
     Field temperature, pressure;
     Velocity velocity;
     Flux flux;
@@ -140,7 +142,7 @@ struct Fixture
         model.initialize_species(states, numbers);
         model.initialize_state(0., temperature, pressure, velocity, material);
     }
-    void advance(double dt = .01) { model.advance(dt, dt, temperature, pressure, velocity, flux, material); }
+    void advance(double dt = .01) { driver.advance(dt, dt, temperature, pressure, velocity, flux, material); }
     double sum(double local) const
     {
         double result = 0.;

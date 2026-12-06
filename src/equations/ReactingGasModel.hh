@@ -15,7 +15,6 @@
 
 #include "geometry/MeshConcepts.hh"
 
-#include "FVM/CarrierTransportPlan.hh"
 #include "FVM/TransportSystem.hh"
 #include "equations/BoussFiniteVapor.hh"
 #include "equations/BoussinesqModel.hh"
@@ -24,9 +23,11 @@
 #include "equations/SpeciesInventoryHistory.hh"
 #include "fields/FaceField.hh"
 #include "fields/MeshFieldTraits.hh"
-#include "solvers/BelosLinearSolver.hh"
+#include "dataclass/LinearSolverOptions.hh"
 
 #include <array>
+#include <cmath>
+#include <functional>
 #include <map>
 #include <memory>
 #include <span>
@@ -46,6 +47,7 @@ struct PopulationNumberState;
 struct PopulationCondition;
 } // namespace BubbleGasPhysics
 template<TpetraTypePack Pack> class SIMPLEFLUID_SOLVERS_EXPORT MultiphysicsSolverCoupler;
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType> class ReactingGasTransportDriver;
 /** Local elapsed times; reduce across ranks when exporting diagnostics. */
 struct ReactingTransportWork
 {
@@ -242,8 +244,8 @@ public:
     /**
      * @brief Replace model options and reinitialize dependent fields.
      *
-     * Resets the transport solver to the default policy with the configured
-     * transport_solver_tolerance. Apply an explicit solver policy afterward.
+     * A bound transport driver observes this configuration change and resets
+     * to the default policy with the configured transport_solver_tolerance.
      */
     void configure(const ReactingGasOptions& options);
     /**
@@ -253,20 +255,6 @@ public:
     {
         return d_options;
     }
-    /** @brief Return the policy used for dissolved and bubble FV transport. */
-    const LinearSolverOptions& transport_linear_solver_options() const noexcept
-    {
-        return d_transport_linear_options;
-    }
-    /**
-     * @brief Collectively replace the FV transport solver policy.
-     *
-     * Every rank must supply the same valid policy. The tolerance is also
-     * published in options().transport_solver_tolerance. Replacing the policy
-     * releases cached solver state while preserving the physical fields.
-     * CG is unsupported because the transported systems may be nonsymmetric.
-     */
-    void set_transport_linear_solver_options(LinearSolverOptions options);
     /**
      * @brief Return the selected reacting_gas model family.
      */
@@ -305,21 +293,6 @@ public:
     {
         return d_initial_state_initialized;
     }
-
-    /**
-     * @brief Advance finite species and explicitly named populations, or no-op when disabled.
-     *
-     * Reconstructed pressure mode uses the supplied physical gauge-pressure
-     * variation in Pa.
-     *
-     * Typed species use time as the accepted interval end; rates integrate over
-     * [time-time_step,time]. Successful publication emits one immutable event receipt.
-     *
-     */
-    void advance(scalar_type time, scalar_type time_step, const field_type& temperature,
-        const field_type& gauge_pressure, const velocity_field_type& velocity,
-        const face_flux_field_type& liquid_face_flux, const material_type& material,
-        const FVM::ALEControlVolumeState* ale = nullptr, Dimension slip_axis = Dimension::Z);
 
     /**
      * @brief Model-local gas void field reconstructed or mirrored on advance.
@@ -476,6 +449,7 @@ public:
 
 private:
     template<TpetraTypePack> friend class MultiphysicsSolverCoupler;
+    friend class ReactingGasTransportDriver<Pack, mesh_type>;
     // Only the coupler's internal Picard replay can leave metrics stale. Public
     // restore always refreshes, and outward failure paths restore eagerly.
     SIMPLEFLUID_EQUATIONS_LOCAL
@@ -488,7 +462,7 @@ private:
     SIMPLEFLUID_EQUATIONS_LOCAL
     void allocate_species_generation(bool configuration_change);
     SIMPLEFLUID_EQUATIONS_LOCAL
-    void invalidate_transport_operator();
+    void invalidate_transport_values() noexcept;
 
     SIMPLEFLUID_EQUATIONS_LOCAL
     static SP<const mesh_type> require_mesh(SP<const mesh_type> mesh);
@@ -504,10 +478,6 @@ private:
         const field_type& gauge_pressure);
     SIMPLEFLUID_EQUATIONS_LOCAL
     scalar_type prescribed_pressure(scalar_type time) const;
-
-    /** Stage-local zero proofs for dissolved, donor, large number and large moles. */
-
-    /** Local callback guard; invoke inside an existing collective validation. */
 
     SIMPLEFLUID_EQUATIONS_LOCAL
     void prepare_transport_flux(face_flux_field_type& target, const face_flux_field_type& liquid_face_flux,
@@ -528,19 +498,88 @@ private:
         bool allow_negative = false;
     };
 
-    SIMPLEFLUID_EQUATIONS_LOCAL
-    void transport_operator_group(std::size_t group_slot, const FVM::OperatorGroup& group,
-        const std::vector<FVM::TransportColumn>& plan_columns, std::span<const BatchedColumnTarget> targets,
-        scalar_type time_step, const face_flux_field_type& group_flux, const FVM::ALEControlVolumeState* ale,
-        std::vector<std::vector<detail::CompensatedSum<double>>>* liquid_molar_packets,
-        const std::function<void(const BatchedColumnTarget&, const field_type&)>& escape_recorder);
+    enum class ScalarTransportRole { Liquid, PopulationNumber, PopulationSpecies, Resolved };
 
-    SIMPLEFLUID_EQUATIONS_LOCAL
-    void transport_scalar(field_type& field, scalar_type time_step, const face_flux_field_type& liquid_face_flux,
-        field_type* slip_velocity, scalar_type diffusivity, bool diffuse, bool liquid_weighted, field_type& escape_rate,
-        const FVM::ALEControlVolumeState* ale, Dimension slip_axis, size_t operator_slot = 0,
-        bool reuse_population_operator = false, const field_type* species_diffusivity = nullptr,
-        face_flux_field_type* canonical_molar_packet = nullptr);
+    struct ScalarTransportRequest
+    {
+        field_type& field;
+        scalar_type time_step;
+        const face_flux_field_type& liquid_face_flux;
+        const field_type* slip_velocity;
+        bool liquid_weighted;
+        field_type& escape_rate;
+        const FVM::ALEControlVolumeState* ale;
+        Dimension slip_axis;
+        ScalarTransportRole role;
+        const field_type* diffusivity;
+        face_flux_field_type* canonical_molar_packet;
+    };
+
+    // Physical identity and flux versions are frozen for this synchronous stage.
+    struct CarrierColumnRequest
+    {
+        BatchedColumnTarget target;
+        std::string_view compartment;
+        const face_flux_field_type& flux;
+        std::uint64_t flux_version;
+    };
+    using LiquidMolarPackets = std::vector<std::vector<detail::CompensatedSum<double>>>;
+
+    struct TransportInventoryBalance
+    {
+        scalar_type before = {}, after = {}, outflow = {}, residual = {}, tolerance = {};
+        bool satisfied() const { return std::abs(residual) <= tolerance; }
+    };
+    struct ScalarTransportBalanceEvaluation
+    {
+        TransportInventoryBalance balance;
+        std::size_t first_invalid_row;
+        bool invalid;
+    };
+    struct BatchedTransportColumn
+    {
+        const BatchedColumnTarget& target;
+        bool allow_negative;
+    };
+    struct BatchedTransportCandidate
+    {
+        std::span<const BatchedTransportColumn> columns;
+        scalar_type time_step;
+        const face_flux_field_type& group_flux;
+        const field_type& storage_weight;
+        const FVM::ALEControlVolumeState* ale;
+        bool liquid_weighted;
+        const typename Pack::multi_vector_type& values;
+    };
+    using BatchedTransportBalance = TransportInventoryBalance;
+    struct BatchedTransportBalanceEvaluation
+    {
+        std::vector<BatchedTransportBalance> balances;
+        std::size_t first_bad_col;
+        std::size_t first_bad_row;
+        bool invalid = false;
+    };
+    using EscapeRecorder = std::function<void(const BatchedColumnTarget&, const field_type&)>;
+
+    SIMPLEFLUID_EQUATIONS_LOCAL bool transport_free_surface(local_ordinal_type face) const;
+    SIMPLEFLUID_EQUATIONS_LOCAL void prepare_scalar_transport(const ScalarTransportRequest& request,
+        face_flux_field_type& flux, field_type& old_values, field_type& storage, field_type& diffusion) const;
+    SIMPLEFLUID_EQUATIONS_LOCAL ScalarTransportBalanceEvaluation evaluate_transport_candidate(
+        const ScalarTransportRequest& request, const field_type& solution,
+        const face_flux_field_type& flux, const field_type& storage_weight) const;
+    SIMPLEFLUID_EQUATIONS_LOCAL void accept_transport_candidate(
+        const ScalarTransportRequest& request, field_type& solution,
+        const face_flux_field_type& flux, const field_type& storage_weight) const;
+    SIMPLEFLUID_EQUATIONS_LOCAL BatchedTransportBalanceEvaluation evaluate_transport_candidate(
+        const BatchedTransportCandidate& candidate, const std::vector<bool>& eval_mask) const;
+    SIMPLEFLUID_EQUATIONS_LOCAL void accept_transport_candidate(
+        const BatchedTransportCandidate& candidate, const std::vector<bool>& active_mask);
+    SIMPLEFLUID_EQUATIONS_LOCAL void accumulate_transport_molar_packets(
+        const BatchedTransportCandidate& candidate, const std::vector<bool>& active_mask,
+        const typename Pack::multi_vector_type& overlap_solution, LiquidMolarPackets& liquid_molar_packets) const;
+    SIMPLEFLUID_EQUATIONS_LOCAL void record_transport_escape(const BatchedTransportCandidate& candidate,
+        const std::vector<bool>& active_mask, std::span<const std::unique_ptr<field_type>> escape_fields,
+        const EscapeRecorder& escape_recorder) const;
 
     SIMPLEFLUID_EQUATIONS_LOCAL
     void sync_all_fields();
@@ -597,11 +636,16 @@ private:
         std::span<const Reacting::CellSpeciesState> states, std::span<const double> volumes);
     SIMPLEFLUID_EQUATIONS_LOCAL void reconstruct_species_derived(
         const field_type& temperature, std::span<const real_t> volumes = {});
-    SIMPLEFLUID_EQUATIONS_LOCAL void advance_species_fields(scalar_type time, scalar_type time_step,
+    template<class Transport>
+    SIMPLEFLUID_EQUATIONS_LOCAL void advance_species_fields(Transport& transport, scalar_type time, scalar_type time_step,
         const field_type& temperature, const field_type& gauge_pressure, const velocity_field_type& velocity,
         const face_flux_field_type& liquid_face_flux, const material_type& material,
         const FVM::ALEControlVolumeState* ale, Dimension slip_axis,
-        const std::vector<Reacting::BoussWallHeatBudget>* wall_heat = nullptr);
+        const std::vector<Reacting::BoussWallHeatBudget>* wall_heat);
+    SIMPLEFLUID_EQUATIONS_LOCAL void commit_step(scalar_type time, scalar_type dt,
+        std::span<const Reacting::CellSpeciesState> candidates, species_step_sums interphase_step,
+        std::span<const Reacting::ReactionLocalReceipt> chemical_receipts,
+        Reacting::PopulationNumberEscapeReceipt number_escape);
     SIMPLEFLUID_EQUATIONS_LOCAL std::vector<BubbleGasPhysics::PopulationNumberState> cell_population_numbers(
         local_ordinal_type cell, double volume) const;
     SIMPLEFLUID_EQUATIONS_LOCAL Reacting::ReactionEnvironment species_environment(
@@ -629,47 +673,23 @@ private:
     SIMPLEFLUID_EQUATIONS_LOCAL void append_species_fields(std::vector<const field_type*>& fields) const;
     // Scratch storage is not accepted physical state. Numeric operators are
     // rebuilt for each transport stage, including after a rejected ALE trial.
-    struct TransportWorkspace
+    struct SIMPLEFLUID_EQUATIONS_LOCAL SpeciesTransportScratch
     {
-        explicit TransportWorkspace(const SP<const mesh_type>& mesh)
-            : flux(mesh, 0.0, "reacting_transport_flux"), old_values(mesh, 0.0, "reacting_transport_old"),
-              storage(mesh, 1.0, "reacting_storage_weight"), diffusion(mesh, 0.0, "reacting_diffusion_weight"),
-              solution(mesh, 0.0, "reacting_transport_solution"), zero_flux(mesh, 0.0, "reacting_zero_flux"),
-              unit_weight(mesh, 1.0, "reacting_unit_weight"),
+        explicit SpeciesTransportScratch(const SP<const mesh_type>& mesh)
+            : zero_flux(mesh, 0.0, "reacting_zero_flux"),
               liquid_clamped_flux(mesh, 0.0, "reacting_liquid_clamped_flux")
-        {
-        }
-        struct MultiGroupWorkspace
-        {
-            FVM::MultiColumnTransportSystem<Pack> system;
-            FVM::detail::StoredTransportSymbolicPlan<Pack> symbolic_plan;
-            FVM::CarrierMultiVectorBuffer<Pack> solution_buffer;
-            Teuchos::RCP<typename Pack::multi_vector_type> residual;
-            Teuchos::RCP<typename Pack::multi_vector_type> correction;
-            Teuchos::RCP<typename Pack::multi_vector_type> overlap_solution;
-            Teuchos::RCP<typename Pack::import_type> overlap_import;
-            std::vector<std::unique_ptr<field_type>> old_fields;
-            std::vector<std::unique_ptr<field_type>> escape_fields;
-        };
+        {}
         struct ExplicitPopulationWorkspace
         {
             std::vector<std::unique_ptr<field_type>> stage_fields;
             std::vector<std::unique_ptr<velocity_field_type>> gradients;
         };
-        face_flux_field_type flux;
-        field_type old_values, storage, diffusion, solution;
         face_flux_field_type zero_flux;
-        field_type unit_weight;
         face_flux_field_type liquid_clamped_flux;
-        // Separate scalar/number transport graph workspaces; no physical species slot is implied.
-        std::array<FVM::TransportSystem<Pack>, 4> systems;
-        std::array<bool, 4> operator_ready{};
-        std::array<FVM::detail::StoredTransportSymbolicPlan<Pack>, 4> symbolic_plans;
         std::vector<std::unique_ptr<face_flux_field_type>> population_fluxes;
-        std::vector<std::unique_ptr<MultiGroupWorkspace>> multi_groups;
         std::unique_ptr<field_type> min_volume_field;
         std::vector<ExplicitPopulationWorkspace> explicit_populations;
-        std::uint64_t stage_epoch = 0;
+        std::uint64_t coefficient_epoch = 0;
     };
 
     std::vector<SpeciesFieldBundle> d_species_fields;
@@ -697,7 +717,7 @@ private:
     SP<const mesh_type> d_mesh;
     FVM::TransportGeometryCache<mesh_type> d_transport_geometry_cache;
     ReactingGasOptions d_options;
-    LinearSolverOptions d_transport_linear_options;
+    std::uint64_t d_transport_invalidation = 0; ///< Monotonic numeric invalidation, outside snapshots.
 
     field_type d_species_thermal_source, d_species_material_source, d_species_diffusivity;
     field_type d_species_liquid_mass, d_species_liquid_density;
@@ -731,8 +751,7 @@ private:
     bool d_history_initialized = false;
     bool d_initial_state_initialized = false;
     scalar_type d_absolute_pressure_offset = {};
-    BelosLinearSolver<Pack> d_transport_solver;
-    std::unique_ptr<TransportWorkspace> d_transport_workspace;
+    std::unique_ptr<SpeciesTransportScratch> d_species_transport_scratch;
     Teuchos::RCP<typename Pack::multi_vector_type> d_state_sync_owned;
     Teuchos::RCP<typename Pack::multi_vector_type> d_state_sync_overlap;
     Teuchos::RCP<typename Pack::import_type> d_state_sync_import;

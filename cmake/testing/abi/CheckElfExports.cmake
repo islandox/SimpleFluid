@@ -254,7 +254,8 @@ set(simplefluid_forbidden_api_patterns
     "SimpleFluid::ScalarSourceDecayTransport<.*>[ ]*::(advance|validate_collective_configuration|validate_collective_advance_selection|validate_liquid_fraction_field|reconstruct_concentrations|transport|update_inventory_diagnostics|close_group_transport)[(]"
     "SimpleFluid::PrescribedHeatSource<.*>[ ]*::(require_uniform_value|require_uniform_configuration|copy_scaled_field|integrate|apply_base_profile|apply_time_multiplier)[(]"
     "SimpleFluid::ScalarVoidFractionModel<.*>[ ]*::(update_explicit|refresh_geometry|diffuse|restore_for_ale_replay|restore_state)[(]"
-    "SimpleFluid::ReactingGasModel<.*>[ ]*::(restore_for_ale_replay|restore_state|restore_for_initialization_rollback|allocate_species_generation|invalidate_transport_operator)[(]"
+    "SimpleFluid::ReactingGasModel<.*>[ ]*::(advance|advance_species_fields|transport_scalar|transport_operator_group|transport_linear_solver_options|set_transport_linear_solver_options|restore_for_ale_replay|restore_state|restore_for_initialization_rollback|allocate_species_generation|invalidate_transport_values|prepare_scalar_transport|evaluate_transport_candidate|accept_transport_candidate|commit_step)[(]"
+    "SimpleFluid::ReactingGasTransportDriver<.*>[ ]*::(TransportWorkspace::|synchronize_configuration[(]|observe_numeric_invalidation[(]|begin_stage[(]|begin_scalar_population[(]|transport_scalar[(]|transport_grouped[(]|transport_operator_group[(])"
     "SimpleFluid::LiquidMassInventory<.*>[ ]*::(updateVolumeFromStoredDensity)[(]"
     "SimpleFluid::PlanarALEBoundary<.*>[ ]*::(validate|validate_collective_controls)[(]"
     "^SimpleFluid::detail::"
@@ -326,7 +327,7 @@ set(simplefluid_required_api_patterns
     "^SimpleFluid::ScalarSourceDecayDriver<.*>[ ]*::advance[(]"
     "^SimpleFluid::ScalarVoidFractionDriver<.*>[ ]*::advance[(]"
     "^SimpleFluid::PrescribedHeatSource<.*>[ ]*::initialize_gaussian[(]"
-    "^SimpleFluid::ReactingGasModel<.*>[ ]*::advance[(]"
+    "^SimpleFluid::ReactingGasTransportDriver<.*>[ ]*::advance[(]"
     "^SimpleFluid::LiquidMassInventory<.*>[ ]*::previewCellwiseAdvance[(]"
     "^SimpleFluid::VolumeContinuityModel<.*>[ ]*::preview[(]"
     "^SimpleFluid::PlanarALEBoundary<.*>[ ]*::apply_kinematic_velocity[(]"
@@ -756,25 +757,33 @@ foreach(simplefluid_step_rtti IN ITEMS "typeinfo for" "typeinfo name for" "vtabl
         "^${simplefluid_step_rtti} ${simplefluid_qbmm_step_size_error}$" "${simplefluid_step_rtti_count}")
 endforeach()
 
-# Final schema-only field API: exactly one heat-independent advance and one
-# accepted number-escape query per supported mesh. No old heat/void overload remains.
+# The driver owns the single schema-only transport step. The physical model
+# retains the accepted number-escape query.
 set(simplefluid_final_species_native_cell "${simplefluid_stage3_scalar_cell}")
 set(simplefluid_final_species_native_face "${simplefluid_stage3_scalar_face}")
 set(simplefluid_final_species_native_velocity "${simplefluid_stage3_vector_cell}")
 foreach(simplefluid_final_mesh_kind IN ITEMS native)
     set(simplefluid_final_model
         "SimpleFluid::ReactingGasModel<SimpleFluid::TpetraTypes<.*>, ${simplefluid_stage3_${simplefluid_final_mesh_kind}_mesh}[ ]*>")
+    set(simplefluid_final_driver
+        "SimpleFluid::ReactingGasTransportDriver<SimpleFluid::TpetraTypes<.*>, ${simplefluid_stage3_${simplefluid_final_mesh_kind}_mesh}[ ]*>")
     set(simplefluid_final_cell "${simplefluid_final_species_${simplefluid_final_mesh_kind}_cell}")
     set(simplefluid_final_face "${simplefluid_final_species_${simplefluid_final_mesh_kind}_face}")
     set(simplefluid_final_velocity "${simplefluid_final_species_${simplefluid_final_mesh_kind}_velocity}")
     set(simplefluid_final_material
         "SimpleFluid::MaterialPropertyFields<SimpleFluid::TpetraTypes<.*>, ${simplefluid_stage3_${simplefluid_final_mesh_kind}_mesh}[ ]*>")
     simplefluid_require_exact_api(
-        "^${simplefluid_final_model}::advance[(]double, double, ${simplefluid_final_cell} const&, ${simplefluid_final_cell} const&, ${simplefluid_final_velocity} const&, ${simplefluid_final_face} const&, ${simplefluid_final_material} const&, SimpleFluid::FVM::ALEControlVolumeState const[*], SimpleFluid::Dimension[)]$" 1)
+        "^${simplefluid_final_driver}::advance[(]double, double, ${simplefluid_final_cell} const&, ${simplefluid_final_cell} const&, ${simplefluid_final_velocity} const&, ${simplefluid_final_face} const&, ${simplefluid_final_material} const&, SimpleFluid::FVM::ALEControlVolumeState const[*], SimpleFluid::Dimension[)]$" 1)
+    simplefluid_require_exact_api(
+        "^${simplefluid_final_driver}::ReactingGasTransportDriver[(]${simplefluid_final_model}&[)]$" 2)
+    simplefluid_require_exact_api(
+        "^${simplefluid_final_driver}::set_transport_linear_solver_options[(]SimpleFluid::LinearSolverOptions[)]$" 1)
+    simplefluid_require_exact_api(
+        "^${simplefluid_final_driver}::transport_linear_solver_options[(][)] const$" 1)
     simplefluid_require_exact_api(
         "^${simplefluid_final_model}::population_escape_receipt[(][)] const$" 1)
 endforeach()
-simplefluid_require_exact_api("^SimpleFluid::ReactingGasModel<.*>[ ]*::advance[(].*[)]$" 1)
+simplefluid_require_exact_api("^SimpleFluid::ReactingGasTransportDriver<.*>[ ]*::advance[(].*[)]$" 1)
 
 # This preexisting facade has the same eleven definitions in NOX-OFF stubs and
 # NOX-ON implementations. Configuration alone grants no additional API budget.

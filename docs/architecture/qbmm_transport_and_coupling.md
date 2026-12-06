@@ -18,6 +18,12 @@ This contract governs spatial transport integrators, body forcing, coupled Fouri
 
 Assembles one weighted-scalar backward-Euler first-order upwind operator per bound phase across catalog species moles, $H_0$, $H_2$, $H_3$, and signed internal energy (with $H_1$ derived from species). Unbound phases share carrier-grouped multi-RHS linear solves (`use_multi_rhs_transport`, `transport_multi_rhs`) or opt into scalar solves; bound families skip the carrier group and advance via persistent packed cell/face multivectors (`qbmm_block_transport`) through identical positive Jacobi sweeps.
 
+Low-Mach carrier grouping uses the planner in `solvers/CarrierTransportPlan.hh`.
+The Boussinesq `ReactingGasTransportDriver` uses the same planner. Its model
+supplies the carrier and column identities, field versions, and physical
+acceptance checks. Residual correction reuses the frozen operator and RHS
+without evaluating the local source callbacks or publishing escape again.
+
 - **Flux & Donor Rules:** `SharedCarrier` uses zero drift; `SuppliedPhaseSlip` reads phase-ordered `CellState::drift_velocity` (m/s). Each phase selects its own upwind donor without normalizing counterflow fractions; momentum consumes summed physical mass rates (kg/s) and drift momentum flux, while pressure work uses material-volume packets.
 - **Residual & Subnormal Gates:** Nonzero endpoints must satisfy stored-matrix linear tolerance, local cell face balance, and closed-domain inventory `(64 + 2 * ranks) * epsilon` times old-plus-new stock magnitudes with no absolute floor. Nonzero subnormal concentrations/rates/sweeps pass a $1\epsilon$ relative check at power-of-two scale. Unreached vacuum stays exact zero.
 

@@ -15,6 +15,7 @@
 #include "geometry/mesh/OrthogonalCylindrial3D.hh"
 #include "solvers/BoussinesqSolver.hh"
 #include "solvers/MultiphysicsSolverCoupler.hh"
+#include "solvers/ReactingGasTransportDriver.hh"
 #include "utils/details/Binary64Arithmetic.hh"
 #include <memory>
 
@@ -242,6 +243,7 @@ void run_gas(const Options& options)
     settings.reaction_advance.maximumSubstep = dt / 99.5;
     settings.reaction_advance.maximumSubsteps = 100;
     Gas gas(mesh, settings);
+    SimpleFluid::ReactingGasTransportDriver<Pack, Mesh> gas_driver(gas);
     Field temperature(mesh, 300.0, "temperature"), pressure(mesh, 0.0, "pressure");
     SimpleFluid::VectorCellFieldStored<Pack, Mesh> velocity(mesh, Mesh::Vec3{}, "velocity");
     SimpleFluid::ScalarFaceFieldStored<Pack, Mesh> flux(mesh, 0.0, "flux");
@@ -264,14 +266,14 @@ void run_gas(const Options& options)
     const auto initial = gas.snapshot();
     double elapsed = 0.0, cpu = 0.0;
     // A warmup builds transport workspaces but is excluded from all measurements.
-    gas.advance(dt, dt, temperature, pressure, velocity, flux, material);
+    gas_driver.advance(dt, dt, temperature, pressure, velocity, flux, material);
     for (int step = 0; step < options.steps; ++step)
     {
         gas.restore(initial);
         Tpetra::getDefaultComm()->barrier();
         const auto start = Clock::now();
         const auto cpu_start = std::clock();
-        gas.advance(dt, dt, temperature, pressure, velocity, flux, material);
+        gas_driver.advance(dt, dt, temperature, pressure, velocity, flux, material);
         cpu += double(std::clock() - cpu_start) / CLOCKS_PER_SEC;
         elapsed += std::chrono::duration<double>(Clock::now() - start).count();
         bool hundred = true;

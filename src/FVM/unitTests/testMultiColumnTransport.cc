@@ -2,7 +2,6 @@
  * @file testMultiColumnTransport.cc
  * @brief Phase 1 tests for CarrierTransportPlan and multi-column FVM weighted transport.
  */
-#include "FVM/CarrierTransportPlan.hh"
 #include "FVM/TransportSystemFactory.hh"
 #include <gtest/gtest.h>
 
@@ -17,6 +16,7 @@
 #include "geometry/unitTests/test_skewed_prism_mesh_helpers.hh"
 #include "parallel/MeshPartitioner.hh"
 #include "solvers/BelosLinearSolver.hh"
+#include "solvers/CarrierTransportPlan.hh"
 #include "utils/testing_environment.hh"
 
 #include <Teuchos_CommHelpers.hpp>

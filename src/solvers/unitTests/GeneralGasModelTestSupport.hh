@@ -7,6 +7,7 @@
 #include "ReactingMixtureTestSupport.hh"
 #include "equations/BubblePopulationKinetics.hh"
 #include "equations/ReactingGasModel.hh"
+#include "solvers/ReactingGasTransportDriver.hh"
 #include "utils/CompensatedSum.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
@@ -318,6 +319,7 @@ template<SimpleFluid::MeshType Grid> struct Fixture
     Flux flux;
     typename Model::material_type material;
     Model model;
+    ReactingGasTransportDriver<Pack, Grid> driver{model};
     Fixture(SP<Grid> mesh, Parameters config = {})
         : grid(std::move(mesh)), parameters(std::move(config)),
           temperature(grid, parameters.temperature, "temperature"), pressure(grid, 0., "pressure"),
@@ -340,7 +342,7 @@ template<SimpleFluid::MeshType Grid> struct Fixture
     void initialize() { model.initialize_state(0, temperature, pressure, velocity, material); }
     void advance(double time, double dt, const FVM::ALEControlVolumeState* ale = nullptr)
     {
-        model.advance(time, dt, temperature, pressure, velocity, flux, material, ale);
+        driver.advance(time, dt, temperature, pressure, velocity, flux, material, ale);
     }
 };
 /** Clear only geometry/numeric transport state. Full configure() changes physical

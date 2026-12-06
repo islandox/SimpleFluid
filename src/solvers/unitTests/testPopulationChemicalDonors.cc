@@ -4,6 +4,7 @@
 #include "equations/BubblePopulationKinetics.hh"
 #include "equations/ReactingGasModel.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
+#include "solvers/ReactingGasTransportDriver.hh"
 #include "utils/testing_environment.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
@@ -111,6 +112,7 @@ struct Fixture
 {
     std::shared_ptr<Mesh> mesh = grid();
     Model model;
+    S::ReactingGasTransportDriver<Pack, Mesh> driver{model};
     Model::field_type temperature{mesh, 300., "T"}, pressure{mesh, 0., "p"};
     Model::velocity_field_type velocity{mesh, Mesh::Vec3{}, "U"};
     Model::face_flux_field_type flux{mesh, 0., "phi"};
@@ -138,7 +140,7 @@ struct Fixture
         for (std::size_t c = 0; c < mesh->num_owned_cells(); ++c)
             EXPECT_DOUBLE_EQ(mesh->cell_volume(static_cast<LO>(c)), 1);
     }
-    void advance() { model.advance(.01, .01, temperature, pressure, velocity, flux, material); }
+    void advance() { driver.advance(.01, .01, temperature, pressure, velocity, flux, material); }
     auto fields() const
     {
         std::map<std::string, std::vector<double>> result;
