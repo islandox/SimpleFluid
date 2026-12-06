@@ -243,7 +243,7 @@ template<TpetraTypePack Pack>
 auto BoussinesqSolver<Pack>::configure_turbulence(const TurbulenceModelOptions& options) -> turbulence_model_type&
 {
     auto& model = stored_turbulence_model();
-    model.configure(options, stored_material_properties(), d_model_options.reference_density);
+    d_turbulence_driver.configure(model, options, stored_material_properties(), d_model_options.reference_density);
     return model;
 }
 
@@ -258,7 +258,7 @@ template<TpetraTypePack Pack>
 auto BoussinesqSolver<Pack>::configure_turbulence(const Database& database) -> turbulence_model_type&
 {
     auto& model = stored_turbulence_model();
-    model.configure(database, stored_material_properties(), d_model_options.reference_density);
+    d_turbulence_driver.configure(model, database, stored_material_properties(), d_model_options.reference_density);
     return model;
 }
 
@@ -270,7 +270,7 @@ auto BoussinesqSolver<Pack>::configure_turbulence(const Database& database) -> t
  */
 template<TpetraTypePack Pack> bool BoussinesqSolver<Pack>::remove_turbulence_model() noexcept
 {
-    return stored_turbulence_model().disable();
+    return d_turbulence_driver.disable(stored_turbulence_model());
 }
 
 /**
@@ -719,7 +719,7 @@ template<TpetraTypePack Pack> void BoussinesqSolver<Pack>::advance_turbulence(sc
             static_cast<scalar_type>(d_problem.time_options().thermal_expansion),
             d_model_options.density_feedback_enabled};
         const auto turbulence_statistics =
-            turbulence->advance(velocity(), projected_face_fluxes(), boussinesq_velocity_boundary_cache(), time_step,
+            d_turbulence_driver.advance(*turbulence, velocity(), projected_face_fluxes(), boussinesq_velocity_boundary_cache(), time_step,
                 stored_material_properties(), d_model_options.reference_density,
                 d_problem.time_options().non_orthogonal_treatment, d_problem.linear_options(), &buoyancy_context);
         d_last_step_statistics.add(turbulence_statistics);
@@ -1233,7 +1233,7 @@ auto BoussinesqSolver<Pack>::evaluate_diagnostics(const SolverDiagnosticsOptions
     diagnostic_u.sync_ghosts();diagnostic_p.sync_ghosts();
     const auto* ale=d_accepted_diagnostic_ale && d_accepted_diagnostic_ale->accepted_step==this->step_index() ? &*d_accepted_diagnostic_ale : nullptr;
     const auto* active = find_turbulence_model();
-    std::optional<typename turbulence_model_type::Diagnostics> turbulence;
+    std::optional<typename turbulence_driver_type::Diagnostics> turbulence;
     const auto cache=ale ? *ale->velocity_boundary : FVM::cache_velocity_boundary_conditions<Pack>(d_mesh,d_problem.boundary_conditions());
     auto reconstruct=[&](face_flux_field_type& output) {
         canonical_face_flux_workspace_type workspace(d_mesh);
@@ -1267,7 +1267,7 @@ auto BoussinesqSolver<Pack>::evaluate_diagnostics(const SolverDiagnosticsOptions
     const auto gravity=d_problem.time_options().gravity_vector();
     const turbulence_buoyancy_context_type buoyancy{&temperature(),&d_problem.boundary_conditions().temperature,
         {gravity.x,gravity.y,gravity.z},d_problem.time_options().thermal_expansion,d_model_options.density_feedback_enabled};
-    if(active) turbulence.emplace(active->evaluate_diagnostics(diagnostic_u,flux,cache,
+    if(active) turbulence.emplace(d_turbulence_driver.evaluate_diagnostics(*active, diagnostic_u,flux,cache,
         d_problem.time_options().time_step,stored_material_properties(),d_model_options.reference_density,
         d_problem.time_options().non_orthogonal_treatment,&buoyancy,d_problem.time_options().physical_time,options.include_cell_data));
     const auto* rebuilt=turbulence ? turbulence->model.get() : nullptr;

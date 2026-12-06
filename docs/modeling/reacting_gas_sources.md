@@ -44,16 +44,16 @@ There are no compatibility aliases or enabled single-species fallbacks.
 | Reacting field adapter | `ReactingGasModel`, explicit typed `ReactingGasOptions` and `ReactingGasMode::Species`, with a supplied schema/mechanism and declared material/source laws |
 | Material state and accepted accounting | `species_field(id, phase, population)`, finite reactants, typed histories and accepted event receipts |
 | Chemical and external source input | Supplied reaction extents/rates or named external material packets, with independent heat ownership |
-| Standalone scalar source/decay | `ScalarSourceDecayTransport` with independent scalar source terms, decay constants and conservative transport |
+| Standalone scalar source/decay | `ScalarSourceDecayTransport` and `ScalarSourceDecayDriver` with independent scalar source terms, decay constants and conservative transport |
 | Reacting-VoF integration | Deferred; no supported generic VoF integration is enabled |
 | Application examples | `reacting_solution_tank_demo` and `heated_solution_tank_sst`, with explicit application inputs |
 
 Explicit retired keys reject even when the model is disabled. A flat database
 cannot manufacture a species catalog or infer material physics; enabled setup
-requires the typed C++ provider seam. `ScalarSourceDecayTransport` retains
-standalone analytic source/decay and conservative scalar transport. Its sources
-are supplied independently; it owns neither a reaction mechanism nor heat-yield
-coupling.
+requires the typed C++ provider seam. `ScalarSourceDecayTransport` supplies the
+analytical update and conservative weighted transport closure.
+`ScalarSourceDecayDriver` runs the optional solves and publishes the groups
+after validating their balances. Callers supply the source terms independently.
 
 Hydrogen and IF97 data remain explicit application choices in the matched
 reference cases. Their provenance and H2 result labels describe those chosen

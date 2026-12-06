@@ -9,12 +9,15 @@
  *
  */
 
-#include "geometry/MeshConcepts.hh"
-#include "FVM/TransportSystemFactory.hh"
 #include "TurbulenceScalarTransportEquation.hh"
-#include "equations/CollectiveValidation.hh"
 
+#include "FVM/details/OperatorDetails.hh"
+#include "equations/CollectiveValidation.hh"
+#include "equations/EquationValidation.hh"
+
+#include <algorithm>
 #include <cmath>
+#include <memory>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -34,76 +37,21 @@ TurbulenceScalarTransportEquation<Pack, MeshType>::TurbulenceScalarTransportEqua
     SP<const mesh_type> mesh, BoundaryConditionMap boundary_conditions)
     : d_mesh(EquationValidation::require_non_null_mesh(std::move(mesh),
                                                        "TurbulenceScalarTransportEquation")),
-      d_transport_geometry_cache(*d_mesh),
       d_boundary_conditions(std::move(boundary_conditions)),
-      d_unit_weight(d_mesh, scalar_type{1}, "turbulence_scalar_unit_weight"),
-      d_candidate(d_mesh, "turbulence_scalar_candidate", false)
+      d_unit_weight(d_mesh, scalar_type{1}, "turbulence_scalar_unit_weight")
 {
 }
 
-/**
- * @brief Validate, assemble, and solve one positive scalar transport step.
- * @tparam Pack Tpetra type pack used by the equation.
- * @param old_state Accepted scalar state from the previous step.
- * @param face_fluxes Oriented volumetric face fluxes.
- * @param time_step Positive physical time step.
- * @param effective_diffusivity Cell effective diffusivity.
- * @param[out] state Accepted updated scalar state.
- * @param explicit_source Non-negative explicit source provider.
- * @param implicit_sink Non-negative linearized sink provider.
- * @param positive_floor Strict positive lower bound for accepted values.
- * @param treatment Non-orthogonal diffusion treatment.
- * @param linear_options Linear-solver configuration.
- * @param boundary_overrides Optional dynamic face and cell overrides.
- * @return Linear-solver convergence statistics.
- * @throws std::invalid_argument if any transport input is invalid.
- * @throws std::runtime_error if the solve fails or produces non-finite data.
- */
 template <TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
-auto TurbulenceScalarTransportEquation<Pack, MeshType>::advance(
-    const field_type& old_state, const face_field_type& face_fluxes, scalar_type time_step,
-    const field_type& effective_diffusivity, field_type& state,
-    const scalar_provider_type& explicit_source, const scalar_provider_type& implicit_sink,
-    scalar_type positive_floor, FVM::NonOrthogonalTreatment treatment,
-    const LinearSolverOptions& linear_options,
-    const boundary_overrides_type* boundary_overrides,
-    FVM::FaceCoefficientInterpolation coefficient_interpolation) const
-    -> LinearSolveStatistics
+auto TurbulenceScalarTransportEquation<Pack, MeshType>::close(
+    const TransportInput& input, const field_type* destination) const -> ClosedStep
 {
-    return run(old_state, face_fluxes, time_step, effective_diffusivity, state,
-               explicit_source, implicit_sink, positive_floor, treatment, linear_options,
-               boundary_overrides, coefficient_interpolation, nullptr, false);
-}
-
-template <TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
-auto TurbulenceScalarTransportEquation<Pack, MeshType>::evaluate_diagnostics(
-    const field_type& values, const face_field_type& face_fluxes,
-    const field_type& effective_diffusivity, const scalar_provider_type& explicit_source,
-    const scalar_provider_type& implicit_sink, scalar_type positive_floor,
-    FVM::NonOrthogonalTreatment treatment, const boundary_overrides_type* boundary_overrides,
-    FVM::FaceCoefficientInterpolation coefficient_interpolation, bool include_cells) const
-    -> TurbulenceScalarDiagnostics<scalar_type>
-{
-    TurbulenceScalarTransportEquation scratch(d_mesh, d_boundary_conditions);
-    TurbulenceScalarDiagnostics<scalar_type> result;
-    scratch.run(values, face_fluxes, scalar_type{1}, effective_diffusivity, scratch.d_candidate,
-                explicit_source, implicit_sink, positive_floor, treatment, {}, boundary_overrides,
-                coefficient_interpolation, &result, include_cells);
-    return result;
-}
-
-template <TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
-auto TurbulenceScalarTransportEquation<Pack, MeshType>::run(
-    const field_type& old_state, const face_field_type& face_fluxes, scalar_type time_step,
-    const field_type& effective_diffusivity, field_type& state,
-    const scalar_provider_type& explicit_source, const scalar_provider_type& implicit_sink,
-    scalar_type positive_floor, FVM::NonOrthogonalTreatment treatment,
-    const LinearSolverOptions& linear_options,
-    const boundary_overrides_type* boundary_overrides,
-    FVM::FaceCoefficientInterpolation coefficient_interpolation,
-    TurbulenceScalarDiagnostics<scalar_type>* diagnostics, bool include_cells) const
-    -> LinearSolveStatistics
-{
+    const auto& old_state = input.old_state;
+    const auto& face_fluxes = input.face_fluxes;
+    const auto& explicit_source = input.explicit_source;
+    const auto& implicit_sink = input.implicit_sink;
+    const auto positive_floor = input.positive_floor;
+    const auto* boundary_overrides = input.boundary_overrides;
     constexpr const char* class_name = "TurbulenceScalarTransportEquation";
     /** @brief Validated boundary condition prepared for transport assembly. */
     struct PreparedBoundaryData
@@ -113,15 +61,17 @@ auto TurbulenceScalarTransportEquation<Pack, MeshType>::run(
         bool active = false;
     };
 
-    std::vector<scalar_type> source_values(d_mesh->num_owned_cells());
-    std::vector<scalar_type> sink_values(d_mesh->num_owned_cells());
-    std::vector<std::optional<scalar_type>> fixed_cell_values(
-        d_mesh->num_owned_cells());
-    std::vector<PreparedBoundaryData> prepared_boundaries(
-        d_mesh->num_faces());
+    struct PreparedData
+    {
+        std::vector<scalar_type> source_values;
+        std::vector<scalar_type> sink_values;
+        std::vector<std::optional<scalar_type>> fixed_cell_values;
+        std::vector<PreparedBoundaryData> boundaries;
+    };
+
+    std::shared_ptr<PreparedData> data;
     const auto old_state_values = old_state.local_read_view();
-    const auto diffusivity_values =
-        effective_diffusivity.local_read_view();
+    const auto diffusivity_values = input.effective_diffusivity.local_read_view();
     const auto face_flux_values = face_fluxes.owned_read_view();
     collective_detail::collective_local_validation(
         *d_mesh, "Turbulence scalar transport input validation",
@@ -129,10 +79,13 @@ auto TurbulenceScalarTransportEquation<Pack, MeshType>::run(
         {
             EquationValidation::require_mesh_match(*d_mesh, old_state, class_name);
             EquationValidation::require_mesh_match(*d_mesh, face_fluxes, class_name);
-            EquationValidation::require_mesh_match(*d_mesh, effective_diffusivity, class_name);
-            EquationValidation::require_mesh_match(*d_mesh, state, class_name);
+            EquationValidation::require_mesh_match(*d_mesh, input.effective_diffusivity, class_name);
+            if (destination != nullptr)
+            {
+                EquationValidation::require_mesh_match(*d_mesh, *destination, class_name);
+            }
 
-            if (!std::isfinite(time_step) || time_step <= scalar_type{})
+            if (!std::isfinite(input.time_step) || input.time_step <= scalar_type{})
             {
                 throw std::invalid_argument("TurbulenceScalarTransportEquation requires a positive "
                                             "finite time step.");
@@ -194,6 +147,13 @@ auto TurbulenceScalarTransportEquation<Pack, MeshType>::run(
                 }
             }
 
+            data = std::make_shared<PreparedData>();
+            const auto owned_cells = d_mesh->num_owned_cells();
+            data->source_values.resize(owned_cells);
+            data->sink_values.resize(owned_cells);
+            data->fixed_cell_values.resize(owned_cells);
+            data->boundaries.resize(d_mesh->num_faces());
+
             for (size_t owned = 0; owned < d_mesh->num_owned_cells(); ++owned)
             {
                 const auto cell_lid = static_cast<local_ordinal_type>(owned);
@@ -211,8 +171,8 @@ auto TurbulenceScalarTransportEquation<Pack, MeshType>::run(
                         "TurbulenceScalarTransportEquation requires a finite "
                         "non-negative implicit sink.");
                 }
-                source_values[owned] = source;
-                sink_values[owned] = sink;
+                data->source_values[owned] = source;
+                data->sink_values[owned] = sink;
 
                 if (boundary_overrides != nullptr &&
                     boundary_overrides->fixed_cell_value)
@@ -228,7 +188,7 @@ auto TurbulenceScalarTransportEquation<Pack, MeshType>::run(
                             "values must be finite and at or above the "
                             "positive floor.");
                     }
-                    fixed_cell_values[owned] = fixed_value;
+                    data->fixed_cell_values[owned] = fixed_value;
                 }
             }
 
@@ -336,7 +296,7 @@ auto TurbulenceScalarTransportEquation<Pack, MeshType>::run(
                         }
                     }
 
-                    auto& prepared = prepared_boundaries.at(
+                    auto& prepared = data->boundaries.at(
                         static_cast<size_t>(face_lid));
                     prepared.condition = condition;
                     prepared.value = value;
@@ -357,154 +317,82 @@ auto TurbulenceScalarTransportEquation<Pack, MeshType>::run(
     int all_diffusivities_positive = 0;
     Teuchos::reduceAll(*d_mesh->owned_cell_map()->getComm(), Teuchos::REDUCE_MIN,
         1, &local_all_diffusivities_positive, &all_diffusivities_positive);
-    auto boundary_condition = [&](int batch_id, size_t in_batch_id)
+    const auto boundary_face = [mesh = d_mesh](int batch_id, size_t in_batch_id)
     {
-        const auto face_lid =
-            d_mesh->boundary_batches().at(batch_id).face_lids.at(
-                in_batch_id);
-        const auto& prepared = prepared_boundaries.at(
-            static_cast<size_t>(face_lid));
-        return prepared.active ? prepared.condition
-                               : BoundaryCondition{};
+        return static_cast<size_t>(mesh->boundary_batches().at(batch_id).face_lids.at(in_batch_id));
     };
-    auto boundary_value = [&](int batch_id, size_t in_batch_id) -> scalar_type
-    {
-        const auto face_lid =
-            d_mesh->boundary_batches().at(batch_id).face_lids.at(
-                in_batch_id);
-        return prepared_boundaries.at(
-            static_cast<size_t>(face_lid)).value;
-    };
-    auto source = [&](local_ordinal_type cell_lid) -> scalar_type
-    { return source_values[static_cast<size_t>(cell_lid)]; };
-    scalar_provider_type sink = [&](local_ordinal_type cell_lid) -> scalar_type
-    { return sink_values[static_cast<size_t>(cell_lid)]; };
-    typename boundary_overrides_type::fixed_cell_value_provider_type
-        fixed_cell_value =
-            [&](local_ordinal_type cell_lid)
-                -> std::optional<scalar_type>
-    {
-        return fixed_cell_values.at(static_cast<size_t>(cell_lid));
-    };
-    const auto* correction_field =
-        treatment == FVM::NonOrthogonalTreatment::Implicit ? nullptr : &old_state;
-    const auto requires_non_orthogonal_graph = treatment != FVM::NonOrthogonalTreatment::Explicit;
-    if (requires_non_orthogonal_graph && !d_cached_graph_supports_non_orthogonal_correction)
-    {
-        d_cached_transport_matrix = Teuchos::null;
-    }
-
-    FVM::ScalarTransportDiscretization discretization;
-    if (diagnostics) discretization.mode = FVM::AssemblyMode::Steady;
-    auto system = [&]()
-    {
-        try
-        {
-            return FVM::TransportSystemFactory<Pack, mesh_type>::assemble(
-                typename FVM::TransportSystemFactory<Pack, mesh_type>::WeightedScalarTerms{
-                    .history = {old_state, time_step},
-                    .face_fluxes = face_fluxes,
-                    .coefficients = {d_unit_weight, d_unit_weight, effective_diffusivity},
-                    .sources = {.source = source, .implicit_sink = std::move(sink)},
-                    .constraints = {.fixed_cell_value = std::move(fixed_cell_value)}},
-                typename FVM::TransportSystemFactory<Pack, mesh_type>::WeightedScalarBoundary{
-                    .condition = boundary_condition,
-                    .value = boundary_value,
-                    .coefficients = boundary_overrides != nullptr ? boundary_overrides->boundary_diffusivity : nullptr},
-                typename FVM::TransportSystemFactory<Pack, mesh_type>::WeightedScalarOptions{
-                    .discretization = discretization,
-                    .correction = {treatment, correction_field},
-                    .coefficient_interpolation = coefficient_interpolation},
-                typename FVM::TransportSystemFactory<Pack, mesh_type>::WeightedScalarContext{
-                    .cached_matrix = d_cached_transport_matrix, .geometry_cache = &d_transport_geometry_cache});
-        }
-        catch (...)
-        {
-            d_cached_transport_matrix = Teuchos::null;
-            d_cached_graph_supports_non_orthogonal_correction = false;
-            throw;
-        }
-    }();
-    if (diagnostics)
-    {
-        std::vector<scalar_type> volumes;
-        const auto& geometry = d_transport_geometry_cache.assembly_geometry();
-        std::vector<unsigned char> excluded(d_mesh->num_owned_cells());
-        std::vector<unsigned char> inverse(d_mesh->num_owned_cells());
-        for (size_t i = 0; i < d_mesh->num_owned_cells(); ++i)
-        {
-            volumes.push_back(geometry.volumes[i]);
-            excluded[i] = fixed_cell_values[i].has_value();
-            inverse[i] = !excluded[i];
-        }
-        diagnostics->pde = FVM::steady_residual_report<Pack>(*system.matrix, *system.rhs,
-            old_state.owned_data(), volumes, excluded, include_cells);
-        // Wall constraints compare field values, rather than an identity row per volume.
-        std::vector<scalar_type> mismatch(volumes.size()), constraint_scale(volumes.size());
-        for (size_t i = 0; i < volumes.size(); ++i)
-            if (fixed_cell_values[i])
+    const auto* correction_field = input.treatment == FVM::NonOrthogonalTreatment::Implicit ? nullptr : &old_state;
+    return {
+        .terms = {
+            .history = {old_state, input.time_step},
+            .face_fluxes = face_fluxes,
+            .coefficients = {d_unit_weight, d_unit_weight, input.effective_diffusivity},
+            .sources = {
+                .source = [data](local_ordinal_type cell_lid)
+                {
+                    return data->source_values[static_cast<size_t>(cell_lid)];
+                },
+                .implicit_sink = [data](local_ordinal_type cell_lid)
+                {
+                    return data->sink_values[static_cast<size_t>(cell_lid)];
+                }},
+            .constraints = {
+                .fixed_cell_value = [data](local_ordinal_type cell_lid)
+                {
+                    return data->fixed_cell_values.at(static_cast<size_t>(cell_lid));
+                }}},
+        .boundary = {
+            .condition = [data, boundary_face](int batch_id, size_t in_batch_id)
             {
-                const auto value = old_state_values(static_cast<local_ordinal_type>(i), 0);
-                mismatch[i] = (value - *fixed_cell_values[i]) * volumes[i];
-                constraint_scale[i] = (std::abs(value) + std::abs(*fixed_cell_values[i])) * volumes[i];
-            }
-        diagnostics->constraints = FVM::integrated_residual_report<scalar_type>(mismatch,
-            constraint_scale, volumes, *d_mesh->owned_cell_map()->getComm(), include_cells, inverse);
-        return {};
-    }
-    d_cached_transport_matrix = system.matrix;
-    if (requires_non_orthogonal_graph && all_diffusivities_positive)
-    {
-        d_cached_graph_supports_non_orthogonal_correction = true;
-    }
+                const auto& prepared = data->boundaries.at(boundary_face(batch_id, in_batch_id));
+                return prepared.active ? prepared.condition : BoundaryCondition{};
+            },
+            .value = [data, boundary_face](int batch_id, size_t in_batch_id)
+            {
+                return data->boundaries.at(boundary_face(batch_id, in_batch_id)).value;
+            },
+            .coefficients = boundary_overrides != nullptr ? boundary_overrides->boundary_diffusivity : nullptr},
+        .options = {
+            .discretization = {.mode = input.mode},
+            .correction = {input.treatment, correction_field},
+            .coefficient_interpolation = input.coefficient_interpolation},
+        .all_diffusivities_positive = all_diffusivities_positive != 0};
+}
 
-    auto& candidate = d_candidate;
-    candidate.owned_data().update(
-        scalar_type{1}, old_state.owned_data(), scalar_type{0});
-    d_linear_solver.notify_operator_values_changed();
-    Teuchos::RCP<const typename Pack::matrix_type> matrix = system.matrix;
-    const auto statistics = d_linear_solver.solve_with_statistics(
-        matrix, *system.rhs, candidate.owned_data(), linear_options);
+template <TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+PositivityClippingStatistics TurbulenceScalarTransportEquation<Pack, MeshType>::validate_and_floor(
+    field_type& candidate, bool converged, scalar_type positive_floor,
+    std::span<const typename mesh_type::scalar_type> volumes) const
+{
     PositivityClippingStatistics clipping;
-    {
-        auto candidate_values = candidate.owned_write_view();
-        collective_detail::collective_local_validation(
-            *d_mesh, "Turbulence scalar transport candidate validation",
-            [&]
+    auto candidate_values = candidate.owned_write_view();
+    collective_detail::collective_local_validation(
+        *d_mesh, "Turbulence scalar transport candidate validation",
+        [&]
+        {
+            if (!converged)
             {
-                if (!statistics.converged)
+                throw std::runtime_error("Turbulence scalar transport solve did not converge.");
+            }
+            for (size_t owned = 0; owned < d_mesh->num_owned_cells(); ++owned)
+            {
+                const auto cell_lid = static_cast<local_ordinal_type>(owned);
+                const auto value = candidate_values(cell_lid, 0);
+                if (!std::isfinite(value))
                 {
-                    throw std::runtime_error(
-                        "Turbulence scalar transport solve did not converge.");
+                    throw std::runtime_error("Turbulence scalar transport produced a non-finite value.");
                 }
-                for (size_t owned = 0;
-                     owned < d_mesh->num_owned_cells(); ++owned)
+                if (value < positive_floor)
                 {
-                    const auto cell_lid =
-                        static_cast<local_ordinal_type>(owned);
-                    const auto value = candidate_values(cell_lid, 0);
-                    if (!std::isfinite(value))
-                    {
-                        throw std::runtime_error(
-                            "Turbulence scalar transport produced a "
-                            "non-finite value.");
-                    }
-                    if (value < positive_floor)
-                    {
-                        const auto correction = positive_floor - value;
-                        ++clipping.count;
-                        clipping.max_correction = std::max(clipping.max_correction, static_cast<real_t>(correction));
-                        clipping.volume_integral += correction * d_transport_geometry_cache.assembly_geometry().volumes[owned];
-                        candidate_values(cell_lid, 0) = positive_floor;
-                    }
+                    const auto correction = positive_floor - value;
+                    ++clipping.count;
+                    clipping.max_correction = std::max(clipping.max_correction, static_cast<real_t>(correction));
+                    clipping.volume_integral += correction * volumes[owned];
+                    candidate_values(cell_lid, 0) = positive_floor;
                 }
-            });
-    }
-
-    state.owned_data().update(scalar_type{1}, candidate.owned_data(), scalar_type{0});
-    d_mesh->sync_periodic_boundaries(state);
-    d_clipping = clipping;
-    return statistics;
+            }
+        });
+    return clipping;
 }
 
 template <TpetraTypePack Pack, SimpleFluid::MeshType MeshType>

@@ -1,5 +1,5 @@
 #include "FVM/FaceFlux.hh"
-#include "FVM/SteadyDiagnostics.hh"
+#include "solvers/SteadyDiagnostics.hh"
 #include "FVM/TransportSystemFactory.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"

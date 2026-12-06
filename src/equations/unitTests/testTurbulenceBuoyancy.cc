@@ -11,7 +11,7 @@
 
 #include <gtest/gtest.h>
 
-#include "equations/turbulence/TurbulenceModel.hh"
+#include "solvers/TurbulenceSolveDriver.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
 #include "utils/testing_environment.hh"
 
@@ -157,7 +157,7 @@ void initialize_linear_temperature(Field& temperature)
 }
 
 SimpleFluid::LinearSolveSummary advance(
-    Model& model,
+    SimpleFluid::TurbulenceSolveDriver<Pack>& model_driver, Model& model,
     const SimpleFluid::BoundaryConditionSet& boundaries,
     Material& material,
     const SimpleFluid::TurbulenceBuoyancyContext<Pack>* context,
@@ -174,7 +174,7 @@ SimpleFluid::LinearSolveSummary advance(
     SimpleFluid::LinearSolverOptions linear_options;
     linear_options.tolerance = 1.0e-12;
     linear_options.max_iterations = 400;
-    return model.advance(
+    return model_driver.advance(model,
         velocity, zero_fluxes, velocity_cache, 1.0e-6, material,
         reference_density,
         SimpleFluid::FVM::NonOrthogonalTreatment::Explicit,
@@ -216,10 +216,11 @@ TEST(TurbulenceBuoyancyTest,
                 SimpleFluid::TurbulenceBuoyancyModel::None;
         }
         Model model(mesh, boundaries);
-        model.configure(
+        SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
+        model_driver.configure(model,
             local_options, material, reference_density);
         const auto summary = advance(
-            model, boundaries, material, &context, velocity);
+            model_driver, model, boundaries, material, &context, velocity);
         EXPECT_TRUE(summary.converged);
         const auto* epsilon = model.dissipation_rate();
         EXPECT_NE(epsilon, nullptr);
@@ -268,8 +269,9 @@ TEST(TurbulenceBuoyancyTest,
             auto material = make_material(mesh);
             const auto boundaries = zero_gradient_box_boundaries();
             Model model(mesh, boundaries);
+            SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
             const auto options = buoyancy_options(closure);
-            model.configure(options, material, reference_density);
+            model_driver.configure(model, options, material, reference_density);
 
             Field temperature(mesh, "temperature");
             initialize_linear_temperature(temperature);
@@ -284,7 +286,7 @@ TEST(TurbulenceBuoyancyTest,
 
             const auto summary =
                 advance(
-                    model, boundaries, material, &context,
+                    model_driver, model, boundaries, material, &context,
                     {0.0, 1.0, 0.0});
             ASSERT_TRUE(summary.converged);
             EXPECT_EQ(summary.solves, 2);
@@ -293,11 +295,12 @@ TEST(TurbulenceBuoyancyTest,
             baseline_options.buoyancy_model =
                 SimpleFluid::TurbulenceBuoyancyModel::None;
             Model baseline(mesh, boundaries);
-            baseline.configure(
+            SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(baseline)::mesh_type> baseline_driver;
+            baseline_driver.configure(baseline,
                 baseline_options, material, reference_density);
             const auto baseline_summary =
                 advance(
-                    baseline, boundaries, material, &context,
+                    baseline_driver, baseline, boundaries, material, &context,
                     {0.0, 1.0, 0.0});
             ASSERT_TRUE(baseline_summary.converged);
 
@@ -396,17 +399,18 @@ TEST(TurbulenceBuoyancyTest,
 
         const auto boundaries = slip_box_boundaries();
         Model model(mesh, boundaries);
+        SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
         const ClosureCase closure{
             "standardKEpsilon", ModelType::StandardKEpsilon, false};
         const auto options = buoyancy_options(closure);
-        model.configure(options, material, reference_density);
+        model_driver.configure(model, options, material, reference_density);
 
         SimpleFluid::TurbulenceBuoyancyContext<Pack> context;
         context.gravity = {gravity_x, 0.0, 0.0};
         context.thermal_expansion = thermal_expansion;
         context.density_feedback_enabled = true;
         const auto summary =
-            advance(model, boundaries, material, &context);
+            advance(model_driver, model, boundaries, material, &context);
         ASSERT_TRUE(summary.converged);
 
         const auto* production = model.buoyancy_production();
@@ -439,13 +443,14 @@ TEST(TurbulenceBuoyancyTest, RejectsInvalidBuoyancyContexts)
     auto material = make_material(mesh);
     const auto boundaries = slip_box_boundaries();
     Model model(mesh, boundaries);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
     const ClosureCase closure{
         "standardKEpsilon", ModelType::StandardKEpsilon, false};
-    model.configure(
+    model_driver.configure(model,
         buoyancy_options(closure), material, reference_density);
 
     EXPECT_THROW(
-        advance(model, boundaries, material, nullptr),
+        advance(model_driver, model, boundaries, material, nullptr),
         std::invalid_argument);
 
     Field temperature(mesh, "temperature");
@@ -455,7 +460,7 @@ TEST(TurbulenceBuoyancyTest, RejectsInvalidBuoyancyContexts)
     missing_boundaries.gravity = {1.0, 0.0, 0.0};
     missing_boundaries.thermal_expansion = thermal_expansion;
     EXPECT_THROW(
-        advance(model, boundaries, material, &missing_boundaries),
+        advance(model_driver, model, boundaries, material, &missing_boundaries),
         std::invalid_argument);
 
     const auto temperature_boundaries =
@@ -465,7 +470,7 @@ TEST(TurbulenceBuoyancyTest, RejectsInvalidBuoyancyContexts)
         &temperature_boundaries;
     negative_expansion.thermal_expansion = -thermal_expansion;
     EXPECT_THROW(
-        advance(model, boundaries, material, &negative_expansion),
+        advance(model_driver, model, boundaries, material, &negative_expansion),
         std::invalid_argument);
 
     auto other_mesh = make_mesh();
@@ -475,7 +480,7 @@ TEST(TurbulenceBuoyancyTest, RejectsInvalidBuoyancyContexts)
     foreign_temperature.temperature_boundary_conditions =
         &temperature_boundaries;
     EXPECT_THROW(
-        advance(model, boundaries, material, &foreign_temperature),
+        advance(model_driver, model, boundaries, material, &foreign_temperature),
         std::invalid_argument);
 }
 
@@ -496,6 +501,7 @@ TEST(TurbulenceBuoyancyTest,
             SimpleFluid::BoundaryConditionType::NoSlip, {}};
 
         Model model(mesh, boundaries);
+        SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
         SimpleFluid::TurbulenceModelOptions options;
         options.model = model_type;
         options.initial_turbulent_kinetic_energy = 0.2;
@@ -508,7 +514,7 @@ TEST(TurbulenceBuoyancyTest,
         }
         ASSERT_FALSE(options.initial_wall_distance.has_value());
         ASSERT_NO_THROW(
-            model.configure(options, material, reference_density));
+            model_driver.configure(model, options, material, reference_density));
 
         const auto* distance = model.wall_distance();
         ASSERT_NE(distance, nullptr);
@@ -523,7 +529,7 @@ TEST(TurbulenceBuoyancyTest,
         }
 
         const auto summary =
-            advance(model, boundaries, material, nullptr);
+            advance(model_driver, model, boundaries, material, nullptr);
         ASSERT_TRUE(summary.converged);
         ASSERT_NE(model.specific_dissipation_rate(), nullptr);
         for (size_t owned = 0;
@@ -550,18 +556,19 @@ TEST(TurbulenceBuoyancyTest, RejectsMissingOrUnknownAutomaticWallSelection)
     auto material = make_material(mesh);
     const auto boundaries = slip_box_boundaries();
     Model model(mesh, boundaries);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
 
     SimpleFluid::TurbulenceModelOptions options;
     options.model = ModelType::BSLKOmega;
     EXPECT_THROW(
-        model.configure(options, material, reference_density),
+        model_driver.configure(model, options, material, reference_density),
         std::invalid_argument);
     EXPECT_FALSE(model.enabled());
 
     options.model = ModelType::SSTKOmega;
     options.wall_distance_boundaries = {"not_a_boundary"};
     EXPECT_THROW(
-        model.configure(options, material, reference_density),
+        model_driver.configure(model, options, material, reference_density),
         std::invalid_argument);
     EXPECT_FALSE(model.enabled());
 }
@@ -587,12 +594,13 @@ TEST(TurbulenceBuoyancyTest, NativeDiagnosticsReassembleSignedBuoyancyWithoutPub
     {
         SCOPED_TRACE(closure.name);
         Model model(mesh, boundaries);
-        model.configure(buoyancy_options(closure), material, reference_density);
+        SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
+        model_driver.configure(model, buoyancy_options(closure), material, reference_density);
         const auto accepted = model.buoyancy_production()->value(0);
         for (double sign : {-1.0, 1.0})
         {
             context.gravity = {3 * sign, 0, 0};
-            auto diagnostic = model.evaluate_diagnostics(velocity, flux, cache, 1e-6,
+            auto diagnostic = model_driver.evaluate_diagnostics(model, velocity, flux, cache, 1e-6,
                 material, reference_density, SimpleFluid::FVM::NonOrthogonalTreatment::Explicit,
                 &context);
             EXPECT_LT(sign * diagnostic.model->buoyancy_production()->value(0), 0);

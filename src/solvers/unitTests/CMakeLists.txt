@@ -906,7 +906,7 @@ simplefluid_add_mpi_test(
     NAME ScalarSourceDecayConfiguration_2procs
     TARGET testPhase13PlusModels
     PROCS 2
-    ARGS "--gtest_filter=ScalarSourceDecayTransportTest.CollectivelyRejectsRankDivergentConfigurationAndSource"
+    ARGS "--gtest_filter=ScalarSourceDecayTransportTest.CollectivelyRejectsRankDivergentConfigurationAndSource:ScalarSourceDecayTransportTest.RejectsLateBalanceFailureAndAliasingThenReplays"
     LABELS "mpi;scalar_source_decay;validation"
     TIMEOUT 120)
 
@@ -930,7 +930,7 @@ simplefluid_add_mpi_test(
     NAME ScalarVoidDiffusionConservation_2procs
     TARGET testPhase13PlusModels
     PROCS 2
-    ARGS "--gtest_filter=ScalarVoidFractionModelTest.DiffusionSmoothsAndConservesGlobalVoid"
+    ARGS "--gtest_filter=ScalarVoidFractionModelTest.DiffusionSmoothsAndConservesGlobalVoid:ScalarVoidFractionModelTest.RejectsRankLocalSourceFailureAndAliasingThenReplays"
     LABELS "mpi;void_fraction"
     TIMEOUT 120)
 
@@ -1021,6 +1021,12 @@ simplefluid_add_mpi_test(
     ARGS "--gtest_filter=TurbulentBoussinesqSolverTest.CoupledBackendsAdvanceCombinedRansReactingGasAndFeedback:TurbulentBoussinesqSolverTest.AdvancesWallTreatmentClosurePairingsThroughSegregatedAndCoupledSolvers"
     LABELS "mpi;pressure_velocity;composite;turbulence;reacting_gas"
     TIMEOUT 180)
+
+foreach(_steady_ranks IN ITEMS 2 4)
+  simplefluid_add_mpi_test(NAME SteadyDiagnostics_${_steady_ranks}procs
+    TARGET testSteadyDiagnostics PROCS ${_steady_ranks}
+    LABELS "mpi;steady;diagnostics;empty_rank" TIMEOUT 60)
+endforeach()
 
 foreach(_region_procs IN ITEMS 2 4)
     simplefluid_add_mpi_test(NAME MultiRegionFlow_${_region_procs}procs TARGET testCoupledSolverBackends

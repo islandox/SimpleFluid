@@ -417,7 +417,7 @@ public:
     /**
      * @brief Close the accepted steam inventory after scalar void is updated.
      *
-     * Call exactly once after `ScalarVoidFractionModel::update_explicit()` for
+     * Call exactly once after the scalar void driver advances the model for
      * the sources produced by the preceding update().  The hook converts only
      * the scalar model's configured collapse to condensate, limited by steam
      * that was already tracked at the beginning of the step.  Vapor accepted

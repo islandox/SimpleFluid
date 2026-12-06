@@ -9,6 +9,8 @@
  *
  */
 
+#pragma once
+
 #include "geometry/MeshConcepts.hh"
 #include "equations/CollectiveValidation.hh"
 #include "TurbulenceModel.hh"
@@ -254,7 +256,8 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL TurbulenceModel<Pack, MeshType>::State
     template<class Visitor> void visit_accepted_fields(Visitor&& visitor)
     {
         for (auto* field : {&k, &secondary, &nu_t, &effective_dynamic_viscosity,
-                &effective_thermal_conductivity, &buoyancy_production, &wall_distance, &wall_y_plus})
+                &effective_thermal_conductivity, &buoyancy_production, &wall_distance, &wall_y_plus,
+                &k_source, &k_sink, &secondary_source, &secondary_sink})
             visitor(*field);
         for (auto* field : {&wall_velocity, &k_gradient, &secondary_gradient})
             visitor(*field);
@@ -299,6 +302,10 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL TurbulenceModel<Pack, MeshType>::State
           k_source(mesh, "k_explicit_source"), k_sink(mesh, "k_implicit_sink"),
           secondary_source(mesh, "turbulence_secondary_explicit_source"),
           secondary_sink(mesh, "turbulence_secondary_implicit_sink"),
+          candidate_k_source(mesh, "candidate_k_explicit_source"),
+          candidate_k_sink(mesh, "candidate_k_implicit_sink"),
+          candidate_secondary_source(mesh, "candidate_secondary_explicit_source"),
+          candidate_secondary_sink(mesh, "candidate_secondary_implicit_sink"),
           buoyancy_production(mesh, scalar_type{},
                               "buoyancy_production"),
           candidate_buoyancy_production(
@@ -694,6 +701,15 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL TurbulenceModel<Pack, MeshType>::State
         wall_evaluation = std::move(publication.evaluation);
     }
 
+    void publish_sources()
+    {
+        for (const auto& [accepted, candidate] : {
+                std::pair{&k_source, &candidate_k_source}, std::pair{&k_sink, &candidate_k_sink},
+                std::pair{&secondary_source, &candidate_secondary_source},
+                std::pair{&secondary_sink, &candidate_secondary_sink}})
+            accepted->owned_data().update(scalar_type{1}, candidate->owned_data(), scalar_type{});
+    }
+
     PositivityClippingStatistics clipping;
     ClippingStatistics clipping_by_field;
     std::unique_ptr<SASWorkspace> sas;
@@ -722,6 +738,10 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL TurbulenceModel<Pack, MeshType>::State
     field_type k_sink;
     field_type secondary_source;
     field_type secondary_sink;
+    field_type candidate_k_source;
+    field_type candidate_k_sink;
+    field_type candidate_secondary_source;
+    field_type candidate_secondary_sink;
     field_type buoyancy_production;
     field_type candidate_buoyancy_production;
     field_type wall_distance;
@@ -877,41 +897,17 @@ TurbulenceModel<Pack, MeshType>::TurbulenceModel(SP<const mesh_type> mesh,
 template <TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
 TurbulenceModel<Pack, MeshType>::~TurbulenceModel() = default;
 
-/**
- * @brief Parse database options and replace the active closure collectively.
- * @tparam Pack Tpetra type pack used by the model.
- * @param database Source configuration database.
- * @param material Material fields used to initialize effective properties.
- * @param reference_density Positive momentum reference density.
- * @throws std::invalid_argument if parsing or configuration validation fails.
- * @throws std::overflow_error if a derived property is invalid.
- */
-template <TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
-void TurbulenceModel<Pack, MeshType>::configure(const Database& database,
-                                      const material_type& material,
-                                      scalar_type reference_density)
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+struct TurbulenceModel<Pack, MeshType>::PreparedConfiguration
 {
-    TurbulenceModelOptions parsed_options;
-    collective_detail::collective_local_validation(
-        *d_mesh, "Turbulence database parsing",
-        [&]
-        { parsed_options = turbulence_model_options_from_database(database); });
-    configure(parsed_options, material, reference_density);
-}
+    std::unique_ptr<State> state;
+    std::optional<velocity_boundary_cache_type> velocity_boundary_cache;
+    std::optional<ArrString> distance_wall_names;
+};
 
-/**
- * @brief Replace the active closure and reset its transported state.
- * @tparam Pack Tpetra type pack used by the model.
- * @param options Closure, floor, and wall-treatment options.
- * @param material Material fields used to initialize effective properties.
- * @param reference_density Positive momentum reference density.
- * @throws std::invalid_argument if options, boundaries, or material inputs fail.
- * @throws std::logic_error if an invalid closure state is requested.
- * @throws std::overflow_error if a derived property is invalid.
- */
-template <TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
-void TurbulenceModel<Pack, MeshType>::configure(const TurbulenceModelOptions& options,
-                                      const material_type& material, scalar_type reference_density)
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+auto TurbulenceModel<Pack, MeshType>::prepare_configuration(
+    const TurbulenceModelOptions& options, scalar_type reference_density) const -> PreparedConfiguration
 {
     collective_detail::collective_local_validation(*d_mesh, "Turbulence model option validation",
                                                    [&]
@@ -1008,9 +1004,7 @@ void TurbulenceModel<Pack, MeshType>::configure(const TurbulenceModelOptions& op
     }
     if (options.model == TurbulenceModelType::Laminar)
     {
-        d_options = options;
-        d_state.reset();
-        return;
+        return {};
     }
     collective_detail::collective_local_validation(
         *d_mesh, "Active turbulence boundary-condition validation",
@@ -1111,10 +1105,10 @@ void TurbulenceModel<Pack, MeshType>::configure(const TurbulenceModelOptions& op
         });
     auto candidate = std::make_unique<State>(d_mesh, d_boundary_conditions,
                                              d_velocity_boundary_conditions, options);
-    if (candidate->menter_family
-        && !options.initial_wall_distance.has_value())
+    std::optional<ArrString> distance_wall_names;
+    if (candidate->menter_family && !options.initial_wall_distance)
     {
-        auto wall_names = options.wall_distance_boundaries;
+        auto& wall_names = distance_wall_names.emplace(options.wall_distance_boundaries);
         wall_names.insert(
             wall_names.end(),
             options.wall_options.boundary_names.begin(),
@@ -1131,10 +1125,23 @@ void TurbulenceModel<Pack, MeshType>::configure(const TurbulenceModelOptions& op
         wall_names.erase(
             std::unique(wall_names.begin(), wall_names.end()),
             wall_names.end());
-        PoissonWallDistanceEquation<Pack, mesh_type>{d_mesh}.solve(
-            wall_names, candidate->wall_distance,
-            options.wall_distance_equation);
     }
+    return {std::move(candidate), std::move(configured_velocity_boundary_cache), std::move(distance_wall_names)};
+}
+
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+void TurbulenceModel<Pack, MeshType>::accept_configuration(
+    PreparedConfiguration prepared, const TurbulenceModelOptions& options,
+    const material_type& material, scalar_type reference_density)
+{
+    auto& candidate = prepared.state;
+    if (!candidate)
+    {
+        d_options = options;
+        d_state.reset();
+        return;
+    }
+    auto& configured_velocity_boundary_cache = *prepared.velocity_boundary_cache;
     auto initial_wall_evaluation = candidate->evaluate_wall(
         candidate->k, candidate->wall_velocity,
         configured_velocity_boundary_cache, material, reference_density,
@@ -1969,106 +1976,24 @@ void TurbulenceModel<Pack, MeshType>::restore_transported_state(
 
 }
 
-/**
- * @brief Advance both turbulence scalars and publish derived properties.
- * @tparam Pack Tpetra type pack used by the model.
- * @param velocity Accepted liquid velocity field.
- * @param projected_face_fluxes Pressure-projected volumetric face fluxes.
- * @param velocity_boundary_cache Cached velocity boundary values.
- * @param time_step Positive physical time step.
- * @param material Current molecular material-property fields.
- * @param reference_density Positive momentum reference density.
- * @param treatment Non-orthogonal scalar diffusion treatment.
- * @param linear_options Linear-solver configuration.
- * @return Aggregated statistics from the two scalar solves.
- * @throws std::logic_error if the model is disabled or loses its closure.
- * @throws std::invalid_argument if fields or physical inputs are invalid.
- * @throws std::runtime_error if a solve or closure evaluation fails.
- * @throws std::overflow_error if a derived property is invalid.
- */
-template <TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
-auto TurbulenceModel<Pack, MeshType>::advance(const velocity_field_type& velocity,
-                                    const face_flux_field_type& projected_face_fluxes,
-                                    const velocity_boundary_cache_type& velocity_boundary_cache,
-                                    scalar_type time_step, const material_type& material,
-                                    scalar_type reference_density,
-                                    FVM::NonOrthogonalTreatment treatment,
-                                    const LinearSolverOptions& linear_options,
-                                    const TurbulenceBuoyancyContext<Pack, mesh_type>*
-                                        buoyancy_context, bool physical_time) -> LinearSolveSummary
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+auto TurbulenceModel<Pack, MeshType>::make_diagnostic_model(
+    const material_type& material, scalar_type reference_density) const -> std::unique_ptr<TurbulenceModel>
 {
-    return advance_impl(velocity, projected_face_fluxes, velocity_boundary_cache, time_step,
-        material, reference_density, treatment, linear_options, buoyancy_context, physical_time,
-        nullptr, false);
-}
-
-template <TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
-auto TurbulenceModel<Pack, MeshType>::evaluate_diagnostics(
-    const velocity_field_type& velocity, const face_flux_field_type& projected_face_fluxes,
-    const velocity_boundary_cache_type& velocity_boundary_cache, scalar_type time_step,
-    const material_type& material, scalar_type reference_density,
-    FVM::NonOrthogonalTreatment treatment,
-    const TurbulenceBuoyancyContext<Pack, mesh_type>* buoyancy_context,
-    bool physical_time, bool include_cells) const -> Diagnostics
-{
-    require_state();
     BoundaryConditionSet boundaries;
     boundaries.velocity = d_velocity_boundary_conditions;
     boundaries.turbulence = d_boundary_conditions;
-    Diagnostics result;
-    result.model = std::make_unique<TurbulenceModel>(d_mesh, boundaries);
+    auto model = std::make_unique<TurbulenceModel>(d_mesh, boundaries);
     auto scratch_options = d_options;
-    if (require_state().menter_family) scratch_options.initial_wall_distance = 1;
-    result.model->configure(scratch_options, material, reference_density);
+    if (require_state().menter_family)
+        scratch_options.initial_wall_distance = 1;
+    auto configuration = model->prepare_configuration(scratch_options, reference_density);
+    model->accept_configuration(std::move(configuration), scratch_options, material, reference_density);
     auto copy = snapshot();
-    copy.data->identity = result.model->require_state().configuration_identity;
-    result.model->restore(copy);
-    result.model->d_options = d_options;
-    collective_detail::collective_local_validation(*d_mesh, "Diagnostic turbulence input meshes", [&]
-    {
-        if (&velocity.mesh() != d_mesh.get())
-            throw std::invalid_argument("Diagnostic turbulence velocity mesh mismatch.");
-        if (buoyancy_context && buoyancy_context->temperature &&
-            &buoyancy_context->temperature->mesh() != d_mesh.get())
-            throw std::invalid_argument("Diagnostic turbulence temperature mesh mismatch.");
-    });
-    // Reconstruct from owned values without relying on, or touching, caller ghosts.
-    velocity_field_type diagnostic_velocity(d_mesh, "diagnostic_turbulence_velocity");
-    diagnostic_velocity.owned_data().update(scalar_type{1}, velocity.owned_data(), scalar_type{});
-    diagnostic_velocity.sync_ghosts();
-    material_type diagnostic_material(d_mesh, BoussinesqModelOptions{}, TimeStepperOptions{});
-    const field_type* inputs[] = {&material.density, &material.specific_heat_capacity,
-        &material.dynamic_viscosity, &material.thermal_conductivity};
-    field_type* outputs[] = {&diagnostic_material.density, &diagnostic_material.specific_heat_capacity,
-        &diagnostic_material.dynamic_viscosity, &diagnostic_material.thermal_conductivity};
-    for (size_t i = 0; i < 4; ++i)
-    {
-        outputs[i]->owned_data().update(scalar_type{1}, inputs[i]->owned_data(), scalar_type{});
-        outputs[i]->sync_ghosts();
-    }
-    collective_detail::require_uniform_value(*d_mesh, buoyancy_context ? 1 : 0,
-        "Diagnostic turbulence buoyancy context");
-    TurbulenceBuoyancyContext<Pack, mesh_type> diagnostic_buoyancy;
-    std::optional<field_type> diagnostic_temperature;
-    if (buoyancy_context)
-    {
-        diagnostic_buoyancy = *buoyancy_context;
-        collective_detail::require_uniform_value(*d_mesh, buoyancy_context->temperature ? 1 : 0,
-            "Diagnostic turbulence temperature presence");
-        if (buoyancy_context->temperature)
-        {
-            diagnostic_temperature.emplace(d_mesh, "diagnostic_turbulence_temperature");
-            diagnostic_temperature->owned_data().update(scalar_type{1},
-                buoyancy_context->temperature->owned_data(), scalar_type{});
-            diagnostic_temperature->sync_ghosts();
-            diagnostic_buoyancy.temperature = &*diagnostic_temperature;
-        }
-    }
-    result.model->advance_impl(diagnostic_velocity, projected_face_fluxes, velocity_boundary_cache,
-        time_step, diagnostic_material, reference_density, treatment, {},
-        buoyancy_context ? &diagnostic_buoyancy : nullptr, physical_time,
-        &result, include_cells);
-    return result;
+    copy.data->identity = model->require_state().configuration_identity;
+    model->restore(copy);
+    model->d_options = d_options;
+    return model;
 }
 
 template <TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
@@ -2096,17 +2021,60 @@ PositivityClippingStatistics TurbulenceModel<Pack, MeshType>::clipping_statistic
         fields.k.volume_integral + fields.secondary.volume_integral};
 }
 
-template <TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
-auto TurbulenceModel<Pack, MeshType>::advance_impl(const velocity_field_type& velocity,
-                                    const face_flux_field_type& projected_face_fluxes,
-                                    const velocity_boundary_cache_type& velocity_boundary_cache,
-                                    scalar_type time_step, const material_type& material,
-                                    scalar_type reference_density,
-                                    FVM::NonOrthogonalTreatment treatment,
-                                    const LinearSolverOptions& linear_options,
-                                    const TurbulenceBuoyancyContext<Pack, mesh_type>*
-                                        buoyancy_context, bool physical_time, Diagnostics* diagnostics, bool include_cells) -> LinearSolveSummary
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+struct TurbulenceModel<Pack, MeshType>::StepInputs
 {
+    const velocity_field_type& velocity;
+    const face_flux_field_type& projected_face_fluxes;
+    const velocity_boundary_cache_type& velocity_boundary_cache;
+    scalar_type time_step;
+    const material_type& material;
+    scalar_type reference_density;
+    FVM::NonOrthogonalTreatment treatment;
+    const TurbulenceBuoyancyContext<Pack, mesh_type>* buoyancy_context;
+    bool physical_time;
+};
+
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+struct TurbulenceModel<Pack, MeshType>::PreparedStep
+{
+    using equation_type = TurbulenceScalarTransportEquation<Pack, mesh_type>;
+    using wall_evaluation_type = typename State::wall_evaluation_type;
+
+    struct ScalarTransport
+    {
+        const equation_type& equation;
+        const field_type& accepted;
+        const field_type& diffusivity;
+        field_type& candidate;
+        typename equation_type::scalar_provider_type source;
+        typename equation_type::scalar_provider_type sink;
+        scalar_type floor;
+        typename equation_type::boundary_overrides_type wall;
+    };
+
+    TurbulenceModel& model;
+    StepInputs inputs;
+    velocity_boundary_cache_type accepted_velocity_boundary_cache;
+    wall_evaluation_type wall_evaluation;
+
+    ScalarTransport scalar_transport(bool kinetic_energy);
+    void evaluate_closure(const field_type& k, const field_type& secondary,
+        const velocity_field_type& k_gradient, const velocity_field_type& secondary_gradient,
+        const wall_evaluation_type& wall, bool assemble_sas);
+    void reconstruct_scalar_gradients(const field_type& k, const field_type& secondary,
+        velocity_field_type& k_gradient, velocity_field_type& secondary_gradient,
+        const wall_evaluation_type& wall) const;
+    void sync_scalar_gradients(velocity_field_type& k_gradient, velocity_field_type& secondary_gradient) const;
+    void publish_diagnostics();
+    void accept();
+};
+
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+auto TurbulenceModel<Pack, MeshType>::prepare_step(StepInputs inputs) -> PreparedStep
+{
+    const auto& [velocity, projected_face_fluxes, velocity_boundary_cache, time_step,
+        material, reference_density, treatment, buoyancy_context, physical_time] = inputs;
     collective_detail::require_uniform_value(*d_mesh, enabled() ? 1 : 0,
                                                 "Turbulence enabled state");
     auto& state = require_state();
@@ -2225,7 +2193,6 @@ auto TurbulenceModel<Pack, MeshType>::advance_impl(const velocity_field_type& ve
                 }
             }
         });
-    auto accepted_velocity_boundary_cache = velocity_boundary_cache;
 
     // The additional stencil imports current owned velocity into existing candidate storage.
     // Ordinary SST retains its established caller-owned synchronization contract.
@@ -2275,71 +2242,11 @@ auto TurbulenceModel<Pack, MeshType>::advance_impl(const velocity_field_type& ve
         }
         return velocity_boundary_cache.value.at(batch_id).at(in_batch_id);
     };
-    auto current_wall_evaluation = state.evaluate_wall(
+    PreparedStep step{*this, inputs, velocity_boundary_cache, state.evaluate_wall(
         state.k, velocity, velocity_boundary_cache, material,
         reference_density,
         static_cast<scalar_type>(d_options.turbulent_prandtl_number),
-        &state.wall_evaluation);
-    auto update_scalar_gradients =
-        [&, this](const field_type& k_field, const field_type& secondary_field,
-                  velocity_field_type& k_gradient,
-                  velocity_field_type& secondary_gradient,
-                  const typename State::wall_evaluation_type& wall_evaluation)
-    {
-        auto k_condition = [&](int batch_id, size_t in_batch_id)
-        {
-            const auto wall = State::wall_boundary_condition(
-                wall_evaluation, batch_id, in_batch_id, true);
-            if (wall)
-                return *wall;
-            const auto& name = d_mesh->boundary_batch_name(batch_id);
-            const auto iter = d_boundary_conditions.turbulent_kinetic_energy.find(name);
-            return iter == d_boundary_conditions.turbulent_kinetic_energy.end()
-                 ? BoundaryCondition{}
-                 : iter->second;
-        };
-        auto k_value = [&](int batch_id, size_t in_batch_id)
-        { return static_cast<scalar_type>(k_condition(batch_id, in_batch_id).value); };
-        turbulence_detail::reconstruct_gradient(
-            d_options.gradient_scheme,
-            k_field, k_condition, k_value, k_gradient,
-            state.gradient_cache, state.sas ? &state.sas->geometry : nullptr);
-        if (state.menter_family)
-        {
-            auto secondary_condition = [&](int batch_id, size_t in_batch_id)
-            {
-                const auto wall = State::wall_boundary_condition(
-                    wall_evaluation, batch_id, in_batch_id, false);
-                if (wall)
-                    return *wall;
-                const auto& name = d_mesh->boundary_batch_name(batch_id);
-                const auto iter =
-                    d_boundary_conditions.specific_dissipation_rate.find(name);
-                return iter == d_boundary_conditions.specific_dissipation_rate.end()
-                     ? BoundaryCondition{}
-                     : iter->second;
-            };
-            auto secondary_value = [&](int batch_id, size_t in_batch_id)
-            {
-                return static_cast<scalar_type>(
-                    secondary_condition(batch_id, in_batch_id).value);
-            };
-            turbulence_detail::reconstruct_gradient(
-                d_options.gradient_scheme,
-                secondary_field, secondary_condition,
-                secondary_value, secondary_gradient,
-                state.gradient_cache, state.sas ? &state.sas->geometry : nullptr);
-        }
-    };
-    auto sync_scalar_gradients = [&](velocity_field_type& k_gradient,
-                                     velocity_field_type& secondary_gradient)
-    {
-        k_gradient.sync_ghosts();
-        if (state.menter_family)
-        {
-            secondary_gradient.sync_ghosts();
-        }
-    };
+        &state.wall_evaluation)};
     collective_detail::collective_local_validation(
         *d_mesh, "Turbulence gradient reconstruction",
         [&]
@@ -2351,10 +2258,10 @@ auto TurbulenceModel<Pack, MeshType>::advance_impl(const velocity_field_type& ve
                 state.sas && state.sas->slip_gradient ? *state.sas->slip_gradient : state.gradient_cache,
                 state.sas ? &state.sas->geometry : nullptr,
                 [&](int batch,size_t){return velocity_boundary_cache.type.at(batch);});
-            update_scalar_gradients(state.k, state.secondary,
+            step.reconstruct_scalar_gradients(state.k, state.secondary,
                                     state.candidate_k_gradient,
                                     state.candidate_secondary_gradient,
-                                    current_wall_evaluation);
+                                    step.wall_evaluation);
             if (direct_buoyancy)
             {
                 if (buoyancy_context->density_feedback_enabled)
@@ -2377,7 +2284,7 @@ auto TurbulenceModel<Pack, MeshType>::advance_impl(const velocity_field_type& ve
             }
         });
     state.candidate_velocity_gradient.sync_ghosts();
-    sync_scalar_gradients(
+    step.sync_scalar_gradients(
         state.candidate_k_gradient,
         state.candidate_secondary_gradient);
     if (direct_buoyancy)
@@ -2392,494 +2299,569 @@ auto TurbulenceModel<Pack, MeshType>::advance_impl(const velocity_field_type& ve
                 state.sas->laplacian, state.sas->geometry, boundary_velocity,
                 [&](int batch, size_t) { return velocity_boundary_cache.type.at(batch); });
         });
+    step.evaluate_closure(state.k, state.secondary,
+        state.candidate_k_gradient, state.candidate_secondary_gradient, step.wall_evaluation, true);
+    return step;
+}
+
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+void TurbulenceModel<Pack, MeshType>::PreparedStep::reconstruct_scalar_gradients(
+    const field_type& k_field, const field_type& secondary_field,
+    velocity_field_type& k_gradient, velocity_field_type& secondary_gradient,
+    const typename State::wall_evaluation_type& wall_evaluation) const
+{
+    const auto& d_mesh = model.d_mesh;
+    const auto& d_options = model.d_options;
+    const auto& d_boundary_conditions = model.d_boundary_conditions;
+    auto& state = model.require_state();
+    auto k_condition = [&](int batch_id, size_t in_batch_id)
+    {
+        const auto wall = State::wall_boundary_condition(
+            wall_evaluation, batch_id, in_batch_id, true);
+        if (wall)
+            return *wall;
+        const auto& name = d_mesh->boundary_batch_name(batch_id);
+        const auto iter = d_boundary_conditions.turbulent_kinetic_energy.find(name);
+        return iter == d_boundary_conditions.turbulent_kinetic_energy.end()
+             ? BoundaryCondition{}
+             : iter->second;
+    };
+    auto k_value = [&](int batch_id, size_t in_batch_id)
+    { return static_cast<scalar_type>(k_condition(batch_id, in_batch_id).value); };
+    turbulence_detail::reconstruct_gradient(
+        d_options.gradient_scheme,
+        k_field, k_condition, k_value, k_gradient,
+        state.gradient_cache, state.sas ? &state.sas->geometry : nullptr);
+    if (state.menter_family)
+    {
+        auto secondary_condition = [&](int batch_id, size_t in_batch_id)
+        {
+            const auto wall = State::wall_boundary_condition(
+                wall_evaluation, batch_id, in_batch_id, false);
+            if (wall)
+                return *wall;
+            const auto& name = d_mesh->boundary_batch_name(batch_id);
+            const auto iter =
+                d_boundary_conditions.specific_dissipation_rate.find(name);
+            return iter == d_boundary_conditions.specific_dissipation_rate.end()
+                 ? BoundaryCondition{}
+                 : iter->second;
+        };
+        auto secondary_value = [&](int batch_id, size_t in_batch_id)
+        {
+            return static_cast<scalar_type>(
+                secondary_condition(batch_id, in_batch_id).value);
+        };
+        turbulence_detail::reconstruct_gradient(
+            d_options.gradient_scheme,
+            secondary_field, secondary_condition,
+            secondary_value, secondary_gradient,
+            state.gradient_cache, state.sas ? &state.sas->geometry : nullptr);
+    }
+}
+
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+void TurbulenceModel<Pack, MeshType>::PreparedStep::sync_scalar_gradients(
+    velocity_field_type& k_gradient, velocity_field_type& secondary_gradient) const
+{
+    const auto& state = model.require_state();
+    k_gradient.sync_ghosts();
+    if (state.menter_family)
+    {
+        secondary_gradient.sync_ghosts();
+    }
+}
+
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+void TurbulenceModel<Pack, MeshType>::PreparedStep::evaluate_closure(
+    const field_type& k_field, const field_type& secondary_field,
+    const velocity_field_type& k_gradient, const velocity_field_type& secondary_gradient,
+    const typename State::wall_evaluation_type& wall_evaluation, bool assemble_sas)
+{
+    auto& state = model.require_state();
+    const auto& d_mesh = model.d_mesh;
+    const auto& d_options = model.d_options;
+    const auto& velocity = inputs.velocity;
+    const auto& material = inputs.material;
+    const auto reference_density = inputs.reference_density;
+    const auto time_step = inputs.time_step;
+    const auto* buoyancy_context = inputs.buoyancy_context;
+    const auto direct_buoyancy = d_options.buoyancy_model == TurbulenceBuoyancyModel::OpenFOAMBoussinesq;
     std::array<real_t, 7> sas_local_sums{}; // cells, active, capped, volume, QV, active V, capped V
     real_t sas_local_min = std::numeric_limits<real_t>::max(), sas_local_max = 0;
-    bool assemble_sas = true;
     const SSTSASSource sas_source(d_options.sas);
 
-    auto evaluate_closure =
-        [&, this](const field_type& k_field, const field_type& secondary_field,
-                  const velocity_field_type& k_gradient,
-                  const velocity_field_type& secondary_gradient,
-                  const typename State::wall_evaluation_type& wall_evaluation)
-    {
-        collective_detail::collective_local_validation(
-            *d_mesh, "Turbulence closure evaluation",
-            [&]
+    collective_detail::collective_local_validation(
+        *d_mesh, "Turbulence closure evaluation",
+        [&]
+        {
+            const auto k_values = k_field.owned_read_view();
+            const auto secondary_values =
+                secondary_field.owned_read_view();
+            const auto molecular_viscosity_values =
+                material.dynamic_viscosity.owned_read_view();
+            const auto velocity_gradient_values =
+                state.candidate_velocity_gradient.owned_read_view();
+            const auto k_gradient_values =
+                k_gradient.owned_read_view();
+            const auto secondary_gradient_values =
+                secondary_gradient.owned_read_view();
+            const auto wall_distance_values =
+                state.wall_distance.owned_read_view();
+            const auto buoyancy_gradient_values =
+                state.buoyancy_gradient.owned_read_view();
+            const auto velocity_values =
+                velocity.owned_read_view();
+
+            auto turbulent_viscosity_values =
+                state.candidate_nu_t.owned_write_view();
+            auto k_diffusivity_values =
+                state.k_diffusivity.owned_write_view();
+            auto secondary_diffusivity_values =
+                state.secondary_diffusivity.owned_write_view();
+            auto k_source_values =
+                state.candidate_k_source.owned_write_view();
+            auto k_sink_values =
+                state.candidate_k_sink.owned_write_view();
+            auto secondary_source_values =
+                state.candidate_secondary_source.owned_write_view();
+            auto secondary_sink_values =
+                state.candidate_secondary_sink.owned_write_view();
+            auto buoyancy_production_values =
+                state.candidate_buoyancy_production
+                    .owned_write_view();
+            for (size_t owned = 0; owned < d_mesh->num_owned_cells(); ++owned)
             {
-                const auto k_values = k_field.owned_read_view();
-                const auto secondary_values =
-                    secondary_field.owned_read_view();
-                const auto molecular_viscosity_values =
-                    material.dynamic_viscosity.owned_read_view();
-                const auto velocity_gradient_values =
-                    state.candidate_velocity_gradient.owned_read_view();
-                const auto k_gradient_values =
-                    k_gradient.owned_read_view();
-                const auto secondary_gradient_values =
-                    secondary_gradient.owned_read_view();
-                const auto wall_distance_values =
-                    state.wall_distance.owned_read_view();
-                const auto buoyancy_gradient_values =
-                    state.buoyancy_gradient.owned_read_view();
-                const auto velocity_values =
-                    velocity.owned_read_view();
-
-                auto turbulent_viscosity_values =
-                    state.candidate_nu_t.owned_write_view();
-                auto k_diffusivity_values =
-                    state.k_diffusivity.owned_write_view();
-                auto secondary_diffusivity_values =
-                    state.secondary_diffusivity.owned_write_view();
-                auto k_source_values =
-                    state.k_source.owned_write_view();
-                auto k_sink_values =
-                    state.k_sink.owned_write_view();
-                auto secondary_source_values =
-                    state.secondary_source.owned_write_view();
-                auto secondary_sink_values =
-                    state.secondary_sink.owned_write_view();
-                auto buoyancy_production_values =
-                    state.candidate_buoyancy_production
-                        .owned_write_view();
-                for (size_t owned = 0; owned < d_mesh->num_owned_cells(); ++owned)
+                const auto cell_lid = static_cast<local_ordinal_type>(owned);
+                const auto k =
+                    static_cast<real_t>(k_values(cell_lid, 0));
+                const auto secondary = static_cast<real_t>(
+                    secondary_values(cell_lid, 0));
+                const auto molecular_viscosity =
+                    static_cast<real_t>(
+                        molecular_viscosity_values(cell_lid, 0));
+                if (!std::isfinite(molecular_viscosity) || molecular_viscosity < 0.0)
                 {
-                    const auto cell_lid = static_cast<local_ordinal_type>(owned);
-                    const auto k =
-                        static_cast<real_t>(k_values(cell_lid, 0));
-                    const auto secondary = static_cast<real_t>(
-                        secondary_values(cell_lid, 0));
-                    const auto molecular_viscosity =
+                    throw std::invalid_argument(
+                        "TurbulenceModel requires finite non-negative molecular "
+                        "viscosity.");
+                }
+                const auto molecular_nu =
+                    molecular_viscosity / static_cast<real_t>(reference_density);
+
+                std::array<std::array<real_t, 3>, 3> strain{};
+                real_t strain_squared{};
+                real_t rotation_squared{};
+                for (size_t row = 0; row < 3; ++row)
+                {
+                    for (size_t column = 0; column < 3; ++column)
+                    {
+                        const auto gij = static_cast<real_t>(
+                            velocity_gradient_values(
+                                cell_lid, row * 3 + column));
+                        const auto gji = static_cast<real_t>(
+                            velocity_gradient_values(
+                                cell_lid, column * 3 + row));
+                        const auto sij = 0.5 * (gij + gji);
+                        const auto wij = 0.5 * (gij - gji);
+                        strain[row][column] = sij;
+                        strain_squared += sij * sij;
+                        rotation_squared += wij * wij;
+                    }
+                }
+                const auto strain_magnitude = std::sqrt(2.0 * strain_squared);
+                const auto vorticity_magnitude = std::sqrt(2.0 * rotation_squared);
+                const auto u_star = std::sqrt(strain_squared + rotation_squared);
+                real_t strain_cubed_trace{};
+                for (size_t i = 0; i < 3; ++i)
+                    for (size_t j = 0; j < 3; ++j)
+                        for (size_t l = 0; l < 3; ++l)
+                            strain_cubed_trace += strain[i][j] * strain[j][l] * strain[l][i];
+                const auto strain_denominator = std::pow(strain_squared, 1.5);
+                const auto normalized_strain_third_invariant =
+                    strain_denominator > 0.0 ? strain_cubed_trace / strain_denominator : 0.0;
+
+                real_t nu_t{};
+                real_t k_diffusivity{};
+                real_t secondary_diffusivity{};
+                real_t explicit_k_source{};
+                real_t implicit_k_sink{};
+                real_t explicit_secondary_source{};
+                real_t implicit_secondary_sink{};
+                real_t buoyancy_secondary_multiplier{};
+                switch (d_options.model)
+                {
+                case TurbulenceModelType::StandardKEpsilon:
+                {
+                    const auto& closure = std::get<StandardKEpsilonEquation>(state.closure);
+                    const KEpsilonState local{k, secondary};
+                    nu_t = closure.turbulent_kinematic_viscosity(local);
+                    const auto diffusion = closure.diffusivities(local, molecular_nu);
+                    const auto production = State::wall_production_override(
+                                                wall_evaluation, cell_lid)
+                                                .value_or(
+                                                    nu_t * strain_magnitude *
+                                                    strain_magnitude);
+                    const auto& coefficients = closure.coefficients();
+                    k_diffusivity = diffusion.k;
+                    secondary_diffusivity = diffusion.epsilon;
+                    explicit_k_source = production;
+                    implicit_k_sink = secondary / k;
+                    explicit_secondary_source =
+                        coefficients.c_epsilon_1 * production * secondary / k;
+                    implicit_secondary_sink = coefficients.c_epsilon_2 * secondary / k;
+                    buoyancy_secondary_multiplier =
+                        coefficients.c_epsilon_1 * secondary / k;
+                    break;
+                }
+                case TurbulenceModelType::RNGKEpsilon:
+                {
+                    const auto& closure = std::get<RNGKEpsilonEquation>(state.closure);
+                    const KEpsilonState local{k, secondary};
+                    nu_t = closure.turbulent_kinematic_viscosity(local);
+                    const auto diffusion = closure.diffusivities(local, molecular_nu);
+                    const auto production = nu_t * strain_magnitude * strain_magnitude;
+                    const auto correction = closure.rng_correction(local, strain_magnitude);
+                    const auto& coefficients = closure.coefficients();
+                    k_diffusivity = diffusion.k;
+                    secondary_diffusivity = diffusion.epsilon;
+                    explicit_k_source = production;
+                    implicit_k_sink = secondary / k;
+                    explicit_secondary_source =
+                        coefficients.c_epsilon_1 * production * secondary / k +
+                        std::max(-correction, 0.0);
+                    implicit_secondary_sink = coefficients.c_epsilon_2 * secondary / k +
+                                              std::max(correction / secondary, 0.0);
+                    buoyancy_secondary_multiplier =
+                        coefficients.c_epsilon_1 * secondary / k;
+                    break;
+                }
+                case TurbulenceModelType::RealizableKEpsilon:
+                {
+                    const auto& closure = std::get<RealizableKEpsilonEquation>(state.closure);
+                    const KEpsilonState local{k, secondary};
+                    const RealizableKEpsilonInvariants invariants{
+                        strain_magnitude, u_star, normalized_strain_third_invariant,
+                        molecular_nu};
+                    nu_t = closure.turbulent_kinematic_viscosity(local, invariants);
+                    const auto diffusion = closure.diffusivities(local, invariants);
+                    const auto production =
+                        State::wall_production_override(
+                            wall_evaluation, cell_lid)
+                            .value_or(
+                                nu_t * strain_magnitude *
+                                strain_magnitude);
+                    const auto epsilon_denominator = k + std::sqrt(molecular_nu * secondary);
+                    const auto& coefficients = closure.coefficients();
+                    k_diffusivity = diffusion.k;
+                    secondary_diffusivity = diffusion.epsilon;
+                    explicit_k_source = production;
+                    implicit_k_sink = secondary / k;
+                    explicit_secondary_source =
+                        closure.epsilon_production_coefficient(local, strain_magnitude) *
+                        strain_magnitude * secondary;
+                    implicit_secondary_sink =
+                        coefficients.c_epsilon_2 * secondary / epsilon_denominator;
+                    buoyancy_secondary_multiplier =
+                        1.44 * secondary / k;
+                    break;
+                }
+                case TurbulenceModelType::StandardKOmega:
+                {
+                    const auto& closure = std::get<StandardKOmegaEquation>(state.closure);
+                    const KOmegaState local{k, secondary};
+                    nu_t = closure.turbulent_kinematic_viscosity(local);
+                    const auto diffusion = closure.diffusivities(local, molecular_nu);
+                    const auto production = nu_t * strain_magnitude * strain_magnitude;
+                    const auto& coefficients = closure.coefficients();
+                    k_diffusivity = diffusion.k;
+                    secondary_diffusivity = diffusion.omega;
+                    explicit_k_source = production;
+                    implicit_k_sink = coefficients.beta_star * secondary;
+                    explicit_secondary_source = coefficients.gamma * production * secondary / k;
+                    implicit_secondary_sink = coefficients.beta * secondary;
+                    buoyancy_secondary_multiplier =
+                        coefficients.gamma
+                      / (nu_t
+                         + std::numeric_limits<real_t>::epsilon());
+                    break;
+                }
+                case TurbulenceModelType::BSLKOmega:
+                case TurbulenceModelType::SSTKOmegaSAS:
+                case TurbulenceModelType::SSTKOmega:
+                {
+                    const KOmegaState local{k, secondary};
+                    const typename velocity_field_type::vec_type
+                        local_k_gradient{
+                            k_gradient_values(cell_lid, 0),
+                            k_gradient_values(cell_lid, 1),
+                            k_gradient_values(cell_lid, 2)};
+                    const typename velocity_field_type::vec_type
+                        omega_gradient{
+                            secondary_gradient_values(cell_lid, 0),
+                            secondary_gradient_values(cell_lid, 1),
+                            secondary_gradient_values(cell_lid, 2)};
+                    const MenterKOmegaInvariants invariants{
+                        molecular_nu,
                         static_cast<real_t>(
-                            molecular_viscosity_values(cell_lid, 0));
-                    if (!std::isfinite(molecular_viscosity) || molecular_viscosity < 0.0)
+                            wall_distance_values(cell_lid, 0)),
+                        static_cast<real_t>(local_k_gradient.dot(omega_gradient)),
+                        vorticity_magnitude};
+                    if (d_options.model == TurbulenceModelType::BSLKOmega)
                     {
-                        throw std::invalid_argument(
-                            "TurbulenceModel requires finite non-negative molecular "
-                            "viscosity.");
-                    }
-                    const auto molecular_nu =
-                        molecular_viscosity / static_cast<real_t>(reference_density);
-
-                    std::array<std::array<real_t, 3>, 3> strain{};
-                    real_t strain_squared{};
-                    real_t rotation_squared{};
-                    for (size_t row = 0; row < 3; ++row)
-                    {
-                        for (size_t column = 0; column < 3; ++column)
-                        {
-                            const auto gij = static_cast<real_t>(
-                                velocity_gradient_values(
-                                    cell_lid, row * 3 + column));
-                            const auto gji = static_cast<real_t>(
-                                velocity_gradient_values(
-                                    cell_lid, column * 3 + row));
-                            const auto sij = 0.5 * (gij + gji);
-                            const auto wij = 0.5 * (gij - gji);
-                            strain[row][column] = sij;
-                            strain_squared += sij * sij;
-                            rotation_squared += wij * wij;
-                        }
-                    }
-                    const auto strain_magnitude = std::sqrt(2.0 * strain_squared);
-                    const auto vorticity_magnitude = std::sqrt(2.0 * rotation_squared);
-                    const auto u_star = std::sqrt(strain_squared + rotation_squared);
-                    real_t strain_cubed_trace{};
-                    for (size_t i = 0; i < 3; ++i)
-                        for (size_t j = 0; j < 3; ++j)
-                            for (size_t l = 0; l < 3; ++l)
-                                strain_cubed_trace += strain[i][j] * strain[j][l] * strain[l][i];
-                    const auto strain_denominator = std::pow(strain_squared, 1.5);
-                    const auto normalized_strain_third_invariant =
-                        strain_denominator > 0.0 ? strain_cubed_trace / strain_denominator : 0.0;
-
-                    real_t nu_t{};
-                    real_t k_diffusivity{};
-                    real_t secondary_diffusivity{};
-                    real_t explicit_k_source{};
-                    real_t implicit_k_sink{};
-                    real_t explicit_secondary_source{};
-                    real_t implicit_secondary_sink{};
-                    real_t buoyancy_secondary_multiplier{};
-                    switch (d_options.model)
-                    {
-                    case TurbulenceModelType::StandardKEpsilon:
-                    {
-                        const auto& closure = std::get<StandardKEpsilonEquation>(state.closure);
-                        const KEpsilonState local{k, secondary};
+                        const auto& closure = std::get<BSLKOmegaEquation>(state.closure);
                         nu_t = closure.turbulent_kinematic_viscosity(local);
-                        const auto diffusion = closure.diffusivities(local, molecular_nu);
-                        const auto production = State::wall_production_override(
-                                                    wall_evaluation, cell_lid)
-                                                    .value_or(
-                                                        nu_t * strain_magnitude *
-                                                        strain_magnitude);
-                        const auto& coefficients = closure.coefficients();
-                        k_diffusivity = diffusion.k;
-                        secondary_diffusivity = diffusion.epsilon;
-                        explicit_k_source = production;
-                        implicit_k_sink = secondary / k;
-                        explicit_secondary_source =
-                            coefficients.c_epsilon_1 * production * secondary / k;
-                        implicit_secondary_sink = coefficients.c_epsilon_2 * secondary / k;
-                        buoyancy_secondary_multiplier =
-                            coefficients.c_epsilon_1 * secondary / k;
-                        break;
-                    }
-                    case TurbulenceModelType::RNGKEpsilon:
-                    {
-                        const auto& closure = std::get<RNGKEpsilonEquation>(state.closure);
-                        const KEpsilonState local{k, secondary};
-                        nu_t = closure.turbulent_kinematic_viscosity(local);
-                        const auto diffusion = closure.diffusivities(local, molecular_nu);
-                        const auto production = nu_t * strain_magnitude * strain_magnitude;
-                        const auto correction = closure.rng_correction(local, strain_magnitude);
-                        const auto& coefficients = closure.coefficients();
-                        k_diffusivity = diffusion.k;
-                        secondary_diffusivity = diffusion.epsilon;
-                        explicit_k_source = production;
-                        implicit_k_sink = secondary / k;
-                        explicit_secondary_source =
-                            coefficients.c_epsilon_1 * production * secondary / k +
-                            std::max(-correction, 0.0);
-                        implicit_secondary_sink = coefficients.c_epsilon_2 * secondary / k +
-                                                  std::max(correction / secondary, 0.0);
-                        buoyancy_secondary_multiplier =
-                            coefficients.c_epsilon_1 * secondary / k;
-                        break;
-                    }
-                    case TurbulenceModelType::RealizableKEpsilon:
-                    {
-                        const auto& closure = std::get<RealizableKEpsilonEquation>(state.closure);
-                        const KEpsilonState local{k, secondary};
-                        const RealizableKEpsilonInvariants invariants{
-                            strain_magnitude, u_star, normalized_strain_third_invariant,
-                            molecular_nu};
-                        nu_t = closure.turbulent_kinematic_viscosity(local, invariants);
                         const auto diffusion = closure.diffusivities(local, invariants);
-                        const auto production =
-                            State::wall_production_override(
-                                wall_evaluation, cell_lid)
-                                .value_or(
-                                    nu_t * strain_magnitude *
-                                    strain_magnitude);
-                        const auto epsilon_denominator = k + std::sqrt(molecular_nu * secondary);
-                        const auto& coefficients = closure.coefficients();
-                        k_diffusivity = diffusion.k;
-                        secondary_diffusivity = diffusion.epsilon;
-                        explicit_k_source = production;
-                        implicit_k_sink = secondary / k;
-                        explicit_secondary_source =
-                            closure.epsilon_production_coefficient(local, strain_magnitude) *
-                            strain_magnitude * secondary;
-                        implicit_secondary_sink =
-                            coefficients.c_epsilon_2 * secondary / epsilon_denominator;
-                        buoyancy_secondary_multiplier =
-                            1.44 * secondary / k;
-                        break;
-                    }
-                    case TurbulenceModelType::StandardKOmega:
-                    {
-                        const auto& closure = std::get<StandardKOmegaEquation>(state.closure);
-                        const KOmegaState local{k, secondary};
-                        nu_t = closure.turbulent_kinematic_viscosity(local);
-                        const auto diffusion = closure.diffusivities(local, molecular_nu);
                         const auto production = nu_t * strain_magnitude * strain_magnitude;
-                        const auto& coefficients = closure.coefficients();
+                        const auto f1 = closure.blending_function_1(local, invariants);
+                        const auto coefficients = closure.blended_coefficients(f1);
+                        const auto cross_diffusion =
+                            closure.cross_diffusion_source(local, invariants, f1);
                         k_diffusivity = diffusion.k;
                         secondary_diffusivity = diffusion.omega;
-                        explicit_k_source = production;
-                        implicit_k_sink = coefficients.beta_star * secondary;
-                        explicit_secondary_source = coefficients.gamma * production * secondary / k;
-                        implicit_secondary_sink = coefficients.beta * secondary;
+                        explicit_k_source = closure.limited_production(local, production);
+                        implicit_k_sink = closure.coefficients().beta_star * secondary;
+                        explicit_secondary_source = coefficients.gamma * production / nu_t +
+                                                    std::max(cross_diffusion, 0.0);
+                        implicit_secondary_sink = coefficients.beta * secondary +
+                                                  std::max(-cross_diffusion / secondary, 0.0);
                         buoyancy_secondary_multiplier =
                             coefficients.gamma
                           / (nu_t
                              + std::numeric_limits<real_t>::epsilon());
-                        break;
                     }
-                    case TurbulenceModelType::BSLKOmega:
-                    case TurbulenceModelType::SSTKOmegaSAS:
-                    case TurbulenceModelType::SSTKOmega:
+                    else
                     {
-                        const KOmegaState local{k, secondary};
-                        const typename velocity_field_type::vec_type
-                            local_k_gradient{
-                                k_gradient_values(cell_lid, 0),
-                                k_gradient_values(cell_lid, 1),
-                                k_gradient_values(cell_lid, 2)};
-                        const typename velocity_field_type::vec_type
-                            omega_gradient{
-                                secondary_gradient_values(cell_lid, 0),
-                                secondary_gradient_values(cell_lid, 1),
-                                secondary_gradient_values(cell_lid, 2)};
-                        const MenterKOmegaInvariants invariants{
-                            molecular_nu,
-                            static_cast<real_t>(
-                                wall_distance_values(cell_lid, 0)),
-                            static_cast<real_t>(local_k_gradient.dot(omega_gradient)),
-                            vorticity_magnitude};
-                        if (d_options.model == TurbulenceModelType::BSLKOmega)
+                        const auto& closure = std::get<SSTKOmegaEquation>(state.closure);
+                        nu_t = closure.turbulent_kinematic_viscosity(local, invariants);
+                        const auto diffusion = closure.diffusivities(local, invariants);
+                        const auto production = nu_t * strain_magnitude * strain_magnitude;
+                        const auto f1 = closure.blending_function_1(local, invariants);
+                        const auto coefficients = closure.blended_coefficients(f1);
+                        const auto cross_diffusion =
+                            closure.cross_diffusion_source(local, invariants, f1);
+                        k_diffusivity = diffusion.k;
+                        secondary_diffusivity = diffusion.omega;
+                        explicit_k_source = closure.limited_production(local, production);
+                        implicit_k_sink = closure.coefficients().beta_star * secondary;
+                        explicit_secondary_source = coefficients.gamma * production / nu_t +
+                                                    std::max(cross_diffusion, 0.0);
+                        implicit_secondary_sink = coefficients.beta * secondary +
+                                                  std::max(-cross_diffusion / secondary, 0.0);
+                        buoyancy_secondary_multiplier =
+                            coefficients.gamma
+                          / (nu_t
+                             + std::numeric_limits<real_t>::epsilon());
+                        if (state.sas && assemble_sas)
                         {
-                            const auto& closure = std::get<BSLKOmegaEquation>(state.closure);
-                            nu_t = closure.turbulent_kinematic_viscosity(local);
-                            const auto diffusion = closure.diffusivities(local, invariants);
-                            const auto production = nu_t * strain_magnitude * strain_magnitude;
-                            const auto f1 = closure.blending_function_1(local, invariants);
-                            const auto coefficients = closure.blended_coefficients(f1);
-                            const auto cross_diffusion =
-                                closure.cross_diffusion_source(local, invariants, f1);
-                            k_diffusivity = diffusion.k;
-                            secondary_diffusivity = diffusion.omega;
-                            explicit_k_source = closure.limited_production(local, production);
-                            implicit_k_sink = closure.coefficients().beta_star * secondary;
-                            explicit_secondary_source = coefficients.gamma * production / nu_t +
-                                                        std::max(cross_diffusion, 0.0);
-                            implicit_secondary_sink = coefficients.beta * secondary +
-                                                      std::max(-cross_diffusion / secondary, 0.0);
-                            buoyancy_secondary_multiplier =
-                                coefficients.gamma
-                              / (nu_t
-                                 + std::numeric_limits<real_t>::epsilon());
-                        }
-                        else
-                        {
-                            const auto& closure = std::get<SSTKOmegaEquation>(state.closure);
-                            nu_t = closure.turbulent_kinematic_viscosity(local, invariants);
-                            const auto diffusion = closure.diffusivities(local, invariants);
-                            const auto production = nu_t * strain_magnitude * strain_magnitude;
-                            const auto f1 = closure.blending_function_1(local, invariants);
-                            const auto coefficients = closure.blended_coefficients(f1);
-                            const auto cross_diffusion =
-                                closure.cross_diffusion_source(local, invariants, f1);
-                            k_diffusivity = diffusion.k;
-                            secondary_diffusivity = diffusion.omega;
-                            explicit_k_source = closure.limited_production(local, production);
-                            implicit_k_sink = closure.coefficients().beta_star * secondary;
-                            explicit_secondary_source = coefficients.gamma * production / nu_t +
-                                                        std::max(cross_diffusion, 0.0);
-                            implicit_secondary_sink = coefficients.beta * secondary +
-                                                      std::max(-cross_diffusion / secondary, 0.0);
-                            buoyancy_secondary_multiplier =
-                                coefficients.gamma
-                              / (nu_t
-                                 + std::numeric_limits<real_t>::epsilon());
-                            if (state.sas && assemble_sas)
+                            const auto lap = state.sas->laplacian.value(cell_lid);
+                            const auto result = sas_source.evaluate({
+                                .state = local, .strain_squared = 2.0 * strain_squared,
+                                .velocity_laplacian_magnitude = std::hypot(lap.x, lap.y, lap.z),
+                                .grad_k_magnitude = std::hypot(local_k_gradient.x, local_k_gradient.y, local_k_gradient.z),
+                                .grad_omega_magnitude = std::hypot(omega_gradient.x, omega_gradient.y, omega_gradient.z),
+                                .delta = state.sas->delta[owned], .time_step = time_step,
+                                .beta_star = closure.coefficients().beta_star,
+                                .beta = coefficients.beta, .gamma = coefficients.gamma,
+                                .kappa = closure.coefficients().kappa});
+                            explicit_secondary_source += result.Q_applied;
+                            const auto volume = state.sas->geometry.assembly_geometry().volumes[owned];
+                            const bool active = result.Q_applied > 0;
+                            sas_local_sums[0] += 1;
+                            sas_local_sums[1] += active;
+                            sas_local_sums[2] += result.time_limiter_active;
+                            sas_local_sums[3] += volume;
+                            sas_local_sums[4] += volume * result.Q_applied;
+                            sas_local_sums[5] += active ? volume : 0;
+                            sas_local_sums[6] += result.time_limiter_active ? volume : 0;
+                            sas_local_min = std::min(sas_local_min, result.Q_applied);
+                            sas_local_max = std::max(sas_local_max, result.Q_applied);
+                            if (d_options.sas.diagnostics)
                             {
-                                const auto lap = state.sas->laplacian.value(cell_lid);
-                                const auto result = sas_source.evaluate({
-                                    .state = local, .strain_squared = 2.0 * strain_squared,
-                                    .velocity_laplacian_magnitude = std::hypot(lap.x, lap.y, lap.z),
-                                    .grad_k_magnitude = std::hypot(local_k_gradient.x, local_k_gradient.y, local_k_gradient.z),
-                                    .grad_omega_magnitude = std::hypot(omega_gradient.x, omega_gradient.y, omega_gradient.z),
-                                    .delta = state.sas->delta[owned], .time_step = time_step,
-                                    .beta_star = closure.coefficients().beta_star,
-                                    .beta = coefficients.beta, .gamma = coefficients.gamma,
-                                    .kappa = closure.coefficients().kappa});
-                                explicit_secondary_source += result.Q_applied;
-                                const auto volume = state.sas->geometry.assembly_geometry().volumes[owned];
-                                const bool active = result.Q_applied > 0;
-                                sas_local_sums[0] += 1;
-                                sas_local_sums[1] += active;
-                                sas_local_sums[2] += result.time_limiter_active;
-                                sas_local_sums[3] += volume;
-                                sas_local_sums[4] += volume * result.Q_applied;
-                                sas_local_sums[5] += active ? volume : 0;
-                                sas_local_sums[6] += result.time_limiter_active ? volume : 0;
-                                sas_local_min = std::min(sas_local_min, result.Q_applied);
-                                sas_local_max = std::max(sas_local_max, result.Q_applied);
-                                if (d_options.sas.diagnostics)
-                                {
-                                    const auto values = result.values();
-                                    for (size_t i = 0; i < values.size(); ++i)
-                                        state.sas->candidate_fields[i]->set_owned_value(cell_lid, values[i]);
-                                }
+                                const auto values = result.values();
+                                for (size_t i = 0; i < values.size(); ++i)
+                                    state.sas->candidate_fields[i]->set_owned_value(cell_lid, values[i]);
                             }
                         }
-                        break;
                     }
-                    case TurbulenceModelType::Laminar:
-                        throw std::logic_error("TurbulenceModel lost its active closure.");
-                    }
+                    break;
+                }
+                case TurbulenceModelType::Laminar:
+                    throw std::logic_error("TurbulenceModel lost its active closure.");
+                }
 
-                    real_t local_buoyancy_production{};
-                    if (direct_buoyancy)
+                real_t local_buoyancy_production{};
+                if (direct_buoyancy)
+                {
+                    const typename velocity_field_type::vec_type
+                        gradient{
+                            buoyancy_gradient_values(cell_lid, 0),
+                            buoyancy_gradient_values(cell_lid, 1),
+                            buoyancy_gradient_values(cell_lid, 2)};
+                    const auto gravity = buoyancy_context->gravity;
+                    const auto gravity_dot_gradient =
+                        static_cast<real_t>(
+                            gravity.dot(gradient));
+                    const auto turbulent_thermal_diffusivity =
+                        nu_t / d_options.turbulent_prandtl_number;
+                    if (buoyancy_context->density_feedback_enabled)
                     {
-                        const typename velocity_field_type::vec_type
-                            gradient{
-                                buoyancy_gradient_values(cell_lid, 0),
-                                buoyancy_gradient_values(cell_lid, 1),
-                                buoyancy_gradient_values(cell_lid, 2)};
-                        const auto gravity = buoyancy_context->gravity;
-                        const auto gravity_dot_gradient =
-                            static_cast<real_t>(
-                                gravity.dot(gradient));
-                        const auto turbulent_thermal_diffusivity =
-                            nu_t / d_options.turbulent_prandtl_number;
-                        if (buoyancy_context->density_feedback_enabled)
-                        {
-                            local_buoyancy_production =
-                                -d_options.buoyancy_coefficient
-                              * turbulent_thermal_diffusivity
-                              * gravity_dot_gradient
-                              / static_cast<real_t>(reference_density);
-                        }
-                        else
-                        {
-                            // OpenFOAM's incompressible
-                            // fv::buoyancyTurbSource defines
-                            // B = beta*alphat*(grad(T) & g), then inserts
-                            // it with `eqn -= Sp(B/k, k)`.  In this
-                            // transport assembly, positive values are
-                            // explicit production and negative values are
-                            // implicit sinks, so the equivalent signed
-                            // source is -B.
-                            local_buoyancy_production =
-                                -d_options.buoyancy_coefficient
-                              * static_cast<real_t>(
-                                    buoyancy_context->thermal_expansion)
-                              * turbulent_thermal_diffusivity
-                              * gravity_dot_gradient;
-                        }
-
-                        real_t c3 = 1.0;
-                        if (state.epsilon_family)
-                        {
-                            const auto gravity_magnitude =
-                                std::sqrt(
-                                    static_cast<real_t>(
-                                        gravity.dot(gravity)));
-                            if (gravity_magnitude
-                                <= std::numeric_limits<real_t>::epsilon())
-                            {
-                                c3 = 0.0;
-                            }
-                            else
-                            {
-                                const typename velocity_field_type::vec_type
-                                    velocity_value{
-                                        velocity_values(cell_lid, 0),
-                                        velocity_values(cell_lid, 1),
-                                        velocity_values(cell_lid, 2)};
-                                const auto parallel =
-                                    static_cast<real_t>(
-                                        velocity_value.dot(gravity))
-                                    / gravity_magnitude;
-                                const auto velocity_squared =
-                                    static_cast<real_t>(
-                                        velocity_value.dot(
-                                            velocity_value));
-                                const auto perpendicular =
-                                    std::sqrt(std::max(
-                                        velocity_squared
-                                      - parallel * parallel,
-                                        real_t{}));
-                                const auto parallel_magnitude =
-                                    std::abs(parallel);
-                                // Match OpenFOAM's incompressible
-                                // fv::buoyancyTurbSource.  Its Boussinesq
-                                // temperature source uses
-                                // tanh(|U_perpendicular + SMALL|
-                                //      / |U_parallel|), which is the
-                                // opposite orientation convention from the
-                                // compressible buoyantKEpsilon model.
-                                c3 =
-                                    parallel_magnitude
-                                        <= std::numeric_limits<
-                                               real_t>::epsilon()
-                                      ? real_t{1}
-                                      : std::tanh(
-                                            (perpendicular
-                                             + std::numeric_limits<
-                                                   real_t>::epsilon())
-                                            / parallel_magnitude);
-                            }
-                        }
-
-                        const auto secondary_buoyancy =
-                            buoyancy_secondary_multiplier
-                          * c3
-                          * local_buoyancy_production;
-                        if (local_buoyancy_production >= 0.0)
-                        {
-                            explicit_k_source +=
-                                local_buoyancy_production;
-                        }
-                        else
-                        {
-                            implicit_k_sink +=
-                                -local_buoyancy_production / k;
-                        }
-                        if (secondary_buoyancy >= 0.0)
-                        {
-                            explicit_secondary_source +=
-                                secondary_buoyancy;
-                        }
-                        else
-                        {
-                            implicit_secondary_sink +=
-                                -secondary_buoyancy / secondary;
-                        }
+                        local_buoyancy_production =
+                            -d_options.buoyancy_coefficient
+                          * turbulent_thermal_diffusivity
+                          * gravity_dot_gradient
+                          / static_cast<real_t>(reference_density);
                     }
-
-                    const real_t values[] = {nu_t,
-                                             k_diffusivity,
-                                             secondary_diffusivity,
-                                             explicit_k_source,
-                                             implicit_k_sink,
-                                             explicit_secondary_source,
-                                             implicit_secondary_sink,
-                                             local_buoyancy_production};
-                    for (const auto value : values)
+                    else
                     {
-                        if (!std::isfinite(value))
+                        // OpenFOAM's incompressible
+                        // fv::buoyancyTurbSource defines
+                        // B = beta*alphat*(grad(T) & g), then inserts
+                        // it with `eqn -= Sp(B/k, k)`.  In this
+                        // transport assembly, positive values are
+                        // explicit production and negative values are
+                        // implicit sinks, so the equivalent signed
+                        // source is -B.
+                        local_buoyancy_production =
+                            -d_options.buoyancy_coefficient
+                          * static_cast<real_t>(
+                                buoyancy_context->thermal_expansion)
+                          * turbulent_thermal_diffusivity
+                          * gravity_dot_gradient;
+                    }
+
+                    real_t c3 = 1.0;
+                    if (state.epsilon_family)
+                    {
+                        const auto gravity_magnitude =
+                            std::sqrt(
+                                static_cast<real_t>(
+                                    gravity.dot(gravity)));
+                        if (gravity_magnitude
+                            <= std::numeric_limits<real_t>::epsilon())
                         {
-                            throw std::runtime_error(
-                                "Turbulence closure produced a non-finite value.");
+                            c3 = 0.0;
+                        }
+                        else
+                        {
+                            const typename velocity_field_type::vec_type
+                                velocity_value{
+                                    velocity_values(cell_lid, 0),
+                                    velocity_values(cell_lid, 1),
+                                    velocity_values(cell_lid, 2)};
+                            const auto parallel =
+                                static_cast<real_t>(
+                                    velocity_value.dot(gravity))
+                                / gravity_magnitude;
+                            const auto velocity_squared =
+                                static_cast<real_t>(
+                                    velocity_value.dot(
+                                        velocity_value));
+                            const auto perpendicular =
+                                std::sqrt(std::max(
+                                    velocity_squared
+                                  - parallel * parallel,
+                                    real_t{}));
+                            const auto parallel_magnitude =
+                                std::abs(parallel);
+                            // Match OpenFOAM's incompressible
+                            // fv::buoyancyTurbSource.  Its Boussinesq
+                            // temperature source uses
+                            // tanh(|U_perpendicular + SMALL|
+                            //      / |U_parallel|), which is the
+                            // opposite orientation convention from the
+                            // compressible buoyantKEpsilon model.
+                            c3 =
+                                parallel_magnitude
+                                    <= std::numeric_limits<
+                                           real_t>::epsilon()
+                                  ? real_t{1}
+                                  : std::tanh(
+                                        (perpendicular
+                                         + std::numeric_limits<
+                                               real_t>::epsilon())
+                                        / parallel_magnitude);
                         }
                     }
-                    if (nu_t < 0.0 || k_diffusivity < 0.0 || secondary_diffusivity < 0.0 ||
-                        explicit_k_source < 0.0 || implicit_k_sink < 0.0 ||
-                        explicit_secondary_source < 0.0 || implicit_secondary_sink < 0.0)
+
+                    const auto secondary_buoyancy =
+                        buoyancy_secondary_multiplier
+                      * c3
+                      * local_buoyancy_production;
+                    if (local_buoyancy_production >= 0.0)
+                    {
+                        explicit_k_source +=
+                            local_buoyancy_production;
+                    }
+                    else
+                    {
+                        implicit_k_sink +=
+                            -local_buoyancy_production / k;
+                    }
+                    if (secondary_buoyancy >= 0.0)
+                    {
+                        explicit_secondary_source +=
+                            secondary_buoyancy;
+                    }
+                    else
+                    {
+                        implicit_secondary_sink +=
+                            -secondary_buoyancy / secondary;
+                    }
+                }
+
+                const real_t values[] = {nu_t,
+                                         k_diffusivity,
+                                         secondary_diffusivity,
+                                         explicit_k_source,
+                                         implicit_k_sink,
+                                         explicit_secondary_source,
+                                         implicit_secondary_sink,
+                                         local_buoyancy_production};
+                for (const auto value : values)
+                {
+                    if (!std::isfinite(value))
                     {
                         throw std::runtime_error(
-                            "Turbulence closure produced a negative source, sink, "
-                            "or transport coefficient.");
+                            "Turbulence closure produced a non-finite value.");
                     }
-
-                    turbulent_viscosity_values(cell_lid, 0) =
-                        static_cast<scalar_type>(nu_t);
-                    k_diffusivity_values(cell_lid, 0) =
-                        static_cast<scalar_type>(k_diffusivity);
-                    secondary_diffusivity_values(cell_lid, 0) =
-                        static_cast<scalar_type>(secondary_diffusivity);
-                    k_source_values(cell_lid, 0) =
-                        static_cast<scalar_type>(explicit_k_source);
-                    k_sink_values(cell_lid, 0) =
-                        static_cast<scalar_type>(implicit_k_sink);
-                    secondary_source_values(cell_lid, 0) =
-                        static_cast<scalar_type>(
-                            explicit_secondary_source);
-                    secondary_sink_values(cell_lid, 0) =
-                        static_cast<scalar_type>(
-                            implicit_secondary_sink);
-                    buoyancy_production_values(cell_lid, 0) =
-                        static_cast<scalar_type>(
-                            local_buoyancy_production);
                 }
-            });
-        state.candidate_nu_t.sync_ghosts();
-        state.k_diffusivity.sync_ghosts();
-        state.secondary_diffusivity.sync_ghosts();
-        state.candidate_buoyancy_production.sync_ghosts();
-    };
-    evaluate_closure(
-        state.k, state.secondary, state.candidate_k_gradient,
-        state.candidate_secondary_gradient, current_wall_evaluation);
+                if (nu_t < 0.0 || k_diffusivity < 0.0 || secondary_diffusivity < 0.0 ||
+                    explicit_k_source < 0.0 || implicit_k_sink < 0.0 ||
+                    explicit_secondary_source < 0.0 || implicit_secondary_sink < 0.0)
+                {
+                    throw std::runtime_error(
+                        "Turbulence closure produced a negative source, sink, "
+                        "or transport coefficient.");
+                }
 
-    // Preserve the assembled record across the post-solve property refresh.
-    assemble_sas = false;
-    if (state.sas)
+                turbulent_viscosity_values(cell_lid, 0) =
+                    static_cast<scalar_type>(nu_t);
+                k_diffusivity_values(cell_lid, 0) =
+                    static_cast<scalar_type>(k_diffusivity);
+                secondary_diffusivity_values(cell_lid, 0) =
+                    static_cast<scalar_type>(secondary_diffusivity);
+                k_source_values(cell_lid, 0) =
+                    static_cast<scalar_type>(explicit_k_source);
+                k_sink_values(cell_lid, 0) =
+                    static_cast<scalar_type>(implicit_k_sink);
+                secondary_source_values(cell_lid, 0) =
+                    static_cast<scalar_type>(
+                        explicit_secondary_source);
+                secondary_sink_values(cell_lid, 0) =
+                    static_cast<scalar_type>(
+                        implicit_secondary_sink);
+                buoyancy_production_values(cell_lid, 0) =
+                    static_cast<scalar_type>(
+                        local_buoyancy_production);
+            }
+        });
+    state.candidate_nu_t.sync_ghosts();
+    state.k_diffusivity.sync_ghosts();
+    state.secondary_diffusivity.sync_ghosts();
+    state.candidate_buoyancy_production.sync_ghosts();
+
+    if (state.sas && assemble_sas)
     {
         std::array<real_t, 7> sums{};
         const auto comm = d_mesh->owned_cell_map()->getComm();
@@ -2900,157 +2882,88 @@ auto TurbulenceModel<Pack, MeshType>::advance_impl(const velocity_field_type& ve
             if (field) field->sync_ghosts();
     }
 
-    auto summary = [&]
+}
+
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+auto TurbulenceModel<Pack, MeshType>::PreparedStep::scalar_transport(bool kinetic_energy) -> ScalarTransport
+{
+    auto& state = model.require_state();
+    const auto& options = model.d_options;
+    const auto floor = static_cast<scalar_type>(kinetic_energy ? options.min_turbulent_kinetic_energy
+        : state.epsilon_family ? options.min_dissipation_rate : options.min_specific_dissipation_rate);
+    const auto source = (kinetic_energy ? state.candidate_k_source : state.candidate_secondary_source).owned_read_view();
+    const auto sink = (kinetic_energy ? state.candidate_k_sink : state.candidate_secondary_sink).owned_read_view();
+    typename equation_type::boundary_overrides_type wall;
+    wall.boundary_condition = [this, kinetic_energy](int batch, size_t in_batch)
+    { return State::wall_boundary_condition(wall_evaluation, batch, in_batch, kinetic_energy); };
+    wall.boundary_value = [condition = wall.boundary_condition](int batch, size_t in_batch)
+        -> std::optional<scalar_type>
     {
-        const auto k_source_values =
-            state.k_source.owned_read_view();
-        const auto k_sink_values =
-            state.k_sink.owned_read_view();
-        const auto secondary_source_values =
-            state.secondary_source.owned_read_view();
-        const auto secondary_sink_values =
-            state.secondary_sink.owned_read_view();
-        auto k_source = [&](local_ordinal_type cell_lid)
-        { return k_source_values(cell_lid, 0); };
-        auto k_sink = [&](local_ordinal_type cell_lid)
-        { return k_sink_values(cell_lid, 0); };
-        auto secondary_source = [&](local_ordinal_type cell_lid)
-        { return secondary_source_values(cell_lid, 0); };
-        auto secondary_sink = [&](local_ordinal_type cell_lid)
-        { return secondary_sink_values(cell_lid, 0); };
-
-        TurbulenceScalarBoundaryOverrides<Pack, mesh_type> k_wall_overrides;
-        k_wall_overrides.boundary_condition =
-            [&](int batch_id, size_t in_batch_id)
+        const auto value = condition(batch, in_batch);
+        if (value && value->type == BoundaryConditionType::Dirichlet)
+            return static_cast<scalar_type>(value->value);
+        return std::nullopt;
+    };
+    wall.boundary_diffusivity = State::boundary_scalar_diffusivity(wall_evaluation);
+    wall.allow_zero_dirichlet = kinetic_energy &&
+        (options.wall_treatment == TurbulenceWallTreatmentType::ResolvedLowReSST ||
+         options.wall_treatment == TurbulenceWallTreatmentType::ResolvedLowReKEpsilon);
+    if (!kinetic_energy)
+        wall.fixed_cell_value = [this, floor](local_ordinal_type cell)
         {
-            return State::wall_boundary_condition(
-                current_wall_evaluation, batch_id, in_batch_id, true);
-        };
-        k_wall_overrides.boundary_value =
-            [&](int batch_id, size_t in_batch_id)
-                -> std::optional<scalar_type>
-        {
-            const auto condition = State::wall_boundary_condition(
-                current_wall_evaluation, batch_id, in_batch_id, true);
-            return condition &&
-                           condition->type ==
-                               BoundaryConditionType::Dirichlet
-                     ? std::optional<scalar_type>{
-                           static_cast<scalar_type>(condition->value)}
-                     : std::nullopt;
-        };
-        k_wall_overrides.allow_zero_dirichlet =
-            d_options.wall_treatment ==
-                TurbulenceWallTreatmentType::ResolvedLowReSST ||
-            d_options.wall_treatment ==
-                TurbulenceWallTreatmentType::ResolvedLowReKEpsilon;
-        k_wall_overrides.boundary_diffusivity =
-            State::boundary_scalar_diffusivity(
-                current_wall_evaluation);
-
-        TurbulenceScalarBoundaryOverrides<Pack, mesh_type>
-            secondary_wall_overrides;
-        secondary_wall_overrides.boundary_condition =
-            [&](int batch_id, size_t in_batch_id)
-        {
-            return State::wall_boundary_condition(
-                current_wall_evaluation, batch_id, in_batch_id,
-                false);
-        };
-        secondary_wall_overrides.boundary_value =
-            [&](int batch_id, size_t in_batch_id)
-                -> std::optional<scalar_type>
-        {
-            const auto condition = State::wall_boundary_condition(
-                current_wall_evaluation, batch_id, in_batch_id,
-                false);
-            return condition &&
-                           condition->type ==
-                               BoundaryConditionType::Dirichlet
-                     ? std::optional<scalar_type>{
-                           static_cast<scalar_type>(condition->value)}
-                     : std::nullopt;
-        };
-        secondary_wall_overrides.fixed_cell_value =
-            [&](local_ordinal_type cell_lid)
-        {
-            auto value = State::wall_secondary_constraint(
-                current_wall_evaluation, cell_lid);
+            auto value = State::wall_secondary_constraint(wall_evaluation, cell);
             if (value)
-            {
-                *value = std::max(
-                    *value,
-                    static_cast<scalar_type>(
-                        state.epsilon_family
-                            ? d_options.min_dissipation_rate
-                            : d_options
-                                  .min_specific_dissipation_rate));
-            }
+                *value = std::max(*value, floor);
             return value;
         };
-        secondary_wall_overrides.boundary_diffusivity =
-            State::boundary_scalar_diffusivity(
-                current_wall_evaluation);
 
-        if (diagnostics)
-        {
-            diagnostics->k = state.k_equation.evaluate_diagnostics(
-                state.k, projected_face_fluxes, state.k_diffusivity, k_source, k_sink,
-                static_cast<scalar_type>(d_options.min_turbulent_kinetic_energy), treatment,
-                &k_wall_overrides, d_options.coefficient_interpolation, include_cells);
-            diagnostics->secondary = state.secondary_equation.evaluate_diagnostics(
-                state.secondary, projected_face_fluxes, state.secondary_diffusivity,
-                secondary_source, secondary_sink,
-                static_cast<scalar_type>(state.epsilon_family ? d_options.min_dissipation_rate
-                    : d_options.min_specific_dissipation_rate), treatment,
-                &secondary_wall_overrides, d_options.coefficient_interpolation, include_cells);
-            return LinearSolveSummary{};
-        }
-        LinearSolveSummary result;
-        result.add(state.k_equation.advance(
-            state.k, projected_face_fluxes, time_step,
-            state.k_diffusivity, state.candidate_k, k_source,
-            k_sink,
-            static_cast<scalar_type>(
-                d_options.min_turbulent_kinetic_energy),
-            treatment, linear_options, &k_wall_overrides,
-            d_options.coefficient_interpolation));
-        result.add(state.secondary_equation.advance(
-            state.secondary, projected_face_fluxes, time_step,
-            state.secondary_diffusivity,
-            state.candidate_secondary, secondary_source,
-            secondary_sink,
-            static_cast<scalar_type>(
-                state.epsilon_family
-                    ? d_options.min_dissipation_rate
-                    : d_options.min_specific_dissipation_rate),
-            treatment, linear_options, &secondary_wall_overrides,
-            d_options.coefficient_interpolation));
-        return result;
-    }();
+    return {kinetic_energy ? state.k_equation : state.secondary_equation,
+            kinetic_energy ? state.k : state.secondary,
+            kinetic_energy ? state.k_diffusivity : state.secondary_diffusivity,
+            kinetic_energy ? state.candidate_k : state.candidate_secondary,
+            [source](local_ordinal_type cell) { return source(cell, 0); },
+            [sink](local_ordinal_type cell) { return sink(cell, 0); },
+            floor, std::move(wall)};
+}
 
-    if (diagnostics)
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+void TurbulenceModel<Pack, MeshType>::PreparedStep::publish_diagnostics()
+{
+    auto& state = model.require_state();
+    const auto& d_options = model.d_options;
+    const auto& material = inputs.material;
+    const auto reference_density = inputs.reference_density;
+    if (state.sas)
     {
-        if (state.sas)
-        {
-            state.sas->statistics = state.sas->candidate_statistics;
-            for (size_t i = 0; i < state.sas->fields.size(); ++i)
-                if (state.sas->fields[i])
-                    State::publish_synced_field(*state.sas->fields[i], *state.sas->candidate_fields[i]);
-        }
-        State::publish_synced_field(state.nu_t, state.candidate_nu_t);
-        State::publish_synced_field(state.k_gradient, state.candidate_k_gradient);
-        State::publish_synced_field(state.secondary_gradient, state.candidate_secondary_gradient);
-        State::publish_synced_field(state.velocity_gradient, state.candidate_velocity_gradient);
-        State::publish_synced_field(state.buoyancy_production, state.candidate_buoyancy_production);
-        stage_effective_properties(state, state.nu_t, material, reference_density,
-            static_cast<scalar_type>(d_options.turbulent_prandtl_number));
-        commit_effective_properties(state);
-        auto wall = state.stage_wall_publication(std::move(current_wall_evaluation));
-        state.publish_wall_publication(std::move(wall));
-        return summary;
+        state.sas->statistics = state.sas->candidate_statistics;
+        for (size_t i = 0; i < state.sas->fields.size(); ++i)
+            if (state.sas->fields[i])
+                State::publish_synced_field(*state.sas->fields[i], *state.sas->candidate_fields[i]);
     }
+    State::publish_synced_field(state.nu_t, state.candidate_nu_t);
+    State::publish_synced_field(state.k_gradient, state.candidate_k_gradient);
+    State::publish_synced_field(state.secondary_gradient, state.candidate_secondary_gradient);
+    State::publish_synced_field(state.velocity_gradient, state.candidate_velocity_gradient);
+    State::publish_synced_field(state.buoyancy_production, state.candidate_buoyancy_production);
+    model.stage_effective_properties(state, state.nu_t, material, reference_density,
+        static_cast<scalar_type>(d_options.turbulent_prandtl_number));
+    model.commit_effective_properties(state);
+    state.publish_sources();
+    auto wall = state.stage_wall_publication(std::move(wall_evaluation));
+    state.publish_wall_publication(std::move(wall));
+}
 
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+void TurbulenceModel<Pack, MeshType>::PreparedStep::accept()
+{
+    auto& state = model.require_state();
+    const auto& d_mesh = model.d_mesh;
+    const auto& d_options = model.d_options;
+    const auto& velocity = inputs.velocity;
+    const auto& velocity_boundary_cache = inputs.velocity_boundary_cache;
+    const auto& material = inputs.material;
+    const auto reference_density = inputs.reference_density;
+    const auto& derivative_velocity = state.sas ? state.candidate_wall_velocity : velocity;
     auto candidate_wall_evaluation = state.evaluate_wall(
         state.candidate_k, velocity, velocity_boundary_cache, material,
         reference_density,
@@ -3064,7 +2977,7 @@ auto TurbulenceModel<Pack, MeshType>::advance_impl(const velocity_field_type& ve
         *d_mesh, "Turbulence candidate-gradient reconstruction",
         [&]
         {
-            update_scalar_gradients(state.candidate_k, state.candidate_secondary,
+            reconstruct_scalar_gradients(state.candidate_k, state.candidate_secondary,
                                     state.candidate_k_gradient,
                                     state.candidate_secondary_gradient,
                                     candidate_wall_publication.evaluation);
@@ -3074,8 +2987,8 @@ auto TurbulenceModel<Pack, MeshType>::advance_impl(const velocity_field_type& ve
     evaluate_closure(state.candidate_k, state.candidate_secondary,
                      state.candidate_k_gradient,
                      state.candidate_secondary_gradient,
-                     candidate_wall_publication.evaluation);
-    stage_effective_properties(state, state.candidate_nu_t, material, reference_density,
+                     candidate_wall_publication.evaluation, false);
+    model.stage_effective_properties(state, state.candidate_nu_t, material, reference_density,
                                static_cast<scalar_type>(d_options.turbulent_prandtl_number));
     state.candidate_wall_velocity.owned_data().update(
         scalar_type{1}, velocity.owned_data(), scalar_type{0});
@@ -3114,14 +3027,14 @@ auto TurbulenceModel<Pack, MeshType>::advance_impl(const velocity_field_type& ve
     State::publish_synced_field(
         state.velocity_gradient,
         state.candidate_velocity_gradient);
-    commit_effective_properties(state);
+    model.commit_effective_properties(state);
+    state.publish_sources();
     State::publish_synced_field(
         state.wall_velocity, state.candidate_wall_velocity);
     state.publish_wall_publication(
         std::move(candidate_wall_publication));
-    d_wall_velocity_boundary_cache =
+    model.d_wall_velocity_boundary_cache =
         std::move(accepted_velocity_boundary_cache);
-    return summary;
 }
 
 /**

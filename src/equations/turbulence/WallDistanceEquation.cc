@@ -1,7 +1,7 @@
 /**
  * @file WallDistanceEquation.cc
  * @author islandox(59904740+islandox@users.noreply.github.com)
- * @brief Explicit instantiation of distributed Poisson wall distance.
+ * @brief Validate controls for distributed Poisson wall distance.
  * @version 0.1
  * @date 2026-07-24
  *
@@ -10,7 +10,6 @@
  */
 
 #include "WallDistanceEquation.hh"
-#include "WallDistanceEquation.tcc"
 
 #include <cmath>
 #include <stdexcept>
@@ -49,6 +48,4 @@ void validate_wall_distance_equation_options(
     static_cast<void>(to_string(options.linear_solver.preconditioner));
 }
 
-template class PoissonWallDistanceEquation<
-    DefaultTpetraTypes, MeshHandle<DefaultTpetraTypes>>;
 } // namespace SimpleFluid

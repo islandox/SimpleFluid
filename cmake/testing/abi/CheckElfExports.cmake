@@ -251,9 +251,9 @@ set(simplefluid_forbidden_api_patterns
     "SimpleFluid::MultiphysicsSolverCoupler<.*>[ ]*::BoussWallTrial::"
     "SimpleFluid::MultiphysicsSolverCoupler<.*>[ ]*::(prepare_bouss_wall_heat|validate_bouss_wall_heat|restore_bouss_wall_heat)[(]"
     "SimpleFluid::BoilingSourceModel<.*>[ ]*::(validate_void_inputs|limit_to_available_void|add_bulk_boiling|add_wall_boiling)[(]"
-    "SimpleFluid::ScalarSourceDecayTransport<.*>[ ]*::(validate_collective_configuration|validate_collective_advance_selection|validate_liquid_fraction_field|reconstruct_concentrations|transport|update_inventory_diagnostics)[(]"
+    "SimpleFluid::ScalarSourceDecayTransport<.*>[ ]*::(advance|validate_collective_configuration|validate_collective_advance_selection|validate_liquid_fraction_field|reconstruct_concentrations|transport|update_inventory_diagnostics|close_group_transport)[(]"
     "SimpleFluid::PrescribedHeatSource<.*>[ ]*::(require_uniform_value|require_uniform_configuration|copy_scaled_field|integrate|apply_base_profile|apply_time_multiplier)[(]"
-    "SimpleFluid::ScalarVoidFractionModel<.*>[ ]*::(diffuse|restore_for_ale_replay|restore_state)[(]"
+    "SimpleFluid::ScalarVoidFractionModel<.*>[ ]*::(update_explicit|refresh_geometry|diffuse|restore_for_ale_replay|restore_state)[(]"
     "SimpleFluid::ReactingGasModel<.*>[ ]*::(restore_for_ale_replay|restore_state|restore_for_initialization_rollback|allocate_species_generation|invalidate_transport_operator)[(]"
     "SimpleFluid::LiquidMassInventory<.*>[ ]*::(updateVolumeFromStoredDensity)[(]"
     "SimpleFluid::PlanarALEBoundary<.*>[ ]*::(validate|validate_collective_controls)[(]"
@@ -282,8 +282,10 @@ set(simplefluid_forbidden_api_patterns
     "^SimpleFluid::CoupledPressureVelocitySolver<.*>[ ]*::prepare_numeric_generation[(]"
     "^SimpleFluid::PressureProjectionEquation<.*>[ ]*::(require_owned_cell_map|project[^ (]*|solve|rebuild_matrix)[(]"
     "^SimpleFluid::PressureProjectionDriver<.*>[ ]*::(require_owned_cell_map|project_impl)[(]"
-    "SimpleFluid::TurbulenceModel<.*>[ ]*::State::"
-    "SimpleFluid::TurbulenceModel<.*>[ ]*::(require_state|stage_effective_properties|stage_menter_eddy_viscosity|commit_effective_properties)[(]"
+    "SimpleFluid::TurbulenceModel<.*>[ ]*::(State|PreparedConfiguration|PreparedStep)::"
+    "SimpleFluid::TurbulenceModel<.*>[ ]*::(advance|advance_impl|configure|evaluate_diagnostics|prepare_configuration|accept_configuration|prepare_step|make_diagnostic_model|require_state|stage_effective_properties|stage_menter_eddy_viscosity|commit_effective_properties)[(]"
+    "SimpleFluid::TurbulenceScalarTransportEquation<.*>[ ]*::(advance[^ (]*|evaluate_diagnostics|run|validate_and_floor)[(]"
+    "SimpleFluid::PoissonWallDistanceEquation<.*>[ ]*::(solve|close|validate_potential|recover_distance)[(]"
     "SimpleFluid::TurbulenceWallTreatment<.*>[ ]*::Evaluation::(Evaluation|check_owned_cell)[(]"
     "SimpleFluid::TurbulenceWallTreatment<.*>[ ]*::(initialize|validate_velocity_cache)[(]"
     "SimpleFluid::AdaptiveSteadyStateController::adapted_time_step[(]"
@@ -321,8 +323,8 @@ set(simplefluid_required_api_patterns
     "^SimpleFluid::BubbleGasPhysics::advance_microbubble_substep[(]"
     "^SimpleFluid::BubbleGasPhysics::advance_upper_bubble_population[(]"
     "^SimpleFluid::BoilingSourceModel<.*>[ ]*::update[(]"
-    "^SimpleFluid::ScalarSourceDecayTransport<.*>[ ]*::advance[(]"
-    "^SimpleFluid::ScalarVoidFractionModel<.*>[ ]*::update_explicit[(]"
+    "^SimpleFluid::ScalarSourceDecayDriver<.*>[ ]*::advance[(]"
+    "^SimpleFluid::ScalarVoidFractionDriver<.*>[ ]*::advance[(]"
     "^SimpleFluid::PrescribedHeatSource<.*>[ ]*::initialize_gaussian[(]"
     "^SimpleFluid::ReactingGasModel<.*>[ ]*::advance[(]"
     "^SimpleFluid::LiquidMassInventory<.*>[ ]*::previewCellwiseAdvance[(]"
@@ -347,11 +349,14 @@ set(simplefluid_required_api_patterns
     "^SimpleFluid::MultiphysicsSolverCoupler<.*>[ ]*::validate_coupling_checkpoint_acceptance[(]"
     "^SimpleFluid::MultiphysicsSolverCoupler<.*>[ ]*::set_thermal_step_participant[(]"
     "^SimpleFluid::IncompressibleIsothermalSolver<.*>[ ]*::step[(][)]$"
-    "^SimpleFluid::TurbulenceModel<.*>[ ]*::advance[(]"
+    "^SimpleFluid::WallDistanceSolveDriver<.*>[ ]*::solve[(]"
+    "^SimpleFluid::TurbulenceScalarSolveDriver<.*>[ ]*::advance[(]"
+    "^SimpleFluid::TurbulenceScalarSolveDriver<.*>[ ]*::evaluate_diagnostics[(]"
+    "^SimpleFluid::TurbulenceSolveDriver<.*>[ ]*::evaluate_diagnostics[(]"
     "^SimpleFluid::CoupledPressureVelocitySolver<.*>[ ]*::solve[(]"
     "^SimpleFluid::CoupledPressureVelocitySolver<.*SimpleFluid::MeshHandle<.*>[ ]*::solve[(]"
     "^SimpleFluid::VentedLumpedCavityModel::preview[(]"
-    "^SimpleFluid::TurbulenceModel<.*SimpleFluid::MeshHandle<.*>[ ]*::advance[(]"
+    "^SimpleFluid::TurbulenceSolveDriver<.*SimpleFluid::MeshHandle<.*>[ ]*::advance[(]"
     "^SimpleFluid::AdaptiveSteadyStateController::observe[(]"
     "^SimpleFluid::AdaptiveSteadyStateController::observe[(].*, bool, bool[)]$"
     "^SimpleFluid::AdaptiveLinearToleranceController::observe[(]"
@@ -1261,11 +1266,35 @@ foreach(simplefluid_exact_mesh_specialization_pattern
     simplefluid_require_exact_api(
         "^${simplefluid_heat_driver}::prepared_operator[(]${simplefluid_heat_equation} const&[)] const$" 1)
 
+    set(simplefluid_scalar_source_equation "SimpleFluid::ScalarSourceDecayTransport<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*>")
+    set(simplefluid_scalar_void_equation "SimpleFluid::ScalarVoidFractionModel<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*>")
+    set(simplefluid_wall_distance_equation "SimpleFluid::PoissonWallDistanceEquation<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*>")
+    set(simplefluid_turbulence_scalar_equation "SimpleFluid::TurbulenceScalarTransportEquation<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*>")
+    set(simplefluid_turbulence_model "SimpleFluid::TurbulenceModel<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*>")
+    simplefluid_require_exact_api(
+        "^SimpleFluid::ScalarSourceDecayDriver<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*>::advance[(]${simplefluid_scalar_source_equation}&, double, ${simplefluid_stage3_scalar_cell} const&, ${simplefluid_stage3_scalar_cell} const[*], ${simplefluid_stage3_scalar_face} const[*][)]$" 1)
+    simplefluid_require_exact_api(
+        "^SimpleFluid::ScalarVoidFractionDriver<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*>::advance[(]${simplefluid_scalar_void_equation}&, double, ${simplefluid_stage3_scalar_cell} const[*], ${simplefluid_stage3_scalar_cell} const[*][)]$" 1)
+    simplefluid_require_exact_api(
+        "^SimpleFluid::WallDistanceSolveDriver<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*>::solve[(]${simplefluid_wall_distance_equation} const&, .* const&, ${simplefluid_stage3_scalar_cell}&, SimpleFluid::WallDistanceEquationOptions const&[)] const$" 1)
+    simplefluid_require_exact_api(
+        "^SimpleFluid::TurbulenceScalarSolveDriver<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*>::advance[(]${simplefluid_turbulence_scalar_equation} const&, .*SimpleFluid::LinearSolverOptions const&, .*SimpleFluid::FVM::FaceCoefficientInterpolation[)] const$" 1)
+    simplefluid_require_exact_api(
+        "^SimpleFluid::TurbulenceScalarSolveDriver<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*>::evaluate_diagnostics[(]${simplefluid_turbulence_scalar_equation} const&, .*SimpleFluid::FVM::FaceCoefficientInterpolation, bool[)]$" 1)
+    simplefluid_require_exact_api(
+        "^SimpleFluid::TurbulenceSolveDriver<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*>::advance[(]${simplefluid_turbulence_model}&, .*SimpleFluid::LinearSolverOptions const&, .*SimpleFluid::TurbulenceBuoyancyContext<.*> const[*], bool[)]$" 1)
+    simplefluid_require_exact_api(
+        "^SimpleFluid::TurbulenceSolveDriver<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*>::evaluate_diagnostics[(]${simplefluid_turbulence_model} const&, .*SimpleFluid::TurbulenceBuoyancyContext<.*> const[*], bool, bool[)] const$" 1)
+    foreach(simplefluid_turbulence_options IN ITEMS TurbulenceModelOptions Database)
+        simplefluid_require_exact_api(
+            "^SimpleFluid::TurbulenceSolveDriver<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*>::configure[(]${simplefluid_turbulence_model}&, SimpleFluid::${simplefluid_turbulence_options} const&, .*MaterialPropertyFields<.*> const&, double[)]$" 1)
+    endforeach()
+
     # Geometry refresh, continuity-target projection/assembly, and fixed-flux
     # control remain public for the native mesh specialization.
     foreach(simplefluid_geometry_equation
             IN ITEMS IncompressibleMomentumEquation TemperatureDiffusionEquation
-                     ReactingGasModel ScalarVoidFractionModel)
+                     ReactingGasModel ScalarVoidFractionDriver)
         simplefluid_require_exact_api(
             "^SimpleFluid::${simplefluid_geometry_equation}<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*::refresh_geometry[(][)]$"
             1)
@@ -1274,7 +1303,7 @@ foreach(simplefluid_exact_mesh_specialization_pattern
     # A default argument preserves call syntax, but replaces the exported symbol.
     foreach(simplefluid_geometry_equation
             IN ITEMS IncompressibleMomentumEquation TemperatureDiffusionEquation
-                     ReactingGasModel ScalarVoidFractionModel)
+                     ReactingGasModel ScalarVoidFractionDriver)
         simplefluid_require_exact_api(
             "^SimpleFluid::${simplefluid_geometry_equation}<.*${simplefluid_exact_mesh_specialization_pattern}[ ]*::refresh_geometry[(].*shared_ptr<SimpleFluid::FVM::TransportGeometryCache<${simplefluid_exact_mesh_specialization_pattern}[ ]*::SharedGeometry const>[)]$"
             1)

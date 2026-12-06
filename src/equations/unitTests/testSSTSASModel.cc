@@ -3,7 +3,7 @@
  */
 #include "geometry/MeshConcepts.hh"
 #include <gtest/gtest.h>
-#include "equations/turbulence/TurbulenceModel.hh"
+#include "solvers/TurbulenceSolveDriver.hh"
 #include "equations/CollectiveValidation.hh"
 #include "FVM/CellOperators.hh"
 #include "FVM/VectorLaplacian.hh"
@@ -74,12 +74,17 @@ void model_contract(SP<const M> mesh, FVM::CellGradientScheme scheme=FVM::CellGr
     auto configuration=[&](bool enabled=true) { auto result=options(enabled); result.gradient_scheme=scheme; return result; };
     auto mat = material(mesh);
     auto bc = prescribed_boundaries(*mesh);
-    Model sas(mesh, bc), parent(mesh, bc), disabled(mesh, bc);
+    Model sas(mesh, bc);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(sas)::mesh_type> sas_driver;
+    Model parent(mesh, bc);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(parent)::mesh_type> parent_driver;
+    Model disabled(mesh, bc);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(disabled)::mesh_type> disabled_driver;
     auto config = configuration();
-    sas.configure(config, mat, 1);
-    disabled.configure(configuration(false), mat, 1);
+    sas_driver.configure(sas, config, mat, 1);
+    disabled_driver.configure(disabled, configuration(false), mat, 1);
     config.model = TurbulenceModelType::SSTKOmega;
-    parent.configure(config, mat, 1);
+    parent_driver.configure(parent, config, mat, 1);
     typename Traits::vector_cell_type u(mesh, "velocity");
     typename Traits::scalar_face_type flux(mesh, 0., "flux");
     auto cache = FVM::cache_velocity_boundary_conditions<Pack>(mesh, bc);
@@ -95,21 +100,21 @@ void model_contract(SP<const M> mesh, FVM::CellGradientScheme scheme=FVM::CellGr
             const auto y = mesh->face_centroid(faces.face_lids[i]).y;
             cache.value.at(batch)[i] = {y*y, 0, 0};
         }
-    auto advance = [&](Model& model, double dt = 0.001, const LinearSolverOptions& linear = LinearSolverOptions{})
+    auto advance = [&](auto& model_driver, Model& model, double dt = 0.001, const LinearSolverOptions& linear = LinearSolverOptions{})
     {
-        return model.advance(u, flux, cache, dt, mat, 1, FVM::NonOrthogonalTreatment::Explicit, linear);
+        return model_driver.advance(model, u, flux, cache, dt, mat, 1, FVM::NonOrthogonalTreatment::Explicit, linear);
     };
     for (int step = 0; step < 2; ++step)
     {
-        ASSERT_TRUE(advance(parent).converged);
-        ASSERT_TRUE(advance(disabled).converged);
+        ASSERT_TRUE(advance(parent_driver, parent).converged);
+        ASSERT_TRUE(advance(disabled_driver, disabled).converged);
         for (auto name : {"k", "omega", "nu_t", "mu_eff", "lambda_eff"})
             for (size_t i = 0; i < mesh->num_owned_cells(); ++i)
                 EXPECT_DOUBLE_EQ(parent.output_fields().at(name)->value(i), disabled.output_fields().at(name)->value(i));
     }
     EXPECT_EQ(disabled.output_fields().size(), 6U);
     EXPECT_FALSE(sas.sas_statistics().valid);
-    ASSERT_TRUE(advance(sas).converged);
+    ASSERT_TRUE(advance(sas_driver, sas).converged);
     EXPECT_TRUE(sas.sas_statistics().valid);
     EXPECT_GT(sas.sas_statistics().active_cell_fraction, 0.5);
     EXPECT_GT(sas.sas_statistics().max_source, 0.01); // Cannot pass with a zero implementation.
@@ -122,18 +127,18 @@ void model_contract(SP<const M> mesh, FVM::CellGradientScheme scheme=FVM::CellGr
         k.push_back(sas.turbulent_kinetic_energy().value(i));
         q.push_back(sas.output_fields().at("sas_Q_applied")->value(i));
     }
-    EXPECT_ANY_THROW(advance(sas, 0));
+    EXPECT_ANY_THROW(advance(sas_driver, sas, 0));
     EXPECT_ANY_THROW(sas.validate_time_mode(false));
     // Force transport rejection after closure and diagnostic staging.
     LinearSolverOptions bad; bad.max_iterations = 0;
-    EXPECT_ANY_THROW(advance(sas, 0.1, bad));
+    EXPECT_ANY_THROW(advance(sas_driver, sas, 0.1, bad));
     EXPECT_DOUBLE_EQ(sas.sas_statistics().max_source, saved_stats.max_source);
     for (size_t i = 0; i < k.size(); ++i)
     {
         EXPECT_DOUBLE_EQ(sas.turbulent_kinetic_energy().value(i), k[i]);
         EXPECT_DOUBLE_EQ(sas.output_fields().at("sas_Q_applied")->value(i), q[i]);
     }
-    ASSERT_TRUE(advance(sas).converged);
+    ASSERT_TRUE(advance(sas_driver, sas).converged);
     sas.restore(accepted);
     for (size_t i = 0; i < k.size(); ++i)
     {
@@ -146,9 +151,9 @@ void model_contract(SP<const M> mesh, FVM::CellGradientScheme scheme=FVM::CellGr
         sas.turbulent_kinematic_viscosity(), u, mat, 1);
     EXPECT_FALSE(sas.sas_statistics().valid);
     auto no_diagnostics = configuration(); no_diagnostics.sas.diagnostics = false;
-    sas.configure(no_diagnostics, mat, 1);
+    sas_driver.configure(sas, no_diagnostics, mat, 1);
     EXPECT_EQ(sas.output_fields().size(), 6U);
-    ASSERT_TRUE(advance(sas).converged);
+    ASSERT_TRUE(advance(sas_driver, sas).converged);
     EXPECT_GT(sas.sas_statistics().max_source, .01);
     EXPECT_ANY_THROW(sas.restore(accepted));
     sas.disable();
@@ -165,19 +170,21 @@ TEST(SSTSASModelTest, RankLocalInvalidStateIsCollective)
 {
     auto mesh = native_mesh(); auto mat = material(mesh);
     const auto bc = prescribed_boundaries();
-    TurbulenceModel<Pack, Native> model(mesh, bc); model.configure(options(), mat, 1);
+    TurbulenceModel<Pack, Native> model(mesh, bc);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
+    model_driver.configure(model, options(), mat, 1);
     VectorCellFieldStored<Pack> u(mesh, "u"); ScalarFaceFieldStored<Pack> flux(mesh, 0., "flux");
     const auto cache = FVM::cache_velocity_boundary_conditions<Pack>(mesh, bc);
     if (mesh->owned_cell_map()->getComm()->getRank() == 0)
         u.set_owned_value(0, {std::numeric_limits<double>::quiet_NaN(), 0, 0});
     u.sync_ghosts();
-    EXPECT_ANY_THROW(model.advance(u, flux, cache, .001, mat, 1, FVM::NonOrthogonalTreatment::Explicit));
+    EXPECT_ANY_THROW(model_driver.advance(model, u, flux, cache, .001, mat, 1, FVM::NonOrthogonalTreatment::Explicit));
     EXPECT_FALSE(model.sas_statistics().valid);
     for (size_t i = 0; i < mesh->num_owned_cells(); ++i)
         EXPECT_DOUBLE_EQ(model.turbulent_kinetic_energy().value(i), .2);
     auto invalid = options();
     if (mesh->owned_cell_map()->getComm()->getRank() == 0) invalid.sas.cs = 0;
-    EXPECT_ANY_THROW(model.configure(invalid, mat, 1));
+    EXPECT_ANY_THROW(model_driver.configure(model, invalid, mat, 1));
 }
 
 TEST(SSTSASModelTest, OneCellSourceUnitsVolumeAndDensity)
@@ -189,7 +196,9 @@ TEST(SSTSASModelTest, OneCellSourceUnitsVolumeAndDensity)
         {
             SP<const FactoryMesh> mesh = test::build_mesh<Pack>(test::make_box_database(1, 1, 1, size));
             auto mat = material(mesh, rho); auto bc = prescribed_boundaries();
-            TurbulenceModel<Pack> model(mesh, bc); model.configure(options(), mat, rho);
+            TurbulenceModel<Pack> model(mesh, bc);
+            SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
+            model_driver.configure(model, options(), mat, rho);
             VectorCellField<Pack> u(mesh, "u"); u.set_owned_value(0, {0.25, 0, 0}); u.sync_ghosts();
             FaceField<Pack> flux(mesh, 0., "flux");
             auto cache = FVM::cache_velocity_boundary_conditions<Pack>(mesh, bc);
@@ -199,7 +208,7 @@ TEST(SSTSASModelTest, OneCellSourceUnitsVolumeAndDensity)
                     const auto y = mesh->face_centroid(faces.face_lids[i]).y / size;
                     cache.value.at(batch)[i] = {y*y, 0, 0};
                 }
-            model.advance(u, flux, cache, dt, mat, rho, FVM::NonOrthogonalTreatment::Explicit);
+            model_driver.advance(model, u, flux, cache, dt, mat, rho, FVM::NonOrthogonalTreatment::Explicit);
             const SSTKOmegaEquation parent;
             const auto f1 = parent.blending_function_1({.2, 2}, {.001, .25, 0, 1/size});
             const auto blend = parent.blended_coefficients(f1);
@@ -299,13 +308,14 @@ TEST(SSTSASModelTest, AutomaticDistanceAndResolvedSSTCoefficients)
     config.wall_options.boundary_names = {"xmin", "xmax", "ymin", "ymax", "zmin", "zmax"};
     config.wall_options.kappa = .39; config.wall_options.sst_beta_1 = .08;
     TurbulenceModel<Pack, Native> model(mesh, bc);
-    ASSERT_NO_THROW(model.configure(config, mat, 1));
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
+    ASSERT_NO_THROW(model_driver.configure(model, config, mat, 1));
     EXPECT_TRUE(model.output_fields().contains("wall_y_plus"));
     for (size_t i = 0; i < mesh->num_owned_cells(); ++i)
         EXPECT_GT(model.output_fields().at("wall_distance")->value(i), 0);
     VectorCellFieldStored<Pack> u(mesh, "u"); ScalarFaceFieldStored<Pack> flux(mesh, 0., "flux");
     const auto cache = FVM::cache_velocity_boundary_conditions<Pack>(mesh, bc);
-    EXPECT_TRUE(model.advance(u, flux, cache, .001, mat, 1, FVM::NonOrthogonalTreatment::Explicit).converged);
+    EXPECT_TRUE(model_driver.advance(model, u, flux, cache, .001, mat, 1, FVM::NonOrthogonalTreatment::Explicit).converged);
     EXPECT_DOUBLE_EQ(model.sas_statistics().max_source, 0);
 }
 
@@ -316,7 +326,9 @@ TEST(SSTSASModelTest, NonzeroSourceIsInvariantUnderOffsetsAndCoordinateRotation)
     double reference = 0;
     for (int mode = 0; mode < 3; ++mode)
     {
-        TurbulenceModel<Pack, Native> model(mesh, bc); model.configure(options(), mat, 1);
+        TurbulenceModel<Pack, Native> model(mesh, bc);
+        SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
+        model_driver.configure(model, options(), mat, 1);
         VectorCellFieldStored<Pack> u(mesh, "u");
         auto value = [mode](auto p) -> vec3<double>
         {
@@ -333,7 +345,7 @@ TEST(SSTSASModelTest, NonzeroSourceIsInvariantUnderOffsetsAndCoordinateRotation)
         auto cache = FVM::cache_velocity_boundary_conditions<Pack>(mesh, bc);
         for (const auto& [batch, faces] : mesh->boundary_batches())
             for (size_t i = 0; i < faces.face_lids.size(); ++i) cache.value.at(batch)[i] = value(mesh->face_centroid(faces.face_lids[i]));
-        model.advance(u, flux, cache, .001, mat, 1, FVM::NonOrthogonalTreatment::Explicit);
+        model_driver.advance(model, u, flux, cache, .001, mat, 1, FVM::NonOrthogonalTreatment::Explicit);
         const auto result = model.sas_statistics().volume_integrated_source;
         EXPECT_GT(result, .01);
         if (mode == 0) reference = result;
@@ -401,14 +413,17 @@ TEST(SSTSASModelTest, RejectsUnverifiedPeriodicAndStaleGeometry)
     SP<const Native> mesh = mutable_mesh; auto mat = material(mesh);
     auto bc = prescribed_boundaries(); bc.velocity["xmin"].type = BoundaryConditionType::Periodic;
     TurbulenceModel<Pack, Native> slip(mesh, bc);
-    EXPECT_ANY_THROW(slip.configure(options(), mat, 1));
-    TurbulenceModel<Pack, Native> model(mesh, {}); model.configure(options(), mat, 1);
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(slip)::mesh_type> slip_driver;
+    EXPECT_ANY_THROW(slip_driver.configure(slip, options(), mat, 1));
+    TurbulenceModel<Pack, Native> model(mesh, {});
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
+    model_driver.configure(model, options(), mat, 1);
     const auto snapshot = model.snapshot();
     VectorCellFieldStored<Pack> u(mesh, "u"); ScalarFaceFieldStored<Pack> flux(mesh, 0., "flux");
     const auto cache = FVM::cache_velocity_boundary_conditions<Pack>(mesh, BoundaryConditionSet{});
     PlanarALEMeshMotion<Pack> motion(mutable_mesh);
     motion.begin_trial(1.1, .001);
-    EXPECT_ANY_THROW(model.advance(u, flux, cache, .001, mat, 1, FVM::NonOrthogonalTreatment::Explicit));
+    EXPECT_ANY_THROW(model_driver.advance(model, u, flux, cache, .001, mat, 1, FVM::NonOrthogonalTreatment::Explicit));
     EXPECT_ANY_THROW(model.restore(snapshot));
     EXPECT_FALSE(model.sas_statistics().valid);
     motion.rollback_trial();
@@ -511,7 +526,11 @@ void slip_derivative_contract(SP<const M> mesh, FVM::CellGradientScheme scheme=F
     auto mat=material(mesh);
     for (int mode=0; mode<3; ++mode)
     {
-        TurbulenceModel<Pack,M> model(mesh,bc); auto config=options(); config.gradient_scheme=scheme; model.configure(config,mat,1);
+        TurbulenceModel<Pack, M> model(mesh, bc);
+        TurbulenceSolveDriver<Pack, M> model_driver;
+        auto config = options();
+        config.gradient_scheme = scheme;
+        model_driver.configure(model, config, mat, 1);
         typename Traits::vector_cell_type u(mesh,"slip_u");
         typename Traits::scalar_face_type phi(mesh,0.,"slip_phi");
         auto value=[mode](auto p)->vec3<double>
@@ -522,7 +541,7 @@ void slip_derivative_contract(SP<const M> mesh, FVM::CellGradientScheme scheme=F
         for (const auto& [batch,faces] : mesh->boundary_batches())
             for (size_t i=0; i<faces.face_lids.size(); ++i)
                 cache.value.at(batch)[i]=value(mesh->face_centroid(faces.face_lids[i]));
-        EXPECT_TRUE(model.advance(u,phi,cache,.001,mat,1,FVM::NonOrthogonalTreatment::Explicit).converged);
+        EXPECT_TRUE(model_driver.advance(model, u,phi,cache,.001,mat,1,FVM::NonOrthogonalTreatment::Explicit).converged);
         if (mode<2) EXPECT_LT(model.sas_statistics().max_source,1e-20);
         else EXPECT_GT(model.sas_statistics().max_source,1e-4);
     }
@@ -603,11 +622,14 @@ TEST(SSTSASDerivativesTest, NativePeriodicFourierSeamsAndOutputImages)
         auto high=topology->points[topology->connectivity[8*i+6]];
         EXPECT_NEAR((high.x-low.x)*(high.y-low.y)*(high.z-low.z),mesh->cell_volume(i),1e-14);
     }
-    auto mat=material(mesh); TurbulenceModel<Pack,Native> model(mesh,{}); model.configure(options(),mat,1);
+    auto mat = material(mesh);
+    TurbulenceModel<Pack, Native> model(mesh, {});
+    SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(model)::mesh_type> model_driver;
+    model_driver.configure(model, options(),mat,1);
     VectorCellFieldStored<Pack> u(mesh,"u"); ScalarFaceFieldStored<Pack> phi(mesh,0.,"phi");
     for (size_t i=0;i<mesh->num_owned_cells();++i) u.set_owned_value(i,{0,std::sin(2*std::acos(-1.)*mesh->cell_centroid(i).x),0});
     u.sync_ghosts(); const auto cache=FVM::cache_velocity_boundary_conditions<Pack>(mesh,BoundaryConditionSet{});
-    EXPECT_TRUE(model.advance(u,phi,cache,.001,mat,1,FVM::NonOrthogonalTreatment::Explicit).converged);
+    EXPECT_TRUE(model_driver.advance(model, u,phi,cache,.001,mat,1,FVM::NonOrthogonalTreatment::Explicit).converged);
     EXPECT_GT(model.sas_statistics().max_source,1e-4);
 }
 
