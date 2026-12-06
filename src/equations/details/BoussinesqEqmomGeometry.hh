@@ -3,8 +3,8 @@
  */
 #pragma once
 
-#include "equations/EqmomQuadrature.hh"
-#include "equations/QbmmCapillaryThermodynamics.hh"
+#include "MoM/quadratures/EqmomQuadrature.hh"
+#include "MoM/QbmmCapillaryThermodynamics.hh"
 #include "equations/ReactingGasProperties.hh"
 
 #include <algorithm>

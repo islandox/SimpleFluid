@@ -3,9 +3,9 @@
  */
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "equations/CollectiveValidation.hh"
-#include "equations/QbmmLawInputs.hh"
-#include "equations/QbmmPopulationLawAdapters.hh"
-#include "equations/details/QbmmPopulationEvents.hh"
+#include "MoM/QbmmLawInputs.hh"
+#include "MoM/QbmmPopulationLawAdapters.hh"
+#include "MoM/details/QbmmPopulationEvents.hh"
 #include "solvers/details/LowMachConditionedThermal.hh"
 #include "solvers/details/LowMachFaceSourceComposition.hh"
 #include "solvers/details/LowMachPopulationSource.hh"

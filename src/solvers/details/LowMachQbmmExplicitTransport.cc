@@ -2,7 +2,7 @@
 
 #include "FVM/details/OperatorDetails.hh"
 #include "equations/CollectiveValidation.hh"
-#include "equations/details/QbmmArithmetic.hh"
+#include "MoM/quadratures/details/QbmmArithmetic.hh"
 #include "geometry/mesh/PredicateSigns2D.hh"
 #include "solvers/details/LowMachQbmmBudget.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"

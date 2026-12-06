@@ -10,6 +10,10 @@ This contract governs native QBMM/EQMOM state ownership, preview/commit transact
 
 ## Portable Restart Wire Matrix
 
+The population schemas in `src/MoM` supply canonical schema data to the
+restart implementations in `src/solvers/details`. The solver owns archive
+encoding, partition binding, and accepted-state publication.
+
 `serialize_qbmm_restart()` and `restore_qbmm_restart()` are collective little-endian per-rank archives requiring the same partition and matching supplied physics (opaque EOS/viscosity callbacks must declare `ThermalLawIdentity` in `Options::qbmm_eos_law_identities` and `qbmm_mixture_viscosity_identity`). Prior raw interval receipts are unavailable after portable restore until a fresh step advances.
 
 | Version | Tags | Scope and Bound Metadata |

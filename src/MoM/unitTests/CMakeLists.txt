@@ -1,0 +1,41 @@
+# Use the independent exact-rational moment oracle.
+find_package(Boost CONFIG REQUIRED)
+
+file(GLOB TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test*.cc")
+set_source_files_properties(
+  testQbmmCapillaryThermodynamics.cc
+  testEqmomSchemaAndInversion.cc
+  testEqmomPopulationEvents.cc
+  testEqmomCapillaryThermodynamics.cc
+  EqmomOverlapBalanceTests.cc
+  EqmomOverlapCycleTests.cc
+  EqmomOverlapScalingTests.cc
+  PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+
+foreach(TEST_SRC IN LISTS TEST_SOURCES)
+  get_filename_component(TEST_NAME "${TEST_SRC}" NAME_WE)
+  add_executable(${TEST_NAME} "${TEST_SRC}")
+  target_link_libraries(${TEST_NAME} PRIVATE SimpleFluid::MoM GTest::gtest_main)
+  if(TEST_NAME STREQUAL "testEqmomSchemaAndInversion" OR TEST_NAME STREQUAL "testEqmomPopulationEvents")
+    target_link_libraries(${TEST_NAME} PRIVATE Boost::headers)
+  endif()
+  if(TEST_NAME STREQUAL "testEqmomPopulationEvents")
+    # Exercise the production stepper, source rule, and preview task in the test image.
+    target_sources(${TEST_NAME} PRIVATE
+      EqmomOverlapBalanceTests.cc
+      EqmomOverlapCycleTests.cc
+      EqmomOverlapScalingTests.cc
+      ../EqmomPopulationEvents.cc
+      ../quadratures/EqmomSourceMeasure.cc
+      ../EqmomCharacteristics.cc
+      ../EqmomPopulationSchema.cc
+      ../quadratures/EqmomBetaReduction.cc
+      ../quadratures/EqmomInversion.cc
+      ../../equations/details/EqmomPreviewTask.cc
+      ../quadratures/details/EqmomCenteredInversion.cc
+      ../quadratures/details/EqmomSegmentCoordinate.cc)
+  endif()
+  simplefluid_configure_test_executable(${TEST_NAME})
+  simplefluid_discover_tests(${TEST_NAME}
+    PROPERTIES LABELS "qbmm\\;reacting_gas\\;conservation")
+endforeach()

@@ -10,7 +10,7 @@
  */
 #pragma once
 
-#include "equations/EqmomMoments.hh"
+#include "MoM/quadratures/EqmomMoments.hh"
 #include "utils/export_helper.hh"
 
 #include "geometry/MeshConcepts.hh"

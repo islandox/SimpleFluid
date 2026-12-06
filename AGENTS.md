@@ -30,6 +30,7 @@ Tpetra, and MPI. Google Test supplies unit tests.
 | `src/geometry`, `src/parallel`, `src/io` | Meshes, partitioning, distributed execution, and output |
 | `src/fields` | Mesh-aware field storage and transfer |
 | `src/FVM` | Reconstruction, fluxes, and discrete operators |
+| `src/MoM`, `src/MoM/quadratures` | QBMM/EQMOM populations and the quadrature, inversion, and measure core |
 | `src/equations`, `src/solvers` | Physical equations, time integration, and coupling |
 | `src/materials` | Material interfaces and optional water properties |
 | `src/*/unitTests` | Component tests and their CMake registration |

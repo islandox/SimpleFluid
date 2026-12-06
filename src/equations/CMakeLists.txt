@@ -23,23 +23,7 @@ set(SIMPLEFLUID_EQUATION_SOURCES
     ReactingGasProperties.cc
     BubblePopulationKinetics.cc
     SpeciesBubbleProcesses.cc
-    EqmomPopulationSchema.cc
-    details/EqmomSegmentCoordinate.cc
-    EqmomInversion.cc
-    details/EqmomCenteredInversion.cc
-    EqmomBetaReduction.cc
-    EqmomQuadrature.cc
-    EqmomSourceMeasure.cc
-    EqmomCharacteristics.cc
-    EqmomPopulationEvents.cc
     details/EqmomPreviewTask.cc
-    details/EqmomNodePreview.cc
-    EqmomCapillaryThermodynamics.cc
-    EqmomThermalReplay.cc
-    QbmmPopulationSchema.cc
-    QbmmInversion.cc
-    QbmmCapillaryThermodynamics.cc
-    QbmmPopulationEvents.cc
     explicit_instantiation/SolidHeatConductionEquation.cc
     explicit_instantiation/MappedTemperatureDiffusionEquation.cc
     explicit_instantiation/TemperatureFluxResponse.cc

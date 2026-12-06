@@ -2,7 +2,7 @@
  * Frozen events and MPI-free pressure-conditioned constitutive evaluation.
  */
 #pragma once
-#include "equations/QbmmPopulationEvents.hh"
+#include "MoM/QbmmPopulationEvents.hh"
 #include "equations/ReactingThermodynamics.hh"
 #include <array>
 #include <cstddef>

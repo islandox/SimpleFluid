@@ -2,7 +2,7 @@
 #pragma once
 #include "ConditionedThermalTestSupport.hh"
 #include "QbmmRestartTestSupport.hh"
-#include "equations/QbmmPopulationLawAdapters.hh"
+#include "MoM/QbmmPopulationLawAdapters.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
 

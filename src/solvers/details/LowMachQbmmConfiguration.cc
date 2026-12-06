@@ -3,8 +3,8 @@
  */
 #include "solvers/details/LowMachQbmmConfiguration.hh"
 #include "equations/PressureConditionedThermal.hh"
-#include "equations/QbmmConstitutiveLaws.hh"
-#include "equations/QbmmLawInputs.hh"
+#include "MoM/QbmmConstitutiveLaws.hh"
+#include "MoM/QbmmLawInputs.hh"
 #include "solvers/details/LowMachQbmmState.hh"
 #include <algorithm>
 #include <cmath>

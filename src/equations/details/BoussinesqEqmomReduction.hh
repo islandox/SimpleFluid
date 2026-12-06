@@ -2,7 +2,7 @@
 
 #include "equations/BoussinesqEqmomOptions.hh"
 
-#include "equations/details/EqmomBetaReductionApply.hh"
+#include "MoM/quadratures/details/EqmomBetaReductionApply.hh"
 
 namespace SimpleFluid::Reacting::boussinesq_eqmom_detail
 {

@@ -3,8 +3,8 @@
  */
 #pragma once
 
-#include "equations/EqmomBetaReduction.hh"
-#include "equations/EqmomPopulationEvents.hh"
+#include "MoM/quadratures/EqmomBetaReduction.hh"
+#include "MoM/EqmomPopulationEvents.hh"
 
 #include <optional>
 

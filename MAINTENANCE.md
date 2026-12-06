@@ -181,7 +181,7 @@ fields
         |
 FVM operators
         |
-equations
+MoM kernels + equations
         |
 solvers
         |
@@ -196,6 +196,7 @@ The CMake targets make the same boundary explicit:
 | `SimpleFluid::Mesh` | Mesh implementations, partitioning, and VTU support |
 | `SimpleFluid::Fields` | Distributed cell-, face-, and boundary-field storage |
 | `SimpleFluid::FVM` | Finite-volume reconstruction and assembly operators |
+| `SimpleFluid::MoM` | QBMM/EQMOM quadratures, population schemas, local events, and constitutive adapters |
 | `SimpleFluid::Equations` | Momentum, pressure, temperature, turbulence, and source models |
 | `SimpleFluid::Solvers` | Time stepping and pressure-velocity/physics orchestration |
 | `SimpleFluid::IF97` | Optional SI water/steam properties; no solver or MPI dependency |
@@ -218,8 +219,12 @@ previously hid an FVM-to-solver reference until CI reached macOS. Keep the
 `testFvmLibrary` FVM-only link guard, `simplefluid_fvm_elf_export_boundary`, and
 `simplefluid_elf_export_boundary` passing when moving code across this boundary.
 
-`SimpleFluid::Equations` remains a logical link target, but compiled equation
-and solver specializations share the `SimpleFluidSolvers` DSO. On ELF builds,
+`SimpleFluid::MoM` and `SimpleFluid::Equations` are logical link targets.
+Compiled MoM, equation, and solver code shares the `SimpleFluidSolvers` DSO.
+MoM uses the shared species and caloric kernels. Boussinesq and reacting-gas
+model bridges in `src/equations` consume MoM. See the
+[QBMM/EQMOM source boundaries](docs/architecture/qbmm_kernel.md#source-alignment-and-module-boundaries).
+On ELF builds,
 `cmake/linkage/maps/Linux.map` and `cmake/testing/abi/CheckElfExports.cmake`
 enforce the public API and the narrowly reviewed Trilinos/Kokkos runtime
 bridges. Changes to explicit instantiations, visibility, or the shared PCH must

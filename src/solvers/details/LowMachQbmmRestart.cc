@@ -3,7 +3,7 @@
  */
 #include "solvers/details/LowMachQbmmRestart.hh"
 #include "equations/CollectiveValidation.hh"
-#include "equations/QbmmBulkGasPool.hh"
+#include "MoM/QbmmBulkGasPool.hh"
 #include "solvers/details/LowMachMixtureSolverInternal.hh"
 #include "solvers/details/LowMachQbmmControllerRestart.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"

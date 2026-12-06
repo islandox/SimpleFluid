@@ -9,6 +9,10 @@ This contract defines the numerical oracles, convergence gates, and distributed 
 
 ## Kernel and Arithmetic Oracles
 
+The kernel and local-population fixtures live in `src/MoM/unitTests`.
+Transport, shared-node preview, and restart fixtures run from
+`src/solvers/unitTests`.
+
 - **QMOM Inversion & Conditioning:** Verify exact vacuum, rank-1 monodisperse consistency ($32\epsilon$), rank-2 Jacobi reconstruction ($128\epsilon$, e.g., weights $[2, 3]$ at scaled masses $[1, 4]$ giving $[5, 14, 50, 194]$ and Jacobi entries $a_0 = 14/5$, $b_1 = 54/25$, $a_1 = 11/5$), near-singular uncertainty rejection, and rejection of massless-support candidates (such as $[2, 1, 1, 1]$).
 - **Constructive Event Algebra:** Independently verify birth, growth/resize, coalescence ($1+4 \to 5 \implies \Delta H = [-1, 0, 8, 60]$), breakup ($5 \to 1+4$), explicit complete disappearance, mole-changing mass-conserving reactions ($2A \to B$), rejection of selective/composition-violating packets, and finite-donor reservation under simultaneous competing withdrawals.
 - **Film Transfer, Step Doubling & EQMOM:** Verify recentered implicit film transfer at stiff and subnormal limits, adaptive source step-doubling convergence against fine half-steps (including births from zero stock), mixed `PhysicalMass` / `CubeRootPhysicalMass` EQMOM coordinate round-trips ($256\epsilon$ pack, $512\epsilon$ primary, $4096\epsilon$ secondary certificates), and cut-split coalescence/breakup conservation.
