@@ -1,7 +1,7 @@
 #pragma once
 
-#include "utils/export_helper.hh"
 #include "dataclass/typedefs.hh"
+#include "utils/export_helper.hh"
 
 #include <span>
 #include <vector>
@@ -19,31 +19,28 @@ struct GrayDiffuseEnclosureResult
 /** Closed diffuse-gray enclosure with transparent, nonparticipating gas.
  * Exchange areas C_ij=A_i F_ij are row-major, symmetric, nonnegative and
  * sum to A_i in every row. Emissivity is uniform within each patch.
- * Geometry and the LAPACK factorization are immutable after construction.
+ * The enclosure supplies the coefficients and physical balances for shifted radiosity.
  */
-class SIMPLEFLUID_EQUATIONS_EXPORT GrayDiffuseEnclosure
+class GrayDiffuseEnclosure
 {
 public:
-    GrayDiffuseEnclosure(std::vector<real_t> areas, std::vector<real_t> exchange_areas,
+    SIMPLEFLUID_EQUATIONS_EXPORT GrayDiffuseEnclosure(std::vector<real_t> areas, std::vector<real_t> exchange_areas,
         std::vector<real_t> emissivities);
 
-    /** Input is sigma*(area-weighted mean T^4 - T_reference^4), W/m2.
-     * The common reference is sigma*T_reference^4. Shifted outputs preserve
-     * near-equilibrium differences; heat rates use only shifted radiosities.
-     */
-    GrayDiffuseEnclosureResult evaluate(std::span<const real_t> blackbody_emissive_power_delta_Wm2,
-        real_t reference_blackbody = 0.0) const;
-
-    static real_t blackbody_delta(real_t temperature, real_t reference_temperature);
-    /** Cached-LU 1-norm condition estimate for conservatively screened matrices;
-     * the original inverse-column metric is used when screening is inconclusive.
-     */
-    real_t reciprocal_condition_number() const noexcept { return reciprocal_condition_; }
+    SIMPLEFLUID_EQUATIONS_EXPORT static real_t blackbody_delta(real_t temperature, real_t reference_temperature);
     std::size_t size() const noexcept { return areas_.size(); }
 
+    /// Column-major radiosity coefficients in patch order.
+    std::span<const real_t> matrix() const noexcept { return matrix_; }
+
 private:
-    std::vector<real_t> areas_, exchange_, emissivities_, matrix_, lu_;
-    std::vector<int> pivots_;
-    real_t reciprocal_condition_ = 0.0;
+    friend class GrayDiffuseEnclosureDriver;
+
+    SIMPLEFLUID_EQUATIONS_LOCAL std::vector<real_t> make_rhs(std::span<const real_t> emission,
+        real_t reference_blackbody) const;
+    SIMPLEFLUID_EQUATIONS_LOCAL GrayDiffuseEnclosureResult evaluate_radiosity(std::span<const real_t> rhs,
+        std::vector<real_t> radiosity_delta, real_t reference_blackbody) const;
+
+    std::vector<real_t> areas_, exchange_, emissivities_, matrix_;
 };
 } // namespace SimpleFluid

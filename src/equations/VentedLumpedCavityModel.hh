@@ -2,8 +2,12 @@
 
 #include "equations/LumpedInnerCavityModel.hh"
 
+#include <span>
+
 namespace SimpleFluid
 {
+class VentedLumpedCavityDriver;
+
 struct VentedLumpedCavityOptions
 {
     real_t ambient_pressure = 101325.0;
@@ -37,25 +41,44 @@ struct VentedLumpedCavityStep
  * final cavity enthalpy. Thus H_new-H_old = dt Q + dm cp T_upwind, with
  * H = m cp T and U = H-pV. Surface heat rates are positive leaving the surface.
  * Water exchange and radiation are disabled. The caller owns all other gas and
- * liquid inventories. preview is pure, including on failure; advance commits
- * only successful steps. Scalar inputs require caller-owned MPI reductions.
+ * liquid inventories. Scalar inputs require caller-owned MPI reductions.
  */
-class SIMPLEFLUID_EQUATIONS_EXPORT VentedLumpedCavityModel
+class VentedLumpedCavityModel
 {
 public:
-    VentedLumpedCavityModel(VentedLumpedCavityOptions options, VentedLumpedCavityState state);
+    SIMPLEFLUID_EQUATIONS_EXPORT VentedLumpedCavityModel(
+        VentedLumpedCavityOptions options, VentedLumpedCavityState state);
     const VentedLumpedCavityOptions& options() const noexcept { return d_options; }
     const VentedLumpedCavityState& state() const noexcept { return d_state; }
-    void set_state(VentedLumpedCavityState state);
+    SIMPLEFLUID_EQUATIONS_EXPORT void set_state(VentedLumpedCavityState state);
     real_t pressure() const noexcept { return d_options.ambient_pressure; }
-    real_t dry_air_mass() const;
-    real_t enthalpy() const;
-    real_t internal_energy() const;
-    VentedLumpedCavityStep preview(real_t time_step, real_t new_volume,
-        std::span<const InnerCavitySurface> surfaces) const;
-    VentedLumpedCavityStep advance(real_t time_step, real_t new_volume,
-        std::span<const InnerCavitySurface> surfaces);
+    SIMPLEFLUID_EQUATIONS_EXPORT real_t dry_air_mass() const;
+    SIMPLEFLUID_EQUATIONS_EXPORT real_t enthalpy() const;
+    SIMPLEFLUID_EQUATIONS_EXPORT real_t internal_energy() const;
+
 private:
+    friend class VentedLumpedCavityDriver;
+
+    struct PreparedStep
+    {
+        VentedLumpedCavityStep result;
+        real_t time_step;
+        real_t volume;
+        real_t conductance = 0.0;
+        real_t source = 0.0;
+        real_t pv_r;
+        real_t old_mass;
+        real_t cp;
+        real_t delta_h;
+    };
+
+    SIMPLEFLUID_EQUATIONS_LOCAL PreparedStep prepare_step(
+        real_t time_step, real_t new_volume, std::span<const InnerCavitySurface> surfaces) const;
+    SIMPLEFLUID_EQUATIONS_LOCAL real_t energy_residual(const PreparedStep& step, real_t temperature) const;
+    SIMPLEFLUID_EQUATIONS_LOCAL VentedLumpedCavityStep evaluate_step(PreparedStep&& step, real_t temperature,
+        std::span<const InnerCavitySurface> surfaces) const;
+    void commit_step(VentedLumpedCavityState state) noexcept { d_state = state; }
+
     VentedLumpedCavityOptions d_options;
     VentedLumpedCavityState d_state;
 };

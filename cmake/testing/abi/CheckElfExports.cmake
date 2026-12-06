@@ -243,6 +243,11 @@ set(simplefluid_forbidden_api_patterns
     "^SimpleFluid::detail::surface_species::"
     "^SimpleFluid::ClosedMixtureHeadspaceModel::(prospective|recover)[(]"
     "^SimpleFluid::ClosedMixtureHeadspaceModel::InventoryCandidate::"
+    "^SimpleFluid::GrayDiffuseEnclosure::(evaluate|make_rhs|evaluate_radiosity)[(]"
+    "^SimpleFluid::LumpedInnerCavityModel::(evaluate|preview|advance|evaluate_samples|preview_samples|prepare_surfaces|prepare_radiation|evaluate_trial|validate_trial_balance|vapor_mass_residual)[(]"
+    "^SimpleFluid::VentedLumpedCavityModel::(preview|advance|prepare_step|energy_residual|evaluate_step)[(]"
+    "^SimpleFluid::InnerCavityFieldInput::(evaluate|preview|advance|configure|rebuild_plan|sample|attach|validate_model|validate_result)[(]"
+    "^SimpleFluid::LumpedInnerCavityDriver::(prepare|implicit_mass|evaluate_samples|preview_samples)[(]"
     "^SimpleFluid::PlanarFreeSurfaceModel::(install_collective_guards|local_stage|replicated_update|replicated_headspace|checked_callback_volume)[(]"
     "^SimpleFluid::ReactingGasModel<.*>[ ]*::(species_compartment_index|publish_species_history|validate_species_pressure_metadata|validate_species_candidate_pressure|set_species_absolute_pressure_offset)[(]"
     "^SimpleFluid::Reacting::LowMachMixtureSolver::ControllerLease::ControllerLease[(]SimpleFluid::Reacting::LowMachMixtureSolver[*], (unsigned long|unsigned long long)[)]$"
@@ -356,7 +361,6 @@ set(simplefluid_required_api_patterns
     "^SimpleFluid::TurbulenceSolveDriver<.*>[ ]*::evaluate_diagnostics[(]"
     "^SimpleFluid::CoupledPressureVelocitySolver<.*>[ ]*::solve[(]"
     "^SimpleFluid::CoupledPressureVelocitySolver<.*SimpleFluid::MeshHandle<.*>[ ]*::solve[(]"
-    "^SimpleFluid::VentedLumpedCavityModel::preview[(]"
     "^SimpleFluid::TurbulenceSolveDriver<.*SimpleFluid::MeshHandle<.*>[ ]*::advance[(]"
     "^SimpleFluid::AdaptiveSteadyStateController::observe[(]"
     "^SimpleFluid::AdaptiveSteadyStateController::observe[(].*, bool, bool[)]$"
@@ -392,6 +396,37 @@ macro(simplefluid_require_exact_api simplefluid_pattern simplefluid_count)
     list(APPEND simplefluid_required_exact_api_counts
          "${simplefluid_count}")
 endmacro()
+
+# Cavity solves now enter through the solver drivers. Match the full
+# signatures across standard libraries and size_t spellings.
+set(simplefluid_dynamic_extent "18446744073709551615u(l|ll)")
+set(simplefluid_cavity_factors "std::(__[0-9]+::)?span<double const, ${simplefluid_dynamic_extent}>")
+set(simplefluid_cavity_surfaces "std::(__[0-9]+::)?span<SimpleFluid::InnerCavitySurface const, ${simplefluid_dynamic_extent}>")
+set(simplefluid_radiosity_vector "std::(__[0-9]+::)?vector<double, std::(__[0-9]+::)?allocator<double>[ ]*>")
+simplefluid_require_exact_api(
+    "^SimpleFluid::GrayDiffuseEnclosureDriver::GrayDiffuseEnclosureDriver[(]${simplefluid_radiosity_vector}, ${simplefluid_radiosity_vector}, ${simplefluid_radiosity_vector}[)]$" 2)
+simplefluid_require_exact_api(
+    "^SimpleFluid::GrayDiffuseEnclosureDriver::evaluate[(]${simplefluid_cavity_factors}, double[)] const$" 1)
+foreach(simplefluid_cavity_operation IN ITEMS evaluate preview advance)
+    if(simplefluid_cavity_operation STREQUAL "advance")
+        set(simplefluid_cavity_model "SimpleFluid::LumpedInnerCavityModel&")
+    else()
+        set(simplefluid_cavity_model "SimpleFluid::LumpedInnerCavityModel const&")
+    endif()
+    if(simplefluid_cavity_operation STREQUAL "evaluate")
+        set(simplefluid_cavity_time "")
+    else()
+        set(simplefluid_cavity_time "double, ")
+    endif()
+    simplefluid_require_exact_api(
+        "^SimpleFluid::LumpedInnerCavityDriver::${simplefluid_cavity_operation}[(]${simplefluid_cavity_model}, ${simplefluid_cavity_time}${simplefluid_cavity_surfaces}, ${simplefluid_cavity_factors}[)] const$" 1)
+    simplefluid_require_exact_api(
+        "^SimpleFluid::LumpedInnerCavityCouplingDriver::${simplefluid_cavity_operation}[(]${simplefluid_cavity_model}, ${simplefluid_cavity_time}SimpleFluid::InnerCavityFieldInput const&, ${simplefluid_cavity_factors}[)] const$" 1)
+endforeach()
+simplefluid_require_exact_api(
+    "^SimpleFluid::VentedLumpedCavityDriver::preview[(]SimpleFluid::VentedLumpedCavityModel const&, double, double, ${simplefluid_cavity_surfaces}[)] const$" 1)
+simplefluid_require_exact_api(
+    "^SimpleFluid::VentedLumpedCavityDriver::advance[(]SimpleFluid::VentedLumpedCavityModel&, double, double, ${simplefluid_cavity_surfaces}[)] const$" 1)
 
 # must contain no solver/controller/caloric exports from that path; reusable FVM
 # geometry and transport kernels are audited separately in their owning library.

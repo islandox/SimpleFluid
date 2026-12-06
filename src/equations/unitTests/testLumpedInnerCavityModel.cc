@@ -1,4 +1,4 @@
-#include "equations/LumpedInnerCavityModel.hh"
+#include "solvers/LumpedInnerCavityDriver.hh"
 #include "equations/ConvectionBoundary.hh"
 
 #include <gtest/gtest.h>
@@ -12,6 +12,8 @@ using namespace SimpleFluid;
 
 namespace
 {
+constexpr LumpedInnerCavityDriver driver;
+
 // Synthetic saturation law for isolated balance tests, not a water property fit.
 LumpedInnerCavityOptions options()
 {
@@ -55,7 +57,7 @@ TEST(LumpedInnerCavityModelTest, IdealGasHumidityAndEnergyDiagnostics)
 TEST(LumpedInnerCavityModelTest, EmptyCavityPreservesState)
 {
     LumpedInnerCavityModel model(options(), {300.0, 0.01});
-    const auto step = model.advance(1.0e6, {});
+    const auto step = driver.advance(model, 1.0e6, {});
     EXPECT_DOUBLE_EQ(step.state.temperature, 300.0);
     EXPECT_DOUBLE_EQ(step.state.humidity_ratio, 0.01);
     EXPECT_DOUBLE_EQ(step.mass_balance_residual, 0.0);
@@ -70,7 +72,7 @@ TEST(LumpedInnerCavityModelTest, EmptyCavityPreservesNonUnitInventoryInPreviewAn
     {
         SCOPED_TRACE(dt);
         LumpedInnerCavityModel model(o, {300.0, 0.03});
-        for (const auto& step : std::array{model.preview(dt, {}), model.advance(dt, {})})
+        for (const auto& step : std::array{driver.preview(model, dt, {}), driver.advance(model, dt, {})})
         {
             EXPECT_EQ(step.state.temperature, 300.0);
             EXPECT_EQ(step.state.humidity_ratio, 0.03);
@@ -91,7 +93,7 @@ TEST(LumpedInnerCavityModelTest, DryHeatingMatchesBackwardEulerAndConvergesToExp
     const auto cv = o.dry_air_cp - o.dry_air_gas_constant;
     const std::array surfaces{surface("wall", 330.0, 5.0)};
     LumpedInnerCavityModel model(o, {290.0, 0.0});
-    const auto step = model.advance(100.0, surfaces);
+    const auto step = driver.advance(model, 100.0, surfaces);
     EXPECT_NEAR(step.state.temperature, (cv * 290.0 + 500.0 * 330.0) / (cv + 500.0), 1.0e-12);
     EXPECT_DOUBLE_EQ(step.state.humidity_ratio, 0.0);
     const auto exact = 330.0 - 40.0 * std::exp(-5.0 * 100.0 / cv);
@@ -99,7 +101,7 @@ TEST(LumpedInnerCavityModelTest, DryHeatingMatchesBackwardEulerAndConvergesToExp
     {
         LumpedInnerCavityModel refined(o, {290.0, 0.0});
         for (int i = 0; i < count; ++i)
-            refined.advance(100.0 / count, surfaces);
+            driver.advance(refined, 100.0 / count, surfaces);
         return std::abs(refined.state().temperature - exact);
     };
     EXPECT_LT(error(20), 0.55 * error(10));
@@ -111,7 +113,7 @@ TEST(LumpedInnerCavityModelTest, MoistSensibleCoolingUsesBothGasHeatCapacities)
     LumpedInnerCavityModel model(o, {320.0, 0.02});
     const std::array surfaces{surface("wall", 280.0, 10.0)};
     const auto capacity = o.dry_air_cp - o.dry_air_gas_constant + 0.02 * (o.vapor_cp - o.vapor_gas_constant);
-    const auto step = model.advance(10.0, surfaces);
+    const auto step = driver.advance(model, 10.0, surfaces);
     EXPECT_NEAR(step.state.temperature, (capacity * 320.0 + 100.0 * 280.0) / (capacity + 100.0), 1.0e-12);
     EXPECT_DOUBLE_EQ(step.state.humidity_ratio, 0.02);
 }
@@ -123,7 +125,7 @@ TEST(LumpedInnerCavityModelTest, LiquidEvaporationConservesMassAndTotalEnergy)
     const std::array surfaces{liquid(310.0), surface("wall", 290.0, 4.0)};
     const std::array factors{0.0, 1.0, 1.0, 0.0};
     const auto old_mass = model.vapor_mass(), old_energy = model.internal_energy();
-    const auto step = model.advance(5.0, surfaces, factors);
+    const auto step = driver.advance(model, 5.0, surfaces, factors);
     EXPECT_GT(step.exchange.surfaces[0].vapor_mass_rate, 0.0);
     EXPECT_GT(step.exchange.surfaces[0].latent_heat_rate, 0.0);
     EXPECT_GT(model.state().humidity_ratio, 0.005);
@@ -152,13 +154,13 @@ TEST(LumpedInnerCavityModelTest, GasFilmTransferMatchesPressureDifferenceAndImpl
     const auto conductance = pool.area * pool.mass_transfer_coefficient / (o.vapor_gas_constant * 305.0);
     const auto psat = o.saturation_pressure(310.0);
     const auto rate = conductance * (psat - model.vapor_pressure());
-    const auto evaluated = model.evaluate(surfaces);
+    const auto evaluated = driver.evaluate(model, surfaces);
     EXPECT_NEAR(evaluated.vapor_mass_rate, rate, 1.0e-18);
     EXPECT_NEAR(evaluated.surfaces[0].latent_heat_rate,
         rate * (o.reference_latent_heat + (o.vapor_cp - o.liquid_cp) * (310.0 - o.reference_temperature)), 1.0e-12);
     const auto old_mass = model.vapor_mass();
     const auto dt = 1000.0;
-    const auto step = model.advance(dt, surfaces);
+    const auto step = driver.advance(model, dt, surfaces);
     const auto expected_mass = (old_mass + dt * conductance * psat) /
                                (1.0 + dt * conductance * o.vapor_gas_constant * step.state.temperature / o.volume);
     EXPECT_NEAR(model.vapor_mass(), expected_mass, 1.0e-14);
@@ -169,7 +171,7 @@ TEST(LumpedInnerCavityModelTest, LongStepApproachesSaturationWithoutNegativeMass
     const auto o = options();
     LumpedInnerCavityModel model(o, {290.0, 0.0});
     const std::array surfaces{liquid(300.0)};
-    const auto step = model.advance(1.0e6, surfaces);
+    const auto step = driver.advance(model, 1.0e6, surfaces);
     EXPECT_GT(step.state.temperature, 290.0);
     EXPECT_LE(step.state.temperature, 300.0);
     EXPECT_NEAR(step.state.temperature, 300.0, 0.01);
@@ -190,7 +192,7 @@ TEST(LumpedInnerCavityModelTest, SaturatedIsothermalEnclosureIsAtEquilibrium)
     wall.emissivity = 0.4;
     const std::array surfaces{liquid(300.0), wall};
     const std::array factors{0.0, 1.0, 1.0, 0.0};
-    const auto step = model.advance(100.0, surfaces, factors);
+    const auto step = driver.advance(model, 100.0, surfaces, factors);
     EXPECT_NEAR(step.state.temperature, 300.0, 1.0e-12);
     EXPECT_NEAR(step.state.humidity_ratio, humidity, 1.0e-14);
     for (const auto& s : step.exchange.surfaces)
@@ -208,15 +210,15 @@ TEST(LumpedInnerCavityModelTest, ColdWallCondensesButCannotEvaporate)
     wall.mass_transfer_coefficient = 0.02;
     const std::array surfaces{wall};
     const auto initial_mass = model.vapor_mass();
-    const auto step = model.advance(500.0, surfaces);
+    const auto step = driver.advance(model, 500.0, surfaces);
     EXPECT_LT(model.vapor_mass(), initial_mass);
     EXPECT_GT(model.vapor_mass(), 0.0);
     EXPECT_LT(step.exchange.surfaces[0].vapor_mass_rate, 0.0);
     EXPECT_LT(step.exchange.surfaces[0].latent_heat_rate, 0.0);
     EXPECT_NEAR(step.mass_balance_residual, 0.0, 1.0e-12);
     model.set_state({300.0, 0.0});
-    EXPECT_DOUBLE_EQ(model.evaluate(surfaces).vapor_mass_rate, 0.0);
-    EXPECT_DOUBLE_EQ(model.advance(10.0, surfaces).state.humidity_ratio, 0.0);
+    EXPECT_DOUBLE_EQ(driver.evaluate(model, surfaces).vapor_mass_rate, 0.0);
+    EXPECT_DOUBLE_EQ(driver.advance(model, 10.0, surfaces).state.humidity_ratio, 0.0);
 }
 
 TEST(LumpedInnerCavityModelTest, SimultaneousEvaporationAndWallCondensationConserveInventory)
@@ -226,7 +228,7 @@ TEST(LumpedInnerCavityModelTest, SimultaneousEvaporationAndWallCondensationConse
     wall.moisture_exchange = CavityMoistureExchange::CondensationOnly;
     wall.mass_transfer_coefficient = 0.004;
     const std::array surfaces{liquid(320.0), wall};
-    const auto step = model.advance(10.0, surfaces);
+    const auto step = driver.advance(model, 10.0, surfaces);
     EXPECT_GT(step.exchange.surfaces[0].vapor_mass_rate, 0.0);
     EXPECT_LT(step.exchange.surfaces[1].vapor_mass_rate, 0.0);
     EXPECT_NEAR(step.mass_balance_residual, 0.0, 1.0e-14);
@@ -242,13 +244,13 @@ TEST(LumpedInnerCavityModelTest, TwoGraySurfacesMatchRadiationResistanceAndDoNot
     cold.emissivity = 0.6;
     const std::array surfaces{hot, cold};
     const std::array factors{0.0, 1.0, 1.0, 0.0};
-    const auto exchange = model.evaluate(surfaces, factors);
+    const auto exchange = driver.evaluate(model, surfaces, factors);
     const auto expected =
         2.0 * 5.670374419e-8 * (std::pow(330.0, 4) - std::pow(280.0, 4)) / (1.0 / 0.8 + 1.0 / 0.6 - 1.0);
     EXPECT_NEAR(exchange.surfaces[0].radiation_heat_rate, expected, 1.0e-10);
     EXPECT_DOUBLE_EQ(exchange.surfaces[1].radiation_heat_rate, -exchange.surfaces[0].radiation_heat_rate);
     EXPECT_DOUBLE_EQ(exchange.air_energy_rate, 0.0);
-    const auto step = model.advance(100.0, surfaces, factors);
+    const auto step = driver.advance(model, 100.0, surfaces, factors);
     EXPECT_DOUBLE_EQ(step.state.temperature, 300.0);
     EXPECT_DOUBLE_EQ(step.state.humidity_ratio, 0.01);
 }
@@ -262,7 +264,7 @@ TEST(LumpedInnerCavityModelTest, UnequalAreasAndConcaveWallMatchEnclosureResista
     wall.area = 4.0;
     const std::array surfaces{pool, wall};
     const std::array factors{0.0, 1.0, 0.25, 0.75};
-    const auto result = model.evaluate(surfaces, factors);
+    const auto result = driver.evaluate(model, surfaces, factors);
     const auto resistance = (1.0 - 0.7) / 0.7 + 1.0 + (1.0 - 0.4) / (4.0 * 0.4);
     EXPECT_NEAR(result.surfaces[0].radiation_heat_rate,
         5.670374419e-8 * (std::pow(330.0, 4) - std::pow(290.0, 4)) / resistance, 1.0e-10);
@@ -280,7 +282,7 @@ TEST(LumpedInnerCavityModelTest, SingularAndNearlySingularRadiosityPreserveState
     {
         SCOPED_TRACE(emissivity);
         surfaces[0].emissivity = surfaces[1].emissivity = emissivity;
-        EXPECT_THROW(model.advance(1.0, surfaces, factors), std::domain_error);
+        EXPECT_THROW(driver.advance(model, 1.0, surfaces, factors), std::domain_error);
         EXPECT_DOUBLE_EQ(model.state().temperature, 300.0);
         EXPECT_DOUBLE_EQ(model.state().humidity_ratio, 0.01);
     }
@@ -291,7 +293,7 @@ TEST(LumpedInnerCavityModelTest, MultipleBlackSurfacesHaveConservativePairExchan
     LumpedInnerCavityModel model(options(), {300.0, 0.0});
     const std::array surfaces{surface("pool", 340.0), surface("side", 300.0), surface("lid", 280.0)};
     const std::array factors{0.0, 0.5, 0.5, 0.5, 0.0, 0.5, 0.5, 0.5, 0.0};
-    const auto result = model.evaluate(surfaces, factors);
+    const auto result = driver.evaluate(model, surfaces, factors);
     real_t total = 0.0;
     for (std::size_t i = 0; i < surfaces.size(); ++i)
     {
@@ -321,7 +323,7 @@ TEST(LumpedInnerCavityModelTest, NaturalConvectionUsesCavityTemperatureAndLagsCo
     reference.ambient_temperature = 295.0;
     const auto expected = evaluate_convection(reference, wall.temperature).heat_transfer_coefficient;
     const std::array surfaces{wall};
-    const auto step = model.advance(10.0, surfaces);
+    const auto step = driver.advance(model, 10.0, surfaces);
     EXPECT_DOUBLE_EQ(step.exchange.surfaces[0].heat_transfer_coefficient, expected);
     EXPECT_GT(step.state.temperature, 295.0);
     EXPECT_NEAR(step.exchange.surfaces[0].sensible_heat_rate, expected * (320.0 - step.state.temperature), 1.0e-12);
@@ -340,7 +342,7 @@ TEST(LumpedInnerCavityModelTest, GeometrySpecificConvectionIsAnExtensionPoint)
         return 2.0;
     };
     const std::array surfaces{s};
-    const auto step = model.preview(10.0, surfaces);
+    const auto step = driver.preview(model, 10.0, surfaces);
     EXPECT_EQ(calls, 1);
     EXPECT_DOUBLE_EQ(step.exchange.surfaces[0].heat_transfer_coefficient, 2.0);
     EXPECT_DOUBLE_EQ(model.state().temperature, 300.0);
@@ -350,14 +352,14 @@ TEST(LumpedInnerCavityModelTest, PreviewAndFailedAdvancePreserveState)
 {
     LumpedInnerCavityModel model(options(), {300.0, 0.01});
     const std::array surfaces{liquid(310.0)};
-    const auto preview = model.preview(1.0, surfaces);
+    const auto preview = driver.preview(model, 1.0, surfaces);
     EXPECT_DOUBLE_EQ(model.state().temperature, 300.0);
     EXPECT_DOUBLE_EQ(model.state().humidity_ratio, 0.01);
-    const auto accepted = model.advance(1.0, surfaces);
+    const auto accepted = driver.advance(model, 1.0, surfaces);
     EXPECT_DOUBLE_EQ(accepted.state.temperature, preview.state.temperature);
     EXPECT_DOUBLE_EQ(accepted.state.humidity_ratio, preview.state.humidity_ratio);
     const std::array excessive_heat{surface("hot", 1000.0, 10000.0)};
-    EXPECT_THROW(model.advance(10000.0, excessive_heat), std::out_of_range);
+    EXPECT_THROW(driver.advance(model, 10000.0, excessive_heat), std::out_of_range);
     EXPECT_DOUBLE_EQ(model.state().temperature, accepted.state.temperature);
     EXPECT_DOUBLE_EQ(model.state().humidity_ratio, accepted.state.humidity_ratio);
     EXPECT_THROW(model.set_state({300.0, -0.1}), std::invalid_argument);
@@ -386,7 +388,7 @@ TEST(LumpedInnerCavityModelTest, InvalidSurfacesAndRadiationAreRejectedTransacti
     std::array surfaces{surface("liquid", 310.0), surface("wall", 290.0)};
     const auto reject = [&](std::span<const real_t> factors)
     {
-        EXPECT_THROW(model.advance(1.0, surfaces, factors), std::invalid_argument);
+        EXPECT_THROW(driver.advance(model, 1.0, surfaces, factors), std::invalid_argument);
         EXPECT_DOUBLE_EQ(model.state().temperature, 300.0);
         EXPECT_DOUBLE_EQ(model.state().humidity_ratio, 0.01);
     };
@@ -405,9 +407,9 @@ TEST(LumpedInnerCavityModelTest, InvalidSurfacesAndRadiationAreRejectedTransacti
     surfaces[1].area = 1.0;
     surfaces[1].convection_coefficient = [](real_t, real_t) { return -1.0; };
     reject({});
-    EXPECT_THROW(model.advance(0.0, {}), std::invalid_argument);
-    EXPECT_THROW(model.advance(std::numeric_limits<real_t>::quiet_NaN(), {}), std::invalid_argument);
-    EXPECT_THROW(model.advance(1.0, {}, std::array{1.0}), std::invalid_argument);
+    EXPECT_THROW(driver.advance(model, 0.0, {}), std::invalid_argument);
+    EXPECT_THROW(driver.advance(model, std::numeric_limits<real_t>::quiet_NaN(), {}), std::invalid_argument);
+    EXPECT_THROW(driver.advance(model, 1.0, {}, std::array{1.0}), std::invalid_argument);
 }
 
 TEST(LumpedInnerCavityModelTest, MaterialCallbackFailureDoesNotCommitState)
@@ -421,7 +423,7 @@ TEST(LumpedInnerCavityModelTest, MaterialCallbackFailureDoesNotCommitState)
     };
     LumpedInnerCavityModel model(o, {300.0, 0.01});
     const std::array surfaces{surface("wall", 310.0, 5.0)};
-    EXPECT_THROW(model.advance(1.0, surfaces), std::domain_error);
+    EXPECT_THROW(driver.advance(model, 1.0, surfaces), std::domain_error);
     EXPECT_DOUBLE_EQ(model.state().temperature, 300.0);
     EXPECT_DOUBLE_EQ(model.state().humidity_ratio, 0.01);
 }
@@ -430,6 +432,6 @@ TEST(LumpedInnerCavityModelTest, SupersaturationIsReportedWithoutDiscardingWater
 {
     LumpedInnerCavityModel model(options(), {300.0, 0.1});
     EXPECT_GT(model.relative_humidity(), 1.0);
-    const auto step = model.advance(10.0, {});
+    const auto step = driver.advance(model, 10.0, {});
     EXPECT_DOUBLE_EQ(step.state.humidity_ratio, 0.1);
 }

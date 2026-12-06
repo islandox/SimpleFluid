@@ -1,9 +1,9 @@
 # Lumped inner cavity above a liquid pool
 
-For a vented cavity whose volume changes with a moving pool, use the additive
-`VentedLumpedCavityModel` in `equations/VentedLumpedCavityModel.hh`. It advances
-perfectly mixed dry air at supplied ambient pressure. Its pure
-`preview(dt, new_volume, surfaces)` returns sensible surface transfers, signed
+For a vented cavity whose volume changes with a moving pool, use
+`VentedLumpedCavityModel` with `solvers/VentedLumpedCavityDriver.hh`. The driver
+advances perfectly mixed dry air at supplied ambient pressure.
+`driver.preview(model, dt, new_volume, surfaces)` returns sensible surface transfers, signed
 vent mass/enthalpy and $p(V_\mathrm{new} - V_\mathrm{old})$ work. Inflow carries ambient
 enthalpy; outflow carries candidate cavity enthalpy. It uses $h = c_p T$,
 $H = m c_p T$ and $U = H - pV$, with an implicit enthalpy balance. Water exchange
@@ -23,8 +23,8 @@ below retains its fixed-volume contract.
 free surface and inside vessel walls. Air has one temperature and one humidity
 ratio. An extensible list supplies each surface's name, area, temperature,
 convection closure, moisture behavior, and emissivity. Surface temperatures are
-prescribed over each step; the model returns transfers for an external liquid
-and wall solve. The field-batch adapter samples coupled subdomains and refreshes
+prescribed over each step. The cavity driver returns transfers for an external
+liquid and wall solve. The field-batch adapter samples coupled subdomains and refreshes
 physical heat-flux boundaries on `TemperatureDiffusionEquation` and
 `SolidHeatConductionEquation`. The caller controls coupling iterations, liquid
 inventories, and acceptance; there is no automatic `BoussinesqSolver` driver.
@@ -104,9 +104,10 @@ enclosure-specific closure. This callback overrides `convection`, must return
 a finite nonnegative coefficient, and is evaluated once per surface per call.
 
 Radiation is diffuse-gray surface-to-surface exchange with transparent gas.
-The pure numerical kernel is also available as `GrayDiffuseEnclosure` in
-`equations/GrayDiffuseEnclosure.hh`. It takes areas, symmetric exchange areas
-$C_{ij} = A_i F_{ij}$, and patch emissivities, and retains its LAPACK factorization
+Use `GrayDiffuseEnclosureDriver` in `solvers/GrayDiffuseEnclosureDriver.hh` for
+standalone radiosity. It takes areas, symmetric exchange areas
+$C_{ij} = A_i F_{ij}$, and patch emissivities. The enclosure equation supplies
+the coefficients and energy balance. The driver retains its LAPACK factorization
 for repeated temperature evaluations. Its shifted-emission interface accepts
 $\sigma * (\bar{T^4} - T_\mathrm{ref}^4)$ and returns shifted irradiation as well as
 pairwise-conservative outward heat rates. It owns no gas or liquid state.
@@ -146,9 +147,11 @@ rates to the same energy balance or remove liquid enthalpy twice.
 
 ## Advancement and external coupling
 
-`evaluate()` returns instantaneous rates without changing state. `preview(dt)`
-solves backward-Euler water-mass and gas-internal-energy balances without
-mutation; `advance(dt)` commits that result. Coefficients $h$ and the film
+Use `solvers/LumpedInnerCavityDriver.hh` and link `SimpleFluid::Solvers`.
+`driver.evaluate(cavity, surfaces)` returns instantaneous rates.
+`driver.preview(cavity, dt, surfaces)` solves backward-Euler water-mass and
+gas-internal-energy balances without mutation.
+`driver.advance(cavity, dt, surfaces)` commits that result. Coefficients $h$ and the film
 mass-transfer conductance are frozen at the old air temperature. Vapor pressure,
 air temperature and mass are coupled implicitly. Rates in a returned step are
 the discrete rates used in its balances, not a fresh evaluation with updated
@@ -176,7 +179,7 @@ consistent properties on every participating rank.
 
 ## Face/cell fields, batched entries, and boundary refresh
 
-Include `equations/LumpedInnerCavityCoupling.hh` and bind each patch using
+Include `solvers/LumpedInnerCavityCouplingDriver.hh` and bind each patch using
 `InnerCavityFieldBatch::from_field(temperature, batch_id, properties, sampling)`.
 The batch owns the mesh, communicator, boundary ID, closure properties, and field
 reader once. Its `FaceEntry` contains only face ID, batch slot, area, and temperature.
@@ -212,8 +215,8 @@ natural convection, and fourth-power radiation at the mean temperature differs
 from integrating those terms over nonuniform faces. Both modes preserve the
 integrated rate actually used in their cavity balance.
 
-Call `cavity.evaluate(input)`, `cavity.preview(dt, input)`, or
-`cavity.advance(dt, input)`. Every call reads current field values and geometry;
+Call `driver.evaluate(cavity, input)`, `driver.preview(cavity, dt, input)`, or
+`driver.advance(cavity, dt, input)`. Every call reads current field values and geometry;
 constructing a batch does not freeze its field. All batch operations are
 collective, including on ranks with no local patch faces. Owned faces are
 counted exactly once. Averaged batches reduce only $\sum A$ and $\sum A T$;
@@ -289,7 +292,8 @@ SimpleFluid::InnerCavityFieldInput input(comm, {
 
 // Initialize each SP<const Equation::boundary_cache_type> with an empty,
 // mesh-bound cache. Refresh shares one immutable snapshot with each equation.
-const auto trial = cavity.preview(dt, input); // Optional view factors as third argument.
+const SimpleFluid::LumpedInnerCavityCouplingDriver driver;
+const auto trial = driver.preview(cavity, dt, input); // Optional view factors follow input.
 SimpleFluid::refresh_inner_cavity_boundary_conditions(
     liquid_temperature_equation, liquid_flux_cache, trial.exchange,
     SimpleFluid::InnerCavityEnergyTransfer::Heat);
@@ -310,7 +314,7 @@ The following uses the optional IF97 material callback. Transfer coefficients
 and geometry below are illustrative; qualify them for the actual vessel.
 
 ```cpp
-#include "equations/LumpedInnerCavityModel.hh"
+#include "solvers/LumpedInnerCavityDriver.hh"
 #include "materials/IF97Water.hh"
 #include <array>
 
@@ -346,7 +350,8 @@ std::array surfaces{pool, wall};
 // Pool sees only the enclosing wall. Wall also sees itself.
 std::array view_factors{0.0, 1.0, 0.25, 0.75};
 const double dt = 0.1;
-const auto trial = cavity.preview(dt, surfaces, view_factors);
+const SimpleFluid::LumpedInnerCavityDriver driver;
+const auto trial = driver.preview(cavity, dt, surfaces, view_factors);
 // Transfer dt * trial.exchange.surfaces[i].vapor_mass_rate and the appropriate
 // energy/heat rate to each coupled inventory, then accept the complete step.
 cavity.set_state(trial.state);

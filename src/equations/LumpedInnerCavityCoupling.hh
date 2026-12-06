@@ -10,9 +10,13 @@
 
 #include <Teuchos_Comm.hpp>
 #include <algorithm>
+#include <cmath>
+#include <exception>
 #include <limits>
 #include <set>
+#include <stdexcept>
 #include <string_view>
+#include <utility>
 
 namespace SimpleFluid
 {
@@ -138,9 +142,9 @@ private:
 /**
  * @brief Field batches on identical or congruent ordered communicator groups.
  *
- * All operations are collective, including on ranks without boundary faces.
+ * Sampling is collective, including on ranks without boundary faces.
  * Batches may reference different mesh/field types. IDs, modes and closure
- * configuration are validated collectively once. Sampling is fresh on every
+ * configuration are validated collectively once. The driver samples on every
  * operation. Global surface order is batch order, then ascending global face ID
  * for Facewise batches; AreaAverage batches contribute one surface each.
  * View factors use that global order. The dense enclosure is replicated, so
@@ -151,12 +155,8 @@ class SIMPLEFLUID_EQUATIONS_EXPORT InnerCavityFieldInput
 public:
     InnerCavityFieldInput(Teuchos::RCP<const Teuchos::Comm<int>> comm, std::vector<InnerCavityFieldBatch> batches);
 
-    LumpedInnerCavityExchange evaluate(const LumpedInnerCavityModel& model, std::span<const real_t> factors = {}) const;
-    LumpedInnerCavityStep preview(
-        const LumpedInnerCavityModel& model, real_t dt, std::span<const real_t> factors = {}) const;
-    LumpedInnerCavityStep advance(LumpedInnerCavityModel& model, real_t dt, std::span<const real_t> factors = {}) const;
-
 private:
+    friend class LumpedInnerCavityCouplingDriver;
     struct Snapshot
     {
         std::vector<cavity_detail::SurfaceSample> surfaces;
@@ -172,12 +172,14 @@ private:
         std::vector<std::size_t> local_to_sorted;
         bool ready = false;
     };
-    void configure() const;
-    void rebuild_plan(std::size_t batch, const std::vector<InnerCavityFieldBatch::FaceEntry>& local) const;
-    Snapshot sample() const;
-    void attach(Snapshot&& snapshot, LumpedInnerCavityExchange& exchange) const;
-    void validate_model(const LumpedInnerCavityModel& model, real_t dt, std::span<const real_t> factors) const;
-    void validate_result(const LumpedInnerCavityStep& step) const;
+    SIMPLEFLUID_EQUATIONS_LOCAL void configure() const;
+    SIMPLEFLUID_EQUATIONS_LOCAL void rebuild_plan(
+        std::size_t batch, const std::vector<InnerCavityFieldBatch::FaceEntry>& local) const;
+    SIMPLEFLUID_EQUATIONS_LOCAL Snapshot sample() const;
+    SIMPLEFLUID_EQUATIONS_LOCAL void attach(Snapshot&& snapshot, LumpedInnerCavityExchange& exchange) const;
+    SIMPLEFLUID_EQUATIONS_LOCAL void validate_model(
+        const LumpedInnerCavityModel& model, real_t dt, std::span<const real_t> factors) const;
+    SIMPLEFLUID_EQUATIONS_LOCAL void validate_result(const LumpedInnerCavityStep& step) const;
 
     Teuchos::RCP<const Teuchos::Comm<int>> d_comm;
     std::vector<InnerCavityFieldBatch> d_batches;
@@ -185,28 +187,28 @@ private:
     mutable std::vector<BatchPlan> d_plans;
 };
 
-template<class Batch>
-    requires std::same_as<Batch, InnerCavityFieldInput>
-LumpedInnerCavityExchange LumpedInnerCavityModel::evaluate(const Batch& batch, std::span<const real_t> factors) const
-{
-    return batch.evaluate(*this, factors);
-}
-template<class Batch>
-    requires std::same_as<Batch, InnerCavityFieldInput>
-LumpedInnerCavityStep LumpedInnerCavityModel::preview(
-    real_t dt, const Batch& batch, std::span<const real_t> factors) const
-{
-    return batch.preview(*this, dt, factors);
-}
-template<class Batch>
-    requires std::same_as<Batch, InnerCavityFieldInput>
-LumpedInnerCavityStep LumpedInnerCavityModel::advance(real_t dt, const Batch& batch, std::span<const real_t> factors)
-{
-    return batch.advance(*this, dt, factors);
-}
-
 namespace cavity_detail
 {
+template<class Operation> void collective_field_operation(const Teuchos::Comm<int>& comm, Operation&& operation)
+{
+    std::exception_ptr error;
+    try
+    {
+        operation();
+    }
+    catch (...)
+    {
+        error = std::current_exception();
+    }
+    const int failed = error ? 1 : 0;
+    int any = 0;
+    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &failed, &any);
+    if (error)
+        std::rethrow_exception(error);
+    if (any)
+        throw std::runtime_error("Cavity field operation failed on another rank.");
+}
+
 /** One staged cache copy. The caller publishes or moves it after validation. */
 template<class Cache>
 std::shared_ptr<Cache> refreshed_heat_flux(

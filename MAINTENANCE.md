@@ -195,15 +195,23 @@ The CMake targets make the same boundary explicit:
 | `SimpleFluid::Core` | Typed configuration data and common low-level types |
 | `SimpleFluid::Mesh` | Mesh implementations, partitioning, and VTU support |
 | `SimpleFluid::Fields` | Distributed cell-, face-, and boundary-field storage |
-| `SimpleFluid::FVM` | Finite-volume reconstruction and assembly operators |
-| `SimpleFluid::MoM` | QBMM/EQMOM quadratures, population schemas, local events, and constitutive adapters |
-| `SimpleFluid::Equations` | Closed equation descriptions, physical closures, and ALE boundary and continuity models |
-| `SimpleFluid::Solvers` | Generic equation assembly, distributed pressure assembly, solves, and coupled transactions |
+| `SimpleFluid::FVM` | Finite-volume reconstruction and discrete operators |
+| `SimpleFluid::Materials`, `SimpleFluid::MaterialEOS` | Mesh-free thermophysical properties and EOS contracts |
+| `SimpleFluid::MoM` | QBMM/EQMOM quadrature, inversion, and measure kernels, population schemas, local events, and constitutive adapters |
+| `SimpleFluid::Equations` | Closed physical equations, constitutive closures, and ALE boundary and continuity models |
+| `SimpleFluid::Solvers` | Numerical assembly, linear and nonlinear solve drivers, matrix factorization, implicit time stepping, and coupled transactions |
 | `SimpleFluid::IF97` | Optional SI water/steam properties; no solver or MPI dependency |
 | `SimpleFluid::SimpleFluid` | Umbrella interface for downstream applications |
 
-Keep dependencies pointing down this table. If a low-level layer needs a
+Keep dependencies directed toward lower-level components. If a low-level layer needs a
 solver type, the abstraction is probably in the wrong layer.
+
+Equations and materials may solve pure local 0D/1D constitutive roots for a
+supplied state. These include EOS inversion, bubble terminal speed,
+pressure-conditioned thermal recovery, finite-vapor admission, and wall
+laws. Solver drivers own the radiosity matrix factorization and solve, and
+the implicit cavity mass and energy steps. Equations provide the physical
+balances, validate trial states, and own accepted state.
 
 `SimpleFluid::FVM` owns reconstruction, face fluxes, discrete operators,
 assemblers, residuals, and RHS corrections. Its production sources depend on

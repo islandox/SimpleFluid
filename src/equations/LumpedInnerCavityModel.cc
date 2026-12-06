@@ -6,10 +6,7 @@
 
 #include <algorithm>
 #include <cmath>
-#include <limits>
-#include <numeric>
 #include <stdexcept>
-#include <unordered_set>
 #include <utility>
 
 namespace SimpleFluid
@@ -17,13 +14,6 @@ namespace SimpleFluid
 namespace
 {
 constexpr real_t stefan_boltzmann = 5.670374419e-8;
-
-real_t finite(real_t value)
-{
-    if (!std::isfinite(value))
-        throw std::overflow_error("Lumped inner cavity produced a non-finite value.");
-    return value;
-}
 
 void positive(real_t value, const char* label)
 {
@@ -62,8 +52,18 @@ real_t energy(const LumpedInnerCavityOptions& o, real_t temperature, real_t mass
         o.vapor_gas_constant);
 }
 
-void validate_state(const LumpedInnerCavityOptions& o, const LumpedInnerCavityState& state)
+} // namespace
+
+real_t LumpedInnerCavityModel::finite(real_t value)
 {
+    if (!std::isfinite(value))
+        throw std::overflow_error("Lumped inner cavity produced a non-finite value.");
+    return value;
+}
+
+void LumpedInnerCavityModel::validate_trial_state(const LumpedInnerCavityState& state) const
+{
+    const auto& o = d_options;
     positive(state.temperature, "air temperature");
     nonnegative(state.humidity_ratio, "humidity ratio");
     if (state.temperature < o.minimum_temperature || state.temperature > o.maximum_temperature)
@@ -77,15 +77,12 @@ void validate_state(const LumpedInnerCavityOptions& o, const LumpedInnerCavitySt
     energy(o, state.temperature, mass);
 }
 
-struct PreparedSurface
+auto LumpedInnerCavityModel::prepare_surfaces(
+    std::span<const cavity_detail::SurfaceSample> surfaces, std::span<const real_t> factors) const
+    -> std::vector<PreparedSurface>
 {
-    real_t h, heat_conductance, mass_conductance, equilibrium_pressure, hv, hl;
-    real_t radiation = 0.0;
-};
-
-std::vector<PreparedSurface> prepare(const LumpedInnerCavityOptions& o, real_t air_temperature,
-    std::span<const cavity_detail::SurfaceSample> surfaces, std::span<const real_t> factors)
-{
+    const auto& o = d_options;
+    const auto air_temperature = d_state.temperature;
     const auto n = surfaces.size();
     if (!factors.empty() && (n == 0 || factors.size() / n != n || factors.size() % n != 0))
         throw std::invalid_argument("Lumped inner cavity requires an N by N view-factor matrix.");
@@ -119,41 +116,55 @@ std::vector<PreparedSurface> prepare(const LumpedInnerCavityOptions& o, real_t a
             positive(hv - hl, "latent heat at the surface");
         result.push_back({h, finite(sample.area * h), b, wet ? saturation(o, sample.temperature) : 0.0, hv, hl});
     }
-    if (factors.empty())
-        return result;
+    return result;
+}
 
-    std::vector<real_t> areas(n), emissivities(n), exchange_areas(factors.size()), emission(n);
+auto LumpedInnerCavityModel::prepare_radiation(
+    std::span<const cavity_detail::SurfaceSample> surfaces, std::span<const real_t> factors) -> RadiationInput
+{
+    const auto n = surfaces.size();
+    RadiationInput input;
+    input.areas.resize(n);
+    input.emissivities.resize(n);
+    input.exchange_areas.resize(factors.size());
+    input.emission.resize(n);
     const auto reference_temperature = surfaces.front().temperature;
-    const auto reference_blackbody = finite(stefan_boltzmann * std::pow(reference_temperature, 4));
+    input.reference_blackbody = finite(stefan_boltzmann * std::pow(reference_temperature, 4));
     for (std::size_t i = 0; i < n; ++i)
     {
-        areas[i] = surfaces[i].area;
-        emissivities[i] = surfaces[i].properties->emissivity;
-        emission[i] = GrayDiffuseEnclosure::blackbody_delta(surfaces[i].temperature, reference_temperature);
+        input.areas[i] = surfaces[i].area;
+        input.emissivities[i] = surfaces[i].properties->emissivity;
+        input.emission[i] = GrayDiffuseEnclosure::blackbody_delta(surfaces[i].temperature, reference_temperature);
         for (std::size_t j = 0; j < n; ++j)
         {
             nonnegative(factors[i * n + j], "view factor");
             if (factors[i * n + j] > 1.0)
                 throw std::invalid_argument("Lumped inner cavity view factors must be at most one.");
-            exchange_areas[i * n + j] = finite(areas[i] * factors[i * n + j]);
+            input.exchange_areas[i * n + j] = finite(input.areas[i] * factors[i * n + j]);
         }
     }
-    const GrayDiffuseEnclosure enclosure(std::move(areas), std::move(exchange_areas), std::move(emissivities));
-    const auto radiation = enclosure.evaluate(emission, reference_blackbody);
-    for (std::size_t i = 0; i < n; ++i)
-        result[i].radiation = radiation.outward_heat_rate[i];
-    return result;
+    return input;
 }
 
-real_t mass_rate(const InnerCavitySurface& s, const PreparedSurface& p, real_t vapor_pressure)
+real_t LumpedInnerCavityModel::mass_rate(const InnerCavitySurface& s, const PreparedSurface& p, real_t vapor_pressure)
 {
     const auto rate = finite(p.mass_conductance * (p.equilibrium_pressure - vapor_pressure));
     return s.moisture_exchange == CavityMoistureExchange::CondensationOnly ? std::min(0.0, rate) : rate;
 }
 
-LumpedInnerCavityExchange exchange(const LumpedInnerCavityOptions& o, real_t temperature, real_t mass,
-    std::span<const cavity_detail::SurfaceSample> surfaces, const std::vector<PreparedSurface>& prepared)
+real_t LumpedInnerCavityModel::vapor_mass_residual(real_t pressure_per_mass, real_t mass, real_t old_mass, real_t dt,
+    std::span<const cavity_detail::SurfaceSample> surfaces, std::span<const PreparedSurface> prepared)
 {
+    real_t rate = 0.0;
+    for (std::size_t i = 0; i < surfaces.size(); ++i)
+        rate = finite(rate + mass_rate(*surfaces[i].properties, prepared[i], finite(pressure_per_mass * mass)));
+    return finite(mass - old_mass - dt * rate);
+}
+
+LumpedInnerCavityExchange LumpedInnerCavityModel::exchange(real_t temperature, real_t mass,
+    std::span<const cavity_detail::SurfaceSample> surfaces, std::span<const PreparedSurface> prepared) const
+{
+    const auto& o = d_options;
     LumpedInnerCavityExchange result;
     const auto pv =
         finite(gas_inventory_detail::ideal_gas_partial_pressure(mass, o.vapor_gas_constant, temperature, o.volume));
@@ -175,49 +186,18 @@ LumpedInnerCavityExchange exchange(const LumpedInnerCavityOptions& o, real_t tem
     return result;
 }
 
-// The implicit mass residual is continuous and strictly increasing, including
-// condensation-only switches. Bracketing makes vapor depletion impossible.
-real_t implicit_mass(const LumpedInnerCavityOptions& o, real_t temperature, real_t old_mass, real_t dt,
-    std::span<const cavity_detail::SurfaceSample> surfaces, const std::vector<PreparedSurface>& prepared)
+LumpedInnerCavityStep LumpedInnerCavityModel::evaluate_trial(real_t temperature, real_t mass, real_t old_mass,
+    real_t old_energy, real_t dt, std::span<const cavity_detail::SurfaceSample> surfaces,
+    std::span<const PreparedSurface> prepared) const
 {
-    const auto pressure_per_mass = finite(o.vapor_gas_constant * temperature / o.volume);
-    real_t lower = 0.0, upper = old_mass;
-    bool active = false;
-    for (const auto& p : prepared)
-        if (p.mass_conductance > 0.0)
-        {
-            active = true;
-            upper = std::max(upper, finite(p.equilibrium_pressure / pressure_per_mass));
-        }
-    if (!active)
-        return old_mass;
-    const auto residual_at = [&](real_t mass)
-    {
-        real_t rate = 0.0;
-        for (std::size_t i = 0; i < surfaces.size(); ++i)
-            rate = finite(rate + mass_rate(*surfaces[i].properties, prepared[i], finite(pressure_per_mass * mass)));
-        return finite(mass - old_mass - dt * rate);
-    };
-    // An inactive condensation-only wall must not manufacture traces of vapor
-    // by stopping a bisection near the exact dry endpoint.
-    if (residual_at(old_mass) == 0.0)
-        return old_mass;
-    for (int iteration = 0; iteration < 100; ++iteration)
-    {
-        const auto mass = std::midpoint(lower, upper);
-        if (mass == lower || mass == upper)
-            break;
-        const auto residual = residual_at(mass);
-        if (residual == 0.0)
-            return mass;
-        if (residual > 0.0)
-            upper = mass;
-        else
-            lower = mass;
-    }
-    return std::midpoint(lower, upper);
+    LumpedInnerCavityStep step;
+    step.state = {temperature, finite(mass / d_options.dry_air_mass)};
+    step.exchange = exchange(temperature, mass, surfaces, prepared);
+    step.mass_balance_residual = finite(mass - old_mass - dt * step.exchange.vapor_mass_rate);
+    step.energy_balance_residual =
+        finite(energy(d_options, temperature, mass) - old_energy - dt * step.exchange.air_energy_rate);
+    return step;
 }
-} // namespace
 
 LumpedInnerCavityModel::LumpedInnerCavityModel(LumpedInnerCavityOptions options, LumpedInnerCavityState initial_state)
     : d_options(std::move(options)), d_state(initial_state)
@@ -236,13 +216,13 @@ LumpedInnerCavityModel::LumpedInnerCavityModel(LumpedInnerCavityOptions options,
     positive(o.maximum_temperature, "maximum temperature");
     if (o.minimum_temperature >= o.maximum_temperature || !o.saturation_pressure)
         throw std::invalid_argument("Lumped inner cavity requires an ordered temperature bracket and saturation law.");
-    validate_state(o, d_state);
+    validate_trial_state(d_state);
 }
 
 void LumpedInnerCavityModel::set_state(LumpedInnerCavityState state)
 {
-    validate_state(d_options, state);
-    d_state = state;
+    validate_trial_state(state);
+    commit_validated_state(state);
 }
 
 real_t LumpedInnerCavityModel::vapor_mass() const
@@ -268,94 +248,10 @@ real_t LumpedInnerCavityModel::internal_energy() const
     return energy(d_options, d_state.temperature, vapor_mass());
 }
 
-namespace
+void LumpedInnerCavityModel::validate_trial_balance(
+    const LumpedInnerCavityStep& result, real_t old_mass, real_t old_energy, real_t time_step) const
 {
-std::vector<cavity_detail::SurfaceSample> surface_samples(std::span<const InnerCavitySurface> surfaces)
-{
-    std::unordered_set<std::string> names;
-    std::vector<cavity_detail::SurfaceSample> samples;
-    samples.reserve(surfaces.size());
-    for (const auto& surface : surfaces)
-    {
-        if (surface.name.empty() || !names.insert(surface.name).second)
-            throw std::invalid_argument("Lumped inner cavity surface names must be nonempty and unique.");
-        samples.push_back({&surface, surface.area, surface.temperature});
-    }
-    return samples;
-}
-} // namespace
-
-LumpedInnerCavityExchange LumpedInnerCavityModel::evaluate(
-    std::span<const InnerCavitySurface> surfaces, std::span<const real_t> factors) const
-{
-    return evaluate_samples(surface_samples(surfaces), factors);
-}
-
-LumpedInnerCavityStep LumpedInnerCavityModel::preview(
-    real_t dt, std::span<const InnerCavitySurface> surfaces, std::span<const real_t> factors) const
-{
-    return preview_samples(dt, surface_samples(surfaces), factors);
-}
-
-LumpedInnerCavityExchange LumpedInnerCavityModel::evaluate_samples(
-    std::span<const cavity_detail::SurfaceSample> surfaces, std::span<const real_t> view_factors) const
-{
-    const auto prepared = prepare(d_options, d_state.temperature, surfaces, view_factors);
-    return exchange(d_options, d_state.temperature, vapor_mass(), surfaces, prepared);
-}
-
-LumpedInnerCavityStep LumpedInnerCavityModel::preview_samples(real_t time_step,
-    std::span<const cavity_detail::SurfaceSample> surfaces, std::span<const real_t> view_factors) const
-{
-    positive(time_step, "time step");
-    const auto prepared = prepare(d_options, d_state.temperature, surfaces, view_factors);
-    if (surfaces.empty())
-    {
-        // No exchanges means exact conservation; avoid energy subtraction and
-        // the humidity-to-mass round trip in the implicit solve.
-        validate_state(d_options, d_state);
-        LumpedInnerCavityStep step;
-        step.state = d_state;
-        return step;
-    }
-    const auto old_mass = vapor_mass();
-    const auto old_energy = internal_energy();
-    const auto trial = [&](real_t temperature)
-    {
-        LumpedInnerCavityStep step;
-        const auto mass = implicit_mass(d_options, temperature, old_mass, time_step, surfaces, prepared);
-        step.state = {temperature, finite(mass / d_options.dry_air_mass)};
-        step.exchange = exchange(d_options, temperature, mass, surfaces, prepared);
-        step.mass_balance_residual = finite(mass - old_mass - time_step * step.exchange.vapor_mass_rate);
-        step.energy_balance_residual =
-            finite(energy(d_options, temperature, mass) - old_energy - time_step * step.exchange.air_energy_rate);
-        return step;
-    };
-    // Preserve exact equilibrium and an empty/insulated cavity without bisection drift.
-    auto result = trial(d_state.temperature);
-    if (result.energy_balance_residual != 0.0)
-    {
-        auto lower = d_options.minimum_temperature;
-        auto upper = d_options.maximum_temperature;
-        auto low = trial(lower), high = trial(upper);
-        if (low.energy_balance_residual > 0.0 || high.energy_balance_residual < 0.0)
-            throw std::out_of_range("Lumped inner cavity advance leaves the configured temperature bracket.");
-        result = std::abs(low.energy_balance_residual) < std::abs(high.energy_balance_residual) ? low : high;
-        for (int iteration = 0; iteration < 100; ++iteration)
-        {
-            const auto temperature = std::midpoint(lower, upper);
-            if (temperature == lower || temperature == upper || result.energy_balance_residual == 0.0)
-                break;
-            auto middle = trial(temperature);
-            if (std::abs(middle.energy_balance_residual) < std::abs(result.energy_balance_residual))
-                result = middle;
-            if (middle.energy_balance_residual > 0.0)
-                upper = temperature;
-            else
-                lower = temperature;
-        }
-    }
-    validate_state(d_options, result.state);
+    validate_trial_state(result.state);
     // Reject loss of closure from overflow/cancellation rather than committing an
     // apparently successful step. Tolerances are relative to stored/transferred quantities.
     const auto mass_scale = std::max({old_mass, d_options.dry_air_mass * result.state.humidity_ratio,
@@ -365,15 +261,6 @@ LumpedInnerCavityStep LumpedInnerCavityModel::preview_samples(real_t time_step,
     if (std::abs(result.mass_balance_residual) > 1.0e-10 * mass_scale ||
         std::abs(result.energy_balance_residual) > 1.0e-10 * energy_scale)
         throw std::runtime_error("Lumped inner cavity implicit balance did not converge; reduce the time step.");
-    return result;
-}
-
-LumpedInnerCavityStep LumpedInnerCavityModel::advance(
-    real_t time_step, std::span<const InnerCavitySurface> surfaces, std::span<const real_t> view_factors)
-{
-    auto result = preview(time_step, surfaces, view_factors);
-    d_state = result.state;
-    return result;
 }
 
 } // namespace SimpleFluid
