@@ -16,6 +16,7 @@
 #include "geometry/MeshHandle.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
+#include "solvers/ReactingGasTransportDriver.hh"
 #include "utils/testing_environment.hh"
 
 #include <Teuchos_CommHelpers.hpp>
@@ -30,6 +31,7 @@
 #include <numbers>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -42,6 +44,7 @@ using FieldType = SimpleFluid::CellField<Pack>;
 using VelocityFieldType = SimpleFluid::VectorCellField<Pack>;
 using FaceFieldType = SimpleFluid::FaceField<Pack>;
 using ReactingModelType = SimpleFluid::ReactingGasModel<Pack>;
+using ReactingDriver = SimpleFluid::ReactingGasTransportDriver<Pack, Mesh>;
 
 thread_local const SimpleFluid::Meshes::MultiRegionMesh* gas_transport_guard_probe = nullptr;
 
@@ -138,6 +141,7 @@ TEST(ReactingGasModelMultiRankTest, CompositeTransportLeaseFailureIsCollectiveAn
     parameters.controls.population_advection_scheme = SimpleFluid::PopulationAdvectionScheme::ImplicitUpwind;
     auto options = GeneralGas::options(parameters);
     Model model(mesh, options);
+    ReactingDriver driver(model);
     Scalar temperature(mesh, 300., "temperature"), pressure(mesh, 0., "pressure"), power(mesh, 0., "power");
     Vector velocity(mesh, Handle::Vec3{}, "velocity");
     Face relative_flux(mesh, 0., "relative_flux");
@@ -155,7 +159,7 @@ TEST(ReactingGasModelMultiRankTest, CompositeTransportLeaseFailureIsCollectiveAn
     std::string message;
     try
     {
-        model.advance(.01, .01, temperature, pressure, velocity, relative_flux, material);
+        driver.advance(.01, .01, temperature, pressure, velocity, relative_flux, material);
     }
     catch (const std::logic_error& error)
     {
@@ -187,7 +191,7 @@ TEST(ReactingGasModelMultiRankTest, CompositeTransportLeaseFailureIsCollectiveAn
         motion.begin_trial(1.1, .01);
         const auto ale = SimpleFluid::FVM::make_ale_control_volume_state(*mesh, motion);
         model.refresh_geometry();
-        model.advance(
+        driver.advance(
             .01, .01, temperature, pressure, velocity, relative_flux, material, &ale, SimpleFluid::Dimension::Z);
         EXPECT_GE(model.last_statistics().transport_linear.solves, 2);
         EXPECT_GE(model.last_statistics().transport_multi_rhs.active_columns, 4u);
@@ -386,44 +390,45 @@ TEST(ReactingGasModelMultiRankTest, TransportSolverPolicyIsCollective)
     selected.controls.population_advection_scheme = SimpleFluid::PopulationAdvectionScheme::ImplicitUpwind;
     auto options = GeneralGas::options(selected);
     ReactingModelType model(mesh, options);
-    const auto original = model.transport_linear_solver_options();
+    ReactingDriver driver(model);
+    const auto original = driver.transport_linear_solver_options();
 
     auto candidate = original;
     if (comm->getRank() == 0)
         candidate.tolerance = std::numeric_limits<double>::quiet_NaN();
-    EXPECT_THROW(model.set_transport_linear_solver_options(candidate), std::exception);
+    EXPECT_THROW(driver.set_transport_linear_solver_options(candidate), std::exception);
     candidate = original;
     if (comm->getRank() == 0)
         candidate.backend = SimpleFluid::LinearSolverBackend::Cg;
-    EXPECT_THROW(model.set_transport_linear_solver_options(candidate), std::exception);
+    EXPECT_THROW(driver.set_transport_linear_solver_options(candidate), std::exception);
     candidate = original;
     if (comm->getRank() == 0)
         candidate.backend = SimpleFluid::LinearSolverBackend::BiCGStab;
-    EXPECT_THROW(model.set_transport_linear_solver_options(candidate), std::invalid_argument);
+    EXPECT_THROW(driver.set_transport_linear_solver_options(candidate), std::invalid_argument);
     candidate = original;
     if (comm->getRank() == 0)
         candidate.preconditioner = SimpleFluid::LinearPreconditioner::GaussSeidel;
-    EXPECT_THROW(model.set_transport_linear_solver_options(candidate), std::invalid_argument);
+    EXPECT_THROW(driver.set_transport_linear_solver_options(candidate), std::invalid_argument);
     candidate = original;
     if (comm->getRank() == 0)
         candidate.tolerance *= 2.0;
-    EXPECT_THROW(model.set_transport_linear_solver_options(candidate), std::invalid_argument);
+    EXPECT_THROW(driver.set_transport_linear_solver_options(candidate), std::invalid_argument);
     candidate = original;
     if (comm->getRank() == 0)
         candidate.max_batch_width = 2;
-    EXPECT_THROW(model.set_transport_linear_solver_options(candidate), std::invalid_argument);
+    EXPECT_THROW(driver.set_transport_linear_solver_options(candidate), std::invalid_argument);
     candidate = original;
     if (comm->getRank() == 0)
         candidate.multi_rhs_policy = SimpleFluid::MultiRhsExecutionPolicy::ColumnSerial;
-    EXPECT_THROW(model.set_transport_linear_solver_options(candidate), std::invalid_argument);
-    EXPECT_EQ(model.transport_linear_solver_options().backend, original.backend);
-    EXPECT_EQ(model.transport_linear_solver_options().preconditioner, original.preconditioner);
+    EXPECT_THROW(driver.set_transport_linear_solver_options(candidate), std::invalid_argument);
+    EXPECT_EQ(driver.transport_linear_solver_options().backend, original.backend);
+    EXPECT_EQ(driver.transport_linear_solver_options().preconditioner, original.preconditioner);
     EXPECT_DOUBLE_EQ(model.options().transport_solver_tolerance, original.tolerance);
 
     candidate = original;
     candidate.backend = SimpleFluid::LinearSolverBackend::BiCGStab;
     candidate.preconditioner = SimpleFluid::LinearPreconditioner::GaussSeidel;
-    model.set_transport_linear_solver_options(candidate);
+    driver.set_transport_linear_solver_options(candidate);
     FieldType temperature(mesh, 300.0, "temperature");
     FieldType pressure(mesh, 0.0, "pressure");
     FieldType power(mesh, 0.0, "qdot_external");
@@ -431,7 +436,7 @@ TEST(ReactingGasModelMultiRankTest, TransportSolverPolicyIsCollective)
     FaceFieldType flux(mesh, 0.0, "flux");
     auto material = make_water_properties(mesh);
     model.initialize_state(0.0, temperature, pressure, velocity, material);
-    model.advance(0.025, 0.025, temperature, pressure, velocity, flux, material);
+    driver.advance(0.025, 0.025, temperature, pressure, velocity, flux, material);
     const auto& statistics = model.last_statistics();
     EXPECT_GT(GeneralGas::step_escape(model), 0.0);
     EXPECT_NEAR(GeneralGas::history(model).inventory_error, 0.0, 1.0e-13);
@@ -461,7 +466,7 @@ TEST(ReactingGasModelMultiRankTest, TransportSolverPolicyIsCollective)
     };
     check_publication();
     const auto accepted = model.snapshot();
-    model.advance(0.05, 0.025, temperature, pressure, velocity, flux, material);
+    driver.advance(0.05, 0.025, temperature, pressure, velocity, flux, material);
     check_publication();
     model.restore(accepted);
     check_publication();
@@ -867,6 +872,7 @@ struct DistributedALEZeroPair
     SimpleFluid::ScalarFaceFieldStored<Pack, ZeroALEHandle> flux{mesh, 0., "relative_flux"};
     SimpleFluid::MaterialPropertyFields<Pack, ZeroALEHandle> material;
     ZeroALEModel full, reduced;
+    ReactingDriver full_driver{full}, reduced_driver{reduced};
     SimpleFluid::PlanarALEMeshMotion<Pack> motion{mesh};
     explicit DistributedALEZeroPair(GeneralGas::Parameters p = {})
         : parameters(std::move(p)), material(
@@ -892,10 +898,8 @@ struct DistributedALEZeroPair
         const auto ale = SimpleFluid::FVM::make_ale_control_volume_state(*mesh, motion);
         full.refresh_geometry();
         GeneralGas::force_numeric_reassembly(reduced);
-        for (auto* model : {&full, &reduced})
-        {
-            model->advance(end, dt, temperature, pressure, velocity, flux, material, &ale);
-        }
+        full_driver.advance(end, dt, temperature, pressure, velocity, flux, material, &ale);
+        reduced_driver.advance(end, dt, temperature, pressure, velocity, flux, material, &ale);
     }
     void compare() const
     {
@@ -954,6 +958,7 @@ TEST(ReactingGasModelMultiRankTest, BatchedZeroAuxiliaryRepairsOverlapBeforePack
     Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, 1, &local, &any);
     ASSERT_EQ(any, 1);
     const auto a = state.full.snapshot(), b = state.reduced.snapshot();
+    const auto cases = {std::pair{&state.full, &state.full_driver}, std::pair{&state.reduced, &state.reduced_driver}};
     for (const double top : {1.1, .9})
     {
         for (const auto* field : std::array<const ZeroALEScalar*, 4>{
@@ -969,10 +974,10 @@ TEST(ReactingGasModelMultiRankTest, BatchedZeroAuxiliaryRepairsOverlapBeforePack
         }
         state.motion.begin_trial(top, .001);
         const auto ale = SimpleFluid::FVM::make_ale_control_volume_state(*state.mesh, state.motion);
-        for (auto* model : {&state.full, &state.reduced})
+        for (const auto& [model, driver] : cases)
         {
             model->refresh_geometry();
-            model->advance(
+            driver->advance(
                 .001, .001, state.temperature, state.pressure, state.velocity, state.flux, state.material, &ale);
         }
         state.compare();
@@ -1064,8 +1069,8 @@ TEST(ReactingGasModelMultiRankTest, BatchedZeroCallbackMutationIsCollectiveWitho
         state.motion.begin_trial(1.1, .001);
         const auto ale = SimpleFluid::FVM::make_ale_control_volume_state(*state.mesh, state.motion);
         state.reduced.refresh_geometry();
-        EXPECT_THROW(state.reduced.advance(.001, .001, state.temperature, state.pressure, state.velocity, state.flux,
-                         state.material, &ale),
+        EXPECT_THROW(state.reduced_driver.advance(.001, .001, state.temperature, state.pressure, state.velocity,
+                         state.flux, state.material, &ale),
             std::exception);
         batched_mutation_armed = false;
         batched_mutation_target = nullptr;
@@ -1138,7 +1143,7 @@ TEST(ReactingGasModelMultiRankTest, ALEZeroAuxiliaryInvalidDiffusivityFailsBefor
     std::string message;
     try
     {
-        state.reduced.advance(
+        state.reduced_driver.advance(
             .001, .001, state.temperature, state.pressure, state.velocity, state.flux, state.material, &ale);
     }
     catch (const std::invalid_argument& e)
@@ -1291,6 +1296,7 @@ TEST(ReactingGasModelMultiRankTest, BatchedMultiRhsParityAndEmptyOwnerRankUnderA
 
     SimpleFluid::PlanarALEMeshMotion<Pack> motion_s(mesh);
     ReactingModelType model_s(mesh, opt_s);
+    ReactingDriver scalar_driver(model_s);
     FieldType temp(mesh, 300.0, "temperature"), pres(mesh, 0.0, "pressure");
     VelocityFieldType vel(mesh, Mesh::Vec3{0.05, 0.0, 0.1}, "velocity");
     FaceFieldType flux(mesh, 0.0, "flux");
@@ -1306,7 +1312,7 @@ TEST(ReactingGasModelMultiRankTest, BatchedMultiRhsParityAndEmptyOwnerRankUnderA
         flux.set_owned_value(face, 0.05 * area.x + 0.1 * area.z);
     }
     flux.sync_ghosts();
-    model_s.advance(0.01, 0.01, temp, pres, vel, flux, mat, &ale_s);
+    scalar_driver.advance(0.01, 0.01, temp, pres, vel, flux, mat, &ale_s);
 
     auto mesh_b = make_dist_mesh();
     SimpleFluid::PlanarALEMeshMotion<Pack> motion_b(mesh_b);
@@ -1322,11 +1328,12 @@ TEST(ReactingGasModelMultiRankTest, BatchedMultiRhsParityAndEmptyOwnerRankUnderA
             {SimpleFluid::LinearSolverBackend::Gmres, SimpleFluid::LinearSolverBackend::BiCGStab})
         {
             ReactingModelType trial(mesh_b, opt_b);
-            auto linear = trial.transport_linear_solver_options();
+            ReactingDriver trial_driver(trial);
+            auto linear = trial_driver.transport_linear_solver_options();
             linear.backend = backend;
             linear.preconditioner = SimpleFluid::LinearPreconditioner::Jacobi;
             linear.multi_rhs_policy = policy;
-            trial.set_transport_linear_solver_options(linear);
+            trial_driver.set_transport_linear_solver_options(linear);
             trial.initialize_state(0.0, temp_b, pres_b, vel_b, mat_b);
 
             motion_b.begin_trial(1.1, 0.01);
@@ -1338,7 +1345,7 @@ TEST(ReactingGasModelMultiRankTest, BatchedMultiRhsParityAndEmptyOwnerRankUnderA
             }
             flux_b.sync_ghosts();
             const auto ale_t = SimpleFluid::FVM::make_ale_control_volume_state(*mesh_b, motion_b);
-            trial.advance(0.01, 0.01, temp_b, pres_b, vel_b, flux_b, mat_b, &ale_t);
+            trial_driver.advance(0.01, 0.01, temp_b, pres_b, vel_b, flux_b, mat_b, &ale_t);
             motion_b.rollback_trial();
 
             const auto& multi = trial.last_statistics().transport_multi_rhs;
@@ -1401,14 +1408,16 @@ TEST(ReactingGasModelMultiRankTest, BatchedMultiRhsParityAndEmptyOwnerRankUnderA
     eopt_b.batched_species_transport = true;
 
     ReactingModelType empty_s(one_cell, eopt_s), empty_b(one_cell, eopt_b);
+    ReactingDriver empty_scalar_driver(empty_s);
+    ReactingDriver empty_batched_driver(empty_b);
     FieldType e_temp(one_cell, 300.0, "temperature"), e_pres(one_cell, 0.0, "pressure");
     VelocityFieldType e_vel(one_cell, Mesh::Vec3{0.0, 0.0, 0.0}, "velocity");
     FaceFieldType e_flux(one_cell, 0.0, "flux");
     auto e_mat = make_water_properties(one_cell);
     empty_s.initialize_state(0.0, e_temp, e_pres, e_vel, e_mat);
     empty_b.initialize_state(0.0, e_temp, e_pres, e_vel, e_mat);
-    empty_s.advance(0.005, 0.005, e_temp, e_pres, e_vel, e_flux, e_mat);
-    empty_b.advance(0.005, 0.005, e_temp, e_pres, e_vel, e_flux, e_mat);
+    empty_scalar_driver.advance(0.005, 0.005, e_temp, e_pres, e_vel, e_flux, e_mat);
+    empty_batched_driver.advance(0.005, 0.005, e_temp, e_pres, e_vel, e_flux, e_mat);
     EXPECT_EQ(empty_b.last_statistics().transport_multi_rhs.operator_groups, 5u);
     EXPECT_EQ(empty_b.last_statistics().transport_multi_rhs.matrix_assemblies, 4u);
     for (const auto& [name, expected_field] : empty_s.output_fields())
@@ -1461,6 +1470,7 @@ TEST(ReactingGasModelMultiRankTest, ExplicitSspRk2McMpiPartitionInvarianceAndEmp
         p.controls.free_surface_patches = {"zmax"};
         auto opt = GeneralGas::options(p);
         ReactingModelType model(m, opt);
+        ReactingDriver driver(model);
 
         FieldType temp(m, 300.0, "temperature"), pres(m, 0.0, "pressure");
         VelocityFieldType vel(m, Mesh::Vec3{0.5, 0.0, 0.0}, "velocity");
@@ -1500,7 +1510,7 @@ TEST(ReactingGasModelMultiRankTest, ExplicitSspRk2McMpiPartitionInvarianceAndEmp
         }
         model.initialize_species(states, numbers);
         const auto cp = model.snapshot();
-        model.advance(0.1, 0.1, temp, pres, vel, flux, mat);
+        driver.advance(0.1, 0.1, temp, pres, vel, flux, mat);
 
         std::map<long long, std::pair<double, double>> by_gid;
         const auto& n_f = model.population_number_field("micro");
@@ -1546,12 +1556,13 @@ TEST(ReactingGasModelMultiRankTest, ExplicitSspRk2McMpiPartitionInvarianceAndEmp
         d);
     auto ep = GeneralGas::populated();
     ReactingModelType empty_m(one_cell, GeneralGas::options(ep));
+    ReactingDriver empty_driver(empty_m);
     FieldType e_temp(one_cell, 300.0, "temperature"), e_pres(one_cell, 0.0, "pressure");
     VelocityFieldType e_vel(one_cell, Mesh::Vec3{0.0, 0.0, 0.0}, "velocity");
     FaceFieldType e_flux(one_cell, 0.0, "flux");
     auto e_mat = make_water_properties(one_cell);
     empty_m.initialize_state(0.0, e_temp, e_pres, e_vel, e_mat);
-    ASSERT_NO_THROW(empty_m.advance(0.01, 0.01, e_temp, e_pres, e_vel, e_flux, e_mat));
+    ASSERT_NO_THROW(empty_driver.advance(0.01, 0.01, e_temp, e_pres, e_vel, e_flux, e_mat));
     expect_same_on_all_ranks(*one_cell, empty_m.last_statistics().transport_multi_rhs.explicit_substeps);
     expect_same_on_all_ranks(*one_cell, empty_m.last_statistics().transport_multi_rhs.upstream_returned_packets);
     EXPECT_NEAR(GeneralGas::history(empty_m).inventory_error, 0.0, 1.0e-13);

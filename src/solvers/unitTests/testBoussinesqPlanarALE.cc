@@ -3494,7 +3494,7 @@ ConfiguredCase make_with_settings(
     auto coupling = std::make_unique<SimpleFluid::MultiphysicsSolverCoupler<Pack>>(solver);
     coupling->configure_material_feedback(material_feedback_options());
     auto& gas = coupling->configure_reacting_gas(settings);
-    gas.set_transport_linear_solver_options(linear);
+    coupling->find_reacting_gas_transport_driver()->set_transport_linear_solver_options(linear);
     coupling->initialize_heated_box(300, 300);
     auto options = free_surface_options(maximum_correctors);
     options.initial_liquid_volume.reset();

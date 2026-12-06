@@ -254,6 +254,18 @@ The GCC and LLVM builds provide the five drivers for the native
 supported pack and mesh, a custom provider includes the corresponding equation
 and driver implementation fragments and instantiates the required types.
 
+Bind a persistent `ReactingGasTransportDriver` to a `ReactingGasModel` for
+standalone reacting steps. The model owns the source schedule, fields, and
+accepted receipts. It sends frozen physical transport requests to the driver,
+which owns the scalar and grouped solve workspaces. Geometry restore invalidates
+numeric readiness and retains compatible symbolic storage. Set the transport
+linear policy on the driver after configuring the model. The driver has a
+compiled native specialization. Custom providers include the matching equation
+and driver implementation fragments and instantiate the required types.
+
+Use `solvers/CarrierTransportPlan.hh` for carrier grouping. Its types and
+functions retain their `SimpleFluid::FVM` names.
+
 Important entry points for a manual review are:
 
 - `src/geometry/mesh/MeshBase.hh` for the CRTP mesh contract.

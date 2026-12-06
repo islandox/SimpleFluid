@@ -981,7 +981,8 @@ BubbleGasPhysics::MultispeciesPopulationPacket ReactingGasModel<Pack, MeshType>:
 }
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
-void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, scalar_type dt,
+template<class Transport>
+void ReactingGasModel<Pack, MeshType>::advance_species_fields(Transport& transport, scalar_type time, scalar_type dt,
     const field_type& temperature, const field_type& gauge_pressure, const velocity_field_type& velocity,
     const face_flux_field_type& liquid_flux, const material_type& material, const FVM::ALEControlVolumeState* ale,
     Dimension axis, const std::vector<Reacting::BoussWallHeatBudget>* wall_heat)
@@ -1079,10 +1080,10 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                     beforeNumbers.push_back(number_view.numbers(owned, oldVolume));
                 }
             });
-        if (!d_transport_workspace)
-            d_transport_workspace = std::make_unique<TransportWorkspace>(d_mesh);
-        auto& workspace = *d_transport_workspace;
-        workspace.operator_ready.fill(false);
+        if (!d_species_transport_scratch)
+            d_species_transport_scratch = std::make_unique<SpeciesTransportScratch>(d_mesh);
+        auto& workspace = *d_species_transport_scratch;
+        transport.begin_stage();
         d_species_escape_ledgers.resize(volumes.size());
         for (std::size_t owned = 0; owned < volumes.size(); ++owned)
         {
@@ -1247,178 +1248,53 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
         {
             prepare_transport_flux(workspace.liquid_clamped_flux, liquid_flux, nullptr, axis);
 
-            ++workspace.stage_epoch;
-            const std::uint64_t stage_epoch = workspace.stage_epoch;
-            const auto mesh_epoch = static_cast<std::uint64_t>(mesh_geometry_epoch(*d_mesh));
-
-            FVM::TransportOperatorKey base_key;
-            base_key.mesh_identity = d_mesh.get();
-            base_key.geometry_epoch = mesh_epoch;
-            base_key.has_ale = (ale != nullptr);
-            base_key.ale_old_geometry_epoch = ale ? ale->old_geometry_epoch() : 0;
-            base_key.ale_new_geometry_epoch = ale ? ale->new_geometry_epoch() : 0;
-            base_key.time_step = dt;
-            base_key.discretization = {.time = FVM::ScalarTimeScheme::BackwardEuler,
-                .convection = FVM::ScalarConvectionScheme::Upwind};
-            base_key.non_orthogonal_treatment = FVM::NonOrthogonalTreatment::Hybrid;
-            base_key.coefficient_interpolation = FVM::FaceCoefficientInterpolation::Harmonic;
-            base_key.diffusivity = {&workspace.diffusion, 1};
-
-            FVM::TransportAcceptancePolicy policy;
-            policy.relative_tolerance = d_transport_linear_options.tolerance;
-            policy.absolute_tolerance = d_transport_linear_options.absolute_tolerance;
-            policy.rhs_norm_floor = 0.0;
-            policy.allow_negative = false;
-
-            const std::size_t num_species = d_species_fields.size();
-            const std::size_t num_pops = d_options.population_ids.size();
-            std::vector<FVM::PlannedColumnEntry> entries;
-            std::vector<BatchedColumnTarget> targets;
-            std::vector<const face_flux_field_type*> entry_fluxes;
-            entries.reserve(3 * num_species + num_pops * (1 + num_species));
-            targets.reserve(entries.capacity());
-            entry_fluxes.reserve(entries.capacity());
-
-            const auto add_entry = [&](FVM::TransportColumn column, const FVM::TransportOperatorKey& key,
-                                       BatchedColumnTarget target, const face_flux_field_type* flux_ptr)
-            {
-                column.source_index = targets.size();
-                entries.push_back(FVM::PlannedColumnEntry{std::move(column), key});
-                targets.push_back(std::move(target));
-                entry_fluxes.push_back(flux_ptr);
-            };
-
-            const FVM::CarrierId liquid_carrier{FVM::CarrierKind::Liquid, "liquid"};
-            FVM::TransportOperatorKey liquid_key = base_key;
-            liquid_key.storage_weight = {&d_alpha_l, stage_epoch};
-            liquid_key.advection_weight = {&d_alpha_l, stage_epoch};
-            liquid_key.advection_flux = {&workspace.liquid_clamped_flux, stage_epoch};
-
-            FVM::TransportOperatorKey dissolved_key = liquid_key;
-            const auto& dissolved_flux =
-                d_options.solution_transport == ReactingTransportMode::Advective
-                    ? workspace.liquid_clamped_flux
-                    : workspace.zero_flux;
-            dissolved_key.advection_flux =
-                d_options.solution_transport == ReactingTransportMode::Advective
-                    ? FVM::FieldVersionKey{&workspace.liquid_clamped_flux, stage_epoch}
-                    : FVM::FieldVersionKey{&workspace.zero_flux, 1};
+            const auto stage_epoch = ++workspace.coefficient_epoch;
+            const auto& liquid = workspace.liquid_clamped_flux;
+            const auto& zero = workspace.zero_flux;
+            const bool advect_dissolved = d_options.solution_transport == ReactingTransportMode::Advective;
+            const auto& dissolved = advect_dissolved ? liquid : zero;
+            const auto dissolved_epoch = advect_dissolved ? stage_epoch : std::uint64_t{1};
+            std::vector<CarrierColumnRequest> columns;
+            columns.reserve(3 * d_species_fields.size() + d_options.population_ids.size() * (1 + d_species_fields.size()));
 
             for (auto& species : d_species_fields)
             {
                 const auto species_idx = catalog.index(species.id);
-                add_entry(
-                    FVM::TransportColumn{liquid_carrier, FVM::QuantityKind::SpeciesMoles, species.id,
-                        std::string("liquid"), policy, 0},
-                    liquid_key,
-                    BatchedColumnTarget{.field = species.phases[0].get(),
-                        .escape_target = species.escape.get(),
-                        .work_lane = 0,
-                        .species_index = species_idx,
-                        .liquid_weighted = true,
-                        .is_population_number = false,
-                        .record_escape = true,
-                        .escape_phase = P::Liquid,
-                        .escape_population = {},
-                        .accumulate_liquid_packet = true,
-                        .allow_negative = false},
-                    &workspace.liquid_clamped_flux);
-                add_entry(
-                    FVM::TransportColumn{liquid_carrier, FVM::QuantityKind::SpeciesMoles, species.id,
-                        std::string("dissolved"), policy, 0},
-                    dissolved_key,
-                    BatchedColumnTarget{.field = species.phases[1].get(),
-                        .escape_target = species.escape.get(),
-                        .work_lane = 0,
-                        .species_index = species_idx,
-                        .liquid_weighted = true,
-                        .is_population_number = false,
-                        .record_escape = true,
-                        .escape_phase = P::Dissolved,
-                        .escape_population = {},
-                        .accumulate_liquid_packet = true,
-                        .allow_negative = false},
-                    &dissolved_flux);
+                columns.push_back({BatchedColumnTarget{.field = species.phases[0].get(),
+                    .escape_target = species.escape.get(), .work_lane = 0, .species_index = species_idx,
+                    .liquid_weighted = true, .record_escape = true, .escape_phase = P::Liquid,
+                    .accumulate_liquid_packet = true}, "liquid", liquid, stage_epoch});
+                columns.push_back({BatchedColumnTarget{.field = species.phases[1].get(),
+                    .escape_target = species.escape.get(), .work_lane = 0, .species_index = species_idx,
+                    .liquid_weighted = true, .record_escape = true, .escape_phase = P::Dissolved,
+                    .accumulate_liquid_packet = true}, "dissolved", dissolved, dissolved_epoch});
             }
-
-            const FVM::CarrierId resolved_carrier{FVM::CarrierKind::BulkGas, "resolved"};
-            FVM::TransportOperatorKey resolved_key = base_key;
-            resolved_key.storage_weight = {&workspace.unit_weight, 1};
-            resolved_key.advection_weight = {&workspace.unit_weight, 1};
-            resolved_key.advection_flux = {&workspace.zero_flux, 1};
             for (auto& species : d_species_fields)
             {
-                const auto species_idx = catalog.index(species.id);
-                add_entry(
-                    FVM::TransportColumn{resolved_carrier, FVM::QuantityKind::SpeciesMoles, species.id,
-                        std::string("resolved"), policy, 0},
-                    resolved_key,
-                    BatchedColumnTarget{.field = species.phases[3].get(),
-                        .escape_target = species.escape.get(),
-                        .work_lane = 4,
-                        .species_index = species_idx,
-                        .liquid_weighted = false,
-                        .is_population_number = false,
-                        .record_escape = false,
-                        .escape_phase = P::Resolved,
-                        .escape_population = {},
-                        .accumulate_liquid_packet = false,
-                        .allow_negative = false},
-                    &workspace.zero_flux);
+                columns.push_back({BatchedColumnTarget{.field = species.phases[3].get(),
+                    .escape_target = species.escape.get(), .work_lane = 4, .species_index = catalog.index(species.id),
+                    .escape_phase = P::Resolved}, "resolved", zero, 1});
             }
 
             if (!eqmom && !explicit_populations)
             {
-                for (std::size_t p = 0; p < num_pops; ++p)
+                for (std::size_t p = 0; p < d_options.population_ids.size(); ++p)
                 {
                     const auto& id = d_options.population_ids[p];
-                    const FVM::CarrierId pop_carrier{FVM::CarrierKind::Population, id};
-                    FVM::TransportOperatorKey pop_key = base_key;
-                    pop_key.storage_weight = {&workspace.unit_weight, 1};
-                    pop_key.advection_weight = {&workspace.unit_weight, 1};
-                    pop_key.advection_flux = {workspace.population_fluxes[p].get(), stage_epoch};
-
-                    add_entry(
-                        FVM::TransportColumn{pop_carrier, FVM::QuantityKind::PopulationNumber, std::nullopt,
-                            std::string("number"), policy, 0},
-                        pop_key,
-                        BatchedColumnTarget{.field = &mutable_population_number(id),
-                            .escape_target = &d_escape_number_rate,
-                            .work_lane = 1,
-                            .species_index = p,
-                            .liquid_weighted = false,
-                            .is_population_number = true,
-                            .record_escape = true,
-                            .escape_phase = P::Dispersed,
-                            .escape_population = id,
-                            .accumulate_liquid_packet = false,
-                            .allow_negative = false},
-                        workspace.population_fluxes[p].get());
+                    const auto& flux = *workspace.population_fluxes[p];
+                    columns.push_back({BatchedColumnTarget{.field = &mutable_population_number(id),
+                        .escape_target = &d_escape_number_rate, .work_lane = 1, .species_index = p,
+                        .is_population_number = true, .record_escape = true, .escape_phase = P::Dispersed,
+                        .escape_population = id}, "number", flux, stage_epoch});
                     for (auto& species : d_species_fields)
                     {
-                        const auto species_idx = catalog.index(species.id);
-                        add_entry(
-                            FVM::TransportColumn{pop_carrier, FVM::QuantityKind::SpeciesMoles, species.id, id, policy, 0},
-                            pop_key,
-                            BatchedColumnTarget{.field = species.populations[p].get(),
-                                .escape_target = species.escape.get(),
-                                .work_lane = 2,
-                                .species_index = species_idx,
-                                .liquid_weighted = false,
-                                .is_population_number = false,
-                                .record_escape = true,
-                                .escape_phase = P::Dispersed,
-                                .escape_population = id,
-                                .accumulate_liquid_packet = false,
-                                .allow_negative = false},
-                            workspace.population_fluxes[p].get());
+                        columns.push_back({BatchedColumnTarget{.field = species.populations[p].get(),
+                            .escape_target = species.escape.get(), .work_lane = 2,
+                            .species_index = catalog.index(species.id), .record_escape = true,
+                            .escape_phase = P::Dispersed, .escape_population = id}, id, flux, stage_epoch});
                     }
                 }
             }
-
-            const auto plan = FVM::build_carrier_transport_plan(
-                entries, FVM::CarrierTransportPlanOptions{.allow_cross_carrier_sharing = false});
-            d_last_statistics.transport_multi_rhs.operator_groups += plan.operator_groups.size();
 
             const auto escape_recorder = [&](const BatchedColumnTarget& target, const field_type& escape_field)
             {
@@ -1434,20 +1310,12 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                 }
             };
 
-            for (std::size_t g = 0; g < plan.operator_groups.size(); ++g)
-            {
-                const auto& group = plan.operator_groups[g];
-                const auto* group_flux =
-                    entry_fluxes[plan.columns[group.plan_column_indices.front()].source_index];
-                transport_operator_group(g, group, plan.columns, targets, dt, *group_flux, ale, &liquid_molar_packets,
-                    escape_recorder);
-            }
+            transport.transport_grouped(columns, stage_epoch, dt, ale, liquid_molar_packets, escape_recorder);
         }
         else
         {
             const auto transport_one = [&](field_type& field, field_type& escape, const face_flux_field_type& flux,
-                                           field_type* slip, bool liquidWeighted, bool diffuse, std::size_t slot,
-                                           bool reuse)
+                                           field_type* slip, bool liquid_weighted, ScalarTransportRole role)
             {
                 escape.put_scalar(0.0);
                 if (active_liquid_packet)
@@ -1457,14 +1325,9 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                     field.put_scalar(0.0);
                     return;
                 }
-                if (!reuse)
-                {
-                    workspace.systems.at(slot) = {};
-                    workspace.symbolic_plans.at(slot) = {};
-                    workspace.operator_ready.at(slot) = false;
-                }
-                transport_scalar(field, dt, flux, slip, 0.0, diffuse, liquidWeighted, escape, ale, axis, slot, reuse,
-                    diffuse ? &d_species_diffusivity : nullptr, active_liquid_packet);
+                // Film diffusivity does not enable an unclosed bulk mass/energy diffusion model.
+                transport.transport_scalar({field, dt, flux, slip, liquid_weighted, escape, ale, axis, role,
+                    nullptr, active_liquid_packet});
             };
             for (auto& species : d_species_fields)
             {
@@ -1488,7 +1351,7 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                         }
                     });
                 active_liquid_packet = liquid_packet_scratch.get();
-                transport_one(*species.phases[0], *species.escape, liquid_flux, nullptr, true, false, 0, false);
+                transport_one(*species.phases[0], *species.escape, liquid_flux, nullptr, true, ScalarTransportRole::Liquid);
                 record_escape(species.id, P::Liquid, {}, *species.escape);
                 const auto species_index = catalog.index(species.id);
                 for (const auto face : liquid_packet_scratch->owned_face_ids())
@@ -1496,8 +1359,7 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                         liquid_packet_scratch->value(face);
                 const auto& dissolvedFlux =
                     d_options.solution_transport == ReactingTransportMode::Advective ? liquid_flux : workspace.zero_flux;
-                transport_one(*species.phases[1], *species.escape, dissolvedFlux, nullptr, true, false, 0,
-                    false); // Film D never silently enables an unclosed bulk mass/energy diffusion model.
+                transport_one(*species.phases[1], *species.escape, dissolvedFlux, nullptr, true, ScalarTransportRole::Liquid);
                 record_escape(species.id, P::Dissolved, {}, *species.escape);
                 for (const auto face : liquid_packet_scratch->owned_face_ids())
                     liquid_molar_packets[species_index][liquid_packet_scratch->owned_row(face)] +=
@@ -1506,7 +1368,7 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                 // This dispersed-bubble backend declares a stationary resolved compartment.
                 // Its zero carrier still needs conservative accepted-old/trial-new ALE storage.
                 // Advecting resolved interfaces are owned by the VoF phase-flux backend.
-                transport_one(*species.phases[3], *species.escape, workspace.zero_flux, nullptr, false, false, 3, false);
+                transport_one(*species.phases[3], *species.escape, workspace.zero_flux, nullptr, false, ScalarTransportRole::Resolved);
             }
             if (!eqmom && !explicit_populations)
             {
@@ -1515,13 +1377,13 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                     const auto& id = d_options.population_ids[p];
                     auto& slip = *d_population_slip_fields[p];
                     slip.sync_ghosts();
-                    workspace.operator_ready[1] = false;
+                    transport.begin_scalar_population();
                     transport_one(
-                        mutable_population_number(id), d_escape_number_rate, liquid_flux, &slip, false, false, 1, false);
+                        mutable_population_number(id), d_escape_number_rate, liquid_flux, &slip, false, ScalarTransportRole::PopulationNumber);
                     record_number_escape(p, d_escape_number_rate);
                     for (auto& species : d_species_fields)
                     {
-                        transport_one(*species.populations[p], *species.escape, liquid_flux, &slip, false, false, 1, true);
+                        transport_one(*species.populations[p], *species.escape, liquid_flux, &slip, false, ScalarTransportRole::PopulationSpecies);
                         record_escape(species.id, P::Dispersed, id, *species.escape);
                     }
                 }
@@ -2532,36 +2394,7 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
                 std::abs((global[1] - global[0]) - global[2]) <= 4096 * std::numeric_limits<double>::epsilon() * scale,
                 "Accepted multispecies source/transport/escape ledger does not close.");
         }
-        publish_species_history(candidates, std::move(interphase_step), false, chemical_receipts);
-        d_history_initialized = true;
-        sync_all_fields();
-        if constexpr (requires { d_transport_bubble_slip_volume_flux.sync_ghosts(); })
-        {
-            d_transport_bubble_slip_volume_flux.sync_ghosts();
-            d_transport_bubble_carrier_volume_flux.sync_ghosts();
-            d_transport_liquid_material_volume_flux.sync_ghosts();
-        }
-        collective_detail::collective_local_validation(*d_mesh, "Reacting accepted interval receipt",
-            [&]
-            {
-                require(d_species_event_receipt.schema_fingerprint == catalog.fingerprint() &&
-                            d_species_event_receipt.initialization_generation == d_species_generation &&
-                            d_species_event_receipt.revision != std::numeric_limits<std::uint64_t>::max() &&
-                            d_species_publication_nonce != std::numeric_limits<std::uint64_t>::max() &&
-                            std::isfinite(time - dt) && time > time - dt,
-                    "Reacting accepted interval receipt is invalid or exhausted.");
-            });
-        collective_detail::require_uniform_value(
-            *d_mesh, d_species_event_receipt.revision, "Reacting accepted event revision");
-        collective_detail::require_uniform_value(
-            *d_mesh, d_species_publication_nonce, "Reacting publication nonce allocator");
-        collective_detail::require_uniform_value(*d_mesh, time, "Reacting accepted interval end");
-        collective_detail::require_uniform_value(*d_mesh, dt, "Reacting accepted interval duration");
-        d_species_event_receipt = {true, d_species_event_receipt.revision + 1, d_species_generation,
-            catalog.fingerprint(), time, dt, ++d_species_publication_nonce};
-        d_liquid_transport_volume_receipt.event = d_species_event_receipt;
-        number_escape.event = d_species_event_receipt;
-        d_population_escape_receipt = std::move(number_escape);
+        commit_step(time, dt, candidates, std::move(interphase_step), chemical_receipts, std::move(number_escape));
         for (auto& job : jobs)
             if (job.task.schedule)
                 d_eqmom_source_schedule[job.owned].leaves.swap(job.task.schedule->leaves);
@@ -2572,6 +2405,46 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(scalar_type time, 
         throw;
     }
 }
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+void ReactingGasModel<Pack, MeshType>::commit_step(scalar_type time, scalar_type dt,
+    std::span<const Reacting::CellSpeciesState> candidates, species_step_sums interphase_step,
+    std::span<const Reacting::ReactionLocalReceipt> chemical_receipts,
+    Reacting::PopulationNumberEscapeReceipt number_escape)
+{
+    using reacting_species_detail::require;
+    const auto& catalog = d_options.reaction_mechanism->catalog();
+    publish_species_history(candidates, std::move(interphase_step), false, chemical_receipts);
+    d_history_initialized = true;
+    sync_all_fields();
+    if constexpr (requires { d_transport_bubble_slip_volume_flux.sync_ghosts(); })
+    {
+        d_transport_bubble_slip_volume_flux.sync_ghosts();
+        d_transport_bubble_carrier_volume_flux.sync_ghosts();
+        d_transport_liquid_material_volume_flux.sync_ghosts();
+    }
+    collective_detail::collective_local_validation(*d_mesh, "Reacting accepted interval receipt",
+        [&]
+        {
+            require(d_species_event_receipt.schema_fingerprint == catalog.fingerprint() &&
+                        d_species_event_receipt.initialization_generation == d_species_generation &&
+                        d_species_event_receipt.revision != std::numeric_limits<std::uint64_t>::max() &&
+                        d_species_publication_nonce != std::numeric_limits<std::uint64_t>::max() &&
+                        std::isfinite(time - dt) && time > time - dt,
+                "Reacting accepted interval receipt is invalid or exhausted.");
+        });
+    collective_detail::require_uniform_value(
+        *d_mesh, d_species_event_receipt.revision, "Reacting accepted event revision");
+    collective_detail::require_uniform_value(
+        *d_mesh, d_species_publication_nonce, "Reacting publication nonce allocator");
+    collective_detail::require_uniform_value(*d_mesh, time, "Reacting accepted interval end");
+    collective_detail::require_uniform_value(*d_mesh, dt, "Reacting accepted interval duration");
+    d_species_event_receipt = {true, d_species_event_receipt.revision + 1, d_species_generation,
+        catalog.fingerprint(), time, dt, ++d_species_publication_nonce};
+    d_liquid_transport_volume_receipt.event = d_species_event_receipt;
+    number_escape.event = d_species_event_receipt;
+    d_population_escape_receipt = std::move(number_escape);
+}
+
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
 auto ReactingGasModel<Pack, MeshType>::evaluate_species_bubble_volume(
     scalar_type candidate_absolute_pressure_offset) const -> scalar_type

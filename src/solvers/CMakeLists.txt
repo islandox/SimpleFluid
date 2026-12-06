@@ -33,6 +33,7 @@ set(SIMPLEFLUID_SOLVER_SOURCES
     explicit_instantiation/PressureProjectionDriver.cc
     explicit_instantiation/ScalarSourceDecayDriver.cc
     explicit_instantiation/ScalarVoidFractionDriver.cc
+    explicit_instantiation/ReactingGasTransportDriver.cc
     explicit_instantiation/WallDistanceSolveDriver.cc
     explicit_instantiation/TurbulenceScalarSolveDriver.cc
     explicit_instantiation/TurbulenceSolveDriver.cc

@@ -302,7 +302,9 @@ TEST(ReactingLegacyCleanupTest, FailedTypedReinitializationPreservesAcceptedStat
     gas.initialize_state(0., f.solver->temperature(), f.solver->pressure(), f.solver->velocity(),
         f.solver->material_properties());
     Model::face_flux_field_type flux(f.grid, 0.0, "initialization-regression-zero-flux");
-    gas.advance(.001, .001, f.solver->temperature(), f.solver->pressure(), f.solver->velocity(), flux,
+    auto* driver = f.coupling->find_reacting_gas_transport_driver();
+    ASSERT_NE(driver, nullptr);
+    driver->advance(.001, .001, f.solver->temperature(), f.solver->pressure(), f.solver->velocity(), flux,
         f.solver->material_properties());
     const Mixture::SavedReactingState accepted(gas);
     const auto accepted_snapshot = gas.snapshot();

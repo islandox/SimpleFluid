@@ -17,6 +17,7 @@
 #include "equations/PlanarALEBoundary.hh"
 #include "solvers/LiquidMassInventory.hh"
 #include "solvers/PlanarFreeSurfaceModel.hh"
+#include "solvers/ReactingGasTransportDriver.hh"
 #include "solvers/ScalarVoidFractionDriver.hh"
 #include "solvers/ThermalStepParticipant.hh"
 #include "equations/VolumeContinuityModel.hh"
@@ -75,6 +76,7 @@ public:
     using temperature_equation_type = TemperatureDiffusionEquation<Pack, mesh_type>;
     using prescribed_heat_source_type = PrescribedHeatSource<Pack, mesh_type>;
     using reacting_gas_model_type = ReactingGasModel<Pack, mesh_type>;
+    using reacting_gas_transport_driver_type = ReactingGasTransportDriver<Pack, mesh_type>;
     using boiling_source_model_type = BoilingSourceModel<Pack, mesh_type>;
     using scalar_void_fraction_model_type = ScalarVoidFractionModel<Pack, mesh_type>;
     using material_feedback_model_type = MaterialFeedbackModel<Pack, mesh_type>;
@@ -335,6 +337,10 @@ public:
      * @brief Return the reacting gas model, or nullptr when absent.
      */
     const reacting_gas_model_type* find_reacting_gas_model() const noexcept;
+
+    /** @brief Return the reacting gas transport driver, or nullptr when absent. */
+    reacting_gas_transport_driver_type* find_reacting_gas_transport_driver() noexcept;
+    const reacting_gas_transport_driver_type* find_reacting_gas_transport_driver() const noexcept;
 
     /**
      * @brief Configure the optional boiling source from explicit options.
@@ -601,6 +607,7 @@ private:
     std::weak_ptr<const CouplingState> d_active_coupling_checkpoint;
     std::unique_ptr<prescribed_heat_source_type> d_prescribed_heat_source;
     std::unique_ptr<reacting_gas_model_type> d_reacting_gas_model;
+    std::optional<reacting_gas_transport_driver_type> d_reacting_gas_transport_driver;
     std::shared_ptr<BoussWallTrial> d_bouss_wall_trial;
     std::unique_ptr<field_type> d_bouss_temperature_density;
     std::unique_ptr<field_type> d_combined_heat_release; ///< Reusable derived source workspace, never a ledger.

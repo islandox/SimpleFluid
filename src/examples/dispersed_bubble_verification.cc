@@ -9,6 +9,7 @@
 #include "equations/ReactingGasModel.hh"
 #include "geometry/MeshHandle.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
+#include "solvers/ReactingGasTransportDriver.hh"
 
 #include <Tpetra_Core.hpp>
 #include <algorithm>
@@ -149,9 +150,10 @@ int run(int argc, char** argv)
         reference, [source](const SimpleFluid::Reacting::ReactionContext&) { return source; },
         [radius](double, double) { return radius; });
     Model gas(mesh, options);
+    SimpleFluid::ReactingGasTransportDriver<Pack, Mesh> gas_driver(gas);
     const auto& micro_moles = gas.species_field(H2::hydrogen, SimpleFluid::Reacting::SpeciesPhase::Dispersed, "micro");
     const auto& micro_number = gas.population_number_field("micro");
-    linear_controls.apply_gas(gas);
+    linear_controls.apply_gas(gas_driver);
     gas.initialize_state(0.0, temperature, pressure, velocity, material);
     const double volume = height * width * width;
     const double volume_scale = volume; // Original reference volume: 1 m3.
@@ -222,7 +224,7 @@ int run(int argc, char** argv)
         previous.reserve(local_cells);
         for (int i = 0; i < local_cells; ++i)
             previous.push_back(micro_moles.value(i));
-        gas.advance(step * dt, dt, temperature, pressure, velocity, flux, material);
+        gas_driver.advance(step * dt, dt, temperature, pressure, velocity, flux, material);
         const auto& statistics = gas.last_statistics();
         linear_history.write_gas(step, step * dt, statistics.transport_linear);
         bool admissible = true;

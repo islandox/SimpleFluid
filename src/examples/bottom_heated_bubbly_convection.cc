@@ -244,12 +244,13 @@ int run(int argc, char** argv)
     turbulence.restore_transported_state(
         initial_k, initial_omega, initial_nut, solver.velocity(), solver.material_properties(), water.density);
     auto* bubbles = solver_coupling.find_reacting_gas_model();
+    auto& gas_driver = *solver_coupling.find_reacting_gas_transport_driver();
     // Explicit policy for this localized gas reference; user overrides stay last.
-    auto gas_linear = bubbles->transport_linear_solver_options();
+    auto gas_linear = gas_driver.transport_linear_solver_options();
     gas_linear.backend = SimpleFluid::LinearSolverBackend::BiCGStab;
     gas_linear.preconditioner = SimpleFluid::LinearPreconditioner::SymmetricGaussSeidel;
-    bubbles->set_transport_linear_solver_options(gas_linear);
-    linear_controls.apply_gas(*bubbles);
+    gas_driver.set_transport_linear_solver_options(gas_linear);
+    linear_controls.apply_gas(gas_driver);
     SimpleFluid::Verification::LinearSolverHistory linear_history(output);
     std::ofstream gas_history(output / "gas_transport_statistics.csv");
     gas_history.exceptions(std::ios::badbit | std::ios::failbit);
