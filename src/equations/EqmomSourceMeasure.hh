@@ -36,7 +36,10 @@ struct MeasureNode
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL double density(
     EqmomKernelKind kernel, const EqmomPrimaryComponent& component, double local);
 
-/** Positive rule checked through order four against the restricted measure. */
+/** Positive rule checked through order four against the restricted measure.
+ * Failed subdivision or raw moment reproduction can give an empty rule for an
+ * all-subnormal far tail bounded relative to every native order of its parent.
+ */
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> positive_rule(EqmomKernelKind kernel,
     const EqmomPrimaryComponent& component, double lo, double hi,
     const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, unsigned refinement = 0,

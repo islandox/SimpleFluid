@@ -29,7 +29,7 @@ Matching v13 archives with centered inversion retain the same compact rows, prov
 
 The schema blob stores every segment's kg endpoints. Changing an interior overlap changes the canonical bytes used in v13 restore preflight. Configuring exact equal endpoints preserves the corresponding hard-cut encoding. Legacy unlabeled pivots use the original Beta upper cuts for assignment.
 
-For overlap chains, frozen film destinations record the original donor label, final label, count, and pre- and post-step kg. Thermal replay debits the original native moment block and credits the final blocks. Intermediate joins report paired traffic at actual post-step kg and contribute zero net family force. Directional kg and count remain separately observable across substeps, including when net count is zero.
+For overlap chains, frozen film destinations record the original donor label, final label, count, and pre- and post-step kg. Thermal replay debits the original native moment block and credits the final blocks. It reconstructs each intermediate join's conditional crossing mass from the recorded endpoints and uses the exact cut mass at hard joins. The paired traffic contributes zero net family force. Directional kg and count remain separately observable across substeps, including when net count is zero.
 
 Qualification compares uninterrupted continuation against in-memory checkpoints and separate writer and reader processes for cubic, broadened v3 stocks. The portable comparison includes exact v13 bytes, directional packets, work and transport diagnostics. The in-memory comparison accounts for the intentionally advanced local epoch. The legacy v13 continuation, v12 rejection, and malformed-row controls remain in the same suite.
 

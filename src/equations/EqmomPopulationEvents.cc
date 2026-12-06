@@ -6,6 +6,7 @@
 #include "equations/details/EqmomBetaReductionApply.hh"
 #include "equations/details/EqmomCenteredInversion.hh"
 #include "equations/details/EqmomOverlap.hh"
+#include "equations/details/EqmomPopulationPacking.hh"
 #include "equations/details/EqmomPopulationStepper.hh"
 #include "equations/details/EqmomSourceReceipts.hh"
 #include "utils/CompensatedSum.hh"
@@ -2389,7 +2390,7 @@ private:
                     {
                         const auto offset = orders + 4 * join + (forward ? 0 : 2);
                         sums[offset] += weight;
-                        add_product(sums[offset + 1], weight, mass);
+                        add_product(sums[offset + 1], weight, work.overlap->crossing_mass_kg(join, p.mass, mass));
                     });
             };
             route.for_each(
@@ -2855,9 +2856,10 @@ void film(SourceWork& work, const CellSpeciesState& initial, FilmCoefficientReus
                 for_each_join(p.segment_index, target.value_or(schema.segments().size() - 1),
                     [&](std::size_t join, bool forward)
                     {
+                        const double crossing_mass = work.overlap->crossing_mass_kg(join, p.physical_mass_kg, mass);
                         (forward ? work.forward : work.backward)[join] += weight;
-                        (forward ? work.forward_kg : work.backward_kg)[join].add({weight, mass});
-                        work.net_kg[join].add({forward ? weight : -weight, mass});
+                        (forward ? work.forward_kg : work.backward_kg)[join].add({weight, crossing_mass});
+                        work.net_kg[join].add({forward ? weight : -weight, crossing_mass});
                     });
                 if (work.retain_replay)
                     work.receipt({EqmomAllocationKind::FilmDestination, weight, p.segment_index, target,
@@ -3069,6 +3071,31 @@ bool certify_newborn(const EqmomPopulationSchema& schema, const EqmomExpandedMom
     return true;
 }
 
+// A compact pivot can preserve a stationary block only if another recoverable
+// encoding also passes the native inversion and secondary-rule certificates.
+std::optional<std::pair<EqmomFamilyInversion, EqmomQuadratureRule>> pack_stationary_film_segments(
+    const EqmomPopulationSchema& schema, std::span<const double> moles, std::span<const std::size_t> stationary,
+    EqmomPopulationEndpoint& endpoint)
+{
+    try
+    {
+        auto shape = eqmom_packing_detail::pack_preserving_segments(
+            schema, endpoint.population.number, moles, endpoint.moments, stationary);
+        auto expanded = eqmom_unpack_moments(schema, endpoint.population.number, moles, shape);
+        auto inversion = invert_eqmom_moments(schema, expanded);
+        if (!inversion.valid())
+            return std::nullopt;
+        auto quadrature = build_eqmom_quadrature(schema, expanded, inversion);
+        endpoint.population.shape = std::move(shape);
+        endpoint.moments = std::move(expanded);
+        return std::pair{std::move(inversion), std::move(quadrature)};
+    }
+    catch (const std::invalid_argument&)
+    {
+        return std::nullopt;
+    }
+}
+
 EqmomPopulationAdvance finish(SourceWork& work, const CellSpeciesState& initial, const EqmomPopulationState& original,
     const EqmomBetaReductionPolicy* beta_reduction, bool reduce_resolved, ClosureProof* successor,
     const std::optional<EqmomPrimaryComponent>& newborn)
@@ -3106,6 +3133,22 @@ EqmomPopulationAdvance finish(SourceWork& work, const CellSpeciesState& initial,
     }
 
     endpoint.moments.moments = values(work.endpoint);
+    const bool identity = work.exact_film_identity && work.born.value() == 0;
+    std::vector<std::size_t> stationary;
+    if (!identity && work.overlap && work.batch.film)
+        for (std::size_t r = 0; r < schema.segments().size(); ++r)
+        {
+            const auto offset = schema.moment_offset(r);
+            const auto before = work.pre.moments.segment(schema, r);
+            if (!(before[0] > 0) || work.consumed[offset].value() != 0 || work.created[offset].value() != 0)
+                continue;
+            // An uncertified sampled rule still rejects before copying its exact predecessor.
+            auto after = endpoint.moments.segment(schema, r);
+            require(std::ranges::equal(after, before, [](double a, double b) { return agrees(a, b, roundoff); }),
+                IntegrationFailure, "EQMOM stationary film samples do not reproduce their predecessor.");
+            std::ranges::copy(before, after.begin());
+            stationary.push_back(r);
+        }
     Sum positive_count;
     for (std::size_t r = 0; r < schema.segments().size(); ++r)
         positive_count += endpoint.moments.segment(schema, r)[0];
@@ -3139,29 +3182,34 @@ EqmomPopulationAdvance finish(SourceWork& work, const CellSpeciesState& initial,
             InconsistentEndpoint, "EQMOM signed local source moments do not balance the positive endpoint.");
     }
 
-    const bool identity = work.exact_film_identity && work.born.value() == 0;
     try
     {
+        auto preserved =
+            stationary.empty() ? std::nullopt : pack_stationary_film_segments(schema, moles, stationary, endpoint);
         if (identity)
         {
             endpoint.population = original;
             endpoint.moments = work.pre.moments;
         }
-        else
+        else if (!preserved)
         {
             endpoint.population.shape =
                 eqmom_pack_moments(work.schema, endpoint.population.number, moles, endpoint.moments);
             endpoint.moments =
                 eqmom_unpack_moments(work.schema, endpoint.population.number, moles, endpoint.population.shape);
         }
-        auto inversion = identity ? work.pre.inversion : invert_eqmom_moments(work.schema, endpoint.moments);
+        auto inversion = identity    ? work.pre.inversion
+                         : preserved ? std::move(preserved->first)
+                                     : invert_eqmom_moments(schema, endpoint.moments);
         const bool resolved = inversion.valid();
         std::optional<EqmomQuadratureRule> thermal_anchor;
         // Keep the native admissibility decision. The birth proof only
         // chooses among certified closures of the same packed endpoint.
         if (resolved)
         {
-            auto canonical = identity ? work.pre.rule : build_eqmom_quadrature(schema, endpoint.moments, inversion);
+            auto canonical = identity    ? work.pre.rule
+                             : preserved ? std::move(preserved->second)
+                                         : build_eqmom_quadrature(schema, endpoint.moments, inversion);
             if (!newborn || !certify_newborn(schema, endpoint.moments, *newborn, inversion, endpoint.quadrature))
                 endpoint.quadrature = std::move(canonical);
             else if (work.retain_replay)

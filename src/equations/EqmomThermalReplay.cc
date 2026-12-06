@@ -711,6 +711,7 @@ void replay_routed_crossings(const EqmomPopulationSchema& schema, const Anchor& 
         std::array<eqmom_join_detail::TransferSum, 2> count, kg;
         eqmom_join_detail::TransferSum net_count, net_kg;
     };
+    const eqmom_source_detail::EqmomOverlap overlap(schema);
     std::vector<Traffic> traffic(record.crossings.size());
     for (const auto& route : record.allocations)
     {
@@ -721,18 +722,18 @@ void replay_routed_crossings(const EqmomPopulationSchema& schema, const Anchor& 
         if (final == donor)
             continue;
         const bool forward = final > donor;
-        const auto point = anchor.gas_point(route.product_mass_kg, route.count);
         for (std::size_t i = std::min(final, donor); i < std::max(final, donor); ++i)
         {
             const auto direction = forward ? 0 : 1;
             const double signed_count = forward ? route.count : -route.count;
+            const double mass = overlap.crossing_mass_kg(i, route.donor_mass_kg, route.product_mass_kg);
             auto& join = traffic[i];
             join.count[direction].add({route.count});
-            join.kg[direction].add({route.count, route.product_mass_kg});
+            join.kg[direction].add({route.count, mass});
             join.net_count.add({signed_count});
-            join.net_kg.add({signed_count, route.product_mass_kg});
-            result.interfaces.push_back(
-                {substep, i + 1, forward ? route.count : 0., forward ? 0. : route.count, point});
+            join.net_kg.add({signed_count, mass});
+            result.interfaces.push_back({substep, i + 1, forward ? route.count : 0., forward ? 0. : route.count,
+                anchor.gas_point(mass, route.count)});
         }
     }
     for (std::size_t i = 0; i < traffic.size(); ++i)

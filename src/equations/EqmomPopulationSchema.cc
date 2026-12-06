@@ -3,6 +3,7 @@
 #include "equations/EqmomMoments.hh"
 #include "equations/QbmmMoments.hh"
 #include "equations/details/EqmomCenteredInversion.hh"
+#include "equations/details/EqmomPopulationPacking.hh"
 #include "equations/details/EqmomSegmentCoordinate.hh"
 
 #include <algorithm>
@@ -494,8 +495,9 @@ EqmomExpandedMoments eqmom_unpack_moments(const EqmomPopulationSchema& schema, d
     return unpack_and_certify(schema, number, moles, shape, uncertainty);
 }
 
-EqmomCompactShapeState eqmom_pack_moments(const EqmomPopulationSchema& schema, double number,
-    std::span<const double> moles, const EqmomExpandedMoments& expanded)
+EqmomCompactShapeState eqmom_packing_detail::pack_preserving_segments(const EqmomPopulationSchema& schema,
+    double number, std::span<const double> moles, const EqmomExpandedMoments& expanded,
+    std::span<const std::size_t> preserved_segments)
 {
     require(std::isfinite(number) && number >= 0 && expanded.moments.size() == schema.total_moment_width(),
         "Invalid EQMOM expanded state.");
@@ -537,6 +539,12 @@ EqmomCompactShapeState eqmom_pack_moments(const EqmomPopulationSchema& schema, d
         for (std::size_t k = 0; k < expanded.moments.size(); ++k)
             require(agrees(expanded.moments[k], recovered.moments[k], packing_tolerance),
                 "EQMOM packing loses a segment-local moment.");
+        // All explicitly stored orders already round-trip exactly. An
+        // omitted stationary order may still be recoverable without drift.
+        for (const auto r : preserved_segments)
+            if (r == count_pivot || r == mass_pivot)
+                require(std::ranges::equal(expanded.segment(schema, r), recovered.segment(schema, r)),
+                    "EQMOM packing cannot retain the stationary segment exactly.");
         return uncertainty;
     };
 
@@ -580,6 +588,12 @@ EqmomCompactShapeState eqmom_pack_moments(const EqmomPopulationSchema& schema, d
             return std::move(*best);
         throw;
     }
+}
+
+EqmomCompactShapeState eqmom_pack_moments(const EqmomPopulationSchema& schema, double number,
+    std::span<const double> moles, const EqmomExpandedMoments& expanded)
+{
+    return eqmom_packing_detail::pack_preserving_segments(schema, number, moles, expanded, {});
 }
 
 EqmomCompactShapeState eqmom_initialize_monodisperse(

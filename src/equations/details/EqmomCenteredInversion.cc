@@ -16,6 +16,7 @@ using eqmom_coordinate_detail::EqmomSegmentCoordinate;
 using enum EqmomInversionStatus;
 using Sum = detail::CompensatedSum<double>;
 constexpr double roundoff = std::numeric_limits<double>::epsilon();
+constexpr double perturbed_atom_tolerance = 128 * roundoff;
 constexpr double quantum = std::numeric_limits<double>::denorm_min();
 constexpr std::array<std::array<int, 5>, 5> binomial{{{1}, {1, 1}, {1, 2, 1}, {1, 3, 3, 1}, {1, 4, 6, 4, 1}}};
 
@@ -972,13 +973,23 @@ EqmomSegmentInversion invert_centered(
     if (!(c.scale > 0) || !std::isfinite(c.scale) || !c.mean.finite() || !c.complement.finite() ||
         !c.beta_denominator.finite() || !std::ranges::all_of(c.y, &Value::finite))
         return reject(IllConditioned);
-    if (c.y[2].sign() < 0)
+    const int variance_sign = c.y[2].sign();
+    if (variance_sign < 0)
         return reject(InconsistentRank);
-    if (!c.y[2].sign())
+    if (variance_sign == 0)
     {
+        const double mean = local_mean(c, 0);
+        const auto atom = certify_centered(schema, r, input, {{mean, 0}, {1, 0}, 1, 0}, Dirac);
         if (c.y[3].sign() || c.y[4].sign())
-            return reject(IllConditioned);
-        const auto atom = certify_centered(schema, r, input, {{local_mean(c, 0), 0}, {1, 0}, 1, 0}, Dirac);
+        {
+            // At degenerate variance, a tiny error in a retained higher order
+            // can give the Hankel block a negative determinant. Require the
+            // interior atom to pass a stricter raw-order certificate here.
+            const auto within_atom_tolerance = [](double error) { return error <= perturbed_atom_tolerance; };
+            return mean > 0 && atom.valid() && std::ranges::all_of(atom.relative_moment_errors, within_atom_tolerance)
+                       ? atom
+                       : reject(IllConditioned);
+        }
         return atom.status == ReconstructionFailure ? reject(IllConditioned) : atom;
     }
     return invert_positive(schema, r, input, c, beta);

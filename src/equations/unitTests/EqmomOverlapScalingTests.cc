@@ -1,4 +1,8 @@
 #include "equations/EqmomPopulationEvents.hh"
+#include "equations/EqmomSourceMeasure.hh"
+#include "equations/details/EqmomSegmentCoordinate.hh"
+#include "equations/unitTests/EqmomOverlapReference.hh"
+#include "utils/CompensatedSum.hh"
 
 #include <gtest/gtest.h>
 
@@ -70,6 +74,39 @@ EqmomPopulationAdvance constant_kg_growth(
     return advance_eqmom_population(schema, state.species, state.population, batch);
 }
 
+double beta_band_transfer_kg(double delta)
+{
+    constexpr double lower = .75, upper = 1.;
+    constexpr double lower_kg = lower * lower * lower;
+    const auto survive = [](double root)
+    {
+        const double s = std::clamp((root - lower) / (upper - lower), 0., 1.);
+        return (1 - s) * (1 - s) * (1 + 2 * s);
+    };
+    const auto flux = [&](double u)
+    {
+        if (u == 1.)
+            return 0.;
+        const double post = std::cbrt(u * u * u + delta);
+        const double transfer_fraction = 1 - survive(post) / survive(u);
+        return 2 * (1 - u) * transfer_fraction * eqmom_test::analytic_crossing_mass(lower, upper, u, post);
+    };
+    const std::array cuts{std::cbrt(lower_kg - delta), lower, std::cbrt(1 - delta), upper};
+    detail::CompensatedSum<double> total;
+    for (std::size_t j = 1; j < cuts.size(); ++j)
+    {
+        constexpr unsigned panels = 8192;
+        const double a = cuts[j - 1], b = cuts[j], h = (b - a) / panels;
+        detail::CompensatedSum<double> sum;
+        sum += flux(a);
+        sum += flux(b);
+        for (unsigned i = 1; i < panels; ++i)
+            sum += (i % 2 == 0 ? 2. : 4.) * flux(std::fma(static_cast<double>(i), h, a));
+        total += h * sum.value() / 3;
+    }
+    return total.value();
+}
+
 TEST(EqmomOverlapTest, HardCutSecondaryRuleMissesAnalyticBetaTail)
 {
     const auto hard_cut = scaling_family(1.);
@@ -80,11 +117,9 @@ TEST(EqmomOverlapTest, HardCutSecondaryRuleMissesAnalyticBetaTail)
     {
         const double width = tail_widths[scale], preimage = 1. - width;
         const double delta = 1. - preimage * preimage * preimage;
-        // In t=1-u, the final kg integral is the integral of 2t[(1-t)^3+delta] on [0,width].
+        // Each bubble in the analytic hard tail crosses at 1 kg.
         const double reference_count = width * width;
-        const double reference_kg = reference_count * ((1. + delta) + width * (-2. + width * (1.5 - .4 * width)));
-        EXPECT_GT(reference_kg, reference_count);
-        EXPECT_LT(reference_kg, (1. + delta) * reference_count);
+        const double reference_kg = reference_count;
         deltas[scale] = delta;
         hard_reference_count[scale] = reference_count;
         RecordProperty("hard_reference_count_" + std::to_string(scale), ::testing::PrintToString(reference_count));
@@ -130,6 +165,9 @@ TEST(EqmomOverlapTest, HardCutSecondaryRuleMissesAnalyticBetaTail)
         const double overlap_lower_bound = (5. / 256.) * 1.5 * delta;
         EXPECT_GT(join.forward_count, overlap_lower_bound);
         EXPECT_GT(join.left_incidence.front(), join.forward_count * .421875);
+        EXPECT_LT(join.left_incidence.front(), join.forward_count);
+        const double band_reference_kg = beta_band_transfer_kg(delta);
+        EXPECT_NEAR(join.left_incidence.front(), band_reference_kg, 2e-9 * band_reference_kg);
         EXPECT_NEAR(
             smooth.endpoint->moments.segment(overlap, 1).front(), join.forward_count, 2e-9 * join.forward_count);
         overlap_count[scale] = join.forward_count;
@@ -145,6 +183,102 @@ TEST(EqmomOverlapTest, HardCutSecondaryRuleMissesAnalyticBetaTail)
     EXPECT_NEAR(overlap_exponent, 1., .15);
     RecordProperty("analytic_hard_cut_count_exponent", ::testing::PrintToString(analytic_exponent));
     RecordProperty("overlap_count_exponent", ::testing::PrintToString(overlap_exponent));
+}
+
+TEST(EqmomEndpointQuadratureTest, NegligibleSubnormalGammaTailDoesNotRejectItsParent)
+{
+    const auto schema = scaling_family(.75);
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 1};
+    constexpr auto gamma = EqmomKernelKind::ShiftedGamma;
+    constexpr EqmomPrimaryComponent component{0.99935442374138805, 0.78298055232181329, 0., 0.0012596647681215054};
+    constexpr double lo = 0.09804611339584525, hi = 0.10120889124732413;
+    const auto restricted = eqmom_restricted_moments(gamma, component, lo, hi);
+    EXPECT_DOUBLE_EQ(restricted[0], 1.0606601284919881e-319);
+    EXPECT_EQ(restricted[4], 2 * std::numeric_limits<double>::denorm_min());
+    EXPECT_TRUE(eqmom_source_detail::positive_rule(gamma, component, lo, hi, coordinate).empty());
+    eqmom_source_detail::PositiveRuleCache cache{0., std::numeric_limits<double>::infinity(), {}};
+    EXPECT_TRUE(eqmom_source_detail::cached_positive_rule(gamma, component, lo, hi, coordinate, cache).empty());
+
+    // The adjacent panel carries resolved orders and still passes the strict
+    // positive-rule certificates, including the cubic physical kg integral.
+    constexpr double neighbor_hi = .125;
+    const auto expected = eqmom_restricted_moments(gamma, component, hi, neighbor_hi);
+    ASSERT_TRUE(std::isnormal(expected.back()));
+    const auto nodes = eqmom_source_detail::cached_positive_rule(gamma, component, hi, neighbor_hi, coordinate, cache);
+    ASSERT_FALSE(nodes.empty());
+    std::array<detail::CompensatedSum<double>, 5> recovered;
+    detail::CompensatedSum<double> kg;
+    for (const auto& [local, weight] : nodes)
+    {
+        EXPECT_GT(local, hi);
+        EXPECT_LT(local, neighbor_hi);
+        EXPECT_GT(weight, 0.);
+        kg += weight * coordinate.local_to_physical_mass_kg(local);
+        double moment = weight;
+        for (auto& sum : recovered)
+        {
+            sum += moment;
+            moment *= local;
+        }
+    }
+    constexpr double mass_tolerance = 16 * std::numeric_limits<double>::epsilon();
+    EXPECT_NEAR(recovered[0].value() / expected[0], 1., mass_tolerance);
+    for (std::size_t k = 1; k < recovered.size(); ++k)
+        EXPECT_NEAR(recovered[k].value() / expected[k], 1., 32e-12 + mass_tolerance);
+    EXPECT_NEAR(kg.value() / coordinate.segment_mass_kg(expected), 1., mass_tolerance);
+}
+
+TEST(EqmomEndpointQuadratureTest, BoundsSubnormalGammaSubdivisionBeforeCaching)
+{
+    const auto schema = scaling_family(.75);
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 1};
+    constexpr auto gamma = EqmomKernelKind::ShiftedGamma;
+    constexpr double scale = 0x1p-10;
+    constexpr EqmomPrimaryComponent exponential{1., scale, 0., scale};
+    constexpr double lo = 730 * scale, hi = 731 * scale;
+    const auto restricted = eqmom_restricted_moments(gamma, exponential, lo, hi);
+    for (const double moment : restricted)
+        ASSERT_EQ(std::fpclassify(moment), FP_SUBNORMAL);
+    EXPECT_DOUBLE_EQ(restricted.front(), std::exp(-730.) - std::exp(-731.));
+
+    // There is one uncut work interval. A raw rule that finishes subdivision
+    // enters this cache before the final analytic and physical kg certificates.
+    eqmom_source_detail::PositiveRuleCache cache{lo, hi, {}};
+    const auto nodes = eqmom_source_detail::cached_positive_rule(gamma, exponential, lo, hi, coordinate, cache);
+    EXPECT_TRUE(nodes.empty());
+    EXPECT_TRUE(cache.panels.empty());
+}
+
+TEST(EqmomEndpointQuadratureTest, OccupiedSubnormalGammaStillRequiresARepresentableRule)
+{
+    const auto schema = scaling_family(.75);
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 1};
+    constexpr auto gamma = EqmomKernelKind::ShiftedGamma;
+    constexpr double lo = .015625, hi = .75;
+    constexpr EqmomPrimaryComponent resolved{0x1.8p-1023, .125, 0., .125};
+    const auto reference = eqmom_restricted_moments(gamma, resolved, lo, hi);
+    for (const double moment : reference)
+        ASSERT_EQ(std::fpclassify(moment), FP_SUBNORMAL);
+    const auto nodes = eqmom_source_detail::positive_rule(gamma, resolved, lo, hi, coordinate);
+    ASSERT_FALSE(nodes.empty());
+    detail::CompensatedSum<double> count;
+    for (const auto& node : nodes)
+        count += node.weight;
+    EXPECT_NEAR(count.value() / reference[0], 1., 16 * std::numeric_limits<double>::epsilon());
+
+    auto unresolved = resolved;
+    unresolved.weight = std::numeric_limits<double>::denorm_min();
+    EXPECT_EQ(eqmom_restricted_moments(gamma, unresolved, lo, hi)[0], unresolved.weight);
+    EXPECT_THROW(
+        (void) eqmom_source_detail::positive_rule(gamma, unresolved, lo, hi, coordinate), std::invalid_argument);
+
+    unresolved.local_mean = unresolved.width = 1.;
+    constexpr double infinity = std::numeric_limits<double>::infinity();
+    const auto zero_count = eqmom_restricted_moments(gamma, unresolved, 2., infinity);
+    EXPECT_EQ(zero_count[0], 0.);
+    EXPECT_GT(zero_count[4], 0.);
+    EXPECT_THROW(
+        (void) eqmom_source_detail::positive_rule(gamma, unresolved, 2., infinity, coordinate), std::invalid_argument);
 }
 } // namespace
 } // namespace SimpleFluid::Reacting
