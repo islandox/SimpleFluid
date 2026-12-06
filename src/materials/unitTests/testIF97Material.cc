@@ -9,7 +9,10 @@
 
 #include <gtest/gtest.h>
 
+#include <cmath>
 #include <limits>
+#include <stdexcept>
+#include <string_view>
 
 namespace
 {
@@ -29,6 +32,48 @@ TEST(IF97MaterialTest, ReferenceOptionsUsePhysicalWaterCoefficients)
     ASSERT_TRUE(options.thermal_conductivity);
     EXPECT_NEAR(*options.thermal_conductivity, 0.6065, 0.001);
     EXPECT_FALSE(options.density_feedback_enabled);
+}
+
+TEST(IF97MaterialTest, ReferenceOptionsValidateTemperatureBeforePressure)
+{
+    try
+    {
+        (void) SimpleFluid::if97_liquid_model_options(0.0, 0.0);
+        FAIL() << "An invalid temperature and pressure must be rejected.";
+    }
+    catch (const std::invalid_argument& error)
+    {
+        EXPECT_NE(std::string_view(error.what()).find("temperature [K]"), std::string_view::npos);
+    }
+}
+
+TEST(IF97MaterialTest, OptionsAndUpdaterAcceptSaturatedLiquidWithoutExpansion)
+{
+    namespace Water = SimpleFluid::IF97Water;
+    // The liquid interval above the region 1/3 boundary is too narrow for the expansion stencil.
+    const auto absolute_pressure = Water::saturation_pressure(623.150001);
+    const auto saturated = Water::saturation_at_pressure(absolute_pressure).liquid;
+    EXPECT_THROW(Water::liquid_thermal_expansion(saturated.temperature, absolute_pressure), std::out_of_range);
+
+    const auto options = SimpleFluid::if97_liquid_model_options(saturated.temperature, absolute_pressure);
+    EXPECT_DOUBLE_EQ(options.density, saturated.density);
+    EXPECT_FALSE(options.density_feedback_enabled);
+
+    const auto mesh = SimpleFluid::test::build_mesh<Pack>(SimpleFluid::test::make_two_hex_database());
+    Fields material(mesh, SimpleFluid::if97_liquid_model_options(298.15, 101325.0), {});
+    Fields::field_type temperature(mesh, saturated.temperature, "T"), pressure(mesh, 0.0, "p");
+    Context::velocity_field_type velocity(mesh, "U");
+    material.set_updater(SimpleFluid::make_if97_liquid_material_updater<Pack>(absolute_pressure));
+    material.update(Context{0.0, 0, *mesh, temperature, pressure, velocity});
+    EXPECT_DOUBLE_EQ(material.density.value(0), saturated.density);
+    EXPECT_DOUBLE_EQ(material.specific_heat_capacity.value(0), saturated.specific_heat_capacity);
+    EXPECT_DOUBLE_EQ(material.dynamic_viscosity.value(0), saturated.dynamic_viscosity);
+    EXPECT_DOUBLE_EQ(material.thermal_conductivity.value(0), saturated.thermal_conductivity);
+}
+
+TEST(IF97MaterialTest, ReferenceOptionsRejectCriticalTemperatureAtHighPressure)
+{
+    EXPECT_THROW(SimpleFluid::if97_liquid_model_options(647.096, 25.0e6), std::out_of_range);
 }
 
 TEST(IF97MaterialTest, UpdatesAllOwnedFieldsAtPrescribedAbsolutePressure)
@@ -73,7 +118,25 @@ TEST(IF97MaterialTest, InvalidLaterCellDoesNotPublishEarlierLocalValues)
     }
 }
 
-TEST(IF97MaterialTest, RejectsForeignMeshAndBadPressureWithoutRestrictingValidLowPressure)
+TEST(IF97MaterialTest, CompetingRowErrorsFollowOwnedOrder)
+{
+    const auto mesh = SimpleFluid::test::build_mesh<Pack>(SimpleFluid::test::make_two_hex_database());
+    Fields material(mesh, SimpleFluid::if97_liquid_model_options(298.15, 101325.0), {});
+    Fields::field_type temperature(mesh, 400.0, "T"), pressure(mesh, 0.0, "p");
+    Context::velocity_field_type velocity(mesh, "U");
+    const auto updater = SimpleFluid::make_if97_liquid_material_updater<Pack>(101325.0);
+    const Context context{0.0, 0, *mesh, temperature, pressure, velocity};
+    const auto invalid_temperature = std::numeric_limits<double>::quiet_NaN();
+
+    temperature.set_owned_value(1, invalid_temperature);
+    EXPECT_THROW(updater(context, material), std::out_of_range);
+
+    temperature.set_owned_value(0, invalid_temperature);
+    temperature.set_owned_value(1, 400.0);
+    EXPECT_THROW(updater(context, material), std::invalid_argument);
+}
+
+TEST(IF97MaterialTest, RejectsForeignMesh)
 {
     const auto mesh = SimpleFluid::test::build_mesh<Pack>(SimpleFluid::test::make_two_hex_database());
     const auto other = SimpleFluid::test::build_mesh<Pack>(SimpleFluid::test::make_two_hex_database());
@@ -82,11 +145,24 @@ TEST(IF97MaterialTest, RejectsForeignMeshAndBadPressureWithoutRestrictingValidLo
     Context::velocity_field_type velocity(other, "U");
     material.set_updater(SimpleFluid::make_if97_liquid_material_updater<Pack>(101325.0));
     EXPECT_ANY_THROW(material.update(Context{0.0, 0, *other, temperature, pressure, velocity}));
+}
+
+TEST(IF97MaterialTest, ChecksInclusivePressureRangeAtConstruction)
+{
+    constexpr double minimum = 611.213;
+    constexpr double maximum = 1.0e8;
     EXPECT_THROW(SimpleFluid::make_if97_liquid_material_updater<Pack>(0.0), std::invalid_argument);
     EXPECT_THROW(SimpleFluid::make_if97_liquid_material_updater<Pack>(std::numeric_limits<double>::quiet_NaN()),
         std::invalid_argument);
-    EXPECT_THROW(SimpleFluid::make_if97_liquid_material_updater<Pack>(100.0), std::out_of_range);
+    EXPECT_THROW(SimpleFluid::make_if97_liquid_material_updater<Pack>(std::numeric_limits<double>::infinity()),
+        std::invalid_argument);
+    EXPECT_THROW(SimpleFluid::make_if97_liquid_material_updater<Pack>(std::nextafter(minimum, 0.0)), std::out_of_range);
+    EXPECT_THROW(SimpleFluid::make_if97_liquid_material_updater<Pack>(
+                     std::nextafter(maximum, std::numeric_limits<double>::infinity())),
+        std::out_of_range);
+    EXPECT_NO_THROW(SimpleFluid::make_if97_liquid_material_updater<Pack>(minimum));
     EXPECT_NO_THROW(SimpleFluid::make_if97_liquid_material_updater<Pack>(1000.0));
+    EXPECT_NO_THROW(SimpleFluid::make_if97_liquid_material_updater<Pack>(maximum));
 }
 
 TEST(IF97MaterialTest, UpdatesNativeFieldsWithoutLegacyMeshConversion)
@@ -108,6 +184,29 @@ TEST(IF97MaterialTest, UpdatesNativeFieldsWithoutLegacyMeshConversion)
     EXPECT_DOUBLE_EQ(material.specific_heat_capacity.value(1), expected.specific_heat_capacity);
     EXPECT_DOUBLE_EQ(material.dynamic_viscosity.value(0), expected.dynamic_viscosity);
     EXPECT_DOUBLE_EQ(material.thermal_conductivity.value(1), expected.thermal_conductivity);
+}
+
+TEST(IF97MaterialTest, SameCallbackAcceptsSuccessiveMatchingMeshes)
+{
+    const auto small = SimpleFluid::test::build_mesh<Pack>(SimpleFluid::test::make_two_hex_database());
+    const auto large = SimpleFluid::test::build_mesh<Pack>(SimpleFluid::test::make_box_database(3, 1, 1, 0.25));
+    const auto updater = SimpleFluid::make_if97_liquid_material_updater<Pack>(101325.0);
+    const auto check = [&](const auto& mesh, const double kelvin)
+    {
+        Fields material(mesh, SimpleFluid::if97_liquid_model_options(298.15, 101325.0), {});
+        Fields::field_type temperature(mesh, kelvin, "T"), pressure(mesh, 0.0, "p");
+        Context::velocity_field_type velocity(mesh, "U");
+        updater(Context{0.0, 0, *mesh, temperature, pressure, velocity}, material);
+        const auto expected = SimpleFluid::IF97Water::liquid(kelvin, 101325.0);
+        const auto last = static_cast<Pack::local_ordinal_type>(mesh->num_owned_cells() - 1);
+        EXPECT_DOUBLE_EQ(material.density.value(last), expected.density);
+        EXPECT_DOUBLE_EQ(material.specific_heat_capacity.value(last), expected.specific_heat_capacity);
+        EXPECT_DOUBLE_EQ(material.dynamic_viscosity.value(last), expected.dynamic_viscosity);
+        EXPECT_DOUBLE_EQ(material.thermal_conductivity.value(last), expected.thermal_conductivity);
+    };
+    check(small, 310.0);
+    check(large, 350.0);
+    check(small, 330.0);
 }
 
 TEST(IF97MaterialTest, DistributedUpdateSynchronizesAndRejectsCollectively)
