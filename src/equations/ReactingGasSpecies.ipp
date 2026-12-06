@@ -1588,12 +1588,11 @@ void ReactingGasModel<Pack, MeshType>::advance_species_fields(Transport& transpo
                     d_bouss_receipts.resize(volumes.size());
             });
         namespace Eqmom = Reacting::eqmom_source_detail;
-        const auto* event_capability = eqmom ? d_options.eqmom->events.template target<Eqmom::PreparedEqmomEventsV1>()
-                                             : nullptr;
+        const auto [event_capability, admits_prepared] = Eqmom::inspect_prepared_eqmom(d_options);
         Eqmom::EqmomNodePreview* node = nullptr;
         if constexpr (std::same_as<Pack, DefaultTpetraTypes> && std::same_as<MeshType, MeshHandle<Pack>>)
             node = Eqmom::EqmomNodePreview::current(this);
-        const bool prepared = node && node->permits(Eqmom::admits_prepared_eqmom(d_options, event_capability));
+        const bool prepared = node && node->permits(admits_prepared);
 
         struct SourceJob
         {

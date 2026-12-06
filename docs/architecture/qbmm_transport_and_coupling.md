@@ -110,7 +110,10 @@ sleep-backed parent failure reduction. `threads` also assigns physical cores
 to the active owners on each node. The policy requires a matching prepared
 heat and chemistry package, its original EOS and mechanism identities, and
 MPI initialized on the calling thread with at least `MPI_THREAD_FUNNELED`.
-Unsupported packages use the original path.
+`bind_prepared_eqmom_callbacks` wraps the configured callbacks as a pair in
+the Solvers library, where their exact target types are also checked.
+Decorating either callback or replacing one with a member of a different
+pair selects ordinary execution.
 
 Set `SIMPLEFLUID_EQMOM_NODE_CORE_CAP` to the per-node physical core limit.
 For broader launcher bindings, `SIMPLEFLUID_EQMOM_NODE_CPUS` takes the
