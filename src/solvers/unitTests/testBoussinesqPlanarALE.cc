@@ -88,7 +88,8 @@ public:
 #ifdef HAVE_TEUCHOS_MPI
         int initialized = 0;
         MPI_Initialized(&initialized);
-        if (!initialized && std::getenv("SIMPLEFLUID_EQMOM_TEST_FUNNELED"))
+        // The prepared-preview test requires FUNNELED in serial and under mpiexec.
+        if (!initialized)
         {
             utils_test::configure_openmpi_local_test_backend();
             int level = MPI_THREAD_SINGLE;
@@ -4302,25 +4303,23 @@ TEST(ReactingSpeciesModelTest, PreparedPreviewPreservesPublicationOrderAndRollba
             {R::EqmomBetaBirthWidthBasis::FractionOfNearestEndpointDistance, .01}, donor));
         return result;
     };
-    const auto identity = std::make_shared<const int>(0);
-    const auto ordinary_source = options.species_source;
-    options.species_source = E::PreparedEqmomChemistryV1{identity,
-        [ordinary_source](const R::ReactionContext& context, double dt)
-        { return ordinary_source ? ordinary_source(context, dt) : R::ReactionSourceInput{}; }};
     Fault fault = Fault::None;
     std::optional<std::size_t> failed;
-    auto ordinary = [events, &fault](const R::ReactionContext& context, double dt, double, double)
+    std::size_t preparations = 0;
+    model->events = [events, &fault](const R::ReactionContext& context, double dt, double, double)
     { return events(context, dt, *context.environment.location->ownedCell, fault); };
 
-    model->events = E::PreparedEqmomEventsV1{ordinary,
-        [events, &fault](const R::ReactionContext& context) -> E::EqmomEvents
-        {
-            return [events, owned = *context.environment.location->ownedCell, fail = fault](
-                       const R::ReactionContext& stage, double dt, double, double)
-            { return events(stage, dt, owned, fail); };
-        },
-        options.liquid_thermodynamics, options.gas_thermodynamics, options.reaction_mechanism, identity,
-        [&](std::size_t owned) { failed = owned; }};
+    const auto prepare = [events, &fault, &preparations](const R::ReactionContext& context) -> E::EqmomEvents
+    {
+        ++preparations;
+        return [events, owned = *context.environment.location->ownedCell, fail = fault](
+                   const R::ReactionContext& stage, double dt, double, double)
+        { return events(stage, dt, owned, fail); };
+    };
+    auto independent_model = *model;
+    auto independent_options = options;
+    E::bind_prepared_eqmom_callbacks(independent_options, independent_model, prepare, {});
+    E::bind_prepared_eqmom_callbacks(options, *model, prepare, [&](std::size_t owned) { failed = owned; });
     options.eqmom = model;
 
     const auto* previous = std::getenv("SIMPLEFLUID_EQMOM_NODE_MODE");
@@ -4328,6 +4327,7 @@ TEST(ReactingSpeciesModelTest, PreparedPreviewPreservesPublicationOrderAndRollba
     setenv("SIMPLEFLUID_EQMOM_NODE_MODE", "off", 1);
     auto serial = TypedSpeciesSurface::make_with_settings(options, 60, 8, true);
     serial.coupling->step();
+    EXPECT_EQ(preparations, 0u);
     setenv("SIMPLEFLUID_EQMOM_NODE_MODE", "threads", 1);
     auto candidate = TypedSpeciesSurface::make_with_settings(options, 60, 8, true);
     auto& gas = *candidate.coupling->find_reacting_gas_model();
@@ -4366,6 +4366,8 @@ TEST(ReactingSpeciesModelTest, PreparedPreviewPreservesPublicationOrderAndRollba
     }
     fault = Fault::None;
     candidate.coupling->step();
+    if (candidate.mesh->num_owned_cells())
+        EXPECT_GT(preparations, 0u);
     const auto& reference = *serial.coupling->find_reacting_gas_model();
     EXPECT_EQ(gas.species_step_events(), reference.species_step_events());
     EXPECT_EQ(gas.species_subset_source_changes(), reference.species_subset_source_changes());
@@ -4380,6 +4382,27 @@ TEST(ReactingSpeciesModelTest, PreparedPreviewPreservesPublicationOrderAndRollba
         EXPECT_EQ(gas.population_ledgers()[owned].substeps, reference.population_ledgers()[owned].substeps);
         EXPECT_EQ(gas.thermal_source().value(cell), reference.thermal_source().value(cell));
     }
+
+    const auto expect_ordinary = [&](const SimpleFluid::ReactingGasOptions& settings)
+    {
+        const auto before = preparations;
+        auto trial = TypedSpeciesSurface::make_with_settings(settings, 60, 8, true);
+        trial.coupling->step();
+        EXPECT_EQ(preparations, before);
+        EXPECT_EQ(trial.coupling->find_reacting_gas_model()->species_step_events(), reference.species_step_events());
+    };
+    auto decorated = options;
+    auto decorated_model = std::make_shared<R::BoussinesqEqmomOptions>(*model);
+    decorated_model->events = [callback = model->events](
+                                  const R::ReactionContext& context, double dt, double density, double viscosity)
+    { return callback(context, dt, density, viscosity); };
+    decorated.eqmom = decorated_model;
+    expect_ordinary(decorated);
+
+    auto replaced_chemistry = options;
+    replaced_chemistry.species_source = std::move(independent_options.species_source);
+    expect_ordinary(replaced_chemistry);
+
     if (mode) setenv("SIMPLEFLUID_EQMOM_NODE_MODE", mode->c_str(), 1);
     else unsetenv("SIMPLEFLUID_EQMOM_NODE_MODE");
 }

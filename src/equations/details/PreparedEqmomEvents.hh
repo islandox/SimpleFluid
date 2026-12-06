@@ -1,48 +1,33 @@
 #pragma once
 
 #include "equations/BoussinesqEqmomOptions.hh"
-#include "equations/ReactionMechanism.hh"
 #include "equations/ReactingGasProperties.hh"
-#include "materials/MixtureThermodynamics.hh"
+#include "utils/export_helper.hh"
 
 namespace SimpleFluid::Reacting::eqmom_source_detail
 {
-// Host and Solvers must recognize this exact versioned target. A decorated
-// callback or a replaced package member selects the ordinary execution path.
 using EqmomEvents = decltype(BoussinesqEqmomOptions::events);
+using PrepareEqmomEvents = std::function<EqmomEvents(const ReactionContext&)>;
 
-struct PreparedEqmomChemistryV1
+// Wrap the configured callbacks in Solvers so their exact target types can
+// be recognized there. Replacing or decorating either callback disables admission.
+SIMPLEFLUID_EQUATIONS_EXPORT void bind_prepared_eqmom_callbacks(
+    ReactingGasOptions& options, BoussinesqEqmomOptions& eqmom, PrepareEqmomEvents prepare,
+    std::function<void(std::size_t)> report_failure);
+
+struct PreparedEqmomEvents
 {
-    std::shared_ptr<const void> identity;
-    std::function<ReactionSourceInput(const ReactionContext&, double)> source;
-
-    ReactionSourceInput operator()(const ReactionContext& context, double dt) const
-    {
-        return source(context, dt);
-    }
-};
-
-struct PreparedEqmomEventsV1
-{
-    EqmomEvents legacy;
-    std::function<EqmomEvents(const ReactionContext&)> prepare;
-    std::shared_ptr<const MixtureThermodynamics> liquid, gas;
-    std::shared_ptr<const ReactionMechanism> mechanism;
-    std::shared_ptr<const void> chemistry_identity;
+    PrepareEqmomEvents prepare;
+    std::shared_ptr<const MixtureThermodynamics> liquid;
     std::function<void(std::size_t)> report_failure;
-
-    EqmomEventBatch operator()(const ReactionContext& context, double dt, double density, double viscosity) const
-    {
-        return legacy(context, dt, density, viscosity);
-    }
 };
-inline bool admits_prepared_eqmom(
-    const ReactingGasOptions& options, const PreparedEqmomEventsV1* events)
+
+struct PreparedEqmomAdmission
 {
-    const auto* chemistry = options.species_source.target<PreparedEqmomChemistryV1>();
-    return events && chemistry && !options.bouss_reference && events->chemistry_identity &&
-           events->chemistry_identity == chemistry->identity && events->mechanism == options.reaction_mechanism &&
-           events->liquid && events->liquid == options.liquid_thermodynamics &&
-           events->gas == options.gas_thermodynamics && events->prepare;
-}
+    const PreparedEqmomEvents* events = nullptr;
+    bool admitted = false;
+};
+
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL PreparedEqmomAdmission inspect_prepared_eqmom(
+    const ReactingGasOptions& options);
 } // namespace SimpleFluid::Reacting::eqmom_source_detail

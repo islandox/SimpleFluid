@@ -1088,6 +1088,11 @@ set(simplefluid_eqmom_solver_public_symbol_budget 7)
 set(simplefluid_bouss_eqmom_public_symbol_budget 1)
 simplefluid_require_reacting_api(
     "^SimpleFluid::ReactingGasModel<.*>[ ]*::eqmom_shapes[(][)] const$" 1)
+# Solvers constructs and identifies both prepared callback targets in its own DSO.
+set(eqmom_event_callback
+    "${simplefluid_stage3_std}function<${eqmom_ns}EqmomEventBatch [(]${eqmom_ns}ReactionContext const&, double, double, double[)]>")
+simplefluid_require_reacting_api(
+    "^${eqmom_ns}eqmom_source_detail::bind_prepared_eqmom_callbacks[(]SimpleFluid::ReactingGasOptions&, ${eqmom_ns}BoussinesqEqmomOptions&, ${simplefluid_stage3_std}function<${eqmom_event_callback}[ ]*[(]${eqmom_ns}ReactionContext const&[)]>, ${simplefluid_stage3_std}function<void [(](unsigned int|unsigned long|unsigned long long)[)]>[)]$" 1)
 set(eqmom_solver_state "${eqmom_ns}EqmomSolverState")
 set(eqmom_solver_options "${eqmom_ns}EqmomSolverOptions")
 set(eqmom_restart_binding "${eqmom_ns}EqmomRestartBinding")
