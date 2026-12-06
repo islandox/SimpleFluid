@@ -18,6 +18,8 @@ namespace SimpleFluid::Reacting
 namespace
 {
 using namespace detail::binary64;
+using reference_volume_detail::capacity_shift;
+using reference_volume_detail::volume_margin;
 using Key = std::tuple<SpeciesId, SpeciesPhase, std::string>;
 void require(bool value, const char* message)
 {
@@ -101,14 +103,6 @@ double bounded_quotient(const Sum& numerator, double divisor, double bound, int 
     return amount;
 }
 
-int capacity_shift(double volume, double fraction)
-{
-    if (fraction == 0 || volume * fraction >= 0x1p-968)
-        return 0;
-    // Preserve both terms of a small product before testing its strict sign.
-    return -(std::ilogb(volume) + std::ilogb(fraction));
-}
-
 bool gas(SpeciesPhase phase)
 {
     return phase == SpeciesPhase::Dispersed || phase == SpeciesPhase::Resolved;
@@ -171,86 +165,6 @@ void validate_raw_stock(const ReactionAdvance& advance)
             "Bouss raw post-chemistry stock does not project to its actual state.");
     }
 }
-Sum volume_margin(const SpeciesCatalog& catalog, const BoussReferenceVolume& volumes, const CellSpeciesState& state,
-    const Sum& capacity, int shift, const std::vector<RawAmount>* raw = nullptr)
-{
-    Sum margin = capacity;
-    // A full normal-range capacity can still be crossed by a separate
-    // represented species stock whose occupied-volume product loses its
-    // residual below binary64. Lift such products before testing the sign.
-    constexpr int subnormal_shift = std::numeric_limits<double>::max_exponent - 2;
-    Sum subnormal_balance;
-    bool unresolved_debit = false;
-    const auto append = [&](double amount, double molarVolume)
-    {
-        if (shift == 0 && amount != 0 && molarVolume > 0 && std::abs(amount * molarVolume) < 0x1p-968)
-        {
-            Sum term;
-            append_scaled_product(term, -amount, molarVolume, subnormal_shift);
-            unresolved_debit |= amount > 0 && term.value() == 0;
-            subnormal_balance.append(term);
-        }
-        else
-            append_scaled_product(margin, -amount, molarVolume, shift);
-    };
-    const std::size_t count = catalog.species().size();
-    const auto withdraw = [&](std::size_t species, std::size_t slot, double amount)
-    {
-        const double molarVolume = volumes.gasMolarVolumes[species];
-        if (raw)
-        {
-            const auto stock = storage_sum(raw->at(slot));
-            // Recenter before scaling so a canceled high part cannot overflow.
-            const double center = stock.value();
-            auto low = stock;
-            low += -center;
-            append(center, molarVolume);
-            append(low.value(), molarVolume);
-            return center > 0 && molarVolume > 0;
-        }
-        append(amount, molarVolume);
-        return amount > 0 && molarVolume > 0;
-    };
-    bool occupied = false;
-    for (std::size_t s = 0; s < count; ++s)
-    {
-        const auto id = catalog.species()[s].id;
-        for (const auto phase : {SpeciesPhase::Resolved, SpeciesPhase::Dispersed})
-            occupied |= withdraw(s, static_cast<std::size_t>(phase) * count + s, state.amount(catalog, id, phase));
-        for (std::size_t p = 0; p < state.dispersedPopulations.size(); ++p)
-            occupied |= withdraw(s, state.amounts.size() + p * count + s, state.dispersedPopulations[p].amounts[s]);
-    }
-    if (subnormal_balance.value() != 0 || unresolved_debit)
-    {
-        const double center = margin.value();
-        const double scaled = std::scalbn(center, subnormal_shift);
-        if (std::isfinite(scaled))
-        {
-            margin += -center;
-            subnormal_balance += scaled;
-            subnormal_balance += std::scalbn(margin.value(), subnormal_shift);
-            const double checked = subnormal_balance.value();
-            double amount = std::scalbn(checked, -subnormal_shift);
-            if (amount == 0 && (checked < 0 || (checked == 0 && unresolved_debit)))
-                amount = -std::numeric_limits<double>::denorm_min();
-            else if (amount > 0 && std::scalbn(amount, subnormal_shift) > checked)
-                amount = std::nextafter(amount, 0.);
-            margin = {};
-            if (std::isnormal(amount))
-                for (const double part : subnormal_balance.components())
-                    margin += std::scalbn(part, -subnormal_shift);
-            else
-                margin += amount;
-        }
-        else
-            for (const double part : subnormal_balance.components())
-                margin += std::scalbn(part, -subnormal_shift);
-    }
-    if (capacity.value() == 0 && occupied && margin.value() == 0)
-        margin += -std::numeric_limits<double>::denorm_min();
-    return margin;
-}
-
 Sum free_volume(const SpeciesCatalog& catalog, const BoussReferenceVolume& volumes, const CellSpeciesState& state,
     const Sum& capacity, int shift)
 {
@@ -483,18 +397,9 @@ std::uint64_t bouss_configuration_signature(const BoussReferenceVolume& volumes,
 void validate_bouss_reference(const ReactionMechanism& mechanism, const BoussReferenceVolume& volumes)
 {
     const auto& catalog = mechanism.catalog();
-    require(mechanism.energy_convention() == EnergyConvention::SensibleEnergy && !volumes.identity.empty() &&
-                volumes.revision > 0 && volumes.schemaFingerprint == catalog.fingerprint() &&
-                positive(volumes.liquidDensity) && positive(volumes.thermalDensity) && positive(volumes.heatCapacity) &&
-                volumes.gasMolarVolumes.size() == catalog.species().size(),
+    require(mechanism.energy_convention() == EnergyConvention::SensibleEnergy,
         "Bouss reference-volume/scalar-energy binding is invalid.");
-    for (std::size_t s = 0; s < catalog.species().size(); ++s)
-    {
-        const auto id = catalog.species()[s].id;
-        const bool allowed = catalog.allows(id, SpeciesPhase::Resolved) || catalog.allows(id, SpeciesPhase::Dispersed);
-        require(allowed ? positive(volumes.gasMolarVolumes[s]) : volumes.gasMolarVolumes[s] == 0,
-            "Supply an explicit positive molar volume exactly for gas-capable catalog species.");
-    }
+    reference_volume_detail::validate_binding(catalog, volumes);
 }
 void validate_bouss_sources(
     const ReactionMechanism& mechanism, const BoussReferenceVolume& volumes, const BoussCoordinatedSources& sources)
@@ -533,36 +438,12 @@ void validate_bouss_sources(
 double bouss_gas_volume(
     const SpeciesCatalog& catalog, const BoussReferenceVolume& volumes, const CellSpeciesState& state)
 {
-    state.validate(catalog);
-    require(volumes.schemaFingerprint == catalog.fingerprint() &&
-                volumes.gasMolarVolumes.size() == catalog.species().size() && positive(volumes.liquidDensity),
-        "Bouss volume query uses a foreign or malformed reference binding.");
-    Sum value;
-    for (std::size_t s = 0; s < catalog.species().size(); ++s)
-    {
-        const auto id = catalog.species()[s].id;
-        const double molarVolume = volumes.gasMolarVolumes[s];
-        append_product(value, state.amount(catalog, id, SpeciesPhase::Resolved), molarVolume);
-        // Avoid aggregating a rounded total across independently retained named bins.
-        append_product(value, state.amount(catalog, id, SpeciesPhase::Dispersed), molarVolume);
-        for (const auto& p : state.dispersedPopulations)
-            append_product(value, p.amounts[s], molarVolume);
-    }
-    return narrow(value.value());
+    return reference_volume_detail::gas_volume(catalog, volumes, state);
 }
 double bouss_liquid_volume(
     const SpeciesCatalog& catalog, const BoussReferenceVolume& volumes, const CellSpeciesState& state)
 {
-    state.validate(catalog);
-    require(volumes.schemaFingerprint == catalog.fingerprint() &&
-                volumes.gasMolarVolumes.size() == catalog.species().size() && positive(volumes.liquidDensity),
-        "Bouss volume query uses a foreign or malformed reference binding.");
-    Sum value;
-    for (const auto& species : catalog.species())
-        for (const auto phase : {SpeciesPhase::Liquid, SpeciesPhase::Dissolved})
-            value.append(
-                product_terms({state.amount(catalog, species.id, phase), species.molarMass}, volumes.liquidDensity));
-    return narrow(value.value());
+    return reference_volume_detail::liquid_volume(catalog, volumes, state);
 }
 BubbleGasPhysics::MultispeciesPopulationResult advance_bouss_population_exchange(const SpeciesCatalog& catalog,
     const BoussReferenceVolume& volumes, const CellSpeciesState& initial,

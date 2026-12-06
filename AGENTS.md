@@ -33,7 +33,7 @@ Tpetra, and MPI. Google Test supplies unit tests.
 | `src/MoM`, `src/MoM/quadratures` | QBMM/EQMOM populations and the quadrature, inversion, and measure core |
 | `src/equations` | Equation specifications, physical closures, and ALE boundary and continuity models |
 | `src/solvers` | Equation assembly, linear and nonlinear solves, time integration, and coupled transactions |
-| `src/materials` | Material interfaces and optional water properties |
+| `src/materials` | Host-independent thermophysical laws and species state, material interfaces, and optional water properties |
 | `src/*/unitTests` | Component tests and their CMake registration |
 | `src/examples`, `src/benchmarks` | Applications, verification workloads, and benchmarks |
 | `cmake` | Shared build, dependency, testing, and ABI policy |
@@ -51,6 +51,11 @@ fragments and relative includes. Generic
 equation descriptions live in `equations/Equation.hh`. Assembly and the
 problem registry are entered through `solvers/AssembledEquation.hh` and
 `solvers/Problem.hh`.
+
+Production materials depend on foundational data and utilities. Use
+`SimpleFluid::Materials` for the lightweight material interface and
+`SimpleFluid::MaterialEOS` for compiled thermophysical contracts. The IF97
+field adapter lives in `equations/IF97Material.hh`.
 
 ## Build and focused tests
 

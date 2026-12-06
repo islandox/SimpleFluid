@@ -4,15 +4,15 @@ This contract defines the pure quadrature-moment arithmetic, local constructive 
 
 ## Source Alignment and Module Boundaries
 
-Moment representations, inversion, quadrature, restricted source measures, and Beta reduction live in `src/MoM/quadratures`. Population schemas, events, characteristics, join transfers, and thermal and constitutive adapters live in `src/MoM`. The numerical kernels use shared species and caloric contracts. The private node dispatcher uses MPI/Teuchos, while the Boussinesq options, geometry, reduction, and prepared-event bridge stay in `src/equations` with their model-facing preview task. See [the preview boundary](qbmm_transport_and_coupling.md#shared-node-eqmom-source-previews).
+Moment representations, inversion, quadrature, restricted source measures, and Beta reduction live in `src/MoM/quadratures`. Population schemas, events, characteristics, join transfers, and thermal and constitutive adapters live in `src/MoM`. The numerical kernels consume species, caloric, partial enthalpy, and surface-tension contracts from `src/materials`. The private node dispatcher uses MPI/Teuchos. The Boussinesq options, geometry, reduction, and prepared-event bridge belong to their model-facing preview task in `src/equations`. See [the preview boundary](qbmm_transport_and_coupling.md#shared-node-eqmom-source-previews).
 
 `SIMPLEFLUID_MOM_SOURCES` compiles into the `SimpleFluidSolvers` DSO. MoM retains the `SimpleFluid::Reacting` namespace and `SIMPLEFLUID_EQUATIONS_EXPORT` visibility. Consumers can link through `SimpleFluid::MoM` or the existing `SimpleFluid::Equations` target.
 
 | Source Contract | QBMM / EQMOM Binding |
 | --- | --- |
-| [`ReactionMechanism.hh`](../../src/equations/ReactionMechanism.hh) | `SpeciesId` (32-bit unsigned) indexed via `SpeciesCatalog::index(id)` in catalog order; 64-bit fingerprint binds revision, ordered IDs, names, molar masses, elements, and allowed phases. |
+| [`SpeciesState.hh`](../../src/materials/SpeciesState.hh) | `SpeciesId` (32-bit unsigned) indexed via `SpeciesCatalog::index(id)` in catalog order. The 64-bit fingerprint binds revision, ordered IDs, names, molar masses, elements, and allowed phases. |
 | `CellSpeciesState` / `SpeciesPopulationState` | Phase-major `amounts`; bind the named `dispersedPopulations[i].amounts` row by string `id` (`phase_amount()` aggregates multiple stocks and is unsuitable). |
-| [`ReactingThermodynamics.hh`](../../src/equations/ReactingThermodynamics.hh) | `PhaseThermalState::moles` is the native phase stock; `MixtureThermodynamics::evaluate(T, p, mole_fractions)` supplies gas specific volume while the host owns occupancy, energy, and work. |
+| [`PhaseThermodynamics.hh`](../../src/materials/PhaseThermodynamics.hh), [`MixtureThermodynamics.hh`](../../src/materials/MixtureThermodynamics.hh) | `PhaseThermalState::moles` is the native phase stock. `MixtureThermodynamics::evaluate(T, p, mole_fractions)` supplies gas specific volume while the host owns occupancy, energy, and work. |
 | [`BubblePopulationKinetics.hh`](../../src/equations/BubblePopulationKinetics.hh) | `SimpleFluid::BubbleGasPhysics` count/material packets have no higher moments; legacy `MolarPivotGrid` converts explicitly via fixed-composition molar mass. |
 | [`LowMachMixtureSolver.hh`](../../src/solvers/LowMachMixtureSolver.hh) | `Options::phase_roles` is EOS-indexed (`PhaseRole::DispersedGas`, unique nonempty identity matching population name); only dispersed roles engage `CellState::phase_numbers[p]`. |
 | [`ReactingMixtureCoupler.hh`](../../src/solvers/ReactingMixtureCoupler.hh) | `MixturePhaseBinding` maps each bound family uniquely to one dispersed EOS phase (including on empty owners); liquid binds both `Liquid` and `Dissolved`. |

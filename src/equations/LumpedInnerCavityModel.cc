@@ -2,6 +2,7 @@
 
 #include "equations/GrayDiffuseEnclosure.hh"
 #include "equations/ConvectionBoundary.hh"
+#include "materials/GasInventoryProperties.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -45,18 +46,20 @@ real_t saturation(const LumpedInnerCavityOptions& o, real_t temperature)
 
 real_t vapor_enthalpy(const LumpedInnerCavityOptions& o, real_t temperature)
 {
-    return finite(o.reference_latent_heat + o.vapor_cp * (temperature - o.reference_temperature));
+    return gas_inventory_detail::moist_air_vapor_enthalpy(
+        temperature, o.reference_temperature, o.reference_latent_heat, o.vapor_cp);
 }
 
 real_t liquid_enthalpy(const LumpedInnerCavityOptions& o, real_t temperature)
 {
-    return finite(o.liquid_cp * (temperature - o.reference_temperature));
+    return gas_inventory_detail::moist_air_liquid_enthalpy(temperature, o.reference_temperature, o.liquid_cp);
 }
 
 real_t energy(const LumpedInnerCavityOptions& o, real_t temperature, real_t mass)
 {
-    return finite(o.dry_air_mass * (o.dry_air_cp - o.dry_air_gas_constant) * (temperature - o.reference_temperature) +
-                  mass * (vapor_enthalpy(o, temperature) - o.vapor_gas_constant * temperature));
+    return gas_inventory_detail::moist_air_internal_energy(temperature, o.reference_temperature,
+        o.reference_latent_heat, o.dry_air_mass, mass, o.dry_air_cp, o.vapor_cp, o.dry_air_gas_constant,
+        o.vapor_gas_constant);
 }
 
 void validate_state(const LumpedInnerCavityOptions& o, const LumpedInnerCavityState& state)
@@ -66,9 +69,10 @@ void validate_state(const LumpedInnerCavityOptions& o, const LumpedInnerCavitySt
     if (state.temperature < o.minimum_temperature || state.temperature > o.maximum_temperature)
         throw std::out_of_range("Lumped inner cavity air temperature is outside its configured bracket.");
     const auto mass = finite(o.dry_air_mass * state.humidity_ratio);
-    const auto vapor_pressure = finite(mass * o.vapor_gas_constant * state.temperature / o.volume);
-    positive((o.dry_air_mass * o.dry_air_gas_constant + mass * o.vapor_gas_constant) * state.temperature / o.volume,
-        "absolute pressure");
+    const auto vapor_pressure = finite(
+        gas_inventory_detail::ideal_gas_partial_pressure(mass, o.vapor_gas_constant, state.temperature, o.volume));
+    positive(gas_inventory_detail::moist_air_pressure(o.dry_air_mass, o.dry_air_gas_constant, mass,
+        o.vapor_gas_constant, state.temperature, o.volume), "absolute pressure");
     finite(vapor_pressure / saturation(o, state.temperature));
     energy(o, state.temperature, mass);
 }
@@ -151,7 +155,8 @@ LumpedInnerCavityExchange exchange(const LumpedInnerCavityOptions& o, real_t tem
     std::span<const cavity_detail::SurfaceSample> surfaces, const std::vector<PreparedSurface>& prepared)
 {
     LumpedInnerCavityExchange result;
-    const auto pv = finite(mass * o.vapor_gas_constant * temperature / o.volume);
+    const auto pv =
+        finite(gas_inventory_detail::ideal_gas_partial_pressure(mass, o.vapor_gas_constant, temperature, o.volume));
     for (std::size_t i = 0; i < surfaces.size(); ++i)
     {
         const auto& p = prepared[i];
@@ -246,12 +251,13 @@ real_t LumpedInnerCavityModel::vapor_mass() const
 }
 real_t LumpedInnerCavityModel::vapor_pressure() const
 {
-    return vapor_mass() * d_options.vapor_gas_constant * d_state.temperature / d_options.volume;
+    return gas_inventory_detail::ideal_gas_partial_pressure(
+        vapor_mass(), d_options.vapor_gas_constant, d_state.temperature, d_options.volume);
 }
 real_t LumpedInnerCavityModel::pressure() const
 {
-    return (d_options.dry_air_mass * d_options.dry_air_gas_constant + vapor_mass() * d_options.vapor_gas_constant) *
-           d_state.temperature / d_options.volume;
+    return gas_inventory_detail::moist_air_pressure(d_options.dry_air_mass, d_options.dry_air_gas_constant,
+        vapor_mass(), d_options.vapor_gas_constant, d_state.temperature, d_options.volume);
 }
 real_t LumpedInnerCavityModel::relative_humidity() const
 {

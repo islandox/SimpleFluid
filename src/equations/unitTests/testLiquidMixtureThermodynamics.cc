@@ -1,7 +1,7 @@
 /** @file testLiquidMixtureThermodynamics.cc
  * @brief Independent caloric/EOS identities and declared-domain rejection through the shared mixture API.
  */
-#include "equations/ReactingThermodynamics.hh"
+#include "materials/MixtureThermodynamics.hh"
 #include <array>
 #include <cmath>
 #include <gtest/gtest.h>

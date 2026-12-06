@@ -1,7 +1,7 @@
 /** Pressure-conditioned local interphase thermal recovery and conservative receipts. */
 #include "MoM/QbmmCapillaryThermodynamics.hh"
 #include "equations/details/PressureConditionedThermalResolution.hh"
-#include "equations/details/ThermalArithmetic.hh"
+#include "materials/details/ThermalArithmetic.hh"
 #include <algorithm>
 #include <array>
 #include <cmath>

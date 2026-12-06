@@ -14,6 +14,7 @@ include("${PROJECT_SOURCE_DIR}/cmake/Testing.cmake")
 simplefluid_add_precompiled_headers()
 
 add_subdirectory(dataclass)
+add_subdirectory(materials)
 add_subdirectory(io)
 add_subdirectory(parallel)
 add_subdirectory(geometry)
@@ -30,7 +31,6 @@ simplefluid_add_abi_tests()
 # Preserve the original target as an umbrella for downstream users.
 add_library(SimpleFluid INTERFACE)
 add_library(SimpleFluid::SimpleFluid ALIAS SimpleFluid)
-add_subdirectory(materials)
 target_link_libraries(SimpleFluid INTERFACE SimpleFluidSolvers SimpleFluidMaterials)
 
 if(SIMPLEFLUID_ENABLE_IF97)
