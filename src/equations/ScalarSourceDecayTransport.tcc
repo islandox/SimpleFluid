@@ -5,11 +5,79 @@
 #pragma once
 
 #include "geometry/MeshConcepts.hh"
-#include "FVM/TransportSystemFactory.hh"
 #include "equations/ScalarSourceDecayTransport.hh"
 
 namespace SimpleFluid
 {
+
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+ScalarSourceDecayTransport<Pack, MeshType>::ScalarSourceDecayTransport(
+    SP<const mesh_type> mesh, ScalarSourceDecayOptions options)
+    : d_mesh(std::move(mesh))
+{
+    if (!d_mesh)
+        throw std::invalid_argument("ScalarSourceDecayTransport requires a non-null mesh.");
+    configure(options);
+}
+
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+auto ScalarSourceDecayTransport<Pack, MeshType>::snapshot() const -> StateSnapshot
+{
+    StateSnapshot saved;
+    saved.owner = this;
+    saved.configuration = d_snapshot_configuration;
+    saved.epoch = mesh_geometry_epoch(*d_mesh);
+    const std::array groups{&d_fields, &d_inventories, &d_sources};
+    for (size_t kind = 0; kind < groups.size(); ++kind)
+    {
+        for (const auto& field : *groups[kind])
+        {
+            auto& values = saved.values[kind].emplace_back();
+            values.reserve(d_mesh->num_owned_cells());
+            for (size_t owned = 0; owned < d_mesh->num_owned_cells(); ++owned)
+                values.push_back(field->value(static_cast<local_ordinal_type>(owned)));
+        }
+    }
+    saved.diagnostics = d_last_inventory_diagnostics;
+    saved.inventory_initialized = d_inventory_initialized;
+    return saved;
+}
+
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+void ScalarSourceDecayTransport<Pack, MeshType>::restore(const StateSnapshot& saved)
+{
+    if (global_max(saved.owner != this || saved.configuration != d_snapshot_configuration ||
+                   saved.epoch != mesh_geometry_epoch(*d_mesh)) != 0)
+        throw std::invalid_argument("Scalar group snapshot is foreign or stale.");
+
+    const std::array groups{&d_fields, &d_inventories, &d_sources};
+    for (size_t kind = 0; kind < groups.size(); ++kind)
+    {
+        for (size_t group = 0; group < groups[kind]->size(); ++group)
+        {
+            auto& field = *groups[kind]->at(group);
+            for (size_t owned = 0; owned < d_mesh->num_owned_cells(); ++owned)
+                field.set_owned_value(static_cast<local_ordinal_type>(owned), saved.values[kind][group][owned]);
+            field.sync_ghosts();
+        }
+    }
+    d_last_inventory_diagnostics = saved.diagnostics;
+    d_inventory_initialized = saved.inventory_initialized;
+    ++d_restore_generation;
+}
+
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+ScalarSourceDecayTransport<Pack, MeshType>::GroupCandidate::GroupCandidate(const SP<const mesh_type>& mesh)
+    : concentration(mesh, "scalar_group_trial_concentration"), inventory(mesh, "scalar_group_trial_inventory"),
+      source(mesh, "scalar_group_trial_source")
+{
+}
+
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+ScalarSourceDecayTransport<Pack, MeshType>::TransportWeights::TransportWeights(const SP<const mesh_type>& mesh)
+    : liquid_fraction(mesh, "scalar_group_liquid_weight"), diffusivity(mesh, "scalar_group_diffusion_weight")
+{
+}
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
 void ScalarSourceDecayTransport<Pack, MeshType>::configure(const ScalarSourceDecayOptions& options)
@@ -76,17 +144,17 @@ void ScalarSourceDecayTransport<Pack, MeshType>::initialize_inventory(const fiel
 }
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
-void ScalarSourceDecayTransport<Pack, MeshType>::advance(
+bool ScalarSourceDecayTransport<Pack, MeshType>::prepare_step(
     scalar_type time_step,
     const field_type& alpha_l,
     const field_type* additional_source,
-    const face_flux_field_type* liquid_face_flux)
+    const face_flux_field_type* liquid_face_flux) const
 {
     validate_collective_advance_selection(
         time_step, additional_source, liquid_face_flux);
     if (!enabled())
     {
-        return;
+        return false;
     }
     int local_invalid_input =
         !std::isfinite(time_step) || time_step <= scalar_type{}
@@ -102,6 +170,15 @@ void ScalarSourceDecayTransport<Pack, MeshType>::advance(
             "Scalar group update requires a positive finite time step and "
             "fields on the model mesh.");
     }
+    const auto aliases_output = [&](const field_type* input)
+    {
+        const auto is_input = [input](const auto& output) { return output.get() == input; };
+        return input != nullptr &&
+               (std::ranges::any_of(d_fields, is_input) || std::ranges::any_of(d_inventories, is_input) ||
+                   std::ranges::any_of(d_sources, is_input));
+    };
+    if (global_max(aliases_output(&alpha_l) || aliases_output(additional_source)) != 0)
+        throw std::invalid_argument("Scalar group inputs cannot alias accepted outputs.");
     validate_liquid_fraction_field(alpha_l);
     int local_invalid_source = 0;
     if (additional_source != nullptr)
@@ -155,101 +232,82 @@ void ScalarSourceDecayTransport<Pack, MeshType>::advance(
             "Scalar group inventories, sources, additional source, and liquid "
             "fluxes must be finite and non-negative where applicable.");
     }
-    if (!d_inventory_initialized)
-    {
-        initialize_inventory(alpha_l);
-    }
+    return true;
+}
 
-    std::vector<scalar_type> reaction_inventory_reference(
-        d_fields.size());
-    for (size_t group = 0; group < d_fields.size(); ++group)
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+void ScalarSourceDecayTransport<Pack, MeshType>::evaluate_reaction(size_t group, scalar_type time_step,
+    const field_type& alpha_l, const field_type* additional_source, GroupCandidate& candidate) const
+{
+    auto& diagnostics = candidate.diagnostics;
+    diagnostics = {};
+    const auto lambda = d_decay_constants[group];
+    scalar_type local_inventory_before{};
+    scalar_type local_source_added{};
+    scalar_type local_decay_removed{};
+    scalar_type local_reaction_inventory_reference{};
+    scalar_type local_positivity_adjustment{};
+    for (size_t owned = 0;
+         owned < d_mesh->num_owned_cells();
+         ++owned)
     {
-        auto& inventory = *d_inventories[group];
-        auto& source_field = *d_sources[group];
-        auto& diagnostics = d_last_inventory_diagnostics[group];
-        diagnostics = {};
-        const auto lambda = d_decay_constants[group];
-        scalar_type local_inventory_before{};
-        scalar_type local_source_added{};
-        scalar_type local_decay_removed{};
-        scalar_type local_reaction_inventory_reference{};
-        scalar_type local_positivity_adjustment{};
-        for (size_t owned = 0;
-             owned < d_mesh->num_owned_cells();
-             ++owned)
+        const auto cell_lid =
+            static_cast<local_ordinal_type>(owned);
+        const auto source =
+            d_source_terms[group]
+          + (additional_source ? additional_source->value(cell_lid) : scalar_type{});
+        const auto old_inventory = d_inventory_initialized
+            ? d_inventories[group]->value(cell_lid)
+            : checked_liquid_fraction(alpha_l.value(cell_lid)) * d_fields[group]->value(cell_lid);
+        const auto volume = d_mesh->cell_volume(cell_lid);
+        scalar_type new_inventory{};
+        scalar_type source_added{};
+        scalar_type decay_removed{};
+        if (lambda > scalar_type{})
         {
-            const auto cell_lid =
-                static_cast<local_ordinal_type>(owned);
-            const auto source =
-                d_source_terms[group]
-              + (additional_source ? additional_source->value(cell_lid) : scalar_type{});
-            const auto old_inventory = inventory.value(cell_lid);
-            const auto volume = d_mesh->cell_volume(cell_lid);
-            scalar_type new_inventory{};
-            scalar_type source_added{};
-            scalar_type decay_removed{};
-            if (lambda > scalar_type{})
+            const auto decay_exponent = lambda * time_step;
+            const auto decay = std::exp(-decay_exponent);
+            const auto reacted_fraction = -std::expm1(-decay_exponent);
+            // Exact source integral dt * phi_1(-decay_exponent).
+            auto source_response = time_step;
+            if (decay_exponent > scalar_type{})
             {
-                const auto decay_exponent = lambda * time_step;
-                const auto decay = std::exp(-decay_exponent);
-                const auto reacted_fraction = -std::expm1(-decay_exponent);
-                // Exact source integral dt * phi_1(-decay_exponent).
-                auto source_response = time_step;
-                if (decay_exponent > scalar_type{})
-                {
-                    source_response = std::isfinite(decay_exponent)
-                                          ? time_step * (reacted_fraction / decay_exponent)
-                                          : reacted_fraction / lambda;
-                }
-                const auto surviving_source = source * source_response;
-                source_added = time_step * source;
-                decay_removed =
-                    old_inventory * reacted_fraction
-                  + (source_added - surviving_source);
-                new_inventory = std::fma(old_inventory, decay, surviving_source);
+                source_response = std::isfinite(decay_exponent)
+                                      ? time_step * (reacted_fraction / decay_exponent)
+                                      : reacted_fraction / lambda;
             }
-            else
-            {
-                source_added = time_step * source;
-                new_inventory = old_inventory + source_added;
-            }
-            const auto unclipped_inventory = new_inventory;
-            new_inventory = std::max(new_inventory, scalar_type{});
-            local_inventory_before += old_inventory * volume;
-            local_source_added += source_added * volume;
-            local_decay_removed += decay_removed * volume;
-            local_reaction_inventory_reference +=
-                unclipped_inventory * volume;
-            local_positivity_adjustment +=
-                (new_inventory - unclipped_inventory) * volume;
-            inventory.set_owned_value(cell_lid, new_inventory);
-            source_field.set_owned_value(cell_lid, source);
+            const auto surviving_source = source * source_response;
+            source_added = time_step * source;
+            decay_removed =
+                old_inventory * reacted_fraction
+              + (source_added - surviving_source);
+            new_inventory = std::fma(old_inventory, decay, surviving_source);
         }
-        inventory.sync_ghosts();
-        source_field.sync_ghosts();
-        diagnostics.inventory_before = global_sum(local_inventory_before);
-        diagnostics.source_added = global_sum(local_source_added);
-        diagnostics.decay_removed = global_sum(local_decay_removed);
-        reaction_inventory_reference[group] =
-            global_sum(local_reaction_inventory_reference);
-        diagnostics.positivity_adjustment =
-            global_sum(local_positivity_adjustment);
+        else
+        {
+            source_added = time_step * source;
+            new_inventory = old_inventory + source_added;
+        }
+        const auto unclipped_inventory = new_inventory;
+        new_inventory = std::max(new_inventory, scalar_type{});
+        local_inventory_before += old_inventory * volume;
+        local_source_added += source_added * volume;
+        local_decay_removed += decay_removed * volume;
+        local_reaction_inventory_reference +=
+            unclipped_inventory * volume;
+        local_positivity_adjustment +=
+            (new_inventory - unclipped_inventory) * volume;
+        candidate.inventory.set_owned_value(cell_lid, new_inventory);
+        candidate.source.set_owned_value(cell_lid, source);
     }
-
-    if (liquid_face_flux != nullptr
-        || d_options.effective_diffusivity > scalar_type{})
-    {
-        transport(time_step, alpha_l, liquid_face_flux);
-    }
-    else
-    {
-        reconstruct_concentrations(alpha_l);
-    }
-    update_inventory_diagnostics(
-        time_step,
-        alpha_l,
-        liquid_face_flux,
-        reaction_inventory_reference);
+    candidate.source.sync_ghosts();
+    diagnostics.inventory_before = global_sum(local_inventory_before);
+    diagnostics.source_added = global_sum(local_source_added);
+    diagnostics.decay_removed = global_sum(local_decay_removed);
+    candidate.reaction_inventory_reference =
+        global_sum(local_reaction_inventory_reference);
+    diagnostics.positivity_adjustment =
+        global_sum(local_positivity_adjustment);
 }
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
@@ -450,186 +508,110 @@ void ScalarSourceDecayTransport<Pack, MeshType>::validate_liquid_fraction_field(
 }
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
-void ScalarSourceDecayTransport<Pack, MeshType>::reconstruct_concentrations(const field_type& alpha_l)
+void ScalarSourceDecayTransport<Pack, MeshType>::reconstruct_concentrations(
+    const field_type& alpha_l, GroupCandidate& candidate) const
 {
-    for (size_t group = 0; group < d_fields.size(); ++group)
+    int local_nonfinite = 0;
+    for (size_t owned = 0; owned < d_mesh->num_owned_cells(); ++owned)
     {
-        auto& field = *d_fields[group];
-        const auto& inventory = *d_inventories[group];
-        for (size_t owned = 0;
-             owned < d_mesh->num_owned_cells();
-             ++owned)
-        {
-            const auto cell_lid =
-                static_cast<local_ordinal_type>(owned);
-            const auto liquid_fraction =
-                checked_liquid_fraction(alpha_l.value(cell_lid));
-            field.set_owned_value(
-                cell_lid,
-                inventory.value(cell_lid) / liquid_fraction);
-        }
-        field.sync_ghosts();
+        const auto cell = static_cast<local_ordinal_type>(owned);
+        const auto concentration = candidate.inventory.value(cell) / checked_liquid_fraction(alpha_l.value(cell));
+        local_nonfinite |= !std::isfinite(concentration);
+        candidate.concentration.set_owned_value(cell, concentration);
     }
+    if (global_max(local_nonfinite) != 0)
+        throw std::runtime_error("Scalar group reaction produced a non-finite concentration.");
+    candidate.concentration.sync_ghosts();
+    candidate.inventory.sync_ghosts();
 }
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
-void ScalarSourceDecayTransport<Pack, MeshType>::transport(
-    scalar_type time_step,
-    const field_type& alpha_l,
-    const face_flux_field_type* liquid_face_flux)
+void ScalarSourceDecayTransport<Pack, MeshType>::prepare_transport_weights(
+    const field_type& alpha_l, TransportWeights& weights) const
 {
-    face_flux_field_type zero_flux(
-        d_mesh, 0.0, "scalar_group_zero_face_flux");
-    const auto& face_flux =
-        liquid_face_flux == nullptr ? zero_flux : *liquid_face_flux;
-    field_type storage_weight(
-        d_mesh, 1.0, "scalar_group_storage_weight");
-    field_type advection_weight(
-        d_mesh, 1.0, "scalar_group_advection_weight");
-    field_type diffusion_weight(
-        d_mesh, 0.0, "scalar_group_diffusion_weight");
-    for (size_t owned = 0;
-         owned < d_mesh->num_owned_cells();
-         ++owned)
+    for (size_t owned = 0; owned < d_mesh->num_owned_cells(); ++owned)
     {
-        const auto cell_lid =
-            static_cast<local_ordinal_type>(owned);
-        const auto liquid_fraction =
-            checked_liquid_fraction(alpha_l.value(cell_lid));
-        storage_weight.set_owned_value(cell_lid, liquid_fraction);
-        advection_weight.set_owned_value(cell_lid, liquid_fraction);
-        diffusion_weight.set_owned_value(
-            cell_lid,
-            liquid_fraction * d_options.effective_diffusivity);
+        const auto cell = static_cast<local_ordinal_type>(owned);
+        const auto liquid_fraction = checked_liquid_fraction(alpha_l.value(cell));
+        weights.liquid_fraction.set_owned_value(cell, liquid_fraction);
+        weights.diffusivity.set_owned_value(cell, liquid_fraction * d_options.effective_diffusivity);
     }
-    storage_weight.sync_ghosts();
-    advection_weight.sync_ghosts();
-    diffusion_weight.sync_ghosts();
+    weights.liquid_fraction.sync_ghosts();
+    weights.diffusivity.sync_ghosts();
+}
 
-    auto boundary_condition =
-        [](int, size_t)
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+auto ScalarSourceDecayTransport<Pack, MeshType>::close_group_transport(scalar_type time_step,
+    const GroupCandidate& candidate, const TransportWeights& weights, const face_flux_field_type& face_flux,
+    field_type& old_concentration) const
+    -> GroupTransportRequest
+{
+    int local_nonfinite = 0;
+    for (size_t owned = 0; owned < d_mesh->num_owned_cells(); ++owned)
     {
-        return BoundaryCondition{
-            BoundaryConditionType::Neumann, 0.0};
-    };
-    auto boundary_value =
-        [](int, size_t) -> scalar_type
-    {
-        return scalar_type{};
-    };
-    auto zero_source =
-        [](local_ordinal_type) -> scalar_type
-    {
-        return scalar_type{};
-    };
-
-    for (size_t group = 0; group < d_fields.size(); ++group)
-    {
-        auto& field = *d_fields[group];
-        auto& inventory = *d_inventories[group];
-        field_type old_concentration(
-            d_mesh, "scalar_group_old_concentration");
-        scalar_type concentration_scale{};
-        for (size_t owned = 0;
-             owned < d_mesh->num_owned_cells();
-             ++owned)
-        {
-            const auto cell_lid =
-                static_cast<local_ordinal_type>(owned);
-            old_concentration.set_owned_value(
-                cell_lid,
-                inventory.value(cell_lid)
-              / storage_weight.value(cell_lid));
-            concentration_scale = std::max(
-                concentration_scale,
-                std::abs(old_concentration.value(cell_lid)));
-        }
-        old_concentration.sync_ghosts();
-        concentration_scale = global_maximum(concentration_scale);
-
-        auto system = FVM::TransportSystemFactory<Pack, mesh_type>::assemble(
-            typename FVM::TransportSystemFactory<Pack, mesh_type>::WeightedScalarTerms{
-                .history = {old_concentration, time_step},
-                .face_fluxes = face_flux,
-                .coefficients = {storage_weight, advection_weight, diffusion_weight},
-                .sources = {.source = zero_source}},
-            typename FVM::TransportSystemFactory<Pack, mesh_type>::WeightedScalarBoundary{
-                .condition = boundary_condition, .value = boundary_value},
-            typename FVM::TransportSystemFactory<Pack, mesh_type>::WeightedScalarOptions{
-                .correction = {FVM::NonOrthogonalTreatment::Explicit, &old_concentration}},
-            typename FVM::TransportSystemFactory<Pack, mesh_type>::WeightedScalarContext{
-                .geometry_cache = &*d_transport_geometry_cache});
-        field_type solution(d_mesh, "scalar_group_diffusion_solution");
-        const auto statistics =
-            d_transport_solver.solve_with_statistics(
-                system.matrix,
-                *system.rhs,
-                solution.owned_data(),
-                LinearSolverOptions{});
-        if (global_max(statistics.converged ? 0 : 1) != 0)
-        {
-            throw std::runtime_error(
-                "Scalar group transport solve did not converge.");
-        }
-
-        const auto negative_tolerance =
-            scalar_type{100}
-          * std::numeric_limits<scalar_type>::epsilon()
-          * std::max(concentration_scale, scalar_type{1});
-        int local_nonfinite = 0;
-        int local_too_negative = 0;
-        for (size_t owned = 0;
-             owned < d_mesh->num_owned_cells();
-             ++owned)
-        {
-            const auto cell_lid =
-                static_cast<local_ordinal_type>(owned);
-            auto concentration = solution.value(cell_lid);
-            if (!std::isfinite(concentration))
-            {
-                local_nonfinite = 1;
-            }
-            if (concentration < -negative_tolerance)
-            {
-                local_too_negative = 1;
-            }
-        }
-        if (global_max(local_nonfinite) != 0)
-        {
-            throw std::runtime_error(
-                "Scalar group transport produced a non-finite value.");
-        }
-        if (global_max(local_too_negative) != 0)
-        {
-            throw std::runtime_error(
-                "Scalar group transport produced a negative value.");
-        }
-
-        scalar_type local_positivity_adjustment{};
-        for (size_t owned = 0;
-             owned < d_mesh->num_owned_cells();
-             ++owned)
-        {
-            const auto cell_lid =
-                static_cast<local_ordinal_type>(owned);
-            auto concentration = solution.value(cell_lid);
-            if (concentration < scalar_type{})
-            {
-                local_positivity_adjustment +=
-                    -concentration * storage_weight.value(cell_lid)
-                  * d_mesh->cell_volume(cell_lid);
-                concentration = scalar_type{};
-            }
-            field.set_owned_value(cell_lid, concentration);
-            inventory.set_owned_value(
-                cell_lid,
-                storage_weight.value(cell_lid) * concentration);
-        }
-        d_last_inventory_diagnostics[group].positivity_adjustment +=
-            global_sum(local_positivity_adjustment);
-        field.sync_ghosts();
-        inventory.sync_ghosts();
+        const auto cell = static_cast<local_ordinal_type>(owned);
+        const auto concentration = candidate.inventory.value(cell) / weights.liquid_fraction.value(cell);
+        local_nonfinite |= !std::isfinite(concentration);
+        old_concentration.set_owned_value(cell, concentration);
     }
+    if (global_max(local_nonfinite) != 0)
+        throw std::runtime_error("Scalar group reaction produced a non-finite concentration.");
+    old_concentration.sync_ghosts();
+    return {
+        .terms = {.history = {old_concentration, time_step},
+            .face_fluxes = face_flux,
+            .coefficients = {weights.liquid_fraction, weights.liquid_fraction, weights.diffusivity},
+            .sources = {.source = [](local_ordinal_type) { return scalar_type{}; }}},
+        .boundary = {.condition = [](int, size_t) { return BoundaryCondition{BoundaryConditionType::Neumann, 0.0}; },
+            .value = [](int, size_t) { return scalar_type{}; }},
+        .options = {.correction = {FVM::NonOrthogonalTreatment::Explicit, &old_concentration}}
+    };
+}
+
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+void ScalarSourceDecayTransport<Pack, MeshType>::accept_transport_candidate(const field_type& old_concentration,
+    const TransportWeights& weights, GroupCandidate& candidate) const
+{
+    scalar_type local_scale{};
+    for (size_t owned = 0; owned < d_mesh->num_owned_cells(); ++owned)
+    {
+        const auto cell = static_cast<local_ordinal_type>(owned);
+        local_scale = std::max(local_scale, std::abs(old_concentration.value(cell)));
+    }
+    const auto concentration_scale = global_maximum(local_scale);
+    const auto negative_tolerance = scalar_type{100} * std::numeric_limits<scalar_type>::epsilon() *
+                                    std::max(concentration_scale, scalar_type{1});
+    int local_nonfinite = 0;
+    int local_too_negative = 0;
+    for (size_t owned = 0; owned < d_mesh->num_owned_cells(); ++owned)
+    {
+        const auto cell = static_cast<local_ordinal_type>(owned);
+        const auto concentration = candidate.concentration.value(cell);
+        local_nonfinite |= !std::isfinite(concentration);
+        local_too_negative |= concentration < -negative_tolerance;
+    }
+    if (global_max(local_nonfinite) != 0)
+        throw std::runtime_error("Scalar group transport produced a non-finite value.");
+    if (global_max(local_too_negative) != 0)
+        throw std::runtime_error("Scalar group transport produced a negative value.");
+
+    scalar_type local_positivity_adjustment{};
+    for (size_t owned = 0; owned < d_mesh->num_owned_cells(); ++owned)
+    {
+        const auto cell = static_cast<local_ordinal_type>(owned);
+        auto concentration = candidate.concentration.value(cell);
+        const auto liquid_fraction = weights.liquid_fraction.value(cell);
+        if (concentration < scalar_type{})
+        {
+            local_positivity_adjustment += -concentration * liquid_fraction * d_mesh->cell_volume(cell);
+            concentration = scalar_type{};
+        }
+        candidate.concentration.set_owned_value(cell, concentration);
+        candidate.inventory.set_owned_value(cell, liquid_fraction * concentration);
+    }
+    candidate.diagnostics.positivity_adjustment += global_sum(local_positivity_adjustment);
+    candidate.concentration.sync_ghosts();
+    candidate.inventory.sync_ghosts();
 }
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
@@ -637,59 +619,80 @@ void ScalarSourceDecayTransport<Pack, MeshType>::update_inventory_diagnostics(
     scalar_type time_step,
     const field_type& alpha_l,
     const face_flux_field_type* liquid_face_flux,
-    const std::vector<scalar_type>& reaction_inventory_reference)
+    GroupCandidate& candidate) const
 {
-    for (size_t group = 0; group < d_fields.size(); ++group)
+    scalar_type local_inventory_after{};
+    scalar_type local_boundary_outflow_rate{};
+    for (size_t owned = 0; owned < d_mesh->num_owned_cells(); ++owned)
     {
-        scalar_type local_inventory_after{};
-        scalar_type local_boundary_outflow_rate{};
-        for (size_t owned = 0; owned < d_mesh->num_owned_cells(); ++owned)
-        {
-            const auto cell_lid = static_cast<local_ordinal_type>(owned);
-            local_inventory_after += d_inventories[group]->value(cell_lid)
-                                     * d_mesh->cell_volume(cell_lid);
-        }
+        const auto cell_lid = static_cast<local_ordinal_type>(owned);
+        local_inventory_after += candidate.inventory.value(cell_lid)
+                                 * d_mesh->cell_volume(cell_lid);
+    }
 
-        if (liquid_face_flux != nullptr)
+    if (liquid_face_flux != nullptr)
+    {
+        for (const auto& [batch_id, boundary_batch] :
+             d_mesh->boundary_batches())
         {
-            for (const auto& [batch_id, boundary_batch] :
-                 d_mesh->boundary_batches())
+            static_cast<void>(batch_id);
+            for (const auto face_lid : boundary_batch.face_lids)
             {
-                static_cast<void>(batch_id);
-                for (const auto face_lid : boundary_batch.face_lids)
+                if (!d_mesh->is_boundary_face(face_lid)
+                    || !liquid_face_flux->is_owned_face(face_lid))
                 {
-                    if (!d_mesh->is_boundary_face(face_lid)
-                        || !liquid_face_flux->is_owned_face(face_lid))
-                    {
-                        continue;
-                    }
-                    const auto out_flux = liquid_face_flux->value(face_lid);
-                    if (out_flux <= scalar_type{})
-                    {
-                        continue;
-                    }
-                    const auto owner = d_mesh->owner_cell(face_lid);
-                    local_boundary_outflow_rate +=
-                        out_flux * alpha_l.value(owner)
-                        * d_fields[group]->value(owner);
+                    continue;
                 }
+                const auto out_flux = liquid_face_flux->value(face_lid);
+                if (out_flux <= scalar_type{})
+                {
+                    continue;
+                }
+                const auto owner = d_mesh->owner_cell(face_lid);
+                local_boundary_outflow_rate +=
+                    out_flux * alpha_l.value(owner)
+                    * candidate.concentration.value(owner);
             }
         }
-
-        auto& diagnostics = d_last_inventory_diagnostics[group];
-        diagnostics.inventory_after = global_sum(local_inventory_after);
-        diagnostics.boundary_outflow =
-            time_step * global_sum(local_boundary_outflow_rate);
-        // Gross production and decay can be nearly equal and cannot
-        // reliably reconstruct a small surviving inventory. Use the
-        // directly integrated reaction state for balance closure.
-        const auto expected_inventory =
-            reaction_inventory_reference[group]
-            + diagnostics.positivity_adjustment
-            - diagnostics.boundary_outflow;
-        diagnostics.balance_error =
-            diagnostics.inventory_after - expected_inventory;
     }
+
+    auto& diagnostics = candidate.diagnostics;
+    diagnostics.inventory_after = global_sum(local_inventory_after);
+    diagnostics.boundary_outflow =
+        time_step * global_sum(local_boundary_outflow_rate);
+    // Gross production and decay can be nearly equal and cannot
+    // reliably reconstruct a small surviving inventory. Use the
+    // directly integrated reaction state for balance closure.
+    const auto expected_inventory =
+        candidate.reaction_inventory_reference
+        + diagnostics.positivity_adjustment
+        - diagnostics.boundary_outflow;
+    diagnostics.balance_error =
+        diagnostics.inventory_after - expected_inventory;
+    if (!std::isfinite(diagnostics.inventory_before) || !std::isfinite(diagnostics.source_added) ||
+        !std::isfinite(diagnostics.decay_removed) || !std::isfinite(diagnostics.positivity_adjustment) ||
+        !std::isfinite(diagnostics.boundary_outflow) || !std::isfinite(diagnostics.inventory_after) ||
+        !std::isfinite(diagnostics.balance_error))
+        throw std::runtime_error("Scalar group transport produced a non-finite inventory balance.");
+}
+
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+void ScalarSourceDecayTransport<Pack, MeshType>::commit_step(const std::vector<GroupCandidate>& candidates)
+{
+    const auto publish = [](field_type& target, const field_type& candidate)
+    {
+        target.owned_data().update(scalar_type{1}, candidate.owned_data(), scalar_type{});
+        target.overlap_data().update(scalar_type{1}, candidate.overlap_data(), scalar_type{});
+    };
+    for (size_t group = 0; group < candidates.size(); ++group)
+    {
+        const auto& candidate = candidates[group];
+        publish(*d_fields[group], candidate.concentration);
+        publish(*d_inventories[group], candidate.inventory);
+        publish(*d_sources[group], candidate.source);
+        d_last_inventory_diagnostics[group] = candidate.diagnostics;
+    }
+    d_inventory_initialized = true;
 }
 
 } // namespace SimpleFluid

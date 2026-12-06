@@ -26,7 +26,6 @@
 #include "fields/MeshFieldTraits.hh"
 #include "geometry/MeshHandle.hh"
 #include "geometry/WallYPlusStatistics.hh"
-#include "dataclass/LinearSolverOptions.hh"
 
 #include <map>
 #include <memory>
@@ -187,6 +186,9 @@ struct TurbulenceBuoyancyContext
     bool density_feedback_enabled = false;
 };
 
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+class TurbulenceSolveDriver;
+
 /**
  * @brief Owns turbulence state, two scalar transport equations, and effective properties.
  *
@@ -230,20 +232,6 @@ public:
     TurbulenceModel& operator=(TurbulenceModel&&) = delete;
 
     /**
-     * @brief Replace the active closure and reset its transported fields.
-     * @note This is collective over the mesh communicator.
-     */
-    void configure(const TurbulenceModelOptions& options, const material_type& material,
-                   scalar_type reference_density);
-
-    /**
-     * @brief Parse and replace the active closure from flat database keys.
-     * @note Parsing and configuration are collective over the mesh communicator.
-     */
-    void configure(const Database& database, const material_type& material,
-                   scalar_type reference_density);
-
-    /**
      * @brief Disable turbulence and release its lazily allocated state.
      * @note Invoke consistently on every mesh rank.
      */
@@ -264,42 +252,6 @@ public:
     const SSTSASStatistics& sas_statistics() const;
     void validate_time_mode(bool physical_time) const;
 
-    /**
-     * @brief Advance k and epsilon/omega using the projected volumetric face flux.
-     *
-     * Both candidate fields are published only after both linear solves
-     * converge. Eddy viscosity and effective properties are then refreshed.
-     * This operation is collective over the mesh communicator.
-     */
-    LinearSolveSummary advance(const velocity_field_type& velocity,
-                               const face_flux_field_type& projected_face_fluxes,
-                               const velocity_boundary_cache_type& velocity_boundary_cache,
-                               scalar_type time_step, const material_type& material,
-                               scalar_type reference_density, FVM::NonOrthogonalTreatment treatment,
-                               const LinearSolverOptions& linear_options = {},
-                               const TurbulenceBuoyancyContext<Pack, mesh_type>*
-                                   buoyancy_context = nullptr,
-                               bool physical_time = true);
-
-    /** Independent final-state coefficient workspace and storage-free residuals. */
-    struct Diagnostics
-    {
-        std::unique_ptr<TurbulenceModel> model;
-        TurbulenceScalarDiagnostics<scalar_type> k;
-        TurbulenceScalarDiagnostics<scalar_type> secondary;
-    };
-    /** Reassemble using production closure preparation without solving.
-     * Returned model owns final gradients, viscosity, properties, sources and wall caches.
-     * Live fields, solve caches and statistics remain untouched. SAS keeps its
-     * physical timestep limiter; only residual transport storage is omitted.
-     */
-    Diagnostics evaluate_diagnostics(
-        const velocity_field_type& velocity, const face_flux_field_type& projected_face_fluxes,
-        const velocity_boundary_cache_type& velocity_boundary_cache, scalar_type time_step,
-        const material_type& material, scalar_type reference_density,
-        FVM::NonOrthogonalTreatment treatment,
-        const TurbulenceBuoyancyContext<Pack, mesh_type>* buoyancy_context = nullptr,
-        bool physical_time = true, bool include_cells = false) const;
     struct ClippingStatistics
     {
         PositivityClippingStatistics k;
@@ -380,13 +332,21 @@ public:
     const std::map<std::string, const field_type*>& output_fields() const noexcept;
 
 private:
-    LinearSolveSummary advance_impl(
-        const velocity_field_type& velocity, const face_flux_field_type& projected_face_fluxes,
-        const velocity_boundary_cache_type& velocity_boundary_cache, scalar_type time_step,
-        const material_type& material, scalar_type reference_density,
-        FVM::NonOrthogonalTreatment treatment, const LinearSolverOptions& linear_options,
-        const TurbulenceBuoyancyContext<Pack, mesh_type>* buoyancy_context,
-        bool physical_time, Diagnostics* diagnostics, bool include_cells);
+    friend class TurbulenceSolveDriver<Pack, mesh_type>;
+
+    struct SIMPLEFLUID_EQUATIONS_LOCAL PreparedConfiguration;
+    struct SIMPLEFLUID_EQUATIONS_LOCAL StepInputs;
+    struct SIMPLEFLUID_EQUATIONS_LOCAL PreparedStep;
+
+    SIMPLEFLUID_EQUATIONS_LOCAL PreparedConfiguration prepare_configuration(
+        const TurbulenceModelOptions& options, scalar_type reference_density) const;
+    SIMPLEFLUID_EQUATIONS_LOCAL void accept_configuration(
+        PreparedConfiguration prepared, const TurbulenceModelOptions& options,
+        const material_type& material, scalar_type reference_density);
+
+    SIMPLEFLUID_EQUATIONS_LOCAL PreparedStep prepare_step(StepInputs inputs);
+    SIMPLEFLUID_EQUATIONS_LOCAL std::unique_ptr<TurbulenceModel> make_diagnostic_model(
+        const material_type& material, scalar_type reference_density) const;
 
     /** @brief Lazily allocated closure, transport, and derived-field state. */
     struct SIMPLEFLUID_EQUATIONS_LOCAL State;

@@ -31,6 +31,11 @@ set(SIMPLEFLUID_SOLVER_SOURCES
     explicit_instantiation/TemperatureSolveDriver.cc
     explicit_instantiation/SolidHeatSolveDriver.cc
     explicit_instantiation/PressureProjectionDriver.cc
+    explicit_instantiation/ScalarSourceDecayDriver.cc
+    explicit_instantiation/ScalarVoidFractionDriver.cc
+    explicit_instantiation/WallDistanceSolveDriver.cc
+    explicit_instantiation/TurbulenceScalarSolveDriver.cc
+    explicit_instantiation/TurbulenceSolveDriver.cc
     explicit_instantiation/CoupledBlockOperator.cc
     explicit_instantiation/BelosLinearSolver.cc
     explicit_instantiation/ScaledLinearOperator.cc

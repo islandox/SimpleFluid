@@ -26,6 +26,8 @@
 #include "geometry/unitTests/test_skewed_prism_mesh_helpers.hh"
 #include "solvers/BoussinesqSolver.hh"
 #include "solvers/MultiphysicsSolverCoupler.hh"
+#include "solvers/ScalarSourceDecayDriver.hh"
+#include "solvers/ScalarVoidFractionDriver.hh"
 #include "solvers/unitTests/ReactingMixtureTestSupport.hh"
 #include "utils/CompensatedSum.hh"
 #include "utils/testing_environment.hh"
@@ -168,6 +170,7 @@ TEST(BoilingSourceModelTest, BulkThresholdAndLatentHeatAreConsistent)
     auto material = make_water_properties(mesh);
     FieldType temperature(mesh, 360.0, "temperature");
     SimpleFluid::ScalarVoidFractionModel<Pack> void_model(mesh);
+    SimpleFluid::ScalarVoidFractionDriver<Pack> void_driver(mesh);
 
     SimpleFluid::BoilingSourceOptions options;
     options.enable_bulk_boiling = true;
@@ -184,7 +187,7 @@ TEST(BoilingSourceModelTest, BulkThresholdAndLatentHeatAreConsistent)
     EXPECT_DOUBLE_EQ(model.condensation_mass_rate().value(0), 0.0);
     EXPECT_DOUBLE_EQ(model.phase_change_mass_rate().value(0), 0.0);
     EXPECT_DOUBLE_EQ(model.rejected_vapor_mass_rate().value(0), 0.0);
-    void_model.update_explicit(1.0e-6, nullptr, &model.source_alpha_boil());
+    void_driver.advance(void_model, 1.0e-6, nullptr, &model.source_alpha_boil());
     model.complete_void_fraction_update(1.0e-6, void_model, true);
 
     temperature.put_scalar(383.0);
@@ -206,7 +209,7 @@ TEST(BoilingSourceModelTest, BulkThresholdAndLatentHeatAreConsistent)
     EXPECT_NEAR(model.accepted_evaporation_mass_this_step(), expected_accepted_mass, 1.0e-12);
     EXPECT_DOUBLE_EQ(model.rejected_vapor_mass_this_step(), 0.0);
 
-    void_model.update_explicit(1.0e-6, nullptr, &model.source_alpha_boil());
+    void_driver.advance(void_model, 1.0e-6, nullptr, &model.source_alpha_boil());
     model.complete_void_fraction_update(1.0e-6, void_model, true);
     EXPECT_NEAR(model.global_submerged_steam_mass(), expected_accepted_mass, 1.0e-12);
     EXPECT_NEAR(model.global_submerged_steam_volume(), expected_accepted_mass / options.gas_density, 1.0e-12);
@@ -318,6 +321,7 @@ TEST(BoilingSourceModelTest,
     void_options.alpha_max = 0.2;
     SimpleFluid::ScalarVoidFractionModel<Pack> void_model(
         mesh, void_options);
+    SimpleFluid::ScalarVoidFractionDriver<Pack> void_driver(mesh);
 
     SimpleFluid::BoilingSourceOptions boiling_options;
     boiling_options.enable_bulk_boiling = true;
@@ -334,8 +338,7 @@ TEST(BoilingSourceModelTest,
         material,
         void_model,
         &reacting_gas);
-    void_model.update_explicit(
-        1.0, &reacting_gas, &boiling_model.source_alpha_boil());
+    void_driver.advance(void_model, 1.0, &reacting_gas, &boiling_model.source_alpha_boil());
 
     EXPECT_NEAR(
         boiling_model.source_alpha_boil().value(0), 0.02, 1.0e-14);
@@ -368,7 +371,7 @@ TEST(BoilingSourceModelTest,
     EXPECT_DOUBLE_EQ(boiling_model.latent_heat_sink().value(0), 0.0);
     EXPECT_DOUBLE_EQ(boiling_model.phase_change_mass_rate().value(0), 0.0);
     EXPECT_NEAR(boiling_model.rejected_vapor_mass_this_step(), requested_mass, 1.0e-9);
-    void_model.update_explicit(1.0, nullptr, &boiling_model.source_alpha_boil());
+    void_driver.advance(void_model, 1.0, nullptr, &boiling_model.source_alpha_boil());
     boiling_model.complete_void_fraction_update(1.0, void_model, true);
     EXPECT_NEAR(
         boiling_model.last_phase_change_diagnostics().cumulative_accepted_evaporation_mass, accepted_mass, 1.0e-14);
@@ -387,6 +390,7 @@ TEST(BoilingSourceModelTest, CollapseCapacityIsTimestepBounded)
     void_options.alpha_collapse_time = 0.1;
     SimpleFluid::ScalarVoidFractionModel<Pack> void_model(
         mesh, void_options);
+    SimpleFluid::ScalarVoidFractionDriver<Pack> void_driver(mesh);
 
     SimpleFluid::BoilingSourceOptions boiling_options;
     boiling_options.enable_bulk_boiling = true;
@@ -402,8 +406,7 @@ TEST(BoilingSourceModelTest, CollapseCapacityIsTimestepBounded)
         temperature,
         material,
         void_model);
-    void_model.update_explicit(
-        2.0, nullptr, &boiling_model.source_alpha_boil());
+    void_driver.advance(void_model, 2.0, nullptr, &boiling_model.source_alpha_boil());
 
     EXPECT_NEAR(
         boiling_model.source_alpha_boil().value(0), 0.1, 1.0e-14);
@@ -433,6 +436,7 @@ TEST(BoilingSourceModelTest, PhaseInventoryCouplingIsExplicitAndDefaultOff)
     void_options.initial_alpha = 0.1;
     void_options.alpha_collapse_time = 1.0;
     SimpleFluid::ScalarVoidFractionModel<Pack> void_model(mesh, void_options);
+    SimpleFluid::ScalarVoidFractionDriver<Pack> void_driver(mesh);
     SimpleFluid::BoilingSourceOptions options;
     options.enable_bulk_boiling = true;
     options.saturation_temperature = 373.0;
@@ -442,7 +446,7 @@ TEST(BoilingSourceModelTest, PhaseInventoryCouplingIsExplicitAndDefaultOff)
     SimpleFluid::BoilingSourceModel<Pack> model(mesh, options);
 
     model.update(0.1, temperature, material, void_model);
-    void_model.update_explicit(0.1, nullptr, &model.source_alpha_boil());
+    void_driver.advance(void_model, 0.1, nullptr, &model.source_alpha_boil());
     model.complete_void_fraction_update(0.1, void_model);
 
     EXPECT_DOUBLE_EQ(model.condensed_liquid_mass_this_step(), 0.0);
@@ -460,6 +464,7 @@ TEST(BoilingSourceModelTest, PublishesAcceptedEvaporationMassWithoutSilentCapLos
     SimpleFluid::ScalarVoidFractionOptions void_options;
     void_options.alpha_max = 0.1;
     SimpleFluid::ScalarVoidFractionModel<Pack> void_model(mesh, void_options);
+    SimpleFluid::ScalarVoidFractionDriver<Pack> void_driver(mesh);
 
     SimpleFluid::BoilingSourceOptions options;
     options.enable_wall_boiling = true;
@@ -481,7 +486,7 @@ TEST(BoilingSourceModelTest, PublishesAcceptedEvaporationMassWithoutSilentCapLos
     EXPECT_NEAR(model.rejected_vapor_mass_this_step(), 0.6, 1.0e-14);
     EXPECT_DOUBLE_EQ(model.phase_change_mass_rate().value(0), model.latent_heat_sink().value(0) / options.latent_heat);
 
-    void_model.update_explicit(time_step, nullptr, &model.source_alpha_boil());
+    void_driver.advance(void_model, time_step, nullptr, &model.source_alpha_boil());
     model.complete_void_fraction_update(time_step, void_model, true);
     EXPECT_NEAR(model.global_submerged_steam_mass(), 0.4, 1.0e-14);
     EXPECT_NEAR(model.global_submerged_steam_volume(), 0.1, 1.0e-14);
@@ -498,6 +503,7 @@ TEST(BoilingSourceModelTest, CompletionBalancesEvaporationCollapseAndCondensateR
     void_options.alpha_max = 0.2;
     void_options.alpha_collapse_time = 0.5;
     SimpleFluid::ScalarVoidFractionModel<Pack> void_model(mesh, void_options);
+    SimpleFluid::ScalarVoidFractionDriver<Pack> void_driver(mesh);
 
     SimpleFluid::BoilingSourceOptions options;
     options.enable_bulk_boiling = true;
@@ -509,7 +515,7 @@ TEST(BoilingSourceModelTest, CompletionBalancesEvaporationCollapseAndCondensateR
 
     constexpr double time_step = 0.1;
     model.update(time_step, temperature, material, void_model);
-    void_model.update_explicit(time_step, nullptr, &model.source_alpha_boil());
+    void_driver.advance(void_model, time_step, nullptr, &model.source_alpha_boil());
     model.complete_void_fraction_update(time_step, void_model, true);
     EXPECT_NEAR(model.accepted_evaporation_mass_this_step(), 0.4, 1.0e-14);
     EXPECT_NEAR(model.global_submerged_steam_mass(), 0.4, 1.0e-14);
@@ -517,7 +523,7 @@ TEST(BoilingSourceModelTest, CompletionBalancesEvaporationCollapseAndCondensateR
 
     temperature.put_scalar(300.0);
     model.update(time_step, temperature, material, void_model);
-    void_model.update_explicit(time_step, nullptr, &model.source_alpha_boil());
+    void_driver.advance(void_model, time_step, nullptr, &model.source_alpha_boil());
     model.complete_void_fraction_update(time_step, void_model, true);
 
     const auto& diagnostics = model.last_phase_change_diagnostics();
@@ -550,6 +556,7 @@ TEST(BoilingSourceModelTest, EnforcesPhaseChangeCompletionOrder)
     auto material = make_water_properties(mesh);
     FieldType temperature(mesh, 383.0, "temperature");
     SimpleFluid::ScalarVoidFractionModel<Pack> void_model(mesh);
+    SimpleFluid::ScalarVoidFractionDriver<Pack> void_driver(mesh);
     SimpleFluid::BoilingSourceOptions options;
     options.enable_bulk_boiling = true;
     SimpleFluid::BoilingSourceModel<Pack> model(mesh, options);
@@ -558,7 +565,7 @@ TEST(BoilingSourceModelTest, EnforcesPhaseChangeCompletionOrder)
     EXPECT_TRUE(model.phase_change_completion_pending());
     EXPECT_THROW(model.update(0.1, temperature, material, void_model), std::logic_error);
 
-    void_model.update_explicit(0.1, nullptr, &model.source_alpha_boil());
+    void_driver.advance(void_model, 0.1, nullptr, &model.source_alpha_boil());
     model.complete_void_fraction_update(0.1, void_model, true);
     EXPECT_FALSE(model.phase_change_completion_pending());
     EXPECT_THROW(model.complete_void_fraction_update(0.1, void_model, true), std::logic_error);
@@ -574,6 +581,7 @@ TEST(BoilingSourceModelTest, FailedCompletionIsTransactionalAndCanBeRetried)
     auto material = make_water_properties(mesh);
     FieldType temperature(mesh, 383.0, "temperature");
     SimpleFluid::ScalarVoidFractionModel<Pack> void_model(mesh);
+    SimpleFluid::ScalarVoidFractionDriver<Pack> void_driver(mesh);
     SimpleFluid::BoilingSourceOptions options;
     options.enable_bulk_boiling = true;
     options.saturation_temperature = 373.0;
@@ -588,7 +596,7 @@ TEST(BoilingSourceModelTest, FailedCompletionIsTransactionalAndCanBeRetried)
     ASSERT_GT(accepted, 0.0);
 
     // Deliberately omit the accepted boiling source from the scalar update.
-    void_model.update_explicit(time_step, nullptr, nullptr);
+    void_driver.advance(void_model, time_step, nullptr, nullptr);
     EXPECT_THROW(model.complete_void_fraction_update(time_step, void_model, true), std::runtime_error);
     EXPECT_TRUE(model.phase_change_completion_pending());
     EXPECT_DOUBLE_EQ(model.global_submerged_steam_mass(), 0.0);
@@ -596,7 +604,7 @@ TEST(BoilingSourceModelTest, FailedCompletionIsTransactionalAndCanBeRetried)
     EXPECT_DOUBLE_EQ(model.condensation_latent_heat_release().value(0), 0.0);
     EXPECT_DOUBLE_EQ(model.condensation_mass_rate().value(0), 0.0);
 
-    void_model.update_explicit(time_step, nullptr, &model.source_alpha_boil());
+    void_driver.advance(void_model, time_step, nullptr, &model.source_alpha_boil());
     EXPECT_NO_THROW(model.complete_void_fraction_update(time_step, void_model, true));
     EXPECT_FALSE(model.phase_change_completion_pending());
     EXPECT_NEAR(model.global_submerged_steam_mass(), accepted, 1.0e-14);
@@ -653,6 +661,7 @@ TEST(BoilingSourceModelTest, GloballyReducesAcceptedEvaporationMass)
     auto material = make_water_properties(mesh);
     FieldType temperature(mesh, 374.0, "temperature");
     SimpleFluid::ScalarVoidFractionModel<Pack> void_model(mesh);
+    SimpleFluid::ScalarVoidFractionDriver<Pack> void_driver(mesh);
     SimpleFluid::BoilingSourceOptions options;
     options.enable_bulk_boiling = true;
     options.saturation_temperature = 373.0;
@@ -673,7 +682,7 @@ TEST(BoilingSourceModelTest, GloballyReducesAcceptedEvaporationMass)
     constexpr double accepted_mass_rate = 0.042;
     model.update(time_step, temperature, material, void_model);
     EXPECT_NEAR(model.accepted_evaporation_mass_this_step(), accepted_mass_rate * global_volume * time_step, 1.0e-14);
-    void_model.update_explicit(time_step, nullptr, &model.source_alpha_boil());
+    void_driver.advance(void_model, time_step, nullptr, &model.source_alpha_boil());
     model.complete_void_fraction_update(time_step, void_model, true);
     EXPECT_NEAR(model.global_submerged_steam_mass(), accepted_mass_rate * global_volume * time_step, 1.0e-14);
 }
@@ -685,10 +694,11 @@ TEST(ScalarVoidFractionModelTest, AggregatesAndBoundsSources)
     SimpleFluid::ScalarVoidFractionOptions options;
     options.alpha_max = 0.2;
     SimpleFluid::ScalarVoidFractionModel<Pack> model(mesh, options);
+    SimpleFluid::ScalarVoidFractionDriver<Pack> void_driver(mesh);
     FieldType reacting_gas(mesh, 0.4, "S_alpha_reaction");
     FieldType boiling(mesh, 0.1, "S_alpha_boil");
 
-    model.update_explicit(0.1, &reacting_gas, &boiling);
+    void_driver.advance(model, 0.1, &reacting_gas, &boiling);
     EXPECT_NEAR(model.alpha_g().value(0), 0.05, 1.0e-14);
     EXPECT_NEAR(model.alpha_l().value(0), 0.95, 1.0e-14);
     EXPECT_NEAR(
@@ -696,7 +706,7 @@ TEST(ScalarVoidFractionModelTest, AggregatesAndBoundsSources)
 
     reacting_gas.put_scalar(100.0);
     boiling.put_scalar(0.0);
-    model.update_explicit(0.1, &reacting_gas, &boiling);
+    void_driver.advance(model, 0.1, &reacting_gas, &boiling);
     EXPECT_DOUBLE_EQ(model.alpha_g().value(0), options.alpha_max);
     EXPECT_NEAR(
         model.source_alpha_total().value(0),
@@ -737,6 +747,7 @@ TEST(ScalarVoidFractionModelTest,
         SimpleFluid::test::make_two_hex_database());
     SimpleFluid::ScalarVoidFractionOptions options;
     SimpleFluid::ScalarVoidFractionModel<Pack> model(mesh, options);
+    SimpleFluid::ScalarVoidFractionDriver<Pack> void_driver(mesh);
     FieldType initial_alpha(mesh, "initial_alpha_g");
     for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
     {
@@ -749,7 +760,7 @@ TEST(ScalarVoidFractionModelTest,
     initial_alpha.sync_ghosts();
     model.initialize_from(initial_alpha);
 
-    model.update_explicit(10.0, nullptr, nullptr);
+    void_driver.advance(model, 10.0, nullptr, nullptr);
 
     for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
     {
@@ -775,6 +786,7 @@ TEST(ScalarVoidFractionModelTest,
     options.alpha_max = 0.9;
     options.alpha_diffusivity = 0.1;
     SimpleFluid::ScalarVoidFractionModel<Pack> model(mesh, options);
+    SimpleFluid::ScalarVoidFractionDriver<Pack> void_driver(mesh);
     FieldType initial_alpha(mesh, "initial_alpha_g");
     for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
     {
@@ -808,7 +820,7 @@ TEST(ScalarVoidFractionModelTest,
     };
     const auto inventory_before = global_integral(model.alpha_g());
 
-    model.update_explicit(0.2, nullptr, nullptr);
+    void_driver.advance(model, 0.2, nullptr, nullptr);
 
     const auto inventory_after = global_integral(model.alpha_g());
     double local_minimum = std::numeric_limits<double>::max();
@@ -873,6 +885,48 @@ TEST(ScalarVoidFractionModelTest,
             &local_partition_faces,
             &global_partition_faces);
         EXPECT_GT(global_partition_faces, 0);
+    }
+}
+
+TEST(ScalarVoidFractionModelTest, RejectsRankLocalSourceFailureAndAliasingThenReplays)
+{
+    auto mesh = make_native_distributed_line_mesh();
+    const auto communicator = mesh->owned_cell_map()->getComm();
+    SimpleFluid::ScalarVoidFractionOptions options;
+    options.initial_alpha = 0.2;
+    options.alpha_diffusivity = 0.1;
+    SimpleFluid::ScalarVoidFractionModel<Pack> model(mesh, options);
+    SimpleFluid::ScalarVoidFractionDriver<Pack> driver(mesh);
+    FieldType source(mesh, 0.1, "alpha_source");
+    FieldType boiling(mesh, 0.0, "alpha_boiling_source");
+    const auto accepted = model.snapshot();
+    if (communicator->getRank() == 0 && mesh->num_owned_cells() != 0)
+    {
+        source.set_owned_value(0, std::numeric_limits<double>::max());
+        boiling.set_owned_value(0, std::numeric_limits<double>::max());
+    }
+    EXPECT_THROW(driver.advance(model, 1.0e-310, &source, &boiling), std::runtime_error);
+
+    source.put_scalar(0.1);
+    const auto* aliased = communicator->getRank() == 0 ? &model.alpha_g() : &source;
+    EXPECT_THROW(driver.advance(model, 1.0, aliased, nullptr), std::invalid_argument);
+    for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
+    {
+        const auto cell = static_cast<Pack::local_ordinal_type>(owned);
+        EXPECT_DOUBLE_EQ(model.alpha_g().value(cell), 0.2);
+        EXPECT_DOUBLE_EQ(model.alpha_l().value(cell), 0.8);
+        EXPECT_DOUBLE_EQ(model.source_alpha_total().value(cell), 0.0);
+    }
+
+    model.restore(accepted);
+    constexpr double time_step = 0.5;
+    driver.advance(model, time_step, &source, nullptr);
+    for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
+    {
+        const auto cell = static_cast<Pack::local_ordinal_type>(owned);
+        EXPECT_NEAR(model.alpha_g().value(cell), 0.25, 1.0e-10);
+        EXPECT_NEAR(model.alpha_l().value(cell), 0.75, 1.0e-10);
+        EXPECT_NEAR(model.source_alpha_total().value(cell), 0.1, 1.0e-14);
     }
 }
 
@@ -1385,16 +1439,17 @@ TEST(ScalarSourceDecayTransportTest, SourceAndDecayAreAnalytic)
     options.group_count = 1;
     SimpleFluid::ScalarSourceDecayTransport<Pack> zero_model(
         mesh, options);
+    SimpleFluid::ScalarSourceDecayDriver<Pack> source_driver(mesh);
     FieldType alpha_l(mesh, 1.0, "alpha_l");
 
-    zero_model.advance(0.5, alpha_l, nullptr);
+    source_driver.advance(zero_model, 0.5, alpha_l, nullptr);
     EXPECT_DOUBLE_EQ(zero_model.concentration(0).value(0), 0.0);
 
     options.decay_constants = {2.0};
     options.initial_concentrations = {10.0};
     SimpleFluid::ScalarSourceDecayTransport<Pack> model(mesh, options);
 
-    model.advance(0.5, alpha_l, nullptr);
+    source_driver.advance(model, 0.5, alpha_l, nullptr);
     EXPECT_NEAR(
         model.concentration(0).value(0),
         10.0 * std::exp(-1.0),
@@ -1403,7 +1458,7 @@ TEST(ScalarSourceDecayTransportTest, SourceAndDecayAreAnalytic)
     options.initial_concentrations = {0.0};
     options.source_terms = {4.0};
     model.configure(options);
-    model.advance(0.5, alpha_l, nullptr);
+    source_driver.advance(model, 0.5, alpha_l, nullptr);
     const auto expected_source_solution =
         4.0 / 2.0 * (1.0 - std::exp(-1.0));
     EXPECT_NEAR(
@@ -1426,7 +1481,7 @@ TEST(ScalarSourceDecayTransportTest, SourceAndDecayAreAnalytic)
 
     options.decay_constants = {1.0e-18};
     model.configure(options);
-    model.advance(0.5, alpha_l, nullptr);
+    source_driver.advance(model, 0.5, alpha_l, nullptr);
     EXPECT_NEAR(model.concentration(0).value(0), 2.0, 1.0e-12);
 }
 
@@ -1439,9 +1494,10 @@ TEST(ScalarSourceDecayTransportTest, TinyDecayConstantPreservesFiniteSourceLimit
     options.decay_constants = {1.0e-320};
     options.source_terms = {4.0};
     SimpleFluid::ScalarSourceDecayTransport<Pack> model(mesh, options);
+    SimpleFluid::ScalarSourceDecayDriver<Pack> source_driver(mesh);
     FieldType alpha_l(mesh, 1.0, "alpha_l");
 
-    model.advance(0.5, alpha_l, nullptr);
+    source_driver.advance(model, 0.5, alpha_l, nullptr);
 
     const auto concentration = model.concentration(0).value(0);
     EXPECT_TRUE(std::isfinite(concentration));
@@ -1463,9 +1519,10 @@ TEST(ScalarSourceDecayTransportTest, LargeDecayStepUsesDirectExponentialResponse
     options.decay_constants = {1.0};
     options.source_terms = {1.0};
     SimpleFluid::ScalarSourceDecayTransport<Pack> model(mesh, options);
+    SimpleFluid::ScalarSourceDecayDriver<Pack> source_driver(mesh);
     FieldType alpha_l(mesh, 1.0, "alpha_l");
 
-    model.advance(1.0e16, alpha_l, nullptr);
+    source_driver.advance(model, 1.0e16, alpha_l, nullptr);
 
     const auto concentration = model.concentration(0).value(0);
     EXPECT_TRUE(std::isfinite(concentration));
@@ -1492,9 +1549,10 @@ TEST(ScalarSourceDecayTransportTest,
     options.initial_concentrations = {1.0e16};
     options.source_terms = {1.0};
     SimpleFluid::ScalarSourceDecayTransport<Pack> model(mesh, options);
+    SimpleFluid::ScalarSourceDecayDriver<Pack> source_driver(mesh);
     FieldType alpha_l(mesh, 1.0, "alpha_l");
 
-    model.advance(1.0e16, alpha_l, nullptr);
+    source_driver.advance(model, 1.0e16, alpha_l, nullptr);
 
     const auto concentration = model.concentration(0).value(0);
     EXPECT_NEAR(concentration, 1.0, 1.0e-14);
@@ -1518,9 +1576,10 @@ TEST(ScalarSourceDecayTransportTest,
     options.group_count = 1;
     options.initial_concentrations = {4.0};
     SimpleFluid::ScalarSourceDecayTransport<Pack> model(mesh, options);
+    SimpleFluid::ScalarSourceDecayDriver<Pack> source_driver(mesh);
     FieldType alpha_l(mesh, 0.8, "alpha_l");
 
-    model.advance(0.25, alpha_l, nullptr);
+    source_driver.advance(model, 0.25, alpha_l, nullptr);
     const auto volume = mesh->cell_volume(0);
     const auto initial_inventory =
         model.liquid_inventory(0).value(0) * volume;
@@ -1528,7 +1587,7 @@ TEST(ScalarSourceDecayTransportTest,
     EXPECT_NEAR(initial_inventory, 0.8 * 4.0 * volume, 1.0e-13);
 
     alpha_l.put_scalar(0.2);
-    model.advance(0.25, alpha_l, nullptr);
+    source_driver.advance(model, 0.25, alpha_l, nullptr);
 
     EXPECT_NEAR(model.concentration(0).value(0), 16.0, 1.0e-12);
     EXPECT_NEAR(
@@ -1551,12 +1610,13 @@ TEST(ScalarSourceDecayTransportTest,
     options.group_count = 1;
     options.effective_diffusivity = 0.25;
     SimpleFluid::ScalarSourceDecayTransport<Pack> model(mesh, options);
+    SimpleFluid::ScalarSourceDecayDriver<Pack> source_driver(mesh);
     FieldType alpha_l(mesh, 0.5, "alpha_l");
     alpha_l.set_value(1, 0.25);
     FieldType additional_source(mesh, 0.0, "scalar_inventory_source");
     additional_source.set_value(0, 5.0);
 
-    model.advance(0.1, alpha_l, &additional_source);
+    source_driver.advance(model, 0.1, alpha_l, &additional_source);
     const auto old_0 = model.concentration(0).value(0);
     const auto old_1 = model.concentration(0).value(1);
     ASSERT_GT(old_0, old_1);
@@ -1565,7 +1625,7 @@ TEST(ScalarSourceDecayTransportTest,
         model.liquid_inventory(0).value(0) * mesh->cell_volume(0)
       + model.liquid_inventory(0).value(1) * mesh->cell_volume(1);
     constexpr double time_step = 0.2;
-    model.advance(time_step, alpha_l, nullptr);
+    source_driver.advance(model, time_step, alpha_l, nullptr);
 
     Mesh::local_ordinal_type interior_face = -1;
     for (size_t face = 0; face < mesh->num_faces(); ++face)
@@ -1643,6 +1703,7 @@ TEST(ScalarSourceDecayTransportTest,
     SimpleFluid::ScalarSourceDecayOptions options;
     options.group_count = 1;
     NativeModel model(mesh, options);
+    SimpleFluid::ScalarSourceDecayDriver<Pack> source_driver(mesh);
     NativeField alpha_l(mesh, 0.7, "alpha_l");
     NativeField additional_source(mesh, "scalar_inventory_source");
     for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
@@ -1653,7 +1714,7 @@ TEST(ScalarSourceDecayTransportTest,
         additional_source.set_owned_value(cell_lid, 2.0 - x);
     }
     additional_source.sync_ghosts();
-    model.advance(0.1, alpha_l, &additional_source);
+    source_driver.advance(model, 0.1, alpha_l, &additional_source);
 
     const auto communicator = mesh->owned_cell_map()->getComm();
     NativeFaceField liquid_flux(mesh, 0.0, "liquid_face_flux");
@@ -1715,7 +1776,7 @@ TEST(ScalarSourceDecayTransportTest,
     }
 
     constexpr double time_step = 0.05;
-    model.advance(time_step, alpha_l, nullptr, &liquid_flux);
+    source_driver.advance(model, time_step, alpha_l, nullptr, &liquid_flux);
     const auto& diagnostics = model.last_inventory_diagnostics(0);
 
     double local_profile_change = 0.0;
@@ -1773,12 +1834,13 @@ TEST(ScalarSourceDecayTransportTest,
     SimpleFluid::ScalarSourceDecayOptions options;
     options.group_count = 1;
     NativeModel model(mesh, options);
+    SimpleFluid::ScalarSourceDecayDriver<Pack> source_driver(mesh);
     NativeField alpha_l(mesh, 0.7, "alpha_l");
     NativeFaceField liquid_flux(mesh, 0.0, "liquid_face_flux");
     const auto* selected_flux =
         communicator->getRank() == 0 ? &liquid_flux : nullptr;
     EXPECT_THROW(
-        model.advance(0.05, alpha_l, nullptr, selected_flux),
+        source_driver.advance(model, 0.05, alpha_l, nullptr, selected_flux),
         std::invalid_argument);
 
     NativeModel invalid_field_model(mesh, options);
@@ -1787,7 +1849,7 @@ TEST(ScalarSourceDecayTransportTest,
         alpha_l.set_owned_value(0, -0.1);
     }
     EXPECT_THROW(
-        invalid_field_model.advance(0.05, alpha_l, nullptr),
+        source_driver.advance(invalid_field_model, 0.05, alpha_l, nullptr),
         std::invalid_argument);
 
     NativeModel inconsistent_timestep_model(mesh, options);
@@ -1795,8 +1857,7 @@ TEST(ScalarSourceDecayTransportTest,
     const auto rank_dependent_time_step =
         communicator->getRank() == 0 ? 0.05 : 0.1;
     EXPECT_THROW(
-        inconsistent_timestep_model.advance(
-            rank_dependent_time_step, alpha_l, nullptr),
+        source_driver.advance(inconsistent_timestep_model, rank_dependent_time_step, alpha_l, nullptr),
         std::invalid_argument);
 
 }
@@ -1828,6 +1889,7 @@ TEST(ScalarSourceDecayTransportTest,
     options.group_count = 1;
     options.initial_concentrations = {1.0};
     NativeModel model(mesh, options);
+    SimpleFluid::ScalarSourceDecayDriver<Pack> source_driver(mesh);
 
     EXPECT_THROW(model.configure(divergent_groups), std::invalid_argument);
     EXPECT_TRUE(model.enabled());
@@ -1866,7 +1928,7 @@ TEST(ScalarSourceDecayTransportTest,
     }
     additional_source.sync_ghosts();
     EXPECT_THROW(
-        model.advance(0.05, alpha_l, &additional_source),
+        source_driver.advance(model, 0.05, alpha_l, &additional_source),
         std::invalid_argument);
 }
 
@@ -1878,6 +1940,7 @@ TEST(ScalarSourceDecayTransportTest, BoundaryOutflowClosesInventoryBalance)
     options.group_count = 1;
     options.initial_concentrations = {4.0};
     SimpleFluid::ScalarSourceDecayTransport<Pack> model(mesh, options);
+    SimpleFluid::ScalarSourceDecayDriver<Pack> source_driver(mesh);
     FieldType alpha_l(mesh, 0.75, "alpha_l");
     SimpleFluid::FaceField<Pack> liquid_flux(
         mesh, 0.0, "liquid_face_flux");
@@ -1896,7 +1959,7 @@ TEST(ScalarSourceDecayTransportTest, BoundaryOutflowClosesInventoryBalance)
     liquid_flux.set_value(outlet, 0.25);
 
     constexpr double time_step = 0.2;
-    model.advance(time_step, alpha_l, nullptr, &liquid_flux);
+    source_driver.advance(model, time_step, alpha_l, nullptr, &liquid_flux);
     const auto& diagnostics = model.last_inventory_diagnostics(0);
     const auto expected_concentration =
         4.0 / (1.0 + time_step * 0.25 / mesh->cell_volume(0));
@@ -1911,6 +1974,82 @@ TEST(ScalarSourceDecayTransportTest, BoundaryOutflowClosesInventoryBalance)
     EXPECT_NEAR(diagnostics.balance_error, 0.0, 1.0e-12);
 }
 
+TEST(ScalarSourceDecayTransportTest, RejectsLateBalanceFailureAndAliasingThenReplays)
+{
+    auto mesh = make_native_distributed_line_mesh();
+    SimpleFluid::ScalarSourceDecayOptions options;
+    options.group_count = 2;
+    options.decay_constants = {1.0e307, 2.0e307};
+    options.effective_diffusivity = 0.25;
+    SimpleFluid::ScalarSourceDecayTransport<Pack> model(mesh, options);
+    SimpleFluid::ScalarSourceDecayDriver<Pack> driver(mesh);
+    FieldType alpha_l(mesh, 0.5, "alpha_l");
+    constexpr double valid_source = 1.0e307;
+    constexpr double step = 0.1;
+    FieldType source(mesh, valid_source, "scalar_inventory_source");
+    driver.advance(model, step, alpha_l, &source);
+    const auto accepted = model.snapshot();
+    const auto* output = model.output_fields().at("scalar_1");
+    std::vector<SimpleFluid::ScalarInventoryDiagnostics<double>> diagnostics;
+    for (size_t group = 0; group < model.group_count(); ++group)
+        diagnostics.push_back(model.last_inventory_diagnostics(group));
+
+    const auto check_accepted = [&]
+    {
+        EXPECT_EQ(model.output_fields().at("scalar_1"), output);
+        for (size_t group = 0; group < model.group_count(); ++group)
+        {
+            const auto expected = valid_source / options.decay_constants[group];
+            for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
+            {
+                const auto cell = static_cast<Pack::local_ordinal_type>(owned);
+                EXPECT_NEAR(model.liquid_inventory(group).value(cell), expected, 1.0e-11);
+                EXPECT_NEAR(model.concentration(group).value(cell), 2.0 * expected, 1.0e-11);
+                EXPECT_DOUBLE_EQ(model.source(group).value(cell), valid_source);
+            }
+            const auto& current = model.last_inventory_diagnostics(group);
+            EXPECT_DOUBLE_EQ(current.source_added, diagnostics[group].source_added);
+            EXPECT_DOUBLE_EQ(current.decay_removed, diagnostics[group].decay_removed);
+            EXPECT_DOUBLE_EQ(current.inventory_after, diagnostics[group].inventory_after);
+            EXPECT_DOUBLE_EQ(current.balance_error, diagnostics[group].balance_error);
+        }
+    };
+    check_accepted();
+
+    const auto communicator = mesh->owned_cell_map()->getComm();
+    if (communicator->getRank() == 0 && mesh->num_owned_cells() != 0)
+        source.set_owned_value(0, std::numeric_limits<double>::max() / 2.0);
+    // Fast decay keeps the solution finite. The integrated gross source
+    // overflows on rank zero and is rejected in the final balance.
+    try
+    {
+        driver.advance(model, 4.0, alpha_l, &source);
+        FAIL() << "Expected overflow in the final scalar inventory balance.";
+    }
+    catch (const std::runtime_error& error)
+    {
+        EXPECT_NE(std::string(error.what()).find("non-finite inventory balance"), std::string::npos) << error.what();
+    }
+    check_accepted();
+
+    source.put_scalar(valid_source);
+    const auto* aliased = communicator->getRank() == 0 ? &model.source(0) : &source;
+    EXPECT_THROW(driver.advance(model, step, alpha_l, aliased), std::invalid_argument);
+    check_accepted();
+
+    model.restore(accepted);
+    driver.advance(model, step, alpha_l, &source);
+    for (size_t group = 0; group < model.group_count(); ++group)
+        EXPECT_NEAR(
+            model.last_inventory_diagnostics(group).inventory_after, diagnostics[group].inventory_after, 1.0e-11);
+    EXPECT_EQ(model.output_fields().at("scalar_1"), output);
+
+    SimpleFluid::ScalarSourceDecayTransport<Pack> foreign(mesh, options);
+    EXPECT_THROW(foreign.restore(accepted), std::invalid_argument);
+    model.configure(options);
+    EXPECT_THROW(model.restore(accepted), std::invalid_argument);
+}
+
 /** @brief Verify scalar_group diffusion includes explicit non-orthogonal correction. */
 TEST(ScalarSourceDecayTransportTest,
      EffectiveDiffusivityIncludesExplicitNonOrthogonalCorrection)
@@ -1920,6 +2059,7 @@ TEST(ScalarSourceDecayTransportTest,
     options.group_count = 1;
     options.effective_diffusivity = 0.2;
     SimpleFluid::ScalarSourceDecayTransport<Pack> model(mesh, options);
+    SimpleFluid::ScalarSourceDecayDriver<Pack> source_driver(mesh);
     FieldType alpha_l(mesh, 0.6, "alpha_l");
     FieldType additional_source(mesh, "scalar_inventory_source");
     for (Mesh::local_ordinal_type cell_lid = 0;
@@ -1934,7 +2074,7 @@ TEST(ScalarSourceDecayTransportTest,
     }
     additional_source.sync_ghosts();
 
-    model.advance(0.05, alpha_l, &additional_source);
+    source_driver.advance(model, 0.05, alpha_l, &additional_source);
 
     FieldType old_concentration(mesh, "scalar_group_old_concentration");
     for (Mesh::local_ordinal_type cell_lid = 0;
@@ -2066,7 +2206,7 @@ TEST(ScalarSourceDecayTransportTest,
     ASSERT_TRUE(corrected_statistics.converged);
     ASSERT_TRUE(orthogonal_statistics.converged);
 
-    model.advance(time_step, alpha_l, nullptr);
+    source_driver.advance(model, time_step, alpha_l, nullptr);
     const auto inventory_after = global_inventory();
 
     double max_non_orthogonal_effect = 0.0;

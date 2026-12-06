@@ -1,6 +1,6 @@
 /** @file SolverDiagnostics.hh Independent final-state equation evidence. */
 #pragma once
-#include "FVM/SteadyDiagnostics.hh"
+#include "solvers/SteadyDiagnostics.hh"
 #include <array>
 #include <optional>
 #include <string>

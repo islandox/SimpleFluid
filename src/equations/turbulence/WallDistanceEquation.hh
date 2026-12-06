@@ -10,14 +10,14 @@
  */
 
 #pragma once
-#include "utils/export_helper.hh"
-
-#include "geometry/MeshConcepts.hh"
 #include "FVM/NonOrthogonalTreatment.hh"
+#include "dataclass/BoundaryConditions.hh"
+#include "dataclass/LinearSolverOptions.hh"
 #include "dataclass/typedefs.hh"
 #include "fields/MeshFieldTraits.hh"
+#include "geometry/MeshConcepts.hh"
 #include "geometry/MeshHandle.hh"
-#include "dataclass/LinearSolverOptions.hh"
+#include "utils/export_helper.hh"
 
 namespace SimpleFluid
 {
@@ -30,8 +30,7 @@ namespace SimpleFluid
  */
 struct WallDistanceEquationOptions
 {
-    FVM::NonOrthogonalTreatment non_orthogonal_treatment =
-        FVM::NonOrthogonalTreatment::Explicit;
+    FVM::NonOrthogonalTreatment non_orthogonal_treatment = FVM::NonOrthogonalTreatment::Explicit;
     int non_orthogonal_correctors = 2;
     LinearSolverOptions linear_solver{};
 };
@@ -41,13 +40,12 @@ struct WallDistanceEquationOptions
  * @throws std::invalid_argument for invalid treatment, corrector, or solver
  *         controls.
  */
-SIMPLEFLUID_EQUATIONS_EXPORT void validate_wall_distance_equation_options(
-    const WallDistanceEquationOptions& options);
+SIMPLEFLUID_EQUATIONS_EXPORT void validate_wall_distance_equation_options(const WallDistanceEquationOptions& options);
 
 /**
- * @brief Recover a positive cell-centered wall-distance field in parallel.
+ * @brief Close the Poisson problem and recover cell-centered wall distance.
  *
- * The equation solves
+ * The potential satisfies
  * @f[
  *   -\nabla^2\psi = 1
  * @f]
@@ -60,21 +58,34 @@ SIMPLEFLUID_EQUATIONS_EXPORT void validate_wall_distance_equation_options(
  *             + \lvert\nabla\psi\rvert}.
  * @f]
  *
- * Boundary names and numerical controls must agree on every rank. A selected
- * name is valid when at least one physical face with that name exists
- * globally; ranks without a local selected wall participate normally.
- *
  * @tparam Pack Tpetra type pack used by the mesh and fields.
  * @tparam MeshType Mesh and associated field-storage backend.
  */
-template <TpetraTypePack Pack = DefaultTpetraTypes,
-          SimpleFluid::MeshType MeshType = MeshHandle<Pack>>
+template<TpetraTypePack Pack = DefaultTpetraTypes, SimpleFluid::MeshType MeshType = MeshHandle<Pack>>
 class SIMPLEFLUID_EQUATIONS_EXPORT PoissonWallDistanceEquation
 {
 public:
     using mesh_type = MeshType;
     using field_type = typename MeshFieldTraits<Pack, mesh_type>::scalar_cell_type;
+    using gradient_field_type = typename MeshFieldTraits<Pack, mesh_type>::vector_cell_type;
     using scalar_type = typename Pack::scalar_type;
+    using local_ordinal_type = typename Pack::local_ordinal_type;
+
+    class SIMPLEFLUID_EQUATIONS_LOCAL ClosedProblem
+    {
+    public:
+        static constexpr scalar_type diffusivity = scalar_type{1};
+
+        BoundaryCondition boundary_condition(int batch_id, size_t) const;
+        constexpr scalar_type source(local_ordinal_type) const noexcept { return scalar_type{1}; }
+
+    private:
+        friend class PoissonWallDistanceEquation;
+        ClosedProblem(SP<const mesh_type> mesh, ArrString sorted_wall_names) noexcept;
+
+        SP<const mesh_type> d_mesh;
+        ArrString d_sorted_wall_names;
+    };
 
     /**
      * @brief Construct the equation on a distributed mesh.
@@ -82,27 +93,24 @@ public:
      */
     explicit PoissonWallDistanceEquation(SP<const mesh_type> mesh);
 
-    /**
-     * @brief Solve for distance to the union of selected wall boundaries.
-     *
-     * The output is replaced atomically after a converged solve produces
-     * finite, strictly positive values in every owned cell.
-     *
-     * @param wall_boundary_names Exterior batch names treated as walls.
-     * @param[out] wall_distance Cell-centered distance to the selected walls.
-     * @param options Non-orthogonal and linear-solver controls.
-     * @throws std::invalid_argument for invalid or rank-inconsistent inputs.
-     * @throws std::runtime_error if the solve fails or produces invalid data.
-     */
-    void solve(const ArrString& wall_boundary_names,
-               field_type& wall_distance,
-               const WallDistanceEquationOptions& options = {}) const;
+    SIMPLEFLUID_EQUATIONS_LOCAL const SP<const mesh_type>& mesh_ptr() const noexcept { return d_mesh; }
+
+    /** Supply the Poisson coefficients after the driver validates sorted wall names collectively. */
+    SIMPLEFLUID_EQUATIONS_LOCAL ClosedProblem close(ArrString sorted_wall_names) const noexcept;
+
+    /** Validate the owned potential values after the linear solve. */
+    SIMPLEFLUID_EQUATIONS_LOCAL void validate_potential(const field_type& potential) const;
+
+    /** Recover strictly positive distance in the owned cells of the trial field. */
+    SIMPLEFLUID_EQUATIONS_LOCAL void recover_distance(
+        const field_type& potential, const gradient_field_type& potential_gradient, field_type& candidate) const;
 
 private:
     SP<const mesh_type> d_mesh;
 };
 
-extern template class PoissonWallDistanceEquation<
-    DefaultTpetraTypes, MeshHandle<DefaultTpetraTypes>>;
+extern template class PoissonWallDistanceEquation<DefaultTpetraTypes, MeshHandle<DefaultTpetraTypes>>;
 
 } // namespace SimpleFluid
+
+#include "equations/turbulence/WallDistanceEquation.ipp"

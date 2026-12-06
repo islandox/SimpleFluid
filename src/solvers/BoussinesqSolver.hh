@@ -13,7 +13,7 @@
 #include "FVM/TransportSystem.hh"
 #include "equations/BoussinesqMomentumEquation.hh"
 #include "solvers/TemperatureSolveDriver.hh"
-#include "equations/turbulence/TurbulenceModel.hh"
+#include "solvers/TurbulenceSolveDriver.hh"
 #include "solvers/FluidSolver.hh"
 
 #include <algorithm>
@@ -162,6 +162,9 @@ protected:
     void refresh_geometry_dependent_state() override;
 
 private:
+    using turbulence_driver_type = TurbulenceSolveDriver<Pack, mesh_type>;
+    turbulence_driver_type d_turbulence_driver;
+
     friend class MultiphysicsSolverCoupler<Pack>;
 
     void begin_step();

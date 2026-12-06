@@ -146,7 +146,7 @@ auto IncompressibleIsothermalSolver<Pack>::configure_turbulence(const Turbulence
                                     "buoyancy production.");
     }
     auto& model = stored_turbulence_model();
-    model.configure(options, stored_material_properties(), d_reference_density);
+    d_turbulence_driver.configure(model, options, stored_material_properties(), d_reference_density);
     return model;
 }
 
@@ -160,7 +160,7 @@ auto IncompressibleIsothermalSolver<Pack>::configure_turbulence(const Database& 
 /** @brief Disable the active turbulence model. */
 template<TpetraTypePack Pack> bool IncompressibleIsothermalSolver<Pack>::remove_turbulence_model() noexcept
 {
-    return stored_turbulence_model().disable();
+    return d_turbulence_driver.disable(stored_turbulence_model());
 }
 
 /** @brief Return the mutable active turbulence model. */
@@ -312,7 +312,7 @@ template<TpetraTypePack Pack> void IncompressibleIsothermalSolver<Pack>::step()
         if (auto* turbulence = find_turbulence_model())
         {
             const auto turbulence_timing = this->d_solver_timings.scope(SolverPhase::Turbulence);
-            const auto statistics = turbulence->advance(velocity(), projected_face_fluxes(),
+            const auto statistics = d_turbulence_driver.advance(*turbulence, velocity(), projected_face_fluxes(),
                 isothermal_velocity_boundary_cache(), d_problem.time_options().time_step, stored_material_properties(),
                 d_reference_density, d_problem.time_options().non_orthogonal_treatment, d_problem.linear_options());
             d_last_step_statistics.add(statistics);
@@ -531,7 +531,7 @@ auto IncompressibleIsothermalSolver<Pack>::evaluate_diagnostics(const SolverDiag
     diagnostic_p.owned_data().update(scalar_type{1},this->pressure().owned_data(),scalar_type{});
     diagnostic_u.sync_ghosts();diagnostic_p.sync_ghosts();
     const auto* active = find_turbulence_model();
-    std::optional<typename turbulence_model_type::Diagnostics> turbulence;
+    std::optional<typename turbulence_driver_type::Diagnostics> turbulence;
     const auto cache=FVM::cache_velocity_boundary_conditions<Pack>(d_mesh,d_problem.boundary_conditions());
     face_flux_field_type flux(d_mesh,"turbulence_diagnostic_flux");
     flux.data().update(scalar_type{1},this->pressure_corrected_face_fluxes().data(),scalar_type{});flux.sync_ghosts();
@@ -542,7 +542,7 @@ auto IncompressibleIsothermalSolver<Pack>::evaluate_diagnostics(const SolverDiag
             cache,d_problem.boundary_conditions().pressure,workspace,flux,d_problem.time_options().pressure_gradient_scheme);
     }
 
-    if(active) turbulence.emplace(active->evaluate_diagnostics(diagnostic_u,flux,cache,
+    if(active) turbulence.emplace(d_turbulence_driver.evaluate_diagnostics(*active, diagnostic_u,flux,cache,
         d_problem.time_options().time_step,stored_material_properties(),d_reference_density,
         d_problem.time_options().non_orthogonal_treatment,nullptr,d_problem.time_options().physical_time,options.include_cell_data));
     const auto* rebuilt=turbulence ? turbulence->model.get() : nullptr;

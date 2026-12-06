@@ -480,12 +480,7 @@ template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALES
                 coupler.d_reacting_gas_model->restore_for_ale_replay(*reacting_snapshot);
         }
         if (void_snapshot)
-        {
-            if (refresh_metrics)
-                coupler.d_scalar_void_fraction_model->restore(*void_snapshot);
-            else
-                coupler.d_scalar_void_fraction_model->restore_for_ale_replay(*void_snapshot);
-        }
+            coupler.d_scalar_void_fraction_model->restore(*void_snapshot);
         d_solver.d_last_step_statistics = accepted_statistics;
         d_solver.pressure_velocity_residuals() = accepted_residuals;
         d_solver.d_last_volume_continuity_residuals = accepted_volume_residuals;

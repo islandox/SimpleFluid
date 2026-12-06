@@ -2911,7 +2911,9 @@ template<TpetraTypePack Pack> void MultiphysicsSolverCoupler<Pack>::update_void_
         return;
     }
 
-    d_scalar_void_fraction_model->update_explicit(time_step,
+    if (!d_scalar_void_fraction_driver)
+        d_scalar_void_fraction_driver.emplace(d_solver->d_mesh);
+    d_scalar_void_fraction_driver->advance(*d_scalar_void_fraction_model, time_step,
         d_reacting_gas_model ? &d_reacting_gas_model->source_alpha_reaction() : nullptr,
         d_boiling_source_model ? &d_boiling_source_model->source_alpha_boil() : nullptr);
 
@@ -3671,9 +3673,9 @@ template<TpetraTypePack Pack> void MultiphysicsSolverCoupler<Pack>::refresh_geom
     {
         d_reacting_gas_model->refresh_geometry(geometry);
     }
-    if (d_scalar_void_fraction_model)
+    if (d_scalar_void_fraction_driver)
     {
-        d_scalar_void_fraction_model->refresh_geometry(geometry);
+        d_scalar_void_fraction_driver->refresh_geometry(geometry);
     }
     if (d_liquid_mass_inventory)
     {

@@ -13,23 +13,21 @@
 
 #include "geometry/MeshConcepts.hh"
 
-#include "FVM/TransportSystem.hh"
-#include "equations/CollectiveValidation.hh"
+#include "FVM/TransportAssemblyPacks.hh"
 #include "dataclass/Database.hh"
 #include "dataclass/DatabaseOptionReader.hh"
 #include "dataclass/typedefs.hh"
 #include "fields/MeshFieldTraits.hh"
-#include "solvers/BelosLinearSolver.hh"
 
 #include <Teuchos_CommHelpers.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <map>
 #include <memory>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -213,66 +211,19 @@ public:
         const ScalarSourceDecayTransport* owner = nullptr;
         std::shared_ptr<const int> configuration;
         std::uint64_t epoch{};
-        std::array<std::vector<std::vector<scalar_type>>,3> values;
+        std::array<std::vector<std::vector<scalar_type>>, 3> values;
         std::vector<diagnostics_type> diagnostics;
         bool inventory_initialized{};
     };
 
-    StateSnapshot snapshot() const
-    {
-        StateSnapshot saved;
-        saved.owner=this; saved.configuration=d_snapshot_configuration;
-        saved.epoch=mesh_geometry_epoch(*d_mesh);
-        const std::array groups{&d_fields,&d_inventories,&d_sources};
-        for(size_t kind=0;kind<groups.size();++kind)
-            for(const auto& field:*groups[kind])
-            {
-                auto& values=saved.values[kind].emplace_back();
-                for(size_t i=0;i<d_mesh->num_owned_cells();++i) values.push_back(field->value(i));
-            }
-        saved.diagnostics=d_last_inventory_diagnostics;
-        saved.inventory_initialized=d_inventory_initialized;
-        return saved;
-    }
-
-    void restore(const StateSnapshot& saved)
-    {
-        collective_detail::collective_local_validation(*d_mesh,"Scalar group snapshot restore",[&]
-        {
-            if(saved.owner!=this || saved.configuration!=d_snapshot_configuration || saved.epoch!=mesh_geometry_epoch(*d_mesh))
-                throw std::invalid_argument("Scalar group snapshot is foreign or stale.");
-        });
-        const std::array groups{&d_fields,&d_inventories,&d_sources};
-        for(size_t kind=0;kind<groups.size();++kind)
-            for(size_t group=0;group<groups[kind]->size();++group)
-            {
-                auto& field=*groups[kind]->at(group);
-                for(size_t i=0;i<d_mesh->num_owned_cells();++i) field.set_owned_value(i,saved.values[kind][group][i]);
-                field.sync_ghosts();
-            }
-        d_last_inventory_diagnostics=saved.diagnostics;
-        d_inventory_initialized=saved.inventory_initialized;
-        d_transport_solver.reset();
-    }
+    [[nodiscard]] StateSnapshot snapshot() const;
+    void restore(const StateSnapshot& saved);
 
     /**
      * @brief Construct a scalar_group model on a mesh.
-     * @note Construction validates options collectively on the mesh
-     *       communicator.
+     * @note Construction validates options collectively on the mesh communicator.
      */
-    ScalarSourceDecayTransport(
-        SP<const mesh_type> mesh,
-        ScalarSourceDecayOptions options = {})
-        : d_mesh(std::move(mesh))
-    {
-        if (!d_mesh)
-        {
-            throw std::invalid_argument(
-                "ScalarSourceDecayTransport requires a non-null mesh.");
-        }
-        d_transport_geometry_cache.emplace(*d_mesh);
-        configure(options);
-    }
+    ScalarSourceDecayTransport(SP<const mesh_type> mesh, ScalarSourceDecayOptions options = {});
 
     /**
      * @brief Replace scalar_group options and rebuild group fields.
@@ -344,36 +295,57 @@ public:
      */
     void initialize_inventory(const field_type& alpha_l);
 
-    /**
-     * @brief Advance reaction and diffusion without an advecting face flux.
-     *
-     * The optional source is a scalar inventory rate, independent of thermal input.
-     */
-    void advance(
-        scalar_type time_step,
-        const field_type& alpha_l,
-        const field_type* additional_source)
-    {
-        advance(time_step, alpha_l, additional_source, nullptr);
-    }
-
-    /**
-     * @brief Advance conserved scalar_group inventories by one reaction/transport step.
-     *
-     * @param time_step Positive physical timestep in seconds.
-     * @param alpha_l Current liquid volume fraction.
-     * @param additional_source Optional nonnegative scalar inventory source per bulk volume per second,
-     *        added directly to every configured scalar group; no heat/yield conversion.
-     * @param liquid_face_flux Optional owner-oriented volumetric liquid flux.
-     *        When absent, the transport solve contains diffusion only.
-     */
-    void advance(
-        scalar_type time_step,
-        const field_type& alpha_l,
-        const field_type* additional_source,
-        const face_flux_field_type* liquid_face_flux);
-
 private:
+    template<TpetraTypePack, SimpleFluid::MeshType> friend class ScalarSourceDecayDriver;
+
+    struct SIMPLEFLUID_EQUATIONS_LOCAL GroupCandidate
+    {
+        explicit GroupCandidate(const SP<const mesh_type>& mesh);
+
+        field_type concentration;
+        field_type inventory;
+        field_type source;
+        diagnostics_type diagnostics;
+        scalar_type reaction_inventory_reference{};
+    };
+
+    struct SIMPLEFLUID_EQUATIONS_LOCAL TransportWeights
+    {
+        explicit TransportWeights(const SP<const mesh_type>& mesh);
+
+        field_type liquid_fraction;
+        field_type diffusivity;
+    };
+
+    struct SIMPLEFLUID_EQUATIONS_LOCAL GroupTransportRequest
+    {
+        FVM::WeightedScalarTerms<Pack, mesh_type> terms;
+        FVM::CoefficientTransportBoundary<Pack, mesh_type> boundary;
+        FVM::WeightedScalarAssemblyOptions<Pack, mesh_type> options;
+    };
+
+    SIMPLEFLUID_EQUATIONS_LOCAL
+    bool prepare_step(scalar_type time_step, const field_type& alpha_l, const field_type* additional_source,
+        const face_flux_field_type* liquid_face_flux) const;
+
+    SIMPLEFLUID_EQUATIONS_LOCAL
+    void evaluate_reaction(size_t group, scalar_type time_step, const field_type& alpha_l,
+        const field_type* additional_source, GroupCandidate& candidate) const;
+
+    SIMPLEFLUID_EQUATIONS_LOCAL
+    void prepare_transport_weights(const field_type& alpha_l, TransportWeights& weights) const;
+
+    SIMPLEFLUID_EQUATIONS_LOCAL
+    GroupTransportRequest close_group_transport(scalar_type time_step, const GroupCandidate& candidate,
+        const TransportWeights& weights, const face_flux_field_type& face_flux, field_type& old_concentration) const;
+
+    SIMPLEFLUID_EQUATIONS_LOCAL
+    void accept_transport_candidate(const field_type& old_concentration, const TransportWeights& weights,
+        GroupCandidate& candidate) const;
+
+    SIMPLEFLUID_EQUATIONS_LOCAL
+    void commit_step(const std::vector<GroupCandidate>& candidates);
+
     /** @brief Validate options collectively before group-dependent allocation. */
     SIMPLEFLUID_EQUATIONS_LOCAL
     void validate_collective_configuration(
@@ -403,29 +375,11 @@ private:
     void validate_liquid_fraction_field(const field_type& alpha_l) const;
 
     SIMPLEFLUID_EQUATIONS_LOCAL
-    void reconstruct_concentrations(const field_type& alpha_l);
+    void reconstruct_concentrations(const field_type& alpha_l, GroupCandidate& candidate) const;
 
-    /** @brief Advect/diffuse concentrations while preserving liquid inventory. */
     SIMPLEFLUID_EQUATIONS_LOCAL
-    void transport(
-        scalar_type time_step,
-        const field_type& alpha_l,
-        const face_flux_field_type* liquid_face_flux);
-
-    /**
-     * @brief Finish the replicated step balance after transport.
-     * @param time_step Physical timestep in seconds.
-     * @param alpha_l Liquid volume fraction used for inventory conversion.
-     * @param liquid_face_flux Optional owner-oriented liquid flux used by transport.
-     * @param reaction_inventory_reference Direct post-reaction inventories
-     *        before positivity clipping.
-     */
-    SIMPLEFLUID_EQUATIONS_LOCAL
-    void update_inventory_diagnostics(
-        scalar_type time_step,
-        const field_type& alpha_l,
-        const face_flux_field_type* liquid_face_flux,
-        const std::vector<scalar_type>& reaction_inventory_reference);
+    void update_inventory_diagnostics(scalar_type time_step, const field_type& alpha_l,
+        const face_flux_field_type* liquid_face_flux, GroupCandidate& candidate) const;
 
     /** @brief Sum a rank-local scalar and replicate it on every rank. */
     scalar_type global_sum(scalar_type local_value) const
@@ -480,8 +434,6 @@ private:
 
     std::shared_ptr<const int> d_snapshot_configuration;
     SP<const mesh_type> d_mesh;
-    std::optional<FVM::TransportGeometryCache<mesh_type>>
-        d_transport_geometry_cache;
     ScalarSourceDecayOptions d_options;
     ArrReal d_decay_constants;
     ArrReal d_initial_concentrations;
@@ -491,7 +443,7 @@ private:
     std::vector<std::unique_ptr<field_type>> d_sources;
     std::vector<diagnostics_type> d_last_inventory_diagnostics;
     std::map<std::string, const field_type*> d_output_fields;
-    BelosLinearSolver<Pack> d_transport_solver;
+    std::uint64_t d_restore_generation = 0;
     bool d_inventory_initialized = false;
 };
 extern template class ScalarSourceDecayTransport<DefaultTpetraTypes, MeshHandle<DefaultTpetraTypes>>;

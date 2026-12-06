@@ -15,6 +15,7 @@
 #include "fields/CellField.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
+#include "solvers/WallDistanceSolveDriver.hh"
 #include "utils/testing_environment.hh"
 
 #include <Teuchos_CommHelpers.hpp>
@@ -31,6 +32,7 @@ using Pack = SimpleFluid::TpetraTypes<>;
 using Mesh = SimpleFluid::MeshHandle<Pack>;
 using Field = SimpleFluid::CellField<Pack>;
 using Equation = SimpleFluid::PoissonWallDistanceEquation<Pack>;
+using Driver = SimpleFluid::WallDistanceSolveDriver<Pack>;
 
 using utils_test::KokkosEnvironment;
 
@@ -63,7 +65,7 @@ double solve_maximum_error(size_t cell_count,
     SimpleFluid::WallDistanceEquationOptions options;
     options.linear_solver.tolerance = 1.0e-12;
     options.linear_solver.max_iterations = 500;
-    equation.solve(walls, distance, options);
+    Driver{}.solve(equation, walls, distance, options);
 
     double local_error = 0.0;
     for (size_t local = 0; local < mesh->num_local_cells(); ++local)
@@ -93,6 +95,7 @@ TEST(WallDistanceEquationTest, SolvesOnNativeMeshHandle)
         SimpleFluid::MeshFieldTraits<Pack, NativeMesh>::scalar_cell_type;
     using NativeEquation =
         SimpleFluid::PoissonWallDistanceEquation<Pack, NativeMesh>;
+    using NativeDriver = SimpleFluid::WallDistanceSolveDriver<Pack, NativeMesh>;
 
     SimpleFluid::ArrReal x_coordinates;
     for (size_t point = 0; point <= 8; ++point)
@@ -112,7 +115,7 @@ TEST(WallDistanceEquationTest, SolvesOnNativeMeshHandle)
     SimpleFluid::WallDistanceEquationOptions options;
     options.linear_solver.tolerance = 1.0e-12;
     options.linear_solver.max_iterations = 500;
-    equation.solve({"xmin"}, distance, options);
+    NativeDriver{}.solve(equation, {"xmin"}, distance, options);
 
     double maximum_error = 0.0;
     for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
@@ -157,12 +160,12 @@ TEST(WallDistanceEquationTest, RejectsInvalidSelectionsWithoutPublishing)
     Field distance(mesh, 17.0, "wall_distance");
     Equation equation(mesh);
 
-    EXPECT_THROW(equation.solve({}, distance), std::invalid_argument);
+    EXPECT_THROW(Driver{}.solve(equation, {}, distance), std::invalid_argument);
     EXPECT_THROW(
-        equation.solve({"xmin", "xmin"}, distance),
+        Driver{}.solve(equation, {"xmin", "xmin"}, distance),
         std::invalid_argument);
     EXPECT_THROW(
-        equation.solve({"not_a_boundary"}, distance),
+        Driver{}.solve(equation, {"not_a_boundary"}, distance),
         std::invalid_argument);
 
     for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
@@ -183,7 +186,7 @@ TEST(WallDistanceEquationTest, RejectsOutputOnAnotherMesh)
     Equation equation(mesh);
 
     EXPECT_THROW(
-        equation.solve({"xmin"}, other_distance),
+        Driver{}.solve(equation, {"xmin"}, other_distance),
         std::invalid_argument);
 }
 
@@ -191,7 +194,7 @@ TEST(WallDistanceEquationTest, RejectsOutputOnAnotherMesh)
  * @brief Invalid caller storage is rejected before either field view changes.
  *
  * Replacing the overlap map models a late output-import failure without
- * corrupting the underlying values. The equation must validate that commit
+ * corrupting the underlying values. The driver must validate that commit
  * precondition before solving instead of updating owned values first.
  */
 TEST(WallDistanceEquationTest,
@@ -213,7 +216,7 @@ TEST(WallDistanceEquationTest,
     // leaves the values intact while making the caller's ghost import invalid.
     distance.overlap_data().replaceMap(mesh->owned_cell_map());
     EXPECT_THROW(
-        equation.solve({"xmin"}, distance),
+        Driver{}.solve(equation, {"xmin"}, distance),
         std::invalid_argument);
     distance.overlap_data().replaceMap(expected_overlap_map);
 
@@ -277,7 +280,7 @@ TEST(WallDistanceEquationTest, DistributedSolveSupportsRankWithoutLocalWall)
     SimpleFluid::WallDistanceEquationOptions options;
     options.linear_solver.tolerance = 1.0e-12;
     options.linear_solver.max_iterations = 500;
-    ASSERT_NO_THROW(equation.solve({"xmin"}, distance, options));
+    ASSERT_NO_THROW(Driver{}.solve(equation, {"xmin"}, distance, options));
 
     double local_error = 0.0;
     for (size_t local = 0; local < mesh->num_local_cells(); ++local)
@@ -314,7 +317,7 @@ TEST(WallDistanceEquationTest, RejectsRankInconsistentWallSelection)
             ? SimpleFluid::ArrString{"xmin"}
             : SimpleFluid::ArrString{"xmax"};
     EXPECT_THROW(
-        equation.solve(walls, distance),
+        Driver{}.solve(equation, walls, distance),
         std::invalid_argument);
 }
 

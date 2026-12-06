@@ -13,18 +13,17 @@
 
 #include "geometry/MeshConcepts.hh"
 
-#include "FVM/TransportSystem.hh"
+#include "FVM/TransportAssemblyPacks.hh"
 #include "dataclass/Database.hh"
 #include "dataclass/DatabaseOptionReader.hh"
 #include "dataclass/typedefs.hh"
 #include "fields/MeshFieldTraits.hh"
-#include "solvers/BelosLinearSolver.hh"
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <map>
-#include <optional>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -167,7 +166,6 @@ public:
             throw std::invalid_argument(
                 "ScalarVoidFractionModel requires a non-null mesh.");
         }
-        d_transport_geometry_cache.emplace(*d_mesh);
         configure(d_options);
     }
 
@@ -228,21 +226,6 @@ public:
 
     void restore(const StateSnapshot& snapshot);
 
-    void refresh_geometry()
-    {
-        refresh_geometry({});
-    }
-
-    /** Refresh using an optional validated geometry snapshot of this mesh. */
-    void refresh_geometry(typename FVM::TransportGeometryCache<mesh_type>::shared_geometry_type geometry)
-    {
-        if (d_transport_geometry_cache)
-        {
-            d_transport_geometry_cache->refresh(std::move(geometry));
-        }
-        d_diffusion_solver.reset();
-    }
-
     /**
      * @brief Publish externally owned initial void without creating a rate.
      *
@@ -253,14 +236,6 @@ public:
     void initialize_from(const field_type& alpha_g);
 
     /**
-     * @brief Apply explicit reacting_gas and boiling alpha sources.
-     */
-    void update_explicit(
-        scalar_type time_step,
-        const field_type* source_alpha_reaction,
-        const field_type* source_alpha_boil);
-
-    /**
      * @brief Mirror externally owned void and derive the realized total rate.
      */
     void mirror(
@@ -269,22 +244,40 @@ public:
 
 private:
     template<TpetraTypePack> friend class MultiphysicsSolverCoupler;
-    // Coupler-only internal replay; public restore keeps geometry current.
-    SIMPLEFLUID_EQUATIONS_LOCAL
-    void restore_for_ale_replay(const StateSnapshot& snapshot);
-    SIMPLEFLUID_EQUATIONS_LOCAL
-    void restore_state(const StateSnapshot& snapshot, bool refresh_metrics);
+    template<TpetraTypePack, SimpleFluid::MeshType> friend class ScalarVoidFractionDriver;
 
-    /**
-     * @brief Apply conservative bounded backward-Euler void diffusion.
-     *
-     * Homogeneous Neumann boundaries conserve integrated gas void.  The
-     * orthogonal two-point operator is an M-matrix, so a bounded input stays
-     * inside the configured alpha interval.  Diffusion is a redistribution,
-     * not part of the realized reaction source stored in S_alpha_total.
-     */
+    struct SIMPLEFLUID_EQUATIONS_LOCAL ExplicitCandidate
+    {
+        explicit ExplicitCandidate(const SP<const mesh_type>& mesh);
+
+        field_type alpha_g;
+        field_type alpha_l;
+        field_type realized_source;
+    };
+
+    struct SIMPLEFLUID_EQUATIONS_LOCAL DiffusionRequest
+    {
+        FVM::WeightedScalarTerms<Pack, mesh_type> terms;
+        FVM::CoefficientTransportBoundary<Pack, mesh_type> boundary;
+        FVM::WeightedScalarAssemblyOptions<Pack, mesh_type> options;
+    };
+
     SIMPLEFLUID_EQUATIONS_LOCAL
-    void diffuse(scalar_type time_step);
+    void close_explicit(scalar_type time_step, const field_type* source_alpha_reaction,
+        const field_type* source_alpha_boil, ExplicitCandidate& candidate) const;
+
+    SIMPLEFLUID_EQUATIONS_LOCAL
+    DiffusionRequest close_diffusion(scalar_type time_step, const ExplicitCandidate& candidate,
+        const face_flux_field_type& zero_flux, const field_type& unit_weight, field_type& diffusivity) const;
+
+    SIMPLEFLUID_EQUATIONS_LOCAL
+    void accept_diffusion(const field_type& solution, scalar_type bound_tolerance, ExplicitCandidate& candidate) const;
+
+    SIMPLEFLUID_EQUATIONS_LOCAL
+    void commit_step(ExplicitCandidate& candidate);
+
+    SIMPLEFLUID_EQUATIONS_LOCAL
+    int global_max(int local_value) const;
 
     void register_output_fields()
     {
@@ -298,7 +291,7 @@ private:
         const field_type* source,
         const std::string& label) const
     {
-        if (source != nullptr && &source->mesh() != d_mesh.get())
+        if (global_max(source != nullptr && &source->mesh() != d_mesh.get()) != 0)
         {
             throw std::invalid_argument(
                 "ScalarVoidFractionModel received a " + label
@@ -314,14 +307,12 @@ private:
     }
 
     SP<const mesh_type> d_mesh;
-    std::optional<FVM::TransportGeometryCache<mesh_type>>
-        d_transport_geometry_cache;
     ScalarVoidFractionOptions d_options;
     field_type d_alpha_g;
     field_type d_alpha_l;
     field_type d_source_alpha_total;
     std::map<std::string, const field_type*> d_output_fields;
-    BelosLinearSolver<Pack> d_diffusion_solver;
+    std::uint64_t d_restore_generation = 0;
 };
 extern template class ScalarVoidFractionModel<DefaultTpetraTypes, MeshHandle<DefaultTpetraTypes>>;
 

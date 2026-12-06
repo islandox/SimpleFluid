@@ -17,6 +17,7 @@
 #include "equations/PlanarALEBoundary.hh"
 #include "solvers/LiquidMassInventory.hh"
 #include "solvers/PlanarFreeSurfaceModel.hh"
+#include "solvers/ScalarVoidFractionDriver.hh"
 #include "solvers/ThermalStepParticipant.hh"
 #include "equations/VolumeContinuityModel.hh"
 #include "solvers/details/SpeciesSurfaceAccounting.hh"
@@ -605,6 +606,7 @@ private:
     std::unique_ptr<field_type> d_combined_heat_release; ///< Reusable derived source workspace, never a ledger.
     std::unique_ptr<boiling_source_model_type> d_boiling_source_model;
     std::unique_ptr<scalar_void_fraction_model_type> d_scalar_void_fraction_model;
+    std::optional<ScalarVoidFractionDriver<Pack, mesh_type>> d_scalar_void_fraction_driver;
     bool d_scalar_void_fraction_explicitly_configured = false;
     std::unique_ptr<material_feedback_model_type> d_material_feedback_model;
     std::unique_ptr<free_surface_model_type> d_free_surface_model;

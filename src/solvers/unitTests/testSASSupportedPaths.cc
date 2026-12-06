@@ -680,7 +680,8 @@ TEST(SASSupportedPathsTest, NoxIsothermalAdvancesSASOnceAcrossBackendsAndGradien
             IncompressibleIsothermalSolver<Pack> solver(mesh,bc,time,linear,7.);
             auto& model=solver.configure_turbulence(options); initialize_circulation(solver);
             TurbulenceModel<Pack,Handle> once(mesh,bc);
-            once.configure(options,solver.material_properties(),solver.reference_density());
+            SimpleFluid::TurbulenceSolveDriver<Pack, typename decltype(once)::mesh_type> once_driver;
+            once_driver.configure(once, options,solver.material_properties(),solver.reference_density());
             const auto velocity_bc=FVM::cache_velocity_boundary_conditions<Pack>(mesh,bc);
             for(int step=1;step<=3;++step)
             {
@@ -692,7 +693,7 @@ TEST(SASSupportedPathsTest, NoxIsothermalAdvancesSASOnceAcrossBackendsAndGradien
                 // An independent model advances the previous accepted k/omega
                 // exactly once with the final flow and the physical dt. This
                 // also checks the applied SAS record survives closure refresh.
-                ASSERT_NO_THROW(once.advance(solver.velocity(),solver.pressure_corrected_face_fluxes(),velocity_bc,
+                ASSERT_NO_THROW(once_driver.advance(once, solver.velocity(),solver.pressure_corrected_face_fluxes(),velocity_bc,
                     time.time_step,solver.material_properties(),solver.reference_density(),time.non_orthogonal_treatment,linear));
                 expect_same_turbulence(model,once);
                 if(step==3) EXPECT_GT(solver.last_nonlinear_result().native_workspace_reuses,0U);
