@@ -213,10 +213,13 @@ template<TpetraTypePack Pack> auto IncompressibleIsothermalSolver<Pack>::advance
 
     const auto& dynamic_viscosity = turbulence != nullptr ? turbulence->effective_dynamic_viscosity()
                                                           : stored_material_properties().dynamic_viscosity;
-    return isothermal_momentum_equation().advance_velocity_physical(velocity(), old_face_fluxes(),
-        isothermal_velocity_boundary_cache(), d_problem.time_options(), dynamic_viscosity, d_reference_density,
-        velocity(), acceleration_source, d_problem.linear_options(),
-        turbulence != nullptr ? turbulence->effective_dynamic_viscosity_boundary_cache() : nullptr);
+    return this->d_momentum_driver.advance(isothermal_momentum_equation(),
+        typename momentum_equation_type::PhysicalInputs{
+            {velocity(), old_face_fluxes(), isothermal_velocity_boundary_cache(), d_problem.time_options(),
+                acceleration_source},
+            dynamic_viscosity, d_reference_density,
+            turbulence != nullptr ? turbulence->effective_dynamic_viscosity_boundary_cache() : nullptr},
+        velocity(), d_problem.linear_options());
 }
 
 /** @brief Assemble the coupled isothermal velocity-pressure system. */

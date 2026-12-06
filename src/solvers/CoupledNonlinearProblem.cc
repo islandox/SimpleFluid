@@ -9,6 +9,7 @@
 #include "equations/IncompressibleMomentumEquation.hh"
 #include "geometry/GeometryEpoch.hh"
 #include "solvers/CoupledPressureVelocitySolver.hh"
+#include "solvers/MomentumSolveDriver.hh"
 #include "solvers/NoxNonlinearSolver.hh"
 
 #include <Teuchos_CommHelpers.hpp>
@@ -323,6 +324,7 @@ struct NativeNonlinearWorkspace
     Flux trial_flux;
     FluxWorkspace flux_workspace;
     MomentumEquation static_equation, dynamic_equation;
+    MomentumAssemblyWorkspace<Pack, NativeMesh> static_momentum, dynamic_momentum;
     CoupledSolver static_solver, dynamic_solver;
     std::unique_ptr<BoussinesqEquation> static_physical, physical_equation;
     std::unique_ptr<Problem::material_type> frozen_material;
@@ -340,8 +342,9 @@ struct NativeNonlinearWorkspace
         : mesh(require_mesh(std::move(selected))), accepted_velocity(mesh, "nonlinear_accepted_velocity"),
           trial_velocity(mesh, "nonlinear_trial_velocity"), initial_pressure(mesh, "nonlinear_initial_pressure"),
           trial_pressure(mesh, "nonlinear_trial_pressure"), trial_flux(mesh, "nonlinear_trial_flux"),
-          flux_workspace(mesh), static_equation(mesh), dynamic_equation(mesh), static_solver(mesh),
-          dynamic_solver(mesh), velocity_boundaries(mesh)
+          flux_workspace(mesh), static_equation(mesh), dynamic_equation(mesh), static_momentum(mesh),
+          dynamic_momentum(mesh), static_solver(mesh, static_momentum), dynamic_solver(mesh, dynamic_momentum),
+          velocity_boundaries(mesh)
     {
     }
 };

@@ -1,11 +1,13 @@
 /** @file testVariableDensityMomentumEquation.cc
  * @brief Independent density-weighted momentum storage, force and rejection checks.
  */
+#include "FVM/ALEControlVolumeState.hh"
 #include "equations/VariableDensityMomentumEquation.hh"
 #include "geometry/MeshConcepts.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
+#include "solvers/VariableDensityMomentumDriver.hh"
 #include "utils/testing_environment.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <array>
@@ -39,8 +41,11 @@ template<SimpleFluid::MeshType MeshType> void momentum_balance(SP<const MeshType
     typename Traits::vector_cell_type old_velocity(grid, vec3<double>{1, -2, 3}, "old_u"),
         velocity(grid, vec3<double>{9, 9, 9}, "u");
     VariableDensityMomentumEquation<Pack, MeshType> equation(grid);
-    const auto statistics = equation.advance(old_velocity, old_density, density, mass_flux, viscosity, 0.25, velocity,
-        [](auto) { return vec3<double>{4, 8, -4}; });
+    VariableDensityMomentumDriver<Pack, MeshType> driver(grid);
+    const auto statistics = driver.advance(equation,
+        {old_velocity, old_density, density, mass_flux, viscosity, 0.25,
+            [](auto) { return vec3<double>{4, 8, -4}; }},
+        velocity);
     EXPECT_TRUE(statistics.converged);
     for (size_t c = 0; c < grid->num_owned_cells(); ++c)
     {
@@ -88,7 +93,9 @@ TEST(VariableDensityMomentumTest, CanonicalFaceMassFluxIsNotMultipliedByDensityA
             flux.set_owned_value(face, grid->face_area_vector(face).x);
     flux.sync_ghosts();
     VariableDensityMomentumEquation<Pack, Handle> equation(grid);
-    EXPECT_TRUE(equation.advance(old_velocity, old_density, density, flux, viscosity, .5, velocity).converged);
+    VariableDensityMomentumDriver<Pack, Handle> driver(grid);
+    EXPECT_TRUE(
+        driver.advance(equation, {old_velocity, old_density, density, flux, viscosity, .5}, velocity).converged);
     double local_momentum = 0.;
     for (size_t owned = 0; owned < grid->num_owned_cells(); ++owned)
     {
@@ -134,9 +141,13 @@ TEST(VariableDensityMomentumTest, TwoDirectionalStreamsAdvectTangentialVelocityE
     old_velocity.sync_ghosts();
     common.sync_ghosts();
     VariableDensityMomentumEquation<Pack, Handle> equation(grid);
+    VariableDensityMomentumDriver<Pack, Handle> driver(grid);
     // The expected velocities solve the two directional convection rows with old masses one,
     // dt=1 and new masses 1 - (forward-backward), 1 + (forward-backward).
     const std::array cases{std::array{.5, .5, 1.25, -.25}, std::array{1., .5, 1.4, .2}, std::array{.5, 1., .8, -.4}};
+    VariableDensityMomentumEquation<Pack, Handle>::StepInputs input{old_velocity, old_density, density, net,
+        viscosity, 1.};
+    input.bidirectional_mass_flux = &common;
     double local_max_error = 0.;
     for (const auto& [forward, backward, left_velocity, right_velocity] : cases)
     {
@@ -152,10 +163,7 @@ TEST(VariableDensityMomentumTest, TwoDirectionalStreamsAdvectTangentialVelocityE
                 net.set_owned_value(face, rate * grid->face_area_vector(face).x);
         density.sync_ghosts();
         net.sync_ghosts();
-        EXPECT_TRUE(equation
-                .advance(old_velocity, old_density, density, net, viscosity, 1., velocity, {}, {}, {}, {},
-                    FVM::NonOrthogonalTreatment::Implicit, nullptr, &common)
-                .converged);
+        EXPECT_TRUE(driver.advance(equation, input, velocity).converged);
         double local_momentum = 0., momentum = 0.;
         for (size_t c = 0; c < grid->num_owned_cells(); ++c)
         {
@@ -177,17 +185,17 @@ TEST(VariableDensityMomentumTest, TwoDirectionalStreamsAdvectTangentialVelocityE
     RecordProperty("maximum_tangential_velocity_error_m_per_s", velocity_error.str());
 
     if (comm->getSize() > 1)
-        EXPECT_THROW(equation.advance(old_velocity, old_density, density, net, viscosity, 1., velocity, {}, {}, {}, {},
-                         FVM::NonOrthogonalTreatment::Implicit, nullptr, comm->getRank() == 0 ? nullptr : &common),
-            std::exception);
+    {
+        input.bidirectional_mass_flux = comm->getRank() == 0 ? nullptr : &common;
+        EXPECT_THROW(driver.advance(equation, input, velocity), std::exception);
+        input.bidirectional_mass_flux = &common;
+    }
     if (comm->getRank() == 0)
         for (const auto face : common.owned_face_ids())
             if (grid->is_boundary_face(face))
                 common.set_owned_value(face, .5);
     common.sync_ghosts();
-    EXPECT_THROW(equation.advance(old_velocity, old_density, density, net, viscosity, 1., velocity, {}, {}, {}, {},
-                     FVM::NonOrthogonalTreatment::Implicit, nullptr, &common),
-        std::exception);
+    EXPECT_THROW(driver.advance(equation, input, velocity), std::exception);
     for (size_t c = 0; c < grid->num_owned_cells(); ++c)
     {
         const auto cell = static_cast<Pack::local_ordinal_type>(c);
@@ -214,7 +222,9 @@ TEST(VariableDensityMomentumTest, RejectsInvalidOwnedDensityCollectivelyWithoutP
     if (grid->num_owned_cells())
         density.set_owned_value(0, -1);
     VariableDensityMomentumEquation<Pack, Handle> equation(grid);
-    EXPECT_THROW(equation.advance(old_velocity, old_density, density, flux, viscosity, 0.1, velocity), std::exception);
+    VariableDensityMomentumDriver<Pack, Handle> driver(grid);
+    EXPECT_THROW(
+        driver.advance(equation, {old_velocity, old_density, density, flux, viscosity, 0.1}, velocity), std::exception);
     for (size_t c = 0; c < grid->num_owned_cells(); ++c)
     {
         const auto actual = velocity.value(static_cast<typename Pack::local_ordinal_type>(c));
@@ -252,10 +262,12 @@ TEST(VariableDensityMomentumTest, NativeALEStorageAndForceUseAcceptedOldAndTrial
         old_velocity.sync_ghosts();
         flux.sync_ghosts();
         VariableDensityMomentumEquation<Pack, Handle> equation(grid);
+        VariableDensityMomentumDriver<Pack, Handle> driver(grid);
         const vec3<double> force{4., 8., -4.};
-        const auto statistics = equation.advance(
-            old_velocity, old_density, density, flux, viscosity, dt, velocity, [force](auto) { return force; }, {}, {},
-            {}, FVM::NonOrthogonalTreatment::Implicit, &ale);
+        VariableDensityMomentumEquation<Pack, Handle>::StepInputs input{old_velocity, old_density, density, flux,
+            viscosity, dt, [force](auto) { return force; }};
+        input.ale = &ale;
+        const auto statistics = driver.advance(equation, input, velocity);
         EXPECT_TRUE(statistics.converged);
         std::array<double, 3> local{}, global{};
         for (std::size_t row = 0; row < grid->num_owned_cells(); ++row)
@@ -324,13 +336,17 @@ TEST(VariableDensityMomentumTest, NativeALEFaceMassFluxConservesMomentumAfterLat
     old_velocity.sync_ghosts();
     flux.sync_ghosts();
     VariableDensityMomentumEquation<Pack, Handle> equation(grid);
+    VariableDensityMomentumDriver<Pack, Handle> driver(grid);
     LinearSolverOptions linear;
     linear.tolerance = 1e-12;
     const auto advance = [&](const FVM::ALEControlVolumeState& ale,
                              VariableDensityMomentumEquation<Pack, Handle>::boundary_type boundary = {})
     {
-        return equation.advance(old_velocity, old_density, density, flux, viscosity, dt, velocity, {},
-            std::move(boundary), {}, linear, FVM::NonOrthogonalTreatment::Implicit, &ale);
+        VariableDensityMomentumEquation<Pack, Handle>::StepInputs input{
+            old_velocity, old_density, density, flux, viscosity, dt};
+        input.boundary = std::move(boundary);
+        input.ale = &ale;
+        return driver.advance(equation, input, velocity, linear);
     };
     const auto expect_unpublished = [&]
     {
@@ -398,9 +414,10 @@ TEST(VariableDensityMomentumTest, FactoryStorageLargeDensityRatioRetainsSmallAcc
     Traits::vector_cell_type old_velocity(grid, vec3<double>{1., -2., 3.}, "factory_old_u"),
         velocity(grid, vec3<double>{9., 8., 7.}, "factory_u");
     VariableDensityMomentumEquation<Pack, MeshHandle<Pack>> equation(grid);
+    VariableDensityMomentumDriver<Pack, MeshHandle<Pack>> driver(grid);
     LinearSolverOptions linear;
     linear.tolerance = 1e-12;
-    EXPECT_TRUE(equation.advance(old_velocity, old_density, density, flux, viscosity, .25, velocity, {}, {}, {}, linear)
+    EXPECT_TRUE(driver.advance(equation, {old_velocity, old_density, density, flux, viscosity, .25}, velocity, linear)
             .converged);
     const auto u = velocity.value(0);
     EXPECT_NEAR(u.x * 1e20, 1., 1e-12);
@@ -418,14 +435,15 @@ TEST(VariableDensityMomentumTest, MalformedAndRankAsymmetricLinearPoliciesReject
     Traits::vector_cell_type old_velocity(grid, vec3<double>{1., 2., 3.}, "linear_old_u"),
         velocity(grid, vec3<double>{4., 5., 6.}, "linear_u");
     VariableDensityMomentumEquation<Pack, Handle> equation(grid);
+    VariableDensityMomentumDriver<Pack, Handle> driver(grid);
     const auto comm = grid->owned_cell_map()->getComm();
     const auto rejects = [&](const LinearSolverOptions& linear)
     {
         int rejected = 0;
         try
         {
-            (void) equation.advance(
-                old_velocity, old_density, density, flux, viscosity, .1, velocity, {}, {}, {}, linear);
+            (void) driver.advance(
+                equation, {old_velocity, old_density, density, flux, viscosity, .1}, velocity, linear);
         }
         catch (const std::exception&)
         {
@@ -475,7 +493,8 @@ TEST(VariableDensityMomentumTest, MalformedAndRankAsymmetricLinearPoliciesReject
             rejects(selected);
         }
     }
-    EXPECT_TRUE(equation.advance(old_velocity, old_density, density, flux, viscosity, .1, velocity).converged);
+    EXPECT_TRUE(
+        driver.advance(equation, {old_velocity, old_density, density, flux, viscosity, .1}, velocity).converged);
     for (std::size_t row = 0; row < grid->num_owned_cells(); ++row)
     {
         const auto u = velocity.value(static_cast<Pack::local_ordinal_type>(row));
@@ -495,6 +514,7 @@ TEST(VariableDensityMomentumTest, NonfiniteOwnedMassFluxRejectsCollectivelyAndVa
     Traits::vector_cell_type old_velocity(grid, vec3<double>{1., 2., 3.}, "flux_old_u"),
         velocity(grid, vec3<double>{4., 5., 6.}, "flux_u");
     VariableDensityMomentumEquation<Pack, Handle> equation(grid);
+    VariableDensityMomentumDriver<Pack, Handle> driver(grid);
     for (const auto invalid : {std::numeric_limits<double>::quiet_NaN(), std::numeric_limits<double>::infinity()})
     {
         for (std::size_t row = 0; row < grid->num_owned_cells(); ++row)
@@ -507,7 +527,8 @@ TEST(VariableDensityMomentumTest, NonfiniteOwnedMassFluxRejectsCollectivelyAndVa
         }
         flux.sync_ghosts();
         EXPECT_THROW(
-            (void) equation.advance(old_velocity, old_density, density, flux, viscosity, .1, velocity), std::exception);
+            (void) driver.advance(equation, {old_velocity, old_density, density, flux, viscosity, .1}, velocity),
+            std::exception);
         for (std::size_t row = 0; row < grid->num_owned_cells(); ++row)
         {
             const auto u = velocity.value(static_cast<Pack::local_ordinal_type>(row));
@@ -518,7 +539,8 @@ TEST(VariableDensityMomentumTest, NonfiniteOwnedMassFluxRejectsCollectivelyAndVa
         for (const auto face : flux.owned_face_ids())
             flux.set_owned_value(face, 0.);
         flux.sync_ghosts();
-        EXPECT_TRUE(equation.advance(old_velocity, old_density, density, flux, viscosity, .1, velocity).converged);
+        EXPECT_TRUE(
+            driver.advance(equation, {old_velocity, old_density, density, flux, viscosity, .1}, velocity).converged);
         for (std::size_t row = 0; row < grid->num_owned_cells(); ++row)
         {
             const auto u = velocity.value(static_cast<Pack::local_ordinal_type>(row));

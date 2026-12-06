@@ -10,7 +10,7 @@
  */
 
 #include "dataclass/Database.hh"
-#include "equations/MomentumSolveException.hh"
+#include "solvers/MomentumSolveException.hh"
 #include "geometry/MeshFactory.hh"
 #include "solvers/BoussinesqSolver.hh"
 #include "solvers/SolverProgress.hh"

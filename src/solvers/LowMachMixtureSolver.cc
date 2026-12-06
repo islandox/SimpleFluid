@@ -7,7 +7,6 @@
 #include "FVM/TransportSystemFactory.hh"
 #include "equations/CollectiveValidation.hh"
 #include "equations/EquationValidation.hh"
-#include "equations/VariableDensityMomentumEquation.hh"
 #include "equations/details/PressureConditionedThermalResolution.hh"
 #include "solvers/details/LowMachConditionedThermal.hh"
 #include "solvers/details/LowMachFourierThermal.hh"
@@ -783,7 +782,7 @@ LowMachMixtureSolver::Implementation::Implementation(
       pressure_gradient(mesh, "mechanical_pressure_gradient"), published_u(mesh, "accepted_velocity"),
       flux(mesh, 0.0, "accepted_volume_flux"), trial_flux(mesh, 0.0, "trial_volume_flux"),
       mass_flux(mesh, 0.0, "actual_mass_flux"), geometry(*mesh), gradient_cache(mesh), momentum(mesh),
-      pressure(std::in_place, mesh)
+      momentum_driver(mesh), pressure(std::in_place, mesh)
 {
     collective_detail::collective_local_validation(*mesh, "Low-Mach mixture options",
         [&]
@@ -1054,7 +1053,7 @@ void LowMachMixtureSolver::Implementation::refresh_numeric_geometry()
 {
     geometry.refresh();
     gradient_cache.refresh();
-    momentum.refresh_geometry();
+    momentum_driver.refresh_geometry();
     // Inline storage removes a rank-local outer allocation before the pressure
     // constructor enters its field/cache communication.
     pressure.emplace(mesh);
@@ -3631,45 +3630,46 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                 FVM::cell_gradient(d->mechanical_pressure, BoundaryConditionMap{}, d->pressure_gradient,
                     d->gradient_cache, FVM::CellGradientScheme::LeastSquares);
             d->pressure_gradient.sync_ghosts();
-            result.momentum_linear = d->momentum.advance(
-                d->old_u, d->old_rho, d->rho, d->mass_flux, d->mu, dt, d->u,
-                [&](LO cell)
+            const auto momentum_force = [&](LO cell)
+            {
+                std::array<NativeSum, 3> impulse;
+                for (size_t a = 0; a < np; ++a)
                 {
-                    std::array<NativeSum, 3> impulse;
-                    for (size_t a = 0; a < np; ++a)
-                    {
-                        const auto old_drift =
-                            stored_drift_momentum(accepted.cells[cell], a, phase_mass(accepted.cells[cell].phases[a]));
-                        const auto new_drift =
-                            stored_drift_momentum(trial.cells[cell], a, phase_mass(trial.cells[cell].phases[a]));
-                        for (size_t axis = 0; axis < impulse.size(); ++axis)
-                        {
-                            impulse[axis] += old_drift.component(axis);
-                            impulse[axis] += -new_drift.component(axis);
-                        }
-                    }
-                    const double volume = trial_volume(cell);
-                    const double storage = volume * dt;
-                    Vector force_density{};
+                    const auto old_drift =
+                        stored_drift_momentum(accepted.cells[cell], a, phase_mass(accepted.cells[cell].phases[a]));
+                    const auto new_drift =
+                        stored_drift_momentum(trial.cells[cell], a, phase_mass(trial.cells[cell].phases[a]));
                     for (size_t axis = 0; axis < impulse.size(); ++axis)
                     {
-                        // In the balanced form the local hydrostatic pressure cancels the booked body
-                        // impulse exactly. Keep the other sources even if their sum with gravity rounded them away.
-                        if (reconstruct_residual)
-                            impulse[axis] += sources.at(cell).impulse_parts.value().other.component(axis);
-                        else if (!sources.empty())
-                            impulse[axis] += sources[cell].momentum.component(axis);
-                        const double gradient = d->pressure_gradient.local_value(cell).component(axis);
-                        add_product(impulse[axis], -gradient, storage);
-                        for (const auto face : mesh.faces(cell))
-                            add_product(impulse[axis], drift_momentum[axis]->local_value(face),
-                                mesh.owner_cell(face) == cell ? -dt : dt);
-                        force_density.component(axis) = impulse[axis].value() / storage;
+                        impulse[axis] += old_drift.component(axis);
+                        impulse[axis] += -new_drift.component(axis);
                     }
-                    return force_density;
-                },
-                {}, {}, d->options.linear, FVM::NonOrthogonalTreatment::Implicit, ale,
-                bidirectional ? &*bidirectional : nullptr);
+                }
+                const double volume = trial_volume(cell);
+                const double storage = volume * dt;
+                Vector force_density{};
+                for (size_t axis = 0; axis < impulse.size(); ++axis)
+                {
+                    // In the balanced form the local hydrostatic pressure cancels the booked body
+                    // impulse exactly. Keep the other sources even if their sum with gravity rounded them away.
+                    if (reconstruct_residual)
+                        impulse[axis] += sources.at(cell).impulse_parts.value().other.component(axis);
+                    else if (!sources.empty())
+                        impulse[axis] += sources[cell].momentum.component(axis);
+                    const double gradient = d->pressure_gradient.local_value(cell).component(axis);
+                    add_product(impulse[axis], -gradient, storage);
+                    for (const auto face : mesh.faces(cell))
+                        add_product(impulse[axis], drift_momentum[axis]->local_value(face),
+                            mesh.owner_cell(face) == cell ? -dt : dt);
+                    force_density.component(axis) = impulse[axis].value() / storage;
+                }
+                return force_density;
+            };
+            result.momentum_linear = d->momentum_driver.advance(d->momentum,
+                {.old_velocity = d->old_u, .old_density = d->old_rho, .density = d->rho, .mass_flux = d->mass_flux,
+                    .dynamic_viscosity = d->mu, .time_step = dt, .force = momentum_force, .ale = ale,
+                    .bidirectional_mass_flux = bidirectional ? &*bidirectional : nullptr},
+                d->u, d->options.linear);
             if (directional_momentum)
                 collective_detail::collective_local_validation(mesh, "Implicit directional carrier momentum receipts",
                     [&]

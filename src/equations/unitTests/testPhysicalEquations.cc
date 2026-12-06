@@ -14,8 +14,9 @@
 
 #include "dataclass/BoundaryConditions.hh"
 #include "equations/BoussinesqMomentumEquation.hh"
+#include "solvers/MomentumSolveDriver.hh"
 #include "equations/PressureProjectionEquation.hh"
-#include "equations/TemperatureDiffusionEquation.hh"
+#include "solvers/TemperatureSolveDriver.hh"
 #include "fields/FaceField.hh"
 #include "fields/VectorCellField.hh"
 #include "FVM/Operators.hh"
@@ -52,12 +53,30 @@ struct BelosLinearSolverTestAccess
 
 /** @brief Test-only access to transport numeric preconditioner setup counts. */
 template<TpetraTypePack Pack>
-struct TransportEquationTestAccess
+struct TemperatureSolveDriverTestAccess
 {
-    template<class Equation>
-    static std::size_t preconditioner_setup_count(const Equation& equation) noexcept
+    template<SimpleFluid::MeshType Mesh>
+    static std::size_t preconditioner_setup_count(const TemperatureSolveDriver<Pack, Mesh>& driver) noexcept
     {
-        return BelosLinearSolverTestAccess<Pack>::preconditioner_setup_count(equation.d_linear_solver);
+        return BelosLinearSolverTestAccess<Pack>::preconditioner_setup_count(driver.d_linear_solver);
+    }
+
+    template<SimpleFluid::MeshType Mesh>
+    static const typename Pack::matrix_type* scalar_matrix(const TemperatureSolveDriver<Pack, Mesh>& driver) noexcept
+    {
+        return driver.d_scalar.matrix.get();
+    }
+
+    template<SimpleFluid::MeshType Mesh>
+    static const typename Pack::matrix_type* physical_matrix(const TemperatureSolveDriver<Pack, Mesh>& driver) noexcept
+    {
+        return driver.d_physical.matrix.get();
+    }
+
+    template<SimpleFluid::MeshType Mesh>
+    static auto physical_generation(const TemperatureSolveDriver<Pack, Mesh>& driver) noexcept
+    {
+        return driver.d_physical_generation;
     }
 };
 
@@ -349,16 +368,15 @@ TEST(PhysicalEquationsTest, BoussinesqMomentumAdvancesAllVelocityComponents)
 
     SimpleFluid::BoundaryConditionSet bcs;
     SimpleFluid::BoussinesqMomentumEquation<Pack> equation(mesh);
+    SimpleFluid::MomentumSolveDriver<Pack> equation_driver(mesh);
     SimpleFluid::FaceField<Pack> zero_fluxes(mesh, 0.0, "zero_fluxes");
     const auto cache =
         SimpleFluid::FVM::cache_velocity_boundary_conditions<Pack>(
             mesh, bcs);
-    equation.advance_velocity(velocity,
-                              zero_fluxes,
-                              temperature,
-                              cache,
-                              options,
-                              velocity);
+    equation_driver.advance(equation,
+        SimpleFluid::BoussinesqMomentumEquation<Pack>::NormalizedInputs{
+            {velocity, zero_fluxes, cache, options}, temperature},
+        velocity);
 
     EXPECT_NEAR(velocity.value(0).x, 1.0, 1.0e-10);
     EXPECT_NEAR(velocity.value(0).y, 2.0, 1.0e-10);
@@ -397,13 +415,11 @@ TEST(PhysicalEquationsTest, BoussinesqMomentumAddsCallerSourceTerm)
     };
 
     SimpleFluid::BoussinesqMomentumEquation<Pack> equation(mesh);
-    equation.advance_velocity(velocity,
-                              zero_fluxes,
-                              temperature,
-                              cache,
-                              options,
-                              velocity,
-                              source);
+    SimpleFluid::MomentumSolveDriver<Pack> equation_driver(mesh);
+    equation_driver.advance(equation,
+        SimpleFluid::BoussinesqMomentumEquation<Pack>::NormalizedInputs{
+            {velocity, zero_fluxes, cache, options, source}, temperature},
+        velocity);
 
     EXPECT_NEAR(velocity.value(0).x, 0.1, 1.0e-12);
     EXPECT_NEAR(velocity.value(0).y, 0.2, 1.0e-12);
@@ -445,7 +461,8 @@ TEST(PhysicalEquationsTest, TemperatureSemiImplicitAdvectionRunsInEachDirection)
 
         SimpleFluid::BoundaryConditionSet bcs;
         SimpleFluid::TemperatureDiffusionEquation<Pack> equation(mesh, bcs);
-        equation.advance_semi_implicit(temperature, fluxes, 0.1, 0.0,
+        SimpleFluid::TemperatureSolveDriver<Pack> equation_driver(mesh);
+        equation_driver.advance_semi_implicit(equation, temperature, fluxes, 0.1, 0.0,
                                        temperature);
 
         bool changed = false;
@@ -474,13 +491,14 @@ TEST(PhysicalEquationsTest, TemperatureSemiImplicitStepAddsSourceTerm)
     SimpleFluid::FaceField<Pack> zero_fluxes(mesh, 0.0, "zero_fluxes");
     SimpleFluid::BoundaryConditionSet bcs;
     SimpleFluid::TemperatureDiffusionEquation<Pack> equation(mesh, bcs);
+    SimpleFluid::TemperatureSolveDriver<Pack> equation_driver(mesh);
     auto source =
         [](Mesh::local_ordinal_type) -> Pack::scalar_type
     {
         return 3.0;
     };
 
-    equation.advance_semi_implicit(temperature, zero_fluxes, 0.1, 0.0,
+    equation_driver.advance_semi_implicit(equation, temperature, zero_fluxes, 0.1, 0.0,
                                    temperature, source);
 
     EXPECT_NEAR(temperature.value(0), 2.3, 1.0e-12);
@@ -499,11 +517,13 @@ TEST(PhysicalEquationsTest,
     SimpleFluid::FaceField<Pack> zero_fluxes(mesh, 0.0, "zero_fluxes");
     SimpleFluid::BoundaryConditionSet bcs;
     SimpleFluid::TemperatureDiffusionEquation<Pack> equation(mesh, bcs);
+    SimpleFluid::TemperatureSolveDriver<Pack> equation_driver(mesh);
     SimpleFluid::LinearSolverOptions options;
     options.max_iterations = 1;
     options.tolerance = 1.0e-12;
 
-    const auto statistics = equation.advance_semi_implicit(
+    const auto statistics = equation_driver.advance_semi_implicit(
+        equation,
         old_temperature, zero_fluxes, 0.1, 0.0, temperature, options);
 
     EXPECT_TRUE(statistics.converged);
@@ -524,6 +544,7 @@ TEST(PhysicalEquationsTest,
     SimpleFluid::FaceField<Pack> zero_fluxes(mesh, 0.0, "zero_fluxes");
     SimpleFluid::BoundaryConditionSet bcs;
     SimpleFluid::TemperatureDiffusionEquation<Pack> equation(mesh, bcs);
+    SimpleFluid::TemperatureSolveDriver<Pack> equation_driver(mesh);
     SimpleFluid::TimeStepperOptions time_options;
     SimpleFluid::BoussinesqModelOptions model_options;
     SimpleFluid::MaterialPropertyFields<Pack> material(
@@ -537,7 +558,8 @@ TEST(PhysicalEquationsTest,
     linear_options.max_iterations = 1;
     linear_options.tolerance = 1.0e-12;
 
-    const auto statistics = equation.advance_physical(
+    const auto statistics = equation_driver.advance_physical(
+        equation,
         old_temperature, zero_fluxes, 0.1, material, temperature,
         zero_power,
         SimpleFluid::FVM::NonOrthogonalTreatment::Implicit,
@@ -563,6 +585,7 @@ TEST(PhysicalEquationsTest, ExteriorForcedConvectionUsesPhysicalTemperaturePath)
     boundary.thermal_diffusivity = 1e-5;
     boundary.free_stream_speed = 0.07;
     SimpleFluid::TemperatureDiffusionEquation<Pack> equation(mesh, bcs);
+    SimpleFluid::TemperatureSolveDriver<Pack> equation_driver(mesh);
     SimpleFluid::TimeStepperOptions time_options;
     SimpleFluid::BoussinesqModelOptions options;
     options.reference_density = 1.0;
@@ -571,18 +594,20 @@ TEST(PhysicalEquationsTest, ExteriorForcedConvectionUsesPhysicalTemperaturePath)
     options.thermal_conductivity = 1.0;
     SimpleFluid::MaterialPropertyFields<Pack> material(mesh, options, time_options);
     const auto zero = [](Mesh::local_ordinal_type) { return 0.0; };
-    equation.advance_physical(
+    equation_driver.advance_physical(
+        equation,
         old_temperature, fluxes, 1.0, material, temperature, zero, SimpleFluid::FVM::NonOrthogonalTreatment::Implicit);
     const double h = 53.32778867020997 * 0.03;
     const double conductance = 1.0 / (0.5 + 1.0 / h);
     EXPECT_NEAR(temperature.value(0), (400.0 + conductance * 300.0) / (1.0 + conductance), 1e-10);
-    EXPECT_THROW(equation.advance_semi_implicit(old_temperature, fluxes, 1.0, 1.0, temperature), std::invalid_argument);
+    EXPECT_THROW(equation_driver.advance_semi_implicit(equation, old_temperature, fluxes, 1.0, 1.0, temperature),
+        std::invalid_argument);
     EXPECT_THROW(equation.advance_explicit(std::vector<double>{400.0}, 1.0, 1.0, temperature), std::invalid_argument);
     for (const auto& [batch_id, batch] : mesh->boundary_batches())
         if (mesh->boundary_batch_name(batch_id) == "xmax")
             fluxes.set_value(batch.face_lids.front(), 1.0);
     const auto saved = temperature.value(0);
-    EXPECT_THROW(equation.advance_physical(old_temperature, fluxes, 1.0, material, temperature, zero,
+    EXPECT_THROW(equation_driver.advance_physical(equation, old_temperature, fluxes, 1.0, material, temperature, zero,
                      SimpleFluid::FVM::NonOrthogonalTreatment::Implicit),
         std::invalid_argument);
     EXPECT_DOUBLE_EQ(temperature.value(0), saved);
@@ -608,13 +633,15 @@ TEST(PhysicalEquationsTest,
     SimpleFluid::FaceField<Pack> zero_fluxes(mesh, 0.0, "zero_fluxes");
     SimpleFluid::BoundaryConditionSet bcs;
     SimpleFluid::TemperatureDiffusionEquation<Pack> equation(mesh, bcs);
+    SimpleFluid::TemperatureSolveDriver<Pack> equation_driver(mesh);
     SimpleFluid::LinearSolverOptions options;
     options.max_iterations = 1;
     options.tolerance = 1.0e-14;
 
     try
     {
-        equation.advance_semi_implicit(
+        equation_driver.advance_semi_implicit(
+            equation,
             temperature,
             zero_fluxes,
             1.0,
@@ -663,6 +690,7 @@ TEST(PhysicalEquationsTest,
     SimpleFluid::FaceField<Pack> zero_fluxes(mesh, 0.0, "zero_fluxes");
     SimpleFluid::BoundaryConditionSet bcs;
     SimpleFluid::TemperatureDiffusionEquation<Pack> equation(mesh, bcs);
+    SimpleFluid::TemperatureSolveDriver<Pack> equation_driver(mesh);
     SimpleFluid::TimeStepperOptions time_options;
     SimpleFluid::BoussinesqModelOptions model_options;
     model_options.thermal_conductivity = 1.0;
@@ -679,7 +707,8 @@ TEST(PhysicalEquationsTest,
 
     try
     {
-        equation.advance_physical(
+        equation_driver.advance_physical(
+            equation,
             temperature,
             zero_fluxes,
             1.0,
@@ -723,6 +752,7 @@ TEST(PhysicalEquationsTest,
     SimpleFluid::FaceField<Pack> zero_fluxes(mesh, 0.0, "zero_fluxes");
     SimpleFluid::BoundaryConditionSet bcs;
     SimpleFluid::TemperatureDiffusionEquation<Pack> equation(mesh, bcs);
+    SimpleFluid::TemperatureSolveDriver<Pack> equation_driver(mesh);
 
     SimpleFluid::TimeStepperOptions time_options;
     SimpleFluid::BoussinesqModelOptions model_options;
@@ -743,7 +773,8 @@ TEST(PhysicalEquationsTest,
         throw std::runtime_error("intentional assembly failure");
     };
 
-    equation.advance_physical(
+    equation_driver.advance_physical(
+        equation,
         temperature,
         zero_fluxes,
         0.1,
@@ -753,7 +784,8 @@ TEST(PhysicalEquationsTest,
         SimpleFluid::FVM::NonOrthogonalTreatment::Implicit);
 
     EXPECT_THROW(
-        equation.advance_physical(
+        equation_driver.advance_physical(
+            equation,
             temperature,
             zero_fluxes,
             0.1,
@@ -763,7 +795,8 @@ TEST(PhysicalEquationsTest,
             SimpleFluid::FVM::NonOrthogonalTreatment::Implicit),
         std::runtime_error);
 
-    const auto statistics = equation.advance_physical(
+    const auto statistics = equation_driver.advance_physical(
+        equation,
         temperature,
         zero_fluxes,
         0.1,
@@ -794,6 +827,7 @@ TEST(PhysicalEquationsTest,
         SimpleFluid::BoundaryConditionType::Neumann,
         wall_heat_flux / conductivity};
     SimpleFluid::TemperatureDiffusionEquation<Pack> equation(mesh, bcs);
+    SimpleFluid::TemperatureSolveDriver<Pack> equation_driver(mesh);
 
     SimpleFluid::TimeStepperOptions time_options;
     SimpleFluid::BoussinesqModelOptions model_options;
@@ -809,7 +843,8 @@ TEST(PhysicalEquationsTest,
         return 0.0;
     };
 
-    equation.advance_physical(
+    equation_driver.advance_physical(
+        equation,
         temperature,
         zero_fluxes,
         time_step,
@@ -854,8 +889,10 @@ TEST(PhysicalEquationsTest,
         SimpleFluid::BoundaryConditionType::Dirichlet, 1.0};
     SimpleFluid::TemperatureDiffusionEquation<Pack> molecular_equation(
         mesh, bcs);
+    SimpleFluid::TemperatureSolveDriver<Pack> molecular_equation_driver(mesh);
     SimpleFluid::TemperatureDiffusionEquation<Pack> effective_equation(
         mesh, bcs);
+    SimpleFluid::TemperatureSolveDriver<Pack> effective_equation_driver(mesh);
 
     SimpleFluid::TimeStepperOptions time_options;
     SimpleFluid::BoussinesqModelOptions model_options;
@@ -869,7 +906,8 @@ TEST(PhysicalEquationsTest,
         return 0.0;
     };
 
-    molecular_equation.advance_physical(
+    molecular_equation_driver.advance_physical(
+        molecular_equation,
         molecular_temperature,
         zero_fluxes,
         0.1,
@@ -877,7 +915,8 @@ TEST(PhysicalEquationsTest,
         molecular_temperature,
         zero_power,
         SimpleFluid::FVM::NonOrthogonalTreatment::Implicit);
-    effective_equation.advance_physical(
+    effective_equation_driver.advance_physical(
+        effective_equation,
         effective_temperature,
         zero_fluxes,
         0.1,
@@ -895,7 +934,8 @@ TEST(PhysicalEquationsTest,
     FieldType negative_conductivity(
         mesh, -1.0, "negative_effective_conductivity");
     EXPECT_THROW(
-        effective_equation.advance_physical(
+        effective_equation_driver.advance_physical(
+            effective_equation,
             effective_temperature,
             zero_fluxes,
             0.1,
@@ -911,7 +951,8 @@ TEST(PhysicalEquationsTest,
     FieldType wrong_mesh_conductivity(
         other_mesh, 1.0, "wrong_mesh_conductivity");
     EXPECT_THROW(
-        effective_equation.advance_physical(
+        effective_equation_driver.advance_physical(
+            effective_equation,
             effective_temperature,
             zero_fluxes,
             0.1,
@@ -1930,12 +1971,11 @@ TEST(PhysicalEquationsTest, SkewedTriangularPrismCellsAdvancePhysicalEquations)
     }
 
     SimpleFluid::BoussinesqMomentumEquation<Pack> momentum_equation(mesh);
-    momentum_equation.advance_velocity(velocity,
-                                       zero_fluxes,
-                                       temperature,
-                                       cache,
-                                       options,
-                                       velocity);
+    SimpleFluid::MomentumSolveDriver<Pack> momentum_equation_driver(mesh);
+    momentum_equation_driver.advance(momentum_equation,
+        SimpleFluid::BoussinesqMomentumEquation<Pack>::NormalizedInputs{
+            {velocity, zero_fluxes, cache, options}, temperature},
+        velocity);
 
     bool velocity_changed = false;
     for (Mesh::local_ordinal_type lid = 0;
@@ -2072,16 +2112,15 @@ TEST(PhysicalEquationsTest, MomentumDiffusionAdvancesVelocityField)
     }
 
     SimpleFluid::BoussinesqMomentumEquation<Pack> equation(mesh);
+    SimpleFluid::MomentumSolveDriver<Pack> equation_driver(mesh);
     SimpleFluid::FaceField<Pack> zero_fluxes(mesh, 0.0, "zero_fluxes");
     const auto cache =
         SimpleFluid::FVM::cache_velocity_boundary_conditions<Pack>(
             mesh, bcs);
-    equation.advance_velocity(velocity,
-                              zero_fluxes,
-                              temperature,
-                              cache,
-                              options,
-                              velocity);
+    equation_driver.advance(equation,
+        SimpleFluid::BoussinesqMomentumEquation<Pack>::NormalizedInputs{
+            {velocity, zero_fluxes, cache, options}, temperature},
+        velocity);
 
     // All components must be finite.
     for (Mesh::local_ordinal_type lid = 0;
@@ -2133,18 +2172,12 @@ TEST(PhysicalEquationsTest,
     linear_options.tolerance = 1.0e-12;
 
     SimpleFluid::BoussinesqMomentumEquation<Pack> equation(mesh);
-    equation.advance_velocity_physical(
-        velocity,
-        zero_fluxes,
-        temperature,
-        boundary_cache,
-        options,
-        material,
-        1.0,
-        false,
-        velocity,
-        zero_source,
-        linear_options);
+    SimpleFluid::MomentumSolveDriver<Pack> equation_driver(mesh);
+    equation_driver.advance(equation,
+        SimpleFluid::BoussinesqMomentumEquation<Pack>::PhysicalInputs{
+            {velocity, zero_fluxes, boundary_cache, options, zero_source},
+            temperature, material, 1.0, false},
+        velocity, linear_options);
 
     for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
     {
@@ -2212,32 +2245,19 @@ TEST(PhysicalEquationsTest,
     linear_options.tolerance = 1.0e-12;
 
     SimpleFluid::BoussinesqMomentumEquation<Pack> molecular_equation(mesh);
-    molecular_equation.advance_velocity_physical(
-        molecular_velocity,
-        zero_fluxes,
-        temperature,
-        cache,
-        options,
-        material,
-        1.0,
-        false,
-        molecular_velocity,
-        zero_source,
-        linear_options);
+    SimpleFluid::MomentumSolveDriver<Pack> molecular_equation_driver(mesh);
+    molecular_equation_driver.advance(molecular_equation,
+        SimpleFluid::BoussinesqMomentumEquation<Pack>::PhysicalInputs{
+            {molecular_velocity, zero_fluxes, cache, options, zero_source},
+            temperature, material, 1.0, false},
+        molecular_velocity, linear_options);
     SimpleFluid::BoussinesqMomentumEquation<Pack> effective_equation(mesh);
-    effective_equation.advance_velocity_physical(
-        effective_velocity,
-        zero_fluxes,
-        temperature,
-        cache,
-        options,
-        material,
-        1.0,
-        false,
-        effective_velocity,
-        zero_source,
-        linear_options,
-        &effective_viscosity);
+    SimpleFluid::MomentumSolveDriver<Pack> effective_equation_driver(mesh);
+    effective_equation_driver.advance(effective_equation,
+        SimpleFluid::BoussinesqMomentumEquation<Pack>::PhysicalInputs{
+            {effective_velocity, zero_fluxes, cache, options, zero_source},
+            temperature, material, 1.0, false, &effective_viscosity},
+        effective_velocity, linear_options);
 
     double maximum_override_change = 0.0;
     for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
@@ -2258,19 +2278,11 @@ TEST(PhysicalEquationsTest,
 
     FieldType negative_viscosity(mesh, -1.0, "negative_viscosity");
     EXPECT_THROW(
-        effective_equation.advance_velocity_physical(
-            effective_velocity,
-            zero_fluxes,
-            temperature,
-            cache,
-            options,
-            material,
-            1.0,
-            false,
-            effective_velocity,
-            zero_source,
-            linear_options,
-            &negative_viscosity),
+        effective_equation_driver.advance(effective_equation,
+            SimpleFluid::BoussinesqMomentumEquation<Pack>::PhysicalInputs{
+                {effective_velocity, zero_fluxes, cache, options, zero_source},
+                temperature, material, 1.0, false, &negative_viscosity},
+            effective_velocity, linear_options),
         std::invalid_argument);
 }
 
@@ -2328,20 +2340,15 @@ TEST(PhysicalEquationsTest, MomentumDiffusionHonorsNonOrthogonalTreatmentOnSkewe
     linear_options.max_iterations = 500;
 
     SimpleFluid::BoussinesqMomentumEquation<Pack> equation(mesh);
-    equation.advance_velocity(orthogonal_velocity,
-                              zero_fluxes,
-                              temperature,
-                              cache,
-                              orthogonal_options,
-                              orthogonal_velocity,
-                              linear_options);
-    equation.advance_velocity(implicit_velocity,
-                              zero_fluxes,
-                              temperature,
-                              cache,
-                              implicit_options,
-                              implicit_velocity,
-                              linear_options);
+    SimpleFluid::MomentumSolveDriver<Pack> equation_driver(mesh);
+    equation_driver.advance(equation,
+        SimpleFluid::BoussinesqMomentumEquation<Pack>::NormalizedInputs{
+            {orthogonal_velocity, zero_fluxes, cache, orthogonal_options}, temperature},
+        orthogonal_velocity, linear_options);
+    equation_driver.advance(equation,
+        SimpleFluid::BoussinesqMomentumEquation<Pack>::NormalizedInputs{
+            {implicit_velocity, zero_fluxes, cache, implicit_options}, temperature},
+        implicit_velocity, linear_options);
 
     double max_difference = 0.0;
     for (Mesh::local_ordinal_type lid = 0;
@@ -2387,6 +2394,8 @@ TEST(PhysicalEquationsTest, TemperatureReassembledOperatorsMatchFreshEquationsWi
     SimpleFluid::BoundaryConditionSet boundaries;
     boundaries.temperature["xmin"] = {SimpleFluid::BoundaryConditionType::Dirichlet, 290.0};
     SimpleFluid::TemperatureDiffusionEquation<Pack> reused_ordinary(mesh, boundaries), reused_physical(mesh, boundaries);
+    SimpleFluid::TemperatureSolveDriver<Pack> reused_ordinary_driver(mesh);
+    SimpleFluid::TemperatureSolveDriver<Pack> reused_physical_driver(mesh);
     SimpleFluid::LinearSolverOptions linear_options;
     linear_options.preconditioner = SimpleFluid::LinearPreconditioner::Jacobi;
     linear_options.reuse_preconditioner = true;
@@ -2394,6 +2403,10 @@ TEST(PhysicalEquationsTest, TemperatureReassembledOperatorsMatchFreshEquationsWi
     SimpleFluid::BoussinesqModelOptions model_options;
     SimpleFluid::MaterialPropertyFields<Pack> material(mesh, model_options, time_options);
     auto zero_power = [](Mesh::local_ordinal_type) -> Pack::scalar_type { return 0.0; };
+    using Access = SimpleFluid::detail::TemperatureSolveDriverTestAccess<Pack>;
+    using Treatment = SimpleFluid::FVM::NonOrthogonalTreatment;
+    const Pack::matrix_type* ordinary_matrix = nullptr;
+    const Pack::matrix_type* physical_matrix = nullptr;
     for (int step = 0; step < 3; ++step)
     {
         const auto dt = 0.1 + 0.03 * step;
@@ -2406,28 +2419,82 @@ TEST(PhysicalEquationsTest, TemperatureReassembledOperatorsMatchFreshEquationsWi
             material.thermal_conductivity.set_owned_value(cell, coefficient);
         }
         material.validate_and_sync();
-        const auto previous_ordinary_setups = SimpleFluid::detail::TransportEquationTestAccess<Pack>::preconditioner_setup_count(reused_ordinary);
-        const auto previous_physical_setups = SimpleFluid::detail::TransportEquationTestAccess<Pack>::preconditioner_setup_count(reused_physical);
+        const auto previous_ordinary_setups = Access::preconditioner_setup_count(reused_ordinary_driver);
+        const auto previous_physical_setups = Access::preconditioner_setup_count(reused_physical_driver);
+        const auto previous_generation = Access::physical_generation(reused_physical_driver);
         SimpleFluid::TemperatureDiffusionEquation<Pack> fresh_ordinary(mesh, boundaries), fresh_physical(mesh, boundaries);
-        ASSERT_TRUE(reused_ordinary.advance_semi_implicit(old_temperature, zero_flux, dt, coefficient,
-            temperature, linear_options).converged);
-        ASSERT_TRUE(fresh_ordinary.advance_semi_implicit(old_temperature, zero_flux, dt, coefficient,
-            fresh_temperature, linear_options).converged);
+        SimpleFluid::TemperatureSolveDriver<Pack> fresh_ordinary_driver(mesh);
+        SimpleFluid::TemperatureSolveDriver<Pack> fresh_physical_driver(mesh);
+        ASSERT_TRUE(reused_ordinary_driver
+                .advance_semi_implicit(
+                    reused_ordinary, old_temperature, zero_flux, dt, coefficient, temperature, linear_options)
+                .converged);
+        ASSERT_TRUE(fresh_ordinary_driver
+                .advance_semi_implicit(
+                    fresh_ordinary, old_temperature, zero_flux, dt, coefficient, fresh_temperature, linear_options)
+                .converged);
         for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
         {
             const auto cell = static_cast<Mesh::local_ordinal_type>(owned);
             EXPECT_NEAR(temperature.value(cell), fresh_temperature.value(cell), 1.0e-8);
         }
-        EXPECT_GT(SimpleFluid::detail::TransportEquationTestAccess<Pack>::preconditioner_setup_count(reused_ordinary), previous_ordinary_setups);
-        ASSERT_TRUE(reused_physical.advance_physical(old_temperature, zero_flux, dt, material,
+        EXPECT_GT(Access::preconditioner_setup_count(reused_ordinary_driver), previous_ordinary_setups);
+        ASSERT_TRUE(reused_physical_driver.advance_physical(reused_physical, old_temperature, zero_flux, dt, material,
             temperature, zero_power, SimpleFluid::FVM::NonOrthogonalTreatment::Implicit, linear_options).converged);
-        ASSERT_TRUE(fresh_physical.advance_physical(old_temperature, zero_flux, dt, material,
+        ASSERT_TRUE(fresh_physical_driver.advance_physical(fresh_physical, old_temperature, zero_flux, dt, material,
             fresh_temperature, zero_power, SimpleFluid::FVM::NonOrthogonalTreatment::Implicit, linear_options).converged);
-        EXPECT_GT(SimpleFluid::detail::TransportEquationTestAccess<Pack>::preconditioner_setup_count(reused_physical), previous_physical_setups);
+        EXPECT_GT(Access::preconditioner_setup_count(reused_physical_driver), previous_physical_setups);
+        EXPECT_GT(Access::physical_generation(reused_physical_driver), previous_generation);
+        if (step == 0)
+        {
+            ordinary_matrix = Access::scalar_matrix(reused_ordinary_driver);
+            physical_matrix = Access::physical_matrix(reused_physical_driver);
+            ASSERT_NE(ordinary_matrix, nullptr);
+            ASSERT_NE(physical_matrix, nullptr);
+        }
+        else
+        {
+            EXPECT_EQ(Access::scalar_matrix(reused_ordinary_driver), ordinary_matrix);
+            EXPECT_EQ(Access::physical_matrix(reused_physical_driver), physical_matrix);
+        }
         for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
         {
             const auto cell = static_cast<Mesh::local_ordinal_type>(owned);
             EXPECT_NEAR(temperature.value(cell), fresh_temperature.value(cell), 1.0e-8);
         }
     }
+
+    const auto live_setups = Access::preconditioner_setup_count(reused_physical_driver);
+    const auto live_generation = Access::physical_generation(reused_physical_driver);
+    const auto steady = reused_physical_driver.assemble_steady_physical(
+        reused_physical, old_temperature, zero_flux, 0.1, material, zero_power, Treatment::Implicit);
+    EXPECT_NE(steady.matrix.get(), physical_matrix);
+    EXPECT_EQ(Access::physical_matrix(reused_physical_driver), physical_matrix);
+    EXPECT_EQ(Access::preconditioner_setup_count(reused_physical_driver), live_setups);
+    EXPECT_EQ(Access::physical_generation(reused_physical_driver), live_generation);
+
+    reused_physical_driver.prepare_physical_advance(reused_physical, old_temperature, zero_flux, 0.1, material);
+    ASSERT_TRUE(reused_physical_driver.advance_prepared(
+        reused_physical, temperature, zero_power, nullptr, linear_options).converged);
+    const auto prepared_setups = Access::preconditioner_setup_count(reused_physical_driver);
+    const auto prepared_generation = Access::physical_generation(reused_physical_driver);
+    EXPECT_GT(prepared_setups, live_setups);
+    EXPECT_GT(prepared_generation, live_generation);
+    EXPECT_EQ(reused_physical_driver.prepared_operator(reused_physical).get(), physical_matrix);
+    const auto new_power = [](Mesh::local_ordinal_type) -> Pack::scalar_type { return 3.0; };
+    ASSERT_TRUE(reused_physical_driver.advance_prepared(
+        reused_physical, temperature, new_power, nullptr, linear_options).converged);
+    EXPECT_EQ(reused_physical_driver.prepared_operator(reused_physical).get(), physical_matrix);
+    EXPECT_EQ(Access::preconditioner_setup_count(reused_physical_driver), prepared_setups);
+    EXPECT_EQ(Access::physical_generation(reused_physical_driver), prepared_generation);
+
+    const auto previous_operator = reused_physical_driver.prepared_operator(reused_physical);
+    reused_physical.refresh_geometry();
+    EXPECT_THROW(reused_physical_driver.prepared_rhs(reused_physical), std::logic_error);
+    EXPECT_TRUE(reused_physical_driver.prepared_operator(reused_physical).is_null());
+    reused_physical_driver.prepare_physical_advance(reused_physical, old_temperature, zero_flux, 0.1, material);
+    ASSERT_TRUE(reused_physical_driver.advance_prepared(
+        reused_physical, temperature, new_power, nullptr, linear_options).converged);
+    EXPECT_NE(reused_physical_driver.prepared_operator(reused_physical).get(), previous_operator.get());
+    EXPECT_GT(Access::preconditioner_setup_count(reused_physical_driver), prepared_setups);
 }

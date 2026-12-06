@@ -7,7 +7,8 @@
 
 #include "FVM/FaceFlux.hh"
 #include "equations/IncompressibleMomentumEquation.hh"
-#include "equations/TemperatureDiffusionEquation.hh"
+#include "solvers/MomentumSolveDriver.hh"
+#include "solvers/TemperatureSolveDriver.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
 #include "utils/testing_environment.hh"
 
@@ -133,11 +134,16 @@ TEST(ALEEquationTest, MomentumForwardsALEAndPreservesAConstantField)
     options.kinematic_viscosity = 0.0;
     options.non_orthogonal_treatment = SimpleFluid::FVM::NonOrthogonalTreatment::Explicit;
 
-    SimpleFluid::IncompressibleMomentumEquation<Pack, Handle> equation(mesh);
-    equation.advance_velocity(old_velocity, relative_flux, boundary_cache, options, generic_velocity,
-        SimpleFluid::LinearSolverOptions{}, &ale);
-    equation.advance_velocity_physical(old_velocity, relative_flux, boundary_cache, options, viscosity, 1.0,
-        physical_velocity, zero_vector_source(), SimpleFluid::LinearSolverOptions{}, nullptr, &ale);
+    using MomentumEquation = SimpleFluid::IncompressibleMomentumEquation<Pack, Handle>;
+    MomentumEquation equation(mesh);
+    SimpleFluid::MomentumSolveDriver<Pack> driver(mesh);
+    driver.advance(equation, MomentumEquation::NormalizedInputs{old_velocity, relative_flux, boundary_cache, options,
+                                 {}, &ale},
+        generic_velocity);
+    driver.advance(equation, MomentumEquation::PhysicalInputs{
+                                 {old_velocity, relative_flux, boundary_cache, options, zero_vector_source(), &ale},
+                                 viscosity, 1.0},
+        physical_velocity);
 
     expect_vector_value(generic_velocity, constant_velocity, 2.0e-12);
     expect_vector_value(physical_velocity, constant_velocity, 2.0e-12);
@@ -172,10 +178,12 @@ TEST(ALEEquationTest, PhysicalTemperatureForwardsOldVolumesAndAcceptedOldPropert
     material_options.thermal_conductivity = 0.0;
     SimpleFluid::MaterialPropertyFields<Pack, Handle> material(mesh, material_options, time_options);
     SimpleFluid::TemperatureDiffusionEquation<Pack, Handle> equation(mesh, SimpleFluid::BoundaryConditionSet{});
+    SimpleFluid::TemperatureSolveDriver<Pack, Handle> equation_driver(mesh);
 
-    equation.advance_physical(old_temperature, relative_flux, time_step, material, temperature, zero_scalar_source(),
-        SimpleFluid::FVM::NonOrthogonalTreatment::Explicit, SimpleFluid::LinearSolverOptions{}, nullptr, nullptr,
-        SimpleFluid::FVM::FaceCoefficientInterpolation::Harmonic, &ale, &old_density, &old_heat_capacity, nullptr);
+    equation_driver.advance_physical(equation, old_temperature, relative_flux, time_step, material, temperature,
+        zero_scalar_source(), SimpleFluid::FVM::NonOrthogonalTreatment::Explicit, SimpleFluid::LinearSolverOptions{},
+        nullptr, nullptr, SimpleFluid::FVM::FaceCoefficientInterpolation::Harmonic, &ale, &old_density,
+        &old_heat_capacity, nullptr);
 
     for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
     {
@@ -208,10 +216,11 @@ TEST(ALEEquationTest, PhysicalTemperaturePreservesAConstantFieldUnderALE)
     material_options.thermal_conductivity = 0.0;
     SimpleFluid::MaterialPropertyFields<Pack, Handle> material(mesh, material_options, time_options);
     SimpleFluid::TemperatureDiffusionEquation<Pack, Handle> equation(mesh, SimpleFluid::BoundaryConditionSet{});
+    SimpleFluid::TemperatureSolveDriver<Pack, Handle> equation_driver(mesh);
 
-    equation.advance_physical(old_temperature, relative_flux, time_step, material, temperature, zero_scalar_source(),
-        SimpleFluid::FVM::NonOrthogonalTreatment::Explicit, SimpleFluid::LinearSolverOptions{}, nullptr, nullptr,
-        SimpleFluid::FVM::FaceCoefficientInterpolation::Harmonic, &ale, nullptr, nullptr, nullptr);
+    equation_driver.advance_physical(equation, old_temperature, relative_flux, time_step, material, temperature,
+        zero_scalar_source(), SimpleFluid::FVM::NonOrthogonalTreatment::Explicit, SimpleFluid::LinearSolverOptions{},
+        nullptr, nullptr, SimpleFluid::FVM::FaceCoefficientInterpolation::Harmonic, &ale, nullptr, nullptr, nullptr);
 
     for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
     {
@@ -235,16 +244,21 @@ TEST(ALEEquationTest, ExplicitNullRetainsFixedGridAssemblyAndAdvance)
     options.non_orthogonal_treatment = SimpleFluid::FVM::NonOrthogonalTreatment::Explicit;
 
     SimpleFluid::IncompressibleMomentumEquation<Pack, Handle> omitted_momentum(mesh);
+    SimpleFluid::MomentumAssemblyWorkspace<Pack> omitted_momentum_workspace(mesh);
     SimpleFluid::IncompressibleMomentumEquation<Pack, Handle> null_momentum(mesh);
-    const auto omitted_system = omitted_momentum.assemble_system(old_velocity, zero_flux, boundary_cache, options);
+    SimpleFluid::MomentumAssemblyWorkspace<Pack> null_momentum_workspace(mesh);
+    const auto omitted_system = omitted_momentum_workspace.assemble(
+        omitted_momentum.close_normalized({old_velocity, zero_flux, boundary_cache, options}));
     const auto null_system =
-        null_momentum.assemble_system(old_velocity, zero_flux, boundary_cache, options, nullptr, nullptr);
+        null_momentum_workspace.assemble(
+            null_momentum.close_normalized({old_velocity, zero_flux, boundary_cache, options, {}, nullptr}), nullptr);
     expect_vector_systems_exact(omitted_system, null_system);
 
-    const auto omitted_physical = omitted_momentum.assemble_physical_system(
-        old_velocity, zero_flux, boundary_cache, options, viscosity, 1.0, zero_vector_source());
-    const auto null_physical = null_momentum.assemble_physical_system(old_velocity, zero_flux, boundary_cache, options,
-        viscosity, 1.0, zero_vector_source(), nullptr, nullptr, nullptr);
+    const auto omitted_physical = omitted_momentum_workspace.assemble(omitted_momentum.close_physical(
+        {{old_velocity, zero_flux, boundary_cache, options, zero_vector_source()}, viscosity, 1.0}));
+    const auto null_physical = null_momentum_workspace.assemble(null_momentum.close_physical(
+        {{old_velocity, zero_flux, boundary_cache, options, zero_vector_source(), nullptr}, viscosity, 1.0, nullptr}),
+        nullptr);
     expect_vector_systems_exact(omitted_physical, null_physical);
 
     constexpr scalar_type initial_temperature = 275.0;
@@ -257,14 +271,17 @@ TEST(ALEEquationTest, ExplicitNullRetainsFixedGridAssemblyAndAdvance)
     SimpleFluid::MaterialPropertyFields<Pack, Handle> material(mesh, material_options, options);
     SimpleFluid::TemperatureDiffusionEquation<Pack, Handle> omitted_temperature_equation(
         mesh, SimpleFluid::BoundaryConditionSet{});
+    SimpleFluid::TemperatureSolveDriver<Pack, Handle> omitted_temperature_equation_driver(mesh);
     SimpleFluid::TemperatureDiffusionEquation<Pack, Handle> null_temperature_equation(
         mesh, SimpleFluid::BoundaryConditionSet{});
-    omitted_temperature_equation.advance_physical(old_temperature, zero_flux, options.time_step, material,
-        omitted_temperature, zero_scalar_source(), SimpleFluid::FVM::NonOrthogonalTreatment::Explicit);
-    null_temperature_equation.advance_physical(old_temperature, zero_flux, options.time_step, material,
-        null_temperature, zero_scalar_source(), SimpleFluid::FVM::NonOrthogonalTreatment::Explicit,
-        SimpleFluid::LinearSolverOptions{}, nullptr, nullptr, SimpleFluid::FVM::FaceCoefficientInterpolation::Harmonic,
-        nullptr, nullptr, nullptr, nullptr);
+    SimpleFluid::TemperatureSolveDriver<Pack, Handle> null_temperature_equation_driver(mesh);
+    omitted_temperature_equation_driver.advance_physical(omitted_temperature_equation, old_temperature, zero_flux,
+        options.time_step, material, omitted_temperature, zero_scalar_source(),
+        SimpleFluid::FVM::NonOrthogonalTreatment::Explicit);
+    null_temperature_equation_driver.advance_physical(null_temperature_equation, old_temperature, zero_flux,
+        options.time_step, material, null_temperature, zero_scalar_source(),
+        SimpleFluid::FVM::NonOrthogonalTreatment::Explicit, SimpleFluid::LinearSolverOptions{}, nullptr, nullptr,
+        SimpleFluid::FVM::FaceCoefficientInterpolation::Harmonic, nullptr, nullptr, nullptr, nullptr);
     for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
     {
         const auto cell_lid = static_cast<local_ordinal_type>(owned);

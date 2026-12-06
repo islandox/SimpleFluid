@@ -36,6 +36,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <type_traits>
@@ -49,6 +50,8 @@ namespace SimpleFluid
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType> struct MaterialPropertyFields;
 
 struct TimeStepperOptions;
+
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType> class MomentumAssemblyWorkspace;
 
 namespace FVM
 {
@@ -417,6 +420,7 @@ public:
      * @throws std::invalid_argument If @p mesh is null.
      */
     explicit CoupledPressureVelocitySolver(SP<const mesh_type> mesh);
+    CoupledPressureVelocitySolver(SP<const mesh_type> mesh, MomentumAssemblyWorkspace<Pack, mesh_type>& momentum);
     ~CoupledPressureVelocitySolver();
 
     /** @brief Select the coupled setup rebuild policy. */
@@ -629,8 +633,11 @@ private:
 
     SIMPLEFLUID_SOLVERS_LOCAL
     bool has_external_generation() const;
-    void prepare_numeric_generation(const momentum_equation_type& equation, const TimeStepperOptions& options,
-        CoupledAssemblyPurpose purpose) const;
+    SIMPLEFLUID_SOLVERS_LOCAL
+    void prepare_numeric_generation(const TimeStepperOptions& options, CoupledAssemblyPurpose purpose) const;
+
+    SIMPLEFLUID_SOLVERS_LOCAL
+    CoupledPressureVelocitySolver(SP<const mesh_type> mesh, MomentumAssemblyWorkspace<Pack, mesh_type>* momentum);
 
     bool can_reuse_assembly_graph(
         const momentum_system_type& momentum, const pressure_graph_signature_type& pressure_signature) const;
@@ -679,6 +686,8 @@ public:
 
 private:
     SP<const mesh_type> d_mesh;
+    std::unique_ptr<MomentumAssemblyWorkspace<Pack, mesh_type>> d_owned_momentum_workspace;
+    MomentumAssemblyWorkspace<Pack, mesh_type>& d_momentum_workspace;
     CoupledRebuildPolicy d_rebuild_policy = CoupledRebuildPolicy::OnOperatorGraphChange;
     Teuchos::RCP<const typename Pack::map_type> d_coupled_map;
     mutable std::vector<FVM::detail::BoundaryFaceLocation<mesh_type>> d_boundary_locations;

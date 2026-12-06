@@ -216,8 +216,10 @@ auto FluidSolver<Pack>::evaluate_flow_diagnostics(const SolverDiagnosticsOptions
         if(options.include_face_data) for(size_t i=0;i<d_mesh->num_owned_faces();++i) result.relative_face_flux.push_back(relative.value(static_cast<local_ordinal_type>(i)));
     }
     momentum_equation_type equation(d_mesh);
-    const auto system = equation.assemble_physical_system(u, *transport, boundaries, d_problem.time_options(),
-        viscosity, rho, source, &u, boundary_viscosity, nullptr, FVM::AssemblyMode::Steady);
+    MomentumAssemblyWorkspace<Pack, mesh_type> momentum_workspace(d_mesh);
+    const auto system = momentum_workspace.assemble(equation.close_physical(
+        {{u, *transport, boundaries, d_problem.time_options(), source}, viscosity, rho, boundary_viscosity,
+            FVM::AssemblyMode::Steady}), &u);
     std::vector<scalar_type> volumes(d_mesh->num_owned_cells());
     for (size_t i=0;i<volumes.size();++i) volumes[i] = d_mesh->cell_volume(static_cast<local_ordinal_type>(i));
     for (size_t c=0;c<3;++c) result.momentum[c] = FVM::steady_residual_report<Pack>(*system.matrix,

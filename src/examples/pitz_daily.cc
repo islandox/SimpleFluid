@@ -12,7 +12,7 @@
 #include "PitzDailyMesh.hh"
 #include "PitzDailyReplay.hh"
 #include "equations/CollectiveValidation.hh"
-#include "equations/MomentumSolveException.hh"
+#include "solvers/MomentumSolveException.hh"
 #include "equations/turbulence/TurbulenceModel.hh"
 #include "parallel/CollectiveConstruction.hh"
 #include "parallel/MeshPartitioner.hh"
