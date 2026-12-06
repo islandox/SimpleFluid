@@ -2,7 +2,7 @@
 
 /** Small ideal-gas family/pool fixture with independently known extensive and caloric inventories. */
 #include "QbmmRestartTestSupport.hh"
-#include "equations/QbmmPopulationLawAdapters.hh"
+#include "MoM/QbmmPopulationLawAdapters.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "utils/testing_environment.hh"

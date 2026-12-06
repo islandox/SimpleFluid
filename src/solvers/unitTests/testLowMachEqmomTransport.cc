@@ -1,5 +1,5 @@
 /** Independent fixed-grid oracles for heterogeneous EQMOM transport. */
-#include "equations/EqmomBetaReduction.hh"
+#include "MoM/quadratures/EqmomBetaReduction.hh"
 #include "solvers/details/LowMachEqmomTransport.hh"
 #include "solvers/unitTests/EqmomV3HandoffFixtures.hh"
 #include "utils/CompensatedSum.hh"

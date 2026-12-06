@@ -1,7 +1,7 @@
 #include "solvers/details/LowMachEqmomReport.hh"
 
 #include "equations/CollectiveValidation.hh"
-#include "equations/details/EqmomSegmentCoordinate.hh"
+#include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
 #include "solvers/details/LowMachEqmomFacade.hh"
 #include "utils/CompensatedSum.hh"
 

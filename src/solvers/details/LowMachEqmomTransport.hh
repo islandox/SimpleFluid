@@ -3,7 +3,7 @@
  */
 #pragma once
 
-#include "equations/EqmomBetaReduction.hh"
+#include "MoM/quadratures/EqmomBetaReduction.hh"
 #include "solvers/details/LowMachEqmomState.hh"
 
 namespace SimpleFluid::Reacting::transport_consistency_detail

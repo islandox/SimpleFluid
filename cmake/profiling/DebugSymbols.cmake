@@ -76,7 +76,7 @@ function(simplefluid_configure_lto_debug_compression)
 endfunction()
 
 set(_simplefluid_debug_symbol_modules
-    CORE IO PARALLEL MESH PLIC SWEPT_VOLUME FIELDS FVM EQUATIONS SOLVERS
+    CORE IO PARALLEL MESH PLIC SWEPT_VOLUME FIELDS FVM MOM EQUATIONS SOLVERS
     MATERIALS IF97 NOX EXPERIMENTAL_VOF TESTS BENCHMARKS EXAMPLES)
 foreach(module IN ITEMS "" ${_simplefluid_debug_symbol_modules})
     set(option_name SIMPLEFLUID_DEBUG_SYMBOLS)

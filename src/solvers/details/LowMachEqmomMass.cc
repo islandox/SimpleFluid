@@ -1,6 +1,6 @@
 #include "solvers/details/LowMachEqmomState.hh"
 
-#include "equations/details/EqmomSegmentCoordinate.hh"
+#include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
 
 namespace SimpleFluid::Reacting::eqmom_transport_detail
 {

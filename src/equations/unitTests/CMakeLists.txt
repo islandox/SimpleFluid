@@ -1,13 +1,8 @@
 # Unit tests for equation classes
 
 file(GLOB TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test*.cc")
-# Use the existing Boost dependency for the independent exact-rational moment oracle.
-find_package(Boost CONFIG REQUIRED)
 # Check standalone public headers without a PCH.
-set_source_files_properties(testFrameworkConcepts.cc testQbmmCapillaryThermodynamics.cc
-    testEqmomSchemaAndInversion.cc testEqmomPopulationEvents.cc testEqmomCapillaryThermodynamics.cc
-    EqmomOverlapBalanceTests.cc EqmomOverlapCycleTests.cc EqmomOverlapScalingTests.cc
-    PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+set_source_files_properties(testFrameworkConcepts.cc PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
 list(FILTER TEST_SOURCES EXCLUDE REGEX
      ".*/testBoussinesqModelMultiRank\\.cc$")
 list(FILTER TEST_SOURCES EXCLUDE REGEX
@@ -25,25 +20,6 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
   if(TEST_NAME STREQUAL "testNativeMeshFactory")
     target_link_libraries(${TEST_NAME} SimpleFluid::Solvers)
   endif()
-  if(TEST_NAME STREQUAL "testEqmomSchemaAndInversion" OR TEST_NAME STREQUAL "testEqmomPopulationEvents")
-    target_link_libraries(${TEST_NAME} Boost::headers)
-  endif()
-  if(TEST_NAME STREQUAL "testEqmomPopulationEvents")
-    # Exercise the production stepper and source rule without exporting private entry points.
-    target_sources(${TEST_NAME} PRIVATE
-      EqmomOverlapBalanceTests.cc
-      EqmomOverlapCycleTests.cc
-      EqmomOverlapScalingTests.cc
-      ../EqmomPopulationEvents.cc
-      ../EqmomSourceMeasure.cc
-      ../EqmomCharacteristics.cc
-      ../EqmomPopulationSchema.cc
-      ../EqmomBetaReduction.cc
-      ../EqmomInversion.cc
-      ../details/EqmomPreviewTask.cc
-      ../details/EqmomCenteredInversion.cc
-      ../details/EqmomSegmentCoordinate.cc)
-  endif()
   simplefluid_configure_test_executable(${TEST_NAME})
   if(TEST_NAME STREQUAL "testAnalyticalConvergence")
     simplefluid_discover_tests(
@@ -53,9 +29,6 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
          TEST_NAME STREQUAL "testSpeciesBubbleProcesses")
     simplefluid_discover_tests(${TEST_NAME}
       PROPERTIES LABELS "reacting_gas\\;kinetics\\;conservation")
-  elseif(TEST_NAME MATCHES "^test(Qbmm|Eqmom)")
-    simplefluid_discover_tests(${TEST_NAME}
-      PROPERTIES LABELS "qbmm\\;reacting_gas\\;conservation")
   else()
     simplefluid_discover_tests(${TEST_NAME})
   endif()

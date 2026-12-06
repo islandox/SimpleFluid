@@ -90,6 +90,13 @@ The v3 qualification fixtures cover fixed cubic-coordinate birth and reduction s
 
 ## Shared-node EQMOM source previews
 
+`EqmomNodePreview` in `src/MoM/details` dispatches work through Teuchos/MPI
+independently of the host models. `EqmomPreviewTask` stays in
+`src/equations/details` because it consumes `PreparedEqmomEvents` and the
+`ReactingGasOptions` contract. `BoussinesqEqmomOptions`,
+`BoussinesqEqmomGeometry`, and `BoussinesqEqmomReduction` adapt the MoM kernels
+to that host path. Low-Mach transport and publication remain in `src/solvers`.
+
 `SIMPLEFLUID_EQMOM_NODE_MODE=off|sleep|threads` selects the private execution
 policy for the native Boussinesq planar-ALE source preview. The default is
 `off`. `sleep` runs the enrolled calculation on its owner thread and uses a

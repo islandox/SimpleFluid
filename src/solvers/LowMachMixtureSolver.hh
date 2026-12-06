@@ -4,9 +4,9 @@
 #pragma once
 #include "equations/LowMachPressureEquation.hh"
 #include "equations/PressureConditionedThermal.hh"
-#include "equations/QbmmCapillaryThermodynamics.hh"
-#include "equations/QbmmPopulationEvents.hh"
-#include "equations/QbmmPopulationSchema.hh"
+#include "MoM/QbmmCapillaryThermodynamics.hh"
+#include "MoM/QbmmPopulationEvents.hh"
+#include "MoM/QbmmPopulationSchema.hh"
 #include "equations/ReactingThermodynamics.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
 #include "solvers/QbmmModelOptions.hh"

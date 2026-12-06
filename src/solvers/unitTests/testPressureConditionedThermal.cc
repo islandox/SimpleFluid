@@ -1,6 +1,6 @@
 /** Independent local interphase energy, pressure and donor oracles. */
 #include "ConditionedThermalTestSupport.hh"
-#include "equations/QbmmCapillaryThermodynamics.hh"
+#include "MoM/QbmmCapillaryThermodynamics.hh"
 #include "utils/testing_environment.hh"
 #include <gtest/gtest.h>
 #include <numbers>

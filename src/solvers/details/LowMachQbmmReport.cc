@@ -3,7 +3,7 @@
  */
 #include "solvers/details/LowMachQbmmReport.hh"
 #include "equations/CollectiveValidation.hh"
-#include "equations/details/QbmmReportNumber.hh"
+#include "MoM/quadratures/details/QbmmReportNumber.hh"
 #include "geometry/GeometryEpoch.hh"
 #include "geometry/GeometryExecutionGuard.hh"
 #include "solvers/details/LowMachMixtureSolverInternal.hh"

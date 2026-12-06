@@ -1,5 +1,5 @@
 /** Source-free explicit capillary transport. Independent particle-volume and finite-volume oracles. */
-#include "equations/QbmmBulkGasPool.hh"
+#include "MoM/QbmmBulkGasPool.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "solvers/details/LowMachQbmmKineticTransport.hh"

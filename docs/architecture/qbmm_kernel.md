@@ -1,10 +1,12 @@
 # QBMM and EQMOM Kernel Contract
 
-This contract defines the pure quadrature-moment arithmetic, local constructive population event algebra, implicit film transfer, adaptive source step doubling, `BulkGas` pool adapters, and piecewise EQMOM representation under `SimpleFluid::Equations`.
+This contract defines the pure quadrature-moment arithmetic, local constructive population event algebra, implicit film transfer, adaptive source step doubling, `BulkGas` pool adapters, and piecewise EQMOM representation under `SimpleFluid::MoM`.
 
 ## Source Alignment and Module Boundaries
 
-The pure kernel belongs to `SIMPLEFLUID_EQUATION_SOURCES` (`SimpleFluid::Equations`, exported via `SIMPLEFLUID_EQUATIONS_EXPORT` in the `SimpleFluidSolvers` DSO) and includes no solver, mesh, or MPI APIs.
+Moment representations, inversion, quadrature, restricted source measures, and Beta reduction live in `src/MoM/quadratures`. Population schemas, events, characteristics, join transfers, and thermal and constitutive adapters live in `src/MoM`. The numerical kernels use shared species and caloric contracts. The private node dispatcher uses MPI/Teuchos, while the Boussinesq options, geometry, reduction, and prepared-event bridge stay in `src/equations` with their model-facing preview task. See [the preview boundary](qbmm_transport_and_coupling.md#shared-node-eqmom-source-previews).
+
+`SIMPLEFLUID_MOM_SOURCES` compiles into the `SimpleFluidSolvers` DSO. MoM retains the `SimpleFluid::Reacting` namespace and `SIMPLEFLUID_EQUATIONS_EXPORT` visibility. Consumers can link through `SimpleFluid::MoM` or the existing `SimpleFluid::Equations` target.
 
 | Source Contract | QBMM / EQMOM Binding |
 | --- | --- |

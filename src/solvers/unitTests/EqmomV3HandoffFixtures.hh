@@ -1,6 +1,6 @@
 #pragma once
 
-#include "equations/EqmomPopulationEvents.hh"
+#include "MoM/EqmomPopulationEvents.hh"
 
 #include <stdexcept>
 
