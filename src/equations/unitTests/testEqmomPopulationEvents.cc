@@ -3399,6 +3399,89 @@ constexpr double physical_cube(double x)
     return x * x * x;
 }
 
+// Integrate the polynomial x^k (x - lower)(upper - x) in exact arithmetic.
+double conditional_crossing_kg(double lower, double upper, double before, double after)
+{
+    const Rational l(lower), h(upper);
+    const Rational a(std::clamp(std::min(before, after), lower, upper));
+    const Rational b(std::clamp(std::max(before, after), lower, upper));
+    if (a == b)
+        return Rational(a * a * a).convert_to<double>();
+    const auto primitive = [&](const Rational& x, unsigned k) -> Rational
+    {
+        Rational power = x;
+        for (unsigned i = 0; i < k; ++i)
+            power *= x;
+        return power * (-x * x / (k + 3) + (l + h) * x / (k + 2) - l * h / (k + 1));
+    };
+    const Rational integral = primitive(b, 3) - primitive(a, 3);
+    const Rational probability = primitive(b, 0) - primitive(a, 0);
+    return Rational(integral / probability).convert_to<double>();
+}
+
+TEST(EqmomOverlapTest, ConditionalCrossingMassMatchesPartialFullAndReversedIntegrals)
+{
+    const auto schema = overlapping_family();
+    const eqmom_source_detail::EqmomOverlap overlap(schema);
+    constexpr double tolerance = 32 * std::numeric_limits<double>::epsilon();
+    for (const auto [before, after] :
+        {std::pair{2., 3.25}, {3.25, 3.75}, {3.25, 5.}, {2., 5.}, {3., 3. + 0x1p-32}, {4. - 0x1p-32, 4.}})
+    {
+        SCOPED_TRACE(before);
+        SCOPED_TRACE(after);
+        const double expected = conditional_crossing_kg(3., 4., before, after);
+        const double from = physical_cube(before), to = physical_cube(after);
+        const double forward = overlap.crossing_mass_kg(0, from, to);
+        const double backward = overlap.crossing_mass_kg(0, to, from);
+        near_source(forward, expected, tolerance);
+        EXPECT_EQ(forward, backward);
+        EXPECT_GT(forward, physical_cube(std::max(before, 3.)));
+        EXPECT_LT(forward, physical_cube(std::min(after, 4.)));
+    }
+}
+
+TEST(EqmomOverlapTest, ConditionalCrossingMassResolvesAdjacentKgEndpoints)
+{
+    const auto schema = overlapping_family();
+    const eqmom_source_detail::EqmomOverlap overlap(schema);
+    constexpr double lower = 27., midpoint = 42.875, upper = 64.;
+    const double above_lower = std::nextafter(lower, inf), below_upper = std::nextafter(upper, 0.);
+    // The density in kg starts linearly at the lower edge and ends linearly
+    // at the upper edge. Across one ULP the averages lie two-thirds and
+    // one-third of the way into the respective intervals.
+    EXPECT_EQ(overlap.crossing_mass_kg(0, lower, above_lower), above_lower);
+    EXPECT_EQ(overlap.crossing_mass_kg(0, upper, below_upper), below_upper);
+    const double above_midpoint = std::nextafter(midpoint, inf);
+    const double middle = overlap.crossing_mass_kg(0, midpoint, above_midpoint);
+    EXPECT_GE(middle, midpoint);
+    EXPECT_LE(middle, above_midpoint);
+    EXPECT_EQ(middle, overlap.crossing_mass_kg(0, above_midpoint, midpoint));
+}
+
+TEST(EqmomOverlapTest, ConditionalCrossingMassConvergesToExactHardCut)
+{
+    const auto specs = cubic_segments();
+    const auto hard = overlap_family(make_eqmom_overlapping_segments(specs.front(), specs.back(), 1.));
+    const eqmom_source_detail::EqmomOverlap hard_cut(hard);
+    constexpr double lower = 8., upper = 125., cut = 64.;
+    EXPECT_EQ(hard_cut.crossing_mass_kg(0, lower, upper), cut);
+    EXPECT_EQ(hard_cut.crossing_mass_kg(0, upper, lower), cut);
+    double prior_error = cut;
+    for (const double fraction : {1 - 0x1p-4, 1 - 0x1p-16, 1 - 0x1p-40})
+    {
+        const auto narrow = overlap_family(make_eqmom_overlapping_segments(specs.front(), specs.back(), fraction));
+        const eqmom_source_detail::EqmomOverlap overlap(narrow);
+        const double actual = overlap.crossing_mass_kg(0, lower, upper);
+        const double expected = conditional_crossing_kg(4 * fraction, 4., 2., 5.);
+        near_source(actual, expected, 32 * std::numeric_limits<double>::epsilon());
+        EXPECT_LT(actual, cut);
+        EXPECT_LT(cut - actual, prior_error);
+        prior_error = cut - actual;
+    }
+}
+
+constexpr std::array chain_lower_roots{.75, 1.5}, chain_upper_roots{1., 2.};
+
 std::vector<EqmomSegmentSpec> chain_specs()
 {
     constexpr auto cubic = EqmomCoordinateKind::CubeRootPhysicalMass;
@@ -3468,6 +3551,9 @@ TEST(EqmomOverlapTest, TwoJoinFilmRoutesBothDirectionsThroughAnEmptyMiddleSegmen
         ASSERT_TRUE(routed.accepted()) << routed.diagnostic;
         ASSERT_EQ(routed.crossings.size(), 2u);
         const std::array count{forward ? 1. : .5, forward ? .5 : 1.};
+        std::array<double, 2> crossing_kg{};
+        for (std::size_t j = 0; j < crossing_kg.size(); ++j)
+            crossing_kg[j] = count[j] * conditional_crossing_kg(chain_lower_roots[j], chain_upper_roots[j], from, to);
         ASSERT_EQ(routed.endpoint->quadrature.points.size(), 2u);
         for (std::size_t i = 0; i < 2; ++i)
         {
@@ -3478,8 +3564,8 @@ TEST(EqmomOverlapTest, TwoJoinFilmRoutesBothDirectionsThroughAnEmptyMiddleSegmen
             const auto& traffic = routed.crossings[i];
             near_source(forward ? traffic.forward_count : traffic.backward_count, count[i], source_roundoff);
             EXPECT_EQ(forward ? traffic.backward_count : traffic.forward_count, 0.);
-            near_source((forward ? traffic.left_incidence : traffic.right_incidence).front(),
-                count[i] * physical_cube(to), source_roundoff);
+            near_source(
+                (forward ? traffic.left_incidence : traffic.right_incidence).front(), crossing_kg[i], source_roundoff);
         }
         EXPECT_EQ(routed.endpoint->population.number, 1.);
         near_source(mass(chain, *routed.endpoint), physical_cube(to), source_roundoff);
@@ -3495,8 +3581,8 @@ TEST(EqmomOverlapTest, TwoJoinFilmRoutesBothDirectionsThroughAnEmptyMiddleSegmen
         for (std::size_t i = 0; i < 2; ++i)
         {
             const auto& direction = forward ? transfer.joins[i].forward : transfer.joins[i].backward;
-            near_source(direction.mass_kg, count[i] * physical_cube(to), source_roundoff);
-            near_source(direction.species_moles[0], direction.mass_kg, source_roundoff);
+            near_source(direction.mass_kg, crossing_kg[i], source_roundoff);
+            near_source(direction.species_moles[0], crossing_kg[i], source_roundoff);
             const auto debit = direction.donor_force_N(transfer.duration_s);
             const auto credit = direction.recipient_force_N(transfer.duration_s);
             EXPECT_EQ(debit[0] + credit[0], 0.);
@@ -3555,28 +3641,39 @@ TEST(EqmomOverlapTest, FiniteUpperOutletReportsTraversedJoinsAndDebitsMaterialOn
     auto specs = chain_specs();
     specs.back().kernel = EqmomKernelKind::Beta;
     specs.back().upper_mass_kg = 27.;
-    const auto chain = overlap_family(make_eqmom_overlapping_segments(specs, {.75, .75}));
-    auto pre = dirac(chain, physical_cube(.875));
-    pre.species.set_amount(chain.catalog(), 7, Phase::Dissolved, 256.);
-    auto events = batch(chain, 1.);
-    events.upper_outlet = EqmomReservoirExchange{"overflow"};
-    constexpr double change = 64. - physical_cube(.875);
-    events.film = EqmomImplicitFilm{
-        7, 1., [](const EqmomSecondaryPoint&, std::uint32_t) { return EqmomFilmValues{1., 1., 256. - 2 * change}; }};
-    const auto escaped = advance_eqmom_population(chain, pre.species, pre.population, events);
-    ASSERT_TRUE(escaped.accepted()) << escaped.diagnostic;
-    EXPECT_EQ(escaped.endpoint->population.number, 0.);
-    EXPECT_EQ(mass(chain, *escaped.endpoint), 0.);
-    for (const auto& traffic : escaped.crossings)
+    constexpr double from = .875, to = 4., change = physical_cube(to) - physical_cube(from);
+    for (const bool hard_first : {false, true})
     {
-        EXPECT_EQ(traffic.forward_count, 1.);
-        EXPECT_EQ(traffic.left_incidence, (std::vector{64.}));
+        SCOPED_TRACE(hard_first);
+        const auto chain = overlap_family(make_eqmom_overlapping_segments(specs, {hard_first ? 1. : .75, .75}));
+        auto pre = dirac(chain, physical_cube(from));
+        pre.species.set_amount(chain.catalog(), 7, Phase::Dissolved, 256.);
+        auto events = batch(chain, 1.);
+        events.upper_outlet = EqmomReservoirExchange{"overflow"};
+        events.film = EqmomImplicitFilm{7, 1.,
+            [](const EqmomSecondaryPoint&, std::uint32_t) { return EqmomFilmValues{1., 1., 256. - 2 * change}; }};
+        const auto escaped = advance_eqmom_population(chain, pre.species, pre.population, events);
+        ASSERT_TRUE(escaped.accepted()) << escaped.diagnostic;
+        EXPECT_EQ(escaped.endpoint->population.number, 0.);
+        EXPECT_EQ(mass(chain, *escaped.endpoint), 0.);
+        ASSERT_EQ(escaped.crossings.size(), chain_upper_roots.size());
+        for (std::size_t j = 0; j < escaped.crossings.size(); ++j)
+        {
+            const auto& traffic = escaped.crossings[j];
+            EXPECT_EQ(traffic.forward_count, 1.);
+            ASSERT_EQ(traffic.left_incidence.size(), 1u);
+            if (j == 0 && hard_first)
+                EXPECT_EQ(traffic.left_incidence.front(), 1.);
+            else
+                near_source(traffic.left_incidence.front(),
+                    conditional_crossing_kg(chain_lower_roots[j], chain_upper_roots[j], from, to), source_roundoff);
+        }
+        EXPECT_EQ(escaped.endpoint->species.amount(chain.catalog(), 7, Phase::Dissolved), 256. - change);
+        const auto& allocations = escaped.replay.front()->allocations;
+        ASSERT_EQ(allocations.size(), 3u);
+        EXPECT_EQ(allocations.back().kind, EqmomAllocationKind::UpperOutlet);
+        EXPECT_EQ(allocations.back().family_mole_change, (std::vector{-physical_cube(to)}));
     }
-    EXPECT_EQ(escaped.endpoint->species.amount(chain.catalog(), 7, Phase::Dissolved), 256. - change);
-    const auto& allocations = escaped.replay.front()->allocations;
-    ASSERT_EQ(allocations.size(), 3u);
-    EXPECT_EQ(allocations.back().kind, EqmomAllocationKind::UpperOutlet);
-    EXPECT_EQ(allocations.back().family_mole_change, (std::vector{-64.}));
 }
 
 TEST(EqmomOverlapTest, SharedFilmRetainsTransferBelowOneDissolvedStockUlp)
@@ -3607,9 +3704,60 @@ TEST(EqmomOverlapTest, SharedFilmRetainsTransferBelowOneDissolvedStockUlp)
             return s * s * (3 - 2 * s);
         };
         const double count = grows ? (phi(after) - phi(before)) / (1 - phi(before)) : 1 - phi(after);
+        const double crossing_kg = conditional_crossing_kg(.75, 1., std::cbrt(before), std::cbrt(after));
         near_source(grows ? traffic.forward_count : traffic.backward_count, count, source_roundoff);
-        near_source((grows ? traffic.left_incidence : traffic.right_incidence).front(), count * after, source_roundoff);
+        near_source(
+            (grows ? traffic.left_incidence : traffic.right_incidence).front(), count * crossing_kg, source_roundoff);
     }
+}
+
+TEST(EqmomOverlapTest, ActiveNeighborFilmPreservesStationaryGammaCubicOrderAcrossSubsteps)
+{
+    auto specs = chain_specs();
+    specs.back().kernel = EqmomKernelKind::Beta;
+    specs.back().upper_mass_kg = 27.;
+    specs.push_back({27., inf, EqmomKernelKind::ShiftedGamma, 2, 3, 3, EqmomCoordinateKind::CubeRootPhysicalMass});
+    const auto chain = overlap_family(make_eqmom_overlapping_segments(std::move(specs), {.75, .75, 1.}));
+    constexpr std::array anchor{0x1p-8, 0.05078125, 0.66015625, 8.58203125, 111.56640625};
+    constexpr double anchor_kg = 16., moving_count = 8.;
+    EqmomExpandedMoments raw{std::vector<double>(chain.total_moment_width())};
+    std::ranges::copy(anchor, raw.segment(chain, 3).begin());
+    auto moving = raw.segment(chain, 0);
+    for (std::size_t k = 0; k < moving.size(); ++k)
+        moving[k] = moving_count / (k + 1);
+    auto state = initial(chain, moving_count + anchor[0], anchor_kg + moving_count * .25, raw);
+    ASSERT_EQ(state.population.shape.omitted_mass_moment_segment, 3u);
+    const auto original = eqmom_unpack_moments(
+        chain, state.population.number, state.species.dispersedPopulations.front().amounts, state.population.shape);
+    ASSERT_TRUE(std::ranges::equal(original.segment(chain, 3), anchor));
+
+    bool stored_anchor = false, crossed = false;
+    constexpr double change = .04;
+    for (std::size_t step = 0; step < 6; ++step)
+    {
+        SCOPED_TRACE(step);
+        const double dissolved = state.species.amount(chain.catalog(), 7, Phase::Dissolved);
+        auto events = batch(chain, .125);
+        events.start_time_s = step * .125;
+        events.film = EqmomImplicitFilm{7, 1., [=](const EqmomSecondaryPoint& point, std::uint32_t)
+            {
+                const double coefficient = point.segment_index == 3 ? 0. : 8.;
+                return EqmomFilmValues{coefficient, 1., dissolved - (1 + moving_count) * change};
+            }};
+        const auto result = advance_eqmom_population(chain, state.species, state.population, events);
+        ASSERT_TRUE(result.accepted()) << result.diagnostic;
+        const auto& accepted = *result.endpoint;
+        EXPECT_TRUE(std::ranges::equal(accepted.moments.segment(chain, 3), anchor));
+        near_source(accepted.population.number, moving_count + anchor[0], source_roundoff);
+        near_source(mass(chain, accepted), anchor_kg + moving_count * (.25 + (step + 1) * change), source_roundoff);
+        EXPECT_EQ(result.crossings[2].forward_count, 0.);
+        EXPECT_EQ(result.crossings[2].backward_count, 0.);
+        stored_anchor |= accepted.population.shape.omitted_mass_moment_segment != 3;
+        crossed |= result.crossings[0].forward_count > 0;
+        state = {accepted.species, accepted.population};
+    }
+    EXPECT_TRUE(stored_anchor);
+    EXPECT_TRUE(crossed);
 }
 
 TEST(EqmomOverlapTest, NonmonotoneFilmFindsBothSidesOfACutAndDissolvesTheLowerPanel)
@@ -3635,22 +3783,28 @@ TEST(EqmomOverlapTest, NonmonotoneFilmFindsBothSidesOfACutAndDissolvesTheLowerPa
     near_source(result.endpoint->population.number, .75, source_roundoff);
     near_source(result.endpoint->species.amount(chain.catalog(), 7, Phase::Dissolved), liquid, source_roundoff);
 
-    const auto transfer = [&](double before)
+    const auto transfer = [&](double before, bool weighted)
     {
-        const double kg = image(before);
-        if (kg <= std::max(physical_cube(before), physical_cube(.75)))
+        constexpr double lower = .75, upper = 1.;
+        const double a = std::clamp(before, lower, upper);
+        const double b = std::clamp(std::cbrt(image(before)), lower, upper);
+        if (!(a < b))
             return 0.;
-        if (kg >= 1.)
-            return 1.;
-        const auto stay = [](double u)
+        const double right = upper - a;
+        const double original_survival = right * right * (upper - lower + 2 * (a - lower)) / 6.;
+        // Boole's five-point rule integrates the polynomial crossing density
+        // exactly, including when weighted by physical mass.
+        constexpr std::array weights{7., 32., 12., 32., 7.};
+        double integral = 0.;
+        for (std::size_t i = 0; i < weights.size(); ++i)
         {
-            const double s = std::clamp((u - .75) / .25, 0., 1.);
-            return (1 - s) * (1 - s) * (1 + 2 * s);
-        };
-        return 1 - stay(std::cbrt(kg)) / stay(before);
+            const double root = std::lerp(a, b, static_cast<double>(i) / 4.);
+            integral += weights[i] * (root - lower) * (upper - root) * (weighted ? physical_cube(root) : 1.);
+        }
+        return (b - a) * integral / (90 * original_survival);
     };
-    const double count = integrate_simpson(.25, 1., 1 << 17, transfer);
-    const double kg = integrate_simpson(.25, 1., 1 << 17, [&](double u) { return image(u) * transfer(u); });
+    const double count = integrate_simpson(.25, 1., 1 << 17, [&](double u) { return transfer(u, false); });
+    const double kg = integrate_simpson(.25, 1., 1 << 17, [&](double u) { return transfer(u, true); });
     const auto& traffic = result.crossings[0];
     near_source(traffic.forward_count, count, 2e-9);
     near_source(traffic.left_incidence.front(), kg, 2e-9);
@@ -3803,6 +3957,12 @@ TEST(EqmomOverlapTest, MonotoneSubstepsPreserveAnalyticLabelWeightsAcrossTwoJoin
     for (const auto [from, to, donor, forward] : {std::tuple{.875, 1.75, 0u, true}, {2.25, .875, 2u, false}})
     {
         const std::array expected{forward ? 0. : .5, .5, forward ? .5 : 0.};
+        const std::array expected_count{forward ? 1. : .5, forward ? .5 : 1.};
+        std::array<double, 2> expected_kg{};
+        for (std::size_t j = 0; j < expected_kg.size(); ++j)
+            expected_kg[j] =
+                expected_count[j] * conditional_crossing_kg(chain_lower_roots[j], chain_upper_roots[j], from, to);
+        double max_routed_kg_error = 0., max_reinverted_kg_error = 0.;
         double single_transfer = 0.;
         for (const unsigned steps : {1, 2, 4, 8, 16})
         {
@@ -3810,25 +3970,39 @@ TEST(EqmomOverlapTest, MonotoneSubstepsPreserveAnalyticLabelWeightsAcrossTwoJoin
             SCOPED_TRACE(donor);
             std::array<double, 3> labels{};
             labels[donor] = 1.;
+            std::array<Sum, 2> routed_kg;
             for (unsigned i = 0; i < steps; ++i)
             {
                 std::array<Rational, 3> next{};
                 const double a = std::lerp(from, to, double(i) / steps);
                 const double b = std::lerp(from, to, double(i + 1) / steps);
+                const double before = physical_cube(a), after = physical_cube(b);
                 for (std::size_t r = 0; r < labels.size(); ++r)
                     if (labels[r] > 0)
-                        router.route(r, physical_cube(a), physical_cube(b), labels[r])
-                            .for_each([&](std::size_t q, double weight) { next[q] += Rational(weight); });
+                        router.route(r, before, after, labels[r])
+                            .for_each(
+                                [&](std::size_t target, double weight)
+                                {
+                                    next[target] += Rational(weight);
+                                    for (std::size_t j = std::min(r, target); j < std::max(r, target); ++j)
+                                        routed_kg[j] += weight * router.crossing_mass_kg(j, before, after);
+                                });
                 for (std::size_t r = 0; r < labels.size(); ++r)
                     labels[r] = next[r].convert_to<double>();
             }
             for (std::size_t r = 0; r < labels.size(); ++r)
                 near_source(labels[r], expected[r], tolerance);
+            for (std::size_t j = 0; j < expected_kg.size(); ++j)
+            {
+                near_source(routed_kg[j].value(), expected_kg[j], tolerance);
+                max_routed_kg_error =
+                    std::max(max_routed_kg_error, std::abs(routed_kg[j].value() - expected_kg[j]) / expected_kg[j]);
+            }
 
             for (const auto* schema : {&chain, &hard})
             {
                 auto state = with_reference_atom(*schema, physical_cube(from));
-                std::array<Sum, 2> traffic;
+                std::array<Sum, 2> traffic, crossing_kg;
                 for (unsigned i = 0; i < steps; ++i)
                 {
                     const double a = std::lerp(from, to, double(i) / steps);
@@ -3845,7 +4019,14 @@ TEST(EqmomOverlapTest, MonotoneSubstepsPreserveAnalyticLabelWeightsAcrossTwoJoin
                     ASSERT_TRUE(next.accepted())
                         << " substep=" << i << " overlap=" << schema->has_overlap() << ' ' << next.diagnostic;
                     for (std::size_t j = 0; j < traffic.size(); ++j)
-                        traffic[j] += forward ? next.crossings[j].forward_count : next.crossings[j].backward_count;
+                    {
+                        const auto& crossing = next.crossings[j];
+                        traffic[j] += forward ? crossing.forward_count : crossing.backward_count;
+                        if (schema->has_overlap())
+                            crossing_kg[j] += (forward ? crossing.left_incidence : crossing.right_incidence).front();
+                        else
+                            crossing_kg[j] += (forward ? 1. : -1.) * crossing.scaled_moments[1];
+                    }
                     state = {next.endpoint->species, next.endpoint->population};
                 }
                 const auto native = state.species.dispersedPopulations.front().amounts;
@@ -3855,6 +4036,12 @@ TEST(EqmomOverlapTest, MonotoneSubstepsPreserveAnalyticLabelWeightsAcrossTwoJoin
                 {
                     for (std::size_t r = 0; r < labels.size(); ++r)
                         near_source(raw.segment(*schema, r)[0], expected[r] + (r == 2 ? .25 : 0.), source_roundoff);
+                    for (std::size_t j = 0; j < expected_kg.size(); ++j)
+                    {
+                        near_source(crossing_kg[j].value(), expected_kg[j], source_roundoff);
+                        max_reinverted_kg_error = std::max(max_reinverted_kg_error,
+                            std::abs(crossing_kg[j].value() - expected_kg[j]) / expected_kg[j]);
+                    }
                     const double transferred = traffic[forward ? 1 : 0].value();
                     near_source(transferred, .5, source_roundoff);
                     if (steps == 1)
@@ -3867,9 +4054,17 @@ TEST(EqmomOverlapTest, MonotoneSubstepsPreserveAnalyticLabelWeightsAcrossTwoJoin
                     }
                 }
                 else
+                {
                     near_source(traffic[forward ? 1 : 0].value(), forward ? 0. : 1., source_roundoff);
+                    near_source(crossing_kg[0].value(), 1., source_roundoff);
+                    near_source(crossing_kg[1].value(), forward ? 0. : 8., source_roundoff);
+                }
             }
         }
+        RecordProperty(forward ? "growth_max_routed_kg_relative_error" : "shrink_max_routed_kg_relative_error",
+            ::testing::PrintToString(max_routed_kg_error));
+        RecordProperty(forward ? "growth_max_reinverted_kg_relative_error" : "shrink_max_reinverted_kg_relative_error",
+            ::testing::PrintToString(max_reinverted_kg_error));
     }
 
     const double from = .875, displacement = 0x1p-9;
@@ -3922,12 +4117,13 @@ TEST(EqmomOverlapTest, OppositeJoinTrafficRetainsDifferentMassesAndDonorVelociti
     const auto transfer = evaluate_eqmom_join_transfers(
         chain, result.replay, [](std::size_t donor, double) { return std::array{donor == 0 ? 2. : -4., 0., 0.}; });
     const auto& join = transfer.joins[0];
-    near_source(join.forward.mass_kg, expected_count * physical_cube(to_left), source_roundoff);
-    near_source(join.backward.mass_kg, expected_count * physical_cube(to_right), source_roundoff);
-    near_source(join.forward.impulse_kg_m_per_s[0], 2. * join.forward.mass_kg, source_roundoff);
-    near_source(join.backward.impulse_kg_m_per_s[0], -4. * join.backward.mass_kg, source_roundoff);
-    const double signed_scaled_kg = expected_count * (physical_cube(to_left) - physical_cube(to_right));
-    near_source(traffic.scaled_moments[1], signed_scaled_kg, source_roundoff);
+    const double forward_kg = expected_count * conditional_crossing_kg(.75, 1., from_left, to_left);
+    const double backward_kg = expected_count * conditional_crossing_kg(.75, 1., from_right, to_right);
+    near_source(join.forward.mass_kg, forward_kg, source_roundoff);
+    near_source(join.backward.mass_kg, backward_kg, source_roundoff);
+    near_source(join.forward.impulse_kg_m_per_s[0], 2. * forward_kg, source_roundoff);
+    near_source(join.backward.impulse_kg_m_per_s[0], -4. * backward_kg, source_roundoff);
+    near_source(traffic.scaled_moments[1], forward_kg - backward_kg, source_roundoff);
 }
 
 TEST(EqmomOverlapTest, MultispeciesCollisionsAndDaughtersRouteTheSameProductMass)

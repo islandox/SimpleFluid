@@ -777,7 +777,7 @@ TEST(EqmomThermalReplayTest, CompleteFilmDissolutionReplaysExactVacuum)
     EXPECT_TRUE(replay.final.family.points.empty());
 }
 
-TEST(EqmomThermalReplayTest, OverlapRoutesUseFinalPhysicalMassAtEachJoin)
+TEST(EqmomThermalReplayTest, OverlapRoutesUseConditionalCrossingMassAtEachJoin)
 {
     const Case base;
     constexpr auto cubic = EqmomCoordinateKind::CubeRootPhysicalMass;
@@ -788,9 +788,10 @@ TEST(EqmomThermalReplayTest, OverlapRoutesUseFinalPhysicalMassAtEachJoin)
                              33, cubic}},
                      EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum},
         base.surface);
-    // The roots are 7/8 and 7/4 in units of xscale^(1/3). The final root is midway
-    // through the second overlap, so both joins carry material at that same final mass.
+    // Integrate u^3 s(1-s) over the traversed root intervals [7/8,1] and
+    // [3/2,7/4], then divide by the integrated s(1-s).
     constexpr double before_mass = (343. / 512.) * xscale, after_mass = (343. / 64.) * xscale;
+    constexpr std::array crossing_mass{(8049. / 10240.) * xscale, (5839. / 1280.) * xscale};
     constexpr double dissolved = 64. * xscale / molecular_weight;
     constexpr double uptake = (after_mass - before_mass) / molecular_weight;
     const std::vector<double> native{before_mass / molecular_weight};
@@ -820,9 +821,10 @@ TEST(EqmomThermalReplayTest, OverlapRoutesUseFinalPhysicalMassAtEachJoin)
     std::array<Sum, 2> thermal_counts;
     for (const auto& receipt : recovered.interfaces)
     {
-        thermal_counts.at(receipt.right_segment - 1) += receipt.forward_count;
+        const auto join = receipt.right_segment - 1;
+        thermal_counts.at(join) += receipt.forward_count;
         EXPECT_EQ(receipt.backward_count, 0.);
-        near(receipt.common_state.node.mass_kg, after_mass);
+        near(receipt.common_state.node.mass_kg, crossing_mass.at(join));
         EXPECT_EQ(receipt.redistribution_J, 0.);
     }
     const auto transfers = evaluate_eqmom_join_transfers(c.schema, advance.replay,
@@ -837,13 +839,14 @@ TEST(EqmomThermalReplayTest, OverlapRoutesUseFinalPhysicalMassAtEachJoin)
     for (std::size_t i = 0; i < transfers.joins.size(); ++i)
     {
         const double expected_count = i == 0 ? 1. : .5;
+        const double expected_kg = expected_count * crossing_mass[i];
         const auto& traffic = transfers.joins[i].forward;
         near(thermal_counts[i].value(), expected_count);
         near(traffic.count, expected_count);
-        near(traffic.mass_kg, expected_count * after_mass);
-        near(traffic.species_moles.front(), expected_count * after_mass / molecular_weight);
-        near(traffic.impulse_kg_m_per_s[0], 2. * expected_count * after_mass);
-        near(traffic.impulse_kg_m_per_s[2], -3. * expected_count * after_mass);
+        near(traffic.mass_kg, expected_kg);
+        near(traffic.species_moles.front(), expected_kg / molecular_weight);
+        near(traffic.impulse_kg_m_per_s[0], 2. * expected_kg);
+        near(traffic.impulse_kg_m_per_s[2], -3. * expected_kg);
         const auto gain = traffic.recipient_force_N(transfers.duration_s);
         const auto loss = traffic.donor_force_N(transfers.duration_s);
         for (std::size_t d = 0; d < gain.size(); ++d)

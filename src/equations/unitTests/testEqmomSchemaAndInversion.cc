@@ -1036,6 +1036,74 @@ TEST(EqmomCenteredInversionTest, EndpointAndSingularRangeCertificates)
         }
 }
 
+struct PerturbedAtom
+{
+    Kernel kernel;
+    double lower_root, local_mean;
+    std::array<double, 5> witness;
+};
+
+constexpr std::array perturbed_atoms{PerturbedAtom{Kernel::ShiftedGamma, 3., 13.,
+                                         {0.00390625, 0.05078125, 0.66015625, 8.5820312500000053, 111.56640625}},
+    PerturbedAtom{Kernel::Beta, 1., .5, {0x1p-8, 0x1p-9, 0x1p-10, 0x1p-11 * (1 + 8 * epsilon), 0x1p-12}}};
+
+TEST(EqmomCenteredInversionTest, DegenerateGammaAndBetaAdmitCertifiedPerturbedAtoms)
+{
+    for (const auto& fixture : perturbed_atoms)
+    {
+        SCOPED_TRACE(static_cast<int>(fixture.kernel));
+        const auto schema = conditioning_schema(
+            fixture.kernel, EqmomCoordinateKind::CubeRootPhysicalMass, fixture.lower_root, 2, centered_versions);
+        const auto& raw = fixture.witness;
+        // The centered variance is exactly zero. A higher-order residual
+        // therefore makes the rank-two Hankel determinant negative.
+        EXPECT_EQ(Rational(raw[0]) * Rational(raw[2]), Rational(raw[1]) * Rational(raw[1]));
+        EXPECT_NE(Rational(raw[0]) * Rational(raw[3]), Rational(raw[1]) * Rational(raw[2]));
+        const auto result = invert_eqmom_segment(schema, 0, raw);
+        ASSERT_EQ(result.status, Status::Dirac);
+        ASSERT_EQ(result.active_components, 1u);
+        const auto& component = result.components.front();
+        EXPECT_EQ(component.weight, raw[0]);
+        EXPECT_EQ(component.local_mean, fixture.local_mean);
+        EXPECT_EQ(component.width, 0.);
+        const auto expected = exact_kernel(fixture.kernel, component.weight, component.local_mean, 0.);
+        for (std::size_t k = 0; k < raw.size(); ++k)
+        {
+            const Rational stated(raw[k]);
+            const Rational error = boost::multiprecision::abs(stated - expected[k]) / std::max(stated, expected[k]);
+            EXPECT_LE(error.convert_to<double>(), 128 * epsilon);
+            EXPECT_LE(result.relative_moment_errors[k], 128 * epsilon);
+        }
+        const EqmomExpandedMoments expanded{{raw.begin(), raw.end()}};
+        const auto rule = build_eqmom_quadrature(schema, expanded, {{result}});
+        ASSERT_EQ(rule.points.size(), 1u);
+        EXPECT_TRUE(rule.points.front().is_dirac);
+    }
+}
+
+TEST(EqmomCenteredInversionTest, DegenerateAtomsRejectRawErrorsAbove128Epsilon)
+{
+    for (const auto& fixture : perturbed_atoms)
+    {
+        const auto schema = conditioning_schema(
+            fixture.kernel, EqmomCoordinateKind::CubeRootPhysicalMass, fixture.lower_root, 2, centered_versions);
+        const auto exact = exact_kernel(fixture.kernel, fixture.witness[0], fixture.local_mean, 0.);
+        std::array<double, 5> raw{};
+        std::ranges::transform(exact, raw.begin(), [](const Rational& x) { return x.convert_to<double>(); });
+        for (const std::size_t order : {3, 4})
+        {
+            SCOPED_TRACE(static_cast<int>(fixture.kernel));
+            SCOPED_TRACE(order);
+            auto corrupted = raw;
+            corrupted[order] *= 1 + 192 * epsilon;
+            const double relative_error = (corrupted[order] - raw[order]) / corrupted[order];
+            ASSERT_GT(relative_error, 128 * epsilon);
+            ASSERT_LT(relative_error, 512 * epsilon);
+            EXPECT_EQ(invert_eqmom_segment(schema, 0, corrupted).status, Status::IllConditioned);
+        }
+    }
+}
+
 using ReductionReason = EqmomBetaReductionReason;
 constexpr auto reduction_band = EqmomBetaReductionPolicy::qualification();
 

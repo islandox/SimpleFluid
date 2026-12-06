@@ -1,6 +1,7 @@
 #pragma once
 
 #include "equations/EqmomPopulationEvents.hh"
+#include "equations/details/EqmomOverlap.hh"
 #include "utils/details/Binary64Arithmetic.hh"
 
 #include <algorithm>
@@ -116,6 +117,7 @@ private:
 
 /** Sum gross join traffic over the accepted interval of an overlapping family.
  * Velocity supplies physical m/s at the original donor label and original kg per bubble.
+ * Use the conditional band-crossing mass, or the exact cut mass at a hard join.
  * Each crossing contributes equal and opposite momentum to the two sides of the join.
  */
 [[nodiscard]] inline EqmomJoinTransferEvaluation evaluate_eqmom_join_transfers(const EqmomPopulationSchema& schema,
@@ -124,6 +126,7 @@ private:
 {
     if (!schema.has_overlap() || !velocity)
         throw std::invalid_argument("EQMOM join transfer evaluation requires overlap and a donor velocity.");
+    const eqmom_source_detail::EqmomOverlap overlap(schema);
     struct Traffic
     {
         eqmom_join_detail::TransferSum count, mass;
@@ -164,10 +167,11 @@ private:
             for (auto join = std::min(donor, final); join < std::max(donor, final); ++join)
             {
                 auto& totals = traffic[join][donor < final ? 0 : 1];
+                const double mass = overlap.crossing_mass_kg(join, route.donor_mass_kg, route.product_mass_kg);
                 totals.count.add({route.count});
-                totals.mass.add({route.count, route.product_mass_kg});
+                totals.mass.add({route.count, mass});
                 for (std::size_t d = 0; d < donor_velocity.size(); ++d)
-                    totals.impulse[d].add({route.count, route.product_mass_kg, donor_velocity[d]});
+                    totals.impulse[d].add({route.count, mass, donor_velocity[d]});
             }
         }
     }

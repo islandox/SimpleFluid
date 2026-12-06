@@ -107,6 +107,50 @@ public:
         return split_interior(true, d_lower_mass, mass, weight);
     }
 
+    /** Conditional mass of a crossing, averaged over the traversed part of the band. */
+    [[nodiscard]] double crossing_mass_kg(double before, double after) const
+    {
+        using eqmom_coordinate_detail::bracketed_cubic_root;
+        using eqmom_coordinate_detail::Sum;
+        const double lo = std::clamp(std::min(before, after), d_lower_mass, d_upper_mass);
+        const double hi = std::clamp(std::max(before, after), d_lower_mass, d_upper_mass);
+        if (!(lo < hi))
+            return hi;
+
+        const double a = lo == d_lower_mass ? d_lower_root : bracketed_cubic_root(lo);
+        const double b = hi == d_upper_mass ? d_upper_root : bracketed_cubic_root(hi);
+        const auto start = position(lo, a, true);
+        const auto end = position(hi, b, true);
+        // Three-point Gauss-Legendre is exact through degree five. The
+        // interval width and common weight factor cancel from the quotient.
+        constexpr std::array points{.11270166537925831, .5, .88729833462074169};
+        constexpr std::array weights{5., 8., 5.};
+        std::array<double, points.size()> density{};
+        for (std::size_t q = 0; q < points.size(); ++q)
+            density[q] = std::lerp(start.progress, end.progress, points[q]) *
+                         std::lerp(start.remaining, end.remaining, points[q]);
+        const double scale = *std::ranges::max_element(density);
+        if (!(scale > 0))
+            return hi;
+
+        // Factor the ratio (u^3-a^3)/(b^3-a^3) in scaled root units. The
+        // root span cancels, so the mass increment still resolves when
+        // the two cube roots round to the same binary64 value.
+        const double relative_lower_root = a / b;
+        const double root_square = relative_lower_root * relative_lower_root;
+        const double full_increment = root_square + relative_lower_root + 1.;
+        Sum numerator, denominator;
+        for (std::size_t q = 0; q < points.size(); ++q)
+        {
+            const double weight = (density[q] / scale) * weights[q];
+            const double u = std::lerp(relative_lower_root, 1., points[q]);
+            const double fraction = points[q] * (root_square + relative_lower_root * u + u * u) / full_increment;
+            numerator += weight * fraction;
+            denominator += weight;
+        }
+        return std::clamp(std::fma(hi - lo, numerator.value() / denominator.value(), lo), lo, hi);
+    }
+
 private:
     struct Position
     {
@@ -164,6 +208,12 @@ public:
             if (schema.join_has_overlap(left))
                 d_bands[left].emplace(segments[left + 1].lower_mass_kg, segments[left].upper_mass_kg,
                     schema.segment_coordinate_origin(left + 1));
+    }
+
+    [[nodiscard]] double crossing_mass_kg(std::size_t join, double before, double after) const
+    {
+        const auto& band = d_bands.at(join);
+        return band ? band->crossing_mass_kg(before, after) : d_schema.segments()[join + 1].lower_mass_kg;
     }
 
     [[nodiscard]] OverlapRoute route(std::size_t donor, double before, double after, double weight) const
