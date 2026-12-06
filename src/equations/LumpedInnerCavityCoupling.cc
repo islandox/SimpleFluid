@@ -3,36 +3,17 @@
 
 #include <iomanip>
 #include <limits>
-#include <optional>
 #include <sstream>
 
 namespace SimpleFluid
 {
 namespace
 {
-template<class Operation> void collective(const Teuchos::Comm<int>& comm, Operation&& operation)
-{
-    std::exception_ptr error;
-    try
-    {
-        operation();
-    }
-    catch (...)
-    {
-        error = std::current_exception();
-    }
-    const int failed = error ? 1 : 0;
-    int any = 0;
-    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &failed, &any);
-    if (error)
-        std::rethrow_exception(error);
-    if (any)
-        throw std::runtime_error("Cavity field operation failed on another rank.");
-}
+using cavity_detail::collective_field_operation;
 
 void agree(const Teuchos::Comm<int>& comm, const std::string& local)
 {
-    collective(comm,
+    collective_field_operation(comm,
         [&]
         {
             if (local.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
@@ -43,7 +24,7 @@ void agree(const Teuchos::Comm<int>& comm, const std::string& local)
     auto root = comm.getRank() == 0 ? local : std::string(count, '\0');
     if (count)
         Teuchos::broadcast(comm, 0, count, root.data());
-    collective(comm,
+    collective_field_operation(comm,
         [&]
         {
             if (root != local)
@@ -76,7 +57,7 @@ void InnerCavityFieldInput::configure() const
     if (!needed)
         return;
     std::ostringstream signature;
-    collective(*d_comm,
+    collective_field_operation(*d_comm,
         [&]
         {
             if (d_batches.empty() || d_batches.size() > static_cast<std::size_t>(std::numeric_limits<int>::max()))
@@ -99,7 +80,7 @@ void InnerCavityFieldInput::configure() const
             }
         });
     agree(*d_comm, signature.str());
-    collective(*d_comm, [&] { d_plans.resize(d_batches.size()); });
+    collective_field_operation(*d_comm, [&] { d_plans.resize(d_batches.size()); });
     d_configured = true;
 }
 
@@ -107,7 +88,7 @@ void InnerCavityFieldInput::rebuild_plan(
     std::size_t batch, const std::vector<InnerCavityFieldBatch::FaceEntry>& local) const
 {
     BatchPlan candidate;
-    collective(*d_comm,
+    collective_field_operation(*d_comm,
         [&]
         {
             for (const auto& f : local)
@@ -127,11 +108,11 @@ void InnerCavityFieldInput::rebuild_plan(
     else
     {
         const int count = static_cast<int>(local.size());
-        collective(*d_comm, [&] { candidate.rank_counts.resize(d_comm->getSize()); });
+        collective_field_operation(*d_comm, [&] { candidate.rank_counts.resize(d_comm->getSize()); });
         Teuchos::gatherAll(*d_comm, 1, &count, d_comm->getSize(), candidate.rank_counts.data());
         std::vector<global_index_t> gathered;
         std::size_t total = 0;
-        collective(*d_comm,
+        collective_field_operation(*d_comm,
             [&]
             {
                 for (int n : candidate.rank_counts)
@@ -153,7 +134,7 @@ void InnerCavityFieldInput::rebuild_plan(
                 Teuchos::broadcast(*d_comm, rank, n, gathered.data() + offset);
             offset += n;
         }
-        collective(*d_comm,
+        collective_field_operation(*d_comm,
             [&]
             {
                 candidate.global_ids = gathered;
@@ -179,7 +160,7 @@ auto InnerCavityFieldInput::sample() const -> Snapshot
     configure();
     std::vector<std::vector<InnerCavityFieldBatch::FaceEntry>> local;
     std::vector<int> local_changed, changed;
-    collective(*d_comm,
+    collective_field_operation(*d_comm,
         [&]
         {
             local.resize(d_batches.size());
@@ -205,7 +186,7 @@ auto InnerCavityFieldInput::sample() const -> Snapshot
     Teuchos::reduceAll(
         *d_comm, Teuchos::REDUCE_MAX, static_cast<int>(changed.size()), local_changed.data(), changed.data());
     if (std::any_of(changed.begin(), changed.end(), [](int value) { return value != 0; }))
-        collective(*d_comm,
+        collective_field_operation(*d_comm,
             [&]
             {
                 std::set<std::pair<const void*, global_index_t>> seen;
@@ -227,7 +208,7 @@ auto InnerCavityFieldInput::sample() const -> Snapshot
         if (batch.d_sampling == InnerCavitySampling::AreaAverage)
         {
             real_t sums[2]{}, totals[2]{};
-            collective(*d_comm,
+            collective_field_operation(*d_comm,
                 [&]
                 {
                     for (const auto& face : local[i])
@@ -239,7 +220,7 @@ auto InnerCavityFieldInput::sample() const -> Snapshot
                         throw std::overflow_error("Cavity patch average overflow.");
                 });
             Teuchos::reduceAll(*d_comm, Teuchos::REDUCE_SUM, 2, sums, totals);
-            collective(*d_comm,
+            collective_field_operation(*d_comm,
                 [&]
                 {
                     if (!std::isfinite(totals[0]) || !std::isfinite(totals[1]) || totals[0] <= 0.0)
@@ -250,7 +231,7 @@ auto InnerCavityFieldInput::sample() const -> Snapshot
         else
         {
             std::vector<real_t> values;
-            collective(*d_comm,
+            collective_field_operation(*d_comm,
                 [&]
                 {
                     values.resize(2 * *std::max_element(plan.rank_counts.begin(), plan.rank_counts.end()));
@@ -274,7 +255,7 @@ auto InnerCavityFieldInput::sample() const -> Snapshot
                 gathered_offset += count;
             }
         }
-        collective(*d_comm,
+        collective_field_operation(*d_comm,
             [&]
             {
                 result.boundaries.push_back({batch.d_mesh, batch.d_batch_id, {}});
@@ -294,7 +275,7 @@ auto InnerCavityFieldInput::sample() const -> Snapshot
 
 void InnerCavityFieldInput::attach(Snapshot&& snapshot, LumpedInnerCavityExchange& exchange) const
 {
-    collective(*d_comm,
+    collective_field_operation(*d_comm,
         [&]
         {
             exchange.boundaries = std::move(snapshot.boundaries);
@@ -337,46 +318,6 @@ void InnerCavityFieldInput::validate_result(const LumpedInnerCavityStep& step) c
       << step.mass_balance_residual << ' ' << step.energy_balance_residual << ' ';
     write_exchange(s, step.exchange);
     agree(*d_comm, s.str());
-}
-
-LumpedInnerCavityExchange InnerCavityFieldInput::evaluate(
-    const LumpedInnerCavityModel& model, std::span<const real_t> factors) const
-{
-    validate_model(model, 0.0, factors);
-    auto snapshot = sample();
-    LumpedInnerCavityStep result;
-    result.state = model.state();
-    collective(*d_comm, [&] { result.exchange = model.evaluate_samples(snapshot.surfaces, factors); });
-    validate_result(result);
-    attach(std::move(snapshot), result.exchange);
-    return result.exchange;
-}
-
-LumpedInnerCavityStep InnerCavityFieldInput::preview(
-    const LumpedInnerCavityModel& model, real_t dt, std::span<const real_t> factors) const
-{
-    validate_model(model, dt, factors);
-    auto snapshot = sample();
-    LumpedInnerCavityStep result;
-    collective(*d_comm, [&] { result = model.preview_samples(dt, snapshot.surfaces, factors); });
-    validate_result(result);
-    attach(std::move(snapshot), result.exchange);
-    return result;
-}
-
-LumpedInnerCavityStep InnerCavityFieldInput::advance(
-    LumpedInnerCavityModel& model, real_t dt, std::span<const real_t> factors) const
-{
-    auto result = preview(model, dt, factors);
-    std::optional<LumpedInnerCavityModel> candidate;
-    collective(*d_comm,
-        [&]
-        {
-            candidate.emplace(model);
-            candidate->set_state(result.state);
-        });
-    model = std::move(*candidate);
-    return result;
 }
 
 } // namespace SimpleFluid

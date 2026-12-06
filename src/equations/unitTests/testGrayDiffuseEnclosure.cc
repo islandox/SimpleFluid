@@ -1,4 +1,4 @@
-#include "equations/GrayDiffuseEnclosure.hh"
+#include "solvers/GrayDiffuseEnclosureDriver.hh"
 
 #include <gtest/gtest.h>
 #include <Teuchos_LAPACK.hpp>
@@ -14,7 +14,7 @@ using namespace SimpleFluid;
 
 TEST(GrayDiffuseEnclosureTest, AnalyticalTwoGraySurfacesAndRepeatedRightHandSides)
 {
-    const GrayDiffuseEnclosure enclosure({2.0, 2.0}, {0.0, 2.0, 2.0, 0.0}, {0.4, 0.7});
+    const GrayDiffuseEnclosureDriver enclosure({2.0, 2.0}, {0.0, 2.0, 2.0, 0.0}, {0.4, 0.7});
     for (const auto emission : {100.0, 250.0, 1.0e-8})
     {
         const std::array<real_t, 2> delta{emission, 0.0};
@@ -29,7 +29,7 @@ TEST(GrayDiffuseEnclosureTest, AnalyticalTwoGraySurfacesAndRepeatedRightHandSide
 
 TEST(GrayDiffuseEnclosureTest, CommonTemperatureHasExactlyZeroHeat)
 {
-    const GrayDiffuseEnclosure enclosure({1.0, 2.0}, {0.0, 1.0, 1.0, 1.0}, {0.03, 0.8});
+    const GrayDiffuseEnclosureDriver enclosure({1.0, 2.0}, {0.0, 1.0, 1.0, 1.0}, {0.03, 0.8});
     const auto result = enclosure.evaluate(std::array<real_t, 2>{0.0, 0.0}, 459.3);
     for (std::size_t i = 0; i < 2; ++i)
     {
@@ -42,7 +42,7 @@ TEST(GrayDiffuseEnclosureTest, CommonTemperatureHasExactlyZeroHeat)
 
 TEST(GrayDiffuseEnclosureTest, HeterogeneousPatchUsesAreaWeightedFourthMoment)
 {
-    const GrayDiffuseEnclosure enclosure({4.0, 4.0}, {0.0, 4.0, 4.0, 0.0}, {1.0, 1.0});
+    const GrayDiffuseEnclosureDriver enclosure({4.0, 4.0}, {0.0, 4.0, 4.0, 0.0}, {1.0, 1.0});
     const auto emission = (GrayDiffuseEnclosure::blackbody_delta(300.0, 350.0) +
         3.0 * GrayDiffuseEnclosure::blackbody_delta(400.0, 350.0)) / 4.0;
     const auto result = enclosure.evaluate(std::array<real_t, 2>{emission, 0.0}, 5.670374419e-8 * std::pow(350.0, 4));
@@ -54,25 +54,25 @@ TEST(GrayDiffuseEnclosureTest, HeterogeneousPatchUsesAreaWeightedFourthMoment)
 
 TEST(GrayDiffuseEnclosureTest, RejectsInvalidGeometryAndEmission)
 {
-    EXPECT_THROW((GrayDiffuseEnclosure({1., 1.}, {0., 1., 0.9, 0.}, {1., 1.})), std::invalid_argument);
-    EXPECT_THROW((GrayDiffuseEnclosure({1., 1.}, {0., 0.9, 0.9, 0.}, {1., 1.})), std::invalid_argument);
-    EXPECT_THROW((GrayDiffuseEnclosure({1., 1.}, {1., 1.e-30, 0., 1.}, {1., 1.})), std::invalid_argument);
-    EXPECT_THROW((GrayDiffuseEnclosure({1., 1.}, {0., 1., 1., 0.}, {0., 1.})), std::invalid_argument);
-    EXPECT_THROW((GrayDiffuseEnclosure({1., 1.}, {0., 1., 1., 0.}, {1.1, 1.})), std::invalid_argument);
-    const GrayDiffuseEnclosure enclosure({1.}, {1.}, {1.});
+    EXPECT_THROW((GrayDiffuseEnclosureDriver({1., 1.}, {0., 1., 0.9, 0.}, {1., 1.})), std::invalid_argument);
+    EXPECT_THROW((GrayDiffuseEnclosureDriver({1., 1.}, {0., 0.9, 0.9, 0.}, {1., 1.})), std::invalid_argument);
+    EXPECT_THROW((GrayDiffuseEnclosureDriver({1., 1.}, {1., 1.e-30, 0., 1.}, {1., 1.})), std::invalid_argument);
+    EXPECT_THROW((GrayDiffuseEnclosureDriver({1., 1.}, {0., 1., 1., 0.}, {0., 1.})), std::invalid_argument);
+    EXPECT_THROW((GrayDiffuseEnclosureDriver({1., 1.}, {0., 1., 1., 0.}, {1.1, 1.})), std::invalid_argument);
+    const GrayDiffuseEnclosureDriver enclosure({1.}, {1.}, {1.});
     EXPECT_THROW(enclosure.evaluate(std::array<real_t, 1>{-1.}), std::invalid_argument);
     EXPECT_THROW(enclosure.evaluate(std::array<real_t, 1>{std::numeric_limits<real_t>::quiet_NaN()}), std::invalid_argument);
 }
 
 TEST(GrayDiffuseEnclosureTest, ReflectiveConditionAndResidualAreQualified)
 {
-    const GrayDiffuseEnclosure enclosure({1., 1.}, {0., 1., 1., 0.}, {1.e-6, 1.e-6});
+    const GrayDiffuseEnclosureDriver enclosure({1., 1.}, {0., 1., 1., 0.}, {1.e-6, 1.e-6});
     EXPECT_GT(enclosure.reciprocal_condition_number(), 4.9e-7);
     EXPECT_LT(enclosure.reciprocal_condition_number(), 5.1e-7);
     const auto result = enclosure.evaluate(std::array<real_t, 2>{100., 0.});
     EXPECT_NEAR(result.outward_heat_rate[0], 100. / (2.e6 - 1.), 1.e-13);
     EXPECT_LE(result.equation_residual, 1.e-12);
-    EXPECT_THROW((GrayDiffuseEnclosure({1., 1.}, {0., 1., 1., 0.}, {1.e-16, 1.e-16})), std::domain_error);
+    EXPECT_THROW((GrayDiffuseEnclosureDriver({1., 1.}, {0., 1., 1., 0.}, {1.e-16, 1.e-16})), std::domain_error);
 }
 
 namespace
@@ -125,7 +125,7 @@ TEST(GrayDiffuseEnclosureTest, CachedLUConditionEstimateMatchesTwoSurfaceAnalyti
     // The inverse has the same largest column sum divided by its determinant.
     const auto exact = (1.0 - reflectivity_one * reflectivity_two) /
         std::pow(1.0 + std::max(reflectivity_one, reflectivity_two), 2);
-    const GrayDiffuseEnclosure enclosure({1.0, 1.0}, {0.0, 1.0, 1.0, 0.0}, {0.8, 0.95});
+    const GrayDiffuseEnclosureDriver enclosure({1.0, 1.0}, {0.0, 1.0, 1.0, 0.0}, {0.8, 0.95});
     EXPECT_NEAR(enclosure.reciprocal_condition_number(), exact, 2e-14);
     const auto result = enclosure.evaluate(std::array<real_t, 2>{100.0, 0.0});
     EXPECT_NEAR(result.outward_heat_rate[0], 100.0 / (1.0 / 0.8 + 1.0 / 0.95 - 1.0), 1e-12);
@@ -142,10 +142,10 @@ TEST(GrayDiffuseEnclosureTest, NearReflectingGateMatchesPreviousInverseColumnMet
         const std::vector<real_t> emissivities{emissivity, emissivity};
         const auto previous = inverse_column_condition_reference(areas, exchange, emissivities);
         if (!std::isfinite(previous) || previous <= threshold)
-            EXPECT_THROW((GrayDiffuseEnclosure(areas, exchange, emissivities)), std::domain_error);
+            EXPECT_THROW((GrayDiffuseEnclosureDriver(areas, exchange, emissivities)), std::domain_error);
         else
         {
-            const GrayDiffuseEnclosure enclosure(areas, exchange, emissivities);
+            const GrayDiffuseEnclosureDriver enclosure(areas, exchange, emissivities);
             EXPECT_NEAR(enclosure.reciprocal_condition_number(), previous, previous * 1e-12);
         }
     }
@@ -170,10 +170,10 @@ TEST(GrayDiffuseEnclosureTest, RowClosurePerturbationAndReducibleCasesRetainExac
         const auto& fixture = fixtures[index];
         const auto previous = inverse_column_condition_reference(fixture.areas, fixture.exchange, fixture.emissivities);
         if (!std::isfinite(previous) || previous <= threshold)
-            EXPECT_THROW((GrayDiffuseEnclosure(fixture.areas, fixture.exchange, fixture.emissivities)), std::domain_error);
+            EXPECT_THROW((GrayDiffuseEnclosureDriver(fixture.areas, fixture.exchange, fixture.emissivities)), std::domain_error);
         else
         {
-            const GrayDiffuseEnclosure enclosure(fixture.areas, fixture.exchange, fixture.emissivities);
+            const GrayDiffuseEnclosureDriver enclosure(fixture.areas, fixture.exchange, fixture.emissivities);
             EXPECT_NEAR(enclosure.reciprocal_condition_number(), previous, previous * 1e-12);
         }
     }
