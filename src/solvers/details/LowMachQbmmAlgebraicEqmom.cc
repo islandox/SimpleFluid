@@ -1,6 +1,8 @@
 #include "solvers/details/LowMachQbmmAlgebraicSlip.hh"
 
 #include "equations/CollectiveValidation.hh"
+#include "equations/details/AlgebraicPopulationSlip.hh"
+#include "equations/details/Celata2007Slip.hh"
 #include "solvers/details/LowMachEqmomFacade.hh"
 #include "solvers/details/LowMachQbmmCelata2007Slip.hh"
 #include "utils/details/Binary64Arithmetic.hh"

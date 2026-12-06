@@ -3,6 +3,7 @@
  */
 #include "equations/Equation.hh"
 #include "geometry/MeshFactory.hh"
+#include "solvers/AssembledEquation.hh"
 #include "solvers/FluidSolver.hh"
 #include "utils/testing_environment.hh"
 
@@ -99,7 +100,7 @@ TEST(NativeMeshFactoryTest, GenericTransientSourceEquationSolvesOnSameNativeFact
     equation.add_rhs(FVM::SourceOperator<Pack>{[](int, size_t) { return 2.0; }});
     LinearSolverOptions options;
     options.preconditioner = LinearPreconditioner::None;
-    auto assembled = equation.assemble(options);
+    auto assembled = assemble_equation(equation, options);
     EXPECT_TRUE(assembled.solve());
     EXPECT_EQ(unknown->mesh_ptr().get(), mesh.get());
     double local_integral = 0, global_integral = 0;

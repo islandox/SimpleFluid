@@ -14,10 +14,11 @@
 #include "geometry/PlanarALEMeshMotion.hh"
 #include "solvers/ALEConvergenceStatistics.hh"
 #include "solvers/BoussinesqSolver.hh"
-#include "solvers/PlanarALEBoundary.hh"
+#include "equations/PlanarALEBoundary.hh"
+#include "solvers/LiquidMassInventory.hh"
 #include "solvers/PlanarFreeSurfaceModel.hh"
 #include "solvers/ThermalStepParticipant.hh"
-#include "solvers/VolumeContinuityModel.hh"
+#include "equations/VolumeContinuityModel.hh"
 #include "solvers/details/SpeciesSurfaceAccounting.hh"
 
 #include <cstdint>

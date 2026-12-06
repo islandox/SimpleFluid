@@ -197,8 +197,8 @@ The CMake targets make the same boundary explicit:
 | `SimpleFluid::Fields` | Distributed cell-, face-, and boundary-field storage |
 | `SimpleFluid::FVM` | Finite-volume reconstruction and assembly operators |
 | `SimpleFluid::MoM` | QBMM/EQMOM quadratures, population schemas, local events, and constitutive adapters |
-| `SimpleFluid::Equations` | Momentum, pressure, temperature, turbulence, and source models |
-| `SimpleFluid::Solvers` | Time stepping and pressure-velocity/physics orchestration |
+| `SimpleFluid::Equations` | Closed equation descriptions, physical closures, and ALE boundary and continuity models |
+| `SimpleFluid::Solvers` | Generic equation assembly, distributed pressure assembly, solves, and coupled transactions |
 | `SimpleFluid::IF97` | Optional SI water/steam properties; no solver or MPI dependency |
 | `SimpleFluid::SimpleFluid` | Umbrella interface for downstream applications |
 
@@ -206,8 +206,11 @@ Keep dependencies pointing down this table. If a low-level layer needs a
 solver type, the abstraction is probably in the wrong layer.
 
 `SimpleFluid::FVM` owns reconstruction, face fluxes, discrete operators,
-assemblers, residuals, and RHS corrections, and it must not reference any
-symbol that only `SimpleFluidSolvers` defines. The Belos wrapper, the compiled
+assemblers, residuals, and RHS corrections. Its production sources depend on
+neither equations nor solvers. Shared boundary records live in
+`dataclass/BoundaryConditions.hh`; convection evaluation lives in
+`equations/ConvectionBoundary.hh`. Linear and nonlinear options and coupling
+enums also live in `dataclass/`. The Belos wrapper, the compiled
 `SimpleFluid::detail::DICPreconditioner`, and the steady non-orthogonal
 diffusion solve entry points are compiled into `SimpleFluidSolvers`;
 `solvers/NonOrthogonalDiffusionSolve.hh` keeps the `SimpleFluid::FVM` namespace
@@ -241,8 +244,8 @@ Important entry points for a manual review are:
 - `src/FVM/ALEControlVolumeState.hh` for the validated non-owning old/new
   control-volume and owner-oriented mesh-flux contract.
 - `src/equations/VolumeContinuityTarget.hh`,
-  `src/solvers/VolumeContinuityModel.hh`, and
-  `src/solvers/PlanarALEBoundary.hh` for the generalized continuity,
+  `src/equations/VolumeContinuityModel.hh`, and
+  `src/equations/PlanarALEBoundary.hh` for the generalized continuity,
   conservative material-volume ledger, and moving-top boundary contracts.
 - `src/geometry/MeshReorderingFactory.hh` for collective selected-first local
   cell ordering and its owned/ghost range certificate.
@@ -254,12 +257,19 @@ Important entry points for a manual review are:
   `src/FVM/TransportAssemblyPacks.hh` for the public FVM operators and typed
   transport input groups; `src/FVM/TransportSystem.hh` retains result/cache types.
   See the [transport factory contract](docs/architecture/transport_system_factory.md).
-- `src/solvers/PlanarFreeSurfaceModel.hh` for vessel/headspace closure and the
-  global or cellwise liquid-mass inventory contracts.
+- `src/equations/PlanarFreeSurfaceClosure.hh`,
+  `src/equations/ClosedMixtureHeadspaceClosure.hh`, and
+  `src/equations/LiquidMassBalance.hh` for physical vessel, headspace, and
+  liquid mass contracts. Their operational facades live in
+  `src/solvers/PlanarFreeSurfaceModel.hh`,
+  `src/solvers/ClosedMixtureHeadspaceModel.hh`, and
+  `src/solvers/LiquidMassInventory.hh`.
 - `src/FVM/details` for mapped-mesh implementations and reusable geometry,
   boundary, gradient, and flux caches.
-- `src/equations/Equation.hh` and `src/problems/Problem.hh` for the framework
-  ownership model.
+- `src/equations/Equation.hh` for the shared unknown, closed terms, and boundary
+  providers. `assemble_equation` in `src/solvers/AssembledEquation.hh` builds
+  the matrix and RHS for solving. `src/solvers/CoupledEquation.hh` and
+  `src/solvers/Problem.hh` own coupled assembly and registered systems.
 - `src/solvers/FluidSolver.hh` for incompressible flow orchestration.
 - `src/solvers/BoussinesqSolver.hh` for thermal and multiphysics integration.
 - `src/equations/SolidHeatConductionEquation.hh` for zero-advection physical

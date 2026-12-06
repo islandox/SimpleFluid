@@ -4,6 +4,7 @@
  */
 #include "FVM/BoundaryCache.hh"
 #include "equations/BoussFiniteVapor.hh"
+#include "equations/ConvectionBoundary.hh"
 #include "equations/SpeciesInventoryHistory.hh"
 #include "solvers/BoussinesqSolver.hh"
 #include "solvers/FieldStateTransaction.hh"

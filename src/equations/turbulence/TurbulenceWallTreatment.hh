@@ -16,7 +16,7 @@
 #include "FVM/BoundaryCache.hh"
 #include "FVM/FaceFlux.hh"
 #include "dataclass/typedefs.hh"
-#include "equations/BoundaryConditions.hh"
+#include "dataclass/BoundaryConditions.hh"
 #include "equations/BoussinesqModel.hh"
 #include "fields/MeshFieldTraits.hh"
 #include "geometry/MeshHandle.hh"

@@ -23,7 +23,7 @@
 #include "solvers/FluidSolver.hh"
 #include "solvers/NonOrthogonalDiffusionSolve.hh"
 #include "solvers/unitTests/VelocityProfileCsv.hh"
-#include "utils/ErrorNorms.hh"
+#include "fields/ErrorNorms.hh"
 #include "utils/testing_environment.hh"
 
 #include <algorithm>

@@ -3,7 +3,7 @@
  */
 #include "VolumeContinuityObservedMesh.hh"
 #include "fields/FieldStored.tcc"
-#include "solvers/VolumeContinuityModel.tcc"
+#include "equations/VolumeContinuityModel.tcc"
 
 namespace SimpleFluid
 {

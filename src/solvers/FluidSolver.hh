@@ -11,7 +11,7 @@
 #pragma once
 #include "utils/export_helper.hh"
 
-#include "equations/BoundaryConditions.hh"
+#include "dataclass/BoundaryConditions.hh"
 #include "equations/IncompressibleMomentumEquation.hh"
 #include "equations/PressureProjectionEquation.hh"
 #include "equations/TimeStepperOptions.hh"
@@ -20,7 +20,8 @@
 #include "fields/FieldStored.hh"
 #include "fields/VectorCellField.hh"
 #include "io/VTUWriter.hh"
-#include "problems/Problem.hh"
+#include "solvers/Problem.hh"
+#include "solvers/FluidStepStatistics.hh"
 #include "solvers/CoupledPressureVelocitySolver.hh"
 #include "solvers/NoxNonlinearSolver.hh"
 #include "solvers/SolverProgress.hh"

@@ -25,8 +25,7 @@ set(SIMPLEFLUID_SOLVER_SOURCES
     details/LowMachQbmmReport.cc
     details/LowMachQbmmRestart.cc
     explicit_instantiation/LiquidMassInventory.cc
-    explicit_instantiation/VolumeContinuityModel.cc
-    explicit_instantiation/PlanarALEBoundary.cc
+    explicit_instantiation/PressureProjectionEquation.cc
     explicit_instantiation/CoupledBlockOperator.cc
     explicit_instantiation/BelosLinearSolver.cc
     explicit_instantiation/ScaledLinearOperator.cc

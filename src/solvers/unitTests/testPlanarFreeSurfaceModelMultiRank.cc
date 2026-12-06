@@ -6,6 +6,7 @@
 #include <gtest/gtest.h>
 
 #include "geometry/unitTests/test_mesh_helpers.hh"
+#include "solvers/LiquidMassInventory.hh"
 #include "solvers/PlanarFreeSurfaceModel.hh"
 #include "utils/testing_environment.hh"
 

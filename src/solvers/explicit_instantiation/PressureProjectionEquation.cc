@@ -10,7 +10,7 @@
  */
 
 #include "equations/PressureProjectionEquation.hh"
-#include "equations/PressureProjectionEquation.tcc"
+#include "solvers/PressureProjectionEquation.tcc"
 
 namespace SimpleFluid
 {

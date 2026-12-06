@@ -11,7 +11,7 @@
 #include "FVM/Operators.hh"
 #include "benchmarks/BenchmarkMesh.hh"
 #include "benchmarks/BenchmarkSupport.hh"
-#include "equations/BoundaryConditions.hh"
+#include "dataclass/BoundaryConditions.hh"
 #include "fields/FieldStored.hh"
 #include "geometry/MeshFactory.hh"
 #include "parallel/CollectiveConstruction.hh"
