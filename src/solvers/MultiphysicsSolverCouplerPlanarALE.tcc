@@ -11,6 +11,7 @@
 #include "equations/details/BoussinesqEqmomReduction.hh"
 #include "MoM/details/EqmomPopulationStepper.hh"
 #include "MoM/details/EqmomNodePreview.hh"
+#include "materials/GasLiquidProperties.hh"
 #include "solvers/details/ALESpeciesSnapshot.hh"
 #include "solvers/details/ALESpeciesVisit.hh"
 #include "solvers/details/LowMachEqmomFacade.hh"
@@ -689,9 +690,9 @@ template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALES
                     double sigma = 0.;
                     if (!prescribed_surface_tension.empty())
                     {
-                        sigma = gas_options.surface_tension_mode == SurfaceTensionMode::External
-                                    ? gas_options.surface_tension_correlation(stock.temperature_seed_K)
-                                    : gas_options.surface_tension;
+                        sigma = gas_liquid_properties::supplied_surface_tension(gas_options.surface_tension_mode,
+                            gas_options.surface_tension, gas_options.surface_tension_correlation,
+                            stock.temperature_seed_K);
                         if (!std::isfinite(sigma) || sigma < 0.)
                             throw std::invalid_argument("ALE EQMOM surface tension must be finite and nonnegative.");
                         prescribed_surface_tension[row] = sigma;

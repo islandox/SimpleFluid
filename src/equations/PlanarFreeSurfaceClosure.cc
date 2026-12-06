@@ -4,6 +4,8 @@
  */
 #include "equations/PlanarFreeSurfaceClosure.hh"
 
+#include "materials/GasInventoryProperties.hh"
+
 #include "dataclass/DatabaseOptionReader.hh"
 #include "utils/details/Binary64Arithmetic.hh"
 
@@ -1211,16 +1213,16 @@ void ClosedIdealGasHeadspaceModel::initialize(real_t pool_volume, real_t supplie
     if (d_options.infer_initial_moles)
     {
         initial_moles = {{"initialHeadspace",
-            d_options.initial_pressure * headspace_volume /
-                (d_options.compressibility_factor * d_options.gas_constant * headspace_temperature)}};
+            gas_inventory_detail::constant_z_moles(d_options.initial_pressure, headspace_volume,
+                d_options.compressibility_factor, d_options.gas_constant, headspace_temperature)}};
     }
     else
     {
         initial_moles = d_options.initial_moles;
     }
     const auto total_moles = sum_moles(initial_moles);
-    const auto pressure = total_moles * d_options.compressibility_factor * d_options.gas_constant *
-                          headspace_temperature / headspace_volume;
+    const auto pressure = gas_inventory_detail::constant_z_pressure(total_moles, d_options.compressibility_factor,
+        d_options.gas_constant, headspace_temperature, headspace_volume);
     if (!finite_positive(pressure))
     {
         throw std::overflow_error("Closed-headspace initial pressure is not finite and positive.");
@@ -1262,7 +1264,8 @@ HeadspaceState ClosedIdealGasHeadspaceModel::trialState(
             "Closed headspace requires a positive gas inventory to maintain positive absolute pressure.");
     }
     const auto pressure =
-        total_moles * d_options.compressibility_factor * d_options.gas_constant * gas_temperature / volume;
+        gas_inventory_detail::constant_z_pressure(total_moles, d_options.compressibility_factor, d_options.gas_constant,
+            gas_temperature, volume);
     if (!finite_positive(pressure))
     {
         throw std::overflow_error("Closed-headspace ideal-gas pressure is not finite and positive.");
@@ -1280,8 +1283,8 @@ void ClosedIdealGasHeadspaceModel::commit(const HeadspaceState& state, const Gas
     auto prospective = d_headspace_moles;
     add_moles(prospective, escaped_moles);
     const auto expected_total = sum_moles(prospective);
-    const auto expected_pressure =
-        expected_total * d_options.compressibility_factor * d_options.gas_constant * state.temperature / state.volume;
+    const auto expected_pressure = gas_inventory_detail::constant_z_pressure(expected_total,
+        d_options.compressibility_factor, d_options.gas_constant, state.temperature, state.volume);
     const auto tolerance = 1.0e-8 + 1.0e-10 * std::max(expected_pressure, state.pressure);
     if (std::abs(expected_total - state.total_moles) > 1.0e-12 * std::max(1.0, expected_total) ||
         std::abs(expected_pressure - state.pressure) > tolerance)

@@ -19,6 +19,7 @@
 #include "fields/CellField.hh"
 #include "fields/MeshFieldTraits.hh"
 #include "fields/VectorCellField.hh"
+#include "materials/BoussinesqProperties.hh"
 
 #include <algorithm>
 #include <array>
@@ -65,9 +66,10 @@ struct BoussinesqModelOptions
     static BoussinesqModelOptions legacy_defaults(const TimeStepperOptions& time_options)
     {
         BoussinesqModelOptions options;
-        options.dynamic_viscosity = options.reference_density * time_options.kinematic_viscosity;
-        options.thermal_conductivity =
-            options.reference_density * options.specific_heat_capacity * time_options.thermal_diffusivity;
+        options.dynamic_viscosity =
+            boussinesq_properties::dynamic_viscosity(options.reference_density, time_options.kinematic_viscosity);
+        options.thermal_conductivity = boussinesq_properties::thermal_conductivity(
+            options.reference_density, options.specific_heat_capacity, time_options.thermal_diffusivity);
         return options;
     }
 };
@@ -113,10 +115,10 @@ inline void validate_model_options(const BoussinesqModelOptions& options, const 
         throw std::invalid_argument("Boussinesq model option 'specific_heat_capacity' must be positive.");
     }
 
-    const auto dynamic_viscosity =
-        options.dynamic_viscosity.value_or(options.reference_density * time_options.kinematic_viscosity);
-    const auto thermal_conductivity = options.thermal_conductivity.value_or(
-        options.reference_density * options.specific_heat_capacity * time_options.thermal_diffusivity);
+    const auto dynamic_viscosity = options.dynamic_viscosity.value_or(
+        boussinesq_properties::dynamic_viscosity(options.reference_density, time_options.kinematic_viscosity));
+    const auto thermal_conductivity = options.thermal_conductivity.value_or(boussinesq_properties::thermal_conductivity(
+        options.reference_density, options.specific_heat_capacity, time_options.thermal_diffusivity));
     require_finite(dynamic_viscosity, "dynamic_viscosity");
     require_finite(thermal_conductivity, "thermal_conductivity");
     if (dynamic_viscosity < 0.0)
@@ -175,7 +177,8 @@ inline BoussinesqModelOptions boussinesq_model_options_from_database(
     }
     else
     {
-        options.dynamic_viscosity = options.reference_density * time_options.kinematic_viscosity;
+        options.dynamic_viscosity =
+            boussinesq_properties::dynamic_viscosity(options.reference_density, time_options.kinematic_viscosity);
     }
     if (reader.contains("thermal_conductivity"))
     {
@@ -183,8 +186,8 @@ inline BoussinesqModelOptions boussinesq_model_options_from_database(
     }
     else
     {
-        options.thermal_conductivity =
-            options.reference_density * options.specific_heat_capacity * time_options.thermal_diffusivity;
+        options.thermal_conductivity = boussinesq_properties::thermal_conductivity(
+            options.reference_density, options.specific_heat_capacity, time_options.thermal_diffusivity);
     }
     options.density_feedback_enabled = reader.value_or<bool>("density_feedback_enabled", false);
     options.temperature_source_names = reader.value_or<ArrString>("temperature_source_names", {});
@@ -695,11 +698,13 @@ template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType> struct MaterialPro
         : density(mesh, options.density, "density"),
           specific_heat_capacity(mesh, options.specific_heat_capacity, "specific_heat_capacity"),
           dynamic_viscosity(mesh,
-              options.dynamic_viscosity.value_or(options.reference_density * time_options.kinematic_viscosity),
+              options.dynamic_viscosity.value_or(
+                  boussinesq_properties::dynamic_viscosity(
+                      options.reference_density, time_options.kinematic_viscosity)),
               "dynamic_viscosity"),
           thermal_conductivity(std::move(mesh),
-              options.thermal_conductivity.value_or(
-                  options.reference_density * options.specific_heat_capacity * time_options.thermal_diffusivity),
+              options.thermal_conductivity.value_or(boussinesq_properties::thermal_conductivity(
+                  options.reference_density, options.specific_heat_capacity, time_options.thermal_diffusivity)),
               "thermal_conductivity")
     {
         validate_and_sync();

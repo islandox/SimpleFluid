@@ -55,6 +55,11 @@ cmake --build --preset GCC-Release
 
 Detailed build configuration, optional dependencies (such as IF97 and NOX), and preset overrides are documented in [`cmake/README.md`](cmake/README.md).
 
+Use `SimpleFluid::Materials` for the C material interface and its lightweight
+C++ adapter. Use `SimpleFluid::MaterialEOS` for compiled species state and
+thermophysical laws. The optional IF97 field adapter is declared in
+`equations/IF97Material.hh`.
+
 ### Run Tests
 ```bash
 ctest --preset GCC-Debug

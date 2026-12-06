@@ -12,8 +12,9 @@
 #include <gtest/gtest.h>
 
 #include "equations/BoussFiniteVapor.hh"
+#include "equations/ReactionMechanism.hh"
 #include "equations/ReactingGasProperties.hh"
-#include "equations/ReactingThermodynamics.hh"
+#include "materials/MixtureThermodynamics.hh"
 
 #include <algorithm>
 #include <cmath>

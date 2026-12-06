@@ -48,12 +48,18 @@ set(SIMPLEFLUID_SOLVER_SOURCES
 # bridge on ELF when Trilinos is static; the version map localizes the other
 # embedded vendor implementations.
 add_library(SimpleFluidSolvers SHARED
+    ${SIMPLEFLUID_MATERIALS_SOURCES}
     ${SIMPLEFLUID_EQUATION_SOURCES}
     ${SIMPLEFLUID_MOM_SOURCES}
     ${SIMPLEFLUID_SOLVER_SOURCES}
 )
 add_library(SimpleFluid::Solvers ALIAS SimpleFluidSolvers)
+add_library(SimpleFluidMaterialEOS INTERFACE)
+add_library(SimpleFluid::MaterialEOS ALIAS SimpleFluidMaterialEOS)
+target_link_libraries(SimpleFluidMaterialEOS INTERFACE SimpleFluidMaterials SimpleFluidSolvers)
+
 simplefluid_configure_component(SimpleFluidSolvers)
+target_include_directories(SimpleFluidSolvers INTERFACE "${PROJECT_SOURCE_DIR}/src/equations/compat/include")
 simplefluid_debug_symbols_target(SimpleFluidSolvers SOLVERS)
 simplefluid_debug_symbols_sources("NOX;SOLVERS" NoxNonlinearSolver.cc)
 target_compile_definitions(SimpleFluidSolvers PRIVATE

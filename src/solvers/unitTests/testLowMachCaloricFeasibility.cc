@@ -1,8 +1,8 @@
 /** @file testLowMachCaloricFeasibility.cc
  * @brief Certified caloric pressure domains, bounded seed discovery and immutable flow transactions.
  */
-#include "equations/ReactingThermodynamics.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
+#include "materials/PhaseThermodynamics.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 #include "utils/CompensatedSum.hh"
 #include "utils/testing_environment.hh"

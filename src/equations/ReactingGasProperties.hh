@@ -13,7 +13,9 @@
 #include "utils/export_helper.hh"
 #include "dataclass/Database.hh"
 #include "dataclass/typedefs.hh"
-#include "equations/ReactingThermodynamics.hh"
+#include "equations/ReactionMechanism.hh"
+#include "materials/GasLiquidProperties.hh"
+#include "materials/MixtureThermodynamics.hh"
 
 #include <functional>
 #include <limits>
@@ -87,15 +89,6 @@ enum class BubbleRiseVelocityMode
     ZeroSlip,     ///< Advect bubbles with liquid velocity.
     ConstantSlip, ///< Apply a prescribed slip speed.
     Celata2007    ///< Solve the Celata drag relation.
-};
-
-/**
- * @brief Surface-tension correlation selection.
- */
-enum class SurfaceTensionMode
-{
-    Constant,
-    External ///< Evaluate a caller-supplied surface-tension correlation.
 };
 
 /** @brief Liquid-side transfer law for the representative bubbles. */
@@ -227,19 +220,7 @@ struct ReactingGasOptions
 namespace BubbleGasPhysics
 {
 
-/** @brief Require a finite strictly positive value. */
-SIMPLEFLUID_EQUATIONS_EXPORT real_t
-require_positive(real_t value, std::string_view label);
-
-/** @brief Require a finite non-negative value. */
-SIMPLEFLUID_EQUATIONS_EXPORT real_t
-require_non_negative(real_t value, std::string_view label);
-
-/** @brief Henry-law equilibrium concentration including Laplace pressure. */
-SIMPLEFLUID_EQUATIONS_EXPORT real_t henry_equilibrium_concentration(
-    real_t henry_coefficient, real_t liquid_pressure, real_t surface_tension, real_t bubble_radius);
-
-/** @brief Evaluate supplied surface tension (N/m) at temperature (K). */
+/** @brief Evaluate strictly positive supplied surface tension (N/m) at temperature (K). */
 SIMPLEFLUID_EQUATIONS_EXPORT real_t surface_tension(const ReactingGasOptions& options, real_t temperature_kelvin);
 
 /** @brief Hughmark Sherwood-number correlation. */

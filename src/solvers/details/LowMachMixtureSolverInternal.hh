@@ -7,6 +7,7 @@
 #include "FVM/TransportSystem.hh"
 #include "equations/VariableDensityMomentumEquation.hh"
 #include "solvers/BelosLinearSolver.hh"
+#include "materials/MixtureTransportProperties.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "utils/CompensatedSum.hh"
@@ -88,14 +89,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline double phase_mass(const PhaseThermalState& phas
     return mass;
 }
 
-SIMPLEFLUID_SOLVERS_LOCAL inline std::vector<double> fractions(const PhaseThermalState& phase)
-{
-    const double n = std::accumulate(phase.moles.begin(), phase.moles.end(), 0.0);
-    auto x = phase.moles;
-    for (double& value : x)
-        value = n > 0 ? value / n : 0;
-    return x;
-}
+using mixture_transport_detail::fractions;
 
 SIMPLEFLUID_SOLVERS_LOCAL double effective_mixture_viscosity(const Solver::Options& options,
     std::span<const PhaseThermalState> phases, std::span<const double> volumes, bool inviscid_required,

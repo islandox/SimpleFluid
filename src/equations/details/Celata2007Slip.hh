@@ -1,7 +1,7 @@
 #pragma once
 
 #include "equations/Celata2007Slip.hh"
-#include "equations/ReactingThermodynamics.hh"
+#include "materials/PhaseThermodynamics.hh"
 
 namespace SimpleFluid::Reacting::celata2007_detail
 {

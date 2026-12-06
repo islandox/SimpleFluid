@@ -2,7 +2,8 @@
  * @brief Fixed-composition material authority, initialization and physical views for the local QBMM kernel.
  */
 #include "MoM/QbmmPopulationSchema.hh"
-#include "equations/ReactingThermodynamics.hh"
+#include "equations/ReactionMechanism.hh"
+#include "materials/PhaseThermodynamics.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 
 #include <gtest/gtest.h>

@@ -5,7 +5,7 @@
 #pragma once
 
 #include "equations/PlanarFreeSurfaceClosure.hh"
-#include "equations/ReactingThermodynamics.hh"
+#include "materials/MixtureThermodynamics.hh"
 
 namespace SimpleFluid::detail::closed_mixture_headspace
 {

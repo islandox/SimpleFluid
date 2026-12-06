@@ -4,9 +4,10 @@
 #pragma once
 
 #include "equations/BubblePopulationKinetics.hh"
+#include "equations/ReactionMechanism.hh"
 #include "equations/ReactingGasProperties.hh"
-#include "equations/ReactingThermodynamics.hh"
 #include "equations/SpeciesInventoryHistory.hh"
+#include "materials/MixtureThermodynamics.hh"
 
 #include <algorithm>
 #include <cmath>

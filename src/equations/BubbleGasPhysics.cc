@@ -23,49 +23,6 @@
 namespace SimpleFluid::BubbleGasPhysics
 {
 
-real_t require_positive(real_t value, std::string_view label)
-{
-    if (!std::isfinite(value) || value <= 0.0)
-    {
-        throw std::invalid_argument(std::string(label) + " must be finite and positive.");
-    }
-    return value;
-}
-
-real_t require_non_negative(real_t value, std::string_view label)
-{
-    if (!std::isfinite(value) || value < 0.0)
-    {
-        throw std::invalid_argument(std::string(label) + " must be finite and non-negative.");
-    }
-    return value;
-}
-
-real_t henry_equilibrium_concentration(
-    real_t henry_coefficient, real_t liquid_pressure, real_t surface_tension, real_t bubble_radius)
-{
-    require_non_negative(henry_coefficient, "Henry coefficient");
-    require_positive(liquid_pressure, "liquid pressure");
-    require_non_negative(surface_tension, "surface tension");
-    require_positive(bubble_radius, "bubble radius");
-    return henry_coefficient * (liquid_pressure + 2.0 * surface_tension / bubble_radius);
-}
-
-real_t surface_tension(const ReactingGasOptions& options, real_t temperature_kelvin)
-{
-    switch (options.surface_tension_mode)
-    {
-    case SurfaceTensionMode::Constant:
-        return require_positive(options.surface_tension, "surface tension");
-    case SurfaceTensionMode::External:
-        require_positive(temperature_kelvin, "temperature");
-        if (!options.surface_tension_correlation)
-            throw std::invalid_argument("External surface tension requires a correlation callback.");
-        return require_positive(options.surface_tension_correlation(temperature_kelvin), "surface tension");
-    }
-    throw std::invalid_argument("Unknown surface tension mode.");
-}
-
 real_t hughmark_sherwood(real_t reynolds, real_t schmidt)
 {
     require_non_negative(reynolds, "Reynolds number");

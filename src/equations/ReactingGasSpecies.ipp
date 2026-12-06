@@ -9,6 +9,7 @@
 #include "MoM/details/EqmomNodePreview.hh"
 #include "equations/details/EqmomPreviewTask.hh"
 #include "geometry/MeshConcepts.hh"
+#include "materials/GasLiquidProperties.hh"
 #include "utils/details/Binary64Arithmetic.hh"
 #include <atomic>
 #include <bit>
@@ -635,9 +636,8 @@ std::vector<BubbleGasPhysics::PopulationCondition> ReactingGasModel<Pack, MeshTy
     using reacting_species_detail::require;
     std::vector<BubbleGasPhysics::PopulationCondition> result;
     const auto& catalog = d_options.reaction_mechanism->catalog();
-    const double sigma = d_options.surface_tension_mode == SurfaceTensionMode::External
-                             ? d_options.surface_tension_correlation(environment.temperature)
-                             : d_options.surface_tension;
+    const double sigma = gas_liquid_properties::supplied_surface_tension(d_options.surface_tension_mode,
+        d_options.surface_tension, d_options.surface_tension_correlation, environment.temperature);
     require(std::isfinite(sigma) && sigma >= 0.0, "Supplied surface tension must be finite and nonnegative.");
     for (std::size_t p = 0; p < numbers.size(); ++p)
     {
@@ -825,9 +825,8 @@ double ReactingGasModel<Pack, MeshType>::population_slip_speed(const BubbleGasPh
         return d_options.constant_slip_velocity;
     if (d_options.rise_velocity_mode == BubbleRiseVelocityMode::Celata2007)
     {
-        const double sigma = d_options.surface_tension_mode == SurfaceTensionMode::External
-                                 ? d_options.surface_tension_correlation(environment.temperature)
-                                 : d_options.surface_tension;
+        const double sigma = gas_liquid_properties::supplied_surface_tension(d_options.surface_tension_mode,
+            d_options.surface_tension, d_options.surface_tension_correlation, environment.temperature);
         const auto result = BubbleGasPhysics::celata2007_bubble_rise_velocity(condition.radius, liquid_density,
             condition.properties.density, liquid_viscosity, sigma, d_options.bubble_gravity,
             d_options.max_rise_velocity_iterations, d_options.rise_velocity_tolerance);
@@ -921,7 +920,8 @@ BubbleGasPhysics::MultispeciesPopulationPacket ReactingGasModel<Pack, MeshType>:
                 "Henry-law transfer requires full mixture fugacities or a supplied equilibrium closure.");
             const double equilibrium = property.equilibrium_concentration
                                            ? property.equilibrium_concentration(chemistry, population.properties)
-                                           : property.henry_coefficient * population.properties.fugacities[s];
+                                           : gas_liquid_properties::henry_equilibrium_concentration(
+                                                 property.henry_coefficient, population.properties.fugacities[s]);
             require(std::isfinite(equilibrium) && equilibrium >= 0.0, "Supplied equilibrium concentration is invalid.");
             const auto law = BubbleGasPhysics::bubble_mass_transfer(d_options.mass_transfer_mode, diffusivity,
                 population.radius, liquidPoint.density, liquidPoint.dynamic_viscosity,
