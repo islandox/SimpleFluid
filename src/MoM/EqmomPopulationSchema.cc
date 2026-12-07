@@ -344,19 +344,34 @@ struct MassResidual
     Sum value, uncertainty;
     int units;
 
-    static double coefficient_uncertainty(const EqmomSegmentCoordinate& coordinate)
+    static double coefficient_uncertainty(const EqmomSegmentCoordinate& coordinate, std::size_t order)
     {
-        // Cubic coefficients contain up to three root/width factors. The
-        // allowance covers their brackets, the width denominator and the
-        // compensated product. Affine coefficients have one subtraction.
-        return coordinate.cubic() ? 32. : 2.;
+        // Affine coefficients have at most one endpoint subtraction plus stock rounding.
+        if (!coordinate.cubic())
+            return 2.;
+        // Cubic coefficients C_k = (3 choose k) b^(3-k) a^k (k = 1, 2, 3) are
+        // formed with compensated products from bracketed root b (<= 1 eps) and
+        // difference-of-cubes width a (<= 4.5 eps). Including stock rounding or
+        // recovery division (<= 1 eps), the worst-case relative error is bounded
+        // by (3 - k) + 4.5 k + 1 = 4 + 3.5 k <= 4 (k + 1) eps: 8, 12, 16.
+        switch (order)
+        {
+        case 1:
+            return 8.;
+        case 2:
+            return 12.;
+        case 3:
+            return 16.;
+        default:
+            throw std::invalid_argument("Unsupported EQMOM cubic mass moment order.");
+        }
     }
 
     void subtract(const EqmomSegmentCoordinate& coordinate, std::size_t order, double moment)
     {
         coordinate.mass_term(order, -moment).append_to(value, units);
         coordinate.mass_term(order, absolute_stock_uncertainty(moment))
-            .times(coefficient_uncertainty(coordinate))
+            .times(coefficient_uncertainty(coordinate, order))
             .append_to(uncertainty, units);
     }
 };
@@ -458,21 +473,30 @@ EqmomExpandedMoments unpack_and_certify(const EqmomPopulationSchema& schema, dou
     {
         unresolved_mass(j, p, why, physical_residual, residual);
     };
-    if (!std::isfinite(physical_residual) || physical_residual < 0)
+    if (!std::isfinite(physical_residual))
         reject("is negative or nonfinite");
     double mass_condition = 0;
     const bool structural_zero = std::ranges::all_of(pivot_block.subspan(1), [](double m) { return m == 0; });
+    const bool vacant_pivot = structural_zero && pivot_block[0] == 0;
     if (structural_zero)
     {
         // Other stored orders prove either vacancy or an owned-lower atom.
         // Reconciliation still checks the independent number and kg stocks.
-        if (!(physical_residual <= residual.uncertainty.value() * std::numeric_limits<double>::epsilon()))
-            reject("disagrees with an exactly zero mass moment");
+        // A vacant pivot stores every occupied segment explicitly, so its
+        // mathematical residual is zero up to symmetric roundoff within bound.
+        const double bound = residual.uncertainty.value() * std::numeric_limits<double>::epsilon();
+        if (physical_residual < 0 && !vacant_pivot)
+            reject("is negative or nonfinite");
+        if (!(std::abs(physical_residual) <= bound))
+            reject(physical_residual < 0 ? "is negative and disagrees with an exactly zero mass moment"
+                                         : "disagrees with an exactly zero mass moment");
     }
     else
     {
+        if (physical_residual < 0)
+            reject("is negative or nonfinite");
         mass_condition =
-            residual.uncertainty.value() / physical_residual + MassResidual::coefficient_uncertainty(coordinate);
+            residual.uncertainty.value() / physical_residual + MassResidual::coefficient_uncertainty(coordinate, p);
         if (!(physical_residual > 0 && mass_condition <= max_residual_uncertainty))
             reject("is unresolved at native-stock precision");
         const double local = coordinate.recover_mass_moment(physical_residual, units);
