@@ -14,6 +14,7 @@
 #include <bit>
 #include <cmath>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <memory_resource>
 #include <numeric>
@@ -441,6 +442,31 @@ void cut(Cuts& cuts, double lower, double upper, double candidate)
 {
     if (lower < candidate && candidate < upper)
         cuts.push_back(candidate);
+}
+
+constexpr std::uint64_t film_boundary_snap_ulps = 32;
+
+bool within_boundary_ulps(double candidate, double boundary) noexcept
+{
+    if (!(std::isfinite(candidate) && std::isfinite(boundary) && candidate >= 0 && boundary >= 0))
+        return false;
+    const auto a = std::bit_cast<std::uint64_t>(candidate + 0.);
+    const auto b = std::bit_cast<std::uint64_t>(boundary + 0.);
+    return (a > b ? a - b : b - a) < film_boundary_snap_ulps;
+}
+
+double snap_film_boundary(double lower, double upper, double candidate) noexcept
+{
+    if (within_boundary_ulps(candidate, lower))
+        return lower;
+    if (within_boundary_ulps(candidate, upper))
+        return upper;
+    return candidate;
+}
+
+void film_cut(Cuts& cuts, double lower, double upper, double candidate)
+{
+    cut(cuts, lower, upper, snap_film_boundary(lower, upper, candidate));
 }
 
 template<class Action>
@@ -2189,10 +2215,14 @@ private:
 
     template<class ValueAt>
     bool preimages(const FilmComponent& component, std::span<const double> values, ValueAt value_at, double boundary,
-        Cuts& cuts, bool accelerated, std::span<const FilmProbe> brackets = {}) const
+        Cuts& cuts, bool accelerated, std::span<const FilmProbe> brackets = {},
+        double panel_lo = std::numeric_limits<double>::quiet_NaN(),
+        double panel_hi = std::numeric_limits<double>::quiet_NaN()) const
     {
         if (brackets.empty())
             brackets = component.probes;
+        const double lower_bound = std::isfinite(panel_lo) ? panel_lo : brackets.front().local;
+        const double upper_bound = std::isfinite(panel_hi) ? panel_hi : brackets.back().local;
         for (std::size_t j = 1; j < brackets.size(); ++j)
         {
             auto left = brackets[j - 1].local;
@@ -2240,7 +2270,7 @@ private:
                     last_side = 1;
                 }
             }
-            cut(cuts, brackets.front().local, brackets.back().local, std::midpoint(left, right));
+            film_cut(cuts, lower_bound, upper_bound, std::midpoint(left, right));
         }
         return true;
     }
@@ -2267,7 +2297,7 @@ private:
                 for (const double kg : edges)
                 {
                     if (component.probes.front().mass < kg && kg < component.probes.back().mass)
-                        cut(cuts, component.probes.front().local, component.probes.back().local,
+                        film_cut(cuts, component.probes.front().local, component.probes.back().local,
                             mapping.physical_mass_kg_to_local(kg));
                     if (kg != lower && !preimages(component, masses, mass_at, kg, cuts, accelerated))
                         return false;
@@ -2422,8 +2452,8 @@ private:
         return values(sums);
     }
 
-    Cuts resolve_interior_breaks(
-        const FilmComponent& component, std::span<const RoutedNode> fine, double dissolved) const
+    Cuts resolve_interior_breaks(const FilmComponent& component, std::span<const RoutedNode> fine, double lo,
+        double hi, double dissolved) const
     {
         Cuts cuts;
         if (fine.size() < 2)
@@ -2444,10 +2474,10 @@ private:
         }
         for (const double kg : edges)
             if (least->mass < kg && kg <= greatest->mass)
-                preimages(component, masses, mass_at, kg, cuts, false, brackets);
+                preimages(component, masses, mass_at, kg, cuts, false, brackets, lo, hi);
         const auto [min_drive, max_drive] = std::ranges::minmax(drives);
         if (min_drive < 0 && max_drive > 0)
-            preimages(component, drives, drive_at, 0., cuts, false, brackets);
+            preimages(component, drives, drive_at, 0., cuts, false, brackets, lo, hi);
         sort_cuts(cuts);
         return cuts;
     }
@@ -2473,7 +2503,7 @@ private:
         fine.reserve(left.size() + right.size());
         fine.insert(fine.end(), left.begin(), left.end());
         fine.insert(fine.end(), right.begin(), right.end());
-        auto breaks = resolve_interior_breaks(component, fine, dissolved);
+        auto breaks = resolve_interior_breaks(component, fine, lo, hi, dissolved);
         if (!breaks.empty())
         {
             fine.clear();

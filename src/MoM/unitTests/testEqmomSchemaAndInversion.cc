@@ -1687,7 +1687,7 @@ TEST(EqmomBetaReductionTest, LargeOffsetsRetainTheMassRootEvenWhenNativePackingC
     const auto prior = rounded_mixture(reduction_mixture(.8, 0x1p-14, 0x1p-5), 1);
     const auto expanded = expanded_block(prior);
     const auto exact = exact_block(prior);
-    for (const double alpha : {1., 0x1p10, 0x1p20})
+    for (const double alpha : {1., 2., 0x1p10, 0x1p20})
     {
         SCOPED_TRACE(alpha);
         const auto schema = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, alpha, 2, centered_versions);
@@ -1700,8 +1700,16 @@ TEST(EqmomBetaReductionTest, LargeOffsetsRetainTheMassRootEvenWhenNativePackingC
         EXPECT_LE((boost::multiprecision::abs(mass_change) / (3 * Rational(alpha) * exact[2] + exact[3]))
                       .convert_to<double>(),
             512 * epsilon);
-        EXPECT_EQ(proposed.receipt.reason, ReductionReason::PackingFailure);
-        EXPECT_FALSE(proposed.candidate);
+        if (alpha == 1.)
+        {
+            EXPECT_EQ(proposed.receipt.reason, ReductionReason::Accepted);
+            EXPECT_TRUE(proposed.candidate);
+        }
+        else
+        {
+            EXPECT_EQ(proposed.receipt.reason, ReductionReason::PackingFailure);
+            EXPECT_FALSE(proposed.candidate);
+        }
     }
 }
 
@@ -2401,6 +2409,31 @@ TEST(EqmomCubeRootKernelTest, RejectsCubicResidualBelowNativeStockPrecision)
     expect_block(expanded.moments, std::array{1., .5, .25, .125, .0625});
 }
 
+TEST(EqmomCubeRootKernelTest, OrderWeightedUncertaintyAdmitsAllOccupiedCubicSegments)
+{
+    const double lower_cut = .75 * .75 * .75, join_cut = 8.;
+    const auto schema =
+        family({beta(lower_cut, join_cut, 2, 3), tail(join_cut, 2, 3)}, 1., Lower::ClosedPhysicalMinimum);
+    constexpr std::array kinds{cube_root_mass, cube_root_mass};
+    const auto kernel = eqmom_test::with_coordinates(schema, kinds);
+    EqmomExpandedMoments expanded;
+    append(expanded, analytical_moments(Kernel::Beta, {{1., .5}}, 0.));
+    append(expanded, analytical_moments(Kernel::ShiftedGamma, {{.25, .25}}, 0.));
+    const double left_mass = 1.375 * 1.375 * 1.375;
+    const double right_mass = .25 * 2.25 * 2.25 * 2.25;
+    const auto native = moles(left_mass + right_mass);
+    // Both segments are occupied so no vacant structural-zero fallback exists;
+    // the lower-order cubic cross terms exceed the leading cubic term by >11x,
+    // which rejected under a uniform 32-eps weight but is well-conditioned
+    // under order-weighted coefficient uncertainty (8, 12, 16).
+    const auto packed = eqmom_pack_moments(kernel, 1.25, native, expanded);
+    EXPECT_EQ(packed.omitted_count_segment, 0u);
+    EXPECT_EQ(packed.omitted_mass_moment_segment, 0u);
+    const auto recovered = eqmom_unpack_moments(kernel, 1.25, native, packed);
+    expect_block(recovered.moments, expanded.moments);
+    EXPECT_TRUE(invert_eqmom_moments(kernel, recovered).valid());
+}
+
 TEST(EqmomMixedKernelTest, DefaultPhysicalSegmentsStoreRawFirstMoments)
 {
     const auto schema = family({beta(0., 2., 1, 2), tail(2., 2, 3)}, 4.);
@@ -2490,6 +2523,13 @@ TEST(EqmomMixedKernelTest, AlternateEncodingRetainsAnUnresolvableLeadingCubicMom
         EXPECT_NE(std::string_view{error.what()}.find("negative"), std::string_view::npos);
     }
     expect_block(eqmom_unpack_moments(kernel, 1., native, shape).moments, expanded.moments);
+
+    // Symmetric 1-ULP downward rounding also stays within the zero-pivot roundoff bound.
+    const auto native_below = moles(std::nextafter(root * root * root, 0.));
+    const auto shape_below = eqmom_pack_moments(kernel, 1., native_below, expanded);
+    EXPECT_EQ(shape_below.omitted_count_segment, 0u);
+    EXPECT_EQ(shape_below.omitted_mass_moment_segment, 1u);
+    expect_block(eqmom_unpack_moments(kernel, 1., native_below, shape_below).moments, expanded.moments);
 }
 
 } // namespace

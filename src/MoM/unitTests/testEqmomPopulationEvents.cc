@@ -3814,6 +3814,35 @@ TEST(EqmomOverlapTest, NonmonotoneFilmFindsBothSidesOfACutAndDissolvesTheLowerPa
     RecordProperty("forward_kg", ::testing::PrintToString(traffic.left_incidence.front()));
 }
 
+TEST(EqmomOverlapTest, FilmCutsWithinBoundaryUlpToleranceSnapToSupportBoundary)
+{
+    const auto chain = overlap_family(make_eqmom_overlapping_segments(chain_specs(), {.75, .75}));
+    EqmomExpandedMoments raw{std::vector<double>(chain.total_moment_width())};
+    auto beta = raw.segment(chain, 0);
+    for (std::size_t k = 0; k < beta.size(); ++k)
+        beta[k] = 1. / (k + 1);
+    const auto pre = initial(chain, 1., .25, raw);
+
+    const double upper_ulp = 1. - std::nextafter(1., 0.);
+    for (const int offset_ulps : {1, 16})
+    {
+        SCOPED_TRACE(offset_ulps);
+        const double upper_cut = 1. - offset_ulps * upper_ulp;
+        const auto image = [upper_cut](double u) { return 9. * (u - .25) * (upper_cut - u); };
+        const double gas = 9. * physical_cube(upper_cut - .25) / 6.;
+        const double liquid = 64.25 - gas;
+        auto events = batch(chain, 1.);
+        events.lower_outlet = EqmomPhaseExchange::Dissolved;
+        events.film = EqmomImplicitFilm{7, 1., [=](const EqmomSecondaryPoint& point, std::uint32_t)
+            { return EqmomFilmValues{1., 1., liquid + point.physical_mass_kg - image(point.local_coordinate)}; }};
+        const auto result = advance_eqmom_population(chain, pre.species, pre.population, events);
+        ASSERT_TRUE(result.accepted()) << result.diagnostic;
+        near_source(mass(chain, *result.endpoint), gas, source_roundoff);
+        near_source(result.endpoint->population.number, .75, source_roundoff);
+        near_source(result.endpoint->species.amount(chain.catalog(), 7, Phase::Dissolved), liquid, source_roundoff);
+    }
+}
+
 TEST(EqmomOverlapTest, MappedZeroRuleCombinesCubicClusteringWithNativeEndpointPowers)
 {
     const auto schema = overlapping_family();
