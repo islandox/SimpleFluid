@@ -30,6 +30,7 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -4660,6 +4661,334 @@ TEST(BoussinesqSpeciesPlanarALETest, EqmomRefinedSourceGridSurvivesCorrectorRepl
         coupling.set_ale_convergence_observer({});
     }
     coupling.accept_coupling_checkpoint(checkpoint);
+}
+
+TEST(BoussinesqSpeciesPlanarALETest, EqmomOverlapHeatedCapEscapePreparedParityAndRollback)
+{
+    namespace M = SimpleFluid::Testing::ReactingMixture;
+    namespace R = SimpleFluid::Reacting;
+    namespace E = R::eqmom_source_detail;
+    using Phase = R::SpeciesPhase;
+    using Flow = R::LowMachMixtureSolver;
+    using LO = Pack::local_ordinal_type;
+    constexpr double cut = 1e-11, molar_mass = .002, number_density = 32000.;
+    // The high state has a resolved native Gamma cubic moment after packing.
+    constexpr double small_root = .875, large_root = 1.5;
+    constexpr double small_mass = cut * small_root * small_root * small_root;
+    constexpr double large_mass = cut * large_root * large_root * large_root;
+    constexpr double relative = 2e-9;
+
+    M::Mixture mixture(false, false, R::EnergyConvention::SensibleEnergy, 0);
+    mixture.liquid = R::make_linear_compressible_mixture_liquid(
+        mixture.catalog, M::bounds, [](std::span<const double>)
+        { return R::LinearCompressibleMixtureLiquid{300, 101325, 10, 100000, 1e-3, 1e-9, 0, .01, 0}; },
+        R::EnergyConvention::SensibleEnergy);
+    M::InitialMixture initial;
+    initial.dissolved_one_concentration = 8.;
+    initial.populations = {{"micro", number_density, small_mass / molar_mass, 1.}};
+    auto options = M::field_options(mixture, initial, 0., 40.);
+    options.reference_pressure = 101325.;
+    options.rise_velocity_mode = SimpleFluid::BubbleRiseVelocityMode::ZeroSlip;
+    options.free_surface_patches = {"zmax"};
+    const auto model = std::make_shared<R::BoussinesqEqmomOptions>();
+    std::vector<R::EqmomMassFraction> fractions;
+    for (const auto& species : mixture.catalog->species())
+        fractions.push_back({species.id, species.id == M::gas_one ? 1. : 0.});
+    constexpr auto cubic = R::EqmomCoordinateKind::CubeRootPhysicalMass;
+    model->schema = std::make_shared<const R::EqmomPopulationSchema>(mixture.catalog, mixture.catalog->fingerprint(),
+        "micro", Flow::PhaseRoleDescriptor{Flow::PhaseRole::DispersedGas, "micro"}, cut, std::move(fractions),
+        R::make_eqmom_overlapping_segments({0., cut, R::EqmomKernelKind::Beta, 2, 4, 0, cubic},
+            {cut, std::numeric_limits<double>::infinity(), R::EqmomKernelKind::ShiftedGamma, 2, 4, 1, cubic}, .75),
+        R::EqmomLowerBoundaryPolicy::OpenZero, R::EqmomUpperBoundaryPolicy::Unbounded);
+    const auto& schema = *model->schema;
+    ASSERT_TRUE(schema.has_overlap());
+    const auto& catalog = schema.catalog();
+    const auto species_count = catalog.species().size();
+    const auto transferred_species = catalog.index(M::gas_one);
+
+    bool shrink = false;
+    const auto make_events = [=](bool shrinking) -> E::EqmomEvents
+    {
+        return [=](const R::ReactionContext& context, double dt, double, double)
+        {
+            const double before = shrinking ? large_mass : small_mass;
+            const double after = shrinking ? small_mass : large_mass;
+            const double change = (after - before) / molar_mass;
+            const double stock = context.state.amount(context.catalog, M::gas_one, Phase::Dissolved);
+            const double native = context.state.amount(context.catalog, M::gas_one, Phase::Dispersed, "micro");
+            const double liquid = context.environment.liquidVolume;
+            const double bubbles = native * molar_mass / before;
+            constexpr double coefficient = .1, area = 2e-6;
+            // For a monodisperse donor, the independent dissolved balance is
+            // final stock = stock - bubbles * change. Choose equilibrium there.
+            const double equilibrium = (stock - bubbles * change) / liquid - change / (dt * coefficient * area);
+            R::EqmomEventBatch batch;
+            batch.film = R::EqmomImplicitFilm{M::gas_one, liquid, [=](const R::EqmomSecondaryPoint&, std::uint32_t)
+                { return R::EqmomFilmValues{coefficient, area, equilibrium}; }};
+            return batch;
+        };
+    };
+    model->events = [&](const R::ReactionContext& context, double dt, double density, double viscosity)
+    { return make_events(shrink)(context, dt, density, viscosity); };
+    model->slip_speed = [&](double, double, double) { return shrink ? .04 : 0.; };
+    std::size_t preparations = 0;
+    E::bind_prepared_eqmom_callbacks(options, *model,
+        [&](const R::ReactionContext&)
+        {
+            ++preparations;
+            return make_events(shrink);
+        },
+        {});
+    options.eqmom = model;
+
+    struct RestoreNodeMode
+    {
+        std::optional<std::string> previous;
+        ~RestoreNodeMode()
+        {
+            if (previous)
+                setenv("SIMPLEFLUID_EQMOM_NODE_MODE", previous->c_str(), 1);
+            else
+                unsetenv("SIMPLEFLUID_EQMOM_NODE_MODE");
+        }
+    };
+    const auto* saved_mode = std::getenv("SIMPLEFLUID_EQMOM_NODE_MODE");
+    const RestoreNodeMode restore_mode{saved_mode ? std::optional<std::string>{saved_mode} : std::nullopt};
+    const auto& comm = *Tpetra::getDefaultComm();
+    const auto rank = comm.getRank();
+    const auto cells = comm.getSize() == 4 ? 2u : 4u;
+    if (const char* ranks = std::getenv("SIMPLEFLUID_BOUSS_EQMOM_RANKS"))
+        ASSERT_EQ(comm.getSize(), std::stoi(ranks));
+
+    struct Totals
+    {
+        std::vector<double> species;
+        double bubbles, escaped_bubbles, escaped_moles;
+    };
+    const auto check_state = [&](const ConfiguredCase& fixture, double root, std::array<double, 2> label)
+    {
+        const auto& gas = *fixture.coupling->find_reacting_gas_model();
+        std::vector<double> local(species_count), global(species_count);
+        double local_count = 0., count = 0.;
+        const std::array coordinate{root, root - .75};
+        for (std::size_t c = 0; c < fixture.mesh->num_owned_cells(); ++c)
+        {
+            const auto cell = static_cast<LO>(c);
+            const double number = gas.population_number_field("micro").value(cell) * fixture.mesh->cell_volume(cell);
+            local_count += number;
+            const auto stock = gas.cell_species_state(cell);
+            for (std::size_t s = 0; s < species_count; ++s)
+            {
+                const auto id = catalog.species()[s].id;
+                local[s] += stock.amount(catalog, id, Phase::Liquid) + stock.amount(catalog, id, Phase::Dissolved) +
+                            stock.amount(catalog, id, Phase::Resolved) +
+                            stock.amount(catalog, id, Phase::Dispersed, "micro");
+            }
+            const auto& moles = stock.dispersedPopulations.front().amounts;
+            const auto expanded = R::eqmom_unpack_moments(schema, number, moles, gas.eqmom_shapes()[c]);
+            for (std::size_t segment = 0; segment < label.size(); ++segment)
+            {
+                double expected = number * label[segment];
+                for (const double moment : expanded.segment(schema, segment))
+                {
+                    if (expected == 0.)
+                        EXPECT_EQ(moment, 0.);
+                    else
+                        EXPECT_NEAR(moment, expected, relative * expected);
+                    expected *= coordinate[segment];
+                }
+            }
+        }
+        Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, static_cast<int>(species_count), local.data(), global.data());
+        Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, 1, &local_count, &count);
+        double escaped_bubbles = 0., escaped_moles = 0.;
+        EXPECT_EQ(gas.population_escape_receipt().event, gas.species_event_receipt());
+        for (const auto& event : gas.population_escape_receipt().events)
+        {
+            EXPECT_EQ(event.population, "micro");
+            escaped_bubbles += event.number;
+        }
+        for (const auto& event : gas.physical_escape_events())
+        {
+            EXPECT_EQ(event.species, M::gas_one);
+            EXPECT_EQ(event.phase, Phase::Dispersed);
+            EXPECT_EQ(event.population, "micro");
+            EXPECT_NEAR(event.mass, molar_mass * event.moles, relative * event.mass);
+            escaped_moles += event.moles;
+        }
+        return Totals{std::move(global), count, escaped_bubbles, escaped_moles};
+    };
+    const auto check_film =
+        [&](const ConfiguredCase& fixture, const Totals& before, const Totals& after, bool shrinking)
+    {
+        const auto& gas = *fixture.coupling->find_reacting_gas_model();
+        const double change = after.bubbles * (large_mass - small_mass) / molar_mass;
+        for (const auto phase : {Phase::Dissolved, Phase::Dispersed})
+        {
+            const auto& events = gas.species_step_events();
+            const auto event = std::ranges::find_if(
+                events, [&](const auto& e)
+                {
+                    return e.species == M::gas_one && e.phase == phase &&
+                           e.population == (phase == Phase::Dispersed ? "micro" : "");
+                });
+            ASSERT_NE(event, events.end());
+            const bool receives = (phase == Phase::Dissolved) == shrinking;
+            EXPECT_NEAR(receives ? event->interphase_inflow : event->interphase_outflow, change, relative * change);
+            EXPECT_EQ(receives ? event->interphase_outflow : event->interphase_inflow, 0.);
+        }
+        EXPECT_NEAR(after.bubbles + after.escaped_bubbles, before.bubbles, relative * before.bubbles);
+        for (std::size_t s = 0; s < species_count; ++s)
+        {
+            const double escaped = s == transferred_species ? after.escaped_moles : 0.;
+            EXPECT_NEAR(after.species[s] + escaped, before.species[s], relative * before.species[s]);
+        }
+    };
+    const auto bits = [](double value) { return std::bit_cast<std::uint64_t>(value); };
+    const auto expect_same_shape = [&](const auto& actual, const auto& expected)
+    {
+        EXPECT_EQ(actual.omitted_count_segment, expected.omitted_count_segment);
+        EXPECT_EQ(actual.omitted_mass_moment_segment, expected.omitted_mass_moment_segment);
+        ASSERT_EQ(actual.extra_scalars.size(), expected.extra_scalars.size());
+        for (std::size_t k = 0; k < actual.extra_scalars.size(); ++k)
+            EXPECT_EQ(bits(actual.extra_scalars[k]), bits(expected.extra_scalars[k])) << "compact order " << k;
+    };
+    const auto expect_exact = [&](const ConfiguredCase& fixture, const ConfiguredCase& reference)
+    {
+        const auto& actual = *fixture.coupling->find_reacting_gas_model();
+        const auto& expected = *reference.coupling->find_reacting_gas_model();
+        EXPECT_EQ(actual.species_step_events(), expected.species_step_events());
+        EXPECT_EQ(actual.species_histories(), expected.species_histories());
+        EXPECT_EQ(actual.physical_escape_events(), expected.physical_escape_events());
+        EXPECT_EQ(actual.population_escape_receipt().events, expected.population_escape_receipt().events);
+        EXPECT_EQ(fixture.coupling->free_surface_history().size(), reference.coupling->free_surface_history().size());
+        EXPECT_EQ(fixture.coupling->free_surface_diagnostics().vented_gas_moles,
+            reference.coupling->free_surface_diagnostics().vented_gas_moles);
+        EXPECT_EQ(fixture.coupling->free_surface_diagnostics().headspace_gas_moles,
+            reference.coupling->free_surface_diagnostics().headspace_gas_moles);
+        EXPECT_EQ(bits(top_elevation(*fixture.mesh)), bits(top_elevation(*reference.mesh)));
+        ASSERT_EQ(actual.eqmom_shapes().size(), expected.eqmom_shapes().size());
+        for (std::size_t c = 0; c < actual.eqmom_shapes().size(); ++c)
+        {
+            const auto cell = static_cast<LO>(c);
+            EXPECT_EQ(bits(fixture.mesh->cell_volume(cell)), bits(reference.mesh->cell_volume(cell)));
+            EXPECT_EQ(bits(fixture.solver->temperature().value(cell)), bits(reference.solver->temperature().value(cell)));
+            EXPECT_EQ(bits(actual.population_number_field("micro").value(cell)),
+                bits(expected.population_number_field("micro").value(cell)));
+            M::expect_same_species_state(actual.cell_species_state(cell), expected.cell_species_state(cell));
+            expect_same_shape(actual.eqmom_shapes()[c], expected.eqmom_shapes()[c]);
+            EXPECT_EQ(bits(actual.thermal_source().value(cell)), bits(expected.thermal_source().value(cell)));
+            M::expect_same_ledger(actual.population_ledgers()[c], expected.population_ledgers()[c]);
+        }
+    };
+
+    setenv("SIMPLEFLUID_EQMOM_NODE_MODE", "off", 1);
+    auto serial = TypedSpeciesSurface::make_with_settings(options, 60, cells);
+    const auto initial_level = top_elevation(*serial.mesh);
+    const auto start = check_state(serial, small_root, {1., 0.});
+    EXPECT_NEAR(start.bubbles, number_density, relative * number_density);
+    ASSERT_NO_THROW(serial.coupling->step());
+    EXPECT_EQ(preparations, 0u);
+    const auto grown = check_state(serial, large_root, {0., 1.});
+    check_film(serial, start, grown, false);
+    EXPECT_EQ(grown.escaped_bubbles, 0.);
+    EXPECT_EQ(grown.escaped_moles, 0.);
+    const auto grown_surface = serial.coupling->free_surface_diagnostics();
+    EXPECT_GT(top_elevation(*serial.mesh), initial_level);
+    for (const double temperature : capture_primary(*serial.solver).temperature)
+        EXPECT_GT(temperature, 300.);
+
+    setenv("SIMPLEFLUID_EQMOM_NODE_MODE", "threads", 1);
+    auto threaded = TypedSpeciesSurface::make_with_settings(options, 60, cells);
+    const int empty = threaded.mesh->num_owned_cells() == 0;
+    int empty_ranks = 0;
+    Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, 1, &empty, &empty_ranks);
+    EXPECT_EQ(empty_ranks, std::max(0, comm.getSize() - static_cast<int>(cells)));
+    ASSERT_NO_THROW(threaded.coupling->step());
+    if (threaded.mesh->num_owned_cells())
+        EXPECT_GT(preparations, 0u);
+    expect_exact(threaded, serial);
+
+    auto checkpoint = threaded.coupling->create_coupling_checkpoint();
+    const auto& gas = *threaded.coupling->find_reacting_gas_model();
+    const M::SavedReactingState<TypedSpeciesSurface::Model> saved(gas);
+    const auto geometry = capture_geometry(*threaded.mesh);
+    const auto primary = capture_primary(*threaded.solver);
+    const auto number_receipt = gas.population_escape_receipt();
+    const auto history = threaded.coupling->free_surface_history().size();
+    const auto previous_time = threaded.solver->time();
+    const auto previous_level = top_elevation(*threaded.mesh);
+    const auto previous_mass = threaded.coupling->liquid_mass_inventory().totalMass();
+    const auto previous_surface = threaded.coupling->free_surface_diagnostics();
+    const std::vector shapes(gas.eqmom_shapes().begin(), gas.eqmom_shapes().end());
+    const auto check_rollback = [&]
+    {
+        saved.expect_restored(gas);
+        EXPECT_EQ(gas.population_escape_receipt(), number_receipt);
+        EXPECT_EQ(threaded.coupling->free_surface_history().size(), history);
+        const auto& restored = threaded.coupling->free_surface_diagnostics();
+        EXPECT_EQ(restored.vented_gas_moles, previous_surface.vented_gas_moles);
+        EXPECT_EQ(restored.headspace_gas_moles, previous_surface.headspace_gas_moles);
+        EXPECT_EQ(restored.headspace.pressure, previous_surface.headspace.pressure);
+        EXPECT_EQ(threaded.solver->time(), previous_time);
+        EXPECT_EQ(top_elevation(*threaded.mesh), previous_level);
+        EXPECT_EQ(threaded.coupling->liquid_mass_inventory().totalMass(), previous_mass);
+        expect_geometry_restored(*threaded.mesh, geometry);
+        expect_primary_restored(*threaded.solver, primary);
+        ASSERT_EQ(gas.eqmom_shapes().size(), shapes.size());
+        for (std::size_t c = 0; c < shapes.size(); ++c)
+            expect_same_shape(gas.eqmom_shapes()[c], shapes[c]);
+    };
+    shrink = true;
+    std::size_t observer_calls = 0;
+    threaded.coupling->set_ale_convergence_observer(
+        [&](const auto&)
+        {
+            ++observer_calls;
+            if (rank == 0)
+                throw std::runtime_error("manufactured overlap shrink corrector rejection");
+        });
+    EXPECT_THROW(threaded.coupling->step(), std::runtime_error);
+    EXPECT_EQ(observer_calls, 1u);
+    check_rollback();
+    threaded.coupling->set_ale_convergence_observer({});
+
+    setenv("SIMPLEFLUID_EQMOM_NODE_MODE", "off", 1);
+    const auto serial_preparations = preparations;
+    ASSERT_NO_THROW(serial.coupling->step());
+    EXPECT_EQ(preparations, serial_preparations);
+    // The final root is centered in [.75,1], so the two Hermite weights are both 1/2.
+    const auto shrunk = check_state(serial, small_root, {.5, .5});
+    check_film(serial, grown, shrunk, true);
+    EXPECT_GT(shrunk.escaped_bubbles, 0.);
+    EXPECT_GT(shrunk.escaped_moles, 0.);
+    EXPECT_NEAR(
+        shrunk.escaped_moles, shrunk.escaped_bubbles * large_mass / molar_mass, relative * shrunk.escaped_moles);
+    const auto surface = serial.coupling->free_surface_diagnostics();
+    const auto& vented = surface.vented_gas_moles;
+    const auto first_vent = grown_surface.vented_gas_moles.find("gas_one");
+    const double previously_vented =
+        first_vent == grown_surface.vented_gas_moles.end() ? 0. : first_vent->second;
+    ASSERT_TRUE(vented.contains("gas_one"));
+    EXPECT_NEAR(vented.at("gas_one") - previously_vented, shrunk.escaped_moles, relative * shrunk.escaped_moles);
+    EXPECT_EQ(surface.headspace_gas_moles, grown_surface.headspace_gas_moles);
+    EXPECT_EQ(surface.headspace.pressure, grown_surface.headspace.pressure);
+    EXPECT_NE(top_elevation(*serial.mesh), previous_level);
+
+    setenv("SIMPLEFLUID_EQMOM_NODE_MODE", "threads", 1);
+    ASSERT_NO_THROW(threaded.coupling->step());
+    expect_exact(threaded, serial);
+    const auto accepted = gas.species_event_receipt();
+    EXPECT_EQ(accepted.revision, number_receipt.event.revision + 1);
+    EXPECT_EQ(threaded.coupling->free_surface_history().size(), history + 1);
+    threaded.coupling->restore_coupling_checkpoint(checkpoint);
+    check_rollback();
+    ASSERT_NO_THROW(threaded.coupling->step());
+    expect_exact(threaded, serial);
+    EXPECT_EQ(gas.species_event_receipt().revision, accepted.revision);
+    EXPECT_EQ(gas.species_event_receipt().interval_end, accepted.interval_end);
+    EXPECT_GT(gas.species_event_receipt().publication_nonce, accepted.publication_nonce);
+    threaded.coupling->accept_coupling_checkpoint(checkpoint);
 }
 
 } // namespace

@@ -194,26 +194,32 @@ Inventory inventory(const EqmomStateReport& report)
     return stock;
 }
 
-EqmomSolverBinding make_binding(bool mixed = false)
+EqmomSolverBinding make_binding(std::vector<EqmomSegmentSpec> segments)
 {
     const auto catalog = std::make_shared<const SpeciesCatalog>(
         std::vector<SpeciesDefinition>{{47, "G", molar_mass[0], {{"G", 1}}, {SpeciesPhase::Dispersed}},
             {48, "H", molar_mass[1], {{"H", 1}}, {SpeciesPhase::Dispersed}}});
     constexpr char family[] = "Algebraic planar gas";
+    const auto lower = segments.front().lower_mass_kg == 0. ? EqmomLowerBoundaryPolicy::OpenZero
+                                                            : EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum;
+    const auto upper = std::isfinite(segments.back().upper_mass_kg) ? EqmomUpperBoundaryPolicy::FiniteOutletRequired
+                                                                    : EqmomUpperBoundaryPolicy::Unbounded;
+    return {std::make_shared<const EqmomPopulationSchema>(catalog, catalog->fingerprint(), family,
+                LowMachMixtureSolver::PhaseRoleDescriptor{LowMachMixtureSolver::PhaseRole::DispersedGas, family},
+                mass_scale, std::vector<EqmomMassFraction>{{47, mass_fraction[0]}, {48, mass_fraction[1]}},
+                std::move(segments), lower, upper),
+        make_ideal_gas_mixture(catalog, {{cv, t0, u0}, {cv, t0, u0}}, {250., 400., 50000., 150000.},
+            EnergyConvention::IncludesFormationEnergy, gas_constant),
+        {}, {}, {}};
+}
+
+EqmomSolverBinding make_binding(bool mixed = false)
+{
     const EqmomSegmentSpec first =
         mixed ? EqmomSegmentSpec{0., 2. * mass_scale, EqmomKernelKind::Beta, 2, 3, 1,
                     EqmomCoordinateKind::CubeRootPhysicalMass}
               : EqmomSegmentSpec{.5 * mass_scale, 2. * mass_scale, EqmomKernelKind::Beta, 1, 3, 1};
-    return {
-        std::make_shared<const EqmomPopulationSchema>(catalog, catalog->fingerprint(), family,
-            LowMachMixtureSolver::PhaseRoleDescriptor{LowMachMixtureSolver::PhaseRole::DispersedGas, family},
-            mass_scale, std::vector<EqmomMassFraction>{{47, mass_fraction[0]}, {48, mass_fraction[1]}},
-            std::vector<EqmomSegmentSpec>{first, {2. * mass_scale, 10. * mass_scale, EqmomKernelKind::Beta, 1, 3, 2}},
-            mixed ? EqmomLowerBoundaryPolicy::OpenZero : EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum,
-            EqmomUpperBoundaryPolicy::FiniteOutletRequired),
-        make_ideal_gas_mixture(catalog, {{cv, t0, u0}, {cv, t0, u0}}, {250., 400., 50000., 150000.},
-            EnergyConvention::IncludesFormationEnergy, gas_constant),
-        {}, {}, {}};
+    return make_binding({first, {2. * mass_scale, 10. * mass_scale, EqmomKernelKind::Beta, 1, 3, 2}});
 }
 
 std::shared_ptr<EqmomMesh> make_mesh()
@@ -442,6 +448,122 @@ TEST(LowMachEqmomPlanarAlgebraicSlip, MixedCoordinateCapEscapeUsesPhysicalSample
     near(vessel.sum(local_kg), expected_kg, expected_kg, slip_tolerance);
     const auto report = report_eqmom_state(*vessel.mesh, result.advance.state);
     near(report.moment_mass_kg + expected_kg, layers * initial_kg, layers * initial_kg);
+}
+
+TEST(LowMachEqmomPlanarAlgebraicSlip, OverlapBandsKeepTheirLabelsThroughMovingCapEscape)
+{
+    Vessel vessel;
+    constexpr auto cubic = EqmomCoordinateKind::CubeRootPhysicalMass;
+    vessel.state.binding = make_binding(
+        make_eqmom_overlapping_segments(EqmomSegmentSpec{0., 8. * mass_scale, EqmomKernelKind::Beta, 2, 3, 1, cubic},
+            EqmomSegmentSpec{8. * mass_scale, std::numeric_limits<double>::infinity(), EqmomKernelKind::ShiftedGamma, 2,
+                3, 2, cubic}));
+    const auto& schema = *vessel.state.binding.schema;
+    ASSERT_TRUE(schema.has_overlap());
+
+    // Both radii lie in the common root-mass band [1.5, 2]. The smaller
+    // stock is labeled Beta and the larger Gamma, despite both assigning
+    // to Beta when unlabeled. The physical drag law sorts them by size.
+    constexpr std::array roots{1.75, 1.9375}, local{roots[0] / 2, roots[1] - 1.5};
+    constexpr std::array weights{low_stock * count[0], low_stock * count[1]};
+    std::array<double, 2> radii{}, kg{};
+    double cell_volume = 0., cell_mass = 0.;
+    EqmomExpandedMoments initial{std::vector<double>(schema.total_moment_width())};
+    for (std::size_t r = 0; r < roots.size(); ++r)
+    {
+        radii[r] = radius.front() * roots[r];
+        const double volume = sphere_volume(radii[r]);
+        kg[r] = rho_g * volume;
+        EXPECT_TRUE(schema.segment_supports_mass(0, kg[r]));
+        EXPECT_TRUE(schema.segment_supports_mass(1, kg[r]));
+        EXPECT_EQ(schema.owning_segment(kg[r]), 0u);
+        cell_volume += weights[r] * volume;
+        cell_mass += weights[r] * kg[r];
+        double term = weights[r];
+        for (double& order : initial.segment(schema, r))
+        {
+            order = term;
+            term *= local[r];
+        }
+    }
+    const std::array moles{cell_mass * mass_fraction[0] / molar_mass[0], cell_mass * mass_fraction[1] / molar_mass[1]};
+    const double cell_count = weights[0] + weights[1], cell_energy = (moles[0] + moles[1]) * u0;
+    const auto shape = eqmom_pack_moments(schema, cell_count, moles, initial);
+    for (auto& cell : vessel.state.cells)
+    {
+        cell.number = cell_count;
+        cell.species_moles.assign(moles.begin(), moles.end());
+        cell.shape = shape;
+        cell.internal_energy_J = cell_energy;
+        cell.advected_material_volume_m3 = cell_volume;
+    }
+
+    constexpr auto model = Model::SchillerNaumann;
+    constexpr auto hindrance = RzMode::RelativeVelocity;
+    const std::array speed{hindered_speed(model, radii[0], cell_volume / depth, hindrance),
+        hindered_speed(model, radii[1], cell_volume / depth, hindrance)};
+    const std::array escaped{dt * speed[0] / depth * weights[0], dt * speed[1] / depth * weights[1]};
+    const double expected_kg = kg[0] * escaped[0] + kg[1] * escaped[1];
+    EXPECT_GT(escaped[1] / weights[1], escaped[0] / weights[0]);
+    EXPECT_GT(escaped[0], 0.);
+
+    constexpr double pressure = .98 * p0;
+    vessel.flux(first_surface);
+    const auto result = vessel.advance(first_surface, pressure, vessel.kinetic(model, hindrance));
+    const auto& advance = result.advance;
+    EXPECT_EQ(vessel.sum(static_cast<int>(result.top_face_rows.size())), 1);
+    EXPECT_EQ(advance.euler_stages, 1u);
+    near(vessel.motion.snapshot().surface_elevation(), first_surface, first_surface);
+    double owned_escape_kg = 0.;
+    for (const auto row : result.top_face_rows)
+    {
+        const auto& face = advance.owned_faces.at(row);
+        EXPECT_EQ(face.backward.mass_kg, 0.);
+        const auto& packet = face.forward;
+        near(packet.mass_kg, expected_kg, expected_kg, slip_tolerance);
+        near(packet.material_volume_m3, expected_kg / rho_g, expected_kg / rho_g, slip_tolerance);
+        near(
+            packet.internal_energy_J, expected_kg * moles_per_kg * u0, expected_kg * moles_per_kg * u0, slip_tolerance);
+        for (std::size_t s = 0; s < moles.size(); ++s)
+            near(packet.species_moles.at(s), expected_kg * mass_fraction[s] / molar_mass[s],
+                expected_kg * mass_fraction[s] / molar_mass[s], slip_tolerance);
+        for (std::size_t r = 0; r < roots.size(); ++r)
+        {
+            double expected = escaped[r];
+            for (double order : packet.moments.segment(schema, r))
+            {
+                near(order, expected, expected, slip_tolerance);
+                expected *= local[r];
+            }
+        }
+        const double drift = escaped[0] * kg[0] * speed[0] + escaped[1] * kg[1] * speed[1];
+        near(packet.drift_momentum[2], drift, drift, slip_tolerance);
+        owned_escape_kg += packet.mass_kg;
+    }
+
+    const double escaped_kg = vessel.sum(owned_escape_kg);
+    const auto after = report_eqmom_state(*vessel.mesh, advance.state);
+    near(after.mass_kg + escaped_kg, layers * cell_mass, layers * cell_mass);
+    for (std::size_t s = 0; s < moles.size(); ++s)
+        near(after.species_moles[s] + escaped_kg * mass_fraction[s] / molar_mass[s], layers * moles[s],
+            layers * moles[s]);
+    for (std::size_t r = 0; r < roots.size(); ++r)
+    {
+        near(after.segments[r].mass_kg, (layers * weights[r] - escaped[r]) * kg[r], layers * weights[r] * kg[r],
+            slip_tolerance);
+        double expected = layers * weights[r] - escaped[r];
+        for (double order : after.segments[r].moments)
+        {
+            near(order, expected, expected, slip_tolerance);
+            expected *= local[r];
+        }
+    }
+    near(after.number + escaped[0] + escaped[1], layers * cell_count, layers * cell_count, slip_tolerance);
+    const double work =
+        vessel.sum(std::accumulate(advance.mechanical_work_J.begin(), advance.mechanical_work_J.end(), 0.));
+    near(work, -pressure * (after.eos_volume_m3 - after.advected_material_volume_m3), p0 * layers * cell_volume);
+    near(after.internal_energy_J + escaped_kg * moles_per_kg * u0 - work, layers * cell_energy, layers * cell_energy);
+    near(after.advected_material_volume_m3 + escaped_kg / rho_g, layers * cell_volume, layers * cell_volume);
 }
 
 TEST(LowMachEqmomPlanarAlgebraicSlip, KineticMovingEscapeResolvesDragAndHindranceBySize)
