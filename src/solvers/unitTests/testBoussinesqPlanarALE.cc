@@ -4663,7 +4663,7 @@ TEST(BoussinesqSpeciesPlanarALETest, EqmomRefinedSourceGridSurvivesCorrectorRepl
     coupling.accept_coupling_checkpoint(checkpoint);
 }
 
-TEST(BoussinesqSpeciesPlanarALETest, EqmomOverlapHeatedCapEscapePreparedParityAndRollback)
+void check_eqmom_overlap_heated_cap_escape(SimpleFluid::Reacting::EqmomInversionVersion inversion)
 {
     namespace M = SimpleFluid::Testing::ReactingMixture;
     namespace R = SimpleFluid::Reacting;
@@ -4699,7 +4699,8 @@ TEST(BoussinesqSpeciesPlanarALETest, EqmomOverlapHeatedCapEscapePreparedParityAn
         "micro", Flow::PhaseRoleDescriptor{Flow::PhaseRole::DispersedGas, "micro"}, cut, std::move(fractions),
         R::make_eqmom_overlapping_segments({0., cut, R::EqmomKernelKind::Beta, 2, 4, 0, cubic},
             {cut, std::numeric_limits<double>::infinity(), R::EqmomKernelKind::ShiftedGamma, 2, 4, 1, cubic}, .75),
-        R::EqmomLowerBoundaryPolicy::OpenZero, R::EqmomUpperBoundaryPolicy::Unbounded);
+        R::EqmomLowerBoundaryPolicy::OpenZero, R::EqmomUpperBoundaryPolicy::Unbounded,
+        R::EqmomClosureVersions{.inversion = inversion});
     const auto& schema = *model->schema;
     ASSERT_TRUE(schema.has_overlap());
     const auto& catalog = schema.catalog();
@@ -4788,8 +4789,12 @@ TEST(BoussinesqSpeciesPlanarALETest, EqmomOverlapHeatedCapEscapePreparedParityAn
             const auto expanded = R::eqmom_unpack_moments(schema, number, moles, gas.eqmom_shapes()[c]);
             for (std::size_t segment = 0; segment < label.size(); ++segment)
             {
+                const auto block = expanded.segment(schema, segment);
+                if (inversion == R::EqmomInversionVersion::StrictCentered)
+                    EXPECT_EQ(R::invert_eqmom_segment(schema, segment, block).status,
+                        label[segment] == 0. ? R::EqmomInversionStatus::Empty : R::EqmomInversionStatus::Dirac);
                 double expected = number * label[segment];
-                for (const double moment : expanded.segment(schema, segment))
+                for (const double moment : block)
                 {
                     if (expected == 0.)
                         EXPECT_EQ(moment, 0.);
@@ -4989,6 +4994,16 @@ TEST(BoussinesqSpeciesPlanarALETest, EqmomOverlapHeatedCapEscapePreparedParityAn
     EXPECT_EQ(gas.species_event_receipt().interval_end, accepted.interval_end);
     EXPECT_GT(gas.species_event_receipt().publication_nonce, accepted.publication_nonce);
     threaded.coupling->accept_coupling_checkpoint(checkpoint);
+}
+
+TEST(BoussinesqSpeciesPlanarALETest, EqmomOverlapHeatedCapEscapePreparedParityAndRollback)
+{
+    check_eqmom_overlap_heated_cap_escape(SimpleFluid::Reacting::EqmomInversionVersion::LegacyContinuation);
+}
+
+TEST(BoussinesqSpeciesPlanarALETest, EqmomOverlapHeatedCapEscapeStrictCenteredPreparedParityAndRollback)
+{
+    check_eqmom_overlap_heated_cap_escape(SimpleFluid::Reacting::EqmomInversionVersion::StrictCentered);
 }
 
 } // namespace

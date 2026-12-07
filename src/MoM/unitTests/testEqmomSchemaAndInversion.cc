@@ -1104,6 +1104,66 @@ TEST(EqmomCenteredInversionTest, DegenerateAtomsRejectRawErrorsAbove128Epsilon)
     }
 }
 
+TEST(EqmomCenteredInversionTest, TransportedGammaAtomsCertifyBeforeAndAfterCompactRecovery)
+{
+    constexpr auto coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
+    const auto gamma = conditioning_schema(Kernel::ShiftedGamma, coordinate, .75, 2, centered_versions);
+    const auto beta_schema = conditioning_schema(Kernel::Beta, coordinate, 0., 2, centered_versions);
+    // Kinetic ALE perturbed the raw orders. Compact recovery then moved M3 by six ULPs.
+    const std::array packed{0x1.f33334e901ddap+12, 0x1.766667aec1662p+12, 0x1.18cccdc3110cap+12,
+        0x1.a53334a499928p+11, 0x1.3be6677b732e1p+11};
+    auto prepack = packed;
+    prepack[3] = 0x1.a53334a49992ep+11;
+    ASSERT_GT(Rational(packed[0]) * Rational(packed[2]), Rational(packed[1]) * Rational(packed[1]));
+    for (const auto& raw : {packed, prepack})
+    {
+        SCOPED_TRACE(raw[3] == packed[3] ? "post-pack" : "pre-pack");
+        const auto fit = invert_eqmom_segment(gamma, 0, raw);
+        ASSERT_EQ(fit.status, Status::Dirac);
+        ASSERT_EQ(fit.active_components, 1u);
+        EXPECT_EQ(fit.components[0].weight, raw[0]);
+        expect_relative(fit.components[0].local_mean, raw[1] / raw[0]);
+        EXPECT_EQ(fit.components[0].width, 0.);
+        expect_certificate(fit, raw.size());
+        for (const double error : fit.relative_moment_errors)
+            EXPECT_LE(error, 128 * epsilon);
+        const auto rule = build_eqmom_quadrature(gamma, {{raw.begin(), raw.end()}}, {{fit}});
+        ASSERT_EQ(rule.points.size(), 1u);
+        EXPECT_TRUE(rule.points[0].is_dirac);
+        EXPECT_EQ(rule.points[0].weight, raw[0]);
+    }
+    EXPECT_EQ(invert_eqmom_segment(beta_schema, 0, packed).status, Status::SupportViolation);
+}
+
+TEST(EqmomCenteredInversionTest, NearAtomPositiveVariancePreservesAResolvedKernel)
+{
+    constexpr double mean = .5, width = 0x1.8p-52;
+    const auto schema = conditioning_schema(Kernel::ShiftedGamma, EqmomCoordinateKind::PhysicalMass, 0., 1,
+        centered_versions);
+    const auto exact = exact_kernel(Kernel::ShiftedGamma, 1., mean, width);
+    const std::array raw{1., mean, exact[2].convert_to<double>()};
+    // The three-order block has resolved variance inside the fallback's rounding allowance.
+    EXPECT_EQ(raw[2] - mean * mean, 3 * 0x1p-54);
+    const auto fit = invert_eqmom_segment(schema, 0, raw);
+    ASSERT_EQ(fit.status, Status::OneKernel);
+    expect_certificate(fit, raw.size());
+    expect_relative(fit.components[0].width, width);
+}
+
+TEST(EqmomCenteredInversionTest, NearAtomRejectsExcessRawErrorAndResolvedNegativeVariance)
+{
+    const auto schema = conditioning_schema(Kernel::ShiftedGamma, EqmomCoordinateKind::PhysicalMass, 0., 2,
+        centered_versions);
+    constexpr double mean = .5, second = mean * mean, third = mean * second, fourth = mean * third;
+    constexpr double variance = 3 * 0x1p-54;
+    const std::array positive{1., mean, second + variance, third * (1 + 192 * epsilon), fourth};
+    const auto status = invert_eqmom_segment(schema, 0, positive).status;
+    EXPECT_TRUE(status == Status::InconsistentRank || status == Status::IllConditioned) << static_cast<int>(status);
+
+    const std::array negative{1., mean, second - variance, third, fourth};
+    EXPECT_EQ(invert_eqmom_segment(schema, 0, negative).status, Status::InconsistentRank);
+}
+
 using ReductionReason = EqmomBetaReductionReason;
 constexpr auto reduction_band = EqmomBetaReductionPolicy::qualification();
 
@@ -2276,6 +2336,7 @@ TEST(EqmomCubeRootKernelTest, RejectsUnsupportedLayoutAndInvalidOrUnresolvedWidt
     const auto centered = eqmom_test::with_coordinates(bounded, kinds, centered_versions);
     EXPECT_EQ(invert_eqmom_segment(centered, 0, tangent).status, Status::IllConditioned);
     const auto nearly_merged = analytical_moments(Kernel::Beta, {{.5, .5 - 0x1p-25}, {.5, .5 + 0x1p-25}}, 0.);
+    // All orders are close to a Dirac, but the variance exceeds the perturbed-atom rounding allowance.
     EXPECT_EQ(invert_eqmom_segment(bounded, 0, nearly_merged).status, Status::IllConditioned);
     EXPECT_EQ(invert_eqmom_segment(centered, 0, nearly_merged).status, Status::IllConditioned);
 }
