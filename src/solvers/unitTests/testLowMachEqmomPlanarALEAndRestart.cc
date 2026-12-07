@@ -1,5 +1,6 @@
 #include "solvers/unitTests/EqmomRestartV12Fixture.hh"
 /** Independent public-ABI oracles for planar EQMOM, portable state, and collective reporting. */
+#include "MoM/EqmomPopulationEvents.hh"
 #include "geometry/mesh/MultiRegionMesh.hh"
 #include "solvers/LowMachEqmom.hh"
 #include "solvers/unitTests/EqmomV3HandoffFixtures.hh"
@@ -1739,6 +1740,379 @@ TEST(LowMachEqmomPlanarALEAndRestartTest, V13RejectsBothInversionPolicyMismatche
 }
 
 std::vector<std::byte> archive_without_local_epoch(std::vector<std::byte> bytes);
+
+std::vector<EqmomSegmentSpec> overlap_piston_segments()
+{
+    std::vector segments{beta(0., 1., 2, 4), beta(1., 8., 2, 4), gamma(8.)};
+    for (auto& segment : segments)
+    {
+        segment.coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
+        segment.primary_nodes = 2;
+    }
+    return make_eqmom_overlapping_segments(std::move(segments), {.75, .75});
+}
+
+std::pair<double, double> ideal_piston_endpoint(double pressure, double temperature, double height_ratio)
+{
+    // For V_new = ratio * V_adv, solve n cv dT = -p_new dV with p_new V_new = n T_new.
+    const double next_pressure = pressure * cv / ((cv + 1.) * height_ratio - 1.);
+    return {next_pressure, temperature * height_ratio * next_pressure / pressure};
+}
+
+void check_overlap_piston_gcl(const EqmomMesh& mesh, const EqmomPlanarMotion& motion, double old_volume, double volume)
+{
+    EXPECT_EQ(motion.diagnostics().maximum_absolute_gcl_residual, 0.);
+    for (std::size_t c = 0; c < mesh.num_owned_cells(); ++c)
+    {
+        const auto cell = static_cast<LO>(c);
+        EXPECT_EQ(motion.old_cell_volumes()[c], old_volume);
+        EXPECT_EQ(mesh.cell_volume(cell), volume);
+        Sum swept;
+        for (const auto face : mesh.faces(cell))
+            swept += (mesh.owner_cell(face) == cell ? 1. : -1.) * motion.face_mesh_fluxes()[face];
+        EXPECT_EQ(dt * swept.value(), volume - old_volume);
+    }
+}
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, OverlapPistonMovesConservativelyAndRestartsBitwise)
+{
+    constexpr double expansion = 1.125, compression = .875, relative_flux = .0625;
+    constexpr std::array<std::size_t, 5> labels{0, 1, 1, 2, 2};
+    constexpr std::array roots{.90625, .90625, 1.6875, 1.6875, 16.};
+    constexpr std::array local{.90625, .125, .75, .1875, 14.5};
+    // Both overlap bands start with different weights at the same physical mass.
+    // The last atom resolves the omitted cubic kg stock.
+    constexpr std::array counts{.25, .0625, .125, .03125, 0x1p-12};
+    for (const auto scheme : planar_schemes)
+        for (const int cells : {2, 1})
+        {
+            SCOPED_TRACE(static_cast<int>(scheme));
+            SCOPED_TRACE(cells);
+            const ArrReal edges = cells == 1 ? ArrReal{0., 1.} : ArrReal{0., 1., 2.};
+            Fixture live(edges, false), resumed(edges, false);
+            check_ranks(*live.mesh, cells);
+            live.state.binding = binding(live.species_catalog, false, overlap_piston_segments());
+            resumed.state.binding = binding(resumed.species_catalog, false, overlap_piston_segments());
+            const auto& schema = *live.state.binding.schema;
+            ASSERT_TRUE(schema.join_has_overlap(0));
+            ASSERT_TRUE(schema.join_has_overlap(1));
+            EqmomExpandedMoments expected{std::vector<double>(schema.total_moment_width())};
+            std::array<double, 3> mass{};
+            for (std::size_t i = 0; i < roots.size(); ++i)
+            {
+                mass[labels[i]] += counts[i] * roots[i] * roots[i] * roots[i];
+                double value = counts[i];
+                for (double& order : expected.segment(schema, labels[i]))
+                {
+                    order += value;
+                    value *= local[i];
+                }
+            }
+            EqmomSolverCell initial;
+            initial.number = std::accumulate(counts.begin(), counts.end(), 0.);
+            const double cell_mass = std::accumulate(mass.begin(), mass.end(), 0.);
+            initial.species_moles = {cell_mass};
+            initial.shape = eqmom_pack_moments(schema, initial.number, initial.species_moles, expected);
+            initial.internal_energy_J = cell_mass * e0;
+            initial.advected_material_volume_m3 = cell_mass * t0 / p0;
+            initial.carrier_pressure_pa = p0;
+            initial.temperature_seed_K = t0;
+            std::ranges::fill(live.state.cells, initial);
+
+            const double original_height = static_cast<double>(cells);
+            const double expanded_height = expansion * original_height,
+                         compressed_height = compression * original_height;
+            const auto [p1, t1] = ideal_piston_endpoint(p0, t0, expansion);
+            const auto [p2, t2] = ideal_piston_endpoint(p1, t1, compression / expansion);
+            const auto format = restart_binding(scheme, true);
+            EqmomPlanarMotion original_motion(live.mesh), resumed_motion(resumed.mesh);
+            const auto check = [&](const Fixture& fixture, const EqmomPlanarMotion& motion,
+                                   const EqmomAdvancementResult& result, double old_volume, double new_volume,
+                                   double old_pressure, double old_temperature, double pressure, double temperature)
+            {
+                const auto& mesh = *fixture.mesh;
+                check_overlap_piston_gcl(mesh, motion, old_volume, new_volume);
+                EXPECT_FALSE(motion.has_active_trial());
+                EXPECT_EQ(motion.snapshot().surface_elevation(), new_volume * cells);
+                int local_packets = 0;
+                for (const auto& face : result.owned_faces)
+                    for (const auto* packet : {&face.forward, &face.backward})
+                        if (packet->mass_kg > 0)
+                        {
+                            ++local_packets;
+                            const double scale = packet->mass_kg / cell_mass;
+                            EXPECT_EQ(packet->moments.moments.size(), expected.moments.size());
+                            near(packet->species_moles.front(), packet->mass_kg, packet->mass_kg);
+                            near(packet->internal_energy_J, packet->mass_kg * (e0 + cv * (old_temperature - t0)),
+                                cell_mass * cv * t0);
+                            for (std::size_t k = 0;
+                                k < std::min(packet->moments.moments.size(), expected.moments.size()); ++k)
+                                near(packet->moments.moments[k], scale * expected.moments[k], expected.moments[k]);
+                        }
+                EXPECT_EQ(reduce(mesh, Teuchos::REDUCE_SUM, local_packets), cells - 1);
+                EXPECT_EQ(result.mechanical_work_J.size(), result.state.cells.size());
+                for (std::size_t c = 0; c < result.state.cells.size(); ++c)
+                {
+                    const auto& cell = result.state.cells[c];
+                    const double native = cell.species_moles.front();
+                    const double scale = native / cell_mass;
+                    const double advected = native * old_temperature / old_pressure;
+                    const double final_volume = native * temperature / pressure;
+                    near(cell.number, scale * initial.number, initial.number);
+                    near(cell.advected_material_volume_m3, advected, advected);
+                    near(cell.temperature_seed_K, temperature, t0);
+                    near(cell.internal_energy_J, native * (e0 + cv * (temperature - t0)), cell_mass * cv * t0);
+                    if (c < result.mechanical_work_J.size())
+                        near(result.mechanical_work_J[c], -pressure * (final_volume - advected), p0 * advected);
+                    const auto orders = expanded(result.state, cell);
+                    EXPECT_EQ(orders.size(), expected.moments.size());
+                    for (std::size_t k = 0; k < std::min(orders.size(), expected.moments.size()); ++k)
+                        near(orders[k], scale * expected.moments[k], expected.moments[k]);
+                }
+                const auto report = report_eqmom_state(mesh, result.state);
+                near(report.number, cells * initial.number, initial.number);
+                near(report.mass_kg, cells * cell_mass, cell_mass);
+                near(report.moment_mass_kg, cells * cell_mass, cell_mass);
+                near(report.internal_energy_J, cells * cell_mass * (e0 + cv * (temperature - t0)), cell_mass * cv * t0);
+                near(report.eos_volume_m3, cells * cell_mass * temperature / pressure,
+                    initial.advected_material_volume_m3);
+                ASSERT_EQ(report.segments.size(), mass.size());
+                for (std::size_t label = 0; label < mass.size(); ++label)
+                    near(report.segments[label].mass_kg, cells * mass[label], mass[label]);
+            };
+
+            const std::vector<double> expansion_pressure(live.state.cells.size(), p1);
+            live.flux(original_height, expanded_height, relative_flux);
+            auto first = advance_eqmom_planar_ale(live.carrier, live.state, original_motion, expanded_height, dt,
+                {.scheme = scheme, .planar_carrier_pressures_pa = expansion_pressure});
+            check(live, original_motion, first, 1., expansion, p0, t0, p1, t1);
+            live.state = first.state;
+            const auto saved = serialize_eqmom_restart(*live.mesh, live.state, format, &original_motion);
+            restore_eqmom_restart(*resumed.mesh, saved, resumed.state, format, &resumed_motion);
+            EXPECT_EQ(serialize_eqmom_restart(*resumed.mesh, resumed.state, format, &resumed_motion), saved);
+
+            live.flux(expanded_height, compressed_height, -relative_flux);
+            resumed.flux(expanded_height, compressed_height, -relative_flux);
+            const std::vector<double> compression_pressure(live.state.cells.size(), p2);
+            const auto receipts = step_receipt_bytes(first);
+            const auto check_failed_pressure = [&](Fixture& fixture, EqmomPlanarMotion& motion)
+            {
+                std::vector invalid_pressure(fixture.state.cells.size(), p2);
+                const auto& mesh = *fixture.mesh;
+                const auto& comm = *mesh.owned_cell_map()->getComm();
+                const bool corrupt = comm.getRank() == 0 && !invalid_pressure.empty();
+                if (corrupt)
+                    invalid_pressure.front() = 2 * fixture.state.binding.gas->bounds().maximum_pressure;
+                EXPECT_EQ(reduce(mesh, Teuchos::REDUCE_SUM, static_cast<int>(corrupt)), 1);
+                const auto stamp = geometry_stamp(mesh, motion);
+                try
+                {
+                    (void) advance_eqmom_planar_ale(fixture.carrier, fixture.state, motion, compressed_height, dt,
+                        {.scheme = scheme, .planar_carrier_pressures_pa = invalid_pressure});
+                    ADD_FAILURE() << "Accepted an out-of-range pressure during overlap piston work.";
+                }
+                catch (const std::exception& error)
+                {
+                    const std::string_view context =
+                        corrupt ? "could not locate a feasible temperature" : "pressure work and publication";
+                    EXPECT_NE(std::string_view{error.what()}.find(context), std::string_view::npos) << error.what();
+                }
+                EXPECT_EQ(geometry_stamp(mesh, motion), stamp);
+                EXPECT_EQ(serialize_eqmom_restart(mesh, fixture.state, format, &motion), saved);
+            };
+            // Apply the same trial history on both meshes. Rollback restores the
+            // accepted geometry, but consumes a local trial epoch on each mesh.
+            check_failed_pressure(live, original_motion);
+            check_failed_pressure(resumed, resumed_motion);
+            EXPECT_EQ(step_receipt_bytes(first), receipts);
+
+            const auto uninterrupted = advance_eqmom_planar_ale(live.carrier, live.state, original_motion,
+                compressed_height, dt, {.scheme = scheme, .planar_carrier_pressures_pa = compression_pressure});
+            const std::vector<double> resumed_pressure(resumed.state.cells.size(), p2);
+            const auto continued = advance_eqmom_planar_ale(resumed.carrier, resumed.state, resumed_motion,
+                compressed_height, dt, {.scheme = scheme, .planar_carrier_pressures_pa = resumed_pressure});
+            check(resumed, resumed_motion, continued, expansion, compression, p1, t1, p2, t2);
+            EXPECT_EQ(step_receipt_bytes(uninterrupted), step_receipt_bytes(continued));
+            EXPECT_EQ(serialize_eqmom_restart(*resumed.mesh, continued.state, format, &resumed_motion),
+                serialize_eqmom_restart(*live.mesh, uninterrupted.state, format, &original_motion));
+        }
+}
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, ApplicationFilmHandoffCrossesBothWaysDuringMovingPistonCycle)
+{
+    constexpr double expanded_height = 1.125, compressed_height = .875;
+    constexpr double moving_count = .125, anchor_count = 0x1p-12, anchor_kg = 4096., liquid_stock = 64.;
+    constexpr double small = .875 * .875 * .875, large = 1.75 * 1.75 * 1.75;
+    constexpr double original_kg = moving_count * small + anchor_count * anchor_kg;
+    constexpr std::array crossing_mass{8049. / 10240., 5839. / 1280.};
+    constexpr auto scheme = Scheme::KineticEuler;
+    const auto film_catalog = std::make_shared<const SpeciesCatalog>(std::vector<SpeciesDefinition>{
+        {species, "G", 1., {{"G", 1.}}, {SpeciesPhase::Dispersed, SpeciesPhase::Dissolved}}});
+    Fixture live({0., 1.}, false), resumed({0., 1.}, false);
+    check_ranks(*live.mesh, 1);
+    for (auto* fixture : {&live, &resumed})
+        fixture->state.binding = binding(film_catalog, false, overlap_piston_segments());
+    const auto& schema = *live.state.binding.schema;
+    ASSERT_TRUE(schema.has_overlap());
+    const std::array pivots{QbmmAtom{moving_count, small}, QbmmAtom{anchor_count, anchor_kg}};
+    for (auto& cell : live.state.cells)
+    {
+        cell = {};
+        cell.species_moles = {original_kg};
+        cell.number = moving_count + anchor_count;
+        cell.shape = eqmom_migrate_mass_pivots(schema, cell.number, cell.species_moles, pivots);
+        cell.internal_energy_J = original_kg * e0;
+        cell.advected_material_volume_m3 = original_kg * t0 / p0;
+        cell.temperature_seed_K = t0;
+        cell.carrier_pressure_pa = p0;
+    }
+    struct Counterpart
+    {
+        double dissolved_moles = liquid_stock;
+        double enthalpy_J = 0.;
+        double resize_work_J = 0.;
+        bool operator==(const Counterpart&) const = default;
+    };
+    std::vector<Counterpart> liquid(live.state.cells.size()), restored_liquid;
+    const auto format = restart_binding(scheme, true);
+    EqmomPlanarMotion live_motion(live.mesh), resumed_motion(resumed.mesh);
+
+    // The application supplies frozen dissolved stock to the public MoM stage
+    // and passes its accepted gas endpoint to the standalone planar transport.
+    const auto advance = [&](Fixture& fixture, EqmomPlanarMotion& motion, std::vector<Counterpart>& counter,
+                             double from_height, double to_height, double previous_pressure,
+                             double previous_temperature, bool growth)
+    {
+        const auto [pressure, temperature] =
+            ideal_piston_endpoint(previous_pressure, previous_temperature, to_height / from_height);
+        auto trial_state = fixture.state;
+        auto trial_counter = counter;
+        bool source_accepted = true;
+        std::string source_failure;
+        for (std::size_t c = 0; c < trial_state.cells.size(); ++c)
+        {
+            auto& cell = trial_state.cells[c];
+            auto& counterpart = trial_counter[c];
+            const auto& gas_schema = *trial_state.binding.schema;
+            CellSpeciesState stocks(gas_schema.catalog());
+            stocks.dispersedPopulations = {{gas_schema.population(), cell.species_moles}};
+            stocks.set_amount(gas_schema.catalog(), species, SpeciesPhase::Dissolved, counterpart.dissolved_moles);
+            EqmomEventBatch batch;
+            batch.family_fingerprint = gas_schema.fingerprint();
+            batch.step_id = trial_state.step + 1;
+            batch.start_time_s = trial_state.time_s;
+            batch.duration_s = dt;
+            batch.bulk_volume_m3 = from_height;
+            const double displacement = growth ? large - small : small - large;
+            const double equilibrium = counterpart.dissolved_moles - (1. + moving_count) * displacement;
+            batch.film = EqmomImplicitFilm{species, 1., [equilibrium](const EqmomSecondaryPoint& node, std::uint32_t)
+                { return EqmomFilmValues{node.physical_mass_kg < 32. ? 1. / dt : 0., 1., equilibrium}; }};
+            const auto source = advance_eqmom_population(gas_schema, stocks, {cell.number, cell.shape}, batch);
+            if (!source.accepted())
+            {
+                source_accepted = false;
+                source_failure = source.diagnostic;
+                break;
+            }
+            const auto& endpoint = *source.endpoint;
+            const double after_kg = growth ? moving_count * large + anchor_count * anchor_kg : original_kg;
+            const double original_native = cell.species_moles.front();
+            const double native = endpoint.species.dispersedPopulations.front().amounts.front();
+            const double change = native - original_native;
+            near(native, after_kg, after_kg);
+            near(change, moving_count * displacement, std::abs(moving_count * displacement));
+            const double before_dissolved = counterpart.dissolved_moles;
+            counterpart.dissolved_moles =
+                endpoint.species.amount(gas_schema.catalog(), species, SpeciesPhase::Dissolved);
+            near(counterpart.dissolved_moles, before_dissolved - moving_count * displacement, liquid_stock);
+            near(native + counterpart.dissolved_moles, original_kg + liquid_stock, liquid_stock);
+            EXPECT_EQ(source.crossings.size(), crossing_mass.size());
+            for (std::size_t join = 0; join < std::min(source.crossings.size(), crossing_mass.size()); ++join)
+            {
+                const auto& receipt = source.crossings[join];
+                const double transferred = growth && join == 0 ? moving_count : .5 * moving_count;
+                near(growth ? receipt.forward_count : receipt.backward_count, transferred, moving_count);
+                EXPECT_EQ(growth ? receipt.backward_count : receipt.forward_count, 0.);
+                const auto& kg = growth ? receipt.left_incidence : receipt.right_incidence;
+                EXPECT_EQ(kg.size(), 1u);
+                if (!kg.empty())
+                    near(kg.front(), transferred * crossing_mass[join], transferred * crossing_mass[join]);
+            }
+            near(endpoint.moments.segment(gas_schema, 0)[0], growth ? 0. : .5 * moving_count, moving_count);
+            near(endpoint.moments.segment(gas_schema, 1)[0], .5 * moving_count, moving_count);
+            near(endpoint.moments.segment(gas_schema, 2)[0], anchor_count + (growth ? .5 * moving_count : 0.),
+                moving_count);
+
+            // Account for the reference gas enthalpy and isothermal resize work
+            // in the application before the separate mechanical piston advance.
+            const double specific_energy = e0 + cv * (previous_temperature - t0);
+            const double enthalpy = change * (specific_energy + previous_temperature);
+            const double resize_volume = change * previous_temperature / previous_pressure;
+            const double energy_before = cell.internal_energy_J + counterpart.enthalpy_J + counterpart.resize_work_J;
+            counterpart.enthalpy_J -= enthalpy;
+            counterpart.resize_work_J += previous_pressure * resize_volume;
+            cell.internal_energy_J += enthalpy - previous_pressure * resize_volume;
+            near(cell.internal_energy_J, native * specific_energy, native * cv * t0);
+            near(cell.internal_energy_J + counterpart.enthalpy_J + counterpart.resize_work_J, energy_before,
+                original_kg * cv * t0);
+            cell.species_moles = endpoint.species.dispersedPopulations.front().amounts;
+            cell.number = endpoint.population.number;
+            cell.shape = endpoint.population.shape;
+            cell.advected_material_volume_m3 = native * previous_temperature / previous_pressure;
+        }
+        const int failed = reduce(*fixture.mesh, Teuchos::REDUCE_SUM, static_cast<int>(!source_accepted));
+        EXPECT_EQ(failed, 0) << source_failure;
+        if (failed)
+            return std::optional<EqmomAdvancementResult>{};
+
+        fixture.flux(from_height, to_height);
+        const std::vector<double> pressures(trial_state.cells.size(), pressure);
+        auto moved = advance_eqmom_planar_ale(fixture.carrier, trial_state, motion, to_height, dt,
+            {.scheme = scheme, .planar_carrier_pressures_pa = pressures});
+        check_overlap_piston_gcl(*fixture.mesh, motion, from_height, to_height);
+        for (const auto& face : moved.owned_faces)
+        {
+            EXPECT_EQ(face.forward.mass_kg, 0.);
+            EXPECT_EQ(face.backward.mass_kg, 0.);
+        }
+        for (std::size_t c = 0; c < trial_state.cells.size(); ++c)
+        {
+            const auto& cell = moved.state.cells[c];
+            const auto& handed_off = trial_state.cells[c];
+            const double n = handed_off.species_moles.front();
+            near(cell.number, handed_off.number, handed_off.number);
+            near(cell.species_moles.front(), n, n);
+            near(cell.temperature_seed_K, temperature, t0);
+            near(cell.internal_energy_J - handed_off.internal_energy_J,
+                -pressure * (n * temperature / pressure - handed_off.advected_material_volume_m3), n * cv * t0);
+            const auto before_moments = expanded(trial_state, handed_off), after_moments = expanded(moved.state, cell);
+            EXPECT_EQ(after_moments.size(), before_moments.size());
+            for (std::size_t k = 0; k < std::min(after_moments.size(), before_moments.size()); ++k)
+                near(after_moments[k], before_moments[k], before_moments[k]);
+        }
+        fixture.state = moved.state;
+        counter = std::move(trial_counter);
+        return std::optional{std::move(moved)};
+    };
+    ASSERT_TRUE(advance(live, live_motion, liquid, 1., expanded_height, p0, t0, true));
+    const auto checkpoint = serialize_eqmom_restart(*live.mesh, live.state, format, &live_motion);
+    const auto caller_checkpoint = liquid;
+    restore_eqmom_restart(*resumed.mesh, checkpoint, resumed.state, format, &resumed_motion);
+    restored_liquid = caller_checkpoint;
+    EXPECT_EQ(serialize_eqmom_restart(*resumed.mesh, resumed.state, format, &resumed_motion), checkpoint);
+
+    const auto [pressure, temperature] = ideal_piston_endpoint(p0, t0, expanded_height);
+    const auto uninterrupted =
+        advance(live, live_motion, liquid, expanded_height, compressed_height, pressure, temperature, false);
+    const auto continued = advance(
+        resumed, resumed_motion, restored_liquid, expanded_height, compressed_height, pressure, temperature, false);
+    ASSERT_TRUE(uninterrupted);
+    ASSERT_TRUE(continued);
+    EXPECT_EQ(liquid, restored_liquid);
+    EXPECT_EQ(step_receipt_bytes(*uninterrupted), step_receipt_bytes(*continued));
+    EXPECT_EQ(serialize_eqmom_restart(*live.mesh, live.state, format, &live_motion),
+        serialize_eqmom_restart(*resumed.mesh, resumed.state, format, &resumed_motion));
+}
 
 TEST(LowMachEqmomPlanarALEAndRestartTest, OverlapChainKeepsLabelsAcrossAdvectionAndV13Restart)
 {
