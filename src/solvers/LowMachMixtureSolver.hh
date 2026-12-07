@@ -80,6 +80,34 @@ public:
         return {schema.catalog().fingerprint(), schema.fingerprint(), schema.mass_scale_kg()};
     }
     using QbmmFamilyLayout = std::vector<std::optional<QbmmFamilyStamp>>;
+    enum class WallMomentumPolicy
+    {
+        LegacyInviscidSlip,
+        PhysicalViscousWalls
+    };
+    enum class ViscousStressForm
+    {
+        FullNewtonianDeviatoric, ///< Newtonian shear stress with zero bulk viscosity.
+        LaplacianOnly
+    };
+    enum class WallVelocityCondition
+    {
+        Slip,
+        NoSlip,
+        MovingCapNoSlip,
+        PrescribedTangentialWall
+    };
+    struct WallPatch
+    {
+        WallVelocityCondition condition = WallVelocityCondition::NoSlip;
+        Vector tangential_velocity{}; ///< Material wall velocity [m/s], excluding the cap's swept normal velocity.
+    };
+    struct WallMomentumOptions
+    {
+        WallMomentumPolicy policy = WallMomentumPolicy::LegacyInviscidSlip;
+        ViscousStressForm stress = ViscousStressForm::FullNewtonianDeviatoric;
+        std::map<std::string, WallPatch> patches;
+    };
     struct Options
     {
         PhaseThermalMode thermal_mode = PhaseThermalMode::Equilibrium;
@@ -109,6 +137,7 @@ public:
         std::vector<std::shared_ptr<const SurfaceTensionLaw>>
             qbmm_surface_tension_laws; ///< EOS-indexed when enabled, with one law per bound family.
         QbmmCapillaryEnergyBasis qbmm_capillary_energy_basis = QbmmCapillaryEnergyBasis::MechanicalGasInternalEnergy;
+        WallMomentumOptions wall_momentum;
     };
     struct QbmmKineticClosure
     {
@@ -432,6 +461,8 @@ public:
         Vector momentum_error{};
         Vector pressure_impulse{},
             external_impulse{}; ///< Global integrated mechanical-pressure/external momentum, kg m/s.
+        Vector wall_viscous_impulse{};         ///< Global viscous impulse from walls onto the fluid [kg m/s].
+        double moving_wall_viscous_work_J = 0; ///< Mechanical work of discrete viscous wall traction [J].
         std::vector<double> species_errors;
         std::vector<double> population_number_errors; ///< Per-phase global deltaN-sourceN, zero for bulk roles.
         double maximum_shape_transport_residual = 0;  ///< Per-H2/H3 physical face balance, normalized gate.

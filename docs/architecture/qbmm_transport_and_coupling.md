@@ -6,7 +6,8 @@ This contract governs spatial transport integrators, body forcing, coupled Fouri
 
 | Selection | Supported Scope | Explicitly Rejected |
 | --- | --- | --- |
-| **Native mesh & boundaries** | Closed, supported orthogonal native geometry with one carrier pressure and equilibrium temperature; prescribed fixed-topology planar ALE on Cartesian X/Y/Z, nonperiodic cylindrical axial Z sector, and `SemiStructuredXY_Z` axial Z (nonperiodic, zero mixture viscosity, native slip walls) | Nonorthogonal grids, open-reservoir face transport, general ALE/remap, AMR |
+| **Native mesh & boundaries** | Closed, supported orthogonal native geometry with one carrier pressure and equilibrium temperature; prescribed fixed-topology planar ALE on Cartesian X/Y/Z, nonperiodic cylindrical axial Z sector, and `SemiStructuredXY_Z` axial Z (closed topology, with zero mixture viscosity under the default slip policy) | Nonorthogonal grids, open-reservoir face transport, general ALE/remap, AMR |
+| **Physical carrier walls** | Opt-in `Options::wall_momentum` on orthogonal native geometry. Prescribed closed ALE admits nonnegative mixture viscosity with physical patch velocities and certified moving caps | Nonorthogonal transport geometry, oblique slip, open surface and bubble escape |
 | **Velocity & integrators** | `NativeImplicit` with `SharedCarrier` (default) or `SuppliedPhaseSlip`; `KineticEuler` + `NodeDependentSlip` on fixed/planar Cartesian and closed native/polygonal cylindrical vessels (axial cylindrical drift); `RealizableLinearSSPRK2` (`RealizabilityOnly` or `TvdMc`) with `SharedCarrier` or `SuppliedPhaseSlip` on fixed/planar Cartesian, native cylindrical, and cylindrical `SemiStructuredXY_Z`; carrier-grouped multi-RHS (`use_multi_rhs_transport`) or scalar opt-out for unbound phases | Independent phase momentum, steady assembly, BDF2, ordinary scalar high-order limiters |
 | **Gravity / acceleration** | Optional uniform SI `body_acceleration` (including explicit zero forcing) on fixed `NativeImplicit`, fixed Cartesian `KineticEuler`, fixed `RealizableLinearSSPRK2`, fixed cylindrical `KineticEuler` (axial), and forced planar ALE (`NativeImplicit`, `RealizableLinearSSPRK2` `SharedCarrier`, `KineticEuler` without pool conversion) | Supplied-slip `RealizableLinearSSPRK2` under gravity; forced moving `BulkGas` pool conversion |
 | **Family schema & sources** | One named fixed-composition family per dispersed gas phase; constructive birth, resize, disappearance, coalescence, breakup; `BulkGas` pool conversions under admitted modes; generic chemistry, face, and interphase stages on admitted unbound compartments | Variable composition, cross-family coalescence, unmigrated count-only state, selective/unpaired family material, legacy number laws touching bound families |
@@ -50,6 +51,13 @@ Explicit two-stage SSPRK(2,2) reconstruction over one-ring cell halos using bulk
 ## Prescribed Planar ALE and `BulkGas` Pool Coupling
 
 - **Prescribed Planar ALE:** Certified swept volume rates $w_f$ satisfy $D_c w = (V_c^{n+1} - V_c^n)/\Delta t$. Families advance on mesh-relative fluxes $\phi_p^{\mathrm{rel}} = \phi_c^{\mathrm{abs}} + \phi_p^{\mathrm{slip}} - w$ using accepted-old and trial-new storage (`RealizableLinearSSPRK2` and `KineticEuler` interpolate stage volumes, centroids, and face areas between accepted and trial geometries). Moving walls enforce $\phi_c^{\mathrm{abs}} = w$ with zero relative transport; continuity enforces the full relative target and charges $-p(W^{\mathrm{final}} - W^{\mathrm{adv}})$ once. Previews own their geometry certificates and restore accepted epochs, wall history, and absolute fluxes on rollback or rejection.
+- `PhysicalViscousWalls` adds the viscous wall impulse to
+  the carrier momentum ledger and reports wall mechanical work independently
+  of material pressure work. The pressure mobility, wall volume flux and
+  family transport laws retain their existing contracts. Portable discrete
+  QBMM continuation requires the same wall capability, stress form, patch
+  velocities and material provider identities. See the
+  [viscous wall and planar ALE contract](low_mach_viscous_wall_ale.md).
 - **`BulkGas` Pool Runtime:** `bulk_gas_conversion = true` with `Options::qbmm_bulk_gas_pool` admits `NativeImplicit` (`SharedCarrier` or `SuppliedPhaseSlip`) on fixed meshes (forced or unforced) and unforced planar ALE. Forced planar pools, `KineticEuler`, `RealizableLinearSSPRK2`, and capillarity reject pool conversion.
 
 ## Strict EQMOM Handoffs
