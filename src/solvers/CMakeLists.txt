@@ -19,6 +19,7 @@ set(SIMPLEFLUID_SOLVER_SOURCES
     details/LowMachEqmomKineticTransport.cc
     details/LowMachEqmomLinearTransport.cc
     details/LowMachPlanarALE.cc
+    details/LowMachViscousMomentum.cc
     details/LowMachQbmmConfiguration.cc
     details/LowMachQbmmExplicitTransport.cc
     details/LowMachQbmmKineticTransport.cc

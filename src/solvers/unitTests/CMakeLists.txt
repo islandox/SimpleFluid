@@ -106,6 +106,24 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       ${TEST_NAME}
       PROPERTIES LABELS "ale\\;reacting_gas\\;convergence\\;roundoff"
     )
+  elseif(TEST_NAME STREQUAL "testLowMachViscousWallALE")
+    simplefluid_discover_tests(${TEST_NAME}
+      PROPERTIES LABELS "low_mach\\;ale\\;viscous_wall" TIMEOUT 60
+        ENVIRONMENT "SIMPLEFLUID_VISCOUS_WALL_RANKS=1")
+    foreach(ranks IN ITEMS 2 4)
+      set(test "LowMachViscousWallALE_${ranks}procs")
+      if(ranks EQUAL 2)
+        set(wall_filter "Couette:LowMachViscousWallALE.VariableViscosityCrossShear:LowMachViscousWallALE.LateViscosityFailureRollsBack:LowMachViscousWallALE.RejectsInvalidPoliciesCollectively:LowMachViscousWallALE.PortableRestartBindsWallPolicy")
+      else()
+        set(wall_filter "ExpandingAndCompressingCap:LowMachViscousWallALE.LateViscosityFailureRollsBack:LowMachViscousWallALE.RejectsInvalidPoliciesCollectively:LowMachViscousWallALE.PortableRestartBindsWallPolicy")
+      endif()
+      simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS ${ranks}
+        ARGS "--gtest_filter=LowMachViscousWallALE.${wall_filter}"
+        LABELS "mpi;low_mach;ale;viscous_wall;transaction;empty_rank" TIMEOUT 60)
+      if(TEST "${test}")
+        set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_VISCOUS_WALL_RANKS=${ranks}")
+      endif()
+    endforeach()
   elseif(TEST_NAME STREQUAL "testBoussinesqPlanarALE")
     simplefluid_discover_tests(
       ${TEST_NAME}
