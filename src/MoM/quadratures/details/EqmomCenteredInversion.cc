@@ -976,22 +976,29 @@ EqmomSegmentInversion invert_centered(
     const int variance_sign = c.y[2].sign();
     if (variance_sign < 0)
         return reject(InconsistentRank);
-    if (variance_sign == 0)
+    auto result = reject(IllConditioned);
+    if (variance_sign > 0)
     {
-        const double mean = local_mean(c, 0);
-        const auto atom = certify_centered(schema, r, input, {{mean, 0}, {1, 0}, 1, 0}, Dirac);
-        if (c.y[3].sign() || c.y[4].sign())
-        {
-            // At degenerate variance, a tiny error in a retained higher order
-            // can give the Hankel block a negative determinant. Require the
-            // interior atom to pass a stricter raw-order certificate here.
-            const auto within_atom_tolerance = [](double error) { return error <= perturbed_atom_tolerance; };
-            return mean > 0 && atom.valid() && std::ranges::all_of(atom.relative_moment_errors, within_atom_tolerance)
-                       ? atom
-                       : reject(IllConditioned);
-        }
-        return atom.status == ReconstructionFailure ? reject(IllConditioned) : atom;
+        result = invert_positive(schema, r, input, c, beta);
+        if (result.status != IllConditioned && result.status != InconsistentRank)
+            return result;
+        // Transport can push a Dirac just outside the single-rounding variance
+        // interval. Allow one more input radius here, after the strict solve.
+        // Variance resolved beyond that allowance can indicate real spread
+        // even when the raw orders pass the perturbed-atom tolerance.
+        auto variance = c.y[2];
+        variance.input_error *= 2;
+        if (!variance.finite() || variance.sign() != 0)
+            return result;
     }
-    return invert_positive(schema, r, input, c, beta);
+
+    const double mean = local_mean(c, 0);
+    const auto atom = certify_centered(schema, r, input, {{mean, 0}, {1, 0}, 1, 0}, Dirac);
+    if (variance_sign == 0 && !c.y[3].sign() && !c.y[4].sign())
+        return atom.status == ReconstructionFailure ? reject(IllConditioned) : atom;
+    const auto within_atom_tolerance = [](double error) { return error <= perturbed_atom_tolerance; };
+    return mean > 0 && atom.valid() && std::ranges::all_of(atom.relative_moment_errors, within_atom_tolerance)
+               ? atom
+               : result;
 }
 } // namespace SimpleFluid::Reacting::eqmom_inversion_detail
