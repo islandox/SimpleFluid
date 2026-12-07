@@ -29,6 +29,24 @@ The outer EOS iteration and final acceptance remain in
 - **Accuracy Gates:** The system uses normalized RHS true-residual checks. Pressure Krylov solvers are subject to absolute physical residuals rather than arbitrary RHS-relative thresholds, ensuring that roundoff in tiny fluxes does not drive unnecessary iterations.
 - **Continuity Requirements:** Final flow acceptance is subject to nonlinear EOS occupancy and physical continuity residuals.
 
+## Physical Wall Momentum
+
+`Options::wall_momentum` selects the default `LegacyInviscidSlip` or
+`PhysicalViscousWalls` on orthogonal native grids. The physical policy requires
+a named condition on each exterior patch and supports nonnegative mixture
+viscosity during prescribed closed planar motion. It uses componentwise
+implicit diffusion and a conservative lagged cross-stress by default.
+`ViscousStressForm::LaplacianOnly` selects componentwise diffusion alone.
+Stationary no-slip sidewalls retain zero material velocity during axial mesh
+stretching. Moving no-slip caps use the certified swept normal velocity and
+retain the pressure law $\phi_c^{\mathrm{abs}} = w_f$.
+
+The flow reports `Diagnostics::wall_viscous_impulse` in kg m/s and
+`moving_wall_viscous_work_J` in J. The momentum acceptance residual debits
+the wall impulse separately from pressure and external forcing. Viscous work
+is a mechanical diagnostic and the EOS energy ledger retains its existing
+pressure-work term. See the [viscous wall and planar ALE contract](low_mach_viscous_wall_ale.md).
+
 ## Conservative Transport Consistency
 
 Transport is performed componentwise to ensure mass and inventory conservation.

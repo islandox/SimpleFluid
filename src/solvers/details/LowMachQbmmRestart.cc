@@ -2,14 +2,15 @@
  * @brief Portable QBMM restart encoding, validation and publication.
  */
 #include "solvers/details/LowMachQbmmRestart.hh"
-#include "equations/CollectiveValidation.hh"
 #include "MoM/QbmmBulkGasPool.hh"
+#include "equations/CollectiveValidation.hh"
 #include "solvers/details/LowMachMixtureSolverInternal.hh"
 #include "solvers/details/LowMachQbmmControllerRestart.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
 #include "solvers/details/LowMachQbmmReport.hh"
 #include "solvers/details/LowMachQbmmState.hh"
 #include "solvers/details/LowMachSourceStage.hh"
+#include "solvers/details/LowMachViscousMomentum.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <array>
@@ -158,6 +159,7 @@ bool is_linear_payload(RestartPayload payload)
 }
 
 constexpr size_t restart_word_size = sizeof(std::uint64_t);
+constexpr std::uint64_t physical_walls_version_flag = std::uint64_t{1} << 63;
 static_assert(sizeof(double) == restart_word_size && std::numeric_limits<double>::is_iec559);
 
 void write_word(std::vector<std::byte>& bytes, std::uint64_t value)
@@ -1276,13 +1278,14 @@ void validate_restart_physics(const Solver::Mesh& mesh, const Solver::Options& o
 {
     constexpr double roundoff_factor = 64 * std::numeric_limits<double>::epsilon();
     const bool retained_kinetic = uses_qbmm_kinetic_transport(options.qbmm_model) && !initialize_kinetic;
+    const bool physical_walls = viscous_momentum_detail::enabled(options);
     check(state.thermodynamic_pressure >= options.minimum_pressure &&
               state.thermodynamic_pressure <= options.maximum_pressure,
         "QBMM restart uniform pressure is outside the configured bracket.");
     std::vector<double> phase_volumes, phase_viscosities;
-    if (planar || initialize_kinetic)
+    if (planar || physical_walls || initialize_kinetic)
         phase_volumes.resize(options.phase_roles.size());
-    if (planar && qbmm_detail::active_capillarity(options) && !options.mixture_dynamic_viscosity)
+    if ((planar || physical_walls) && qbmm_detail::active_capillarity(options) && !options.mixture_dynamic_viscosity)
         phase_viscosities.resize(options.phase_roles.size());
     std::vector<std::optional<QbmmCapillaryFamilyState>> capillary_states;
     if (retained_kinetic && qbmm_detail::active_capillarity(options))
@@ -1316,7 +1319,7 @@ void validate_restart_physics(const Solver::Mesh& mesh, const Solver::Options& o
                     "QBMM restart contains energy, temperature or unrepresentable material in an empty phase.");
                 check(!retained_kinetic || cell.qbmm_kinetic_eos_volumes[a] == 0.,
                     "An empty kinetic QBMM restart phase must have zero retained EOS volume.");
-                if (planar || initialize_kinetic)
+                if (!phase_volumes.empty())
                     phase_volumes[a] = 0.;
                 continue;
             }
@@ -1371,7 +1374,7 @@ void validate_restart_physics(const Solver::Mesh& mesh, const Solver::Options& o
             }
             total_volume += volume;
             total_mass += mass;
-            if (planar || initialize_kinetic)
+            if (!phase_volumes.empty())
                 phase_volumes[a] = volume;
         }
         const double volume = mesh.cell_volume(static_cast<LO>(c));
@@ -1381,8 +1384,8 @@ void validate_restart_physics(const Solver::Mesh& mesh, const Solver::Options& o
         for (size_t component = 0; component < 3; ++component)
             check(std::isfinite(total_mass * cell.velocity.component(component)),
                 "QBMM restart momentum is unrepresentable.");
-        if (planar)
-            (void) effective_mixture_viscosity(options, cell.phases, phase_volumes, true, phase_viscosities);
+        if (planar || physical_walls)
+            (void) effective_mixture_viscosity(options, cell.phases, phase_volumes, !physical_walls, phase_viscosities);
         if (initialize_kinetic)
             qbmm_native_law_detail::evaluate_kinetic_closure(options, mesh, cell, volume, phase_volumes,
                 qbmm_native_law_detail::kinetic_location(mesh, static_cast<LO>(c)));
@@ -1416,6 +1419,30 @@ void validate_restart_physics(const Solver::Mesh& mesh, const Solver::Options& o
         else
             check(face_flux[f] == 0., "QBMM restart face flux flows through a fixed closed wall.");
     }
+}
+
+RestartWriter restart_wall_momentum_binding(
+    const Solver::Options& options, std::span<const std::shared_ptr<const MixtureThermodynamics>> eos)
+{
+    RestartWriter writer;
+    const auto& walls = options.wall_momentum;
+    writer(restart_physical_fingerprint(options, eos, "QBMM physical viscous walls", true),
+        static_cast<int>(walls.stress), static_cast<std::uint64_t>(walls.patches.size()));
+    for (const auto& [name, patch] : walls.patches)
+    {
+        writer.string(name);
+        writer(static_cast<int>(patch.condition), patch.tangential_velocity);
+    }
+    return writer;
+}
+
+void require_uniform_restart_wall_ledger(const Solver::Mesh& mesh, const Solver::Diagnostics& statistics)
+{
+    for (size_t axis = 0; axis < 3; ++axis)
+        collective_detail::require_uniform_value(
+            mesh, statistics.wall_viscous_impulse.component(axis), "QBMM restart viscous wall impulse");
+    collective_detail::require_uniform_value(
+        mesh, statistics.moving_wall_viscous_work_J, "QBMM restart viscous wall work");
 }
 
 void require_uniform_restart_wall_interval(const Solver::Mesh& mesh, const std::optional<PlanarWallInterval>& interval)
@@ -1464,6 +1491,7 @@ std::vector<std::byte> LowMachMixtureSolver::serialize_qbmm_restart_impl(const P
 {
     const auto& mesh = *d->mesh;
     const auto& state = d->accepted;
+    const bool physical_walls = viscous_momentum_detail::enabled(d->options);
     const bool kinetic = uses_qbmm_kinetic_transport(d->options.qbmm_model);
     const bool linear = uses_qbmm_linear_transport(d->options.qbmm_model);
     const bool explicit_family = kinetic || linear;
@@ -1529,7 +1557,11 @@ std::vector<std::byte> LowMachMixtureSolver::serialize_qbmm_restart_impl(const P
             });
         collective_detail::require_uniform_value(mesh, motion_configuration, "QBMM restart planar configuration");
         surface = motion->snapshot().surface_elevation();
+        viscous_momentum_detail::validate_planar(mesh, d->options, static_cast<size_t>(motion->options().axis), surface,
+            wall_interval && wall_interval->old_surface != surface);
     }
+    else
+        viscous_momentum_detail::validate_fixed(mesh, d->options);
     collective_detail::collective_local_validation(mesh, "QBMM restart encoding",
         [&]
         {
@@ -1543,7 +1575,12 @@ std::vector<std::byte> LowMachMixtureSolver::serialize_qbmm_restart_impl(const P
             model = restart_model_code(d->options);
             const auto& catalog = d->eos.front()->catalog();
             qbmm_detail::validate_capability(d->options, mesh, motion != nullptr, force);
-            writer(qbmm_restart_magic, version);
+            writer(qbmm_restart_magic, version | (physical_walls ? physical_walls_version_flag : 0));
+            if (physical_walls)
+            {
+                const auto binding = restart_wall_momentum_binding(d->options, d->eos);
+                writer.bytes.insert(writer.bytes.end(), binding.bytes.begin(), binding.bytes.end());
+            }
             if (planar_kinetic)
             {
                 check(!d->qbmm_legacy_default_only && (!force || signature),
@@ -1725,6 +1762,8 @@ std::vector<std::byte> LowMachMixtureSolver::serialize_qbmm_restart_impl(const P
             }
             const auto summary_start = writer.bytes.size();
             restart_diagnostics(writer, d->diagnostics, d->eos.size(), catalog.species().size(), version, type);
+            if (physical_walls)
+                writer(d->diagnostics.wall_viscous_impulse, d->diagnostics.moving_wall_viscous_work_J);
             auto balances = d->qbmm_publication ? d->qbmm_publication->balances : std::nullopt;
             if (!count_only)
                 restart_qbmm_balances(writer, balances, d->diagnostics, catalog);
@@ -1827,6 +1866,8 @@ std::vector<std::byte> LowMachMixtureSolver::serialize_qbmm_restart_impl(const P
     if (linear)
         require_uniform_restart_linear_diagnostics(mesh, d->diagnostics);
     require_uniform_restart_fourier_uncertainty(mesh, d->diagnostics);
+    if (physical_walls)
+        require_uniform_restart_wall_ledger(mesh, d->diagnostics);
     // The local digest includes the rank and its maps; the collective digest
     // also rejects shards accidentally mixed between different saved images.
     std::uint64_t image_checksum = 0;
@@ -1853,6 +1894,7 @@ void LowMachMixtureSolver::restore_qbmm_restart_impl(std::span<const std::byte> 
 {
     require_controller(controller);
     const auto& mesh = *d->mesh;
+    const bool physical_walls = viscous_momentum_detail::enabled(d->options);
     const bool kinetic = uses_qbmm_kinetic_transport(d->options.qbmm_model);
     const bool linear = uses_qbmm_linear_transport(d->options.qbmm_model);
     const bool explicit_family = kinetic || linear;
@@ -1914,6 +1956,12 @@ void LowMachMixtureSolver::restore_qbmm_restart_impl(std::span<const std::byte> 
             RestartReader reader(body);
             reader.expect(qbmm_restart_magic, "Invalid QBMM restart signature.");
             reader(version);
+            check(bool(version & physical_walls_version_flag) == physical_walls,
+                "QBMM restart wall momentum policy differs from its receiver.");
+            version &= ~physical_walls_version_flag;
+            if (physical_walls)
+                reader.expect_bytes(restart_wall_momentum_binding(d->options, d->eos).bytes,
+                    "QBMM restart viscous wall or material-law configuration differs.");
             const auto type = decode_restart_payload(version, reader);
             check((version == qbmm_capillary_restart_version || is_planar_capillary_kinetic_payload(type)) == capillary,
                 "QBMM restart capillary configuration requires a matching capillary payload.");
@@ -2225,6 +2273,8 @@ void LowMachMixtureSolver::restore_qbmm_restart_impl(std::span<const std::byte> 
             }
             const auto summary_remaining = reader.remaining_size();
             restart_diagnostics(reader, statistics, phases, species, version, type);
+            if (physical_walls)
+                reader(statistics.wall_viscous_impulse, statistics.moving_wall_viscous_work_J);
             if (planar_forced || (planar_capillary && statistics.body_acceleration_m_per_s2))
                 validate_planar_restart_force_interval(
                     *statistics.body_acceleration_m_per_s2, statistics, candidate, forced_interval, wall_interval);
@@ -2381,6 +2431,8 @@ void LowMachMixtureSolver::restore_qbmm_restart_impl(std::span<const std::byte> 
                 mesh, *statistics.body_acceleration_m_per_s2, statistics, forced_interval);
     }
     require_uniform_restart_fourier_uncertainty(mesh, statistics);
+    if (physical_walls)
+        require_uniform_restart_wall_ledger(mesh, statistics);
     collective_detail::require_uniform_value(mesh, image_checksum, "QBMM restart image checksum");
     std::uint64_t actual_image_checksum = 0;
     Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, 1, &checksum, &actual_image_checksum);
@@ -2397,6 +2449,9 @@ void LowMachMixtureSolver::restore_qbmm_restart_impl(std::span<const std::byte> 
         collective_detail::require_uniform_value(mesh, motion_configuration, "QBMM restart planar configuration");
         collective_detail::require_uniform_value(mesh, surface, "QBMM restart accepted surface elevation");
         require_uniform_restart_wall_interval(mesh, wall_interval);
+        if (physical_walls)
+            viscous_momentum_detail::validate_planar(mesh, d->options, static_cast<size_t>(motion->options().axis),
+                motion->snapshot().surface_elevation(), wall_interval && wall_interval->old_surface != surface);
         auto accepted_frame = capture_planar_motion_frame(*motion, planar_forced);
         try
         {
@@ -2431,6 +2486,7 @@ void LowMachMixtureSolver::restore_qbmm_restart_impl(std::span<const std::byte> 
     }
     else
     {
+        viscous_momentum_detail::validate_fixed(mesh, d->options);
         collective_detail::collective_local_validation(mesh, "QBMM restart physical state",
             [&] { validate_restart_physics(mesh, d->options, candidate, face_flux); });
         d->publish_fixed(std::move(candidate), std::move(statistics), face_flux, generation, std::move(publication));

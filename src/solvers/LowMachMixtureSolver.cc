@@ -23,6 +23,7 @@
 #include "solvers/details/LowMachQbmmTransport.hh"
 #include "solvers/details/LowMachSourceStage.hh"
 #include "solvers/details/LowMachTransportConsistency.hh"
+#include "solvers/details/LowMachViscousMomentum.hh"
 #include "utils/CompensatedSum.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
@@ -768,6 +769,7 @@ Solver::Options LowMachMixtureSolver::Implementation::validate_mesh_options(cons
         [&] { qbmm_detail::validate_capability(options, mesh, false, {}, false); });
     collective_detail::require_uniform_value(
         mesh, static_cast<int>(options.qbmm_model.linear_slope_limiter), "Native QBMM linear slope limiter");
+    viscous_momentum_detail::validate_options(mesh, options);
     return options;
 }
 
@@ -2102,7 +2104,11 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
     // count-only providers can use the full conservative momentum source.
     const bool balanced_planar = forced_planar && controller && controller->reacting_source_authority;
     const bool forced_fixed_capillary = !ale && capillary && force.has_value() && coherent_qbmm;
-    const bool balanced_forcing = forced_explicit_family || forced_pool || balanced_planar || forced_fixed_capillary;
+    const bool physical_walls = viscous_momentum_detail::enabled(d->options);
+    const bool balanced_fixed_walls =
+        !ale && physical_walls && force && controller && controller->reacting_source_authority;
+    const bool balanced_forcing =
+        forced_explicit_family || forced_pool || balanced_planar || forced_fixed_capillary || balanced_fixed_walls;
     const bool directional_momentum = explicit_family ||
         ((pool_conversion || forced_planar) &&
             d->options.qbmm_model.velocity == QbmmModelOptions::Velocity::SuppliedPhaseSlip);
@@ -2113,6 +2119,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
         collective_detail::require_uniform_value(mesh, int(coherent_qbmm), "Native QBMM source authority");
     if (ale)
         ale->validate(mesh, dt);
+    else
+        viscous_momentum_detail::validate_fixed(mesh, d->options);
     collective_detail::collective_local_validation(mesh, "Low-Mach mixture step inputs",
         [&]
         {
@@ -2231,9 +2239,11 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
         stage.invocation = ++d->source_invocation;
     }
     const auto accepted = d->accepted;
-    const auto column_axis = (kinetic || forced_pool || (balanced_planar && !linear) || forced_fixed_capillary) && force
-                                 ? axial_column(mesh, *force)
-                                 : std::nullopt;
+    const auto column_axis =
+        (kinetic || forced_pool || (balanced_planar && !linear) || forced_fixed_capillary || balanced_fixed_walls) &&
+                force
+            ? axial_column(mesh, *force)
+            : std::nullopt;
     const auto trial_volume = [&](LO cell)
     { return ale ? ale->new_cell_volumes()[cell] : mesh.cell_volume(cell); };
     bool rounded_hydrostatic_rest = column_axis.has_value();
@@ -2256,6 +2266,9 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
     std::optional<std::string> conditioned_signature;
     std::vector<std::vector<double>> advected_energy;
     std::vector<std::vector<double>> conditioned_temperature_resolution;
+    std::optional<viscous_momentum_detail::WallMomentum> wall_momentum;
+    if (physical_walls)
+        wall_momentum.emplace(d->mesh, d->options.wall_momentum, ale);
     d->publish_fields(accepted, false, ale ? ale->old_cell_volumes() : std::span<const double>{});
     d->old_rho.owned_data().update(1.0, d->rho.owned_data(), 0.0);
     d->old_rho.sync_ghosts();
@@ -2305,6 +2318,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
     State trial = accepted;
     State thermodynamic_guess = accepted;
     std::array<NativeSum, 3> pressure_debit;
+    viscous_momentum_detail::WallLedger wall_ledger;
     double caloric_transport_magnitude = 0, energy_transport_operand_magnitude = 0, phase_work_magnitude = 0,
            pressure_operand_magnitude = 0;
     bool relax_grouped_fourier_coupling = false;
@@ -3558,8 +3572,9 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                     for (size_t c = 0; c < nc; ++c)
                     {
                         const LO cell = static_cast<LO>(c);
-                        d->mu.set_owned_value(cell, effective_mixture_viscosity(d->options, trial.cells[c].phases,
-                                                        thermal[c].volumes, ale != nullptr, thermal[c].viscosities));
+                        d->mu.set_owned_value(
+                            cell, effective_mixture_viscosity(d->options, trial.cells[c].phases, thermal[c].volumes,
+                                      ale && !physical_walls, thermal[c].viscosities));
                     }
                 });
             d->rho.sync_ghosts();
@@ -3632,6 +3647,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                 FVM::cell_gradient(d->mechanical_pressure, BoundaryConditionMap{}, d->pressure_gradient,
                     d->gradient_cache, FVM::CellGradientScheme::LeastSquares);
             d->pressure_gradient.sync_ghosts();
+            if (wall_momentum)
+                wall_momentum->prepare_cross_stress(d->u, d->mu, d->gradient_cache);
             const auto momentum_force = [&](LO cell)
             {
                 std::array<NativeSum, 3> impulse;
@@ -3646,6 +3663,12 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                         impulse[axis] += old_drift.component(axis);
                         impulse[axis] += -new_drift.component(axis);
                     }
+                }
+                if (wall_momentum)
+                {
+                    const auto cross_force = wall_momentum->cross_force(cell);
+                    for (size_t axis = 0; axis < impulse.size(); ++axis)
+                        add_product(impulse[axis], cross_force.component(axis), dt);
                 }
                 const double volume = trial_volume(cell);
                 const double storage = volume * dt;
@@ -3668,10 +3691,25 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                 return force_density;
             };
             result.momentum_linear = d->momentum_driver.advance(d->momentum,
-                {.old_velocity = d->old_u, .old_density = d->old_rho, .density = d->rho, .mass_flux = d->mass_flux,
-                    .dynamic_viscosity = d->mu, .time_step = dt, .force = momentum_force, .ale = ale,
+                {.old_velocity = d->old_u,
+                    .old_density = d->old_rho,
+                    .density = d->rho,
+                    .mass_flux = d->mass_flux,
+                    .dynamic_viscosity = d->mu,
+                    .time_step = dt,
+                    .force = momentum_force,
+                    .boundary = wall_momentum ? wall_momentum->boundary() : decltype(d->momentum)::boundary_type{},
+                    .boundary_value =
+                        wall_momentum ? wall_momentum->boundary_value() : decltype(d->momentum)::boundary_value_type{},
+                    // The physical path certifies orthogonality. Avoid adding even roundoff-sized
+                    // implicit non-orthogonal stencil entries to the two-point wall operator.
+                    .treatment =
+                        physical_walls ? FVM::NonOrthogonalTreatment::Explicit : FVM::NonOrthogonalTreatment::Implicit,
+                    .ale = ale,
                     .bidirectional_mass_flux = bidirectional ? &*bidirectional : nullptr},
                 d->u, d->options.linear);
+            if (wall_momentum)
+                wall_ledger = wall_momentum->wall_ledger(d->u, d->mu, dt);
             if (directional_momentum)
                 collective_detail::collective_local_validation(mesh, "Implicit directional carrier momentum receipts",
                     [&]
@@ -3871,7 +3909,10 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                 result.maximum_thermal_residual <= 1 && result.maximum_conditioned_thermal_residual <= 1 &&
                 (!provider || (iteration >= 1 && result.maximum_source_residual <= 1 &&
                                   result.maximum_transport_residual <= 1 && result.maximum_shape_source_residual <= 1));
-            if (physical_convergence && (!provider || result.maximum_event_residual <= 1))
+            const double viscous_velocity_change = wall_momentum ? wall_momentum->velocity_change(d->u) : 0.;
+            const bool viscous_convergence = viscous_velocity_change <= std::min(d->options.volume_relative_tolerance,
+                                                                            d->options.conservation_relative_tolerance);
+            if (physical_convergence && viscous_convergence && (!provider || result.maximum_event_residual <= 1))
             {
                 collective_detail::collective_local_validation(mesh, "Accepted low-Mach uniform pressure",
                     [&]
@@ -3897,7 +3938,9 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                         << ", thermal=" << result.maximum_thermal_residual
                         << ", conditioned=" << result.maximum_conditioned_thermal_residual
                         << ", gross=" << result.maximum_event_residual
-                        << ", shape=" << result.maximum_shape_source_residual << ", Fourier operand uncertainty [J]="
+                        << ", shape=" << result.maximum_shape_source_residual
+                        << ", viscous velocity change=" << viscous_velocity_change
+                        << ", Fourier operand uncertainty [J]="
                         << result.maximum_fourier_gross_comparison_uncertainty_j.value_or(0.);
                 throw SourceCorrectorExhausted(
                     message.str(), std::move(stage), std::move(gross_residual_evaluations));
@@ -3907,7 +3950,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                 std::ostringstream message;
                 message.precision(17);
                 message << "Low-Mach material-volume/pressure correctors did not converge: occupancy="
-                        << result.maximum_occupancy_error << ", normalized flux change=" << flux_change;
+                        << result.maximum_occupancy_error << ", normalized flux change=" << flux_change
+                        << ", viscous velocity change=" << viscous_velocity_change;
                 throw std::runtime_error(message.str());
             }
             // Damp the coupled pressure and carrier guesses when a late Fourier residual dominates.
@@ -4182,7 +4226,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                 "Low-Mach physical species budget failed.");
         }
         // Narrow once at the interface to the collective momentum ledger.
-        std::array<double, 18> local_budget{}, budget{};
+        std::array<double, 25> local_budget{}, budget{};
         collective_detail::collective_local_validation(mesh, "Physical momentum balance operands",
             [&]
             {
@@ -4194,6 +4238,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                         external_momentum[axis].append(other_momentum[axis]);
                     }
                     momentum_change[axis].append(pressure_debit[axis]);
+                    for (const double part : wall_ledger.impulse[axis].components())
+                        momentum_change[axis] += -part;
                     local_budget[axis] = static_cast<double>(momentum_change[axis].value());
                     local_budget[3 + axis] = static_cast<double>(external_momentum[axis].value());
                     const auto debit = pressure_debit[axis].value();
@@ -4201,7 +4247,10 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                     local_budget[9 + axis] = momentum_operand_scale.component(axis);
                     local_budget[12 + axis] = static_cast<double>(body_momentum[axis].value());
                     local_budget[15 + axis] = static_cast<double>(other_momentum[axis].value());
+                    local_budget[18 + axis] = wall_ledger.impulse[axis].value();
+                    local_budget[21 + axis] = wall_ledger.magnitude[axis].value();
                 }
+                local_budget[24] = wall_ledger.work.value();
                 check(std::ranges::all_of(local_budget, [](double value) { return std::isfinite(value); }),
                     "Physical momentum balance operands are not representable.");
             });
@@ -4209,6 +4258,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
             local_budget.data(), budget.data());
         check(std::ranges::all_of(budget, [](double value) { return std::isfinite(value); }),
             "Global physical momentum impulses or inventory are not representable.");
+        result.moving_wall_viscous_work_J = budget[24];
         for (size_t axis = 0; axis < 3; ++axis)
         {
             if (split_impulse)
@@ -4221,8 +4271,9 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
             result.momentum_error.component(axis) = budget[axis];
             result.external_impulse.component(axis) = budget[3 + axis];
             result.pressure_impulse.component(axis) = budget[6 + axis];
+            result.wall_viscous_impulse.component(axis) = budget[18 + axis];
             const double scale = std::max({std::abs(budget[3 + axis]), std::abs(budget[6 + axis]), budget[9 + axis],
-                std::numeric_limits<double>::min()});
+                budget[21 + axis], std::numeric_limits<double>::min()});
             check(std::isfinite(scale) && std::abs(budget[axis]) <= d->options.conservation_relative_tolerance * scale,
                 "Low-Mach physical momentum budget failed.");
         }

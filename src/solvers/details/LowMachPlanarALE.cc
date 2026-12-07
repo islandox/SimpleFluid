@@ -7,6 +7,7 @@
 #include "solvers/details/LowMachMixtureSolverInternal.hh"
 #include "solvers/details/LowMachQbmmLinearTransport.hh"
 #include "solvers/details/LowMachQbmmState.hh"
+#include "solvers/details/LowMachViscousMomentum.hh"
 #include <algorithm>
 #include <cmath>
 #include <exception>
@@ -32,7 +33,7 @@ LowMachMixtureSolver::PlanarMotionFrame LowMachMixtureSolver::capture_planar_mot
 {
     PlanarMotionFrame frame{};
     frame.epoch = mesh_geometry_epoch(*d->mesh);
-    frame.preserve = forced || d->preserves_planar_trial();
+    frame.preserve = forced || d->preserves_planar_trial() || viscous_momentum_detail::enabled(d->options);
     if (frame.preserve)
         collective_detail::collective_local_validation(*d->mesh, "Accepted planar motion history",
             [&]
@@ -175,6 +176,9 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt,
         for (size_t axis = 0; axis < 3; ++axis)
             collective_detail::require_uniform_value(mesh, force->component(axis), "Prescribed planar acceleration");
     auto certificate = capture_accepted_geometry(motion);
+    const double accepted_surface = certificate->source.surface_elevation();
+    viscous_momentum_detail::validate_planar(mesh, d->options, static_cast<size_t>(motion.options().axis),
+        accepted_surface, target_surface != accepted_surface);
     std::vector<double> accepted_flux;
     std::vector<qbmm_linear_detail::PlanarFaceGeometry> old_faces;
     std::vector<Mesh::Vec3> old_cell_centers;
