@@ -2,10 +2,12 @@
 """Keep split DWARF outside ccache and pack it as a solid zstd stream in CI."""
 
 import hashlib
+import json
 import os
 from pathlib import Path
 import re
 import shutil
+import stat
 import subprocess
 import sys
 import tarfile
@@ -104,9 +106,28 @@ def launch(store, command):
     return 0
 
 
-def pack(store, bundle):
+def prepare_ccache(ccache_dir, skew_margin=60):
+    # Clamp restored timestamps behind the build start so cross-runner clock
+    # skew cannot keep untouched entries alive past post-build eviction.
+    now = time.time()
+    ceiling = now - skew_margin
+    if ccache_dir.is_dir():
+        for root, _, filenames in os.walk(ccache_dir):
+            for name in filenames:
+                path = Path(root) / name
+                try:
+                    info = path.lstat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(info.st_mode) and info.st_mtime > ceiling:
+                    os.utime(path, (min(info.st_atime, ceiling), ceiling))
+    return int(now)
+
+
+def pack(store, bundle, evict_before=None):
     store.mkdir(parents=True, exist_ok=True)
     bundle.parent.mkdir(parents=True, exist_ok=True)
+    cutoff = evict_before if evict_before is not None else time.time() - 7 * 86400
     temporary = bundle.with_suffix(bundle.suffix + ".tmp")
     try:
         with temporary.open("wb") as output:
@@ -118,7 +139,7 @@ def pack(store, bundle):
                     for record in sorted(store.iterdir()):
                         if not re.fullmatch(r"[0-9a-f]{64}", record.name) or not record.is_file():
                             continue
-                        if record.stat().st_mtime < time.time() - 7 * 86400:
+                        if record.stat().st_mtime < cutoff:
                             record.unlink()
                             continue
                         archive.add(record, arcname=record.name, recursive=False)
@@ -132,7 +153,7 @@ def pack(store, bundle):
         temporary.unlink(missing_ok=True)
 
 
-def unpack(store, bundle):
+def unpack(store, bundle, skew_margin=60):
     # A missing or damaged companion bundle must cause regeneration, never use
     # leftovers from a different restored archive. Only flat regular records
     # are accepted; never extract arbitrary paths or links from a cached tar.
@@ -142,6 +163,7 @@ def unpack(store, bundle):
     if not bundle.exists():
         store.mkdir()
         return
+    ceiling = time.time() - skew_margin
     with tempfile.TemporaryDirectory(dir=store.parent, prefix="dwo-unpack-") as directory:
         staging = Path(directory) / "records"
         staging.mkdir()
@@ -153,7 +175,8 @@ def unpack(store, bundle):
                         raise ValueError("invalid split DWARF bundle member: " + member.name)
                     with archive.extractfile(member) as source, (staging / member.name).open("wb") as target:
                         shutil.copyfileobj(source, target)
-                    os.utime(staging / member.name, (member.mtime, member.mtime))
+                    restored_mtime = min(member.mtime, ceiling)
+                    os.utime(staging / member.name, (restored_mtime, restored_mtime))
         finally:
             process.stdout.close()
             status = process.wait()
@@ -162,10 +185,46 @@ def unpack(store, bundle):
         staging.replace(store)
 
 
+def prune_compiler_caches(repository, ref, slot, current_key):
+    scope = re.compile(r"^simplefluid-ccache-v[0-9]+-" + re.escape(slot) + "-")
+    if not (ref.startswith("refs/heads/") or ref.startswith("refs/pull/")) or not scope.match(current_key):
+        raise ValueError("Invalid compiler cache cleanup scope")
+    endpoint = f"repos/{repository}/actions/caches"
+    pages = json.loads(subprocess.check_output(
+        ["gh", "api", "--method", "GET", "--paginate", "--slurp", endpoint,
+         "-f", f"ref={ref}", "-f", "key=simplefluid-ccache-", "-F", "per_page=100"],
+        text=True,
+    ))
+    caches = [
+        cache for page in pages for cache in page["actions_caches"]
+        if cache["ref"] == ref and scope.match(cache["key"])
+    ]
+    failed = []
+    for cache in caches:
+        result = subprocess.run(["gh", "cache", "delete", str(cache["id"]), "--repo", repository])
+        if result.returncode != 0:
+            failed.append(str(cache["id"]))
+    if failed:
+        raise RuntimeError("Could not delete compiler cache IDs " + ", ".join(failed))
+
+
 def main():
+    if sys.argv[1] == "prepare":
+        print(prepare_ccache(Path(sys.argv[2]).absolute()))
+        return 0
+    if sys.argv[1] == "prune-cache":
+        if len(sys.argv) != 6:
+            raise ValueError("prune-cache requires repository, ref, slot, and current key")
+        prune_compiler_caches(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5])
+        return 0
     store = Path(os.environ["SIMPLEFLUID_DWO_CACHE_DIR"]).absolute()
     if sys.argv[1] == "pack":
-        pack(store, Path(sys.argv[2]))
+        evict_before = None
+        if len(sys.argv) == 5 and sys.argv[3] == "--evict-before":
+            evict_before = float(sys.argv[4])
+        elif len(sys.argv) != 3:
+            raise ValueError("pack accepts bundle path and optional --evict-before timestamp")
+        pack(store, Path(sys.argv[2]), evict_before=evict_before)
     elif sys.argv[1] == "unpack":
         unpack(store, Path(sys.argv[2]))
     else:

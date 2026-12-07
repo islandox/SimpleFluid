@@ -3,6 +3,7 @@
 import hashlib
 import importlib.util
 import io
+import json
 import os
 from pathlib import Path
 import re
@@ -10,7 +11,9 @@ import shutil
 import subprocess
 import tarfile
 import tempfile
+import time
 import unittest
+from unittest.mock import call, patch
 
 
 SCRIPT = Path(__file__).resolve().parents[1] / "ccache-split-dwarf.py"
@@ -241,11 +244,100 @@ class SplitDwarfTest(unittest.TestCase):
         executable = failing / "zstd"
         executable.write_text("#!/bin/sh\ncat >/dev/null\nexit 1\n")
         executable.chmod(0o755)
-        from unittest.mock import patch
         with patch.dict(os.environ, {"PATH": str(failing) + os.pathsep + os.environ["PATH"]}):
             with self.assertRaises(RuntimeError):
                 MODULE.pack(self.store, bundle)
         self.assertEqual(previous, bundle.read_bytes())
+
+    def test_unpack_and_prepare_clamp_future_timestamps(self):
+        self.store.mkdir()
+        future_record = self.store / ("a" * 64)
+        future_record.write_bytes(b"none\n")
+        future_time = time.time() + 3600
+        os.utime(future_record, (future_time, future_time))
+        bundle = self.root / "future.tar.zst"
+        MODULE.pack(self.store, bundle)
+        shutil.rmtree(self.store)
+        MODULE.unpack(self.store, bundle)
+        unpacked = self.store / ("a" * 64)
+        self.assertLessEqual(unpacked.stat().st_mtime, time.time() - 55)
+
+        ccache_dir = self.root / "ccache"
+        (ccache_dir / "0").mkdir(parents=True)
+        future_entry = ccache_dir / "0" / "future"
+        older_entry = ccache_dir / "0" / "older"
+        future_entry.write_bytes(b"entry")
+        older_entry.write_bytes(b"old")
+        os.utime(future_entry, (future_time, future_time))
+        os.utime(older_entry, (1000, 1000))
+        build_start = MODULE.prepare_ccache(ccache_dir)
+        self.assertLessEqual(future_entry.stat().st_mtime, build_start - 55)
+        self.assertEqual(int(older_entry.stat().st_mtime), 1000)
+
+    def test_build_eviction_keeps_used_and_drops_missed_ccache_and_dwo_entries(self):
+        compilers = [compiler for compiler in ("g++", "clang++") if shutil.which(compiler)]
+        self.assertTrue(compilers, "requires GCC or Clang")
+        compiler = compilers[0]
+        work = self.root / "evict"
+        work.mkdir()
+        kept_src = work / "kept.cpp"
+        changed_src = work / "changed.cpp"
+        kept_src.write_text("int kept() { return 7; }\n")
+        old_changed_text = "int changed() { return 1; }\n"
+        changed_src.write_text(old_changed_text)
+        kept_obj = work / "kept.o"
+        changed_obj = work / "changed.o"
+
+        # Generation 1: populate both ccache and .dwo records.
+        self.compile(compiler, kept_src, kept_obj)
+        self.compile(compiler, changed_src, changed_obj)
+        kept_key = hashlib.sha256(kept_obj.read_bytes()).hexdigest()
+        old_changed_key = hashlib.sha256(changed_obj.read_bytes()).hexdigest()
+        bundle = work / "symbols.tar.zst"
+        self.run_command(["python3", str(SCRIPT), "pack", str(bundle)])
+
+        # Simulate a fresh runner restoring caches before a build where changed.cpp misses.
+        shutil.rmtree(self.store)
+        self.run_command(["python3", str(SCRIPT), "unpack", str(bundle)])
+        build_start = int(self.run_command(
+            ["python3", str(SCRIPT), "prepare", self.env["CCACHE_DIR"]]
+        ).stdout.strip())
+        self.run_command(["ccache", "--zero-stats"])
+
+        for path in (kept_obj, kept_obj.with_suffix(".dwo"), changed_obj, changed_obj.with_suffix(".dwo")):
+            path.unlink()
+        changed_src.write_text("int changed() { return 42; }\n")
+        self.compile(compiler, kept_src, kept_obj)
+        self.compile(compiler, changed_src, changed_obj)
+        new_changed_key = hashlib.sha256(changed_obj.read_bytes()).hexdigest()
+        self.assertNotEqual(old_changed_key, new_changed_key)
+
+        # Evict untouched entries from both .dwo-cache and ccache.
+        self.run_command(["python3", str(SCRIPT), "pack", str(bundle), "--evict-before", str(build_start - 5)])
+        age = max(5, int(time.time()) - build_start + 5)
+        self.run_command(["ccache", "--evict-older-than", f"{age}s"])
+        self.run_command(["ccache", "--cleanup"])
+
+        self.assertEqual({path.name for path in self.store.iterdir()}, {kept_key, new_changed_key})
+
+        # Used entries still hit cleanly without regenerating DWO.
+        shutil.rmtree(self.store)
+        self.run_command(["python3", str(SCRIPT), "unpack", str(bundle)])
+        for path in (kept_obj, kept_obj.with_suffix(".dwo"), changed_obj, changed_obj.with_suffix(".dwo")):
+            path.unlink()
+        self.run_command(["ccache", "--zero-stats"])
+        res_kept = self.compile(compiler, kept_src, kept_obj)
+        res_new = self.compile(compiler, changed_src, changed_obj)
+        self.assertNotIn("regenerating", res_kept.stderr + res_new.stderr)
+        self.assertEqual(self.hits(), 2)
+
+        # The superseded generation of changed.cpp was evicted from ccache.
+        changed_src.write_text(old_changed_text)
+        changed_obj.unlink()
+        changed_obj.with_suffix(".dwo").unlink()
+        self.run_command(["ccache", "--zero-stats"])
+        self.compile(compiler, changed_src, changed_obj)
+        self.assertEqual(self.hits(), 0)
 
     def test_workflow_cache_replacement_conditions(self):
         workflow = SCRIPT.parents[1] / "workflows" / "cmake-multi-platform.yml"
@@ -287,8 +379,70 @@ class SplitDwarfTest(unittest.TestCase):
                         condition = condition.replace(key, repr(value))
                     actual.append(bool(eval(condition, {"__builtins__": {}})))
                 self.assertEqual(tuple(actual), expected)
+        self.assertLess(text.index("- name: Reset compiler cache statistics"),
+                        text.index("- name: Check distributed mesh startup"))
         self.assertLess(text.index("- name: Pack split DWARF bundle"),
                         text.index("- name: Delete previous SimpleFluid compiler cache"))
+        self.assertIn("--evict-before", text)
+        self.assertIn("ccache --evict-older-than \"$((now - BUILD_START + 5))s\"", text)
+        self.assertIn("ccache-split-dwarf.py prune-cache", text)
+
+
+class CompilerCachePruningTest(unittest.TestCase):
+    repository = "islandox/SimpleFluid"
+    ref = "refs/heads/develop"
+    slot = "ubuntu-26.04-X64-GCC-Release-x86-64-v4"
+    current = "simplefluid-ccache-v3-ubuntu-26.04-X64-GCC-Release-x86-64-v4-newtag01-v5"
+
+    def cache(self, cache_id, key, ref=None):
+        return {"id": cache_id, "key": key, "ref": ref or self.ref}
+
+    def test_deletes_current_and_obsolete_compiler_caches_for_same_slot_and_ref(self):
+        pages = [
+            {"actions_caches": [
+                self.cache(1, self.current),
+                self.cache(2, "simplefluid-ccache-v3-ubuntu-26.04-X64-GCC-Release-x86-64-v4-oldtag00-v5"),
+                self.cache(3, "simplefluid-ccache-v3-ubuntu-26.04-X64-GCC-Release-x86-64-v4-newtag01-v4"),
+                self.cache(4, "simplefluid-ccache-v2-ubuntu-26.04-X64-GCC-Release-x86-64-v4-legacyhash-v5"),
+                self.cache(5, self.current, "refs/heads/main"),
+                self.cache(6, self.current.replace("Release", "Debug")),
+                self.cache(7, self.current.replace("GCC", "LLVM")),
+                self.cache(8, self.current.replace("x86-64-v4", "x86-64-v3")),
+                self.cache(9, "simplefluid-runtime-v5-ubuntu-26.04-GCC-Release-x86-64-v4-env-tree"),
+                self.cache(10, "trilinos-build-ccache-Linux-GCC-v1"),
+            ]},
+        ]
+        with patch.object(MODULE.subprocess, "check_output", return_value=json.dumps(pages)) as query:
+            with patch.object(MODULE.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as delete:
+                MODULE.prune_compiler_caches(self.repository, self.ref, self.slot, self.current)
+        self.assertIn("--paginate", query.call_args.args[0])
+        self.assertIn(f"ref={self.ref}", query.call_args.args[0])
+        self.assertEqual(delete.call_args_list, [
+            call(["gh", "cache", "delete", "1", "--repo", self.repository]),
+            call(["gh", "cache", "delete", "2", "--repo", self.repository]),
+            call(["gh", "cache", "delete", "3", "--repo", self.repository]),
+            call(["gh", "cache", "delete", "4", "--repo", self.repository]),
+        ])
+
+    def test_prunes_pull_request_ref_and_rejects_invalid_scope_or_delete_failure(self):
+        pr_ref = "refs/pull/42/merge"
+        pages = [{"actions_caches": [self.cache(11, self.current, pr_ref)]}]
+        with patch.object(MODULE.subprocess, "check_output", return_value=json.dumps(pages)):
+            with patch.object(MODULE.subprocess, "run", return_value=subprocess.CompletedProcess([], 0)) as delete:
+                MODULE.prune_compiler_caches(self.repository, pr_ref, self.slot, self.current)
+        self.assertEqual(delete.call_args_list, [
+            call(["gh", "cache", "delete", "11", "--repo", self.repository]),
+        ])
+
+        with self.assertRaises(ValueError):
+            MODULE.prune_compiler_caches(self.repository, "refs/tags/v1", self.slot, self.current)
+        with self.assertRaises(ValueError):
+            MODULE.prune_compiler_caches(self.repository, self.ref, self.slot, self.current.replace("GCC", "LLVM"))
+
+        with patch.object(MODULE.subprocess, "check_output", return_value=json.dumps(pages)):
+            with patch.object(MODULE.subprocess, "run", return_value=subprocess.CompletedProcess([], 1)):
+                with self.assertRaises(RuntimeError):
+                    MODULE.prune_compiler_caches(self.repository, pr_ref, self.slot, self.current)
 
 
 if __name__ == "__main__":

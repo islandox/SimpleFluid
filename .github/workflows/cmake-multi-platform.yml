@@ -447,8 +447,13 @@ jobs:
       run: python3 .github/scripts/ccache-split-dwarf.py unpack "$SIMPLEFLUID_DWO_BUNDLE"
 
     - name: Reset compiler cache statistics
+      id: ccache_start
       if: steps.runtime_check.outputs.reuse != 'true'
-      run: ccache --zero-stats
+      shell: bash
+      run: |
+        build_start="$(python3 .github/scripts/ccache-split-dwarf.py prepare "$CCACHE_DIR")"
+        ccache --zero-stats
+        echo "build-start=$build_start" >> "$GITHUB_OUTPUT"
 
     - name: Configure CMake
       # Configure CMake in a 'build' subdirectory. `CMAKE_BUILD_TYPE` is only required if you are using a single-configuration generator such as make.
@@ -541,17 +546,42 @@ jobs:
       id: dwo_pack
       if: steps.build.outcome == 'success'
       continue-on-error: true
-      run: python3 .github/scripts/ccache-split-dwarf.py pack "$SIMPLEFLUID_DWO_BUNDLE"
+      shell: bash
+      env:
+        BUILD_START: ${{ steps.ccache_start.outputs.build-start }}
+      run: |
+        if [[ -n "$BUILD_START" ]]; then
+          now="$(date +%s)"
+          if (( now >= BUILD_START )); then
+            python3 .github/scripts/ccache-split-dwarf.py pack "$SIMPLEFLUID_DWO_BUNDLE" --evict-before "$((BUILD_START - 5))"
+          else
+            python3 .github/scripts/ccache-split-dwarf.py pack "$SIMPLEFLUID_DWO_BUNDLE"
+          fi
+        else
+          python3 .github/scripts/ccache-split-dwarf.py pack "$SIMPLEFLUID_DWO_BUNDLE"
+        fi
 
     - name: Clean up SimpleFluid compiler cache
       if: steps.build.outcome == 'success'
       shell: bash
+      env:
+        BUILD_START: ${{ steps.ccache_start.outputs.build-start }}
       run: |
-        # Drop entries unused for seven days and enforce CCACHE_MAXSIZE before saving.
-        ccache --evict-older-than 7d
+        # Drop entries unused by this full build (falling back to 7d) and enforce CCACHE_MAXSIZE before saving.
+        if [[ -n "$BUILD_START" ]]; then
+          now="$(date +%s)"
+          if (( now >= BUILD_START )); then
+            ccache --evict-older-than "$((now - BUILD_START + 5))s"
+          else
+            ccache --evict-older-than 7d
+          fi
+        else
+          ccache --evict-older-than 7d
+        fi
         ccache --cleanup
 
-    # Replace only this ref's exact key, including after an exact restore hit.
+    # Replace this ref's compiler cache slot, including obsolete keys from
+    # compiler/suffix changes and exact-key refreshes.
     # Fork PR tokens cannot delete caches; those runs still save on a miss.
     - name: Delete previous SimpleFluid compiler cache
       id: ccache_delete
@@ -563,14 +593,11 @@ jobs:
       shell: bash
       env:
         GH_TOKEN: ${{ github.token }}
-        GH_REPO: ${{ github.repository }}
+        CACHE_SLOT: ${{ matrix.os }}-${{ runner.arch }}-${{ matrix.compiler_id }}-${{ matrix.build_type }}-${{ steps.ccache_setup.outputs.cpu-target }}
         CACHE_KEY: ${{ steps.ccache.outputs.cache-primary-key }}
-      run: |
-        cache_ids="$(gh cache list --key "$CACHE_KEY" --ref "$GITHUB_REF" --limit 100 \
-          --json id,key --jq '.[] | select(.key == env.CACHE_KEY) | .id')"
-        for cache_id in $cache_ids; do
-          gh cache delete "$cache_id"
-        done
+      run: >-
+        python3 .github/scripts/ccache-split-dwarf.py prune-cache
+        "$GITHUB_REPOSITORY" "$GITHUB_REF" "$CACHE_SLOT" "$CACHE_KEY"
 
     # Persist completed compilation work even if a subsequent test fails.
     # Skip replacement if listing or deleting previous caches fails.
