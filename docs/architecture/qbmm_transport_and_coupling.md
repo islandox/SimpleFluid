@@ -14,6 +14,7 @@ This contract governs spatial transport integrators, body forcing, coupled Fouri
 | **Thermal & capillarity** | Common temperature; mechanical gas-energy capillary closure on fixed/planar `NativeImplicit`, `RealizableLinearSSPRK2`, and `KineticEuler` (with explicit surface-tension law; identically zero law selects common-pressure path) | Separate phase/node temperatures, full interfacial surface energy, capillarity with pool conversion or count-only phases |
 | **Native sectional EQMOM** | `eqmom_families` on distinct dispersed phases, shared equilibrium temperature, fixed Cartesian and certified orthogonal planar ALE, and optional constructive source/replay provider. Vented ALE admits outward escape for capillary-free `KineticEuler` and supplied-drift SSPRK2 | Discrete and sectional bindings on the same phase, `qbmm_bulk_gas_pool`, capillary or implicit cap escape, and coupled portable restart |
 | **Vessel wall thermal participant** | Opt-in `ReactingMixtureOptions::vessel_thermal` (`ThermalStepParticipant`) with `PhaseThermalMode::Equilibrium`, occupied `PhaseRole::BulkLiquid` recipient phase, fixed/planar/vented ALE, multi-preview rollback, and stiff conductance-aware guess updates | `SeparatePhaseTemperatures`, dry recipient phase under nonzero flux, partially wetted sub-face partitioning, coupled v14 portable restart (deferred to Phase 6) |
+| **Mixture turbulence (`Options::turbulence`)** | Opt-in `SSTKOmega` / `SSTKOmegaSAS` (`Laminar` default zero overhead) with `None` or `ResolvedLowReSST` solid walls, `PhaseThermalMode::Equilibrium`, `SharedCarrier` / zero-drift EQMOM, fixed/planar/vented ALE, and `VesselThermal` | Non-SST closures, $k$-$\epsilon$ wall functions, `SeparatePhaseTemperatures`, supplied/node/nonzero drift velocities, and discrete legacy portable restart (v14 deferred to Phase 6) |
 
 ## Family Transport Integrators
 
@@ -71,7 +72,11 @@ flow budgets debit the same packets. Ambient pressure times escaped volume
 is reported with exported enthalpy. The receiver takes one credit from the
 committed candidate. See the [vented surface contract](low_mach_vented_surface_escape.md).
 For external solid/cavity thermal coupling via `ThermalStepParticipant`, see the
-[vessel wall thermal contract](low_mach_vessel_thermal.md).
+[vessel wall thermal contract](low_mach_vessel_thermal.md). For opt-in
+variable-density mixture SST and SST-SAS turbulence coupling (eddy viscosity,
+isotropic Reynolds stress, common-temperature interior eddy conductivity, and
+conservative $(\rho k, \rho\omega)$ transport), see the
+[mixture turbulence contract](low_mach_turbulence.md).
 
 ## Strict EQMOM Handoffs
 
