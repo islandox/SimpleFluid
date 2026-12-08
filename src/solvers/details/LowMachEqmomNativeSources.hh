@@ -28,6 +28,7 @@ struct SourceReceipt
     std::vector<double> dissolved_predecessor_moles, bulk_gas_predecessor_moles;
     std::vector<double> external_moles;
     double births = 0, deaths = 0;
+    double count_change = 0; ///< Signed physical count from allocations, before endpoint rounding.
     std::size_t refinements = 0;
     bool reused_substep_schedule = false;
 };

@@ -17,6 +17,10 @@
 
 namespace SimpleFluid
 {
+namespace Reacting::reacting_surface_detail
+{
+class SIMPLEFLUID_SOLVERS_LOCAL ReactingVentedSurface;
+}
 
 /** Stable setup diagnostic for a solver that lacks mutable ALE ownership. */
 inline constexpr std::string_view planar_ale_unavailable_diagnostic =
@@ -47,6 +51,7 @@ public:
 
     private:
         friend class PlanarFreeSurfaceModel;
+        friend class Reacting::reacting_surface_detail::ReactingVentedSurface;
         StateSnapshot() = default;
 
         const PlanarFreeSurfaceModel* d_owner = nullptr;
@@ -113,6 +118,11 @@ public:
 
 private:
     template<TpetraTypePack> friend class MultiphysicsSolverCoupler;
+    friend class Reacting::reacting_surface_detail::ReactingVentedSurface;
+    /** MPI-free preparation for a jointly published vented flow and geometry transaction. */
+    [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL StateSnapshot prepare_vented_update(const UpdatePreview& preview) const;
+    [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL StateSnapshot prepare_restore(const StateSnapshot& snapshot) const;
+    SIMPLEFLUID_SOLVERS_LOCAL void publish_state(StateSnapshot&& candidate) noexcept;
     using local_failure_fence_type = std::function<void(std::string_view, const std::function<void()>&)>;
     using replicated_check_type = std::function<void(std::string_view, const std::string&)>;
     SIMPLEFLUID_SOLVERS_LOCAL void install_collective_guards(

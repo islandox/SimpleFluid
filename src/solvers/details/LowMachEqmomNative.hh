@@ -32,7 +32,8 @@ SIMPLEFLUID_SOLVERS_LOCAL void recover_drift(const Flow::Options& options, Flow:
     const Face& absolute_carrier, double dt, const FVM::ALEControlVolumeState* ale,
     std::span<const eqmom_transport_detail::EqmomPlanarFaceGeometry> old_faces,
     const std::vector<std::vector<double>>& old_volumes, std::vector<std::vector<double>>& advected_volumes,
-    Flow::Diagnostics& diagnostics, double& local_energy_transport);
+    Flow::Diagnostics& diagnostics, double& local_energy_transport,
+    std::optional<std::span<const unsigned char>> escape_faces = {});
 
 SIMPLEFLUID_SOLVERS_LOCAL void reduce_projections(const Mesh& mesh,
     const std::vector<std::vector<detail::CompensatedSum<double>>>& local, std::vector<EqmomExpandedMoments>& global);
@@ -40,5 +41,6 @@ SIMPLEFLUID_SOLVERS_LOCAL void validate_sources(const Flow::Options& options, co
     std::span<const Flow::CellSources> sources, const SourceBatch& batch);
 SIMPLEFLUID_SOLVERS_LOCAL void validate_moment_budget(const Mesh& mesh, const Flow::Options& options,
     const Flow::State& before, const Flow::State& after, const SourceBatch* sources,
-    std::vector<EqmomExpandedMoments>& projection);
+    std::vector<EqmomExpandedMoments>& projection,
+    std::span<const std::optional<Flow::EqmomEscapeReceipt>> escape = {});
 } // namespace SimpleFluid::Reacting::eqmom_native_detail

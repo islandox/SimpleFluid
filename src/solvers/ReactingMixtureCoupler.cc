@@ -13,7 +13,9 @@
 #include "solvers/details/LowMachQbmmControllerRestart.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
 #include "solvers/details/LowMachQbmmState.hh"
+#include "solvers/details/LowMachVentedSurface.hh"
 #include "solvers/details/ReactingEqmomSources.hh"
+#include "solvers/details/ReactingVentedSurface.hh"
 #include "utils/details/Binary64Arithmetic.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
@@ -1804,8 +1806,8 @@ struct SourceEngine
                             const auto& receipt = *result.result.eqmom_sources->cells[c][p];
                             const double before = *transported.phases[p].population_number;
                             const double after = receipt.successor.population.number;
-                            source.population_number_changes[p] = after - before;
-                            source_stage_detail::validate_source_projection(before, after - before, after);
+                            source.population_number_changes[p] = receipt.count_change;
+                            source_stage_detail::validate_source_projection(before, receipt.count_change, after);
                         }
                         result.result.gross_events.at(c).push_back(number.births[p]);
                         result.result.gross_events.at(c).push_back(number.deaths[p]);
@@ -1995,6 +1997,7 @@ struct ReactingMixtureCoupler::Trial::Data
     std::vector<SpeciesSourceLedger> ledgers;
     std::vector<std::shared_ptr<const Faces::Receipt>> face_receipts;
     std::vector<MixturePopulationEventReceipt> population_events;
+    std::optional<reacting_surface_detail::Candidate> vented_surface;
 };
 
 struct ReactingMixtureCoupler::Implementation
@@ -2004,6 +2007,7 @@ struct ReactingMixtureCoupler::Implementation
     std::optional<Solver::ControllerLease> lease;
     std::shared_ptr<const SourceEngine> source_engine;
     std::shared_ptr<Solver::PlanarMotion> motion;
+    std::optional<reacting_surface_detail::ReactingVentedSurface> vented_surface;
     Diagnostics diagnostics;
     std::uint64_t generation = 0;
 
@@ -2011,6 +2015,7 @@ struct ReactingMixtureCoupler::Implementation
         : flow(std::move(solver)), options(std::move(controls))
     {
         const auto& mesh = *flow->mesh();
+        const bool moving = options.planar_motion || options.vented_surface;
         collective_detail::require_uniform_value(mesh, static_cast<unsigned long long>(options.face_transport.size()),
             "Ordered controller face-stage count");
         collective_detail::require_uniform_value(
@@ -2026,9 +2031,18 @@ struct ReactingMixtureCoupler::Implementation
                     "Reacting mixture controller requires a mechanism, phases and valid iteration controls.");
                 require((!options.source || !options.source_identity.empty()) && options.source_revision > 0,
                     "A reaction source needs an explicit identity and a positive immutable revision.");
-                qbmm_detail::validate_capability(
-                    flow->options(), mesh, bool(options.planar_motion), options.body_acceleration);
+                if (!options.vented_surface)
+                    qbmm_detail::validate_capability(flow->options(), mesh, moving, options.body_acceleration);
                 require(flow->initialized(), "Initialize low-Mach flow before constructing its reaction controller.");
+                require(!(options.planar_motion && options.vented_surface),
+                    "Configure either prescribed planar motion or a vented surface.");
+                if (options.vented_surface)
+                {
+                    const auto& surface = *options.vented_surface;
+                    require(surface.mesh && surface.mesh.get() == flow->mesh().get(),
+                        "Vented surface requires the exact mutable mesh bound to the flow solver.");
+                    options.vented_surface = std::make_shared<const MixtureVentedSurfaceOptions>(surface);
+                }
                 if (options.planar_motion)
                 {
                     const auto& law = *options.planar_motion;
@@ -2256,7 +2270,7 @@ struct ReactingMixtureCoupler::Implementation
                 {
                     const auto& model = flow->options().qbmm_model;
                     signature << ":kinetic-euler-v1:" << model.kinetic_cfl << ':' << model.maximum_kinetic_substeps;
-                    if (options.planar_motion)
+                    if (moving)
                         signature << ":planar-kinetic:" << qbmm_planar_kinetic_transport_revision;
                     if (options.body_acceleration)
                         signature << ":balanced-kinetic-pressure:" << Solver::balanced_kinetic_pressure_revision;
@@ -2276,7 +2290,7 @@ struct ReactingMixtureCoupler::Implementation
                               << model.linear_cfl << ':' << model.maximum_linear_substeps;
                     if (model.linear_slope_limiter == QbmmModelOptions::LinearSlopeLimiter::TvdMc)
                         signature << ":tvd-mc:" << qbmm_linear_tvd_mc_revision;
-                    if (options.planar_motion)
+                    if (moving)
                         signature << ":planar-linear:" << qbmm_planar_linear_transport_revision;
                     if (options.body_acceleration)
                         signature << ":balanced-linear-pressure:" << Solver::balanced_linear_pressure_revision
@@ -2326,6 +2340,8 @@ struct ReactingMixtureCoupler::Implementation
                     const auto& law = *options.planar_motion;
                     signature << ':' << law.identity.size() << ':' << law.identity << ':' << law.revision;
                 }
+                if (options.vented_surface)
+                    signature << reacting_surface_detail::ReactingVentedSurface::signature(*options.vented_surface);
                 signature << ":interphase:" << bool(options.interphase);
                 if (options.interphase)
                 {
@@ -2356,11 +2372,12 @@ struct ReactingMixtureCoupler::Implementation
                     for (size_t p = 0; p < options.phases.size(); ++p)
                         if (!passive_bulk_gas(*flow, p))
                             for (size_t s = 0; s < catalog_alias->species().size(); ++s)
-                                bindings[p].push_back({compartment(options.phases[p], s), options.phases[p].population});
+                                bindings[p].push_back(
+                                    {compartment(options.phases[p], s), options.phases[p].population});
                 });
             // Collective constructors run only after all phase/source/ordered-stage metadata agrees.
             const auto* cylinder = std::get_if<Solver::Mesh::CylindricalPtr>(&mesh.variant());
-            const bool fixed_kinetic_seam = cylinder && (*cylinder)->is_theta_periodic() && !options.planar_motion &&
+            const bool fixed_kinetic_seam = cylinder && (*cylinder)->is_theta_periodic() && !moving &&
                                             qbmm_detail::uses_axial_kinetic_transport(flow->options(), mesh);
             for (const auto& face : options.face_transport)
             {
@@ -2386,17 +2403,27 @@ struct ReactingMixtureCoupler::Implementation
             }
             source_engine = std::move(engine);
         }
-        if (options.planar_motion)
+        if (moving)
         {
             std::shared_ptr<PlanarMotionStorage> storage;
             collective_detail::collective_local_validation(mesh, "Allocate controller-owned planar motion",
                 [&] { storage = std::make_shared<PlanarMotionStorage>(); });
-            storage->value = ::new (static_cast<void*>(storage->memory))
-                Solver::PlanarMotion(options.planar_motion->mesh, options.planar_motion->options);
+            const auto& mutable_mesh =
+                options.vented_surface ? options.vented_surface->mesh : options.planar_motion->mesh;
+            const auto& motion_options =
+                options.vented_surface ? options.vented_surface->motion : options.planar_motion->options;
+            storage->value =
+                ::new (static_cast<void*>(storage->memory)) Solver::PlanarMotion(mutable_mesh, motion_options);
             motion = std::shared_ptr<Solver::PlanarMotion>(storage, storage->value);
         }
+        if (options.vented_surface)
+        {
+            vented_surface.emplace(*flow, options, *motion);
+            collective_detail::collective_local_validation(mesh, "Vented surface initial diagnostics",
+                [&] { diagnostics.vented_surface = vented_surface->initial_diagnostics(); });
+        }
         const bool legacy_compatible =
-            !flow->options().qbmm_bulk_gas_pool && !flow->options().qbmm_model.capillarity && !options.planar_motion &&
+            !flow->options().qbmm_bulk_gas_pool && !flow->options().qbmm_model.capillarity && !moving &&
             !options.body_acceleration && options.qbmm_source_substep_relative_tolerance == 0 &&
             (!options.qbmm_population ||
                 (options.qbmm_population->laws.empty() && !options.qbmm_population->evaluate_joint)) &&
@@ -2662,7 +2689,7 @@ ReactingMixtureCoupler::Trial ReactingMixtureCoupler::preview(double dt)
         [&] { require(std::isfinite(dt) && dt > 0, "Reacting mixture timestep must be positive and finite."); });
     collective_detail::require_uniform_value(mesh, dt, "Reacting mixture timestep");
     double target_surface = 0;
-    if (d->motion)
+    if (d->options.planar_motion)
     {
         collective_detail::collective_local_validation(mesh, "Prescribed planar target law",
             [&]
@@ -2673,68 +2700,92 @@ ReactingMixtureCoupler::Trial ReactingMixtureCoupler::preview(double dt)
         collective_detail::require_uniform_value(mesh, target_surface, "Prescribed planar target");
     }
     std::shared_ptr<SourceReceipt> receipt;
-    std::shared_ptr<const Solver::SourceStageProvider> provider;
-    collective_detail::collective_local_validation(mesh, "Allocate immutable source provider",
-        [&]
-        {
-            receipt = std::make_shared<SourceReceipt>();
-            if (d->options.qbmm_source_substep_relative_tolerance > 0)
-                receipt->qbmm_source_schedule.assign(mesh.num_owned_cells(), 1);
-            if (d->options.eqmom_substep_controls && d->options.eqmom_retain_substep_schedule)
-                receipt->eqmom_source_schedules.resize(mesh.num_owned_cells(),
-                    std::vector<eqmom_source_detail::SubstepSchedule>(d->options.phases.size()));
-            provider = std::make_shared<const Solver::SourceStageProvider>(Solver::SourceStageProvider{
-                "ReactingMixtureCoupler:" + d->options.source_identity +
-                    (d->options.population_events
-                            ? (":population:" + std::to_string(d->options.population_events->identity.size()) + ":" +
-                                  d->options.population_events->identity + ":" +
-                                  std::to_string(d->options.population_events->revision))
-                            : std::string{}) +
-                    (d->options.qbmm_population
-                            ? (":qbmm:" + std::to_string(d->options.qbmm_population->metadata.identity.size()) + ":" +
-                                  d->options.qbmm_population->metadata.identity + ":" +
-                                  std::to_string(d->options.qbmm_population->metadata.revision))
-                            : std::string{}) +
-                    (d->options.eqmom_population
-                            ? (":eqmom:" + std::to_string(d->options.eqmom_population->metadata.identity.size()) + ":" +
-                                  d->options.eqmom_population->metadata.identity + ":" +
-                                  std::to_string(d->options.eqmom_population->metadata.revision))
-                            : std::string{}) +
-                    (d->flow->options().qbmm_bulk_gas_pool
-                            ? (":qbmm-pool:" + std::to_string(d->flow->options().qbmm_bulk_gas_pool->fingerprint()))
-                            : std::string{}) +
-                    (d->options.planar_motion
-                            ? (":motion:" + std::to_string(d->options.planar_motion->identity.size()) + ":" +
-                                  d->options.planar_motion->identity + ":" +
-                                  std::to_string(d->options.planar_motion->revision))
-                            : std::string{}) +
-                    (d->options.interphase
-                            ? (":interphase:" + std::to_string(d->options.interphase->metadata.identity.size()) + ":" +
-                                  d->options.interphase->metadata.identity + ":" +
-                                  std::to_string(d->options.interphase->metadata.revision))
-                            : std::string{}),
-                d->options.source_revision, d->options.mechanism->catalog().fingerprint(),
-                [engine = d->source_engine, receipt](const Solver::SourceStageContext& context)
-                {
-                    // This is a communicating stage. Its local chemistry and each face stage own their fences.
-                    auto prepared =
-                        engine->prepare(context, receipt->qbmm_source_schedule, receipt->eqmom_source_schedules);
-                    engine->validate_face_receipts(prepared, context);
-                    Solver::SourceStageResult result;
-                    collective_detail::collective_local_validation(context.mesh, "Retain composed source receipt",
-                        [&]
-                        {
-                            receipt->transport = context.transport;
-                            receipt->prepared = std::move(prepared);
-                            result = receipt->prepared.result;
-                        });
-                    return result;
-                },
-                d->options.source_relative_tolerance, d->options.maximum_correctors, d->options.body_acceleration});
-        });
+    const auto make_provider = [&]
+    {
+        std::shared_ptr<const Solver::SourceStageProvider> provider;
+        collective_detail::collective_local_validation(mesh, "Allocate immutable source provider",
+            [&]
+            {
+                receipt = std::make_shared<SourceReceipt>();
+                if (d->options.qbmm_source_substep_relative_tolerance > 0)
+                    receipt->qbmm_source_schedule.assign(mesh.num_owned_cells(), 1);
+                if (d->options.eqmom_substep_controls && d->options.eqmom_retain_substep_schedule)
+                    receipt->eqmom_source_schedules.resize(mesh.num_owned_cells(),
+                        std::vector<eqmom_source_detail::SubstepSchedule>(d->options.phases.size()));
+                provider = std::make_shared<const Solver::SourceStageProvider>(Solver::SourceStageProvider{
+                    "ReactingMixtureCoupler:" + d->options.source_identity +
+                        (d->options.population_events
+                                ? (":population:" + std::to_string(d->options.population_events->identity.size()) +
+                                      ":" + d->options.population_events->identity + ":" +
+                                      std::to_string(d->options.population_events->revision))
+                                : std::string{}) +
+                        (d->options.qbmm_population
+                                ? (":qbmm:" + std::to_string(d->options.qbmm_population->metadata.identity.size()) +
+                                      ":" + d->options.qbmm_population->metadata.identity + ":" +
+                                      std::to_string(d->options.qbmm_population->metadata.revision))
+                                : std::string{}) +
+                        (d->options.eqmom_population
+                                ? (":eqmom:" + std::to_string(d->options.eqmom_population->metadata.identity.size()) +
+                                      ":" + d->options.eqmom_population->metadata.identity + ":" +
+                                      std::to_string(d->options.eqmom_population->metadata.revision))
+                                : std::string{}) +
+                        (d->flow->options().qbmm_bulk_gas_pool
+                                ? (":qbmm-pool:" + std::to_string(d->flow->options().qbmm_bulk_gas_pool->fingerprint()))
+                                : std::string{}) +
+                        (d->options.planar_motion
+                                ? (":motion:" + std::to_string(d->options.planar_motion->identity.size()) + ":" +
+                                      d->options.planar_motion->identity + ":" +
+                                      std::to_string(d->options.planar_motion->revision))
+                                : std::string{}) +
+                        (d->options.interphase
+                                ? (":interphase:" + std::to_string(d->options.interphase->metadata.identity.size()) +
+                                      ":" + d->options.interphase->metadata.identity + ":" +
+                                      std::to_string(d->options.interphase->metadata.revision))
+                                : std::string{}),
+                    d->options.source_revision, d->options.mechanism->catalog().fingerprint(),
+                    [engine = d->source_engine, receipt](const Solver::SourceStageContext& context)
+                    {
+                        // This is a communicating stage. Its local chemistry and each face stage own their fences.
+                        auto prepared =
+                            engine->prepare(context, receipt->qbmm_source_schedule, receipt->eqmom_source_schedules);
+                        engine->validate_face_receipts(prepared, context);
+                        Solver::SourceStageResult result;
+                        collective_detail::collective_local_validation(context.mesh, "Retain composed source receipt",
+                            [&]
+                            {
+                                receipt->transport = context.transport;
+                                receipt->prepared = std::move(prepared);
+                                result = receipt->prepared.result;
+                            });
+                        return result;
+                    },
+                    d->options.source_relative_tolerance, d->options.maximum_correctors, d->options.body_acceleration});
+            });
+        return provider;
+    };
     const bool has_qbmm = !d->flow->options().qbmm_families.empty();
+    std::optional<reacting_surface_detail::Preview> vented_preview;
     auto flow_trial = [&]
     {
+        if (d->vented_surface)
+        {
+            const auto& controls = *d->options.vented_surface;
+            const vented_detail::Boundary boundary{
+                controls.ambient_pressure, d->vented_surface->cap_faces(), controls.escape_eqmom};
+            std::function<Solver::Trial(double)> stage_flow;
+            collective_detail::collective_local_validation(mesh, "Prepare vented flow preview callback",
+                [&]
+                {
+                    stage_flow = [&](double elevation)
+                    {
+                        return d->flow->preview_vented(
+                            dt, *d->motion, elevation, make_provider(), &*d->lease, boundary);
+                    };
+                });
+            vented_preview.emplace(d->vented_surface->preview(*d->flow, d->options, *d->motion, dt, stage_flow));
+            return std::move(vented_preview->flow);
+        }
+        auto provider = make_provider();
         if (d->motion)
             return has_qbmm ? d->flow->preview_ale_with_qbmm_sources(
                                   dt, *d->motion, target_surface, std::move(provider), &*d->lease)
@@ -2816,6 +2867,11 @@ ReactingMixtureCoupler::Trial ReactingMixtureCoupler::preview(double dt)
             data->ledgers = std::move(receipt->prepared.ledgers);
             data->face_receipts = std::move(receipt->prepared.face_receipts);
             data->population_events = std::move(receipt->prepared.population_events);
+            if (vented_preview)
+            {
+                data->vented_surface.emplace(std::move(vented_preview->surface));
+                data->diagnostics.vented_surface.emplace(std::move(vented_preview->diagnostics));
+            }
         });
     // The flow trial retains the immutable provider lifetime. Release this
     // temporary duplicate only after exact receipt verification and publication.
@@ -2830,6 +2886,7 @@ void ReactingMixtureCoupler::commit(const Trial& trial)
     const auto& mesh = *d->flow->mesh();
     Solver::require_uniform_advancement(mesh, Solver::AdvancementOperation::ControllerCommit);
     Diagnostics candidate;
+    std::optional<reacting_surface_detail::Checkpoint> surface;
     collective_detail::collective_local_validation(mesh, "Reacting mixture commit preflight",
         [&]
         {
@@ -2838,12 +2895,20 @@ void ReactingMixtureCoupler::commit(const Trial& trial)
             require(d->generation != std::numeric_limits<std::uint64_t>::max(),
                 "Reacting mixture controller generation exhausted.");
             candidate = trial.d->diagnostics;
+            if (d->vented_surface)
+            {
+                require(
+                    trial.d->vented_surface.has_value(), "Vented surface trial has no retained receiver candidate.");
+                surface.emplace(d->vented_surface->prepare_commit(*trial.d->vented_surface));
+            }
         });
     const Solver::ControllerRestartDiagnostics diagnostics{d->options.mechanism->reactions().size(), &candidate};
     if (d->motion)
         d->flow->commit_planar_impl(trial.d->flow, *d->motion, &*d->lease, &diagnostics);
     else
         d->flow->commit_fixed(trial.d->flow, &*d->lease, &diagnostics);
+    if (surface)
+        d->vented_surface->publish(std::move(*surface));
     d->diagnostics = std::move(candidate);
     ++d->generation;
 }
@@ -2858,14 +2923,22 @@ ReactingMixtureCoupler::Checkpoint ReactingMixtureCoupler::checkpoint() const
     Checkpoint result;
     result.owner = this;
     result.flow = d->motion ? d->flow->checkpoint(*d->motion) : d->flow->checkpoint();
-    result.diagnostics = d->diagnostics;
-    result.diagnostics.flow.body_acceleration_m_per_s2 = result.flow.diagnostics.body_acceleration_m_per_s2;
+    collective_detail::collective_local_validation(*d->flow->mesh(), "Reacting mixture checkpoint capture",
+        [&]
+        {
+            result.diagnostics = d->diagnostics;
+            result.diagnostics.flow.body_acceleration_m_per_s2 = result.flow.diagnostics.body_acceleration_m_per_s2;
+            if (d->vented_surface)
+                result.vented_surface =
+                    std::make_shared<const reacting_surface_detail::Checkpoint>(d->vented_surface->checkpoint());
+        });
     return result;
 }
 void ReactingMixtureCoupler::restore(const Checkpoint& checkpoint)
 {
     collective_detail::require_uniform_value(*d->flow->mesh(), d->generation, "Reacting mixture restore generation");
     Diagnostics restored;
+    std::optional<reacting_surface_detail::Checkpoint> surface;
     collective_detail::collective_local_validation(*d->flow->mesh(), "Reacting mixture checkpoint owner",
         [&]
         {
@@ -2873,17 +2946,25 @@ void ReactingMixtureCoupler::restore(const Checkpoint& checkpoint)
             require(d->generation != std::numeric_limits<std::uint64_t>::max(),
                 "Reacting mixture controller generation exhausted.");
             restored = checkpoint.diagnostics;
+            if (d->vented_surface)
+            {
+                require(bool(checkpoint.vented_surface), "Vented surface checkpoint has no receiver state.");
+                surface.emplace(d->vented_surface->prepare_restore(*checkpoint.vented_surface));
+            }
         });
     if (d->motion)
         d->flow->restore(checkpoint.flow, *d->motion, &*d->lease);
     else
         d->flow->restore(checkpoint.flow, &*d->lease);
+    if (surface)
+        d->vented_surface->publish(std::move(*surface));
     d->diagnostics = std::move(restored);
     ++d->generation;
 }
 
 std::vector<std::byte> ReactingMixtureCoupler::serialize_qbmm_restart() const
 {
+    require(!d->vented_surface, "Vented surface state requires the coupled portable restart format.");
     if (!d->motion && !d->flow->options().qbmm_model.bulk_gas_conversion &&
         !d->flow->options().qbmm_model.capillarity && !uses_qbmm_explicit_transport(d->flow->options().qbmm_model))
         return d->flow->serialize_qbmm_restart();
@@ -2895,15 +2976,15 @@ std::vector<std::byte> ReactingMixtureCoupler::serialize_qbmm_restart() const
 
 void ReactingMixtureCoupler::restore_qbmm_restart(std::span<const std::byte> payload)
 {
+    require(!d->vented_surface, "Vented surface state requires the coupled portable restart format.");
     const auto& mesh = *d->flow->mesh();
     collective_detail::require_uniform_value(mesh, d->generation, "Reacting mixture restart generation");
     require(d->generation != std::numeric_limits<std::uint64_t>::max(),
         "Reacting mixture controller generation exhausted.");
     Diagnostics restored;
     const auto* target = d->options.planar_motion.get();
-    const Solver::ControllerRestartDiagnostics diagnostics{d->options.mechanism->reactions().size(), nullptr,
-        &restored, d->source_engine.get(),
-        [](const void* context, const Solver::State& candidate)
+    const Solver::ControllerRestartDiagnostics diagnostics{d->options.mechanism->reactions().size(), nullptr, &restored,
+        d->source_engine.get(), [](const void* context, const Solver::State& candidate)
         {
             const auto& engine = *static_cast<const SourceEngine*>(context);
             for (const auto& cell : candidate.cells)
