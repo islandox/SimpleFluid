@@ -19,7 +19,9 @@ AMR, and their geometry/remap work are maintained separately.
    and a checked-in combined RANS-plus-bubble user example.
 7. Physically validate and harden the constrained planar-ALE path, then qualify
    wider vapor transport/escape, prescribed inlet composition, and phase-aware
-   conservative coupling before widening its support matrix.
+   conservative coupling before widening its support matrix (native multiphysics
+   coupling, vented escape, wall thermal, SST/SST-SAS, and v14 coupled restart
+   contracts are implemented in [docs/architecture/](docs/architecture/low_mach_coupled_qualification_and_restart.md)).
 8. Close the remaining foundational validation gaps: Ghia cavity profile checks
    and bundled OpenFOAM centerline tolerances.
 

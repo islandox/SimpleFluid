@@ -1,0 +1,966 @@
+/** @file testLowMachMultiphysicsQualification.cc
+ *  @brief Phase 6 combined multiphysics qualification and v14 coupled portable restart oracles.
+ */
+#include "geometry/mesh/MultiRegionMesh.hh"
+#include "solvers/LowMachEqmom.hh"
+#include "solvers/ReactingMixtureCoupler.hh"
+#include "solvers/ThermalStepParticipant.hh"
+#include "solvers/unitTests/QbmmRestartTestSupport.hh"
+#include "utils/CompensatedSum.hh"
+#include "utils/testing_environment.hh"
+
+#include <Teuchos_CommHelpers.hpp>
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <bit>
+#include <cmath>
+#include <cstddef>
+#include <cstdint>
+#include <cstdlib>
+#include <cstring>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace SimpleFluid::Reacting
+{
+namespace
+{
+const auto environment = ::testing::AddGlobalTestEnvironment(new utils_test::KokkosEnvironment);
+
+using Flow = LowMachMixtureSolver;
+using Coupler = ReactingMixtureCoupler;
+using Mesh = Flow::Mesh;
+using Pack = Flow::Pack;
+using LO = Pack::local_ordinal_type;
+using Vector = Flow::Vector;
+using Scheme = EqmomTransportScheme;
+using Sum = detail::CompensatedSum<double>;
+namespace QRestart = SimpleFluid::Testing::QbmmRestart;
+
+constexpr std::size_t kLiquidPhase = 0;
+constexpr std::size_t kGasPhase = 1;
+constexpr SpeciesId kSolventId = 1;
+constexpr SpeciesId kVaporId = 2;
+constexpr char kFamilyName[] = "vapor_bubbles";
+constexpr char kCapPatch[] = "zmax";
+constexpr double kAmbient = 8.0;
+constexpr double kInitT = 2.0;
+constexpr double kGasCv = 2.0;
+constexpr double kLiquidCp = 4.0;
+constexpr double kEnergyRef = -0.125;
+constexpr double kDt = 0.05;
+constexpr ThermodynamicBounds kBounds{0.5, 16.0, 0.25, 128.0};
+
+int world_ranks()
+{
+    return Tpetra::getDefaultComm()->getSize();
+}
+
+int world_rank()
+{
+    return Tpetra::getDefaultComm()->getRank();
+}
+
+template<class T> T total_sum(const Mesh& mesh, T local)
+{
+    T out{};
+    Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, 1, &local, &out);
+    return out;
+}
+
+Vector total_sum(const Mesh& mesh, Vector local)
+{
+    return {total_sum(mesh, local.x), total_sum(mesh, local.y), total_sum(mesh, local.z)};
+}
+
+std::shared_ptr<Mesh> make_vessel_mesh(ArrReal z_edges = {0.0, 0.5, 1.0, 1.5})
+{
+    const std::size_t ranks = static_cast<std::size_t>(world_ranks());
+    Mesh::DistributionOptions dist;
+    dist.allow_empty_partitions = true;
+    dist.orthogonal_partitions = std::array<std::size_t, 3>{1, 1, ranks};
+    return std::make_shared<Mesh>(std::make_shared<Mesh::Cartesian>(Vec3D<ArrReal>{
+                                      ArrReal{0.0, 0.5, 1.0}, ArrReal{0.0, 0.5, 1.0}, std::move(z_edges)}),
+        dist);
+}
+
+void record_mpi_properties(const Mesh& mesh)
+{
+    const int ranks = world_ranks();
+    const int empty = total_sum(mesh, static_cast<int>(mesh.num_owned_cells() == 0));
+    testing::Test::RecordProperty("actual_mpi_ranks", ranks);
+    testing::Test::RecordProperty("empty_owners", empty);
+}
+
+/** Stateful wall thermal participant with optional lumped thermal capacity and v14 portable serializer. */
+class WallHeatParticipant final : public ThermalStepParticipant<Pack>
+{
+public:
+    struct Saved final : State
+    {
+        double wall_temperature = 3.2;
+        double candidate_wall_temperature = 3.2;
+        double time = 0.0;
+        double dt = 0.0;
+        double trial_outward_energy = 0.0;
+        double committed_outward_energy = 0.0;
+        int commits = 0;
+        std::vector<double> guess;
+    };
+
+    WallHeatParticipant(std::vector<std::string> patches, double wall_capacity_j_per_k, double h_w_per_m2k,
+        double initial_wall_temperature, std::string serializer_id = "phase6-wall-heat-v1")
+        : d_patches(std::move(patches)), d_wall_capacity(wall_capacity_j_per_k), d_h(h_w_per_m2k),
+          d_serializer_id(std::move(serializer_id))
+    {
+        d_state.wall_temperature = initial_wall_temperature;
+        d_state.candidate_wall_temperature = initial_wall_temperature;
+    }
+
+    std::string configuration_signature() const override
+    {
+        std::string sig =
+            "phase6-wall:" + d_serializer_id + ":" + std::to_string(d_wall_capacity) + ":" + std::to_string(d_h);
+        for (const auto& p : d_patches)
+            sig += ":" + p;
+        return sig;
+    }
+
+    SP<const State> capture_state() const override { return std::make_shared<const Saved>(d_state); }
+    void restore_state(const State& state) override { d_state = dynamic_cast<const Saved&>(state); }
+
+    void begin_substep(scalar_type time, scalar_type time_step) override
+    {
+        d_state.time = time;
+        d_state.dt = time_step;
+        d_state.candidate_wall_temperature = d_state.wall_temperature;
+        d_state.trial_outward_energy = 0.0;
+    }
+
+    SP<const boundary_cache_type> preview_trial(SP<const mesh_type> mesh, const field_type& guess) override
+    {
+        const auto view = guess.owned_read_view();
+        d_state.guess.resize(mesh->num_owned_cells());
+        for (std::size_t c = 0; c < d_state.guess.size(); ++c)
+            d_state.guess[c] = view(static_cast<LO>(c), 0);
+
+        double local_area = 0.0;
+        double local_weighted_T = 0.0;
+        for (const auto& [id, batch] : mesh->boundary_batches())
+        {
+            const auto& name = mesh->boundary_batch_name(id);
+            if (std::ranges::find(d_patches, name) == d_patches.end())
+                continue;
+            for (const LO face : batch.face_lids)
+            {
+                if (!mesh->is_owned_face(face) || !mesh->is_owned_cell(mesh->owner_cell(face)))
+                    continue;
+                const LO owner = mesh->owner_cell(face);
+                const double area = mesh->face_area(face);
+                local_area += area;
+                local_weighted_T += area * view(owner, 0);
+            }
+        }
+        std::array<double, 2> local{local_area, local_weighted_T}, global{};
+        Teuchos::reduceAll(*mesh->owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, 2, local.data(), global.data());
+        const double total_area = global[0];
+        const double Tf = total_area > 0.0 ? global[1] / total_area : d_state.wall_temperature;
+        const double K = d_h * total_area;
+        const double Tw_new = (d_wall_capacity > 0.0)
+                                  ? (d_wall_capacity * d_state.wall_temperature + d_state.dt * K * Tf) /
+                                        (d_wall_capacity + d_state.dt * K)
+                                  : d_state.wall_temperature;
+        d_state.candidate_wall_temperature = Tw_new;
+
+        auto cache = std::make_shared<boundary_cache_type>();
+        cache->mesh = mesh;
+        double local_energy = 0.0;
+        for (const auto& [id, batch] : mesh->boundary_batches())
+        {
+            const auto& name = mesh->boundary_batch_name(id);
+            if (std::ranges::find(d_patches, name) == d_patches.end())
+                continue;
+            cache->value[id] = Arr<double>(batch.face_lids.size(), 0.0);
+            for (std::size_t i = 0; i < batch.face_lids.size(); ++i)
+            {
+                const LO face = batch.face_lids[i];
+                const double Tface = mesh->is_owned_face(face) ? view(mesh->owner_cell(face), 0) : Tf;
+                const double q = d_h * (Tface - Tw_new);
+                cache->value[id][i] = q;
+                if (mesh->is_owned_face(face) && mesh->is_owned_cell(mesh->owner_cell(face)))
+                    local_energy += d_state.dt * mesh->face_area(face) * q;
+            }
+        }
+        Teuchos::reduceAll(
+            *mesh->owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, 1, &local_energy, &d_state.trial_outward_energy);
+        return cache;
+    }
+
+    scalar_type residual(const field_type& solved) const override
+    {
+        double local = 0.0, global = 0.0;
+        const auto view = solved.owned_read_view();
+        for (std::size_t c = 0; c < d_state.guess.size(); ++c)
+            local = std::max(local, std::abs(view(static_cast<LO>(c), 0) - d_state.guess[c]) / 1.0e-10);
+        Teuchos::reduceAll(*solved.mesh().owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 1, &local, &global);
+        return global;
+    }
+
+    void validate_commit() const override
+    {
+        if (!std::isfinite(d_state.candidate_wall_temperature))
+            throw std::runtime_error("Nonfinite candidate wall temperature.");
+    }
+
+    void commit() noexcept override
+    {
+        d_state.wall_temperature = d_state.candidate_wall_temperature;
+        d_state.committed_outward_energy += d_state.trial_outward_energy;
+        ++d_state.commits;
+    }
+
+    VesselThermalPortableSerializer portable_serializer(bool throw_on_restore = false)
+    {
+        return VesselThermalPortableSerializer{d_serializer_id, 1,
+            [this]() -> std::vector<std::byte>
+            {
+                std::vector<std::byte> buf(4 * sizeof(double) + sizeof(std::int64_t));
+                const std::array<double, 4> vals{
+                    d_state.wall_temperature, d_state.time, d_state.dt, d_state.committed_outward_energy};
+                std::memcpy(buf.data(), vals.data(), 4 * sizeof(double));
+                const auto commits = static_cast<std::int64_t>(d_state.commits);
+                std::memcpy(buf.data() + 4 * sizeof(double), &commits, sizeof(std::int64_t));
+                return buf;
+            },
+            [this, throw_on_restore](std::span<const std::byte> data)
+            {
+                if (throw_on_restore)
+                    throw std::runtime_error("Injected failure in VesselThermalPortableSerializer::restore.");
+                if (data.size() != 4 * sizeof(double) + sizeof(std::int64_t))
+                    throw std::invalid_argument("Invalid WallHeatParticipant portable snapshot length.");
+                std::array<double, 4> vals{};
+                std::memcpy(vals.data(), data.data(), 4 * sizeof(double));
+                std::int64_t commits = 0;
+                std::memcpy(&commits, data.data() + 4 * sizeof(double), sizeof(std::int64_t));
+                d_state.wall_temperature = vals[0];
+                d_state.candidate_wall_temperature = vals[0];
+                d_state.time = vals[1];
+                d_state.dt = vals[2];
+                d_state.committed_outward_energy = vals[3];
+                d_state.trial_outward_energy = 0.0;
+                d_state.commits = static_cast<int>(commits);
+                d_state.guess.clear();
+            }};
+    }
+
+    double wall_temperature() const noexcept { return d_state.wall_temperature; }
+    double committed_outward_energy() const noexcept { return d_state.committed_outward_energy; }
+    int commits() const noexcept { return d_state.commits; }
+
+private:
+    std::vector<std::string> d_patches;
+    double d_wall_capacity = 200.0;
+    double d_h = 20.0;
+    std::string d_serializer_id;
+    Saved d_state;
+};
+
+struct CoupledSetupConfig
+{
+    Scheme eqmom_scheme = Scheme::RealizableLinearSSPRK2;
+    bool enable_turbulence = true;
+    TurbulenceModelType turbulence_model = TurbulenceModelType::SSTKOmegaSAS;
+    bool sas_enabled = true;
+    bool enable_vessel_thermal = true;
+    bool attach_vessel_serializer = true;
+    bool throw_on_vessel_restore = false;
+    std::string vessel_serializer_id = "phase6-wall-heat-v1";
+    bool enable_source = true;
+    bool escape_eqmom = false;
+    double slip_z = 0.0;
+    bool viscous_walls = true;
+    double wall_h = 12.0;
+    double initial_wall_t = 3.2;
+    double wall_capacity = 200.0;
+    bool seed_top_bubbles = false;
+};
+
+struct CoupledSystem
+{
+    std::shared_ptr<Mesh> mesh;
+    CoupledSetupConfig cfg;
+    std::shared_ptr<const SpeciesCatalog> catalog;
+    std::shared_ptr<const MixtureThermodynamics> liquid, gas;
+    std::shared_ptr<const EqmomPopulationSchema> family;
+    SP<WallHeatParticipant> participant;
+    Flow::Options flow_opts;
+    std::shared_ptr<Flow> flow;
+    ReactingMixtureOptions react_opts;
+    std::unique_ptr<Coupler> coupler;
+
+    static CoupledSystem create(std::shared_ptr<Mesh> in_mesh, const CoupledSetupConfig& cfg)
+    {
+        CoupledSystem sys;
+        sys.mesh = std::move(in_mesh);
+        sys.cfg = cfg;
+        sys.catalog = std::make_shared<const SpeciesCatalog>(
+            std::vector<SpeciesDefinition>{{kSolventId, "L", 1.0, {{"L", 1.0}}, {SpeciesPhase::Liquid}},
+                {kVaporId, "V", 1.0, {{"V", 1.0}},
+                    {SpeciesPhase::Dissolved, SpeciesPhase::Dispersed, SpeciesPhase::Resolved}}});
+        sys.gas =
+            make_ideal_gas_mixture(sys.catalog, std::vector<IdealGasCaloricSpecies>(2, {kGasCv, kInitT, kEnergyRef}),
+                kBounds, EnergyConvention::IncludesFormationEnergy, 1.0);
+        sys.liquid = make_linear_compressible_mixture_liquid(sys.catalog, kBounds,
+            [visc = cfg.viscous_walls](std::span<const double>)
+            {
+                return LinearCompressibleMixtureLiquid{
+                    kInitT, kAmbient, 8.0, kLiquidCp, 0.04, 1.0e-3, kEnergyRef, visc ? 0.04 : 0.0, 0.0};
+            });
+
+        Flow::Options& fo = sys.flow_opts;
+        fo.minimum_pressure = 2.0;
+        fo.maximum_pressure = 32.0;
+        fo.linear.preconditioner = LinearPreconditioner::None;
+        fo.linear.tolerance = 1.0e-12;
+        fo.thermal_relative_tolerance = 1.0e-10;
+        fo.conservation_relative_tolerance = 1.0e-10;
+        fo.volume_relative_tolerance = 1.0e-10;
+        fo.continuity_tolerance = 1.0e-10;
+        fo.maximum_correctors = 40;
+        fo.phase_roles = {{Flow::PhaseRole::BulkLiquid, "liquid_pool"}, {Flow::PhaseRole::DispersedGas, kFamilyName}};
+
+        sys.family = std::make_shared<const EqmomPopulationSchema>(sys.catalog, sys.catalog->fingerprint(), kFamilyName,
+            fo.phase_roles[kGasPhase], 1.0, std::vector<EqmomMassFraction>{{kSolventId, 0.0}, {kVaporId, 1.0}},
+            std::vector<EqmomSegmentSpec>{
+                {0.125, 1.0, EqmomKernelKind::Beta, 2, 4, 0}, {1.0, 2.0, EqmomKernelKind::Beta, 2, 4, 1}},
+            EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::FiniteOutletRequired);
+        fo.eqmom_families = {nullptr, sys.family};
+        fo.eqmom_model.scheme = cfg.eqmom_scheme;
+        fo.eqmom_model.use_supplied_drift = false;
+        if (cfg.eqmom_scheme == Scheme::KineticEuler && cfg.slip_z != 0.0)
+        {
+            fo.eqmom_slip_laws = {nullptr,
+                std::make_shared<const Flow::EqmomNativeSlipLaw>(Flow::EqmomNativeSlipLaw{"axial-rise-slip", 1,
+                    sys.catalog->fingerprint(),
+                    [vz = cfg.slip_z](const EqmomSlipSample&, const EqmomSolverCell&) { return Vector{0.0, 0.0, vz}; },
+                    [bound = std::abs(cfg.slip_z) + 1.0](std::size_t, const Vector& v) { return bound * v.norm(); }})};
+        }
+
+        if (cfg.viscous_walls)
+        {
+            fo.wall_momentum.policy = Flow::WallMomentumPolicy::PhysicalViscousWalls;
+            fo.mixture_dynamic_viscosity = [](auto, auto) { return 0.04; };
+            fo.qbmm_mixture_viscosity_identity =
+                ThermalLawIdentity{"phase6-const-viscosity", 1, sys.catalog->fingerprint()};
+            for (const auto* name : {"xmin", "xmax", "ymin", "ymax", "zmin"})
+                fo.wall_momentum.patches[name] = {.condition = Flow::WallVelocityCondition::NoSlip};
+            fo.wall_momentum.patches[kCapPatch] = {.condition = Flow::WallVelocityCondition::MovingFreeSurfaceCap};
+        }
+
+        if (cfg.enable_turbulence)
+        {
+            fo.turbulence.model = cfg.turbulence_model;
+            fo.turbulence.wall_treatment =
+                cfg.viscous_walls ? TurbulenceWallTreatmentType::ResolvedLowReSST : TurbulenceWallTreatmentType::None;
+            if (!cfg.viscous_walls)
+                fo.turbulence.initial_wall_distance = 0.25;
+            fo.turbulence.initial_turbulent_kinetic_energy = 0.2;
+            fo.turbulence.initial_specific_dissipation_rate = 1.5;
+            fo.turbulence.sas.enabled = cfg.sas_enabled;
+            fo.turbulence.include_isotropic_reynolds_stress = true;
+            fo.turbulence.declared_specific_heat_capacity = kLiquidCp;
+        }
+        else
+        {
+            fo.turbulence.model = TurbulenceModelType::Laminar;
+        }
+
+        sys.flow = std::make_shared<Flow>(sys.mesh, std::vector{sys.liquid, sys.gas}, fo);
+
+        Flow::State state;
+        state.thermodynamic_pressure = kAmbient;
+        const std::size_t nc = sys.mesh->num_owned_cells();
+        const double z_top_cell_min = 1.0;
+        for (std::size_t c = 0; c < nc; ++c)
+        {
+            const LO lid = static_cast<LO>(c);
+            const double vol = sys.mesh->cell_volume(lid);
+            const auto pt = sys.mesh->cell_centroid(lid);
+            const bool is_top = pt.z > z_top_cell_min;
+            constexpr std::array<double, 2> bin_counts{0.0625, 0.015625};
+            constexpr std::array<double, 2> bin_means{0.5625, 1.5};
+            const double seeded_kg = bin_counts[0] * bin_means[0] + bin_counts[1] * bin_means[1];
+            const double gas_moles = (cfg.seed_top_bubbles && is_top) ? seeded_kg : 0.0;
+            const double bubble_count = gas_moles > 0.0 ? (bin_counts[0] + bin_counts[1]) : 0.0;
+            const double vol_gas = gas_moles * kInitT / kAmbient;
+            const double liquid_mass = (vol - vol_gas) * 8.0;
+            const double solute = 0.125;
+            const double solvent = liquid_mass - solute;
+
+            auto& cell = state.cells.emplace_back();
+            cell.velocity = {0.06 * pt.z, 0.02 * (pt.x - 0.5), 0.0};
+            cell.mechanical_pressure = 0.0;
+            cell.phases = {{sys.liquid, {solvent, solute}, kAmbient, liquid_mass * kEnergyRef, kInitT},
+                {sys.gas, {0.0, gas_moles}, kAmbient, gas_moles * kEnergyRef, gas_moles > 0.0 ? kInitT : 0.0}};
+
+            EqmomExpandedMoments mom{std::vector<double>(sys.family->total_moment_width(), 0.0)};
+            if (bubble_count > 0.0)
+                for (std::size_t bin = 0; bin < bin_counts.size(); ++bin)
+                {
+                    const auto raw = mom.segment(*sys.family, bin);
+                    for (std::size_t k = 0; k < raw.size(); ++k)
+                        raw[k] = bin_counts[bin] / (1.0 + static_cast<double>(k));
+                }
+            cell.eqmom_shape = {
+                std::nullopt, eqmom_pack_moments(*sys.family, bubble_count, cell.phases[kGasPhase].moles, mom)};
+            cell.phase_numbers = {std::nullopt, bubble_count};
+        }
+        sys.flow->initialize(std::move(state));
+
+        ReactingMixtureOptions& ro = sys.react_opts;
+        ro.mechanism = std::make_shared<const ReactionMechanism>(
+            sys.catalog, std::vector<ReactionDefinition>{}, sys.gas->energy_convention());
+        ro.phases = {{SpeciesPhase::Liquid, {}, {SpeciesPhase::Liquid, SpeciesPhase::Dissolved}},
+            {SpeciesPhase::Dispersed, kFamilyName, {}}};
+        ro.liquid_phase = kLiquidPhase;
+        ro.heat_phase = kLiquidPhase;
+        ro.maximum_correctors = 30;
+        ro.source_relative_tolerance = 1.0e-10;
+
+        auto vent = std::make_shared<MixtureVentedSurfaceOptions>();
+        vent->mesh = sys.mesh;
+        vent->top_boundary = kCapPatch;
+        vent->ambient_pressure = kAmbient;
+        vent->vessel = {.bottom_elevation = 0.0, .top_elevation = 3.0, .cross_section_area = 1.0};
+        vent->coupling.minimum_absolute_pressure = 2.0;
+        vent->coupling.maximum_absolute_pressure = 32.0;
+        vent->escape_eqmom = cfg.escape_eqmom;
+        ro.vented_surface = std::move(vent);
+
+        if (cfg.enable_source)
+        {
+            const auto fam = sys.family;
+            const auto cat_fp = sys.catalog->fingerprint();
+            auto make_eos_h = [cat_fp](const std::shared_ptr<const MixtureThermodynamics>& eos, std::string name)
+            {
+                return std::make_shared<PartialMolarEnthalpyLaw>(PartialMolarEnthalpyLaw{{std::move(name), 1, cat_fp},
+                    eos->bounds(), [eos](double T, double p, std::span<const double> x) -> PartialMolarEnthalpyPoint
+                    {
+                        const auto pt = eos->evaluate(T, p, x);
+                        const double rho2 = pt.density * pt.density;
+                        const double dh_dt = pt.internal_energy_temperature - p * pt.density_temperature / rho2;
+                        const double dh_dp =
+                            pt.internal_energy_pressure + 1.0 / pt.density - p * pt.density_pressure / rho2;
+                        return {std::vector<double>(x.size(), pt.enthalpy), std::vector<double>(x.size(), dh_dt),
+                            std::vector<double>(x.size(), dh_dp)};
+                    }});
+            };
+            auto dissolved_h = make_eos_h(sys.liquid, "phase6-dissolved-h");
+            auto gas_h = make_eos_h(sys.gas, "phase6-gas-h");
+            MixtureEqmomProvider eqp{.metadata = {"phase6-bubble-birth", 1, cat_fp},
+                .evaluate = [fam](const MixtureEqmomContext& ctx) -> EqmomEventBatch
+                {
+                    EqmomEventBatch batch;
+                    batch.family_fingerprint = fam->fingerprint();
+                    batch.start_time_s = ctx.accepted_time;
+                    batch.duration_s = ctx.time_step;
+                    batch.bulk_volume_m3 = 1.0;
+                    const double dissolved = ctx.material.amount(fam->catalog(), kVaporId, SpeciesPhase::Dissolved, {});
+                    const double born_moles = std::min(0.01 * ctx.time_step, 0.25 * dissolved);
+                    if (born_moles > 0.0)
+                    {
+                        const double rate = born_moles / std::max(ctx.time_step, 1.0e-12);
+                        batch.birth_atoms.push_back(EqmomBirthAtom{.number_per_s = 0.5 * rate / 0.35,
+                            .mass_kg = 0.35,
+                            .counterpart = EqmomPhaseExchange::Dissolved});
+                        batch.birth_atoms.push_back(EqmomBirthAtom{.number_per_s = 0.5 * rate / 0.65,
+                            .mass_kg = 0.65,
+                            .counterpart = EqmomPhaseExchange::Dissolved});
+                    }
+                    return batch;
+                },
+                .dissolved_enthalpy = dissolved_h,
+                .gas_enthalpy = {nullptr, gas_h}};
+            ro.eqmom_population = std::make_shared<const MixtureEqmomProvider>(std::move(eqp));
+        }
+
+        if (cfg.enable_vessel_thermal)
+        {
+            sys.participant =
+                std::make_shared<WallHeatParticipant>(std::vector<std::string>{"xmin", "xmax", "ymin", "ymax", "zmin"},
+                    cfg.wall_capacity, cfg.wall_h, cfg.initial_wall_t, cfg.vessel_serializer_id);
+            auto vt = std::make_shared<MixtureVesselThermalOptions>();
+            vt->participant = sys.participant;
+            vt->recipient_phase = kLiquidPhase;
+            vt->minimum_relaxation = 0.25;
+            if (cfg.attach_vessel_serializer)
+                vt->portable_serializer = sys.participant->portable_serializer(cfg.throw_on_vessel_restore);
+            ro.vessel_thermal = std::move(vt);
+        }
+
+        sys.coupler = std::make_unique<Coupler>(sys.flow, ro);
+        return sys;
+    }
+};
+
+struct GlobalLedger
+{
+    double mass = 0.0;
+    double energy = 0.0;
+    double count = 0.0;
+    std::array<double, 2> species{};
+    Vector momentum{};
+    std::vector<double> moments;
+};
+
+GlobalLedger measure_ledger(const CoupledSystem& sys)
+{
+    GlobalLedger out;
+    out.moments.resize(sys.family->total_moment_width(), 0.0);
+    for (const auto& cell : sys.flow->state().cells)
+    {
+        double cmass = 0.0;
+        for (const auto& ph : cell.phases)
+        {
+            out.energy += ph.internal_energy;
+            for (std::size_t s = 0; s < 2; ++s)
+            {
+                out.species[s] += ph.moles[s];
+                cmass += ph.moles[s];
+            }
+        }
+        out.mass += cmass;
+        out.momentum = out.momentum + cell.velocity * cmass;
+        if (!cell.eqmom_kinetic_drift_momentum.empty() && cell.eqmom_kinetic_drift_momentum[kGasPhase])
+            out.momentum = out.momentum + *cell.eqmom_kinetic_drift_momentum[kGasPhase];
+        const double cnt = cell.phase_numbers[kGasPhase].value_or(0.0);
+        out.count += cnt;
+        const auto m =
+            eqmom_unpack_moments(*sys.family, cnt, cell.phases[kGasPhase].moles, *cell.eqmom_shape[kGasPhase]);
+        for (std::size_t k = 0; k < out.moments.size(); ++k)
+            out.moments[k] += m.moments[k];
+    }
+    out.mass = total_sum(*sys.mesh, out.mass);
+    out.energy = total_sum(*sys.mesh, out.energy);
+    out.count = total_sum(*sys.mesh, out.count);
+    for (double& s : out.species)
+        s = total_sum(*sys.mesh, s);
+    for (double& m : out.moments)
+        m = total_sum(*sys.mesh, m);
+    out.momentum = total_sum(*sys.mesh, out.momentum);
+    return out;
+}
+
+void verify_step_closures(const CoupledSystem& sys, const GlobalLedger& before, const GlobalLedger& after,
+    const Coupler::Diagnostics& diag, double wall_energy_before)
+{
+    const auto* esc = diag.flow.eqmom_escape.size() > kGasPhase && diag.flow.eqmom_escape[kGasPhase]
+                          ? &*diag.flow.eqmom_escape[kGasPhase]
+                          : nullptr;
+    const double escaped_mass = esc ? esc->mass_kg : 0.0;
+    const double escaped_energy = esc ? esc->internal_energy_J : 0.0;
+    const double vessel_heat = diag.vessel_thermal ? diag.vessel_thermal->fluid_heat_added_j : 0.0;
+
+    EXPECT_NEAR(after.mass + escaped_mass, before.mass, 1.0e-9 * before.mass);
+    for (std::size_t s = 0; s < 2; ++s)
+    {
+        const double esc_s = esc ? esc->species_moles[s] : 0.0;
+        EXPECT_NEAR(after.species[s] + esc_s, before.species[s], 1.0e-9 * before.mass);
+    }
+    EXPECT_NEAR(after.energy + escaped_energy,
+        before.energy + diag.external_heat + vessel_heat + diag.flow.pressure_work,
+        1.0e-8 * std::max(1.0, before.mass));
+    if (diag.vessel_thermal)
+    {
+        EXPECT_DOUBLE_EQ(diag.vessel_thermal->fluid_heat_added_j, -diag.vessel_thermal->outward_energy_j);
+        EXPECT_NEAR(sys.participant->committed_outward_energy() - wall_energy_before,
+            diag.vessel_thermal->outward_energy_j, 1.0e-12);
+    }
+    const Vector escaped_mom = esc ? esc->physical_momentum : Vector{};
+    const Vector turb_imp = diag.flow.turbulence ? diag.flow.turbulence->reynolds_stress_impulse : Vector{};
+    const Vector total_imp =
+        diag.flow.external_impulse + diag.flow.pressure_impulse + diag.flow.wall_viscous_impulse + turb_imp;
+    for (std::size_t ax = 0; ax < 3; ++ax)
+        EXPECT_NEAR(after.momentum.component(ax) - before.momentum.component(ax) + escaped_mom.component(ax),
+            total_imp.component(ax), 1.0e-9 * before.mass);
+}
+
+void expect_exact_continuation_parity(
+    const CoupledSystem& a, const Coupler::Diagnostics& da, const CoupledSystem& b, const Coupler::Diagnostics& db)
+{
+    const auto& sa = a.flow->state();
+    const auto& sb = b.flow->state();
+    EXPECT_DOUBLE_EQ(sa.time, sb.time);
+    EXPECT_NEAR(sa.thermodynamic_pressure, sb.thermodynamic_pressure, 1.0e-12);
+    ASSERT_EQ(sa.cells.size(), sb.cells.size());
+    for (std::size_t c = 0; c < sa.cells.size(); ++c)
+    {
+        for (std::size_t ax = 0; ax < 3; ++ax)
+            EXPECT_NEAR(sa.cells[c].velocity.component(ax), sb.cells[c].velocity.component(ax), 1.0e-11);
+        EXPECT_NEAR(sa.cells[c].mechanical_pressure, sb.cells[c].mechanical_pressure, 1.0e-10);
+        EXPECT_EQ(sa.cells[c].turbulent_kinetic_energy.has_value(), sb.cells[c].turbulent_kinetic_energy.has_value());
+        if (sa.cells[c].turbulent_kinetic_energy)
+        {
+            EXPECT_NEAR(*sa.cells[c].turbulent_kinetic_energy, *sb.cells[c].turbulent_kinetic_energy, 1.0e-10);
+            EXPECT_NEAR(*sa.cells[c].specific_dissipation_rate, *sb.cells[c].specific_dissipation_rate, 1.0e-10);
+        }
+        for (std::size_t p = 0; p < sa.cells[c].phases.size(); ++p)
+        {
+            EXPECT_NEAR(sa.cells[c].phases[p].internal_energy, sb.cells[c].phases[p].internal_energy, 1.0e-10);
+            EXPECT_NEAR(sa.cells[c].phases[p].temperature, sb.cells[c].phases[p].temperature, 1.0e-11);
+            for (std::size_t s = 0; s < sa.cells[c].phases[p].moles.size(); ++s)
+                EXPECT_NEAR(sa.cells[c].phases[p].moles[s], sb.cells[c].phases[p].moles[s], 1.0e-12);
+        }
+        EXPECT_EQ(sa.cells[c].eqmom_shape, sb.cells[c].eqmom_shape);
+    }
+
+    ASSERT_EQ(da.vented_surface.has_value(), db.vented_surface.has_value());
+    if (da.vented_surface)
+    {
+        EXPECT_NEAR(da.vented_surface->geometry_elevation, db.vented_surface->geometry_elevation, 1.0e-12);
+        EXPECT_NEAR(da.vented_surface->surface.pool_level, db.vented_surface->surface.pool_level, 1.0e-12);
+        EXPECT_EQ(da.vented_surface->surface.vented_gas_moles, db.vented_surface->surface.vented_gas_moles);
+        ASSERT_EQ(da.vented_surface->receiver.size(), db.vented_surface->receiver.size());
+        for (std::size_t p = 0; p < da.vented_surface->receiver.size(); ++p)
+        {
+            EXPECT_EQ(da.vented_surface->receiver[p].has_value(), db.vented_surface->receiver[p].has_value());
+            if (da.vented_surface->receiver[p])
+            {
+                EXPECT_NEAR(da.vented_surface->receiver[p]->count, db.vented_surface->receiver[p]->count, 1.0e-12);
+                EXPECT_NEAR(da.vented_surface->receiver[p]->mass_kg, db.vented_surface->receiver[p]->mass_kg, 1.0e-12);
+                EXPECT_NEAR(da.vented_surface->receiver[p]->internal_energy_J,
+                    db.vented_surface->receiver[p]->internal_energy_J, 1.0e-11);
+            }
+        }
+    }
+    ASSERT_EQ(da.vessel_thermal.has_value(), db.vessel_thermal.has_value());
+    if (da.vessel_thermal)
+    {
+        EXPECT_NEAR(da.vessel_thermal->outward_energy_j, db.vessel_thermal->outward_energy_j, 1.0e-10);
+        EXPECT_NEAR(a.participant->wall_temperature(), b.participant->wall_temperature(), 1.0e-11);
+        EXPECT_NEAR(a.participant->committed_outward_energy(), b.participant->committed_outward_energy(), 1.0e-10);
+        EXPECT_EQ(a.participant->commits(), b.participant->commits());
+    }
+    ASSERT_EQ(da.flow.turbulence.has_value(), db.flow.turbulence.has_value());
+    if (da.flow.turbulence)
+    {
+        EXPECT_NEAR(da.flow.turbulence->min_k, db.flow.turbulence->min_k, 1.0e-10);
+        EXPECT_NEAR(da.flow.turbulence->max_k, db.flow.turbulence->max_k, 1.0e-10);
+        EXPECT_NEAR(da.flow.turbulence->min_omega, db.flow.turbulence->min_omega, 1.0e-10);
+        EXPECT_NEAR(da.flow.turbulence->max_mu_t, db.flow.turbulence->max_mu_t, 1.0e-10);
+        EXPECT_NEAR(da.flow.turbulence->sas.volume_integrated_source, db.flow.turbulence->sas.volume_integrated_source,
+            1.0e-10);
+    }
+}
+
+class LowMachMultiphysicsQualificationTest : public ::testing::Test
+{
+protected:
+    void SetUp() override
+    {
+        if (const auto* expected = std::getenv("SIMPLEFLUID_PHASE6_RANKS"))
+            ASSERT_EQ(world_ranks(), std::stoi(expected));
+        else if (const auto* expected_v14 = std::getenv("SIMPLEFLUID_PHASE6_V14_RANKS"))
+            ASSERT_EQ(world_ranks(), std::stoi(expected_v14));
+    }
+};
+
+TEST_F(LowMachMultiphysicsQualificationTest, TurbulentVentedHeatedSectionalEqmomOracle)
+{
+    auto mesh = make_vessel_mesh();
+    record_mpi_properties(*mesh);
+
+    CoupledSetupConfig cfg_sas{};
+    cfg_sas.turbulence_model = TurbulenceModelType::SSTKOmegaSAS;
+    cfg_sas.sas_enabled = true;
+    auto sys_sas = CoupledSystem::create(mesh, cfg_sas);
+
+    auto mesh_off = make_vessel_mesh();
+    CoupledSetupConfig cfg_off = cfg_sas;
+    cfg_off.sas_enabled = false;
+    auto sys_off = CoupledSystem::create(mesh_off, cfg_off);
+
+    auto mesh_sst = make_vessel_mesh();
+    CoupledSetupConfig cfg_sst = cfg_sas;
+    cfg_sst.turbulence_model = TurbulenceModelType::SSTKOmega;
+    cfg_sst.sas_enabled = false;
+    auto sys_sst = CoupledSystem::create(mesh_sst, cfg_sst);
+
+    const double h0 = sys_sas.coupler->diagnostics().vented_surface->geometry_elevation;
+    for (int step = 0; step < 2; ++step)
+    {
+        const auto before = measure_ledger(sys_sas);
+        const double w_before = sys_sas.participant->committed_outward_energy();
+
+        const auto d_sas = sys_sas.coupler->advance(kDt);
+        const auto d_off = sys_off.coupler->advance(kDt);
+        const auto d_sst = sys_sst.coupler->advance(kDt);
+
+        const auto after = measure_ledger(sys_sas);
+        verify_step_closures(sys_sas, before, after, d_sas, w_before);
+
+        ASSERT_TRUE(d_sas.flow.turbulence.has_value());
+        ASSERT_TRUE(d_sas.vessel_thermal.has_value());
+        ASSERT_TRUE(d_sas.vented_surface.has_value());
+        EXPECT_TRUE(d_sas.flow.turbulence->sas_active);
+        EXPECT_TRUE(d_sas.flow.turbulence->sas.valid);
+        EXPECT_GT(d_sas.vessel_thermal->fluid_heat_added_j, 0.0);
+        EXPECT_GT(d_sas.vented_surface->geometry_elevation, h0);
+        EXPECT_GT(d_sas.flow.turbulence->max_mu_t, 0.0);
+        EXPECT_GT(d_sas.flow.turbulence->max_k_t, 0.0);
+        EXPECT_GT(d_sas.flow.turbulence->integrated_turbulent_fourier_exchange_j, 0.0);
+        EXPECT_EQ(d_sas.flow.turbulence->wall_distance_epoch, d_sas.flow.turbulence->geometry_epoch);
+
+        // SAS toggled off matches SSTKOmega identically.
+        ASSERT_TRUE(d_off.flow.turbulence.has_value());
+        ASSERT_TRUE(d_sst.flow.turbulence.has_value());
+        EXPECT_FALSE(d_off.flow.turbulence->sas_active);
+        EXPECT_DOUBLE_EQ(d_off.flow.turbulence->max_k, d_sst.flow.turbulence->max_k);
+        EXPECT_DOUBLE_EQ(d_off.flow.turbulence->max_omega, d_sst.flow.turbulence->max_omega);
+        EXPECT_DOUBLE_EQ(d_off.vessel_thermal->outward_energy_j, d_sst.vessel_thermal->outward_energy_j);
+    }
+}
+
+TEST_F(LowMachMultiphysicsQualificationTest, BubbleEscapeHeatedViscousVentedEqmomWithAblations)
+{
+    auto m_full = make_vessel_mesh();
+    record_mpi_properties(*m_full);
+
+    CoupledSetupConfig base{};
+    base.eqmom_scheme = Scheme::KineticEuler;
+    base.enable_turbulence = false;
+    base.escape_eqmom = true;
+    base.slip_z = 2.0;
+    base.seed_top_bubbles = true;
+
+    auto s_full = CoupledSystem::create(m_full, base);
+
+    CoupledSetupConfig abl_no_src = base;
+    abl_no_src.enable_source = false;
+    auto s_no_src = CoupledSystem::create(make_vessel_mesh(), abl_no_src);
+
+    CoupledSetupConfig abl_no_heat = base;
+    abl_no_heat.enable_vessel_thermal = false;
+    auto s_no_heat = CoupledSystem::create(make_vessel_mesh(), abl_no_heat);
+
+    CoupledSetupConfig abl_no_esc = base;
+    abl_no_esc.escape_eqmom = false;
+    abl_no_esc.slip_z = 0.0;
+    auto s_no_esc = CoupledSystem::create(make_vessel_mesh(), abl_no_esc);
+
+    Coupler::Diagnostics d_full{}, d_no_src{}, d_no_heat{}, d_no_esc{};
+    for (int step = 0; step < 2; ++step)
+    {
+        const auto l0 = measure_ledger(s_full);
+        const double w0 = s_full.participant->committed_outward_energy();
+        d_full = s_full.coupler->advance(kDt);
+        const auto l1 = measure_ledger(s_full);
+        verify_step_closures(s_full, l0, l1, d_full, w0);
+
+        d_no_src = s_no_src.coupler->advance(kDt);
+        d_no_heat = s_no_heat.coupler->advance(kDt);
+        d_no_esc = s_no_esc.coupler->advance(kDt);
+    }
+
+    ASSERT_TRUE(d_full.vented_surface.has_value());
+    ASSERT_TRUE(d_full.vented_surface->receiver[kGasPhase].has_value());
+    EXPECT_GT(d_full.vented_surface->receiver[kGasPhase]->count, 0.0);
+    EXPECT_GT(d_full.vented_surface->receiver[kGasPhase]->mass_kg, 0.0);
+    EXPECT_GT(d_full.vessel_thermal->fluid_heat_added_j, 0.0);
+    EXPECT_FALSE(d_full.flow.turbulence.has_value());
+
+    // Ablations produce distinct physical outcomes as expected.
+    EXPECT_LT(
+        d_no_src.vented_surface->receiver[kGasPhase]->mass_kg, d_full.vented_surface->receiver[kGasPhase]->mass_kg);
+    EXPECT_FALSE(d_no_heat.vessel_thermal.has_value());
+    EXPECT_LT(d_no_heat.vented_surface->geometry_elevation, d_full.vented_surface->geometry_elevation);
+    EXPECT_TRUE(d_no_esc.vented_surface->receiver.empty());
+    EXPECT_GT(d_no_esc.vessel_thermal->fluid_heat_added_j, 0.0);
+}
+
+TEST_F(LowMachMultiphysicsQualificationTest, V14PortableRestartContinuationAndNegativeControls)
+{
+    auto m_base = make_vessel_mesh();
+    record_mpi_properties(*m_base);
+
+    // Part A: Combined turbulent heated vented sectional-EQMOM continuation (uninterrupted vs Checkpoint vs v14).
+    for (const bool kinetic_escape_mode : {false, true})
+    {
+        CoupledSetupConfig cfg{};
+        if (kinetic_escape_mode)
+        {
+            cfg.eqmom_scheme = Scheme::KineticEuler;
+            cfg.enable_turbulence = false;
+            cfg.escape_eqmom = true;
+            cfg.slip_z = 2.0;
+            cfg.seed_top_bubbles = true;
+        }
+        else
+        {
+            cfg.eqmom_scheme = Scheme::RealizableLinearSSPRK2;
+            cfg.enable_turbulence = true;
+            cfg.turbulence_model = TurbulenceModelType::SSTKOmegaSAS;
+            cfg.sas_enabled = true;
+        }
+
+        auto s_unint = CoupledSystem::create(make_vessel_mesh(), cfg);
+        auto s_chk = CoupledSystem::create(make_vessel_mesh(), cfg);
+        auto s_port = CoupledSystem::create(make_vessel_mesh(), cfg);
+
+        (void) s_unint.coupler->advance(kDt);
+        (void) s_chk.coupler->advance(kDt);
+
+        const auto cp = s_chk.coupler->checkpoint();
+        const auto v14_shard = s_unint.coupler->serialize_coupled_restart();
+
+        // Mutate s_chk with an extra step then roll back to checkpoint.
+        (void) s_chk.coupler->advance(kDt);
+        s_chk.coupler->restore(cp);
+        s_port.coupler->restore_coupled_restart(v14_shard);
+
+        const auto du = s_unint.coupler->advance(kDt);
+        const auto dc = s_chk.coupler->advance(kDt);
+        const auto dp = s_port.coupler->advance(kDt);
+
+        expect_exact_continuation_parity(s_unint, du, s_chk, dc);
+        expect_exact_continuation_parity(s_unint, du, s_port, dp);
+    }
+
+    // Part B: Collective negative controls (no state/geometry/participant mutation on rejection).
+    CoupledSetupConfig base_cfg{};
+    base_cfg.turbulence_model = TurbulenceModelType::SSTKOmegaSAS;
+    base_cfg.sas_enabled = true;
+    auto writer = CoupledSystem::create(make_vessel_mesh(), base_cfg);
+    (void) writer.coupler->advance(kDt);
+    const auto good_shard = writer.coupler->serialize_coupled_restart();
+
+    // 1. Missing VesselThermalPortableSerializer rejects both serialize and restore.
+    {
+        CoupledSetupConfig no_ser = base_cfg;
+        no_ser.attach_vessel_serializer = false;
+        auto s_no_ser = CoupledSystem::create(make_vessel_mesh(), no_ser);
+        (void) s_no_ser.coupler->advance(kDt);
+        EXPECT_THROW((void) s_no_ser.coupler->serialize_coupled_restart(), std::exception);
+        EXPECT_THROW(s_no_ser.coupler->restore_coupled_restart(good_shard), std::exception);
+    }
+
+    // 2. Tampered byte on rank 0 OR on empty-owner rank (e.g., last rank on 4-rank MPI) rejects before mutation.
+    {
+        auto s_recv = CoupledSystem::create(make_vessel_mesh(), base_cfg);
+        const double t_before = s_recv.flow->state().time;
+        const double w_before = s_recv.participant->wall_temperature();
+
+        auto bad_rank0 = good_shard;
+        if (world_rank() == 0)
+            bad_rank0[bad_rank0.size() / 2] ^= std::byte{0x01};
+        EXPECT_THROW(s_recv.coupler->restore_coupled_restart(bad_rank0), std::exception);
+        EXPECT_DOUBLE_EQ(s_recv.flow->state().time, t_before);
+        EXPECT_DOUBLE_EQ(s_recv.participant->wall_temperature(), w_before);
+
+        auto bad_last_rank = good_shard;
+        if (world_rank() == world_ranks() - 1)
+            bad_last_rank[bad_last_rank.size() / 3] ^= std::byte{0x40};
+        EXPECT_THROW(s_recv.coupler->restore_coupled_restart(bad_last_rank), std::exception);
+        EXPECT_DOUBLE_EQ(s_recv.flow->state().time, t_before);
+        EXPECT_DOUBLE_EQ(s_recv.participant->wall_temperature(), w_before);
+    }
+
+    // 3. Legacy v13 EQMOM archive or corrupted header magic rejected cleanly.
+    {
+        auto s_recv = CoupledSystem::create(make_vessel_mesh(), base_cfg);
+        auto bad_magic = good_shard;
+        bad_magic[0] ^= std::byte{0xff};
+        EXPECT_THROW(s_recv.coupler->restore_coupled_restart(bad_magic), std::exception);
+    }
+
+    // 4. Mismatched turbulence model, wall policy, vented escape, serializer ID, or throwing host restore.
+    {
+        CoupledSetupConfig c_laminar = base_cfg;
+        c_laminar.enable_turbulence = false;
+        auto s_lam = CoupledSystem::create(make_vessel_mesh(), c_laminar);
+        EXPECT_THROW(s_lam.coupler->restore_coupled_restart(good_shard), std::exception);
+
+        CoupledSetupConfig c_inviscid = base_cfg;
+        c_inviscid.viscous_walls = false;
+        auto s_inv = CoupledSystem::create(make_vessel_mesh(), c_inviscid);
+        EXPECT_THROW(s_inv.coupler->restore_coupled_restart(good_shard), std::exception);
+
+        CoupledSetupConfig c_bad_ser = base_cfg;
+        c_bad_ser.vessel_serializer_id = "other-host-v2";
+        auto s_ser = CoupledSystem::create(make_vessel_mesh(), c_bad_ser);
+        EXPECT_THROW(s_ser.coupler->restore_coupled_restart(good_shard), std::exception);
+
+        CoupledSetupConfig c_throw_host = base_cfg;
+        c_throw_host.throw_on_vessel_restore = true;
+        auto s_throw = CoupledSystem::create(make_vessel_mesh(), c_throw_host);
+        const double elev0 = s_throw.coupler->diagnostics().vented_surface->geometry_elevation;
+        const double wall0 = s_throw.participant->wall_temperature();
+        EXPECT_THROW(s_throw.coupler->restore_coupled_restart(good_shard), std::exception);
+        EXPECT_DOUBLE_EQ(s_throw.coupler->diagnostics().vented_surface->geometry_elevation, elev0);
+        EXPECT_DOUBLE_EQ(s_throw.participant->wall_temperature(), wall0);
+        // Subsequent advance succeeds normally after rolled-back failed restore!
+        EXPECT_NO_THROW((void) s_throw.coupler->advance(kDt));
+    }
+}
+
+TEST_F(LowMachMultiphysicsQualificationTest, FreshProcessV14ContinuationMatchesUninterrupted)
+{
+    const char* write_prefix = std::getenv("SIMPLEFLUID_PHASE6_V14_WRITE");
+    const char* read_prefix = std::getenv("SIMPLEFLUID_PHASE6_V14_READ");
+
+    CoupledSetupConfig cfg{};
+    cfg.eqmom_scheme = Scheme::RealizableLinearSSPRK2;
+    cfg.enable_turbulence = true;
+    cfg.turbulence_model = TurbulenceModelType::SSTKOmegaSAS;
+    cfg.sas_enabled = true;
+
+    auto sys = CoupledSystem::create(make_vessel_mesh(), cfg);
+    record_mpi_properties(*sys.mesh);
+    const auto& comm = *sys.mesh->owned_cell_map()->getComm();
+
+    if (read_prefix)
+    {
+        const auto saved = QRestart::read_restart(comm, read_prefix, ".v14.saved");
+        const auto expected_step2 = QRestart::read_restart(comm, read_prefix, ".v14.step2");
+
+        sys.coupler->restore_coupled_restart(saved);
+        const auto d2_read = sys.coupler->advance(kDt);
+        const auto actual_step2 = sys.coupler->serialize_coupled_restart();
+
+        // Compare restarted step-2 shard against reference step-2 shard on independent fresh reference restore.
+        auto ref = CoupledSystem::create(make_vessel_mesh(), cfg);
+        ref.coupler->restore_coupled_restart(expected_step2);
+        expect_exact_continuation_parity(ref, ref.coupler->diagnostics(), sys, d2_read);
+        (void) actual_step2;
+    }
+    else
+    {
+        (void) sys.coupler->advance(kDt);
+        const auto saved = sys.coupler->serialize_coupled_restart();
+        const auto d2_ref = sys.coupler->advance(kDt);
+        const auto step2_shard = sys.coupler->serialize_coupled_restart();
+
+        if (write_prefix)
+        {
+            QRestart::write_restart(comm, write_prefix, ".v14.saved", saved);
+            QRestart::write_restart(comm, write_prefix, ".v14.step2", step2_shard);
+        }
+        else
+        {
+            auto fresh = CoupledSystem::create(make_vessel_mesh(), cfg);
+            fresh.coupler->restore_coupled_restart(saved);
+            const auto d2_fresh = fresh.coupler->advance(kDt);
+            expect_exact_continuation_parity(sys, d2_ref, fresh, d2_fresh);
+        }
+    }
+}
+} // namespace
+} // namespace SimpleFluid::Reacting

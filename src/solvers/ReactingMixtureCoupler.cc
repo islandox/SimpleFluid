@@ -14,6 +14,7 @@
 #include "solvers/details/LowMachQbmmLawInputs.hh"
 #include "solvers/details/LowMachQbmmState.hh"
 #include "solvers/details/LowMachVentedSurface.hh"
+#include "solvers/details/ReactingCoupledRestart.hh"
 #include "solvers/details/ReactingEqmomSources.hh"
 #include "solvers/details/ReactingVentedSurface.hh"
 #include "solvers/details/ReactingVesselThermal.hh"
@@ -2016,6 +2017,7 @@ struct ReactingMixtureCoupler::Implementation
     std::optional<reacting_vessel_thermal_detail::ReactingVesselThermal> vessel_thermal;
     Diagnostics diagnostics;
     std::uint64_t generation = 0;
+    std::string configuration_signature;
 
     Implementation(std::shared_ptr<Solver> solver, ReactingMixtureOptions controls)
         : flow(std::move(solver)), options(std::move(controls))
@@ -2377,6 +2379,7 @@ struct ReactingMixtureCoupler::Implementation
                 schema_signature = signature.str();
             });
         uniform_text(mesh, schema_signature);
+        configuration_signature = schema_signature;
         if (!options.face_transport.empty())
         {
             std::shared_ptr<SourceEngine> engine;
@@ -3097,6 +3100,27 @@ void ReactingMixtureCoupler::restore_qbmm_restart(std::span<const std::byte> pay
         target ? target->revision : 0, &*d->lease, &diagnostics);
     d->diagnostics = std::move(restored);
     ++d->generation;
+}
+
+std::vector<std::byte> ReactingMixtureCoupler::serialize_coupled_restart() const
+{
+    const reacting_coupled_restart_detail::CouplerView view{*d->flow, d->options, d->motion.get(), &*d->lease,
+        d->vented_surface ? &*d->vented_surface : nullptr, d->vessel_thermal ? &*d->vessel_thermal : nullptr,
+        d->diagnostics, d->generation, d->configuration_signature, {}};
+    return reacting_coupled_restart_detail::Access::serialize(view);
+}
+
+void ReactingMixtureCoupler::restore_coupled_restart(std::span<const std::byte> payload)
+{
+    const reacting_coupled_restart_detail::CouplerView view{*d->flow, d->options, d->motion.get(), &*d->lease,
+        d->vented_surface ? &*d->vented_surface : nullptr, d->vessel_thermal ? &*d->vessel_thermal : nullptr,
+        d->diagnostics, d->generation, d->configuration_signature,
+        [engine = d->source_engine.get()](const Solver::State& candidate)
+        {
+            for (const auto& cell : candidate.cells)
+                (void) engine->species(cell);
+        }};
+    reacting_coupled_restart_detail::Access::restore(view, payload);
 }
 
 void ReactingMixtureCoupler::restore_qbmm_checkpoint(

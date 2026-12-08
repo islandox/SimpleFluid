@@ -301,8 +301,8 @@ double compute_cell_cp(
     return cp_mix;
 }
 
-double compute_cell_caloric_capacity_and_bounds(
-    const Flow::CellState& cell, double& out_temp, double& out_tmin, double& out_tmax)
+double compute_cell_caloric_capacity_and_bounds(const Flow::CellState& cell, double guess_temp, double guess_pressure,
+    double& out_temp, double& out_tmin, double& out_tmax)
 {
     out_temp = 0.0;
     out_tmin = 0.0;
@@ -316,12 +316,17 @@ double compute_cell_caloric_capacity_and_bounds(
         const auto& bounds = phase.thermodynamics->bounds();
         out_tmin = std::max(out_tmin, bounds.minimum_temperature);
         out_tmax = std::min(out_tmax, bounds.maximum_temperature);
+        const double t_eval = phase.temperature > 0.0 ? phase.temperature : guess_temp;
+        const double p_eval = phase.absolute_pressure > 0.0 ? phase.absolute_pressure : guess_pressure;
         if (out_temp == 0.0)
-            out_temp = phase.temperature;
-        const auto point = phase.thermodynamics->evaluate(phase.temperature, phase.absolute_pressure, fractions(phase));
+            out_temp = t_eval;
+        if (!(std::isfinite(t_eval) && std::isfinite(p_eval) && t_eval >= bounds.minimum_temperature &&
+                t_eval <= bounds.maximum_temperature && p_eval >= bounds.minimum_pressure &&
+                p_eval <= bounds.maximum_pressure))
+            continue;
+        const auto point = phase.thermodynamics->evaluate(t_eval, p_eval, fractions(phase));
         const double rho2 = point.density * point.density;
-        const double cp =
-            point.internal_energy_temperature - phase.absolute_pressure * point.density_temperature / rho2;
+        const double cp = point.internal_energy_temperature - p_eval * point.density_temperature / rho2;
         if (!(cp > 0.0 && std::isfinite(cp)))
             return 0.0;
         add_product(capacity, mass, cp);
@@ -1218,8 +1223,8 @@ void State::prepare_turbulent_fourier(const Flow::Options& options, const Flow::
                 if (active_cell[c])
                 {
                     double temp = 0.0, tmin = 0.0, tmax = 0.0;
-                    const double cap =
-                        compute_cell_caloric_capacity_and_bounds(trial_post_source.cells[c], temp, tmin, tmax);
+                    const double cap = compute_cell_caloric_capacity_and_bounds(trial_post_source.cells[c], t_guess[c],
+                        thermodynamic_guess.thermodynamic_pressure, temp, tmin, tmax);
                     out_stage.cells[c] = {cap, t_guess[c], tmin, tmax};
                 }
             }
