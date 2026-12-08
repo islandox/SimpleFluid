@@ -16,14 +16,6 @@ using EqmomFaceField = LowMachMixtureSolver::Traits::scalar_face_type;
 using EqmomVector = LowMachMixtureSolver::Vector;
 using EqmomPlanarMotion = LowMachMixtureSolver::PlanarMotion;
 
-enum class EqmomTransportScheme : std::uint32_t
-{
-    NativeImplicit,
-    KineticEuler,
-    RealizableLinearSSPRK2,
-    TvdMc
-};
-
 struct EqmomSolverBinding
 {
     std::shared_ptr<const EqmomPopulationSchema> schema;
@@ -71,19 +63,6 @@ struct EqmomSolverOptions
     std::function<double(std::size_t, const EqmomVector&)> continuous_normal_speed_bound;
     /** Optional prescribed endpoint pressure, in owned-cell order. The cell's pressure is the accepted pressure. */
     std::span<const double> planar_carrier_pressures_pa{};
-};
-
-struct EqmomSolverPacket
-{
-    std::vector<double> species_moles;
-    EqmomExpandedMoments moments;
-    double internal_energy_J = 0, material_volume_m3 = 0, mass_kg = 0;
-    std::array<double, 3> momentum{}, drift_momentum{};
-};
-
-struct EqmomSolverFace
-{
-    EqmomSolverPacket forward, backward; ///< Integrated in canonical owner orientation.
 };
 
 struct EqmomAdvancementResult

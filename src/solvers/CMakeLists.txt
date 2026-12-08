@@ -12,8 +12,11 @@ set(SIMPLEFLUID_SOLVER_SOURCES
     details/LowMachEqmomRestart.cc
     LowMachQbmmInitialization.cc
     ReactingMixtureCoupler.cc
+    details/ReactingEqmomSources.cc
     details/LowMachFaceTransportAdapter.cc
     details/LowMachEqmomState.cc
+    details/LowMachEqmomNative.cc
+    details/LowMachEqmomNativeThermal.cc
     details/LowMachEqmomMass.cc
     details/LowMachEqmomImplicitTransport.cc
     details/LowMachEqmomKineticTransport.cc

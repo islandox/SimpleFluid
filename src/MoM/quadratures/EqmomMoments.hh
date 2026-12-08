@@ -20,6 +20,7 @@ struct EqmomCompactShapeState
     std::vector<double> extra_scalars;
     std::uint32_t omitted_count_segment = 0;
     std::uint32_t omitted_mass_moment_segment = 0;
+    bool operator==(const EqmomCompactShapeState&) const = default;
 };
 
 struct EqmomExpandedMoments

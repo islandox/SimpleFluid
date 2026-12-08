@@ -1490,6 +1490,12 @@ std::vector<std::byte> LowMachMixtureSolver::serialize_qbmm_restart_impl(const P
     const ControllerRestartDiagnostics* controller_diagnostics) const
 {
     const auto& mesh = *d->mesh;
+    collective_detail::collective_local_validation(mesh, "Sectional EQMOM portable restart capability",
+        [&]
+        {
+            check(d->options.eqmom_families.empty(),
+                "Native sectional EQMOM requires its future coupled restart format.");
+        });
     const auto& state = d->accepted;
     const bool physical_walls = viscous_momentum_detail::enabled(d->options);
     const bool kinetic = uses_qbmm_kinetic_transport(d->options.qbmm_model);
@@ -1894,6 +1900,12 @@ void LowMachMixtureSolver::restore_qbmm_restart_impl(std::span<const std::byte> 
 {
     require_controller(controller);
     const auto& mesh = *d->mesh;
+    collective_detail::collective_local_validation(mesh, "Sectional EQMOM portable restart capability",
+        [&]
+        {
+            check(d->options.eqmom_families.empty(),
+                "Native sectional EQMOM requires its future coupled restart format.");
+        });
     const bool physical_walls = viscous_momentum_detail::enabled(d->options);
     const bool kinetic = uses_qbmm_kinetic_transport(d->options.qbmm_model);
     const bool linear = uses_qbmm_linear_transport(d->options.qbmm_model);
@@ -2515,6 +2527,8 @@ void LowMachMixtureSolver::restore_qbmm_checkpoint(const LowMachMixtureSolver& p
     collective_detail::collective_local_validation(mesh, "Count-only checkpoint migration authority",
         [&]
         {
+            check(d->options.eqmom_families.empty() && prior.options.eqmom_families.empty(),
+                "Count-only QBMM checkpoint migration cannot bind a sectional EQMOM state.");
             check(!d->options.qbmm_model.capillarity, "Count-only QBMM migration does not support capillarity.");
             check(prior.initialized && prior.options.qbmm_families.empty() && !d->options.qbmm_families.empty() &&
                       saved.owner == &previous && !saved.ale_geometry && d->logical_geometry == 0 &&

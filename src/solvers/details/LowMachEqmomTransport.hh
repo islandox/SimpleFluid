@@ -24,6 +24,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomDirectionalPacket
 struct SIMPLEFLUID_SOLVERS_LOCAL EqmomFaceReceipt
 {
     EqmomDirectionalPacket forward, backward; ///< Canonical mesh-owner orientation.
+    double integrated_theta = 0, integrated_slip_volume_m3 = 0;
 };
 
 struct SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportResult
@@ -31,6 +32,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportResult
     EqmomTransportFieldState state;
     std::vector<EqmomFaceReceipt> owned_faces;
     std::vector<double> substep_durations_s;
+    std::vector<detail::CompensatedSum<double>> local_reduction_changes;
     double maximum_cfl = 0, maximum_balance_residual = 0, maximum_stored_matrix_residual = 0;
     std::size_t euler_stages = 0, sweeps = 0, limited_donors = 0, retained_limited_donors = 0, returned_packets = 0;
 };
@@ -44,6 +46,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomImplicitOptions
     double tolerance = eqmom_implicit_tolerance_ceiling;
     std::size_t max_sweeps = 4096;
     bool use_supplied_drift = false; ///< Interpolate the prescribed family drift onto interior faces.
+    const EqmomBetaReductionPolicy* beta_reduction = nullptr;
 };
 
 struct SIMPLEFLUID_SOLVERS_LOCAL EqmomImplicitWorkspace
@@ -76,6 +79,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomLinearOptions
     std::size_t max_substeps = 4096;
     EqmomLinearLimiter limiter = EqmomLinearLimiter::RealizabilityOnly;
     bool use_supplied_drift = false;
+    const EqmomBetaReductionPolicy* beta_reduction = nullptr;
 };
 
 /** The carrier field supplies synchronized, canonical flux (relative to the mesh for a live planar trial).

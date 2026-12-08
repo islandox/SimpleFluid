@@ -795,6 +795,11 @@ void breakup(SourceWork& work, std::size_t r, double y, double x, double count, 
     }
 }
 
+bool stationary_growth_endpoint(std::size_t segment, double mass, const Characteristic& end)
+{
+    return end.segment == segment && end.mass == mass && end.crossings.empty();
+}
+
 void grow(SourceWork& work, std::size_t r, double y, double x, double count, const Characteristic& end, bool projected)
 {
     if (!(count > 0))
@@ -802,12 +807,17 @@ void grow(SourceWork& work, std::size_t r, double y, double x, double count, con
     require(std::isfinite(end.mass) && end.mass >= 0, SupportViolation, "Invalid EQMOM characteristic endpoint.");
     if (!projected)
     {
-        work.debit(r, y, count);
-        if (end.segment)
-            work.produce(*end.segment,
-                EqmomSegmentCoordinate{work.schema, *end.segment}.physical_mass_kg_to_local(end.mass), count);
+        if (stationary_growth_endpoint(r, x, end))
+            work.retain(r, y, count);
         else
-            work.terminal(end.terminal, end.mass, count, r, false);
+        {
+            work.debit(r, y, count);
+            if (end.segment)
+                work.produce(*end.segment,
+                    EqmomSegmentCoordinate{work.schema, *end.segment}.physical_mass_kg_to_local(end.mass), count);
+            else
+                work.terminal(end.terminal, end.mass, count, r, false);
+        }
         for (const auto& crossing : end.crossings)
         {
             auto& counts = crossing.forward ? work.forward : work.backward;
@@ -881,7 +891,7 @@ std::vector<DonorPoint> plan_donor_panel(const SourceWork& work, std::size_t r, 
     return rule;
 }
 
-std::vector<double> route_signature(const SourceWork& work, const std::vector<DonorPoint>& points)
+std::vector<double> route_signature(const SourceWork& work, std::size_t segment, const std::vector<DonorPoint>& points)
 {
     const auto width = work.schema.total_moment_width();
     const auto interfaces = work.forward.size();
@@ -918,8 +928,13 @@ std::vector<double> route_signature(const SourceWork& work, const std::vector<Do
         for (const auto& crossing : route.crossings)
             values_by_route[width + (crossing.forward ? 0 : interfaces) + crossing.boundary_index - 1] += count;
         if (route.segment)
-            add_atom(work.schema, values_by_route, *route.segment,
-                EqmomSegmentCoordinate{work.schema, *route.segment}.physical_mass_kg_to_local(route.mass), count);
+        {
+            const auto local =
+                stationary_growth_endpoint(segment, point.mass, route)
+                    ? point.local
+                    : EqmomSegmentCoordinate{work.schema, *route.segment}.physical_mass_kg_to_local(route.mass);
+            add_atom(work.schema, values_by_route, *route.segment, local, count);
+        }
         else
             values_by_route[extra + (route.terminal == Terminal::Lower ? 20 : 21)] += count;
         double before = point.mass;
@@ -962,12 +977,15 @@ std::optional<AffineProjection> affine_projection(const SourceWork& work, std::s
     const double intercept = std::fma(-derivative, source_coordinate.physical_mass_kg_to_local(anchor),
         target_coordinate.physical_mass_kg_to_local(route.mass));
     std::array<Sum, 5> replay_before, replay_after;
+    bool stationary = true;
     for (const auto& p : points)
     {
         if (!p.route || p.route->segment != route.segment || p.fraction.growth != fraction)
             return {};
         double before = p.weight * fraction, after = before;
-        const double y = target_coordinate.physical_mass_kg_to_local(p.route->mass);
+        const bool unchanged = stationary_growth_endpoint(source, p.mass, *p.route);
+        stationary &= unchanged;
+        const double y = unchanged ? p.local : target_coordinate.physical_mass_kg_to_local(p.route->mass);
         for (std::size_t k = 0; k < replay_before.size(); ++k)
         {
             replay_before[k] += before;
@@ -984,6 +1002,11 @@ std::optional<AffineProjection> affine_projection(const SourceWork& work, std::s
         result.before[k] = fraction * restricted[k];
         if (!agrees(result.before[k], replay_before[k].value(), tolerance))
             return {};
+    }
+    if (stationary)
+    {
+        result.after = result.before;
+        return result;
     }
     // Integrate (intercept + derivative*y)^k analytically. When the
     // subtraction of local powers cannot resolve the mapped moment, the
@@ -1037,13 +1060,13 @@ void donor_panel(
                                    !(work.batch.coalescence.additive > 0);
     if (!atom && (!constant_removals || (work.batch.growth && !affine)))
     {
-        auto old = route_signature(work, points);
+        auto old = route_signature(work, r, points);
         bool resolved = false;
         for (unsigned j = 1; j <= work.controls.max_panel_refinements; ++j)
         {
             points = plan_donor_panel(work, r, component, lo, hi, atom, j, affine ? &*affine : nullptr, anchor);
             work.record.donor_evaluations += points.size();
-            auto newer = route_signature(work, points);
+            auto newer = route_signature(work, r, points);
             resolved = same_signature(old, newer, work.controls.integration_relative_tolerance);
             if (resolved)
                 break;
@@ -3573,7 +3596,34 @@ struct TrialStorage
     ClosureView borrowed{};
     ClosureProof* successor = nullptr;
     FilmCoefficientReuse* film_reuse = nullptr;
+    eqmom_source_detail::NativeMaterialStep* material = nullptr;
 };
+
+eqmom_source_detail::NativeMaterialStep material_step(const SourceWork& work)
+{
+    const auto inventory = [](const Stocks& stocks, std::size_t s)
+    {
+        auto change = stocks.credit[s];
+        for (const double debit : stocks.debit[s].components())
+            change += -debit;
+        return eqmom_source_detail::NativeMaterialStep::Inventory{
+            change.components(), stocks.reserved_debit[s].components()};
+    };
+    eqmom_source_detail::NativeMaterialStep result;
+    const auto species = work.external.size();
+    result.family.reserve(species);
+    result.dissolved.reserve(species);
+    result.bulk_gas.reserve(species);
+    result.external.reserve(species);
+    for (std::size_t s = 0; s < species; ++s)
+    {
+        result.family.push_back(inventory(work.family, s));
+        result.dissolved.push_back(inventory(work.dissolved, s));
+        result.bulk_gas.push_back(inventory(work.bulk, s));
+        result.external.push_back(work.external[s].components());
+    }
+    return result;
+}
 
 EqmomPopulationAdvance advance_trial(const EqmomPopulationSchema& schema, const CellSpeciesState& species,
     const EqmomPopulationState& population, const EqmomEventBatch& batch, const EqmomSourceControls& controls,
@@ -3606,6 +3656,8 @@ EqmomPopulationAdvance advance_trial(const EqmomPopulationSchema& schema, const 
         }
         const auto newborn = births(work, trial.successor != nullptr);
         auto result = finish(work, species, population, beta_reduction, reduce_resolved, trial.successor, newborn);
+        if (result.accepted() && trial.material)
+            *trial.material = material_step(work);
         result.attempted_steps = 1;
         return result;
     }
@@ -3631,11 +3683,12 @@ EqmomPopulationAdvance advance_trial(const EqmomPopulationSchema& schema, const 
 EqmomPopulationAdvance eqmom_source_detail::advance_once(const EqmomPopulationSchema& schema,
     const CellSpeciesState& species, const EqmomPopulationState& population, const EqmomEventBatch& batch,
     const EqmomSourceControls& controls, const EqmomBetaReductionPolicy* beta_reduction, bool reduce_resolved,
-    BoussinesqSourceReceipts* receipts)
+    BoussinesqSourceReceipts* receipts, NativeMaterialSteps* material)
 {
     CompactStepReceipts compact;
+    NativeMaterialStep native;
     auto result = advance_trial(schema, species, population, batch, controls, beta_reduction, reduce_resolved,
-        {.replay = !receipts, .compact = receipts ? &compact : nullptr});
+        {.replay = !receipts, .compact = receipts ? &compact : nullptr, .material = material ? &native : nullptr});
     if (result.accepted() && receipts)
     {
         BoussinesqSourceReceipts accepted;
@@ -3643,6 +3696,12 @@ EqmomPopulationAdvance eqmom_source_detail::advance_once(const EqmomPopulationSc
         compact.append_to(accepted, lower_exits);
         accepted.lower_exit_count = lower_exits.value();
         *receipts = std::move(accepted);
+    }
+    if (result.accepted() && material)
+    {
+        NativeMaterialSteps accepted;
+        accepted.push_back(std::move(native));
+        *material = std::move(accepted);
     }
     return result;
 }
@@ -3657,7 +3716,7 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
     const CellSpeciesState& species, const EqmomPopulationState& population, const EqmomEventBatch& batch,
     const EqmomSubstepControls& controls, const eqmom_source_detail::StageEvents& stage_events,
     eqmom_source_detail::SubstepSchedule* schedule, const EqmomBetaReductionPolicy* beta_reduction,
-    bool reduce_resolved, BoussinesqSourceReceipts* receipts)
+    bool reduce_resolved, BoussinesqSourceReceipts* receipts, NativeMaterialSteps* material)
 {
     using eqmom_source_detail::SubstepSchedule;
     if (!(controls.relative_tolerance > 0 && controls.relative_tolerance < 1 &&
@@ -3666,6 +3725,7 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
 
     SubstepSchedule accepted_schedule;
     BoussinesqSourceReceipts accepted_receipts;
+    NativeMaterialSteps accepted_material;
     Sum lower_exits;
     std::size_t next_leaf = 0, attempts = 0, refinements = 0, crossing_refinements = 0;
     const auto run = [&](const CellSpeciesState& stocks, const EqmomPopulationState& state, EqmomEventBatch trial,
@@ -3727,10 +3787,15 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
         if (!retain_partition)
         {
             CompactStepReceipts first_compact;
+            NativeMaterialStep first_material;
             ClosureProof successor;
-            auto first = run(stocks, state, left, {.replay = !receipts,
-                .compact = receipts ? &first_compact : nullptr, .shared = &shared, .successor = &successor,
-                .film_reuse = &*film_reuse});
+            auto first = run(stocks, state, left,
+                {.replay = !receipts,
+                    .compact = receipts ? &first_compact : nullptr,
+                    .shared = &shared,
+                    .successor = &successor,
+                    .film_reuse = &*film_reuse,
+                    .material = material ? &first_material : nullptr});
             film_reuse.reset();
             shared.reset();
             if (!refineable(first.status))
@@ -3738,9 +3803,12 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
             if (first.accepted())
             {
                 CompactStepReceipts second_compact;
-                auto second = run(first.endpoint->species, first.endpoint->population, right, {.replay = !receipts,
-                    .compact = receipts ? &second_compact : nullptr,
-                    .borrowed = {&successor, &first.endpoint->moments, &first.endpoint->quadrature}});
+                NativeMaterialStep second_material;
+                auto second = run(first.endpoint->species, first.endpoint->population, right,
+                    {.replay = !receipts,
+                        .compact = receipts ? &second_compact : nullptr,
+                        .borrowed = {&successor, &first.endpoint->moments, &first.endpoint->quadrature},
+                        .material = material ? &second_material : nullptr});
                 if (!refineable(second.status))
                     return second;
                 if (full.accepted() && second.accepted())
@@ -3754,6 +3822,11 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
                         {
                             first_compact.append_to(accepted_receipts, lower_exits);
                             second_compact.append_to(accepted_receipts, lower_exits);
+                        }
+                        if (material)
+                        {
+                            accepted_material.push_back(std::move(first_material));
+                            accepted_material.push_back(std::move(second_material));
                         }
                         return join(schema, std::move(first), std::move(second));
                     }
@@ -3797,6 +3870,8 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
             accepted_receipts.lower_exit_count = lower_exits.value();
             *receipts = std::move(accepted_receipts);
         }
+        if (result.accepted() && material)
+            *material = std::move(accepted_material);
         result.attempted_steps = attempts;
         result.refinements = refinements;
         result.crossing_refinements = crossing_refinements;

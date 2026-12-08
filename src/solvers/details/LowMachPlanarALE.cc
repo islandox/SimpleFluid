@@ -4,6 +4,7 @@
 #include "FVM/ALEControlVolumeState.hh"
 #include "equations/CollectiveValidation.hh"
 #include "geometry/GeometryEpoch.hh"
+#include "solvers/details/LowMachEqmomNative.hh"
 #include "solvers/details/LowMachMixtureSolverInternal.hh"
 #include "solvers/details/LowMachQbmmLinearTransport.hh"
 #include "solvers/details/LowMachQbmmState.hh"
@@ -33,7 +34,8 @@ LowMachMixtureSolver::PlanarMotionFrame LowMachMixtureSolver::capture_planar_mot
 {
     PlanarMotionFrame frame{};
     frame.epoch = mesh_geometry_epoch(*d->mesh);
-    frame.preserve = forced || d->preserves_planar_trial() || viscous_momentum_detail::enabled(d->options);
+    frame.preserve = forced || d->preserves_planar_trial() || viscous_momentum_detail::enabled(d->options) ||
+                     !d->options.eqmom_families.empty();
     if (frame.preserve)
         collective_detail::collective_local_validation(*d->mesh, "Accepted planar motion history",
             [&]
@@ -176,11 +178,15 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt,
         for (size_t axis = 0; axis < 3; ++axis)
             collective_detail::require_uniform_value(mesh, force->component(axis), "Prescribed planar acceleration");
     auto certificate = capture_accepted_geometry(motion);
+    const bool sectional = !d->options.eqmom_families.empty();
+    if (sectional)
+        eqmom_native_detail::validate_geometry(mesh, true);
     const double accepted_surface = certificate->source.surface_elevation();
     viscous_momentum_detail::validate_planar(mesh, d->options, static_cast<size_t>(motion.options().axis),
         accepted_surface, target_surface != accepted_surface);
     std::vector<double> accepted_flux;
     std::vector<qbmm_linear_detail::PlanarFaceGeometry> old_faces;
+    std::vector<eqmom_transport_detail::EqmomPlanarFaceGeometry> eqmom_old_faces;
     std::vector<Mesh::Vec3> old_cell_centers;
     collective_detail::collective_local_validation(mesh, "Planar accepted absolute flux receipt",
         [&]
@@ -190,6 +196,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt,
                 accepted_flux[f] = d->flux.local_value(static_cast<LO>(f));
             if (explicit_family)
                 old_faces = qbmm_linear_detail::capture_planar_face_geometry(mesh);
+            if (sectional)
+                eqmom_old_faces = eqmom_transport_detail::capture_eqmom_planar_faces(mesh);
             if (kinetic)
             {
                 old_cell_centers.reserve(mesh.num_owned_cells());
@@ -219,8 +227,10 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt,
             });
         d->refresh_numeric_geometry();
         const qbmm_linear_detail::PlanarTransportGeometry geometry{ale, old_faces, old_cell_centers};
-        result = preview_impl(
-            dt, sources, std::move(provider), controller, &ale, coherent_qbmm, explicit_family ? &geometry : nullptr);
+        if (sectional)
+            eqmom_native_detail::validate_geometry(mesh, true);
+        result = preview_impl(dt, sources, std::move(provider), controller, &ale, coherent_qbmm,
+            explicit_family ? &geometry : nullptr, eqmom_old_faces);
         result.ale_geometry = certificate;
     }
     catch (...)
@@ -305,6 +315,8 @@ void LowMachMixtureSolver::commit_planar_impl(const Trial& trial, PlanarMotion& 
     d->publish_staged_fields();
     d->accepted = std::move(candidate);
     d->diagnostics = std::move(statistics);
+    if (!d->options.eqmom_families.empty())
+        d->accepted_planar_motion = motion.d_authority;
     if (publication)
     {
         d->qbmm_publication = std::move(publication);
@@ -449,7 +461,7 @@ void LowMachMixtureSolver::restore(const Checkpoint& saved, PlanarMotion& motion
     d->needs_restart_controller = accepted_controller.has_value();
     d->qbmm_legacy_default_only = saved.qbmm_legacy_default_only;
     d->explicit_family_force_recorded = saved.explicit_family_force_recorded;
-    if (!d->options.qbmm_families.empty() || d->qbmm_publication)
+    if (!d->options.qbmm_families.empty() || !d->options.eqmom_families.empty() || d->qbmm_publication)
         d->accepted_planar_motion = motion.d_authority;
     ++d->logical_geometry;
     ++d->trial_nonce;

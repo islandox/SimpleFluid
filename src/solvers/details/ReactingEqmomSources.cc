@@ -1,0 +1,575 @@
+/** @file ReactingEqmomSources.cc
+ * @brief Constructive, owner-local source transactions on the actual post-interphase donor stocks.
+ */
+#include "solvers/details/ReactingEqmomSources.hh"
+#include "solvers/details/LowMachConditionedThermal.hh"
+#include "solvers/details/LowMachQbmmConfiguration.hh"
+#include "solvers/details/LowMachQbmmLawInputs.hh"
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <ostream>
+#include <set>
+#include <stdexcept>
+
+namespace SimpleFluid::Reacting::eqmom_native_detail
+{
+namespace
+{
+namespace Faces = low_mach_faces;
+using Sum = detail::binary64::Sum;
+using qbmm_configuration_detail::compartment;
+
+void require(bool valid, const char* message)
+{
+    if (!valid)
+        throw std::invalid_argument(message);
+}
+
+void validate_enthalpy(const PartialMolarEnthalpyLaw& law, std::uint64_t schema)
+{
+    const auto& b = law.bounds;
+    require(!law.metadata.identity.empty() && law.metadata.revision > 0 && law.metadata.schema_fingerprint == schema &&
+                law.evaluate && std::isfinite(b.minimum_temperature) && std::isfinite(b.maximum_temperature) &&
+                std::isfinite(b.minimum_pressure) && std::isfinite(b.maximum_pressure) && b.minimum_temperature > 0 &&
+                b.maximum_temperature > b.minimum_temperature && b.minimum_pressure > 0 &&
+                b.maximum_pressure > b.minimum_pressure,
+        "EQMOM partial molar enthalpy requires a valid provider identity, EOS domain and catalog.");
+}
+
+void require_counterpart(const ReactingMixtureOptions& options, const EqmomPopulationSchema& family,
+    const EqmomTransferCounterpart& counterpart)
+{
+    if (const auto* phase = std::get_if<EqmomPhaseExchange>(&counterpart))
+    {
+        const bool dissolved = *phase == EqmomPhaseExchange::Dissolved;
+        const auto& bulk = options.eqmom_population->bulk_gas_phase;
+        require(dissolved || (*phase == EqmomPhaseExchange::BulkGas && bulk),
+            "EQMOM BulkGas exchange requires an explicit ordinary Resolved gas binding.");
+        const auto& binding = options.phases[dissolved ? options.liquid_phase : *bulk];
+        const auto kind = dissolved ? SpeciesPhase::Dissolved : SpeciesPhase::Resolved;
+        const auto& catalog = family.catalog();
+        const auto fractions = family.mass_fractions();
+        for (std::size_t s = 0; s < fractions.size(); ++s)
+            if (fractions[s] > 0)
+                require(compartment(binding, s) == kind && catalog.allows(catalog.species()[s].id, kind),
+                    "EQMOM exchange species must belong to its declared native counterpart compartment.");
+        return;
+    }
+    const auto& reservoir = std::get<EqmomReservoirExchange>(counterpart);
+    require(std::ranges::find(options.eqmom_population->reservoirs, reservoir.identity,
+                &MixtureEqmomReservoir::identity) != options.eqmom_population->reservoirs.end(),
+        "EQMOM source references an undeclared external reservoir.");
+}
+
+void validate_counterparts(
+    const ReactingMixtureOptions& options, const EqmomPopulationSchema& family, const EqmomEventBatch& batch)
+{
+    const auto check = [&](const auto& counterpart) { require_counterpart(options, family, counterpart); };
+    if (batch.growth)
+        check(batch.growth->counterpart);
+    for (const auto& event : batch.birth_atoms)
+        check(event.counterpart);
+    for (const auto& event : batch.birth_kernels)
+        check(event.counterpart);
+    if (batch.disappearance)
+        check(batch.disappearance->counterpart);
+    if (batch.film)
+        check(EqmomPhaseExchange::Dissolved);
+    if (batch.lower_outlet)
+        check(*batch.lower_outlet);
+    if (batch.upper_outlet)
+        check(*batch.upper_outlet);
+}
+
+// Pure-component enthalpy is the molar EOS result; the built-in ideal mixture is additive by construction.
+std::shared_ptr<const PartialMolarEnthalpyLaw> eos_enthalpy(std::shared_ptr<const MixtureThermodynamics> eos)
+{
+    const auto bounds = eos->bounds();
+    const auto catalog = eos->catalog().fingerprint();
+    return std::make_shared<const PartialMolarEnthalpyLaw>(PartialMolarEnthalpyLaw{{"native EQMOM gas EOS", 1, catalog},
+        bounds, [eos = std::move(eos)](double temperature, double pressure, std::span<const double> fractions)
+        {
+            const auto count = fractions.size();
+            PartialMolarEnthalpyPoint result{
+                std::vector<double>(count), std::vector<double>(count), std::vector<double>(count)};
+            if (const auto ideal = eos->builtin_ideal_gas_identity())
+            {
+                for (std::size_t s = 0; s < count; ++s)
+                {
+                    const auto& caloric = ideal->caloric[s];
+                    result.value[s] =
+                        std::fma(caloric.molar_heat_capacity_v, temperature - caloric.reference_temperature,
+                            caloric.reference_internal_energy) +
+                        ideal->gas_constant * temperature;
+                    result.temperature[s] = caloric.molar_heat_capacity_v + ideal->gas_constant;
+                }
+                return result;
+            }
+            const auto property = eos->evaluate(temperature, pressure, fractions);
+            const double volume = 1. / property.density, work = pressure * volume;
+            for (std::size_t s = 0; s < count; ++s)
+                if (fractions[s] > 0.)
+                {
+                    const double molar_mass = eos->catalog().species()[s].molarMass;
+                    result.value[s] = molar_mass * property.enthalpy;
+                    result.temperature[s] = molar_mass * (property.internal_energy_temperature -
+                                                             work * (property.density_temperature / property.density));
+                    result.pressure[s] = molar_mass * (property.internal_energy_pressure + volume -
+                                                          work * (property.density_pressure / property.density));
+                }
+            return result;
+        }});
+}
+
+std::vector<std::vector<double>> phase_moles(const Solver::CellState& cell)
+{
+    std::vector<std::vector<double>> result;
+    result.reserve(cell.phases.size());
+    for (const auto& phase : cell.phases)
+        result.push_back(phase.moles);
+    return result;
+}
+
+SourceStock source_stock(
+    const EqmomPopulationSchema& family, EqmomPopulationState population, std::vector<double> moles)
+{
+    auto moments = eqmom_unpack_moments(family, population.number, moles, population.shape);
+    auto rule = build_eqmom_quadrature(family, moments, invert_eqmom_moments(family, moments));
+    return {std::move(population), std::move(moles), std::move(moments), std::move(rule)};
+}
+
+void summarize_allocations(const EqmomPopulationSchema& family, SourceReceipt& receipt, std::vector<double>& gross)
+{
+    const auto nm = receipt.predecessor.moments.moments.size(), ns = family.catalog().species().size();
+    std::vector<Sum> reduction(nm), activity(2 * (nm + ns));
+    Sum births, deaths;
+    const auto book = [&](std::size_t slot, double value) { activity[2 * slot + (value < 0)] += std::abs(value); };
+    for (const auto& step : receipt.replay)
+    {
+        for (std::size_t k = 0; k < nm; ++k)
+        {
+            book(k, step->signed_moment_change.moments.at(k));
+            if (step->beta_reduction)
+            {
+                reduction[k] += step->successor_moments.moments.at(k);
+                reduction[k] += -step->beta_reduction->physical_successor.moments.at(k);
+            }
+        }
+        for (const auto& allocation : step->allocations)
+        {
+            using enum EqmomAllocationKind;
+            if (allocation.kind == Birth)
+                births += allocation.count;
+            if (allocation.kind == Disappearance || allocation.kind == LowerOutlet || allocation.kind == UpperOutlet)
+                deaths += allocation.count;
+            for (std::size_t s = 0; s < allocation.family_mole_change.size(); ++s)
+                book(nm + s, allocation.family_mole_change[s]);
+        }
+    }
+    for (const auto& moment : reduction)
+        receipt.beta_reduction_moment_change.moments.push_back(moment.value());
+    for (const auto& channel : activity)
+    {
+        const double magnitude = channel.value();
+        require(std::isfinite(magnitude) && magnitude >= 0, "EQMOM gross source channel overflow.");
+        gross.push_back(magnitude);
+    }
+    receipt.births = births.value();
+    receipt.deaths = deaths.value();
+    require(std::isfinite(receipt.births) && std::isfinite(receipt.deaths), "EQMOM source count ledger overflow.");
+    gross.push_back(receipt.births);
+    gross.push_back(receipt.deaths);
+}
+
+void book_material(const ReactingMixtureOptions& options, const eqmom_source_detail::NativeMaterialSteps& steps,
+    std::size_t cell, std::size_t family_phase, CellSpeciesState& donor, Faces::RawAmounts& raw,
+    Faces::LocalSourceAccumulator& sums, SourceReceipt& receipt)
+{
+    const auto& catalog = options.mechanism->catalog();
+    const auto ns = catalog.species().size();
+    std::vector<Sum> external(ns);
+    Faces::validate_raw_inventory(catalog, donor, raw);
+    const auto book_phase =
+        [&](std::size_t p, const std::vector<eqmom_source_detail::NativeMaterialStep::Inventory>& inventory)
+    {
+        const auto& binding = options.phases[p];
+        for (std::size_t s = 0; s < ns; ++s)
+        {
+            const auto kind = compartment(binding, s);
+            const auto id = catalog.species()[s].id;
+            auto& current = raw.at(Faces::raw_amount_slot(catalog, donor, id, {kind, binding.population}));
+            auto margin = detail::binary64::storage_sum(current);
+            for (double debit : inventory[s].original_debit)
+                margin += -debit;
+            require(std::isfinite(margin.value()) && margin.value() >= 0,
+                "EQMOM source overdraws its actual raw material donor.");
+            for (double amount : inventory[s].change)
+            {
+                Faces::add_raw_amount(current, amount);
+                sums.add_material(cell, p, s, amount);
+            }
+        }
+    };
+    for (const auto& step : steps)
+    {
+        book_phase(family_phase, step.family);
+        book_phase(options.liquid_phase, step.dissolved);
+        if (const auto bulk = options.eqmom_population->bulk_gas_phase)
+            book_phase(*bulk, step.bulk_gas);
+        for (std::size_t s = 0; s < ns; ++s)
+            for (double amount : step.external[s])
+                external[s] += amount;
+    }
+    donor = Faces::project_raw_inventory(catalog, donor, raw);
+    for (const auto& moles : external)
+        receipt.external_moles.push_back(moles.value());
+}
+} // namespace
+
+void validate_configuration(const Solver& flow, const ReactingMixtureOptions& options)
+{
+    const auto& families = flow.options().eqmom_families;
+    require(!options.eqmom_population || !families.empty(), "EQMOM sources require native family bindings.");
+    require(!options.eqmom_substep_controls || options.eqmom_population,
+        "EQMOM substep controls require a constructive source provider.");
+    if (families.empty())
+        return;
+    const auto bound = [&](std::size_t p) { return p < families.size() && bool(families[p]); };
+    const auto bound_name = [&](const std::string& name)
+    {
+        return std::ranges::any_of(
+            families, [&](const auto& family) { return family && family->population() == name; });
+    };
+    if (options.population_events)
+    {
+        const auto& names = options.population_events->populations;
+        require(!names.empty() && std::ranges::none_of(names, bound_name),
+            "A coexisting count-only law must declare only populations outside the sectional EQMOM bindings.");
+    }
+    for (const auto& reaction : options.mechanism->reactions())
+        for (const auto& term : reaction.changes)
+            require(term.phase != SpeciesPhase::Dispersed || !bound_name(term.population),
+                "Unpaired chemistry cannot change sectional EQMOM material.");
+    for (const auto& face : options.face_transport)
+        require(
+            !face.diffusion || !bound(face.physical_phase), "Unpaired face diffusion cannot change EQMOM material.");
+    if (options.interphase)
+        for (const auto& stage : options.interphase->configuration->stages)
+            for (const auto& slot : stage.material)
+                require(!bound(slot.donor) && !bound(slot.recipient),
+                    "Unpaired interphase slots cannot change sectional EQMOM material.");
+    if (!options.eqmom_population)
+        return;
+    const auto& provider = *options.eqmom_population;
+    const auto fingerprint = options.mechanism->catalog().fingerprint();
+    require(!provider.metadata.identity.empty() && provider.metadata.revision > 0 &&
+                provider.metadata.schema_fingerprint == fingerprint && provider.evaluate,
+        "EQMOM source provider requires immutable identity, revision, catalog and callback.");
+    require(provider.gas_enthalpy.empty() || provider.gas_enthalpy.size() == families.size(),
+        "EQMOM gas enthalpy must use the EOS-indexed phase layout.");
+    for (std::size_t p = 0; p < provider.gas_enthalpy.size(); ++p)
+        if (const auto& law = provider.gas_enthalpy[p])
+        {
+            require(bound(p), "EQMOM gas enthalpy references an unbound phase.");
+            validate_enthalpy(*law, fingerprint);
+        }
+    if (provider.dissolved_enthalpy)
+        validate_enthalpy(*provider.dissolved_enthalpy, fingerprint);
+    if (const auto bulk = provider.bulk_gas_phase)
+        require(*bulk < options.phases.size() && flow.options().phase_roles[*bulk].role == Solver::PhaseRole::BulkGas &&
+                    options.phases[*bulk].phase == SpeciesPhase::Resolved && options.phases[*bulk].population.empty(),
+            "EQMOM BulkGas must identify one ordinary native Resolved gas phase.");
+    if (provider.bulk_gas_enthalpy)
+    {
+        require(bool(provider.bulk_gas_phase), "EQMOM BulkGas enthalpy requires an explicit physical counterpart.");
+        validate_enthalpy(*provider.bulk_gas_enthalpy, fingerprint);
+    }
+    std::set<std::string> identities;
+    for (const auto& reservoir : provider.reservoirs)
+    {
+        require(!reservoir.identity.empty() && identities.insert(reservoir.identity).second,
+            "EQMOM external reservoir identities must be distinct and nonempty.");
+        if (!reservoir.donor_eos && !reservoir.donor_enthalpy && reservoir.donor_mole_fractions.empty() &&
+            !reservoir.donor_temperature_K)
+            continue;
+        require(reservoir.donor_eos && reservoir.donor_enthalpy &&
+                    reservoir.donor_eos->catalog().fingerprint() == fingerprint &&
+                    reservoir.donor_eos->energy_convention() == options.mechanism->energy_convention() &&
+                    reservoir.donor_mole_fractions.size() == options.mechanism->catalog().species().size() &&
+                    (!reservoir.donor_temperature_K ||
+                        (std::isfinite(*reservoir.donor_temperature_K) && *reservoir.donor_temperature_K > 0)),
+            "EQMOM external donors require composition and EOS/enthalpy in the controller's caloric convention.");
+        validate_enthalpy(*reservoir.donor_enthalpy, fingerprint);
+        Sum total;
+        for (double value : reservoir.donor_mole_fractions)
+        {
+            require(std::isfinite(value) && value >= 0, "EQMOM reservoir fractions must be finite and nonnegative.");
+            total += value;
+        }
+        require(std::abs(total.value() - 1) <= 64 * std::numeric_limits<double>::epsilon(),
+            "EQMOM reservoir fractions must sum to one.");
+    }
+    if (const auto& controls = options.eqmom_substep_controls)
+    {
+        require(controls->relative_tolerance > 0 && controls->relative_tolerance < 1 &&
+                    std::isfinite(controls->absolute_moment_tolerance) && controls->absolute_moment_tolerance >= 0 &&
+                    controls->max_halvings <= 20 &&
+                    controls->source.integration_relative_tolerance >= 4096 * std::numeric_limits<double>::epsilon() &&
+                    controls->source.integration_relative_tolerance < 1 && controls->source.max_panel_refinements <= 8,
+            "Invalid native EQMOM substep controls.");
+        if (const auto& reduction = controls->beta_reduction)
+        {
+            const auto allowed = [](double value) { return std::isfinite(value) && value >= 0; };
+            require(allowed(reduction->maximum_between_primary_fraction) && allowed(reduction->maximum_raw_defect) &&
+                        allowed(reduction->maximum_central_defect),
+                "Invalid native EQMOM source Beta reduction limits.");
+        }
+    }
+}
+
+void append_configuration_signature(std::ostream& out, const ReactingMixtureOptions& options)
+{
+    if (!options.eqmom_population)
+        return;
+    const auto metadata = [&](const ThermalLawIdentity& law)
+    {
+        out << ':' << law.identity.size() << ':' << law.identity << ':' << law.revision << ':'
+            << law.schema_fingerprint;
+    };
+    const auto bounds = [&](const ThermodynamicBounds& domain)
+    {
+        out << ':' << domain.minimum_temperature << ':' << domain.maximum_temperature << ':' << domain.minimum_pressure
+            << ':' << domain.maximum_pressure;
+    };
+    const auto enthalpy = [&](const std::shared_ptr<const PartialMolarEnthalpyLaw>& law)
+    {
+        out << ':' << bool(law);
+        if (law)
+        {
+            metadata(law->metadata);
+            bounds(law->bounds);
+        }
+    };
+    const auto& provider = *options.eqmom_population;
+    out << ":eqmom-source-v1";
+    metadata(provider.metadata);
+    enthalpy(provider.dissolved_enthalpy);
+    out << ':' << bool(provider.bulk_gas_phase) << ':' << provider.bulk_gas_phase.value_or(0);
+    enthalpy(provider.bulk_gas_enthalpy);
+    out << ':' << provider.gas_enthalpy.size();
+    for (const auto& law : provider.gas_enthalpy)
+        enthalpy(law);
+    out << ':' << provider.reservoirs.size();
+    for (const auto& reservoir : provider.reservoirs)
+    {
+        out << ':' << reservoir.identity.size() << ':' << reservoir.identity << ':' << bool(reservoir.donor_eos);
+        if (!reservoir.donor_eos)
+            continue;
+        bounds(reservoir.donor_eos->bounds());
+        out << ':' << int(reservoir.donor_eos->kind()) << ':' << bool(reservoir.donor_temperature_K) << ':'
+            << reservoir.donor_temperature_K.value_or(0.);
+        enthalpy(reservoir.donor_enthalpy);
+        for (double fraction : reservoir.donor_mole_fractions)
+            out << ':' << fraction;
+    }
+    out << ':' << bool(options.eqmom_substep_controls) << ':' << options.eqmom_retain_substep_schedule;
+    if (const auto& controls = options.eqmom_substep_controls)
+    {
+        out << ':' << controls->relative_tolerance << ':' << controls->absolute_moment_tolerance << ':'
+            << controls->max_halvings << ':' << controls->source.integration_relative_tolerance << ':'
+            << controls->source.max_panel_refinements << ':' << bool(controls->beta_reduction);
+        if (const auto& reduction = controls->beta_reduction)
+            out << ':' << reduction->maximum_between_primary_fraction << ':' << reduction->maximum_raw_defect << ':'
+                << reduction->maximum_central_defect;
+    }
+}
+
+std::vector<double> refresh_rate_volumes(const Solver::Options& flow, Solver::CellState& guess)
+{
+    const auto anchor = std::ranges::find_if(guess.phases, [](const auto& phase) { return phase.temperature > 0; });
+    const double temperature = anchor == guess.phases.end() ? 0. : anchor->temperature;
+    std::vector<double> volumes(guess.phases.size());
+    for (std::size_t p = 0; p < guess.phases.size(); ++p)
+    {
+        auto& phase = guess.phases[p];
+        Sum molar_amount, mass;
+        const auto& catalog = phase.thermodynamics->catalog();
+        for (std::size_t s = 0; s < phase.moles.size(); ++s)
+        {
+            molar_amount += phase.moles[s];
+            detail::binary64::append_product(mass, phase.moles[s], catalog.species()[s].molarMass);
+        }
+        if (molar_amount.value() == 0)
+        {
+            phase.temperature = 0;
+            phase.internal_energy = 0;
+            continue;
+        }
+        if (!(phase.temperature > 0))
+            phase.temperature = temperature;
+        if (!flow.eqmom_families.empty() && flow.eqmom_families[p] && !flow.eqmom_surface_tension_laws.empty() &&
+            flow.eqmom_surface_tension_laws[p] && !flow.eqmom_surface_tension_laws[p]->identically_zero)
+        {
+            const auto& family = *flow.eqmom_families[p];
+            const auto frozen =
+                source_stock(family, {*guess.phase_numbers.at(p), *guess.eqmom_shape.at(p)}, phase.moles);
+            const auto result = solve_eqmom_capillary_family(family, frozen.population.number, frozen.moles,
+                frozen.moments, frozen.quadrature, *phase.thermodynamics, *flow.eqmom_surface_tension_laws[p],
+                phase.temperature, phase.absolute_pressure, flow.eqmom_model.capillary_branch,
+                flow.eqmom_model.capillary_domain, flow.qbmm_capillary_energy_basis);
+            volumes[p] = result.total_volume_m3;
+            phase.internal_energy = result.total_internal_energy_J;
+        }
+        else if (!qbmm_detail::active_capillary_family(flow, p))
+        {
+            auto fractions = phase.moles;
+            for (double& x : fractions)
+                x /= molar_amount.value();
+            const auto result = phase.thermodynamics->evaluate(phase.temperature, phase.absolute_pressure, fractions);
+            volumes[p] = mass.value() / result.density;
+            phase.internal_energy = mass.value() * result.internal_energy;
+        }
+        else
+        {
+            const auto result =
+                qbmm_native_law_detail::capillary_family(flow, guess, p, phase.temperature, phase.absolute_pressure);
+            volumes[p] = result.total_volume_m3;
+            phase.internal_energy = result.total_internal_energy_J;
+        }
+    }
+    return volumes;
+}
+
+std::shared_ptr<SourceBatch> make_source_batch(
+    const ReactingMixtureOptions& options, const Solver::SourceStageContext& context)
+{
+    const auto nc = context.transport.cells.size(), np = options.phases.size();
+    auto receipt = std::make_shared<SourceBatch>();
+    receipt->source = conditioned_thermal_detail::identity(context.transport);
+    receipt->dissolved_phase = options.liquid_phase;
+    receipt->provider = options.eqmom_population;
+    receipt->dissolved_enthalpy = receipt->provider->dissolved_enthalpy;
+    receipt->bulk_gas_phase = receipt->provider->bulk_gas_phase;
+    receipt->bulk_gas_enthalpy = receipt->provider->bulk_gas_enthalpy;
+    receipt->gas_enthalpy = receipt->provider->gas_enthalpy;
+    receipt->gas_enthalpy.resize(np);
+    for (const auto& reservoir : receipt->provider->reservoirs)
+        receipt->reservoirs.push_back({reservoir.identity, reservoir.donor_eos.get(), reservoir.donor_enthalpy.get(),
+            reservoir.donor_mole_fractions, reservoir.donor_temperature_K});
+    receipt->cells.resize(nc, std::vector<std::optional<SourceReceipt>>(np));
+    receipt->pre_eqmom_moles.resize(nc);
+    receipt->final_moles.resize(nc);
+    return receipt;
+}
+
+std::size_t source_gross_pairs(const EqmomPopulationSchema& family)
+{
+    return family.total_moment_width() + family.catalog().species().size() + 1;
+}
+
+void apply_sources(const Solver::Options& flow, const ReactingMixtureOptions& options,
+    const Solver::SourceStageContext& context, std::size_t cell, Solver::CellState guess, CellSpeciesState& donor,
+    Faces::RawAmounts& raw, Faces::LocalSourceAccumulator& sums, std::vector<double>& gross, SourceBatch& batch,
+    SourceSchedules& schedules)
+{
+    const auto& snapshot = context.transport;
+    const auto& catalog = options.mechanism->catalog();
+    const auto liquid = options.liquid_phase;
+    batch.pre_eqmom_moles[cell] = phase_moles(guess);
+    for (std::size_t p = 0; p < flow.eqmom_families.size(); ++p)
+    {
+        if (!flow.eqmom_families[p])
+            continue;
+        const auto& family = *flow.eqmom_families[p];
+        const auto& before = snapshot.cells[cell].phases[p];
+        require(before.population_number && before.eqmom_shape && before.moles == guess.phases[p].moles,
+            "Transported EQMOM family needs count, compact shape and unchanged upstream material.");
+        for (std::size_t s = 0; s < before.moles.size(); ++s)
+        {
+            const auto slot = Faces::raw_amount_slot(
+                catalog, donor, catalog.species()[s].id, {SpeciesPhase::Dispersed, family.population()});
+            auto raw_change = detail::binary64::storage_sum(raw.at(slot));
+            raw_change += -before.moles[s];
+            require(raw_change.value() == 0., "An upstream raw material stage changed a sectional EQMOM phase.");
+        }
+        auto& receipt = batch.cells[cell][p].emplace();
+        receipt.predecessor = source_stock(family, {*before.population_number, *before.eqmom_shape}, before.moles);
+        receipt.dissolved_predecessor_moles = guess.phases[liquid].moles;
+        if (const auto bulk = batch.bulk_gas_phase)
+            receipt.bulk_gas_predecessor_moles = guess.phases[*bulk].moles;
+        const auto volumes = refresh_rate_volumes(flow, guess);
+        const auto& provider = *options.eqmom_population;
+        auto events =
+            provider.evaluate({family, p, cell, donor, receipt.predecessor.population, receipt.predecessor.quadrature,
+                volumes, guess.phases, snapshot.stage, snapshot.time_step, snapshot.accepted_time});
+        events.family_fingerprint = family.fingerprint();
+        events.step_id = snapshot.accepted_generation;
+        events.substep_id = 0;
+        events.start_time_s = snapshot.accepted_time;
+        events.duration_s = snapshot.time_step;
+        events.bulk_volume_m3 = snapshot.new_control_volumes.at(cell);
+        if (events.film)
+            events.film->liquid_volume_m3 = volumes[liquid];
+        validate_counterparts(options, family, events);
+        const auto& controls = options.eqmom_substep_controls;
+        const auto& reduction =
+            controls && controls->beta_reduction ? controls->beta_reduction : flow.eqmom_model.beta_reduction;
+        const auto* policy = reduction ? &*reduction : nullptr;
+        auto* schedule = schedules.empty() ? nullptr : &schedules.at(cell).at(p);
+        receipt.reused_substep_schedule = schedule && !schedule->leaves.empty();
+        eqmom_source_detail::NativeMaterialSteps material;
+        EqmomPopulationAdvance advanced;
+        if (controls)
+            advanced = eqmom_source_detail::advance_substepped(family, donor, receipt.predecessor.population, events,
+                *controls, {}, schedule, policy, false, nullptr, &material);
+        else
+            advanced = eqmom_source_detail::advance_once(
+                family, donor, receipt.predecessor.population, events, {}, policy, false, nullptr, &material);
+        if (!advanced.accepted() || !advanced.endpoint || advanced.replay.empty())
+            throw std::runtime_error("Native EQMOM source failed for " + family.population() + " at owned cell " +
+                                     std::to_string(cell) + " (status " +
+                                     std::to_string(static_cast<int>(advanced.status)) + "): " + advanced.diagnostic);
+        auto& endpoint = *advanced.endpoint;
+        receipt.refinements = advanced.refinements;
+        receipt.replay = std::move(advanced.replay);
+        summarize_allocations(family, receipt, gross);
+        const auto& gas = guess.phases[p].thermodynamics;
+        if (!provider.gas_enthalpy.empty() && provider.gas_enthalpy[p])
+            batch.gas_enthalpy[p] = provider.gas_enthalpy[p];
+        else
+        {
+            if (std::ranges::any_of(receipt.replay, [](const auto& substep) { return !substep->allocations.empty(); }))
+                require(gas->builtin_ideal_gas_identity() ||
+                            std::ranges::count_if(family.mass_fractions(), [](double x) { return x > 0; }) == 1,
+                    "A custom multicomponent EQMOM gas EOS needs intrinsic partial molar enthalpy for replay.");
+            if (!batch.gas_enthalpy[p])
+                batch.gas_enthalpy[p] = eos_enthalpy(gas);
+        }
+        require(material.size() == receipt.replay.size(), "EQMOM material and thermal replay schedules differ.");
+        book_material(options, material, cell, p, donor, raw, sums, receipt);
+        const auto publish_moles = [&](std::size_t phase)
+        {
+            for (std::size_t s = 0; s < catalog.species().size(); ++s)
+            {
+                const auto& binding = options.phases[phase];
+                const auto kind = compartment(binding, s);
+                const auto id = catalog.species()[s].id;
+                const double amount = donor.amount(catalog, id, kind, binding.population);
+                Faces::validate_source_endpoint(
+                    0., amount, endpoint.species.amount(catalog, id, kind, binding.population));
+                guess.phases[phase].moles[s] = amount;
+            }
+        };
+        publish_moles(p);
+        publish_moles(liquid);
+        if (const auto bulk = batch.bulk_gas_phase)
+            publish_moles(*bulk);
+        receipt.successor = {std::move(endpoint.population), guess.phases[p].moles, std::move(endpoint.moments),
+            std::move(endpoint.quadrature)};
+        guess.phase_numbers[p] = receipt.successor.population.number;
+        guess.eqmom_shape[p] = receipt.successor.population.shape;
+    }
+    batch.final_moles[cell] = phase_moles(guess);
+}
+} // namespace SimpleFluid::Reacting::eqmom_native_detail

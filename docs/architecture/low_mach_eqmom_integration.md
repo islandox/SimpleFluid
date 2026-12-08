@@ -1,0 +1,154 @@
+# Native Low-Mach Sectional EQMOM Integration Contract (Phase 2)
+
+This document specifies the Phase 2 architectural contract for formally integrating sectional EQMOM transport, constructive population sources, and pressure-conditioned capillary thermal replay into the closed `SimpleFluid::Reacting::LowMachMixtureSolver` and `SimpleFluid::Reacting::ReactingMixtureCoupler` main timestep loop.
+
+It builds on Phase 1 ([low_mach_viscous_wall_ale.md](low_mach_viscous_wall_ale.md)) and precedes Phase 3 (vented free surface and top-surface bubble escape), Phase 4 (`ThermalStepParticipant` / `VesselThermal`), Phase 5 (on-demand variable-density SST / SST-SAS), and Phase 6 (combined qualification and coupled v14 restart).
+
+## 1. Scope and Explicit Non-Goals
+
+### In Scope (Phase 2)
+
+- Native dispersed-phase binding for one or more fixed-composition sectional EQMOM families (`EqmomPopulationSchema`) inside `LowMachMixtureSolver::Options`, mutually exclusive with discrete `qbmm_families` on the same phase while keeping discrete QBMM and count-only `LowMachPopulationSource` paths untouched and independently valid.
+- Single-authority cell state: sectional EQMOM borrows native phase `moles`, `internal_energy`, and `phase_numbers` on `LowMachMixtureSolver::CellState`, adding only compact sectional shape (`EqmomCompactShapeState`) and derived kinetic closure/work metadata.
+- Formal main-loop integration of all three existing closed-domain EQMOM transport integrators on fixed orthogonal meshes and closed prescribed planar ALE (compatible with both `LegacyInviscidSlip` and Phase 1's `PhysicalViscousWalls`):
+  1. `NativeImplicit` (`SharedCarrier` and `SuppliedPhaseSlip`)
+  2. `KineticEuler` (sample-dependent `EqmomSlipSample` law or supplied cell drift, synchronized CFL substeps, directional packets, counterflow symmetric rate, endpoint drift momentum, and frozen pressure-linearization coefficients)
+  3. `RealizableLinearSSPRK2` (`RealizabilityOnly` and `TvdMc`, `SharedCarrier` and `SuppliedPhaseSlip`, stage-interpolated planar geometry, whole-packet returns, and frozen pressure-linearization coefficients)
+- Constructive sectional EQMOM source integration through `ReactingMixtureCoupler` (`EqmomEventBatch`, `advance_eqmom_population`, and chronological step doubling `advance_eqmom_population_substepped`), covering atomic and continuous Beta births, characteristic growth, continuous implicit film with `Dissolved` counterpart and lower-outlet returns, coalescence, breakup, disappearance, per-step corrector schedule retention, and opt-in recovery-only `EqmomBetaReductionPolicy`.
+- Pressure-conditioned caloric and capillary thermal replay (`evaluate_eqmom_thermal_replay`) wired into `LowMachMixtureSolver`'s pressure-root and equilibrium temperature loop (both zero surface tension and active capillarity on `MechanicalGasInternalEnergy` basis).
+- Exact closed-domain conservation budgets across all ranks (including empty cell owners): species moles, physical mass kg, bubble count, every active segment raw order $M_0..M_4$ (accounting explicitly for any accepted beta-reduction projection changes on $M_2..M_4$), internal energy + pressure work, and physical momentum + wall viscous impulse.
+- Atomic `preview` / `commit` / rollback and in-memory `Checkpoint` consistency (including multi-preview retention where an earlier retained trial can be committed after a later trial fails on one rank).
+
+### Explicitly Deferred (Gated Until Later Phases)
+
+- Open/vented free surfaces and top-surface absorbing-cap bubble escape inside the `LowMachMixtureSolver` main loop (Phase 3; standalone `advance_eqmom_planar_ale_with_escape` remains unchanged and independently valid).
+- `ThermalStepParticipant` / `VesselThermal` exterior wall heat exchange (Phase 4).
+- Turbulence models SST / SST-SAS (Phase 5).
+- Coupled v14 portable restart envelope (Phase 6; standalone EQMOM v13 restart and discrete QBMM restart must remain unchanged and pass all existing tests; attempting legacy discrete QBMM portable serialization on a solver with bound sectional EQMOM families must reject collectively rather than writing a malformed archive).
+- `BulkGas` pool runtime conversion on sectional EQMOM phases (remains gated until qualified).
+
+## 2. Native Phase Binding and State Representation
+
+### `LowMachMixtureSolver::Options`
+
+Add concise, opt-in sectional EQMOM configuration on `LowMachMixtureSolver::Options`:
+
+- `eqmom_families`: EOS-indexed vector of `std::shared_ptr<const EqmomPopulationSchema>` (empty disables sectional EQMOM; nonnull entries bind that `PhaseRole::DispersedGas` phase).
+- `eqmom_model`: value-semantic transport and source/reduction options:
+  - `scheme` (`EqmomTransportScheme`: `NativeImplicit`, `KineticEuler`, `RealizableLinearSSPRK2`, `TvdMc`)
+  - `use_supplied_drift` (bool; applies to `NativeImplicit`, `RealizableLinearSSPRK2`/`TvdMc`, or drift-only `KineticEuler`)
+  - `kinetic_cfl` (default `0.9`), `linear_cfl` (default `0.5`), `maximum_substeps` (default `4096`)
+  - `beta_reduction` (`std::optional<EqmomBetaReductionPolicy>`, defaults to `std::nullopt` — recovery-only when enabled, never altering resolved two/three-kernel shapes)
+  - `capillary_domain` (`EqmomCapillaryDomainPolicy`) and `capillary_branch` (`QbmmCapillaryBranchOptions`)
+- `eqmom_slip_laws`: optional EOS-indexed `LowMachMixtureSolver::EqmomNativeSlipLaw` values for `KineticEuler`. Each law binds its identity and revision to the catalog, supplies `evaluate(const EqmomSlipSample&, const EqmomSolverCell&)`, and can declare a continuous normal-rate bound.
+- `eqmom_surface_tension_laws`: optional EOS-indexed sectional surface-tension laws. The common `qbmm_capillary_energy_basis` selects `MechanicalGasInternalEnergy`.
+
+### Collective Validation Rules
+
+1. A physical phase cannot bind both a discrete `qbmm_families[a]` and a sectional `eqmom_families[a]`.
+2. Every nonnull `eqmom_families[a]` requires `phase_roles[a].role == PhaseRole::DispersedGas`, matching gas EOS (`EOSKind::Gas` and identical catalog fingerprint), and `Options::thermal_mode == PhaseThermalMode::Equilibrium`.
+3. `eqmom_families`, `eqmom_model` parameters, surface tension presence/signatures, and slip-law presence must agree across all ranks (including empty cell owners).
+4. `eqmom_families` rejects `qbmm_bulk_gas_pool` and rejects non-orthogonal meshes or uncertified domain combinations.
+5. `initialize(...)` validates every owned cell's sectional `eqmom_shape` against `phase_numbers[a]` and `phases[a].moles` via `certify_eqmom_mass` and native inversion/quadrature certification before accepting initial state.
+
+### Single-Authority Cell & Snapshot State
+
+- On `LowMachMixtureSolver::CellState`:
+  - `phases[a].moles`, `phases[a].internal_energy`, and `phase_numbers[a]` remain the authoritative native stocks.
+  - Add `std::vector<std::optional<EqmomCompactShapeState>> eqmom_shape` (engaged precisely for bound sectional EQMOM phases).
+  - `eqmom_kinetic_drift_momentum` retains the solver-owned extensive endpoint drift momentum in EOS phase order. Physical momentum includes this contribution through $P = M \mathbf{u}_c + \sum_a \mathbf{D}_{p,a}$.
+- On `LowMachMixtureSolver::TransportPhaseInventory`, `CellSources`, and `PhaseFaceTransport`:
+  - Carry pre-source `eqmom_shape` (`std::optional<EqmomCompactShapeState>`) and pre-source `advected_material_volume` on `TransportPhaseInventory`.
+  - `Trial::eqmom_source_receipt()` retains the source batch with compact and expanded predecessor and successor stocks, chronological replay records, and signed beta-reduction moment changes.
+  - `PhaseFaceTransport::eqmom_flux` exposes integrated `forward` and `backward` packets and interval-averaged `theta`, `slip_volume_flux`, `pressure_rounding_flux`, and `material_volume_flux` in EOS phase order.
+  - `Diagnostics::eqmom_beta_projection` records the global signed projection by phase and raw moment order.
+
+## 3. Transport Integration in the Native Main Loop
+
+Inside `LowMachMixtureSolver::preview_impl` (for both fixed grids and prescribed closed planar ALE):
+
+1. **Skip ordinary carrier phase transport** for every phase slot with a bound `eqmom_families[a]`.
+2. **Build `EqmomTransportFieldState`** from the accepted cell states (borrowing exact accepted moles, count, internal energy, compact shape, carrier velocity, drift velocity, temperature seed, accepted carrier pressure, and accepted EOS material volume as the work origin).
+3. **Invoke the existing private transport kernel** (`transport_eqmom_implicit`, `transport_eqmom_kinetic`, or `transport_eqmom_linear` in `src/solvers/details/LowMachEqmom*Transport.cc`) using the current trial carrier flux (mesh-relative on planar ALE via `EqmomPlanarContext`, with `escape_faces = std::nullopt` in Phase 2).
+   - Never invoke the public `advance_eqmom_planar_ale` (which commits geometry and applies its own standalone pressure work); call the non-publishing transport layer directly so `LowMachMixtureSolver` retains sole ownership of geometry acceptance, EOS pressure work $-p(W^{\mathrm{final}} - W^{\mathrm{adv}})$, and rollback.
+4. **Extract native momentum & pressure-linearization receipts** from the transport result:
+   - Net owner-oriented mass flux $\dot{m}_f = (m_{f,\mathrm{fwd}} - m_{f,\mathrm{bwd}}) / \Delta t$ adds to `d->mass_flux` (`PhaseFaceTransport::momentum_mass_flux`).
+   - Bidirectional counterflow $\min(m_{f,\mathrm{fwd}}, m_{f,\mathrm{bwd}}) / \Delta t$ adds to `bidirectional_mass_flux` (`symmetric_mass_flux`) for `KineticEuler` and `RealizableLinearSSPRK2` so zero-net-mass counterflow still exchanges carrier momentum accurately.
+   - Drift momentum flux $(\mathbf{D}_{f,\mathrm{fwd}} - \mathbf{D}_{f,\mathrm{bwd}}) / \Delta t$ adds to `drift_momentum` face divergence, and endpoint drift momentum $\mathbf{D}_{p,c,a}$ enters the cell momentum change $\mathbf{D}_p^{n} - \mathbf{D}_p^{n+1}$.
+   - Frozen pressure-projection coefficients (`theta`, `slip_volume_flux`, `pressure_rounding_flux`, and `material_volume_flux`) feed directly into `LowMachPressureEquation` (`Material` / `MaterialALE` for `NativeImplicit`; `KineticMaterial` / `AnchoredMaterialALE` for `KineticEuler` and `RealizableLinearSSPRK2`).
+   - Transported species moles, count, internal energy, `advected_material_volume_m3`, and compact shape populate `TransportSnapshot` for the source stage!
+
+## 4. Constructive Sources and Capillary Thermal Replay
+
+### `ReactingMixtureCoupler` Sectional Source Provider
+
+`ReactingMixtureOptions::eqmom_population` binds the optional `MixtureEqmomProvider`. `eqmom_substep_controls` enables chronological step doubling and `eqmom_retain_substep_schedule` controls reuse of the verified partition between correctors in one preview.
+
+- `MixtureEqmomContext` passes the actual predecessor `CellSpeciesState`, predecessor `EqmomPopulationState` & `EqmomQuadratureRule`, current trial `PhaseThermalState` / EOS volumes, `SourceStageMetadata`, `owned_cell`, `accepted_time`, and `time_step`.
+- The user callback is deterministic, MPI-free, and returns an `EqmomEventBatch` for that cell/family.
+- **Execution order**: runs after chemistry, ordered face stages, and interphase stages on the actual predecessor state (mutually exclusive with legacy count-only `population_events` and discrete `qbmm_population` on the same phase).
+- The provider pairs constructive material with `Dissolved` in the
+  configured liquid phase, an ordinary `BulkGas` phase declared through
+  `bulk_gas_phase`, or a named external reservoir. It accepts intrinsic
+  enthalpy bindings for the dissolved, bulk-gas and sectional phases and for
+  external donors. The raw material receipts retain paired compensated
+  amounts through each accepted substep and enforce finite donor stocks.
+- **Step doubling & corrector schedule retention**:
+  - When substepping is enabled, call `advance_eqmom_population_substepped` (preserving `EqmomSubstepControls::beta_reduction`).
+  - Retain accepted per-cell step-doubling schedules across transport/source correctors **within the active timestep only**; re-verify against each corrector's actual predecessor and discard all tentative schedules upon step acceptance or rejection.
+- The source stage retains `EqmomPopulationAdvance::replay`, predecessor and
+  successor moments, and their quadrature rules. The coupled trial exposes the
+  immutable receipt through `eqmom_source_receipt()`.
+  `Diagnostics::eqmom_reservoir_energy` reports the net pressure-replayed
+  sectional reservoir enthalpy in joules.
+
+### Pressure-Conditioned Thermal Replay in `LowMachMixtureSolver`
+
+Wire `evaluate_eqmom_thermal_replay` (`src/MoM/EqmomThermalReplay.hh`) into `LowMachMixtureSolver`'s caloric recovery and pressure-root loop:
+
+1. **Kinetics once per source corrector; thermodynamics at every pressure probe**:
+   - During the uniform-$p_0$ root find and per-cell caloric recovery at trial carrier pressure $p_c$, call `evaluate_eqmom_thermal_replay(config, input, p_c)` on each bound sectional EQMOM cell (including cells with zero sources/allocations, where replay reduces to exact capillary/zero-tension equilibrium recovery at $p_c$!).
+   - Use the returned `EqmomCapillaryEquilibriumState` for the common temperature, phase energies, total volume, and caloric susceptibility. The reported `compressibility_m3_per_Pa` is $-dV/dp_c$ along the equilibrium temperature solution. The pressure root closes $\sum_a W_a(p_c, T) = V_c^{n+1}$ and books $-p_c (W_a^{\mathrm{final}} - W_a^{\mathrm{adv}})$ per phase.
+   - When `surface_tension` is null or identically zero, select the common-pressure equilibrium branch cleanly while retaining the same material/energy replay structure.
+2. **Exact Moment & Material Conservation Gate**:
+   - In addition to existing species, mass, count, energy/pressure-work, and physical momentum checks, verify global closed-domain conservation of **every active segment raw moment order $M_0..M_4$** across all owned cells:
+     $$\sum_c \left(M_{c,s,k}^{\mathrm{new}} - M_{c,s,k}^{\mathrm{old}} - \Delta M_{c,s,k}^{\mathrm{source}} - \Delta M_{c,s,k}^{\mathrm{beta\_red}}\right) = 0$$
+     where $\Delta M^{\mathrm{beta\_red}}$ tracks only certified, opt-in beta-reduction shape projections on $M_2..M_4$ (identically zero on count, species, $M_0$, $M_1$, energy, and work volume, and identically zero when `beta_reduction` is `std::nullopt` or when all shapes are resolved!).
+
+## 5. Module Decomposition and ABI Hygiene
+
+- Place all new sectional EQMOM native integration helpers in hidden compiled translation units under `src/solvers/details/` (e.g., `LowMachEqmomNative.{hh,cc}` for state/transport/pressure-linearization/thermal-replay bridging and `ReactingEqmomSources.{hh,cc}` for `ReactingMixtureCoupler` source execution and schedule retention), marked `SIMPLEFLUID_SOLVERS_LOCAL` and registered in `src/solvers/CMakeLists.txt`.
+- Reuse `LowMachEqmomImplicitTransport.cc`, `LowMachEqmomKineticTransport.cc`, `LowMachEqmomLinearTransport.cc`, `EqmomPopulationEvents.cc`, and `EqmomThermalReplay.cc` directly without duplicating inversion, limiter, or source logic.
+- Keep public header additions minimal so `simplefluid_elf_export_boundary` stays well within its symbol ceiling.
+
+## 6. Verification Gates (Phase 2 Exit Criteria)
+
+All Phase 2 tests run in `build/gcc` (`GCC-Debug`, `SIMPLEFLUID_DEBUG_SYMBOLS=OFF`) with serial, 2-rank MPI, and 4-rank MPI execution (verifying actual rank counts and zero unintended skips).
+
+### New Focused Regression Suite (`testLowMachEqmomNativeLoop`)
+
+CTest discovers the serial cases individually. `LowMachEqmomNativeLoop_2procs` runs the suite on two ranks. `LowMachEqmomNativeLoop_4procs` selects the retained-preview rollback case, where three cell owners and one empty owner participate. The tests check the registered rank count and the rollback case also checks the empty-owner count.
+
+1. **Transport Parity Against Standalone Oracles (Fixed Grid & Closed Prescribed Planar ALE, Serial & MPI-2)**:
+   - Run `NativeImplicit` (`SharedCarrier` and `SuppliedPhaseSlip`), `KineticEuler` (sample slip and supplied drift), and both SSPRK2 limiters with both velocity choices. Compare the native corrector's transported species moles, kg, count, raw moments $M_0..M_4$, signed energy, advected volume, and directional packets with `advance_eqmom_fixed` or `advance_eqmom_planar_ale` at the same stage carrier flux. Check each standalone planar parcel's pressure work and independently close the native mixture's final volume and energy at its common temperature.
+   - Exercise vacuum arrival, opposing zero-net-mass counterflow streams, and `TvdMc` whole-packet upstream return.
+2. **Constructive Sources in `ReactingMixtureCoupler` (Serial & MPI-2)**:
+   - Analytic Beta birth (`make_eqmom_beta_birth_for_mean_mass`) from exact vacuum paired with finite `Dissolved` species in liquid.
+   - Continuous implicit film (`EqmomImplicitFilm`) with `Dissolved` counterpart and lower-outlet complete dissolution/exhaustion.
+   - Coalescence + breakup + disappearance with exact count/mass/moment conservation and step-doubling (`advance_eqmom_population_substepped`) refinement and corrector schedule retention.
+   - Negative-control preservation: verify donor-overdraw and disallowed simultaneous event-law combinations reject collectively without mutating accepted state.
+3. **Capillary Thermal Replay & Pressure Tangent (Fixed Grid & Closed Prescribed Planar ALE, Serial & MPI-2)**:
+   - Active surface-tension law (`MechanicalGasInternalEnergy` basis) with closed compression/expansion and active sources (birth/film/dissolution); verify pressure-root convergence, caloric susceptibility consistency, exact energy + pressure-work closure, and parity with standalone `evaluate_eqmom_thermal_replay` at the converged carrier pressure.
+   - Verify Phase 1 compatibility: active sectional EQMOM + `PhysicalViscousWalls` + closed prescribed planar ALE closes mass, moments, energy/pressure-work, and physical momentum with `wall_viscous_impulse`.
+4. **Opt-In Beta Reduction Policy (Serial & MPI-2)**:
+   - Verify default (`std::nullopt`) passes resolved shapes unchanged and rejects unresolved extreme spikes.
+   - Verify opt-in `EqmomBetaReductionPolicy` recovers an extreme spike while preserving exact count and native physical kg, recording signed $M_2..M_4$ projection changes separately, and leaving resolved shapes untouched.
+5. **MPI-4 Empty-Owner & Late One-Rank Failure Rollback Oracle**:
+   - 4-rank partition with an empty cell owner and a donor split across two flux directions.
+   - Retain two previews, inject a single-rank source/replay failure during the second preview, verify collective rollback restores accepted state/geometry/schedules cleanly, and commit the first retained preview identically to an uninterrupted control.
+
+### Existing Regression & ABI Gates
+
+- Existing EQMOM & Low-Mach regressions (serial & registered MPI): `testLowMachEqmomTransport`, `testLowMachEqmomPlanarALEAndRestart`, `testLowMachEqmomPlanarAlgebraicSlip`, `testLowMachEqmomPlanarCelata2007`, `testEqmomPopulationEvents`, `testEqmomThermalReplay`, `testLowMachViscousWallALE`, `testLowMachMixtureSolver`, `testLowMachQbmmPlanarALE`, `testReactingMixtureCoupler`, `testReactingMixtureQbmmSources`.
+- `simplefluid_elf_export_boundary` ABI export audit.
+- `.clang-format` on touched files and clean `git --no-optional-locks diff --check`.

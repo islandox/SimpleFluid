@@ -2,8 +2,9 @@
  * @brief External transactional reaction controller for conservative low-Mach mixture flow.
  */
 #pragma once
-#include "equations/BubblePopulationKinetics.hh"
+#include "MoM/EqmomPopulationEvents.hh"
 #include "MoM/QbmmPopulationEvents.hh"
+#include "equations/BubblePopulationKinetics.hh"
 #include "equations/ReactionMechanism.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 #include "solvers/MixtureFaceTransport.hh"
@@ -121,6 +122,45 @@ struct MixtureQbmmProvider
      */
     const std::function<std::vector<std::vector<QbmmEventOperation>>(const MixtureQbmmJointContext&)> evaluate_joint{};
 };
+
+/** The actual material predecessor of one sectional source stage at the current trial temperature and pressure. */
+struct MixtureEqmomContext
+{
+    const EqmomPopulationSchema& family;
+    std::size_t phase, owned_cell;
+    const CellSpeciesState& material;
+    const EqmomPopulationState& population;
+    const EqmomQuadratureRule& quadrature;
+    std::span<const double> phase_volumes;
+    std::span<const PhaseThermalState> phases;
+    const LowMachMixtureSolver::SourceStageMetadata& stage;
+    double time_step, accepted_time;
+};
+
+/** An external receiving reservoir needs only its identity. Donors also supply an intrinsic caloric state. */
+struct MixtureEqmomReservoir
+{
+    std::string identity;
+    std::shared_ptr<const MixtureThermodynamics> donor_eos;
+    std::shared_ptr<const PartialMolarEnthalpyLaw> donor_enthalpy;
+    std::vector<double> donor_mole_fractions;
+    std::optional<double> donor_temperature_K;
+};
+
+/** Deterministic, MPI-free kinetics evaluated once per family and source corrector.
+ * The controller stamps the family, time interval and cell volume on the returned batch.
+ * Captured rate laws and immutable thermodynamic providers must outlive their evaluations.
+ */
+struct MixtureEqmomProvider
+{
+    const ThermalLawIdentity metadata;
+    const std::function<EqmomEventBatch(const MixtureEqmomContext&)> evaluate;
+    const std::shared_ptr<const PartialMolarEnthalpyLaw> dissolved_enthalpy{};
+    const std::vector<std::shared_ptr<const PartialMolarEnthalpyLaw>> gas_enthalpy{}; ///< EOS-indexed.
+    const std::vector<MixtureEqmomReservoir> reservoirs{};
+    const std::optional<std::size_t> bulk_gas_phase{}; ///< Explicit ordinary Resolved gas counterpart.
+    const std::shared_ptr<const PartialMolarEnthalpyLaw> bulk_gas_enthalpy{};
+};
 /** Exact local supplied events and their raw endpoint replay proof; aligned with physical phases. */
 struct MixturePopulationEventReceipt
 {
@@ -128,7 +168,7 @@ struct MixturePopulationEventReceipt
     std::uint64_t provider_revision = 0, schema_fingerprint = 0;
     std::vector<BubbleGasPhysics::PopulationNumberEvent> events;
     LowMachMixtureSolver::SourceStageMetadata source_stage;
-    // Number-law predecessor and endpoint. A QBMM slot already includes its separately retained Q1 events.
+    // Number-law predecessor and endpoint. Constructive population events are retained by their own receipts.
     std::vector<std::optional<double>> transported_numbers, final_numbers;
     std::vector<double> births, deaths, changes;
 };
@@ -204,6 +244,9 @@ struct ReactingMixtureOptions
     std::optional<LowMachMixtureSolver::Vector> body_acceleration;
     double qbmm_source_substep_relative_tolerance = 0.; ///< Zero retains the single source stage.
     std::size_t qbmm_source_maximum_substeps = 64;
+    std::shared_ptr<const MixtureEqmomProvider> eqmom_population;
+    std::optional<EqmomSubstepControls> eqmom_substep_controls; ///< Disengaged uses a single source step.
+    bool eqmom_retain_substep_schedule = true; ///< Reuse the verified partition within the current preview.
 };
 
 class SIMPLEFLUID_SOLVERS_EXPORT ReactingMixtureCoupler
@@ -230,6 +273,7 @@ public:
         /** Chemistry and declared reservoir ledgers; internal face packets remain distinct private receipts. */
         [[nodiscard]] const std::vector<SpeciesSourceLedger>& local_sources() const;
         [[nodiscard]] const LowMachMixtureSolver::QbmmSourceCells& local_qbmm_sources() const;
+        [[nodiscard]] const std::shared_ptr<const eqmom_native_detail::SourceBatch>& eqmom_source_receipt() const;
         [[nodiscard]] const std::vector<MixturePopulationEventReceipt>& local_population_events() const;
         [[nodiscard]] const std::shared_ptr<const PressureConditionedThermalBatch>& interphase_receipt() const;
         [[nodiscard]] std::span<const PressureConditionedThermalEvaluation> final_thermal_evaluations() const;

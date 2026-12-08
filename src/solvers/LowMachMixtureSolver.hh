@@ -3,16 +3,19 @@
  */
 #pragma once
 #include "FVM/ALEControlVolumeState.hh"
-#include "dataclass/LinearSolverOptions.hh"
-#include "equations/PressureConditionedThermal.hh"
-#include "equations/ReactionMechanism.hh"
+#include "MoM/EqmomCapillaryThermodynamics.hh"
 #include "MoM/QbmmCapillaryThermodynamics.hh"
 #include "MoM/QbmmPopulationEvents.hh"
 #include "MoM/QbmmPopulationSchema.hh"
+#include "MoM/quadratures/EqmomBetaReduction.hh"
+#include "dataclass/LinearSolverOptions.hh"
+#include "equations/PressureConditionedThermal.hh"
+#include "equations/ReactionMechanism.hh"
 #include "fields/MeshFieldTraits.hh"
 #include "geometry/MeshHandle.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
 #include "materials/PhaseThermodynamics.hh"
+#include "solvers/LowMachEqmomTypes.hh"
 #include "solvers/QbmmModelOptions.hh"
 #include "utils/export_helper.hh"
 #include <array>
@@ -33,6 +36,16 @@
 namespace SimpleFluid::Reacting
 {
 class ReactingMixtureCoupler;
+struct EqmomSlipSample;
+struct EqmomSolverCell;
+namespace eqmom_transport_detail
+{
+struct EqmomPlanarFaceGeometry;
+}
+namespace eqmom_native_detail
+{
+struct SourceBatch;
+}
 namespace qbmm_linear_detail
 {
 struct PlanarTransportGeometry;
@@ -108,6 +121,23 @@ public:
         ViscousStressForm stress = ViscousStressForm::FullNewtonianDeviatoric;
         std::map<std::string, WallPatch> patches;
     };
+    struct EqmomModelOptions
+    {
+        EqmomTransportScheme scheme = EqmomTransportScheme::NativeImplicit;
+        bool use_supplied_drift = false;
+        double kinetic_cfl = .9, linear_cfl = .5;
+        std::size_t maximum_substeps = 4096;
+        std::optional<EqmomBetaReductionPolicy> beta_reduction;
+        EqmomCapillaryDomainPolicy capillary_domain;
+        QbmmCapillaryBranchOptions capillary_branch;
+    };
+    struct EqmomNativeSlipLaw
+    {
+        std::string identity;
+        std::uint64_t revision = 1, catalog_fingerprint = 0;
+        std::function<Vector(const EqmomSlipSample&, const EqmomSolverCell&)> evaluate;
+        std::function<double(std::size_t, const Vector&)> continuous_normal_speed_bound;
+    };
     struct Options
     {
         PhaseThermalMode thermal_mode = PhaseThermalMode::Equilibrium;
@@ -138,6 +168,10 @@ public:
             qbmm_surface_tension_laws; ///< EOS-indexed when enabled, with one law per bound family.
         QbmmCapillaryEnergyBasis qbmm_capillary_energy_basis = QbmmCapillaryEnergyBasis::MechanicalGasInternalEnergy;
         WallMomentumOptions wall_momentum;
+        std::vector<std::shared_ptr<const EqmomPopulationSchema>> eqmom_families;
+        EqmomModelOptions eqmom_model;
+        std::vector<std::shared_ptr<const EqmomNativeSlipLaw>> eqmom_slip_laws;
+        std::vector<std::shared_ptr<const SurfaceTensionLaw>> eqmom_surface_tension_laws;
     };
     struct QbmmKineticClosure
     {
@@ -159,6 +193,8 @@ public:
         std::vector<std::optional<QbmmKineticClosure>>
             qbmm_kinetic_closure; ///< Solver-owned derived endpoint, in physical phase order for kinetic runs.
         std::vector<double> qbmm_kinetic_eos_volumes; ///< Physical EOS volumes used for the retained endpoint law.
+        std::vector<std::optional<EqmomCompactShapeState>> eqmom_shape;
+        std::vector<std::optional<Vector>> eqmom_kinetic_drift_momentum; ///< Derived kg m/s in EOS phase order.
     };
     struct State
     {
@@ -193,6 +229,7 @@ public:
         double internal_energy = 0, advected_material_volume = 0;
         std::optional<double> population_number;  ///< Actual pre-source transported N for explicit dispersed roles.
         std::optional<QbmmShapeState> qbmm_shape; ///< Pre-source shape in the snapshot's family layout.
+        std::optional<EqmomCompactShapeState> eqmom_shape; ///< Pre-source sectional shape.
         bool operator==(const TransportPhaseInventory&) const = default;
     };
     struct TransportCellInventory
@@ -259,7 +296,8 @@ public:
         BodyImpulse,
         PopulationNumbers,
         QbmmPopulation,
-        QbmmPoolConversion
+        QbmmPoolConversion,
+        EqmomPopulation
     };
     struct GrossChannelMetadata
     {
@@ -307,6 +345,7 @@ public:
         FourierGrossResolutions fourier_gross_resolution; ///< Sparse owned rows from the canonical Fourier adapter.
         std::vector<std::shared_ptr<const low_mach_faces::Receipt>> fourier_thermal_stages; ///< Private reacting lease.
         std::vector<GrossChannelMetadata> gross_channel_metadata; ///< Optional descriptions in gross-event order.
+        std::shared_ptr<const eqmom_native_detail::SourceBatch> eqmom_sources;
     };
     using SourceStageCallback = std::function<SourceStageResult(const SourceStageContext&)>;
     /** Immutable metadata and shared callback lifetime, independent of any controller object.
@@ -362,6 +401,10 @@ public:
         std::optional<QbmmKineticFaceFlux> kinetic; ///< Directional packet for either explicit family integrator.
         bool operator==(const QbmmFaceFlux&) const = default;
     };
+    struct EqmomPhaseFaceFlux : EqmomSolverFace
+    {
+        double theta = 0, slip_volume_flux = 0, pressure_rounding_flux = 0, material_volume_flux = 0;
+    };
     /** Exact owned-face packet used by the final conservative transport stage.
      * carrier_volume_flux is the STAGE-USED absolute carrier flux, before the last pressure correction.
      * phase_volume_flux contains absolute carrier-plus-phase-slip fluxes, m3/s, for ordinary/native phases.
@@ -377,6 +420,7 @@ public:
         double mesh_volume_flux = 0;                        ///< Canonical swept rate; zero for fixed geometry.
         std::vector<double> relative_phase_volume_flux;     ///< Actual phase advection rate; no extra alpha.
         std::vector<std::optional<QbmmFaceFlux>> qbmm_flux; ///< EOS-indexed; engaged for bound families only.
+        std::vector<std::optional<EqmomPhaseFaceFlux>> eqmom_flux; ///< EOS-indexed sectional receipts.
         double momentum_mass_flux = 0; ///< Exact owner-oriented kg/s consumed by native momentum convection.
         Vector drift_momentum_flux{};  ///< Exact owner-oriented kg m/s2 consumed by native drift-momentum divergence.
         double forward_mass_flux = 0, backward_mass_flux = 0; ///< Directional magnitudes across all physical phases.
@@ -463,6 +507,8 @@ public:
             external_impulse{}; ///< Global integrated mechanical-pressure/external momentum, kg m/s.
         Vector wall_viscous_impulse{};         ///< Global viscous impulse from walls onto the fluid [kg m/s].
         double moving_wall_viscous_work_J = 0; ///< Mechanical work of discrete viscous wall traction [J].
+        std::vector<EqmomExpandedMoments> eqmom_beta_projection; ///< Global signed shape changes in phase order.
+        double eqmom_reservoir_energy = 0.; ///< Net replayed sectional enthalpy from external reservoirs [J].
         std::vector<double> species_errors;
         std::vector<double> population_number_errors; ///< Per-phase global deltaN-sourceN, zero for bulk roles.
         double maximum_shape_transport_residual = 0;  ///< Per-H2/H3 physical face balance, normalized gate.
@@ -788,6 +834,7 @@ public:
         std::optional<QbmmBalances> qbmm_balances;
         std::shared_ptr<const SourceStageProvider> provider;
         std::shared_ptr<const PressureConditionedThermalBatch> thermal_receipt;
+        std::shared_ptr<const eqmom_native_detail::SourceBatch> eqmom_sources;
         std::vector<PressureConditionedThermalEvaluation> thermal_evaluations;
         std::vector<double> face_flux;
         std::vector<PhaseFaceTransport> phase_transport;
@@ -807,6 +854,7 @@ public:
             return gross_events;
         }
         [[nodiscard]] const QbmmSourceCells& qbmm_source_cells() const noexcept { return qbmm_cells; }
+        [[nodiscard]] const auto& eqmom_source_receipt() const noexcept { return eqmom_sources; }
         [[nodiscard]] const std::shared_ptr<const PressureConditionedThermalBatch>&
         conditioned_thermal_receipt() const noexcept
         {
@@ -951,7 +999,8 @@ private:
     SIMPLEFLUID_SOLVERS_LOCAL Trial preview_impl(double time_step, const std::vector<CellSources>& fixed_sources,
         std::shared_ptr<const SourceStageProvider> provider, const ControllerLease* controller,
         const FVM::ALEControlVolumeState* ale = nullptr, bool coherent_qbmm = false,
-        const qbmm_linear_detail::PlanarTransportGeometry* explicit_geometry = nullptr);
+        const qbmm_linear_detail::PlanarTransportGeometry* explicit_geometry = nullptr,
+        std::span<const eqmom_transport_detail::EqmomPlanarFaceGeometry> eqmom_old_faces = {});
     SIMPLEFLUID_SOLVERS_LOCAL Trial preview_planar_impl(double time_step, PlanarMotion& motion, double target_surface,
         const std::vector<CellSources>& fixed_sources, std::shared_ptr<const SourceStageProvider> provider,
         const ControllerLease* controller, bool coherent_qbmm = false);

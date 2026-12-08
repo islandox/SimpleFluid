@@ -1195,6 +1195,7 @@ simplefluid_require_reacting_api(
 # Q4 exposes the native phase-face rates retained by a coupled trial.
 set(simplefluid_qbmm_transport_public_symbol_budget 1)
 simplefluid_require_reacting_api("^${qbmm_ns}ReactingMixtureCoupler::Trial::owned_phase_transport[(][)] const$" 1)
+simplefluid_require_reacting_api("^${qbmm_ns}ReactingMixtureCoupler::Trial::eqmom_source_receipt[(][)] const$" 1)
 
 # Keep the fixed allowance for the five historical QBMM projection
 # signatures. Phase 2B checks the typed alternatives at the driver seam.

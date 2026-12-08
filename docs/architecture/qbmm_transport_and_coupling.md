@@ -12,6 +12,7 @@ This contract governs spatial transport integrators, body forcing, coupled Fouri
 | **Gravity / acceleration** | Optional uniform SI `body_acceleration` (including explicit zero forcing) on fixed `NativeImplicit`, fixed Cartesian `KineticEuler`, fixed `RealizableLinearSSPRK2`, fixed cylindrical `KineticEuler` (axial), and forced planar ALE (`NativeImplicit`, `RealizableLinearSSPRK2` `SharedCarrier`, `KineticEuler` without pool conversion) | Supplied-slip `RealizableLinearSSPRK2` under gravity; forced moving `BulkGas` pool conversion |
 | **Family schema & sources** | One named fixed-composition family per dispersed gas phase; constructive birth, resize, disappearance, coalescence, breakup; `BulkGas` pool conversions under admitted modes; generic chemistry, face, and interphase stages on admitted unbound compartments | Variable composition, cross-family coalescence, unmigrated count-only state, selective/unpaired family material, legacy number laws touching bound families |
 | **Thermal & capillarity** | Common temperature; mechanical gas-energy capillary closure on fixed/planar `NativeImplicit`, `RealizableLinearSSPRK2`, and `KineticEuler` (with explicit surface-tension law; identically zero law selects common-pressure path) | Separate phase/node temperatures, full interfacial surface energy, capillarity with pool conversion or count-only phases |
+| **Native sectional EQMOM** | `eqmom_families` on distinct dispersed phases, shared equilibrium temperature, closed fixed Cartesian and certified orthogonal planar ALE, and optional constructive source/replay provider | Discrete and sectional bindings on the same phase, `qbmm_bulk_gas_pool`, cap escape, and coupled portable restart |
 
 ## Family Transport Integrators
 
@@ -61,6 +62,15 @@ Explicit two-stage SSPRK(2,2) reconstruction over one-ring cell halos using bulk
 - **`BulkGas` Pool Runtime:** `bulk_gas_conversion = true` with `Options::qbmm_bulk_gas_pool` admits `NativeImplicit` (`SharedCarrier` or `SuppliedPhaseSlip`) on fixed meshes (forced or unforced) and unforced planar ALE. Forced planar pools, `KineticEuler`, `RealizableLinearSSPRK2`, and capillarity reject pool conversion.
 
 ## Strict EQMOM Handoffs
+
+The Low-Mach main loop binds a sectional family through `Options::eqmom_families`.
+It transports the native phase stocks and compact shape as one conservative
+family. The final corrector publishes `PhaseFaceTransport::eqmom_flux` in
+physical phase order. Directional packets contribute to convective momentum
+and counterflow, and the pressure projection uses their frozen material
+linearization. Optional Beta recovery books signed shape changes in
+`Diagnostics::eqmom_beta_projection`. See the
+[native sectional EQMOM contract](low_mach_eqmom_integration.md).
 
 The fixed and prescribed planar EQMOM entry points recover each family using the inversion version encoded in its schema. An application can supply a canonical stock from `make_eqmom_beta_birth_for_mean_mass` through an accepted source endpoint, or explicitly apply an accepted `propose_eqmom_mass_preserving_beta1` result before handing it to transport. Stage reconstruction, donor validation, and publication certify the supplied raw orders under the bound policy.
 

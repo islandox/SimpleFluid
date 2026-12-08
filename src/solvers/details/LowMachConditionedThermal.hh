@@ -1,6 +1,7 @@
 /** Private flow metadata and reference-independent conditioned thermal convergence. */
 #pragma once
 #include "solvers/LowMachMixtureSolver.hh"
+#include "solvers/details/LowMachEqmomNativeSources.hh"
 #include "solvers/details/LowMachQbmmState.hh"
 #include "solvers/details/LowMachSourceStage.hh"
 #include "utils/CompensatedSum.hh"
@@ -59,7 +60,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline std::string signature(const InterphaseConfigura
 }
 SIMPLEFLUID_SOLVERS_LOCAL inline void validate_batch(const PressureConditionedThermalBatch& batch,
     const Flow::SourceStageContext& context, std::span<const Flow::CellSources> sources, const Flow::Options& options,
-    const Flow::QbmmSourceCells& qbmm_cells)
+    const Flow::QbmmSourceCells& qbmm_cells, const eqmom_native_detail::SourceBatch* eqmom_sources = nullptr)
 {
     using source_stage_detail::require;
     const bool capillary = qbmm_detail::active_capillarity(options);
@@ -141,13 +142,19 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_batch(const PressureConditionedTh
                 "Conditioned raw static energy does not project to the exact provider-returned packet.");
             require(plan.final_moles[a].size() == context.transport.cells[c].phases[a].moles.size(),
                 "Conditioned final species layout differs.");
+            if (eqmom_sources)
+            {
+                require(plan.final_moles[a] == eqmom_sources->pre_eqmom_moles.at(c).at(a),
+                    "Conditioned material endpoint differs from the subsequent sectional EQMOM predecessor.");
+                continue;
+            }
             for (size_t i = 0; i < plan.final_moles[a].size(); ++i)
             {
                 const auto before = context.transport.cells[c].phases[a].moles[i];
                 if (authoritative_material)
                 {
-                    source_stage_detail::validate_source_projection(before,
-                        source_stage_detail::species_packet(sources, c, a, i), plan.final_moles[a][i]);
+                    source_stage_detail::validate_source_projection(
+                        before, source_stage_detail::species_packet(sources, c, a, i), plan.final_moles[a][i]);
                     continue;
                 }
                 const double actual = before + source_stage_detail::species_packet(sources, c, a, i),

@@ -318,7 +318,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void finish_implicit(const Mesh& mesh, const Face& car
     const EqmomTransportFieldState& fields, const SolveBuffers& buffers, const EqmomExpandedLayout& layout,
     std::span<const double> rates, double duration, bool with_drift,
     const transport_consistency_detail::BatchedWorkspace& workspace, std::span<const double> accepted_material_volumes,
-    EqmomTransportResult& result)
+    EqmomTransportResult& result, const EqmomBetaReductionPolicy* beta_reduction)
 {
     constexpr std::size_t donor_columns = 8; // Volume and sample kg densities, carrier velocity and slip.
     std::optional<MultiVector> donor_owned, donor_overlap, volume_owned, volume_overlap;
@@ -329,6 +329,8 @@ SIMPLEFLUID_SOLVERS_LOCAL void finish_implicit(const Mesh& mesh, const Face& car
             donor_overlap.emplace(mesh.overlap_cell_map(), donor_columns);
             volume_owned.emplace(carrier.owned_data().getMap(), 1);
             volume_overlap.emplace(carrier.overlap_data().getMap(), 1);
+            if (beta_reduction)
+                result.local_reduction_changes.resize(layout.total_channels);
             const auto write = donor_owned->getLocalViewHost(Tpetra::Access::OverwriteAll);
             for (std::size_t i = 0; i < buffers.old.size(); ++i)
             {
@@ -336,8 +338,8 @@ SIMPLEFLUID_SOLVERS_LOCAL void finish_implicit(const Mesh& mesh, const Face& car
                 for (std::size_t k = 0; k < amount.size(); ++k)
                     amount[k] = buffers.concentration[i][k] * buffers.rows[i].volume;
                 auto& candidate = result.state.cells[i];
-                candidate =
-                    commit_eqmom_cell(fields, fields.cells[i], amount, fields.cells[i].advected_material_volume_m3);
+                candidate = commit_eqmom_cell(fields, fields.cells[i], amount,
+                    fields.cells[i].advected_material_volume_m3, beta_reduction, result.local_reduction_changes);
                 const auto donor = recover_eqmom_cell(fields, candidate);
                 write(i, 0) = donor.volume_m3 / buffers.rows[i].volume;
                 Sum measured_mass;
@@ -369,6 +371,16 @@ SIMPLEFLUID_SOLVERS_LOCAL void finish_implicit(const Mesh& mesh, const Face& car
                 auto& receipt = result.owned_faces[row];
                 receipt.forward.channels.assign(layout.total_channels, 0.);
                 receipt.backward.channels.assign(layout.total_channels, 0.);
+                if (fields.native_pressure_receipts && !mesh.is_geometry_exterior_face(face))
+                {
+                    const auto left = mesh.owner_cell(face);
+                    const auto right = mesh.opposite_or_periodic_neighbor_cell(face, left);
+                    const double fraction = phi > 0   ? trace(left, 0)
+                                            : phi < 0 ? trace(right, 0)
+                                                      : std::midpoint(trace(left, 0), trace(right, 0));
+                    receipt.integrated_theta = duration * fraction;
+                    receipt.integrated_slip_volume_m3 = receipt.integrated_theta * (phi - carrier.owned_value(face));
+                }
                 if (!(std::abs(phi) > 0))
                 {
                     write(row, 0) = 0.;
@@ -508,8 +520,11 @@ EqmomTransportResult transport_eqmom_implicit(const Mesh& mesh, const Face& carr
 
     const auto accepted_volume = planar ? planar->accepted_material_volumes : std::span<const double>{};
     finish_implicit(mesh, carrier, fields, solve, *layout, rates, duration_s, options.use_supplied_drift, workspace,
-        accepted_volume, result);
-    check_eqmom_closed_budget(mesh, fields, result.state, accepted_volume);
+        accepted_volume, result, options.beta_reduction);
+    if (options.beta_reduction)
+        check_eqmom_budget(mesh, fields, result.state, accepted_volume, {}, result.local_reduction_changes);
+    else
+        check_eqmom_closed_budget(mesh, fields, result.state, accepted_volume);
     result.substep_durations_s.push_back(duration_s);
     return result;
 }
