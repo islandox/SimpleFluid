@@ -1,6 +1,6 @@
 # QBMM Transactions, Portable Restart, and Reporting Contract
 
-This contract governs native QBMM/EQMOM state ownership, preview/commit transactions, portable archive compatibility (versions 1–13), and collective diagnostic reporting.
+This contract governs native QBMM/EQMOM state ownership, preview/commit transactions, portable archive compatibility (versions 1–13, with coupled multiphysics v14 in [low_mach_coupled_qualification_and_restart.md](low_mach_coupled_qualification_and_restart.md)), and collective diagnostic reporting.
 
 ## Native State Ownership and Checkpoints
 
@@ -28,6 +28,7 @@ encoding, partition binding, and accepted-state publication.
 | **v11** | **14–23** | Active capillarity (surface-tension law metadata/basis, zero-tension allowed): **14–15:** fixed `NativeImplicit`; **16–17:** fixed Cartesian/axial `KineticEuler`; **18–19:** fixed SSPRK2 (`RealizabilityOnly` / `TvdMc`); **20–21:** planar `NativeImplicit`; **22–23:** planar SSPRK2 (`RealizabilityOnly` / `TvdMc`). |
 | **v12** | **24–27** | Prescribed planar `KineticEuler`: **24–25:** unforced/forced non-capillary; **26–27:** unforced/forced capillary. |
 | **v13** | — | Piecewise EQMOM canonical schema revision 2 (per-segment coordinate tags, compact shape rows, omission indices). The receiver must match the encoded closure versions, either `{2, 2, 2}` or `{3, 2, 2}`. Rejects v12 before receiver mutation. See [low_mach_reacting_flow.md#eqmom-restart-and-migration](low_mach_reacting_flow.md#eqmom-restart-and-migration). |
+| **v14** | — | Coupled Low-Mach multiphysics envelope via `ReactingMixtureCoupler::{serialize,restore}_coupled_restart()` binding ordinary/QBMM/EQMOM state, `PhysicalViscousWalls`, planar/vented ALE + `Receiver`, external `VesselThermal` (`VesselThermalPortableSerializer`), and `SSTKOmega` / `SSTKOmegaSAS` turbulence. See [low_mach_coupled_qualification_and_restart.md](low_mach_coupled_qualification_and_restart.md). |
 
 Matching v13 archives with centered inversion retain the same compact rows, provider binding, and geometry frame as the legacy policy. Their canonical schema blob distinguishes the policies. Both directions of a policy mismatch reject during collective preflight before receiver state or geometry changes, including when the only mismatched shard belongs to an empty owner. A successful portable restore supplies the accepted stock and local geometry for the next step. In-memory planar restore publishes a fresh local geometry epoch to invalidate old views.
 
