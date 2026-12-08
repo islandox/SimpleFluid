@@ -1,4 +1,6 @@
 #include "MoM/EqmomCapillaryThermodynamics.hh"
+#include "MoM/details/EqmomCaloricRangeError.hh"
+#include "MoM/details/EqmomThermalClosures.hh"
 
 #include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
 #include "utils/CompensatedSum.hh"
@@ -29,11 +31,7 @@ bool nonnegative(double value)
     return std::isfinite(value) && value >= 0;
 }
 
-class CapillaryRangeError : public std::domain_error
-{
-public:
-    using std::domain_error::domain_error;
-};
+using CapillaryRangeError = EqmomCaloricRangeError;
 
 EqmomFamilyInversion validate_frozen_family(const EqmomPopulationSchema& schema, double number,
     std::span<const double> species_moles, const EqmomExpandedMoments& moments, const EqmomQuadratureRule& rule,
@@ -362,7 +360,8 @@ struct EquilibriumTrial
 
 EquilibriumTrial sample_equilibrium(const EqmomPopulationSchema& schema, const EqmomCapillaryEquilibriumInput& input,
     const EqmomFamilyInversion& inversion, double family_mass, std::span<const double> gas_fractions,
-    std::span<const PhaseComposition> compositions, double pressure, double temperature)
+    std::span<const PhaseComposition> compositions, double pressure, double temperature,
+    eqmom_thermal_detail::EquilibriumControls controls)
 {
     EquilibriumTrial trial;
     auto& result = trial.state;
@@ -394,20 +393,36 @@ EquilibriumTrial sample_equilibrium(const EqmomPopulationSchema& schema, const E
         if (fractions.empty())
             continue;
 
-        const auto point = phase.thermodynamics->evaluate(temperature, pressure, fractions);
         phase.temperature = temperature;
-        phase.internal_energy = mass * point.internal_energy;
-        const double vi = mass / point.density;
+        const bool frozen = !controls.other_phase_closures.empty() && controls.other_phase_closures[i].evaluate;
+        double vi, energy_roundoff = 0;
+        if (frozen)
+        {
+            const auto sample = controls.other_phase_closures[i].evaluate(temperature, pressure);
+            vi = sample.volume_m3;
+            phase.internal_energy = sample.internal_energy_J;
+            vp += sample.dvolume_dp_l;
+            vt += sample.dvolume_dT;
+            ep += sample.dinternal_energy_dp_l;
+            et += sample.dinternal_energy_dT;
+        }
+        else
+        {
+            const auto point = phase.thermodynamics->evaluate(temperature, pressure, fractions);
+            vi = mass / point.density;
+            phase.internal_energy = mass * point.internal_energy;
+            energy_roundoff = std::fma(mass, point.internal_energy, -phase.internal_energy);
+            vp += -vi * (point.density_pressure / point.density);
+            vt += -vi * (point.density_temperature / point.density);
+            ep += mass * point.internal_energy_pressure;
+            et += mass * point.internal_energy_temperature;
+        }
         if (!positive(vi) || !std::isfinite(phase.internal_energy))
             throw CapillaryRangeError("EQMOM occupied phase volume or energy is unrepresentable.");
         result.phase_volumes_m3[i] = vi;
         volume += vi;
         energy += phase.internal_energy;
-        energy += std::fma(mass, point.internal_energy, -phase.internal_energy);
-        vp += -vi * (point.density_pressure / point.density);
-        vt += -vi * (point.density_temperature / point.density);
-        ep += mass * point.internal_energy_pressure;
-        et += mass * point.internal_energy_temperature;
+        energy += energy_roundoff;
         magnitudes += epsilon * std::abs(phase.internal_energy);
     }
     result.total_volume_m3 = volume.value();
@@ -423,28 +438,37 @@ EquilibriumTrial sample_equilibrium(const EqmomPopulationSchema& schema, const E
     auto residual = energy;
     residual += -input.advected_energy_J;
     residual += -source.energy_J;
-    for (const double dv : volume_change.components())
+    if (controls.include_pressure_work)
     {
-        const double work = pressure * dv;
-        residual += work;
-        residual += std::fma(pressure, dv, -work);
+        for (const double dv : volume_change.components())
+        {
+            const double work = pressure * dv;
+            residual += work;
+            residual += std::fma(pressure, dv, -work);
+        }
     }
     result.energy_residual_J = residual.value();
     Sum rp, rt;
     rp.append(ep);
-    rp.append(volume_change);
+    if (controls.include_pressure_work)
+        rp.append(volume_change);
     rp += -source.denergy_dp_l;
-    result.dresidual_dp_l = std::fma(pressure, vp.value(), rp.value());
+    const double work_pressure = controls.include_pressure_work ? pressure : 0;
+    result.dresidual_dp_l = std::fma(work_pressure, vp.value(), rp.value());
     rt.append(et);
     rt += -source.denergy_dT;
-    result.dresidual_dT = std::fma(pressure, vt.value(), rt.value());
+    result.dresidual_dT = std::fma(work_pressure, vt.value(), rt.value());
 
     magnitudes += epsilon * std::abs(input.advected_energy_J);
     magnitudes += epsilon * std::abs(source.energy_J);
-    magnitudes += (epsilon * pressure) * result.total_volume_m3;
-    magnitudes += (epsilon * pressure) * input.work_volume_m3;
+    if (controls.include_pressure_work)
+    {
+        magnitudes += (epsilon * pressure) * result.total_volume_m3;
+        magnitudes += (epsilon * pressure) * input.work_volume_m3;
+    }
     const double slope_floor =
-        16 * epsilon * std::max({std::abs(et.value()), std::abs(pressure * vt.value()), std::abs(source.denergy_dT)});
+        16 * epsilon *
+        std::max({std::abs(et.value()), std::abs(work_pressure * vt.value()), std::abs(source.denergy_dT)});
     const auto finite = [](double value) { return std::isfinite(value); };
     const std::array values{result.total_volume_m3, result.total_internal_energy_J, result.dtotal_volume_dp_l,
         result.dtotal_volume_dT, result.dtotal_internal_energy_dp_l, result.dtotal_internal_energy_dT,
@@ -491,7 +515,8 @@ EqmomCapillaryEquilibriumState solve_temperature(double lower, double upper, dou
             initial = try_sample(temperature);
     }
     if (!initial)
-        throw std::domain_error("EQMOM equilibrium could not locate a feasible temperature in the declared interval.");
+        throw EqmomCaloricRangeError(
+            "EQMOM equilibrium could not locate a feasible temperature in the declared interval.");
     if (is_root(*initial))
         return std::move(initial->state);
 
@@ -551,7 +576,7 @@ EqmomCapillaryEquilibriumState solve_temperature(double lower, double upper, dou
             break;
         retain(std::move(*trial));
     }
-    throw std::domain_error("EQMOM equilibrium energy has no resolved root on the sampled caloric branch.");
+    throw EqmomCaloricRangeError("EQMOM equilibrium energy has no resolved root on the sampled caloric branch.");
 }
 } // namespace
 
@@ -592,8 +617,8 @@ EqmomCapillaryFamilyState solve_eqmom_capillary_family(const EqmomPopulationSche
         temperature_K, carrier_pressure_pa, branch, domain, basis);
 }
 
-EqmomCapillaryEquilibriumState solve_eqmom_capillary_equilibrium(
-    const EqmomCapillaryEquilibriumInput& input, double carrier_pressure_pa)
+EqmomCapillaryEquilibriumState eqmom_thermal_detail::solve_eqmom_capillary_equilibrium(
+    const EqmomCapillaryEquilibriumInput& input, double carrier_pressure_pa, EquilibriumControls controls)
 {
     const auto& schema = input.schema;
     validate_qbmm_capillary_energy_basis(input.basis);
@@ -621,15 +646,19 @@ EqmomCapillaryEquilibriumState solve_eqmom_capillary_equilibrium(
     bool occupied = input.number > 0;
     std::vector<PhaseComposition> compositions;
     compositions.reserve(input.other_phases.size());
-    for (const auto& phase : input.other_phases)
+    if (!controls.other_phase_closures.empty() && controls.other_phase_closures.size() != input.other_phases.size())
+        throw std::invalid_argument("EQMOM equilibrium frozen closures must match the ordinary phase slots.");
+    for (std::size_t i = 0; i < input.other_phases.size(); ++i)
     {
+        const auto& phase = input.other_phases[i];
         auto composition = validate_phase(phase, input.gas);
         if (composition.mass > 0)
         {
             occupied = true;
-            const auto& b = phase.thermodynamics->bounds();
+            const bool frozen = !controls.other_phase_closures.empty() && controls.other_phase_closures[i].evaluate;
+            const auto& b = frozen ? controls.other_phase_closures[i].bounds : phase.thermodynamics->bounds();
             if (carrier_pressure_pa < b.minimum_pressure || carrier_pressure_pa > b.maximum_pressure)
-                throw std::domain_error("EQMOM occupied non-capillary phase pressure is outside its EOS bounds.");
+                throw EqmomCaloricRangeError("EQMOM occupied phase pressure is outside its caloric bounds.");
             intersect(b.minimum_temperature, b.maximum_temperature);
         }
         compositions.push_back(std::move(composition));
@@ -645,7 +674,7 @@ EqmomCapillaryEquilibriumState solve_eqmom_capillary_equilibrium(
         intersect(lo, hi);
     }
     if (lower > upper)
-        throw std::domain_error("EQMOM occupied phases have no common temperature interval.");
+        throw EqmomCaloricRangeError("EQMOM occupied phases have no common temperature interval.");
     if (input.temperature_seed_K && !positive(*input.temperature_seed_K))
         throw std::invalid_argument("EQMOM equilibrium temperature seed must be positive and finite.");
     const double seed =
@@ -656,8 +685,8 @@ EqmomCapillaryEquilibriumState solve_eqmom_capillary_equilibrium(
     auto result = solve_temperature(lower, upper, seed,
         [&](double temperature)
         {
-            return sample_equilibrium(
-                schema, input, inversion, family_mass, gas_fractions, compositions, carrier_pressure_pa, temperature);
+            return sample_equilibrium(schema, input, inversion, family_mass, gas_fractions, compositions,
+                carrier_pressure_pa, temperature, controls);
         });
     result.dtemperature_dp_l = -result.dresidual_dp_l / result.dresidual_dT;
     result.compressibility_m3_per_Pa =
@@ -666,5 +695,11 @@ EqmomCapillaryEquilibriumState solve_eqmom_capillary_equilibrium(
         result.compressibility_m3_per_Pa < 0)
         throw std::domain_error("EQMOM equilibrium pressure response is nonphysical or unrepresentable.");
     return result;
+}
+
+EqmomCapillaryEquilibriumState solve_eqmom_capillary_equilibrium(
+    const EqmomCapillaryEquilibriumInput& input, double carrier_pressure_pa)
+{
+    return eqmom_thermal_detail::solve_eqmom_capillary_equilibrium(input, carrier_pressure_pa, {});
 }
 } // namespace SimpleFluid::Reacting

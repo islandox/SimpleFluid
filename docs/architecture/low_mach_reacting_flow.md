@@ -60,6 +60,21 @@ Transport is performed componentwise to ensure mass and inventory conservation.
 - **Archive Validation:** EQMOM v13 binds canonical schema revision 2, provider and transport identities, partition metadata, and the accepted geometry frame. Compact rows store raw shape values and both omission indices for multi-segment families (inferring zero indices for single segments); collective preflight rejects v12 archives, malformed rows or tags, mismatched providers or absorbing cap, and incompatible geometry before mutating receiver state.
 - **Schema Migration:** Discrete QBMM migration first certifies legacy mass-coordinate moments, converts each certified pivot to physical kg before applying the receiving segment coordinate, preserves native species and energy with thermodynamic state certification, and requires rebuilding downstream C++ consumers against revision-2 aggregate layouts.
 
+### Native sectional EQMOM
+
+`Options::eqmom_families` binds sectional families to dispersed gas phases.
+The phase moles, internal energy, and number remain authoritative. Each bound
+cell adds one compact shape and derived drift momentum. `Options::eqmom_model`
+selects implicit, kinetic, or linear SSPRK2 transport. Native momentum and
+pressure consume the same material packets that updated the phase stocks.
+
+`ReactingMixtureOptions::eqmom_population` evaluates constructive events
+during each source corrector. Pressure probes use the retained individual
+allocations and their thermodynamic replay to recover common temperature,
+occupied volume, pressure susceptibility, and work. The coupled native state
+supports in-memory checkpoints and collective rejection of discrete portable
+restart archives. See the [native sectional EQMOM contract](low_mach_eqmom_integration.md).
+
 ## Reacting-Flow Coupling
 
 The solver manages chemistry and source terms through a structured `CoupledReactionContext`:

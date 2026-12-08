@@ -1,0 +1,49 @@
+/** @file LowMachEqmomNativeSources.hh
+ * @brief Immutable constructive stocks and replay records shared by native EQMOM source and caloric stages.
+ */
+#pragma once
+
+#include "MoM/EqmomThermalReplay.hh"
+#include "equations/PressureConditionedThermal.hh"
+
+namespace SimpleFluid::Reacting
+{
+struct MixtureEqmomProvider;
+
+namespace eqmom_native_detail
+{
+struct SourceStock
+{
+    EqmomPopulationState population;
+    std::vector<double> moles;
+    EqmomExpandedMoments moments;
+    EqmomQuadratureRule quadrature;
+};
+
+struct SourceReceipt
+{
+    SourceStock predecessor, successor;
+    EqmomExpandedMoments beta_reduction_moment_change;
+    std::vector<std::shared_ptr<const EqmomSubstepReplayRecord>> replay;
+    std::vector<double> dissolved_predecessor_moles, bulk_gas_predecessor_moles;
+    std::vector<double> external_moles;
+    double births = 0, deaths = 0;
+    std::size_t refinements = 0;
+    bool reused_substep_schedule = false;
+};
+
+struct SourceBatch
+{
+    ThermalBatchIdentity source;
+    std::size_t dissolved_phase;
+    std::shared_ptr<const PartialMolarEnthalpyLaw> dissolved_enthalpy;
+    std::optional<std::size_t> bulk_gas_phase;
+    std::shared_ptr<const PartialMolarEnthalpyLaw> bulk_gas_enthalpy;
+    std::vector<std::shared_ptr<const PartialMolarEnthalpyLaw>> gas_enthalpy;
+    std::shared_ptr<const MixtureEqmomProvider> provider;
+    std::vector<EqmomThermalReservoirBinding> reservoirs;
+    std::vector<std::vector<std::optional<SourceReceipt>>> cells;
+    std::vector<std::vector<std::vector<double>>> pre_eqmom_moles, final_moles;
+};
+} // namespace eqmom_native_detail
+} // namespace SimpleFluid::Reacting

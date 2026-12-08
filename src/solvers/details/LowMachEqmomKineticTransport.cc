@@ -172,6 +172,17 @@ SIMPLEFLUID_SOLVERS_LOCAL void stage_traces(
     }
 }
 
+double projected_sample(double phi, const Vector& area, const Vector& drift, double sweep, bool planar)
+{
+    if (planar)
+        return qbmm_explicit_detail::projected_rate(phi, area, drift, nullptr, sweep);
+    Sum projected;
+    projected += phi;
+    for (size_t axis = 0; axis < dimensions; ++axis)
+        add_product(projected, drift.component(axis), area.component(axis));
+    return projected.value();
+}
+
 template<class Trace, class Speeds>
 SIMPLEFLUID_SOLVERS_LOCAL void stage_speeds(const Mesh& mesh, const Face& carrier, const EqmomPlanarContext* planar,
     const EqmomStageGeometry& geometry, const Trace& trace, const Speeds& speeds, size_t capacity)
@@ -197,24 +208,49 @@ SIMPLEFLUID_SOLVERS_LOCAL void stage_speeds(const Mesh& mesh, const Face& carrie
                 if (i < count)
                 {
                     const auto base = sample_offset(i) + slip;
-                    double normal;
-                    if (planar)
-                    {
-                        const Vector drift{trace(donor, base), trace(donor, base + 1), trace(donor, base + 2)};
-                        normal = qbmm_explicit_detail::projected_rate(phi, area, drift, nullptr, sweep);
-                    }
-                    else
-                    {
-                        Sum projected;
-                        projected += phi;
-                        for (size_t axis = 0; axis < dimensions; ++axis)
-                            add_product(projected, trace(donor, base + axis), area.component(axis));
-                        normal = projected.value();
-                    }
+                    const Vector drift{trace(donor, base), trace(donor, base + 1), trace(donor, base + 2)};
+                    const double normal = projected_sample(phi, area, drift, sweep, planar != nullptr);
                     require(std::isfinite(normal), "EQMOM kinetic projected sample speed is not finite.");
                     outward = std::max(0., side == 0 ? normal : -normal);
                 }
                 speeds(face, side * capacity + i) = outward;
+            }
+        }
+    }
+}
+
+template<class Trace, class Speeds>
+void integrate_pressure(const Mesh& mesh, const Face& carrier, const EqmomPlanarContext* planar,
+    const EqmomStageGeometry& geometry, const Trace& trace, const Speeds& speeds, size_t capacity, double duration,
+    std::span<std::array<Sum, 2>> pressure)
+{
+    for (const LO face : carrier.owned_face_ids())
+    {
+        if (mesh.is_geometry_exterior_face(face))
+            continue;
+        const auto left = mesh.owner_cell(face);
+        const auto right = mesh.opposite_or_periodic_neighbor_cell(face, left);
+        const auto area = geometry.area(face);
+        const double phi = planar ? planar->absolute_carrier->owned_value(face) : carrier.owned_value(face);
+        const double sweep = planar ? planar->ale.face_mesh_fluxes()[face] : 0.;
+        auto& sums = pressure[carrier.owned_row(face)];
+        for (size_t side = 0; side < directions; ++side)
+        {
+            const LO donor = side == 0 ? left : right;
+            for (size_t i = 0; i < static_cast<size_t>(trace(donor, active)); ++i)
+            {
+                const auto base = sample_offset(i);
+                const Vector drift{
+                    trace(donor, base + slip), trace(donor, base + slip + 1), trace(donor, base + slip + 2)};
+                const bool selected = speeds(face, side * capacity + i) > 0.;
+                if (!selected && projected_sample(phi, area, drift, sweep, planar != nullptr) != 0.)
+                    continue;
+                const double dt = selected ? duration : .5 * duration;
+                const double sample_weight = trace(donor, base + weight);
+                const double theta =
+                    multiply_divide(dt, sample_weight, trace(donor, bulk_volume)) * trace(donor, base + bubble_volume);
+                sums[0] += theta;
+                add_product(sums[1], theta, projected_sample(0., area, drift, 0., false));
             }
         }
     }
@@ -663,6 +699,10 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
             remainders.resize(fields.cells.size());
         });
 
+    std::vector<std::array<Sum, 2>> pressure;
+    if (fields.native_pressure_receipts)
+        collective_detail::collective_local_validation(
+            mesh, "EQMOM kinetic pressure receipt buffers", [&] { pressure.resize(mesh.num_owned_faces()); });
     size_t halo_capacity = 0;
     double remaining = duration_s;
     while (remaining > 0)
@@ -773,6 +813,8 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
             {
                 stage_packets(mesh, carrier, geometry, *fields.schema, *layout, *packet_layout, trace, speeds,
                     packet_exchange->write(), capacity, h, receipts, escaped);
+                if (fields.native_pressure_receipts)
+                    integrate_pressure(mesh, carrier, planar, geometry, trace, speeds, capacity, h, pressure);
             });
         packet_exchange->synchronize();
         EqmomTransportFieldState predecessor;
@@ -793,8 +835,18 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
     }
     std::vector<std::vector<double>> escaped;
     collective_detail::collective_local_validation(mesh, "EQMOM kinetic interval receipts",
-        [&] { publish_receipts(result, *layout, *packet_layout, receipts, escape_faces, escaped); });
+        [&]
+        {
+            publish_receipts(result, *layout, *packet_layout, receipts, escape_faces, escaped);
+            for (size_t f = 0; f < pressure.size(); ++f)
+            {
+                result.owned_faces[f].integrated_theta = pressure[f][0].value();
+                result.owned_faces[f].integrated_slip_volume_m3 = pressure[f][1].value();
+            }
+        });
     check_eqmom_budget(mesh, fields, result.state, accepted_volume, escaped, interval_reduction);
+    if (fields.native_pressure_receipts)
+        result.local_reduction_changes = std::move(interval_reduction);
     return result;
 }
 } // namespace SimpleFluid::Reacting::eqmom_transport_detail

@@ -1,5 +1,6 @@
 /** Pressure-conditioned local interphase thermal recovery and conservative receipts. */
 #include "MoM/QbmmCapillaryThermodynamics.hh"
+#include "MoM/details/EqmomCaloricRangeError.hh"
 #include "equations/details/PressureConditionedThermalResolution.hh"
 #include "materials/details/ThermalArithmetic.hh"
 #include <algorithm>
@@ -230,6 +231,33 @@ Point capillary_point(CapillaryAnchor& anchor, const MixtureThermodynamics& eos,
             [](double value) { return std::isfinite(value); }))
         throw ThermalCaloricRangeError("Capillary anchor has no positive caloric slope or representable properties.");
     return result;
+}
+
+Point frozen_family_point(const EqmomEquilibriumPhaseClosure& closure, double temperature, double pressure)
+{
+    try
+    {
+        const auto sample = closure.evaluate(temperature, pressure);
+        Acc enthalpy, volume;
+        enthalpy.add(sample.internal_energy_J);
+        enthalpy.add_product(pressure, sample.volume_m3);
+        volume.add(sample.volume_m3);
+        const auto ht = std::fma(pressure, sample.dvolume_dT, sample.dinternal_energy_dT);
+        const auto hp = std::fma(pressure, sample.dvolume_dp_l, sample.volume_m3 + sample.dinternal_energy_dp_l);
+        const auto caloric = std::abs(temperature * sample.dinternal_energy_dT);
+        if (!(sample.volume_m3 > 0 && ht > 0) ||
+            !std::ranges::all_of(std::array{enthalpy.value(), sample.volume_m3, ht, hp, sample.dvolume_dT,
+                                     sample.dvolume_dp_l, sample.internal_energy_J, caloric, sample.dynamic_viscosity},
+                [](double value) { return std::isfinite(value); }))
+            throw ThermalCaloricRangeError(
+                "Frozen family anchor has no positive caloric slope or representable properties.");
+        return {enthalpy, volume, ht, hp, sample.dvolume_dT, sample.dvolume_dp_l, sample.internal_energy_J, caloric,
+            sample.dynamic_viscosity};
+    }
+    catch (const EqmomCaloricRangeError& error)
+    {
+        throw ThermalCaloricRangeError(error.what());
+    }
 }
 
 const PartialMolarEnthalpyLaw& partial_enthalpy_law(
@@ -761,13 +789,16 @@ FrozenInterphasePlan compile_interphase_plan(std::shared_ptr<const InterphaseCon
 PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_resolution(
     const FrozenInterphasePlan& plan, std::span<const PhaseThermalState> final_templates,
     std::span<const double> advected_energy, std::span<const double> advected_volumes, double pressure,
-    PhaseThermalMode mode, ThermalEvaluationControls controls, std::span<double> temperature_resolution)
+    PhaseThermalMode mode, ThermalEvaluationControls controls, std::span<double> temperature_resolution,
+    std::span<const EqmomEquilibriumPhaseClosure> frozen_phases)
 {
     require(plan.configuration != nullptr, "Missing frozen thermal plan.");
     validate_interphase_configuration(*plan.configuration, final_templates);
     const auto np = final_templates.size();
     require(temperature_resolution.empty() || temperature_resolution.size() == np,
         "Conditioned thermal resolution must follow the physical phase layout.");
+    require(frozen_phases.empty() || frozen_phases.size() == np,
+        "Conditioned frozen closures must follow the physical phase layout.");
     const auto& catalog = final_templates.front().thermodynamics->catalog();
     require(advected_energy.size() == np && advected_volumes.size() == np && plan.pre_moles.size() == np &&
                 plan.final_moles.size() == np && plan.raw_static_energy.size() == np &&
@@ -801,7 +832,11 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
     capillary.reserve(np);
     for (size_t a = 0; a < np; ++a)
         capillary.emplace_back(capillary_family(plan, a));
-    const bool capillary_enabled = std::ranges::any_of(capillary, [](const auto& anchor) { return anchor.binding; });
+    const auto frozen = [&](size_t a) { return !frozen_phases.empty() && frozen_phases[a].evaluate; };
+    const auto capillary_phase = [&](size_t a) { return capillary[a].binding || frozen(a); };
+    const bool capillary_enabled =
+        std::ranges::any_of(capillary, [](const auto& anchor) { return anchor.binding; }) ||
+        std::ranges::any_of(frozen_phases, [](const auto& phase) { return bool(phase.evaluate); });
     for (size_t a = 0; a < np; ++a)
     {
         require(std::isfinite(advected_energy[a]) && std::isfinite(advected_volumes[a]) && advected_volumes[a] >= 0,
@@ -810,6 +845,9 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
             final_templates[a].moles.size() == plan.final_moles[a].size(), "Final thermal material layout differs.");
         for (size_t i = 0; i < plan.final_moles[a].size(); ++i)
             endpoint_matches(final_templates[a].moles[i], plan.final_moles[a][i]);
+        if (frozen(a))
+            require(!capillary[a].binding && plan.pre_moles[a] == plan.final_moles[a],
+                "An ordered conditioned stage cannot replace a frozen sectional EQMOM population.");
         if (std::none_of(plan.pre_moles[a].begin(), plan.pre_moles[a].end(), [](double n) { return n > 0; }) &&
             advected_volumes[a] != 0)
             throw std::invalid_argument("Upstream depleted phase has unowned pressure-dependent volume work; a "
@@ -831,6 +869,11 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
     std::vector<bool> external_depletion(np);
     const auto temperature_bounds = [&](size_t phase)
     {
+        if (frozen(phase))
+        {
+            const auto& bounds = frozen_phases[phase].bounds;
+            return std::pair{bounds.minimum_temperature, bounds.maximum_temperature};
+        }
         const auto& eos = final_templates[phase].thermodynamics->bounds();
         const auto* family = capillary[phase].binding;
         double lo = eos.minimum_temperature, hi = eos.maximum_temperature;
@@ -844,6 +887,8 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
     const auto sample_phase = [&](size_t a, double t, CapillarySample& sample)
     {
         const auto& eos = *final_templates[a].thermodynamics;
+        if (frozen(a))
+            return frozen_family_point(frozen_phases[a], t, pressure);
         if (capillary[a].binding)
             return capillary_point(capillary[a], eos, t, pressure, sample);
         return point(eos, prepared[a], t, pressure);
@@ -860,13 +905,23 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
             occupied[a] = std::any_of(moles[a].begin(), moles[a].end(), [](double n) { return n > 0; });
             if (capillary[a].binding)
                 capillary[a].prepare(moles[a]);
+            if (frozen(a))
+                require(moles[a] == plan.pre_moles[a],
+                    "An ordered conditioned stage changed a frozen sectional EQMOM stock.");
             if (occupied[a])
             {
                 ++active;
                 external_depletion[a] = false;
                 const auto& b = final_templates[a].thermodynamics->bounds();
-                require(capillary[a].binding || (pressure >= b.minimum_pressure && pressure <= b.maximum_pressure),
-                    "Pressure is outside occupied anchor EOS bounds.");
+                if (frozen(a))
+                {
+                    const auto& bounds = frozen_phases[a].bounds;
+                    if (pressure < bounds.minimum_pressure || pressure > bounds.maximum_pressure)
+                        throw ThermalCaloricRangeError("Pressure is outside an occupied frozen phase's bounds.");
+                }
+                else
+                    require(capillary[a].binding || (pressure >= b.minimum_pressure && pressure <= b.maximum_pressure),
+                        "Pressure is outside occupied anchor EOS bounds.");
                 const auto [lo, hi] = temperature_bounds(a);
                 common_lower = std::max(common_lower, lo);
                 common_upper = std::min(common_upper, hi);
@@ -911,7 +966,7 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
                 if (includes(a))
                 {
                     target.append(targets[a]);
-                    if (!capillary[a].binding)
+                    if (!capillary_phase(a))
                         prepare_stock(prepared[a], catalog, moles[a]);
                     else
                         includes_capillary = true;
@@ -926,7 +981,7 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
                     if (includes(a))
                     {
                         auto& state = trial_points[a][slot];
-                        state = capillary[a].binding
+                        state = capillary_phase(a)
                                     ? sample_phase(a, t, trial_capillary[a][slot])
                                     : point(*final_templates[a].thermodynamics, prepared[a], t, pressure);
                         enthalpy.append(state.H);
@@ -1470,7 +1525,7 @@ PressureConditionedThermalEvaluation conditioned_thermal_detail::evaluate_with_r
                         CapillarySample scratch;
                         const auto boundary = [&](double temperature)
                         {
-                            if (!capillary[a].binding)
+                            if (!capillary_phase(a))
                                 return sample_phase(a, temperature, scratch);
                             Point best = points[a];
                             double feasible = result.phases[a].temperature, unknown = temperature;
@@ -1651,14 +1706,16 @@ PressureConditionedThermalEvaluation evaluate_pressure_conditioned_thermal(const
         plan, final_templates, advected_energy, advected_volumes, pressure, mode, controls, {});
 }
 
-CaloricPressureInterval interphase_pressure_bounds(
-    const FrozenInterphasePlan& plan, std::span<const PhaseThermalState> phases)
+CaloricPressureInterval conditioned_thermal_detail::pressure_bounds_with_frozen_phases(const FrozenInterphasePlan& plan,
+    std::span<const PhaseThermalState> phases, std::span<const std::optional<ThermodynamicBounds>> frozen_bounds)
 {
     require(plan.configuration != nullptr, "Missing frozen pressure-domain plan.");
     validate_interphase_configuration(*plan.configuration, phases);
     require(plan.amounts.size() == plan.configuration->stages.size(), "Conditioned pressure stage layout differs.");
     validate_tail_layout(plan);
     validate_capillary_layout(plan, phases);
+    require(frozen_bounds.empty() || frozen_bounds.size() == phases.size(),
+        "Conditioned frozen pressure bounds must follow the physical phase layout.");
     CaloricPressureInterval result{0, std::numeric_limits<double>::infinity()};
     const auto& catalog = phases.front().thermodynamics->catalog();
     ThermalMaterialStocks stocks(catalog, plan);
@@ -1668,7 +1725,8 @@ CaloricPressureInterval interphase_pressure_bounds(
         for (size_t a = 0; a < phases.size(); ++a)
             if (std::any_of(moles[a].begin(), moles[a].end(), [](double n) { return n > 0; }))
             {
-                const auto& b = phases[a].thermodynamics->bounds();
+                const bool frozen = !frozen_bounds.empty() && frozen_bounds[a].has_value();
+                const auto& b = frozen ? *frozen_bounds[a] : phases[a].thermodynamics->bounds();
                 if (!capillary_family(plan, a))
                     result.lower = std::max(result.lower, b.minimum_pressure);
                 result.upper = std::min(result.upper, b.maximum_pressure);
@@ -1718,5 +1776,11 @@ CaloricPressureInterval interphase_pressure_bounds(
     require(std::isfinite(result.lower) && std::isfinite(result.upper) && result.lower <= result.upper,
         "Occupied thermal anchors/laws have no common pressure domain.");
     return result;
+}
+
+CaloricPressureInterval interphase_pressure_bounds(
+    const FrozenInterphasePlan& plan, std::span<const PhaseThermalState> phases)
+{
+    return conditioned_thermal_detail::pressure_bounds_with_frozen_phases(plan, phases, {});
 }
 } // namespace SimpleFluid::Reacting

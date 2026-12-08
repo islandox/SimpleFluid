@@ -100,6 +100,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportFieldState
     std::shared_ptr<const SurfaceTensionLaw> surface_tension;
     EqmomCapillaryDomainPolicy domain;
     QbmmCapillaryBranchOptions branch;
+    bool native_pressure_receipts = false;
 };
 
 struct SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportSample

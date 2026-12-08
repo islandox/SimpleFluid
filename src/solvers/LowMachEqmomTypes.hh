@@ -1,0 +1,34 @@
+/** @file LowMachEqmomTypes.hh
+ * @brief Sectional EQMOM selection and conservative face packets shared by both solver entry points.
+ */
+#pragma once
+
+#include "MoM/quadratures/EqmomMoments.hh"
+
+#include <array>
+#include <cstdint>
+#include <vector>
+
+namespace SimpleFluid::Reacting
+{
+enum class EqmomTransportScheme : std::uint32_t
+{
+    NativeImplicit,
+    KineticEuler,
+    RealizableLinearSSPRK2,
+    TvdMc
+};
+
+struct EqmomSolverPacket
+{
+    std::vector<double> species_moles;
+    EqmomExpandedMoments moments;
+    double internal_energy_J = 0, material_volume_m3 = 0, mass_kg = 0;
+    std::array<double, 3> momentum{}, drift_momentum{};
+};
+
+struct EqmomSolverFace
+{
+    EqmomSolverPacket forward, backward; ///< Integrated in canonical owner orientation.
+};
+} // namespace SimpleFluid::Reacting
