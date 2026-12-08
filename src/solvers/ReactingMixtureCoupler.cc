@@ -2,10 +2,10 @@
  * @brief Transport-first chemistry and immutable low-Mach source transactions.
  */
 #include "solvers/ReactingMixtureCoupler.hh"
-#include "equations/CollectiveValidation.hh"
 #include "MoM/QbmmLawInputs.hh"
 #include "MoM/QbmmPopulationLawAdapters.hh"
 #include "MoM/details/QbmmPopulationEvents.hh"
+#include "equations/CollectiveValidation.hh"
 #include "solvers/details/LowMachConditionedThermal.hh"
 #include "solvers/details/LowMachFaceSourceComposition.hh"
 #include "solvers/details/LowMachPopulationSource.hh"
@@ -13,6 +13,7 @@
 #include "solvers/details/LowMachQbmmControllerRestart.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
 #include "solvers/details/LowMachQbmmState.hh"
+#include "solvers/details/ReactingEqmomSources.hh"
 #include "utils/details/Binary64Arithmetic.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
@@ -189,6 +190,12 @@ struct SourceEngine
         return !families.empty() && bool(families.at(phase));
     }
 
+    bool eqmom_bound(size_t phase) const
+    {
+        const auto& families = flow->options().eqmom_families;
+        return !families.empty() && bool(families.at(phase));
+    }
+
     static QbmmCellView qbmm_view(const QbmmPopulationSchema& family, const CellSpeciesState& state,
         const Solver::TransportPhaseInventory& before)
     {
@@ -213,6 +220,7 @@ struct SourceEngine
             "Transport/source cell counts do not agree.");
         const auto& pool = flow->options().qbmm_bulk_gas_pool;
         const bool capillary = qbmm_detail::active_capillarity(flow->options());
+        const bool sectional = !flow->options().eqmom_families.empty();
         stage.sums.reset(transport.cells.size(), np, ns);
         stage.gross_events.resize(transport.cells.size());
         stage.ledgers.reserve(transport.cells.size());
@@ -229,7 +237,7 @@ struct SourceEngine
                 cell.phases[p].moles = transport.cells[c].phases[p].moles;
             const auto initial = species(cell);
             const bool kinetic = uses_qbmm_kinetic_transport(flow->options().qbmm_model);
-            std::vector<double> physical_volumes(kinetic || pool || capillary ? np : 0);
+            std::vector<double> physical_volumes(kinetic || pool || capillary || sectional ? np : 0);
             std::vector<std::optional<QbmmCapillaryFamilyState>> capillary_states(capillary ? np : 0);
             double liquid_volume = 0;
             for (size_t p = 0; p < np; ++p)
@@ -237,6 +245,8 @@ struct SourceEngine
                 cell.phase_numbers[p] = transport.cells[c].phases[p].population_number;
                 if (qbmm_bound(p))
                     cell.qbmm_shape.at(p) = transport.cells[c].phases[p].qbmm_shape;
+                if (eqmom_bound(p))
+                    cell.eqmom_shape.at(p) = transport.cells[c].phases[p].eqmom_shape;
                 auto& phase = cell.phases[p];
                 Sum moles, phase_mass;
                 for (size_t i = 0; i < ns; ++i)
@@ -292,6 +302,11 @@ struct SourceEngine
                     phase.internal_energy = 0;
                 }
             }
+            if (sectional)
+            {
+                physical_volumes = eqmom_native_detail::refresh_rate_volumes(flow->options(), cell);
+                liquid_volume = physical_volumes.at(options.liquid_phase);
+            }
             if (kinetic)
                 qbmm_native_law_detail::evaluate_kinetic_closure(flow->options(), *flow->mesh(), cell,
                     transport.new_control_volumes.at(c), physical_volumes, source_location(context, c),
@@ -329,12 +344,12 @@ struct SourceEngine
             ReactionContext reaction{catalog, initial, environment};
             const auto input =
                 options.source ? options.source({reaction, cell, c, transport.cells[c]}, dt) : ReactionSourceInput{};
-            if (!flow->options().qbmm_families.empty())
+            if (!flow->options().qbmm_families.empty() || sectional)
                 for (const auto& transfer : input.externalTransfers)
                 {
                     const auto phase = phase_for(transfer.species, transfer.phase, transfer.population);
-                    require(!qbmm_bound(phase) && (!pool || phase != pool->phase_index()),
-                        "Chemistry reservoir transfers cannot touch a QBMM family or designated gas pool.");
+                    require(!qbmm_bound(phase) && !eqmom_bound(phase) && (!pool || phase != pool->phase_index()),
+                        "Chemistry reservoir transfers cannot touch a constructive population or designated gas pool.");
                 }
             auto chemistry =
                 advance_reactions(*options.mechanism, initial, environment, dt, input, options.integration);
@@ -445,6 +460,8 @@ struct SourceEngine
             result.phase_numbers[p] = transported.phases[p].population_number;
             if (qbmm_bound(p))
                 result.qbmm_shape.at(p) = transported.phases[p].qbmm_shape;
+            if (eqmom_bound(p))
+                result.eqmom_shape.at(p) = transported.phases[p].eqmom_shape;
             auto& phase = result.phases.at(p);
             for (size_t i = 0; i < catalog.species().size(); ++i)
                 phase.moles.at(i) = physical_material_amount(material, transported, p, i);
@@ -523,6 +540,8 @@ struct SourceEngine
                 guess.qbmm_kinetic_eos_volumes = std::move(rate_state.qbmm_kinetic_eos_volumes);
             }
         }
+        if (!flow->options().eqmom_families.empty())
+            eqmom_native_detail::refresh_rate_volumes(flow->options(), guess);
     }
 
     void add_material(size_t c, size_t p, size_t s, double amount, std::vector<Faces::MolarTerm>& terms,
@@ -1618,14 +1637,16 @@ struct SourceEngine
         return prepared;
     }
 
-    Prepared prepare(const Solver::SourceStageContext& context, std::span<size_t> schedule) const
+    Prepared prepare(const Solver::SourceStageContext& context, std::span<size_t> schedule,
+        eqmom_native_detail::SourceSchedules& eqmom_schedules) const
     {
-        if (capillary_transport_only(*flow, options))
+        if (!options.eqmom_population && capillary_transport_only(*flow, options))
             return prepare_capillary(context, schedule);
         std::vector<const Faces::LowMachFaceTransportAdapter*> ordered;
         std::function<void(const Solver::SourceStageContext&, Faces::LocalChemistryStage&)> local_prepare;
         Faces::PostFaceLocalStage interphase_stage;
         std::shared_ptr<PressureConditionedThermalBatch> thermal_batch;
+        std::shared_ptr<eqmom_native_detail::SourceBatch> eqmom_batch;
         QbmmStage qbmm;
         size_t substep_retries = 0;
         collective_detail::collective_local_validation(context.mesh, "Ordered face-stage views",
@@ -1649,17 +1670,34 @@ struct SourceEngine
                     thermal_batch->source = conditioned_thermal_detail::identity(context.transport);
                     thermal_batch->cells.reserve(nc);
                 }
-                if (thermal_batch || np || options.body_acceleration)
+                if (options.eqmom_population)
+                    eqmom_batch = eqmom_native_detail::make_source_batch(options, context);
+                if (thermal_batch || np || eqmom_batch || options.body_acceleration)
                     interphase_stage =
-                        [this, thermal = thermal_batch.get(), np, &qbmm, schedule, &substep_retries](
-                            const Solver::SourceStageContext& current,
+                        [this, thermal = thermal_batch.get(), sectional = eqmom_batch.get(), np, &qbmm, schedule,
+                            &substep_retries, &eqmom_schedules](const Solver::SourceStageContext& current,
                             std::vector<CellSpeciesState>& donors, std::vector<Faces::RawAmounts>& raw_donors,
                             Faces::LocalSourceAccumulator& sums, std::vector<std::vector<double>>& gross,
                             std::span<const Solver::CellState> guesses)
                     {
                         if (thermal || np)
-                            prepare_material_stages(current, donors, raw_donors, sums, gross, guesses, thermal,
-                                qbmm, schedule, substep_retries);
+                            prepare_material_stages(current, donors, raw_donors, sums, gross, guesses, thermal, qbmm,
+                                schedule, substep_retries);
+                        if (sectional)
+                            for (size_t c = 0; c < donors.size(); ++c)
+                            {
+                                auto guess = material_guess(guesses[c], current.transport.cells[c], donors[c]);
+                                if (!qbmm.cells.empty())
+                                    for (size_t p = 0; p < qbmm.cells[c].size(); ++p)
+                                        if (const auto& family = qbmm.cells[c][p])
+                                        {
+                                            guess.qbmm_shape[p] = family->final_shape;
+                                            guess.phase_numbers[p] = family->final_count;
+                                        }
+                                eqmom_native_detail::apply_sources(flow->options(), options, current, c,
+                                    std::move(guess), donors[c], raw_donors[c], sums, gross[c], *sectional,
+                                    eqmom_schedules);
+                            }
                         if (options.body_acceleration)
                             add_body_impulse(current.transport, donors, sums, gross);
                     };
@@ -1679,6 +1717,7 @@ struct SourceEngine
                 result.result = std::move(composed.result);
                 result.result.gross_channel_metadata = gross_event_channels();
                 result.result.thermal_receipt = std::move(thermal_batch);
+                result.result.eqmom_sources = std::move(eqmom_batch);
                 result.result.qbmm_cells = std::move(qbmm.cells);
                 result.ledgers = std::move(composed.chemistry_ledgers);
                 result.face_receipts = std::move(composed.faces);
@@ -1722,6 +1761,12 @@ struct SourceEngine
                             guess.phase_numbers[p] = receipt.final_count;
                             guess.qbmm_shape[p] = receipt.final_shape;
                         }
+                        if (eqmom_bound(p) && result.result.eqmom_sources)
+                        {
+                            const auto& receipt = *result.result.eqmom_sources->cells[c][p];
+                            guess.phase_numbers[p] = receipt.successor.population.number;
+                            guess.eqmom_shape[p] = receipt.successor.population.shape;
+                        }
                     }
                     // The legacy count law sees final material and the actual count inventory at this stage.
                     std::vector<BubbleGasPhysics::PopulationNumberEvent> events;
@@ -1737,8 +1782,9 @@ struct SourceEngine
                                 "Count-only population event is outside its immutable declared scope.");
                             const auto phase =
                                 std::ranges::find(roles, event.population, &Solver::PhaseRoleDescriptor::identity);
-                            require(phase == roles.end() || !qbmm_bound(phase - roles.begin()),
-                                "Count-only population event cannot change a QBMM family.");
+                            require(phase == roles.end() ||
+                                        (!qbmm_bound(phase - roles.begin()) && !eqmom_bound(phase - roles.begin())),
+                                "Count-only event cannot change a constructive population family.");
                         }
                     }
                     auto number =
@@ -1753,6 +1799,14 @@ struct SourceEngine
                     source.population_number_changes = number.changes;
                     for (size_t p = 0; p < roles.size(); ++p)
                     {
+                        if (eqmom_bound(p) && result.result.eqmom_sources)
+                        {
+                            const auto& receipt = *result.result.eqmom_sources->cells[c][p];
+                            const double before = *transported.phases[p].population_number;
+                            const double after = receipt.successor.population.number;
+                            source.population_number_changes[p] = after - before;
+                            source_stage_detail::validate_source_projection(before, after - before, after);
+                        }
                         result.result.gross_events.at(c).push_back(number.births[p]);
                         result.result.gross_events.at(c).push_back(number.deaths[p]);
                         if (!qbmm_bound(p))
@@ -1777,10 +1831,11 @@ struct SourceEngine
                     for (size_t p = 0; p < options.phases.size(); ++p)
                         for (size_t s = 0; s < catalog.species().size(); ++s)
                         {
-                            const auto actual = physical_material_amount(
-                                result.post_faces[c], context.transport.cells[c], p, s);
-                            const auto validate_material = ((flow_options.qbmm_bulk_gas_pool &&
-                                                                (qbmm_bound(p) || result.result.thermal_receipt)) ||
+                            const auto actual =
+                                physical_material_amount(result.post_faces[c], context.transport.cells[c], p, s);
+                            const auto validate_material = (result.result.eqmom_sources ||
+                                                               (flow_options.qbmm_bulk_gas_pool &&
+                                                                   (qbmm_bound(p) || result.result.thermal_receipt)) ||
                                                                (capillary_plan && !qbmm_bound(p)))
                                                                ? source_stage_detail::validate_source_projection
                                                                : Faces::validate_source_endpoint;
@@ -1897,6 +1952,10 @@ struct SourceEngine
                     add_pairs(Stage::Interphase, i, stage.heat.size());
             }
         }
+        if (options.eqmom_population)
+            for (size_t p = 0; p < flow->options().eqmom_families.size(); ++p)
+                if (const auto& family = flow->options().eqmom_families[p])
+                    add_pairs(Stage::EqmomPopulation, p, eqmom_native_detail::source_gross_pairs(*family));
         if (options.body_acceleration)
             for (size_t axis = 0; axis < 3; ++axis)
             {
@@ -1921,6 +1980,7 @@ struct PlanarMotionStorage
 struct SourceReceipt
 {
     std::vector<size_t> qbmm_source_schedule;
+    eqmom_native_detail::SourceSchedules eqmom_source_schedules;
     Solver::TransportSnapshot transport;
     SourceEngine::Prepared prepared;
 };
@@ -2034,6 +2094,7 @@ struct ReactingMixtureCoupler::Implementation
                 }
                 require(options.phases[options.liquid_phase].phase == SpeciesPhase::Liquid,
                     "The designated physical liquid must bind Liquid/Dissolved species together.");
+                eqmom_native_detail::validate_configuration(*flow, options);
                 for (size_t p = 0; p < options.phases.size(); ++p)
                     if (p != options.liquid_phase)
                         require(options.phases[p].phase == SpeciesPhase::Resolved ||
@@ -2258,6 +2319,7 @@ struct ReactingMixtureCoupler::Implementation
                 if (options.qbmm_source_substep_relative_tolerance > 0)
                     signature << ":qbmm-source-step-doubling-v1:" << options.qbmm_source_substep_relative_tolerance
                               << ':' << options.qbmm_source_maximum_substeps;
+                eqmom_native_detail::append_configuration_signature(signature, options);
                 signature << ":planar:" << bool(options.planar_motion);
                 if (options.planar_motion)
                 {
@@ -2350,6 +2412,7 @@ struct ReactingMixtureCoupler::Implementation
 
     Diagnostics totals(const std::vector<SpeciesSourceLedger>& ledgers, std::span<const Solver::CellSources> applied,
         std::span<const MixturePopulationEventReceipt> populations, const Solver::QbmmSourceCells& qbmm,
+        const eqmom_native_detail::SourceBatch* sectional,
         std::span<const PressureConditionedThermalEvaluation> thermal, int correctors,
         const Solver::Diagnostics& flow_statistics) const
     {
@@ -2392,6 +2455,13 @@ struct ReactingMixtureCoupler::Implementation
                                                 (raw.into_family ? moles : -moles) * species[i].molarMass;
                                         }
                                     }
+                if (sectional)
+                    for (const auto& cell : sectional->cells)
+                        for (const auto& family : cell)
+                            if (family)
+                                for (size_t s = 0; s < family->external_moles.size(); ++s)
+                                    append_product(sums[3 * nr + 3], family->external_moles[s],
+                                        options.mechanism->catalog().species()[s].molarMass);
                 // These are the final applied physical packets, after every raw face/source cancellation.
                 // Keep one rank-local sum across all cells and phases rather than first rounding cell totals.
                 require(!source_engine->thermal_configuration || thermal.size() == applied.size(),
@@ -2427,9 +2497,13 @@ struct ReactingMixtureCoupler::Implementation
                 result.reverse_reaction_extents.assign(global.begin() + 2 * nr, global.begin() + 3 * nr);
                 result.chemical_heat = global[3 * nr];
                 result.external_heat = global[3 * nr + 1];
-                result.transfer_energy = global[3 * nr + 2];
+                const double sectional_reservoir_energy = flow_statistics.eqmom_reservoir_energy;
+                result.transfer_energy = global[3 * nr + 2] + sectional_reservoir_energy;
                 result.external_mass = global[3 * nr + 3];
-                result.net_thermal_energy = global[3 * nr + 4];
+                result.net_thermal_energy =
+                    global[3 * nr + 4] + (source_engine->thermal_configuration ? 0. : sectional_reservoir_energy);
+                require(std::isfinite(result.transfer_energy) && std::isfinite(result.net_thermal_energy),
+                    "Global reaction thermal energy overflow.");
                 result.flow = flow_statistics;
             });
         // All ranks, including empty owners, reduce the same immutable physical-role layout.
@@ -2451,6 +2525,12 @@ struct ReactingMixtureCoupler::Implementation
                         totals[p] += receipt.births[p];
                         totals[np + p] += receipt.deaths[p];
                         totals[2 * np + p] += applied[c].population_number_changes.at(p);
+                        if (sectional)
+                            if (const auto& family = sectional->cells[c][p])
+                            {
+                                totals[p] += family->births;
+                                totals[np + p] += family->deaths;
+                            }
                         if (!qbmm.empty() && qbmm[c][p])
                             for (const auto& event : qbmm[c][p]->events)
                             {
@@ -2544,6 +2624,13 @@ const std::vector<MixturePopulationEventReceipt>& ReactingMixtureCoupler::Trial:
     return d->population_events;
 }
 
+const std::shared_ptr<const eqmom_native_detail::SourceBatch>&
+ReactingMixtureCoupler::Trial::eqmom_source_receipt() const
+{
+    require(bool(d), "Empty reacting mixture trial.");
+    return d->flow.eqmom_source_receipt();
+}
+
 const std::shared_ptr<const PressureConditionedThermalBatch>& ReactingMixtureCoupler::Trial::interphase_receipt() const
 {
     require(bool(d), "Empty reacting mixture trial.");
@@ -2593,6 +2680,9 @@ ReactingMixtureCoupler::Trial ReactingMixtureCoupler::preview(double dt)
             receipt = std::make_shared<SourceReceipt>();
             if (d->options.qbmm_source_substep_relative_tolerance > 0)
                 receipt->qbmm_source_schedule.assign(mesh.num_owned_cells(), 1);
+            if (d->options.eqmom_substep_controls && d->options.eqmom_retain_substep_schedule)
+                receipt->eqmom_source_schedules.resize(mesh.num_owned_cells(),
+                    std::vector<eqmom_source_detail::SubstepSchedule>(d->options.phases.size()));
             provider = std::make_shared<const Solver::SourceStageProvider>(Solver::SourceStageProvider{
                 "ReactingMixtureCoupler:" + d->options.source_identity +
                     (d->options.population_events
@@ -2604,6 +2694,11 @@ ReactingMixtureCoupler::Trial ReactingMixtureCoupler::preview(double dt)
                             ? (":qbmm:" + std::to_string(d->options.qbmm_population->metadata.identity.size()) + ":" +
                                   d->options.qbmm_population->metadata.identity + ":" +
                                   std::to_string(d->options.qbmm_population->metadata.revision))
+                            : std::string{}) +
+                    (d->options.eqmom_population
+                            ? (":eqmom:" + std::to_string(d->options.eqmom_population->metadata.identity.size()) + ":" +
+                                  d->options.eqmom_population->metadata.identity + ":" +
+                                  std::to_string(d->options.eqmom_population->metadata.revision))
                             : std::string{}) +
                     (d->flow->options().qbmm_bulk_gas_pool
                             ? (":qbmm-pool:" + std::to_string(d->flow->options().qbmm_bulk_gas_pool->fingerprint()))
@@ -2622,7 +2717,8 @@ ReactingMixtureCoupler::Trial ReactingMixtureCoupler::preview(double dt)
                 [engine = d->source_engine, receipt](const Solver::SourceStageContext& context)
                 {
                     // This is a communicating stage. Its local chemistry and each face stage own their fences.
-                    auto prepared = engine->prepare(context, receipt->qbmm_source_schedule);
+                    auto prepared =
+                        engine->prepare(context, receipt->qbmm_source_schedule, receipt->eqmom_source_schedules);
                     engine->validate_face_receipts(prepared, context);
                     Solver::SourceStageResult result;
                     collective_detail::collective_local_validation(context.mesh, "Retain composed source receipt",
@@ -2656,6 +2752,8 @@ ReactingMixtureCoupler::Trial ReactingMixtureCoupler::preview(double dt)
                 "Reaction receipt does not match the exact applied source packets.");
             require(receipt->prepared.result.thermal_receipt.get() == flow_trial.conditioned_thermal_receipt().get(),
                 "Interphase receipt does not match the exact frozen flow thermal plan.");
+            require(receipt->prepared.result.eqmom_sources.get() == flow_trial.eqmom_source_receipt().get(),
+                "EQMOM source receipt does not match the exact frozen flow source stage.");
             if (flow_trial.conditioned_thermal_receipt())
             {
                 const auto evaluations = flow_trial.final_thermal_evaluations();
@@ -2696,8 +2794,8 @@ ReactingMixtureCoupler::Trial ReactingMixtureCoupler::preview(double dt)
     if (!d->flow->options().qbmm_families.empty())
         d->flow->finalize_qbmm_balances(flow_trial, std::span<const SpeciesSourceLedger>(receipt->prepared.ledgers));
     auto statistics = d->totals(receipt->prepared.ledgers, flow_trial.integrated_sources(),
-        receipt->prepared.population_events, flow_trial.qbmm_source_cells(), flow_trial.final_thermal_evaluations(),
-        flow_trial.diagnostics().source_evaluations, flow_trial.diagnostics());
+        receipt->prepared.population_events, flow_trial.qbmm_source_cells(), flow_trial.eqmom_source_receipt().get(),
+        flow_trial.final_thermal_evaluations(), flow_trial.diagnostics().source_evaluations, flow_trial.diagnostics());
     if (has_qbmm)
     {
         const auto comm = mesh.owned_cell_map()->getComm();

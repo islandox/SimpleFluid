@@ -1,9 +1,11 @@
 #include "MoM/EqmomThermalReplay.hh"
 
 #include "MoM/EqmomJoinTransfers.hh"
-#include "MoM/quadratures/details/EqmomBetaReductionApply.hh"
+#include "MoM/details/EqmomCaloricRangeError.hh"
 #include "MoM/details/EqmomOverlap.hh"
 #include "MoM/details/EqmomSourceReceipts.hh"
+#include "MoM/details/EqmomThermalClosures.hh"
+#include "MoM/quadratures/details/EqmomBetaReductionApply.hh"
 
 #include "materials/PartialMolarEnthalpy.hh"
 #include "utils/CompensatedSum.hh"
@@ -219,9 +221,9 @@ PartialMolarEnthalpyPoint intrinsic_enthalpy(const PartialMolarEnthalpyLaw& law,
     std::span<const double> fractions, double mixture_molar_mass, double temperature, double pressure, double tolerance)
 {
     const auto& bounds = law.bounds;
-    require(temperature >= bounds.minimum_temperature && temperature <= bounds.maximum_temperature &&
-                pressure >= bounds.minimum_pressure && pressure <= bounds.maximum_pressure,
-        "EQMOM allocation lies outside its partial-molar enthalpy domain.");
+    if (temperature < bounds.minimum_temperature || temperature > bounds.maximum_temperature ||
+        pressure < bounds.minimum_pressure || pressure > bounds.maximum_pressure)
+        throw EqmomCaloricRangeError("EQMOM allocation lies outside its partial-molar enthalpy domain.");
     auto point = law.evaluate(temperature, pressure, fractions);
     require(point.value.size() == fractions.size() && point.temperature.size() == fractions.size() &&
                 point.pressure.size() == fractions.size(),
@@ -366,8 +368,7 @@ void validate_film_packet(const EqmomPopulationSchema& schema, const EqmomFrozen
     std::size_t species, double signed_kg_per_bubble)
 {
     const auto* phase = a.counterpart ? std::get_if<EqmomPhaseExchange>(&*a.counterpart) : nullptr;
-    require(phase && *phase == EqmomPhaseExchange::Dissolved,
-        "EQMOM grouped film exchange has a foreign counterpart.");
+    require(phase && *phase == EqmomPhaseExchange::Dissolved, "EQMOM grouped film exchange has a foreign counterpart.");
     const auto& moles = a.family_mole_change;
     require(moles.size() == schema.catalog().species().size(), "EQMOM grouped film observation has the wrong layout.");
     const double expected = eqmom_source_detail::film_node_moles(schema, species, a.count, signed_kg_per_bubble);
@@ -598,8 +599,8 @@ void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor
     {
         // Geometry supplies the energy even when the observational packet rounds to zero moles.
         const auto species = *grouped_film_species;
-        film_packet = FilmEnthalpyPacket{species, allocation.count, mass_change,
-            schema.catalog().species()[species].molarMass};
+        film_packet =
+            FilmEnthalpyPacket{species, allocation.count, mass_change, schema.catalog().species()[species].molarMass};
     }
     else
     {
@@ -643,9 +644,8 @@ void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor
     {
         require(!receipt.donors.empty(), "EQMOM frozen material loss has no gas donor anchor.");
         const auto& donor = receipt.donors.front();
-        transfer = film_packet
-            ? carried_energy(*film_packet, donor.molar_enthalpy, donor.enthalpy_pressure_tangent)
-            : carried_energy(moles, donor.molar_enthalpy, donor.enthalpy_pressure_tangent);
+        transfer = film_packet ? carried_energy(*film_packet, donor.molar_enthalpy, donor.enthalpy_pressure_tangent)
+                               : carried_energy(moles, donor.molar_enthalpy, donor.enthalpy_pressure_tangent);
     }
     else if (signed_mass > 0)
     {
@@ -1037,7 +1037,7 @@ void update_stocks(std::vector<double>& family, std::vector<PhaseThermalState>& 
 
 EqmomCapillaryEquilibriumState equilibrium(const EqmomThermalReplayConfig& config, const EqmomCellThermalInput& input,
     const EqmomFrozenThermalStock& stock, std::span<const PhaseThermalState> phases, const ExternalEnergy& external,
-    double pressure, std::optional<double> seed)
+    double pressure, std::optional<double> seed, std::span<const EqmomEquilibriumPhaseClosure> other_phase_closures)
 {
     EqmomCapillaryEquilibriumInput trial{config.schema, stock.number, stock.species_moles, stock.moments, stock.rule,
         config.gas, config.surface_tension, phases, input.advected_energy_J, input.work_volume_m3};
@@ -1058,12 +1058,12 @@ EqmomCapillaryEquilibriumState equilibrium(const EqmomThermalReplayConfig& confi
     trial.basis = config.basis;
     trial.temperature_bracket_K = config.temperature_bracket_K;
     trial.temperature_seed_K = seed;
-    return solve_eqmom_capillary_equilibrium(trial, pressure);
+    return eqmom_thermal_detail::solve_eqmom_capillary_equilibrium(trial, pressure, {other_phase_closures});
 }
 } // namespace
 
-EqmomThermalReplayEvaluation evaluate_eqmom_thermal_replay(
-    const EqmomThermalReplayConfig& config, const EqmomCellThermalInput& input, double carrier_pressure_pa)
+EqmomThermalReplayEvaluation eqmom_thermal_detail::evaluate_eqmom_thermal_replay(const EqmomThermalReplayConfig& config,
+    const EqmomCellThermalInput& input, double carrier_pressure_pa, ReplayControls controls)
 {
     validate_config(config, input);
     const auto& schema = config.schema;
@@ -1086,7 +1086,7 @@ EqmomThermalReplayEvaluation evaluate_eqmom_thermal_replay(
     const auto* moments = &input.predecessor.moments;
     const EqmomSubstepReplayRecord* previous = nullptr;
     double number = input.predecessor.number;
-    std::optional<double> seed;
+    std::optional<double> seed = controls.temperature_seed_K;
     for (std::size_t j = 0; j < input.substeps.size(); ++j)
     {
         require(static_cast<bool>(input.substeps[j]), "Missing EQMOM frozen substep.");
@@ -1104,7 +1104,8 @@ EqmomThermalReplayEvaluation evaluate_eqmom_thermal_replay(
             rule = &intermediate_rule;
         }
         const EqmomFrozenThermalStock stock{number, family, record.predecessor_moments, *rule};
-        const auto state = equilibrium(config, input, stock, phases, external, carrier_pressure_pa, seed);
+        const auto state = equilibrium(
+            config, input, stock, phases, external, carrier_pressure_pa, seed, controls.other_phase_closures);
         seed = state.temperature_K;
         result.anchors.push_back({record.step_id, record.substep_id, state.temperature_K, state.dtemperature_dp_l,
             state.total_volume_m3, state.total_internal_energy_J});
@@ -1158,8 +1159,7 @@ EqmomThermalReplayEvaluation evaluate_eqmom_thermal_replay(
             {
                 Sum sampled = changes.shared_film;
                 sampled.append(changes.shared_lower_outlet);
-                require(close(changes.removed.value(), number, moment_tolerance) &&
-                            close(sampled.value(), -family[s]),
+                require(close(changes.removed.value(), number, moment_tolerance) && close(sampled.value(), -family[s]),
                     "EQMOM frozen film and outlets do not account for the exhausted original stock.");
                 Sum correction;
                 correction += -family[s];
@@ -1177,9 +1177,8 @@ EqmomThermalReplayEvaluation evaluate_eqmom_thermal_replay(
             auto expanded = reduction->physical_successor;
             const auto inversion = invert_eqmom_moments(schema, expanded);
             EqmomCompactShapeState compact;
-            require(eqmom_reduction_detail::apply(
-                        schema, next_number, reduction->species_moles, reduction->policy, expanded, compact,
-                        inversion.valid() ? nullptr : &inversion) &&
+            require(eqmom_reduction_detail::apply(schema, next_number, reduction->species_moles, reduction->policy,
+                        expanded, compact, inversion.valid() ? nullptr : &inversion) &&
                         expanded.moments == record.successor_moments.moments,
                 "EQMOM frozen Beta reduction does not certify the successor.");
         }
@@ -1191,9 +1190,16 @@ EqmomThermalReplayEvaluation evaluate_eqmom_thermal_replay(
         moments->moments, input.successor.moments.moments, "EQMOM replay final moments do not match the successor.");
     match_stocks(
         input.successor.species_moles, family, "EQMOM replay species packets do not recover final native stock.");
-    result.final = equilibrium(config, input, input.successor, phases, external, carrier_pressure_pa, seed);
+    result.final = equilibrium(
+        config, input, input.successor, phases, external, carrier_pressure_pa, seed, controls.other_phase_closures);
     result.external_energy_J = external.value.value();
     result.external_energy_pressure_tangent = external.tangent.value();
     return result;
+}
+
+EqmomThermalReplayEvaluation evaluate_eqmom_thermal_replay(
+    const EqmomThermalReplayConfig& config, const EqmomCellThermalInput& input, double carrier_pressure_pa)
+{
+    return eqmom_thermal_detail::evaluate_eqmom_thermal_replay(config, input, carrier_pressure_pa, {});
 }
 } // namespace SimpleFluid::Reacting

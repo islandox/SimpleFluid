@@ -2,6 +2,7 @@
 
 #include "MoM/EqmomPopulationEvents.hh"
 
+#include <array>
 #include <bit>
 #include <cstdint>
 #include <functional>
@@ -118,21 +119,37 @@ struct BoussinesqSourceReceipts
     bool dissolved_counterparts = true;
 };
 
-[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL EqmomPopulationAdvance advance_once(
-    const EqmomPopulationSchema& schema, const CellSpeciesState& species, const EqmomPopulationState& population,
-    const EqmomEventBatch& batch, const EqmomSourceControls& controls,
-    const EqmomBetaReductionPolicy* beta_reduction = nullptr, bool reduce_resolved = false,
-    BoussinesqSourceReceipts* receipts = nullptr);
+/** Owner-local material terms on the same accepted chronological path as thermal replay.
+ * Each subtotal retains its binary64 high and correction before native endpoint rounding.
+ */
+struct NativeMaterialStep
+{
+    using Expansion = std::array<double, 2>;
+    struct Inventory
+    {
+        Expansion change, original_debit;
+    };
+    std::vector<Inventory> family, dissolved, bulk_gas;
+    std::vector<Expansion> external;
+};
+using NativeMaterialSteps = std::vector<NativeMaterialStep>;
+
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL EqmomPopulationAdvance advance_once(const EqmomPopulationSchema& schema,
+    const CellSpeciesState& species, const EqmomPopulationState& population, const EqmomEventBatch& batch,
+    const EqmomSourceControls& controls, const EqmomBetaReductionPolicy* beta_reduction = nullptr,
+    bool reduce_resolved = false, BoussinesqSourceReceipts* receipts = nullptr,
+    NativeMaterialSteps* material = nullptr);
 
 /**
  * Build state-dependent laws from each full or half-step predecessor. A nonempty schedule supplies the minimum
  * partition of the same input interval. Replace it with the accepted partition only on success.
  * Trial callers leave resolved shape changes disabled. A nonnull receipt sink receives the ordered Boussinesq
  * material and count ledger in place of thermal replay records, and is updated only on success.
+ * The native material sink accompanies thermal replay on the accepted path and is also updated only on success.
  */
-[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL EqmomPopulationAdvance advance_substepped(
-    const EqmomPopulationSchema& schema, const CellSpeciesState& species, const EqmomPopulationState& population,
-    const EqmomEventBatch& interval, const EqmomSubstepControls& controls, const StageEvents& stage_events,
-    SubstepSchedule* schedule = nullptr, const EqmomBetaReductionPolicy* beta_reduction = nullptr,
-    bool reduce_resolved = false, BoussinesqSourceReceipts* receipts = nullptr);
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL EqmomPopulationAdvance advance_substepped(const EqmomPopulationSchema& schema,
+    const CellSpeciesState& species, const EqmomPopulationState& population, const EqmomEventBatch& interval,
+    const EqmomSubstepControls& controls, const StageEvents& stage_events, SubstepSchedule* schedule = nullptr,
+    const EqmomBetaReductionPolicy* beta_reduction = nullptr, bool reduce_resolved = false,
+    BoussinesqSourceReceipts* receipts = nullptr, NativeMaterialSteps* material = nullptr);
 } // namespace SimpleFluid::Reacting::eqmom_source_detail

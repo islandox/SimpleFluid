@@ -538,7 +538,8 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Block> linear_stage(const Mesh& mesh, cons
     std::span<const double> rates, std::span<const unsigned char> escape_faces, double h, bool mc, bool with_drift,
     const Import& cell_import, const Import& face_import, MultiVector& owned_stocks, MultiVector& overlap_stocks,
     MultiVector& owned_packets, MultiVector& overlap_packets, std::vector<std::vector<Sum>>& integrated,
-    Diagnostics& diagnostics)
+    Diagnostics& diagnostics, const StageGeometry& geometry, std::span<std::array<Sum, 2>> pressure,
+    const EqmomBetaReductionPolicy* beta_reduction, std::span<Sum> reduction)
 {
     const size_t stock_width = layout.total_channels + 1;
     const size_t packet_width = layout.total_channels + extras;
@@ -604,6 +605,27 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Block> linear_stage(const Mesh& mesh, cons
                     for (size_t q = 0; q < packet_width; ++q)
                         integrated[f][side * packet_width + q] += .5 * packets(row, offset + q);
                 }
+                if (!pressure.empty() && !mesh.is_geometry_exterior_face(static_cast<LO>(f)))
+                {
+                    const auto face = static_cast<LO>(f);
+                    double theta;
+                    if (rate != 0.)
+                    {
+                        const auto offset = rate > 0. ? 0 : slot_width;
+                        theta = .5 * (packets(row, offset + layout.total_channels) / std::abs(rate));
+                    }
+                    else
+                    {
+                        const auto stocks = overlap_stocks.getLocalViewHost(Tpetra::Access::ReadOnly);
+                        const LO left = mesh.owner_cell(face),
+                                 right = mesh.opposite_or_periodic_neighbor_cell(face, left);
+                        theta = .5 * h *
+                                std::midpoint(stocks(left, stock_width - 1) / geometry.volume(left),
+                                    stocks(right, stock_width - 1) / geometry.volume(right));
+                    }
+                    pressure[f][0] += theta;
+                    pressure[f][1] += theta * (rate - carrier.owned_value(face));
+                }
                 if (!escape_faces.empty() && escape_faces[f] && rate > 0.)
                 {
                     // The Euler budget uses the canonical debit before the SSP half weight.
@@ -635,8 +657,8 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Block> linear_stage(const Mesh& mesh, cons
                     }
                     next[q] = amount.value();
                 }
-                stage.cells[c] =
-                    commit_eqmom_cell(stage, stage.cells[c], std::span(next).first(layout.total_channels), next.back());
+                stage.cells[c] = commit_eqmom_cell(stage, stage.cells[c], std::span(next).first(layout.total_channels),
+                    next.back(), beta_reduction, reduction);
             }
         });
     return escaped;
@@ -690,6 +712,8 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
     EqmomTransportResult result;
     std::vector<double> carrier_rates;
     std::vector<std::vector<Sum>> integrated;
+    std::vector<std::array<Sum, 2>> pressure;
+    std::vector<Sum> stage_reduction;
     const auto accepted_volume = planar ? planar->accepted_material_volumes : std::span<const double>{};
     const auto escape_faces =
         planar ? planar->escape_faces.value_or(std::span<const unsigned char>{}) : std::span<const unsigned char>{};
@@ -699,6 +723,13 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
             checked_layout.emplace(*fields.schema);
             auto& layout = *checked_layout;
             integrated.assign(mesh.num_owned_faces(), std::vector<Sum>(2 * (layout.total_channels + extras)));
+            if (fields.native_pressure_receipts)
+                pressure.resize(mesh.num_owned_faces());
+            if (options.beta_reduction)
+            {
+                stage_reduction.resize(layout.total_channels);
+                result.local_reduction_changes.resize(layout.total_channels);
+            }
             result.state = fields;
             // Stage this interval's physical origin independently of the
             // predecessor's published work operand from its previous step.
@@ -830,13 +861,19 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
             // The first Euler update advances extensive amounts to the end of
             // this subinterval. Their concentrations use that stage volume.
             const auto& evaluation = planar && rk == 1 ? end : stage;
+            const StageGeometry geometry(mesh, planar, duration_s, planar && rk == 1 ? remaining - h : remaining);
             EqmomTransportFieldState predecessor;
             collective_detail::collective_local_validation(
                 mesh, "EQMOM linear Euler budget stock", [&] { predecessor = result.state; });
+            std::ranges::fill(stage_reduction, Sum{});
             const auto escaped = linear_stage(mesh, carrier, result.state, layout, evaluation.stencils,
                 rates_of(evaluation), escape_faces, h, mc, options.use_supplied_drift, cell_import, face_import,
-                *owned_stocks, *overlap_stocks, *owned_packets, *overlap_packets, integrated, diagnostics);
-            check_eqmom_budget(mesh, predecessor, result.state, {}, escaped);
+                *owned_stocks, *overlap_stocks, *owned_packets, *overlap_packets, integrated, diagnostics, geometry,
+                pressure, options.beta_reduction, stage_reduction);
+            check_eqmom_budget(mesh, predecessor, result.state, {}, escaped, stage_reduction);
+            for (size_t k = 0; k < stage_reduction.size(); ++k)
+                for (const double part : stage_reduction[k].components())
+                    result.local_reduction_changes[k] += .5 * part;
             ++result.euler_stages;
         }
         collective_detail::collective_local_validation(mesh, "EQMOM linear certified SSPRK2 endpoint",
@@ -851,7 +888,8 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
                         first[q] = std::midpoint(first[q], second[q]);
                     const double volume =
                         std::midpoint(start[c].advected_material_volume_m3, end.advected_material_volume_m3);
-                    result.state.cells[c] = commit_eqmom_cell(result.state, end, first, volume);
+                    result.state.cells[c] = commit_eqmom_cell(
+                        result.state, end, first, volume, options.beta_reduction, result.local_reduction_changes);
                 }
             });
         result.maximum_cfl = std::max(result.maximum_cfl, cfl);
@@ -872,6 +910,11 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
                 const auto values = std::span(integrated[f]);
                 read_receipt(receipt.forward, values.first(packet_width), layout.total_channels);
                 read_receipt(receipt.backward, values.last(packet_width), layout.total_channels);
+                if (!pressure.empty())
+                {
+                    receipt.integrated_theta = pressure[f][0].value();
+                    receipt.integrated_slip_volume_m3 = pressure[f][1].value();
+                }
                 (void) certify_eqmom_channels(
                     *fields.schema, layout, receipt.forward.channels, receipt.forward.mass_kg);
                 (void) certify_eqmom_channels(
@@ -889,7 +932,7 @@ EqmomTransportResult transport_eqmom_linear(const Mesh& mesh, const Face& carrie
     result.limited_donors = global_counts[0];
     result.retained_limited_donors = global_counts[1];
     result.returned_packets = global_counts[2];
-    check_eqmom_budget(mesh, fields, result.state, accepted_volume, escaped);
+    check_eqmom_budget(mesh, fields, result.state, accepted_volume, escaped, result.local_reduction_changes);
     return result;
 }
 } // namespace SimpleFluid::Reacting::eqmom_transport_detail
