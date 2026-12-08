@@ -50,6 +50,11 @@ namespace vented_detail
 {
 struct Boundary;
 }
+namespace vessel_thermal_detail
+{
+struct Candidate;
+class Transaction;
+} // namespace vessel_thermal_detail
 namespace qbmm_linear_detail
 {
 struct PlanarTransportGeometry;
@@ -506,6 +511,33 @@ public:
         double volume_residual_m3 = 0, top_pressure_residual_pa = 0, compatible_continuity_residual = 0;
         double physical_continuity_scale = 0.;
     };
+    struct VesselThermalFaceReceipt
+    {
+        int patch_id = 0;
+        std::size_t face_local_id = 0;
+        std::uint64_t face_global_id = 0;
+        std::size_t owned_cell_local_id = 0;
+        std::uint64_t owned_cell_global_id = 0;
+        double trial_face_area_m2 = 0;
+        double outward_heat_flux_w_per_m2 = 0;
+        double outward_energy_j = 0;
+        bool operator==(const VesselThermalFaceReceipt&) const = default;
+    };
+    struct VesselThermalReceipt
+    {
+        std::string configuration_signature;
+        std::size_t recipient_phase = 0;
+        double interval_start_s = 0;
+        double time_step_s = 0;
+        std::uint64_t geometry_epoch = 0;
+        int evaluations = 0;
+        double maximum_residual = 0;
+        double outward_energy_j = 0; ///< MPI global signed outward joules from fluid to wall.
+        double fluid_heat_added_j =
+            0; ///< MPI global signed joules applied to fluid recipient phase (-outward_energy_j).
+        std::vector<VesselThermalFaceReceipt> face_receipts;
+        bool operator==(const VesselThermalReceipt&) const = default;
+    };
     struct Diagnostics
     {
         int correctors = 0, source_evaluations = 0;
@@ -530,6 +562,7 @@ public:
         std::vector<EqmomExpandedMoments> eqmom_beta_projection; ///< Global signed shape changes in phase order.
         double eqmom_reservoir_energy = 0.; ///< Net replayed sectional enthalpy from external reservoirs [J].
         std::optional<VentedSurfaceDiagnostics> vented_surface;
+        std::optional<VesselThermalReceipt> vessel_thermal;
         std::vector<std::optional<EqmomEscapeReceipt>> eqmom_escape; ///< Integrated outward packets, EOS phase order.
         std::vector<double> species_errors;
         std::vector<double> population_number_errors; ///< Per-phase global deltaN-sourceN, zero for bulk roles.
@@ -845,6 +878,7 @@ public:
     class Trial
     {
         friend class LowMachMixtureSolver;
+        friend class ReactingMixtureCoupler;
         State candidate;
         std::uint64_t preview_id = 0;
         std::vector<std::vector<std::optional<InversionStatus>>> qbmm_validation;
@@ -864,6 +898,7 @@ public:
         const LowMachMixtureSolver* owner = nullptr;
         std::uint64_t nonce = 0, base_revision = 0, geometry_epoch = 0, logical_geometry = 0;
         std::shared_ptr<const ALEGeometryCertificate> ale_geometry;
+        std::shared_ptr<const vessel_thermal_detail::Candidate> vessel_thermal_candidate;
 
     public:
         [[nodiscard]] const TransportSnapshot& transport_snapshot() const noexcept { return transport; }
@@ -1024,13 +1059,14 @@ private:
         const FVM::ALEControlVolumeState* ale = nullptr, bool coherent_qbmm = false,
         const qbmm_linear_detail::PlanarTransportGeometry* explicit_geometry = nullptr,
         std::span<const eqmom_transport_detail::EqmomPlanarFaceGeometry> eqmom_old_faces = {},
-        const vented_detail::Boundary* vented = nullptr);
+        const vented_detail::Boundary* vented = nullptr, vessel_thermal_detail::Transaction* vessel_thermal = nullptr);
     SIMPLEFLUID_SOLVERS_LOCAL Trial preview_planar_impl(double time_step, PlanarMotion& motion, double target_surface,
         const std::vector<CellSources>& fixed_sources, std::shared_ptr<const SourceStageProvider> provider,
-        const ControllerLease* controller, bool coherent_qbmm = false, const vented_detail::Boundary* vented = nullptr);
+        const ControllerLease* controller, bool coherent_qbmm = false, const vented_detail::Boundary* vented = nullptr,
+        vessel_thermal_detail::Transaction* vessel_thermal = nullptr);
     SIMPLEFLUID_SOLVERS_LOCAL Trial preview_vented(double time_step, PlanarMotion& motion, double target_surface,
         std::shared_ptr<const SourceStageProvider> provider, const ControllerLease* controller,
-        const vented_detail::Boundary& boundary);
+        const vented_detail::Boundary& boundary, vessel_thermal_detail::Transaction* vessel_thermal = nullptr);
     SIMPLEFLUID_SOLVERS_LOCAL std::shared_ptr<ALEGeometryCertificate> capture_accepted_geometry(
         const PlanarMotion& motion) const;
     SIMPLEFLUID_SOLVERS_LOCAL PlanarMotionFrame capture_planar_motion_frame(
