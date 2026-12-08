@@ -248,6 +248,18 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
         set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_VENTED_SURFACE_RANKS=${ranks}")
       endif()
     endforeach()
+  elseif(TEST_NAME STREQUAL "testLowMachVesselThermal")
+    simplefluid_discover_tests(${TEST_NAME}
+      PROPERTIES LABELS "low_mach\;reacting\;thermal\;vessel_thermal\;transaction"
+        TIMEOUT 60 ENVIRONMENT "SIMPLEFLUID_VESSEL_THERMAL_RANKS=1")
+    foreach(ranks IN ITEMS 2 4)
+      set(test "LowMachVesselThermal_${ranks}procs")
+      simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
+        LABELS "mpi;low_mach;reacting;thermal;vessel_thermal;empty_rank;transaction" TIMEOUT 180)
+      if(TEST "${test}")
+        set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_VESSEL_THERMAL_RANKS=${ranks}")
+      endif()
+    endforeach()
   elseif(TEST_NAME STREQUAL "testLowMachEqmomTransport")
     simplefluid_discover_tests(${TEST_NAME}
       PROPERTIES LABELS "qbmm\;eqmom\;low_mach\;conservation"
