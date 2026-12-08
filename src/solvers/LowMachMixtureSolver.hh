@@ -46,6 +46,10 @@ namespace eqmom_native_detail
 {
 struct SourceBatch;
 }
+namespace vented_detail
+{
+struct Boundary;
+}
 namespace qbmm_linear_detail
 {
 struct PlanarTransportGeometry;
@@ -108,7 +112,8 @@ public:
         Slip,
         NoSlip,
         MovingCapNoSlip,
-        PrescribedTangentialWall
+        PrescribedTangentialWall,
+        MovingFreeSurfaceCap
     };
     struct WallPatch
     {
@@ -486,6 +491,21 @@ public:
     {
         return 2 * (species + 6); // Count, moles, mass, H2/H3, positive and negative enthalpy.
     }
+    struct EqmomEscapeReceipt
+    {
+        double count = 0;
+        EqmomExpandedMoments moments;
+        std::vector<double> species_moles;
+        double mass_kg = 0, internal_energy_J = 0, material_volume_m3 = 0;
+        Vector physical_momentum{}, drift_momentum{}; ///< Physical impulse includes drift, in kg m/s.
+        double boundary_pressure_work_J = 0, exported_enthalpy_J = 0;
+    };
+    struct VentedSurfaceDiagnostics
+    {
+        double liquid_volume_m3 = 0, gas_volume_m3 = 0, mesh_volume_m3 = 0;
+        double volume_residual_m3 = 0, top_pressure_residual_pa = 0, compatible_continuity_residual = 0;
+        double physical_continuity_scale = 0.;
+    };
     struct Diagnostics
     {
         int correctors = 0, source_evaluations = 0;
@@ -509,6 +529,8 @@ public:
         double moving_wall_viscous_work_J = 0; ///< Mechanical work of discrete viscous wall traction [J].
         std::vector<EqmomExpandedMoments> eqmom_beta_projection; ///< Global signed shape changes in phase order.
         double eqmom_reservoir_energy = 0.; ///< Net replayed sectional enthalpy from external reservoirs [J].
+        std::optional<VentedSurfaceDiagnostics> vented_surface;
+        std::vector<std::optional<EqmomEscapeReceipt>> eqmom_escape; ///< Integrated outward packets, EOS phase order.
         std::vector<double> species_errors;
         std::vector<double> population_number_errors; ///< Per-phase global deltaN-sourceN, zero for bulk roles.
         double maximum_shape_transport_residual = 0;  ///< Per-H2/H3 physical face balance, normalized gate.
@@ -980,7 +1002,8 @@ private:
         Commit,
         CommitPlanar,
         ControllerPreview,
-        ControllerCommit
+        ControllerCommit,
+        PreviewVented
     };
     SIMPLEFLUID_SOLVERS_LOCAL static void require_uniform_advancement(const Mesh& mesh, AdvancementOperation operation);
     struct SIMPLEFLUID_SOLVERS_LOCAL ControllerRestartDiagnostics;
@@ -1000,10 +1023,14 @@ private:
         std::shared_ptr<const SourceStageProvider> provider, const ControllerLease* controller,
         const FVM::ALEControlVolumeState* ale = nullptr, bool coherent_qbmm = false,
         const qbmm_linear_detail::PlanarTransportGeometry* explicit_geometry = nullptr,
-        std::span<const eqmom_transport_detail::EqmomPlanarFaceGeometry> eqmom_old_faces = {});
+        std::span<const eqmom_transport_detail::EqmomPlanarFaceGeometry> eqmom_old_faces = {},
+        const vented_detail::Boundary* vented = nullptr);
     SIMPLEFLUID_SOLVERS_LOCAL Trial preview_planar_impl(double time_step, PlanarMotion& motion, double target_surface,
         const std::vector<CellSources>& fixed_sources, std::shared_ptr<const SourceStageProvider> provider,
-        const ControllerLease* controller, bool coherent_qbmm = false);
+        const ControllerLease* controller, bool coherent_qbmm = false, const vented_detail::Boundary* vented = nullptr);
+    SIMPLEFLUID_SOLVERS_LOCAL Trial preview_vented(double time_step, PlanarMotion& motion, double target_surface,
+        std::shared_ptr<const SourceStageProvider> provider, const ControllerLease* controller,
+        const vented_detail::Boundary& boundary);
     SIMPLEFLUID_SOLVERS_LOCAL std::shared_ptr<ALEGeometryCertificate> capture_accepted_geometry(
         const PlanarMotion& motion) const;
     SIMPLEFLUID_SOLVERS_LOCAL PlanarMotionFrame capture_planar_motion_frame(

@@ -336,32 +336,57 @@ PlanarFreeSurfaceModel::StateSnapshot PlanarFreeSurfaceModel::snapshot() const
 
 void PlanarFreeSurfaceModel::restore(const StateSnapshot& snapshot)
 {
-    std::unique_ptr<HeadspaceModel> restored_headspace;
-    GasMolesBySpecies restored_initial, restored_escape;
-    GasMoleSums restored_sums;
-    FreeSurfaceDiagnostics restored_diagnostics;
-    std::size_t next_generation{};
+    publish_state(prepare_restore(snapshot));
+}
+
+PlanarFreeSurfaceModel::StateSnapshot PlanarFreeSurfaceModel::prepare_vented_update(const UpdatePreview& preview) const
+{
+    if (d_headspace->mode() != HeadspaceMode::Vented || d_local_failure_fence || preview.d_owner != this ||
+        preview.d_generation != d_update_generation)
+        throw std::logic_error("Vented surface transaction requires a current MPI-free preview.");
+    auto candidate = snapshot();
+    candidate.d_update_generation =
+        invalidated_generation(d_update_generation, d_update_generation, "PlanarFreeSurfaceModel");
+    candidate.d_headspace->commit(preview.d_headspace, preview.d_escaped_moles);
+    add_compensated_moles(
+        candidate.d_committed_escaped_moles, candidate.d_committed_escape_sums, preview.d_escaped_moles);
+    candidate.d_diagnostics = preview.d_diagnostics;
+    candidate.d_diagnostics.vented_gas_moles = candidate.d_headspace->ventedMoles();
+    return candidate;
+}
+
+PlanarFreeSurfaceModel::StateSnapshot PlanarFreeSurfaceModel::prepare_restore(const StateSnapshot& snapshot) const
+{
+    StateSnapshot candidate;
     local_stage("Surface restore preparation",
         [&]
         {
             if (snapshot.d_owner != this || !snapshot.d_headspace)
                 throw std::invalid_argument("PlanarFreeSurfaceModel snapshot is foreign or incomplete.");
-            restored_headspace = snapshot.d_headspace->clone();
-            restored_initial = snapshot.d_initial_gas_moles;
-            restored_escape = snapshot.d_committed_escaped_moles;
-            restored_sums = snapshot.d_committed_escape_sums;
-            restored_diagnostics = snapshot.d_diagnostics;
-            next_generation =
+            candidate.d_owner = this;
+            candidate.d_headspace = snapshot.d_headspace->clone();
+            candidate.d_initialized = snapshot.d_initialized;
+            candidate.d_initial_pool_level = snapshot.d_initial_pool_level;
+            candidate.d_initial_gas_moles = snapshot.d_initial_gas_moles;
+            candidate.d_committed_escaped_moles = snapshot.d_committed_escaped_moles;
+            candidate.d_committed_escape_sums = snapshot.d_committed_escape_sums;
+            candidate.d_diagnostics = snapshot.d_diagnostics;
+            candidate.d_update_generation =
                 invalidated_generation(d_update_generation, snapshot.d_update_generation, "PlanarFreeSurfaceModel");
         });
-    d_headspace = std::move(restored_headspace);
-    d_initialized = snapshot.d_initialized;
-    d_initial_pool_level = snapshot.d_initial_pool_level;
-    d_initial_gas_moles = std::move(restored_initial);
-    d_committed_escaped_moles = std::move(restored_escape);
-    d_committed_escape_sums = std::move(restored_sums);
-    d_diagnostics = std::move(restored_diagnostics);
-    d_update_generation = next_generation;
+    return candidate;
+}
+
+void PlanarFreeSurfaceModel::publish_state(StateSnapshot&& candidate) noexcept
+{
+    d_headspace = std::move(candidate.d_headspace);
+    d_initialized = candidate.d_initialized;
+    d_initial_pool_level = candidate.d_initial_pool_level;
+    d_initial_gas_moles = std::move(candidate.d_initial_gas_moles);
+    d_committed_escaped_moles = std::move(candidate.d_committed_escaped_moles);
+    d_committed_escape_sums = std::move(candidate.d_committed_escape_sums);
+    d_diagnostics = std::move(candidate.d_diagnostics);
+    d_update_generation = candidate.d_update_generation;
 }
 
 PlanarFreeSurfaceModel::ClosureResult PlanarFreeSurfaceModel::solveClosure(const FreeSurfaceUpdate& update) const

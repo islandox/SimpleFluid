@@ -335,7 +335,8 @@ void validate_sources(const Flow::Options& options, const Flow::TransportSnapsho
 }
 
 void validate_moment_budget(const Mesh& mesh, const Flow::Options& options, const Flow::State& before,
-    const Flow::State& after, const SourceBatch* sources, std::vector<EqmomExpandedMoments>& projection)
+    const Flow::State& after, const SourceBatch* sources, std::vector<EqmomExpandedMoments>& projection,
+    std::span<const std::optional<Flow::EqmomEscapeReceipt>> escape)
 {
     if (options.eqmom_families.empty())
         return;
@@ -396,8 +397,13 @@ void validate_moment_budget(const Mesh& mesh, const Flow::Options& options, cons
         auto& changes = projection[a].moments;
         for (size_t k = 0; k < width; ++k)
         {
-            const double difference = global[k] - changes[k];
-            const double magnitude = global[width + k] + std::abs(changes[k]);
+            const double escaped = !escape.empty() && escape[a] ? escape[a]->moments.moments[k] : 0.;
+            Sum residual;
+            residual += global[k];
+            residual += -changes[k];
+            residual += escaped;
+            const double difference = residual.value();
+            const double magnitude = global[width + k] + std::abs(changes[k]) + std::abs(escaped);
             require(std::isfinite(difference) && std::isfinite(magnitude) &&
                         std::abs(difference) <= options.conservation_relative_tolerance * magnitude,
                 "Native sectional EQMOM physical raw moment/source/projection budget failed.");
@@ -410,7 +416,8 @@ PhaseFaces transport(const Flow::Options& options, std::span<const std::shared_p
     const Flow::State& accepted, Flow::State& trial, const Face& absolute_carrier, double dt,
     const FVM::ALEControlVolumeState* ale, std::span<const EqmomPlanarFaceGeometry> old_faces,
     const std::vector<std::vector<double>>& old_volumes, std::vector<std::vector<double>>& advected_volumes,
-    Flow::Diagnostics& diagnostics, double& local_energy_transport)
+    Flow::Diagnostics& diagnostics, double& local_energy_transport,
+    std::optional<std::span<const unsigned char>> escape_faces)
 {
     if (options.eqmom_families.empty())
         return {};
@@ -468,7 +475,7 @@ PhaseFaces transport(const Flow::Options& options, std::span<const std::shared_p
             });
         std::optional<EqmomPlanarContext> planar;
         if (ale)
-            planar.emplace(EqmomPlanarContext{*ale, old_faces, origins, std::nullopt, &absolute_carrier});
+            planar.emplace(EqmomPlanarContext{*ale, old_faces, origins, escape_faces, &absolute_carrier});
         EqmomTransportResult transported;
         const auto* context = planar ? &*planar : nullptr;
         if (kinetic)
@@ -508,6 +515,12 @@ PhaseFaces transport(const Flow::Options& options, std::span<const std::shared_p
                     face.pressure_rounding_flux =
                         std::fma(-face.theta, carrier.owned_value(f), face.material_volume_flux) -
                         face.slip_volume_flux;
+                    if (escape_faces && (*escape_faces)[f])
+                    {
+                        face.theta = 0.;
+                        face.slip_volume_flux = face.material_volume_flux;
+                        face.pressure_rounding_flux = 0.;
+                    }
                     local_energy_transport +=
                         std::abs(face.forward.internal_energy_J) + std::abs(face.backward.internal_energy_J);
                 }

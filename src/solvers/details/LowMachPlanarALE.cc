@@ -8,6 +8,7 @@
 #include "solvers/details/LowMachMixtureSolverInternal.hh"
 #include "solvers/details/LowMachQbmmLinearTransport.hh"
 #include "solvers/details/LowMachQbmmState.hh"
+#include "solvers/details/LowMachVentedSurface.hh"
 #include "solvers/details/LowMachViscousMomentum.hh"
 #include <algorithm>
 #include <cmath>
@@ -35,7 +36,7 @@ LowMachMixtureSolver::PlanarMotionFrame LowMachMixtureSolver::capture_planar_mot
     PlanarMotionFrame frame{};
     frame.epoch = mesh_geometry_epoch(*d->mesh);
     frame.preserve = forced || d->preserves_planar_trial() || viscous_momentum_detail::enabled(d->options) ||
-                     !d->options.eqmom_families.empty();
+                     !d->options.eqmom_families.empty() || d->diagnostics.vented_surface.has_value();
     if (frame.preserve)
         collective_detail::collective_local_validation(*d->mesh, "Accepted planar motion history",
             [&]
@@ -130,7 +131,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_ale_with_qbmm_sources(
 }
 LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt, PlanarMotion& motion,
     double target_surface, const std::vector<CellSources>& sources, std::shared_ptr<const SourceStageProvider> provider,
-    const ControllerLease* controller, bool coherent_qbmm)
+    const ControllerLease* controller, bool coherent_qbmm, const vented_detail::Boundary* vented)
 {
     require_controller(controller);
     const auto& mesh = *d->mesh;
@@ -139,6 +140,9 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt,
     const bool linear = uses_qbmm_linear_transport(d->options.qbmm_model);
     const bool kinetic = uses_qbmm_kinetic_transport(d->options.qbmm_model);
     const bool explicit_family = linear || kinetic;
+    const auto axis = static_cast<size_t>(motion.options().axis);
+    if (vented)
+        vented_detail::validate_boundary(mesh, d->options, *vented, axis, force);
     collective_detail::collective_local_validation(mesh, "Prescribed planar preview input",
         [&]
         {
@@ -166,9 +170,12 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt,
                     continue;
                 // Cell-supplied phase drift is a wall contract. Kinetic node
                 // velocities are interior constitutive values, with zero wall packets.
-                for (const auto& slip : d->accepted.cells[mesh.owner_cell(face)].drift_velocity)
-                    check(slip.dot(mesh.face_area_vector(face)) == 0.,
-                        "Impermeable wall requires zero normal phase slip.");
+                const auto& drift = d->accepted.cells[mesh.owner_cell(face)].drift_velocity;
+                for (size_t a = 0; a < drift.size(); ++a)
+                    if (!(vented && vented->escape_eqmom && vented->cap(face) &&
+                            eqmom_native_detail::bound(d->options, a)))
+                        check(drift[a].dot(mesh.face_area_vector(face)) == 0.,
+                            "Impermeable wall requires zero normal phase slip.");
             }
         });
     collective_detail::require_uniform_value(mesh, dt, "Prescribed planar timestep");
@@ -182,8 +189,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt,
     if (sectional)
         eqmom_native_detail::validate_geometry(mesh, true);
     const double accepted_surface = certificate->source.surface_elevation();
-    viscous_momentum_detail::validate_planar(mesh, d->options, static_cast<size_t>(motion.options().axis),
-        accepted_surface, target_surface != accepted_surface);
+    viscous_momentum_detail::validate_planar(
+        mesh, d->options, axis, accepted_surface, target_surface != accepted_surface, vented != nullptr);
     std::vector<double> accepted_flux;
     std::vector<qbmm_linear_detail::PlanarFaceGeometry> old_faces;
     std::vector<eqmom_transport_detail::EqmomPlanarFaceGeometry> eqmom_old_faces;
@@ -207,7 +214,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt,
             certificate->target_surface = target_surface;
             certificate->time_step = dt;
         });
-    auto accepted_frame = capture_planar_motion_frame(motion, force.has_value());
+    auto accepted_frame = capture_planar_motion_frame(motion, force.has_value() || vented);
     Trial result;
     try
     {
@@ -230,7 +237,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt,
         if (sectional)
             eqmom_native_detail::validate_geometry(mesh, true);
         result = preview_impl(dt, sources, std::move(provider), controller, &ale, coherent_qbmm,
-            explicit_family ? &geometry : nullptr, eqmom_old_faces);
+            explicit_family ? &geometry : nullptr, eqmom_old_faces, vented);
         result.ale_geometry = certificate;
     }
     catch (...)
@@ -241,6 +248,21 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt,
     }
     restore_accepted_after_motion(motion, accepted_flux, accepted_frame);
     return result;
+}
+
+LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_vented(double dt, PlanarMotion& motion, double target_surface,
+    std::shared_ptr<const SourceStageProvider> provider, const ControllerLease* controller,
+    const vented_detail::Boundary& boundary)
+{
+    require_uniform_advancement(*d->mesh, AdvancementOperation::PreviewVented);
+    collective_detail::collective_local_validation(*d->mesh, "Vented reacting authority",
+        [&]
+        {
+            check(controller && controller->reacting_source_authority && provider,
+                "Vented preview requires the reacting controller and immutable source provider.");
+        });
+    return preview_planar_impl(
+        dt, motion, target_surface, {}, std::move(provider), controller, !d->options.qbmm_families.empty(), &boundary);
 }
 
 void LowMachMixtureSolver::commit_ale(const Trial& trial, PlanarMotion& motion, const ControllerLease* controller)
@@ -277,6 +299,13 @@ void LowMachMixtureSolver::commit_planar_impl(const Trial& trial, PlanarMotion& 
                       trial.face_flux.size() == mesh.num_owned_faces(),
                 "Moving trial requires its exact explicit live motion and unconsumed logical accepted authority.");
             qbmm_detail::validate_state(d->options, trial.candidate);
+            if (const auto& vent = trial.statistics.vented_surface)
+                check(
+                    std::abs(vent->volume_residual_m3) <= d->options.volume_relative_tolerance * vent->mesh_volume_m3 &&
+                        trial.statistics.maximum_occupancy_error <= d->options.volume_relative_tolerance &&
+                        trial.statistics.maximum_continuity_residual <=
+                            d->options.continuity_tolerance * std::max(1., vent->physical_continuity_scale),
+                    "An unconverged vented height candidate cannot be committed.");
             candidate = trial.candidate;
             statistics = trial.statistics;
             candidate_flux = trial.face_flux;
@@ -286,7 +315,8 @@ void LowMachMixtureSolver::commit_planar_impl(const Trial& trial, PlanarMotion& 
                 accepted_flux[f] = d->flux.local_value(static_cast<LO>(f));
         });
     collective_detail::require_uniform_value(mesh, trial.preview_id, "Planar collective trial selection");
-    auto accepted_frame = capture_planar_motion_frame(motion, statistics.body_acceleration_m_per_s2.has_value());
+    auto accepted_frame = capture_planar_motion_frame(
+        motion, statistics.body_acceleration_m_per_s2.has_value() || statistics.vented_surface.has_value());
     try
     {
         motion.begin_trial_impl(certificate->target_surface, certificate->time_step, accepted_frame.preserve);
@@ -315,7 +345,7 @@ void LowMachMixtureSolver::commit_planar_impl(const Trial& trial, PlanarMotion& 
     d->publish_staged_fields();
     d->accepted = std::move(candidate);
     d->diagnostics = std::move(statistics);
-    if (!d->options.eqmom_families.empty())
+    if (!d->options.eqmom_families.empty() || d->diagnostics.vented_surface)
         d->accepted_planar_motion = motion.d_authority;
     if (publication)
     {
