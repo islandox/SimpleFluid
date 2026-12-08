@@ -26,10 +26,30 @@ struct Row
     double diagonal = 1, defect = 0, root_radius = 0;
 };
 
+struct TurbulentFaceConductance
+{
+    std::optional<std::size_t> owner, neighbor;
+    double conductance = 0;
+    GO owner_cell = 0, neighbor_cell = 0;
+};
+
+struct TurbulentCellCaloric
+{
+    double capacity = 0, temperature = 0;
+    double minimum_temperature = 0, maximum_temperature = std::numeric_limits<double>::infinity();
+};
+
+struct TurbulentStage
+{
+    bool active = false;
+    std::vector<TurbulentFaceConductance> faces;
+    std::vector<TurbulentCellCaloric> cells;
+};
+
 SIMPLEFLUID_SOLVERS_LOCAL inline void correct_block(const Flow::Mesh& mesh, double dt, std::span<const Stage> stages,
     std::optional<std::size_t> phase, Flow::State& guess, double maximum_step,
-    std::span<std::vector<double>> temperature_resolution, std::span<const double> wall_conductances = {},
-    std::vector<unsigned char>* updated_cells = nullptr)
+    std::span<std::vector<double>> temperature_resolution = {}, std::span<const double> wall_conductances = {},
+    std::vector<unsigned char>* updated_cells = nullptr, const TurbulentStage* turbulent_stage = nullptr)
 {
     const auto map = mesh.owned_cell_map();
     const auto comm = map->getComm();
@@ -64,6 +84,34 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void correct_block(const Flow::Mesh& mesh, doub
                             std::max(row.caloric.minimum_temperature, newest.minimum_temperature);
                         row.caloric.maximum_temperature =
                             std::min(row.caloric.maximum_temperature, newest.maximum_temperature);
+                    };
+                    deposit(face.owner, face.neighbor_cell);
+                    deposit(face.neighbor, face.owner_cell);
+                }
+            }
+            if (turbulent_stage && !phase)
+            {
+                for (const auto& face : turbulent_stage->faces)
+                {
+                    const double weight = dt * face.conductance;
+                    if (weight == 0)
+                        continue;
+                    const auto deposit = [&](std::optional<std::size_t> cell, GO other)
+                    {
+                        if (!cell)
+                            return;
+                        auto& row = rows.at(*cell);
+                        row.conductances[other] += weight;
+                        if (row.caloric.temperature == 0.0 && *cell < turbulent_stage->cells.size())
+                        {
+                            const auto& fallback = turbulent_stage->cells[*cell];
+                            row.caloric.capacity = fallback.capacity;
+                            row.caloric.temperature = fallback.temperature;
+                            row.caloric.minimum_temperature =
+                                std::max(row.caloric.minimum_temperature, fallback.minimum_temperature);
+                            row.caloric.maximum_temperature =
+                                std::min(row.caloric.maximum_temperature, fallback.maximum_temperature);
+                        }
                     };
                     deposit(face.owner, face.neighbor_cell);
                     deposit(face.neighbor, face.owner_cell);
@@ -234,15 +282,17 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void correct_block(const Flow::Mesh& mesh, doub
 SIMPLEFLUID_SOLVERS_LOCAL inline void correct(const Flow::Mesh& mesh, double dt, PhaseThermalMode mode,
     std::span<const Stage> stages, Flow::State& guess, double maximum_step = 1.,
     std::span<std::vector<double>> temperature_resolution = {}, std::span<const double> wall_conductances = {},
-    std::vector<unsigned char>* updated_cells = nullptr)
+    std::vector<unsigned char>* updated_cells = nullptr, const TurbulentStage* turbulent_stage = nullptr)
 {
     if (updated_cells)
         updated_cells->assign(guess.cells.size(), 0);
-    if (stages.empty())
+    const bool has_turbulent =
+        turbulent_stage != nullptr && turbulent_stage->active && mode == PhaseThermalMode::Equilibrium;
+    if (stages.empty() && !has_turbulent)
         return;
     if (mode == PhaseThermalMode::Equilibrium)
         return correct_block(mesh, dt, stages, std::nullopt, guess, maximum_step, temperature_resolution,
-            wall_conductances, updated_cells);
+            wall_conductances, updated_cells, has_turbulent ? turbulent_stage : nullptr);
     for (auto stage = stages.begin(); stage != stages.end(); ++stage)
     {
         const auto phase = (*stage)->physical_phase;

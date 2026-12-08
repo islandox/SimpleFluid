@@ -78,6 +78,19 @@ with an immutable face receipt (`VesselThermalReceipt`), verifies
 validates/commits the chosen retained trial once on `commit()`. See the
 [vessel wall thermal contract](low_mach_vessel_thermal.md).
 
+## Mixture Turbulence (SST and SST-SAS)
+
+`Reacting::LowMachMixtureOptions::turbulence` defaults to `TurbulenceModelType::Laminar`
+with zero field, linear-solver, or per-step overhead. Opting into
+`SSTKOmega` or `SSTKOmegaSAS` couples lagged-by-one-accepted-step eddy viscosity
+$\mu_t = \rho\nu_t$, isotropic Reynolds stress $-\nabla(\frac{2}{3}\rho k)$, and
+common-temperature interior eddy conductivity $k_t = \mu_t c_{p,\mathrm{mix}} / \mathrm{Pr}_t$
+across fixed, prescribed planar ALE, and vented planar ALE grids under
+`SharedCarrier` / zero-drift EQMOM, solid-wall Poisson wall-distance caching,
+and post-convergence conservative $(\rho k, \rho \omega)$ transport with atomic
+multi-preview rollback. See the
+[mixture turbulence contract](low_mach_turbulence.md).
+
 ## Conservative Transport Consistency
 
 Transport is performed componentwise to ensure mass and inventory conservation.
@@ -118,5 +131,6 @@ For detailed information on these components, see:
 - **Chemical Species Ownership:** [reacting_species_contract.md](reacting_species_contract.md)
 - **Thermodynamic Coupling:** [reacting_interphase_thermal.md](reacting_interphase_thermal.md)
 - **Vessel Wall Heat Transfer:** [low_mach_vessel_thermal.md](low_mach_vessel_thermal.md)
+- **Mixture Turbulence (SST / SST-SAS):** [low_mach_turbulence.md](low_mach_turbulence.md)
 - **External Host API:** [external_host_reacting_flow.md](external_host_reacting_flow.md)
 - **QBMM and EQMOM Integration:** [qbmm_kernel.md](qbmm_kernel.md), [qbmm_transport_and_coupling.md](qbmm_transport_and_coupling.md), and [qbmm_restart_and_reporting.md](qbmm_restart_and_reporting.md)

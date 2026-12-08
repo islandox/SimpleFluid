@@ -8,6 +8,7 @@
 #include "solvers/details/LowMachMixtureSolverInternal.hh"
 #include "solvers/details/LowMachQbmmLinearTransport.hh"
 #include "solvers/details/LowMachQbmmState.hh"
+#include "solvers/details/LowMachTurbulence.hh"
 #include "solvers/details/LowMachVentedSurface.hh"
 #include "solvers/details/LowMachViscousMomentum.hh"
 #include <algorithm>
@@ -282,6 +283,7 @@ void LowMachMixtureSolver::commit_planar_impl(const Trial& trial, PlanarMotion& 
     std::vector<double> candidate_flux, accepted_flux;
     std::shared_ptr<const ALEGeometryCertificate> certificate;
     std::shared_ptr<const QbmmPublication> publication;
+    std::shared_ptr<const turbulence_detail::Candidate> turbulence_candidate;
     collective_detail::collective_local_validation(mesh, "Explicit planar trial commit preflight",
         [&]
         {
@@ -299,6 +301,11 @@ void LowMachMixtureSolver::commit_planar_impl(const Trial& trial, PlanarMotion& 
                       !motion.has_active_trial() && trial.preview_id != 0 &&
                       trial.face_flux.size() == mesh.num_owned_faces(),
                 "Moving trial requires its exact explicit live motion and unconsumed logical accepted authority.");
+            if (d->turbulence)
+            {
+                check(bool(trial.turbulence_candidate), "Moving trial lacks its retained turbulence candidate.");
+                turbulence_candidate = trial.turbulence_candidate;
+            }
             qbmm_detail::validate_state(d->options, trial.candidate);
             if (const auto& vent = trial.statistics.vented_surface)
                 check(
@@ -344,6 +351,8 @@ void LowMachMixtureSolver::commit_planar_impl(const Trial& trial, PlanarMotion& 
         std::rethrow_exception(failure);
     }
     d->publish_staged_fields();
+    if (d->turbulence)
+        d->turbulence->commit_candidate(*turbulence_candidate);
     d->accepted = std::move(candidate);
     d->diagnostics = std::move(statistics);
     if (!d->options.eqmom_families.empty() || d->diagnostics.vented_surface)
@@ -413,6 +422,7 @@ void LowMachMixtureSolver::restore(const Checkpoint& saved, PlanarMotion& motion
     State candidate;
     Diagnostics statistics;
     std::shared_ptr<const QbmmPublication> publication;
+    std::shared_ptr<const turbulence_detail::Candidate> turbulence_candidate;
     collective_detail::collective_local_validation(mesh, "Planar checkpoint authority",
         [&]
         {
@@ -439,6 +449,11 @@ void LowMachMixtureSolver::restore(const Checkpoint& saved, PlanarMotion& motion
             check(!saved.qbmm_legacy_default_only || !d->controller_active || d->active_legacy_compatible,
                 "Legacy QBMM checkpoint requires default force and constitutive-law configuration.");
             qbmm_detail::validate_state(d->options, saved.state);
+            if (d->turbulence)
+            {
+                check(bool(saved.turbulence_candidate), "Planar checkpoint lacks saved turbulence state.");
+                turbulence_candidate = saved.turbulence_candidate;
+            }
             candidate = saved.state;
             statistics = saved.diagnostics;
             if (!d->options.qbmm_families.empty() || saved.qbmm_publication)
@@ -483,6 +498,8 @@ void LowMachMixtureSolver::restore(const Checkpoint& saved, PlanarMotion& motion
         std::rethrow_exception(failure);
     }
     d->publish_staged_fields();
+    if (d->turbulence)
+        d->turbulence->commit_candidate(*turbulence_candidate);
     d->accepted = std::move(candidate);
     d->diagnostics = std::move(statistics);
     d->qbmm_publication = std::move(publication);

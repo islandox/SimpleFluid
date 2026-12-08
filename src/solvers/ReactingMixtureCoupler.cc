@@ -184,7 +184,8 @@ struct SourceEngine
             return transported.phases[phase].moles[species];
         const auto& catalog = options.mechanism->catalog();
         const auto& binding = options.phases[phase];
-        return material.amount(catalog, catalog.species()[species].id, compartment(binding, species), binding.population);
+        return material.amount(
+            catalog, catalog.species()[species].id, compartment(binding, species), binding.population);
     }
 
     bool qbmm_bound(size_t phase) const
@@ -825,8 +826,7 @@ struct SourceEngine
         const auto material_term = [&](size_t p, size_t s, double amount)
         {
             const auto& binding = options.phases[p];
-            result.terms.push_back(
-                {catalog.species()[s].id, {compartment(binding, s), binding.population}, amount});
+            result.terms.push_back({catalog.species()[s].id, {compartment(binding, s), binding.population}, amount});
             result.term_phases.push_back(p);
         };
         const std::vector<MaterialTransferSlot>* slots = nullptr;
@@ -1460,9 +1460,11 @@ struct SourceEngine
                 refresh_source_thermodynamics(context, c, guess);
                 const auto liquid = options.liquid_phase;
                 const auto& stages = options.interphase->configuration->stages;
-                const bool dry_liquid_heat = flow->options().qbmm_bulk_gas_pool &&
+                const bool dry_liquid_heat =
+                    flow->options().qbmm_bulk_gas_pool &&
                     std::ranges::none_of(guess.phases[liquid].moles, [](double moles) { return moles > 0; }) &&
-                    std::ranges::all_of(stages, [&](const auto& stage)
+                    std::ranges::all_of(stages,
+                        [&](const auto& stage)
                         {
                             return stage.kind == InterphaseStageKind::Heat &&
                                    std::ranges::all_of(stage.heat,
@@ -1532,8 +1534,8 @@ struct SourceEngine
             if (tail.paired_stage)
             {
                 auto& paired = generic.amounts.emplace_back();
-                const auto slots = tail.substeps.empty() ? tail.paired_amounts.size()
-                                                         : tail.substeps.front().paired_amounts.size();
+                const auto slots =
+                    tail.substeps.empty() ? tail.paired_amounts.size() : tail.substeps.front().paired_amounts.size();
                 for (size_t i = 0; i < slots; ++i)
                 {
                     qbmm_detail::SourceReceiptSum amount;
@@ -1553,8 +1555,7 @@ struct SourceEngine
             for (size_t p = 0; p < np; ++p)
                 for (size_t s = 0; s < ns; ++s)
                     Faces::validate_source_endpoint(0,
-                        physical_material_amount(donors[c], context.transport.cells[c], p, s),
-                        plan.final_moles[p][s]);
+                        physical_material_amount(donors[c], context.transport.cells[c], p, s), plan.final_moles[p][s]);
             thermal->cells.push_back(std::move(plan));
         }
     }
@@ -1735,8 +1736,9 @@ struct SourceEngine
                                                  : Faces::validate_source_endpoint;
                 const auto& population_catalog = options.mechanism->catalog();
                 const bool has_qbmm = !flow->options().qbmm_families.empty();
-                result.maximum_qbmm_source_substeps = !schedule.empty() ? *std::ranges::max_element(schedule)
-                    : static_cast<size_t>(has_qbmm && !result.post_faces.empty());
+                result.maximum_qbmm_source_substeps = !schedule.empty()
+                                                          ? *std::ranges::max_element(schedule)
+                                                          : static_cast<size_t>(has_qbmm && !result.post_faces.empty());
                 result.qbmm_source_substep_retries = substep_retries;
                 for (size_t c = 0; c < result.post_faces.size(); ++c)
                 {
@@ -1816,8 +1818,8 @@ struct SourceEngine
                             continue;
                         const auto& receipt = *result.result.qbmm_cells[c][p];
                         source.population_number_changes[p] = qbmm.number_changes[c][p];
-                        validate_packet(*transported.phases[p].population_number,
-                            source.population_number_changes[p], receipt.final_count);
+                        validate_packet(*transported.phases[p].population_number, source.population_number_changes[p],
+                            receipt.final_count);
                     }
                     result.population_events.push_back(std::move(number));
                 }
@@ -1864,7 +1866,8 @@ struct SourceEngine
                 {
                     const auto& descriptor = catalog.species()[species];
                     const auto moles = passive ? transport.cells[cell].phases[p].moles[species]
-                        : endpoints[cell].amount(catalog, descriptor.id, compartment(phase, species), phase.population);
+                                               : endpoints[cell].amount(catalog, descriptor.id,
+                                                     compartment(phase, species), phase.population);
                     append_product(mass, moles, descriptor.molarMass);
                 }
             }
@@ -1938,7 +1941,7 @@ struct SourceEngine
                 channels.push_back({stage, index, -1});
             }
         };
-        channels.insert(channels.end(), nr, {Stage::Chemistry, 0, 1}); // Forward extents.
+        channels.insert(channels.end(), nr, {Stage::Chemistry, 0, 1});  // Forward extents.
         channels.insert(channels.end(), nr, {Stage::Chemistry, 0, -1}); // Reverse extents.
         add_pairs(Stage::Chemistry, 0, np * ns + 4 * np + 2);
         for (size_t i = 0; i < face_stages.size(); ++i)
@@ -3059,6 +3062,8 @@ std::vector<std::byte> ReactingMixtureCoupler::serialize_qbmm_restart() const
     require(!d->vented_surface, "Vented surface state requires the coupled portable restart format.");
     require(
         !d->vessel_thermal, "Vessel thermal participant state requires the Phase 6 coupled portable restart format.");
+    require(d->flow->options().turbulence.model == TurbulenceModelType::Laminar,
+        "Turbulent Low-Mach mixture state requires the Phase 6 coupled portable restart format.");
     if (!d->motion && !d->flow->options().qbmm_model.bulk_gas_conversion &&
         !d->flow->options().qbmm_model.capillarity && !uses_qbmm_explicit_transport(d->flow->options().qbmm_model))
         return d->flow->serialize_qbmm_restart();
@@ -3073,6 +3078,8 @@ void ReactingMixtureCoupler::restore_qbmm_restart(std::span<const std::byte> pay
     require(!d->vented_surface, "Vented surface state requires the coupled portable restart format.");
     require(
         !d->vessel_thermal, "Vessel thermal participant state requires the Phase 6 coupled portable restart format.");
+    require(d->flow->options().turbulence.model == TurbulenceModelType::Laminar,
+        "Turbulent Low-Mach mixture state requires the Phase 6 coupled portable restart format.");
     const auto& mesh = *d->flow->mesh();
     collective_detail::require_uniform_value(mesh, d->generation, "Reacting mixture restart generation");
     require(d->generation != std::numeric_limits<std::uint64_t>::max(),

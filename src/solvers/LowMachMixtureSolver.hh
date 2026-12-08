@@ -3,14 +3,20 @@
  */
 #pragma once
 #include "FVM/ALEControlVolumeState.hh"
+#include "FVM/FaceCoefficientInterpolation.hh"
 #include "MoM/EqmomCapillaryThermodynamics.hh"
 #include "MoM/QbmmCapillaryThermodynamics.hh"
 #include "MoM/QbmmPopulationEvents.hh"
 #include "MoM/QbmmPopulationSchema.hh"
 #include "MoM/quadratures/EqmomBetaReduction.hh"
+#include "dataclass/BoundaryConditions.hh"
 #include "dataclass/LinearSolverOptions.hh"
 #include "equations/PressureConditionedThermal.hh"
 #include "equations/ReactionMechanism.hh"
+#include "equations/turbulence/SSTKOmegaEquation.hh"
+#include "equations/turbulence/SSTSASSource.hh"
+#include "equations/turbulence/TurbulenceModel.hh"
+#include "equations/turbulence/WallDistanceEquation.hh"
 #include "fields/MeshFieldTraits.hh"
 #include "geometry/MeshHandle.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
@@ -55,6 +61,11 @@ namespace vessel_thermal_detail
 struct Candidate;
 class Transaction;
 } // namespace vessel_thermal_detail
+namespace turbulence_detail
+{
+struct Candidate;
+class State;
+} // namespace turbulence_detail
 namespace qbmm_linear_detail
 {
 struct PlanarTransportGeometry;
@@ -148,6 +159,33 @@ public:
         std::function<Vector(const EqmomSlipSample&, const EqmomSolverCell&)> evaluate;
         std::function<double(std::size_t, const Vector&)> continuous_normal_speed_bound;
     };
+    struct TurbulenceOptions
+    {
+        TurbulenceModelType model = TurbulenceModelType::Laminar;
+        double initial_turbulent_kinetic_energy = 1.0e-6;
+        double initial_specific_dissipation_rate = 1.0;
+        double min_turbulent_kinetic_energy = 1.0e-12;
+        double min_specific_dissipation_rate = 1.0e-12;
+        double turbulent_prandtl_number = 0.9;
+        std::optional<double> initial_wall_distance;
+        std::vector<std::string> wall_distance_boundaries; ///< Solid wall patches anchored at d=0; empty = auto.
+        WallDistanceEquationOptions wall_distance_equation;
+        TurbulenceWallTreatmentType wall_treatment = TurbulenceWallTreatmentType::None;
+        TurbulenceWallTreatmentOptions wall_options;
+        SSTKOmegaEquation::Coefficients sst_coefficients{};
+        SSTSASOptions sas{.enabled = false};
+        BoundaryConditionMap k_boundary_conditions;
+        BoundaryConditionMap omega_boundary_conditions;
+        /** Optional declared mixture isobaric specific heat capacity [J/(kg K)] for turbulent
+         *  conductivity k_t = mu_t * c_p / Pr_t. When unset, derived mass-weighted from the EOS.
+         */
+        std::function<double(std::span<const PhaseThermalState>, std::span<const double>)>
+            mixture_specific_heat_capacity;
+        std::optional<double> declared_specific_heat_capacity; ///< Optional constant override [J/(kg K)].
+        bool include_isotropic_reynolds_stress = true;
+        FVM::CellGradientScheme gradient_scheme = FVM::CellGradientScheme::LeastSquares;
+        FVM::FaceCoefficientInterpolation coefficient_interpolation = FVM::FaceCoefficientInterpolation::Harmonic;
+    };
     struct Options
     {
         PhaseThermalMode thermal_mode = PhaseThermalMode::Equilibrium;
@@ -182,6 +220,7 @@ public:
         EqmomModelOptions eqmom_model;
         std::vector<std::shared_ptr<const EqmomNativeSlipLaw>> eqmom_slip_laws;
         std::vector<std::shared_ptr<const SurfaceTensionLaw>> eqmom_surface_tension_laws;
+        TurbulenceOptions turbulence{};
     };
     struct QbmmKineticClosure
     {
@@ -205,6 +244,8 @@ public:
         std::vector<double> qbmm_kinetic_eos_volumes; ///< Physical EOS volumes used for the retained endpoint law.
         std::vector<std::optional<EqmomCompactShapeState>> eqmom_shape;
         std::vector<std::optional<Vector>> eqmom_kinetic_drift_momentum; ///< Derived kg m/s in EOS phase order.
+        std::optional<double> turbulent_kinetic_energy;                  ///< Specific k [m^2/s^2] when enabled.
+        std::optional<double> specific_dissipation_rate;                 ///< Specific omega [1/s] when enabled.
     };
     struct State
     {
@@ -226,7 +267,7 @@ public:
         std::vector<double>
             population_number_changes; ///< Integrated signed number per physical phase; empty means zero.
         std::vector<std::optional<QbmmShapeState>>
-            qbmm_shape_changes; ///< Signed integrated shape packet; empty means zero.
+            qbmm_shape_changes;                            ///< Signed integrated shape packet; empty means zero.
         std::optional<ExternalImpulseParts> impulse_parts; ///< Retained when the reacting controller supplies gravity.
     };
     /** A transport inventory is before local sources, Fourier heat and pressure work.
@@ -293,7 +334,7 @@ public:
         QbmmShapeState final_shape;
         std::uint64_t family_fingerprint = 0;
         std::array<long double, 2> event_shape_change{}; ///< Q1 signed H2,H3 before canonical endpoint rounding.
-        std::vector<QbmmSourceSubstep> substeps; ///< Accepted stages with source substepping enabled.
+        std::vector<QbmmSourceSubstep> substeps;         ///< Accepted stages with source substepping enabled.
         bool pool_conversion_law_evaluated = false;
     };
     using QbmmSourceCells = std::vector<std::vector<std::optional<QbmmSourceReceipt>>>;
@@ -312,7 +353,7 @@ public:
     struct GrossChannelMetadata
     {
         GrossResidualStage stage = GrossResidualStage::Provider;
-        size_t stage_index = 0; ///< Ordered index within the stage kind.
+        size_t stage_index = 0;       ///< Ordered index within the stage kind.
         std::optional<int> direction; ///< Sign in the declared channel convention, when directional.
         bool operator==(const GrossChannelMetadata&) const = default;
     };
@@ -427,9 +468,9 @@ public:
     {
         double carrier_volume_flux = 0;
         std::vector<double> phase_volume_flux, material_fraction;
-        double mesh_volume_flux = 0;                        ///< Canonical swept rate; zero for fixed geometry.
-        std::vector<double> relative_phase_volume_flux;     ///< Actual phase advection rate; no extra alpha.
-        std::vector<std::optional<QbmmFaceFlux>> qbmm_flux; ///< EOS-indexed; engaged for bound families only.
+        double mesh_volume_flux = 0;                               ///< Canonical swept rate; zero for fixed geometry.
+        std::vector<double> relative_phase_volume_flux;            ///< Actual phase advection rate; no extra alpha.
+        std::vector<std::optional<QbmmFaceFlux>> qbmm_flux;        ///< EOS-indexed; engaged for bound families only.
         std::vector<std::optional<EqmomPhaseFaceFlux>> eqmom_flux; ///< EOS-indexed sectional receipts.
         double momentum_mass_flux = 0; ///< Exact owner-oriented kg/s consumed by native momentum convection.
         Vector drift_momentum_flux{};  ///< Exact owner-oriented kg m/s2 consumed by native drift-momentum divergence.
@@ -538,6 +579,34 @@ public:
         std::vector<VesselThermalFaceReceipt> face_receipts;
         bool operator==(const VesselThermalReceipt&) const = default;
     };
+    struct TurbulenceCellSnapshot
+    {
+        std::vector<double> k, omega, nu_t, mu_t, k_t, wall_distance;
+        std::vector<double> sas_Q_applied;
+        bool operator==(const TurbulenceCellSnapshot&) const = default;
+    };
+    struct TurbulenceDiagnostics
+    {
+        TurbulenceModelType model = TurbulenceModelType::Laminar;
+        TurbulenceWallTreatmentType wall_treatment = TurbulenceWallTreatmentType::None;
+        std::uint64_t geometry_epoch = 0;
+        std::uint64_t wall_distance_epoch = 0;
+        bool sas_active = false;
+        double min_k = 0, max_k = 0;
+        double min_omega = 0, max_omega = 0;
+        double min_nu_t = 0, max_nu_t = 0;
+        double min_mu_t = 0, max_mu_t = 0;
+        double min_k_t = 0, max_k_t = 0;
+        double min_wall_distance = 0, max_wall_distance = 0;
+        Vector reynolds_stress_impulse{}; ///< Global integrated -grad(2/3 rho k) impulse [kg m/s].
+        double reynolds_stress_impulse_magnitude = 0;
+        double maximum_reynolds_stress_force_n_per_m3 = 0;
+        double integrated_turbulent_fourier_exchange_j = 0; ///< Global sum |Q_{t,f}| [J]; net sum = 0.
+        SSTSASStatistics sas{};
+        LinearSolveSummary k_linear{}, omega_linear{};
+        PositivityClippingStatistics clipping{};
+        TurbulenceCellSnapshot cells;
+    };
     struct Diagnostics
     {
         int correctors = 0, source_evaluations = 0;
@@ -556,13 +625,14 @@ public:
         double empty_phase_energy_roundoff = 0;    ///< Bounded operand cancellation; never physical heat.
         Vector momentum_error{};
         Vector pressure_impulse{},
-            external_impulse{}; ///< Global integrated mechanical-pressure/external momentum, kg m/s.
+            external_impulse{};                ///< Global integrated mechanical-pressure/external momentum, kg m/s.
         Vector wall_viscous_impulse{};         ///< Global viscous impulse from walls onto the fluid [kg m/s].
         double moving_wall_viscous_work_J = 0; ///< Mechanical work of discrete viscous wall traction [J].
         std::vector<EqmomExpandedMoments> eqmom_beta_projection; ///< Global signed shape changes in phase order.
         double eqmom_reservoir_energy = 0.; ///< Net replayed sectional enthalpy from external reservoirs [J].
         std::optional<VentedSurfaceDiagnostics> vented_surface;
         std::optional<VesselThermalReceipt> vessel_thermal;
+        std::optional<TurbulenceDiagnostics> turbulence;
         std::vector<std::optional<EqmomEscapeReceipt>> eqmom_escape; ///< Integrated outward packets, EOS phase order.
         std::vector<double> species_errors;
         std::vector<double> population_number_errors; ///< Per-phase global deltaN-sourceN, zero for bulk roles.
@@ -855,6 +925,7 @@ public:
         std::optional<std::array<double, 3>> count_only_body_acceleration;
         bool qbmm_legacy_default_only = false;
         bool explicit_family_force_recorded = false;
+        std::shared_ptr<const turbulence_detail::Candidate> turbulence_candidate;
     };
     class ControllerLease
     {
@@ -899,6 +970,7 @@ public:
         std::uint64_t nonce = 0, base_revision = 0, geometry_epoch = 0, logical_geometry = 0;
         std::shared_ptr<const ALEGeometryCertificate> ale_geometry;
         std::shared_ptr<const vessel_thermal_detail::Candidate> vessel_thermal_candidate;
+        std::shared_ptr<const turbulence_detail::Candidate> turbulence_candidate;
 
     public:
         [[nodiscard]] const TransportSnapshot& transport_snapshot() const noexcept { return transport; }
