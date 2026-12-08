@@ -1495,6 +1495,8 @@ std::vector<std::byte> LowMachMixtureSolver::serialize_qbmm_restart_impl(const P
         {
             check(d->options.eqmom_families.empty(),
                 "Native sectional EQMOM requires its future coupled restart format.");
+            check(d->options.turbulence.model == TurbulenceModelType::Laminar,
+                "Turbulent Low-Mach mixture state requires the Phase 6 coupled portable restart format.");
         });
     const auto& state = d->accepted;
     const bool physical_walls = viscous_momentum_detail::enabled(d->options);
@@ -1905,6 +1907,8 @@ void LowMachMixtureSolver::restore_qbmm_restart_impl(std::span<const std::byte> 
         {
             check(d->options.eqmom_families.empty(),
                 "Native sectional EQMOM requires its future coupled restart format.");
+            check(d->options.turbulence.model == TurbulenceModelType::Laminar,
+                "Turbulent Low-Mach mixture state requires the Phase 6 coupled portable restart format.");
         });
     const bool physical_walls = viscous_momentum_detail::enabled(d->options);
     const bool kinetic = uses_qbmm_kinetic_transport(d->options.qbmm_model);
