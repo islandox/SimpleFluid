@@ -119,6 +119,18 @@ occupied volume, pressure susceptibility, and work. The coupled native state
 supports in-memory checkpoints and collective rejection of discrete portable
 restart archives. See the [native sectional EQMOM contract](low_mach_eqmom_integration.md).
 
+## Coupled Multiphysics Qualification and v14 Restart
+
+`ReactingMixtureCoupler::serialize_coupled_restart()` and
+`ReactingMixtureCoupler::restore_coupled_restart()` provide a partition-checked,
+dual-checksummed v14 portable restart envelope spanning ordinary, QBMM, and
+sectional EQMOM configurations together with `PhysicalViscousWalls`, planar or
+vented ALE (`PlanarFreeSurfaceModel` and cumulative `Receiver`), external
+`VesselThermal` (`VesselThermalPortableSerializer`), and `SSTKOmega` /
+`SSTKOmegaSAS` turbulence. Standalone EQMOM v13 and discrete QBMM v1–v12
+archives remain independent and unchanged. See the
+[coupled qualification and restart contract](low_mach_coupled_qualification_and_restart.md).
+
 ## Reacting-Flow Coupling
 
 The solver manages chemistry and source terms through a structured `CoupledReactionContext`:
@@ -132,5 +144,6 @@ For detailed information on these components, see:
 - **Thermodynamic Coupling:** [reacting_interphase_thermal.md](reacting_interphase_thermal.md)
 - **Vessel Wall Heat Transfer:** [low_mach_vessel_thermal.md](low_mach_vessel_thermal.md)
 - **Mixture Turbulence (SST / SST-SAS):** [low_mach_turbulence.md](low_mach_turbulence.md)
+- **Coupled Qualification and v14 Restart:** [low_mach_coupled_qualification_and_restart.md](low_mach_coupled_qualification_and_restart.md)
 - **External Host API:** [external_host_reacting_flow.md](external_host_reacting_flow.md)
 - **QBMM and EQMOM Integration:** [qbmm_kernel.md](qbmm_kernel.md), [qbmm_transport_and_coupling.md](qbmm_transport_and_coupling.md), and [qbmm_restart_and_reporting.md](qbmm_restart_and_reporting.md)

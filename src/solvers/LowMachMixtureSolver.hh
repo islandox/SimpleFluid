@@ -66,6 +66,10 @@ namespace turbulence_detail
 struct Candidate;
 class State;
 } // namespace turbulence_detail
+namespace coupled_restart_detail
+{
+struct SIMPLEFLUID_SOLVERS_LOCAL Access;
+}
 namespace qbmm_linear_detail
 {
 struct PlanarTransportGeometry;
@@ -83,6 +87,7 @@ class SIMPLEFLUID_SOLVERS_EXPORT LowMachMixtureSolver
     struct SIMPLEFLUID_SOLVERS_LOCAL PlanarMotionFrame;
     struct SIMPLEFLUID_SOLVERS_LOCAL QbmmPublication;
     friend class ReactingMixtureCoupler;
+    friend struct coupled_restart_detail::Access;
 
 public:
     using Pack = DefaultTpetraTypes;
@@ -1143,6 +1148,12 @@ private:
         const PlanarMotion& motion) const;
     SIMPLEFLUID_SOLVERS_LOCAL PlanarMotionFrame capture_planar_motion_frame(
         const PlanarMotion& motion, bool forced = false) const;
+    SIMPLEFLUID_SOLVERS_LOCAL static void stage_coupled_planar_restart(
+        PlanarMotion& motion, double surface_elevation, bool preserve);
+    SIMPLEFLUID_SOLVERS_LOCAL static void apply_coupled_planar_frame(
+        PlanarMotion& motion, PlanarMotionFrame& frame, std::uint64_t live_epoch);
+    SIMPLEFLUID_SOLVERS_LOCAL static PlanarMotion::Authority planar_motion_authority(
+        const PlanarMotion& motion) noexcept;
     SIMPLEFLUID_SOLVERS_LOCAL void restore_accepted_after_motion(
         PlanarMotion& motion, std::span<const double> absolute_flux, PlanarMotionFrame& accepted_frame);
     SIMPLEFLUID_SOLVERS_LOCAL void rollback_planar_geometry(PlanarMotion& motion, PlanarMotionFrame& accepted_frame);

@@ -272,6 +272,18 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
         set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_LOW_MACH_TURBULENCE_RANKS=${ranks}")
       endif()
     endforeach()
+  elseif(TEST_NAME STREQUAL "testLowMachMultiphysicsQualification")
+    simplefluid_discover_tests(${TEST_NAME}
+      PROPERTIES LABELS "low_mach\;reacting\;turbulence\;vessel_thermal\;free_surface\;eqmom\;restart\;transaction"
+        TIMEOUT 90 ENVIRONMENT "SIMPLEFLUID_PHASE6_RANKS=1")
+    foreach(ranks IN ITEMS 2 4)
+      set(test "LowMachMultiphysicsQualification_${ranks}procs")
+      simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
+        LABELS "mpi;low_mach;reacting;turbulence;vessel_thermal;free_surface;eqmom;restart;empty_rank;transaction" TIMEOUT 180)
+      if(TEST "${test}")
+        set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_PHASE6_RANKS=${ranks}")
+      endif()
+    endforeach()
   elseif(TEST_NAME STREQUAL "testLowMachEqmomTransport")
     simplefluid_discover_tests(${TEST_NAME}
       PROPERTIES LABELS "qbmm\;eqmom\;low_mach\;conservation"
@@ -447,6 +459,9 @@ add_qbmm_restart_tests(QbmmCapillaryPlanarALERestart testLowMachQbmmCapillaryPla
 add_qbmm_restart_tests(LowMachEqmomV13Fresh testLowMachEqmomPlanarALEAndRestart
     LowMachEqmomPlanarALEAndRestartTest.V3PortableProcessAndInMemoryCheckpointContinueBitwise SIMPLEFLUID_EQMOM_V13
     "low_mach;eqmom;capillary;ale;restart;transaction;empty_rank")
+add_qbmm_restart_tests(LowMachCoupledV14Fresh testLowMachMultiphysicsQualification
+    LowMachMultiphysicsQualificationTest.FreshProcessV14ContinuationMatchesUninterrupted SIMPLEFLUID_PHASE6_V14
+    "low_mach;reacting;turbulence;vessel_thermal;free_surface;eqmom;restart;transaction;empty_rank")
 
 foreach(ranks IN ITEMS 2 4)
     foreach(group IN ITEMS QbmmPlanarLinearGravity QbmmPlanarLinearGravityReference)

@@ -44,6 +44,8 @@ public:
     [[nodiscard]] Checkpoint checkpoint() const;
     [[nodiscard]] Checkpoint prepare_commit(const Candidate& preview) const;
     [[nodiscard]] Checkpoint prepare_restore(const Checkpoint& saved) const;
+    [[nodiscard]] std::vector<std::byte> serialize_state() const;
+    [[nodiscard]] Checkpoint prepare_restore_state(std::span<const std::byte> payload) const;
     void publish(Checkpoint&& candidate) noexcept;
 
 private:

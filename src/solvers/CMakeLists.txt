@@ -28,6 +28,8 @@ set(SIMPLEFLUID_SOLVER_SOURCES
     details/LowMachVesselThermal.cc
     details/ReactingVesselThermal.cc
     details/LowMachTurbulence.cc
+    details/LowMachCoupledRestart.cc
+    details/ReactingCoupledRestart.cc
     details/LowMachQbmmConfiguration.cc
     details/LowMachQbmmExplicitTransport.cc
     details/LowMachQbmmKineticTransport.cc

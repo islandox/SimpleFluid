@@ -3,6 +3,7 @@
  */
 #include "solvers/details/ReactingVentedSurface.hh"
 #include "equations/CollectiveValidation.hh"
+#include "solvers/details/LowMachCoupledRestartIo.hh"
 #include "solvers/details/LowMachEqmomFacade.hh"
 #include "solvers/details/LowMachEqmomNative.hh"
 #include "solvers/details/LowMachEqmomNativeThermal.hh"
@@ -457,6 +458,295 @@ Checkpoint ReactingVentedSurface::prepare_commit(const Candidate& preview) const
 Checkpoint ReactingVentedSurface::prepare_restore(const Checkpoint& saved) const
 {
     return {d_model->prepare_restore(saved.model), saved.receiver};
+}
+
+namespace
+{
+using IoWriter = coupled_restart_io::Writer;
+using IoReader = coupled_restart_io::Reader;
+
+void write_population_map(IoWriter& w, const GasMolesByPopulation& pop)
+{
+    w.word(pop.size());
+    for (const auto& [name, species] : pop)
+    {
+        w.text(name);
+        w.string_double_map(species);
+    }
+}
+
+GasMolesByPopulation read_population_map(IoReader& r)
+{
+    const std::size_t n = r.word();
+    coupled_restart_io::require(
+        n <= r.remaining.size() / (2 * coupled_restart_io::word_size), "Invalid vented population map.");
+    GasMolesByPopulation out;
+    for (std::size_t i = 0; i < n; ++i)
+    {
+        auto name = r.text();
+        auto species = r.string_double_map();
+        out.emplace(std::move(name), std::move(species));
+    }
+    return out;
+}
+
+void write_diagnostics(IoWriter& w, const FreeSurfaceDiagnostics& d)
+{
+    w.number(d.time);
+    w.number(d.time_step);
+    w.number(d.liquid_volume);
+    w.number(d.submerged_bubble_volume);
+    w.number(d.pool_volume);
+    w.number(d.old_clear_level);
+    w.number(d.clear_level);
+    w.number(d.old_pool_level);
+    w.number(d.pool_level);
+    w.number(d.clear_level_rate);
+    w.number(d.pool_level_rate);
+    w.number(d.surface_area);
+    w.number(d.overflow_volume);
+    w.number(d.dryout_deficit);
+    w.number(d.configured_level_underflow);
+    w.number(d.configured_level_overflow);
+    w.number(d.volume_closure_residual);
+    w.number(d.normalized_volume_closure_residual);
+    w.number(d.headspace.pressure);
+    w.number(d.headspace.volume);
+    w.number(d.headspace.temperature);
+    w.number(d.headspace.total_moles);
+    w.signed_int(d.nonlinear_iterations);
+    w.number(d.nonlinear_residual);
+    w.number(d.relative_level_change);
+    w.flag(d.validity_warning);
+    w.string_double_map(d.generated_gas_moles);
+    w.string_double_map(d.consumed_gas_moles);
+    w.flag(d.net_source_gas_moles.has_value());
+    if (d.net_source_gas_moles)
+        w.string_double_map(*d.net_source_gas_moles);
+    w.string_double_map(d.dissolved_gas_moles);
+    w.string_double_map(d.submerged_gas_moles);
+    write_population_map(w, d.submerged_population_gas_moles);
+    w.string_double_map(d.escaped_gas_moles_this_step);
+    w.string_double_map(d.other_sink_gas_moles);
+    w.string_double_map(d.headspace_gas_moles);
+    w.string_double_map(d.vented_gas_moles);
+    w.string_double_map(d.gas_closure_by_species);
+    w.string_double_map(d.normalized_gas_closure_by_species);
+    w.number(d.gas_closure_residual);
+    w.number(d.normalized_gas_closure_residual);
+}
+
+FreeSurfaceDiagnostics read_diagnostics(IoReader& r)
+{
+    FreeSurfaceDiagnostics d{};
+    d.time = r.number();
+    d.time_step = r.number();
+    d.liquid_volume = r.number();
+    d.submerged_bubble_volume = r.number();
+    d.pool_volume = r.number();
+    d.old_clear_level = r.number();
+    d.clear_level = r.number();
+    d.old_pool_level = r.number();
+    d.pool_level = r.number();
+    d.clear_level_rate = r.number();
+    d.pool_level_rate = r.number();
+    d.surface_area = r.number();
+    d.overflow_volume = r.number();
+    d.dryout_deficit = r.number();
+    d.configured_level_underflow = r.number();
+    d.configured_level_overflow = r.number();
+    d.volume_closure_residual = r.number();
+    d.normalized_volume_closure_residual = r.number();
+    d.headspace.pressure = r.number();
+    d.headspace.volume = r.number();
+    d.headspace.temperature = r.number();
+    d.headspace.total_moles = r.number();
+    d.nonlinear_iterations = r.signed_int();
+    d.nonlinear_residual = r.number();
+    d.relative_level_change = r.number();
+    d.validity_warning = r.flag();
+    d.generated_gas_moles = r.string_double_map();
+    d.consumed_gas_moles = r.string_double_map();
+    if (r.flag())
+        d.net_source_gas_moles = r.string_double_map();
+    d.dissolved_gas_moles = r.string_double_map();
+    d.submerged_gas_moles = r.string_double_map();
+    d.submerged_population_gas_moles = read_population_map(r);
+    d.escaped_gas_moles_this_step = r.string_double_map();
+    d.other_sink_gas_moles = r.string_double_map();
+    d.headspace_gas_moles = r.string_double_map();
+    d.vented_gas_moles = r.string_double_map();
+    d.gas_closure_by_species = r.string_double_map();
+    d.normalized_gas_closure_by_species = r.string_double_map();
+    d.gas_closure_residual = r.number();
+    d.normalized_gas_closure_residual = r.number();
+    return d;
+}
+
+void write_escape_receipt(IoWriter& w, const Receipt& rec)
+{
+    w.number(rec.count);
+    w.double_vector(rec.moments.moments);
+    w.double_vector(rec.species_moles);
+    w.number(rec.mass_kg);
+    w.number(rec.internal_energy_J);
+    w.number(rec.material_volume_m3);
+    w.vector(rec.physical_momentum);
+    w.vector(rec.drift_momentum);
+    w.number(rec.boundary_pressure_work_J);
+    w.number(rec.exported_enthalpy_J);
+}
+
+Receipt read_escape_receipt(IoReader& r, std::size_t species_count, std::size_t moment_width)
+{
+    Receipt rec{};
+    rec.count = r.number();
+    rec.moments.moments = r.double_vector();
+    rec.species_moles = r.double_vector();
+    require(rec.moments.moments.size() == moment_width && rec.species_moles.size() == species_count,
+        "Vented receiver escape receipt dimensions disagree with family schema.");
+    rec.mass_kg = r.number();
+    rec.internal_energy_J = r.number();
+    rec.material_volume_m3 = r.number();
+    rec.physical_momentum = r.vector();
+    rec.drift_momentum = r.vector();
+    rec.boundary_pressure_work_J = r.number();
+    rec.exported_enthalpy_J = r.number();
+    return rec;
+}
+} // namespace
+
+std::vector<std::byte> ReactingVentedSurface::serialize_state() const
+{
+    require(d_model && d_model->d_headspace && d_receiver, "Vented surface state is incomplete.");
+    require(d_model->d_headspace->mode() == HeadspaceMode::Vented,
+        "Vented surface portable restart requires Vented headspace mode.");
+    IoWriter w;
+    w.number(d_initial_elevation);
+    w.flag(d_model->d_initialized);
+    w.number(d_model->d_initial_pool_level);
+    w.string_double_map(d_model->d_initial_gas_moles);
+    w.string_double_map(d_model->d_committed_escaped_moles);
+    w.word(d_model->d_committed_escape_sums.size());
+    for (const auto& [name, sum] : d_model->d_committed_escape_sums)
+    {
+        w.text(name);
+        w.compensated_sum_long_double(sum);
+    }
+    write_diagnostics(w, d_model->d_diagnostics);
+    const auto& hs = d_model->d_headspace->state();
+    w.number(hs.pressure);
+    w.number(hs.volume);
+    w.number(hs.temperature);
+    w.number(hs.total_moles);
+    w.string_double_map(d_model->d_headspace->ventedMoles());
+
+    w.word(d_receiver->net_source.size());
+    for (const auto& s : d_receiver->net_source)
+        w.compensated_sum_double(s);
+    w.word(d_receiver->families.size());
+    for (const auto& fam : d_receiver->families)
+    {
+        w.flag(fam.has_value());
+        if (!fam)
+            continue;
+        w.word(fam->species.size());
+        w.word(fam->moments.size());
+        write_escape_receipt(w, fam->total);
+        for (const auto& s : fam->species)
+            w.compensated_sum_double(s);
+        for (const auto& m : fam->moments)
+            w.compensated_sum_double(m);
+        w.compensated_sum_double(fam->count);
+        w.compensated_sum_double(fam->mass);
+        w.compensated_sum_double(fam->energy);
+        w.compensated_sum_double(fam->volume);
+        w.compensated_sum_double(fam->pressure_work);
+        w.compensated_sum_double(fam->enthalpy);
+        for (const auto& m : fam->momentum)
+            w.compensated_sum_double(m);
+        for (const auto& d : fam->drift)
+            w.compensated_sum_double(d);
+    }
+    return std::move(w.bytes);
+}
+
+Checkpoint ReactingVentedSurface::prepare_restore_state(std::span<const std::byte> payload) const
+{
+    require(d_model && d_model->d_headspace && d_receiver, "Vented surface receiver is uninitialized.");
+    require(d_model->d_headspace->mode() == HeadspaceMode::Vented,
+        "Vented surface portable restore requires Vented headspace mode.");
+    IoReader r(payload);
+    const double init_elev = r.number();
+    require(init_elev == d_initial_elevation, "Vented surface initial elevation differs from receiver.");
+
+    PlanarFreeSurfaceModel::StateSnapshot snap;
+    snap.d_owner = d_model.get();
+    snap.d_initialized = r.flag();
+    snap.d_initial_pool_level = r.number();
+    snap.d_initial_gas_moles = r.string_double_map();
+    snap.d_committed_escaped_moles = r.string_double_map();
+    const std::size_t sum_count = r.word();
+    require(sum_count <= r.remaining.size() / (5 * coupled_restart_io::word_size),
+        "Invalid vented surface committed escape sum table.");
+    for (std::size_t i = 0; i < sum_count; ++i)
+    {
+        auto name = r.text();
+        auto s = r.compensated_sum_long_double();
+        snap.d_committed_escape_sums.emplace(std::move(name), s);
+    }
+    snap.d_diagnostics = read_diagnostics(r);
+
+    HeadspaceState hs{};
+    hs.pressure = r.number();
+    hs.volume = r.number();
+    hs.temperature = r.number();
+    hs.total_moles = r.number();
+    auto vented_moles = r.string_double_map();
+    auto fresh_headspace = std::make_unique<VentedHeadspaceModel>(d_model->d_headspace->options());
+    fresh_headspace->initialize(snap.d_diagnostics.pool_volume, hs.temperature);
+    fresh_headspace->commit(hs, vented_moles);
+    snap.d_headspace = std::move(fresh_headspace);
+    snap.d_update_generation = d_model->d_update_generation + 1;
+
+    auto receiver = std::make_shared<Receiver>();
+    const std::size_t net_ns = r.word();
+    require(net_ns == d_receiver->net_source.size(), "Vented receiver species layout differs.");
+    receiver->net_source.resize(net_ns);
+    for (auto& s : receiver->net_source)
+        s = r.compensated_sum_double();
+    const std::size_t n_fam = r.word();
+    require(n_fam == d_receiver->families.size(), "Vented receiver family count differs.");
+    receiver->families.resize(n_fam);
+    for (std::size_t a = 0; a < n_fam; ++a)
+    {
+        const bool present = r.flag();
+        require(present == d_receiver->families[a].has_value(), "Vented receiver family presence differs.");
+        if (!present)
+            continue;
+        const std::size_t sp = r.word();
+        const std::size_t mw = r.word();
+        require(sp == d_receiver->families[a]->species.size() && mw == d_receiver->families[a]->moments.size(),
+            "Vented receiver family dimensions differ.");
+        auto& dst = receiver->families[a].emplace(sp, mw);
+        dst.total = read_escape_receipt(r, sp, mw);
+        for (auto& s : dst.species)
+            s = r.compensated_sum_double();
+        for (auto& m : dst.moments)
+            m = r.compensated_sum_double();
+        dst.count = r.compensated_sum_double();
+        dst.mass = r.compensated_sum_double();
+        dst.energy = r.compensated_sum_double();
+        dst.volume = r.compensated_sum_double();
+        dst.pressure_work = r.compensated_sum_double();
+        dst.enthalpy = r.compensated_sum_double();
+        for (auto& m : dst.momentum)
+            m = r.compensated_sum_double();
+        for (auto& d : dst.drift)
+            d = r.compensated_sum_double();
+    }
+    require(r.remaining.empty(), "Trailing bytes in vented surface portable restart state.");
+    return {std::move(snap), std::move(receiver)};
 }
 
 void ReactingVentedSurface::publish(Checkpoint&& candidate) noexcept

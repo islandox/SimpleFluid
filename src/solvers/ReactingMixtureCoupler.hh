@@ -11,9 +11,12 @@
 #include "solvers/MixtureFaceTransport.hh"
 #include "solvers/ThermalStepParticipant.hh"
 #include "utils/export_helper.hh"
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -26,6 +29,10 @@ struct Checkpoint;
 namespace reacting_vessel_thermal_detail
 {
 class ReactingVesselThermal;
+}
+namespace reacting_coupled_restart_detail
+{
+struct SIMPLEFLUID_SOLVERS_LOCAL Access;
 }
 /** One physical energy/transport phase mapped to distinct chemical compartments.
  * Liquid and Dissolved species share one physical liquid phase. For liquid,
@@ -242,11 +249,20 @@ struct MixtureInterphaseEventProvider
     const std::function<std::vector<std::vector<double>>(const MixtureInterphaseContext&)> integrate;
 };
 
+struct VesselThermalPortableSerializer
+{
+    std::string identity;
+    std::uint64_t revision = 1;
+    std::function<std::vector<std::byte>()> serialize;
+    std::function<void(std::span<const std::byte>)> restore;
+};
+
 struct MixtureVesselThermalOptions
 {
     SP<ThermalStepParticipant<DefaultTpetraTypes>> participant;
     std::size_t recipient_phase = 0; ///< Physical phase receiving -Q_f; must be PhaseRole::BulkLiquid.
     double minimum_relaxation = 0.1; ///< Safeguarded lower bound in (0, 1] for stiff boundary damping.
+    std::optional<VesselThermalPortableSerializer> portable_serializer;
 };
 
 struct MixtureVesselThermalDiagnostics
@@ -380,6 +396,10 @@ public:
      * corrector count is zero and the source vectors are empty, alongside the restored flow diagnostics.
      */
     void restore_qbmm_restart(std::span<const std::byte> payload);
+    /** Collectively encode a v14 partition-local coupled multiphysics restart shard. */
+    [[nodiscard]] std::vector<std::byte> serialize_coupled_restart() const;
+    /** Collectively preflight and restore a v14 coupled multiphysics restart shard. */
+    void restore_coupled_restart(std::span<const std::byte> payload);
     /** Migrate a native count-only checkpoint using this controller's force configuration and lease. */
     void restore_qbmm_checkpoint(const LowMachMixtureSolver& previous, const LowMachMixtureSolver::Checkpoint& saved,
         const LowMachMixtureSolver::QbmmInitialization& initialization);
@@ -390,6 +410,7 @@ public:
     [[nodiscard]] LowMachMixtureSolver::QbmmReport qbmm_report(const Trial& trial) const;
 
 private:
+    friend struct reacting_coupled_restart_detail::Access;
     SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::QbmmReport qbmm_report_impl(const Trial* trial) const;
     struct SIMPLEFLUID_SOLVERS_LOCAL Implementation;
     std::unique_ptr<Implementation> d;
