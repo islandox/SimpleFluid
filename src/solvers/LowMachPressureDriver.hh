@@ -26,6 +26,8 @@ public:
     /** Assemble a fresh native operator, solve from zero and publish only validated candidates.
      * With EOS linearization the caller converges physical continuity and nonlinear occupancy,
      * and adds any returned thermodynamic pressure increment to its uniform pressure.
+     * Vented projection holds the ambient gauge and reports the unclosed volume rate for the
+     * free-surface height solve. Its linearized residual includes the reported volume mode.
      * All ranks participate, including owners with empty target and susceptibility spans.
      */
     Result project(const Equation& equation, const Equation::Input& input, const Equation::Mode& mode,

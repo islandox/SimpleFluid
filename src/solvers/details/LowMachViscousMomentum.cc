@@ -21,6 +21,16 @@ using collective_detail::require_uniform_value;
 
 constexpr double roundoff = 64 * std::numeric_limits<double>::epsilon();
 
+bool has_free_tangential_traction(Condition condition)
+{
+    return condition == Condition::Slip || condition == Condition::MovingFreeSurfaceCap;
+}
+
+bool follows_mesh(Condition condition)
+{
+    return condition == Condition::MovingCapNoSlip || condition == Condition::MovingFreeSurfaceCap;
+}
+
 const std::string& patch_name(const Mesh& mesh, LO face)
 {
     return mesh.boundary_batch_name(mesh.boundary_id(face));
@@ -64,9 +74,10 @@ void validate_options(const Mesh& mesh, const Flow::Options& options)
             {
                 const auto condition = patch.condition;
                 const auto velocity = patch.tangential_velocity;
-                if (name.empty() || condition < Condition::Slip || condition > Condition::PrescribedTangentialWall ||
+                if (name.empty() || condition < Condition::Slip || condition > Condition::MovingFreeSurfaceCap ||
                     !std::isfinite(velocity.x) || !std::isfinite(velocity.y) || !std::isfinite(velocity.z) ||
-                    ((condition == Condition::NoSlip || condition == Condition::Slip) && velocity != Vector{}))
+                    ((condition == Condition::NoSlip || has_free_tangential_traction(condition)) &&
+                        velocity != Vector{}))
                     throw std::invalid_argument(
                         "Invalid Low-Mach wall condition or material velocity for patch " + name);
             }
@@ -95,7 +106,7 @@ void validate_options(const Mesh& mesh, const Flow::Options& options)
                             {
                                 local_found = 1;
                                 const auto normal = mesh.face_normal_outward(face, mesh.owner_cell(face));
-                                if (patch.condition == Condition::Slip)
+                                if (has_free_tangential_traction(patch.condition))
                                     (void) normal_axis(normal);
                                 const auto v = patch.tangential_velocity;
                                 const auto scale = std::max({std::abs(v.x), std::abs(v.y), std::abs(v.z)});
@@ -130,12 +141,13 @@ void validate_fixed(const Mesh& mesh, const Flow::Options& options)
         [&]
         {
             for (const auto& [name, patch] : options.wall_momentum.patches)
-                if (patch.condition == Condition::MovingCapNoSlip)
-                    throw std::invalid_argument("MovingCapNoSlip needs prescribed planar ALE on " + name);
+                if (follows_mesh(patch.condition))
+                    throw std::invalid_argument("Moving cap wall conditions require planar ALE on " + name);
         });
 }
 
-void validate_planar(const Mesh& mesh, const Flow::Options& options, size_t axis, double surface, bool moving_cap)
+void validate_planar(
+    const Mesh& mesh, const Flow::Options& options, size_t axis, double surface, bool moving_cap, bool vented)
 {
     if (!enabled(options))
         return;
@@ -152,9 +164,15 @@ void validate_planar(const Mesh& mesh, const Flow::Options& options, size_t axis
                 const bool upper_cap =
                     normal.component(axis) == 1. &&
                     std::abs(center - surface) <= roundoff * std::max(std::abs(center), std::abs(surface));
-                const bool moving =
-                    options.wall_momentum.patches.at(patch_name(mesh, face)).condition == Condition::MovingCapNoSlip;
-                if ((moving && !upper_cap) || (moving_cap && upper_cap && !moving))
+                const auto condition = options.wall_momentum.patches.at(patch_name(mesh, face)).condition;
+                if (vented && ((condition == Condition::MovingFreeSurfaceCap) != upper_cap ||
+                                  condition == Condition::MovingCapNoSlip))
+                    throw std::invalid_argument(
+                        "MovingFreeSurfaceCap must cover the complete vented upper planar cap.");
+                if (!vented && condition == Condition::MovingFreeSurfaceCap)
+                    throw std::invalid_argument("MovingFreeSurfaceCap requires a vented planar surface.");
+                const bool moving = condition == Condition::MovingCapNoSlip;
+                if (!vented && ((moving && !upper_cap) || (moving_cap && upper_cap && !moving)))
                     throw std::invalid_argument("MovingCapNoSlip must cover the moving upper planar cap.");
             }
         });
@@ -186,7 +204,7 @@ WallMomentum::WallMomentum(
                 const auto& patch = options.patches.at(patch_name(*d_mesh, face));
                 const auto normal = d_mesh->face_normal_outward(face, d_mesh->owner_cell(face));
                 const double swept = ale ? ale->face_mesh_fluxes()[f] : 0.;
-                const bool moving = patch.condition == Condition::MovingCapNoSlip;
+                const bool moving = follows_mesh(patch.condition);
                 if (!moving && swept != 0.)
                     throw std::invalid_argument("Stationary Low-Mach wall has nonzero certified swept rate.");
                 auto& wall = d_walls[f];
@@ -196,7 +214,7 @@ WallMomentum::WallMomentum(
                 if (!std::isfinite(wall.velocity.x) || !std::isfinite(wall.velocity.y) ||
                     !std::isfinite(wall.velocity.z))
                     throw std::invalid_argument("Low-Mach material wall velocity is not finite.");
-                if (patch.condition == Condition::Slip)
+                if (has_free_tangential_traction(patch.condition))
                     wall.dirichlet[normal_axis(normal)] = true;
                 else
                     wall.dirichlet.fill(true);

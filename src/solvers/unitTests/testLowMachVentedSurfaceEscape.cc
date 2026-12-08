@@ -1,0 +1,882 @@
+/** Independent vented-column thermodynamics, donor packets, and publication oracles. */
+#include "geometry/mesh/MultiRegionMesh.hh"
+#include "solvers/LowMachEqmom.hh"
+#include "solvers/ReactingMixtureCoupler.hh"
+#include "utils/testing_environment.hh"
+
+#include <Teuchos_CommHelpers.hpp>
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdlib>
+#include <memory>
+#include <numeric>
+#include <optional>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace SimpleFluid::Reacting
+{
+namespace
+{
+const auto environment = testing::AddGlobalTestEnvironment(new utils_test::KokkosEnvironment);
+using Flow = LowMachMixtureSolver;
+using Coupler = ReactingMixtureCoupler;
+using Vector = Flow::Vector;
+using LO = Flow::Pack::local_ordinal_type;
+using Scheme = EqmomTransportScheme;
+constexpr std::size_t solution = 0, vapor = 1;
+constexpr SpeciesId vapor_id = 3;
+constexpr char family_name[] = "surface vapor";
+constexpr char vapor_name[] = "V";
+constexpr char cap[] = "zmax";
+constexpr double ambient = 8., initial_temperature = 2., cv = 2., cp_liquid = 4., energy_reference = -.125;
+constexpr double dt = .125, speed = .125;
+constexpr ThermodynamicBounds bounds{.5, 12., .25, 128.};
+constexpr std::array bubble_counts{.0625, .015625};
+constexpr std::array mean_masses{.5625, 1.5};
+constexpr double seeded_count = bubble_counts[0] + bubble_counts[1];
+constexpr double seeded_kg = bubble_counts[0] * mean_masses[0] + bubble_counts[1] * mean_masses[1];
+
+int ranks()
+{
+    return Tpetra::getDefaultComm()->getSize();
+}
+
+template<class T> T total(const Flow::Mesh& mesh, T local)
+{
+    T sum{};
+    Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, 1, &local, &sum);
+    return sum;
+}
+
+Vector total(const Flow::Mesh& mesh, Vector local)
+{
+    return {total(mesh, local.x), total(mesh, local.y), total(mesh, local.z)};
+}
+
+void near(double actual, double expected, double scale, double tolerance = 2e-9)
+{
+    EXPECT_NEAR(actual, expected, tolerance * std::abs(scale));
+}
+
+void near(Vector actual, Vector expected, double scale, double tolerance = 2e-9)
+{
+    for (std::size_t d = 0; d < 3; ++d)
+        near(actual.component(d), expected.component(d), scale, tolerance);
+}
+
+std::shared_ptr<Flow::Mesh> vessel(ArrReal z, ArrReal x, bool split_cap)
+{
+    const auto n = static_cast<std::size_t>(ranks());
+    const std::size_t horizontal = split_cap && n >= 2 ? 2 : 1;
+    Flow::Mesh::DistributionOptions distribution;
+    distribution.allow_empty_partitions = true;
+    distribution.orthogonal_partitions = std::array<std::size_t, 3>{horizontal, 1, n / horizontal};
+    return std::make_shared<Flow::Mesh>(
+        std::make_shared<Flow::Mesh::Cartesian>(Vec3D<ArrReal>{std::move(x), ArrReal{0., 1.}, std::move(z)}),
+        distribution);
+}
+
+bool is_cap(const Flow::Mesh& mesh, LO face)
+{
+    return mesh.is_geometry_exterior_face(face) && mesh.boundary_batch_name(mesh.boundary_id(face)) == cap;
+}
+
+std::vector<double> accepted_flux(const Flow& flow)
+{
+    std::vector<double> out;
+    for (const auto f : flow.volume_flux().owned_face_ids())
+        out.push_back(flow.volume_flux().owned_value(f));
+    return out;
+}
+
+std::vector<double> cell_volumes(const Flow::Mesh& mesh)
+{
+    std::vector<double> out;
+    for (std::size_t c = 0; c < mesh.num_owned_cells(); ++c)
+        out.push_back(mesh.cell_volume(static_cast<LO>(c)));
+    return out;
+}
+
+struct Configuration
+{
+    double density = 8., expansion = 0., compressibility = 0.;
+    double slip = 0., ordinary_gas_moles = 0.;
+    bool stratified = false, walls = false, supplied_drift = false, capillary = false;
+    std::optional<Scheme> scheme;
+};
+
+struct Vessel
+{
+    const std::shared_ptr<Flow::Mesh> mesh;
+    const double height, area;
+    const Configuration config;
+    std::shared_ptr<const SpeciesCatalog> catalog;
+    std::shared_ptr<const MixtureThermodynamics> liquid, gas;
+    std::shared_ptr<const EqmomPopulationSchema> family;
+    std::shared_ptr<Flow> flow;
+    Flow::Options options;
+    Flow::State initial;
+    Vessel(
+        ArrReal z, ArrReal x, bool split_cap, Configuration configuration = {}, std::shared_ptr<Flow::Mesh> input = {})
+        : mesh(input ? std::move(input) : vessel(z, x, split_cap)), height(z.back()), area(x.back()),
+          config(configuration)
+    {
+        catalog = std::make_shared<const SpeciesCatalog>(std::vector<SpeciesDefinition>{
+            {1, "L", 1., {{"L", 1.}}, {SpeciesPhase::Liquid}}, {2, "H", 1., {{"H", 1.}}, {SpeciesPhase::Liquid}},
+            {vapor_id, vapor_name, 1., {{"V", 1.}},
+                {SpeciesPhase::Dissolved, SpeciesPhase::Dispersed, SpeciesPhase::Resolved}}});
+        gas = make_ideal_gas_mixture(catalog,
+            std::vector<IdealGasCaloricSpecies>(3, {cv, initial_temperature, energy_reference}), bounds,
+            EnergyConvention::IncludesFormationEnergy, 1.);
+        liquid = make_linear_compressible_mixture_liquid(catalog, bounds,
+            [settings = config](std::span<const double> n)
+            {
+                const double rho = settings.stratified ? (n[1] > .5 ? 4. : 2.) : settings.density;
+                return LinearCompressibleMixtureLiquid{initial_temperature, ambient, rho, cp_liquid, settings.expansion,
+                    settings.compressibility, energy_reference, settings.walls ? .04 : 0., 0.};
+            });
+        options.minimum_pressure = 2.;
+        options.maximum_pressure = 32.;
+        options.linear.preconditioner = LinearPreconditioner::None;
+        options.linear.tolerance = 1e-12;
+        options.phase_roles = {{Flow::PhaseRole::BulkLiquid, "pool"},
+            {config.scheme ? Flow::PhaseRole::DispersedGas : Flow::PhaseRole::BulkGas,
+                config.scheme ? family_name : "ordinary gas"}};
+        if (config.scheme)
+        {
+            family = std::make_shared<const EqmomPopulationSchema>(catalog, catalog->fingerprint(), family_name,
+                options.phase_roles[vapor], 1., std::vector<EqmomMassFraction>{{1, 0.}, {2, 0.}, {vapor_id, 1.}},
+                std::vector<EqmomSegmentSpec>{
+                    {.125, 1., EqmomKernelKind::Beta, 2, 4, 0}, {1., 2., EqmomKernelKind::Beta, 2, 4, 1}},
+                EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::FiniteOutletRequired);
+            options.eqmom_families = {nullptr, family};
+            options.eqmom_model.scheme = *config.scheme;
+            options.eqmom_model.use_supplied_drift = config.supplied_drift;
+            if (*config.scheme == Scheme::KineticEuler && !config.supplied_drift)
+                options.eqmom_slip_laws = {nullptr,
+                    std::make_shared<const Flow::EqmomNativeSlipLaw>(Flow::EqmomNativeSlipLaw{"constant axial slip", 1,
+                        catalog->fingerprint(), [drift = config.slip](const EqmomSlipSample&, const EqmomSolverCell&)
+                        { return Vector{0., 0., drift}; }, [](std::size_t, const Vector& a) { return a.norm(); }})};
+            if (config.capillary)
+                options.eqmom_surface_tension_laws = {nullptr,
+                    std::make_shared<const SurfaceTensionLaw>(make_constant_surface_tension_law(
+                        .0625, "escape rejection tension", 1, bounds.minimum_temperature, bounds.maximum_temperature))};
+        }
+        if (config.walls)
+        {
+            options.wall_momentum.policy = Flow::WallMomentumPolicy::PhysicalViscousWalls;
+            options.mixture_dynamic_viscosity = [](auto, auto) { return .04; };
+            for (const auto* name : {"xmin", "xmax", "ymin", "ymax", "zmin", cap})
+                options.wall_momentum.patches[name] = {};
+            options.wall_momentum.patches[cap].condition = Flow::WallVelocityCondition::MovingFreeSurfaceCap;
+        }
+        initial.thermodynamic_pressure = ambient;
+        for (std::size_t c = 0; c < mesh->num_owned_cells(); ++c)
+        {
+            const auto cell = static_cast<LO>(c);
+            const double center = mesh->cell_centroid(cell).z;
+            const double volume = mesh->cell_volume(cell);
+            const bool bottom = center < 1.;
+            const bool top = center > z[z.size() - 2];
+            const double p = config.stratified ? ambient + (bottom ? .5 : .125) : ambient;
+            const double density = config.stratified ? (bottom ? 4. : 2.) : config.density;
+            const double gas_moles =
+                config.scheme ? (top && !config.capillary ? seeded_kg : 0.) : config.ordinary_gas_moles;
+            const double volume_gas = gas_moles * initial_temperature / p;
+            const double liquid_mass = (volume - volume_gas) * density;
+            const double solute = config.scheme ? .0625 : 0.;
+            const double solvent = liquid_mass - solute;
+            auto& state = initial.cells.emplace_back();
+            state.mechanical_pressure = p - ambient;
+            state.phases = {
+                {liquid,
+                    {config.stratified && bottom ? 0. : solvent, config.stratified && bottom ? solvent : 0., solute}, p,
+                    liquid_mass * energy_reference, initial_temperature},
+                {gas, {0., 0., gas_moles}, p, gas_moles * energy_reference, gas_moles > 0. ? initial_temperature : 0.}};
+            if (!config.scheme)
+                continue;
+            const double count = gas_moles > 0. ? seeded_count : 0.;
+            EqmomExpandedMoments moments{std::vector<double>(family->total_moment_width())};
+            if (count > 0.)
+                for (std::size_t bin = 0; bin < bubble_counts.size(); ++bin)
+                {
+                    const auto raw = moments.segment(*family, bin);
+                    for (std::size_t k = 0; k < raw.size(); ++k)
+                        raw[k] = bubble_counts[bin] / (1. + k);
+                }
+            const auto shape = eqmom_pack_moments(*family, count, state.phases[vapor].moles, moments);
+            state.eqmom_shape = {std::nullopt, shape};
+            state.phase_numbers = {std::nullopt, count};
+            const Vector drift{0., 0., top ? config.slip : 0.};
+            if (config.supplied_drift)
+                state.drift_velocity = {Vector{}, drift};
+        }
+    }
+
+    void initialize()
+    {
+        flow = std::make_shared<Flow>(mesh, std::vector{liquid, gas}, options);
+        flow->initialize(initial);
+    }
+
+    MixtureVentedSurfaceOptions surface(bool escaping) const
+    {
+        MixtureVentedSurfaceOptions controls;
+        controls.mesh = mesh;
+        controls.top_boundary = cap;
+        controls.ambient_pressure = ambient;
+        controls.vessel = {.bottom_elevation = 0., .top_elevation = 2 * height, .cross_section_area = area};
+        controls.coupling.minimum_absolute_pressure = 2.;
+        controls.coupling.maximum_absolute_pressure = 32.;
+        controls.escape_eqmom = escaping;
+        return controls;
+    }
+
+    ReactingMixtureOptions reacting(MixtureVentedSurfaceOptions surface_options, double heat = 0.) const
+    {
+        ReactingMixtureOptions controls;
+        controls.mechanism = std::make_shared<const ReactionMechanism>(
+            catalog, std::vector<ReactionDefinition>{}, gas->energy_convention());
+        controls.phases = {
+            {SpeciesPhase::Liquid, {}, {SpeciesPhase::Liquid, SpeciesPhase::Liquid, SpeciesPhase::Dissolved}},
+            {family ? SpeciesPhase::Dispersed : SpeciesPhase::Resolved, family ? family_name : "", {}}};
+        controls.vented_surface = std::make_shared<const MixtureVentedSurfaceOptions>(std::move(surface_options));
+        if (heat != 0.)
+        {
+            controls.source_identity = "vented vessel prescribed heat";
+            controls.source = [heat](const CoupledReactionContext&, double)
+            {
+                ReactionSourceInput source;
+                source.heat.integratedEnergy = heat;
+                return source;
+            };
+        }
+        if (config.stratified)
+            controls.body_acceleration = Vector{0., 0., -.125};
+        return controls;
+    }
+};
+
+class LowMachVentedSurfaceEscape : public testing::Test
+{
+    void SetUp() override
+    {
+        if (const auto* expected = std::getenv("SIMPLEFLUID_VENTED_SURFACE_RANKS"))
+            ASSERT_EQ(ranks(), std::stoi(expected));
+        RecordProperty("actual_mpi_ranks", ranks());
+    }
+};
+
+struct Inventory
+{
+    std::array<double, 3> moles{};
+    double mass = 0., energy = 0., count = 0.;
+    Vector momentum{};
+    std::vector<double> moments;
+};
+
+Inventory inventory(const Vessel& v, const Flow::State& state)
+{
+    Inventory result;
+    if (v.family)
+        result.moments.resize(v.family->total_moment_width());
+    for (const auto& cell : state.cells)
+    {
+        double mass = 0.;
+        for (const auto& phase : cell.phases)
+        {
+            result.energy += phase.internal_energy;
+            for (std::size_t s = 0; s < phase.moles.size(); ++s)
+            {
+                result.moles[s] += phase.moles[s];
+                mass += phase.moles[s]; // Every fixture species has molar mass 1 kg/mol.
+            }
+        }
+        result.mass += mass;
+        result.momentum = result.momentum + cell.velocity * mass;
+        if (!v.family)
+            continue;
+        if (!cell.eqmom_kinetic_drift_momentum.empty() && cell.eqmom_kinetic_drift_momentum[vapor])
+            result.momentum = result.momentum + *cell.eqmom_kinetic_drift_momentum[vapor];
+        const double count = *cell.phase_numbers[vapor];
+        result.count += count;
+        const auto moments = eqmom_unpack_moments(*v.family, count, cell.phases[vapor].moles, *cell.eqmom_shape[vapor]);
+        for (std::size_t k = 0; k < result.moments.size(); ++k)
+            result.moments[k] += moments.moments[k];
+    }
+    for (double& m : result.moles)
+        m = total(*v.mesh, m);
+    for (double& m : result.moments)
+        m = total(*v.mesh, m);
+    result.mass = total(*v.mesh, result.mass);
+    result.energy = total(*v.mesh, result.energy);
+    result.count = total(*v.mesh, result.count);
+    result.momentum = total(*v.mesh, result.momentum);
+    return result;
+}
+
+double receiver_amount(const FreeSurfaceDiagnostics& d)
+{
+    const auto it = d.vented_gas_moles.find(vapor_name);
+    return it == d.vented_gas_moles.end() ? 0. : it->second;
+}
+
+void check_open_budget(const Inventory& before, const Inventory& after, const Coupler::Diagnostics& d,
+    const Flow::EqmomEscapeReceipt* escape = nullptr, double birth_count = 0.,
+    std::span<const double> film_moments = {})
+{
+    const double lost_mass = escape ? escape->mass_kg : 0.;
+    for (std::size_t s = 0; s < before.moles.size(); ++s)
+    {
+        const double lost_moles = escape ? escape->species_moles[s] : 0.;
+        near(after.moles[s] + lost_moles, before.moles[s], before.moles[s]);
+    }
+    near(after.mass + lost_mass, before.mass, before.mass);
+    const double lost_energy = escape ? escape->internal_energy_J : 0.;
+    near(after.energy + lost_energy, before.energy + d.external_heat + d.flow.pressure_work, before.mass * cv);
+    const Vector lost_momentum = escape ? escape->physical_momentum : Vector{};
+    near(after.momentum - before.momentum + lost_momentum,
+        d.flow.external_impulse + d.flow.pressure_impulse + d.flow.wall_viscous_impulse, before.mass);
+    if (!escape)
+        return;
+    near(after.count + escape->count, before.count + birth_count, before.count + birth_count);
+    for (std::size_t k = 0; k < before.moments.size(); ++k)
+    {
+        const double created = film_moments.empty() ? (k < 5 ? birth_count / (1. + k) : 0.) : film_moments[k];
+        near(after.moments[k] + escape->moments.moments[k], before.moments[k] + created, before.count + birth_count);
+    }
+}
+
+void check_surface(const Vessel& v, const Coupler::Trial& trial)
+{
+    ASSERT_TRUE(trial.diagnostics().vented_surface);
+    const auto& control = *trial.diagnostics().vented_surface;
+    ASSERT_TRUE(trial.diagnostics().flow.vented_surface);
+    const auto& flow = *trial.diagnostics().flow.vented_surface;
+    EXPECT_EQ(control.surface.headspace.pressure, ambient);
+    near(control.geometry_elevation, flow.mesh_volume_m3 / v.area, v.height);
+    near(flow.liquid_volume_m3 + flow.gas_volume_m3, flow.mesh_volume_m3, flow.mesh_volume_m3);
+    near(flow.volume_residual_m3, 0., flow.mesh_volume_m3);
+    near(flow.top_pressure_residual_pa, 0., ambient, 2e-11);
+    int faces = 0;
+    for (const auto f : v.flow->volume_flux().owned_face_ids())
+        if (is_cap(*v.mesh, f))
+        {
+            ++faces;
+            const auto& flux = trial.owned_phase_transport()[v.flow->volume_flux().owned_row(f)];
+            EXPECT_EQ(flux.carrier_volume_flux, flux.mesh_volume_flux);
+        }
+    EXPECT_GT(total(*v.mesh, faces), 0);
+}
+
+TEST_F(LowMachVentedSurfaceEscape, SignedHeatingChangesHeightAtFixedAmbientPressure)
+{
+    for (const bool dense : {false, true})
+        for (const double sign : {-1., 1.})
+        {
+            SCOPED_TRACE(testing::Message() << "dense=" << dense << " sign=" << sign);
+            const Configuration settings{.density = dense ? 1024. : 8.,
+                .expansion = 1. / 64.,
+                .compressibility = 1. / 128.,
+                .ordinary_gas_moles = dense ? 0x1p-10 : 0.};
+            Vessel v({0., 1.}, {0., 1., 2.}, true, settings);
+            v.initialize();
+            const double temperature_change = sign * (dense ? 0x1p-17 : .125);
+            const double n_gas = settings.ordinary_gas_moles;
+            const double v_gas = n_gas * initial_temperature / ambient;
+            const double n_liquid = settings.density * (1. - v_gas);
+            // At fixed p, the total enthalpy slope is the sum of the liquid and ideal-gas Cp.
+            const double heat = (n_liquid * cp_liquid + n_gas * (cv + 1.)) * temperature_change;
+            const double predicted_change =
+                (1. - v_gas) * settings.expansion * temperature_change + n_gas * temperature_change / ambient;
+            const double duration = dense ? 0x1p-15 : dt;
+            const auto before = inventory(v, v.flow->state());
+            const auto old_geometry = cell_volumes(*v.mesh);
+            const auto old_flux = accepted_flux(*v.flow);
+            Coupler coupler(v.flow, v.reacting(v.surface(false), heat));
+            const auto trial = coupler.preview(duration);
+            check_surface(v, trial);
+            const auto& surface = *trial.diagnostics().vented_surface;
+            EXPECT_GT((surface.geometry_elevation - v.height) * sign, 0.);
+            near(surface.geometry_elevation, v.height + predicted_change, v.height, 5e-10);
+            EXPECT_GT(surface.height_iterations, 1);
+            EXPECT_EQ(receiver_amount(surface.surface), 0.);
+            for (const auto& cell : trial.state().cells)
+            {
+                near(cell.phases[solution].temperature, initial_temperature + temperature_change, initial_temperature);
+                near(cell.phases[solution].absolute_pressure, ambient, ambient);
+            }
+            near(trial.diagnostics().flow.pressure_work, -ambient * predicted_change * v.area, ambient * v.area);
+            check_open_budget(before, inventory(v, trial.state()), trial.diagnostics());
+            EXPECT_EQ(cell_volumes(*v.mesh), old_geometry);
+            EXPECT_EQ(accepted_flux(*v.flow), old_flux);
+            EXPECT_EQ(v.flow->state().time, 0.);
+            coupler.commit(trial);
+            EXPECT_EQ(v.flow->state().time, duration);
+            EXPECT_EQ(coupler.diagnostics().vented_surface->geometry_elevation, surface.geometry_elevation);
+        }
+}
+
+TEST_F(LowMachVentedSurfaceEscape, StratifiedHydrostaticColumnRetainsTheTopDatum)
+{
+    for (const bool viscous : {false, true})
+    {
+        SCOPED_TRACE(viscous);
+        Vessel v({0., 1., 2.}, {0., 1.}, false, {.stratified = true, .walls = viscous});
+        v.initialize();
+        const auto before = inventory(v, v.flow->state());
+        Coupler coupler(v.flow, v.reacting(v.surface(false)));
+        const auto trial = coupler.preview(dt);
+        check_surface(v, trial);
+        near(trial.diagnostics().vented_surface->geometry_elevation, 2., 2., 2e-11);
+        for (std::size_t c = 0; c < trial.state().cells.size(); ++c)
+        {
+            const auto& cell = trial.state().cells[c];
+            // Integrate two constant densities from the top face. The interface contributes one
+            // metre of rho=2 to the bottom pressure and each cell center adds its own half metre.
+            const bool lower = v.mesh->cell_centroid(static_cast<LO>(c)).z < 1.;
+            const double hydrostatic_offset = lower ? .125 * (2. + .5 * 4.) : .125 * .5 * 2.;
+            near(cell.phases[solution].absolute_pressure, ambient + hydrostatic_offset, ambient, 2e-11);
+            near(cell.velocity, {}, 1., 2e-11);
+        }
+        near(trial.diagnostics().flow.wall_viscous_impulse, {}, 1., 2e-11);
+        check_open_budget(before, inventory(v, trial.state()), trial.diagnostics());
+    }
+}
+
+struct Integrator
+{
+    const char* name;
+    Scheme scheme;
+    bool supplied;
+};
+
+class VentedEscapeIntegrator : public LowMachVentedSurfaceEscape, public testing::WithParamInterface<Integrator>
+{
+};
+
+void check_packet(const EqmomSolverPacket& packet, double fraction, double slip)
+{
+    const double mass = fraction * seeded_kg;
+    ASSERT_EQ(packet.moments.moments.size(), 10u);
+    ASSERT_EQ(packet.species_moles.size(), 3u);
+    for (std::size_t bin = 0; bin < bubble_counts.size(); ++bin)
+        for (std::size_t k = 0; k < 5; ++k)
+        {
+            SCOPED_TRACE(testing::Message() << "bin " << bin << " order " << k);
+            const double expected = bubble_counts[bin] * fraction / (1. + k);
+            near(packet.moments.moments[5 * bin + k], expected, expected, 1e-9);
+        }
+    EXPECT_EQ(packet.species_moles[0], 0.);
+    EXPECT_EQ(packet.species_moles[1], 0.);
+    near(packet.species_moles[2], mass, mass, 1e-9);
+    near(packet.mass_kg, mass, mass, 1e-9);
+    near(packet.internal_energy_J, mass * energy_reference, mass * energy_reference, 1e-9);
+    near(packet.material_volume_m3, mass * initial_temperature / ambient, mass, 1e-9);
+    near(Vector{packet.momentum[0], packet.momentum[1], packet.momentum[2]}, {0., 0., mass * slip}, mass * slip, 1e-9);
+    near(Vector{packet.drift_momentum[0], packet.drift_momentum[1], packet.drift_momentum[2]}, {0., 0., mass * slip},
+        mass * slip, 1e-9);
+}
+
+TEST_P(VentedEscapeIntegrator, FaceAndReceiverUseOnlyOutwardSlipRelativeToTheSweptCap)
+{
+    const auto integrator = GetParam();
+    for (const double slip : {-speed, 0., speed})
+    {
+        SCOPED_TRACE(testing::Message() << "slip=" << slip);
+        Vessel v({0., 1., 2.}, {0., 1., 2.}, true,
+            {.expansion = 1. / 64.,
+                .compressibility = 1. / 128.,
+                .slip = slip,
+                .supplied_drift = integrator.supplied,
+                .scheme = integrator.scheme});
+        v.initialize();
+        // Heating drives the cap up against inward slip. Cooling drives it down against outward
+        // slip. The material escape rate still uses the velocity relative to this moving cap.
+        const double heat = slip < 0. ? .5 : slip > 0. ? -.5 : 0.;
+        Coupler coupler(v.flow, v.reacting(v.surface(true), heat));
+        const auto before = inventory(v, v.flow->state());
+        const auto trial = coupler.preview(dt);
+        check_surface(v, trial);
+        const auto& surface = *trial.diagnostics().vented_surface;
+        if (slip != 0.)
+            EXPECT_LT((surface.geometry_elevation - v.height) * slip, 0.);
+        ASSERT_TRUE(trial.diagnostics().flow.eqmom_escape.at(vapor));
+        const auto& escaped = *trial.diagnostics().flow.eqmom_escape[vapor];
+        const double first_fraction = std::max(0., slip) * dt;
+        const bool kinetic = integrator.scheme == Scheme::KineticEuler;
+        // Initial bubbles occupy only the cap row. Outgoing slip on the lower incidence points into
+        // that row, whose upstream cell is in exact vacuum. Cap-center SSPRK2 stage 2 therefore
+        // starts with the old stock less stage 1's cap debit and uses the trial bulk volume.
+        const double second_fraction = first_fraction * (1. - first_fraction) * v.height / surface.geometry_elevation;
+        const double fraction = kinetic ? first_fraction : .5 * (first_fraction + second_fraction);
+        for (const auto f : v.flow->volume_flux().owned_face_ids())
+            if (is_cap(*v.mesh, f))
+            {
+                const auto& face = trial.owned_phase_transport()[v.flow->volume_flux().owned_row(f)];
+                ASSERT_TRUE(face.eqmom_flux.at(vapor));
+                check_packet(face.eqmom_flux[vapor]->forward, fraction, slip);
+                check_packet(face.eqmom_flux[vapor]->backward, 0., 0.);
+            }
+        const double expected_mass = v.area * fraction * seeded_kg;
+        const double expected_count = v.area * fraction * seeded_count;
+        near(escaped.mass_kg, expected_mass, expected_mass, 1e-9);
+        near(escaped.count, expected_count, expected_count, 1e-9);
+        near(escaped.boundary_pressure_work_J, ambient * escaped.material_volume_m3, expected_mass, 1e-9);
+        near(escaped.exported_enthalpy_J, escaped.internal_energy_J + ambient * escaped.material_volume_m3,
+            expected_mass, 1e-9);
+        near(receiver_amount(surface.surface), expected_mass, expected_mass, 1e-9);
+        EXPECT_EQ(receiver_amount(coupler.diagnostics().vented_surface->surface), 0.);
+        if (slip > 0.)
+        {
+            EXPECT_GT(escaped.count, 0.);
+            EXPECT_LT(escaped.internal_energy_J, 0.);
+        }
+        check_open_budget(before, inventory(v, trial.state()), trial.diagnostics(), &escaped);
+        coupler.commit(trial);
+        EXPECT_EQ(receiver_amount(coupler.diagnostics().vented_surface->surface), receiver_amount(surface.surface));
+        const auto& receiver = *coupler.diagnostics().vented_surface->receiver.at(vapor);
+        EXPECT_EQ(receiver.moments.moments, escaped.moments.moments);
+        EXPECT_EQ(receiver.species_moles, escaped.species_moles);
+        EXPECT_EQ(receiver.physical_momentum, escaped.physical_momentum);
+        for (const auto f : v.flow->volume_flux().owned_face_ids())
+            if (is_cap(*v.mesh, f))
+                EXPECT_EQ(v.flow->volume_flux().owned_value(f),
+                    trial.owned_phase_transport()[v.flow->volume_flux().owned_row(f)].mesh_volume_flux);
+        EXPECT_THROW(coupler.commit(trial), std::exception);
+        EXPECT_EQ(receiver_amount(coupler.diagnostics().vented_surface->surface), receiver_amount(surface.surface));
+    }
+}
+
+INSTANTIATE_TEST_SUITE_P(Integrators, VentedEscapeIntegrator,
+    testing::Values(Integrator{"KineticSamples", Scheme::KineticEuler, false},
+        Integrator{"KineticDrift", Scheme::KineticEuler, true},
+        Integrator{"RealizabilityOnly", Scheme::RealizableLinearSSPRK2, true},
+        Integrator{"TvdMc", Scheme::TvdMc, true}),
+    [](const testing::TestParamInfo<Integrator>& info) { return info.param.name; });
+
+TEST_F(LowMachVentedSurfaceEscape, ActiveBirthAndFilmWithEscapeAndStressFreeViscousCap)
+{
+    constexpr double rate = .0625, film_coefficient = .5, equilibrium = .125;
+    Vessel v({0., 1., 2.}, {0., 1.}, false, {.slip = speed, .walls = true, .scheme = Scheme::KineticEuler});
+    v.initialize();
+    auto controls = v.reacting(v.surface(true));
+    const auto solution_enthalpy = std::make_shared<const PartialMolarEnthalpyLaw>(
+        PartialMolarEnthalpyLaw{{"analytic incompressible pool enthalpy", 1, v.catalog->fingerprint()}, bounds,
+            [](double t, double p, std::span<const double>)
+            {
+                return PartialMolarEnthalpyPoint{
+                    std::vector(3, energy_reference + cp_liquid * (t - initial_temperature) + p / 8.),
+                    std::vector(3, cp_liquid), std::vector(3, .125)};
+            }});
+    controls.eqmom_population = std::make_shared<const MixtureEqmomProvider>(
+        MixtureEqmomProvider{{"dissolved vapor feeds surface emission", 1, v.catalog->fingerprint()},
+            [mesh = v.mesh](const MixtureEqmomContext& context)
+            {
+                EqmomEventBatch events;
+                if (context.accepted_time < 2 * dt)
+                    events.birth_kernels.push_back(make_eqmom_beta_birth_for_mean_mass(context.family, rate,
+                        mean_masses[0], {EqmomBetaBirthWidthBasis::AbsoluteLocal, .5}, EqmomPhaseExchange::Dissolved));
+                else if (mesh->cell_centroid(static_cast<LO>(context.owned_cell)).z < 1.)
+                    events.film = EqmomImplicitFilm{vapor_id, context.phase_volumes[solution],
+                        [](const EqmomSecondaryPoint& point, std::uint32_t)
+                        { return EqmomFilmValues{film_coefficient * point.local_coordinate, 1., equilibrium}; }};
+                return events;
+            },
+            solution_enthalpy});
+    Coupler coupler(v.flow, controls);
+    double vented = 0.;
+    for (int step = 0; step < 3; ++step)
+    {
+        SCOPED_TRACE(step);
+        const auto before = inventory(v, v.flow->state());
+        const auto trial = coupler.preview(dt);
+        check_surface(v, trial);
+        const auto& escaped = *trial.diagnostics().flow.eqmom_escape.at(vapor);
+        EXPECT_GT(escaped.mass_kg, 0.);
+        const auto after = inventory(v, trial.state());
+        const bool film = step == 2;
+        const double count = film ? 0. : total(*v.mesh, static_cast<double>(v.mesh->num_owned_cells())) * rate * dt;
+        near(trial.diagnostics().population_births[vapor], count, count);
+        std::vector<double> changes;
+        if (film)
+        {
+            changes.resize(v.family->total_moment_width());
+            for (std::size_t c = 0; c < trial.state().cells.size(); ++c)
+            {
+                if (v.mesh->cell_centroid(static_cast<LO>(c)).z >= 1.)
+                    continue;
+                const auto& transported = trial.transport_snapshot().cells[c].phases;
+                const auto& final = trial.state().cells[c].phases;
+                EXPECT_GT(final[solution].moles[2], transported[solution].moles[2]);
+                const double liquid_volume =
+                    std::accumulate(transported[solution].moles.begin(), transported[solution].moles.end(), 0.) / 8.;
+                const double delta_mass_per_coordinate =
+                    dt * film_coefficient * (final[solution].moles[2] / liquid_volume - equilibrium);
+                const auto raw = eqmom_unpack_moments(*v.family, *transported[vapor].population_number,
+                    transported[vapor].moles, *transported[vapor].eqmom_shape);
+                for (std::size_t bin = 0; bin < v.family->segments().size(); ++bin)
+                {
+                    const auto& segment = v.family->segments()[bin];
+                    const auto moments = raw.segment(*v.family, bin);
+                    // Film frequency is proportional to local coordinate. Implicit solution concentration
+                    // scales each occupied bin toward its lower cut without changing the count.
+                    const double factor =
+                        1. + delta_mass_per_coordinate / (segment.upper_mass_kg - segment.lower_mass_kg);
+                    EXPECT_TRUE(factor > 0. && factor < 1.);
+                    for (std::size_t k = 1; k < moments.size(); ++k)
+                        changes[v.family->moment_offset(bin) + k] += moments[k] * (std::pow(factor, k) - 1.);
+                }
+            }
+            for (double& change : changes)
+                change = total(*v.mesh, change);
+        }
+        check_open_budget(before, after, trial.diagnostics(), &escaped, count, changes);
+        vented += escaped.species_moles[2];
+        near(receiver_amount(trial.diagnostics().vented_surface->surface), vented, vented);
+        coupler.commit(trial);
+        near(receiver_amount(coupler.diagnostics().vented_surface->surface), vented, vented);
+    }
+}
+
+void check_same(const Flow::State& a, const Flow::State& b, bool revision = true)
+{
+    EXPECT_EQ(a.time, b.time);
+    EXPECT_EQ(a.thermodynamic_pressure, b.thermodynamic_pressure);
+    if (revision)
+        EXPECT_EQ(a.revision, b.revision);
+    ASSERT_EQ(a.cells.size(), b.cells.size());
+    for (std::size_t c = 0; c < a.cells.size(); ++c)
+    {
+        const auto& x = a.cells[c];
+        const auto& y = b.cells[c];
+        EXPECT_EQ(x.velocity, y.velocity);
+        EXPECT_EQ(x.mechanical_pressure, y.mechanical_pressure);
+        EXPECT_EQ(x.phase_numbers, y.phase_numbers);
+        EXPECT_EQ(x.eqmom_shape, y.eqmom_shape);
+        EXPECT_EQ(x.eqmom_kinetic_drift_momentum, y.eqmom_kinetic_drift_momentum);
+        for (std::size_t j = 0; j < x.phases.size(); ++j)
+        {
+            EXPECT_EQ(x.phases[j].moles, y.phases[j].moles);
+            EXPECT_EQ(x.phases[j].internal_energy, y.phases[j].internal_energy);
+            EXPECT_EQ(x.phases[j].temperature, y.phases[j].temperature);
+            EXPECT_EQ(x.phases[j].absolute_pressure, y.phases[j].absolute_pressure);
+        }
+    }
+}
+
+TEST_F(LowMachVentedSurfaceEscape, InvalidCapAndIncompatibleEscapeRejectCollectively)
+{
+    Vessel v({0., 1., 2.}, {0., 1., 2.}, true, {.slip = speed, .scheme = Scheme::KineticEuler});
+    v.initialize();
+    const auto origin = v.flow->state();
+    const auto geometry = cell_volumes(*v.mesh);
+    const auto flux = accepted_flux(*v.flow);
+    const auto epoch = v.mesh->geometry_epoch();
+    const auto rejects = [&](ReactingMixtureOptions options)
+    {
+        EXPECT_THROW({ Coupler rejected(v.flow, std::move(options)); }, std::exception);
+        check_same(v.flow->state(), origin);
+        EXPECT_EQ(cell_volumes(*v.mesh), geometry);
+        EXPECT_EQ(v.mesh->geometry_epoch(), epoch);
+        EXPECT_EQ(accepted_flux(*v.flow), flux);
+    };
+    for (const auto* name : {"absent", "zmin", "xmax"})
+    {
+        SCOPED_TRACE(name);
+        auto invalid = v.surface(true);
+        invalid.top_boundary = name;
+        rejects(v.reacting(std::move(invalid)));
+    }
+    {
+        using namespace Meshes;
+        const auto topology = std::make_shared<const RectilinearTopology>(std::make_shared<const OrthoMeshTopo>(
+            1, 1, 2, false, false, false, OrthoMeshTopo::BoundaryNames{"xmin", "xmax", "ymin", "ymax", "zmin", cap}));
+        const auto block = [&](std::string name, ArrReal x)
+        {
+            return CartesianRegion(std::move(name), topology,
+                std::make_shared<const RectilinearGeometry>(Vec3D<ArrReal>{std::move(x), {0., 1.}, {0., 1., 2.}}));
+        };
+        auto geometry = std::make_shared<MultiRegionMesh>(
+            std::vector<MultiRegionMesh::Region>{block("left", {0., 1.}), block("right", {1., 2.})},
+            std::vector<MultiRegionMesh::Interface>{StructuredPatchInterface{{0, 1}, {1, 0}}});
+        auto mesh =
+            std::make_shared<Flow::Mesh>(geometry, Flow::Mesh::DistributionOptions{.allow_empty_partitions = true});
+        Vessel partial({0., 1., 2.}, {0., 1., 2.}, true, {}, std::move(mesh));
+        partial.initialize();
+        const auto saved = partial.flow->state();
+        const auto old_epoch = partial.mesh->geometry_epoch();
+        auto invalid = partial.surface(false);
+        invalid.top_boundary = "left/zmax";
+        try
+        {
+            Coupler rejected(partial.flow, partial.reacting(std::move(invalid)));
+            ADD_FAILURE() << "A named patch covering half the upper cap was admitted.";
+        }
+        catch (const std::exception& error)
+        {
+            const std::string message = error.what();
+            EXPECT_TRUE(message.contains("must be the complete outward upper cap") ||
+                        message.contains("EQMOM planar escape cap failed on another rank"))
+                << message;
+        }
+        check_same(partial.flow->state(), saved);
+        EXPECT_EQ(partial.mesh->geometry_epoch(), old_epoch);
+    }
+    {
+        auto invalid = v.surface(true);
+        invalid.vessel.cross_section_area *= .5;
+        rejects(v.reacting(std::move(invalid)));
+    }
+    {
+        auto invalid = v.surface(true);
+        invalid.ambient_pressure = 0.;
+        rejects(v.reacting(std::move(invalid)));
+    }
+    {
+        auto conflicting = v.reacting(v.surface(true));
+        conflicting.planar_motion = std::make_shared<const MixturePlanarMotionProvider>(MixturePlanarMotionProvider{
+            v.mesh, {}, "conflicting prescribed cap", 1, [](double, double) { return 2.; }});
+        rejects(std::move(conflicting));
+    }
+    for (const bool capillary : {false, true})
+    {
+        SCOPED_TRACE(capillary);
+        Vessel unsupported({0., 1., 2.}, {0., 1.}, false,
+            {.slip = speed,
+                .capillary = capillary,
+                .scheme = capillary ? Scheme::KineticEuler : Scheme::NativeImplicit});
+        unsupported.initialize();
+        const auto saved = unsupported.flow->state();
+        const auto old_epoch = unsupported.mesh->geometry_epoch();
+        const auto invalid = unsupported.reacting(unsupported.surface(true));
+        EXPECT_THROW({ Coupler rejected(unsupported.flow, invalid); }, std::exception);
+        check_same(unsupported.flow->state(), saved);
+        EXPECT_EQ(unsupported.mesh->geometry_epoch(), old_epoch);
+    }
+}
+
+void check_same_surface(const MixtureVentedSurfaceDiagnostics& a, const MixtureVentedSurfaceDiagnostics& b)
+{
+    EXPECT_EQ(a.geometry_elevation, b.geometry_elevation);
+    EXPECT_EQ(a.surface.time, b.surface.time);
+    EXPECT_EQ(a.surface.pool_level, b.surface.pool_level);
+    EXPECT_EQ(a.surface.clear_level, b.surface.clear_level);
+    EXPECT_EQ(a.surface.headspace.pressure, b.surface.headspace.pressure);
+    EXPECT_EQ(a.surface.submerged_gas_moles, b.surface.submerged_gas_moles);
+    EXPECT_EQ(a.surface.escaped_gas_moles_this_step, b.surface.escaped_gas_moles_this_step);
+    EXPECT_EQ(a.surface.vented_gas_moles, b.surface.vented_gas_moles);
+    ASSERT_EQ(a.receiver.size(), b.receiver.size());
+    for (std::size_t family = 0; family < a.receiver.size(); ++family)
+    {
+        const auto& x = a.receiver[family];
+        const auto& y = b.receiver[family];
+        ASSERT_EQ(x.has_value(), y.has_value());
+        if (x)
+        {
+            EXPECT_EQ(x->count, y->count);
+            EXPECT_EQ(x->moments.moments, y->moments.moments);
+            EXPECT_EQ(x->species_moles, y->species_moles);
+            EXPECT_EQ(x->internal_energy_J, y->internal_energy_J);
+            EXPECT_EQ(x->material_volume_m3, y->material_volume_m3);
+            EXPECT_EQ(x->physical_momentum, y->physical_momentum);
+            EXPECT_EQ(x->drift_momentum, y->drift_momentum);
+            EXPECT_EQ(x->boundary_pressure_work_J, y->boundary_pressure_work_J);
+            EXPECT_EQ(x->exported_enthalpy_J, y->exported_enthalpy_J);
+        }
+    }
+}
+
+TEST_F(LowMachVentedSurfaceEscape, RetainedPreviewSurvivesRankLocalFailureAfterReceiverPreview)
+{
+    for (const bool split_cap : {true, false})
+    {
+        SCOPED_TRACE(split_cap);
+        const ArrReal x = split_cap ? ArrReal{0., 1., 2.} : ArrReal{0., 1.};
+        const Configuration mode{.slip = speed, .scheme = Scheme::KineticEuler};
+        Vessel v({0., 1., 2.}, x, split_cap, mode);
+        Vessel control({0., 1., 2.}, x, split_cap, mode);
+        v.initialize();
+        control.initialize();
+        const auto& comm = *v.mesh->owned_cell_map()->getComm();
+        const int local_cap =
+            std::ranges::any_of(v.flow->volume_flux().owned_face_ids(), [&](LO f) { return is_cap(*v.mesh, f); });
+        const int cap_owners = total(*v.mesh, local_cap);
+        const int empty_owners = total(*v.mesh, static_cast<int>(v.mesh->num_owned_cells() == 0));
+        const int occupied_without_cap = total(*v.mesh, static_cast<int>(v.mesh->num_owned_cells() != 0 && !local_cap));
+        if (ranks() == 4)
+        {
+            EXPECT_EQ(cap_owners, split_cap ? 2 : 1);
+            EXPECT_EQ(empty_owners, split_cap ? 0 : 2);
+            EXPECT_EQ(occupied_without_cap, split_cap ? 2 : 1);
+        }
+        RecordProperty(split_cap ? "split_cap_owners" : "empty_partition_cap_owners", cap_owners);
+        RecordProperty(split_cap ? "split_cap_empty_owners" : "empty_partition_owners", empty_owners);
+        bool reject = false;
+        int failures = 0;
+        auto surface = v.surface(true);
+        surface.validate_preview = [&](const MixtureVentedSurfaceDiagnostics& candidate)
+        {
+            EXPECT_GT(receiver_amount(candidate.surface), 0.);
+            if (reject && comm.getRank() == comm.getSize() - 1)
+            {
+                ++failures;
+                throw std::runtime_error("Injected local rejection after immutable vent receiver preview");
+            }
+        };
+        Coupler tested(v.flow, v.reacting(std::move(surface)));
+        Coupler uninterrupted(control.flow, control.reacting(control.surface(true)));
+        const auto old_flow = v.flow->state();
+        const auto old_surface = *tested.diagnostics().vented_surface;
+        const auto old_flux = accepted_flux(*v.flow);
+        const auto old_volumes = cell_volumes(*v.mesh);
+        const auto old_epoch = v.mesh->geometry_epoch();
+        const auto initial_checkpoint = tested.checkpoint();
+        const auto retained = tested.preview(dt);
+        const auto unchanged = [&]
+        {
+            check_same(v.flow->state(), old_flow);
+            check_same_surface(*tested.diagnostics().vented_surface, old_surface);
+            EXPECT_EQ(v.mesh->geometry_epoch(), old_epoch);
+            EXPECT_EQ(cell_volumes(*v.mesh), old_volumes);
+            EXPECT_EQ(accepted_flux(*v.flow), old_flux);
+        };
+        unchanged();
+        reject = true;
+        EXPECT_THROW((void) tested.preview(dt), std::exception);
+        EXPECT_EQ(total(*v.mesh, failures), 1);
+        unchanged();
+        uninterrupted.commit(uninterrupted.preview(dt));
+        tested.commit(retained);
+        const auto exact = [&]
+        {
+            check_same(v.flow->state(), control.flow->state(), false);
+            check_same_surface(*tested.diagnostics().vented_surface, *uninterrupted.diagnostics().vented_surface);
+            EXPECT_EQ(cell_volumes(*v.mesh), cell_volumes(*control.mesh));
+            EXPECT_EQ(accepted_flux(*v.flow), accepted_flux(*control.flow));
+        };
+        exact();
+        const auto next_checkpoint = tested.checkpoint();
+        reject = false;
+        uninterrupted.commit(uninterrupted.preview(dt));
+        tested.commit(tested.preview(dt));
+        exact();
+        tested.restore(next_checkpoint);
+        tested.commit(tested.preview(dt));
+        exact();
+        tested.restore(initial_checkpoint);
+        check_same(v.flow->state(), old_flow, false);
+        check_same_surface(*tested.diagnostics().vented_surface, old_surface);
+        EXPECT_EQ(cell_volumes(*v.mesh), old_volumes);
+        EXPECT_EQ(accepted_flux(*v.flow), old_flux);
+    }
+}
+} // namespace
+} // namespace SimpleFluid::Reacting

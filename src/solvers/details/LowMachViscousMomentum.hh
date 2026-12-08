@@ -30,7 +30,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline bool enabled(const Flow::Options& options) noex
 SIMPLEFLUID_SOLVERS_LOCAL void validate_options(const Mesh& mesh, const Flow::Options& options);
 SIMPLEFLUID_SOLVERS_LOCAL void validate_fixed(const Mesh& mesh, const Flow::Options& options);
 SIMPLEFLUID_SOLVERS_LOCAL void validate_planar(
-    const Mesh& mesh, const Flow::Options& options, size_t axis, double surface, bool moving_cap);
+    const Mesh& mesh, const Flow::Options& options, size_t axis, double surface, bool moving_cap, bool vented = false);
 
 struct SIMPLEFLUID_SOLVERS_LOCAL WallLedger
 {

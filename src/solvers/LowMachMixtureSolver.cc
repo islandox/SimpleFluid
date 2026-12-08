@@ -27,6 +27,7 @@
 #include "solvers/details/LowMachQbmmTransport.hh"
 #include "solvers/details/LowMachSourceStage.hh"
 #include "solvers/details/LowMachTransportConsistency.hh"
+#include "solvers/details/LowMachVentedSurface.hh"
 #include "solvers/details/LowMachViscousMomentum.hh"
 #include "utils/CompensatedSum.hh"
 #include <Teuchos_CommHelpers.hpp>
@@ -2186,7 +2187,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
     std::shared_ptr<const SourceStageProvider> provider, const ControllerLease* controller,
     const FVM::ALEControlVolumeState* ale, bool coherent_qbmm,
     const qbmm_linear_detail::PlanarTransportGeometry* explicit_geometry,
-    std::span<const eqmom_transport_detail::EqmomPlanarFaceGeometry> eqmom_old_faces)
+    std::span<const eqmom_transport_detail::EqmomPlanarFaceGeometry> eqmom_old_faces,
+    const vented_detail::Boundary* vented)
 {
     std::vector<CellSources> sources;
     const auto& mesh = *d->mesh;
@@ -2197,7 +2199,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
     const bool linear = uses_qbmm_linear_transport(d->options.qbmm_model);
     const bool explicit_family = kinetic || linear;
     const bool anchored_transport =
-        explicit_family || (has_eqmom && d->options.eqmom_model.scheme != EqmomTransportScheme::NativeImplicit);
+        vented || explicit_family ||
+        (has_eqmom && d->options.eqmom_model.scheme != EqmomTransportScheme::NativeImplicit);
     const auto force = provider ? provider->body_acceleration : std::nullopt;
     const bool forced_explicit_family = explicit_family && force.has_value();
     const bool pool_conversion = bool(d->options.qbmm_bulk_gas_pool);
@@ -2446,6 +2449,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
         for (int iteration = 0; iteration < d->options.maximum_correctors; ++iteration)
         {
             trial = accepted;
+            if (vented)
+                vented_detail::anchor_pressure(mesh, *vented, d->rho, d->mechanical_pressure, force.value_or(Vector{}));
             std::vector<fourier_thermal_detail::Stage> fourier_thermal_stages;
             result = {};
             result.family_transport = d->options.qbmm_model.family_transport;
@@ -2518,7 +2523,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                 local_energy_transport = transported.local_energy_transport_magnitude;
             }
             auto eqmom_faces = eqmom_native_detail::transport(d->options, d->eos, accepted, trial, d->trial_flux, dt,
-                ale, eqmom_old_faces, old_volumes, adv_volumes, result, local_energy_transport);
+                ale, eqmom_old_faces, old_volumes, adv_volumes, result, local_energy_transport,
+                vented && vented->escape_eqmom ? std::optional(vented->cap_faces) : std::nullopt);
             for (size_t a = 0; a < np; ++a)
             {
                 if ((explicit_family && d->is_qbmm_bound(a)) || eqmom_native_detail::bound(d->options, a))
@@ -3264,7 +3270,9 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
             Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MIN, 1, &local_upper, &upper);
             check(std::isfinite(lower) && std::isfinite(upper) && lower <= upper,
                 "Low-Mach phases have no common supplied pressure interval.");
-            double p0 = std::clamp(thermodynamic_guess.thermodynamic_pressure, lower, upper);
+            double p0 = vented ? vented->ambient_pressure
+                               : std::clamp(thermodynamic_guess.thermodynamic_pressure, lower, upper);
+            check(!vented || (p0 >= lower && p0 <= upper), "Ambient top pressure is outside the trial EOS domain.");
             double last_feasible_pressure = p0;
             bool have_feasible_pressure = false;
             bool saw_positive = false, saw_negative = false;
@@ -3430,6 +3438,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                 throw CaloricDomainUnresolved(
                     "Initial caloric domain unresolved within the bounded seed-search budget.");
             };
+            double vented_volume_ratio = 1.;
             for (int pressure_iteration = 0;; ++pressure_iteration)
             {
                 double local_volume = 0, local_derivative = 0;
@@ -3468,6 +3477,13 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                     &local_outside_caloric_range, &outside_caloric_range);
                 if (outside_caloric_range)
                 {
+                    if (vented)
+                        collective_detail::collective_local_validation(mesh, "Vented ambient caloric state",
+                            [&]
+                            {
+                                if (local_caloric_error)
+                                    std::rethrow_exception(local_caloric_error);
+                            });
                     if (!have_feasible_pressure)
                     {
                         p0 = discover_seed(local_caloric_error);
@@ -3483,7 +3499,16 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                 }
                 last_feasible_pressure = p0;
                 have_feasible_pressure = true;
-                const double residual = d->sum(local_volume) - domain_volume;
+                const double total_volume = d->sum(local_volume);
+                const double residual = total_volume - domain_volume;
+                if (vented)
+                {
+                    auto& surface = result.vented_surface.emplace();
+                    surface.mesh_volume_m3 = domain_volume;
+                    surface.volume_residual_m3 = residual;
+                    vented_volume_ratio = total_volume / domain_volume;
+                    break;
+                }
                 if (std::abs(residual) <= std::min(d->options.volume_relative_tolerance * domain_volume,
                                               0.1 * d->options.continuity_tolerance * dt))
                     break;
@@ -3695,7 +3720,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                                   std::isfinite(receipt.pressure_rounding_flux) &&
                                   std::isfinite(receipt.material_volume_flux) && receipt.theta >= 0,
                             "Phase mass/material flux packet overflow.");
-                        d->mass_flux.set_owned_value(face, mass_flux);
+                        // Cap material leaves with the frozen donor momentum, assembled below as an impulse.
+                        d->mass_flux.set_owned_value(face, vented && vented->cap(face) ? 0. : mass_flux);
                         receipt.momentum_mass_flux = mass_flux;
                         material_pressure_rate.set_owned_value(face, pressure_input);
                         carrier_fraction.set_owned_value(face, receipt.theta);
@@ -3703,7 +3729,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                         {
                             check(std::isfinite(drift_flux.component(component)),
                                 "Phase physical drift-momentum flux overflow.");
-                            drift_momentum[component]->set_owned_value(face, drift_flux.component(component));
+                            drift_momentum[component]->set_owned_value(
+                                face, vented && vented->cap(face) ? 0. : drift_flux.component(component));
                         }
                         receipt.drift_momentum_flux = drift_flux;
                     }
@@ -3725,6 +3752,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
             }
             double occupancy = 0, local_work = 0, local_roundoff = 0, local_work_magnitude = 0,
                    local_pressure_operands = 0, local_raw_roundoff = 0;
+            double compatible_occupancy = 0.;
+            NativeSum local_liquid_volume, local_gas_volume;
             NativeSum local_eqmom_reservoir_energy;
             collective_detail::collective_local_validation(mesh, "Low-Mach EOS transport candidate",
                 [&]
@@ -3766,6 +3795,15 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                                 target[c] += storage + FVM::cell_flux_balance(mesh, theta_mesh_correction, cell);
                         }
                         occupancy = std::max(occupancy, std::abs(thermal[c].volume - volume) / volume);
+                        if (vented)
+                        {
+                            compatible_occupancy = std::max(compatible_occupancy,
+                                std::abs(std::fma(-vented_volume_ratio, volume, thermal[c].volume)) / volume);
+                            for (size_t a = 0; a < np; ++a)
+                                (d->options.phase_roles[a].role == PhaseRole::BulkLiquid ? local_liquid_volume
+                                                                                         : local_gas_volume) +=
+                                    thermal[c].volumes[a];
+                        }
                         local_work += thermal[c].work;
                         local_work_magnitude += thermal[c].work_magnitude;
                         local_pressure_operands += thermal[c].pressure_operands;
@@ -3796,6 +3834,14 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                 });
             d->rho.sync_ghosts();
             d->mu.sync_ghosts();
+            if (vented)
+            {
+                auto& surface = *result.vented_surface;
+                surface.liquid_volume_m3 = d->sum(local_liquid_volume.value());
+                surface.gas_volume_m3 = d->sum(local_gas_volume.value());
+                surface.top_pressure_residual_pa = std::abs(vented_detail::top_pressure_offset(
+                    mesh, *vented, d->rho, d->mechanical_pressure, force.value_or(Vector{})));
+            }
             result.pressure_work = d->sum(local_work);
             if (sectional_thermal)
                 result.eqmom_reservoir_energy = d->sum(local_eqmom_reservoir_energy.value());
@@ -3889,6 +3935,10 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                     for (size_t axis = 0; axis < impulse.size(); ++axis)
                         add_product(impulse[axis], cross_force.component(axis), dt);
                 }
+                if (vented && vented->escape_eqmom)
+                    for (const auto face : mesh.faces(cell))
+                        if (vented->cap(face))
+                            vented_detail::add_escape_impulse(last_phase_transport[face], impulse);
                 const double volume = trial_volume(cell);
                 const double storage = volume * dt;
                 Vector force_density{};
@@ -4032,8 +4082,10 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                     return Pressure::MaterialALE{material, *ale};
                 return material;
             }();
-            const auto projected = d->pressure_driver->project(*d->pressure,
-                {d->rho, dt, target, predictor, cell_gradient}, pressure_mode,
+            Pressure::Input pressure_input{d->rho, dt, target, predictor, cell_gradient};
+            if (vented)
+                pressure_input.vented_cap = Pressure::VentedCap{vented->cap_faces.first(mesh.num_owned_faces())};
+            const auto projected = d->pressure_driver->project(*d->pressure, pressure_input, pressure_mode,
                 {d->trial_flux, d->mechanical_pressure, d->u}, d->options.linear, d->options.continuity_tolerance);
             trial.thermodynamic_pressure += projected.thermodynamic_pressure_increment;
             check(std::isfinite(trial.thermodynamic_pressure), "Uniform pressure gauge increment overflow.");
@@ -4041,6 +4093,13 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
             result.pressure_linear_rhs_norm_floor = projected.linear_rhs_norm_floor;
             result.maximum_continuity_residual = projected.maximum_continuity_residual;
             result.maximum_occupancy_error = d->maximum(occupancy);
+            if (vented)
+            {
+                result.vented_surface->compatible_continuity_residual =
+                    projected.maximum_compatible_continuity_residual;
+                result.vented_surface->physical_continuity_scale = projected.continuity_scale;
+                compatible_occupancy = d->maximum(compatible_occupancy);
+            }
             double flux_change = 0, smallest_volume = std::numeric_limits<double>::infinity();
             collective_detail::collective_local_validation(mesh, "Projected carrier velocity and pressure impulse",
                 [&]
@@ -4121,10 +4180,13 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                 result.pool_conversion = std::move(conversion.totals);
             }
             const bool physical_convergence =
-                result.maximum_occupancy_error <= d->options.volume_relative_tolerance &&
+                (vented ? compatible_occupancy : result.maximum_occupancy_error) <=
+                    d->options.volume_relative_tolerance &&
                 flux_change <= d->options.volume_relative_tolerance &&
-                result.maximum_continuity_residual <=
+                (vented ? projected.maximum_compatible_continuity_residual : result.maximum_continuity_residual) <=
                     d->options.continuity_tolerance * std::max(1.0, projected.continuity_scale) &&
+                (!vented || result.vented_surface->top_pressure_residual_pa <=
+                                d->options.volume_relative_tolerance * vented->ambient_pressure) &&
                 result.maximum_thermal_residual <= 1 && result.maximum_conditioned_thermal_residual <= 1 &&
                 (!provider || (iteration >= 1 && result.maximum_source_residual <= 1 &&
                                   result.maximum_transport_residual <= 1 && result.maximum_shape_source_residual <= 1));
@@ -4229,6 +4291,9 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                 d->trial_flux.sync_ghosts();
             }
         }
+        const auto escaped = vented ? vented_detail::accumulate_escape(
+                                          mesh, d->options, *vented, last_phase_transport, result.eqmom_escape)
+                                    : vented_detail::EscapeTotals{};
         double old_mass = 0, new_mass = 0, external_mass = 0;
         detail::CompensatedSum<double> old_energy, new_energy, external_energy;
         detail::CompensatedSum<double> caloric_storage_scale, caloric_source_scale, energy_operand_scale;
@@ -4345,12 +4410,12 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                 }
             });
         const double old_mass_global = d->sum(old_mass), new_mass_global = d->sum(new_mass);
-        result.mass_error = new_mass_global - old_mass_global - d->sum(external_mass);
+        result.mass_error = new_mass_global - old_mass_global - d->sum(external_mass) + escaped.mass;
         const double energy_global = d->sum(static_cast<double>(old_energy.value()));
         const double new_energy_global = d->sum(static_cast<double>(new_energy.value()));
         result.internal_energy_error = new_energy_global - energy_global -
                                        d->sum(static_cast<double>(external_energy.value())) - result.pressure_work -
-                                       result.empty_phase_energy_roundoff;
+                                       result.empty_phase_energy_roundoff + escaped.energy;
         check(std::abs(result.mass_error) <=
                   d->options.conservation_relative_tolerance * std::max(old_mass_global, new_mass_global),
             "Low-Mach physical mass budget failed.");
@@ -4359,7 +4424,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
             caloric_transport_magnitude + phase_work_magnitude;
         const double operands = d->sum(static_cast<double>(energy_operand_scale.value())) +
                                 energy_transport_operand_magnitude + phase_work_magnitude +
-                                std::abs(result.empty_phase_energy_roundoff);
+                                std::abs(result.empty_phase_energy_roundoff) + std::abs(escaped.energy);
         const double ranks = mesh.owned_cell_map()->getComm()->getSize();
         result.internal_energy_roundoff_bound = (64 + 2 * ranks) * std::numeric_limits<double>::epsilon() * operands +
                                                 result.conditioned_raw_energy_roundoff_bound;
@@ -4398,7 +4463,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                         "Low-Mach physical QBMM shape/source budget failed.");
             }
         eqmom_native_detail::validate_moment_budget(
-            mesh, d->options, accepted, trial, eqmom_sources.get(), result.eqmom_beta_projection);
+            mesh, d->options, accepted, trial, eqmom_sources.get(), result.eqmom_beta_projection, result.eqmom_escape);
         for (size_t a = 0; a < np; ++a)
             if (d->options.phase_roles[a].role == PhaseRole::DispersedGas)
             {
@@ -4428,22 +4493,28 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                 const double before = d->sum(static_cast<double>(old_count.value())),
                              after = d->sum(static_cast<double>(new_count.value())),
                              change = d->sum(static_cast<double>(count_source.value()));
-                const double error = d->sum(static_cast<double>(signed_residual.value()));
+                const double escaped_count =
+                    !result.eqmom_escape.empty() && result.eqmom_escape[a] ? result.eqmom_escape[a]->count : 0.;
+                NativeSum count_error;
+                count_error += d->sum(static_cast<double>(signed_residual.value()));
+                count_error += escaped_count;
+                const double error = count_error.value();
                 check(std::isfinite(before) && std::isfinite(after) && std::isfinite(change) && std::isfinite(error),
                     "Global population number budget overflow.");
                 result.population_number_errors[a] = error;
-                check(std::abs(error) <=
-                          d->options.conservation_relative_tolerance * std::max({before, after, std::abs(change)}),
+                check(std::abs(error) <= d->options.conservation_relative_tolerance *
+                                             std::max({before, after, std::abs(change), escaped_count}),
                     "Low-Mach physical population number budget failed.");
             }
         for (size_t s = 0; s < ns; ++s)
         {
             const double old_n = d->sum(old_species[s]), new_n = d->sum(new_species[s]),
                          delta = d->sum(source_species[s]);
-            result.species_errors[s] = new_n - old_n - delta;
+            const double escaped_moles = escaped.moles.empty() ? 0. : escaped.moles[s];
+            result.species_errors[s] = new_n - old_n - delta + escaped_moles;
             check(std::abs(result.species_errors[s]) <=
                       d->options.conservation_relative_tolerance *
-                          std::max({old_n, new_n, std::abs(delta), std::numeric_limits<double>::min()}),
+                          std::max({old_n, new_n, std::abs(delta), escaped_moles, std::numeric_limits<double>::min()}),
                 "Low-Mach physical species budget failed.");
         }
         // Narrow once at the interface to the collective momentum ledger.
@@ -4489,13 +4560,15 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                 result.impulse_parts->body.component(axis) = budget[12 + axis];
                 result.impulse_parts->other.component(axis) = budget[15 + axis];
             }
-            result.momentum_error.component(axis) = budget[axis];
+            const double escape_impulse = escaped.momentum.component(axis);
+            result.momentum_error.component(axis) = budget[axis] + escape_impulse;
             result.external_impulse.component(axis) = budget[3 + axis];
             result.pressure_impulse.component(axis) = budget[6 + axis];
             result.wall_viscous_impulse.component(axis) = budget[18 + axis];
             const double scale = std::max({std::abs(budget[3 + axis]), std::abs(budget[6 + axis]), budget[9 + axis],
-                budget[21 + axis], std::numeric_limits<double>::min()});
-            check(std::isfinite(scale) && std::abs(budget[axis]) <= d->options.conservation_relative_tolerance * scale,
+                budget[21 + axis], std::abs(escape_impulse), std::numeric_limits<double>::min()});
+            check(std::isfinite(scale) && std::abs(result.momentum_error.component(axis)) <=
+                                              d->options.conservation_relative_tolerance * scale,
                 "Low-Mach physical momentum budget failed.");
         }
         trial.time += dt;

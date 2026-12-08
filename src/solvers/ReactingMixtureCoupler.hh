@@ -5,6 +5,7 @@
 #include "MoM/EqmomPopulationEvents.hh"
 #include "MoM/QbmmPopulationEvents.hh"
 #include "equations/BubblePopulationKinetics.hh"
+#include "equations/PlanarFreeSurfaceClosure.hh"
 #include "equations/ReactionMechanism.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 #include "solvers/MixtureFaceTransport.hh"
@@ -17,6 +18,10 @@
 
 namespace SimpleFluid::Reacting
 {
+namespace reacting_surface_detail
+{
+struct Checkpoint;
+}
 /** One physical energy/transport phase mapped to distinct chemical compartments.
  * Liquid and Dissolved species share one physical liquid phase. For liquid,
  * species_phases explicitly chooses the inventory for each catalog entry.
@@ -186,6 +191,32 @@ struct MixturePlanarMotionProvider
     const std::function<double(double accepted_time, double time_step)> target_surface;
 };
 
+/** Vented free-surface closure and accepted or candidate receiver inventory. */
+struct MixtureVentedSurfaceDiagnostics
+{
+    FreeSurfaceDiagnostics surface;
+    int height_iterations = 0;
+    double geometry_elevation = 0;                                                 ///< Exact staged cap elevation [m].
+    std::vector<std::optional<LowMachMixtureSolver::EqmomEscapeReceipt>> receiver; ///< Cumulative, EOS-indexed.
+};
+
+/** Immutable vented surface configuration. The vessel top bounds the allowed surface elevation. */
+struct MixtureVentedSurfaceOptions
+{
+    std::shared_ptr<LowMachMixtureSolver::Mesh> mesh; ///< The exact mutable mesh bound to the flow solver.
+    PlanarALEMeshMotionOptions motion;
+    std::string top_boundary;
+    double ambient_pressure = 101325.; ///< [Pa absolute]
+    FreeSurfaceVesselOptions vessel;
+    FreeSurfaceCouplingOptions coupling;
+    double level_absolute_tolerance = 1e-10; ///< [m]
+    double level_relative_tolerance = 1e-10;
+    int maximum_height_iterations = 20;
+    bool escape_eqmom = false; ///< Enable outward escape for all bound sectional EQMOM families.
+    /** Optional MPI-free validation of the converged surface and receiver candidate. May reject a preview. */
+    std::function<void(const MixtureVentedSurfaceDiagnostics&)> validate_preview;
+};
+
 /** Kinetics-only local input. Configured slots/laws are immutable; callback returns amounts only. */
 struct MixtureInterphaseContext
 {
@@ -247,6 +278,7 @@ struct ReactingMixtureOptions
     std::shared_ptr<const MixtureEqmomProvider> eqmom_population;
     std::optional<EqmomSubstepControls> eqmom_substep_controls; ///< Disengaged uses a single source step.
     bool eqmom_retain_substep_schedule = true; ///< Reuse the verified partition within the current preview.
+    std::shared_ptr<const MixtureVentedSurfaceOptions> vented_surface; ///< Exclusive with prescribed planar motion.
 };
 
 class SIMPLEFLUID_SOLVERS_EXPORT ReactingMixtureCoupler
@@ -264,6 +296,7 @@ public:
         LowMachMixtureSolver::Diagnostics flow;
         std::size_t maximum_qbmm_source_substeps = 0;
         std::size_t qbmm_source_substep_retries = 0;
+        std::optional<MixtureVentedSurfaceDiagnostics> vented_surface;
     };
     class Trial
     {
@@ -292,6 +325,7 @@ public:
         const ReactingMixtureCoupler* owner = nullptr;
         LowMachMixtureSolver::Checkpoint flow;
         Diagnostics diagnostics;
+        std::shared_ptr<const reacting_surface_detail::Checkpoint> vented_surface;
     };
 
     /** Retains shared ownership and exclusively leases advancement of an initialized solver.

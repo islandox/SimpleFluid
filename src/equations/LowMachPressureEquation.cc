@@ -10,6 +10,7 @@
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <sstream>
 #include <stdexcept>
 
@@ -78,7 +79,10 @@ LowMachPressureEquation::Closure LowMachPressureEquation::close(
     const Input& input, const Mode& mode, double tolerance) const
 {
     using LO = Pack::local_ordinal_type;
+    using GO = Pack::global_ordinal_type;
     const auto& mesh = *d->mesh;
+    const auto map = mesh.owned_cell_map();
+    const auto& vented = input.vented_cap;
     const auto& rho = input.density;
     const auto& predictor = input.predictor_carrier_flux;
     const double dt = input.time_step;
@@ -117,7 +121,8 @@ LowMachPressureEquation::Closure LowMachPressureEquation::close(
 
     collective_detail::require_uniform_value(mesh, dt, "Low-Mach projection time step");
     collective_detail::require_uniform_value(mesh, tolerance, "Low-Mach continuity tolerance");
-    collective_detail::require_uniform_value(mesh, int(mode.index()), "Low-Mach pressure projection mode");
+    collective_detail::require_uniform_value(
+        mesh, 2 * int(mode.index()) + int(vented.has_value()), "Low-Mach pressure projection mode and vented cap");
     collective_detail::require_uniform_value(mesh, int(input.cell_gradient), "Low-Mach cell pressure-gradient policy");
     if (ale)
         ale->validate(mesh, dt); // Collective geometry seam, never inside a local callback fence.
@@ -126,9 +131,12 @@ LowMachPressureEquation::Closure LowMachPressureEquation::close(
     closed.equation = this;
     closed.material = fraction != nullptr;
     closed.anchored = reference != nullptr;
+    closed.vented = vented.has_value();
     closed.cell_gradient = input.cell_gradient;
     int local_zero_weight = 0;
     double local_susceptibility = 0;
+    GO local_cap_gauge = std::numeric_limits<GO>::max();
+    SimpleFluid::detail::CompensatedSum<double> local_cap_area, local_volume;
     collective_detail::collective_local_validation(mesh, "Low-Mach pressure inputs and face laws",
         [&]
         {
@@ -150,6 +158,18 @@ LowMachPressureEquation::Closure LowMachPressureEquation::close(
                 EquationValidation::require_mesh_match(mesh, *slip_or_anchor, "LowMachPressureEquation");
                 if (closed.anchored)
                     EquationValidation::require_mesh_match(mesh, *reference, "LowMachPressureEquation");
+            }
+            if (vented)
+            {
+                if (!std::holds_alternative<AnchoredMaterialALE>(mode) ||
+                    vented->cap_faces.size() != mesh.num_owned_faces())
+                    throw std::invalid_argument(
+                        "Vented projection requires a relative ALE anchor and owned-face cap mask.");
+                closed.cap_weights.resize(nc);
+                const auto volumes = ale->new_cell_volumes().first(nc);
+                closed.volume_weights.assign(volumes.begin(), volumes.end());
+                for (const double volume : volumes)
+                    local_volume += volume;
             }
 
             closed.target.assign(target.begin(), target.end());
@@ -190,6 +210,20 @@ LowMachPressureEquation::Closure LowMachPressureEquation::close(
                 auto& law = closed.faces[f];
                 const bool wall = mesh.is_geometry_exterior_face(face);
                 const double wall_flux = wall && ale ? ale->face_mesh_fluxes()[f] : 0.;
+                const bool face_owned = f < mesh.num_owned_faces();
+                const bool cap = vented && face_owned && vented->cap_faces[f] != 0;
+                if (cap)
+                {
+                    if (!wall || vented->cap_faces[f] != 1 || !owned(mesh.owner_cell(face)))
+                        throw std::invalid_argument("Vented cap mask must mark owned exterior faces.");
+                    const LO owner = mesh.owner_cell(face);
+                    const double area = mesh.face_area(face);
+                    if (!std::isfinite(area) || area <= 0)
+                        throw std::invalid_argument("Vented cap face area must be positive and finite.");
+                    local_cap_area += area;
+                    closed.cap_weights[owner] += area;
+                    local_cap_gauge = std::min(local_cap_gauge, map->getGlobalElement(owner));
+                }
                 if (closed.material)
                 {
                     law.fraction = fraction->local_value(face);
@@ -199,20 +233,26 @@ LowMachPressureEquation::Closure LowMachPressureEquation::close(
                     if (!std::isfinite(law.fraction) || law.fraction < 0 || !std::isfinite(law.rate) ||
                         !std::isfinite(law.reference) || (!closed.anchored && law.fraction == 0 && law.rate != 0))
                         throw std::invalid_argument("Material face fraction or flux data is invalid.");
-                    if (wall && (law.rate != 0 || (closed.anchored && law.reference != wall_flux)))
+                    if (cap && (law.rate < 0 || law.reference != wall_flux))
+                        throw std::invalid_argument(
+                            "Vented cap requires a nonnegative escape rate and sweep-matched reference carrier flux.");
+                    if (wall && !cap && (!vented || face_owned) &&
+                        (law.rate != 0 || (closed.anchored && law.reference != wall_flux)))
                         throw std::invalid_argument(
                             "Closed material projection requires zero boundary slip/anchor and wall-matched "
                             "absolute reference flux.");
                 }
 
-                if (f < mesh.num_owned_faces())
+                if (face_owned)
                 {
                     law.predictor = predictor.local_value(face);
                     if (!std::isfinite(law.predictor))
                         throw std::invalid_argument("Nonfinite predictor volume flux.");
                     if (wall && law.predictor != wall_flux)
                         throw std::invalid_argument(
-                            "Closed projection boundary absolute flux must equal its prescribed wall swept rate.");
+                            "Projection boundary absolute carrier flux must equal its prescribed wall swept rate.");
+                    if (vented && wall && !cap && wall_flux != 0.)
+                        throw std::invalid_argument("Vented projection requires stationary side and bottom walls.");
                 }
                 if (wall)
                     continue;
@@ -240,7 +280,6 @@ LowMachPressureEquation::Closure LowMachPressureEquation::close(
             }
         });
 
-    const auto map = mesh.owned_cell_map();
     const auto& comm = *map->getComm();
     double global_susceptibility = 0;
     Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, 1, &local_susceptibility, &global_susceptibility);
@@ -248,6 +287,20 @@ LowMachPressureEquation::Closure LowMachPressureEquation::close(
         throw std::invalid_argument("Global EOS susceptibility sum overflow.");
     closed.reactive = global_susceptibility > 0;
     closed.gauge = map->getMinAllGlobalIndex();
+    if (vented)
+    {
+        const double local[] = {local_cap_area.value(), local_volume.value()};
+        double totals[2]{};
+        Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, 2, local, totals);
+        Teuchos::reduceAll(comm, Teuchos::REDUCE_MIN, 1, &local_cap_gauge, &closed.gauge);
+        if (!std::isfinite(totals[0]) || totals[0] <= 0 || !std::isfinite(totals[1]) || totals[1] <= 0)
+            throw std::invalid_argument(
+                "Vented projection requires finite positive global cap area and domain volume.");
+        for (auto& area : closed.cap_weights)
+            area /= totals[0];
+        for (auto& volume : closed.volume_weights)
+            volume /= totals[1];
+    }
     int global_zero_weight = 0;
     Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &local_zero_weight, &global_zero_weight);
     if (global_zero_weight)
@@ -305,7 +358,7 @@ LowMachPressureEquation::Closure LowMachPressureEquation::close(
     closed.continuity_limit = tolerance * std::max(1.0, residuals.continuity_scale);
     if (!std::isfinite(closed.continuity_limit))
         throw std::invalid_argument("Low-Mach physical continuity limit is not finitely representable.");
-    if (std::abs(residuals.global_compatibility_residual) > closed.continuity_limit)
+    if (!vented && std::abs(residuals.global_compatibility_residual) > closed.continuity_limit)
     {
         std::ostringstream message;
         message.precision(17);
@@ -375,28 +428,55 @@ LowMachPressureEquation::Candidate LowMachPressureEquation::recover_candidate(
     Candidate result;
     result.residuals = closed.residuals;
     auto& residuals = result.residuals;
-    double local_maximum = 0, local_linearized_maximum = 0;
+    double local_maximum = 0, local_compatible_maximum = 0, local_linearized_maximum = 0;
+    double local_correction_scale = 0;
+    SimpleFluid::detail::CompensatedSum<double> local_cap_correction;
     collective_detail::collective_local_validation(mesh, "Low-Mach pressure residuals",
         [&]
         {
             for (size_t c = 0; c < mesh.num_owned_cells(); ++c)
             {
                 const auto cell = static_cast<LO>(c);
+                const double increment = correction.local_value(cell);
                 const double physical = FVM::cell_flux_balance(mesh, continuity_candidate, cell) - closed.target[c];
-                const double linearized =
-                    physical + (closed.reactive ? closed.eos_diagonal[c] * correction.local_value(cell) : 0);
-                if (!std::isfinite(physical) || !std::isfinite(linearized))
+                const double compatible =
+                    closed.vented ? std::fma(residuals.vented_volume_rate_defect, closed.volume_weights[c], physical)
+                                  : physical;
+                const double linearized = compatible + (closed.reactive ? closed.eos_diagonal[c] * increment : 0);
+                if (!std::isfinite(physical) || !std::isfinite(compatible) || !std::isfinite(linearized))
                     throw std::invalid_argument("Projected continuity residual is nonfinite.");
                 local_maximum = std::max(local_maximum, std::abs(physical));
+                local_compatible_maximum = std::max(local_compatible_maximum, std::abs(compatible));
                 local_linearized_maximum = std::max(local_linearized_maximum, std::abs(linearized));
+                if (closed.vented)
+                {
+                    if (!std::isfinite(increment))
+                        throw std::invalid_argument("Vented pressure correction is nonfinite.");
+                    local_cap_correction += closed.cap_weights[c] * increment;
+                    local_correction_scale = std::max(local_correction_scale, std::abs(increment));
+                }
             }
         });
     Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &local_maximum, &residuals.maximum_continuity_residual);
+    residuals.maximum_compatible_continuity_residual = residuals.maximum_continuity_residual;
+    if (closed.vented)
+    {
+        const double cap_correction = local_cap_correction.value();
+        double global_cap_correction = 0, global_correction_scale = 0;
+        Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, 1, &cap_correction, &global_cap_correction);
+        Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &local_correction_scale, &global_correction_scale);
+        Teuchos::reduceAll(
+            comm, Teuchos::REDUCE_MAX, 1, &local_compatible_maximum, &residuals.maximum_compatible_continuity_residual);
+        if (!std::isfinite(global_cap_correction) ||
+            std::abs(global_cap_correction) >
+                256 * std::numeric_limits<double>::epsilon() * std::max(1., global_correction_scale))
+            throw std::runtime_error("Vented pressure correction fails the top pressure datum gate.");
+    }
     Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &local_linearized_maximum,
         &residuals.maximum_linearized_continuity_residual);
     if (residuals.maximum_linearized_continuity_residual > closed.continuity_limit)
         throw std::runtime_error("Low-Mach pressure correction fails its linearized continuity residual gate.");
-    if (!closed.reactive && residuals.maximum_continuity_residual > closed.continuity_limit)
+    if (!closed.reactive && residuals.maximum_compatible_continuity_residual > closed.continuity_limit)
         throw std::runtime_error("Low-Mach pressure correction fails physical continuity residual gate.");
 
     if (closed.cell_gradient == CellPressureGradient::Interior)
@@ -424,7 +504,7 @@ LowMachPressureEquation::Candidate LowMachPressureEquation::recover_candidate(
                         throw std::invalid_argument("Projected velocity is nonfinite.");
             }
         });
-    if (closed.reactive)
+    if (closed.reactive && !closed.vented)
     {
         double local_gauge = 0;
         for (size_t c = 0; c < mesh.num_owned_cells(); ++c)

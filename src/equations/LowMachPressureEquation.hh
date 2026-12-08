@@ -6,6 +6,7 @@
 #include "geometry/MeshHandle.hh"
 #include "utils/export_helper.hh"
 #include <memory>
+#include <optional>
 #include <span>
 #include <variant>
 #include <vector>
@@ -33,6 +34,16 @@ public:
         Interior            ///< Neighbor pressure differences, including at body-forced walls.
     };
 
+    /** Upper cap of an AnchoredMaterialALE projection at a fixed ambient datum.
+     * The relative material anchor is the nonnegative escape rate on marked faces.
+     * All exterior carrier rates remain fixed at the certified sweep. The cap-area
+     * mean of the pressure correction in the adjacent cells is zero.
+     */
+    struct VentedCap
+    {
+        std::span<const unsigned char> cap_faces; ///< Binary mask in owned face order.
+    };
+
     struct Input
     {
         const ScalarField& density; ///< Actual mixture density with synchronized ghosts.
@@ -40,6 +51,7 @@ public:
         std::span<const double> integrated_volume_target; ///< Owned cell order, m3/s.
         const FaceField& predictor_carrier_flux; ///< Absolute, owner-oriented m3/s.
         CellPressureGradient cell_gradient = CellPressureGradient::HomogeneousNeumann;
+        std::optional<VentedCap> vented_cap = std::nullopt;
     };
 
     struct Closed {};
@@ -78,6 +90,7 @@ public:
         KineticMaterial material;
         const FVM::ALEControlVolumeState& ale;
     };
+
     using Mode = std::variant<Closed, ClosedWithEos, Material, KineticMaterial, MaterialALE, AnchoredMaterialALE>;
 
     struct State
@@ -94,6 +107,8 @@ public:
         double maximum_linearized_continuity_residual = 0; ///< Includes chi*delta_p/dt, integrated m3/s.
         double continuity_scale = 0; ///< Original physical normalization, before EOS linearization.
         double thermodynamic_pressure_increment = 0; ///< Removed uniform mechanical gauge; add this to p0.
+        double vented_volume_rate_defect = 0;        ///< Trial-wide volume mode left to the height iteration, m3/s.
+        double maximum_compatible_continuity_residual = 0; ///< Physical residual with the vented volume mode removed.
     };
 
     /** Synchronous projection closure with frozen canonical face laws and physical right-hand side. */
@@ -120,6 +135,7 @@ public:
         bool material;
         bool anchored;
         bool reactive;
+        bool vented;
         Pack::global_ordinal_type gauge;
         CellPressureGradient cell_gradient;
         double continuity_limit;
@@ -129,6 +145,8 @@ public:
         std::vector<double> continuity_rhs;
         std::vector<double> eos_diagonal;
         std::vector<double> velocity_mobility;
+        std::vector<double> cap_weights;
+        std::vector<double> volume_weights;
     };
 
     struct RecoveryScratch
@@ -153,7 +171,8 @@ public:
 
     /** Freeze mobilities dt*harmonic(1/rho)*A/d and the selected material law.
      * Fixed walls prescribe zero absolute carrier rate. Active ALE walls prescribe the swept rate;
-     * both require zero slip or relative anchor. Positive total chi fixes the uniform pressure mode.
+     * closed walls require zero slip or relative anchor. A vented cap fixes the gauge and may
+     * carry outward dispersed material. In closed mode positive total chi fixes the uniform pressure mode.
      * If any internal material mobility vanishes, every cell must have positive chi.
      */
     Closure close(const Input& input, const Mode& mode, double continuity_tolerance) const;

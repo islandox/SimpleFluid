@@ -303,15 +303,17 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<unsigned char> select_escape_cap(const Eqm
             for (std::size_t f = 0; f < selected.size(); ++f)
             {
                 const auto face = static_cast<LO>(f);
-                if (!mesh.is_boundary_face(face))
+                const bool tagged = mesh.is_boundary_face(face);
+                const bool exterior = mesh.is_geometry_exterior_face(face);
+                if (!tagged && !exterior)
                     continue;
-                const bool named = mesh.boundary_batch_name(mesh.boundary_id(face)) == boundary;
+                const bool named = tagged && mesh.boundary_batch_name(mesh.boundary_id(face)) == boundary;
                 const auto area = mesh.face_area_vector(face);
                 const double axial = area.component(axis);
                 const double tangential = std::hypot(area.component((axis + 1) % 3), area.component((axis + 2) % 3));
                 const double elevation = mesh.face_centroid(face).component(axis);
                 const double elevation_scale = std::max(std::abs(elevation), std::abs(surface));
-                const bool upper = mesh.is_geometry_exterior_face(face) && std::isfinite(axial) && axial > 0. &&
+                const bool upper = exterior && std::isfinite(axial) && axial > 0. &&
                                    tangential <= 64 * epsilon * axial && std::isfinite(elevation) &&
                                    std::abs(elevation - surface) <= 64 * epsilon * elevation_scale;
                 require(named == upper, "EQMOM escape boundary must be the complete outward upper cap of the motion.");

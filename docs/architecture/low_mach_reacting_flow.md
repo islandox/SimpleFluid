@@ -47,6 +47,24 @@ the wall impulse separately from pressure and external forcing. Viscous work
 is a mechanical diagnostic and the EOS energy ledger retains its existing
 pressure-work term. See the [viscous wall and planar ALE contract](low_mach_viscous_wall_ale.md).
 
+## Vented Planar Surface
+
+`ReactingMixtureOptions::vented_surface` binds a constant-area vessel and
+ambient pressure to the reacting controller. Each trial fixes the uniform
+pressure at ambient and anchors the mechanical datum with the top-cell
+hydrostatic half-cell offset. The pressure solve retains the caloric diagonal
+and exposes the trial-wide volume defect to the elevation iteration. The
+accepted height satisfies EOS occupancy, continuity, and the vessel model's
+level closure.
+
+The carrier follows the swept cap. `MovingFreeSurfaceCap` imposes that
+normal velocity with zero tangential viscous traction. Capillary-free explicit
+sectional families can carry bubbles outward through the cap. The flow
+accounts for escaped internal energy and physical momentum in its open-domain
+budgets. The controller credits the vent receiver on commit, and an
+in-memory checkpoint captures the receiver with the accepted flow and
+geometry. See the [vented surface contract](low_mach_vented_surface_escape.md).
+
 ## Conservative Transport Consistency
 
 Transport is performed componentwise to ensure mass and inventory conservation.

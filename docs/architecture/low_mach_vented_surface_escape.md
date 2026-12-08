@@ -1,0 +1,144 @@
+# Low-Mach Vented Planar Free Surface and Top-Surface Bubble Escape Contract (Phase 3)
+
+This document specifies the Phase 3 architectural contract for integrating a **vented ambient-pressure moving planar free surface** and **one-way outward top-surface bubble escape** into the native `SimpleFluid::Reacting::LowMachMixtureSolver` and `SimpleFluid::Reacting::ReactingMixtureCoupler` main timestep loop.
+
+It builds on Phase 1 ([low_mach_viscous_wall_ale.md](low_mach_viscous_wall_ale.md)) and Phase 2 ([low_mach_eqmom_integration.md](low_mach_eqmom_integration.md)), and precedes Phase 4 (`ThermalStepParticipant` / `VesselThermal`), Phase 5 (on-demand variable-density SST / SST-SAS), and Phase 6 (combined qualification and coupled v14 restart).
+
+## 1. Scope and Explicit Non-Goals
+
+### In Scope (Phase 3)
+
+- Constant-area orthogonal planar geometry (Cartesian X/Y/Z and orthogonal axial Z vessels) with a vented ambient-pressure moving upper free surface owned and iterated by `ReactingMixtureCoupler` (reusing `VesselVolumeMap`, `PlanarFreeSurfaceClosure`, and `PlanarFreeSurfaceModel`).
+- Liquid-impermeable, stress-free moving upper interface: carrier absolute flux at the top cap matches the certified swept rate $\phi_c^{\mathrm{abs}} = w_f$ (zero relative liquid/carrier outflow), tangential viscous traction vanishes on the cap, and side/bottom boundaries remain closed walls (`LegacyInviscidSlip` or Phase 1 `PhysicalViscousWalls`).
+- Coupled surface elevation $h$ and top-anchored absolute pressure closure: ambient pressure $p_h$ pins the physical top-cap pressure datum while elevation $h$ closes the global EOS volume balance $R_V(h) = \sum_c W_{\mathrm{EOS},c} - V_{\mathrm{mesh}}(h) = 0$ without shifting uniform $p_0$ to mask a wrong height.
+- One-way outward top-surface bubble escape across the complete named upper cap for bound capillary-free sectional EQMOM families using `KineticEuler` (sample slip or supplied drift) and `RealizableLinearSSPRK2` / `TvdMc` (supplied drift), with exact zero escape for zero or inward relative motion.
+- Complete extensive escape receipts (count, every active segment raw moment $M_0..M_4$, species moles, physical kg, signed internal energy, transported material volume, and physical + drift momentum), exact open-cap conservation ledgers, and single-credit vent receiver accounting on `commit`.
+- Full atomic `preview` / `commit` / rollback, multi-preview retention, and in-memory `Checkpoint` support across `LowMachMixtureSolver`, `PlanarALEMeshMotion`, `PlanarFreeSurfaceModel`, and the vent receiver ledger (including ranks with zero cap faces and empty cell owners).
+
+### Explicitly Deferred (Gated Until Later Phases)
+
+- Capillary bubble escape (collectively rejected for any escaping sectional family with active surface tension until an explicit intact-bubble vs. surface-energy-collapse outlet energy convention is approved).
+- `NativeImplicit` top-surface escape (collectively rejected in Phase 3; only `KineticEuler` and `RealizableLinearSSPRK2` / `TvdMc` with admitted drift are enabled for cap escape).
+- Closed finite pressurized headspace (non-ambient headspace pressure EOS) and general carrier inflow/outflow pressure outlets.
+- `ThermalStepParticipant` / `VesselThermal` exterior wall heat coupling (Phase 4).
+- Turbulence models SST / SST-SAS (Phase 5).
+- Coupled v14 portable restart (Phase 6; standalone EQMOM v13 escape/restart and discrete QBMM restart remain unchanged and independently valid).
+
+## 2. Ownership and Configuration Contract
+
+### Ownership Split
+
+- **`ReactingMixtureCoupler`** owns the vented free-surface controller: `PlanarALEMeshMotion` lease, `PlanarFreeSurfaceModel` (backed by constant-area `VesselVolumeMap` and vented ambient `HeadspaceModel`), outer elevation iteration $h^{(k)}$, and cumulative vent receiver ledgers/histories.
+- **`LowMachMixtureSolver`** owns conservative transport, cap escape packet extraction during sectional EQMOM transport, top-anchored absolute pressure / caloric EOS recovery, momentum + viscous wall traction, vented-cap pressure projection, and per-trial conservation verification.
+
+### Configuration (`ReactingMixtureOptions` & `LowMachMixtureSolver::Options`)
+
+- On `LowMachMixtureSolver::Options::WallMomentumOptions`:
+  - The `WallVelocityCondition::MovingFreeSurfaceCap` patch uses the certified sweep for its normal velocity $u_{w,n} = w_f / A_f^{\mathrm{trial}}$ and imposes zero tangential viscous traction.
+  - Under `PhysicalViscousWalls`, side and bottom walls remain closed (`NoSlip` or `Slip`) while the complete upper cap uses the stress-free moving surface condition. Under `LegacyInviscidSlip`, all boundaries retain zero viscous shear and $\phi_c^{\mathrm{abs}} = w_f$ on the moving cap.
+- `ReactingMixtureOptions::vented_surface` binds the opt-in `MixtureVentedSurfaceOptions` and is mutually exclusive with prescribed `planar_motion`. The options supply the solver's mutable `mesh`, planar `motion` options, complete `top_boundary`, and positive `ambient_pressure` in Pa. `vessel` declares the constant cross section and its allowed elevation interval. `coupling` and the level tolerances govern convergence within `maximum_height_iterations`.
+- `MixtureVentedSurfaceOptions::escape_eqmom` enables all bound sectional families after verifying capillary-free transport with an admitted drift configuration. The optional MPI-free `validate_preview` hook sees the converged height and receiver candidate before any accepted update, and may reject it collectively.
+- **Collective preflight validation** (all ranks, including ranks with zero cap faces or zero owned cells):
+  - Reject partial, misnamed, missing, or non-positive-axis-facing top caps via complete-cap geometry validation (`select_escape_cap` semantics: every owned exterior face matching the cap plane must belong to `top_boundary`, and globally at least one cap face must exist).
+  - Reject capillary-bound escaping families, `NativeImplicit` escaping families, non-constant-area or non-orthogonal meshes, invalid ambient pressure $p_h \le 0$, or conflicting prescribed `planar_motion` + vented surface options before mutating any state.
+
+## 3. Vented Top-Anchored Pressure and Height Closure
+
+### Avoiding False Surface Convergence
+
+In closed mode, `LowMachMixtureSolver` adjusts the uniform scalar $p_0$ so $\sum_c W_{\mathrm{EOS},c}(p_0 + \pi_c) = V_{\mathrm{mesh}}$, which would hide an incorrect trial height $h^{(k)}$ by shifting $p_0$ away from the ambient vent pressure $p_h$.
+
+In vented mode:
+
+1. **Physical Top Pressure Datum**:
+   - The scalar pressure datum on the moving free-surface plane equals ambient pressure $p_h$. The discrete gauge uses the area-weighted top-face pressure extrapolated from the adjacent cell centers. The reported top datum residual measures this gauge directly.
+   - When uniform `body_acceleration` $\mathbf{g}$ is active along the motion axis, the top-row cell center lies at half-cell distance $\delta_{\mathrm{top}} = (\mathbf{x}_{f,\mathrm{top}} - \mathbf{x}_{c,\mathrm{top}}) \cdot \mathbf{n}_{\mathrm{top}} > 0$ below the cap, so the hydrostatic top-cell absolute pressure is $p_c = p_h - \rho_c \mathbf{g} \cdot (\mathbf{x}_{f,\mathrm{top}} - \mathbf{x}_{c,\mathrm{top}})$. Pinning the mechanical pressure datum on the top cap (not shifting $p_0$ freely) preserves exact stationary hydrostatic balance ($\mathbf{u} = \mathbf{0}$, $h = \text{const}$) for a stratified column under gravity!
+2. **Typed Vented-Cap Mode in `LowMachPressureEquation` / `LowMachPressureDriver`**:
+   - Keep all existing closed-mode checks (`Closed`, `ClosedWithEos`, `Material`, `KineticMaterial`, `MaterialALE`, `AnchoredMaterialALE`) strictly intact.
+   - The optional `LowMachPressureEquation::Input::vented_cap` supplies the `VentedCap` mask in owned-face order with the existing `AnchoredMaterialALE` mode. The vented boundary preserves the following conditions:
+     - Enforces liquid/carrier impermeability at the moving cap: $\phi_c^{\mathrm{abs}} = w_f$ (zero relative carrier flux across the cap; carrier flux on cap faces is NOT altered by the pressure correction).
+     - Admits a frozen nonnegative outward boundary material rate $W_{\mathrm{esc},f} / \Delta t \ge 0$ (from escaping dispersed bubble packets) on cap faces in the continuity balance, while still enforcing zero boundary slip/anchor on all closed side/bottom walls!
+     - Preserves the caloric diagonal $\chi_c / \Delta t$ and normalized true-residual convergence checks so dense liquid + small gas inventory + small $\Delta t$ remains unconditionally well-conditioned.
+     - Holds the ambient pressure gauge. The inner pressure solve removes the compatible part of the continuity residual while retaining the global volume mode for the height iteration. The accepted trial satisfies the physical local residuals and the true global volume mismatch $R_V(h^{(k)}) = \sum_c W_{\mathrm{EOS},c} - V_{\mathrm{mesh}}(h^{(k)})$.
+3. **Outer Elevation Iteration in `ReactingMixtureCoupler`**:
+   - Given trial height $h^{(k)}$:
+     1. Stage planar geometry from the accepted frame (`motion.begin_trial(h^{(k)}, dt)`), certifying $V_c^n$, $V_c^{n+1}(h^{(k)})$, and swept face rates $w_f(h^{(k)})$ satisfying discrete GCL.
+     2. Run the inner vented `LowMachMixtureSolver` trial (transport with cap escape -> sources -> EOS caloric recovery at top-anchored pressure -> momentum + viscous walls -> vented pressure projection) to obtain converged inner flow fields, escaped cap packets, total submerged EOS volume $W_{\mathrm{EOS}}(h^{(k)})$, and top-pressure datum residual.
+     3. Preview `PlanarFreeSurfaceModel::previewUpdate(...)` using the exact Low-Mach submerged liquid and gas EOS volumes and this trial's escaped species moles (dissolved species already live inside the liquid solution phase volume; every submerged gas phase is counted exactly once).
+     4. Check convergence simultaneously on:
+        - Elevation / global volume closure: $|W_{\mathrm{EOS}}(h^{(k)}) - V_{\mathrm{mesh}}(h^{(k)})| \le \text{tol}_V \cdot V_{\mathrm{mesh}}(h^{(k)})$ and $|h^{(k)} - h_{\mathrm{model}}(h^{(k)})| \le \text{tol}_h$,
+        - Top absolute pressure datum: $|p_{\mathrm{abs,top}} - p_h| \le \text{tol}_p$,
+        - Local EOS occupancy and physical continuity residuals ($\le$ solver tolerances).
+     5. If not converged, discard tentative candidate ledgers, restage from the **accepted** geometry frame, and update $h^{(k+1)}$ via safeguarded secant / bracketed root-finding (respecting `PlanarALEMeshMotionOptions` min/max elevation bounds and maximum height iterations).
+
+## 4. Top-Surface Bubble Escape and Conservation Ledgers
+
+### Outward-Only Escape Extraction
+
+- Reuse `LowMachEqmomKineticTransport.cc` and `LowMachEqmomLinearTransport.cc` with `EqmomPlanarContext::escape_faces` set to the certified upper-cap face mask (validated via complete-cap checks).
+- Only streams with strictly positive relative normal rate across the moving cap ($\phi_c^{\mathrm{abs}} - w_f + \mathbf{u}_{\mathrm{slip}} \cdot \mathbf{A}_f > 0$, where $\phi_c^{\mathrm{abs}} = w_f$ simplifies this to $\mathbf{u}_{\mathrm{slip}} \cdot \mathbf{A}_f > 0$ at each substep/stage) contribute to the forward cap packet; zero or inward slip produces exact zero escape and zero receiver credit.
+- For `RealizableLinearSSPRK2` / `TvdMc`, both RK stages contribute their stage-weighted forward cap packets $h(F^{(1)} + F^{(2)}) / 2$ identically to the standalone escape oracle.
+- The EOS-indexed `LowMachMixtureSolver::Diagnostics::eqmom_escape` retains global `EqmomEscapeReceipt` packets for the accepted trial. Each packet includes `count`, `moments`, `species_moles`, `mass_kg`, `internal_energy_J`, `material_volume_m3`, `physical_momentum`, `drift_momentum`, `boundary_pressure_work_J` ($p_h V_{\mathrm{esc}}$), and `exported_enthalpy_J`.
+- Flow diagnostics expose a `vented_surface` record with liquid, submerged gas, and mesh volumes, the signed EOS volume residual, top pressure residual, and compatible continuity residual. Coupler diagnostics expose the geometry elevation, height iteration count, `FreeSurfaceDiagnostics`, and cumulative EOS-indexed `receiver` through their own `vented_surface` record. Trial diagnostics describe the staged candidate and accepted diagnostics describe the committed ledgers.
+
+### Exact Open-Cap Conservation Budgets (No Double Counting)
+
+All five physical conservation laws must close to solver tolerances on every accepted vented step:
+
+1. **Mass**: $(M^{n+1} - M^n) - M_{\mathrm{ext}} + M_{\mathrm{esc}} = 0$
+2. **Species**: $(n_s^{n+1} - n_s^n) - \Delta n_{s,\mathrm{ext}} + n_{s,\mathrm{esc}} = 0$
+3. **Bubble Count & Raw Moments ($M_0..M_4$)**:
+   - $(N^{n+1} - N^n) - \Delta N_{\mathrm{src}} + N_{\mathrm{esc}} = 0$
+   - $(M_{s,k}^{n+1} - M_{s,k}^n) - \Delta M_{s,k,\mathrm{src}} - \Delta M_{s,k,\mathrm{beta\_red}} + M_{s,k,\mathrm{esc}} = 0$
+4. **Internal Energy & Pressure Work (Single Declared Basis)**:
+   - Escaped bubbles leave the domain carrying their signed internal energy $U_{\mathrm{esc}}$ and material volume $V_{\mathrm{esc}}$, so pre-work advected cell energy and volume already exclude $(U_{\mathrm{esc}}, V_{\mathrm{esc}})$.
+   - Native cell pressure work $W_p = \sum_c -p_c (W_c^{\mathrm{final}} - W_c^{\mathrm{adv}})$ is charged once on the retained material.
+   - Exact balance: $(U^{n+1} - U^n) - U_{\mathrm{ext}} - W_p + U_{\mathrm{esc}} = 0$ (supporting negative internal energy under a valid caloric datum).
+   - Equivalent exported enthalpy $H_{\mathrm{esc}} = U_{\mathrm{esc}} + p_h V_{\mathrm{esc}}$ is reported diagnostically without double-counting pressure work.
+5. **Physical Momentum**:
+   - $(\mathbf{P}^{n+1} - \mathbf{P}^n) - \mathbf{J}_{\mathrm{ext}} - \mathbf{J}_{\mathrm{pressure}} - \mathbf{J}_{\mathrm{wall,visc}} + \mathbf{P}_{\mathrm{esc}} = \mathbf{0}$, where $\mathbf{P}_{\mathrm{esc}}$ already includes $\mathbf{D}_{p,\mathrm{esc}}$ (never added twice!).
+   - Keep any numerical mesh-volume correction strictly distinct from species, energy, and receiver ledgers.
+
+### Receiver Credit and Atomic Rollback
+
+- During `preview`, `PlanarFreeSurfaceModel::previewUpdate` and the vent receiver cursor are evaluated purely as immutable candidates; accepted histories, `PlanarFreeSurfaceModel` state, and cumulative vent moles remain untouched.
+- During `commit`, the exact committed trial's geometry certificate, flow state, `PlanarFreeSurfaceModel::UpdatePreview`, and vent receiver cursor advance **exactly once** using no-throw publication after collective preflight.
+- On any failure (including single-rank failure after receiver preview), all ranks fence and restore accepted geometry, absolute flux, flow state, `PlanarFreeSurfaceModel` state, and receiver cursors cleanly, preserving any earlier valid retained previews.
+
+## 5. Module Decomposition and ABI Hygiene
+
+- Place vented surface/escape orchestration helpers in hidden `SIMPLEFLUID_SOLVERS_LOCAL` translation units under `src/solvers/details/` (e.g., `LowMachVentedSurface.{hh,cc}` and `ReactingVentedSurface.{hh,cc}`) registered in `src/solvers/CMakeLists.txt`.
+- Keep `LowMachPressureEquation` / `LowMachPressureDriver` changes focused and strictly additive; avoid bloating public headers or exceeding `simplefluid_elf_export_boundary` symbol ceilings (update `CheckElfExports.cmake` positive allowlist only for explicitly justified public accessors on `ReactingMixtureCoupler::Trial` / `ReactingMixtureCoupler`).
+
+## 6. Verification Gates (Phase 3 Exit Criteria)
+
+All Phase 3 tests run in `build/gcc` (`GCC-Debug`, `SIMPLEFLUID_DEBUG_SYMBOLS=OFF`) with serial, 2-rank MPI, and 4-rank MPI execution (verifying actual rank counts and zero unintended skips).
+
+### New Focused Regression Suite (`testLowMachVentedSurfaceEscape`)
+
+CTest discovers the serial cases individually. `LowMachVentedSurfaceEscape_2procs` runs the full suite. `LowMachVentedSurfaceEscape_4procs` runs the collective rejections and late-failure rollback with separate split-cap and empty-owner decompositions.
+
+1. **Thermal Expansion & Contraction at Fixed Ambient Top Pressure (Serial & MPI-2)**:
+   - Heating a liquid column at constant ambient $p_h$ expands the free surface upward ($h^{n+1} > h^n$) while maintaining $p_{\mathrm{abs,top}} = p_h$ and exact mass/energy/pressure-work/volume closure.
+   - Cooling contracts the free surface downward ($h^{n+1} < h^n$) at fixed $p_h$.
+   - Exercise dense liquid + small gas inventory + small $\Delta t$ to verify no false convergence or $\chi/\Delta t$ stiffness breakdown.
+2. **Stationary Stratified Hydrostatic Column (Serial & MPI-2)**:
+   - Uniform `body_acceleration` with vented ambient top $p_h$ and stationary walls (both inviscid and nonzero $\mu$ with `PhysicalViscousWalls`): verifies $\mathbf{u} = \mathbf{0}$, $h^{n+1} = h^n$, exact top datum $p_{\mathrm{abs,top}} = p_h$, and exact hydrostatic pressure profile.
+3. **Top-Surface Bubble Escape Regimes (`KineticEuler` & `RealizableLinearSSPRK2`/`TvdMc`, Serial & MPI-2)**:
+   - Zero slip: exact zero escape and zero vent receiver credit.
+   - Inward slip (downward into liquid): exact zero escape and zero vent receiver credit.
+   - Outward slip (upward through moving cap): exact count, $M_0..M_4$, species, kg, signed internal energy, material volume, and physical/drift momentum verified against an independently integrated donor packet (including both stages for SSPRK2/TvdMc) and credited exactly once to `PlanarFreeSurfaceModel` / vent receiver on commit.
+   - Moving-sweep opposition test: upward/downward cap motion opposing slip verifies relative rate $\phi_c^{\mathrm{abs}} - w_f + \mathbf{u}_{\mathrm{slip}} \cdot \mathbf{A}_f$ without double-using $w_f$ or escaped volume.
+   - Active source + escape test: bubble birth/film in liquid feeding upward escape through the moving vented free surface, closing all open-cap conservation ledgers (including with Phase 1 `PhysicalViscousWalls` on sides/bottom and stress-free moving top cap).
+4. **Collective Geometry & Capability Rejections (Serial & MPI-2/4)**:
+   - Partial cap, misnamed cap, wrong-orientation cap, capillary-bound escaping family, `NativeImplicit` escaping family, and conflicting prescribed+vented motion all reject collectively without mutating accepted state.
+5. **MPI-4 Split-Cap, Zero-Cap-Face Rank, Empty-Owner, & Late-Failure Rollback Oracle**:
+   - 4-rank decomposition splitting the upper cap across multiple ranks while at least one rank owns zero cap faces (and one rank is an empty cell owner where feasible, or separate 4-rank empty-owner case).
+   - Retain two previews, inject a rank-local failure after receiver preview on the second trial, verify collective rollback restores accepted height, `PlanarFreeSurfaceModel` state, vent receiver inventory, absolute flux, and flow state identically, and verify committing the first preview or retrying matches an uninterrupted control run.
+   - Verify in-memory `Checkpoint` capture/restore continues identically across vented height + escape steps.
+
+### Existing Regression & ABI Gates
+
+- Existing regressions (serial & registered MPI): `testLowMachEqmomNativeLoop`, `testLowMachEqmomPlanarALEAndRestart`, `testLowMachEqmomPlanarAlgebraicSlip`, `testLowMachEqmomPlanarCelata2007`, `testLowMachViscousWallALE`, `testLowMachPressureContracts`, `testLowMachPlanarALE`, `testLowMachALEConservation`, `testLowMachMixtureSolver`, `testPlanarFreeSurfaceModel`, `testPlanarFreeSurfaceModelMultiRank`, `testReactingMixtureCoupler`.
+- `simplefluid_elf_export_boundary` ABI export audit.
+- `.clang-format` on touched files and clean `git --no-optional-locks diff --check`.

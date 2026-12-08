@@ -231,6 +231,23 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
         set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_NATIVE_EQMOM_RANKS=${ranks}")
       endif()
     endforeach()
+  elseif(TEST_NAME STREQUAL "testLowMachVentedSurfaceEscape")
+    simplefluid_discover_tests(${TEST_NAME}
+      PROPERTIES LABELS "low_mach\;eqmom\;ale\;free_surface\;conservation\;transaction"
+        TIMEOUT 60 ENVIRONMENT "SIMPLEFLUID_VENTED_SURFACE_RANKS=1")
+    foreach(ranks IN ITEMS 2 4)
+      set(test "LowMachVentedSurfaceEscape_${ranks}procs")
+      set(vented_surface_filter "*")
+      if(ranks EQUAL 4)
+        set(vented_surface_filter "LowMachVentedSurfaceEscape.InvalidCapAndIncompatibleEscapeRejectCollectively:LowMachVentedSurfaceEscape.RetainedPreviewSurvivesRankLocalFailureAfterReceiverPreview")
+      endif()
+      simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
+        ARGS "--gtest_filter=${vented_surface_filter}"
+        LABELS "mpi;low_mach;eqmom;ale;free_surface;conservation;transaction;empty_rank" TIMEOUT 180)
+      if(TEST "${test}")
+        set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_VENTED_SURFACE_RANKS=${ranks}")
+      endif()
+    endforeach()
   elseif(TEST_NAME STREQUAL "testLowMachEqmomTransport")
     simplefluid_discover_tests(${TEST_NAME}
       PROPERTIES LABELS "qbmm\;eqmom\;low_mach\;conservation"

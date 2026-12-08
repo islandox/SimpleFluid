@@ -143,10 +143,12 @@ void summarize_allocations(const EqmomPopulationSchema& family, SourceReceipt& r
 {
     const auto nm = receipt.predecessor.moments.moments.size(), ns = family.catalog().species().size();
     std::vector<Sum> reduction(nm), activity(2 * (nm + ns));
-    Sum births, deaths;
+    Sum births, deaths, count_change;
     const auto book = [&](std::size_t slot, double value) { activity[2 * slot + (value < 0)] += std::abs(value); };
     for (const auto& step : receipt.replay)
     {
+        count_change += step->breakup_count;
+        count_change += -step->coalescence_count;
         for (std::size_t k = 0; k < nm; ++k)
         {
             book(k, step->signed_moment_change.moments.at(k));
@@ -160,9 +162,15 @@ void summarize_allocations(const EqmomPopulationSchema& family, SourceReceipt& r
         {
             using enum EqmomAllocationKind;
             if (allocation.kind == Birth)
+            {
                 births += allocation.count;
+                count_change += allocation.count;
+            }
             if (allocation.kind == Disappearance || allocation.kind == LowerOutlet || allocation.kind == UpperOutlet)
+            {
                 deaths += allocation.count;
+                count_change += -allocation.count;
+            }
             for (std::size_t s = 0; s < allocation.family_mole_change.size(); ++s)
                 book(nm + s, allocation.family_mole_change[s]);
         }
@@ -177,7 +185,9 @@ void summarize_allocations(const EqmomPopulationSchema& family, SourceReceipt& r
     }
     receipt.births = births.value();
     receipt.deaths = deaths.value();
-    require(std::isfinite(receipt.births) && std::isfinite(receipt.deaths), "EQMOM source count ledger overflow.");
+    receipt.count_change = count_change.value();
+    require(std::isfinite(receipt.births) && std::isfinite(receipt.deaths) && std::isfinite(receipt.count_change),
+        "EQMOM source count ledger overflow.");
     gross.push_back(receipt.births);
     gross.push_back(receipt.deaths);
 }
