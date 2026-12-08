@@ -25,6 +25,8 @@ set(SIMPLEFLUID_SOLVER_SOURCES
     details/LowMachViscousMomentum.cc
     details/LowMachVentedSurface.cc
     details/ReactingVentedSurface.cc
+    details/LowMachVesselThermal.cc
+    details/ReactingVesselThermal.cc
     details/LowMachQbmmConfiguration.cc
     details/LowMachQbmmExplicitTransport.cc
     details/LowMachQbmmKineticTransport.cc

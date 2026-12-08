@@ -9,6 +9,7 @@
 #include "equations/ReactionMechanism.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 #include "solvers/MixtureFaceTransport.hh"
+#include "solvers/ThermalStepParticipant.hh"
 #include "utils/export_helper.hh"
 #include <functional>
 #include <memory>
@@ -21,6 +22,10 @@ namespace SimpleFluid::Reacting
 namespace reacting_surface_detail
 {
 struct Checkpoint;
+}
+namespace reacting_vessel_thermal_detail
+{
+class ReactingVesselThermal;
 }
 /** One physical energy/transport phase mapped to distinct chemical compartments.
  * Liquid and Dissolved species share one physical liquid phase. For liquid,
@@ -237,6 +242,29 @@ struct MixtureInterphaseEventProvider
     const std::function<std::vector<std::vector<double>>(const MixtureInterphaseContext&)> integrate;
 };
 
+struct MixtureVesselThermalOptions
+{
+    SP<ThermalStepParticipant<DefaultTpetraTypes>> participant;
+    std::size_t recipient_phase = 0; ///< Physical phase receiving -Q_f; must be PhaseRole::BulkLiquid.
+    double minimum_relaxation = 0.1; ///< Safeguarded lower bound in (0, 1] for stiff boundary damping.
+};
+
+struct MixtureVesselThermalDiagnostics
+{
+    std::string configuration_signature;
+    std::size_t recipient_phase = 0;
+    double interval_start_s = 0;
+    double time_step_s = 0;
+    std::uint64_t geometry_epoch = 0;
+    int evaluations = 0;
+    double maximum_residual = 0;
+    double outward_energy_j = 0;   ///< MPI global signed outward joules from fluid to wall.
+    double fluid_heat_added_j = 0; ///< MPI global signed joules applied to fluid recipient phase (-outward_energy_j).
+    std::size_t local_active_faces = 0;
+    std::size_t global_active_faces = 0;
+    bool operator==(const MixtureVesselThermalDiagnostics&) const = default;
+};
+
 struct ReactingMixtureOptions
 {
     std::shared_ptr<const ReactionMechanism> mechanism;
@@ -279,6 +307,7 @@ struct ReactingMixtureOptions
     std::optional<EqmomSubstepControls> eqmom_substep_controls; ///< Disengaged uses a single source step.
     bool eqmom_retain_substep_schedule = true; ///< Reuse the verified partition within the current preview.
     std::shared_ptr<const MixtureVentedSurfaceOptions> vented_surface; ///< Exclusive with prescribed planar motion.
+    std::shared_ptr<const MixtureVesselThermalOptions> vessel_thermal;
 };
 
 class SIMPLEFLUID_SOLVERS_EXPORT ReactingMixtureCoupler
@@ -297,6 +326,7 @@ public:
         std::size_t maximum_qbmm_source_substeps = 0;
         std::size_t qbmm_source_substep_retries = 0;
         std::optional<MixtureVentedSurfaceDiagnostics> vented_surface;
+        std::optional<MixtureVesselThermalDiagnostics> vessel_thermal;
     };
     class Trial
     {
@@ -326,6 +356,7 @@ public:
         LowMachMixtureSolver::Checkpoint flow;
         Diagnostics diagnostics;
         std::shared_ptr<const reacting_surface_detail::Checkpoint> vented_surface;
+        SP<const ThermalStepParticipant<DefaultTpetraTypes>::State> vessel_thermal;
     };
 
     /** Retains shared ownership and exclusively leases advancement of an initialized solver.

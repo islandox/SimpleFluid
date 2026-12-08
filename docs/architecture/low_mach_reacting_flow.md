@@ -65,6 +65,19 @@ budgets. The controller credits the vent receiver on commit, and an
 in-memory checkpoint captures the receiver with the accepted flow and
 geometry. See the [vented surface contract](low_mach_vented_surface_escape.md).
 
+## Vessel Wall Thermal Coupling
+
+`ReactingMixtureOptions::vessel_thermal` attaches an external
+`ThermalStepParticipant` with an occupied `PhaseRole::BulkLiquid` recipient
+phase under `PhaseThermalMode::Equilibrium` across fixed grids, prescribed
+planar ALE, and vented free-surface planar ALE. Each preview invokes
+`begin_substep` once, evaluates `preview_trial` on synchronized temperature
+guesses starting from that substep baseline, applies $-Q_f = -\Delta t A_f^{\mathrm{trial}} q_f$
+with an immutable face receipt (`VesselThermalReceipt`), verifies
+`residual(recovered_temperature) <= 1`, restores accepted state on exit, and
+validates/commits the chosen retained trial once on `commit()`. See the
+[vessel wall thermal contract](low_mach_vessel_thermal.md).
+
 ## Conservative Transport Consistency
 
 Transport is performed componentwise to ensure mass and inventory conservation.
@@ -104,5 +117,6 @@ The solver manages chemistry and source terms through a structured `CoupledReact
 For detailed information on these components, see:
 - **Chemical Species Ownership:** [reacting_species_contract.md](reacting_species_contract.md)
 - **Thermodynamic Coupling:** [reacting_interphase_thermal.md](reacting_interphase_thermal.md)
+- **Vessel Wall Heat Transfer:** [low_mach_vessel_thermal.md](low_mach_vessel_thermal.md)
 - **External Host API:** [external_host_reacting_flow.md](external_host_reacting_flow.md)
 - **QBMM and EQMOM Integration:** [qbmm_kernel.md](qbmm_kernel.md), [qbmm_transport_and_coupling.md](qbmm_transport_and_coupling.md), and [qbmm_restart_and_reporting.md](qbmm_restart_and_reporting.md)

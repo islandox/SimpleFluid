@@ -28,7 +28,8 @@ struct Row
 
 SIMPLEFLUID_SOLVERS_LOCAL inline void correct_block(const Flow::Mesh& mesh, double dt, std::span<const Stage> stages,
     std::optional<std::size_t> phase, Flow::State& guess, double maximum_step,
-    std::span<std::vector<double>> temperature_resolution)
+    std::span<std::vector<double>> temperature_resolution, std::span<const double> wall_conductances = {},
+    std::vector<unsigned char>* updated_cells = nullptr)
 {
     const auto map = mesh.owned_cell_map();
     const auto comm = map->getComm();
@@ -89,10 +90,12 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void correct_block(const Flow::Mesh& mesh, doub
                 }
                 for (const auto& [other, weight] : row.conductances)
                     stiffness += weight;
-                row.diagonal = caloric.capacity + stiffness;
+                const double wall_weight = !wall_conductances.empty() ? dt * wall_conductances[c] : 0.0;
+                row.diagonal = caloric.capacity + stiffness + wall_weight;
                 row.defect = recovered - caloric.temperature;
                 if (!(recovered > 0 && std::isfinite(row.defect) && std::isfinite(row.diagonal) &&
-                        row.diagonal > stiffness && caloric.temperature >= caloric.minimum_temperature &&
+                        std::isfinite(wall_weight) && wall_weight >= 0.0 && row.diagonal > stiffness + wall_weight &&
+                        caloric.temperature >= caloric.minimum_temperature &&
                         caloric.temperature <= caloric.maximum_temperature))
                     local[0] = 1;
                 local[1] = std::max(local[1], row.diagonal);
@@ -220,26 +223,33 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void correct_block(const Flow::Mesh& mesh, doub
                 if ((!phase || a == *phase) && guess.cells[c].phases[a].temperature > 0)
                 {
                     guess.cells[c].phases[a].temperature = increments[c];
+                    if (updated_cells)
+                        (*updated_cells)[c] = 1;
                     if (!temperature_resolution.empty())
                         temperature_resolution[c][a] = radius;
                 }
         }
 }
 
-SIMPLEFLUID_SOLVERS_LOCAL inline void correct(
-    const Flow::Mesh& mesh, double dt, PhaseThermalMode mode, std::span<const Stage> stages, Flow::State& guess,
-    double maximum_step = 1., std::span<std::vector<double>> temperature_resolution = {})
+SIMPLEFLUID_SOLVERS_LOCAL inline void correct(const Flow::Mesh& mesh, double dt, PhaseThermalMode mode,
+    std::span<const Stage> stages, Flow::State& guess, double maximum_step = 1.,
+    std::span<std::vector<double>> temperature_resolution = {}, std::span<const double> wall_conductances = {},
+    std::vector<unsigned char>* updated_cells = nullptr)
 {
+    if (updated_cells)
+        updated_cells->assign(guess.cells.size(), 0);
     if (stages.empty())
         return;
     if (mode == PhaseThermalMode::Equilibrium)
-        return correct_block(mesh, dt, stages, std::nullopt, guess, maximum_step, temperature_resolution);
+        return correct_block(mesh, dt, stages, std::nullopt, guess, maximum_step, temperature_resolution,
+            wall_conductances, updated_cells);
     for (auto stage = stages.begin(); stage != stages.end(); ++stage)
     {
         const auto phase = (*stage)->physical_phase;
         if (std::none_of(
                 stages.begin(), stage, [=](const auto& previous) { return previous->physical_phase == phase; }))
-            correct_block(mesh, dt, stages, phase, guess, maximum_step, temperature_resolution);
+            correct_block(
+                mesh, dt, stages, phase, guess, maximum_step, temperature_resolution, wall_conductances, updated_cells);
     }
 }
 } // namespace SimpleFluid::Reacting::fourier_thermal_detail

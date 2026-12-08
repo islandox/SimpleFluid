@@ -13,6 +13,7 @@ This contract governs spatial transport integrators, body forcing, coupled Fouri
 | **Family schema & sources** | One named fixed-composition family per dispersed gas phase; constructive birth, resize, disappearance, coalescence, breakup; `BulkGas` pool conversions under admitted modes; generic chemistry, face, and interphase stages on admitted unbound compartments | Variable composition, cross-family coalescence, unmigrated count-only state, selective/unpaired family material, legacy number laws touching bound families |
 | **Thermal & capillarity** | Common temperature; mechanical gas-energy capillary closure on fixed/planar `NativeImplicit`, `RealizableLinearSSPRK2`, and `KineticEuler` (with explicit surface-tension law; identically zero law selects common-pressure path) | Separate phase/node temperatures, full interfacial surface energy, capillarity with pool conversion or count-only phases |
 | **Native sectional EQMOM** | `eqmom_families` on distinct dispersed phases, shared equilibrium temperature, fixed Cartesian and certified orthogonal planar ALE, and optional constructive source/replay provider. Vented ALE admits outward escape for capillary-free `KineticEuler` and supplied-drift SSPRK2 | Discrete and sectional bindings on the same phase, `qbmm_bulk_gas_pool`, capillary or implicit cap escape, and coupled portable restart |
+| **Vessel wall thermal participant** | Opt-in `ReactingMixtureOptions::vessel_thermal` (`ThermalStepParticipant`) with `PhaseThermalMode::Equilibrium`, occupied `PhaseRole::BulkLiquid` recipient phase, fixed/planar/vented ALE, multi-preview rollback, and stiff conductance-aware guess updates | `SeparatePhaseTemperatures`, dry recipient phase under nonzero flux, partially wetted sub-face partitioning, coupled v14 portable restart (deferred to Phase 6) |
 
 ## Family Transport Integrators
 
@@ -69,6 +70,8 @@ The pressure projection consumes the frozen escaped volume rate and the
 flow budgets debit the same packets. Ambient pressure times escaped volume
 is reported with exported enthalpy. The receiver takes one credit from the
 committed candidate. See the [vented surface contract](low_mach_vented_surface_escape.md).
+For external solid/cavity thermal coupling via `ThermalStepParticipant`, see the
+[vessel wall thermal contract](low_mach_vessel_thermal.md).
 
 ## Strict EQMOM Handoffs
 
@@ -119,7 +122,7 @@ The v3 qualification fixtures cover fixed cubic-coordinate birth and reduction s
 
 ---
 
-**Related Contracts:** [QBMM/EQMOM Kernel](qbmm_kernel.md) · [Restart & Reporting](qbmm_restart_and_reporting.md) · [Low-Mach Reacting Flow](low_mach_reacting_flow.md) · [QBMM Qualification](../verification/qbmm_qualification.md)
+**Related Contracts:** [QBMM/EQMOM Kernel](qbmm_kernel.md) · [Restart & Reporting](qbmm_restart_and_reporting.md) · [Low-Mach Reacting Flow](low_mach_reacting_flow.md) · [Vessel Wall Thermal](low_mach_vessel_thermal.md) · [QBMM Qualification](../verification/qbmm_qualification.md)
 
 ## Shared-node EQMOM source previews
 

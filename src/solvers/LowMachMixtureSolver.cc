@@ -28,6 +28,7 @@
 #include "solvers/details/LowMachSourceStage.hh"
 #include "solvers/details/LowMachTransportConsistency.hh"
 #include "solvers/details/LowMachVentedSurface.hh"
+#include "solvers/details/LowMachVesselThermal.hh"
 #include "solvers/details/LowMachViscousMomentum.hh"
 #include "utils/CompensatedSum.hh"
 #include <Teuchos_CommHelpers.hpp>
@@ -417,8 +418,18 @@ CaloricCell recover_enthalpy(const Solver::CellState& transported, std::span<con
     const Solver::Options& options, bool check_exact_enthalpy_seed,
     const FrozenInterphasePlan* conditioned_plan = nullptr, std::span<const double> advected_energy = {},
     std::span<double> temperature_resolution = {}, std::span<qbmm_capillary_detail::PressureSeeds> capillary_seeds = {},
-    const eqmom_native_detail::SourceBatch* eqmom_sources = nullptr, std::size_t owned_cell = 0)
+    const eqmom_native_detail::SourceBatch* eqmom_sources = nullptr, std::size_t owned_cell = 0,
+    double wall_energy = 0.0, std::optional<std::size_t> wall_recipient_phase = std::nullopt)
 {
+    std::vector<double> adjusted_advected_energy;
+    const auto effective_advected_energy = [&]() -> std::span<const double>
+    {
+        if (!wall_recipient_phase || wall_energy == 0.0 || advected_energy.empty())
+            return advected_energy;
+        adjusted_advected_energy.assign(advected_energy.begin(), advected_energy.end());
+        adjusted_advected_energy.at(*wall_recipient_phase) += wall_energy;
+        return adjusted_advected_energy;
+    }();
     if (!options.eqmom_families.empty())
     {
         const double pressure = p0 + transported.mechanical_pressure;
@@ -434,13 +445,13 @@ CaloricCell recover_enthalpy(const Solver::CellState& transported, std::span<con
                 const auto frozen_phases =
                     eqmom_native_detail::conditioned_phase_closures(transported, options, eqmom_sources, owned_cell);
                 conditioned = conditioned_thermal_detail::evaluate_with_resolution(*conditioned_plan, prior_phases,
-                    advected_energy, advected_volumes, pressure, options.thermal_mode,
+                    effective_advected_energy, advected_volumes, pressure, options.thermal_mode,
                     {options.conservation_relative_tolerance, options.thermal_relative_tolerance},
                     temperature_resolution, frozen_phases);
                 NativeSum energy;
                 for (std::size_t a = 0; a < prior_phases.size(); ++a)
                 {
-                    energy += advected_energy[a];
+                    energy += effective_advected_energy[a];
                     for (const auto part : conditioned->raw_applied_phase_energy[a])
                         for (const auto term : detail::binary64::split_storage(part))
                             energy += term;
@@ -464,14 +475,14 @@ CaloricCell recover_enthalpy(const Solver::CellState& transported, std::span<con
                 conditioned->viscosities = recovered.viscosities;
                 conditioned->caloric_scales = recovered.caloric_scales;
                 conditioned->empty_phase_energy_roundoff = 0;
-                for (std::size_t a = 0; a < advected_energy.size(); ++a)
+                for (std::size_t a = 0; a < effective_advected_energy.size(); ++a)
                 {
                     recovered.replay_external_energy[a] += conditioned->applied_phase_energy[a];
                     auto& raw = conditioned->raw_applied_phase_energy[a];
                     const auto& phase = recovered.cell.phases[a];
                     detail::CompensatedSum<long double> energy;
                     energy += phase.internal_energy;
-                    energy += -advected_energy[a];
+                    energy += -effective_advected_energy[a];
                     energy += static_cast<long double>(pressure) * (recovered.volumes[a] - advected_volumes[a]);
                     raw = {energy.value(), 0};
                     conditioned->applied_phase_energy[a] = static_cast<double>(energy.value());
@@ -514,9 +525,8 @@ CaloricCell recover_enthalpy(const Solver::CellState& transported, std::span<con
         PressureConditionedThermalEvaluation evaluated;
         try
         {
-            evaluated = conditioned_thermal_detail::evaluate_with_resolution(
-                *conditioned_plan, transported.phases, advected_energy,
-                advected_volumes, p0 + transported.mechanical_pressure, options.thermal_mode,
+            evaluated = conditioned_thermal_detail::evaluate_with_resolution(*conditioned_plan, transported.phases,
+                effective_advected_energy, advected_volumes, p0 + transported.mechanical_pressure, options.thermal_mode,
                 {options.conservation_relative_tolerance, options.thermal_relative_tolerance}, temperature_resolution);
         }
         catch (const ThermalCaloricRangeError& error)
@@ -2188,7 +2198,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
     const FVM::ALEControlVolumeState* ale, bool coherent_qbmm,
     const qbmm_linear_detail::PlanarTransportGeometry* explicit_geometry,
     std::span<const eqmom_transport_detail::EqmomPlanarFaceGeometry> eqmom_old_faces,
-    const vented_detail::Boundary* vented)
+    const vented_detail::Boundary* vented, vessel_thermal_detail::Transaction* vessel_thermal)
 {
     std::vector<CellSources> sources;
     const auto& mesh = *d->mesh;
@@ -2444,6 +2454,11 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
     double caloric_transport_magnitude = 0, energy_transport_operand_magnitude = 0, phase_work_magnitude = 0,
            pressure_operand_magnitude = 0;
     bool relax_grouped_fourier_coupling = false;
+    if (vessel_thermal)
+        vessel_thermal->begin_flow_preview(mesh, d->options, accepted);
+    std::vector<double> wall_energy(vessel_thermal ? nc : 0, 0.0);
+    const std::optional<std::size_t> wall_recipient =
+        vessel_thermal ? std::optional<std::size_t>(vessel_thermal->recipient_phase()) : std::nullopt;
     try
     {
         for (int iteration = 0; iteration < d->options.maximum_correctors; ++iteration)
@@ -3213,6 +3228,18 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                     if (coherent_qbmm)
                         qbmm_detail::validate_state(d->options, trial);
                 });
+            if (vessel_thermal)
+            {
+                vessel_thermal->evaluate_trial_flux(
+                    d->mesh, d->options, thermodynamic_guess, trial, adv_volumes, wall_energy);
+                collective_detail::collective_local_validation(mesh, "Apply vessel thermal boundary heat",
+                    [&]
+                    {
+                        for (size_t c = 0; c < nc; ++c)
+                            if (wall_energy[c] != 0.0)
+                                trial.cells[c].phases[*wall_recipient].internal_energy += wall_energy[c];
+                    });
+            }
             std::vector<CaloricCell> thermal(nc);
             double local_domain_volume = 0;
             double local_lower = d->options.minimum_pressure, local_upper = d->options.maximum_pressure;
@@ -3420,7 +3447,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                                         advected_energy[c], {},
                                         capillary ? std::span(capillary_seeds[c])
                                                   : std::span<qbmm_capillary_detail::PressureSeeds>{},
-                                        eqmom_sources.get(), c);
+                                        eqmom_sources.get(), c, wall_energy.empty() ? 0.0 : wall_energy[c],
+                                        wall_recipient);
                                 }
                                 catch (const CaloricRangeError&)
                                 {
@@ -3458,7 +3486,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                                                                                : conditioned_temperature_resolution[c],
                                     capillary ? std::span(capillary_seeds[c])
                                               : std::span<qbmm_capillary_detail::PressureSeeds>{},
-                                    eqmom_sources.get(), c);
+                                    eqmom_sources.get(), c, wall_energy.empty() ? 0.0 : wall_energy[c], wall_recipient);
                                 local_volume += thermal[c].volume;
                                 local_derivative += thermal[c].derivative;
                             }
@@ -4130,6 +4158,9 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
             collective_detail::collective_local_validation(mesh, "Pressure/thermal corrector convergence",
                 [&] { thermal_residual = source_stage_detail::thermal_error(trial, thermodynamic_guess, d->options); });
             result.maximum_thermal_residual = d->maximum(thermal_residual);
+            double vessel_thermal_residual = 0.0;
+            if (vessel_thermal)
+                vessel_thermal_residual = vessel_thermal->evaluate_residual(d->mesh, d->options, trial);
             if (thermal_batch)
             {
                 double local_conditioned = std::numeric_limits<double>::infinity();
@@ -4188,6 +4219,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                 (!vented || result.vented_surface->top_pressure_residual_pa <=
                                 d->options.volume_relative_tolerance * vented->ambient_pressure) &&
                 result.maximum_thermal_residual <= 1 && result.maximum_conditioned_thermal_residual <= 1 &&
+                (!vessel_thermal || vessel_thermal_residual <= 1.0) &&
                 (!provider || (iteration >= 1 && result.maximum_source_residual <= 1 &&
                                   result.maximum_transport_residual <= 1 && result.maximum_shape_source_residual <= 1));
             const double viscous_velocity_change = wall_momentum ? wall_momentum->velocity_change(d->u) : 0.;
@@ -4217,6 +4249,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                         << ", source=" << result.maximum_source_residual
                         << ", transport=" << result.maximum_transport_residual
                         << ", thermal=" << result.maximum_thermal_residual
+                        << ", vessel_thermal=" << vessel_thermal_residual
                         << ", conditioned=" << result.maximum_conditioned_thermal_residual
                         << ", gross=" << result.maximum_event_residual
                         << ", shape=" << result.maximum_shape_source_residual
@@ -4232,7 +4265,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                 message.precision(17);
                 message << "Low-Mach material-volume/pressure correctors did not converge: occupancy="
                         << result.maximum_occupancy_error << ", normalized flux change=" << flux_change
-                        << ", viscous velocity change=" << viscous_velocity_change;
+                        << ", viscous velocity change=" << viscous_velocity_change
+                        << ", vessel_thermal=" << vessel_thermal_residual;
                 throw std::runtime_error(message.str());
             }
             // Damp the coupled pressure and carrier guesses when a late Fourier residual dominates.
@@ -4249,11 +4283,19 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
             relax_grouped_fourier_coupling |= relax_fourier && result.transport_multi_rhs.active_columns > 0 &&
                 std::holds_alternative<Mesh::SemiStructuredPtr>(mesh.variant());
             const bool relax_coupling = relax_fourier || relax_grouped_fourier_coupling;
+            if (vessel_thermal)
+                vessel_thermal->prepare_next_guess(mesh, d->options, thermodynamic_guess, trial);
+            std::vector<unsigned char> updated_by_fourier;
             // This candidate was rejected. Exchange the two private buffers so the prior guess stays
             // available during interpolation without allocating another state before the Fourier collectives.
             std::swap(thermodynamic_guess, trial);
             fourier_thermal_detail::correct(mesh, dt, d->options.thermal_mode, fourier_thermal_stages,
-                thermodynamic_guess, relax_coupling && !tvd_mc ? relaxed_step : 1., conditioned_temperature_resolution);
+                thermodynamic_guess, relax_coupling && !tvd_mc ? relaxed_step : 1., conditioned_temperature_resolution,
+                vessel_thermal ? vessel_thermal->wall_conductances() : std::span<const double>{},
+                vessel_thermal ? &updated_by_fourier : nullptr);
+            if (vessel_thermal)
+                vessel_thermal->apply_standalone_guess_updates(
+                    mesh, d->options, thermodynamic_guess, updated_by_fourier);
             if (relax_coupling)
             {
                 collective_detail::collective_local_validation(mesh, "Relaxed forced linear corrector inputs",
@@ -4295,7 +4337,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                                           mesh, d->options, *vented, last_phase_transport, result.eqmom_escape)
                                     : vented_detail::EscapeTotals{};
         double old_mass = 0, new_mass = 0, external_mass = 0;
-        detail::CompensatedSum<double> old_energy, new_energy, external_energy;
+        detail::CompensatedSum<double> old_energy, new_energy, external_energy, wall_heat_added_local;
         detail::CompensatedSum<double> caloric_storage_scale, caloric_source_scale, energy_operand_scale;
         std::vector<double> old_species, new_species, source_species;
         const bool split_impulse =
@@ -4385,6 +4427,13 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                             }
                         }
                     }
+                    const double cell_wall_heat = wall_energy.empty() ? 0.0 : wall_energy[c];
+                    if (cell_wall_heat != 0.0)
+                    {
+                        cell_source_caloric += cell_wall_heat;
+                        energy_operand_scale += std::abs(cell_wall_heat);
+                        wall_heat_added_local += cell_wall_heat;
+                    }
                     caloric_source_scale += std::abs(cell_source_caloric.value());
                     if (!sources.empty())
                         for (size_t axis = 0; axis < external_momentum.size(); ++axis)
@@ -4413,9 +4462,10 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
         result.mass_error = new_mass_global - old_mass_global - d->sum(external_mass) + escaped.mass;
         const double energy_global = d->sum(static_cast<double>(old_energy.value()));
         const double new_energy_global = d->sum(static_cast<double>(new_energy.value()));
+        const double wall_heat_global = d->sum(static_cast<double>(wall_heat_added_local.value()));
         result.internal_energy_error = new_energy_global - energy_global -
-                                       d->sum(static_cast<double>(external_energy.value())) - result.pressure_work -
-                                       result.empty_phase_energy_roundoff + escaped.energy;
+                                       d->sum(static_cast<double>(external_energy.value())) - wall_heat_global -
+                                       result.pressure_work - result.empty_phase_energy_roundoff + escaped.energy;
         check(std::abs(result.mass_error) <=
                   d->options.conservation_relative_tolerance * std::max(old_mass_global, new_mass_global),
             "Low-Mach physical mass budget failed.");
@@ -4598,6 +4648,14 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
             });
         staged.candidate = std::move(trial);
         staged.preview_id = preview_id;
+        if (vessel_thermal)
+        {
+            auto [vt_candidate, vt_receipt] =
+                vessel_thermal->capture_converged_result(mesh, ale ? ale->new_geometry_epoch() : d->epoch);
+            result.vessel_thermal = std::move(vt_receipt);
+            staged.vessel_thermal_candidate = std::move(vt_candidate);
+            vessel_thermal->restore_substep_baseline(mesh);
+        }
         result.gross_residual_evaluations = std::move(gross_residual_evaluations);
         staged.statistics = std::move(result);
         staged.transport = std::move(last_transport);
@@ -4621,6 +4679,16 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
     }
     catch (...)
     {
+        if (vessel_thermal)
+        {
+            try
+            {
+                vessel_thermal->restore_substep_baseline(mesh);
+            }
+            catch (...)
+            {
+            }
+        }
         d->publish_fields(accepted);
         throw;
     }

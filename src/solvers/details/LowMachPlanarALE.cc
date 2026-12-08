@@ -131,7 +131,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_ale_with_qbmm_sources(
 }
 LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt, PlanarMotion& motion,
     double target_surface, const std::vector<CellSources>& sources, std::shared_ptr<const SourceStageProvider> provider,
-    const ControllerLease* controller, bool coherent_qbmm, const vented_detail::Boundary* vented)
+    const ControllerLease* controller, bool coherent_qbmm, const vented_detail::Boundary* vented,
+    vessel_thermal_detail::Transaction* vessel_thermal)
 {
     require_controller(controller);
     const auto& mesh = *d->mesh;
@@ -237,7 +238,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt,
         if (sectional)
             eqmom_native_detail::validate_geometry(mesh, true);
         result = preview_impl(dt, sources, std::move(provider), controller, &ale, coherent_qbmm,
-            explicit_family ? &geometry : nullptr, eqmom_old_faces, vented);
+            explicit_family ? &geometry : nullptr, eqmom_old_faces, vented, vessel_thermal);
         result.ale_geometry = certificate;
     }
     catch (...)
@@ -252,7 +253,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt,
 
 LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_vented(double dt, PlanarMotion& motion, double target_surface,
     std::shared_ptr<const SourceStageProvider> provider, const ControllerLease* controller,
-    const vented_detail::Boundary& boundary)
+    const vented_detail::Boundary& boundary, vessel_thermal_detail::Transaction* vessel_thermal)
 {
     require_uniform_advancement(*d->mesh, AdvancementOperation::PreviewVented);
     collective_detail::collective_local_validation(*d->mesh, "Vented reacting authority",
@@ -261,8 +262,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_vented(double dt, Plan
             check(controller && controller->reacting_source_authority && provider,
                 "Vented preview requires the reacting controller and immutable source provider.");
         });
-    return preview_planar_impl(
-        dt, motion, target_surface, {}, std::move(provider), controller, !d->options.qbmm_families.empty(), &boundary);
+    return preview_planar_impl(dt, motion, target_surface, {}, std::move(provider), controller,
+        !d->options.qbmm_families.empty(), &boundary, vessel_thermal);
 }
 
 void LowMachMixtureSolver::commit_ale(const Trial& trial, PlanarMotion& motion, const ControllerLease* controller)

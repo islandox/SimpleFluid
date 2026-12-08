@@ -16,6 +16,7 @@
 #include "solvers/details/LowMachVentedSurface.hh"
 #include "solvers/details/ReactingEqmomSources.hh"
 #include "solvers/details/ReactingVentedSurface.hh"
+#include "solvers/details/ReactingVesselThermal.hh"
 #include "utils/details/Binary64Arithmetic.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
@@ -1998,6 +1999,7 @@ struct ReactingMixtureCoupler::Trial::Data
     std::vector<std::shared_ptr<const Faces::Receipt>> face_receipts;
     std::vector<MixturePopulationEventReceipt> population_events;
     std::optional<reacting_surface_detail::Candidate> vented_surface;
+    std::shared_ptr<const vessel_thermal_detail::Candidate> vessel_thermal;
 };
 
 struct ReactingMixtureCoupler::Implementation
@@ -2008,6 +2010,7 @@ struct ReactingMixtureCoupler::Implementation
     std::shared_ptr<const SourceEngine> source_engine;
     std::shared_ptr<Solver::PlanarMotion> motion;
     std::optional<reacting_surface_detail::ReactingVentedSurface> vented_surface;
+    std::optional<reacting_vessel_thermal_detail::ReactingVesselThermal> vessel_thermal;
     Diagnostics diagnostics;
     std::uint64_t generation = 0;
 
@@ -2022,6 +2025,8 @@ struct ReactingMixtureCoupler::Implementation
             mesh, options.qbmm_source_substep_relative_tolerance, "QBMM source substep relative tolerance");
         collective_detail::require_uniform_value(
             mesh, options.qbmm_source_maximum_substeps, "QBMM source substep budget");
+        collective_detail::require_uniform_value(
+            mesh, int(bool(options.vessel_thermal)), "Vessel thermal participant attachment");
         collective_detail::collective_local_validation(mesh, "Reacting mixture controller setup",
             [&]
             {
@@ -2196,6 +2201,16 @@ struct ReactingMixtureCoupler::Implementation
                     (void) source_engine->species(cell);
                 }
             });
+        if (this->options.vessel_thermal)
+        {
+            collective_detail::collective_local_validation(mesh, "Snapshot immutable vessel thermal options",
+                [&]
+                {
+                    this->options.vessel_thermal =
+                        std::make_shared<const MixtureVesselThermalOptions>(*this->options.vessel_thermal);
+                });
+            vessel_thermal.emplace(*flow, this->options);
+        }
         std::string schema_signature;
         collective_detail::collective_local_validation(mesh, "Controller immutable metadata encoding",
             [&]
@@ -2342,6 +2357,10 @@ struct ReactingMixtureCoupler::Implementation
                 }
                 if (options.vented_surface)
                     signature << reacting_surface_detail::ReactingVentedSurface::signature(*options.vented_surface);
+                if (vessel_thermal)
+                    signature << ":vessel-thermal:" << vessel_thermal->recipient_phase() << ':'
+                              << vessel_thermal->configuration_signature().size() << ':'
+                              << vessel_thermal->configuration_signature();
                 signature << ":interphase:" << bool(options.interphase);
                 if (options.interphase)
                 {
@@ -2764,118 +2783,161 @@ ReactingMixtureCoupler::Trial ReactingMixtureCoupler::preview(double dt)
         return provider;
     };
     const bool has_qbmm = !d->flow->options().qbmm_families.empty();
+    std::optional<reacting_vessel_thermal_detail::ReactingVesselThermal::PreviewSession> vessel_session;
+    if (d->vessel_thermal)
+        vessel_session.emplace(d->vessel_thermal->begin_preview(*d->flow, d->flow->state().time, dt));
+    auto* vessel_tx = vessel_session ? &vessel_session->transaction() : nullptr;
+
     std::optional<reacting_surface_detail::Preview> vented_preview;
-    auto flow_trial = [&]
+    std::shared_ptr<Trial::Data> data;
+    try
     {
-        if (d->vented_surface)
+        auto flow_trial = [&]
         {
-            const auto& controls = *d->options.vented_surface;
-            const vented_detail::Boundary boundary{
-                controls.ambient_pressure, d->vented_surface->cap_faces(), controls.escape_eqmom};
-            std::function<Solver::Trial(double)> stage_flow;
-            collective_detail::collective_local_validation(mesh, "Prepare vented flow preview callback",
+            if (d->vented_surface)
+            {
+                const auto& controls = *d->options.vented_surface;
+                const vented_detail::Boundary boundary{
+                    controls.ambient_pressure, d->vented_surface->cap_faces(), controls.escape_eqmom};
+                std::function<Solver::Trial(double)> stage_flow;
+                collective_detail::collective_local_validation(mesh, "Prepare vented flow preview callback",
+                    [&]
+                    {
+                        stage_flow = [&](double elevation)
+                        {
+                            return d->flow->preview_vented(
+                                dt, *d->motion, elevation, make_provider(), &*d->lease, boundary, vessel_tx);
+                        };
+                    });
+                vented_preview.emplace(d->vented_surface->preview(*d->flow, d->options, *d->motion, dt, stage_flow));
+                return std::move(vented_preview->flow);
+            }
+            auto provider = make_provider();
+            if (d->motion)
+            {
+                if (vessel_tx)
+                    return d->flow->preview_planar_impl(dt, *d->motion, target_surface, {}, std::move(provider),
+                        &*d->lease, has_qbmm, nullptr, vessel_tx);
+                return has_qbmm ? d->flow->preview_ale_with_qbmm_sources(
+                                      dt, *d->motion, target_surface, std::move(provider), &*d->lease)
+                                : d->flow->preview_ale_with_sources(
+                                      dt, *d->motion, target_surface, std::move(provider), &*d->lease);
+            }
+            if (vessel_tx)
+                return d->flow->preview_impl(
+                    dt, {}, std::move(provider), &*d->lease, nullptr, has_qbmm, nullptr, {}, nullptr, vessel_tx);
+            return has_qbmm ? d->flow->preview_with_qbmm_sources(dt, std::move(provider), &*d->lease)
+                            : d->flow->preview_with_sources(dt, std::move(provider), &*d->lease);
+        }();
+        collective_detail::collective_local_validation(mesh, "Reacting mixture immutable source receipt",
+            [&]
+            {
+                require(receipt->transport == flow_trial.transport_snapshot(),
+                    "Reaction receipt does not match the accepted transport trial.");
+                require(identical_sources(receipt->prepared.result.sources, flow_trial.integrated_sources()),
+                    "Reaction receipt does not match the exact applied source packets.");
+                require(
+                    receipt->prepared.result.thermal_receipt.get() == flow_trial.conditioned_thermal_receipt().get(),
+                    "Interphase receipt does not match the exact frozen flow thermal plan.");
+                require(receipt->prepared.result.eqmom_sources.get() == flow_trial.eqmom_source_receipt().get(),
+                    "EQMOM source receipt does not match the exact frozen flow source stage.");
+                if (flow_trial.conditioned_thermal_receipt())
+                {
+                    const auto evaluations = flow_trial.final_thermal_evaluations();
+                    require(
+                        evaluations.size() == flow_trial.state().cells.size(), "Final thermal receipt layout differs.");
+                    for (size_t c = 0; c < evaluations.size(); ++c)
+                        for (size_t a = 0; a < evaluations[c].phases.size(); ++a)
+                        {
+                            const auto& x = evaluations[c].phases[a];
+                            const auto& y = flow_trial.state().cells[c].phases[a];
+                            require(x.thermodynamics.get() == y.thermodynamics.get() && x.moles == y.moles &&
+                                        x.internal_energy == y.internal_energy && x.temperature == y.temperature &&
+                                        x.absolute_pressure == y.absolute_pressure,
+                                "Final thermal evaluation does not match the exact accepted phase state.");
+                        }
+                }
+                const auto events = flow_trial.integrated_gross_events();
+                const auto& supplied = receipt->prepared.result.gross_events;
+                require(events.size() == supplied.size(), "Reaction receipt gross cell layout differs.");
+                const auto enabled = std::ranges::count_if(
+                    d->flow->options().qbmm_families, [](const auto& family) { return bool(family); });
+                const auto pool_width =
+                    d->flow->options().qbmm_bulk_gas_pool
+                        ? Solver::qbmm_pool_gross_width(d->options.mechanism->catalog().species().size())
+                        : 0;
+                const auto native_width =
+                    Solver::QbmmSourceReceipt::gross_channels * static_cast<size_t>(enabled) + pool_width;
+                for (size_t c = 0; c < events.size(); ++c)
+                    require(events[c].size() == supplied[c].size() + native_width &&
+                                std::ranges::equal(std::span(events[c]).first(supplied[c].size()), supplied[c]),
+                        "Reaction receipt does not match the exact provider-supplied gross channels.");
+            });
+        const Solver::SourceStageContext final_context{flow_trial.transport_snapshot(), flow_trial.state(), mesh};
+        // ALE receipts were producer/phase/epoch validated inside the active source callback.
+        // The exact immutable transport/source/gross equality above binds that proof to the retained trial.
+        // Its live geometry is now rolled back, so only fixed-grid previews repeat live-epoch validation.
+        if (!d->motion)
+            d->source_engine->validate_face_receipts(receipt->prepared, final_context);
+        if (!d->flow->options().qbmm_families.empty())
+            d->flow->finalize_qbmm_balances(
+                flow_trial, std::span<const SpeciesSourceLedger>(receipt->prepared.ledgers));
+        auto statistics = d->totals(receipt->prepared.ledgers, flow_trial.integrated_sources(),
+            receipt->prepared.population_events, flow_trial.qbmm_source_cells(),
+            flow_trial.eqmom_source_receipt().get(), flow_trial.final_thermal_evaluations(),
+            flow_trial.diagnostics().source_evaluations, flow_trial.diagnostics());
+        if (has_qbmm)
+        {
+            const auto comm = mesh.owned_cell_map()->getComm();
+            Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, 1, &receipt->prepared.maximum_qbmm_source_substeps,
+                &statistics.maximum_qbmm_source_substeps);
+            Teuchos::reduceAll(*comm, Teuchos::REDUCE_SUM, 1, &receipt->prepared.qbmm_source_substep_retries,
+                &statistics.qbmm_source_substep_retries);
+        }
+        std::optional<MixtureVesselThermalDiagnostics> vessel_summary;
+        if (d->vessel_thermal)
+        {
+            collective_detail::collective_local_validation(mesh, "Retained vessel thermal receipt presence",
                 [&]
                 {
-                    stage_flow = [&](double elevation)
-                    {
-                        return d->flow->preview_vented(
-                            dt, *d->motion, elevation, make_provider(), &*d->lease, boundary);
-                    };
+                    require(flow_trial.diagnostics().vessel_thermal.has_value() &&
+                                bool(flow_trial.vessel_thermal_candidate),
+                        "Vessel thermal flow trial is missing its retained receipt or participant candidate.");
                 });
-            vented_preview.emplace(d->vented_surface->preview(*d->flow, d->options, *d->motion, dt, stage_flow));
-            return std::move(vented_preview->flow);
+            vessel_summary = d->vessel_thermal->summarize_diagnostics(mesh, *flow_trial.diagnostics().vessel_thermal);
         }
-        auto provider = make_provider();
-        if (d->motion)
-            return has_qbmm ? d->flow->preview_ale_with_qbmm_sources(
-                                  dt, *d->motion, target_surface, std::move(provider), &*d->lease)
-                            : d->flow->preview_ale_with_sources(
-                                  dt, *d->motion, target_surface, std::move(provider), &*d->lease);
-        return has_qbmm ? d->flow->preview_with_qbmm_sources(dt, std::move(provider), &*d->lease)
-                        : d->flow->preview_with_sources(dt, std::move(provider), &*d->lease);
-    }();
-    collective_detail::collective_local_validation(mesh, "Reacting mixture immutable source receipt",
-        [&]
-        {
-            require(receipt->transport == flow_trial.transport_snapshot(),
-                "Reaction receipt does not match the accepted transport trial.");
-            require(identical_sources(receipt->prepared.result.sources, flow_trial.integrated_sources()),
-                "Reaction receipt does not match the exact applied source packets.");
-            require(receipt->prepared.result.thermal_receipt.get() == flow_trial.conditioned_thermal_receipt().get(),
-                "Interphase receipt does not match the exact frozen flow thermal plan.");
-            require(receipt->prepared.result.eqmom_sources.get() == flow_trial.eqmom_source_receipt().get(),
-                "EQMOM source receipt does not match the exact frozen flow source stage.");
-            if (flow_trial.conditioned_thermal_receipt())
+        collective_detail::collective_local_validation(mesh, "Retain immutable reacting trial",
+            [&]
             {
-                const auto evaluations = flow_trial.final_thermal_evaluations();
-                require(evaluations.size() == flow_trial.state().cells.size(), "Final thermal receipt layout differs.");
-                for (size_t c = 0; c < evaluations.size(); ++c)
-                    for (size_t a = 0; a < evaluations[c].phases.size(); ++a)
-                    {
-                        const auto& x = evaluations[c].phases[a];
-                        const auto& y = flow_trial.state().cells[c].phases[a];
-                        require(x.thermodynamics.get() == y.thermodynamics.get() && x.moles == y.moles &&
-                                    x.internal_energy == y.internal_energy && x.temperature == y.temperature &&
-                                    x.absolute_pressure == y.absolute_pressure,
-                            "Final thermal evaluation does not match the exact accepted phase state.");
-                    }
-            }
-            const auto events = flow_trial.integrated_gross_events();
-            const auto& supplied = receipt->prepared.result.gross_events;
-            require(events.size() == supplied.size(), "Reaction receipt gross cell layout differs.");
-            const auto enabled = std::ranges::count_if(
-                d->flow->options().qbmm_families, [](const auto& family) { return bool(family); });
-            const auto pool_width =
-                d->flow->options().qbmm_bulk_gas_pool
-                    ? Solver::qbmm_pool_gross_width(d->options.mechanism->catalog().species().size())
-                    : 0;
-            const auto native_width =
-                Solver::QbmmSourceReceipt::gross_channels * static_cast<size_t>(enabled) + pool_width;
-            for (size_t c = 0; c < events.size(); ++c)
-                require(events[c].size() == supplied[c].size() + native_width &&
-                            std::ranges::equal(std::span(events[c]).first(supplied[c].size()), supplied[c]),
-                    "Reaction receipt does not match the exact provider-supplied gross channels.");
-        });
-    const Solver::SourceStageContext final_context{flow_trial.transport_snapshot(), flow_trial.state(), mesh};
-    // ALE receipts were producer/phase/epoch validated inside the active source callback.
-    // The exact immutable transport/source/gross equality above binds that proof to the retained trial.
-    // Its live geometry is now rolled back, so only fixed-grid previews repeat live-epoch validation.
-    if (!d->motion)
-        d->source_engine->validate_face_receipts(receipt->prepared, final_context);
-    if (!d->flow->options().qbmm_families.empty())
-        d->flow->finalize_qbmm_balances(flow_trial, std::span<const SpeciesSourceLedger>(receipt->prepared.ledgers));
-    auto statistics = d->totals(receipt->prepared.ledgers, flow_trial.integrated_sources(),
-        receipt->prepared.population_events, flow_trial.qbmm_source_cells(), flow_trial.eqmom_source_receipt().get(),
-        flow_trial.final_thermal_evaluations(), flow_trial.diagnostics().source_evaluations, flow_trial.diagnostics());
-    if (has_qbmm)
-    {
-        const auto comm = mesh.owned_cell_map()->getComm();
-        Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, 1, &receipt->prepared.maximum_qbmm_source_substeps,
-            &statistics.maximum_qbmm_source_substeps);
-        Teuchos::reduceAll(*comm, Teuchos::REDUCE_SUM, 1, &receipt->prepared.qbmm_source_substep_retries,
-            &statistics.qbmm_source_substep_retries);
+                data = std::make_shared<Trial::Data>();
+                data->owner = this;
+                data->revision = d->generation;
+                data->diagnostics = std::move(statistics);
+                data->vessel_thermal = flow_trial.vessel_thermal_candidate;
+                data->flow = std::move(flow_trial);
+                data->ledgers = std::move(receipt->prepared.ledgers);
+                data->face_receipts = std::move(receipt->prepared.face_receipts);
+                data->population_events = std::move(receipt->prepared.population_events);
+                if (vented_preview)
+                {
+                    data->vented_surface.emplace(std::move(vented_preview->surface));
+                    data->diagnostics.vented_surface.emplace(std::move(vented_preview->diagnostics));
+                }
+                if (vessel_summary)
+                    data->diagnostics.vessel_thermal = std::move(*vessel_summary);
+            });
+        // The flow trial retains the immutable provider lifetime. Release this
+        // temporary duplicate only after exact receipt verification and publication.
+        *receipt = {};
+        if (vessel_session)
+            vessel_session->finish(mesh);
     }
-    std::shared_ptr<Trial::Data> data;
-    collective_detail::collective_local_validation(mesh, "Retain immutable reacting trial",
-        [&]
-        {
-            data = std::make_shared<Trial::Data>();
-            data->owner = this;
-            data->revision = d->generation;
-            data->diagnostics = std::move(statistics);
-            data->flow = std::move(flow_trial);
-            data->ledgers = std::move(receipt->prepared.ledgers);
-            data->face_receipts = std::move(receipt->prepared.face_receipts);
-            data->population_events = std::move(receipt->prepared.population_events);
-            if (vented_preview)
-            {
-                data->vented_surface.emplace(std::move(vented_preview->surface));
-                data->diagnostics.vented_surface.emplace(std::move(vented_preview->diagnostics));
-            }
-        });
-    // The flow trial retains the immutable provider lifetime. Release this
-    // temporary duplicate only after exact receipt verification and publication.
-    *receipt = {};
+    catch (...)
+    {
+        if (vessel_session)
+            vessel_session->rollback(mesh);
+        throw;
+    }
     Trial result;
     result.d = std::move(data);
     return result;
@@ -2903,12 +2965,26 @@ void ReactingMixtureCoupler::commit(const Trial& trial)
             }
         });
     const Solver::ControllerRestartDiagnostics diagnostics{d->options.mechanism->reactions().size(), &candidate};
-    if (d->motion)
-        d->flow->commit_planar_impl(trial.d->flow, *d->motion, &*d->lease, &diagnostics);
-    else
-        d->flow->commit_fixed(trial.d->flow, &*d->lease, &diagnostics);
+    std::optional<reacting_vessel_thermal_detail::ReactingVesselThermal::CommitStaging> vessel_commit;
+    if (d->vessel_thermal)
+        vessel_commit.emplace(d->vessel_thermal->prepare_commit(mesh, trial.d->vessel_thermal));
+    try
+    {
+        if (d->motion)
+            d->flow->commit_planar_impl(trial.d->flow, *d->motion, &*d->lease, &diagnostics);
+        else
+            d->flow->commit_fixed(trial.d->flow, &*d->lease, &diagnostics);
+    }
+    catch (...)
+    {
+        if (vessel_commit)
+            vessel_commit->rollback(mesh);
+        throw;
+    }
     if (surface)
         d->vented_surface->publish(std::move(*surface));
+    if (vessel_commit)
+        vessel_commit->publish();
     d->diagnostics = std::move(candidate);
     ++d->generation;
 }
@@ -2932,6 +3008,8 @@ ReactingMixtureCoupler::Checkpoint ReactingMixtureCoupler::checkpoint() const
                 result.vented_surface =
                     std::make_shared<const reacting_surface_detail::Checkpoint>(d->vented_surface->checkpoint());
         });
+    if (d->vessel_thermal)
+        result.vessel_thermal = d->vessel_thermal->checkpoint(*d->flow->mesh());
     return result;
 }
 void ReactingMixtureCoupler::restore(const Checkpoint& checkpoint)
@@ -2952,12 +3030,26 @@ void ReactingMixtureCoupler::restore(const Checkpoint& checkpoint)
                 surface.emplace(d->vented_surface->prepare_restore(*checkpoint.vented_surface));
             }
         });
-    if (d->motion)
-        d->flow->restore(checkpoint.flow, *d->motion, &*d->lease);
-    else
-        d->flow->restore(checkpoint.flow, &*d->lease);
+    std::optional<reacting_vessel_thermal_detail::ReactingVesselThermal::CommitStaging> vessel_restore;
+    if (d->vessel_thermal)
+        vessel_restore.emplace(d->vessel_thermal->prepare_restore(*d->flow->mesh(), checkpoint.vessel_thermal));
+    try
+    {
+        if (d->motion)
+            d->flow->restore(checkpoint.flow, *d->motion, &*d->lease);
+        else
+            d->flow->restore(checkpoint.flow, &*d->lease);
+    }
+    catch (...)
+    {
+        if (vessel_restore)
+            vessel_restore->rollback(*d->flow->mesh());
+        throw;
+    }
     if (surface)
         d->vented_surface->publish(std::move(*surface));
+    if (vessel_restore)
+        vessel_restore->disarm();
     d->diagnostics = std::move(restored);
     ++d->generation;
 }
@@ -2965,6 +3057,8 @@ void ReactingMixtureCoupler::restore(const Checkpoint& checkpoint)
 std::vector<std::byte> ReactingMixtureCoupler::serialize_qbmm_restart() const
 {
     require(!d->vented_surface, "Vented surface state requires the coupled portable restart format.");
+    require(
+        !d->vessel_thermal, "Vessel thermal participant state requires the Phase 6 coupled portable restart format.");
     if (!d->motion && !d->flow->options().qbmm_model.bulk_gas_conversion &&
         !d->flow->options().qbmm_model.capillarity && !uses_qbmm_explicit_transport(d->flow->options().qbmm_model))
         return d->flow->serialize_qbmm_restart();
@@ -2977,6 +3071,8 @@ std::vector<std::byte> ReactingMixtureCoupler::serialize_qbmm_restart() const
 void ReactingMixtureCoupler::restore_qbmm_restart(std::span<const std::byte> payload)
 {
     require(!d->vented_surface, "Vented surface state requires the coupled portable restart format.");
+    require(
+        !d->vessel_thermal, "Vessel thermal participant state requires the Phase 6 coupled portable restart format.");
     const auto& mesh = *d->flow->mesh();
     collective_detail::require_uniform_value(mesh, d->generation, "Reacting mixture restart generation");
     require(d->generation != std::numeric_limits<std::uint64_t>::max(),
