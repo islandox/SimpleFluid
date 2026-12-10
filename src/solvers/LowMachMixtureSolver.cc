@@ -819,7 +819,7 @@ void LowMachMixtureSolver::Implementation::validate_forced_linear_geometry() con
 
 void LowMachMixtureSolver::Implementation::validate_planar_controller_authority(const PlanarMotion& motion) const
 {
-    check(!active_qbmm_controller || active_controller_motion == motion.d_authority,
+    check((!active_controller_motion && !active_qbmm_controller) || active_controller_motion == motion.d_authority,
         "The reacting controller is bound to different geometry or motion authority.");
     check(active_qbmm_controller || !accepted_qbmm_controller || accepted_planar_motion == motion.d_authority,
         "Fixed reacting QBMM history requires a configured planar controller before moving replay.");
@@ -4832,7 +4832,7 @@ LowMachMixtureSolver::ControllerLease LowMachMixtureSolver::acquire_controller()
 }
 LowMachMixtureSolver::ControllerLease LowMachMixtureSolver::acquire_controller_for(std::string_view signature,
     bool legacy_compatible, std::optional<Vector> body_acceleration, const PlanarMotion* motion,
-    const ControllerRestartDiagnostics* restart)
+    const ControllerRestartDiagnostics* restart, bool coupled_restart_required)
 {
     std::optional<std::uint64_t> binding;
     collective_detail::collective_local_validation(*d->mesh, "Low-Mach acquire controller",
@@ -4884,11 +4884,14 @@ LowMachMixtureSolver::ControllerLease LowMachMixtureSolver::acquire_controller_f
     collective_detail::require_uniform_value(*d->mesh, binding.value_or(0), "QBMM controller binding signature");
     collective_detail::require_uniform_value(*d->mesh, int(legacy_compatible), "QBMM controller legacy compatibility");
     collective_detail::require_uniform_value(
+        *d->mesh, int(coupled_restart_required), "Low-Mach controller coupled restart requirement");
+    collective_detail::require_uniform_value(
         *d->mesh, int(d->qbmm_legacy_default_only), "QBMM legacy restart configuration restriction");
     d->active_qbmm_controller = binding;
-    d->active_controller_motion = binding && motion ? motion->d_authority : PlanarMotion::Authority{};
+    d->active_controller_motion = motion ? motion->d_authority : PlanarMotion::Authority{};
     d->active_body_acceleration = acceleration_components(body_acceleration);
     d->active_legacy_compatible = legacy_compatible;
+    d->active_coupled_restart_required = coupled_restart_required;
     d->controller_active = true;
     ++d->controller_id;
     ++d->trial_nonce;
@@ -4904,6 +4907,7 @@ void LowMachMixtureSolver::release_controller(std::uint64_t id) noexcept
         d->active_qbmm_controller.reset();
         d->active_controller_motion.reset();
         d->active_body_acceleration.reset();
+        d->active_coupled_restart_required = false;
         if (d->trial_nonce != std::numeric_limits<std::uint64_t>::max())
             ++d->trial_nonce;
     }

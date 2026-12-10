@@ -35,6 +35,8 @@ using Bytes = std::vector<std::byte>;
 
 inline constexpr std::uint64_t coupled_magic = 0x545352434d4c5334ULL; // "4SLMCRST"
 inline constexpr std::uint64_t coupled_version = 14;
+// Distinct from every legacy capability mask, which occupied this word in the initial v14 layout.
+inline constexpr std::uint64_t coupled_schema = 0x534c4d4356303032ULL;
 inline constexpr std::size_t word_size = sizeof(std::uint64_t);
 inline constexpr std::uint64_t fnv_basis = 14695981039346656037ULL;
 inline constexpr std::uint64_t fnv_prime = 1099511628211ULL;

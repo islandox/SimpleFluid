@@ -162,14 +162,19 @@ struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::Implementation
     Diagnostics diagnostics;
     std::shared_ptr<const QbmmPublication> qbmm_publication;
     std::optional<std::uint64_t> active_qbmm_controller, accepted_qbmm_controller;
-    PlanarMotion::Authority active_controller_motion; ///< With a controller stamp, empty denotes fixed geometry.
+    PlanarMotion::Authority active_controller_motion; ///< Exact motion authority of the active reacting controller.
     std::optional<std::array<double, 3>> active_body_acceleration, accepted_count_only_body_acceleration;
     bool count_only_force_provenance_recorded = false;
     bool explicit_family_force_recorded = false;
     mutable bool forced_linear_geometry_validated = false;
     bool needs_restart_controller = false;
     bool qbmm_legacy_default_only = false, active_legacy_compatible = true;
+    bool active_coupled_restart_required = false;
     bool initialized = false, controller_active = false;
+    bool requires_coupled_restart() const noexcept
+    {
+        return active_coupled_restart_required || options.turbulence.model != TurbulenceModelType::Laminar;
+    }
     bool has_forced_family_provenance() const noexcept
     {
         return explicit_family_force_recorded && diagnostics.body_acceleration_m_per_s2.has_value();

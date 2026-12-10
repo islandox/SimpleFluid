@@ -11,8 +11,10 @@
 
 #include <cstdint>
 #include <exception>
+#include <functional>
 #include <limits>
 #include <optional>
+#include <type_traits>
 #include <utility>
 
 namespace SimpleFluid::Reacting::reacting_coupled_restart_detail
@@ -23,6 +25,7 @@ using IoWriter = coupled_restart_io::Writer;
 using IoReader = coupled_restart_io::Reader;
 using coupled_restart_io::checksum;
 using coupled_restart_io::coupled_magic;
+using coupled_restart_io::coupled_schema;
 using coupled_restart_io::coupled_version;
 using coupled_restart_io::require;
 using coupled_restart_io::require_uniform_bytes;
@@ -99,6 +102,17 @@ std::vector<std::byte> encode_uniform_config(const CouplerView& view)
 
 void write_coupler_diagnostics(IoWriter& w, const ReactingMixtureCoupler::Diagnostics& d)
 {
+    w.flag(d.vented_surface.has_value());
+    if (d.vented_surface)
+    {
+        w.signed_int(d.vented_surface->height_iterations);
+        w.number(d.vented_surface->geometry_elevation);
+    }
+    const bool has_interval = d.correctors > 0;
+    w.flag(has_interval);
+    if (!has_interval)
+        return;
+
     w.signed_int(d.correctors);
     w.double_vector(d.reaction_extents);
     w.double_vector(d.forward_reaction_extents);
@@ -113,12 +127,6 @@ void write_coupler_diagnostics(IoWriter& w, const ReactingMixtureCoupler::Diagno
     w.double_vector(d.population_number_changes);
     w.word(d.maximum_qbmm_source_substeps);
     w.word(d.qbmm_source_substep_retries);
-    w.flag(d.vented_surface.has_value());
-    if (d.vented_surface)
-    {
-        w.signed_int(d.vented_surface->height_iterations);
-        w.number(d.vented_surface->geometry_elevation);
-    }
     w.flag(d.vessel_thermal.has_value());
     if (d.vessel_thermal)
     {
@@ -127,7 +135,7 @@ void write_coupler_diagnostics(IoWriter& w, const ReactingMixtureCoupler::Diagno
         w.word(vt.recipient_phase);
         w.number(vt.interval_start_s);
         w.number(vt.time_step_s);
-        w.word(vt.geometry_epoch);
+        w.word(0); // Geometry epochs are process-local. Restore binds to the published mesh.
         w.signed_int(vt.evaluations);
         w.number(vt.maximum_residual);
         w.number(vt.outward_energy_j);
@@ -141,7 +149,16 @@ ReactingMixtureCoupler::Diagnostics read_coupler_diagnostics(IoReader& r, std::s
     std::optional<double>& out_vented_elev)
 {
     ReactingMixtureCoupler::Diagnostics d{};
+    if (r.flag())
+    {
+        out_vented_iters = r.signed_int();
+        out_vented_elev = r.number();
+    }
+    if (!r.flag())
+        return d;
+
     d.correctors = r.signed_int();
+    require(d.correctors > 0, "Coupled v14 accepted interval has no controller correctors.");
     d.reaction_extents = r.double_vector();
     d.forward_reaction_extents = r.double_vector();
     d.reverse_reaction_extents = r.double_vector();
@@ -163,17 +180,12 @@ ReactingMixtureCoupler::Diagnostics read_coupler_diagnostics(IoReader& r, std::s
     d.qbmm_source_substep_retries = r.word();
     if (r.flag())
     {
-        out_vented_iters = r.signed_int();
-        out_vented_elev = r.number();
-    }
-    if (r.flag())
-    {
         auto& vt = d.vessel_thermal.emplace();
         vt.configuration_signature = r.text();
         vt.recipient_phase = r.word();
         vt.interval_start_s = r.number();
         vt.time_step_s = r.number();
-        vt.geometry_epoch = r.word();
+        r.expect_word(0, "Coupled v14 vessel diagnostics carry a process-local geometry epoch.");
         vt.evaluations = r.signed_int();
         vt.maximum_residual = r.number();
         vt.outward_energy_j = r.number();
@@ -223,6 +235,7 @@ std::vector<std::byte> Access::serialize(const CouplerView& view)
         {
             w.word(coupled_magic);
             w.word(coupled_version);
+            w.word(coupled_schema);
             w.word(flags);
             w.blob(config_blob);
             w.word(view.generation);
@@ -264,7 +277,7 @@ void Access::restore(const CouplerView& view, std::span<const std::byte> payload
             validate_vessel_serializer(view);
             expected_config = encode_uniform_config(view);
 
-            require(payload.size() >= 6 * word_size, "Truncated coupled v14 portable restart archive.");
+            require(payload.size() >= 7 * word_size, "Truncated coupled v14 portable restart archive.");
             IoReader trailer(payload.last(2 * word_size));
             const std::uint64_t saved_checksum = trailer.word();
             archived_image_checksum = trailer.word();
@@ -275,6 +288,7 @@ void Access::restore(const CouplerView& view, std::span<const std::byte> payload
             IoReader r(body);
             r.expect_word(coupled_magic, "Wrong coupled v14 portable restart magic.");
             r.expect_word(coupled_version, "Unsupported coupled portable restart version (expected v14).");
+            r.expect_word(coupled_schema, "Unsupported coupled v14 portable restart schema.");
             r.expect_word(expected_flags, "Coupled v14 restart capability flags differ from receiver.");
             r.expect_blob(expected_config, "Coupled v14 restart configuration, schema, providers, or walls differ.");
             saved_generation = r.word();
@@ -327,7 +341,13 @@ void Access::restore(const CouplerView& view, std::span<const std::byte> payload
             require(dr.remaining.empty(), "Trailing bytes in coupled v14 diagnostics.");
             require(vented_iters.has_value() == (view.vented_surface != nullptr),
                 "Coupled v14 vented diagnostics presence differs.");
-            restored_diag.flow = prepared_flow.diagnostics;
+            if (prepared_surface)
+            {
+                require(*vented_iters >= 0 && *vented_elev == prepared_flow.surface_elevation,
+                    "Coupled v14 vented diagnostics disagree with the saved motion frame.");
+                restored_diag.vented_surface = reacting_surface_detail::ReactingVentedSurface::checkpoint_diagnostics(
+                    *prepared_surface, *vented_iters, *vented_elev);
+            }
         });
 
     SP<const ThermalStepParticipant<DefaultTpetraTypes>::State> prior_vessel_state;
@@ -343,8 +363,15 @@ void Access::restore(const CouplerView& view, std::span<const std::byte> payload
     }
 
     bool participant_restore_started = false;
-    auto restore_participant = [&]()
+    const auto stage_controller = [&]()
     {
+        collective_detail::collective_local_validation(mesh, "Stage coupled v14 controller diagnostics",
+            [&]
+            {
+                restored_diag.flow = prepared_flow.diagnostics;
+                if (restored_diag.vessel_thermal)
+                    restored_diag.vessel_thermal->geometry_epoch = mesh.geometry_epoch();
+            });
         if (!view.vessel_thermal)
             return;
         participant_restore_started = true;
@@ -358,35 +385,26 @@ void Access::restore(const CouplerView& view, std::span<const std::byte> payload
                     "Restored ThermalStepParticipant configuration signature changed.");
             });
     };
+    std::function<void()> on_staged_before_publish;
+    collective_detail::collective_local_validation(
+        mesh, "Prepare coupled v14 controller staging callback", [&] { on_staged_before_publish = stage_controller; });
 
     try
     {
         coupled_restart_detail::Access::apply_prepared_restore(
-            view.flow, view.motion, view.lease, std::move(prepared_flow), restore_participant);
+            view.flow, view.motion, view.lease, std::move(prepared_flow), on_staged_before_publish);
     }
     catch (...)
     {
         if (participant_restore_started)
-        {
-            try
-            {
-                view.vessel_thermal->participant()->restore_state(*prior_vessel_state);
-            }
-            catch (...)
-            {
-            }
-        }
+            collective_detail::collective_local_validation(mesh, "Restore external thermal participant baseline",
+                [&] { view.vessel_thermal->participant()->restore_state(*prior_vessel_state); });
         throw;
     }
 
     if (prepared_surface)
-    {
         view.vented_surface->publish(std::move(*prepared_surface));
-        restored_diag.vented_surface = view.vented_surface->initial_diagnostics();
-        restored_diag.vented_surface->height_iterations = *vented_iters;
-        restored_diag.vented_surface->geometry_elevation = *vented_elev;
-    }
-    restored_diag.flow = view.flow.diagnostics();
+    static_assert(std::is_nothrow_move_assignable_v<ReactingMixtureCoupler::Diagnostics>);
     view.diagnostics = std::move(restored_diag);
     ++view.generation;
 }

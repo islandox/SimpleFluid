@@ -37,7 +37,8 @@ LowMachMixtureSolver::PlanarMotionFrame LowMachMixtureSolver::capture_planar_mot
     PlanarMotionFrame frame{};
     frame.epoch = mesh_geometry_epoch(*d->mesh);
     frame.preserve = forced || d->preserves_planar_trial() || viscous_momentum_detail::enabled(d->options) ||
-                     !d->options.eqmom_families.empty() || d->diagnostics.vented_surface.has_value();
+                     !d->options.eqmom_families.empty() || d->diagnostics.vented_surface.has_value() ||
+                     (d->active_controller_motion && d->options.qbmm_families.empty());
     if (frame.preserve)
         collective_detail::collective_local_validation(*d->mesh, "Accepted planar motion history",
             [&]

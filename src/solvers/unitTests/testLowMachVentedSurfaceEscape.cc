@@ -11,6 +11,7 @@
 #include <array>
 #include <cmath>
 #include <cstdlib>
+#include <limits>
 #include <memory>
 #include <numbers>
 #include <numeric>
@@ -564,6 +565,52 @@ INSTANTIATE_TEST_SUITE_P(Integrators, VentedEscapeIntegrator,
         Integrator{"RealizabilityOnly", Scheme::RealizableLinearSSPRK2, true},
         Integrator{"TvdMc", Scheme::TvdMc, true}),
     [](const testing::TestParamInfo<Integrator>& info) { return info.param.name; });
+
+TEST_F(LowMachVentedSurfaceEscape, PortableRestartRetainsSubUlpHeadspaceEscapeCredit)
+{
+    Vessel live({0., 1., 2.}, {0., 1.}, false, {.compressibility = 1. / 128., .scheme = Scheme::KineticEuler});
+    Vessel resumed({0., 1., 2.}, {0., 1.}, false, {.compressibility = 1. / 128., .scheme = Scheme::KineticEuler});
+    double slip = speed;
+    const auto prepare = [&](Vessel& v)
+    {
+        const auto fingerprint = v.catalog->fingerprint();
+        v.options.qbmm_eos_law_identities = {ThermalLawIdentity{"escape test liquid", 1, fingerprint}, std::nullopt};
+        v.options.eqmom_slip_laws[vapor] = std::make_shared<const Flow::EqmomNativeSlipLaw>(Flow::EqmomNativeSlipLaw{
+            "programmed test slip", 1, fingerprint, [&](const EqmomSlipSample&, const EqmomSolverCell&)
+            { return Vector{0., 0., slip}; }, [](std::size_t, const Vector& a) { return a.norm(); }});
+        v.initialize();
+    };
+    prepare(live);
+    prepare(resumed);
+    Coupler uninterrupted(live.flow, live.reacting(live.surface(true)));
+    Coupler restarted(resumed.flow, resumed.reacting(resumed.surface(true)));
+
+    const double baseline = receiver_amount(uninterrupted.advance(dt).vented_surface->surface);
+    ASSERT_GT(baseline, 0.);
+    const double next = std::nextafter(baseline, std::numeric_limits<double>::infinity());
+    const double ulp = next - baseline;
+    // Drive two small deliveries in the same binade. Each is below half an ULP, but their sum rounds up.
+    slip = speed * (.375 * ulp / baseline);
+    const auto first = uninterrupted.advance(dt);
+    const auto check_sub_ulp_credit = [&](const Coupler::Diagnostics& diagnostics)
+    {
+        const double credit = diagnostics.flow.eqmom_escape.at(vapor)->species_moles[2];
+        EXPECT_GT(credit, .25 * ulp);
+        EXPECT_LT(credit, .5 * ulp);
+        return credit;
+    };
+    check_sub_ulp_credit(first);
+    EXPECT_EQ(receiver_amount(first.vented_surface->surface), baseline);
+    restarted.restore_coupled_restart(uninterrupted.serialize_coupled_restart());
+    EXPECT_EQ(receiver_amount(restarted.diagnostics().vented_surface->surface), baseline);
+
+    const auto continued = uninterrupted.advance(dt);
+    const auto restored = restarted.advance(dt);
+    EXPECT_EQ(check_sub_ulp_credit(restored), check_sub_ulp_credit(continued));
+    EXPECT_EQ(receiver_amount(continued.vented_surface->surface), next);
+    EXPECT_EQ(receiver_amount(restored.vented_surface->surface), next);
+    EXPECT_EQ(restored.vented_surface->receiver.at(vapor)->species_moles[2], next);
+}
 
 TEST_F(LowMachVentedSurfaceEscape, FullRingKineticTransportCrossesAxialFacesAndEscapes)
 {
