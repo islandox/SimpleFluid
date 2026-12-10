@@ -290,6 +290,9 @@ struct SourceEngine
                         physical_volumes[p] = solved.total_volume_m3;
                         continue;
                     }
+                    // Sectional rates use the transported count and shape at the bubble pressures.
+                    if (eqmom_bound(p))
+                        continue;
                     std::vector<double> x(ns);
                     for (size_t i = 0; i < ns; ++i)
                         x[i] = double(phase.moles[i] / moles.value());
@@ -2936,12 +2939,12 @@ ReactingMixtureCoupler::Trial ReactingMixtureCoupler::preview(double dt)
         // temporary duplicate only after exact receipt verification and publication.
         *receipt = {};
         if (vessel_session)
-            vessel_session->finish(mesh);
+            vessel_session->restore_accepted(mesh);
     }
     catch (...)
     {
         if (vessel_session)
-            vessel_session->rollback(mesh);
+            vessel_session->restore_accepted(mesh);
         throw;
     }
     Trial result;
@@ -2970,6 +2973,8 @@ void ReactingMixtureCoupler::commit(const Trial& trial)
                 surface.emplace(d->vented_surface->prepare_commit(*trial.d->vented_surface));
             }
         });
+    if (!d->motion)
+        d->flow->require_fixed_trial_selection(trial.d->flow);
     const Solver::ControllerRestartDiagnostics diagnostics{d->options.mechanism->reactions().size(), &candidate};
     std::optional<reacting_vessel_thermal_detail::ReactingVesselThermal::CommitStaging> vessel_commit;
     if (d->vessel_thermal)
@@ -2991,6 +2996,12 @@ void ReactingMixtureCoupler::commit(const Trial& trial)
         d->vented_surface->publish(std::move(*surface));
     if (vessel_commit)
         vessel_commit->publish();
+    if (d->motion && candidate.flow.turbulence)
+    {
+        const auto& accepted = *d->flow->diagnostics().turbulence;
+        candidate.flow.turbulence->geometry_epoch = accepted.geometry_epoch;
+        candidate.flow.turbulence->wall_distance_epoch = accepted.wall_distance_epoch;
+    }
     d->diagnostics = std::move(candidate);
     ++d->generation;
 }
@@ -3036,6 +3047,8 @@ void ReactingMixtureCoupler::restore(const Checkpoint& checkpoint)
                 surface.emplace(d->vented_surface->prepare_restore(*checkpoint.vented_surface));
             }
         });
+    if (!d->motion)
+        d->flow->require_fixed_checkpoint_selection(checkpoint.flow);
     std::optional<reacting_vessel_thermal_detail::ReactingVesselThermal::CommitStaging> vessel_restore;
     if (d->vessel_thermal)
         vessel_restore.emplace(d->vessel_thermal->prepare_restore(*d->flow->mesh(), checkpoint.vessel_thermal));
@@ -3056,6 +3069,12 @@ void ReactingMixtureCoupler::restore(const Checkpoint& checkpoint)
         d->vented_surface->publish(std::move(*surface));
     if (vessel_restore)
         vessel_restore->disarm();
+    if (d->motion && restored.flow.turbulence)
+    {
+        const auto& accepted = *d->flow->diagnostics().turbulence;
+        restored.flow.turbulence->geometry_epoch = accepted.geometry_epoch;
+        restored.flow.turbulence->wall_distance_epoch = accepted.wall_distance_epoch;
+    }
     d->diagnostics = std::move(restored);
     ++d->generation;
 }

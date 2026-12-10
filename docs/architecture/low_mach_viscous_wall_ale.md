@@ -85,7 +85,7 @@ where:
 - $\mathbf{f}_c$ retains the existing physical drift-momentum change, pressure gradient, and external/body force density (including exact balanced hydrostatic cancellation when `body_acceleration` is active).
 - $\mathbf{T}_{f,\mathrm{impl}}$ is the implicit componentwise Laplacian traction assembled by `FVM::TransportSystemFactory` with the patch Dirichlet/Neumann conditions:
   - Interior face $f$ (owner $L$, neighbor $R$): $\mathbf{T}_{f,\mathrm{impl}} = \mu_f \frac{A_f}{d_f} (\mathbf{u}_R^{\mathrm{pred}} - \mathbf{u}_L^{\mathrm{pred}})$ (owner-oriented, equal and opposite on $L$ and $R$).
-  - Dirichlet wall face $f$ (owner $c$, wall velocity $\mathbf{u}_{w,f}$): $\mathbf{T}_{f,\mathrm{impl}} = \mu_c \frac{A_f}{d_{cf}} (\mathbf{u}_{w,f} - \mathbf{u}_c^{\mathrm{pred}})$ (using the exact same face diffusivity and orthogonal distance metric $A_f / d_{cf}$ used by `TransportSystemFactory`).
+  - Dirichlet wall face $f$ (owner $c$, wall velocity $\mathbf{u}_{w,f}$): $\mathbf{T}_{f,\mathrm{impl}} = \mu_{w,f} \frac{A_f}{d_{cf}} (\mathbf{u}_{w,f} - \mathbf{u}_c^{\mathrm{pred}})$ using the face diffusivity and metric of `TransportSystemFactory`. Resolved SST patches use the owner molecular viscosity for $\mu_{w,f}$. Other patches use the owner momentum diffusivity. The explicit wall cross-stress uses the same $\mu_{w,f}$.
   - Neumann (`Slip`) component on wall face $f$: zero implicit traction.
 - $\mathbf{T}_{f,\mathrm{cross}}(\mathbf{u}^*)$ is the explicit lagged cross-component traction evaluated on the synchronized current outer-corrector velocity iterate $\mathbf{u}^*$ (initialized from accepted $\mathbf{u}^n$ on corrector 0):
   $$\mathbf{T}_{f,\mathrm{cross}}(\mathbf{u}^*) = A_f \, \mu_f \left((\nabla \mathbf{u}^*)_f^T - \frac{2}{3}(\nabla \cdot \mathbf{u}^*)_f \mathbf{I}\right) \cdot \mathbf{n}_f$$
@@ -120,7 +120,7 @@ After `VariableDensityMomentumDriver::advance` converges to $\mathbf{u}^{\mathrm
 $$\mathbf{J}_{w,f} = \Delta t \left(\mathbf{T}_{f,\mathrm{impl}}(\mathbf{u}^{\mathrm{pred}}, \mathbf{u}_{w,f}) + \mathbf{T}_{f,\mathrm{cross}}(\mathbf{u}^*)\right)$$
 
 using the same FVM wall coefficient
-$\mu_c A_f(\mathbf{n}_f\cdot\mathbf{d}_{cf})/(\mathbf{d}_{cf}\cdot\mathbf{d}_{cf})$
+$\mu_{w,f} A_f(\mathbf{n}_f\cdot\mathbf{d}_{cf})/(\mathbf{d}_{cf}\cdot\mathbf{d}_{cf})$
 and boundary value that entered the momentum solve. Reuse the cross-traction
 stored during that corrector. Accumulate $\mathbf{J}_{\mathrm{wall,visc}} = \sum_{f \in \partial\Omega} \mathbf{J}_{w,f}$ using `CompensatedSum<double>` (reducing across all ranks collectively, including empty owners).
 

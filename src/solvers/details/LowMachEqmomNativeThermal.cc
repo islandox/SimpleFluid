@@ -192,22 +192,28 @@ ThermodynamicBounds pressure_temperature_bounds(
     return bounds;
 }
 
+PhaseCaloricState sample_phase_caloric(const Solver::CellState& cell, const Solver::Options& options, std::size_t index,
+    double temperature, double pressure)
+{
+    if (const auto* schema = family(options, index))
+    {
+        const auto stock = make_stock(*schema, cell, index);
+        const auto physical = make_phase_sample(sample_family(cell, options, index, stock, temperature, pressure));
+        return {physical.volume_m3, physical.internal_energy_J, physical.dynamic_viscosity,
+            std::abs(temperature * physical.dinternal_energy_dT),
+            std::fma(pressure, physical.dvolume_dT, physical.dinternal_energy_dT)};
+    }
+    auto data = qbmm_capillary_detail::phase_data(cell, options, index, pressure, {});
+    const auto physical = qbmm_capillary_detail::sample_phase(cell, options, index, pressure, temperature, data);
+    return {physical.volume, physical.energy, physical.viscosity, std::abs(temperature * physical.energy_T),
+        physical.enthalpy_T};
+}
+
 PhaseCaloricState sample_accepted_phase(
     const Solver::CellState& cell, const Solver::Options& options, std::size_t index)
 {
     const auto& phase = cell.phases[index];
-    if (const auto* schema = family(options, index))
-    {
-        const auto stock = make_stock(*schema, cell, index);
-        const auto physical =
-            make_phase_sample(sample_family(cell, options, index, stock, phase.temperature, phase.absolute_pressure));
-        return {physical.volume_m3, physical.internal_energy_J, physical.dynamic_viscosity,
-            std::abs(phase.temperature * physical.dinternal_energy_dT)};
-    }
-    auto data = qbmm_capillary_detail::phase_data(cell, options, index, phase.absolute_pressure, {});
-    const auto physical =
-        qbmm_capillary_detail::sample_phase(cell, options, index, phase.absolute_pressure, phase.temperature, data);
-    return {physical.volume, physical.energy, physical.viscosity, std::abs(phase.temperature * physical.energy_T)};
+    return sample_phase_caloric(cell, options, index, phase.temperature, phase.absolute_pressure);
 }
 
 PhaseThermalRecovery recover_initial(

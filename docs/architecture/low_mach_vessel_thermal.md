@@ -60,18 +60,26 @@ correctors, outer Phase 3 free-surface height trials, and caller retries:
    - Before `preview()` returns (either normally or on any exception/rollback),
      restore `*accepted_state` on the participant so accepted host inventories and
      substep baselines remain untouched when multiple previews are retained or
-     discarded.
+     discarded. Every rank records a successful restore only after collective
+     validation. If the first restore fails on any rank, all ranks retry the
+     baseline restore together.
 4. **Commit (`ReactingMixtureCoupler::commit`) and rollback:**
+   - Verify that all ranks selected the same retained fixed-grid preview before
+     staging any participant state.
    - Capture current accepted participant state before mutating state.
-   - Restore `*trial_candidate` and execute collective `participant->validate_commit()`
-     while flow, geometry, and surface state are still reversible.
+   - Restore `*trial_candidate` and fence its result before executing the separate
+     collective `participant->validate_commit()` stage. Flow, geometry, and
+     surface state remain reversible through both stages.
    - Commit the flow state (including ALE motion / geometry), publish Phase 3
      vented surface state if active, update diagnostics/generation, and invoke
      `participant->commit()` (`noexcept`) **once** after no throwing operation
      remains. On any failure prior to flow commit, restore the prior accepted
      participant state collectively.
-   - `ReactingMixtureCoupler::checkpoint()` and `restore()` also snapshot and
-     restore `participant->capture_state()`.
+   - `ReactingMixtureCoupler::checkpoint()` also snapshots participant state.
+     During `restore()`, ranks agree on the selected fixed-grid checkpoint and
+     capture the current accepted participant baseline before restoring any
+     saved state. A failure during participant or flow restore reinstates that
+     baseline on all ranks.
 
 ## Boundary Heat Flux Receipt and Energy Accounting
 
@@ -120,7 +128,9 @@ corrector iteration:
    it into the diagonal cell heat-capacity / conductance system alongside any
    active interior Fourier contact conductances.
 3. Solve for the next `thermodynamic_guess` temperature field clamped to cell
-   EOS bounds.
+   EOS bounds. The cell heat capacity sums the phase enthalpy derivatives at
+   fixed carrier pressure. For capillary families, this includes the temperature
+   response of bubble volume and energy at Laplace-shifted gas pressures.
 4. This tangent affects **only** the next candidate temperature guess; the physical
    fluid energy increment and global conservation ledger always use **only** the
    participant's frozen physical boundary flux $q_f$.

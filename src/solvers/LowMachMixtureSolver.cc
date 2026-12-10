@@ -417,26 +417,10 @@ struct CaloricCell
 // U_new+p_new*V_new = U_adv+source+p_new*V_adv owns actual phase-volume work once.
 CaloricCell recover_enthalpy(const Solver::CellState& transported, std::span<const double> advected_volumes, double p0,
     const Solver::Options& options, bool check_exact_enthalpy_seed,
-    const FrozenInterphasePlan* conditioned_plan = nullptr, std::span<const double> advected_energy = {},
+    const FrozenInterphasePlan* conditioned_plan = nullptr, std::span<const double> caloric_energy_target = {},
     std::span<double> temperature_resolution = {}, std::span<qbmm_capillary_detail::PressureSeeds> capillary_seeds = {},
-    const eqmom_native_detail::SourceBatch* eqmom_sources = nullptr, std::size_t owned_cell = 0,
-    double wall_energy = 0.0, std::optional<std::size_t> wall_recipient_phase = std::nullopt, double turb_energy = 0.0,
-    std::optional<std::size_t> turb_recipient_phase = std::nullopt)
+    const eqmom_native_detail::SourceBatch* eqmom_sources = nullptr, std::size_t owned_cell = 0)
 {
-    std::vector<double> adjusted_advected_energy;
-    const auto effective_advected_energy = [&]() -> std::span<const double>
-    {
-        const bool has_wall = wall_recipient_phase && wall_energy != 0.0;
-        const bool has_turb = turb_recipient_phase && turb_energy != 0.0;
-        if ((!has_wall && !has_turb) || advected_energy.empty())
-            return advected_energy;
-        adjusted_advected_energy.assign(advected_energy.begin(), advected_energy.end());
-        if (has_wall)
-            adjusted_advected_energy.at(*wall_recipient_phase) += wall_energy;
-        if (has_turb)
-            adjusted_advected_energy.at(*turb_recipient_phase) += turb_energy;
-        return adjusted_advected_energy;
-    }();
     if (!options.eqmom_families.empty())
     {
         const double pressure = p0 + transported.mechanical_pressure;
@@ -452,13 +436,13 @@ CaloricCell recover_enthalpy(const Solver::CellState& transported, std::span<con
                 const auto frozen_phases =
                     eqmom_native_detail::conditioned_phase_closures(transported, options, eqmom_sources, owned_cell);
                 conditioned = conditioned_thermal_detail::evaluate_with_resolution(*conditioned_plan, prior_phases,
-                    effective_advected_energy, advected_volumes, pressure, options.thermal_mode,
+                    caloric_energy_target, advected_volumes, pressure, options.thermal_mode,
                     {options.conservation_relative_tolerance, options.thermal_relative_tolerance},
                     temperature_resolution, frozen_phases);
                 NativeSum energy;
                 for (std::size_t a = 0; a < prior_phases.size(); ++a)
                 {
-                    energy += effective_advected_energy[a];
+                    energy += caloric_energy_target[a];
                     for (const auto part : conditioned->raw_applied_phase_energy[a])
                         for (const auto term : detail::binary64::split_storage(part))
                             energy += term;
@@ -482,14 +466,14 @@ CaloricCell recover_enthalpy(const Solver::CellState& transported, std::span<con
                 conditioned->viscosities = recovered.viscosities;
                 conditioned->caloric_scales = recovered.caloric_scales;
                 conditioned->empty_phase_energy_roundoff = 0;
-                for (std::size_t a = 0; a < effective_advected_energy.size(); ++a)
+                for (std::size_t a = 0; a < caloric_energy_target.size(); ++a)
                 {
                     recovered.replay_external_energy[a] += conditioned->applied_phase_energy[a];
                     auto& raw = conditioned->raw_applied_phase_energy[a];
                     const auto& phase = recovered.cell.phases[a];
                     detail::CompensatedSum<long double> energy;
                     energy += phase.internal_energy;
-                    energy += -effective_advected_energy[a];
+                    energy += -caloric_energy_target[a];
                     energy += static_cast<long double>(pressure) * (recovered.volumes[a] - advected_volumes[a]);
                     raw = {energy.value(), 0};
                     conditioned->applied_phase_energy[a] = static_cast<double>(energy.value());
@@ -533,7 +517,7 @@ CaloricCell recover_enthalpy(const Solver::CellState& transported, std::span<con
         try
         {
             evaluated = conditioned_thermal_detail::evaluate_with_resolution(*conditioned_plan, transported.phases,
-                effective_advected_energy, advected_volumes, p0 + transported.mechanical_pressure, options.thermal_mode,
+                caloric_energy_target, advected_volumes, p0 + transported.mechanical_pressure, options.thermal_mode,
                 {options.conservation_relative_tolerance, options.thermal_relative_tolerance}, temperature_resolution);
         }
         catch (const ThermalCaloricRangeError& error)
@@ -1237,7 +1221,7 @@ void LowMachMixtureSolver::Implementation::publish_fields(
 void LowMachMixtureSolver::Implementation::publish_fixed(State&& state, Diagnostics&& statistics,
     std::span<const double> face_flux, std::uint64_t generation, std::shared_ptr<const QbmmPublication> publication)
 {
-    if (options.qbmm_families.empty())
+    if (options.qbmm_families.empty() && !turbulence)
     {
         publish_fields(state, true);
         for (size_t f = 0; f < face_flux.size(); ++f)
@@ -2004,8 +1988,15 @@ void LowMachMixtureSolver::initialize(State candidate, const ControllerLease* co
                 else
                 {
                     initial_volumes[c] = recovered.volumes;
+                    std::vector<double> viscosities;
+                    if (sectional || capillary)
+                    {
+                        viscosities.resize(cell.phases.size());
+                        for (size_t a = 0; a < cell.phases.size(); ++a)
+                            viscosities[a] = eqmom_native_detail::sample_accepted_phase(cell, d->options, a).viscosity;
+                    }
                     initial_molecular_mu[c] =
-                        effective_mixture_viscosity(d->options, cell.phases, recovered.volumes, false);
+                        effective_mixture_viscosity(d->options, cell.phases, recovered.volumes, false, viscosities);
                 }
             }
         });
@@ -2019,54 +2010,39 @@ void LowMachMixtureSolver::initialize(State candidate, const ControllerLease* co
         check(std::isfinite(value), "Initial low-Mach volume flux is nonfinite.");
         return value;
     };
-    if (!d->options.qbmm_families.empty() || !d->options.eqmom_families.empty())
-    {
-        if (!eqmom_projection.empty())
-            eqmom_native_detail::reduce_projections(mesh, eqmom_projection, initial_diagnostics.eqmom_beta_projection);
-        std::vector<double> face_flux;
-        collective_detail::collective_local_validation(mesh, "Initial QBMM velocity and face storage",
-            [&]
-            {
-                face_flux.resize(mesh.num_owned_faces());
-                for (size_t c = 0; c < candidate.cells.size(); ++c)
-                    d->old_u.set_owned_value(static_cast<LO>(c), candidate.cells[c].velocity);
-            });
-        d->old_u.sync_ghosts();
-        collective_detail::collective_local_validation(mesh, "Initial QBMM face flux",
-            [&]
-            {
-                for (size_t f = 0; f < face_flux.size(); ++f)
-                    face_flux[f] = face_rate(static_cast<LO>(f), d->old_u);
-            });
-        d->publish_fixed(std::move(candidate), std::move(initial_diagnostics), face_flux, d->trial_nonce + 1);
-        if (d->turbulence)
-            d->turbulence->initialize(
-                d->options, d->accepted, d->rho, initial_volumes, initial_molecular_mu, d->u, nullptr, d->diagnostics);
-        d->clear_initialization_provenance();
-        return;
-    }
-    d->publish_fields(candidate);
-    FaceField initial_flux(d->mesh, 0.0, "validated_initial_low_mach_flux");
+    if (!eqmom_projection.empty())
+        eqmom_native_detail::reduce_projections(mesh, eqmom_projection, initial_diagnostics.eqmom_beta_projection);
+    std::vector<double> face_flux;
+    collective_detail::collective_local_validation(mesh, "Initial Low-Mach velocity and face storage",
+        [&]
+        {
+            face_flux.resize(mesh.num_owned_faces());
+            for (size_t c = 0; c < candidate.cells.size(); ++c)
+                d->old_u.set_owned_value(static_cast<LO>(c), candidate.cells[c].velocity);
+        });
+    d->old_u.sync_ghosts();
     collective_detail::collective_local_validation(mesh, "Low-Mach initial face flux",
         [&]
         {
-            for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
-            {
-                const auto face = static_cast<LO>(f);
-                initial_flux.set_owned_value(face, face_rate(face, d->u));
-            }
+            for (size_t f = 0; f < face_flux.size(); ++f)
+                face_flux[f] = face_rate(static_cast<LO>(f), d->old_u);
         });
-    initial_flux.sync_ghosts();
-    d->publish_fields(candidate, true);
-    d->flux.owned_data().update(1.0, initial_flux.owned_data(), 0.0);
-    d->flux.sync_ghosts();
+    d->stage_publication_fields(candidate, face_flux);
+    std::unique_ptr<turbulence_detail::State> staged_turbulence;
+    if (d->turbulence)
+    {
+        staged_turbulence = std::make_unique<turbulence_detail::State>(d->mesh, d->options);
+        staged_turbulence->initialize(d->options, candidate, d->old_rho, initial_volumes, initial_molecular_mu,
+            d->old_u, nullptr, initial_diagnostics);
+    }
+    d->publish_staged_fields();
+    d->turbulence.swap(staged_turbulence);
     ++d->trial_nonce;
+    initial_diagnostics.family_transport = d->options.qbmm_model.family_transport;
     d->accepted = std::move(candidate);
     d->epoch = mesh_geometry_epoch(mesh);
-    d->diagnostics = {};
-    if (d->turbulence)
-        d->turbulence->initialize(
-            d->options, d->accepted, d->rho, initial_volumes, initial_molecular_mu, d->u, nullptr, d->diagnostics);
+    d->diagnostics = std::move(initial_diagnostics);
+    d->qbmm_publication.reset();
     d->initialized = true;
     d->clear_initialization_provenance();
 }
@@ -2112,9 +2088,19 @@ LowMachMixtureSolver::Checkpoint LowMachMixtureSolver::checkpoint_state() const
         saved.turbulence_candidate = d->turbulence->accepted_candidate();
     return saved;
 }
+void LowMachMixtureSolver::require_fixed_checkpoint_selection(const Checkpoint& saved) const
+{
+    collective_detail::require_uniform_value(*d->mesh, saved.generation, "Low-Mach checkpoint generation");
+    collective_detail::require_uniform_value(
+        *d->mesh, saved.state.thermodynamic_pressure, "Low-Mach checkpoint pressure");
+    collective_detail::require_uniform_value(*d->mesh, saved.state.time, "Low-Mach checkpoint time");
+    collective_detail::require_uniform_value(*d->mesh, saved.state.revision, "Low-Mach checkpoint revision");
+}
+
 void LowMachMixtureSolver::restore(const Checkpoint& saved, const ControllerLease* controller)
 {
     require_controller(controller);
+    require_fixed_checkpoint_selection(saved);
     const bool axial_kinetic = qbmm_detail::uses_axial_kinetic_transport(d->options, *d->mesh);
     const bool tvd_mc = d->options.qbmm_model.linear_slope_limiter == QbmmModelOptions::LinearSlopeLimiter::TvdMc;
     auto accepted_controller = saved.qbmm_controller_signature;
@@ -2170,11 +2156,6 @@ void LowMachMixtureSolver::restore(const Checkpoint& saved, const ControllerLeas
         });
     if (!d->options.qbmm_families.empty())
     {
-        collective_detail::require_uniform_value(*d->mesh, saved.generation, "QBMM checkpoint generation");
-        collective_detail::require_uniform_value(
-            *d->mesh, candidate.thermodynamic_pressure, "QBMM checkpoint pressure");
-        collective_detail::require_uniform_value(*d->mesh, candidate.time, "QBMM checkpoint time");
-        collective_detail::require_uniform_value(*d->mesh, candidate.revision, "QBMM checkpoint revision");
         collective_detail::require_uniform_value(
             *d->mesh, int(saved.qbmm_controller_signature.has_value()), "QBMM checkpoint controller presence");
         collective_detail::require_uniform_value(
@@ -2195,10 +2176,12 @@ void LowMachMixtureSolver::restore(const Checkpoint& saved, const ControllerLeas
             collective_detail::require_uniform_value(*d->mesh, force->z, "QBMM checkpoint axial acceleration");
     }
     // The physical checkpoint was accepted by this owner. Preserve its caloric state exactly.
+    if (d->turbulence)
+        turbulence_candidate = d->turbulence->stage_candidate(d->options, *turbulence_candidate, statistics);
     d->publish_fixed(
         std::move(candidate), std::move(statistics), saved.face_flux, d->trial_nonce + 1, std::move(publication));
     if (d->turbulence)
-        d->turbulence->commit_candidate(*turbulence_candidate);
+        d->turbulence->publish_staged_candidate(std::move(turbulence_candidate));
     d->accepted_qbmm_controller = accepted_controller;
     d->accepted_count_only_body_acceleration = saved.count_only_body_acceleration;
     d->count_only_force_provenance_recorded = d->options.qbmm_families.empty();
@@ -2298,7 +2281,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                 "Native QBMM source providers require the coherent reacting controller.");
             check(!has_qbmm || ale || !d->accepted_planar_motion,
                 "Accepted moving QBMM state requires a planar preview with live motion authority.");
-            check(!(has_qbmm || ale) || d->preview_sequence != std::numeric_limits<std::uint64_t>::max(),
+            check(d->preview_sequence != std::numeric_limits<std::uint64_t>::max(),
                 "Low-Mach preview identity exhausted.");
             check(!d->requires_matching_qbmm_controller() ||
                       ((coherent_qbmm || balanced_planar) && d->active_qbmm_controller &&
@@ -2342,7 +2325,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
         });
     collective_detail::require_uniform_value(mesh, int(bool(provider)), "Collective source-stage selection");
     // Distinguish coexisting previews even if their clocks and revisions coincide.
-    const auto preview_id = has_qbmm || has_eqmom || ale ? ++d->preview_sequence : 0;
+    const auto preview_id = ++d->preview_sequence;
     SourceStageMetadata stage;
     auto source_options = d->options;
     int maximum_source_evaluations = d->options.maximum_correctors;
@@ -2422,7 +2405,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
     std::vector<PressureConditionedThermalEvaluation> last_thermal_evaluations, previous_thermal_evaluations;
     std::optional<TransportSnapshot> previous_conditioned_transport;
     std::optional<std::string> conditioned_signature;
-    std::vector<std::vector<double>> advected_energy;
+    std::vector<std::vector<double>> caloric_energy_target;
     std::vector<std::vector<double>> conditioned_temperature_resolution;
     std::optional<viscous_momentum_detail::WallMomentum> wall_momentum;
     if (physical_walls)
@@ -2943,7 +2926,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                         source_stage_detail::validate_phase_numbers(cell, d->options.phase_roles);
                     last_transport = {};
                     last_transport.cells.resize(nc);
-                    advected_energy.resize(nc);
+                    caloric_energy_target.resize(nc);
                     last_transport.old_control_volumes.resize(nc);
                     last_transport.new_control_volumes.resize(nc);
                     last_transport.accepted_revision = accepted.revision;
@@ -3004,13 +2987,13 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                         last_transport.new_control_volumes[c] =
                             ale ? ale->new_cell_volumes()[c] : last_transport.old_control_volumes[c];
                         last_transport.cells[c].phases.resize(np);
-                        advected_energy[c].resize(np);
+                        caloric_energy_target[c].resize(np);
                         for (size_t a = 0; a < np; ++a)
                         {
                             auto& inventory = last_transport.cells[c].phases[a];
                             inventory.moles = trial.cells[c].phases[a].moles;
                             inventory.internal_energy = trial.cells[c].phases[a].internal_energy;
-                            advected_energy[c][a] = inventory.internal_energy;
+                            caloric_energy_target[c][a] = inventory.internal_energy;
                             inventory.advected_material_volume = adv_volumes[c][a];
                             inventory.population_number = trial.cells[c].phase_numbers[a];
                             if (!qbmm_families.empty())
@@ -3286,7 +3269,10 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                     {
                         for (size_t c = 0; c < nc; ++c)
                             if (wall_energy[c] != 0.0)
+                            {
                                 trial.cells[c].phases[*wall_recipient].internal_energy += wall_energy[c];
+                                caloric_energy_target[c][*wall_recipient] += wall_energy[c];
+                            }
                     });
             }
             if (d->turbulence)
@@ -3298,7 +3284,10 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                     {
                         for (size_t c = 0; c < nc; ++c)
                             if (turb_energy[c] != 0.0)
+                            {
                                 trial.cells[c].phases[turb_recipient[c]].internal_energy += turb_energy[c];
+                                caloric_energy_target[c][turb_recipient[c]] += turb_energy[c];
+                            }
                     });
             }
             std::vector<CaloricCell> thermal(nc);
@@ -3390,7 +3379,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                             if (thermal_batch && !sectional_thermal && thermal_batch->configuration->caloric_domain)
                             {
                                 const ConditionedCaloricQuery whole{thermal_batch->cells[c], trial.cells[c].phases,
-                                    advected_energy[c], adv_volumes[c], {lower, upper},
+                                    caloric_energy_target[c], adv_volumes[c], {lower, upper},
                                     trial.cells[c].mechanical_pressure, d->options.thermal_mode};
                                 domain = thermal_batch->configuration->caloric_domain->evaluate(whole);
                                 supplied = true;
@@ -3505,12 +3494,10 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                                 {
                                     thermal[c] = recover_enthalpy(trial.cells[c], adv_volumes[c], candidate, d->options,
                                         forced_explicit_family, thermal_batch ? &thermal_batch->cells[c] : nullptr,
-                                        advected_energy[c], {},
+                                        caloric_energy_target[c], {},
                                         capillary ? std::span(capillary_seeds[c])
                                                   : std::span<qbmm_capillary_detail::PressureSeeds>{},
-                                        eqmom_sources.get(), c, wall_energy.empty() ? 0.0 : wall_energy[c],
-                                        wall_recipient, turb_energy.empty() ? 0.0 : turb_energy[c],
-                                        d->turbulence ? std::optional<std::size_t>(turb_recipient[c]) : std::nullopt);
+                                        eqmom_sources.get(), c);
                                 }
                                 catch (const CaloricRangeError&)
                                 {
@@ -3543,14 +3530,12 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                             {
                                 thermal[c] = recover_enthalpy(trial.cells[c], adv_volumes[c], p0, d->options,
                                     forced_explicit_family, thermal_batch ? &thermal_batch->cells[c] : nullptr,
-                                    advected_energy[c],
+                                    caloric_energy_target[c],
                                     conditioned_temperature_resolution.empty() ? std::span<double>{}
                                                                                : conditioned_temperature_resolution[c],
                                     capillary ? std::span(capillary_seeds[c])
                                               : std::span<qbmm_capillary_detail::PressureSeeds>{},
-                                    eqmom_sources.get(), c, wall_energy.empty() ? 0.0 : wall_energy[c], wall_recipient,
-                                    turb_energy.empty() ? 0.0 : turb_energy[c],
-                                    d->turbulence ? std::optional<std::size_t>(turb_recipient[c]) : std::nullopt);
+                                    eqmom_sources.get(), c);
                                 local_volume += thermal[c].volume;
                                 local_derivative += thermal[c].derivative;
                             }
@@ -3934,8 +3919,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
             d->rho.sync_ghosts();
             if (d->turbulence)
             {
-                d->turbulence->update_lagged_properties(d->options, trial, last_trial_volumes, d->rho,
-                    last_trial_molecular_mu, d->old_u, vented, ale, d->mu);
+                d->turbulence->update_lagged_properties(
+                    d->options, trial, last_trial_volumes, d->rho, last_trial_molecular_mu, d->old_u, ale, d->mu);
                 Vector reyn_imp_unused{};
                 double reyn_scale_unused = 0.0;
                 d->turbulence->update_reynolds_stress(
@@ -4023,8 +4008,10 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                 FVM::cell_gradient(d->mechanical_pressure, BoundaryConditionMap{}, d->pressure_gradient,
                     d->gradient_cache, FVM::CellGradientScheme::LeastSquares);
             d->pressure_gradient.sync_ghosts();
+            const auto* wall_molecular_mu =
+                wall_momentum && d->turbulence ? d->turbulence->resolved_wall_molecular_viscosity() : nullptr;
             if (wall_momentum)
-                wall_momentum->prepare_cross_stress(d->u, d->mu, d->gradient_cache);
+                wall_momentum->prepare_cross_stress(d->u, d->mu, d->gradient_cache, wall_molecular_mu);
             const auto momentum_force = [&](LO cell)
             {
                 std::array<NativeSum, 3> impulse;
@@ -4076,7 +4063,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                 }
                 return force_density;
             };
-            result.momentum_linear = d->momentum_driver.advance(d->momentum,
+            result.momentum_linear = d->momentum_driver.advance_with_boundary_viscosity(d->momentum,
                 {.old_velocity = d->old_u,
                     .old_density = d->old_rho,
                     .density = d->rho,
@@ -4093,9 +4080,9 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const 
                         physical_walls ? FVM::NonOrthogonalTreatment::Explicit : FVM::NonOrthogonalTreatment::Implicit,
                     .ale = ale,
                     .bidirectional_mass_flux = bidirectional ? &*bidirectional : nullptr},
-                d->u, d->options.linear);
+                d->u, d->options.linear, wall_molecular_mu);
             if (wall_momentum)
-                wall_ledger = wall_momentum->wall_ledger(d->u, d->mu, dt);
+                wall_ledger = wall_momentum->wall_ledger(d->u, d->mu, dt, wall_molecular_mu);
             if (directional_momentum)
                 collective_detail::collective_local_validation(mesh, "Implicit directional carrier momentum receipts",
                     [&]
@@ -4946,13 +4933,27 @@ LowMachMixtureSolver::ControllerLease::~ControllerLease()
 }
 void LowMachMixtureSolver::commit(const Trial& trial, const ControllerLease* controller)
 {
+    require_uniform_advancement(*d->mesh, AdvancementOperation::Commit);
+    require_fixed_trial_selection(trial);
     commit_fixed(trial, controller);
+}
+
+void LowMachMixtureSolver::require_fixed_trial_selection(const Trial& trial) const
+{
+    collective_detail::collective_local_validation(*d->mesh, "Low-Mach immutable trial selection",
+        [&]
+        {
+            check(trial.owner == this && !trial.ale_geometry && trial.nonce == d->trial_nonce &&
+                      trial.base_revision == d->accepted.revision && trial.logical_geometry == d->logical_geometry &&
+                      d->epoch == mesh_geometry_epoch(*d->mesh) && trial.preview_id != 0,
+                "Low-Mach trial is foreign, already committed, superseded or belongs to stale geometry.");
+        });
+    collective_detail::require_uniform_value(*d->mesh, trial.preview_id, "Low-Mach collective trial selection");
 }
 
 void LowMachMixtureSolver::commit_fixed(
     const Trial& trial, const ControllerLease* controller, const ControllerRestartDiagnostics* controller_diagnostics)
 {
-    require_uniform_advancement(*d->mesh, AdvancementOperation::Commit);
     require_controller(controller);
     State candidate;
     Diagnostics statistics;
@@ -4961,10 +4962,6 @@ void LowMachMixtureSolver::commit_fixed(
     collective_detail::collective_local_validation(*d->mesh, "Low-Mach immutable trial commit",
         [&]
         {
-            check(trial.owner == this && !trial.ale_geometry && trial.nonce == d->trial_nonce &&
-                      trial.base_revision == d->accepted.revision && trial.logical_geometry == d->logical_geometry &&
-                      d->epoch == mesh_geometry_epoch(*d->mesh),
-                "Low-Mach trial is foreign, already committed, superseded or belongs to stale geometry.");
             qbmm_detail::validate_state(d->options, trial.candidate);
             if (qbmm_detail::uses_axial_kinetic_transport(d->options, *d->mesh))
                 for (const auto& cell : trial.candidate.cells)
@@ -4978,14 +4975,12 @@ void LowMachMixtureSolver::commit_fixed(
             statistics = trial.statistics;
             publication = prepare_qbmm_publication(trial, controller_diagnostics);
         });
-    if (!d->options.qbmm_families.empty() || !d->options.eqmom_families.empty())
-    {
-        collective_detail::require_uniform_value(*d->mesh, trial.preview_id, "Population collective trial selection");
-    }
+    if (d->turbulence)
+        turbulence_candidate = d->turbulence->stage_candidate(d->options, *turbulence_candidate, statistics);
     d->publish_fixed(
         std::move(candidate), std::move(statistics), trial.face_flux, d->trial_nonce + 1, std::move(publication));
     if (d->turbulence)
-        d->turbulence->commit_candidate(*turbulence_candidate);
+        d->turbulence->publish_staged_candidate(std::move(turbulence_candidate));
     d->explicit_family_force_recorded = uses_qbmm_explicit_transport(d->options.qbmm_model) ||
                                         bool(d->options.qbmm_bulk_gas_pool) || d->options.qbmm_model.capillarity;
     if (d->options.qbmm_families.empty())

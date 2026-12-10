@@ -588,6 +588,55 @@ TEST_F(LowMachEqmomNativeLoop, KineticCounterflowKeepsTheSymmetricMomentumRate)
     check_no_sources(p, before, after);
 }
 
+TEST_F(LowMachEqmomNativeLoop, SampledSlipUsesRecoveredEndpointMaterialVolume)
+{
+    constexpr double slip_per_volume = .5;
+    Problem p(grid({0., 1., 2.}), [](Vector) { return Seed{{{.25, .5625}, {.125, 2.}}}; }, Scheme::KineticEuler);
+    p.broaden_transport_seeds();
+    p.options.eqmom_slip_laws = {nullptr,
+        std::make_shared<const Flow::EqmomNativeSlipLaw>(
+            Flow::EqmomNativeSlipLaw{"volume-weighted sectional slip", 1, p.catalog->fingerprint(),
+                [](const EqmomSlipSample& sample, const EqmomSolverCell& stock)
+                {
+                    const double local_speed = slip_per_volume * stock.advected_material_volume_m3;
+                    return Vector{0., local_speed * (1. + sample.point.local_coordinate), 0.};
+                },
+                {}}),
+        nullptr};
+    p.initialize();
+    EXPECT_EQ(sum(*p.mesh, int(p.mesh->num_owned_cells() == 0)), std::max(0, ranks() - 2));
+
+    const auto check_drift = [&](const Flow::State& state)
+    {
+        double total_volume = 0.;
+        for (const auto& cell : state.cells)
+        {
+            const auto& phase = cell.phases[bubble_phase];
+            const double volume = phase.moles[1] * phase.temperature / phase.absolute_pressure;
+            const auto raw = moments(p, cell);
+            const auto quadrature = build_eqmom_quadrature(*p.family, raw, invert_eqmom_moments(*p.family, raw));
+            double mass_weighted_shape = 0.;
+            for (const auto& point : quadrature.points)
+                mass_weighted_shape += point.weight * point.physical_mass_kg * (1. + point.local_coordinate);
+            const double expected = slip_per_volume * volume * mass_weighted_shape;
+            EXPECT_GT(expected, 0.);
+            EXPECT_TRUE(cell.eqmom_kinetic_drift_momentum.at(bubble_phase));
+            vector_near(cell.eqmom_kinetic_drift_momentum[bubble_phase].value_or(Vector{}), {0., expected, 0.},
+                expected, 1e-10);
+            total_volume += volume;
+        }
+        return sum(*p.mesh, total_volume);
+    };
+    const double initial_volume = check_drift(p.flow->state());
+    Flow::PlanarMotion motion(p.mesh);
+    const auto trial = p.flow->preview_ale(dt, motion, 2.0625);
+    const double moved_volume = check_drift(trial.state());
+    EXPECT_GT(moved_volume - initial_volume, .02 * initial_volume);
+    p.flow->commit_ale(trial, motion);
+    EXPECT_EQ(p.flow->state().time, dt);
+    relative(check_drift(p.flow->state()), moved_volume, moved_volume, 1e-10);
+}
+
 TEST_F(LowMachEqmomNativeLoop, TvdMcReturnsWholeUnrepresentablePacket)
 {
     constexpr double smallest_flux = std::numeric_limits<double>::denorm_min();

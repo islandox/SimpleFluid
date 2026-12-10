@@ -1,6 +1,7 @@
 /** @file testLowMachVesselThermal.cc
  * @brief Phase 4 integration, conservation, multi-preview rollback, and MPI tests for VesselThermal participants.
  */
+#include "MoM/quadratures/EqmomMoments.hh"
 #include "equations/LumpedInnerCavityModel.hh"
 #include "equations/SolidHeatConductionEquation.hh"
 #include "geometry/MeshHandle.hh"
@@ -21,6 +22,7 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <numbers>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
@@ -76,6 +78,12 @@ std::shared_ptr<Mesh> make_box_mesh(
 
 struct PrescribedFluxParticipant final : public ThermalStepParticipant<Pack>
 {
+    enum class RestoreFailure
+    {
+        AnyState,
+        InitialBaseline
+    };
+
     struct Saved final : State
     {
         double time = 0.0;
@@ -100,7 +108,18 @@ struct PrescribedFluxParticipant final : public ThermalStepParticipant<Pack>
 
     SP<const State> capture_state() const override { return std::make_shared<const Saved>(d_state); }
 
-    void restore_state(const State& state) override { d_state = dynamic_cast<const Saved&>(state); }
+    void restore_state(const State& state) override
+    {
+        ++d_restore_calls;
+        d_state = dynamic_cast<const Saved&>(state);
+        Tpetra::getDefaultComm()->barrier();
+        if (d_restore_failure && (*d_restore_failure == RestoreFailure::AnyState || d_state.dt == 0.0))
+        {
+            d_restore_failure.reset();
+            if (my_rank() == d_inject_throw_rank)
+                throw std::runtime_error("Injected thermal participant failure after restore mutation.");
+        }
+    }
 
     void begin_substep(scalar_type time, scalar_type time_step) override
     {
@@ -161,6 +180,8 @@ struct PrescribedFluxParticipant final : public ThermalStepParticipant<Pack>
 
     void validate_commit() const override
     {
+        ++d_validate_commit_calls;
+        Tpetra::getDefaultComm()->barrier();
         if (d_arm_throw && d_throw_in_validate && Tpetra::getDefaultComm()->getRank() == d_inject_throw_rank)
             throw std::runtime_error("Injected failure in validate_commit.");
     }
@@ -174,6 +195,9 @@ struct PrescribedFluxParticipant final : public ThermalStepParticipant<Pack>
     double committed_outward_energy() const noexcept { return d_state.committed_outward_energy; }
     int commits() const noexcept { return d_state.commits; }
     int preview_calls() const noexcept { return d_preview_calls; }
+    int restore_calls() const noexcept { return d_restore_calls; }
+    int validate_commit_calls() const noexcept { return d_validate_commit_calls; }
+    void fail_next_restore(RestoreFailure failure) { d_restore_failure = failure; }
     void arm_failure(bool arm, bool in_preview = false, bool in_residual = false, bool in_validate = false)
     {
         d_arm_throw = arm;
@@ -193,6 +217,9 @@ private:
     bool d_throw_in_validate = false;
     bool d_emit_nonfinite_flux = false;
     int d_preview_calls = 0;
+    int d_restore_calls = 0;
+    mutable int d_validate_commit_calls = 0;
+    std::optional<RestoreFailure> d_restore_failure;
     Saved d_state;
 };
 
@@ -839,6 +866,186 @@ TEST_F(LowMachVesselThermal, HotAndColdWallFluxesConserveSignedJoulesAndSeparate
     }
 }
 
+TEST_F(LowMachVesselThermal, SectionalSourceAndWallHeatUseLaplaceShiftedGasPressure)
+{
+    constexpr double p0 = 8.0, T0 = 2.0, sigma = 0.5, radius = 0.25, count = 4.0;
+    constexpr double sphere = 4.0 * std::numbers::pi / 3.0;
+    constexpr double gas_volume = count * sphere * radius * radius * radius;
+    constexpr double gas_mass_per_bubble = (p0 + 2 * sigma / radius) * (gas_volume / count) / T0;
+    constexpr double gas_mass = count * gas_mass_per_bubble, liquid_mass = 16.0 * (1.0 - gas_volume);
+    constexpr double cv = 2.0, dt = 0.125, outward_flux = -2.0;
+    constexpr ThermodynamicBounds gas_bounds{0.25, 12.0, 10.0, 128.0};
+    auto mesh = make_box_mesh({0.0, 1.0}, {0.0, 1.0}, {0.0, 1.0}, {static_cast<std::size_t>(world_ranks()), 1, 1});
+    auto catalog = std::make_shared<const SpeciesCatalog>(
+        std::vector<SpeciesDefinition>{{liquid_id, "solvent", 1.0, {{"L", 1}}, {SpeciesPhase::Liquid}},
+            {gas_id, "vapor", 1.0, {{"G", 1}}, {SpeciesPhase::Dissolved, SpeciesPhase::Dispersed}}});
+    const auto liquid =
+        make_linear_compressible_mixture_liquid(catalog, {0.25, 12.0, 2.0, 128.0}, [](std::span<const double>)
+            { return LinearCompressibleMixtureLiquid{T0, p0, 16.0, cv, 0.0, 0.0, 0.0, 0.0, 0.0}; });
+    const auto gas = make_ideal_gas_mixture(catalog, std::vector<IdealGasCaloricSpecies>(2, {cv, T0, 0.0}), gas_bounds,
+        EnergyConvention::IncludesFormationEnergy, 1.0);
+
+    Flow::Options opts;
+    opts.minimum_pressure = 2.0;
+    opts.maximum_pressure = 32.0;
+    opts.linear.preconditioner = LinearPreconditioner::None;
+    opts.linear.tolerance = 1.0e-12;
+    opts.phase_roles = {{Flow::PhaseRole::BulkLiquid, "solution"}, {Flow::PhaseRole::DispersedGas, "bubbles"}};
+    const auto family = std::make_shared<const EqmomPopulationSchema>(catalog, catalog->fingerprint(), "bubbles",
+        opts.phase_roles[gas_phase], 1.0, std::vector<EqmomMassFraction>{{liquid_id, 0.0}, {gas_id, 1.0}},
+        std::vector<EqmomSegmentSpec>{{0.125, 1.0, EqmomKernelKind::Beta, 2, 4}},
+        EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::FiniteOutletRequired,
+        EqmomClosureVersions{EqmomInversionVersion::StrictCentered});
+    opts.eqmom_families = {nullptr, family};
+    opts.eqmom_surface_tension_laws = {
+        nullptr, std::make_shared<const SurfaceTensionLaw>(
+                     make_constant_surface_tension_law(sigma, "wall heat test", 1, 0.25, 12.0))};
+    opts.eqmom_model.capillary_domain = {true, true};
+    auto flow = std::make_shared<Flow>(mesh, std::vector{liquid, gas}, opts);
+    Flow::State initial;
+    initial.thermodynamic_pressure = p0;
+    for (std::size_t c = 0; c < mesh->num_owned_cells(); ++c)
+    {
+        auto& cell = initial.cells.emplace_back();
+        cell.phases = {{liquid, {liquid_mass, 0.0}, p0, 0.0, T0}, {gas, {0.0, gas_mass}, p0, 0.0, T0}};
+        cell.phase_numbers = {std::nullopt, count};
+        cell.eqmom_shape = {std::nullopt, eqmom_migrate_mass_pivots(*family, count, cell.phases[gas_phase].moles,
+                                              std::array{QbmmAtom{count, gas_mass_per_bubble}})};
+    }
+    flow->initialize(initial);
+
+    auto participant = std::make_shared<PrescribedFluxParticipant>(std::vector<std::string>{"xmin"}, outward_flux);
+    ReactingMixtureOptions reacting;
+    reacting.mechanism =
+        std::make_shared<const ReactionMechanism>(catalog, std::vector<ReactionDefinition>{}, gas->energy_convention());
+    reacting.phases = {{SpeciesPhase::Liquid, {}, {SpeciesPhase::Liquid, SpeciesPhase::Dissolved}},
+        {SpeciesPhase::Dispersed, "bubbles", {}}};
+    reacting.vessel_thermal =
+        std::make_shared<const MixtureVesselThermalOptions>(MixtureVesselThermalOptions{participant, liquid_phase});
+    int source_calls = 0;
+    reacting.eqmom_population = std::make_shared<const MixtureEqmomProvider>(MixtureEqmomProvider{
+        {"sectional no-change source", 1, catalog->fingerprint()}, [&](const MixtureEqmomContext& ctx)
+        {
+            ++source_calls;
+            const auto& phase = ctx.phases[gas_phase];
+            const double volume = ctx.phase_volumes[gas_phase];
+            const double r = std::cbrt(volume / (count * sphere));
+            const double pressure = phase.absolute_pressure + 2 * sigma / r;
+            EXPECT_LT(phase.absolute_pressure, gas_bounds.minimum_pressure);
+            EXPECT_GT(pressure, gas_bounds.minimum_pressure);
+            EXPECT_NEAR(pressure * volume, gas_mass * phase.temperature, 1.0e-9 * pressure * volume);
+            return EqmomEventBatch{};
+        }});
+    Coupler controller(flow, reacting);
+    const auto diagnostics = controller.advance(dt);
+    EXPECT_GT(global_sum(*mesh, source_calls), 0);
+    ASSERT_TRUE(diagnostics.vessel_thermal);
+    EXPECT_GT(diagnostics.vessel_thermal->evaluations, 1);
+    EXPECT_NEAR(diagnostics.vessel_thermal->fluid_heat_added_j, -dt * outward_flux, 1.0e-10 * dt);
+
+    // Incompressible liquid fixes the bubble radius, so p0 rises with temperature and net p dV work is zero.
+    const double heated_temperature = T0 - dt * outward_flux / (cv * (liquid_mass + gas_mass));
+    const double heated_pressure = gas_mass * heated_temperature / gas_volume - 2 * sigma / radius;
+    EXPECT_NEAR(flow->state().thermodynamic_pressure, heated_pressure, 1.0e-8 * heated_pressure);
+    EXPECT_NEAR(fluid_internal_energy(*mesh, flow->state()), -dt * outward_flux, 1.0e-8 * dt);
+    for (const auto& cell : flow->state().cells)
+    {
+        EXPECT_NEAR(cell.phases[gas_phase].temperature, heated_temperature, 1.0e-8 * heated_temperature);
+        EXPECT_EQ(cell.phase_numbers[gas_phase], count);
+        EXPECT_DOUBLE_EQ(cell.phases[gas_phase].moles[1], gas_mass);
+    }
+}
+
+TEST_F(LowMachVesselThermal, WallHeatEntersTheConditionedCaloricPressureCertificate)
+{
+    constexpr double dt = 0.125, T0 = 1.125, p0 = 1.0;
+    constexpr ThermodynamicBounds bounds{1.0, 1.25, 0.5, 2.375};
+    auto mesh = make_box_mesh({0.0, 1.0}, {0.0, 1.0}, {0.0, 1.0}, {static_cast<std::size_t>(world_ranks()), 1, 1});
+    const auto catalog = std::make_shared<const SpeciesCatalog>(std::vector<SpeciesDefinition>{
+        {liquid_id, "solvent", 1.0, {{"L", 1}}, {SpeciesPhase::Liquid, SpeciesPhase::Resolved}}});
+    const auto liquid = make_linear_compressible_mixture_liquid(catalog, bounds,
+        [](std::span<const double>) { return LinearCompressibleMixtureLiquid{1, 1, 2, 1, 0, 0, 0, 0, 0}; });
+    const auto gas =
+        make_ideal_gas_mixture(catalog, {{1, 1, 0}}, bounds, EnergyConvention::IncludesFormationEnergy, 1.0);
+
+    Flow::Options options;
+    options.minimum_pressure = bounds.minimum_pressure;
+    options.maximum_pressure = bounds.maximum_pressure;
+    options.linear.preconditioner = LinearPreconditioner::None;
+    options.linear.tolerance = 1.0e-12;
+    options.phase_roles = {{Flow::PhaseRole::BulkLiquid, "liquid"}, {Flow::PhaseRole::BulkGas, "gas"}};
+    auto flow = std::make_shared<Flow>(mesh, std::vector{liquid, gas}, options);
+    Flow::State initial;
+    initial.thermodynamic_pressure = p0;
+    if (mesh->num_owned_cells() != 0)
+        initial.cells.emplace_back().phases = {{liquid, {2}, p0, 0.25, T0}, {gas, {0}, p0, 0, 0}};
+    flow->initialize(initial);
+
+    int certificates = 0;
+    const auto identity = [&](const char* name) { return ThermalLawIdentity{name, 1, catalog->fingerprint()}; };
+    InterphaseConfiguration transfer;
+    transfer.metadata = identity("convert one mole of liquid to gas");
+    transfer.stages = {{"evaporate", InterphaseStageKind::Material, {{liquid_id, liquid_phase, gas_phase}}, {}}};
+    transfer.phase_enthalpy = {
+        std::make_shared<const PartialMolarEnthalpyLaw>(PartialMolarEnthalpyLaw{
+            identity("incompressible liquid enthalpy"), bounds, [](double T, double p, std::span<const double>)
+            { return PartialMolarEnthalpyPoint{{T - 1 + 0.5 * p}, {1}, {0.5}}; }}),
+        nullptr};
+    transfer.caloric_domain = std::make_shared<const ConditionedCaloricDomainProvider>(ConditionedCaloricDomainProvider{
+        identity("analytic liquid and gas caloric interval"), [&](const ConditionedCaloricQuery& query)
+        {
+            ++certificates;
+            double energy = 0.0;
+            for (std::size_t a = 0; a < query.advected_energy.size(); ++a)
+            {
+                energy += query.advected_energy[a];
+                for (const auto term : query.plan.raw_static_energy[a])
+                    energy += static_cast<double>(term);
+            }
+            // One mole of each phase gives H = 3*T - 2 + p/2. The old volume is one.
+            // A = -0.25 (without the wall) gives p_min = 2.5, above the supplied upper bound.
+            EXPECT_NEAR(energy, 0.25, 1.0e-12);
+            const double minimum = 2 * (3 * bounds.minimum_temperature - 2 - energy) - query.mechanical_offset;
+            const double maximum = 2 * (3 * bounds.maximum_temperature - 2 - energy) - query.mechanical_offset;
+            const double lo = std::max(query.reference_pressure.lower, minimum);
+            const double hi = std::min(query.reference_pressure.upper, maximum);
+            if (lo > hi)
+                return CaloricPressureDomain{CaloricDomainKnowledge::CertifiedEmpty, std::nullopt};
+            return CaloricPressureDomain{
+                CaloricDomainKnowledge::CertifiedConnected, CaloricPressureInterval{std::nextafter(lo, hi), hi}};
+        }});
+    ReactingMixtureOptions reacting;
+    reacting.mechanism =
+        std::make_shared<const ReactionMechanism>(catalog, std::vector<ReactionDefinition>{}, gas->energy_convention());
+    reacting.phases = {{SpeciesPhase::Liquid, {}, {}}, {SpeciesPhase::Resolved, {}, {}}};
+    reacting.source_identity = "constant extracted half joule";
+    reacting.source = [](const auto&, double)
+    {
+        ReactionSourceInput heat;
+        heat.heat.integratedEnergy = -0.5;
+        return heat;
+    };
+    reacting.interphase = std::make_shared<const MixtureInterphaseEventProvider>(MixtureInterphaseEventProvider{
+        identity("one mole per interval"), std::make_shared<const InterphaseConfiguration>(std::move(transfer)),
+        [](const auto&) { return std::vector<std::vector<double>>{{1.0}}; }});
+    auto wall = std::make_shared<PrescribedFluxParticipant>(std::vector<std::string>{"xmin"}, -0.5 / dt);
+    reacting.vessel_thermal =
+        std::make_shared<const MixtureVesselThermalOptions>(MixtureVesselThermalOptions{wall, liquid_phase});
+    Coupler coupler(flow, std::move(reacting));
+    const auto result = coupler.advance(dt);
+    EXPECT_GT(global_sum(*mesh, certificates), 0);
+    ASSERT_TRUE(result.vessel_thermal);
+    EXPECT_NEAR(result.vessel_thermal->fluid_heat_added_j, 0.5, 1.0e-12);
+    EXPECT_NEAR(flow->state().thermodynamic_pressure, 2 * T0, 1.0e-9);
+    for (const auto& cell : flow->state().cells)
+    {
+        EXPECT_EQ(cell.phases[liquid_phase].moles, std::vector{1.0});
+        EXPECT_EQ(cell.phases[gas_phase].moles, std::vector{1.0});
+        EXPECT_NEAR(cell.phases[liquid_phase].temperature, T0, 1.0e-9);
+        EXPECT_NEAR(cell.phases[gas_phase].temperature, T0, 1.0e-9);
+    }
+}
+
 TEST_F(LowMachVesselThermal, PrescribedPlanarALEAndVentedSurfaceUseTrialWettedArea)
 {
     // 3a: Prescribed planar ALE expanding zmax from 1.0 -> 1.05, side wall "xmax" wetted area grows 1.0 -> 1.05 m^2
@@ -1090,6 +1297,86 @@ TEST_F(LowMachVesselThermal, MultiRankRetainedFirstCommitAndLateFailureRollbackM
         const auto ed = ec.advance(0.25);
         EXPECT_NEAR(ed.vessel_thermal->fluid_heat_added_j, 0.25 * 3.0 * 5000.0, 1.0e-8);
     }
+}
+
+TEST_F(LowMachVesselThermal, MismatchedFixedGridSelectionRejectsBeforeParticipantRestore)
+{
+    auto mesh = make_box_mesh({0.0, 1.0}, {0.0, 1.0}, {0.0, 1.0}, {static_cast<std::size_t>(world_ranks()), 1, 1});
+    auto setup = LiquidSetup::create(mesh);
+    auto participant = std::make_shared<PrescribedFluxParticipant>(std::vector<std::string>{"xmin"}, -5000.0);
+    Coupler controller(setup.flow, setup.reacting_options(participant));
+
+    const auto initial = controller.checkpoint();
+    const auto earlier = controller.preview(0.5);
+    const auto later = controller.preview(0.25);
+    const int restores_before_commit = participant->restore_calls();
+    if (world_ranks() > 1)
+        EXPECT_THROW(controller.commit(my_rank() == 0 ? earlier : later), std::invalid_argument);
+    EXPECT_EQ(participant->restore_calls(), restores_before_commit);
+    EXPECT_EQ(participant->commits(), 0);
+    EXPECT_DOUBLE_EQ(setup.flow->state().time, 0.0);
+
+    controller.commit(earlier);
+    const auto accepted = controller.checkpoint();
+    const int restores_before_checkpoint = participant->restore_calls();
+    if (world_ranks() > 1)
+        EXPECT_THROW(controller.restore(my_rank() == 0 ? initial : accepted), std::invalid_argument);
+    EXPECT_EQ(participant->restore_calls(), restores_before_checkpoint);
+    EXPECT_EQ(participant->commits(), 1);
+    EXPECT_DOUBLE_EQ(participant->committed_outward_energy(), -2500.0);
+    EXPECT_DOUBLE_EQ(setup.flow->state().time, 0.5);
+
+    controller.restore(initial);
+    EXPECT_EQ(participant->commits(), 0);
+    EXPECT_DOUBLE_EQ(setup.flow->state().time, 0.0);
+}
+
+TEST_F(LowMachVesselThermal, CommunicatingParticipantRecoversFromPostMutationRestoreFailures)
+{
+    auto mesh = make_box_mesh({0.0, 1.0}, {0.0, 1.0}, {0.0, 1.0}, {static_cast<std::size_t>(world_ranks()), 1, 1});
+    auto setup = LiquidSetup::create(mesh);
+    auto participant = std::make_shared<PrescribedFluxParticipant>(
+        std::vector<std::string>{"xmin"}, -5000.0, "communicating-restore", world_ranks() - 1);
+    Coupler controller(setup.flow, setup.reacting_options(participant));
+    constexpr double dt = 0.25;
+    using RestoreFailure = PrescribedFluxParticipant::RestoreFailure;
+
+    // Keep a valid preview across a failed return to the accepted baseline. All ranks must retry restore together.
+    const auto retained = controller.preview(dt);
+    participant->fail_next_restore(RestoreFailure::InitialBaseline);
+    EXPECT_THROW((void) controller.preview(2.0 * dt), std::runtime_error);
+    EXPECT_EQ(participant->commits(), 0);
+    EXPECT_DOUBLE_EQ(setup.flow->state().time, 0.0);
+
+    // A failed candidate restore must reach rollback before any rank calls the communicating validator.
+    const int validations = participant->validate_commit_calls();
+    participant->fail_next_restore(RestoreFailure::AnyState);
+    EXPECT_THROW(controller.commit(retained), std::runtime_error);
+    EXPECT_EQ(participant->validate_commit_calls(), validations);
+    EXPECT_EQ(participant->commits(), 0);
+    EXPECT_DOUBLE_EQ(setup.flow->state().time, 0.0);
+
+    controller.commit(retained);
+    const auto first = controller.checkpoint();
+    EXPECT_DOUBLE_EQ(participant->committed_outward_energy(), -1250.0);
+    (void) controller.advance(dt);
+    const auto second_energy = fluid_internal_energy(*mesh, setup.flow->state());
+    const auto second_revision = setup.flow->state().revision;
+    participant->fail_next_restore(RestoreFailure::AnyState);
+    EXPECT_THROW(controller.restore(first), std::runtime_error);
+    EXPECT_EQ(participant->commits(), 2);
+    EXPECT_DOUBLE_EQ(participant->committed_outward_energy(), -2500.0);
+    EXPECT_DOUBLE_EQ(setup.flow->state().time, 2.0 * dt);
+    EXPECT_EQ(setup.flow->state().revision, second_revision);
+    EXPECT_DOUBLE_EQ(fluid_internal_energy(*mesh, setup.flow->state()), second_energy);
+
+    controller.restore(first);
+    EXPECT_EQ(participant->commits(), 1);
+    EXPECT_DOUBLE_EQ(participant->committed_outward_energy(), -1250.0);
+    EXPECT_DOUBLE_EQ(setup.flow->state().time, dt);
+    (void) controller.advance(dt);
+    EXPECT_DOUBLE_EQ(fluid_internal_energy(*mesh, setup.flow->state()), second_energy);
+    EXPECT_DOUBLE_EQ(participant->committed_outward_energy(), -2500.0);
 }
 
 TEST_F(LowMachVesselThermal, NegativeControlsRejectCollectively)

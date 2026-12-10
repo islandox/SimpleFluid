@@ -122,8 +122,11 @@ $$
 where $\mathrm{Pr}_t > 0$ is `turbulence.turbulent_prandtl_number` and
 $c_{p,\mathrm{mix},c}$ is either the declared
 `turbulence.mixture_specific_heat_capacity` closure / constant or the
-mass-weighted EOS isobaric heat capacity
-$\sum_a m_{c,a} \left((\partial e_a/\partial T)_p - \frac{p_a}{\rho_a^2}(\partial \rho_a/\partial T)_p\right) / \sum_a m_{c,a}$.
+temperature derivative of cell enthalpy per unit mass at fixed carrier pressure
+$\sum_a \partial_T(U_{c,a}+p_{\mathrm{carrier}}V_{c,a})/\sum_a m_{c,a}$.
+Discrete QBMM and sectional EQMOM use their family thermodynamics at the
+Laplace-shifted bubble pressures. The turbulent Fourier corrector uses the
+same family enthalpy derivative for its cell heat capacity.
 
 - On every owned interior (and periodic/azimuthal-seam) face $f$, canonical
   harmonic interpolation yields $G_{t,f} = k_{t,f} A_f^{\mathrm{trial}} / d_f^{\mathrm{trial}}$
@@ -155,6 +158,14 @@ $\psi = 0$ exclusively on solid wall boundary patches:
   vented surface height trials change mesh geometry.
 - Empty cell-owner ranks and ranks without local solid wall faces participate
   uniformly in all collective validations, linear solves, and reductions.
+  Construction agrees on optional-input presence and wall-list sizes before
+  branching on them. Scalar boundary gradients finish local evaluation and a
+  collective error check before either gradient halo import.
+
+On resolved SST patches, scalar diffusion and both momentum stress terms use
+the molecular viscosity at the face. Interior momentum diffusion continues to
+use effective viscosity. The wall impulse and work use the face coefficient
+and explicit traction assembled in momentum.
 
 ## 4. Lagged-by-One-Accepted-Step Transaction, Multi-Preview, and SST-SAS
 
@@ -172,6 +183,9 @@ $\psi = 0$ exclusively on solid wall boundary patches:
    trial-epoch geometry with `SSTSASSource::filter_width(V^{\mathrm{trial}})`),
    converged mass flux $\dot{m}^{\mathrm{rel}}$, accepted storage $\rho^n V^n$,
    and trial storage $\rho^{n+1} V^{n+1}$.
+   The velocity gradient and SAS Laplacian share the momentum wall conditions.
+   At a moving free-surface cap the normal velocity is the certified swept
+   volume rate divided by face area, with homogeneous Neumann tangential components.
 3. **Preview Isolation & Atomic Commit/Rollback:** The candidate $(k^{n+1},
    \omega^{n+1}, \nu_t, \mu_t, k_t, d_w, \mathrm{SAS})$ snapshot is stored on
    `Trial` (`CellState` + `TurbulenceDiagnostics`), and accepted turbulence state

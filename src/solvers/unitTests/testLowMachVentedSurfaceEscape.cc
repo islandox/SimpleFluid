@@ -12,6 +12,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <memory>
+#include <numbers>
 #include <numeric>
 #include <optional>
 #include <span>
@@ -109,6 +110,7 @@ struct Configuration
     double density = 8., expansion = 0., compressibility = 0.;
     double slip = 0., ordinary_gas_moles = 0.;
     bool stratified = false, walls = false, supplied_drift = false, capillary = false;
+    bool seed_all_layers = false;
     std::optional<Scheme> scheme;
 };
 
@@ -187,8 +189,9 @@ struct Vessel
             const bool top = center > z[z.size() - 2];
             const double p = config.stratified ? ambient + (bottom ? .5 : .125) : ambient;
             const double density = config.stratified ? (bottom ? 4. : 2.) : config.density;
-            const double gas_moles =
-                config.scheme ? (top && !config.capillary ? seeded_kg : 0.) : config.ordinary_gas_moles;
+            const double gas_moles = config.scheme
+                                         ? ((top || config.seed_all_layers) && !config.capillary ? seeded_kg : 0.)
+                                         : config.ordinary_gas_moles;
             const double volume_gas = gas_moles * initial_temperature / p;
             const double liquid_mass = (volume - volume_gas) * density;
             const double solute = config.scheme ? .0625 : 0.;
@@ -561,6 +564,90 @@ INSTANTIATE_TEST_SUITE_P(Integrators, VentedEscapeIntegrator,
         Integrator{"RealizabilityOnly", Scheme::RealizableLinearSSPRK2, true},
         Integrator{"TvdMc", Scheme::TvdMc, true}),
     [](const testing::TestParamInfo<Integrator>& info) { return info.param.name; });
+
+TEST_F(LowMachVentedSurfaceEscape, FullRingKineticTransportCrossesAxialFacesAndEscapes)
+{
+    constexpr double pi = std::numbers::pi;
+    constexpr double cap_area = 3. * pi;
+    constexpr std::size_t sectors = 4;
+    const ArrReal z{0., 1., 2.};
+    auto cylinder = std::make_shared<Flow::Mesh::Cylindrical>(
+        Vec3D<ArrReal>{ArrReal{1., 2.}, {0., .5 * pi, pi, 1.5 * pi, 2. * pi}, z});
+    ASSERT_TRUE(cylinder->is_theta_periodic());
+    const std::size_t theta_partitions = ranks() > 1 ? 2 : 1;
+    const auto mesh = std::make_shared<Flow::Mesh>(cylinder,
+        Flow::Mesh::DistributionOptions{.orthogonal_partitions = std::array<std::size_t, 3>{1, theta_partitions,
+                                            static_cast<std::size_t>(ranks()) / theta_partitions}});
+    Vessel v(z, {0., cap_area}, false, {.slip = speed, .seed_all_layers = true, .scheme = Scheme::KineticEuler}, mesh);
+    v.initialize();
+    Coupler coupler(v.flow, v.reacting(v.surface(true)));
+    const auto before = inventory(v, v.flow->state());
+    const auto old_epoch = mesh->geometry_epoch();
+    const auto trial = coupler.preview(dt);
+    check_surface(v, trial);
+    EXPECT_EQ(mesh->geometry_epoch(), old_epoch);
+    EXPECT_EQ(trial.diagnostics().flow.kinetic_substeps, 1);
+    EXPECT_LT(trial.diagnostics().vented_surface->geometry_elevation, v.height);
+
+    int axial_faces = 0, cap_faces = 0, seam_faces = 0;
+    for (const auto f : v.flow->volume_flux().owned_face_ids())
+    {
+        const auto& face = trial.owned_phase_transport()[v.flow->volume_flux().owned_row(f)];
+        EXPECT_TRUE(face.eqmom_flux.at(vapor));
+        if (!face.eqmom_flux[vapor])
+            continue;
+        const auto& flux = *face.eqmom_flux[vapor];
+        if (is_cap(*mesh, f))
+        {
+            ++cap_faces;
+            check_packet(flux.forward, speed * dt, speed);
+            check_packet(flux.backward, 0., 0.);
+        }
+        else if (mesh->is_interior_face(f))
+        {
+            const auto area = mesh->face_area_vector(f);
+            if (area.z != 0.)
+            {
+                ++axial_faces;
+                const double rate = face.carrier_volume_flux - face.mesh_volume_flux + speed * area.z;
+                const double fraction = dt * std::abs(rate) / (cap_area / sectors);
+                EXPECT_GT(fraction, 0.);
+                check_packet(rate > 0. ? flux.forward : flux.backward, fraction, speed);
+                check_packet(rate > 0. ? flux.backward : flux.forward, 0., 0.);
+            }
+            else
+            {
+                const auto center = mesh->face_centroid(f);
+                if (center.x > 0. && std::abs(center.y) < 1e-12)
+                {
+                    ++seam_faces;
+                    if (ranks() > 1)
+                    {
+                        const auto neighbor = mesh->opposite_or_periodic_neighbor_cell(f, mesh->owner_cell(f));
+                        EXPECT_GE(neighbor, static_cast<LO>(mesh->num_owned_cells()));
+                    }
+                    near(flux.forward.mass_kg + flux.backward.mass_kg, 0., speed * dt * seeded_kg);
+                }
+            }
+        }
+    }
+    EXPECT_EQ(total(*mesh, axial_faces), sectors);
+    EXPECT_EQ(total(*mesh, cap_faces), sectors);
+    EXPECT_EQ(total(*mesh, seam_faces), 2);
+
+    ASSERT_TRUE(trial.diagnostics().flow.eqmom_escape.at(vapor));
+    const auto& escaped = *trial.diagnostics().flow.eqmom_escape[vapor];
+    const double expected_mass = sectors * speed * dt * seeded_kg;
+    near(escaped.mass_kg, expected_mass, expected_mass);
+    near(escaped.count, sectors * speed * dt * seeded_count, sectors * speed * dt * seeded_count);
+    check_open_budget(before, inventory(v, trial.state()), trial.diagnostics(), &escaped);
+    EXPECT_EQ(receiver_amount(coupler.diagnostics().vented_surface->surface), 0.);
+    coupler.commit(trial);
+    near(receiver_amount(coupler.diagnostics().vented_surface->surface), expected_mass, expected_mass);
+    const auto& receiver = *coupler.diagnostics().vented_surface->receiver.at(vapor);
+    EXPECT_EQ(receiver.moments.moments, escaped.moments.moments);
+    EXPECT_EQ(receiver.physical_momentum, escaped.physical_momentum);
+}
 
 TEST_F(LowMachVentedSurfaceEscape, ActiveBirthAndFilmWithEscapeAndStressFreeViscousCap)
 {

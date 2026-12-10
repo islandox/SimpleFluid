@@ -1162,6 +1162,8 @@ private:
         const PlanarMotion* motion = nullptr, const ControllerRestartDiagnostics* restart = nullptr);
     SIMPLEFLUID_SOLVERS_LOCAL void require_controller(const ControllerLease* controller) const;
     SIMPLEFLUID_SOLVERS_LOCAL void release_controller(std::uint64_t id) noexcept;
+    SIMPLEFLUID_SOLVERS_LOCAL void require_fixed_trial_selection(const Trial& trial) const;
+    SIMPLEFLUID_SOLVERS_LOCAL void require_fixed_checkpoint_selection(const Checkpoint& saved) const;
     SIMPLEFLUID_SOLVERS_LOCAL void commit_fixed(const Trial& trial, const ControllerLease* controller,
         const ControllerRestartDiagnostics* controller_diagnostics = nullptr);
     SIMPLEFLUID_SOLVERS_LOCAL void commit_planar_impl(const Trial& trial, PlanarMotion& motion,
