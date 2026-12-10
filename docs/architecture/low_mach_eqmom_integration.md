@@ -50,6 +50,7 @@ Add concise, opt-in sectional EQMOM configuration on `LowMachMixtureSolver::Opti
 3. `eqmom_families`, `eqmom_model` parameters, surface tension presence/signatures, and slip-law presence must agree across all ranks (including empty cell owners).
 4. `eqmom_families` rejects `qbmm_bulk_gas_pool` and rejects non-orthogonal meshes or uncertified domain combinations.
 5. `initialize(...)` validates every owned cell's sectional `eqmom_shape` against `phase_numbers[a]` and `phases[a].moles` via `certify_eqmom_mass` and native inversion/quadrature certification before accepting initial state.
+6. Axial planar `KineticEuler` admits native cylindrical azimuthal periodicity. The full-ring geometry check allows roundoff in the orthogonality of the Cartesian centroid and normal components. Transport treats the seam as an interior two-donor face. Other planar sectional schemes require closed topology.
 
 ### Single-Authority Cell & Snapshot State
 
@@ -57,6 +58,7 @@ Add concise, opt-in sectional EQMOM configuration on `LowMachMixtureSolver::Opti
   - `phases[a].moles`, `phases[a].internal_energy`, and `phase_numbers[a]` remain the authoritative native stocks.
   - Add `std::vector<std::optional<EqmomCompactShapeState>> eqmom_shape` (engaged precisely for bound sectional EQMOM phases).
   - `eqmom_kinetic_drift_momentum` retains the solver-owned extensive endpoint drift momentum in EOS phase order. Physical momentum includes this contribution through $P = M \mathbf{u}_c + \sum_a \mathbf{D}_{p,a}$.
+  - Endpoint drift recovery evaluates sampled slip on the recovered quadrature. The callback's `advected_material_volume_m3` input carries the recovered endpoint material volume in this evaluation.
 - On `LowMachMixtureSolver::TransportPhaseInventory`, `CellSources`, and `PhaseFaceTransport`:
   - Carry pre-source `eqmom_shape` (`std::optional<EqmomCompactShapeState>`) and pre-source `advected_material_volume` on `TransportPhaseInventory`.
   - `Trial::eqmom_source_receipt()` retains the source batch with compact and expanded predecessor and successor stocks, chronological replay records, and signed beta-reduction moment changes.
@@ -85,6 +87,7 @@ Inside `LowMachMixtureSolver::preview_impl` (for both fixed grids and prescribed
 `ReactingMixtureOptions::eqmom_population` binds the optional `MixtureEqmomProvider`. `eqmom_substep_controls` enables chronological step doubling and `eqmom_retain_substep_schedule` controls reuse of the verified partition between correctors in one preview.
 
 - `MixtureEqmomContext` passes the actual predecessor `CellSpeciesState`, predecessor `EqmomPopulationState` & `EqmomQuadratureRule`, current trial `PhaseThermalState` / EOS volumes, `SourceStageMetadata`, `owned_cell`, `accepted_time`, and `time_step`.
+- Source preparation evaluates each capillary family's frozen sectional stock at the current thermal guess and the Laplace-shifted pressure of each quadrature node. The carrier pressure can lie below the bare gas EOS minimum when all bubble pressures are admissible.
 - The user callback is deterministic, MPI-free, and returns an `EqmomEventBatch` for that cell/family.
 - **Execution order**: runs after chemistry, ordered face stages, and interphase stages on the actual predecessor state (mutually exclusive with legacy count-only `population_events` and discrete `qbmm_population` on the same phase).
 - The provider pairs constructive material with `Dissolved` in the
@@ -127,11 +130,12 @@ All Phase 2 tests run in `build/gcc` (`GCC-Debug`, `SIMPLEFLUID_DEBUG_SYMBOLS=OF
 
 ### New Focused Regression Suite (`testLowMachEqmomNativeLoop`)
 
-CTest discovers the serial cases individually. `LowMachEqmomNativeLoop_2procs` runs the suite on two ranks. `LowMachEqmomNativeLoop_4procs` selects the retained-preview rollback case, where three cell owners and one empty owner participate. The tests check the registered rank count and the rollback case also checks the empty-owner count.
+CTest discovers the serial cases individually. `LowMachEqmomNativeLoop_2procs` runs the suite on two ranks. `LowMachEqmomNativeLoop_4procs` selects the sampled-slip endpoint and retained-preview rollback cases. Both check the registered rank count and the empty-owner count.
 
 1. **Transport Parity Against Standalone Oracles (Fixed Grid & Closed Prescribed Planar ALE, Serial & MPI-2)**:
    - Run `NativeImplicit` (`SharedCarrier` and `SuppliedPhaseSlip`), `KineticEuler` (sample slip and supplied drift), and both SSPRK2 limiters with both velocity choices. Compare the native corrector's transported species moles, kg, count, raw moments $M_0..M_4$, signed energy, advected volume, and directional packets with `advance_eqmom_fixed` or `advance_eqmom_planar_ale` at the same stage carrier flux. Check each standalone planar parcel's pressure work and independently close the native mixture's final volume and energy at its common temperature.
    - Exercise vacuum arrival, opposing zero-net-mass counterflow streams, and `TvdMc` whole-packet upstream return.
+   - Integrate volume-dependent sampled slip against the recovered quadrature and independent ideal-gas endpoint volume at initialization and after prescribed planar motion (serial and MPI-2/4).
 2. **Constructive Sources in `ReactingMixtureCoupler` (Serial & MPI-2)**:
    - Analytic Beta birth (`make_eqmom_beta_birth_for_mean_mass`) from exact vacuum paired with finite `Dissolved` species in liquid.
    - Continuous implicit film (`EqmomImplicitFilm`) with `Dissolved` counterpart and lower-outlet complete dissolution/exhaustion.

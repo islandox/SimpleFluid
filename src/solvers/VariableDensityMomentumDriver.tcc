@@ -74,6 +74,14 @@ template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
 LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance(const equation_type& equation,
     const StepInputs& input, velocity_field_type& velocity, const LinearSolverOptions& linear)
 {
+    return advance_with_boundary_viscosity(equation, input, velocity, linear, nullptr);
+}
+
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance_with_boundary_viscosity(
+    const equation_type& equation, const StepInputs& input, velocity_field_type& velocity,
+    const LinearSolverOptions& linear, const FVM::MeshBoundaryCache<Pack, MeshType>* boundary_dynamic_viscosity)
+{
     using scalar_type = typename Pack::scalar_type;
     using local_ordinal_type = typename Pack::local_ordinal_type;
     using Factory = FVM::TransportSystemFactory<Pack, MeshType>;
@@ -103,6 +111,7 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance(const 
     for (size_t axis = 0; axis < 3; ++axis)
     {
         auto component = equation.close_component(axis, input, d_scratch);
+        component.boundary.coefficients = boundary_dynamic_viscosity;
         d_component.owned_data().update(scalar_type{1}, component.terms.history.old_values.owned_data(), scalar_type{});
         // Component boundary types and diffusivity can change stencil columns. Assemble a fresh graph
         // for each axis and retain RHS storage and compatible Krylov workspace across solves.

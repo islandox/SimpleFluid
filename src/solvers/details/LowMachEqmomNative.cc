@@ -6,6 +6,7 @@
 #include "FVM/details/FieldStoredTransportSystem.hh"
 #include "MoM/quadratures/details/EqmomBetaReductionApply.hh"
 #include "equations/CollectiveValidation.hh"
+#include "geometry/GeometryExecutionGuard.hh"
 #include "solvers/details/LowMachEqmomFacade.hh"
 #include "solvers/details/LowMachEqmomNativeSources.hh"
 #include "solvers/details/LowMachEqmomTransport.hh"
@@ -13,6 +14,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace SimpleFluid::Reacting::eqmom_native_detail
@@ -77,6 +79,29 @@ EqmomSolverPacket copy_packet(const EqmomDirectionalPacket& packet, const EqmomE
     return {{species.begin(), species.end()}, {{moments.begin(), moments.end()}}, data[layout.internal_energy],
         packet.material_volume_m3, packet.mass_kg, packet.momentum, packet.drift_momentum};
 }
+
+bool orthogonal_full_ring(const Mesh& mesh)
+{
+    const auto execution = acquire_mesh_execution(mesh);
+    // Cartesian components of cylindrical centroids and normals carry trigonometric roundoff.
+    constexpr double tolerance = 64. * std::numeric_limits<double>::epsilon();
+    for (std::size_t c = 0; c < mesh.num_owned_cells(); ++c)
+    {
+        const auto cell = static_cast<LO>(c);
+        for (const auto face : mesh.faces(cell))
+        {
+            const auto direction = mesh.is_geometry_exterior_face(face) ? mesh.face_center_vector(face, cell)
+                                                                        : mesh.cell_center_vector(face, cell);
+            const auto normal = mesh.face_normal(face);
+            const double length = direction.norm();
+            const double area = mesh.face_area(face);
+            if (!(std::isfinite(length) && length > 0. && std::isfinite(area) && area > 0. &&
+                    (direction / length).cross(normal).norm() <= tolerance))
+                return false;
+        }
+    }
+    return true;
+}
 } // namespace
 
 void validate_geometry(const Mesh& mesh, bool moving)
@@ -85,10 +110,12 @@ void validate_geometry(const Mesh& mesh, bool moving)
         [&]
         {
             const bool cartesian = std::holds_alternative<Mesh::CartesianPtr>(mesh.variant());
+            const auto* cylinder = std::get_if<Mesh::CylindricalPtr>(&mesh.variant());
             const bool supported =
-                cartesian || (moving && (std::holds_alternative<Mesh::CylindricalPtr>(mesh.variant()) ||
-                                            std::holds_alternative<Mesh::SemiStructuredPtr>(mesh.variant())));
-            require(supported && !FVM::detail::stored_transport_has_non_orthogonal_faces(mesh),
+                cartesian || (moving && (cylinder || std::holds_alternative<Mesh::SemiStructuredPtr>(mesh.variant())));
+            const bool full_ring = cylinder && (*cylinder)->is_theta_periodic();
+            require(supported && (full_ring ? orthogonal_full_ring(mesh)
+                                            : !FVM::detail::stored_transport_has_non_orthogonal_faces(mesh)),
                 "Native sectional EQMOM requires certified orthogonal fixed or prescribed planar geometry.");
         });
 }
@@ -238,7 +265,7 @@ void recover_drift(const Flow::Options& options, Flow::CellState& cell, double b
         const auto* law = slip_law(options, a);
         if (!law && !options.eqmom_model.use_supplied_drift)
             continue;
-        const auto state = stock(options, cell, a, 0.);
+        auto state = stock(options, cell, a, 0.);
         const auto fields = transport_binding(binding(options, a, cell.phases[a].thermodynamics));
         const auto recovered = recover_eqmom_cell(fields, state);
         if (!law)
@@ -246,10 +273,12 @@ void recover_drift(const Flow::Options& options, Flow::CellState& cell, double b
             *result = *state.drift_velocity * recovered.mass_kg;
             continue;
         }
+        state.advected_material_volume_m3 = recovered.volume_m3;
+        const double gas_fraction = eqmom_gas_volume_fraction(recovered.volume_m3, bulk_volume);
         std::array<Sum, 3> components;
         for (auto sample : recovered.samples)
         {
-            sample.gas_volume_fraction = eqmom_gas_volume_fraction(recovered.volume_m3, bulk_volume);
+            sample.gas_volume_fraction = gas_fraction;
             const auto drift = sample_slip(*law, sample, state);
             for (size_t axis = 0; axis < components.size(); ++axis)
                 detail::binary64::append_product(
@@ -475,7 +504,16 @@ PhaseFaces transport(const Flow::Options& options, std::span<const std::shared_p
             });
         std::optional<EqmomPlanarContext> planar;
         if (ale)
-            planar.emplace(EqmomPlanarContext{*ale, old_faces, origins, escape_faces, &absolute_carrier});
+        {
+            // PlanarALEMeshMotion admits cylindrical motion only along the Z axis.
+            planar.emplace(EqmomPlanarContext{.ale = *ale,
+                .old_faces = old_faces,
+                .accepted_material_volumes = origins,
+                .escape_faces = escape_faces,
+                .absolute_carrier = &absolute_carrier,
+                .allow_cylindrical_azimuthal_periodicity =
+                    kinetic.has_value() && std::holds_alternative<Mesh::CylindricalPtr>(mesh.variant())});
+        }
         EqmomTransportResult transported;
         const auto* context = planar ? &*planar : nullptr;
         if (kinetic)

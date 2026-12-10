@@ -25,6 +25,11 @@ needed to preserve absolute pressure when restoring the mechanical gauge.
 The outer EOS iteration and final acceptance remain in
 `Reacting::LowMachMixtureSolver`.
 
+Each caloric corrector adds the vessel-wall and interior turbulent Fourier heat
+to the advected per-phase energy target. A whole-plan caloric-pressure
+certificate receives that same target when recovery needs to discover a
+feasible seed pressure.
+
 - **Pressure Matrix:** The pressure system incorporates $\chi/dt$ to provide numerical stability.
 - **Accuracy Gates:** The system uses normalized RHS true-residual checks. Pressure Krylov solvers are subject to absolute physical residuals rather than arbitrary RHS-relative thresholds, ensuring that roundoff in tiny fluxes does not drive unnecessary iterations.
 - **Continuity Requirements:** Final flow acceptance is subject to nonlinear EOS occupancy and physical continuity residuals.
@@ -132,6 +137,11 @@ archives remain independent and unchanged. See the
 [coupled qualification and restart contract](low_mach_coupled_qualification_and_restart.md).
 
 ## Reacting-Flow Coupling
+
+Every retained preview carries a unique nonzero selection ID. Fixed-grid
+commit requires collective agreement on that ID before staging an attached
+participant. Fixed-grid checkpoint restore requires agreement on the saved
+generation, time, revision, and thermodynamic pressure.
 
 The solver manages chemistry and source terms through a structured `CoupledReactionContext`:
 

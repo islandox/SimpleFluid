@@ -11,6 +11,7 @@ namespace SimpleFluid::Reacting::eqmom_native_detail
 struct SIMPLEFLUID_SOLVERS_LOCAL PhaseCaloricState
 {
     double volume = 0, energy = 0, viscosity = 0, caloric_scale = 0;
+    double enthalpy_temperature = 0; ///< Extensive derivative of U + p_carrier V at frozen stock and pressure.
 };
 
 struct SIMPLEFLUID_SOLVERS_LOCAL ThermalRecovery
@@ -22,6 +23,15 @@ struct SIMPLEFLUID_SOLVERS_LOCAL ThermalRecovery
 
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL ThermodynamicBounds pressure_temperature_bounds(
     const LowMachMixtureSolver::Options& options, const PhaseThermalState& phase, std::size_t index);
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL inline bool active_capillary_family(
+    const LowMachMixtureSolver::Options& options, std::size_t index) noexcept
+{
+    const auto& laws = options.eqmom_surface_tension_laws;
+    return index < laws.size() && laws[index] && !laws[index]->identically_zero;
+}
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL PhaseCaloricState sample_phase_caloric(
+    const LowMachMixtureSolver::CellState& cell, const LowMachMixtureSolver::Options& options, std::size_t index,
+    double temperature, double pressure);
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL PhaseCaloricState sample_accepted_phase(
     const LowMachMixtureSolver::CellState& cell, const LowMachMixtureSolver::Options& options, std::size_t index);
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL PhaseThermalRecovery recover_initial(

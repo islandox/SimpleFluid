@@ -12,8 +12,10 @@
 #include "geometry/GeometryEpoch.hh"
 #include "materials/MixtureTransportProperties.hh"
 #include "solvers/WallDistanceSolveDriver.hh"
+#include "solvers/details/LowMachEqmomNativeThermal.hh"
 #include "solvers/details/LowMachMixtureSolverInternal.hh"
 #include "solvers/details/LowMachSourceStage.hh"
+#include "solvers/details/LowMachViscousMomentum.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <Teuchos_CommHelpers.hpp>
@@ -21,19 +23,16 @@
 #include <array>
 #include <cmath>
 #include <limits>
-#include <numeric>
-#include <set>
 #include <stdexcept>
 #include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace SimpleFluid::Reacting::turbulence_detail
 {
 namespace
 {
-using low_mach_detail::add_product;
 using low_mach_detail::check;
-using low_mach_detail::fractions;
 using low_mach_detail::NativeSum;
 using low_mach_detail::phase_mass;
 using WallCondition = Flow::WallVelocityCondition;
@@ -50,11 +49,6 @@ bool is_solid_wall_condition(WallCondition condition) noexcept
 bool is_free_cap_or_slip(WallCondition condition) noexcept
 {
     return condition == WallCondition::MovingFreeSurfaceCap || condition == WallCondition::Slip;
-}
-
-std::string patch_name(const Mesh& mesh, LO face)
-{
-    return mesh.boundary_batch_name(mesh.boundary_id(face));
 }
 
 void require_uniform_string(const Mesh& mesh, std::string_view value, const char* what)
@@ -87,20 +81,28 @@ void validate_scalar_bc_map(
     const Mesh& mesh, const BoundaryConditionMap& map, double floor_value, bool allow_zero_dirichlet, const char* what)
 {
     collective_detail::require_uniform_value(mesh, map.size(), what);
+    collective_detail::collective_local_validation(mesh, what,
+        [&]
+        {
+            for (const auto& [name, bc] : map)
+            {
+                check(bc.type == BoundaryConditionType::Dirichlet || bc.type == BoundaryConditionType::Neumann,
+                    "Low-Mach turbulence scalar boundary conditions support Dirichlet and Neumann only.");
+                check(std::isfinite(bc.value), "Low-Mach turbulence scalar boundary value must be finite.");
+                if (bc.type == BoundaryConditionType::Dirichlet)
+                {
+                    const double min_allowed = allow_zero_dirichlet ? 0.0 : floor_value;
+                    check(bc.value >= min_allowed,
+                        "Low-Mach turbulence scalar Dirichlet boundary value violates lower bound.");
+                }
+            }
+        });
     for (const auto& [name, bc] : map)
     {
         require_uniform_string(mesh, name, what);
         collective_detail::require_uniform_value(mesh, static_cast<int>(bc.type), what);
         collective_detail::require_uniform_value(mesh, bc.value, what);
         require_patch_exists_globally(mesh, name, "Configured turbulence scalar boundary patch does not exist.");
-        check(bc.type == BoundaryConditionType::Dirichlet || bc.type == BoundaryConditionType::Neumann,
-            "Low-Mach turbulence scalar boundary conditions support Dirichlet and Neumann only.");
-        check(std::isfinite(bc.value), "Low-Mach turbulence scalar boundary value must be finite.");
-        if (bc.type == BoundaryConditionType::Dirichlet)
-        {
-            const double min_allowed = allow_zero_dirichlet ? 0.0 : floor_value;
-            check(bc.value >= min_allowed, "Low-Mach turbulence scalar Dirichlet boundary value violates lower bound.");
-        }
     }
 }
 
@@ -110,8 +112,6 @@ std::vector<std::string> resolve_solid_wall_names(const Mesh& mesh, const Flow::
     std::vector<std::string> names;
     if (!options.turbulence.wall_distance_boundaries.empty())
     {
-        collective_detail::require_uniform_value(
-            mesh, options.turbulence.wall_distance_boundaries.size(), "Turbulence wall-distance patch count");
         names = options.turbulence.wall_distance_boundaries;
         for (const auto& name : options.turbulence.wall_distance_boundaries)
             require_uniform_string(mesh, name, "Turbulence wall-distance patch name");
@@ -151,7 +151,6 @@ std::vector<std::string> resolve_sst_wall_treatment_names(
         names = solid_walls;
     else
     {
-        collective_detail::require_uniform_value(mesh, names.size(), "Resolved SST wall patch count");
         for (const auto& name : names)
             require_uniform_string(mesh, name, "Resolved SST wall patch name");
         std::sort(names.begin(), names.end());
@@ -171,72 +170,6 @@ std::vector<std::string> resolve_sst_wall_treatment_names(
     return names;
 }
 
-struct WallFaceBoundaryData
-{
-    Vector wall_velocity{};
-    bool solid_wall = false;
-    bool free_slip = false;
-    bool neumann = true;
-};
-
-void compute_exterior_wall_velocity_state(const Mesh& mesh, const Flow::Options& options,
-    const FVM::ALEControlVolumeState* ale, const vented_detail::Boundary* vented,
-    std::vector<WallFaceBoundaryData>& out_faces)
-{
-    const bool physical_walls = options.wall_momentum.policy == WallPolicy::PhysicalViscousWalls;
-    out_faces.assign(mesh.num_faces(), WallFaceBoundaryData{});
-    collective_detail::collective_local_validation(mesh, "Turbulence exterior wall velocity state",
-        [&]
-        {
-            for (size_t f = 0; f < mesh.num_faces(); ++f)
-            {
-                const LO face = static_cast<LO>(f);
-                if (!mesh.is_geometry_exterior_face(face))
-                    continue;
-                auto& entry = out_faces[f];
-                if (!physical_walls)
-                {
-                    entry.neumann = true;
-                    continue;
-                }
-                const auto name = patch_name(mesh, face);
-                const auto it = options.wall_momentum.patches.find(name);
-                check(it != options.wall_momentum.patches.end(), "Exterior boundary patch missing from wall_momentum.");
-                const auto& patch = it->second;
-                const LO owner = mesh.owner_cell(face);
-                if (owner == Mesh::invalid_local_id())
-                    continue;
-                const auto normal = mesh.face_normal_outward(face, owner);
-                const double swept = ale ? ale->face_mesh_fluxes()[f] : 0.0;
-                if (vented && vented->cap(face))
-                {
-                    check(patch.condition == WallCondition::MovingFreeSurfaceCap,
-                        "Vented cap faces must use MovingFreeSurfaceCap.");
-                }
-                if (patch.condition == WallCondition::MovingFreeSurfaceCap)
-                {
-                    entry.neumann = true;
-                    entry.wall_velocity = normal * (swept / mesh.face_area(face));
-                }
-                else if (patch.condition == WallCondition::Slip)
-                {
-                    entry.free_slip = true;
-                    entry.neumann = false;
-                    entry.wall_velocity = Vector{};
-                }
-                else
-                {
-                    entry.solid_wall = true;
-                    entry.neumann = false;
-                    auto v = patch.tangential_velocity - normal * patch.tangential_velocity.dot(normal);
-                    if (patch.condition == WallCondition::MovingCapNoSlip)
-                        v = v + normal * (swept / mesh.face_area(face));
-                    entry.wall_velocity = v;
-                }
-            }
-        });
-}
-
 void copy_scalar_values(const ScalarField& field, std::vector<double>& out)
 {
     const size_t nc = field.mesh().num_owned_cells();
@@ -246,7 +179,7 @@ void copy_scalar_values(const ScalarField& field, std::vector<double>& out)
         out[c] = static_cast<double>(view(static_cast<LO>(c), 0));
 }
 
-void write_and_sync_scalar_values(std::span<const double> values, ScalarField& field)
+void write_scalar_values(std::span<const double> values, ScalarField& field)
 {
     const size_t nc = field.mesh().num_owned_cells();
     check(values.size() == nc, "Turbulence scalar snapshot size does not match owned cell count.");
@@ -255,6 +188,11 @@ void write_and_sync_scalar_values(std::span<const double> values, ScalarField& f
         for (size_t c = 0; c < nc; ++c)
             view(static_cast<LO>(c), 0) = values[c];
     }
+}
+
+void write_and_sync_scalar_values(std::span<const double> values, ScalarField& field)
+{
+    write_scalar_values(values, field);
     field.sync_ghosts();
 }
 
@@ -279,57 +217,48 @@ double compute_cell_cp(
     if (options.turbulence.declared_specific_heat_capacity)
         return *options.turbulence.declared_specific_heat_capacity;
 
-    NativeSum weighted_cp;
+    NativeSum heat_capacity;
     for (size_t a = 0; a < cell.phases.size(); ++a)
     {
         const auto& phase = cell.phases[a];
         const double mass = phase_mass(phase);
         if (mass <= 0.0)
             continue;
-        check(phase.thermodynamics && phase.temperature > 0.0 && phase.absolute_pressure > 0.0,
-            "Turbulence EOS mixture heat capacity requires valid occupied phase temperature and pressure.");
-        const auto point = phase.thermodynamics->evaluate(phase.temperature, phase.absolute_pressure, fractions(phase));
-        const double rho2 = point.density * point.density;
-        const double phase_cp =
-            point.internal_energy_temperature - phase.absolute_pressure * point.density_temperature / rho2;
-        check(std::isfinite(phase_cp) && phase_cp > 0.0,
-            "Derived phase isobaric specific heat capacity must be finite and positive.");
-        add_product(weighted_cp, mass, phase_cp);
+        const auto caloric = eqmom_native_detail::sample_accepted_phase(cell, options, a);
+        check(std::isfinite(caloric.enthalpy_temperature) && caloric.enthalpy_temperature > 0.0,
+            "Derived phase isobaric heat capacity must be finite and positive.");
+        heat_capacity += caloric.enthalpy_temperature;
     }
-    const double cp_mix = weighted_cp.value() / cell_mass;
+    const double cp_mix = heat_capacity.value() / cell_mass;
     check(std::isfinite(cp_mix) && cp_mix > 0.0, "Mixture specific heat capacity must be finite and positive.");
     return cp_mix;
 }
 
-double compute_cell_caloric_capacity_and_bounds(const Flow::CellState& cell, double guess_temp, double guess_pressure,
-    double& out_temp, double& out_tmin, double& out_tmax)
+double compute_cell_caloric_capacity_and_bounds(const Flow::Options& options, const Flow::CellState& cell,
+    double guess_temp, double guess_pressure, double& out_tmin, double& out_tmax)
 {
-    out_temp = 0.0;
     out_tmin = 0.0;
     out_tmax = std::numeric_limits<double>::infinity();
     NativeSum capacity;
-    for (const auto& phase : cell.phases)
+    for (size_t a = 0; a < cell.phases.size(); ++a)
     {
+        const auto& phase = cell.phases[a];
         const double mass = phase_mass(phase);
         if (mass <= 0.0)
             continue;
-        const auto& bounds = phase.thermodynamics->bounds();
+        const auto bounds = eqmom_native_detail::pressure_temperature_bounds(options, phase, a);
         out_tmin = std::max(out_tmin, bounds.minimum_temperature);
         out_tmax = std::min(out_tmax, bounds.maximum_temperature);
         const double t_eval = phase.temperature > 0.0 ? phase.temperature : guess_temp;
         const double p_eval = phase.absolute_pressure > 0.0 ? phase.absolute_pressure : guess_pressure;
-        if (out_temp == 0.0)
-            out_temp = t_eval;
         if (!(std::isfinite(t_eval) && std::isfinite(p_eval) && t_eval >= bounds.minimum_temperature &&
                 t_eval <= bounds.maximum_temperature && p_eval >= bounds.minimum_pressure &&
                 p_eval <= bounds.maximum_pressure))
             continue;
-        const auto point = phase.thermodynamics->evaluate(t_eval, p_eval, fractions(phase));
-        const double rho2 = point.density * point.density;
-        const double cp = point.internal_energy_temperature - p_eval * point.density_temperature / rho2;
-        if (!(cp > 0.0 && std::isfinite(cp)))
+        const auto caloric = eqmom_native_detail::sample_phase_caloric(cell, options, a, t_eval, p_eval);
+        if (!(caloric.enthalpy_temperature > 0.0 && std::isfinite(caloric.enthalpy_temperature)))
             return 0.0;
-        add_product(capacity, mass, cp);
+        capacity += caloric.enthalpy_temperature;
     }
     return capacity.value();
 }
@@ -346,15 +275,15 @@ struct State::Impl
           trial_k(mesh, options.turbulence.initial_turbulent_kinetic_energy, "turb_trial_k"),
           trial_omega(mesh, options.turbulence.initial_specific_dissipation_rate, "turb_trial_omega"),
           trial_nu_t(mesh, 0.0, "turb_trial_nu_t"), trial_mu_t(mesh, 0.0, "turb_trial_mu_t"),
-          trial_k_t(mesh, 0.0, "turb_trial_k_t"), molecular_mu(mesh, 0.0, "turb_molecular_mu"),
-          cp_mix(mesh, 0.0, "turb_cp_mix"), k_diffusivity(mesh, 0.0, "turb_k_diffusivity"),
-          omega_diffusivity(mesh, 0.0, "turb_omega_diffusivity"), k_source(mesh, 0.0, "turb_k_source"),
-          k_sink(mesh, 0.0, "turb_k_sink"), omega_source(mesh, 0.0, "turb_omega_source"),
-          omega_sink(mesh, 0.0, "turb_omega_sink"), two_thirds_rho_k(mesh, 0.0, "turb_two_thirds_rho_k"),
-          unit(mesh, 1.0, "turb_unit_weight"), scalar_scratch(mesh, 0.0, "turb_scalar_scratch"),
-          t_guess_field(mesh, 0.0, "turb_t_guess"), face_fourier_g(mesh, 0.0, "turb_face_fourier_g"),
-          face_fourier_q(mesh, 0.0, "turb_face_fourier_q"), k_grad(mesh, "turb_k_grad"),
-          omega_grad(mesh, "turb_omega_grad"), u_comp_grad(mesh, "turb_u_comp_grad"),
+          trial_k_t(mesh, 0.0, "turb_trial_k_t"), staged_wall_distance(mesh, 1.0, "turb_staged_wall_distance"),
+          molecular_mu(mesh, 0.0, "turb_molecular_mu"), cp_mix(mesh, 0.0, "turb_cp_mix"),
+          k_diffusivity(mesh, 0.0, "turb_k_diffusivity"), omega_diffusivity(mesh, 0.0, "turb_omega_diffusivity"),
+          k_source(mesh, 0.0, "turb_k_source"), k_sink(mesh, 0.0, "turb_k_sink"),
+          omega_source(mesh, 0.0, "turb_omega_source"), omega_sink(mesh, 0.0, "turb_omega_sink"),
+          two_thirds_rho_k(mesh, 0.0, "turb_two_thirds_rho_k"), unit(mesh, 1.0, "turb_unit_weight"),
+          scalar_scratch(mesh, 0.0, "turb_scalar_scratch"), t_guess_field(mesh, 0.0, "turb_t_guess"),
+          face_fourier_g(mesh, 0.0, "turb_face_fourier_g"), face_fourier_q(mesh, 0.0, "turb_face_fourier_q"),
+          k_grad(mesh, "turb_k_grad"), omega_grad(mesh, "turb_omega_grad"), u_comp_grad(mesh, "turb_u_comp_grad"),
           reynolds_stress_force(mesh, "turb_reynolds_stress_force"), velocity_grad(mesh, "turb_velocity_grad"),
           ls_gradient_cache(mesh), solid_wall_names(resolve_solid_wall_names(*mesh, options)),
           resolved_wall_treatment_names(resolve_sst_wall_treatment_names(*mesh, options, solid_wall_names)),
@@ -373,7 +302,7 @@ struct State::Impl
 
     SP<const Mesh> mesh;
     ScalarField k, omega, nu_t, mu_t, k_t, wall_distance;
-    ScalarField trial_k, trial_omega, trial_nu_t, trial_mu_t, trial_k_t;
+    ScalarField trial_k, trial_omega, trial_nu_t, trial_mu_t, trial_k_t, staged_wall_distance;
     ScalarField molecular_mu, cp_mix;
     ScalarField k_diffusivity, omega_diffusivity, k_source, k_sink, omega_source, omega_sink;
     ScalarField two_thirds_rho_k, unit, scalar_scratch, t_guess_field;
@@ -381,7 +310,7 @@ struct State::Impl
     VectorField k_grad, omega_grad, u_comp_grad, reynolds_stress_force;
     TensorField velocity_grad;
     std::optional<VectorField> sas_laplacian;
-    std::vector<double> sas_delta, sas_q_applied;
+    std::vector<double> sas_delta, sas_q_applied, staged_sas_q_applied;
     SSTSASStatistics sas_accepted_stats{}, sas_trial_stats{};
 
     std::unique_ptr<FVM::TransportGeometryCache<Mesh>> transport_geometry;
@@ -441,7 +370,8 @@ struct State::Impl
         wall_distance_cache.emplace(epoch, std::move(values));
     }
 
-    void ensure_wall_distance(const Flow::Options& options, const vented_detail::Boundary* vented)
+    void ensure_wall_distance(
+        const Flow::Options& options, const vented_detail::Boundary* vented, const Candidate* accepted = nullptr)
     {
         ensure_geometry();
         const std::uint64_t epoch = mesh_geometry_epoch(*mesh);
@@ -462,6 +392,12 @@ struct State::Impl
                         }
                     }
                 });
+        }
+        if (accepted && accepted->wall_distance_epoch == epoch)
+        {
+            write_and_sync_scalar_values(accepted->wall_distance, wall_distance);
+            wall_distance_epoch = epoch;
+            return;
         }
         if (const auto it = wall_distance_cache.find(epoch); it != wall_distance_cache.end())
         {
@@ -500,53 +436,37 @@ struct State::Impl
     }
 
     void reconstruct_velocity_grad(
-        const Flow::Options& options, const VectorField& vel, const std::vector<WallFaceBoundaryData>& wall_data)
+        const Flow::Options& options, const VectorField& vel, const viscous_momentum_detail::BoundaryVelocity& walls)
     {
         const auto vel_view = vel.local_read_view();
-        collective_detail::collective_local_validation(*mesh, "Turbulence velocity gradient reconstruction",
-            [&]
+        for (size_t axis = 0; axis < 3; ++axis)
+        {
             {
-                auto grad_view = velocity_grad.owned_write_view();
-                for (size_t axis = 0; axis < 3; ++axis)
+                auto comp_view = scalar_scratch.owned_write_view();
+                for (size_t c = 0; c < mesh->num_owned_cells(); ++c)
                 {
-                    {
-                        auto comp_view = scalar_scratch.owned_write_view();
-                        for (size_t c = 0; c < mesh->num_owned_cells(); ++c)
-                        {
-                            const LO cell = static_cast<LO>(c);
-                            comp_view(cell, 0) = vel_view(cell, axis);
-                        }
-                    }
-                    scalar_scratch.sync_ghosts();
-                    const auto bc = [&](int batch_id, size_t in_batch_id) -> BoundaryCondition
-                    {
-                        const LO face = mesh->boundary_face_batch(batch_id).face_lids.at(in_batch_id);
-                        const auto& entry = wall_data[face];
-                        if (entry.neumann)
-                            return {BoundaryConditionType::Neumann, 0.0};
-                        if (entry.free_slip)
-                        {
-                            const LO owner = mesh->owner_cell(face);
-                            const auto normal = mesh->face_normal_outward(face, owner);
-                            if (std::abs(normal.component(axis)) > 0.5)
-                                return {BoundaryConditionType::Dirichlet, 0.0};
-                            return {BoundaryConditionType::Neumann, 0.0};
-                        }
-                        return {BoundaryConditionType::Dirichlet, entry.wall_velocity.component(axis)};
-                    };
-                    const auto bval = [&](int batch_id, size_t in_batch_id) -> double
-                    { return bc(batch_id, in_batch_id).value; };
+                    const LO cell = static_cast<LO>(c);
+                    comp_view(cell, 0) = vel_view(cell, axis);
+                }
+            }
+            scalar_scratch.sync_ghosts();
+            const auto bc = [&](int batch, size_t index) { return walls.component(batch, index, axis); };
+            const auto bval = [&](int batch, size_t index) { return bc(batch, index).value; };
+            collective_detail::collective_local_validation(*mesh, "Turbulence velocity gradient reconstruction",
+                [&]
+                {
                     reconstruct_scalar_gradient(
                         options.turbulence.gradient_scheme, scalar_scratch, bc, bval, u_comp_grad);
                     const auto ugrad = u_comp_grad.owned_read_view();
+                    auto grad_view = velocity_grad.owned_write_view();
                     for (size_t c = 0; c < mesh->num_owned_cells(); ++c)
                     {
                         const LO cell = static_cast<LO>(c);
                         for (size_t col = 0; col < 3; ++col)
                             grad_view(cell, axis * 3 + col) = ugrad(cell, col);
                     }
-                }
-            });
+                });
+        }
         velocity_grad.sync_ghosts();
     }
 
@@ -570,6 +490,8 @@ struct State::Impl
             check(std::isfinite(dist) && dist > 0.0, "ResolvedLowReSST requires positive wall normal distance.");
             const double omega_wall = options.turbulence.wall_options.sst_omega_wall_coefficient * nu /
                                       (options.turbulence.sst_coefficients.beta_1 * dist * dist);
+            check(std::isfinite(omega_wall) && omega_wall > 0.0,
+                "ResolvedLowReSST wall omega must be finite and positive.");
             return {BoundaryConditionType::Dirichlet, omega_wall};
         }
         const auto& bc_map =
@@ -589,10 +511,15 @@ struct State::Impl
             const auto bval = [&](int batch_id, size_t in_batch_id) -> double
             { return bc(batch_id, in_batch_id).value; };
             reconstruct_scalar_gradient(options.turbulence.gradient_scheme, field, bc, bval, grad);
-            grad.sync_ghosts();
         };
-        reconstruct(k_field, k_grad, true);
-        reconstruct(omega_field, omega_grad, false);
+        collective_detail::collective_local_validation(*mesh, "Turbulence scalar gradient reconstruction",
+            [&]
+            {
+                reconstruct(k_field, k_grad, true);
+                reconstruct(omega_field, omega_grad, false);
+            });
+        k_grad.sync_ghosts();
+        omega_grad.sync_ghosts();
     }
 
     void update_wall_scalar_diffusivity_cache(const Flow::Options& options)
@@ -600,18 +527,22 @@ struct State::Impl
         wall_scalar_diffusivity.value.clear();
         if (options.turbulence.wall_treatment != TurbulenceWallTreatmentType::ResolvedLowReSST)
             return;
-        for (const auto& [batch_id, batch] : mesh->boundary_batches())
-        {
-            if (!resolved_wall_name_set.contains(mesh->boundary_batch_name(batch_id)))
-                continue;
-            Arr<double> vals(batch.face_lids.size(), 0.0);
-            for (size_t i = 0; i < batch.face_lids.size(); ++i)
+        collective_detail::collective_local_validation(*mesh, "Resolved SST wall diffusivity",
+            [&]
             {
-                const LO owner = mesh->owner_cell(batch.face_lids[i]);
-                vals[i] = molecular_mu.local_value(owner);
-            }
-            wall_scalar_diffusivity.value.emplace(batch_id, std::move(vals));
-        }
+                for (const auto& [batch_id, batch] : mesh->boundary_batches())
+                {
+                    if (!resolved_wall_name_set.contains(mesh->boundary_batch_name(batch_id)))
+                        continue;
+                    Arr<double> vals(batch.face_lids.size(), 0.0);
+                    for (size_t i = 0; i < batch.face_lids.size(); ++i)
+                    {
+                        const LO owner = mesh->owner_cell(batch.face_lids[i]);
+                        vals[i] = molecular_mu.local_value(owner);
+                    }
+                    wall_scalar_diffusivity.value.emplace(batch_id, std::move(vals));
+                }
+            });
     }
 
     void populate_molecular_and_cp(const Flow::Options& options, const Flow::State& state,
@@ -645,10 +576,10 @@ struct State::Impl
 
     void evaluate_properties_from_state(const Flow::Options& options, const Flow::State& state,
         const ScalarField& k_field, const ScalarField& omega_field, const ScalarField& rho_field,
-        const VectorField& vel, const std::vector<WallFaceBoundaryData>& wall_data, ScalarField& out_nu_t,
+        const VectorField& vel, const viscous_momentum_detail::BoundaryVelocity& walls, ScalarField& out_nu_t,
         ScalarField& out_mu_t, ScalarField& out_k_t, ScalarField* out_mu_eff)
     {
-        reconstruct_velocity_grad(options, vel, wall_data);
+        reconstruct_velocity_grad(options, vel, walls);
         reconstruct_turbulence_scalar_gradients(options, k_field, omega_field, rho_field);
         const SSTKOmegaEquation closure(options.turbulence.sst_coefficients);
         const double pr_t = options.turbulence.turbulent_prandtl_number;
@@ -819,35 +750,39 @@ struct State::Impl
         out.omega_linear = w_lin;
         out.integrated_turbulent_fourier_exchange_j = total_fourier_exchange_j;
 
-        copy_scalar_values(k_src, out.cells.k);
-        copy_scalar_values(w_src, out.cells.omega);
-        copy_scalar_values(nut_src, out.cells.nu_t);
-        copy_scalar_values(mut_src, out.cells.mu_t);
-        copy_scalar_values(kt_src, out.cells.k_t);
-        copy_scalar_values(dw_src, out.cells.wall_distance);
-        if (has_sas)
-            out.cells.sas_Q_applied.assign(sas_q.begin(), sas_q.end());
-
         std::array<double, 7> local_min{}, global_min{};
         local_min.fill(std::numeric_limits<double>::infinity());
         std::array<double, 7> local_max{}, global_max{};
         local_max.fill(0.0);
-        const size_t nc = mesh->num_owned_cells();
-        const auto force_view = reynolds_stress_force.owned_read_view();
-        for (size_t c = 0; c < nc; ++c)
-        {
-            const std::array<double, 6> vals{out.cells.k[c], out.cells.omega[c], out.cells.nu_t[c], out.cells.mu_t[c],
-                out.cells.k_t[c], out.cells.wall_distance[c]};
-            for (size_t i = 0; i < 6; ++i)
+        collective_detail::collective_local_validation(*mesh, "Stage Low-Mach turbulence diagnostics",
+            [&]
             {
-                local_min[i] = std::min(local_min[i], vals[i]);
-                local_max[i] = std::max(local_max[i], vals[i]);
-            }
-            const LO cell = static_cast<LO>(c);
-            const double fmag = std::hypot(force_view(cell, 0), force_view(cell, 1), force_view(cell, 2));
-            local_min[6] = 0.0;
-            local_max[6] = std::max(local_max[6], fmag);
-        }
+                copy_scalar_values(k_src, out.cells.k);
+                copy_scalar_values(w_src, out.cells.omega);
+                copy_scalar_values(nut_src, out.cells.nu_t);
+                copy_scalar_values(mut_src, out.cells.mu_t);
+                copy_scalar_values(kt_src, out.cells.k_t);
+                copy_scalar_values(dw_src, out.cells.wall_distance);
+                if (has_sas)
+                    out.cells.sas_Q_applied.assign(sas_q.begin(), sas_q.end());
+
+                const size_t nc = mesh->num_owned_cells();
+                const auto force_view = reynolds_stress_force.owned_read_view();
+                for (size_t c = 0; c < nc; ++c)
+                {
+                    const std::array<double, 6> vals{out.cells.k[c], out.cells.omega[c], out.cells.nu_t[c],
+                        out.cells.mu_t[c], out.cells.k_t[c], out.cells.wall_distance[c]};
+                    for (size_t i = 0; i < 6; ++i)
+                    {
+                        local_min[i] = std::min(local_min[i], vals[i]);
+                        local_max[i] = std::max(local_max[i], vals[i]);
+                    }
+                    const LO cell = static_cast<LO>(c);
+                    const double fmag = std::hypot(force_view(cell, 0), force_view(cell, 1), force_view(cell, 2));
+                    local_min[6] = 0.0;
+                    local_max[6] = std::max(local_max[6], fmag);
+                }
+            });
         const auto comm = mesh->owned_cell_map()->getComm();
         Teuchos::reduceAll(
             *comm, Teuchos::REDUCE_MIN, static_cast<int>(local_min.size()), local_min.data(), global_min.data());
@@ -890,27 +825,59 @@ void State::validate_options(const Mesh& mesh, const Flow::Options& options)
         return;
 
     const auto& t = options.turbulence;
-    check(t.model == TurbulenceModelType::SSTKOmega || t.model == TurbulenceModelType::SSTKOmegaSAS,
-        "Low-Mach mixture turbulence supports SSTKOmega and SSTKOmegaSAS only.");
-    check(t.wall_treatment == TurbulenceWallTreatmentType::None ||
-              t.wall_treatment == TurbulenceWallTreatmentType::ResolvedLowReSST,
-        "Low-Mach mixture turbulence supports None and ResolvedLowReSST wall treatments only.");
-    check(options.thermal_mode == PhaseThermalMode::Equilibrium,
-        "Low-Mach mixture turbulence requires PhaseThermalMode::Equilibrium.");
-    check(options.qbmm_model.velocity == QbmmModelOptions::Velocity::SharedCarrier,
-        "Low-Mach mixture turbulence requires shared carrier velocity (drift/slip is rejected).");
-    check(!options.eqmom_model.use_supplied_drift &&
-              std::none_of(options.eqmom_slip_laws.begin(), options.eqmom_slip_laws.end(),
-                  [](const auto& law) { return bool(law); }),
-        "Low-Mach mixture turbulence rejects EQMOM phase drift/slip.");
-
     collective_detail::require_uniform_value(mesh, static_cast<int>(t.wall_treatment), "Turbulence wall treatment");
+    collective_detail::require_uniform_value(
+        mesh, t.wall_distance_boundaries.size(), "Turbulence wall-distance patch count");
+    collective_detail::require_uniform_value(
+        mesh, t.wall_options.boundary_names.size(), "Resolved SST wall patch count");
+    collective_detail::require_uniform_value(mesh, int(t.initial_wall_distance.has_value()), "Wall distance override");
+    collective_detail::require_uniform_value(
+        mesh, int(bool(t.mixture_specific_heat_capacity)), "Mixture cp callback presence");
+    collective_detail::require_uniform_value(
+        mesh, int(t.declared_specific_heat_capacity.has_value()), "Declared mixture cp presence");
+    collective_detail::collective_local_validation(mesh, "Low-Mach turbulence options",
+        [&]
+        {
+            check(t.model == TurbulenceModelType::SSTKOmega || t.model == TurbulenceModelType::SSTKOmegaSAS,
+                "Low-Mach mixture turbulence supports SSTKOmega and SSTKOmegaSAS only.");
+            check(t.wall_treatment == TurbulenceWallTreatmentType::None ||
+                      t.wall_treatment == TurbulenceWallTreatmentType::ResolvedLowReSST,
+                "Low-Mach mixture turbulence supports None and ResolvedLowReSST wall treatments only.");
+            check(options.thermal_mode == PhaseThermalMode::Equilibrium,
+                "Low-Mach mixture turbulence requires PhaseThermalMode::Equilibrium.");
+            check(options.qbmm_model.velocity == QbmmModelOptions::Velocity::SharedCarrier,
+                "Low-Mach mixture turbulence requires shared carrier velocity (drift/slip is rejected).");
+            check(!options.eqmom_model.use_supplied_drift &&
+                      std::none_of(options.eqmom_slip_laws.begin(), options.eqmom_slip_laws.end(),
+                          [](const auto& law) { return bool(law); }),
+                "Low-Mach mixture turbulence rejects EQMOM phase drift/slip.");
+            if (t.declared_specific_heat_capacity)
+                check(std::isfinite(*t.declared_specific_heat_capacity) && *t.declared_specific_heat_capacity > 0.0,
+                    "Declared mixture specific heat capacity must be finite and positive.");
+            check(std::isfinite(t.min_turbulent_kinetic_energy) && t.min_turbulent_kinetic_energy > 0.0 &&
+                      std::isfinite(t.min_specific_dissipation_rate) && t.min_specific_dissipation_rate > 0.0,
+                "Turbulence lower floors must be finite and positive.");
+            check(std::isfinite(t.initial_turbulent_kinetic_energy) &&
+                      t.initial_turbulent_kinetic_energy >= t.min_turbulent_kinetic_energy &&
+                      std::isfinite(t.initial_specific_dissipation_rate) &&
+                      t.initial_specific_dissipation_rate >= t.min_specific_dissipation_rate,
+                "Turbulence initial k and omega must be finite and satisfy configured floors.");
+            check(std::isfinite(t.turbulent_prandtl_number) && t.turbulent_prandtl_number > 0.0,
+                "Turbulent Prandtl number must be finite and positive.");
+            if (t.initial_wall_distance)
+                check(std::isfinite(*t.initial_wall_distance) && *t.initial_wall_distance > 0.0,
+                    "Turbulence initial wall distance override must be finite and positive.");
+            (void) SSTKOmegaEquation(t.sst_coefficients);
+            if (t.model == TurbulenceModelType::SSTKOmegaSAS && t.sas.enabled)
+                (void) SSTSASSource(t.sas);
+            validate_wall_distance_equation_options(t.wall_distance_equation);
+        });
+
     collective_detail::require_uniform_value(mesh, t.initial_turbulent_kinetic_energy, "Initial k");
     collective_detail::require_uniform_value(mesh, t.initial_specific_dissipation_rate, "Initial omega");
     collective_detail::require_uniform_value(mesh, t.min_turbulent_kinetic_energy, "Minimum k floor");
     collective_detail::require_uniform_value(mesh, t.min_specific_dissipation_rate, "Minimum omega floor");
     collective_detail::require_uniform_value(mesh, t.turbulent_prandtl_number, "Turbulent Prandtl number");
-    collective_detail::require_uniform_value(mesh, int(t.initial_wall_distance.has_value()), "Wall distance override");
     if (t.initial_wall_distance)
         collective_detail::require_uniform_value(mesh, *t.initial_wall_distance, "Initial wall distance override");
     collective_detail::require_uniform_value(mesh, int(t.sas.enabled), "SST-SAS enabled");
@@ -918,33 +885,9 @@ void State::validate_options(const Mesh& mesh, const Flow::Options& options)
     collective_detail::require_uniform_value(mesh, static_cast<int>(t.gradient_scheme), "Turbulence gradient scheme");
     collective_detail::require_uniform_value(
         mesh, static_cast<int>(t.coefficient_interpolation), "Turbulence coefficient interpolation");
-    collective_detail::require_uniform_value(
-        mesh, int(t.declared_specific_heat_capacity.has_value()), "Declared mixture cp presence");
     if (t.declared_specific_heat_capacity)
-    {
         collective_detail::require_uniform_value(mesh, *t.declared_specific_heat_capacity, "Declared mixture cp value");
-        check(std::isfinite(*t.declared_specific_heat_capacity) && *t.declared_specific_heat_capacity > 0.0,
-            "Declared mixture specific heat capacity must be finite and positive.");
-    }
 
-    check(std::isfinite(t.min_turbulent_kinetic_energy) && t.min_turbulent_kinetic_energy > 0.0 &&
-              std::isfinite(t.min_specific_dissipation_rate) && t.min_specific_dissipation_rate > 0.0,
-        "Turbulence lower floors must be finite and positive.");
-    check(std::isfinite(t.initial_turbulent_kinetic_energy) &&
-              t.initial_turbulent_kinetic_energy >= t.min_turbulent_kinetic_energy &&
-              std::isfinite(t.initial_specific_dissipation_rate) &&
-              t.initial_specific_dissipation_rate >= t.min_specific_dissipation_rate,
-        "Turbulence initial k and omega must be finite and satisfy configured floors.");
-    check(std::isfinite(t.turbulent_prandtl_number) && t.turbulent_prandtl_number > 0.0,
-        "Turbulent Prandtl number must be finite and positive.");
-    if (t.initial_wall_distance)
-        check(std::isfinite(*t.initial_wall_distance) && *t.initial_wall_distance > 0.0,
-            "Turbulence initial wall distance override must be finite and positive.");
-
-    (void) SSTKOmegaEquation(t.sst_coefficients);
-    if (t.model == TurbulenceModelType::SSTKOmegaSAS && t.sas.enabled)
-        (void) SSTSASSource(t.sas);
-    validate_wall_distance_equation_options(t.wall_distance_equation);
     const auto solid = resolve_solid_wall_names(mesh, options);
     if (!t.initial_wall_distance)
         check(
@@ -952,11 +895,17 @@ void State::validate_options(const Mesh& mesh, const Flow::Options& options)
     const auto resolved = resolve_sst_wall_treatment_names(mesh, options, solid);
     if (t.wall_treatment == TurbulenceWallTreatmentType::ResolvedLowReSST)
     {
-        auto normalized_wall = t.wall_options;
-        normalized_wall.boundary_names = resolved;
-        validate_turbulence_wall_treatment_options(normalized_wall);
-        for (const auto r : t.wall_options.roughness_models)
-            check(r == TurbulenceWallRoughnessModel::Smooth, "ResolvedLowReSST requires smooth walls.");
+        collective_detail::collective_local_validation(mesh, "Low-Mach resolved SST wall options",
+            [&]
+            {
+                auto normalized_wall = t.wall_options;
+                normalized_wall.boundary_names = resolved;
+                validate_turbulence_wall_treatment_options(normalized_wall);
+                for (const auto r : t.wall_options.roughness_models)
+                    check(r == TurbulenceWallRoughnessModel::Smooth, "ResolvedLowReSST requires smooth walls.");
+            });
+        collective_detail::require_uniform_value(
+            mesh, t.wall_options.sst_omega_wall_coefficient, "Resolved SST omega wall coefficient");
     }
     validate_scalar_bc_map(mesh, t.k_boundary_conditions, t.min_turbulent_kinetic_energy,
         t.wall_treatment == TurbulenceWallTreatmentType::ResolvedLowReSST, "Turbulence k boundary conditions");
@@ -1011,34 +960,43 @@ void State::initialize(const Flow::Options& options, Flow::State& accepted, cons
 
     m->ensure_wall_distance(options, vented);
     m->populate_molecular_and_cp(options, accepted, phase_volumes, molecular_mu);
-    std::vector<WallFaceBoundaryData> wall_data;
-    compute_exterior_wall_velocity_state(*m->mesh, options, nullptr, vented, wall_data);
+    const viscous_momentum_detail::BoundaryVelocity walls(*m->mesh, options.wall_momentum, nullptr);
     m->evaluate_properties_from_state(
-        options, accepted, m->k, m->omega, rho, u, wall_data, m->nu_t, m->mu_t, m->k_t, nullptr);
+        options, accepted, m->k, m->omega, rho, u, walls, m->nu_t, m->mu_t, m->k_t, nullptr);
 
     m->sas_accepted_stats = {};
     m->sas_accepted_stats.valid = false;
     if (!m->sas_q_applied.empty())
         std::ranges::fill(m->sas_q_applied, 0.0);
 
-    auto snap = std::make_shared<Candidate>();
-    snap->geometry_epoch = mesh_geometry_epoch(*m->mesh);
-    snap->wall_distance_epoch = m->wall_distance_epoch;
-    copy_scalar_values(m->k, snap->k);
-    copy_scalar_values(m->omega, snap->omega);
-    copy_scalar_values(m->nu_t, snap->nu_t);
-    copy_scalar_values(m->mu_t, snap->mu_t);
-    copy_scalar_values(m->k_t, snap->k_t);
-    copy_scalar_values(m->wall_distance, snap->wall_distance);
-    snap->sas_statistics = m->sas_accepted_stats;
-    snap->sas_Q_applied = m->sas_q_applied;
+    std::shared_ptr<Candidate> snap;
+    collective_detail::collective_local_validation(*m->mesh, "Stage initialized Low-Mach turbulence",
+        [&]
+        {
+            snap = std::make_shared<Candidate>();
+            snap->geometry_epoch = mesh_geometry_epoch(*m->mesh);
+            snap->wall_distance_epoch = m->wall_distance_epoch;
+            copy_scalar_values(m->k, snap->k);
+            copy_scalar_values(m->omega, snap->omega);
+            copy_scalar_values(m->nu_t, snap->nu_t);
+            copy_scalar_values(m->mu_t, snap->mu_t);
+            copy_scalar_values(m->k_t, snap->k_t);
+            copy_scalar_values(m->wall_distance, snap->wall_distance);
+            check_finite_nonnegative(snap->nu_t, "Initial nu_t is invalid.");
+            check_finite_nonnegative(snap->mu_t, "Initial mu_t is invalid.");
+            check_finite_nonnegative(snap->k_t, "Initial k_t is invalid.");
+            check_finite_nonnegative(snap->wall_distance, "Initial wall distance is invalid.");
+            snap->sas_statistics = m->sas_accepted_stats;
+            snap->sas_Q_applied = m->sas_q_applied;
+        });
 
     const bool has_sas =
         options.turbulence.model == TurbulenceModelType::SSTKOmegaSAS && options.turbulence.sas.enabled;
     m->reynolds_stress_force.put_scalar(Vector{});
     m->build_diagnostics(options, has_sas, m->sas_accepted_stats, m->k, m->omega, m->nu_t, m->mu_t, m->k_t,
         m->wall_distance, m->sas_q_applied, {}, {}, {}, Vector{}, 0.0, 0.0, snap->diagnostics);
-    initial_diagnostics.turbulence = snap->diagnostics;
+    collective_detail::collective_local_validation(*m->mesh, "Publish initialized Low-Mach turbulence diagnostics",
+        [&] { initial_diagnostics.turbulence = snap->diagnostics; });
     d_accepted_snapshot = std::move(snap);
 }
 
@@ -1046,7 +1004,7 @@ void State::begin_preview(const Flow::Options& options, const Flow::State& accep
     const FVM::ALEControlVolumeState* ale, const vented_detail::Boundary* vented)
 {
     validate_no_drift(*m->mesh, accepted.cells);
-    m->ensure_wall_distance(options, vented);
+    m->ensure_wall_distance(options, vented, d_accepted_snapshot.get());
     m->last_fourier_faces.clear();
     m->last_fourier_active = false;
     m->reynolds_stress_force.put_scalar(Vector{});
@@ -1062,14 +1020,19 @@ void State::begin_preview(const Flow::Options& options, const Flow::State& accep
 
 void State::update_lagged_properties(const Flow::Options& options, const Flow::State& state,
     std::span<const std::vector<double>> phase_volumes, const ScalarField& rho,
-    std::span<const double> recovered_molecular_mu, const VectorField& lagged_u, const vented_detail::Boundary* vented,
-    const FVM::ALEControlVolumeState* ale, ScalarField& out_mu_eff)
+    std::span<const double> recovered_molecular_mu, const VectorField& lagged_u, const FVM::ALEControlVolumeState* ale,
+    ScalarField& out_mu_eff)
 {
     m->populate_molecular_and_cp(options, state, phase_volumes, recovered_molecular_mu);
-    std::vector<WallFaceBoundaryData> wall_data;
-    compute_exterior_wall_velocity_state(*m->mesh, options, ale, vented, wall_data);
-    m->evaluate_properties_from_state(options, state, m->k, m->omega, rho, lagged_u, wall_data, m->trial_nu_t,
-        m->trial_mu_t, m->trial_k_t, &out_mu_eff);
+    const viscous_momentum_detail::BoundaryVelocity walls(*m->mesh, options.wall_momentum, ale);
+    m->evaluate_properties_from_state(
+        options, state, m->k, m->omega, rho, lagged_u, walls, m->trial_nu_t, m->trial_mu_t, m->trial_k_t, &out_mu_eff);
+    m->update_wall_scalar_diffusivity_cache(options);
+}
+
+const FVM::MeshBoundaryCache<Pack, Mesh>* State::resolved_wall_molecular_viscosity() const noexcept
+{
+    return m->resolved_wall_treatment_names.empty() ? nullptr : &m->wall_scalar_diffusivity;
 }
 
 void State::prepare_turbulent_fourier(const Flow::Options& options, const Flow::State& thermodynamic_guess,
@@ -1222,9 +1185,9 @@ void State::prepare_turbulent_fourier(const Flow::Options& options, const Flow::
                 out_cell_heat_j[c] = cell_heat[c].value();
                 if (active_cell[c])
                 {
-                    double temp = 0.0, tmin = 0.0, tmax = 0.0;
-                    const double cap = compute_cell_caloric_capacity_and_bounds(trial_post_source.cells[c], t_guess[c],
-                        thermodynamic_guess.thermodynamic_pressure, temp, tmin, tmax);
+                    double tmin = 0.0, tmax = 0.0;
+                    const double cap = compute_cell_caloric_capacity_and_bounds(options, trial_post_source.cells[c],
+                        t_guess[c], thermodynamic_guess.thermodynamic_pressure, tmin, tmax);
                     out_stage.cells[c] = {cap, t_guess[c], tmin, tmax};
                 }
             }
@@ -1389,13 +1352,12 @@ void State::advance_post_convergence(const Flow::Options& options, const Flow::S
 {
     const auto& mesh = *m->mesh;
     const size_t nc = mesh.num_owned_cells();
-    m->ensure_wall_distance(options, vented);
+    m->ensure_wall_distance(options, vented, d_accepted_snapshot.get());
     m->populate_molecular_and_cp(options, trial, trial_volumes, trial_molecular_mu);
     m->update_wall_scalar_diffusivity_cache(options);
 
-    std::vector<WallFaceBoundaryData> wall_data;
-    compute_exterior_wall_velocity_state(mesh, options, ale, vented, wall_data);
-    m->reconstruct_velocity_grad(options, trial_u, wall_data);
+    const viscous_momentum_detail::BoundaryVelocity walls(mesh, options.wall_momentum, ale);
+    m->reconstruct_velocity_grad(options, trial_u, walls);
     m->reconstruct_turbulence_scalar_gradients(options, m->k, m->omega, new_rho);
 
     const bool sas_active =
@@ -1410,23 +1372,10 @@ void State::advance_post_convergence(const Flow::Options& options, const Flow::S
             {
                 for (size_t c = 0; c < nc; ++c)
                     m->sas_delta[c] = sas_source.filter_width(volumes[c]);
-                const auto btype = [&](int batch_id, size_t in_batch_id) -> BoundaryConditionType
-                {
-                    const LO face = mesh.boundary_face_batch(batch_id).face_lids.at(in_batch_id);
-                    const auto& entry = wall_data[face];
-                    if (entry.neumann)
-                        return BoundaryConditionType::Neumann;
-                    if (entry.free_slip)
-                        return BoundaryConditionType::Slip;
-                    return BoundaryConditionType::Dirichlet;
-                };
-                const auto bval = [&](int batch_id, size_t in_batch_id) -> Vector
-                {
-                    const LO face = mesh.boundary_face_batch(batch_id).face_lids.at(in_batch_id);
-                    return wall_data[face].wall_velocity;
-                };
                 FVM::unit_vector_laplacian(
-                    trial_u, m->velocity_grad, *m->sas_laplacian, *m->transport_geometry, bval, btype);
+                    trial_u, m->velocity_grad, *m->sas_laplacian, *m->transport_geometry,
+                    [&](int batch, size_t index) { return walls.value(batch, index); },
+                    [&](int batch, size_t index) { return walls.type(batch, index); }, true);
             });
     }
     else if (!m->sas_q_applied.empty())
@@ -1569,7 +1518,7 @@ void State::advance_post_convergence(const Flow::Options& options, const Flow::S
     PositivityClippingStatistics combined_clip{clip_k.count + clip_w.count,
         std::max(clip_k.max_correction, clip_w.max_correction), clip_k.volume_integral + clip_w.volume_integral};
 
-    m->evaluate_properties_from_state(options, trial, m->trial_k, m->trial_omega, new_rho, trial_u, wall_data,
+    m->evaluate_properties_from_state(options, trial, m->trial_k, m->trial_omega, new_rho, trial_u, walls,
         m->trial_nu_t, m->trial_mu_t, m->trial_k_t, nullptr);
 
     {
@@ -1632,14 +1581,19 @@ void State::restore_accepted() noexcept
     }
 }
 
-void State::commit_candidate(const Candidate& candidate)
+std::shared_ptr<const Candidate> State::stage_candidate(const Flow::Options& options, const Candidate& candidate,
+    Flow::Diagnostics& diagnostics, const Flow::State* archived_state)
 {
     const size_t nc = m->mesh->num_owned_cells();
-    collective_detail::collective_local_validation(*m->mesh, "Commit turbulence candidate state",
+    const auto epoch = mesh_geometry_epoch(*m->mesh);
+    std::shared_ptr<Candidate> staged;
+    collective_detail::collective_local_validation(*m->mesh, "Stage turbulence candidate state",
         [&]
         {
             check(candidate.k.size() == nc && candidate.omega.size() == nc && candidate.nu_t.size() == nc &&
-                      candidate.mu_t.size() == nc && candidate.k_t.size() == nc && candidate.wall_distance.size() == nc,
+                      candidate.mu_t.size() == nc && candidate.k_t.size() == nc &&
+                      candidate.wall_distance.size() == nc &&
+                      (candidate.sas_Q_applied.empty() || candidate.sas_Q_applied.size() == nc),
                 "Turbulence candidate snapshot size does not match live owned mesh.");
             check_finite_nonnegative(candidate.k, "Candidate k is invalid.");
             check_finite_nonnegative(candidate.omega, "Candidate omega is invalid.");
@@ -1647,26 +1601,79 @@ void State::commit_candidate(const Candidate& candidate)
             check_finite_nonnegative(candidate.mu_t, "Candidate mu_t is invalid.");
             check_finite_nonnegative(candidate.k_t, "Candidate k_t is invalid.");
             check_finite_nonnegative(candidate.wall_distance, "Candidate wall distance is invalid.");
+            check_finite_nonnegative(candidate.sas_Q_applied, "Candidate SAS source is invalid.");
+            for (size_t c = 0; c < nc; ++c)
+            {
+                check(candidate.k[c] >= options.turbulence.min_turbulent_kinetic_energy &&
+                          candidate.omega[c] >= options.turbulence.min_specific_dissipation_rate,
+                    "Turbulence candidate violates the k or omega floor.");
+                if (archived_state)
+                {
+                    const auto& cell = archived_state->cells[c];
+                    check(cell.turbulent_kinetic_energy == candidate.k[c] &&
+                              cell.specific_dissipation_rate == candidate.omega[c],
+                        "Archived turbulence fields disagree with the flow cell state.");
+                    std::vector<double> phase_volumes;
+                    if (options.turbulence.mixture_specific_heat_capacity)
+                    {
+                        phase_volumes.resize(cell.phases.size());
+                        for (size_t a = 0; a < cell.phases.size(); ++a)
+                            phase_volumes[a] = eqmom_native_detail::sample_accepted_phase(cell, options, a).volume;
+                    }
+                    double mass = 0.0;
+                    for (const auto& phase : cell.phases)
+                        mass += phase_mass(phase);
+                    const double cp = compute_cell_cp(options, cell, phase_volumes, mass);
+                    check(std::isfinite(candidate.mu_t[c] * cp / options.turbulence.turbulent_prandtl_number),
+                        "Archived turbulence conductivity closure overflows.");
+                }
+            }
+            if (!diagnostics.turbulence)
+                diagnostics.turbulence = candidate.diagnostics;
+            diagnostics.turbulence->geometry_epoch = epoch;
+            diagnostics.turbulence->wall_distance_epoch = epoch;
+
+            staged = std::make_shared<Candidate>(candidate);
+            staged->geometry_epoch = epoch;
+            staged->wall_distance_epoch = epoch;
+            staged->diagnostics.geometry_epoch = epoch;
+            staged->diagnostics.wall_distance_epoch = epoch;
+            m->staged_sas_q_applied = candidate.sas_Q_applied;
+
+            write_scalar_values(candidate.k, m->trial_k);
+            write_scalar_values(candidate.omega, m->trial_omega);
+            write_scalar_values(candidate.nu_t, m->trial_nu_t);
+            write_scalar_values(candidate.mu_t, m->trial_mu_t);
+            write_scalar_values(candidate.k_t, m->trial_k_t);
+            write_scalar_values(candidate.wall_distance, m->staged_wall_distance);
         });
     m->ensure_geometry();
-    write_and_sync_scalar_values(candidate.k, m->k);
-    write_and_sync_scalar_values(candidate.omega, m->omega);
-    write_and_sync_scalar_values(candidate.nu_t, m->nu_t);
-    write_and_sync_scalar_values(candidate.mu_t, m->mu_t);
-    write_and_sync_scalar_values(candidate.k_t, m->k_t);
-    write_and_sync_scalar_values(candidate.wall_distance, m->wall_distance);
-    const std::uint64_t live_epoch = mesh_geometry_epoch(*m->mesh);
-    m->wall_distance_epoch = live_epoch;
-    m->cache_wall_distance_epoch(live_epoch, candidate.wall_distance);
-    m->sas_accepted_stats = candidate.sas_statistics;
-    m->sas_q_applied = candidate.sas_Q_applied;
+    m->trial_k.sync_ghosts();
+    m->trial_omega.sync_ghosts();
+    m->trial_nu_t.sync_ghosts();
+    m->trial_mu_t.sync_ghosts();
+    m->trial_k_t.sync_ghosts();
+    m->staged_wall_distance.sync_ghosts();
+    return staged;
+}
 
-    auto committed = std::make_shared<Candidate>(candidate);
-    committed->geometry_epoch = live_epoch;
-    committed->wall_distance_epoch = live_epoch;
-    committed->diagnostics.geometry_epoch = live_epoch;
-    committed->diagnostics.wall_distance_epoch = live_epoch;
-    d_accepted_snapshot = std::move(committed);
+void State::publish_staged_candidate(std::shared_ptr<const Candidate> candidate) noexcept
+{
+    const auto swap_storage = [](ScalarField& accepted, ScalarField& staged)
+    {
+        accepted.owned_data().swap(staged.owned_data());
+        accepted.overlap_data().swap(staged.overlap_data());
+    };
+    swap_storage(m->k, m->trial_k);
+    swap_storage(m->omega, m->trial_omega);
+    swap_storage(m->nu_t, m->trial_nu_t);
+    swap_storage(m->mu_t, m->trial_mu_t);
+    swap_storage(m->k_t, m->trial_k_t);
+    swap_storage(m->wall_distance, m->staged_wall_distance);
+    m->wall_distance_epoch = candidate->wall_distance_epoch;
+    m->sas_accepted_stats = candidate->sas_statistics;
+    m->sas_q_applied.swap(m->staged_sas_q_applied);
+    d_accepted_snapshot.swap(candidate);
 }
 
 } // namespace SimpleFluid::Reacting::turbulence_detail

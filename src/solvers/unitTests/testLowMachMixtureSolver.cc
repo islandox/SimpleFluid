@@ -190,6 +190,13 @@ TEST(LowMachMixtureSolverTest, ImmutablePreviewRetainsAcceptedStateAndStaleTrial
     for (size_t c = 0; c < before.cells.size(); ++c)
         EXPECT_DOUBLE_EQ(solver.state().cells[c].phases[0].internal_energy, before.cells[c].phases[0].internal_energy);
     const auto second = solver.preview(0.01);
+    const auto comm = grid->owned_cell_map()->getComm();
+    if (comm->getSize() > 1)
+    {
+        EXPECT_THROW(solver.commit(comm->getRank() == 0 ? first : second), std::invalid_argument);
+        EXPECT_EQ(solver.state().revision, before.revision);
+        EXPECT_EQ(solver.state().time, before.time);
+    }
     EXPECT_NO_THROW(solver.commit(first));
     EXPECT_EQ(solver.state().revision, before.revision + 1);
     EXPECT_THROW(solver.commit(second), std::exception);
@@ -210,6 +217,71 @@ TEST(LowMachMixtureSolverTest, ControllerLeaseExcludesStandaloneAndForeignAdvanc
         solver.commit(trial, &lease);
     }
     EXPECT_NO_THROW((void) solver.advance(0.01));
+}
+
+TEST(LowMachMixtureSolverTest, RejectedTurbulentReinitializationPreservesAcceptedFlowAndFields)
+{
+    auto grid = mesh();
+    const auto gas = ideal(catalog());
+    auto controls = options();
+    controls.turbulence.model = TurbulenceModelType::SSTKOmega;
+    controls.turbulence.initial_wall_distance = 1.0;
+    bool reject_capacity = false;
+    controls.turbulence.mixture_specific_heat_capacity =
+        [&](std::span<const R::PhaseThermalState>, std::span<const double>)
+    { return reject_capacity && grid->owned_cell_map()->getComm()->getRank() == 0 ? -1.0 : 1000.0; };
+    Solver solver(grid, {gas}, controls);
+    solver.initialize(state(*grid, gas));
+    const auto before = solver.state();
+    const auto turbulence = *solver.diagnostics().turbulence;
+    const auto retained = solver.preview(0.01);
+    auto replacement = state(*grid, gas, true);
+    replacement.time = 3.0;
+    replacement.revision = 12;
+    for (auto& cell : replacement.cells)
+        cell.velocity = {2.0, 0.0, 1.0};
+    const auto assert_unchanged = [&]
+    {
+        EXPECT_EQ(solver.state().time, before.time);
+        EXPECT_EQ(solver.state().revision, before.revision);
+        EXPECT_EQ(solver.state().thermodynamic_pressure, before.thermodynamic_pressure);
+        for (size_t c = 0; c < before.cells.size(); ++c)
+        {
+            const auto& cell = solver.state().cells[c];
+            EXPECT_EQ(cell.phases[0].moles, before.cells[c].phases[0].moles);
+            EXPECT_EQ(cell.phases[0].internal_energy, before.cells[c].phases[0].internal_energy);
+            EXPECT_EQ(cell.velocity, before.cells[c].velocity);
+            EXPECT_EQ(cell.turbulent_kinetic_energy, before.cells[c].turbulent_kinetic_energy);
+            EXPECT_EQ(cell.specific_dissipation_rate, before.cells[c].specific_dissipation_rate);
+            EXPECT_EQ(solver.velocity().owned_value(static_cast<LO>(c)), before.cells[c].velocity);
+            const auto& moles = before.cells[c].phases[0].moles;
+            EXPECT_EQ(solver.density().owned_value(static_cast<LO>(c)),
+                (moles[0] * .018 + moles[1] * .032) / grid->cell_volume(static_cast<LO>(c)));
+        }
+        for (const auto face : solver.volume_flux().owned_face_ids())
+            EXPECT_EQ(solver.volume_flux().owned_value(face), 0.0);
+        ASSERT_TRUE(solver.diagnostics().turbulence);
+        const auto& diag = *solver.diagnostics().turbulence;
+        EXPECT_EQ(diag.geometry_epoch, turbulence.geometry_epoch);
+        EXPECT_EQ(diag.wall_distance_epoch, turbulence.wall_distance_epoch);
+        EXPECT_EQ(diag.cells.k, turbulence.cells.k);
+        EXPECT_EQ(diag.cells.omega, turbulence.cells.omega);
+        EXPECT_EQ(diag.cells.nu_t, turbulence.cells.nu_t);
+        EXPECT_EQ(diag.cells.mu_t, turbulence.cells.mu_t);
+        EXPECT_EQ(diag.cells.k_t, turbulence.cells.k_t);
+        EXPECT_EQ(diag.cells.wall_distance, turbulence.cells.wall_distance);
+    };
+    auto below_floor = replacement;
+    if (grid->owned_cell_map()->getComm()->getRank() == 0 && !below_floor.cells.empty())
+        below_floor.cells.front().turbulent_kinetic_energy = 0.0;
+    EXPECT_THROW(solver.initialize(std::move(below_floor)), std::exception);
+    assert_unchanged();
+
+    reject_capacity = true;
+    EXPECT_THROW(solver.initialize(std::move(replacement)), std::exception);
+    reject_capacity = false;
+    assert_unchanged();
+    EXPECT_NO_THROW(solver.commit(retained));
 }
 
 TEST(LowMachMixtureSolverTest, CheckpointReplayAndRejectedSourceLeaveAllAcceptedInventoriesUnchanged)

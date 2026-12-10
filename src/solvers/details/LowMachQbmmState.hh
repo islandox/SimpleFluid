@@ -173,8 +173,10 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_capability(const Flow::Options& o
     {
         require(!force || !model.bulk_gas_conversion,
             "Planar ALE with supplied acceleration excludes BulkGas conversion.");
+        const bool sectional_kinetic = options.qbmm_families.empty() && !options.eqmom_families.empty() &&
+                                       options.eqmom_model.scheme == EqmomTransportScheme::KineticEuler;
         mesh.visit(
-            [](const auto& native)
+            [sectional_kinetic](const auto& native)
             {
                 using Native = std::remove_cvref_t<decltype(native)>;
                 require(std::is_same_v<Native, Flow::Mesh::Cartesian> ||
@@ -183,7 +185,10 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_capability(const Flow::Options& o
                     "Low-Mach planar ALE requires native orthogonal mapped geometry.");
                 if constexpr (requires { native.indexer().periodic_dimensions[0]; })
                     for (size_t axis = 0; axis < 3; ++axis)
-                        require(!native.indexer().periodic_dimensions[axis], "Low-Mach planar ALE requires closed topology.");
+                        require(!native.indexer().periodic_dimensions[axis] ||
+                                    (sectional_kinetic && std::is_same_v<Native, Flow::Mesh::Cylindrical> &&
+                                        axis == Flow::Mesh::Cylindrical::THETA),
+                            "Low-Mach planar ALE requires closed topology.");
                 if constexpr (requires { native.indexer().axial_periodic; })
                     require(!native.indexer().axial_periodic, "Low-Mach planar ALE requires closed axial topology.");
             });

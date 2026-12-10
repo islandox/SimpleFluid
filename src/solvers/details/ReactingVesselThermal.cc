@@ -32,6 +32,10 @@ ReactingVesselThermal::PreviewSession::PreviewSession(
                 "ThermalStepParticipant configuration signature changed before preview.");
             check(std::isfinite(accepted_time) && std::isfinite(time_step) && time_step > 0.0,
                 "Vessel thermal preview requires finite accepted time and positive timestep.");
+        });
+    collective_detail::collective_local_validation(mesh, "Vessel thermal preview baseline capture",
+        [&]
+        {
             d_accepted_state = d_participant->capture_state();
             check(bool(d_accepted_state), "ThermalStepParticipant::capture_state returned null before begin_substep.");
         });
@@ -39,72 +43,33 @@ ReactingVesselThermal::PreviewSession::PreviewSession(
     try
     {
         SP<const vessel_thermal_detail::Participant::State> substep_baseline;
-        collective_detail::collective_local_validation(mesh, "Vessel thermal begin_substep",
+        collective_detail::collective_local_validation(
+            mesh, "Vessel thermal begin_substep", [&] { d_participant->begin_substep(accepted_time, time_step); });
+        collective_detail::collective_local_validation(mesh, "Vessel thermal substep baseline capture",
             [&]
             {
-                d_participant->begin_substep(accepted_time, time_step);
                 substep_baseline = d_participant->capture_state();
                 check(
                     bool(substep_baseline), "ThermalStepParticipant::capture_state returned null after begin_substep.");
+                d_transaction = std::make_unique<vessel_thermal_detail::Transaction>(d_participant,
+                    owner.recipient_phase(), accepted_time, time_step, owner.configuration_signature(),
+                    std::move(substep_baseline), owner.d_minimum_relaxation);
             });
-        d_transaction =
-            std::make_unique<vessel_thermal_detail::Transaction>(d_participant, owner.recipient_phase(), accepted_time,
-                time_step, owner.configuration_signature(), std::move(substep_baseline), owner.d_minimum_relaxation);
     }
     catch (...)
     {
-        try
-        {
-            d_participant->restore_state(*d_accepted_state);
-            d_restored = true;
-        }
-        catch (...)
-        {
-        }
+        restore_accepted(mesh);
         throw;
     }
 }
 
-ReactingVesselThermal::PreviewSession::~PreviewSession()
-{
-    if (!d_restored && d_participant && d_accepted_state)
-    {
-        try
-        {
-            d_participant->restore_state(*d_accepted_state);
-        }
-        catch (...)
-        {
-        }
-        d_restored = true;
-    }
-}
-
-void ReactingVesselThermal::PreviewSession::rollback(const LowMachMixtureSolver::Mesh& mesh) noexcept
-{
-    if (d_restored || !d_participant || !d_accepted_state)
-        return;
-    try
-    {
-        d_participant->restore_state(*d_accepted_state);
-    }
-    catch (...)
-    {
-    }
-    (void) mesh;
-    d_restored = true;
-}
-
-void ReactingVesselThermal::PreviewSession::finish(const LowMachMixtureSolver::Mesh& mesh)
+void ReactingVesselThermal::PreviewSession::restore_accepted(const LowMachMixtureSolver::Mesh& mesh)
 {
     if (d_restored)
         return;
     collective_detail::collective_local_validation(mesh, "Vessel thermal restore accepted baseline after preview",
-        [&]
-        {
-            d_participant->restore_state(*d_accepted_state);
-            d_restored = true;
-        });
+        [&] { d_participant->restore_state(*d_accepted_state); });
+    d_restored = true;
 }
 
 ReactingVesselThermal::CommitStaging::CommitStaging(SP<vessel_thermal_detail::Participant> participant,
@@ -113,17 +78,12 @@ ReactingVesselThermal::CommitStaging::CommitStaging(SP<vessel_thermal_detail::Pa
 {
 }
 
-void ReactingVesselThermal::CommitStaging::rollback(const LowMachMixtureSolver::Mesh&) noexcept
+void ReactingVesselThermal::CommitStaging::rollback(const LowMachMixtureSolver::Mesh& mesh)
 {
     if (d_finished || !d_participant || !d_prior_accepted)
         return;
-    try
-    {
-        d_participant->restore_state(*d_prior_accepted);
-    }
-    catch (...)
-    {
-    }
+    collective_detail::collective_local_validation(mesh, "Vessel thermal rollback to prior accepted state",
+        [&] { d_participant->restore_state(*d_prior_accepted); });
     d_finished = true;
 }
 
@@ -176,38 +136,35 @@ ReactingVesselThermal::CommitStaging ReactingVesselThermal::prepare_commit(const
     const std::shared_ptr<const vessel_thermal_detail::Candidate>& candidate) const
 {
     const std::string signature = validate_uniform_signature(mesh, *d_participant, "Vessel thermal commit");
-    SP<const vessel_thermal_detail::Participant::State> prior_accepted;
     collective_detail::collective_local_validation(mesh, "Vessel thermal candidate preparation",
         [&]
         {
             check(signature == d_signature, "ThermalStepParticipant configuration signature changed before commit.");
             check(bool(candidate) && bool(candidate->state),
                 "Committed trial is missing its retained ThermalStepParticipant candidate state.");
+        });
+    SP<const vessel_thermal_detail::Participant::State> prior_accepted;
+    collective_detail::collective_local_validation(mesh, "Vessel thermal accepted state capture before commit",
+        [&]
+        {
             prior_accepted = d_participant->capture_state();
             check(bool(prior_accepted), "ThermalStepParticipant::capture_state returned null before commit.");
         });
 
+    CommitStaging staged(d_participant, std::move(prior_accepted));
     try
     {
-        collective_detail::collective_local_validation(mesh, "Vessel thermal candidate validation",
-            [&]
-            {
-                d_participant->restore_state(*candidate->state);
-                d_participant->validate_commit();
-            });
+        collective_detail::collective_local_validation(mesh, "Vessel thermal candidate restore before validation",
+            [&] { d_participant->restore_state(*candidate->state); });
+        collective_detail::collective_local_validation(
+            mesh, "Vessel thermal candidate validation", [&] { d_participant->validate_commit(); });
     }
     catch (...)
     {
-        try
-        {
-            d_participant->restore_state(*prior_accepted);
-        }
-        catch (...)
-        {
-        }
+        staged.rollback(mesh);
         throw;
     }
-    return CommitStaging(d_participant, std::move(prior_accepted));
+    return staged;
 }
 
 SP<const vessel_thermal_detail::Participant::State> ReactingVesselThermal::checkpoint(
@@ -230,17 +187,32 @@ ReactingVesselThermal::CommitStaging ReactingVesselThermal::prepare_restore(
     const LowMachMixtureSolver::Mesh& mesh, const SP<const vessel_thermal_detail::Participant::State>& saved) const
 {
     const std::string signature = validate_uniform_signature(mesh, *d_participant, "Vessel thermal restore");
-    SP<const vessel_thermal_detail::Participant::State> prior_accepted;
-    collective_detail::collective_local_validation(mesh, "Vessel thermal checkpoint restoration",
+    collective_detail::collective_local_validation(mesh, "Vessel thermal checkpoint restore preflight",
         [&]
         {
             check(signature == d_signature, "ThermalStepParticipant configuration signature changed before restore.");
             check(bool(saved), "Vessel thermal checkpoint has no saved participant state.");
+        });
+    SP<const vessel_thermal_detail::Participant::State> prior_accepted;
+    collective_detail::collective_local_validation(mesh, "Vessel thermal accepted state capture before restore",
+        [&]
+        {
             prior_accepted = d_participant->capture_state();
             check(bool(prior_accepted), "ThermalStepParticipant::capture_state returned null before restore.");
-            d_participant->restore_state(*saved);
         });
-    return CommitStaging(d_participant, std::move(prior_accepted));
+
+    CommitStaging staged(d_participant, std::move(prior_accepted));
+    try
+    {
+        collective_detail::collective_local_validation(
+            mesh, "Vessel thermal checkpoint restoration", [&] { d_participant->restore_state(*saved); });
+    }
+    catch (...)
+    {
+        staged.rollback(mesh);
+        throw;
+    }
+    return staged;
 }
 
 MixtureVesselThermalDiagnostics ReactingVesselThermal::summarize_diagnostics(

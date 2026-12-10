@@ -5,6 +5,7 @@
 
 #include "solvers/SafeguardedAitken.hh"
 #include "solvers/details/LowMachEqmomNativeThermal.hh"
+#include "solvers/details/LowMachQbmmState.hh"
 #include "utils/details/Binary64Arithmetic.hh"
 
 #include <Teuchos_CommHelpers.hpp>
@@ -93,9 +94,7 @@ using low_mach_detail::ScalarField;
         if (low_mach_detail::phase_mass(phase) <= 0.0)
             continue;
         occupied = true;
-        const auto bounds = !options.eqmom_families.empty() && options.eqmom_families[a]
-                                ? eqmom_native_detail::pressure_temperature_bounds(options, phase, a)
-                                : phase.thermodynamics->bounds();
+        const auto bounds = eqmom_native_detail::pressure_temperature_bounds(options, phase, a);
         lo = std::max(lo, bounds.minimum_temperature);
         hi = std::min(hi, bounds.maximum_temperature);
     }
@@ -118,6 +117,14 @@ using low_mach_detail::ScalarField;
         const double pressure = phase.absolute_pressure;
         if (!(std::isfinite(temperature) && temperature > 0.0 && std::isfinite(pressure) && pressure > 0.0))
             continue;
+        if (eqmom_native_detail::active_capillary_family(options, a) ||
+            qbmm_detail::active_capillary_family(options, a))
+        {
+            const double capacity = eqmom_native_detail::sample_accepted_phase(cell, options, a).enthalpy_temperature;
+            if (capacity > 0.0)
+                sum += capacity;
+            continue;
+        }
         const auto point = phase.thermodynamics->evaluate(temperature, pressure, low_mach_detail::fractions(phase));
         const double rho = std::max(point.density, 1.0e-30);
         const double cp = point.internal_energy_temperature - pressure * point.density_temperature / (rho * rho);
@@ -255,11 +262,7 @@ void Transaction::evaluate_trial_flux(const SP<const LowMachMixtureSolver::Mesh>
     check(options.thermal_mode == PhaseThermalMode::Equilibrium,
         "Vessel thermal trial requires PhaseThermalMode::Equilibrium.");
 
-    if (d_has_trial_mutation)
-    {
-        collective_detail::collective_local_validation(mesh, "Vessel thermal restore baseline before trial",
-            [&] { d_participant->restore_state(*d_substep_baseline); });
-    }
+    restore_substep_baseline(mesh);
     const std::string signature = validate_uniform_signature(mesh, *d_participant, "Vessel thermal trial");
     collective_detail::collective_local_validation(mesh, "Vessel thermal signature lock",
         [&]
@@ -540,11 +543,8 @@ void Transaction::restore_substep_baseline(const LowMachMixtureSolver::Mesh& mes
 {
     if (!d_has_trial_mutation)
         return;
-    collective_detail::collective_local_validation(mesh, "Vessel thermal restore substep baseline",
-        [&]
-        {
-            d_participant->restore_state(*d_substep_baseline);
-            d_has_trial_mutation = false;
-        });
+    collective_detail::collective_local_validation(
+        mesh, "Vessel thermal restore substep baseline", [&] { d_participant->restore_state(*d_substep_baseline); });
+    d_has_trial_mutation = false;
 }
 } // namespace SimpleFluid::Reacting::vessel_thermal_detail

@@ -21,8 +21,6 @@ public:
     public:
         PreviewSession(const ReactingVesselThermal& owner, const LowMachMixtureSolver::Mesh& mesh, double accepted_time,
             double time_step);
-        ~PreviewSession();
-
         PreviewSession(PreviewSession&& other) noexcept
             : d_participant(std::move(other.d_participant)), d_accepted_state(std::move(other.d_accepted_state)),
               d_transaction(std::move(other.d_transaction)), d_restored(std::exchange(other.d_restored, true))
@@ -33,8 +31,8 @@ public:
         PreviewSession& operator=(PreviewSession&&) = delete;
 
         [[nodiscard]] vessel_thermal_detail::Transaction& transaction() noexcept { return *d_transaction; }
-        void rollback(const LowMachMixtureSolver::Mesh& mesh) noexcept;
-        void finish(const LowMachMixtureSolver::Mesh& mesh);
+        // Called collectively from both the preview success and failure paths.
+        void restore_accepted(const LowMachMixtureSolver::Mesh& mesh);
 
     private:
         SP<vessel_thermal_detail::Participant> d_participant;
@@ -58,7 +56,7 @@ public:
         CommitStaging& operator=(const CommitStaging&) = delete;
         CommitStaging& operator=(CommitStaging&&) = delete;
 
-        void rollback(const LowMachMixtureSolver::Mesh& mesh) noexcept;
+        void rollback(const LowMachMixtureSolver::Mesh& mesh);
         void disarm() noexcept { d_finished = true; }
         void publish() noexcept;
 
