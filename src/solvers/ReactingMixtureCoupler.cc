@@ -2460,8 +2460,8 @@ struct ReactingMixtureCoupler::Implementation
                 [](const auto& family) { return !family || family->closure_versions().laws.empty(); });
         const Solver::ControllerRestartDiagnostics restart{
             options.mechanism->reactions().size(), nullptr, &diagnostics};
-        lease.emplace(flow->acquire_controller_for(
-            schema_signature, legacy_compatible, options.body_acceleration, motion.get(), &restart));
+        lease.emplace(flow->acquire_controller_for(schema_signature, legacy_compatible, options.body_acceleration,
+            motion.get(), &restart, vessel_thermal.has_value() || vented_surface.has_value()));
         diagnostics.flow.family_transport = flow->options().qbmm_model.family_transport;
     }
 
@@ -3081,11 +3081,6 @@ void ReactingMixtureCoupler::restore(const Checkpoint& checkpoint)
 
 std::vector<std::byte> ReactingMixtureCoupler::serialize_qbmm_restart() const
 {
-    require(!d->vented_surface, "Vented surface state requires the coupled portable restart format.");
-    require(
-        !d->vessel_thermal, "Vessel thermal participant state requires the Phase 6 coupled portable restart format.");
-    require(d->flow->options().turbulence.model == TurbulenceModelType::Laminar,
-        "Turbulent Low-Mach mixture state requires the Phase 6 coupled portable restart format.");
     if (!d->motion && !d->flow->options().qbmm_model.bulk_gas_conversion &&
         !d->flow->options().qbmm_model.capillarity && !uses_qbmm_explicit_transport(d->flow->options().qbmm_model))
         return d->flow->serialize_qbmm_restart();
@@ -3097,11 +3092,6 @@ std::vector<std::byte> ReactingMixtureCoupler::serialize_qbmm_restart() const
 
 void ReactingMixtureCoupler::restore_qbmm_restart(std::span<const std::byte> payload)
 {
-    require(!d->vented_surface, "Vented surface state requires the coupled portable restart format.");
-    require(
-        !d->vessel_thermal, "Vessel thermal participant state requires the Phase 6 coupled portable restart format.");
-    require(d->flow->options().turbulence.model == TurbulenceModelType::Laminar,
-        "Turbulent Low-Mach mixture state requires the Phase 6 coupled portable restart format.");
     const auto& mesh = *d->flow->mesh();
     collective_detail::require_uniform_value(mesh, d->generation, "Reacting mixture restart generation");
     require(d->generation != std::numeric_limits<std::uint64_t>::max(),

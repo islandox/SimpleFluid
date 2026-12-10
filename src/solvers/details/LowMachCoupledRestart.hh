@@ -35,7 +35,6 @@ struct SIMPLEFLUID_SOLVERS_LOCAL Access
         std::uint64_t archived_geometry = 0;
         double surface_elevation = 0;
         bool has_motion = false;
-        bool motion_preserve = false;
         std::vector<double> motion_old_volumes, motion_new_volumes, motion_swept_rates;
         MeshMotionDiagnostics motion_diagnostics{};
     };

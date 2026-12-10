@@ -16,6 +16,14 @@ encoding, partition binding, and accepted-state publication.
 
 `serialize_qbmm_restart()` and `restore_qbmm_restart()` are collective little-endian per-rank archives requiring the same partition and matching supplied physics (opaque EOS/viscosity callbacks must declare `ThermalLawIdentity` in `Options::qbmm_eos_law_identities` and `qbmm_mixture_viscosity_identity`). Prior raw interval receipts are unavailable after portable restore until a fresh step advances.
 
+The live reacting solver lease reserves restart for the coupled v14 API when
+a vessel thermal participant or vented surface is attached. Active turbulence
+also requires coupled restart. Legacy portable entry points and count-only
+checkpoint migration honor that ownership collectively. V14 keeps the discrete
+QBMM report balances and retained controller metadata for any compatible legacy
+re-export. The report marks omitted raw receipts
+`UnavailableAfterPortableRestart` until the next accepted step.
+
 | Version | Tags | Scope and Bound Metadata |
 | --- | --- | --- |
 | **v1–v4** | — | Legacy fixed-grid implicit; v2 adds shape-source residual, v3 adds shape-transport residual, v4 adds reacting-controller fingerprint & balances (still readable; v1–v3 lack controller stamp). |

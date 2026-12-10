@@ -24,6 +24,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void validate_configuration(
 SIMPLEFLUID_SOLVERS_LOCAL void validate_geometry(const Mesh& mesh, bool moving);
 SIMPLEFLUID_SOLVERS_LOCAL void certify_initial(const Flow::Options& options, Flow::CellState& cell,
     std::vector<std::vector<detail::CompensatedSum<double>>>& projection);
+SIMPLEFLUID_SOLVERS_LOCAL void validate_accepted_stock(const Flow::Options& options, const Flow::CellState& cell);
 
 SIMPLEFLUID_SOLVERS_LOCAL void recover_drift(const Flow::Options& options, Flow::CellState& cell, double bulk_volume);
 
