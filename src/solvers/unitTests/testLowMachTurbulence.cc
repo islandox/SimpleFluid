@@ -1,6 +1,9 @@
 /** @file testLowMachTurbulence.cc
  * @brief Phase 5 verification for variable-density SST and SST-SAS turbulence inside LowMachMixtureSolver.
  */
+#include "FVM/CellOperators.hh"
+#include "FVM/MomentCorrectedGaussGradient.hh"
+#include "FVM/VectorLaplacian.hh"
 #include "geometry/MeshHandle.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "solvers/LowMachMixtureSolver.hh"
@@ -904,6 +907,258 @@ TEST_F(LowMachTurbulenceTest, MovingPlanarALESolidWallOnlyDistanceAndEddyPropert
         opts.turbulence.model = TurbulenceModelType::SSTKOmega;
         opts.turbulence.wall_distance_boundaries = {"zmax"};
         EXPECT_THROW((void) GasMixtureSetup::create(mesh, opts), std::exception);
+    }
+}
+
+TEST_F(LowMachTurbulenceTest, RankLocalSSTOptionsAndWallViscosityRejectCollectively)
+{
+    const auto ranks = static_cast<std::size_t>(world_ranks());
+    auto mesh = make_box_mesh({0.0, 1.0}, {0.0, 1.0}, {0.0, 0.25, 0.5, 0.75, 1.0}, {1, 1, ranks});
+    auto opts = base_flow_options();
+    attach_box_walls(opts, false, WallCondition::NoSlip, WallCondition::NoSlip, WallCondition::Slip);
+    opts.wall_momentum.stress = Flow::ViscousStressForm::LaplacianOnly;
+    opts.turbulence.model = TurbulenceModelType::SSTKOmega;
+    opts.turbulence.wall_treatment = TurbulenceWallTreatmentType::ResolvedLowReSST;
+    opts.turbulence.include_isotropic_reynolds_stress = false;
+
+    auto invalid = opts;
+    if (my_rank() == 0)
+        invalid.turbulence.wall_treatment = TurbulenceWallTreatmentType::StandardHighReKEpsilon;
+    EXPECT_THROW((void) GasMixtureSetup::create(mesh, invalid), std::exception);
+    if (ranks > 1)
+    {
+        auto distance = opts;
+        auto resolved = opts;
+        auto capacity = opts;
+        if (my_rank() == 0)
+        {
+            distance.turbulence.wall_distance_boundaries = {"zmax"};
+            resolved.turbulence.wall_options.boundary_names = {"zmax"};
+            capacity.turbulence.mixture_specific_heat_capacity = [](auto, auto) { return 1000.0; };
+        }
+        EXPECT_THROW((void) GasMixtureSetup::create(mesh, distance), std::exception);
+        EXPECT_THROW((void) GasMixtureSetup::create(mesh, resolved), std::exception);
+        EXPECT_THROW((void) GasMixtureSetup::create(mesh, capacity), std::exception);
+    }
+
+    bool owns_top = false;
+    for (const auto& [batch_id, batch] : mesh->boundary_batches())
+        if (mesh->boundary_batch_name(batch_id) == "zmax")
+            owns_top = std::ranges::any_of(batch.face_lids, [&](LO face) { return mesh->is_owned_face(face); });
+    EXPECT_EQ(global_reduce(*mesh, int(owns_top)), 1);
+    bool inject = false;
+    opts.turbulence.wall_options.boundary_names = {"zmax"};
+    opts.mixture_dynamic_viscosity = [&](auto, auto) { return inject && owns_top ? 0.0 : 0.01; };
+    auto setup = GasMixtureSetup::create(mesh, opts);
+    const auto before = setup.flow->state();
+    inject = true;
+    EXPECT_THROW((void) setup.flow->preview(0.01), std::exception);
+    expect_exact_state_parity(setup.flow->state(), before);
+    inject = false;
+    EXPECT_NO_THROW((void) setup.flow->advance(0.01));
+}
+
+TEST_F(LowMachTurbulenceTest, ResolvedSlidingWallUsesMolecularViscosityForVelocityImpulseAndWork)
+{
+    const auto ranks = static_cast<std::size_t>(world_ranks());
+    auto mesh = make_box_mesh({0.0, 0.25, 0.5, 0.75, 1.0}, {0.0, 1.0}, {0.0, 0.5, 1.0}, {ranks, 1, 1}, true);
+    auto opts = base_flow_options();
+    attach_box_walls(opts, true, WallCondition::NoSlip, WallCondition::PrescribedTangentialWall, WallCondition::Slip);
+    opts.wall_momentum.patches["zmax"].tangential_velocity = {1.0, 0.0, 0.0};
+    opts.turbulence.model = TurbulenceModelType::SSTKOmega;
+    opts.turbulence.wall_treatment = TurbulenceWallTreatmentType::ResolvedLowReSST;
+    opts.turbulence.initial_turbulent_kinetic_energy = 25.0;
+    opts.turbulence.initial_specific_dissipation_rate = 100.0;
+    opts.turbulence.include_isotropic_reynolds_stress = false;
+
+    constexpr double molar_mass = 0.024, mu = 1.0e-3, dt = 0.05;
+    auto setup = GasMixtureSetup::create(mesh, opts, molar_mass, molar_mass, mu);
+    const double density = kRefPressure * molar_mass / (kGasConstant * kRefTemperature);
+    ASSERT_TRUE(setup.flow->diagnostics().turbulence);
+    EXPECT_GT(setup.flow->diagnostics().turbulence->min_mu_t, 10.0 * mu);
+
+    const auto diagnostics = setup.flow->advance(dt);
+    // Per unit area, the two z cells have molecular wall diffusion, effective
+    // interior diffusion, and zero cross-traction in the sliding direction.
+    const double wall_coefficient = 4.0 * mu;
+    const double nu_t =
+        opts.turbulence.initial_turbulent_kinetic_energy / opts.turbulence.initial_specific_dissipation_rate;
+    const double interior_coefficient = 2.0 * (mu + density * nu_t);
+    const double diagonal = 0.5 * density / dt + wall_coefficient + interior_coefficient;
+    const double determinant = diagonal * diagonal - interior_coefficient * interior_coefficient;
+    const double expected_bottom = interior_coefficient * wall_coefficient / determinant;
+    const double expected_top = diagonal * wall_coefficient / determinant;
+    for (size_t c = 0; c < mesh->num_owned_cells(); ++c)
+    {
+        const double expected = mesh->cell_centroid(static_cast<LO>(c)).z < 0.5 ? expected_bottom : expected_top;
+        EXPECT_NEAR(setup.flow->state().cells[c].velocity.x, expected, 1.0e-9 * expected);
+    }
+    const double top_impulse = dt * wall_coefficient * (1.0 - expected_top);
+    const double bottom_impulse = -dt * wall_coefficient * expected_bottom;
+    EXPECT_NEAR(diagnostics.wall_viscous_impulse.x, top_impulse + bottom_impulse, 1.0e-9 * top_impulse);
+    EXPECT_NEAR(diagnostics.moving_wall_viscous_work_J, top_impulse, 1.0e-9 * top_impulse);
+}
+
+TEST_F(LowMachTurbulenceTest, MovingFreeSurfaceUsesSweptNormalVelocityForSSTAndSAS)
+{
+    const auto ranks = static_cast<std::size_t>(world_ranks());
+    for (const auto scheme : {FVM::CellGradientScheme::LeastSquares, FVM::CellGradientScheme::GaussLinear})
+    {
+        SCOPED_TRACE(static_cast<int>(scheme));
+        auto mesh = make_box_mesh({0.0, 1.0}, {0.0, 1.0}, {0.0, 0.25, 0.5, 0.75, 1.0}, {1, 1, ranks});
+        auto opts = base_flow_options();
+        attach_box_walls(opts, false, WallCondition::Slip, WallCondition::MovingFreeSurfaceCap, WallCondition::Slip);
+        opts.wall_momentum.stress = Flow::ViscousStressForm::LaplacianOnly;
+        opts.turbulence.model = TurbulenceModelType::SSTKOmegaSAS;
+        opts.turbulence.sas.enabled = true;
+        opts.turbulence.gradient_scheme = scheme;
+        opts.turbulence.initial_wall_distance = 1.0;
+        opts.turbulence.initial_turbulent_kinetic_energy = 0.5;
+        opts.turbulence.initial_specific_dissipation_rate = 1.0;
+        opts.turbulence.include_isotropic_reynolds_stress = false;
+
+        auto setup = LiquidMixtureSetup::create(mesh, opts, 300.0, 1000.0, 4000.0, 2.0e-5, 1.0e-12);
+        const auto initial = setup.flow->state();
+        auto controls = setup.reacting_options();
+        auto thermal = std::make_shared<MixtureVesselThermalOptions>();
+        thermal->participant = std::make_shared<PrescribedFluxParticipant>(std::vector<std::string>{"xmax"}, -2.5e8);
+        thermal->recipient_phase = 0;
+        controls.vessel_thermal = thermal;
+        auto surface = std::make_shared<MixtureVentedSurfaceOptions>();
+        surface->mesh = mesh;
+        surface->top_boundary = "zmax";
+        surface->ambient_pressure = kRefPressure;
+        surface->vessel = {.bottom_elevation = 0.0, .top_elevation = 2.0, .cross_section_area = 1.0};
+        surface->coupling.minimum_absolute_pressure = 10000.0;
+        surface->coupling.maximum_absolute_pressure = 2000000.0;
+        surface->escape_eqmom = false;
+        controls.vented_surface = surface;
+
+        Coupler coupled(setup.flow, controls);
+        constexpr double dt = 0.25;
+        const auto diagnostics = coupled.advance(dt);
+        ASSERT_TRUE(diagnostics.vented_surface);
+        ASSERT_TRUE(diagnostics.flow.turbulence);
+        ASSERT_TRUE(diagnostics.flow.turbulence->sas.valid);
+        const auto& sas_q = diagnostics.flow.turbulence->cells.sas_Q_applied;
+        ASSERT_EQ(sas_q.size(), mesh->num_owned_cells());
+        const double height = diagnostics.vented_surface->geometry_elevation;
+        EXPECT_GT(height, 1.0);
+        const double cap_speed = (height - 1.0) / dt;
+        constexpr size_t layers = 4;
+        const double dz = height / layers;
+        const auto layer = [&](size_t cell)
+        { return static_cast<size_t>(mesh->cell_centroid(static_cast<LO>(cell)).z / dz); };
+        std::array<double, layers> local_u{}, axial_u{};
+        for (size_t c = 0; c < mesh->num_owned_cells(); ++c)
+            local_u.at(layer(c)) = setup.flow->state().cells[c].velocity.z;
+        Teuchos::reduceAll(*mesh->owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, static_cast<int>(layers),
+            local_u.data(), axial_u.data());
+
+        const double initial_k = opts.turbulence.initial_turbulent_kinetic_energy;
+        const double omega = opts.turbulence.initial_specific_dissipation_rate;
+        const SSTKOmegaEquation sst(opts.turbulence.sst_coefficients);
+        const SSTSASSource sas(opts.turbulence.sas);
+        constexpr double liquid_molar_mass = 0.020, mu = 0.01;
+        double local_k_balance = 0.0, local_k_inventory = 0.0;
+        for (size_t c = 0; c < mesh->num_owned_cells(); ++c)
+        {
+            const size_t i = layer(c);
+            const auto& cell = setup.flow->state().cells[c];
+            EXPECT_NEAR(std::hypot(cell.velocity.x, cell.velocity.y), 0.0, 1.0e-10 * cap_speed);
+            ASSERT_TRUE(cell.turbulent_kinetic_energy);
+            const bool bottom = i == 0, top = i + 1 == layers;
+            const double lower = axial_u[i] - (bottom ? 0.0 : axial_u[i - 1]);
+            const double upper = (top ? cap_speed : axial_u[i + 1]) - axial_u[i];
+            const double lower_distance = bottom ? 0.5 * dz : dz;
+            const double upper_distance = top ? 0.5 * dz : dz;
+            // The half-cell cap sample sets both the axial strain and the
+            // outward diffusive normal gradient of this Cartesian column.
+            const double gradient = scheme == FVM::CellGradientScheme::GaussLinear
+                                        ? ((bottom ? lower : 0.5 * lower) + (top ? upper : 0.5 * upper)) / dz
+                                        : (lower_distance * lower + upper_distance * upper) /
+                                              (lower_distance * lower_distance + upper_distance * upper_distance);
+            const double laplacian = (upper / upper_distance - lower / lower_distance) / dz;
+            const double strain_squared = 2.0 * gradient * gradient;
+            const double mass = liquid_molar_mass * cell.phases[0].moles[0];
+            const double old_mass = liquid_molar_mass * initial.cells[c].phases[0].moles[0];
+            const auto blended =
+                sst.blended_coefficients(sst.blending_function_1({initial_k, omega}, {mu * dz / mass, 1.0, 0.0, 0.0}));
+            const double expected_sas = sas.evaluate({.state = {initial_k, omega},
+                                                         .strain_squared = strain_squared,
+                                                         .velocity_laplacian_magnitude = std::abs(laplacian),
+                                                         .delta = std::cbrt(dz),
+                                                         .time_step = dt,
+                                                         .beta_star = sst.coefficients().beta_star,
+                                                         .beta = blended.beta,
+                                                         .gamma = blended.gamma,
+                                                         .kappa = sst.coefficients().kappa})
+                                            .Q_applied;
+            EXPECT_NEAR(sas_q[c], expected_sas, 1.0e-9 * expected_sas);
+
+            // Interior k fluxes telescope. Production is unlimited here and
+            // vorticity is zero, giving nu_t = k_old / omega_old.
+            const double updated_k = *cell.turbulent_kinetic_energy;
+            local_k_balance += mass * ((1.0 + dt * sst.coefficients().beta_star * omega) * updated_k -
+                                          dt * (initial_k / omega) * strain_squared) -
+                               old_mass * initial_k;
+            local_k_inventory += old_mass * initial_k;
+        }
+        const double k_balance = global_reduce(*mesh, local_k_balance);
+        const double k_inventory = global_reduce(*mesh, local_k_inventory);
+        EXPECT_NEAR(k_balance, 0.0, 1.0e-10 * k_inventory);
+
+        // A manufactured affine field on the same moved geometry gives the
+        // exact axial derivative and zero curvature, including at the cap.
+        Flow::Traits::scalar_cell_type affine_z(mesh, "manufactured_affine_normal_velocity");
+        Flow::Traits::vector_cell_type affine_u(mesh, "manufactured_affine_velocity");
+        Flow::Traits::vector_cell_type affine_z_gradient(mesh, "manufactured_affine_normal_gradient");
+        Flow::Traits::tensor_cell_type affine_gradient(mesh, "manufactured_affine_velocity_gradient");
+        Flow::Traits::vector_cell_type affine_laplacian(mesh, "manufactured_affine_laplacian");
+        const double slope = cap_speed / height;
+        for (size_t c = 0; c < mesh->num_owned_cells(); ++c)
+        {
+            const LO cell = static_cast<LO>(c);
+            const double u_z = slope * mesh->cell_centroid(cell).z;
+            affine_z.set_owned_value(cell, u_z);
+            affine_u.set_owned_value(cell, {0.0, 0.0, u_z});
+        }
+        affine_z.sync_ghosts();
+        affine_u.sync_ghosts();
+        const auto value = [&](int batch, size_t)
+        { return mesh->boundary_batch_name(batch) == "zmax" ? cap_speed : 0.0; };
+        const auto condition = [&](int batch, size_t face)
+        {
+            const auto& name = mesh->boundary_batch_name(batch);
+            return name == "zmin" || name == "zmax"
+                       ? BoundaryCondition{BoundaryConditionType::Dirichlet, value(batch, face)}
+                       : BoundaryCondition{BoundaryConditionType::Neumann, 0.0};
+        };
+        const FVM::TransportGeometryCache<Mesh> geometry(*mesh);
+        if (scheme == FVM::CellGradientScheme::GaussLinear)
+            FVM::moment_corrected_gauss_cell_gradient<1>(affine_z, condition, value, affine_z_gradient, geometry);
+        else
+            FVM::cell_gradient(affine_z, condition, value, affine_z_gradient, FVM::CellGradientCache<Pack, Mesh>(mesh));
+        {
+            auto gradient = affine_gradient.owned_write_view();
+            for (size_t c = 0; c < mesh->num_owned_cells(); ++c)
+            {
+                const LO cell = static_cast<LO>(c);
+                const auto axial_gradient = affine_z_gradient.owned_value(cell);
+                EXPECT_NEAR(axial_gradient.z, slope, 1.0e-12 * slope);
+                for (size_t component = 0; component < 6; ++component)
+                    gradient(cell, component) = 0.0;
+                for (size_t direction = 0; direction < 3; ++direction)
+                    gradient(cell, 6 + direction) = axial_gradient.component(direction);
+            }
+        }
+        affine_gradient.sync_ghosts();
+        FVM::unit_vector_laplacian(
+            affine_u, affine_gradient, affine_laplacian, geometry,
+            [&](int batch, size_t face) { return Vector{0.0, 0.0, value(batch, face)}; },
+            [](int, size_t) { return BoundaryConditionType::Slip; }, true);
+        for (size_t c = 0; c < mesh->num_owned_cells(); ++c)
+            EXPECT_NEAR(affine_laplacian.owned_value(static_cast<LO>(c)).z, 0.0, 1.0e-12 * slope / dz);
     }
 }
 

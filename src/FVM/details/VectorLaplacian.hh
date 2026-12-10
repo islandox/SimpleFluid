@@ -46,13 +46,14 @@ auto laplacian_face_area(const MeshType& mesh, typename MeshType::local_ordinal_
  * The explicit full correction uses the same face decomposition as transport,
  * irrespective of how a transport solve splits that correction implicitly.
  * BoundaryValue supplies Dirichlet face values; BoundaryType identifies
- * homogeneous Neumann outlets. Slip is mixed normal-Dirichlet/tangential-Neumann;
- * unmapped periodic faces are rejected.
+ * homogeneous Neumann outlets. Slip is mixed normal-Dirichlet/tangential-Neumann.
+ * Its normal velocity is zero unless prescribed_slip_normal selects BoundaryValue.
+ * Unmapped periodic faces are rejected.
  */
 template<class VectorField, class TensorField, SimpleFluid::MeshType MeshType, class BoundaryValue, class BoundaryType>
-void unit_vector_laplacian(const VectorField& velocity, const TensorField& gradient,
-    VectorField& result, const TransportGeometryCache<MeshType>& cache,
-    BoundaryValue boundary_value, BoundaryType boundary_type)
+void unit_vector_laplacian(const VectorField& velocity, const TensorField& gradient, VectorField& result,
+    const TransportGeometryCache<MeshType>& cache, BoundaryValue boundary_value, BoundaryType boundary_type,
+    bool prescribed_slip_normal = false)
 {
     const auto& mesh = velocity.mesh();
     cache.require_mesh(mesh);
@@ -94,17 +95,19 @@ void unit_vector_laplacian(const VectorField& velocity, const TensorField& gradi
                 if (type == BoundaryConditionType::Slip)
                 {
                     // Mixed vector condition at the normal projection of the cell:
-                    // U_n=0, dU_t/dn=0. Tangential diffusion is exactly zero.
+                    // Prescribe U_n with dU_t/dn=0. Tangential diffusion is exactly zero.
                     const auto normal = mesh.face_normal_outward(f, cell);
                     const auto distance = detail::boundary_normal_distance(mesh, f, cell);
                     if (!std::isfinite(distance) || distance <= 0)
                         throw std::invalid_argument("Slip Laplacian requires a positive normal distance.");
                     Sum un;
+                    const auto wall = prescribed_slip_normal ? boundary_value(loc.batch_id, loc.in_batch_id)
+                                                             : typename MeshType::Vec3{};
                     for (size_t i = 0; i < 3; ++i)
-                        binary64::append_product(un, u(cell, i), normal.component(i));
+                        binary64::append_product(un, wall.component(i) - u(cell, i), normal.component(i));
                     const auto area = detail::laplacian_face_area(mesh, f, cell).dot(normal);
                     for (size_t i = 0; i < 3; ++i)
-                        sum[i].append(binary64::product_terms({-normal.component(i), un.value(), area}, distance));
+                        sum[i].append(binary64::product_terms({normal.component(i), un.value(), area}, distance));
                     continue;
                 }
                 if (type != BoundaryConditionType::Dirichlet && type != BoundaryConditionType::NoSlip)

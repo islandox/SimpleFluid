@@ -24,6 +24,10 @@ public:
     /** Solve all three components collectively and publish a synchronized velocity on success. */
     LinearSolveSummary advance(const equation_type& equation, const StepInputs& input, velocity_field_type& velocity,
         const LinearSolverOptions& linear = {});
+    /** Supply dynamic viscosity on selected boundary patches with owner-cell fallback. */
+    SIMPLEFLUID_SOLVERS_LOCAL LinearSolveSummary advance_with_boundary_viscosity(const equation_type& equation,
+        const StepInputs& input, velocity_field_type& velocity, const LinearSolverOptions& linear,
+        const FVM::MeshBoundaryCache<Pack, MeshType>* boundary_dynamic_viscosity);
 
 private:
     SIMPLEFLUID_LOCAL void assemble_counterflow(

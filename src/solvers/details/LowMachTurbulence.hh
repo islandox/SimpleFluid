@@ -80,7 +80,9 @@ public:
     void update_lagged_properties(const Flow::Options& options, const Flow::State& state,
         std::span<const std::vector<double>> phase_volumes, const ScalarField& rho,
         std::span<const double> recovered_molecular_mu, const VectorField& lagged_u,
-        const vented_detail::Boundary* vented, const FVM::ALEControlVolumeState* ale, ScalarField& out_mu_eff);
+        const FVM::ALEControlVolumeState* ale, ScalarField& out_mu_eff);
+
+    [[nodiscard]] const FVM::MeshBoundaryCache<Pack, Mesh>* resolved_wall_molecular_viscosity() const noexcept;
 
     void prepare_turbulent_fourier(const Flow::Options& options, const Flow::State& thermodynamic_guess,
         const Flow::State& trial_post_source, double dt, std::vector<double>& out_cell_heat_j,
@@ -109,7 +111,9 @@ public:
     }
 
     void restore_accepted() noexcept;
-    void commit_candidate(const Candidate& candidate);
+    [[nodiscard]] std::shared_ptr<const Candidate> stage_candidate(const Flow::Options& options,
+        const Candidate& candidate, Flow::Diagnostics& diagnostics, const Flow::State* archived_state = nullptr);
+    void publish_staged_candidate(std::shared_ptr<const Candidate> candidate) noexcept;
 
 private:
     struct Impl;

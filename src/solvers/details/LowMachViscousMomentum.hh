@@ -21,6 +21,7 @@ using VectorField = Flow::Traits::vector_cell_type;
 using ScalarField = Flow::Traits::scalar_cell_type;
 using GradientCache = FVM::CellGradientCache<Flow::Pack, Mesh>;
 using Momentum = VariableDensityMomentumEquation<Flow::Pack, Mesh>;
+using BoundaryViscosity = FVM::MeshBoundaryCache<Flow::Pack, Mesh>;
 
 SIMPLEFLUID_SOLVERS_LOCAL inline bool enabled(const Flow::Options& options) noexcept
 {
@@ -38,6 +39,32 @@ struct SIMPLEFLUID_SOLVERS_LOCAL WallLedger
     detail::CompensatedSum<double> work;
 };
 
+/** Material-wall velocity and component conditions shared by momentum and turbulence. */
+class SIMPLEFLUID_SOLVERS_LOCAL BoundaryVelocity
+{
+public:
+    BoundaryVelocity(const Mesh& mesh, const Flow::WallMomentumOptions& options, const FVM::ALEControlVolumeState* ale,
+        bool validate_trial_geometry = false);
+
+    [[nodiscard]] BoundaryConditionType type(int patch, size_t index) const;
+    [[nodiscard]] BoundaryCondition component(int patch, size_t index, size_t axis) const;
+    [[nodiscard]] Vector value(int patch, size_t index) const;
+
+private:
+    friend class WallMomentum;
+    struct Face
+    {
+        Vector velocity{};
+        std::array<bool, 3> dirichlet{};
+        BoundaryConditionType type = BoundaryConditionType::Neumann;
+        int batch = 0;
+        size_t index = 0;
+    };
+
+    const Mesh& d_mesh;
+    std::vector<Face> d_walls;
+};
+
 class SIMPLEFLUID_SOLVERS_LOCAL WallMomentum
 {
 public:
@@ -45,17 +72,17 @@ public:
 
     Momentum::boundary_type boundary() const;
     Momentum::boundary_value_type boundary_value() const;
-    void prepare_cross_stress(const VectorField& lagged, const ScalarField& mu, const GradientCache& cache);
+    void prepare_cross_stress(const VectorField& lagged, const ScalarField& mu, const GradientCache& cache,
+        const BoundaryViscosity* wall_mu = nullptr);
     [[nodiscard]] Vector cross_force(LO cell) const;
     [[nodiscard]] double velocity_change(const VectorField& projected) const;
-    [[nodiscard]] WallLedger wall_ledger(const VectorField& predicted, const ScalarField& mu, double dt) const;
+    [[nodiscard]] WallLedger wall_ledger(const VectorField& predicted, const ScalarField& mu, double dt,
+        const BoundaryViscosity* wall_mu = nullptr) const;
 
 private:
-    struct WallFace
-    {
-        Vector velocity{};
-        std::array<bool, 3> dirichlet{};
-    };
+    [[nodiscard]] double face_viscosity(
+        LO face, LO owner, const ScalarField& mu, const BoundaryViscosity* wall_mu) const;
+
     struct CrossStress
     {
         explicit CrossStress(SP<const Mesh> mesh);
@@ -68,7 +95,7 @@ private:
     };
 
     SP<const Mesh> d_mesh;
-    std::vector<WallFace> d_walls;
+    BoundaryVelocity d_boundary;
     std::optional<CrossStress> d_cross;
 };
 } // namespace SimpleFluid::Reacting::viscous_momentum_detail

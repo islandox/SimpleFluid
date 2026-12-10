@@ -94,6 +94,7 @@ struct Scenario
     Model::Velocity velocity = Model::Velocity::SharedCarrier;
     double tension = sigma, gravity = 0., base_pressure = p0;
     Gas gas{};
+    bool turbulence = false;
 };
 
 struct Fixture
@@ -156,6 +157,13 @@ struct Fixture
             options.qbmm_surface_tension_laws = {nullptr, make_law(s.tension)};
         options.qbmm_eos_law_identities = {R::ThermalLawIdentity{"constant liquid", 1, catalog->fingerprint()},
             R::ThermalLawIdentity{"test gas", 1, catalog->fingerprint()}};
+        if (s.turbulence)
+        {
+            options.turbulence.model = TurbulenceModelType::SSTKOmega;
+            options.turbulence.initial_wall_distance = 1.;
+            options.turbulence.initial_turbulent_kinetic_energy = .2;
+            options.turbulence.initial_specific_dissipation_rate = 3.;
+        }
         initial.thermodynamic_pressure = s.base_pressure;
         initial.qbmm_families = {std::nullopt, Flow::qbmm_family_stamp(*options.qbmm_families[1])};
         for (size_t i = 0; i < mesh->num_owned_cells(); ++i)
@@ -299,6 +307,38 @@ TEST(QbmmCapillaryImplicit, StaticIsothermalCompressionAtBothMomentRanksAndNonid
                 check_report(f, f.flow->state(), f.flow->qbmm_report());
             }
         }
+}
+
+TEST(QbmmCapillaryImplicit, SSTConductivityUsesCapillaryEnthalpyDerivativeBelowGasPressureFloor)
+{
+    Fixture f({.two = false, .high_gas_minimum = true, .empty_owners = true, .turbulence = true});
+    const auto check_capacity = [&](const Flow::State& state, const Flow::TurbulenceDiagnostics& diagnostics)
+    {
+        ASSERT_GT(diagnostics.min_mu_t, 0.);
+        for (const auto& cell : state.cells)
+        {
+            const auto& liquid = cell.phases[0];
+            const auto& gas = cell.phases[1];
+            const double carrier_pressure = gas.absolute_pressure;
+            const double ml = liquid.moles[0] * molar_mass;
+            const double mg = gas.moles[0] * molar_mass;
+            const auto node = reference_node(2. * scale, gas.temperature, carrier_pressure, sigma, {});
+            EXPECT_LT(carrier_pressure, gas.thermodynamics->bounds().minimum_pressure);
+            EXPECT_GT(node.p, gas.thermodynamics->bounds().minimum_pressure);
+            // Differentiate p_l*V + 2*sigma*V/r = m*R*T at fixed carrier pressure and bubble mass.
+            const double dv_dT_per_kg = Rgas / (carrier_pressure + (2. / 3.) * (node.p - carrier_pressure));
+            const double expected_cp = (ml * cv_l + mg * (cv + carrier_pressure * dv_dT_per_kg)) / (ml + mg);
+            const double actual_cp =
+                f.options.turbulence.turbulent_prandtl_number * diagnostics.min_k_t / diagnostics.min_mu_t;
+            near(actual_cp, expected_cp, expected_cp, 5e-12);
+        }
+    };
+
+    ASSERT_TRUE(f.flow->diagnostics().turbulence);
+    check_capacity(f.flow->state(), *f.flow->diagnostics().turbulence);
+    const auto diagnostics = f.flow->advance(dt);
+    ASSERT_TRUE(diagnostics.turbulence);
+    check_capacity(f.flow->state(), *diagnostics.turbulence);
 }
 
 template<class Trial> double check_work(const Fixture& f, const Trial& trial)

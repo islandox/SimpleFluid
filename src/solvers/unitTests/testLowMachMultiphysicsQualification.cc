@@ -5,6 +5,7 @@
 #include "solvers/LowMachEqmom.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "solvers/ThermalStepParticipant.hh"
+#include "solvers/details/LowMachCoupledRestartIo.hh"
 #include "solvers/unitTests/QbmmRestartTestSupport.hh"
 #include "utils/CompensatedSum.hh"
 #include "utils/testing_environment.hh"
@@ -817,6 +818,20 @@ TEST_F(LowMachMultiphysicsQualificationTest, V14PortableRestartContinuationAndNe
 
         (void) s_unint.coupler->advance(kDt);
         (void) s_chk.coupler->advance(kDt);
+        const auto check_turbulence_epoch = [](const CoupledSystem& system)
+        {
+            const auto epoch = system.mesh->geometry_epoch();
+            const auto& solver_diag = system.flow->diagnostics().turbulence;
+            const auto& coupler_diag = system.coupler->diagnostics().flow.turbulence;
+            ASSERT_TRUE(solver_diag);
+            ASSERT_TRUE(coupler_diag);
+            EXPECT_EQ(solver_diag->geometry_epoch, epoch);
+            EXPECT_EQ(solver_diag->wall_distance_epoch, epoch);
+            EXPECT_EQ(coupler_diag->geometry_epoch, epoch);
+            EXPECT_EQ(coupler_diag->wall_distance_epoch, epoch);
+        };
+        if (cfg.enable_turbulence)
+            check_turbulence_epoch(s_chk);
 
         const auto cp = s_chk.coupler->checkpoint();
         const auto v14_shard = s_unint.coupler->serialize_coupled_restart();
@@ -825,6 +840,11 @@ TEST_F(LowMachMultiphysicsQualificationTest, V14PortableRestartContinuationAndNe
         (void) s_chk.coupler->advance(kDt);
         s_chk.coupler->restore(cp);
         s_port.coupler->restore_coupled_restart(v14_shard);
+        if (cfg.enable_turbulence)
+        {
+            check_turbulence_epoch(s_chk);
+            check_turbulence_epoch(s_port);
+        }
 
         const auto du = s_unint.coupler->advance(kDt);
         const auto dc = s_chk.coupler->advance(kDt);
@@ -909,6 +929,75 @@ TEST_F(LowMachMultiphysicsQualificationTest, V14PortableRestartContinuationAndNe
         // Subsequent advance succeeds normally after rolled-back failed restore!
         EXPECT_NO_THROW((void) s_throw.coupler->advance(kDt));
     }
+}
+
+TEST_F(LowMachMultiphysicsQualificationTest, V14NegativeEddyViscosityRejectsWithoutPublishing)
+{
+    namespace wire = coupled_restart_io;
+    CoupledSetupConfig config{};
+    config.turbulence_model = TurbulenceModelType::SSTKOmegaSAS;
+    config.sas_enabled = true;
+    auto writer = CoupledSystem::create(make_vessel_mesh(), config);
+    auto receiver = CoupledSystem::create(make_vessel_mesh(), config);
+    record_mpi_properties(*receiver.mesh);
+    (void) writer.coupler->advance(kDt);
+    (void) writer.coupler->advance(kDt);
+    (void) receiver.coupler->advance(kDt);
+    const auto baseline = receiver.coupler->serialize_coupled_restart();
+    const auto baseline_epoch = receiver.mesh->geometry_epoch();
+    const auto baseline_height = receiver.coupler->diagnostics().vented_surface->geometry_elevation;
+    EXPECT_NE(writer.coupler->diagnostics().vented_surface->geometry_elevation, baseline_height);
+
+    auto invalid = writer.coupler->serialize_coupled_restart();
+    auto body = std::span(invalid).first(invalid.size() - 2 * wire::word_size);
+    bool found = true;
+    if (world_rank() == 0)
+    {
+        const auto& diag = *writer.flow->diagnostics().turbulence;
+        const auto& cells = diag.cells;
+        wire::Writer turbulence;
+        // The private accepted snapshot starts with the two epochs immediately before its field vectors.
+        // The diagnostic copy serializes additional scalars between the epochs and the vectors.
+        turbulence.word(diag.geometry_epoch);
+        turbulence.word(diag.wall_distance_epoch);
+        turbulence.double_vector(cells.k);
+        turbulence.double_vector(cells.omega);
+        turbulence.double_vector(cells.nu_t);
+        const auto mu_offset = turbulence.bytes.size() + wire::word_size;
+        turbulence.double_vector(cells.mu_t);
+        turbulence.double_vector(cells.k_t);
+        turbulence.double_vector(cells.wall_distance);
+        const auto match = std::ranges::search(body, turbulence.bytes);
+        found =
+            !cells.mu_t.empty() && !match.empty() &&
+            std::ranges::search(std::ranges::subrange(std::next(match.begin()), body.end()), turbulence.bytes).empty();
+        if (found)
+        {
+            wire::Writer negative;
+            negative.number(-1.0);
+            std::ranges::copy(negative.bytes, match.begin() + mu_offset);
+        }
+    }
+    ASSERT_EQ(total_sum(*receiver.mesh, int(found)), world_ranks());
+    const auto local_checksum = wire::checksum(body);
+    wire::Writer checksums;
+    checksums.word(local_checksum);
+    checksums.word(total_sum(*receiver.mesh, local_checksum));
+    std::ranges::copy(checksums.bytes, invalid.begin() + body.size());
+
+    try
+    {
+        receiver.coupler->restore_coupled_restart(invalid);
+        ADD_FAILURE() << "A finite negative archived eddy viscosity was accepted.";
+    }
+    catch (const std::exception& error)
+    {
+        EXPECT_NE(std::string_view(error.what()).find(world_rank() == 0 ? "Candidate mu_t" : "Stage turbulence"),
+            std::string_view::npos);
+    }
+    EXPECT_EQ(receiver.mesh->geometry_epoch(), baseline_epoch);
+    EXPECT_EQ(receiver.coupler->diagnostics().vented_surface->geometry_elevation, baseline_height);
+    EXPECT_EQ(receiver.coupler->serialize_coupled_restart(), baseline);
 }
 
 TEST_F(LowMachMultiphysicsQualificationTest, FreshProcessV14ContinuationMatchesUninterrupted)

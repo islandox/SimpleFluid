@@ -38,6 +38,7 @@ It builds on Phase 1 ([low_mach_viscous_wall_ale.md](low_mach_viscous_wall_ale.m
   - Under `PhysicalViscousWalls`, side and bottom walls remain closed (`NoSlip` or `Slip`) while the complete upper cap uses the stress-free moving surface condition. Under `LegacyInviscidSlip`, all boundaries retain zero viscous shear and $\phi_c^{\mathrm{abs}} = w_f$ on the moving cap.
 - `ReactingMixtureOptions::vented_surface` binds the opt-in `MixtureVentedSurfaceOptions` and is mutually exclusive with prescribed `planar_motion`. The options supply the solver's mutable `mesh`, planar `motion` options, complete `top_boundary`, and positive `ambient_pressure` in Pa. `vessel` declares the constant cross section and its allowed elevation interval. `coupling` and the level tolerances govern convergence within `maximum_height_iterations`.
 - `MixtureVentedSurfaceOptions::escape_eqmom` enables all bound sectional families after verifying capillary-free transport with an admitted drift configuration. The optional MPI-free `validate_preview` hook sees the converged height and receiver candidate before any accepted update, and may reject it collectively.
+- With `LegacyInviscidSlip`, axial `KineticEuler` escape supports native full-ring cylindrical geometry with azimuthal periodicity and a complete axial cap.
 - **Collective preflight validation** (all ranks, including ranks with zero cap faces or zero owned cells):
   - Reject partial, misnamed, missing, or non-positive-axis-facing top caps via complete-cap geometry validation (`select_escape_cap` semantics: every owned exterior face matching the cap plane must belong to `top_boundary`, and globally at least one cap face must exist).
   - Reject capillary-bound escaping families, `NativeImplicit` escaping families, non-constant-area or non-orthogonal meshes, invalid ambient pressure $p_h \le 0$, or conflicting prescribed `planar_motion` + vented surface options before mutating any state.
@@ -116,7 +117,7 @@ All Phase 3 tests run in `build/gcc` (`GCC-Debug`, `SIMPLEFLUID_DEBUG_SYMBOLS=OF
 
 ### New Focused Regression Suite (`testLowMachVentedSurfaceEscape`)
 
-CTest discovers the serial cases individually. `LowMachVentedSurfaceEscape_2procs` runs the full suite. `LowMachVentedSurfaceEscape_4procs` runs the collective rejections and late-failure rollback with separate split-cap and empty-owner decompositions.
+CTest discovers the serial cases individually. `LowMachVentedSurfaceEscape_2procs` runs the full suite. `LowMachVentedSurfaceEscape_4procs` runs the full-ring escape case, collective rejections, and late-failure rollback with separate split-cap and empty-owner decompositions.
 
 1. **Thermal Expansion & Contraction at Fixed Ambient Top Pressure (Serial & MPI-2)**:
    - Heating a liquid column at constant ambient $p_h$ expands the free surface upward ($h^{n+1} > h^n$) while maintaining $p_{\mathrm{abs,top}} = p_h$ and exact mass/energy/pressure-work/volume closure.
@@ -130,6 +131,7 @@ CTest discovers the serial cases individually. `LowMachVentedSurfaceEscape_2proc
    - Outward slip (upward through moving cap): exact count, $M_0..M_4$, species, kg, signed internal energy, material volume, and physical/drift momentum verified against an independently integrated donor packet (including both stages for SSPRK2/TvdMc) and credited exactly once to `PlanarFreeSurfaceModel` / vent receiver on commit.
    - Moving-sweep opposition test: upward/downward cap motion opposing slip verifies relative rate $\phi_c^{\mathrm{abs}} - w_f + \mathbf{u}_{\mathrm{slip}} \cdot \mathbf{A}_f$ without double-using $w_f$ or escaped volume.
    - Active source + escape test: bubble birth/film in liquid feeding upward escape through the moving vented free surface, closing all open-cap conservation ledgers (including with Phase 1 `PhysicalViscousWalls` on sides/bottom and stress-free moving top cap).
+   - Full-ring axial kinetic escape (serial and MPI-2/4): independent directional packets on axial interior and cap faces, zero axial-slip transport across the azimuthal seam, and conserved receiver credit.
 4. **Collective Geometry & Capability Rejections (Serial & MPI-2/4)**:
    - Partial cap, misnamed cap, wrong-orientation cap, capillary-bound escaping family, `NativeImplicit` escaping family, and conflicting prescribed+vented motion all reject collectively without mutating accepted state.
 5. **MPI-4 Split-Cap, Zero-Cap-Face Rank, Empty-Owner, & Late-Failure Rollback Oracle**:

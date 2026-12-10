@@ -342,6 +342,8 @@ void LowMachMixtureSolver::commit_planar_impl(const Trial& trial, PlanarMotion& 
             });
         d->refresh_numeric_geometry();
         d->stage_publication_fields(candidate, candidate_flux);
+        if (d->turbulence)
+            turbulence_candidate = d->turbulence->stage_candidate(d->options, *turbulence_candidate, statistics);
         motion.accept_trial();
     }
     catch (...)
@@ -352,7 +354,7 @@ void LowMachMixtureSolver::commit_planar_impl(const Trial& trial, PlanarMotion& 
     }
     d->publish_staged_fields();
     if (d->turbulence)
-        d->turbulence->commit_candidate(*turbulence_candidate);
+        d->turbulence->publish_staged_candidate(std::move(turbulence_candidate));
     d->accepted = std::move(candidate);
     d->diagnostics = std::move(statistics);
     if (!d->options.eqmom_families.empty() || d->diagnostics.vented_surface)
@@ -489,6 +491,8 @@ void LowMachMixtureSolver::restore(const Checkpoint& saved, PlanarMotion& motion
             });
         d->refresh_numeric_geometry();
         d->stage_publication_fields(candidate, saved.face_flux);
+        if (d->turbulence)
+            turbulence_candidate = d->turbulence->stage_candidate(d->options, *turbulence_candidate, statistics);
         motion.accept_trial();
     }
     catch (...)
@@ -499,7 +503,7 @@ void LowMachMixtureSolver::restore(const Checkpoint& saved, PlanarMotion& motion
     }
     d->publish_staged_fields();
     if (d->turbulence)
-        d->turbulence->commit_candidate(*turbulence_candidate);
+        d->turbulence->publish_staged_candidate(std::move(turbulence_candidate));
     d->accepted = std::move(candidate);
     d->diagnostics = std::move(statistics);
     d->qbmm_publication = std::move(publication);

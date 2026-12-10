@@ -83,8 +83,11 @@ Each rank writes a little-endian `uint64_t` / IEEE `binary64` shard containing:
 - Any failure during geometry staging or external participant restoration rolls
   back planar motion, flow fields, turbulence, vented surface, and the captured
   pre-restore `ThermalStepParticipant::State`.
-- On successful turbulence restore, accepted `(k, omega, nu_t, mu_t, k_t, wall_distance)`
-  and the live mesh geometry epoch's wall-distance cache are published immediately.
+- Turbulence staging checks the configured `k` and `omega` floors, nonnegative
+  fields, and the heat-capacity closure. It imports halos and allocates the
+  accepted snapshot before geometry acceptance or the host restore callback.
+  Publication swaps the staged fields and snapshot into place. The published
+  geometry and wall-distance epochs equal the live mesh epoch.
 
 ## 3. Combined Qualification Suite (`testLowMachMultiphysicsQualification`)
 

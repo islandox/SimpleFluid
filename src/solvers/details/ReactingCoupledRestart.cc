@@ -342,10 +342,12 @@ void Access::restore(const CouplerView& view, std::span<const std::byte> payload
             });
     }
 
+    bool participant_restore_started = false;
     auto restore_participant = [&]()
     {
         if (!view.vessel_thermal)
             return;
+        participant_restore_started = true;
         collective_detail::collective_local_validation(mesh, "Restore external thermal participant shard",
             [&]
             {
@@ -364,7 +366,7 @@ void Access::restore(const CouplerView& view, std::span<const std::byte> payload
     }
     catch (...)
     {
-        if (view.vessel_thermal && prior_vessel_state)
+        if (participant_restore_started)
         {
             try
             {

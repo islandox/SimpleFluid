@@ -222,7 +222,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       set(test "LowMachEqmomNativeLoop_${ranks}procs")
       set(native_eqmom_filter "*")
       if(ranks EQUAL 4)
-        set(native_eqmom_filter "LowMachEqmomNativeLoop.RetainedPreviewSurvivesLaterRankLocalFailure")
+        set(native_eqmom_filter "LowMachEqmomNativeLoop.RetainedPreviewSurvivesLaterRankLocalFailure:LowMachEqmomNativeLoop.SampledSlipUsesRecoveredEndpointMaterialVolume")
       endif()
       simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
         ARGS "--gtest_filter=${native_eqmom_filter}"
@@ -239,7 +239,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       set(test "LowMachVentedSurfaceEscape_${ranks}procs")
       set(vented_surface_filter "*")
       if(ranks EQUAL 4)
-        set(vented_surface_filter "LowMachVentedSurfaceEscape.InvalidCapAndIncompatibleEscapeRejectCollectively:LowMachVentedSurfaceEscape.RetainedPreviewSurvivesRankLocalFailureAfterReceiverPreview")
+        set(vented_surface_filter "LowMachVentedSurfaceEscape.InvalidCapAndIncompatibleEscapeRejectCollectively:LowMachVentedSurfaceEscape.RetainedPreviewSurvivesRankLocalFailureAfterReceiverPreview:LowMachVentedSurfaceEscape.FullRingKineticTransportCrossesAxialFacesAndEscapes")
       endif()
       simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
         ARGS "--gtest_filter=${vented_surface_filter}"

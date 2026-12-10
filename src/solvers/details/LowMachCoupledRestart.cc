@@ -1235,10 +1235,17 @@ void Access::apply_prepared_restore(LowMachMixtureSolver& solver, LowMachMixture
     auto& d = *solver.d;
     const auto& mesh = *d.mesh;
     const auto generation = std::max(d.trial_nonce, prepared.saved_trial_nonce) + 1;
+    const auto stage_turbulence = [&]
+    {
+        if (d.turbulence)
+            prepared.turbulence_candidate = d.turbulence->stage_candidate(
+                d.options, *prepared.turbulence_candidate, prepared.diagnostics, &prepared.state);
+    };
 
     if (motion)
     {
-        auto accepted_frame = solver.capture_planar_motion_frame(*motion, prepared.explicit_family_force_recorded);
+        auto accepted_frame =
+            solver.capture_planar_motion_frame(*motion, prepared.explicit_family_force_recorded || bool(d.turbulence));
         const bool stage_geom = motion->snapshot().surface_elevation() != prepared.surface_elevation;
         try
         {
@@ -1254,6 +1261,7 @@ void Access::apply_prepared_restore(LowMachMixtureSolver& solver, LowMachMixture
             if (stage_geom)
                 d.refresh_numeric_geometry();
             d.stage_publication_fields(prepared.state, prepared.face_flux);
+            stage_turbulence();
             if (on_staged_before_publish)
                 on_staged_before_publish();
             if (stage_geom)
@@ -1273,16 +1281,8 @@ void Access::apply_prepared_restore(LowMachMixtureSolver& solver, LowMachMixture
             LowMachMixtureSolver::apply_coupled_planar_frame(*motion, frame, mesh_geometry_epoch(mesh));
         }
         d.publish_staged_fields();
-        if (d.turbulence && prepared.turbulence_candidate)
-        {
-            d.turbulence->commit_candidate(*prepared.turbulence_candidate);
-            if (prepared.diagnostics.turbulence)
-            {
-                const auto live_epoch = mesh_geometry_epoch(mesh);
-                prepared.diagnostics.turbulence->geometry_epoch = live_epoch;
-                prepared.diagnostics.turbulence->wall_distance_epoch = live_epoch;
-            }
-        }
+        if (d.turbulence)
+            d.turbulence->publish_staged_candidate(std::move(prepared.turbulence_candidate));
         d.accepted = std::move(prepared.state);
         d.diagnostics = std::move(prepared.diagnostics);
         d.qbmm_publication = std::move(prepared.publication);
@@ -1307,19 +1307,12 @@ void Access::apply_prepared_restore(LowMachMixtureSolver& solver, LowMachMixture
                     "Coupled v14 fixed mesh geometry differs from archived frame.");
             });
         d.stage_publication_fields(prepared.state, prepared.face_flux);
+        stage_turbulence();
         if (on_staged_before_publish)
             on_staged_before_publish();
         d.publish_staged_fields();
-        if (d.turbulence && prepared.turbulence_candidate)
-        {
-            d.turbulence->commit_candidate(*prepared.turbulence_candidate);
-            if (prepared.diagnostics.turbulence)
-            {
-                const auto live_epoch = mesh_geometry_epoch(mesh);
-                prepared.diagnostics.turbulence->geometry_epoch = live_epoch;
-                prepared.diagnostics.turbulence->wall_distance_epoch = live_epoch;
-            }
-        }
+        if (d.turbulence)
+            d.turbulence->publish_staged_candidate(std::move(prepared.turbulence_candidate));
         d.accepted = std::move(prepared.state);
         d.diagnostics = std::move(prepared.diagnostics);
         d.qbmm_publication = std::move(prepared.publication);
