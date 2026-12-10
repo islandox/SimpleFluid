@@ -23,6 +23,10 @@
 
 namespace SimpleFluid
 {
+namespace Reacting::reacting_surface_detail
+{
+class SIMPLEFLUID_SOLVERS_LOCAL ReactingVentedSurface;
+}
 
 /** Action taken when a requested height or volume is outside the vessel map. */
 enum class FreeSurfaceRangePolicy
@@ -356,6 +360,7 @@ public:
     [[nodiscard]] const GasMolesBySpecies& ventedMoles() const noexcept override;
 
 private:
+    friend class Reacting::reacting_surface_detail::ReactingVentedSurface;
     GasMolesBySpecies d_empty_headspace;
     GasMolesBySpecies d_vented_moles;
     GasMoleSums d_vented_sums;

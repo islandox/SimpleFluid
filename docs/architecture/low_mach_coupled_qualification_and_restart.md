@@ -24,6 +24,12 @@ encode and restore partition-local per-rank shards across fixed, prescribed
 planar ALE, and vented free-surface configurations without modifying legacy
 discrete QBMM (`v1–v12`) or standalone EQMOM (`v13`) archives.
 
+The reacting controller's live solver lease requires coupled restart when it
+owns a vented surface or an external vessel thermal participant. In these
+configurations and with active mixture turbulence, solver and coupler legacy
+QBMM portable restart calls reject collectively. Count-only QBMM checkpoint
+migration also rejects when either solver requires coupled restart.
+
 ### External Participant Serialization Contract
 
 - `MixtureVesselThermalOptions::portable_serializer` attaches an optional
@@ -34,13 +40,28 @@ discrete QBMM (`v1–v12`) or standalone EQMOM (`v13`) archives.
   rejects collectively across all ranks rather than silently dropping external
   wall or cavity state.
 
+### Physical Provider Identity
+
+The portable configuration binds each evaluator-backed EOS and any supplied
+ideal-gas transport closure through an EOS-indexed
+`Options::qbmm_eos_law_identities` entry. A built-in ideal gas contributes its
+caloric coefficients and gas constant. A supplied mixture viscosity requires
+`Options::qbmm_mixture_viscosity_identity`. For an active turbulence model,
+`TurbulenceOptions::mixture_specific_heat_capacity_identity` identifies its
+supplied `mixture_specific_heat_capacity` callback. C++ consumers must rebuild
+against the extended solver options layout. Each declared identity has a nonempty name, a positive
+revision, and the phase catalog fingerprint. A configured caloric pressure
+domain provider contributes its name and revision. The caller must update the
+identity or revision when changing any provider's immutable behavior.
+
 ### Archive Frame, Checksums, and Bound Metadata
 
 Each rank writes a little-endian `uint64_t` / IEEE `binary64` shard containing:
 
-1. **Magic & Envelope Version:** Distinct v14 coupled magic (`0x545352434d4c5334`)
-   and version `14`, plus capability bitmask flags (`qbmm`, `eqmom`, `planar_motion`,
-   `vented_surface`, `vessel_thermal`, `turbulence`, `body_acceleration`, `physical_walls`).
+1. **Magic & Envelope Version:** Distinct v14 coupled magic (`0x545352434d4c5334`),
+   version `14`, and schema tag `0x534c4d4356303032`. The reader rejects the
+   earlier v14 layout during preflight. Capability flags include `qbmm`, `eqmom`, `planar_motion`,
+   `vented_surface`, `vessel_thermal`, `turbulence`, `body_acceleration`, and `physical_walls`.
 2. **Replicated Uniform Configuration Blob:** Verified identically across all
    ranks (including empty cell owners) covering:
    - `ReactingMixtureOptions` source law identity/revision, mechanism catalog
@@ -57,19 +78,30 @@ Each rank writes a little-endian `uint64_t` / IEEE `binary64` shard containing:
      conditions, gradient/interpolation schemes, and `c_p` overrides).
 3. **Partition & Geometry Frame:** Rank-local ordered map/cell/face/boundary
    `partition_fingerprint` (including empty owners), `geometry_fingerprint`,
-   accepted time/revision/thermodynamic pressure/coupler generation, planar motion
-   surface & preserved volume/swept-flux frame, and `PlanarWallInterval`.
+   accepted time, revision, thermodynamic pressure, and coupler generation.
+   Each attached planar authority archives its surface, old and new volumes,
+   owner-oriented swept rates, and motion diagnostics. An initialized stationary
+   frame has equal volumes and zero duration and swept rates. Moving frames
+   must satisfy each owned cell's swept-volume identity at the configured GCL
+   tolerance. Archived new volumes must match the staged geometry.
 4. **Accepted Cell, Face, Turbulence, and External State:**
    - Per-owned-cell velocity, mechanical pressure, phase pressures/moles/energies/temperatures,
      `phase_numbers`, `qbmm_shape` & kinetic closure, sectional `eqmom_shape`
      (with omission indices) & drift momentum, and turbulence `(k, omega, nu_t, mu_t, k_t, wall_distance, sas_Q_applied)`.
    - Owned `face_flux` (`m^3/s`).
-   - Full `PlanarFreeSurfaceModel` snapshot (`HeadspaceModel` state & vented moles,
-     compensated escape sums, initial inventories, diagnostics) and
+   - Full `PlanarFreeSurfaceModel` snapshot (`HeadspaceModel` state and both
+     components of each headspace vent accumulator, compensated surface escape
+     sums, initial inventories, diagnostics) and
      `reacting_surface_detail::Receiver` cumulative family escape receipts and
      compensated accumulators.
    - Per-rank `VesselThermal` serialized payload (if attached) plus accepted flow
      and coupler diagnostics (including `VesselThermalReceipt` and `TurbulenceDiagnostics`).
+     The coupler interval-presence tag allows an initial image to omit interval
+     reaction, population, and wall diagnostics while retaining the vented endpoint.
+   - Discrete QBMM interval balances and retained controller metadata support
+     reporting and compatible legacy re-export after restore. Raw per-step
+     receipts omitted from the archive are reported as
+     `UnavailableAfterPortableRestart`.
 5. **Dual Checksum Trailer:** Per-rank FNV-1a body `checksum` followed by the
    global `MPI_SUM` `image_checksum` verified collectively during preflight.
 
@@ -80,6 +112,14 @@ Each rank writes a little-endian `uint64_t` / IEEE `binary64` shard containing:
   metadata, and cell/face/receiver invariants collectively **before** mutating
   accepted fluid state, mesh geometry, vented receiver, turbulence cache, or
   external `ThermalStepParticipant` state.
+- Sectional EQMOM stock must admit inversion and quadrature as archived.
+  Beta reduction remains an explicit initialization and advancement policy.
+  The archived drift vectors follow EOS phase order, and bound families carry
+  a finite momentum slot. Supplied slip must reproduce the archived momentum
+  using the archived material mass. A family with zero stock or inactive slip
+  has zero momentum. With a sampled slip law, the occupied endpoint retains
+  the momentum used by the step's momentum solve, whose carrier predictor
+  precedes the archived projected velocity.
 - Any failure during geometry staging or external participant restoration rolls
   back planar motion, flow fields, turbulence, vented surface, and the captured
   pre-restore `ThermalStepParticipant::State`.
@@ -88,6 +128,9 @@ Each rank writes a little-endian `uint64_t` / IEEE `binary64` shard containing:
   accepted snapshot before geometry acceptance or the host restore callback.
   Publication swaps the staged fields and snapshot into place. The published
   geometry and wall-distance epochs equal the live mesh epoch.
+- The wire stores zero in process-local epoch slots. Restored current geometry,
+  vessel, and turbulence provenance binds to the receiving live epoch. A moving
+  interval's old geometry has no live epoch on a fresh receiver.
 
 ## 3. Combined Qualification Suite (`testLowMachMultiphysicsQualification`)
 
@@ -105,6 +148,9 @@ continuation (`1`, `2`, and `4` ranks):
    laminar turbulence) plus systematic ablation controls (source-off, wall-heat-off,
    slip/escape-off, turbulence-off).
 3. **v14 Portable Restart & Continuation Oracles:** Serial, MPI-2, MPI-4 (empty
-   owners), and separate-process `Write`/`Read` continuation matching uninterrupted
-   runs and in-memory `Checkpoint` across all ledgers, vented receiver cursors,
-   turbulence fields, and surface heights, alongside collective negative controls.
+   owners), and separate-process `Write`/`Read` continuation. Fresh readers
+   compare complete step-two shards from uninterrupted and restored runs in the
+   SST-SAS and kinetic-escape fixtures. The comparison normalizes the local
+   transaction generations and excludes their derived checksum trailer after
+   verifying it. A one-rank host failure after state installation checks
+   byte-exact rollback to the receiver's baseline.

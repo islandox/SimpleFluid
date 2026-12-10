@@ -292,6 +292,55 @@ void recover_drift(const Flow::Options& options, Flow::CellState& cell, double b
     }
 }
 
+void validate_accepted_stock(const Flow::Options& options, const Flow::CellState& cell)
+{
+    require(cell.drift_velocity.size() == cell.phases.size(), "Coupled v14 phase drift width differs from EOS.");
+    if (options.turbulence.model != TurbulenceModelType::Laminar)
+        require(std::ranges::all_of(cell.drift_velocity, [](const Vector& value) { return value == Vector{}; }),
+            "Coupled v14 turbulence requires zero phase drift velocity.");
+    if (options.eqmom_families.empty())
+    {
+        require(cell.eqmom_shape.empty() && cell.eqmom_kinetic_drift_momentum.empty(),
+            "Coupled v14 sectional shape or drift momentum supplied without an EQMOM binding.");
+        return;
+    }
+    require(cell.eqmom_shape.size() == cell.phases.size(), "Coupled v14 sectional shape width differs from EOS.");
+    require(cell.eqmom_kinetic_drift_momentum.size() == cell.phases.size(),
+        "Coupled v14 sectional drift momentum width differs from EOS.");
+    for (size_t a = 0; a < cell.phases.size(); ++a)
+    {
+        const bool has_family = bound(options, a);
+        const auto& momentum = cell.eqmom_kinetic_drift_momentum[a];
+        require(cell.eqmom_shape[a].has_value() == has_family,
+            "Coupled v14 sectional shape presence differs from its binding.");
+        require(momentum.has_value() == has_family,
+            "Coupled v14 sectional drift momentum presence differs from its binding.");
+        if (!has_family)
+            continue;
+        const auto& supplied = cell.drift_velocity[a];
+        require(options.eqmom_model.use_supplied_drift || supplied == Vector{},
+            "Coupled v14 sectional phase has a drift velocity in an inactive supplied-slip slot.");
+        const auto& schema = *options.eqmom_families[a];
+        const auto& moles = cell.phases[a].moles;
+        require(cell.phase_numbers[a].has_value(), "Coupled v14 sectional phase lacks its accepted count.");
+        const auto raw = eqmom_unpack_moments(schema, *cell.phase_numbers[a], moles, *cell.eqmom_shape[a]);
+        const double mass = certify_eqmom_mass(schema, moles, raw.moments).native_kg;
+        const auto inversion = invert_eqmom_moments(schema, raw);
+        require(inversion.valid(), "Coupled v14 accepted sectional EQMOM moments are not realizable as stored.");
+        (void) build_eqmom_quadrature(schema, raw, inversion);
+
+        for (size_t axis = 0; axis < 3; ++axis)
+            require(std::isfinite(momentum->component(axis)), "Nonfinite coupled v14 sectional drift momentum.");
+        if (options.eqmom_model.use_supplied_drift)
+            require(*momentum == supplied * mass,
+                "Coupled v14 sectional drift momentum differs from the archived stock and supplied slip.");
+        else if (mass == 0. || !slip_law(options, a))
+            require(*momentum == Vector{}, "Coupled v14 inactive or empty sectional phase has drift momentum.");
+        // A sampled, occupied endpoint retains the momentum evaluated for the
+        // step's carrier predictor. The archived carrier is the projected velocity.
+    }
+}
+
 void reduce_projections(
     const Mesh& mesh, const std::vector<std::vector<Sum>>& local, std::vector<EqmomExpandedMoments>& global)
 {

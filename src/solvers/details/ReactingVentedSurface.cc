@@ -9,6 +9,7 @@
 #include "solvers/details/LowMachEqmomNativeThermal.hh"
 #include "solvers/details/LowMachVentedSurface.hh"
 #include "utils/CompensatedSum.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 
 #include <algorithm>
 #include <array>
@@ -445,6 +446,12 @@ MixtureVentedSurfaceDiagnostics ReactingVentedSurface::initial_diagnostics() con
     return {d_model->diagnostics(), 0, d_initial_elevation, d_receiver->totals()};
 }
 
+MixtureVentedSurfaceDiagnostics ReactingVentedSurface::checkpoint_diagnostics(
+    const Checkpoint& checkpoint, int height_iterations, double geometry_elevation)
+{
+    return {checkpoint.model.d_diagnostics, height_iterations, geometry_elevation, checkpoint.receiver->totals()};
+}
+
 Checkpoint ReactingVentedSurface::checkpoint() const
 {
     return {d_model->snapshot(), d_receiver};
@@ -619,8 +626,8 @@ Receipt read_escape_receipt(IoReader& r, std::size_t species_count, std::size_t 
 std::vector<std::byte> ReactingVentedSurface::serialize_state() const
 {
     require(d_model && d_model->d_headspace && d_receiver, "Vented surface state is incomplete.");
-    require(d_model->d_headspace->mode() == HeadspaceMode::Vented,
-        "Vented surface portable restart requires Vented headspace mode.");
+    const auto* headspace = dynamic_cast<const VentedHeadspaceModel*>(d_model->d_headspace.get());
+    require(headspace, "Vented surface portable restart requires the built-in vented headspace.");
     IoWriter w;
     w.number(d_initial_elevation);
     w.flag(d_model->d_initialized);
@@ -634,12 +641,17 @@ std::vector<std::byte> ReactingVentedSurface::serialize_state() const
         w.compensated_sum_long_double(sum);
     }
     write_diagnostics(w, d_model->d_diagnostics);
-    const auto& hs = d_model->d_headspace->state();
+    const auto& hs = headspace->state();
     w.number(hs.pressure);
     w.number(hs.volume);
     w.number(hs.temperature);
     w.number(hs.total_moles);
-    w.string_double_map(d_model->d_headspace->ventedMoles());
+    w.word(headspace->d_vented_sums.size());
+    for (const auto& [name, sum] : headspace->d_vented_sums)
+    {
+        w.text(name);
+        w.compensated_sum_long_double(sum);
+    }
 
     w.word(d_receiver->net_source.size());
     for (const auto& s : d_receiver->net_source)
@@ -702,10 +714,22 @@ Checkpoint ReactingVentedSurface::prepare_restore_state(std::span<const std::byt
     hs.volume = r.number();
     hs.temperature = r.number();
     hs.total_moles = r.number();
-    auto vented_moles = r.string_double_map();
+    require(hs.total_moles == 0., "Vented headspace state contains retained gas moles.");
     auto fresh_headspace = std::make_unique<VentedHeadspaceModel>(d_model->d_headspace->options());
     fresh_headspace->initialize(snap.d_diagnostics.pool_volume, hs.temperature);
-    fresh_headspace->commit(hs, vented_moles);
+    fresh_headspace->commit(hs, {});
+    const std::size_t headspace_sum_count = r.word();
+    require(headspace_sum_count <= r.remaining.size() / (5 * coupled_restart_io::word_size),
+        "Invalid vented headspace escape sum table.");
+    for (std::size_t i = 0; i < headspace_sum_count; ++i)
+    {
+        auto name = r.text();
+        const auto sum = r.compensated_sum_long_double();
+        const double rounded = detail::binary64::storage_sum(sum.components()).value();
+        require(nonnegative(rounded), "Invalid vented headspace species inventory.");
+        require(fresh_headspace->d_vented_sums.emplace(name, sum).second, "Duplicate vented headspace species.");
+        fresh_headspace->d_vented_moles.emplace(std::move(name), rounded);
+    }
     snap.d_headspace = std::move(fresh_headspace);
     snap.d_update_generation = d_model->d_update_generation + 1;
 

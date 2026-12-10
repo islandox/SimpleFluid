@@ -190,6 +190,8 @@ public:
         bool include_isotropic_reynolds_stress = true;
         FVM::CellGradientScheme gradient_scheme = FVM::CellGradientScheme::LeastSquares;
         FVM::FaceCoefficientInterpolation coefficient_interpolation = FVM::FaceCoefficientInterpolation::Harmonic;
+        /** Identity of the immutable supplied heat-capacity law, required by coupled portable restart. */
+        std::optional<ThermalLawIdentity> mixture_specific_heat_capacity_identity;
     };
     struct Options
     {
@@ -210,7 +212,7 @@ public:
         QbmmModelOptions qbmm_model;
         std::vector<std::shared_ptr<const QbmmNodeSlipLaw>>
             qbmm_node_slip_laws; ///< Kinetic-only, EOS-indexed and nonnull precisely for bound families.
-        /** Physical provider identities for forced, capillary and planar kinetic portable restart, in EOS phase order.
+        /** Physical provider identities for tagged QBMM and coupled portable restart, in EOS phase order.
          * A built-in ideal gas supplies its intrinsic data. Declare the immutable evaluator for any other EOS,
          * including a liquid property evaluator, and for a built-in ideal gas's optional transport law.
          */
@@ -1159,7 +1161,8 @@ private:
     SIMPLEFLUID_SOLVERS_LOCAL void rollback_planar_geometry(PlanarMotion& motion, PlanarMotionFrame& accepted_frame);
     SIMPLEFLUID_SOLVERS_LOCAL ControllerLease acquire_controller_for(std::string_view signature,
         bool legacy_compatible = true, std::optional<Vector> body_acceleration = {},
-        const PlanarMotion* motion = nullptr, const ControllerRestartDiagnostics* restart = nullptr);
+        const PlanarMotion* motion = nullptr, const ControllerRestartDiagnostics* restart = nullptr,
+        bool coupled_restart_required = false);
     SIMPLEFLUID_SOLVERS_LOCAL void require_controller(const ControllerLease* controller) const;
     SIMPLEFLUID_SOLVERS_LOCAL void release_controller(std::uint64_t id) noexcept;
     SIMPLEFLUID_SOLVERS_LOCAL void require_fixed_trial_selection(const Trial& trial) const;

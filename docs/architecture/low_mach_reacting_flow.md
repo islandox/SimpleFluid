@@ -133,7 +133,11 @@ sectional EQMOM configurations together with `PhysicalViscousWalls`, planar or
 vented ALE (`PlanarFreeSurfaceModel` and cumulative `Receiver`), external
 `VesselThermal` (`VesselThermalPortableSerializer`), and `SSTKOmega` /
 `SSTKOmegaSAS` turbulence. Standalone EQMOM v13 and discrete QBMM v1–v12
-archives remain independent and unchanged. See the
+retain their own wire formats. The coupled format supports an image immediately
+after initialization, binds opaque physical providers by declared identity,
+and carries the accepted volume and swept-rate frame for each planar interval.
+When the controller owns a vessel or vented surface, or the solver uses
+turbulence, the coupled restart API owns portable persistence. See the
 [coupled qualification and restart contract](low_mach_coupled_qualification_and_restart.md).
 
 ## Reacting-Flow Coupling

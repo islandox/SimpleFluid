@@ -1,6 +1,7 @@
 /** @file testLowMachVesselThermal.cc
  * @brief Phase 4 integration, conservation, multi-preview rollback, and MPI tests for VesselThermal participants.
  */
+#include "MoM/QbmmPopulationSchema.hh"
 #include "MoM/quadratures/EqmomMoments.hh"
 #include "equations/LumpedInnerCavityModel.hh"
 #include "equations/SolidHeatConductionEquation.hh"
@@ -739,6 +740,75 @@ class LowMachVesselThermal : public testing::Test
         RecordProperty("actual_mpi_ranks", world_ranks());
     }
 };
+
+TEST_F(LowMachVesselThermal, LegacyQbmmRestartAndMigrationRejectLiveVesselState)
+{
+    constexpr double p0 = 1.e5, t0 = 300., rho = 1000., cp = 4000.;
+    const auto mesh = make_box_mesh({0., 1.}, {0., 1.}, {0., 1.}, {static_cast<std::size_t>(world_ranks()), 1, 1});
+    const auto catalog = std::make_shared<const SpeciesCatalog>(
+        std::vector<SpeciesDefinition>{{liquid_id, "water", 1., {{"H2O", 1}}, {SpeciesPhase::Liquid}},
+            {gas_id, "air", 1., {{"N2", 1}}, {SpeciesPhase::Dissolved, SpeciesPhase::Dispersed}}});
+    const ThermodynamicBounds bounds{200., 2000., 10000., 2000000.};
+    const auto liquid = make_linear_compressible_mixture_liquid(catalog, bounds,
+        [](std::span<const double>) { return LinearCompressibleMixtureLiquid{t0, p0, rho, cp, 0., 0., 0., 0., 0.6}; });
+    const auto gas = make_ideal_gas_mixture(
+        catalog, std::vector<IdealGasCaloricSpecies>(2, {1000., t0, 0.}), bounds, liquid->energy_convention(), 1.);
+    const std::vector eos{liquid, gas};
+    Flow::Options options;
+    options.minimum_pressure = bounds.minimum_pressure;
+    options.maximum_pressure = bounds.maximum_pressure;
+    options.linear.preconditioner = LinearPreconditioner::None;
+    options.phase_roles = {{Flow::PhaseRole::BulkLiquid, "liquid"}, {Flow::PhaseRole::DispersedGas, "bubbles"}};
+    options.qbmm_eos_law_identities = {
+        ThermalLawIdentity{"legacy restart test liquid", 1, catalog->fingerprint()}, std::nullopt};
+
+    Flow::State initial;
+    initial.thermodynamic_pressure = p0;
+    Flow::QbmmInitialization shapes;
+    for (std::size_t c = 0; c < mesh->num_owned_cells(); ++c)
+    {
+        auto& cell = initial.cells.emplace_back();
+        cell.phases = {{liquid, {rho, 0.}, p0, 0., t0}, {gas, {0., 0.}, p0, 0., 0.}};
+        cell.phase_numbers = {std::nullopt, 0.};
+        shapes.cells.push_back({std::nullopt, Flow::QbmmMonodisperse{}});
+    }
+    Flow count_only(mesh, eos, options);
+    count_only.initialize(initial);
+    const auto saved = count_only.checkpoint();
+
+    options.qbmm_families = {
+        nullptr, std::make_shared<const QbmmPopulationSchema>(catalog, catalog->fingerprint(), "bubbles",
+                     options.phase_roles[gas_phase], 1., std::vector<QbmmMassFraction>{{liquid_id, 0.}, {gas_id, 1.}})};
+    auto flow = std::make_shared<Flow>(mesh, eos, options);
+    flow->initialize_qbmm(initial, shapes);
+    const auto legacy = flow->serialize_qbmm_restart();
+    ASSERT_FALSE(legacy.empty());
+    EXPECT_NO_THROW(flow->restore_qbmm_checkpoint(count_only, saved, shapes));
+
+    auto participant = std::make_shared<PrescribedFluxParticipant>(std::vector<std::string>{"xmax"}, -100.);
+    ReactingMixtureOptions reacting;
+    reacting.mechanism = std::make_shared<const ReactionMechanism>(
+        catalog, std::vector<ReactionDefinition>{}, liquid->energy_convention());
+    reacting.phases = {{SpeciesPhase::Liquid, {}, {SpeciesPhase::Liquid, SpeciesPhase::Dissolved}},
+        {SpeciesPhase::Dispersed, "bubbles", {}}};
+    reacting.vessel_thermal =
+        std::make_shared<const MixtureVesselThermalOptions>(MixtureVesselThermalOptions{participant, liquid_phase});
+    Coupler controller(flow, std::move(reacting));
+    controller.advance(.01);
+    const auto accepted_time = flow->state().time;
+    const auto accepted_revision = flow->state().revision;
+    const auto wall_energy = participant->committed_outward_energy();
+    ASSERT_NE(wall_energy, 0.);
+
+    EXPECT_THROW((void) flow->serialize_qbmm_restart(), std::invalid_argument);
+    EXPECT_THROW((void) controller.serialize_qbmm_restart(), std::invalid_argument);
+    EXPECT_THROW(controller.restore_qbmm_restart(legacy), std::invalid_argument);
+    EXPECT_THROW(controller.restore_qbmm_checkpoint(count_only, saved, shapes), std::invalid_argument);
+    EXPECT_EQ(flow->state().time, accepted_time);
+    EXPECT_EQ(flow->state().revision, accepted_revision);
+    EXPECT_EQ(participant->committed_outward_energy(), wall_energy);
+    EXPECT_EQ(participant->commits(), 1);
+}
 
 TEST_F(LowMachVesselThermal, ZeroFluxMatchesParticipantDisabledBitForBit)
 {

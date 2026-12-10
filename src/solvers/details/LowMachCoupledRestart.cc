@@ -8,6 +8,7 @@
 #include "geometry/GeometryEpoch.hh"
 #include "solvers/details/LowMachCoupledRestartIo.hh"
 #include "solvers/details/LowMachEqmomNative.hh"
+#include "solvers/details/LowMachQbmmReport.hh"
 #include "solvers/details/LowMachQbmmState.hh"
 #include "solvers/details/LowMachViscousMomentum.hh"
 
@@ -40,11 +41,91 @@ using low_mach_detail::PlanarWallInterval;
 using Solver = LowMachMixtureSolver;
 using Vector = Solver::Vector;
 using LO = low_mach_detail::LO;
+using Mesh = Solver::Mesh;
+using ControllerDiagnostics = ReactingMixtureCoupler::Diagnostics;
+
+void write_qbmm_balances(IoWriter& w, const Solver::QbmmBalances& balances)
+{
+    w.word(static_cast<std::uint64_t>(balances.material_basis));
+    w.number(balances.mass_defect_kg);
+    w.double_vector(balances.external_species_moles);
+    w.string_double_map(balances.element_defects_mol);
+}
+
+Solver::QbmmBalances read_qbmm_balances(
+    IoReader& r, const Solver::Diagnostics& diagnostics, const SpeciesCatalog& catalog)
+{
+    using Basis = Solver::QbmmMaterialBalanceBasis;
+    auto balances = qbmm_report_detail::qbmm_balance_diagnostics(diagnostics);
+    const auto basis = r.word();
+    require(basis <= static_cast<std::uint64_t>(Basis::ArchivedNativeDefect), "Invalid v14 QBMM balance basis.");
+    balances.material_basis = static_cast<Basis>(basis);
+    balances.mass_defect_kg = r.number();
+    balances.external_species_moles = r.double_vector();
+    const bool legacy = balances.material_basis == Basis::ArchivedNativeDefect;
+    require(balances.species_defects_mol.size() == catalog.species().size() &&
+                balances.external_species_moles.size() == (legacy ? 0 : catalog.species().size()),
+        "Coupled v14 QBMM balance species layout differs.");
+    if (!legacy)
+        balances.element_defects_mol = qbmm_report_detail::qbmm_declared_elements(catalog);
+    r.expect_word(balances.element_defects_mol.size(), "Coupled v14 QBMM balance element layout differs.");
+    for (auto& [element, value] : balances.element_defects_mol)
+    {
+        require(r.text() == element, "Coupled v14 QBMM balance element layout differs.");
+        value = r.number();
+    }
+    return balances;
+}
+
+// A retained controller interval can outlive the controller that produced it.
+void write_qbmm_controller(IoWriter& w, const ControllerDiagnostics& d)
+{
+    w.signed_int(d.correctors);
+    w.number(d.chemical_heat);
+    w.number(d.external_heat);
+    w.number(d.transfer_energy);
+    w.number(d.external_mass);
+    w.number(d.net_thermal_energy);
+    for (const auto* v : {&d.reaction_extents, &d.forward_reaction_extents, &d.reverse_reaction_extents,
+             &d.population_births, &d.population_deaths, &d.population_number_changes})
+        w.double_vector(*v);
+    w.word(d.maximum_qbmm_source_substeps);
+    w.word(d.qbmm_source_substep_retries);
+}
+
+std::shared_ptr<const ControllerDiagnostics> read_qbmm_controller(
+    IoReader& r, const Solver::Diagnostics& flow, std::size_t phases)
+{
+    auto d = std::make_shared<ControllerDiagnostics>();
+    d->correctors = r.signed_int();
+    require(d->correctors == flow.correctors && d->correctors > 0, "Coupled v14 QBMM controller interval differs.");
+    d->chemical_heat = r.number();
+    d->external_heat = r.number();
+    d->transfer_energy = r.number();
+    d->external_mass = r.number();
+    d->net_thermal_energy = r.number();
+    d->reaction_extents = r.double_vector();
+    for (auto* v : {&d->forward_reaction_extents, &d->reverse_reaction_extents})
+    {
+        *v = r.double_vector();
+        require(v->size() == d->reaction_extents.size(), "Coupled v14 QBMM controller reaction layout differs.");
+    }
+    for (auto* v : {&d->population_births, &d->population_deaths, &d->population_number_changes})
+    {
+        *v = r.double_vector();
+        require(v->size() == phases, "Coupled v14 QBMM controller population layout differs.");
+    }
+    d->maximum_qbmm_source_substeps = r.word();
+    d->qbmm_source_substep_retries = r.word();
+    d->flow = flow;
+    return d;
+}
 
 void write_thermal_identity(IoWriter& w, const ThermalLawIdentity& id)
 {
     w.text(id.identity);
     w.word(id.revision);
+    w.word(id.schema_fingerprint);
 }
 
 void write_optional_thermal_identity(IoWriter& w, const std::optional<ThermalLawIdentity>& id)
@@ -72,8 +153,8 @@ void write_motion_diagnostics(IoWriter& w, const MeshMotionDiagnostics& d)
     w.number(d.old_surface_elevation);
     w.number(d.new_surface_elevation);
     w.number(d.time_step);
-    w.word(d.old_geometry_epoch);
-    w.word(d.new_geometry_epoch);
+    w.word(0); // Process-local epochs are rebound on publication.
+    w.word(0);
     w.number(d.maximum_absolute_gcl_residual);
     w.number(d.maximum_normalized_gcl_residual);
     w.word(d.mesh_quality.global_cell_count);
@@ -94,8 +175,8 @@ MeshMotionDiagnostics read_motion_diagnostics(IoReader& r)
     d.old_surface_elevation = r.number();
     d.new_surface_elevation = r.number();
     d.time_step = r.number();
-    d.old_geometry_epoch = r.word();
-    d.new_geometry_epoch = r.word();
+    r.expect_word(0, "Coupled v14 motion history carries an old process-local epoch.");
+    r.expect_word(0, "Coupled v14 motion history carries a new process-local epoch.");
     d.maximum_absolute_gcl_residual = r.number();
     d.maximum_normalized_gcl_residual = r.number();
     d.mesh_quality.global_cell_count = r.word();
@@ -111,6 +192,42 @@ MeshMotionDiagnostics read_motion_diagnostics(IoReader& r)
     return d;
 }
 
+void validate_motion_frame(const Mesh& mesh, const PlanarALEMeshMotionOptions& options, double elevation,
+    const MeshMotionDiagnostics& diagnostics, std::span<const double> old_volumes, std::span<const double> new_volumes,
+    std::span<const double> sweeps)
+{
+    const auto execution = acquire_mesh_execution(mesh);
+    require(old_volumes.size() == mesh.num_local_cells() && new_volumes.size() == mesh.num_local_cells() &&
+                sweeps.size() == mesh.num_faces(),
+        "Coupled v14 planar frame widths differ from the receiving mesh.");
+    const double dt = diagnostics.time_step;
+    require(!diagnostics.trial_active && diagnostics.new_surface_elevation == elevation && dt >= 0 &&
+                diagnostics.maximum_absolute_gcl_residual >= 0 && diagnostics.maximum_normalized_gcl_residual >= 0,
+        "Coupled v14 planar diagnostics do not describe the accepted frame.");
+    for (std::size_t c = 0; c < old_volumes.size(); ++c)
+        require(old_volumes[c] > 0 && new_volumes[c] > 0, "Coupled v14 planar frame has nonpositive volumes.");
+    if (dt == 0)
+    {
+        require(diagnostics.old_surface_elevation == elevation && std::ranges::equal(old_volumes, new_volumes) &&
+                    std::ranges::all_of(sweeps, [](double rate) { return rate == 0; }),
+            "Coupled v14 stationary planar frame has nonzero motion.");
+        return;
+    }
+    for (std::size_t c = 0; c < mesh.num_owned_cells(); ++c)
+    {
+        const auto cell = static_cast<LO>(c);
+        double swept_rate = 0;
+        for (const auto face : mesh.faces(cell))
+            swept_rate += mesh.owner_cell(face) == cell ? sweeps[face] : -sweeps[face];
+        const double volume_rate = (new_volumes[c] - old_volumes[c]) / dt;
+        const double scale = std::max(std::abs(volume_rate), std::abs(swept_rate));
+        require(std::isfinite(volume_rate) && std::isfinite(swept_rate) &&
+                    std::abs(volume_rate - swept_rate) <=
+                        options.gcl_absolute_tolerance + options.gcl_relative_tolerance * scale,
+            "Coupled v14 planar frame violates the cellwise swept-volume identity.");
+    }
+}
+
 void write_wall_momentum_options(IoWriter& w, const Solver::WallMomentumOptions& wm)
 {
     w.word(static_cast<std::uint64_t>(wm.policy));
@@ -124,7 +241,7 @@ void write_wall_momentum_options(IoWriter& w, const Solver::WallMomentumOptions&
     }
 }
 
-void write_turbulence_options(IoWriter& w, const Solver::TurbulenceOptions& t)
+void write_turbulence_options(IoWriter& w, const Solver::TurbulenceOptions& t, std::uint64_t catalog)
 {
     w.word(static_cast<std::uint64_t>(t.model));
     w.number(t.initial_turbulent_kinetic_energy);
@@ -179,7 +296,16 @@ void write_turbulence_options(IoWriter& w, const Solver::TurbulenceOptions& t)
 
     w.bc_map(t.k_boundary_conditions);
     w.bc_map(t.omega_boundary_conditions);
-    w.flag(bool(t.mixture_specific_heat_capacity));
+    const bool active_cp_callback = t.model != TurbulenceModelType::Laminar && t.mixture_specific_heat_capacity;
+    w.flag(active_cp_callback);
+    if (active_cp_callback)
+    {
+        const auto& identity = t.mixture_specific_heat_capacity_identity;
+        require(identity && !identity->identity.empty() && identity->revision > 0 &&
+                    identity->schema_fingerprint == catalog,
+            "Coupled v14 restart requires a declared identity for its supplied turbulent heat-capacity law.");
+        write_thermal_identity(w, *identity);
+    }
     w.optional_number(t.declared_specific_heat_capacity);
     w.flag(t.include_isotropic_reynolds_stress);
     w.word(static_cast<std::uint64_t>(t.gradient_scheme));
@@ -220,8 +346,8 @@ void write_turbulence_diagnostics(IoWriter& w, const Solver::TurbulenceDiagnosti
 {
     w.word(static_cast<std::uint64_t>(td.model));
     w.word(static_cast<std::uint64_t>(td.wall_treatment));
-    w.word(td.geometry_epoch);
-    w.word(td.wall_distance_epoch);
+    w.word(0);
+    w.word(0);
     w.flag(td.sas_active);
     w.number(td.min_k);
     w.number(td.max_k);
@@ -270,8 +396,8 @@ Solver::TurbulenceDiagnostics read_turbulence_diagnostics(IoReader& r, bool read
     Solver::TurbulenceDiagnostics td{};
     td.model = static_cast<TurbulenceModelType>(r.word());
     td.wall_treatment = static_cast<TurbulenceWallTreatmentType>(r.word());
-    td.geometry_epoch = r.word();
-    td.wall_distance_epoch = r.word();
+    r.expect_word(0, "Coupled v14 turbulence diagnostics carry a process-local geometry epoch.");
+    r.expect_word(0, "Coupled v14 turbulence diagnostics carry a process-local wall-distance epoch.");
     td.sas_active = r.flag();
     td.min_k = r.number();
     td.max_k = r.number();
@@ -366,7 +492,7 @@ void write_global_diagnostics(IoWriter& w, const Solver::Diagnostics& diag)
         w.word(vt.recipient_phase);
         w.number(vt.interval_start_s);
         w.number(vt.time_step_s);
-        w.word(vt.geometry_epoch);
+        w.word(0);
         w.signed_int(vt.evaluations);
         w.number(vt.maximum_residual);
         w.number(vt.outward_energy_j);
@@ -482,7 +608,7 @@ Solver::Diagnostics read_global_diagnostics(IoReader& r, std::size_t phases, std
         vt.recipient_phase = r.word();
         vt.interval_start_s = r.number();
         vt.time_step_s = r.number();
-        vt.geometry_epoch = r.word();
+        r.expect_word(0, "Coupled v14 vessel receipt carries a process-local geometry epoch.");
         vt.evaluations = r.signed_int();
         vt.maximum_residual = r.number();
         vt.outward_energy_j = r.number();
@@ -566,8 +692,16 @@ std::vector<std::byte> Access::encode_solver_config(
     w.number(opts.source_relative_tolerance);
     w.number(opts.thermal_relative_tolerance);
     w.signed_int(opts.maximum_caloric_seed_evaluations);
+    w.flag(bool(opts.caloric_domain_provider));
+    if (opts.caloric_domain_provider)
+    {
+        w.text(opts.caloric_domain_provider->identity);
+        w.word(opts.caloric_domain_provider->revision);
+    }
     w.linear_solver_options(opts.linear);
     w.flag(opts.use_multi_rhs_transport);
+    require(!opts.mixture_dynamic_viscosity || opts.qbmm_mixture_viscosity_identity,
+        "Coupled v14 restart requires a declared identity for its supplied mixture viscosity law.");
     w.flag(bool(opts.mixture_dynamic_viscosity));
     write_optional_thermal_identity(w, opts.qbmm_mixture_viscosity_identity);
 
@@ -605,10 +739,11 @@ std::vector<std::byte> Access::encode_solver_config(
                 w.number(sp.reference_internal_energy);
             }
         }
-        const bool has_id = a < opts.qbmm_eos_law_identities.size() && opts.qbmm_eos_law_identities[a].has_value();
-        w.flag(has_id);
-        if (has_id)
-            write_thermal_identity(w, *opts.qbmm_eos_law_identities[a]);
+        const std::optional<ThermalLawIdentity> no_identity;
+        const auto& supplied = opts.qbmm_eos_law_identities.empty() ? no_identity : opts.qbmm_eos_law_identities[a];
+        require((ig && !ig->has_supplied_transport) || supplied,
+            "Coupled v14 restart requires a declared identity for each supplied EOS or EOS transport law.");
+        write_optional_thermal_identity(w, supplied);
     }
 
     write_wall_momentum_options(w, opts.wall_momentum);
@@ -693,7 +828,7 @@ std::vector<std::byte> Access::encode_solver_config(
         }
     }
 
-    write_turbulence_options(w, opts.turbulence);
+    write_turbulence_options(w, opts.turbulence, d.eos.front()->catalog().fingerprint());
 
     w.flag(motion != nullptr);
     if (motion)
@@ -713,6 +848,7 @@ std::vector<std::byte> Access::serialize_solver_shard(
     const auto& d = *solver.d;
     const auto& mesh = *d.mesh;
     const auto& state = d.accepted;
+    IoWriter qbmm_metadata;
 
     collective_detail::collective_local_validation(mesh, "Coupled v14 solver serialization state",
         [&]
@@ -724,10 +860,23 @@ std::vector<std::byte> Access::serialize_solver_shard(
             require(!motion || (motion->mesh_ptr().get() == d.mesh.get() && !motion->has_active_trial()),
                 "Coupled v14 planar restart requires an idle motion authority on the live mesh.");
             qbmm_detail::validate_state(d.options, state);
+            for (const auto& cell : state.cells)
+                eqmom_native_detail::validate_accepted_stock(d.options, cell);
             if (d.turbulence)
                 require(
                     bool(d.turbulence->accepted_candidate()), "Coupled v14 restart lacks accepted turbulence state.");
+            if (d.qbmm_publication)
+            {
+                const auto& pub = *d.qbmm_publication;
+                qbmm_metadata.flag(pub.balances.has_value());
+                if (pub.balances)
+                    write_qbmm_balances(qbmm_metadata, *pub.balances);
+                qbmm_metadata.flag(bool(pub.controller_diagnostics));
+                if (pub.controller_diagnostics)
+                    write_qbmm_controller(qbmm_metadata, *pub.controller_diagnostics);
+            }
         });
+    require_uniform_bytes(mesh, qbmm_metadata.bytes, "Coupled v14 QBMM interval metadata disagree across ranks");
 
     IoWriter w;
     w.word(partition_fingerprint(mesh));
@@ -767,15 +916,11 @@ std::vector<std::byte> Access::serialize_solver_shard(
     if (motion)
     {
         w.number(motion->snapshot().surface_elevation());
-        const auto frame = solver.capture_planar_motion_frame(*motion, d.has_forced_family_provenance());
-        w.flag(frame.preserve);
-        if (frame.preserve)
-        {
-            w.double_vector(frame.old_volumes);
-            w.double_vector(frame.new_volumes);
-            w.double_vector(frame.swept_rates);
-            write_motion_diagnostics(w, frame.diagnostics);
-        }
+        const auto frame = solver.capture_planar_motion_frame(*motion, true);
+        w.double_vector(frame.old_volumes);
+        w.double_vector(frame.new_volumes);
+        w.double_vector(frame.swept_rates);
+        write_motion_diagnostics(w, frame.diagnostics);
     }
 
     w.flag(bool(d.qbmm_publication));
@@ -783,7 +928,10 @@ std::vector<std::byte> Access::serialize_solver_shard(
     {
         const auto& pub = *d.qbmm_publication;
         w.word(static_cast<std::uint64_t>(pub.origin));
-        w.word(static_cast<std::uint64_t>(pub.history));
+        const auto history = pub.history == Solver::QbmmReceiptHistory::Available
+                                 ? Solver::QbmmReceiptHistory::UnavailableAfterPortableRestart
+                                 : pub.history;
+        w.word(static_cast<std::uint64_t>(history));
         w.flag(pub.archived_generation.has_value());
         if (pub.archived_generation)
             w.word(*pub.archived_generation);
@@ -804,6 +952,7 @@ std::vector<std::byte> Access::serialize_solver_shard(
             w.vector(pub.forced_family_interval->local_other);
             w.vector(pub.forced_family_interval->local_external);
         }
+        w.blob(qbmm_metadata.bytes);
     }
 
     const std::size_t nc = mesh.num_owned_cells();
@@ -879,8 +1028,8 @@ std::vector<std::byte> Access::serialize_solver_shard(
     if (d.turbulence)
     {
         const auto& cand = *d.turbulence->accepted_candidate();
-        w.word(cand.geometry_epoch);
-        w.word(cand.wall_distance_epoch);
+        w.word(0);
+        w.word(0);
         w.double_vector(cand.k);
         w.double_vector(cand.omega);
         w.double_vector(cand.nu_t);
@@ -934,7 +1083,8 @@ Access::PreparedRestore Access::preflight_solver_shard(const LowMachMixtureSolve
     const std::size_t species = d.eos.front()->catalog().species().size();
 
     PreparedRestore out{};
-    std::span<const std::byte> global_diag_bytes;
+    std::span<const std::byte> global_diag_bytes, motion_diag_bytes, qbmm_metadata;
+    std::shared_ptr<Solver::QbmmPublication> publication;
     std::uint64_t part_fp = 0;
 
     collective_detail::collective_local_validation(mesh, "Coupled v14 solver shard preflight",
@@ -957,7 +1107,8 @@ Access::PreparedRestore Access::preflight_solver_shard(const LowMachMixtureSolve
             out.saved_trial_nonce = r.word();
             (void) r.word(); // saved logical geometry
             require(out.state.time >= 0 && std::isfinite(out.state.thermodynamic_pressure) &&
-                        out.state.thermodynamic_pressure > 0 && out.saved_trial_nonce > 0,
+                        out.state.thermodynamic_pressure > 0 && out.saved_trial_nonce > 0 &&
+                        out.saved_trial_nonce != std::numeric_limits<std::uint64_t>::max(),
                 "Invalid coupled v14 solver frame.");
 
             const std::size_t fam_count = r.word();
@@ -1000,24 +1151,28 @@ Access::PreparedRestore Access::preflight_solver_shard(const LowMachMixtureSolve
             if (out.has_motion)
             {
                 out.surface_elevation = r.number();
-                out.motion_preserve = r.flag();
-                if (out.motion_preserve)
-                {
-                    out.motion_old_volumes = r.double_vector();
-                    out.motion_new_volumes = r.double_vector();
-                    out.motion_swept_rates = r.double_vector();
-                    out.motion_diagnostics = read_motion_diagnostics(r);
-                }
+                out.motion_old_volumes = r.double_vector();
+                out.motion_new_volumes = r.double_vector();
+                out.motion_swept_rates = r.double_vector();
+                const auto remaining = r.remaining;
+                out.motion_diagnostics = read_motion_diagnostics(r);
+                motion_diag_bytes = remaining.first(remaining.size() - r.remaining.size());
+                validate_motion_frame(mesh, motion->options(), out.surface_elevation, out.motion_diagnostics,
+                    out.motion_old_volumes, out.motion_new_volumes, out.motion_swept_rates);
             }
 
             if (r.flag())
             {
-                auto pub = std::make_shared<LowMachMixtureSolver::QbmmPublication>();
+                auto pub = std::make_shared<Solver::QbmmPublication>();
                 pub->origin = LowMachMixtureSolver::QbmmStateOrigin::PortableRestart;
                 (void) r.word(); // origin
-                pub->history = static_cast<LowMachMixtureSolver::QbmmReceiptHistory>(r.word());
-                if (r.flag())
-                    pub->archived_generation = r.word();
+                using History = Solver::QbmmReceiptHistory;
+                pub->history = static_cast<History>(r.word());
+                require(pub->history == History::NoInterval ||
+                            pub->history == History::UnavailableAfterPortableRestart ||
+                            pub->history == History::UnavailableAfterCountOnlyMigration,
+                    "Coupled v14 QBMM history claims unavailable raw receipts.");
+                pub->archived_generation = r.flag() ? r.word() : out.saved_trial_nonce;
                 pub->shape_diagnostics_version = r.word();
                 if (r.flag())
                 {
@@ -1035,7 +1190,8 @@ Access::PreparedRestore Access::preflight_solver_shard(const LowMachMixtureSolve
                     fi.local_other = r.vector();
                     fi.local_external = r.vector();
                 }
-                out.publication = std::move(pub);
+                qbmm_metadata = r.blob();
+                publication = std::move(pub);
             }
 
             const std::size_t nc = r.word();
@@ -1124,9 +1280,13 @@ Access::PreparedRestore Access::preflight_solver_shard(const LowMachMixtureSolve
                     }
                 }
                 const std::size_t dm_size = r.word();
-                require(dm_size == 0 || dm_size == phases, "Invalid EQMOM drift momentum vector width.");
-                if (dm_size > 0)
+                if (!d.options.eqmom_families.empty())
+                {
+                    require(dm_size == phases, "Invalid EQMOM drift momentum vector width.");
                     cell.eqmom_kinetic_drift_momentum = std::move(drift_mom);
+                }
+                else
+                    require(dm_size == 0, "Unexpected EQMOM drift momentum vector width.");
                 cell.qbmm_kinetic_eos_volumes = r.double_vector();
                 cell.turbulent_kinetic_energy = r.optional_number();
                 cell.specific_dissipation_rate = r.optional_number();
@@ -1149,8 +1309,8 @@ Access::PreparedRestore Access::preflight_solver_shard(const LowMachMixtureSolve
             if (has_turb)
             {
                 auto cand = std::make_shared<turbulence_detail::Candidate>();
-                cand->geometry_epoch = r.word();
-                cand->wall_distance_epoch = r.word();
+                r.expect_word(0, "Coupled v14 turbulence snapshot carries a process-local geometry epoch.");
+                r.expect_word(0, "Coupled v14 turbulence snapshot carries a process-local wall-distance epoch.");
                 cand->k = r.double_vector();
                 cand->omega = r.double_vector();
                 cand->nu_t = r.double_vector();
@@ -1178,6 +1338,19 @@ Access::PreparedRestore Access::preflight_solver_shard(const LowMachMixtureSolve
             IoReader diag_reader(global_diag_bytes);
             out.diagnostics = read_global_diagnostics(diag_reader, phases, species);
             require(diag_reader.remaining.empty(), "Trailing bytes in coupled v14 global diagnostics.");
+            if (publication)
+            {
+                IoReader metadata(qbmm_metadata);
+                if (metadata.flag())
+                    publication->balances = read_qbmm_balances(metadata, out.diagnostics, d.eos.front()->catalog());
+                if (metadata.flag())
+                    publication->controller_diagnostics = read_qbmm_controller(metadata, out.diagnostics, phases);
+                require(metadata.remaining.empty(), "Trailing bytes in coupled v14 QBMM interval metadata.");
+                out.publication = std::move(publication);
+            }
+            require((out.publication && out.publication->balances.has_value()) ==
+                        (!d.options.qbmm_families.empty() && out.diagnostics.correctors > 0),
+                "Coupled v14 QBMM balance presence differs from the accepted interval.");
             if (out.diagnostics.turbulence && out.turbulence_candidate)
                 out.diagnostics.turbulence->cells = out.turbulence_candidate->diagnostics.cells;
 
@@ -1202,21 +1375,24 @@ Access::PreparedRestore Access::preflight_solver_shard(const LowMachMixtureSolve
             require(r.remaining.empty(), "Trailing bytes in coupled v14 solver shard.");
 
             qbmm_detail::validate_state(d.options, out.state);
-            if (!d.options.eqmom_families.empty())
-            {
-                std::vector<std::vector<detail::CompensatedSum<double>>> dummy_proj(d.eos.size());
-                for (const auto& cell : out.state.cells)
-                {
-                    auto copy = cell;
-                    copy.eqmom_kinetic_drift_momentum.clear();
-                    eqmom_native_detail::certify_initial(d.options, copy, dummy_proj);
-                }
-            }
+            for (const auto& cell : out.state.cells)
+                eqmom_native_detail::validate_accepted_stock(d.options, cell);
             if (validate_cells)
                 validate_cells(out.state);
         });
 
     require_uniform_bytes(mesh, global_diag_bytes, "Coupled v14 flow diagnostics disagree across ranks");
+    require_uniform_bytes(mesh, motion_diag_bytes, "Coupled v14 motion diagnostics disagree across ranks");
+    require_uniform_bytes(mesh, qbmm_metadata, "Coupled v14 QBMM interval metadata disagree across ranks");
+    if (out.publication)
+    {
+        collective_detail::require_uniform_value(
+            mesh, static_cast<int>(out.publication->history), "Coupled v14 QBMM receipt history");
+        collective_detail::require_uniform_value(
+            mesh, *out.publication->archived_generation, "Coupled v14 QBMM archived provenance");
+        collective_detail::require_uniform_value(
+            mesh, out.publication->shape_diagnostics_version, "Coupled v14 QBMM shape diagnostics version");
+    }
     collective_detail::require_uniform_value(mesh, out.state.time, "Coupled v14 accepted time");
     collective_detail::require_uniform_value(mesh, out.state.revision, "Coupled v14 accepted revision");
     collective_detail::require_uniform_value(
@@ -1241,11 +1417,15 @@ void Access::apply_prepared_restore(LowMachMixtureSolver& solver, LowMachMixture
             prepared.turbulence_candidate = d.turbulence->stage_candidate(
                 d.options, *prepared.turbulence_candidate, prepared.diagnostics, &prepared.state);
     };
+    const auto rebind_vessel_epoch = [&]
+    {
+        if (prepared.diagnostics.vessel_thermal)
+            prepared.diagnostics.vessel_thermal->geometry_epoch = mesh_geometry_epoch(mesh);
+    };
 
     if (motion)
     {
-        auto accepted_frame =
-            solver.capture_planar_motion_frame(*motion, prepared.explicit_family_force_recorded || bool(d.turbulence));
+        auto accepted_frame = solver.capture_planar_motion_frame(*motion, true);
         const bool stage_geom = motion->snapshot().surface_elevation() != prepared.surface_elevation;
         try
         {
@@ -1257,11 +1437,16 @@ void Access::apply_prepared_restore(LowMachMixtureSolver& solver, LowMachMixture
                 {
                     require(geometry_fingerprint(mesh) == prepared.archived_geometry,
                         "Coupled v14 restored planar geometry differs from archived frame.");
+                    const auto execution = acquire_mesh_execution(mesh);
+                    for (std::size_t c = 0; c < prepared.motion_new_volumes.size(); ++c)
+                        require(prepared.motion_new_volumes[c] == mesh.cell_volume(static_cast<LO>(c)),
+                            "Coupled v14 planar new volumes differ from the staged geometry.");
                 });
             if (stage_geom)
                 d.refresh_numeric_geometry();
             d.stage_publication_fields(prepared.state, prepared.face_flux);
             stage_turbulence();
+            rebind_vessel_epoch();
             if (on_staged_before_publish)
                 on_staged_before_publish();
             if (stage_geom)
@@ -1273,13 +1458,11 @@ void Access::apply_prepared_restore(LowMachMixtureSolver& solver, LowMachMixture
             solver.rollback_planar_geometry(*motion, accepted_frame);
             std::rethrow_exception(failure);
         }
-        if (prepared.motion_preserve)
-        {
-            LowMachMixtureSolver::PlanarMotionFrame frame{mesh_geometry_epoch(mesh), true,
-                std::move(prepared.motion_old_volumes), std::move(prepared.motion_new_volumes),
-                std::move(prepared.motion_swept_rates), prepared.motion_diagnostics};
-            LowMachMixtureSolver::apply_coupled_planar_frame(*motion, frame, mesh_geometry_epoch(mesh));
-        }
+        const auto live_epoch = mesh_geometry_epoch(mesh);
+        LowMachMixtureSolver::PlanarMotionFrame frame{live_epoch, true, std::move(prepared.motion_old_volumes),
+            std::move(prepared.motion_new_volumes), std::move(prepared.motion_swept_rates),
+            prepared.motion_diagnostics};
+        LowMachMixtureSolver::apply_coupled_planar_frame(*motion, frame, live_epoch);
         d.publish_staged_fields();
         if (d.turbulence)
             d.turbulence->publish_staged_candidate(std::move(prepared.turbulence_candidate));
@@ -1308,6 +1491,7 @@ void Access::apply_prepared_restore(LowMachMixtureSolver& solver, LowMachMixture
             });
         d.stage_publication_fields(prepared.state, prepared.face_flux);
         stage_turbulence();
+        rebind_vessel_epoch();
         if (on_staged_before_publish)
             on_staged_before_publish();
         d.publish_staged_fields();
@@ -1342,6 +1526,8 @@ void LowMachMixtureSolver::apply_coupled_planar_frame(
     motion.d_new_cell_volumes = std::move(frame.new_volumes);
     motion.d_face_mesh_fluxes = std::move(frame.swept_rates);
     motion.d_diagnostics = frame.diagnostics;
+    if (motion.d_diagnostics.time_step == 0)
+        motion.d_diagnostics.old_geometry_epoch = live_epoch;
     motion.d_diagnostics.new_geometry_epoch = live_epoch;
     motion.d_diagnostics.trial_active = false;
 }

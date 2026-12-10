@@ -27,6 +27,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <string_view>
 #include <utility>
 #include <vector>
 
@@ -50,6 +51,7 @@ constexpr std::size_t kLiquidPhase = 0;
 constexpr std::size_t kGasPhase = 1;
 constexpr SpeciesId kSolventId = 1;
 constexpr SpeciesId kVaporId = 2;
+constexpr SpeciesId kSolventIsomerId = 3;
 constexpr char kFamilyName[] = "vapor_bubbles";
 constexpr char kCapPatch[] = "zmax";
 constexpr double kAmbient = 8.0;
@@ -115,6 +117,15 @@ public:
         double committed_outward_energy = 0.0;
         int commits = 0;
         std::vector<double> guess;
+
+        bool operator==(const Saved& other) const
+        {
+            return wall_temperature == other.wall_temperature &&
+                   candidate_wall_temperature == other.candidate_wall_temperature && time == other.time &&
+                   dt == other.dt && trial_outward_energy == other.trial_outward_energy &&
+                   committed_outward_energy == other.committed_outward_energy && commits == other.commits &&
+                   guess == other.guess;
+        }
     };
 
     WallHeatParticipant(std::vector<std::string> patches, double wall_capacity_j_per_k, double h_w_per_m2k,
@@ -228,7 +239,7 @@ public:
         ++d_state.commits;
     }
 
-    VesselThermalPortableSerializer portable_serializer(bool throw_on_restore = false)
+    VesselThermalPortableSerializer portable_serializer(std::optional<int> failure_rank)
     {
         return VesselThermalPortableSerializer{d_serializer_id, 1,
             [this]() -> std::vector<std::byte>
@@ -241,10 +252,8 @@ public:
                 std::memcpy(buf.data() + 4 * sizeof(double), &commits, sizeof(std::int64_t));
                 return buf;
             },
-            [this, throw_on_restore](std::span<const std::byte> data)
+            [this, failure_rank](std::span<const std::byte> data)
             {
-                if (throw_on_restore)
-                    throw std::runtime_error("Injected failure in VesselThermalPortableSerializer::restore.");
                 if (data.size() != 4 * sizeof(double) + sizeof(std::int64_t))
                     throw std::invalid_argument("Invalid WallHeatParticipant portable snapshot length.");
                 std::array<double, 4> vals{};
@@ -259,12 +268,19 @@ public:
                 d_state.trial_outward_energy = 0.0;
                 d_state.commits = static_cast<int>(commits);
                 d_state.guess.clear();
+                if (failure_rank == world_rank())
+                {
+                    d_failing_restore_commits = d_state.commits;
+                    throw std::runtime_error(
+                        "Injected failure after installing the external thermal participant shard.");
+                }
             }};
     }
 
     double wall_temperature() const noexcept { return d_state.wall_temperature; }
     double committed_outward_energy() const noexcept { return d_state.committed_outward_energy; }
     int commits() const noexcept { return d_state.commits; }
+    std::optional<int> failing_restore_commits() const noexcept { return d_failing_restore_commits; }
 
 private:
     std::vector<std::string> d_patches;
@@ -272,6 +288,7 @@ private:
     double d_h = 20.0;
     std::string d_serializer_id;
     Saved d_state;
+    std::optional<int> d_failing_restore_commits;
 };
 
 struct CoupledSetupConfig
@@ -282,17 +299,42 @@ struct CoupledSetupConfig
     bool sas_enabled = true;
     bool enable_vessel_thermal = true;
     bool attach_vessel_serializer = true;
-    bool throw_on_vessel_restore = false;
+    std::optional<int> vessel_restore_failure_rank;
     std::string vessel_serializer_id = "phase6-wall-heat-v1";
     bool enable_source = true;
+    bool bind_dormant_reaction = false;
     bool escape_eqmom = false;
     double slip_z = 0.0;
+    bool use_supplied_drift = false;
     bool viscous_walls = true;
     double wall_h = 12.0;
     double initial_wall_t = 3.2;
     double wall_capacity = 200.0;
     bool seed_top_bubbles = false;
+    double liquid_density = 8.0;
+    std::string liquid_identity = "phase6-linear-liquid-viscous";
+    std::string viscosity_identity = "phase6-const-viscosity";
+    std::optional<double> turbulent_cp;
+    std::string turbulent_cp_identity;
+    std::uint64_t caloric_domain_revision = 0;
+    bool beta_reduction_seed = false;
 };
+
+constexpr auto beta_reduction_seed_moments()
+{
+    constexpr std::array atoms{std::pair{.8125, 0x1p-8}, std::pair{.140625, 13. / 64.}, std::pair{.046875, 63. / 64.}};
+    std::array<double, 5> raw{};
+    for (const auto& [count, coordinate] : atoms)
+    {
+        double order = count / 16.0;
+        for (auto& moment : raw)
+        {
+            moment += order;
+            order *= coordinate;
+        }
+    }
+    return raw;
+}
 
 struct CoupledSystem
 {
@@ -312,18 +354,21 @@ struct CoupledSystem
         CoupledSystem sys;
         sys.mesh = std::move(in_mesh);
         sys.cfg = cfg;
-        sys.catalog = std::make_shared<const SpeciesCatalog>(
-            std::vector<SpeciesDefinition>{{kSolventId, "L", 1.0, {{"L", 1.0}}, {SpeciesPhase::Liquid}},
-                {kVaporId, "V", 1.0, {{"V", 1.0}},
-                    {SpeciesPhase::Dissolved, SpeciesPhase::Dispersed, SpeciesPhase::Resolved}}});
-        sys.gas =
-            make_ideal_gas_mixture(sys.catalog, std::vector<IdealGasCaloricSpecies>(2, {kGasCv, kInitT, kEnergyRef}),
-                kBounds, EnergyConvention::IncludesFormationEnergy, 1.0);
+        std::vector<SpeciesDefinition> species{{kSolventId, "L", 1.0, {{"L", 1.0}}, {SpeciesPhase::Liquid}},
+            {kVaporId, "V", 1.0, {{"V", 1.0}},
+                {SpeciesPhase::Dissolved, SpeciesPhase::Dispersed, SpeciesPhase::Resolved}}};
+        if (cfg.bind_dormant_reaction)
+            species.push_back({kSolventIsomerId, "L-isomer", 1.0, {{"L", 1.0}}, {SpeciesPhase::Liquid}});
+        const auto species_count = species.size();
+        sys.catalog = std::make_shared<const SpeciesCatalog>(std::move(species));
+        sys.gas = make_ideal_gas_mixture(sys.catalog,
+            std::vector<IdealGasCaloricSpecies>(species_count, {kGasCv, kInitT, kEnergyRef}), kBounds,
+            EnergyConvention::IncludesFormationEnergy, 1.0);
         sys.liquid = make_linear_compressible_mixture_liquid(sys.catalog, kBounds,
-            [visc = cfg.viscous_walls](std::span<const double>)
+            [visc = cfg.viscous_walls, density = cfg.liquid_density](std::span<const double>)
             {
                 return LinearCompressibleMixtureLiquid{
-                    kInitT, kAmbient, 8.0, kLiquidCp, 0.04, 1.0e-3, kEnergyRef, visc ? 0.04 : 0.0, 0.0};
+                    kInitT, kAmbient, density, kLiquidCp, 0.04, 1.0e-3, kEnergyRef, visc ? 0.04 : 0.0, 0.0};
             });
 
         Flow::Options& fo = sys.flow_opts;
@@ -337,16 +382,39 @@ struct CoupledSystem
         fo.continuity_tolerance = 1.0e-10;
         fo.maximum_correctors = 40;
         fo.phase_roles = {{Flow::PhaseRole::BulkLiquid, "liquid_pool"}, {Flow::PhaseRole::DispersedGas, kFamilyName}};
+        if (!cfg.liquid_identity.empty())
+        {
+            fo.qbmm_eos_law_identities.resize(fo.phase_roles.size());
+            fo.qbmm_eos_law_identities[kLiquidPhase] = ThermalLawIdentity{
+                cfg.liquid_identity + (cfg.viscous_walls ? "" : "-inviscid"), 1, sys.catalog->fingerprint()};
+        }
+        if (cfg.caloric_domain_revision > 0)
+            fo.caloric_domain_provider =
+                std::make_shared<const CaloricPressureDomainProvider>(CaloricPressureDomainProvider{
+                    "phase6-test-domain", cfg.caloric_domain_revision, exact_caloric_pressure_domain});
 
+        std::vector<EqmomSegmentSpec> segments{
+            {0.125, 1.0, EqmomKernelKind::Beta, 2, 4, 0}, {1.0, 2.0, EqmomKernelKind::Beta, 2, 4, 1}};
+        auto lower_boundary = EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum;
+        EqmomClosureVersions closures;
+        if (cfg.beta_reduction_seed)
+        {
+            segments[0].lower_mass_kg = 0.0;
+            segments[0].coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
+            lower_boundary = EqmomLowerBoundaryPolicy::OpenZero;
+            closures.inversion = EqmomInversionVersion::StrictCentered;
+            fo.eqmom_model.beta_reduction = EqmomBetaReductionPolicy::qualification();
+        }
+        std::vector<EqmomMassFraction> gas_fractions{{kSolventId, 0.0}, {kVaporId, 1.0}};
+        if (cfg.bind_dormant_reaction)
+            gas_fractions.push_back({kSolventIsomerId, 0.0});
         sys.family = std::make_shared<const EqmomPopulationSchema>(sys.catalog, sys.catalog->fingerprint(), kFamilyName,
-            fo.phase_roles[kGasPhase], 1.0, std::vector<EqmomMassFraction>{{kSolventId, 0.0}, {kVaporId, 1.0}},
-            std::vector<EqmomSegmentSpec>{
-                {0.125, 1.0, EqmomKernelKind::Beta, 2, 4, 0}, {1.0, 2.0, EqmomKernelKind::Beta, 2, 4, 1}},
-            EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::FiniteOutletRequired);
+            fo.phase_roles[kGasPhase], 1.0, std::move(gas_fractions), std::move(segments), lower_boundary,
+            EqmomUpperBoundaryPolicy::FiniteOutletRequired, closures);
         fo.eqmom_families = {nullptr, sys.family};
         fo.eqmom_model.scheme = cfg.eqmom_scheme;
-        fo.eqmom_model.use_supplied_drift = false;
-        if (cfg.eqmom_scheme == Scheme::KineticEuler && cfg.slip_z != 0.0)
+        fo.eqmom_model.use_supplied_drift = cfg.use_supplied_drift;
+        if (cfg.eqmom_scheme == Scheme::KineticEuler && cfg.slip_z != 0.0 && !cfg.use_supplied_drift)
         {
             fo.eqmom_slip_laws = {nullptr,
                 std::make_shared<const Flow::EqmomNativeSlipLaw>(Flow::EqmomNativeSlipLaw{"axial-rise-slip", 1,
@@ -359,8 +427,9 @@ struct CoupledSystem
         {
             fo.wall_momentum.policy = Flow::WallMomentumPolicy::PhysicalViscousWalls;
             fo.mixture_dynamic_viscosity = [](auto, auto) { return 0.04; };
-            fo.qbmm_mixture_viscosity_identity =
-                ThermalLawIdentity{"phase6-const-viscosity", 1, sys.catalog->fingerprint()};
+            if (!cfg.viscosity_identity.empty())
+                fo.qbmm_mixture_viscosity_identity =
+                    ThermalLawIdentity{cfg.viscosity_identity, 1, sys.catalog->fingerprint()};
             for (const auto* name : {"xmin", "xmax", "ymin", "ymax", "zmin"})
                 fo.wall_momentum.patches[name] = {.condition = Flow::WallVelocityCondition::NoSlip};
             fo.wall_momentum.patches[kCapPatch] = {.condition = Flow::WallVelocityCondition::MovingFreeSurfaceCap};
@@ -377,7 +446,15 @@ struct CoupledSystem
             fo.turbulence.initial_specific_dissipation_rate = 1.5;
             fo.turbulence.sas.enabled = cfg.sas_enabled;
             fo.turbulence.include_isotropic_reynolds_stress = true;
-            fo.turbulence.declared_specific_heat_capacity = kLiquidCp;
+            if (cfg.turbulent_cp)
+            {
+                fo.turbulence.mixture_specific_heat_capacity = [cp = *cfg.turbulent_cp](auto, auto) { return cp; };
+                if (!cfg.turbulent_cp_identity.empty())
+                    fo.turbulence.mixture_specific_heat_capacity_identity =
+                        ThermalLawIdentity{cfg.turbulent_cp_identity, 1, sys.catalog->fingerprint()};
+            }
+            else
+                fo.turbulence.declared_specific_heat_capacity = kLiquidCp;
         }
         else
         {
@@ -399,21 +476,31 @@ struct CoupledSystem
             constexpr std::array<double, 2> bin_counts{0.0625, 0.015625};
             constexpr std::array<double, 2> bin_means{0.5625, 1.5};
             const double seeded_kg = bin_counts[0] * bin_means[0] + bin_counts[1] * bin_means[1];
-            const double gas_moles = (cfg.seed_top_bubbles && is_top) ? seeded_kg : 0.0;
-            const double bubble_count = gas_moles > 0.0 ? (bin_counts[0] + bin_counts[1]) : 0.0;
+            constexpr auto reduction_seed = beta_reduction_seed_moments();
+            const bool seed_top = cfg.seed_top_bubbles && is_top;
+            const double standard_moles = seed_top ? seeded_kg : 0.0;
+            const double standard_count = seed_top ? bin_counts[0] + bin_counts[1] : 0.0;
+            const double gas_moles = cfg.beta_reduction_seed ? reduction_seed[3] : standard_moles;
+            const double bubble_count = cfg.beta_reduction_seed ? reduction_seed[0] : standard_count;
             const double vol_gas = gas_moles * kInitT / kAmbient;
-            const double liquid_mass = (vol - vol_gas) * 8.0;
+            const double liquid_mass = (vol - vol_gas) * cfg.liquid_density;
             const double solute = 0.125;
             const double solvent = liquid_mass - solute;
 
             auto& cell = state.cells.emplace_back();
             cell.velocity = {0.06 * pt.z, 0.02 * (pt.x - 0.5), 0.0};
+            if (cfg.use_supplied_drift)
+                cell.drift_velocity = {Vector{}, Vector{0.0, 0.0, cfg.slip_z}};
             cell.mechanical_pressure = 0.0;
             cell.phases = {{sys.liquid, {solvent, solute}, kAmbient, liquid_mass * kEnergyRef, kInitT},
                 {sys.gas, {0.0, gas_moles}, kAmbient, gas_moles * kEnergyRef, gas_moles > 0.0 ? kInitT : 0.0}};
+            for (auto& phase : cell.phases)
+                phase.moles.resize(species_count);
 
             EqmomExpandedMoments mom{std::vector<double>(sys.family->total_moment_width(), 0.0)};
-            if (bubble_count > 0.0)
+            if (cfg.beta_reduction_seed)
+                std::ranges::copy(reduction_seed, mom.segment(*sys.family, 0).begin());
+            else if (bubble_count > 0.0)
                 for (std::size_t bin = 0; bin < bin_counts.size(); ++bin)
                 {
                     const auto raw = mom.segment(*sys.family, bin);
@@ -427,10 +514,16 @@ struct CoupledSystem
         sys.flow->initialize(std::move(state));
 
         ReactingMixtureOptions& ro = sys.react_opts;
-        ro.mechanism = std::make_shared<const ReactionMechanism>(
-            sys.catalog, std::vector<ReactionDefinition>{}, sys.gas->energy_convention());
+        std::vector<ReactionDefinition> reactions;
+        if (cfg.bind_dormant_reaction)
+            reactions.push_back({1, "solvent isomerization",
+                {{kSolventId, SpeciesPhase::Liquid, -1., {}}, {kSolventIsomerId, SpeciesPhase::Liquid, 1., {}}}, 0.});
+        ro.mechanism =
+            std::make_shared<const ReactionMechanism>(sys.catalog, std::move(reactions), sys.gas->energy_convention());
         ro.phases = {{SpeciesPhase::Liquid, {}, {SpeciesPhase::Liquid, SpeciesPhase::Dissolved}},
             {SpeciesPhase::Dispersed, kFamilyName, {}}};
+        if (cfg.bind_dormant_reaction)
+            ro.phases[kLiquidPhase].species_phases.push_back(SpeciesPhase::Liquid);
         ro.liquid_phase = kLiquidPhase;
         ro.heat_phase = kLiquidPhase;
         ro.maximum_correctors = 30;
@@ -503,7 +596,7 @@ struct CoupledSystem
             vt->recipient_phase = kLiquidPhase;
             vt->minimum_relaxation = 0.25;
             if (cfg.attach_vessel_serializer)
-                vt->portable_serializer = sys.participant->portable_serializer(cfg.throw_on_vessel_restore);
+                vt->portable_serializer = sys.participant->portable_serializer(cfg.vessel_restore_failure_rank);
             ro.vessel_thermal = std::move(vt);
         }
 
@@ -662,6 +755,55 @@ void expect_exact_continuation_parity(
     }
 }
 
+std::vector<std::byte> canonical_v14_body(std::span<const std::byte> shard)
+{
+    namespace wire = coupled_restart_io;
+    wire::require(shard.size() >= 2 * wire::word_size, "Truncated v14 qualification shard.");
+    // The trailer is derived from the unnormalized body and must change with these three generation words.
+    const auto body = shard.first(shard.size() - 2 * wire::word_size);
+    wire::Reader trailer(shard.last(2 * wire::word_size));
+    trailer.expect_word(wire::checksum(body), "Invalid v14 qualification shard checksum.");
+
+    wire::Reader envelope(body);
+    envelope.expect_word(wire::coupled_magic, "Wrong v14 qualification shard magic.");
+    envelope.expect_word(wire::coupled_version, "Wrong v14 qualification shard version.");
+    envelope.expect_word(wire::coupled_schema, "Wrong v14 qualification shard schema.");
+    (void) envelope.word(); // Capability flags.
+    (void) envelope.blob(); // Uniform configuration.
+    const auto* controller_generation = envelope.remaining.data();
+    (void) envelope.word();
+    (void) envelope.blob(); // Controller diagnostics.
+    if (envelope.flag())
+        (void) envelope.blob(); // Vented surface and receiver.
+    if (envelope.flag())
+        (void) envelope.blob(); // External participant.
+    wire::Reader solver(envelope.blob());
+    wire::require(envelope.remaining.empty(), "Trailing bytes in v14 qualification envelope.");
+    (void) solver.word();   // Partition fingerprint.
+    (void) solver.word();   // Geometry fingerprint.
+    (void) solver.number(); // Time.
+    (void) solver.word();   // Accepted revision.
+    (void) solver.number(); // Thermodynamic pressure.
+    const auto* trial_nonce_and_logical_geometry = solver.remaining.data();
+    (void) solver.word();
+    (void) solver.word();
+
+    std::vector<std::byte> canonical(body.begin(), body.end());
+    std::fill_n(canonical.begin() + (controller_generation - body.data()), wire::word_size, std::byte{});
+    std::fill_n(canonical.begin() + (trial_nonce_and_logical_geometry - body.data()), 2 * wire::word_size, std::byte{});
+    return canonical;
+}
+
+void expect_same_wire_image(std::span<const std::byte> expected, std::span<const std::byte> actual)
+{
+    ASSERT_EQ(actual.size(), expected.size());
+    const auto mismatch = std::ranges::mismatch(expected, actual);
+    if (mismatch.in1 != expected.end())
+        ADD_FAILURE() << "First v14 shard difference at byte " << (mismatch.in1 - expected.begin()) << " on rank "
+                      << world_rank() << ": expected " << std::to_integer<unsigned>(*mismatch.in1) << ", actual "
+                      << std::to_integer<unsigned>(*mismatch.in2);
+}
+
 class LowMachMultiphysicsQualificationTest : public ::testing::Test
 {
 protected:
@@ -787,6 +929,38 @@ TEST_F(LowMachMultiphysicsQualificationTest, BubbleEscapeHeatedViscousVentedEqmo
     EXPECT_GT(d_no_esc.vessel_thermal->fluid_heat_added_j, 0.0);
 }
 
+TEST_F(LowMachMultiphysicsQualificationTest, V14InitialImageRoundTripContinuesFromFirstInterval)
+{
+    CoupledSetupConfig cfg{};
+    cfg.bind_dormant_reaction = true;
+    auto uninterrupted = CoupledSystem::create(make_vessel_mesh(), cfg);
+    auto resumed = CoupledSystem::create(make_vessel_mesh(), cfg);
+    record_mpi_properties(*resumed.mesh);
+
+    const auto initial = uninterrupted.coupler->serialize_coupled_restart();
+    resumed.coupler->restore_coupled_restart(initial);
+    const auto& diagnostics = resumed.coupler->diagnostics();
+    EXPECT_EQ(diagnostics.correctors, 0);
+    EXPECT_TRUE(diagnostics.reaction_extents.empty());
+    EXPECT_TRUE(diagnostics.forward_reaction_extents.empty());
+    EXPECT_TRUE(diagnostics.reverse_reaction_extents.empty());
+    EXPECT_TRUE(diagnostics.population_births.empty());
+    EXPECT_TRUE(diagnostics.population_deaths.empty());
+    EXPECT_TRUE(diagnostics.population_number_changes.empty());
+    EXPECT_FALSE(diagnostics.vessel_thermal);
+    EXPECT_EQ(resumed.participant->commits(), 0);
+    expect_same_wire_image(
+        canonical_v14_body(initial), canonical_v14_body(resumed.coupler->serialize_coupled_restart()));
+
+    (void) uninterrupted.coupler->advance(kDt);
+    const auto first = resumed.coupler->advance(kDt);
+    EXPECT_GT(first.correctors, 0);
+    EXPECT_EQ(first.reaction_extents.size(), 1);
+    EXPECT_EQ(first.population_births.size(), 2);
+    expect_same_wire_image(canonical_v14_body(uninterrupted.coupler->serialize_coupled_restart()),
+        canonical_v14_body(resumed.coupler->serialize_coupled_restart()));
+}
+
 TEST_F(LowMachMultiphysicsQualificationTest, V14PortableRestartContinuationAndNegativeControls)
 {
     auto m_base = make_vessel_mesh();
@@ -893,12 +1067,34 @@ TEST_F(LowMachMultiphysicsQualificationTest, V14PortableRestartContinuationAndNe
         EXPECT_DOUBLE_EQ(s_recv.participant->wall_temperature(), w_before);
     }
 
-    // 3. Legacy v13 EQMOM archive or corrupted header magic rejected cleanly.
+    // 3. Validate header identity after successful checksum verification.
     {
+        namespace wire = coupled_restart_io;
         auto s_recv = CoupledSystem::create(make_vessel_mesh(), base_cfg);
-        auto bad_magic = good_shard;
+        const auto& comm = *s_recv.mesh->owned_cell_map()->getComm();
+        const auto body_end = good_shard.end() - 2 * wire::word_size;
+        std::vector<std::byte> bad_magic(good_shard.begin(), body_end);
         bad_magic[0] ^= std::byte{0xff};
-        EXPECT_THROW(s_recv.coupler->restore_coupled_restart(bad_magic), std::exception);
+        QRestart::append_restart_checksums(comm, bad_magic);
+        std::vector<std::byte> old_layout(good_shard.begin(), body_end);
+        old_layout.erase(old_layout.begin() + 2 * wire::word_size, old_layout.begin() + 3 * wire::word_size);
+        QRestart::append_restart_checksums(comm, old_layout);
+        const auto baseline = s_recv.coupler->serialize_coupled_restart();
+        const auto expect_header_rejection = [&](std::span<const std::byte> payload, std::string_view reason)
+        {
+            try
+            {
+                s_recv.coupler->restore_coupled_restart(payload);
+                ADD_FAILURE() << "Accepted v14 shard with an invalid " << reason;
+            }
+            catch (const std::exception& error)
+            {
+                EXPECT_NE(std::string_view(error.what()).find(reason), std::string_view::npos);
+            }
+        };
+        expect_header_rejection(bad_magic, "restart magic");
+        expect_header_rejection(old_layout, "restart schema");
+        expect_same_wire_image(baseline, s_recv.coupler->serialize_coupled_restart());
     }
 
     // 4. Mismatched turbulence model, wall policy, vented escape, serializer ID, or throwing host restore.
@@ -918,17 +1114,176 @@ TEST_F(LowMachMultiphysicsQualificationTest, V14PortableRestartContinuationAndNe
         auto s_ser = CoupledSystem::create(make_vessel_mesh(), c_bad_ser);
         EXPECT_THROW(s_ser.coupler->restore_coupled_restart(good_shard), std::exception);
 
+        // Give the receiver a different accepted moving frame, fluid state and wall inventory.
         CoupledSetupConfig c_throw_host = base_cfg;
-        c_throw_host.throw_on_vessel_restore = true;
+        c_throw_host.vessel_restore_failure_rank = world_ranks() - 1;
         auto s_throw = CoupledSystem::create(make_vessel_mesh(), c_throw_host);
-        const double elev0 = s_throw.coupler->diagnostics().vented_surface->geometry_elevation;
-        const double wall0 = s_throw.participant->wall_temperature();
-        EXPECT_THROW(s_throw.coupler->restore_coupled_restart(good_shard), std::exception);
-        EXPECT_DOUBLE_EQ(s_throw.coupler->diagnostics().vented_surface->geometry_elevation, elev0);
-        EXPECT_DOUBLE_EQ(s_throw.participant->wall_temperature(), wall0);
-        // Subsequent advance succeeds normally after rolled-back failed restore!
-        EXPECT_NO_THROW((void) s_throw.coupler->advance(kDt));
+        (void) s_throw.coupler->advance(kDt);
+        (void) writer.coupler->advance(kDt);
+        const auto before = s_throw.coupler->serialize_coupled_restart();
+        const auto candidate = writer.coupler->serialize_coupled_restart();
+        const auto host_before = s_throw.participant->capture_state();
+        const auto epoch_before = s_throw.mesh->geometry_epoch();
+        EXPECT_NE(s_throw.coupler->diagnostics().vented_surface->geometry_elevation,
+            writer.coupler->diagnostics().vented_surface->geometry_elevation);
+        EXPECT_NE(s_throw.participant->wall_temperature(), writer.participant->wall_temperature());
+        EXPECT_THROW(s_throw.coupler->restore_coupled_restart(candidate), std::exception);
+
+        const auto observed = s_throw.participant->failing_restore_commits();
+        EXPECT_EQ(observed, world_rank() == *c_throw_host.vessel_restore_failure_rank
+                                ? std::optional<int>(writer.participant->commits())
+                                : std::nullopt);
+        EXPECT_EQ(s_throw.mesh->geometry_epoch(), epoch_before);
+        const auto host_after = s_throw.participant->capture_state();
+        EXPECT_EQ(dynamic_cast<const WallHeatParticipant::Saved&>(*host_before),
+            dynamic_cast<const WallHeatParticipant::Saved&>(*host_after));
+        expect_same_wire_image(before, s_throw.coupler->serialize_coupled_restart());
+
+        (void) s_throw.coupler->advance(kDt);
+        expect_same_wire_image(
+            canonical_v14_body(candidate), canonical_v14_body(s_throw.coupler->serialize_coupled_restart()));
     }
+}
+
+TEST_F(LowMachMultiphysicsQualificationTest, V14RejectsDifferentOpaquePhysicalProviders)
+{
+    CoupledSetupConfig cfg{};
+    cfg.turbulent_cp = kLiquidCp;
+    cfg.turbulent_cp_identity = "phase6-constant-cp";
+    cfg.caloric_domain_revision = 1;
+    auto writer = CoupledSystem::create(make_vessel_mesh(), cfg);
+    record_mpi_properties(*writer.mesh);
+    const auto shard = writer.coupler->serialize_coupled_restart();
+
+    auto matching = CoupledSystem::create(make_vessel_mesh(), cfg);
+    EXPECT_NO_THROW(matching.coupler->restore_coupled_restart(shard));
+
+    auto other_liquid = cfg;
+    other_liquid.liquid_density += 1.0;
+    other_liquid.liquid_identity = "phase6-denser-liquid";
+    auto other_cp = cfg;
+    other_cp.turbulent_cp = kLiquidCp + 1.0;
+    other_cp.turbulent_cp_identity = "phase6-higher-cp";
+    auto other_domain_revision = cfg;
+    ++other_domain_revision.caloric_domain_revision;
+    for (const auto* receiver_cfg : {&other_liquid, &other_cp, &other_domain_revision})
+    {
+        auto receiver = CoupledSystem::create(make_vessel_mesh(), *receiver_cfg);
+        const auto baseline = receiver.coupler->serialize_coupled_restart();
+        EXPECT_THROW(receiver.coupler->restore_coupled_restart(shard), std::exception);
+        EXPECT_EQ(receiver.coupler->serialize_coupled_restart(), baseline);
+    }
+}
+
+TEST_F(LowMachMultiphysicsQualificationTest, V14RejectsUnidentifiedOpaquePhysicalProviders)
+{
+    CoupledSetupConfig cfg{};
+    cfg.turbulent_cp = kLiquidCp;
+    cfg.turbulent_cp_identity = "phase6-constant-cp";
+    auto writer = CoupledSystem::create(make_vessel_mesh(), cfg);
+    record_mpi_properties(*writer.mesh);
+    const auto shard = writer.coupler->serialize_coupled_restart();
+
+    for (const auto missing : {&CoupledSetupConfig::liquid_identity, &CoupledSetupConfig::viscosity_identity,
+             &CoupledSetupConfig::turbulent_cp_identity})
+    {
+        auto unidentified = cfg;
+        (unidentified.*missing).clear();
+        auto receiver = CoupledSystem::create(make_vessel_mesh(), unidentified);
+        EXPECT_THROW((void) receiver.coupler->serialize_coupled_restart(), std::exception);
+        EXPECT_THROW(receiver.coupler->restore_coupled_restart(shard), std::exception);
+        EXPECT_EQ(receiver.flow->state().time, 0.0);
+        EXPECT_EQ(receiver.flow->state().revision, 0u);
+    }
+}
+
+TEST_F(LowMachMultiphysicsQualificationTest, V14RequiresRealizableSectionalStockAndMatchingDrift)
+{
+    namespace wire = coupled_restart_io;
+    CoupledSetupConfig cfg{};
+    cfg.beta_reduction_seed = true;
+    cfg.enable_source = false;
+    cfg.enable_turbulence = false;
+    cfg.eqmom_scheme = Scheme::KineticEuler;
+    cfg.slip_z = 0.25;
+    cfg.use_supplied_drift = true;
+    auto system = CoupledSystem::create(make_vessel_mesh(), cfg);
+    record_mpi_properties(*system.mesh);
+    const auto baseline = system.coupler->serialize_coupled_restart();
+    const auto epoch = system.mesh->geometry_epoch();
+
+    enum class Mutation
+    {
+        ReducibleShape,
+        WrongDrift,
+        MissingDriftWidth
+    };
+    for (const auto mutation : {Mutation::ReducibleShape, Mutation::WrongDrift, Mutation::MissingDriftWidth})
+    {
+        auto invalid = baseline;
+        auto body = std::span(invalid).first(invalid.size() - 2 * wire::word_size);
+        bool found = false;
+        if (world_rank() == 0 && !system.flow->state().cells.empty())
+        {
+            const auto& cell = system.flow->state().cells.front();
+            const auto& shape = cell.eqmom_shape[kGasPhase].value();
+            const auto& drift = cell.eqmom_kinetic_drift_momentum[kGasPhase].value();
+            constexpr auto reduction_seed = beta_reduction_seed_moments();
+            EqmomExpandedMoments raw{std::vector<double>(system.family->total_moment_width())};
+            std::ranges::copy(reduction_seed, raw.segment(*system.family, 0).begin());
+            const auto& moles = cell.phases[kGasPhase].moles;
+            const auto count = cell.phase_numbers[kGasPhase].value();
+            const auto unprojected = eqmom_pack_moments(*system.family, count, moles, raw);
+            const auto stored_raw = eqmom_unpack_moments(*system.family, count, moles, unprojected);
+            EXPECT_FALSE(invert_eqmom_moments(*system.family, stored_raw).valid());
+            EXPECT_NE(unprojected.extra_scalars, shape.extra_scalars);
+            EXPECT_GT(drift.z, 0.0);
+
+            const auto write_row = [](const EqmomCompactShapeState& compact, const Vector& momentum, std::size_t width)
+            {
+                wire::Writer row;
+                row.double_vector(compact.extra_scalars);
+                row.word(compact.omitted_count_segment);
+                row.word(compact.omitted_mass_moment_segment);
+                row.flag(true);
+                row.vector(momentum);
+                row.word(width);
+                return row.bytes;
+            };
+            const auto width = cell.eqmom_kinetic_drift_momentum.size();
+            const auto original_row = write_row(shape, drift, width);
+            const auto match = std::ranges::search(body, original_row);
+            found = !match.empty();
+            if (found)
+            {
+                const auto damaged_row = write_row(mutation == Mutation::ReducibleShape ? unprojected : shape,
+                    mutation == Mutation::WrongDrift ? drift * 2.0 : drift,
+                    mutation == Mutation::MissingDriftWidth ? 0 : width);
+                std::ranges::copy(damaged_row, match.begin());
+            }
+        }
+        ASSERT_EQ(total_sum(*system.mesh, static_cast<int>(found)), 1);
+        const auto local_checksum = wire::checksum(body);
+        wire::Writer checksums;
+        checksums.word(local_checksum);
+        checksums.word(total_sum(*system.mesh, local_checksum));
+        std::ranges::copy(checksums.bytes, invalid.begin() + body.size());
+
+        try
+        {
+            system.coupler->restore_coupled_restart(invalid);
+            ADD_FAILURE() << "Invalid EQMOM stock or drift was accepted.";
+        }
+        catch (const std::exception& error)
+        {
+            const char* reason = mutation == Mutation::ReducibleShape ? "not realizable" : "drift momentum";
+            EXPECT_NE(std::string_view(error.what()).find(world_rank() == 0 ? reason : "solver shard preflight"),
+                std::string_view::npos);
+        }
+        EXPECT_EQ(system.mesh->geometry_epoch(), epoch);
+        EXPECT_EQ(system.coupler->serialize_coupled_restart(), baseline);
+    }
+    EXPECT_NO_THROW(system.coupler->restore_coupled_restart(baseline));
 }
 
 TEST_F(LowMachMultiphysicsQualificationTest, V14NegativeEddyViscosityRejectsWithoutPublishing)
@@ -953,13 +1308,27 @@ TEST_F(LowMachMultiphysicsQualificationTest, V14NegativeEddyViscosityRejectsWith
     bool found = true;
     if (world_rank() == 0)
     {
+        wire::Reader envelope(body);
+        envelope.expect_word(wire::coupled_magic, "Wrong v14 qualification shard magic.");
+        envelope.expect_word(wire::coupled_version, "Wrong v14 qualification shard version.");
+        envelope.expect_word(wire::coupled_schema, "Wrong v14 qualification shard schema.");
+        (void) envelope.word(); // Capability flags.
+        (void) envelope.blob(); // Uniform configuration.
+        (void) envelope.word(); // Controller generation.
+        (void) envelope.blob(); // Controller diagnostics.
+        if (envelope.flag())
+            (void) envelope.blob(); // Vented surface and receiver.
+        if (envelope.flag())
+            (void) envelope.blob(); // External participant.
+        const auto archived_solver = envelope.blob();
+        auto solver = body.subspan(archived_solver.data() - body.data(), archived_solver.size());
         const auto& diag = *writer.flow->diagnostics().turbulence;
         const auto& cells = diag.cells;
         wire::Writer turbulence;
-        // The private accepted snapshot starts with the two epochs immediately before its field vectors.
-        // The diagnostic copy serializes additional scalars between the epochs and the vectors.
-        turbulence.word(diag.geometry_epoch);
-        turbulence.word(diag.wall_distance_epoch);
+        // The accepted snapshot has two normalized epochs before the vectors and SAS statistics after them.
+        // The diagnostic copy places its statistics before the vectors.
+        turbulence.word(0);
+        turbulence.word(0);
         turbulence.double_vector(cells.k);
         turbulence.double_vector(cells.omega);
         turbulence.double_vector(cells.nu_t);
@@ -967,10 +1336,20 @@ TEST_F(LowMachMultiphysicsQualificationTest, V14NegativeEddyViscosityRejectsWith
         turbulence.double_vector(cells.mu_t);
         turbulence.double_vector(cells.k_t);
         turbulence.double_vector(cells.wall_distance);
-        const auto match = std::ranges::search(body, turbulence.bytes);
-        found =
-            !cells.mu_t.empty() && !match.empty() &&
-            std::ranges::search(std::ranges::subrange(std::next(match.begin()), body.end()), turbulence.bytes).empty();
+        turbulence.double_vector(cells.sas_Q_applied);
+        turbulence.flag(diag.sas.valid);
+        turbulence.number(diag.sas.active_cell_fraction);
+        turbulence.number(diag.sas.cap_active_cell_fraction);
+        turbulence.number(diag.sas.min_source);
+        turbulence.number(diag.sas.max_source);
+        turbulence.number(diag.sas.volume_mean_source);
+        turbulence.number(diag.sas.volume_integrated_source);
+        turbulence.number(diag.sas.active_volume_fraction);
+        turbulence.number(diag.sas.cap_active_volume_fraction);
+        const auto match = std::ranges::search(solver, turbulence.bytes);
+        found = !cells.mu_t.empty() && !match.empty() &&
+                std::ranges::search(std::ranges::subrange(std::next(match.begin()), solver.end()), turbulence.bytes)
+                    .empty();
         if (found)
         {
             wire::Writer negative;
@@ -1005,49 +1384,80 @@ TEST_F(LowMachMultiphysicsQualificationTest, FreshProcessV14ContinuationMatchesU
     const char* write_prefix = std::getenv("SIMPLEFLUID_PHASE6_V14_WRITE");
     const char* read_prefix = std::getenv("SIMPLEFLUID_PHASE6_V14_READ");
 
-    CoupledSetupConfig cfg{};
-    cfg.eqmom_scheme = Scheme::RealizableLinearSSPRK2;
-    cfg.enable_turbulence = true;
-    cfg.turbulence_model = TurbulenceModelType::SSTKOmegaSAS;
-    cfg.sas_enabled = true;
-
-    auto sys = CoupledSystem::create(make_vessel_mesh(), cfg);
-    record_mpi_properties(*sys.mesh);
-    const auto& comm = *sys.mesh->owned_cell_map()->getComm();
-
-    if (read_prefix)
+    for (const bool kinetic_escape : {false, true})
     {
-        const auto saved = QRestart::read_restart(comm, read_prefix, ".v14.saved");
-        const auto expected_step2 = QRestart::read_restart(comm, read_prefix, ".v14.step2");
-
-        sys.coupler->restore_coupled_restart(saved);
-        const auto d2_read = sys.coupler->advance(kDt);
-        const auto actual_step2 = sys.coupler->serialize_coupled_restart();
-
-        // Compare restarted step-2 shard against reference step-2 shard on independent fresh reference restore.
-        auto ref = CoupledSystem::create(make_vessel_mesh(), cfg);
-        ref.coupler->restore_coupled_restart(expected_step2);
-        expect_exact_continuation_parity(ref, ref.coupler->diagnostics(), sys, d2_read);
-        (void) actual_step2;
-    }
-    else
-    {
-        (void) sys.coupler->advance(kDt);
-        const auto saved = sys.coupler->serialize_coupled_restart();
-        const auto d2_ref = sys.coupler->advance(kDt);
-        const auto step2_shard = sys.coupler->serialize_coupled_restart();
-
-        if (write_prefix)
+        SCOPED_TRACE(kinetic_escape ? "kinetic escape" : "SST-SAS");
+        CoupledSetupConfig cfg{};
+        if (kinetic_escape)
         {
-            QRestart::write_restart(comm, write_prefix, ".v14.saved", saved);
-            QRestart::write_restart(comm, write_prefix, ".v14.step2", step2_shard);
+            cfg.eqmom_scheme = Scheme::KineticEuler;
+            cfg.enable_turbulence = false;
+            cfg.escape_eqmom = true;
+            cfg.slip_z = 2.0;
+            cfg.seed_top_bubbles = true;
+        }
+        auto sys = CoupledSystem::create(make_vessel_mesh(), cfg);
+        record_mpi_properties(*sys.mesh);
+        const auto& comm = *sys.mesh->owned_cell_map()->getComm();
+        const char* saved_stage = kinetic_escape ? ".v14.kinetic.saved" : ".v14.saved";
+        const char* step2_stage = kinetic_escape ? ".v14.kinetic.step2" : ".v14.step2";
+
+        if (read_prefix)
+        {
+            const auto saved = QRestart::read_restart(comm, read_prefix, saved_stage);
+            const auto expected_step2 = QRestart::read_restart(comm, read_prefix, step2_stage);
+
+            sys.coupler->restore_coupled_restart(saved);
+            (void) sys.coupler->advance(kDt);
+            expect_same_wire_image(
+                canonical_v14_body(expected_step2), canonical_v14_body(sys.coupler->serialize_coupled_restart()));
         }
         else
         {
-            auto fresh = CoupledSystem::create(make_vessel_mesh(), cfg);
-            fresh.coupler->restore_coupled_restart(saved);
-            const auto d2_fresh = fresh.coupler->advance(kDt);
-            expect_exact_continuation_parity(sys, d2_ref, fresh, d2_fresh);
+            (void) sys.coupler->advance(kDt);
+            const auto saved = sys.coupler->serialize_coupled_restart();
+            const auto d2 = sys.coupler->advance(kDt);
+            const auto step2_shard = sys.coupler->serialize_coupled_restart();
+
+            if (kinetic_escape)
+            {
+                const auto& receiver = d2.vented_surface->receiver;
+                EXPECT_EQ(receiver.size(), 2);
+                if (receiver.size() > kGasPhase && receiver[kGasPhase])
+                    EXPECT_GT(receiver[kGasPhase]->count, 0.0);
+                else
+                    ADD_FAILURE() << "Kinetic restart fixture did not credit the receiver.";
+                const bool has_drift = std::ranges::any_of(sys.flow->state().cells,
+                    [](const auto& cell)
+                    {
+                        const auto& drift = cell.eqmom_kinetic_drift_momentum;
+                        return drift.size() > kGasPhase && drift[kGasPhase] && drift[kGasPhase]->z != 0.0;
+                    });
+                EXPECT_GT(total_sum(*sys.mesh, int(has_drift)), 0);
+            }
+            else
+            {
+                EXPECT_TRUE(d2.flow.turbulence && d2.flow.turbulence->sas.valid);
+                if (d2.flow.turbulence)
+                {
+                    EXPECT_EQ(d2.flow.turbulence->cells.wall_distance.size(), sys.mesh->num_owned_cells());
+                    EXPECT_EQ(d2.flow.turbulence->cells.sas_Q_applied.size(), sys.mesh->num_owned_cells());
+                }
+            }
+
+            if (write_prefix)
+            {
+                QRestart::write_restart(comm, write_prefix, saved_stage, saved);
+                QRestart::write_restart(comm, write_prefix, step2_stage, step2_shard);
+            }
+            else
+            {
+                auto fresh = CoupledSystem::create(make_vessel_mesh(), cfg);
+                fresh.coupler->restore_coupled_restart(saved);
+                (void) fresh.coupler->advance(kDt);
+                expect_same_wire_image(
+                    canonical_v14_body(step2_shard), canonical_v14_body(fresh.coupler->serialize_coupled_restart()));
+            }
         }
     }
 }

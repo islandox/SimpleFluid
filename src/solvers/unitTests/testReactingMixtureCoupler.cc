@@ -1,6 +1,9 @@
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
+#include "solvers/details/LowMachCoupledRestartIo.hh"
 #include "utils/testing_environment.hh"
+#include <Teuchos_CommHelpers.hpp>
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <gtest/gtest.h>
@@ -10,6 +13,7 @@
 namespace
 {
 namespace R = SimpleFluid::Reacting;
+namespace Wire = R::coupled_restart_io;
 using namespace SimpleFluid;
 using Solver = R::LowMachMixtureSolver;
 using Coupler = R::ReactingMixtureCoupler;
@@ -42,7 +46,8 @@ struct Fixture
     std::shared_ptr<const R::ReactionMechanism> mechanism;
     std::shared_ptr<Solver> flow;
     bool bins;
-    explicit Fixture(bool separate = false, bool named_bins = false, bool sensible = false, double heat_per_extent = 0.)
+    explicit Fixture(bool separate = false, bool named_bins = false, bool sensible = false, double heat_per_extent = 0.,
+        bool discrete_qbmm = false)
         : bins(named_bins)
     {
         const auto convention =
@@ -72,9 +77,27 @@ struct Fixture
         std::vector<std::shared_ptr<const R::MixtureThermodynamics>> phases{liquid, gas};
         if (bins)
             phases.push_back(gas);
+        controls.qbmm_eos_law_identities.resize(phases.size());
+        controls.qbmm_eos_law_identities[0] =
+            R::ThermalLawIdentity{"synthetic mixture liquid", 1, species->fingerprint()};
+        constexpr double mass_scale = .04;
+        if (discrete_qbmm)
+        {
+            controls.phase_roles = {{Solver::PhaseRole::BulkLiquid, "liquid"},
+                {Solver::PhaseRole::DispersedGas, "micro"}, {Solver::PhaseRole::DispersedGas, "large"}};
+            controls.qbmm_families = {nullptr,
+                std::make_shared<const R::QbmmPopulationSchema>(species, species->fingerprint(), "micro",
+                    controls.phase_roles[1], mass_scale,
+                    std::vector<R::QbmmMassFraction>{{donor, 0}, {liquid_product, 0}, {first_gas, 0}, {second_gas, 1}}),
+                nullptr};
+            controls.qbmm_model.family_transport = R::QbmmModelOptions::FamilyTransport::RealizableLinearSSPRK2;
+            controls.qbmm_model.linear_slope_limiter = R::QbmmModelOptions::LinearSlopeLimiter::TvdMc;
+        }
         flow = std::make_shared<Solver>(grid, phases, controls);
         Solver::State initial;
         initial.thermodynamic_pressure = 100000;
+        if (discrete_qbmm)
+            initial.qbmm_families = {std::nullopt, Solver::qbmm_family_stamp(*controls.qbmm_families[1]), std::nullopt};
         initial.cells.resize(grid->num_owned_cells());
         for (size_t c = 0; c < initial.cells.size(); ++c)
         {
@@ -89,6 +112,12 @@ struct Fixture
             initial.cells[c].phases.push_back({gas, {0, 0, 0, gas_amount}, 100000, gas_amount * 6000, 300});
             if (bins)
                 initial.cells[c].phases.push_back({gas, {0, 0, 0, gas_amount}, 100000, gas_amount * 6000, 300});
+            if (discrete_qbmm)
+            {
+                const double w = gas_amount / 5; // Two atoms at 1 and 3, with counts 2w and w.
+                initial.cells[c].phase_numbers = {std::nullopt, 3 * w, 2.0};
+                initial.cells[c].qbmm_shape = {std::nullopt, R::QbmmShapeState{11 * w, 29 * w}, std::nullopt};
+            }
         }
         flow->initialize(std::move(initial));
     }
@@ -152,6 +181,169 @@ void expect_state_equal(const Solver::State& a, const Solver::State& b)
             EXPECT_DOUBLE_EQ(a.cells[c].phases[p].absolute_pressure, b.cells[c].phases[p].absolute_pressure);
         }
     }
+}
+
+TEST(ReactingMixtureCouplerTest, V14RetainsDiscreteQbmmBalancesAndLegacyReexport)
+{
+    Fixture uninterrupted(false, true, false, 0.0, true);
+    Fixture resumed(false, true, false, 0.0, true);
+    Fixture legacy(false, true, false, 0.0, true);
+    const auto make_controller = [](const Fixture& f)
+    {
+        auto options = f.options();
+        options.mechanism = std::make_shared<const R::ReactionMechanism>(
+            f.species, std::vector<R::ReactionDefinition>{}, f.gas->energy_convention());
+        options.source = {};
+        return std::make_unique<Coupler>(f.flow, std::move(options));
+    };
+    auto writer = make_controller(uninterrupted);
+    auto reader = make_controller(resumed);
+    auto legacy_reader = make_controller(legacy);
+    (void) writer->advance(0.01);
+    const auto accepted = writer->qbmm_report();
+    ASSERT_EQ(accepted.receipt_history, Solver::QbmmReceiptHistory::Available);
+    ASSERT_TRUE(accepted.interval);
+    ASSERT_TRUE(accepted.balances);
+
+    reader->restore_coupled_restart(writer->serialize_coupled_restart());
+    const auto restored = reader->qbmm_report();
+    EXPECT_EQ(restored.provenance.origin, Solver::QbmmStateOrigin::PortableRestart);
+    EXPECT_EQ(restored.receipt_history, Solver::QbmmReceiptHistory::UnavailableAfterPortableRestart);
+    EXPECT_FALSE(restored.interval);
+    ASSERT_TRUE(restored.balances);
+    const auto& a = *accepted.balances;
+    const auto& b = *restored.balances;
+    EXPECT_EQ(b.material_basis, a.material_basis);
+    EXPECT_EQ(b.mass_defect_kg, a.mass_defect_kg);
+    EXPECT_EQ(b.internal_energy_defect_j, a.internal_energy_defect_j);
+    EXPECT_EQ(b.pressure_work_j, a.pressure_work_j);
+    EXPECT_EQ(b.energy_roundoff_bound_j, a.energy_roundoff_bound_j);
+    EXPECT_EQ(b.species_defects_mol, a.species_defects_mol);
+    EXPECT_EQ(b.external_species_moles, a.external_species_moles);
+    EXPECT_EQ(b.element_defects_mol, a.element_defects_mol);
+    expect_state_equal(resumed.flow->state(), uninterrupted.flow->state());
+
+    legacy_reader->restore_qbmm_restart(reader->serialize_qbmm_restart());
+    expect_state_equal(legacy.flow->state(), uninterrupted.flow->state());
+    EXPECT_EQ(legacy_reader->diagnostics().reaction_extents, writer->diagnostics().reaction_extents);
+    EXPECT_EQ(legacy_reader->diagnostics().population_number_changes, writer->diagnostics().population_number_changes);
+    (void) writer->advance(0.01);
+    (void) reader->advance(0.01);
+    expect_state_equal(resumed.flow->state(), uninterrupted.flow->state());
+    EXPECT_EQ(reader->qbmm_report().receipt_history, Solver::QbmmReceiptHistory::Available);
+}
+
+struct ArchivedPistonFrame
+{
+    double elevation, interval_start, interval_end, dt;
+    std::vector<double> old_volumes, new_volumes, sweeps;
+    std::size_t old_volumes_offset;
+};
+
+ArchivedPistonFrame read_ordinary_piston_frame(std::span<const std::byte> archive)
+{
+    Wire::Reader outer(archive.first(archive.size() - 2 * Wire::word_size));
+    outer.expect_word(Wire::coupled_magic, "Expected a coupled Low-Mach archive");
+    outer.expect_word(Wire::coupled_version, "Expected v14");
+    outer.expect_word(Wire::coupled_schema, "Expected the current v14 layout");
+    (void) outer.word(); // Capabilities.
+    (void) outer.blob(); // Configuration.
+    (void) outer.word(); // Controller generation.
+    (void) outer.blob(); // Controller diagnostics.
+    Wire::require(!outer.flag() && !outer.flag(), "Expected ordinary prescribed planar motion");
+    Wire::Reader r(outer.blob());
+    for (std::size_t i = 0; i < 7; ++i)
+        (void) r.word(); // Partition, geometry, time, revision, pressure and generations.
+    r.expect_word(0, "Expected an ordinary mixture frame");
+    for (int i = 0; i < 2; ++i)
+        if (r.flag())
+            (void) r.vector(); // Acceleration provenance.
+    for (int i = 0; i < 3; ++i)
+        (void) r.flag();
+    if (r.flag())
+        (void) r.word(); // QBMM controller signature.
+    Wire::require(r.flag(), "Expected retained planar motion");
+    ArchivedPistonFrame frame{};
+    frame.elevation = r.number();
+    frame.old_volumes_offset = r.remaining.data() - archive.data() + Wire::word_size;
+    frame.old_volumes = r.double_vector();
+    frame.new_volumes = r.double_vector();
+    frame.sweeps = r.double_vector();
+    frame.interval_start = r.number();
+    frame.interval_end = r.number();
+    frame.dt = r.number();
+    return frame;
+}
+
+TEST(ReactingMixtureCouplerTest, V14RetainsAndCertifiesUnforcedPrescribedPlanarMotion)
+{
+    Fixture uninterrupted;
+    Fixture resumed;
+    constexpr double dt = .125, expansion = 1.000125;
+    const auto make_controller = [&](const Fixture& f)
+    {
+        auto options = f.options();
+        options.source = {};
+        options.planar_motion =
+            std::make_shared<const R::MixturePlanarMotionProvider>(R::MixturePlanarMotionProvider{f.grid, {},
+                "ordinary prescribed piston", 1, [=](double time, double) { return time == 0.0 ? expansion : 1.0; }});
+        return std::make_unique<Coupler>(f.flow, std::move(options));
+    };
+    auto writer = make_controller(uninterrupted);
+    auto reader = make_controller(resumed);
+    (void) writer->advance(dt);
+    // A successful preview must preserve the accepted interval's swept rates.
+    const auto retained = writer->preview(dt);
+    auto archive = writer->serialize_coupled_restart();
+    const auto frame = read_ordinary_piston_frame(archive);
+    EXPECT_EQ(frame.elevation, expansion);
+    EXPECT_EQ(frame.interval_start, 1.0);
+    EXPECT_EQ(frame.interval_end, expansion);
+    EXPECT_EQ(frame.dt, dt);
+    ASSERT_EQ(frame.old_volumes.size(), uninterrupted.grid->num_local_cells());
+    ASSERT_EQ(frame.new_volumes.size(), frame.old_volumes.size());
+    for (std::size_t c = 0; c < frame.old_volumes.size(); ++c)
+    {
+        EXPECT_DOUBLE_EQ(frame.old_volumes[c], 0.5);
+        EXPECT_NEAR(frame.new_volumes[c], 0.5 * expansion, 1.0e-14);
+    }
+    ASSERT_EQ(frame.sweeps.size(), uninterrupted.grid->num_faces());
+    const auto check_frame = [&](const ArchivedPistonFrame& accepted)
+    {
+        EXPECT_EQ(accepted.old_volumes, frame.old_volumes);
+        EXPECT_EQ(accepted.new_volumes, frame.new_volumes);
+        EXPECT_EQ(accepted.sweeps, frame.sweeps);
+        EXPECT_EQ(accepted.interval_start, frame.interval_start);
+        EXPECT_EQ(accepted.interval_end, frame.interval_end);
+        EXPECT_EQ(accepted.dt, frame.dt);
+    };
+    reader->restore_coupled_restart(archive);
+    check_frame(read_ordinary_piston_frame(reader->serialize_coupled_restart()));
+    expect_state_equal(resumed.flow->state(), uninterrupted.flow->state());
+
+    auto invalid = archive;
+    const auto comm = resumed.grid->owned_cell_map()->getComm();
+    if (comm->getRank() == 0 && !frame.old_volumes.empty())
+    {
+        Wire::Writer altered;
+        altered.number(1.01 * frame.old_volumes.front());
+        std::ranges::copy(altered.bytes, invalid.begin() + frame.old_volumes_offset);
+    }
+    const auto body_size = invalid.size() - 2 * Wire::word_size;
+    const std::uint64_t local_checksum = Wire::checksum(std::span(invalid).first(body_size));
+    std::uint64_t image_checksum = 0;
+    Teuchos::reduceAll(*comm, Teuchos::REDUCE_SUM, 1, &local_checksum, &image_checksum);
+    Wire::Writer trailer;
+    trailer.word(local_checksum);
+    trailer.word(image_checksum);
+    std::ranges::copy(trailer.bytes, invalid.begin() + body_size);
+    const auto baseline = reader->serialize_coupled_restart();
+    EXPECT_THROW(reader->restore_coupled_restart(invalid), std::exception);
+    EXPECT_EQ(reader->serialize_coupled_restart(), baseline);
+
+    writer->commit(retained);
+    (void) reader->advance(dt);
+    expect_state_equal(resumed.flow->state(), uninterrupted.flow->state());
 }
 
 TEST(ReactingMixtureCouplerTest, SolutionReactionProducesBothGasesWithoutExternalHeatAndConservesPhysicalBudgets)

@@ -40,6 +40,8 @@ public:
         const LowMachMixtureSolver::PlanarMotion& motion, double dt,
         const std::function<LowMachMixtureSolver::Trial(double)>& stage_flow) const;
     [[nodiscard]] MixtureVentedSurfaceDiagnostics initial_diagnostics() const;
+    [[nodiscard]] static MixtureVentedSurfaceDiagnostics checkpoint_diagnostics(
+        const Checkpoint& checkpoint, int height_iterations, double geometry_elevation);
 
     [[nodiscard]] Checkpoint checkpoint() const;
     [[nodiscard]] Checkpoint prepare_commit(const Candidate& preview) const;
