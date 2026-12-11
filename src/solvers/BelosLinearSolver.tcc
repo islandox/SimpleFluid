@@ -5,6 +5,7 @@
 #pragma once
 
 #include "solvers/BelosLinearSolver.hh"
+#include "parallel/MapCompatibility.hh"
 #include "solvers/DICPreconditioner.hh"
 #include "solvers/ScaledLinearOperator.hh"
 #include "utils/details/Binary64Arithmetic.hh"
@@ -22,6 +23,7 @@
 #include <array>
 #include <chrono>
 #include <cmath>
+#include <exception>
 #include <limits>
 #include <ostream>
 #include <sstream>
@@ -1145,6 +1147,82 @@ BatchedPassResult<Pack> run_batched_bicgstab_pass(
     return out;
 }
 
+// Complete local validation and scratch allocation before checking rank agreement.
+// No caller may zero a column, invalidate a preconditioner or start Krylov until this returns.
+template<class Prepare>
+void prepare_collective_solve(const Teuchos::Comm<int>& comm, std::size_t columns, const MultiRhsSolveOptions& options,
+    bool zero_initial_guess, bool separate_preconditioner, Prepare prepare)
+{
+    if (comm.getSize() == 1)
+    {
+        prepare();
+        return;
+    }
+
+    std::vector<real_t> local, global;
+    std::exception_ptr error;
+    try
+    {
+        prepare();
+        const auto& solver = options.solver;
+        const auto floor = options.default_residual_scaling.rhs_norm_floor;
+        // Pair each finite control with its negative to obtain both extrema in one reduction.
+        // Integer controls are exactly representable in real_t.
+        const auto record = [&](real_t value)
+        {
+            local.push_back(value);
+            local.push_back(-value);
+        };
+        constexpr std::size_t header_size = 12, column_size = 4;
+        if (columns > (std::numeric_limits<int>::max() / 2 - header_size) / column_size)
+            throw std::invalid_argument("BelosLinearSolver column controls exceed the collective count range.");
+        local.reserve(2 * (header_size + column_size * columns));
+        record(solver.max_iterations);
+        record(solver.tolerance);
+        record(solver.absolute_tolerance);
+        record(floor);
+        record(static_cast<int>(solver.backend));
+        record(static_cast<int>(solver.preconditioner));
+        record(solver.reuse_preconditioner);
+        record(separate_preconditioner);
+        record(zero_initial_guess);
+        record(solver.max_batch_width);
+        record(static_cast<int>(solver.multi_rhs_policy));
+        record(!options.active_columns.empty());
+        for (std::size_t c = 0; c < columns; ++c)
+        {
+            const auto policy = options.column_policies.empty() ? ColumnResidualPolicy{} : options.column_policies[c];
+            record(options.active_columns.empty() || options.active_columns[c]);
+            record(policy.tolerance.value_or(solver.tolerance));
+            record(policy.absolute_tolerance.value_or(solver.absolute_tolerance));
+            record(policy.rhs_norm_floor.value_or(floor));
+        }
+        global.resize(local.size());
+    }
+    catch (...)
+    {
+        error = std::current_exception();
+    }
+
+    // Each column contributes the same number of entries. Zero indicates a local failure.
+    const int count = error ? 0 : static_cast<int>(local.size());
+    const std::array<int, 2> size_bounds{count, -count};
+    std::array<int, 2> agreed{};
+    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 2, size_bounds.data(), agreed.data());
+    if (error)
+        std::rethrow_exception(error);
+    if (agreed[1] == 0)
+        throw std::invalid_argument("BelosLinearSolver input validation failed on another rank.");
+    if (agreed[0] != -agreed[1])
+        throw std::invalid_argument("BelosLinearSolver requires the same RHS count on every rank.");
+
+    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, count, local.data(), global.data());
+    for (std::size_t i = 0; i < global.size(); i += 2)
+        if (global[i] != -global[i + 1])
+            throw std::invalid_argument(
+                "BelosLinearSolver requires matching solve controls, masks and column residual policies across ranks.");
+}
+
 } // namespace
 
 /**
@@ -1188,108 +1266,56 @@ LinearSolveStatistics BelosLinearSolver<Pack>::solve_multi_rhs_impl(
         bool zero_initial_guess,
         const Teuchos::RCP<const matrix_type>& preconditioning_matrix)
 {
-    validate_options(options.solver);
-    validate_residual_scaling(options.default_residual_scaling);
-    if (matrix.is_null())
-    {
-        throw std::invalid_argument(
-            "BelosLinearSolver requires a non-null operator.");
-    }
-    const std::size_t num_cols = rhs.getNumVectors();
-    if (num_cols == 0)
-    {
-        throw std::invalid_argument(
-            "BelosLinearSolver requires at least one RHS column.");
-    }
-    if (num_cols != solution.getNumVectors()
-        || !matrix->getDomainMap()->isSameAs(*solution.getMap())
-        || !matrix->getRangeMap()->isSameAs(*rhs.getMap()))
-    {
-        throw std::invalid_argument(
-            "BelosLinearSolver requires matching operator maps and RHS/solution vector counts.");
-    }
-    if (!preconditioning_matrix.is_null()
-        && options.solver.preconditioner != LinearPreconditioner::None
-        && (!preconditioning_matrix->getDomainMap()->isSameAs(*matrix->getDomainMap())
-            || !preconditioning_matrix->getRangeMap()->isSameAs(*matrix->getRangeMap())
-            || !preconditioning_matrix->getDomainMap()->isSameAs(*solution.getMap())
-            || !preconditioning_matrix->getRangeMap()->isSameAs(*rhs.getMap())))
-    {
-        throw std::invalid_argument(
-            "BelosLinearSolver requires matching operator, preconditioning matrix, and vector maps.");
-    }
-    if (!options.column_policies.empty() && options.column_policies.size() != num_cols)
-    {
-        throw std::invalid_argument(
-            "BelosLinearSolver requires column_policies to be empty or match RHS column count.");
-    }
-    for (const auto& policy : options.column_policies)
-    {
-        if (policy.tolerance.has_value()
-            && (!std::isfinite(*policy.tolerance) || *policy.tolerance <= real_t{}))
-        {
-            throw std::invalid_argument(
-                "BelosLinearSolver requires positive finite per-column tolerance.");
-        }
-        if (policy.absolute_tolerance.has_value()
-            && (!std::isfinite(*policy.absolute_tolerance) || *policy.absolute_tolerance < real_t{}))
-        {
-            throw std::invalid_argument(
-                "BelosLinearSolver requires non-negative finite per-column absolute tolerance.");
-        }
-        if (policy.rhs_norm_floor.has_value()
-            && (!std::isfinite(*policy.rhs_norm_floor) || *policy.rhs_norm_floor < real_t{}))
-        {
-            throw std::invalid_argument(
-                "BelosLinearSolver requires non-negative finite per-column RHS norm floor.");
-        }
-    }
-
     const auto comm = rhs.getMap()->getComm();
-    const int has_mask = options.active_columns.empty() ? 0 : 1;
-    std::vector<int> local_mask_state(num_cols + 4, 0);
-    local_mask_state[0] = has_mask;
-    local_mask_state[1] = static_cast<int>(options.active_columns.size());
-    local_mask_state[2] = options.solver.max_batch_width;
-    local_mask_state[3] = static_cast<int>(options.solver.multi_rhs_policy);
-    if (has_mask != 0)
-    {
-        if (options.active_columns.size() != num_cols)
-        {
-            local_mask_state[0] = 2;
-        }
-        else
-        {
-            for (std::size_t c = 0; c < num_cols; ++c)
-            {
-                local_mask_state[4 + c] = options.active_columns[c] ? 1 : 0;
-            }
-        }
-    }
-    if (comm->getSize() > 1)
-    {
-        std::vector<int> min_state(local_mask_state.size(), 0);
-        std::vector<int> max_state(local_mask_state.size(), 0);
-        Teuchos::reduceAll(*comm, Teuchos::REDUCE_MIN,
-            static_cast<int>(local_mask_state.size()), local_mask_state.data(), min_state.data());
-        Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX,
-            static_cast<int>(local_mask_state.size()), local_mask_state.data(), max_state.data());
-        if (max_state[0] == 2 || min_state != max_state)
-        {
-            throw std::invalid_argument(
-                "BelosLinearSolver requires every rank to supply the exact same "
-                "active_columns mask, max_batch_width, and multi_rhs_policy.");
-        }
-    }
-    else if (local_mask_state[0] == 2)
-    {
-        throw std::invalid_argument(
-            "BelosLinearSolver requires active_columns to be empty or match RHS column count.");
-    }
-
+    const std::size_t num_cols = rhs.getNumVectors();
+    const auto& controls = options.solver;
+    const bool separate_preconditioner =
+        !preconditioning_matrix.is_null() && controls.preconditioner != LinearPreconditioner::None;
     std::vector<std::size_t> active_indices;
-    active_indices.reserve(num_cols);
-    std::vector<ColumnLinearSolveStatistics> all_column_stats(num_cols);
+    std::vector<ColumnLinearSolveStatistics> all_column_stats;
+    const auto prepare = [&]
+    {
+        validate_options(controls);
+        validate_residual_scaling(options.default_residual_scaling);
+        if (matrix.is_null())
+            throw std::invalid_argument("BelosLinearSolver requires a non-null operator.");
+        if (num_cols == 0)
+            throw std::invalid_argument("BelosLinearSolver requires at least one RHS column.");
+        // Map::isSameAs can communicate, even when a peer has already found a local error.
+        const auto domain = matrix->getDomainMap();
+        const auto range = matrix->getRangeMap();
+        if (num_cols != solution.getNumVectors() || !detail::locally_same_maps(domain, solution.getMap()) ||
+            !detail::locally_same_maps(range, rhs.getMap()))
+            throw std::invalid_argument(
+                "BelosLinearSolver requires matching operator maps and RHS/solution vector counts.");
+        if (separate_preconditioner &&
+            (!detail::locally_same_maps(preconditioning_matrix->getDomainMap(), domain) ||
+                !detail::locally_same_maps(preconditioning_matrix->getRangeMap(), range)))
+            throw std::invalid_argument("BelosLinearSolver requires matching operator and preconditioning maps.");
+        if (!options.active_columns.empty() && options.active_columns.size() != num_cols)
+            throw std::invalid_argument(
+                "BelosLinearSolver requires active_columns to be empty or match RHS column count.");
+        if (!options.column_policies.empty() && options.column_policies.size() != num_cols)
+            throw std::invalid_argument(
+                "BelosLinearSolver requires column_policies to be empty or match RHS column count.");
+        for (const auto& policy : options.column_policies)
+        {
+            if (policy.tolerance && (!std::isfinite(*policy.tolerance) || *policy.tolerance <= real_t{}))
+                throw std::invalid_argument("BelosLinearSolver requires positive finite per-column tolerance.");
+            if (policy.absolute_tolerance &&
+                (!std::isfinite(*policy.absolute_tolerance) || *policy.absolute_tolerance < real_t{}))
+                throw std::invalid_argument(
+                    "BelosLinearSolver requires non-negative finite per-column absolute tolerance.");
+            if (policy.rhs_norm_floor && (!std::isfinite(*policy.rhs_norm_floor) || *policy.rhs_norm_floor < real_t{}))
+                throw std::invalid_argument(
+                    "BelosLinearSolver requires non-negative finite per-column RHS norm floor.");
+        }
+
+        active_indices.reserve(num_cols);
+        all_column_stats.resize(num_cols);
+    };
+    prepare_collective_solve(*comm, num_cols, options, zero_initial_guess, separate_preconditioner, prepare);
+
     for (std::size_t c = 0; c < num_cols; ++c)
     {
         const bool active = options.active_columns.empty() || options.active_columns[c];
