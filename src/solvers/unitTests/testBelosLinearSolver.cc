@@ -3185,6 +3185,90 @@ TEST(BelosLinearSolverTest, GmresAsymmetricGapAccountingMatchesScalarColumns)
     EXPECT_EQ(batched.column_statistics[1].iterations, 6);
 }
 
+TEST(BelosLinearSolverTest, CollectiveSolvePreflightPreservesSolutionOnDisagreement)
+{
+    const auto comm = Tpetra::getDefaultComm();
+    const auto matrix = distributed_diagonal_matrix(comm, {4.0});
+    const auto map = matrix->getRowMap();
+    const bool owner = map->getLocalNumElements() != 0;
+    Pack::multi_vector_type rhs(map, 2), solution(map, 2);
+    rhs.putScalar(1.0);
+    solution.putScalar(7.0);
+    SimpleFluid::BelosLinearSolver<Pack> solver;
+    SimpleFluid::MultiRhsSolveOptions options;
+    options.active_columns = {true, false};
+    options.column_policies.resize(2);
+    const auto reject = [&](const SimpleFluid::MultiRhsSolveOptions& invalid)
+    {
+        EXPECT_THROW(solver.solve_multi_rhs_from_zero_with_statistics(matrix, rhs, solution, invalid),
+            std::invalid_argument);
+        for (std::size_t c = 0; c < 2; ++c)
+            for (const double value : solution.getData(c))
+                EXPECT_DOUBLE_EQ(value, 7.0);
+    };
+
+    auto invalid = options;
+    if (owner)
+        invalid.column_policies[0].absolute_tolerance = std::numeric_limits<double>::quiet_NaN();
+    reject(invalid);
+    invalid = options;
+    if (owner)
+        invalid.column_policies.pop_back();
+    reject(invalid);
+
+    if (comm->getSize() > 1)
+    {
+        // The global norm is one. A local shortcut on the populated rank would
+        // leave the empty ranks in Krylov and overwrite both solution columns.
+        invalid = options;
+        invalid.column_policies[0].absolute_tolerance = owner ? 2.0 : 0.5;
+        reject(invalid);
+        invalid = options;
+        if (!owner)
+            invalid.column_policies[0].rhs_norm_floor = 1.0;
+        reject(invalid);
+        invalid = options;
+        if (owner)
+            invalid.column_policies[0].tolerance = 1.0e-4;
+        reject(invalid);
+        invalid = options;
+        if (owner)
+            invalid.solver.backend = SimpleFluid::LinearSolverBackend::Cg;
+        reject(invalid);
+        invalid = options;
+        if (!owner)
+            invalid.solver.max_iterations = 0;
+        reject(invalid);
+        invalid = options;
+        if (owner)
+            invalid.default_residual_scaling.rhs_norm_floor = 0.5;
+        reject(invalid);
+        invalid = options;
+        if (!owner)
+            invalid.solver.absolute_tolerance = 2.0;
+        reject(invalid);
+
+        const Teuchos::RCP<const Pack::operator_type> op = owner ? matrix : Teuchos::null;
+        EXPECT_THROW(solver.solve_with_statistics(op, rhs, solution), std::invalid_argument);
+
+        // Both local shapes are valid, but a count-dependent reduction would disagree.
+        const std::size_t width = owner ? 2 : 1;
+        Pack::multi_vector_type other_rhs(map, width), other_solution(map, width);
+        EXPECT_THROW(solver.solve_from_zero_with_statistics(matrix, other_rhs, other_solution), std::invalid_argument);
+    }
+
+    // An explicit default and an omitted override describe the same bound.
+    if (owner)
+        options.column_policies[0].absolute_tolerance = options.solver.absolute_tolerance;
+    const auto result = solver.solve_multi_rhs_from_zero_with_statistics(matrix, rhs, solution, options);
+    EXPECT_TRUE(result.converged);
+    if (owner)
+    {
+        EXPECT_NEAR(solution.getData(0)[0], 0.25, 1.0e-12);
+        EXPECT_DOUBLE_EQ(solution.getData(1)[0], 0.0);
+    }
+}
+
 /** @brief Recorder mapping remains valid when a rank owns no cells. */
 TEST(BelosLinearSolverTest, GmresColumnIterationsOnEmptyRank)
 {

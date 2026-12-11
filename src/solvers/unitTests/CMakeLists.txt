@@ -822,6 +822,14 @@ simplefluid_add_mpi_test(
     TIMEOUT 120)
 
 simplefluid_add_mpi_test(
+    NAME BelosSolvePreflight_2procs
+    TARGET testBelosLinearSolver
+    PROCS 2
+    ARGS "--gtest_filter=BelosLinearSolverTest.CollectiveSolvePreflightPreservesSolutionOnDisagreement"
+    LABELS "mpi;linear_solver;multi_rhs;empty_rank"
+    TIMEOUT 60)
+
+simplefluid_add_mpi_test(
     NAME BelosMultiRhs_2procs
     TARGET testBelosLinearSolver
     PROCS 2
