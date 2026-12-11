@@ -53,6 +53,14 @@ through the solver API. See [solver phase timings](solver_timings.md) for
 
 ## Distributed input validation
 
+Call `BelosLinearSolver` on every rank of the right-hand-side communicator,
+including ranks with no rows. The solve checks the local maps, vector widths
+and option validity collectively before comparing column controls. Ranks must
+agree on the column count, initial-guess mode, backend, preconditioning and
+reuse choices, iteration budget, batching policy, active mask, default residual
+bounds and effective per-column bounds. An invalid input or disagreement at
+this stage leaves the solution unchanged, including inactive columns.
+
 `steady_residual_report` checks each rank's volumes and optional exclusion mask
 against its owned rows. Equivalent maps on congruent communicators are valid.
 A wrong local extent or map on any rank rejects the report before import.
