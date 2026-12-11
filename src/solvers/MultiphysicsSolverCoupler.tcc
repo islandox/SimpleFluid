@@ -428,8 +428,7 @@ template<TpetraTypePack Pack>
 auto MultiphysicsSolverCoupler<Pack>::add_temperature_source(std::string name, scalar_type initial_power_density)
     -> volumetric_source_type&
 {
-    d_solver->d_physical_model_enabled = true;
-    return d_solver->stored_temperature_sources().add(std::move(name), initial_power_density);
+    return d_solver->add_temperature_source(std::move(name), initial_power_density);
 }
 
 /**
@@ -442,13 +441,17 @@ auto MultiphysicsSolverCoupler<Pack>::add_temperature_source(std::string name, s
 template<TpetraTypePack Pack>
 auto MultiphysicsSolverCoupler<Pack>::add_prescribed_heat_source() -> prescribed_heat_source_type&
 {
-    if (d_prescribed_heat_source)
-    {
-        throw std::invalid_argument("BoussinesqSolver already has a prescribed_heat power source.");
-    }
-    d_solver->d_physical_model_enabled = true;
+    collective_detail::collective_local_validation(*d_solver->d_mesh, "Prescribed heat source registration",
+        [&]
+        {
+            if (d_prescribed_heat_source)
+            {
+                throw std::invalid_argument("BoussinesqSolver already has a prescribed_heat power source.");
+            }
+        });
     d_prescribed_heat_source =
         std::make_unique<prescribed_heat_source_type>(d_solver->d_mesh, d_solver->stored_temperature_sources());
+    d_solver->d_physical_model_enabled = true;
     return *d_prescribed_heat_source;
 }
 

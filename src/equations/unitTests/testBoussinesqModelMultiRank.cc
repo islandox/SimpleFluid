@@ -61,6 +61,89 @@ SimpleFluid::MaterialPropertyFields<Pack> make_material(
     return {std::move(mesh), options, time_options};
 }
 
+TEST(BoussinesqModelMultiRankTest, SourceRegistrationRejectsOnEmptyOwnersAndCanRetry)
+{
+    SKIP_SINGLE_RANK(SourceRegistrationRejectsOnEmptyOwnersAndCanRetry);
+    using namespace SimpleFluid;
+    auto geometry = std::make_shared<Mesh::Cartesian>(Vec3D<ArrReal>{{{0, 1}, {0, 1}, {0, 1}}});
+    const auto mesh = std::make_shared<Mesh>(geometry, Mesh::DistributionOptions{.allow_empty_partitions = true});
+    const auto comm = mesh->owned_cell_map()->getComm();
+    const int local_empty = mesh->num_owned_cells() == 0;
+    int empty = 0;
+    Teuchos::reduceAll(*comm, Teuchos::REDUCE_SUM, 1, &local_empty, &empty);
+    ASSERT_EQ(empty, comm->getSize() - 1);
+
+    TemperatureSourceRegistry<Pack> registry(mesh);
+    auto& existing = registry.add("existing", 2.0);
+    const auto nan = std::numeric_limits<double>::quiet_NaN();
+    EXPECT_THROW(registry.add("heat", nan), std::invalid_argument);
+    EXPECT_EQ(registry.find("heat"), nullptr);
+    EXPECT_ANY_THROW(registry.add("heat", local_empty ? nan : 3.0));
+    EXPECT_EQ(registry.find("heat"), nullptr);
+    EXPECT_ANY_THROW(registry.add(local_empty ? "existing" : "heat", 3.0));
+    EXPECT_EQ(registry.find("heat"), nullptr);
+    EXPECT_EQ(registry.entries().size(), 1U);
+    EXPECT_EQ(registry.find("existing"), &existing);
+
+    auto& heat = registry.add("heat", 3.0);
+    EXPECT_EQ(registry.find("heat"), &heat);
+    EXPECT_EQ(heat.field().num_owned_cells(), mesh->num_owned_cells());
+    if (!local_empty)
+    {
+        EXPECT_DOUBLE_EQ(heat.field().value(0), 3.0);
+        EXPECT_DOUBLE_EQ(registry.total_power_density(0), 5.0);
+    }
+}
+
+TEST(BoussinesqModelMultiRankTest, ConfiguredSourceRegistrationValidatesOnEveryRank)
+{
+    SKIP_SINGLE_RANK(ConfiguredSourceRegistrationValidatesOnEveryRank);
+    using namespace SimpleFluid;
+    const auto mesh = make_distributed_mesh();
+    const auto rank = mesh->owned_cell_map()->getComm()->getRank();
+    const TimeStepperOptions time;
+    auto options = BoussinesqModelOptions::legacy_defaults(time);
+    options.temperature_source_names = {"heat"};
+    options.temperature_source_power_densities = {rank == 0 ? std::numeric_limits<double>::quiet_NaN() : 3.0};
+    EXPECT_ANY_THROW((Solver{mesh, {}, time, {}, options}));
+
+    options.temperature_source_power_densities = {3.0};
+    if (rank == 0)
+    {
+        options.temperature_source_names.clear();
+        options.temperature_source_power_densities.clear();
+    }
+    EXPECT_THROW((Solver{mesh, {}, time, {}, options}), std::invalid_argument);
+
+    options.temperature_source_names = {"heat"};
+    options.temperature_source_power_densities = {3.0};
+    const Solver solver(mesh, {}, time, {}, options);
+    const auto* heat = solver.find_temperature_source("heat");
+    ASSERT_NE(heat, nullptr);
+    EXPECT_DOUBLE_EQ(heat->field().value(0), 3.0);
+}
+
+TEST(BoussinesqModelMultiRankTest, RejectedSourceRegistrationLeavesLegacyTransportActive)
+{
+    using namespace SimpleFluid;
+    const auto mesh = make_distributed_mesh();
+    const auto solver = std::make_shared<Solver>(mesh, BoundaryConditionSet{});
+    Coupler coupling(solver);
+    solver->temperature().put_scalar(300.0);
+    const auto nan = std::numeric_limits<double>::quiet_NaN();
+
+    EXPECT_THROW(solver->add_temperature_source("heat", nan), std::invalid_argument);
+    EXPECT_EQ(solver->find_temperature_source("heat"), nullptr);
+    EXPECT_EQ(solver->evaluate_diagnostics().temperature_residual_units, "K/s");
+    EXPECT_THROW(coupling.add_temperature_source("heat", nan), std::invalid_argument);
+    EXPECT_EQ(coupling.find_temperature_source("heat"), nullptr);
+    EXPECT_EQ(solver->evaluate_diagnostics().temperature_residual_units, "K/s");
+
+    auto& heat = coupling.add_temperature_source("heat", 3.0);
+    EXPECT_EQ(solver->find_temperature_source("heat"), &heat);
+    EXPECT_EQ(solver->evaluate_diagnostics().temperature_residual_units, "W/m^3");
+}
+
 /** @brief Verifies a rank-local initializer failure is reduced before import. */
 TEST(BoussinesqModelMultiRankTest, RankLocalInitializerFailureThrowsCoherently)
 {

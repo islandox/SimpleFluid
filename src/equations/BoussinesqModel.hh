@@ -427,24 +427,10 @@ public:
         }
     }
 
-    /** @note Invoke source-registry mutations consistently on every mesh rank. */
+    /** @note Invoke collectively on every mesh rank. */
     source_type& add(std::string name, scalar_type initial_value = {})
     {
-        if (is_reserved_name(name))
-        {
-            throw std::invalid_argument(
-                "Temperature source name '" + name + "' collides with a solution or material field.");
-        }
-        if (d_sources.contains(name))
-        {
-            throw std::invalid_argument("Temperature source '" + name + "' already exists.");
-        }
-
-        auto source = std::make_unique<source_type>(d_mesh, name, initial_value);
-        auto [iter, inserted] = d_sources.emplace(std::move(name), std::move(source));
-        (void) inserted;
-        d_schema_dirty = true;
-        return *iter->second;
+        return add_source(std::move(name), initial_value, false);
     }
 
     /** @note Invoke source-registry mutations consistently on every mesh rank. */
@@ -546,14 +532,33 @@ private:
 
     source_type& add_reserved(std::string name, scalar_type initial_value = {})
     {
-        if (!is_reserved_name(name))
-        {
-            throw std::invalid_argument("Specialized temperature source name '" + name + "' is not reserved.");
-        }
-        if (d_sources.contains(name))
-        {
-            throw std::invalid_argument("Temperature source '" + name + "' already exists.");
-        }
+        return add_source(std::move(name), initial_value, true);
+    }
+
+    source_type& add_source(std::string name, scalar_type initial_value, bool reserved)
+    {
+        collective_detail::collective_local_validation(*d_mesh, "Temperature source registration",
+            [&]
+            {
+                if (name.empty())
+                {
+                    throw std::invalid_argument("VolumetricScalarSource requires a non-empty name.");
+                }
+                if (is_reserved_name(name) != reserved)
+                {
+                    throw std::invalid_argument(reserved
+                        ? "Specialized temperature source name '" + name + "' is not reserved."
+                        : "Temperature source name '" + name + "' collides with a solution or material field.");
+                }
+                if (d_sources.contains(name))
+                {
+                    throw std::invalid_argument("Temperature source '" + name + "' already exists.");
+                }
+                if (!std::isfinite(initial_value))
+                {
+                    throw std::invalid_argument("Temperature source '" + name + "' contains a non-finite value.");
+                }
+            });
 
         auto source = std::make_unique<source_type>(d_mesh, name, initial_value);
         auto [iter, inserted] = d_sources.emplace(std::move(name), std::move(source));
