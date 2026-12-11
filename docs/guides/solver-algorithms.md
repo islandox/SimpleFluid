@@ -65,6 +65,11 @@ this stage leaves the solution unchanged, including inactive columns.
 against its owned rows. Equivalent maps on congruent communicators are valid.
 A wrong local extent or map on any rank rejects the report before import.
 
+Register Boussinesq heat sources collectively, with consistent names and a
+finite initial power density on every rank, including empty owners. Rejected
+inputs leave the registry unchanged. The solver and coupler enable physical
+transport after a successful `add_temperature_source` call.
+
 ## Corrected pressure projection
 
 `PressureProjectionEquation` supplies the pressure boundaries, continuity

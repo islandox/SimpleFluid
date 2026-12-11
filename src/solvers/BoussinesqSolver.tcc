@@ -111,7 +111,10 @@ BoussinesqSolver<Pack>::BoussinesqSolver(SP<const MeshHandle<Pack>> mesh, Bounda
       d_temperature_driver(d_mesh), d_model_options(std::move(model_options)),
       d_physical_model_enabled(physical_model_enabled)
 {
-    detail::validate_model_options(d_model_options, d_problem.time_options());
+    collective_detail::collective_local_validation(*d_mesh, "Boussinesq model options",
+        [&] { detail::validate_model_options(d_model_options, d_problem.time_options()); });
+    collective_detail::require_uniform_value(
+        *d_mesh, d_model_options.temperature_source_names.size(), "Configured temperature source count");
 
     d_problem.add_field(ScalarCellFieldDescriptor<Pack>("temperature"));
 
@@ -358,8 +361,9 @@ template<TpetraTypePack Pack>
 auto BoussinesqSolver<Pack>::add_temperature_source(std::string name, scalar_type initial_power_density)
     -> volumetric_source_type&
 {
+    auto& source = stored_temperature_sources().add(std::move(name), initial_power_density);
     d_physical_model_enabled = true;
-    return stored_temperature_sources().add(std::move(name), initial_power_density);
+    return source;
 }
 
 /**
