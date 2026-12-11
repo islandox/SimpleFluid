@@ -2,6 +2,7 @@
 
 #include "materials/MixtureThermodynamics.hh"
 #include "utils/details/Binary64Arithmetic.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -19,11 +20,6 @@ real_t finite_moist_air_value(real_t value)
     return value;
 }
 
-void require(bool valid, const char* message)
-{
-    if (!valid)
-        throw std::invalid_argument(message);
-}
 } // namespace
 
 real_t moist_air_vapor_enthalpy(

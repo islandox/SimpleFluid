@@ -3,6 +3,7 @@
 #include "MoM/QbmmCapillaryThermodynamics.hh"
 #include "equations/ReactingGasProperties.hh"
 #include "utils/details/Binary64Arithmetic.hh"
+#include "utils/Require.hh"
 
 #include <array>
 #include <cmath>
@@ -18,11 +19,6 @@ namespace
 namespace binary64 = SimpleFluid::detail::binary64;
 constexpr double pi = std::numbers::pi;
 
-void require(bool condition, const char* message)
-{
-    if (!condition)
-        throw std::invalid_argument(message);
-}
 
 bool positive(double value)
 {

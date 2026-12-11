@@ -7,6 +7,7 @@
 #include "solvers/details/LowMachRawSpeciesInventory.hh"
 #include "solvers/details/LowMachSourceStage.hh"
 #include "utils/details/Binary64Arithmetic.hh"
+#include "utils/Require.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <Teuchos_OrdinalTraits.hpp>
 #include <Tpetra_MultiVector.hpp>
@@ -28,11 +29,6 @@ using detail::binary64::append_product;
 using detail::binary64::product;
 using detail::binary64::product_terms;
 using MV = Pack::multi_vector_type;
-void require(bool valid, const char* message)
-{
-    if (!valid)
-        throw std::invalid_argument(message);
-}
 double narrow(double value)
 {
     require(std::isfinite(value), "Face transport amount/energy is not finitely representable without underflow.");

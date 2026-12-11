@@ -6,6 +6,7 @@
 
 #include "materials/GasInventoryProperties.hh"
 #include "utils/details/Binary64Arithmetic.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -17,11 +18,6 @@ namespace SimpleFluid::detail::closed_mixture_headspace
 {
 namespace
 {
-void require(bool valid, const char* message)
-{
-    if (!valid)
-        throw std::invalid_argument(message);
-}
 bool close(double a, double b, double tolerance)
 {
     return detail::binary64::close(a, b, tolerance);

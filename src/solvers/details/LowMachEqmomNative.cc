@@ -11,6 +11,7 @@
 #include "solvers/details/LowMachEqmomNativeSources.hh"
 #include "solvers/details/LowMachEqmomTransport.hh"
 #include "solvers/details/LowMachSourceStage.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -26,11 +27,6 @@ using collective_detail::collective_local_validation;
 using collective_detail::require_uniform_value;
 using Sum = detail::CompensatedSum<double>;
 
-void require(bool valid, const char* diagnostic)
-{
-    if (!valid)
-        throw std::invalid_argument(diagnostic);
-}
 
 EqmomSolverBinding binding(const Flow::Options& options, size_t a, std::shared_ptr<const MixtureThermodynamics> eos)
 {

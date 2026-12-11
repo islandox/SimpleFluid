@@ -10,6 +10,7 @@
 #include "solvers/details/LowMachVentedSurface.hh"
 #include "utils/CompensatedSum.hh"
 #include "utils/details/Binary64Arithmetic.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <array>
@@ -28,11 +29,6 @@ using Sum = detail::CompensatedSum<double>;
 using Receipt = Solver::EqmomEscapeReceipt;
 using collective_detail::collective_local_validation;
 
-void require(bool condition, const char* message)
-{
-    if (!condition)
-        throw std::invalid_argument(message);
-}
 
 bool nonnegative(double value)
 {

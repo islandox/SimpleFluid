@@ -1,6 +1,7 @@
 #include "solvers/details/LowMachEqmomState.hh"
 
 #include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
+#include "utils/Require.hh"
 
 namespace SimpleFluid::Reacting::eqmom_transport_detail
 {
@@ -8,11 +9,6 @@ namespace
 {
 using Sum = SimpleFluid::detail::CompensatedSum<double>;
 
-void require(bool valid, const char* diagnostic)
-{
-    if (!valid)
-        throw std::invalid_argument(diagnostic);
-}
 } // namespace
 
 EqmomMassCertificate certify_eqmom_mass(const EqmomPopulationSchema& schema, std::span<const double> species,

@@ -9,6 +9,7 @@
 #include "geometry/GeometryExecutionGuard.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 #include "utils/CompensatedSum.hh"
+#include "utils/Require.hh"
 
 #include <Teuchos_CommHelpers.hpp>
 
@@ -44,11 +45,7 @@ inline constexpr std::uint64_t fnv_prime = 1099511628211ULL;
 static_assert(std::numeric_limits<unsigned char>::digits == 8 && std::numeric_limits<double>::is_iec559 &&
               std::numeric_limits<double>::digits == 53 && sizeof(double) == word_size);
 
-SIMPLEFLUID_SOLVERS_LOCAL inline void require(bool condition, const char* message)
-{
-    if (!condition)
-        throw std::invalid_argument(message);
-}
+using ::SimpleFluid::require;
 
 struct SIMPLEFLUID_SOLVERS_LOCAL Hash
 {

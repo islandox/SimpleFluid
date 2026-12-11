@@ -4,6 +4,7 @@
 #include "MoM/QbmmPopulationSchema.hh"
 
 #include "MoM/quadratures/details/QbmmArithmetic.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <bit>
@@ -17,11 +18,6 @@ namespace
 {
 constexpr double relative_tolerance = 64 * std::numeric_limits<double>::epsilon();
 
-void require(bool condition, const char* message)
-{
-    if (!condition)
-        throw std::invalid_argument(message);
-}
 
 using qbmm_detail::product;
 using qbmm_detail::product_terms;

@@ -5,6 +5,7 @@
 
 #include "solvers/LowMachMixtureSolver.hh"
 #include "solvers/details/LowMachQbmmArithmetic.hh"
+#include "utils/Require.hh"
 
 #include <limits>
 
@@ -119,7 +120,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void validate_cylindrical_base(const Mesh::SemiStructu
 /** Check the live metrics and incidence used by axial kinetic transport and pressure projection. */
 SIMPLEFLUID_SOLVERS_LOCAL void validate_axial_kinetic_geometry(const Mesh& mesh);
 
-SIMPLEFLUID_SOLVERS_LOCAL void require(bool valid, const char* message);
+using ::SimpleFluid::require;
 SIMPLEFLUID_SOLVERS_LOCAL double finite_rate(double value, const char* message);
 SIMPLEFLUID_SOLVERS_LOCAL double relative_difference(double difference, double magnitude);
 SIMPLEFLUID_SOLVERS_LOCAL Accumulator material_mass_terms(std::span<const double> moles, const SpeciesCatalog& catalog);

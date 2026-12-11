@@ -5,6 +5,7 @@
 #include "equations/SpeciesInventoryHistory.hh"
 #include "solvers/PlanarFreeSurfaceModel.hh"
 #include "utils/details/Binary64Arithmetic.hh"
+#include "utils/Require.hh"
 #include <cmath>
 #include <limits>
 #include <span>
@@ -13,11 +14,7 @@
 namespace SimpleFluid::detail::surface_species
 {
 using binary64::Sum;
-SIMPLEFLUID_SOLVERS_LOCAL inline void require(bool valid, const char* message)
-{
-    if (!valid)
-        throw std::invalid_argument(message);
-}
+using ::SimpleFluid::require;
 SIMPLEFLUID_SOLVERS_LOCAL inline double narrow(double value)
 {
     require(std::isfinite(value), "Species surface amount is not representable.");

@@ -5,6 +5,7 @@
 #include "solvers/details/LowMachQbmmCelata2007Slip.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
 #include "utils/details/Binary64Arithmetic.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <array>
@@ -20,11 +21,6 @@ using Flow = LowMachMixtureSolver;
 using LO = Flow::Pack::local_ordinal_type;
 namespace binary64 = SimpleFluid::detail::binary64;
 
-void require(bool condition, const char* message)
-{
-    if (!condition)
-        throw std::invalid_argument(message);
-}
 
 bool positive(double value)
 {

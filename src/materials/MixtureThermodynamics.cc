@@ -1,4 +1,5 @@
 #include "materials/MixtureThermodynamics.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <array>
@@ -13,11 +14,6 @@ namespace SimpleFluid::Reacting
 {
 namespace
 {
-void require(bool condition, const char* message)
-{
-    if (!condition)
-        throw std::invalid_argument(message);
-}
 
 bool finite(double value)
 {

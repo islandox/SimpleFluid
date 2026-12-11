@@ -6,6 +6,7 @@
 #include "geometry/mesh/PredicateSigns2D.hh"
 #include "solvers/details/LowMachQbmmBudget.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -16,11 +17,6 @@
 
 namespace SimpleFluid::Reacting::qbmm_explicit_detail
 {
-void require(bool valid, const char* message)
-{
-    if (!valid)
-        throw std::invalid_argument(message);
-}
 
 namespace
 {

@@ -3,6 +3,7 @@
 #include "MoM/details/EqmomCaloricRangeError.hh"
 #include "equations/details/PressureConditionedThermalResolution.hh"
 #include "materials/details/ThermalArithmetic.hh"
+#include "utils/Require.hh"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -14,11 +15,6 @@ namespace SimpleFluid::Reacting
 {
 namespace
 {
-void require(bool valid, const char* message)
-{
-    if (!valid)
-        throw std::invalid_argument(message);
-}
 using Acc = thermal_arithmetic::Sum;
 namespace binary64 = SimpleFluid::detail::binary64;
 

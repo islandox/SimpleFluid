@@ -4,6 +4,7 @@
 #pragma once
 
 #include "parallel/NativeMeshDirectory.hh"
+#include "utils/PacketCodec.hh"
 
 #include <climits>
 #include <cmath>
@@ -25,9 +26,7 @@ struct Writer
     Bytes bytes;
     template<class T> void scalar(T value)
     {
-        static_assert(std::is_trivially_copyable_v<T>);
-        const auto* first = reinterpret_cast<const char*>(&value);
-        bytes.insert(bytes.end(), first, first + sizeof(T));
+        detail::packet_append_scalar(bytes, value);
     }
     void ids(const std::vector<ID>& values)
     {
@@ -81,10 +80,8 @@ struct Reader
     size_t offset = 0;
     template<class T> T scalar()
     {
-        if (sizeof(T) > bytes.size() - offset)
-            throw std::invalid_argument("Truncated native mesh record.");
-        T value;
-        std::memcpy(&value, bytes.data() + offset, sizeof(T));
+        detail::PacketReader reader{std::span<const char>{bytes}.subspan(offset), "Truncated native mesh record."};
+        const auto value = reader.template value<T>();
         offset += sizeof(T);
         return value;
     }

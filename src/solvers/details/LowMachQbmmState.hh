@@ -8,6 +8,7 @@
 #include "solvers/details/LowMachQbmmExplicitTransport.hh"
 #include "solvers/details/LowMachSourceStage.hh"
 #include "utils/CompensatedSum.hh"
+#include "utils/Require.hh"
 #include <algorithm>
 #include <array>
 #include <stdexcept>
@@ -16,11 +17,7 @@ namespace SimpleFluid::Reacting::qbmm_detail
 {
 using Flow = LowMachMixtureSolver;
 
-SIMPLEFLUID_SOLVERS_LOCAL inline void require(bool valid, const char* message)
-{
-    if (!valid)
-        throw std::invalid_argument(message);
-}
+using ::SimpleFluid::require;
 
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL inline bool active_capillary_family(
     const Flow::Options& options, std::size_t phase) noexcept

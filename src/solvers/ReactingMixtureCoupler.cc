@@ -19,6 +19,7 @@
 #include "solvers/details/ReactingVentedSurface.hh"
 #include "solvers/details/ReactingVesselThermal.hh"
 #include "utils/details/Binary64Arithmetic.hh"
+#include "utils/Require.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <cmath>
@@ -45,11 +46,6 @@ using qbmm_configuration_detail::capillary_transport_only;
 using qbmm_configuration_detail::compartment;
 using qbmm_configuration_detail::configure_qbmm_sources;
 using qbmm_configuration_detail::passive_bulk_gas;
-void require(bool valid, const char* message)
-{
-    if (!valid)
-        throw std::invalid_argument(message);
-}
 ReactionLocation source_location(const Solver::SourceStageContext& context, size_t owned_cell)
 {
     const auto epoch = context.transport.new_geometry_epoch;

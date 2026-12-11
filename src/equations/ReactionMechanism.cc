@@ -5,6 +5,7 @@
 
 #include "materials/details/SpeciesCompartment.hh"
 #include "utils/details/Binary64Arithmetic.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -25,11 +26,6 @@ using species_state_detail::valid_phase;
 using Amounts = std::vector<double>;
 using Stocks = std::vector<Sum>;
 
-void require(bool condition, const char* message)
-{
-    if (!condition)
-        throw std::invalid_argument(message);
-}
 
 bool nonnegative(double value)
 {

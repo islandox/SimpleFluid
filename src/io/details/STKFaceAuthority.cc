@@ -2,7 +2,9 @@
  *  @brief Sparse whole-record face authority for transient mesh input.
  */
 #include "io/details/STKFaceAuthority.hh"
+#include "parallel/CollectiveConstruction.hh"
 #include "parallel/NativeMeshDirectory.hh"
+#include "utils/PacketCodec.hh"
 
 #include <Teuchos_CommHelpers.hpp>
 #include <Teuchos_DefaultMpiComm.hpp>
@@ -35,24 +37,9 @@ using Key = std::vector<ID>;
 // No allocation is performed in the failure handler before agreement.
 template<class Function> void phase(const Teuchos::Comm<int>& comm, const char* name, Function&& function)
 {
-    std::exception_ptr failure;
-    try
-    {
-        function();
-    }
-    catch (...)
-    {
-        failure = std::current_exception();
-    }
-    const int local = failure ? 1 : 0;
-    int any = 0;
-    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &local, &any);
-    if (any)
-    {
-        if (failure)
-            std::rethrow_exception(failure);
-        throw std::runtime_error(std::string("STK input face authority failed on another rank: ") + name);
-    }
+    detail::collective_stage(comm,
+        detail::collective_peer_error(std::string("STK input face authority failed on another rank: ") + name),
+        std::forward<Function>(function));
 }
 
 struct Writer
@@ -60,9 +47,7 @@ struct Writer
     Bytes bytes;
     template<class T> void scalar(T value)
     {
-        static_assert(std::is_trivially_copyable_v<T>);
-        const auto* first = reinterpret_cast<const char*>(&value);
-        bytes.insert(bytes.end(), first, first + sizeof(T));
+        detail::packet_append_scalar(bytes, value);
     }
     void ids(const Key& values)
     {
@@ -100,10 +85,8 @@ struct Reader
     size_t offset = 0;
     template<class T> T scalar()
     {
-        if (sizeof(T) > bytes.size() - offset)
-            throw std::invalid_argument("Truncated input face record.");
-        T value;
-        std::memcpy(&value, bytes.data() + offset, sizeof(T));
+        detail::PacketReader reader{std::span<const char>{bytes}.subspan(offset), "Truncated input face record."};
+        const auto value = reader.template value<T>();
         offset += sizeof(T);
         return value;
     }

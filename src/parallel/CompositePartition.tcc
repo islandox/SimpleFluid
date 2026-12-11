@@ -2,6 +2,8 @@
  *  @brief Composite graph planning and native payload distribution.
  */
 #pragma once
+#include "parallel/CollectiveConstruction.hh"
+#include "utils/PacketCodec.hh"
 #include "parallel/MeshPartitioner.hh"
 #include <cmath>
 #include <atomic>
@@ -16,53 +18,15 @@ namespace SimpleFluid::composite_partition_detail
 using ID = uint64_t;
 
 // Planning traffic is self-contained and bounded before entering MPI calls.
-struct Writer
-{
-    std::vector<char> bytes;
-    template<class T> void value(T value)
-    {
-        static_assert(std::is_trivially_copyable_v<T>);
-        const auto position = bytes.size();
-        bytes.resize(position + sizeof(T));
-        std::memcpy(bytes.data() + position, &value, sizeof(T));
-    }
-    template<class T> void vector(const std::vector<T>& values)
-    {
-        value<uint64_t>(values.size());
-        for (const auto entry : values) value<T>(entry);
-    }
-};
-struct Reader
-{
-    std::span<const char> bytes;
-    template<class T> T value()
-    {
-        if (bytes.size() < sizeof(T)) throw std::invalid_argument("Truncated composite partition plan.");
-        T result; std::memcpy(&result, bytes.data(), sizeof(T));
-        bytes = bytes.subspan(sizeof(T)); return result;
-    }
-    template<class T> std::vector<T> vector()
-    {
-        const auto count = value<uint64_t>();
-        if (count > bytes.size() / sizeof(T)) throw std::invalid_argument("Invalid composite plan vector length.");
-        std::vector<T> result(static_cast<size_t>(count));
-        for (auto& entry : result) entry = value<T>();
-        return result;
-    }
-};
+using Writer = detail::PacketWriter;
+using Reader = detail::PacketReader;
 
 template<class Comm, class Function>
 void collective_check(const Comm& comm, Function&& function)
 {
-    std::exception_ptr error;
-    try { function(); } catch (...) { error = std::current_exception(); }
-    int failed = error ? 1 : 0, any_failed = 0;
-    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &failed, &any_failed);
-    if (any_failed)
-    {
-        if (error) std::rethrow_exception(error);
-        throw std::invalid_argument("Composite partition operation failed on another rank.");
-    }
+    detail::collective_stage(comm,
+        [] { return std::invalid_argument("Composite partition operation failed on another rank."); },
+        std::forward<Function>(function));
 }
 
 template<class Comm>
@@ -331,9 +295,9 @@ CompositePartitionPlan<Pack> MeshPartitioner<Pack>::make_plan(
             std::vector<unsigned char> supplied;
             for (const auto& message : incoming)
             {
-                detail::Reader reader{message};
+                detail::Reader reader{message, "Truncated composite partition plan."};
                 const auto owned = reader.template vector<ID>();
-                auto shard = Meshes::MultiRegionMesh::deserialize_partition(reader.bytes,serial);
+                auto shard = Meshes::MultiRegionMesh::deserialize_partition(reader.remaining(),serial);
                 if (shards.empty()) supplied.resize(shard->num_cells());
                 if (shard->num_cells() != supplied.size())
                     throw std::invalid_argument("Distributed composite cell catalogs differ across ranks.");
@@ -471,7 +435,7 @@ CompositePartitionPlan<Pack> MeshPartitioner<Pack>::make_plan(
         const auto graph_packet = detail::scatter_bytes(*comm,root,graph_packets);
         detail::collective_check(*comm, [&]
         {
-            detail::Reader reader{graph_packet};
+            detail::Reader reader{graph_packet, "Truncated composite partition plan."};
             const auto rows = reader.template value<uint64_t>();
             graph.row_gids.clear(); graph.row_weights.clear(); graph.row_adjacency.clear(); graph.column_gids.clear();
             graph.row_edge_weights.clear();
@@ -486,7 +450,7 @@ CompositePartitionPlan<Pack> MeshPartitioner<Pack>::make_plan(
                 columns.insert(graph.row_adjacency.back().begin(),graph.row_adjacency.back().end());
             }
             graph.column_gids.assign(columns.begin(),columns.end());
-            if (!reader.bytes.empty()) throw std::invalid_argument("Trailing composite graph packet data.");
+            if (!reader.remaining().empty()) throw std::invalid_argument("Trailing composite graph packet data.");
         });
         assignment = solve_partition_graph(graph, comm, root);
     }
@@ -590,7 +554,7 @@ CompositePartitionPlan<Pack> MeshPartitioner<Pack>::make_plan(
     const auto incoming = detail::scatter_bytes(*comm, root, outgoing);
     detail::collective_check(*comm, [&]
     {
-        detail::Reader reader{incoming};
+        detail::Reader reader{incoming, "Truncated composite partition plan."};
         result.d_global_cells = reader.template value<ID>(); result.d_global_faces = reader.template value<ID>();
         result.d_global_nodes = reader.template value<ID>();
         result.d_balance.total_cells = result.d_global_cells;
@@ -604,7 +568,7 @@ CompositePartitionPlan<Pack> MeshPartitioner<Pack>::make_plan(
         result.d_faces = reader.template vector<ID>(); result.d_nodes = reader.template vector<ID>();
         const auto fragments = reader.template value<uint64_t>();
         for (uint64_t i = 0; i < fragments; ++i) result.d_fragments.push_back(detail::read_fragment(reader));
-        if (!reader.bytes.empty() || result.d_owned_cells > result.d_cells.size()
+        if (!reader.remaining().empty() || result.d_owned_cells > result.d_cells.size()
             || result.d_owned_faces > result.d_faces.size() || result.d_cell_owners.size() != result.d_cells.size())
             throw std::invalid_argument("Invalid composite partition metadata.");
     });

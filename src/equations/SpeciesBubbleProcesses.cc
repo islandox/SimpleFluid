@@ -1,6 +1,7 @@
 #include "equations/SpeciesBubbleProcesses.hh"
 
 #include "MoM/details/ImplicitPopulationFilm.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -18,11 +19,6 @@ namespace
 {
 using Phase = Reacting::SpeciesPhase;
 
-void require(bool valid, const char* message)
-{
-    if (!valid)
-        throw std::invalid_argument(message);
-}
 
 bool nonnegative(double value)
 {

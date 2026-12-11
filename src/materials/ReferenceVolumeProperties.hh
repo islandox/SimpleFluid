@@ -6,6 +6,7 @@
 #include "materials/SpeciesState.hh"
 #include "utils/details/Binary64Arithmetic.hh"
 #include "utils/export_helper.hh"
+#include "utils/Require.hh"
 
 #include <array>
 #include <cmath>
@@ -32,11 +33,7 @@ namespace reference_volume_detail
 using namespace detail::binary64;
 using RawAmount = std::array<long double, 2>;
 
-SIMPLEFLUID_EQUATIONS_LOCAL inline void require(bool value, const char* message)
-{
-    if (!value)
-        throw std::invalid_argument(message);
-}
+using ::SimpleFluid::require;
 
 SIMPLEFLUID_EQUATIONS_LOCAL inline bool positive(double value)
 {

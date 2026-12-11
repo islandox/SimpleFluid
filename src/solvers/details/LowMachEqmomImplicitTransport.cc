@@ -5,6 +5,7 @@
 #include "equations/CollectiveValidation.hh"
 #include "solvers/details/LowMachTransportConsistency.hh"
 #include "utils/CompensatedSum.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -32,11 +33,6 @@ struct SIMPLEFLUID_SOLVERS_LOCAL Row
     std::vector<Incoming> incoming;
 };
 
-SIMPLEFLUID_SOLVERS_LOCAL void require(bool valid, const char* message)
-{
-    if (!valid)
-        throw std::invalid_argument(message);
-}
 
 SIMPLEFLUID_SOLVERS_LOCAL void add_product(Sum& total, double a, double b)
 {
