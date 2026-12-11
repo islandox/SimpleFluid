@@ -4,7 +4,9 @@
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
 #include "utils/testing_environment.hh"
+#include <Teuchos_Array.hpp>
 #include <Tpetra_Core.hpp>
+#include <algorithm>
 #include <cfenv>
 #include <gtest/gtest.h>
 #include <limits>
@@ -250,6 +252,59 @@ TEST(SteadyDiagnostics, FluxComponentsSupportEmptyPartitions)
  const auto comm=tiny->owned_cell_map()->getComm();
  if(comm->getSize()>2){int empty=tiny->num_owned_cells()==0?1:0,total=0;
   Teuchos::reduceAll(*comm,Teuchos::REDUCE_SUM,1,&empty,&total);EXPECT_GT(total,0);}
+}
+
+TEST(SteadyDiagnostics, RejectsAsymmetricOwnedInputErrorsCollectively)
+{
+    using GO = Pack::global_ordinal_type;
+    const auto comm = Tpetra::getDefaultComm();
+    const int rank = comm->getRank();
+    Teuchos::Array<GO> gids;
+    if (rank == 0)
+        gids = comm->getSize() == 1 ? Teuchos::Array<GO>{4, 10, 17} : Teuchos::Array<GO>{4, 10};
+    else if (rank == 1)
+        gids = Teuchos::Array<GO>{17};
+
+    const auto row_map = Teuchos::rcp(new Pack::map_type(3, gids(), 4, comm));
+    const auto vector_map = Teuchos::rcp(new Pack::map_type(3, gids(), 4, comm->duplicate()));
+    Pack::matrix_type matrix(row_map, 1);
+    const Teuchos::Array<double> coefficients{2.0};
+    for (const auto gid : gids)
+    {
+        const Teuchos::Array<GO> column{gid};
+        matrix.insertGlobalValues(gid, column(), coefficients());
+    }
+    matrix.fillComplete();
+
+    Pack::vector_type rhs(vector_map), values(vector_map);
+    rhs.putScalar(4.0);
+    values.putScalar(3.0);
+    const std::vector<double> volumes(gids.size(), 2.0);
+    const std::vector<unsigned char> excluded(gids.size(), 0);
+    const auto report = steady_residual_report<Pack>(matrix, rhs, values, volumes, excluded, true);
+    EXPECT_EQ(report.included_count, 3u);
+    EXPECT_EQ(report.excluded_count, 0u);
+    EXPECT_DOUBLE_EQ(report.signed_sum, 6.0);
+    EXPECT_DOUBLE_EQ(report.volume_rms, 1.0);
+    EXPECT_DOUBLE_EQ(report.scale, 5.0);
+    EXPECT_EQ(report.integrated, std::vector<double>(gids.size(), 2.0));
+
+    auto bad_volumes = volumes;
+    if (rank == 0)
+        bad_volumes.pop_back();
+    EXPECT_THROW(steady_residual_report<Pack>(matrix, rhs, values, bad_volumes, excluded), std::invalid_argument);
+
+    auto bad_mask = excluded;
+    if (rank == comm->getSize() - 1)
+        bad_mask.push_back(0);
+    EXPECT_THROW(steady_residual_report<Pack>(matrix, rhs, values, volumes, bad_mask), std::invalid_argument);
+
+    if (rank == 0)
+        std::swap(gids[0], gids[1]);
+    const auto reordered_map = Teuchos::rcp(new Pack::map_type(3, gids(), 4, comm));
+    const Pack::vector_type reordered(reordered_map, true);
+    EXPECT_THROW(steady_residual_report<Pack>(matrix, reordered, values, volumes), std::invalid_argument);
+    EXPECT_THROW(steady_residual_report<Pack>(matrix, rhs, reordered, volumes), std::invalid_argument);
 }
 
 
