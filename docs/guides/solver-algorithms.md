@@ -51,6 +51,12 @@ through the solver API. See [solver phase timings](solver_timings.md) for
   See [the coupling design](../architecture/multiphysics_solver_coupler.md) for
   field ownership and the compatibility API.
 
+## Distributed input validation
+
+`steady_residual_report` checks each rank's volumes and optional exclusion mask
+against its owned rows. Equivalent maps on congruent communicators are valid.
+A wrong local extent or map on any rank rejects the report before import.
+
 ## Corrected pressure projection
 
 `PressureProjectionEquation` supplies the pressure boundaries, continuity

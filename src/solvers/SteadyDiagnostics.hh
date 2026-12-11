@@ -1,6 +1,7 @@
 /** @file SteadyDiagnostics.hh Read-only, owned-row steady residual reductions. */
 #pragma once
 #include "FVM/TransportSystem.hh"
+#include "parallel/MapCompatibility.hh"
 #include <Tpetra_Import.hpp>
 #include <Teuchos_CommHelpers.hpp>
 #include <bit>
@@ -8,6 +9,7 @@
 #include <cstdint>
 #include <cmath>
 #include <limits>
+#include <stdexcept>
 #include <string_view>
 #include <type_traits>
 #include <vector>
@@ -119,6 +121,7 @@ SteadyResidualReport<Scalar> integrated_residual_report(
 /** Evaluate A q - b without modifying the operator, fields, or any solver cache.
  * Collective over the matrix communicator, including ranks with no owned rows.
  * Input volumes and optional exclusion mask use the matrix owned-row ordering.
+ * Incompatible maps, volume extents and mask extents reject on all ranks.
  * Zero residual and zero scale give ratio zero; a nonzero residual with zero
  * scale has dimensionless_available=false and ratio zero. Nonfinite inputs/results reject on all ranks.
  */
@@ -132,12 +135,23 @@ SteadyResidualReport<typename Pack::scalar_type> steady_residual_report(
     using LO = typename Pack::local_ordinal_type;
     using GO = typename Pack::global_ordinal_type;
     using Node = typename Pack::node_type;
-    const auto comm = matrix.getRowMap()->getComm();
+    const auto row = matrix.getRowMap();
+    const auto comm = row->getComm();
     const auto n = matrix.getLocalNumRows();
-    int invalid = !matrix.isFillComplete() || !matrix.getRowMap()->isSameAs(*matrix.getRangeMap()) || owned_volumes.size() != n
-        || (!excluded.empty() && excluded.size() != n)
-        || !rhs.getMap()->isSameAs(*matrix.getRangeMap())
-        || !values.getMap()->isSameAs(*matrix.getDomainMap());
+    int invalid = !matrix.isFillComplete() || matrix.getColMap().is_null() || owned_volumes.size() != n
+        || (!excluded.empty() && excluded.size() != n);
+    // Rank-local input failures may skip comparisons. Map::isSameAs may communicate.
+    try
+    {
+        using ::SimpleFluid::detail::locally_same_maps;
+        invalid = invalid || !locally_same_maps(row, matrix.getRangeMap())
+            || !locally_same_maps(rhs.getMap(), matrix.getRangeMap())
+            || !locally_same_maps(values.getMap(), matrix.getDomainMap());
+    }
+    catch (const std::exception&)
+    {
+        invalid = 1;
+    }
     int any_invalid = 0;
     Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, 1, &invalid, &any_invalid);
     if (any_invalid) throw std::invalid_argument("Steady residual requires fill-complete compatible maps, volumes and mask.");
