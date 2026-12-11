@@ -140,7 +140,8 @@ public:
 
     /**
      * @param name Must be unique and non-reserved.
-     * @param initial_power_density Volumetric power density in W/m^3.
+     * @param initial_power_density Finite volumetric power density in W/m^3.
+     * @note Invoke collectively on every mesh rank.
      */
     volumetric_source_type& add_temperature_source(std::string name, scalar_type initial_power_density = {});
     bool remove_temperature_source(const std::string& name);
