@@ -5,6 +5,7 @@
 #include "geometry/GeometryExecutionGuard.hh"
 #include "solvers/details/LowMachQbmmArithmetic.hh"
 #include "utils/CompensatedSum.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <array>
@@ -65,11 +66,6 @@ public:
     void synchronize() { overlap.doImport(owned, importer, Tpetra::REPLACE); }
 };
 
-SIMPLEFLUID_SOLVERS_LOCAL void require(bool condition, const char* message)
-{
-    if (!condition)
-        throw std::invalid_argument(message);
-}
 
 SIMPLEFLUID_SOLVERS_LOCAL void add_product(Sum& sum, double left, double right)
 {

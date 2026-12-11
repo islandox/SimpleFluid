@@ -7,6 +7,7 @@
 #include "solvers/details/LowMachEqmomState.hh"
 #include "utils/CompensatedSum.hh"
 #include "utils/details/Binary64Arithmetic.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -20,11 +21,6 @@ using Sum = detail::CompensatedSum<double>;
 using collective_detail::collective_local_validation;
 using collective_detail::require_uniform_value;
 
-void require(bool condition, const char* message)
-{
-    if (!condition)
-        throw std::invalid_argument(message);
-}
 } // namespace
 
 void validate_boundary(const Mesh& mesh, const Flow::Options& options, const Boundary& boundary, size_t axis,

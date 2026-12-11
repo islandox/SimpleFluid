@@ -5,6 +5,7 @@
 #include "solvers/details/LowMachConditionedThermal.hh"
 #include "solvers/details/LowMachQbmmConfiguration.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
+#include "utils/Require.hh"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -20,11 +21,6 @@ namespace Faces = low_mach_faces;
 using Sum = detail::binary64::Sum;
 using qbmm_configuration_detail::compartment;
 
-void require(bool valid, const char* message)
-{
-    if (!valid)
-        throw std::invalid_argument(message);
-}
 
 void validate_enthalpy(const PartialMolarEnthalpyLaw& law, std::uint64_t schema)
 {

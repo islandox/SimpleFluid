@@ -11,6 +11,7 @@
 #include "geometry/MeshConcepts.hh"
 #include "materials/GasLiquidProperties.hh"
 #include "utils/details/Binary64Arithmetic.hh"
+#include "utils/Require.hh"
 #include <atomic>
 #include <bit>
 #include <utility>
@@ -36,11 +37,7 @@ inline double shifted_pressure(double pressure, double offset, double prior)
     sum += pressure;
     return narrow(sum.value());
 }
-inline void require(bool condition, const char* message)
-{
-    if (!condition)
-        throw std::invalid_argument(message);
-}
+using ::SimpleFluid::require;
 inline std::vector<double> composition(std::span<const double> amounts)
 {
     detail::CompensatedSum<double> total;

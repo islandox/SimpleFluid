@@ -4,6 +4,7 @@
 #pragma once
 #include "solvers/LowMachMixtureSolver.hh"
 #include "utils/details/Binary64Arithmetic.hh"
+#include "utils/Require.hh"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -13,11 +14,7 @@
 namespace SimpleFluid::Reacting::source_stage_detail
 {
 using Flow = LowMachMixtureSolver;
-SIMPLEFLUID_SOLVERS_LOCAL inline void require(bool valid, const char* message)
-{
-    if (!valid)
-        throw std::invalid_argument(message);
-}
+using ::SimpleFluid::require;
 /** Use the endpoint operands only so large turnover cannot hide a lost small stock. */
 SIMPLEFLUID_SOLVERS_LOCAL inline void validate_source_endpoint(double transported, double packet, double actual)
 {

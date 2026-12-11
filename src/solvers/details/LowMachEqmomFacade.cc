@@ -5,6 +5,7 @@
 #include "solvers/details/LowMachEqmomFacade.hh"
 #include "solvers/details/LowMachEqmomPlanarMotion.hh"
 #include "utils/CompensatedSum.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <bit>
@@ -21,11 +22,6 @@ using namespace eqmom_transport_detail;
 using Sum = SimpleFluid::detail::CompensatedSum<double>;
 constexpr double epsilon = std::numeric_limits<double>::epsilon();
 
-SIMPLEFLUID_SOLVERS_LOCAL void require(bool condition, const char* diagnostic)
-{
-    if (!condition)
-        throw std::invalid_argument(diagnostic);
-}
 
 SIMPLEFLUID_SOLVERS_LOCAL void word(std::vector<int>& bytes, std::uint64_t value)
 {

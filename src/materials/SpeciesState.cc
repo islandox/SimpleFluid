@@ -2,6 +2,7 @@
 
 #include "materials/details/SpeciesCompartment.hh"
 #include "utils/details/Binary64Arithmetic.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <bit>
@@ -17,11 +18,6 @@ namespace
 using SimpleFluid::detail::binary64::Sum;
 using species_state_detail::valid_phase;
 
-void require(bool condition, const char* message)
-{
-    if (!condition)
-        throw std::invalid_argument(message);
-}
 
 bool nonnegative(double value)
 {
