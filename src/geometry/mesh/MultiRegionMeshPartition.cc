@@ -3,6 +3,7 @@
  */
 #include "geometry/mesh/MultiRegionMesh.hh"
 #include "geometry/mesh/ExplicitRegionProvider.hh"
+#include "utils/PacketCodec.hh"
 #include <cstring>
 #include <set>
 #include <numeric>
@@ -14,18 +15,13 @@ namespace
 {
 using ID = MultiRegionMesh::ID;
 using Vec3 = MeshUtils::Vec3;
-// Internal MPI wire format: one executable, native scalar representation.
+// Internal MPI wire format: one executable, little-endian scalar representation.
 // No pointers, size_t container objects, or borrowed storage are transmitted.
 constexpr uint64_t partition_magic = 0x5346524547490002ULL;
 struct Writer
 {
-    std::vector<char> data;
-    template<class T> void value(const T& v)
-    {
-        static_assert(std::is_trivially_copyable_v<T>);
-        const auto* p = reinterpret_cast<const char*>(&v);
-        data.insert(data.end(), p, p + sizeof(T));
-    }
+    detail::PacketWriter pack;
+    template<class T> void value(const T& v) { pack.value<T>(v); }
     template<class Range> void array(const Range& values)
     {
         value(uint64_t(values.size()));
@@ -33,23 +29,28 @@ struct Writer
     }
     void string(const std::string& v) { array(v); }
     void boolean(bool v) { value(uint8_t(v)); }
+    void vec3(const Vec3& v)
+    {
+        for (size_t axis = 0; axis < 3; ++axis) value(v.component(axis));
+    }
+    template<class Range> void vec3_array(const Range& values)
+    {
+        value(uint64_t(values.size()));
+        for (const auto& entry : values) vec3(entry);
+    }
 };
 struct Reader
 {
-    std::span<const char> data;
-    template<class T> T value()
+    explicit Reader(std::span<const char> payload)
+        : pack(payload, "Truncated composite partition packet.")
     {
-        static_assert(std::is_trivially_copyable_v<T>);
-        if (data.size() < sizeof(T)) throw std::invalid_argument("Truncated composite partition packet.");
-        T result;
-        std::memcpy(&result, data.data(), sizeof(T));
-        data = data.subspan(sizeof(T));
-        return result;
     }
+    detail::PacketReader pack;
+    template<class T> T value() { return pack.value<T>(); }
     size_t count(size_t minimum_bytes = 1)
     {
         const auto n = value<uint64_t>();
-        if (n > data.size() / minimum_bytes)
+        if (n > pack.remaining_size() / minimum_bytes)
             throw std::invalid_argument("Composite partition count exceeds remaining payload.");
         return static_cast<size_t>(n);
     }
@@ -70,6 +71,19 @@ struct Reader
         const auto chars = array<char>();
         return {chars.begin(), chars.end()};
     }
+    Vec3 vec3()
+    {
+        Vec3 result;
+        for (size_t axis = 0; axis < 3; ++axis) result.component(axis) = value<real_t>();
+        return result;
+    }
+    std::vector<Vec3> vec3_array()
+    {
+        std::vector<Vec3> result(count(sizeof(Vec3)));
+        for (auto& entry : result) entry = vec3();
+        return result;
+    }
+    bool done() const { return pack.remaining_size() == 0; }
 };
 void write_layout(Writer& w, const RegionLayout& l)
 {
@@ -111,7 +125,7 @@ void write_explicit(Writer& w, const T& t, const G& g, const std::set<ID>& visib
     w.value(uint64_t(metrics.size()));
     for (auto c : metrics)
     {
-        w.value(c); w.value(t.cell_type(c)); w.value(g.cell_centroid(c)); w.value(g.cell_volume(c));
+        w.value(c); w.value(t.cell_type(c)); w.vec3(g.cell_centroid(c)); w.value(g.cell_volume(c));
         if (visible.contains(c)) { w.array(t.cell_faces(c)); w.array(t.cell_nodes(c)); }
         else { w.value(uint64_t(0)); w.value(uint64_t(0)); }
     }
@@ -119,11 +133,11 @@ void write_explicit(Writer& w, const T& t, const G& g, const std::set<ID>& visib
     for (auto f : faces)
     {
         w.value(f); w.value(ID(t.owner_cell(f))); w.value(ID(t.neighbor_cell(f)));
-        w.array(t.face_nodes(f)); w.value(g.face_centroid(f)); w.value(g.face_area_vector(f));
+        w.array(t.face_nodes(f)); w.vec3(g.face_centroid(f)); w.vec3(g.face_area_vector(f));
         w.value(t.boundary_id(f));
     }
     w.value(uint64_t(nodes.size()));
-    for (auto n : nodes) { w.value(n); w.value(g.node_coordinates(n)); }
+    for (auto n : nodes) { w.value(n); w.vec3(g.node_coordinates(n)); }
     const auto boundaries = t.boundary_batch_ids();
     w.value(uint64_t(boundaries.size()));
     for (auto b : boundaries) { w.value(b); w.string(t.boundary_batch_name(b)); }
@@ -135,18 +149,18 @@ DistributedExplicitRegion read_explicit(Reader& r, std::string name, RegionLayou
     for (auto& c : cells)
     {
         c.id = r.value<ID>(); c.type = r.value<MeshUtils::CellType>();
-        c.centroid = r.value<Vec3>(); c.volume = r.value<real_t>();
+        c.centroid = r.vec3(); c.volume = r.value<real_t>();
         c.faces = r.array<ID>(); c.nodes = r.array<ID>();
     }
     std::vector<Provider::Face> faces(r.count(4 * sizeof(ID) + 2 * sizeof(Vec3) + sizeof(int)));
     for (auto& f : faces)
     {
         f.id = r.value<ID>(); f.owner = r.value<ID>(); f.neighbor = r.value<ID>();
-        f.nodes = r.array<ID>(); f.centroid = r.value<Vec3>(); f.area_vector = r.value<Vec3>();
+        f.nodes = r.array<ID>(); f.centroid = r.vec3(); f.area_vector = r.vec3();
         f.boundary = r.value<int>();
     }
     std::vector<Provider::Node> nodes(r.count(sizeof(ID) + sizeof(Vec3)));
-    for (auto& n : nodes) { n.id = r.value<ID>(); n.point = r.value<Vec3>(); }
+    for (auto& n : nodes) { n.id = r.value<ID>(); n.point = r.vec3(); }
     std::map<int, std::string> boundaries;
     for (size_t i = r.count(sizeof(int) + sizeof(uint64_t)); i; --i)
     {
@@ -188,7 +202,7 @@ void write_region(Writer& w, const Region& region, uint32_t tag, const std::set<
                 if constexpr (requires { native.theta_edges(); }) return native.theta_edges();
                 else return native.z_edges();
             }();
-            w.array(base); w.array(layers);
+            w.vec3_array(base); w.array(layers);
             const auto& topo = [&]() -> const auto& {
                 if constexpr (requires { t.native_topology(); }) return t.native_topology();
                 else return t.native().topology();
@@ -253,19 +267,19 @@ MultiRegionMesh::Region read_region(Reader& r, TopologyCache* cache = nullptr)
         for (const auto& boundary_name : names) key.string(boundary_name);
         if (cache)
         {
-            const auto entry = cache->cartesian.find(key.data);
+            const auto entry = cache->cartesian.find(key.pack.bytes);
             if (entry != cache->cartesian.end()) topology = entry->second;
         }
         if (!topology)
         {
             topology = std::make_shared<const RectilinearTopology>(std::make_shared<const OrthoMeshTopo>(
                 layout.extents[0], layout.extents[1], layout.extents[2], false, false, false, std::move(names)));
-            if (cache) cache->cartesian.emplace(std::move(key.data), topology);
+            if (cache) cache->cartesian.emplace(std::move(key.pack.bytes), topology);
         }
         return checked(CartesianRegion(std::move(name), std::move(topology), std::make_shared<const RectilinearGeometry>(std::move(edges))));
     }
     if (tag != 2 && tag != 5 && tag != 6) throw std::invalid_argument("Unknown partition region provider tag.");
-    auto base = r.array<Vec3>(); auto layers = r.array<real_t>();
+    auto base = r.vec3_array(); auto layers = r.array<real_t>();
     if (base.empty() || base.size() > std::numeric_limits<unsigned>::max() || layers.size() < 2
         || layers.size() > std::numeric_limits<unsigned>::max())
         throw std::invalid_argument("Invalid extruded partition descriptor extents.");
@@ -299,13 +313,13 @@ MultiRegionMesh::Region read_region(Reader& r, TopologyCache* cache = nullptr)
     for (const auto& [source, target] : aliases) { key.string(source); key.string(target); }
     if (cache)
     {
-        const auto entry = cache->extruded.find(key.data);
+        const auto entry = cache->extruded.find(key.pack.bytes);
         if (entry != cache->extruded.end()) topology = entry->second;
     }
     if (!topology)
     {
         topology = std::make_shared<const ExtrudedTopology>(base.size(), loops, layers.size() - 1, boundaries, std::move(aliases));
-        if (cache) cache->extruded.emplace(std::move(key.data), topology);
+        if (cache) cache->extruded.emplace(std::move(key.pack.bytes), topology);
     }
     if (tag == 5) return checked(ExtrudedRegion(std::move(name), topology,
         std::make_shared<const ExtrudedGeometry>(topology, std::move(base), std::move(layers))));
@@ -338,10 +352,11 @@ void write_interface(Writer& w, const MultiRegionMesh::Interface& interface)
         using T = std::remove_cvref_t<decltype(v)>;
         if constexpr (std::same_as<T, StructuredPatchInterface>)
         {
-            write_patch(w, v.first); write_patch(w, v.second); w.value(v.permutation);
+            write_patch(w, v.first); write_patch(w, v.second);
+            for (auto entry : v.permutation) w.value(entry);
             for (auto b : v.reversed) w.boolean(b);
             w.boolean(bool(v.periodic_translation));
-            if (v.periodic_translation) w.value(*v.periodic_translation);
+            if (v.periodic_translation) w.vec3(*v.periodic_translation);
         }
         else if constexpr (std::same_as<T, ExplicitConformingInterface>)
         {
@@ -364,9 +379,9 @@ MultiRegionMesh::Interface read_interface(Reader& r)
     {
         StructuredPatchInterface s;
         s.first = read_patch(r); s.second = read_patch(r);
-        s.permutation = r.value<decltype(s.permutation)>();
+        for (auto& entry : s.permutation) entry = r.value<unsigned>();
         for (auto& b : s.reversed) b = r.boolean();
-        if (r.boolean()) s.periodic_translation = r.value<Vec3>();
+        if (r.boolean()) s.periodic_translation = r.vec3();
         s.validate_mapping();
         return s;
     }
@@ -415,12 +430,12 @@ std::vector<char> MultiRegionMesh::serialize_partition(std::span<const ID> visib
         std::visit([&](const auto& region) { write_region(w, region, d_regions[i].index(), selected[i]); }, d_regions[i]);
     w.value(uint64_t(d_interfaces.size()));
     for (const auto& interface : d_interfaces) write_interface(w, interface);
-    w.value(d_tolerance);
+    w.value(d_tolerance.absolute_length); w.value(d_tolerance.relative);
     w.array(d_cells); w.array(d_faces); w.array(d_nodes); w.array(d_native_faces);
     w.value(uint64_t(d_boundaries.size()));
     for (const auto& b : d_boundaries) { w.value(b.region); w.value(b.native_id); w.value(b.id); w.string(b.name); }
     w.array(d_reference_axial_edges); w.array(d_axial_edges); w.value(d_geometry_state.epoch);
-    return std::move(w.data);
+    return std::move(w.pack.bytes);
 }
 
 std::shared_ptr<MultiRegionMesh> MultiRegionMesh::deserialize_partition(
@@ -434,14 +449,15 @@ std::shared_ptr<MultiRegionMesh> MultiRegionMesh::deserialize_partition(
     TopologyCache topology_cache;
     for (size_t count = r.count(); count; --count) mesh->d_regions.push_back(read_region(r, &topology_cache));
     for (size_t count = r.count(); count; --count) mesh->d_interfaces.push_back(read_interface(r));
-    mesh->d_tolerance = r.value<InterfaceTolerance>();
+    mesh->d_tolerance.absolute_length = r.value<real_t>();
+    mesh->d_tolerance.relative = r.value<real_t>();
     mesh->d_cells = r.array<ID>(); mesh->d_faces = r.array<ID>(); mesh->d_nodes = r.array<ID>(); mesh->d_native_faces = r.array<ID>();
     mesh->d_boundaries.resize(r.count(sizeof(uint64_t) + 2 * sizeof(int) + sizeof(uint64_t)));
     for (auto& b : mesh->d_boundaries)
     { b.region = r.value<size_t>(); b.native_id = r.value<int>(); b.id = r.value<int>(); b.name = r.string(); }
     mesh->d_reference_axial_edges = r.array<real_t>(); mesh->d_axial_edges = r.array<real_t>();
     mesh->d_geometry_state.epoch = r.value<uint64_t>();
-    if (!r.data.empty()) throw std::invalid_argument("Trailing composite partition bytes.");
+    if (!r.done()) throw std::invalid_argument("Trailing composite partition bytes.");
     const auto regions = mesh->d_regions.size();
     if (!regions || !std::isfinite(mesh->d_tolerance.absolute_length) || !std::isfinite(mesh->d_tolerance.relative)
         || mesh->d_tolerance.absolute_length < 0 || !(mesh->d_tolerance.relative > 0))
@@ -657,7 +673,7 @@ std::shared_ptr<MultiRegionMesh> MultiRegionMesh::merge_partitions(
             Writer writer;
             std::visit([&](const auto& r) { write_region(writer, r, reference.d_regions[region].index(), {}); },
                        reference.d_regions[region]);
-            Reader reader{writer.data};
+            Reader reader{writer.pack.bytes};
             regions.push_back(read_region(reader, &topology_cache));
             continue;
         }

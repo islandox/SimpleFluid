@@ -5,6 +5,7 @@
 #include "MoM/quadratures/details/EqmomCenteredInversion.hh"
 #include "MoM/quadratures/details/EqmomPopulationPacking.hh"
 #include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <bit>
@@ -27,11 +28,6 @@ using eqmom_coordinate_detail::Sum;
 constexpr double composition_tolerance = 64 * std::numeric_limits<double>::epsilon();
 constexpr double packing_tolerance = 256 * std::numeric_limits<double>::epsilon();
 
-void require(bool condition, const char* message)
-{
-    if (!condition)
-        throw std::invalid_argument(message);
-}
 
 bool agrees(double lhs, double rhs, double tolerance)
 {

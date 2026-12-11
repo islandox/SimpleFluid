@@ -9,6 +9,7 @@
 
 #include "materials/PartialMolarEnthalpy.hh"
 #include "utils/CompensatedSum.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -27,11 +28,6 @@ constexpr double roundoff = 4096 * std::numeric_limits<double>::epsilon();
 // The E2 signed moment check admits integration error on the individual segment scale.
 constexpr double moment_tolerance = 2e-9;
 
-void require(bool condition, const char* message)
-{
-    if (!condition)
-        throw std::invalid_argument(message);
-}
 
 bool positive(double value)
 {

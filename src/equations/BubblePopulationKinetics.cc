@@ -4,6 +4,7 @@
 #include "equations/BubblePopulationKinetics.hh"
 
 #include "utils/CompensatedSum.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -18,11 +19,6 @@ namespace
 using Sum = detail::CompensatedSum<double>;
 constexpr real_t ledger_tolerance = 1e-12;
 
-void require(bool valid, const char* message)
-{
-    if (!valid)
-        throw std::invalid_argument(message);
-}
 
 void require_result(bool valid, const char* message)
 {

@@ -8,6 +8,7 @@
 #include "solvers/details/LowMachQbmmArithmetic.hh"
 #include "utils/CompensatedSum.hh"
 #include "utils/details/Binary64Arithmetic.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -23,11 +24,6 @@ namespace
 using Sum = SimpleFluid::detail::CompensatedSum<double>;
 constexpr double epsilon = std::numeric_limits<double>::epsilon();
 
-SIMPLEFLUID_SOLVERS_LOCAL void require(bool valid, const char* message)
-{
-    if (!valid)
-        throw std::invalid_argument(message);
-}
 
 SIMPLEFLUID_SOLVERS_LOCAL bool finite_vector(const Vector& u)
 {

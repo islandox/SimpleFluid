@@ -4,6 +4,7 @@
 #include "geometry/GeometryExecutionGuard.hh"
 #include "solvers/details/LowMachEqmomFacade.hh"
 #include "solvers/details/LowMachEqmomPlanarMotion.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <bit>
@@ -28,11 +29,6 @@ constexpr std::uint64_t fnv_prime = 1099511628211ULL;
 static_assert(std::numeric_limits<unsigned char>::digits == 8 && std::numeric_limits<double>::is_iec559 &&
               std::numeric_limits<double>::digits == 53 && sizeof(double) == word_size);
 
-SIMPLEFLUID_SOLVERS_LOCAL void require(bool condition, const char* message)
-{
-    if (!condition)
-        throw std::invalid_argument(message);
-}
 
 SIMPLEFLUID_SOLVERS_LOCAL std::size_t add_size(std::size_t a, std::size_t b)
 {

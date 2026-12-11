@@ -2,6 +2,7 @@
 
 #include "materials/PhaseThermodynamics.hh"
 #include "utils/export_helper.hh"
+#include "utils/Require.hh"
 
 #include <cmath>
 #include <cstddef>
@@ -11,11 +12,7 @@
 
 namespace SimpleFluid::Reacting::phase_composition_detail
 {
-SIMPLEFLUID_LOCAL inline void require(bool condition, const char* message)
-{
-    if (!condition)
-        throw std::invalid_argument(message);
-}
+using ::SimpleFluid::require;
 
 SIMPLEFLUID_LOCAL inline bool finite(double value)
 {

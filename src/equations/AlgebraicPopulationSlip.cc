@@ -2,6 +2,7 @@
 
 #include "MoM/QbmmCapillaryThermodynamics.hh"
 #include "equations/details/Celata2007Slip.hh"
+#include "utils/Require.hh"
 
 #include <array>
 #include <cmath>
@@ -13,11 +14,6 @@ namespace SimpleFluid::Reacting
 {
 namespace
 {
-void require(bool condition, const char* message)
-{
-    if (!condition)
-        throw std::invalid_argument(message);
-}
 
 bool positive(double value)
 {

@@ -2,6 +2,7 @@
 #include "equations/SpeciesDiffusion.hh"
 
 #include "utils/details/Binary64Arithmetic.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -16,11 +17,6 @@ namespace SimpleFluid::Reacting
 namespace
 {
 using namespace detail::binary64;
-void require(bool valid, const char* message)
-{
-    if (!valid)
-        throw std::invalid_argument(message);
-}
 double narrow(double value)
 {
     require(

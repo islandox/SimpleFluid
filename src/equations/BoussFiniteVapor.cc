@@ -1,5 +1,6 @@
 #include "equations/BoussFiniteVapor.hh"
 #include "utils/details/Binary64Arithmetic.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <array>
@@ -21,11 +22,6 @@ using namespace detail::binary64;
 using reference_volume_detail::capacity_shift;
 using reference_volume_detail::volume_margin;
 using Key = std::tuple<SpeciesId, SpeciesPhase, std::string>;
-void require(bool value, const char* message)
-{
-    if (!value)
-        throw std::invalid_argument(message);
-}
 bool positive(double value)
 {
     return std::isfinite(value) && value > 0;

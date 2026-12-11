@@ -4,6 +4,7 @@
 #include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
 #include "solvers/details/LowMachEqmomFacade.hh"
 #include "utils/CompensatedSum.hh"
+#include "utils/Require.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -20,11 +21,6 @@ using Sum = SimpleFluid::detail::CompensatedSum<double>;
 constexpr double infinity = std::numeric_limits<double>::infinity();
 constexpr auto status_count = std::tuple_size_v<decltype(EqmomSegmentGlobalReport::status_counts)>;
 
-SIMPLEFLUID_SOLVERS_LOCAL void require(bool condition, const char* diagnostic)
-{
-    if (!condition)
-        throw std::invalid_argument(diagnostic);
-}
 
 SIMPLEFLUID_SOLVERS_LOCAL void add_product(Sum& total, double a, double b)
 {
