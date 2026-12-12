@@ -6,13 +6,13 @@
 #pragma once
 
 #include "geometry/MeshReorderingFactory.hh"
+#include "parallel/CollectiveAgreement.hh"
 
 #include <Teuchos_CommHelpers.hpp>
 #include <Tpetra_Access.hpp>
 #include <Tpetra_CombineMode.hpp>
 
 #include <algorithm>
-#include <exception>
 #include <limits>
 #include <map>
 #include <memory>
@@ -110,16 +110,12 @@ auto MeshReorderingFactory<Pack>::selected_cells_first(SP<mesh_type>&& parent, c
     std::vector<unsigned char> selected(parent->num_local_cells(), 0);
     {
         typename Pack::vector_type owned_mask(parent->owned_cell_map(), true);
-        std::exception_ptr local_error;
-        if (!selector)
-        {
-            local_error = std::make_exception_ptr(
-                std::invalid_argument("MeshReorderingFactory requires a callable cell selector."));
-        }
-        else
-        {
-            try
+        detail::collective_stage(*comm,
+            detail::collective_peer_error("MeshReorderingFactory cell selector failed on another rank."),
+            [&]
             {
+                if (!selector)
+                    throw std::invalid_argument("MeshReorderingFactory requires a callable cell selector.");
                 for (size_t owned = 0; owned < parent->num_owned_cells(); ++owned)
                 {
                     const auto local = mesh_type::checked_local(owned);
@@ -127,24 +123,7 @@ auto MeshReorderingFactory<Pack>::selected_cells_first(SP<mesh_type>&& parent, c
                         selector(parent->cell_geometry_global_id(local), parent->cell_centroid(local));
                     owned_mask.replaceLocalValue(local, is_selected ? scalar_type{1} : scalar_type{});
                 }
-            }
-            catch (...)
-            {
-                local_error = std::current_exception();
-            }
-        }
-
-        const int local_failed = local_error ? 1 : 0;
-        int any_failed = 0;
-        Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, 1, &local_failed, &any_failed);
-        if (any_failed != 0)
-        {
-            if (local_error)
-            {
-                std::rethrow_exception(local_error);
-            }
-            throw std::runtime_error("MeshReorderingFactory cell selector failed on another rank.");
-        }
+            });
 
         typename Pack::vector_type overlap_mask(parent->overlap_cell_map(), true);
         typename Pack::import_type importer(parent->owned_cell_map(), parent->overlap_cell_map());

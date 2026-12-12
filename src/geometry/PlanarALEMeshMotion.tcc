@@ -8,6 +8,7 @@
 #include "geometry/GeometryExecutionGuard.hh"
 #include "geometry/MeshUtils.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
+#include "parallel/CollectiveAgreement.hh"
 
 #include <Teuchos_CommHelpers.hpp>
 
@@ -94,22 +95,7 @@ inline bool finite_non_negative(real_t value) noexcept
 
 template<class Comm, class Work> void validate_local_restart(const Comm& comm, const char* context, Work&& work)
 {
-    std::exception_ptr failure;
-    try
-    {
-        std::forward<Work>(work)();
-    }
-    catch (...)
-    {
-        failure = std::current_exception();
-    }
-    const int local_failure = failure ? 1 : 0;
-    int any_failure = 0;
-    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &local_failure, &any_failure);
-    if (failure)
-        std::rethrow_exception(failure);
-    if (any_failure)
-        throw std::runtime_error(context);
+    detail::collective_stage(comm, detail::collective_peer_error(context), [&] { std::forward<Work>(work)(); });
 }
 
 } // namespace planar_ale_detail

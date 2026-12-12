@@ -2,7 +2,7 @@
  *  @brief Composite graph planning and native payload distribution.
  */
 #pragma once
-#include "parallel/CollectiveConstruction.hh"
+#include "parallel/CollectiveAgreement.hh"
 #include "utils/PacketCodec.hh"
 #include "parallel/MeshPartitioner.hh"
 #include <cmath>

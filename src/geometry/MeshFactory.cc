@@ -10,7 +10,6 @@
 #include <Teuchos_CommHelpers.hpp>
 #include <Tpetra_Core.hpp>
 #include <algorithm>
-#include <exception>
 #include <stdexcept>
 
 namespace SimpleFluid
@@ -103,76 +102,50 @@ Meshes::UnstructuredMeshData MeshFactory::build_source(const Teuchos::RCP<const 
     if (d_domain_type == DomainType::EXTERNAL)
     {
         STKMeshInputOptions options;
-        std::exception_ptr error;
-        try
-        {
-            options.decomposition_method = d_external_decomposition_method;
-            int next = 1;
-            for (const auto& name : d_domain_exterior_face_types)
-                if (!options.boundary_name_to_id.contains(name))
-                    options.boundary_name_to_id.emplace(name, next++);
-        }
-        catch (...)
-        {
-            error = std::current_exception();
-        }
-        const int local = error ? 1 : 0;
-        int failed = 0;
-        Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, 1, &local, &failed);
-        if (failed)
-        {
-            if (error)
-                std::rethrow_exception(error);
-            throw std::runtime_error("MeshFactory input option preparation failed on another rank.");
-        }
+        detail::collective_stage(*comm,
+            detail::collective_peer_error("MeshFactory input option preparation failed on another rank."),
+            [&]
+            {
+                options.decomposition_method = d_external_decomposition_method;
+                int next = 1;
+                for (const auto& name : d_domain_exterior_face_types)
+                    if (!options.boundary_name_to_id.contains(name))
+                        options.boundary_name_to_id.emplace(name, next++);
+            });
         return detail::read_stk_mesh_input(d_external_mesh_file, options, comm);
     }
     Meshes::UnstructuredMeshData source;
-    std::exception_ptr error;
-    try
-    {
-        // Metadata is available even on ranks which hold no source cells.
-        int next = 1;
-        std::unordered_map<std::string, int> ids;
-        for (const auto& name : d_domain_exterior_face_types)
-            if (!ids.contains(name))
-            {
-                ids.emplace(name, next);
-                source.boundary_names.emplace(next++, name);
-            }
-        if (comm->getRank() == 0)
+    detail::collective_stage(*comm,
+        detail::collective_peer_error("MeshFactory source construction failed on another rank."),
+        [&]
         {
-            detail::NativeMeshGeneratorOptions options;
-            options.domain_type = static_cast<uint8_t>(d_domain_type);
-            options.dimension = d_dimension;
-            options.box_cell_edges = d_box_cell_edges;
-            options.annulus_cell_edges = d_annulus_cell_edges;
-            options.mesh_size = d_mesh_size;
-            options.radius = d_radius;
-            options.cylinder_height = d_cylinder_height;
-            options.cylinder_circumferential_mesh_size = d_cylinder_circumferential_mesh_size;
-            options.domain_exterior_face_types = d_domain_exterior_face_types;
-            options.boundary_layer_specs = d_boundary_layer_specs;
-            source = detail::generate_native_mesh(options);
-        }
-    }
-    catch (...)
-    {
-        error = std::current_exception();
-    }
-    const int local = error ? 1 : 0;
-    int failed = 0;
-    Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, 1, &local, &failed);
-    if (failed)
-    {
-        if (error)
-            std::rethrow_exception(error);
-        throw std::runtime_error("MeshFactory source construction failed on another rank.");
-    }
+            // Metadata is available even on ranks which hold no source cells.
+            int next = 1;
+            std::unordered_map<std::string, int> ids;
+            for (const auto& name : d_domain_exterior_face_types)
+                if (!ids.contains(name))
+                {
+                    ids.emplace(name, next);
+                    source.boundary_names.emplace(next++, name);
+                }
+            if (comm->getRank() == 0)
+            {
+                detail::NativeMeshGeneratorOptions options;
+                options.domain_type = static_cast<uint8_t>(d_domain_type);
+                options.dimension = d_dimension;
+                options.box_cell_edges = d_box_cell_edges;
+                options.annulus_cell_edges = d_annulus_cell_edges;
+                options.mesh_size = d_mesh_size;
+                options.radius = d_radius;
+                options.cylinder_height = d_cylinder_height;
+                options.cylinder_circumferential_mesh_size = d_cylinder_circumferential_mesh_size;
+                options.domain_exterior_face_types = d_domain_exterior_face_types;
+                options.boundary_layer_specs = d_boundary_layer_specs;
+                source = detail::generate_native_mesh(options);
+            }
+        });
     return source;
 }
-
-
 
 template<TpetraTypePack Pack> SP<MeshHandle<Pack>> MeshFactory::build_handle()
 {

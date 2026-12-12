@@ -7,6 +7,8 @@
  * @copyright Copyright (c) 2026
  */
 #include "geometry/mesh/MultiRegionMesh.hh"
+#include "parallel/CollectiveAgreement.hh"
+
 #include <Tpetra_Core.hpp>
 #include <Teuchos_CommHelpers.hpp>
 #include <sstream>
@@ -838,15 +840,11 @@ MultiRegionMesh::MultiRegionMesh(std::vector<Region> regions, std::vector<Interf
         initialize_regions(tolerance, names);
     }
     catch (...) { error = std::current_exception(); }
-    int failed = error ? 1 : 0, any_failed = 0;
-    Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, 1, &failed, &any_failed);
-    if (any_failed)
-    {
-        if (error) std::rethrow_exception(error);
-        throw std::invalid_argument("Composite mesh construction failed on another rank.");
-    }
+    SimpleFluid::detail::collective_agree(*comm, error,
+        [] { return std::invalid_argument("Composite mesh construction failed on another rank."); });
     if (comm->getSize() > 1)
     {
+        int any_failed = 0;
         auto local = configuration_signature();
         const int overflow = local.size() > static_cast<size_t>(std::numeric_limits<int>::max());
         Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, 1, &overflow, &any_failed);
@@ -855,7 +853,7 @@ MultiRegionMesh::MultiRegionMesh(std::vector<Region> regions, std::vector<Interf
         Teuchos::broadcast(*comm, 0, 1, &length);
         std::string reference = comm->getRank() == 0 ? local : std::string(static_cast<size_t>(length), '\0');
         Teuchos::broadcast(*comm, 0, length, reference.data());
-        failed = reference != local;
+        const int failed = reference != local;
         Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, 1, &failed, &any_failed);
         if (any_failed) throw std::invalid_argument("Composite geometry/topology descriptors differ across ranks.");
     }

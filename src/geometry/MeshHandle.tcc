@@ -20,6 +20,7 @@
 #include <array>
 #include <cmath>
 #include <numeric>
+#include <stdexcept>
 #include <tuple>
 #include <Teuchos_CommHelpers.hpp>
 
@@ -27,6 +28,10 @@ namespace SimpleFluid
 {
 namespace mesh_handle_detail
 {
+inline std::runtime_error indexed_mesh_failure()
+{
+    return std::runtime_error("Indexed native mesh construction failed on another rank.");
+}
 } // namespace mesh_handle_detail
 
 
@@ -140,13 +145,8 @@ MeshHandle<Pack>::MeshHandle(const CompositePartition<Pack>& partition)
     }
     catch (...) { error = std::current_exception(); }
     if (comm.is_null()) std::rethrow_exception(error);
-    int failed = error ? 1 : 0, any_failed = 0;
-    Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, 1, &failed, &any_failed);
-    if (any_failed)
-    {
-        if (error) std::rethrow_exception(error);
-        throw std::invalid_argument("Composite partition handle failed on another rank.");
-    }
+    detail::collective_agree(*comm, error,
+        [] { return std::invalid_argument("Composite partition handle failed on another rank."); });
     create_maps(comm);
     publish_binding();
 }
@@ -847,7 +847,7 @@ void MeshHandle<Pack>::initialize_unstructured(
     Teuchos::RCP<const typename Pack::comm_type> comm)
 {
     if (!comm) comm = Tpetra::getDefaultComm();
-    detail::collective_stage(*comm, detail::collective_peer_error("Indexed native mesh construction failed on another rank."), [&]
+    detail::collective_stage(*comm, mesh_handle_detail::indexed_mesh_failure, [&]
     {
         if (!mesh || mesh->num_cells() != indexer.num_local_cells()
             || mesh->num_owned_cells() != indexer.num_owned_cells()
@@ -904,7 +904,7 @@ void MeshHandle<Pack>::initialize_unstructured(
         initialize_boundary_batches(*mesh);
     });
     create_unstructured_maps(comm);
-    detail::collective_stage(*comm, detail::collective_peer_error("Indexed native mesh construction failed on another rank."), [&] { publish_binding(); });
+    detail::collective_stage(*comm, mesh_handle_detail::indexed_mesh_failure, [&] { publish_binding(); });
 }
 
 /** @brief Build native indexed maps after agreeing all local ordinal storage. */
@@ -914,7 +914,7 @@ void MeshHandle<Pack>::create_unstructured_maps(
 {
     std::vector<global_ordinal_type> cells, faces, boundary;
     local_ordinal_type owned_cells = 0, local_cells = 0, owned_faces = 0, local_faces = 0, boundary_faces = 0;
-    detail::collective_stage(*comm, detail::collective_peer_error("Indexed native mesh construction failed on another rank."), [&]
+    detail::collective_stage(*comm, mesh_handle_detail::indexed_mesh_failure, [&]
     {
         owned_cells = checked_local(d_indexer.num_owned_cells());
         local_cells = checked_local(d_indexer.num_local_cells());
@@ -940,7 +940,8 @@ void MeshHandle<Pack>::create_unstructured_maps(
         // RCP node allocation/publication is agreed before the next Map.
         auto map = detail::collective_make_shared<map_type>(
             *comm, invalid_size, gids.data(), count, global_ordinal_type{}, comm);
-        detail::collective_stage(*comm, detail::collective_peer_error("Indexed native mesh construction failed on another rank."), [&] { result = Teuchos::rcp(map); });
+        detail::collective_stage(
+            *comm, mesh_handle_detail::indexed_mesh_failure, [&] { result = Teuchos::rcp(map); });
     };
     make_prepared_map(cells, owned_cells, d_owned_cell_map);
     make_prepared_map(cells, local_cells, d_overlap_cell_map);

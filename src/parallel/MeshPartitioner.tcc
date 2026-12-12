@@ -10,7 +10,7 @@
  */
 #include "utils/export_helper.hh"
 #include "MeshPartitioner.hh"
-#include "parallel/CollectiveConstruction.hh"
+#include "parallel/CollectiveAgreement.hh"
 
 #include <map>
 #include <type_traits>
@@ -128,7 +128,8 @@ auto MeshPartitioner<Pack>::solve_partition_graph(const PartitionGraph& partitio
     // the local failures that must be agreed before the next collective.
     const auto agreed_phase = [&](const char* name, auto&& operation)
     {
-        detail::collective_stage(*comm, detail::collective_peer_error(std::string("MeshPartitioner graph phase failed: ") + name), operation);
+        detail::collective_stage(*comm,
+            detail::collective_peer_error("MeshPartitioner graph phase failed: ", name), operation);
     };
     int min_root = 0, max_root = 0;
     Teuchos::reduceAll(*comm, Teuchos::REDUCE_MIN, 1, &gather_root, &min_root);
