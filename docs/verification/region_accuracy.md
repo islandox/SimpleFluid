@@ -19,5 +19,18 @@ This contract defines the standard set of numerical tests required to qualify mu
 - **Regression Control:** Each qualification fixture must be reproducible using the current toolchain. Performance and scaling measurements should remain separate from the accuracy verification suite.
 - **Evidence Management:** Qualification records (e.g., logs, manifests) must be maintained in the build artifacts as durable proof of the model's accuracy, not embedded within the architectural documentation.
 
+Run `verification/run_region_accuracy.py` with the built
+`testRegionQualification` executable and an output directory. The runner
+retains one log per requested rank count and requires every diagnostic to
+report that communicator size with complete, finite values. It compares MPI
+diagnostics against the same serial cases.
+
+The JSON report fingerprints the executable, the root build's
+`CMakeCache.txt`, `compile_commands.json` when present, and the project
+shared libraries for the executable's configuration. It requires the FVM and
+solver libraries and the Trilinos wrapper when configured, including an
+imported wrapper. The runner compares fingerprints before and after execution
+and fails if they differ.
+
 For workflow details, see:
 - [Region performance measurement contract](region_scaling.md)
