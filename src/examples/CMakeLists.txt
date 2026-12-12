@@ -103,6 +103,12 @@ if(BUILD_TESTING)
     set_tests_properties(cavity_verification_launcher PROPERTIES
       LABELS "verification;integration" TIMEOUT 30)
     add_test(
+      NAME cavity_profile_comparator
+      COMMAND "${Python3_EXECUTABLE}" -B
+              "${PROJECT_SOURCE_DIR}/verification/openfoam/cavityFlow/test_compare_profiles.py")
+    set_tests_properties(cavity_profile_comparator PROPERTIES
+      LABELS "verification;integration" TIMEOUT 30)
+    add_test(
       NAME pitz_daily_profile_comparator_fixture
       COMMAND "${Python3_EXECUTABLE}"
               "${PROJECT_SOURCE_DIR}/verification/openfoam/pitzDaily/test_compare_profiles.py")
