@@ -17,6 +17,10 @@
 #include "solvers/ScaledLinearOperator.hh"
 #include "utils/testing_environment.hh"
 
+#include <BelosBiCGStabSolMgr.hpp>
+#include <BelosPseudoBlockCGSolMgr.hpp>
+#include <BelosPseudoBlockGmresSolMgr.hpp>
+#include <MueLu_TpetraOperator.hpp>
 #include <Teuchos_OrdinalTraits.hpp>
 #include <Tpetra_Core.hpp>
 
