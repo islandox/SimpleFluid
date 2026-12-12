@@ -244,7 +244,7 @@ template<class Field, class Provider, class Validator>
 void initialize_cell_field(Field& field, Provider&& provider, Validator&& validator, const std::string& label)
 {
     const auto& mesh = field.mesh();
-    collective_detail::collective_local_validation(mesh, label + " initialization",
+    collective_detail::collective_local_validation(mesh, [&] { return label + " initialization"; },
         [&]
         {
             for (size_t owned = 0; owned < mesh.num_owned_cells(); ++owned)
@@ -330,7 +330,8 @@ public:
     /** @brief Refresh and validate this source directly on every rank. */
     void update(const context_type& context)
     {
-        collective_detail::collective_local_validation(d_field.mesh(), "Temperature source '" + d_name + "' update",
+        collective_detail::collective_local_validation(d_field.mesh(),
+            [&] { return "Temperature source '" + d_name + "' update"; },
             [&]
             {
                 if (d_updater)
@@ -496,7 +497,7 @@ public:
     {
         validate_collective_schema();
 
-        const auto globally_active = collective_detail::collective_local_validation_batch(
+        const auto& globally_active = collective_detail::collective_local_validation_batch(
             *d_mesh, "Temperature source registry update", d_sources,
             [](const auto& entry) { return entry.second->requires_dynamic_update(); },
             [&](auto& entry) { entry.second->update_local(context); }, d_update_validation_scratch);

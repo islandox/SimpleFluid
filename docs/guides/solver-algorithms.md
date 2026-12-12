@@ -59,6 +59,23 @@ through the solver API. See [solver phase timings](solver_timings.md) for
 
 ## Distributed input validation
 
+Use `parallel/CollectiveAgreement.hh` for local stages on an explicit
+communicator. `collective_stage` captures the local exception and agrees
+failure with one reduction. The originating rank rethrows its exception.
+Only peers construct the requested diagnostic. When code already holds an
+exception, `collective_agree` provides the same decision. The shared-storage
+helper in `parallel/CollectiveConstruction.hh` agrees allocation before
+entering the constructor. Any collectives inside the constructor still need
+their own preparation checks.
+
+For mesh-bound operations, `equations/CollectiveValidation.hh` selects
+the owned-cell communicator. Pass a literal or a callable returning the
+diagnostic label to `collective_local_validation` and `require_uniform_value`.
+Defer string formatting to the callable so an allocation failure cannot
+bypass agreement. Batched validation requires the same operation count and
+order on every rank. It combines activation counts and the failure flag in
+one reduction before any field imports.
+
 Call `BelosLinearSolver` on every rank of the right-hand-side communicator,
 including ranks with no rows. The solve checks the local maps, vector widths
 and option validity collectively before comparing column controls. Ranks must
