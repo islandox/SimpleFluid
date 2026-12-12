@@ -25,6 +25,8 @@
 #include <cmath>
 #include <memory>
 #include <numeric>
+#include <stdexcept>
+#include <string>
 #include <unordered_map>
 #include <vector>
 
@@ -235,6 +237,103 @@ TEST(MultiColumnTransportTest, PlanningOrderUsesSourceOrdinalNotFluxPointer)
     {
         EXPECT_EQ(plan_forward.operator_groups[g].plan_column_indices,
             plan_reversed.operator_groups[g].plan_column_indices);
+    }
+}
+
+TEST(MultiColumnTransportTest, CallbackOrderAndCachedValuesSurviveRejectedRefresh)
+{
+    const auto mesh = make_distributed_line(1);
+    const bool owner = mesh->num_owned_cells() != 0;
+    ScalarField storage(mesh, 3.0, "storage"), old(mesh, 4.0, "old"), diffusion(mesh, 0.5, "diffusion");
+    FaceField flux(mesh, 0.0, "flux");
+    const std::vector<double> inventory(mesh->num_owned_cells(), 5.0);
+    std::vector<std::string> events;
+    bool reject = false;
+    double normal_gradient = 0.;
+    Factory::MultiColumnWeightedTerms terms{.time_step = 0.5,
+        .face_fluxes = flux,
+        .coefficients = {storage, storage, diffusion},
+        .sources = {.implicit_sink =
+                        [&](LO)
+                    {
+                        events.emplace_back("sink");
+                        return 2.;
+                    }},
+        .constraints = {.fixed_cell_mask =
+                            [&](LO)
+                        {
+                            events.emplace_back("mask");
+                            return false;
+                        }},
+        .columns = {{.old_values = &old}, {.extensive_old_inventories = inventory}}};
+    for (std::size_t c = 0; c < terms.columns.size(); ++c)
+    {
+        auto& column = terms.columns[c];
+        column.source = [&, c](LO)
+        {
+            events.push_back("source" + std::to_string(c));
+            if (reject && c == 1)
+                throw std::runtime_error("second source unavailable");
+            return c == 0 ? 1. : -2.;
+        };
+        column.boundary_value = [&, c](int, std::size_t)
+        {
+            events.push_back("value" + std::to_string(c));
+            return 0.;
+        };
+        column.neumann_flux = [&, c](int, std::size_t)
+        {
+            events.push_back("gradient" + std::to_string(c));
+            return c == 0 ? normal_gradient : -2. * normal_gradient;
+        };
+    }
+    Factory::MultiColumnWeightedBoundary boundary{.condition = [&](int, std::size_t)
+                                                  {
+                                                      events.emplace_back("condition");
+                                                      return BoundaryCondition{BoundaryConditionType::Neumann, 0.};
+                                                  }};
+    std::vector<std::string> local_callbacks;
+    if (owner)
+        local_callbacks = {"mask", "sink", "source0", "source1"};
+    auto all_callbacks = local_callbacks;
+    if (owner)
+        for (int f = 0; f < 6; ++f)
+            all_callbacks.insert(all_callbacks.end(), {"condition", "value0", "gradient0", "value1", "gradient1"});
+
+    auto system = Factory::assemble_multi_column(terms, boundary, {});
+    EXPECT_EQ(events, all_callbacks);
+    const auto refresh = [&]
+    {
+        events.clear();
+        return Factory::refresh_multi_column_rhs(
+            terms, boundary, {}, {.cached_matrix = system.matrix, .cached_rhs = system.rhs});
+    };
+    const auto check = [&](double left, double right)
+    {
+        if (owner)
+        {
+            // Unit volume, storage/dt + sink = 8. The second inventory is already extensive.
+            EXPECT_DOUBLE_EQ(matrix_row(*system.matrix, 0).at(0), 8.);
+            EXPECT_DOUBLE_EQ(system.rhs->getData(0)[0], left);
+            EXPECT_DOUBLE_EQ(system.rhs->getData(1)[0], right);
+        }
+    };
+    check(25., 8.);
+    reject = true;
+    EXPECT_THROW((void) refresh(), std::runtime_error);
+    EXPECT_EQ(events, local_callbacks);
+    check(25., 8.);
+    reject = false;
+    // Six unit faces give a net contribution of 6 * 0.5 * gradient.
+    for (const double gradient : {1., 0.})
+    {
+        normal_gradient = gradient;
+        const auto refreshed = refresh();
+        EXPECT_EQ(events, all_callbacks);
+        EXPECT_EQ(refreshed.matrix.get(), system.matrix.get());
+        EXPECT_EQ(refreshed.rhs.get(), system.rhs.get());
+        EXPECT_DOUBLE_EQ(refreshed.timings.matrix_assembly_seconds, 0.);
+        check(25. + 3. * gradient, 8. - 6. * gradient);
     }
 }
 

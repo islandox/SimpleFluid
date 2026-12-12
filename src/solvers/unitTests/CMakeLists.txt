@@ -802,7 +802,7 @@ simplefluid_add_mpi_test(
     NAME CoupledPreconditionerValidation_2procs
     TARGET testCoupledPressureVelocitySolver
     PROCS 2
-    ARGS "--gtest_filter=*RejectsRankLocalInvalidPreconditionerStateCollectively*"
+    ARGS "--gtest_filter=*RejectsRankLocalInvalidPreconditionerStateCollectively*:*RejectsInvalidOrRankDivergentPurposeBeforeNumericMutation*"
     LABELS "mpi;coupled;collective"
     TIMEOUT 60)
 
@@ -834,7 +834,7 @@ simplefluid_add_mpi_test(
     NAME BelosSolvePreflight_2procs
     TARGET testBelosLinearSolver
     PROCS 2
-    ARGS "--gtest_filter=BelosLinearSolverTest.CollectiveSolvePreflightPreservesSolutionOnDisagreement"
+    ARGS "--gtest_filter=BelosLinearSolverTest.CollectiveSolvePreflightPreservesSolutionOnDisagreement:BelosLinearSolverTest.PerColumnZeroShortcutIncludesTheExactBoundAndKeepsOriginalSlots"
     LABELS "mpi;linear_solver;multi_rhs;empty_rank"
     TIMEOUT 60)
 

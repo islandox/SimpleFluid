@@ -3185,6 +3185,54 @@ TEST(BelosLinearSolverTest, GmresAsymmetricGapAccountingMatchesScalarColumns)
     EXPECT_EQ(batched.column_statistics[1].iterations, 6);
 }
 
+TEST(BelosLinearSolverTest, PerColumnZeroShortcutIncludesTheExactBoundAndKeepsOriginalSlots)
+{
+    const auto matrix = distributed_diagonal_matrix(Tpetra::getDefaultComm(), {4.});
+    const auto map = matrix->getRowMap();
+    Pack::multi_vector_type rhs(map, 3), solution(map, 3);
+    rhs.getVectorNonConst(0)->putScalar(0.25);
+    rhs.getVectorNonConst(1)->putScalar(16.); // Inactive, even though this is the largest norm.
+    rhs.getVectorNonConst(2)->putScalar(1.);
+    for (const auto backend : {SimpleFluid::LinearSolverBackend::Gmres, SimpleFluid::LinearSolverBackend::Cg,
+             SimpleFluid::LinearSolverBackend::BiCGStab})
+    {
+        SCOPED_TRACE(SimpleFluid::to_string(backend));
+        SimpleFluid::BelosLinearSolver<Pack> solver;
+        SimpleFluid::MultiRhsSolveOptions options;
+        options.solver.backend = backend;
+        options.active_columns = {true, false, true};
+        options.solver.absolute_tolerance = 0.25;
+        options.column_policies.resize(3);
+        options.column_policies[2].absolute_tolerance = 1.;
+        solution.putScalar(7.);
+        const auto skipped = solver.solve_multi_rhs_from_zero_with_statistics(matrix, rhs, solution, options);
+        ASSERT_TRUE(skipped.converged);
+        ASSERT_EQ(skipped.column_statistics.size(), 3u);
+        EXPECT_EQ(skipped.iterations, 0);
+        EXPECT_EQ(skipped.operator_apply_calls, 0u);
+        for (std::size_t c = 0; c < 3; ++c)
+        {
+            EXPECT_TRUE(skipped.column_statistics[c].skipped_zero);
+            const double expected_norm = c == 0 ? 0.25 : (c == 1 ? 0. : 1.);
+            EXPECT_DOUBLE_EQ(skipped.column_statistics[c].rhs_norm, expected_norm);
+            EXPECT_DOUBLE_EQ(skipped.column_statistics[c].true_residual_norm, expected_norm);
+            for (const auto x : solution.getData(c))
+                EXPECT_DOUBLE_EQ(x, 0.);
+        }
+
+        options.column_policies[2].absolute_tolerance = std::nextafter(1., 0.);
+        const auto solved = solver.solve_multi_rhs_from_zero_with_statistics(matrix, rhs, solution, options);
+        ASSERT_TRUE(solved.converged);
+        ASSERT_EQ(solved.column_statistics.size(), 3u);
+        EXPECT_GT(solved.operator_apply_calls, 0u);
+        EXPECT_TRUE(solved.column_statistics[1].skipped_zero);
+        EXPECT_FALSE(solved.column_statistics[2].skipped_zero);
+        EXPECT_DOUBLE_EQ(solved.column_statistics[2].rhs_norm, 1.);
+        for (const auto x : solution.getData(2))
+            EXPECT_NEAR(x, 0.25, 1.e-13);
+    }
+}
+
 TEST(BelosLinearSolverTest, CollectiveSolvePreflightPreservesSolutionOnDisagreement)
 {
     const auto comm = Tpetra::getDefaultComm();
