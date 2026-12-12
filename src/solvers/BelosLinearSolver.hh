@@ -490,8 +490,8 @@ bool solve_linear_system(const Teuchos::RCP<const typename Pack::matrix_type>& m
     return solve_linear_system<Pack>(op, rhs, solution, options);
 }
 
-// Compiled for the default pack. A non-default pack must include
-// "solvers/BelosLinearSolver.tcc" in the translation unit that instantiates it.
+// Compiled for the default pack. For a custom pack, follow
+// solvers/explicit_instantiation/BelosLinearSolver.cc and instantiate that pack.
 extern template class BelosLinearSolver<DefaultTpetraTypes>;
 
 } // namespace SimpleFluid

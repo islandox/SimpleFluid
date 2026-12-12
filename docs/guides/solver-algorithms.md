@@ -93,6 +93,38 @@ finite initial power density on every rank, including empty owners. Rejected
 inputs leave the registry unchanged. The solver and coupler enable physical
 transport after a successful `add_temperature_source` call.
 
+## Batched linear solves
+
+`solvers/explicit_instantiation/BelosLinearSolver.cc` includes
+`BelosLinearSolver.tcc` and each implementation fragment under
+`solvers/details/belos/` directly before instantiating the default Tpetra
+type pack. The fragments use private headers for their shared declarations
+and storage layouts. Consumers include `solvers/BelosLinearSolver.hh`.
+A custom type pack uses its own explicit-instantiation source with the same
+direct includes.
+
+`BatchPreparation.tcc` validates the distributed inputs, selects active
+columns, and maps packed results back to the original column positions.
+`ColumnAcceptance.tcc` resolves the same per-column overrides for that
+validation and for the solve. A zero initial guess can skip the entire
+batch only when every active column in it has a positive absolute bound
+and its finite RHS norm is at or below that bound. Otherwise the original
+operator and RHS determine final acceptance.
+
+`BelosBatchSolve.tcc` retains the Belos manager and its iteration recorder.
+GMRES correction requires all rejected columns to lie within the residual
+gap and allows up to four corrections. The native batched CG and BiCGStab
+paths in `NativeBatchSolve.tcc` allow up to two corrections and track
+breakdown and eligibility independently for each column. Both paths use
+`DefectCorrection.tcc` to group eligible columns with equal remaining
+iteration budgets and correction tolerances. A correction never renews
+the original iteration budget.
+
+The native passes compact surviving columns in order. PCG and BiCGStab
+each retain their own recurrence data, including the BiCGStab intermediate
+residual check before the second operator application. Per-column work
+and residuals are reported in the original input order.
+
 ## Corrected pressure projection
 
 `PressureProjectionEquation` supplies the pressure boundaries, continuity
