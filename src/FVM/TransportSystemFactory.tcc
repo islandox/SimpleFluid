@@ -1,11 +1,14 @@
 /** @file FVM/TransportSystemFactory.tcc
  * @brief Compiled factory definitions; opt in for custom mesh/type providers.
  */
-#pragma once
+
 #include "utils/export_helper.hh"
 
 #include "geometry/MeshConcepts.hh"
-#include "FVM/details/TransportSystemFactory.tcc"
+#include "FVM/details/FieldStoredTransportSystem.hh"
+#include "FVM/details/TransportSystemFactory.hh"
+
+#include <utility>
 
 namespace SimpleFluid::FVM
 {

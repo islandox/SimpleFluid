@@ -274,6 +274,13 @@ struct StoredScalarAssemblyMetadata
     bool rhs_only = false;
 };
 
+/** Shared coefficient assembly for weighted scalar and temperature providers. */
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
+SIMPLEFLUID_LOCAL TransportSystem<Pack> assemble_stored_scalar_coefficients(
+    StoredScalarAssemblyTerms<Pack, MeshType> terms, CoefficientTransportBoundary<Pack, MeshType> boundary,
+    WeightedScalarAssemblyOptions<Pack, MeshType> options, WeightedScalarAssemblyContext<Pack, MeshType> resources,
+    StoredScalarAssemblyMetadata metadata);
+
 } // namespace detail
 } // namespace SimpleFluid::FVM
 

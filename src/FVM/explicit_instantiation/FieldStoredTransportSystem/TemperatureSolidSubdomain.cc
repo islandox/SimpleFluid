@@ -1,6 +1,12 @@
-/** @brief Individual compiled transport factory overloads. */
-#include "FVM/details/FieldStoredTransportSystem.tcc"
+/** @file TemperatureSolidSubdomain.cc
+ * @brief Individual compiled transport factory overloads.
+ */
 #include "FVM/TransportSystemFactory.tcc"
+#include "FVM/details/TransportSystemFactory.tcc"
+#include "FVM/details/transport/AssemblyPreparation.tcc"
+#include "FVM/details/transport/NonOrthogonalAssembly.tcc"
+#include "FVM/details/transport/ScalarAssembly.tcc"
+#include "FVM/details/transport/WeightedAndTemperature.tcc"
 #include "geometry/SolidSubdomain.hh"
 
 namespace SimpleFluid::FVM
