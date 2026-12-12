@@ -16,19 +16,25 @@
 #include "geometry/PlanarALEMeshMotion.hh"
 #include "geometry/MeshReorderingFactory.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
+#include "io/unitTests/test_vtu_helpers.hh"
 #include "solvers/BoussinesqSolver.hh"
 #include "solvers/FluidSolver.hh"
 #include "utils/testing_environment.hh"
 
 #include <algorithm>
+#include <array>
+#include <charconv>
 #include <chrono>
 #include <cmath>
+#include <cstddef>
+#include <cstdint>
 #include <filesystem>
 #include <fstream>
 #include <iterator>
 #include <memory>
 #include <numbers>
 #include <string>
+#include <string_view>
 #include <type_traits>
 #include <vector>
 
@@ -733,13 +739,24 @@ TEST(FluidSolverTest,
 }
 
 /**
- * @brief Ensure VTU output contains pressure and velocity but excludes
- *        temperature when no thermal model is active.
+ * @brief Check VTU pressure and velocity from owned storage with stale overlap copies.
  */
 TEST(FluidSolverTest, WritesOnlyCoreFluidFields)
 {
-    auto mesh = make_single_cell_mesh();
+    auto mesh = make_two_cell_line_mesh();
     SimpleFluid::FluidSolver<Pack> solver(mesh, {});
+    ASSERT_EQ(mesh->num_owned_cells(), 2u);
+    constexpr std::array pressure{17.0, 24.0};
+    constexpr std::array velocity{1.25, 2.5, 3.75, 4.5, 5.25, 6.75};
+    solver.pressure().put_value(-1.0);
+    solver.velocity().put_value({-2.0, -3.0, -4.0});
+    for (Pack::local_ordinal_type cell = 0; cell < 2; ++cell)
+    {
+        const auto index = static_cast<std::size_t>(cell);
+        const auto offset = 3 * index;
+        solver.pressure().set_owned_value(cell, pressure[index]);
+        solver.velocity().set_owned_value(cell, {velocity[offset], velocity[offset + 1], velocity[offset + 2]});
+    }
 
     const auto unique_id =
         std::chrono::steady_clock::now().time_since_epoch().count();
@@ -749,16 +766,50 @@ TEST(FluidSolverTest, WritesOnlyCoreFluidFields)
            + std::to_string(unique_id) + ".vtu");
     solver.write_solution_vtu(output_file.string());
 
-    std::ifstream input(output_file);
+    std::ifstream input(output_file, std::ios::binary);
     ASSERT_TRUE(input.good());
     const std::string contents(
         (std::istreambuf_iterator<char>(input)),
         std::istreambuf_iterator<char>());
-    EXPECT_NE(contents.find("Name=\"pressure\""), std::string::npos);
-    EXPECT_NE(contents.find("Name=\"velocity\""), std::string::npos);
-    EXPECT_EQ(contents.find("Name=\"temperature\""), std::string::npos);
-
+    input.close();
     std::filesystem::remove(output_file);
+
+    const std::string_view marker = "<AppendedData encoding=\"raw\">\n_";
+    const auto appended = contents.find(marker);
+    ASSERT_NE(appended, std::string::npos);
+    const std::string_view metadata(contents.data(), appended);
+    const std::string_view payload(contents.data() + appended + marker.size(),
+                                   contents.size() - appended - marker.size());
+    EXPECT_EQ(metadata.find("Name=\"temperature\""), std::string_view::npos);
+
+    const auto expect_cell_data = [&](std::string_view declaration, const auto& expected)
+    {
+        SCOPED_TRACE(declaration);
+        const auto start = metadata.find(declaration);
+        ASSERT_NE(start, std::string_view::npos);
+        const auto* offset_begin = metadata.data() + start + declaration.size();
+        const auto* metadata_end = metadata.data() + metadata.size();
+        std::size_t offset{};
+        const auto [end, error] = std::from_chars(offset_begin, metadata_end, offset);
+        ASSERT_EQ(error, std::errc{});
+        ASSERT_NE(end, metadata_end);
+        ASSERT_EQ(*end, '"');
+
+        constexpr auto header_size = sizeof(std::uint64_t);
+        const auto data_size = expected.size() * sizeof(double);
+        ASSERT_LE(offset, payload.size());
+        ASSERT_GE(payload.size() - offset, header_size + data_size);
+        using SimpleFluid::test::read_little_endian;
+        ASSERT_EQ(read_little_endian<std::uint64_t>(payload, offset), data_size);
+        for (std::size_t i = 0; i < expected.size(); ++i)
+            EXPECT_DOUBLE_EQ(read_little_endian<double>(payload, offset + header_size + i * sizeof(double)),
+                             expected[i]);
+    };
+    expect_cell_data("type=\"Float64\" Name=\"pressure\" format=\"appended\" offset=\"", pressure);
+    expect_cell_data("type=\"Float64\" Name=\"velocity\" NumberOfComponents=\"3\" format=\"appended\" offset=\"",
+                     velocity);
+    EXPECT_DOUBLE_EQ(solver.pressure().local_value(0), -1.0);
+    EXPECT_DOUBLE_EQ(solver.velocity().local_value(0).x, -2.0);
 }
 
 /**

@@ -82,7 +82,7 @@ auto collect_owned_scalar_values(
     for (size_t owned = 0; owned < mesh.num_owned_cells(); ++owned)
     {
         values.push_back(static_cast<real_t>(
-            field.local_value(
+            field.owned_value(
                 static_cast<local_ordinal_type>(owned))));
     }
     return values;
@@ -1494,7 +1494,7 @@ VTUWriter FluidSolver<Pack>::fluid_solution_writer() const
     for (size_t lid = 0; lid < d_mesh->num_owned_cells(); ++lid)
     {
         velocity_values.push_back(
-            velocity().local_value(
+            velocity().owned_value(
                 static_cast<local_ordinal_type>(lid)));
     }
 
