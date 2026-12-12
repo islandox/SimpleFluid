@@ -18,6 +18,14 @@
 #include <complex>
 #include <vector>
 
+namespace SimpleFluid::MPIInterfaceTestSupport
+{
+
+const my_mpi::Comm* communicator_address();
+void set_communicator(my_mpi::Comm communicator);
+
+} // namespace SimpleFluid::MPIInterfaceTestSupport
+
 namespace
 {
 
@@ -64,6 +72,26 @@ TEST(MPIInterfaceTest, ExposesCommunicatorAndDatatypeHelpers)
     EXPECT_EQ(duplicate, MPI_COMM_NULL);
     EXPECT_GT(my_mpi::wtick(), 0.0);
     EXPECT_GE(my_mpi::wtime(), 0.0);
+}
+
+TEST(MPIInterfaceTest, SharesActiveCommunicatorAcrossTranslationUnits)
+{
+    using namespace SimpleFluid::MPIInterfaceTestSupport;
+
+    // Linker coalescing of inline wrappers can hide per-translation-unit state.
+    EXPECT_EQ(&my_mpi::comm, communicator_address());
+
+    const my_mpi::Comm previous_communicator = my_mpi::comm;
+    const auto previous_rank_and_size = rank_and_size();
+    set_communicator(MPI_COMM_SELF);
+    EXPECT_EQ(my_mpi::comm, MPI_COMM_SELF);
+    const auto [self_rank, self_size] = rank_and_size();
+    EXPECT_EQ(self_rank, 0);
+    EXPECT_EQ(self_size, 1);
+
+    set_communicator(previous_communicator);
+    EXPECT_EQ(my_mpi::comm, previous_communicator);
+    EXPECT_EQ(rank_and_size(), previous_rank_and_size);
 }
 
 /**
