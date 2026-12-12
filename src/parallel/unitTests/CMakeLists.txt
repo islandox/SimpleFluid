@@ -33,6 +33,17 @@ simplefluid_add_mpi_test(
   LABELS mpi
   TIMEOUT 120)
 
+add_executable(testCollectiveAgreement testCollectiveAgreement.cc)
+target_link_libraries(testCollectiveAgreement SimpleFluid::Fields GTest::gtest_main)
+simplefluid_configure_test_executable(testCollectiveAgreement)
+simplefluid_discover_tests(testCollectiveAgreement)
+simplefluid_add_mpi_test(
+  NAME CollectiveAgreement_2procs
+  TARGET testCollectiveAgreement
+  PROCS 2
+  LABELS "mpi;parallel"
+  TIMEOUT 60)
+
 add_executable(testMPIInterface testMPIInterface.cc testMPIInterfaceCommunicator.cc)
 set_source_files_properties(testMPIInterfaceCommunicator.cc PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 target_link_libraries(testMPIInterface SimpleFluid::Fields GTest::gtest_main)

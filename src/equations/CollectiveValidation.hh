@@ -11,8 +11,11 @@
 
 #pragma once
 
+#include "parallel/CollectiveAgreement.hh"
+
 #include <Teuchos_CommHelpers.hpp>
 
+#include <concepts>
 #include <exception>
 #include <functional>
 #include <iterator>
@@ -33,44 +36,33 @@ struct CollectiveValidationBatchScratch
     std::vector<unsigned char> globally_active;
 };
 
-/**
- * @brief Run pure local work and propagate a failure to every rank.
- *
- * The operation must not communicate. A collective reduction follows it so
- * every rank fails before a caller enters its next import, assembly, or solve.
- * The rank where the failure originated retains its original exception; peers
- * receive a runtime error containing @p context.
- */
-template<class MeshType, class Operation>
-void collective_local_validation(const MeshType& mesh, std::string_view context, Operation&& operation)
+/** Context may be a string or a factory for diagnostics that require allocation. */
+inline std::string context_text(std::string_view context)
 {
-    std::exception_ptr local_error;
-    try
-    {
-        std::forward<Operation>(operation)();
-    }
-    catch (...)
-    {
-        local_error = std::current_exception();
-    }
+    return std::string(context);
+}
 
-    const int local_failed = local_error ? 1 : 0;
-    int any_failed = 0;
-    Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 1, &local_failed, &any_failed);
-    if (any_failed == 0)
-    {
-        return;
-    }
-    if (local_error)
-    {
-        std::rethrow_exception(local_error);
-    }
-    throw std::runtime_error(std::string(context) + " failed on another rank.");
+template<class Context>
+    requires std::invocable<const Context&>
+std::string context_text(const Context& context)
+{
+    return std::string(std::invoke(context));
+}
+
+/** Run noncommunicating work on every mesh rank. A failing rank rethrows
+ *  its own exception. Only peers of a failing rank format the context.
+ */
+template<class MeshType, class Operation, class Context = std::string_view>
+void collective_local_validation(const MeshType& mesh, const Context& context, Operation&& operation)
+{
+    const auto error = detail::capture_local_failure(std::forward<Operation>(operation));
+    detail::collective_agree(*mesh.owned_cell_map()->getComm(), error,
+        [&] { return std::runtime_error(context_text(context) + " failed on another rank."); });
 }
 
 /** @brief Require one scalar configuration value on every rank. */
-template<class MeshType, class Value>
-void require_uniform_value(const MeshType& mesh, Value local_value, std::string_view context)
+template<class MeshType, class Value, class Context = std::string_view>
+void require_uniform_value(const MeshType& mesh, Value local_value, const Context& context)
 {
     Value minimum = {};
     Value maximum = {};
@@ -79,7 +71,7 @@ void require_uniform_value(const MeshType& mesh, Value local_value, std::string_
     Teuchos::reduceAll(*communicator, Teuchos::REDUCE_MAX, 1, &local_value, &maximum);
     if (minimum != maximum)
     {
-        throw std::invalid_argument(std::string(context) + " must agree on every rank.");
+        throw std::invalid_argument(context_text(context) + " must agree on every rank.");
     }
 }
 
@@ -141,15 +133,9 @@ const std::vector<unsigned char>& collective_local_validation_batch(const MeshTy
     Teuchos::reduceAll(*communicator, Teuchos::REDUCE_SUM, static_cast<int>(local_status.size()), local_status.data(),
         global_status.data());
 
-    const bool any_failed = global_status.back() != 0;
-    if (any_failed)
-    {
-        if (local_error)
-        {
-            std::rethrow_exception(local_error);
-        }
-        throw std::runtime_error(std::string(context) + " failed on another rank.");
-    }
+    if (global_status.back() != 0)
+        detail::throw_collective_failure(local_error,
+            [&] { return std::runtime_error(context_text(context) + " failed on another rank."); });
 
     const auto rank_count = communicator->getSize();
     for (size_t operation_index = 0; operation_index < operation_count; ++operation_index)

@@ -1163,7 +1163,8 @@ auto MultiphysicsSolverCoupler<Pack>::configure_free_surface(
                     { collective_detail::collective_local_validation(*mesh, label, operation); },
                     [mesh](std::string_view label, const std::string& local)
                     {
-                        collective_detail::collective_local_validation(*mesh, std::string(label) + " size",
+                        collective_detail::collective_local_validation(*mesh,
+                            [&] { return std::string(label) + " size"; },
                             [&]
                             {
                                 if (local.size() > std::size_t(std::numeric_limits<int>::max()))
@@ -1172,7 +1173,7 @@ auto MultiphysicsSolverCoupler<Pack>::configure_free_surface(
                         collective_detail::require_uniform_value(*mesh, static_cast<int>(local.size()), label);
                         std::string root;
                         collective_detail::collective_local_validation(
-                            *mesh, std::string(label) + " buffer", [&] { root = local; });
+                            *mesh, [&] { return std::string(label) + " buffer"; }, [&] { root = local; });
                         if (!root.empty())
                             Teuchos::broadcast(
                                 *mesh->owned_cell_map()->getComm(), 0, static_cast<int>(root.size()), root.data());
