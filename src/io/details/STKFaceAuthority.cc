@@ -2,7 +2,7 @@
  *  @brief Sparse whole-record face authority for transient mesh input.
  */
 #include "io/details/STKFaceAuthority.hh"
-#include "parallel/CollectiveConstruction.hh"
+#include "parallel/CollectiveAgreement.hh"
 #include "parallel/NativeMeshDirectory.hh"
 #include "utils/PacketCodec.hh"
 
@@ -38,7 +38,7 @@ using Key = std::vector<ID>;
 template<class Function> void phase(const Teuchos::Comm<int>& comm, const char* name, Function&& function)
 {
     detail::collective_stage(comm,
-        detail::collective_peer_error(std::string("STK input face authority failed on another rank: ") + name),
+        detail::collective_peer_error("STK input face authority failed on another rank: ", name),
         std::forward<Function>(function));
 }
 

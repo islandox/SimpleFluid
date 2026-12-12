@@ -5,6 +5,7 @@
 #include "geometry/details/NativeMeshAssembly.hh"
 #include "io/details/STKBackendBridge.hh"
 #include "io/details/STKFaceAuthority.hh"
+#include "parallel/CollectiveAgreement.hh"
 
 #include <Teuchos_CommHelpers.hpp>
 #include <Teuchos_DefaultMpiComm.hpp>
@@ -36,15 +37,7 @@ using Key = std::vector<ID>;
 
 void agree(const Teuchos::Comm<int>& comm, const std::exception_ptr& error, const char* message)
 {
-    const int failed = error ? 1 : 0;
-    int any = 0;
-    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &failed, &any);
-    if (any)
-    {
-        if (error)
-            std::rethrow_exception(error);
-        throw std::runtime_error(message);
-    }
+    collective_agree(comm, error, collective_peer_error(message));
 }
 
 Key key_for(const stk::mesh::BulkData& bulk, stk::mesh::Entity entity)

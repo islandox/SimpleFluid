@@ -7,6 +7,7 @@
 #include "geometry/mesh/FrontalDelaunay2D.hh"
 #include "geometry/mesh/MiteredCornerPatch.hh"
 #include "geometry/mesh/SweptRZRegionProviders.hh"
+#include "parallel/CollectiveAgreement.hh"
 
 #include <Teuchos_CommHelpers.hpp>
 #include <Tpetra_Core.hpp>
@@ -561,14 +562,8 @@ auto AnnularSemiStructuredMeshFactory::build() const -> Result
     }
     catch (...) { local_error = std::current_exception(); }
     const auto comm = Tpetra::getDefaultComm();
-    const int local_failed = local_error ? 1 : 0;
-    int any_failed = 0;
-    Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, 1, &local_failed, &any_failed);
-    if (any_failed)
-    {
-        if (local_error) std::rethrow_exception(local_error);
-        throw std::invalid_argument("Annular mesh preparation failed on another rank.");
-    }
+    detail::collective_agree(*comm, local_error,
+        [] { return std::invalid_argument("Annular mesh preparation failed on another rank."); });
 
     Result result;
     result.mesh = std::make_shared<Composite>(std::move(regions), std::move(interfaces),
