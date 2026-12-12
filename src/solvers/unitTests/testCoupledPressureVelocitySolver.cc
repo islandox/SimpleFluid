@@ -262,6 +262,62 @@ TEST(CoupledPressureVelocitySolverTest, LegacyZeroTargetRetainsArithmeticInterio
     }
 }
 
+TEST(CoupledPressureVelocitySolverTest, SwitchingTargetOverloadsRefreshesWeightsAndKeepsStructuralZeros)
+{
+    using namespace SimpleFluid;
+    auto geometry =
+        std::make_shared<Meshes::OrthogonalCartesian3D>(Vec3D<ArrReal>{{{0.0, 0.25, 1.0}, {0.0, 1.0}, {0.0, 1.0}}});
+    SP<const Handle> mesh = std::make_shared<Handle>(std::move(geometry));
+    NativeSolver::velocity_field_type velocity(VectorCellFieldDescriptor<Pack>("velocity"), mesh, {});
+    NativeSolver::field_type pressure(ScalarCellFieldDescriptor<Pack>("pressure"), mesh, 0.0);
+    NativeSolver::face_flux_field_type flux(ScalarFaceFieldDescriptor<Pack>("flux"), mesh, 0.0);
+    const BoundaryConditionSet boundaries;
+    const auto cache = FVM::cache_velocity_boundary_conditions<Pack>(mesh, boundaries);
+    const IncompressibleMomentumEquation<Pack, Handle> equation(mesh);
+    const NativeSolver::continuity_target_type zero_target(mesh);
+    TimeStepperOptions options;
+    for (const auto backend : {CoupledOperatorBackend::Assembled, CoupledOperatorBackend::BlockComposite})
+    {
+        options.coupled_operator_backend = backend;
+        NativeSolver solver(mesh);
+        for (const bool explicit_target : {false, true, true, false})
+        {
+            SCOPED_TRACE(to_string(backend));
+            SCOPED_TRACE(explicit_target);
+            const auto system =
+                explicit_target
+                    ? solver.assemble(equation, velocity, pressure, flux, cache, boundaries, options, zero_target)
+                    : solver.assemble(equation, velocity, pressure, flux, cache, boundaries, options);
+            for (size_t owned = 0; owned < mesh->num_owned_cells(); ++owned)
+            {
+                const auto cell = static_cast<Pack::local_ordinal_type>(owned);
+                // The face at x = 1/4 lies one quarter of the way from the
+                // left centroid to the right. Its area is one in both rows.
+                const bool left = mesh->cell_centroid(cell).x < 0.25;
+                const auto neighbor_weight = explicit_target ? (left ? 0.25 : -0.75) : (left ? 0.5 : -0.5);
+                for (const auto* blocks : {&system.gradient, &system.divergence})
+                {
+                    for (size_t component = 0; component < 3; ++component)
+                    {
+                        const auto& block = *(*blocks)[component];
+                        Pack::matrix_type::local_inds_host_view_type columns;
+                        Pack::matrix_type::values_host_view_type values;
+                        block.getLocalRowView(cell, columns, values);
+                        ASSERT_EQ(columns.extent(0), 2U);
+                        const auto self = block.getColMap()->getLocalElement(mesh->cell_global_id(cell));
+                        const auto neighbor = columns(0) == self ? 1U : 0U;
+                        EXPECT_EQ(columns(1 - neighbor), self);
+                        EXPECT_NE(columns(neighbor), self);
+                        EXPECT_DOUBLE_EQ(values(neighbor), component == 0 ? neighbor_weight : 0.0);
+                    }
+                }
+            }
+        }
+        EXPECT_EQ(solver.cache_statistics().matrix_graph_reuses, 3U);
+        EXPECT_EQ(solver.cache_statistics().geometry_block_reuses, 1U);
+    }
+}
+
 TEST(CoupledPressureVelocitySolverTest, AddsIntegratedVolumeTargetToContinuityRhs)
 {
     const auto mesh = make_native_mesh();

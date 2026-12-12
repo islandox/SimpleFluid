@@ -8,9 +8,16 @@
  * @copyright Copyright (c) 2026
  *
  */
-#include "utils/export_helper.hh"
+#include "geometry/MeshHandle.hh"
 
 #include "solvers/CoupledPressureVelocitySolver.tcc"
+#include "solvers/details/coupled/BlockAssembly.tcc"
+#include "solvers/details/coupled/FixedBoundaryFlux.tcc"
+#include "solvers/details/coupled/MomentumAssembly.tcc"
+#include "solvers/details/coupled/PressureGradientStencils.tcc"
+#include "solvers/details/coupled/SchurAssembly.tcc"
+#include "solvers/details/coupled/SchurPreconditioner.tcc"
+#include "solvers/details/coupled/SolverCache.tcc"
 
 namespace SimpleFluid
 {
