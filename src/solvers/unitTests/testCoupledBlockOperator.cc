@@ -14,6 +14,7 @@
 #include "solvers/CoupledPressureVelocitySolver.hh"
 #include "solvers/MomentumSolveDriver.hh"
 #include "utils/testing_environment.hh"
+#include <Teuchos_CommHelpers.hpp>
 #include <cmath>
 #include <gtest/gtest.h>
 #include <limits>
@@ -306,6 +307,55 @@ TEST_P(CompositeMeshTest, ReferenceSolveAndRetainedGenerations)
     expect_near(retained_action, current_action, 100.0);
     EXPECT_EQ(retained.is_null(), !retain_operator);
 }
+
+TEST(CoupledBlockOperatorTest, ReusesPressureGeometryOnRanksWithoutOwnedCells)
+{
+    auto native = test::make_unstructured_hex_line(1, 1.0);
+    using Partitioned = Meshes::PartitionedMesh<Meshes::UnstructuredMesh, Pack>;
+    const auto comm = Tpetra::getDefaultComm();
+    auto partition = MeshPartitioner<Pack>::partition(*native, comm);
+    SP<const Handle> mesh =
+        std::make_shared<Handle>(std::make_shared<Partitioned>(native, std::move(partition.indexer), comm));
+    const int empty = mesh->num_owned_cells() == 0;
+    int empty_ranks = 0;
+    Teuchos::reduceAll(*comm, Teuchos::REDUCE_SUM, 1, &empty, &empty_ranks);
+    ASSERT_EQ(empty_ranks, comm->getSize() - 1);
+
+    VectorCellFieldStored<Pack> velocity(mesh, vec3<double>{}, "u");
+    ScalarCellFieldStored<Pack> pressure(mesh, 0.0, "p");
+    ScalarFaceFieldStored<Pack> flux(mesh, 0.0, "phi");
+    const IncompressibleMomentumEquation<Pack, Handle> equation(mesh);
+    const Solver::continuity_target_type target(mesh);
+    TimeStepperOptions options;
+    for (const auto backend : {Backend::Assembled, Backend::BlockComposite})
+    {
+        options.coupled_operator_backend = backend;
+        BoundaryConditionSet boundaries;
+        boundaries.pressure["xmin"] = {BoundaryConditionType::Neumann, 0.0};
+        const auto boundary = FVM::cache_velocity_boundary_conditions<Pack>(mesh, boundaries);
+        Solver solver(mesh);
+        for (int step = 0; step < 3; ++step)
+        {
+            SCOPED_TRACE(to_string(backend));
+            SCOPED_TRACE(step);
+            // Only the owner sees the patch value change. Every rank must
+            // enter the collective gradient rebuild on this last assembly.
+            if (step == 2 && !empty)
+                boundaries.pressure.at("xmin").value = 2.0;
+            const auto system = solver.assemble(equation, velocity, pressure, flux, boundary, boundaries, options,
+                target, 1.0, nullptr, CoupledAssemblyPurpose::ResidualOnly);
+            EXPECT_EQ(system.map->getGlobalNumElements(), 4U);
+            EXPECT_TRUE(system.pressure_gauge_gid.has_value());
+            EXPECT_TRUE(system.schur.is_null());
+            // The prescribed gradient acts over half a cell with unit face area.
+            EXPECT_DOUBLE_EQ(system.rhs->normInf(), step == 2 ? 1.0 : 0.0);
+        }
+        EXPECT_EQ(solver.cache_statistics().static_geometry_builds, 2U);
+        EXPECT_EQ(solver.cache_statistics().static_geometry_reuses, 1U);
+        EXPECT_EQ(solver.cache_statistics().geometry_block_reuses, 1U);
+    }
+}
+
 TEST(CoupledBlockOperatorTest, ProductionReuseAndStorageRelease)
 {
     const auto mesh = make_mesh(0);
