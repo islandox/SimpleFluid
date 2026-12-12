@@ -351,7 +351,9 @@ public:
      *
      * Rates have inverse-time units:
      * `rms(current - previous) / (time_step * max(rms(current), scale))`.
-     * The current state becomes the reference for the next observation.
+     * A successful observation uses the current state as the next reference.
+     * Invalid reduced sums, normalization, or update rates throw
+     * `std::runtime_error` and preserve the preceding reference.
      */
     SteadyStateUpdateRates<scalar_type> observe(scalar_type time_step);
 

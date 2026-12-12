@@ -43,6 +43,9 @@ through the solver API. See [solver phase timings](solver_timings.md) for
 - Adaptive steady-state orchestration belongs to example drivers. The
   controller adapts pseudo-time and counts accepted physical-update samples;
   it does not own a solver loop or general rollback checkpoint.
+- The steady-state field monitor checks every reduced squared sum and
+  normalized rate before combining turbulence fields. A rejected observation
+  leaves the previous successful sample available for the next comparison.
 - Solution VTU output reads pressure, velocity and other scalar cell data
   directly from owned storage. Writing after an owned-only update does not
   require a halo exchange or change the overlap copy.

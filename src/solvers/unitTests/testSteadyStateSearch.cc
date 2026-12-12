@@ -17,9 +17,13 @@
 #include "solvers/SteadyStateSearch.hh"
 #include "utils/testing_environment.hh"
 
+#include <array>
+#include <cmath>
+#include <cstdlib>
 #include <limits>
 #include <memory>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 
 namespace
@@ -322,6 +326,78 @@ TEST(SteadyStateFieldMonitorTest, SupportsIsothermalVelocityAndTurbulenceFields)
     EXPECT_NEAR(rates.velocity, 0.5, 1.0e-14);
     EXPECT_DOUBLE_EQ(rates.temperature, 0.0);
     EXPECT_NEAR(rates.turbulence, 1.0 / 3.0, 1.0e-14);
+}
+
+TEST(SteadyStateFieldMonitorTest, RejectsNonFiniteDissipationAndPreservesAllBaselines)
+{
+    using Mesh = SimpleFluid::MeshHandle<Pack>;
+    const int ranks = Tpetra::getDefaultComm()->getSize();
+    const char* expected_ranks = std::getenv("SIMPLEFLUID_STEADY_STATE_EXPECTED_RANKS");
+    ASSERT_EQ(ranks, expected_ranks ? std::stoi(expected_ranks) : 1);
+    auto mesh = std::make_shared<Mesh>(
+        std::make_shared<Mesh::Cartesian>(SimpleFluid::Vec3D<SimpleFluid::ArrReal>{{
+            {0.0, 1.0}, {0.0, 1.0}, {0.0, 1.0}}}),
+        Mesh::DistributionOptions{.allow_empty_partitions = true,
+            .orthogonal_partitions = std::array<std::size_t, 3>{static_cast<std::size_t>(ranks), 1, 1}});
+    EXPECT_EQ(mesh->owned_cell_map()->getGlobalNumElements(), 1u);
+    EXPECT_LE(mesh->num_owned_cells(), 1u);
+
+    SimpleFluid::VectorCellFieldStored<Pack> velocity(mesh, SimpleFluid::vec3<double>{1.0, 0.0, 0.0}, "velocity");
+    SimpleFluid::ScalarCellFieldStored<Pack> temperature(mesh, 12.0, "temperature");
+    SimpleFluid::ScalarCellFieldStored<Pack> turbulent_kinetic_energy(mesh, 2.0, "k");
+    SimpleFluid::ScalarCellFieldStored<Pack> dissipation_rate(mesh, 4.0, "epsilon");
+    SimpleFluid::SteadyStateFieldMonitor<Pack> monitor(mesh, 10.0);
+    monitor.initialize(velocity, temperature, {&turbulent_kinetic_energy, &dissipation_rate});
+
+    if (mesh->num_owned_cells() != 0)
+    {
+        velocity.set_owned_value(0, {4.0, 0.0, 0.0});
+        temperature.set_owned_value(0, 18.0);
+        turbulent_kinetic_energy.set_owned_value(0, 5.0);
+        dissipation_rate.set_owned_value(0, std::numeric_limits<double>::quiet_NaN());
+    }
+    EXPECT_THROW(monitor.observe(2.0), std::runtime_error);
+
+    if (mesh->num_owned_cells() != 0)
+    {
+        velocity.set_owned_value(0, {2.0, 0.0, 0.0});
+        temperature.set_owned_value(0, 14.0);
+        turbulent_kinetic_energy.set_owned_value(0, 8.0);
+        dissipation_rate.set_owned_value(0, 5.0);
+    }
+    const auto rates = monitor.observe(2.0);
+    EXPECT_NEAR(rates.velocity, 0.25, 1.0e-14);
+    EXPECT_NEAR(rates.temperature, 0.25, 1.0e-14);
+    EXPECT_NEAR(rates.turbulence, 0.375, 1.0e-14);
+    EXPECT_DOUBLE_EQ(monitor.observe(2.0).maximum(), 0.0);
+}
+
+TEST(SteadyStateFieldMonitorTest, RejectsOverflowingSquaredStateWithFiniteSquaredDelta)
+{
+    auto mesh = make_single_cell_mesh();
+    const double huge = std::ldexp(1.0, std::numeric_limits<double>::max_exponent / 2);
+    SimpleFluid::VectorCellFieldStored<Pack> velocity(
+        mesh, SimpleFluid::vec3<double>{huge / 2.0, 0.0, 0.0}, "velocity");
+    SimpleFluid::SteadyStateFieldMonitor<Pack> monitor(mesh, 0.0);
+    monitor.initialize(velocity, {});
+
+    velocity.set_owned_value(0, {huge, 0.0, 0.0});
+    EXPECT_THROW(monitor.observe(2.0), std::runtime_error);
+
+    velocity.set_owned_value(0, {huge / 4.0, 0.0, 0.0});
+    EXPECT_NEAR(monitor.observe(2.0).velocity, 0.5, 1.0e-14);
+}
+
+TEST(SteadyStateFieldMonitorTest, RejectsOverflowingUpdateNormalization)
+{
+    auto mesh = make_single_cell_mesh();
+    SimpleFluid::VectorCellFieldStored<Pack> velocity(mesh, SimpleFluid::vec3<double>{1.0, 0.0, 0.0}, "velocity");
+    SimpleFluid::SteadyStateFieldMonitor<Pack> monitor(mesh, 0.0);
+    monitor.initialize(velocity, {});
+
+    velocity.set_owned_value(0, {2.0, 0.0, 0.0});
+    EXPECT_THROW(monitor.observe(std::numeric_limits<double>::max()), std::runtime_error);
+    EXPECT_NEAR(monitor.observe(2.0).velocity, 0.25, 1.0e-14);
 }
 
 TEST(FluidSolverAdaptiveTimeStepTest, UpdatesTimeStepAndComputesMaximumCourantNumber)

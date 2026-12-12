@@ -101,6 +101,15 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       ${TEST_NAME}
       PROPERTIES LABELS "verification\\;integration"
     )
+  elseif(TEST_NAME STREQUAL "testSteadyStateSearch")
+    simplefluid_discover_tests(${TEST_NAME})
+    simplefluid_add_mpi_test(NAME SteadyStateFieldMonitorRejection_2procs TARGET ${TEST_NAME} PROCS 2
+      ARGS "--gtest_filter=SteadyStateFieldMonitorTest.RejectsNonFiniteDissipationAndPreservesAllBaselines"
+      LABELS "mpi;steady_state;transaction;empty_rank" TIMEOUT 60)
+    if(TEST SteadyStateFieldMonitorRejection_2procs)
+      set_tests_properties(SteadyStateFieldMonitorRejection_2procs PROPERTIES
+        ENVIRONMENT "SIMPLEFLUID_STEADY_STATE_EXPECTED_RANKS=2")
+    endif()
   elseif(TEST_NAME STREQUAL "testALESpeciesConvergence")
     simplefluid_discover_tests(
       ${TEST_NAME}
