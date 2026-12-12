@@ -1,8 +1,12 @@
 /** @file ReferenceWeightedScalar.cc
  * @brief Weighted-scalar factory provider for the generic reference mesh.
  */
-#include "FVM/details/FieldStoredTransportSystem.tcc"
 #include "FVM/TransportSystemFactory.tcc"
+#include "FVM/details/TransportSystemFactory.tcc"
+#include "FVM/details/transport/AssemblyPreparation.tcc"
+#include "FVM/details/transport/NonOrthogonalAssembly.tcc"
+#include "FVM/details/transport/ScalarAssembly.tcc"
+#include "FVM/details/transport/WeightedAndTemperature.tcc"
 #include "TestMeshes.hh"
 #include "fields/FieldStored.tcc"
 

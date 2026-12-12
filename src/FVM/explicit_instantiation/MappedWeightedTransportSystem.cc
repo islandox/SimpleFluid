@@ -1,6 +1,19 @@
-/** @brief Individual compiled transport factory overloads. */
-#include "FVM/details/FieldStoredTransportSystem.tcc"
+/** @file MappedWeightedTransportSystem.cc
+ * @brief Individual compiled transport factory overloads.
+ */
 #include "FVM/TransportSystemFactory.tcc"
+#include "FVM/details/TransportSystemFactory.tcc"
+#include "FVM/details/transport/AssemblyPreparation.tcc"
+#include "FVM/details/transport/NonOrthogonalAssembly.tcc"
+#include "FVM/details/transport/ScalarAssembly.tcc"
+#include "FVM/details/transport/WeightedAndTemperature.tcc"
+#include "FVM/details/TransportRhs.tcc"
+#include "FVM/details/transport/MultiColumnPreparation.tcc"
+#include "FVM/details/transport/BoundarySnapshots.tcc"
+#include "FVM/details/transport/MultiColumnReconstruction.tcc"
+#include "FVM/details/transport/MultiColumnRows.tcc"
+#include "FVM/details/transport/MultiColumnRhs.tcc"
+#include "FVM/details/transport/MultiColumnAssembly.tcc"
 #include "geometry/MeshHandle.hh"
 
 namespace SimpleFluid::FVM

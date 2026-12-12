@@ -1,12 +1,11 @@
 /** @file FVM/details/BasicVectorTransportSystem.tcc
  * @brief Native single-matrix vector transport with condition/value boundary callbacks.
  */
-#pragma once
 
 #include "FVM/details/FieldStoredTransportSystem.hh"
 #include "FVM/TransportSystem.hh"
 #include "FVM/details/TransportAssemblyGeometry.hh"
-#include "FVM/details/TransportRhs.tcc"
+#include "FVM/details/TransportRhs.hh"
 #include "FVM/details/TransportValidation.hh"
 
 #include <Teuchos_CommHelpers.hpp>

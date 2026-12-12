@@ -1,6 +1,11 @@
-/** @brief Individual compiled transport factory overloads. */
-#include "FVM/details/FieldStoredTransportSystem.tcc"
+/** @file VectorMeshHandle.cc
+ * @brief Individual compiled transport factory overloads.
+ */
 #include "FVM/TransportSystemFactory.tcc"
+#include "FVM/details/TransportSystemFactory.tcc"
+#include "FVM/details/transport/AssemblyPreparation.tcc"
+#include "FVM/details/transport/NonOrthogonalAssembly.tcc"
+#include "FVM/details/transport/VectorAssembly.tcc"
 #include "geometry/MeshHandle.hh"
 
 namespace SimpleFluid::FVM

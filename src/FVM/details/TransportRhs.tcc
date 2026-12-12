@@ -1,7 +1,7 @@
 /** @file FVM/details/TransportRhs.tcc
  * @brief Allocation and error paths for basic transport RHS adapters.
  */
-#pragma once
+
 #include "utils/export_helper.hh"
 
 #include "FVM/details/TransportRhs.hh"

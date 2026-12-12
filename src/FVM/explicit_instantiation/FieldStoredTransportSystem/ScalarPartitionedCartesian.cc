@@ -1,6 +1,10 @@
-/** @brief Exported static-Cartesian transport factory specializations. */
-#include "FVM/details/FieldStoredTransportSystem.tcc"
-#include "FVM/TransportSystemFactory.tcc"
+/** @file ScalarPartitionedCartesian.cc
+ * @brief Exported static-Cartesian transport factory specializations.
+ */
+#include "FVM/details/TransportSystemFactory.tcc"
+#include "FVM/details/transport/AssemblyPreparation.tcc"
+#include "FVM/details/transport/NonOrthogonalAssembly.tcc"
+#include "FVM/details/transport/BasicScalarAssembly.tcc"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "geometry/mesh/PartitionedMeshBase.hh"
 

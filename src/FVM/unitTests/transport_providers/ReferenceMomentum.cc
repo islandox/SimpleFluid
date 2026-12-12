@@ -1,8 +1,12 @@
 /** @file ReferenceMomentum.cc
  * @brief Momentum factory provider for the generic reference mesh.
  */
-#include "FVM/details/FieldStoredTransportSystem.tcc"
 #include "FVM/TransportSystemFactory.tcc"
+#include "FVM/details/TransportSystemFactory.tcc"
+#include "FVM/details/transport/AssemblyPreparation.tcc"
+#include "FVM/details/transport/NonOrthogonalAssembly.tcc"
+#include "FVM/details/transport/MomentumStress.tcc"
+#include "FVM/details/transport/MomentumAssembly.tcc"
 #include "TestMeshes.hh"
 #include "fields/FieldStored.tcc"
 
