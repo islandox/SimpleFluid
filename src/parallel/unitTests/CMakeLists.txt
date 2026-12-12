@@ -33,7 +33,8 @@ simplefluid_add_mpi_test(
   LABELS mpi
   TIMEOUT 120)
 
-add_executable(testMPIInterface testMPIInterface.cc)
+add_executable(testMPIInterface testMPIInterface.cc testMPIInterfaceCommunicator.cc)
+set_source_files_properties(testMPIInterfaceCommunicator.cc PROPERTIES SKIP_UNITY_BUILD_INCLUSION ON)
 target_link_libraries(testMPIInterface SimpleFluid::Fields GTest::gtest_main)
 simplefluid_configure_test_executable(testMPIInterface)
 simplefluid_add_mpi_test(

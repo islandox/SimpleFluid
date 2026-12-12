@@ -168,6 +168,12 @@ order as populated ranks. Never early-return before a collective stage on empty
 owners, and keep exception/failure propagation collective across the
 communicator.
 
+`parallel/MPI_interface.hh` exposes a single borrowed communicator through
+`my_mpi::comm` across translation units. It initially selects `MPI_COMM_WORLD`.
+Callers must synchronize `set_comm()` with other wrapper users and restore
+the previous handle before freeing an override. Mesh, field and solver
+operations continue to use their own Teuchos communicators.
+
 ## Repository map and dependency direction
 
 Production code is layered from low-level data types toward applications:
