@@ -11,8 +11,8 @@
 namespace SimpleFluid::FVM
 {
 /** Stateless assembly. Packs are consumed synchronously and never retained.
- * Custom providers need factory and matching builder definitions; the stored
- * route is aggregated by FieldStoredTransportSystem.tcc.
+ * Custom instantiation units include the factory and matching builder
+ * definitions directly. See docs/architecture/transport_system_factory.md.
  */
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType = MeshHandle<Pack>> class TransportSystemFactory
 {

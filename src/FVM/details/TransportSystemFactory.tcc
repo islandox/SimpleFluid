@@ -2,7 +2,6 @@
  * @brief Shared implementation for generic and exported transport factory entries.
  * Implementation-only: included by provider TUs, never by the public header.
  */
-#pragma once
 
 #include "utils/export_helper.hh"
 

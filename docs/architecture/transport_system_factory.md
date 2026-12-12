@@ -64,11 +64,13 @@ represented by that backend.
 | Vector `assemble`, `BasicVectorBoundary` | Yes | Custom provider | Custom provider |
 | Vector `assemble`, `VelocityBoundary` | Yes | Yes | Custom provider |
 | Weighted-scalar `assemble` | Yes | Yes | Custom provider |
+| Weighted-scalar `assemble_multi_column` | Yes | Yes | Custom provider |
+| `refresh_multi_column_rhs` | Yes | Yes | Custom provider |
 | Temperature `assemble` | Yes | Yes | Yes |
 | `refresh_temperature_rhs` | Yes | Yes | Yes |
 | Momentum `assemble` | Yes | Yes | Custom provider |
 
-These are seven compiled public entries for `MeshHandle`, six for Cartesian,
+These are nine compiled public entries for `MeshHandle`, eight for Cartesian,
 and three for `SolidSubdomain`. The declaration-only link guard and exact ELF
 factory inventory cover these entries. Here Cartesian means
 `Meshes::PartitionedMesh<Meshes::OrthogonalCartesian3D, Pack>`. The full
@@ -86,6 +88,7 @@ The public packs also restrict resources by family and backend:
 | Basic vector with full conditions | Two-point diffusion | None |
 | Vector with velocity selector | Non-orthogonal treatment | Geometry; ALE |
 | Weighted scalar | Scalar discretization, non-orthogonal treatment, coefficient interpolation | Geometry; ALE, symbolic plan, cached scalar RHS |
+| Multi-column weighted scalar | Shared scalar discretization, non-orthogonal treatment and coefficient interpolation | Geometry, ALE, symbolic plan, cached multivector RHS |
 | Temperature | Scalar discretization, non-orthogonal treatment, coefficient interpolation | Geometry; ALE |
 | Momentum | Non-orthogonal treatment, coefficient interpolation, assembly mode | Geometry; ALE and tensor gradient workspace |
 
@@ -181,7 +184,7 @@ retains its Backward-Euler-only restriction and the existing geometry, time-step
 and GCL checks. See the
 [planar ALE model](../modeling/planar_free_surface_volume_budget.md).
 
-## Storage reuse and temperature RHS refresh
+## Storage reuse and RHS refresh
 
 `assemble()` rebuilds numerical matrix values on every call, including when a
 compatible matrix allocation/graph is supplied in `context.cached_matrix`.
@@ -190,6 +193,16 @@ the RHS must use the exact owned map and its values are reset. Reusing geometry
 or allocation does not assert unchanged coefficients, time step, boundary
 conditions, fluxes, or geometry epoch. Graph and identity validation remains in
 the owning assembly path.
+
+`assemble_multi_column()` and `refresh_multi_column_rhs()` validate column
+metadata before sampling cell and boundary callbacks. Both use the same
+storage and face contributions. Refresh requires an existing compatible
+matrix whose coefficients remain valid for the request. Its row traversal
+omits matrix writes. For upwind with zero boundary data and no implicit
+non-orthogonal correction, refresh computes the storage and source terms
+directly. Any explicit correction still runs afterward. Both paths enforce
+fixed values and reduce column activity across all ranks, including empty
+owners. The caller must reassemble when matrix inputs change.
 
 `refresh_temperature_rhs()` requires an existing operator in
 `context.cached_matrix` and preserves its numerical values while recomputing
@@ -315,28 +328,34 @@ enumerate redundant `extern template` declarations. The retired
 assembly helpers remain local to their owning image; finding a single
 `assemble` export does not establish all families.
 
-`FVM/details/TransportSystemFactory.hh` declares the shared private factory
-helpers. Its matching `.tcc` includes builder declarations, not heavy assembly
-definitions.
-Stored builder declarations reuse `FVM/details/FieldStoredTransportSystem.hh`.
-The owning factory provider units include the appropriate builder implementation
-and explicitly instantiate the private entries they require. Including a detail
-declaration header does not provide generic definitions or make a hidden helper
-callable across shared-library boundaries.
+`FVM/details/TransportSystemFactory.hh` declares the shared factory helpers.
+`FVM/details/FieldStoredTransportSystem.hh` declares the stored builders.
+The private `FVM/details/transport/MultiColumnAssembly.hh` holds the layouts
+shared by sampling, reconstruction, assembly and RHS refresh. The entry
+points keep the mesh execution lease alive until all borrowed field views
+and temporary gradients have been released.
 
-A custom stored mesh or type pack supplies the required overload definitions
-through `FVM/FieldStoredTransportSystem.tcc` in a provider translation unit.
-This aggregate includes factory definitions, stored builders and the native
-basic-vector builder in `FVM/details/BasicVectorTransportSystem.tcc`;
-`FVM/TransportSystemFactory.tcc` alone supplies only the factory layer. Explicitly
-instantiate the private builder entries and public overloads needed by that
-provider. Do not instantiate the whole factory class to claim unsupported
-families. For example, with a named `CustomMesh` and matching fields:
+Each explicit-instantiation `.cc` includes the required `.tcc` files directly.
+Each `.tcc` declares its own dependencies and namespaces and compiles
+independently. Include `.ipp` files only at the end of their owning `.hh`.
+Custom providers that used either `FieldStoredTransportSystem.tcc` aggregate
+must replace it with the factory and builder includes for their overloads.
+Use the corresponding provider under `src/FVM/explicit_instantiation/` as a
+guide. For multi-column assembly and refresh, see
+[`MappedWeightedTransportSystem.cc`](../../src/FVM/explicit_instantiation/MappedWeightedTransportSystem.cc).
+
+A weighted scalar provider for a named `CustomMesh` explicitly instantiates
+both the private builder and the public overload. This example assumes the
+field storage and geometry providers already exist.
 
 ```cpp
 #include "CustomMesh.hh"
-#include "FVM/FieldStoredTransportSystem.tcc"
-#include "fields/FieldStored.tcc" // If custom storage lacks compiled providers.
+#include "FVM/TransportSystemFactory.tcc"
+#include "FVM/details/TransportSystemFactory.tcc"
+#include "FVM/details/transport/AssemblyPreparation.tcc"
+#include "FVM/details/transport/NonOrthogonalAssembly.tcc"
+#include "FVM/details/transport/ScalarAssembly.tcc"
+#include "FVM/details/transport/WeightedAndTemperature.tcc"
 
 namespace SimpleFluid::FVM {
 using CustomFactory = TransportSystemFactory<DefaultTpetraTypes, CustomMesh>;
@@ -356,8 +375,9 @@ template TransportSystem<DefaultTpetraTypes> CustomFactory::assemble(
 }
 ```
 
-The native basic-vector provider includes
-`FVM/details/BasicVectorTransportSystem.tcc` and instantiates
+The native basic-vector provider includes `FVM/TransportSystemFactory.tcc`,
+`FVM/details/TransportRhs.tcc` and `FVM/details/BasicVectorTransportSystem.tcc`.
+It instantiates
 `assemble_stored_basic_vector<Pack, MeshType>` plus the corresponding public
 `assemble` overload. Its generic vector RHS adapter retains `.hh` layout,
 `.ipp` callback-dependent updates and `.tcc` allocation/error definitions.

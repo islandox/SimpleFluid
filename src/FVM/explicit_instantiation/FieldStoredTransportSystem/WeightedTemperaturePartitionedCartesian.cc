@@ -1,6 +1,18 @@
-/** @brief Exported static-Cartesian transport factory specializations. */
-#include "FVM/details/FieldStoredTransportSystem.tcc"
-#include "FVM/TransportSystemFactory.tcc"
+/** @file WeightedTemperaturePartitionedCartesian.cc
+ * @brief Exported static-Cartesian transport factory specializations.
+ */
+#include "FVM/details/TransportSystemFactory.tcc"
+#include "FVM/details/transport/AssemblyPreparation.tcc"
+#include "FVM/details/transport/NonOrthogonalAssembly.tcc"
+#include "FVM/details/transport/ScalarAssembly.tcc"
+#include "FVM/details/transport/WeightedAndTemperature.tcc"
+#include "FVM/details/TransportRhs.tcc"
+#include "FVM/details/transport/MultiColumnPreparation.tcc"
+#include "FVM/details/transport/BoundarySnapshots.tcc"
+#include "FVM/details/transport/MultiColumnReconstruction.tcc"
+#include "FVM/details/transport/MultiColumnRows.tcc"
+#include "FVM/details/transport/MultiColumnRhs.tcc"
+#include "FVM/details/transport/MultiColumnAssembly.tcc"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "geometry/mesh/PartitionedMeshBase.hh"
 

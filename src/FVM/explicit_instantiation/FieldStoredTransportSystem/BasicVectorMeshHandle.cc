@@ -1,5 +1,8 @@
-/** @brief Native full-boundary single-matrix vector factory provider. */
+/** @file BasicVectorMeshHandle.cc
+ * @brief Native full-boundary single-matrix vector factory provider.
+ */
 #include "FVM/TransportSystemFactory.tcc"
+#include "FVM/details/TransportRhs.tcc"
 #include "FVM/details/BasicVectorTransportSystem.tcc"
 #include "geometry/MeshHandle.hh"
 
