@@ -109,11 +109,10 @@ SteadyStateFieldMonitor<Pack>::observe(scalar_type time_step)
                                     "step.");
     }
 
-    {
-        return observe_fields(
-            time_step, *d_stored_mesh, *d_stored_velocity,
-            d_stored_temperature, d_stored_additional_scalar_fields);
-    }
+    const auto rates = observe_fields(time_step, *d_stored_mesh, *d_stored_velocity,
+                                      d_stored_temperature, d_stored_additional_scalar_fields);
+    capture_current_state();
+    return rates;
 }
 
 template <TpetraTypePack Pack>
@@ -146,7 +145,6 @@ SteadyStateFieldMonitor<Pack>::observe_fields(
             const auto delta = current - previous;
             velocity_delta_squared += delta * delta;
             velocity_state_squared += current * current;
-            d_previous_velocity[3 * owned + component] = current;
         }
         local_sums[1] += velocity_delta_squared * volume;
         local_sums[2] += velocity_state_squared * volume;
@@ -169,7 +167,6 @@ SteadyStateFieldMonitor<Pack>::observe_fields(
                 temperature_delta * temperature_delta * volume;
             local_sums[4] +=
                 relative_temperature * relative_temperature * volume;
-            d_previous_temperature[owned] = current_temperature;
         }
     }
 
@@ -188,7 +185,6 @@ SteadyStateFieldMonitor<Pack>::observe_fields(
                     static_cast<scalar_type>(mesh.cell_volume(cell));
                 local_sums[5 + 2 * field_id] += delta * delta * volume;
                 local_sums[6 + 2 * field_id] += current * current * volume;
-                d_previous_additional_fields[field_id][owned] = current;
             }
         };
         using additional_field_type =
@@ -209,7 +205,13 @@ SteadyStateFieldMonitor<Pack>::observe_fields(
                        static_cast<int>(local_sums.size()), local_sums.data(), global_sums.data());
     if (!std::isfinite(global_sums[0]) || global_sums[0] <= scalar_type{})
     {
-        throw std::runtime_error("Steady-state monitor found a non-positive global volume.");
+        throw std::runtime_error("Steady-state monitor requires a finite positive global volume.");
+    }
+    if (std::any_of(global_sums.begin() + 1, global_sums.end(), [](scalar_type sum) {
+            return !std::isfinite(sum) || sum < scalar_type{};
+        }))
+    {
+        throw std::runtime_error("Steady-state monitor found an invalid global squared sum.");
     }
 
     const auto relative_rate =
@@ -219,7 +221,16 @@ SteadyStateFieldMonitor<Pack>::observe_fields(
         const auto delta_rms = sqrt(delta_squared / global_sums[0]);
         const auto state_rms = sqrt(state_squared / global_sums[0]);
         const auto denominator = time_step * std::max(state_rms, static_cast<scalar_type>(scale));
-        return delta_rms / denominator;
+        if (!std::isfinite(denominator) || denominator <= scalar_type{})
+        {
+            throw std::runtime_error("Steady-state monitor requires finite positive update normalization.");
+        }
+        const auto rate = delta_rms / denominator;
+        if (!std::isfinite(rate))
+        {
+            throw std::runtime_error("Steady-state monitor produced a non-finite update rate.");
+        }
+        return rate;
     };
 
     SteadyStateUpdateRates<scalar_type> rates;
@@ -234,11 +245,6 @@ SteadyStateFieldMonitor<Pack>::observe_fields(
         rates.turbulence = std::max(rates.turbulence, relative_rate(global_sums[5 + 2 * field_id],
                                                                     global_sums[6 + 2 * field_id],
                                                                     d_scales.turbulence));
-    }
-    if (!std::isfinite(rates.velocity) || !std::isfinite(rates.temperature) ||
-        !std::isfinite(rates.turbulence))
-    {
-        throw std::runtime_error("Steady-state monitor produced a non-finite update rate.");
     }
     return rates;
 }
@@ -305,11 +311,9 @@ void SteadyStateFieldMonitor<Pack>::capture_current_state(
     const AdditionalFields& additional_scalar_fields)
 {
     const auto owned_cells = mesh.num_owned_cells();
-    d_previous_velocity.assign(3 * owned_cells, scalar_type{});
-    d_previous_temperature.assign(
-        temperature == nullptr ? 0 : owned_cells, scalar_type{});
-    d_previous_additional_fields.assign(additional_scalar_fields.size(),
-                                        std::vector<scalar_type>(owned_cells, scalar_type{}));
+    d_previous_velocity.resize(3 * owned_cells);
+    d_previous_temperature.resize(temperature == nullptr ? 0 : owned_cells);
+    d_previous_additional_fields.resize(additional_scalar_fields.size());
 
     const auto velocity_values = velocity.owned_read_view();
     for (size_t owned = 0; owned < owned_cells; ++owned)
@@ -331,13 +335,14 @@ void SteadyStateFieldMonitor<Pack>::capture_current_state(
     }
     for (size_t field_id = 0; field_id < additional_scalar_fields.size(); ++field_id)
     {
+        auto& previous = d_previous_additional_fields[field_id];
+        previous.resize(owned_cells);
         const auto capture_field = [&](const auto* field)
         {
             const auto values = field->owned_read_view();
             for (size_t owned = 0; owned < owned_cells; ++owned)
             {
-                d_previous_additional_fields[field_id][owned] =
-                    values(static_cast<local_ordinal_type>(owned), 0);
+                previous[owned] = values(static_cast<local_ordinal_type>(owned), 0);
             }
         };
         using additional_field_type =
