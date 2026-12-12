@@ -11,14 +11,12 @@
 
 #include <gtest/gtest.h>
 #include "io/VTUWriter.hh"
+#include "test_vtu_helpers.hh"
 
 #include <algorithm>
-#include <array>
-#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <filesystem>
 #include <fstream>
 #include <limits>
@@ -32,6 +30,7 @@ namespace
 {
 
 using namespace SimpleFluid;
+using SimpleFluid::test::read_little_endian;
 
 // ---------------------------------------------------------------------------
 // Helper: read a file into a string
@@ -43,21 +42,6 @@ std::string read_file(const std::string& filename)
     std::ostringstream oss;
     oss << in.rdbuf();
     return oss.str();
-}
-
-/** @brief Decode one little-endian arithmetic value from a binary string. */
-template<class Value>
-Value read_little_endian(const std::string& content, size_t offset)
-{
-    std::array<unsigned char, sizeof(Value)> bytes{};
-    std::memcpy(bytes.data(), content.data() + offset, bytes.size());
-    if constexpr (std::endian::native == std::endian::big)
-    {
-        std::reverse(bytes.begin(), bytes.end());
-    }
-    Value value{};
-    std::memcpy(&value, bytes.data(), bytes.size());
-    return value;
 }
 
 // ---------------------------------------------------------------------------

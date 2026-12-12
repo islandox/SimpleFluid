@@ -43,6 +43,9 @@ through the solver API. See [solver phase timings](solver_timings.md) for
 - Adaptive steady-state orchestration belongs to example drivers. The
   controller adapts pseudo-time and counts accepted physical-update samples;
   it does not own a solver loop or general rollback checkpoint.
+- Solution VTU output reads pressure, velocity and other scalar cell data
+  directly from owned storage. Writing after an owned-only update does not
+  require a halo exchange or change the overlap copy.
 - Planar ALE has a specialized geometry-trial and acceptance loop delegated by
   `MultiphysicsSolverCoupler::step_planar_ale()` to the private `PlanarALEStep`
   schedule in `MultiphysicsSolverCouplerPlanarALE.tcc`. The top-level coupling diagram shows
