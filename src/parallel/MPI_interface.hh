@@ -3,9 +3,9 @@
  * @author islandox (59904740+islandox@users.noreply.github.com)
  * @brief Lightweight C++ wrapper around raw MPI calls with type-deduced datatypes.
  *
- * Provides a thin, zero-overhead wrapper for the MPI C API.  All functions
- * use a static global communicator (`my_mpi::comm`) that defaults to
- * `MPI_COMM_WORLD` and can be overridden with `set_comm()`.
+ * Communicator-dependent calls share a borrowed handle (`my_mpi::comm`)
+ * across translation units. It defaults to `MPI_COMM_WORLD` and can be
+ * overridden with `set_comm()`.
  *
  * The wrapper covers:
  * - Lifecycle (init / finalize / initialized / finalized)
@@ -30,6 +30,14 @@
 #include <complex>
 
 #include "utils/TMP_helpers.hh"
+#include "utils/export_helper.hh"
+
+namespace SimpleFluid::parallel
+{
+// Keep the inline data symbol visible under the component visibility policy
+// and the SimpleFluid ELF version map, even when wrapper functions are local.
+SIMPLEFLUID_PUBLIC_TYPE inline MPI_Comm comm = MPI_COMM_WORLD;
+} // namespace SimpleFluid::parallel
 
 namespace my_mpi
 {
@@ -43,7 +51,7 @@ using ErrorCode = int;
 
 // -- global communicator (defaults to MPI_COMM_WORLD) ---------------------
 
-static inline Comm comm = MPI_COMM_WORLD;
+using SimpleFluid::parallel::comm;
 
 // -- MPI datatype traits --------------------------------------------------
 
@@ -153,7 +161,8 @@ inline ErrorCode comm_rank(int& rank) { return MPI_Comm_rank(comm, &rank); }
 
 // -- communicator management ----------------------------------------------
 
-/// Override the globally active communicator.
+/// Borrow c without duplicating it. Synchronize changes with wrapper users
+/// and restore the previous handle before freeing c.
 inline void set_comm(Comm c) { comm = c; }
 
 /// Wraps MPI_Comm_dup.
