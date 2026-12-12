@@ -612,6 +612,8 @@ public:
 private:
     using pressure_graph_signature_type = std::vector<std::pair<std::string, BoundaryConditionType>>;
 
+    struct SIMPLEFLUID_SOLVERS_LOCAL BlockAssembly;
+
     struct StaticGeometryCache
     {
         BoundaryConditionMap pressure_boundaries;
