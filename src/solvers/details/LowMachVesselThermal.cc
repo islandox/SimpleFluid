@@ -162,24 +162,25 @@ struct Transaction::AitkenHolder
 std::string validate_uniform_signature(
     const LowMachMixtureSolver::Mesh& mesh, const Participant& participant, std::string_view context)
 {
-    std::string signature;
-    collective_detail::collective_local_validation(mesh, std::string(context) + " participant signature",
+    std::string signature, rank_zero_signature;
+    collective_detail::collective_local_validation(mesh,
+        [&] { return std::string(context) + " participant signature"; },
         [&]
         {
             signature = participant.configuration_signature();
             check(signature.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max()),
                 "ThermalStepParticipant configuration signature exceeds MPI message limit.");
+            rank_zero_signature = signature;
         });
-    collective_detail::require_uniform_value(mesh, signature.size(), std::string(context) + " signature length");
-    std::string rank_zero_signature(signature.size(), '\0');
+    collective_detail::require_uniform_value(mesh, signature.size(),
+        [&] { return std::string(context) + " signature length"; });
     if (!signature.empty())
     {
-        if (mesh.owned_cell_map()->getComm()->getRank() == 0)
-            rank_zero_signature = signature;
         Teuchos::broadcast(*mesh.owned_cell_map()->getComm(), 0, static_cast<int>(rank_zero_signature.size()),
             rank_zero_signature.data());
     }
-    collective_detail::collective_local_validation(mesh, std::string(context) + " signature consistency",
+    collective_detail::collective_local_validation(mesh,
+        [&] { return std::string(context) + " signature consistency"; },
         [&]
         {
             check(rank_zero_signature == signature,

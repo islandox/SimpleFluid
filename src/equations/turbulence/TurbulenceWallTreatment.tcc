@@ -60,18 +60,17 @@ template <class Scalar> bool finite_vector(const vec3<Scalar>& value)
  * @tparam Pack Tpetra type pack used by the mesh communicator.
  * @param mesh Distributed mesh.
  * @param value Rank-local string value.
- * @param context Diagnostic label.
+ * @param index Boundary name index in the configured wall list.
  */
 template <SimpleFluid::MeshType MeshType>
-void require_uniform_string(const MeshType& mesh, const std::string& value,
-                            const std::string& context)
+void require_uniform_string(const MeshType& mesh, const std::string& value, size_t index)
 {
-    collective_detail::require_uniform_value(mesh, static_cast<int>(value.size()),
-                                                context + " length");
+    const auto label = [index] { return "Turbulence wall boundary name " + std::to_string(index); };
+    collective_detail::require_uniform_value(mesh, static_cast<int>(value.size()), [&] { return label() + " length"; });
     for (const auto character : value)
     {
         collective_detail::require_uniform_value(mesh, static_cast<int>(static_cast<unsigned char>(character)),
-                                                    context + " characters");
+            [&] { return label() + " characters"; });
     }
 }
 
@@ -530,9 +529,7 @@ void TurbulenceWallTreatment<Pack, Policy, MeshType>::initialize(
                                                 "Turbulence wall boundary-name count");
     for (size_t index = 0; index < d_options.boundary_names.size(); ++index)
     {
-        turbulence_wall_detail::require_uniform_string(*d_mesh, d_options.boundary_names[index],
-                                                       "Turbulence wall boundary name " +
-                                                           std::to_string(index));
+        turbulence_wall_detail::require_uniform_string(*d_mesh, d_options.boundary_names[index], index);
     }
     collective_detail::require_uniform_value(*d_mesh, d_options.c_mu, "Turbulence wall Cmu");
     collective_detail::require_uniform_value(*d_mesh, d_options.kappa, "Turbulence wall kappa");
@@ -562,13 +559,13 @@ void TurbulenceWallTreatment<Pack, Policy, MeshType>::initialize(
     {
         collective_detail::require_uniform_value(
             *d_mesh, static_cast<int>(d_options.roughness_models[index]),
-            "Turbulence wall roughness model " + std::to_string(index));
+            [index] { return "Turbulence wall roughness model " + std::to_string(index); });
         collective_detail::require_uniform_value(
             *d_mesh, d_options.roughness_heights[index],
-            "Turbulence wall roughness height " + std::to_string(index));
+            [index] { return "Turbulence wall roughness height " + std::to_string(index); });
         collective_detail::require_uniform_value(
             *d_mesh, d_options.roughness_constants[index],
-            "Turbulence wall roughness constant " + std::to_string(index));
+            [index] { return "Turbulence wall roughness constant " + std::to_string(index); });
     }
     collective_detail::require_uniform_value(*d_mesh,
                                                 d_options.epsilon_low_re_correction ? 1 : 0,
