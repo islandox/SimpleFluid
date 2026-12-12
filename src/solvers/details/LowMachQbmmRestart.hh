@@ -1,5 +1,5 @@
 /** @file LowMachQbmmRestart.hh
- * @brief Private hashing and provider binding shared with the low-Mach solver.
+ * @brief Private hashing, provider binding and physical restart checks for the low-Mach solver.
  */
 #pragma once
 
@@ -44,4 +44,11 @@ struct SIMPLEFLUID_SOLVERS_LOCAL RestartHash
 SIMPLEFLUID_SOLVERS_LOCAL std::uint64_t restart_forced_physical_fingerprint(
     const LowMachMixtureSolver::Options& options, std::span<const std::shared_ptr<const MixtureThermodynamics>> eos,
     QbmmModelOptions::FamilyTransport transport, bool axial_kinetic = false);
+
+/** Validate a decoded candidate locally. Before staging v14 motion the archived
+ *  new volumes are authoritative. Only count-only migration initializes kinetics.
+ */
+SIMPLEFLUID_SOLVERS_LOCAL void validate_restart_cells(const LowMachMixtureSolver::Mesh& mesh,
+    const LowMachMixtureSolver::Options& options, LowMachMixtureSolver::State& state, bool planar,
+    bool initialize_kinetic, std::span<const double> archived_volumes = {});
 } // namespace SimpleFluid::Reacting::qbmm_restart_detail

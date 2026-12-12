@@ -8,7 +8,9 @@
 #include "geometry/GeometryEpoch.hh"
 #include "solvers/details/LowMachCoupledRestartIo.hh"
 #include "solvers/details/LowMachEqmomNative.hh"
+#include "solvers/details/LowMachQbmmLawInputs.hh"
 #include "solvers/details/LowMachQbmmReport.hh"
+#include "solvers/details/LowMachQbmmRestart.hh"
 #include "solvers/details/LowMachQbmmState.hh"
 #include "solvers/details/LowMachViscousMomentum.hh"
 
@@ -1106,8 +1108,7 @@ Access::PreparedRestore Access::preflight_solver_shard(const LowMachMixtureSolve
             out.state.thermodynamic_pressure = r.number();
             out.saved_trial_nonce = r.word();
             (void) r.word(); // saved logical geometry
-            require(out.state.time >= 0 && std::isfinite(out.state.thermodynamic_pressure) &&
-                        out.state.thermodynamic_pressure > 0 && out.saved_trial_nonce > 0 &&
+            require(out.state.time >= 0 && out.saved_trial_nonce > 0 &&
                         out.saved_trial_nonce != std::numeric_limits<std::uint64_t>::max(),
                 "Invalid coupled v14 solver frame.");
 
@@ -1374,9 +1375,20 @@ Access::PreparedRestore Access::preflight_solver_shard(const LowMachMixtureSolve
             }
             require(r.remaining.empty(), "Trailing bytes in coupled v14 solver shard.");
 
+            const auto execution = acquire_mesh_execution(mesh);
             qbmm_detail::validate_state(d.options, out.state);
             for (const auto& cell : out.state.cells)
+            {
                 eqmom_native_detail::validate_accepted_stock(d.options, cell);
+                qbmm_native_law_detail::validate_kinetic_closure(d.options, mesh, cell);
+            }
+            qbmm_restart_detail::validate_restart_cells(
+                mesh, d.options, out.state, out.has_motion, false, out.motion_new_volumes);
+            // Escape is a separate population flux. The carrier still follows the wall.
+            for (std::size_t f = 0; f < nf; ++f)
+                if (mesh.is_geometry_exterior_face(static_cast<LO>(f)))
+                    require(out.face_flux[f] == (out.has_motion ? out.motion_swept_rates[f] : 0.),
+                        "Coupled v14 exterior carrier flux differs from the accepted wall motion.");
             if (validate_cells)
                 validate_cells(out.state);
         });
