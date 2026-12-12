@@ -1,6 +1,7 @@
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "solvers/details/LowMachCoupledRestartIo.hh"
+#include "solvers/unitTests/QbmmRestartTestSupport.hh"
 #include "utils/testing_environment.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
@@ -9,6 +10,8 @@
 #include <gtest/gtest.h>
 #include <memory>
 #include <numeric>
+#include <optional>
+#include <string_view>
 
 namespace
 {
@@ -17,6 +20,7 @@ namespace Wire = R::coupled_restart_io;
 using namespace SimpleFluid;
 using Solver = R::LowMachMixtureSolver;
 using Coupler = R::ReactingMixtureCoupler;
+using FamilyTransport = R::QbmmModelOptions::FamilyTransport;
 using LO = Solver::Pack::local_ordinal_type;
 testing::Environment* const environment = testing::AddGlobalTestEnvironment(new utils_test::KokkosEnvironment);
 constexpr double gas_constant = 8.31446261815324;
@@ -47,7 +51,7 @@ struct Fixture
     std::shared_ptr<Solver> flow;
     bool bins;
     explicit Fixture(bool separate = false, bool named_bins = false, bool sensible = false, double heat_per_extent = 0.,
-        bool discrete_qbmm = false)
+        std::optional<FamilyTransport> discrete_qbmm = {})
         : bins(named_bins)
     {
         const auto convention =
@@ -85,13 +89,27 @@ struct Fixture
         {
             controls.phase_roles = {{Solver::PhaseRole::BulkLiquid, "liquid"},
                 {Solver::PhaseRole::DispersedGas, "micro"}, {Solver::PhaseRole::DispersedGas, "large"}};
+            R::QbmmClosureVersions versions;
+            controls.qbmm_model.family_transport = *discrete_qbmm;
+            if (*discrete_qbmm == FamilyTransport::KineticEuler)
+            {
+                const R::QbmmLawMetadata slip{"restart-axial-slip", 1, R::QbmmLawKind::NodeSlip,
+                    "constant axial velocity", "m/s"};
+                versions.laws.push_back(slip);
+                controls.qbmm_model.velocity = R::QbmmModelOptions::Velocity::NodeDependentSlip;
+                controls.qbmm_node_slip_laws = {nullptr,
+                    std::make_shared<const R::QbmmNodeSlipLaw>(R::QbmmNodeSlipLaw{slip,
+                        [](const R::QbmmNodeSlipInput&) { return std::array{0., 0., 0.125}; }}),
+                    nullptr};
+            }
+            else if (*discrete_qbmm == FamilyTransport::RealizableLinearSSPRK2)
+                controls.qbmm_model.linear_slope_limiter = R::QbmmModelOptions::LinearSlopeLimiter::TvdMc;
             controls.qbmm_families = {nullptr,
                 std::make_shared<const R::QbmmPopulationSchema>(species, species->fingerprint(), "micro",
                     controls.phase_roles[1], mass_scale,
-                    std::vector<R::QbmmMassFraction>{{donor, 0}, {liquid_product, 0}, {first_gas, 0}, {second_gas, 1}}),
+                    std::vector<R::QbmmMassFraction>{{donor, 0}, {liquid_product, 0}, {first_gas, 0}, {second_gas, 1}},
+                    versions),
                 nullptr};
-            controls.qbmm_model.family_transport = R::QbmmModelOptions::FamilyTransport::RealizableLinearSSPRK2;
-            controls.qbmm_model.linear_slope_limiter = R::QbmmModelOptions::LinearSlopeLimiter::TvdMc;
         }
         flow = std::make_shared<Solver>(grid, phases, controls);
         Solver::State initial;
@@ -185,9 +203,9 @@ void expect_state_equal(const Solver::State& a, const Solver::State& b)
 
 TEST(ReactingMixtureCouplerTest, V14RetainsDiscreteQbmmBalancesAndLegacyReexport)
 {
-    Fixture uninterrupted(false, true, false, 0.0, true);
-    Fixture resumed(false, true, false, 0.0, true);
-    Fixture legacy(false, true, false, 0.0, true);
+    Fixture uninterrupted(false, true, false, 0.0, FamilyTransport::RealizableLinearSSPRK2);
+    Fixture resumed(false, true, false, 0.0, FamilyTransport::RealizableLinearSSPRK2);
+    Fixture legacy(false, true, false, 0.0, FamilyTransport::RealizableLinearSSPRK2);
     const auto make_controller = [](const Fixture& f)
     {
         auto options = f.options();
@@ -240,7 +258,7 @@ struct ArchivedPistonFrame
     std::size_t old_volumes_offset;
 };
 
-ArchivedPistonFrame read_ordinary_piston_frame(std::span<const std::byte> archive)
+std::span<const std::byte> solver_shard(std::span<const std::byte> archive)
 {
     Wire::Reader outer(archive.first(archive.size() - 2 * Wire::word_size));
     outer.expect_word(Wire::coupled_magic, "Expected a coupled Low-Mach archive");
@@ -250,8 +268,138 @@ ArchivedPistonFrame read_ordinary_piston_frame(std::span<const std::byte> archiv
     (void) outer.blob(); // Configuration.
     (void) outer.word(); // Controller generation.
     (void) outer.blob(); // Controller diagnostics.
-    Wire::require(!outer.flag() && !outer.flag(), "Expected ordinary prescribed planar motion");
-    Wire::Reader r(outer.blob());
+    Wire::require(!outer.flag() && !outer.flag(), "Expected neither a vented surface nor a vessel participant");
+    return outer.blob();
+}
+
+TEST(ReactingMixtureCouplerTest, V14RejectsChecksumValidPhysicalInconsistenciesBeforePublication)
+{
+    for (const auto transport : {FamilyTransport::RealizableLinearSSPRK2, FamilyTransport::KineticEuler})
+    {
+        Fixture f(false, true, false, 0.0, transport);
+        auto options = f.options();
+        options.mechanism = std::make_shared<const R::ReactionMechanism>(
+            f.species, std::vector<R::ReactionDefinition>{}, f.gas->energy_convention());
+        options.source = {};
+        Coupler controller(f.flow, std::move(options));
+        const auto baseline = controller.serialize_coupled_restart();
+        const auto epoch = f.grid->geometry_epoch();
+        const auto& comm = *f.grid->owned_cell_map()->getComm();
+        const auto shard = solver_shard(baseline);
+        const bool owns_first = f.grid->owned_cell_map()->isNodeGlobalElement(0);
+        const auto reject = [&](std::string_view reason, bool change, const auto& corrupt)
+        {
+            SCOPED_TRACE(reason);
+            auto invalid = baseline;
+            invalid.resize(invalid.size() - 2 * Wire::word_size);
+            if (change)
+            {
+                auto bytes = std::span(invalid).subspan(shard.data() - baseline.data(), shard.size());
+                corrupt(bytes);
+            }
+            Testing::QbmmRestart::append_restart_checksums(comm, invalid);
+            try
+            {
+                controller.restore_coupled_restart(invalid);
+                ADD_FAILURE() << "Invalid v14 physical state was published";
+            }
+            catch (const std::exception& error)
+            {
+                EXPECT_NE(std::string_view(error.what()).find(change ? reason : "solver shard preflight"),
+                    std::string_view::npos) << error.what();
+            }
+            EXPECT_EQ(f.grid->geometry_epoch(), epoch);
+            EXPECT_EQ(controller.serialize_coupled_restart(), baseline);
+        };
+        // Change all shards together so a uniformity check cannot mask the bracket check.
+        for (const double p : {19999., 1000001.})
+            reject("configured bracket", true, [&](auto bytes)
+            {
+                Wire::Writer replacement;
+                replacement.number(p);
+                // Partition, geometry, time, revision, then uniform pressure.
+                std::ranges::copy(replacement.bytes, bytes.begin() + 4 * Wire::word_size);
+            });
+
+        // Locate the first owned cell by its complete liquid record. Halving both
+        // mass and energy keeps the caloric state consistent but leaves a volume gap.
+        const auto corrupt_liquid = [&](auto bytes, double amount_factor, double energy_factor)
+        {
+            const auto& liquid = f.flow->state().cells.front().phases[0];
+            const auto record = [&](double amount, double energy)
+            {
+                Wire::Writer row;
+                row.number(liquid.absolute_pressure);
+                row.number(liquid.internal_energy * energy);
+                row.number(liquid.temperature);
+                for (const double moles : liquid.moles)
+                    row.number(moles * amount);
+                return row.bytes;
+            };
+            const auto match = std::ranges::search(bytes, record(1., 1.));
+            ASSERT_FALSE(match.empty());
+            std::ranges::copy(record(amount_factor, energy_factor), match.begin());
+        };
+        reject("energy is inconsistent", owns_first, [&](auto bytes) { corrupt_liquid(bytes, 1., 0.5); });
+        // The unbound dispersed gas has no moment inversion to catch a zero count.
+        reject("zero population number", owns_first, [&](auto bytes)
+        {
+            const auto& cell = f.flow->state().cells.front();
+            const auto& gas = cell.phases[2];
+            Wire::Writer row;
+            row.number(gas.absolute_pressure);
+            row.number(gas.internal_energy);
+            row.number(gas.temperature);
+            for (const double moles : gas.moles)
+                row.number(moles);
+            row.flag(true);
+            const auto offset = row.bytes.size();
+            row.number(cell.phase_numbers[2].value());
+            const auto match = std::ranges::search(bytes, row.bytes);
+            ASSERT_FALSE(match.empty());
+            std::fill(match.begin() + offset, match.end(), std::byte{});
+        });
+        if (transport == FamilyTransport::RealizableLinearSSPRK2)
+            reject("do not fill", owns_first, [&](auto bytes) { corrupt_liquid(bytes, 0.5, 0.5); });
+        else
+        {
+            reject("retained volume", owns_first, [&](auto bytes)
+            {
+                auto volumes = f.flow->state().cells.front().qbmm_kinetic_eos_volumes;
+                Wire::Writer original;
+                original.double_vector(volumes);
+                const auto match = std::ranges::search(bytes, original.bytes);
+                ASSERT_FALSE(match.empty());
+                volumes[1] *= 0.5;
+                Wire::Writer replacement;
+                replacement.double_vector(volumes);
+                std::ranges::copy(replacement.bytes, match.begin());
+            });
+            reject("drift momentum", owns_first, [&](auto bytes)
+            {
+                const auto& closure = f.flow->state().cells.front().qbmm_kinetic_closure[1].value();
+                Wire::Writer row;
+                row.word(closure.active_atoms);
+                for (const auto& velocity : closure.node_velocities)
+                    row.vector(velocity);
+                const auto offset = row.bytes.size();
+                row.vector(closure.drift_momentum);
+                const auto match = std::ranges::search(bytes, row.bytes);
+                ASSERT_FALSE(match.empty());
+                ASSERT_GT(closure.drift_momentum.z, 0.);
+                Wire::Writer replacement;
+                replacement.vector(closure.drift_momentum * 2.);
+                std::ranges::copy(replacement.bytes, match.begin() + offset);
+            });
+        }
+        EXPECT_NO_THROW(controller.restore_coupled_restart(baseline));
+        EXPECT_NO_THROW((void) controller.qbmm_report());
+    }
+}
+
+ArchivedPistonFrame read_ordinary_piston_frame(std::span<const std::byte> archive)
+{
+    Wire::Reader r(solver_shard(archive));
     for (std::size_t i = 0; i < 7; ++i)
         (void) r.word(); // Partition, geometry, time, revision, pressure and generations.
     r.expect_word(0, "Expected an ordinary mixture frame");

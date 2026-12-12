@@ -4,6 +4,7 @@
 #include "solvers/details/LowMachQbmmRestart.hh"
 #include "MoM/QbmmBulkGasPool.hh"
 #include "equations/CollectiveValidation.hh"
+#include "solvers/details/LowMachEqmomNativeThermal.hh"
 #include "solvers/details/LowMachMixtureSolverInternal.hh"
 #include "solvers/details/LowMachQbmmControllerRestart.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
@@ -1267,14 +1268,10 @@ void restart_qbmm_balances(Archive& io, std::optional<Solver::QbmmBalances>& bal
         io(entry.second);
 }
 
-struct RestartPlanarWalls
-{
-    size_t axis;
-    double old_cap, time_step;
-};
+} // namespace
 
-void validate_restart_physics(const Solver::Mesh& mesh, const Solver::Options& options, Solver::State& state,
-    std::span<const double> face_flux, std::optional<RestartPlanarWalls> planar = {}, bool initialize_kinetic = false)
+void qbmm_restart_detail::validate_restart_cells(const Solver::Mesh& mesh, const Solver::Options& options,
+    Solver::State& state, bool planar, bool initialize_kinetic, std::span<const double> archived_volumes)
 {
     constexpr double roundoff_factor = 64 * std::numeric_limits<double>::epsilon();
     const bool retained_kinetic = uses_qbmm_kinetic_transport(options.qbmm_model) && !initialize_kinetic;
@@ -1285,7 +1282,8 @@ void validate_restart_physics(const Solver::Mesh& mesh, const Solver::Options& o
     std::vector<double> phase_volumes, phase_viscosities;
     if (planar || physical_walls || initialize_kinetic)
         phase_volumes.resize(options.phase_roles.size());
-    if ((planar || physical_walls) && qbmm_detail::active_capillarity(options) && !options.mixture_dynamic_viscosity)
+    if ((planar || physical_walls) && (qbmm_detail::active_capillarity(options) || !options.eqmom_families.empty()) &&
+        !options.mixture_dynamic_viscosity)
         phase_viscosities.resize(options.phase_roles.size());
     std::vector<std::optional<QbmmCapillaryFamilyState>> capillary_states;
     if (retained_kinetic && qbmm_detail::active_capillarity(options))
@@ -1324,7 +1322,16 @@ void validate_restart_physics(const Solver::Mesh& mesh, const Solver::Options& o
                 continue;
             }
             double volume, energy, caloric;
-            if (qbmm_detail::active_capillary_family(options, a))
+            if (!options.eqmom_families.empty() && options.eqmom_families[a])
+            {
+                const auto sample = eqmom_native_detail::sample_accepted_phase(cell, options, a);
+                volume = sample.volume;
+                energy = sample.energy;
+                caloric = sample.caloric_scale;
+                if (!phase_viscosities.empty())
+                    phase_viscosities[a] = sample.viscosity;
+            }
+            else if (qbmm_detail::active_capillary_family(options, a))
             {
                 auto solved = qbmm_native_law_detail::capillary_family(
                     options, cell, a, phase.temperature, phase.absolute_pressure);
@@ -1377,7 +1384,7 @@ void validate_restart_physics(const Solver::Mesh& mesh, const Solver::Options& o
             if (!phase_volumes.empty())
                 phase_volumes[a] = volume;
         }
-        const double volume = mesh.cell_volume(static_cast<LO>(c));
+        const double volume = archived_volumes.empty() ? mesh.cell_volume(static_cast<LO>(c)) : archived_volumes[c];
         check(std::isfinite(total_mass) && total_mass > 0 &&
                   std::abs(total_volume - volume) <= options.volume_relative_tolerance * volume,
             "QBMM restart phase EOS volumes do not fill the receiving control volume.");
@@ -1392,6 +1399,20 @@ void validate_restart_physics(const Solver::Mesh& mesh, const Solver::Options& o
         if (retained_kinetic)
             qbmm_native_law_detail::validate_archived_node_slip_gates(options, cell, volume, capillary_states);
     }
+}
+
+namespace
+{
+struct RestartPlanarWalls
+{
+    size_t axis;
+    double old_cap, time_step;
+};
+
+void validate_restart_physics(const Solver::Mesh& mesh, const Solver::Options& options, Solver::State& state,
+    std::span<const double> face_flux, std::optional<RestartPlanarWalls> planar = {}, bool initialize_kinetic = false)
+{
+    qbmm_restart_detail::validate_restart_cells(mesh, options, state, planar.has_value(), initialize_kinetic);
     for (size_t f = 0; f < face_flux.size(); ++f)
     {
         check(std::isfinite(face_flux[f]), "QBMM restart face flux is nonfinite.");

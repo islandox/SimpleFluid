@@ -112,6 +112,16 @@ Each rank writes a little-endian `uint64_t` / IEEE `binary64` shard containing:
   metadata, and cell/face/receiver invariants collectively **before** mutating
   accepted fluid state, mesh geometry, vented receiver, turbulence cache, or
   external `ThermalStepParticipant` state.
+- The uniform pressure must lie inside the configured bracket. Phase pressures
+  must agree with the carrier pressure, and the stored composition, temperatures
+  and energies must reproduce the phase EOS state. Dispersed counts must match
+  occupancy. Phase volumes must fill each accepted cell within the solver's
+  volume tolerance. For planar motion, preflight uses the archived new volumes
+  and the staged mesh must reproduce them. Exterior carrier flux equals the
+  accepted mesh sweep rate, which is zero on fixed walls.
+- Discrete kinetic QBMM checks the retained EOS volumes, family slots, atom
+  count and stored drift momentum against the archived stock and node
+  velocities. Validation does not invoke the user slip evaluator.
 - Sectional EQMOM stock must admit inversion and quadrature as archived.
   Beta reduction remains an explicit initialization and advancement policy.
   The archived drift vectors follow EOS phase order, and bound families carry
