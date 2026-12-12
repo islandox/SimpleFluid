@@ -2,6 +2,7 @@
  * @brief Distributed Zoltan2/ParMETIS partition of compact polygonal XY adjacency.
  */
 #include "geometry/details/SemiStructuredPartition.hh"
+#include "parallel/CollectiveAgreement.hh"
 
 #include <Teuchos_CommHelpers.hpp>
 #include <Zoltan2_PartitioningProblem.hpp>
@@ -20,15 +21,8 @@ namespace
 /** Fence local setup failures before the next graph/backend collective. */
 void require_collective_success(const Teuchos::Comm<int>& comm, const std::exception_ptr& error)
 {
-    const int failed = error ? 1 : 0;
-    int any_failed = 0;
-    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &failed, &any_failed);
-    if (any_failed)
-    {
-        if (error)
-            std::rethrow_exception(error);
-        throw std::invalid_argument("SemiStructuredXY_Z XY graph partition failed on another rank.");
-    }
+    collective_agree(comm, error,
+        [] { return std::invalid_argument("SemiStructuredXY_Z XY graph partition failed on another rank."); });
 }
 } // namespace
 

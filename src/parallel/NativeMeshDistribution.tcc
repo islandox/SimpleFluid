@@ -3,6 +3,7 @@
  */
 #pragma once
 
+#include "parallel/CollectiveAgreement.hh"
 #include "parallel/NativeMeshDirectory.hh"
 #include "utils/PacketCodec.hh"
 
@@ -184,18 +185,8 @@ inline Data unpack(const Bytes& bytes)
 /** Reduce rank-local failures before entering the next collective phase. */
 template<class Comm, class Function> void phase(const Comm& comm, const char* name, Function&& function)
 {
-    std::exception_ptr failure;
-    try
-    {
-        function();
-    }
-    catch (...)
-    {
-        failure = std::current_exception();
-    }
-    int local = failure ? 1 : 0, failed = 0;
-    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &local, &failed);
-    if (failed)
+    const auto failure = detail::capture_local_failure(function);
+    if (detail::any_rank_failed(comm, failure))
     {
         // Allocate diagnostics only after every rank agrees to leave the
         // collective sequence. The failure handler itself remains nonallocating.
