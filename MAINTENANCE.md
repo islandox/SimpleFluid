@@ -332,8 +332,8 @@ exists. Review all included implementation fragments before changing a
 template interface.
 This avoids incomplete interface edits across deliberately split template definitions.
 
-FVM's compiled gradient caches cover `DefaultTpetraTypes` with `Mesh` and
-`MeshHandle`. Consumers using other packs or statically dispatched mesh types
+FVM's compiled gradient caches cover `DefaultTpetraTypes` with `MeshHandle`.
+Consumers using other packs or statically dispatched mesh types
 (including `PartitionedMesh`) include `FVM/CellGradientCache.tcc` or
 `FVM/GaussLinearGradientCache.tcc` for the caches they instantiate. Likewise,
 custom mesh views include `FVM/ALEControlVolumeState.tcc` for ALE validation.
