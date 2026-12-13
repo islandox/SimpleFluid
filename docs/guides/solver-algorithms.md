@@ -125,6 +125,24 @@ each retain their own recurrence data, including the BiCGStab intermediate
 residual check before the second operator application. Per-column work
 and residuals are reported in the original input order.
 
+## Two-equation turbulence advancement
+
+The [model provider](../../src/equations/turbulence/TurbulenceModel.cc)
+includes the private implementations directly. The
+[solve driver](../../src/solvers/explicit_instantiation/TurbulenceSolveDriver.cc)
+uses the prepared-step declarations in `turbulence/details/TurbulenceState.hh`.
+Both providers instantiate `DefaultTpetraTypes` with `MeshHandle`. A custom
+pack needs matching model and driver instantiations in the same library.
+
+`PreparedStep.tcc` validates inputs and reconstructs gradients. In
+`CellClosure.tcc` each owned cell computes its flow invariants, closure
+coefficients and signed buoyancy terms before writing candidate fields.
+Ranks agree on local evaluation failures before synchronizing ghosts and
+reducing SAS statistics. The driver solves k first, then epsilon or omega.
+Acceptance refreshes the closure on the candidate pair and publishes wall
+data together with the fields. The SAS record comes from the pre-transport
+evaluation. Steady diagnostics use a separate model and workspaces.
+
 ## Corrected pressure projection
 
 `PressureProjectionEquation` supplies the pressure boundaries, continuity

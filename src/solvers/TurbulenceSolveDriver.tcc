@@ -1,6 +1,11 @@
+/** @file TurbulenceSolveDriver.tcc
+ * @brief Configure the model and solve turbulence transports with separate persistent workspaces.
+ */
 #include "solvers/TurbulenceSolveDriver.hh"
 
-#include "equations/turbulence/TurbulenceModel.tcc"
+#include "equations/CollectiveValidation.hh"
+#include "equations/turbulence/details/TurbulenceState.hh"
+#include "geometry/GeometryEpoch.hh"
 #include "solvers/WallDistanceSolveDriver.hh"
 
 namespace SimpleFluid
