@@ -11,6 +11,12 @@
 
 #include "equations/turbulence/TurbulenceModel.hh"
 #include "equations/turbulence/TurbulenceModel.tcc"
+#include "equations/turbulence/details/CellClosure.tcc"
+#include "equations/turbulence/details/EffectiveProperties.tcc"
+#include "equations/turbulence/details/GradientReconstruction.tcc"
+#include "equations/turbulence/details/PreparedStep.tcc"
+#include "equations/turbulence/details/TurbulenceConfiguration.tcc"
+#include "equations/turbulence/details/TurbulenceState.tcc"
 
 #include "dataclass/DatabaseOptionReader.hh"
 
