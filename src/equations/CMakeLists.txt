@@ -3,6 +3,9 @@ set(SIMPLEFLUID_EQUATION_SOURCES
     SpeciesDiffusion.cc
     ReactingThermodynamics.cc
     PressureConditionedThermal.cc
+    details/PressureConditionedThermalReplay.cc
+    details/PressureConditionedThermalCaloric.cc
+    details/PressureConditionedThermalMaterial.cc
     LowMachPressureEquation.cc
     explicit_instantiation/PressureProjectionEquation.cc
     explicit_instantiation/VariableDensityMomentumEquation.cc
