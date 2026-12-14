@@ -1,0 +1,318 @@
+/** @file LowMachPreviewProjection.cc
+ * @brief Project the carrier flux and enforce convergence, exhaustion and Fourier relaxation.
+ */
+#include "solvers/details/LowMachPreview.hh"
+#include "FVM/ALEControlVolumeState.hh"
+#include "equations/CollectiveValidation.hh"
+#include "solvers/details/LowMachHydrostatic.hh"
+#include "solvers/details/LowMachSourceStage.hh"
+#include "solvers/details/LowMachTurbulence.hh"
+#include "solvers/details/LowMachVentedSurface.hh"
+#include "solvers/details/LowMachVesselThermal.hh"
+#include <Teuchos_CommHelpers.hpp>
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <span>
+#include <sstream>
+#include <stdexcept>
+#include <utility>
+#include <variant>
+#include <vector>
+
+namespace SimpleFluid::Reacting
+{
+using low_mach_detail::add_product;
+using low_mach_detail::balanced_pressure_residual;
+using low_mach_detail::check;
+
+void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_predictor(
+    FaceField& predictor, std::vector<double>& previous_flux)
+{
+    collective_detail::collective_local_validation(mesh, "Low-Mach Rhie-Chow face predictor",
+        [&]
+        {
+            previous_flux.resize(mesh.num_owned_faces());
+            for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
+            {
+                const LO face = static_cast<LO>(f);
+                previous_flux[f] = d->trial_flux.local_value(face);
+                if (mesh.is_geometry_exterior_face(face))
+                {
+                    predictor.set_owned_value(face, ale ? ale->face_mesh_fluxes()[f] : 0.);
+                    continue;
+                }
+                const LO owner = mesh.owner_cell(face), neighbor = mesh.neighbor_cell(face);
+                const double owner_density = d->rho.local_value(owner);
+                const double neighbor_density = d->rho.local_value(neighbor);
+                auto velocity = (d->u.local_value(owner) + d->u.local_value(neighbor)) * 0.5;
+                velocity = velocity + (d->pressure_gradient.local_value(owner) / owner_density +
+                                          d->pressure_gradient.local_value(neighbor) / neighbor_density) *
+                                          (0.5 * dt);
+                const double mean_density = .5 * owner_density + .5 * neighbor_density;
+                double pressure_difference =
+                    d->mechanical_pressure.local_value(neighbor) - d->mechanical_pressure.local_value(owner);
+                if (history.rounded_hydrostatic_rest)
+                    pressure_difference = 0.;
+                else if (balanced_forcing)
+                    pressure_difference = balanced_pressure_residual(
+                        pressure_difference, mean_density, *force, mesh.cell_center_vector(face, owner));
+                const double mobility = dt / mean_density * mesh.face_area(face) / mesh.face_cell_center_distance(face);
+                const double flux = velocity.dot(mesh.face_area_vector(face)) - mobility * pressure_difference;
+                check(std::isfinite(flux), "Low-Mach Rhie-Chow predictor flux is nonfinite.");
+                predictor.set_owned_value(face, flux);
+            }
+        });
+    predictor.sync_ghosts();
+}
+
+void LowMachMixtureSolver::Implementation::LowMachPreview::capture_predictor(std::vector<Vector>& predicted_velocity)
+{
+    collective_detail::collective_local_validation(mesh, "Carrier predictor pressure impulse",
+        [&]
+        {
+            predicted_velocity.resize(nc);
+            for (size_t c = 0; c < nc; ++c)
+            {
+                const LO cell = static_cast<LO>(c);
+                predicted_velocity[c] = d->u.local_value(cell);
+                const double volume = trial_volume(cell);
+                for (size_t axis = 0; axis < pressure_debit.size(); ++axis)
+                {
+                    add_product(
+                        pressure_debit[axis], d->pressure_gradient.local_value(cell).component(axis), dt * volume);
+                    if (balanced_forcing)
+                        pressure_debit[axis] += sources[c].impulse_parts.value().body.component(axis);
+                }
+            }
+        });
+}
+
+auto LowMachMixtureSolver::Implementation::LowMachPreview::projection_mode(const MomentumState& momentum) const
+    -> Pressure::Mode
+{
+    if (anchored_transport)
+    {
+        const Pressure::KineticMaterial anchored{
+            momentum.volume_susceptibility, momentum.carrier_fraction, momentum.material_pressure_rate, d->trial_flux};
+        if (ale)
+            return Pressure::AnchoredMaterialALE{anchored, *ale};
+        return anchored;
+    }
+    const Pressure::Material material{
+        momentum.volume_susceptibility, momentum.carrier_fraction, momentum.material_pressure_rate};
+    if (ale)
+        return Pressure::MaterialALE{material, *ale};
+    return material;
+}
+
+LowMachPressureDriver::Result LowMachMixtureSolver::Implementation::LowMachPreview::project_pressure(
+    MomentumState& momentum, CellPressureGradient cell_gradient, const FaceField& predictor)
+{
+    const auto pressure_mode = projection_mode(momentum);
+    Pressure::Input pressure_input{d->rho, dt, momentum.target, predictor, cell_gradient};
+    if (vented)
+        pressure_input.vented_cap = Pressure::VentedCap{vented->cap_faces.first(mesh.num_owned_faces())};
+    auto projected = d->pressure_driver->project(*d->pressure, pressure_input, pressure_mode,
+        {d->trial_flux, d->mechanical_pressure, d->u}, d->options.linear, d->options.continuity_tolerance);
+    trial.thermodynamic_pressure += projected.thermodynamic_pressure_increment;
+    check(std::isfinite(trial.thermodynamic_pressure), "Uniform pressure gauge increment overflow.");
+    result.pressure_linear = projected.linear;
+    result.pressure_linear_rhs_norm_floor = projected.linear_rhs_norm_floor;
+    result.maximum_continuity_residual = projected.maximum_continuity_residual;
+    result.maximum_occupancy_error = d->maximum(momentum.occupancy);
+    if (vented)
+    {
+        result.vented_surface->compatible_continuity_residual = projected.maximum_compatible_continuity_residual;
+        result.vented_surface->physical_continuity_scale = projected.continuity_scale;
+        momentum.compatible_occupancy = d->maximum(momentum.compatible_occupancy);
+    }
+
+    return projected;
+}
+
+double LowMachMixtureSolver::Implementation::LowMachPreview::update_projected_state(
+    const std::vector<Vector>& predicted_velocity, const std::vector<double>& previous_flux)
+{
+    double flux_change = 0, smallest_volume = std::numeric_limits<double>::infinity();
+    collective_detail::collective_local_validation(mesh, "Projected carrier velocity and pressure impulse",
+        [&]
+        {
+            for (size_t c = 0; c < nc; ++c)
+            {
+                const LO cell = static_cast<LO>(c);
+                trial.cells[c].velocity = d->u.local_value(cell);
+                trial.cells[c].mechanical_pressure = d->mechanical_pressure.local_value(cell);
+                for (size_t axis = 0; axis < pressure_debit.size(); ++axis)
+                    add_product(pressure_debit[axis], (predicted_velocity[c] - d->u.local_value(cell)).component(axis),
+                        d->rho.local_value(cell) * trial_volume(cell));
+                smallest_volume = std::min(smallest_volume, mesh.cell_volume(cell));
+            }
+            for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
+                flux_change =
+                    std::max(flux_change, std::abs(d->trial_flux.local_value(static_cast<LO>(f)) - previous_flux[f]));
+        });
+    double global_smallest_volume = 0;
+    Teuchos::reduceAll(
+        *mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MIN, 1, &smallest_volume, &global_smallest_volume);
+    flux_change = d->maximum(flux_change) * dt / global_smallest_volume;
+    if (provider)
+        gross_residual_evaluations.back().normalized_flux_change = flux_change / d->options.volume_relative_tolerance;
+    return flux_change;
+}
+
+bool LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(const CorrectorState& current,
+    const MomentumState& momentum, const LowMachPressureDriver::Result& projected,
+    const std::vector<double>& previous_flux, double flux_change)
+{
+    double thermal_residual = 0;
+    collective_detail::collective_local_validation(mesh, "Pressure/thermal corrector convergence",
+        [&] { thermal_residual = source_stage_detail::thermal_error(trial, history.thermodynamic_guess, d->options); });
+    result.maximum_thermal_residual = d->maximum(thermal_residual);
+    double vessel_thermal_residual = 0.0;
+    if (vessel_thermal)
+        vessel_thermal_residual = vessel_thermal->evaluate_residual(d->mesh, d->options, trial);
+    double turbulent_thermal_residual = 0.0;
+    if (d->turbulence)
+        turbulent_thermal_residual =
+            d->turbulence->evaluate_turbulent_fourier_residual(d->options, history.thermodynamic_guess, trial, dt);
+
+    compare_conditioned_receipts();
+    compare_pool_events(current.iteration);
+    const bool physical_convergence =
+        (vented ? momentum.compatible_occupancy : result.maximum_occupancy_error) <=
+            d->options.volume_relative_tolerance &&
+        flux_change <= d->options.volume_relative_tolerance &&
+        (vented ? projected.maximum_compatible_continuity_residual : result.maximum_continuity_residual) <=
+            d->options.continuity_tolerance * std::max(1.0, projected.continuity_scale) &&
+        (!vented || result.vented_surface->top_pressure_residual_pa <=
+                        d->options.volume_relative_tolerance * vented->ambient_pressure) &&
+        result.maximum_thermal_residual <= 1 && result.maximum_conditioned_thermal_residual <= 1 &&
+        (!vessel_thermal || vessel_thermal_residual <= 1.0) && (!d->turbulence || turbulent_thermal_residual <= 1.0) &&
+        (!provider || (current.iteration >= 1 && result.maximum_source_residual <= 1 &&
+                          result.maximum_transport_residual <= 1 && result.maximum_shape_source_residual <= 1));
+    const double viscous_velocity_change = wall_momentum ? wall_momentum->velocity_change(d->u) : 0.;
+    const bool viscous_convergence = viscous_velocity_change <= std::min(d->options.volume_relative_tolerance,
+                                                                    d->options.conservation_relative_tolerance);
+    if (physical_convergence && viscous_convergence && (!provider || result.maximum_event_residual <= 1))
+    {
+        collective_detail::collective_local_validation(mesh, "Accepted low-Mach uniform pressure",
+            [&]
+            {
+                check(trial.thermodynamic_pressure >= d->options.minimum_pressure &&
+                          trial.thermodynamic_pressure <= d->options.maximum_pressure,
+                    "Accepted uniform pressure after mechanical gauge transfer is outside its declared "
+                    "bracket.");
+            });
+        return true;
+    }
+
+    check_corrector_budget(current.iteration, projected, flux_change, viscous_velocity_change, vessel_thermal_residual,
+        turbulent_thermal_residual);
+    update_corrector_guess(current, physical_convergence, previous_flux);
+    return false;
+}
+
+void LowMachMixtureSolver::Implementation::LowMachPreview::check_corrector_budget(int iteration,
+    const LowMachPressureDriver::Result& projected, double flux_change, double viscous_velocity_change,
+    double vessel_thermal_residual, double turbulent_thermal_residual)
+{
+    if (provider && iteration + 1 >= maximum_source_evaluations)
+    {
+        std::ostringstream message;
+        message << "Low-Mach source corrector exhausted " << maximum_source_evaluations
+                << " evaluations. Residuals relative to acceptance: occupancy="
+                << result.maximum_occupancy_error / d->options.volume_relative_tolerance
+                << ", flux=" << flux_change / d->options.volume_relative_tolerance << ", continuity="
+                << result.maximum_continuity_residual /
+                       (d->options.continuity_tolerance * std::max(1.0, projected.continuity_scale))
+                << ", source=" << result.maximum_source_residual << ", transport=" << result.maximum_transport_residual
+                << ", thermal=" << result.maximum_thermal_residual << ", vessel_thermal=" << vessel_thermal_residual
+                << ", turbulent_thermal=" << turbulent_thermal_residual
+                << ", conditioned=" << result.maximum_conditioned_thermal_residual
+                << ", gross=" << result.maximum_event_residual << ", shape=" << result.maximum_shape_source_residual
+                << ", viscous velocity change=" << viscous_velocity_change << ", Fourier operand uncertainty [J]="
+                << result.maximum_fourier_gross_comparison_uncertainty_j.value_or(0.);
+        throw SourceCorrectorExhausted(message.str(), std::move(stage), std::move(gross_residual_evaluations));
+    }
+    if (iteration + 1 >= d->options.maximum_correctors)
+    {
+        std::ostringstream message;
+        message.precision(17);
+        message << "Low-Mach material-volume/pressure correctors did not converge: occupancy="
+                << result.maximum_occupancy_error << ", normalized flux change=" << flux_change
+                << ", viscous velocity change=" << viscous_velocity_change
+                << ", vessel_thermal=" << vessel_thermal_residual
+                << ", turbulent_thermal=" << turbulent_thermal_residual;
+        throw std::runtime_error(message.str());
+    }
+}
+
+void LowMachMixtureSolver::Implementation::LowMachPreview::update_corrector_guess(
+    const CorrectorState& current, bool physical_convergence, const std::vector<double>& previous_flux)
+{
+    // Damp the coupled pressure and carrier guesses when a late Fourier residual dominates.
+    // TVD-MC keeps the full bounded thermal update. The realizability-only method also
+    // damps the thermal step to suppress a Fourier reversal.
+    constexpr double relaxed_step = .25;
+    const bool tvd_mc = d->options.qbmm_model.linear_slope_limiter == QbmmModelOptions::LinearSlopeLimiter::TvdMc;
+    const bool relax_fourier = linear && forced_explicit_family && physical_convergence &&
+                               gross_residual_evaluations.back().winner &&
+                               gross_residual_evaluations.back().winner->fourier_stage.has_value();
+    // Keep damping the grouped solve once late Fourier correction begins on a layered mesh.
+    // Returning to the full step when a residual crosses its limit can restart the oscillation.
+    history.relax_grouped_fourier_coupling |= relax_fourier && result.transport_multi_rhs.active_columns > 0 &&
+                                              std::holds_alternative<Mesh::SemiStructuredPtr>(mesh.variant());
+    const bool relax_coupling = relax_fourier || history.relax_grouped_fourier_coupling;
+    if (vessel_thermal)
+        vessel_thermal->prepare_next_guess(mesh, d->options, history.thermodynamic_guess, trial);
+    std::vector<unsigned char> updated_by_fourier;
+    // This candidate was rejected. Exchange the two private buffers so the prior guess stays
+    // available during interpolation without allocating another state before the Fourier collectives.
+    std::swap(history.thermodynamic_guess, trial);
+    fourier_thermal_detail::correct(mesh, dt, d->options.thermal_mode, current.fourier_thermal_stages,
+        history.thermodynamic_guess, relax_coupling && !tvd_mc ? relaxed_step : 1., conditioned_temperature_resolution,
+        vessel_thermal ? vessel_thermal->wall_conductances() : std::span<const double>{},
+        vessel_thermal ? &updated_by_fourier : nullptr, d->turbulence ? &turb_fourier_stage : nullptr);
+    if (vessel_thermal)
+        vessel_thermal->apply_standalone_guess_updates(
+            mesh, d->options, history.thermodynamic_guess, updated_by_fourier);
+    if (relax_coupling)
+    {
+        collective_detail::collective_local_validation(mesh, "Relaxed forced linear corrector inputs",
+            [&]
+            {
+                auto& next = history.thermodynamic_guess;
+                next.thermodynamic_pressure =
+                    std::lerp(trial.thermodynamic_pressure, next.thermodynamic_pressure, relaxed_step);
+                for (size_t c = 0; c < nc; ++c)
+                {
+                    auto& cell = next.cells[c];
+                    const auto& previous = trial.cells[c];
+                    cell.mechanical_pressure =
+                        std::lerp(previous.mechanical_pressure, cell.mechanical_pressure, relaxed_step);
+                    d->mechanical_pressure.set_owned_value(static_cast<LO>(c), cell.mechanical_pressure);
+                    for (size_t axis = 0; axis < 3; ++axis)
+                        cell.velocity.component(axis) =
+                            std::lerp(previous.velocity.component(axis), cell.velocity.component(axis), relaxed_step);
+                    for (size_t a = 0; a < np; ++a)
+                    {
+                        auto& pressure = cell.phases[a].absolute_pressure;
+                        pressure = std::lerp(previous.phases[a].absolute_pressure, pressure, relaxed_step);
+                    }
+                }
+                for (size_t f = 0; f < previous_flux.size(); ++f)
+                {
+                    const auto face = static_cast<LO>(f);
+                    const double flux =
+                        ale && mesh.is_geometry_exterior_face(face)
+                            ? ale->face_mesh_fluxes()[f]
+                            : std::lerp(previous_flux[f], d->trial_flux.owned_value(face), relaxed_step);
+                    d->trial_flux.set_owned_value(face, flux);
+                }
+            });
+        d->mechanical_pressure.sync_ghosts();
+        d->trial_flux.sync_ghosts();
+    }
+}
+} // namespace SimpleFluid::Reacting
