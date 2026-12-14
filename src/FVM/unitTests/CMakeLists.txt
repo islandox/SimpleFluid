@@ -240,6 +240,7 @@ target_sources(testStoredTransportReuse PRIVATE transport_providers/EpochMatrix.
 target_sources(testStoredPressureFaceFluxCache PRIVATE transport_providers/PressureFlux.cc)
 target_sources(testMultiRegionALE PRIVATE transport_providers/ALEValidation.cc)
 target_sources(testRegionTransportAssembly PRIVATE
+    transport_providers/ReferenceFields.cc
     transport_providers/ReferenceGeometry.cc
     transport_providers/ReferenceWeightedScalar.cc
     transport_providers/ReferenceMomentum.cc
@@ -252,6 +253,7 @@ if(CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang")
         transport_providers/EpochMatrix.cc
         transport_providers/PressureFlux.cc
         transport_providers/ALEValidation.cc
+        transport_providers/ReferenceFields.cc
         transport_providers/ReferenceGeometry.cc
         transport_providers/ReferenceWeightedScalar.cc
         transport_providers/ReferenceMomentum.cc

@@ -9,8 +9,6 @@
 
 #include "FVM/Operators.hh"
 #include "transport_providers/TestMeshes.hh"
-// This test owns field storage for its custom ReferenceHandle.
-#include "fields/FieldStored.tcc"
 #include "geometry/MeshHandle.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
 #include "geometry/unitTests/region_mesh_helpers.hh"

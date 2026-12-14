@@ -6,7 +6,7 @@
 #include <gtest/gtest.h>
 
 #include "fields/MeshToMeshTransfer.hh"
-#include "fields/MeshToMeshTransfer.tcc"
+#include "fields/details/MeshTransferCoverage.hh"
 #include "geometry/MeshReorderingFactory.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
 #include "geometry/mesh/MultiRegionMesh.hh"
