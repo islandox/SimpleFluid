@@ -4,21 +4,13 @@
 #pragma once
 
 #include "solvers/details/LowMachMixtureSolverInternal.hh"
+#include "solvers/details/LowMachVentedSurface.hh"
+#include "solvers/details/LowMachViscousMomentum.hh"
 
 namespace SimpleFluid::Reacting::low_mach_detail
 {
 SIMPLEFLUID_SOLVERS_LOCAL Solver::Vector stored_drift_momentum(
     const Solver::CellState& cell, size_t phase, double mass);
-}
-
-namespace SimpleFluid::Reacting::vented_detail
-{
-struct SIMPLEFLUID_SOLVERS_LOCAL EscapeTotals;
-}
-
-namespace SimpleFluid::Reacting::viscous_momentum_detail
-{
-struct SIMPLEFLUID_SOLVERS_LOCAL WallLedger;
 }
 
 namespace SimpleFluid::Reacting
