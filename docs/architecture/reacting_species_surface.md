@@ -15,6 +15,15 @@ facades coordinate pressure closure and accepted state. The transported
 species follower shares the conservation gates in `equations/LiquidMassBalance.hh`
 through `solvers/LiquidMassInventory.hh`.
 
+The [surface closure](../../src/equations/PlanarFreeSurfaceClosure.cc)
+evaluates trial levels and pressure from the supplied inventories.
+The [vessel map](../../src/equations/details/PlanarVesselVolumeMap.cc)
+handles both directions of the level–volume conversion. The
+[headspace models](../../src/equations/details/PlanarHeadspaceModel.cc)
+own gas and venting updates. A trial evaluation can use those models
+without advancing the accepted ledger. The liquid inventory driver
+keeps the preview token and commits a candidate only after validation.
+
 The field source context explicitly uses
 `ReactionVolumeClosure::ReferenceControlVolume`. Its actual EOS liquid volume
 sets liquid-based reaction rates; its prescribed geometric cell volume sets
