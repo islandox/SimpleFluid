@@ -1,8 +1,9 @@
 
-# Multi-rank MetisPartitioner tests
+# The MPI registrations skip the single-rank partition path.
 add_executable(testMeshPartitioner testMeshPartitioner.cc)
 target_link_libraries(testMeshPartitioner SimpleFluid::Mesh GTest::gtest_main)
 simplefluid_configure_test_executable(testMeshPartitioner)
+simplefluid_discover_tests(testMeshPartitioner TEST_FILTER "MeshPartitionerTest.SingleRankCase")
 simplefluid_add_mpi_test(
   NAME MeshPartitioner_2procs
   TARGET testMeshPartitioner

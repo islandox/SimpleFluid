@@ -84,6 +84,14 @@ requests remote halo records sparsely. The small-global-graph fallback retains
 the existing direct-placement rule when there are fewer cells than ranks.
 It does not broadcast complete source geometry to every rank.
 
+The [native partitioner](../../src/parallel/NativeMeshDistribution.tcc)
+builds the source and graph directories and checks shared entity records
+before assigning ownership. The [redistribution and halo phases](../../src/parallel/NativeMeshDistributionHalo.tcc)
+reuse the same per-rank exchange buffers and [packet format](../../src/parallel/NativeMeshPacket.cc).
+All ranks complete each exchange, including ranks without owned cells.
+The cell directories can be released after the last halo reply. The node
+owner directory remains live through the final ownership queries.
+
 Source IDs, compact geometry IDs and algebraic GIDs are separate. All mapped
 source/algebraic conversions are checked against the selected Tpetra ordinal
 range. Explicit indexed-handle construction retains `EntityMapping` ordinals

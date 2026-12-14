@@ -13,5 +13,7 @@
 
 #include "parallel/MeshPartitioner.tcc"
 #include "parallel/CompositePartition.tcc"
+#include "parallel/NativeMeshDistribution.tcc"
+#include "parallel/NativeMeshDistributionHalo.tcc"
 
 template class SimpleFluid::MeshPartitioner<SimpleFluid::TpetraTypes<>>;
