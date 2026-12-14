@@ -7,7 +7,7 @@
 
 #include "FVM/TransportSystemFactory.hh"
 #include "equations/CollectiveValidation.hh"
-#include "equations/LiquidMassBalance.tcc"
+#include "equations/details/LiquidMassBalanceModel.hh"
 #include "geometry/MeshConcepts.hh"
 #include "solvers/LiquidMassInventory.hh"
 
