@@ -377,6 +377,10 @@ separate work.
 the same retained endpoint geometry and options. It validates the captured
 geometry epochs, identities and maps collectively, materializes the distributed
 overlap transpose, and reconstructs coverage with reverse donor summation order.
+The [coverage reduction](../../src/fields/details/MeshTransferCoverage.cc)
+accumulates ordered local contributions in bounded donor blocks. Every rank
+participates in the reductions and keeps only its owned range.
+Custom transfer providers link `SimpleFluid::Fields` for this shared routine.
 It requires a real scalar type with at least double precision, so stored overlap
 values retain the geometric double precision. The default pack qualifies.
 It does not repeat geometric intersection search. Independent construction keeps

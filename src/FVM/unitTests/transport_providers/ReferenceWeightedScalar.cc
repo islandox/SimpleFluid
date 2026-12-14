@@ -8,7 +8,6 @@
 #include "FVM/details/transport/ScalarAssembly.tcc"
 #include "FVM/details/transport/WeightedAndTemperature.tcc"
 #include "TestMeshes.hh"
-#include "fields/FieldStored.tcc"
 
 namespace SimpleFluid::FVM
 {

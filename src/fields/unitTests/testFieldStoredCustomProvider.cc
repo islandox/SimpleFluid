@@ -21,6 +21,20 @@ static_assert(std::is_copy_constructible_v<CustomStorage>);
 static_assert(std::is_move_constructible_v<CustomStorage>);
 testing::Environment* const environment = testing::AddGlobalTestEnvironment(new utils_test::KokkosEnvironment);
 
+} // namespace
+
+namespace SimpleFluid
+{
+// Supply only the operations required by this test-owned descriptor.
+using TestStorage = FieldStored<::CustomDescriptor>;
+template TestStorage::FieldStored(TestStorage::descriptor_type, SP<const TestStorage::mesh_type>, bool);
+template TestStorage::FieldStored(
+    TestStorage::descriptor_type, SP<const TestStorage::mesh_type>, const TestStorage::value_type&);
+template void TestStorage::put_value(const TestStorage::value_type&);
+} // namespace SimpleFluid
+
+namespace
+{
 TEST(FieldStoredTest, GenericDescriptorProviderSharesTheLocationLayout)
 {
     auto geometry =

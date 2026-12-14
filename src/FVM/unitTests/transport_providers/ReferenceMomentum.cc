@@ -8,7 +8,6 @@
 #include "FVM/details/transport/MomentumStress.tcc"
 #include "FVM/details/transport/MomentumAssembly.tcc"
 #include "TestMeshes.hh"
-#include "fields/FieldStored.tcc"
 
 namespace SimpleFluid::FVM
 {
