@@ -1,5 +1,11 @@
 set(SIMPLEFLUID_SOLVER_SOURCES
     LowMachMixtureSolver.cc
+    details/LowMachHydrostatic.cc
+    details/LowMachPreview.cc
+    details/LowMachPreviewTransport.cc
+    details/LowMachPreviewSources.cc
+    details/LowMachPreviewMomentum.cc
+    details/LowMachPreviewProjection.cc
     details/LowMachCaloricRecovery.cc
     details/LowMachConservation.cc
     details/LowMachPressureClosure.cc

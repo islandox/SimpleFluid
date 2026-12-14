@@ -67,7 +67,9 @@ Add concise, opt-in sectional EQMOM configuration on `LowMachMixtureSolver::Opti
 
 ## 3. Transport Integration in the Native Main Loop
 
-Inside `LowMachMixtureSolver::preview_impl` (for both fixed grids and prescribed closed planar ALE):
+For both fixed grids and prescribed closed planar ALE, the
+[preview corrector](low_mach_reacting_flow.md#preview-and-corrector-ownership)
+performs the following steps.
 
 1. **Skip ordinary carrier phase transport** for every phase slot with a bound `eqmom_families[a]`.
 2. **Build `EqmomTransportFieldState`** from the accepted cell states (borrowing exact accepted moles, count, internal energy, compact shape, carrier velocity, drift velocity, temperature seed, accepted carrier pressure, and accepted EOS material volume as the work origin).

@@ -8,6 +8,36 @@ The `Reacting::LowMachMixtureSolver` framework provides a unified, conservative 
 - **Density Definition:** Density is defined fundamentally as the sum of phase masses divided by the control volume ($\sum m_i / V_{cell}$), rather than Boussinesq approximations or void-fraction-based corrections.
 - **Pressure-Volume Coupling:** The thermodynamic pressure is determined by total volume closure under specified energy and composition. The mechanical pressure correction enforces volume continuity using a variable-density face coefficient.
 
+## Preview and corrector ownership
+
+[`LowMachMixtureSolver`](../../src/solvers/LowMachMixtureSolver.cc) owns
+the accepted state, controller leases, persistent numerical workspaces and
+publication. Each request constructs a private
+[`LowMachPreview`](../../src/solvers/details/LowMachPreview.cc). Its
+accepted snapshot and source identity live for one preview. The accepted
+generation changes only on publication or explicit invalidation. Creating
+another preview leaves an earlier compatible trial committable.
+
+Each corrector starts from the accepted inventory. `CorrectorHistory` keeps
+the previous thermodynamic guess, transport and source comparisons, and
+relaxation decisions. `CorrectorState` keeps the current transport fields
+and face packets. `MomentumState` is created once the uniform pressure
+solve has succeeded.
+
+| Phase | Implementation and ownership |
+|---|---|
+| Transport | [Material transport](../../src/solvers/details/LowMachPreviewTransport.cc) constructs slip fluxes, transports phase inventories and captures the pre-source receipts. [Carrier transport](../../src/solvers/details/LowMachCarrierTransport.cc) owns grouping, solves and inventory recovery. |
+| Sources | [Source evaluation](../../src/solvers/details/LowMachPreviewSources.cc) invokes the configured provider once per corrector, checks receipt identity and applies the returned packets. |
+| Uniform pressure | [Pressure closure](../../src/solvers/details/LowMachPressureClosure.cc) intersects phase bounds and reuses frozen inputs for [caloric recovery](../../src/solvers/details/LowMachCaloricRecovery.cc). Only a caloric range error can trigger seed discovery or backtracking. |
+| Momentum and projection | [Momentum assembly](../../src/solvers/details/LowMachPreviewMomentum.cc) consumes the transported face packets. [Projection](../../src/solvers/details/LowMachPreviewProjection.cc) enforces continuity and decides whether to accept, retry or report exhaustion. Both use the same [hydrostatic balance](../../src/solvers/details/LowMachHydrostatic.cc). |
+| Final checks | The [physical ledger](../../src/solvers/details/LowMachConservation.cc) checks mass, energy, moments, population numbers, species and momentum before the preview retains the candidate. |
+
+On success, the returned `Trial` owns its candidate, receipts and participant
+snapshots. The solver remains the authority for commit. A failed corrector
+or final check restores the accepted turbulence and flow fields and the
+vessel participant's substep baseline when those paths are active. Planar
+motion and controller rollback remain with their enclosing transactions.
+
 ## Pressure Correction and Continuity
 
 To ensure stability at small time steps in dense mixtures, the mechanical pressure correction accounts for the caloric volume response ($\chi = -dV/dp$ at fixed inventory). This removes explicit pressure-volume feedback instability.

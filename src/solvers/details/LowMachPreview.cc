@@ -1,0 +1,484 @@
+/** @file LowMachPreview.cc
+ * @brief Own one preview transaction, order correctors and retain the final trial or roll back.
+ */
+#include "solvers/details/LowMachPreview.hh"
+#include "FVM/ALEControlVolumeState.hh"
+#include "equations/CollectiveValidation.hh"
+#include "solvers/details/LowMachConservation.hh"
+#include "solvers/details/LowMachEqmomNativeThermal.hh"
+#include "solvers/details/LowMachHydrostatic.hh"
+#include "solvers/details/LowMachPressureClosure.hh"
+#include "solvers/details/LowMachQbmmLawInputs.hh"
+#include "solvers/details/LowMachSourceStage.hh"
+#include "solvers/details/LowMachTurbulence.hh"
+#include "solvers/details/LowMachVentedSurface.hh"
+#include "solvers/details/LowMachVesselThermal.hh"
+#include <Teuchos_CommHelpers.hpp>
+#include <algorithm>
+#include <cmath>
+#include <cstdint>
+#include <limits>
+#include <memory>
+#include <optional>
+#include <span>
+#include <string>
+#include <utility>
+#include <vector>
+
+namespace SimpleFluid::Reacting
+{
+using low_mach_detail::acceleration_components;
+using low_mach_detail::axial_column;
+using low_mach_detail::check;
+using low_mach_detail::fractions;
+using low_mach_detail::phase_mass;
+
+LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const std::vector<CellSources>& fixed_sources,
+    std::shared_ptr<const SourceStageProvider> provider, const ControllerLease* controller,
+    const FVM::ALEControlVolumeState* ale, bool coherent_qbmm,
+    const qbmm_linear_detail::PlanarTransportGeometry* explicit_geometry,
+    std::span<const eqmom_transport_detail::EqmomPlanarFaceGeometry> eqmom_old_faces,
+    const vented_detail::Boundary* vented, vessel_thermal_detail::Transaction* vessel_thermal)
+{
+    Implementation::LowMachPreview preview(*this, dt, fixed_sources, std::move(provider), controller, ale,
+        coherent_qbmm, explicit_geometry, eqmom_old_faces, vented, vessel_thermal);
+    return preview.run();
+}
+
+LowMachMixtureSolver::Implementation::LowMachPreview::LowMachPreview(LowMachMixtureSolver& solver, double dt,
+    const std::vector<CellSources>& fixed_sources, std::shared_ptr<const SourceStageProvider> provider,
+    const ControllerLease* controller, const FVM::ALEControlVolumeState* ale, bool coherent_qbmm,
+    const qbmm_linear_detail::PlanarTransportGeometry* explicit_geometry,
+    std::span<const eqmom_transport_detail::EqmomPlanarFaceGeometry> eqmom_old_faces,
+    const vented_detail::Boundary* vented, vessel_thermal_detail::Transaction* vessel_thermal)
+    : solver(solver), d(solver.d.get()), dt(dt), fixed_sources(fixed_sources), provider(std::move(provider)),
+      controller(controller), ale(ale), coherent_qbmm(coherent_qbmm), explicit_geometry(explicit_geometry),
+      eqmom_old_faces(eqmom_old_faces), vented(vented), vessel_thermal(vessel_thermal)
+{
+}
+
+auto LowMachMixtureSolver::Implementation::LowMachPreview::run() -> Trial
+{
+    validate_inputs();
+    prepare_source_stage();
+    prepare_accepted_state();
+    try
+    {
+        for (int iteration = 0; iteration < d->options.maximum_correctors; ++iteration)
+            if (correct(iteration))
+                break;
+        verify_conservation();
+        return finish_preview();
+    }
+    catch (...)
+    {
+        rollback();
+        throw;
+    }
+}
+
+void LowMachMixtureSolver::Implementation::LowMachPreview::validate_inputs()
+{
+    solver.require_controller(controller);
+    collective_detail::require_uniform_value(mesh, dt, "Low-Mach mixture timestep");
+    collective_detail::require_uniform_value(mesh, int(ale != nullptr), "Low-Mach ALE transport selection");
+    if (has_qbmm)
+        collective_detail::require_uniform_value(mesh, int(coherent_qbmm), "Native QBMM source authority");
+    if (ale)
+        ale->validate(mesh, dt);
+    else
+    {
+        viscous_momentum_detail::validate_fixed(mesh, d->options);
+        if (has_eqmom)
+            eqmom_native_detail::validate_geometry(mesh, false);
+    }
+    collective_detail::collective_local_validation(mesh, "Low-Mach mixture step inputs",
+        [&]
+        {
+            qbmm_detail::validate_capability(d->options, mesh, ale != nullptr, force);
+            check(bool(explicit_geometry) == (ale && explicit_family),
+                "Moving explicit QBMM requires accepted and trial geometry for its stages.");
+            check(!forced_explicit_family || (coherent_qbmm && d->active_qbmm_controller),
+                "Explicit QBMM body acceleration requires the matching reacting controller.");
+            check((!coherent_qbmm && !balanced_planar) || acceleration_components(force) == d->active_body_acceleration,
+                "QBMM source provider body acceleration differs from its reacting controller.");
+            check(!d->explicit_family_force_recorded || force == d->diagnostics.body_acceleration_m_per_s2,
+                "Explicit QBMM preview requires the accepted body acceleration configuration.");
+            check(!coherent_qbmm || (has_qbmm && controller && controller->reacting_source_authority && provider),
+                "Coherent QBMM sources require the reacting controller and an immutable source provider.");
+            check(!d->options.qbmm_bulk_gas_pool || coherent_qbmm,
+                "QBMM BulkGas conversion advancement requires its reacting controller.");
+            check(!has_qbmm || !provider || coherent_qbmm,
+                "Native QBMM source providers require the coherent reacting controller.");
+            check(!has_qbmm || ale || !d->accepted_planar_motion,
+                "Accepted moving QBMM state requires a planar preview with live motion authority.");
+            check(d->preview_sequence != std::numeric_limits<std::uint64_t>::max(),
+                "Low-Mach preview identity exhausted.");
+            check(!d->requires_matching_qbmm_controller() ||
+                      ((coherent_qbmm || balanced_planar) && d->active_qbmm_controller &&
+                          d->active_qbmm_controller == d->accepted_qbmm_controller),
+                "Accepted QBMM provenance requires its matching reacting controller before advancement.");
+            sources = fixed_sources;
+            check(d->initialized && d->epoch == mesh_geometry_epoch(mesh) && std::isfinite(dt) && dt > 0,
+                "Low-Mach step requires initialized current geometry and a positive timestep.");
+            check(d->accepted.revision != std::numeric_limits<std::uint64_t>::max() &&
+                      std::isfinite(d->accepted.time + dt) && d->accepted.time + dt > d->accepted.time,
+                "Low-Mach next clock/revision cannot be represented without overflow or lost advancement.");
+            check(sources.empty() || sources.size() == mesh.num_owned_cells(), "Low-Mach source map differs.");
+            source_stage_detail::validate_number_packets(sources, mesh.num_owned_cells(), d->options.phase_roles);
+            for (const auto& source : sources)
+            {
+                check((source.species_moles.empty() || source.species_moles.size() == d->eos.size()) &&
+                          (source.internal_energy.empty() || source.internal_energy.size() == d->eos.size()),
+                    "Low-Mach source phase topology differs.");
+                for (const auto& species : source.species_moles)
+                {
+                    check(species.size() == d->eos.front()->catalog().species().size(),
+                        "Low-Mach source species topology differs.");
+                    for (double value : species)
+                        check(std::isfinite(value), "Nonfinite integrated species source.");
+                }
+                for (double value : source.internal_energy)
+                    check(std::isfinite(value), "Nonfinite phase energy source.");
+                for (size_t component = 0; component < 3; ++component)
+                    check(
+                        std::isfinite(source.momentum.component(component)), "Nonfinite integrated physical momentum.");
+            }
+            qbmm_detail::validate_sources(d->options, sources);
+            // Check the actual interval inputs before transport imports or source callbacks.
+            // Initialization and restore have no trial duration and only validate physical state and schema.
+            for (size_t c = 0; c < d->accepted.cells.size(); ++c)
+            {
+                qbmm_native_law_detail::validate_drift(d->accepted.cells[c]);
+                const double volume = ale ? ale->old_cell_volumes()[c] : mesh.cell_volume(static_cast<LO>(c));
+                qbmm_native_law_detail::validate_transport_gates(d->options, d->accepted.cells[c], volume, dt);
+            }
+        });
+    collective_detail::require_uniform_value(mesh, int(bool(provider)), "Collective source-stage selection");
+}
+
+void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_source_stage()
+{
+    // Distinguish coexisting previews even if their clocks and revisions coincide.
+    preview_id = ++d->preview_sequence;
+
+    source_options.emplace(d->options);
+    maximum_source_evaluations = d->options.maximum_correctors;
+    if (provider)
+    {
+        collective_detail::collective_local_validation(mesh, "Immutable source-stage metadata",
+            [&]
+            {
+                check(!provider->identity.empty() &&
+                          provider->identity.size() <= static_cast<size_t>(std::numeric_limits<int>::max()) &&
+                          provider->revision > 0 &&
+                          provider->schema_fingerprint == d->eos.front()->catalog().fingerprint() &&
+                          bool(provider->evaluate) && d->options.maximum_correctors >= 2 &&
+                          std::isfinite(provider->relative_tolerance) && provider->relative_tolerance >= 0 &&
+                          (provider->maximum_evaluations == 0 || provider->maximum_evaluations >= 2),
+                    "Source-stage identity/revision/schema/callback or corrector budget is invalid.");
+                check(d->source_invocation != std::numeric_limits<std::uint64_t>::max(),
+                    "Source invocation identity exhausted.");
+            });
+        collective_detail::require_uniform_value(mesh, provider->identity.size(), "Source identity length");
+        collective_detail::require_uniform_value(mesh, provider->revision, "Source provider revision");
+        collective_detail::require_uniform_value(mesh, provider->schema_fingerprint, "Source provider schema");
+        collective_detail::require_uniform_value(mesh, provider->relative_tolerance, "Source provider relative gate");
+        collective_detail::require_uniform_value(
+            mesh, provider->maximum_evaluations, "Source provider evaluation limit");
+        collective_detail::require_uniform_value(
+            mesh, int(provider->body_acceleration.has_value()), "Source provider body-acceleration presence");
+        if (provider->body_acceleration)
+            for (size_t axis = 0; axis < 3; ++axis)
+                collective_detail::require_uniform_value(
+                    mesh, provider->body_acceleration->component(axis), "Source provider body acceleration");
+        if (provider->relative_tolerance > 0)
+            source_options->source_relative_tolerance = provider->relative_tolerance;
+        if (provider->maximum_evaluations > 0)
+            maximum_source_evaluations = std::min(maximum_source_evaluations, provider->maximum_evaluations);
+        collective_detail::require_uniform_value(mesh, d->source_invocation, "Source invocation generation");
+        std::string identity;
+        collective_detail::collective_local_validation(
+            mesh, "Source identity preparation", [&] { identity = provider->identity; });
+        Teuchos::broadcast(*mesh.owned_cell_map()->getComm(), 0, static_cast<int>(identity.size()), identity.data());
+        collective_detail::collective_local_validation(mesh, "Source identity text",
+            [&] { check(identity == provider->identity, "Source provider identity differs across ranks."); });
+        collective_detail::collective_local_validation(mesh, "Source receipt metadata",
+            [&]
+            {
+                stage.provider_identity = provider->identity;
+                stage.provider_revision = provider->revision;
+            });
+        // Receipt identity allocation is private. It NEVER changes the accepted
+        // trial nonce, so previous same-generation Trials remain committable.
+        stage.invocation = ++d->source_invocation;
+    }
+}
+
+void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_state()
+{
+    accepted = d->accepted;
+    column_axis =
+        (kinetic || forced_pool || (balanced_planar && !linear) || forced_fixed_capillary || balanced_fixed_walls) &&
+                force
+            ? axial_column(mesh, *force)
+            : std::nullopt;
+
+    history.rounded_hydrostatic_rest = column_axis.has_value();
+    nc = accepted.cells.size();
+    np = d->eos.size();
+    ns = d->eos.front()->catalog().species().size();
+    if (physical_walls)
+        wall_momentum.emplace(d->mesh, d->options.wall_momentum, ale);
+    d->publish_fields(accepted, false, ale ? ale->old_cell_volumes() : std::span<const double>{});
+    d->old_rho.owned_data().update(1.0, d->rho.owned_data(), 0.0);
+    d->old_rho.sync_ghosts();
+    d->old_u.owned_data().update(1.0, d->u.owned_data(), 0.0);
+    d->old_u.sync_ghosts();
+    d->trial_flux.owned_data().update(1.0, d->flux.owned_data(), 0.0);
+    d->trial_flux.sync_ghosts();
+
+    prepare_accepted_caloric_state();
+    trial = accepted;
+    history.thermodynamic_guess = accepted;
+    if (vessel_thermal)
+        vessel_thermal->begin_flow_preview(mesh, d->options, accepted);
+    if (d->turbulence)
+        d->turbulence->begin_preview(d->options, accepted, ale, vented);
+
+    wall_energy.resize(vessel_thermal ? nc : 0, 0.0);
+    if (vessel_thermal)
+        wall_recipient = vessel_thermal->recipient_phase();
+    turb_energy.resize(d->turbulence ? nc : 0, 0.0);
+    turb_recipient.resize(d->turbulence ? nc : 0, 0);
+    last_trial_volumes.resize(d->turbulence ? nc : 0);
+    last_trial_molecular_mu.resize(d->turbulence ? nc : 0, 0.0);
+}
+
+void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_caloric_state()
+{
+    old_volumes.resize(nc);
+    last_eqmom_source_energy.resize(sectional_thermal ? nc : 0);
+    collective_detail::collective_local_validation(mesh, "Accepted low-Mach caloric state",
+        [&]
+        {
+            if (capillary || sectional_thermal)
+            {
+                old_caloric_scales.assign(nc, std::vector<double>(np));
+                new_caloric_scales.resize(nc);
+            }
+            if (capillary)
+                capillary_seeds.assign(nc, std::vector<qbmm_capillary_detail::PressureSeeds>(np));
+            for (size_t c = 0; c < nc; ++c)
+            {
+                old_volumes[c].resize(np);
+                for (size_t a = 0; a < np; ++a)
+                {
+                    const auto& phase = accepted.cells[c].phases[a];
+                    if (sectional_thermal)
+                    {
+                        const auto physical =
+                            eqmom_native_detail::sample_accepted_phase(accepted.cells[c], d->options, a);
+                        old_volumes[c][a] = physical.volume;
+                        old_caloric_scales[c][a] = physical.caloric_scale;
+                    }
+                    else if (capillary)
+                    {
+                        auto prepared = qbmm_capillary_detail::phase_data(
+                            accepted.cells[c], d->options, a, phase.absolute_pressure, {});
+                        const auto physical = qbmm_capillary_detail::sample_phase(
+                            accepted.cells[c], d->options, a, phase.absolute_pressure, phase.temperature, prepared);
+                        old_volumes[c][a] = physical.volume;
+                        old_caloric_scales[c][a] = std::abs(phase.temperature * physical.energy_T);
+                        capillary_seeds[c][a] = physical.seeds;
+                    }
+                    else if (const double mass = phase_mass(phase); mass > 0)
+                    {
+                        const auto point = phase.thermodynamics->evaluate(
+                            phase.temperature, phase.absolute_pressure, fractions(phase));
+                        old_volumes[c][a] = mass / point.density;
+                    }
+                }
+            }
+        });
+}
+
+double LowMachMixtureSolver::Implementation::LowMachPreview::trial_volume(LO cell) const
+{
+    return ale ? ale->new_cell_volumes()[cell] : mesh.cell_volume(cell);
+}
+
+bool LowMachMixtureSolver::Implementation::LowMachPreview::correct(int iteration)
+{
+    trial = accepted;
+    if (vented)
+        vented_detail::anchor_pressure(mesh, *vented, d->rho, d->mechanical_pressure, force.value_or(Vector{}));
+    result = {};
+    local_reynolds_impulse = {};
+    local_reynolds_scale = 0.0;
+    result.family_transport = d->options.qbmm_model.family_transport;
+    result.body_acceleration_m_per_s2 = provider ? provider->body_acceleration : std::nullopt;
+    result.correctors = iteration + 1;
+    pressure_debit = {};
+
+    CorrectorState current(*this, iteration);
+    transport_material(current);
+    capture_transport(current);
+    if (provider)
+        evaluate_sources(current);
+    apply_sources(current);
+
+    // Pressure trials reuse these frozen receipts, including during caloric seed discovery.
+    Implementation::PressureClosure closure{.flow = *d,
+        .trial = trial,
+        .result = result,
+        .dt = dt,
+        .vented = vented,
+        .thermal_batch = thermal_batch.get(),
+        .eqmom_sources = eqmom_sources.get(),
+        .capillary = capillary,
+        .sectional_thermal = sectional_thermal,
+        .forced_explicit_family = forced_explicit_family,
+        .has_fourier_stages = !current.fourier_thermal_stages.empty(),
+        .adv_volumes = current.adv_volumes,
+        .caloric_energy_target = caloric_energy_target,
+        .conditioned_temperature_resolution = conditioned_temperature_resolution,
+        .capillary_seeds = capillary_seeds};
+    closure.solve(history.thermodynamic_guess.thermodynamic_pressure);
+    MomentumState momentum(*this);
+    assemble_momentum_packets(current, momentum);
+    recover_properties(current, closure, momentum);
+    const auto cell_gradient = solve_momentum(momentum);
+    FaceField predictor(d->mesh, 0.0, "low_mach_velocity_predictor_flux");
+    std::vector<double> previous_flux;
+    prepare_predictor(predictor, previous_flux);
+    std::vector<Vector> predicted_velocity;
+    capture_predictor(predicted_velocity);
+    const auto projected = project_pressure(momentum, cell_gradient, predictor);
+    const double flux_change = update_projected_state(predicted_velocity, previous_flux);
+    return finish_corrector(current, momentum, projected, previous_flux, flux_change);
+}
+
+void LowMachMixtureSolver::Implementation::LowMachPreview::verify_conservation()
+{
+    const auto escaped =
+        vented ? vented_detail::accumulate_escape(mesh, d->options, *vented, last_phase_transport, result.eqmom_escape)
+               : vented_detail::EscapeTotals{};
+    Implementation::ConservationLedger ledger({.flow = *d,
+        .accepted = accepted,
+        .trial = trial,
+        .result = result,
+        .sources = sources,
+        .escaped = escaped,
+        .eqmom_sources = eqmom_sources.get(),
+        .thermal_batch = thermal_batch.get(),
+        .ale = ale,
+        .dt = dt,
+        .capillary = capillary,
+        .sectional_thermal = sectional_thermal,
+        .balanced_forcing = balanced_forcing,
+        .split_impulse = bool(result.body_acceleration_m_per_s2 && controller && controller->reacting_source_authority),
+        .old_caloric_scales = old_caloric_scales,
+        .new_caloric_scales = new_caloric_scales,
+        .eqmom_source_energy = last_eqmom_source_energy,
+        .thermal_evaluations = last_thermal_evaluations,
+        .wall_energy = wall_energy,
+        .turb_energy = turb_energy,
+        .caloric_transport_magnitude = caloric_transport_magnitude,
+        .phase_work_magnitude = phase_work_magnitude,
+        .turb_fourier_exchange_j = turb_fourier_exchange_j,
+        .energy_transport_operand_magnitude = energy_transport_operand_magnitude,
+        .pressure_debit = pressure_debit,
+        .wall_ledger = wall_ledger,
+        .local_reynolds_impulse = local_reynolds_impulse,
+        .local_reynolds_scale = local_reynolds_scale});
+    ledger.validate();
+}
+
+auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_preview() -> Trial
+{
+    trial.time += dt;
+    ++trial.revision;
+    Trial staged;
+    collective_detail::collective_local_validation(mesh, "Low-Mach final trial snapshot",
+        [&]
+        {
+            // Final physical endpoint only: no pressure-root sampling and no replay
+            // of the source/force packet. A rank-local gate failure reaches all owners.
+            for (size_t c = 0; c < trial.cells.size(); ++c)
+            {
+                qbmm_native_law_detail::validate_drift(trial.cells[c]);
+                qbmm_native_law_detail::validate_transport_gates(d->options, trial.cells[c],
+                    ale ? ale->new_cell_volumes()[c] : mesh.cell_volume(static_cast<LO>(c)), dt);
+            }
+            staged.face_flux.resize(mesh.num_owned_faces());
+            for (size_t f = 0; f < staged.face_flux.size(); ++f)
+                staged.face_flux[f] = d->trial_flux.local_value(static_cast<LO>(f));
+            if (!qbmm_families.empty())
+            {
+                qbmm_detail::validate_stamps(d->options, trial);
+                staged.qbmm_validation.reserve(nc);
+                for (const auto& cell : trial.cells)
+                    staged.qbmm_validation.push_back(qbmm_detail::validate_cell(d->options, cell));
+            }
+        });
+    if (d->turbulence)
+    {
+        const Vector local_reynolds_imp{
+            local_reynolds_impulse[0].value(), local_reynolds_impulse[1].value(), local_reynolds_impulse[2].value()};
+        d->turbulence->advance_post_convergence(d->options, accepted, trial, d->old_rho, d->rho, d->mass_flux, d->u,
+            last_trial_volumes, last_trial_molecular_mu, dt, ale, vented, local_reynolds_imp, local_reynolds_scale,
+            turb_fourier_exchange_j);
+        staged.turbulence_candidate = d->turbulence->capture_candidate(d->options);
+        result.turbulence = staged.turbulence_candidate->diagnostics;
+        d->turbulence->restore_accepted();
+    }
+    staged.candidate = std::move(trial);
+    staged.preview_id = preview_id;
+    if (vessel_thermal)
+    {
+        auto [vt_candidate, vt_receipt] =
+            vessel_thermal->capture_converged_result(mesh, ale ? ale->new_geometry_epoch() : d->epoch);
+        result.vessel_thermal = std::move(vt_receipt);
+        staged.vessel_thermal_candidate = std::move(vt_candidate);
+        vessel_thermal->restore_substep_baseline(mesh);
+    }
+    result.gross_residual_evaluations = std::move(gross_residual_evaluations);
+    staged.statistics = std::move(result);
+    staged.transport = std::move(last_transport);
+    staged.sources = std::move(sources);
+    staged.gross_events = std::move(gross_events);
+    staged.qbmm_cells = std::move(qbmm_cells);
+    staged.eqmom_sources = std::move(eqmom_sources);
+    staged.provider = std::move(provider);
+    staged.thermal_receipt = std::move(thermal_batch);
+    staged.thermal_evaluations = std::move(last_thermal_evaluations);
+    staged.owner = &solver;
+    staged.nonce = d->trial_nonce;
+    staged.base_revision = accepted.revision;
+    staged.geometry_epoch = d->epoch;
+    staged.logical_geometry = d->logical_geometry;
+    staged.phase_transport = std::move(last_phase_transport);
+    staged.kinetic_law_receipts = std::move(last_kinetic_law_receipts);
+    if (!qbmm_families.empty() && !coherent_qbmm)
+        solver.finalize_qbmm_balances(staged);
+    return staged;
+}
+
+void LowMachMixtureSolver::Implementation::LowMachPreview::rollback()
+{
+    if (d->turbulence)
+        d->turbulence->restore_accepted();
+    if (vessel_thermal)
+    {
+        try
+        {
+            vessel_thermal->restore_substep_baseline(mesh);
+        }
+        catch (...)
+        {
+        }
+    }
+    d->publish_fields(accepted);
+}
+} // namespace SimpleFluid::Reacting
