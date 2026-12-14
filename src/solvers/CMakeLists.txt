@@ -47,6 +47,9 @@ set(SIMPLEFLUID_SOLVER_SOURCES
     details/ReactingVesselThermal.cc
     details/LowMachTurbulence.cc
     details/LowMachCoupledRestart.cc
+    details/LowMachCoupledRestartConfig.cc
+    details/LowMachCoupledRestartDiagnostics.cc
+    details/LowMachCoupledRestartShard.cc
     details/ReactingCoupledRestart.cc
     details/LowMachQbmmConfiguration.cc
     details/LowMachQbmmExplicitTransport.cc
