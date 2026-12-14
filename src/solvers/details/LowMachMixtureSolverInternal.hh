@@ -252,6 +252,8 @@ struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::Implementation
     {
         return !options.qbmm_families.empty() && options.qbmm_families[phase];
     }
+    struct SIMPLEFLUID_SOLVERS_LOCAL PressureClosure;
+    struct SIMPLEFLUID_SOLVERS_LOCAL ConservationLedger;
     struct SIMPLEFLUID_SOLVERS_LOCAL UnboundCarrierTransport;
     void transport_unbound_carriers(const State& accepted_state, State& trial_state,
         const std::vector<std::unique_ptr<low_mach_detail::FaceField>>& phase_fluxes, double dt,
