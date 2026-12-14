@@ -107,6 +107,15 @@ Each rank writes a little-endian `uint64_t` / IEEE `binary64` shard containing:
 
 ### Collective Preflight and Atomic Rollback
 
+The [reacting controller](../../src/solvers/details/ReactingCoupledRestart.cc)
+owns the outer envelope and coordinates the attached participants.
+[Solver shard preflight](../../src/solvers/details/LowMachCoupledRestartShard.cc)
+decodes the rank-local frame, cells, face history and diagnostics into
+`PreparedRestore`. It checks the local state before agreeing on replicated
+metadata. [Applying the prepared restore](../../src/solvers/details/LowMachCoupledRestart.cc)
+is a separate step so a failure elsewhere in the envelope can discard the
+candidate before staging any geometry.
+
 - `restore_coupled_restart()` validates checksums, `image_checksum`, envelope
   tags, configuration blobs, partition/geometry fingerprints, turbulence/surface/vessel
   metadata, and cell/face/receiver invariants collectively **before** mutating
