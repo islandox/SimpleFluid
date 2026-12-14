@@ -7,6 +7,9 @@ list(FILTER TEST_SOURCES EXCLUDE REGEX
 foreach(TEST_SRC IN LISTS TEST_SOURCES)
   get_filename_component(TEST_NAME "${TEST_SRC}" NAME_WE)
   add_executable(${TEST_NAME} "${TEST_SRC}")
+  if(TEST_NAME STREQUAL "testLocalGlobalIndexer")
+    target_sources(${TEST_NAME} PRIVATE local_global_indexer/CustomIndexers.cc)
+  endif()
   if(TEST_NAME STREQUAL "testMeshTraverse")
     target_sources(${TEST_NAME} PRIVATE
         mesh_traverse/SelectionAndLifetimeCases.cc

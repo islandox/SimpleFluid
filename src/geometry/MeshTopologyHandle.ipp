@@ -2,8 +2,8 @@
  * @file MeshTopologyHandle.ipp
  * @brief Inline definitions for the borrowed topology view over MeshHandle.
  *
- * Included by geometry/MeshHandle.ipp after the MeshHandle class definition is
- * visible. The view stores no topology: each query forwards to the owner.
+ * MeshTopologyHandle.hh includes these queries after declaring the view.
+ * The view borrows topology from its owner.
  *
  * @version 0.1
  * @date 2026-11-11
@@ -15,6 +15,9 @@
 #pragma once
 
 #include <algorithm>
+#include <concepts>
+#include <stdexcept>
+#include <utility>
 #include <variant>
 
 namespace SimpleFluid

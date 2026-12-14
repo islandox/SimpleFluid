@@ -11,6 +11,8 @@
 
 #include "geometry/MeshHandle.hh"
 #include "geometry/MeshHandle.tcc"
+#include "geometry/details/MeshHandleStructured.tcc"
+#include "geometry/details/MeshHandleVtu.tcc"
 
 namespace SimpleFluid
 {
