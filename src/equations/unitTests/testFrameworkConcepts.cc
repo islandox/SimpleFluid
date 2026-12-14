@@ -274,6 +274,20 @@ SP<const MeshHandle<Pack>> make_mesh()
     return std::make_shared<MeshHandle<Pack>>(native);
 }
 
+} // namespace
+
+namespace SimpleFluid
+{
+// Supply only the operations required by this test-owned descriptor.
+using TestStorage = FieldStored<::Descriptor>;
+template TestStorage::FieldStored(TestStorage::descriptor_type, SP<const TestStorage::mesh_type>, bool);
+template TestStorage::FieldStored(
+    TestStorage::descriptor_type, SP<const TestStorage::mesh_type>, const TestStorage::value_type&);
+template void TestStorage::put_value(const TestStorage::value_type&);
+} // namespace SimpleFluid
+
+namespace
+{
 TEST(FrameworkConceptsTest, StructuralDescriptorBindsWithoutLibraryInheritance)
 {
     const auto mesh = make_mesh();
