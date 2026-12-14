@@ -1,5 +1,7 @@
 set(SIMPLEFLUID_SOLVER_SOURCES
     LowMachMixtureSolver.cc
+    details/LowMachCarrierTransport.cc
+    details/LowMachConfiguration.cc
     LowMachPressureDriver.cc
     LowMachEqmom.cc
     LowMachQbmmCelata2007Slip.cc

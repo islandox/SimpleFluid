@@ -125,6 +125,7 @@ public:
     void validate_receipt(const Receipt& receipt, const Flow::SourceStageContext& context) const;
 
 private:
+    struct Preview;
     Receipt preview_impl(const Flow::SourceStageContext& context, std::span<const CellSpeciesState> post_chemistry,
         std::span<const Flow::CellState> prepared_caloric_guesses,
         std::span<const std::vector<std::array<long double, 2>>> owner_parts, bool raw_authority) const;
