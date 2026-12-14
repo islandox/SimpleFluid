@@ -1,5 +1,8 @@
 set(SIMPLEFLUID_SOLVER_SOURCES
     LowMachMixtureSolver.cc
+    details/LowMachCaloricRecovery.cc
+    details/LowMachConservation.cc
+    details/LowMachPressureClosure.cc
     details/LowMachCarrierTransport.cc
     details/LowMachConfiguration.cc
     LowMachPressureDriver.cc
