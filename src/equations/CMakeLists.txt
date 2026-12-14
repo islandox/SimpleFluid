@@ -22,6 +22,10 @@ set(SIMPLEFLUID_EQUATION_SOURCES
     VentedLumpedCavityModel.cc
     LumpedInnerCavityCoupling.cc
     PlanarFreeSurfaceClosure.cc
+    details/PlanarFreeSurfaceDiagnostics.cc
+    details/PlanarFreeSurfaceOptions.cc
+    details/PlanarHeadspaceModel.cc
+    details/PlanarVesselVolumeMap.cc
     ClosedMixtureHeadspaceClosure.cc
     Celata2007Slip.cc
     AlgebraicPopulationSlip.cc
