@@ -1,5 +1,8 @@
-/** @brief Compiled mapped cell provider for MeshHandle. */
+/** @file CellMeshHandle.cc
+ * @brief Compiled mapped cell provider for MeshHandle.
+ */
 #include "FVM/FieldStoredCellOperators.tcc"
+#include "FVM/details/FieldStoredCellOperators.tcc"
 #include "geometry/MeshHandle.hh"
 
 namespace SimpleFluid::FVM

@@ -1,5 +1,9 @@
-/** @brief Compiled mapped face provider for MeshHandle. */
+/** @file FaceMeshHandle.cc
+ * @brief Compiled mapped face provider for MeshHandle.
+ */
 #include "FVM/FieldStoredFaceFlux.tcc"
+#include "FVM/details/FieldStoredFaceFlux.tcc"
+#include "FVM/details/FieldStoredVelocityBoundaryCache.tcc"
 #include "geometry/MeshHandle.hh"
 
 namespace SimpleFluid::FVM

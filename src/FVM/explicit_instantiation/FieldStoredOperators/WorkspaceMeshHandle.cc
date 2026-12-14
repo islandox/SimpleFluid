@@ -1,5 +1,8 @@
-/** @brief Compiled cold pressure-workspace members for the runtime handle. */
+/** @file WorkspaceMeshHandle.cc
+ * @brief Compiled cold pressure-workspace members for the runtime handle.
+ */
 #include "FVM/FieldStoredFaceFlux.tcc"
+#include "FVM/details/FieldStoredPressureWeightedFaceFlux.tcc"
 
 namespace SimpleFluid::FVM
 {

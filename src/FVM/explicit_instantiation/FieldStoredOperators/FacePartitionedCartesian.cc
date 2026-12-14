@@ -1,5 +1,9 @@
-/** @brief Compiled mapped face provider for PartitionedCartesian. */
+/** @file FacePartitionedCartesian.cc
+ * @brief Compiled mapped face provider for PartitionedCartesian.
+ */
 #include "FVM/FieldStoredFaceFlux.tcc"
+#include "FVM/details/FieldStoredFaceFlux.tcc"
+#include "FVM/details/FieldStoredVelocityBoundaryCache.tcc"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "geometry/mesh/PartitionedMeshBase.hh"
 

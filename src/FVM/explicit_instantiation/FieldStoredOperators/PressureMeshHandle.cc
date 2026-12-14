@@ -1,5 +1,8 @@
-/** @brief Compiled mapped pressure provider for MeshHandle. */
+/** @file PressureMeshHandle.cc
+ * @brief Compiled mapped pressure provider for MeshHandle.
+ */
 #include "FVM/FieldStoredFaceFlux.tcc"
+#include "FVM/details/FieldStoredPressureWeightedFaceFlux.tcc"
 #include "geometry/MeshHandle.hh"
 
 namespace SimpleFluid::FVM

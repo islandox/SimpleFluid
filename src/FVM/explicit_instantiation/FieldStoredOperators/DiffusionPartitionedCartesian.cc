@@ -1,5 +1,8 @@
-/** @brief Compiled mapped diffusion provider for PartitionedCartesian. */
+/** @file DiffusionPartitionedCartesian.cc
+ * @brief Compiled mapped diffusion provider for PartitionedCartesian.
+ */
 #include "FVM/FieldStoredNonOrthogonalDiffusion.tcc"
+#include "FVM/details/FieldStoredNonOrthogonalDiffusion.tcc"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "geometry/mesh/PartitionedMeshBase.hh"
 

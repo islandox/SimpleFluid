@@ -1,9 +1,14 @@
-/** @brief Compiled mapped cell operators and custom-provider opt-in. */
+/** @file FieldStoredCellOperators.tcc
+ * @brief Compiled mapped cell operators and custom-provider opt-in.
+ *
+ * Include details/FieldStoredCellOperators.tcc directly in the
+ * explicit-instantiation unit that provides these operators.
+ */
 #pragma once
 
 #include "geometry/MeshConcepts.hh"
 #include "FVM/CellOperators.hh"
-#include "FVM/details/FieldStoredCellOperators.tcc"
+#include "FVM/details/FieldStoredCellOperators.hh"
 
 namespace SimpleFluid::FVM
 {
