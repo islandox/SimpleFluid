@@ -1,5 +1,5 @@
 /** @file LowMachFaceTransportAdapter.cc
- * Conservative distributed source packets with explicit immutable supplied laws.
+ * @brief Conservative distributed source packets with explicit immutable supplied laws.
  */
 #include "solvers/details/LowMachFaceTransportAdapter.hh"
 #include "equations/CollectiveValidation.hh"
@@ -328,553 +328,702 @@ Receipt LowMachFaceTransportAdapter::preview(const Flow::SourceStageContext& con
 {
     return preview_impl(context, post_chemistry, prepared_caloric_guesses, owner_parts, true);
 }
+
+struct LowMachFaceTransportAdapter::Preview
+{
+    struct CellSampleColumns
+    {
+        explicit CellSampleColumns(std::size_t species_count)
+            : temperature(2 * species_count), pressure(temperature + 1), volume(pressure + 1), density(volume + 1),
+              counter_amount(density + 1), bulk_volume(counter_amount + 1), temperature_resolution(bulk_volume + 1)
+        {
+        }
+
+        std::size_t count(bool fourier) const { return temperature_resolution + fourier; }
+        std::size_t temperature, pressure, volume, density, counter_amount, bulk_volume, temperature_resolution;
+    };
+
+    struct FacePacketColumns
+    {
+        explicit FacePacketColumns(std::size_t species_count)
+            : owner_enthalpy(1 + species_count), neighbor_enthalpy(1 + 2 * species_count),
+              owner_counter_enthalpy(1 + 3 * species_count), neighbor_counter_enthalpy(owner_counter_enthalpy + 1),
+              heat(neighbor_counter_enthalpy + 1), heat_decrease(heat + 1), heat_increase(heat + 2),
+              conductance(heat + 3)
+        {
+        }
+
+        std::size_t count(bool fourier) const { return heat_decrease + (fourier ? 3 : 0); }
+        std::size_t owner_enthalpy, neighbor_enthalpy, owner_counter_enthalpy, neighbor_counter_enthalpy;
+        std::size_t heat, heat_decrease, heat_increase, conductance;
+    };
+
+    Preview(const LowMachFaceTransportAdapter& producer, const Flow::SourceStageContext& stage,
+        std::span<const CellSpeciesState> donors, std::span<const Flow::CellState> caloric_guesses,
+        std::span<const std::vector<std::array<long double, 2>>> predecessor_parts, bool use_raw_authority)
+        : adapter(producer), context(stage), post_chemistry(donors), prepared_caloric_guesses(caloric_guesses),
+          owner_parts(predecessor_parts), raw_authority(use_raw_authority), ns(adapter.catalog_->species().size()),
+          np(adapter.compartments_.size()), physical(adapter.options_.physical_phase), sample_columns(ns),
+          packet_columns(ns)
+    {
+    }
+
+    const LowMachFaceTransportAdapter& adapter;
+    const Flow::SourceStageContext& context;
+    const std::span<const CellSpeciesState> post_chemistry;
+    const std::span<const Flow::CellState> prepared_caloric_guesses;
+    const std::span<const std::vector<std::array<long double, 2>>> owner_parts;
+    const bool raw_authority;
+    const std::size_t ns, np, physical;
+    const CellSampleColumns sample_columns;
+    const FacePacketColumns packet_columns;
+    std::unique_ptr<MV> owned_samples, overlap_samples, owned_packets, overlap_packets;
+    std::vector<double> selected_capillary_slope;
+    Receipt result;
+
+    void validate_inputs() const;
+    void allocate_buffers();
+    void pack_owned_cells();
+    void validate_cell_inventory(const CellSpeciesState& state) const;
+    void pack_cell_sample(std::size_t c);
+
+    bool active_capillary(std::size_t phase) const;
+    QbmmCapillaryFamilyState capillary_sample(
+        const Flow::CellState& cell, std::size_t phase, std::span<const double> amounts) const;
+    std::pair<SideSample, double> sample_side(LO cell) const;
+    void evaluate_owned_faces();
+    void pack_diffusion(LO row, const FaceContext& law, const DiffusionLaw& diffusion);
+    void pack_fourier(LO row, const FaceContext& law, const FourierLaw& fourier, double radius_a, double radius_b);
+
+    void decode_incident_faces();
+    void linearize_fourier_contacts();
+    void reserve_diffusion_donors();
+    void assemble_sources();
+    void append_diffusion_side(const CanonicalDiffusionFace& raw, const SpeciesDiffusionFaceLedger& event,
+        const SpeciesDiffusionBinding& binding, std::optional<std::size_t> c, double sign,
+        std::span<std::vector<Sum>> gross);
+    void append_fourier_side(const FourierFaceLedger& face, std::optional<std::size_t> c, double sign,
+        std::span<std::vector<Sum>> gross, std::span<std::vector<Flow::FourierFaceResolution>> resolution);
+};
+
+void LowMachFaceTransportAdapter::Preview::validate_inputs() const
+{
+    const auto& mesh = *adapter.mesh_;
+    require(&context.mesh == adapter.mesh_.get() && context.transport.new_geometry_epoch == mesh.geometry_epoch() &&
+                context.transport.schema_fingerprint == adapter.catalog_->fingerprint() &&
+                context.transport.time_step > 0 && std::isfinite(context.transport.time_step) &&
+                std::isfinite(context.transport.accepted_time) &&
+                std::isfinite(context.transport.accepted_time + context.transport.time_step) &&
+                context.transport.accepted_time + context.transport.time_step > context.transport.accepted_time &&
+                !context.transport.stage.provider_identity.empty() && context.transport.stage.provider_revision > 0 &&
+                context.transport.new_control_volumes.size() == mesh.num_owned_cells() &&
+                context.thermodynamic_trial.cells.size() == mesh.num_owned_cells() &&
+                prepared_caloric_guesses.size() == mesh.num_owned_cells() &&
+                post_chemistry.size() == mesh.num_owned_cells(),
+        "Face stage is stale, foreign or malformed.");
+    const auto resolution = context.conditioned_temperature_resolution_K;
+    require(resolution.empty() || resolution.size() == post_chemistry.size(),
+        "Fourier temperature resolution must follow the owned cell layout.");
+    if (raw_authority)
+    {
+        require(owner_parts.size() == post_chemistry.size(), "Raw face predecessor owned rows differ.");
+        for (std::size_t c = 0; c < post_chemistry.size(); ++c)
+            validate_raw_inventory(*adapter.catalog_, post_chemistry[c], owner_parts[c]);
+    }
+    require(mesh.owned_cell_map().getRawPtr() == adapter.owned_cells_.getRawPtr() &&
+                mesh.overlap_cell_map().getRawPtr() == adapter.overlap_cells_.getRawPtr() &&
+                mesh.owned_face_map().getRawPtr() == adapter.owned_faces_.getRawPtr() &&
+                mesh.overlap_face_map().getRawPtr() == adapter.overlap_faces_.getRawPtr(),
+        "Face stage field maps changed.");
+    if (adapter.topology_ == FaceTopology::ClosedAzimuthalFourier)
+        require(context.transport.old_geometry_epoch == context.transport.new_geometry_epoch,
+            "Azimuthal seam Fourier contact requires fixed geometry.");
+    else
+        require_nonperiodic_native_topology(mesh);
+}
+
+void LowMachFaceTransportAdapter::Preview::allocate_buffers()
+{
+    const bool fourier = adapter.options_.fourier.has_value();
+    owned_samples = std::make_unique<MV>(adapter.owned_cells_, sample_columns.count(fourier), true);
+    overlap_samples = std::make_unique<MV>(adapter.overlap_cells_, sample_columns.count(fourier), true);
+    owned_packets = std::make_unique<MV>(adapter.owned_faces_, packet_columns.count(fourier), true);
+    overlap_packets = std::make_unique<MV>(adapter.overlap_faces_, packet_columns.count(fourier), true);
+    if (active_capillary(physical) && fourier)
+        selected_capillary_slope.resize(post_chemistry.size());
+}
+
+void LowMachFaceTransportAdapter::Preview::pack_owned_cells()
+{
+    for (std::size_t c = 0; c < post_chemistry.size(); ++c)
+    {
+        validate_cell_inventory(post_chemistry[c]);
+        pack_cell_sample(c);
+    }
+}
+
+void LowMachFaceTransportAdapter::Preview::validate_cell_inventory(const CellSpeciesState& state) const
+{
+    const auto& catalog = *adapter.catalog_;
+    state.validate(catalog);
+    const auto bound = [this](std::size_t s, const DiffusionCompartment& role)
+    {
+        return std::ranges::any_of(adapter.compartments_, [s, &role](const auto& physical_roles)
+            { return !physical_roles.empty() && same(physical_roles[s], role); });
+    };
+    for (std::size_t s = 0; s < ns; ++s)
+    {
+        const auto id = catalog.species()[s].id;
+        for (std::size_t phase = 0; phase < 4; ++phase)
+        {
+            const DiffusionCompartment role{static_cast<SpeciesPhase>(phase), {}};
+            require(state.amount(catalog, id, role.phase) == 0 || bound(s, role),
+                "A positive chemical inventory is absent from the physical phase binding.");
+        }
+        for (const auto& population : state.dispersedPopulations)
+        {
+            const DiffusionCompartment role{SpeciesPhase::Dispersed, population.id};
+            require(population.amounts[s] == 0 || bound(s, role),
+                "A positive dispersed inventory is absent from the physical phase binding.");
+        }
+    }
+}
+
+void LowMachFaceTransportAdapter::Preview::pack_cell_sample(std::size_t c)
+{
+    const auto& catalog = *adapter.catalog_;
+    const auto& mesh = *adapter.mesh_;
+    const auto resolution = context.conditioned_temperature_resolution_K;
+    const auto cell = static_cast<LO>(c);
+    require(context.transport.new_control_volumes[c] == mesh.cell_volume(cell),
+        "Face stage uses current trial volumes, never accepted-old or advected phase volumes.");
+    const auto& phases = prepared_caloric_guesses[c].phases;
+    const auto& original_phases = context.thermodynamic_trial.cells[c].phases;
+    require(phases.size() == np && original_phases.size() == np && phases[physical].thermodynamics &&
+                phases[physical].thermodynamics.get() == original_phases[physical].thermodynamics.get() &&
+                phases[physical].thermodynamics->catalog().fingerprint() == catalog.fingerprint(),
+        "Face stage physical EOS/schema binding is invalid.");
+    if (adapter.options_.diffusion)
+        require(phases[physical].thermodynamics->energy_convention() ==
+                    adapter.options_.diffusion->binding.energyConvention,
+            "Diffusion h and phase energy conventions differ.");
+    const auto row = adapter.owned_cells_->getLocalElement(mesh.cell_global_id(cell));
+    require(row != Teuchos::OrdinalTraits<LO>::invalid(), "Face stage owned cell map is inconsistent.");
+    std::vector<double> amounts(ns), x(ns);
+    Sum total, mass;
+    for (std::size_t s = 0; s < ns; ++s)
+    {
+        const auto& role = adapter.compartments_[physical][s];
+        amounts[s] = post_chemistry[c].amount(catalog, catalog.species()[s].id, role.phase, role.population);
+        total += amounts[s];
+        append_product(mass, amounts[s], catalog.species()[s].molarMass);
+        owned_samples->replaceLocalValue(row, s, amounts[s]);
+    }
+    double phase_volume = 0, phase_density = 0, temperature = 0;
+    const double pressure = phases[physical].absolute_pressure;
+    require(std::isfinite(pressure), "Face candidate phase pressure is nonfinite.");
+    if (total.value() > 0)
+    {
+        temperature = phases[physical].temperature;
+        require(std::isfinite(temperature) && temperature > 0 && pressure > 0,
+            "Occupied post-chemistry phase requires a supplied valid thermal guess.");
+        if (active_capillary(physical))
+        {
+            const auto sample = capillary_sample(prepared_caloric_guesses[c], physical, amounts);
+            phase_volume = sample.total_volume_m3;
+            phase_density = sample.total_mass_kg / phase_volume;
+            if (!selected_capillary_slope.empty())
+                selected_capillary_slope[c] = sample.dcarrier_enthalpy_dT;
+        }
+        else
+        {
+            for (std::size_t s = 0; s < ns; ++s)
+                x[s] = narrow(amounts[s] / total.value());
+            const auto point = phases[physical].thermodynamics->evaluate(temperature, pressure, x);
+            phase_density = point.density;
+            phase_volume = narrow(mass.value() / phase_density);
+        }
+        require(phase_volume > 0, "Post-chemistry EOS phase volume is invalid.");
+    }
+    for (std::size_t s = 0; s < ns; ++s)
+    {
+        double concentration = 0;
+        if (adapter.options_.diffusion && phase_volume > 0)
+        {
+            const auto& role = adapter.options_.diffusion->binding.transported;
+            // Only selected species need this compartment; other species can forbid it.
+            if (std::ranges::find(adapter.options_.diffusion->primary_species, catalog.species()[s].id) !=
+                adapter.options_.diffusion->primary_species.end())
+                concentration =
+                    product({post_chemistry[c].amount(catalog, catalog.species()[s].id, role.phase, role.population)},
+                        phase_volume);
+        }
+        owned_samples->replaceLocalValue(row, ns + s, concentration);
+    }
+    owned_samples->replaceLocalValue(row, sample_columns.temperature, temperature);
+    if (adapter.options_.fourier && !resolution.empty())
+    {
+        require(resolution[c].size() == np, "Fourier temperature resolution phase layout differs.");
+        const double radius = resolution[c][physical];
+        require(std::isfinite(radius) && radius >= 0., "Invalid conditioned temperature radius.");
+        // A newly prepared temperature has no previous conditioned-root provenance.
+        if (temperature > 0. && temperature == original_phases[physical].temperature)
+            owned_samples->replaceLocalValue(row, sample_columns.temperature_resolution, radius);
+    }
+    owned_samples->replaceLocalValue(row, sample_columns.pressure, pressure);
+    owned_samples->replaceLocalValue(row, sample_columns.volume, phase_volume);
+    owned_samples->replaceLocalValue(row, sample_columns.density, phase_density);
+    double counter = 0;
+    if (adapter.options_.diffusion)
+    {
+        const auto& b = adapter.options_.diffusion->binding;
+        counter = post_chemistry[c].amount(catalog, *b.counterSpecies, b.counter.phase, b.counter.population);
+    }
+    owned_samples->replaceLocalValue(row, sample_columns.counter_amount, counter);
+    owned_samples->replaceLocalValue(row, sample_columns.bulk_volume, context.transport.new_control_volumes[c]);
+}
+
+bool LowMachFaceTransportAdapter::Preview::active_capillary(std::size_t phase) const
+{
+    return !adapter.capillary_.empty() && adapter.capillary_[phase].law;
+}
+
+QbmmCapillaryFamilyState LowMachFaceTransportAdapter::Preview::capillary_sample(
+    const Flow::CellState& cell, std::size_t phase, std::span<const double> amounts) const
+{
+    const auto& binding = adapter.capillary_[phase];
+    const auto& family = *binding.schema;
+    const auto& state = cell.phases[phase];
+    return solve_qbmm_capillary_family(family,
+        {family.population(), family.catalog().fingerprint(), amounts, cell.phase_numbers.at(phase).value(),
+            cell.qbmm_shape.at(phase).value(), family.fingerprint()},
+        *state.thermodynamics, *binding.law, state.temperature, state.absolute_pressure);
+}
+
+std::pair<SideSample, double> LowMachFaceTransportAdapter::Preview::sample_side(LO cell) const
+{
+    const auto row = adapter.overlap_cells_->getLocalElement(adapter.mesh_->cell_global_id(cell));
+    require(row != Teuchos::OrdinalTraits<LO>::invalid(), "Interior face requires its one-layer cell halo.");
+    SideSample side;
+    side.physical_moles.resize(ns);
+    side.mole_fractions.resize(ns);
+    side.concentrations.resize(ns);
+    Sum amount;
+    for (std::size_t s = 0; s < ns; ++s)
+    {
+        side.physical_moles[s] = overlap_samples->getData(s)[row];
+        side.concentrations[s] = overlap_samples->getData(ns + s)[row];
+        amount += side.physical_moles[s];
+    }
+    if (amount.value() > 0)
+        for (std::size_t s = 0; s < ns; ++s)
+            side.mole_fractions[s] = narrow(side.physical_moles[s] / amount.value());
+    side.temperature = overlap_samples->getData(sample_columns.temperature)[row];
+    side.absolute_pressure = overlap_samples->getData(sample_columns.pressure)[row];
+    side.phase_volume = overlap_samples->getData(sample_columns.volume)[row];
+    side.density = overlap_samples->getData(sample_columns.density)[row];
+    side.counter_moles = overlap_samples->getData(sample_columns.counter_amount)[row];
+    side.bulk_volume = overlap_samples->getData(sample_columns.bulk_volume)[row];
+    const double radius =
+        adapter.options_.fourier ? overlap_samples->getData(sample_columns.temperature_resolution)[row] : 0.;
+    return std::pair{std::move(side), radius};
+}
+
+void LowMachFaceTransportAdapter::Preview::evaluate_owned_faces()
+{
+    const auto& mesh = *adapter.mesh_;
+    for (std::size_t f = 0; f < mesh.num_faces(); ++f)
+    {
+        const auto face = static_cast<LO>(f);
+        if (!mesh.is_owned_face(face))
+            continue;
+        const auto owner = mesh.owner_cell(face), neighbor = mesh.neighbor_cell(face);
+        require(owner != Mesh::invalid_local_id(), "Canonical face owner cell is absent.");
+        if (mesh.is_geometry_exterior_face(face))
+        {
+            require(mesh.opposite_or_periodic_neighbor_cell(face, owner) == Mesh::invalid_local_id(),
+                "This no-flux-boundary draft rejects periodic face pairs.");
+            continue;
+        }
+        require(neighbor != Mesh::invalid_local_id() && mesh.is_owned_cell(owner),
+            "Canonical event owner must own the source-oriented owner cell.");
+        const auto [a, radius_a] = sample_side(owner);
+        const auto [b, radius_b] = sample_side(neighbor);
+        const auto center = mesh.face_centroid(face), normal = mesh.face_normal(face);
+        const FaceContext law{.algebraic_identity = mesh.face_global_id(face),
+            .geometry_identity = mesh.face_geometry_global_id(face),
+            .area = mesh.face_area(face),
+            .center_distance = mesh.face_cell_center_distance(face),
+            .accepted_time = context.transport.accepted_time,
+            .time_step = context.transport.time_step,
+            .center = {center.x, center.y, center.z},
+            .normal = {normal.x, normal.y, normal.z},
+            .owner = a,
+            .neighbor = b};
+        require(std::ranges::all_of(law.center, [](double x) { return std::isfinite(x); }) &&
+                    std::ranges::all_of(law.normal, [](double x) { return std::isfinite(x); }) &&
+                    std::isfinite(law.area) && law.area > 0 && std::isfinite(law.center_distance) &&
+                    law.center_distance > 0,
+            "Face law geometry is invalid.");
+        const auto row = adapter.owned_faces_->getLocalElement(law.algebraic_identity);
+        require(row != Teuchos::OrdinalTraits<LO>::invalid(), "Canonical face owned map is inconsistent.");
+        owned_packets->replaceLocalValue(row, 0, 1.); // Numerical active flag only, never an encoded entity ID.
+        if (adapter.require_occupied_liquid_ && (a.phase_volume == 0 || b.phase_volume == 0))
+            continue;
+        if (adapter.options_.diffusion)
+            pack_diffusion(row, law, *adapter.options_.diffusion);
+        if (adapter.options_.fourier)
+            pack_fourier(row, law, *adapter.options_.fourier, radius_a, radius_b);
+    }
+}
+
+void LowMachFaceTransportAdapter::Preview::pack_diffusion(LO row, const FaceContext& law, const DiffusionLaw& diffusion)
+{
+    const auto& catalog = *adapter.catalog_;
+    const auto& a = law.owner;
+    const auto& b = law.neighbor;
+    const auto conductance = diffusion.molar_conductance(law);
+    require(conductance.size() == ns, "Molar conductance must use catalog order.");
+    std::vector<double> flux(ns);
+    Sum primary_mass;
+    for (std::size_t s = 0; s < ns; ++s)
+    {
+        const bool selected =
+            std::ranges::find(diffusion.primary_species, catalog.species()[s].id) != diffusion.primary_species.end();
+        require(std::isfinite(conductance[s]) && conductance[s] >= 0 && (selected || conductance[s] == 0),
+            "Molar conductance is invalid or selects an undeclared species.");
+        require(conductance[s] == 0 || (a.phase_volume > 0 && b.phase_volume > 0),
+            "Finite same-carrier diffusion contact requires both physical carrier phases.");
+        flux[s] = product({law.time_step, conductance[s], a.concentrations[s] - b.concentrations[s]});
+        owned_packets->replaceLocalValue(row, 1 + s, flux[s]);
+        append_product(primary_mass, flux[s], catalog.species()[s].molarMass);
+        if (flux[s] != 0)
+        {
+            const double h = diffusion.partial_molar_enthalpy(
+                catalog.species()[s].id, diffusion.binding.transported, flux[s] > 0 ? a : b);
+            require(std::isfinite(h), "Supplied donor partial-molar enthalpy is nonfinite.");
+            owned_packets->replaceLocalValue(
+                row, (flux[s] > 0 ? packet_columns.owner_enthalpy : packet_columns.neighbor_enthalpy) + s, h);
+        }
+    }
+    const auto counter = catalog.index(*diffusion.binding.counterSpecies);
+    const double n = detail::binary64::product({-primary_mass.value()}, catalog.species()[counter].molarMass);
+    if (n != 0)
+    {
+        const double h = diffusion.partial_molar_enthalpy(
+            *diffusion.binding.counterSpecies, diffusion.binding.counter, n > 0 ? a : b);
+        require(std::isfinite(h), "Supplied finite-counter partial-molar enthalpy is nonfinite.");
+        owned_packets->replaceLocalValue(
+            row, n > 0 ? packet_columns.owner_counter_enthalpy : packet_columns.neighbor_counter_enthalpy, h);
+    }
+}
+
+void LowMachFaceTransportAdapter::Preview::pack_fourier(
+    LO row, const FaceContext& law, const FourierLaw& fourier, double radius_a, double radius_b)
+{
+    const auto& a = law.owner;
+    const auto& b = law.neighbor;
+    const double g = fourier.conductance(law);
+    require(std::isfinite(g) && g >= 0 && (g == 0 || (a.phase_volume > 0 && b.phase_volume > 0)),
+        "Fourier contact requires finite nonnegative conductance and two occupied selected phases.");
+    owned_packets->replaceLocalValue(row, packet_columns.conductance, g);
+    const double q = product({law.time_step, g, a.temperature - b.temperature});
+    owned_packets->replaceLocalValue(row, packet_columns.heat, q);
+    if (g > 0)
+    {
+        const auto [decrease, increase] = source_stage_detail::fourier_temperature_bounds(
+            a.temperature, b.temperature, g, radius_a, radius_b, law.time_step);
+        owned_packets->replaceLocalValue(row, packet_columns.heat_decrease, decrease);
+        owned_packets->replaceLocalValue(row, packet_columns.heat_increase, increase);
+    }
+}
+
+void LowMachFaceTransportAdapter::Preview::decode_incident_faces()
+{
+    const auto& mesh = *adapter.mesh_;
+    for (std::size_t f = 0; f < mesh.num_faces(); ++f)
+    {
+        const auto face = static_cast<LO>(f);
+        if (mesh.is_geometry_exterior_face(face))
+            continue;
+        const auto owner = mesh.owner_cell(face), neighbor = mesh.neighbor_cell(face);
+        const bool own_a = owner != Mesh::invalid_local_id() && mesh.is_owned_cell(owner);
+        const bool own_b = neighbor != Mesh::invalid_local_id() && mesh.is_owned_cell(neighbor);
+        if (!own_a && !own_b)
+            continue; // Outer halo geometry is not an owned physical event.
+        require(owner != Mesh::invalid_local_id() && neighbor != Mesh::invalid_local_id(),
+            "Owned incident face lacks its one-layer donor halo.");
+        const auto row = adapter.overlap_faces_->getLocalElement(mesh.face_global_id(face));
+        require(row != Teuchos::OrdinalTraits<LO>::invalid() && overlap_packets->getData(0)[row] == 1.,
+            "Canonical face packet was not imported from its event owner.");
+        const auto a = own_a ? std::optional<std::size_t>(owner) : std::nullopt;
+        const auto b = own_b ? std::optional<std::size_t>(neighbor) : std::nullopt;
+        if (adapter.options_.diffusion)
+        {
+            CanonicalDiffusionFace packet;
+            packet.identity = integer_identity(mesh.face_geometry_global_id(face));
+            packet.owner = a;
+            packet.neighbor = b;
+            packet.moles.resize(ns);
+            packet.ownerMolarEnthalpy.resize(ns);
+            packet.neighborMolarEnthalpy.resize(ns);
+            for (std::size_t s = 0; s < ns; ++s)
+            {
+                packet.moles[s] = overlap_packets->getData(1 + s)[row];
+                packet.ownerMolarEnthalpy[s] = overlap_packets->getData(packet_columns.owner_enthalpy + s)[row];
+                packet.neighborMolarEnthalpy[s] = overlap_packets->getData(packet_columns.neighbor_enthalpy + s)[row];
+            }
+            packet.ownerCounterMolarEnthalpy = overlap_packets->getData(packet_columns.owner_counter_enthalpy)[row];
+            packet.neighborCounterMolarEnthalpy =
+                overlap_packets->getData(packet_columns.neighbor_counter_enthalpy)[row];
+            // Both velocities remain identically zero: declared barycentric zero-mass convention.
+            result.raw_diffusion_faces.push_back(std::move(packet));
+        }
+        if (adapter.options_.fourier)
+            result.fourier_faces.push_back(
+                {mesh.face_geometry_global_id(face), a, b, overlap_packets->getData(packet_columns.heat)[row],
+                    overlap_packets->getData(packet_columns.heat_decrease)[row],
+                    overlap_packets->getData(packet_columns.heat_increase)[row],
+                    overlap_packets->getData(packet_columns.conductance)[row], mesh.cell_global_id(owner),
+                    mesh.cell_global_id(neighbor)});
+    }
+}
+
+void LowMachFaceTransportAdapter::Preview::linearize_fourier_contacts()
+{
+    const auto& catalog = *adapter.catalog_;
+    if (!adapter.options_.fourier || !adapter.thermal_mode_)
+        return;
+    auto& rows = result.fourier_thermal.emplace(post_chemistry.size());
+    for (const auto& face : result.fourier_faces)
+        if (face.conductance > 0)
+            for (const auto& cell : {face.owner, face.neighbor})
+                if (cell)
+                    rows[*cell].temperature = prepared_caloric_guesses[*cell].phases[physical].temperature;
+    for (std::size_t c = 0; c < rows.size(); ++c)
+    {
+        auto& row = rows[c];
+        if (row.temperature == 0)
+            continue;
+        SimpleFluid::detail::CompensatedSum<double> capacity;
+        std::vector<double> x(ns);
+        for (std::size_t a = 0; a < np; ++a)
+        {
+            if (*adapter.thermal_mode_ == PhaseThermalMode::SeparatePhaseTemperatures && a != physical)
+                continue;
+            const auto& phase = prepared_caloric_guesses[c].phases[a];
+            SimpleFluid::detail::CompensatedSum<double> total, mass;
+            for (std::size_t s = 0; s < ns; ++s)
+            {
+                if (adapter.compartments_[a].empty())
+                    x[s] = context.transport.cells[c].phases[a].moles[s];
+                else
+                {
+                    const auto& role = adapter.compartments_[a][s];
+                    x[s] = post_chemistry[c].amount(catalog, catalog.species()[s].id, role.phase, role.population);
+                }
+                total += x[s];
+                mass += x[s] * catalog.species()[s].molarMass;
+            }
+            const auto& bounds = phase.thermodynamics->bounds();
+            const double moles = total.value();
+            if (moles > 0 || std::ranges::any_of(phase.moles, [](double n) { return n > 0; }))
+            {
+                row.minimum_temperature = std::max(row.minimum_temperature, bounds.minimum_temperature);
+                row.maximum_temperature = std::min(row.maximum_temperature, bounds.maximum_temperature);
+            }
+            if (moles == 0)
+                continue;
+            if (active_capillary(a))
+            {
+                const auto& law = *adapter.capillary_[a].law;
+                row.minimum_temperature = std::max(row.minimum_temperature, law.minimum_temperature_K);
+                row.maximum_temperature = std::min(row.maximum_temperature, law.maximum_temperature_K);
+                const double derivative =
+                    a == physical ? selected_capillary_slope[c]
+                                  : capillary_sample(prepared_caloric_guesses[c], a, x).dcarrier_enthalpy_dT;
+                capacity += derivative;
+                continue;
+            }
+            // The block can encounter a phase that the Fourier law itself did not sample.
+            // An unavailable predictor tangent leaves the normal caloric recovery in charge.
+            if (!(std::isfinite(moles) && std::isfinite(mass.value()) && mass.value() > 0 &&
+                    phase.temperature >= bounds.minimum_temperature &&
+                    phase.temperature <= bounds.maximum_temperature &&
+                    phase.absolute_pressure >= bounds.minimum_pressure &&
+                    phase.absolute_pressure <= bounds.maximum_pressure))
+            {
+                capacity = {};
+                break;
+            }
+            for (auto& value : x)
+                value /= moles;
+            const auto point = phase.thermodynamics->evaluate(phase.temperature, phase.absolute_pressure, x);
+            const double enthalpy_temperature = std::fma(-phase.absolute_pressure / point.density,
+                point.density_temperature / point.density, point.internal_energy_temperature);
+            const double derivative = mass.value() * enthalpy_temperature;
+            if (!(derivative > 0 && std::isfinite(derivative)))
+            {
+                capacity = {};
+                break;
+            }
+            capacity += derivative;
+        }
+        row.capacity = capacity.value();
+    }
+}
+
+void LowMachFaceTransportAdapter::Preview::reserve_diffusion_donors()
+{
+    std::ranges::sort(result.raw_diffusion_faces, {}, &CanonicalDiffusionFace::identity);
+    if (adapter.options_.diffusion)
+        result.diffusion = raw_authority
+                               ? preview_species_diffusion(*adapter.catalog_, post_chemistry,
+                                     adapter.options_.diffusion->binding, result.raw_diffusion_faces, owner_parts)
+                               : preview_species_diffusion(*adapter.catalog_, post_chemistry,
+                                     adapter.options_.diffusion->binding, result.raw_diffusion_faces);
+    else
+    {
+        result.diffusion.state.assign(post_chemistry.begin(), post_chemistry.end());
+        result.diffusion.cells.resize(post_chemistry.size());
+        for (std::size_t c = 0; c < post_chemistry.size(); ++c)
+            result.diffusion.cells[c].change = zero_like(post_chemistry[c]);
+    }
+}
+
+void LowMachFaceTransportAdapter::Preview::assemble_sources()
+{
+    result.cells.resize(post_chemistry.size());
+    result.rounded.sources.resize(post_chemistry.size());
+    result.rounded.gross_events.assign(post_chemistry.size(), std::vector<double>(2 * ns + 6));
+    std::vector<std::vector<Sum>> gross(post_chemistry.size(), std::vector<Sum>(2 * ns + 6));
+    std::vector<std::vector<Flow::FourierFaceResolution>> fourier_resolution;
+    if (adapter.options_.fourier)
+    {
+        fourier_resolution.resize(post_chemistry.size());
+        result.rounded.fourier_gross_resolution.resize(post_chemistry.size());
+    }
+    for (std::size_t i = 0; i < result.raw_diffusion_faces.size(); ++i)
+    {
+        const auto& raw = result.raw_diffusion_faces[i];
+        require(i < result.diffusion.faces.size() && result.diffusion.faces[i].identity == raw.identity,
+            "Canonical diffusion receipt is absent.");
+        const auto& event = result.diffusion.faces[i];
+        const auto& binding = adapter.options_.diffusion->binding;
+        append_diffusion_side(raw, event, binding, event.owner, -1, gross);
+        append_diffusion_side(raw, event, binding, event.neighbor, 1, gross);
+    }
+    std::ranges::sort(result.fourier_faces, {}, &FourierFaceLedger::geometry_identity);
+    for (const auto& face : result.fourier_faces)
+    {
+        append_fourier_side(face, face.owner, -1, gross, fourier_resolution);
+        append_fourier_side(face, face.neighbor, 1, gross, fourier_resolution);
+    }
+    for (std::size_t c = 0; c < post_chemistry.size(); ++c)
+    {
+        auto& source = result.rounded.sources[c];
+        source.species_moles.assign(np, std::vector<double>(ns));
+        source.internal_energy.assign(np, 0.);
+        std::vector<Sum> material(ns);
+        Sum energy;
+        for (const auto& term : result.cells[c].material)
+            material[adapter.catalog_->index(term.species)] += term.moles;
+        for (const auto& term : result.cells[c].diffusion_energy)
+            append_product(energy, term.moles, term.molar_enthalpy);
+        for (const auto q : result.cells[c].fourier_energy)
+            energy += q;
+        for (std::size_t s = 0; s < ns; ++s)
+            source.species_moles[physical][s] = narrow(material[s].value());
+        source.internal_energy[physical] = narrow(energy.value());
+        // source.momentum remains exactly zero; no rounding-based donor velocity cancellation.
+        for (std::size_t i = 0; i < gross[c].size(); ++i)
+            result.rounded.gross_events[c][i] = narrow(gross[c][i].value());
+        if (adapter.options_.fourier)
+            result.rounded.fourier_gross_resolution[c].push_back(
+                Flow::FourierGrossResolution{2 * ns + 4, std::move(fourier_resolution[c])});
+    }
+}
+
+void LowMachFaceTransportAdapter::Preview::append_diffusion_side(const CanonicalDiffusionFace& raw,
+    const SpeciesDiffusionFaceLedger& event, const SpeciesDiffusionBinding& binding, std::optional<std::size_t> c,
+    double sign, std::span<std::vector<Sum>> gross)
+{
+    if (!c)
+        return;
+    auto& receipt = result.cells[*c];
+    auto& cell_gross = gross[*c];
+    const auto add_material =
+        [&receipt, &cell_gross](SpeciesId id, const DiffusionCompartment& compartment, double value, std::size_t offset)
+    {
+        receipt.material.push_back({id, compartment, value});
+        cell_gross[offset + (value < 0 ? 1 : 0)] += std::abs(value);
+    };
+    for (std::size_t s = 0; s < ns; ++s)
+        if (raw.moles[s] != 0)
+        {
+            add_material(adapter.catalog_->species()[s].id, binding.transported, sign * raw.moles[s], 2 * s);
+            receipt.diffusion_energy.push_back(
+                {sign * raw.moles[s], raw.moles[s] > 0 ? raw.ownerMolarEnthalpy[s] : raw.neighborMolarEnthalpy[s]});
+        }
+    if (event.counterMoles != 0)
+    {
+        add_material(*binding.counterSpecies, binding.counter, sign * event.counterMoles, 2 * ns);
+        receipt.diffusion_energy.push_back({sign * event.counterMoles,
+            event.counterMoles > 0 ? raw.ownerCounterMolarEnthalpy : raw.neighborCounterMolarEnthalpy});
+    }
+    const double q = sign * event.enthalpy;
+    cell_gross[2 * ns + 2 + (q < 0 ? 1 : 0)] += std::abs(q);
+}
+
+void LowMachFaceTransportAdapter::Preview::append_fourier_side(const FourierFaceLedger& face,
+    std::optional<std::size_t> c, double sign, std::span<std::vector<Sum>> gross,
+    std::span<std::vector<Flow::FourierFaceResolution>> resolution)
+{
+    if (!c)
+        return;
+    const double q = sign * face.energy;
+    result.cells[*c].fourier_energy.push_back(q);
+    const size_t direction = q < 0 ? 1 : 0;
+    const double magnitude = std::abs(q);
+    gross[*c][2 * ns + 4 + direction] += magnitude;
+    resolution[*c].push_back({face.geometry_identity, q, sign > 0 ? face.decrease : face.increase,
+        sign > 0 ? face.increase : face.decrease});
+}
+
 Receipt LowMachFaceTransportAdapter::preview_impl(const Flow::SourceStageContext& context,
     std::span<const CellSpeciesState> post_chemistry, std::span<const Flow::CellState> prepared_caloric_guesses,
     std::span<const std::vector<std::array<long double, 2>>> owner_parts, bool raw_authority) const
 {
     collective_detail::require_uniform_value(*mesh_, int(raw_authority), "Face raw predecessor authority");
-    const auto ns = catalog_->species().size(), np = compartments_.size(), physical = options_.physical_phase;
-    const std::size_t sample_columns = 2 * ns + 6 + bool(options_.fourier);
-    const std::size_t packet_columns = 3 * ns + 4 + (options_.fourier ? 3 : 0);
-    const std::size_t t = 2 * ns, p = t + 1, volume = t + 2, density = t + 3;
-    const std::size_t counter_amount = t + 4, bulk_volume = t + 5, temperature_resolution = t + 6;
-    const std::size_t h_owner = 1 + ns, h_neighbor = 1 + 2 * ns;
-    const std::size_t hc_owner = 1 + 3 * ns, hc_neighbor = hc_owner + 1, heat_column = hc_owner + 2,
-                      heat_decrease = heat_column + 1, heat_increase = heat_column + 2, conductance = heat_column + 3;
-    std::unique_ptr<MV> owned_samples, local_samples, owned_packets, local_packets;
-    const auto active_capillary = [&](std::size_t phase) { return !capillary_.empty() && capillary_[phase].law; };
-    const auto capillary_sample = [&](const Flow::CellState& cell, std::size_t phase, std::span<const double> amounts)
-    {
-        const auto& binding = capillary_[phase];
-        const auto& family = *binding.schema;
-        const auto& state = cell.phases[phase];
-        return solve_qbmm_capillary_family(family,
-            {family.population(), family.catalog().fingerprint(), amounts, cell.phase_numbers.at(phase).value(),
-                cell.qbmm_shape.at(phase).value(), family.fingerprint()},
-            *state.thermodynamics, *binding.law, state.temperature, state.absolute_pressure);
-    };
-    std::vector<double> selected_capillary_slope;
-    Receipt result;
+    Preview preview(*this, context, post_chemistry, prepared_caloric_guesses, owner_parts, raw_authority);
+
+    // Fence each local stage before entering the next collective import.
     collective_detail::collective_local_validation(*mesh_, "Face stage state and halo packing",
-        [&]
+        [this, &preview, &context]
         {
-            require(
-                &context.mesh == mesh_.get() && context.transport.new_geometry_epoch == mesh_->geometry_epoch() &&
-                    context.transport.schema_fingerprint == catalog_->fingerprint() &&
-                    context.transport.time_step > 0 && std::isfinite(context.transport.time_step) &&
-                    std::isfinite(context.transport.accepted_time) &&
-                    std::isfinite(context.transport.accepted_time + context.transport.time_step) &&
-                    context.transport.accepted_time + context.transport.time_step > context.transport.accepted_time &&
-                    !context.transport.stage.provider_identity.empty() &&
-                    context.transport.stage.provider_revision > 0 &&
-                    context.transport.new_control_volumes.size() == mesh_->num_owned_cells() &&
-                    context.thermodynamic_trial.cells.size() == mesh_->num_owned_cells() &&
-                    prepared_caloric_guesses.size() == mesh_->num_owned_cells() &&
-                    post_chemistry.size() == mesh_->num_owned_cells(),
-                "Face stage is stale, foreign or malformed.");
-            const auto resolution = context.conditioned_temperature_resolution_K;
-            require(resolution.empty() || resolution.size() == post_chemistry.size(),
-                "Fourier temperature resolution must follow the owned cell layout.");
-            if (raw_authority)
-            {
-                require(owner_parts.size() == post_chemistry.size(), "Raw face predecessor owned rows differ.");
-                for (std::size_t c = 0; c < post_chemistry.size(); ++c)
-                    validate_raw_inventory(*catalog_, post_chemistry[c], owner_parts[c]);
-            }
-            require(mesh_->owned_cell_map().getRawPtr() == owned_cells_.getRawPtr() &&
-                        mesh_->overlap_cell_map().getRawPtr() == overlap_cells_.getRawPtr() &&
-                        mesh_->owned_face_map().getRawPtr() == owned_faces_.getRawPtr() &&
-                        mesh_->overlap_face_map().getRawPtr() == overlap_faces_.getRawPtr(),
-                "Face stage field maps changed.");
-            if (topology_ == FaceTopology::ClosedAzimuthalFourier)
-                require(context.transport.old_geometry_epoch == context.transport.new_geometry_epoch,
-                    "Azimuthal seam Fourier contact requires fixed geometry.");
-            else
-                require_nonperiodic_native_topology(*mesh_);
-            result.producer_ = this;
-            result.stamp = stamp(context);
-            result.physical_phase = physical;
-            owned_samples = std::make_unique<MV>(owned_cells_, sample_columns, true);
-            local_samples = std::make_unique<MV>(overlap_cells_, sample_columns, true);
-            owned_packets = std::make_unique<MV>(owned_faces_, packet_columns, true);
-            local_packets = std::make_unique<MV>(overlap_faces_, packet_columns, true);
-            if (active_capillary(physical) && options_.fourier)
-                selected_capillary_slope.resize(post_chemistry.size());
-            for (std::size_t c = 0; c < post_chemistry.size(); ++c)
-            {
-                post_chemistry[c].validate(*catalog_);
-                const auto bound = [&](std::size_t s, const DiffusionCompartment& role)
-                {
-                    return std::ranges::any_of(compartments_, [&](const auto& physical_roles)
-                        { return !physical_roles.empty() && same(physical_roles[s], role); });
-                };
-                for (std::size_t s = 0; s < ns; ++s)
-                {
-                    const auto id = catalog_->species()[s].id;
-                    for (std::size_t phase = 0; phase < 4; ++phase)
-                    {
-                        const DiffusionCompartment role{static_cast<SpeciesPhase>(phase), {}};
-                        require(post_chemistry[c].amount(*catalog_, id, role.phase) == 0 || bound(s, role),
-                            "A positive chemical inventory is absent from the physical phase binding.");
-                    }
-                    for (const auto& population : post_chemistry[c].dispersedPopulations)
-                    {
-                        const DiffusionCompartment role{SpeciesPhase::Dispersed, population.id};
-                        require(population.amounts[s] == 0 || bound(s, role),
-                            "A positive dispersed inventory is absent from the physical phase binding.");
-                    }
-                }
-                const auto cell = static_cast<LO>(c);
-                require(context.transport.new_control_volumes[c] == mesh_->cell_volume(cell),
-                    "Face stage uses current trial volumes, never accepted-old or advected phase volumes.");
-                const auto& phases = prepared_caloric_guesses[c].phases;
-                const auto& original_phases = context.thermodynamic_trial.cells[c].phases;
-                require(phases.size() == np && original_phases.size() == np && phases[physical].thermodynamics &&
-                            phases[physical].thermodynamics.get() == original_phases[physical].thermodynamics.get() &&
-                            phases[physical].thermodynamics->catalog().fingerprint() == catalog_->fingerprint(),
-                    "Face stage physical EOS/schema binding is invalid.");
-                if (options_.diffusion)
-                    require(phases[physical].thermodynamics->energy_convention() ==
-                                options_.diffusion->binding.energyConvention,
-                        "Diffusion h and phase energy conventions differ.");
-                const auto row = owned_cells_->getLocalElement(mesh_->cell_global_id(cell));
-                require(row != Teuchos::OrdinalTraits<LO>::invalid(), "Face stage owned cell map is inconsistent.");
-                std::vector<double> amounts(ns), x(ns);
-                Sum total, mass;
-                for (std::size_t s = 0; s < ns; ++s)
-                {
-                    const auto& role = compartments_[physical][s];
-                    amounts[s] =
-                        post_chemistry[c].amount(*catalog_, catalog_->species()[s].id, role.phase, role.population);
-                    total += amounts[s];
-                    append_product(mass, amounts[s], catalog_->species()[s].molarMass);
-                    owned_samples->replaceLocalValue(row, s, amounts[s]);
-                }
-                double phase_volume = 0, phase_density = 0, temperature = 0;
-                const double pressure = phases[physical].absolute_pressure;
-                require(std::isfinite(pressure), "Face candidate phase pressure is nonfinite.");
-                if (total.value() > 0)
-                {
-                    temperature = phases[physical].temperature;
-                    require(std::isfinite(temperature) && temperature > 0 && pressure > 0,
-                        "Occupied post-chemistry phase requires a supplied valid thermal guess.");
-                    if (active_capillary(physical))
-                    {
-                        const auto sample = capillary_sample(prepared_caloric_guesses[c], physical, amounts);
-                        phase_volume = sample.total_volume_m3;
-                        phase_density = sample.total_mass_kg / phase_volume;
-                        if (!selected_capillary_slope.empty())
-                            selected_capillary_slope[c] = sample.dcarrier_enthalpy_dT;
-                    }
-                    else
-                    {
-                        for (std::size_t s = 0; s < ns; ++s)
-                            x[s] = narrow(amounts[s] / total.value());
-                        const auto point = phases[physical].thermodynamics->evaluate(temperature, pressure, x);
-                        phase_density = point.density;
-                        phase_volume = narrow(mass.value() / phase_density);
-                    }
-                    require(phase_volume > 0, "Post-chemistry EOS phase volume is invalid.");
-                }
-                for (std::size_t s = 0; s < ns; ++s)
-                {
-                    double concentration = 0;
-                    if (options_.diffusion && phase_volume > 0)
-                    {
-                        const auto& role = options_.diffusion->binding.transported;
-                        // Only selected species need this compartment; other species can forbid it.
-                        if (std::ranges::find(options_.diffusion->primary_species, catalog_->species()[s].id) !=
-                            options_.diffusion->primary_species.end())
-                            concentration = product({post_chemistry[c].amount(*catalog_, catalog_->species()[s].id,
-                                                        role.phase, role.population)},
-                                phase_volume);
-                    }
-                    owned_samples->replaceLocalValue(row, ns + s, concentration);
-                }
-                owned_samples->replaceLocalValue(row, t, temperature);
-                if (options_.fourier && !resolution.empty())
-                {
-                    require(resolution[c].size() == np, "Fourier temperature resolution phase layout differs.");
-                    const double radius = resolution[c][physical];
-                    require(std::isfinite(radius) && radius >= 0., "Invalid conditioned temperature radius.");
-                    // A newly prepared temperature has no previous conditioned-root provenance.
-                    if (temperature > 0. && temperature == original_phases[physical].temperature)
-                        owned_samples->replaceLocalValue(row, temperature_resolution, radius);
-                }
-                owned_samples->replaceLocalValue(row, p, pressure);
-                owned_samples->replaceLocalValue(row, volume, phase_volume);
-                owned_samples->replaceLocalValue(row, density, phase_density);
-                double counter = 0;
-                if (options_.diffusion)
-                {
-                    const auto& b = options_.diffusion->binding;
-                    counter =
-                        post_chemistry[c].amount(*catalog_, *b.counterSpecies, b.counter.phase, b.counter.population);
-                }
-                owned_samples->replaceLocalValue(row, counter_amount, counter);
-                owned_samples->replaceLocalValue(row, bulk_volume, context.transport.new_control_volumes[c]);
-            }
+            preview.validate_inputs();
+            preview.result.producer_ = this;
+            preview.result.stamp = stamp(context);
+            preview.result.physical_phase = preview.physical;
+            preview.allocate_buffers();
+            preview.pack_owned_cells();
         });
-    local_samples->doImport(*owned_samples, *cell_import_, Tpetra::REPLACE);
-    collective_detail::collective_local_validation(*mesh_, "Face canonical owner law evaluation",
-        [&]
-        {
-            const auto sample = [&](LO cell)
-            {
-                const auto row = overlap_cells_->getLocalElement(mesh_->cell_global_id(cell));
-                require(
-                    row != Teuchos::OrdinalTraits<LO>::invalid(), "Interior face requires its one-layer cell halo.");
-                SideSample side;
-                side.physical_moles.resize(ns);
-                side.mole_fractions.resize(ns);
-                side.concentrations.resize(ns);
-                Sum amount;
-                for (std::size_t s = 0; s < ns; ++s)
-                {
-                    side.physical_moles[s] = local_samples->getData(s)[row];
-                    side.concentrations[s] = local_samples->getData(ns + s)[row];
-                    amount += side.physical_moles[s];
-                }
-                if (amount.value() > 0)
-                    for (std::size_t s = 0; s < ns; ++s)
-                        side.mole_fractions[s] = narrow(side.physical_moles[s] / amount.value());
-                side.temperature = local_samples->getData(t)[row];
-                side.absolute_pressure = local_samples->getData(p)[row];
-                side.phase_volume = local_samples->getData(volume)[row];
-                side.density = local_samples->getData(density)[row];
-                side.counter_moles = local_samples->getData(counter_amount)[row];
-                side.bulk_volume = local_samples->getData(bulk_volume)[row];
-                const double radius = options_.fourier ? local_samples->getData(temperature_resolution)[row] : 0.;
-                return std::pair{std::move(side), radius};
-            };
-            for (std::size_t f = 0; f < mesh_->num_faces(); ++f)
-            {
-                const auto face = static_cast<LO>(f);
-                if (!mesh_->is_owned_face(face))
-                    continue;
-                const auto owner = mesh_->owner_cell(face), neighbor = mesh_->neighbor_cell(face);
-                require(owner != Mesh::invalid_local_id(), "Canonical face owner cell is absent.");
-                if (mesh_->is_geometry_exterior_face(face))
-                {
-                    require(mesh_->opposite_or_periodic_neighbor_cell(face, owner) == Mesh::invalid_local_id(),
-                        "This no-flux-boundary draft rejects periodic face pairs.");
-                    continue;
-                }
-                require(neighbor != Mesh::invalid_local_id() && mesh_->is_owned_cell(owner),
-                    "Canonical event owner must own the source-oriented owner cell.");
-                const auto [a, radius_a] = sample(owner);
-                const auto [b, radius_b] = sample(neighbor);
-                const auto center = mesh_->face_centroid(face), normal = mesh_->face_normal(face);
-                const FaceContext law{.algebraic_identity = mesh_->face_global_id(face),
-                    .geometry_identity = mesh_->face_geometry_global_id(face),
-                    .area = mesh_->face_area(face),
-                    .center_distance = mesh_->face_cell_center_distance(face),
-                    .accepted_time = context.transport.accepted_time,
-                    .time_step = context.transport.time_step,
-                    .center = {center.x, center.y, center.z},
-                    .normal = {normal.x, normal.y, normal.z},
-                    .owner = a,
-                    .neighbor = b};
-                require(std::ranges::all_of(law.center, [](double x) { return std::isfinite(x); }) &&
-                            std::ranges::all_of(law.normal, [](double x) { return std::isfinite(x); }) &&
-                            std::isfinite(law.area) && law.area > 0 && std::isfinite(law.center_distance) &&
-                            law.center_distance > 0,
-                    "Face law geometry is invalid.");
-                const auto row = owned_faces_->getLocalElement(law.algebraic_identity);
-                require(row != Teuchos::OrdinalTraits<LO>::invalid(), "Canonical face owned map is inconsistent.");
-                owned_packets->replaceLocalValue(row, 0, 1.); // Numerical active flag only, never an encoded entity ID.
-                if (require_occupied_liquid_ && (a.phase_volume == 0 || b.phase_volume == 0))
-                    continue;
-                if (options_.diffusion)
-                {
-                    const auto& d = *options_.diffusion;
-                    const auto conductance = d.molar_conductance(law);
-                    require(conductance.size() == ns, "Molar conductance must use catalog order.");
-                    std::vector<double> flux(ns);
-                    Sum primary_mass;
-                    for (std::size_t s = 0; s < ns; ++s)
-                    {
-                        const bool selected =
-                            std::ranges::find(d.primary_species, catalog_->species()[s].id) != d.primary_species.end();
-                        require(
-                            std::isfinite(conductance[s]) && conductance[s] >= 0 && (selected || conductance[s] == 0),
-                            "Molar conductance is invalid or selects an undeclared species.");
-                        require(conductance[s] == 0 || (a.phase_volume > 0 && b.phase_volume > 0),
-                            "Finite same-carrier diffusion contact requires both physical carrier phases.");
-                        flux[s] = product({law.time_step, conductance[s], a.concentrations[s] - b.concentrations[s]});
-                        owned_packets->replaceLocalValue(row, 1 + s, flux[s]);
-                        append_product(primary_mass, flux[s], catalog_->species()[s].molarMass);
-                        if (flux[s] != 0)
-                        {
-                            const double h = d.partial_molar_enthalpy(
-                                catalog_->species()[s].id, d.binding.transported, flux[s] > 0 ? a : b);
-                            require(std::isfinite(h), "Supplied donor partial-molar enthalpy is nonfinite.");
-                            owned_packets->replaceLocalValue(row, (flux[s] > 0 ? h_owner : h_neighbor) + s, h);
-                        }
-                    }
-                    const auto counter = catalog_->index(*d.binding.counterSpecies);
-                    const double n =
-                        detail::binary64::product({-primary_mass.value()}, catalog_->species()[counter].molarMass);
-                    if (n != 0)
-                    {
-                        const double h =
-                            d.partial_molar_enthalpy(*d.binding.counterSpecies, d.binding.counter, n > 0 ? a : b);
-                        require(std::isfinite(h), "Supplied finite-counter partial-molar enthalpy is nonfinite.");
-                        owned_packets->replaceLocalValue(row, n > 0 ? hc_owner : hc_neighbor, h);
-                    }
-                }
-                if (options_.fourier)
-                {
-                    const double g = options_.fourier->conductance(law);
-                    require(std::isfinite(g) && g >= 0 && (g == 0 || (a.phase_volume > 0 && b.phase_volume > 0)),
-                        "Fourier contact requires finite nonnegative conductance and two occupied selected phases.");
-                    owned_packets->replaceLocalValue(row, conductance, g);
-                    const double q = product({law.time_step, g, a.temperature - b.temperature});
-                    owned_packets->replaceLocalValue(row, heat_column, q);
-                    if (g > 0)
-                    {
-                        const auto [decrease, increase] = source_stage_detail::fourier_temperature_bounds(
-                            a.temperature, b.temperature, g, radius_a, radius_b, law.time_step);
-                        owned_packets->replaceLocalValue(row, heat_decrease, decrease);
-                        owned_packets->replaceLocalValue(row, heat_increase, increase);
-                    }
-                }
-            }
-        });
-    local_packets->doImport(*owned_packets, *face_import_, Tpetra::REPLACE);
+    preview.overlap_samples->doImport(*preview.owned_samples, *cell_import_, Tpetra::REPLACE);
+
+    collective_detail::collective_local_validation(
+        *mesh_, "Face canonical owner law evaluation", [&preview] { preview.evaluate_owned_faces(); });
+    preview.overlap_packets->doImport(*preview.owned_packets, *face_import_, Tpetra::REPLACE);
+
     collective_detail::collective_local_validation(*mesh_, "Face owned donor reservation and source assembly",
-        [&]
+        [&preview]
         {
-            for (std::size_t f = 0; f < mesh_->num_faces(); ++f)
-            {
-                const auto face = static_cast<LO>(f);
-                if (mesh_->is_geometry_exterior_face(face))
-                    continue;
-                const auto owner = mesh_->owner_cell(face), neighbor = mesh_->neighbor_cell(face);
-                const bool own_a = owner != Mesh::invalid_local_id() && mesh_->is_owned_cell(owner);
-                const bool own_b = neighbor != Mesh::invalid_local_id() && mesh_->is_owned_cell(neighbor);
-                if (!own_a && !own_b)
-                    continue; // Outer halo geometry is not an owned physical event.
-                require(owner != Mesh::invalid_local_id() && neighbor != Mesh::invalid_local_id(),
-                    "Owned incident face lacks its one-layer donor halo.");
-                const auto row = overlap_faces_->getLocalElement(mesh_->face_global_id(face));
-                require(row != Teuchos::OrdinalTraits<LO>::invalid() && local_packets->getData(0)[row] == 1.,
-                    "Canonical face packet was not imported from its event owner.");
-                const auto a = own_a ? std::optional<std::size_t>(owner) : std::nullopt;
-                const auto b = own_b ? std::optional<std::size_t>(neighbor) : std::nullopt;
-                if (options_.diffusion)
-                {
-                    CanonicalDiffusionFace packet;
-                    packet.identity = integer_identity(mesh_->face_geometry_global_id(face));
-                    packet.owner = a;
-                    packet.neighbor = b;
-                    packet.moles.resize(ns);
-                    packet.ownerMolarEnthalpy.resize(ns);
-                    packet.neighborMolarEnthalpy.resize(ns);
-                    for (std::size_t s = 0; s < ns; ++s)
-                    {
-                        packet.moles[s] = local_packets->getData(1 + s)[row];
-                        packet.ownerMolarEnthalpy[s] = local_packets->getData(h_owner + s)[row];
-                        packet.neighborMolarEnthalpy[s] = local_packets->getData(h_neighbor + s)[row];
-                    }
-                    packet.ownerCounterMolarEnthalpy = local_packets->getData(hc_owner)[row];
-                    packet.neighborCounterMolarEnthalpy = local_packets->getData(hc_neighbor)[row];
-                    // Both velocities remain identically zero: declared barycentric zero-mass convention.
-                    result.raw_diffusion_faces.push_back(std::move(packet));
-                }
-                if (options_.fourier)
-                    result.fourier_faces.push_back({mesh_->face_geometry_global_id(face), a, b,
-                        local_packets->getData(heat_column)[row], local_packets->getData(heat_decrease)[row],
-                        local_packets->getData(heat_increase)[row], local_packets->getData(conductance)[row],
-                        mesh_->cell_global_id(owner), mesh_->cell_global_id(neighbor)});
-            }
-            if (options_.fourier && thermal_mode_)
-            {
-                auto& rows = result.fourier_thermal.emplace(post_chemistry.size());
-                for (const auto& face : result.fourier_faces)
-                    if (face.conductance > 0)
-                        for (const auto& cell : {face.owner, face.neighbor})
-                            if (cell)
-                                rows[*cell].temperature = prepared_caloric_guesses[*cell].phases[physical].temperature;
-                for (std::size_t c = 0; c < rows.size(); ++c)
-                {
-                    auto& row = rows[c];
-                    if (row.temperature == 0)
-                        continue;
-                    SimpleFluid::detail::CompensatedSum<double> capacity;
-                    std::vector<double> x(ns);
-                    for (std::size_t a = 0; a < np; ++a)
-                    {
-                        if (*thermal_mode_ == PhaseThermalMode::SeparatePhaseTemperatures && a != physical)
-                            continue;
-                        const auto& phase = prepared_caloric_guesses[c].phases[a];
-                        SimpleFluid::detail::CompensatedSum<double> total, mass;
-                        for (std::size_t s = 0; s < ns; ++s)
-                        {
-                            if (compartments_[a].empty())
-                                x[s] = context.transport.cells[c].phases[a].moles[s];
-                            else
-                            {
-                                const auto& role = compartments_[a][s];
-                                x[s] = post_chemistry[c].amount(
-                                    *catalog_, catalog_->species()[s].id, role.phase, role.population);
-                            }
-                            total += x[s];
-                            mass += x[s] * catalog_->species()[s].molarMass;
-                        }
-                        const auto& bounds = phase.thermodynamics->bounds();
-                        const double moles = total.value();
-                        if (moles > 0 || std::ranges::any_of(phase.moles, [](double n) { return n > 0; }))
-                        {
-                            row.minimum_temperature = std::max(row.minimum_temperature, bounds.minimum_temperature);
-                            row.maximum_temperature = std::min(row.maximum_temperature, bounds.maximum_temperature);
-                        }
-                        if (moles == 0)
-                            continue;
-                        if (active_capillary(a))
-                        {
-                            const auto& law = *capillary_[a].law;
-                            row.minimum_temperature = std::max(row.minimum_temperature, law.minimum_temperature_K);
-                            row.maximum_temperature = std::min(row.maximum_temperature, law.maximum_temperature_K);
-                            const double derivative =
-                                a == physical
-                                    ? selected_capillary_slope[c]
-                                    : capillary_sample(prepared_caloric_guesses[c], a, x).dcarrier_enthalpy_dT;
-                            capacity += derivative;
-                            continue;
-                        }
-                        // The block can encounter a phase that the Fourier law itself did not sample.
-                        // An unavailable predictor tangent leaves the normal caloric recovery in charge.
-                        if (!(std::isfinite(moles) && std::isfinite(mass.value()) && mass.value() > 0 &&
-                                phase.temperature >= bounds.minimum_temperature &&
-                                phase.temperature <= bounds.maximum_temperature &&
-                                phase.absolute_pressure >= bounds.minimum_pressure &&
-                                phase.absolute_pressure <= bounds.maximum_pressure))
-                        {
-                            capacity = {};
-                            break;
-                        }
-                        for (auto& value : x)
-                            value /= moles;
-                        const auto point =
-                            phase.thermodynamics->evaluate(phase.temperature, phase.absolute_pressure, x);
-                        const double enthalpy_temperature = std::fma(-phase.absolute_pressure / point.density,
-                            point.density_temperature / point.density, point.internal_energy_temperature);
-                        const double derivative = mass.value() * enthalpy_temperature;
-                        if (!(derivative > 0 && std::isfinite(derivative)))
-                        {
-                            capacity = {};
-                            break;
-                        }
-                        capacity += derivative;
-                    }
-                    row.capacity = capacity.value();
-                }
-            }
-            std::ranges::sort(result.raw_diffusion_faces, {}, &CanonicalDiffusionFace::identity);
-            if (options_.diffusion)
-                result.diffusion = raw_authority
-                                       ? preview_species_diffusion(*catalog_, post_chemistry,
-                                             options_.diffusion->binding, result.raw_diffusion_faces, owner_parts)
-                                       : preview_species_diffusion(*catalog_, post_chemistry,
-                                             options_.diffusion->binding, result.raw_diffusion_faces);
-            else
-            {
-                result.diffusion.state.assign(post_chemistry.begin(), post_chemistry.end());
-                result.diffusion.cells.resize(post_chemistry.size());
-                for (std::size_t c = 0; c < post_chemistry.size(); ++c)
-                    result.diffusion.cells[c].change = zero_like(post_chemistry[c]);
-            }
-            result.cells.resize(post_chemistry.size());
-            result.rounded.sources.resize(post_chemistry.size());
-            result.rounded.gross_events.assign(post_chemistry.size(), std::vector<double>(2 * ns + 6));
-            std::vector<std::vector<Sum>> gross(post_chemistry.size(), std::vector<Sum>(2 * ns + 6));
-            std::vector<std::vector<Flow::FourierFaceResolution>> fourier_resolution;
-            if (options_.fourier)
-            {
-                fourier_resolution.resize(post_chemistry.size());
-                result.rounded.fourier_gross_resolution.resize(post_chemistry.size());
-            }
-            const auto add_material = [&](std::size_t c, SpeciesId id, const DiffusionCompartment& compartment,
-                                          double value, std::size_t offset)
-            {
-                result.cells[c].material.push_back({id, compartment, value});
-                gross[c][offset + (value < 0 ? 1 : 0)] += std::abs(value);
-            };
-            for (std::size_t i = 0; i < result.raw_diffusion_faces.size(); ++i)
-            {
-                const auto& raw = result.raw_diffusion_faces[i];
-                require(i < result.diffusion.faces.size() && result.diffusion.faces[i].identity == raw.identity,
-                    "Canonical diffusion receipt is absent.");
-                const auto& event = result.diffusion.faces[i];
-                const auto& binding = options_.diffusion->binding;
-                const auto deposit = [&](std::optional<std::size_t> c, double sign)
-                {
-                    if (!c)
-                        return;
-                    for (std::size_t s = 0; s < ns; ++s)
-                        if (raw.moles[s] != 0)
-                        {
-                            add_material(
-                                *c, catalog_->species()[s].id, binding.transported, sign * raw.moles[s], 2 * s);
-                            result.cells[*c].diffusion_energy.push_back({sign * raw.moles[s],
-                                raw.moles[s] > 0 ? raw.ownerMolarEnthalpy[s] : raw.neighborMolarEnthalpy[s]});
-                        }
-                    if (event.counterMoles != 0)
-                    {
-                        add_material(*c, *binding.counterSpecies, binding.counter, sign * event.counterMoles, 2 * ns);
-                        result.cells[*c].diffusion_energy.push_back({sign * event.counterMoles,
-                            event.counterMoles > 0 ? raw.ownerCounterMolarEnthalpy : raw.neighborCounterMolarEnthalpy});
-                    }
-                    const double q = sign * event.enthalpy;
-                    gross[*c][2 * ns + 2 + (q < 0 ? 1 : 0)] += std::abs(q);
-                };
-                deposit(event.owner, -1);
-                deposit(event.neighbor, 1);
-            }
-            std::ranges::sort(result.fourier_faces, {}, &FourierFaceLedger::geometry_identity);
-            for (const auto& face : result.fourier_faces)
-            {
-                const auto deposit = [&](std::optional<std::size_t> c, double sign)
-                {
-                    if (!c)
-                        return;
-                    const double q = sign * face.energy;
-                    result.cells[*c].fourier_energy.push_back(q);
-                    const size_t direction = q < 0 ? 1 : 0;
-                    const double magnitude = std::abs(q);
-                    gross[*c][2 * ns + 4 + direction] += magnitude;
-                    fourier_resolution[*c].push_back({face.geometry_identity, q,
-                        sign > 0 ? face.decrease : face.increase, sign > 0 ? face.increase : face.decrease});
-                };
-                deposit(face.owner, -1);
-                deposit(face.neighbor, 1);
-            }
-            for (std::size_t c = 0; c < post_chemistry.size(); ++c)
-            {
-                auto& source = result.rounded.sources[c];
-                source.species_moles.assign(np, std::vector<double>(ns));
-                source.internal_energy.assign(np, 0.);
-                std::vector<Sum> material(ns);
-                Sum energy;
-                for (const auto& term : result.cells[c].material)
-                    material[catalog_->index(term.species)] += term.moles;
-                for (const auto& term : result.cells[c].diffusion_energy)
-                    append_product(energy, term.moles, term.molar_enthalpy);
-                for (const auto q : result.cells[c].fourier_energy)
-                    energy += q;
-                for (std::size_t s = 0; s < ns; ++s)
-                    source.species_moles[physical][s] = narrow(material[s].value());
-                source.internal_energy[physical] = narrow(energy.value());
-                // source.momentum remains exactly zero; no rounding-based donor velocity cancellation.
-                for (std::size_t i = 0; i < gross[c].size(); ++i)
-                    result.rounded.gross_events[c][i] = narrow(gross[c][i].value());
-                if (options_.fourier)
-                    result.rounded.fourier_gross_resolution[c].push_back(
-                        Flow::FourierGrossResolution{2 * ns + 4, std::move(fourier_resolution[c])});
-            }
+            preview.decode_incident_faces();
+            preview.linearize_fourier_contacts();
+            // Reserve every incident diffusion demand against the same predecessor before assembling credits.
+            preview.reserve_diffusion_donors();
+            preview.assemble_sources();
         });
-    return result;
+    return std::move(preview.result);
 }
 
 void LowMachFaceTransportAdapter::validate_receipt(
