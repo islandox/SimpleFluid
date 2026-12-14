@@ -49,9 +49,19 @@ inside `SimpleFluid::Reacting::LowMachMixtureSolver` and
   `SuppliedPhaseSlip`, `NodeDependentSlip` (`KineticEuler`), EQMOM
   `use_supplied_drift` / nonnull `eqmom_slip_laws`, and any nonzero cell
   `drift_velocity` reject collectively before transport or source evaluation.
-- **Discrete portable restart:** Legacy `serialize_qbmm_restart` /
-  `restore_qbmm_restart` reject collectively when turbulence is enabled
-  (coupled v14 portable restart is deferred to Phase 6).
+- With turbulence enabled, `serialize_qbmm_restart` and
+  `restore_qbmm_restart` reject collectively. The
+  [coupled v14 restart](low_mach_coupled_qualification_and_restart.md)
+  carries the accepted turbulence state.
+
+The [turbulence state](../../src/solvers/details/LowMachTurbulence.cc)
+owns the accepted snapshot and workspaces. The
+[wall treatment](../../src/solvers/details/LowMachTurbulenceWalls.cc)
+binds wall distance and boundary values to the active geometry.
+[Transport](../../src/solvers/details/LowMachTurbulenceTransport.cc)
+forms the lagged closure and advances the two weighted scalars. The
+[Fourier path](../../src/solvers/details/LowMachTurbulenceFourier.cc)
+uses the thermal conductivity of that closure on interior faces.
 
 ## 2. Density-Weighted Conservation Equations
 
