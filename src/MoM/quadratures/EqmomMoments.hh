@@ -26,6 +26,7 @@ struct EqmomCompactShapeState
 struct EqmomExpandedMoments
 {
     std::vector<double> moments;
+    bool operator==(const EqmomExpandedMoments&) const = default;
 
     [[nodiscard]] std::span<const double> segment(const EqmomPopulationSchema& schema, std::size_t r) const
     {
