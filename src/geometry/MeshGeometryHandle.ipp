@@ -2,10 +2,8 @@
  * @file MeshGeometryHandle.ipp
  * @brief Inline definitions for the borrowed geometry view over MeshHandle.
  *
- * Included by geometry/MeshHandle.ipp after the MeshHandle class definition is
- * visible. Metric queries retain serial identity, orthogonal compact topology,
- * semi-structured, map-indexing,
- * and composite region branches, including all periodic-image arithmetic.
+ * MeshGeometryHandle.hh includes these queries after declaring the view.
+ * Metric access follows the owner's indexing and periodic-image conventions.
  *
  * @version 0.1
  * @date 2026-11-11
@@ -16,6 +14,9 @@
 
 #pragma once
 
+#include "geometry/mesh/MultiRegionMesh.hh"
+
+#include <utility>
 #include <variant>
 
 namespace SimpleFluid

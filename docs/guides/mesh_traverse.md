@@ -1,6 +1,33 @@
 # Batched Mesh Traversal
 
-The `MeshTraversePlan` framework provides efficient, metadata-aware traversal of mesh entities (cells, faces) across composite multi-region domains.
+A [MeshTraversePlan](../../src/geometry/MeshTraverse.hh) borrows a mesh and
+caches cell and face selections for a fixed topology. Keep the mesh alive
+through the plan and the plan alive through every execution scope. Acquire
+a fresh execution after geometry motion. Invalidate the plan before an
+in-place topology edit and rebuild it after changing topology, periodic
+pairings, partitioning or local ordering.
+
+## Execution and providers
+
+`plan.acquire()` holds a synchronous geometry lease. Use `cells()` and
+`faces()` to select batches and `apply()` to visit the entities. Select
+`MeshTraverseEntities::AllWithCellFaces` when a cell callback also needs
+`cell_faces()`. Traversal leaves ghost synchronization to the caller.
+
+The [mesh provider](../../src/geometry/explicit_instantiation/MeshTraverse.cc)
+instantiates plans for the default native handle, solid subdomains,
+native mesh families and the listed partitioned wrappers. Its two direct
+implementation includes supply plan construction and the structured
+and layered layout queries. A custom wrapper needs these layout methods
+for its own mesh/backend pair. The
+[reference wrapper provider](../../src/FVM/unitTests/transport_providers/ReferenceGeometry.cc)
+shows both instantiations. Visitor definitions stay visible through
+the owning header.
+
+The [handle provider](../../src/geometry/explicit_instantiation/MeshHandle.cc)
+compiles native construction, structured distribution and VTU export.
+Borrowed topology and geometry views keep their inline definitions at the
+ends of their respective headers.
 
 ## Traversal Mechanisms
 
@@ -8,7 +35,9 @@ The `MeshTraversePlan` framework provides efficient, metadata-aware traversal of
 - **Irregular/Explicit Mapping:** Partial or irregular region mappings utilize a cached, sorted indexer. Lookup of faces and cells is performed via binary search over pre-indexed native entity lists, ensuring $O(\log R)$ scaling independent of total interface complexity.
 - **No Global Indexing:** The framework deliberately avoids constructing global face-to-native arrays. All indexing operations are local to the region and the canonical entity metadata, minimizing the memory footprint.
 
-## Core Interfaces
+## Composite execution view
+
+The following operations belong to `MultiRegionMesh::ExecutionView`.
 
 - **`visit_regions()`:** Dispatches visitor kernels once per region, providing access to raw constituent coordinates and canonical offsets.
 - **`visit_region_geometry()`:** Applies composite affine transformations and resolves incident periodic images.

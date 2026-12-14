@@ -347,10 +347,12 @@ free-function and flat weighted-request APIs are removed, so downstream
 consumers must migrate and rebuild. Custom stored fields additionally need
 `fields/FieldStored.tcc` when no compiled storage provider exists. Custom
 gradient and transport caches also construct a traversal plan for their mesh
-type, so their implementation provider includes `geometry/MeshTraverse.tcc`.
-For a translation-unit-local mesh wrapper, that provider must be in the same
-translation unit as the wrapper definition.
-Keep those definitions in the consumer's translation unit for local mesh types.
+type. Include `geometry/MeshTraverse.tcc` and
+`geometry/details/MeshTraverseAccess.tcc` directly in the provider and
+instantiate both the plan and its backend layout queries. See the
+[mesh traversal guide](docs/guides/mesh_traverse.md#execution-and-providers).
+For a translation-unit-local wrapper, define and instantiate it in the same
+provider unit.
 
 ## Configure and build
 

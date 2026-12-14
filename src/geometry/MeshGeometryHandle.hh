@@ -147,3 +147,5 @@ private:
 };
 
 } // namespace SimpleFluid
+
+#include "geometry/MeshGeometryHandle.ipp"
