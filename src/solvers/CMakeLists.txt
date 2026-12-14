@@ -64,6 +64,7 @@ set(SIMPLEFLUID_SOLVER_SOURCES
     explicit_instantiation/ScaledLinearOperator.cc
     explicit_instantiation/DICPreconditioner.cc
     explicit_instantiation/BoussinesqSolver.cc
+    details/coupling/Configuration.cc
     explicit_instantiation/MultiphysicsSolverCoupler.cc
     explicit_instantiation/CoupledPressureVelocitySolver.cc
     CoupledNonlinearProblem.cc
