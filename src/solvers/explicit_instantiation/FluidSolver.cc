@@ -11,6 +11,8 @@
 
 #include "solvers/FluidSolver.hh"
 #include "solvers/FluidSolver.tcc"
+#include "solvers/details/FluidPressureVelocity.tcc"
+#include "solvers/FluidSolverDiagnostics.tcc"
 
 namespace SimpleFluid
 {
