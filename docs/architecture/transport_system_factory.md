@@ -388,7 +388,20 @@ A custom traversal provider includes `geometry/MeshTraverse.tcc` and
 `.cc`. Instantiate the plan and the structured and layered layout queries
 for the mesh and its backend. See the
 [reference provider](../../src/FVM/unitTests/transport_providers/ReferenceGeometry.cc).
-Custom ALE validation uses `FVM/ALEControlVolumeState.tcc`. Put shared custom mesh/cache layouts in a named
+Custom ALE validation uses `FVM/ALEControlVolumeState.tcc`.
+
+The former `FieldStoredOperators.tcc` aggregate is retired. For custom mapped
+operators, follow the relevant [compiled provider](../../src/FVM/explicit_instantiation/FieldStoredOperators)
+and include the wrapper and its implementation dependencies directly.
+
+| Operation | Wrapper under `FVM/` | Additional direct includes under `FVM/details/` |
+| --- | --- | --- |
+| Cell operators | `FieldStoredCellOperators.tcc` | `FieldStoredCellOperators.tcc` |
+| Face fluxes | `FieldStoredFaceFlux.tcc` | `FieldStoredFaceFlux.tcc`, `FieldStoredVelocityBoundaryCache.tcc` |
+| Pressure-weighted flux and workspace | `FieldStoredFaceFlux.tcc` | `FieldStoredPressureWeightedFaceFlux.tcc` |
+| Nonorthogonal diffusion | `FieldStoredNonOrthogonalDiffusion.tcc` | `FieldStoredNonOrthogonalDiffusion.tcc` |
+
+Put shared custom mesh/cache layouts in a named
 internal header and instantiate their required operations in dedicated provider
 units registered with the owning library or executable. Ordinary test and
 application sources include declarations. A translation-unit-local type is

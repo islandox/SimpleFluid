@@ -1,12 +1,16 @@
-/** @brief Compiled mapped face operators, workspace setup and custom-provider opt-in. */
+/** @file FieldStoredFaceFlux.tcc
+ * @brief Compiled mapped face operators, workspace setup and custom-provider opt-in.
+ *
+ * Include the corresponding details/FieldStoredFaceFlux.tcc and
+ * details/FieldStoredVelocityBoundaryCache.tcc for basic faces, or
+ * details/FieldStoredPressureWeightedFaceFlux.tcc for pressure and workspace
+ * instantiations, directly in the explicit-instantiation unit.
+ */
 #pragma once
 #include "utils/export_helper.hh"
 
 #include "geometry/MeshConcepts.hh"
 #include "FVM/FaceFlux.hh"
-#include "FVM/details/FieldStoredFaceFlux.tcc"
-#include "FVM/details/FieldStoredPressureWeightedFaceFlux.tcc"
-#include "FVM/details/FieldStoredVelocityBoundaryCache.tcc"
 
 namespace SimpleFluid::FVM
 {

@@ -1,5 +1,8 @@
-/** @brief Compiled mapped cell provider for PartitionedCartesian. */
+/** @file CellPartitionedCartesian.cc
+ * @brief Compiled mapped cell provider for PartitionedCartesian.
+ */
 #include "FVM/FieldStoredCellOperators.tcc"
+#include "FVM/details/FieldStoredCellOperators.tcc"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "geometry/mesh/PartitionedMeshBase.hh"
 

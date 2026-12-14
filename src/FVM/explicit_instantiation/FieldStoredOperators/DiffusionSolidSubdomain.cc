@@ -1,5 +1,8 @@
-/** @brief Compiled mapped diffusion provider for SolidSubdomain. */
+/** @file DiffusionSolidSubdomain.cc
+ * @brief Compiled mapped diffusion provider for SolidSubdomain.
+ */
 #include "FVM/FieldStoredNonOrthogonalDiffusion.tcc"
+#include "FVM/details/FieldStoredNonOrthogonalDiffusion.tcc"
 #include "geometry/SolidSubdomain.hh"
 
 namespace SimpleFluid::FVM

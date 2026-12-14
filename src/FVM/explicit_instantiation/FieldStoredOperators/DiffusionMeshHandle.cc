@@ -1,5 +1,8 @@
-/** @brief Compiled mapped diffusion provider for MeshHandle. */
+/** @file DiffusionMeshHandle.cc
+ * @brief Compiled mapped diffusion provider for MeshHandle.
+ */
 #include "FVM/FieldStoredNonOrthogonalDiffusion.tcc"
+#include "FVM/details/FieldStoredNonOrthogonalDiffusion.tcc"
 #include "geometry/MeshHandle.hh"
 
 namespace SimpleFluid::FVM

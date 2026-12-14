@@ -1,5 +1,8 @@
-/** @brief Compiled mapped pressure provider for PartitionedCartesian. */
+/** @file PressurePartitionedCartesian.cc
+ * @brief Compiled mapped pressure provider for PartitionedCartesian.
+ */
 #include "FVM/FieldStoredFaceFlux.tcc"
+#include "FVM/details/FieldStoredPressureWeightedFaceFlux.tcc"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "geometry/mesh/PartitionedMeshBase.hh"
 

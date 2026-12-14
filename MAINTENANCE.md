@@ -332,11 +332,19 @@ exists. Review all included implementation fragments before changing a
 template interface.
 This avoids incomplete interface edits across deliberately split template definitions.
 
+Only an explicit-instantiation `.cc` includes `.tcc` files. Include each
+required fragment directly before the instantiations. Each fragment owns
+its declaration includes and namespaces. Check it as a primary input with
+the provider's compilation flags and `-x c++ -fsyntax-only`, removing the
+PCH, forced includes, source, output and dependency generation flags.
+Place caller-dependent `.ipp` includes together at the end of the owning
+`.hh`. These rules also apply to private helpers and test providers.
+
 FVM's compiled gradient caches cover `DefaultTpetraTypes` with `MeshHandle`.
-Consumers using other packs or statically dispatched mesh types
-(including `PartitionedMesh`) include `FVM/CellGradientCache.tcc` or
-`FVM/GaussLinearGradientCache.tcc` for the caches they instantiate. Likewise,
-custom mesh views include `FVM/ALEControlVolumeState.tcc` for ALE validation.
+For other packs or statically dispatched meshes including `PartitionedMesh`,
+the provider includes `FVM/CellGradientCache.tcc` or
+`FVM/GaussLinearGradientCache.tcc` for each cache it instantiates.
+The ALE validation provider includes `FVM/ALEControlVolumeState.tcc`.
 Custom transport providers include `FVM/TransportSystemFactory.tcc`, the
 required factory helpers and the matching builder implementations directly
 in their explicit-instantiation `.cc`. Instantiate the required overloads and

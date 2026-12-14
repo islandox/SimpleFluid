@@ -1,5 +1,8 @@
-/** @brief Compiled mapped cell provider for SolidSubdomain. */
+/** @file CellSolidSubdomain.cc
+ * @brief Compiled mapped cell provider for SolidSubdomain.
+ */
 #include "FVM/FieldStoredCellOperators.tcc"
+#include "FVM/details/FieldStoredCellOperators.tcc"
 #include "geometry/SolidSubdomain.hh"
 
 namespace SimpleFluid::FVM
