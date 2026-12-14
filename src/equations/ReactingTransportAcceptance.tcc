@@ -1,6 +1,7 @@
-#pragma once
-
-#include "equations/ReactingGasModel.hh"
+/** @file ReactingTransportAcceptance.tcc
+ * @brief Acceptance and publication of conservative transport columns.
+ */
+#include "equations/details/ReactingSpeciesArithmetic.hh"
 
 #include "FVM/ALEControlVolumeState.hh"
 #include "equations/CollectiveValidation.hh"

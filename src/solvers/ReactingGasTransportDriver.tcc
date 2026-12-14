@@ -1,13 +1,16 @@
 /** @file ReactingGasTransportDriver.tcc
  * @brief Native reacting transport schedule and exact carrier grouping.
  */
-#pragma once
 
 #include "solvers/ReactingGasTransportDriver.hh"
 
-#include "equations/ReactingGasModel.tcc"
-#include "solvers/ReactingGasTransportBatched.tcc"
-#include "solvers/ReactingGasTransportScalar.tcc"
+#include "equations/CollectiveValidation.hh"
+#include "geometry/GeometryEpoch.hh"
+
+#include <optional>
+#include <stdexcept>
+#include <utility>
+#include <vector>
 
 namespace SimpleFluid
 {

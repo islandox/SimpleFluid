@@ -37,14 +37,21 @@
 
 namespace SimpleFluid
 {
+namespace Reacting
+{
+struct EqmomPopulationAdvance;
+}
 namespace Reacting::eqmom_source_detail
 {
 struct SubstepSchedule;
+struct BoussinesqSourceReceipts;
+class EqmomNodePreview;
 }
 namespace BubbleGasPhysics
 {
 struct PopulationNumberState;
 struct PopulationCondition;
+struct MultispeciesPopulationResult;
 } // namespace BubbleGasPhysics
 template<TpetraTypePack Pack> class SIMPLEFLUID_SOLVERS_EXPORT MultiphysicsSolverCoupler;
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
@@ -643,6 +650,80 @@ private:
         const face_flux_field_type& liquid_face_flux, const material_type& material,
         const FVM::ALEControlVolumeState* ale, Dimension slip_axis,
         const std::vector<Reacting::BoussWallHeatBudget>* wall_heat);
+    struct SIMPLEFLUID_EQUATIONS_LOCAL SpeciesAdvanceInput;
+    struct SIMPLEFLUID_EQUATIONS_LOCAL SpeciesAdvanceState;
+    struct SIMPLEFLUID_EQUATIONS_LOCAL SpeciesCellAdvance;
+    template<class Transport>
+    SIMPLEFLUID_EQUATIONS_LOCAL void advance_batched_species_transport(
+        Transport& transport, SpeciesAdvanceState& step_data);
+    template<class Transport>
+    SIMPLEFLUID_EQUATIONS_LOCAL void advance_scalar_species_transport(
+        Transport& transport, SpeciesAdvanceState& step_data);
+    SIMPLEFLUID_EQUATIONS_LOCAL void validate_species_carrier(const SpeciesAdvanceInput& input);
+    SIMPLEFLUID_EQUATIONS_LOCAL void prepare_species_predecessor(SpeciesAdvanceState& step_data);
+    SIMPLEFLUID_EQUATIONS_LOCAL void prepare_species_escape(SpeciesAdvanceState& step_data);
+    SIMPLEFLUID_EQUATIONS_LOCAL const ReactingSpeciesProperties* species_property(Reacting::SpeciesId id) const;
+    SIMPLEFLUID_EQUATIONS_LOCAL void record_escape(SpeciesAdvanceState& step_data, Reacting::SpeciesId id,
+        Reacting::SpeciesPhase phase, std::string_view population, const field_type& rates);
+    SIMPLEFLUID_EQUATIONS_LOCAL void record_number_escape(
+        SpeciesAdvanceState& step_data, std::size_t p, const field_type& escape_field);
+    SIMPLEFLUID_EQUATIONS_LOCAL void prepare_species_diffusivity(
+        const SpeciesAdvanceState& step_data, Reacting::SpeciesId id);
+    SIMPLEFLUID_EQUATIONS_LOCAL void prepare_species_carriers(SpeciesAdvanceState& step_data);
+    SIMPLEFLUID_EQUATIONS_LOCAL void advance_explicit_species_populations(SpeciesAdvanceState& step_data);
+    SIMPLEFLUID_EQUATIONS_LOCAL void complete_species_escape(SpeciesAdvanceState& step_data);
+    SIMPLEFLUID_EQUATIONS_LOCAL void certify_liquid_volume_flux(const SpeciesAdvanceState& step_data);
+    SIMPLEFLUID_EQUATIONS_LOCAL void record_population_volume_flux(const SpeciesAdvanceState& step_data);
+    SIMPLEFLUID_EQUATIONS_LOCAL void prepare_species_candidates(SpeciesAdvanceState& step_data);
+    SIMPLEFLUID_EQUATIONS_LOCAL void record_interphase(
+        SpeciesAdvanceState& step_data, const BubbleGasPhysics::MultispeciesPopulationPacket& packet);
+    SIMPLEFLUID_EQUATIONS_LOCAL void finalize_species_cell(
+        SpeciesAdvanceState& step_data, std::size_t owned, SpeciesCellAdvance& cell_data, bool detached);
+    SIMPLEFLUID_EQUATIONS_LOCAL void visit_species_candidates(SpeciesAdvanceState& step_data, bool detached);
+    SIMPLEFLUID_EQUATIONS_LOCAL Reacting::ReactionAdvance advance_species_chemistry(const SpeciesAdvanceInput& input,
+        std::size_t owned, SpeciesCellAdvance& cell_data, const Reacting::ReactionSourceInput& source);
+    SIMPLEFLUID_EQUATIONS_LOCAL void record_chemistry_receipt(SpeciesAdvanceState& step_data, std::size_t owned,
+        const SpeciesCellAdvance& cell_data, const Reacting::ReactionAdvance& chemistry);
+    SIMPLEFLUID_EQUATIONS_LOCAL void initialize_population_endpoints(SpeciesCellAdvance& cell_data,
+        const std::vector<BubbleGasPhysics::PopulationNumberState>& transportedNumbers,
+        const Reacting::ReactionLocalReceipt& raw);
+    SIMPLEFLUID_EQUATIONS_LOCAL std::pair<Reacting::ReactionEnvironment, BubbleGasPhysics::MultispeciesPopulationPacket>
+    propose_population_stage(const SpeciesAdvanceInput& input, local_ordinal_type cell,
+        const Reacting::ReactionEnvironment& environment, const Reacting::CellSpeciesState& stageState,
+        const std::vector<BubbleGasPhysics::PopulationNumberState>& stageNumbers, double elapsed, double step,
+        bool provisional);
+    SIMPLEFLUID_EQUATIONS_LOCAL BubbleGasPhysics::MultispeciesPopulationResult solve_population_stage(
+        const Reacting::CellSpeciesState& stageState,
+        const std::vector<BubbleGasPhysics::PopulationNumberState>& stageNumbers,
+        const Reacting::ReactionEnvironment& stageEnvironment,
+        const BubbleGasPhysics::MultispeciesPopulationPacket& packet);
+    SIMPLEFLUID_EQUATIONS_LOCAL void reserve_population_counts(
+        const SpeciesCellAdvance& cell_data, const BubbleGasPhysics::MultispeciesPopulationPacket& packet);
+    SIMPLEFLUID_EQUATIONS_LOCAL void check_population_stage_accuracy(const SpeciesAdvanceInput& input,
+        local_ordinal_type cell, const SpeciesCellAdvance& cell_data, double elapsed, double step, double accuracy,
+        const BubbleGasPhysics::MultispeciesPopulationPacket& packet,
+        const BubbleGasPhysics::MultispeciesPopulationResult& result);
+    SIMPLEFLUID_EQUATIONS_LOCAL void replay_population_stage(SpeciesCellAdvance& cell_data, double volume,
+        const BubbleGasPhysics::MultispeciesPopulationPacket& packet,
+        const BubbleGasPhysics::MultispeciesPopulationResult& result);
+    SIMPLEFLUID_EQUATIONS_LOCAL BubbleGasPhysics::MultispeciesPopulationPacket advance_population_stage(
+        const SpeciesAdvanceState& step_data, std::size_t owned, SpeciesCellAdvance& cell_data, double elapsed,
+        double step, double accuracy);
+    SIMPLEFLUID_EQUATIONS_LOCAL void advance_ordinary_population(
+        SpeciesAdvanceState& step_data, std::size_t owned, SpeciesCellAdvance& cell_data);
+    SIMPLEFLUID_EQUATIONS_LOCAL void apply_eqmom_cell(SpeciesAdvanceState& step_data, std::size_t owned,
+        SpeciesCellAdvance& cell_data, const Reacting::eqmom_source_detail::BoussinesqSourceReceipts& receipts,
+        Reacting::EqmomPopulationAdvance& result);
+    /// Returns true when the cell was queued and its publication must wait for the owner fold.
+    SIMPLEFLUID_EQUATIONS_LOCAL bool advance_eqmom_cell(
+        SpeciesAdvanceState& step_data, std::size_t owned, SpeciesCellAdvance& cell_data, bool detached);
+    SIMPLEFLUID_EQUATIONS_LOCAL void report_species_source_failure(const SpeciesAdvanceState& step_data) noexcept;
+    SIMPLEFLUID_EQUATIONS_LOCAL void preview_species_sources(SpeciesAdvanceState& step_data);
+    SIMPLEFLUID_EQUATIONS_LOCAL void evaluate_eqmom_jobs(
+        SpeciesAdvanceState& step_data, Reacting::eqmom_source_detail::EqmomNodePreview& node);
+    SIMPLEFLUID_EQUATIONS_LOCAL void publish_species_candidates(const SpeciesAdvanceState& step_data);
+    SIMPLEFLUID_EQUATIONS_LOCAL void check_species_closure(const SpeciesAdvanceState& step_data);
+    SIMPLEFLUID_EQUATIONS_LOCAL void accept_species_advance(SpeciesAdvanceState& step_data);
     SIMPLEFLUID_EQUATIONS_LOCAL void commit_step(scalar_type time, scalar_type dt,
         std::span<const Reacting::CellSpeciesState> candidates, species_step_sums interphase_step,
         std::span<const Reacting::ReactionLocalReceipt> chemical_receipts,
@@ -661,6 +742,7 @@ private:
         const Reacting::ReactionContext& chemistry,
         const std::vector<BubbleGasPhysics::PopulationCondition>& populations, double duration, double liquid_density,
         double liquid_viscosity) const;
+    struct SIMPLEFLUID_EQUATIONS_LOCAL ExplicitPopulationStep;
     struct ExplicitPopulationTarget
     {
         field_type* field = nullptr;
