@@ -525,6 +525,30 @@ TEST(LowMachSourceContractsTest, ProviderRelativeToleranceAndEvaluationLimitAreH
     EXPECT_NO_THROW(fixture.flow->commit(retained));
 }
 
+TEST(LowMachSourceContractsTest, RetainedFaceEqualityIncludesBothSectionalPacketsAndPhaseFluxes)
+{
+    Flow::PhaseFaceTransport face;
+    face.eqmom_flux.resize(2);
+    auto& phase = face.eqmom_flux[1].emplace();
+    phase.forward.moments.moments = {1., 0.5, 0.25};
+    phase.backward.species_moles = {0.5, 0.125};
+    phase.material_volume_flux = 0.25;
+    const auto retained = face;
+    EXPECT_EQ(face, retained);
+    phase.forward.moments.moments[2] = 0.125;
+    EXPECT_NE(face, retained);
+    phase.forward.moments.moments[2] = 0.25;
+    phase.backward.species_moles[0] = 0.25;
+    EXPECT_NE(face, retained);
+    phase.backward.species_moles[0] = 0.5;
+    phase.material_volume_flux = -0.25;
+    EXPECT_NE(face, retained);
+    phase.material_volume_flux = 0.25;
+    EXPECT_EQ(face, retained);
+    face.eqmom_flux[1].reset();
+    EXPECT_NE(face, retained);
+}
+
 TEST(LowMachSourceContractsTest, MultipleProviderPreviewsRetainIndependentReceiptsAndSharedLifetime)
 {
     Fixture fixture(2);
