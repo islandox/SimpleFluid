@@ -11,6 +11,7 @@
 #include "utils/export_helper.hh"
 
 #include "FVM/NonOrthogonalCorrection.tcc"
+#include "FVM/details/FieldStoredNonOrthogonalDiffusion.tcc"
 
 namespace SimpleFluid::FVM
 {

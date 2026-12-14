@@ -13,7 +13,7 @@
 #include "FVM/CellOperators.hh"
 #include "FVM/FieldViewAccess.hh"
 #include "FVM/NonOrthogonalCorrection.hh"
-#include "FVM/details/FieldStoredNonOrthogonalDiffusion.tcc"
+#include "FVM/details/FieldStoredNonOrthogonalDiffusion.hh"
 
 #include <Teuchos_CommHelpers.hpp>
 

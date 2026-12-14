@@ -1,5 +1,10 @@
-/** @brief Exported static-Cartesian cold pressure-workspace specializations. */
-#include "FVM/FieldStoredFaceFlux.tcc"
+/** @file WorkspacePartitionedCartesian.cc
+ * @brief Exported static-Cartesian cold pressure-workspace specializations.
+ */
+#include "FVM/FaceFlux.hh"
+#include "FVM/details/FieldStoredPressureWeightedFaceFlux.tcc"
+#include "geometry/mesh/OrthogonalCartesian3D.hh"
+#include "geometry/mesh/PartitionedMeshBase.hh"
 
 namespace SimpleFluid::FVM
 {
@@ -8,6 +13,9 @@ namespace
 using Pack = DefaultTpetraTypes;
 using Mesh = Meshes::PartitionedMesh<Meshes::OrthogonalCartesian3D, Pack>;
 } // namespace
+
+template auto detail::stored_pressure_face_geometry<Pack, Mesh>(const Mesh&)
+    -> std::vector<detail::StoredPressureFaceGeometry<Pack>>;
 
 template<>
 FieldStoredPressureWeightedFaceFluxWorkspace<Pack, Mesh>::SharedGeometry::SharedGeometry(SP<const mesh_type> mesh,

@@ -1,9 +1,14 @@
-/** @brief Compiled mapped nonorthogonal diffusion and custom-provider opt-in. */
+/** @file FieldStoredNonOrthogonalDiffusion.tcc
+ * @brief Compiled mapped nonorthogonal diffusion and custom-provider opt-in.
+ *
+ * Include details/FieldStoredNonOrthogonalDiffusion.tcc directly in the
+ * explicit-instantiation unit that provides these operators.
+ */
 #pragma once
 
 #include "geometry/MeshConcepts.hh"
 #include "FVM/NonOrthogonalCorrection.hh"
-#include "FVM/details/FieldStoredNonOrthogonalDiffusion.tcc"
+#include "FVM/details/FieldStoredNonOrthogonalDiffusion.hh"
 
 namespace SimpleFluid::FVM
 {
