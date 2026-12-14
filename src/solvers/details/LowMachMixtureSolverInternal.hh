@@ -222,6 +222,10 @@ struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::Implementation
     Implementation(
         SP<const Mesh> grid, std::vector<std::shared_ptr<const MixtureThermodynamics>> providers, Options controls);
     ~Implementation();
+    void validate_local_configuration();
+    void agree_transport_controls() const;
+    void agree_population_bindings() const;
+    void agree_thermodynamic_providers() const;
     double sum(double local) const;
     double maximum(double local) const;
     void refresh_numeric_geometry();
@@ -248,6 +252,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::Implementation
     {
         return !options.qbmm_families.empty() && options.qbmm_families[phase];
     }
+    struct SIMPLEFLUID_SOLVERS_LOCAL UnboundCarrierTransport;
     void transport_unbound_carriers(const State& accepted_state, State& trial_state,
         const std::vector<std::unique_ptr<low_mach_detail::FaceField>>& phase_fluxes, double dt,
         int corrector_iteration, Diagnostics& statistics, std::vector<CarrierSpeciesSlot>& species_slots,
