@@ -252,6 +252,8 @@ struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::Implementation
     {
         return !options.qbmm_families.empty() && options.qbmm_families[phase];
     }
+    struct SIMPLEFLUID_SOLVERS_LOCAL QbmmEncoder;
+    struct SIMPLEFLUID_SOLVERS_LOCAL QbmmDecoder;
     struct SIMPLEFLUID_SOLVERS_LOCAL LowMachPreview;
     struct SIMPLEFLUID_SOLVERS_LOCAL PressureClosure;
     struct SIMPLEFLUID_SOLVERS_LOCAL ConservationLedger;
