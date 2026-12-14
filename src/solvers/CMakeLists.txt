@@ -54,6 +54,10 @@ set(SIMPLEFLUID_SOLVER_SOURCES
     details/LowMachQbmmLinearTransport.cc
     details/LowMachQbmmReport.cc
     details/LowMachQbmmRestart.cc
+    details/qbmm_restart/Archive.cc
+    details/qbmm_restart/Configuration.cc
+    details/qbmm_restart/Validation.cc
+    details/qbmm_restart/Write.cc
     explicit_instantiation/LiquidMassInventory.cc
     explicit_instantiation/MomentumSolveDriver.cc
     explicit_instantiation/VariableDensityMomentumDriver.cc

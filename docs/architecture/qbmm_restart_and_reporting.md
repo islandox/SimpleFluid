@@ -14,6 +14,17 @@ The population schemas in `src/MoM` supply canonical schema data to the
 restart implementations in `src/solvers/details`. The solver owns archive
 encoding, partition binding, and accepted-state publication.
 
+For v1–v12, [the archive definitions](../../src/solvers/details/qbmm_restart/Archive.hh)
+and [configuration checks](../../src/solvers/details/qbmm_restart/Configuration.cc)
+bind the payload tag to the transport scheme, geometry and physical providers.
+The [writer](../../src/solvers/details/qbmm_restart/Write.cc) and
+[reader](../../src/solvers/details/LowMachQbmmRestart.cc) share one order for
+diagnostic records. Restore decodes each shard into a private candidate before
+checking agreement across the communicator. Planar restore stages the archived
+geometry, checks the physical state and prepares publication fields while the
+motion can still roll back. Only a successful restore replaces the accepted
+inventories and controller provenance.
+
 `serialize_qbmm_restart()` and `restore_qbmm_restart()` are collective little-endian per-rank archives requiring the same partition and matching supplied physics (opaque EOS/viscosity callbacks must declare `ThermalLawIdentity` in `Options::qbmm_eos_law_identities` and `qbmm_mixture_viscosity_identity`). Prior raw interval receipts are unavailable after portable restore until a fresh step advances.
 
 The live reacting solver lease reserves restart for the coupled v14 API when
