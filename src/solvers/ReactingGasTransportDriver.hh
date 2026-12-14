@@ -70,6 +70,8 @@ private:
         std::vector<std::unique_ptr<MultiGroupWorkspace>> multi_groups;
     };
 
+    class SIMPLEFLUID_SOLVERS_LOCAL OperatorGroupTransport;
+
     SIMPLEFLUID_SOLVERS_LOCAL void synchronize_configuration();
     SIMPLEFLUID_SOLVERS_LOCAL void observe_numeric_invalidation();
     SIMPLEFLUID_SOLVERS_LOCAL void begin_stage();
@@ -78,11 +80,10 @@ private:
     SIMPLEFLUID_SOLVERS_LOCAL void transport_grouped(std::span<const CarrierColumnRequest> columns,
         std::uint64_t coefficient_epoch, scalar_type time_step, const FVM::ALEControlVolumeState* ale,
         LiquidMolarPackets& liquid_molar_packets, const EscapeRecorder& escape_recorder);
-    SIMPLEFLUID_SOLVERS_LOCAL void transport_operator_group(std::size_t group_slot,
-        const FVM::OperatorGroup& group, const std::vector<FVM::TransportColumn>& plan_columns,
-        std::span<const BatchedColumnTarget> targets, scalar_type time_step, const face_flux_field_type& group_flux,
-        const FVM::ALEControlVolumeState* ale, LiquidMolarPackets* liquid_molar_packets,
-        const EscapeRecorder& escape_recorder);
+    SIMPLEFLUID_SOLVERS_LOCAL void transport_operator_group(std::size_t group_slot, const FVM::OperatorGroup& group,
+        const std::vector<FVM::TransportColumn>& plan_columns, std::span<const BatchedColumnTarget> targets,
+        scalar_type time_step, const face_flux_field_type& group_flux, const FVM::ALEControlVolumeState* ale,
+        LiquidMolarPackets* liquid_molar_packets, const EscapeRecorder& escape_recorder);
 
     model_type& d_model;
     SP<const mesh_type> d_mesh;

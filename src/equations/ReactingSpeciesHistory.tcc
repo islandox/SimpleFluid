@@ -1,9 +1,15 @@
-/** @file ReactingSpeciesHistory.ipp
- * @brief Compiled accepted event accounting; never advances chemistry or transport.
+/** @file ReactingSpeciesHistory.tcc
+ * @brief Publication of accepted species inventory and event histories.
  */
-#pragma once
+#include "equations/details/ReactingSpeciesArithmetic.hh"
 
-#include "geometry/MeshConcepts.hh"
+#include "equations/BoussinesqEqmomOptions.hh"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <utility>
 
 namespace SimpleFluid
 {
