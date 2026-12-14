@@ -1,7 +1,19 @@
+set(SIMPLEFLUID_EQMOM_EVENT_SOURCES
+    EqmomPopulationEvents.cc
+    details/EqmomPopulationDonors.cc
+    details/EqmomPopulationBirths.cc
+    details/EqmomPopulationFilm.cc
+    details/EqmomPopulationContinuousFilm.cc
+    details/EqmomPopulationEndpoint.cc
+    details/EqmomPopulationSubsteps.cc
+)
+simplefluid_absolute_sources(SIMPLEFLUID_EQMOM_EVENT_SOURCES)
+set(SIMPLEFLUID_EQMOM_EVENT_SOURCES "${SIMPLEFLUID_EQMOM_EVENT_SOURCES}" PARENT_SCOPE)
+
 set(SIMPLEFLUID_MOM_SOURCES
     EqmomPopulationSchema.cc
     EqmomCharacteristics.cc
-    EqmomPopulationEvents.cc
+    ${SIMPLEFLUID_EQMOM_EVENT_SOURCES}
     EqmomCapillaryThermodynamics.cc
     EqmomThermalReplay.cc
     QbmmPopulationSchema.cc

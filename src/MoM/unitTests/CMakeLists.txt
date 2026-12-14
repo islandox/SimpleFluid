@@ -25,7 +25,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       EqmomOverlapBalanceTests.cc
       EqmomOverlapCycleTests.cc
       EqmomOverlapScalingTests.cc
-      ../EqmomPopulationEvents.cc
+      ${SIMPLEFLUID_EQMOM_EVENT_SOURCES}
       ../quadratures/EqmomSourceMeasure.cc
       ../EqmomCharacteristics.cc
       ../EqmomPopulationSchema.cc
