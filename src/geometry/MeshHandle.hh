@@ -957,6 +957,10 @@ private:
     SIMPLEFLUID_LOCAL void initialize_semi_structured(SemiStructuredPtr mesh, DistributionOptions options);
     SIMPLEFLUID_LOCAL void initialize_contiguous_native_maps(
         const Teuchos::RCP<const typename Pack::comm_type>& comm);
+    template<class GeometryId>
+    SIMPLEFLUID_LOCAL auto make_contiguous_native_entity_maps(
+        const Teuchos::RCP<const typename Pack::comm_type>& comm, size_t owned, size_t local, GeometryId geometry_id) const
+        -> std::pair<Teuchos::RCP<const map_type>, Teuchos::RCP<const map_type>>;
     SIMPLEFLUID_LOCAL void initialize_composite(MultiRegionPtr mesh, DistributionOptions options);
     SIMPLEFLUID_LOCAL VTUWriter::TopologyHandle composite_vtu_topology(const MultiRegion& mesh) const;
 

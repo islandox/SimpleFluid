@@ -640,18 +640,6 @@ MeshHandle<Pack>::visit_geometry_face(
 
 /// @}
 
-} // namespace SimpleFluid
-
-//----------------------------- borrowed view definitions ---------------------------------//
-// The views store only a back-pointer and the validated binding snapshot. Their
-// inline bodies intentionally follow the MeshHandle class definition so this
-// fragment remains the single include point for MeshHandle consumers.
-#include "geometry/MeshTopologyHandle.ipp"
-#include "geometry/MeshGeometryHandle.ipp"
-
-namespace SimpleFluid
-{
-
 template<TpetraTypePack Pack>
 inline Meshes::MultiRegionMesh::ExecutionView MeshHandle<Pack>::acquire_execution_view() const
 {

@@ -3,6 +3,7 @@
  */
 #include "utils/export_helper.hh"
 #include "geometry/MeshTraverse.tcc"
+#include "geometry/details/MeshTraverseAccess.tcc"
 #include "geometry/SolidSubdomain.hh"
 
 namespace SimpleFluid

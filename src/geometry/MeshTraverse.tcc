@@ -4,7 +4,6 @@
 #pragma once
 
 #include "geometry/MeshTraverse.hh"
-#include "geometry/details/MeshTraverseAccess.tcc"
 
 #include <limits>
 #include <stdexcept>

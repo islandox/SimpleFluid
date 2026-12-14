@@ -383,9 +383,12 @@ It instantiates
 `.ipp` callback-dependent updates and `.tcc` allocation/error definitions.
 There is no separate legacy RHS provider.
 
-Custom assembly/cache paths that construct traversal plans also need their
-mesh's provider through `geometry/MeshTraverse.tcc`; custom ALE validation uses
-`FVM/ALEControlVolumeState.tcc`. Put shared custom mesh/cache layouts in a named
+A custom traversal provider includes `geometry/MeshTraverse.tcc` and
+`geometry/details/MeshTraverseAccess.tcc` directly in the instantiating
+`.cc`. Instantiate the plan and the structured and layered layout queries
+for the mesh and its backend. See the
+[reference provider](../../src/FVM/unitTests/transport_providers/ReferenceGeometry.cc).
+Custom ALE validation uses `FVM/ALEControlVolumeState.tcc`. Put shared custom mesh/cache layouts in a named
 internal header and instantiate their required operations in dedicated provider
 units registered with the owning library or executable. Ordinary test and
 application sources include declarations. A translation-unit-local type is
