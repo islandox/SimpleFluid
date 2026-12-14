@@ -41,6 +41,18 @@ Each bound family supplies an immutable MPI-free `QbmmNodeSlipLaw`. The physical
 
 ### `RealizableLinearSSPRK2`
 
+The [interval driver](../../src/solvers/details/LowMachQbmmLinearTransport.cc)
+owns the scratch fields, exchange buffers and receipt totals for both stages.
+[Stencil preparation](../../src/solvers/details/LowMachQbmmLinearStencils.cc)
+supplies the face rates and substep limit. The
+[donor limiter](../../src/solvers/details/LowMachQbmmLinearLimiter.cc)
+tests each proposed factor against the outgoing packets and the stock
+that actually remains, including any packets returned for lack of precision.
+On moving geometry, the [stage loop](../../src/solvers/details/LowMachQbmmLinearStages.cc)
+uses the end geometry for the second Euler update and keeps it for the next
+substep. The interval driver publishes the accumulated receipts only after
+the last endpoint check.
+
 Explicit two-stage SSPRK(2,2) reconstruction over one-ring cell halos using bulk densities $B_i = Q_i/V_i$, derived $H_1$ slope, and common substep $\texttt{linear\_cfl} \le 1/2$ (`maximum_linear_substeps`).
 
 - **Limiters & Trace Certification:** `RealizabilityOnly` certifies outgoing face traces and retained stock with one shared family limiter $\ell_i \in [0, 1]$ (unforced outgoing faces vs. forced `AllIncident` traces). `TvdMc` applies Darwish–Moukalled MC face-pair bounds across channels and cross-product specific-energy bounds over occupied stencil neighbors, plus whole-packet upstream returns (`linear_upstream_returned_packets`) below representability floors ($10^{-200}$ count/total moles, $10^{-220}$ active species).

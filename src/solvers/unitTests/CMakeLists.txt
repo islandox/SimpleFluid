@@ -65,12 +65,12 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
     target_sources(${TEST_NAME} PRIVATE
       ../details/LowMachQbmmExplicitTransport.cc
       ../details/LowMachQbmmKineticTransport.cc
-      ../details/LowMachQbmmLinearTransport.cc)
+      ${SIMPLEFLUID_QBMM_LINEAR_SOURCES})
   endif()
   if(TEST_NAME STREQUAL "testLowMachQbmmLinearTransport")
     target_sources(${TEST_NAME} PRIVATE
       ../details/LowMachQbmmExplicitTransport.cc
-      ../details/LowMachQbmmLinearTransport.cc)
+      ${SIMPLEFLUID_QBMM_LINEAR_SOURCES})
   endif()
   if(TEST_NAME STREQUAL "testVolumeContinuityGeometryAccess")
     target_sources(${TEST_NAME} PRIVATE

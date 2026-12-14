@@ -1,3 +1,13 @@
+# Direct transport tests compile the same private implementation as the solver.
+set(SIMPLEFLUID_QBMM_LINEAR_SOURCES
+    details/LowMachQbmmLinearTransport.cc
+    details/LowMachQbmmLinearStencils.cc
+    details/LowMachQbmmLinearLimiter.cc
+    details/LowMachQbmmLinearStages.cc
+)
+simplefluid_absolute_sources(SIMPLEFLUID_QBMM_LINEAR_SOURCES)
+set(SIMPLEFLUID_QBMM_LINEAR_SOURCES "${SIMPLEFLUID_QBMM_LINEAR_SOURCES}" PARENT_SCOPE)
+
 set(SIMPLEFLUID_SOLVER_SOURCES
     LowMachMixtureSolver.cc
     details/LowMachHydrostatic.cc
@@ -54,7 +64,7 @@ set(SIMPLEFLUID_SOLVER_SOURCES
     details/LowMachQbmmConfiguration.cc
     details/LowMachQbmmExplicitTransport.cc
     details/LowMachQbmmKineticTransport.cc
-    details/LowMachQbmmLinearTransport.cc
+    ${SIMPLEFLUID_QBMM_LINEAR_SOURCES}
     details/LowMachQbmmReport.cc
     details/LowMachQbmmRestart.cc
     details/qbmm_restart/Archive.cc
