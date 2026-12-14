@@ -462,6 +462,7 @@ public:
     struct EqmomPhaseFaceFlux : EqmomSolverFace
     {
         double theta = 0, slip_volume_flux = 0, pressure_rounding_flux = 0, material_volume_flux = 0;
+        bool operator==(const EqmomPhaseFaceFlux&) const = default;
     };
     /** Exact owned-face packet used by the final conservative transport stage.
      * carrier_volume_flux is the STAGE-USED absolute carrier flux, before the last pressure correction.

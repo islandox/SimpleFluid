@@ -25,10 +25,12 @@ struct EqmomSolverPacket
     EqmomExpandedMoments moments;
     double internal_energy_J = 0, material_volume_m3 = 0, mass_kg = 0;
     std::array<double, 3> momentum{}, drift_momentum{};
+    bool operator==(const EqmomSolverPacket&) const = default;
 };
 
 struct EqmomSolverFace
 {
     EqmomSolverPacket forward, backward; ///< Integrated in canonical owner orientation.
+    bool operator==(const EqmomSolverFace&) const = default;
 };
 } // namespace SimpleFluid::Reacting
