@@ -34,6 +34,7 @@
 
 namespace SimpleFluid
 {
+class AcceptedStateRollback;
 
 /**
  * @brief Coordinate flow, heat, reacting_gas, and constrained planar mesh motion.
@@ -492,6 +493,13 @@ public:
     void write_free_surface_history_csv(const std::string& filename) const;
 
 private:
+    SIMPLEFLUID_SOLVERS_LOCAL void validate_surface_agreement(
+        const FreeSurfaceOptions& options, const HeadspaceModel* supplied_headspace) const;
+    SIMPLEFLUID_SOLVERS_LOCAL void preflight_planar_ale_geometry(const FreeSurfaceOptions& options);
+    SIMPLEFLUID_SOLVERS_LOCAL void validate_planar_ale_boundaries(const FreeSurfaceOptions& options) const;
+    SIMPLEFLUID_SOLVERS_LOCAL void capture_fixed_grid_state(
+        AcceptedStateRollback& rollback, typename solver_type::turbulence_model_type* turbulence);
+    SIMPLEFLUID_SOLVERS_LOCAL void advance_fixed_grid(bool transactional_physics, bool& flow_accepted);
     SIMPLEFLUID_SOLVERS_LOCAL void refresh_geometry_dependent_state();
     SIMPLEFLUID_SOLVERS_LOCAL void advance_temperature_transport(scalar_type time_step);
     struct SIMPLEFLUID_SOLVERS_LOCAL BoussWallTrial;

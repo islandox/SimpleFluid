@@ -10,14 +10,37 @@ The `MultiphysicsSolverCoupler` framework establishes the architectural boundary
 
 ## Transactional Advancement
 
-- **Atomicity:** The coupler manages advancement as a series of atomic transactions. Each `step()` operation includes transport, source evaluation, pressure correction, and field publication. If any sub-stage (e.g., linear solver convergence) fails, the coupler ensures the solver state is rolled back to the pre-step checkpoint.
-- **Checkpoint/Replay:** The coupler supports state snapshots for interval checkpoint/replay. This allows for transactional validation of multiphysics interactions without persistent alteration of the solver's history or diagnostic state until the entire step is accepted.
-- **EQMOM Corrector Snapshots:** EQMOM corrector snapshots bind schema revision 2, allocate compact moment channels per owned cell, and retain per-cell accuracy-tested source-step intervals across internal correctors of the same step, discarding them upon step acceptance or rejection.
-- **Ordering:** The advancement sequence follows a strict order:
-  1. Transport (Advection/Diffusion)
-  2. Source evaluation (Chemistry/Heat/Mass Transfer)
-  3. Pressure/Continuity Projection
-  4. Final Acceptance/Publication
+On a [fixed grid](../../src/solvers/details/coupling/Advancement.tcc), the
+controller refreshes physical inputs, solves flow, and advances turbulence.
+It runs the configured source stages on either side of temperature transport
+and records surface history after the solver finishes the step. The wall
+heat trial keeps the original boundary snapshot until heat transport ends.
+
+Enabled typed species and active SST-SAS use full fixed-grid snapshots.
+On failure the controller invalidates the pressure predictor and replays
+the saved actions in registration order. Without these snapshots, a rejected
+nonlinear flow solve restores the input models it refreshed. A later failure
+after nonlinear flow acceptance, or a failure with an active fixed-grid
+surface, marks the controller failed and requires reconstruction from an
+accepted state.
+
+For [planar ALE](../../src/solvers/details/coupling/PlanarALE.tcc), one
+`PlanarALEStep` retains the accepted snapshot across all correctors. Each
+corrector owns a fresh `TrialState`. Flow precedes gas and heat transport.
+The species-bound surface advances gas before temperature and refreshes
+species thermodynamics afterwards. The other path advances temperature
+first. EQMOM uses compact schema revision 2 moments and retains accuracy-tested
+source intervals only within this step.
+
+The [balance and commit phase](../../src/solvers/details/coupling/PlanarALEBalance.tcc)
+checks volume, energy and convergence before publication. Geometry remains
+reversible through ledger and history updates, solver completion and thermal
+participant commit. The controller accepts motion last. A rejected trial
+restores the physical snapshot and refreshes the accepted geometry caches.
+[Interval checkpoints](../../src/solvers/details/coupling/Checkpoint.tcc)
+add replay across substeps for idle, healthy planar ALE with PISO. They
+bind the participant identities and configuration while allowing the
+substep duration to change.
 
 ## Integration Constraints
 

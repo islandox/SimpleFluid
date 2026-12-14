@@ -21,8 +21,8 @@ through the solver API. See [solver phase timings](solver_timings.md) for
 | Coupling dispatch and segregated correctors | @ref SimpleFluid::FluidSolver "FluidSolver" `solve_pressure_velocity_coupling()` | `src/solvers/FluidSolver.tcc`, `src/solvers/PressureProjectionDriver.tcc` |
 | Monolithic assembly and Krylov solve | @ref SimpleFluid::CoupledPressureVelocitySolver "CoupledPressureVelocitySolver" | `src/solvers/CoupledPressureVelocitySolver.tcc` |
 | Isothermal flow and optional turbulence | @ref SimpleFluid::IncompressibleIsothermalSolver "IncompressibleIsothermalSolver" `step()` | `src/solvers/IncompressibleIsothermalSolver.tcc` |
-| Boussinesq multiphysics timestep | @ref SimpleFluid::MultiphysicsSolverCoupler "MultiphysicsSolverCoupler" `step()` (calls the referenced Boussinesq equation stages) | `src/solvers/MultiphysicsSolverCoupler.tcc` |
-| Optional-model phases | @ref SimpleFluid::MultiphysicsSolverCoupler "MultiphysicsSolverCoupler" model-update helpers | `src/solvers/MultiphysicsSolverCoupler.tcc` |
+| Boussinesq multiphysics timestep | @ref SimpleFluid::MultiphysicsSolverCoupler "MultiphysicsSolverCoupler" `step()` (calls the referenced Boussinesq equation stages) | `src/solvers/details/coupling/Advancement.tcc` |
+| Optional-model phases | @ref SimpleFluid::MultiphysicsSolverCoupler "MultiphysicsSolverCoupler" model registration and updates | `src/solvers/MultiphysicsSolverCoupler.tcc`, `src/solvers/details/coupling/Advancement.tcc` |
 | Adaptive pseudo-transient search | @ref SimpleFluid::AdaptiveSteadyStateController "AdaptiveSteadyStateController" and @ref SimpleFluid::SteadyStateFieldMonitor "SteadyStateFieldMonitor" | `src/examples/pitz_daily.cc`, `src/examples/natural_convection_shiri.cc`, `src/solvers/SteadyStateSearch.cc` |
 
 ## Important distinctions
@@ -51,7 +51,7 @@ through the solver API. See [solver phase timings](solver_timings.md) for
   require a halo exchange or change the overlap copy.
 - Planar ALE has a specialized geometry-trial and acceptance loop delegated by
   `MultiphysicsSolverCoupler::step_planar_ale()` to the private `PlanarALEStep`
-  schedule in `MultiphysicsSolverCouplerPlanarALE.tcc`. The top-level coupling diagram shows
+  schedule in `src/solvers/details/coupling/PlanarALE.tcc`. The top-level coupling diagram shows
   the dispatch boundary instead of compressing that large workflow into the
   fixed-grid multiphysics diagram.
   See [the coupling design](../architecture/multiphysics_solver_coupler.md) for
