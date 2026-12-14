@@ -18,7 +18,7 @@ through the solver API. See [solver phase timings](solver_timings.md) for
 | Diagram | API entry point | Implementation source |
 |---|---|---|
 | Shared time/pseudo-time lifecycle | @ref SimpleFluid::FluidSolver "FluidSolver" `run()` / `step()` | `src/solvers/FluidSolver.tcc` |
-| Coupling dispatch and segregated correctors | @ref SimpleFluid::FluidSolver "FluidSolver" `solve_pressure_velocity_coupling()` | `src/solvers/FluidSolver.tcc`, `src/solvers/PressureProjectionDriver.tcc` |
+| Coupling dispatch and segregated correctors | @ref SimpleFluid::FluidSolver "FluidSolver" `solve_pressure_velocity_coupling()` | `src/solvers/details/FluidPressureVelocity.tcc`, `src/solvers/PressureProjectionDriver.tcc` |
 | Monolithic assembly and Krylov solve | @ref SimpleFluid::CoupledPressureVelocitySolver "CoupledPressureVelocitySolver" | `src/solvers/CoupledPressureVelocitySolver.tcc` |
 | Isothermal flow and optional turbulence | @ref SimpleFluid::IncompressibleIsothermalSolver "IncompressibleIsothermalSolver" `step()` | `src/solvers/IncompressibleIsothermalSolver.tcc` |
 | Boussinesq multiphysics timestep | @ref SimpleFluid::MultiphysicsSolverCoupler "MultiphysicsSolverCoupler" `step()` (calls the referenced Boussinesq equation stages) | `src/solvers/details/coupling/Advancement.tcc` |
@@ -27,6 +27,11 @@ through the solver API. See [solver phase timings](solver_timings.md) for
 
 ## Important distinctions
 
+- The [fluid solver provider](../../src/solvers/explicit_instantiation/FluidSolver.cc)
+  includes lifecycle, pressure–velocity and diagnostics implementations
+  directly for the default Tpetra pack. Generic `assemble_equation` depends
+  on the caller's field type. Include `solvers/AssembledEquation.hh` to get
+  the cell-term visitor and boundary assembly for that field.
 - `FluidSolver::run()` owns the requested step loop. `step()` does not write
   files or perform external coupling; progress output is limited to overloads
   that receive a `ProgressStream`.
@@ -46,6 +51,10 @@ through the solver API. See [solver phase timings](solver_timings.md) for
 - The steady-state field monitor checks every reduced squared sum and
   normalized rate before combining turbulence fields. A rejected observation
   leaves the previous successful sample available for the next comparison.
+- [Flow diagnostics](../../src/solvers/FluidSolverDiagnostics.tcc) reconstruct
+  face fluxes using a separate workspace. They report stored and reconstructed
+  continuity against the same target and agree on a global patch list before
+  reducing boundary fluxes.
 - Solution VTU output reads pressure, velocity and other scalar cell data
   directly from owned storage. Writing after an owned-only update does not
   require a halo exchange or change the overlap copy.
