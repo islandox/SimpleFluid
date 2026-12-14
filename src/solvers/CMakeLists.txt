@@ -23,6 +23,13 @@ set(SIMPLEFLUID_SOLVER_SOURCES
     details/LowMachEqmomRestart.cc
     LowMachQbmmInitialization.cc
     ReactingMixtureCoupler.cc
+    details/ReactingMixtureController.cc
+    details/ReactingMixtureTransactions.cc
+    details/ReactingMixtureSources.cc
+    details/ReactingMixtureChemistry.cc
+    details/ReactingMixtureInterphase.cc
+    details/ReactingMixtureQbmmStep.cc
+    details/ReactingMixtureQbmmSubcycling.cc
     details/ReactingEqmomSources.cc
     details/LowMachFaceTransportAdapter.cc
     details/LowMachEqmomState.cc

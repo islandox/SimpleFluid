@@ -177,11 +177,20 @@ commit requires collective agreement on that ID before staging an attached
 participant. Fixed-grid checkpoint restore requires agreement on the saved
 generation, time, revision, and thermodynamic pressure.
 
-The solver manages chemistry and source terms through a structured `CoupledReactionContext`:
+The [reacting controller](../../src/solvers/details/ReactingMixtureController.cc)
+retains shared ownership of the flow solver. It validates the phase and
+provider bindings, agrees on the configuration across ranks, and constructs
+the face and motion stages before acquiring the exclusive controller lease.
 
-1. **Sequence:** Transport $\rightarrow$ Chemistry/Source evaluation $\rightarrow$ Thermodynamic/Pressure Correction $\rightarrow$ Final Acceptance.
-2. **Source Stage:** The controller invokes reaction kernels with pre-transported composition and energy.
-3. **Source Consistency:** Source evaluation is fenced and decoupled from the linear solver to ensure determinism. Gross events (birth/death/transfer) are managed as atomic extensive packets to prevent rounding errors from eroding inventory budgets.
+Each [preview](../../src/solvers/details/ReactingMixtureTransactions.cc)
+owns its source receipt and any retained substep schedules. The
+[source engine](../../src/solvers/details/ReactingMixtureSources.cc) evaluates
+chemistry on transported stock, composes the configured population and
+interphase events, and validates face receipts. A corrector can update its
+own source receipt without changing a previously returned trial. Commit
+checks the selected trial and publishes the prepared participant states
+after flow acceptance. Checkpoint replay uses saved inventories and
+diagnostics without invoking the source laws again.
 
 For detailed information on these components, see:
 - **Chemical Species Ownership:** [reacting_species_contract.md](reacting_species_contract.md)
