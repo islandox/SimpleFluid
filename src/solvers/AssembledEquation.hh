@@ -115,4 +115,4 @@ assemble_equation(const Equation<Field, Pack>& equation, LinearSolverOptions opt
 
 } // namespace SimpleFluid
 
-#include "solvers/AssembledEquation.tcc"
+#include "solvers/AssembledEquation.ipp"
