@@ -1,10 +1,14 @@
-#pragma once
+/** @file ReactingGasTransportScalar.tcc
+ * @brief Single-column transport, inventory validation and residual repair.
+ */
 
 #include "solvers/ReactingGasTransportDriver.hh"
 
 #include "FVM/TransportSystemFactory.hh"
 
+#include <algorithm>
 #include <chrono>
+#include <cmath>
 #include <iomanip>
 #include <limits>
 #include <sstream>

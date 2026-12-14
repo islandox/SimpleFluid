@@ -13,6 +13,7 @@ set(SIMPLEFLUID_EQUATION_SOURCES
     explicit_instantiation/ScalarSourceDecayTransport.cc
     explicit_instantiation/PrescribedHeatSource.cc
     explicit_instantiation/ScalarVoidFractionModel.cc
+    details/ReactingSpeciesArithmetic.cc
     explicit_instantiation/ReactingGasModel.cc
     explicit_instantiation/BoussinesqMomentumEquation.cc
     explicit_instantiation/IncompressibleMomentumEquation.cc

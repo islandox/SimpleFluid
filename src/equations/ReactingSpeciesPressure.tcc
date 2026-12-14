@@ -1,9 +1,15 @@
-/** @file ReactingSpeciesPressure.ipp
- * @brief Pure current-inventory candidate EOS checks and liquid-volume query.
+/** @file ReactingSpeciesPressure.tcc
+ * @brief Pressure validation and EOS diagnostics for species fields.
  */
-#pragma once
+#include "equations/details/ReactingSpeciesArithmetic.hh"
 
-#include "geometry/MeshConcepts.hh"
+#include "equations/BoussinesqEqmomOptions.hh"
+
+#include <algorithm>
+#include <cmath>
+#include <limits>
+#include <stdexcept>
+#include <utility>
 
 namespace SimpleFluid
 {

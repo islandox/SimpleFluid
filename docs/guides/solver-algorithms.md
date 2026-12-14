@@ -143,6 +143,32 @@ Acceptance refreshes the closure on the candidate pair and publishes wall
 data together with the fields. The SAS record comes from the pre-transport
 evaluation. Steady diagnostics use a separate model and workspaces.
 
+## Reacting species advancement
+
+The [model provider](../../src/equations/explicit_instantiation/ReactingGasModel.cc)
+owns the species fields, explicit population transport, source evaluation,
+acceptance and history. The
+[transport provider](../../src/solvers/explicit_instantiation/ReactingGasTransportDriver.cc)
+instantiates the driver and the model's transport-dependent
+`advance_species_fields` for `DefaultTpetraTypes` with `MeshHandle`. A custom
+provider needs the corresponding direct implementation includes, both
+instantiations and the private `ReactingSpeciesArithmetic.cc` definitions
+in the same library.
+
+`ReactingSpeciesAdvance.tcc` takes a snapshot before acquiring the mesh
+execution lease. One `SpeciesAdvanceState` carries predecessor inventories,
+escape and face receipts, candidate fields and source jobs through the step.
+The driver retains linear solve workspaces across calls. A batched group
+checks inventory balances and corrects eligible columns before unpacking.
+Explicit population transport uses the same limited trace for count and
+all carried species, returning the entire packet if it cannot be represented.
+
+Prepared EQMOM workers evaluate cell-local trials. The owner processes
+results in cell order and agrees on failures before continuing. The model
+checks closure before committing the interval and swaps prepared schedules
+only after that commit. An exception restores the snapshot. See the
+[species inventory contract](../architecture/reacting_species_surface.md#accepted-events-and-inventory-ownership).
+
 ## Corrected pressure projection
 
 `PressureProjectionEquation` supplies the pressure boundaries, continuity
