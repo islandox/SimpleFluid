@@ -124,6 +124,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::ALEGeometryCertificate
     std::uint64_t logical_geometry = 0;
     std::uint64_t old_geometry_epoch = 0, new_geometry_epoch = 0;
     double target_surface = 0, time_step = 0;
+    std::optional<MeshMotionDiagnostics> checkpoint_diagnostics;
     std::vector<double> old_volumes, new_volumes, swept_flux;
     std::vector<Pack::global_ordinal_type> cell_ids, face_ids, cell_geometry_ids, face_geometry_ids;
 
@@ -146,7 +147,6 @@ struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::QbmmPublication
 
 struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::PlanarMotionFrame
 {
-    std::uint64_t epoch;
     bool preserve = false;
     std::vector<double> old_volumes, new_volumes, swept_rates;
     MeshMotionDiagnostics diagnostics;
