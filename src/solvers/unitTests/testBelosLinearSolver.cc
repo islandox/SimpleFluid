@@ -2203,6 +2203,102 @@ TEST(BelosLinearSolverTest, GaussSeidelAppliesSelectedSweep)
     }
 }
 
+TEST(BelosLinearSolverTest, IncompleteFactorizationsApplyToNoncontiguousColumns)
+{
+    using Access = SimpleFluid::detail::BelosLinearSolverTestAccess<Pack>;
+    // Both incomplete factorizations are exact for this nonsymmetric tridiagonal block.
+    constexpr std::array<std::array<double, 3>, 3> entries{{{4., -1., 0.}, {-2., 5., -1.}, {0., -3., 6.}}};
+    const auto matrix = block_matrix(entries);
+    const auto map = matrix->getRowMap();
+    const auto comm = map->getComm();
+    const auto first_padding =
+        static_cast<Pack::global_ordinal_type>(map->getGlobalNumElements()) + 2 * comm->getRank();
+    Teuchos::Array<Pack::global_ordinal_type> padded_ids{first_padding};
+    for (std::size_t row = 0; row < entries.size(); ++row)
+        padded_ids.push_back(map->getGlobalElement(row));
+    padded_ids.push_back(first_padding + 1);
+    const auto padded_map = Teuchos::rcp(
+        new Pack::map_type(Teuchos::OrdinalTraits<Tpetra::global_size_t>::invalid(), padded_ids(), 0, comm));
+    constexpr std::size_t total_columns = 5;
+    constexpr double sentinel = -77.;
+    const Teuchos::Array<std::size_t> contiguous{0, 1};
+    const Teuchos::Array<std::size_t> strided_input{4, 1}, strided_output{3, 0};
+
+    struct ApplyCase
+    {
+        bool pack_input, pack_output;
+        Teuchos::ETransp mode;
+        double alpha, beta;
+    };
+    constexpr std::array cases{ApplyCase{true, false, Teuchos::NO_TRANS, 1., 0.},
+        ApplyCase{false, true, Teuchos::NO_TRANS, 1., 0.}, ApplyCase{true, true, Teuchos::TRANS, -2., .5},
+        ApplyCase{true, true, Teuchos::NO_TRANS, 0., 0.}};
+
+    Pack::vector_type rhs(map), solution(map);
+    rhs.putScalar(1.);
+    for (const auto kind : {SimpleFluid::LinearPreconditioner::ILU0, SimpleFluid::LinearPreconditioner::ILUT})
+    {
+        SCOPED_TRACE(SimpleFluid::to_string(kind));
+        SimpleFluid::BelosLinearSolver<Pack> solver;
+        SimpleFluid::LinearSolverOptions options;
+        options.backend = SimpleFluid::LinearSolverBackend::Gmres;
+        options.preconditioner = kind;
+        ASSERT_TRUE(solver.solve_from_zero_with_statistics(matrix, rhs, solution, options).converged);
+        const auto inverse = Access::preconditioner(solver);
+        ASSERT_FALSE(inverse.is_null());
+
+        for (const auto& test : cases)
+        {
+            SCOPED_TRACE(::testing::Message() << test.pack_input << ',' << test.pack_output << ',' << test.mode);
+            const auto& input_columns = test.pack_input ? strided_input : contiguous;
+            const auto& output_columns = test.pack_output ? strided_output : contiguous;
+            Pack::multi_vector_type input_storage(map, total_columns), output_storage(padded_map, total_columns);
+            input_storage.putScalar(sentinel);
+            output_storage.putScalar(sentinel);
+            const auto answer = [&](std::size_t row, std::size_t column)
+            { return 1. + comm->getRank() + static_cast<double>(row) * (column == 0 ? -.25 : 2.); };
+            const auto initial_output = [](std::size_t row, std::size_t column)
+            { return 3. + static_cast<double>(row) + 7. * column; };
+
+            for (std::size_t column = 0; column < 2; ++column)
+                for (std::size_t row = 0; row < entries.size(); ++row)
+                {
+                    double b = 0.;
+                    for (std::size_t j = 0; j < entries.size(); ++j)
+                        b += (test.mode == Teuchos::NO_TRANS ? entries[row][j] : entries[j][row]) * answer(j, column);
+                    input_storage.replaceLocalValue(row, input_columns[column], b);
+                    output_storage.replaceLocalValue(row + 1, output_columns[column],
+                        test.beta == 0. ? std::numeric_limits<double>::quiet_NaN() : initial_output(row, column));
+                }
+            const auto input = input_storage.subView(input_columns());
+            const auto owned_rows = output_storage.offsetViewNonConst(map, 1);
+            const auto output = owned_rows->subViewNonConst(output_columns());
+            ASSERT_EQ(input->isConstantStride(), !test.pack_input);
+            ASSERT_EQ(output->isConstantStride(), !test.pack_output);
+            ASSERT_NO_THROW(inverse->apply(*input, *output, test.mode, test.alpha, test.beta));
+
+            for (std::size_t column = 0; column < 2; ++column)
+            {
+                const auto values = output->getData(column);
+                for (std::size_t row = 0; row < entries.size(); ++row)
+                {
+                    const double expected = test.alpha * answer(row, column) + test.beta * initial_output(row, column);
+                    EXPECT_NEAR(values[row], expected, 1.e-13 * std::max(1., std::abs(expected)));
+                }
+            }
+            for (std::size_t column = 0; column < total_columns; ++column)
+            {
+                const auto values = output_storage.getData(column);
+                EXPECT_DOUBLE_EQ(values[0], sentinel);
+                EXPECT_DOUBLE_EQ(values[entries.size() + 1], sentinel);
+                if (column != output_columns[0] && column != output_columns[1])
+                    for (std::size_t row = 0; row < entries.size(); ++row)
+                        EXPECT_DOUBLE_EQ(values[row + 1], sentinel);
+            }
+        }
+    }
+}
+
 /** @brief Explicitly nonsymmetric inverse choices cannot be used with CG. */
 TEST(BelosLinearSolverTest, CGRejectsNonsymmetricPreconditioners)
 {

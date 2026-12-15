@@ -9,12 +9,59 @@
 #include <Teuchos_ParameterList.hpp>
 #include <Teuchos_RCP.hpp>
 
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <utility>
 
 namespace SimpleFluid
 {
+namespace
+{
+
+// Ifpack2's local triangular solves require constant-stride operands. Belos
+// can pass noncontiguous column views after deflating converged right-hand sides.
+template<TpetraTypePack Pack> class Ifpack2TriangularSolveOperator final : public Pack::operator_type
+{
+public:
+    using operator_type = typename Pack::operator_type;
+    using map_type = typename Pack::map_type;
+    using multi_vector_type = typename Pack::multi_vector_type;
+    using scalar_type = typename Pack::scalar_type;
+
+    explicit Ifpack2TriangularSolveOperator(Teuchos::RCP<const operator_type> target) : d_target(std::move(target)) {}
+
+    Teuchos::RCP<const map_type> getDomainMap() const override { return d_target->getDomainMap(); }
+    Teuchos::RCP<const map_type> getRangeMap() const override { return d_target->getRangeMap(); }
+    bool hasTransposeApply() const override { return d_target->hasTransposeApply(); }
+
+    void apply(const multi_vector_type& input, multi_vector_type& output, Teuchos::ETransp mode, scalar_type alpha,
+        scalar_type beta) const override
+    {
+        if (input.isConstantStride() && output.isConstantStride())
+            return d_target->apply(input, output, mode, alpha, beta);
+
+        std::optional<multi_vector_type> packed_input, packed_output;
+        if (!input.isConstantStride())
+            packed_input.emplace(input, Teuchos::Copy);
+        if (!output.isConstantStride())
+        {
+            packed_output.emplace(output.getMap(), output.getNumVectors(), false);
+            if (beta != scalar_type{})
+                packed_output->assign(output);
+        }
+
+        d_target->apply(
+            packed_input ? *packed_input : input, packed_output ? *packed_output : output, mode, alpha, beta);
+        if (packed_output)
+            output.assign(*packed_output);
+    }
+
+private:
+    Teuchos::RCP<const operator_type> d_target;
+};
+
+} // namespace
 
 /**
  * @brief Build, reuse, or remove the configured right preconditioner.
@@ -179,6 +226,8 @@ BelosLinearSolver<Pack>::create_ifpack2_preconditioner(const Teuchos::RCP<const 
     preconditioner->setParameters(parameters);
     preconditioner->initialize();
     preconditioner->compute();
+    if (factory_name == "RILUK" || factory_name == "ILUT")
+        return Teuchos::rcp(new Ifpack2TriangularSolveOperator<Pack>(preconditioner));
     return Teuchos::rcp_implicit_cast<const operator_type>(preconditioner);
 }
 

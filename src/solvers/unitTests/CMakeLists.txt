@@ -815,6 +815,14 @@ simplefluid_add_mpi_test(
     TIMEOUT 120)
 
 simplefluid_add_mpi_test(
+    NAME BelosIncompleteFactors_2procs
+    TARGET testBelosLinearSolver
+    PROCS 2
+    ARGS "--gtest_filter=BelosLinearSolverTest.IncompleteFactorizationsApplyToNoncontiguousColumns"
+    LABELS "mpi;linear_solver;preconditioner;multi_rhs"
+    TIMEOUT 60)
+
+simplefluid_add_mpi_test(
     NAME BelosAccurateResidual_2procs
     TARGET testBelosLinearSolver
     PROCS 2
