@@ -230,8 +230,14 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_capability(const Flow::Options& o
                 if (axial_kinetic || moving)
                     qbmm_explicit_detail::validate_cylindrical_base(native);
             }
+            else if constexpr (std::is_same_v<Native, Flow::Mesh::MultiRegion>)
+            {
+                // Moving geometry passed this check before the explicit transport selection.
+                require(moving || low_mach_detail::closed_affine_composite(native),
+                    "Explicit QBMM requires closed conforming rectilinear or extruded composite regions.");
+            }
             else
-                require(false, "Explicit QBMM requires a supported native orthogonal mesh.");
+                require(false, "Explicit QBMM requires a supported native or conforming composite mesh.");
         });
     if (axial_kinetic)
     {
