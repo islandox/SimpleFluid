@@ -1,4 +1,6 @@
-/** Physical wall momentum and swept-cap traction on native orthogonal meshes. */
+/** Physical wall momentum and swept-cap traction on native meshes. */
+#include "geometry/AnnularSemiStructuredMeshFactory.hh"
+#include "geometry/mesh/MultiRegionMesh.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
@@ -7,6 +9,7 @@
 #include <Teuchos_CommHelpers.hpp>
 #include <Teuchos_DefaultComm.hpp>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <gtest/gtest.h>
@@ -344,6 +347,120 @@ TEST_F(LowMachViscousWallALE, HydrostaticRest)
         EXPECT_EQ(flow->volume_flux().owned_value(face), 0.);
 }
 
+TEST_F(LowMachViscousWallALE, OrthogonalCompositeLaplacianNeedsNoDeferredCorrector)
+{
+    using Composite = Flow::Mesh::MultiRegion;
+    auto geometry = std::make_shared<Composite>(
+        std::vector<Composite::Region>{Meshes::cartesian_region("box", {{{0., 1.}, {0., 1.}, {0., 1.}}})},
+        std::vector<Composite::Interface>{}, Meshes::InterfaceTolerance{},
+        Composite::BoundaryNamePolicy::MergeMatchingNames);
+    auto mesh = std::make_shared<Flow::Mesh>(geometry, Flow::Mesh::DistributionOptions{.allow_empty_partitions = true});
+    auto options = physical();
+    constexpr double speed = .2, dt = .02;
+    options.wall_momentum.patches["zmax"] = {Condition::PrescribedTangentialWall, {speed, 0., 0.}};
+    options.wall_momentum.stress = Stress::LaplacianOnly;
+    options.maximum_correctors = 1;
+    const Gas gas;
+    Flow flow(mesh, {gas.eos}, options);
+    flow.initialize(gas.state(*mesh, options));
+    const auto trial = flow.preview(dt);
+    const double mass = pressure * molar_mass / (gas_constant * temperature);
+    // Six unit-area Dirichlet walls at distance 1/2, with only the top moving.
+    const double u = 2. * viscosity * speed / (mass / dt + 12. * viscosity);
+    for (const auto& cell : trial.state().cells)
+        EXPECT_NEAR(cell.velocity.x, u, 1.e-12 * u);
+    EXPECT_EQ(trial.diagnostics().correctors, 1);
+    EXPECT_NEAR(trial.diagnostics().wall_viscous_impulse.x, mass * u, 1.e-12 * mass * u);
+    EXPECT_EQ(reduce(*mesh, mesh->num_owned_cells() == 0), ranks() - 1);
+}
+
+TEST_F(LowMachViscousWallALE, CompositeSkewRotationClosesViscousStressAndWallWork)
+{
+    using Prism = Flow::Mesh::SemiStructured;
+    using Composite = Flow::Mesh::MultiRegion;
+    const std::array<Vector, 4> corners{{{-.625, 0., 0.}, {-.375, -.5, 0.}, {.625, 0., 0.}, {.375, .5, 0.}}};
+    const auto prism = [&](size_t first, size_t middle, size_t last, const Arr<Prism::BoundaryEdge>& boundary_edges)
+    {
+        return std::make_shared<Prism>(Arr<Vector>{corners[first], corners[middle], corners[last]},
+            Arr<Arr<unsigned>>{{0, 1, 2}}, ArrReal{0., 1.}, boundary_edges);
+    };
+    const auto first = prism(0, 1, 2, {{0, 1, "wall0"}, {1, 2, "wall1"}, {2, 0, "diagonal"}});
+    const auto second = prism(2, 3, 0, {{0, 1, "wall2"}, {1, 2, "wall3"}, {2, 0, "diagonal"}});
+    const auto diagonal = [](const Prism& region) -> std::pair<int, uint64_t>
+    {
+        for (size_t f = 0; f < region.num_faces(); ++f)
+        {
+            const int batch = region.boundary_id(region.face_id(f));
+            if (region.boundary_batch_name(batch) == "diagonal")
+                return {batch, f};
+        }
+        throw std::logic_error("Rotated prism fixture has no diagonal wall.");
+    };
+    const auto [first_batch, first_face] = diagonal(*first);
+    const auto [second_batch, second_face] = diagonal(*second);
+    auto geometry = std::make_shared<Composite>(
+        std::vector<Composite::Region>{Meshes::native_region("first", first), Meshes::native_region("second", second)},
+        std::vector<Composite::Interface>{
+            Meshes::ExplicitConformingInterface{0, 1, first_batch, second_batch, {{first_face, second_face}}}},
+        Meshes::InterfaceTolerance{}, Composite::BoundaryNamePolicy::MergeMatchingNames);
+    auto mesh = std::make_shared<Flow::Mesh>(geometry, Flow::Mesh::DistributionOptions{.allow_empty_partitions = true});
+
+    double skew_interior = 0., partition_faces = 0., skew_walls = 0.;
+    for (size_t f = 0; f < mesh->num_owned_faces(); ++f)
+    {
+        const LO face = static_cast<LO>(f);
+        const LO owner = mesh->owner_cell(face);
+        const bool exterior = mesh->is_geometry_exterior_face(face);
+        const auto displacement =
+            exterior ? mesh->face_centroid(face) - mesh->cell_centroid(owner) : mesh->cell_center_vector(face, owner);
+        const auto normal = mesh->face_normal_outward(face, owner);
+        const bool skew = (displacement - normal * normal.dot(displacement)).norm() > .01;
+        if (exterior)
+            skew_walls += skew;
+        else
+        {
+            skew_interior += skew;
+            partition_faces += !mesh->is_owned_cell(mesh->neighbor_cell(face));
+        }
+    }
+    EXPECT_EQ(reduce(*mesh, skew_interior), 1.);
+    EXPECT_GT(reduce(*mesh, skew_walls), 0.);
+    EXPECT_EQ(reduce(*mesh, partition_faces), ranks() > 1 ? 1. : 0.);
+    EXPECT_EQ(reduce(*mesh, mesh->num_owned_cells() == 0), std::max(0, ranks() - 2));
+
+    constexpr double omega = .5, dt = .125, volume = .625;
+    const auto rotation = [](Vector x) -> Vector { return {-omega * x.y, omega * x.x, 0.}; };
+    auto options = physical();
+    options.wall_momentum.patches.clear();
+    for (size_t i = 0; i < corners.size(); ++i)
+        options.wall_momentum.patches["wall" + std::to_string(i)] = {
+            Condition::PrescribedTangentialWall, rotation((corners[i] + corners[(i + 1) % corners.size()]) * .5)};
+    for (const auto* cap : {"zmin", "zmax"})
+        options.wall_momentum.patches[cap] = {Condition::Slip, {}};
+    const Gas gas;
+    const auto initial = gas.state(*mesh, options, 0., rotation);
+
+    // Rotation is tangent to every edge at its midpoint, including the diagonal through the
+    // center. The exact Laplacian traction is mu * grad(u) * area_vector. Its resultant is
+    // zero and its power is 2 * mu * omega^2 * volume by the divergence theorem.
+    const double laplacian_work = 2. * viscosity * omega * omega * volume * dt;
+    for (const auto stress : {Stress::FullNewtonianDeviatoric, Stress::LaplacianOnly})
+    {
+        SCOPED_TRACE(static_cast<int>(stress));
+        options.wall_momentum.stress = stress;
+        Flow flow(mesh, {gas.eos}, options);
+        flow.initialize(initial);
+        const auto before = flow.state();
+        const auto trial = flow.preview(dt);
+        for (size_t c = 0; c < before.cells.size(); ++c)
+            EXPECT_LT((trial.state().cells[c].velocity - before.cells[c].velocity).norm(), 1e-11 * omega);
+        const double expected_work = stress == Stress::LaplacianOnly ? laplacian_work : 0.;
+        EXPECT_NEAR(trial.diagnostics().moving_wall_viscous_work_J, expected_work, 1e-10 * laplacian_work);
+        EXPECT_LT(trial.diagnostics().wall_viscous_impulse.norm(), 1e-10 * laplacian_work / omega);
+        check_momentum(*mesh, before, trial, 1e-10 * laplacian_work / omega);
+    }
+}
+
 TEST_F(LowMachViscousWallALE, ExpandingAndCompressingCap)
 {
     constexpr double dt = .05;
@@ -405,6 +522,109 @@ TEST_F(LowMachViscousWallALE, ExpandingAndCompressingCap)
         const double p = pressure / (height + gas_constant / cv * (height - 1.));
         EXPECT_NEAR(trial.diagnostics().pressure_work, -p * (height - 1.), 1e-7);
     }
+}
+
+void check_moving_annular_cap(const AnnularSemiStructuredMeshFactory::Options& geometry)
+{
+    using Factory = AnnularSemiStructuredMeshFactory;
+    constexpr double dt = 2e-4, displacement = 1e-6, lid_speed = .03, annular_mu = .004;
+    const Gas gas(false, false, annular_mu);
+    for (const double sign : {-1., 1.})
+    {
+        SCOPED_TRACE(sign);
+        const auto annulus = Factory(geometry).build();
+        EXPECT_GT(annulus.counts.corner_cells, 0u);
+        EXPECT_GT(annulus.counts.prism_cells, 0u);
+        const auto mesh =
+            std::make_shared<Flow::Mesh>(annulus.mesh, Flow::Mesh::DistributionOptions{.allow_empty_partitions = true});
+        auto options = physical();
+        options.wall_momentum.patches = {{"rmin", {}}, {"rmax", {}}, {"zmin", {}},
+            {"zmax", {Condition::MovingCapNoSlip, {sign * lid_speed, 0., 0.}}}};
+        const auto epoch = mesh->geometry_epoch();
+        bool fail = false, observed_staged = false;
+        options.mixture_dynamic_viscosity = [&](auto, auto)
+        {
+            if (fail && mesh->geometry_epoch() != epoch)
+            {
+                observed_staged = true;
+                if (mesh->owned_cell_map()->getComm()->getRank() == 0)
+                    throw std::runtime_error("Viscosity fault on staged annular geometry.");
+            }
+            return annular_mu;
+        };
+        Flow flow(mesh, {gas.eos}, options);
+        flow.initialize(gas.state(*mesh, options));
+        Flow::PlanarMotion motion(mesh);
+        const auto before = flow.state();
+        const double height = geometry.top + sign * displacement;
+        const auto reference = flow.preview_ale(dt, motion, height);
+        const auto& diagnostics = reference.diagnostics();
+        EXPECT_GT(sign * diagnostics.wall_viscous_impulse.x, 0.);
+        EXPECT_GT(diagnostics.moving_wall_viscous_work_J, 0.);
+        EXPECT_LT(sign * diagnostics.pressure_work, 0.);
+        EXPECT_NEAR(diagnostics.mass_error, 0., 1e-13 * annulus.cross_section_area);
+        EXPECT_NEAR(diagnostics.internal_energy_error, 0., 1e-9);
+        check_momentum(*mesh, before, reference, 2e-10 * pressure * annulus.cross_section_area * dt);
+        EXPECT_EQ(mesh->geometry_epoch(), epoch);
+        EXPECT_EQ(motion.snapshot().surface_elevation(), geometry.top);
+
+        fail = true;
+        EXPECT_THROW((void) flow.preview_ale(dt, motion, height), std::exception);
+        EXPECT_GT(reduce(*mesh, observed_staged), 0.);
+        EXPECT_EQ(mesh->geometry_epoch(), epoch);
+        EXPECT_FALSE(motion.has_active_trial());
+        EXPECT_EQ(motion.snapshot().surface_elevation(), geometry.top);
+        check_equal(flow.state(), before);
+        for (const auto face : flow.volume_flux().owned_face_ids())
+            EXPECT_EQ(flow.volume_flux().owned_value(face), 0.);
+
+        fail = false;
+        const auto retry = flow.preview_ale(dt, motion, height);
+        check_equal(retry.state(), reference.state());
+        EXPECT_TRUE(std::ranges::equal(retry.owned_volume_flux(), reference.owned_volume_flux()));
+        EXPECT_EQ(retry.diagnostics().wall_viscous_impulse, diagnostics.wall_viscous_impulse);
+        EXPECT_EQ(retry.diagnostics().moving_wall_viscous_work_J, diagnostics.moving_wall_viscous_work_J);
+        flow.commit_ale(retry, motion);
+        double swept_cap_volume = 0.;
+        for (const auto face : flow.volume_flux().owned_face_ids())
+            if (mesh->is_geometry_exterior_face(face))
+            {
+                const double swept = motion.face_mesh_fluxes()[face];
+                EXPECT_EQ(flow.volume_flux().owned_value(face), swept);
+                if (mesh->boundary_batch_name(mesh->boundary_id(face)) == "zmax")
+                    swept_cap_volume += dt * swept;
+                else
+                    EXPECT_EQ(swept, 0.);
+            }
+        const double expected_sweep = annulus.cross_section_area * (height - geometry.top);
+        EXPECT_NEAR(reduce(*mesh, swept_cap_volume), expected_sweep, 1e-10 * std::abs(expected_sweep));
+    }
+}
+
+TEST_F(LowMachViscousWallALE, CompactMiteredCapRetainsSignedWallPowerAndRollsBack)
+{
+    check_moving_annular_cap({.inner_radius = .04,
+        .outer_radius = .25,
+        .bottom = 0.,
+        .top = .5,
+        .xy_spacing = .14,
+        .z_spacing = .2,
+        .wall_layers = 2,
+        .first_layer_height = .025,
+        .growth_ratio = 1.25});
+}
+
+TEST_F(LowMachViscousWallALE, MovingAnnularCapRetainsSignedWallPowerAndRollsBack)
+{
+    check_moving_annular_cap({.inner_radius = .04,
+        .outer_radius = .09,
+        .bottom = .2,
+        .top = .25,
+        .xy_spacing = .01,
+        .z_spacing = .01,
+        .wall_layers = 3,
+        .first_layer_height = .002,
+        .growth_ratio = 1.5});
 }
 
 TEST_F(LowMachViscousWallALE, LateViscosityFailureRollsBack)

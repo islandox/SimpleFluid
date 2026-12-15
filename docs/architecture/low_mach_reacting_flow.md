@@ -149,11 +149,15 @@ diffusion contacts remain separate from the molecular heat law.
 ## Physical Wall Momentum
 
 `Options::wall_momentum` selects the default `LegacyInviscidSlip` or
-`PhysicalViscousWalls` on orthogonal native grids. The physical policy requires
+`PhysicalViscousWalls` on orthogonal native grids and admitted affine-Z composites. The physical policy requires
 a named condition on each exterior patch and supports nonnegative mixture
 viscosity during prescribed closed planar motion. It uses componentwise
 implicit diffusion and a conservative lagged cross-stress by default.
 `ViscousStressForm::LaplacianOnly` selects componentwise diffusion alone.
+On skew composites, both stress forms include the current iterate's
+tangential correction. A single owner-oriented traction supplies the
+momentum force and wall ledger. The corrected traction defect and
+velocity change must both converge.
 Stationary no-slip sidewalls retain zero material velocity during axial mesh
 stretching. Moving no-slip caps use the certified swept normal velocity and
 retain the pressure law $\phi_c^{\mathrm{abs}} = w_f$.

@@ -80,7 +80,8 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance(const 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
 LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance_with_boundary_viscosity(
     const equation_type& equation, const StepInputs& input, velocity_field_type& velocity,
-    const LinearSolverOptions& linear, const FVM::MeshBoundaryCache<Pack, MeshType>* boundary_dynamic_viscosity)
+    const LinearSolverOptions& linear, const FVM::MeshBoundaryCache<Pack, MeshType>* boundary_dynamic_viscosity,
+    bool diffusion_correction_in_force)
 {
     using scalar_type = typename Pack::scalar_type;
     using local_ordinal_type = typename Pack::local_ordinal_type;
@@ -91,6 +92,9 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance_with_b
         {
             if (&equation.mesh() != d_mesh.get())
                 throw std::invalid_argument("Variable-density momentum driver and equation meshes must match.");
+            if (diffusion_correction_in_force && input.treatment != FVM::NonOrthogonalTreatment::Explicit)
+                throw std::invalid_argument(
+                    "A caller-supplied momentum diffusion correction requires Explicit treatment.");
             EquationValidation::require_mesh_match(*d_mesh, velocity, "VariableDensityMomentumDriver");
             BelosLinearSolver<Pack>::validate_options(linear);
         });
@@ -112,6 +116,10 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance_with_b
     {
         auto component = equation.close_component(axis, input, d_scratch);
         component.boundary.coefficients = boundary_dynamic_viscosity;
+        // Weighted scalar assembly collectively checks lagged-field presence. Explicit treatment
+        // with an absent lagged field retains only the two-point diffusion in the matrix.
+        if (diffusion_correction_in_force)
+            component.options.correction.lagged_field = nullptr;
         d_component.owned_data().update(scalar_type{1}, component.terms.history.old_values.owned_data(), scalar_type{});
         // Component boundary types and diffusivity can change stencil columns. Assemble a fresh graph
         // for each axis and retain RHS storage and compatible Krylov workspace across solves.

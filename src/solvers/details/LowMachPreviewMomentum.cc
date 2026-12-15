@@ -481,9 +481,9 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::momentum_force(const 
     }
     if (wall_momentum)
     {
-        const auto cross_force = wall_momentum->cross_force(cell);
+        const auto explicit_force = wall_momentum->explicit_force(cell);
         for (size_t axis = 0; axis < impulse.size(); ++axis)
-            add_product(impulse[axis], cross_force.component(axis), dt);
+            add_product(impulse[axis], explicit_force.component(axis), dt);
     }
     if (vented && vented->escape_eqmom)
         for (const auto face : mesh.faces(cell))
@@ -529,7 +529,7 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::solve_momentum(Moment
     const auto* wall_molecular_mu =
         wall_momentum && d->turbulence ? d->turbulence->resolved_wall_molecular_viscosity() : nullptr;
     if (wall_momentum)
-        wall_momentum->prepare_cross_stress(d->u, d->mu, d->gradient_cache, wall_molecular_mu);
+        wall_momentum->prepare_explicit_traction(d->u, d->mu, d->gradient_cache, wall_molecular_mu);
     result.momentum_linear = d->momentum_driver.advance_with_boundary_viscosity(d->momentum,
         {.old_velocity = d->old_u,
             .old_density = d->old_rho,
@@ -541,12 +541,12 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::solve_momentum(Moment
             .boundary = wall_momentum ? wall_momentum->boundary() : decltype(d->momentum)::boundary_type{},
             .boundary_value =
                 wall_momentum ? wall_momentum->boundary_value() : decltype(d->momentum)::boundary_value_type{},
-            // The physical path certifies orthogonality. Avoid adding even roundoff-sized
-            // implicit non-orthogonal stencil entries to the two-point wall operator.
+            // Physical walls use the two-point matrix. WallMomentum supplies the canonical
+            // deferred correction for composite faces together with the cross stress.
             .treatment = physical_walls ? FVM::NonOrthogonalTreatment::Explicit : FVM::NonOrthogonalTreatment::Implicit,
             .ale = ale,
             .bidirectional_mass_flux = momentum.bidirectional ? &*momentum.bidirectional : nullptr},
-        d->u, d->options.linear, wall_molecular_mu);
+        d->u, d->options.linear, wall_molecular_mu, wall_momentum && wall_momentum->has_deferred_diffusion());
     if (wall_momentum)
         wall_ledger = wall_momentum->wall_ledger(d->u, d->mu, dt, wall_molecular_mu);
 

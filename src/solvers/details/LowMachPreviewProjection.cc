@@ -200,9 +200,14 @@ bool LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
         (!vessel_thermal || vessel_thermal_residual <= 1.0) && (!d->turbulence || turbulent_thermal_residual <= 1.0) &&
         (!provider || (current.iteration >= 1 && result.maximum_source_residual <= 1 &&
                           result.maximum_transport_residual <= 1 && result.maximum_shape_source_residual <= 1));
-    const double viscous_velocity_change = wall_momentum ? wall_momentum->velocity_change(d->u) : 0.;
-    const bool viscous_convergence = viscous_velocity_change <= std::min(d->options.volume_relative_tolerance,
-                                                                    d->options.conservation_relative_tolerance);
+    const double viscous_tolerance =
+        std::min(d->options.volume_relative_tolerance, d->options.conservation_relative_tolerance);
+    const auto* wall_molecular_mu =
+        wall_momentum && d->turbulence ? d->turbulence->resolved_wall_molecular_viscosity() : nullptr;
+    const double viscous_error = wall_momentum ? wall_momentum->convergence_error(d->u, d->mu, d->rho,
+                                                     d->gradient_cache, dt, viscous_tolerance, wall_molecular_mu)
+                                               : 0.;
+    const bool viscous_convergence = viscous_error <= viscous_tolerance;
     if (physical_convergence && viscous_convergence && (!provider || result.maximum_event_residual <= 1))
     {
         collective_detail::collective_local_validation(mesh, "Accepted low-Mach uniform pressure",
@@ -216,14 +221,14 @@ bool LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
         return true;
     }
 
-    check_corrector_budget(current.iteration, projected, flux_change, viscous_velocity_change, vessel_thermal_residual,
-        turbulent_thermal_residual);
+    check_corrector_budget(
+        current.iteration, projected, flux_change, viscous_error, vessel_thermal_residual, turbulent_thermal_residual);
     update_corrector_guess(current, physical_convergence, previous_flux);
     return false;
 }
 
 void LowMachMixtureSolver::Implementation::LowMachPreview::check_corrector_budget(int iteration,
-    const LowMachPressureDriver::Result& projected, double flux_change, double viscous_velocity_change,
+    const LowMachPressureDriver::Result& projected, double flux_change, double viscous_error,
     double vessel_thermal_residual, double turbulent_thermal_residual)
 {
     if (provider && iteration + 1 >= maximum_source_evaluations)
@@ -240,7 +245,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::check_corrector_budge
                 << ", turbulent_thermal=" << turbulent_thermal_residual
                 << ", conditioned=" << result.maximum_conditioned_thermal_residual
                 << ", gross=" << result.maximum_event_residual << ", shape=" << result.maximum_shape_source_residual
-                << ", viscous velocity change=" << viscous_velocity_change << ", Fourier operand uncertainty [J]="
+                << ", viscous error=" << viscous_error << ", Fourier operand uncertainty [J]="
                 << result.maximum_fourier_gross_comparison_uncertainty_j.value_or(0.);
         throw SourceCorrectorExhausted(message.str(), std::move(stage), std::move(gross_residual_evaluations));
     }
@@ -250,8 +255,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::check_corrector_budge
         message.precision(17);
         message << "Low-Mach material-volume/pressure correctors did not converge: occupancy="
                 << result.maximum_occupancy_error << ", normalized flux change=" << flux_change
-                << ", viscous velocity change=" << viscous_velocity_change
-                << ", vessel_thermal=" << vessel_thermal_residual
+                << ", viscous error=" << viscous_error << ", vessel_thermal=" << vessel_thermal_residual
                 << ", turbulent_thermal=" << turbulent_thermal_residual;
         throw std::runtime_error(message.str());
     }

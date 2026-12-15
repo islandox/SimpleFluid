@@ -234,7 +234,7 @@ private:
     void compare_conditioned_receipts();
     void compare_pool_events(int iteration);
     void check_corrector_budget(int iteration, const LowMachPressureDriver::Result& projected, double flux_change,
-        double viscous_velocity_change, double vessel_thermal_residual, double turbulent_thermal_residual);
+        double viscous_error, double vessel_thermal_residual, double turbulent_thermal_residual);
     void update_corrector_guess(
         const CorrectorState& current, bool physical_convergence, const std::vector<double>& previous_flux);
 };
