@@ -5,6 +5,7 @@
 #include "MoM/QbmmBulkGasPool.hh"
 #include "MoM/quadratures/details/QbmmArithmetic.hh"
 #include "solvers/LowMachMixtureSolver.hh"
+#include "solvers/details/LowMachPlanarGeometry.hh"
 #include "solvers/details/LowMachQbmmExplicitTransport.hh"
 #include "solvers/details/LowMachSourceStage.hh"
 #include "utils/CompensatedSum.hh"
@@ -176,10 +177,14 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_capability(const Flow::Options& o
             [sectional_kinetic](const auto& native)
             {
                 using Native = std::remove_cvref_t<decltype(native)>;
-                require(std::is_same_v<Native, Flow::Mesh::Cartesian> ||
-                            std::is_same_v<Native, Flow::Mesh::Cylindrical> ||
-                            std::is_same_v<Native, Flow::Mesh::SemiStructured>,
-                    "Low-Mach planar ALE requires native orthogonal mapped geometry.");
+                if constexpr (std::is_same_v<Native, Flow::Mesh::MultiRegion>)
+                    require(low_mach_detail::closed_affine_composite(native),
+                        "Low-Mach composite ALE requires closed conforming rectilinear or extruded regions.");
+                else
+                    require(std::is_same_v<Native, Flow::Mesh::Cartesian> ||
+                                std::is_same_v<Native, Flow::Mesh::Cylindrical> ||
+                                std::is_same_v<Native, Flow::Mesh::SemiStructured>,
+                        "Low-Mach planar ALE requires supported mapped geometry.");
                 if constexpr (requires { native.indexer().periodic_dimensions[0]; })
                     for (size_t axis = 0; axis < 3; ++axis)
                         require(!native.indexer().periodic_dimensions[axis] ||

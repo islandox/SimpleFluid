@@ -1,11 +1,13 @@
 /** Native prescribed planar motion: conservative transport and accepted-state transactions. */
 #include "FVM/CellOperators.hh"
 #include "equations/CollectiveValidation.hh"
+#include "geometry/mesh/MultiRegionMesh.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "geometry/mesh/SemiStructuredXY_Z.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 #include "utils/testing_environment.hh"
 #include <Teuchos_CommHelpers.hpp>
+#include <algorithm>
 #include <array>
 #include <gtest/gtest.h>
 #include <limits>
@@ -26,11 +28,13 @@ struct Fixture
     std::shared_ptr<const R::SpeciesCatalog> catalog;
     std::shared_ptr<int> eos_calls = std::make_shared<int>(0), source_calls = std::make_shared<int>(0);
     std::shared_ptr<Flow> flow;
-    explicit Fixture(bool semi)
+    explicit Fixture(bool semi, SP<Flow::Mesh::MultiRegion> composite = {})
     {
         Flow::Mesh::DistributionOptions distribution;
         distribution.allow_empty_partitions = true;
-        if (semi)
+        if (composite)
+            mesh = std::make_shared<Flow::Mesh>(std::move(composite), distribution);
+        else if (semi)
             mesh = std::make_shared<Flow::Mesh>(
                 std::make_shared<Meshes::SemiStructuredXY_Z>(
                     Arr<Meshes::SemiStructuredXY_Z::Vec3>{{0, 0, 0}, {1, 0, 0}, {1, 1, 0}, {0, 1, 0}},
@@ -273,6 +277,90 @@ TEST(LowMachPlanarALETest, RetainedMovingTrialRestagesExactlyWithoutCallingSourc
             std::max(0, f.mesh->owned_cell_map()->getComm()->getSize() - 2));
     }
 }
+TEST(LowMachPlanarALETest, CompositeRestagesSweepsAndRestoresAcceptedMotionHistory)
+{
+    using Composite = Flow::Mesh::MultiRegion;
+    auto geometry = std::make_shared<Composite>(
+        std::vector<Composite::Region>{Meshes::cartesian_region("lower", {{{0, 1}, {0, 1}, {0, .5}}}),
+            Meshes::cartesian_region("upper", {{{0, 1}, {0, 1}, {.5, 1}}})},
+        std::vector<Composite::Interface>{Meshes::StructuredPatchInterface{{0, 5}, {1, 4}}});
+    Fixture f(false, geometry);
+    Flow::PlanarMotion motion(f.mesh);
+    const auto comm = f.mesh->owned_cell_map()->getComm();
+    const auto origin = f.flow->state();
+    const auto epoch = f.mesh->geometry_epoch();
+    const auto reference = f.volumes();
+    const auto signature = geometry->configuration_signature();
+    constexpr double dt = .001, first = 1.00001;
+    const auto retained = f.flow->preview_ale_with_sources(dt, motion, first, f.provider());
+    EXPECT_EQ(f.mesh->geometry_epoch(), epoch);
+    EXPECT_EQ(f.volumes(), reference);
+    expect_number_packet(f, retained, origin);
+    const auto& transported = retained.transport_snapshot();
+    for (size_t c = 0; c < origin.cells.size(); ++c)
+    {
+        EXPECT_EQ(transported.old_control_volumes[c], .5);
+        EXPECT_EQ(transported.new_control_volumes[c], .5 * first);
+    }
+    EXPECT_ANY_THROW((void) f.flow->preview_ale_with_sources(dt, motion, .99999, f.provider(true)));
+    // A read lease on just one rank must also prevent a retained commit and leave it reusable.
+    if (comm->getRank() == 0)
+    {
+        const auto lease = f.mesh->acquire_execution_view();
+        EXPECT_ANY_THROW(f.flow->commit_ale(retained, motion));
+    }
+    else
+        EXPECT_ANY_THROW(f.flow->commit_ale(retained, motion));
+    EXPECT_EQ(f.mesh->geometry_epoch(), epoch);
+    EXPECT_FALSE(motion.has_active_trial());
+    EXPECT_EQ(f.volumes(), reference);
+    expect_same(f.flow->state(), origin);
+
+    f.flow->commit_ale(retained, motion);
+    const auto committed_epoch = f.mesh->geometry_epoch();
+    EXPECT_GT(committed_epoch, epoch);
+    EXPECT_EQ(geometry->axial_edges(), (ArrReal{0., first}));
+    const auto save = [](auto span) { return std::vector<double>(span.begin(), span.end()); };
+    const auto swept = save(motion.face_mesh_fluxes());
+    const auto volumes = f.volumes();
+    EXPECT_EQ(save(motion.old_cell_volumes()), reference);
+    EXPECT_EQ(save(motion.new_cell_volumes()), volumes);
+    double local_top = 0., local_interface = 0.;
+    for (size_t i = 0; i < f.mesh->num_owned_faces(); ++i)
+    {
+        const auto face = static_cast<LO>(i);
+        if (!f.mesh->is_geometry_exterior_face(face))
+            local_interface += swept[i];
+        else if (f.mesh->face_normal(face).z > 0.)
+            local_top += swept[i];
+        else
+            EXPECT_EQ(swept[i], 0.);
+    }
+    EXPECT_EQ(f.sum(local_top), (first - 1.) / dt);
+    EXPECT_EQ(f.sum(local_interface), .5 * (first - 1.) / dt);
+    const auto checkpoint = f.flow->checkpoint(motion);
+    const auto next = f.flow->preview_ale(dt, motion, .99999);
+    EXPECT_EQ(f.mesh->geometry_epoch(), committed_epoch);
+    EXPECT_EQ(save(motion.face_mesh_fluxes()), swept);
+    f.flow->commit_ale(next, motion);
+    const auto second_epoch = f.mesh->geometry_epoch();
+    EXPECT_GT(second_epoch, committed_epoch);
+    f.flow->restore(checkpoint, motion);
+    EXPECT_GT(f.mesh->geometry_epoch(), second_epoch);
+    EXPECT_EQ(motion.diagnostics().new_geometry_epoch, f.mesh->geometry_epoch());
+    EXPECT_EQ(motion.diagnostics().time_step, dt);
+    EXPECT_EQ(motion.diagnostics().old_surface_elevation, 1.);
+    EXPECT_EQ(motion.diagnostics().new_surface_elevation, first);
+    EXPECT_EQ(save(motion.old_cell_volumes()), reference);
+    EXPECT_EQ(save(motion.new_cell_volumes()), volumes);
+    EXPECT_EQ(save(motion.face_mesh_fluxes()), swept);
+    EXPECT_EQ(geometry->configuration_signature(), signature);
+    EXPECT_EQ(geometry->axial_edges(), (ArrReal{0., first}));
+    expect_same(f.flow->state(), retained.state());
+    EXPECT_ANY_THROW(f.flow->commit_ale(next, motion));
+    EXPECT_EQ(f.sum(f.mesh->num_owned_cells() == 0 ? 1. : 0.), std::max(0, comm->getSize() - 2));
+}
+
 TEST(LowMachPlanarALETest, MotionCheckpointRestoresGeometryAllSpeciesNumbersAndEnergyWithoutCallbacks)
 {
     for (bool semi : {false, true})

@@ -1187,8 +1187,10 @@ void MultiRegionMesh::replace_axial_edges_fixed_topology(ArrReal edges)
     validate_static();
     if (edges.size()!=2 || !std::isfinite(edges[0]) || !std::isfinite(edges[1]) || !(edges[1]>edges[0]))
         throw std::invalid_argument("Composite planar ALE requires a finite positive affine axial interval.");
-    if (d_geometry_state.epoch==std::numeric_limits<std::uint64_t>::max()) throw std::overflow_error("Composite geometry epoch overflow.");
-    d_axial_edges=std::move(edges); ++d_geometry_state.epoch;
+    if (d_geometry_state.latest_epoch() == std::numeric_limits<std::uint64_t>::max())
+        throw std::overflow_error("Composite geometry epoch overflow.");
+    d_axial_edges = std::move(edges);
+    d_geometry_state.advance_epoch();
 }
 
 MeshStorageReport MultiRegionMesh::storage_report() const

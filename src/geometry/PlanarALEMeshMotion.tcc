@@ -53,11 +53,8 @@ void Meshes::PlanarALEGeometryAccess::swap_axis_update(Mesh& mesh, size_t axis, 
     }
     else if constexpr (std::same_as<Mesh, MultiRegionMesh>)
     {
-        if (update.prepared_composite)
-        {
-            mesh.d_axial_edges.swap(update.edges);
-            mesh.d_geometry_state.advance_epoch();
-        }
+        mesh.d_axial_edges.swap(update.edges);
+        mesh.d_geometry_state.advance_epoch();
     }
 }
 
@@ -562,7 +559,9 @@ template<TpetraTypePack Pack> void PlanarALEMeshMotion<Pack>::validate_collectiv
         }
     }
 
-    const auto epoch = static_cast<unsigned long long>(d_mesh->geometry_epoch());
+    unsigned long long epoch = 0;
+    planar_ale_detail::validate_local_restart(*communicator, "Invalid planar reference geometry on another rank.",
+        [&] { epoch = d_mesh->geometry_epoch(); });
     const auto epoch_matches = planar_ale_detail::collectively_equal(*communicator, epoch);
 
     if (any_invalid != 0)
@@ -600,11 +599,12 @@ void PlanarALEMeshMotion<Pack>::validate_collective_trial(
                     execution_held = 1;
                 }
         });
-    const auto current_epoch = d_mesh->geometry_epoch();
+    // A stale composite child may invalidate only one rank. Keep all peers on the preflight reductions.
+    std::uint64_t current_epoch = 0;
     const auto latest_epoch =
         d_mesh->visit([](const auto& mesh) { return Meshes::PlanarALEGeometryAccess::latest_epoch(mesh); });
     int local_invalid = execution_held || d_trial_active || !geometry_motion_owned() ||
-                        current_epoch != d_expected_geometry_epoch || !std::isfinite(surface_elevation) ||
+                        !std::isfinite(surface_elevation) ||
                         !std::isfinite(time_step) || time_step <= 0.0 ||
                         latest_epoch > std::numeric_limits<std::uint64_t>::max() - 2;
     if (enforce_displacement_limit && d_options.maximum_level_change &&
@@ -614,6 +614,8 @@ void PlanarALEMeshMotion<Pack>::validate_collective_trial(
     }
     try
     {
+        current_epoch = d_mesh->geometry_epoch();
+        local_invalid = local_invalid || current_epoch != d_expected_geometry_epoch;
         const auto proposed_edges = candidate_axis_edges(surface_elevation);
         local_invalid = local_invalid || !geometry_edges_match(candidate_geometry_edges(d_accepted_surface_elevation));
         for (size_t edge = 0; edge < proposed_edges.size(); ++edge)
@@ -677,13 +679,20 @@ void PlanarALEMeshMotion<Pack>::validate_collective_transaction(TransactionActio
                     execution_held = 1;
                 }
         });
-    const int local_invalid = execution_held || !d_trial_active || !geometry_motion_owned() ||
-                                      d_mesh->geometry_epoch() != d_expected_geometry_epoch ||
-                                      !geometry_edges_match(d_trial_geometry_edges)
-                                  ? 1
-                                  : 0;
+    std::uint64_t current_epoch = 0;
+    int local_invalid = execution_held || !d_trial_active || !geometry_motion_owned();
+    try
+    {
+        current_epoch = d_mesh->geometry_epoch();
+        local_invalid = local_invalid || current_epoch != d_expected_geometry_epoch ||
+                        !geometry_edges_match(d_trial_geometry_edges);
+    }
+    catch (...)
+    {
+        local_invalid = 1;
+    }
     const std::array<unsigned long long, 4> local_ull{static_cast<unsigned long long>(d_trial_active ? 1 : 0),
-        static_cast<unsigned long long>(d_mesh->geometry_epoch()),
+        static_cast<unsigned long long>(current_epoch),
         static_cast<unsigned long long>(static_cast<int>(action)),
         static_cast<unsigned long long>(local_invalid)};
     std::array<unsigned long long, 4> minimum_ull{}, maximum_ull{};
@@ -805,12 +814,6 @@ template<TpetraTypePack Pack> void PlanarALEMeshMotion<Pack>::begin_trial(real_t
 template<TpetraTypePack Pack>
 void PlanarALEMeshMotion<Pack>::stage_restart_geometry(real_t surface_elevation, bool preserve_accepted_epoch)
 {
-    if (d_family == Family::CompositeAffine)
-    {
-        begin_trial_impl(surface_elevation, std::nullopt);
-        return;
-    }
-
     validate_collective_trial(surface_elevation, real_t{1}, false);
     const auto comm = d_mesh->owned_cell_map()->getComm();
     PreparedUpdate update;
@@ -833,7 +836,6 @@ void PlanarALEMeshMotion<Pack>::stage_restart_geometry(real_t surface_elevation,
     d_old_cell_volumes = std::move(old_volumes);
     d_new_cell_volumes = std::move(new_volumes);
     d_face_mesh_fluxes = std::move(zero_sweeps);
-    const auto old_epoch = d_mesh->geometry_epoch();
     swap_prepared_axis_update();
     d_trial_active = true;
     try
@@ -857,7 +859,7 @@ void PlanarALEMeshMotion<Pack>::stage_restart_geometry(real_t surface_elevation,
     }
     catch (...)
     {
-        rollback_impl(preserve_accepted_epoch ? std::optional{old_epoch} : std::nullopt);
+        rollback_impl(preserve_accepted_epoch);
         throw;
     }
 }
@@ -866,6 +868,7 @@ template<TpetraTypePack Pack>
 auto PlanarALEMeshMotion<Pack>::prepare_axis_update(ArrReal edges) const -> Meshes::PlanarALEGeometryAccess::AxisUpdate
 {
     Meshes::PlanarALEGeometryAccess::AxisUpdate update;
+    update.accepted_epoch = d_expected_geometry_epoch;
     update.edges = std::move(edges);
     update.midpoints = MeshUtils::consec_mid(update.edges);
     update.widths = MeshUtils::consec_diff(update.edges);
@@ -887,9 +890,9 @@ template<TpetraTypePack Pack> void PlanarALEMeshMotion<Pack>::swap_prepared_axis
 
 template<TpetraTypePack Pack>
 void PlanarALEMeshMotion<Pack>::begin_trial_impl(
-    real_t surface_elevation, std::optional<real_t> time_step, bool preserve_accepted_epoch, bool prepared_composite)
+    real_t surface_elevation, real_t time_step, bool preserve_accepted_epoch)
 {
-    validate_collective_trial(surface_elevation, time_step.value_or(real_t{1}), time_step.has_value());
+    validate_collective_trial(surface_elevation, time_step);
     ArrReal candidate_edges;
     decltype(capture_face_centroids()) old_face_centroids;
     if (preserve_accepted_epoch)
@@ -903,7 +906,6 @@ void PlanarALEMeshMotion<Pack>::begin_trial_impl(
             {
                 trial_edges = candidate_geometry_edges(surface_elevation);
                 update.axis = prepare_axis_update(trial_edges[static_cast<size_t>(d_options.axis)]);
-                update.axis.prepared_composite = prepared_composite;
                 update.previous_cell_volumes = capture_cell_volumes();
                 old_volumes = update.previous_cell_volumes;
                 old_face_centroids = capture_face_centroids();
@@ -918,8 +920,7 @@ void PlanarALEMeshMotion<Pack>::begin_trial_impl(
         d_trial_geometry_edges = candidate_geometry_edges(surface_elevation);
         d_pre_trial_axis_edges = current_axis_edges();
         d_old_cell_volumes = capture_cell_volumes();
-        if (time_step)
-            old_face_centroids = capture_face_centroids();
+        old_face_centroids = capture_face_centroids();
     }
     const auto old_epoch = d_mesh->geometry_epoch();
 
@@ -937,26 +938,18 @@ void PlanarALEMeshMotion<Pack>::begin_trial_impl(
         d_diagnostics = {};
         d_diagnostics.old_surface_elevation = d_accepted_surface_elevation;
         d_diagnostics.new_surface_elevation = surface_elevation;
-        d_diagnostics.time_step = time_step.value_or(0.);
+        d_diagnostics.time_step = time_step;
         d_diagnostics.old_geometry_epoch = old_epoch;
         d_diagnostics.new_geometry_epoch = d_expected_geometry_epoch;
         d_diagnostics.trial_active = true;
-        if (time_step)
-            compute_trial_state(old_face_centroids, *time_step);
-        else
-        {
-            d_new_cell_volumes = capture_cell_volumes();
-            d_face_mesh_fluxes.assign(d_mesh->num_faces(), 0.);
-            d_diagnostics.mesh_quality = evaluate_mesh_quality(*d_mesh);
-            MeshQualityGate(d_options.quality_limits).require(d_diagnostics.mesh_quality);
-        }
+        compute_trial_state(old_face_centroids, time_step);
     }
     catch (...)
     {
         const auto failure = std::current_exception();
         if (geometry_replaced)
         {
-            rollback_impl(preserve_accepted_epoch ? std::optional{old_epoch} : std::nullopt);
+            rollback_impl(preserve_accepted_epoch);
         }
         std::rethrow_exception(failure);
     }
@@ -1024,10 +1017,10 @@ template<TpetraTypePack Pack> void PlanarALEMeshMotion<Pack>::rollback_trial()
 }
 
 template<TpetraTypePack Pack>
-void PlanarALEMeshMotion<Pack>::rollback_trial_preserving_epoch(std::uint64_t accepted_epoch)
+void PlanarALEMeshMotion<Pack>::rollback_trial_preserving_epoch()
 {
     validate_collective_transaction(TransactionAction::Rollback);
-    rollback_impl(accepted_epoch);
+    rollback_impl(true);
 }
 
 template<TpetraTypePack Pack>
@@ -1038,7 +1031,7 @@ void PlanarALEMeshMotion<Pack>::restore_geometry_epoch(std::optional<std::uint64
     d_expected_geometry_epoch = d_mesh->geometry_epoch();
 }
 
-template<TpetraTypePack Pack> void PlanarALEMeshMotion<Pack>::rollback_impl(std::optional<std::uint64_t> accepted_epoch)
+template<TpetraTypePack Pack> void PlanarALEMeshMotion<Pack>::rollback_impl(bool preserve_accepted_epoch)
 {
     if (!d_trial_active && d_pre_trial_axis_edges.empty())
     {
@@ -1046,6 +1039,7 @@ template<TpetraTypePack Pack> void PlanarALEMeshMotion<Pack>::rollback_impl(std:
     }
     if (d_prepared_update)
     {
+        const auto accepted_epoch = d_prepared_update->axis.accepted_epoch;
         swap_prepared_axis_update();
         std::ranges::copy(d_prepared_update->previous_cell_volumes, d_old_cell_volumes.begin());
         std::ranges::copy(d_old_cell_volumes, d_new_cell_volumes.begin());
@@ -1054,12 +1048,12 @@ template<TpetraTypePack Pack> void PlanarALEMeshMotion<Pack>::rollback_impl(std:
         d_pre_trial_axis_edges.clear();
         d_trial_active = false;
         d_trial_geometry_edges = {};
-        restore_geometry_epoch(accepted_epoch);
+        restore_geometry_epoch(preserve_accepted_epoch ? std::optional{accepted_epoch} : std::nullopt);
         reset_stationary_diagnostics();
         return;
     }
     replace_axis_edges(std::move(d_pre_trial_axis_edges));
-    restore_geometry_epoch(accepted_epoch);
+    restore_geometry_epoch(std::nullopt);
     d_trial_active = false;
     d_trial_geometry_edges = {};
     reset_stationary_state();

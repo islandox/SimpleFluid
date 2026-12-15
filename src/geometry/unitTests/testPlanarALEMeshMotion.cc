@@ -442,6 +442,31 @@ TEST(PlanarALEMeshMotionTest, DetectsRawGeometryMutationOutsideTheEpochContract)
     EXPECT_FALSE(motion.has_active_trial());
 }
 
+TEST(PlanarALEMeshMotionMultiRankTest, RankLocalStaleCompositeChildRejectsTrialAndCommitCollectively)
+{
+    using namespace SimpleFluid;
+    using Composite = Mesh::MultiRegion;
+    const Vec3D<ArrReal> edges{{{0., 1.}, {0., 1.}, {0., .5, 1.}}};
+    for (bool active : {false, true})
+    {
+        auto child = std::make_shared<Cartesian>(edges);
+        auto geometry = std::make_shared<Composite>(
+            std::vector<Composite::Region>{Meshes::native_region("child", child)},
+            std::vector<Composite::Interface>{});
+        auto mesh = std::make_shared<Mesh>(geometry);
+        Motion motion(mesh);
+        if (active)
+            motion.begin_trial(1.1, .1);
+        if (mesh->owned_cell_map()->getComm()->getRank() == 0)
+            *child = Cartesian(edges);
+        if (active)
+            EXPECT_THROW(motion.accept_trial(), std::logic_error);
+        else
+            EXPECT_THROW(motion.begin_trial(1.1, .1), std::invalid_argument);
+        EXPECT_EQ(motion.has_active_trial(), active);
+    }
+}
+
 TEST(PlanarALEMeshMotionMultiRankTest, PartitionFaceFluxIsConsistentAndTargetsAreCollective)
 {
     auto geometry = std::make_shared<Cartesian>(

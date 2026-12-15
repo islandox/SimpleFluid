@@ -94,7 +94,7 @@ void Access::apply_prepared_restore(LowMachMixtureSolver& solver, LowMachMixture
             std::rethrow_exception(failure);
         }
         const auto live_epoch = mesh_geometry_epoch(mesh);
-        LowMachMixtureSolver::PlanarMotionFrame frame{live_epoch, true, std::move(prepared.motion_old_volumes),
+        LowMachMixtureSolver::PlanarMotionFrame frame{true, std::move(prepared.motion_old_volumes),
             std::move(prepared.motion_new_volumes), std::move(prepared.motion_swept_rates),
             prepared.motion_diagnostics};
         LowMachMixtureSolver::apply_coupled_planar_frame(*motion, frame, live_epoch);
