@@ -74,6 +74,7 @@ private:
     const bool balanced_planar = forced_planar && controller && controller->reacting_source_authority;
     const bool forced_fixed_capillary = !ale && capillary && force.has_value() && coherent_qbmm;
     const bool physical_walls = viscous_momentum_detail::enabled(d->options);
+    const bool may_hold_material_guess = vented && physical_walls && d->composite_skew;
     const bool balanced_fixed_walls =
         !ale && physical_walls && force && controller && controller->reacting_source_authority;
     const bool balanced_forcing =
@@ -96,6 +97,7 @@ private:
     struct CorrectorHistory
     {
         State thermodynamic_guess;
+        fourier_thermal_detail::TemperatureResolution temperature_resolution;
         std::optional<TransportSnapshot> previous_transport, previous_conditioned_transport;
         std::vector<CellSources> previous_sources;
         std::vector<std::vector<double>> previous_events, previous_pool_events;
@@ -161,7 +163,6 @@ private:
     std::shared_ptr<const PressureConditionedThermalBatch> thermal_batch;
     std::vector<PressureConditionedThermalEvaluation> last_thermal_evaluations;
     std::vector<std::vector<double>> caloric_energy_target;
-    std::vector<std::vector<double>> conditioned_temperature_resolution;
     std::optional<viscous_momentum_detail::WallMomentum> wall_momentum;
     std::vector<std::vector<double>> old_volumes;
     std::vector<std::vector<double>> old_caloric_scales, new_caloric_scales;

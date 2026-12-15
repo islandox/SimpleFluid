@@ -346,7 +346,7 @@ bool LowMachMixtureSolver::Implementation::LowMachPreview::correct(int iteration
         .has_fourier_stages = !current.fourier_thermal_stages.empty(),
         .adv_volumes = current.adv_volumes,
         .caloric_energy_target = caloric_energy_target,
-        .conditioned_temperature_resolution = conditioned_temperature_resolution,
+        .conditioned_temperature_resolution = history.temperature_resolution.begin_recovery(may_hold_material_guess),
         .capillary_seeds = capillary_seeds};
     closure.solve(history.thermodynamic_guess.thermodynamic_pressure);
     MomentumState momentum(*this);

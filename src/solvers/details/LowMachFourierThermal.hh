@@ -10,6 +10,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <vector>
 
 namespace SimpleFluid::Reacting::fourier_thermal_detail
 {
@@ -18,6 +19,33 @@ using Pack = Flow::Pack;
 using Stage = std::shared_ptr<const low_mach_faces::Receipt>;
 using GO = Pack::global_ordinal_type;
 using LO = Pack::local_ordinal_type;
+
+/** Keep the Kelvin uncertainty with the temperature used to form each contact packet. */
+class SIMPLEFLUID_SOLVERS_LOCAL TemperatureResolution
+{
+    using Rows = std::vector<std::vector<double>>;
+    Rows d_guess, d_recovered;
+
+public:
+    [[nodiscard]] const Rows& guess() const noexcept { return d_guess; }
+
+    /** Called after the source evaluation. Reuse its storage in place
+     * when this corrector can only advance to the recovered state.
+     */
+    [[nodiscard]] Rows& begin_recovery(bool may_hold_guess) noexcept
+    {
+        if (!may_hold_guess)
+            d_recovered.swap(d_guess);
+        return d_recovered;
+    }
+
+    /** Advance together with the thermodynamic guess, before Fourier scaling. */
+    [[nodiscard]] Rows& advance_guess() noexcept
+    {
+        d_guess.swap(d_recovered);
+        return d_guess;
+    }
+};
 
 struct Row
 {
