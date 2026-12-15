@@ -84,6 +84,14 @@ performs the following steps.
 
 ## 4. Constructive Sources and Capillary Thermal Replay
 
+An ordered interphase heat stage can exchange energy with a frozen
+sectional population. Each pressure trial uses the same signed transfer
+and the same transported moments. Its caloric evaluation keeps phase-sized
+redistribution totals even without a discrete capillary plan. In that
+case each capillary total is zero and the signed conductive heat is
+retained separately. Material changes still require a constructive
+sectional source.
+
 ### `ReactingMixtureCoupler` Sectional Source Provider
 
 `ReactingMixtureOptions::eqmom_population` binds the optional `MixtureEqmomProvider`. `eqmom_substep_controls` enables chronological step doubling and `eqmom_retain_substep_schedule` controls reuse of the verified partition between correctors in one preview.
