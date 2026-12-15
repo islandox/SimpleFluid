@@ -135,6 +135,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       string(APPEND wall_filter
         ":LowMachViscousWallALE.OrthogonalCompositeLaplacianNeedsNoDeferredCorrector"
         ":LowMachViscousWallALE.CompositeSkewRotationClosesViscousStressAndWallWork"
+        ":LowMachViscousWallALE.CompositeSkewShearRecoversNonzeroNewtonianWallWork"
         ":LowMachViscousWallALE.WidePolygonRetainsAllCarrierAndMomentumNeighbors"
         ":LowMachViscousWallALE.CompactMiteredCapRetainsSignedWallPowerAndRollsBack")
       simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS ${ranks}
@@ -259,13 +260,25 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       endif()
     endforeach()
   elseif(TEST_NAME STREQUAL "testLowMachAnnularComposite")
-    simplefluid_discover_tests(${TEST_NAME}
+    set(mitered_gas "LowMachAnnularComposite.MiteredOverlapFilmConductionAndCelataEscape")
+    simplefluid_discover_tests(${TEST_NAME} TEST_FILTER "${mitered_gas}"
+      PROPERTIES LABELS "low_mach\;reacting\;ale\;multi_region\;eqmom\;conservation\;integration"
+        TIMEOUT 600 ENVIRONMENT "SIMPLEFLUID_ANNULAR_ALE_RANKS=1")
+    simplefluid_discover_tests(${TEST_NAME} TEST_FILTER "-${mitered_gas}"
       PROPERTIES LABELS "low_mach\;reacting\;ale\;multi_region\;conservation\;transaction"
         TIMEOUT 60 ENVIRONMENT "SIMPLEFLUID_ANNULAR_ALE_RANKS=1")
     foreach(ranks IN ITEMS 2 4)
       set(test "LowMachAnnularComposite_${ranks}procs")
       simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
+        ARGS "--gtest_filter=-${mitered_gas}"
         LABELS "mpi;low_mach;reacting;ale;multi_region;conservation;transaction" TIMEOUT 180)
+      if(TEST "${test}")
+        set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_ANNULAR_ALE_RANKS=${ranks}")
+      endif()
+      set(test "LowMachAnnularGasIntegration_${ranks}procs")
+      simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
+        ARGS "--gtest_filter=${mitered_gas}"
+        LABELS "mpi;low_mach;reacting;ale;multi_region;eqmom;conservation;integration" TIMEOUT 600)
       if(TEST "${test}")
         set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_ANNULAR_ALE_RANKS=${ranks}")
       endif()
