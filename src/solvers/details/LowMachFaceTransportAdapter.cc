@@ -302,7 +302,7 @@ LowMachFaceTransportAdapter::LowMachFaceTransportAdapter(std::shared_ptr<const M
             const bool composite = uses_composite_fourier(*mesh_, options_);
             if (composite)
                 require(low_mach_detail::closed_affine_composite(*std::get<Mesh::MultiRegionPtr>(mesh_->variant())),
-                    "Composite Fourier contact requires closed conforming rectilinear or extruded regions.");
+                    "Composite Fourier contact requires closed affine regions and complete planar joins.");
             // The two-sided gradient stencil introduces extra imports and an export,
             // including on ranks with no incident faces.
             text << ':' << static_cast<int>(topology_) << ':' << composite;

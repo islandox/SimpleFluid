@@ -4,15 +4,19 @@
 #include "geometry/mesh/MultiRegionMesh.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "geometry/mesh/SemiStructuredXY_Z.hh"
+#include "geometry/unitTests/region_mesh_helpers.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 #include "utils/testing_environment.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <array>
+#include <exception>
 #include <gtest/gtest.h>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <utility>
+#include <variant>
 
 namespace
 {
@@ -277,6 +281,30 @@ TEST(LowMachPlanarALETest, RetainedMovingTrialRestagesExactlyWithoutCallingSourc
             std::max(0, f.mesh->owned_cell_map()->getComm()->getSize() - 2));
     }
 }
+TEST(LowMachPlanarALETest, CompositePlanarFacesExcludeTranslatedAndCurvedSectorInterfaces)
+{
+    using Composite = Flow::Mesh::MultiRegion;
+    const auto sectors = test::cylindrical_regions();
+    auto joins = sectors->interfaces();
+    // Even a coincident join cannot turn curved radial walls into planar faces.
+    std::get<Meshes::StructuredPatchInterface>(joins.back()).periodic_translation.reset();
+    const auto curved = std::make_shared<Composite>(sectors->regions(), std::move(joins));
+    for (const auto& geometry : {curved, test::periodic_regions()})
+    {
+        const auto edges = geometry->axial_edges();
+        const auto epoch = geometry->geometry_epoch();
+        const auto preview = [&]
+        {
+            const Fixture f(false, geometry);
+            Flow::PlanarMotion motion(f.mesh);
+            (void) f.flow->preview_ale(.1, motion, 1.001);
+        };
+        EXPECT_THROW(preview(), std::exception);
+        EXPECT_EQ(geometry->axial_edges(), edges);
+        EXPECT_EQ(geometry->geometry_epoch(), epoch);
+    }
+}
+
 TEST(LowMachPlanarALETest, CompositeRestagesSweepsAndRestoresAcceptedMotionHistory)
 {
     using Composite = Flow::Mesh::MultiRegion;

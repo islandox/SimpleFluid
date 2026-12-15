@@ -179,7 +179,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_capability(const Flow::Options& o
                 using Native = std::remove_cvref_t<decltype(native)>;
                 if constexpr (std::is_same_v<Native, Flow::Mesh::MultiRegion>)
                     require(low_mach_detail::closed_affine_composite(native),
-                        "Low-Mach composite ALE requires closed conforming rectilinear or extruded regions.");
+                        "Low-Mach composite ALE requires closed affine regions with complete planar joins.");
                 else
                     require(std::is_same_v<Native, Flow::Mesh::Cartesian> ||
                                 std::is_same_v<Native, Flow::Mesh::Cylindrical> ||
@@ -234,10 +234,10 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_capability(const Flow::Options& o
             {
                 // Moving geometry passed this check before the explicit transport selection.
                 require(moving || low_mach_detail::closed_affine_composite(native),
-                    "Explicit QBMM requires closed conforming rectilinear or extruded composite regions.");
+                    "Explicit QBMM requires closed affine regions and complete planar joins.");
             }
             else
-                require(false, "Explicit QBMM requires a supported native or conforming composite mesh.");
+                require(false, "Explicit QBMM requires a supported native or affine composite mesh.");
         });
     if (axial_kinetic)
     {

@@ -49,7 +49,7 @@ re-export. The report marks omitted raw receipts
 | **v13** | — | Piecewise EQMOM canonical schema revision 2 (per-segment coordinate tags, compact shape rows, omission indices). The receiver must match the encoded closure versions, either `{2, 2, 2}` or `{3, 2, 2}`. Rejects v12 before receiver mutation. See [low_mach_reacting_flow.md#eqmom-restart-and-migration](low_mach_reacting_flow.md#eqmom-restart-and-migration). |
 | **v14** | — | Coupled Low-Mach multiphysics envelope via `ReactingMixtureCoupler::{serialize,restore}_coupled_restart()` binding ordinary/QBMM/EQMOM state, `PhysicalViscousWalls`, planar/vented ALE + `Receiver`, external `VesselThermal` (`VesselThermalPortableSerializer`), and `SSTKOmega` / `SSTKOmegaSAS` turbulence. See [low_mach_coupled_qualification_and_restart.md](low_mach_coupled_qualification_and_restart.md). |
 
-For [discrete families on conforming composites](qbmm_transport_and_coupling.md#discrete-families-on-composite-meshes),
+For [discrete families on affine composites](qbmm_transport_and_coupling.md#discrete-families-on-composite-meshes),
 fixed kinetic transport uses the Cartesian tags in the table. Prescribed
 kinetic and linear transport use their corresponding planar tags.
 
