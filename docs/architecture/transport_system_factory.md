@@ -194,6 +194,12 @@ or allocation does not assert unchanged coefficients, time step, boundary
 conditions, fluxes, or geometry epoch. Graph and identity validation remains in
 the owning assembly path.
 
+For a fresh mapped transport matrix the uniform row reservation is a
+storage hint. If an assembled stencil exceeds it, the rank allocates
+the actual column count for each local row. The count includes diagonal
+and zero-valued slots needed by subsequent assemblies. An incompatible
+cached graph still fails collectively before any coefficients change.
+
 `assemble_multi_column()` and `refresh_multi_column_rhs()` validate column
 metadata before sampling cell and boundary callbacks. Both use the same
 storage and face contributions. Refresh requires an existing compatible

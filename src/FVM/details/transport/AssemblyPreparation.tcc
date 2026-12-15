@@ -6,8 +6,11 @@
 #include "FVM/details/StoredScalarGradientKernel.hh"
 #include "FVM/details/TransportAssemblyGeometry.hh"
 #include "geometry/GeometryEpoch.hh"
+#include "parallel/CollectiveAgreement.hh"
 
+#include <Teuchos_Array.hpp>
 #include <Teuchos_RCP.hpp>
+#include <algorithm>
 #include <array>
 #include <cstddef>
 #include <exception>
@@ -116,8 +119,24 @@ StoredPreparedTransportMatrix<Pack> prepare_stored_transport_matrix(const MeshTy
     const int cache_state = cached_matrix.is_null() ? 0 : 1;
     const int plan_state = symbolic_plan == nullptr ? 0 : 1;
     const int needs_validation = symbolic_plan != nullptr && symbolic_plan->matches(mesh, cached_matrix, rows) ? 0 : 1;
-    const auto cache_states = reduce_transport_validation_state(
-        mesh, std::array<int, 5>{cache_state, -cache_state, plan_state, -plan_state, needs_validation});
+    // A polygon or reconstructed stencil can exceed the uniform reservation.
+    // Size those graphs per row to avoid padding every cell to the widest one.
+    Teuchos::Array<size_t> widths;
+    std::exception_ptr width_error;
+    if (!cache_state &&
+        std::ranges::any_of(rows, [entries_per_row](const auto& row) { return row.columns.size() > entries_per_row; }))
+        width_error = SimpleFluid::detail::capture_local_failure(
+            [&]
+            {
+                widths.reserve(rows.size());
+                for (const auto& row : rows)
+                    widths.push_back(row.columns.size());
+            });
+    const auto cache_states = reduce_transport_validation_state(mesh,
+        std::array<int, 6>{cache_state, -cache_state, plan_state, -plan_state, needs_validation, width_error ? 1 : 0});
+    if (cache_states[5])
+        SimpleFluid::detail::throw_collective_failure(width_error,
+            [] { return std::runtime_error("Transport row storage preparation failed on another rank."); });
     if (cache_states[0] != -cache_states[1])
     {
         throw std::invalid_argument("transport_system requires every rank to use the same cached-matrix category.");
@@ -132,6 +151,8 @@ StoredPreparedTransportMatrix<Pack> prepare_stored_transport_matrix(const MeshTy
     }
     if (cache_states[0] == 0)
     {
+        if (!widths.empty())
+            return {Teuchos::rcp(new matrix_type(mesh.owned_cell_map(), mesh.overlap_cell_map(), widths())), false};
         return {Teuchos::rcp(new matrix_type(mesh.owned_cell_map(), mesh.overlap_cell_map(), entries_per_row)), false};
     }
 

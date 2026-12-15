@@ -135,6 +135,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       string(APPEND wall_filter
         ":LowMachViscousWallALE.OrthogonalCompositeLaplacianNeedsNoDeferredCorrector"
         ":LowMachViscousWallALE.CompositeSkewRotationClosesViscousStressAndWallWork"
+        ":LowMachViscousWallALE.WidePolygonRetainsAllCarrierAndMomentumNeighbors"
         ":LowMachViscousWallALE.CompactMiteredCapRetainsSignedWallPowerAndRollsBack")
       simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS ${ranks}
         ARGS "--gtest_filter=LowMachViscousWallALE.${wall_filter}"

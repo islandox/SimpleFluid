@@ -16,6 +16,7 @@
 #include "utils/testing_environment.hh"
 
 #include <Teuchos_Array.hpp>
+#include <Teuchos_CommHelpers.hpp>
 
 #include <cmath>
 #include <vector>
@@ -152,6 +153,39 @@ TEST(StoredTransportReuseTest, FrozenGraphRefreshesNumericAndBoundaryInputs)
             expect_same_system(reused, fresh);
         }
     }
+}
+
+TEST(StoredTransportReuseTest, SingleOwnerWideRowKeepsItsZeroSlotThroughSymbolicRefresh)
+{
+    const auto mesh = make_mesh();
+    test::transport_providers::EpochMesh epoch_mesh{*mesh};
+    std::vector<Row> rows(mesh->num_owned_cells());
+    for (size_t i = 0; i < rows.size(); ++i)
+        rows[i] = {{static_cast<LO>(i)}, {2.}};
+    const auto comm = mesh->owned_cell_map()->getComm();
+    const int candidate = rows.size() > 1 ? comm->getRank() : -1;
+    int selected = -1;
+    Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, 1, &candidate, &selected);
+    ASSERT_GE(selected, 0);
+    const bool wide = comm->getRank() == selected;
+    if (wide)
+    {
+        rows.front().columns.push_back(1);
+        rows.front().values.push_back(0.);
+    }
+    Plan plan;
+    const auto matrix = FVM::detail::finish_stored_transport_matrix<Pack>(epoch_mesh, Teuchos::null, 1, rows, &plan);
+    EXPECT_TRUE(plan.matches(epoch_mesh, matrix, rows));
+    EXPECT_EQ(matrix->getGlobalNumEntries(), matrix->getGlobalNumRows() + 1);
+    if (wide)
+        rows.front().values.back() = -.25;
+    const auto reused = FVM::detail::finish_stored_transport_matrix<Pack>(epoch_mesh, matrix, 1, rows, &plan);
+    EXPECT_EQ(reused.get(), matrix.get());
+    Pack::vector_type ones(mesh->owned_cell_map()), applied(mesh->owned_cell_map());
+    ones.putScalar(1.);
+    reused->apply(ones, applied);
+    for (size_t i = 0; i < rows.size(); ++i)
+        EXPECT_EQ(applied.getData()[i], wide && i == 0 ? 1.75 : 2.);
 }
 
 TEST(StoredTransportReuseTest, SymbolicPlanValidatesChangedGraphsEpochsAndRankCategories)

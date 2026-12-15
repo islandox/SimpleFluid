@@ -14,6 +14,7 @@
 #include <cstdlib>
 #include <gtest/gtest.h>
 #include <memory>
+#include <numbers>
 
 namespace
 {
@@ -599,6 +600,61 @@ void check_moving_annular_cap(const AnnularSemiStructuredMeshFactory::Options& g
         const double expected_sweep = annulus.cross_section_area * (height - geometry.top);
         EXPECT_NEAR(reduce(*mesh, swept_cap_volume), expected_sweep, 1e-10 * std::abs(expected_sweep));
     }
+}
+
+TEST_F(LowMachViscousWallALE, WidePolygonRetainsAllCarrierAndMomentumNeighbors)
+{
+    using Composite = Flow::Mesh::MultiRegion;
+    using Layer = Flow::Mesh::SemiStructured;
+    constexpr unsigned sides = 32;
+    Arr<Vector> points;
+    Arr<Arr<unsigned>> cells(1);
+    Arr<Layer::BoundaryEdge> walls;
+    for (const double radius : {1., 2.})
+        for (unsigned i = 0; i < sides; ++i)
+        {
+            const double angle = 2. * std::numbers::pi * i / sides;
+            points.push_back({radius * std::cos(angle), radius * std::sin(angle), 0.});
+        }
+    for (unsigned i = 0; i < sides; ++i)
+    {
+        const auto j = (i + 1) % sides;
+        cells.front().push_back(i);
+        cells.push_back({i, i + sides, j + sides, j});
+        walls.push_back({i + sides, j + sides, "wall"});
+    }
+    const auto slab = std::make_shared<Layer>(points, cells, ArrReal{0., 1.}, walls);
+    const auto composite = std::make_shared<Composite>(
+        std::vector<Composite::Region>{Meshes::native_region("disk", slab)}, std::vector<Composite::Interface>{},
+        Meshes::InterfaceTolerance{}, Composite::BoundaryNamePolicy::MergeMatchingNames);
+    auto mesh = std::make_shared<Flow::Mesh>(composite, Flow::Mesh::DistributionOptions{.allow_empty_partitions = true});
+    constexpr double dt = 1. / 1024., height = 1.00001;
+    const Gas gas(false, false, .004);
+    auto options = physical();
+    options.wall_momentum.patches = {{"wall", {}}, {"zmin", {}}, {"zmax", {Condition::MovingCapNoSlip, {}}}};
+    Flow flow(mesh, {gas.eos}, options);
+    flow.initialize(gas.state(*mesh, options));
+    Flow::PlanarMotion motion(mesh);
+    const auto trial = flow.preview_ale(dt, motion, height);
+    const auto& ledger = trial.diagnostics();
+    const double area = 2. * sides * std::sin(2. * std::numbers::pi / sides);
+    const double p1 = pressure / (height + gas_constant / cv * (height - 1.));
+    const double volume_change = area * (height - 1.);
+    double sweep = 0.;
+    for (const auto face : flow.volume_flux().owned_face_ids())
+        if (mesh->is_geometry_exterior_face(face))
+        {
+            const double rate = trial.owned_phase_transport()[face].mesh_volume_flux;
+            EXPECT_EQ(trial.owned_volume_flux()[face], rate);
+            sweep += rate;
+        }
+    EXPECT_NEAR(dt * reduce(*mesh, sweep), volume_change, 2.e-12 * volume_change);
+    EXPECT_NEAR(ledger.pressure_work, -p1 * volume_change, 5.e-8 * p1 * volume_change);
+    EXPECT_LE(ledger.maximum_occupancy_error, options.volume_relative_tolerance);
+    EXPECT_LE(ledger.maximum_continuity_residual, options.continuity_tolerance);
+    EXPECT_GT(ledger.moving_wall_viscous_work_J, 0.);
+    flow.commit_ale(trial, motion);
+    EXPECT_EQ(composite->axial_edges().back(), height);
 }
 
 TEST_F(LowMachViscousWallALE, CompactMiteredCapRetainsSignedWallPowerAndRollsBack)
