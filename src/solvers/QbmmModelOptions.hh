@@ -7,13 +7,13 @@
 namespace SimpleFluid::Reacting
 {
 /** The implicit integrator admits shared carrier and supplied phase slip on fixed meshes and supported planar ALE.
- * KineticEuler admits node-dependent slip and optional body acceleration on fixed closed Cartesian meshes
- * and supported prescribed planar ALE. Native cylindrical meshes and polygonal disk or annulus extrusions
- * require axial node slip and axial body acceleration. Carrier velocities have Cartesian components in all
- * three directions.
- * RealizableLinearSSPRK2 admits shared carrier and supplied phase slip on closed supported meshes. Supplied
- * acceleration is supported on Cartesian meshes, native cylindrical meshes, and polygonal disk/annulus extrusions, with
- * the Q7a geometry constraints on prescribed planar ALE. The solver checks this collectively, including empty owners.
+ * KineticEuler admits node-dependent slip and optional body acceleration on closed Cartesian grids and
+ * conforming rectilinear or extruded composites, fixed or under prescribed planar ALE. Native cylindrical
+ * and SemiStructuredXY_Z polar paths require axial node slip and axial acceleration. Carrier velocities
+ * have Cartesian components in all three directions.
+ * RealizableLinearSSPRK2 admits shared carrier and supplied phase slip on closed supported meshes.
+ * This includes conforming composites under the common affine Z map. Active stencils must resolve
+ * the required face displacements. The solver checks these conditions collectively, including empty owners.
  * Native phase temperatures, prescribed drift and mesh motion have their own
  * configuration or state checks.
  */
@@ -31,7 +31,7 @@ struct QbmmModelOptions
     {
         NativeImplicit,
         KineticEuler,
-        RealizableLinearSSPRK2 ///< Limited linear block reconstruction on closed orthogonal meshes.
+        RealizableLinearSSPRK2 ///< Limited linear block reconstruction on supported closed meshes.
     };
     enum class LinearSlopeLimiter
     {

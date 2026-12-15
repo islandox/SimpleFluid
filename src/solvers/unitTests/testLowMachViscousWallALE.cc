@@ -375,11 +375,13 @@ TEST_F(LowMachViscousWallALE, OrthogonalCompositeLaplacianNeedsNoDeferredCorrect
     EXPECT_EQ(reduce(*mesh, mesh->num_owned_cells() == 0), ranks() - 1);
 }
 
-TEST_F(LowMachViscousWallALE, CompositeSkewRotationClosesViscousStressAndWallWork)
+void check_skew_viscous_work(double stretch)
 {
     using Prism = Flow::Mesh::SemiStructured;
     using Composite = Flow::Mesh::MultiRegion;
-    const std::array<Vector, 4> corners{{{-.625, 0., 0.}, {-.375, -.5, 0.}, {.625, 0., 0.}, {.375, .5, 0.}}};
+    std::array<Vector, 4> corners{{{-.625, 0., 0.}, {-.375, -.5, 0.}, {.625, 0., 0.}, {.375, .5, 0.}}};
+    for (auto& corner : corners)
+        corner.x *= stretch;
     const auto prism = [&](size_t first, size_t middle, size_t last, const Arr<Prism::BoundaryEdge>& boundary_edges)
     {
         return std::make_shared<Prism>(Arr<Vector>{corners[first], corners[middle], corners[last]},
@@ -429,22 +431,25 @@ TEST_F(LowMachViscousWallALE, CompositeSkewRotationClosesViscousStressAndWallWor
     EXPECT_EQ(reduce(*mesh, partition_faces), ranks() > 1 ? 1. : 0.);
     EXPECT_EQ(reduce(*mesh, mesh->num_owned_cells() == 0), std::max(0, ranks() - 2));
 
-    constexpr double omega = .5, dt = .125, volume = .625;
-    const auto rotation = [](Vector x) -> Vector { return {-omega * x.y, omega * x.x, 0.}; };
+    constexpr double omega = .5, dt = .125;
+    const double a = omega * stretch, b = omega / stretch, volume = .625 * stretch;
+    const auto profile = [=](Vector x) -> Vector { return {-a * x.y, b * x.x, 0.}; };
     auto options = physical();
     options.wall_momentum.patches.clear();
     for (size_t i = 0; i < corners.size(); ++i)
         options.wall_momentum.patches["wall" + std::to_string(i)] = {
-            Condition::PrescribedTangentialWall, rotation((corners[i] + corners[(i + 1) % corners.size()]) * .5)};
+            Condition::PrescribedTangentialWall, profile((corners[i] + corners[(i + 1) % corners.size()]) * .5)};
     for (const auto* cap : {"zmin", "zmax"})
         options.wall_momentum.patches[cap] = {Condition::Slip, {}};
     const Gas gas;
-    const auto initial = gas.state(*mesh, options, 0., rotation);
+    const auto initial = gas.state(*mesh, options, 0., profile);
 
-    // Rotation is tangent to every edge at its midpoint, including the diagonal through the
-    // center. The exact Laplacian traction is mu * grad(u) * area_vector. Its resultant is
-    // zero and its power is 2 * mu * omega^2 * volume by the divergence theorem.
-    const double laplacian_work = 2. * viscosity * omega * omega * volume * dt;
+    // The ellipse is an affine stretch of a circle. The linear velocity
+    // is tangent at each chord midpoint and zero at the internal midpoint.
+    // Both stress tensors are constant, so their resultant vanishes. Their
+    // powers are the volume integrals of stress contracted with grad(u).
+    const double laplacian_work = viscosity * (a * a + b * b) * volume * dt;
+    const double newtonian_work = viscosity * (b - a) * (b - a) * volume * dt;
     for (const auto stress : {Stress::FullNewtonianDeviatoric, Stress::LaplacianOnly})
     {
         SCOPED_TRACE(static_cast<int>(stress));
@@ -455,11 +460,21 @@ TEST_F(LowMachViscousWallALE, CompositeSkewRotationClosesViscousStressAndWallWor
         const auto trial = flow.preview(dt);
         for (size_t c = 0; c < before.cells.size(); ++c)
             EXPECT_LT((trial.state().cells[c].velocity - before.cells[c].velocity).norm(), 1e-11 * omega);
-        const double expected_work = stress == Stress::LaplacianOnly ? laplacian_work : 0.;
+        const double expected_work = stress == Stress::LaplacianOnly ? laplacian_work : newtonian_work;
         EXPECT_NEAR(trial.diagnostics().moving_wall_viscous_work_J, expected_work, 1e-10 * laplacian_work);
         EXPECT_LT(trial.diagnostics().wall_viscous_impulse.norm(), 1e-10 * laplacian_work / omega);
         check_momentum(*mesh, before, trial, 1e-10 * laplacian_work / omega);
     }
+}
+
+TEST_F(LowMachViscousWallALE, CompositeSkewRotationClosesViscousStressAndWallWork)
+{
+    check_skew_viscous_work(1.);
+}
+
+TEST_F(LowMachViscousWallALE, CompositeSkewShearRecoversNonzeroNewtonianWallWork)
+{
+    check_skew_viscous_work(2.);
 }
 
 TEST_F(LowMachViscousWallALE, ExpandingAndCompressingCap)

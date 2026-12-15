@@ -1,8 +1,10 @@
 /** @file testLowMachAnnularComposite.cc
  * @brief Native reacting-flow oracles on polygonal annuli with common affine Z motion.
  */
+#include "FVM/ALEControlVolumeState.hh"
 #include "geometry/AnnularSemiStructuredMeshFactory.hh"
 #include "parallel/MeshPartitioner.hh"
+#include "solvers/LowMachPressureDriver.hh"
 #include "solvers/LowMachQbmmCelata2007Slip.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "solvers/details/LowMachEqmomNativeSources.hh"
@@ -18,9 +20,12 @@
 #include <cstdlib>
 #include <functional>
 #include <gtest/gtest.h>
+#include <iomanip>
 #include <limits>
+#include <map>
 #include <memory>
 #include <numbers>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <vector>
@@ -55,6 +60,13 @@ double global_sum(const Mesh& mesh, double value)
     double sum = 0.;
     Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, 1, &value, &sum);
     return sum;
+}
+
+void record_metric(const std::string& name, double value)
+{
+    std::ostringstream text;
+    text << std::setprecision(std::numeric_limits<double>::max_digits10) << value;
+    testing::Test::RecordProperty(name, text.str());
 }
 
 struct Annulus
@@ -124,7 +136,11 @@ struct Annulus
         }
         EXPECT_GT(global_sum(*mesh, skew), 0.);
         if (mesh->owned_cell_map()->getComm()->getSize() > 1)
+        {
             EXPECT_GT(global_sum(*mesh, partition), 0.);
+            if (reference.counts.axial_cells == 1)
+                EXPECT_GT(global_sum(*mesh, local_cap > 0.), 1.);
+        }
         EXPECT_NEAR(global_sum(*mesh, local_volume), height * area, 1.e-13 * height * area);
         EXPECT_NEAR(global_sum(*mesh, local_cap), area, 1.e-13 * area);
     }
@@ -271,6 +287,105 @@ TEST_F(LowMachAnnularComposite, RoundedMiteredHeadsAndDyadicCapRemainExactlyAtRe
         EXPECT_EQ(liquid.flow->volume_flux().owned_value(face), 0.);
 }
 
+TEST_F(LowMachAnnularComposite, IncompatibleMiteredDensityHeadsUseTheBalancedPredictor)
+{
+    constexpr double g = -.125;
+    const Annulus grid(true, true, .125, 1. / 32.);
+    const auto& reference = *grid.reference.mesh;
+    const auto fraction = [](double z) { return (height - z) * (height - z); };
+    const auto rho = [&](double z) { return density + 4. * fraction(z); };
+    const auto head = [&](double a, double b) { return .5 * (rho(a) + rho(b)) * g * (b - a); };
+
+    // Integrate along all sorted elevations to construct the pressure a
+    // vertical column would have. A mitered path can skip some levels.
+    std::map<double, double, std::greater<>> pressure;
+    for (size_t c = 0; c < reference.num_cells(); ++c)
+        pressure.emplace(reference.cell_centroid(c).z, 0.);
+    const double top = pressure.begin()->first;
+    double prior = top, pi = -rho(top) * g * (height - top);
+    for (auto& [z, value] : pressure)
+    {
+        pi += head(prior, z);
+        value = (ambient + pi) - ambient;
+        prior = z;
+    }
+
+    // Integrate along a spanning tree of actual cell connections. An
+    // inconsistent chord witnesses a closed loop with nonzero head.
+    std::vector<std::optional<double>> path(reference.num_cells());
+    path.front() = 0.;
+    std::vector<size_t> visited{0};
+    double loop = 0.;
+    for (size_t i = 0; i < visited.size(); ++i)
+    {
+        const auto c = visited[i];
+        const double z = reference.cell_centroid(c).z;
+        for (const auto face : reference.cell_faces(c))
+        {
+            const auto n = reference.owner_cell(face) == c ? reference.neighbor_cell(face) : reference.owner_cell(face);
+            if (n == Mesh::MultiRegion::invalid_cell_id())
+                continue;
+            const double candidate = *path[c] + head(z, reference.cell_centroid(n).z);
+            if (!path[n])
+            {
+                path[n] = candidate;
+                visited.push_back(n);
+            }
+            else
+                loop = std::max(loop, std::abs(*path[n] - candidate));
+        }
+    }
+    EXPECT_EQ(visited.size(), reference.num_cells());
+    EXPECT_GT(loop, 1024. * std::numeric_limits<double>::epsilon() * ambient);
+
+    const auto catalog = std::make_shared<const SpeciesCatalog>(std::vector<SpeciesDefinition>{
+        {1, "base", 1., {{"B", 1}}, {SpeciesPhase::Liquid}}, {2, "dense", 1., {{"D", 1}}, {SpeciesPhase::Liquid}}});
+    const auto eos = make_linear_compressible_mixture_liquid(catalog, bounds,
+        [](std::span<const double> x)
+        {
+            return LinearCompressibleMixtureLiquid{
+                temperature, ambient, density + 4. * x[1], capacity, 0., 0., 8., 0., 0.};
+        });
+    auto flow = std::make_shared<Flow>(grid.mesh, std::vector{eos}, controls());
+    Flow::State initial;
+    initial.thermodynamic_pressure = ambient;
+    for (size_t c = 0; c < grid.mesh->num_owned_cells(); ++c)
+    {
+        const auto cell = static_cast<LO>(c);
+        const double z = grid.mesh->cell_centroid(cell).z;
+        const double n = rho(z) * grid.mesh->cell_volume(cell);
+        auto& stock = initial.cells.emplace_back();
+        stock.mechanical_pressure = pressure.at(z);
+        stock.phases = {
+            {eos, {n * (1. - fraction(z)), n * fraction(z)}, ambient + stock.mechanical_pressure, 8. * n, temperature}};
+    }
+    flow->initialize(std::move(initial));
+    ReactingMixtureOptions options;
+    options.mechanism =
+        std::make_shared<const ReactionMechanism>(catalog, std::vector<ReactionDefinition>{}, eos->energy_convention());
+    options.phases = {{SpeciesPhase::Liquid}};
+    options.body_acceleration = Vector{0., 0., g};
+    options.vented_surface = std::make_shared<const MixtureVentedSurfaceOptions>(grid.surface());
+    Coupler controller(flow, options);
+    const auto speed = [&](double dt)
+    {
+        const auto trial = controller.preview(dt);
+        double local = 0., maximum = 0.;
+        for (const auto& cell : trial.state().cells)
+            local = std::max(local, cell.velocity.norm());
+        Teuchos::reduceAll(*grid.mesh->owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 1, &local, &maximum);
+        EXPECT_LE(trial.diagnostics().flow.maximum_continuity_residual, flow->options().continuity_tolerance);
+        EXPECT_EQ(flow->state().time, 0.);
+        return maximum;
+    };
+    const double full = speed(1. / 128.), half = speed(1. / 256.);
+    EXPECT_GT(half, 0.);
+    EXPECT_LT(half, full);
+    record_metric("loop_head_pa", loop);
+    record_metric("velocity_dt_1_128", full);
+    record_metric("velocity_dt_1_256", half);
+}
+
 TEST_F(LowMachAnnularComposite, LateralPressurePerturbationDrivesTheBalancedPredictor)
 {
     constexpr double slope = .125, dt = 1. / 1024.;
@@ -286,6 +401,106 @@ TEST_F(LowMachAnnularComposite, LateralPressurePerturbationDrivesTheBalancedPred
         momentum += cell.velocity.x * cell.phases[0].moles[0];
     EXPECT_LT(global_sum(*grid.mesh, momentum), -.5 * dt * grid.area * height * slope);
     EXPECT_LE(trial.diagnostics().flow.maximum_continuity_residual, liquid.flow->options().continuity_tolerance);
+}
+
+TEST_F(LowMachAnnularComposite, LinearPressureRecoversVelocityAndFluxAcrossMovingMiteredJoins)
+{
+    using Pressure = LowMachPressureDriver::Equation;
+    constexpr double dt = .125, fraction = .625, level = height * 1.03125;
+    constexpr Vector gradient{1.25, -.75, .375};
+    const auto expected = gradient * (-dt / density);
+    double cut_joins = 0.;
+    for (const bool partitioned : {false, true})
+    {
+        SCOPED_TRACE(partitioned);
+        const Annulus grid(true, partitioned);
+        const auto& mesh = grid.mesh;
+        Flow::PlanarMotion motion(mesh);
+        motion.begin_trial(level, dt);
+        {
+            const auto lease = acquire_mesh_execution(*mesh);
+            const auto ale = FVM::make_validated_planar_ale_control_volume_state(*mesh, motion);
+            Pressure equation(mesh);
+            LowMachPressureDriver driver(mesh);
+            Pressure::ScalarField rho(mesh, density, "density"), pressure(mesh, 0., "mechanical");
+            Pressure::VectorField velocity(mesh, Vector{}, "velocity");
+            Pressure::FaceField theta(mesh, fraction, "theta"), zero(mesh, 0., "anchor"),
+                predictor(mesh, 0., "mesh predictor"), flux(mesh, 0., "carrier");
+            for (const auto face : predictor.owned_face_ids())
+                predictor.set_owned_value(face, ale.face_mesh_fluxes()[face]);
+            predictor.sync_ghosts();
+
+            // A linear pressure gives a constant physical velocity increment.
+            // Integrate it directly on polygons without a two-point distance.
+            const auto relative = [&](LO face)
+            { return mesh->is_geometry_exterior_face(face) ? 0. : expected.dot(mesh->face_area_vector(face)); };
+            std::vector<double> target(mesh->num_owned_cells()), chi(target.size());
+            for (size_t c = 0; c < target.size(); ++c)
+            {
+                const auto cell = static_cast<LO>(c);
+                for (const auto face : mesh->faces(cell))
+                    target[c] += (mesh->owner_cell(face) == cell ? fraction : -fraction) * relative(face);
+            }
+            auto linear = controls().linear;
+            linear.tolerance = 1.e-13;
+            const auto result =
+                driver.project(equation, {rho, dt, target, predictor, Pressure::CellPressureGradient::Interior},
+                    Pressure::AnchoredMaterialALE{{chi, theta, zero, predictor}, ale}, {flux, pressure, velocity},
+                    linear, 1.e-12);
+            EXPECT_TRUE(result.linear.converged);
+            EXPECT_LE(result.maximum_continuity_residual, 1.e-12);
+            double joins = 0., tangential = 0.;
+            std::array<double, 3> local_error{}, error{};
+            const auto region = [&](LO cell)
+            { return grid.geometry->native_cell(mesh->cell_geometry_global_id(cell)).first; };
+            for (const auto face : flux.owned_face_ids())
+            {
+                const auto sweep = ale.face_mesh_fluxes()[face];
+                if (mesh->is_geometry_exterior_face(face))
+                {
+                    EXPECT_EQ(flux.owned_value(face), sweep);
+                    continue;
+                }
+                const auto left = mesh->owner_cell(face), right = mesh->neighbor_cell(face);
+                const auto delta = mesh->cell_centroid(right) - mesh->cell_centroid(left);
+                const double jump = pressure.local_value(right) - pressure.local_value(left);
+                const double pressure_error = std::abs(jump - gradient.dot(delta)) / (gradient.norm() * delta.norm());
+                const double flux_error = std::abs(flux.owned_value(face) - (sweep + relative(face))) /
+                                          (expected.norm() * mesh->face_area(face));
+                EXPECT_LE(pressure_error, 1.e-9);
+                EXPECT_LE(flux_error, 1.e-9);
+                local_error[0] = std::max(local_error[0], pressure_error);
+                local_error[1] = std::max(local_error[1], flux_error);
+                if (region(left) != region(right))
+                {
+                    ++joins;
+                    cut_joins += !mesh->is_owned_cell(right);
+                    const auto area = mesh->face_area_vector(face);
+                    const auto normal = delta * (delta.dot(area) / delta.dot(delta));
+                    tangential += std::abs(expected.dot(area - normal));
+                }
+            }
+            EXPECT_GT(global_sum(*mesh, joins), 0.);
+            EXPECT_GT(global_sum(*mesh, tangential), 0.);
+            for (size_t c = 0; c < target.size(); ++c)
+            {
+                const double relative_error =
+                    (velocity.owned_value(static_cast<LO>(c)) - expected).norm() / expected.norm();
+                EXPECT_LE(relative_error, 1.e-9);
+                local_error[2] = std::max(local_error[2], relative_error);
+            }
+            Teuchos::reduceAll(
+                *mesh->owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 3, local_error.data(), error.data());
+            const std::string prefix = partitioned ? "topology_aware_" : "contiguous_";
+            record_metric(prefix + "max_scaled_jump_error", error[0]);
+            record_metric(prefix + "max_scaled_flux_error", error[1]);
+            record_metric(prefix + "max_relative_velocity_error", error[2]);
+        }
+        motion.rollback_trial();
+        EXPECT_EQ(grid.geometry->axial_edges().back(), height);
+        if (partitioned && mesh->owned_cell_map()->getComm()->getSize() > 1)
+            EXPECT_GT(global_sum(*mesh, cut_joins), 0.);
+    }
 }
 
 TEST_F(LowMachAnnularComposite, UniformHeatChangesTheMergedCapAndRetainsSignedWorkThroughRollback)
@@ -677,10 +892,10 @@ struct AnnularGas
     AnnularGas& operator=(const AnnularGas&) = delete;
 };
 
-TEST_F(LowMachAnnularComposite, OverlapFilmConductionAndCelataEscapeShareTheMovingViscousFrame)
+void check_overlap_film(bool corners)
 {
     constexpr double dt = 1. / 1024.;
-    const Annulus grid(false, true);
+    const Annulus grid(corners, true);
     AnnularGas gas(grid, true);
     ASSERT_TRUE(gas.family->join_has_overlap(0));
     ASSERT_EQ(gas.family->total_moment_width(), 10u);
@@ -708,7 +923,7 @@ TEST_F(LowMachAnnularComposite, OverlapFilmConductionAndCelataEscapeShareTheMovi
     EXPECT_EQ(grid.geometry->axial_edges().back(), height);
     EXPECT_EQ(gas.flow->state().time, 0.);
 
-    double vented = 0., sweep = 0., internal = 0.;
+    double vented = 0., sweep = 0., internal = 0., joined = 0., sloped_sweeps = 0.;
     std::array<double, 10> cap_moments{};
     for (const auto face : gas.flow->volume_flux().owned_face_ids())
     {
@@ -717,6 +932,16 @@ TEST_F(LowMachAnnularComposite, OverlapFilmConductionAndCelataEscapeShareTheMovi
         if (!grid.mesh->is_geometry_exterior_face(face))
         {
             internal += family.forward.mass_kg + family.backward.mass_kg;
+            if (corners)
+            {
+                const auto region = [&](LO cell)
+                { return grid.geometry->native_cell(grid.mesh->cell_geometry_global_id(cell)).first; };
+                if (region(grid.mesh->owner_cell(face)) != region(grid.mesh->neighbor_cell(face)))
+                    joined += family.forward.mass_kg + family.backward.mass_kg;
+                const auto area = grid.mesh->face_area_vector(face);
+                if (area.z != 0. && (area.x != 0. || area.y != 0.))
+                    sloped_sweeps += std::abs(packet.mesh_volume_flux);
+            }
             continue;
         }
         EXPECT_EQ(packet.carrier_volume_flux, packet.mesh_volume_flux);
@@ -732,6 +957,11 @@ TEST_F(LowMachAnnularComposite, OverlapFilmConductionAndCelataEscapeShareTheMovi
             cap_moments[k] += family.forward.moments.moments[k];
     }
     EXPECT_GT(global_sum(*grid.mesh, internal), 0.);
+    if (corners)
+    {
+        EXPECT_GT(global_sum(*grid.mesh, joined), 0.);
+        EXPECT_GT(global_sum(*grid.mesh, sloped_sweeps), 0.);
+    }
     EXPECT_NEAR(global_sum(*grid.mesh, vented), escaped.mass_kg, 2.e-12 * escaped.mass_kg);
     EXPECT_NEAR(dt * global_sum(*grid.mesh, sweep), grid.area * (surface.geometry_elevation - height),
         256. * std::numeric_limits<double>::epsilon() * grid.area * height);
@@ -791,20 +1021,34 @@ TEST_F(LowMachAnnularComposite, OverlapFilmConductionAndCelataEscapeShareTheMovi
             global_sum(*grid.mesh, moment_scale[0] + moment_scale[5]));
     const double gain = global_sum(*grid.mesh, liquid_gain);
     EXPECT_GT(gain, 0.);
-    EXPECT_NEAR(gain, global_sum(*grid.mesh, lost_gas), 1.e-12 * global_sum(*grid.mesh, before_mass));
-    EXPECT_NEAR(global_sum(*grid.mesh, material) + escaped.mass_kg, 0.,
-        gas.flow->options().conservation_relative_tolerance * global_sum(*grid.mesh, before_mass));
-    EXPECT_NEAR(global_sum(*grid.mesh, energy) + escaped.internal_energy_J, ledger.flow.pressure_work,
-        gas.flow->options().conservation_relative_tolerance * global_sum(*grid.mesh, energy_scale));
+    const double mass_scale = global_sum(*grid.mesh, before_mass);
+    const double material_defect = global_sum(*grid.mesh, material) + escaped.mass_kg;
+    const double energy_defect = global_sum(*grid.mesh, energy) + escaped.internal_energy_J - ledger.flow.pressure_work;
+    const double energy_norm = global_sum(*grid.mesh, energy_scale);
+    EXPECT_NEAR(gain, global_sum(*grid.mesh, lost_gas), 1.e-12 * mass_scale);
+    EXPECT_LE(std::abs(material_defect), gas.flow->options().conservation_relative_tolerance * mass_scale);
+    EXPECT_LE(std::abs(energy_defect), gas.flow->options().conservation_relative_tolerance * energy_norm);
+    double worst_moment = 0.;
     for (size_t k = 0; k < moment_balance.size(); ++k)
     {
         EXPECT_GT(escaped.moments.moments[k], 0.);
         EXPECT_EQ(ledger.flow.eqmom_beta_projection[1].moments[k], 0.);
         EXPECT_NEAR(
             global_sum(*grid.mesh, cap_moments[k]), escaped.moments.moments[k], 2.e-12 * escaped.moments.moments[k]);
-        EXPECT_NEAR(global_sum(*grid.mesh, moment_balance[k]) + escaped.moments.moments[k], 0.,
-            gas.flow->options().conservation_relative_tolerance * global_sum(*grid.mesh, moment_scale[k]));
+        const double defect = global_sum(*grid.mesh, moment_balance[k]) + escaped.moments.moments[k];
+        const double stock = global_sum(*grid.mesh, moment_scale[k]);
+        EXPECT_GT(stock, 0.);
+        EXPECT_LE(std::abs(defect), gas.flow->options().conservation_relative_tolerance * stock);
+        worst_moment = std::max(worst_moment, std::abs(defect) / stock);
     }
+    record_metric("global_cells", grid.reference.counts.cells);
+    record_metric("height_change_m", surface.geometry_elevation - height);
+    record_metric("escaped_mass_kg", escaped.mass_kg);
+    record_metric("relative_material_defect", std::abs(material_defect) / mass_scale);
+    record_metric("scaled_energy_defect", std::abs(energy_defect) / energy_norm);
+    record_metric("max_relative_transport_moment_defect", worst_moment);
+    record_metric("maximum_occupancy_error", ledger.flow.maximum_occupancy_error);
+    record_metric("maximum_continuity_residual", ledger.flow.maximum_continuity_residual);
     EXPECT_GT(ledger.flow.wall_viscous_impulse.norm(), 0.);
     EXPECT_EQ(controller.diagnostics().vented_surface->receiver.at(1)->count, 0.);
     controller.commit(trial);
@@ -812,6 +1056,16 @@ TEST_F(LowMachAnnularComposite, OverlapFilmConductionAndCelataEscapeShareTheMovi
     EXPECT_EQ(grid.geometry->axial_edges().back(), surface.geometry_elevation);
     EXPECT_THROW(controller.commit(trial), std::exception);
     EXPECT_EQ(controller.diagnostics().vented_surface->receiver.at(1)->count, escaped.count);
+}
+
+TEST_F(LowMachAnnularComposite, OverlapFilmConductionAndCelataEscapeShareTheMovingViscousFrame)
+{
+    check_overlap_film(false);
+}
+
+TEST_F(LowMachAnnularComposite, MiteredOverlapFilmConductionAndCelataEscape)
+{
+    check_overlap_film(true);
 }
 
 TEST_F(LowMachAnnularComposite, ExhaustedCoupledBudgetCannotPublishAPartialHeight)

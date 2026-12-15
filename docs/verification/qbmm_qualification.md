@@ -46,12 +46,25 @@ Gate 5 passes on both metrics at both step counts. Weighting gross transfer by p
 
 `testLowMachAnnularComposite` uses the polygonal annular mesh factory,
 the native flow solver and the reacting controller. Run the discovered
-serial tests and `LowMachAnnularComposite_{2,4}procs`. The following
+serial tests, `LowMachAnnularComposite_{2,4}procs` and the separate
+`LowMachAnnularGasIntegration_{2,4}procs` registrations. The following
 checks exercise the component contracts together.
 
 - Compare polygon area with the inscribed outer polygon minus the
   circumscribed inner polygon. Check both contiguous and topology-aware
   layouts, including mitered transitions, and reject incomplete caps.
+- Manufacture a linear pressure increment on the moving mitered grid.
+  Compare every interior pressure jump and signed normal flux, every
+  prescribed exterior sweep and the velocity in every cell. Scale jump
+  errors by the gradient norm times the center separation and flux
+  errors by the velocity norm times the face area. Require nonzero
+  tangential contributions at joins and a join across a partition.
+- Verify a rounded uniform-density hydrostatic column remains exactly
+  at rest. On a stratified mitered mesh, integrate the density head
+  along a spanning tree and check the remaining edges for a closed
+  loop with nonzero head. Measure the residual speed at two timesteps
+  and require it to decrease with step size. A lateral perturbation must
+  still accelerate the fluid in the expected direction.
 - Check signed work and recovered pressure and temperature in a closed
   liquid and dispersed-gas piston for all four sectional schemes. The
   liquid volume remains fixed and both phases contribute to heat capacity.
@@ -65,6 +78,17 @@ checks exercise the component contracts together.
   the two-phase energy and momentum balances, and a single credit to
   the accepted receiver. Reject exhausted corrector budgets and
   single-rank late failure without consuming an earlier valid trial.
+- Repeat the active gas balance on a mitered annulus. Require nonzero
+  gas transfer between regions and nonzero sweep on sloped faces.
+  Report the material and moment defects relative to the corresponding
+  initial stock and the energy defect relative to the sum of absolute
+  old and new phase energies.
+- Supply zero, heating and cooling vessel fluxes. Compare the participant
+  and fluid ledgers with the signed flux times both wetted polygon
+  perimeters, the trial height and the timestep. Restore the original
+  participant and receiver after two commits. For ordered interphase
+  heat, verify paired signed transfers, the absence of capillary
+  redistribution and per-phase energy including pressure work.
 - Run `LowMachAnnularV14Fresh_{1,2,4}procs_{Write,Read}` in separate
   processes. Compare the complete canonical second-step archive with
   uninterrupted advancement, including the cumulative receiver. For
@@ -72,6 +96,16 @@ checks exercise the component contracts together.
   checkpoint explicitly. Recompute checksums after perturbing a single
   rank's geometry fingerprint, old volume or interior swept rate.
   Each failure must leave an earlier valid preview committable.
+
+Related checks in `LowMachQbmmPlanarALETest` exercise discrete kinetic
+packets, both linear limiters, a nonunit reference interval and immediate
+re-export of a discrete archive to v14. `LowMachPressureContractsTest`
+compares a quadratic field on two skew grids. `LowMachFaceTransportTest`
+isolates a swept corner so every angular seam pair crosses a rank cut.
+`LowMachViscousWallALE` checks exact viscous power for rigid rotation
+and linear shear, plus expansion, contraction and rollback on annular
+caps. Include `LowMachAnnularWallIntegration_{2,4}procs` for the larger
+wall fixture.
 
 These are manufactured checks of the discretization and transactions.
 The material and film parameters do not establish physical validity for
