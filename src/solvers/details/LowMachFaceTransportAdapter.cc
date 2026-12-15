@@ -32,6 +32,10 @@ using detail::binary64::product;
 using detail::binary64::product_terms;
 using MV = Pack::multi_vector_type;
 using Vec3 = Mesh::Vec3;
+bool uses_composite_fourier(const Mesh& mesh, const Options& options)
+{
+    return options.fourier && std::holds_alternative<Mesh::MultiRegionPtr>(mesh.variant());
+}
 double narrow(double value)
 {
     require(std::isfinite(value), "Face transport amount/energy is not finitely representable without underflow.");
@@ -295,11 +299,13 @@ LowMachFaceTransportAdapter::LowMachFaceTransportAdapter(std::shared_ptr<const M
             }
             else
                 require_nonperiodic_native_topology(*mesh_);
-            if (const auto* composite = std::get_if<Mesh::MultiRegionPtr>(&mesh_->variant()))
-                if (options_.fourier)
-                    require(low_mach_detail::closed_affine_composite(**composite),
-                        "Composite Fourier contact requires closed conforming rectilinear or extruded regions.");
-            text << ':' << static_cast<int>(topology_);
+            const bool composite = uses_composite_fourier(*mesh_, options_);
+            if (composite)
+                require(low_mach_detail::closed_affine_composite(*std::get<Mesh::MultiRegionPtr>(mesh_->variant())),
+                    "Composite Fourier contact requires closed conforming rectilinear or extruded regions.");
+            // The two-sided gradient stencil introduces extra imports and an export,
+            // including on ranks with no incident faces.
+            text << ':' << static_cast<int>(topology_) << ':' << composite;
             signature = text.str();
             owned_cells_ = mesh_->owned_cell_map();
             overlap_cells_ = mesh_->overlap_cell_map();
@@ -395,8 +401,7 @@ struct LowMachFaceTransportAdapter::Preview
         : adapter(producer), context(stage), post_chemistry(donors), prepared_caloric_guesses(caloric_guesses),
           owner_parts(predecessor_parts), raw_authority(use_raw_authority), ns(adapter.catalog_->species().size()),
           np(adapter.compartments_.size()), physical(adapter.options_.physical_phase), sample_columns(ns),
-          packet_columns(ns), composite_fourier(adapter.options_.fourier &&
-                                                std::holds_alternative<Mesh::MultiRegionPtr>(adapter.mesh_->variant()))
+          packet_columns(ns), composite_fourier(uses_composite_fourier(*adapter.mesh_, adapter.options_))
     {
     }
 
