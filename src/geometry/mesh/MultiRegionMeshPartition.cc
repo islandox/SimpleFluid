@@ -20,7 +20,7 @@ using Vec3 = MeshUtils::Vec3;
 constexpr uint64_t partition_magic = 0x5346524547490002ULL;
 struct Writer
 {
-    detail::PacketWriter pack;
+    ::SimpleFluid::detail::PacketWriter pack;
     template<class T> void value(const T& v) { pack.value<T>(v); }
     template<class Range> void array(const Range& values)
     {
@@ -45,7 +45,7 @@ struct Reader
         : pack(payload, "Truncated composite partition packet.")
     {
     }
-    detail::PacketReader pack;
+    ::SimpleFluid::detail::PacketReader pack;
     template<class T> T value() { return pack.value<T>(); }
     size_t count(size_t minimum_bytes = 1)
     {

@@ -78,7 +78,15 @@ void expect_matrix_equal(const Pack::matrix_type& expected, const Pack::matrix_t
     for (std::size_t r = 0; r < expected.getLocalNumRows(); ++r)
     {
         const auto lid = static_cast<LO>(r);
-        EXPECT_EQ(matrix_row(actual, lid), matrix_row(expected, lid));
+        const auto actual_row = matrix_row(actual, lid);
+        const auto expected_row = matrix_row(expected, lid);
+        ASSERT_EQ(actual_row.size(), expected_row.size());
+        for (const auto& [col, expected_val] : expected_row)
+        {
+            const auto it = actual_row.find(col);
+            ASSERT_NE(it, actual_row.end());
+            EXPECT_DOUBLE_EQ(it->second, expected_val);
+        }
     }
 }
 

@@ -6,7 +6,9 @@ import io
 import json
 from pathlib import Path
 import subprocess
+import sys
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
@@ -68,7 +70,7 @@ class RegionAccuracyRunnerTest(unittest.TestCase):
     def setUp(self):
         temporary = tempfile.TemporaryDirectory()
         self.addCleanup(temporary.cleanup)
-        self.build = Path(temporary.name) / "build with spaces"
+        self.build = Path(temporary.name).resolve(strict=True) / "build with spaces"
         self.executable = self.build / "bin/unitTests/FVM/Debug/testRegionQualification"
         self.executable.parent.mkdir(parents=True)
         self.executable.write_bytes(b"qualification executable")
@@ -85,11 +87,20 @@ class RegionAccuracyRunnerTest(unittest.TestCase):
         self.output = self.build / "accuracy"
         self.report = self.output / "accuracy.json"
 
-    def run_main(self, launch):
-        args = ["run_region_accuracy.py", "--executable", str(self.executable), "--output", str(self.output),
+    def run_main(self, launch, *, executable=None):
+        args = ["run_region_accuracy.py", "--executable", str(executable or self.executable), "--output", str(self.output),
                 "--ranks", "1", "2", "--mpiexec", "synthetic-mpi"]
-        with patch("sys.argv", args), patch.object(runner.subprocess, "run", side_effect=launch), \
-                patch.object(runner.subprocess, "check_output", return_value="synthetic source"), \
+        # Replace only runner.subprocess so stdlib callers (e.g. platform.platform()
+        # invoking subprocess.check_output(["file", ...]) for raw bytes on macOS)
+        # continue using the real subprocess module unmodified.
+        fake_subprocess = SimpleNamespace(
+            run=launch,
+            check_output=lambda *_, **__: "synthetic source",
+            PIPE=subprocess.PIPE,
+            STDOUT=subprocess.STDOUT,
+            TimeoutExpired=subprocess.TimeoutExpired,
+        )
+        with patch("sys.argv", args), patch.object(runner, "subprocess", fake_subprocess), \
                 redirect_stdout(io.StringIO()):
             return runner.main()
 
@@ -99,6 +110,16 @@ class RegionAccuracyRunnerTest(unittest.TestCase):
             self.assertEqual(command[:3], ["synthetic-mpi", "-n", "2"])
         self.assertEqual(command[-2:], [str(self.executable), "--gtest_color=no"])
         return subprocess.CompletedProcess(command, 0, diagnostic_log(2 if mpi else 1))
+
+    def test_symlinked_build_uses_canonical_launch_and_report_paths(self):
+        alias = self.build.parent / "build link"
+        alias.symlink_to(self.build, target_is_directory=True)
+        executable = alias / self.executable.relative_to(self.build)
+        self.assertEqual(self.run_main(self.successful_launch, executable=executable), 0)
+        report = json.loads(self.report.read_text())
+        self.assertEqual(report["executable"], str(self.executable))
+        self.assertEqual(set(report["project_shared_libraries"]), {str(self.fvm), str(self.solvers)})
+        self.assertEqual(set(report["build_configuration"]), {str(self.cache), str(self.commands)})
 
     def test_multiconfig_report_fingerprints_actual_build_tree(self):
         # Decoys at the former guessed paths must not enter the manifest.
@@ -179,6 +200,20 @@ class RegionAccuracyRunnerTest(unittest.TestCase):
                 with self.assertRaisesRegex(RuntimeError, "project shared library changed"):
                     self.run_main(launch)
                 self.assertFalse(json.loads(self.report.read_text())["executed_artifacts_unchanged"])
+
+    def test_non_git_check_output_retains_bytes_for_platform_probe(self):
+        # Python 3.15 on macOS invokes subprocess.check_output(["file", ...])
+        # inside platform.platform() expecting raw bytes for .decode("latin-1").
+        def probe_platform():
+            raw = subprocess.check_output([sys.executable, "-c", "print('ok')"])
+            return raw.decode("latin-1").strip()
+
+        with patch.object(runner.platform, "platform", side_effect=probe_platform):
+            self.assertEqual(self.run_main(self.successful_launch), 0)
+        report = json.loads(self.report.read_text())
+        self.assertEqual(report["platform"], "ok")
+        self.assertEqual(report["source_commit"], "synthetic source")
+        self.assertEqual(report["source_status"], "synthetic source")
 
 
 if __name__ == "__main__":

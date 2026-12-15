@@ -189,7 +189,7 @@ void read_solver_cell(IoReader& r, Solver::CellState& cell, const Solver::Option
         {
             require(uses_qbmm_kinetic_transport(options.qbmm_model) && a < cell.qbmm_kinetic_closure.size(),
                 "Unexpected kinetic closure in coupled v14 restart.");
-            auto& kc = cell.qbmm_kinetic_closure[a].emplace();
+            auto& kc = cell.qbmm_kinetic_closure[a].emplace(Solver::QbmmKineticClosure{});
             kc.active_atoms = r.word();
             require(kc.active_atoms <= kc.node_velocities.size(), "Invalid kinetic atom count.");
             kc.node_velocities[0] = r.vector();

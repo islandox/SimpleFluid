@@ -18,6 +18,7 @@
 #include <numeric>
 #include <optional>
 #include <sstream>
+#include <vector>
 
 namespace
 {
@@ -233,6 +234,14 @@ TEST(LowMachMixtureSolverTest, RejectedTurbulentReinitializationPreservesAccepte
     Solver solver(grid, {gas}, controls);
     solver.initialize(state(*grid, gas));
     const auto before = solver.state();
+    std::vector<double> before_density(before.cells.size());
+    for (size_t c = 0; c < before.cells.size(); ++c)
+    {
+        const auto lid = static_cast<LO>(c);
+        before_density[c] = solver.density().owned_value(lid);
+        const auto& moles = before.cells[c].phases[0].moles;
+        EXPECT_DOUBLE_EQ(before_density[c], (moles[0] * .018 + moles[1] * .032) / grid->cell_volume(lid));
+    }
     const auto turbulence = *solver.diagnostics().turbulence;
     const auto retained = solver.preview(0.01);
     auto replacement = state(*grid, gas, true);
@@ -254,9 +263,7 @@ TEST(LowMachMixtureSolverTest, RejectedTurbulentReinitializationPreservesAccepte
             EXPECT_EQ(cell.turbulent_kinetic_energy, before.cells[c].turbulent_kinetic_energy);
             EXPECT_EQ(cell.specific_dissipation_rate, before.cells[c].specific_dissipation_rate);
             EXPECT_EQ(solver.velocity().owned_value(static_cast<LO>(c)), before.cells[c].velocity);
-            const auto& moles = before.cells[c].phases[0].moles;
-            EXPECT_EQ(solver.density().owned_value(static_cast<LO>(c)),
-                (moles[0] * .018 + moles[1] * .032) / grid->cell_volume(static_cast<LO>(c)));
+            EXPECT_EQ(solver.density().owned_value(static_cast<LO>(c)), before_density[c]);
         }
         for (const auto face : solver.volume_flux().owned_face_ids())
             EXPECT_EQ(solver.volume_flux().owned_value(face), 0.0);

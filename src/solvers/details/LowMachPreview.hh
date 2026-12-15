@@ -74,7 +74,7 @@ private:
     const bool balanced_planar = forced_planar && controller && controller->reacting_source_authority;
     const bool forced_fixed_capillary = !ale && capillary && force.has_value() && coherent_qbmm;
     const bool physical_walls = viscous_momentum_detail::enabled(d->options);
-    const bool may_hold_material_guess = vented && physical_walls && d->composite_skew;
+    const bool may_hold_material_guess = physical_walls && ((vented && d->composite_skew) || (!ale && d->turbulence));
     const bool balanced_fixed_walls =
         !ale && physical_walls && force && controller && controller->reacting_source_authority;
     const bool balanced_forcing =

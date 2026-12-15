@@ -637,6 +637,45 @@ TEST_F(LowMachTurbulenceTest, UniformTurbulencePreservesConstantStateAcrossDensi
     }
 }
 
+TEST_F(LowMachTurbulenceTest, TinyWallNormalImpulseStillRequiresConvergedDeviatoricStress)
+{
+    const auto ranks = static_cast<std::size_t>(world_ranks());
+    auto mesh = make_box_mesh({0.0, 1.0}, {0.0, 1.0}, {0.0, 1.0}, {ranks, 1, 1});
+    auto opts = base_flow_options();
+    attach_box_walls(opts, false, WallCondition::Slip, WallCondition::Slip, WallCondition::Slip);
+    constexpr double k = 0.5, omega = 2.0, dt = 0.1, molar_mass = 0.024;
+    opts.turbulence.model = TurbulenceModelType::SSTKOmega;
+    opts.turbulence.initial_wall_distance = 0.5;
+    opts.turbulence.initial_turbulent_kinetic_energy = k;
+    opts.turbulence.initial_specific_dissipation_rate = omega;
+    opts.turbulence.include_isotropic_reynolds_stress = false;
+
+    // A single unit cube has no interior pressure correction. Each y wall contributes
+    // -(4/3) mu_t u_y / (1/2), with mu_t = rho k/omega for the accepted resting state.
+    constexpr double mass = kRefPressure * molar_mass / (kGasConstant * kRefTemperature);
+    constexpr double impulse = mass * 1.0e-15;
+    constexpr double expected = impulse / (mass * (1.0 + (16.0 / 3.0) * (k / omega) * dt));
+    std::vector<Flow::CellSources> sources(mesh->num_owned_cells());
+    for (auto& source : sources)
+        source.momentum.y = impulse;
+
+    auto setup = GasMixtureSetup::create(mesh, opts, molar_mass, molar_mass, 0.0);
+    const auto diag = setup.flow->advance(dt, sources);
+    EXPECT_GT(diag.correctors, 1);
+    for (const auto& cell : setup.flow->state().cells)
+        EXPECT_NEAR(cell.velocity.y, expected, 1.0e-10 * expected);
+    EXPECT_NEAR(diag.wall_viscous_impulse.y, mass * expected - impulse, 1.0e-10 * impulse);
+
+    opts.maximum_correctors = 1;
+    auto limited = GasMixtureSetup::create(mesh, opts, molar_mass, molar_mass, 0.0);
+    const auto before = limited.flow->state();
+    EXPECT_THROW((void) limited.flow->advance(dt, sources), std::runtime_error);
+    expect_exact_state_parity(limited.flow->state(), before);
+    EXPECT_EQ(limited.flow->state().revision, before.revision);
+    for (std::size_t c = 0; c < before.cells.size(); ++c)
+        EXPECT_EQ(limited.flow->velocity().owned_value(static_cast<LO>(c)), before.cells[c].velocity);
+}
+
 TEST_F(LowMachTurbulenceTest, VariableDensityDistinguishesRhoKGradientReynoldsStressAndTurbulentConductivity)
 {
     const std::array<std::size_t, 3> x_part{static_cast<std::size_t>(world_ranks()), 1, 1};
@@ -665,6 +704,9 @@ TEST_F(LowMachTurbulenceTest, VariableDensityDistinguishesRhoKGradientReynoldsSt
 
         const auto diag = s.flow->advance(0.05);
         ASSERT_TRUE(diag.turbulence.has_value());
+        EXPECT_LE(diag.maximum_occupancy_error, opts.volume_relative_tolerance);
+        EXPECT_LE(diag.maximum_continuity_residual, opts.continuity_tolerance);
+        EXPECT_LE(diag.maximum_thermal_residual, 1.0);
         EXPECT_LT(diag.turbulence->maximum_reynolds_stress_force_n_per_m3, 1.0e-11);
         EXPECT_LT(diag.turbulence->reynolds_stress_impulse_magnitude, 1.0e-11);
         double max_u = 0.0;
