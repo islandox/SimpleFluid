@@ -227,7 +227,6 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
         collective_detail::collective_local_validation(mesh, "Low-Mach pressure row assembly",
             [&]
             {
-                matrix = Teuchos::rcp(new Pack::matrix_type(map, 8));
                 std::vector<std::vector<GO>> columns(nc);
                 std::vector<std::vector<double>> entries(nc);
                 std::vector<double> diagonal(nc, 0.0);
@@ -255,6 +254,12 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
                             gauge_coupling[cell] += coefficient;
                     }
                 }
+                // Orthogonal polygonal extrusions can also have more than
+                // seven neighbors. Count the retained entries after grounding.
+                Teuchos::Array<size_t> widths(nc);
+                for (size_t c = 0; c < nc; ++c)
+                    widths[c] = columns[c].size() + 1;
+                matrix = Teuchos::rcp(new Pack::matrix_type(map, widths()));
                 for (size_t c = 0; c < nc; ++c)
                 {
                     const GO row = map->getGlobalElement(static_cast<LO>(c));
