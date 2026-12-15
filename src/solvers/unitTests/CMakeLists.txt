@@ -497,6 +497,9 @@ add_qbmm_restart_tests(QbmmCapillaryPlanarALERestart testLowMachQbmmCapillaryPla
 add_qbmm_restart_tests(LowMachEqmomV13Fresh testLowMachEqmomPlanarALEAndRestart
     LowMachEqmomPlanarALEAndRestartTest.V3PortableProcessAndInMemoryCheckpointContinueBitwise SIMPLEFLUID_EQMOM_V13
     "low_mach;eqmom;capillary;ale;restart;transaction;empty_rank")
+add_qbmm_restart_tests(LowMachAnnularV14Fresh testLowMachAnnularComposite
+    LowMachAnnularComposite.MovingV14ContinuationMatchesUninterrupted SIMPLEFLUID_ANNULAR_ALE
+    "low_mach;reacting;multi_region;eqmom;ale;restart;transaction")
 add_qbmm_restart_tests(LowMachCoupledV14Fresh testLowMachMultiphysicsQualification
     LowMachMultiphysicsQualificationTest.FreshProcessV14ContinuationMatchesUninterrupted SIMPLEFLUID_PHASE6_V14
     "low_mach;reacting;turbulence;vessel_thermal;free_surface;eqmom;restart;transaction;empty_rank")

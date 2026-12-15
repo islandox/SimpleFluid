@@ -6,10 +6,13 @@
 #include "solvers/LowMachQbmmCelata2007Slip.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "solvers/details/LowMachEqmomNativeSources.hh"
+#include "solvers/unitTests/CoupledRestartTestSupport.hh"
+#include "solvers/unitTests/QbmmRestartTestSupport.hh"
 #include "utils/testing_environment.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
 #include <gtest/gtest.h>
@@ -163,7 +166,11 @@ struct Liquid
                 return LinearCompressibleMixtureLiquid{
                     temperature, ambient, density, capacity, expansion, compressibility, 0., 0., 0.};
             });
-        flow = std::make_shared<Flow>(mesh, std::vector{eos}, controls());
+        auto options = controls();
+        const auto liquid_identity = "liquid alpha " + std::to_string(std::bit_cast<std::uint64_t>(expansion)) +
+                                     " chi " + std::to_string(std::bit_cast<std::uint64_t>(compressibility));
+        options.qbmm_eos_law_identities = {ThermalLawIdentity{liquid_identity, 1, catalog->fingerprint()}};
+        flow = std::make_shared<Flow>(mesh, std::vector{eos}, options);
         Flow::State state;
         state.thermodynamic_pressure = ambient;
         const auto lease = acquire_mesh_execution(*mesh);
@@ -850,6 +857,246 @@ TEST_F(LowMachAnnularComposite, RankLocalReceiverRejectionKeepsTheEarlierGasTria
     EXPECT_GT(flow.maximum_fourier_gross_comparison_uncertainty_j.value_or(0.), 0.);
     if (!flow.gross_residual_evaluations.empty())
         EXPECT_GE(flow.maximum_event_residual, flow.gross_residual_evaluations.back().normalized_residual);
+}
+
+namespace Restart = Testing::QbmmRestart;
+using coupled_restart_test::canonical_v14_body;
+
+struct FrameOffsets
+{
+    size_t geometry, old_volumes, sweeps, origin;
+};
+
+FrameOffsets moving_offsets(const coupled_restart_test::Envelope& view)
+{
+    namespace wire = coupled_restart_io;
+    wire::Reader r(view.solver);
+    const auto offset = [&] { return static_cast<size_t>(r.remaining.data() - view.body.data()); };
+    (void) r.word(); // Partition.
+    const auto geometry = offset();
+    (void) r.word();
+    (void) r.number(); // Time.
+    (void) r.word();   // Revision.
+    (void) r.number(); // Pressure.
+    (void) r.word();   // Generation.
+    (void) r.word();   // Logical geometry.
+    r.expect_word(0, "Unexpected discrete QBMM family.");
+    for (int i = 0; i < 2; ++i)
+        if (r.flag())
+            (void) r.vector();
+    for (int i = 0; i < 3; ++i)
+        (void) r.flag();
+    if (r.flag())
+        (void) r.word();
+    r.expect_word(1, "Expected a moving archive.");
+    (void) r.number(); // Surface.
+    const auto old_volumes = offset() + wire::word_size;
+    (void) r.double_vector();
+    (void) r.double_vector();
+    const auto sweeps = offset() + wire::word_size;
+    (void) r.double_vector();
+    // Motion diagnostics have 3 kinematic values, 2 epochs, 2 GCL residuals,
+    // 2 counts, 7 quality metrics and the trial flag.
+    for (int i = 0; i < 3 + 2 + 2 + 2 + 7; ++i)
+        (void) r.word();
+    r.expect_word(0, "Unexpected active motion trial in the archive.");
+    r.expect_word(1, "Missing QBMM publication.");
+    return {geometry, old_volumes, sweeps, offset()};
+}
+
+TEST_F(LowMachAnnularComposite, MovingV14ContinuationMatchesUninterrupted)
+{
+    constexpr double dt = 1. / 1024.;
+    const Annulus grid(false, true, height / 2.);
+    AnnularGas gas(grid, false);
+    const auto& comm = *grid.mesh->owned_cell_map()->getComm();
+    auto& controller = *gas.controller;
+    if (const auto* input = std::getenv("SIMPLEFLUID_ANNULAR_ALE_READ"))
+    {
+        const auto archive = Restart::read_restart(comm, input, ".first");
+        const auto expected = Restart::read_restart(comm, input, ".second");
+        controller.restore_coupled_restart(archive);
+        EXPECT_NE(grid.geometry->axial_edges().back(), height);
+        const auto next = controller.advance(dt);
+        EXPECT_GT(next.vented_surface->receiver.at(1)->count, next.flow.eqmom_escape.at(1)->count);
+        EXPECT_EQ(canonical_v14_body(controller.serialize_coupled_restart()), canonical_v14_body(expected));
+        return;
+    }
+
+    const auto trial = controller.preview(dt);
+    double interior_sweep = 0.;
+    for (const auto face : gas.flow->volume_flux().owned_face_ids())
+        if (!grid.mesh->is_geometry_exterior_face(face))
+            interior_sweep += std::abs(trial.owned_phase_transport()[face].mesh_volume_flux);
+    EXPECT_GT(global_sum(*grid.mesh, interior_sweep), 0.);
+    controller.commit(trial);
+    const auto first = controller.diagnostics();
+    EXPECT_GT(first.flow.eqmom_escape.at(1)->count, 0.);
+    EXPECT_NE(first.vented_surface->geometry_elevation, height);
+    const auto archive = controller.serialize_coupled_restart();
+    const auto checkpoint = controller.checkpoint();
+    (void) controller.advance(dt);
+    const auto expected = controller.serialize_coupled_restart();
+    if (const auto* output = std::getenv("SIMPLEFLUID_ANNULAR_ALE_WRITE"))
+    {
+        Restart::write_restart(comm, output, ".first", archive);
+        Restart::write_restart(comm, output, ".second", expected);
+        return;
+    }
+    const auto epoch = grid.mesh->geometry_epoch();
+    controller.restore(checkpoint);
+    EXPECT_GT(grid.mesh->geometry_epoch(), epoch);
+    const auto restored = controller.serialize_coupled_restart();
+    namespace wire = coupled_restart_io;
+    const auto first_frame = coupled_restart_test::decode_envelope(archive);
+    const auto origin = moving_offsets(first_frame).origin;
+    wire::Reader(first_frame.body.subspan(origin))
+        .expect_word(static_cast<std::uint64_t>(Flow::QbmmStateOrigin::Corrector), "Expected a published corrector.");
+    auto expected_checkpoint = canonical_v14_body(archive);
+    wire::Writer checkpoint_tag;
+    checkpoint_tag.word(static_cast<std::uint64_t>(Flow::QbmmStateOrigin::Checkpoint));
+    std::copy(checkpoint_tag.bytes.begin(), checkpoint_tag.bytes.end(), expected_checkpoint.begin() + origin);
+    EXPECT_EQ(canonical_v14_body(restored), expected_checkpoint);
+    const Annulus fresh(false, true, height / 2.);
+    AnnularGas resumed(fresh, false);
+    resumed.controller->restore_coupled_restart(restored);
+    EXPECT_EQ(fresh.geometry->axial_edges(), grid.geometry->axial_edges());
+    for (const auto face : gas.flow->volume_flux().owned_face_ids())
+        EXPECT_EQ(resumed.flow->volume_flux().owned_value(face), gas.flow->volume_flux().owned_value(face));
+    (void) resumed.controller->advance(dt);
+    EXPECT_EQ(canonical_v14_body(resumed.controller->serialize_coupled_restart()), canonical_v14_body(expected));
+
+    // Restore an interval whose predecessor is already displaced from the
+    // reference geometry. Compare the entire motion history before the origin.
+    controller.restore_coupled_restart(expected);
+    EXPECT_EQ(grid.geometry->axial_edges(), fresh.geometry->axial_edges());
+    const auto reencoded = controller.serialize_coupled_restart();
+    const auto interval = [](std::span<const std::byte> archive)
+    {
+        const auto frame = coupled_restart_test::decode_envelope(archive);
+        const auto offsets = moving_offsets(frame);
+        return frame.body.subspan(offsets.old_volumes, offsets.origin - offsets.old_volumes);
+    };
+    EXPECT_TRUE(std::ranges::equal(interval(reencoded), interval(expected)));
+}
+
+enum class CorruptField
+{
+    Geometry,
+    OldVolume,
+    Sweep
+};
+
+std::vector<std::byte> corrupt_moving_frame(const Mesh& mesh, std::span<const std::byte> shard, CorruptField field)
+{
+    namespace wire = coupled_restart_io;
+    const auto view = coupled_restart_test::decode_envelope(shard);
+    const auto [geometry, old_volumes, sweeps, origin] = moving_offsets(view);
+    std::vector<std::byte> body(view.body.begin(), view.body.end());
+    const auto& comm = *mesh.owned_cell_map()->getComm();
+    if (comm.getRank() == 0)
+    {
+        size_t word = geometry;
+        if (field == CorruptField::OldVolume)
+            word = old_volumes;
+        if (field == CorruptField::Sweep)
+        {
+            size_t face = 0;
+            while (face < mesh.num_owned_faces() && mesh.is_geometry_exterior_face(static_cast<LO>(face)))
+                ++face;
+            EXPECT_LT(face, mesh.num_owned_faces());
+            if (face < mesh.num_owned_faces())
+                word = sweeps + face * wire::word_size;
+        }
+        // A low-bit error in an old volume or a zero internal sweep is
+        // invisible to the finite GCL tolerance. The affine replay is exact.
+        body.at(word) ^= std::byte{1};
+    }
+    Restart::append_restart_checksums(comm, body);
+    return body;
+}
+
+TEST_F(LowMachAnnularComposite, ChecksummedRestagingFailureLeavesGeometryFieldsAndReceiverUntouched)
+{
+    constexpr double dt = 1. / 1024.;
+    const Annulus original(false, false, height);
+    AnnularGas writer(original, false);
+    (void) writer.controller->advance(dt);
+    const auto saved = writer.controller->serialize_coupled_restart();
+    const Annulus target(false, false, height);
+    AnnularGas receiver(target, false);
+    const auto retained = receiver.controller->preview(dt);
+    const auto epoch = target.mesh->geometry_epoch();
+    const auto prior = receiver.controller->serialize_coupled_restart();
+    for (const auto field : {CorruptField::Geometry, CorruptField::OldVolume, CorruptField::Sweep})
+    {
+        SCOPED_TRACE(static_cast<int>(field));
+        const auto altered = corrupt_moving_frame(*target.mesh, saved, field);
+        try
+        {
+            receiver.controller->restore_coupled_restart(altered);
+            ADD_FAILURE() << "Accepted a checksummed but inconsistent composite frame.";
+        }
+        catch (const std::exception& error)
+        {
+            const auto expected = field == CorruptField::Geometry    ? "restored planar geometry differs"
+                                  : field == CorruptField::OldVolume ? "composite old volume differs"
+                                                                     : "composite face sweep differs";
+            const bool culprit = target.mesh->owned_cell_map()->getComm()->getRank() == 0;
+            EXPECT_NE(
+                std::string(error.what()).find(culprit ? expected : "planar restored geometry failed on another rank"),
+                std::string::npos)
+                << error.what();
+        }
+        EXPECT_EQ(target.mesh->geometry_epoch(), epoch);
+        EXPECT_EQ(target.geometry->axial_edges().back(), height);
+        EXPECT_EQ(receiver.flow->state().time, 0.);
+        EXPECT_EQ(receiver.controller->serialize_coupled_restart(), prior);
+    }
+    receiver.controller->commit(retained);
+    EXPECT_EQ(canonical_v14_body(receiver.controller->serialize_coupled_restart()), canonical_v14_body(saved));
+}
+
+TEST_F(LowMachAnnularComposite, V14RequiresTheOriginalFrozenRegionCatalogOnEmptyOwners)
+{
+    using Composite = Mesh::MultiRegion;
+    const auto make = [](const std::string& name)
+    {
+        const auto region = Meshes::cartesian_region(name, {{{0., 1.}, {0., 1.}, {0., height}}});
+        auto mesh =
+            std::make_shared<Composite>(std::vector<Composite::Region>{region}, std::vector<Composite::Interface>{},
+                Meshes::InterfaceTolerance{}, Composite::BoundaryNamePolicy::MergeMatchingNames);
+        return std::make_shared<Mesh>(mesh, Mesh::DistributionOptions{.allow_empty_partitions = true});
+    };
+    const auto surface = [](const SP<Mesh>& mesh)
+    {
+        MixtureVentedSurfaceOptions cap;
+        cap.mesh = mesh;
+        cap.top_boundary = "zmax";
+        cap.ambient_pressure = ambient;
+        cap.vessel = {.bottom_elevation = 0., .top_elevation = 1., .cross_section_area = 1.};
+        cap.coupling.minimum_absolute_pressure = 2.;
+        cap.coupling.maximum_absolute_pressure = 32.;
+        return cap;
+    };
+    const auto original = make("first"), changed = make("different");
+    const Liquid writer(original, 0., 0., 0.), receiver(changed, 0., 0., 0.);
+    Coupler a(writer.flow, writer.reacting(surface(original)));
+    Coupler b(receiver.flow, receiver.reacting(surface(changed)));
+    EXPECT_EQ(
+        global_sum(*changed, changed->num_owned_cells() == 0), changed->owned_cell_map()->getComm()->getSize() - 1);
+    const auto before = b.serialize_coupled_restart();
+    const auto image = a.serialize_coupled_restart();
+    const auto local_geometry = [](std::span<const std::byte> archive)
+    {
+        coupled_restart_io::Reader r(coupled_restart_test::decode_envelope(archive).solver);
+        (void) r.word(); // Partition.
+        return r.word();
+    };
+    // The aggregate checksum would differ even on an empty rank without a local check.
+    EXPECT_NE(local_geometry(before), local_geometry(image));
+    EXPECT_THROW(b.restore_coupled_restart(image), std::exception);
+    EXPECT_EQ(b.serialize_coupled_restart(), before);
 }
 } // namespace
 } // namespace SimpleFluid::Reacting

@@ -6,6 +6,7 @@
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "solvers/ThermalStepParticipant.hh"
 #include "solvers/details/LowMachCoupledRestartIo.hh"
+#include "solvers/unitTests/CoupledRestartTestSupport.hh"
 #include "solvers/unitTests/QbmmRestartTestSupport.hh"
 #include "utils/CompensatedSum.hh"
 #include "utils/testing_environment.hh"
@@ -755,44 +756,7 @@ void expect_exact_continuation_parity(
     }
 }
 
-std::vector<std::byte> canonical_v14_body(std::span<const std::byte> shard)
-{
-    namespace wire = coupled_restart_io;
-    wire::require(shard.size() >= 2 * wire::word_size, "Truncated v14 qualification shard.");
-    // The trailer is derived from the unnormalized body and must change with these three generation words.
-    const auto body = shard.first(shard.size() - 2 * wire::word_size);
-    wire::Reader trailer(shard.last(2 * wire::word_size));
-    trailer.expect_word(wire::checksum(body), "Invalid v14 qualification shard checksum.");
-
-    wire::Reader envelope(body);
-    envelope.expect_word(wire::coupled_magic, "Wrong v14 qualification shard magic.");
-    envelope.expect_word(wire::coupled_version, "Wrong v14 qualification shard version.");
-    envelope.expect_word(wire::coupled_schema, "Wrong v14 qualification shard schema.");
-    (void) envelope.word(); // Capability flags.
-    (void) envelope.blob(); // Uniform configuration.
-    const auto* controller_generation = envelope.remaining.data();
-    (void) envelope.word();
-    (void) envelope.blob(); // Controller diagnostics.
-    if (envelope.flag())
-        (void) envelope.blob(); // Vented surface and receiver.
-    if (envelope.flag())
-        (void) envelope.blob(); // External participant.
-    wire::Reader solver(envelope.blob());
-    wire::require(envelope.remaining.empty(), "Trailing bytes in v14 qualification envelope.");
-    (void) solver.word();   // Partition fingerprint.
-    (void) solver.word();   // Geometry fingerprint.
-    (void) solver.number(); // Time.
-    (void) solver.word();   // Accepted revision.
-    (void) solver.number(); // Thermodynamic pressure.
-    const auto* trial_nonce_and_logical_geometry = solver.remaining.data();
-    (void) solver.word();
-    (void) solver.word();
-
-    std::vector<std::byte> canonical(body.begin(), body.end());
-    std::fill_n(canonical.begin() + (controller_generation - body.data()), wire::word_size, std::byte{});
-    std::fill_n(canonical.begin() + (trial_nonce_and_logical_geometry - body.data()), 2 * wire::word_size, std::byte{});
-    return canonical;
-}
+using coupled_restart_test::canonical_v14_body;
 
 void expect_same_wire_image(std::span<const std::byte> expected, std::span<const std::byte> actual)
 {
