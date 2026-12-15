@@ -28,6 +28,8 @@ public:
      * and adds any returned thermodynamic pressure increment to its uniform pressure.
      * Vented projection holds the ambient gauge and reports the unclosed volume rate for the
      * free-surface height solve. Its linearized residual includes the reported volume mode.
+     * Skew composite faces use the full least-squares gradient stencil. The resulting
+     * nonsymmetric system requires GMRES or BiCGStab and a compatible preconditioner.
      * All ranks participate, including owners with empty target and susceptibility spans.
      */
     Result project(const Equation& equation, const Equation::Input& input, const Equation::Mode& mode,

@@ -3,9 +3,11 @@
  */
 #include "FVM/ALEControlVolumeState.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
+#include "geometry/mesh/MultiRegionMesh.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "solvers/LowMachPressureDriver.hh"
 #include "utils/testing_environment.hh"
+#include <BelosTypes.hpp>
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <array>
@@ -442,6 +444,214 @@ TEST(LowMachPressureContractsTest, DrivenAnnularProjectionUsesPhysicalAreasAndIn
         for (size_t c = 0; c < target.size(); ++c)
             EXPECT_LT((velocity.owned_value(static_cast<LO>(c)) + gradient * (dt / density)).norm(), 2e-12);
     }
+}
+
+std::shared_ptr<Mesh> skew_composite(unsigned n, bool strip = false)
+{
+    S::Arr<Vector> nodes;
+    S::Arr<S::Arr<unsigned>> cells;
+    const unsigned ny = strip ? 1 : n;
+    for (unsigned j = 0; j <= ny; ++j)
+        for (unsigned i = 0; i <= n; ++i)
+        {
+            const double y = double(j) / ny;
+            nodes.push_back({double(i) / n + .375 * y, y, 0.});
+            if (i < n && j < ny)
+            {
+                const auto p = j * (n + 1) + i;
+                cells.push_back({p, p + 1, p + n + 2, p + n + 1});
+            }
+        }
+    const auto z = strip ? S::ArrReal{0., 1.} : S::ArrReal{0., .25, .5, 1.};
+    const auto child = std::make_shared<Mesh::SemiStructured>(nodes, cells, z);
+    auto geometry = std::make_shared<Mesh::MultiRegion>(
+        std::vector<Mesh::MultiRegion::Region>{S::Meshes::native_region("sheared", child)},
+        std::vector<Mesh::MultiRegion::Interface>{});
+    return std::make_shared<Mesh>(geometry, Mesh::DistributionOptions{.allow_empty_partitions = true});
+}
+
+void check_composite_cap(bool strip)
+{
+    constexpr double dt = .125, height = 1.125, defect = .03125;
+    const Vector gradient = strip ? Vector{1.25, 0., 0.} : Vector{1.25, -.75, .375};
+    const auto grid = skew_composite(strip ? 2 : 3, strip);
+    const auto comm = grid->owned_cell_map()->getComm();
+    const int local_empty = grid->num_owned_cells() == 0;
+    int empty = 0;
+    Teuchos::reduceAll(*comm, Teuchos::REDUCE_SUM, 1, &local_empty, &empty);
+    EXPECT_EQ(empty, strip ? std::max(0, comm->getSize() - 2) : 0);
+    S::PlanarALEMeshMotion<Pressure::Pack> motion(grid);
+    motion.begin_trial(height, dt);
+    const auto ale = S::FVM::make_validated_planar_ale_control_volume_state(*grid, motion);
+    Pressure equation(grid);
+    Driver driver(grid);
+    Pressure::ScalarField rho(grid, 0., "density"), pressure(grid, 0., "mechanical_pressure");
+    Pressure::VectorField velocity(grid, Vector{}, "velocity");
+    Pressure::FaceField theta(grid, 0., "material_fraction"), material(grid, 0., "relative_anchor"),
+        predictor(grid, 0., "predictor_carrier"), corrected(grid, 7., "corrected_carrier");
+    std::vector<unsigned char> cap(grid->num_owned_faces());
+    const auto density = [&](LO cell) { return 2. + grid->cell_centroid(cell).x; };
+    const auto fraction = [&](LO face) { return .5 + .125 * grid->face_centroid(face).y; };
+    const auto is_cap = [&](LO face)
+    { return grid->is_geometry_exterior_face(face) && grid->face_normal(face).z > 0.; };
+    const auto relative = [&](LO face)
+    {
+        if (grid->is_geometry_exterior_face(face))
+            return 0.;
+        const double rho_face = .5 * (density(grid->owner_cell(face)) + density(grid->neighbor_cell(face)));
+        return -dt * gradient.dot(grid->face_area_vector(face)) / rho_face;
+    };
+    for (const auto face : predictor.owned_face_ids())
+    {
+        cap[face] = is_cap(face);
+        theta.set_owned_value(face, fraction(face));
+        predictor.set_owned_value(face, ale.face_mesh_fluxes()[face]);
+        if (cap[face])
+            material.set_owned_value(face, .025 * grid->face_area(face));
+    }
+    material.sync_ghosts();
+    theta.sync_ghosts();
+    predictor.sync_ghosts();
+    // The shear preserves the unit cross-section. Its cap-cell centroid
+    // average fixes the absolute pressure correction independently of the gauge ID.
+    const auto correction = [&](LO cell)
+    { return gradient.dot(grid->cell_centroid(cell) - Vector{.6875, .5, .75 * height}); };
+    std::vector<double> target(grid->num_owned_cells()), chi(target.size());
+    for (size_t c = 0; c < target.size(); ++c)
+    {
+        const auto cell = static_cast<LO>(c);
+        rho.set_owned_value(cell, density(cell));
+        chi[c] = .0625 * grid->cell_volume(cell);
+        target[c] = chi[c] * correction(cell) / dt + defect * grid->cell_volume(cell) / height;
+        for (const auto face : grid->faces(cell))
+            target[c] += is_cap(face) ? .025 * grid->face_area(face)
+                                      : (grid->owner_cell(face) == cell ? 1. : -1.) * fraction(face) * relative(face);
+    }
+    rho.sync_ghosts();
+    S::LinearSolverOptions linear;
+    linear.tolerance = 1.e-13;
+    linear.verbosity = 0;
+    const auto project = [&]
+    {
+        return driver.project(equation,
+            {rho, dt, target, predictor, Pressure::CellPressureGradient::Interior, Pressure::VentedCap{cap}},
+            Pressure::AnchoredMaterialALE{{chi, theta, material, predictor}, ale}, {corrected, pressure, velocity},
+            linear, 1.e-12);
+    };
+    linear.backend = S::LinearSolverBackend::Cg;
+    EXPECT_THROW((void) project(), std::invalid_argument);
+    linear.backend = S::LinearSolverBackend::Gmres;
+    for (const auto preconditioner : {S::LinearPreconditioner::DIC, S::LinearPreconditioner::MueLuSymmetric})
+    {
+        linear.preconditioner = preconditioner;
+        EXPECT_THROW((void) project(), std::invalid_argument);
+    }
+    linear.preconditioner = S::LinearPreconditioner::None;
+    // A deliberately inexact inner solve must still fail the full face residual.
+    linear.tolerance = 2.;
+    EXPECT_THROW((void) project(), std::runtime_error);
+    for (const auto face : corrected.owned_face_ids())
+        EXPECT_EQ(corrected.owned_value(face), 7.);
+    for (size_t c = 0; c < target.size(); ++c)
+    {
+        EXPECT_EQ(pressure.owned_value(static_cast<LO>(c)), 0.);
+        EXPECT_EQ(velocity.owned_value(static_cast<LO>(c)), Vector{});
+    }
+    linear.tolerance = 1.e-13;
+    const auto result = project();
+    EXPECT_TRUE(result.linear.converged);
+    EXPECT_NEAR(result.vented_volume_rate_defect, defect, 2.e-10 * defect);
+    EXPECT_LE(result.maximum_linearized_continuity_residual, 1.e-12);
+    for (size_t c = 0; c < target.size(); ++c)
+    {
+        const auto cell = static_cast<LO>(c);
+        EXPECT_NEAR(pressure.owned_value(cell), correction(cell), 2.e-10 * gradient.norm());
+        EXPECT_LE((velocity.owned_value(cell) + gradient * (dt / density(cell))).norm(),
+            2.e-10 * dt * gradient.norm() / density(cell));
+    }
+    for (const auto face : corrected.owned_face_ids())
+    {
+        const auto swept = ale.face_mesh_fluxes()[face];
+        if (grid->is_geometry_exterior_face(face))
+            EXPECT_EQ(corrected.owned_value(face), swept);
+        else
+            EXPECT_NEAR(corrected.owned_value(face), swept + relative(face),
+                2.e-10 * dt * gradient.norm() * grid->face_area(face));
+    }
+    motion.rollback_trial();
+}
+
+TEST(LowMachPressureContractsTest, CompositeMovingCapUsesBothSkewGradientsAndTheNonsymmetricGaugeRow)
+{
+    check_composite_cap(false);
+}
+
+TEST(LowMachPressureContractsTest, CompositePressureProductAndBorderIncludeEmptyOwners)
+{
+    check_composite_cap(true);
+}
+
+TEST(LowMachPressureContractsTest, CompositeQuadraticPressureRefinesAgainstAnalyticFaceFlux)
+{
+    // Manufacture interior material flux from grad(x^2 + xy + 2y^2)
+    // evaluated at the physical face. Wall rates remain exactly prescribed.
+    const auto gradient = [](Vector point) { return Vector{2. * point.x + point.y, point.x + 4. * point.y, 0.}; };
+    const auto errors = [&](unsigned n)
+    {
+        const auto grid = skew_composite(n);
+        Pressure equation(grid);
+        Driver driver(grid);
+        constexpr double dt = .25, density = 2., fraction = .625;
+        Pressure::ScalarField rho(grid, density, "density"), pressure(grid, 0., "mechanical_pressure");
+        Pressure::VectorField velocity(grid, Vector{}, "velocity");
+        Pressure::FaceField theta(grid, fraction, "material_fraction"), zero(grid, 0., "zero"),
+            corrected(grid, 0., "corrected_carrier");
+        const auto flux = [&](LO face)
+        {
+            return grid->is_geometry_exterior_face(face)
+                       ? 0.
+                       : -dt / density * gradient(grid->face_centroid(face)).dot(grid->face_area_vector(face));
+        };
+        std::vector<double> target(grid->num_owned_cells()), chi(target.size(), 0.);
+        for (size_t c = 0; c < target.size(); ++c)
+        {
+            const auto cell = static_cast<LO>(c);
+            for (const auto face : grid->faces(cell))
+                target[c] += (grid->owner_cell(face) == cell ? fraction : -fraction) * flux(face);
+        }
+        S::LinearSolverOptions linear;
+        linear.preconditioner = S::LinearPreconditioner::ILU0;
+        linear.verbosity = 0;
+        linear.tolerance = 1.e-13;
+        const auto result = driver.project(equation, {rho, dt, target, zero, Pressure::CellPressureGradient::Interior},
+            Pressure::Material{chi, theta, zero}, {corrected, pressure, velocity}, linear, 1.e-12);
+        EXPECT_TRUE(result.linear.converged);
+        EXPECT_LE(result.maximum_continuity_residual, 1.e-12 * std::max(1., result.continuity_scale));
+        std::array<double, 4> local{}, global{};
+        for (size_t c = 0; c < target.size(); ++c)
+        {
+            const auto cell = static_cast<LO>(c);
+            const auto exact = gradient(grid->cell_centroid(cell)) * (-dt / density);
+            const auto error = velocity.local_value(cell) - exact;
+            local[0] += grid->cell_volume(cell) * error.dot(error);
+            local[1] += grid->cell_volume(cell) * exact.dot(exact);
+        }
+        for (const auto face : corrected.owned_face_ids())
+        {
+            const double exact = flux(face), error = corrected.owned_value(face) - exact;
+            local[2] += error * error;
+            local[3] += exact * exact;
+        }
+        Teuchos::reduceAll(*grid->owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, 4, local.data(), global.data());
+        return std::array{std::sqrt(global[0] / global[1]), std::sqrt(global[2] / global[3])};
+    };
+    const auto coarse = errors(4), fine = errors(8);
+    EXPECT_LT(fine[0], coarse[0]);
+    EXPECT_LT(fine[1], coarse[1]);
+    RecordProperty("coarse_relative_velocity", std::to_string(coarse[0]));
+    RecordProperty("fine_relative_velocity", std::to_string(fine[0]));
+    RecordProperty("coarse_relative_flux", std::to_string(coarse[1]));
+    RecordProperty("fine_relative_flux", std::to_string(fine[1]));
 }
 
 TEST(LowMachPressureContractsTest, KineticZeroDerivativeRequiresEOSAnchoringAndRetainsTheDirectPacket)
