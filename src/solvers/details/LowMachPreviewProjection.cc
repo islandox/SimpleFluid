@@ -4,6 +4,7 @@
 #include "solvers/details/LowMachPreview.hh"
 #include "FVM/ALEControlVolumeState.hh"
 #include "equations/CollectiveValidation.hh"
+#include "equations/details/LowMachPressureFace.hh"
 #include "solvers/details/LowMachHydrostatic.hh"
 #include "solvers/details/LowMachSourceStage.hh"
 #include "solvers/details/LowMachTurbulence.hh"
@@ -57,8 +58,16 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_predictor(
                 else if (balanced_forcing)
                     pressure_difference = balanced_pressure_residual(
                         pressure_difference, mean_density, *force, mesh.cell_center_vector(face, owner));
-                const double mobility = dt / mean_density * mesh.face_area(face) / mesh.face_cell_center_distance(face);
-                const double flux = velocity.dot(mesh.face_area_vector(face)) - mobility * pressure_difference;
+                const auto response =
+                    low_mach_pressure_detail::pressure_response(mesh, face, owner, dt / mean_density);
+                double flux = velocity.dot(mesh.face_area_vector(face)) - response.normal * pressure_difference;
+                if (d->composite_skew)
+                {
+                    // In the balanced form both cell gradients already have rho*g removed.
+                    const auto gradient =
+                        (d->pressure_gradient.local_value(owner) + d->pressure_gradient.local_value(neighbor)) * .5;
+                    flux -= response.tangent.dot(gradient);
+                }
                 check(std::isfinite(flux), "Low-Mach Rhie-Chow predictor flux is nonfinite.");
                 predictor.set_owned_value(face, flux);
             }

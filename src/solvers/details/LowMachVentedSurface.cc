@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 #include <stdexcept>
 
 namespace SimpleFluid::Reacting::vented_detail
@@ -39,6 +40,30 @@ void validate_boundary(const Mesh& mesh, const Flow::Options& options, const Bou
             if (acceleration)
                 require(acceleration->component((axis + 1) % 3) == 0. && acceleration->component((axis + 2) % 3) == 0.,
                     "Vented planar hydrostatic anchoring requires axial acceleration.");
+            if (const auto* composite = std::get_if<Mesh::MultiRegionPtr>(&mesh.variant()))
+            {
+                const auto lease = acquire_mesh_execution(mesh);
+                const auto& edges = (*composite)->axial_edges();
+                require(axis == 2 && edges.size() == 2, "A composite vent requires the affine axial interval.");
+                const double height = edges.back() - edges.front();
+                for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
+                {
+                    const auto face = static_cast<LO>(f);
+                    if (!mesh.is_geometry_exterior_face(face))
+                        continue;
+                    const auto area = mesh.face_area_vector(face);
+                    require(boundary.cap(face) == (area.z > 0.),
+                        "Composite vent requires the complete outward upper cap.");
+                    if (area.z == 0.)
+                        continue;
+                    const double plane = area.z > 0. ? edges.back() : edges.front();
+                    const double scale = std::max(height, std::abs(plane));
+                    require(area.x == 0. && area.y == 0. &&
+                                std::abs(mesh.face_centroid(face).z - plane) <=
+                                    64 * std::numeric_limits<double>::epsilon() * scale,
+                        "Composite vent requires planar end caps and stationary vertical side walls.");
+                }
+            }
             for (size_t f = 0; f < boundary.cap_faces.size(); ++f)
                 if (boundary.cap(static_cast<LO>(f)))
                     require(mesh.is_geometry_exterior_face(static_cast<LO>(f)) &&

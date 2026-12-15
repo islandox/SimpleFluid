@@ -165,6 +165,7 @@ double LowMachMixtureSolver::Implementation::maximum(double local) const
 
 void LowMachMixtureSolver::Implementation::refresh_numeric_geometry()
 {
+    composite_skew = validate_composite_frame(*mesh, options);
     geometry.refresh();
     gradient_cache.refresh();
     momentum_driver.refresh_geometry();

@@ -8,7 +8,7 @@ It builds on Phase 1 ([low_mach_viscous_wall_ale.md](low_mach_viscous_wall_ale.m
 
 ### In Scope (Phase 3)
 
-- Constant-area orthogonal planar geometry (Cartesian X/Y/Z and orthogonal axial Z vessels) with a vented ambient-pressure moving upper free surface owned and iterated by `ReactingMixtureCoupler` (reusing `VesselVolumeMap`, `PlanarFreeSurfaceClosure`, and `PlanarFreeSurfaceModel`).
+- Constant-area planar geometry (Cartesian X/Y/Z, orthogonal axial Z vessels, and [conforming axial composites](low_mach_reacting_flow.md#composite-axial-geometry)) with a vented ambient-pressure moving upper free surface owned and iterated by `ReactingMixtureCoupler` (reusing `VesselVolumeMap`, `PlanarFreeSurfaceClosure`, and `PlanarFreeSurfaceModel`).
 - Liquid-impermeable, stress-free moving upper interface: carrier absolute flux at the top cap matches the certified swept rate $\phi_c^{\mathrm{abs}} = w_f$ (zero relative liquid/carrier outflow), tangential viscous traction vanishes on the cap, and side/bottom boundaries remain closed walls (`LegacyInviscidSlip` or Phase 1 `PhysicalViscousWalls`).
 - Coupled surface elevation $h$ and top-anchored absolute pressure closure: ambient pressure $p_h$ pins the physical top-cap pressure datum while elevation $h$ closes the global EOS volume balance $R_V(h) = \sum_c W_{\mathrm{EOS},c} - V_{\mathrm{mesh}}(h) = 0$ without shifting uniform $p_0$ to mask a wrong height.
 - One-way outward top-surface bubble escape across the complete named upper cap for bound capillary-free sectional EQMOM families using `KineticEuler` (sample slip or supplied drift) and `RealizableLinearSSPRK2` / `TvdMc` (supplied drift), with exact zero escape for zero or inward relative motion.
@@ -41,7 +41,15 @@ It builds on Phase 1 ([low_mach_viscous_wall_ale.md](low_mach_viscous_wall_ale.m
 - With `LegacyInviscidSlip`, axial `KineticEuler` escape supports native full-ring cylindrical geometry with azimuthal periodicity and a complete axial cap.
 - **Collective preflight validation** (all ranks, including ranks with zero cap faces or zero owned cells):
   - Reject partial, misnamed, missing, or non-positive-axis-facing top caps via complete-cap geometry validation (`select_escape_cap` semantics: every owned exterior face matching the cap plane must belong to `top_boundary`, and globally at least one cap face must exist).
-  - Reject capillary-bound escaping families, `NativeImplicit` escaping families, non-constant-area or non-orthogonal meshes, invalid ambient pressure $p_h \le 0$, or conflicting prescribed `planar_motion` + vented surface options before mutating any state.
+  - Reject capillary-bound escaping families, `NativeImplicit` escaping families, non-constant-area or unsupported mesh families, invalid ambient pressure $p_h \le 0$, or conflicting prescribed `planar_motion` + vented surface options before mutating any state.
+
+For a composite vessel, use the factory's polygonal `cross_section_area`
+in the vessel map. The complete outward upper cap must share one boundary
+name across all regions. Every exterior face belongs to a horizontal end
+plane or a vertical side wall. The controller checks the area and volume
+with owned entities only. Each moving trial rechecks the cap on the live
+affine frame. Interior transitions with axial area carry their signed mesh
+sweeps like any other internal face.
 
 ## 3. Vented Top-Anchored Pressure and Height Closure
 

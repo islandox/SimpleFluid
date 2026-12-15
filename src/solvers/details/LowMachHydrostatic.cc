@@ -3,6 +3,7 @@
  */
 #include "solvers/details/LowMachHydrostatic.hh"
 #include "FVM/CellOperators.hh"
+#include "solvers/details/LowMachPlanarGeometry.hh"
 #include "equations/CollectiveValidation.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
@@ -32,6 +33,9 @@ std::optional<size_t> axial_column(const Solver::Mesh& mesh, const Solver::Vecto
                 return 2;
         if (const auto* layered = std::get_if<Solver::Mesh::SemiStructuredPtr>(&mesh.variant()))
             if (!(*layered)->indexer().axial_periodic)
+                return 2;
+        if (const auto* composite = std::get_if<Solver::Mesh::MultiRegionPtr>(&mesh.variant()))
+            if (closed_affine_composite(**composite))
                 return 2;
         return std::nullopt;
     }
@@ -116,9 +120,47 @@ bool common_column_pressure_datum(
     return true;
 }
 
+// Composite axial_edges() contains only the two endpoints of the affine
+// map. Collect the actual centroid levels, including intermediate swept-RZ
+// elevations. No assumptions about algebraic IDs or layer ownership apply.
+std::vector<double> composite_elevations(const Solver::Mesh& mesh)
+{
+    const auto comm = mesh.owned_cell_map()->getComm();
+    const auto unique = [](auto& coordinates)
+    {
+        std::ranges::sort(coordinates);
+        coordinates.erase(std::unique(coordinates.begin(), coordinates.end()), coordinates.end());
+    };
+    std::vector<double> local, levels;
+    collective_detail::collective_local_validation(mesh, "Composite hydrostatic elevations",
+        [&]
+        {
+            local.reserve(mesh.num_owned_cells());
+            for (size_t c = 0; c < mesh.num_owned_cells(); ++c)
+                local.push_back(mesh.cell_centroid(static_cast<LO>(c)).z);
+            unique(local);
+        });
+    const auto count = static_cast<unsigned long long>(local.size());
+    unsigned long long width = 0;
+    Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, 1, &count, &width);
+    if (width == 0 || width > static_cast<unsigned long long>(std::numeric_limits<int>::max() / comm->getSize()))
+        return {}; // The ordinary balanced predictor does not require the exact-rest shortcut.
+    collective_detail::collective_local_validation(mesh, "Composite pressure profile allocation",
+        [&]
+        {
+            local.resize(width, std::numeric_limits<double>::infinity());
+            levels.resize(width * comm->getSize());
+        });
+    Teuchos::gatherAll(*comm, static_cast<int>(width), local.data(), static_cast<int>(levels.size()), levels.data());
+    unique(levels);
+    if (!std::isfinite(levels.back()))
+        levels.pop_back();
+    return levels;
+}
+
 // Intersect pressure-datum intervals for both limiting hydrostatic profiles. Every vertical path
 // through the mesh has an integrated head between these two, since all edge heights are positive.
-bool cylindrical_layers_at_stored_pressure(
+bool axial_layers_at_stored_pressure(
     const Solver::Mesh& mesh, double acceleration, double p0, const ScalarField& rho, const ScalarField& pi)
 {
     const std::span<const double> edges = mesh.visit(
@@ -132,11 +174,16 @@ bool cylindrical_layers_at_stored_pressure(
             else
                 return {};
         });
-    const size_t layers = edges.size() - 1;
+    const bool composite = std::holds_alternative<Solver::Mesh::MultiRegionPtr>(mesh.variant());
+    const auto levels = composite ? composite_elevations(mesh) : std::vector<double>{};
+    const size_t layers = composite ? levels.size() : (edges.empty() ? 0 : edges.size() - 1);
+    if (composite && layers == 0)
+        return false;
+    int local_skips_layer = 0;
     collective_detail::require_uniform_value(
         mesh, static_cast<unsigned long long>(layers), "Axial pressure layer count");
     std::vector<double> minimum, maximum, local_min, local_max;
-    collective_detail::collective_local_validation(mesh, "Cylindrical hydrostatic profiles",
+    collective_detail::collective_local_validation(mesh, "Axial hydrostatic profiles",
         [&]
         {
             check(layers > 0 && layers <= local_min.max_size() / 3, "Invalid axial pressure layer count.");
@@ -148,9 +195,28 @@ bool cylindrical_layers_at_stored_pressure(
             {
                 const auto cell = static_cast<LO>(c);
                 const double z = mesh.cell_centroid(cell).z;
-                const auto end = std::upper_bound(edges.begin(), edges.end(), z);
-                check(end != edges.begin() && end != edges.end(), "Cell center outside cylindrical pressure layers.");
-                const auto row = 3 * static_cast<size_t>(end - edges.begin() - 1);
+                size_t layer = 0;
+                if (composite)
+                {
+                    const auto it = std::lower_bound(levels.begin(), levels.end(), z);
+                    check(it != levels.end() && *it == z, "Cell is missing from composite pressure layers.");
+                    layer = static_cast<size_t>(it - levels.begin());
+                    if (layer + 1 < layers)
+                        for (const auto face : mesh.faces(cell))
+                            if (!mesh.is_geometry_exterior_face(face))
+                            {
+                                const auto other = mesh.opposite_or_periodic_neighbor_cell(face, cell);
+                                if (mesh.cell_centroid(other).z > levels[layer + 1])
+                                    local_skips_layer = 1;
+                            }
+                }
+                else
+                {
+                    const auto end = std::upper_bound(edges.begin(), edges.end(), z);
+                    check(end != edges.begin() && end != edges.end(), "Cell center outside axial pressure layers.");
+                    layer = static_cast<size_t>(end - edges.begin() - 1);
+                }
+                const auto row = 3 * layer;
                 const std::array sample{z, rho.owned_value(cell), p0 + pi.owned_value(cell)};
                 for (size_t k = 0; k < sample.size(); ++k)
                 {
@@ -167,11 +233,21 @@ bool cylindrical_layers_at_stored_pressure(
         Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, n, local_max.data() + off, maximum.data() + off);
         off += n;
     }
+    int skips_layer = 0;
+    if (composite)
+        Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, 1, &local_skips_layer, &skips_layer);
     for (size_t k = 0; k < minimum.size(); k += 3)
+    {
+        // Mitered transitions can connect levels that a different path visits
+        // separately. Their density trapezoids telescope for uniform density.
+        // Otherwise retain every edge residual in the balanced predictor.
+        if (skips_layer && (minimum[k + 1] != minimum[1] || maximum[k + 1] != minimum[1]))
+            return false;
         if (minimum[k] != maximum[k] || minimum[k + 2] != maximum[k + 2])
             return false; // A resolved lateral pressure difference must drive the ordinary predictor.
+    }
     int compatible = 0;
-    collective_detail::collective_local_validation(mesh, "Common cylindrical hydrostatic pressure datum",
+    collective_detail::collective_local_validation(mesh, "Common axial hydrostatic pressure datum",
         [&]
         {
             if (comm->getRank() == 0)
@@ -187,7 +263,7 @@ bool column_at_stored_pressure(const Solver::Mesh& mesh, size_t axis, double acc
     const ScalarField& rho, const ScalarField& pi)
 {
     if (!std::holds_alternative<Solver::Mesh::CartesianPtr>(mesh.variant()))
-        return cylindrical_layers_at_stored_pressure(mesh, acceleration, p0, rho, pi);
+        return axial_layers_at_stored_pressure(mesh, acceleration, p0, rho, pi);
     const auto comm = mesh.owned_cell_map()->getComm();
     const size_t cells = mesh.owned_cell_map()->getGlobalNumElements();
     std::vector<double> local, column;

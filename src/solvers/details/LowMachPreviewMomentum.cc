@@ -456,6 +456,8 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_pressure_grad
         d->pressure_gradient.owned_data().putScalar(0.);
     else if (body_forced)
         d->balanced_pressure_gradient(*force, reconstruct_residual);
+    else if (d->composite_skew)
+        FVM::cell_gradient(d->mechanical_pressure, d->pressure_gradient, d->gradient_cache);
     else
         FVM::cell_gradient(d->mechanical_pressure, BoundaryConditionMap{}, d->pressure_gradient, d->gradient_cache,
             FVM::CellGradientScheme::LeastSquares);
@@ -520,7 +522,8 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::solve_momentum(Moment
     const bool body_forced =
         balanced_forcing || forced_planar || (force && (force->x != 0 || force->y != 0 || force->z != 0));
     // Use the same hydrostatic residual at cells and faces whenever the body impulse is split.
-    const auto cell_gradient = body_forced ? CellPressureGradient::Interior : CellPressureGradient::HomogeneousNeumann;
+    const auto cell_gradient = body_forced || d->composite_skew ? CellPressureGradient::Interior
+                                                               : CellPressureGradient::HomogeneousNeumann;
 
     prepare_pressure_gradient(momentum, body_forced);
     const auto* wall_molecular_mu =
