@@ -197,6 +197,8 @@ bool LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
         result.maximum_transport_residual = std::max(result.maximum_transport_residual, prior->transport);
         result.maximum_shape_source_residual = std::max(result.maximum_shape_source_residual, prior->shape);
         result.maximum_event_residual = std::max(result.maximum_event_residual, prior->events);
+        result.maximum_conditioned_thermal_residual =
+            std::max(result.maximum_conditioned_thermal_residual, prior->conditioned_thermal);
         result.maximum_fourier_gross_comparison_uncertainty_j =
             std::max(result.maximum_fourier_gross_comparison_uncertainty_j, prior->fourier_uncertainty);
     }
@@ -241,8 +243,7 @@ bool LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
 
     check_corrector_budget(
         current.iteration, projected, flux_change, viscous_error, vessel_thermal_residual, turbulent_thermal_residual);
-    if (vented && d->composite_skew && material_convergence && !viscous_convergence && !needs_full_update &&
-        !thermal_batch)
+    if (vented && d->composite_skew && material_convergence && !viscous_convergence && !needs_full_update)
     {
         // At this height the only unresolved inner equation is the deferred stress. Replacing an
         // already converged material iterate can reintroduce EOS rounding noise
@@ -266,9 +267,13 @@ bool LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
             });
         d->mechanical_pressure.sync_ghosts();
         d->trial_flux.sync_ghosts();
-        history.held_material_guess = CorrectorHistory::MaterialChecks{result.maximum_source_residual,
-            result.maximum_transport_residual, result.maximum_shape_source_residual, result.maximum_event_residual,
-            result.maximum_fourier_gross_comparison_uncertainty_j, passed_flow_gates};
+        history.held_material_guess = CorrectorHistory::MaterialChecks{.source = result.maximum_source_residual,
+            .transport = result.maximum_transport_residual,
+            .shape = result.maximum_shape_source_residual,
+            .events = result.maximum_event_residual,
+            .conditioned_thermal = result.maximum_conditioned_thermal_residual,
+            .fourier_uncertainty = result.maximum_fourier_gross_comparison_uncertainty_j,
+            .passed_flow_gates = passed_flow_gates};
         return false;
     }
     update_corrector_guess(current, physical_convergence, previous_flux);

@@ -16,6 +16,7 @@
 #include <bit>
 #include <cmath>
 #include <cstdlib>
+#include <functional>
 #include <gtest/gtest.h>
 #include <limits>
 #include <memory>
@@ -518,8 +519,8 @@ struct AnnularGas
     bool reject = false, rejected = false;
     std::size_t conducting_pairs = 0;
 
-    explicit AnnularGas(
-        const Annulus& grid, bool film, int evaluation_cap = 0, SP<ThermalStepParticipant<Flow::Pack>> wall = {})
+    explicit AnnularGas(const Annulus& grid, bool film, int evaluation_cap = 0,
+        SP<ThermalStepParticipant<Flow::Pack>> wall = {}, std::function<double(size_t)> heat = {})
     {
         auto options = controls();
         catalog = std::make_shared<const SpeciesCatalog>(
@@ -623,6 +624,15 @@ struct AnnularGas
                     return conductivity * face.area / face.center_distance;
                 }};
         reacting.face_transport = {thermal};
+        if (heat)
+        {
+            const auto plan =
+                std::make_shared<const InterphaseConfiguration>(InterphaseConfiguration{{"signed heat", 1, fingerprint},
+                    {{"liquid and gas", InterphaseStageKind::Heat, {}, {{0, 1}}}}, {nullptr, nullptr}, nullptr});
+            reacting.interphase = std::make_shared<const MixtureInterphaseEventProvider>(MixtureInterphaseEventProvider{
+                plan->metadata, plan, [heat = std::move(heat)](const MixtureInterphaseContext& input)
+                { return std::vector<std::vector<double>>{{heat(input.owned_cell)}}; }});
+        }
         auto cap = grid.surface();
         cap.escape_eqmom = true;
         cap.validate_preview = [this, rank = Tpetra::getDefaultComm()->getRank()](const auto&)
@@ -934,6 +944,71 @@ TEST_F(LowMachAnnularComposite, VentedGasCommitsOnlyTheAcceptedWettedWallHeat)
         EXPECT_EQ(grid.geometry->axial_edges().back(), height);
         EXPECT_EQ(gas.flow->state().time, 0.);
     }
+}
+
+TEST_F(LowMachAnnularComposite, ConditionedHeatUsesFrozenSectionalStocksWithoutCapillaryRedistribution)
+{
+    constexpr double dt = 1. / 1024., heat = 0x1p-27;
+    const Annulus grid(false, true, height);
+    size_t calls = 0;
+    const auto packet = [&](size_t c)
+    {
+        ++calls;
+        const auto id = grid.mesh->cell_geometry_global_id(static_cast<LO>(c));
+        return std::array{-heat, 0., heat}[id % 3];
+    };
+    AnnularGas gas(grid, false, 0, {}, packet);
+    const auto trial = gas.controller->preview(dt);
+    const auto& source = trial.interphase_receipt();
+    ASSERT_TRUE(source);
+    const auto& transport = trial.transport_snapshot();
+    const auto& diagnostics = trial.diagnostics().flow;
+    EXPECT_EQ(source->source.old_geometry_epoch, transport.old_geometry_epoch);
+    EXPECT_EQ(source->source.new_geometry_epoch, transport.new_geometry_epoch);
+    EXPECT_EQ(source->source.corrector + 1, diagnostics.source_evaluations);
+    EXPECT_LE(diagnostics.maximum_conditioned_thermal_residual, 1.);
+    EXPECT_GE(diagnostics.maximum_source_residual, diagnostics.maximum_conditioned_thermal_residual);
+    EXPECT_EQ(source->cells.size(), trial.state().cells.size());
+    EXPECT_EQ(trial.final_thermal_evaluations().size(), trial.state().cells.size());
+    std::array<double, 3> observed{};
+    double declared = 0., stock = 0.;
+    for (size_t c = 0; c < trial.state().cells.size(); ++c)
+    {
+        const auto& plan = source->cells.at(c);
+        const auto& result = trial.final_thermal_evaluations()[c];
+        const auto slot = grid.mesh->cell_geometry_global_id(static_cast<LO>(c)) % 3;
+        ++observed[slot];
+        const double q = (static_cast<int>(slot) - 1) * heat;
+        EXPECT_FALSE(plan.capillary);
+        EXPECT_EQ(plan.amounts.at(0).at(0), q);
+        EXPECT_EQ(result.raw_conductive_heat.at(0), -q);
+        EXPECT_EQ(result.raw_conductive_heat.at(1), q);
+        EXPECT_TRUE(result.capillary_redistribution.empty());
+        EXPECT_EQ(result.raw_capillary_redistribution, (std::vector<double>{0., 0.}));
+        EXPECT_EQ(plan.pre_moles.at(1), plan.final_moles.at(1));
+        for (size_t a = 0; a < 2; ++a)
+        {
+            const auto& phase = trial.state().cells[c].phases[a];
+            const auto& advected = transport.cells[c].phases[a];
+            const double p = phase.absolute_pressure;
+            const double v =
+                a == 0 ? (phase.moles[0] + phase.moles[1]) / density : phase.moles[1] * phase.temperature / p;
+            const double work = -p * (v - advected.advected_material_volume);
+            const double applied = phase.internal_energy - advected.internal_energy - work;
+            const double scale = std::abs(phase.internal_energy) + std::abs(advected.internal_energy) + std::abs(p * v);
+            EXPECT_NEAR(result.applied_phase_energy.at(a), applied, 1.e-12 * scale);
+            declared += applied;
+            stock += scale;
+        }
+    }
+    for (const double count : observed)
+        EXPECT_GT(global_sum(*grid.mesh, count), 0.);
+    EXPECT_LE(std::abs(global_sum(*grid.mesh, declared)),
+        gas.flow->options().conservation_relative_tolerance * global_sum(*grid.mesh, stock));
+    const auto evaluated = calls;
+    gas.controller->commit(trial);
+    EXPECT_EQ(calls, evaluated);
+    EXPECT_EQ(gas.flow->state().time, dt);
 }
 
 namespace Restart = Testing::QbmmRestart;

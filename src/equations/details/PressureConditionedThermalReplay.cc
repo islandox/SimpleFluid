@@ -131,7 +131,9 @@ void ThermalReplay::prepare_predecessor_energy()
 PressureConditionedThermalEvaluation ThermalReplay::evaluate()
 {
     recover();
-    capillary_redistribution.resize(plan.capillary ? np : 0);
+    // A frozen sectional closure also uses the per-phase caloric and
+    // redistribution ledger, including with zero surface tension.
+    capillary_redistribution.resize(capillary_enabled ? np : 0);
     replay_stages();
     certify();
     return std::move(result);
