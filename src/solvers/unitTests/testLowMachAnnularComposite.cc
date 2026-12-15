@@ -3,10 +3,13 @@
  */
 #include "geometry/AnnularSemiStructuredMeshFactory.hh"
 #include "parallel/MeshPartitioner.hh"
+#include "solvers/LowMachQbmmCelata2007Slip.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
+#include "solvers/details/LowMachEqmomNativeSources.hh"
 #include "utils/testing_environment.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <cstdlib>
 #include <gtest/gtest.h>
@@ -411,6 +414,442 @@ TEST_F(LowMachAnnularComposite, RefusesIncompatiblePressureAndInvalidCapWithoutP
     }
     EXPECT_EQ(grid.mesh->geometry_epoch(), epoch);
     EXPECT_EQ(liquid.flow->state().time, 0.);
+}
+
+TEST_F(LowMachAnnularComposite, EveryClosedSectionalSchemePreservesAnAdiabaticPiston)
+{
+    using Scheme = EqmomTransportScheme;
+    constexpr double cv = 2., dt = .125, gas_fraction = .5;
+    constexpr double gas_molar_density = ambient * gas_fraction / temperature;
+    constexpr double liquid_mass_density = density * (1. - gas_fraction);
+    const auto catalog = std::make_shared<const SpeciesCatalog>(std::vector<SpeciesDefinition>{
+        {1, "liquid", 1., {{"L", 1}}, {SpeciesPhase::Liquid}}, {2, "gas", 1., {{"V", 1}}, {SpeciesPhase::Dispersed}}});
+    const auto liquid = make_linear_compressible_mixture_liquid(catalog, bounds,
+        [](std::span<const double>)
+        {
+            return LinearCompressibleMixtureLiquid{
+                temperature, ambient, density, capacity, 0., 0., capacity * temperature, 0., 0.};
+        });
+    const auto gas =
+        make_ideal_gas_mixture(catalog, std::vector<IdealGasCaloricSpecies>(2, {cv, temperature, cv * temperature}),
+            bounds, EnergyConvention::IncludesFormationEnergy, 1.);
+    auto options = controls();
+    options.phase_roles = {{Flow::PhaseRole::BulkLiquid, "solvent"}, {Flow::PhaseRole::DispersedGas, "bubbles"}};
+    const auto family = std::make_shared<const EqmomPopulationSchema>(catalog, catalog->fingerprint(), "bubbles",
+        options.phase_roles[1], 1., std::vector<EqmomMassFraction>{{1, 0.}, {2, 1.}},
+        std::vector<EqmomSegmentSpec>{{0., 1., EqmomKernelKind::Beta, 1, 3}}, EqmomLowerBoundaryPolicy::OpenZero,
+        EqmomUpperBoundaryPolicy::FiniteOutletRequired);
+    options.eqmom_families = {nullptr, family};
+    for (const auto scheme :
+        {Scheme::NativeImplicit, Scheme::KineticEuler, Scheme::RealizableLinearSSPRK2, Scheme::TvdMc})
+    {
+        SCOPED_TRACE(static_cast<int>(scheme));
+        options.eqmom_model.scheme = scheme;
+        const Annulus grid(false, scheme == Scheme::TvdMc || scheme == Scheme::KineticEuler, height);
+        Flow flow(grid.mesh, {liquid, gas}, options);
+        Flow::State state;
+        state.thermodynamic_pressure = ambient;
+        for (size_t c = 0; c < grid.mesh->num_owned_cells(); ++c)
+        {
+            const auto volume = grid.mesh->cell_volume(static_cast<LO>(c));
+            const double amount = gas_molar_density * volume;
+            const double mass = liquid_mass_density * volume;
+            auto& row = state.cells.emplace_back();
+            row.phases = {{liquid, {mass, 0.}, ambient, mass * capacity * temperature, temperature},
+                {gas, {0., amount}, ambient, amount * cv * temperature, temperature}};
+            row.phase_numbers = {std::nullopt, 2. * amount};
+            row.eqmom_shape = {std::nullopt, eqmom_initialize_monodisperse(*family, 2. * amount, row.phases[1].moles)};
+        }
+        flow.initialize(state);
+        Flow::PlanarMotion motion(grid.mesh);
+        const auto saved = flow.checkpoint(motion);
+        for (const double ratio : {.875, 1.125})
+        {
+            SCOPED_TRACE(ratio);
+            // Liquid volume is fixed. Solve C (T1-T0) = -p1 (V1-V0)
+            // with n T1 = p1 (V1 - Vl) for this single-layer mixture.
+            const double heat_capacity = gas_molar_density * cv + liquid_mass_density * capacity;
+            const double pressure =
+                ambient * gas_fraction / (gas_fraction + (ratio - 1.) * (1. + gas_molar_density / heat_capacity));
+            const double final_temperature = pressure * (gas_fraction + ratio - 1.) / gas_molar_density;
+            const double work = -pressure * grid.area * height * (ratio - 1.);
+            const auto trial = flow.preview_ale(dt, motion, height * ratio);
+            EXPECT_NEAR(trial.diagnostics().pressure_work, work, 2.e-9 * std::abs(work));
+            for (size_t c = 0; c < state.cells.size(); ++c)
+            {
+                const auto& stock = trial.state().cells[c];
+                const auto& phase = stock.phases[1];
+                const double number = *state.cells[c].phase_numbers[1];
+                EXPECT_NEAR(phase.absolute_pressure, pressure, 2.e-9 * pressure);
+                EXPECT_NEAR(phase.temperature, final_temperature, 2.e-9 * temperature);
+                EXPECT_NEAR(phase.moles[1], number * .5, 2.e-10 * number);
+                const auto raw =
+                    eqmom_unpack_moments(*family, *stock.phase_numbers[1], phase.moles, *stock.eqmom_shape[1]);
+                for (size_t k = 0; k < raw.moments.size(); ++k)
+                    EXPECT_NEAR(raw.moments[k], std::ldexp(number, -static_cast<int>(k)), 2.e-10 * number);
+            }
+            flow.commit_ale(trial, motion);
+            EXPECT_EQ(grid.geometry->axial_edges().back(), height * ratio);
+            flow.restore(saved, motion);
+            EXPECT_EQ(grid.geometry->axial_edges().back(), height);
+        }
+    }
+}
+
+struct AnnularGas
+{
+    static constexpr double mass_scale = 0x1p-18, cv = 2., reference_energy = -.125;
+    static constexpr double viscosity = .01, conductivity = .015625;
+    static constexpr Vector gravity{0., 0., -.125};
+    static constexpr auto population = "sectional vapor";
+    static constexpr SpeciesId vapor = 2;
+    SP<const SpeciesCatalog> catalog;
+    SP<const EqmomPopulationSchema> family;
+    SP<Flow> flow;
+    SP<Coupler> controller;
+    bool reject = false, rejected = false;
+    std::size_t conducting_pairs = 0;
+
+    explicit AnnularGas(const Annulus& grid, bool film, int evaluation_cap = 0)
+    {
+        auto options = controls();
+        catalog = std::make_shared<const SpeciesCatalog>(
+            std::vector<SpeciesDefinition>{{1, "liquid", 1., {{"L", 1}}, {SpeciesPhase::Liquid}},
+                {vapor, "vapor", 1., {{"V", 1}}, {SpeciesPhase::Dissolved, SpeciesPhase::Dispersed}}});
+        const auto fingerprint = catalog->fingerprint();
+        const auto solution = make_linear_compressible_mixture_liquid(catalog, bounds,
+            [](std::span<const double>)
+            {
+                return LinearCompressibleMixtureLiquid{
+                    temperature, ambient, density, capacity, 0., 0., reference_energy, viscosity, conductivity};
+            });
+        const auto gas =
+            make_ideal_gas_mixture(catalog, std::vector<IdealGasCaloricSpecies>(2, {cv, temperature, reference_energy}),
+                bounds, EnergyConvention::IncludesFormationEnergy, 1.);
+        options.phase_roles = {{Flow::PhaseRole::BulkLiquid, "solution"}, {Flow::PhaseRole::DispersedGas, population}};
+        constexpr auto cubic = EqmomCoordinateKind::CubeRootPhysicalMass;
+        family = std::make_shared<const EqmomPopulationSchema>(catalog, fingerprint, population, options.phase_roles[1],
+            mass_scale, std::vector<EqmomMassFraction>{{1, 0.}, {vapor, 1.}},
+            make_eqmom_overlapping_segments({.125 * mass_scale, mass_scale, EqmomKernelKind::Beta, 2, 4, 0, cubic},
+                {mass_scale, std::numeric_limits<double>::infinity(), EqmomKernelKind::ShiftedGamma, 2, 4, 0, cubic},
+                .75),
+            EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::Unbounded,
+            EqmomClosureVersions{.inversion = EqmomInversionVersion::StrictCentered});
+        options.eqmom_families = {nullptr, family};
+        options.eqmom_model.scheme = EqmomTransportScheme::KineticEuler;
+        options.eqmom_model.beta_reduction = EqmomBetaReductionPolicy::qualification();
+        const auto slip = make_celata2007_eqmom_sample_slip(
+            {family, gas, {}, {}, {}}, {Celata2007LiquidProperties{density, viscosity, .0625}}, {gravity});
+        options.eqmom_slip_laws = {nullptr, std::make_shared<const Flow::EqmomNativeSlipLaw>(Flow::EqmomNativeSlipLaw{
+                                                "annular Celata sample slip", 1, fingerprint, slip, {}})};
+        options.mixture_dynamic_viscosity = [](auto, auto) { return viscosity; };
+        options.qbmm_eos_law_identities = {ThermalLawIdentity{"annular solvent", 1, fingerprint}, std::nullopt};
+        options.qbmm_mixture_viscosity_identity = ThermalLawIdentity{"annular shared viscosity", 1, fingerprint};
+        options.wall_momentum.policy = Flow::WallMomentumPolicy::PhysicalViscousWalls;
+        options.wall_momentum.stress = Flow::ViscousStressForm::FullNewtonianDeviatoric;
+        for (const auto* name : {"rmin", "rmax", "zmin"})
+            options.wall_momentum.patches[name] = {};
+        options.wall_momentum.patches["zmax"].condition = Flow::WallVelocityCondition::MovingFreeSurfaceCap;
+        flow = std::make_shared<Flow>(grid.mesh, std::vector{solution, gas}, options);
+
+        Flow::State initial;
+        initial.thermodynamic_pressure = ambient;
+        for (size_t c = 0; c < grid.mesh->num_owned_cells(); ++c)
+        {
+            const auto cell = static_cast<LO>(c);
+            const auto center = grid.mesh->cell_centroid(cell);
+            const double v = grid.mesh->cell_volume(cell);
+            const double p = ambient + density * gravity.z * (center.z - height);
+            const double t = temperature + .25 * center.x;
+            // Two resolved kernels per label, with known moments before size-dependent
+            // sorting. Use Beta(2,6) and Beta(6,2), then Gamma(4,1/16) and Gamma(12,1/16).
+            const std::array counts{.03125 * v / mass_scale, .00390625 * v / mass_scale};
+            EqmomExpandedMoments raw{std::vector<double>(family->total_moment_width())};
+            for (size_t segment = 0; segment < counts.size(); ++segment)
+            {
+                const auto moments = raw.segment(*family, segment);
+                double a = .375, b = .625;
+                for (size_t k = 0; k < moments.size(); ++k)
+                {
+                    moments[k] = counts[segment] * (a + b);
+                    a *= segment == 0 ? (2. + k) / (8. + k) : (4. + k) / 16.;
+                    b *= segment == 0 ? (6. + k) / (8. + k) : (12. + k) / 16.;
+                }
+            }
+            // The local root coordinates map to r=(1+x)/2 and r=3/4+y.
+            const auto left = raw.segment(*family, 0), right = raw.segment(*family, 1);
+            const double kg = mass_scale * ((left[0] + 3 * left[1] + 3 * left[2] + left[3]) / 8. +
+                                               (27 * right[0] + 108 * right[1] + 144 * right[2] + 64 * right[3]) / 64.);
+            const double vl = v - kg * t / p;
+            const double dissolved = vl / 16.;
+            auto& row = initial.cells.emplace_back();
+            row.mechanical_pressure = p - ambient;
+            row.phases = {{solution, {density * vl - dissolved, dissolved}, p,
+                              density * vl * (reference_energy + capacity * (t - temperature)), t},
+                {gas, {0., kg}, p, kg * (reference_energy + cv * (t - temperature)), t}};
+            const double number = counts[0] + counts[1];
+            row.phase_numbers = {std::nullopt, number};
+            row.eqmom_shape = {std::nullopt, eqmom_pack_moments(*family, number, row.phases[1].moles, raw)};
+        }
+        flow->initialize(std::move(initial));
+        ReactingMixtureOptions reacting;
+        if (evaluation_cap)
+            reacting.maximum_correctors = evaluation_cap;
+        reacting.mechanism = std::make_shared<const ReactionMechanism>(
+            catalog, std::vector<ReactionDefinition>{}, gas->energy_convention());
+        reacting.phases = {{SpeciesPhase::Liquid, {}, {SpeciesPhase::Liquid, SpeciesPhase::Dissolved}},
+            {SpeciesPhase::Dispersed, population, {}}};
+        reacting.body_acceleration = gravity;
+        MixtureFaceTransportOptions thermal;
+        thermal.identity = "annular carrier conduction";
+        thermal.schema_fingerprint = fingerprint;
+        thermal.fourier =
+            MixtureFourierLaw{"annular Fourier law", 1, fingerprint, [this](const MixtureFaceContext& face)
+                {
+                    if (face.owner.temperature != face.neighbor.temperature)
+                        ++conducting_pairs;
+                    return conductivity * face.area / face.center_distance;
+                }};
+        reacting.face_transport = {thermal};
+        auto cap = grid.surface();
+        cap.escape_eqmom = true;
+        cap.validate_preview = [this, rank = Tpetra::getDefaultComm()->getRank()](const auto&)
+        {
+            if (reject && rank == 0)
+            {
+                rejected = true;
+                throw std::runtime_error("Injected late annular receiver failure.");
+            }
+        };
+        reacting.vented_surface = std::make_shared<const MixtureVentedSurfaceOptions>(std::move(cap));
+        if (film)
+        {
+            auto& substeps = reacting.eqmom_substep_controls.emplace();
+            substeps.relative_tolerance = .02;
+            substeps.absolute_moment_tolerance = 0.;
+            substeps.beta_reduction = options.eqmom_model.beta_reduction;
+            const auto enthalpy = std::make_shared<const PartialMolarEnthalpyLaw>(PartialMolarEnthalpyLaw{
+                {"annular solution enthalpy", 1, fingerprint}, bounds, [](double t, double p, std::span<const double>)
+                {
+                    return PartialMolarEnthalpyPoint{
+                        std::vector(2, reference_energy + capacity * (t - temperature) + p / density),
+                        std::vector(2, capacity), std::vector(2, 1. / density)};
+                }});
+            reacting.eqmom_population = std::make_shared<const MixtureEqmomProvider>(
+                MixtureEqmomProvider{{"annular active film", 1, fingerprint},
+                    [mesh = grid.mesh](const MixtureEqmomContext& context)
+                    {
+                        EqmomEventBatch events;
+                        if (mesh->cell_geometry_global_id(static_cast<LO>(context.owned_cell)) == 0)
+                            events.film = EqmomImplicitFilm{vapor, context.phase_volumes[0],
+                                [](const EqmomSecondaryPoint& point, std::uint32_t)
+                                { return EqmomFilmValues{.015625 * point.local_coordinate, mass_scale, .125}; }};
+                        return events;
+                    },
+                    enthalpy});
+        }
+        controller = std::make_shared<Coupler>(flow, std::move(reacting));
+    }
+
+    AnnularGas(const AnnularGas&) = delete;
+    AnnularGas& operator=(const AnnularGas&) = delete;
+};
+
+TEST_F(LowMachAnnularComposite, OverlapFilmConductionAndCelataEscapeShareTheMovingViscousFrame)
+{
+    constexpr double dt = 1. / 1024.;
+    const Annulus grid(false, true);
+    AnnularGas gas(grid, true);
+    ASSERT_TRUE(gas.family->join_has_overlap(0));
+    ASSERT_EQ(gas.family->total_moment_width(), 10u);
+    const auto before = gas.flow->state();
+    const auto epoch = grid.mesh->geometry_epoch();
+    auto& controller = *gas.controller;
+    const auto trial = controller.preview(dt);
+    const auto& ledger = trial.diagnostics();
+    const auto& escaped = ledger.flow.eqmom_escape.at(1).value();
+    const auto& surface = ledger.vented_surface.value();
+    EXPECT_NE(surface.geometry_elevation, height);
+    EXPECT_GT(surface.height_iterations, 1);
+    EXPECT_GT(escaped.mass_kg, 0.);
+    EXPECT_GT(escaped.count, 0.);
+    EXPECT_GT(global_sum(*grid.mesh, static_cast<double>(gas.conducting_pairs)), 0.);
+    EXPECT_GT(ledger.flow.maximum_fourier_gross_comparison_uncertainty_j.value_or(0.), 0.);
+    EXPECT_LE(ledger.flow.maximum_event_residual, 1.);
+    EXPECT_EQ(ledger.flow.source_evaluations, ledger.flow.correctors);
+    EXPECT_EQ(ledger.correctors, ledger.flow.correctors);
+    EXPECT_LE(ledger.correctors, ReactingMixtureOptions{}.maximum_correctors);
+    EXPECT_LE(ledger.flow.maximum_occupancy_error, gas.flow->options().volume_relative_tolerance);
+    EXPECT_LE(ledger.flow.maximum_continuity_residual,
+        gas.flow->options().continuity_tolerance * std::max(1., ledger.flow.vented_surface->physical_continuity_scale));
+    EXPECT_EQ(grid.mesh->geometry_epoch(), epoch);
+    EXPECT_EQ(grid.geometry->axial_edges().back(), height);
+    EXPECT_EQ(gas.flow->state().time, 0.);
+
+    double vented = 0., sweep = 0., internal = 0.;
+    std::array<double, 10> cap_moments{};
+    for (const auto face : gas.flow->volume_flux().owned_face_ids())
+    {
+        const auto& packet = trial.owned_phase_transport()[face];
+        const auto& family = packet.eqmom_flux.at(1).value();
+        if (!grid.mesh->is_geometry_exterior_face(face))
+        {
+            internal += family.forward.mass_kg + family.backward.mass_kg;
+            continue;
+        }
+        EXPECT_EQ(packet.carrier_volume_flux, packet.mesh_volume_flux);
+        EXPECT_EQ(family.backward.mass_kg, 0.);
+        if (grid.mesh->boundary_batch_name(grid.mesh->boundary_id(face)) != "zmax")
+        {
+            EXPECT_EQ(family.forward.mass_kg, 0.);
+            continue;
+        }
+        sweep += packet.mesh_volume_flux;
+        vented += family.forward.mass_kg;
+        for (size_t k = 0; k < cap_moments.size(); ++k)
+            cap_moments[k] += family.forward.moments.moments[k];
+    }
+    EXPECT_GT(global_sum(*grid.mesh, internal), 0.);
+    EXPECT_NEAR(global_sum(*grid.mesh, vented), escaped.mass_kg, 2.e-12 * escaped.mass_kg);
+    EXPECT_NEAR(dt * global_sum(*grid.mesh, sweep), grid.area * (surface.geometry_elevation - height),
+        256. * std::numeric_limits<double>::epsilon() * grid.area * height);
+    EXPECT_TRUE(trial.eqmom_source_receipt());
+    double liquid_gain = 0., lost_gas = 0., material = 0., energy = 0., before_mass = 0., energy_scale = 0.;
+    double number_change = 0., active = 0.;
+    Vector momentum_change{};
+    std::array<double, 10> moment_balance{}, moment_scale{};
+    for (size_t c = 0; c < before.cells.size(); ++c)
+    {
+        const auto& old = before.cells[c];
+        const auto& next = trial.state().cells[c];
+        const auto& transported = trial.transport_snapshot().cells[c].phases;
+        const auto cell = static_cast<LO>(c);
+        if (grid.mesh->cell_geometry_global_id(cell) == 0)
+        {
+            const auto& source = trial.eqmom_source_receipt()->cells[c][1].value();
+            EXPECT_GE(source.replay.size(), 2u);
+            EXPECT_GT(next.phases[0].moles[1], transported[0].moles[1]);
+            ++active;
+        }
+        const auto momentum = [](const Flow::CellState& state)
+        {
+            const double mass = state.phases[0].moles[0] + state.phases[0].moles[1] + state.phases[1].moles[1];
+            return state.velocity * mass + *state.eqmom_kinetic_drift_momentum[1];
+        };
+        momentum_change = momentum_change + (momentum(next) - momentum(old));
+        number_change += *next.phase_numbers[1] - *old.phase_numbers[1];
+        liquid_gain += next.phases[0].moles[1] - transported[0].moles[1];
+        lost_gas += transported[1].moles[1] - next.phases[1].moles[1];
+        for (size_t p = 0; p < 2; ++p)
+        {
+            before_mass += old.phases[p].moles[1];
+            material += next.phases[p].moles[1] - old.phases[p].moles[1];
+            energy += next.phases[p].internal_energy - old.phases[p].internal_energy;
+            energy_scale += std::abs(old.phases[p].internal_energy) + std::abs(next.phases[p].internal_energy);
+        }
+        const auto raw = [&](const auto& phase, double n, const auto& shape)
+        { return eqmom_unpack_moments(*gas.family, n, phase.moles, *shape); };
+        const auto first = raw(old.phases[1], *old.phase_numbers[1], old.eqmom_shape[1]);
+        const auto advected = raw(transported[1], *transported[1].population_number, transported[1].eqmom_shape);
+        for (size_t k = 0; k < moment_balance.size(); ++k)
+        {
+            moment_balance[k] += advected.moments[k] - first.moments[k];
+            moment_scale[k] += first.moments[k];
+        }
+    }
+    EXPECT_EQ(global_sum(*grid.mesh, active), 1.);
+    const auto impulse = ledger.flow.external_impulse + ledger.flow.pressure_impulse + ledger.flow.wall_viscous_impulse;
+    const double impulse_scale = ledger.flow.external_impulse.norm() + ledger.flow.pressure_impulse.norm() +
+                                 ledger.flow.wall_viscous_impulse.norm() + escaped.physical_momentum.norm();
+    for (size_t axis = 0; axis < 3; ++axis)
+        EXPECT_NEAR(global_sum(*grid.mesh, momentum_change.component(axis)) + escaped.physical_momentum.component(axis),
+            impulse.component(axis), gas.flow->options().conservation_relative_tolerance * impulse_scale);
+    EXPECT_NEAR(global_sum(*grid.mesh, number_change) + escaped.count, 0.,
+        gas.flow->options().conservation_relative_tolerance *
+            global_sum(*grid.mesh, moment_scale[0] + moment_scale[5]));
+    const double gain = global_sum(*grid.mesh, liquid_gain);
+    EXPECT_GT(gain, 0.);
+    EXPECT_NEAR(gain, global_sum(*grid.mesh, lost_gas), 1.e-12 * global_sum(*grid.mesh, before_mass));
+    EXPECT_NEAR(global_sum(*grid.mesh, material) + escaped.mass_kg, 0.,
+        gas.flow->options().conservation_relative_tolerance * global_sum(*grid.mesh, before_mass));
+    EXPECT_NEAR(global_sum(*grid.mesh, energy) + escaped.internal_energy_J, ledger.flow.pressure_work,
+        gas.flow->options().conservation_relative_tolerance * global_sum(*grid.mesh, energy_scale));
+    for (size_t k = 0; k < moment_balance.size(); ++k)
+    {
+        EXPECT_GT(escaped.moments.moments[k], 0.);
+        EXPECT_EQ(ledger.flow.eqmom_beta_projection[1].moments[k], 0.);
+        EXPECT_NEAR(
+            global_sum(*grid.mesh, cap_moments[k]), escaped.moments.moments[k], 2.e-12 * escaped.moments.moments[k]);
+        EXPECT_NEAR(global_sum(*grid.mesh, moment_balance[k]) + escaped.moments.moments[k], 0.,
+            gas.flow->options().conservation_relative_tolerance * global_sum(*grid.mesh, moment_scale[k]));
+    }
+    EXPECT_GT(ledger.flow.wall_viscous_impulse.norm(), 0.);
+    EXPECT_EQ(controller.diagnostics().vented_surface->receiver.at(1)->count, 0.);
+    controller.commit(trial);
+    EXPECT_EQ(controller.diagnostics().vented_surface->receiver.at(1)->count, escaped.count);
+    EXPECT_EQ(grid.geometry->axial_edges().back(), surface.geometry_elevation);
+    EXPECT_THROW(controller.commit(trial), std::exception);
+    EXPECT_EQ(controller.diagnostics().vented_surface->receiver.at(1)->count, escaped.count);
+}
+
+TEST_F(LowMachAnnularComposite, ExhaustedCoupledBudgetCannotPublishAPartialHeight)
+{
+    constexpr double dt = 1. / 1024.;
+    const Annulus grid(false, false);
+    AnnularGas gas(grid, true, 2);
+    const auto epoch = grid.mesh->geometry_epoch();
+    try
+    {
+        (void) gas.controller->preview(dt);
+        ADD_FAILURE() << "Accepted before the source and pressure iterations converged.";
+    }
+    catch (const Flow::SourceCorrectorExhausted& error)
+    {
+        EXPECT_EQ(error.source_stage().corrector, 1u);
+        EXPECT_EQ(error.gross_residual_evaluations().size(), 2u);
+    }
+    EXPECT_EQ(grid.mesh->geometry_epoch(), epoch);
+    EXPECT_EQ(grid.geometry->axial_edges().back(), height);
+    EXPECT_EQ(gas.flow->state().time, 0.);
+    EXPECT_EQ(gas.controller->diagnostics().vented_surface->receiver.at(1)->mass_kg, 0.);
+}
+
+TEST_F(LowMachAnnularComposite, RankLocalReceiverRejectionKeepsTheEarlierGasTrialUsable)
+{
+    constexpr double dt = 1. / 1024.;
+    const Annulus grid(false, false, height);
+    AnnularGas gas(grid, false);
+    const auto epoch = grid.mesh->geometry_epoch();
+    const auto retained = gas.controller->preview(dt);
+    const auto escaped = retained.diagnostics().flow.eqmom_escape.at(1)->mass_kg;
+    EXPECT_GT(escaped, 0.);
+    gas.reject = true;
+    EXPECT_THROW((void) gas.controller->preview(dt), std::exception);
+    EXPECT_EQ(global_sum(*grid.mesh, gas.rejected), 1.);
+    EXPECT_EQ(grid.mesh->geometry_epoch(), epoch);
+    EXPECT_EQ(grid.geometry->axial_edges().back(), height);
+    EXPECT_EQ(gas.flow->state().time, 0.);
+    EXPECT_EQ(gas.controller->diagnostics().vented_surface->receiver.at(1)->mass_kg, 0.);
+    gas.controller->commit(retained);
+    EXPECT_EQ(gas.controller->diagnostics().vented_surface->receiver.at(1)->mass_kg, escaped);
+    EXPECT_EQ(gas.flow->state().time, dt);
+    EXPECT_EQ(grid.geometry->axial_edges().back(), retained.diagnostics().vented_surface->geometry_elevation);
+
+    // On the second step the final height is nearly stationary. A viscous
+    // confirmation must retain the independent material comparison.
+    gas.reject = false;
+    const auto continued = gas.controller->advance(dt);
+    EXPECT_EQ(gas.flow->state().time, 2. * dt);
+    EXPECT_GT(continued.vented_surface->receiver.at(1)->mass_kg, escaped);
+    const auto& flow = continued.flow;
+    EXPECT_EQ(flow.correctors, flow.source_evaluations);
+    EXPECT_EQ(flow.gross_residual_evaluations.size(), static_cast<size_t>(flow.source_evaluations));
+    EXPECT_LE(flow.maximum_event_residual, 1.);
+    EXPECT_LE(flow.maximum_transport_residual, 1.);
+    EXPECT_LE(flow.maximum_occupancy_error, gas.flow->options().volume_relative_tolerance);
+    EXPECT_GT(flow.maximum_fourier_gross_comparison_uncertainty_j.value_or(0.), 0.);
+    if (!flow.gross_residual_evaluations.empty())
+        EXPECT_GE(flow.maximum_event_residual, flow.gross_residual_evaluations.back().normalized_residual);
 }
 } // namespace
 } // namespace SimpleFluid::Reacting

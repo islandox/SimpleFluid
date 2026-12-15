@@ -310,12 +310,8 @@ void LowMachMixtureSolver::commit_planar_impl(const Trial& trial, PlanarMotion& 
                 turbulence_candidate = trial.turbulence_candidate;
             }
             qbmm_detail::validate_state(d->options, trial.candidate);
-            if (const auto& vent = trial.statistics.vented_surface)
-                check(
-                    std::abs(vent->volume_residual_m3) <= d->options.volume_relative_tolerance * vent->mesh_volume_m3 &&
-                        trial.statistics.maximum_occupancy_error <= d->options.volume_relative_tolerance &&
-                        trial.statistics.maximum_continuity_residual <=
-                            d->options.continuity_tolerance * std::max(1., vent->physical_continuity_scale),
+            if (trial.statistics.vented_surface)
+                check(vented_detail::satisfies_flow_gates(d->options, trial.statistics),
                     "An unconverged vented height candidate cannot be committed.");
             candidate = trial.candidate;
             statistics = trial.statistics;

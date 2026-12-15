@@ -402,9 +402,8 @@ Preview ReactingVentedSurface::preview(const Solver& flow, const ReactingMixture
             });
 
         const auto& surface = model->diagnostics();
-        const double volume_tolerance = std::min(flow.options().volume_relative_tolerance * volume.mesh_volume_m3,
-            controls.coupling.volume_absolute_tolerance +
-                controls.coupling.volume_relative_tolerance * volume.mesh_volume_m3);
+        const double volume_tolerance = controls.coupling.volume_absolute_tolerance +
+                                        controls.coupling.volume_relative_tolerance * volume.mesh_volume_m3;
         const double height_tolerance = controls.level_absolute_tolerance +
                                         controls.level_relative_tolerance * std::max(std::abs(elevation - bottom),
                                                                                 std::abs(surface.pool_level - bottom));
@@ -413,9 +412,7 @@ Preview ReactingVentedSurface::preview(const Solver& flow, const ReactingMixture
         if (std::abs(volume.volume_residual_m3) <= volume_tolerance &&
             std::abs(elevation - surface.pool_level) <= height_tolerance &&
             std::abs(volume.top_pressure_residual_pa) <= pressure_tolerance &&
-            statistics.maximum_occupancy_error <= flow.options().volume_relative_tolerance &&
-            statistics.maximum_continuity_residual <=
-                flow.options().continuity_tolerance * std::max(1., volume.physical_continuity_scale))
+            vented_detail::satisfies_flow_gates(flow.options(), statistics))
         {
             MixtureVentedSurfaceDiagnostics diagnostics;
             collective_local_validation(mesh, "Vented surface candidate validation after receiver preview",

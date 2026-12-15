@@ -80,6 +80,31 @@ In vented mode:
         - Local EOS occupancy and physical continuity residuals ($\le$ solver tolerances).
      5. If not converged, discard tentative candidate ledgers, restage from the **accepted** geometry frame, and update $h^{(k+1)}$ via safeguarded secant / bracketed root-finding (respecting `PlanarALEMeshMotionOptions` min/max elevation bounds and maximum height iterations).
 
+### Viscous convergence on a composite
+
+A provisional elevation can satisfy the compatible material balance while
+its global volume, local occupancy or physical continuity still prevents
+commit. In nearly stationary flow, updating the already converged
+thermodynamic and flux inputs at this stage can cause EOS roundoff to
+dominate the remaining viscous velocity change.
+
+For a skew composite, once every inner material, gross-event and thermal
+gate passes, the next corrector may retain those inputs and update the
+projected velocity to settle the deferred traction. The caloric scales
+stay with their input state. Pressure-conditioned interphase batches and
+exterior thermal participants retain their own coupled update sequence.
+Each repeat consumes the usual corrector and source evaluation budget.
+Transport, sources, momentum and pressure projection all run again.
+
+During these repeats the reported source, transport, shape and gross
+residuals retain the maximum of the independently converged comparisons
+and the new ones, together with the maximum Fourier operand uncertainty.
+The gross trace records each actual evaluation. A failed
+material check resumes normal coupled updates. A height that first passes
+the absolute occupancy, volume or physical continuity limits during a
+repeat requires a fresh coupled update before it may be accepted. Each
+new elevation starts from the original accepted state.
+
 ## 4. Top-Surface Bubble Escape and Conservation Ledgers
 
 ### Outward-Only Escape Extraction

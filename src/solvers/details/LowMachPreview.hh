@@ -105,6 +105,13 @@ private:
         std::vector<PressureConditionedThermalEvaluation> previous_thermal_evaluations;
         std::optional<std::string> conditioned_signature;
         std::optional<bool> event_channel, conditioned_channel, eqmom_source_channel;
+        struct MaterialChecks
+        {
+            double source, transport, shape, events;
+            std::optional<double> fourier_uncertainty;
+            bool passed_flow_gates;
+        };
+        std::optional<MaterialChecks> held_material_guess;
         bool rounded_hydrostatic_rest = false;
         bool relax_grouped_fourier_coupling = false;
     } history;
