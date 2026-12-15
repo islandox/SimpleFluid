@@ -103,7 +103,7 @@ bool LowMachMixtureSolver::Implementation::validate_composite_frame(const Mesh& 
             local_skew = FVM::detail::stored_transport_has_non_orthogonal_faces(mesh);
             if (local_skew)
                 check(low_mach_detail::closed_affine_composite(**composite),
-                    "Skew low-Mach geometry requires a closed conforming affine composite.");
+                    "Skew low-Mach geometry requires a closed affine composite with complete planar joins.");
         });
     Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 1, &local_skew, &skew);
     if (skew)

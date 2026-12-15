@@ -5,6 +5,7 @@
 #include "geometry/AnnularSemiStructuredMeshFactory.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
+#include "geometry/unitTests/region_mesh_helpers.hh"
 #include "solvers/details/LowMachFaceSourceComposition.hh"
 #include "solvers/details/LowMachFaceTransportAdapter.hh"
 #include "solvers/details/LowMachFourierThermal.hh"
@@ -626,6 +627,51 @@ TEST(LowMachFaceTransportTest, AnnularCompositeFourierMatchesLinearNormalFluxAcr
     const auto replay = evaluate();
     EXPECT_ANY_THROW(adapter.validate_receipt(moved, f.context()));
     EXPECT_EQ(fixed.rounded.gross_events, replay.rounded.gross_events);
+}
+
+TEST(LowMachFaceTransportTest, MovingCoarseFineJoinConductsThroughEveryTileEvenWithEqualCenterTemperatures)
+{
+    const auto geometry = S::test::coarse_fine_regions();
+    Fixture f(0, solvent, 0., std::make_shared<Flow::Mesh>(geometry));
+    constexpr double k = 2., height = 1.125;
+    F::LowMachFaceTransportAdapter adapter(f.mesh, f.catalog, molecular_contact(f, k), f.bindings());
+    S::PlanarALEMeshMotion<Flow::Pack> motion(f.mesh);
+    motion.begin_trial(height, f.transport.time_step);
+    f.transport.new_geometry_epoch = f.mesh->geometry_epoch();
+    for (size_t c = 0; c < f.thermal.cells.size(); ++c)
+    {
+        const auto cell = static_cast<LO>(c);
+        f.transport.new_control_volumes[c] = f.mesh->cell_volume(cell);
+        const auto p = f.mesh->cell_centroid(cell);
+        f.thermal.cells[c].phases[0].temperature = 300. + 2. * p.x + 8. * p.y;
+    }
+    const auto receipt = adapter.preview(f.context(), f.post_chemistry);
+    double tiles = 0., equal = 0., heat = 0., net = 0.;
+    for (const auto& packet : receipt.fourier_faces)
+    {
+        const auto face = packet.geometry_identity;
+        const auto owner = geometry->owner_cell(face), neighbor = geometry->neighbor_cell(face);
+        if (!packet.owner || geometry->native_cell(owner).first == geometry->native_cell(neighbor).first)
+            continue;
+        // The four fine owners lie to the right. Each outward area
+        // vector is (-height/4, 0, 0), including both y = 1/4 cells
+        // where the x and y parts of the temperature jump cancel.
+        EXPECT_EQ(geometry->native_cell(owner).first, 1u);
+        const auto d = geometry->cell_centroid(neighbor) - geometry->cell_centroid(owner);
+        equal += 2. * d.x + 8. * d.y == 0.;
+        ++tiles;
+        const double expected = f.transport.time_step * k * 2. * height / 4.;
+        EXPECT_NEAR(packet.energy, expected, 1.e-12 * expected);
+        heat += packet.energy;
+    }
+    for (const auto& cell : receipt.rounded.sources)
+        net += cell.internal_energy[0];
+    EXPECT_EQ(f.sum(tiles), 4.);
+    EXPECT_EQ(f.sum(equal), 2.);
+    const double total = f.transport.time_step * k * 2. * height;
+    EXPECT_NEAR(f.sum(heat), total, 1.e-12 * total);
+    EXPECT_NEAR(f.sum(net), 0., 1.e-12 * total);
+    motion.rollback_trial();
 }
 
 TEST(LowMachFaceTransportTest, SweptCornerHasOneMovingHeatPacketPerAngularSeamPair)

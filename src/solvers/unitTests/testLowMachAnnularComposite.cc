@@ -69,15 +69,33 @@ void record_metric(const std::string& name, double value)
     testing::Test::RecordProperty(name, text.str());
 }
 
-struct Annulus
+struct CompositeVessel
 {
-    Factory::Result reference;
     SP<Mesh::MultiRegion> geometry;
     SP<Mesh> mesh;
     double area;
+    std::vector<std::string> fixed_walls;
+
+    MixtureVentedSurfaceOptions surface() const
+    {
+        MixtureVentedSurfaceOptions value;
+        value.mesh = mesh;
+        value.top_boundary = "zmax";
+        value.ambient_pressure = ambient;
+        value.vessel = {.bottom_elevation = 0., .top_elevation = 1., .cross_section_area = area};
+        value.coupling.minimum_absolute_pressure = 2.;
+        value.coupling.maximum_absolute_pressure = 32.;
+        return value;
+    }
+};
+
+struct Annulus : CompositeVessel
+{
+    Factory::Result reference;
 
     explicit Annulus(bool corners, bool topology_aware, double z_spacing = .2, double first_layer = .025)
     {
+        fixed_walls = {"rmin", "rmax", "zmin"};
         Factory::Options options{.inner_radius = .04,
             .outer_radius = .25,
             .bottom = 0.,
@@ -143,18 +161,6 @@ struct Annulus
         }
         EXPECT_NEAR(global_sum(*mesh, local_volume), height * area, 1.e-13 * height * area);
         EXPECT_NEAR(global_sum(*mesh, local_cap), area, 1.e-13 * area);
-    }
-
-    MixtureVentedSurfaceOptions surface() const
-    {
-        MixtureVentedSurfaceOptions value;
-        value.mesh = mesh;
-        value.top_boundary = "zmax";
-        value.ambient_pressure = ambient;
-        value.vessel = {.bottom_elevation = 0., .top_elevation = 1., .cross_section_area = area};
-        value.coupling.minimum_absolute_pressure = 2.;
-        value.coupling.maximum_absolute_pressure = 32.;
-        return value;
     }
 };
 
@@ -720,7 +726,7 @@ TEST_F(LowMachAnnularComposite, EveryClosedSectionalSchemePreservesAnAdiabaticPi
     }
 }
 
-struct AnnularGas
+struct VentedGas
 {
     static constexpr double mass_scale = 0x1p-18, cv = 2., reference_energy = -.125;
     static constexpr double viscosity = .01, conductivity = .015625;
@@ -734,7 +740,7 @@ struct AnnularGas
     bool reject = false, rejected = false;
     std::size_t conducting_pairs = 0;
 
-    explicit AnnularGas(const Annulus& grid, bool film, int evaluation_cap = 0,
+    explicit VentedGas(const CompositeVessel& grid, bool film, int evaluation_cap = 0,
         SP<ThermalStepParticipant<Flow::Pack>> wall = {}, std::function<double(size_t)> heat = {})
     {
         auto options = controls();
@@ -772,7 +778,7 @@ struct AnnularGas
         options.qbmm_mixture_viscosity_identity = ThermalLawIdentity{"annular shared viscosity", 1, fingerprint};
         options.wall_momentum.policy = Flow::WallMomentumPolicy::PhysicalViscousWalls;
         options.wall_momentum.stress = Flow::ViscousStressForm::FullNewtonianDeviatoric;
-        for (const auto* name : {"rmin", "rmax", "zmin"})
+        for (const auto& name : grid.fixed_walls)
             options.wall_momentum.patches[name] = {};
         options.wall_momentum.patches["zmax"].condition = Flow::WallVelocityCondition::MovingFreeSurfaceCap;
         flow = std::make_shared<Flow>(grid.mesh, std::vector{solution, gas}, options);
@@ -888,15 +894,121 @@ struct AnnularGas
         controller = std::make_shared<Coupler>(flow, std::move(reacting));
     }
 
-    AnnularGas(const AnnularGas&) = delete;
-    AnnularGas& operator=(const AnnularGas&) = delete;
+    VentedGas(const VentedGas&) = delete;
+    VentedGas& operator=(const VentedGas&) = delete;
 };
+
+struct SplitColumn : CompositeVessel
+{
+    explicit SplitColumn(double fine_right = 1.)
+    {
+        using Composite = Mesh::MultiRegion;
+        auto bottom = Meshes::cartesian_region("bottom", {{{0., 1.}, {0., 1.}, {0., height / 2.}}});
+        auto top = Meshes::cartesian_region("top", {{{0., .5, fine_right}, {0., 1.}, {height / 2., height}}});
+        Meshes::NonconformingInterface join{0, 1, 5, 4, {}};
+        for (size_t f = 0; f < bottom.layout().faces; ++f)
+            if (bottom.topology().boundary_id(f) == join.coarse_boundary)
+                join.faces.push_back({f, {}});
+        for (size_t f = 0; f < top.layout().faces; ++f)
+            if (top.topology().boundary_id(f) == join.fine_boundary)
+                join.faces.at(0).fine_faces.push_back(f);
+        geometry = std::make_shared<Composite>(std::vector<Composite::Region>{bottom, top},
+            std::vector<Composite::Interface>{join}, Meshes::InterfaceTolerance{},
+            Composite::BoundaryNamePolicy::MergeMatchingNames);
+        mesh = std::make_shared<Mesh>(geometry, Mesh::DistributionOptions{.allow_empty_partitions = true});
+        area = 1.;
+        fixed_walls = {"xmin", "xmax", "ymin", "ymax", "zmin"};
+    }
+};
+
+TEST_F(LowMachAnnularComposite, TiledInterfaceDebitsTheLowerCellOnceAndRestoresEverySweep)
+{
+    constexpr double dt = 1. / 1024.;
+    EXPECT_THROW((void) SplitColumn(.875), std::invalid_argument);
+    const SplitColumn grid;
+    const auto& mesh = *grid.mesh;
+    const auto ranks = mesh.owned_cell_map()->getComm()->getSize();
+    EXPECT_EQ(global_sum(mesh, mesh.num_owned_cells() == 0), std::max(0, ranks - 3));
+    const auto& join = std::get<Meshes::NonconformingInterface>(grid.geometry->interfaces().at(0));
+    const auto tiles = grid.geometry->logical_faces({0, join.faces.front().coarse_face});
+    ASSERT_EQ(tiles.size(), 2u);
+    VentedGas gas(grid, false);
+    const auto before = gas.flow->state();
+    const auto epoch = mesh.geometry_epoch();
+    const auto trial = gas.controller->preview(dt);
+    const auto& diag = trial.diagnostics();
+    const double level = diag.vented_surface->geometry_elevation;
+    EXPECT_NE(level, height);
+    EXPECT_EQ(grid.geometry->axial_edges().back(), height);
+    EXPECT_EQ(mesh.geometry_epoch(), epoch);
+    EXPECT_GT(global_sum(mesh, gas.conducting_pairs), 0.);
+    EXPECT_GT(diag.flow.wall_viscous_impulse.norm(), 0.);
+    double transferred = 0., counted = 0., swept = 0., cuts = 0.;
+    std::array<double, 10> moments{}, lost{}, scale{};
+    for (const auto face : gas.flow->volume_flux().owned_face_ids())
+    {
+        if (std::ranges::find(tiles, mesh.face_geometry_global_id(face)) == tiles.end())
+            continue;
+        EXPECT_FALSE(mesh.is_geometry_exterior_face(face));
+        EXPECT_EQ(mesh.cell_geometry_global_id(mesh.neighbor_cell(face)), 0);
+        cuts += !mesh.is_owned_cell(mesh.neighbor_cell(face));
+        const auto& packet = trial.owned_phase_transport()[face];
+        const auto& bubble = packet.eqmom_flux.at(1).value();
+        EXPECT_EQ(bubble.forward.mass_kg, 0.);
+        EXPECT_GT(bubble.backward.mass_kg, 0.);
+        transferred += bubble.backward.mass_kg;
+        for (size_t k = 0; k < moments.size(); ++k)
+            moments[k] += bubble.backward.moments.moments[k];
+        // Each canonical normal points down. Its area is 1/2 and the
+        // interface moves by half the displacement of the upper cap.
+        EXPECT_NEAR(dt * packet.mesh_volume_flux, -.25 * (level - height),
+            64. * std::numeric_limits<double>::epsilon() * height);
+        swept += dt * packet.mesh_volume_flux;
+        ++counted;
+    }
+    EXPECT_EQ(global_sum(mesh, counted), 2.);
+    if (ranks > 1)
+        EXPECT_GT(global_sum(mesh, cuts), 0.);
+    EXPECT_NEAR(
+        global_sum(mesh, swept), -.5 * (level - height), 128. * std::numeric_limits<double>::epsilon() * height);
+    double debit = 0., stock = 0.;
+    for (size_t c = 0; c < before.cells.size(); ++c)
+    {
+        if (mesh.cell_geometry_global_id(static_cast<LO>(c)) != 0)
+            continue;
+        const auto& old = before.cells[c];
+        const auto& updated = trial.transport_snapshot().cells[c].phases[1];
+        stock = old.phases[1].moles[1];
+        debit = stock - updated.moles[1];
+        const auto initial =
+            eqmom_unpack_moments(*gas.family, *old.phase_numbers[1], old.phases[1].moles, *old.eqmom_shape[1]);
+        const auto next =
+            eqmom_unpack_moments(*gas.family, *updated.population_number, updated.moles, *updated.eqmom_shape);
+        for (size_t k = 0; k < lost.size(); ++k)
+        {
+            scale[k] = initial.moments[k];
+            lost[k] = initial.moments[k] - next.moments[k];
+        }
+    }
+    EXPECT_GT(global_sum(mesh, transferred), 0.);
+    EXPECT_NEAR(global_sum(mesh, debit), global_sum(mesh, transferred), 1.e-12 * global_sum(mesh, stock));
+    for (size_t k = 0; k < lost.size(); ++k)
+        EXPECT_NEAR(global_sum(mesh, lost[k]), global_sum(mesh, moments[k]), 1.e-12 * global_sum(mesh, scale[k]));
+    gas.controller->commit(trial);
+    EXPECT_EQ(grid.geometry->axial_edges().back(), level);
+    const SplitColumn fresh;
+    VentedGas resumed(fresh, false);
+    resumed.controller->restore_coupled_restart(gas.controller->serialize_coupled_restart());
+    EXPECT_EQ(fresh.geometry->axial_edges(), grid.geometry->axial_edges());
+    for (const auto face : gas.flow->volume_flux().owned_face_ids())
+        EXPECT_EQ(resumed.flow->volume_flux().owned_value(face), gas.flow->volume_flux().owned_value(face));
+}
 
 void check_overlap_film(bool corners)
 {
     constexpr double dt = 1. / 1024.;
     const Annulus grid(corners, true);
-    AnnularGas gas(grid, true);
+    VentedGas gas(grid, true);
     ASSERT_TRUE(gas.family->join_has_overlap(0));
     ASSERT_EQ(gas.family->total_moment_width(), 10u);
     const auto before = gas.flow->state();
@@ -1072,7 +1184,7 @@ TEST_F(LowMachAnnularComposite, ExhaustedCoupledBudgetCannotPublishAPartialHeigh
 {
     constexpr double dt = 1. / 1024.;
     const Annulus grid(false, false);
-    AnnularGas gas(grid, true, 2);
+    VentedGas gas(grid, true, 2);
     const auto epoch = grid.mesh->geometry_epoch();
     try
     {
@@ -1094,7 +1206,7 @@ TEST_F(LowMachAnnularComposite, RankLocalReceiverRejectionKeepsTheEarlierGasTria
 {
     constexpr double dt = 1. / 1024.;
     const Annulus grid(false, false, height);
-    AnnularGas gas(grid, false);
+    VentedGas gas(grid, false);
     const auto epoch = grid.mesh->geometry_epoch();
     const auto retained = gas.controller->preview(dt);
     const auto escaped = retained.diagnostics().flow.eqmom_escape.at(1)->mass_kg;
@@ -1137,7 +1249,7 @@ TEST_F(LowMachAnnularComposite, VentedGasCommitsOnlyTheAcceptedWettedWallHeat)
         const Annulus grid(false, true, height);
         const auto wall = std::make_shared<Testing::PrescribedFluxParticipant>(
             std::vector<std::string>{"rmin", "rmax"}, flux, "annular vessel " + std::to_string(flux), 0);
-        AnnularGas gas(grid, false, 0, wall);
+        VentedGas gas(grid, false, 0, wall);
         auto& controller = *gas.controller;
         const auto initial = controller.checkpoint();
         const double outer = grid.reference.counts.outer_angular_cells;
@@ -1211,7 +1323,7 @@ TEST_F(LowMachAnnularComposite, ConditionedHeatUsesFrozenSectionalStocksWithoutC
         const auto id = grid.mesh->cell_geometry_global_id(static_cast<LO>(c));
         return std::array{-heat, 0., heat}[id % 3];
     };
-    AnnularGas gas(grid, false, 0, {}, packet);
+    VentedGas gas(grid, false, 0, {}, packet);
     const auto trial = gas.controller->preview(dt);
     const auto& source = trial.interphase_receipt();
     ASSERT_TRUE(source);
@@ -1314,7 +1426,7 @@ TEST_F(LowMachAnnularComposite, MovingV14ContinuationMatchesUninterrupted)
 {
     constexpr double dt = 1. / 1024.;
     const Annulus grid(false, true, height / 2.);
-    AnnularGas gas(grid, false);
+    VentedGas gas(grid, false);
     const auto& comm = *grid.mesh->owned_cell_map()->getComm();
     auto& controller = *gas.controller;
     if (const auto* input = std::getenv("SIMPLEFLUID_ANNULAR_ALE_READ"))
@@ -1364,7 +1476,7 @@ TEST_F(LowMachAnnularComposite, MovingV14ContinuationMatchesUninterrupted)
     std::copy(checkpoint_tag.bytes.begin(), checkpoint_tag.bytes.end(), expected_checkpoint.begin() + origin);
     EXPECT_EQ(canonical_v14_body(restored), expected_checkpoint);
     const Annulus fresh(false, true, height / 2.);
-    AnnularGas resumed(fresh, false);
+    VentedGas resumed(fresh, false);
     resumed.controller->restore_coupled_restart(restored);
     EXPECT_EQ(fresh.geometry->axial_edges(), grid.geometry->axial_edges());
     for (const auto face : gas.flow->volume_flux().owned_face_ids())
@@ -1426,11 +1538,11 @@ TEST_F(LowMachAnnularComposite, ChecksummedRestagingFailureLeavesGeometryFieldsA
 {
     constexpr double dt = 1. / 1024.;
     const Annulus original(false, false, height);
-    AnnularGas writer(original, false);
+    VentedGas writer(original, false);
     (void) writer.controller->advance(dt);
     const auto saved = writer.controller->serialize_coupled_restart();
     const Annulus target(false, false, height);
-    AnnularGas receiver(target, false);
+    VentedGas receiver(target, false);
     const auto retained = receiver.controller->preview(dt);
     const auto epoch = target.mesh->geometry_epoch();
     const auto prior = receiver.controller->serialize_coupled_restart();
