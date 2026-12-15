@@ -186,6 +186,13 @@ and explicit traction assembled in momentum.
    \mu_{\mathrm{lam}} + \mu_t$, $k_t = \mu_t c_{p,\mathrm{mix}}/\mathrm{Pr}_t$,
    and $-\nabla(\frac{2}{3}\rho k^n)$ are evaluated from accepted $(k^n, \omega^n)$
    and current recovered density/viscosity on trial geometry.
+   On fixed grids with physical viscous walls, once all material and pressure
+   checks pass, the solver can hold the material guess, mechanical pressure and
+   face flux fixed while updating the velocity used for deferred stress. This
+   keeps roundoff in the EOS volume target from driving successive projections
+   near rest. Each such corrector consumes the normal budget, repeats transport,
+   sources and projection, and must pass the same relative velocity and physical
+   checks. A failed material check resumes the full coupled update.
 2. **Post-Convergence Scalar Advance:** Once outer continuity, volume, momentum
    cross-stress, thermal, and source residuals converge for that trial, $(\rho k,
    \rho \omega)$ advance **once** from accepted $(k^n, \omega^n)$ using the final

@@ -472,7 +472,7 @@ Solver::Diagnostics read_global_diagnostics(IoReader& r, std::size_t phases, std
 
     if (r.flag())
     {
-        auto& vs = diag.vented_surface.emplace();
+        auto& vs = diag.vented_surface.emplace(Solver::VentedSurfaceDiagnostics{});
         vs.liquid_volume_m3 = r.number();
         vs.gas_volume_m3 = r.number();
         vs.mesh_volume_m3 = r.number();
@@ -483,7 +483,7 @@ Solver::Diagnostics read_global_diagnostics(IoReader& r, std::size_t phases, std
     }
     if (r.flag())
     {
-        auto& vt = diag.vessel_thermal.emplace();
+        auto& vt = diag.vessel_thermal.emplace(Solver::VesselThermalReceipt{});
         vt.configuration_signature = r.text();
         vt.recipient_phase = r.word();
         vt.interval_start_s = r.number();
@@ -533,13 +533,13 @@ Solver::Diagnostics read_global_diagnostics(IoReader& r, std::size_t phases, std
         diag.body_acceleration_m_per_s2 = r.vector();
     if (r.flag())
     {
-        auto& parts = diag.impulse_parts.emplace();
+        auto& parts = diag.impulse_parts.emplace(Solver::ExternalImpulseParts{});
         parts.body = r.vector();
         parts.other = r.vector();
     }
     if (r.flag())
     {
-        auto& pool = diag.pool_conversion.emplace();
+        auto& pool = diag.pool_conversion.emplace(Solver::QbmmPoolDiagnostics{});
         pool.law_evaluations = r.word();
         for (auto& dir : pool.directions)
         {

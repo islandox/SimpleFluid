@@ -328,9 +328,8 @@ void LowMachMixtureSolver::Implementation::PressureClosure::solve(double pressur
         const double residual = total_volume - domain_volume;
         if (vented)
         {
-            auto& surface = result.vented_surface.emplace();
-            surface.mesh_volume_m3 = domain_volume;
-            surface.volume_residual_m3 = residual;
+            result.vented_surface =
+                VentedSurfaceDiagnostics{.mesh_volume_m3 = domain_volume, .volume_residual_m3 = residual};
             vented_volume_ratio = total_volume / domain_volume;
             break;
         }
