@@ -427,104 +427,116 @@ std::vector<std::byte> Access::serialize_solver_shard(
         });
     require_uniform_bytes(mesh, qbmm_metadata.bytes, "Coupled v14 QBMM interval metadata disagree across ranks");
 
-    IoWriter w;
-    w.word(partition_fingerprint(mesh));
-    w.word(geometry_fingerprint(mesh));
-    w.number(state.time);
-    w.word(state.revision);
-    w.number(state.thermodynamic_pressure);
-    w.word(d.trial_nonce);
-    w.word(d.logical_geometry);
-
-    w.word(state.qbmm_families.size());
-    for (const auto& st : state.qbmm_families)
-    {
-        w.flag(st.has_value());
-        if (st)
-        {
-            w.word(st->catalog_fingerprint);
-            w.word(st->family_fingerprint);
-            w.number(st->mass_scale_kg);
-        }
-    }
-
-    w.flag(d.active_body_acceleration.has_value());
-    if (d.active_body_acceleration)
-        w.vector(Vector(*d.active_body_acceleration));
-    w.flag(d.accepted_count_only_body_acceleration.has_value());
-    if (d.accepted_count_only_body_acceleration)
-        w.vector(Vector(*d.accepted_count_only_body_acceleration));
-    w.flag(d.explicit_family_force_recorded);
-    w.flag(d.count_only_force_provenance_recorded);
-    w.flag(d.qbmm_legacy_default_only);
-    w.flag(d.accepted_qbmm_controller.has_value());
-    if (d.accepted_qbmm_controller)
-        w.word(*d.accepted_qbmm_controller);
-
-    w.flag(motion != nullptr);
+    double surface = 0.;
+    Solver::PlanarMotionFrame frame{};
     if (motion)
     {
-        w.number(motion->snapshot().surface_elevation());
-        const auto frame = solver.capture_planar_motion_frame(*motion, true);
-        w.double_vector(frame.old_volumes);
-        w.double_vector(frame.new_volumes);
-        w.double_vector(frame.swept_rates);
-        write_motion_diagnostics(w, frame.diagnostics);
+        surface = motion->snapshot().surface_elevation();
+        frame = solver.capture_planar_motion_frame(*motion, true);
     }
-
-    w.flag(bool(d.qbmm_publication));
-    if (d.qbmm_publication)
-    {
-        const auto& pub = *d.qbmm_publication;
-        w.word(static_cast<std::uint64_t>(pub.origin));
-        const auto history = pub.history == Solver::QbmmReceiptHistory::Available
-                                 ? Solver::QbmmReceiptHistory::UnavailableAfterPortableRestart
-                                 : pub.history;
-        w.word(static_cast<std::uint64_t>(history));
-        w.flag(pub.archived_generation.has_value());
-        if (pub.archived_generation)
-            w.word(*pub.archived_generation);
-        w.word(pub.shape_diagnostics_version);
-        w.flag(pub.planar_wall_interval.has_value());
-        if (pub.planar_wall_interval)
+    // No communicator operations inside the writer. A failed geometry query or
+    // allocation must reach the same error boundary before image checksumming.
+    IoWriter w;
+    collective_detail::collective_local_validation(mesh, "Coupled v14 solver shard serialization",
+        [&]
         {
-            w.number(pub.planar_wall_interval->old_surface);
-            w.number(pub.planar_wall_interval->new_surface);
-            w.number(pub.planar_wall_interval->time_step);
-        }
-        w.flag(pub.forced_family_interval.has_value());
-        if (pub.forced_family_interval)
-        {
-            w.number(pub.forced_family_interval->old_time);
-            w.number(pub.forced_family_interval->time_step);
-            w.vector(pub.forced_family_interval->local_body);
-            w.vector(pub.forced_family_interval->local_other);
-            w.vector(pub.forced_family_interval->local_external);
-        }
-        w.blob(qbmm_metadata.bytes);
-    }
+            const auto execution = acquire_mesh_execution(mesh);
+            w.word(partition_fingerprint(mesh));
+            w.word(geometry_fingerprint(mesh, motion != nullptr));
+            w.number(state.time);
+            w.word(state.revision);
+            w.number(state.thermodynamic_pressure);
+            w.word(d.trial_nonce);
+            w.word(d.logical_geometry);
 
-    const std::size_t nc = mesh.num_owned_cells();
-    const std::size_t nf = mesh.num_owned_faces();
-    w.word(nc);
-    w.word(nf);
-    const std::size_t phases = d.eos.size();
-    const std::size_t species = d.eos.front()->catalog().species().size();
-    for (std::size_t c = 0; c < nc; ++c)
-        write_solver_cell(w, state.cells[c], phases, species);
+            w.word(state.qbmm_families.size());
+            for (const auto& st : state.qbmm_families)
+            {
+                w.flag(st.has_value());
+                if (st)
+                {
+                    w.word(st->catalog_fingerprint);
+                    w.word(st->family_fingerprint);
+                    w.number(st->mass_scale_kg);
+                }
+            }
 
-    for (std::size_t f = 0; f < nf; ++f)
-        w.number(d.flux.owned_value(static_cast<LO>(f)));
+            w.flag(d.active_body_acceleration.has_value());
+            if (d.active_body_acceleration)
+                w.vector(Vector(*d.active_body_acceleration));
+            w.flag(d.accepted_count_only_body_acceleration.has_value());
+            if (d.accepted_count_only_body_acceleration)
+                w.vector(Vector(*d.accepted_count_only_body_acceleration));
+            w.flag(d.explicit_family_force_recorded);
+            w.flag(d.count_only_force_provenance_recorded);
+            w.flag(d.qbmm_legacy_default_only);
+            w.flag(d.accepted_qbmm_controller.has_value());
+            if (d.accepted_qbmm_controller)
+                w.word(*d.accepted_qbmm_controller);
 
-    w.flag(bool(d.turbulence));
-    if (d.turbulence)
-        write_turbulence_candidate(w, *d.turbulence->accepted_candidate());
+            w.flag(motion != nullptr);
+            if (motion)
+            {
+                w.number(surface);
+                w.double_vector(frame.old_volumes);
+                w.double_vector(frame.new_volumes);
+                w.double_vector(frame.swept_rates);
+                write_motion_diagnostics(w, frame.diagnostics);
+            }
 
-    IoWriter global_diag;
-    write_global_diagnostics(global_diag, d.diagnostics);
-    w.blob(global_diag.bytes);
-    write_vessel_face_receipts(w, d.diagnostics);
+            w.flag(bool(d.qbmm_publication));
+            if (d.qbmm_publication)
+            {
+                const auto& pub = *d.qbmm_publication;
+                w.word(static_cast<std::uint64_t>(pub.origin));
+                const auto history = pub.history == Solver::QbmmReceiptHistory::Available
+                                         ? Solver::QbmmReceiptHistory::UnavailableAfterPortableRestart
+                                         : pub.history;
+                w.word(static_cast<std::uint64_t>(history));
+                w.flag(pub.archived_generation.has_value());
+                if (pub.archived_generation)
+                    w.word(*pub.archived_generation);
+                w.word(pub.shape_diagnostics_version);
+                w.flag(pub.planar_wall_interval.has_value());
+                if (pub.planar_wall_interval)
+                {
+                    w.number(pub.planar_wall_interval->old_surface);
+                    w.number(pub.planar_wall_interval->new_surface);
+                    w.number(pub.planar_wall_interval->time_step);
+                }
+                w.flag(pub.forced_family_interval.has_value());
+                if (pub.forced_family_interval)
+                {
+                    w.number(pub.forced_family_interval->old_time);
+                    w.number(pub.forced_family_interval->time_step);
+                    w.vector(pub.forced_family_interval->local_body);
+                    w.vector(pub.forced_family_interval->local_other);
+                    w.vector(pub.forced_family_interval->local_external);
+                }
+                w.blob(qbmm_metadata.bytes);
+            }
 
+            const std::size_t nc = mesh.num_owned_cells();
+            const std::size_t nf = mesh.num_owned_faces();
+            w.word(nc);
+            w.word(nf);
+            const std::size_t phases = d.eos.size();
+            const std::size_t species = d.eos.front()->catalog().species().size();
+            for (std::size_t c = 0; c < nc; ++c)
+                write_solver_cell(w, state.cells[c], phases, species);
+
+            for (std::size_t f = 0; f < nf; ++f)
+                w.number(d.flux.owned_value(static_cast<LO>(f)));
+
+            w.flag(bool(d.turbulence));
+            if (d.turbulence)
+                write_turbulence_candidate(w, *d.turbulence->accepted_candidate());
+
+            IoWriter global_diag;
+            write_global_diagnostics(global_diag, d.diagnostics);
+            w.blob(global_diag.bytes);
+            write_vessel_face_receipts(w, d.diagnostics);
+        });
     return std::move(w.bytes);
 }
 
@@ -552,6 +564,7 @@ Access::PreparedRestore Access::preflight_solver_shard(const LowMachMixtureSolve
             require(!motion || (motion->mesh_ptr().get() == d.mesh.get() && !motion->has_active_trial()),
                 "Coupled v14 planar restore requires its idle motion authority.");
 
+            const auto execution = acquire_mesh_execution(mesh);
             IoReader r(shard);
             read_solver_frame(r, mesh, d.options, out);
             read_controller_provenance(r, d.controller_active, d.active_body_acceleration, out);

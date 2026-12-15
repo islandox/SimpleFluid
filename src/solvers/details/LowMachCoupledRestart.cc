@@ -13,6 +13,7 @@
 #include <cstdint>
 #include <exception>
 #include <utility>
+#include <variant>
 
 namespace SimpleFluid::Reacting::coupled_restart_detail
 {
@@ -21,6 +22,36 @@ namespace
 using coupled_restart_io::geometry_fingerprint;
 using coupled_restart_io::require;
 using low_mach_detail::LO;
+
+// A divergence-free change to interior swept rates passes a cellwise GCL
+// check. Reconstruct the predecessor independently on the frozen providers
+// and require the actual signed affine sweep for every visible face.
+void validate_composite_interval(const LowMachMixtureSolver::Mesh& mesh,
+    const LowMachMixtureSolver::PlanarMotion& motion, const Access::PreparedRestore& frame)
+{
+    const auto* composite = std::get_if<LowMachMixtureSolver::Mesh::MultiRegionPtr>(&mesh.variant());
+    const double dt = frame.motion_diagnostics.time_step;
+    if (!composite || dt == 0.)
+        return;
+    const auto& ref = motion.reference_geometry_edges()[2];
+    const double previous_top = ref.back() + (frame.motion_diagnostics.old_surface_elevation - ref.back());
+    const auto previous = Meshes::PlanarALEGeometryAccess::clone_unleased(**composite, {ref.front(), previous_top});
+    const auto lease = previous->acquire_execution_view();
+    for (std::size_t c = 0; c < frame.motion_old_volumes.size(); ++c)
+    {
+        const auto id = mesh.cell_geometry_global_id(static_cast<LO>(c));
+        require(previous->cell_volume(id) == frame.motion_old_volumes[c],
+            "Coupled v14 composite old volume differs from the archived affine interval.");
+    }
+    for (std::size_t f = 0; f < frame.motion_swept_rates.size(); ++f)
+    {
+        const auto face = static_cast<LO>(f);
+        const auto id = mesh.face_geometry_global_id(face);
+        const auto displacement = mesh.face_centroid(face) - previous->face_centroid(id);
+        require(displacement.dot(mesh.face_area_vector(face)) / dt == frame.motion_swept_rates[f],
+            "Coupled v14 composite face sweep differs from the archived affine interval.");
+    }
+}
 } // namespace
 
 void Access::apply_prepared_restore(LowMachMixtureSolver& solver, LowMachMixtureSolver::PlanarMotion* motion,
@@ -73,12 +104,13 @@ void Access::apply_prepared_restore(LowMachMixtureSolver& solver, LowMachMixture
             collective_detail::collective_local_validation(mesh, "Coupled v14 planar restored geometry",
                 [&]
                 {
-                    require(geometry_fingerprint(mesh) == prepared.archived_geometry,
-                        "Coupled v14 restored planar geometry differs from archived frame.");
                     const auto execution = acquire_mesh_execution(mesh);
+                    require(geometry_fingerprint(mesh, true) == prepared.archived_geometry,
+                        "Coupled v14 restored planar geometry differs from archived frame.");
                     for (std::size_t c = 0; c < prepared.motion_new_volumes.size(); ++c)
                         require(prepared.motion_new_volumes[c] == mesh.cell_volume(static_cast<LO>(c)),
                             "Coupled v14 planar new volumes differ from the staged geometry.");
+                    validate_composite_interval(mesh, *motion, prepared);
                 });
             if (stage_geom)
                 d.refresh_numeric_geometry();
@@ -108,7 +140,8 @@ void Access::apply_prepared_restore(LowMachMixtureSolver& solver, LowMachMixture
         collective_detail::collective_local_validation(mesh, "Coupled v14 fixed geometry verification",
             [&]
             {
-                require(geometry_fingerprint(mesh) == prepared.archived_geometry,
+                const auto execution = acquire_mesh_execution(mesh);
+                require(geometry_fingerprint(mesh, false) == prepared.archived_geometry,
                     "Coupled v14 fixed mesh geometry differs from archived frame.");
             });
         stage_fields_and_participant();
