@@ -116,7 +116,13 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       PROPERTIES LABELS "ale\\;reacting_gas\\;convergence\\;roundoff"
     )
   elseif(TEST_NAME STREQUAL "testLowMachViscousWallALE")
-    simplefluid_discover_tests(${TEST_NAME}
+    # The full annulus exercises four complete 4824-cell flow previews and
+    # two failed restagings. Keep it separate from the short wall contracts.
+    set(annular_wall "LowMachViscousWallALE.MovingAnnularCapRetainsSignedWallPowerAndRollsBack")
+    simplefluid_discover_tests(${TEST_NAME} TEST_FILTER "${annular_wall}"
+      PROPERTIES LABELS "low_mach\;ale\;viscous_wall\;multi_region\;integration" TIMEOUT 600
+        ENVIRONMENT "SIMPLEFLUID_VISCOUS_WALL_RANKS=1")
+    simplefluid_discover_tests(${TEST_NAME} TEST_FILTER "-${annular_wall}"
       PROPERTIES LABELS "low_mach\\;ale\\;viscous_wall" TIMEOUT 60
         ENVIRONMENT "SIMPLEFLUID_VISCOUS_WALL_RANKS=1")
     foreach(ranks IN ITEMS 2 4)
@@ -126,9 +132,20 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       else()
         set(wall_filter "ExpandingAndCompressingCap:LowMachViscousWallALE.LateViscosityFailureRollsBack:LowMachViscousWallALE.RejectsInvalidPoliciesCollectively:LowMachViscousWallALE.PortableRestartBindsWallPolicy")
       endif()
+      string(APPEND wall_filter
+        ":LowMachViscousWallALE.OrthogonalCompositeLaplacianNeedsNoDeferredCorrector"
+        ":LowMachViscousWallALE.CompositeSkewRotationClosesViscousStressAndWallWork"
+        ":LowMachViscousWallALE.CompactMiteredCapRetainsSignedWallPowerAndRollsBack")
       simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS ${ranks}
         ARGS "--gtest_filter=LowMachViscousWallALE.${wall_filter}"
         LABELS "mpi;low_mach;ale;viscous_wall;transaction;empty_rank" TIMEOUT 60)
+      if(TEST "${test}")
+        set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_VISCOUS_WALL_RANKS=${ranks}")
+      endif()
+      set(test "LowMachAnnularWallIntegration_${ranks}procs")
+      simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS ${ranks}
+        ARGS "--gtest_filter=${annular_wall}"
+        LABELS "mpi;low_mach;ale;viscous_wall;multi_region;integration;transaction" TIMEOUT 600)
       if(TEST "${test}")
         set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_VISCOUS_WALL_RANKS=${ranks}")
       endif()

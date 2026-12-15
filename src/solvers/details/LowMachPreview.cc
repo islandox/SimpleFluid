@@ -233,7 +233,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_stat
     np = d->eos.size();
     ns = d->eos.front()->catalog().species().size();
     if (physical_walls)
-        wall_momentum.emplace(d->mesh, d->options.wall_momentum, ale);
+        wall_momentum.emplace(d->mesh, d->options.wall_momentum, ale, d->composite_skew);
     d->publish_fields(accepted, false, ale ? ale->old_cell_volumes() : std::span<const double>{});
     d->old_rho.owned_data().update(1.0, d->rho.owned_data(), 0.0);
     d->old_rho.sync_ghosts();

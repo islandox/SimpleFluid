@@ -1024,7 +1024,10 @@ public:
         const ControllerLease* controller = nullptr);
     void commit(const Trial& trial, const ControllerLease* controller = nullptr);
     /** Prescribed closed planar ALE. Preview owns begin/rollback and returns
-     * an immutable candidate on restored accepted geometry; explicit commit requires live motion authority.
+     * an immutable candidate on restored accepted geometry. Commit requires live motion authority.
+     * Closed conforming rectilinear and extruded MultiRegion domains use a common affine Z map.
+     * Skew composites require laminar flow and a nonsymmetric linear policy. Select
+     * PhysicalViscousWalls for nonzero viscosity and prescribe the moving upper cap.
      */
     [[nodiscard]] Trial preview_ale(double time_step, PlanarMotion& motion, double target_surface,
         const std::vector<CellSources>& integrated_sources = {}, const ControllerLease* controller = nullptr);
@@ -1051,7 +1054,7 @@ public:
     void initialize_qbmm(
         State legacy, const QbmmInitialization& initialization, const ControllerLease* controller = nullptr);
     void initialize(State state, const ControllerLease* controller = nullptr);
-    /** Closed, fixed orthogonal mapped meshes. No implicit chemistry ownership.
+    /** Closed fixed mapped meshes, including admitted laminar composites. No implicit chemistry ownership.
      * Every corrector starts from the same accepted state; only passing physical gates publishes once.
      * Each phase transports species and internal energy together. Explicit QBMM families use the retained
      * stage-integrated face packets for material pressure work and momentum.

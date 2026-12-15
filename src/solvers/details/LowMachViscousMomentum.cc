@@ -45,15 +45,16 @@ size_t normal_axis(const Vector& normal)
     throw std::invalid_argument("Physical viscous slip requires an axis-aligned wall.");
 }
 
-void validate_orthogonal_face(const Mesh& mesh, LO face)
+void validate_face_orientation(const Mesh& mesh, LO face)
 {
     const LO owner = mesh.owner_cell(face);
     const auto displacement = mesh.is_geometry_exterior_face(face)
                                   ? mesh.face_centroid(face) - mesh.cell_centroid(owner)
                                   : mesh.cell_center_vector(face, owner);
     const auto area = mesh.face_area_vector_outward(face, owner);
-    if (!(area.dot(displacement) > 0))
-        throw std::invalid_argument("Physical viscous walls require orthogonal face geometry.");
+    const double projection = area.dot(displacement);
+    if (!(projection > 0) || !std::isfinite(projection))
+        throw std::invalid_argument("Physical viscous stress requires finite, positively oriented face geometry.");
 }
 } // namespace
 
@@ -118,15 +119,16 @@ void validate_options(const Mesh& mesh, const Flow::Options& options)
         if (!found)
             throw std::invalid_argument("Unknown Low-Mach physical wall patch " + name);
     }
-    collective_local_validation(mesh, "Low-Mach physical wall coverage and orthogonality",
+    collective_local_validation(mesh, "Low-Mach physical wall coverage and geometry",
         [&]
         {
-            if (FVM::detail::stored_transport_has_non_orthogonal_faces(mesh))
+            if (!std::holds_alternative<Mesh::MultiRegionPtr>(mesh.variant()) &&
+                FVM::detail::stored_transport_has_non_orthogonal_faces(mesh))
                 throw std::invalid_argument("Physical viscous walls require orthogonal transport geometry.");
             for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
             {
                 const LO face = static_cast<LO>(f);
-                validate_orthogonal_face(mesh, face);
+                validate_face_orientation(mesh, face);
                 if (mesh.is_geometry_exterior_face(face) && !walls.patches.contains(patch_name(mesh, face)))
                     throw std::invalid_argument("Missing Low-Mach physical wall patch " + patch_name(mesh, face));
             }
@@ -178,11 +180,11 @@ void validate_planar(
         });
 }
 
-WallMomentum::CrossStress::CrossStress(SP<const Mesh> mesh)
+WallMomentum::ExplicitStress::ExplicitStress(SP<const Mesh> mesh)
     : component(mesh, "viscous_velocity_component"),
       gradients{VectorField(mesh, "viscous_grad_u"), VectorField(mesh, "viscous_grad_v"),
           VectorField(mesh, "viscous_grad_w")},
-      traction(mesh, "viscous_cross_traction"), lagged_velocity(mesh->num_owned_cells())
+      traction(mesh, "viscous_explicit_traction"), lagged_velocity(mesh->num_owned_cells())
 {
 }
 
@@ -196,8 +198,16 @@ BoundaryVelocity::BoundaryVelocity(const Mesh& mesh, const Flow::WallMomentumOpt
     collective_local_validation(d_mesh, "Low-Mach material wall velocities",
         [&]
         {
-            if (ale && validate_trial_geometry && FVM::detail::stored_transport_has_non_orthogonal_faces(d_mesh))
-                throw std::invalid_argument("Physical viscous walls require orthogonal trial geometry.");
+            if (ale && validate_trial_geometry)
+            {
+                if (std::holds_alternative<Mesh::MultiRegionPtr>(d_mesh.variant()))
+                {
+                    for (size_t f = 0; f < d_mesh.num_owned_faces(); ++f)
+                        validate_face_orientation(d_mesh, static_cast<LO>(f));
+                }
+                else if (FVM::detail::stored_transport_has_non_orthogonal_faces(d_mesh))
+                    throw std::invalid_argument("Physical viscous walls require orthogonal trial geometry.");
+            }
             d_walls.resize(d_mesh.num_faces());
             for (const auto& [batch, faces] : d_mesh.boundary_batches())
             {
@@ -258,12 +268,16 @@ Vector BoundaryVelocity::value(int patch, size_t index) const
     return d_walls.empty() ? Vector{} : d_walls[d_mesh.boundary_face_batch(patch).face_lids.at(index)].velocity;
 }
 
-WallMomentum::WallMomentum(
-    SP<const Mesh> mesh, const Flow::WallMomentumOptions& options, const FVM::ALEControlVolumeState* ale)
-    : d_mesh(std::move(mesh)), d_boundary(*d_mesh, options, ale, true)
+WallMomentum::WallMomentum(SP<const Mesh> mesh, const Flow::WallMomentumOptions& options,
+    const FVM::ALEControlVolumeState* ale, bool composite_skew)
+    : d_mesh(std::move(mesh)), d_boundary(*d_mesh, options, ale, true),
+      d_deviatoric(options.stress == Stress::FullNewtonianDeviatoric),
+      d_deferred_diffusion(composite_skew)
 {
-    if (options.stress == Stress::FullNewtonianDeviatoric)
-        d_cross.emplace(d_mesh);
+    if (d_deviatoric || d_deferred_diffusion)
+        d_explicit_stress.emplace(d_mesh);
+    if (d_deferred_diffusion)
+        d_candidate_traction.emplace(d_mesh, "viscous_candidate_traction");
 }
 
 Momentum::boundary_type WallMomentum::boundary() const
@@ -282,62 +296,86 @@ double WallMomentum::face_viscosity(LO face, LO owner, const ScalarField& mu, co
     return FVM::boundary_coefficient<Flow::Pack>(wall_mu, wall.batch, wall.index, mu.local_value(owner));
 }
 
-void WallMomentum::prepare_cross_stress(
+void WallMomentum::prepare_explicit_traction(
     const VectorField& lagged, const ScalarField& mu, const GradientCache& cache, const BoundaryViscosity* wall_mu)
 {
-    if (!d_cross)
+    if (!d_explicit_stress)
         return;
-    auto& cross = *d_cross;
+    auto& stress = *d_explicit_stress;
     const auto& mesh = *d_mesh;
     int local_viscous = 0, viscous = 0;
     for (size_t c = 0; c < mesh.num_owned_cells(); ++c)
         local_viscous |= mu.owned_value(static_cast<LO>(c)) > 0.;
     Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 1, &local_viscous, &viscous);
-    cross.active = viscous != 0;
-    if (!cross.active)
+    stress.active = viscous != 0;
+    if (!stress.active)
         return;
 
+    for (size_t c = 0; c < stress.lagged_velocity.size(); ++c)
+        stress.lagged_velocity[c] = lagged.local_value(static_cast<LO>(c));
+    assemble_explicit_traction(lagged, mu, cache, wall_mu, stress.traction);
+}
+
+void WallMomentum::assemble_explicit_traction(const VectorField& velocity, const ScalarField& mu,
+    const GradientCache& cache, const BoundaryViscosity* wall_mu, TractionField& traction_field)
+{
+    auto& stress = *d_explicit_stress;
+    const auto& mesh = *d_mesh;
     const auto condition = boundary();
     const auto value = boundary_value();
-    for (size_t c = 0; c < cross.lagged_velocity.size(); ++c)
-        cross.lagged_velocity[c] = lagged.local_value(static_cast<LO>(c));
     for (size_t axis = 0; axis < 3; ++axis)
     {
-        for (size_t c = 0; c < cross.lagged_velocity.size(); ++c)
-            cross.component.set_owned_value(static_cast<LO>(c), cross.lagged_velocity[c].component(axis));
-        cross.component.sync_ghosts();
+        for (size_t c = 0; c < mesh.num_owned_cells(); ++c)
+        {
+            const LO cell = static_cast<LO>(c);
+            stress.component.set_owned_value(cell, velocity.local_value(cell).component(axis));
+        }
+        stress.component.sync_ghosts();
         collective_local_validation(mesh, "Low-Mach boundary-aware viscous gradient",
             [&]
             {
                 FVM::cell_gradient(
-                    cross.component, [&](int p, size_t f) { return condition(p, f, axis); },
-                    [&](int p, size_t f) { return value(p, f, axis); }, cross.gradients[axis], cache);
+                    stress.component, [&](int p, size_t f) { return condition(p, f, axis); },
+                    [&](int p, size_t f) { return value(p, f, axis); }, stress.gradients[axis], cache);
             });
-        cross.gradients[axis].sync_ghosts();
+        stress.gradients[axis].sync_ghosts();
     }
 
-    collective_local_validation(mesh, "Low-Mach canonical viscous cross-traction",
+    collective_local_validation(mesh, "Low-Mach canonical explicit viscous traction",
         [&]
         {
-            for (const LO face : cross.traction.owned_face_ids())
+            for (const LO face : traction_field.owned_face_ids())
             {
                 const LO owner = mesh.owner_cell(face);
                 const auto normal = mesh.face_normal_outward(face, owner);
+                const double area = mesh.face_area(face);
                 std::array<Vector, 3> gradient;
                 for (size_t axis = 0; axis < 3; ++axis)
-                    gradient[axis] = cross.gradients[axis].local_value(owner);
+                    gradient[axis] = stress.gradients[axis].local_value(owner);
                 double viscosity = mu.local_value(owner);
                 const bool exterior = mesh.is_geometry_exterior_face(face);
+                Vector displacement{};
                 if (exterior)
                 {
                     const auto& wall = d_boundary.d_walls[face];
                     viscosity = face_viscosity(face, owner, mu, wall_mu);
-                    const auto delta = wall.velocity - lagged.local_value(owner);
-                    const double distance = (mesh.face_centroid(face) - mesh.cell_centroid(owner)).dot(normal);
+                    const auto delta = wall.velocity - velocity.local_value(owner);
+                    displacement = mesh.face_centroid(face) - mesh.cell_centroid(owner);
+                    const double distance = displacement.dot(normal);
                     for (size_t axis = 0; axis < 3; ++axis)
                     {
-                        const double derivative = wall.dirichlet[axis] ? delta.component(axis) / distance : 0.;
-                        gradient[axis] = gradient[axis] + normal * (derivative - gradient[axis].dot(normal));
+                        auto& g = gradient[axis];
+                        if (wall.dirichlet[axis] && d_deferred_diffusion)
+                        {
+                            // Retain the fitted tangential derivative while making the face gradient
+                            // reproduce the material wall value along the cell-to-face displacement.
+                            g = g + normal * ((delta.component(axis) - g.dot(displacement)) / distance);
+                        }
+                        else
+                        {
+                            const double derivative = wall.dirichlet[axis] ? delta.component(axis) / distance : 0.;
+                            g = g + normal * (derivative - g.dot(normal));
+                        }
                     }
                 }
                 else
@@ -347,48 +385,74 @@ void WallMomentum::prepare_cross_stress(
                     const double dr = mesh.cell_to_face_distance(face, neighbor);
                     for (size_t axis = 0; axis < 3; ++axis)
                         gradient[axis] =
-                            (gradient[axis] * dr + cross.gradients[axis].local_value(neighbor) * dl) / (dl + dr);
+                            (gradient[axis] * dr + stress.gradients[axis].local_value(neighbor) * dl) / (dl + dr);
                     viscosity = FVM::detail::face_coefficient_value(mesh, face, owner, neighbor, viscosity,
                         mu.local_value(neighbor), FVM::FaceCoefficientInterpolation::Harmonic);
+                    if (d_deferred_diffusion)
+                    {
+                        displacement = mesh.cell_center_vector(face, owner);
+                        const auto delta = velocity.local_value(neighbor) - velocity.local_value(owner);
+                        const double distance_squared = displacement.dot(displacement);
+                        for (size_t axis = 0; axis < 3; ++axis)
+                        {
+                            auto& g = gradient[axis];
+                            g = g + displacement * ((delta.component(axis) - g.dot(displacement)) / distance_squared);
+                        }
+                    }
                 }
-                const double divergence = gradient[0].x + gradient[1].y + gradient[2].z;
-                auto traction = (gradient[0] * normal.x + gradient[1] * normal.y + gradient[2] * normal.z -
-                                    normal * ((2. / 3.) * divergence)) *
-                                (viscosity * mesh.face_area(face));
+                Vector traction{};
+                if (d_deviatoric)
+                {
+                    const double divergence = gradient[0].x + gradient[1].y + gradient[2].z;
+                    traction = (gradient[0] * normal.x + gradient[1] * normal.y + gradient[2] * normal.z -
+                                   normal * ((2. / 3.) * divergence)) *
+                               (viscosity * area);
+                }
+                if (d_deferred_diffusion)
+                {
+                    const auto tangential_area = FVM::detail::non_orthogonal_area_vector(normal * area, displacement);
+                    for (size_t axis = 0; axis < 3; ++axis)
+                        traction.component(axis) += viscosity * gradient[axis].dot(tangential_area);
+                }
                 for (size_t axis = 0; axis < 3; ++axis)
                 {
                     if (exterior && !d_boundary.d_walls[face].dirichlet[axis])
                         traction.component(axis) = 0.; // Slip has zero total tangential traction.
                     if (!std::isfinite(traction.component(axis)))
-                        throw std::runtime_error("Low-Mach viscous cross-traction is nonfinite.");
+                        throw std::runtime_error("Low-Mach explicit viscous traction is nonfinite.");
                 }
-                cross.traction.set_owned_value(face, traction);
+                traction_field.set_owned_value(face, traction);
             }
         });
-    cross.traction.sync_ghosts();
+    traction_field.sync_ghosts();
 }
 
-Vector WallMomentum::cross_force(LO cell) const
+Vector WallMomentum::net_traction(LO cell, const TractionField& face_traction) const
 {
     Vector force{};
-    if (d_cross && d_cross->active)
-        for (const LO face : d_mesh->faces(cell))
-        {
-            const auto traction = d_cross->traction.local_value(face);
-            force = d_mesh->owner_cell(face) == cell ? force + traction : force - traction;
-        }
+    for (const LO face : d_mesh->faces(cell))
+    {
+        const auto traction = face_traction.local_value(face);
+        force = d_mesh->owner_cell(face) == cell ? force + traction : force - traction;
+    }
     return force;
 }
 
-double WallMomentum::velocity_change(const VectorField& projected) const
+Vector WallMomentum::explicit_force(LO cell) const
 {
-    if (!d_cross || !d_cross->active)
+    return d_explicit_stress && d_explicit_stress->active ? net_traction(cell, d_explicit_stress->traction) : Vector{};
+}
+
+double WallMomentum::convergence_error(const VectorField& projected, const ScalarField& mu, const ScalarField& rho,
+    const GradientCache& cache, double dt, double tolerance, const BoundaryViscosity* wall_mu)
+{
+    if (!d_explicit_stress || !d_explicit_stress->active)
         return 0.;
-    const auto& cross = *d_cross;
+    const auto& stress = *d_explicit_stress;
     std::array<double, 2> local{}, global{};
-    for (size_t c = 0; c < cross.lagged_velocity.size(); ++c)
+    for (size_t c = 0; c < stress.lagged_velocity.size(); ++c)
     {
-        const auto old = cross.lagged_velocity[c];
+        const auto old = stress.lagged_velocity[c];
         const auto next = projected.local_value(static_cast<LO>(c));
         for (size_t axis = 0; axis < 3; ++axis)
         {
@@ -400,7 +464,35 @@ double WallMomentum::velocity_change(const VectorField& projected) const
         local[1] =
             std::max({local[1], std::abs(wall.velocity.x), std::abs(wall.velocity.y), std::abs(wall.velocity.z)});
     Teuchos::reduceAll(*d_mesh->owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 2, local.data(), global.data());
-    return global[0] / std::max(global[1], std::numeric_limits<double>::min());
+    const double velocity_scale = std::max(global[1], std::numeric_limits<double>::min());
+    const double velocity_change = global[0] / velocity_scale;
+    if (!d_candidate_traction || global[0] == 0. || velocity_change > tolerance)
+        return velocity_change;
+
+    // The component solve checked the residual with lagged traction on its RHS. This
+    // evaluates the missing contribution of the full stress operator at the new iterate.
+    assemble_explicit_traction(projected, mu, cache, wall_mu, *d_candidate_traction);
+    double local_residual = 0., residual = 0.;
+    const auto& mesh = *d_mesh;
+    collective_local_validation(mesh, "Low-Mach corrected viscous momentum residual",
+        [&]
+        {
+            for (size_t c = 0; c < mesh.num_owned_cells(); ++c)
+            {
+                const LO cell = static_cast<LO>(c);
+                const auto defect = net_traction(cell, *d_candidate_traction) - net_traction(cell, stress.traction);
+                const double inverse_storage = dt / (rho.local_value(cell) * mesh.cell_volume(cell));
+                for (size_t axis = 0; axis < 3; ++axis)
+                {
+                    const double scaled_residual = std::abs(defect.component(axis)) * inverse_storage / velocity_scale;
+                    if (!std::isfinite(scaled_residual))
+                        throw std::runtime_error("Low-Mach corrected viscous momentum residual is nonfinite.");
+                    local_residual = std::max(local_residual, scaled_residual);
+                }
+            }
+        });
+    Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 1, &local_residual, &residual);
+    return std::max(velocity_change, residual);
 }
 
 WallLedger WallMomentum::wall_ledger(
@@ -421,16 +513,18 @@ WallLedger WallMomentum::wall_ledger(
                 const auto delta = wall.velocity - predicted.local_value(owner);
                 const double coefficient = FVM::detail::boundary_diffusion_coefficient(
                     mesh, face, owner, face_viscosity(face, owner, mu, wall_mu));
-                const Vector cross = d_cross && d_cross->active ? d_cross->traction.owned_value(face) : Vector{};
+                const Vector deferred = d_explicit_stress && d_explicit_stress->active
+                                            ? d_explicit_stress->traction.owned_value(face)
+                                            : Vector{};
                 for (size_t axis = 0; axis < 3; ++axis)
                 {
                     const double implicit = wall.dirichlet[axis] ? coefficient * delta.component(axis) : 0.;
-                    const double impulse = dt * (implicit + cross.component(axis));
+                    const double impulse = dt * (implicit + deferred.component(axis));
                     const double work = impulse * wall.velocity.component(axis);
                     if (!std::isfinite(impulse) || !std::isfinite(work))
                         throw std::runtime_error("Low-Mach viscous wall impulse or work overflows.");
                     ledger.impulse[axis] += impulse;
-                    ledger.magnitude[axis] += dt * (std::abs(implicit) + std::abs(cross.component(axis)));
+                    ledger.magnitude[axis] += dt * (std::abs(implicit) + std::abs(deferred.component(axis)));
                     ledger.work += work;
                 }
             }
