@@ -137,11 +137,12 @@ Q_f=\Delta t\,k_f\left[a(T_P-T_N)
 $$
 
 Each adjacent cell reconstructs its own least-squares contribution using
-only positive conducting contacts at the current geometry epoch. A zero
-contact insulates the pair. An absent phase cannot conduct or contribute
-a temperature sample. The owner combines both contributions and their
-signed temperature resolution bounds. Both cells book the same packet
-with opposite signs, including at partition cuts.
+only positive conducting contacts at the current geometry epoch. All ranks
+agree on this reconstruction before constructing the halo imports, including
+ranks with no local cells. A zero contact insulates the pair. An absent phase
+cannot conduct or contribute a temperature sample. The owner combines both
+contributions and their signed temperature resolution bounds. Both cells
+book the same packet with opposite signs, including at partition cuts.
 
 The thermal corrector uses the positive conductance $k_f a$ for its
 implicit matrix. It freezes the gradient contribution during that solve.
