@@ -7,6 +7,7 @@
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "solvers/details/LowMachEqmomNativeSources.hh"
 #include "solvers/unitTests/CoupledRestartTestSupport.hh"
+#include "solvers/unitTests/PrescribedFluxParticipant.hh"
 #include "solvers/unitTests/QbmmRestartTestSupport.hh"
 #include "utils/testing_environment.hh"
 #include <Teuchos_CommHelpers.hpp>
@@ -517,7 +518,8 @@ struct AnnularGas
     bool reject = false, rejected = false;
     std::size_t conducting_pairs = 0;
 
-    explicit AnnularGas(const Annulus& grid, bool film, int evaluation_cap = 0)
+    explicit AnnularGas(
+        const Annulus& grid, bool film, int evaluation_cap = 0, SP<ThermalStepParticipant<Flow::Pack>> wall = {})
     {
         auto options = controls();
         catalog = std::make_shared<const SpeciesCatalog>(
@@ -607,6 +609,9 @@ struct AnnularGas
         reacting.phases = {{SpeciesPhase::Liquid, {}, {SpeciesPhase::Liquid, SpeciesPhase::Dissolved}},
             {SpeciesPhase::Dispersed, population, {}}};
         reacting.body_acceleration = gravity;
+        if (wall)
+            reacting.vessel_thermal =
+                std::make_shared<const MixtureVesselThermalOptions>(MixtureVesselThermalOptions{std::move(wall), 0});
         MixtureFaceTransportOptions thermal;
         thermal.identity = "annular carrier conduction";
         thermal.schema_fingerprint = fingerprint;
@@ -857,6 +862,78 @@ TEST_F(LowMachAnnularComposite, RankLocalReceiverRejectionKeepsTheEarlierGasTria
     EXPECT_GT(flow.maximum_fourier_gross_comparison_uncertainty_j.value_or(0.), 0.);
     if (!flow.gross_residual_evaluations.empty())
         EXPECT_GE(flow.maximum_event_residual, flow.gross_residual_evaluations.back().normalized_residual);
+}
+
+TEST_F(LowMachAnnularComposite, VentedGasCommitsOnlyTheAcceptedWettedWallHeat)
+{
+    constexpr double dt = 1. / 1024.;
+    for (const double flux : {0., .0625, -.0625})
+    {
+        SCOPED_TRACE(flux);
+        const Annulus grid(false, true, height);
+        const auto wall = std::make_shared<Testing::PrescribedFluxParticipant>(
+            std::vector<std::string>{"rmin", "rmax"}, flux, "annular vessel " + std::to_string(flux), 0);
+        AnnularGas gas(grid, false, 0, wall);
+        auto& controller = *gas.controller;
+        const auto initial = controller.checkpoint();
+        const double outer = grid.reference.counts.outer_angular_cells;
+        const double inner = grid.reference.counts.inner_angular_cells;
+        const double perimeter =
+            2. * (.25 * outer * std::sin(std::numbers::pi / outer) + .04 * inner * std::tan(std::numbers::pi / inner));
+        double total = 0.;
+        for (int step = 0; step < 2; ++step)
+        {
+            const auto epoch = grid.mesh->geometry_epoch();
+            const auto trial = controller.preview(dt);
+            const auto& diagnostics = trial.diagnostics();
+            const auto& receipt = diagnostics.flow.vessel_thermal.value();
+            const double level = diagnostics.vented_surface->geometry_elevation;
+            const double expected = dt * flux * perimeter * level;
+            const double tolerance = 5.e-13 * std::abs(expected);
+            EXPECT_NE(level, height);
+            EXPECT_EQ(receipt.geometry_epoch, trial.transport_snapshot().new_geometry_epoch);
+            EXPECT_EQ(receipt.evaluations, diagnostics.flow.correctors);
+            EXPECT_LE(receipt.maximum_residual, 1.);
+            EXPECT_NEAR(receipt.outward_energy_j, expected, tolerance);
+            EXPECT_EQ(receipt.fluid_heat_added_j, -receipt.outward_energy_j);
+            EXPECT_EQ(diagnostics.vessel_thermal->outward_energy_j, receipt.outward_energy_j);
+            double area = 0., change = 0., stock = 0.;
+            for (const auto& face : receipt.face_receipts)
+                area += face.trial_face_area_m2;
+            EXPECT_NEAR(global_sum(*grid.mesh, area), perimeter * level, 5.e-13 * perimeter * level);
+            for (size_t c = 0; c < trial.state().cells.size(); ++c)
+                for (size_t p = 0; p < 2; ++p)
+                {
+                    const double u = gas.flow->state().cells[c].phases[p].internal_energy;
+                    change += trial.state().cells[c].phases[p].internal_energy - u;
+                    stock += std::abs(u);
+                }
+            const auto& escaped = diagnostics.flow.eqmom_escape.at(1).value();
+            EXPECT_GT(escaped.mass_kg, 0.);
+            EXPECT_NEAR(global_sum(*grid.mesh, change) + escaped.internal_energy_J + expected,
+                diagnostics.flow.pressure_work,
+                gas.flow->options().conservation_relative_tolerance * global_sum(*grid.mesh, stock));
+            if (flux > 0. && step == 0)
+            {
+                wall->arm_failure(true, false, true);
+                EXPECT_THROW((void) controller.preview(dt), std::exception);
+                wall->arm_failure(false);
+            }
+            EXPECT_EQ(wall->commits(), step);
+            EXPECT_NEAR(wall->committed_outward_energy(), total, 5.e-13 * std::abs(total));
+            EXPECT_EQ(grid.mesh->geometry_epoch(), epoch);
+            controller.commit(trial);
+            total += expected;
+            EXPECT_EQ(wall->commits(), step + 1);
+            EXPECT_NEAR(wall->committed_outward_energy(), total, 5.e-13 * std::abs(total));
+        }
+        controller.restore(initial);
+        EXPECT_EQ(wall->commits(), 0);
+        EXPECT_EQ(wall->committed_outward_energy(), 0.);
+        EXPECT_EQ(controller.diagnostics().vented_surface->receiver.at(1)->count, 0.);
+        EXPECT_EQ(grid.geometry->axial_edges().back(), height);
+        EXPECT_EQ(gas.flow->state().time, 0.);
+    }
 }
 
 namespace Restart = Testing::QbmmRestart;

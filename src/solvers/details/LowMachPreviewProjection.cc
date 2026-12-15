@@ -242,15 +242,16 @@ bool LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
     check_corrector_budget(
         current.iteration, projected, flux_change, viscous_error, vessel_thermal_residual, turbulent_thermal_residual);
     if (vented && d->composite_skew && material_convergence && !viscous_convergence && !needs_full_update &&
-        !thermal_batch && !vessel_thermal)
+        !thermal_batch)
     {
         // At this height the only unresolved inner equation is the deferred stress. Replacing an
         // already converged material iterate can reintroduce EOS rounding noise
         // larger than the remaining velocity defect in nearly stationary flow.
         // Keep that input and advance the projected velocity. The next counted
         // corrector reruns transport, sources and projection, and tests the new
-        // flux against the same input. Any failed material gate resumes the
-        // ordinary coupled update.
+        // flux against the same input. A vessel participant also repeats
+        // from its substep baseline and must pass its own residual again.
+        // Any failed material gate resumes the ordinary coupled update.
         collective_detail::collective_local_validation(mesh, "Composite viscous corrector inputs",
             [&]
             {
