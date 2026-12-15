@@ -1,5 +1,5 @@
 /** @file LowMachPressureEquation.hh
- * @brief Native low-Mach pressure closure on orthogonal mapped meshes.
+ * @brief Native low-Mach pressure closure on mapped meshes.
  */
 #pragma once
 #include "fields/MeshFieldTraits.hh"
@@ -14,6 +14,7 @@
 namespace SimpleFluid::FVM
 {
 class ALEControlVolumeState;
+template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType> class CellGradientCache;
 }
 
 namespace SimpleFluid::Reacting
@@ -123,6 +124,7 @@ public:
             Pack::local_ordinal_type neighbor = -1;
             double predictor = 0;
             double carrier_mobility = 0;
+            Mesh::Vec3 gradient_mobility{}; ///< Subtract the centered gradient response on skew faces.
             double fraction = 1;
             double rate = 0; ///< Slip flux or anchored material rate.
             double reference = 0;
@@ -136,6 +138,7 @@ public:
         bool anchored;
         bool reactive;
         bool vented;
+        bool corrected;
         Pack::global_ordinal_type gauge;
         CellPressureGradient cell_gradient;
         double continuity_limit;
@@ -169,7 +172,9 @@ public:
 
     SIMPLEFLUID_LOCAL const Mesh& mesh() const noexcept;
 
-    /** Freeze mobilities dt*harmonic(1/rho)*A/d and the selected material law.
+    /** Freeze the normal pressure response and the selected material law.
+     * Orthogonal faces use dt*harmonic(1/rho)*A/d. Composite faces split the area
+     * along the center line and use the centered cell gradient for the remainder.
      * Fixed walls prescribe zero absolute carrier rate. Active ALE walls prescribe the swept rate;
      * closed walls require zero slip or relative anchor. A vented cap fixes the gauge and may
      * carry outward dispersed material. In closed mode positive total chi fixes the uniform pressure mode.
@@ -184,6 +189,8 @@ public:
         const Closure& closed, const ScalarField& correction, const State& state, const RecoveryScratch& scratch) const;
 
 private:
+    friend class LowMachPressureDriver;
+    SIMPLEFLUID_LOCAL const FVM::CellGradientCache<Pack, Mesh>& gradient_cache() const noexcept;
     struct SIMPLEFLUID_EQUATIONS_LOCAL Implementation;
     std::unique_ptr<Implementation> d;
 };

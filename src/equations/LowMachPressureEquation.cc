@@ -6,6 +6,7 @@
 #include "FVM/CellOperators.hh"
 #include "equations/CollectiveValidation.hh"
 #include "equations/EquationValidation.hh"
+#include "equations/details/LowMachPressureFace.hh"
 #include "utils/CompensatedSum.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
@@ -37,6 +38,12 @@ LowMachPressureEquation::LowMachPressureEquation(SP<const Mesh> mesh)
 LowMachPressureEquation::~LowMachPressureEquation() = default;
 
 const LowMachPressureEquation::Mesh& LowMachPressureEquation::mesh() const noexcept { return *d->mesh; }
+
+const FVM::CellGradientCache<LowMachPressureEquation::Pack, LowMachPressureEquation::Mesh>&
+LowMachPressureEquation::gradient_cache() const noexcept
+{
+    return d->gradient_cache;
+}
 
 double LowMachPressureEquation::Closure::FaceLaw::material_flux(double phi, bool anchored) const
 {
@@ -133,7 +140,7 @@ LowMachPressureEquation::Closure LowMachPressureEquation::close(
     closed.anchored = reference != nullptr;
     closed.vented = vented.has_value();
     closed.cell_gradient = input.cell_gradient;
-    int local_zero_weight = 0;
+    int local_zero_weight = 0, local_corrected = 0;
     double local_susceptibility = 0;
     GO local_cap_gauge = std::numeric_limits<GO>::max();
     SimpleFluid::detail::CompensatedSum<double> local_cap_area, local_volume;
@@ -263,11 +270,13 @@ LowMachPressureEquation::Closure LowMachPressureEquation::close(
                     continue;
                 if (owner < 0 || neighbor < 0)
                     throw std::invalid_argument("Owned projection incidence lacks its adjacent halo cell.");
-                const double distance = mesh.face_cell_center_distance(face), area = mesh.face_area(face);
-                if (!std::isfinite(distance) || distance <= 0 || !std::isfinite(area) || area <= 0)
-                    throw std::invalid_argument("Projection face geometry is invalid.");
                 const double mean_density = 0.5 * rho.local_value(owner) + 0.5 * rho.local_value(neighbor);
-                law.carrier_mobility = dt / mean_density * area / distance;
+                const auto response = low_mach_pressure_detail::pressure_response(mesh, face, owner, dt / mean_density);
+                law.carrier_mobility = response.normal;
+                law.gradient_mobility = response.tangent;
+                if (!std::isfinite(law.gradient_mobility.norm()))
+                    throw std::invalid_argument("Nonfinite tangential pressure mobility.");
+                local_corrected |= law.gradient_mobility != Mesh::Vec3{};
                 if (!std::isfinite(law.carrier_mobility) || law.carrier_mobility <= 0)
                     throw std::invalid_argument("Projection mobility is not finitely representable and positive.");
                 if (law.fraction == 0)
@@ -301,9 +310,11 @@ LowMachPressureEquation::Closure LowMachPressureEquation::close(
         for (auto& volume : closed.volume_weights)
             volume /= totals[1];
     }
-    int global_zero_weight = 0;
-    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &local_zero_weight, &global_zero_weight);
-    if (global_zero_weight)
+    const int local_flags[] = {local_zero_weight, local_corrected};
+    int flags[2]{};
+    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 2, local_flags, flags);
+    closed.corrected = flags[1] != 0;
+    if (flags[0])
     {
         const int local_anchored = std::ranges::all_of(susceptibility, [](double value) { return value > 0; });
         int globally_anchored = 0;
@@ -389,13 +400,28 @@ LowMachPressureEquation::Candidate LowMachPressureEquation::recover_candidate(
             EquationValidation::require_mesh_match(mesh, gradient, "LowMachPressureEquation");
             if (&candidate_flux == &state.corrected_carrier_flux || &gradient == &state.velocity)
                 throw std::invalid_argument("Low-Mach pressure recovery requires separate candidate scratch fields.");
+        });
+    if (closed.cell_gradient == CellPressureGradient::Interior)
+        FVM::cell_gradient(correction, gradient, d->gradient_cache);
+    else
+        FVM::cell_gradient(correction, BoundaryConditionMap{}, gradient, d->gradient_cache,
+            FVM::CellGradientScheme::LeastSquares);
+    gradient.sync_ghosts();
+    collective_detail::collective_local_validation(mesh, "Low-Mach corrected face flux",
+        [&]
+        {
             for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
             {
                 const auto& law = closed.faces[f];
                 double flux = law.predictor;
                 if (law.carrier_mobility > 0)
+                {
                     flux += law.carrier_mobility *
                             (correction.local_value(law.owner) - correction.local_value(law.neighbor));
+                    if (closed.corrected)
+                        flux -= law.gradient_mobility.dot(
+                            (gradient.local_value(law.owner) + gradient.local_value(law.neighbor)) * .5);
+                }
                 if (!std::isfinite(flux))
                     throw std::invalid_argument("Projected physical face flux is nonfinite.");
                 candidate_flux.set_owned_value(static_cast<LO>(f), flux);
@@ -479,12 +505,6 @@ LowMachPressureEquation::Candidate LowMachPressureEquation::recover_candidate(
     if (!closed.reactive && residuals.maximum_compatible_continuity_residual > closed.continuity_limit)
         throw std::runtime_error("Low-Mach pressure correction fails physical continuity residual gate.");
 
-    if (closed.cell_gradient == CellPressureGradient::Interior)
-        FVM::cell_gradient(correction, gradient, d->gradient_cache);
-    else
-        FVM::cell_gradient(correction, BoundaryConditionMap{}, gradient, d->gradient_cache,
-            FVM::CellGradientScheme::LeastSquares);
-    gradient.sync_ghosts();
     collective_detail::collective_local_validation(mesh, "Low-Mach projected cell state",
         [&]
         {

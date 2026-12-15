@@ -55,6 +55,33 @@ needed to preserve absolute pressure when restoring the mechanical gauge.
 The outer EOS iteration and final acceptance remain in
 `Reacting::LowMachMixtureSolver`.
 
+### Composite pressure response
+
+For a composite interior face, let $d=x_N-x_P$ point from its canonical
+owner to its neighbor, $S$ be the owner area vector, and
+$a=(S\cdot d)/(d\cdot d)>0$. The carrier response to a pressure increment
+$q$ is
+
+$$
+\delta\phi_f=-\frac{\Delta t}{\bar\rho_f}
+\left[a(q_N-q_P)+(S-a d)\cdot\frac{\nabla q_P+\nabla q_N}{2}\right].
+$$
+
+The material law multiplies **both** terms by its frozen carrier fraction.
+The absolute swept rate remains prescribed on exterior faces. A sparse
+product of the signed face balance and the cached least-squares
+reconstruction brings in the complete neighboring gradient rows across
+partitions. The projected carrier rates are then recomputed from the solved
+field and synchronized gradients before the cell residuals are checked.
+This includes the caloric diagonal and the vented volume mode.
+
+The corrected matrix can be nonsymmetric. Select GMRES or BiCGStab and
+a compatible preconditioner. CG, DIC and symmetric MueLu are rejected on
+this path. Grounding a vented projection retains both the eliminated
+column and the original continuity row of the gauge cell. They generally
+differ on a skew grid. The cap-area datum and the original continuity row
+determine the uniform volume mode and gauge correction together.
+
 Each caloric corrector adds the vessel-wall and interior turbulent Fourier heat
 to the advected per-phase energy target. A whole-plan caloric-pressure
 certificate receives that same target when recovery needs to discover a
