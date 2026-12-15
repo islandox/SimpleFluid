@@ -107,7 +107,7 @@ private:
         std::optional<bool> event_channel, conditioned_channel, eqmom_source_channel;
         struct MaterialChecks
         {
-            double source, transport, shape, events;
+            double source, transport, shape, events, conditioned_thermal;
             std::optional<double> fourier_uncertainty;
             bool passed_flow_gates;
         };

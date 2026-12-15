@@ -94,12 +94,14 @@ projected velocity to settle the deferred traction. The caloric scales
 stay with their input state. An attached vessel participant restores its
 substep baseline and repeats its heat calculation on the same trial
 geometry. It must satisfy its temperature residual on each confirmation.
-Pressure-conditioned interphase batches retain their coupled update sequence.
+For pressure-conditioned exchange, the new source evaluation supplies
+a fresh plan. The pressure closure replays its frozen amounts and
+compares the resulting phase energies and the plan against the prior evaluation.
 Each repeat consumes the usual corrector and source evaluation budget.
 Transport, sources, momentum and pressure projection all run again.
 
-During these repeats the reported source, transport, shape and gross
-residuals retain the maximum of the independently converged comparisons
+During these repeats the reported source, transport, shape, conditioned
+thermal and gross residuals retain the maximum of the independently converged comparisons
 and the new ones, together with the maximum Fourier operand uncertainty.
 The gross trace records each actual evaluation. A failed
 material check resumes normal coupled updates. A height that first passes
