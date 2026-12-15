@@ -91,8 +91,10 @@ dominate the remaining viscous velocity change.
 For a skew composite, once every inner material, gross-event and thermal
 gate passes, the next corrector may retain those inputs and update the
 projected velocity to settle the deferred traction. The caloric scales
-stay with their input state. Pressure-conditioned interphase batches and
-exterior thermal participants retain their own coupled update sequence.
+stay with their input state. An attached vessel participant restores its
+substep baseline and repeats its heat calculation on the same trial
+geometry. It must satisfy its temperature residual on each confirmation.
+Pressure-conditioned interphase batches retain their coupled update sequence.
 Each repeat consumes the usual corrector and source evaluation budget.
 Transport, sources, momentum and pressure projection all run again.
 
