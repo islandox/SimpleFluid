@@ -38,6 +38,36 @@ or final check restores the accepted turbulence and flow fields and the
 vessel participant's substep baseline when those paths are active. Planar
 motion and controller rollback remain with their enclosing transactions.
 
+## Composite axial geometry
+
+The laminar solver accepts closed, conforming `MultiRegionMesh` domains
+formed from rectilinear and extruded providers. This includes the annular
+factory's polygonal prisms, wall hexahedra and swept R-Z transitions.
+The coincident angular closure of a swept corner is a paired interior face.
+Translated periodic interfaces, periodic children, arbitrary explicit
+polyhedra and buffered or nonaxial composite motion are outside this path.
+Skew composites require the nonsymmetric pressure policy below. The SST
+and SAS eddy heat operators retain their separate geometry limits.
+
+Use the exact mutable `MeshHandle` for the controller. Its owned and ghost
+maps may follow either contiguous or topology-aware partitioning. Before
+constructing numeric caches and again on every restaged frame, the solver
+checks positive volumes, finite face metrics, owner orientation and the
+adjacent halo. The motion authority checks quality and the cellwise GCL.
+The [motion transaction](../guides/geometry_epochs_and_motion.md) retains
+the actual old and new volumes and canonical swept rates.
+
+Under axial acceleration, the pressure predictor reconstructs the
+interior pressure differences after subtracting the trapezoidal density
+head on each center displacement. The same residual drives the face
+correction. The stationary-state check groups cells by their actual live
+centroid elevations across all partitions. It requires a common pressure
+datum within the represented rounding intervals and equal pressure at
+each elevation. When a mitered connection skips an intermediate elevation,
+only uniform density certifies path-independent head for this shortcut.
+All other states retain the full balanced predictor, including resolved
+lateral pressure differences.
+
 ## Pressure Correction and Continuity
 
 To ensure stability at small time steps in dense mixtures, the mechanical pressure correction accounts for the caloric volume response ($\chi = -dV/dp$ at fixed inventory). This removes explicit pressure-volume feedback instability.

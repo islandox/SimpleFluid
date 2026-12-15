@@ -59,6 +59,10 @@ LowMachMixtureSolver::Implementation::LowMachPreview::LowMachPreview(LowMachMixt
 
 auto LowMachMixtureSolver::Implementation::LowMachPreview::run() -> Trial
 {
+    std::optional<Mesh::MultiRegion::ExecutionView> geometry;
+    if (const auto* composite = std::get_if<Mesh::MultiRegionPtr>(&mesh.variant()))
+        collective_detail::collective_local_validation(mesh, "Low-Mach composite execution geometry",
+            [&] { geometry.emplace(composite->get()); });
     validate_inputs();
     prepare_source_stage();
     prepare_accepted_state();

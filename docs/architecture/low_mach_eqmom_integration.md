@@ -48,7 +48,7 @@ Add concise, opt-in sectional EQMOM configuration on `LowMachMixtureSolver::Opti
 1. A physical phase cannot bind both a discrete `qbmm_families[a]` and a sectional `eqmom_families[a]`.
 2. Every nonnull `eqmom_families[a]` requires `phase_roles[a].role == PhaseRole::DispersedGas`, matching gas EOS (`EOSKind::Gas` and identical catalog fingerprint), and `Options::thermal_mode == PhaseThermalMode::Equilibrium`.
 3. `eqmom_families`, `eqmom_model` parameters, surface tension presence/signatures, and slip-law presence must agree across all ranks (including empty cell owners).
-4. `eqmom_families` rejects `qbmm_bulk_gas_pool` and rejects non-orthogonal meshes or uncertified domain combinations.
+4. `eqmom_families` rejects `qbmm_bulk_gas_pool` and uncertified domains. The integrated planar path admits [closed affine-Z composites](low_mach_reacting_flow.md#composite-axial-geometry) with corrected face operators. The fixed-grid sectional path retains its Cartesian restriction.
 5. `initialize(...)` validates every owned cell's sectional `eqmom_shape` against `phase_numbers[a]` and `phases[a].moles` via `certify_eqmom_mass` and native inversion/quadrature certification before accepting initial state.
 6. Axial planar `KineticEuler` admits native cylindrical azimuthal periodicity. The full-ring geometry check allows roundoff in the orthogonality of the Cartesian centroid and normal components. Transport treats the seam as an interior two-donor face. Other planar sectional schemes require closed topology.
 

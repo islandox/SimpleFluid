@@ -10,6 +10,7 @@
 #include "solvers/details/LowMachEqmomFacade.hh"
 #include "solvers/details/LowMachEqmomNativeSources.hh"
 #include "solvers/details/LowMachEqmomTransport.hh"
+#include "solvers/details/LowMachPlanarGeometry.hh"
 #include "solvers/details/LowMachSourceStage.hh"
 #include "utils/Require.hh"
 
@@ -105,6 +106,13 @@ void validate_geometry(const Mesh& mesh, bool moving)
     collective_local_validation(mesh, "Native sectional EQMOM geometry",
         [&]
         {
+            if (const auto* composite = std::get_if<Mesh::MultiRegionPtr>(&mesh.variant()))
+            {
+                require(moving && low_mach_detail::closed_affine_composite(**composite),
+                    "Native sectional composite transport requires closed conforming affine-Z motion.");
+                (*composite)->validate_static();
+                return;
+            }
             const bool cartesian = std::holds_alternative<Mesh::CartesianPtr>(mesh.variant());
             const auto* cylinder = std::get_if<Mesh::CylindricalPtr>(&mesh.variant());
             const bool supported =

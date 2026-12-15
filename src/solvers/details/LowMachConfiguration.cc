@@ -2,11 +2,13 @@
  * @brief Validate local capabilities and agree on transport, phase and EOS settings before advancement.
  */
 
+#include "FVM/details/FieldStoredTransportSystem.hh"
 #include "equations/CollectiveValidation.hh"
 #include "equations/EquationValidation.hh"
 #include "solvers/details/LowMachCarrierTransport.hh"
 #include "solvers/details/LowMachEqmomNative.hh"
 #include "solvers/details/LowMachMixtureSolverInternal.hh"
+#include "solvers/details/LowMachPlanarGeometry.hh"
 #include "solvers/details/LowMachQbmmRestart.hh"
 #include "solvers/details/LowMachQbmmState.hh"
 #include "solvers/details/LowMachTransportConsistency.hh"
@@ -34,6 +36,9 @@ using qbmm_restart_detail::restart_forced_physical_fingerprint;
 
 Solver::Options LowMachMixtureSolver::Implementation::validate_mesh_options(const Mesh& mesh, Options options)
 {
+    // Mesh-specific collective paths must include ranks without local incidences.
+    collective_detail::require_uniform_value(mesh, int(std::holds_alternative<Mesh::MultiRegionPtr>(mesh.variant())),
+        "Low-Mach composite geometry selection");
     // Reject incomplete owned incidences collectively before constructing caches that traverse them.
     collective_detail::collective_local_validation(mesh, "Low-Mach mixture mesh capability",
         [&] { qbmm_detail::validate_capability(options, mesh, false, {}, false); });
@@ -44,10 +49,81 @@ Solver::Options LowMachMixtureSolver::Implementation::validate_mesh_options(cons
     return options;
 }
 
+bool LowMachMixtureSolver::Implementation::validate_composite_frame(const Mesh& mesh, const Options& options)
+{
+    const auto* composite = std::get_if<Mesh::MultiRegionPtr>(&mesh.variant());
+    if (!composite)
+        return false;
+    int local_skew = 0, skew = 0;
+    collective_detail::collective_local_validation(mesh, "Low-Mach composite geometry and face incidence",
+        [&]
+        {
+            const auto lease = acquire_mesh_execution(mesh);
+            // The immutable provider catalog establishes connected regions and complete
+            // matched interfaces. Recheck the actual transformed metrics and field halo.
+            const auto local = [&](LO cell) { return cell >= 0 && static_cast<size_t>(cell) < mesh.num_local_cells(); };
+            const auto finite = [](Vector v) { return std::isfinite(v.x) && std::isfinite(v.y) && std::isfinite(v.z); };
+            const auto positive = [](double value) { return std::isfinite(value) && value > 0.; };
+            for (size_t c = 0; c < mesh.num_local_cells(); ++c)
+            {
+                const auto cell = static_cast<LO>(c);
+                const double volume = mesh.cell_volume(cell);
+                check(finite(mesh.cell_centroid(cell)) && positive(volume),
+                    "Composite low-Mach cells require finite centers and positive volumes.");
+            }
+            for (size_t c = 0; c < mesh.num_owned_cells(); ++c)
+            {
+                const auto cell = static_cast<LO>(c);
+                for (const auto face : mesh.faces(cell))
+                {
+                    const auto owner = mesh.owner_cell(face), neighbor = mesh.neighbor_cell(face);
+                    const bool wall = mesh.is_geometry_exterior_face(face);
+                    check(local(owner) && mesh.is_owned_face(face) == mesh.is_owned_cell(owner) &&
+                              (wall ? mesh.is_boundary_face(face) && owner == cell
+                                    : !mesh.is_boundary_face(face) && local(neighbor) && owner != neighbor &&
+                                          (cell == owner || cell == neighbor)),
+                        "Composite incidence lacks a canonical face owner, physical wall or adjacent halo.");
+                    const auto area = mesh.face_area_vector_outward(face, cell);
+                    const auto offset = mesh.face_center_vector(face, cell);
+                    const double magnitude = mesh.face_area(face);
+                    check(finite(mesh.face_centroid(face)) && finite(area) && finite(offset) && positive(magnitude) &&
+                              positive(offset.dot(offset)) && positive(area.dot(offset)),
+                        "Composite faces require positive outward area and cell-to-face distance.");
+                    if (!wall)
+                    {
+                        const auto direction = mesh.cell_center_vector(face, cell);
+                        check(finite(direction) && positive(direction.dot(direction)) &&
+                                  positive(area.dot(direction)) &&
+                                  mesh.opposite_or_periodic_neighbor_cell(face, cell) ==
+                                      (owner == cell ? neighbor : owner),
+                            "Composite face requires two distinct adjacent cells with positive normal distance.");
+                    }
+                }
+            }
+            local_skew = FVM::detail::stored_transport_has_non_orthogonal_faces(mesh);
+            if (local_skew)
+                check(low_mach_detail::closed_affine_composite(**composite),
+                    "Skew low-Mach geometry requires a closed conforming affine composite.");
+        });
+    Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 1, &local_skew, &skew);
+    if (skew)
+        collective_detail::collective_local_validation(mesh, "Low-Mach composite operator policies",
+            [&]
+            {
+                check(!turbulence_detail::State::active(options), "Skew composite transport requires laminar flow.");
+                check(options.linear.backend != LinearSolverBackend::Cg &&
+                          options.linear.preconditioner != LinearPreconditioner::DIC &&
+                          options.linear.preconditioner != LinearPreconditioner::MueLuSymmetric,
+                    "Skew composite pressure and transport require a nonsymmetric linear policy.");
+            });
+    return skew != 0;
+}
+
 LowMachMixtureSolver::Implementation::Implementation(
     SP<const Mesh> grid, std::vector<std::shared_ptr<const MixtureThermodynamics>> providers, Options controls)
     : mesh(EquationValidation::require_non_null_mesh(std::move(grid), "LowMachMixtureSolver")),
       eos(std::move(providers)), options(validate_mesh_options(*mesh, std::move(controls))),
+      composite_skew(validate_composite_frame(*mesh, options)),
       rho(mesh, "mixture_density"), old_rho(mesh, "accepted_density"), mu(mesh, "mixture_dynamic_viscosity"),
       mechanical_pressure(mesh, "mechanical_pressure"), old_scalar(mesh, "mixture_transport_old"),
       scalar(mesh, "mixture_transport_trial"), unit(mesh, 1.0, "mixture_unit_weight"),
@@ -137,6 +213,8 @@ void LowMachMixtureSolver::Implementation::validate_local_configuration()
                 check(options.linear.absolute_tolerance == 0,
                     "Native QBMM requires the historical relative-only linear tolerance.");
             }
+            if (std::holds_alternative<Mesh::MultiRegionPtr>(mesh->variant()))
+                return; // validate_composite_frame checked the owned and halo incidences before cache construction.
             for (size_t f = 0; f < mesh->num_faces(); ++f)
             {
                 const auto face = static_cast<LO>(f);
@@ -154,7 +232,7 @@ void LowMachMixtureSolver::Implementation::validate_local_configuration()
                     check(std::isfinite(displacement.norm()) && displacement.norm() > 0,
                         "Realizable linear QBMM requires distinct adjacent cell centroids.");
                 check(std::abs(displacement.dot(normal)) >= (1 - 1e-10) * displacement.norm(),
-                    "Low-Mach mixture currently requires orthogonal mapped face geometry.");
+                    "Low-Mach geometry outside the composite path requires orthogonal mapped faces.");
             }
         });
 }
