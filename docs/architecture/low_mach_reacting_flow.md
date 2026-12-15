@@ -40,12 +40,24 @@ motion and controller rollback remain with their enclosing transactions.
 
 ## Composite axial geometry
 
-The laminar solver accepts closed, conforming `MultiRegionMesh` domains
+The laminar solver accepts closed `MultiRegionMesh` domains
 formed from rectilinear and extruded providers. This includes the annular
 factory's polygonal prisms, wall hexahedra and swept R-Z transitions.
 The coincident angular closure of a swept corner is a paired interior face.
-Translated periodic interfaces, periodic children, arbitrary explicit
-polyhedra and buffered or nonaxial composite motion are outside this path.
+Conforming interfaces and complete planar coarse/fine subdivisions use the
+same face operators. For a subdivision, mesh construction verifies convex
+tiles, complete coverage without gaps or overlap, and opposing normals.
+The fine cell owns each canonical subface. Its neighbor uses the opposite
+sign for the same integrated sweep and transport packet. Summing the
+subfaces gives the coarse balance without a second area weighting.
+
+Translated periodic interfaces, periodic children, explicit unstructured
+providers and buffered or nonaxial composite motion are outside this path.
+Native cylindrical children have curved radial faces. Their midpoint
+normals and scalar arc areas cannot be used as integrated planar area
+vectors for transverse gradients, slip or stress. This composite path
+therefore excludes cylindrical child adapters, including rings assembled
+from sectors with a coincident angular seam.
 Skew composites require the nonsymmetric pressure policy below. The SST
 and SAS eddy heat operators retain their separate geometry limits.
 

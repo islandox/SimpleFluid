@@ -5,6 +5,7 @@
 #include "geometry/PlanarALEMeshMotion.hh"
 #include "geometry/mesh/MultiRegionMesh.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
+#include "geometry/unitTests/region_mesh_helpers.hh"
 #include "solvers/LowMachPressureDriver.hh"
 #include "utils/testing_environment.hh"
 #include <BelosTypes.hpp>
@@ -530,16 +531,14 @@ std::shared_ptr<Mesh> skew_composite(unsigned n, bool strip = false)
     return std::make_shared<Mesh>(geometry, Mesh::DistributionOptions{.allow_empty_partitions = true});
 }
 
-void check_composite_cap(bool strip)
+void check_composite_cap(const std::shared_ptr<Mesh>& grid, Vector gradient, double cap_center_x, double area)
 {
     constexpr double dt = .125, height = 1.125, defect = .03125;
-    const Vector gradient = strip ? Vector{1.25, 0., 0.} : Vector{1.25, -.75, .375};
-    const auto grid = skew_composite(strip ? 2 : 3, strip);
     const auto comm = grid->owned_cell_map()->getComm();
     const int local_empty = grid->num_owned_cells() == 0;
     int empty = 0;
     Teuchos::reduceAll(*comm, Teuchos::REDUCE_SUM, 1, &local_empty, &empty);
-    EXPECT_EQ(empty, strip ? std::max(0, comm->getSize() - 2) : 0);
+    EXPECT_EQ(empty, std::max(0, comm->getSize() - static_cast<int>(grid->owned_cell_map()->getGlobalNumElements())));
     S::PlanarALEMeshMotion<Pressure::Pack> motion(grid);
     motion.begin_trial(height, dt);
     const auto ale = S::FVM::make_validated_planar_ale_control_volume_state(*grid, motion);
@@ -572,17 +571,16 @@ void check_composite_cap(bool strip)
     material.sync_ghosts();
     theta.sync_ghosts();
     predictor.sync_ghosts();
-    // The shear preserves the unit cross-section. Its cap-cell centroid
-    // average fixes the absolute pressure correction independently of the gauge ID.
+    // The cap-area-weighted cell centroid fixes the pressure datum independently of the gauge ID.
     const auto correction = [&](LO cell)
-    { return gradient.dot(grid->cell_centroid(cell) - Vector{.6875, .5, .75 * height}); };
+    { return gradient.dot(grid->cell_centroid(cell) - Vector{cap_center_x, .5, .75 * height}); };
     std::vector<double> target(grid->num_owned_cells()), chi(target.size());
     for (size_t c = 0; c < target.size(); ++c)
     {
         const auto cell = static_cast<LO>(c);
         rho.set_owned_value(cell, density(cell));
         chi[c] = .0625 * grid->cell_volume(cell);
-        target[c] = chi[c] * correction(cell) / dt + defect * grid->cell_volume(cell) / height;
+        target[c] = chi[c] * correction(cell) / dt + defect * grid->cell_volume(cell) / (area * height);
         for (const auto face : grid->faces(cell))
             target[c] += is_cap(face) ? .025 * grid->face_area(face)
                                       : (grid->owner_cell(face) == cell ? 1. : -1.) * fraction(face) * relative(face);
@@ -643,12 +641,19 @@ void check_composite_cap(bool strip)
 
 TEST(LowMachPressureContractsTest, CompositeMovingCapUsesBothSkewGradientsAndTheNonsymmetricGaugeRow)
 {
-    check_composite_cap(false);
+    check_composite_cap(skew_composite(3), {1.25, -.75, .375}, .6875, 1.);
 }
 
 TEST(LowMachPressureContractsTest, CompositePressureProductAndBorderIncludeEmptyOwners)
 {
-    check_composite_cap(true);
+    check_composite_cap(skew_composite(2, true), {1.25, 0., 0.}, .6875, 1.);
+}
+
+TEST(LowMachPressureContractsTest, CompositeCapRecoversLinearPressureAcrossCoarseFineFaces)
+{
+    // The upper cap covers x in [0, 2]. Each half has area one,
+    // although the refined side contributes twice as many faces.
+    check_composite_cap(std::make_shared<Mesh>(S::test::coarse_fine_regions()), {1.25, -.75, .375}, 1., 2.);
 }
 
 TEST(LowMachPressureContractsTest, CompositeQuadraticPressureRefinesAgainstAnalyticFaceFlux)

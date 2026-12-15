@@ -53,6 +53,13 @@ checks exercise the component contracts together.
 - Compare polygon area with the inscribed outer polygon minus the
   circumscribed inner polygon. Check both contiguous and topology-aware
   layouts, including mitered transitions, and reject incomplete caps.
+- On a separate three-cell column, check the two fine faces that cover
+  the lower cell's upper interface. Reconcile their signed sweeps, gas
+  mass and ten moments with the coarse inventory. Restore into a new
+  controller and exercise an empty owner at four ranks. A gap in the
+  planar subdivision must reject before motion. Separate vertical joins
+  test an area-weighted pressure datum and nonzero normal heat transfer
+  even when temperatures at the two cell centers coincide.
 - Manufacture a linear pressure increment on the moving mitered grid.
   Compare every interior pressure jump and signed normal flux, every
   prescribed exterior sweep and the velocity in every cell. Scale jump

@@ -20,9 +20,10 @@ Restoring a rejected preview also restores its accepted epoch. Every later
 replacement advances beyond all keys issued during the discarded attempt.
 An accepted checkpoint restore publishes a fresh epoch.
 
-The native low-Mach planar path admits closed, conforming rectilinear and
-extruded regions under the same affine Z map. It requires complete interior
-pairs and rejects translated seams and periodic children. Composite and
+The native low-Mach planar path admits closed rectilinear and extruded
+regions under the same affine Z map. It requires complete conforming
+pairs or [exact planar subdivisions](../architecture/low_mach_reacting_flow.md#composite-axial-geometry)
+and rejects translated seams and periodic children. Composite and
 coupled checkpoints retain the accepted old and new volumes, mesh fluxes
 and motion diagnostics alongside the flow state. A stationary restart
 staging operation has no physical timestep or additional swept volume.

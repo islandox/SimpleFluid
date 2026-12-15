@@ -109,7 +109,7 @@ void validate_geometry(const Mesh& mesh, bool moving)
             if (const auto* composite = std::get_if<Mesh::MultiRegionPtr>(&mesh.variant()))
             {
                 require(moving && low_mach_detail::closed_affine_composite(**composite),
-                    "Native sectional composite transport requires closed conforming affine-Z motion.");
+                    "Sectional composite ALE requires a closed affine Z map with complete planar joins.");
                 (*composite)->validate_static();
                 return;
             }

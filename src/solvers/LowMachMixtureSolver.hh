@@ -1025,7 +1025,8 @@ public:
     void commit(const Trial& trial, const ControllerLease* controller = nullptr);
     /** Prescribed closed planar ALE. Preview owns begin/rollback and returns
      * an immutable candidate on restored accepted geometry. Commit requires live motion authority.
-     * Closed conforming rectilinear and extruded MultiRegion domains use a common affine Z map.
+     * Closed rectilinear and extruded MultiRegion domains use a common affine Z map.
+     * Joins may be conforming or complete planar subdivisions with canonical fine faces.
      * Skew composites require laminar flow and a nonsymmetric linear policy. Select
      * PhysicalViscousWalls for nonzero viscosity and prescribe the moving upper cap.
      */

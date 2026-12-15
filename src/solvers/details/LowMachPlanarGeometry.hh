@@ -10,9 +10,10 @@
 
 namespace SimpleFluid::Reacting::low_mach_detail
 {
-/** MultiRegionMesh already checks the complete paired patches, their opposing
- * outward areas and connectivity. A coincident swept-RZ seam is a conforming
- * pair. It has no periodic displacement or additional boundary condition.
+/** MultiRegionMesh checks complete patch coverage, opposing outward areas
+ * and connectivity. A planar coarse/fine join exposes the fine faces as
+ * canonical interiors on both sides. A coincident swept-RZ seam is a
+ * conforming pair without a periodic displacement.
  */
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL inline bool closed_affine_composite(const Meshes::MultiRegionMesh& mesh)
 {
@@ -36,7 +37,8 @@ namespace SimpleFluid::Reacting::low_mach_detail
             if (patch->periodic_translation)
                 return false;
         }
-        else if (!std::holds_alternative<Meshes::ExplicitConformingInterface>(join))
+        else if (!std::holds_alternative<Meshes::ExplicitConformingInterface>(join) &&
+                 !std::holds_alternative<Meshes::NonconformingInterface>(join))
             return false;
     }
     return true;
