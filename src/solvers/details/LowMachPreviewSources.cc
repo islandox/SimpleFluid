@@ -97,8 +97,8 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::evaluate_sources(Corr
     std::exception_ptr callback_error;
     try
     {
-        evaluated = provider->evaluate(
-            SourceStageContext{last_transport, history.thermodynamic_guess, mesh, conditioned_temperature_resolution});
+        evaluated = provider->evaluate(SourceStageContext{
+            last_transport, history.thermodynamic_guess, mesh, history.temperature_resolution.guess()});
     }
     catch (...)
     {

@@ -1375,6 +1375,16 @@ TEST_F(LowMachAnnularComposite, ConditionedHeatUsesFrozenSectionalStocksWithoutC
     gas.controller->commit(trial);
     EXPECT_EQ(calls, evaluated);
     EXPECT_EQ(gas.flow->state().time, dt);
+
+    // The next nearly stationary step can repeat a converged temperature
+    // while resolving the remaining stress. Re-evaluate the full heat plan.
+    const auto next = gas.controller->advance(dt);
+    EXPECT_LE(next.flow.maximum_conditioned_thermal_residual, 1.);
+    EXPECT_GE(next.flow.maximum_source_residual, next.flow.maximum_conditioned_thermal_residual);
+    EXPECT_EQ(next.flow.correctors, next.flow.source_evaluations);
+    EXPECT_EQ(next.flow.gross_residual_evaluations.size(), static_cast<size_t>(next.flow.correctors));
+    EXPECT_GT(next.flow.maximum_fourier_gross_comparison_uncertainty_j.value_or(0.), 0.);
+    EXPECT_GT(next.vented_surface->receiver.at(1)->count, next.flow.eqmom_escape.at(1)->count);
 }
 
 namespace Restart = Testing::QbmmRestart;

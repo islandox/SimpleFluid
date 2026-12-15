@@ -97,6 +97,10 @@ geometry. It must satisfy its temperature residual on each confirmation.
 For pressure-conditioned exchange, the new source evaluation supplies
 a fresh plan. The pressure closure replays its frozen amounts and
 compares the resulting phase energies and the plan against the prior evaluation.
+The Kelvin uncertainty attached to a Fourier contact follows its input
+temperature. A repeated input retains the same bound. The newly recovered
+uncertainty replaces it only when the solver advances the temperature
+guess and applies the Fourier correction.
 Each repeat consumes the usual corrector and source evaluation budget.
 Transport, sources, momentum and pressure projection all run again.
 

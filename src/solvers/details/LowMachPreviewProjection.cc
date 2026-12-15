@@ -243,7 +243,7 @@ bool LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
 
     check_corrector_budget(
         current.iteration, projected, flux_change, viscous_error, vessel_thermal_residual, turbulent_thermal_residual);
-    if (vented && d->composite_skew && material_convergence && !viscous_convergence && !needs_full_update)
+    if (may_hold_material_guess && material_convergence && !viscous_convergence && !needs_full_update)
     {
         // At this height the only unresolved inner equation is the deferred stress. Replacing an
         // already converged material iterate can reintroduce EOS rounding noise
@@ -336,6 +336,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::update_corrector_gues
     // This candidate was rejected. Exchange the two private buffers so the prior guess stays
     // available during interpolation without allocating another state before the Fourier collectives.
     std::swap(history.thermodynamic_guess, trial);
+    auto& conditioned_temperature_resolution = history.temperature_resolution.advance_guess();
     fourier_thermal_detail::correct(mesh, dt, d->options.thermal_mode, current.fourier_thermal_stages,
         history.thermodynamic_guess, relax_coupling && !tvd_mc ? relaxed_step : 1., conditioned_temperature_resolution,
         vessel_thermal ? vessel_thermal->wall_conductances() : std::span<const double>{},

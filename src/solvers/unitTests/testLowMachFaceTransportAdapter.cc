@@ -894,6 +894,60 @@ TEST(LowMachFaceTransportTest, FourierThermalCorrectionKeepsInversionResolutionI
     }
 }
 
+TEST(LowMachFaceTransportTest, HeldTemperatureKeepsItsContactBoundsUntilAdoptingTheNextPressureRoot)
+{
+    Fixture f;
+    auto options = molecular_contact(f, 2.);
+    F::LowMachFaceTransportAdapter adapter(f.mesh, f.catalog, options, f.bindings());
+    R::fourier_thermal_detail::TemperatureResolution resolution;
+    const auto contacts = [&]
+    {
+        auto context = f.context();
+        context.conditioned_temperature_resolution_K = resolution.guess();
+        return adapter.preview(context, f.post_chemistry).fourier_faces;
+    };
+    const auto nc = f.thermal.cells.size();
+    constexpr double raw = 0x1p-40;
+    resolution.begin_recovery(true).assign(nc, {raw});
+    // A damped thermal update has reduced the local root contribution.
+    for (auto& phase : resolution.advance_guess())
+        phase.front() *= .25;
+    const auto initial = contacts();
+    for (const auto factor : {2., 4.})
+    {
+        resolution.begin_recovery(true).assign(nc, {factor * raw});
+        const auto held = contacts();
+        EXPECT_EQ(held.size(), initial.size());
+        for (size_t i = 0; i < held.size(); ++i)
+        {
+            EXPECT_EQ(held[i].energy, initial.at(i).energy);
+            EXPECT_EQ(held[i].decrease, initial.at(i).decrease);
+            EXPECT_EQ(held[i].increase, initial.at(i).increase);
+        }
+    }
+    EXPECT_EQ(resolution.advance_guess().size(), nc);
+    const auto updated = contacts();
+    double increased = 0.;
+    for (size_t i = 0; i < updated.size(); ++i)
+    {
+        EXPECT_EQ(updated[i].energy, initial.at(i).energy);
+        EXPECT_GT(updated[i].decrease, initial.at(i).decrease);
+        EXPECT_GT(updated[i].increase, initial.at(i).increase);
+        increased += updated[i].owner.has_value();
+    }
+    EXPECT_EQ(f.sum(increased), 1.);
+    // Ordinary updates can reuse the consumed buffer directly.
+    const auto* storage = resolution.guess().data();
+    auto& next = resolution.begin_recovery(false);
+    EXPECT_EQ(next.data(), storage);
+    for (auto& phase : next)
+        phase.front() = .25 * raw;
+    EXPECT_EQ(resolution.advance_guess().size(), nc);
+    const auto restored = contacts();
+    for (size_t i = 0; i < restored.size(); ++i)
+        EXPECT_EQ(restored[i].decrease, initial.at(i).decrease);
+}
+
 TEST(LowMachFaceTransportTest, OrderedStagesConsumeActualPriorStateInsteadOfReservingOneSharedBase)
 {
     Fixture f;
