@@ -236,6 +236,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt,
                 certificate->new_geometry_epoch = ale.new_geometry_epoch();
             });
         d->refresh_numeric_geometry();
+        if (vented && std::holds_alternative<Mesh::MultiRegionPtr>(mesh.variant()))
+            vented_detail::validate_boundary(mesh, d->options, *vented, axis, force);
         const qbmm_linear_detail::PlanarTransportGeometry geometry{ale, old_faces, old_cell_centers};
         if (sectional)
             eqmom_native_detail::validate_geometry(mesh, true);
