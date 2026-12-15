@@ -104,6 +104,9 @@ reconstruction brings in the complete neighboring gradient rows across
 partitions. The projected carrier rates are then recomputed from the solved
 field and synchronized gradients before the cell residuals are checked.
 This includes the caloric diagonal and the vented volume mode.
+For orthogonal interior faces the two-point assembly sizes each row from
+the retained neighbors and the diagonal after grounding. This also covers
+polygonal extrusions with more than seven neighbors.
 
 The corrected matrix can be nonsymmetric. Select GMRES or BiCGStab and
 a compatible preconditioner. CG, DIC and symmetric MueLu are rejected on

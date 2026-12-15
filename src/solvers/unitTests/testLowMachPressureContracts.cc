@@ -446,6 +446,66 @@ TEST(LowMachPressureContractsTest, DrivenAnnularProjectionUsesPhysicalAreasAndIn
     }
 }
 
+TEST(LowMachPressureContractsTest, CompositeTwoPointRowAcceptsEightInteriorNeighborsAndTheEosDiagonal)
+{
+    // Each triangular neighbor is centered on the perpendicular bisector
+    // of an octagon side. The axial faces are both closed. With chi > 0
+    // the center row is never replaced by a pressure datum.
+    using Composite = Mesh::MultiRegion;
+    S::Arr<Vector> nodes{{-1., -2., 0.}, {1., -2., 0.}, {2., -1., 0.}, {2., 1., 0.}, {1., 2., 0.}, {-1., 2., 0.},
+        {-2., 1., 0.}, {-2., -1., 0.}};
+    S::Arr<S::Arr<unsigned>> cells{{0, 1, 2, 3, 4, 5, 6, 7}};
+    for (unsigned a = 0; a < 8; ++a)
+    {
+        const auto b = (a + 1) % 8;
+        nodes.push_back((nodes[a] + nodes[b]) * .75);
+        cells.push_back({b, a, a + 8});
+    }
+    const auto layer = std::make_shared<Mesh::SemiStructured>(nodes, cells, S::ArrReal{0., 1.});
+    const auto geometry =
+        std::make_shared<Composite>(std::vector<Composite::Region>{S::Meshes::native_region("wide extrusion", layer)},
+            std::vector<Composite::Interface>{});
+    const auto grid = std::make_shared<Mesh>(geometry, Mesh::DistributionOptions{.allow_empty_partitions = true});
+    constexpr double dt = .125, density = 2.;
+    constexpr Vector gradient{.75, -.5, 0.};
+    Pressure equation(grid);
+    Driver driver(grid);
+    Pressure::ScalarField rho(grid, density, "density"), pressure(grid, 0., "mechanical");
+    Pressure::VectorField velocity(grid, Vector{}, "velocity");
+    Pressure::FaceField predictor(grid, 0., "predictor"), flux(grid, 0., "carrier"), theta(grid, 1., "fraction"),
+        slip(grid, 0., "slip");
+    const auto exact = [&](LO face)
+    { return grid->is_geometry_exterior_face(face) ? 0. : -dt * gradient.dot(grid->face_area_vector(face)) / density; };
+    std::vector<double> target(grid->num_owned_cells()), chi(target.size());
+    for (size_t c = 0; c < target.size(); ++c)
+    {
+        const auto cell = static_cast<LO>(c);
+        chi[c] = .03125 * grid->cell_volume(cell);
+        target[c] = chi[c] * gradient.dot(grid->cell_centroid(cell)) / dt;
+        size_t adjacent = 0;
+        for (const auto face : grid->faces(cell))
+        {
+            if (grid->is_geometry_exterior_face(face))
+                continue;
+            ++adjacent;
+            const auto d = grid->cell_center_vector(face, cell);
+            EXPECT_EQ(grid->face_area_vector(face).cross(d), Vector{});
+            target[c] += (grid->owner_cell(face) == cell ? 1. : -1.) * exact(face);
+        }
+        EXPECT_EQ(adjacent, grid->cell_geometry_global_id(cell) == 0 ? 8u : 1u);
+    }
+    S::LinearSolverOptions linear;
+    linear.preconditioner = S::LinearPreconditioner::None;
+    linear.tolerance = 1.e-13;
+    const auto result = driver.project(equation, {rho, dt, target, predictor, Pressure::CellPressureGradient::Interior},
+        Pressure::Material{chi, theta, slip}, {flux, pressure, velocity}, linear, 1.e-12);
+    EXPECT_TRUE(result.linear.converged);
+    EXPECT_LE(result.maximum_linearized_continuity_residual, 1.e-12);
+    for (const auto face : flux.owned_face_ids())
+        EXPECT_NEAR(
+            flux.owned_value(face), exact(face), 2.e-12 * dt * gradient.norm() * grid->face_area(face) / density);
+}
+
 std::shared_ptr<Mesh> skew_composite(unsigned n, bool strip = false)
 {
     S::Arr<Vector> nodes;
