@@ -95,7 +95,7 @@ private:
     {
         ArrReal edges, midpoints, widths;
         std::array<ArrReal, 2> cylindrical_side_widths;
-        bool prepared_composite = false;
+        std::uint64_t accepted_epoch = 0; ///< Original cache key retained with the inverse update.
     };
 
     template<class Mesh>
@@ -321,13 +321,13 @@ private:
     SIMPLEFLUID_LOCAL void stage_restart_geometry(real_t surface_elevation, bool preserve_accepted_epoch = false);
     [[nodiscard]] SIMPLEFLUID_LOCAL Meshes::PlanarALEGeometryAccess::AxisUpdate prepare_axis_update(ArrReal edges) const;
     SIMPLEFLUID_LOCAL void swap_prepared_axis_update() noexcept;
-    SIMPLEFLUID_LOCAL void begin_trial_impl(real_t surface_elevation, std::optional<real_t> time_step,
-        bool preserve_accepted_epoch = false, bool prepared_composite = false);
+    SIMPLEFLUID_LOCAL void begin_trial_impl(
+        real_t surface_elevation, real_t time_step, bool preserve_accepted_epoch = false);
     SIMPLEFLUID_LOCAL void validate_collective_transaction(TransactionAction action) const;
     SIMPLEFLUID_LOCAL void compute_trial_state(
         const std::vector<typename mesh_type::Vec3>& old_face_centroids, real_t time_step);
-    SIMPLEFLUID_LOCAL void rollback_trial_preserving_epoch(std::uint64_t accepted_epoch);
-    SIMPLEFLUID_LOCAL void rollback_impl(std::optional<std::uint64_t> accepted_epoch = std::nullopt);
+    SIMPLEFLUID_LOCAL void rollback_trial_preserving_epoch();
+    SIMPLEFLUID_LOCAL void rollback_impl(bool preserve_accepted_epoch = false);
     SIMPLEFLUID_LOCAL void restore_geometry_epoch(std::optional<std::uint64_t> accepted_epoch) noexcept;
     SIMPLEFLUID_LOCAL void reset_stationary_state();
     SIMPLEFLUID_LOCAL void reset_stationary_diagnostics() noexcept;

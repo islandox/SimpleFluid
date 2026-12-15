@@ -35,8 +35,8 @@ LowMachMixtureSolver::PlanarMotionFrame LowMachMixtureSolver::capture_planar_mot
     const PlanarMotion& motion, bool forced) const
 {
     PlanarMotionFrame frame{};
-    frame.epoch = mesh_geometry_epoch(*d->mesh);
-    frame.preserve = forced || d->preserves_planar_trial() || viscous_momentum_detail::enabled(d->options) ||
+    frame.preserve = forced || std::holds_alternative<Mesh::MultiRegionPtr>(d->mesh->variant()) ||
+                     d->preserves_planar_trial() || viscous_momentum_detail::enabled(d->options) ||
                      !d->options.eqmom_families.empty() || d->diagnostics.vented_surface.has_value() ||
                      (d->active_controller_motion && d->options.qbmm_families.empty());
     if (frame.preserve)
@@ -385,6 +385,14 @@ LowMachMixtureSolver::Checkpoint LowMachMixtureSolver::checkpoint(const PlanarMo
         [&]
         {
             d->validate_planar_checkpoint_provenance(motion);
+            // Preserve the accepted interval as well as the geometry at its end. The
+            // boundary flux can carry a nonzero sweep even though the motion is idle.
+            if (std::holds_alternative<Mesh::MultiRegionPtr>(d->mesh->variant()) || d->requires_coupled_restart())
+            {
+                geometry->old_volumes = motion.d_old_cell_volumes;
+                geometry->swept_flux = motion.d_face_mesh_fluxes;
+                geometry->checkpoint_diagnostics = motion.d_diagnostics;
+            }
             result = checkpoint_state();
         });
     result.ale_geometry = std::move(geometry);
@@ -398,7 +406,7 @@ void LowMachMixtureSolver::rollback_planar_geometry(PlanarMotion& motion, Planar
     if (active)
     {
         if (preserve)
-            motion.rollback_trial_preserving_epoch(accepted_frame.epoch);
+            motion.rollback_trial_preserving_epoch();
         else
             motion.rollback_trial();
     }
@@ -418,6 +426,7 @@ void LowMachMixtureSolver::restore(const Checkpoint& saved, PlanarMotion& motion
 {
     require_controller(controller);
     const auto& mesh = *d->mesh;
+    PlanarMotionFrame restored_frame{};
     auto accepted_controller = saved.qbmm_controller_signature;
     if (d->options.qbmm_model.capillarity && saved.diagnostics.correctors > 0 &&
         (!saved.qbmm_publication || !saved.qbmm_publication->controller_diagnostics))
@@ -452,6 +461,11 @@ void LowMachMixtureSolver::restore(const Checkpoint& saved, PlanarMotion& motion
             check(!saved.qbmm_legacy_default_only || !d->controller_active || d->active_legacy_compatible,
                 "Legacy QBMM checkpoint requires default force and constitutive-law configuration.");
             qbmm_detail::validate_state(d->options, saved.state);
+            const auto& geometry = *saved.ale_geometry;
+            geometry.validate_maps(mesh);
+            if (geometry.checkpoint_diagnostics)
+                restored_frame = {true, geometry.old_volumes, geometry.new_volumes, geometry.swept_flux,
+                    *geometry.checkpoint_diagnostics};
             if (d->turbulence)
             {
                 check(bool(saved.turbulence_candidate), "Planar checkpoint lacks saved turbulence state.");
@@ -502,6 +516,8 @@ void LowMachMixtureSolver::restore(const Checkpoint& saved, PlanarMotion& motion
         rollback_planar_geometry(motion, accepted_frame);
         std::rethrow_exception(failure);
     }
+    if (restored_frame.preserve)
+        apply_coupled_planar_frame(motion, restored_frame, d->epoch);
     d->publish_staged_fields();
     if (d->turbulence)
         d->turbulence->publish_staged_candidate(std::move(turbulence_candidate));

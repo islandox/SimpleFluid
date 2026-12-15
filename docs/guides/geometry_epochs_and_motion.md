@@ -11,6 +11,22 @@
     3. Accept only after all conservation and convergence gates pass.
     4. On exception, roll back geometry and restore all snapshots.
 
+## Composite planar motion
+
+A mutable `MultiRegionMesh` owns one affine axial interval. Its children
+remain frozen. Solver previews and retained commits swap the prepared
+interval into the same mesh before evaluating volumes and signed sweeps.
+Restoring a rejected preview also restores its accepted epoch. Every later
+replacement advances beyond all keys issued during the discarded attempt.
+An accepted checkpoint restore publishes a fresh epoch.
+
+The native low-Mach planar path admits closed, conforming rectilinear and
+extruded regions under the same affine Z map. It requires complete interior
+pairs and rejects translated seams and periodic children. Composite and
+coupled checkpoints retain the accepted old and new volumes, mesh fluxes
+and motion diagnostics alongside the flow state. A stationary restart
+staging operation has no physical timestep or additional swept volume.
+
 ## Cache Invalidation
 After a trial changes coordinates, the following must be refreshed:
 - Cell-gradient and transport-geometry caches.
