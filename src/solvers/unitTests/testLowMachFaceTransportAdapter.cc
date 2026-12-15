@@ -14,6 +14,7 @@
 #include <cmath>
 #include <gtest/gtest.h>
 #include <limits>
+#include <set>
 
 namespace
 {
@@ -313,6 +314,16 @@ TEST(LowMachFaceTransportTest, AsymmetricImmutableMetadataRejectsEvenWhenOnlyAnE
     if (comm->getRank() == comm->getSize() - 1)
         invalid.revision++;
     EXPECT_ANY_THROW((void) F::LowMachFaceTransportAdapter(f.mesh, f.catalog, invalid, f.bindings()));
+
+    // Same boxes and law, different numbers of collective gradient exchanges.
+    using Composite = Flow::Mesh::MultiRegion;
+    const auto region = S::Meshes::cartesian_region("column", {{{0., 1.}, {0., 1.}, {0., .5, 1.}}});
+    const auto composite = std::make_shared<Flow::Mesh>(
+        std::make_shared<Composite>(std::vector<Composite::Region>{region}, std::vector<Composite::Interface>{}),
+        Flow::Mesh::DistributionOptions{.allow_empty_partitions = true});
+    const auto& selected = comm->getRank() == comm->getSize() - 1 ? composite : f.mesh;
+    EXPECT_ANY_THROW(
+        (void) F::LowMachFaceTransportAdapter(selected, f.catalog, molecular_contact(f, 1.), f.bindings()));
     EXPECT_NO_THROW((void) F::LowMachFaceTransportAdapter(f.mesh, f.catalog, f.options(), f.bindings()));
 }
 
@@ -550,6 +561,8 @@ TEST(LowMachFaceTransportTest, AnnularCompositeFourierMatchesLinearNormalFluxAcr
         const auto receipt = adapter.preview(f.context(), f.post_chemistry);
         const double integrated_k = f.transport.time_step * conductivity;
         double expected_owners = 0, actual_owners = 0, cut_faces = 0, distinguishable_skew = 0, energy = 0, gross = 0;
+        double joined_heat = 0.;
+        const auto execution = S::acquire_mesh_execution(*f.mesh);
         for (std::size_t i = 0; i < f.mesh->num_faces(); ++i)
         {
             const auto face = static_cast<LO>(i);
@@ -579,12 +592,18 @@ TEST(LowMachFaceTransportTest, AnnularCompositeFourierMatchesLinearNormalFluxAcr
             const double uncorrected = -integrated_k * area_vector.norm() * gradient.dot(d) / d.norm();
             distinguishable_skew += std::abs(expected - uncorrected) > 1e-3 * scale;
             if (owned_a)
+            {
                 gross += std::abs(packet->energy);
+                if (annulus.mesh->native_cell(f.mesh->cell_geometry_global_id(owner)).first !=
+                    annulus.mesh->native_cell(f.mesh->cell_geometry_global_id(neighbor)).first)
+                    joined_heat += std::abs(packet->energy);
+            }
         }
         for (const auto& cell : receipt.rounded.sources)
             energy += cell.internal_energy[0];
         EXPECT_EQ(f.sum(actual_owners), f.sum(expected_owners));
         EXPECT_GT(f.sum(distinguishable_skew), 0.);
+        EXPECT_GT(f.sum(joined_heat), 0.);
         if (f.mesh->owned_cell_map()->getComm()->getSize() > 1)
             EXPECT_GT(f.sum(cut_faces), 0.);
         EXPECT_NEAR(f.sum(energy), 0., 1e-13 * f.sum(gross));
@@ -607,6 +626,92 @@ TEST(LowMachFaceTransportTest, AnnularCompositeFourierMatchesLinearNormalFluxAcr
     const auto replay = evaluate();
     EXPECT_ANY_THROW(adapter.validate_receipt(moved, f.context()));
     EXPECT_EQ(fixed.rounded.gross_events, replay.rounded.gross_events);
+}
+
+TEST(LowMachFaceTransportTest, SweptCornerHasOneMovingHeatPacketPerAngularSeamPair)
+{
+    using Factory = S::AnnularSemiStructuredMeshFactory;
+    using Composite = Flow::Mesh::MultiRegion;
+    using Join = S::Meshes::ExplicitConformingInterface;
+    const auto annulus = Factory({.inner_radius = .04,
+                                     .outer_radius = .25,
+                                     .bottom = 0.,
+                                     .top = .5,
+                                     .xy_spacing = .14,
+                                     .z_spacing = .2,
+                                     .wall_layers = 2,
+                                     .first_layer_height = .025,
+                                     .growth_ratio = 1.25})
+                             .build();
+    // Isolate a native swept corner so that its first and last sectors
+    // necessarily have different owners in a contiguous decomposition.
+    const auto self = std::ranges::find_if(annulus.mesh->interfaces(),
+        [](const auto& declaration)
+        {
+            const auto& join = std::get<Join>(declaration);
+            return join.first_region == join.second_region;
+        });
+    ASSERT_NE(self, annulus.mesh->interfaces().end());
+    auto seam = std::get<Join>(*self);
+    const auto& corner = annulus.mesh->regions().at(seam.first_region);
+    seam.first_region = seam.second_region = 0;
+    const auto region =
+        std::make_shared<Composite>(std::vector<Composite::Region>{corner}, std::vector<Composite::Interface>{seam});
+    std::set<R::MixtureFaceGlobalId> faces;
+    for (const auto& [a, b] : seam.faces)
+    {
+        const auto id = region->canonical_face({0, a});
+        EXPECT_EQ(id, region->canonical_face({0, b}));
+        EXPECT_TRUE(faces.insert(id).second);
+    }
+    ASSERT_FALSE(faces.empty());
+    Fixture f(0, solvent, 0.,
+        std::make_shared<Flow::Mesh>(region, Flow::Mesh::DistributionOptions{.allow_empty_partitions = true}));
+    constexpr double k = 4., slope = 16.;
+    auto options = molecular_contact(f, k);
+    options.fourier->conductance = [&](const F::FaceContext& face)
+    { return faces.contains(face.geometry_identity) ? k * face.area / face.center_distance : 0.; };
+    F::LowMachFaceTransportAdapter adapter(f.mesh, f.catalog, options, f.bindings());
+    S::PlanarALEMeshMotion<Flow::Pack> motion(f.mesh);
+    const auto& edges = region->axial_edges();
+    motion.begin_trial(edges.front() + 1.125 * (edges.back() - edges.front()), f.transport.time_step);
+    f.transport.new_geometry_epoch = f.mesh->geometry_epoch();
+    for (size_t c = 0; c < f.thermal.cells.size(); ++c)
+    {
+        const auto cell = static_cast<LO>(c);
+        f.transport.new_control_volumes[c] = f.mesh->cell_volume(cell);
+        f.thermal.cells[c].phases.front().temperature = 300. + slope * f.mesh->cell_centroid(cell).y;
+    }
+    const auto receipt = adapter.preview(f.context(), f.post_chemistry);
+    double owners = 0., neighbors = 0., cuts = 0.;
+    for (const auto& packet : receipt.fourier_faces)
+    {
+        if (!faces.contains(packet.geometry_identity))
+        {
+            EXPECT_EQ(packet.energy, 0.);
+            continue;
+        }
+        const auto area = region->face_area_vector(packet.geometry_identity);
+        const double expected = -f.transport.time_step * k * slope * area.y;
+        EXPECT_GT(std::abs(expected), 0.);
+        EXPECT_NEAR(packet.energy, expected, 3.e-11 * std::abs(expected));
+        if (packet.owner)
+        {
+            ++owners;
+            cuts += !packet.neighbor;
+            EXPECT_EQ(receipt.rounded.sources.at(*packet.owner).internal_energy[0], -packet.energy);
+        }
+        if (packet.neighbor)
+        {
+            ++neighbors;
+            EXPECT_EQ(receipt.rounded.sources.at(*packet.neighbor).internal_energy[0], packet.energy);
+        }
+    }
+    EXPECT_EQ(f.sum(owners), faces.size());
+    EXPECT_EQ(f.sum(neighbors), faces.size());
+    if (f.mesh->owned_cell_map()->getComm()->getSize() > 1)
+        EXPECT_EQ(f.sum(cuts), faces.size());
+    motion.rollback_trial();
 }
 
 TEST(LowMachFaceTransportTest, CompositeFourierThermalCorrectorClosesFullNormalHeatDefectWithEmptyRanks)
