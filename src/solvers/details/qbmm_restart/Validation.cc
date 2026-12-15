@@ -397,7 +397,9 @@ void validate_restart_physics(const Solver::Mesh& mesh, const Solver::Options& o
         {
             const auto area = mesh.face_area_vector(face);
             double expected = 0.;
-            if (planar->time_step > 0. && area.component(planar->axis) > 0.)
+            if (!planar->composite_sweeps.empty())
+                expected = planar->composite_sweeps[f];
+            else if (planar->time_step > 0. && area.component(planar->axis) > 0.)
             {
                 // The outward upper cap moves along its selected axis. Reuse the native
                 // represented centroid, oriented area and sweep evaluation order.

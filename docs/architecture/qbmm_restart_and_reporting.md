@@ -49,6 +49,16 @@ re-export. The report marks omitted raw receipts
 | **v13** | — | Piecewise EQMOM canonical schema revision 2 (per-segment coordinate tags, compact shape rows, omission indices). The receiver must match the encoded closure versions, either `{2, 2, 2}` or `{3, 2, 2}`. Rejects v12 before receiver mutation. See [low_mach_reacting_flow.md#eqmom-restart-and-migration](low_mach_reacting_flow.md#eqmom-restart-and-migration). |
 | **v14** | — | Coupled Low-Mach multiphysics envelope via `ReactingMixtureCoupler::{serialize,restore}_coupled_restart()` binding ordinary/QBMM/EQMOM state, `PhysicalViscousWalls`, planar/vented ALE + `Receiver`, external `VesselThermal` (`VesselThermalPortableSerializer`), and `SSTKOmega` / `SSTKOmegaSAS` turbulence. See [low_mach_coupled_qualification_and_restart.md](low_mach_coupled_qualification_and_restart.md). |
 
+A prescribed composite archive binds the target law, affine reference
+interval, frozen region catalog and interfaces. On restore the motion
+authority uses a private copy of those providers to reconstruct the
+previous geometry at the archived elevation. It regenerates old and new
+volumes, canonical sweeps and GCL diagnostics in the same arithmetic as
+advancement. Exterior carrier fluxes must equal those represented sweeps
+exactly. The reconstructed interval stays available for re-export to v14.
+The receiver assigns a fresh current epoch and leaves the predecessor
+without a process-local epoch.
+
 Matching v13 archives with centered inversion retain the same compact rows, provider binding, and geometry frame as the legacy policy. Their canonical schema blob distinguishes the policies. Both directions of a policy mismatch reject during collective preflight before receiver state or geometry changes, including when the only mismatched shard belongs to an empty owner. A successful portable restore supplies the accepted stock and local geometry for the next step. In-memory planar restore publishes a fresh local geometry epoch to invalidate old views.
 
 The schema blob stores every segment's kg endpoints. Changing an interior overlap changes the canonical bytes used in v13 restore preflight. Configuring exact equal endpoints preserves the corresponding hard-cut encoding. Legacy unlabeled pivots use the original Beta upper cuts for assignment.

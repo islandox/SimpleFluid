@@ -317,8 +317,15 @@ private:
     SIMPLEFLUID_LOCAL void validate_collective_construction();
     SIMPLEFLUID_LOCAL void validate_collective_trial(
         real_t surface_elevation, real_t time_step, bool enforce_displacement_limit = true) const;
-    /** Stage previously accepted geometry from the reference map without a physical step or displacement cap. */
-    SIMPLEFLUID_LOCAL void stage_restart_geometry(real_t surface_elevation, bool preserve_accepted_epoch = false);
+    struct CompositeInterval
+    {
+        real_t old_surface, time_step;
+    };
+    /** Stage an archived endpoint without limiting its distance from the receiver.
+     * If supplied, replay the composite interval from its own predecessor.
+     */
+    SIMPLEFLUID_LOCAL void stage_restart_geometry(real_t surface_elevation, bool preserve_accepted_epoch,
+        std::optional<CompositeInterval> interval = {});
     [[nodiscard]] SIMPLEFLUID_LOCAL Meshes::PlanarALEGeometryAccess::AxisUpdate prepare_axis_update(ArrReal edges) const;
     SIMPLEFLUID_LOCAL void swap_prepared_axis_update() noexcept;
     SIMPLEFLUID_LOCAL void begin_trial_impl(
