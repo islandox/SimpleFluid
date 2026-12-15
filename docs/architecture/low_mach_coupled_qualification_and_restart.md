@@ -84,6 +84,14 @@ Each rank writes a little-endian `uint64_t` / IEEE `binary64` shard containing:
    frame has equal volumes and zero duration and swept rates. Moving frames
    must satisfy each owned cell's swept-volume identity at the configured GCL
    tolerance. Archived new volumes must match the staged geometry.
+   For affine-Z composites every rank also fingerprints the frozen region
+   catalog, interfaces and live axial edges, including on empty partitions.
+   During restore the solver reconstructs the previous frame on a private
+   copy of the same providers at the archived old elevation. It compares
+   all local old volumes and owner-oriented swept rates exactly, including
+   ghost incidences. This catches changes to interior sweep rates that a
+   divergence check alone can miss. The receiver keeps its accepted geometry
+   and participant state until the staged checks succeed on every rank.
 4. **Accepted Cell, Face, Turbulence, and External State:**
    - Per-owned-cell velocity, mechanical pressure, phase pressures/moles/energies/temperatures,
      `phase_numbers`, `qbmm_shape` & kinetic closure, sectional `eqmom_shape`
@@ -169,7 +177,9 @@ continuation (`1`, `2`, and `4` ranks):
 3. **v14 Portable Restart & Continuation Oracles:** Serial, MPI-2, MPI-4 (empty
    owners), and separate-process `Write`/`Read` continuation. Fresh readers
    compare complete step-two shards from uninterrupted and restored runs in the
-   SST-SAS and kinetic-escape fixtures. The comparison normalizes the local
-   transaction generations and excludes their derived checksum trailer after
-   verifying it. A one-rank host failure after state installation checks
+   SST-SAS, kinetic-escape and [moving annular composite](../verification/qbmm_qualification.md#annular-composite-ale)
+   fixtures. The comparison checks each local shard checksum, normalizes the
+   local transaction generations and excludes the derived checksum trailer.
+   Production restore also verifies the aggregate checksum.
+   A one-rank host failure after state installation checks
    byte-exact rollback to the receiver's baseline.

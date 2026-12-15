@@ -65,6 +65,13 @@ checks exercise the component contracts together.
   the two-phase energy and momentum balances, and a single credit to
   the accepted receiver. Reject exhausted corrector budgets and
   single-rank late failure without consuming an earlier valid trial.
+- Run `LowMachAnnularV14Fresh_{1,2,4}procs_{Write,Read}` in separate
+  processes. Compare the complete canonical second-step archive with
+  uninterrupted advancement, including the cumulative receiver. For
+  in-memory restore, check the change of QBMM origin from corrector to
+  checkpoint explicitly. Recompute checksums after perturbing a single
+  rank's geometry fingerprint, old volume or interior swept rate.
+  Each failure must leave an earlier valid preview committable.
 
 These are manufactured checks of the discretization and transactions.
 The material and film parameters do not establish physical validity for

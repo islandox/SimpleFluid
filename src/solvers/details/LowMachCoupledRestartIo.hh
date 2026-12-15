@@ -25,6 +25,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <type_traits>
 #include <vector>
 
 namespace SimpleFluid::Reacting::coupled_restart_io
@@ -441,7 +442,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void require_uniform_bytes(
     return hash.value;
 }
 
-[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL inline std::uint64_t geometry_fingerprint(const Mesh& mesh)
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL inline std::uint64_t geometry_fingerprint(const Mesh& mesh, bool planar)
 {
     const auto lease = mesh.visit(
         [](const auto& native) -> std::optional<GeometryExecutionGuard::ReadLease>
@@ -455,7 +456,18 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void require_uniform_bytes(
     mesh.visit(
         [&](const auto& native)
         {
-            if constexpr (requires {
+            if constexpr (std::is_same_v<std::remove_cvref_t<decltype(native)>, Mesh::MultiRegion>)
+            {
+                // Moving composites first enter v14 with this operator. Bind the complete
+                // frozen catalog even on an empty partition. Keep existing fixed images portable.
+                if (planar)
+                {
+                    hash.text(native.configuration_signature());
+                    for (const double edge : native.axial_edges())
+                        hash.number(edge);
+                }
+            }
+            else if constexpr (requires {
                               native.cell_edges()[0];
                               native.indexer().periodic_dimensions[0];
                           })
