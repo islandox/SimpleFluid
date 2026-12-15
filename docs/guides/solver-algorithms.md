@@ -129,6 +129,12 @@ breakdown and eligibility independently for each column. Both paths use
 iteration budgets and correction tolerances. A correction never renews
 the original iteration budget.
 
+When Belos removes converged columns, the remaining input or output view
+can have nonconstant stride. The ILU0 and ILUT adapters pack only such
+operands for Ifpack2 triangular solves and copy the result back to the
+selected output columns. Transpose and scaling arguments are preserved.
+A zero output multiplier requires no read of the previous output.
+
 The native passes compact surviving columns in order. PCG and BiCGStab
 each retain their own recurrence data, including the BiCGStab intermediate
 residual check before the second operator application. Per-column work
