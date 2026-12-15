@@ -8,8 +8,8 @@ This contract governs spatial transport integrators, body forcing, coupled Fouri
 | --- | --- | --- |
 | **Native mesh & boundaries** | Closed, supported orthogonal native geometry with one carrier pressure and equilibrium temperature; prescribed fixed-topology planar ALE on Cartesian X/Y/Z, nonperiodic cylindrical axial Z sector, `SemiStructuredXY_Z` axial Z, and [conforming composite axial Z](low_mach_reacting_flow.md#composite-axial-geometry) under the applicable family and wall policies | Other skew grids, open-reservoir face transport, general ALE/remap, AMR |
 | **Physical carrier walls** | Opt-in `Options::wall_momentum` on orthogonal native geometry and supported laminar composites. Planar ALE admits nonnegative mixture viscosity with physical patch velocities and certified moving caps, including `MovingFreeSurfaceCap` in vented mode | Other skew meshes, oblique slip, carrier inflow or outflow at the cap |
-| **Velocity & integrators** | `NativeImplicit` with `SharedCarrier` (default) or `SuppliedPhaseSlip`; `KineticEuler` + `NodeDependentSlip` on fixed/planar Cartesian and closed native/polygonal cylindrical vessels (axial cylindrical drift); `RealizableLinearSSPRK2` (`RealizabilityOnly` or `TvdMc`) with `SharedCarrier` or `SuppliedPhaseSlip` on fixed/planar Cartesian, native cylindrical, and cylindrical `SemiStructuredXY_Z`; carrier-grouped multi-RHS (`use_multi_rhs_transport`) or scalar opt-out for unbound phases | Independent phase momentum, steady assembly, BDF2, ordinary scalar high-order limiters |
-| **Gravity / acceleration** | Optional uniform SI `body_acceleration` (including explicit zero forcing) on fixed `NativeImplicit`, fixed Cartesian `KineticEuler`, fixed `RealizableLinearSSPRK2`, fixed cylindrical `KineticEuler` (axial), and forced planar ALE (`NativeImplicit`, `RealizableLinearSSPRK2` `SharedCarrier`, `KineticEuler` without pool conversion) | Supplied-slip `RealizableLinearSSPRK2` under gravity; forced moving `BulkGas` pool conversion |
+| **Velocity & integrators** | `NativeImplicit` uses `SharedCarrier` (default) or `SuppliedPhaseSlip`. Fixed and planar Cartesian, conforming composite and closed native or polygonal cylindrical grids admit `KineticEuler` with `NodeDependentSlip` (axial drift on cylindrical grids) and `RealizableLinearSSPRK2` (`RealizabilityOnly` or `TvdMc`) with `SharedCarrier` or `SuppliedPhaseSlip`. Unbound phases allow carrier-grouped multi-RHS (`use_multi_rhs_transport`) or scalar opt-out. | Independent phase momentum, steady assembly, BDF2, ordinary scalar high-order limiters |
+| **Gravity / acceleration** | Optional uniform SI `body_acceleration` (including explicit zero forcing) on fixed `NativeImplicit`, fixed Cartesian or conforming composite `KineticEuler`, fixed `RealizableLinearSSPRK2`, fixed cylindrical `KineticEuler` (axial), and forced planar ALE (`NativeImplicit`, `RealizableLinearSSPRK2` `SharedCarrier`, `KineticEuler` without pool conversion) | Supplied-slip `RealizableLinearSSPRK2` under gravity; forced moving `BulkGas` pool conversion |
 | **Family schema & sources** | One named fixed-composition family per dispersed gas phase; constructive birth, resize, disappearance, coalescence, breakup; `BulkGas` pool conversions under admitted modes; generic chemistry, face, and interphase stages on admitted unbound compartments | Variable composition, cross-family coalescence, unmigrated count-only state, selective/unpaired family material, legacy number laws touching bound families |
 | **Thermal & capillarity** | Common temperature; mechanical gas-energy capillary closure on fixed/planar `NativeImplicit`, `RealizableLinearSSPRK2`, and `KineticEuler` (with explicit surface-tension law; identically zero law selects common-pressure path) | Separate phase/node temperatures, full interfacial surface energy, capillarity with pool conversion or count-only phases |
 | **Native sectional EQMOM** | `eqmom_families` on distinct dispersed phases, shared equilibrium temperature, fixed Cartesian and certified planar ALE including affine-Z composites, and optional constructive source/replay provider. Vented ALE admits outward escape for capillary-free `KineticEuler` and supplied-drift SSPRK2 | Discrete and sectional bindings on the same phase, `qbmm_bulk_gas_pool`, capillary or implicit cap escape, and legacy discrete restart |
@@ -30,6 +30,18 @@ without evaluating the local source callbacks or publishing escape again.
 
 - **Flux & Donor Rules:** `SharedCarrier` uses zero drift; `SuppliedPhaseSlip` reads phase-ordered `CellState::drift_velocity` (m/s). Each phase selects its own upwind donor without normalizing counterflow fractions; momentum consumes summed physical mass rates (kg/s) and drift momentum flux, while pressure work uses material-volume packets.
 - **Residual & Subnormal Gates:** Nonzero endpoints must satisfy stored-matrix linear tolerance, local cell face balance, and closed-domain inventory `(64 + 2 * ranks) * epsilon` times old-plus-new stock magnitudes with no absolute floor. Nonzero subnormal concentrations/rates/sweeps pass a $1\epsilon$ relative check at power-of-two scale. Unreached vacuum stays exact zero.
+
+### Discrete families on composite meshes
+
+The explicit kinetic and linear schemes use the native face area vectors,
+one-ring halos and accepted and trial control volumes on a
+[closed conforming composite](low_mach_reacting_flow.md#composite-axial-geometry).
+Each atom's slip can have transverse components on these Cartesian-coordinate
+providers. The separate native cylindrical and polar transport paths keep
+their axial restrictions. Linear reconstruction must still resolve each
+required face displacement on its active stencil. The same CFL, realizability,
+representable withdrawal and rollback checks apply at region joins.
+A discrete family cannot use the sectional escape outlet.
 
 ### `KineticEuler` with `NodeDependentSlip`
 

@@ -35,6 +35,7 @@ using Shape = R::QbmmShapeState;
 using SlopeLimiter = R::QbmmModelOptions::LinearSlopeLimiter;
 constexpr double p0 = 100000, t0 = 300, gas_constant = 8.31446261815324, cv = 20;
 constexpr double molar_mass = .028, mass_scale = .01, dt = .1;
+constexpr double kinetic_dispersed_fraction = .25;
 constexpr char target_identity[] = "Q7a prescribed continuation";
 constexpr unsigned target_revision = 5;
 testing::Environment* const environment = testing::AddGlobalTestEnvironment(new utils_test::KokkosEnvironment);
@@ -47,7 +48,8 @@ enum class Geometry
     PeriodicCartesianZ,
     CylindricalZ,
     SemiStructuredZ,
-    CompositeZ
+    CompositeZ,
+    PeriodicCompositeZ
 };
 
 std::shared_ptr<Flow::Mesh::MultiRegion> skew_prism_regions(const ArrReal& edges, double junction_x)
@@ -87,6 +89,16 @@ std::shared_ptr<Flow::Mesh> make_mesh(Geometry geometry, const ArrReal& edges, d
     distribution.allow_empty_partitions = true;
     if (geometry == Geometry::CompositeZ)
         return std::make_shared<Flow::Mesh>(skew_prism_regions(edges, junction_x), distribution);
+    if (geometry == Geometry::PeriodicCompositeZ)
+    {
+        using Composite = Flow::Mesh::MultiRegion;
+        const auto child = std::make_shared<Flow::Mesh::Cartesian>(
+            Vec3D<ArrReal>{ArrReal{0., 1., 2.}, ArrReal{0., 1.}, edges}, Vec3D<bool>{true, false, false});
+        return std::make_shared<Flow::Mesh>(
+            std::make_shared<Composite>(std::vector<Composite::Region>{Meshes::native_region("periodic column", child)},
+                std::vector<Composite::Interface>{}),
+            distribution);
+    }
     if (geometry == Geometry::SemiStructuredZ)
         return std::make_shared<Flow::Mesh>(
             std::make_shared<Meshes::SemiStructuredXY_Z>(
@@ -117,10 +129,12 @@ struct Piston
 
     explicit Piston(Geometry geometry, const ArrReal& edges = {0, 1}, PlanarALEMeshMotionOptions motion_options = {},
         double viscosity = 0, R::QbmmClosureVersions policies = {}, std::optional<SlopeLimiter> limiter = {},
-        bool supplied_slip = false)
-        : mesh(make_mesh(geometry, edges)),
-          catalog(std::make_shared<const R::SpeciesCatalog>(std::vector<R::SpeciesDefinition>{
-              {47, "finite gas", molar_mass, {{"G", 1}}, {R::SpeciesPhase::Dispersed}}})),
+        bool supplied_slip = false, std::optional<double> node_slip_x = {}, double junction_x = .75)
+        : mesh(make_mesh(geometry, edges, junction_x)),
+          catalog(std::make_shared<const R::SpeciesCatalog>(
+              std::vector<R::SpeciesDefinition>{{47, "finite gas", molar_mass, {{"G", 1}},
+                  node_slip_x ? std::vector{R::SpeciesPhase::Dispersed, R::SpeciesPhase::Resolved}
+                              : std::vector{R::SpeciesPhase::Dispersed}}})),
           viscosity_at_pressure([viscosity](double) { return viscosity; }),
           gas(R::make_ideal_gas_mixture(catalog, {{cv, t0, -4000}}, {250, 600, 10000, 2000000},
               R::EnergyConvention::IncludesFormationEnergy, gas_constant,
@@ -129,7 +143,8 @@ struct Piston
                   ++eos_calls;
                   return std::pair{viscosity_at_pressure(pressure), 0.};
               })),
-          options(make_options(catalog, std::move(policies), limiter, supplied_slip)), flow(mesh, {gas}, options),
+          options(make_options(catalog, std::move(policies), limiter, supplied_slip, node_slip_x)),
+          flow(mesh, std::vector(options.phase_roles.size(), gas), options),
           motion(mesh,
               [&]
               {
@@ -143,7 +158,8 @@ struct Piston
     }
 
     static Flow::Options make_options(const std::shared_ptr<const R::SpeciesCatalog>& catalog,
-        R::QbmmClosureVersions policies, std::optional<SlopeLimiter> limiter, bool supplied_slip)
+        R::QbmmClosureVersions policies, std::optional<SlopeLimiter> limiter, bool supplied_slip,
+        std::optional<double> node_slip_x)
     {
         Flow::Options options;
         options.use_multi_rhs_transport = RestartIO::use_multi_rhs_transport();
@@ -154,6 +170,26 @@ struct Piston
         }
         if (supplied_slip)
             options.qbmm_model.velocity = R::QbmmModelOptions::Velocity::SuppliedPhaseSlip;
+        if (node_slip_x)
+        {
+            options.qbmm_model.family_transport = R::QbmmModelOptions::FamilyTransport::KineticEuler;
+            options.qbmm_model.velocity = R::QbmmModelOptions::Velocity::NodeDependentSlip;
+            const R::ThermalLawIdentity eos{
+                "piston ideal gas with zero transport properties", 1, catalog->fingerprint()};
+            options.qbmm_eos_law_identities = {eos, eos};
+            const R::QbmmLawMetadata law{
+                "piston transverse speed " + std::to_string(std::bit_cast<std::uint64_t>(*node_slip_x)), 1,
+                R::QbmmLawKind::NodeSlip, "two transverse speeds in a shared bulk gas carrier", "m/s"};
+            policies.laws.push_back(law);
+            options.qbmm_node_slip_laws = {std::make_shared<const R::QbmmNodeSlipLaw>(R::QbmmNodeSlipLaw{law,
+                                               [speed = *node_slip_x](const auto& atom)
+                                               {
+                                                   const double u =
+                                                       (atom.mass_kg_per_bubble < 2. * mass_scale ? 3. : 2.) * speed;
+                                                   return std::array{u, .25 * u, 0.};
+                                               }}),
+                nullptr};
+        }
         options.minimum_pressure = 20000;
         options.maximum_pressure = 1000000;
         options.linear.preconditioner = LinearPreconditioner::None;
@@ -162,6 +198,11 @@ struct Piston
         options.qbmm_families = {
             std::make_shared<const R::QbmmPopulationSchema>(catalog, catalog->fingerprint(), "piston bubbles",
                 options.phase_roles[0], mass_scale, std::vector<R::QbmmMassFraction>{{47, 1}}, std::move(policies))};
+        if (node_slip_x)
+        {
+            options.phase_roles.push_back({Flow::PhaseRole::BulkGas, "piston carrier gas"});
+            options.qbmm_families.push_back(nullptr);
+        }
         return options;
     }
 
@@ -170,15 +211,27 @@ struct Piston
         Flow::State state;
         state.thermodynamic_pressure = p0;
         state.qbmm_families = {Flow::qbmm_family_stamp(*options.qbmm_families[0])};
+        const bool has_bulk = options.phase_roles.size() == 2;
+        if (has_bulk)
+            state.qbmm_families.push_back(std::nullopt);
         state.cells.resize(mesh->num_owned_cells());
         for (size_t i = 0; i < state.cells.size(); ++i)
         {
             const double volume = mesh->cell_volume(static_cast<LO>(i));
-            const double n = p0 * volume / (gas_constant * t0), w = n * molar_mass / (5 * mass_scale);
+            const double total = p0 * volume / (gas_constant * t0);
+            const double n = has_bulk ? kinetic_dispersed_fraction * total : total;
+            const double w = n * molar_mass / (5 * mass_scale);
             auto& cell = state.cells[i];
             cell.phases = {{gas, {n}, p0, -4000 * n, t0}};
             cell.phase_numbers = {3 * w};
             cell.qbmm_shape = {Shape{11 * w, 29 * w}};
+            if (has_bulk)
+            {
+                const double carrier = total - n;
+                cell.phases.push_back({gas, {carrier}, p0, -4000 * carrier, t0});
+                cell.phase_numbers.push_back(std::nullopt);
+                cell.qbmm_shape.push_back(std::nullopt);
+            }
             if (options.qbmm_model.velocity == R::QbmmModelOptions::Velocity::SuppliedPhaseSlip)
             {
                 const double z = mesh->cell_centroid(static_cast<LO>(i)).z;
@@ -423,6 +476,90 @@ TEST(LowMachQbmmPlanarALETest, LinearClosedPistonSatisfiesPressureWorkAbsoluteCo
     }
 }
 
+TEST(LowMachQbmmPlanarALETest, CompositeExplicitClosedPistonPreservesAnalyticWorkAndRestarts)
+{
+    constexpr double target = 1.0001, area = 3.;
+    const double p1 = p0 / (target + (gas_constant / cv) * (target - 1.));
+    const double t1 = t0 * target * p1 / p0;
+    const double work = -p1 * area * (target - 1.);
+    for (const auto limiter : {SlopeLimiter::RealizabilityOnly, SlopeLimiter::TvdMc})
+    {
+        SCOPED_TRACE(static_cast<int>(limiter));
+        Piston live(Geometry::CompositeZ, {0., 1.}, {}, 0., {}, limiter);
+        live.initialize();
+        const auto before = live.flow.qbmm_report();
+        const auto epoch = live.mesh->geometry_epoch();
+        const auto fixed = live.flow.preview(dt);
+        EXPECT_EQ(fixed.diagnostics().pressure_work, 0.);
+        EXPECT_EQ(fixed.diagnostics().linear_substeps, 1);
+        const auto trial = live.flow.preview_ale(dt, live.motion, target);
+        const auto report = live.flow.qbmm_report(trial);
+        const int ranks = live.mesh->owned_cell_map()->getComm()->getSize();
+        EXPECT_EQ(live.sum(live.mesh->num_owned_cells() == 0), std::max(0, ranks - 3));
+        EXPECT_EQ(live.mesh->geometry_epoch(), epoch);
+        EXPECT_FALSE(live.motion.has_active_trial());
+        EXPECT_EQ(live.flow.state().time, 0.);
+        EXPECT_NE(trial.transport_snapshot().old_geometry_epoch, trial.transport_snapshot().new_geometry_epoch);
+        EXPECT_EQ(trial.diagnostics().linear_substeps, 1);
+        EXPECT_NEAR(trial.state().thermodynamic_pressure, p1, 1e-10 * p1);
+        EXPECT_NEAR(trial.diagnostics().pressure_work, work, 7e-8 * std::abs(work));
+        EXPECT_LE(trial.diagnostics().maximum_continuity_residual, live.options.continuity_tolerance);
+
+        double swept = 0., skew_joins = 0.;
+        for (std::size_t f = 0; f < live.mesh->num_owned_faces(); ++f)
+        {
+            const auto face = static_cast<LO>(f);
+            const auto& receipt = trial.owned_phase_transport()[f];
+            const auto& packet = receipt.qbmm_flux[0].value();
+            if (live.mesh->is_geometry_exterior_face(face))
+            {
+                swept += receipt.mesh_volume_flux;
+                EXPECT_EQ(trial.owned_volume_flux()[f], receipt.mesh_volume_flux);
+                EXPECT_EQ(packet.derived_mass_flux, 0.);
+                EXPECT_EQ(packet.population_number_flux, 0.);
+                EXPECT_EQ(packet.internal_energy_flux, 0.);
+                continue;
+            }
+            const auto owner = live.mesh->owner_cell(face), neighbor = live.mesh->neighbor_cell(face);
+            const auto a = live.mesh->cell_geometry_global_id(owner), b = live.mesh->cell_geometry_global_id(neighbor);
+            const auto d = live.mesh->cell_centroid(neighbor) - live.mesh->cell_centroid(owner);
+            const auto s = live.mesh->face_area_vector(face);
+            skew_joins += (a < 2) != (b < 2) && d.cross(s).norm() > .01 * d.norm() * s.norm();
+        }
+        EXPECT_EQ(live.sum(skew_joins), 2.);
+        EXPECT_NEAR(dt * live.sum(swept), area * (target - 1.), 1e-14);
+        double energy_change = 0.;
+        for (std::size_t c = 0; c < report.cells.size(); ++c)
+        {
+            const auto v0 = before.cells[c].bulk_volume_m3;
+            const auto& cell = trial.state().cells[c];
+            energy_change += cell.phases[0].internal_energy - live.flow.state().cells[c].phases[0].internal_energy;
+            EXPECT_NEAR(cell.phases[0].temperature, t1, 4e-10 * t1);
+            EXPECT_DOUBLE_EQ(trial.transport_snapshot().old_control_volumes[c], v0);
+            EXPECT_NEAR(report.cells[c].bulk_volume_m3, target * v0, 1e-13 * v0);
+            const auto& initial = before.cells[c].families[0]->moments;
+            const auto& endpoint = report.cells[c].families[0]->moments;
+            for (std::size_t k = 0; k < initial.size(); ++k)
+                EXPECT_NEAR(endpoint[k], initial[k], 3e-11 * initial[k]);
+        }
+        EXPECT_NEAR(live.sum(energy_change), work, 7e-8 * std::abs(work));
+        live.flow.commit_ale(trial, live.motion);
+        const auto archive = live.archive();
+        Piston restored(Geometry::CompositeZ, {0., 1.}, {}, 0., {}, limiter);
+        restored.restore(archive);
+        expect_same_endpoint(live, restored);
+        Piston wrong_shape(Geometry::CompositeZ, {0., 1.}, {}, 0., {}, limiter, false, {}, .875);
+        wrong_shape.initialize();
+        const auto wrong_epoch = wrong_shape.mesh->geometry_epoch();
+        EXPECT_THROW(wrong_shape.restore(archive), std::exception);
+        EXPECT_EQ(wrong_shape.mesh->geometry_epoch(), wrong_epoch);
+        EXPECT_EQ(wrong_shape.flow.state().time, 0.);
+        live.advance(.9999);
+        restored.advance(.9999);
+        expect_same_endpoint(live, restored);
+    }
+}
+
 TEST(LowMachQbmmPlanarALETest, CompositeRestartReconstructsTheRepresentedPreviousCapOnTheSecondMove)
 {
     constexpr double top = .75, first = .750001, second = .7499;
@@ -518,6 +655,99 @@ TEST(LowMachQbmmPlanarALETest, CompositeDiscreteArchiveCanBeReexportedAsV14Befor
     using R::coupled_restart_test::canonical_v14_body;
     EXPECT_EQ(
         canonical_v14_body(fresh->serialize_coupled_restart()), canonical_v14_body(live->serialize_coupled_restart()));
+}
+
+TEST(LowMachQbmmPlanarALETest, CompositeKineticEulerAdvectsTransverseNodePacketsOnMovingSkewFaces)
+{
+    constexpr double speed = .00002;
+    constexpr std::array slips{3. * speed, 2. * speed}, supports{1., 3.};
+    const double w_density = kinetic_dispersed_fraction * p0 * molar_mass / (gas_constant * t0 * 5. * mass_scale);
+    const std::array counts{2. * w_density, w_density};
+    Piston live(Geometry::CompositeZ, {0., 1.}, {}, 0., {}, std::nullopt, false, speed);
+    live.initialize();
+    const auto before = live.flow.qbmm_report();
+    const auto fixed = live.flow.preview(dt);
+    EXPECT_EQ(fixed.diagnostics().kinetic_substeps, 1);
+    EXPECT_EQ(live.flow.state().time, 0.);
+    const auto trial = live.flow.preview_ale(dt, live.motion, 1.0001);
+    const auto after = live.flow.qbmm_report(trial);
+    ASSERT_EQ(trial.diagnostics().kinetic_substeps, 1);
+    double forward_faces = 0., backward_faces = 0.;
+    for (std::size_t f = 0; f < live.mesh->num_owned_faces(); ++f)
+    {
+        const auto face = static_cast<LO>(f);
+        const auto& receipt = trial.owned_phase_transport()[f];
+        const auto& packet = receipt.qbmm_flux[0].value();
+        const auto& directions = packet.kinetic.value();
+        if (live.mesh->is_geometry_exterior_face(face))
+        {
+            EXPECT_EQ(trial.owned_volume_flux()[f], receipt.mesh_volume_flux);
+            EXPECT_EQ(directions.forward.integrated_count, 0.);
+            EXPECT_EQ(directions.backward.integrated_count, 0.);
+            continue;
+        }
+        // The single kinetic substep samples the accepted side area. All three initial
+        // prisms carry the same two atom densities, including across the region join.
+        const auto area = live.mesh->face_area_vector(face);
+        const double projection = area.x + .25 * area.y;
+        const double relative = receipt.carrier_volume_flux - receipt.mesh_volume_flux;
+        R::QbmmMomentBlock forward{}, backward{};
+        for (std::size_t i = 0; i < counts.size(); ++i)
+        {
+            const double rate = relative + projection * slips[i];
+            for (std::size_t m = 0; m < forward.size(); ++m)
+            {
+                const double weighted = counts[i] * std::pow(supports[i], m);
+                forward[m] += std::max(0., rate) * weighted;
+                backward[m] += std::min(0., rate) * weighted;
+            }
+        }
+        forward_faces += projection > .5 && directions.forward.integrated_count > 0.;
+        backward_faces += projection < -.5 && directions.backward.integrated_count < 0.;
+        for (std::size_t m = 0; m < forward.size(); ++m)
+        {
+            const double scale = std::abs(forward[m]) + std::abs(backward[m]);
+            EXPECT_NEAR(directions.forward.moment_flux[m], forward[m], 4e-11 * scale);
+            EXPECT_NEAR(directions.backward.moment_flux[m], backward[m], 4e-11 * scale);
+        }
+    }
+    EXPECT_GT(live.sum(forward_faces), 0.);
+    EXPECT_GT(live.sum(backward_faces), 0.);
+    R::QbmmMomentBlock initial_stock{}, final_stock{};
+    for (std::size_t c = 0; c < after.cells.size(); ++c)
+        for (std::size_t m = 0; m < initial_stock.size(); ++m)
+        {
+            initial_stock[m] += before.cells[c].families[0]->moments[m];
+            final_stock[m] += after.cells[c].families[0]->moments[m];
+        }
+    for (std::size_t m = 0; m < initial_stock.size(); ++m)
+    {
+        const double initial = live.sum(initial_stock[m]);
+        EXPECT_NEAR(live.sum(final_stock[m]), initial, 3e-13 * initial);
+    }
+    live.flow.commit_ale(trial, live.motion);
+    Piston restored(Geometry::CompositeZ, {0., 1.}, {}, 0., {}, std::nullopt, false, speed);
+    restored.restore(live.archive());
+    expect_same_endpoint(live, restored);
+    live.advance(.9999);
+    restored.advance(.9999);
+    expect_same_endpoint(live, restored);
+}
+
+TEST(LowMachQbmmPlanarALETest, ExplicitQbmmRejectsPeriodicCompositeAndIncompatibleVelocity)
+{
+    Piston linear(Geometry::CompositeZ, {0., 1.}, {}, 0., {}, SlopeLimiter::RealizabilityOnly);
+    Piston kinetic(Geometry::CompositeZ, {0., 1.}, {}, 0., {}, std::nullopt, false, 0.);
+    const auto periodic = make_mesh(Geometry::PeriodicCompositeZ, {0., 1.});
+    for (const auto* f : {&linear, &kinetic})
+    {
+        const auto eos = std::vector(f->options.phase_roles.size(), f->gas);
+        EXPECT_THROW((void) Flow(periodic, eos, f->options), std::exception);
+        auto mismatched = f->options;
+        mismatched.qbmm_model.velocity = f == &linear ? R::QbmmModelOptions::Velocity::NodeDependentSlip
+                                                      : R::QbmmModelOptions::Velocity::SharedCarrier;
+        EXPECT_THROW((void) Flow(f->mesh, eos, mismatched), std::exception);
+    }
 }
 
 TEST(LowMachQbmmPlanarALETest, LinearClosedPistonReplaysNonzeroInteriorPacketsAgainstAbsoluteContinuity)
@@ -746,12 +976,18 @@ void expect_same_endpoint(const Piston& a, const Piston& b)
         EXPECT_DOUBLE_EQ(l.mechanical_pressure, r.mechanical_pressure);
         EXPECT_EQ(l.phase_numbers, r.phase_numbers);
         EXPECT_EQ(l.qbmm_shape, r.qbmm_shape);
+        EXPECT_EQ(l.qbmm_kinetic_closure, r.qbmm_kinetic_closure);
+        EXPECT_EQ(l.qbmm_kinetic_eos_volumes, r.qbmm_kinetic_eos_volumes);
         EXPECT_EQ(l.velocity, r.velocity);
         EXPECT_EQ(l.drift_velocity, r.drift_velocity);
-        EXPECT_EQ(l.phases[0].moles, r.phases[0].moles);
-        EXPECT_DOUBLE_EQ(l.phases[0].internal_energy, r.phases[0].internal_energy);
-        EXPECT_DOUBLE_EQ(l.phases[0].temperature, r.phases[0].temperature);
-        EXPECT_DOUBLE_EQ(l.phases[0].absolute_pressure, r.phases[0].absolute_pressure);
+        ASSERT_EQ(l.phases.size(), r.phases.size());
+        for (std::size_t phase = 0; phase < l.phases.size(); ++phase)
+        {
+            EXPECT_EQ(l.phases[phase].moles, r.phases[phase].moles);
+            EXPECT_DOUBLE_EQ(l.phases[phase].internal_energy, r.phases[phase].internal_energy);
+            EXPECT_DOUBLE_EQ(l.phases[phase].temperature, r.phases[phase].temperature);
+            EXPECT_DOUBLE_EQ(l.phases[phase].absolute_pressure, r.phases[phase].absolute_pressure);
+        }
     }
     ASSERT_EQ(a.mesh->num_faces(), b.mesh->num_faces());
     for (size_t i = 0; i < a.mesh->num_faces(); ++i)
