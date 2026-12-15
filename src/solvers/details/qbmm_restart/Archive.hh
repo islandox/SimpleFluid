@@ -157,6 +157,7 @@ struct RestartPlanarWalls
 {
     size_t axis;
     double old_cap, time_step;
+    std::span<const double> composite_sweeps{};
 };
 
 SIMPLEFLUID_SOLVERS_LOCAL bool is_planar_capillary_kinetic_payload(RestartPayload payload);
