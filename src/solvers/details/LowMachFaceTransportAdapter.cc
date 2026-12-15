@@ -2,12 +2,14 @@
  * @brief Conservative distributed source packets with explicit immutable supplied laws.
  */
 #include "solvers/details/LowMachFaceTransportAdapter.hh"
+#include "FVM/details/operators/LeastSquaresGeometry.hh"
 #include "equations/CollectiveValidation.hh"
+#include "solvers/details/LowMachPlanarGeometry.hh"
 #include "solvers/details/LowMachQbmmState.hh"
 #include "solvers/details/LowMachRawSpeciesInventory.hh"
 #include "solvers/details/LowMachSourceStage.hh"
-#include "utils/details/Binary64Arithmetic.hh"
 #include "utils/Require.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <Teuchos_OrdinalTraits.hpp>
 #include <Tpetra_MultiVector.hpp>
@@ -29,10 +31,20 @@ using detail::binary64::append_product;
 using detail::binary64::product;
 using detail::binary64::product_terms;
 using MV = Pack::multi_vector_type;
+using Vec3 = Mesh::Vec3;
 double narrow(double value)
 {
     require(std::isfinite(value), "Face transport amount/energy is not finitely representable without underflow.");
     return value;
+}
+double outward_bound(Sum bound)
+{
+    const double value = bound.value();
+    if (!std::isfinite(value) || value <= std::numeric_limits<double>::min())
+        return 0.;
+    bound += -value;
+    const double upper = bound.value() > 0 ? std::nextafter(value, std::numeric_limits<double>::infinity()) : value;
+    return std::isfinite(upper) ? upper : 0.;
 }
 bool same(const DiffusionCompartment& a, const DiffusionCompartment& b)
 {
@@ -283,6 +295,10 @@ LowMachFaceTransportAdapter::LowMachFaceTransportAdapter(std::shared_ptr<const M
             }
             else
                 require_nonperiodic_native_topology(*mesh_);
+            if (const auto* composite = std::get_if<Mesh::MultiRegionPtr>(&mesh_->variant()))
+                if (options_.fourier)
+                    require(low_mach_detail::closed_affine_composite(**composite),
+                        "Composite Fourier contact requires closed conforming rectilinear or extruded regions.");
             text << ':' << static_cast<int>(topology_);
             signature = text.str();
             owned_cells_ = mesh_->owned_cell_map();
@@ -331,6 +347,21 @@ Receipt LowMachFaceTransportAdapter::preview(const Flow::SourceStageContext& con
 
 struct LowMachFaceTransportAdapter::Preview
 {
+    enum ContactColumn : std::size_t
+    {
+        implicit_conductance = 3,
+        contact_columns
+    };
+    enum CorrectionColumn : std::size_t
+    {
+        skew_contributor,
+        skew_heat,
+        skew_heat_remainder,
+        skew_decrease,
+        skew_increase,
+        side_columns
+    };
+
     struct CellSampleColumns
     {
         explicit CellSampleColumns(std::size_t species_count)
@@ -364,7 +395,8 @@ struct LowMachFaceTransportAdapter::Preview
         : adapter(producer), context(stage), post_chemistry(donors), prepared_caloric_guesses(caloric_guesses),
           owner_parts(predecessor_parts), raw_authority(use_raw_authority), ns(adapter.catalog_->species().size()),
           np(adapter.compartments_.size()), physical(adapter.options_.physical_phase), sample_columns(ns),
-          packet_columns(ns)
+          packet_columns(ns), composite_fourier(adapter.options_.fourier &&
+                                                std::holds_alternative<Mesh::MultiRegionPtr>(adapter.mesh_->variant()))
     {
     }
 
@@ -377,7 +409,9 @@ struct LowMachFaceTransportAdapter::Preview
     const std::size_t ns, np, physical;
     const CellSampleColumns sample_columns;
     const FacePacketColumns packet_columns;
+    const bool composite_fourier;
     std::unique_ptr<MV> owned_samples, overlap_samples, owned_packets, overlap_packets;
+    std::unique_ptr<MV> owned_contacts, overlap_contacts, owned_corrections, overlap_corrections;
     std::vector<double> selected_capillary_slope;
     Receipt result;
 
@@ -393,7 +427,11 @@ struct LowMachFaceTransportAdapter::Preview
     std::pair<SideSample, double> sample_side(LO cell) const;
     void evaluate_owned_faces();
     void pack_diffusion(LO row, const FaceContext& law, const DiffusionLaw& diffusion);
-    void pack_fourier(LO row, const FaceContext& law, const FourierLaw& fourier, double radius_a, double radius_b);
+    void pack_fourier(
+        LO row, const FaceContext& law, const FourierLaw& fourier, LO face, LO owner, double radius_a, double radius_b);
+    void pack_composite_contact(LO row, const FaceContext& law, double conductance, LO face, LO owner);
+    void pack_composite_corrections();
+    void complete_composite_packets();
 
     void decode_incident_faces();
     void linearize_fourier_contacts();
@@ -449,6 +487,13 @@ void LowMachFaceTransportAdapter::Preview::allocate_buffers()
     overlap_samples = std::make_unique<MV>(adapter.overlap_cells_, sample_columns.count(fourier), true);
     owned_packets = std::make_unique<MV>(adapter.owned_faces_, packet_columns.count(fourier), true);
     overlap_packets = std::make_unique<MV>(adapter.overlap_faces_, packet_columns.count(fourier), true);
+    if (composite_fourier)
+    {
+        owned_contacts = std::make_unique<MV>(adapter.owned_faces_, contact_columns, true);
+        overlap_contacts = std::make_unique<MV>(adapter.overlap_faces_, contact_columns, true);
+        owned_corrections = std::make_unique<MV>(adapter.owned_faces_, 2 * side_columns, true);
+        overlap_corrections = std::make_unique<MV>(adapter.overlap_faces_, 2 * side_columns, true);
+    }
     if (active_capillary(physical) && fourier)
         selected_capillary_slope.resize(post_chemistry.size());
 }
@@ -673,7 +718,7 @@ void LowMachFaceTransportAdapter::Preview::evaluate_owned_faces()
         if (adapter.options_.diffusion)
             pack_diffusion(row, law, *adapter.options_.diffusion);
         if (adapter.options_.fourier)
-            pack_fourier(row, law, *adapter.options_.fourier, radius_a, radius_b);
+            pack_fourier(row, law, *adapter.options_.fourier, face, owner, radius_a, radius_b);
     }
 }
 
@@ -719,13 +764,15 @@ void LowMachFaceTransportAdapter::Preview::pack_diffusion(LO row, const FaceCont
 }
 
 void LowMachFaceTransportAdapter::Preview::pack_fourier(
-    LO row, const FaceContext& law, const FourierLaw& fourier, double radius_a, double radius_b)
+    LO row, const FaceContext& law, const FourierLaw& fourier, LO face, LO owner, double radius_a, double radius_b)
 {
     const auto& a = law.owner;
     const auto& b = law.neighbor;
     const double g = fourier.conductance(law);
     require(std::isfinite(g) && g >= 0 && (g == 0 || (a.phase_volume > 0 && b.phase_volume > 0)),
         "Fourier contact requires finite nonnegative conductance and two occupied selected phases.");
+    if (composite_fourier)
+        return pack_composite_contact(row, law, g, face, owner);
     owned_packets->replaceLocalValue(row, packet_columns.conductance, g);
     const double q = product({law.time_step, g, a.temperature - b.temperature});
     owned_packets->replaceLocalValue(row, packet_columns.heat, q);
@@ -735,6 +782,141 @@ void LowMachFaceTransportAdapter::Preview::pack_fourier(
             a.temperature, b.temperature, g, radius_a, radius_b, law.time_step);
         owned_packets->replaceLocalValue(row, packet_columns.heat_decrease, decrease);
         owned_packets->replaceLocalValue(row, packet_columns.heat_increase, increase);
+    }
+}
+
+void LowMachFaceTransportAdapter::Preview::pack_composite_contact(
+    LO row, const FaceContext& law, double conductance, LO face, LO owner)
+{
+    if (conductance == 0)
+        return;
+    const auto& mesh = *adapter.mesh_;
+    const auto d = mesh.cell_center_vector(face, owner);
+    const auto area = mesh.face_area_vector_outward(face, owner);
+    const double alignment = area.dot(d) / law.area / law.center_distance;
+    require(std::isfinite(alignment) && alignment > 0, "Composite Fourier contact has invalid oriented separation.");
+    if (area.cross(d) == Vec3{})
+    {
+        owned_contacts->replaceLocalValue(row, implicit_conductance, conductance);
+        return;
+    }
+    const double implicit = product({conductance, alignment});
+    const auto tangential = FVM::detail::non_orthogonal_area_vector(area, d);
+    owned_contacts->replaceLocalValue(row, implicit_conductance, implicit);
+    for (std::size_t axis = 0; axis < 3; ++axis)
+        owned_contacts->replaceLocalValue(
+            row, axis, product({-.5, conductance, law.center_distance, tangential.component(axis)}, law.area));
+}
+
+void LowMachFaceTransportAdapter::Preview::pack_composite_corrections()
+{
+    const auto& mesh = *adapter.mesh_;
+    const auto contacts = overlap_contacts->getLocalViewHost(Tpetra::Access::ReadOnly);
+    const auto temperatures = overlap_samples->getData(sample_columns.temperature);
+    const auto radii = overlap_samples->getData(sample_columns.temperature_resolution);
+    const double dt = context.transport.time_step;
+    struct Sample
+    {
+        LO face, row, other;
+        Vec3 basis;
+    };
+    std::vector<Sample> samples;
+    for (std::size_t c = 0; c < post_chemistry.size(); ++c)
+    {
+        const auto cell = static_cast<LO>(c);
+        const auto cell_row = adapter.overlap_cells_->getLocalElement(mesh.cell_global_id(cell));
+        require(cell_row != Teuchos::OrdinalTraits<LO>::invalid(), "Composite Fourier contact lacks its owned cell.");
+        std::array<std::array<real_t, 3>, 3> normal{};
+        samples.clear();
+        FVM::detail::visit_gradient_geometry_samples(
+            mesh, cell,
+            [&](const auto& sample)
+            {
+                const auto row = adapter.overlap_faces_->getLocalElement(mesh.face_global_id(sample.face_lid));
+                require(row != Teuchos::OrdinalTraits<LO>::invalid(), "Composite Fourier contact lacks its face halo.");
+                if (contacts(row, implicit_conductance) == 0)
+                    return;
+                const auto other = adapter.overlap_cells_->getLocalElement(mesh.cell_global_id(sample.other_lid));
+                require(other != Teuchos::OrdinalTraits<LO>::invalid() && temperatures[cell_row] > 0 &&
+                            temperatures[other] > 0,
+                    "Conducting composite Fourier contacts require occupied one-layer halo donors.");
+                samples.push_back({sample.face_lid, row, other, sample.direction});
+                for (std::size_t i = 0; i < 3; ++i)
+                    for (std::size_t j = 0; j < 3; ++j)
+                        normal[i][j] += sample.direction.component(i) * sample.direction.component(j);
+            },
+            false);
+        for (auto& sample : samples)
+        {
+            auto local_normal = normal;
+            sample.basis = FVM::detail::solve_3x3(local_normal, sample.basis);
+        }
+        for (const auto& contact : samples)
+        {
+            const Vec3 coefficient{contacts(contact.row, 0), contacts(contact.row, 1), contacts(contact.row, 2)};
+            if (coefficient.x == 0 && coefficient.y == 0 && coefficient.z == 0)
+                continue;
+            Sum skew, decrease, increase;
+            for (const auto& sample : samples)
+            {
+                const double weight = coefficient.dot(sample.basis);
+                skew.append(product_terms({dt, weight, temperatures[sample.other] - temperatures[cell_row]}));
+                const auto bounds = source_stage_detail::fourier_temperature_bounds(temperatures[sample.other],
+                    temperatures[cell_row], std::abs(weight), radii[sample.other], radii[cell_row], dt);
+                decrease += bounds[weight < 0 ? 1 : 0];
+                increase += bounds[weight < 0 ? 0 : 1];
+            }
+            const auto [high, remainder] = skew.components();
+            const std::size_t side = mesh.owner_cell(contact.face) == cell ? 0 : side_columns;
+            overlap_corrections->replaceLocalValue(contact.row, side + skew_contributor, 1.);
+            overlap_corrections->replaceLocalValue(contact.row, side + skew_heat, narrow(high));
+            overlap_corrections->replaceLocalValue(contact.row, side + skew_heat_remainder, narrow(remainder));
+            overlap_corrections->replaceLocalValue(contact.row, side + skew_decrease, outward_bound(decrease));
+            overlap_corrections->replaceLocalValue(contact.row, side + skew_increase, outward_bound(increase));
+        }
+    }
+}
+
+void LowMachFaceTransportAdapter::Preview::complete_composite_packets()
+{
+    const auto& mesh = *adapter.mesh_;
+    const auto contacts = owned_contacts->getLocalViewHost(Tpetra::Access::ReadOnly);
+    const auto corrections = owned_corrections->getLocalViewHost(Tpetra::Access::ReadOnly);
+    const auto temperatures = overlap_samples->getData(sample_columns.temperature);
+    const auto radii = overlap_samples->getData(sample_columns.temperature_resolution);
+    const double dt = context.transport.time_step;
+    for (std::size_t f = 0; f < mesh.num_faces(); ++f)
+    {
+        const auto face = static_cast<LO>(f);
+        if (!mesh.is_owned_face(face))
+            continue;
+        const auto row = adapter.owned_faces_->getLocalElement(mesh.face_global_id(face));
+        require(row != Teuchos::OrdinalTraits<LO>::invalid(), "Composite Fourier contact lacks its owned face.");
+        const double conductance = contacts(row, implicit_conductance);
+        if (conductance == 0)
+            continue;
+        const auto a = adapter.overlap_cells_->getLocalElement(mesh.cell_global_id(mesh.owner_cell(face)));
+        const auto b = adapter.overlap_cells_->getLocalElement(mesh.cell_global_id(mesh.neighbor_cell(face)));
+        auto heat = product_terms({dt, conductance, temperatures[a] - temperatures[b]});
+        const auto two_point = source_stage_detail::fourier_temperature_bounds(
+            temperatures[a], temperatures[b], conductance, radii[a], radii[b], dt);
+        Sum decrease, increase;
+        decrease += two_point[0];
+        increase += two_point[1];
+        const bool has_skew = contacts(row, 0) != 0 || contacts(row, 1) != 0 || contacts(row, 2) != 0;
+        for (std::size_t side : {std::size_t{0}, std::size_t{side_columns}})
+        {
+            require(corrections(row, side + skew_contributor) == has_skew,
+                "Composite Fourier contact requires exactly one gradient contribution from each adjacent cell.");
+            heat += corrections(row, side + skew_heat);
+            heat += corrections(row, side + skew_heat_remainder);
+            decrease += corrections(row, side + skew_decrease);
+            increase += corrections(row, side + skew_increase);
+        }
+        owned_packets->replaceLocalValue(row, packet_columns.conductance, conductance);
+        owned_packets->replaceLocalValue(row, packet_columns.heat, narrow(heat.value()));
+        owned_packets->replaceLocalValue(row, packet_columns.heat_decrease, outward_bound(decrease));
+        owned_packets->replaceLocalValue(row, packet_columns.heat_increase, outward_bound(increase));
     }
 }
 
@@ -996,11 +1178,14 @@ Receipt LowMachFaceTransportAdapter::preview_impl(const Flow::SourceStageContext
 {
     collective_detail::require_uniform_value(*mesh_, int(raw_authority), "Face raw predecessor authority");
     Preview preview(*this, context, post_chemistry, prepared_caloric_guesses, owner_parts, raw_authority);
+    std::optional<Mesh::MultiRegion::ExecutionView> execution;
 
     // Fence each local stage before entering the next collective import.
     collective_detail::collective_local_validation(*mesh_, "Face stage state and halo packing",
-        [this, &preview, &context]
+        [this, &preview, &context, &execution]
         {
+            if (const auto* composite = std::get_if<Mesh::MultiRegionPtr>(&mesh_->variant()))
+                execution.emplace(composite->get());
             preview.validate_inputs();
             preview.result.producer_ = this;
             preview.result.stamp = stamp(context);
@@ -1012,6 +1197,17 @@ Receipt LowMachFaceTransportAdapter::preview_impl(const Flow::SourceStageContext
 
     collective_detail::collective_local_validation(
         *mesh_, "Face canonical owner law evaluation", [&preview] { preview.evaluate_owned_faces(); });
+    if (preview.composite_fourier)
+    {
+        preview.overlap_contacts->doImport(*preview.owned_contacts, *face_import_, Tpetra::REPLACE);
+        collective_detail::collective_local_validation(
+            *mesh_, "Composite Fourier gradient reconstruction", [&preview] { preview.pack_composite_corrections(); });
+        // Each adjacent cell supplies one directional contribution using its own one-layer halo.
+        // Distinct owner and neighbor slots retain the same arithmetic across a partition cut.
+        preview.owned_corrections->doExport(*preview.overlap_corrections, *face_import_, Tpetra::ADD);
+        collective_detail::collective_local_validation(
+            *mesh_, "Composite Fourier canonical packet", [&preview] { preview.complete_composite_packets(); });
+    }
     preview.overlap_packets->doImport(*preview.owned_packets, *face_import_, Tpetra::REPLACE);
 
     collective_detail::collective_local_validation(*mesh_, "Face owned donor reservation and source assembly",

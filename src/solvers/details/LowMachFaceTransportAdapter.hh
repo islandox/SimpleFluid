@@ -57,7 +57,7 @@ struct FourierFaceLedger
     std::optional<std::size_t> owner, neighbor;
     double energy = 0; ///< Canonical integrated J owner -> neighbor; count global diagnostics only if owner is owned.
     double decrease = 0, increase = 0;    ///< Canonical signed packet's binary64 temperature operand bounds, J.
-    double conductance = 0;               ///< W/K, as evaluated by the canonical face owner.
+    double conductance = 0;               ///< W/K of the positive implicit component of the face-normal derivative.
     GO owner_cell = 0, neighbor_cell = 0; ///< Algebraic cell map IDs for the thermal block.
 };
 struct FourierCellLinearization

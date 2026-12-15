@@ -2,6 +2,7 @@
  * Focused canonical-face conservation, receipt and collective failure contracts.
  */
 #include "equations/CollectiveValidation.hh"
+#include "geometry/AnnularSemiStructuredMeshFactory.hh"
 #include "geometry/PlanarALEMeshMotion.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "solvers/details/LowMachFaceSourceComposition.hh"
@@ -35,17 +36,21 @@ struct Fixture
     std::vector<std::vector<std::array<long double, 2>>> post_source_parts;
     std::vector<R::SpeciesSourceLedger> chemistry_ledgers;
     R::SpeciesId finite_counter;
-    explicit Fixture(std::size_t count = 2, R::SpeciesId counter_id = solvent, double composition_capacity_slope = 0)
-        : finite_counter(counter_id)
+    explicit Fixture(std::size_t count = 2, R::SpeciesId counter_id = solvent, double composition_capacity_slope = 0,
+        std::shared_ptr<Flow::Mesh> provided_mesh = {})
+        : mesh(std::move(provided_mesh)), finite_counter(counter_id)
     {
-        S::ArrReal z;
-        for (std::size_t c = 0; c <= count; ++c)
-            z.push_back(double(c) / count);
-        Flow::Mesh::DistributionOptions distribution;
-        distribution.allow_empty_partitions = true;
-        mesh = std::make_shared<Flow::Mesh>(std::make_shared<S::Meshes::OrthogonalCartesian3D>(
-                                                S::Vec3D<S::ArrReal>{S::ArrReal{0, 1}, S::ArrReal{0, 1}, z}),
-            distribution);
+        if (!mesh)
+        {
+            S::ArrReal z;
+            for (std::size_t c = 0; c <= count; ++c)
+                z.push_back(double(c) / count);
+            Flow::Mesh::DistributionOptions distribution;
+            distribution.allow_empty_partitions = true;
+            mesh = std::make_shared<Flow::Mesh>(std::make_shared<S::Meshes::OrthogonalCartesian3D>(
+                                                    S::Vec3D<S::ArrReal>{S::ArrReal{0, 1}, S::ArrReal{0, 1}, z}),
+                distribution);
+        }
         catalog = std::make_shared<const R::SpeciesCatalog>(
             std::vector<R::SpeciesDefinition>{{finite_counter, "explicit finite counter", .010, {{"X", 1}},
                                                   {R::SpeciesPhase::Liquid, R::SpeciesPhase::Resolved}},
@@ -165,6 +170,30 @@ struct Fixture
         return global;
     }
 };
+
+F::Options molecular_contact(const Fixture& f, double conductivity)
+{
+    auto options = f.options();
+    options.diffusion.reset();
+    options.fourier->identity = "constant effective contact conductivity";
+    options.fourier->conductance = [conductivity](const F::FaceContext& face)
+    { return conductivity * face.area / face.center_distance; };
+    return options;
+}
+
+std::shared_ptr<Flow::Mesh> three_skew_prisms()
+{
+    using Mesh = Flow::Mesh;
+    const auto prisms = std::make_shared<Mesh::SemiStructured>(
+        S::Arr<Mesh::Vec3>{{0., 0., 0.}, {3., 0., 0.}, {0., 2., 0.}, {.75, .75, 0.}},
+        S::Arr<S::Arr<unsigned>>{{0, 1, 3}, {1, 2, 3}, {2, 0, 3}}, S::ArrReal{0., 1.});
+    const auto composite = std::make_shared<Mesh::MultiRegion>(
+        std::vector<Mesh::MultiRegion::Region>{S::Meshes::native_region("skew_prisms", prisms)},
+        std::vector<Mesh::MultiRegion::Interface>{});
+    Mesh::DistributionOptions distribution;
+    distribution.allow_empty_partitions = true;
+    return std::make_shared<Mesh>(composite, distribution);
+}
 
 TEST(LowMachFaceTransportTest, ActualPostChemistryEOSDonorsGiveAnalyticTwoSoluteAndHeatPackets)
 {
@@ -485,6 +514,199 @@ TEST(LowMachFaceTransportTest, FourierInversionResolutionDistinguishesJitterFrom
     for (const double residual :
         {f.sum(compare(resolved, reversed).residual), f.sum(compare(reversed, resolved).residual)})
         EXPECT_GT(residual, 1.);
+}
+
+TEST(LowMachFaceTransportTest, AnnularCompositeFourierMatchesLinearNormalFluxAcrossALEEpochs)
+{
+    using Factory = S::AnnularSemiStructuredMeshFactory;
+    Factory::Options geometry;
+    geometry.inner_radius = .04;
+    geometry.outer_radius = .09;
+    geometry.bottom = .2;
+    geometry.top = .25;
+    geometry.xy_spacing = .01;
+    geometry.z_spacing = .01;
+    geometry.wall_layers = 3;
+    geometry.first_layer_height = .002;
+    geometry.growth_ratio = 1.5;
+    geometry.coarsen_bottom_corners = true;
+    const auto annulus = Factory(geometry).build();
+    EXPECT_GT(annulus.counts.corner_cells, 0U);
+    Flow::Mesh::DistributionOptions distribution;
+    distribution.allow_empty_partitions = true;
+    Fixture f(0, solvent, 0., std::make_shared<Flow::Mesh>(annulus.mesh, distribution));
+    constexpr double conductivity = 2.5;
+    const Flow::Mesh::Vec3 gradient{17., -11., 23.};
+    F::LowMachFaceTransportAdapter adapter(f.mesh, f.catalog, molecular_contact(f, conductivity), f.bindings());
+    const auto evaluate = [&]()
+    {
+        f.transport.new_geometry_epoch = f.mesh->geometry_epoch();
+        for (std::size_t c = 0; c < f.thermal.cells.size(); ++c)
+        {
+            const auto cell = static_cast<LO>(c);
+            f.transport.new_control_volumes[c] = f.mesh->cell_volume(cell);
+            f.thermal.cells[c].phases[0].temperature = 300. + gradient.dot(f.mesh->cell_centroid(cell));
+        }
+        const auto receipt = adapter.preview(f.context(), f.post_chemistry);
+        const double integrated_k = f.transport.time_step * conductivity;
+        double expected_owners = 0, actual_owners = 0, cut_faces = 0, distinguishable_skew = 0, energy = 0, gross = 0;
+        for (std::size_t i = 0; i < f.mesh->num_faces(); ++i)
+        {
+            const auto face = static_cast<LO>(i);
+            if (f.mesh->is_geometry_exterior_face(face))
+                continue;
+            const auto owner = f.mesh->owner_cell(face), neighbor = f.mesh->neighbor_cell(face);
+            const bool owned_a = owner != Flow::Mesh::invalid_local_id() && f.mesh->is_owned_cell(owner);
+            const bool owned_b = neighbor != Flow::Mesh::invalid_local_id() && f.mesh->is_owned_cell(neighbor);
+            if (!(owned_a || owned_b))
+                continue;
+            expected_owners += f.mesh->is_owned_face(face);
+            const auto packet = std::ranges::lower_bound(receipt.fourier_faces, f.mesh->face_geometry_global_id(face),
+                {}, &F::FourierFaceLedger::geometry_identity);
+            EXPECT_TRUE(packet != receipt.fourier_faces.end() &&
+                        packet->geometry_identity == f.mesh->face_geometry_global_id(face));
+            if (packet == receipt.fourier_faces.end())
+                continue;
+            const auto area_vector = f.mesh->face_area_vector_outward(face, owner);
+            const double expected = -integrated_k * gradient.dot(area_vector);
+            const double scale = integrated_k * area_vector.norm() * gradient.norm();
+            EXPECT_NEAR(packet->energy, expected, 3e-11 * scale) << packet->geometry_identity;
+            EXPECT_EQ(packet->owner.has_value(), owned_a);
+            EXPECT_EQ(packet->neighbor.has_value(), owned_b);
+            actual_owners += packet->owner.has_value();
+            cut_faces += packet->owner.has_value() != packet->neighbor.has_value();
+            const auto d = f.mesh->cell_centroid(neighbor) - f.mesh->cell_centroid(owner);
+            const double uncorrected = -integrated_k * area_vector.norm() * gradient.dot(d) / d.norm();
+            distinguishable_skew += std::abs(expected - uncorrected) > 1e-3 * scale;
+            if (owned_a)
+                gross += std::abs(packet->energy);
+        }
+        for (const auto& cell : receipt.rounded.sources)
+            energy += cell.internal_energy[0];
+        EXPECT_EQ(f.sum(actual_owners), f.sum(expected_owners));
+        EXPECT_GT(f.sum(distinguishable_skew), 0.);
+        if (f.mesh->owned_cell_map()->getComm()->getSize() > 1)
+            EXPECT_GT(f.sum(cut_faces), 0.);
+        EXPECT_NEAR(f.sum(energy), 0., 1e-13 * f.sum(gross));
+        return receipt;
+    };
+
+    const auto fixed = evaluate();
+    S::PlanarALEMeshMotion<Flow::Pack> motion(f.mesh);
+    motion.begin_trial(geometry.top + .01, f.transport.time_step);
+    const auto moved = evaluate();
+    EXPECT_ANY_THROW(adapter.validate_receipt(fixed, f.context()));
+    EXPECT_NE(moved.stamp.old_geometry_epoch, moved.stamp.new_geometry_epoch);
+    EXPECT_EQ(fixed.fourier_faces.size(), moved.fourier_faces.size());
+    double local_changes = 0;
+    for (std::size_t i = 0; i < std::min(fixed.fourier_faces.size(), moved.fourier_faces.size()); ++i)
+        local_changes += std::abs(fixed.fourier_faces[i].energy - moved.fourier_faces[i].energy) > 1e-10;
+    EXPECT_GT(f.sum(local_changes), 0.);
+    motion.rollback_trial();
+    f.transport.old_geometry_epoch = f.mesh->geometry_epoch();
+    const auto replay = evaluate();
+    EXPECT_ANY_THROW(adapter.validate_receipt(moved, f.context()));
+    EXPECT_EQ(fixed.rounded.gross_events, replay.rounded.gross_events);
+}
+
+TEST(LowMachFaceTransportTest, CompositeFourierThermalCorrectorClosesFullNormalHeatDefectWithEmptyRanks)
+{
+    Fixture f(0, solvent, 0., three_skew_prisms());
+    constexpr double conductivity = 1.3e6;
+    const Flow::Mesh::Vec3 gradient{4., -9., 0.};
+    const double dt = f.transport.time_step;
+    F::LowMachFaceTransportAdapter adapter(
+        f.mesh, f.catalog, molecular_contact(f, conductivity), f.bindings(), R::PhaseThermalMode::Equilibrium);
+    const auto comm = f.mesh->owned_cell_map()->getComm();
+    EXPECT_EQ(f.sum(f.mesh->num_owned_cells() == 0), std::max(0, comm->getSize() - 3));
+    std::vector<double> expected_temperature, expected_heat, capacity;
+    for (std::size_t c = 0; c < f.thermal.cells.size(); ++c)
+    {
+        const auto cell = static_cast<LO>(c);
+        expected_temperature.push_back(300. + gradient.dot(f.mesh->cell_centroid(cell)));
+        double heat = 0;
+        for (const auto face : f.mesh->faces(cell))
+            if (!f.mesh->is_geometry_exterior_face(face))
+                heat += dt * conductivity * gradient.dot(f.mesh->face_area_vector_outward(face, cell));
+        expected_heat.push_back(heat);
+        capacity.push_back(f.mesh->cell_volume(cell) * 1000. * 4200.);
+    }
+    for (int iteration = 0; iteration < 16; ++iteration)
+    {
+        const std::array stages{std::make_shared<const F::Receipt>(adapter.preview(f.context(), f.post_chemistry))};
+        auto recovered = f.thermal;
+        for (std::size_t c = 0; c < recovered.cells.size(); ++c)
+        {
+            const double heat = stages[0]->rounded.sources[c].internal_energy[0];
+            recovered.cells[c].phases[0].temperature =
+                expected_temperature[c] + (heat - expected_heat[c]) / capacity[c];
+        }
+        R::fourier_thermal_detail::correct(*f.mesh, dt, R::PhaseThermalMode::Equilibrium, stages, recovered);
+        f.thermal = std::move(recovered);
+    }
+    const auto converged = adapter.preview(f.context(), f.post_chemistry);
+    for (std::size_t c = 0; c < f.thermal.cells.size(); ++c)
+    {
+        EXPECT_NEAR(f.thermal.cells[c].phases[0].temperature, expected_temperature[c],
+            256 * std::numeric_limits<double>::epsilon() * expected_temperature[c]);
+        EXPECT_NEAR(converged.rounded.sources[c].internal_energy[0], expected_heat[c],
+            2e-11 * dt * conductivity * gradient.norm());
+    }
+}
+
+TEST(LowMachFaceTransportTest, CompositeFourierSkewStencilExcludesAbsentPhasesAndBoundsThermalJitter)
+{
+    Fixture f(0, solvent, 0., three_skew_prisms());
+    auto options = molecular_contact(f, 2.5);
+    F::LowMachFaceTransportAdapter adapter(
+        f.mesh, f.catalog, options, f.bindings(), R::PhaseThermalMode::Equilibrium, F::FaceTopology::NonPeriodic, true);
+    const double ulp = std::nextafter(300., 301.) - 300.;
+    const std::vector<std::vector<double>> resolution(f.thermal.cells.size(), {2 * ulp});
+    const auto context = [&]
+    {
+        auto result = f.context();
+        result.conditioned_temperature_resolution_K = resolution;
+        return result;
+    };
+    const auto evaluate = [&](double perturbation)
+    {
+        for (std::size_t c = 0; c < f.thermal.cells.size(); ++c)
+            if (f.mesh->cell_geometry_global_id(static_cast<LO>(c)) == 0)
+                f.thermal.cells[c].phases[0].temperature = 300. + perturbation;
+        return adapter.preview(context(), f.post_chemistry);
+    };
+    const auto uniform = evaluate(0.);
+    const auto jitter = evaluate(2 * ulp);
+    const auto resolved = evaluate(64 * ulp);
+    const auto error = [&](const F::Receipt& receipt)
+    {
+        return R::source_stage_detail::event_error(receipt.rounded.gross_events, uniform.rounded.gross_events, 1e-8,
+            receipt.rounded.fourier_gross_resolution, uniform.rounded.fourier_gross_resolution, *f.mesh, {});
+    };
+    EXPECT_DOUBLE_EQ(f.sum(error(jitter).residual), 0.);
+    EXPECT_GT(f.sum(error(resolved).residual), 1.);
+    double perturbed_contact = 0;
+    for (const auto& face : jitter.fourier_faces)
+    {
+        EXPECT_GE(face.energy, -face.increase);
+        EXPECT_LE(face.energy, face.decrease);
+        if (face.owner && face.energy != 0)
+            ++perturbed_contact;
+    }
+    EXPECT_EQ(f.sum(perturbed_contact), 3.);
+
+    for (std::size_t c = 0; c < f.thermal.cells.size(); ++c)
+        if (f.mesh->cell_geometry_global_id(static_cast<LO>(c)) == 0)
+            f.post_chemistry[c] = R::CellSpeciesState(*f.catalog);
+    const auto absent = adapter.preview(context(), f.post_chemistry);
+    double conducting_contacts = 0;
+    for (const auto& face : absent.fourier_faces)
+    {
+        EXPECT_DOUBLE_EQ(face.energy, 0.);
+        if (face.owner && face.conductance > 0)
+            ++conducting_contacts;
+    }
+    EXPECT_EQ(f.sum(conducting_contacts), 1.);
 }
 
 TEST(LowMachFaceTransportTest, FourierThermalCorrectionKeepsInversionResolutionInItsConnectedContacts)

@@ -48,7 +48,10 @@ struct MixtureFourierLaw
 {
     std::string identity;
     std::uint64_t revision = 1, schema_fingerprint = 0;
-    /** Explicit contact G [W/K], e.g. supplied k*A_contact/d. Q=dt*G*(T_owner-T_neighbor).
+    /** Explicit contact G [W/K], e.g. k*A_contact/center_distance. Zero insulates the contact.
+     * The two-point packet is dt*G*(T_owner-T_neighbor). On an admitted nonperiodic MultiRegion mesh,
+     * the adapter uses G*center_distance/area as the effective face conductivity and completes the
+     * face-normal derivative with an interior least-squares gradient over conducting contacts.
      * Selecting a dispersed physical phase does not imply contact with any other bin.
      */
     std::function<double(const MixtureFaceContext&)> conductance;
