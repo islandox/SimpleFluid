@@ -1155,7 +1155,7 @@ private:
     SIMPLEFLUID_SOLVERS_LOCAL PlanarMotionFrame capture_planar_motion_frame(
         const PlanarMotion& motion, bool forced = false) const;
     SIMPLEFLUID_SOLVERS_LOCAL static void stage_coupled_planar_restart(
-        PlanarMotion& motion, double surface_elevation, bool preserve);
+        PlanarMotion& motion, const MeshMotionDiagnostics& diagnostics, bool preserve);
     SIMPLEFLUID_SOLVERS_LOCAL static void apply_coupled_planar_frame(
         PlanarMotion& motion, PlanarMotionFrame& frame, std::uint64_t live_epoch);
     SIMPLEFLUID_SOLVERS_LOCAL static PlanarMotion::Authority planar_motion_authority(

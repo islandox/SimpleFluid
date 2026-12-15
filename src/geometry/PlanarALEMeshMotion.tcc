@@ -22,6 +22,7 @@
 #include <stdexcept>
 #include <type_traits>
 #include <utility>
+#include <variant>
 
 namespace SimpleFluid
 {
@@ -812,13 +813,19 @@ template<TpetraTypePack Pack> void PlanarALEMeshMotion<Pack>::begin_trial(real_t
 }
 
 template<TpetraTypePack Pack>
-void PlanarALEMeshMotion<Pack>::stage_restart_geometry(real_t surface_elevation, bool preserve_accepted_epoch)
+void PlanarALEMeshMotion<Pack>::stage_restart_geometry(
+    real_t surface_elevation, bool preserve_accepted_epoch, std::optional<CompositeInterval> interval)
 {
-    validate_collective_trial(surface_elevation, real_t{1}, false);
+    validate_collective_trial(surface_elevation, interval ? interval->time_step : real_t{1}, false);
     const auto comm = d_mesh->owned_cell_map()->getComm();
+    if (!planar_ale_detail::collectively_equal(*comm, int(interval.has_value())))
+        throw std::invalid_argument("Planar restart interval presence differs across ranks.");
+    if (interval && !planar_ale_detail::collectively_equal(*comm, interval->old_surface))
+        throw std::invalid_argument("Planar restart previous elevations differ across ranks.");
     PreparedUpdate update;
     std::array<ArrReal, 3> trial_edges;
     std::vector<real_t> old_volumes, new_volumes, zero_sweeps;
+    decltype(capture_face_centroids()) old_face_centroids;
     planar_ale_detail::validate_local_restart(*comm, "Planar restart storage preparation failed on another rank.",
         [&]
         {
@@ -828,6 +835,33 @@ void PlanarALEMeshMotion<Pack>::stage_restart_geometry(real_t surface_elevation,
             old_volumes.resize(d_mesh->num_local_cells());
             new_volumes.resize(d_mesh->num_local_cells());
             zero_sweeps.resize(d_mesh->num_faces());
+            if (interval)
+            {
+                const auto displacement = surface_elevation - interval->old_surface;
+                if (d_family != Family::CompositeAffine || !std::isfinite(displacement) ||
+                    (d_options.maximum_level_change && std::abs(displacement) > *d_options.maximum_level_change))
+                    throw std::invalid_argument("Invalid archived composite displacement.");
+                // Affine scaling can round the physical cap away from its target
+                // elevation. Recover each represented centroid from the frozen
+                // providers, including the two incidences of partition faces.
+                const auto& source = std::get<typename mesh_type::MultiRegionPtr>(d_mesh->variant());
+                const auto previous = Meshes::PlanarALEGeometryAccess::clone_unleased(
+                    *source, candidate_axis_edges(interval->old_surface));
+                const auto execution = previous->acquire_execution_view();
+                for (size_t c = 0; c < old_volumes.size(); ++c)
+                {
+                    const auto id = d_mesh->cell_geometry_global_id(static_cast<local_ordinal_type>(c));
+                    old_volumes[c] = previous->cell_volume(id);
+                    if (!std::isfinite(old_volumes[c]) || old_volumes[c] <= 0.)
+                        throw std::invalid_argument("Invalid archived composite cell volume.");
+                }
+                old_face_centroids.resize(d_mesh->num_faces());
+                for (size_t f = 0; f < old_face_centroids.size(); ++f)
+                {
+                    const auto id = d_mesh->face_geometry_global_id(static_cast<local_ordinal_type>(f));
+                    old_face_centroids[f] = previous->face_centroid(id);
+                }
+            }
         });
 
     // After this point the coordinate update and its inverse use the same prepared storage.
@@ -840,6 +874,19 @@ void PlanarALEMeshMotion<Pack>::stage_restart_geometry(real_t surface_elevation,
     d_trial_active = true;
     try
     {
+        d_diagnostics = {};
+        d_diagnostics.new_surface_elevation = surface_elevation;
+        d_diagnostics.new_geometry_epoch = d_expected_geometry_epoch;
+        d_diagnostics.trial_active = true;
+        if (interval)
+        {
+            // The predecessor has no live epoch on this receiver. Reuse the
+            // advancement path for every signed sweep, GCL and quality gate.
+            d_diagnostics.old_surface_elevation = interval->old_surface;
+            d_diagnostics.time_step = interval->time_step;
+            compute_trial_state(old_face_centroids, interval->time_step);
+            return;
+        }
         planar_ale_detail::validate_local_restart(*comm, "Planar restart volume evaluation failed on another rank.",
             [&]
             {
@@ -851,11 +898,9 @@ void PlanarALEMeshMotion<Pack>::stage_restart_geometry(real_t surface_elevation,
         const auto quality = evaluate_mesh_quality(*d_mesh);
         planar_ale_detail::validate_local_restart(*comm, "Planar restart mesh quality failed on another rank.",
             [&] { MeshQualityGate(d_options.quality_limits).require(quality); });
-        d_diagnostics = {};
-        d_diagnostics.old_surface_elevation = d_diagnostics.new_surface_elevation = surface_elevation;
-        d_diagnostics.old_geometry_epoch = d_diagnostics.new_geometry_epoch = d_expected_geometry_epoch;
+        d_diagnostics.old_surface_elevation = surface_elevation;
+        d_diagnostics.old_geometry_epoch = d_expected_geometry_epoch;
         d_diagnostics.mesh_quality = quality;
-        d_diagnostics.trial_active = true;
     }
     catch (...)
     {

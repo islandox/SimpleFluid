@@ -4,6 +4,7 @@
 #include "solvers/details/qbmm_restart/Archive.hh"
 
 #include "equations/CollectiveValidation.hh"
+#include "geometry/GeometryExecutionGuard.hh"
 #include "solvers/details/LowMachQbmmControllerRestart.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
 #include "solvers/details/LowMachQbmmState.hh"
@@ -16,6 +17,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <utility>
+#include <variant>
 
 namespace SimpleFluid::Reacting
 {
@@ -61,8 +63,8 @@ struct LowMachMixtureSolver::Implementation::QbmmDecoder : private ArchiveMode
     void run(std::span<const std::byte> payload, std::string_view target_identity, std::uint64_t target_revision)
     {
         collective_detail::require_uniform_value(mesh, int(motion != nullptr), "QBMM restart receiving geometry mode");
-        collective_detail::collective_local_validation(mesh, "QBMM restart decoding",
-            [&] { decode_shard(payload, target_identity, target_revision); });
+        collective_detail::collective_local_validation(
+            mesh, "QBMM restart decoding", [&] { decode_shard(payload, target_identity, target_revision); });
         const auto generation = agree_on_image();
         if (motion)
             publish_planar(generation);
@@ -629,14 +631,19 @@ private:
         auto accepted_frame = solver.capture_planar_motion_frame(*motion, planar_forced);
         try
         {
-            motion->stage_restart_geometry(surface, accepted_frame.preserve);
+            std::optional<PlanarMotion::CompositeInterval> interval;
+            if (wall_interval && std::holds_alternative<Mesh::MultiRegionPtr>(mesh.variant()))
+                interval.emplace(wall_interval->old_surface, wall_interval->time_step);
+            motion->stage_restart_geometry(surface, accepted_frame.preserve, interval);
             collective_detail::collective_local_validation(mesh, "Planar QBMM restart physical state",
                 [&]
                 {
+                    const auto execution = acquire_mesh_execution(mesh);
                     check(accepted_geometry == restart_partition_fingerprint(mesh),
                         "QBMM restart accepted planar geometry or ordered partition differs.");
                     const RestartPlanarWalls walls{static_cast<size_t>(motion->options().axis), old_cap,
-                        wall_interval ? wall_interval->time_step : 0.};
+                        wall_interval ? wall_interval->time_step : 0.,
+                        interval ? motion->face_mesh_fluxes() : std::span<const double>{}};
                     validate_restart_physics(mesh, d->options, candidate, face_flux, walls);
                 });
             d->refresh_numeric_geometry();

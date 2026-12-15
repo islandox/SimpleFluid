@@ -4,6 +4,7 @@
 #include "solvers/details/qbmm_restart/Archive.hh"
 
 #include "equations/CollectiveValidation.hh"
+#include "geometry/GeometryExecutionGuard.hh"
 #include "solvers/details/LowMachQbmmState.hh"
 #include "solvers/details/LowMachViscousMomentum.hh"
 
@@ -14,6 +15,7 @@
 #include <cmath>
 #include <stdexcept>
 #include <utility>
+#include <variant>
 
 namespace SimpleFluid::Reacting::qbmm_restart_detail
 {
@@ -190,6 +192,7 @@ std::uint64_t restart_checksum(std::span<const std::byte> payload)
 
 std::uint64_t restart_partition_fingerprint(const Solver::Mesh& mesh)
 {
+    const auto execution = acquire_mesh_execution(mesh);
     const auto lease = mesh.visit(
         [](const auto& native) -> std::optional<GeometryExecutionGuard::ReadLease>
         {
@@ -319,6 +322,12 @@ std::uint64_t restart_planar_configuration_fingerprint(
     hash.string(target_identity);
     hash.word(target_revision);
     hash.string(motion.mesh_family());
+    const auto& mesh = *motion.mesh_ptr();
+    if (const auto* composite = std::get_if<Solver::Mesh::MultiRegionPtr>(&mesh.variant()))
+    {
+        const auto execution = acquire_mesh_execution(mesh);
+        hash.string((*composite)->configuration_signature());
+    }
     hash.word(static_cast<std::uint64_t>(options.axis));
     for (const auto& edges : motion.reference_geometry_edges())
     {

@@ -1,13 +1,17 @@
 /** Analytic closed-piston and portable planar QBMM restart tests. */
 #include "QbmmRestartTestSupport.hh"
+#include "geometry/mesh/MultiRegionMesh.hh"
 #include "geometry/mesh/SemiStructuredXY_Z.hh"
 #include "solvers/LowMachMixtureSolver.hh"
+#include "solvers/ReactingMixtureCoupler.hh"
+#include "solvers/unitTests/CoupledRestartTestSupport.hh"
 #include "utils/testing_environment.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <functional>
 #include <gtest/gtest.h>
@@ -15,6 +19,7 @@
 #include <memory>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -41,13 +46,47 @@ enum class Geometry
     CartesianZ,
     PeriodicCartesianZ,
     CylindricalZ,
-    SemiStructuredZ
+    SemiStructuredZ,
+    CompositeZ
 };
 
-std::shared_ptr<Flow::Mesh> make_mesh(Geometry geometry, const ArrReal& edges)
+std::shared_ptr<Flow::Mesh::MultiRegion> skew_prism_regions(const ArrReal& edges, double junction_x)
+{
+    using Layered = Flow::Mesh::SemiStructured;
+    using Composite = Flow::Mesh::MultiRegion;
+    const Layered::Vec3 junction{junction_x, .75, 0.};
+    const auto first = std::make_shared<Layered>(Arr<Layered::Vec3>{{0., 0., 0.}, {3., 0., 0.}, {0., 2., 0.}, junction},
+        Arr<Arr<unsigned>>{{0, 1, 3}, {1, 2, 3}}, edges, Arr<Layered::BoundaryEdge>{{2, 3, "join"}, {3, 0, "join"}});
+    const auto second = std::make_shared<Layered>(Arr<Layered::Vec3>{{0., 0., 0.}, {0., 2., 0.}, junction},
+        Arr<Arr<unsigned>>{{1, 0, 2}}, edges, Arr<Layered::BoundaryEdge>{{0, 2, "join"}, {2, 1, "join"}});
+    const auto join_batch = [](const Layered& mesh)
+    {
+        for (const auto id : mesh.boundary_batch_ids())
+            if (mesh.boundary_batch_name(id) == "join")
+                return mesh.boundary_face_batch(id);
+        throw std::logic_error("Missing prism interface patch.");
+    };
+    const auto a = join_batch(*first), b = join_batch(*second);
+    Meshes::ExplicitConformingInterface join{0, 1, a.id, b.id, {}};
+    for (const auto left : a.face_lids)
+    {
+        const auto right = std::ranges::find_if(
+            b.face_lids, [&](const auto face) { return first->face_centroid(left) == second->face_centroid(face); });
+        if (right == b.face_lids.end())
+            throw std::logic_error("Missing matching prism interface face.");
+        join.faces.emplace_back(first->face_local_id(left), second->face_local_id(*right));
+    }
+    return std::make_shared<Composite>(std::vector<Composite::Region>{Meshes::native_region("two prisms", first),
+                                           Meshes::native_region("one prism", second)},
+        std::vector<Composite::Interface>{std::move(join)});
+}
+
+std::shared_ptr<Flow::Mesh> make_mesh(Geometry geometry, const ArrReal& edges, double junction_x = .75)
 {
     Flow::Mesh::DistributionOptions distribution;
     distribution.allow_empty_partitions = true;
+    if (geometry == Geometry::CompositeZ)
+        return std::make_shared<Flow::Mesh>(skew_prism_regions(edges, junction_x), distribution);
     if (geometry == Geometry::SemiStructuredZ)
         return std::make_shared<Flow::Mesh>(
             std::make_shared<Meshes::SemiStructuredXY_Z>(
@@ -382,6 +421,103 @@ TEST(LowMachQbmmPlanarALETest, LinearClosedPistonSatisfiesPressureWorkAbsoluteCo
         SCOPED_TRACE(int(limiter));
         check_closed_piston(limiter);
     }
+}
+
+TEST(LowMachQbmmPlanarALETest, CompositeRestartReconstructsTheRepresentedPreviousCapOnTheSecondMove)
+{
+    constexpr double top = .75, first = .750001, second = .7499;
+    const ArrReal edges{0., top / 2., top};
+    Piston live(Geometry::CompositeZ, edges);
+    live.initialize();
+    live.advance(first);
+    // The affine map rounds the physical cap differently from its target.
+    double distinct = 0.;
+    for (const auto face : live.flow.volume_flux().owned_face_ids())
+        if (live.mesh->is_geometry_exterior_face(face) && live.mesh->face_area_vector(face).z > 0.)
+            distinct += live.mesh->face_centroid(face).z != first;
+    EXPECT_GT(live.sum(distinct), 0.);
+    live.advance(second);
+    Piston restored(Geometry::CompositeZ, edges);
+    restored.restore(live.archive());
+    expect_same_endpoint(live, restored);
+    const auto& diagnostics = restored.motion.diagnostics();
+    EXPECT_EQ(diagnostics.old_surface_elevation, first);
+    EXPECT_EQ(diagnostics.new_surface_elevation, second);
+    EXPECT_EQ(diagnostics.time_step, dt);
+    EXPECT_EQ(diagnostics.old_geometry_epoch, 0u);
+    EXPECT_EQ(diagnostics.new_geometry_epoch, restored.mesh->geometry_epoch());
+    EXPECT_EQ(diagnostics.maximum_absolute_gcl_residual, live.motion.diagnostics().maximum_absolute_gcl_residual);
+    EXPECT_TRUE(std::ranges::equal(restored.motion.old_cell_volumes(), live.motion.old_cell_volumes()));
+    EXPECT_TRUE(std::ranges::equal(restored.motion.new_cell_volumes(), live.motion.new_cell_volumes()));
+    EXPECT_TRUE(std::ranges::equal(restored.motion.face_mesh_fluxes(), live.motion.face_mesh_fluxes()));
+    Piston forwarded(Geometry::CompositeZ, edges);
+    forwarded.restore(restored.archive());
+    live.advance(top);
+    forwarded.advance(top);
+    expect_same_endpoint(live, forwarded);
+}
+
+TEST(LowMachQbmmPlanarALETest, CompositeDiscreteArchiveCanBeReexportedAsV14BeforeAnotherAdvance)
+{
+    const ArrReal edges{0., .375, .75};
+    const auto catalog = std::make_shared<const R::SpeciesCatalog>(std::vector<R::SpeciesDefinition>{
+        {1, "fluid", 1., {{"F", 1}}, {R::SpeciesPhase::Liquid, R::SpeciesPhase::Dispersed}}});
+    constexpr R::ThermodynamicBounds bounds{.5, 12., .25, 128.};
+    const auto liquid = R::make_linear_compressible_mixture_liquid(catalog, bounds,
+        [](std::span<const double>) { return R::LinearCompressibleMixtureLiquid{2., 8., 8., 4., 0., 0., 8., 0., 0.}; });
+    const auto gas =
+        R::make_ideal_gas_mixture(catalog, {{2., 2., 4.}}, bounds, R::EnergyConvention::IncludesFormationEnergy, 1.);
+    Flow::Options options;
+    options.minimum_pressure = 2.;
+    options.maximum_pressure = 32.;
+    options.linear.tolerance = 1.e-12;
+    options.linear.preconditioner = LinearPreconditioner::None;
+    options.phase_roles = {{Flow::PhaseRole::BulkLiquid, "liquid"}, {Flow::PhaseRole::DispersedGas, "piston bubbles"}};
+    const auto family = std::make_shared<const R::QbmmPopulationSchema>(catalog, catalog->fingerprint(),
+        "piston bubbles", options.phase_roles[1], 1., std::vector<R::QbmmMassFraction>{{1, 1.}});
+    options.qbmm_families = {nullptr, family};
+    options.qbmm_eos_law_identities = {
+        R::ThermalLawIdentity{"incompressible piston liquid", 1, catalog->fingerprint()}, std::nullopt};
+    const auto make = [&]
+    {
+        auto mesh = make_mesh(Geometry::CompositeZ, edges);
+        auto flow = std::make_shared<Flow>(mesh, std::vector{liquid, gas}, options);
+        Flow::State state;
+        state.thermodynamic_pressure = 8.;
+        state.qbmm_families = {std::nullopt, Flow::qbmm_family_stamp(*family)};
+        for (size_t c = 0; c < mesh->num_owned_cells(); ++c)
+        {
+            // Half the volume in each phase. The two gas nodes have
+            // masses 1 and 3, with counts in the ratio 2 to 1.
+            const double v = mesh->cell_volume(static_cast<LO>(c));
+            const double w = 2. * v / 5.;
+            auto& cell = state.cells.emplace_back();
+            cell.phases = {{liquid, {4. * v}, 8., 32. * v, 2.}, {gas, {2. * v}, 8., 8. * v, 2.}};
+            cell.phase_numbers = {std::nullopt, 3. * w};
+            cell.qbmm_shape = {std::nullopt, Shape{11. * w, 29. * w}};
+        }
+        flow->initialize(std::move(state));
+        R::ReactingMixtureOptions reacting;
+        reacting.mechanism = std::make_shared<const R::ReactionMechanism>(
+            catalog, std::vector<R::ReactionDefinition>{}, gas->energy_convention());
+        reacting.phases = {{R::SpeciesPhase::Liquid}, {R::SpeciesPhase::Dispersed, "piston bubbles", {}}};
+        reacting.planar_motion =
+            std::make_shared<const R::MixturePlanarMotionProvider>(R::MixturePlanarMotionProvider{mesh, {},
+                "three-step piston", 1, [](double t, double) { return t == 0.   ? .750001
+                                                                      : t == dt ? .7499
+                                                                                : .75; }});
+        return std::make_unique<R::ReactingMixtureCoupler>(flow, std::move(reacting));
+    };
+    const auto live = make(), bridge = make(), fresh = make();
+    (void) live->advance(dt);
+    (void) live->advance(dt);
+    bridge->restore_qbmm_restart(live->serialize_qbmm_restart());
+    fresh->restore_coupled_restart(bridge->serialize_coupled_restart());
+    (void) live->advance(dt);
+    (void) fresh->advance(dt);
+    using R::coupled_restart_test::canonical_v14_body;
+    EXPECT_EQ(
+        canonical_v14_body(fresh->serialize_coupled_restart()), canonical_v14_body(live->serialize_coupled_restart()));
 }
 
 TEST(LowMachQbmmPlanarALETest, LinearClosedPistonReplaysNonzeroInteriorPacketsAgainstAbsoluteContinuity)
