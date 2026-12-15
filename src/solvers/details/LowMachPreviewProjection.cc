@@ -188,6 +188,18 @@ bool LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
 
     compare_conditioned_receipts();
     compare_pool_events(current.iteration);
+    // A repeated material input may reproduce an identical packet. Retain
+    // the independently measured changes as well as the new comparisons.
+    // The per-evaluation gross trace continues to record each actual pair.
+    if (const auto& prior = history.held_material_guess)
+    {
+        result.maximum_source_residual = std::max(result.maximum_source_residual, prior->source);
+        result.maximum_transport_residual = std::max(result.maximum_transport_residual, prior->transport);
+        result.maximum_shape_source_residual = std::max(result.maximum_shape_source_residual, prior->shape);
+        result.maximum_event_residual = std::max(result.maximum_event_residual, prior->events);
+        result.maximum_fourier_gross_comparison_uncertainty_j =
+            std::max(result.maximum_fourier_gross_comparison_uncertainty_j, prior->fourier_uncertainty);
+    }
     const bool physical_convergence =
         (vented ? momentum.compatible_occupancy : result.maximum_occupancy_error) <=
             d->options.volume_relative_tolerance &&
@@ -208,7 +220,13 @@ bool LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
                                                      d->gradient_cache, dt, viscous_tolerance, wall_molecular_mu)
                                                : 0.;
     const bool viscous_convergence = viscous_error <= viscous_tolerance;
-    if (physical_convergence && viscous_convergence && (!provider || result.maximum_event_residual <= 1))
+    const bool material_convergence = physical_convergence && (!provider || result.maximum_event_residual <= 1);
+    const bool passed_flow_gates = vented && vented_detail::satisfies_flow_gates(d->options, result);
+    // A previously incompatible elevation cannot become eligible on a held input alone.
+    const bool needs_full_update =
+        history.held_material_guess && !history.held_material_guess->passed_flow_gates && passed_flow_gates;
+    history.held_material_guess.reset();
+    if (material_convergence && viscous_convergence && !needs_full_update)
     {
         collective_detail::collective_local_validation(mesh, "Accepted low-Mach uniform pressure",
             [&]
@@ -223,6 +241,35 @@ bool LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
 
     check_corrector_budget(
         current.iteration, projected, flux_change, viscous_error, vessel_thermal_residual, turbulent_thermal_residual);
+    if (vented && d->composite_skew && material_convergence && !viscous_convergence && !needs_full_update &&
+        !thermal_batch && !vessel_thermal)
+    {
+        // At this height the only unresolved inner equation is the deferred stress. Replacing an
+        // already converged material iterate can reintroduce EOS rounding noise
+        // larger than the remaining velocity defect in nearly stationary flow.
+        // Keep that input and advance the projected velocity. The next counted
+        // corrector reruns transport, sources and projection, and tests the new
+        // flux against the same input. Any failed material gate resumes the
+        // ordinary coupled update.
+        collective_detail::collective_local_validation(mesh, "Composite viscous corrector inputs",
+            [&]
+            {
+                for (size_t c = 0; c < nc; ++c)
+                {
+                    auto& guess = history.thermodynamic_guess.cells[c];
+                    guess.velocity = trial.cells[c].velocity;
+                    d->mechanical_pressure.set_owned_value(static_cast<LO>(c), guess.mechanical_pressure);
+                }
+                for (size_t f = 0; f < previous_flux.size(); ++f)
+                    d->trial_flux.set_owned_value(static_cast<LO>(f), previous_flux[f]);
+            });
+        d->mechanical_pressure.sync_ghosts();
+        d->trial_flux.sync_ghosts();
+        history.held_material_guess = CorrectorHistory::MaterialChecks{result.maximum_source_residual,
+            result.maximum_transport_residual, result.maximum_shape_source_residual, result.maximum_event_residual,
+            result.maximum_fourier_gross_comparison_uncertainty_j, passed_flow_gates};
+        return false;
+    }
     update_corrector_guess(current, physical_convergence, previous_flux);
     return false;
 }

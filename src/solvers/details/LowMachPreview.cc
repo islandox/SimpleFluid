@@ -360,7 +360,13 @@ bool LowMachMixtureSolver::Implementation::LowMachPreview::correct(int iteration
     capture_predictor(predicted_velocity);
     const auto projected = project_pressure(momentum, cell_gradient, predictor);
     const double flux_change = update_projected_state(predicted_velocity, previous_flux);
-    return finish_corrector(current, momentum, projected, previous_flux, flux_change);
+    const bool complete = finish_corrector(current, momentum, projected, previous_flux, flux_change);
+    // The source comparison uses capacities belonging to the input guess.
+    // Keep those scales together when only the viscous iterate advances.
+    if ((capillary || sectional_thermal) && (complete || !history.held_material_guess))
+        for (size_t c = 0; c < nc; ++c)
+            new_caloric_scales[c] = std::move(closure.thermal[c].caloric_scales);
+    return complete;
 }
 
 void LowMachMixtureSolver::Implementation::LowMachPreview::verify_conservation()
