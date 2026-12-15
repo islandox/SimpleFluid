@@ -286,8 +286,6 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
                 const LO cell = static_cast<LO>(c);
                 const double volume = trial_volume(cell);
                 trial.cells[c] = thermal[c].cell;
-                if (capillary || sectional_thermal)
-                    new_caloric_scales[c] = std::move(thermal[c].caloric_scales);
                 if (sectional_thermal)
                 {
                     last_eqmom_source_energy[c] = std::move(thermal[c].sectional_source_energy);

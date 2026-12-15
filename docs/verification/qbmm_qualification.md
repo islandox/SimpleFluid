@@ -42,6 +42,34 @@ Gate 5 passes on both metrics at both step counts. Weighting gross transfer by p
 - **Hydrostatic Balance & Gravity Forcing:** On Cartesian, native cylindrical sector/annulus, and polygonal disk/annulus vessels (serial, MPI-2, MPI-4), verify zero spurious velocity/face flux and binary64-consistent trapezoidal head defects under stratified, reversed, oblique, and zero gravity, plus opposite directional acceleration under pressure perturbations.
 - **Coupled Plumes, Thermal Contacts & Planar ALE:** Verify donor-replay mass/drift-momentum parity on counterflow and circulating plumes (including azimuthal seam crossings), symmetric $(-Q_f, +Q_f)$ Fourier heat pairing with grid/timestep refinement, analytic ideal-gas planar ALE piston pressure/temperature/work laws ($n c_v \Delta T = -p_1 \Delta V$), `BulkGas` pool conversion, and capillary Laplace-pressure / $-2\sigma A / 3$ complete-disappearance energy conservation.
 
+### Annular composite ALE
+
+`testLowMachAnnularComposite` uses the polygonal annular mesh factory,
+the native flow solver and the reacting controller. Run the discovered
+serial tests and `LowMachAnnularComposite_{2,4}procs`. The following
+checks exercise the component contracts together.
+
+- Compare polygon area with the inscribed outer polygon minus the
+  circumscribed inner polygon. Check both contiguous and topology-aware
+  layouts, including mitered transitions, and reject incomplete caps.
+- Check signed work and recovered pressure and temperature in a closed
+  liquid and dispersed-gas piston for all four sectional schemes. The
+  liquid volume remains fixed and both phases contribute to heat capacity.
+- On the vented mesh use two overlapping cube-root segments with a
+  lower-to-upper root ratio of 0.75. Seed two resolved kernels per
+  segment. Exercise nonzero Celata sample slip, molecular conduction,
+  viscous stress, a dissolved-film exchange on one geometry cell,
+  chronological half steps and escape through the complete upper cap.
+- Reconcile all ten transported moments against the initial stock and
+  signed cap packets. Verify the dissolved gain against the gas debit,
+  the two-phase energy and momentum balances, and a single credit to
+  the accepted receiver. Reject exhausted corrector budgets and
+  single-rank late failure without consuming an earlier valid trial.
+
+These are manufactured checks of the discretization and transactions.
+The material and film parameters do not establish physical validity for
+an application.
+
 ## Transactions, MPI, and Restart Oracles
 
 - **Collective Empty-Owner Execution:** Exercise serial, MPI-2, and MPI-4 (including ranks owning zero cells/faces) across transport, source stage, reporting, and collective failure fences without deadlock.

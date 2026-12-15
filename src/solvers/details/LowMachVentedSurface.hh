@@ -5,6 +5,8 @@
 
 #include "solvers/LowMachMixtureSolver.hh"
 #include "utils/CompensatedSum.hh"
+#include <algorithm>
+#include <cmath>
 
 namespace SimpleFluid::Reacting::vented_detail
 {
@@ -24,6 +26,17 @@ struct SIMPLEFLUID_SOLVERS_LOCAL Boundary
 
 SIMPLEFLUID_SOLVERS_LOCAL void validate_boundary(const Mesh& mesh, const Flow::Options& options,
     const Boundary& boundary, size_t axis, std::optional<Flow::Vector> acceleration);
+
+/** The compatible inner projection alone cannot authorize a vented height. */
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL inline bool satisfies_flow_gates(
+    const Flow::Options& controls, const Flow::Diagnostics& diagnostics)
+{
+    const auto& surface = diagnostics.vented_surface.value();
+    return std::abs(surface.volume_residual_m3) <= controls.volume_relative_tolerance * surface.mesh_volume_m3 &&
+           diagnostics.maximum_occupancy_error <= controls.volume_relative_tolerance &&
+           diagnostics.maximum_continuity_residual <=
+               controls.continuity_tolerance * std::max(1., surface.physical_continuity_scale);
+}
 
 /** Uniform mechanical gauge relative to ambient, extrapolated hydrostatically to the cap. */
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL double top_pressure_offset(const Mesh& mesh, const Boundary& boundary,
