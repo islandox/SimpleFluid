@@ -1,4 +1,4 @@
-/** Host thermal correction from frozen canonical Fourier contact conductances. */
+/** Host thermal correction from frozen canonical Fourier packets and implicit conductances. */
 #pragma once
 #include "equations/CollectiveValidation.hh"
 #include "solvers/BelosLinearSolver.hh"
@@ -67,6 +67,9 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void correct_block(const Flow::Mesh& mesh, doub
                 const auto& caloric = *stage->fourier_thermal;
                 for (const auto& face : stage->fourier_faces)
                 {
+                    // The recovered temperature already includes the complete signed packet. Freeze
+                    // the skew contribution for this correction and differentiate the positive
+                    // two-point component so the thermal block stays symmetric for CG.
                     const double weight = dt * face.conductance;
                     if (weight == 0)
                         continue;

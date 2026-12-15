@@ -91,6 +91,31 @@ feasible seed pressure.
 - **Accuracy Gates:** The system uses normalized RHS true-residual checks. Pressure Krylov solvers are subject to absolute physical residuals rather than arbitrary RHS-relative thresholds, ensuring that roundoff in tiny fluxes does not drive unnecessary iterations.
 - **Continuity Requirements:** Final flow acceptance is subject to nonlinear EOS occupancy and physical continuity residuals.
 
+## Composite molecular heat transport
+
+The canonical owner calls `MixtureFourierLaw` once per active interior
+contact. The supplied $G$ in W/K uses the center separation $|d|$. With
+the pressure decomposition above, $k_f=G|d|/|S|$ and the signed heat in J
+from the owner to its neighbor is
+
+$$
+Q_f=\Delta t\,k_f\left[a(T_P-T_N)
+-(S-a d)\cdot\frac{\nabla T_P+\nabla T_N}{2}\right].
+$$
+
+Each adjacent cell reconstructs its own least-squares contribution using
+only positive conducting contacts at the current geometry epoch. A zero
+contact insulates the pair. An absent phase cannot conduct or contribute
+a temperature sample. The owner combines both contributions and their
+signed temperature resolution bounds. Both cells book the same packet
+with opposite signs, including at partition cuts.
+
+The thermal corrector uses the positive conductance $k_f a$ for its
+implicit matrix. It freezes the gradient contribution during that solve.
+The next outer evaluation recomputes the full packet and must meet the
+same energy, temperature and signed gross-event gates. Prescribed species
+diffusion contacts remain separate from the molecular heat law.
+
 ## Physical Wall Momentum
 
 `Options::wall_momentum` selects the default `LegacyInviscidSlip` or
