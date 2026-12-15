@@ -2,9 +2,11 @@
  * @brief Native scalar assembly, solve and publication for low-Mach pressure.
  */
 #include "solvers/LowMachPressureDriver.hh"
+#include "FVM/CellOperators.hh"
 #include "equations/CollectiveValidation.hh"
 #include "equations/EquationValidation.hh"
 #include "solvers/BelosLinearSolver.hh"
+#include "solvers/details/AssembledPressureOperator.hh"
 #include "utils/CompensatedSum.hh"
 #include <Teuchos_Array.hpp>
 #include <Teuchos_CommHelpers.hpp>
@@ -12,16 +14,25 @@
 #include <array>
 #include <cmath>
 #include <limits>
+#include <map>
 #include <stdexcept>
 
 namespace SimpleFluid::Reacting
 {
 struct LowMachPressureDriver::Implementation
 {
+    using Pack = Equation::Pack;
+    using LO = Pack::local_ordinal_type;
+    using GO = Pack::global_ordinal_type;
+    using Matrix = Pack::matrix_type;
+
     SP<const Equation::Mesh> mesh;
     Equation::ScalarField correction;
     Equation::VectorField gradient;
     BelosLinearSolver<Equation::Pack> solver;
+
+    Teuchos::RCP<Matrix> corrected_matrix(const Equation& equation, const Equation::Closure& closed,
+        std::vector<double>& gauge_column, std::vector<double>& gauge_row) const;
 
     explicit Implementation(SP<const Equation::Mesh> grid)
         : mesh(EquationValidation::require_non_null_mesh(std::move(grid), "LowMachPressureDriver")),
@@ -29,6 +40,128 @@ struct LowMachPressureDriver::Implementation
     {
     }
 };
+
+// Factor the full pressure operator as a divergence of face responses times
+// the cached pressure/gradient reconstruction. The second-ring columns are
+// imported by the sparse product, so a rank cut does not lag either gradient.
+auto LowMachPressureDriver::Implementation::corrected_matrix(const Equation& equation, const Equation::Closure& closed,
+    std::vector<double>& gauge_column, std::vector<double>& gauge_row) const -> Teuchos::RCP<Matrix>
+{
+    using SimpleFluid::detail::pressure_reconstruction_matrix;
+    const auto cells = mesh->owned_cell_map();
+    const auto overlap = mesh->overlap_cell_map();
+    const auto nc = mesh->num_owned_cells();
+    Teuchos::RCP<const Pack::map_type> channels;
+    const auto& cache = equation.gradient_cache();
+    const auto reconstruction = closed.cell_gradient == Equation::CellPressureGradient::Interior
+                                    ? pressure_reconstruction_matrix<Pack, false>(*mesh, cache, {}, channels)
+                                    : pressure_reconstruction_matrix<Pack, true>(*mesh, cache, {}, channels);
+    Teuchos::RCP<Matrix> balance, matrix;
+    collective_detail::collective_local_validation(*mesh, "Composite material pressure response",
+        [&]
+        {
+            const auto lease = acquire_mesh_execution(*mesh);
+            Teuchos::Array<size_t> widths(nc);
+            for (size_t c = 0; c < nc; ++c)
+                widths[c] = 4 * (1 + mesh->faces(static_cast<LO>(c)).size());
+            balance = Teuchos::rcp(new Matrix(cells, widths()));
+            std::map<GO, double> row;
+            Teuchos::Array<GO> columns;
+            Teuchos::Array<double> values;
+            for (size_t c = 0; c < nc; ++c)
+            {
+                const auto cell = static_cast<LO>(c);
+                const auto gid = cells->getGlobalElement(cell);
+                row.clear();
+                row[4 * gid] = closed.eos_diagonal[c];
+                for (const auto face : mesh->faces(cell))
+                {
+                    const auto& law = closed.faces[face];
+                    if (law.owner < 0 || law.fraction == 0.)
+                        continue;
+                    const auto owner = 4 * overlap->getGlobalElement(law.owner);
+                    const auto neighbor = 4 * overlap->getGlobalElement(law.neighbor);
+                    const double sign = law.owner == cell ? 1. : -1.;
+                    row[owner] += sign * law.material_mobility();
+                    row[neighbor] -= sign * law.material_mobility();
+                    for (GO axis = 0; axis < 3; ++axis)
+                    {
+                        const double weight = -.5 * sign * law.fraction * law.gradient_mobility.component(axis);
+                        if (weight == 0.)
+                            continue;
+                        row[owner + 1 + axis] += weight;
+                        row[neighbor + 1 + axis] += weight;
+                    }
+                }
+                columns.clear();
+                values.clear();
+                for (const auto& [column, value] : row)
+                {
+                    if (!std::isfinite(value))
+                        throw std::invalid_argument("Nonfinite composite pressure response.");
+                    columns.push_back(column);
+                    values.push_back(value);
+                }
+                balance->insertGlobalValues(gid, columns(), values());
+            }
+        });
+    balance->fillComplete(channels, cells);
+    SimpleFluid::detail::multiply_pressure_factors<Pack>(*mesh, *balance, *reconstruction, matrix);
+
+    // The skew operator is nonsymmetric. The bordered solve needs both the
+    // column eliminated from the grounded rows and the original gauge row.
+    // A transpose apply recovers that row on the column owners, even when
+    // the gauge reaches cells outside the ordinary one-layer field halo.
+    const bool grounded = closed.vented || !closed.reactive;
+    if (closed.vented && closed.reactive)
+    {
+        Pack::vector_type unit(cells), row(cells);
+        unit.putScalar(0.);
+        if (cells->isNodeGlobalElement(closed.gauge))
+            unit.replaceGlobalValue(closed.gauge, 1.);
+        matrix->apply(unit, row, Teuchos::TRANS);
+        collective_detail::collective_local_validation(*mesh, "Composite vented gauge response",
+            [&]
+            {
+                const auto value = row.getLocalViewHost(Tpetra::Access::ReadOnly);
+                gauge_row.resize(nc);
+                gauge_column.assign(nc, 0.);
+                for (size_t c = 0; c < nc; ++c)
+                    gauge_row[c] = -value(c, 0);
+            });
+    }
+    collective_detail::collective_local_validation(*mesh, "Composite pressure coefficients and gauge",
+        [&]
+        {
+            const auto graph = matrix->getCrsGraph()->getLocalGraphHost();
+            const auto columns = matrix->getColMap();
+            const auto values = matrix->getLocalValuesHost(Tpetra::Access::ReadWrite);
+            for (size_t c = 0; c < nc; ++c)
+            {
+                const auto gid = cells->getGlobalElement(static_cast<LO>(c));
+                double diagonal = 0.;
+                for (size_t i = graph.row_map(c); i < graph.row_map(c + 1); ++i)
+                {
+                    const auto column = columns->getGlobalElement(graph.entries(i));
+                    if (!std::isfinite(values(i)))
+                        throw std::invalid_argument("Nonfinite corrected pressure coefficient.");
+                    if (grounded && gid == closed.gauge)
+                        values(i) = column == gid ? 1. : 0.;
+                    else if (grounded && column == closed.gauge)
+                    {
+                        if (closed.vented && closed.reactive)
+                            gauge_column[c] = -values(i);
+                        values(i) = 0.;
+                    }
+                    if (column == gid)
+                        diagonal = values(i);
+                }
+                if (!(diagonal > 0.))
+                    throw std::invalid_argument("Corrected pressure row lacks a positive diagonal.");
+            }
+        });
+    return matrix;
+}
 
 LowMachPressureDriver::LowMachPressureDriver(SP<const Equation::Mesh> mesh)
     : d(std::make_unique<Implementation>(std::move(mesh)))
@@ -76,49 +209,73 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
     const auto& comm = *map->getComm();
     const auto overlap = mesh.overlap_cell_map();
     const auto nc = mesh.num_owned_cells();
-    auto matrix = Teuchos::rcp(new Pack::matrix_type(map, 8));
+    Teuchos::RCP<Pack::matrix_type> matrix;
     auto rhs = Teuchos::rcp(new Pack::vector_type(map));
     const double volume_defect = closed.vented ? closed.residuals.global_compatibility_residual : 0.;
-    std::vector<double> gauge_coupling;
+    std::vector<double> gauge_coupling, gauge_row;
     int local_nonzero_source = 0;
     const auto gauged = [&](GO row) { return (closed.vented || !closed.reactive) && row == closed.gauge; };
-    collective_detail::collective_local_validation(mesh, "Low-Mach pressure row assembly",
+    if (closed.corrected)
+    {
+        if (options.backend == LinearSolverBackend::Cg || options.preconditioner == LinearPreconditioner::DIC ||
+            options.preconditioner == LinearPreconditioner::MueLuSymmetric)
+            throw std::invalid_argument("Composite skew pressure requires a nonsymmetric linear policy.");
+        matrix = d->corrected_matrix(equation, closed, gauge_coupling, gauge_row);
+    }
+    else
+    {
+        collective_detail::collective_local_validation(mesh, "Low-Mach pressure row assembly",
+            [&]
+            {
+                matrix = Teuchos::rcp(new Pack::matrix_type(map, 8));
+                std::vector<std::vector<GO>> columns(nc);
+                std::vector<std::vector<double>> entries(nc);
+                std::vector<double> diagonal(nc, 0.0);
+                if (closed.vented)
+                    gauge_coupling.resize(nc);
+                for (const auto& law : closed.faces)
+                {
+                    if (law.owner < 0)
+                        continue;
+                    const double coefficient = law.material_mobility();
+                    for (int side = 0; side < 2; ++side)
+                    {
+                        const LO cell = side == 0 ? law.owner : law.neighbor;
+                        const LO other = side == 0 ? law.neighbor : law.owner;
+                        if (static_cast<size_t>(cell) >= nc || gauged(map->getGlobalElement(cell)))
+                            continue;
+                        diagonal[cell] += coefficient;
+                        const GO column = overlap->getGlobalElement(other);
+                        if (!gauged(column))
+                        {
+                            columns[cell].push_back(column);
+                            entries[cell].push_back(-coefficient);
+                        }
+                        else if (closed.vented)
+                            gauge_coupling[cell] += coefficient;
+                    }
+                }
+                for (size_t c = 0; c < nc; ++c)
+                {
+                    const GO row = map->getGlobalElement(static_cast<LO>(c));
+                    const double coefficient = gauged(row) ? 1 : diagonal[c] + closed.eos_diagonal[c];
+                    if (!std::isfinite(coefficient) || coefficient <= 0)
+                        throw std::invalid_argument("Pressure row is not finitely representable and positive.");
+                    columns[c].push_back(row);
+                    entries[c].push_back(coefficient);
+                    matrix->insertGlobalValues(
+                        row, Teuchos::arrayViewFromVector(columns[c]), Teuchos::arrayViewFromVector(entries[c]));
+                }
+            });
+        matrix->fillComplete();
+    }
+    collective_detail::collective_local_validation(mesh, "Low-Mach pressure right-hand side",
         [&]
         {
-            std::vector<std::vector<GO>> columns(nc);
-            std::vector<std::vector<double>> entries(nc);
-            std::vector<double> diagonal(nc, 0.0);
-            if (closed.vented)
-                gauge_coupling.resize(nc);
-            for (const auto& law : closed.faces)
-            {
-                if (law.owner < 0)
-                    continue;
-                const double coefficient = law.material_mobility();
-                for (int side = 0; side < 2; ++side)
-                {
-                    const LO cell = side == 0 ? law.owner : law.neighbor;
-                    const LO other = side == 0 ? law.neighbor : law.owner;
-                    if (static_cast<size_t>(cell) >= nc || gauged(map->getGlobalElement(cell)))
-                        continue;
-                    diagonal[cell] += coefficient;
-                    const GO column = overlap->getGlobalElement(other);
-                    if (!gauged(column))
-                    {
-                        columns[cell].push_back(column);
-                        entries[cell].push_back(-coefficient);
-                    }
-                    else if (closed.vented)
-                        gauge_coupling[cell] += coefficient;
-                }
-            }
             auto rhs_values = rhs->getLocalViewHost(Tpetra::Access::OverwriteAll);
             for (size_t c = 0; c < nc; ++c)
             {
                 const GO row = map->getGlobalElement(static_cast<LO>(c));
-                const double coefficient = gauged(row) ? 1 : diagonal[c] + closed.eos_diagonal[c];
-                if (!std::isfinite(coefficient) || coefficient <= 0)
-                    throw std::invalid_argument("Pressure row is not finitely representable and positive.");
                 const double source = closed.vented
                                           ? std::fma(-volume_defect, closed.volume_weights[c], closed.continuity_rhs[c])
                                           : closed.continuity_rhs[c];
@@ -126,13 +283,8 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
                     throw std::invalid_argument("Pressure right-hand side is not finitely representable.");
                 local_nonzero_source |= source != 0.;
                 rhs_values(c, 0) = gauged(row) ? 0 : source;
-                columns[c].push_back(row);
-                entries[c].push_back(coefficient);
-                matrix->insertGlobalValues(
-                    row, Teuchos::arrayViewFromVector(columns[c]), Teuchos::arrayViewFromVector(entries[c]));
             }
         });
-    matrix->fillComplete();
     d->correction.owned_data().putScalar(0);
     d->solver.notify_operator_values_changed();
     // Use an L2 residual allowance of one eighth of the physical gate when the
@@ -195,8 +347,9 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
             sums[CapX] += closed.cap_weights[c] * x;
             sums[CapY] += closed.cap_weights[c] * y;
             sums[CapW] += closed.cap_weights[c] * w;
-            sums[LinkX] += gauge_coupling[c] * x;
-            sums[LinkY] += gauge_coupling[c] * y;
+            const double link = closed.corrected ? gauge_row[c] : gauge_coupling[c];
+            sums[LinkX] += link * x;
+            sums[LinkY] += link * y;
             sums[EosW] += closed.eos_diagonal[c] * w;
             if (gauge)
             {
