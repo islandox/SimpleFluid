@@ -34,7 +34,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void recover_drift(const Flow::Options& options, Flow:
     std::span<const eqmom_transport_detail::EqmomPlanarFaceGeometry> old_faces,
     const std::vector<std::vector<double>>& old_volumes, std::vector<std::vector<double>>& advected_volumes,
     Flow::Diagnostics& diagnostics, double& local_energy_transport,
-    std::optional<std::span<const unsigned char>> escape_faces = {});
+    const vented_detail::Boundary* vented = nullptr);
 
 SIMPLEFLUID_SOLVERS_LOCAL void reduce_projections(const Mesh& mesh,
     const std::vector<std::vector<detail::CompensatedSum<double>>>& local, std::vector<EqmomExpandedMoments>& global);

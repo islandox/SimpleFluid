@@ -11,13 +11,13 @@ It builds on Phase 1 ([low_mach_viscous_wall_ale.md](low_mach_viscous_wall_ale.m
 - Constant-area planar geometry (Cartesian X/Y/Z, orthogonal axial Z vessels, and [closed axial composites](low_mach_reacting_flow.md#composite-axial-geometry)) with a vented ambient-pressure moving upper free surface owned and iterated by `ReactingMixtureCoupler` (reusing `VesselVolumeMap`, `PlanarFreeSurfaceClosure`, and `PlanarFreeSurfaceModel`).
 - Liquid-impermeable, stress-free moving upper interface: carrier absolute flux at the top cap matches the certified swept rate $\phi_c^{\mathrm{abs}} = w_f$ (zero relative liquid/carrier outflow), tangential viscous traction vanishes on the cap, and side/bottom boundaries remain closed walls (`LegacyInviscidSlip` or Phase 1 `PhysicalViscousWalls`).
 - Coupled surface elevation $h$ and top-anchored absolute pressure closure: ambient pressure $p_h$ pins the physical top-cap pressure datum while elevation $h$ closes the global EOS volume balance $R_V(h) = \sum_c W_{\mathrm{EOS},c} - V_{\mathrm{mesh}}(h) = 0$ without shifting uniform $p_0$ to mask a wrong height.
-- One-way outward top-surface bubble escape across the complete named upper cap for bound capillary-free sectional EQMOM families using `KineticEuler` (sample slip or supplied drift) and `RealizableLinearSSPRK2` / `TvdMc` (supplied drift), with exact zero escape for zero or inward relative motion.
+- One-way outward top-surface bubble escape across the complete named upper cap for bound sectional EQMOM families using `KineticEuler` (sample slip or supplied drift) and `RealizableLinearSSPRK2` / `TvdMc` (supplied drift), with exact zero escape for zero or inward relative motion.
 - Complete extensive escape receipts (count, every active segment raw moment $M_0..M_4$, species moles, physical kg, signed internal energy, transported material volume, and physical + drift momentum), exact open-cap conservation ledgers, and single-credit vent receiver accounting on `commit`.
 - Full atomic `preview` / `commit` / rollback, multi-preview retention, and in-memory `Checkpoint` support across `LowMachMixtureSolver`, `PlanarALEMeshMotion`, `PlanarFreeSurfaceModel`, and the vent receiver ledger (including ranks with zero cap faces and empty cell owners).
 
 ### Explicitly Deferred (Gated Until Later Phases)
 
-- Capillary bubble escape (collectively rejected for any escaping sectional family with active surface tension until an explicit intact-bubble vs. surface-energy-collapse outlet energy convention is approved).
+- Bubble collapse at the surface and storage or disposal of interfacial surface energy.
 - `NativeImplicit` top-surface escape (collectively rejected in Phase 3; only `KineticEuler` and `RealizableLinearSSPRK2` / `TvdMc` with admitted drift are enabled for cap escape).
 - Closed finite pressurized headspace (non-ambient headspace pressure EOS) and general carrier inflow/outflow pressure outlets.
 - `ThermalStepParticipant` / `VesselThermal` exterior wall heat coupling (Phase 4).
@@ -37,11 +37,11 @@ It builds on Phase 1 ([low_mach_viscous_wall_ale.md](low_mach_viscous_wall_ale.m
   - The `WallVelocityCondition::MovingFreeSurfaceCap` patch uses the certified sweep for its normal velocity $u_{w,n} = w_f / A_f^{\mathrm{trial}}$ and imposes zero tangential viscous traction.
   - Under `PhysicalViscousWalls`, side and bottom walls remain closed (`NoSlip` or `Slip`) while the complete upper cap uses the stress-free moving surface condition. Under `LegacyInviscidSlip`, all boundaries retain zero viscous shear and $\phi_c^{\mathrm{abs}} = w_f$ on the moving cap.
 - `ReactingMixtureOptions::vented_surface` binds the opt-in `MixtureVentedSurfaceOptions` and is mutually exclusive with prescribed `planar_motion`. The options supply the solver's mutable `mesh`, planar `motion` options, complete `top_boundary`, and positive `ambient_pressure` in Pa. `vessel` declares the constant cross section and its allowed elevation interval. `coupling` and the level tolerances govern convergence within `maximum_height_iterations`.
-- `MixtureVentedSurfaceOptions::escape_eqmom` enables all bound sectional families after verifying capillary-free transport with an admitted drift configuration. The optional MPI-free `validate_preview` hook sees the converged height and receiver candidate before any accepted update, and may reject it collectively.
+- `MixtureVentedSurfaceOptions::escape_eqmom` enables all bound sectional families with an admitted drift configuration. The default `EqmomEscapePolicy::CapillaryFree` requires zero surface tension on every escaping family. The optional MPI-free `validate_preview` hook sees the converged height and receiver candidate before any accepted update, and may reject it collectively.
 - With `LegacyInviscidSlip`, axial `KineticEuler` escape supports native full-ring cylindrical geometry with azimuthal periodicity and a complete axial cap.
 - **Collective preflight validation** (all ranks, including ranks with zero cap faces or zero owned cells):
   - Reject partial, misnamed, missing, or non-positive-axis-facing top caps via complete-cap geometry validation (`select_escape_cap` semantics: every owned exterior face matching the cap plane must belong to `top_boundary`, and globally at least one cap face must exist).
-  - Reject capillary-bound escaping families, `NativeImplicit` escaping families, non-constant-area or unsupported mesh families, invalid ambient pressure $p_h \le 0$, or conflicting prescribed `planar_motion` + vented surface options before mutating any state.
+  - Reject active surface tension without an intact kinetic outlet, `NativeImplicit` escaping families, non-constant-area or unsupported mesh families, invalid ambient pressure $p_h \le 0$, or conflicting prescribed `planar_motion` + vented surface options before mutating any state.
 
 For a composite vessel, use the factory's polygonal `cross_section_area`
 in the vessel map. The complete outward upper cap must share one boundary
@@ -115,6 +115,32 @@ new elevation starts from the original accepted state.
 
 ## 4. Top-Surface Bubble Escape and Conservation Ledgers
 
+### Intact bubbles with internal Laplace pressure
+
+Set `MixtureVentedSurfaceOptions::escape_eqmom = true` and select
+`eqmom_escape_policy = EqmomEscapePolicy::IntactBubbles`. Bind the physical
+surface-tension law and its temperature derivative in
+`LowMachMixtureSolver::Options::eqmom_surface_tension_laws`. With
+`KineticEuler`, each donor sample uses the stable gas EOS root
+
+$$
+p_b=p_l+2\sigma(T)/r,\qquad V_b=4\pi r^3/3=m/\rho_g(T,p_b).
+$$
+
+The phase stores the carrier pressure $p_l$. The slip law receives $p_b$,
+$r$, $V_b$, the signed gas energy $m e_g(T,p_b)$ and the recovered gas
+fraction. Occupied continuous supports and unbounded tails retain the
+same domain and branch requirements as closed transport. A certificate
+cannot make an out-of-domain represented sample admissible.
+
+An escaping sample carries those gas properties with its count, species,
+moments and physical momentum including drift. It stays intact. No
+disappearance event, heat credit to liquid or stored $\sigma A$ enters
+the escape operation. The pressure-work reference is the carrier on the
+retained inventory and the ambient datum for exported enthalpy. The
+controller includes the outlet policy in collective agreement and the
+v14 configuration. The default retains its original archive identity.
+
 ### Outward-Only Escape Extraction
 
 - Reuse `LowMachEqmomKineticTransport.cc` and `LowMachEqmomLinearTransport.cc` with `EqmomPlanarContext::escape_faces` set to the certified upper-cap face mask (validated via complete-cap checks).
@@ -174,7 +200,7 @@ CTest discovers the serial cases individually. `LowMachVentedSurfaceEscape_2proc
    - Active source + escape test: bubble birth/film in liquid feeding upward escape through the moving vented free surface, closing all open-cap conservation ledgers (including with Phase 1 `PhysicalViscousWalls` on sides/bottom and stress-free moving top cap).
    - Full-ring axial kinetic escape (serial and MPI-2/4): independent directional packets on axial interior and cap faces, zero axial-slip transport across the azimuthal seam, and conserved receiver credit.
 4. **Collective Geometry & Capability Rejections (Serial & MPI-2/4)**:
-   - Partial cap, misnamed cap, wrong-orientation cap, capillary-bound escaping family, `NativeImplicit` escaping family, and conflicting prescribed+vented motion all reject collectively without mutating accepted state.
+   - Partial cap, misnamed cap, wrong-orientation cap, active tension under the default outlet, `NativeImplicit` escaping family, and conflicting prescribed+vented motion all reject collectively without mutating accepted state.
 5. **MPI-4 Split-Cap, Zero-Cap-Face Rank, Empty-Owner, & Late-Failure Rollback Oracle**:
    - 4-rank decomposition splitting the upper cap across multiple ranks while at least one rank owns zero cap faces (and one rank is an empty cell owner where feasible, or separate 4-rank empty-owner case).
    - Retain two previews, inject a rank-local failure after receiver preview on the second trial, verify collective rollback restores accepted height, `PlanarFreeSurfaceModel` state, vent receiver inventory, absolute flux, and flow state identically, and verify committing the first preview or retrying matches an uninterrupted control run.
