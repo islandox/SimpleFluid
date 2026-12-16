@@ -1032,19 +1032,22 @@ TEST_F(LowMachEqmomNativeLoop, PrescribedPlanarPhysicalWallsCloseCapillaryMoment
 
 TEST_F(LowMachEqmomNativeLoop, BetaReductionIsOptInAndSeparatelyAuditsProjection)
 {
-    constexpr double first_cut = 2. + 0x1p-8, second_cut = first_cut + 0x1p-6, scale = .0625;
-    auto first = beta(0., 1.);
+    constexpr double upper = 1. + 0x1p-16, first_cut = 3. + 0x1p-17, second_cut = 3. + 7 * 0x1p-19;
+    constexpr double scale = .0625;
+    auto first = beta(1., upper);
     first.coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
-    const std::vector<EqmomSegmentSpec> segments{first, beta(1., 2., 1, 1), beta(2., first_cut, 1, 2),
-        beta(first_cut, second_cut, 1, 3), beta(second_cut, second_cut + 1., 1, 4),
-        {second_cut + 1., infinity, EqmomKernelKind::ShiftedGamma, 1, 4, 5}};
+    const std::vector<EqmomSegmentSpec> segments{first, beta(upper, 3. - 0x1p-17, 1, 1),
+        beta(3. - 0x1p-17, first_cut, 1, 2), beta(first_cut, second_cut, 1, 3),
+        beta(second_cut, second_cut + 0x1p-16, 1, 4),
+        {second_cut + 0x1p-16, infinity, EqmomKernelKind::ShiftedGamma, 1, 4, 5}};
     const auto seed = [](Vector)
     {
         Seed stock{.liquid_moles = .5, .dissolved_moles = .25};
-        // A characteristic shift by -2 kg combines these individually resolved atoms into one cubic bin.
-        for (const auto& [number, x] :
-            {std::pair{.8125, 0x1p-8}, std::pair{.140625, 13. / 64.}, std::pair{.046875, 63. / 64.}})
-            stock.bubbles.push_back({number * scale, 2. + x * x * x});
+        // Keep the atom at 1 kg stationary. Shifting the next two by -2 kg
+        // makes the computed interior pins round back onto the lower kg cut.
+        for (const auto& [number, mass] : {std::pair{13. / 16., 1.}, std::pair{5. / 32., 3. + 3 * 0x1p-18},
+                 std::pair{1. / 32., 3. + 0x1p-16 - 0x1p-45}})
+            stock.bubbles.push_back({number * scale, mass});
         stock.bubbles.push_back({scale, 4.});
         return stock;
     };
@@ -1066,8 +1069,8 @@ TEST_F(LowMachEqmomNativeLoop, BetaReductionIsOptInAndSeparatelyAuditsProjection
             [](const MixtureEqmomContext& ctx)
             {
                 EqmomEventBatch batch;
-                batch.growth.emplace().rate = [](double, std::uint32_t tag, double t)
-                { return tag < 5 && t < .5 * dt ? -4. / dt : 0.; };
+                batch.growth.emplace().rate = [](double mass, std::uint32_t tag, double t)
+                { return mass > 1. && tag < 5 && t < .5 * dt ? -4. / dt : 0.; };
                 batch.growth->time_breaks_s = {ctx.accepted_time + .5 * dt};
                 return batch;
             });
@@ -1089,16 +1092,26 @@ TEST_F(LowMachEqmomNativeLoop, BetaReductionIsOptInAndSeparatelyAuditsProjection
             EXPECT_FALSE(receipt.replay.back()->beta_reduction);
             EXPECT_EQ(
                 receipt.replay.front()->successor_moments.moments, receipt.replay.back()->predecessor_moments.moments);
-            const auto physical = receipt.replay.front()->beta_reduction->physical_successor.segment(*p.family, 0);
+            const auto& original = receipt.replay.front()->beta_reduction->physical_successor;
+            const auto physical = original.segment(*p.family, 0);
+            for (std::size_t r = 1; r < p.family->segments().size(); ++r)
+                EXPECT_TRUE(std::ranges::equal(
+                    original.segment(*p.family, r), receipt.replay.front()->successor_moments.segment(*p.family, r)));
             const auto reduced = receipt.replay.front()->successor_moments.segment(*p.family, 0);
             EXPECT_EQ(reduced[0], physical[0]);
             EXPECT_EQ(reduced[1], physical[1]);
-            relative(reduced[3], physical[3], physical[0], 3e-12); // Native kg is order three in this cubic bin.
-            EXPECT_GT(std::abs(reduced[2] - physical[2]), .001 * scale);
+            EXPECT_EQ(invert_eqmom_segment(*p.family, 0, physical).status, EqmomInversionStatus::NoAdmissibleWidth);
+            // For this shifted cubic segment, 3b ΔM2 + a ΔM3 vanishes.
+            const double a = p.family->segment_coordinate_width(0);
+            relative(3 * (reduced[2] - physical[2]) + a * (reduced[3] - physical[3]), 0., 3 * physical[2],
+                512 * std::numeric_limits<double>::epsilon());
+            EXPECT_GT(std::abs(reduced[2] - physical[2]), 1e-8 * scale);
+            EXPECT_GT(std::abs(reduced[3] - physical[3]), .001 * scale);
             EXPECT_GT(std::abs(reduced[4] - physical[4]), .001 * scale);
             const auto& cell = trial.state().cells[c];
             relative(*cell.phase_numbers[bubble_phase], 2 * scale);
-            relative(cell.phases[bubble_phase].moles[1], accepted.cells[c].phases[bubble_phase].moles[1] - 2 * scale);
+            relative(cell.phases[bubble_phase].moles[1],
+                accepted.cells[c].phases[bubble_phase].moles[1] - 2 * (3. / 16.) * scale);
             EXPECT_EQ(
                 invert_eqmom_moments(*p.family, moments(p, cell)).segments[0].status, EqmomInversionStatus::OneKernel);
             for (std::size_t k = 0; k < physical.size(); ++k)
