@@ -611,6 +611,77 @@ TEST_F(LowMachVentedSurfaceEscape, IntactGasVolumeHeatingUsesRetainedBubblesAtTh
     check_open_budget(before, inventory(v, trial.state()), d, &d.flow.eqmom_escape.at(vapor).value());
 }
 
+TEST_F(LowMachVentedSurfaceEscape, IntactSuppliedDriftExportsOnlyOutwardGasInBothRungeKuttaStages)
+{
+    using coupled_restart_test::canonical_v14_body;
+    for (const auto scheme : {Scheme::KineticEuler, Scheme::RealizableLinearSSPRK2, Scheme::TvdMc})
+        for (const double drift : {-speed, 0., speed})
+        {
+            SCOPED_TRACE(testing::Message() << "scheme=" << static_cast<int>(scheme) << " drift=" << drift);
+            const Configuration config{.expansion = 1. / 64.,
+                .compressibility = 1. / 128.,
+                .slip = drift,
+                .supplied_drift = true,
+                .capillary = true,
+                .scheme = scheme};
+            Vessel v({0., 1., 2.}, {0., 1., 2.}, true, config);
+            seed_intact(v);
+            v.initialize();
+            constexpr double heat = -.5;
+            Coupler controller(v.flow, v.reacting(intact_surface(v), heat));
+            const auto before = inventory(v, v.flow->state());
+            const auto trial = controller.preview(dt);
+            check_surface(v, trial);
+            const auto& d = trial.diagnostics();
+            const auto& out = d.flow.eqmom_escape.at(vapor).value();
+            const auto level = d.vented_surface->geometry_elevation;
+            EXPECT_LT(level, v.height);
+            // The lower donor is vacant. Each cap row starts at unit height and sees only
+            // the prescribed axial slip relative to the contracting, liquid-tight surface.
+            const double first = dt * std::max(0., drift), second = first * (1. - first) * v.height / level;
+            const double fraction = scheme == Scheme::KineticEuler ? first : .5 * (first + second);
+            double volume = 0., energy = 0.;
+            for (size_t bin = 0; bin < bubble_counts.size(); ++bin)
+            {
+                const auto b = bubble_point(mean_masses[bin], initial_temperature, ambient);
+                const double n = v.area * fraction * bubble_counts[bin];
+                volume += n * b.volume;
+                energy += n * b.energy;
+                const auto raw = out.moments.segment(*v.family, bin);
+                for (size_t k = 0; k < raw.size(); ++k)
+                    near(raw[k], std::ldexp(n, -static_cast<int>(k)), n);
+            }
+            const double mass = v.area * fraction * seeded_kg;
+            near(out.count, v.area * fraction * seeded_count, mass);
+            near(out.mass_kg, mass, mass);
+            near(out.internal_energy_J, energy, energy);
+            near(out.material_volume_m3, volume, volume);
+            near(out.boundary_pressure_work_J, ambient * volume, ambient * volume);
+            near(out.exported_enthalpy_J, energy + ambient * volume, ambient * volume);
+            near(out.physical_momentum, {0., 0., drift * mass}, drift * mass);
+            near(out.drift_momentum, {0., 0., drift * mass}, drift * mass);
+            check_open_budget(before, inventory(v, trial.state()), d, &out);
+            controller.commit(trial);
+            const auto& received = controller.diagnostics().vented_surface->receiver.at(vapor).value();
+            EXPECT_EQ(received.material_volume_m3, out.material_volume_m3);
+            EXPECT_EQ(received.internal_energy_J, out.internal_energy_J);
+            EXPECT_EQ(received.physical_momentum, out.physical_momentum);
+            if (drift > 0. && scheme != Scheme::KineticEuler)
+            {
+                const auto image = controller.serialize_coupled_restart();
+                Vessel fresh({0., 1., 2.}, {0., 1., 2.}, true, config);
+                seed_intact(fresh);
+                fresh.initialize();
+                Coupler resumed(fresh.flow, fresh.reacting(intact_surface(fresh), heat));
+                resumed.restore_coupled_restart(image);
+                (void) resumed.advance(dt);
+                (void) controller.advance(dt);
+                EXPECT_EQ(canonical_v14_body(resumed.serialize_coupled_restart()),
+                    canonical_v14_body(controller.serialize_coupled_restart()));
+            }
+        }
+}
+
 TEST_F(LowMachVentedSurfaceEscape, IntactOutletRequiresExplicitAndUniformSelection)
 {
     Vessel v({0., 1.}, {0., 1.}, false, {.capillary = true, .scheme = Scheme::KineticEuler});
