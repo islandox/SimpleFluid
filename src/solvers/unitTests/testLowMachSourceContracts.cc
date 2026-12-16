@@ -15,6 +15,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <stdexcept>
 
 namespace
 {
@@ -196,6 +197,54 @@ TEST(LowMachSourceContractsTest, FailedLaterProviderDoesNotInvalidateRetainedTri
     EXPECT_EQ(evaluations, before);
     EXPECT_NO_THROW(fixture.flow->restore(saved));
     EXPECT_EQ(evaluations, before);
+}
+
+TEST(LowMachSourceContractsTest, ThrowingPreviewOptionCopyRejectsCollectivelyBeforeProviderAndKeepsRetainedTrial)
+{
+    struct Viscosity
+    {
+        bool& reject;
+        explicit Viscosity(bool& reject) : reject(reject) {}
+        Viscosity(const Viscosity& other) : reject(other.reject)
+        {
+            if (reject)
+                throw std::runtime_error("Injected viscosity copy failure");
+        }
+        double operator()(std::span<const R::PhaseThermalState>, std::span<const double>) const { return 1.e-3; }
+    };
+
+    bool reject = false;
+    Fixture fixture(1);
+    const auto comm = fixture.mesh->owned_cell_map()->getComm();
+    auto options = fixture.flow->options();
+    options.mixture_dynamic_viscosity = Viscosity(reject);
+    Flow flow(fixture.mesh, {fixture.gas}, options);
+    flow.initialize(fixture.flow->state());
+    const auto revision = flow.state().revision;
+    int evaluations = 0;
+    const auto provider = std::make_shared<const Flow::SourceStageProvider>(Flow::SourceStageProvider{"copy-guard", 1,
+        fixture.schema->fingerprint(), [&](const Flow::SourceStageContext& context)
+        {
+            ++evaluations;
+            return Flow::SourceStageResult{std::vector<Flow::CellSources>(context.transport.cells.size()), {}};
+        }});
+    const auto retained = flow.preview_with_sources(.01, provider);
+    const int calls = evaluations;
+    EXPECT_GT(calls, 0);
+    const int empty_rank = fixture.mesh->num_owned_cells() ? -1 : comm->getRank();
+    int failing_rank = -1;
+    Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, 1, &empty_rank, &failing_rank);
+    if (comm->getSize() > 1)
+        EXPECT_GE(failing_rank, 0);
+    reject = comm->getRank() == std::max(0, failing_rank);
+    EXPECT_THROW((void) flow.preview_with_sources(.01, provider), std::exception);
+    EXPECT_EQ(evaluations, calls);
+    EXPECT_EQ(flow.state().revision, revision);
+    reject = false;
+    const auto retry = flow.preview_with_sources(.01, provider);
+    EXPECT_EQ(retry.transport_snapshot().cells, retained.transport_snapshot().cells);
+    EXPECT_NO_THROW(flow.commit(retained));
+    EXPECT_EQ(flow.state().revision, revision + 1);
 }
 
 TEST(LowMachSourceContractsTest, PhasePropertyFailureIsFencedBeforeHaloExchangeIncludingEmptyOwners)
