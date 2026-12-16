@@ -8,6 +8,7 @@
 #include "MoM/unitTests/EqmomCoordinateFixtures.hh"
 #include "utils/CompensatedSum.hh"
 
+#include <boost/math/special_functions/beta.hpp>
 #include <boost/multiprecision/cpp_int.hpp>
 #include <gtest/gtest.h>
 
@@ -15,6 +16,7 @@
 #include <array>
 #include <cmath>
 #include <cstdint>
+#include <iomanip>
 #include <limits>
 #include <memory>
 #include <numbers>
@@ -1293,6 +1295,290 @@ TEST(EqmomCenteredInversionTest, RecoversCubicBetaWithoutAnOuterPhantom)
             expect_relative(fit.components[k].local_mean, base.components[k].local_mean, 1e-3);
         }
     }
+}
+
+TEST(EqmomCenteredInversionTest, ClampedBranchesMeetContinuouslyAndReflectExactly)
+{
+    const auto schema =
+        conditioning_schema(Kernel::Beta, EqmomCoordinateKind::CubeRootPhysicalMass, 0., 2, centered_versions);
+    // Dyadic raw data straddle b2=L at the selected width. The binomial
+    // reflection is exact for both blocks, so it also straddles b2=U.
+    constexpr double p = .25, q = .078125, r = 0x1.d3b17cp-6;
+    const auto pair = [&](double fourth)
+    {
+        const std::array left{1., p, q, r, fourth};
+        const std::array right{1., 1 - p, 1 - 2 * p + q, 1 - 3 * p + 3 * q - r, 1 - 4 * p + 6 * q - 4 * r + fourth};
+        return std::array{invert_eqmom_segment(schema, 0, left), invert_eqmom_segment(schema, 0, right)};
+    };
+    const auto center = pair(0x1.845b33c5f5p-7);
+    const auto edge = pair(0x1.845b33c5ff8p-7);
+    for (std::size_t side : {0u, 1u})
+    {
+        ASSERT_EQ(center[side].status, Status::ThreeKernels);
+        ASSERT_EQ(edge[side].status, Status::ThreeKernels);
+        expect_certificate(center[side], 5);
+        expect_certificate(edge[side], 5);
+        for (std::size_t k = 0; k < 3; ++k)
+        {
+            const auto& a = center[side].components[k];
+            const auto& b = edge[side].components[k];
+            expect_relative(a.width, b.width, 5e-10);
+            expect_relative(a.local_mean, b.local_mean, 5e-10);
+            expect_relative(a.weight, b.weight, 5e-10);
+        }
+    }
+    EXPECT_EQ(center[0].components[1].local_mean, p);
+    EXPECT_EQ(center[1].components[1].local_mean, 1 - p);
+    EXPECT_GT(center[0].components[0].local_mean, 2 * center[0].components[0].width);
+    EXPECT_LT(center[1].components[2].local_mean, 1 - 2 * center[1].components[2].width);
+    EXPECT_EQ(edge[0].components[0].local_mean, 2 * edge[0].components[0].width);
+    EXPECT_EQ(edge[1].components[2].local_mean, 1 - 2 * edge[1].components[2].width);
+    EXPECT_GT(edge[0].components[1].local_mean, p);
+    EXPECT_LT(edge[1].components[1].local_mean, 1 - p);
+    for (std::size_t k = 0; k < 3; ++k)
+    {
+        const auto& left = edge[0].components[k];
+        const auto& right = edge[1].components[2 - k];
+        EXPECT_EQ(right.width, left.width);
+        EXPECT_EQ(right.weight, left.weight);
+        EXPECT_EQ(right.local_mean, 1 - left.local_mean);
+    }
+}
+
+TEST(EqmomCenteredInversionTest, WidthStopsAtFirstDipOfJointSupportPolynomial)
+{
+    const auto schema =
+        conditioning_schema(Kernel::Beta, EqmomCoordinateKind::CubeRootPhysicalMass, 0., 2, centered_versions);
+    // The gap becomes negative and then recovers. A search looking only
+    // at u=0, 1/2 and 1 misses the active constraint before the L exit.
+    ExactBlock moments{};
+    for (const auto [weight, x] :
+        {std::pair{.8125, 0x1p-8}, std::pair{.140625, 13. / 64.}, std::pair{.046875, 63. / 64.}})
+    {
+        const auto atom = exact_kernel(Kernel::Beta, weight, x, 0.);
+        for (std::size_t k = 0; k < moments.size(); ++k)
+            moments[k] += atom[k];
+    }
+    // Independent raw-basis inversion of the Beta rising factorials.
+    // Form the localizer in (1,X) using (X-m)(1-m-X)=X-X²-m(1-m).
+    const auto gap = [&](Rational s) -> Rational
+    {
+        const Rational p = moments[1];
+        const Rational q = (1 + s) * moments[2] - s * p;
+        const Rational r = (1 + s) * (1 + 2 * s) * moments[3] - 3 * s * q - 2 * s * s * p;
+        const Rational f =
+            (1 + s) * (1 + 2 * s) * (1 + 3 * s) * moments[4] - 6 * s * r - 11 * s * s * q - 6 * s * s * s * p;
+        const Rational offset = 2 * s * (1 - 2 * s);
+        const Rational off = q - r - offset * p;
+        return (p - q - offset) * (r - f - offset * q) - off * off;
+    };
+    const Rational limit = (moments[2] - moments[1] * moments[1]) / (moments[1] - moments[2]);
+    EXPECT_GT(gap(0), 0);
+    EXPECT_LT(gap(limit / 200), 0);
+    EXPECT_GT(gap(limit / 2), 0);
+    EXPECT_GT(gap(limit), 0);
+    constexpr double lo = .00427703131558, hi = .00427703131559;
+    ASSERT_GT(gap(lo), 0);
+    ASSERT_LT(gap(hi), 0);
+    const auto fit = invert_eqmom_segment(schema, 0, rounded_block(moments));
+    ASSERT_EQ(fit.status, Status::ThreeKernels);
+    expect_certificate(fit, 5);
+    EXPECT_GT(2 * fit.components[0].width, lo);
+    EXPECT_LT(2 * fit.components[0].width, hi);
+}
+
+TEST(EqmomCenteredInversionTest, AtomicPinMustResolveAboveThePhysicalCut)
+{
+    auto spec = beta(1., 1. + 0x1p-16, 2, 4);
+    spec.coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
+    const auto schema = family({spec}, 1., Lower::ClosedPhysicalMinimum, centered_versions);
+    // The positive-width pins round onto the lower kg cut. With the larger
+    // upper clearance, halving the atomic margin finds a distinct kg node.
+    const auto fit = [&](double clearance)
+    {
+        ExactBlock raw{};
+        for (const auto [weight, x] :
+            {std::pair{13. / 16., 0.}, std::pair{5. / 32., .75}, std::pair{1. / 32., 1. - clearance}})
+        {
+            const auto atom = exact_kernel(Kernel::Beta, weight, x, 0.);
+            for (std::size_t k = 0; k < raw.size(); ++k)
+                raw[k] += atom[k];
+        }
+        return invert_eqmom_segment(schema, 0, rounded_block(raw));
+    };
+    EXPECT_EQ(fit(0x1p-30).status, Status::NoAdmissibleWidth);
+    const auto atomic = fit(3 * 0x1p-30);
+    ASSERT_EQ(atomic.status, Status::ThreeKernels);
+    expect_certificate(atomic, 5);
+    for (const auto& node : atomic.components)
+    {
+        EXPECT_EQ(node.width, 0.);
+        EXPECT_GT(node.weight, 0.);
+        EXPECT_GT(node.physical_mean_kg, spec.lower_mass_kg);
+        EXPECT_LT(node.physical_mean_kg, spec.upper_mass_kg);
+    }
+}
+
+void check_annular_overlap_witness(const std::array<double, 10>& raw, double gas_moles)
+{
+    // The captured source fixture has the same cuts, cubic coordinates, and H2
+    // molar mass. Move the Gamma lower cut to its Step 12 overlap edge.
+    const auto base = eqmom_test::annular_source_schema();
+    const auto catalog = std::make_shared<const SpeciesCatalog>(base.catalog());
+    const EqmomPopulationSchema schema{catalog, catalog->fingerprint(), base.population(), PhaseBinding{},
+        base.mass_scale_kg(), {{7, 1.}}, make_eqmom_overlapping_segments(base.segments()[0], base.segments()[1]),
+        base.lower_boundary_policy(), base.upper_boundary_policy(), centered_versions};
+    const std::array stock{gas_moles};
+    const double number = raw[0];
+    const EqmomExpandedMoments expanded{{raw.begin(), raw.end()}};
+    const auto compact = eqmom_pack_moments(schema, number, stock, expanded);
+    const auto recovered = eqmom_unpack_moments(schema, number, stock, compact);
+    EXPECT_EQ(eqmom_pack_moments(schema, number, stock, recovered), compact);
+    expect_block(recovered.moments, expanded.moments);
+    EXPECT_EQ(invert_eqmom_segment(schema, 0, expanded.segment(schema, 0)).status, Status::ThreeKernels);
+
+    const auto inversion = invert_eqmom_moments(schema, recovered);
+    const auto& fit = inversion.segments[0];
+    ASSERT_EQ(fit.status, Status::ThreeKernels);
+    ASSERT_EQ(fit.active_components, 3u);
+    ASSERT_TRUE(inversion.valid());
+    const auto block = recovered.segment(schema, 0);
+    expect_certificate(fit, block.size());
+    const auto& components = fit.components;
+    const double sigma = components[0].width;
+    ASSERT_GT(sigma, 0.);
+    expect_relative(components[0].local_mean / sigma, 2., 16 * epsilon);
+    EXPECT_LT(components[0].local_mean, components[1].local_mean);
+    EXPECT_LT(components[1].local_mean, components[2].local_mean);
+    EXPECT_LT(components[2].local_mean - components[0].local_mean, .016); // PRE phantom span was 0.8685.
+
+    // Freeze the local coordinate inferred from the original PRE CDF and
+    // first-half count balance (~217481 dissolved bubbles).
+    constexpr double dissolution_cut = 8.86194073035341e-6;
+    const double overlap_edge = eqmom_coordinate_detail::EqmomSegmentCoordinate{schema, 0}.physical_mass_kg_to_local(
+        schema.segments()[1].lower_mass_kg);
+    using Binary64 = boost::math::policies::policy<boost::math::policies::promote_double<false>>;
+    ExactBlock primary{};
+    Sum dissolution_count, overlap_count;
+    std::ostringstream nodes, weights, alphas;
+    nodes << std::setprecision(17);
+    weights << std::setprecision(17);
+    alphas << std::setprecision(17);
+    for (const auto& component : components)
+    {
+        EXPECT_GT(component.weight, 0.);
+        EXPECT_EQ(component.width, sigma);
+        const double x = component.local_mean, alpha = x / sigma, beta_shape = (1 - x) / sigma;
+        EXPECT_GE(alpha, 2.);
+        EXPECT_GE(beta_shape, 2.);
+        const auto moments = exact_kernel(Kernel::Beta, component.weight, x, sigma);
+        for (std::size_t k = 0; k < block.size(); ++k)
+            primary[k] += moments[k];
+        dissolution_count += component.weight * boost::math::ibeta(alpha, beta_shape, dissolution_cut, Binary64{});
+        overlap_count += component.weight * boost::math::ibetac(alpha, beta_shape, overlap_edge, Binary64{});
+        nodes << x << ' ';
+        weights << component.weight << ' ';
+        alphas << alpha << ' ';
+    }
+    expect_block(rounded_block(primary), block, 512 * epsilon);
+    EXPECT_EQ(overlap_count.value(), 0.);
+
+    const auto rule = build_eqmom_quadrature(schema, recovered, inversion);
+    ASSERT_EQ(rule.segment(0).size(), 12u);
+    Sum mass_squared;
+    for (const auto& point : rule.segment(0))
+    {
+        EXPECT_LT(point.physical_mass_kg, schema.segments()[1].lower_mass_kg);
+        mass_squared += point.weight * point.physical_mass_kg * point.physical_mass_kg;
+    }
+    // Four Gaussian points per component integrate squared cubic mass exactly
+    // in exact arithmetic. A separate clamped Radau calculation predicts about
+    // 2.1e6 bubbles at the fixed cut and S_m^2 about 2.3e-30 kg^2 for the Beta block.
+    EXPECT_GT(dissolution_count.value(), 1.9e6);
+    EXPECT_LT(dissolution_count.value(), 2.4e6);
+    EXPECT_GT(mass_squared.value(), 2.0e-30);
+    EXPECT_LT(mass_squared.value(), 2.6e-30);
+
+    const auto record = [](const char* key, double value)
+    {
+        std::ostringstream stream;
+        stream << std::setprecision(17) << value;
+        ::testing::Test::RecordProperty(key, stream.str());
+    };
+    ::testing::Test::RecordProperty("local_nodes", nodes.str());
+    ::testing::Test::RecordProperty("weights", weights.str());
+    ::testing::Test::RecordProperty("alpha", alphas.str());
+    record("max_raw_error", std::ranges::max(fit.relative_moment_errors));
+    record("kg_error", fit.relative_mass_error);
+    record("sigma", sigma);
+    record("overlap_count", overlap_count.value());
+    record("fixed_cut_dissolution_count", dissolution_count.value());
+    record("S_m_squared_kg2", mass_squared.value());
+}
+
+TEST(EqmomCenteredInversionTest, Step12OverlapPredecessorHasNoPhantom)
+{
+    // PRE and MOLES for node 5440 in the Step 12 witness at source depth 12.
+    check_annular_overlap_witness({29082496710.468906, 61130274.811882138, 183459.45887683806, 715.9496986588922,
+                                      4.0482375977818776, 0, 0, 0, 0, 0},
+        4.854200586840432e-08);
+}
+
+TEST(EqmomCenteredInversionTest, Step12OverlapFirstHalfHasNoPhantom)
+{
+    // The physical post-film block before Beta reduction, after native mass recovery.
+    check_annular_overlap_witness({29096038553.461323, 61134356.854991592, 183526.09203465356, 716.35904041733625,
+                                      4.0506687014542297, 6.7458152290380645e-07, 2.2559250316017746e-05,
+                                      0.00075947325317586318, 0.025734156171401817, 0.87747400597704395},
+        4.856005810236164e-08);
+}
+
+TEST(EqmomCenteredInversionTest, Step12OverlapFullStepHasNoPhantom)
+{
+    // The physical post-film Beta block from the Hermite check and the captured
+    // Gamma block. Reconstruct H2 moles from both cubic mass contractions.
+    check_annular_overlap_witness({29108950432.0361, 61138342.121594466, 183592.8334709988, 716.7686539029423,
+                                      4.053100794934759, 1.3491628606535735e-06, 4.511851445298064e-05,
+                                      0.0015189476361255518, 0.051468372843103551, 1.7549508229029742},
+        4.857805231859145e-08);
+}
+
+TEST(EqmomCenteredInversionTest, SeparatedCubicBetaModesRetainTheirResolvedUpperTail)
+{
+    using enum EqmomCoordinateKind;
+    const auto schema = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, 0, 2, centered_versions);
+    // Beta(6,26) and Beta(26,6) have modes at 1/6 and 5/6, and the latter puts
+    // over four fifths of its mass above .75. Both component counts are resolved.
+    constexpr ConditioningCase mixture{Kernel::Beta, .1875, .8125, .375, .03125};
+    const auto raw = rounded_mixture(mixture, 1.);
+    const auto fit = invert_eqmom_segment(schema, 0, raw);
+    ASSERT_EQ(fit.status, Status::TwoKernels);
+    ASSERT_EQ(fit.active_components, 2u);
+    expect_exact_forward(Kernel::Beta, CubeRootPhysicalMass, 0, raw, fit);
+    const auto& upper = fit.components[1];
+    expect_relative(fit.components[0].local_mean, mixture.low, 1e-9);
+    expect_relative(upper.local_mean, mixture.high, 1e-9);
+    expect_relative(upper.weight, 1 - mixture.low_fraction, 1e-9);
+    expect_relative(upper.width, mixture.width, 1e-9);
+    EXPECT_GT(
+        upper.weight * boost::math::ibetac(upper.local_mean / upper.width, (1 - upper.local_mean) / upper.width, .75),
+        .5);
+}
+
+TEST(EqmomCenteredInversionTest, DistantResolvedMinorityIsNotAPhantom)
+{
+    const auto schema =
+        conditioning_schema(Kernel::Beta, EqmomCoordinateKind::CubeRootPhysicalMass, 0., 2, centered_versions);
+    // The high component exceeds the distance trigger but lies between
+    // the conservative 1e-6 threshold and the much larger 1e-3 fraction.
+    constexpr ConditioningCase mixture{Kernel::Beta, .125, .875, 1. - 0x1p-16, .01};
+    const auto raw = rounded_mixture(mixture, 1.);
+    ASSERT_GT(mixture.high - raw[1], 20 * std::sqrt(raw[2] - raw[1] * raw[1]));
+    const auto fit = invert_eqmom_segment(schema, 0, raw);
+    ASSERT_EQ(fit.status, Status::TwoKernels);
+    expect_exact_forward(Kernel::Beta, EqmomCoordinateKind::CubeRootPhysicalMass, 0, raw, fit);
+    expect_relative(fit.components[1].weight, 1 - mixture.low_fraction, 1e-9);
+    expect_relative(fit.components[1].local_mean, mixture.high, 1e-9);
 }
 
 TEST(EqmomBetaReductionTest, QuadraticMatchesIndependentBetaIntegralsAcrossWidthsAndOffsets)

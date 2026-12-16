@@ -130,22 +130,22 @@ bool certify_newborn(const EqmomPopulationSchema& schema, const EqmomExpandedMom
     return true;
 }
 
-// A compact pivot can preserve a stationary block only if another recoverable
-// encoding also passes the native inversion and secondary-rule certificates.
-std::optional<std::pair<EqmomFamilyInversion, EqmomQuadratureRule>> pack_stationary_film_segments(
-    const EqmomPopulationSchema& schema, std::span<const double> moles, std::span<const std::size_t> stationary,
-    EqmomPopulationEndpoint& endpoint)
+// A preferred film encoding must recover each stationary block exactly
+// and pass the compact, native inversion and secondary-rule certificates.
+std::optional<std::pair<EqmomFamilyInversion, EqmomQuadratureRule>> try_pack_film_segments(
+    const EqmomPopulationSchema& schema, double number, std::span<const double> moles,
+    std::span<const std::size_t> stationary, EqmomPopulationEndpoint& endpoint)
 {
     try
     {
-        auto shape = eqmom_packing_detail::pack_preserving_segments(
-            schema, endpoint.population.number, moles, endpoint.moments, stationary);
-        auto expanded = eqmom_unpack_moments(schema, endpoint.population.number, moles, shape);
+        auto shape =
+            eqmom_packing_detail::pack_preserving_segments(schema, number, moles, endpoint.moments, stationary);
+        auto expanded = eqmom_unpack_moments(schema, number, moles, shape);
         auto inversion = invert_eqmom_moments(schema, expanded);
         if (!inversion.valid())
             return std::nullopt;
         auto quadrature = build_eqmom_quadrature(schema, expanded, inversion);
-        endpoint.population.shape = std::move(shape);
+        endpoint.population = {number, std::move(shape)};
         endpoint.moments = std::move(expanded);
         return std::pair{std::move(inversion), std::move(quadrature)};
     }
@@ -191,7 +191,7 @@ std::vector<double> reconcile_species(
     return moles;
 }
 
-std::vector<std::size_t> certify_constructive_endpoint(
+std::pair<std::vector<std::size_t>, double> certify_constructive_endpoint(
     SourceWork& work, EqmomPopulationEndpoint& endpoint, bool identity)
 {
     const auto& schema = work.schema;
@@ -243,17 +243,25 @@ std::vector<std::size_t> certify_constructive_endpoint(
             agrees(change.value(), endpoint.moments.moments[k], work.controls.integration_relative_tolerance, scale),
             InconsistentEndpoint, "EQMOM signed local source moments do not balance the positive endpoint.");
     }
-    return stationary;
+    return {std::move(stationary), stoichiometry.value()};
 }
 
 void close_endpoint(SourceWork& work, const EqmomPopulationState& original, EqmomPopulationEndpoint& endpoint,
-    std::vector<double>& moles, bool identity, std::span<const std::size_t> stationary,
+    std::vector<double>& moles, bool identity, std::span<const std::size_t> stationary, double event_count,
     const EqmomBetaReductionPolicy* beta_reduction, bool reduce_resolved, ClosureProof* successor,
     const std::optional<EqmomPrimaryComponent>& newborn)
 {
     const auto& schema = work.schema;
+    // Split film panels reintegrate the donor. Prefer the compensated native
+    // balance over that quadrature roundoff. Near exhaustion subtraction can
+    // lose the survivor, so retain the positive packets if it cannot certify.
+    const double positive_count = endpoint.population.number;
+    const bool prefer_balance = !identity && work.overlap && work.batch.film && event_count != positive_count &&
+                                agrees(event_count, positive_count, roundoff);
     auto preserved =
-        stationary.empty() ? std::nullopt : pack_stationary_film_segments(schema, moles, stationary, endpoint);
+        prefer_balance ? try_pack_film_segments(schema, event_count, moles, stationary, endpoint) : std::nullopt;
+    if (!preserved && !stationary.empty())
+        preserved = try_pack_film_segments(schema, positive_count, moles, stationary, endpoint);
     if (identity)
     {
         endpoint.population = original;
@@ -354,11 +362,11 @@ EqmomPopulationAdvance finish(SourceWork& work, const CellSpeciesState& initial,
     EqmomPopulationEndpoint endpoint;
     auto moles = reconcile_species(work, initial, endpoint);
     const bool identity = work.exact_film_identity && work.born.value() == 0;
-    const auto stationary = certify_constructive_endpoint(work, endpoint, identity);
+    const auto [stationary, event_count] = certify_constructive_endpoint(work, endpoint, identity);
     try
     {
-        close_endpoint(work, original, endpoint, moles, identity, stationary, beta_reduction, reduce_resolved,
-            successor, newborn);
+        close_endpoint(work, original, endpoint, moles, identity, stationary, event_count, beta_reduction,
+            reduce_resolved, successor, newborn);
     }
     catch (const std::invalid_argument& error)
     {

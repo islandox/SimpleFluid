@@ -77,9 +77,27 @@ The centered Beta and ShiftedGamma conditional recurrences give a triangular dec
 
 If a two-kernel width search is ill-conditioned or finds no admissible width, the centered inverter can still certify a single kernel. This requires resolved fourth-order spread, positive lower support, a positive finite width, and the existing $512\epsilon$ certificate for all raw orders and physical kg. The fallback leaves ambiguous widths and support violations on their rejection paths.
 
-For a strictly realizable cubic Beta block under `StrictCentered`, `NoAdmissibleWidth` can also trigger `ThreeKernels`. The middle primary stays at $M_1/M_0$. At a trial shared width, the other two centered coordinates solve a quadratic whose sum is $d_3/d_2$ and whose product is $-(d_2d_4-d_3^2)/d_2^2$ for deconvolved moments $d_k$. The three positive fractions follow from zero centered mean, the variance, and the positive Hankel determinant. Both shoulders must lie strictly inside the segment at zero width.
+### Interior three-kernel Beta closure
 
-The selected width is half the first normalized upper limit from the Hankel determinant and the two shoulder constraints. The preferred bounds keep both Beta shape parameters above one. If a positive interior width cannot certify under those bounds, the search uses strict segment support and can certify the zero-width three-atom limit. The same replacement can supersede `TwoKernels` if its smaller fraction is below $10^{-6}$ and its farther primary is more than 20 standard deviations from the mean. This replacement also requires a strictly smaller primary span. The five stored orders and schema encoding stay fixed, with capacity for three times the secondary order and the same raw-order and kg certificates.
+Under `StrictCentered`, a five-order cubic Beta block with `NoAdmissibleWidth` can still certify as `ThreeKernels`. A resolved `TwoKernels` fit can be replaced only if its smaller fraction is below $10^{-6}$, its farther mean is over 20 standard deviations from the mixture mean and the certified replacement strictly reduces the primary span. The single-kernel certificate and the rejection paths for ambiguous widths and support violations remain unchanged.
+
+Let $d_k$ be the deconvolved centered moments at normalized width $u=\sigma/\sigma_{\max}$, with $v=d_2=y_2(1-u)$ and $H=v(d_4-v^2)-d_3^2$. For margin $m$, write $A=\mu-m$, $B=1-m-\mu$, $L=A(A+d_3/v)-v$, $U=B(B-d_3/v)-v$ and $b_2=H/v^2$. The free diagonal of the three-node Jacobi matrix lies in
+
+$$
+m+A b_2/L \le a_2 \le 1-m-B b_2/U.
+$$
+
+At zero width and zero margin the moment and support localizers must certify $v,H,A,B,L,U>0$ and a strictly positive interval length under the propagated error bounds. The mean may lie outside that interval. Clamp $a_2$ to the nearest point in the interval to $\mu$. When $a_2=\mu$, the existing centered quadratic keeps the middle primary at the mean. If the mean falls below the lower bound, pin the first primary at $m$ and solve the two-node rule weighted by $X-m$. The root product and off-diagonal square supply the smaller root and weight without cancellation. Reflection gives the upper pin at $1-m$.
+
+Try $m=\kappa\sigma$ with $\kappa=2$ first and $1.05$ second. For each tier, isolate the first exit from the positive interval containing $u=0$ and use half that exit, bounded by $u=1/2$. The constraints $A,B,H,vL,vU$ have degrees at most 1, 1, 4, 3 and 3. The degree-seven cleared gap $v^2 LU(a_2^{\max}-a_2^{\min})$ factors into the positive $(A+B)v$ and the quintic joint localizer determinant
+
+$$
+(AB-v)\big[ABv+(B-A)d_3-d_4\big]-\big[(B-A)v-d_3\big]^2.
+$$
+
+The polynomial search uses the centered binary scales and successive derivative roots to bracket the first zero even when positivity later returns. Both endpoint shapes must exceed one for every positive-width component. If neither tier certifies, try the strictly interior atomic limit. When the mean is on or outside a diagonal bound, start the one-sided margin at half the distance to the nearest two-node abscissa and halve it until the leading minor and diagonal gap are strictly positive, keeping the opposite cut fixed.
+
+All three primaries must be distinct in local coordinates and physical kg. The same $512\epsilon$ raw-order and kg certificates apply, with capacity for three times the secondary order. This closure changes neither the five stored orders nor the compact encoding. Only a remaining `NoAdmissibleWidth` with an unsupported atomic mean-pinned shoulder can trigger opt-in [extreme-spike recovery](qbmm_transport_and_coupling.md).
 
 ### Explicit Mass-Preserving Beta Reduction
 
@@ -96,6 +114,8 @@ An accepted candidate supplies a compact state and its reconciled expanded block
 Characteristics trace growth in kg and map cut preimages and final masses into receiving bases; affine projection applies to affine physical-to-physical routes and cubic dilations while nonlinear routes refine mapped output; coalescence and breakup split cut domains and certify destination moments and donor marginals. Accepted source records retain bidirectional cut crossings, and thermal replay reconstructs signed local moments before accepting chronological successors.
 
 For an overlapping family, `EqmomImplicitFilm` solves one dissolved balance with the per-kernel source panels of every occupied segment. It partitions panels at original support edges, bracketed preimages of reachable edges and outlets, and bracketed drive reversals. Continuous source rules check predecessor moments and convergence of the routed moments and gross transfers. A growth or shrink step can pass wholly through multiple joins. A final mass within the last encountered band uses that join's cubic Hermite survival ratio. The smaller branch is evaluated directly, and the exact binary64 remainder is emitted as positive packets. Each final segment accumulates its ordinary native moments at the common post-step kg. Stationary packets retain their labels, including at a closed minimum. Shrinkage to the family minimum goes directly to dissolved stock.
+
+An overlap film step independently sums positive destination counts and checks them against the compensated native event balance. When the two agree at the existing $4096\epsilon$ source roundoff bound relative to the surviving stock, the step prefers the native count if the compact round-trip, stationary blocks, inversion and secondary rule all certify. Near exhaustion, subtraction can lose the remaining bubbles. If the balance cannot certify, the ordinary positive destination count must still pass all existing integration, packing and closure gates.
 
 At a smooth join, the directional kg is transferred count times the conditional mean of $u^3$ under the Hermite derivative over the part of the band traversed by the packet. With $s$ the band coordinate, the derivative weight is proportional to $s(1-s)$. A three-point Gauss–Legendre rule integrates the degree-five numerator and degree-two denominator exactly in exact arithmetic. The mean lies within the intersection of the band and the packet displacement. Directional kg adds under monotone subdivision of a prescribed trajectory for both growth and shrinkage. A hard join uses the exact cut mass, which is also the limit as the smooth band closes.
 
