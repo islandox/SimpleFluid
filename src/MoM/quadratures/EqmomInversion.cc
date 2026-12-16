@@ -1,6 +1,7 @@
 #include "MoM/quadratures/EqmomMoments.hh"
 
 #include "MoM/quadratures/details/EqmomCenteredInversion.hh"
+#include "MoM/quadratures/details/EqmomCubicBeta1.hh"
 #include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
 #include "utils/CompensatedSum.hh"
 
@@ -801,6 +802,8 @@ EqmomSegmentInversion invert(const EqmomPopulationSchema& schema, std::size_t r,
 EqmomSegmentInversion eqmom_inversion_detail::certify_centered(const EqmomPopulationSchema& schema, std::size_t r,
     std::span<const double> input, const PrimaryFit& fit, EqmomInversionStatus status)
 {
+    if (schema.segment_is_cubic_beta1(r))
+        return rejected(InvalidInput);
     const auto c = coordinates(input);
     Fit scaled{
         {}, fit.fractions, fit.size, std::scalbn(fit.width, -c.exponent), std::scalbn(fit.three_width, -c.exponent)};
@@ -822,6 +825,8 @@ EqmomSegmentInversion invert_eqmom_segment(
 {
     if (r >= schema.segments().size())
         return rejected(InvalidInput);
+    if (schema.segment_is_cubic_beta1(r))
+        return eqmom_inversion_detail::invert_cubic_beta1(schema, r, moments);
     const auto& spec = schema.segments()[r];
     if (spec.kernel == EqmomKernelKind::Beta)
         return spec.primary_nodes == 1 ? invert<EqmomKernelKind::Beta, 1>(schema, r, moments)

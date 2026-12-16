@@ -252,7 +252,7 @@ EqmomCapillaryFamilyState evaluate_family(const EqmomPopulationSchema& schema, d
         }
         const auto block = moments.segment(schema, r);
         segment.total_count = block[0];
-        segment.total_mass_kg = EqmomSegmentCoordinate{schema, r}.segment_mass_kg(block);
+        segment.total_mass_kg = EqmomSegmentCoordinate{schema, r}.native_segment_mass_kg(block);
         if (!positive(segment.total_mass_kg))
             throw std::invalid_argument("EQMOM segment mass is unrepresentable.");
         result.continuous = result.continuous || segment.continuous;

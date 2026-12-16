@@ -26,6 +26,7 @@ set(SIMPLEFLUID_MOM_SOURCES
     quadratures/EqmomSourceMeasure.cc
     quadratures/QbmmInversion.cc
     quadratures/details/EqmomCenteredInversion.cc
+    quadratures/details/EqmomCubicBeta1.cc
     quadratures/details/EqmomSegmentCoordinate.cc
 )
 simplefluid_absolute_sources(SIMPLEFLUID_MOM_SOURCES)

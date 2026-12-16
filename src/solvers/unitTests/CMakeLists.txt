@@ -48,6 +48,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       ../../MoM/quadratures/EqmomBetaReduction.cc
       ../../MoM/quadratures/EqmomInversion.cc
       ../../MoM/quadratures/details/EqmomCenteredInversion.cc
+      ../../MoM/quadratures/details/EqmomCubicBeta1.cc
       ../details/LowMachEqmomState.cc
       ../details/LowMachEqmomMass.cc
       ../details/LowMachEqmomImplicitTransport.cc

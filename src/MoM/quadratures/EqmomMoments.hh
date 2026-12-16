@@ -12,8 +12,8 @@ namespace SimpleFluid::Reacting
 {
 struct QbmmAtom;
 
-/** Raw local orders except zero and the segment mass order, retained counts,
- * then retained mass-order moments. Each group is stored in segment order.
+/** Local invariants except count and the native mass slot, retained counts,
+ * then retained mass slots. Each group is stored in segment order.
  */
 struct EqmomCompactShapeState
 {
@@ -23,6 +23,9 @@ struct EqmomCompactShapeState
     bool operator==(const EqmomCompactShapeState&) const = default;
 };
 
+/** Schema-defined extensive invariants. A cubic one-primary Beta stores
+ * (N, M1, Z), Z = (c2 M2 + c3 M3)/(c2 + c3). Other blocks store raw powers.
+ */
 struct EqmomExpandedMoments
 {
     std::vector<double> moments;
@@ -38,7 +41,7 @@ struct EqmomExpandedMoments
     }
 };
 
-/** All accepted representations include a forward certificate through the full stored order. */
+/** All accepted representations include a forward certificate for every stored invariant. */
 enum class EqmomInversionStatus
 {
     Empty,

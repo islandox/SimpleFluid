@@ -58,6 +58,17 @@ struct EqmomSegmentSpec
     std::uint32_t quadrature_order; ///< Gaussian points per continuous component.
     std::uint32_t law_regime_tag = 0;
     EqmomCoordinateKind coordinate = EqmomCoordinateKind::PhysicalMass;
+
+    [[nodiscard]] bool cubic_beta1() const noexcept
+    {
+        return kernel == EqmomKernelKind::Beta && coordinate == EqmomCoordinateKind::CubeRootPhysicalMass &&
+               primary_nodes == 1;
+    }
+
+    [[nodiscard]] std::size_t native_mass_slot() const noexcept
+    {
+        return coordinate == EqmomCoordinateKind::PhysicalMass ? 1 : (cubic_beta1() ? 2 : 3);
+    }
 };
 
 namespace eqmom_coordinate_detail
@@ -137,7 +148,8 @@ enum class EqmomQuadratureVersion : std::uint32_t
 
 enum class EqmomPackingVersion : std::uint32_t
 {
-    CompactShape = 2 ///< Reconstructs omitted moments from native count and species mass.
+    CompactShape = 2, ///< Reconstructs omitted moments from native count and species mass.
+    NativeCubicBeta1 = 3 ///< Cubic one-primary Beta blocks store count, first moment and normalized curvature.
 };
 
 struct EqmomClosureVersions
@@ -194,6 +206,12 @@ public:
     [[nodiscard]] std::size_t sample_offset(std::size_t r) const { return d_layout.at(r).sample_offset; }
     [[nodiscard]] std::size_t max_quadrature_points() const noexcept { return d_sample_capacity; }
     [[nodiscard]] EqmomCoordinateKind segment_coordinate(std::size_t r) const { return d_segments.at(r).coordinate; }
+    [[nodiscard]] bool segment_is_cubic_beta1(std::size_t r) const { return d_segments.at(r).cubic_beta1(); }
+    [[nodiscard]] std::size_t segment_native_mass_slot(std::size_t r) const
+    {
+        return d_segments.at(r).native_mass_slot();
+    }
+    /** Polynomial degree for raw integration. Use segment_native_mass_slot for stored blocks. */
     [[nodiscard]] std::size_t segment_mass_moment_order(std::size_t r) const
     {
         return segment_coordinate(r) == EqmomCoordinateKind::PhysicalMass ? 1 : 3;

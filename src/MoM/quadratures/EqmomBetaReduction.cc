@@ -2,6 +2,7 @@
 
 #include "MoM/quadratures/EqmomQuadrature.hh"
 #include "MoM/quadratures/details/EqmomCenteredInversion.hh"
+#include "MoM/quadratures/details/EqmomScaledQuadratic.hh"
 #include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
 
 #include <bit>
@@ -15,110 +16,12 @@ namespace SimpleFluid::Reacting
 namespace
 {
 using eqmom_coordinate_detail::EqmomSegmentCoordinate;
-using eqmom_coordinate_detail::mass_product_ratio;
+using namespace eqmom_inversion_detail::scaled_quadratic;
 using eqmom_coordinate_detail::ScaledMass;
-namespace binary64 = detail::binary64;
-using binary64::Sum;
 using Reason = EqmomBetaReductionReason;
 using Status = EqmomInversionStatus;
 using Block = std::array<double, 5>;
-constexpr double epsilon = binary64::epsilon;
-constexpr double quantum = std::numeric_limits<double>::denorm_min();
-constexpr double infinity = std::numeric_limits<double>::infinity();
 constexpr double mass_tolerance = 512 * epsilon;
-
-struct Estimate
-{
-    double value = 0, error = 0;
-
-    [[nodiscard]] double lower() const { return std::nextafter(value - error, -infinity); }
-    [[nodiscard]] double upper() const { return std::nextafter(value + error, infinity); }
-    [[nodiscard]] double absolute_upper() const { return std::max(-lower(), upper()); }
-    [[nodiscard]] bool positive() const { return std::isfinite(upper()) && lower() > 0; }
-};
-
-Estimate rounded(double value, double error)
-{
-    return {value, (error + epsilon * std::abs(value) + quantum) * (1 + 8 * epsilon)};
-}
-
-Estimate operator+(Estimate a, Estimate b)
-{
-    return rounded(a.value + b.value, a.error + b.error);
-}
-
-Estimate operator-(Estimate a, Estimate b)
-{
-    return a + Estimate{-b.value, b.error};
-}
-
-Estimate operator*(Estimate a, Estimate b)
-{
-    return rounded(a.value * b.value, std::abs(a.value) * b.error + std::abs(b.value) * a.error + a.error * b.error);
-}
-
-Estimate scale_binary(Estimate estimate, int exponent)
-{
-    if (exponent == 0)
-        return estimate;
-    return rounded(std::scalbn(estimate.value, exponent), std::scalbn(estimate.error, exponent) + quantum);
-}
-
-Estimate with_compensated_value(Estimate approximate, const Sum& exact_terms)
-{
-    const double value = exact_terms.value();
-    return rounded(value, approximate.error + std::abs(value - approximate.value));
-}
-
-Sum multiply(const Sum& a, const Sum& b)
-{
-    Sum product;
-    const auto [ah, al] = a.components();
-    const auto [bh, bl] = b.components();
-    binary64::append_product(product, ah, bh);
-    product += ah * bl;
-    product += al * bh;
-    product += al * bl;
-    return product;
-}
-
-Sum quotient(double numerator, double divisor, int shift)
-{
-    int exponent;
-    const auto parts = binary64::normalized_ratio({numerator}, {divisor}, exponent);
-    const auto [hi, lo] = parts.components();
-    return Sum::from_components(std::scalbn(hi, exponent - shift), std::scalbn(lo, exponent - shift));
-}
-
-double cell_radius(double x, double divisor, int shift = 0)
-{
-    const double above = std::nextafter(x, infinity);
-    const double spacing = std::isfinite(above) ? above - x : x - std::nextafter(x, 0.);
-    // Divide by count before materializing the half-quantum.
-    return mass_product_ratio(spacing, 1, 1, divisor, -1 - shift) * (1 + 4 * epsilon) + quantum;
-}
-
-Estimate normalized_difference(double after, double before, double count, int shift = 0)
-{
-    Sum difference;
-    difference += after;
-    difference += -before;
-    Sum normalized;
-    for (const double component : difference.components())
-        normalized.append(quotient(component, count, shift));
-    const double value = normalized.value();
-    const double count_error = cell_radius(count, count);
-    return rounded(
-        value, (cell_radius(after, count, shift) + cell_radius(before, count, shift) + std::abs(value) * count_error) /
-                   (1 - count_error));
-}
-
-Estimate normalized_moment(double moment, double count, int shift = 0)
-{
-    const double value = quotient(moment, count, shift).value();
-    const double count_error = cell_radius(count, count);
-    return rounded(value, (cell_radius(moment, count, shift) + std::abs(value) * count_error) / (1 - count_error));
-}
 
 struct Stock
 {
@@ -192,19 +95,6 @@ Stock characterize(const Block& m, const EqmomSegmentCoordinate& coordinate)
     return stock;
 }
 
-double positive_root(double a, double b, double c)
-{
-    // Solve a x^2 + b x - c = 0 using a common binary unit.
-    if (!(a > 0 && c > 0 && std::isfinite(a) && std::isfinite(b) && std::isfinite(c)))
-        return std::numeric_limits<double>::quiet_NaN();
-    const int exponent = std::ilogb(std::max({a, std::abs(b), c}));
-    a = std::scalbn(a, -exponent);
-    b = std::scalbn(b, -exponent);
-    c = std::scalbn(c, -exponent);
-    const double disc = std::hypot(b, 2 * std::sqrt(a) * std::sqrt(c));
-    return b >= 0 ? (2 * c) / (b + disc) : (disc - b) / (2 * a);
-}
-
 struct Width
 {
     double value, upper;
@@ -228,10 +118,7 @@ std::optional<Width> solve_width(const Stock& stock)
         reciprocal ? Estimate{3} * gap_over_scale - d * (stock.ratio + Estimate{3} * p)
                    : d * (scale_binary(stock.ratio, -e) + Estimate{3} * stock.scaled_mean) - scale_binary(stock.gap, e);
     const auto c = reciprocal ? Estimate{2} * stock.upper_deficit : stock.gap;
-    const double root = positive_root(a.value, b.value, c.value);
-    // The positive root decreases with a and b and increases with c.
-    const double lo = std::nextafter(positive_root(a.upper(), b.upper(), c.lower()) * (1 - 16 * epsilon), 0.);
-    const double hi = std::nextafter(positive_root(a.lower(), b.lower(), c.upper()) * (1 + 16 * epsilon), infinity);
+    const auto [root, lo, hi] = enclose_positive_root(a, b, c);
     if (!(lo > 0 && lo <= root && root <= hi && std::isfinite(hi) && (reciprocal || std::scalbn(hi, e) < 1)))
         return {};
     const auto width = [reciprocal, e](double x)
@@ -368,19 +255,19 @@ Reason reconcile_native_gap(const EqmomPopulationSchema& schema, std::span<const
             units = std::max(units, ScaledMass::product({moles[i], schema.catalog().species()[i].molarMass}).exponent);
     for (std::size_t r = 0; r < schema.segments().size(); ++r)
     {
-        const auto raw = expanded.segment(schema, r);
-        if (raw[0] > 0)
-            units = std::max(units, EqmomSegmentCoordinate{schema, r}.contraction_exponent(raw));
+        const auto native = expanded.segment(schema, r);
+        if (native[0] > 0)
+            units = std::max(units, EqmomSegmentCoordinate{schema, r}.native_contraction_exponent(native));
     }
 
     Sum gap, uncertainty, magnitudes;
-    const auto subtract = [&](const EqmomSegmentCoordinate& coordinate, std::size_t k, double raw)
+    const auto subtract = [&](const EqmomSegmentCoordinate& coordinate, std::size_t k, double moment)
     {
-        const auto term = coordinate.mass_term(k, raw);
+        const auto term = coordinate.native_mass_term(k, moment);
         term.times(-1).append_to(gap, units);
         term.append_to(magnitudes, units);
-        if (raw > 0 && !std::isnormal(raw))
-            coordinate.mass_term(k, quantum).append_to(uncertainty, units);
+        if (moment > 0 && !std::isnormal(moment))
+            coordinate.native_mass_term(k, quantum).append_to(uncertainty, units);
     };
     for (std::size_t i = 0; i < moles.size(); ++i)
     {
@@ -394,10 +281,10 @@ Reason reconcile_native_gap(const EqmomPopulationSchema& schema, std::span<const
     for (std::size_t r = 0; r < schema.segments().size(); ++r)
     {
         const auto coordinate = EqmomSegmentCoordinate{schema, r};
-        const auto raw = expanded.segment(schema, r);
-        const std::size_t last = r == segment ? 1 : coordinate.mass_order();
+        const auto native = expanded.segment(schema, r);
+        const std::size_t last = r == segment ? 1 : coordinate.native_mass_slot();
         for (std::size_t k = 0; k <= last; ++k)
-            subtract(coordinate, k, raw[k]);
+            subtract(coordinate, k, native[k]);
     }
     // Subtract the higher moments of the fixed-p Dirac reference with the
     // stored dimensional coefficients. Order zero above used the exact cut.
@@ -432,8 +319,8 @@ Reason reconcile_native_gap(const EqmomPopulationSchema& schema, std::span<const
     return Reason::Accepted;
 }
 
-Reason certify_rule(const EqmomPopulationSchema& schema, const EqmomExpandedMoments& state, std::size_t segment,
-    bool require_unimodal)
+Reason certify_rule(
+    const EqmomPopulationSchema& schema, const EqmomExpandedMoments& state, std::size_t segment, bool require_unimodal)
 {
     const auto inversion = invert_eqmom_moments(schema, state);
     if (!inversion.valid() || inversion.segments[segment].status != Status::OneKernel)
@@ -516,7 +403,7 @@ Reason reduce(const EqmomPopulationSchema& schema, double number, std::span<cons
     const auto& spec = schema.segments()[r];
     if (spec.coordinate != EqmomCoordinateKind::CubeRootPhysicalMass)
         return Reason::UnsupportedCoordinate;
-    if (spec.kernel != EqmomKernelKind::Beta)
+    if (spec.kernel != EqmomKernelKind::Beta || spec.primary_nodes != 2)
         return Reason::UnsupportedKernel;
     if (!std::ranges::all_of(expanded.moments, [](double m) { return std::isfinite(m) && m >= 0; }))
         return Reason::InvalidInput;
@@ -583,7 +470,7 @@ Reason reduce(const EqmomPopulationSchema& schema, double number, std::span<cons
     if (fit.status == Status::OneKernel)
         return Reason::AlreadyOneKernel;
     const bool extreme_spike = recover_extreme_spike && fit.status == Status::NoAdmissibleWidth &&
-        eqmom_inversion_detail::is_center_pinned_beta_support_failure(schema, r, before);
+                               eqmom_inversion_detail::is_center_pinned_beta_support_failure(schema, r, before);
     if (!extreme_spike && fit.status != Status::TwoKernels)
     {
         if (fit.status != Status::IllConditioned && fit.status != Status::AmbiguousWidth)
@@ -638,8 +525,8 @@ bool eqmom_reduction_detail::apply(const EqmomPopulationSchema& schema, double n
     for (std::size_t r = 0; r < schema.segments().size(); ++r)
     {
         const auto& spec = schema.segments()[r];
-        if (spec.kernel != EqmomKernelKind::Beta || spec.coordinate != EqmomCoordinateKind::CubeRootPhysicalMass ||
-            !std::isfinite(spec.upper_mass_kg))
+        if (spec.kernel != EqmomKernelKind::Beta || spec.primary_nodes != 2 ||
+            spec.coordinate != EqmomCoordinateKind::CubeRootPhysicalMass || !std::isfinite(spec.upper_mass_kg))
             continue;
         const auto status = unresolved ? unresolved->segments[r].status : Status::InvalidInput;
         if (unresolved && status != Status::IllConditioned && status != Status::AmbiguousWidth &&

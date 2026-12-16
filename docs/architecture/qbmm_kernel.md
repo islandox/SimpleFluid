@@ -47,9 +47,9 @@ An ordered chain can mix hard cuts and smooth overlaps. A smooth join requires c
 
 Each `EqmomSegmentSpec` selects its `EqmomCoordinateKind`:
 - **`PhysicalMass`:** Uses 1 or 2 primary nodes with $m = m_l + ax$ ($a = m_u - m_l$ for Beta, $a = \texttt{mass\_scale\_kg}$ for tail).
-- **`CubeRootPhysicalMass`:** Requires 2 primary nodes with $s = m^{1/3} = b + ax$ ($b = m_l^{1/3}$, $a = m_u^{1/3} - b$ or $\texttt{mass\_scale\_kg}^{1/3}$). Secondary order satisfies $N < q \le 64$ ($q \ge 3$ for cubic segments). Local support is $[0, 1)$ for Beta and $[0, \infty)$ for the tail.
+- **`CubeRootPhysicalMass`:** Supports one or two primary nodes for Beta and two for ShiftedGamma with $s = m^{1/3} = b + ax$ ($b = m_l^{1/3}$, $a = m_u^{1/3} - b$ or $\texttt{mass\_scale\_kg}^{1/3}$). Secondary order satisfies $N < q \le 64$ ($q \ge 3$ for cubic segments). Local support is $[0, 1)$ for Beta and $[0, \infty)$ for the tail.
 
-Cubic coordinate mapping brackets the cube root via a binary-scaled cube residual and evaluates $s - b = (m - m_l)/(s^2 + sb + b^2)$, preserving exact finite endpoints while rejecting interior coordinates that round onto cuts, unresolved widths, or collapsed physical nodes. For segment $r$ with $M_{r,k} = \int_r x^k \, dN$ ($0 \le k < W_r = 2N_r + 1$), the kg functional $B_r$ is:
+Cubic coordinate mapping brackets the cube root via a binary-scaled cube residual and evaluates $s - b = (m - m_l)/(s^2 + sb + b^2)$, preserving exact finite endpoints while rejecting interior coordinates that round onto cuts, unresolved widths, or collapsed physical nodes. For segment $r$ with $M_{r,k} = \int_r x^k \, dN$ denoting the raw integration moments, the kg functional $B_r$ is:
 
 $$
 B_r =
@@ -61,11 +61,37 @@ $$
 
 Native count $N = \sum_r M_{r,0}$ and species mass $G = \sum_j n_j \mathcal{W}_j = \sum_r B_r$ remain authoritative via binary-scaled products and compensated sums.
 
+### Native cubic Beta1
+
+A cubic Beta with one primary stores $(N,M_1,Z)$, where $N=M_0$, $c_1=3b^2a$, $c_2=3ba^2$, $c_3=a^3$ and $S=c_2+c_3$. Project raw integrals and accumulate positive packets directly using
+
+$$
+Z=\frac{c_2 M_2+c_3 M_3}{S},\qquad
+\phi(x)=x^2\frac{c_2+c_3 x}{S},\qquad
+\Delta U=w(1,x,\phi(x)),\qquad B=m_lN+c_1M_1+SZ.
+$$
+
+This basis preserves physical kg under positive mixing. At zero origin $Z=M_3$. Raw integration still needs degree three. An occupied interior block requires $0<Z<M_1<N$. An owned lower atom has $M_1=Z=0$. Each cubic Beta1 segment can receive only one distinct atomic pivot during exact migration.
+
+The stateless inverter uses $p=M_1/N$, $V=p(1-p)$, $J=SZ/N-c_2p^2-c_3p^3$, $D=S(M_1-Z)/N$, $A=c_2+3pc_3$ and $B'=c_2+(2-p)c_3$. The gap increases strictly with $t=\sigma/(1+\sigma)$ for interior means. Solve the positive root in binary-scaled units, switching to $v=1/\sigma$ near the upper chord.
+
+$$
+VB't^2+(VA-J)t-J=0,\qquad Jv^2+(3J-VA)v-2D=0.
+$$
+
+The rank decision uses propagated input and coefficient uncertainty. A zero-width candidate must reproduce the rounded packet at the mean or an adjacent representable mean. An unresolved gap alone cannot certify an atom. Negative gaps outside uncertainty, the upper chord, unresolved widths and unsupported endpoints reject. Forward evaluation uses the Beta recurrence through degree three to check all three invariants and kg at $512\epsilon$. One Jacobi rule checks the same quantities at $4096\epsilon$ using $\phi$ at each node. Order four covers the degree-six polynomial $m^2$. Multi-component extensions and five-moment reduction are ineligible.
+
+The native basis is supported for schema and compact storage, initialization, migration, inversion, quadrature and capillary evaluation. Source integration, transport and restart for this basis remain outside the qualified scope. Raw restricted measures must retain the cubic order until projection into the receiving basis.
+
 ### Compact Shape and Closure Certificates
 
-With $p_r = 1$ (physical mass) or $p_r = 3$ (cube-root mass), compact shape storage holds $(\sum_r W_r) - 2$ raw doubles: per-segment local moments excluding $0$ and $p_r$, segment counts excluding `omitted_count_segment`, and order-$p_r$ moments excluding `omitted_mass_moment_segment`. Recovery from species mass and a kg residual about the omitted count segment's lower boundary must pass propagated resolution and a componentwise $256\epsilon$ pack round-trip (negative or unresolved residuals reject).
+Each segment stores $W_r=2n_r+1$ entries for $n_r$ primary nodes. The native mass slot $p_r$ is 1 for physical mass, 2 for cubic Beta1 and 3 for other cubic blocks. Compact storage holds $\sum_r W_r-2$ doubles in segment order within each group. Store the invariants other than count and $p_r$, the counts except `omitted_count_segment`, then the mass slots except `omitted_mass_moment_segment`.
 
-Occupied segments scale normalized moments $h_k = M_k / M_0$, check bounded-support Beta localizers or shifted-Gamma range conditions, bracket width roots within variance limits (`OneKernel` and zero-width states require full forward certificates), and certify primary orders and kg at $512\epsilon$ plus positive-weight secondary Jacobi/Laguerre quadrature rules at $4096\epsilon$.
+Recover count from the native total and mass from a compensated kg residual about the omitted count segment's lower boundary. For a cubic Beta1 mass pivot $j$, recover $Z_j=(G-\sum_{r\ne j} B_r-m_{l,j}N_j-c_{1,j}M_{1,j})/S_j$. Prefer the largest count and largest physical mass-slot contribution. Alternative pivots must pass propagated resolution, a componentwise $256\epsilon$ round-trip, cubic Beta1 rank preservation and any requested stationary block identities. Unresolved encodings reject.
+
+### Raw-moment inversion
+
+Occupied raw-moment segments scale normalized moments $h_k = M_k / M_0$, check bounded-support Beta localizers or shifted-Gamma range conditions, bracket width roots within variance limits (`OneKernel` and zero-width states require full forward certificates), and certify primary orders and kg at $512\epsilon$ plus positive-weight secondary Jacobi/Laguerre quadrature rules at $4096\epsilon$.
 
 EQMOM kernel arithmetic uses IEEE binary64, with compensated sums and fused multiply-add residuals. Set `EqmomClosureVersions::inversion` to `EqmomInversionVersion::StrictCentered` to opt into strict centered primary inversion. After the raw binary exponent prepass, the inverter centers at the quotient $p=M_1/M_0$, retaining its division residual in the binomial transform. It scales the centered block by a power of two from the resolved fourth central moment, or from variance for a three-order block. When spread is unresolved it can use an informative cubic mass-equivalent coordinate from the segment's own kg contraction, or retain the raw binary scale. Input rounding cells and arithmetic error bound the shifted Hankel and support tests independently of the forward tolerance.
 
@@ -137,7 +163,7 @@ The search uses nominal moments. The selected rule must also resolve the origina
 
 ### Explicit Mass-Preserving Beta Reduction
 
-`propose_eqmom_mass_preserving_beta1` accepts an explicit `EqmomBetaReductionPolicy` and inspects one occupied finite cubic Beta segment of a native family stock. A candidate requires resolved variance, fourth central moment, and interior width. For a certified two-kernel predecessor the solver measures the between-primary variance from the fitted weights and means. For `IllConditioned` or `AmbiguousWidth`, it requires positive-definite degree-four moment and $X(1-X)$ support matrices. In the complementary width variable $v=1-\sigma/\sigma_{\max}=V_{\mathrm{between}}/V$, it certifies a root-free interval $[b,1]$ of the deconvolved Hankel determinant using roundoff enclosures. The resulting dyadic $b$ bounds the between-primary variance of every compatible width. A small variance change in the one-kernel fit alone supplies no such bound.
+`propose_eqmom_mass_preserving_beta1` accepts an explicit `EqmomBetaReductionPolicy` and inspects one occupied five-moment cubic Beta segment of a native family stock. A candidate requires resolved variance, fourth central moment, and interior width. For a certified two-kernel predecessor the solver measures the between-primary variance from the fitted weights and means. For `IllConditioned` or `AmbiguousWidth`, it requires positive-definite degree-four moment and $X(1-X)$ support matrices. In the complementary width variable $v=1-\sigma/\sigma_{\max}=V_{\mathrm{between}}/V$, it certifies a root-free interval $[b,1]$ of the deconvolved Hankel determinant using roundoff enclosures. The resulting dyadic $b$ bounds the between-primary variance of every compatible width. A small variance change in the one-kernel fit alone supplies no such bound.
 
 The solver uses the Jensen excess and upper chord deficit of the selected segment, checks compatibility with the compensated native kg residual, and uses a reciprocal-width quadratic near the upper chord. An existing one-kernel block produces an `AlreadyOneKernel` receipt. Atoms, the lower Jensen boundary, and the excluded upper Bernoulli limit produce decline receipts. A lower Dirac whose rounded mean cannot reproduce the stored first order has its own reason.
 
@@ -161,7 +187,7 @@ On a finite Beta integration panel within the upper half of the support, the den
 
 The mass-targeted Beta birth builder brackets an interior mean for a finite segment. It compares binary-scaled mass increments above the exact lower cut or deficits from the upper cut, retaining the stored cubic coefficient products. Rates are per cell and a zero rate is empty. The target reserves the integrated native species packet, and the analytic product and frozen positive replay must each certify kg and species at $64\epsilon$ per event. The positive replay retains its source certificates. A targeted full-support Beta whose adaptive tail packets cannot represent moles can use a certified Gaussian replay of the same kernel. Positive samples that round onto a support boundary reject. The legacy raw birth takes its material authority from the supplied kernel's actual moments.
 
-Canonical schema revision 2 encodes per-segment coordinate tags, canonical kg inputs, and the closure versions. The default `EqmomInversionVersion::LegacyContinuation` encodes as `2`, and `StrictCentered` encodes as `3`. Both use `EqmomQuadratureVersion::Gaussian` and `EqmomPackingVersion::CompactShape`, which each encode as `2`. The inversion choice changes the schema fingerprint. EQMOM archive v13 requires matching canonical schema bytes on restore. See [the solver and restart contract](low_mach_reacting_flow.md#eqmom-restart-and-migration).
+Canonical schema revision 2 encodes per-segment coordinate tags, canonical kg inputs, and the closure versions. The default `EqmomInversionVersion::LegacyContinuation` encodes as `2`, and `StrictCentered` encodes as `3`. All use Gaussian quadrature (tag 2). Families without cubic Beta1 retain `CompactShape` (tag 2). A family containing cubic Beta1 requires `StrictCentered` and `NativeCubicBeta1` packing (tag 3). The version tags enter the schema fingerprint. EQMOM archive v13 requires matching canonical schema bytes on restore. See [the solver and restart contract](low_mach_reacting_flow.md#eqmom-restart-and-migration).
 
 ---
 
