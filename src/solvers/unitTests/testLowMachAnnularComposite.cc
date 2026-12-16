@@ -17,6 +17,7 @@
 #include <array>
 #include <atomic>
 #include <bit>
+#include <chrono>
 #include <cmath>
 #include <cstdlib>
 #include <functional>
@@ -1245,7 +1246,10 @@ TEST_F(LowMachAnnularComposite, IntactFilmAndEscapeMatchOffAcrossTiledMovingInte
         VentedGas gas(grid, true, 0, {}, {}, &probe);
         auto& controller = *gas.controller;
         const auto epoch = grid.mesh->geometry_epoch();
+        const auto start = std::chrono::steady_clock::now();
         const auto trial = controller.preview(film_dt);
+        const auto elapsed = std::chrono::steady_clock::now() - start;
+        record_metric(std::string(policy) + "_preview_s", std::chrono::duration<double>(elapsed).count());
         EXPECT_EQ(grid.mesh->geometry_epoch(), epoch);
         const auto& packet = *trial.diagnostics().flow.eqmom_escape.at(1);
         EXPECT_GT(packet.material_volume_m3, 0.);

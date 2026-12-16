@@ -12,6 +12,7 @@
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
+#include <ctime>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -252,14 +253,10 @@ TEST_F(LowMachEqmomNodePreview, OrderedSubstepsMatchOffWithOneActiveOwner)
     ScopedSetting reference_mode(mode, "off");
     Probe probe;
     Coupler coupling(problem.flow, probe.controls(problem, Execution::DetachedThreadSafe));
-    const auto reference = coupling.preview(dt);
-    EXPECT_GT(reference.diagnostics().flow.source_evaluations, 1);
-    EXPECT_EQ(probe.helpers.load(), 0);
-    for (const auto* policy : {"sleep", "threads"})
+    const auto preview = [&](const char* policy)
     {
-        SCOPED_TRACE(policy);
-        ScopedSetting execution(mode, policy);
         std::optional<ScopedSetting> trace;
+        const auto& comm = *mesh.owned_cell_map()->getComm();
         if (ranks() > 1)
         {
             trace.emplace("SIMPLEFLUID_EQMOM_NODE_TRACE", "1");
@@ -268,10 +265,31 @@ TEST_F(LowMachEqmomNodePreview, OrderedSubstepsMatchOffWithOneActiveOwner)
                 probe.delay_pending = true;
                 std::fprintf(stderr, "EQMOM_NODE_DELAY mode=%s delay_ms=120\n", policy);
             }
+            comm.barrier();
         }
-        probe.preparations = probe.evaluations = probe.helpers = 0;
-        const auto candidate = coupling.preview(dt);
+        // The same delayed job in all modes allows an idle-process comparison even
+        // when off has no node fence. No timing value enters the numerical oracle.
+        using Clock = std::chrono::steady_clock;
+        const auto start = Clock::now();
+        const auto cpu = std::clock();
+        auto trial = coupling.preview(dt);
+        const auto stop = std::clock();
+        const double wall = std::chrono::duration<double>(Clock::now() - start).count();
+        if (!cells && cpu != std::clock_t(-1) && stop != std::clock_t(-1))
+            std::fprintf(stderr, "EQMOM_IDLE_PREVIEW mode=%s rank=%d wall=%.9g process_cpu=%.9g\n", policy,
+                comm.getRank(), wall, static_cast<double>(stop - cpu) / CLOCKS_PER_SEC);
         EXPECT_FALSE(probe.delay_pending.load());
+        return trial;
+    };
+    const auto reference = preview("off");
+    EXPECT_GT(reference.diagnostics().flow.source_evaluations, 1);
+    EXPECT_EQ(probe.helpers.load(), 0);
+    for (const auto* policy : {"sleep", "threads"})
+    {
+        SCOPED_TRACE(policy);
+        ScopedSetting execution(mode, policy);
+        probe.preparations = probe.evaluations = probe.helpers = 0;
+        const auto candidate = preview(policy);
         same_trial(candidate, reference);
         EXPECT_EQ(probe.preparations.load(), cells * candidate.diagnostics().flow.source_evaluations);
         EXPECT_EQ(probe.misplaced.load(), 0);
