@@ -2,8 +2,8 @@
  * @brief Native source execution, thermal replay and rollback with active and empty owners.
  */
 #include "solvers/details/LowMachEqmomNativeSources.hh"
+#include "solvers/unitTests/EqmomNodeTestSupport.hh"
 #include "solvers/unitTests/LowMachEqmomNativeFixtures.hh"
-#include "utils/testing_environment.hh"
 
 #include <algorithm>
 #include <atomic>
@@ -26,59 +26,8 @@ namespace
 using namespace native_eqmom_test;
 using Execution = MixtureEqmomProvider::EventExecution;
 
-class NodeEnvironment : public utils_test::KokkosEnvironment
-{
-    bool owns_mpi = false;
-
-    void SetUp() override
-    {
-#ifdef HAVE_TEUCHOS_MPI
-        int initialized = 0, level = MPI_THREAD_SINGLE;
-        MPI_Initialized(&initialized);
-        if (!initialized)
-        {
-            utils_test::configure_openmpi_local_test_backend();
-            ASSERT_EQ(MPI_Init_thread(nullptr, nullptr, MPI_THREAD_FUNNELED, &level), MPI_SUCCESS);
-            owns_mpi = true;
-        }
-        else
-            MPI_Query_thread(&level);
-        ASSERT_GE(level, MPI_THREAD_FUNNELED);
-#endif
-        utils_test::KokkosEnvironment::SetUp();
-    }
-
-    void TearDown() override
-    {
-        utils_test::KokkosEnvironment::TearDown();
-#ifdef HAVE_TEUCHOS_MPI
-        if (owns_mpi)
-            MPI_Finalize();
-#endif
-    }
-};
+using namespace eqmom_node_test;
 const auto environment = testing::AddGlobalTestEnvironment(new NodeEnvironment);
-
-struct ScopedSetting
-{
-    const char* name;
-    std::optional<std::string> original;
-
-    ScopedSetting(const char* key, const char* value) : name(key)
-    {
-        if (const auto* current = std::getenv(name))
-            original = current;
-        EXPECT_EQ(setenv(name, value, 1), 0);
-    }
-
-    ~ScopedSetting()
-    {
-        if (original)
-            setenv(name, original->c_str(), 1);
-        else
-            unsetenv(name);
-    }
-};
 
 class LowMachEqmomNodePreview : public testing::Test
 {
@@ -90,7 +39,6 @@ class LowMachEqmomNodePreview : public testing::Test
     }
 };
 
-constexpr char mode[] = "SIMPLEFLUID_EQMOM_NODE_MODE";
 constexpr double decay = .5 / dt;
 
 Seed seed(Vector position)
