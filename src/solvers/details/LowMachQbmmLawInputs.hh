@@ -4,6 +4,7 @@
 #pragma once
 
 #include "MoM/QbmmLawInputs.hh"
+#include "solvers/details/LowMachEqmomNativeThermal.hh"
 #include "solvers/details/LowMachQbmmExplicitTransport.hh"
 #include "solvers/details/LowMachQbmmState.hh"
 #include "utils/CompensatedSum.hh"
@@ -441,7 +442,17 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_transport_gates(const Flow::Optio
         double mass = 0;
         for (std::size_t s = 0; s < phase.moles.size(); ++s)
             mass += phase.moles[s] * phase.thermodynamics->catalog().species()[s].molarMass;
-        if (recovered_volumes.empty())
+        if (!recovered_volumes.empty())
+        {
+            volumes[p] = recovered_volumes[p];
+            specific_volumes[p] = kinetic ? kinetic_specific_volume(phase, volumes[p]) : volumes[p] / mass;
+        }
+        else if (eqmom_native_detail::active_capillary_family(options, p))
+        {
+            volumes[p] = eqmom_native_detail::sample_accepted_phase(cell, options, p).volume;
+            specific_volumes[p] = volumes[p] / mass;
+        }
+        else
         {
             auto composition = phase.moles;
             for (auto& amount : composition)
@@ -449,11 +460,6 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_transport_gates(const Flow::Optio
             const auto point = phase.thermodynamics->evaluate(phase.temperature, phase.absolute_pressure, composition);
             volumes[p] = mass / point.density;
             specific_volumes[p] = 1 / point.density;
-        }
-        else
-        {
-            volumes[p] = recovered_volumes[p];
-            specific_volumes[p] = kinetic ? kinetic_specific_volume(phase, volumes[p]) : volumes[p] / mass;
         }
         if (!std::isfinite(volumes[p]) || volumes[p] <= 0)
             throw std::invalid_argument("Native law input physical phase volume is not representable.");

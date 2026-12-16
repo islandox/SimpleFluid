@@ -82,6 +82,13 @@ Qualification compares uninterrupted continuation against in-memory checkpoints 
 
 ## Reporting and Diagnostics
 
+When a discrete QBMM family shares the mixture with a separate sectional
+family, the latter contributes to both dispersed and total gas fractions.
+For active sectional capillarity, use the sum of the Laplace-shifted
+bubble volumes. Mixture drift and barycentric velocity include each
+sectional family's stored drift momentum once. Reporting never calls its
+sample-slip law again.
+
 Call `qbmm_report()` (accepted state) or `qbmm_report(trial)` (retained candidate) collectively on either `LowMachMixtureSolver` or `ReactingMixtureCoupler`. Reports are immutable value snapshots that evaluate constitutive properties at retained $(p, T)$ without invoking kinetic/population callbacks; foreign, stale, or rank-mismatched trial selections reject collectively.
 
 | Report Section | Ownership, Units, and Semantics |

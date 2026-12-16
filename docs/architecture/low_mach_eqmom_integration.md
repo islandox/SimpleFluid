@@ -52,6 +52,14 @@ Add concise, opt-in sectional EQMOM configuration on `LowMachMixtureSolver::Opti
 5. `initialize(...)` validates every owned cell's sectional `eqmom_shape` against `phase_numbers[a]` and `phases[a].moles` via `certify_eqmom_mass` and native inversion/quadrature certification before accepting initial state.
 6. Axial planar `KineticEuler` admits native cylindrical azimuthal periodicity. The full-ring geometry check allows roundoff in the orthogonality of the Cartesian centroid and normal components. Transport treats the seam as an interior two-donor face. Other planar sectional schemes require closed topology.
 
+In a mixture with discrete QBMM on a separate phase, sectional Laplace
+pressure applies to the gas volume seen by discrete transport gates,
+node-slip laws, source callbacks and [mixture reports](qbmm_restart_and_reporting.md#reporting-and-diagnostics).
+Discrete kinetic transport samples the current corrector guess for the
+sectional stock. The later material stage samples the transported stock
+at the rate temperature. The discrete capillarity mode still requires
+all dispersed phases to be bound to discrete families.
+
 ### Single-Authority Cell & Snapshot State
 
 - On `LowMachMixtureSolver::CellState`:
