@@ -6,9 +6,13 @@
 #include "equations/CollectiveValidation.hh"
 #include "solvers/details/LowMachCoupledRestart.hh"
 #include "solvers/details/LowMachCoupledRestartIo.hh"
+#include "solvers/details/LowMachEqmomState.hh"
+#include "utils/CompensatedSum.hh"
 
 #include <Teuchos_CommHelpers.hpp>
 
+#include <algorithm>
+#include <cmath>
 #include <cstdint>
 #include <exception>
 #include <functional>
@@ -76,6 +80,43 @@ void validate_vessel_serializer(const CouplerView& view)
     const auto& ps = *vt->portable_serializer;
     require(!ps.identity.empty() && ps.revision > 0 && bool(ps.serialize) && bool(ps.restore),
         "VesselThermalPortableSerializer requires non-empty identity, positive revision, and serialize/restore hooks.");
+}
+
+// The global flow frame records the last interval independently of the cumulative receiver.
+void validate_escape_diagnostics(const CouplerView& view, const LowMachMixtureSolver::Diagnostics& diagnostics)
+{
+    const auto& surface = view.options.vented_surface;
+    const auto& escape = diagnostics.eqmom_escape;
+    const auto& families = view.flow.options().eqmom_families;
+    const bool enabled = surface && surface->escape_eqmom && diagnostics.vented_surface && diagnostics.correctors > 0;
+    require(escape.size() == (enabled ? families.size() : 0), "Coupled v14 escape phase layout differs.");
+    for (size_t a = 0; a < escape.size(); ++a)
+    {
+        require(escape[a].has_value() == bool(families[a]), "Coupled v14 escape family binding differs.");
+        if (!escape[a])
+            continue;
+        const auto& family = *families[a];
+        const auto& packet = *escape[a];
+        (void) eqmom_transport_detail::certify_eqmom_mass(
+            family, packet.species_moles, packet.moments.moments, packet.mass_kg);
+        detail::CompensatedSum<double> count;
+        for (size_t s = 0; s < family.segments().size(); ++s)
+            count += packet.moments.moments[family.moment_offset(s)];
+        require(packet.count == count.value() && packet.material_volume_m3 >= 0. &&
+                    packet.boundary_pressure_work_J == surface->ambient_pressure * packet.material_volume_m3,
+            "Coupled v14 escape count, volume or ambient work is inconsistent.");
+        if (packet.count == 0.)
+            require(packet.mass_kg == 0. && packet.material_volume_m3 == 0. && packet.internal_energy_J == 0. &&
+                        packet.physical_momentum == LowMachMixtureSolver::Vector{} &&
+                        packet.drift_momentum == LowMachMixtureSolver::Vector{} &&
+                        std::ranges::all_of(packet.moments.moments, [](double m) { return m == 0.; }),
+                "Coupled v14 empty escape packet contains gas or momentum.");
+        const double energy = packet.internal_energy_J, work = packet.boundary_pressure_work_J;
+        const double scale = std::max(std::abs(energy), work);
+        require(std::abs(packet.exported_enthalpy_J - (energy + work)) <=
+                    2. * std::numeric_limits<double>::epsilon() * scale,
+            "Coupled v14 outlet enthalpy differs from gas energy plus ambient work.");
+    }
 }
 
 std::vector<std::byte> encode_uniform_config(const CouplerView& view)
@@ -330,6 +371,7 @@ void Access::restore(const CouplerView& view, std::span<const std::byte> payload
     collective_detail::collective_local_validation(mesh, "Coupled v14 diagnostics validation",
         [&]
         {
+            validate_escape_diagnostics(view, prepared_flow.diagnostics);
             const std::size_t nr = view.options.mechanism->reactions().size();
             const std::size_t np = view.options.phases.size();
             const std::optional<std::size_t> local_faces =

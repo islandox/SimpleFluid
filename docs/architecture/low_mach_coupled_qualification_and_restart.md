@@ -105,6 +105,10 @@ Each rank writes a little-endian `uint64_t` / IEEE `binary64` shard containing:
      value of its stored accumulator before restore. Gas internal energy,
      enthalpy and momentum remain signed. Both components of each sum
      survive restore so a sub-ULP credit contributes to later increments.
+     The separate last-step flow packet must match the phase and family
+     layout, reconcile species, kg and moments, and report ambient work
+     and exported enthalpy on the same gas volume and energy basis.
+     A zero-count step cannot carry gas energy or impulse.
    - Per-rank `VesselThermal` serialized payload (if attached) plus accepted flow
      and coupler diagnostics (including `VesselThermalReceipt` and `TurbulenceDiagnostics`).
      The coupler interval-presence tag allows an initial image to omit interval
