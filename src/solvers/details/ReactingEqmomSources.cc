@@ -397,11 +397,28 @@ void append_configuration_signature(std::ostream& out, const ReactingMixtureOpti
     }
 }
 
-std::vector<double> refresh_rate_volumes(const Solver::Options& flow, Solver::CellState& guess)
+namespace
+{
+struct RateState
+{
+    std::vector<double> volumes;
+    std::optional<EqmomCapillaryFamilyState> capillary;
+};
+
+struct RateFamily
+{
+    std::size_t phase;
+    const SourceStock& predecessor;
+};
+
+RateState prepare_rate_state(
+    const Solver::Options& flow, Solver::CellState& guess, std::optional<RateFamily> source = {})
 {
     const auto anchor = std::ranges::find_if(guess.phases, [](const auto& phase) { return phase.temperature > 0; });
     const double temperature = anchor == guess.phases.end() ? 0. : anchor->temperature;
-    std::vector<double> volumes(guess.phases.size());
+    RateState rates;
+    auto& volumes = rates.volumes;
+    volumes.resize(guess.phases.size());
     for (std::size_t p = 0; p < guess.phases.size(); ++p)
     {
         auto& phase = guess.phases[p];
@@ -424,14 +441,22 @@ std::vector<double> refresh_rate_volumes(const Solver::Options& flow, Solver::Ce
             flow.eqmom_surface_tension_laws[p] && !flow.eqmom_surface_tension_laws[p]->identically_zero)
         {
             const auto& family = *flow.eqmom_families[p];
-            const auto frozen =
-                source_stock(family, {*guess.phase_numbers.at(p), *guess.eqmom_shape.at(p)}, phase.moles);
-            const auto result = solve_eqmom_capillary_family(family, frozen.population.number, frozen.moles,
-                frozen.moments, frozen.quadrature, *phase.thermodynamics, *flow.eqmom_surface_tension_laws[p],
-                phase.temperature, phase.absolute_pressure, flow.eqmom_model.capillary_branch,
-                flow.eqmom_model.capillary_domain, flow.qbmm_capillary_energy_basis);
+            const auto evaluate = [&](const SourceStock& frozen)
+            {
+                return solve_eqmom_capillary_family(family, frozen.population.number, frozen.moles, frozen.moments,
+                    frozen.quadrature, *phase.thermodynamics, *flow.eqmom_surface_tension_laws[p], phase.temperature,
+                    phase.absolute_pressure, flow.eqmom_model.capillary_branch, flow.eqmom_model.capillary_domain,
+                    flow.qbmm_capillary_energy_basis);
+            };
+            // Reuse the provider's exact frozen quadrature for both the rate state and its point inputs.
+            const bool selected = source && source->phase == p;
+            auto result = selected ? evaluate(source->predecessor)
+                                   : evaluate(source_stock(
+                                         family, {*guess.phase_numbers.at(p), *guess.eqmom_shape.at(p)}, phase.moles));
             volumes[p] = result.total_volume_m3;
             phase.internal_energy = result.total_internal_energy_J;
+            if (selected)
+                rates.capillary.emplace(std::move(result));
         }
         else if (!qbmm_detail::active_capillary_family(flow, p))
         {
@@ -450,7 +475,13 @@ std::vector<double> refresh_rate_volumes(const Solver::Options& flow, Solver::Ce
             phase.internal_energy = result.total_internal_energy_J;
         }
     }
-    return volumes;
+    return rates;
+}
+} // namespace
+
+std::vector<double> refresh_rate_volumes(const Solver::Options& flow, Solver::CellState& guess)
+{
+    return prepare_rate_state(flow, guess).volumes;
 }
 
 std::shared_ptr<SourceBatch> make_source_batch(
@@ -494,7 +525,7 @@ struct AdvancedFamily
 EqmomEventBatch prepare_family(const Solver::Options& flow, const ReactingMixtureOptions& options,
     const Solver::TransportSnapshot& snapshot, std::size_t cell, std::size_t p, Solver::CellState& guess,
     const CellSpeciesState& donor, const Faces::RawAmounts& raw, const SubstepSchedule* schedule,
-    SourceReceipt& receipt, std::vector<double>& volumes)
+    SourceReceipt& receipt, RateState& rates)
 {
     const auto& provider = *options.eqmom_population;
     const auto& catalog = options.mechanism->catalog();
@@ -515,10 +546,10 @@ EqmomEventBatch prepare_family(const Solver::Options& flow, const ReactingMixtur
     receipt.dissolved_predecessor_moles = guess.phases[liquid].moles;
     if (const auto bulk = provider.bulk_gas_phase)
         receipt.bulk_gas_predecessor_moles = guess.phases[*bulk].moles;
-    volumes = refresh_rate_volumes(flow, guess);
-    auto events =
-        provider.evaluate({family, p, cell, donor, receipt.predecessor.population, receipt.predecessor.quadrature,
-            volumes, guess.phases, snapshot.stage, snapshot.time_step, snapshot.accepted_time});
+    rates = prepare_rate_state(flow, guess, RateFamily{p, receipt.predecessor});
+    auto events = provider.evaluate({family, p, cell, donor, receipt.predecessor.population,
+        receipt.predecessor.quadrature, rates.volumes, guess.phases, snapshot.stage, snapshot.time_step,
+        snapshot.accepted_time, rates.capillary ? &*rates.capillary : nullptr});
     events.family_fingerprint = family.fingerprint();
     events.step_id = snapshot.accepted_generation;
     events.substep_id = 0;
@@ -526,7 +557,7 @@ EqmomEventBatch prepare_family(const Solver::Options& flow, const ReactingMixtur
     events.duration_s = snapshot.time_step;
     events.bulk_volume_m3 = snapshot.new_control_volumes.at(cell);
     if (events.film)
-        events.film->liquid_volume_m3 = volumes[liquid];
+        events.film->liquid_volume_m3 = rates.volumes[liquid];
     validate_counterparts(options, family, events);
     receipt.reused_substep_schedule = schedule && !schedule->leaves.empty();
     return events;
@@ -634,9 +665,9 @@ void apply_sources(const Solver::Options& flow, const ReactingMixtureOptions& op
         auto* schedule = schedules.empty() ? nullptr : &schedules.at(cell).at(p);
         auto& receipt = batch.cells[cell][p].emplace();
         // Keep the owner context operands alive while owner-only event laws execute.
-        std::vector<double> volumes;
+        RateState rates;
         const auto events =
-            prepare_family(flow, options, context.transport, cell, p, guess, donor, raw, schedule, receipt, volumes);
+            prepare_family(flow, options, context.transport, cell, p, guess, donor, raw, schedule, receipt, rates);
         auto result = advance_family(family, cell, donor, receipt.predecessor.population, events,
             options.eqmom_substep_controls, policy, schedule);
         publish_family(options, family, cell, p, guess, donor, raw, sums, gross, batch, receipt, result);
@@ -674,9 +705,9 @@ void apply_source_wave(const Solver::Options& flow, const ReactingMixtureOptions
             auto guess = make_guess(c);
             const auto* schedule = schedules.empty() ? nullptr : &schedules.at(c).at(phase);
             SourceJob job;
-            std::vector<double> volumes;
+            RateState rates;
             job.events = prepare_family(
-                flow, options, context.transport, c, phase, guess, donors[c], raw[c], schedule, job.receipt, volumes);
+                flow, options, context.transport, c, phase, guess, donors[c], raw[c], schedule, job.receipt, rates);
             if (schedule)
                 job.schedule = *schedule;
             const bool active = job.receipt.predecessor.population.number > 0 || !job.events.birth_atoms.empty() ||

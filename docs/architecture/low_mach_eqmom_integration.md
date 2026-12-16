@@ -106,6 +106,7 @@ sectional source.
 
 - `MixtureEqmomContext` passes the actual predecessor `CellSpeciesState`, predecessor `EqmomPopulationState` & `EqmomQuadratureRule`, current trial `PhaseThermalState` / EOS volumes, `SourceStageMetadata`, `owned_cell`, `accepted_time`, and `time_step`.
 - Source preparation evaluates each capillary family's frozen sectional stock at the current thermal guess and the Laplace-shifted pressure of each quadrature node. The carrier pressure can lie below the bare gas EOS minimum when all bubble pressures are admissible.
+- For an occupied family with active tension, `MixtureEqmomContext::capillary` exposes this same solved state during `evaluate`. Its `points[i].node` supplies the internal pressure, Laplace increment, radius, gas volume, signed energy and derivatives for `quadrature.points[i]`. The pointer is null for common pressure or a vacant predecessor. Copy required values into event laws before returning. These are predecessor samples, so an evolving mass or a newly born bubble needs its corresponding rate-law evaluation.
 - The user callback is deterministic, MPI-free, and returns an `EqmomEventBatch` for that cell/family.
 - **Execution order**: runs after chemistry, ordered face stages, and interphase stages on the actual predecessor state (mutually exclusive with legacy count-only `population_events` and discrete `qbmm_population` on the same phase).
 - The provider pairs constructive material with `Dissolved` in the
