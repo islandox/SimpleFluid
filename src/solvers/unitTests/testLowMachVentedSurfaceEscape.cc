@@ -600,10 +600,41 @@ TEST_F(LowMachVentedSurfaceEscape, IntactGasVolumeHeatingUsesRetainedBubblesAtTh
         input.heat.rate = VolumetricHeatRate{power_per_m3, SourceVolumeBasis::GasVolume};
         return input;
     };
+    int source_calls = 0;
+    controls.eqmom_population = std::make_shared<const MixtureEqmomProvider>(MixtureEqmomProvider{
+        {"intact rate sample", 1, v.catalog->fingerprint()}, [&](const MixtureEqmomContext& context)
+        {
+            ++source_calls;
+            const auto& state = context.phases[vapor];
+            const auto* sample = context.capillary;
+            EXPECT_NE(sample, nullptr);
+            if (!sample)
+                return EqmomEventBatch{};
+            EXPECT_EQ(sample->points.size(), context.quadrature.points.size());
+            EXPECT_EQ(sample->total_volume_m3, context.phase_volumes[vapor]);
+            EXPECT_EQ(sample->total_internal_energy_J, state.internal_energy);
+            near(sample->total_volume_m3, last_volume, last_volume, 2.e-11);
+            EXPECT_EQ(sample->d_surface_tension_dT_N_per_m_K, sigma_T);
+            for (size_t i = 0; i < sample->points.size(); ++i)
+            {
+                const auto& point = context.quadrature.points.at(i);
+                const auto& node = sample->points[i].node;
+                EXPECT_EQ(sample->points[i].sample.segment_index, point.segment_index);
+                EXPECT_EQ(node.mass_kg, point.physical_mass_kg);
+                EXPECT_EQ(node.count, point.weight);
+                const auto b = bubble_point(point.physical_mass_kg, state.temperature, state.absolute_pressure);
+                near(node.radius_m, b.radius, b.radius, 2.e-11);
+                near(node.absolute_pressure_pa, b.pressure, b.pressure, 2.e-11);
+                near(node.laplace_pressure_pa, b.pressure - state.absolute_pressure, b.pressure, 2.e-11);
+                near(node.internal_energy_J, b.energy, b.energy, 2.e-11);
+            }
+            return EqmomEventBatch{};
+        }});
     Coupler coupler(v.flow, controls);
     const auto trial = coupler.preview(dt);
     const auto& d = trial.diagnostics();
     EXPECT_GT(total(*v.mesh, evaluations), 1);
+    EXPECT_EQ(source_calls, evaluations);
     const double heat = power_per_m3 * dt * total(*v.mesh, last_volume);
     near(d.external_heat, heat, heat, 2.e-11);
     EXPECT_GT(heat, 0.);

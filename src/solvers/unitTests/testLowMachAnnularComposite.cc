@@ -918,6 +918,12 @@ struct VentedGas
                     {
                         EqmomEventBatch events;
                         const bool first = mesh->cell_geometry_global_id(static_cast<LO>(context.owned_cell)) == 0;
+                        EXPECT_EQ(context.capillary != nullptr, intact != nullptr);
+                        if (context.capillary)
+                        {
+                            EXPECT_EQ(context.capillary->points.size(), context.quadrature.points.size());
+                            EXPECT_EQ(context.capillary->total_volume_m3, context.phase_volumes[context.phase]);
+                        }
                         if (intact || first)
                             events.film = EqmomImplicitFilm{vapor, context.phase_volumes[0],
                                 [intact, fail = intact && first && intact->fail_first](
