@@ -170,6 +170,12 @@ struct MixtureEqmomReservoir
  */
 struct MixtureEqmomProvider
 {
+    enum class EventExecution
+    {
+        OwnerOnly,
+        DetachedThreadSafe
+    };
+
     const ThermalLawIdentity metadata;
     const std::function<EqmomEventBatch(const MixtureEqmomContext&)> evaluate;
     const std::shared_ptr<const PartialMolarEnthalpyLaw> dissolved_enthalpy{};
@@ -177,6 +183,12 @@ struct MixtureEqmomProvider
     const std::vector<MixtureEqmomReservoir> reservoirs{};
     const std::optional<std::size_t> bulk_gas_phase{}; ///< Explicit ordinary Resolved gas counterpart.
     const std::shared_ptr<const PartialMolarEnthalpyLaw> bulk_gas_enthalpy{};
+    /** `evaluate` always runs on the owner. `DetachedThreadSafe` allows a source wave for a single
+     * bound family. The owner can prepare multiple cells before executing their events. Returned event
+     * callables must be deterministic and independent of the context and live solver state. Invocation,
+     * copying and destruction of their captures must be reentrant and MPI-free.
+     */
+    const EventExecution event_execution = EventExecution::OwnerOnly;
 };
 /** Exact local supplied events and their raw endpoint replay proof; aligned with physical phases. */
 struct MixturePopulationEventReceipt

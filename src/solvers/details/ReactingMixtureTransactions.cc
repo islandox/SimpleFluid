@@ -1,6 +1,7 @@
 /** @file ReactingMixtureTransactions.cc
  * @brief Immutable reacting previews, collective commit, and rollback.
  */
+#include "MoM/details/EqmomNodePreview.hh"
 #include "equations/CollectiveValidation.hh"
 #include "solvers/details/LowMachPopulationSource.hh"
 #include "solvers/details/LowMachQbmmControllerRestart.hh"
@@ -446,8 +447,11 @@ ReactingMixtureCoupler::Trial ReactingMixtureCoupler::preview(double dt)
 
     std::optional<reacting_surface_detail::Preview> vented_preview;
     std::shared_ptr<Trial::Data> data;
+    std::optional<eqmom_source_detail::EqmomNodePreview> node;
     try
     {
+        if (d->options.eqmom_population)
+            node.emplace(mesh.owned_cell_map()->getComm(), d->source_engine.get());
         auto flow_trial = d->run_flow_preview(dt, target_surface, has_qbmm, receipt, vented_preview, vessel_tx);
         d->validate_preview_receipt(*receipt, flow_trial);
         d->retain_preview(this, flow_trial, *receipt, vented_preview, has_qbmm, data);
@@ -459,10 +463,14 @@ ReactingMixtureCoupler::Trial ReactingMixtureCoupler::preview(double dt)
     }
     catch (...)
     {
+        if (node)
+            node->close_collectively();
         if (vessel_session)
             vessel_session->restore_accepted(mesh);
         throw;
     }
+    if (node)
+        node->close_collectively();
     Trial result;
     result.d = std::move(data);
     return result;

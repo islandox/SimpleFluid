@@ -7,6 +7,12 @@
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "solvers/details/LowMachEqmomNativeSources.hh"
 #include "solvers/details/LowMachFaceSourceComposition.hh"
+#include <functional>
+
+namespace SimpleFluid::Reacting::eqmom_source_detail
+{
+class EqmomNodePreview;
+}
 
 namespace SimpleFluid::Reacting::eqmom_native_detail
 {
@@ -24,6 +30,13 @@ SIMPLEFLUID_SOLVERS_LOCAL void apply_sources(const Solver::Options& flow, const 
     const Solver::SourceStageContext& context, std::size_t cell, Solver::CellState guess, CellSpeciesState& donor,
     low_mach_faces::RawAmounts& raw, low_mach_faces::LocalSourceAccumulator& sums, std::vector<double>& gross,
     SourceBatch& receipt, SourceSchedules& schedules);
+
+SIMPLEFLUID_SOLVERS_LOCAL void apply_source_wave(const Solver::Options& flow, const ReactingMixtureOptions& options,
+    const Solver::SourceStageContext& context, std::size_t phase,
+    const std::function<Solver::CellState(std::size_t)>& make_guess, std::vector<CellSpeciesState>& donors,
+    std::vector<low_mach_faces::RawAmounts>& raw, low_mach_faces::LocalSourceAccumulator& sums,
+    std::vector<std::vector<double>>& gross, SourceBatch& receipt, SourceSchedules& schedules,
+    eqmom_source_detail::EqmomNodePreview& node);
 
 SIMPLEFLUID_SOLVERS_LOCAL std::vector<double> refresh_rate_volumes(
     const Solver::Options& flow, Solver::CellState& guess);

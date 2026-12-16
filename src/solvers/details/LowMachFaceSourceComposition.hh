@@ -198,15 +198,16 @@ struct ComposedSourceStage
  * prepare_chemistry is entirely MPI-free: copy actual advance_reactions(...).state,
  * retain ReactionAdvance::localReceipt channels (not rounded extent reports) in sums,
  * and provide prepared caloric T/p/EOS guesses.
- * No outer collective_local_validation may wrap this function: face adapters communicate.
+ * The optional post-face stage owns its own failure agreement, as it can communicate.
+ * No outer collective_local_validation may wrap this function.
  */
-using PostFaceLocalStage =
+using PostFaceStage =
     std::function<void(const Flow::SourceStageContext&, std::vector<CellSpeciesState>&, std::vector<RawAmounts>&,
         LocalSourceAccumulator&, std::vector<std::vector<double>>&, std::span<const Flow::CellState>)>;
 inline ComposedSourceStage compose_post_chemistry_faces(const Flow::SourceStageContext& context,
     const SpeciesCatalog& catalog, std::span<const LowMachFaceTransportAdapter* const> adapters,
     const std::function<void(const Flow::SourceStageContext&, LocalChemistryStage&)>& prepare_chemistry,
-    const PostFaceLocalStage& post_faces = {})
+    const PostFaceStage& post_faces = {})
 {
     collective_detail::require_uniform_value(
         context.mesh, static_cast<unsigned long long>(adapters.size()), "Ordered mixture face-stage count");
@@ -263,13 +264,8 @@ inline ComposedSourceStage compose_post_chemistry_faces(const Flow::SourceStageC
                 result.faces.push_back(std::make_shared<const Receipt>(std::move(face)));
             });
     }
-    collective_detail::collective_local_validation(context.mesh, "Frozen post-face interphase material stage",
-        [&]
-        {
-            if (post_faces)
-                post_faces(
-                    context, donors, donor_parts, chemistry.sums, chemistry.gross_events, chemistry.caloric_guesses);
-        });
+    if (post_faces)
+        post_faces(context, donors, donor_parts, chemistry.sums, chemistry.gross_events, chemistry.caloric_guesses);
     collective_detail::collective_local_validation(context.mesh, "Finalize composed raw source channels",
         [&]
         {
