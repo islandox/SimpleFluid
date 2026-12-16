@@ -630,7 +630,7 @@ PrimaryFit jacobi(
         upper = endpoint_distance(endpoint, -std::scalbn(c.scale, c.raw_exponent), low);
         x_high = 1 - upper;
     }
-    else if (distances && upper <= 1.5 * width)
+    else if (distances && upper <= 2 * width)
         upper = local_mean(c, high, true);
     if (distances)
         *distances = {std::abs(large), std::min(x_low, upper)};
@@ -824,6 +824,7 @@ struct CompactPath
     const Centered& c;
     const Primary& d;
     double limit;
+    Margins initial_margins = margins(c, c.y[2].value, c.y[3].value);
 
     [[nodiscard]] PrimaryFit fit(double u) const
     {
@@ -831,7 +832,10 @@ struct CompactPath
         const auto m = margins(c, v.value, third.value);
         if (!(m.left > 0 && m.right > 0))
             return {};
-        return clamped_three_kernels(c, local_mean(c, 0), v, third, evaluate(d[4], u), u * limit, m.left, m.right);
+        // Intersect the moving and initial margins before choosing the
+        // diagonal. If a pin moves outward, the initial cut remains active.
+        return clamped_three_kernels(c, local_mean(c, 0), v, third, evaluate(d[4], u), u * limit,
+            std::max(m.left, initial_margins.left), std::max(m.right, initial_margins.right));
     }
 
     [[nodiscard]] double compact_width() const
@@ -860,12 +864,12 @@ struct CompactPath
 
         const double dx = t[0].value, mean = local_mean(c, 0);
         const double left = mean / dx, right = c.complement.value / dx;
-        // Leave headroom even when the atomic shoulder already exceeds
-        // half the distance to the cut or fifteen standard deviations.
-        const auto cap = [&](double endpoint, double shoulder)
-        { return std::min(.5 * (endpoint + shoulder), std::max(15 * std::sqrt(c.y[2].value), 1.125 * shoulder)); };
-        const double left_cap = cap(left, (mean - initial.means[0]) / dx);
-        const double right_cap = cap(right, (initial.means[2] - mean) / dx);
+        const double left_ceiling = (mean - initial_margins.left) / dx;
+        const double right_ceiling = (c.complement.value - initial_margins.right) / dx;
+        const auto cap = [&](double ceiling, double shoulder)
+        { return std::min(ceiling, std::max(15 * std::sqrt(c.y[2].value), 2.5 * shoulder)); };
+        const double left_cap = cap(left_ceiling, (mean - initial.means[0]) / dx);
+        const double right_cap = cap(right_ceiling, (initial.means[2] - mean) / dx);
 
         // Enclose the moving margins, diagonal gap and both shoulder caps
         // on a whole interval. An endpoint-only bisection can skip a dip.
@@ -890,30 +894,35 @@ struct CompactPath
                 return false;
             const double root = std::sqrt(square.value);
             const auto radius = rounded(root, square.error() / (root + std::sqrt(square.value - square.error())), 0);
-            const auto side = [&](double distance, Value shift)
+            const auto side = [&](double distance, double ceiling, Value shift)
             {
                 const auto a = Value{(1 - theta) * distance} + Value{theta} * (radius - shift);
-                return JacobiSide{a, Value{2} * shift, variance};
+                // min is 1-Lipschitz. Retain the full enclosure at a change of pin.
+                return JacobiSide{
+                    {std::min(a.value, ceiling), a.input_error, a.arithmetic_error}, Value{2} * shift, variance};
             };
-            const auto l = side(left, half), r = side(right, -half);
+            const auto l = side(left, left_ceiling, half), r = side(right, right_ceiling, -half);
             if (!l.positive() || !r.positive())
                 return false;
             const auto lc = l.clearance(b2), rc = r.clearance(b2);
             if ((lc + rc).sign() <= 0)
                 return false;
 
-            // The selected diagonal is clamp(0, -lc, rc). A tighter
-            // left cut requires its clearance to exceed max(0,-rc).
-            // A looser cut follows directly from the margin.
-            const auto admissible = [&](double distance, Value slope, const JacobiSide& pin, Value opposite)
+            // The diagonal is clamp(0, -lc, rc). The margin includes
+            // equality, even when its own clearance is negative (pinned).
+            // For a strictly tighter cut the Schur complement requires
+            // c(D) >= max(0,-opposite). Certify strict interior there.
+            const auto admissible =
+                [&](double distance, double ceiling, Value slope, const JacobiSide& pin, Value opposite)
             {
-                if ((Value{distance} - pin.distance).sign() > 0)
+                if (distance == ceiling || (Value{distance} - pin.distance).sign() > 0)
                     return true;
                 const JacobiSide bound{Value{distance}, slope, variance};
                 const auto clearance = bound.clearance(b2);
                 return bound.positive() && clearance.sign() > 0 && (clearance + opposite).sign() > 0;
             };
-            return admissible(left_cap, skew, l, rc) && admissible(right_cap, -skew, r, lc);
+            return admissible(left_cap, left_ceiling, skew, l, rc) &&
+                   admissible(right_cap, right_ceiling, -skew, r, lc);
         };
 
         int budget = 4096;
@@ -934,8 +943,7 @@ struct CompactPath
 
     [[nodiscard]] double tail_target(double floor, double compact, bool reflect) const
     {
-        const auto initial = margins(c, c.y[2].value, c.y[3].value);
-        const double margin = reflect ? initial.right : initial.left;
+        const double margin = reflect ? initial_margins.right : initial_margins.left;
         const double mean = reflect ? c.complement.value : local_mean(c, 0);
         const double fallback = std::clamp(.8 * margin / mean, floor, compact);
         const auto tail = [&](double x, double width)
@@ -989,7 +997,7 @@ struct CompactPath
         const double target = (right < 1 ? (1 - right) * tail_target(floor, compact, false) : 0) +
                               (right > 0 ? right * tail_target(floor, compact, true) : 0);
         const double cap = .85 * compact;
-        return std::max(floor, .5 * (target + cap - std::hypot(target - cap, .03)));
+        return softmin_8(target, cap);
     }
 };
 
@@ -1023,20 +1031,37 @@ EqmomSegmentInversion try_center_pinned(const EqmomPopulationSchema& schema, std
                                          : reject(NoAdmissibleWidth);
 }
 
-double blend_weight(const EqmomSegmentInversion& result, JacobiDistances distances, double spread)
+struct Activation
+{
+    double phantom, edge;
+
+    [[nodiscard]] double weight(double span_gain) const
+    {
+        // Measure the span advantage in standard deviations. Taper the
+        // phantom contribution to zero at equal spans inside the safe
+        // zone. An edge activation is independent of span. As P -> 1
+        // the taper must vanish to exclude all unsafe partial mixtures.
+        if (phantom == 1)
+            return span_gain > 0 || edge > 0 ? 1 : 0;
+        const double gain = std::hypot(std::max(0., span_gain), edge);
+        const double guarded = phantom * smoothstep(gain / (1 - phantom));
+        return 1 - (1 - guarded) * (1 - edge);
+    }
+};
+
+Activation blend_weight(const EqmomSegmentInversion& result, JacobiDistances distances, double spread)
 {
     const auto& a = result.components[0];
     const auto& b = result.components[1];
     const double ratio = std::min(a.weight, b.weight) / std::max(a.weight, b.weight);
+    const double fraction = ratio / (1 + ratio);
     const double distance = distances.farthest / spread;
     const double eta = distances.clearance / a.width;
-    const double edge = smoothstep((1.5 - eta) / .45);
-    if (distance <= 15 || ratio >= 1e-5 / (1 - 1e-5))
-        return edge;
-    const double fraction = ratio / (1 + ratio);
-    const double phantom =
-        (fraction <= 1e-6 ? 1 : smoothstep(-5 - std::log10(fraction))) * smoothstep((distance - 15) / 10);
-    return 1 - (1 - phantom) * (1 - edge);
+    const double far = smoothstep((distance - 6) / 6);
+    const double rare = fraction <= 1e-4 ? 1 : fraction >= 1e-3 ? 0 : smoothstep(-3 - std::log10(fraction));
+    // A smooth union saturates on either signal, including far primaries
+    // whose count fraction is still in the interior of the rarity ramp.
+    return {1 - (1 - far) * (1 - rare), smoothstep((2 - eta) / .5)};
 }
 
 PrimaryFit blend(const EqmomSegmentInversion& two, const EqmomSegmentInversion& three, double chi, double count)
@@ -1240,11 +1265,21 @@ EqmomSegmentInversion invert_positive(
     }
     if (extended && (result.status == TwoKernels || result.status == NoAdmissibleWidth || saturated_boundary))
     {
-        const double chi = result.status == TwoKernels ? blend_weight(result, distances, std::sqrt(y[2].value)) : 1.;
-        if (chi > 0)
+        const double spread = std::sqrt(y[2].value);
+        const auto activation =
+            result.status == TwoKernels ? blend_weight(result, distances, spread) : Activation{0, 1};
+        if (activation.phantom > 0 || activation.edge > 0)
         {
             const auto three = try_center_pinned(schema, r, input, c, primary, local_limit.value);
-            if (three.valid())
+            if (!three.valid())
+                return result;
+            if (activation.edge == 1)
+                return three;
+            const double two_span = result.components[1].local_mean - result.components[0].local_mean;
+            const double three_span = three.components[2].local_mean - three.components[0].local_mean;
+            const double chi =
+                activation.weight((two_span - three_span) / std::scalbn(c.scale * spread, c.raw_exponent));
+            if (chi > 0)
                 return chi == 1 ? three : certificate(blend(result, three, chi, input[0]), BlendedKernels);
         }
     }

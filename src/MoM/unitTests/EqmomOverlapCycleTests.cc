@@ -288,9 +288,14 @@ std::array<double, 2> max_cycle_errors(
 
 TEST(EqmomOverlapTest, SchemeAResolvedReversalImprovesMomentAndJoinMassAccuracy)
 {
-    const auto reference = reference_cycle(4096, 64);
-    const auto fewer_particles = reference_cycle(2048, 64);
-    const auto larger_steps = reference_cycle(4096, 32);
+    // Resolve the smaller difference between the two closures with
+    // another temporal refinement. Retain the previous reference and
+    // require both independent uncertainty estimates to improve.
+    const auto reference = reference_cycle(4096, 128);
+    const auto fewer_particles = reference_cycle(2048, 128);
+    const auto larger_steps = reference_cycle(4096, 64);
+    const auto coarse_space = reference_cycle(2048, 64);
+    const auto coarse_time = reference_cycle(4096, 32);
     for (const bool smooth : {false, true})
         for (const auto& leg : reference)
             for (const double mass : leg.traffic[smooth])
@@ -307,9 +312,16 @@ TEST(EqmomOverlapTest, SchemeAResolvedReversalImprovesMomentAndJoinMassAccuracy)
             error[smooth] = max_cycle_errors(*actual, reference, smooth);
             const auto space = max_cycle_errors(fewer_particles, reference, smooth);
             const auto time = max_cycle_errors(larger_steps, reference, smooth);
+            const auto previous_space = max_cycle_errors(coarse_space, larger_steps, smooth);
+            const auto previous_time = max_cycle_errors(coarse_time, larger_steps, smooth);
             for (std::size_t metric = 0; metric < error[smooth].size(); ++metric)
+            {
                 uncertainty[smooth][metric] = space[metric] + time[metric];
+                EXPECT_LT(uncertainty[smooth][metric], previous_space[metric] + previous_time[metric]);
+            }
             const auto key = std::to_string(steps) + (smooth ? "_overlap" : "_hard");
+            RecordProperty(
+                "coarse_errors_" + key, ::testing::PrintToString(max_cycle_errors(*actual, larger_steps, smooth)));
             RecordProperty("max_errors_" + key, ::testing::PrintToString(error[smooth]));
             RecordProperty("reference_uncertainty_" + key, ::testing::PrintToString(uncertainty[smooth]));
             for (std::size_t leg = 0; leg < actual->size(); ++leg)
