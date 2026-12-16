@@ -87,8 +87,8 @@ void validate_boundary(const Mesh& mesh, const Flow::Options& options, const Bou
                     const auto* law = options.eqmom_surface_tension_laws.empty()
                                           ? nullptr
                                           : options.eqmom_surface_tension_laws[a].get();
-                    require(!law || law->identically_zero || (intact && kinetic),
-                        "Active surface tension requires intact kinetic bubble escape.");
+                    require(!law || law->identically_zero || intact,
+                        "Active surface tension requires intact bubble escape.");
                     require(!kinetic || model.use_supplied_drift ||
                                 (!options.eqmom_slip_laws.empty() && options.eqmom_slip_laws[a]),
                         "Vented kinetic escape requires a supplied drift or sample law.");
