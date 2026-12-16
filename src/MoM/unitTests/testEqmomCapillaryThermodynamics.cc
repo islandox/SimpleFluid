@@ -523,11 +523,11 @@ struct Case
     {
     }
 
-    Case(double lower, double upper)
+    Case(double lower, double upper, EqmomInversionVersion inversion = EqmomInversionVersion::StrictCentered)
         : schema(catalog, catalog->fingerprint(), "replay", GasRole{}, xscale, {{1, 1.}},
               {{lower, upper, EqmomKernelKind::Beta, 2, 4, 11, EqmomCoordinateKind::CubeRootPhysicalMass}},
               EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::FiniteOutletRequired,
-              {.inversion = EqmomInversionVersion::StrictCentered}),
+              {.inversion = inversion}),
           surface("zero-replay-tension", 1, 270., 520., true, [](double) { return SurfaceTensionPoint{}; })
     {
     }
@@ -1024,7 +1024,7 @@ TEST(EqmomThermalReplayTest, GroupedContinuousFilmReplaysSubnormalTerminalDonors
     const EqmomPopulationState state{count, eqmom_pack_moments(c.schema, count, moles, moments)};
     moments = eqmom_unpack_moments(c.schema, count, moles, state.shape);
     const auto inversion = invert_eqmom_moments(c.schema, moments);
-    ASSERT_EQ(inversion.segments.front().status, EqmomInversionStatus::TwoKernels);
+    ASSERT_EQ(inversion.segments.front().status, EqmomInversionStatus::BlendedKernels);
     auto rule = build_eqmom_quadrature(c.schema, moments, inversion);
 
     CellSpeciesState stocks(*c.catalog);
@@ -1095,7 +1095,9 @@ TEST(EqmomThermalReplayTest, GroupedContinuousFilmReplaysSubnormalTerminalDonors
 
 TEST(EqmomThermalReplayTest, SingularR196ExitReplaysRestrictedInventoryAndRejectsTampering)
 {
-    const Case c(1.8667888253607224e-22, 4.4078864244546934e-14);
+    // Exercise the singular donor explicitly. StrictCentered now selects
+    // an interior three-kernel measure before reaching this shape.
+    const Case c(1.8667888253607224e-22, 4.4078864244546934e-14, EqmomInversionVersion::LegacyContinuation);
     constexpr double count = 11988217459.369318;
     constexpr double dissolved = 1.1548680896268904e-05 * .002 / molecular_weight;
     const std::vector moles{1.7563154854486969e-07 * .002 / molecular_weight};
@@ -1179,25 +1181,23 @@ TEST(EqmomThermalReplayTest, R196CelataFilmPreservesBothExitLegsAndCapillaryRedi
         std::array<double, 2> exit_energy, exit_tangent; // Exiting film, terminal removal.
         double gamma, gamma_tangent;
     };
-    // Frozen nonideal replay of the lower exit at 6fb29030.
+    // Step 10 uses the blended measure. The two singular Step 11
+    // controls retain the frozen 6fb29030 nonideal exit references.
     const std::array references{
-        Reference{{-2.0856428466678595e-11, -3.9108193658392585e-11},
-            {-6.9405276973786668e-20, -1.3021371089006639e-19},
-            -2.2042919565582399e-13, 9.6562562553780139e-19},
-        Reference{{-4.2266497604219122e-10, -1.233469232430643e-8},
-            {-5.0278075882684953e-18, -1.4672906867224818e-16},
+        Reference{{-1.7652295644323936e-11, -3.340472991722158e-11}, {-5.8742323398778114e-20, -1.1122242806955389e-19},
+            -1.8781089242917984e-13, 8.2276486560073702e-19},
+        Reference{{-4.2266497604219122e-10, -1.233469232430643e-8}, {-5.0278075882684953e-18, -1.4672906867224818e-16},
             -6.8285215017570209e-11, 2.9920955498981464e-16},
-        Reference{{-2.0981170015315615e-8, -4.3012335272040219e-11},
-            {-2.4957027450148683e-16, -5.1178873415313328e-19},
+        Reference{{-2.0981170015315615e-8, -4.3012335272040219e-11}, {-2.4957027450148683e-16, -5.1178873415313328e-19},
             -2.9074943875607571e-13, 1.2694469759729846e-18}};
 
     // A weak finite tension admits every positive terminal mass on the test EOS branch,
     // including the wide trial's small surviving products next to complete exhaustion.
     const SurfaceTensionLaw tension{"weak-linear-tension", 1, 270., 520., false,
         [](double t) { return SurfaceTensionPoint{std::fma(-1e-7, t - t0, 5e-5), -1e-7}; }};
-    const Case c(eqmom_test::r196_source_schema(), tension);
     for (std::size_t i = 0; i < references.size(); ++i)
     {
+        const Case c(i == 0 ? eqmom_test::r196_source_schema() : eqmom_test::r196_frozen_source_schema(), tension);
         const auto& trial = eqmom_test::r196_film_trials.at(i);
         const auto& reference = references[i];
         SCOPED_TRACE(trial.name);
@@ -1220,7 +1220,8 @@ TEST(EqmomThermalReplayTest, R196CelataFilmPreservesBothExitLegsAndCapillaryRedi
 
         // Cancellation in total enthalpy can hide a change in the small outlet leg.
         std::array<Sum, 4> energy, tangent;
-        std::array<Sum, 2> surviving_energy, surviving_tangent;
+        std::array<Sum, 4> expected_energy, expected_tangent;
+        Sum expected_gamma, expected_gamma_tangent;
         Sum gamma, gamma_tangent;
         std::size_t positive_outlets = 0;
         const double temperature = replay.anchors.front().temperature_K;
@@ -1254,15 +1255,15 @@ TEST(EqmomThermalReplayTest, R196CelataFilmPreservesBothExitLegsAndCapillaryRedi
             }
             energy[leg] += material.family_energy_J;
             tangent[leg] += material.family_energy_pressure_tangent;
-            // Compute each surviving allocation's enthalpy from its physical
+            // Compute each allocation's enthalpy from its physical
             // kg and the original donor EOS at the common thermal anchor.
             const double kg = allocation.count * (allocation.product_mass_kg - allocation.donor_mass_kg);
             if (leg == 0)
             {
-                surviving_energy[leg] += kg * (liquid_energy(temperature, p0, 0.) + p0 * liquid_volume(p0));
-                surviving_tangent[leg] += kg * (liquid_cv * temperature_prime + liquid_volume(p0));
+                expected_energy[leg] += kg * (liquid_energy(temperature, p0, 0.) + p0 * liquid_volume(p0));
+                expected_tangent[leg] += kg * (liquid_cv * temperature_prime + liquid_volume(p0));
             }
-            else if (leg == 1)
+            else if (allocation.donor_mass_kg > 0.)
             {
                 const double mass = allocation.donor_mass_kg;
                 const auto donor = bubble(mass, temperature, p0, 0., sigma);
@@ -1273,8 +1274,14 @@ TEST(EqmomThermalReplayTest, R196CelataFilmPreservesBothExitLegsAndCapillaryRedi
                 const double radius_prime = (mass * gas_r * temperature_prime - free_volume * pressure_term) /
                                             (area * (donor.q + stiffening) - free_volume * laplace_slope);
                 const double pressure_prime = pressure_term - laplace_slope * radius_prime;
-                surviving_energy[leg] += kg * ((gas_cv + gas_r) * temperature + covolume * donor.q);
-                surviving_tangent[leg] += kg * ((gas_cv + gas_r) * temperature_prime + covolume * pressure_prime);
+                expected_energy[leg] += kg * ((gas_cv + gas_r) * temperature + covolume * donor.q);
+                expected_tangent[leg] += kg * ((gas_cv + gas_r) * temperature_prime + covolume * pressure_prime);
+                if (leg == 3)
+                {
+                    const double area_factor = -2 * allocation.count * area / 3;
+                    expected_gamma += area_factor * sigma;
+                    expected_gamma_tangent += area_factor * (sigma_prime + 2 * sigma * radius_prime / r);
+                }
             }
         }
         ASSERT_EQ(replay.disappearances.size(), positive_outlets);
@@ -1290,18 +1297,17 @@ TEST(EqmomThermalReplayTest, R196CelataFilmPreservesBothExitLegsAndCapillaryRedi
         for (std::size_t leg = 0; leg < energy.size(); ++leg)
         {
             SCOPED_TRACE(leg);
-            if (leg < surviving_energy.size())
+            EXPECT_GT(std::abs(expected_energy[leg].value()), 0.);
+            near(energy[leg].value(), expected_energy[leg].value());
+            near(tangent[leg].value(), expected_tangent[leg].value());
+            if (leg >= 2)
             {
-                EXPECT_GT(std::abs(surviving_energy[leg].value()), 0.);
-                near(energy[leg].value(), surviving_energy[leg].value());
-                near(tangent[leg].value(), surviving_tangent[leg].value());
-            }
-            else
-            {
-                near(energy[leg].value(), reference.exit_energy[leg - surviving_energy.size()]);
-                near(tangent[leg].value(), reference.exit_tangent[leg - surviving_tangent.size()]);
+                near(energy[leg].value(), reference.exit_energy[leg - 2]);
+                near(tangent[leg].value(), reference.exit_tangent[leg - 2]);
             }
         }
+        near(gamma.value(), expected_gamma.value());
+        near(gamma_tangent.value(), expected_gamma_tangent.value());
         near(gamma.value(), reference.gamma);
         near(gamma_tangent.value(), reference.gamma_tangent);
     }

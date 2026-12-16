@@ -137,10 +137,12 @@ SIMPLEFLUID_SOLVERS_LOCAL EqmomOwnedCellReport evaluate(const Mesh& mesh, std::s
     {
         const auto& inverted = inversion.segments[r];
         const auto block = moments.segment(schema, r);
-        const auto classification = inverted.status == EqmomInversionStatus::ThreeKernels
-                                        ? status_count - 1
-                                        : static_cast<std::size_t>(inverted.status);
         require(inverted.valid(), "EQMOM report contains an inadmissible segment.");
+        auto classification = static_cast<std::size_t>(inverted.status);
+        if (inverted.status == EqmomInversionStatus::ThreeKernels)
+            classification = 6;
+        else if (inverted.status == EqmomInversionStatus::BlendedKernels)
+            classification = 7;
         ++totals.classifications[status_count * r + classification];
 
         Geometry geometry;
