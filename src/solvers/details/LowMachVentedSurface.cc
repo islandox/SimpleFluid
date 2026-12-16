@@ -28,6 +28,7 @@ void validate_boundary(const Mesh& mesh, const Flow::Options& options, const Bou
     std::optional<Flow::Vector> acceleration)
 {
     require_uniform_value(mesh, int(boundary.escape_eqmom), "Vented sectional escape selection");
+    require_uniform_value(mesh, static_cast<unsigned>(boundary.escape_policy), "Vented sectional outlet policy");
     require_uniform_value(mesh, boundary.ambient_pressure, "Vented ambient pressure");
     collective_local_validation(mesh, "Native vented surface boundary",
         [&]
@@ -69,6 +70,9 @@ void validate_boundary(const Mesh& mesh, const Flow::Options& options, const Bou
                     require(mesh.is_geometry_exterior_face(static_cast<LO>(f)) &&
                                 mesh.face_area_vector(static_cast<LO>(f)).component(axis) > 0.,
                         "Vented cap contains a non-upper boundary face.");
+            const bool intact = boundary.escape_policy == EqmomEscapePolicy::IntactBubbles;
+            require(boundary.escape_policy == EqmomEscapePolicy::CapillaryFree || (intact && boundary.escape_eqmom),
+                "Select a valid sectional outlet and enable escape for intact bubbles.");
             if (!boundary.escape_eqmom)
                 return;
             const auto& model = options.eqmom_model;
@@ -83,7 +87,8 @@ void validate_boundary(const Mesh& mesh, const Flow::Options& options, const Bou
                     const auto* law = options.eqmom_surface_tension_laws.empty()
                                           ? nullptr
                                           : options.eqmom_surface_tension_laws[a].get();
-                    require(!law || law->identically_zero, "Vented sectional escape requires capillary-free families.");
+                    require(!law || law->identically_zero || (intact && kinetic),
+                        "Active surface tension requires intact kinetic bubble escape.");
                     require(!kinetic || model.use_supplied_drift ||
                                 (!options.eqmom_slip_laws.empty() && options.eqmom_slip_laws[a]),
                         "Vented kinetic escape requires a supplied drift or sample law.");

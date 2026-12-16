@@ -2,6 +2,8 @@
 #include "geometry/mesh/MultiRegionMesh.hh"
 #include "solvers/LowMachEqmom.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
+#include "solvers/unitTests/CoupledRestartTestSupport.hh"
+#include "solvers/unitTests/QbmmRestartTestSupport.hh"
 #include "utils/testing_environment.hh"
 
 #include <Teuchos_CommHelpers.hpp>
@@ -378,6 +380,344 @@ void check_surface(const Vessel& v, const Coupler::Trial& trial)
             EXPECT_EQ(flux.carrier_volume_flux, flux.mesh_volume_flux);
         }
     EXPECT_GT(total(*v.mesh, faces), 0);
+}
+
+// A shifted gas distinguishes e(T,p_b) from e(T,p_carrier) even at uniform T.
+// Solve the Young-Laplace radius cubic independently of the pressure solver.
+constexpr double pressure_shift = .25, sigma0 = .0625, sigma_T = -.00390625;
+struct BubblePoint
+{
+    double radius, volume, pressure, energy;
+};
+
+BubblePoint bubble_point(double mass, double t, double p)
+{
+    const double sigma = sigma0 + sigma_T * (t - initial_temperature);
+    constexpr double sphere = 4. * std::numbers::pi / 3.;
+    double lo = 0., hi = std::cbrt(mass * t / (sphere * (p + pressure_shift)));
+    for (int i = 0; i < 64; ++i)
+    {
+        const double r = std::midpoint(lo, hi);
+        if (sphere * r * r * ((p + pressure_shift) * r + 2. * sigma) < mass * t)
+            lo = r;
+        else
+            hi = r;
+    }
+    const double r = std::midpoint(lo, hi), volume = sphere * r * r * r;
+    return {r, volume, p + 2. * sigma / r,
+        mass * (energy_reference + cv * (t - initial_temperature)) + pressure_shift * volume};
+}
+
+constexpr std::array signed_slip{speed, -.5 * speed};
+
+void seed_intact(Vessel& v)
+{
+    v.gas = std::make_shared<const MixtureThermodynamics>(v.catalog, bounds, EOSKind::Gas,
+        EnthalpyPressureDependence::PressureIndependent,
+        [](double t, double p, std::span<const double> x)
+        {
+            const double volume = t / (p + pressure_shift), rho = 1. / volume;
+            const double energy = energy_reference + cv * (t - initial_temperature) + pressure_shift * volume;
+            return MixtureThermodynamicPoint{rho, energy, energy + p * volume,
+                cv + pressure_shift / (p + pressure_shift), -pressure_shift * volume / (p + pressure_shift), -rho / t,
+                1. / t, {p * x[0], p * x[1], p * x[2]}, {}};
+        });
+    const auto id = v.catalog->fingerprint();
+    v.options.qbmm_eos_law_identities = {
+        ThermalLawIdentity{"incompressible pool", 1, id}, ThermalLawIdentity{"pressure-dependent gas energy", 1, id}};
+    v.options.eqmom_surface_tension_laws = {nullptr,
+        std::make_shared<const SurfaceTensionLaw>(SurfaceTensionLaw{"linear surface tension", 1,
+            bounds.minimum_temperature, bounds.maximum_temperature, false,
+            [](double t) { return SurfaceTensionPoint{sigma0 + sigma_T * (t - initial_temperature), sigma_T}; }})};
+    if (!v.config.supplied_drift)
+        v.options.eqmom_slip_laws = {nullptr,
+            std::make_shared<const Flow::EqmomNativeSlipLaw>(Flow::EqmomNativeSlipLaw{"two-speed intact outlet", 1, id,
+                [](const EqmomSlipSample& sample, const EqmomSolverCell& cell)
+                {
+                    const auto expected =
+                        bubble_point(sample.point.physical_mass_kg, sample.temperature_K, cell.carrier_pressure_pa);
+                    near(sample.radius_m, expected.radius, expected.radius, 2.e-11);
+                    near(sample.volume_m3, expected.volume, expected.volume, 2.e-11);
+                    near(sample.absolute_pressure_pa, expected.pressure, expected.pressure, 2.e-11);
+                    near(sample.internal_energy_J, expected.energy, expected.energy, 2.e-11);
+                    return Vector{0., 0., signed_slip.at(sample.point.segment_index)};
+                },
+                [](size_t, const Vector& a) { return speed * a.norm(); }})};
+    for (size_t c = 0; c < v.initial.cells.size(); ++c)
+    {
+        auto& cell = v.initial.cells[c];
+        const auto lid = static_cast<LO>(c);
+        auto& gas = cell.phases[vapor];
+        gas.thermodynamics = v.gas;
+        if (!v.config.seed_all_layers && v.mesh->cell_centroid(lid).z < v.height - .5)
+            continue;
+        double gas_volume = 0., gas_energy = 0.;
+        EqmomExpandedMoments moments{std::vector<double>(v.family->total_moment_width())};
+        for (size_t bin = 0; bin < bubble_counts.size(); ++bin)
+        {
+            const auto physical = bubble_point(mean_masses[bin], initial_temperature, ambient);
+            gas_volume += bubble_counts[bin] * physical.volume;
+            gas_energy += bubble_counts[bin] * physical.energy;
+            auto raw = moments.segment(*v.family, bin);
+            for (size_t k = 0; k < raw.size(); ++k)
+                raw[k] = std::ldexp(bubble_counts[bin], -static_cast<int>(k));
+        }
+        const double mass = v.config.density * (v.mesh->cell_volume(lid) - gas_volume);
+        auto& liquid = cell.phases[solution];
+        liquid.moles.front() = mass - liquid.moles.back();
+        liquid.internal_energy = mass * energy_reference;
+        gas.moles.back() = seeded_kg;
+        gas.internal_energy = gas_energy;
+        gas.temperature = initial_temperature;
+        cell.phase_numbers[vapor] = seeded_count;
+        cell.eqmom_shape[vapor] = eqmom_pack_moments(*v.family, seeded_count, gas.moles, moments);
+    }
+}
+
+MixtureVentedSurfaceOptions intact_surface(const Vessel& v)
+{
+    auto surface = v.surface(true);
+    surface.eqmom_escape_policy = EqmomEscapePolicy::IntactBubbles;
+    return surface;
+}
+
+TEST_F(LowMachVentedSurfaceEscape, IntactKineticEscapeCarriesLaplaceVolumeSignedGasEnergyAndImpulse)
+{
+    constexpr double heat = .5;
+    Vessel v({0., 1.}, {0., 1.}, false, {.capillary = true, .scheme = Scheme::KineticEuler});
+    seed_intact(v);
+    v.initialize();
+    EXPECT_EQ(total(*v.mesh, int(v.mesh->num_owned_cells() == 0)), ranks() - 1);
+    auto surface = intact_surface(v);
+    bool fail = false;
+    surface.validate_preview = [&](const auto&)
+    {
+        if (fail && Tpetra::getDefaultComm()->getRank() == 0)
+            throw std::runtime_error("Injected receiver rejection after intact escape.");
+    };
+    Coupler coupler(v.flow, v.reacting(surface, heat));
+    const auto before = inventory(v, v.flow->state());
+    const auto initial = coupler.checkpoint();
+    const auto epoch = v.mesh->geometry_epoch();
+    const auto trial = coupler.preview(dt);
+    check_surface(v, trial);
+    const auto& d = trial.diagnostics();
+    const auto& outgoing = d.flow.eqmom_escape.at(vapor).value();
+    const auto small = bubble_point(mean_masses[0], initial_temperature, ambient);
+    const auto large = bubble_point(mean_masses[1], initial_temperature, ambient);
+    const double n = dt * speed * bubble_counts[0], mass = n * mean_masses[0], volume = n * small.volume;
+    near(outgoing.count, n, n);
+    near(outgoing.mass_kg, mass, mass);
+    near(outgoing.species_moles.at(2), mass, mass);
+    near(outgoing.internal_energy_J, n * small.energy, n * small.energy);
+    EXPECT_LT(outgoing.internal_energy_J, 0.);
+    near(outgoing.material_volume_m3, volume, volume);
+    EXPECT_LT(outgoing.material_volume_m3, mass * initial_temperature / ambient);
+    near(outgoing.boundary_pressure_work_J, ambient * volume, ambient * volume);
+    near(outgoing.exported_enthalpy_J, n * small.energy + ambient * volume, ambient * volume);
+    near(outgoing.physical_momentum, {0., 0., speed * mass}, speed * mass);
+    near(outgoing.drift_momentum, {0., 0., speed * mass}, speed * mass);
+    for (size_t bin = 0; bin < bubble_counts.size(); ++bin)
+    {
+        const auto raw = outgoing.moments.segment(*v.family, bin);
+        for (size_t k = 0; k < raw.size(); ++k)
+            near(raw[k], bin == 0 ? std::ldexp(n, -static_cast<int>(k)) : 0., bin == 0 ? n : 0.);
+    }
+    const double liquid_mass =
+        v.config.density * (1. - bubble_counts[0] * small.volume - bubble_counts[1] * large.volume);
+    const auto retained_volume = [&](double t)
+    {
+        return (bubble_counts[0] - n) * bubble_point(mean_masses[0], t, ambient).volume +
+               bubble_counts[1] * bubble_point(mean_masses[1], t, ambient).volume;
+    };
+    const double capacity = liquid_mass * cp_liquid + (seeded_kg - mass) * cv;
+    double lo = initial_temperature, hi = initial_temperature + heat / capacity;
+    for (int i = 0; i < 60; ++i)
+    {
+        const double t = std::midpoint(lo, hi);
+        if (capacity * (t - initial_temperature) +
+                (ambient + pressure_shift) * (retained_volume(t) - retained_volume(initial_temperature)) <
+            heat)
+            lo = t;
+        else
+            hi = t;
+    }
+    const double t = std::midpoint(lo, hi), level = liquid_mass / v.config.density + retained_volume(t);
+    near(d.vented_surface->geometry_elevation, level, 1., 3.e-10);
+    near(d.flow.vented_surface->gas_volume_m3, retained_volume(t), retained_volume(t));
+    near(d.flow.pressure_work, -ambient * (level - 1. + volume), ambient * volume);
+    for (const auto& cell : trial.state().cells)
+    {
+        near(cell.phases[vapor].temperature, t, t);
+        near(cell.phases[vapor].absolute_pressure, ambient, ambient);
+        near(cell.phases[vapor].internal_energy,
+            (seeded_kg - mass) * (energy_reference + cv * (t - initial_temperature)) +
+                pressure_shift * retained_volume(t),
+            seeded_kg * cv * t);
+    }
+    check_open_budget(before, inventory(v, trial.state()), d, &outgoing);
+    fail = true;
+    EXPECT_THROW((void) coupler.preview(dt), std::exception);
+    EXPECT_EQ(v.mesh->geometry_epoch(), epoch);
+    EXPECT_EQ(coupler.diagnostics().vented_surface->receiver.at(vapor)->mass_kg, 0.);
+    coupler.commit(trial);
+    const auto& receiver = coupler.diagnostics().vented_surface->receiver.at(vapor).value();
+    EXPECT_EQ(receiver.mass_kg, outgoing.mass_kg);
+    EXPECT_EQ(receiver.internal_energy_J, outgoing.internal_energy_J);
+    EXPECT_EQ(receiver.material_volume_m3, outgoing.material_volume_m3);
+    EXPECT_EQ(receiver.physical_momentum, outgoing.physical_momentum);
+    EXPECT_THROW(coupler.commit(trial), std::exception);
+    EXPECT_EQ(coupler.diagnostics().vented_surface->receiver.at(vapor)->mass_kg, outgoing.mass_kg);
+    coupler.restore(initial);
+    EXPECT_EQ(coupler.diagnostics().vented_surface->receiver.at(vapor)->mass_kg, 0.);
+    EXPECT_EQ(v.flow->state().time, 0.);
+}
+
+TEST_F(LowMachVentedSurfaceEscape, IntactOutletRequiresExplicitAndUniformSelection)
+{
+    Vessel v({0., 1.}, {0., 1.}, false, {.capillary = true, .scheme = Scheme::KineticEuler});
+    seed_intact(v);
+    v.initialize();
+    const auto rejects = [&](MixtureVentedSurfaceOptions surface)
+    {
+        const auto epoch = v.mesh->geometry_epoch();
+        EXPECT_THROW({ Coupler invalid(v.flow, v.reacting(surface)); }, std::exception);
+        EXPECT_EQ(v.mesh->geometry_epoch(), epoch);
+        EXPECT_EQ(v.flow->state().time, 0.);
+    };
+    rejects(v.surface(true));
+    auto invalid = intact_surface(v);
+    invalid.escape_eqmom = false;
+    rejects(invalid);
+    invalid = v.surface(true);
+    invalid.eqmom_escape_policy = static_cast<EqmomEscapePolicy>(99);
+    rejects(invalid);
+    if (ranks() > 1)
+    {
+        invalid = intact_surface(v);
+        if (Tpetra::getDefaultComm()->getRank() == ranks() - 1)
+            invalid.eqmom_escape_policy = EqmomEscapePolicy::CapillaryFree;
+        rejects(invalid);
+    }
+    Coupler valid(v.flow, v.reacting(intact_surface(v)));
+    EXPECT_GT(valid.preview(dt).diagnostics().flow.eqmom_escape.at(vapor)->count, 0.);
+}
+
+TEST_F(LowMachVentedSurfaceEscape, IntactV14RestoresSignedReceiverAndContinuesBitwise)
+{
+    namespace restart = Testing::QbmmRestart;
+    using coupled_restart_test::canonical_v14_body;
+    const Configuration config{.capillary = true, .scheme = Scheme::KineticEuler};
+    constexpr double heat = .5;
+    Vessel live({0., 1.}, {0., 1.}, false, config);
+    seed_intact(live);
+    live.initialize();
+    Coupler controller(live.flow, live.reacting(intact_surface(live), heat));
+    const auto& comm = *live.mesh->owned_cell_map()->getComm();
+    if (const auto* expected = std::getenv("SIMPLEFLUID_INTACT_RANKS"))
+        EXPECT_EQ(comm.getSize(), std::stoi(expected));
+    const auto continue_image = [&](Coupler& fresh, const auto& first, const auto& second)
+    {
+        fresh.restore_coupled_restart(first);
+        const auto receipt = fresh.diagnostics().vented_surface->receiver.at(vapor).value();
+        EXPECT_LT(receipt.internal_energy_J, 0.);
+        EXPECT_GT(receipt.material_volume_m3, 0.);
+        const auto after = fresh.advance(dt);
+        const auto& increment = after.flow.eqmom_escape.at(vapor).value();
+        const auto& accumulated = after.vented_surface->receiver.at(vapor).value();
+        EXPECT_GT(increment.count, 0.);
+        near(accumulated.internal_energy_J, receipt.internal_energy_J + increment.internal_energy_J,
+            std::abs(receipt.internal_energy_J) + std::abs(increment.internal_energy_J), 5.e-15);
+        near(accumulated.material_volume_m3, receipt.material_volume_m3 + increment.material_volume_m3,
+            accumulated.material_volume_m3, 5.e-15);
+        near(accumulated.physical_momentum, receipt.physical_momentum + increment.physical_momentum,
+            receipt.physical_momentum.norm() + increment.physical_momentum.norm(), 5.e-15);
+        EXPECT_EQ(canonical_v14_body(fresh.serialize_coupled_restart()), canonical_v14_body(second));
+    };
+    if (const char* input = std::getenv("SIMPLEFLUID_INTACT_READ"))
+    {
+        const auto first = restart::read_restart(comm, input, ".first");
+        const auto second = restart::read_restart(comm, input, ".second");
+        continue_image(controller, first, second);
+        return;
+    }
+    (void) controller.advance(dt);
+    const auto first = controller.serialize_coupled_restart();
+    (void) controller.advance(dt);
+    const auto second = controller.serialize_coupled_restart();
+    if (const char* output = std::getenv("SIMPLEFLUID_INTACT_WRITE"))
+    {
+        restart::write_restart(comm, output, ".first", first);
+        restart::write_restart(comm, output, ".second", second);
+        return;
+    }
+    Vessel resumed({0., 1.}, {0., 1.}, false, config);
+    seed_intact(resumed);
+    resumed.initialize();
+    Coupler fresh(resumed.flow, resumed.reacting(intact_surface(resumed), heat));
+    continue_image(fresh, first, second);
+
+    // A zero-tension family is admissible under both outlet contracts.
+    // Isolate the configuration check by changing only the outlet convention.
+    Vessel unchanged({0., 1.}, {0., 1.}, false, {.slip = speed, .scheme = Scheme::KineticEuler});
+    unchanged.options.qbmm_eos_law_identities = {
+        ThermalLawIdentity{"pool", 1, unchanged.catalog->fingerprint()}, std::nullopt};
+    unchanged.initialize();
+    std::vector<std::byte> image;
+    {
+        Coupler writer(unchanged.flow, unchanged.reacting(intact_surface(unchanged)));
+        image = writer.serialize_coupled_restart();
+    }
+    Coupler other(unchanged.flow, unchanged.reacting(unchanged.surface(true)));
+    const auto before = other.serialize_coupled_restart();
+    EXPECT_THROW(other.restore_coupled_restart(image), std::exception);
+    EXPECT_EQ(before, other.serialize_coupled_restart());
+}
+
+TEST_F(LowMachVentedSurfaceEscape, IntactContinuousSupportMustFitTheInternalPressureBranch)
+{
+    Vessel v({0., 1.}, {0., 1.}, false, {.capillary = true, .scheme = Scheme::KineticEuler});
+    seed_intact(v);
+    constexpr double upper = 8.61;
+    // The smallest point of the four-point uniform Beta rule fits. The
+    // continuous lower endpoint does not. Checking only nodes would pass.
+    const double smallest_sample = .125 + .875 * .06943184420297371;
+    EXPECT_LT(bubble_point(smallest_sample, initial_temperature, ambient).pressure, upper);
+    EXPECT_GT(bubble_point(.125, initial_temperature, ambient).pressure, upper);
+    v.options.eqmom_model.capillary_branch.internal_pressure_interval = CaloricPressureInterval{ambient, upper};
+    for (auto& cell : v.initial.cells)
+    {
+        EqmomExpandedMoments raw{std::vector<double>(v.family->total_moment_width())};
+        // Four-point Gauss-Legendre rule for the uniform density on [0,1].
+        constexpr std::array abscissae{.06943184420297371, .33000947820757187, .6699905217924281, .9305681557970262};
+        constexpr std::array weights{.17392742256872693, .32607257743127307, .32607257743127307, .17392742256872693};
+        double volume = 0., energy = 0.;
+        for (size_t bin = 0; bin < bubble_counts.size(); ++bin)
+        {
+            auto block = raw.segment(*v.family, bin);
+            for (size_t k = 0; k < block.size(); ++k)
+                block[k] = bubble_counts[bin] / (k + 1.);
+            for (size_t i = 0; i < weights.size(); ++i)
+            {
+                const double m = bin == 0 ? .125 + .875 * abscissae[i] : 1. + abscissae[i];
+                const auto point = bubble_point(m, initial_temperature, ambient);
+                volume += bubble_counts[bin] * weights[i] * point.volume;
+                energy += bubble_counts[bin] * weights[i] * point.energy;
+            }
+        }
+        const double mass = (1. - volume) * v.config.density;
+        cell.phases[solution].moles[0] = mass - cell.phases[solution].moles[2];
+        cell.phases[solution].internal_energy = mass * energy_reference;
+        cell.phases[vapor].internal_energy = energy;
+        cell.eqmom_shape[vapor] = eqmom_pack_moments(*v.family, seeded_count, cell.phases[vapor].moles, raw);
+    }
+    const auto epoch = v.mesh->geometry_epoch();
+    EXPECT_THROW(v.initialize(), std::exception);
+    EXPECT_EQ(v.mesh->geometry_epoch(), epoch);
+    v.options.eqmom_model.capillary_branch.internal_pressure_interval = CaloricPressureInterval{ambient, 12.};
+    v.initialize();
+    Coupler qualified(v.flow, v.reacting(intact_surface(v)));
+    EXPECT_GT(qualified.preview(dt).diagnostics().flow.eqmom_escape.at(vapor)->mass_kg, 0.);
 }
 
 TEST_F(LowMachVentedSurfaceEscape, SignedHeatingChangesHeightAtFixedAmbientPressure)

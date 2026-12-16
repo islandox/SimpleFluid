@@ -20,6 +20,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL Boundary
     double ambient_pressure;
     std::span<const unsigned char> cap_faces; ///< Native local-face order, including overlap.
     bool escape_eqmom = false;
+    EqmomEscapePolicy escape_policy = EqmomEscapePolicy::CapillaryFree;
 
     [[nodiscard]] bool cap(LO face) const { return cap_faces[static_cast<size_t>(face)] != 0; }
 };

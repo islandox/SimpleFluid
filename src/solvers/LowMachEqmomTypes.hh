@@ -19,6 +19,13 @@ enum class EqmomTransportScheme : std::uint32_t
     TvdMc
 };
 
+/** Physical convention at a named, outward-only upper cap. */
+enum class EqmomEscapePolicy : std::uint32_t
+{
+    CapillaryFree, ///< Require a common gas and carrier pressure.
+    IntactBubbles  ///< Export the actual gas state, including any internal Laplace pressure.
+};
+
 struct EqmomSolverPacket
 {
     std::vector<double> species_moles;

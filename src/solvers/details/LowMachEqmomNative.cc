@@ -12,6 +12,7 @@
 #include "solvers/details/LowMachEqmomTransport.hh"
 #include "solvers/details/LowMachPlanarGeometry.hh"
 #include "solvers/details/LowMachSourceStage.hh"
+#include "solvers/details/LowMachVentedSurface.hh"
 #include "utils/Require.hh"
 
 #include <algorithm>
@@ -499,11 +500,12 @@ PhaseFaces transport(const Flow::Options& options, std::span<const std::shared_p
     const FVM::ALEControlVolumeState* ale, std::span<const EqmomPlanarFaceGeometry> old_faces,
     const std::vector<std::vector<double>>& old_volumes, std::vector<std::vector<double>>& advected_volumes,
     Flow::Diagnostics& diagnostics, double& local_energy_transport,
-    std::optional<std::span<const unsigned char>> escape_faces)
+    const vented_detail::Boundary* vented)
 {
     if (options.eqmom_families.empty())
         return {};
     const auto& mesh = absolute_carrier.mesh();
+    const auto escape_faces = vented && vented->escape_eqmom ? std::optional(vented->cap_faces) : std::nullopt;
     PhaseFaces faces;
     std::vector<std::vector<Sum>> projections;
     std::optional<Face> relative;
@@ -565,7 +567,8 @@ PhaseFaces transport(const Flow::Options& options, std::span<const std::shared_p
                 .escape_faces = escape_faces,
                 .absolute_carrier = &absolute_carrier,
                 .allow_cylindrical_azimuthal_periodicity =
-                    kinetic.has_value() && std::holds_alternative<Mesh::CylindricalPtr>(mesh.variant())});
+                    kinetic.has_value() && std::holds_alternative<Mesh::CylindricalPtr>(mesh.variant()),
+                .escape_policy = vented ? vented->escape_policy : EqmomEscapePolicy::CapillaryFree});
         }
         EqmomTransportResult transported;
         const auto* context = planar ? &*planar : nullptr;
