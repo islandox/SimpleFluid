@@ -15,6 +15,7 @@ struct Envelope
 {
     std::span<const std::byte> body, solver;
     const std::byte* controller_generation;
+    std::span<const std::byte> vented;
 };
 
 inline Envelope decode_envelope(std::span<const std::byte> shard)
@@ -35,20 +36,22 @@ inline Envelope decode_envelope(std::span<const std::byte> shard)
     const auto* controller_generation = envelope.remaining.data();
     (void) envelope.word();
     (void) envelope.blob(); // Controller diagnostics.
+    std::span<const std::byte> vented;
     if (envelope.flag())
-        (void) envelope.blob(); // Vented surface and receiver.
+        vented = envelope.blob();
     if (envelope.flag())
         (void) envelope.blob(); // External participant.
     const auto solver_frame = envelope.blob();
     wire::require(envelope.remaining.empty(), "Trailing bytes in v14 qualification envelope.");
-    return {body, solver_frame, controller_generation};
+    return {body, solver_frame, controller_generation, vented};
 }
 
 inline std::vector<std::byte> canonical_v14_body(std::span<const std::byte> shard)
 {
     namespace wire = coupled_restart_io;
-    const auto [body, solver_frame, controller_generation] = decode_envelope(shard);
-    wire::Reader solver(solver_frame);
+    const auto frame = decode_envelope(shard);
+    const auto body = frame.body;
+    wire::Reader solver(frame.solver);
     (void) solver.word();   // Partition fingerprint.
     (void) solver.word();   // Geometry fingerprint.
     (void) solver.number(); // Time.
@@ -59,7 +62,7 @@ inline std::vector<std::byte> canonical_v14_body(std::span<const std::byte> shar
     (void) solver.word();
 
     std::vector<std::byte> canonical(body.begin(), body.end());
-    std::fill_n(canonical.begin() + (controller_generation - body.data()), wire::word_size, std::byte{});
+    std::fill_n(canonical.begin() + (frame.controller_generation - body.data()), wire::word_size, std::byte{});
     std::fill_n(canonical.begin() + (trial_nonce_and_logical_geometry - body.data()), 2 * wire::word_size, std::byte{});
     return canonical;
 }

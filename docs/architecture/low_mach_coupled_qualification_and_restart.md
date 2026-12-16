@@ -101,7 +101,10 @@ Each rank writes a little-endian `uint64_t` / IEEE `binary64` shard containing:
      components of each headspace vent accumulator, compensated surface escape
      sums, initial inventories, diagnostics) and
      `reacting_surface_detail::Receiver` cumulative family escape receipts and
-     compensated accumulators.
+     compensated accumulators. Each rounded family total must equal the
+     value of its stored accumulator before restore. Gas internal energy,
+     enthalpy and momentum remain signed. Both components of each sum
+     survive restore so a sub-ULP credit contributes to later increments.
    - Per-rank `VesselThermal` serialized payload (if attached) plus accepted flow
      and coupler diagnostics (including `VesselThermalReceipt` and `TurbulenceDiagnostics`).
      The coupler interval-presence tag allows an initial image to omit interval
