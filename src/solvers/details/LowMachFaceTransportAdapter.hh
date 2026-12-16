@@ -138,10 +138,16 @@ private:
     bool require_occupied_liquid_;
     struct CapillaryBinding
     {
-        std::shared_ptr<const QbmmPopulationSchema> schema;
+        std::shared_ptr<const QbmmPopulationSchema> discrete;
+        std::shared_ptr<const EqmomPopulationSchema> sectional;
         std::shared_ptr<const SurfaceTensionLaw> law;
+
+        bool active() const { return law && !law->identically_zero; }
     };
     std::vector<CapillaryBinding> capillary_;
+    QbmmCapillaryBranchOptions sectional_branch_;
+    EqmomCapillaryDomainPolicy sectional_domain_;
+    QbmmCapillaryEnergyBasis capillary_energy_basis_ = QbmmCapillaryEnergyBasis::MechanicalGasInternalEnergy;
     Teuchos::RCP<const Pack::map_type> owned_cells_, overlap_cells_, owned_faces_, overlap_faces_;
     std::unique_ptr<Pack::import_type> cell_import_, face_import_;
 };
