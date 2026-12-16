@@ -1,6 +1,7 @@
 /** @file ReactingMixtureInterphase.cc
  * @brief Pressure-conditioned interphase transfers and sectional material sources.
  */
+#include "solvers/details/LowMachEqmomNativeThermal.hh"
 #include "solvers/details/LowMachQbmmConfiguration.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
 #include "solvers/details/LowMachQbmmState.hh"
@@ -68,6 +69,14 @@ std::vector<double> SourceEngine::qbmm_phase_volumes(
         {
             require(available != guess.phases.end(), "Occupied QBMM rate-state phase needs a temperature guess.");
             phase.temperature = available->temperature;
+        }
+        if (eqmom_native_detail::active_capillary_family(flow->options(), p))
+        {
+            const auto sampled = eqmom_native_detail::sample_phase_caloric(
+                guess, flow->options(), p, phase.temperature, phase.absolute_pressure);
+            volumes[p] = sampled.volume;
+            phase.internal_energy = sampled.energy;
+            continue;
         }
         if (qbmm_detail::active_capillary_family(flow->options(), p))
         {
