@@ -63,6 +63,8 @@ struct EqmomSolverOptions
     std::function<double(std::size_t, const EqmomVector&)> continuous_normal_speed_bound;
     /** Optional prescribed endpoint pressure, in owned-cell order. The cell's pressure is the accepted pressure. */
     std::span<const double> planar_carrier_pressures_pa{};
+    /** Intact escape requires the named absorbing cap and an explicit scheme with outward slip. */
+    EqmomEscapePolicy escape_policy = EqmomEscapePolicy::CapillaryFree;
 };
 
 struct EqmomAdvancementResult
@@ -89,10 +91,11 @@ struct EqmomRestartBinding
     bool use_supplied_drift = false;
     double time_step_s = 0;
     std::string eos_identity;
-    /** Include the outlet policy and cap name for planar escape continuation. */
+    /** Identify the transport law and cap name for planar escape continuation. */
     std::string transport_identity;
     std::string motion_identity;
     std::uint64_t eos_revision = 1, transport_revision = 1, motion_revision = 1;
+    EqmomEscapePolicy escape_policy = EqmomEscapePolicy::CapillaryFree;
 };
 
 struct EqmomLegacyCell
@@ -153,8 +156,9 @@ struct EqmomStateReport
     double target_surface, double duration_s, const EqmomSolverOptions& options = {});
 
 /** Prescribed planar SSPRK2 or kinetic Euler step with an absorbing upper cap identified by its native boundary name.
- * The complete cap must face in the positive motion-axis direction. Supply a capillary-free family,
- * absolute carrier flux equal to the mesh sweep at every exterior face, and a drift model. SSPRK2 uses
+ * The complete cap must face in the positive motion-axis direction. Use IntactBubbles for a family
+ * with a surface-tension law. Supply absolute carrier flux equal to the mesh sweep at every exterior
+ * face and a drift model. SSPRK2 uses
  * supplied cell drift. Kinetic Euler accepts either a sample slip law or supplied cell drift.
  * The caller credits the accepted cap packets to its gas receiver and checkpoints the receiver inventory.
  */

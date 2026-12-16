@@ -464,7 +464,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void stage_packets(const Mesh& mesh, const Face& carri
 template<class Packets>
 SIMPLEFLUID_SOLVERS_LOCAL void apply_packets(const Mesh& mesh, EqmomTransportFieldState& state,
     const EqmomExpandedLayout& layout, const PacketLayout& packet_layout, const std::vector<LocalTrace>& local,
-    const std::vector<std::vector<double>>& remainders, const Packets& packets, bool moving,
+    const std::vector<std::vector<double>>& remainders, const Packets& packets, const EqmomStageGeometry& geometry,
     const EqmomBetaReductionPolicy* beta_reduction, std::span<Sum> reduction_changes)
 {
     const auto& schema = *state.schema;
@@ -480,7 +480,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void apply_packets(const Mesh& mesh, EqmomTransportFie
         std::ranges::fill(incoming, Sum{});
         std::ranges::fill(outgoing, Sum{});
         std::ranges::fill(net, Sum{});
-        bool changed = false, has_incoming_sample = false;
+        bool changed = false, has_incoming_sample = false, intact_debit = false;
         Sum work_volume, outgoing_work_volume;
         work_volume += stock.advected_material_volume_m3;
         for (const auto face : mesh.faces(cell))
@@ -493,6 +493,8 @@ SIMPLEFLUID_SOLVERS_LOCAL void apply_packets(const Mesh& mesh, EqmomTransportFie
             work_volume += packets(face, in + packet_layout.volume);
             work_volume += -packets(face, out + packet_layout.volume);
             outgoing_work_volume += packets(face, out + packet_layout.volume);
+            if (geometry.escape_policy() == EqmomEscapePolicy::IntactBubbles && geometry.escape(face))
+                intact_debit |= packets(face, out + packet_layout.mass) > 0.;
             for (size_t q = 0; q < layout.total_channels; ++q)
             {
                 const double credit = packets(face, in + q), debit = packets(face, out + q);
@@ -561,7 +563,17 @@ SIMPLEFLUID_SOLVERS_LOCAL void apply_packets(const Mesh& mesh, EqmomTransportFie
         apply(layout.internal_energy, !has_retained_sample);
 
         double volume = work_volume.value();
-        if (moving && !has_retained_sample && !has_incoming_sample)
+        if (intact_debit)
+        {
+            // Reserve the complete physical debit before any concurrent inward transport is credited.
+            auto excess = outgoing_work_volume;
+            excess += -stock.advected_material_volume_m3;
+            const double scale = std::max(stock.advected_material_volume_m3, outgoing_work_volume.value());
+            require(std::isfinite(excess.value()) && (excess.value() <= 0. || (!has_retained_sample && scale > 0. &&
+                                                                                  excess.value() / scale <= tolerance)),
+                "Intact EQMOM outlet overdraws the donor work volume.");
+        }
+        if (geometry.moving() && !has_retained_sample && !has_incoming_sample)
         {
             // Complete depletion has no caloric owner for pressure work. Certify that its
             // canonical material-volume debit agrees with the carried origin to roundoff.
@@ -820,7 +832,7 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
                 predecessor = result.state;
                 std::ranges::fill(stage_reduction, Sum{});
                 apply_packets(mesh, result.state, *layout, *packet_layout, local, remainders, packet_exchange->read(),
-                    geometry.moving(), beta_reduction, stage_reduction);
+                    geometry, beta_reduction, stage_reduction);
                 result.substep_durations_s.push_back(h);
             });
         check_eqmom_budget(mesh, predecessor, result.state, {}, escaped, stage_reduction);

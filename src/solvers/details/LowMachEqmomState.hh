@@ -52,6 +52,10 @@ public:
     EqmomStageGeometry(const Mesh& mesh, const EqmomPlanarContext* planar, double duration, double remaining);
     [[nodiscard]] bool moving() const noexcept { return d_planar != nullptr; }
     [[nodiscard]] bool escape(LO face) const noexcept;
+    [[nodiscard]] EqmomEscapePolicy escape_policy() const noexcept
+    {
+        return d_planar ? d_planar->escape_policy : EqmomEscapePolicy::CapillaryFree;
+    }
     [[nodiscard]] double volume(LO cell) const;
     [[nodiscard]] Mesh::Vec3 area(LO face) const;
     [[nodiscard]] Mesh::Vec3 displacement(LO face, LO cell) const;
@@ -141,7 +145,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomMassCertificate
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL EqmomFamilyCellState commit_eqmom_cell(const EqmomTransportFieldState& fields,
     const EqmomFamilyCellState& reference, std::span<const double> expanded, double work_volume,
     const EqmomBetaReductionPolicy* beta_reduction = nullptr,
-    std::span<detail::CompensatedSum<double>> reduction_changes = {});
+    std::span<detail::CompensatedSum<double>> reduction_changes = {}, double* recovered_volume_m3 = nullptr);
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL EqmomRecoveredCell recover_eqmom_cell(
     const EqmomTransportFieldState& fields, const EqmomFamilyCellState& cell);
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL double eqmom_gas_volume_fraction(double eos_volume, double bulk_volume);
