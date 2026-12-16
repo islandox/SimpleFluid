@@ -120,6 +120,19 @@ an application.
 
 ## Transactions, MPI, and Restart Oracles
 
+`testLowMachEqmomNodePreview` compares native `sleep` and `threads`
+previews with `off` on the same build and partition. Require bitwise
+agreement of physical states, transport, raw moments, allocations, retained
+substeps and thermal diagnostics. Check vacant cells, new births, competing
+failures, collective fallback, retained trials and recovery after rejection.
+Exercise the registered serial, two- and four-rank cases. With a valid
+[physical core grant](../architecture/qbmm_transport_and_coupling.md#shared-node-eqmom-source-previews),
+set `SIMPLEFLUID_EQMOM_TEST_REQUIRE_HELPERS=1` and
+`SIMPLEFLUID_EQMOM_NODE_TRACE=1` to require helper calls and record actual
+lanes. Compare idle-thread CPU and wall time around the delayed owner
+with and without the Linux futex hint. These checks establish execution
+and wait behavior. Throughput comparisons require a matched workload.
+
 - **Collective Empty-Owner Execution:** Exercise serial, MPI-2, and MPI-4 (including ranks owning zero cells/faces) across transport, source stage, reporting, and collective failure fences without deadlock.
 - **Checkpoint & Portable Restart Parity:** Verify uninterrupted continuation vs. in-memory `checkpoint()`/`restore()` vs. fresh-process `serialize_qbmm_restart()`/`restore_qbmm_restart()` across supported versions (v5–v13), and maintain legacy wire-format continuation regressions.
 - **Negative-Control Rejections:** Verify collective rejection (preserving accepted state and prior compatible previews intact) for corrupted shards, schema/catalog/limiter/acceleration/EOS-identity mismatches, transverse slip on cylindrical `KineticEuler`, and v12 archives loaded into v13 EQMOM receivers.

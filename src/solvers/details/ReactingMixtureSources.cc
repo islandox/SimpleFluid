@@ -1,6 +1,7 @@
 /** @file ReactingMixtureSources.cc
  * @brief Compose and verify chemistry, face, thermal, and population source receipts.
  */
+#include "MoM/details/EqmomNodePreview.hh"
 #include "equations/CollectiveValidation.hh"
 #include "solvers/details/LowMachPopulationSource.hh"
 #include "solvers/details/LowMachQbmmConfiguration.hh"
@@ -113,11 +114,24 @@ SourceEngine::Prepared SourceEngine::prepare(const Solver::SourceStageContext& c
         return prepare_capillary(context, schedule);
     std::vector<const Faces::LowMachFaceTransportAdapter*> ordered;
     std::function<void(const Solver::SourceStageContext&, Faces::LocalChemistryStage&)> local_prepare;
-    Faces::PostFaceLocalStage interphase_stage;
+    Faces::PostFaceStage interphase_stage;
     std::shared_ptr<PressureConditionedThermalBatch> thermal_batch;
     std::shared_ptr<eqmom_native_detail::SourceBatch> eqmom_batch;
     QbmmStage qbmm;
     size_t substep_retries = 0;
+    auto* node = eqmom_source_detail::EqmomNodePreview::current(this);
+    std::size_t node_phase = 0;
+    if (node)
+    {
+        const auto& families = flow->options().eqmom_families;
+        const auto bound = [](const auto& family) { return bool(family); };
+        node_phase = static_cast<std::size_t>(std::ranges::find_if(families, bound) - families.begin());
+        const bool detached =
+            options.eqmom_population->event_execution == MixtureEqmomProvider::EventExecution::DetachedThreadSafe;
+        // Families may depend on the material changes of earlier families in the cell.
+        if (!node->permits(detached && std::ranges::count_if(families, bound) == 1))
+            node = nullptr;
+    }
     collective_detail::collective_local_validation(context.mesh, "Ordered face-stage views",
         [&]
         {
@@ -143,20 +157,48 @@ SourceEngine::Prepared SourceEngine::prepare(const Solver::SourceStageContext& c
                 eqmom_batch = eqmom_native_detail::make_source_batch(options, context);
             if (thermal_batch || np || eqmom_batch || options.body_acceleration)
                 interphase_stage = [this, thermal = thermal_batch.get(), sectional = eqmom_batch.get(), np, &qbmm,
-                                       schedule, &substep_retries, &eqmom_schedules](
+                                       schedule, &substep_retries, &eqmom_schedules, node, node_phase](
                                        const Solver::SourceStageContext& current, std::vector<CellSpeciesState>& donors,
                                        std::vector<Faces::RawAmounts>& raw_donors, Faces::LocalSourceAccumulator& sums,
                                        std::vector<std::vector<double>>& gross,
                                        std::span<const Solver::CellState> guesses)
                 {
-                    if (thermal || np)
-                        prepare_material_stages(current, donors, raw_donors, sums, gross, guesses, thermal, qbmm,
-                            schedule, substep_retries);
-                    if (sectional)
-                        prepare_sectional_sources(
-                            current, donors, raw_donors, sums, gross, guesses, qbmm, *sectional, eqmom_schedules);
-                    if (options.body_acceleration)
-                        add_body_impulse(current.transport, donors, sums, gross);
+                    const auto material = [&]
+                    {
+                        if (thermal || np)
+                            prepare_material_stages(current, donors, raw_donors, sums, gross, guesses, thermal, qbmm,
+                                schedule, substep_retries);
+                    };
+                    const auto eqmom = [&]
+                    {
+                        if (sectional)
+                            prepare_sectional_sources(current, donors, raw_donors, sums, gross, guesses, qbmm,
+                                *sectional, eqmom_schedules, node, node_phase);
+                    };
+                    const auto impulse = [&]
+                    {
+                        if (options.body_acceleration)
+                            add_body_impulse(current.transport, donors, sums, gross);
+                    };
+                    if (node)
+                    {
+                        if (thermal || np)
+                            collective_detail::collective_local_validation(
+                                current.mesh, "Frozen post-face interphase material stage", material);
+                        eqmom(); // Collective worker wave and source-candidate agreement.
+                        if (options.body_acceleration)
+                            collective_detail::collective_local_validation(
+                                current.mesh, "Post-source body impulse", impulse);
+                    }
+                    else
+                        collective_detail::collective_local_validation(current.mesh,
+                            "Frozen post-face interphase material stage",
+                            [&]
+                            {
+                                material();
+                                eqmom();
+                                impulse();
+                            });
                 };
             ordered.reserve(face_stages.size());
             for (const auto& stage : face_stages)

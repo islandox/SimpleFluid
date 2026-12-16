@@ -283,9 +283,10 @@ void SourceEngine::prepare_sectional_sources(const Solver::SourceStageContext& c
     std::vector<CellSpeciesState>& donors, std::vector<Faces::RawAmounts>& raw_donors,
     Faces::LocalSourceAccumulator& sums, std::vector<std::vector<double>>& gross,
     std::span<const Solver::CellState> guesses, const QbmmStage& qbmm, eqmom_native_detail::SourceBatch& sectional,
-    eqmom_native_detail::SourceSchedules& eqmom_schedules) const
+    eqmom_native_detail::SourceSchedules& eqmom_schedules, eqmom_source_detail::EqmomNodePreview* node,
+    std::size_t node_phase) const
 {
-    for (size_t c = 0; c < donors.size(); ++c)
+    const auto make_guess = [&](size_t c)
     {
         auto guess = material_guess(guesses[c], current.transport.cells[c], donors[c]);
         if (!qbmm.cells.empty())
@@ -295,8 +296,17 @@ void SourceEngine::prepare_sectional_sources(const Solver::SourceStageContext& c
                     guess.qbmm_shape[p] = family->final_shape;
                     guess.phase_numbers[p] = family->final_count;
                 }
-        eqmom_native_detail::apply_sources(flow->options(), options, current, c, std::move(guess), donors[c],
-            raw_donors[c], sums, gross[c], sectional, eqmom_schedules);
+        return guess;
+    };
+    if (node)
+    {
+        // The reference wrapper does not allocate before the wave captures local failures.
+        eqmom_native_detail::apply_source_wave(flow->options(), options, current, node_phase, std::cref(make_guess),
+            donors, raw_donors, sums, gross, sectional, eqmom_schedules, *node);
+        return;
     }
+    for (size_t c = 0; c < donors.size(); ++c)
+        eqmom_native_detail::apply_sources(flow->options(), options, current, c, make_guess(c), donors[c],
+            raw_donors[c], sums, gross[c], sectional, eqmom_schedules);
 }
 } // namespace SimpleFluid::Reacting::reacting_mixture_detail
