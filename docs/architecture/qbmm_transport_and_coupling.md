@@ -95,6 +95,31 @@ The pressure projection consumes the frozen escaped volume rate and the
 flow budgets debit the same packets. Ambient pressure times escaped volume
 is reported with exported enthalpy. The receiver takes one credit from the
 committed candidate. See the [vented surface contract](low_mach_vented_surface_escape.md).
+
+### Intact escape during a prescribed planar step
+
+Use `advance_eqmom_planar_ale_with_escape` with the complete upper cap,
+`EqmomSolverOptions::escape_policy = EqmomEscapePolicy::IntactBubbles`
+and either kinetic slip or supplied drift under kinetic Euler or SSPRK2.
+The default standalone policy requires an unbound surface-tension law.
+Fixed and closed steps reject an intact outlet selection. The caller
+owns the receiver and credits only the returned cap packets.
+
+Kinetic Euler integrates the physical samples selected by their outward
+slip. In each supplied-drift SSPRK2 stage, a fraction $f$ of the centered
+donor exits, carrying $fU$, $fV_{\mathrm{EOS}}$ and the same fraction of
+species, moments and momentum. The stage EOS uses the donor's energy,
+distribution and carrier pressure. Mixing can make $V_{\mathrm{EOS}}$ differ
+from the transported work volume $W$. The TVD-MC limiter bounds passive
+reconstruction with $fW$. The actual debit, stage balance and receiver
+all use $fV_{\mathrm{EOS}}$. The two Euler stages each contribute half their
+integrated packet. Returning an unrepresentable packet returns every
+channel together.
+
+An intact outlet donor must cover all outgoing work volume before any
+inward packet is credited in that stage. The retained phase carries its
+remaining work origin into the final pressure solve. The existing
+kinetic complete-depletion roundoff certificate still applies.
 For external solid/cavity thermal coupling via `ThermalStepParticipant`, see the
 [vessel wall thermal contract](low_mach_vessel_thermal.md). For opt-in
 variable-density mixture SST and SST-SAS turbulence coupling (eddy viscosity,

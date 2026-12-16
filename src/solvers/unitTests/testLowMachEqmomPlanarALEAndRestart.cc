@@ -1741,6 +1741,242 @@ TEST(LowMachEqmomPlanarALEAndRestartTest, V13RejectsBothInversionPolicyMismatche
 
 std::vector<std::byte> archive_without_local_epoch(std::vector<std::byte> bytes);
 
+TEST(LowMachEqmomPlanarALEAndRestartTest, IntactEscapeUsesStageLaplaceVolumesAndRestartsWithCarrierWork)
+{
+    constexpr double target = 2.25, pressure = 6., drift = .5;
+    const Pivots atoms;
+    const double mass = atoms.total_mass(), v7 = atoms.volume(t0, 7., true), v8 = atoms.volume(t0, p0, true);
+    for (const auto scheme : {Scheme::KineticEuler, Scheme::RealizableLinearSSPRK2, Scheme::TvdMc})
+    {
+        SCOPED_TRACE(static_cast<int>(scheme));
+        const bool kinetic = scheme == Scheme::KineticEuler;
+        Fixture f({0., 1., 2.}, true);
+        check_ranks(*f.mesh, 2);
+        set_top_donor(f, drift);
+        for (std::size_t c = 0; c < f.state.cells.size(); ++c)
+            if (f.mesh->cell_centroid(static_cast<LO>(c)).z < 1.)
+            {
+                f.state.cells[c].carrier_pressure_pa = 7.;
+                f.state.cells[c].advected_material_volume_m3 = v7;
+            }
+        // Match the interior rate to the cap. Kinetic uses the upwind sample velocity.
+        // SSPRK2 interpolates half the top drift onto this equal-width interior face.
+        f.flux(2., target, kinetic ? drift : drift / 2.);
+        EqmomPlanarMotion motion(f.mesh);
+        const auto original = f.state;
+        const std::vector<double> pressures(f.state.cells.size(), pressure);
+        EqmomSolverOptions options{.scheme = scheme,
+            .use_supplied_drift = !kinetic,
+            .kinetic_cfl = 1. / 16.,
+            .max_substeps = 2,
+            .planar_carrier_pressures_pa = pressures,
+            .escape_policy = EqmomEscapePolicy::IntactBubbles};
+        if (kinetic)
+            options.slip = [](const EqmomSlipSample& sample, const EqmomSolverCell& cell)
+            {
+                const double m = sample.point.physical_mass_kg;
+                const double v = sphere_volume(m, sample.temperature_K, cell.carrier_pressure_pa, sigma0);
+                const double radius = std::cbrt(3. * v / (4. * std::numbers::pi));
+                near(sample.volume_m3, v, v);
+                near(sample.radius_m, radius, radius);
+                near(sample.absolute_pressure_pa, cell.carrier_pressure_pa + 2. * sigma0 / radius, p0);
+                near(sample.internal_energy_J, m * (e0 + cv * (sample.temperature_K - t0)), m * cv * t0);
+                return cell.drift_velocity.value();
+            };
+        const auto result =
+            advance_eqmom_planar_ale_with_escape(f.carrier, f.state, motion, target, dt, "zmax", options);
+        check_top_rows(f, result, target);
+        compare_state(f.state, original);
+        const auto& step = result.advance;
+        EXPECT_EQ(step.euler_stages, 2u);
+        EXPECT_EQ(step.substep_durations_s, kinetic ? std::vector<double>(2, dt / 2.) : std::vector<double>{dt});
+        // Stage one replaces exactly the material leaving the top cell at T0. Incoming W
+        // originates at 7 Pa, so the next outlet must use the recovered 8 Pa EOS volume.
+        // Kinetic takes two half steps at bulk volumes 1 and 17/16. SSPRK2 averages
+        // two full Euler packet sets at volumes 1 and 9/8.
+        const double fraction = kinetic ? 1. / 16. + 1. / 17. : .5 * (1. / 8. + 1. / 9.);
+        const double lost = fraction * mass;
+        const auto& schema = *f.state.binding.schema;
+        const auto expected = pivot_moments(schema, fraction);
+        for (const auto row : result.top_face_rows)
+        {
+            const auto& face = step.owned_faces.at(row);
+            check_zero_packet(face.backward, schema);
+            const auto& packet = face.forward;
+            near(packet.mass_kg, lost, mass);
+            near(packet.species_moles.at(0), lost, mass);
+            near(packet.internal_energy_J, lost * e0, mass * e0);
+            near(packet.material_volume_m3, fraction * v8, v8);
+            near(packet.momentum[0], -.5 * lost, mass);
+            near(packet.momentum[1], .25 * lost, mass);
+            near(packet.momentum[2], (-.75 + drift) * lost, mass);
+            near(packet.drift_momentum[2], drift * lost, mass);
+            EXPECT_EQ(packet.drift_momentum[0], 0.);
+            EXPECT_EQ(packet.drift_momentum[1], 0.);
+            EXPECT_EQ(packet.moments.moments.size(), expected.size());
+            for (std::size_t q = 0; q < expected.size(); ++q)
+                near(packet.moments.moments.at(q), expected[q], atoms.total_number());
+        }
+        const auto report = report_eqmom_state(*f.mesh, step.state);
+        near(report.number, (2. - fraction) * atoms.total_number(), atoms.total_number());
+        near(report.mass_kg, 2. * mass - lost, mass);
+        near(report.advected_material_volume_m3, v7 + v8 - fraction * v8, v7 + v8);
+        const double global_work = reduce(*f.mesh, Teuchos::REDUCE_SUM,
+            std::accumulate(step.mechanical_work_J.begin(), step.mechanical_work_J.end(), 0.));
+        near(report.internal_energy_J + lost * e0, 2. * mass * e0 + global_work, mass * cv * t0);
+        for (std::size_t c = 0; c < step.state.cells.size(); ++c)
+        {
+            const auto& cell = step.state.cells[c];
+            const double scale = cell.species_moles.front() / mass;
+            const double volume = scale * atoms.volume(cell.temperature_seed_K, pressure, true);
+            const double work = -pressure * (volume - cell.advected_material_volume_m3);
+            EXPECT_EQ(cell.carrier_pressure_pa, pressure);
+            near(step.mechanical_work_J.at(c), work, pressure * v8);
+            near(cell.internal_energy_J, scale * mass * e0 + work, mass * cv * t0);
+            near(cell.internal_energy_J, scale * mass * (e0 + cv * (cell.temperature_seed_K - t0)), mass * cv * t0);
+        }
+
+        auto format = restart_binding(scheme, true, options.use_supplied_drift);
+        format.transport_identity = "intact escape at zmax";
+        format.escape_policy = options.escape_policy;
+        const auto bytes = serialize_eqmom_restart(*f.mesh, step.state, format, &motion);
+        Fixture restored({0., 1., 2.}, true);
+        EqmomPlanarMotion restored_motion(restored.mesh);
+        const auto stamp = geometry_stamp(*restored.mesh, restored_motion);
+        const auto before = serialize_eqmom_restart(*restored.mesh, restored.state, format, &restored_motion);
+        auto incompatible = format;
+        incompatible.escape_policy = EqmomEscapePolicy::CapillaryFree;
+        EXPECT_ANY_THROW(restore_eqmom_restart(*restored.mesh, bytes, restored.state, incompatible, &restored_motion));
+        EXPECT_EQ(geometry_stamp(*restored.mesh, restored_motion), stamp);
+        EXPECT_EQ(serialize_eqmom_restart(*restored.mesh, restored.state, format, &restored_motion), before);
+        restore_eqmom_restart(*restored.mesh, bytes, restored.state, format, &restored_motion);
+        compare_state(step.state, restored.state);
+        f.flux(target, target, kinetic ? 0. : -drift / 2.);
+        restored.flux(target, target, kinetic ? 0. : -drift / 2.);
+        const auto a = advance_eqmom_planar_ale_with_escape(f.carrier, step.state, motion, target, dt, "zmax", options);
+        const auto b = advance_eqmom_planar_ale_with_escape(
+            restored.carrier, restored.state, restored_motion, target, dt, "zmax", options);
+        EXPECT_EQ(a.top_face_rows, b.top_face_rows);
+        EXPECT_EQ(step_receipt_bytes(a.advance), step_receipt_bytes(b.advance));
+        const auto uninterrupted = serialize_eqmom_restart(*f.mesh, a.advance.state, format, &motion);
+        const auto resumed = serialize_eqmom_restart(*restored.mesh, b.advance.state, format, &restored_motion);
+        EXPECT_EQ(archive_without_local_epoch(uninterrupted), archive_without_local_epoch(resumed));
+    }
+}
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, IntactEscapeRejectsUnsupportedPoliciesBeforeMutation)
+{
+    Fixture f({0., 1., 2.}, true);
+    check_ranks(*f.mesh, 2);
+    set_top_donor(f, .5);
+    EqmomPlanarMotion motion(f.mesh);
+    const auto format = restart_binding(Scheme::KineticEuler, true, true);
+    const auto before = serialize_eqmom_restart(*f.mesh, f.state, format, &motion);
+    const auto stamp = geometry_stamp(*f.mesh, motion);
+    EqmomSolverOptions options{
+        .scheme = Scheme::KineticEuler, .use_supplied_drift = true, .escape_policy = EqmomEscapePolicy::IntactBubbles};
+    const auto unchanged = [&]
+    {
+        EXPECT_EQ(geometry_stamp(*f.mesh, motion), stamp);
+        EXPECT_EQ(serialize_eqmom_restart(*f.mesh, f.state, format, &motion), before);
+    };
+    EXPECT_ANY_THROW((void) advance_eqmom_fixed(f.carrier, f.state, dt, options));
+    unchanged();
+    f.flux(2., 2.25);
+    EXPECT_ANY_THROW((void) advance_eqmom_planar_ale(f.carrier, f.state, motion, 2.25, dt, options));
+    unchanged();
+    const auto reject = [&](std::string_view cap)
+    {
+        EXPECT_ANY_THROW(
+            (void) advance_eqmom_planar_ale_with_escape(f.carrier, f.state, motion, 2.25, dt, cap, options));
+        unchanged();
+    };
+    reject("");
+    reject("zmin");
+    options.use_supplied_drift = false;
+    reject("zmax");
+    options.use_supplied_drift = true;
+    options.scheme = Scheme::NativeImplicit;
+    reject("zmax");
+    options.scheme = Scheme::KineticEuler;
+    options.escape_policy = static_cast<EqmomEscapePolicy>(99);
+    reject("zmax");
+    options.escape_policy = EqmomEscapePolicy::CapillaryFree;
+    reject("zmax");
+    const auto& comm = *f.mesh->owned_cell_map()->getComm();
+    if (comm.getSize() > 1)
+    {
+        // Without surface tension each policy is individually valid. Only rank agreement
+        // can reject this configuration, including when the last owner is empty.
+        Fixture mixed({0., 1., 2.}, false);
+        set_top_donor(mixed, .5);
+        mixed.flux(2., 2.25);
+        EqmomPlanarMotion mixed_motion(mixed.mesh);
+        const auto old_geometry = geometry_stamp(*mixed.mesh, mixed_motion);
+        const auto old_state = serialize_eqmom_restart(*mixed.mesh, mixed.state, format, &mixed_motion);
+        if (comm.getRank() != comm.getSize() - 1)
+            options.escape_policy = EqmomEscapePolicy::IntactBubbles;
+        EXPECT_ANY_THROW((void) advance_eqmom_planar_ale_with_escape(
+            mixed.carrier, mixed.state, mixed_motion, 2.25, dt, "zmax", options));
+        EXPECT_EQ(geometry_stamp(*mixed.mesh, mixed_motion), old_geometry);
+        EXPECT_EQ(serialize_eqmom_restart(*mixed.mesh, mixed.state, format, &mixed_motion), old_state);
+    }
+}
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, IntactEscapeCannotBorrowIncomingWorkVolume)
+{
+    constexpr double target = 2.25;
+    const Pivots atoms;
+    for (const auto scheme : {Scheme::KineticEuler, Scheme::RealizableLinearSSPRK2, Scheme::TvdMc})
+    {
+        SCOPED_TRACE(static_cast<int>(scheme));
+        const bool kinetic = scheme == Scheme::KineticEuler;
+        Fixture f({0., 1., 2.}, true);
+        check_ranks(*f.mesh, 2);
+        for (std::size_t c = 0; c < f.state.cells.size(); ++c)
+        {
+            auto& cell = f.state.cells[c];
+            const bool top = f.mesh->cell_centroid(static_cast<LO>(c)).z > 1.;
+            if (top)
+                cell = initial_cell(f.state.binding, 0.);
+            cell.carrier_pressure_pa = top ? 4. : 24.;
+            cell.advected_material_volume_m3 = top ? 0. : atoms.volume(t0, 24., true);
+        }
+        // The first stage fills the vacant top donor with a fraction of the 24 Pa stock.
+        // At 4 Pa the next cap debit exceeds that entire carried W even with a legal CFL.
+        // Simultaneous incoming volume must not make this donor feasible.
+        const double second_fraction = kinetic ? 4. / 17. : 2. / 9.;
+        EXPECT_GT(second_fraction * atoms.volume(t0, 4., true), atoms.volume(t0, 24., true));
+        set_top_donor(f, kinetic ? 2. : 1.);
+        f.flux(2., target, kinetic ? 2. : .5);
+        EqmomPlanarMotion motion(f.mesh);
+        const EqmomSolverOptions options{.scheme = scheme,
+            .use_supplied_drift = true,
+            .kinetic_cfl = .25,
+            .max_substeps = 2,
+            .escape_policy = EqmomEscapePolicy::IntactBubbles};
+        auto format = restart_binding(scheme, true, true);
+        format.escape_policy = options.escape_policy;
+        const auto before = serialize_eqmom_restart(*f.mesh, f.state, format, &motion);
+        const auto stamp = geometry_stamp(*f.mesh, motion);
+        int local_overdraw = 0;
+        try
+        {
+            (void) advance_eqmom_planar_ale_with_escape(f.carrier, f.state, motion, target, dt, "zmax", options);
+            ADD_FAILURE() << "Accepted an intact outlet debit larger than its donor work volume.";
+        }
+        catch (const std::exception& error)
+        {
+            const std::string_view message{error.what()};
+            local_overdraw = message.contains("Intact EQMOM outlet overdraws the donor work volume.");
+            EXPECT_TRUE(local_overdraw || message.contains("another rank")) << message;
+        }
+        EXPECT_EQ(reduce(*f.mesh, Teuchos::REDUCE_SUM, local_overdraw), 1);
+        EXPECT_EQ(geometry_stamp(*f.mesh, motion), stamp);
+        EXPECT_EQ(serialize_eqmom_restart(*f.mesh, f.state, format, &motion), before);
+    }
+}
+
 std::vector<EqmomSegmentSpec> overlap_piston_segments()
 {
     std::vector segments{beta(0., 1., 2, 4), beta(1., 8., 2, 4), gamma(8.)};

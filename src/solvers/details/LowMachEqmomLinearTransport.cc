@@ -10,6 +10,7 @@
 #include <cmath>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 
 namespace SimpleFluid::Reacting::eqmom_transport_detail
@@ -37,8 +38,10 @@ struct SIMPLEFLUID_SOLVERS_LOCAL Outgoing
     LO face;
     double rate;
     size_t side;
-    bool center_trace;
+    std::optional<EqmomEscapePolicy> outlet; ///< An absorbing exterior face takes the centered trace.
     Block face_weights;
+
+    [[nodiscard]] bool center_trace() const noexcept { return outlet.has_value(); }
 };
 
 struct SIMPLEFLUID_SOLVERS_LOCAL Stencil
@@ -59,6 +62,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL Packet
 {
     Block values;
     bool returned = false;
+    double passive_volume = 0.; ///< Carried work scalar used to certify the MC reconstruction.
 };
 
 struct SIMPLEFLUID_SOLVERS_LOCAL Diagnostics
@@ -158,7 +162,7 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Stencil> build_stencils(
                     require_linear(mesh.owner_cell(face) == cell, "EQMOM escape face has an invalid donor.");
                     rate += rates[face];
                     // Absorption debits the donor's centered trace without adding a reconstruction neighbor.
-                    stencil.outgoing.push_back({face, rates[face], 0, true, {}});
+                    stencil.outgoing.push_back({face, rates[face], 0, geometry.escape_policy(), {}});
                 }
                 continue;
             }
@@ -181,7 +185,7 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Stencil> build_stencils(
             if (outward > 0.)
             {
                 rate += outward;
-                stencil.outgoing.push_back({face, outward, side, false, {}});
+                stencil.outgoing.push_back({face, outward, side, std::nullopt, {}});
             }
             stencil.neighbors.push_back({neighbor, volume, displacement, {}});
         }
@@ -203,7 +207,7 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Stencil> build_stencils(
             basis.push_back(FVM::detail::solve_3x3(matrix, direction));
         }
         for (auto& outgoing : stencil.outgoing)
-            if (!outgoing.center_trace)
+            if (!outgoing.center_trace())
                 outgoing.face_weights = fit_weights(stencil, basis, geometry.face_offset(outgoing.face, cell));
         if (mc)
             for (auto& neighbor : stencil.neighbors)
@@ -347,8 +351,12 @@ SIMPLEFLUID_SOLVERS_LOCAL Packet make_packet(const EqmomTransportFieldState& fie
     Packet packet{Block(layout.total_channels + extras)};
     const double fraction = h * (face.rate / stencil.volume);
     require_linear(std::isfinite(fraction) && fraction >= 0., "Invalid EQMOM linear swept fraction.");
-    const auto certified =
-        commit_eqmom_cell(fields, reference, std::span(trace).first(layout.total_channels), trace.back());
+    const bool intact = face.outlet == EqmomEscapePolicy::IntactBubbles;
+    // Supplied drift samples the same fraction of every bubble. After mixing, the gas volume
+    // at the stage temperature and carrier pressure can differ from the carried work origin.
+    double volume = trace.back();
+    const auto certified = commit_eqmom_cell(fields, reference, std::span(trace).first(layout.total_channels),
+        trace.back(), nullptr, {}, intact ? &volume : nullptr);
     const double mass = certify_eqmom_channels(*fields.schema, layout, trace).moment_kg;
     const auto drift = with_drift ? *certified.drift_velocity : Vector{};
 
@@ -360,8 +368,10 @@ SIMPLEFLUID_SOLVERS_LOCAL Packet make_packet(const EqmomTransportFieldState& fie
         packet.values[q] = amount;
         return_packet |= underresolved(stock, weight, amount);
     };
-    for (size_t q = 0; q < trace.size(); ++q)
+    for (size_t q = 0; q < layout.total_channels; ++q)
         store(q, trace[q], fraction);
+    store(layout.total_channels, volume, fraction);
+    packet.passive_volume = intact ? trace.back() * fraction : packet.values[layout.total_channels];
     store(trace.size(), mass, fraction);
     const double moved_mass = packet.values[trace.size()];
     for (size_t axis = 0; axis < dimensions && moved_mass > 0.; ++axis)
@@ -496,8 +506,10 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Packet> limit_donor(const EqmomTransportFi
             const bool remainder_valid = certify_linear(factor,
                 [&]
                 {
-                    Sum retained_fraction, retained_mass;
+                    Sum retained_fraction, retained_mass, passive_volume;
+                    bool intact_debit = false;
                     retained_fraction += 1.;
+                    passive_volume += center.back();
                     retained_mass += certify_eqmom_channels(*fields.schema, layout, center).moment_kg;
                     for (size_t q = 0; q < width; ++q)
                     {
@@ -510,6 +522,8 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Packet> limit_donor(const EqmomTransportFi
                             continue;
                         retained_fraction += -h * (stencil.outgoing[f].rate / stencil.volume);
                         retained_mass += -packets[f].values[width];
+                        passive_volume += -packets[f].passive_volume;
+                        intact_debit |= stencil.outgoing[f].outlet == EqmomEscapePolicy::IntactBubbles;
                         for (size_t q = 0; q < width; ++q)
                             retained[q] += -packets[f].values[q];
                     }
@@ -517,10 +531,18 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Packet> limit_donor(const EqmomTransportFi
                     Block remainder(width);
                     for (size_t q = 0; q < width; ++q)
                         remainder[q] = retained[q].value();
+                    // Bound the passive reconstruction separately from the physical outlet debit.
+                    // Incoming packets cannot finance an outgoing donor at this Euler stage.
+                    const double work = remainder.back();
+                    if (intact_debit)
+                    {
+                        require_linear(work >= 0., "Intact EQMOM outlet overdraws the donor work volume.");
+                        remainder.back() = passive_volume.value();
+                    }
                     bounds.check(fields, remainder, layout.internal_energy, retained_fraction.value(), mc);
                     (void) certify_eqmom_channels(*fields.schema, layout, remainder, retained_mass.value());
-                    static_cast<void>(commit_eqmom_cell(
-                        fields, reference, std::span(remainder).first(layout.total_channels), remainder.back()));
+                    static_cast<void>(
+                        commit_eqmom_cell(fields, reference, std::span(remainder).first(layout.total_channels), work));
                 });
             if (remainder_valid)
                 break;

@@ -152,6 +152,9 @@ SIMPLEFLUID_SOLVERS_LOCAL void require_advance(const EqmomMesh& mesh, const Eqmo
                 "Unknown EQMOM transport scheme.");
             require(options.scheme == KineticEuler || (!options.slip && !options.continuous_normal_speed_bound),
                 "Sample slip and its support bound require KineticEuler.");
+            require(options.escape_policy == EqmomEscapePolicy::CapillaryFree ||
+                        (planar && options.escape_policy == EqmomEscapePolicy::IntactBubbles),
+                "Invalid EQMOM outlet policy for this transport geometry.");
             require(options.planar_carrier_pressures_pa.empty() ||
                         (planar && options.planar_carrier_pressures_pa.size() == state.cells.size() &&
                             std::ranges::all_of(options.planar_carrier_pressures_pa,
@@ -164,6 +167,8 @@ SIMPLEFLUID_SOLVERS_LOCAL void require_advance(const EqmomMesh& mesh, const Eqmo
         });
     collective_detail::require_uniform_value(mesh, static_cast<int>(planar), "EQMOM advancement geometry mode");
     collective_detail::require_uniform_value(mesh, static_cast<int>(options.scheme), "EQMOM advancement scheme");
+    collective_detail::require_uniform_value(
+        mesh, static_cast<unsigned>(options.escape_policy), "EQMOM advancement outlet policy");
     collective_detail::require_uniform_value(mesh, duration, "EQMOM advancement duration");
     collective_detail::require_uniform_value(mesh, state.time_s, "EQMOM advancement time");
     collective_detail::require_uniform_value(
@@ -340,6 +345,8 @@ SIMPLEFLUID_SOLVERS_LOCAL PlanarTransportPredecessor prepare_planar_transport(co
     collective_detail::collective_local_validation(mesh, "EQMOM planar accepted material volume",
         [&]
         {
+            const bool intact = options.escape_policy == EqmomEscapePolicy::IntactBubbles;
+            require(!intact || escape, "Intact EQMOM escape requires a named planar cap.");
             if (escape)
             {
                 const bool kinetic_drift = options.scheme == EqmomTransportScheme::KineticEuler &&
@@ -347,8 +354,8 @@ SIMPLEFLUID_SOLVERS_LOCAL PlanarTransportPredecessor prepare_planar_transport(co
                 const bool linear_drift = (options.scheme == EqmomTransportScheme::RealizableLinearSSPRK2 ||
                                               options.scheme == EqmomTransportScheme::TvdMc) &&
                                           options.use_supplied_drift;
-                require((kinetic_drift || linear_drift) && !state.binding.surface_tension,
-                    "EQMOM planar escape requires kinetic slip or SSPRK2 supplied drift and a capillary-free family.");
+                require((kinetic_drift || linear_drift) && (!state.binding.surface_tension || intact),
+                    "EQMOM escape requires kinetic slip or SSPRK2 supplied drift and a matching outlet policy.");
             }
             require(prescribed_surface_tension.empty() ||
                         (options.scheme == EqmomTransportScheme::KineticEuler && !state.binding.surface_tension &&
@@ -404,7 +411,7 @@ SIMPLEFLUID_SOLVERS_LOCAL EqmomTransportResult transport_planar(const EqmomFaceF
         escape_faces.emplace(*old_geometry.escape_faces);
     const bool axial_kinetic = old_geometry.axis == 2 && options.scheme == EqmomTransportScheme::KineticEuler;
     const EqmomPlanarContext planar{ale, old_geometry.faces, predecessor.material_volumes, escape_faces,
-        &absolute_carrier, split_carrier_material_volume, axial_kinetic};
+        &absolute_carrier, split_carrier_material_volume, axial_kinetic, options.escape_policy};
     return transport(*relative, predecessor.native, duration, options, &planar, beta_reduction);
 }
 } // namespace
