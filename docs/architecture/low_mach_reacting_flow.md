@@ -17,6 +17,11 @@ publication. Each request constructs a private
 accepted snapshot and source identity live for one preview. The accepted
 generation changes only on publication or explicit invalidation. Creating
 another preview leaves an earlier compatible trial committable.
+All ranks agree on the local copies of solver options and accepted state
+before provider metadata exchange or changes to trial fields. The same
+failure boundary covers each corrector snapshot before pressure anchoring
+and transport. A throwing callback copy on an empty owner therefore rejects
+the preview before any source evaluation.
 
 Each corrector starts from the accepted inventory. `CorrectorHistory` keeps
 the previous thermodynamic guess, transport and source comparisons, and
