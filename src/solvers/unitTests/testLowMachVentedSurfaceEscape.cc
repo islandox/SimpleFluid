@@ -819,6 +819,75 @@ TEST_F(LowMachVentedSurfaceEscape, IntactReceiverRejectsInconsistentEnergyVolume
     EXPECT_EQ(v.flow->state().time, 2. * dt);
 }
 
+TEST_F(LowMachVentedSurfaceEscape, IntactLastStepEscapeMustMatchTheFamilyAndAmbientWorkOnRestore)
+{
+    namespace wire = coupled_restart_io;
+    Vessel v({0., 1.}, {0., 1.}, false, {.capillary = true, .scheme = Scheme::KineticEuler});
+    seed_intact(v);
+    v.initialize();
+    Coupler controller(v.flow, v.reacting(intact_surface(v)));
+    (void) controller.advance(dt);
+    const auto retained = controller.preview(dt);
+    const auto before = controller.serialize_coupled_restart();
+    const auto frame = coupled_restart_test::decode_envelope(before);
+    const auto epoch = v.mesh->geometry_epoch();
+    const auto& original = controller.diagnostics().flow.eqmom_escape.at(vapor).value();
+    const auto encode = [](const Flow::EqmomEscapeReceipt& packet)
+    {
+        wire::Writer w;
+        w.number(packet.count);
+        w.double_vector(packet.moments.moments);
+        w.double_vector(packet.species_moles);
+        w.number(packet.mass_kg);
+        w.number(packet.internal_energy_J);
+        w.number(packet.material_volume_m3);
+        w.vector(packet.physical_momentum);
+        w.vector(packet.drift_momentum);
+        w.number(packet.boundary_pressure_work_J);
+        w.number(packet.exported_enthalpy_J);
+        return w.bytes;
+    };
+    // Isolate the global last-step packet in the solver frame. The cumulative receiver
+    // in the controller frame stays valid, and all ranks carry the same mutated values.
+    const auto match = std::ranges::search(frame.solver, encode(original));
+    ASSERT_FALSE(match.empty());
+    const auto offset = std::to_address(match.begin()) - frame.body.data();
+    const auto reject = [&](auto change)
+    {
+        auto packet = original;
+        change(packet);
+        const auto encoded = encode(packet);
+        ASSERT_EQ(encoded.size(), match.size());
+        std::vector<std::byte> damaged(frame.body.begin(), frame.body.end());
+        std::ranges::copy(encoded, damaged.begin() + offset);
+        Testing::QbmmRestart::append_restart_checksums(*v.mesh->owned_cell_map()->getComm(), damaged);
+        EXPECT_THROW(controller.restore_coupled_restart(damaged), std::exception);
+        EXPECT_EQ(v.mesh->geometry_epoch(), epoch);
+        EXPECT_EQ(controller.serialize_coupled_restart(), before);
+    };
+    reject([](auto& packet) { packet.material_volume_m3 *= 2.; });
+    reject([](auto& packet) { packet.boundary_pressure_work_J *= .5; });
+    reject([](auto& packet) { packet.exported_enthalpy_J = packet.internal_energy_J; });
+    reject([](auto& packet) { packet.count *= .5; });
+    reject([](auto& packet) { packet.mass_kg = -packet.mass_kg; });
+    reject([](auto& packet)
+    {
+        packet.count = packet.mass_kg = packet.material_volume_m3 = packet.internal_energy_J = 0.;
+        packet.boundary_pressure_work_J = packet.exported_enthalpy_J = 0.;
+        std::ranges::fill(packet.species_moles, 0.);
+        std::ranges::fill(packet.moments.moments, 0.);
+        // A nonzero impulse alone cannot cross an idle cap.
+    });
+    reject(
+        [](auto& packet)
+        {
+            packet.moments.moments.pop_back();
+            packet.species_moles.push_back(0.);
+        });
+    controller.commit(retained);
+    EXPECT_EQ(v.flow->state().time, 2. * dt);
+}
+
 TEST_F(LowMachVentedSurfaceEscape, IntactContinuousSupportMustFitTheInternalPressureBranch)
 {
     Vessel v({0., 1.}, {0., 1.}, false, {.capillary = true, .scheme = Scheme::KineticEuler});
