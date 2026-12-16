@@ -46,7 +46,7 @@ SIMPLEFLUID_SOLVERS_LOCAL Geometry ordinary_geometry(const EqmomPopulationSchema
     auto& observed = result.observed;
     observed.absent = false;
     observed.number_density = moments[0] / volume;
-    observed.mass_kg = eqmom_coordinate_detail::EqmomSegmentCoordinate{schema, r}.segment_mass_kg(moments);
+    observed.mass_kg = eqmom_coordinate_detail::EqmomSegmentCoordinate{schema, r}.native_segment_mass_kg(moments);
     observed.min_quadrature_diameter_m = infinity;
     observed.support_min_mass_kg = continuous ? segment.lower_mass_kg : infinity;
     observed.support_max_mass_kg = continuous ? segment.upper_mass_kg : 0.;

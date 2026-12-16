@@ -1542,6 +1542,128 @@ namespace SimpleFluid::Reacting
 {
 namespace
 {
+TEST(EqmomCoordinateCapillaryTest, NativeCubicBeta1AndGamma2MatchAnalyticQuadratureAndCapillaryMass)
+{
+    using namespace family_reference;
+    constexpr auto cubic = EqmomCoordinateKind::CubeRootPhysicalMass;
+    constexpr auto beta = EqmomKernelKind::Beta;
+    constexpr double tolerance = 4096 * std::numeric_limits<double>::epsilon();
+    const Population material(4);
+    const EqmomPopulationSchema schema{material.species, material.species->fingerprint(), "bubbles", GasBinding{},
+        mass_scale, {{7, 1.}},
+        {{mass_scale, 8 * mass_scale, beta, 1, 4, 0, cubic}, {8 * mass_scale, 27 * mass_scale, beta, 1, 4, 0, cubic},
+            {27 * mass_scale, 64 * mass_scale, beta, 1, 4, 0, cubic},
+            {64 * mass_scale, std::numeric_limits<double>::infinity(), EqmomKernelKind::ShiftedGamma, 2, 4, 0, cubic}},
+        EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::Unbounded,
+        {.inversion = EqmomInversionVersion::StrictCentered, .packing = EqmomPackingVersion::NativeCubicBeta1}};
+
+    // The support endpoints are exact cubes of integer multiples of 2^-20.
+    // Every segment therefore uses m(x) = mass_scale * (b + x)^3, including the Gamma tail.
+    constexpr std::array counts{3 * count_scale, 2 * count_scale, 4 * count_scale, 5 * count_scale};
+    constexpr std::array alpha{2., 3., 4., 2.};
+    constexpr std::array beta_shapes{3., 4., 2.};
+    constexpr double gamma_scale = 0.25;
+    constexpr std::array choose_six{1., 6., 15., 20., 15., 6., 1.};
+    std::array<double, counts.size()> segment_mass{}, segment_mass_squared{};
+    EqmomExpandedMoments moments;
+    for (std::size_t r = 0; r < counts.size(); ++r)
+    {
+        const double b = static_cast<double>(r + 1);
+        const bool bounded = r < beta_shapes.size();
+        // Ratios of Beta integrals and Gamma integrals give their raw normalized moments.
+        std::array<double, choose_six.size()> raw{1.};
+        for (std::size_t k = 1; k < raw.size(); ++k)
+        {
+            const double power = static_cast<double>(k - 1);
+            raw[k] =
+                raw[k - 1] * (alpha[r] + power) * (bounded ? 1 / (alpha[r] + beta_shapes[r] + power) : gamma_scale);
+        }
+        segment_mass[r] = counts[r] * mass_scale * (b * b * b + 3 * b * b * raw[1] + 3 * b * raw[2] + raw[3]);
+        for (std::size_t k = 0; k < raw.size(); ++k)
+            segment_mass_squared[r] += choose_six[k] * std::pow(b, static_cast<int>(6 - k)) * raw[k];
+        segment_mass_squared[r] *= counts[r] * mass_scale * mass_scale;
+        if (bounded)
+        {
+            const double z = (3 * b * raw[2] + raw[3]) / (3 * b + 1);
+            moments.moments.insert(moments.moments.end(), {counts[r], counts[r] * raw[1], counts[r] * z});
+        }
+        else
+            for (std::size_t k = 0; k < 5; ++k)
+                moments.moments.push_back(counts[r] * raw[k]);
+    }
+
+    const auto inversion = invert_eqmom_moments(schema, moments);
+    ASSERT_TRUE(inversion.valid());
+    const auto rule = build_eqmom_quadrature(schema, moments, inversion);
+    const double number = std::accumulate(counts.begin(), counts.end(), 0.);
+    const double mass = std::accumulate(segment_mass.begin(), segment_mass.end(), 0.);
+    const std::array moles{mass / molar_mass};
+    const auto gas = gas_eos(material, 0.);
+    const auto law = tension_law();
+    EXPECT_THROW(
+        (void) solve_eqmom_capillary_family(schema, number, moles, moments, rule, gas, law, reference_T, reference_p),
+        std::domain_error);
+    const auto family = solve_eqmom_capillary_family(
+        schema, number, moles, moments, rule, gas, law, reference_T, reference_p, {}, certified_tail);
+    const auto geometry = eqmom_capillary_geometry(schema, family, 1.);
+    near_fraction(family.total_mass_kg, mass, tolerance);
+    near_fraction(family.total_internal_energy_J, cv * reference_T * mass);
+    for (std::size_t r = 0; r < counts.size(); ++r)
+    {
+        SCOPED_TRACE(r);
+        const double b = static_cast<double>(r + 1);
+        EXPECT_EQ(inversion.segments[r].status, EqmomInversionStatus::OneKernel);
+        EXPECT_EQ(inversion.segments[r].active_components, 1u);
+        ASSERT_EQ(rule.segment(r).size(), 4u);
+        double previous_mass = schema.segments()[r].lower_mass_kg;
+        Sum count, local_mean, curvature, sampled_mass, sampled_mass_squared;
+        for (const auto& point : family.segment_points(r))
+        {
+            const auto& sample = point.sample;
+            const double x = sample.local_coordinate;
+            const double root = b + x;
+            const double kg = mass_scale * root * root * root;
+            EXPECT_GT(sample.weight, 0.);
+            EXPECT_GT(sample.physical_mass_kg, previous_mass);
+            EXPECT_LT(sample.physical_mass_kg, schema.segments()[r].upper_mass_kg);
+            near_fraction(sample.physical_mass_kg, kg, tolerance);
+            previous_mass = sample.physical_mass_kg;
+            count += sample.weight;
+            local_mean += sample.weight * x;
+            curvature += sample.weight * x * x * (3 * b + x) / (3 * b + 1);
+            sampled_mass += sample.weight * sample.physical_mass_kg;
+            sampled_mass_squared += sample.weight * sample.physical_mass_kg * sample.physical_mass_kg;
+            const auto ref = radius_cubic(kg, reference_T, reference_p, reference_sigma, sigma_slope, 0.);
+            near_fraction(point.node.radius_m, ref.r);
+            near_fraction(point.node.absolute_pressure_pa, ref.q);
+        }
+        const auto block = moments.segment(schema, r);
+        near_fraction(count.value(), block[0], tolerance);
+        near_fraction(local_mean.value(), block[1], tolerance);
+        if (r < beta_shapes.size())
+            near_fraction(curvature.value(), block[2], tolerance);
+        near_fraction(sampled_mass.value(), segment_mass[r], tolerance);
+        near_fraction(sampled_mass_squared.value(), segment_mass_squared[r], tolerance);
+        near_fraction(family.segments[r].total_mass_kg, segment_mass[r], tolerance);
+        near_fraction(geometry.segments[r].mass_kg, segment_mass[r], tolerance);
+    }
+
+    auto changed_curvature = moments;
+    changed_curvature.segment(schema, 0)[2] = counts[0] / 5; // E[X^2] of Beta(2,3), which differs from E[phi(X)].
+    EXPECT_THROW((void) build_eqmom_quadrature(schema, changed_curvature, inversion), std::invalid_argument);
+    auto wrong_rank = inversion;
+    for (const auto status : {EqmomInversionStatus::Empty, EqmomInversionStatus::TwoKernels,
+             EqmomInversionStatus::Dirac, EqmomInversionStatus::EndpointDirac})
+    {
+        wrong_rank.segments[0].status = status;
+        EXPECT_THROW((void) build_eqmom_quadrature(schema, moments, wrong_rank), std::invalid_argument);
+    }
+    auto extended = inversion;
+    extended.segments[0].status = EqmomInversionStatus::ThreeKernels;
+    extended.segments[0].active_components = 3;
+    EXPECT_THROW((void) build_eqmom_quadrature(schema, moments, extended), std::invalid_argument);
+}
+
 TEST(EqmomCoordinateCapillaryTest, CubicAndMixedZeroTensionGeometryMatchesAnalyticMassAndRootArea)
 {
     using namespace family_reference;

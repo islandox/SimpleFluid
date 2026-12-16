@@ -104,12 +104,10 @@ private:
         r.front() != receipt.net_count ||
         !std::ranges::all_of(std::span{r}.subspan(1), [](double value) { return value == 0.; }))
         return false;
-    const int units = std::max(left.contraction_exponent(l), right.contraction_exponent(r));
+    const int units = std::max(left.native_contraction_exponent(l), right.native_contraction_exponent(r));
     eqmom_coordinate_detail::Sum lhs, rhs;
-    for (std::size_t k = 0; k <= left.mass_order(); ++k)
-        left.mass_term(k, l[k]).append_to(lhs, units);
-    for (std::size_t k = 0; k <= right.mass_order(); ++k)
-        right.mass_term(k, r[k]).append_to(rhs, units);
+    left.append_native_mass_to(lhs, l, units);
+    right.append_native_mass_to(rhs, r, units);
     return detail::binary64::close(-lhs.value(), rhs.value(), 4096 * detail::binary64::epsilon);
 }
 } // namespace SimpleFluid::Reacting::eqmom_source_detail

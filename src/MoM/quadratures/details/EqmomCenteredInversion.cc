@@ -1308,7 +1308,8 @@ bool is_center_pinned_beta_support_failure(
 std::optional<double> beta_between_primary_bound(
     const EqmomPopulationSchema& schema, std::size_t r, std::span<const double> input)
 {
-    if (input.size() != 5 || !(input[0] > 0) || !(input[1] > 0))
+    if (r >= schema.segments().size() || schema.segment_is_cubic_beta1(r) || input.size() != 5 || !(input[0] > 0) ||
+        !(input[1] > 0))
         return {};
     const int count_exponent = std::ilogb(input[0]);
     int exponent = (std::ilogb(input[1]) - count_exponent);
@@ -1354,6 +1355,8 @@ std::optional<double> beta_between_primary_bound(
 EqmomSegmentInversion invert_centered(
     const EqmomPopulationSchema& schema, std::size_t r, std::span<const double> input, int raw_exponent)
 {
+    if (schema.segment_is_cubic_beta1(r))
+        return reject(InvalidInput);
     if (input[1] == 0)
         return certify_centered(schema, r, input, {{0, 0}, {1, 0}, 1, 0}, EndpointDirac);
     const bool beta = schema.segments()[r].kernel == EqmomKernelKind::Beta;

@@ -13,8 +13,8 @@ EqmomPopulationSchema::SegmentLayout EqmomSegmentCoordinate::make_layout(
         return layout;
     if (spec.coordinate != EqmomCoordinateKind::CubeRootPhysicalMass)
         throw std::invalid_argument("Unknown EQMOM segment coordinate.");
-    if (spec.primary_nodes != 2 || spec.quadrature_order < 3)
-        throw std::invalid_argument("EQMOM cube-root mass requires two primary nodes and quadrature order >= 3.");
+    if ((!spec.cubic_beta1() && spec.primary_nodes != 2) || spec.quadrature_order < 3)
+        throw std::invalid_argument("EQMOM cube-root mass requires Beta1, Beta2 or Gamma2 and order >= 3.");
     const double origin = bracketed_cubic_root(spec.lower_mass_kg);
     double width;
     if (spec.kernel == EqmomKernelKind::Beta)
