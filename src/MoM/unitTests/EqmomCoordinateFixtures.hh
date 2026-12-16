@@ -64,6 +64,15 @@ inline EqmomPopulationSchema annular_source_schema()
         {.inversion = EqmomInversionVersion::StrictCentered}};
 }
 
+// Keep the singular two-kernel donor used by the frozen cell 24421 film and thermal oracles.
+// StrictCentered now selects a smooth three-kernel density for the same five raw orders.
+inline EqmomPopulationSchema annular_frozen_source_schema()
+{
+    constexpr auto cube = EqmomCoordinateKind::CubeRootPhysicalMass;
+    return with_coordinates(annular_source_schema(), std::array{cube, cube},
+        EqmomClosureVersions{.inversion = EqmomInversionVersion::LegacyContinuation});
+}
+
 struct CaseFilmCell
 {
     std::array<double, 5> moments;

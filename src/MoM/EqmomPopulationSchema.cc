@@ -200,7 +200,9 @@ EqmomPopulationSchema::EqmomPopulationSchema(std::shared_ptr<const SpeciesCatalo
             segment.lower_mass_kg = 0.0; // Canonical wire representation of the open lower boundary.
         const std::size_t moment_width = 2 * segment.primary_nodes + 1;
         const std::size_t primary_capacity =
-            eqmom_inversion_detail::supports_center_pinned_beta(segment, versions.inversion) ? 3 : segment.primary_nodes;
+            eqmom_inversion_detail::supports_center_pinned_beta(segment, versions.inversion)
+                ? std::tuple_size_v<decltype(EqmomSegmentInversion::components)>
+                : segment.primary_nodes;
         const std::size_t samples = primary_capacity * segment.quadrature_order;
         require(d_moment_width <= std::vector<double>().max_size() - moment_width &&
                     d_sample_capacity <= std::numeric_limits<std::size_t>::max() - samples,
