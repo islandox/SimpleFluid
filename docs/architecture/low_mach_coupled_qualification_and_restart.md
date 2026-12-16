@@ -165,6 +165,13 @@ candidate before staging any geometry.
 - The wire stores zero in process-local epoch slots. Restored current geometry,
   vessel, and turbulence provenance binds to the receiving live epoch. A moving
   interval's old geometry has no live epoch on a fresh receiver.
+- A portable restore marks the population publication as `PortableRestart`.
+  If it has no prior archived generation, restore records the saved trial
+  generation. Immediate re-export of an original corrector image therefore
+  adds one generation word and updates the solver frame length. The tiled
+  interface tests predict those changes and compare the remaining portable
+  state, including gas and receiver data, byte for byte after normalizing
+  local generations.
 
 ## 3. Combined Qualification Suite (`testLowMachMultiphysicsQualification`)
 
