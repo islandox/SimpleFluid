@@ -1016,10 +1016,11 @@ TEST(EqmomThermalReplayTest, GroupedContinuousFilmReplaysSubnormalTerminalDonors
 {
     constexpr double lower = 1.8667888253607224e-22, upper = 4.4078864244546934e-14;
     const Case c(lower, upper);
-    EqmomExpandedMoments moments{{16925095150.219479, 35562916.611163676, 86168.876583120276, 236.97773400716682,
-        .7411198845625353}};
+    // Means .002 and .006, upper fraction .0015 and width .00008
+    // put the two-kernel donor in the interior of the distance ramp.
+    EqmomExpandedMoments moments{{17000000000., 34102000., 71538.436925046015, 158.21837116572513, .37723422875574886}};
     const double count = moments.moments[0];
-    const double gas_kg = 2.2110369169724574e-08 * .002;
+    const double gas_kg = 1.8577512731771264e-08 * .002;
     const std::vector moles{gas_kg / molecular_weight};
     const EqmomPopulationState state{count, eqmom_pack_moments(c.schema, count, moles, moments)};
     moments = eqmom_unpack_moments(c.schema, count, moles, state.shape);
@@ -1035,7 +1036,7 @@ TEST(EqmomThermalReplayTest, GroupedContinuousFilmReplaysSubnormalTerminalDonors
     film.family_fingerprint = c.schema.fingerprint();
     film.duration_s = 1.;
     film.lower_outlet = EqmomPhaseExchange::Dissolved;
-    const double root = std::lerp(std::cbrt(lower), std::cbrt(upper), .00022731795328063481);
+    const double root = std::lerp(std::cbrt(lower), std::cbrt(upper), .0004096);
     const double shrink = root * root * root - lower;
     const double coefficient = 1e-6 / count;
     const double equilibrium = dissolved + shrink / (molecular_weight * coefficient);
@@ -1181,11 +1182,11 @@ TEST(EqmomThermalReplayTest, CapturedCelataFilmPreservesBothExitLegsAndCapillary
         std::array<double, 2> exit_energy, exit_tangent; // Exiting film, terminal removal.
         double gamma, gamma_tangent;
     };
-    // Step 10 uses the blended measure. The two singular Step 11
+    // Step 10 uses the compact three-kernel measure. The two singular Step 11
     // controls retain the frozen 6fb29030 nonideal exit references.
     const std::array references{
-        Reference{{-1.7652295644323936e-11, -3.340472991722158e-11}, {-5.8742323398778114e-20, -1.1122242806955389e-19},
-            -1.8781089242917984e-13, 8.2276486560073702e-19},
+        Reference{{-1.5813965140018199e-11, -3.0105221090513838e-11},
+            {-5.2624621022805427e-20, -1.0023589717432352e-19}, -1.6898517582343529e-13, 7.4030981521726051e-19},
         Reference{{-4.2266497604219122e-10, -1.233469232430643e-8}, {-5.0278075882684953e-18, -1.4672906867224818e-16},
             -6.8285215017570209e-11, 2.9920955498981464e-16},
         Reference{{-2.0981170015315615e-8, -4.3012335272040219e-11}, {-2.4957027450148683e-16, -5.1178873415313328e-19},

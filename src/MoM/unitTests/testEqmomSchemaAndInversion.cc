@@ -4,6 +4,7 @@
 #include "MoM/quadratures/EqmomBetaReduction.hh"
 #include "MoM/quadratures/EqmomQuadrature.hh"
 #include "MoM/quadratures/QbmmMoments.hh"
+#include "MoM/quadratures/details/EqmomCenteredInversion.hh"
 #include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
 #include "MoM/unitTests/EqmomCoordinateFixtures.hh"
 #include "utils/CompensatedSum.hh"
@@ -1282,6 +1283,193 @@ void check_beta_blend(
                  << fit.relative_mass_error << ' ' << rule.points.size() << '\n';
 }
 
+TEST(EqmomCenteredInversionTest, PositiveHomogeneousWidthAtTinyCompactLimits)
+{
+    using eqmom_inversion_detail::softmin_8;
+    for (double compact : {.5, .01, 1e-4, 1e-6, 1e-8, 1e-200})
+        for (double proportion : {.01, .5, .85, 1.})
+        {
+            const double target = compact * proportion, cap = compact * .85;
+            const double u = softmin_8(target, cap), m = std::min(target, cap);
+            EXPECT_EQ(u, softmin_8(cap, target));
+            EXPECT_GT(u, .001 * compact);
+            EXPECT_GE(u, .917 * m);
+            EXPECT_LE(u, m); // The strict mathematical upper bound can round to m.
+            const double expected = std::pow(std::pow(proportion, -8) + std::pow(.85, -8), -.125);
+            expect_relative(u / compact, expected, 8 * epsilon);
+        }
+    constexpr double h = 1e-5;
+    const double slope = (softmin_8(1 + h, 1) - softmin_8(1 - h, 1)) / (2 * h);
+    expect_relative(slope, .5 * std::exp2(-.125), 1e-9);
+
+    // Real inversions with eta=1. The shape constraint limits the compact
+    // interval to O(sigma/sigma_max), well below 1e-6 at the narrow end.
+    const auto schema = cubic_beta_schema();
+    for (double sigma : {0x1p-8, 0x1p-12, 0x1p-16, 0x1p-20, 0x1p-24})
+    {
+        const auto raw = rounded_mixture({Kernel::Beta, sigma, .75, .75, sigma}, 1.);
+        const auto fit = invert_eqmom_segment(schema, 0, raw);
+        ASSERT_EQ(fit.status, Status::ThreeKernels);
+        expect_certificate(fit, 5);
+        EXPECT_GT(fit.components[0].width, .5 * sigma);
+        EXPECT_LT(fit.components[0].width, .85 * sigma);
+    }
+}
+
+TEST(EqmomCenteredInversionTest, InitiallyPinnedShouldersRespectTheReflectedInitialCut)
+{
+    const auto schema = cubic_beta_schema();
+    // Strict interior dyadic atoms. At zero width the lower diagonal
+    // bound exceeds the mean by .43798 and the moving left pin would
+    // immediately move outward. The reflected block pins the upper cut.
+    ExactBlock left{}, right{};
+    for (auto [weight, x] : {std::pair{184., 3.}, {25., 84.}, {47., 157.}})
+    {
+        const auto a = exact_kernel(Kernel::Beta, weight / 256, x / 256, 0.);
+        const auto b = exact_kernel(Kernel::Beta, weight / 256, 1 - x / 256, 0.);
+        for (std::size_t k = 0; k < left.size(); ++k)
+        {
+            left[k] += a[k];
+            right[k] += b[k];
+        }
+    }
+    const auto a = invert_eqmom_segment(schema, 0, rounded_block(left));
+    const auto b = invert_eqmom_segment(schema, 0, rounded_block(right));
+    ASSERT_EQ(a.status, Status::ThreeKernels);
+    ASSERT_EQ(b.status, a.status);
+    expect_certificate(a, 5);
+    expect_certificate(b, 5);
+    // Evaluate the zero-width two-node orthogonal polynomial in raw coordinates.
+    const Rational sum = (left[3] - left[1] * left[2]) / (left[2] - left[1] * left[1]);
+    const double product = (sum * left[1] - left[2]).convert_to<double>();
+    const double half = sum.convert_to<double>() / 2;
+    const double margin = .75 * product / (half + std::sqrt(half * half - product));
+    expect_relative(a.components[0].local_mean, margin, 32 * epsilon);
+    EXPECT_GT(a.components[1].local_mean, left[1].convert_to<double>());
+    for (std::size_t i = 0; i < 3; ++i)
+    {
+        const auto& x = a.components[i];
+        const auto& y = b.components[2 - i];
+        EXPECT_GT(x.width, 0.);
+        EXPECT_EQ(y.width, x.width);
+        EXPECT_EQ(y.weight, x.weight);
+        EXPECT_EQ(y.local_mean, 1 - x.local_mean);
+    }
+}
+
+TEST(EqmomCenteredInversionTest, Run20Step10Cell24352RetainsUnresolvedRankRejection)
+{
+    const auto schema = eqmom_test::annular_source_schema();
+    constexpr std::array raw{
+        13504929204.853741, 74658744.644652441, 412733.05794613238, 2281.8128529375967, 12.686387339626835};
+    const auto [n, p, q, r, s] = exact_block(raw);
+    const Rational determinant = n * (q * s - r * r) - p * (p * s - q * r) + q * (p * r - q * q);
+    EXPECT_LT(determinant, 0);
+    const auto fit = invert_eqmom_segment(schema, 0, raw);
+    EXPECT_EQ(fit.status, Status::IllConditioned);
+    EXPECT_EQ(fit.active_components, 0u);
+}
+
+TEST(EqmomCenteredInversionTest, BlendRetainsOnlySafeTwoKernelDonors)
+{
+    const auto schema = cubic_beta_schema();
+    const auto sample = [&](ConditioningCase mixture)
+    {
+        SCOPED_TRACE(::testing::Message() << mixture.low << " " << mixture.high << " " << mixture.low_fraction);
+        const auto raw = rounded_mixture(mixture, 1.);
+        const auto fit = invert_eqmom_segment(schema, 0, raw);
+        expect_certificate(fit, 5);
+        if (!fit.valid())
+            return -1.;
+        if (fit.status == Status::TwoKernels)
+            return 0.;
+        if (fit.status == Status::ThreeKernels)
+            return 1.;
+        EXPECT_EQ(fit.status, Status::BlendedKernels);
+        const auto& a = fit.components[0];
+        const auto& b = fit.components[1];
+        const double spread = std::sqrt(raw[2] - raw[1] * raw[1]);
+        EXPECT_LT(std::max(raw[1] - a.local_mean, b.local_mean - raw[1]), 12 * spread);
+        EXPECT_GT(std::min(a.weight, b.weight), 1e-4 * (a.weight + b.weight));
+        EXPECT_GT(std::min(a.local_mean, 1 - b.local_mean), 1.5 * a.width);
+        if (std::min(a.local_mean, 1 - b.local_mean) >= 2 * a.width)
+            EXPECT_LT(fit.components[4].local_mean - fit.components[2].local_mean, b.local_mean - a.local_mean);
+        return 1 - (a.weight + b.weight);
+    };
+    // Solve for sigma from Var(X)=(Var(primary)+sigma*mu*(1-mu))/(1+sigma).
+    const auto distance = [&](double z, double x = .25, double y = .5, double f = .0011)
+    {
+        const double mu = x + f * (y - x);
+        const double variance = (y - mu) * (y - mu) / (z * z);
+        const double sigma = (variance - f * (1 - f) * (y - x) * (y - x)) / (mu * (1 - mu) - variance);
+        return sample({Kernel::Beta, x, y, 1 - f, sigma});
+    };
+    for (int i = 0; i <= 64; ++i)
+    {
+        const double z = 4 + i * .25;
+        SCOPED_TRACE(z);
+        const double chi = distance(z);
+        if (z > 6 && z < 12)
+        {
+            const double t = (z - 6) / 6;
+            expect_relative(chi, t * t * (3 - 2 * t), 1e-8);
+        }
+        else
+            EXPECT_TRUE(chi == 0 || chi == 1);
+    }
+    // One-sided slopes vanish at both joins. Away from the safe zone
+    // the span veto may select pure Two, never a partial mixture.
+    constexpr double h = 1e-4;
+    EXPECT_EQ(distance(6 - h), 0.);
+    EXPECT_LT(distance(6 + h), h * h);
+    EXPECT_LT(1 - distance(12 - h), h * h);
+    EXPECT_EQ(distance(12 + h), 1.);
+    for (int i = 0; i <= 28; ++i)
+    {
+        const double f = std::pow(10., -8 + .25 * i);
+        const double chi = sample({Kernel::Beta, .00242668, .0075, 1 - f, .00041275});
+        if (f < 1e-4)
+            EXPECT_EQ(chi, 1.);
+        if (f > 1e-3)
+            EXPECT_EQ(chi, 0.);
+    }
+    for (int i = 0; i <= 39; ++i)
+    {
+        const double eta = 1.05 + .05 * i;
+        const double chi = sample({Kernel::Beta, eta / 32, .75, .75, 1. / 32});
+        if (eta <= 1.5)
+            EXPECT_EQ(chi, 1.);
+        if (eta >= 2)
+            EXPECT_EQ(chi, 0.);
+    }
+    for (double f : {.03, .05, .1, .25, .5})
+        EXPECT_EQ(sample({Kernel::Beta, .125, .75, 1 - f, .01}), 0.);
+
+    // Inside the ramp the spans cross near Z=10.519. Approach the
+    // equality from the narrower side. Halving the distance should
+    // quarter the residual three-node weight, with zero on the other side.
+    const auto crossing = [&](double z) { return distance(z, .125, .375, .0015); };
+    double lo = 10., hi = 11.;
+    ASSERT_GT(crossing(lo), 0.);
+    ASSERT_EQ(crossing(hi), 0.);
+    for (int step = 0; step < 30; ++step)
+    {
+        const double mid = .5 * (lo + hi);
+        (crossing(mid) > 0 ? lo : hi) = mid;
+    }
+    const double outer = crossing(hi - 2 * h), inner = crossing(hi - h);
+    EXPECT_GT(inner, 0.);
+    expect_relative(inner / outer, .25, .005);
+    EXPECT_EQ(crossing(hi + h), 0.);
+
+    // Independent centered Jacobi spans .101103 and .097831 straddle
+    // the two-node span .1. Both Z values exceed 50, so a partial
+    // transition at this crossing would reintroduce a distant donor.
+    EXPECT_EQ(sample({Kernel::Beta, .4, .5, 1 - 5e-5, 1.25e-5}), 0.);
+    EXPECT_EQ(sample({Kernel::Beta, .4, .5, 1 - 5e-5, 1.4e-5}), 1.);
+    EXPECT_EQ(sample({Kernel::Beta, .0175, .05, 1 - 5e-5, .01}), 1.);
+}
+
 TEST(EqmomCenteredInversionTest, FractionAndEndpointShapeRampsPreserveBothBetaClosures)
 {
     const auto schema = cubic_beta_schema();
@@ -1294,44 +1482,30 @@ TEST(EqmomCenteredInversionTest, FractionAndEndpointShapeRampsPreserveBothBetaCl
              std::pair{.5, .5}, std::pair{.6736481776669303, .75}, std::pair{1.3010299956639813, 1.}})
     {
         SCOPED_TRACE(chi);
-        // The far primary lies beyond 25 standard deviations for the whole sweep.
-        const ConditioningCase far{Kernel::Beta, .125, .875, 1 - std::pow(10., -5 - t), .0068};
-        const auto raw = rounded_mixture(far, 1.);
-        ASSERT_GT(far.high - raw[1], 25 * std::sqrt(raw[2] - raw[1] * raw[1]));
+        // Isolate the fraction signal with both primaries inside six spreads.
+        const ConditioningCase near{Kernel::Beta, .125, .3, 1 - std::pow(10., -3 - t), .01};
+        const auto raw = rounded_mixture(near, 1.);
+        ASSERT_LT(near.high - raw[1], 6 * std::sqrt(raw[2] - raw[1] * raw[1]));
         measurements << "fraction ";
-        check_beta_blend(schema, far, chi, measurements);
-        const double eta = chi == 1 ? 1. : 1.5 - .45 * t;
+        check_beta_blend(schema, near, chi, measurements);
+        const double eta = 2 - .5 * t;
         measurements << "shape ";
         check_beta_blend(schema, {Kernel::Beta, eta / 32, .75, .75, 1. / 32}, chi, measurements);
     }
-    // Both activations contribute. The independent mixture variance gives
-    // d_sigma=19.3635612801983, while the fraction and shape are at mid-ramp.
-    measurements << "both ";
-    check_beta_blend(
-        schema, {Kernel::Beta, .125, 1 - 1.275 * .018, 1 - std::pow(10., -5.5), .018}, .6012624441097079, measurements);
-    // A low bulk mean with shape 2.33 and a well-resolved second
-    // population must stay on the two-kernel path. A rare component
-    // inside 15 spreads also stays there.
+    // Activate all three signals. Compute Z independently from the raw orders.
+    const ConditioningCase both{Kernel::Beta, .0175, .15, 1 - std::pow(10., -3.5), .01};
+    const auto raw = rounded_mixture(both, 1.);
+    const double z = (both.high - raw[1]) / std::sqrt(raw[2] - raw[1] * raw[1]);
+    const double t = (z - 6) / 6;
+    ASSERT_GT(t, 0.);
+    ASSERT_LT(t, 1.);
+    measurements << "combined ";
+    check_beta_blend(schema, both, 1 - .25 * (1 - t * t * (3 - 2 * t)), measurements);
     measurements << "bulk ";
     check_beta_blend(schema, {Kernel::Beta, .0021, .10, .95, .0009}, 0., measurements);
-    // Compare to the unchanged two-kernel solve on the identical local
-    // orders. The near-variance-limit minority is sensitive to raw rounding.
-    const ConditioningCase near{Kernel::Beta, .125, .375, 1 - 0x1p-21, .01};
-    const auto raw = rounded_mixture(near, 1.);
-    ASSERT_LT(near.high - raw[1], 15 * std::sqrt(raw[2] - raw[1] * raw[1]));
-    const auto physical =
-        conditioning_schema(Kernel::Beta, EqmomCoordinateKind::PhysicalMass, 0., 2, centered_versions);
-    const auto expected = invert_eqmom_segment(physical, 0, raw);
-    const auto actual = invert_eqmom_segment(schema, 0, raw);
-    ASSERT_EQ(expected.status, Status::TwoKernels);
-    ASSERT_EQ(actual.status, Status::TwoKernels);
-    expect_exact_forward(Kernel::Beta, EqmomCoordinateKind::CubeRootPhysicalMass, 0., raw, actual);
-    for (std::size_t i = 0; i < 2; ++i)
-    {
-        EXPECT_EQ(actual.components[i].local_mean, expected.components[i].local_mean);
-        EXPECT_EQ(actual.components[i].weight, expected.components[i].weight);
-        EXPECT_EQ(actual.components[i].width, expected.components[i].width);
-    }
+    // An extremely rare component now saturates independently of Z.
+    measurements << "rare ";
+    check_beta_blend(schema, {Kernel::Beta, .125, .375, 1 - 0x1p-21, .01}, 1., measurements);
     RecordProperty("blend_sweep", measurements.str());
 }
 
@@ -1341,7 +1515,7 @@ TEST(EqmomCenteredInversionTest, ReflectionReversesEachBetaGroupIndependently)
     // Cancel the rising-factorial denominators so the two independently
     // generated extensive inputs are exact dyadic reflections.
     constexpr double count = 33 * 34 * 35;
-    for (const double eta : {1., 1.25})
+    for (const double eta : {1., 1.75})
     {
         SCOPED_TRACE(eta);
         const auto left = rounded_mixture({Kernel::Beta, eta / 32, .75, .75, 1. / 32}, count);
@@ -1458,7 +1632,7 @@ TEST(EqmomCenteredInversionTest, RecoversCubicBetaWithoutAnOuterPhantom)
         const auto components = std::span{reconstructed.components}.first(reconstructed.active_components);
         // A separate raw-basis inversion with the low-tail CDF expanded
         // in a power series gives the following two right shoulders.
-        const double shoulder = raw == blocks.front() ? .005737221020204716 : .005749814450530051;
+        const double shoulder = raw == blocks.front() ? .005662499888567254 : .005673420228102226;
         expect_relative(components[2].local_mean, shoulder, 1e-9);
         EXPECT_GT(components[1].local_mean, raw[1] / raw[0]);
         EXPECT_LT(components[0].local_mean, components[1].local_mean);
@@ -1649,8 +1823,7 @@ TEST(EqmomCenteredInversionTest, WidthStopsAtFirstDipOfTheLowerEndpointShape)
     ASSERT_GT(clearance(.12, false), 0);
     // The reference CDF exceeds the attainable tail throughout the first
     // interval, so the target is the first exit itself.
-    const auto width = [&](double u)
-    { return limit.convert_to<double>() * .5 * (1.85 * u - std::hypot(.15 * u, .03)); };
+    const auto width = [&](double u) { return limit.convert_to<double>() * u / std::pow(1 + std::pow(.85, -8), .125); };
     const auto fit = invert_eqmom_segment(schema, 0, rounded_block(moments));
     ASSERT_EQ(fit.status, Status::ThreeKernels);
     expect_certificate(fit, 5);
@@ -1791,7 +1964,7 @@ TEST(EqmomCenteredInversionTest, Step12OverlapPredecessorHasNoPhantom)
     // PRE and MOLES for node 5440 in the Step 12 witness at source depth 12.
     check_annular_overlap_witness({29082496710.468906, 61130274.811882138, 183459.45887683806, 715.9496986588922,
                                       4.0482375977818776, 0, 0, 0, 0, 0},
-        4.854200586840432e-08, .01956456547025429, 19233.11802526, 2.659076179537e-30);
+        4.854200586840432e-08, .01993707730537613, 29859.45193937619, 2.6954367742401067e-30);
 }
 
 TEST(EqmomCenteredInversionTest, Step12OverlapFirstHalfHasNoPhantom)
@@ -1800,7 +1973,7 @@ TEST(EqmomCenteredInversionTest, Step12OverlapFirstHalfHasNoPhantom)
     check_annular_overlap_witness({29096038553.461323, 61134356.854991592, 183526.09203465356, 716.35904041733625,
                                       4.0506687014542297, 6.7458152290380645e-07, 2.2559250316017746e-05,
                                       0.00075947325317586318, 0.025734156171401817, 0.87747400597704395},
-        4.856005810236164e-08, .01959023075187578, 19366.48536828, 2.662735088511e-30);
+        4.856005810236164e-08, .019973829064607394, 30459.42483333426, 2.7001992638214136e-30);
 }
 
 TEST(EqmomCenteredInversionTest, Step12OverlapFullStepHasNoPhantom)
@@ -1810,7 +1983,7 @@ TEST(EqmomCenteredInversionTest, Step12OverlapFullStepHasNoPhantom)
     check_annular_overlap_witness({29108950432.0361, 61138342.121594466, 183592.8334709988, 716.7686539029423,
                                       4.053100794934759, 1.3491628606535735e-06, 4.511851445298064e-05,
                                       0.0015189476361255518, 0.051468372843103551, 1.7549508229029742},
-        4.857805231859145e-08, .01961534464638115, 19489.16682544, 2.666350575161e-30);
+        4.857805231859145e-08, .020009885868378752, 31048.86839642203, 2.704905712259399e-30);
 }
 
 TEST(EqmomCenteredInversionTest, SeparatedCubicBetaModesRetainTheirResolvedUpperTail)
@@ -1835,20 +2008,19 @@ TEST(EqmomCenteredInversionTest, SeparatedCubicBetaModesRetainTheirResolvedUpper
         .5);
 }
 
-TEST(EqmomCenteredInversionTest, DistantResolvedMinorityIsNotAPhantom)
+TEST(EqmomCenteredInversionTest, FarMinoritySaturatesEvenInsideTheFractionRamp)
 {
-    const auto schema =
-        conditioning_schema(Kernel::Beta, EqmomCoordinateKind::CubeRootPhysicalMass, 0., 2, centered_versions);
-    // The high component exceeds the distance midpoint but its fraction
-    // lies above the entire smooth activation interval.
-    constexpr ConditioningCase mixture{Kernel::Beta, .125, .875, 1. - 0x1p-16, .01};
-    const auto raw = rounded_mixture(mixture, 1.);
-    ASSERT_GT(mixture.high - raw[1], 20 * std::sqrt(raw[2] - raw[1] * raw[1]));
-    const auto fit = invert_eqmom_segment(schema, 0, raw);
-    ASSERT_EQ(fit.status, Status::TwoKernels);
-    expect_exact_forward(Kernel::Beta, EqmomCoordinateKind::CubeRootPhysicalMass, 0, raw, fit);
-    expect_relative(fit.components[1].weight, 1 - mixture.low_fraction, 1e-9);
-    expect_relative(fit.components[1].local_mean, mixture.high, 1e-9);
+    const auto schema = cubic_beta_schema();
+    for (const double fraction : {0x1p-16, .0005})
+    {
+        const ConditioningCase mixture{Kernel::Beta, .125, .875, 1 - fraction, .01};
+        const auto raw = rounded_mixture(mixture, 1.);
+        ASSERT_GT(mixture.high - raw[1], 12 * std::sqrt(raw[2] - raw[1] * raw[1]));
+        const auto fit = invert_eqmom_segment(schema, 0, raw);
+        ASSERT_EQ(fit.status, Status::ThreeKernels);
+        EXPECT_LT(fit.components[2].local_mean - fit.components[0].local_mean, mixture.high - mixture.low);
+        expect_exact_forward(Kernel::Beta, EqmomCoordinateKind::CubeRootPhysicalMass, 0, raw, fit);
+    }
 }
 
 TEST(EqmomBetaReductionTest, QuadraticMatchesIndependentBetaIntegralsAcrossWidthsAndOffsets)
@@ -2246,13 +2418,24 @@ TEST(EqmomBetaReductionTest, DeclinesWhenTheReconciledFamilyCannotBuildSecondary
 TEST(EqmomBetaReductionTest, LargeOffsetsRetainTheMassRootEvenWhenNativePackingCannotResolveTheCubicOrder)
 {
     using enum EqmomCoordinateKind;
-    const auto prior = rounded_mixture(reduction_mixture(.8, 0x1p-14, 0x1p-5), 1);
+    // The earlier 2^-14 minority now saturates the rarity ramp, so it
+    // cannot supply a two-kernel reduction. Keep that decline and exercise
+    // the same offset and packing gates above the ramp with 2^-9.
+    const auto rare = rounded_mixture(reduction_mixture(.8, 0x1p-14, 0x1p-5), 1);
+    const auto prior = rounded_mixture(reduction_mixture(.8, 0x1p-9, 0x1p-5), 1);
     const auto expanded = expanded_block(prior);
     const auto exact = exact_block(prior);
     for (const double alpha : {1., 2., 0x1p10, 0x1p20})
     {
         SCOPED_TRACE(alpha);
         const auto schema = conditioning_schema(Kernel::Beta, CubeRootPhysicalMass, alpha, 2, centered_versions);
+        const auto rare_native =
+            moles(oracle_mass(Kernel::Beta, CubeRootPhysicalMass, alpha, exact_block(rare)).convert_to<double>());
+        const auto declined =
+            propose_eqmom_mass_preserving_beta1(schema, 1, rare_native, expanded_block(rare), 0, {1, 1, 1});
+        EXPECT_EQ(declined.receipt.predecessor_status, Status::ThreeKernels);
+        EXPECT_EQ(declined.receipt.reason, ReductionReason::InvalidPredecessor);
+        EXPECT_FALSE(declined.candidate);
         const auto native = moles(oracle_mass(Kernel::Beta, CubeRootPhysicalMass, alpha, exact).convert_to<double>());
         const auto proposed = propose_eqmom_mass_preserving_beta1(schema, 1, native, expanded, 0, {1, 1, 1});
         EXPECT_EQ(proposed.receipt.predecessor_status, Status::TwoKernels);
