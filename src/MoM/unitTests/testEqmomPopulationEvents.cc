@@ -1955,13 +1955,16 @@ TEST(EqmomEndpointQuadratureTest, ShiftedJacobiReproducesBetaPolynomialMoments)
 }
 
 void check_endpoint_panel(const EqmomPopulationSchema& schema, std::size_t segment,
-    const EqmomPrimaryComponent& component, double lo, double hi, unsigned refinement = 0, bool cluster_upper = false)
+    const EqmomPrimaryComponent& component, double lo, double hi, unsigned refinement = 0, bool cluster_upper = false,
+    double count_scale = 1.)
 {
     const auto& spec = schema.segments()[segment];
     const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, segment};
-    const auto expected = eqmom_restricted_moments(spec.kernel, component, lo, hi);
-    const auto rule = eqmom_source_detail::positive_rule(spec.kernel, component, lo, hi, coordinate, refinement,
-        cluster_upper);
+    auto expected = eqmom_restricted_moments(spec.kernel, component, lo, hi);
+    for (auto& order : expected)
+        order *= count_scale;
+    const auto rule =
+        eqmom_source_detail::positive_rule(spec.kernel, component, lo, hi, coordinate, refinement, cluster_upper);
     ASSERT_FALSE(rule.empty());
     std::array<Sum, 5> sums;
     Sum kg;
@@ -1974,8 +1977,8 @@ void check_endpoint_panel(const EqmomPopulationSchema& schema, std::size_t segme
         EXPECT_TRUE(std::isfinite(mass));
         EXPECT_GT(mass, spec.lower_mass_kg);
         EXPECT_LT(mass, spec.upper_mass_kg);
-        kg += node.weight * mass;
-        double moment = node.weight;
+        double moment = node.weight * count_scale;
+        kg += moment * mass;
         for (auto& sum : sums)
         {
             sum += moment;
@@ -2094,6 +2097,118 @@ TEST(EqmomEndpointQuadratureTest, NearOneNarrowBetaRestrictionMatchesPolynomialI
         1.655415872586426967e-155, 1.655415872420882517e-155, 1.655415872255338067e-155};
     const auto moments = eqmom_restricted_moments(EqmomKernelKind::Beta, component, lo, hi);
     near_source(moments, expected, 3e-13);
+}
+
+TEST(EqmomEndpointQuadratureTest, Step10Cell24553MixedTailDoesNotExhaustSubdivision)
+{
+    const auto schema = eqmom_test::annular_source_schema();
+    constexpr EqmomPrimaryComponent component{78618.459210074812, .031103907322166998, 0., .00028277956209264715};
+    constexpr double lo = 1.7053596639488745e-05, hi = 1.732865464980308e-05;
+    // The captured Beta restriction has a normal count but only 32 units
+    // of the subnormal lattice in order three. Repeat with Gamma on the same interval.
+    for (std::size_t segment : {0u, 1u})
+    {
+        SCOPED_TRACE(segment);
+        const auto kind = schema.segments()[segment].kernel;
+        const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, segment};
+        const auto reference = eqmom_restricted_moments(kind, component, lo, hi);
+        ASSERT_TRUE(std::isnormal(reference[0]));
+        for (std::size_t k = 1; k <= 3; ++k)
+            ASSERT_EQ(std::fpclassify(reference[k]), FP_SUBNORMAL);
+        ASSERT_EQ(reference[4], 0.);
+        EXPECT_LT(reference[0] / component.weight, 0x1p-1000);
+        EXPECT_TRUE(eqmom_source_detail::positive_rule(kind, component, lo, hi, coordinate).empty());
+        eqmom_source_detail::PositiveRuleCache cache{lo, hi, {}};
+        EXPECT_TRUE(eqmom_source_detail::cached_positive_rule(kind, component, lo, hi, coordinate, cache).empty());
+        EXPECT_TRUE(cache.panels.empty());
+    }
+}
+
+TEST(EqmomEndpointQuadratureTest, MixedOrdersRequireNegligibleFractionsThroughOrderFour)
+{
+    const auto schema = eqmom_test::annular_source_schema();
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate beta{schema, 0}, gamma{schema, 1};
+    // A normal parent with uniform density gives a similar extensive count
+    // at the Step 10 cut, but the relative count is exactly the panel length.
+    constexpr EqmomPrimaryComponent uniform{0x1p-1000, .5, 0., .5};
+    constexpr double lo = 1.7053596639488745e-05, hi = 1.732865464980308e-05;
+    const auto reference = eqmom_restricted_moments(EqmomKernelKind::Beta, uniform, lo, hi);
+    ASSERT_TRUE(std::isnormal(reference[0]));
+    ASSERT_EQ(std::fpclassify(reference[3]), FP_SUBNORMAL);
+    ASSERT_EQ(reference[4], 0.);
+    EXPECT_GT(hi - lo, 0x1p-1000);
+    EXPECT_THROW(
+        (void) eqmom_source_detail::positive_rule(EqmomKernelKind::Beta, uniform, lo, hi, beta), std::invalid_argument);
+
+    // For an exponential the order-k upper bound is exp(-t) sum_{j=0}^k t^j/j!.
+    // Here only order four exceeds the limit, even though M3 is subnormal.
+    constexpr double scale = 0x1p-15, t = 715.;
+    constexpr EqmomPrimaryComponent exponential{0x1p14, scale, 0., scale};
+    const double third = std::exp(-t) * (1 + t + t * t / 2 + t * t * t / 6);
+    ASSERT_LT(third, 0x1p-1000);
+    ASSERT_GT(third + std::exp(-t) * (t * t * t * t / 24), 0x1p-1000);
+    constexpr auto kind = EqmomKernelKind::ShiftedGamma;
+    const auto tail = eqmom_restricted_moments(kind, exponential, t * scale, (t + 1) * scale);
+    ASSERT_TRUE(std::isnormal(tail[0]));
+    ASSERT_EQ(std::fpclassify(tail[3]), FP_SUBNORMAL);
+    eqmom_source_detail::PositiveRuleCache cache{t * scale, (t + 1) * scale, {}};
+    EXPECT_THROW(
+        (void) eqmom_source_detail::cached_positive_rule(kind, exponential, t * scale, (t + 1) * scale, gamma, cache),
+        std::invalid_argument);
+}
+
+TEST(EqmomEndpointQuadratureTest, TailOmissionPreservesCountAndPhysicalSupportRejections)
+{
+    const auto schema = eqmom_test::annular_source_schema();
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 1};
+    constexpr auto gamma = EqmomKernelKind::ShiftedGamma;
+    // The exponential count underflows before its higher orders do.
+    constexpr EqmomPrimaryComponent exponential{1., 1., 0., 1.};
+    const auto tail = eqmom_restricted_moments(gamma, exponential, 746., inf);
+    ASSERT_EQ(tail[0], 0.);
+    ASSERT_GT(tail[4], 0.);
+    EXPECT_THROW(
+        (void) eqmom_source_detail::positive_rule(gamma, exponential, 746., inf, coordinate), std::invalid_argument);
+
+    // Every local node rounds onto the positive lower kg cut. A negligible
+    // probability does not make that physical coordinate representable.
+    constexpr EqmomPrimaryComponent tiny{0x1p-30, 1., 0., 1.};
+    constexpr double hi = 0x1p-1001;
+    ASSERT_GT(eqmom_restricted_moments(gamma, tiny, 0., hi)[0], 0.);
+    EXPECT_THROW((void) eqmom_source_detail::positive_rule(gamma, tiny, 0., hi, coordinate), std::invalid_argument);
+}
+
+TEST(EqmomEndpointQuadratureTest, NegligibleTailStillAttemptsNativeMatching)
+{
+    const auto schema = eqmom_test::annular_source_schema();
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 1};
+    constexpr auto gamma = EqmomKernelKind::ShiftedGamma;
+    constexpr double scale = 0x1p-10;
+    // These exponential panels pass raw integration. The first loses the
+    // kg certificate on weight rounding, the second the post-match certificate.
+    for (const auto [weight, t] : {std::pair{2048., 718.}, std::pair{131072., 719.109375}})
+    {
+        SCOPED_TRACE(t);
+        const EqmomPrimaryComponent component{weight, scale, 0., scale};
+        const double lo = t * scale, hi = (t + 1) * scale;
+        eqmom_source_detail::PositiveRuleCache cache{lo, hi, {}};
+        for (int pass = 0; pass < 2; ++pass)
+        {
+            const auto rule = eqmom_source_detail::cached_positive_rule(gamma, component, lo, hi, coordinate, cache);
+            ASSERT_EQ(cache.panels.size(), 1u);
+            EXPECT_FALSE(cache.panels.front().nodes.empty());
+            EXPECT_TRUE(rule.empty());
+        }
+    }
+    // A nearby mixed panel certifies and must keep its positive nodes.
+    constexpr EqmomPrimaryComponent resolved{131072., scale, 0., scale};
+    constexpr double lo = 719 * scale, hi = 720 * scale;
+    const auto reference = eqmom_restricted_moments(gamma, resolved, lo, hi);
+    ASSERT_TRUE(std::isnormal(reference[0]));
+    ASSERT_EQ(std::fpclassify(reference[3]), FP_SUBNORMAL);
+    // Scale the oracle before the kg contraction. Individual unscaled
+    // products would round to only a few units of the subnormal lattice.
+    check_endpoint_panel(schema, 1, resolved, lo, hi, 0, false, 0x1p1022);
 }
 
 TEST(EqmomEndpointQuadratureTest, PreservesStep10Cell24420DissolutionPanel)
