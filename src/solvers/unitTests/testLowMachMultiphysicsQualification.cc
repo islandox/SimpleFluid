@@ -323,17 +323,12 @@ struct CoupledSetupConfig
 
 constexpr auto beta_reduction_seed_moments()
 {
-    constexpr std::array atoms{std::pair{.8125, 0x1p-8}, std::pair{.140625, 13. / 64.}, std::pair{.046875, 63. / 64.}};
-    std::array<double, 5> raw{};
-    for (const auto& [count, coordinate] : atoms)
-    {
-        double order = count / 16.0;
-        for (auto& moment : raw)
-        {
-            moment += order;
-            order *= coordinate;
-        }
-    }
+    // A reducible, ill-conditioned transport block from the annular inversion
+    // oracle. The earlier three interior atoms now certify without projection
+    // and would no longer make a distinguishable invalid archive mutation.
+    std::array raw{33011299292402.633, 68232435193.444458, 142411971.34592256, 300115.60465205018, 638.52362507384703};
+    for (auto& order : raw)
+        order *= 0x1p-49;
     return raw;
 }
 
@@ -1199,7 +1194,8 @@ TEST_F(LowMachMultiphysicsQualificationTest, V14RequiresRealizableSectionalStock
             const auto count = cell.phase_numbers[kGasPhase].value();
             const auto unprojected = eqmom_pack_moments(*system.family, count, moles, raw);
             const auto stored_raw = eqmom_unpack_moments(*system.family, count, moles, unprojected);
-            EXPECT_FALSE(invert_eqmom_moments(*system.family, stored_raw).valid());
+            EXPECT_EQ(invert_eqmom_moments(*system.family, stored_raw).segments[0].status,
+                EqmomInversionStatus::IllConditioned);
             EXPECT_NE(unprojected.extra_scalars, shape.extra_scalars);
             EXPECT_GT(drift.z, 0.0);
 
