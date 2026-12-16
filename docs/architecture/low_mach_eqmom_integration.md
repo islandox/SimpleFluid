@@ -21,7 +21,7 @@ It builds on Phase 1 ([low_mach_viscous_wall_ale.md](low_mach_viscous_wall_ale.m
 
 ### Explicitly Deferred (Gated Until Later Phases)
 
-- Open/vented free surfaces and top-surface absorbing-cap bubble escape inside the `LowMachMixtureSolver` main loop (Phase 3; standalone `advance_eqmom_planar_ale_with_escape` remains unchanged and independently valid).
+- Open surfaces and intact bubble escape are covered by the [vented controller](low_mach_vented_surface_escape.md) and [standalone planar API](qbmm_transport_and_coupling.md#intact-escape-during-a-prescribed-planar-step).
 - `ThermalStepParticipant` / `VesselThermal` exterior wall heat exchange (Phase 4).
 - Turbulence models SST / SST-SAS (Phase 5).
 - Coupled v14 portable restart envelope (Phase 6; standalone EQMOM v13 restart and discrete QBMM restart must remain unchanged and pass all existing tests; attempting legacy discrete QBMM portable serialization on a solver with bound sectional EQMOM families must reject collectively rather than writing a malformed archive).

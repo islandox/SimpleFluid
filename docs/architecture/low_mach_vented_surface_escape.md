@@ -22,7 +22,7 @@ It builds on Phase 1 ([low_mach_viscous_wall_ale.md](low_mach_viscous_wall_ale.m
 - Closed finite pressurized headspace (non-ambient headspace pressure EOS) and general carrier inflow/outflow pressure outlets.
 - `ThermalStepParticipant` / `VesselThermal` exterior wall heat coupling (Phase 4).
 - Turbulence models SST / SST-SAS (Phase 5).
-- Coupled v14 portable restart (Phase 6; standalone EQMOM v13 escape/restart and discrete QBMM restart remain unchanged and independently valid).
+- Coupled v14 portable restart (Phase 6; standalone EQMOM v13 and discrete QBMM use separate archives).
 
 ## 2. Ownership and Configuration Contract
 
@@ -41,7 +41,7 @@ It builds on Phase 1 ([low_mach_viscous_wall_ale.md](low_mach_viscous_wall_ale.m
 - With `LegacyInviscidSlip`, axial `KineticEuler` escape supports native full-ring cylindrical geometry with azimuthal periodicity and a complete axial cap.
 - **Collective preflight validation** (all ranks, including ranks with zero cap faces or zero owned cells):
   - Reject partial, misnamed, missing, or non-positive-axis-facing top caps via complete-cap geometry validation (`select_escape_cap` semantics: every owned exterior face matching the cap plane must belong to `top_boundary`, and globally at least one cap face must exist).
-  - Reject active surface tension without an intact kinetic outlet, `NativeImplicit` escaping families, non-constant-area or unsupported mesh families, invalid ambient pressure $p_h \le 0$, or conflicting prescribed `planar_motion` + vented surface options before mutating any state.
+  - Reject active surface tension without an intact outlet, `NativeImplicit` escaping families, non-constant-area or unsupported mesh families, invalid ambient pressure $p_h \le 0$, or conflicting prescribed `planar_motion` + vented surface options before mutating any state.
 
 For a composite vessel, use the factory's polygonal `cross_section_area`
 in the vessel map. The complete outward upper cap must share one boundary
@@ -120,18 +120,26 @@ new elevation starts from the original accepted state.
 Set `MixtureVentedSurfaceOptions::escape_eqmom = true` and select
 `eqmom_escape_policy = EqmomEscapePolicy::IntactBubbles`. Bind the physical
 surface-tension law and its temperature derivative in
-`LowMachMixtureSolver::Options::eqmom_surface_tension_laws`. With
-`KineticEuler`, each donor sample uses the stable gas EOS root
+`LowMachMixtureSolver::Options::eqmom_surface_tension_laws`. Each donor
+sample uses the stable gas EOS root
 
 $$
 p_b=p_l+2\sigma(T)/r,\qquad V_b=4\pi r^3/3=m/\rho_g(T,p_b).
 $$
 
-The phase stores the carrier pressure $p_l$. The slip law receives $p_b$,
+The phase stores the carrier pressure $p_l$. A kinetic sample law receives $p_b$,
 $r$, $V_b$, the signed gas energy $m e_g(T,p_b)$ and the recovered gas
 fraction. Occupied continuous supports and unbounded tails retain the
 same domain and branch requirements as closed transport. A certificate
 cannot make an out-of-domain represented sample admissible.
+
+With supplied phase drift, each bubble in a cell has the same normal
+speed. `KineticEuler`, `RealizableLinearSSPRK2` and `TvdMc` therefore
+export the same fraction of each size at a given Euler stage. The
+[stage volume and donor checks](qbmm_transport_and_coupling.md#intact-escape-during-a-prescribed-planar-step)
+use the actual gas volume even when incoming gas originated at a
+different pressure. Pressure work on the retained stock still uses
+the transported work origin.
 
 An escaping sample carries those gas properties with its count, species,
 moments and physical momentum including drift. It stays intact. No
@@ -140,6 +148,7 @@ the escape operation. The pressure-work reference is the carrier on the
 retained inventory and the ambient datum for exported enthalpy. The
 controller includes the outlet policy in collective agreement and the
 v14 configuration. The default retains its original archive identity.
+Rebuild downstream C++ consumers for the extended vented options.
 
 ### Outward-Only Escape Extraction
 
