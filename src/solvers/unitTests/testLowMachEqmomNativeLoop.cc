@@ -973,6 +973,7 @@ TEST_F(LowMachEqmomNativeLoop, ActiveCapillaryReplayClosesFixedAndMovingPressure
             {
                 ++source_calls;
                 EXPECT_GT(ctx.phase_volumes[liquid_phase], 0.);
+                EXPECT_EQ(ctx.capillary != nullptr, ctx.population.number > 0.);
                 return ctx.accepted_time == 0. ? beta_birth(ctx) : dissolving_film(ctx);
             });
         if (planar)

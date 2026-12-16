@@ -152,6 +152,11 @@ struct MixtureEqmomContext
     std::span<const PhaseThermalState> phases;
     const LowMachMixtureSolver::SourceStageMetadata& stage;
     double time_step, accepted_time;
+    /** Occupied family at the current rate temperature and carrier pressure, in quadrature order.
+     * Null for a vacant or common-pressure family. Valid only during evaluate. Copy any needed
+     * values into the returned event laws, including when using detached execution.
+     */
+    const EqmomCapillaryFamilyState* capillary = nullptr;
 };
 
 /** An external receiving reservoir needs only its identity. Donors also supply an intrinsic caloric state. */
