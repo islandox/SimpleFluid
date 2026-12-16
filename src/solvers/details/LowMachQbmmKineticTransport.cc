@@ -3,6 +3,7 @@
 #include "FVM/ALEControlVolumeState.hh"
 #include "equations/CollectiveValidation.hh"
 #include "MoM/quadratures/details/QbmmArithmetic.hh"
+#include "solvers/details/LowMachEqmomCapillaryStock.hh"
 #include "solvers/details/LowMachQbmmCapillaryRecovery.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
 #include "solvers/details/LowMachQbmmLinearTransport.hh"
@@ -198,6 +199,22 @@ void stage_traces(const Mesh& mesh, const StageGeometry& geometry, const Flow::O
                 volumes[p] = sample.volume;
                 capillary[p] = std::move(sample.capillary);
                 thermal[p] = {};
+            }
+            else if (eqmom_native_detail::active_capillary_family(options, p))
+            {
+                // Sectional transport runs after this discrete stage. Its law input uses the lagged corrector stock.
+                thermal[p] = {};
+                volumes[p] = 0;
+                if (occupied)
+                {
+                    const auto& schema = *options.eqmom_families[p];
+                    const auto& law = *options.eqmom_surface_tension_laws[p];
+                    const auto solved = eqmom_native_detail::sample_capillary_stock(schema,
+                        donor.phase_numbers.at(p).value(), phase.moles, donor.eqmom_shape.at(p).value(),
+                        *phase.thermodynamics, law, phase.temperature, pressure, options.eqmom_model.capillary_branch,
+                        options.eqmom_model.capillary_domain, options.qbmm_capillary_energy_basis);
+                    volumes[p] = solved.total_volume_m3;
+                }
             }
             else
             {

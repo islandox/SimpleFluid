@@ -75,6 +75,197 @@ class LowMachEqmomNativeLoop : public testing::Test
     }
 };
 
+TEST_F(LowMachEqmomNativeLoop, SectionalLaplaceStateFeedsDiscreteSourceTransportGateAndReport)
+{
+    // Replace the ordinary gas with a distinct discrete population of the same vapor.
+    // Only the sectional family has surface tension. Its shifted ideal gas has
+    // v=T/(p_b+shift) and e=e_ref+cv*(T-T_ref)+shift*v, so both V and U resolve p_b.
+    constexpr auto discrete = carrier_phase;
+    constexpr double shift = 2., count = .5, mass = .5, liquid_volume = .75 / liquid_density;
+    const auto sectional_volume = [](double t, double p) { return count * sphere_volume(mass, t, p + shift, tension); };
+    const double section = sectional_volume(initial_temperature, initial_pressure);
+    const double discrete_volume = 1. - liquid_volume - section;
+    const double discrete_moles = discrete_volume * initial_pressure / initial_temperature;
+    const double gas_fraction = discrete_volume + section;
+    const double flat_fraction = discrete_volume + count * mass * initial_temperature / (initial_pressure + shift);
+    const double width = (flat_fraction - gas_fraction) / 4.;
+    ASSERT_GT(width, 0.);
+    enum class Case
+    {
+        Implicit,
+        FlatGate,
+        DiscreteKinetic
+    };
+    for (const auto mode : {Case::Implicit, Case::FlatGate, Case::DiscreteKinetic})
+    {
+        SCOPED_TRACE(static_cast<int>(mode));
+        const bool flat_gate = mode == Case::FlatGate;
+        const bool discrete_kinetic = mode == Case::DiscreteKinetic;
+        Problem p(
+            grid({0., 1.}), [](Vector) { return Seed{{{count, mass}}, {}, {}, .5, .25}; }, Scheme::NativeImplicit,
+            false, true);
+        EXPECT_EQ(sum(*p.mesh, int(p.mesh->num_owned_cells() == 0)), ranks() - 1);
+        auto gas_bounds = bounds;
+        if (discrete_kinetic)
+        {
+            // The sectional EOS accepts bubble pressures only. A direct evaluation at 8 Pa must fail.
+            gas_bounds.minimum_pressure = 8.25;
+            p.options.minimum_pressure = 7.9;
+        }
+        const auto sectional_gas = std::make_shared<const MixtureThermodynamics>(p.catalog, gas_bounds, EOSKind::Gas,
+            [](double t, double pressure, std::span<const double> x)
+            {
+                const double q = pressure + shift, v = t / q;
+                const double e = reference_energy + heat_capacity * (t - initial_temperature) + shift * v;
+                return MixtureThermodynamicPoint{1. / v, e, e + pressure * v, heat_capacity + shift / q, -shift * v / q,
+                    -q / (t * t), 1. / t, {pressure * x[0], pressure * x[1], pressure * x[2]}, {}};
+            });
+        const double center = flat_gate ? flat_fraction : gas_fraction;
+        QbmmClosureVersions versions;
+        versions.laws = {{"combined gas occupancy", 1, QbmmLawKind::TransportProperty, "gas volume / bulk volume",
+            "dimensionless", QbmmApplicabilityGate::RejectOutside, true,
+            {{QbmmRangeVariable::GasVolumeFraction, center - width, center + width, {}}}}};
+        if (discrete_kinetic)
+        {
+            p.options.qbmm_model.family_transport = QbmmModelOptions::FamilyTransport::KineticEuler;
+            p.options.qbmm_model.velocity = QbmmModelOptions::Velocity::NodeDependentSlip;
+            auto& law = versions.laws.front();
+            law.kind = QbmmLawKind::NodeSlip;
+            law.output_units = "m/s";
+            p.options.qbmm_node_slip_laws = {nullptr, nullptr,
+                std::make_shared<const QbmmNodeSlipLaw>(QbmmNodeSlipLaw{law, [=](const QbmmNodeSlipInput& node)
+                    {
+                        relative(node.gas_volume_fraction, gas_fraction);
+                        relative(node.phase_volume_m3, discrete_volume);
+                        return std::array{node.gas_volume_fraction / 8., 0., 0.};
+                    }})};
+            p.options.qbmm_eos_law_identities = {ThermalLawIdentity{"constant liquid", 1, p.catalog->fingerprint()},
+                ThermalLawIdentity{"shifted sectional EOS", 1, p.catalog->fingerprint()}, std::nullopt};
+        }
+        auto& role = p.options.phase_roles[discrete];
+        role = {Flow::PhaseRole::DispersedGas, "discrete vapor"};
+        const auto family =
+            std::make_shared<const QbmmPopulationSchema>(p.catalog, p.catalog->fingerprint(), role.identity, role, 1.,
+                std::vector<QbmmMassFraction>{{1, 0.}, {dissolved_species, 1.}, {3, 0.}}, versions);
+        p.options.qbmm_families = {nullptr, nullptr, family};
+        p.initial.qbmm_families = {std::nullopt, std::nullopt, Flow::qbmm_family_stamp(*family)};
+        for (auto& cell : p.initial.cells)
+        {
+            cell.phases[bubble_phase].thermodynamics = sectional_gas;
+            cell.phases[bubble_phase].internal_energy = count * mass * reference_energy + shift * section;
+            auto& gas = cell.phases[discrete];
+            gas.moles = {0., discrete_moles, 0.};
+            gas.internal_energy = discrete_moles * reference_energy;
+            cell.phase_numbers[discrete] = discrete_moles;
+            cell.qbmm_shape = {std::nullopt, std::nullopt, QbmmShapeState{discrete_moles, discrete_moles}};
+        }
+        const std::vector eos{p.liquid, sectional_gas, p.gas};
+        if (mode == Case::Implicit)
+        {
+            // A sampled slip has no prescribed phase velocity. The report must include its
+            // retained momentum exactly once alongside the discrete population.
+            auto kinetic = p.options;
+            kinetic.eqmom_model.scheme = Scheme::KineticEuler;
+            kinetic.eqmom_slip_laws = {nullptr,
+                std::make_shared<const Flow::EqmomNativeSlipLaw>(
+                    Flow::EqmomNativeSlipLaw{"sectional drift", 1, p.catalog->fingerprint(),
+                        [](const EqmomSlipSample&, const EqmomSolverCell&) { return Vector{.5, 0., 0.}; }, {}}),
+                nullptr};
+            auto moving = p.initial;
+            for (auto& cell : moving.cells)
+                cell.velocity = Vector{-.125, 0., 0.};
+            Flow sample(p.mesh, eos, kinetic);
+            sample.initialize(moving);
+            const double drift = count * mass * .5 / (.75 + count * mass + discrete_moles);
+            const auto report = sample.qbmm_report();
+            EXPECT_EQ(report.cells.size(), moving.cells.size());
+            for (const auto& cell : report.cells)
+            {
+                relative(cell.mass_weighted_drift.x, drift);
+                relative(cell.barycentric_velocity.x, -.125 + drift);
+            }
+        }
+        p.flow = std::make_shared<Flow>(p.mesh, eos, p.options);
+        p.flow->initialize(p.initial);
+        int calls = 0;
+        ReactingMixtureOptions options;
+        options.mechanism = std::make_shared<const ReactionMechanism>(
+            p.catalog, std::vector<ReactionDefinition>{}, p.gas->energy_convention());
+        options.phases = {
+            {SpeciesPhase::Liquid, {}, {SpeciesPhase::Liquid, SpeciesPhase::Dissolved, SpeciesPhase::Liquid}},
+            {SpeciesPhase::Dispersed, family_name, {}}, {SpeciesPhase::Dispersed, role.identity, {}}};
+        options.qbmm_population = std::make_shared<const MixtureQbmmProvider>(MixtureQbmmProvider{
+            {"constructive", 1, p.catalog->fingerprint()}, nullptr, [&](const MixtureQbmmContext& ctx)
+            {
+                ++calls;
+                EXPECT_EQ(ctx.phase, discrete);
+                const auto& gas = ctx.phases[bubble_phase];
+                const double volume = sectional_volume(gas.temperature, gas.absolute_pressure);
+                const double energy =
+                    count * mass * (reference_energy + heat_capacity * (gas.temperature - initial_temperature)) +
+                    shift * volume;
+                relative(ctx.phase_volumes[bubble_phase], volume);
+                relative(ctx.phase_volumes[liquid_phase], liquid_volume);
+                relative(ctx.phase_volumes[discrete], discrete_volume);
+                relative(gas.internal_energy, energy);
+                EXPECT_TRUE(ctx.law_inputs && ctx.law_inputs->gas_volume_fraction);
+                if (ctx.law_inputs && ctx.law_inputs->gas_volume_fraction)
+                    relative(*ctx.law_inputs->gas_volume_fraction, gas_fraction);
+                return std::vector<QbmmEventOperation>{};
+            }});
+        Coupler coupling(p.flow, options);
+        if (flat_gate)
+        {
+            // A gate admitting only the flat-pressure volume must fail before any source callback.
+            const auto revision = p.flow->state().revision;
+            EXPECT_THROW((void) coupling.preview(dt), std::exception);
+            EXPECT_EQ(calls, 0);
+            EXPECT_EQ(p.flow->state().revision, revision);
+            continue;
+        }
+        const auto trial = coupling.preview(dt);
+        EXPECT_GT(sum(*p.mesh, calls), 0);
+        const auto check_report = [&](const Flow::QbmmReport& report)
+        {
+            ASSERT_EQ(report.cells.size(), p.mesh->num_owned_cells());
+            if (discrete_kinetic)
+            {
+                // Inspect the actual donor-stage receipt separately from the recovered endpoint.
+                ASSERT_TRUE(report.interval);
+                EXPECT_EQ(report.interval->kinetic_substeps, 1);
+                const auto& receipts = report.interval->local_kinetic_law_receipts;
+                ASSERT_EQ(receipts.size(), report.cells.size());
+                for (const auto& receipt : receipts)
+                {
+                    EXPECT_EQ(receipt.phase, discrete);
+                    EXPECT_EQ(receipt.substep, 0u);
+                    EXPECT_EQ(receipt.duration, dt);
+                    relative(receipt.slip_velocity.x, gas_fraction / 8.);
+                    ASSERT_EQ(receipt.applicability.ranges.size(), 1u);
+                    const auto& observed = receipt.applicability.ranges.front();
+                    ASSERT_TRUE(observed.observed_minimum && observed.observed_maximum);
+                    relative(*observed.observed_minimum, gas_fraction);
+                    relative(*observed.observed_maximum, gas_fraction);
+                }
+            }
+            for (const auto& cell : report.cells)
+            {
+                relative(cell.gas_volume_fraction, gas_fraction);
+                relative(cell.dispersed_gas_volume_fraction, gas_fraction);
+                EXPECT_EQ(cell.passive_gas_volume_fraction, 0.);
+                ASSERT_TRUE(cell.families[discrete]);
+                const auto& row = *cell.families[discrete];
+                relative(row.phase_volume_m3, discrete_volume);
+                ASSERT_EQ(row.applicability.size(), 1u);
+                EXPECT_TRUE(row.applicability.front().gate_passed);
+            }
+        };
+        check_report(coupling.qbmm_report(trial));
+        coupling.commit(trial);
+        check_report(coupling.qbmm_report());
+    }
+}
+
 EqmomExpandedMoments moments(const Problem& p, const Flow::CellState& cell)
 {
     return eqmom_unpack_moments(

@@ -6,6 +6,7 @@
 #include "MoM/quadratures/details/QbmmReportNumber.hh"
 #include "geometry/GeometryEpoch.hh"
 #include "geometry/GeometryExecutionGuard.hh"
+#include "solvers/details/LowMachEqmomNativeThermal.hh"
 #include "solvers/details/LowMachMixtureSolverInternal.hh"
 #include "solvers/details/LowMachQbmmControllerRestart.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
@@ -685,6 +686,7 @@ LowMachMixtureSolver::QbmmReport LowMachMixtureSolver::qbmm_report_impl(const Tr
                 double gas_volume = 0, dispersed_volume = 0, passive_volume = 0, pool_volume = 0;
                 ReportSum capillary_gas_volume, capillary_dispersed_volume, capillary_passive_volume;
                 const auto& pool = d->options.qbmm_bulk_gas_pool;
+                const auto& sectional_drift = state.cells[c].eqmom_kinetic_drift_momentum;
                 ReportSum total_mass;
                 std::array<ReportSum, 3> drift_momentum, absolute_momentum;
                 cell.families.resize(families.size());
@@ -697,7 +699,10 @@ LowMachMixtureSolver::QbmmReport LowMachMixtureSolver::qbmm_report_impl(const Tr
                     total_mass += mass;
                     for (std::size_t axis = 0; axis < 3; ++axis)
                     {
-                        add_product(drift_momentum[axis], mass, state.cells[c].drift_velocity[a].component(axis));
+                        if (!sectional_drift.empty() && sectional_drift[a])
+                            drift_momentum[axis] += sectional_drift[a]->component(axis);
+                        else
+                            add_product(drift_momentum[axis], mass, state.cells[c].drift_velocity[a].component(axis));
                         add_product(absolute_momentum[axis], mass, cell.carrier_velocity.component(axis));
                     }
                     if (mass > 0 && !cell.temperature_K)
@@ -744,10 +749,19 @@ LowMachMixtureSolver::QbmmReport LowMachMixtureSolver::qbmm_report_impl(const Tr
                     }
                     else if (mass > 0 && phase.thermodynamics->kind() == EOSKind::Gas)
                     {
-                        const auto point = phase.thermodynamics->evaluate(
-                            phase.temperature, phase.absolute_pressure, fractions(phase));
-                        const auto volume = qbmm_report_quotient(
-                            mass, point.density, "QBMM report gas phase volume is not representable.");
+                        const bool sectional_capillary = eqmom_native_detail::active_capillary_family(d->options, a);
+                        double volume;
+                        if (sectional_capillary && kinetic)
+                            volume = state.cells[c].qbmm_kinetic_eos_volumes[a];
+                        else if (sectional_capillary)
+                            volume = eqmom_native_detail::sample_accepted_phase(state.cells[c], d->options, a).volume;
+                        else
+                        {
+                            const auto point = phase.thermodynamics->evaluate(
+                                phase.temperature, phase.absolute_pressure, fractions(phase));
+                            volume = qbmm_report_quotient(
+                                mass, point.density, "QBMM report gas phase volume is not representable.");
+                        }
                         if (capillary)
                         {
                             capillary_gas_volume += volume;

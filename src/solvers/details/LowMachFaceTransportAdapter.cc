@@ -4,6 +4,7 @@
 #include "solvers/details/LowMachFaceTransportAdapter.hh"
 #include "FVM/details/operators/LeastSquaresGeometry.hh"
 #include "equations/CollectiveValidation.hh"
+#include "solvers/details/LowMachEqmomCapillaryStock.hh"
 #include "solvers/details/LowMachPlanarGeometry.hh"
 #include "solvers/details/LowMachQbmmState.hh"
 #include "solvers/details/LowMachRawSpeciesInventory.hh"
@@ -732,11 +733,8 @@ LowMachFaceTransportAdapter::Preview::CapillarySample LowMachFaceTransportAdapte
     if (binding.sectional)
     {
         const auto& stock = context.transport.cells.at(c).phases.at(phase);
-        const auto& schema = *binding.sectional;
-        const auto moments = eqmom_unpack_moments(schema, *stock.population_number, stock.moles, *stock.eqmom_shape);
-        const auto quadrature = build_eqmom_quadrature(schema, moments, invert_eqmom_moments(schema, moments));
-        const auto result = solve_eqmom_capillary_family(schema, *stock.population_number, stock.moles, moments,
-            quadrature, *state.thermodynamics, *binding.law, temperature, state.absolute_pressure,
+        const auto result = eqmom_native_detail::sample_capillary_stock(*binding.sectional, *stock.population_number,
+            stock.moles, *stock.eqmom_shape, *state.thermodynamics, *binding.law, temperature, state.absolute_pressure,
             adapter.sectional_branch_, adapter.sectional_domain_, adapter.capillary_energy_basis_);
         return {result.total_volume_m3, result.total_mass_kg, result.dcarrier_enthalpy_dT};
     }

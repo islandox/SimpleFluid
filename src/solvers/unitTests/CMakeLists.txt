@@ -265,6 +265,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       set(native_eqmom_filter "*")
       if(ranks EQUAL 4)
         set(native_eqmom_filter "LowMachEqmomNativeLoop.RetainedPreviewSurvivesLaterRankLocalFailure:LowMachEqmomNativeLoop.SampledSlipUsesRecoveredEndpointMaterialVolume")
+        string(APPEND native_eqmom_filter ":LowMachEqmomNativeLoop.SectionalLaplaceStateFeedsDiscreteSourceTransportGateAndReport")
       endif()
       simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
         ARGS "--gtest_filter=${native_eqmom_filter}"
