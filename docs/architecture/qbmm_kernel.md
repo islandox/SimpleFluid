@@ -79,23 +79,33 @@ If a two-kernel width search is ill-conditioned or finds no admissible width, th
 
 ### Interior three-kernel Beta closure
 
-For a five-order cubic Beta segment under `StrictCentered`, the closure depends only on the segment moments and its fixed schema. No time step, Picard iteration, previous closure or regime flag enters the inversion. Single-kernel certification retains precedence. A certified two-kernel fit uses the following $C^1$ activation, with $S(t)=3t^2-2t^3$ on $[0,1]$ and constant continuation by zero and one outside.
+For a five-order cubic Beta segment under `StrictCentered`, the closure depends only on the segment moments and its fixed schema. No time step, Picard iteration, previous closure or regime flag enters the inversion. Single-kernel certification retains precedence. A certified two-kernel fit uses the following $C^1$ ramps, with $S(t)=3t^2-2t^3$ on $[0,1]$ and constant continuation by zero and one outside.
 
-Let $f$ be the smaller count fraction, $d$ the farther primary's distance from the mean $\mu$ in mixture standard deviations, and $\eta=\min(x_0,1-x_1)/\sigma_2$ the smaller outer endpoint shape. Then
+Let $f$ be the smaller count fraction, $Z$ the farther primary's distance from the mean $\mu$ in mixture standard deviations, and $\eta=\min(x_0,1-x_1)/\sigma_2$ the smaller outer endpoint shape. Combine the distance and fraction signals by their smooth union
 
 $$
-P=S(-5-\log_{10} f)S((d-15)/10),\quad
-E=S((1.5-\eta)/0.45),\quad
-\chi=1-(1-P)(1-E).
+P=1-\bigl(1-S((Z-6)/6)\bigr)\bigl(1-S(-3-\log_{10} f)\bigr),\qquad
+E=S((2-\eta)/0.5).
 $$
 
-At $\chi=0$ return `TwoKernels` without constructing a second rule. At $\chi=1$ use `ThreeKernels`. In between, `BlendedKernels` represents $(1-\chi)f^{(2)}+\chi f^{(3)}$. The first two components retain $\sigma_2$, the last three retain $\sigma_3$, and their respective weights include the two mixing factors. Each group is ordered independently. Both groups and the published mixture must pass the same $512\epsilon$ checks on all five raw orders and physical kg. If the three-node candidate cannot certify, a valid two-node candidate remains available. There is no span comparison.
+Either $Z\ge12$ or $f\le10^{-4}$ saturates $P$. Since $Z^2=(1-u)(1-f)/f$, a minority of at least 3% cannot activate either outlier ramp. The endpoint condition is independent of count. If $P=E=0$, keep `TwoKernels` without constructing a second rule.
+
+For a certified alternative let $G=(\mathrm{span}_2-\mathrm{span}_3)/\sqrt{c_2}$, where each span is the distance between the outer primary means. When $P<1$, use
+
+$$
+T=S\!\left(\frac{\sqrt{\max(0,G)^2+E^2}}{1-P}\right),\qquad
+\chi=1-(1-PT)(1-E).
+$$
+
+For an outlier alone this tapers the contribution to zero at equal spans, with zero slope there. The taper shrinks as $P$ approaches one. The edge term can still replace a tighter rule whose endpoint shape is approaching one. At $P=1$ select `ThreeKernels` if $G>0$ or $E>0$, otherwise retain `TwoKernels`. A saturated span crossing can therefore switch discretely. Equal spans do not imply equal measures, and a continuous transition between distinct pure rules there would retain an unsafe donor. At $E=1$ always prefer the certified three-node rule.
+
+Only $Z<12$, $f>10^{-4}$ and $\eta>1.5$ permit $0<\chi<1$. Then `BlendedKernels` represents $(1-\chi)f^{(2)}+\chi f^{(3)}$. The first two components retain $\sigma_2$, the last three retain $\sigma_3$, and their weights include the respective mixing factors. Each group is ordered independently. Both groups and the published mixture must pass the same $512\epsilon$ checks on all five raw orders and physical kg. If the alternative fails certification, the valid two-node rule remains available.
 
 A `NoAdmissibleWidth` result can also use the three-node rule. If a single isolated root bracket straddles a support cut, the saturated path requires proof that even support inset by one width is excluded over the bracket. Competing or unresolved width roots and invalid input support retain their rejection paths. The ramp has zero slope at each shoulder. Its smoothness does not imply differentiability at rank changes, changes of active constraints or a loss of binary64 representability.
 
 #### Moving margins and compact width
 
-For $u=\sigma/\sigma_{\max}$ let $v=d_2=y_2(1-u)$, $H=v(d_4-v^2)-d_3^2$ and $b_2=H/v^2$ in the centered deconvolution. If $\xi_1<\xi_2$ are the roots of $(x-\mu)(x-\mu-d_3/v)-v=0$, use $m_L=0.75\xi_1$ and $m_R=0.75(1-\xi_2)$. With $A=\mu-m_L$, $B=1-m_R-\mu$, $L=A(A+d_3/v)-v$ and $U=B(B-d_3/v)-v$, the free Jacobi diagonal satisfies
+For $u=\sigma/\sigma_{\max}$ let $v=d_2=y_2(1-u)$, $H=v(d_4-v^2)-d_3^2$ and $b_2=H/v^2$ in the centered deconvolution. If $\xi_1<\xi_2$ are the roots of $(x-\mu)(x-\mu-d_3/v)-v=0$, set $m_L(u)=0.75\xi_1$ and $m_R(u)=0.75(1-\xi_2)$. In the diagonal solve use the tighter inset $m_i=\max(m_i(0),m_i(u))$ on each side. This keeps an outward-moving pin at its initial cut. With $A=\mu-m_L$, $B=1-m_R-\mu$, $L=A(A+d_3/v)-v$ and $U=B(B-d_3/v)-v$, the free Jacobi diagonal satisfies
 
 $$
 m_L+A b_2/L \le a_2 \le 1-m_R-B b_2/U.
@@ -105,17 +115,23 @@ Clamp $\mu$ to this interval. In the interior the middle primary stays at $\mu$.
 
 Use the connected feasible interval from zero up to $u_{\rm compact}\le 0.85$. Isolate the first nonpositive exit of the Hankel numerator and both linear support localizers by successive polynomial derivatives. Repeat the support check with both cuts inset by $\sigma/0.75$ so the margins themselves clear one width through a change of pin. This keeps each positive-width shape above one. Bound the moving diagonal gap and outer nodes over intervals, subdividing left first to catch interior failures even if feasibility returns.
 
-For each end let $D$ be its distance from the mean and $r_0$ the corresponding outer primary distance at zero width with the moving margins. Cap the outward distance by $\min((D+r_0)/2,\max(15\sqrt{y_2},1.125r_0))$. This gives both initial shoulders room to move, including a near-origin bulk whose left pin already lies below $\mu/2$.
+In spread units let $r_0$ be the initial outer primary distance on each side and $D_0$ the corresponding initial margin distance, $(\mu-m_L(0))/dx$ or $((1-\mu)-m_R(0))/dx$. Cap each distance by $D=\min(D_0,\max(15\sqrt{y_2},2.5r_0))$. Use the independently centered complement for the right side.
+
+For the left side write $s=d_3/v$ and $C(D)=D-b_2/(D+s-v/D)$ in spread units. Reflection negates $s$. With margin clearances $C_L,C_R$ and a positive diagonal gap, the centered diagonal is $\delta=\operatorname{clamp}(0,-C_L,C_R)$. The Schur complement for a left cap requires $D>0$, $D+s-v/D>0$ and $C(D)+\delta\ge0$. The last condition reduces to $C(D)\ge0$ at the center, $C(D)\ge C_L$ at a left pin and $C(D)+C_R\ge0$ at a right pin. In particular $C_L<0$ at an active left pin, so testing $C_L>0$ would reject equality with the pin.
+
+A cap at or beyond the effective margin distance follows from the diagonal solve. This includes $D=D_0$ by construction, even on an interval starting at zero. For a tighter cap, $C(D)$ is strictly increasing in $D$, so a same-side pin cannot fit. Require positive leading minors and $C(D)\ge\max(0,-C_{\rm opposite})$. The interval search certifies strict inequalities for these tighter cuts and stops at the first unresolved boundary. A strict initial gap and positive minors give a nonzero neighborhood by continuity. Strict Hausdorff support alone does not imply that the inset margins admit a diagonal.
 
 #### Tail anchor
 
 At the left end set $z=m_L(0)/4$. Match the full probability $\sum_j w_j I_z(x_j/\sigma,(1-x_j)/\sigma)$ with normalized weights to $I_z(\mu/\sigma_{\max},(1-\mu)/\sigma_{\max})$. Use binary64 incomplete Beta evaluations and bracket the target between $u_f=0.001u_{\rm compact}$ and $u_{\rm compact}$, retaining the nearer bound for an unattainable tail. Reflect this construction at the right end. Across $0.45<\mu<0.55$ interpolate the two target widths with $S((\mu-0.45)/0.1)$. As the reference probability falls from $10^{-260}$ to $10^{-290}$, smoothly transfer the target in log probability to the bounded shape estimate $0.8m_L(0)/\mu$ or its reflection. This estimate also covers underflow.
 
-With $g=0.85u_{\rm compact}$ select
+With $g=0.85u_{\rm compact}$, $m=\min(u_{\rm target},g)$ and $M=\max(u_{\rm target},g)$ select
 
 $$
-u^*=\max\!\left(u_f,\frac{u_{\rm target}+g-\sqrt{(u_{\rm target}-g)^2+0.03^2}}{2}\right).
+u^*=m\exp\!\left[-\tfrac18\log(1+(m/M)^8)\right].
 $$
+
+This symmetric homogeneous soft minimum lies in $[2^{-1/8}m,m)$ for positive arguments. Binary64 may round the upper end to $m$. The lower bracket $u_f$ bounds the tail search only.
 
 The search uses nominal moments. The selected rule must also resolve the original input-rounding bounds, support and physical node separation. If no positive-width path certifies, try the strictly interior atomic limit. For an active atomic pin, halve a one-sided margin from half the distance to the closest two-node abscissa until both the minor and diagonal gap are positive. Only a remaining `NoAdmissibleWidth` with an unsupported atomic mean-pinned shoulder can trigger opt-in [extreme-spike recovery](qbmm_transport_and_coupling.md).
 

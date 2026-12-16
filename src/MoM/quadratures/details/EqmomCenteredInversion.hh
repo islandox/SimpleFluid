@@ -2,10 +2,20 @@
 
 #include "MoM/quadratures/EqmomMoments.hh"
 
+#include <cmath>
 #include <optional>
 
 namespace SimpleFluid::Reacting::eqmom_inversion_detail
 {
+// Positive arguments. Form only powers of a ratio in [0,1], so even
+// very small compact intervals retain the same relative shoulder.
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL inline double softmin_8(double a, double b)
+{
+    const double m = std::min(a, b), r = m / std::max(a, b);
+    const double r2 = r * r, r4 = r2 * r2;
+    return m * std::exp(-.125 * std::log1p(r4 * r4));
+}
+
 struct PrimaryFit
 {
     std::array<double, 5> means{}, fractions{};
