@@ -751,20 +751,33 @@ Checkpoint ReactingVentedSurface::prepare_restore_state(std::span<const std::byt
             "Vented receiver family dimensions differ.");
         auto& dst = receiver->families[a].emplace(sp, mw);
         dst.total = read_escape_receipt(r, sp, mw);
-        for (auto& s : dst.species)
-            s = r.compensated_sum_double();
-        for (auto& m : dst.moments)
-            m = r.compensated_sum_double();
-        dst.count = r.compensated_sum_double();
-        dst.mass = r.compensated_sum_double();
-        dst.energy = r.compensated_sum_double();
-        dst.volume = r.compensated_sum_double();
-        dst.pressure_work = r.compensated_sum_double();
-        dst.enthalpy = r.compensated_sum_double();
-        for (auto& m : dst.momentum)
-            m = r.compensated_sum_double();
-        for (auto& d : dst.drift)
-            d = r.compensated_sum_double();
+        const auto& total = dst.total;
+        require(nonnegative(total.count) && nonnegative(total.mass_kg) && nonnegative(total.material_volume_m3) &&
+                    nonnegative(total.boundary_pressure_work_J) &&
+                    std::ranges::all_of(total.species_moles, nonnegative),
+            "Invalid vented receiver count, species, mass, volume or ambient work.");
+        // The diagnostic and the next increment must refer to exactly the same inventory.
+        // Keep both components, including corrections below one ULP of the rounded total.
+        const auto read_sum = [&](double expected)
+        {
+            const auto sum = r.compensated_sum_double();
+            require(sum.value() == expected, "Vented receiver total differs from its compensated inventory.");
+            return sum;
+        };
+        for (size_t s = 0; s < sp; ++s)
+            dst.species[s] = read_sum(total.species_moles[s]);
+        for (size_t k = 0; k < mw; ++k)
+            dst.moments[k] = read_sum(total.moments.moments[k]);
+        dst.count = read_sum(total.count);
+        dst.mass = read_sum(total.mass_kg);
+        dst.energy = read_sum(total.internal_energy_J);
+        dst.volume = read_sum(total.material_volume_m3);
+        dst.pressure_work = read_sum(total.boundary_pressure_work_J);
+        dst.enthalpy = read_sum(total.exported_enthalpy_J);
+        for (size_t axis = 0; axis < 3; ++axis)
+            dst.momentum[axis] = read_sum(total.physical_momentum.component(axis));
+        for (size_t axis = 0; axis < 3; ++axis)
+            dst.drift[axis] = read_sum(total.drift_momentum.component(axis));
     }
     require(r.remaining.empty(), "Trailing bytes in vented surface portable restart state.");
     return {std::move(snap), std::move(receiver)};

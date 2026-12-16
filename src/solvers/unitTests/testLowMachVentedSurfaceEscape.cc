@@ -783,6 +783,42 @@ TEST_F(LowMachVentedSurfaceEscape, IntactV14RestoresSignedReceiverAndContinuesBi
     EXPECT_EQ(before, other.serialize_coupled_restart());
 }
 
+TEST_F(LowMachVentedSurfaceEscape, IntactReceiverRejectsInconsistentEnergyVolumeAndMomentumBeforeRestore)
+{
+    namespace wire = coupled_restart_io;
+    Vessel v({0., 1.}, {0., 1.}, false, {.capillary = true, .scheme = Scheme::KineticEuler});
+    seed_intact(v);
+    v.initialize();
+    Coupler controller(v.flow, v.reacting(intact_surface(v)));
+    (void) controller.advance(dt);
+    const auto retained = controller.preview(dt);
+    const auto before = controller.serialize_coupled_restart();
+    const auto epoch = v.mesh->geometry_epoch();
+    const auto frame = coupled_restart_test::decode_envelope(before);
+    // The final family ends with six scalar and six vector-component compensated sums.
+    // Change the high word on EVERY rank and refresh both checksums so the inventory
+    // comparison itself must reject the image, even on an empty owner.
+    constexpr size_t stride = 2 * wire::word_size;
+    ASSERT_GE(frame.vented.size(), 12 * stride);
+    const auto* tail = frame.vented.last(12 * stride).data();
+    const auto& receipt = controller.diagnostics().vented_surface->receiver.at(vapor).value();
+    for (const auto [index, expected] : {std::pair{2, receipt.internal_energy_J},
+             std::pair{3, receipt.material_volume_m3}, std::pair{8, receipt.physical_momentum.z}})
+    {
+        SCOPED_TRACE(index);
+        const auto offset = static_cast<size_t>(tail - frame.body.data()) + index * stride;
+        EXPECT_EQ(wire::Reader(frame.body.subspan(offset)).number(), expected);
+        std::vector<std::byte> damaged(frame.body.begin(), frame.body.end());
+        damaged.at(offset) ^= std::byte{1};
+        Testing::QbmmRestart::append_restart_checksums(*v.mesh->owned_cell_map()->getComm(), damaged);
+        EXPECT_THROW(controller.restore_coupled_restart(damaged), std::exception);
+        EXPECT_EQ(v.mesh->geometry_epoch(), epoch);
+        EXPECT_EQ(controller.serialize_coupled_restart(), before);
+    }
+    controller.commit(retained);
+    EXPECT_EQ(v.flow->state().time, 2. * dt);
+}
+
 TEST_F(LowMachVentedSurfaceEscape, IntactContinuousSupportMustFitTheInternalPressureBranch)
 {
     Vessel v({0., 1.}, {0., 1.}, false, {.capillary = true, .scheme = Scheme::KineticEuler});
