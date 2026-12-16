@@ -101,6 +101,9 @@ public:
         const EqmomSegmentSpec& spec, double mass_scale_kg, std::size_t moment_offset, std::size_t sample_offset);
 
     [[nodiscard]] bool cubic() const { return d_spec.coordinate == EqmomCoordinateKind::CubeRootPhysicalMass; }
+    [[nodiscard]] bool cubic_beta1() const { return d_spec.cubic_beta1(); }
+    [[nodiscard]] std::size_t native_mass_slot() const { return d_spec.native_mass_slot(); }
+    // Degree of the raw polynomial, including for a three-invariant cubic Beta.
     [[nodiscard]] std::size_t mass_order() const { return cubic() ? 3 : 1; }
     [[nodiscard]] double lower_mass_kg() const { return d_spec.lower_mass_kg; }
 
@@ -202,22 +205,86 @@ public:
         return coefficient(order).times(moment);
     }
 
-    [[nodiscard]] double recover_mass_moment(double residual, int units) const
+    /** Direct positive projection, without forming a difference of kg stocks.
+     * Only the first 2 * primary_nodes + 1 entries of a packet are stored.
+     */
+    [[nodiscard]] std::array<double, 5> native_packet(double local, double count) const
+    {
+        std::array<double, 5> packet{count, count * local};
+        if (cubic_beta1())
+        {
+            if (local == 1)
+                return {count, count, count};
+            // Combine powers with the count before rounding, even if x^3 underflows.
+            const auto quadratic = coefficient(2).times(count).times(local).times(local);
+            const auto cubic_term = coefficient(3).times(count).times(local).times(local).times(local);
+            packet[2] = curvature_ratio(quadratic, cubic_term);
+        }
+        else
+            for (std::size_t k = 2; k <= 2 * d_spec.primary_nodes; ++k)
+                packet[k] = packet[k - 1] * local;
+        return packet;
+    }
+
+    [[nodiscard]] std::array<double, 5> project_raw_moments(std::span<const double> raw) const
+    {
+        const auto width = 2 * d_spec.primary_nodes + 1;
+        if (raw.size() < (cubic_beta1() ? 4 : width))
+            throw std::invalid_argument("Incomplete EQMOM raw moment projection.");
+        std::array<double, 5> result{};
+        std::copy_n(raw.begin(), width, result.begin());
+        if (cubic_beta1())
+            result[2] = lower_mass_kg() == 0
+                            ? raw[3]
+                            : curvature_ratio(coefficient(2).times(raw[2]), coefficient(3).times(raw[3]));
+        return result;
+    }
+
+    [[nodiscard]] ScaledMass native_mass_term(std::size_t slot, double moment) const
+    {
+        if (slot == 2 && cubic_beta1())
+            return curvature_coefficient().times(moment);
+        return mass_term(slot, moment);
+    }
+
+    [[nodiscard]] double recover_native_mass_slot(double residual, int units) const
     {
         if (!cubic())
             return mass_increment_to_local(residual, units);
-        const auto leading = coefficient(3);
+        const auto leading = cubic_beta1() ? curvature_coefficient() : coefficient(3);
         return mass_product_ratio(residual, 1, 1, leading.mantissa.value(), units - leading.exponent);
     }
 
+    void append_native_mass_to(Sum& sum, std::span<const double> block, int units) const
+    {
+        for (std::size_t k = 0; k <= native_mass_slot(); ++k)
+            native_mass_term(k, block[k]).append_to(sum, units);
+    }
+
+    [[nodiscard]] double native_segment_mass_kg(std::span<const double> block) const
+    {
+        if (!cubic_beta1())
+            return segment_mass_kg(block);
+        const std::array terms{mass_term(0, block[0]), mass_term(1, block[1]), native_mass_term(2, block[2])};
+        return sum_mass_kg(terms);
+    }
+
+    [[nodiscard]] int native_contraction_exponent(std::span<const double> block) const
+    {
+        return contraction_exponent_impl(block, true);
+    }
+
+    // Raw integration helpers operate on powers through the physical polynomial degree.
     void append_mass_to(Sum& sum, std::span<const double> moments, int unit_exponent) const
     {
+        require_raw_mass_orders(moments);
         for (std::size_t k = 0; k <= mass_order(); ++k)
             mass_term(k, moments[k]).append_to(sum, unit_exponent);
     }
 
     [[nodiscard]] double segment_mass_kg(std::span<const double> moments, int coordinate_exponent = 0) const
     {
+        require_raw_mass_orders(moments);
         std::array<ScaledMass, 4> terms;
         for (std::size_t k = 0; k <= mass_order(); ++k)
         {
@@ -229,17 +296,74 @@ public:
 
     [[nodiscard]] int contraction_exponent(std::span<const double> moments) const
     {
+        require_raw_mass_orders(moments);
+        return contraction_exponent_impl(moments, false);
+    }
+
+private:
+    void require_raw_mass_orders(std::span<const double> moments) const
+    {
+        if (moments.size() <= mass_order())
+            throw std::invalid_argument("Incomplete raw polynomial for EQMOM mass contraction.");
+    }
+
+    [[nodiscard]] int contraction_exponent_impl(std::span<const double> moments, bool native) const
+    {
         int units = std::numeric_limits<int>::min();
-        for (std::size_t k = 0; k <= mass_order(); ++k)
+        const auto last = native ? native_mass_slot() : mass_order();
+        for (std::size_t k = 0; k <= last; ++k)
         {
-            const auto term = mass_term(k, moments[k]);
+            const auto term = native ? native_mass_term(k, moments[k]) : mass_term(k, moments[k]);
             if (term.mantissa.value() != 0)
                 units = std::max(units, term.exponent);
         }
         return units == std::numeric_limits<int>::min() ? 0 : units;
     }
 
-private:
+    [[nodiscard]] static ScaledMass add_scaled(const ScaledMass& a, const ScaledMass& b)
+    {
+        if (a.mantissa.value() == 0)
+            return b;
+        if (b.mantissa.value() == 0)
+            return a;
+        ScaledMass result{{}, std::max(a.exponent, b.exponent)};
+        a.append_to(result.mantissa, result.exponent);
+        b.append_to(result.mantissa, result.exponent);
+        return result;
+    }
+
+    [[nodiscard]] ScaledMass curvature_coefficient() const { return add_scaled(coefficient(2), coefficient(3)); }
+
+    [[nodiscard]] double curvature_ratio(const ScaledMass& quadratic, const ScaledMass& cubic_term) const
+    {
+        const auto numerator = add_scaled(quadratic, cubic_term);
+        const auto denominator = curvature_coefficient();
+        // Keep both product corrections through division. Rounding the
+        // numerator first can move an atom to an adjacent curvature slot.
+        const auto [n, dn] = numerator.mantissa.components();
+        const auto [d, dd] = denominator.mantissa.components();
+        const double ratio = n / d;
+        Sum residual;
+        residual += std::fma(-ratio, d, n);
+        residual += dn;
+        residual += -ratio * dd;
+        const double correction = residual.value() / d;
+        const double rounded = ratio + correction;
+        const int shift = numerator.exponent - denominator.exponent;
+        // An intermediate rounding exactly halfway between two subnormal
+        // stocks still needs the sign of the quotient's trailing part.
+        constexpr int quantum = std::numeric_limits<double>::min_exponent - std::numeric_limits<double>::digits;
+        const double result = std::scalbn(rounded, shift);
+        if (std::abs(result) <= std::numeric_limits<double>::min() && rounded != 0)
+        {
+            const double units = std::scalbn(rounded, shift - quantum);
+            const double tail = (ratio - rounded) + correction;
+            if (std::abs(units - std::trunc(units)) == .5 && tail != 0)
+                return std::scalbn(tail < 0 ? std::floor(units) : std::ceil(units), quantum);
+        }
+        return result;
+    }
+
     [[nodiscard]] double mass_difference_to_local(double difference, double mass_kg) const
     {
         if (!cubic())

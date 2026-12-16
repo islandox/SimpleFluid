@@ -33,6 +33,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       ../quadratures/EqmomInversion.cc
       ../../equations/details/EqmomPreviewTask.cc
       ../quadratures/details/EqmomCenteredInversion.cc
+      ../quadratures/details/EqmomCubicBeta1.cc
       ../quadratures/details/EqmomSegmentCoordinate.cc)
   endif()
   simplefluid_configure_test_executable(${TEST_NAME})

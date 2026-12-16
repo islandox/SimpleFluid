@@ -33,9 +33,9 @@ EqmomMassCertificate certify_eqmom_mass(const EqmomPopulationSchema& schema, std
     {
         const auto block = moments.subspan(schema.moment_offset(r), schema.moment_width(r));
         const EqmomSegmentCoordinate coordinate{schema, r};
-        for (std::size_t k = 0; k <= coordinate.mass_order(); ++k)
+        for (std::size_t k = 0; k <= coordinate.native_mass_slot(); ++k)
         {
-            const auto term = coordinate.mass_term(k, block[k]);
+            const auto term = coordinate.native_mass_term(k, block[k]);
             if (term.mantissa.value() > 0)
                 units = std::max(units, term.exponent);
         }
@@ -47,7 +47,7 @@ EqmomMassCertificate certify_eqmom_mass(const EqmomPopulationSchema& schema, std
     for (std::size_t s = 0; s < species.size(); ++s)
         ScaledMass::product({species[s], catalog[s].molarMass}).append_to(native, units);
     for (std::size_t r = 0; r < schema.segments().size(); ++r)
-        EqmomSegmentCoordinate{schema, r}.append_mass_to(
+        EqmomSegmentCoordinate{schema, r}.append_native_mass_to(
             contracted, moments.subspan(schema.moment_offset(r), schema.moment_width(r)), units);
 
     const double n = native.value(), m = contracted.value();
