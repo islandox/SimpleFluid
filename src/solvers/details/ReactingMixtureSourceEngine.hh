@@ -182,7 +182,8 @@ private:
     void prepare_sectional_sources(const Solver::SourceStageContext& current, std::vector<CellSpeciesState>& donors,
         std::vector<Faces::RawAmounts>& raw_donors, Faces::LocalSourceAccumulator& sums,
         std::vector<std::vector<double>>& gross, std::span<const Solver::CellState> guesses, const QbmmStage& qbmm,
-        eqmom_native_detail::SourceBatch& sectional, eqmom_native_detail::SourceSchedules& eqmom_schedules) const;
+        eqmom_native_detail::SourceBatch& sectional, eqmom_native_detail::SourceSchedules& eqmom_schedules,
+        eqmom_source_detail::EqmomNodePreview* node, std::size_t node_phase) const;
     Prepared prepare_capillary(const Solver::SourceStageContext& context, std::span<size_t> schedule) const;
     void prepare_capillary_receipt(
         const Solver::SourceStageContext& context, std::span<size_t> schedule, Prepared& prepared) const;

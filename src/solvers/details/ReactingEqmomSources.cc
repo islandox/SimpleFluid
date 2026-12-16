@@ -1,13 +1,16 @@
 /** @file ReactingEqmomSources.cc
- * @brief Constructive, owner-local source transactions on the actual post-interphase donor stocks.
+ * @brief Constructive source transactions on actual post-interphase donors, with optional detached cell work.
  */
 #include "solvers/details/ReactingEqmomSources.hh"
+#include "MoM/details/EqmomNodePreview.hh"
 #include "solvers/details/LowMachConditionedThermal.hh"
 #include "solvers/details/LowMachQbmmConfiguration.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
 #include "utils/Require.hh"
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
+#include <exception>
 #include <limits>
 #include <ostream>
 #include <set>
@@ -272,6 +275,9 @@ void validate_configuration(const Solver& flow, const ReactingMixtureOptions& op
     require(!provider.metadata.identity.empty() && provider.metadata.revision > 0 &&
                 provider.metadata.schema_fingerprint == fingerprint && provider.evaluate,
         "EQMOM source provider requires immutable identity, revision, catalog and callback.");
+    require(provider.event_execution == MixtureEqmomProvider::EventExecution::OwnerOnly ||
+                provider.event_execution == MixtureEqmomProvider::EventExecution::DetachedThreadSafe,
+        "Invalid native EQMOM event execution policy.");
     require(provider.gas_enthalpy.empty() || provider.gas_enthalpy.size() == families.size(),
         "EQMOM gas enthalpy must use the EOS-indexed phase layout.");
     for (std::size_t p = 0; p < provider.gas_enthalpy.size(); ++p)
@@ -474,108 +480,264 @@ std::size_t source_gross_pairs(const EqmomPopulationSchema& family)
     return family.total_moment_width() + family.catalog().species().size() + 1;
 }
 
+namespace
+{
+using eqmom_source_detail::NativeMaterialSteps;
+using eqmom_source_detail::SubstepSchedule;
+
+struct AdvancedFamily
+{
+    EqmomPopulationAdvance advance;
+    NativeMaterialSteps material;
+};
+
+EqmomEventBatch prepare_family(const Solver::Options& flow, const ReactingMixtureOptions& options,
+    const Solver::TransportSnapshot& snapshot, std::size_t cell, std::size_t p, Solver::CellState& guess,
+    const CellSpeciesState& donor, const Faces::RawAmounts& raw, const SubstepSchedule* schedule,
+    SourceReceipt& receipt, std::vector<double>& volumes)
+{
+    const auto& provider = *options.eqmom_population;
+    const auto& catalog = options.mechanism->catalog();
+    const auto liquid = options.liquid_phase;
+    const auto& family = *flow.eqmom_families[p];
+    const auto& before = snapshot.cells[cell].phases[p];
+    require(before.population_number && before.eqmom_shape && before.moles == guess.phases[p].moles,
+        "Transported EQMOM family needs count, compact shape and unchanged upstream material.");
+    for (std::size_t s = 0; s < before.moles.size(); ++s)
+    {
+        const auto slot = Faces::raw_amount_slot(
+            catalog, donor, catalog.species()[s].id, {SpeciesPhase::Dispersed, family.population()});
+        auto raw_change = detail::binary64::storage_sum(raw.at(slot));
+        raw_change += -before.moles[s];
+        require(raw_change.value() == 0., "An upstream raw material stage changed a sectional EQMOM phase.");
+    }
+    receipt.predecessor = source_stock(family, {*before.population_number, *before.eqmom_shape}, before.moles);
+    receipt.dissolved_predecessor_moles = guess.phases[liquid].moles;
+    if (const auto bulk = provider.bulk_gas_phase)
+        receipt.bulk_gas_predecessor_moles = guess.phases[*bulk].moles;
+    volumes = refresh_rate_volumes(flow, guess);
+    auto events =
+        provider.evaluate({family, p, cell, donor, receipt.predecessor.population, receipt.predecessor.quadrature,
+            volumes, guess.phases, snapshot.stage, snapshot.time_step, snapshot.accepted_time});
+    events.family_fingerprint = family.fingerprint();
+    events.step_id = snapshot.accepted_generation;
+    events.substep_id = 0;
+    events.start_time_s = snapshot.accepted_time;
+    events.duration_s = snapshot.time_step;
+    events.bulk_volume_m3 = snapshot.new_control_volumes.at(cell);
+    if (events.film)
+        events.film->liquid_volume_m3 = volumes[liquid];
+    validate_counterparts(options, family, events);
+    receipt.reused_substep_schedule = schedule && !schedule->leaves.empty();
+    return events;
+}
+
+const EqmomBetaReductionPolicy* reduction_policy(const Solver::Options& flow, const ReactingMixtureOptions& options)
+{
+    const auto& controls = options.eqmom_substep_controls;
+    const auto& reduction =
+        controls && controls->beta_reduction ? controls->beta_reduction : flow.eqmom_model.beta_reduction;
+    return reduction ? &*reduction : nullptr;
+}
+
+AdvancedFamily advance_family(const EqmomPopulationSchema& family, std::size_t cell, const CellSpeciesState& donor,
+    const EqmomPopulationState& population, const EqmomEventBatch& events,
+    const std::optional<EqmomSubstepControls>& controls, const EqmomBetaReductionPolicy* policy,
+    SubstepSchedule* schedule)
+{
+    AdvancedFamily result;
+    if (controls)
+        result.advance = eqmom_source_detail::advance_substepped(
+            family, donor, population, events, *controls, {}, schedule, policy, false, nullptr, &result.material);
+    else
+        result.advance = eqmom_source_detail::advance_once(
+            family, donor, population, events, {}, policy, false, nullptr, &result.material);
+    const auto& advanced = result.advance;
+    if (!advanced.accepted() || !advanced.endpoint || advanced.replay.empty())
+        throw std::runtime_error("Native EQMOM source failed for " + family.population() + " at owned cell " +
+                                 std::to_string(cell) + " (status " +
+                                 std::to_string(static_cast<int>(advanced.status)) + "): " + advanced.diagnostic);
+    require(result.material.size() == advanced.replay.size(), "EQMOM material and thermal replay schedules differ.");
+    return result;
+}
+
+void publish_family(const ReactingMixtureOptions& options, const EqmomPopulationSchema& family, std::size_t cell,
+    std::size_t p, Solver::CellState& guess, CellSpeciesState& donor, Faces::RawAmounts& raw,
+    Faces::LocalSourceAccumulator& sums, std::vector<double>& gross, SourceBatch& batch, SourceReceipt& receipt,
+    AdvancedFamily& result)
+{
+    const auto& provider = *options.eqmom_population;
+    const auto& catalog = options.mechanism->catalog();
+    auto& advanced = result.advance;
+    auto& endpoint = *advanced.endpoint;
+    receipt.refinements = advanced.refinements;
+    receipt.replay = std::move(advanced.replay);
+    summarize_allocations(family, receipt, gross);
+    const auto& gas = guess.phases[p].thermodynamics;
+    if (!provider.gas_enthalpy.empty() && provider.gas_enthalpy[p])
+        batch.gas_enthalpy[p] = provider.gas_enthalpy[p];
+    else
+    {
+        if (std::ranges::any_of(receipt.replay, [](const auto& substep) { return !substep->allocations.empty(); }))
+            require(gas->builtin_ideal_gas_identity() ||
+                        std::ranges::count_if(family.mass_fractions(), [](double x) { return x > 0; }) == 1,
+                "A custom multicomponent EQMOM gas EOS needs intrinsic partial molar enthalpy for replay.");
+        if (!batch.gas_enthalpy[p])
+            batch.gas_enthalpy[p] = eos_enthalpy(gas);
+    }
+    book_material(options, result.material, cell, p, donor, raw, sums, receipt);
+    const auto publish_moles = [&](std::size_t phase)
+    {
+        for (std::size_t s = 0; s < catalog.species().size(); ++s)
+        {
+            const auto& binding = options.phases[phase];
+            const auto kind = compartment(binding, s);
+            const auto id = catalog.species()[s].id;
+            const double amount = donor.amount(catalog, id, kind, binding.population);
+            Faces::validate_source_endpoint(0., amount, endpoint.species.amount(catalog, id, kind, binding.population));
+            guess.phases[phase].moles[s] = amount;
+        }
+    };
+    publish_moles(p);
+    publish_moles(options.liquid_phase);
+    if (const auto bulk = batch.bulk_gas_phase)
+        publish_moles(*bulk);
+    receipt.successor = {std::move(endpoint.population), guess.phases[p].moles, std::move(endpoint.moments),
+        std::move(endpoint.quadrature)};
+    guess.phase_numbers[p] = receipt.successor.population.number;
+    guess.eqmom_shape[p] = receipt.successor.population.shape;
+}
+
+struct SourceJob
+{
+    SourceReceipt receipt;
+    EqmomEventBatch events;
+    CellSpeciesState donor;
+    std::optional<SubstepSchedule> schedule;
+    AdvancedFamily result;
+    std::exception_ptr failure;
+};
+} // namespace
+
 void apply_sources(const Solver::Options& flow, const ReactingMixtureOptions& options,
     const Solver::SourceStageContext& context, std::size_t cell, Solver::CellState guess, CellSpeciesState& donor,
     Faces::RawAmounts& raw, Faces::LocalSourceAccumulator& sums, std::vector<double>& gross, SourceBatch& batch,
     SourceSchedules& schedules)
 {
-    const auto& snapshot = context.transport;
-    const auto& catalog = options.mechanism->catalog();
-    const auto liquid = options.liquid_phase;
+    const auto* policy = reduction_policy(flow, options);
     batch.pre_eqmom_moles[cell] = phase_moles(guess);
     for (std::size_t p = 0; p < flow.eqmom_families.size(); ++p)
     {
         if (!flow.eqmom_families[p])
             continue;
         const auto& family = *flow.eqmom_families[p];
-        const auto& before = snapshot.cells[cell].phases[p];
-        require(before.population_number && before.eqmom_shape && before.moles == guess.phases[p].moles,
-            "Transported EQMOM family needs count, compact shape and unchanged upstream material.");
-        for (std::size_t s = 0; s < before.moles.size(); ++s)
-        {
-            const auto slot = Faces::raw_amount_slot(
-                catalog, donor, catalog.species()[s].id, {SpeciesPhase::Dispersed, family.population()});
-            auto raw_change = detail::binary64::storage_sum(raw.at(slot));
-            raw_change += -before.moles[s];
-            require(raw_change.value() == 0., "An upstream raw material stage changed a sectional EQMOM phase.");
-        }
-        auto& receipt = batch.cells[cell][p].emplace();
-        receipt.predecessor = source_stock(family, {*before.population_number, *before.eqmom_shape}, before.moles);
-        receipt.dissolved_predecessor_moles = guess.phases[liquid].moles;
-        if (const auto bulk = batch.bulk_gas_phase)
-            receipt.bulk_gas_predecessor_moles = guess.phases[*bulk].moles;
-        const auto volumes = refresh_rate_volumes(flow, guess);
-        const auto& provider = *options.eqmom_population;
-        auto events =
-            provider.evaluate({family, p, cell, donor, receipt.predecessor.population, receipt.predecessor.quadrature,
-                volumes, guess.phases, snapshot.stage, snapshot.time_step, snapshot.accepted_time});
-        events.family_fingerprint = family.fingerprint();
-        events.step_id = snapshot.accepted_generation;
-        events.substep_id = 0;
-        events.start_time_s = snapshot.accepted_time;
-        events.duration_s = snapshot.time_step;
-        events.bulk_volume_m3 = snapshot.new_control_volumes.at(cell);
-        if (events.film)
-            events.film->liquid_volume_m3 = volumes[liquid];
-        validate_counterparts(options, family, events);
-        const auto& controls = options.eqmom_substep_controls;
-        const auto& reduction =
-            controls && controls->beta_reduction ? controls->beta_reduction : flow.eqmom_model.beta_reduction;
-        const auto* policy = reduction ? &*reduction : nullptr;
         auto* schedule = schedules.empty() ? nullptr : &schedules.at(cell).at(p);
-        receipt.reused_substep_schedule = schedule && !schedule->leaves.empty();
-        eqmom_source_detail::NativeMaterialSteps material;
-        EqmomPopulationAdvance advanced;
-        if (controls)
-            advanced = eqmom_source_detail::advance_substepped(family, donor, receipt.predecessor.population, events,
-                *controls, {}, schedule, policy, false, nullptr, &material);
-        else
-            advanced = eqmom_source_detail::advance_once(
-                family, donor, receipt.predecessor.population, events, {}, policy, false, nullptr, &material);
-        if (!advanced.accepted() || !advanced.endpoint || advanced.replay.empty())
-            throw std::runtime_error("Native EQMOM source failed for " + family.population() + " at owned cell " +
-                                     std::to_string(cell) + " (status " +
-                                     std::to_string(static_cast<int>(advanced.status)) + "): " + advanced.diagnostic);
-        auto& endpoint = *advanced.endpoint;
-        receipt.refinements = advanced.refinements;
-        receipt.replay = std::move(advanced.replay);
-        summarize_allocations(family, receipt, gross);
-        const auto& gas = guess.phases[p].thermodynamics;
-        if (!provider.gas_enthalpy.empty() && provider.gas_enthalpy[p])
-            batch.gas_enthalpy[p] = provider.gas_enthalpy[p];
-        else
-        {
-            if (std::ranges::any_of(receipt.replay, [](const auto& substep) { return !substep->allocations.empty(); }))
-                require(gas->builtin_ideal_gas_identity() ||
-                            std::ranges::count_if(family.mass_fractions(), [](double x) { return x > 0; }) == 1,
-                    "A custom multicomponent EQMOM gas EOS needs intrinsic partial molar enthalpy for replay.");
-            if (!batch.gas_enthalpy[p])
-                batch.gas_enthalpy[p] = eos_enthalpy(gas);
-        }
-        require(material.size() == receipt.replay.size(), "EQMOM material and thermal replay schedules differ.");
-        book_material(options, material, cell, p, donor, raw, sums, receipt);
-        const auto publish_moles = [&](std::size_t phase)
-        {
-            for (std::size_t s = 0; s < catalog.species().size(); ++s)
-            {
-                const auto& binding = options.phases[phase];
-                const auto kind = compartment(binding, s);
-                const auto id = catalog.species()[s].id;
-                const double amount = donor.amount(catalog, id, kind, binding.population);
-                Faces::validate_source_endpoint(
-                    0., amount, endpoint.species.amount(catalog, id, kind, binding.population));
-                guess.phases[phase].moles[s] = amount;
-            }
-        };
-        publish_moles(p);
-        publish_moles(liquid);
-        if (const auto bulk = batch.bulk_gas_phase)
-            publish_moles(*bulk);
-        receipt.successor = {std::move(endpoint.population), guess.phases[p].moles, std::move(endpoint.moments),
-            std::move(endpoint.quadrature)};
-        guess.phase_numbers[p] = receipt.successor.population.number;
-        guess.eqmom_shape[p] = receipt.successor.population.shape;
+        auto& receipt = batch.cells[cell][p].emplace();
+        // Keep the owner context operands alive while owner-only event laws execute.
+        std::vector<double> volumes;
+        const auto events =
+            prepare_family(flow, options, context.transport, cell, p, guess, donor, raw, schedule, receipt, volumes);
+        auto result = advance_family(family, cell, donor, receipt.predecessor.population, events,
+            options.eqmom_substep_controls, policy, schedule);
+        publish_family(options, family, cell, p, guess, donor, raw, sums, gross, batch, receipt, result);
     }
     batch.final_moles[cell] = phase_moles(guess);
+}
+
+void apply_source_wave(const Solver::Options& flow, const ReactingMixtureOptions& options,
+    const Solver::SourceStageContext& context, std::size_t phase,
+    const std::function<Solver::CellState(std::size_t)>& make_guess, std::vector<CellSpeciesState>& donors,
+    std::vector<Faces::RawAmounts>& raw, Faces::LocalSourceAccumulator& sums, std::vector<std::vector<double>>& gross,
+    SourceBatch& batch, SourceSchedules& schedules, eqmom_source_detail::EqmomNodePreview& node)
+{
+    const auto& family = *flow.eqmom_families[phase];
+    const auto& controls = options.eqmom_substep_controls;
+    const auto* policy = reduction_policy(flow, options);
+    const auto integrate = [&family, &controls, policy](std::size_t c, const CellSpeciesState& donor, SourceJob& job)
+    {
+        job.result = advance_family(family, c, donor, job.receipt.predecessor.population, job.events, controls, policy,
+            job.schedule ? &*job.schedule : nullptr);
+    };
+    std::vector<Solver::CellState> guesses;
+    std::vector<SourceJob> jobs;
+    std::vector<std::size_t> active_cells;
+    std::vector<std::uint64_t> weights;
+    std::exception_ptr failure;
+    try
+    {
+        guesses.reserve(donors.size());
+        jobs.reserve(donors.size());
+        active_cells.reserve(donors.size());
+        weights.reserve(donors.size());
+        for (std::size_t c = 0; c < donors.size(); ++c)
+        {
+            auto guess = make_guess(c);
+            const auto* schedule = schedules.empty() ? nullptr : &schedules.at(c).at(phase);
+            SourceJob job;
+            std::vector<double> volumes;
+            job.events = prepare_family(
+                flow, options, context.transport, c, phase, guess, donors[c], raw[c], schedule, job.receipt, volumes);
+            if (schedule)
+                job.schedule = *schedule;
+            const bool active = job.receipt.predecessor.population.number > 0 || !job.events.birth_atoms.empty() ||
+                                !job.events.birth_kernels.empty();
+            if (active)
+                job.donor = donors[c];
+            else
+                integrate(c, donors[c], job); // Vacant cells retain checks and chronological replay on the owner.
+            guesses.push_back(std::move(guess));
+            jobs.push_back(std::move(job));
+            if (active)
+            {
+                active_cells.push_back(c);
+                weights.push_back(schedule ? std::max<std::size_t>(1, schedule->leaves.size()) : 1);
+            }
+        }
+    }
+    catch (...)
+    {
+        failure = std::current_exception();
+    }
+
+    // Every rank enters with its prepared prefix, even if preparation failed or it owns no active cells.
+    node.run(weights,
+        [&jobs, &active_cells, &integrate](std::size_t i) noexcept
+        {
+            const auto c = active_cells[i];
+            auto& job = jobs[c];
+            try
+            {
+                integrate(c, job.donor, job);
+            }
+            catch (...)
+            {
+                job.failure = std::current_exception();
+            }
+        });
+
+    // These sums, donors and receipts belong to the disposable source candidate. Fold the prefix in cell order
+    // so an earlier integration or material validation failure takes precedence over a later preparation failure.
+    try
+    {
+        for (std::size_t c = 0; c < jobs.size(); ++c)
+        {
+            auto& job = jobs[c];
+            if (job.failure)
+                std::rethrow_exception(job.failure);
+            batch.pre_eqmom_moles[c] = phase_moles(guesses[c]);
+            auto& receipt = batch.cells[c][phase].emplace(std::move(job.receipt));
+            publish_family(
+                options, family, c, phase, guesses[c], donors[c], raw[c], sums, gross[c], batch, receipt, job.result);
+            batch.final_moles[c] = phase_moles(guesses[c]);
+        }
+    }
+    catch (...)
+    {
+        failure = std::current_exception();
+    }
+    node.finish(failure);
+    if (!schedules.empty())
+        for (std::size_t c = 0; c < jobs.size(); ++c)
+            schedules[c][phase] = std::move(*jobs[c].schedule);
 }
 } // namespace SimpleFluid::Reacting::eqmom_native_detail

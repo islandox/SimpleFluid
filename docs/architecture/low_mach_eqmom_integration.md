@@ -115,6 +115,37 @@ sectional source.
   `Diagnostics::eqmom_reservoir_energy` reports the net pressure-replayed
   sectional reservoir enthalpy in joules.
 
+### Shared-node source execution
+
+The default `MixtureEqmomProvider::EventExecution::OwnerOnly` keeps event
+laws on the owner. Set the trailing `event_execution` field to
+`DetachedThreadSafe` only for laws that can evaluate concurrently on
+independent cells. The [shared-node execution controls](qbmm_transport_and_coupling.md#shared-node-eqmom-source-previews)
+select `off`, `sleep` or `threads`. A single provider declaration covers
+all returned event batches, including events used in substeps. Rebuild C++
+consumers after updating the aggregate. Execution choices are absent from
+the physical configuration and restart identity.
+
+The controller opens one executor per preview, including all height trials.
+Admission requires exactly one bound sectional family and unanimous
+opt-in. Multiple families retain their ordered access to shared donors.
+Chemistry, face exchange, EOS sampling, provider `evaluate` and thermal
+replay stay on the owner. The owner can prepare several cells before their
+event laws run. Capture immutable values with independent lifetimes.
+Event laws and their captures must be deterministic, reentrant and safe
+to copy and destroy. They cannot retain views into the callback context,
+access live solver fields or call MPI.
+
+Occupied cells and births receive worker weights based on prior accepted
+substep counts. Vacant donors still undergo validation and replay on the
+owner. Every rank enters failure agreement, including ranks without jobs.
+Workers produce private schedules, raw material parts and chronological
+allocations. The owner folds candidates in owned order, so the earliest
+cell failure across preparation, integration and publication wins locally.
+Schedules advance only after collective success. Failure discards the
+candidate and leaves previously returned trials committable. The executor
+closes collectively on both success and rejection.
+
 ### Pressure-Conditioned Thermal Replay in `LowMachMixtureSolver`
 
 Wire `evaluate_eqmom_thermal_replay` (`src/MoM/EqmomThermalReplay.hh`) into `LowMachMixtureSolver`'s caloric recovery and pressure-root loop:

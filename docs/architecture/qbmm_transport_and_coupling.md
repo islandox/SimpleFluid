@@ -162,17 +162,26 @@ independently of the host models. `EqmomPreviewTask` stays in
 `BoussinesqEqmomGeometry`, and `BoussinesqEqmomReduction` adapt the MoM kernels
 to that host path. Low-Mach transport and publication remain in `src/solvers`.
 
-`SIMPLEFLUID_EQMOM_NODE_MODE=off|sleep|threads` selects the private execution
-policy for the native Boussinesq planar-ALE source preview. The default is
-`off`. `sleep` runs the enrolled calculation on its owner thread and uses a
-sleep-backed parent failure reduction. `threads` also assigns physical cores
-to the active owners on each node. The policy requires a matching prepared
-heat and chemistry package, its original EOS and mechanism identities, and
-MPI initialized on the calling thread with at least `MPI_THREAD_FUNNELED`.
+`SIMPLEFLUID_EQMOM_NODE_MODE=off|sleep|threads` selects the source preview
+policy for Boussinesq planar ALE and native Low-Mach reacting mixtures.
+The default is `off`. All ranks must request the same mode. `sleep` runs
+each admitted cell on its owner thread and uses a sleep-backed parent
+failure reduction. `threads` also assigns physical cores to active owners.
+Both require MPI initialized on the calling thread with at least
+`MPI_THREAD_FUNNELED`. Keep `OMP_NUM_THREADS=1`. A conflicting preview or
+insufficient MPI thread support selects ordinary execution.
+
+For Boussinesq, admission requires a matching prepared heat and chemistry
+package with its original EOS and mechanism identities.
 `bind_prepared_eqmom_callbacks` wraps the configured callbacks as a pair in
 the Solvers library, where their exact target types are also checked.
 Decorating either callback or replacing one with a member of a different
 pair selects ordinary execution.
+
+For [Low-Mach mixtures](low_mach_eqmom_integration.md#shared-node-source-execution),
+admission requires one bound sectional family and an explicit
+`MixtureEqmomProvider::EventExecution::DetachedThreadSafe` declaration on
+every rank. Each host keeps its own material and thermal receipt format.
 
 Set `SIMPLEFLUID_EQMOM_NODE_CORE_CAP` to the per-node physical core limit.
 For broader launcher bindings, `SIMPLEFLUID_EQMOM_NODE_CPUS` takes the
@@ -183,14 +192,15 @@ the common effective cgroup allocation constrain the grant. An unavailable
 grant selects serial work with the sleep fence. A wholly vacant preview
 requires no node setup, helpers, or affinity changes.
 
-The owner snapshots heat and viscosity, performs chemistry and builds the
-root batch. A worker takes one detached cell at a time with its own native
+The owner performs chemistry and builds the event batch. A worker
+takes one detached cell at a time with its own native
 stocks, stage events, and tentative dyadic schedule. The owner books the
 individual exchanges in owned order and swaps accepted schedules after
 publication. Workers use the owner's floating-point controls and never call
 MPI or access solver fields. The step restores affinities after each wave
 and explicitly closes the helper pool and node communicator on acceptance
-or coherent rejection. Core assignments are static during a preview.
+or coherent rejection. The core grant persists through the preview. Each
+wave assigns lanes using its active cell counts and schedule weights.
 
 The Linux fence can use a process-shared 32-bit futex as a local arrival
 hint. MPI still supplies completion and failure status. A 100 ms watchdog

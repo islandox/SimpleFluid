@@ -242,6 +242,20 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
         set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_PLANAR_CELATA_RANKS=${ranks}")
       endif()
     endforeach()
+  elseif(TEST_NAME STREQUAL "testLowMachEqmomNodePreview")
+    target_link_libraries(${TEST_NAME} Threads::Threads)
+    simplefluid_discover_tests(${TEST_NAME}
+      PROPERTIES LABELS "eqmom\;low_mach\;collective\;transaction" TIMEOUT 60
+        ENVIRONMENT "SIMPLEFLUID_NATIVE_EQMOM_RANKS=1\;OMP_NUM_THREADS=1")
+    foreach(ranks IN ITEMS 2 4)
+      set(test "LowMachEqmomNodePreview_${ranks}procs")
+      simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
+        LABELS "mpi;eqmom;low_mach;collective;transaction;empty_rank" TIMEOUT 180)
+      if(TEST "${test}")
+        set_tests_properties("${test}" PROPERTIES
+          ENVIRONMENT "SIMPLEFLUID_NATIVE_EQMOM_RANKS=${ranks};OMP_NUM_THREADS=1")
+      endif()
+    endforeach()
   elseif(TEST_NAME STREQUAL "testLowMachEqmomNativeLoop")
     simplefluid_discover_tests(${TEST_NAME}
       PROPERTIES LABELS "eqmom\;low_mach\;ale\;conservation\;transaction"
