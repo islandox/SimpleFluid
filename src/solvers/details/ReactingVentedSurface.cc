@@ -244,6 +244,9 @@ std::string ReactingVentedSurface::signature(const MixtureVentedSurfaceOptions& 
         << coupling.gas_relative_tolerance << ':' << coupling.maximum_correctors << ':' << coupling.relaxation << ':'
         << coupling.minimum_absolute_pressure << ':' << coupling.maximum_absolute_pressure << ':'
         << bool(options.validate_preview);
+    // Keep the original identity for capillary-free v14 images.
+    if (options.eqmom_escape_policy != EqmomEscapePolicy::CapillaryFree)
+        out << ":eqmom-outlet-v1:" << static_cast<unsigned>(options.eqmom_escape_policy);
     return out.str();
 }
 
@@ -290,7 +293,8 @@ ReactingVentedSurface::ReactingVentedSurface(
     d_cap_faces = std::move(*geometry.escape_faces);
     eqmom_native_detail::validate_geometry(mesh, true);
     vented_detail::validate_boundary(mesh, flow_options,
-        {controls.ambient_pressure, d_cap_faces, controls.escape_eqmom}, axis, options.body_acceleration);
+        {controls.ambient_pressure, d_cap_faces, controls.escape_eqmom, controls.eqmom_escape_policy}, axis,
+        options.body_acceleration);
 
     // Sum only owned faces and cells, including on partitions with no cap faces or no owned cells.
     std::array<double, 4> local{}, global{};

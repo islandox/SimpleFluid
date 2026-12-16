@@ -227,6 +227,10 @@ struct MixtureVentedSurfaceOptions
     bool escape_eqmom = false; ///< Enable outward escape for all bound sectional EQMOM families.
     /** Optional MPI-free validation of the converged surface and receiver candidate. May reject a preview. */
     std::function<void(const MixtureVentedSurfaceDiagnostics&)> validate_preview;
+    /** Intact kinetic escape retains the gas energy, volume and impulse at the cap.
+     * The carrier supplies the ambient pressure work. Requires escape_eqmom.
+     */
+    EqmomEscapePolicy eqmom_escape_policy = EqmomEscapePolicy::CapillaryFree;
 };
 
 /** Kinetics-only local input. Configured slots/laws are immutable; callback returns amounts only. */

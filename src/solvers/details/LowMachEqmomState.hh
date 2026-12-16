@@ -42,6 +42,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomPlanarContext
     const Face* absolute_carrier = nullptr;
     bool split_carrier_material_volume = false;
     bool allow_cylindrical_azimuthal_periodicity = false;
+    EqmomEscapePolicy escape_policy = EqmomEscapePolicy::CapillaryFree;
 };
 
 /** Affine control-volume and face metrics evaluated at one explicit transport stage. */

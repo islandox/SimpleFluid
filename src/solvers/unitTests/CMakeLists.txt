@@ -291,7 +291,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       set(test "LowMachVentedSurfaceEscape_${ranks}procs")
       set(vented_surface_filter "*")
       if(ranks EQUAL 4)
-        set(vented_surface_filter "LowMachVentedSurfaceEscape.InvalidCapAndIncompatibleEscapeRejectCollectively:LowMachVentedSurfaceEscape.RetainedPreviewSurvivesRankLocalFailureAfterReceiverPreview:LowMachVentedSurfaceEscape.FullRingKineticTransportCrossesAxialFacesAndEscapes:LowMachVentedSurfaceEscape.PortableRestartRetainsSubUlpHeadspaceEscapeCredit")
+        set(vented_surface_filter "LowMachVentedSurfaceEscape.InvalidCapAndIncompatibleEscapeRejectCollectively:LowMachVentedSurfaceEscape.RetainedPreviewSurvivesRankLocalFailureAfterReceiverPreview:LowMachVentedSurfaceEscape.FullRingKineticTransportCrossesAxialFacesAndEscapes:LowMachVentedSurfaceEscape.PortableRestartRetainsSubUlpHeadspaceEscapeCredit:LowMachVentedSurfaceEscape.Intact*")
       endif()
       simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
         ARGS "--gtest_filter=${vented_surface_filter}"
@@ -511,6 +511,9 @@ add_qbmm_restart_tests(QbmmCapillaryPlanarALERestart testLowMachQbmmCapillaryPla
 add_qbmm_restart_tests(LowMachEqmomV13Fresh testLowMachEqmomPlanarALEAndRestart
     LowMachEqmomPlanarALEAndRestartTest.V3PortableProcessAndInMemoryCheckpointContinueBitwise SIMPLEFLUID_EQMOM_V13
     "low_mach;eqmom;capillary;ale;restart;transaction;empty_rank")
+add_qbmm_restart_tests(LowMachIntactV14Fresh testLowMachVentedSurfaceEscape
+    LowMachVentedSurfaceEscape.IntactV14RestoresSignedReceiverAndContinuesBitwise SIMPLEFLUID_INTACT
+    "low_mach;reacting;eqmom;capillary;free_surface;ale;restart;transaction;empty_rank")
 add_qbmm_restart_tests(LowMachAnnularV14Fresh testLowMachAnnularComposite
     LowMachAnnularComposite.MovingV14ContinuationMatchesUninterrupted SIMPLEFLUID_ANNULAR_ALE
     "low_mach;reacting;multi_region;eqmom;ale;restart;transaction")

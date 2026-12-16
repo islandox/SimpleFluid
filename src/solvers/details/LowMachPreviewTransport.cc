@@ -50,8 +50,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::transport_material(Co
     if (explicit_family)
         transport_explicit_families(current);
     current.eqmom_faces = eqmom_native_detail::transport(d->options, d->eos, accepted, trial, d->trial_flux, dt, ale,
-        eqmom_old_faces, old_volumes, current.adv_volumes, result, current.local_energy_transport,
-        vented && vented->escape_eqmom ? std::optional(vented->cap_faces) : std::nullopt);
+        eqmom_old_faces, old_volumes, current.adv_volumes, result, current.local_energy_transport, vented);
 
     prepare_phase_fluxes(current);
     if (use_multi_rhs_transport)

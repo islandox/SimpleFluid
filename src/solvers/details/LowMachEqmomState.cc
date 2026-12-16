@@ -585,6 +585,8 @@ void validate_eqmom_transport(const Mesh& mesh, const Face& carrier, const Eqmom
     {
         collective_detail::require_uniform_value(
             mesh, int(planar->escape_faces.has_value()), "EQMOM planar transport surface escape");
+        collective_detail::require_uniform_value(
+            mesh, static_cast<unsigned>(planar->escape_policy), "EQMOM planar transport outlet policy");
         planar->ale.validate(mesh, duration_s);
         const int local = !planar->accepted_material_volumes.empty();
         Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 1, &local, &has_work_origin);
@@ -607,10 +609,13 @@ void validate_eqmom_transport(const Mesh& mesh, const Face& carrier, const Eqmom
             {
                 validate_eqmom_planar_topology(mesh, planar->allow_cylindrical_azimuthal_periodicity);
                 require(planar->old_faces.size() == mesh.num_faces(), "EQMOM old planar face layout differs.");
+                const bool intact = planar->escape_policy == EqmomEscapePolicy::IntactBubbles;
+                require(planar->escape_policy == EqmomEscapePolicy::CapillaryFree || (intact && planar->escape_faces),
+                    "Invalid EQMOM outlet policy or missing escape cap.");
                 if (const auto& escape = planar->escape_faces)
-                    require(allow_surface_escape && !fields.surface_tension && escape->size() == mesh.num_faces(),
-                        "EQMOM planar surface escape requires explicit transport, no capillary law, and a local face "
-                        "mask.");
+                    require(allow_surface_escape && (!fields.surface_tension || intact) &&
+                                escape->size() == mesh.num_faces(),
+                        "EQMOM escape requires explicit transport, a matching gas-pressure policy and a local cap mask.");
                 if (has_work_origin)
                     require(planar->accepted_material_volumes.size() == mesh.num_owned_cells() &&
                                 std::ranges::all_of(planar->accepted_material_volumes,
