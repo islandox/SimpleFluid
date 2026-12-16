@@ -9,12 +9,13 @@
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "solvers/details/LowMachEqmomNativeSources.hh"
 #include "solvers/unitTests/CoupledRestartTestSupport.hh"
+#include "solvers/unitTests/EqmomNodeTestSupport.hh"
 #include "solvers/unitTests/PrescribedFluxParticipant.hh"
 #include "solvers/unitTests/QbmmRestartTestSupport.hh"
-#include "utils/testing_environment.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <array>
+#include <atomic>
 #include <bit>
 #include <cmath>
 #include <cstdlib>
@@ -28,13 +29,15 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <string_view>
+#include <thread>
 #include <vector>
 
 namespace SimpleFluid::Reacting
 {
 namespace
 {
-const auto environment = testing::AddGlobalTestEnvironment(new utils_test::KokkosEnvironment);
+const auto environment = testing::AddGlobalTestEnvironment(new eqmom_node_test::NodeEnvironment);
 using Flow = LowMachMixtureSolver;
 using Coupler = ReactingMixtureCoupler;
 using Mesh = Flow::Mesh;
@@ -726,6 +729,14 @@ TEST_F(LowMachAnnularComposite, EveryClosedSectionalSchemePreservesAnAdiabaticPi
     }
 }
 
+struct IntactFilm
+{
+    static constexpr double sigma = 1. / 1024.;
+    const std::thread::id owner = std::this_thread::get_id();
+    std::atomic<int> calls{}, helpers{}, faults{};
+    bool fail_first = false;
+};
+
 struct VentedGas
 {
     static constexpr double mass_scale = 0x1p-18, cv = 2., reference_energy = -.125;
@@ -741,7 +752,8 @@ struct VentedGas
     std::size_t conducting_pairs = 0;
 
     explicit VentedGas(const CompositeVessel& grid, bool film, int evaluation_cap = 0,
-        SP<ThermalStepParticipant<Flow::Pack>> wall = {}, std::function<double(size_t)> heat = {})
+        SP<ThermalStepParticipant<Flow::Pack>> wall = {}, std::function<double(size_t)> heat = {},
+        IntactFilm* intact = nullptr)
     {
         auto options = controls();
         catalog = std::make_shared<const SpeciesCatalog>(
@@ -769,8 +781,17 @@ struct VentedGas
         options.eqmom_families = {nullptr, family};
         options.eqmom_model.scheme = EqmomTransportScheme::KineticEuler;
         options.eqmom_model.beta_reduction = EqmomBetaReductionPolicy::qualification();
+        SP<const SurfaceTensionLaw> tension;
+        if (intact)
+        {
+            tension = std::make_shared<const SurfaceTensionLaw>(make_constant_surface_tension_law(
+                IntactFilm::sigma, "annular film", 1, bounds.minimum_temperature, bounds.maximum_temperature));
+            options.eqmom_surface_tension_laws = {nullptr, tension};
+            options.eqmom_model.capillary_domain = {true, true};
+        }
         const auto slip = make_celata2007_eqmom_sample_slip(
-            {family, gas, {}, {}, {}}, {Celata2007LiquidProperties{density, viscosity, .0625}}, {gravity});
+            {family, gas, tension, options.eqmom_model.capillary_domain, {}},
+            {Celata2007LiquidProperties{density, viscosity, intact ? std::nullopt : std::optional(.0625)}}, {gravity});
         options.eqmom_slip_laws = {nullptr, std::make_shared<const Flow::EqmomNativeSlipLaw>(Flow::EqmomNativeSlipLaw{
                                                 "annular Celata sample slip", 1, fingerprint, slip, {}})};
         options.mixture_dynamic_viscosity = [](auto, auto) { return viscosity; };
@@ -811,14 +832,23 @@ struct VentedGas
             const auto left = raw.segment(*family, 0), right = raw.segment(*family, 1);
             const double kg = mass_scale * ((left[0] + 3 * left[1] + 3 * left[2] + left[3]) / 8. +
                                                (27 * right[0] + 108 * right[1] + 144 * right[2] + 64 * right[3]) / 64.);
-            const double vl = v - kg * t / p;
+            const double number = counts[0] + counts[1];
+            double gas_volume = kg * t / p;
+            if (intact)
+            {
+                const auto rule = build_eqmom_quadrature(*family, raw, invert_eqmom_moments(*family, raw));
+                gas_volume = solve_eqmom_capillary_family(*family, number, std::array{0., kg}, raw, rule, *gas,
+                    *tension, t, p, {}, options.eqmom_model.capillary_domain)
+                                 .total_volume_m3;
+                EXPECT_LT(gas_volume, kg * t / p);
+            }
+            const double vl = v - gas_volume;
             const double dissolved = vl / 16.;
             auto& row = initial.cells.emplace_back();
             row.mechanical_pressure = p - ambient;
             row.phases = {{solution, {density * vl - dissolved, dissolved}, p,
                               density * vl * (reference_energy + capacity * (t - temperature)), t},
                 {gas, {0., kg}, p, kg * (reference_energy + cv * (t - temperature)), t}};
-            const double number = counts[0] + counts[1];
             row.phase_numbers = {std::nullopt, number};
             row.eqmom_shape = {std::nullopt, eqmom_pack_moments(*family, number, row.phases[1].moles, raw)};
         }
@@ -856,6 +886,8 @@ struct VentedGas
         }
         auto cap = grid.surface();
         cap.escape_eqmom = true;
+        if (intact)
+            cap.eqmom_escape_policy = EqmomEscapePolicy::IntactBubbles;
         cap.validate_preview = [this, rank = Tpetra::getDefaultComm()->getRank()](const auto&)
         {
             if (reject && rank == 0)
@@ -879,17 +911,35 @@ struct VentedGas
                         std::vector(2, capacity), std::vector(2, 1. / density)};
                 }});
             reacting.eqmom_population = std::make_shared<const MixtureEqmomProvider>(
-                MixtureEqmomProvider{{"annular active film", 1, fingerprint},
-                    [mesh = grid.mesh](const MixtureEqmomContext& context)
+                MixtureEqmomProvider{.metadata = {"annular active film", 1, fingerprint},
+                    .evaluate =
+                        [mesh = grid.mesh, intact](const MixtureEqmomContext& context)
                     {
                         EqmomEventBatch events;
-                        if (mesh->cell_geometry_global_id(static_cast<LO>(context.owned_cell)) == 0)
+                        const bool first = mesh->cell_geometry_global_id(static_cast<LO>(context.owned_cell)) == 0;
+                        if (intact || first)
                             events.film = EqmomImplicitFilm{vapor, context.phase_volumes[0],
-                                [](const EqmomSecondaryPoint& point, std::uint32_t)
-                                { return EqmomFilmValues{.015625 * point.local_coordinate, mass_scale, .125}; }};
+                                [intact, fail = intact && first && intact->fail_first](
+                                    const EqmomSecondaryPoint& point, std::uint32_t)
+                                {
+                                    if (intact)
+                                    {
+                                        ++intact->calls;
+                                        if (std::this_thread::get_id() != intact->owner)
+                                            ++intact->helpers;
+                                        if (fail)
+                                        {
+                                            ++intact->faults;
+                                            throw std::runtime_error("Rejected detached film evaluation.");
+                                        }
+                                    }
+                                    return EqmomFilmValues{.015625 * point.local_coordinate, mass_scale, .125};
+                                }};
                         return events;
                     },
-                    enthalpy});
+                    .dissolved_enthalpy = enthalpy,
+                    .event_execution = intact ? MixtureEqmomProvider::EventExecution::DetachedThreadSafe
+                                              : MixtureEqmomProvider::EventExecution::OwnerOnly});
         }
         controller = std::make_shared<Coupler>(flow, std::move(reacting));
     }
@@ -1004,17 +1054,16 @@ TEST_F(LowMachAnnularComposite, TiledInterfaceDebitsTheLowerCellOnceAndRestoresE
         EXPECT_EQ(resumed.flow->volume_flux().owned_value(face), gas.flow->volume_flux().owned_value(face));
 }
 
-void check_overlap_film(bool corners)
+constexpr double film_dt = 1. / 1024.;
+
+void verify_overlap_film(
+    const CompositeVessel& grid, VentedGas& gas, const Coupler::Trial& trial, bool corners, bool all_cells)
 {
-    constexpr double dt = 1. / 1024.;
-    const Annulus grid(corners, true);
-    VentedGas gas(grid, true);
+    constexpr double dt = film_dt;
     ASSERT_TRUE(gas.family->join_has_overlap(0));
     ASSERT_EQ(gas.family->total_moment_width(), 10u);
-    const auto before = gas.flow->state();
-    const auto epoch = grid.mesh->geometry_epoch();
+    const auto& before = gas.flow->state();
     auto& controller = *gas.controller;
-    const auto trial = controller.preview(dt);
     const auto& ledger = trial.diagnostics();
     const auto& escaped = ledger.flow.eqmom_escape.at(1).value();
     const auto& surface = ledger.vented_surface.value();
@@ -1023,7 +1072,6 @@ void check_overlap_film(bool corners)
     EXPECT_GT(escaped.mass_kg, 0.);
     EXPECT_GT(escaped.count, 0.);
     EXPECT_GT(global_sum(*grid.mesh, static_cast<double>(gas.conducting_pairs)), 0.);
-    EXPECT_GT(ledger.flow.maximum_fourier_gross_comparison_uncertainty_j.value_or(0.), 0.);
     EXPECT_LE(ledger.flow.maximum_event_residual, 1.);
     EXPECT_EQ(ledger.flow.source_evaluations, ledger.flow.correctors);
     EXPECT_EQ(ledger.correctors, ledger.flow.correctors);
@@ -1031,7 +1079,6 @@ void check_overlap_film(bool corners)
     EXPECT_LE(ledger.flow.maximum_occupancy_error, gas.flow->options().volume_relative_tolerance);
     EXPECT_LE(ledger.flow.maximum_continuity_residual,
         gas.flow->options().continuity_tolerance * std::max(1., ledger.flow.vented_surface->physical_continuity_scale));
-    EXPECT_EQ(grid.mesh->geometry_epoch(), epoch);
     EXPECT_EQ(grid.geometry->axial_edges().back(), height);
     EXPECT_EQ(gas.flow->state().time, 0.);
 
@@ -1088,7 +1135,7 @@ void check_overlap_film(bool corners)
         const auto& next = trial.state().cells[c];
         const auto& transported = trial.transport_snapshot().cells[c].phases;
         const auto cell = static_cast<LO>(c);
-        if (grid.mesh->cell_geometry_global_id(cell) == 0)
+        if (all_cells || grid.mesh->cell_geometry_global_id(cell) == 0)
         {
             const auto& source = trial.eqmom_source_receipt()->cells[c][1].value();
             EXPECT_GE(source.replay.size(), 2u);
@@ -1121,7 +1168,8 @@ void check_overlap_film(bool corners)
             moment_scale[k] += first.moments[k];
         }
     }
-    EXPECT_EQ(global_sum(*grid.mesh, active), 1.);
+    const double cells = global_sum(*grid.mesh, before.cells.size());
+    EXPECT_EQ(global_sum(*grid.mesh, active), all_cells ? cells : 1.);
     const auto impulse = ledger.flow.external_impulse + ledger.flow.pressure_impulse + ledger.flow.wall_viscous_impulse;
     const double impulse_scale = ledger.flow.external_impulse.norm() + ledger.flow.pressure_impulse.norm() +
                                  ledger.flow.wall_viscous_impulse.norm() + escaped.physical_momentum.norm();
@@ -1153,7 +1201,7 @@ void check_overlap_film(bool corners)
         EXPECT_LE(std::abs(defect), gas.flow->options().conservation_relative_tolerance * stock);
         worst_moment = std::max(worst_moment, std::abs(defect) / stock);
     }
-    record_metric("global_cells", grid.reference.counts.cells);
+    record_metric("global_cells", cells);
     record_metric("height_change_m", surface.geometry_elevation - height);
     record_metric("escaped_mass_kg", escaped.mass_kg);
     record_metric("relative_material_defect", std::abs(material_defect) / mass_scale);
@@ -1168,6 +1216,101 @@ void check_overlap_film(bool corners)
     EXPECT_EQ(grid.geometry->axial_edges().back(), surface.geometry_elevation);
     EXPECT_THROW(controller.commit(trial), std::exception);
     EXPECT_EQ(controller.diagnostics().vented_surface->receiver.at(1)->count, escaped.count);
+}
+
+void check_overlap_film(bool corners)
+{
+    const Annulus grid(corners, true);
+    VentedGas gas(grid, true);
+    const auto epoch = grid.mesh->geometry_epoch();
+    const auto trial = gas.controller->preview(film_dt);
+    EXPECT_EQ(grid.mesh->geometry_epoch(), epoch);
+    EXPECT_GT(trial.diagnostics().flow.maximum_fourier_gross_comparison_uncertainty_j.value_or(0.), 0.);
+    verify_overlap_film(grid, gas, trial, corners, false);
+}
+
+TEST_F(LowMachAnnularComposite, IntactFilmAndEscapeMatchOffAcrossTiledMovingInterface)
+{
+    using namespace eqmom_node_test;
+    using coupled_restart_test::canonical_v14_body;
+    std::vector<std::byte> first, second;
+    std::vector<Flow::PhaseFaceTransport> faces;
+    for (const auto* policy : {"off", "sleep", "threads"})
+    {
+        SCOPED_TRACE(policy);
+        const ScopedSetting selection(mode, policy);
+        const bool threaded = std::string_view(policy) == "threads";
+        const SplitColumn grid;
+        IntactFilm probe;
+        VentedGas gas(grid, true, 0, {}, {}, &probe);
+        auto& controller = *gas.controller;
+        const auto epoch = grid.mesh->geometry_epoch();
+        const auto trial = controller.preview(film_dt);
+        EXPECT_EQ(grid.mesh->geometry_epoch(), epoch);
+        const auto& packet = *trial.diagnostics().flow.eqmom_escape.at(1);
+        EXPECT_GT(packet.material_volume_m3, 0.);
+        EXPECT_GT(packet.physical_momentum.z, 0.);
+        EXPECT_NEAR(packet.exported_enthalpy_J, packet.internal_energy_J + ambient * packet.material_volume_m3,
+            2.e-12 * ambient * packet.material_volume_m3);
+        // The paired film transfers cancel in the sum over phases. Subtract the carrier work to
+        // isolate actual net Fourier heat in the colder and hotter halves of the tiled upper layer.
+        double contact_heat = 0.;
+        for (size_t c = 0; c < trial.state().cells.size(); ++c)
+        {
+            const auto center = grid.mesh->cell_centroid(static_cast<LO>(c));
+            if (center.z < height / 2.)
+                continue;
+            const auto& final = trial.state().cells[c].phases;
+            const auto& adv = trial.transport_snapshot().cells[c].phases;
+            double heat = final[0].absolute_pressure * trial.transport_snapshot().new_control_volumes[c];
+            for (size_t p = 0; p < final.size(); ++p)
+                heat += final[p].internal_energy - adv[p].internal_energy -
+                        final[p].absolute_pressure * adv[p].advected_material_volume;
+            EXPECT_GT((.5 - center.x) * heat, 0.);
+            contact_heat += std::abs(heat);
+        }
+        EXPECT_GT(global_sum(*grid.mesh, contact_heat), 0.);
+        EXPECT_GT(global_sum(*grid.mesh, probe.calls.load()), 0.);
+        const auto helpers = global_sum(*grid.mesh, probe.helpers.load());
+        if (!threaded)
+            EXPECT_EQ(helpers, 0.);
+        else
+        {
+            // With three cells and four ranks every owner is already single-cell or empty.
+            if (Tpetra::getDefaultComm()->getSize() < 3 && std::getenv("SIMPLEFLUID_EQMOM_TEST_REQUIRE_HELPERS"))
+                EXPECT_GT(helpers, 0.);
+            record_metric("helper_film_calls", helpers);
+            probe.fail_first = true;
+            EXPECT_THROW((void) controller.preview(film_dt), std::exception);
+            probe.fail_first = false;
+            EXPECT_EQ(global_sum(*grid.mesh, probe.faults.load() > 0), 1.);
+            gas.reject = true;
+            EXPECT_THROW((void) controller.preview(film_dt), std::exception);
+            gas.reject = false;
+            EXPECT_EQ(global_sum(*grid.mesh, gas.rejected), 1.);
+            EXPECT_EQ(grid.mesh->geometry_epoch(), epoch);
+            EXPECT_EQ(controller.diagnostics().vented_surface->receiver.at(1)->mass_kg, 0.);
+        }
+        const auto transport = trial.owned_phase_transport();
+        if (first.empty())
+            faces.assign(transport.begin(), transport.end());
+        else
+            EXPECT_TRUE(std::ranges::equal(faces, transport));
+        verify_overlap_film(grid, gas, trial, false, true);
+        const auto image = controller.serialize_coupled_restart();
+        if (first.empty())
+            first = image;
+        else
+            EXPECT_EQ(canonical_v14_body(image), canonical_v14_body(first));
+        if (threaded)
+            controller.restore_coupled_restart(first);
+        (void) controller.advance(film_dt);
+        const auto continued = canonical_v14_body(controller.serialize_coupled_restart());
+        if (second.empty())
+            second = continued;
+        else
+            EXPECT_EQ(continued, second);
+    }
 }
 
 TEST_F(LowMachAnnularComposite, OverlapFilmConductionAndCelataEscapeShareTheMovingViscousFrame)
