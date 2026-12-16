@@ -75,6 +75,37 @@ class LowMachEqmomNativeLoop : public testing::Test
     }
 };
 
+TEST_F(LowMachEqmomNativeLoop, BlendedBetaHasItsOwnGlobalReportSlot)
+{
+    // The two Beta means have lower shapes 1.25 and 24. The endpoint
+    // ramp is active even though both populations have substantial count.
+    EqmomExpandedMoments raw{std::vector<double>(5)};
+    double a = .75, b = .25;
+    for (std::size_t k = 0; k < raw.moments.size(); ++k)
+    {
+        raw.moments[k] = a + b;
+        a *= (1.25 + k) / (32. + k);
+        b *= (24. + k) / (32. + k);
+    }
+    // On this support X^3 is the physical mass in kg.
+    auto segment = beta(0., 1.);
+    segment.coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
+    const double kg = raw.moments[3];
+    Problem p(grid({0., 1.}), [kg](Vector) { return Seed{{{1., kg}}, {}, {}, .5, .25}; }, Scheme::NativeImplicit, false,
+        false, {segment});
+    for (auto& stock : p.standalone_initial.cells)
+        stock.shape = eqmom_pack_moments(*p.family, stock.number, stock.species_moles, raw);
+    const auto report = report_eqmom_state(*p.mesh, p.standalone_initial);
+    ASSERT_EQ(report.segments.size(), 1u);
+    const std::array<unsigned long long, 8> expected{0, 0, 0, 0, 0, 0, 0, 1};
+    EXPECT_EQ(report.segments.front().status_counts, expected);
+    for (const auto& cell : report.owned_cells)
+        EXPECT_EQ(cell.segments.front().status, EqmomInversionStatus::BlendedKernels);
+    EXPECT_EQ(report.number, 1.);
+    EXPECT_EQ(report.mass_kg, kg);
+    relative(report.moment_mass_kg, kg, 0., 1e-14);
+}
+
 TEST_F(LowMachEqmomNativeLoop, SectionalLaplaceStateFeedsDiscreteSourceTransportGateAndReport)
 {
     // Replace the ordinary gas with a distinct discrete population of the same vapor.

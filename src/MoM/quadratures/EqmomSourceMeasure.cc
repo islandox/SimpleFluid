@@ -602,7 +602,7 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
     double lo, double hi, const EqmomSegmentCoordinate& coordinate, unsigned refinement, bool cluster_upper,
     PositiveRuleCache* cache, bool mapped_at_lower = false, bool mapped_at_upper = false)
 {
-    const auto reference = eqmom_restricted_moments(kind, component, lo, hi);
+    auto reference = eqmom_restricted_moments(kind, component, lo, hi);
     if (!(reference[0] > 0))
     {
         if (std::ranges::any_of(reference, [](double moment) { return moment > 0; }))
@@ -619,6 +619,21 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
     {
         const auto kernel = kernel_parameters(kind, component);
         negligible = negligible_subnormal_tail(kernel, component, reference, lo, hi);
+        // A small mixture fraction can leave a normal count but only a
+        // few quanta in the fourth order. Integrate in binary count units
+        // that keep all five positive orders normal. Use a fresh workspace
+        // since neighboring restrictions can have different exponents.
+        double count = component.weight;
+        int shift = 0;
+        if (kernel.beta && !negligible && std::isnormal(reference[0]) && std::fpclassify(reference[4]) == FP_SUBNORMAL)
+        {
+            shift = std::min(128, 1023 - std::ilogb(count));
+            auto scaled = component;
+            scaled.weight = std::scalbn(count, shift);
+            count = scaled.weight;
+            reference = eqmom_restricted_moments(kind, scaled, lo, hi);
+            cache = nullptr;
+        }
         // If a tolerance rounds to zero in this tail, the represented coarse
         // and split moments still need to agree. Bound the subdivision work
         // without changing those comparisons or bypassing successful rules.
@@ -671,9 +686,9 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
                                 const double left = (static_cast<double>(j) / subdivisions) * end;
                                 const double right = (static_cast<double>(j + 1) / subdivisions) * end;
                                 PanelNodes candidates;
-                                const auto whole = evaluate_panel(panel, left, right, component.weight, &candidates);
-                                append_panel(panel, left, right, component.weight, whole, candidates, reference,
-                                    panel_tolerance, coordinate_roundoff, maximum_panel_depth, output, decisions,
+                                const auto whole = evaluate_panel(panel, left, right, count, &candidates);
+                                append_panel(panel, left, right, count, whole, candidates, reference, panel_tolerance,
+                                    coordinate_roundoff, maximum_panel_depth, output, decisions,
                                     negligible ? &negligible_splits_left : nullptr);
                             }
                         },
@@ -727,8 +742,28 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
             throw PanelRuleFailure("EQMOM positive rule failed restricted-moment reproduction.");
         match_native_moments(nodes, reference, raw, coordinate);
         Sums matched;
-        for (const auto& node : nodes)
-            add_moments(matched, node.local, node.weight);
+        Sum mass;
+        const int units = shift ? coordinate.contraction_exponent(reference) : 0;
+        for (auto& node : nodes)
+        {
+            if (shift)
+            {
+                node.weight = std::scalbn(node.weight, -shift);
+                if (!(node.weight > 0))
+                    throw PanelRuleFailure("EQMOM restricted node lost its positive count.");
+                ScaledMass::product({coordinate.local_to_physical_mass_kg(node.local), node.weight})
+                    .append_to(mass, units - shift);
+            }
+            add_moments(matched, node.local, shift ? std::scalbn(node.weight, shift) : node.weight);
+        }
+        if (shift)
+        {
+            Sum exact;
+            for (std::size_t k = 0; k <= coordinate.mass_order(); ++k)
+                coordinate.mass_term(k, reference[k]).append_to(exact, units);
+            if (!detail::binary64::close(mass.value(), exact.value(), 16 * epsilon))
+                throw PanelRuleFailure("EQMOM rescaled positive rule failed its physical kg certificate.");
+        }
         const auto certified = moments(matched);
         if (std::abs(certified[0] - reference[0]) > 16 * epsilon * reference[0] ||
             !converged(certified, reference, reference, tolerance * 8))

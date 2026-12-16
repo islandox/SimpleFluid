@@ -49,6 +49,14 @@ JacobiMatrix jacobi_matrix(const EqmomSegmentSpec& spec, const EqmomPrimaryCompo
     return matrix;
 }
 
+void verify_blended_group(std::span<const EqmomPrimaryComponent> components)
+{
+    const double width = components.front().width;
+    for (std::size_t i = 1; i < components.size(); ++i)
+        if (!(components[i - 1].local_mean < components[i].local_mean) || components[i].width != width)
+            throw std::invalid_argument("EQMOM blended components must be ordered within each common-width group.");
+}
+
 void verify_segment(EqmomQuadratureRule& rule, std::size_t segment, std::span<const double> moments)
 {
     // Sum weighted local powers by order. Mantissa and exponent are advanced
@@ -113,12 +121,21 @@ EqmomQuadratureRule build_eqmom_quadrature(
         const auto& inverted = inversion.segments[segment];
         const bool bounded = spec.kernel == EqmomKernelKind::Beta;
         const eqmom_coordinate_detail::EqmomSegmentCoordinate mapping{schema, segment};
-        const bool three = inverted.status == EqmomInversionStatus::ThreeKernels;
-        if (inverted.active_components > inverted.components.size() ||
-            (three ? inverted.active_components != 3 ||
-                         !eqmom_inversion_detail::supports_center_pinned_beta(spec, schema.closure_versions().inversion)
-                   : inverted.active_components > spec.primary_nodes))
+        const bool blended = inverted.status == EqmomInversionStatus::BlendedKernels;
+        const bool extended = blended || inverted.status == EqmomInversionStatus::ThreeKernels;
+        const std::size_t extended_count = blended ? inverted.components.size() : 3;
+        const bool valid_count = extended ? inverted.active_components == extended_count &&
+                                                eqmom_inversion_detail::supports_center_pinned_beta(
+                                                    spec, schema.closure_versions().inversion)
+                                          : inverted.active_components <= spec.primary_nodes;
+        if (!valid_count)
             throw std::invalid_argument("EQMOM secondary quadrature has an invalid active component count.");
+        if (blended)
+        {
+            const std::span components{inverted.components};
+            verify_blended_group(components.first(2));
+            verify_blended_group(components.last(3));
+        }
         const bool owns_lower = schema.segment_owns_lower(segment);
         std::array<std::size_t, std::tuple_size_v<decltype(inverted.components)> + 1> component_offsets{};
         for (std::size_t primary = 0; primary < inverted.active_components; ++primary)

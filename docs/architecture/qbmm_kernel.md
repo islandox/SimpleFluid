@@ -79,25 +79,45 @@ If a two-kernel width search is ill-conditioned or finds no admissible width, th
 
 ### Interior three-kernel Beta closure
 
-Under `StrictCentered`, a five-order cubic Beta block with `NoAdmissibleWidth` can still certify as `ThreeKernels`. A resolved `TwoKernels` fit can be replaced only if its smaller fraction is below $10^{-6}$, its farther mean is over 20 standard deviations from the mixture mean and the certified replacement strictly reduces the primary span. The single-kernel certificate and the rejection paths for ambiguous widths and support violations remain unchanged.
+For a five-order cubic Beta segment under `StrictCentered`, the closure depends only on the segment moments and its fixed schema. No time step, Picard iteration, previous closure or regime flag enters the inversion. Single-kernel certification retains precedence. A certified two-kernel fit uses the following $C^1$ activation, with $S(t)=3t^2-2t^3$ on $[0,1]$ and constant continuation by zero and one outside.
 
-Let $d_k$ be the deconvolved centered moments at normalized width $u=\sigma/\sigma_{\max}$, with $v=d_2=y_2(1-u)$ and $H=v(d_4-v^2)-d_3^2$. For margin $m$, write $A=\mu-m$, $B=1-m-\mu$, $L=A(A+d_3/v)-v$, $U=B(B-d_3/v)-v$ and $b_2=H/v^2$. The free diagonal of the three-node Jacobi matrix lies in
-
-$$
-m+A b_2/L \le a_2 \le 1-m-B b_2/U.
-$$
-
-At zero width and zero margin the moment and support localizers must certify $v,H,A,B,L,U>0$ and a strictly positive interval length under the propagated error bounds. The mean may lie outside that interval. Clamp $a_2$ to the nearest point in the interval to $\mu$. When $a_2=\mu$, the existing centered quadratic keeps the middle primary at the mean. If the mean falls below the lower bound, pin the first primary at $m$ and solve the two-node rule weighted by $X-m$. The root product and off-diagonal square supply the smaller root and weight without cancellation. Reflection gives the upper pin at $1-m$.
-
-Try $m=\kappa\sigma$ with $\kappa=2$ first and $1.05$ second. For each tier, isolate the first exit from the positive interval containing $u=0$ and use half that exit, bounded by $u=1/2$. The constraints $A,B,H,vL,vU$ have degrees at most 1, 1, 4, 3 and 3. The degree-seven cleared gap $v^2 LU(a_2^{\max}-a_2^{\min})$ factors into the positive $(A+B)v$ and the quintic joint localizer determinant
+Let $f$ be the smaller count fraction, $d$ the farther primary's distance from the mean $\mu$ in mixture standard deviations, and $\eta=\min(x_0,1-x_1)/\sigma_2$ the smaller outer endpoint shape. Then
 
 $$
-(AB-v)\big[ABv+(B-A)d_3-d_4\big]-\big[(B-A)v-d_3\big]^2.
+P=S(-5-\log_{10} f)S((d-15)/10),\quad
+E=S((1.5-\eta)/0.45),\quad
+\chi=1-(1-P)(1-E).
 $$
 
-The polynomial search uses the centered binary scales and successive derivative roots to bracket the first zero even when positivity later returns. Both endpoint shapes must exceed one for every positive-width component. If neither tier certifies, try the strictly interior atomic limit. When the mean is on or outside a diagonal bound, start the one-sided margin at half the distance to the nearest two-node abscissa and halve it until the leading minor and diagonal gap are strictly positive, keeping the opposite cut fixed.
+At $\chi=0$ return `TwoKernels` without constructing a second rule. At $\chi=1$ use `ThreeKernels`. In between, `BlendedKernels` represents $(1-\chi)f^{(2)}+\chi f^{(3)}$. The first two components retain $\sigma_2$, the last three retain $\sigma_3$, and their respective weights include the two mixing factors. Each group is ordered independently. Both groups and the published mixture must pass the same $512\epsilon$ checks on all five raw orders and physical kg. If the three-node candidate cannot certify, a valid two-node candidate remains available. There is no span comparison.
 
-All three primaries must be distinct in local coordinates and physical kg. The same $512\epsilon$ raw-order and kg certificates apply, with capacity for three times the secondary order. This closure changes neither the five stored orders nor the compact encoding. Only a remaining `NoAdmissibleWidth` with an unsupported atomic mean-pinned shoulder can trigger opt-in [extreme-spike recovery](qbmm_transport_and_coupling.md).
+A `NoAdmissibleWidth` result can also use the three-node rule. If a single isolated root bracket straddles a support cut, the saturated path requires proof that even support inset by one width is excluded over the bracket. Competing or unresolved width roots and invalid input support retain their rejection paths. The ramp has zero slope at each shoulder. Its smoothness does not imply differentiability at rank changes, changes of active constraints or a loss of binary64 representability.
+
+#### Moving margins and compact width
+
+For $u=\sigma/\sigma_{\max}$ let $v=d_2=y_2(1-u)$, $H=v(d_4-v^2)-d_3^2$ and $b_2=H/v^2$ in the centered deconvolution. If $\xi_1<\xi_2$ are the roots of $(x-\mu)(x-\mu-d_3/v)-v=0$, use $m_L=0.75\xi_1$ and $m_R=0.75(1-\xi_2)$. With $A=\mu-m_L$, $B=1-m_R-\mu$, $L=A(A+d_3/v)-v$ and $U=B(B-d_3/v)-v$, the free Jacobi diagonal satisfies
+
+$$
+m_L+A b_2/L \le a_2 \le 1-m_R-B b_2/U.
+$$
+
+Clamp $\mu$ to this interval. In the interior the middle primary stays at $\mu$. At the lower bound, pin the first primary at $m_L$ and solve the two-node rule weighted by $X-m_L$. The root product and off-diagonal square recover the smaller root and weight without cancellation. Reflection gives the upper pin at $1-m_R$.
+
+Use the connected feasible interval from zero up to $u_{\rm compact}\le 0.85$. Isolate the first nonpositive exit of the Hankel numerator and both linear support localizers by successive polynomial derivatives. Repeat the support check with both cuts inset by $\sigma/0.75$ so the margins themselves clear one width through a change of pin. This keeps each positive-width shape above one. Bound the moving diagonal gap and outer nodes over intervals, subdividing left first to catch interior failures even if feasibility returns.
+
+For each end let $D$ be its distance from the mean and $r_0$ the corresponding outer primary distance at zero width with the moving margins. Cap the outward distance by $\min((D+r_0)/2,\max(15\sqrt{y_2},1.125r_0))$. This gives both initial shoulders room to move, including a near-origin bulk whose left pin already lies below $\mu/2$.
+
+#### Tail anchor
+
+At the left end set $z=m_L(0)/4$. Match the full probability $\sum_j w_j I_z(x_j/\sigma,(1-x_j)/\sigma)$ with normalized weights to $I_z(\mu/\sigma_{\max},(1-\mu)/\sigma_{\max})$. Use binary64 incomplete Beta evaluations and bracket the target between $u_f=0.001u_{\rm compact}$ and $u_{\rm compact}$, retaining the nearer bound for an unattainable tail. Reflect this construction at the right end. Across $0.45<\mu<0.55$ interpolate the two target widths with $S((\mu-0.45)/0.1)$. As the reference probability falls from $10^{-260}$ to $10^{-290}$, smoothly transfer the target in log probability to the bounded shape estimate $0.8m_L(0)/\mu$ or its reflection. This estimate also covers underflow.
+
+With $g=0.85u_{\rm compact}$ select
+
+$$
+u^*=\max\!\left(u_f,\frac{u_{\rm target}+g-\sqrt{(u_{\rm target}-g)^2+0.03^2}}{2}\right).
+$$
+
+The search uses nominal moments. The selected rule must also resolve the original input-rounding bounds, support and physical node separation. If no positive-width path certifies, try the strictly interior atomic limit. For an active atomic pin, halve a one-sided margin from half the distance to the closest two-node abscissa until both the minor and diagonal gap are positive. Only a remaining `NoAdmissibleWidth` with an unsupported atomic mean-pinned shoulder can trigger opt-in [extreme-spike recovery](qbmm_transport_and_coupling.md).
 
 ### Explicit Mass-Preserving Beta Reduction
 

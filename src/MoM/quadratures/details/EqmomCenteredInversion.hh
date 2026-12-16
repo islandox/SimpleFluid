@@ -8,9 +8,11 @@ namespace SimpleFluid::Reacting::eqmom_inversion_detail
 {
 struct PrimaryFit
 {
-    std::array<double, 3> means{}, fractions{};
+    std::array<double, 5> means{}, fractions{};
     std::size_t size = 0;
-    double width = 0;
+    // Both widths use the same binary exponent as the means. A blend
+    // stores the two-node group first, then the three-node group.
+    double width = 0, three_width = 0;
 };
 
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL inline bool supports_center_pinned_beta(

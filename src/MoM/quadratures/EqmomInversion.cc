@@ -29,12 +29,7 @@ struct Coordinates
     std::array<double, 3> beta_localizer{};
 };
 
-struct Fit
-{
-    std::array<double, 3> means{}, fractions{};
-    std::size_t size = 0;
-    double width = 0; // Same binary exponent as the normalized means.
-};
+using Fit = eqmom_inversion_detail::PrimaryFit;
 
 [[nodiscard]] EqmomSegmentInversion rejected(EqmomInversionStatus status)
 {
@@ -101,9 +96,11 @@ EqmomSegmentInversion certify(const EqmomPopulationSchema& schema, std::size_t r
     std::size_t orders, const Fit& fit, EqmomInversionStatus status)
 {
     EqmomSegmentInversion result;
-    const double width = std::scalbn(fit.width, c.exponent);
-    if (!std::isfinite(width) || (fit.width > 0 && !(width > 0)))
-        return rejected(IllConditioned);
+    const bool blended = status == BlendedKernels;
+    if (blended && (fit.size != 5 || orders != 5 || !(fit.width > 0) ||
+                       !eqmom_inversion_detail::supports_center_pinned_beta(
+                           schema.segments()[r], schema.closure_versions().inversion)))
+        return rejected(InvalidInput);
 
     const auto mapping = EqmomSegmentCoordinate{schema, r};
     const double expected_mass = mapping.segment_mass_kg(c.normalized, c.exponent);
@@ -113,6 +110,10 @@ EqmomSegmentInversion certify(const EqmomPopulationSchema& schema, std::size_t r
     std::array<Sum, 5> sums;
     for (std::size_t i = 0; i < fit.size; ++i)
     {
+        const double scaled_width = blended && i >= 2 ? fit.three_width : fit.width;
+        const double width = std::scalbn(scaled_width, c.exponent);
+        if (!(width >= 0) || !std::isfinite(width) || (scaled_width > 0 && !(width > 0)))
+            return rejected(IllConditioned);
         const double weight = c.count * fit.fractions[i];
         const double local = std::scalbn(fit.means[i], c.exponent);
         if (!(weight > 0) || !std::isfinite(weight) || (fit.means[i] > 0 && !(local > 0)))
@@ -120,7 +121,8 @@ EqmomSegmentInversion certify(const EqmomPopulationSchema& schema, std::size_t r
         const double abscissa = mapping.local_to_physical_mass_kg(local);
         if (!in_support(schema, r, local, abscissa, !(width > 0)))
             return rejected(SupportViolation);
-        if (i > 0 && !(abscissa > previous_abscissa))
+        // Each Jacobi rule is ordered separately. Their supports may interlace.
+        if (i > 0 && !(blended && i == 2) && !(abscissa > previous_abscissa))
             return rejected(IllConditioned);
         previous_abscissa = abscissa;
 
@@ -800,8 +802,9 @@ EqmomSegmentInversion eqmom_inversion_detail::certify_centered(const EqmomPopula
     std::span<const double> input, const PrimaryFit& fit, EqmomInversionStatus status)
 {
     const auto c = coordinates(input);
-    Fit scaled{{}, fit.fractions, fit.size, std::scalbn(fit.width, -c.exponent)};
-    if (fit.width > 0 && !(scaled.width > 0))
+    Fit scaled{
+        {}, fit.fractions, fit.size, std::scalbn(fit.width, -c.exponent), std::scalbn(fit.three_width, -c.exponent)};
+    if ((fit.width > 0 && !(scaled.width > 0)) || (fit.three_width > 0 && !(scaled.three_width > 0)))
         return rejected(IllConditioned);
     for (std::size_t i = 0; i < fit.size; ++i)
     {

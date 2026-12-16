@@ -14,6 +14,7 @@
 #include "equations/details/EqmomPreviewTask.hh"
 #include "utils/CompensatedSum.hh"
 
+#include <boost/math/special_functions/beta.hpp>
 #include <boost/multiprecision/cpp_int.hpp>
 #include <gtest/gtest.h>
 
@@ -1837,7 +1838,11 @@ TEST(EqmomCoordinateSourceTest, ThreeKernelClosurePreservesNativeStockAndPhysica
     const auto direct = advance_eqmom_population(schema, pre.species, pre.population, events);
     ASSERT_TRUE(direct.accepted()) << direct.diagnostic;
     near_source(direct.endpoint->moments.segment(schema, 0), raw, 3e-8);
-    EXPECT_EQ(direct.endpoint->quadrature.segment(0).size(), 12u);
+    // This block has no feasible compact positive-width path. Its certified
+    // interior atomic limit contributes one secondary point per primary.
+    ASSERT_EQ(direct.endpoint->quadrature.segment(0).size(), 3u);
+    for (const auto& point : direct.endpoint->quadrature.segment(0))
+        EXPECT_TRUE(point.is_dirac);
     EXPECT_EQ(direct.endpoint->population.number, 2.);
     near_source(mass(schema, *direct.endpoint), endpoint_kg);
 
@@ -2124,6 +2129,50 @@ TEST(EqmomEndpointQuadratureTest, Step10Cell24553MixedTailDoesNotExhaustSubdivis
     }
 }
 
+TEST(EqmomEndpointQuadratureTest, SmallBlendFractionRetainsAResolvedMixedOrderPanel)
+{
+    // The phantom ramp at f=1.00001e-6 gives a positive fourth order
+    // with just 22 subnormal quanta. Its count fraction exceeds 2^-1000.
+    const auto schema = eqmom_test::annular_source_schema();
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 0};
+    constexpr EqmomPrimaryComponent component{9.6191617347423889e-07, .054449999999999138, 0., .00041275};
+    constexpr double lo = .00011047337284307012, hi = .00011244611164383923;
+    constexpr auto kind = EqmomKernelKind::Beta;
+    const auto raw = eqmom_restricted_moments(kind, component, lo, hi);
+    ASSERT_TRUE(std::isnormal(raw[0]));
+    ASSERT_GT(raw[0] / component.weight, 0x1p-1000);
+    ASSERT_EQ(std::fpclassify(raw[4]), FP_SUBNORMAL);
+    auto scaled = component;
+    scaled.weight *= 0x1p256;
+    const auto expected = eqmom_restricted_moments(kind, scaled, lo, hi);
+    eqmom_source_detail::PositiveRuleCache cache{lo, hi, {}};
+    for (bool use_cache : {false, true})
+    {
+        const auto nodes = use_cache
+                               ? eqmom_source_detail::cached_positive_rule(kind, component, lo, hi, coordinate, cache)
+                               : eqmom_source_detail::positive_rule(kind, component, lo, hi, coordinate);
+        ASSERT_FALSE(nodes.empty());
+        std::array<Sum, 5> orders;
+        Sum kg;
+        for (const auto& node : nodes)
+        {
+            EXPECT_GT(node.weight, 0.);
+            double power = node.weight * 0x1p256;
+            kg += coordinate.local_to_physical_mass_kg(node.local) * power;
+            for (auto& order : orders)
+            {
+                order += power;
+                power *= node.local;
+            }
+        }
+        constexpr double tolerance = 16 * std::numeric_limits<double>::epsilon();
+        near_source(orders[0].value(), expected[0], tolerance);
+        for (std::size_t k = 1; k < orders.size(); ++k)
+            near_source(orders[k].value(), expected[k], 32e-12);
+        near_source(kg.value(), coordinate.segment_mass_kg(expected), tolerance);
+    }
+}
+
 TEST(EqmomEndpointQuadratureTest, MixedOrdersRequireNegligibleFractionsThroughOrderFour)
 {
     const auto schema = eqmom_test::annular_source_schema();
@@ -2243,7 +2292,7 @@ TEST(EqmomEndpointQuadratureTest, ResolvesSingularEndpointsThroughSubdivision)
 
 TEST(EqmomEndpointQuadratureTest, ContinuousFilmAdvancesCell24421Predecessor)
 {
-    const auto schema = eqmom_test::annular_source_schema();
+    const auto schema = eqmom_test::annular_frozen_source_schema();
     constexpr std::array moles{1.7563154854486969e-07};
     constexpr double number = 11988217459.369318;
     constexpr double dissolved = 1.1548680896268904e-05;
@@ -2330,6 +2379,34 @@ TEST(EqmomEndpointQuadratureTest, ContinuousFilmAdvancesCell24421Predecessor)
     }
 }
 
+TEST(EqmomPopulationEventsTest, StrictCenteredReplacesTheSingularDonorBeforeFilm)
+{
+    const auto schema = eqmom_test::annular_source_schema();
+    for (const auto& trial : std::span{eqmom_test::annular_film_trials}.last(2))
+    {
+        SCOPED_TRACE(trial.name);
+        const auto advance = eqmom_test::advance_annular_film(schema, trial);
+        ASSERT_TRUE(advance.accepted()) << advance.diagnostic;
+        ASSERT_EQ(advance.replay.size(), 1u);
+        const auto& record = *advance.replay.front();
+        const auto inversion = invert_eqmom_moments(schema, record.predecessor_moments);
+        const auto& fit = inversion.segments.front();
+        ASSERT_EQ(fit.status, EqmomInversionStatus::ThreeKernels);
+        EXPECT_GT(fit.components[0].local_mean, fit.components[0].width);
+        EXPECT_GT(fit.components[0].width, 0.);
+        EXPECT_FALSE(record.beta_reduction);
+        Sum count;
+        count += advance.endpoint->population.number;
+        for (const auto& allocation : record.allocations)
+            if (allocation.kind == EqmomAllocationKind::LowerOutlet)
+                count += allocation.count;
+        near_source(count.value(), trial.cell.moments[0], source_roundoff);
+        near_source(
+            advance.endpoint->species.amount(schema.catalog(), 7, Phase::Dissolved) + mass(schema, *advance.endpoint),
+            trial.cell.dissolved_moles + trial.cell.gas_moles, source_roundoff);
+    }
+}
+
 TEST(EqmomPopulationEventsTest, CapturedCelataFilmPreservesConvergedSourceAndExitLedgers)
 {
     struct Reference
@@ -2339,22 +2416,24 @@ TEST(EqmomPopulationEventsTest, CapturedCelataFilmPreservesConvergedSourceAndExi
         std::array<double, 3> grouped_moles;
         double terminal_kg;
     };
-    // Uptake and surviving shrinkage use independent, refined 64-point Gauss–Legendre
-    // integration of the Beta density on either side of zero exchange. The other
-    // values are the frozen full-positive-rule results from 6fb29030.
+    // Integrate the five-component cell 24420 density independently on panels
+    // split at the outlet and zero exchange. Gauss–Legendre orders 32, 64 and 96
+    // give the same ledger within these tolerances. Cell 24421 retains the singular
+    // donor and frozen positive-rule results from 6fb29030, with the uptake and
+    // surviving shrinkage from the independent 64-point integration.
     const std::array references{
-        Reference{1.1672487984857366e-05, 2.2102011379875459e-08,
-            {-479600.57197345258, -199852.44761659676, -93.519521585772949, 1.6501451311482016, .011617324613300593},
-            {1.4411089144921099e-10, -1.5240570686038078e-10, -6.2974437899527827e-14}, 8.2142293478940357e-17},
+        Reference{1.1672487951707785e-05, 2.210204452945631e-08,
+            {-406419.95956583496, -205836.2246640999, -84.40181053257702, 1.654160976819402, .011547500314179402},
+            {1.4162388455687775e-10, -1.4989490508386225e-10, -5.3619741280801153e-14}, 7.016282052893374e-17},
         Reference{1.1548582709860689e-05, 1.7572973495308535e-07,
             {-142939780.61796352, 21269.42203967048, 311.67808032569695, 3.4022172364874299, .034696728558445286},
             {1.117881588820298e-10, -2.0406322043769249e-13, -1.3397687445943257e-11}, 2.5907615226304098e-14},
         Reference{1.1534644203569712e-05, 1.8966824124406294e-07,
             {-211865731.57750249, 2752746.4149491233, 38819.513909169895, 430.48067213535575, 4.456457761242234},
             {1.4059075478326964e-08, -3.0332298726529383e-13, -2.2079456148709169e-11}, 9.0342379518927982e-17}};
-    const auto schema = eqmom_test::annular_source_schema();
     for (std::size_t i = 0; i < references.size(); ++i)
     {
+        const auto schema = i == 0 ? eqmom_test::annular_source_schema() : eqmom_test::annular_frozen_source_schema();
         const auto& trial = eqmom_test::annular_film_trials.at(i);
         const auto& reference = references[i];
         SCOPED_TRACE(trial.name);
@@ -2434,20 +2513,20 @@ TEST(EqmomCoordinateSourceTest, ContinuousFilmGroupsUnrepresentableTerminalNodes
         EqmomInversionStatus inversion;
         NativeTail tail;
     };
-    // Cubic predecessor moments with two and three active Beta kernels. A constant per-bubble
+    // Cubic predecessor moments with two, three and five active Beta kernels. A constant per-bubble
     // shrinkage puts the lower cut through the relevant tail without relying on a film correlation.
     // The three-kernel control uses a thinner cut to expose a positive terminal kg packet below
     // the native mole range with the certified primary nodes.
     const std::array predecessors{
         Predecessor{{16925095150.219479, 35562916.611163676, 86168.876583120276, 236.97773400716682, .7411198845625353},
-            2.2110369169724574e-08, 1.1672479627067517e-05, .00022731795328063481, EqmomInversionStatus::TwoKernels,
+            2.2110369169724574e-08, 1.1672479627067517e-05, .00022731795328063481, EqmomInversionStatus::BlendedKernels,
             NativeTail::Underflow},
         Predecessor{{8966336796.7105637, 18494943.939917658, 39967.19852104086, 90.715773580746557, .22150205271147222},
             1.0283972711470266e-08, 1.169316709416458e-05, .0003850907175829265, EqmomInversionStatus::TwoKernels,
             NativeTail::SubnormalRoundTrip},
         Predecessor{
             {9691967030.5506783, 19834877.465351786, 42978.545175369378, 98.463953430893568, .24326935313510334},
-            1.1074265934949484e-08, 1.169237556398571e-05, 3e-5, EqmomInversionStatus::ThreeKernels,
+            1.1074265934949484e-08, 1.169237556398571e-05, .00015, EqmomInversionStatus::ThreeKernels,
             NativeTail::Underflow}};
     for (const auto& before : predecessors)
     {
@@ -3284,13 +3363,293 @@ TEST(EqmomOverlapTest, FilmRetainsResolvedPositiveCountWhenExitSubtractionCannot
         std::invalid_argument);
 }
 
-TEST(EqmomOverlapTest, Step12Cell24457PassesFilmAndBirthStepDoubling)
+EqmomPopulationSchema annular_overlap_schema()
 {
     const auto base = eqmom_test::annular_source_schema();
-    const auto catalog = std::make_shared<const SpeciesCatalog>(base.catalog());
-    const EqmomPopulationSchema schema{catalog, base.catalog_fingerprint(), base.population(), PhaseBinding{},
-        base.mass_scale_kg(), {{7, 1.}}, make_eqmom_overlapping_segments(base.segments()[0], base.segments()[1]),
-        base.lower_boundary_policy(), base.upper_boundary_policy(), base.closure_versions()};
+    return {std::make_shared<const SpeciesCatalog>(base.catalog()), base.catalog_fingerprint(), base.population(),
+        PhaseBinding{}, base.mass_scale_kg(), {{7, 1.}},
+        make_eqmom_overlapping_segments(base.segments()[0], base.segments()[1]), base.lower_boundary_policy(),
+        base.upper_boundary_policy(), base.closure_versions()};
+}
+
+EqmomFilmValues annular_step12_film(
+    double kg, std::uint32_t, double temperature, double tension, double density, double diffusivity)
+{
+    namespace Physics = BubbleGasPhysics;
+    constexpr double pressure = 101325., viscosity = .0023873834597070028;
+    constexpr double molar_mass = .002, gas_constant = 8.31446261815324, pi = std::numbers::pi;
+    const double mol = kg / molar_mass;
+    const double rhs = mol * gas_constant * temperature / (4 * pi / 3);
+    const double upper = std::min(std::cbrt(rhs / pressure), std::sqrt(rhs / (2 * tension)));
+    const auto radius =
+        Physics::solve_bubble_radius(mol, pressure, tension, gas_constant, temperature, .5 * upper, 2 * upper);
+    if (!radius.converged)
+        throw std::runtime_error("Step 12 film capillary solve failed.");
+    const double r = radius.radius, gas_pressure = pressure + 2 * tension / r;
+    const double gas_density = gas_pressure * molar_mass / (gas_constant * temperature);
+    const auto slip = Physics::celata2007_bubble_rise_velocity(r, density, gas_density, viscosity, tension, 9.81);
+    if (!slip.converged)
+        throw std::runtime_error("Step 12 film Celata solve failed.");
+    const auto transfer = Physics::bubble_mass_transfer(
+        BubbleMassTransferMode::FengMichaelidesRigid, diffusivity, r, density, viscosity, slip.velocity);
+    return EqmomFilmValues{transfer.coefficient, 4 * pi * r * r, 1e-5 * gas_pressure};
+}
+
+// Run 19, Step 12, cell 24276, node 348. Accepted half 110 starts from inversion 219.
+EqmomEventBatch annular_half_110(const EqmomPopulationSchema& schema, bool corrector18)
+{
+    auto events = batch(schema, 1.9531249999954481e-07);
+    events.start_time_s = .022536132812500005;
+    events.bulk_volume_m3 = corrector18 ? 1.3629438626568512e-06 : 1.3629438626713712e-06;
+    events.lower_outlet = EqmomPhaseExchange::Dissolved;
+    // The trace omits diffusivity. Infer it from the leading component's exit CDF and
+    // the recorded dissolved endpoint using the same capillary and transfer laws.
+    if (corrector18)
+        events.film = EqmomImplicitFilm{7, 1.3620730859614759e-06,
+            eqmom_source_detail::FrozenMassFilmLaw(
+                annular_step12_film, 332.576608175589, .071026825530101298, 1512.8920537046288, 1.00223245333e-08)};
+    else
+        events.film = EqmomImplicitFilm{7, 1.362071927165067e-06,
+            eqmom_source_detail::FrozenMassFilmLaw(
+                annular_step12_film, 332.57660815738939, .071026825532355772, 1512.8920537159518, 1.00223245301e-08)};
+    return events;
+}
+
+// Independently bracket the preimage of the lower outlet at a given dissolved endpoint.
+double lower_exit_integral(const EqmomPopulationSchema& schema, const EqmomEventBatch& events, double dissolved,
+    std::span<const EqmomPrimaryComponent> components)
+{
+    const auto& segment = schema.segments().front();
+    const double concentration = dissolved / events.film->liquid_volume_m3;
+    double lo = 0., hi = .002;
+    for (unsigned iteration = 0; iteration < 60; ++iteration)
+    {
+        const double x = std::midpoint(lo, hi);
+        const double root = std::lerp(std::cbrt(segment.lower_mass_kg), std::cbrt(segment.upper_mass_kg), x);
+        const double kg = root * root * root;
+        const auto law = events.film->values({0, 0, kg, x}, 0);
+        const double change = events.duration_s * law.coefficient_m_per_s * law.transfer_area_m2 *
+                              (concentration - law.equilibrium_mol_per_m3) * schema.mixture_molar_mass_kg_per_mol();
+        if (kg + change <= segment.lower_mass_kg)
+            lo = x;
+        else
+            hi = x;
+    }
+    Sum count;
+    for (const auto& c : components)
+        count += c.weight * boost::math::ibeta(c.local_mean / c.width, (1 - c.local_mean) / c.width, lo);
+    return count.value();
+}
+
+struct FilmObservables
+{
+    double exits = 0., squared_mass = 0.;
+    std::array<double, 3> density{};
+};
+
+void check_continuous_film(const EqmomPopulationSchema& schema, const Initial& before, const EqmomEventBatch& events,
+    EqmomInversionStatus status, FilmObservables& observed)
+{
+    const auto step = advance_eqmom_population(schema, before.species, before.population, events);
+    ASSERT_TRUE(step.accepted()) << step.diagnostic;
+    ASSERT_EQ(step.replay.size(), 1u);
+    const auto& record = *step.replay.front();
+    ASSERT_TRUE(record.dissolved_film && record.dissolved_film->includes_lower_outlet);
+    EXPECT_FALSE(record.beta_reduction);
+    const auto fit = invert_eqmom_segment(schema, 0, record.predecessor_moments.segment(schema, 0));
+    ASSERT_EQ(fit.status, status);
+    ASSERT_EQ(fit.active_components, status == EqmomInversionStatus::BlendedKernels ? 5u
+                                     : status == EqmomInversionStatus::ThreeKernels ? 3u
+                                                                                    : 2u);
+    const auto components = std::span{fit.components}.first(fit.active_components);
+    ASSERT_EQ(record.predecessor_samples.size(), 4 * components.size());
+    Sum exits, squared_mass, analytic;
+    for (const auto& allocation : record.allocations)
+        if (allocation.kind == EqmomAllocationKind::LowerOutlet)
+            exits += allocation.count;
+    observed.exits = exits.value();
+    EXPECT_GT(observed.exits, 0.);
+    const auto& catalog = schema.catalog();
+    const double solved = step.endpoint->species.amount(catalog, 7, Phase::Dissolved);
+    near_source(observed.exits, lower_exit_integral(schema, events, solved, components),
+        EqmomSourceControls{}.integration_relative_tolerance);
+    near_source(step.endpoint->population.number + observed.exits, before.population.number, source_roundoff);
+    near_source(solved + mass(schema, *step.endpoint),
+        before.species.amount(catalog, 7, Phase::Dissolved) +
+            before.species.amount(catalog, 7, Phase::Dispersed, schema.population()),
+        source_roundoff);
+    for (const auto& point : record.predecessor_samples)
+        squared_mass += point.weight * point.physical_mass_kg * point.physical_mass_kg;
+    observed.squared_mass = squared_mass.value();
+
+    // A four-point rule integrates (b + a X)^6. Evaluate it again by the Beta moment recurrence.
+    const double b = std::cbrt(schema.segments()[0].lower_mass_kg);
+    const double a = std::cbrt(schema.segments()[0].upper_mass_kg) - b;
+    constexpr std::array locations{.00012625, .0025, .0075};
+    for (const auto& c : components)
+    {
+        ASSERT_GT(c.width, 0.);
+        check_endpoint_panel(schema, 0, c, 0., 1.);
+        double moment = c.weight;
+        unsigned k = 0;
+        for (double coefficient : {1., 6., 15., 20., 15., 6., 1.})
+        {
+            analytic += coefficient * std::pow(b, 6 - k) * std::pow(a, k) * moment;
+            moment *= (c.local_mean + k * c.width) / (1 + k * c.width);
+            ++k;
+        }
+        for (std::size_t j = 0; j < locations.size(); ++j)
+            observed.density[j] += eqmom_source_detail::density(EqmomKernelKind::Beta, c, locations[j]);
+    }
+    near_source(observed.squared_mass, analytic.value(), source_roundoff);
+}
+
+TEST(EqmomOverlapTest, Step12Cell24276Inversion219KeepsHalf110DissolutionContinuous)
+{
+    const auto schema = annular_overlap_schema();
+    const std::array<EqmomExpandedMoments, 2> midpoint{
+        EqmomExpandedMoments{{17260795520.973778, 41887396.482858531, 118936.25843772753, 389.15917890546029,
+            1.572207176378557, 0., 0., 0., 0., 0.}},
+        EqmomExpandedMoments{{17260857987.343651, 41887563.403625242, 118936.24028517958, 389.15795142790927,
+            1.5721985958826246, 0., 0., 0., 0., 0.}}};
+    constexpr std::array gas{3.0066185504601014e-08, 3.0066191320682522e-08};
+    constexpr std::array dissolved{2.8645071688804582e-05, 2.8645047371816113e-05};
+    constexpr std::array old_solved{2.8644996991017303e-05, 2.8644958610374591e-05};
+    constexpr std::array old_exits{170469161.51581118, 21685.436779083491};
+    constexpr std::array old_leading{
+        EqmomPrimaryComponent{1355683895.7092071, .00041275055629134088, 0., .00020637527814567044},
+        EqmomPrimaryComponent{17260840706.656864, .0024266849869699243, 0., .00041273622538832419}};
+    std::array<FilmObservables, 2> data{};
+    for (std::size_t i = 0; i < data.size(); ++i)
+    {
+        SCOPED_TRACE(18 + i);
+        const auto events = annular_half_110(schema, i == 0);
+        // The other logged components contribute just 0.012452 exits at 18 and <1e-289 at 19.
+        near_source(lower_exit_integral(schema, events, old_solved[i], std::span{old_leading}.subspan(i, 1)),
+            old_exits[i], EqmomSourceControls{}.integration_relative_tolerance);
+        const double number = midpoint[i].moments[0];
+        auto before = initial(schema, number, gas[i], midpoint[i]);
+        before.species.set_amount(schema.catalog(), 7, Phase::Dissolved, dissolved[i]);
+        ASSERT_EQ(eqmom_unpack_moments(schema, number, std::array{gas[i]}, before.population.shape), midpoint[i]);
+        ASSERT_NO_FATAL_FAILURE(check_continuous_film(schema, before, events,
+            i == 0 ? EqmomInversionStatus::ThreeKernels : EqmomInversionStatus::BlendedKernels, data[i]));
+        // Independent lower-tail integration of the compact three-primary
+        // alternative predicts approximately 6019 exits at both midpoints.
+        near_source(data[i].exits, 6019., 1e-3);
+        std::ostringstream metrics;
+        metrics.precision(17);
+        metrics << data[i].exits << ' ' << data[i].squared_mass;
+        for (const double value : data[i].density)
+            metrics << ' ' << value;
+        RecordProperty(i == 0 ? "corrector18_exits_kg2_densities" : "corrector19_exits_kg2_densities", metrics.str());
+    }
+    near_source(data[1].exits, data[0].exits, 1e-3);
+    near_source(data[1].squared_mass, data[0].squared_mass, 1e-3);
+    near_source(data[1].density, data[0].density, 1e-3);
+}
+
+TEST(EqmomOverlapTest, ContinuousFilmAndSquaredMassCrossBothBetaBlendRamps)
+{
+    using enum EqmomInversionStatus;
+    const auto schema = annular_overlap_schema();
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 0};
+    const auto events = annular_half_110(schema, true);
+    // Change only the small population fraction (well separated, both shapes > 1.5)
+    // or the left shape (balanced populations). Probe both shoulders and the interior.
+    for (bool endpoint : {false, true})
+    {
+        SCOPED_TRACE(endpoint);
+        std::ostringstream metrics;
+        metrics.precision(17);
+        const auto sample = [&](double parameter, EqmomInversionStatus expected, FilmObservables& result)
+        {
+            SCOPED_TRACE(parameter);
+            constexpr double count = 1.7e10, width = .00041275;
+            const double fraction = endpoint ? .25 : parameter;
+            const double left = endpoint ? parameter * width : .00242668;
+            const double right = endpoint ? .004 : .05445;
+            EqmomExpandedMoments raw{std::vector<double>(schema.total_moment_width())};
+            auto beta = raw.segment(schema, 0);
+            Rational low = Rational(count) * (1 - Rational(fraction)), high = Rational(count) * Rational(fraction);
+            for (unsigned k = 0; k < beta.size(); ++k)
+            {
+                beta[k] = (low + high).convert_to<double>();
+                const Rational shift = k * Rational(width);
+                low *= (Rational(left) + shift) / (1 + shift);
+                high *= (Rational(right) + shift) / (1 + shift);
+            }
+            const double gas = coordinate.segment_mass_kg(beta) / schema.mixture_molar_mass_kg_per_mol();
+            auto before = initial(schema, count, gas, raw);
+            before.species.set_amount(schema.catalog(), 7, Phase::Dissolved, 2.8645071688804582e-05);
+            ASSERT_NO_FATAL_FAILURE(check_continuous_film(schema, before, events, expected, result));
+            metrics << parameter << ' ' << result.exits << ' ' << result.squared_mass << ' ';
+        };
+        const auto bounds = endpoint ? std::array{1.05, 1.275, 1.5} : std::array{1e-6, std::sqrt(1e-11), 1e-5};
+        std::array<FilmObservables, 17> sweep{};
+        for (std::size_t i = 0; i < bounds.size(); ++i)
+        {
+            FilmObservables below, above;
+            ASSERT_NO_FATAL_FAILURE(sample(bounds[i] * (1 - 1e-5), i == 0 ? ThreeKernels : BlendedKernels, below));
+            ASSERT_NO_FATAL_FAILURE(sample(bounds[i] * (1 + 1e-5), i == 2 ? TwoKernels : BlendedKernels, above));
+            near_source(above.exits, below.exits, 1e-3);
+            near_source(above.density, below.density, 1e-3);
+            near_source(above.squared_mass, below.squared_mass, 1e-3);
+            if (i == 1)
+                continue;
+            (i == 0 ? sweep.front() : sweep.back()) = i == 0 ? below : above;
+            FilmObservables left, right;
+            ASSERT_NO_FATAL_FAILURE(sample(bounds[i] * (1 - 2e-5), i == 0 ? ThreeKernels : BlendedKernels, left));
+            ASSERT_NO_FATAL_FAILURE(sample(bounds[i] * (1 + 2e-5), i == 2 ? TwoKernels : BlendedKernels, right));
+            // Compare one-sided slopes in relative units, including at a flat shoulder.
+            for (const auto field : {&FilmObservables::exits, &FilmObservables::squared_mass})
+            {
+                const double difference = (right.*field - above.*field) - (below.*field - left.*field);
+                EXPECT_LT(std::abs(difference) / (1e-5 * below.*field), .01);
+            }
+        }
+        // Uniform steps in the normalized ramp variable. The entering and leaving
+        // densities can have opposite trends at the outlet, so allow a smooth minimum.
+        for (std::size_t i = 1; i + 1 < sweep.size(); ++i)
+        {
+            const double t = static_cast<double>(i) / (sweep.size() - 1);
+            const double parameter = endpoint ? 1.05 + .45 * t : std::pow(10., t - 6);
+            ASSERT_NO_FATAL_FAILURE(sample(parameter, BlendedKernels, sweep[i]));
+        }
+        double variation = 0.;
+        for (std::size_t i = 1; i < sweep.size(); ++i)
+        {
+            EXPECT_GT(sweep[i].squared_mass, sweep[i - 1].squared_mass);
+            if (endpoint)
+                EXPECT_LT(sweep[i].exits, sweep[i - 1].exits);
+            const double change = std::abs(sweep[i].exits - sweep[i - 1].exits);
+            EXPECT_LT(change, .25 * std::max(sweep.front().exits, sweep.back().exits));
+            variation += change;
+        }
+        EXPECT_LT(variation, 2 * std::abs(sweep.front().exits - sweep.back().exits));
+        if (endpoint)
+        {
+            // A cap only on the active left shoulder jumps when a dip
+            // disappears at the transition from the left pin to the center.
+            FilmObservables below, above;
+            ASSERT_NO_FATAL_FAILURE(sample(1.13071208, BlendedKernels, below));
+            ASSERT_NO_FATAL_FAILURE(sample(1.13071211, BlendedKernels, above));
+            near_source(above.exits, below.exits, 1e-6);
+            near_source(above.squared_mass, below.squared_mass, 1e-6);
+        }
+        else
+        {
+            FilmObservables small, large;
+            ASSERT_NO_FATAL_FAILURE(sample(5e-7, ThreeKernels, small));
+            ASSERT_NO_FATAL_FAILURE(sample(2e-5, TwoKernels, large));
+        }
+        RecordProperty(endpoint ? "shape_exits_kg2" : "fraction_exits_kg2", metrics.str());
+    }
+}
+
+TEST(EqmomOverlapTest, Step12Cell24457PassesFilmAndBirthStepDoubling)
+{
+    const auto schema = annular_overlap_schema();
+    const auto& catalog = schema.catalog();
     ASSERT_TRUE(schema.join_has_overlap(0));
     ASSERT_EQ(schema.segments()[1].lower_mass_kg, 1.8595770853168236e-14);
     ASSERT_EQ(schema.segments()[0].upper_mass_kg, 4.4078864244546934e-14);
@@ -3303,9 +3662,10 @@ TEST(EqmomOverlapTest, Step12Cell24457PassesFilmAndBirthStepDoubling)
     const EqmomExpandedMoments witness{
         {number, 61130274.811882138, 183459.45887683806, 715.9496986588922, 4.0482375977818776, 0., 0., 0., 0., 0.}};
     ASSERT_EQ(eqmom_unpack_moments(schema, number, moles, state.shape), witness);
-    CellSpeciesState stocks(*catalog);
+    ASSERT_EQ(invert_eqmom_moments(schema, witness).segments.front().status, EqmomInversionStatus::ThreeKernels);
+    CellSpeciesState stocks(catalog);
     stocks.dispersedPopulations = {{schema.population(), {moles.front()}}};
-    stocks.set_amount(*catalog, 7, Phase::Dissolved, dissolved);
+    stocks.set_amount(catalog, 7, Phase::Dissolved, dissolved);
 
     constexpr double birth_rate = 1127163807453175.2, birth_mass = 2.2765802001421209e-21;
     auto events = batch(schema, 2.4414062497341016e-08);
@@ -3317,31 +3677,8 @@ TEST(EqmomOverlapTest, Step12Cell24457PassesFilmAndBirthStepDoubling)
     // Reconstruct the frozen film from the witness sample equilibrium and donor masses.
     // The pressure and temperature reproduce the capillary law over both occupied mass ranges.
     events.film = EqmomImplicitFilm{7, 1.3627461292076972e-06,
-        eqmom_source_detail::FrozenMassFilmLaw(+[](double kg, std::uint32_t)
-            {
-                namespace Physics = BubbleGasPhysics;
-                constexpr double pressure = 101325., temperature = 332.5000583546333, tension = .07103630912850387;
-                constexpr double density = 1512.939678613845, viscosity = .0023873834597070028;
-                constexpr double diffusivity = 1.0008873067979198e-08, molar_mass = .002,
-                                 gas_constant = 8.31446261815324;
-                constexpr double pi = std::numbers::pi;
-                const double mol = kg / molar_mass;
-                const double rhs = mol * gas_constant * temperature / (4 * pi / 3);
-                const double upper = std::min(std::cbrt(rhs / pressure), std::sqrt(rhs / (2 * tension)));
-                const auto radius = Physics::solve_bubble_radius(
-                    mol, pressure, tension, gas_constant, temperature, .5 * upper, 2 * upper);
-                if (!radius.converged)
-                    throw std::runtime_error("Step 12 film capillary solve failed.");
-                const double r = radius.radius, gas_pressure = pressure + 2 * tension / r;
-                const double gas_density = gas_pressure * molar_mass / (gas_constant * temperature);
-                const auto slip =
-                    Physics::celata2007_bubble_rise_velocity(r, density, gas_density, viscosity, tension, 9.81);
-                if (!slip.converged)
-                    throw std::runtime_error("Step 12 film Celata solve failed.");
-                const auto transfer = Physics::bubble_mass_transfer(
-                    BubbleMassTransferMode::FengMichaelidesRigid, diffusivity, r, density, viscosity, slip.velocity);
-                return EqmomFilmValues{transfer.coefficient, 4 * pi * r * r, 1e-5 * gas_pressure};
-            })};
+        eqmom_source_detail::FrozenMassFilmLaw(
+            annular_step12_film, 332.5000583546333, .07103630912850387, 1512.939678613845, 1.0008873067979198e-08)};
 
     const EqmomSubstepControls controls{.relative_tolerance = .02,
         .absolute_moment_tolerance = 0.,
@@ -3352,9 +3689,9 @@ TEST(EqmomOverlapTest, Step12Cell24457PassesFilmAndBirthStepDoubling)
     ASSERT_TRUE(full.accepted()) << full.diagnostic;
 
     const auto dispersed_moles = [&](const CellSpeciesState& species)
-    { return species.amount(*catalog, 7, Phase::Dispersed, schema.population()); };
+    { return species.amount(catalog, 7, Phase::Dispersed, schema.population()); };
     const auto dissolved_moles = [&](const CellSpeciesState& species)
-    { return species.amount(*catalog, 7, Phase::Dissolved); };
+    { return species.amount(catalog, 7, Phase::Dissolved); };
     std::array phase_stocks{std::pair{moles.front(), dissolved}, std::pair{0., 0.}, std::pair{0., 0.}};
     const auto stage_events = [&](const CellSpeciesState& species, double start, double)
     {

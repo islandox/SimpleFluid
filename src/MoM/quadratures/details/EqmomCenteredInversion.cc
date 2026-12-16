@@ -3,6 +3,8 @@
 #include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
 #include "utils/CompensatedSum.hh"
 
+#include <boost/math/special_functions/beta.hpp>
+
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -312,16 +314,14 @@ template<std::size_t N> std::array<Value, N> operator-(const std::array<Value, N
     return result;
 }
 
-// Only the joint support determinant needs a quintic product.
-// Keep the deconvolution and the two-kernel solve in their original quartic storage.
-template<std::size_t N> std::array<Value, N> product(const Polynomial& a, const Polynomial& b)
+Polynomial operator*(const Polynomial& a, const Polynomial& b)
 {
-    std::array<Value, N> result{};
+    Polynomial result{};
     for (std::size_t k = 0; k < result.size(); ++k)
     {
         Sum nominal;
         Value enclosure;
-        for (std::size_t j = k >= b.size() ? k + 1 - b.size() : 0; j <= k && j < a.size(); ++j)
+        for (std::size_t j = 0; j <= k; ++j)
         {
             const auto term = a[j] * b[k - j];
             nominal += term.value;
@@ -332,11 +332,6 @@ template<std::size_t N> std::array<Value, N> product(const Polynomial& a, const 
             enclosure.arithmetic_error + std::abs(nominal.value() - enclosure.value));
     }
     return result;
-}
-
-Polynomial operator*(const Polynomial& a, const Polynomial& b)
-{
-    return product<std::tuple_size_v<Polynomial>>(a, b);
 }
 
 Primary deconvolve(const Centered& c, Value limit, bool beta)
@@ -575,16 +570,28 @@ Rank beta_joint_support(const Centered& c)
         c.mean * c.complement * y[2] + L * (asymmetry * y[3] - dx * y[4]));
 }
 
-double local_mean(const Centered& c, double z)
+double local_mean(const Centered& c, double z, bool complement = false)
 {
     auto sum = c.mean_parts;
     const double increment = c.scale * z;
     sum += increment;
     sum += std::fma(c.scale, z, -increment);
-    return std::scalbn(sum.value(), c.raw_exponent);
+    if (!complement)
+        return std::scalbn(sum.value(), c.raw_exponent);
+    Sum distance;
+    distance += 1;
+    for (double part : sum.components())
+        distance += -std::scalbn(part, c.raw_exponent);
+    return distance.value();
 }
 
-PrimaryFit jacobi(const Centered& c, double variance, double third, double width, bool beta)
+struct JacobiDistances
+{
+    double farthest = 0, clearance = 0;
+};
+
+PrimaryFit jacobi(
+    const Centered& c, double variance, double third, double width, bool beta, JacobiDistances* distances = nullptr)
 {
     if (!(variance > 0))
         return {};
@@ -612,15 +619,21 @@ PrimaryFit jacobi(const Centered& c, double variance, double third, double width
     };
     if (std::scalbn(x_low, -c.raw_exponent) < c.mean.value / 16)
         x_low = std::scalbn(endpoint_distance(c.mean_parts, c.scale, high), c.raw_exponent);
-    if (beta && 1 - x_high < c.complement.value / 16)
+    double upper = 1 - x_high;
+    if (beta && upper < c.complement.value / 16)
     {
         const auto [hi, lo] = c.mean_parts.components();
         Sum endpoint;
         endpoint += 1;
         endpoint += -std::scalbn(hi, c.raw_exponent);
         endpoint += -std::scalbn(lo, c.raw_exponent);
-        x_high = 1 - endpoint_distance(endpoint, -std::scalbn(c.scale, c.raw_exponent), low);
+        upper = endpoint_distance(endpoint, -std::scalbn(c.scale, c.raw_exponent), low);
+        x_high = 1 - upper;
     }
+    else if (distances && upper <= 1.5 * width)
+        upper = local_mean(c, high, true);
+    if (distances)
+        *distances = {std::abs(large), std::min(x_low, upper)};
     return {{x_low, x_high}, {high / (high - low), -low / (high - low)}, 2, width};
 }
 
@@ -676,34 +689,6 @@ template<std::size_t N> double first_nonpositive_width(const std::array<Value, N
     return 1;
 }
 
-// In the centered basis X-m = A + s*z and 1-m-X = B - t*z. Keep the
-// left endpoint in raw binary units and the right in local units. Dividing
-// both by the spread would overflow for a sufficiently small near-zero stock.
-double feasible_width_end(const Centered& c, const Primary& d, Value limit, Value local_limit, Value kappa)
-{
-    const Polynomial A{c.mean, -kappa * limit}, B{c.complement, -kappa * local_limit};
-    const Polynomial s{Value{c.scale}}, t{scale_binary(Value{c.scale}, c.raw_exponent)};
-    const auto& v = d[2];
-    const auto& third = d[3];
-    const auto& fourth = d[4];
-    // v, third and fourth have degrees 1, 2 and 3. The Hankel numerator
-    // has degree 4, while v*L and v*U have degree 3.
-    const auto hankel = v * (fourth - v * v) - third * third;
-    const auto lower = A * (A * v + s * third) - (s * v) * (s * v);
-    const auto upper = B * (B * v - t * third) - (t * v) * (t * v);
-
-    // In common units A*U+B*L = (A+B)*(A*B-v). The degree-seven
-    // cleared gap factors as (A+B)*v times the degree-five determinant
-    // of the (X-m)(1-m-X) localizer. Both removed factors stay positive.
-    const auto constant = A * B, linear = s * B - t * A, quadratic = s * t;
-    const auto h00 = constant - quadratic * v;
-    const auto h01 = linear * v - quadratic * third;
-    const auto h11 = constant * v + linear * third - quadratic * fourth;
-    const auto gap = product<6>(h00, h11) - product<6>(h01, h01);
-    return std::min({first_nonpositive_width(A), first_nonpositive_width(B), first_nonpositive_width(hankel),
-        first_nonpositive_width(lower), first_nonpositive_width(upper), first_nonpositive_width(gap)});
-}
-
 // Keep L/A or U/B in spread units. Squaring the distance to the
 // opposite cut can overflow for a narrow distribution near zero.
 // Reflection interchanges the sides and negates only the skew term.
@@ -748,8 +733,8 @@ PrimaryFit right_pinned(const Centered& c, const JacobiSide& side, double b1, do
     return {{1 - x[2], 1 - x[1], 1 - x[0]}, {w[2], w[1], w[0]}, 3, width};
 }
 
-PrimaryFit clamped_three_kernels(
-    const Centered& c, double mean, Value v, Value third, Value fourth, double width, double margin)
+PrimaryFit clamped_three_kernels(const Centered& c, double mean, Value v, Value third, Value fourth, double width,
+    double left_margin, double right_margin)
 {
     const auto hankel = v * (fourth - v * v) - third * third;
     if (v.sign() <= 0 || hankel.sign() <= 0)
@@ -757,8 +742,8 @@ PrimaryFit clamped_three_kernels(
     const auto b2 = hankel / (v * v);
     const auto skew = third / v;
     const Value scale{c.scale}, dx = scale_binary(scale, c.raw_exponent);
-    const JacobiSide left{(c.mean - scale_binary(Value{margin}, -c.raw_exponent)) / scale, skew, v};
-    const JacobiSide right{(c.complement - Value{margin}) / dx, -skew, v};
+    const JacobiSide left{(c.mean - scale_binary(Value{left_margin}, -c.raw_exponent)) / scale, skew, v};
+    const JacobiSide right{(c.complement - Value{right_margin}) / dx, -skew, v};
     if (!left.positive() || !right.positive())
         return {};
 
@@ -768,7 +753,7 @@ PrimaryFit clamped_three_kernels(
     const auto needs_pin = [&](const JacobiSide& side)
     {
         const double bound = b2.value / side.minor_over_distance.value;
-        return width > 0 ? bound > side.distance.value : bound >= side.distance.value;
+        return left_margin > 0 ? bound > side.distance.value : bound >= side.distance.value;
     };
     const bool pin_left = needs_pin(left);
     const bool pin_right = needs_pin(right);
@@ -779,11 +764,11 @@ PrimaryFit clamped_three_kernels(
     const auto& opposite = pin_left ? right : left;
     const auto pin = pin_left ? left_pinned : right_pinned;
     const auto bound = opposite.clearance(b2);
-    if (width > 0)
+    if (left_margin > 0)
     {
         if ((bound + side.clearance(b2)).sign() <= 0)
             return {};
-        return pin(c, side, v.value, b2.value, margin, width);
+        return pin(c, side, v.value, b2.value, pin_left ? left_margin : right_margin, width);
     }
 
     // Atomic limit. Tighten only the pinned end, starting halfway to
@@ -801,42 +786,269 @@ PrimaryFit clamped_three_kernels(
     return {};
 }
 
-EqmomSegmentInversion try_center_pinned(const EqmomPopulationSchema& schema, std::size_t r,
-    std::span<const double> input, const Centered& c, const Primary& d, Value limit, Value local_limit)
+double smoothstep(double t)
 {
-    // invert_positive has certified v and the Hankel determinant. The
-    // linear localizers test A, B, L and U, the joint one the diagonal gap.
+    if (t <= 0)
+        return 0;
+    if (t >= 1)
+        return 1;
+    return t * t * (3 - 2 * t);
+}
+
+constexpr double theta = .75;
+
+struct Margins
+{
+    double left, right;
+};
+
+// Work in spread units for both localizers. The eigenvalue nearest
+// each cut is the determinant of the shifted minor divided by the
+// farther eigenvalue. This also avoids subtracting the upper root from 1.
+Margins margins(const Centered& c, double v, double third)
+{
+    const double half = .5 * third / v;
+    const double radius = std::hypot(half, std::sqrt(v));
+    const double dx = std::scalbn(c.scale, c.raw_exponent);
+    const auto margin = [&](double endpoint, double skew)
+    {
+        const double distance = endpoint / dx;
+        const double minor = distance + 2 * skew - v / distance;
+        return theta * endpoint * (minor / (distance + skew + radius));
+    };
+    return {margin(local_mean(c, 0), half), margin(c.complement.value, -half)};
+}
+
+struct CompactPath
+{
+    const Centered& c;
+    const Primary& d;
+    double limit;
+
+    [[nodiscard]] PrimaryFit fit(double u) const
+    {
+        const auto v = c.y[2] * Value{1 - u}, third = evaluate(d[3], u);
+        const auto m = margins(c, v.value, third.value);
+        if (!(m.left > 0 && m.right > 0))
+            return {};
+        return clamped_three_kernels(c, local_mean(c, 0), v, third, evaluate(d[4], u), u * limit, m.left, m.right);
+    }
+
+    [[nodiscard]] double compact_width() const
+    {
+        const auto initial = fit(0);
+        if (!interior_shoulders(initial, 0))
+            return 0;
+
+        const auto& v = d[2];
+        const auto& third = d[3];
+        const auto hankel = v * (d[4] - v * v) - third * third;
+        const Polynomial s{Value{c.scale}}, t{scale_binary(Value{c.scale}, c.raw_exponent)};
+        const auto linear_exit = [&](Value cut)
+        {
+            const Polynomial A{c.mean, -scale_binary(cut, -c.raw_exponent)}, B{c.complement, -cut};
+            const auto lower = A * (A * v + s * third) - (s * v) * (s * v);
+            const auto upper = B * (B * v - t * third) - (t * v) * (t * v);
+            return std::min({first_nonpositive_width(A), first_nonpositive_width(B), first_nonpositive_width(lower),
+                first_nonpositive_width(upper)});
+        };
+        // Require both margins themselves to clear one width, including
+        // on the center branch. Testing the active shoulder alone can
+        // create a disappearing infeasible pocket at a diagonal clamp.
+        const double end =
+            std::min({.85, first_nonpositive_width(hankel), linear_exit(Value{}), linear_exit(Value{limit / theta})});
+
+        const double dx = t[0].value, mean = local_mean(c, 0);
+        const double left = mean / dx, right = c.complement.value / dx;
+        // Leave headroom even when the atomic shoulder already exceeds
+        // half the distance to the cut or fifteen standard deviations.
+        const auto cap = [&](double endpoint, double shoulder)
+        { return std::min(.5 * (endpoint + shoulder), std::max(15 * std::sqrt(c.y[2].value), 1.125 * shoulder)); };
+        const double left_cap = cap(left, (mean - initial.means[0]) / dx);
+        const double right_cap = cap(right, (initial.means[2] - mean) / dx);
+
+        // Enclose the moving margins, diagonal gap and both shoulder caps
+        // on a whole interval. An endpoint-only bisection can skip a dip.
+        // Search the nominal polynomials here. The selected rule must still
+        // pass the propagated input-error and published binary64 checks.
+        const auto inside = [&](double lo, double hi)
+        {
+            const double mid = std::midpoint(lo, hi);
+            const Value u{mid, std::max(mid - lo, hi - mid)};
+            const auto over = [&](const Polynomial& p)
+            {
+                Value result{p.back().value};
+                for (std::size_t i = p.size() - 1; i-- > 0;)
+                    result = result * u + Value{p[i].value};
+                return result;
+            };
+            const auto variance = over(v), skew = over(third) / variance;
+            const auto b2 = over(hankel) / (variance * variance);
+            const auto half = Value{.5} * skew;
+            const auto square = half * half + variance;
+            if (square.sign() <= 0)
+                return false;
+            const double root = std::sqrt(square.value);
+            const auto radius = rounded(root, square.error() / (root + std::sqrt(square.value - square.error())), 0);
+            const auto side = [&](double distance, Value shift)
+            {
+                const auto a = Value{(1 - theta) * distance} + Value{theta} * (radius - shift);
+                return JacobiSide{a, Value{2} * shift, variance};
+            };
+            const auto l = side(left, half), r = side(right, -half);
+            if (!l.positive() || !r.positive())
+                return false;
+            const auto lc = l.clearance(b2), rc = r.clearance(b2);
+            if ((lc + rc).sign() <= 0)
+                return false;
+
+            // The selected diagonal is clamp(0, -lc, rc). A tighter
+            // left cut requires its clearance to exceed max(0,-rc).
+            // A looser cut follows directly from the margin.
+            const auto admissible = [&](double distance, Value slope, const JacobiSide& pin, Value opposite)
+            {
+                if ((Value{distance} - pin.distance).sign() > 0)
+                    return true;
+                const JacobiSide bound{Value{distance}, slope, variance};
+                const auto clearance = bound.clearance(b2);
+                return bound.positive() && clearance.sign() > 0 && (clearance + opposite).sign() > 0;
+            };
+            return admissible(left_cap, skew, l, rc) && admissible(right_cap, -skew, r, lc);
+        };
+
+        int budget = 4096;
+        const auto first_exit = [&](auto& self, double lo, double hi) -> double
+        {
+            if (--budget < 0)
+                return lo;
+            if (inside(lo, hi))
+                return hi;
+            if (hi - lo <= 64 * roundoff * end)
+                return lo;
+            const double mid = std::midpoint(lo, hi);
+            const double safe = self(self, lo, mid);
+            return safe == mid ? self(self, mid, hi) : safe;
+        };
+        return first_exit(first_exit, 0., end);
+    }
+
+    [[nodiscard]] double tail_target(double floor, double compact, bool reflect) const
+    {
+        const auto initial = margins(c, c.y[2].value, c.y[3].value);
+        const double margin = reflect ? initial.right : initial.left;
+        const double mean = reflect ? c.complement.value : local_mean(c, 0);
+        const double fallback = std::clamp(.8 * margin / mean, floor, compact);
+        const auto tail = [&](double x, double width)
+        {
+            using namespace boost::math::policies;
+            using Binary64 = policy<promote_double<false>, overflow_error<ignore_error>, evaluation_error<ignore_error>,
+                domain_error<ignore_error>>;
+            return boost::math::ibeta(x / width, (1 - x) / width, .25 * margin, Binary64{});
+        };
+        const double reference = tail(mean, limit);
+        // Fade to the shape-based target before binary64 CDF underflow.
+        if (!(reference > 1e-290))
+            return fallback;
+        const auto probability = [&](double u)
+        {
+            const auto rule = fit(u);
+            if (rule.size != 3 || !(rule.width > 0))
+                return std::numeric_limits<double>::infinity();
+            Sum sum;
+            for (std::size_t j = 0; j < rule.size; ++j)
+            {
+                const double x = reflect ? 1 - rule.means[j] : rule.means[j];
+                sum += rule.fractions[j] * tail(x, rule.width);
+            }
+            return sum.value();
+        };
+        double lo = floor, hi = compact;
+        if (probability(hi) <= reference)
+            lo = hi;
+        else if (probability(lo) >= reference)
+            hi = lo;
+        for (int step = 0; step < 52 && lo < hi; ++step)
+        {
+            const double u = std::midpoint(lo, hi);
+            const double value = probability(u);
+            if (std::isnan(value))
+                return fallback;
+            (value < reference ? lo : hi) = u;
+        }
+        return std::lerp(fallback, std::midpoint(lo, hi), smoothstep((std::log10(reference) + 290) / 30));
+    }
+
+    [[nodiscard]] double anchored_width() const
+    {
+        const double compact = compact_width();
+        const double floor = .001 * compact;
+        if (!(floor * limit > 0))
+            return {};
+        // Exchange the two tail objectives smoothly near the midpoint.
+        const double right = smoothstep((local_mean(c, 0) - .45) / .1);
+        const double target = (right < 1 ? (1 - right) * tail_target(floor, compact, false) : 0) +
+                              (right > 0 ? right * tail_target(floor, compact, true) : 0);
+        const double cap = .85 * compact;
+        return std::max(floor, .5 * (target + cap - std::hypot(target - cap, .03)));
+    }
+};
+
+EqmomSegmentInversion try_center_pinned(const EqmomPopulationSchema& schema, std::size_t r,
+    std::span<const double> input, const Centered& c, const Primary& d, double limit)
+{
     if (primary_support(c, c.y[2], c.y[3], true) != Rank::Positive || beta_joint_support(c) != Rank::Positive)
         return reject(NoAdmissibleWidth);
 
-    const double mean = input[1] / input[0];
-    for (const double kappa : {2., 1.05})
+    // The search follows the nominal moment path. Input rounding cells
+    // differ after reflection and must not move the target. Reapply their
+    // full propagated bounds at the selected width before publication.
+    auto nominal = c;
+    nominal.mean = {c.mean.value};
+    nominal.complement = {c.complement.value};
+    nominal.y[2] = {c.y[2].value};
+    auto polynomials = d;
+    for (auto& row : polynomials)
+        for (auto& term : row)
+            term = {term.value};
+    const double u = CompactPath{nominal, polynomials, limit}.anchored_width();
+    const auto fit = CompactPath{c, d, limit}.fit(u);
+    if (fit.width > 0 && interior_shoulders(fit, fit.width))
     {
-        const double u = .5 * feasible_width_end(c, d, limit, local_limit, Value{kappa});
-        const double width = u * local_limit.value;
-        if (!(width > 0))
-            continue;
-        const auto fit = clamped_three_kernels(
-            c, mean, c.y[2] * Value{1 - u}, evaluate(d[3], u), evaluate(d[4], u), width, kappa * width);
-        if (interior_shoulders(fit, width))
-        {
-            const auto candidate = certify_centered(schema, r, input, fit, ThreeKernels);
-            if (candidate.valid())
-                return candidate;
-        }
+        const auto candidate = certify_centered(schema, r, input, fit, ThreeKernels);
+        if (candidate.valid())
+            return candidate;
     }
-    const auto atomic = clamped_three_kernels(c, mean, c.y[2], c.y[3], c.y[4], 0, 0);
+    const auto atomic = clamped_three_kernels(c, input[1] / input[0], c.y[2], c.y[3], c.y[4], 0, 0, 0);
     return interior_shoulders(atomic, 0) ? certify_centered(schema, r, input, atomic, ThreeKernels)
                                          : reject(NoAdmissibleWidth);
 }
 
-bool has_phantom_node(const EqmomSegmentInversion& result, double mean, double spread)
+double blend_weight(const EqmomSegmentInversion& result, JacobiDistances distances, double spread)
 {
     const auto& a = result.components[0];
     const auto& b = result.components[1];
     const double ratio = std::min(a.weight, b.weight) / std::max(a.weight, b.weight);
-    const double distance = std::max(std::abs(a.local_mean - mean), std::abs(b.local_mean - mean));
-    return ratio / (1 + ratio) < 1e-6 && distance > 20 * spread;
+    const double distance = distances.farthest / spread;
+    const double eta = distances.clearance / a.width;
+    const double edge = smoothstep((1.5 - eta) / .45);
+    if (distance <= 15 || ratio >= 1e-5 / (1 - 1e-5))
+        return edge;
+    const double fraction = ratio / (1 + ratio);
+    const double phantom =
+        (fraction <= 1e-6 ? 1 : smoothstep(-5 - std::log10(fraction))) * smoothstep((distance - 15) / 10);
+    return 1 - (1 - phantom) * (1 - edge);
+}
+
+PrimaryFit blend(const EqmomSegmentInversion& two, const EqmomSegmentInversion& three, double chi, double count)
+{
+    PrimaryFit fit{{}, {}, 5, two.components[0].width, three.components[0].width};
+    for (std::size_t i = 0; i < fit.size; ++i)
+    {
+        const auto& component = i < 2 ? two.components[i] : three.components[i - 2];
+        fit.means[i] = component.local_mean;
+        fit.fractions[i] = (i < 2 ? 1 - chi : chi) * (component.weight / count);
+    }
+    return fit;
 }
 
 EqmomSegmentInversion invert_positive(
@@ -934,6 +1146,9 @@ EqmomSegmentInversion invert_positive(
     if (hankel != Rank::Positive || lower != Rank::Positive || y[4].sign() <= 0)
         return reject(IllConditioned);
 
+    const bool extended = supports_center_pinned_beta(schema.segments()[r], schema.closure_versions().inversion);
+    JacobiDistances distances;
+    bool saturated_boundary = false;
     const auto solve_width = [&](const Polynomial& d2, const Polynomial& d3, const Polynomial& d4,
                                  bool from_variance_limit) -> EqmomSegmentInversion
     {
@@ -943,7 +1158,7 @@ EqmomSegmentInversion invert_positive(
         const auto slope = derivative(closure);
         const auto roots = isolate(closure, 4);
         auto accepted = reject(NoAdmissibleWidth);
-        bool unresolved = false;
+        bool unresolved = false, touches_cut = false;
         int budget = 1024;
         double left = 0;
         for (std::size_t i = 0; i < roots.size; ++i)
@@ -963,13 +1178,29 @@ EqmomSegmentInversion invert_positive(
             const auto support = primary_support(c, variance, third, beta);
             if (support == Rank::Excluded)
                 continue;
+            if (extended && support == Rank::Boundary && variance.sign() > 0 && !touches_cut)
+            {
+                // A root bracket can straddle the cut itself. Only route
+                // it to the saturated edge if the whole bracket excludes
+                // support even one width inside both cuts. Never publish
+                // this uncertain two-node fit or ignore competing roots.
+                const Value minimum{from_variance_limit ? 1 - interval->hi : interval->lo};
+                const auto left = linear_localizer(c.mean - minimum * limit, L, variance, third);
+                const auto right = linear_localizer(
+                    c.complement - minimum * local_limit, scale_binary(-L, c.raw_exponent), variance, third);
+                if (left == Rank::Excluded || right == Rank::Excluded)
+                {
+                    touches_cut = true;
+                    continue;
+                }
+            }
             if (support != Rank::Positive || variance.sign() <= 0)
             {
                 unresolved = true;
                 continue;
             }
             const double width = (from_variance_limit ? 1 - u : u) * local_limit.value;
-            const auto fit = jacobi(c, variance.value, third.value, width, beta);
+            const auto fit = jacobi(c, variance.value, third.value, width, beta, extended ? &distances : nullptr);
             if (!fit.size || !(fit.width > 0))
             {
                 unresolved = true;
@@ -986,14 +1217,15 @@ EqmomSegmentInversion invert_positive(
             accepted = candidate;
         }
         unresolved |= !excludes_roots(closure, slope, {left, 1}, evaluate(closure, left).sign(), budget);
-        return unresolved ? reject(IllConditioned) : accepted;
+        saturated_boundary = touches_cut && !unresolved && !accepted.valid();
+        return unresolved || touches_cut ? reject(IllConditioned) : accepted;
     };
 
     // In v = 1 - u the primary variance is exactly y2*v. Form the closure
     // in this basis before multiplying its factors. Evaluating the expanded
     // closure in u near 1 loses that small factor and obscures resolved roots.
     auto result = solve_width(primary[2], primary[3], primary[4], false);
-    if (result.status == IllConditioned && beta &&
+    if (result.status == IllConditioned && !saturated_boundary && beta &&
         schema.segments()[r].coordinate == EqmomCoordinateKind::CubeRootPhysicalMass)
         result = solve_width(Polynomial{Value{}, y[2]}, complement_width(primary[3], third_at_one),
             complement_width(primary[4], fourth_at_one), true);
@@ -1006,18 +1238,14 @@ EqmomSegmentInversion invert_positive(
         if (candidate.valid())
             return candidate;
     }
-    if (supports_center_pinned_beta(schema.segments()[r], schema.closure_versions().inversion))
+    if (extended && (result.status == TwoKernels || result.status == NoAdmissibleWidth || saturated_boundary))
     {
-        const bool phantom =
-            result.status == TwoKernels &&
-            has_phantom_node(result, input[1] / input[0], std::scalbn(c.scale * std::sqrt(y[2].value), c.raw_exponent));
-        if (phantom || result.status == NoAdmissibleWidth)
+        const double chi = result.status == TwoKernels ? blend_weight(result, distances, std::sqrt(y[2].value)) : 1.;
+        if (chi > 0)
         {
-            const auto candidate = try_center_pinned(schema, r, input, c, primary, limit, local_limit);
-            if (candidate.valid() &&
-                (!phantom || candidate.components[2].local_mean - candidate.components[0].local_mean <
-                                 result.components[1].local_mean - result.components[0].local_mean))
-                return candidate;
+            const auto three = try_center_pinned(schema, r, input, c, primary, local_limit.value);
+            if (three.valid())
+                return chi == 1 ? three : certificate(blend(result, three, chi, input[0]), BlendedKernels);
         }
     }
     return result;
