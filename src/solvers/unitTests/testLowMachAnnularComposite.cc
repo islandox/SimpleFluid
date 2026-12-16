@@ -978,6 +978,8 @@ struct SplitColumn : CompositeVessel
     }
 };
 
+void check_portable_reexport(std::span<const std::byte> saved, std::span<const std::byte> reexported);
+
 TEST_F(LowMachAnnularComposite, TiledInterfaceDebitsTheLowerCellOnceAndRestoresEverySweep)
 {
     constexpr double dt = 1. / 1024.;
@@ -1055,7 +1057,9 @@ TEST_F(LowMachAnnularComposite, TiledInterfaceDebitsTheLowerCellOnceAndRestoresE
     EXPECT_EQ(grid.geometry->axial_edges().back(), level);
     const SplitColumn fresh;
     VentedGas resumed(fresh, false);
-    resumed.controller->restore_coupled_restart(gas.controller->serialize_coupled_restart());
+    const auto saved = gas.controller->serialize_coupled_restart();
+    resumed.controller->restore_coupled_restart(saved);
+    check_portable_reexport(saved, resumed.controller->serialize_coupled_restart());
     EXPECT_EQ(fresh.geometry->axial_edges(), grid.geometry->axial_edges());
     for (const auto face : gas.flow->volume_flux().owned_face_ids())
         EXPECT_EQ(resumed.flow->volume_flux().owned_value(face), gas.flow->volume_flux().owned_value(face));
@@ -1313,7 +1317,10 @@ TEST_F(LowMachAnnularComposite, IntactFilmAndEscapeMatchOffAcrossTiledMovingInte
         else
             EXPECT_EQ(canonical_v14_body(image), canonical_v14_body(first));
         if (threaded)
+        {
             controller.restore_coupled_restart(first);
+            check_portable_reexport(first, controller.serialize_coupled_restart());
+        }
         (void) controller.advance(film_dt);
         const auto continued = canonical_v14_body(controller.serialize_coupled_restart());
         if (second.empty())
@@ -1583,6 +1590,33 @@ FrameOffsets moving_offsets(const coupled_restart_test::Envelope& view)
     r.expect_word(0, "Unexpected active motion trial in the archive.");
     r.expect_word(1, "Missing QBMM publication.");
     return {geometry, old_volumes, sweeps, offset()};
+}
+
+void check_portable_reexport(std::span<const std::byte> saved, std::span<const std::byte> reexported)
+{
+    namespace wire = coupled_restart_io;
+    const auto frame = coupled_restart_test::decode_envelope(saved);
+    const auto origin = moving_offsets(frame).origin;
+    wire::Reader history(frame.body.subspan(origin));
+    history.expect_word(static_cast<std::uint64_t>(Flow::QbmmStateOrigin::Corrector), "Expected a corrector.");
+    const auto availability = history.word();
+    ASSERT_FALSE(history.flag());
+
+    // Portable restore records the source generation for the first time. Predict that extra
+    // word and the new origin explicitly, then require all other portable bytes to agree.
+    const auto generation = wire::Reader(frame.solver.subspan(5 * wire::word_size)).word();
+    wire::Writer publication, length;
+    publication.word(static_cast<std::uint64_t>(Flow::QbmmStateOrigin::PortableRestart));
+    publication.word(availability);
+    publication.flag(true);
+    publication.word(generation);
+    length.word(frame.solver.size() + wire::word_size);
+    auto expected = canonical_v14_body(saved);
+    const auto size_offset = (frame.solver.data() - frame.body.data()) - wire::word_size;
+    std::ranges::copy(length.bytes, expected.begin() + size_offset);
+    expected.insert(expected.begin() + origin, wire::word_size, std::byte{});
+    std::ranges::copy(publication.bytes, expected.begin() + origin);
+    EXPECT_EQ(canonical_v14_body(reexported), expected);
 }
 
 TEST_F(LowMachAnnularComposite, MovingV14ContinuationMatchesUninterrupted)
