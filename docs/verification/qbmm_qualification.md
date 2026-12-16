@@ -114,6 +114,16 @@ and linear shear, plus expansion, contraction and rollback on annular
 caps. Include `LowMachAnnularWallIntegration_{2,4}procs` for the larger
 wall fixture.
 
+`LowMachAnnularComposite.IntactFilmAndEscapeMatchOffAcrossTiledMovingInterface`
+and `LowMachIntactComposite_{2,4}procs` combine two overlapping cubic
+segments, Laplace pressure, Celata sample slip, film exchange on every
+owner, viscous walls and Fourier heat across a moving coarse-to-fine
+interface. Check the ten transported moments, signed gas energy, material
+and momentum balances, opposite signs of net heat in the two upper cells
+and a single receiver credit. Compare directional packets and canonical
+v14 continuations across execution modes. Inject a detached event failure
+and a late receiver refusal while retaining the first valid preview.
+
 These are manufactured checks of the discretization and transactions.
 The material and film parameters do not establish physical validity for
 an application.
