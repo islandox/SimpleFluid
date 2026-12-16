@@ -12,8 +12,10 @@ namespace SimpleFluid::Reacting
 {
 using MixtureFaceGlobalId = DefaultTpetraTypes::global_ordinal_type;
 /** Actual post-chemistry physical phase evaluated at the current thermal guess.
- * phase_volume is m/rho(T,p,x); advected_material_volume is never a denominator.
- * An absent phase has zero volume/concentrations; its EOS and h laws are not called.
+ * absolute_pressure is the carrier pressure. A capillary family sums the individual
+ * gas volumes at their internal pressures. Other phases use m/rho(T,p,x).
+ * Density is mass per physical phase volume. The advected work volume is never a denominator.
+ * An absent phase has zero volume and concentrations. Its EOS and enthalpy laws are skipped.
  */
 struct MixtureFacePhaseSample
 {

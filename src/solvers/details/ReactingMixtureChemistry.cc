@@ -168,7 +168,7 @@ void SourceEngine::prepare_chemistry_cell(
     ReactionEnvironment environment{transport.accepted_time, temperature, liquid.absolute_pressure, liquid_volume,
         transport.new_control_volumes.at(c), ReactionVolumeClosure::ThermodynamicPredictor};
     environment.location = source_location(context, c);
-    if (pool || capillary)
+    if (pool || capillary || sectional)
     {
         Sum gas_volume;
         for (size_t p = 0; p < np; ++p)

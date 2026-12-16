@@ -167,6 +167,15 @@ The next outer evaluation recomputes the full packet and must meet the
 same energy, temperature and signed gross-event gates. Prescribed species
 diffusion contacts remain separate from the molecular heat law.
 
+For a sectional family with active surface tension, the face sample
+retains the carrier pressure and reports the sum of physical bubble
+volumes and the family mass divided by that volume. The equilibrium
+Fourier predictor uses the fixed-carrier-pressure derivative of
+$U_g+p_l V_g$ computed over the transported moments. This includes the
+temperature derivative of surface tension, even for a liquid contact.
+Each occupied family constrains the common temperature to its EOS and
+surface-tension intervals. Unpaired diffusion of sectional gas is excluded.
+
 ## Physical Wall Momentum
 
 `Options::wall_momentum` selects the default `LegacyInviscidSlip` or
@@ -200,8 +209,9 @@ accepted height satisfies EOS occupancy, continuity, and the vessel model's
 level closure.
 
 The carrier follows the swept cap. `MovingFreeSurfaceCap` imposes that
-normal velocity with zero tangential viscous traction. Capillary-free explicit
-sectional families can carry bubbles outward through the cap. The flow
+normal velocity with zero tangential viscous traction. Explicit sectional
+families can carry bubbles outward through the cap. Active surface tension
+requires the [intact outlet](low_mach_vented_surface_escape.md#intact-bubbles-with-internal-laplace-pressure). The flow
 accounts for escaped internal energy and physical momentum in its open-domain
 budgets. The controller credits the vent receiver on commit, and an
 in-memory checkpoint captures the receiver with the accepted flow and
@@ -253,6 +263,13 @@ The phase moles, internal energy, and number remain authoritative. Each bound
 cell adds one compact shape and derived drift momentum. `Options::eqmom_model`
 selects implicit, kinetic, or linear SSPRK2 transport. Native momentum and
 pressure consume the same material packets that updated the phase stocks.
+
+In a sectional run, `ReactionEnvironment::gasVolume` sums all occupied
+gas phases in cubic metres at the current thermal guess. Sectional
+families use the transported count, compact shape and moles at the
+individual internal pressures. Rates and heating specified per gas
+volume therefore respond to both bubble escape and the Laplace shift.
+The transported work volume remains the reference for pressure work.
 
 `ReactingMixtureOptions::eqmom_population` evaluates constructive events
 during each source corrector. Pressure probes use the retained individual

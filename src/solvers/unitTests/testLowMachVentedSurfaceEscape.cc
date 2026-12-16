@@ -573,6 +573,44 @@ TEST_F(LowMachVentedSurfaceEscape, IntactKineticEscapeCarriesLaplaceVolumeSigned
     EXPECT_EQ(v.flow->state().time, 0.);
 }
 
+TEST_F(LowMachVentedSurfaceEscape, IntactGasVolumeHeatingUsesRetainedBubblesAtTheRateTemperature)
+{
+    constexpr double power_per_m3 = 8.;
+    Vessel v({0., 1.}, {0., 1.}, false, {.capillary = true, .scheme = Scheme::KineticEuler});
+    seed_intact(v);
+    v.initialize();
+    const auto before = inventory(v, v.flow->state());
+    auto controls = v.reacting(intact_surface(v));
+    controls.source_identity = "uniform heating per gas volume";
+    int evaluations = 0;
+    double last_volume = 0.;
+    controls.source = [&](const CoupledReactionContext& context, double)
+    {
+        ++evaluations;
+        const auto& phase = context.thermodynamic_trial.phases[vapor];
+        const auto& environment = context.reaction.environment;
+        const auto small = bubble_point(mean_masses[0], phase.temperature, phase.absolute_pressure);
+        const auto large = bubble_point(mean_masses[1], phase.temperature, phase.absolute_pressure);
+        const double retained = bubble_counts[0] * (1. - speed * dt);
+        last_volume = retained * small.volume + bubble_counts[1] * large.volume;
+        near(environment.gasVolume.value(), last_volume, last_volume, 2.e-11);
+        near(phase.internal_energy, retained * small.energy + bubble_counts[1] * large.energy,
+            seeded_kg * cv * phase.temperature, 2.e-11);
+        ReactionSourceInput input;
+        input.heat.rate = VolumetricHeatRate{power_per_m3, SourceVolumeBasis::GasVolume};
+        return input;
+    };
+    Coupler coupler(v.flow, controls);
+    const auto trial = coupler.preview(dt);
+    const auto& d = trial.diagnostics();
+    EXPECT_GT(total(*v.mesh, evaluations), 1);
+    const double heat = power_per_m3 * dt * total(*v.mesh, last_volume);
+    near(d.external_heat, heat, heat, 2.e-11);
+    EXPECT_GT(heat, 0.);
+    check_surface(v, trial);
+    check_open_budget(before, inventory(v, trial.state()), d, &d.flow.eqmom_escape.at(vapor).value());
+}
+
 TEST_F(LowMachVentedSurfaceEscape, IntactOutletRequiresExplicitAndUniformSelection)
 {
     Vessel v({0., 1.}, {0., 1.}, false, {.capillary = true, .scheme = Scheme::KineticEuler});

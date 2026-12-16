@@ -9,6 +9,7 @@
 #include "solvers/details/LowMachFaceSourceComposition.hh"
 #include "solvers/details/LowMachFaceTransportAdapter.hh"
 #include "solvers/details/LowMachFourierThermal.hh"
+#include "solvers/unitTests/LowMachEqmomNativeFixtures.hh"
 #include "utils/testing_environment.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
@@ -1070,6 +1071,125 @@ TEST(LowMachFaceTransportTest, FourierCapacityUsesOrderedDonorsAndFixedPressureP
                 EXPECT_EQ(intervals.front().face_stage(), 1U);
         }
         EXPECT_EQ(f.sum(local_heat), 0);
+    }
+}
+
+TEST(LowMachFaceTransportTest, SectionalFourierUsesLaplaceVolumesAndFixedCarrierPressureCapacity)
+{
+    namespace N = R::native_eqmom_test;
+    constexpr auto gas = N::bubble_phase;
+    constexpr double pressure = N::initial_pressure, gas_mass = .375, liquid_mass = .75;
+    const auto sigma = [](double t) { return .125 - .0625 * (t - 2.); };
+    // Two distinct masses in separate segments, with unit molar mass and gas constant.
+    // Independently bisect (4 pi/3) r^2 (p_l r + 2 sigma(T)) = m T for each sphere.
+    const auto volume = [&](double t)
+    { return .25 * N::sphere_volume(.5, t, pressure, sigma(t)) + .125 * N::sphere_volume(2., t, pressure, sigma(t)); };
+    N::Problem p(
+        N::grid({0., 1., 2.}), [](Flow::Vector) { return N::Seed{{{.25, .5}, {.125, 2.}}, {}, {}, .5, .25}; },
+        N::Scheme::NativeImplicit, false, true);
+    const auto& catalog = *p.catalog;
+    // The carrier pressure of 8 Pa cannot be passed directly to this EOS. Both bubble pressures exceed 8.25 Pa.
+    const auto sectional = R::make_ideal_gas_mixture(p.catalog,
+        std::vector<R::IdealGasCaloricSpecies>(3, {N::heat_capacity, 2., N::reference_energy}), {1., 4., 8.25, 128.},
+        R::EnergyConvention::IncludesFormationEnergy, 1.);
+    p.options.eqmom_surface_tension_laws[gas] = std::make_shared<const R::SurfaceTensionLaw>("linear sectional tension",
+        1, 1.5, 3., false, [sigma](double t) { return R::SurfaceTensionPoint{sigma(t), -.0625}; });
+    using Phase = R::SpeciesPhase;
+    const F::PhaseBindings bindings{{{Phase::Liquid, {}}, {Phase::Dissolved, {}}, {Phase::Liquid, {}}},
+        std::vector<R::DiffusionCompartment>(3, {Phase::Dispersed, N::family_name}), {}};
+    Flow::TransportSnapshot transport;
+    transport.schema_fingerprint = catalog.fingerprint();
+    transport.old_geometry_epoch = transport.new_geometry_epoch = p.mesh->geometry_epoch();
+    transport.time_step = N::dt;
+    transport.stage = {"sectional Fourier contact", 1, 1, 0};
+    std::vector<R::CellSpeciesState> donors;
+    for (std::size_t c = 0; c < p.initial.cells.size(); ++c)
+    {
+        auto& cell = p.initial.cells[c];
+        const double t = p.mesh->cell_centroid(static_cast<LO>(c)).z < 1. ? 2. : 2.25;
+        const double carrier = (1. - liquid_mass / N::liquid_density - volume(t)) * pressure / t;
+        cell.phases[gas].thermodynamics = sectional;
+        cell.phases[N::carrier_phase].moles[2] = carrier;
+        auto& donor = donors.emplace_back(catalog);
+        donor.set_amount(catalog, 1, Phase::Liquid, .5);
+        donor.set_amount(catalog, N::dissolved_species, Phase::Dissolved, .25);
+        donor.dispersedPopulations.push_back({N::family_name, cell.phases[gas].moles});
+        transport.old_control_volumes.push_back(1.);
+        transport.new_control_volumes.push_back(1.);
+        auto& inventory = transport.cells.emplace_back();
+        const std::array mass{liquid_mass, gas_mass, carrier};
+        for (std::size_t a = 0; a < cell.phases.size(); ++a)
+        {
+            auto& phase = cell.phases[a];
+            phase.temperature = t;
+            phase.internal_energy = mass[a] * (N::reference_energy + N::heat_capacity * (t - 2.));
+            inventory.phases.push_back(
+                {phase.moles, phase.internal_energy, 99., cell.phase_numbers[a], {}, cell.eqmom_shape[a]});
+        }
+        // The lagged thermal guess has no current shape, count or gas inventory.
+        cell.phases[gas].moles[1] *= 2.;
+        cell.phase_numbers[gas].reset();
+        cell.eqmom_shape[gas].reset();
+    }
+    EXPECT_EQ(N::sum(*p.mesh, int(donors.empty())), std::max(0, N::ranks() - 2));
+    for (const auto selected : {gas, N::liquid_phase})
+    {
+        SCOPED_TRACE(selected);
+        int calls = 0;
+        const auto contact = [&](const F::FaceContext& face)
+        {
+            ++calls;
+            if (selected == gas)
+                for (const auto* side : {&face.owner, &face.neighbor})
+                {
+                    const double v = volume(side->temperature);
+                    EXPECT_EQ(side->absolute_pressure, pressure);
+                    EXPECT_NEAR(side->phase_volume, v, 2e-9 * v);
+                    EXPECT_NEAR(side->density, gas_mass / v, 2e-9 * gas_mass / v);
+                }
+            return 2.;
+        };
+        const F::Options options{"sectional contact", 1, catalog.fingerprint(), selected, {},
+            F::FourierLaw{"fixed conductance", 1, catalog.fingerprint(), contact}};
+        F::LowMachFaceTransportAdapter adapter(p.mesh, p.catalog, options, bindings, R::PhaseThermalMode::Equilibrium,
+            F::FaceTopology::NonPeriodic, false, &p.options);
+        const Flow::SourceStageContext context{transport, p.initial, *p.mesh};
+        const auto receipt = adapter.preview(context, donors);
+        EXPECT_EQ(N::sum(*p.mesh, calls), 1);
+        EXPECT_TRUE(receipt.fourier_thermal);
+        if (receipt.fourier_thermal)
+        {
+            const auto& rows = *receipt.fourier_thermal;
+            EXPECT_EQ(rows.size(), donors.size());
+            for (std::size_t c = 0; c < std::min(rows.size(), donors.size()); ++c)
+            {
+                const auto& cell = p.initial.cells[c];
+                const double t = cell.phases[gas].temperature;
+                const double carrier = cell.phases[N::carrier_phase].moles[2];
+                const auto enthalpy = [&](double temperature)
+                {
+                    const double u = (liquid_mass + gas_mass + carrier) *
+                                     (N::reference_energy + N::heat_capacity * (temperature - 2.));
+                    return u + pressure * (liquid_mass / N::liquid_density + volume(temperature)) +
+                           carrier * temperature;
+                };
+                const double h = 1e-5 * t;
+                const double expected = (enthalpy(t + h) - enthalpy(t - h)) / (2. * h);
+                EXPECT_NEAR(rows[c].capacity, expected, 2e-8 * expected);
+                EXPECT_EQ(rows[c].temperature, t);
+                EXPECT_EQ(rows[c].minimum_temperature, 1.5);
+                EXPECT_EQ(rows[c].maximum_temperature, 3.);
+                const auto& packets = receipt.cells[c].fourier_energy;
+                EXPECT_EQ(packets.size(), 1u);
+                for (double packet : packets)
+                    EXPECT_EQ(packet, t == 2. ? .0625 : -.0625); // dt * 2 W/K * 0.25 K.
+            }
+        }
+        auto inconsistent = donors;
+        for (std::size_t c = 0; c < inconsistent.size(); ++c)
+            if (p.mesh->cell_centroid(static_cast<LO>(c)).z > 1.)
+                inconsistent[c].dispersedPopulations.front().amounts[1] *= .5;
+        EXPECT_THROW((void) adapter.preview(context, inconsistent), std::exception);
     }
 }
 

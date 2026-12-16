@@ -195,15 +195,40 @@ LowMachFaceTransportAdapter::LowMachFaceTransportAdapter(std::shared_ptr<const M
     collective_detail::collective_local_validation(*mesh_, "Face adapter capillary binding",
         [&]
         {
-            if (!capillary_options || !qbmm_detail::active_capillarity(*capillary_options))
+            if (!capillary_options)
                 return;
-            require(capillary_options->qbmm_families.size() == compartments_.size(),
-                "Face capillary binding must follow physical phase order.");
+            const auto np = compartments_.size();
+            const auto& sectional = capillary_options->eqmom_families;
+            const auto& sectional_laws = capillary_options->eqmom_surface_tension_laws;
+            const bool discrete = qbmm_detail::active_capillarity(*capillary_options);
+            require((!discrete || capillary_options->qbmm_families.size() == np) &&
+                        (sectional.empty() || sectional.size() == np) &&
+                        (sectional_laws.empty() || (!sectional.empty() && sectional_laws.size() == np)),
+                "Face capillary bindings must follow physical phase order.");
+            if (!discrete && sectional.empty())
+                return;
+            capillary_energy_basis_ = capillary_options->qbmm_capillary_energy_basis;
+            sectional_branch_ = capillary_options->eqmom_model.capillary_branch;
+            sectional_domain_ = capillary_options->eqmom_model.capillary_domain;
             capillary_.resize(compartments_.size());
-            for (std::size_t a = 0; a < capillary_.size(); ++a)
+            for (std::size_t a = 0; a < np; ++a)
+            {
+                auto& binding = capillary_[a];
+                if (!sectional.empty())
+                    binding.sectional = sectional[a];
+                if (!sectional_laws.empty())
+                {
+                    binding.law = sectional_laws[a];
+                    require(!binding.law || binding.sectional, "A sectional face tension needs its population schema.");
+                }
                 if (qbmm_detail::active_capillary_family(*capillary_options, a))
-                    capillary_[a] = {
-                        capillary_options->qbmm_families[a], capillary_options->qbmm_surface_tension_laws[a]};
+                {
+                    require(!binding.sectional, "A face phase cannot have both discrete and sectional populations.");
+                    binding.discrete = capillary_options->qbmm_families[a];
+                    require(bool(binding.discrete), "A discrete face tension needs its population schema.");
+                    binding.law = capillary_options->qbmm_surface_tension_laws[a];
+                }
+            }
         });
     std::string signature;
     std::size_t local_seam_faces = 0, expected_seam_faces = 0;
@@ -240,6 +265,36 @@ LowMachFaceTransportAdapter::LowMachFaceTransportAdapter(std::shared_ptr<const M
             for (size_t p = 0; p < compartments_.size(); ++p)
                 if (compartments_[p].empty())
                     text << ":passive:" << p;
+            for (std::size_t p = 0; p < capillary_.size(); ++p)
+                if (const auto& binding = capillary_[p]; binding.sectional)
+                {
+                    const auto& family = *binding.sectional;
+                    const auto matches_family = [&](const auto& role)
+                    { return role.phase == SpeciesPhase::Dispersed && role.population == family.population(); };
+                    require(family.catalog_fingerprint() == catalog_->fingerprint() && compartments_[p].size() == ns &&
+                                std::ranges::all_of(compartments_[p], matches_family) &&
+                                (!thermal_mode_ || *thermal_mode_ == PhaseThermalMode::Equilibrium),
+                        "A sectional face phase requires its matching dispersed population and equilibrium "
+                        "temperature.");
+                    require(!options_.diffusion || p != options_.physical_phase,
+                        "Unpaired face diffusion cannot change sectional EQMOM material.");
+                    text << ":sectional:" << p << ':' << family.fingerprint() << ':' << bool(binding.law) << ':'
+                         << static_cast<int>(capillary_energy_basis_) << ':'
+                         << sectional_domain_.small_size_continuation_certified << ':'
+                         << sectional_domain_.unbounded_tail_certified << ':'
+                         << bool(sectional_branch_.internal_pressure_interval) << ':'
+                         << bool(sectional_branch_.pressure_seed_pa) << std::hexfloat;
+                    if (const auto& range = sectional_branch_.internal_pressure_interval)
+                        text << ':' << range->lower << ':' << range->upper;
+                    if (const auto& seed = sectional_branch_.pressure_seed_pa)
+                        text << ':' << *seed;
+                    text << std::defaultfloat;
+                    if (binding.law)
+                    {
+                        const auto law = surface_tension_law_signature(*binding.law);
+                        text << ':' << law.size() << ':' << law;
+                    }
+                }
             text << ':' << bool(options_.diffusion) << ':' << bool(options_.fourier);
             if (options_.diffusion)
             {
@@ -426,9 +481,15 @@ struct LowMachFaceTransportAdapter::Preview
     void validate_cell_inventory(const CellSpeciesState& state) const;
     void pack_cell_sample(std::size_t c);
 
+    struct CapillarySample
+    {
+        double volume, mass, enthalpy_temperature;
+    };
     bool active_capillary(std::size_t phase) const;
-    QbmmCapillaryFamilyState capillary_sample(
-        const Flow::CellState& cell, std::size_t phase, std::span<const double> amounts) const;
+    const SurfaceTensionLaw* surface_tension(std::size_t phase) const;
+    void validate_sectional_stock(std::size_t c, std::size_t phase, std::span<const double> amounts) const;
+    CapillarySample capillary_sample(
+        std::size_t cell, std::size_t phase, std::span<const double> amounts, double temperature) const;
     std::pair<SideSample, double> sample_side(LO cell) const;
     void evaluate_owned_faces();
     void pack_diffusion(LO row, const FaceContext& law, const DiffusionLaw& diffusion);
@@ -569,6 +630,7 @@ void LowMachFaceTransportAdapter::Preview::pack_cell_sample(std::size_t c)
         append_product(mass, amounts[s], catalog.species()[s].molarMass);
         owned_samples->replaceLocalValue(row, s, amounts[s]);
     }
+    validate_sectional_stock(c, physical, amounts);
     double phase_volume = 0, phase_density = 0, temperature = 0;
     const double pressure = phases[physical].absolute_pressure;
     require(std::isfinite(pressure), "Face candidate phase pressure is nonfinite.");
@@ -577,13 +639,16 @@ void LowMachFaceTransportAdapter::Preview::pack_cell_sample(std::size_t c)
         temperature = phases[physical].temperature;
         require(std::isfinite(temperature) && temperature > 0 && pressure > 0,
             "Occupied post-chemistry phase requires a supplied valid thermal guess.");
+        if (const auto* law = surface_tension(physical))
+            require(temperature >= law->minimum_temperature_K && temperature <= law->maximum_temperature_K,
+                "Occupied face phase is outside its surface-tension temperature domain.");
         if (active_capillary(physical))
         {
-            const auto sample = capillary_sample(prepared_caloric_guesses[c], physical, amounts);
-            phase_volume = sample.total_volume_m3;
-            phase_density = sample.total_mass_kg / phase_volume;
+            const auto sample = capillary_sample(c, physical, amounts, temperature);
+            phase_volume = sample.volume;
+            phase_density = sample.mass / phase_volume;
             if (!selected_capillary_slope.empty())
-                selected_capillary_slope[c] = sample.dcarrier_enthalpy_dT;
+                selected_capillary_slope[c] = sample.enthalpy_temperature;
         }
         else
         {
@@ -593,7 +658,8 @@ void LowMachFaceTransportAdapter::Preview::pack_cell_sample(std::size_t c)
             phase_density = point.density;
             phase_volume = narrow(mass.value() / phase_density);
         }
-        require(phase_volume > 0, "Post-chemistry EOS phase volume is invalid.");
+        require(std::isfinite(phase_volume) && phase_volume > 0 && std::isfinite(phase_density) && phase_density > 0,
+            "Post-chemistry EOS phase volume or density is invalid.");
     }
     for (std::size_t s = 0; s < ns; ++s)
     {
@@ -635,19 +701,51 @@ void LowMachFaceTransportAdapter::Preview::pack_cell_sample(std::size_t c)
 
 bool LowMachFaceTransportAdapter::Preview::active_capillary(std::size_t phase) const
 {
-    return !adapter.capillary_.empty() && adapter.capillary_[phase].law;
+    return !adapter.capillary_.empty() && adapter.capillary_[phase].active();
 }
 
-QbmmCapillaryFamilyState LowMachFaceTransportAdapter::Preview::capillary_sample(
-    const Flow::CellState& cell, std::size_t phase, std::span<const double> amounts) const
+const SurfaceTensionLaw* LowMachFaceTransportAdapter::Preview::surface_tension(std::size_t phase) const
+{
+    return adapter.capillary_.empty() ? nullptr : adapter.capillary_[phase].law.get();
+}
+
+void LowMachFaceTransportAdapter::Preview::validate_sectional_stock(
+    std::size_t c, std::size_t phase, std::span<const double> amounts) const
+{
+    if (adapter.capillary_.empty() || !adapter.capillary_[phase].sectional)
+        return;
+    const auto& stock = context.transport.cells.at(c).phases.at(phase);
+    const auto& gas = *prepared_caloric_guesses[c].phases[phase].thermodynamics;
+    const bool occupied = std::ranges::any_of(amounts, [](double n) { return n > 0; });
+    require(stock.population_number && std::isfinite(*stock.population_number) && *stock.population_number >= 0 &&
+                (*stock.population_number > 0) == occupied && stock.eqmom_shape &&
+                std::ranges::equal(stock.moles, amounts) && gas.kind() == EOSKind::Gas,
+        "Sectional face transport requires matching transported gas material, count and compact shape.");
+}
+
+LowMachFaceTransportAdapter::Preview::CapillarySample LowMachFaceTransportAdapter::Preview::capillary_sample(
+    std::size_t c, std::size_t phase, std::span<const double> amounts, double temperature) const
 {
     const auto& binding = adapter.capillary_[phase];
-    const auto& family = *binding.schema;
+    const auto& cell = prepared_caloric_guesses[c];
     const auto& state = cell.phases[phase];
-    return solve_qbmm_capillary_family(family,
+    if (binding.sectional)
+    {
+        const auto& stock = context.transport.cells.at(c).phases.at(phase);
+        const auto& schema = *binding.sectional;
+        const auto moments = eqmom_unpack_moments(schema, *stock.population_number, stock.moles, *stock.eqmom_shape);
+        const auto quadrature = build_eqmom_quadrature(schema, moments, invert_eqmom_moments(schema, moments));
+        const auto result = solve_eqmom_capillary_family(schema, *stock.population_number, stock.moles, moments,
+            quadrature, *state.thermodynamics, *binding.law, temperature, state.absolute_pressure,
+            adapter.sectional_branch_, adapter.sectional_domain_, adapter.capillary_energy_basis_);
+        return {result.total_volume_m3, result.total_mass_kg, result.dcarrier_enthalpy_dT};
+    }
+    const auto& family = *binding.discrete;
+    const auto result = solve_qbmm_capillary_family(family,
         {family.population(), family.catalog().fingerprint(), amounts, cell.phase_numbers.at(phase).value(),
             cell.qbmm_shape.at(phase).value(), family.fingerprint()},
-        *state.thermodynamics, *binding.law, state.temperature, state.absolute_pressure);
+        *state.thermodynamics, *binding.law, temperature, state.absolute_pressure, {}, adapter.capillary_energy_basis_);
+    return {result.total_volume_m3, result.total_mass_kg, result.dcarrier_enthalpy_dT};
 }
 
 std::pair<SideSample, double> LowMachFaceTransportAdapter::Preview::sample_side(LO cell) const
@@ -999,6 +1097,9 @@ void LowMachFaceTransportAdapter::Preview::linearize_fourier_contacts()
             if (*adapter.thermal_mode_ == PhaseThermalMode::SeparatePhaseTemperatures && a != physical)
                 continue;
             const auto& phase = prepared_caloric_guesses[c].phases[a];
+            const auto& original = context.thermodynamic_trial.cells[c].phases[a];
+            require(phase.thermodynamics && phase.thermodynamics.get() == original.thermodynamics.get(),
+                "Fourier phase EOS differs from its controller binding.");
             SimpleFluid::detail::CompensatedSum<double> total, mass;
             for (std::size_t s = 0; s < ns; ++s)
             {
@@ -1012,6 +1113,8 @@ void LowMachFaceTransportAdapter::Preview::linearize_fourier_contacts()
                 total += x[s];
                 mass += x[s] * catalog.species()[s].molarMass;
             }
+            if (a != physical)
+                validate_sectional_stock(c, a, x);
             const auto& bounds = phase.thermodynamics->bounds();
             const double moles = total.value();
             if (moles > 0 || std::ranges::any_of(phase.moles, [](double n) { return n > 0; }))
@@ -1021,14 +1124,16 @@ void LowMachFaceTransportAdapter::Preview::linearize_fourier_contacts()
             }
             if (moles == 0)
                 continue;
+            if (const auto* law = surface_tension(a))
+            {
+                row.minimum_temperature = std::max(row.minimum_temperature, law->minimum_temperature_K);
+                row.maximum_temperature = std::min(row.maximum_temperature, law->maximum_temperature_K);
+            }
             if (active_capillary(a))
             {
-                const auto& law = *adapter.capillary_[a].law;
-                row.minimum_temperature = std::max(row.minimum_temperature, law.minimum_temperature_K);
-                row.maximum_temperature = std::min(row.maximum_temperature, law.maximum_temperature_K);
-                const double derivative =
-                    a == physical ? selected_capillary_slope[c]
-                                  : capillary_sample(prepared_caloric_guesses[c], a, x).dcarrier_enthalpy_dT;
+                const double temperature = adapter.capillary_[a].sectional ? row.temperature : phase.temperature;
+                const double derivative = a == physical ? selected_capillary_slope[c]
+                                                        : capillary_sample(c, a, x, temperature).enthalpy_temperature;
                 capacity += derivative;
                 continue;
             }
