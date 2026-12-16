@@ -367,7 +367,7 @@ EqmomRecoveredCell recover_eqmom_cell(const EqmomTransportFieldState& fields, co
 
 EqmomFamilyCellState commit_eqmom_cell(const EqmomTransportFieldState& fields, const EqmomFamilyCellState& reference,
     std::span<const double> expanded, double work_volume, const EqmomBetaReductionPolicy* beta_reduction,
-    std::span<Sum> reduction_changes)
+    std::span<Sum> reduction_changes, double* recovered_volume_m3)
 {
     validate_binding(fields);
     const auto& schema = *fields.schema;
@@ -423,6 +423,8 @@ EqmomFamilyCellState commit_eqmom_cell(const EqmomTransportFieldState& fields, c
     }();
     if (result.prescribed_surface_tension_N_per_m == 0)
         result.temperature_seed_K = recovered.temperature_K;
+    if (recovered_volume_m3)
+        *recovered_volume_m3 = recovered.volume_m3;
     return result;
 }
 

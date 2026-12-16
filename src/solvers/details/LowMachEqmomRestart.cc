@@ -184,7 +184,13 @@ SIMPLEFLUID_SOLVERS_LOCAL std::uint64_t payload_tag(const EqmomRestartBinding& c
         default:
             throw std::invalid_argument("Unknown EQMOM v13 transport scheme.");
     }
-    return scheme | (capillary ? 0x8 : 0) | (config.use_supplied_drift ? 0x10 : 0);
+    const bool intact = config.escape_policy == EqmomEscapePolicy::IntactBubbles;
+    require(config.escape_policy == EqmomEscapePolicy::CapillaryFree ||
+                (intact && planar && config.scheme != EqmomTransportScheme::NativeImplicit &&
+                    (config.scheme == EqmomTransportScheme::KineticEuler || config.use_supplied_drift)),
+        "Invalid EQMOM v13 escape policy, transport scheme or motion binding.");
+    // Preserve the original tag for every default v13 continuation.
+    return scheme | (capillary ? 0x8 : 0) | (config.use_supplied_drift ? 0x10 : 0) | (intact ? 0x20 : 0);
 }
 
 SIMPLEFLUID_SOLVERS_LOCAL Bytes provider_binding(
