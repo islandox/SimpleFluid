@@ -65,9 +65,9 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::run() -> Trial
             [&] { geometry.emplace(composite->get()); });
     validate_inputs();
     prepare_source_stage();
-    prepare_accepted_state();
     try
     {
+        prepare_accepted_state();
         for (int iteration = 0; iteration < d->options.maximum_correctors; ++iteration)
             if (correct(iteration))
                 break;
@@ -157,6 +157,10 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::validate_inputs()
                 const double volume = ale ? ale->old_cell_volumes()[c] : mesh.cell_volume(static_cast<LO>(c));
                 qbmm_native_law_detail::validate_transport_gates(d->options, d->accepted.cells[c], volume, dt);
             }
+            // A user functor copy can throw even on a rank with no cells. Complete both snapshots
+            // before provider agreement or any mutable field preparation can begin.
+            source_options.emplace(d->options);
+            accepted = d->accepted;
         });
     collective_detail::require_uniform_value(mesh, int(bool(provider)), "Collective source-stage selection");
 }
@@ -166,7 +170,6 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_source_stage(
     // Distinguish coexisting previews even if their clocks and revisions coincide.
     preview_id = ++d->preview_sequence;
 
-    source_options.emplace(d->options);
     maximum_source_evaluations = d->options.maximum_correctors;
     if (provider)
     {
@@ -221,7 +224,6 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_source_stage(
 
 void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_state()
 {
-    accepted = d->accepted;
     column_axis =
         (kinetic || forced_pool || (balanced_planar && !linear) || forced_fixed_capillary || balanced_fixed_walls) &&
                 force
@@ -243,29 +245,28 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_stat
     d->trial_flux.sync_ghosts();
 
     prepare_accepted_caloric_state();
-    trial = accepted;
-    history.thermodynamic_guess = accepted;
     if (vessel_thermal)
+    {
         vessel_thermal->begin_flow_preview(mesh, d->options, accepted);
+        wall_recipient = vessel_thermal->recipient_phase();
+    }
     if (d->turbulence)
         d->turbulence->begin_preview(d->options, accepted, ale, vented);
-
-    wall_energy.resize(vessel_thermal ? nc : 0, 0.0);
-    if (vessel_thermal)
-        wall_recipient = vessel_thermal->recipient_phase();
-    turb_energy.resize(d->turbulence ? nc : 0, 0.0);
-    turb_recipient.resize(d->turbulence ? nc : 0, 0);
-    last_trial_volumes.resize(d->turbulence ? nc : 0);
-    last_trial_molecular_mu.resize(d->turbulence ? nc : 0, 0.0);
 }
 
 void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_caloric_state()
 {
-    old_volumes.resize(nc);
-    last_eqmom_source_energy.resize(sectional_thermal ? nc : 0);
     collective_detail::collective_local_validation(mesh, "Accepted low-Mach caloric state",
         [&]
         {
+            history.thermodynamic_guess = accepted;
+            wall_energy.resize(vessel_thermal ? nc : 0, 0.0);
+            turb_energy.resize(d->turbulence ? nc : 0, 0.0);
+            turb_recipient.resize(d->turbulence ? nc : 0, 0);
+            last_trial_volumes.resize(d->turbulence ? nc : 0);
+            last_trial_molecular_mu.resize(d->turbulence ? nc : 0, 0.0);
+            old_volumes.resize(nc);
+            last_eqmom_source_energy.resize(sectional_thermal ? nc : 0);
             if (capillary || sectional_thermal)
             {
                 old_caloric_scales.assign(nc, std::vector<double>(np));
@@ -314,7 +315,14 @@ double LowMachMixtureSolver::Implementation::LowMachPreview::trial_volume(LO cel
 
 bool LowMachMixtureSolver::Implementation::LowMachPreview::correct(int iteration)
 {
-    trial = accepted;
+    std::optional<CorrectorState> storage;
+    collective_detail::collective_local_validation(mesh, "Low-Mach corrector snapshot",
+        [&]
+        {
+            trial = accepted;
+            storage.emplace(*this, iteration);
+        });
+    auto& current = *storage;
     if (vented)
         vented_detail::anchor_pressure(mesh, *vented, d->rho, d->mechanical_pressure, force.value_or(Vector{}));
     result = {};
@@ -325,7 +333,6 @@ bool LowMachMixtureSolver::Implementation::LowMachPreview::correct(int iteration
     result.correctors = iteration + 1;
     pressure_debit = {};
 
-    CorrectorState current(*this, iteration);
     transport_material(current);
     capture_transport(current);
     if (provider)
@@ -489,6 +496,6 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::rollback()
         {
         }
     }
-    d->publish_fields(accepted);
+    d->publish_fields(accepted, false, ale ? ale->old_cell_volumes() : std::span<const double>{});
 }
 } // namespace SimpleFluid::Reacting
