@@ -5,6 +5,7 @@
 #include "solvers/LowMachEqmom.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "solvers/details/LowMachEqmomNativeSources.hh"
+#include "solvers/unitTests/EqmomNativeBeta1Fixtures.hh"
 #include "solvers/unitTests/LowMachEqmomNativeFixtures.hh"
 #include "utils/testing_environment.hh"
 
@@ -386,6 +387,88 @@ constexpr auto sample_slip = [](const EqmomSlipSample& sample, const EqmomSolver
 { return Vector{0., 0., sample.point.segment_index == 0 ? .125 : -.0625}; };
 
 constexpr auto sample_speed_bound = [](std::size_t, const Vector& area) { return area.norm(); };
+
+constexpr double native_beta1_count = 1e11;
+
+void populate_native_chain(Problem& p, const std::function<bool(Vector)>& occupied)
+{
+    namespace B = native_beta1_test;
+    for (std::size_t c = 0; c < p.initial.cells.size(); ++c)
+    {
+        if (!occupied(p.mesh->cell_centroid(static_cast<LO>(c))))
+            continue;
+        const auto raw = B::moments(*p.family, native_beta1_count);
+        double kg = 0.;
+        for (std::size_t r = 0; r < p.family->segments().size(); ++r)
+            kg += B::mass(*p.family, r, raw.segment(*p.family, r));
+        const double number = p.family->segments().size() * native_beta1_count;
+        auto& cell = p.initial.cells[c];
+        auto& stock = p.standalone_initial.cells[c];
+        stock.species_moles[1] = kg;
+        stock.number = number;
+        stock.shape = eqmom_pack_moments(*p.family, number, stock.species_moles, raw);
+        stock.internal_energy_J = reference_energy * kg;
+        stock.advected_material_volume_m3 = kg * initial_temperature / initial_pressure;
+        stock.temperature_seed_K = initial_temperature;
+        cell.phase_numbers[bubble_phase] = number;
+        cell.eqmom_shape[bubble_phase] = stock.shape;
+        auto& bubble = cell.phases[bubble_phase];
+        bubble.moles = stock.species_moles;
+        bubble.internal_energy = stock.internal_energy_J;
+        bubble.temperature = initial_temperature;
+        auto& carrier = cell.phases[carrier_phase];
+        carrier.moles[2] -= kg;
+        carrier.internal_energy = carrier.moles[2] * reference_energy;
+    }
+}
+
+TEST_F(LowMachEqmomNativeLoop, MovingCapExhaustsEveryNativeBeta1AndGammaChannel)
+{
+    namespace B = native_beta1_test;
+    Problem p(
+        grid({0., 1.}), [](Vector) { return Seed{}; }, Scheme::KineticEuler, false, false, B::segments(), B::versions,
+        B::reference_mass);
+    populate_native_chain(p, [](Vector) { return true; });
+    constexpr double target = 1.125;
+    EqmomFaceField flux(p.mesh, 0., "native Beta1 moving cap carrier");
+    for (const auto face : flux.owned_face_ids())
+        if (p.mesh->face_area_vector(face).z > 0.)
+            flux.set_owned_value(face, (target - 1.) / dt);
+    flux.sync_ghosts();
+    Flow::PlanarMotion motion(p.mesh);
+    const EqmomSolverOptions options{.scheme = Scheme::KineticEuler,
+        .kinetic_cfl = 1.,
+        .max_substeps = 1,
+        .slip = [](const EqmomSlipSample&, const EqmomSolverCell&) { return Vector{0., 0., 1. / dt}; }};
+    const auto escaped =
+        advance_eqmom_planar_ale_with_escape(flux, p.standalone_initial, motion, target, dt, "zmax", options);
+    EXPECT_EQ(escaped.advance.substep_durations_s, (std::vector{dt}));
+    EXPECT_EQ(escaped.advance.maximum_cfl, 1.);
+    EXPECT_EQ(sum(*p.mesh, static_cast<int>(escaped.top_face_rows.size())), 1);
+    const auto expected = B::moments(*p.family, native_beta1_count);
+    double escape_kg = 0.;
+    for (std::size_t r = 0; r < p.family->segments().size(); ++r)
+        escape_kg += B::mass(*p.family, r, expected.segment(*p.family, r));
+    for (const auto f : escaped.top_face_rows)
+    {
+        const auto& face = escaped.advance.owned_faces.at(f);
+        check_moments(*p.family, face.forward.moments, expected, 4096 * std::numeric_limits<double>::epsilon());
+        relative(face.forward.mass_kg, escape_kg);
+        relative(face.forward.species_moles.at(1), escape_kg);
+        relative(face.forward.material_volume_m3, escape_kg * initial_temperature / initial_pressure);
+        relative(face.forward.drift_momentum[2], escape_kg / dt);
+        EXPECT_EQ(face.backward.mass_kg, 0.);
+    }
+    const auto report = report_eqmom_state(*p.mesh, escaped.advance.state);
+    EXPECT_EQ(report.number, 0.);
+    EXPECT_EQ(report.mass_kg, 0.);
+    EXPECT_EQ(report.advected_material_volume_m3, 0.);
+    EXPECT_EQ(report.internal_energy_J, 0.);
+    for (const auto& block : report.segments)
+        EXPECT_EQ(block.moments, std::vector<double>(block.moments.size()));
+    for (const double work : escaped.advance.mechanical_work_J)
+        EXPECT_EQ(work, 0.);
+}
 
 void compare_transport(const Problem& p, const Flow::Trial& trial, const EqmomAdvancementResult& oracle, bool planar)
 {
@@ -1156,19 +1239,30 @@ TEST_F(LowMachEqmomNativeLoop, BetaReductionIsOptInAndSeparatelyAuditsProjection
     }
 }
 
-TEST_F(LowMachEqmomNativeLoop, RetainedPreviewSurvivesLaterRankLocalFailure)
+void check_retained_preview_after_failure(bool native_beta1)
 {
-    const auto seed = [](Vector point)
+    const auto middle = [](Vector point) { return point.z > 1. && point.z < 2.; };
+    const auto seed = [&](Vector point)
     {
         return Seed{
-            point.z > 1. && point.z < 2. ? std::vector<QbmmAtom>{{.25, .5625}, {.125, 2.}} : std::vector<QbmmAtom>{},
+            !native_beta1 && middle(point) ? std::vector<QbmmAtom>{{.25, .5625}, {.125, 2.}} : std::vector<QbmmAtom>{},
             {}, {}, .5, .25};
     };
-    Problem p(grid({0., 1., 2., 3.}), seed, Scheme::KineticEuler);
-    Problem control(grid({0., 1., 2., 3.}), seed, Scheme::KineticEuler);
+    namespace B = native_beta1_test;
+    const auto segments = native_beta1 ? B::segments() : std::vector{beta(), gamma()};
+    const auto versions = native_beta1 ? B::versions : eqmom_test::centered_versions;
+    const double mass_scale = native_beta1 ? B::reference_mass : 1.;
+    Problem p(grid({0., 1., 2., 3.}), seed, Scheme::KineticEuler, false, false, segments, versions, mass_scale);
+    Problem control(grid({0., 1., 2., 3.}), seed, Scheme::KineticEuler, false, false, segments, versions, mass_scale);
     for (auto* problem : {&p, &control})
     {
-        problem->broaden_transport_seeds();
+        if (native_beta1)
+        {
+            populate_native_chain(*problem, middle);
+            problem->options.eqmom_model.beta_reduction = EqmomBetaReductionPolicy::qualification();
+        }
+        else
+            problem->broaden_transport_seeds();
         problem->options.eqmom_slip_laws = {nullptr,
             std::make_shared<const Flow::EqmomNativeSlipLaw>(Flow::EqmomNativeSlipLaw{
                 "middle donor splits", 1, problem->catalog->fingerprint(), sample_slip, sample_speed_bound}),
@@ -1178,7 +1272,7 @@ TEST_F(LowMachEqmomNativeLoop, RetainedPreviewSurvivesLaterRankLocalFailure)
     const int empties = sum(*p.mesh, static_cast<int>(p.mesh->num_owned_cells() == 0));
     EXPECT_EQ(empties, std::max(0, ranks() - 3));
     EXPECT_EQ(sum(*p.mesh, static_cast<int>(p.mesh->num_owned_cells())), 3);
-    RecordProperty("empty_owners", empties);
+    testing::Test::RecordProperty("empty_owners", empties);
     const auto original = p.flow->state();
     const auto original_epoch = p.mesh->geometry_epoch();
     const auto original_volumes = owned_volumes(*p.mesh);
@@ -1188,7 +1282,7 @@ TEST_F(LowMachEqmomNativeLoop, RetainedPreviewSurvivesLaterRankLocalFailure)
     const auto controls = [&](const Problem& problem, bool can_fail)
     {
         auto options = problem.reacting(
-            [&, mesh = problem.mesh, can_fail](const MixtureEqmomContext& ctx)
+            [&, mesh = problem.mesh, segments = problem.family->segments().size(), can_fail](const MixtureEqmomContext& ctx)
             {
                 const double z = mesh->cell_centroid(static_cast<LO>(ctx.owned_cell)).z;
                 if (can_fail && fail && ctx.stage.corrector > 0 && z > 1. && z < 2.)
@@ -1198,11 +1292,14 @@ TEST_F(LowMachEqmomNativeLoop, RetainedPreviewSurvivesLaterRankLocalFailure)
                 }
                 EqmomEventBatch events;
                 constexpr double decay = .375 / dt;
-                events.disappearance = EqmomDisappearanceLaw{
-                    [](double, std::uint32_t) { return decay; }, {decay, decay}, EqmomPhaseExchange::Dissolved};
+                events.disappearance = EqmomDisappearanceLaw{[](double, std::uint32_t) { return decay; },
+                    std::vector<double>(segments, decay), EqmomPhaseExchange::Dissolved};
                 return events;
             });
-        options.eqmom_substep_controls.emplace().relative_tolerance = .01;
+        auto& substeps = options.eqmom_substep_controls.emplace();
+        substeps.relative_tolerance = native_beta1 ? .02 : .01;
+        if (native_beta1)
+            substeps.absolute_moment_tolerance = 0.;
         options.planar_motion = std::make_shared<const MixturePlanarMotionProvider>(MixturePlanarMotionProvider{
             problem.mesh, {}, "rollback piston", 1, [](double, double) { return 3.015625; }});
         return options;
@@ -1219,8 +1316,21 @@ TEST_F(LowMachEqmomNativeLoop, RetainedPreviewSurvivesLaterRankLocalFailure)
     EXPECT_EQ(sum(*p.mesh, arrivals), 2);
     int retained_schedules = 0;
     for (const auto& row : retained.eqmom_source_receipt()->cells)
+    {
         retained_schedules += row[bubble_phase]->reused_substep_schedule;
+        if (native_beta1)
+        {
+            const auto& defect = row[bubble_phase]->beta_reduction_moment_change.moments;
+            EXPECT_EQ(defect, std::vector<double>(p.family->total_moment_width()));
+        }
+    }
     EXPECT_GT(sum(*p.mesh, retained_schedules), 0);
+    if (native_beta1)
+    {
+        const auto& defect = retained.diagnostics().flow.eqmom_beta_projection.at(bubble_phase).moments;
+        EXPECT_EQ(defect, std::vector<double>(p.family->total_moment_width()));
+        check_source_balance(p, retained, totals(p, original), native_beta1_count);
+    }
     auto verify_accepted_origin = [&]
     {
         check_state_equal(p.flow->state(), original);
@@ -1247,6 +1357,16 @@ TEST_F(LowMachEqmomNativeLoop, RetainedPreviewSurvivesLaterRankLocalFailure)
     const auto retry = tested.preview(dt);
     tested.commit(retry);
     check_state_equal(p.flow->state(), control.flow->state());
+}
+
+TEST_F(LowMachEqmomNativeLoop, RetainedPreviewSurvivesLaterRankLocalFailure)
+{
+    check_retained_preview_after_failure(false);
+}
+
+TEST_F(LowMachEqmomNativeLoop, NativeBeta1RetainsPreviewAcrossLatePlanarFailure)
+{
+    check_retained_preview_after_failure(true);
 }
 } // namespace
 } // namespace SimpleFluid::Reacting

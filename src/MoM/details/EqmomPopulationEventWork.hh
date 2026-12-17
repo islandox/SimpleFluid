@@ -24,7 +24,14 @@ namespace SimpleFluid::Reacting::eqmom_event_detail
 {
 using eqmom_source_detail::BoussinesqSourceReceipts;
 using Sum = detail::CompensatedSum<double>;
-using Block = std::array<double, 5>;
+// Restrictions and affine polynomials are in raw powers, even for a three-slot cubic segment.
+using RawMoments = std::array<double, 5>;
+inline std::size_t raw_width(const EqmomPopulationSchema& schema, std::size_t r)
+{
+    return schema.segment_is_cubic_beta1(r) ? 4 : schema.moment_width(r);
+}
+
+// Family-sized accumulators use each recipient's native basis at its schema offset.
 using MomentSums = std::vector<Sum>;
 using Measure = eqmom_source_detail::MeasureNode;
 using Cuts = std::vector<double>;
@@ -155,8 +162,8 @@ SIMPLEFLUID_EQUATIONS_LOCAL std::vector<double> values(const MomentSums& sums);
 SIMPLEFLUID_EQUATIONS_LOCAL double local_upper(const EqmomSegmentSpec& segment);
 SIMPLEFLUID_EQUATIONS_LOCAL void add_atom(
     const EqmomPopulationSchema& schema, std::span<Sum> sums, std::size_t r, double y, double count);
-SIMPLEFLUID_EQUATIONS_LOCAL void add_block(
-    const EqmomPopulationSchema& schema, MomentSums& sums, std::size_t r, const Block& block);
+SIMPLEFLUID_EQUATIONS_LOCAL void add_raw_moments(
+    const EqmomPopulationSchema& schema, MomentSums& sums, std::size_t r, const RawMoments& block);
 SIMPLEFLUID_EQUATIONS_LOCAL void sort_cuts(Cuts& cuts);
 SIMPLEFLUID_EQUATIONS_LOCAL void cut(Cuts& cuts, double lower, double upper, double candidate);
 SIMPLEFLUID_EQUATIONS_LOCAL std::vector<Measure> panel_rule(const EqmomPopulationSchema& schema, std::size_t r,

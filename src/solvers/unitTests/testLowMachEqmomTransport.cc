@@ -1,6 +1,7 @@
 /** Independent fixed-grid oracles for heterogeneous EQMOM transport. */
 #include "MoM/quadratures/EqmomBetaReduction.hh"
 #include "solvers/details/LowMachEqmomTransport.hh"
+#include "solvers/unitTests/EqmomNativeBeta1Fixtures.hh"
 #include "solvers/unitTests/EqmomV3HandoffFixtures.hh"
 #include "utils/CompensatedSum.hh"
 #include "utils/testing_environment.hh"
@@ -99,7 +100,7 @@ struct Problem
     EqmomTransportFieldState fields;
 
     Problem(std::shared_ptr<Mesh> mesh_, std::vector<EqmomSegmentSpec> specs, bool nonlinear = false,
-        EqmomClosureVersions versions = {})
+        EqmomClosureVersions versions = {}, double mass_scale = 1.)
         : mesh(std::move(mesh_)), carrier(mesh, 0., "eqmom_test_oriented_carrier_flux")
     {
         const auto catalog = std::make_shared<const SpeciesCatalog>(
@@ -109,8 +110,8 @@ struct Problem
         const auto upper = std::isfinite(specs.back().upper_mass_kg) ? EqmomUpperBoundaryPolicy::FiniteOutletRequired
                                                                      : EqmomUpperBoundaryPolicy::Unbounded;
         fields.schema = std::make_shared<const EqmomPopulationSchema>(catalog, catalog->fingerprint(),
-            "test EQMOM family", Flow::PhaseRoleDescriptor{Flow::PhaseRole::DispersedGas, "test EQMOM family"}, 1.,
-            std::vector<EqmomMassFraction>{{47, 1.}}, std::move(specs), lower, upper, versions);
+            "test EQMOM family", Flow::PhaseRoleDescriptor{Flow::PhaseRole::DispersedGas, "test EQMOM family"},
+            mass_scale, std::vector<EqmomMassFraction>{{47, 1.}}, std::move(specs), lower, upper, versions);
         constexpr ThermodynamicBounds bounds{.5, 8., 4., 16.};
         if (nonlinear)
         {
@@ -160,15 +161,7 @@ struct Problem
             if (spec.coordinate == EqmomCoordinateKind::PhysicalMass)
                 mass += std::fma(width, block[1], spec.lower_mass_kg * block[0]);
             else
-            {
-                // Analytical oracle in root mass. The production code keeps
-                // coefficients in a binary scale and contracts them separately.
-                const double b = std::cbrt(spec.lower_mass_kg);
-                const double a =
-                    std::isfinite(spec.upper_mass_kg) ? std::cbrt(spec.upper_mass_kg) - b : std::cbrt(width);
-                mass += spec.lower_mass_kg * block[0] + 3 * b * b * a * block[1] + 3 * b * a * a * block[2] +
-                        a * a * a * block[3];
-            }
+                mass += native_beta1_test::mass(*fields.schema, r, block);
         }
         auto& cell = fields.cells.at(c);
         cell.number = count.value();
@@ -243,6 +236,82 @@ void check_conservation(const Problem& problem, const EqmomTransportResult& resu
     const auto before = totals(*problem.mesh, problem.fields);
     const auto after = totals(*problem.mesh, result.state);
     check_block(after, before, std::abs(before[0]), 3e-12);
+}
+
+TEST(LowMachEqmomTransportTest, NativeBeta1ChainMixesCurvatureAndConservesEveryChannel)
+{
+    namespace B = native_beta1_test;
+    constexpr double count = 1e11, duration = .25, rate = .125;
+    for (const auto method : methods)
+    {
+        SCOPED_TRACE(static_cast<int>(method));
+        Problem problem(cartesian({0., 1., 2.}), B::segments(), false, B::versions, B::reference_mass);
+        const auto& schema = *problem.fields.schema;
+        ASSERT_EQ(schema.total_moment_width(), 14u);
+        check_ownership(*problem.mesh, 2, 2);
+        for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+        {
+            const bool right = problem.mesh->cell_centroid(static_cast<LO>(c)).x > 1.;
+            problem.set(c, B::moments(schema, count, right));
+        }
+        if (method != Method::Kinetic)
+            for (const auto face : problem.carrier.owned_face_ids())
+                problem.flux_between(face, rate, [](const Vector& point) { return point.x < 1.; });
+        EqmomKineticOptions kinetic;
+        kinetic.slip = [](const EqmomTransportSample& sample, const EqmomFamilyCellState&)
+        { return Vector{rate * (1. + sample.point.local_coordinate), 0., 0.}; };
+        kinetic.beta_reduction = EqmomBetaReductionPolicy::qualification();
+        const auto result = problem.advance(method, duration, kinetic);
+        check_conservation(problem, result);
+        for (const auto& defect : result.local_reduction_changes)
+            EXPECT_EQ(defect.value(), 0.);
+
+        const EqmomExpandedLayout layout(schema);
+        const double implicit_fraction = duration * rate / (1. + duration * rate);
+        const auto oracle = method == Method::Implicit
+                                ? B::moments(schema, count * implicit_fraction)
+                                : B::moments(schema, count, false, rate * duration, rate * duration);
+        std::vector<double> local_transfer(schema.total_moment_width()), transfer(local_transfer.size());
+        for (const auto face : problem.carrier.owned_face_ids())
+        {
+            if (!problem.mesh->is_interior_face(face))
+                continue;
+            const auto& receipt = result.owned_faces[problem.carrier.owned_row(face)];
+            const bool forward = problem.mesh->face_area_vector(face).x > 0.;
+            const auto& moved = forward ? receipt.forward : receipt.backward;
+            const auto& reverse = forward ? receipt.backward : receipt.forward;
+            EXPECT_EQ(reverse.mass_kg, 0.);
+            double moved_kg = 0.;
+            for (std::size_t r = 0; r < schema.segments().size(); ++r)
+            {
+                const auto start = schema.moment_offset(r);
+                for (std::size_t k = 0; k < schema.moment_width(r); ++k)
+                    local_transfer[start + k] = moved.channels[layout.moment(r, k)];
+                moved_kg +=
+                    B::mass(schema, r, std::span<const double>(local_transfer).subspan(start, schema.moment_width(r)));
+            }
+            EXPECT_NEAR(moved.mass_kg, moved_kg, 4096 * epsilon * moved_kg);
+            EXPECT_NEAR(moved.channels.front(), moved_kg, 4096 * epsilon * moved_kg);
+            if (method != Method::Linear)
+                for (std::size_t k = 0; k < local_transfer.size(); ++k)
+                    EXPECT_NEAR(local_transfer[k], oracle.moments[k], 4096 * epsilon * oracle.moments[k]);
+        }
+        Teuchos::reduceAll(*problem.mesh->owned_cell_map()->getComm(), Teuchos::REDUCE_SUM,
+            checked_eqmom_count(transfer.size()), local_transfer.data(), transfer.data());
+        for (std::size_t r = 0; r < 3; ++r)
+            EXPECT_GT(transfer[schema.moment_offset(r) + 2], 0.);
+        for (std::size_t c = 0; c < result.state.cells.size(); ++c)
+        {
+            const bool right = problem.mesh->cell_centroid(static_cast<LO>(c)).x > 1.;
+            auto expected = B::moments(schema, count, right);
+            for (std::size_t k = 0; k < transfer.size(); ++k)
+                expected.moments[k] += right ? transfer[k] : -transfer[k];
+            const auto& cell = result.state.cells[c];
+            const auto actual = eqmom_unpack_moments(schema, cell.number, cell.species_moles, cell.shape);
+            for (std::size_t k = 0; k < expected.moments.size(); ++k)
+                EXPECT_NEAR(actual.moments[k], expected.moments[k], 4096 * epsilon * expected.moments[k]);
+        }
+    }
 }
 
 TEST(LowMachEqmomTransportTest, KineticCommitAuditsOptInReductionOfAnUnresolvedBetaMixture)

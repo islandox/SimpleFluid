@@ -11,6 +11,7 @@
 #include "MoM/quadratures/QbmmMoments.hh"
 #include "MoM/quadratures/details/EqmomGaussianRule.hh"
 #include "MoM/unitTests/EqmomCoordinateFixtures.hh"
+#include "MoM/unitTests/EqmomNativeOverlapFixture.hh"
 #include "equations/details/EqmomPreviewTask.hh"
 #include "utils/CompensatedSum.hh"
 
@@ -3762,6 +3763,165 @@ TEST(EqmomOverlapTest, ContinuousFilmAndSquaredMassCrossBothBetaBlendRamps)
         }
         RecordProperty(endpoint ? "shape_exits_kg2" : "fraction_exits_kg2", metrics.str());
     }
+}
+
+EqmomEventBatch native_step12_batch(const EqmomPopulationSchema& schema)
+{
+    auto events = batch(schema, 2.4414062497341016e-08);
+    events.start_time_s = .022532812500000002;
+    events.bulk_volume_m3 = 1.3628953392322849e-06;
+    events.lower_outlet = EqmomPhaseExchange::Dissolved;
+    events.birth_kernels = {make_eqmom_beta_birth_for_mean_mass(
+        schema, 1127163807453175.2, 2.2765802001421209e-21, relative_birth, EqmomPhaseExchange::Dissolved)};
+    events.film = EqmomImplicitFilm{7, 1.3627461292076972e-06,
+        eqmom_source_detail::FrozenMassFilmLaw(
+            r196_step12_film, 332.5000583546333, .07103630912850387, 1512.939678613845, 1.0008873067979198e-08)};
+    return events;
+}
+
+TEST(EqmomOverlapTest, NativeFirstOccupationResolvesStep12WithoutAnAbsoluteFloor)
+{
+    const auto schema = eqmom_test::native_overlap_schema();
+    // Independent projection of the Step 12 cell 24457 PRE onto the 2 micrometre segment.
+    constexpr double number = 29082496710.468906, dissolved = 2.8707947814577777e-05;
+    constexpr std::array moles{4.854200586840432e-08};
+    EqmomExpandedMoments moments{std::vector<double>(schema.total_moment_width())};
+    std::ranges::copy(std::array{number, 1590100351.295223, 25120987.97312575}, moments.moments.begin());
+    const EqmomPopulationState state{number, eqmom_pack_moments(schema, number, moles, moments)};
+    CellSpeciesState stocks(schema.catalog());
+    stocks.dispersedPopulations = {{schema.population(), {moles.front()}}};
+    stocks.set_amount(schema.catalog(), 7, Phase::Dissolved, dissolved);
+    const auto events = native_step12_batch(schema);
+    const auto full = advance_eqmom_population(schema, stocks, state, events);
+    ASSERT_TRUE(full.accepted()) << full.diagnostic;
+    const auto forward = full.crossings[0].forward_count;
+    ASSERT_GT(forward, 0.);
+    EXPECT_LT(forward, number * std::numeric_limits<double>::epsilon());
+    near_source(full.endpoint->moments.segment(schema, 1)[0], forward, source_roundoff);
+    const auto stage_events = [&](const CellSpeciesState&, double start, double)
+    {
+        auto stage = events;
+        if (start > events.start_time_s)
+            stage.film->liquid_volume_m3 = 1.3627461291838335e-06;
+        return stage;
+    };
+    EqmomSubstepControls controls{.relative_tolerance = .02, .absolute_moment_tolerance = 0., .max_halvings = 0};
+    const auto coarse = eqmom_source_detail::advance_substepped(schema, stocks, state, events, controls, stage_events);
+    EXPECT_EQ(coarse.status, Status::StepSizeExhausted) << coarse.diagnostic;
+    EXPECT_NE(coarse.diagnostic.find("join 0"), std::string::npos) << coarse.diagnostic;
+    RecordProperty("unrefined", coarse.diagnostic);
+    controls.max_halvings = 12;
+    const auto result = eqmom_source_detail::advance_substepped(schema, stocks, state, events, controls, stage_events);
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    RecordProperty("refinements", static_cast<int>(result.refinements));
+    RecordProperty("full_forward", testing::PrintToString(forward));
+    RecordProperty("accepted_forward", testing::PrintToString(result.crossings[0].forward_count));
+    EXPECT_EQ(result.refinements, 1u);
+    EXPECT_EQ(result.crossing_refinements, 1u);
+    ASSERT_EQ(result.replay.size(), 4u);
+    for (const auto& step : result.replay)
+        EXPECT_FALSE(step->beta_reduction);
+    const auto receiver = result.endpoint->moments.segment(schema, 1);
+    for (const auto value : receiver)
+        EXPECT_GT(value, 0.);
+    near_source(receiver.front(), result.crossings[0].forward_count, source_roundoff);
+    EXPECT_EQ(result.crossings[1].forward_count, 0.);
+    EXPECT_EQ(result.crossings[2].forward_count, 0.);
+    const auto& final = result.endpoint->species;
+    near_source(mass(schema, *result.endpoint) + final.amount(schema.catalog(), 7, Phase::Dissolved),
+        dissolved + moles.front(), source_roundoff);
+}
+
+TEST(EqmomOverlapTest, NativeVacuumBirthAndFilmExposeFirstOccupationOrdering)
+{
+    const auto schema = eqmom_test::native_overlap_schema();
+    const auto events = native_step12_batch(schema);
+    const EqmomExpandedMoments empty{std::vector<double>(schema.total_moment_width())};
+    auto vacuum = initial(schema, 0., 0., empty);
+    vacuum.species.set_amount(schema.catalog(), 7, Phase::Dissolved, 2.8707947814577777e-05);
+    const auto& birth = events.birth_kernels.front().rate;
+    EXPECT_EQ(birth.width, .01 * std::min(birth.local_mean, 1 - birth.local_mean));
+    EXPECT_EQ(boost::math::ibetac(birth.local_mean / birth.width, (1 - birth.local_mean) / birth.width, .75), 0.);
+    RecordProperty("birth_mean", testing::PrintToString(birth.local_mean));
+    EqmomSubstepControls controls{.relative_tolerance = .02, .absolute_moment_tolerance = 0., .max_halvings = 12};
+    const auto full = advance_eqmom_population(schema, vacuum.species, vacuum.population, events);
+    ASSERT_TRUE(full.accepted()) << full.diagnostic;
+    EXPECT_EQ(full.crossings[0].forward_count, 0.);
+    near_source(mass(schema, *full.endpoint) * .002,
+        birth.weight * events.duration_s * *events.birth_kernels[0].target_mean_mass_kg,
+        64 * std::numeric_limits<double>::epsilon());
+    const auto result =
+        advance_eqmom_population_substepped(schema, vacuum.species, vacuum.population, events, controls);
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    EXPECT_EQ(result.refinements, 0u);
+    ASSERT_EQ(result.replay.size(), 2u);
+    for (const auto& step : result.replay)
+        EXPECT_EQ(step->crossings[0].forward_count, 0.);
+    EXPECT_EQ(result.endpoint->moments.segment(schema, 1).front(), 0.);
+
+    // A second birth has a representable overlap tail. The full step cannot move
+    // it, while the second half advances the first half's newborn population.
+    auto exposed = batch(schema, 1.);
+    exposed.birth_kernels = {{0, {1., .3, 0., .003}, EqmomPhaseExchange::Dissolved}};
+    const auto& donor = exposed.birth_kernels.front().rate;
+    // The upper tail is positive even though dropping it changes none of the
+    // five rounded donor integrals. A donor-only support check would miss it.
+    constexpr auto beta = EqmomKernelKind::Beta;
+    EXPECT_EQ(eqmom_restricted_moments(beta, donor, 0., .75), eqmom_restricted_moments(beta, donor, 0., 1.));
+    EXPECT_GT(eqmom_restricted_moments(beta, donor, .75, 1.)[0], 0.);
+    exposed.film = EqmomImplicitFilm{
+        7, 1., [](const EqmomSecondaryPoint&, std::uint32_t) { return EqmomFilmValues{1e-13, 1., 0.}; }};
+    const auto once = advance_eqmom_population(schema, vacuum.species, vacuum.population, exposed);
+    ASSERT_TRUE(once.accepted()) << once.diagnostic;
+    EXPECT_EQ(once.crossings[0].forward_count, 0.);
+    auto half = exposed;
+    half.duration_s = .5;
+    const auto first = advance_eqmom_population(schema, vacuum.species, vacuum.population, half);
+    ASSERT_TRUE(first.accepted()) << first.diagnostic;
+    half.start_time_s = .5;
+    const auto second = advance_eqmom_population(schema, first.endpoint->species, first.endpoint->population, half);
+    ASSERT_TRUE(second.accepted()) << second.diagnostic;
+    EXPECT_GT(second.crossings[0].forward_count, 0.);
+    RecordProperty("synthetic_halves_forward", testing::PrintToString(second.crossings[0].forward_count));
+    const auto rejected =
+        advance_eqmom_population_substepped(schema, vacuum.species, vacuum.population, exposed, controls);
+    EXPECT_EQ(rejected.status, Status::StepSizeExhausted) << rejected.diagnostic;
+    EXPECT_EQ(rejected.refinements, controls.max_halvings);
+    EXPECT_GT(rejected.crossing_refinements, 0u);
+    RecordProperty("synthetic_crossing_refinements", static_cast<int>(rejected.crossing_refinements));
+    EXPECT_NE(rejected.diagnostic.find("first occupation"), std::string::npos) << rejected.diagnostic;
+    EXPECT_FALSE(rejected.endpoint);
+    EXPECT_TRUE(rejected.replay.empty());
+}
+
+TEST(EqmomCoordinateSourceTest, NativeAffineDilationProjectsRawRestrictionsOnBothSidesOfAHardCut)
+{
+    const auto base = make_family({0., 1., 8., inf}, {1, 2, 2}, {}, 4);
+    const auto schema = eqmom_test::with_coordinates(base, std::array{cube, cube, cube},
+        EqmomClosureVersions{
+            .inversion = EqmomInversionVersion::StrictCentered, .packing = EqmomPackingVersion::NativeCubicBeta1});
+    // Uniform in root mass on [0,1], then dilation by two. The destination
+    // is uniform on [0,2], so both local measures have weight 1/2.
+    const EqmomExpandedMoments before{{1., .5, .25, 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.}};
+    const auto pre = coordinate_initial(schema, 1., .25, before);
+    auto events = batch(schema, 1.);
+    events.growth.emplace();
+    for (const auto& spec : schema.segments())
+        events.growth->affine.push_back({spec.law_regime_tag, 0., 0., 3 * std::log(2.)});
+    const auto result = advance_eqmom_population(schema, pre.species, pre.population, events, {2e-9, 0});
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    near_source(result.crossings[0].forward_count, .5, source_roundoff);
+    const std::vector<double> expected{.5, .25, .125, .5, .25, 1. / 6, .125, .1, 0., 0., 0., 0., 0.};
+    near_source(result.endpoint->moments.moments, expected, source_roundoff);
+    near_source(mass(schema, *result.endpoint), 2., source_roundoff);
+    for (auto& law : events.growth->affine)
+        law.slope_per_s *= -1;
+    const auto back =
+        advance_eqmom_population(schema, result.endpoint->species, result.endpoint->population, events, {2e-9, 0});
+    ASSERT_TRUE(back.accepted()) << back.diagnostic;
+    near_source(back.crossings[0].backward_count, .5, source_roundoff);
+    near_source(back.endpoint->moments.moments, before.moments, source_roundoff);
+    near_source(mass(schema, *back.endpoint), .25, source_roundoff);
 }
 
 TEST(EqmomOverlapTest, R196Step12Cell24457PassesFilmAndBirthStepDoubling)

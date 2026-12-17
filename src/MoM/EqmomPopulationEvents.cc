@@ -67,6 +67,16 @@ double local_upper(const EqmomSegmentSpec& segment)
 void add_atom(const EqmomPopulationSchema& schema, std::span<Sum> sums, std::size_t r, double y, double count)
 {
     auto block = sums.subspan(schema.moment_offset(r), schema.moment_width(r));
+    if (schema.segment_is_cubic_beta1(r))
+    {
+        const auto packet = EqmomSegmentCoordinate{schema, r}.native_packet(y, count);
+        for (std::size_t k = 0; k < block.size(); ++k)
+        {
+            require(std::isfinite(packet[k]), IntegrationFailure, "Nonfinite native EQMOM source packet.");
+            block[k] += packet[k];
+        }
+        return;
+    }
     auto term = ScaledMass::product({count});
     for (auto& moment : block)
     {
@@ -77,8 +87,9 @@ void add_atom(const EqmomPopulationSchema& schema, std::span<Sum> sums, std::siz
     }
 }
 
-void add_block(const EqmomPopulationSchema& schema, MomentSums& sums, std::size_t r, const Block& block)
+void add_raw_moments(const EqmomPopulationSchema& schema, MomentSums& sums, std::size_t r, const RawMoments& raw)
 {
+    const auto block = EqmomSegmentCoordinate{schema, r}.project_raw_moments(raw);
     for (std::size_t k = 0; k < schema.moment_width(r); ++k)
         sums[schema.moment_offset(r) + k] += block[k];
 }

@@ -267,6 +267,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       if(ranks EQUAL 4)
         set(native_eqmom_filter "LowMachEqmomNativeLoop.RetainedPreviewSurvivesLaterRankLocalFailure:LowMachEqmomNativeLoop.SampledSlipUsesRecoveredEndpointMaterialVolume")
         string(APPEND native_eqmom_filter ":LowMachEqmomNativeLoop.SectionalLaplaceStateFeedsDiscreteSourceTransportGateAndReport")
+        string(APPEND native_eqmom_filter ":LowMachEqmomNativeLoop.NativeBeta1RetainsPreviewAcrossLatePlanarFailure:LowMachEqmomNativeLoop.MovingCapExhaustsEveryNativeBeta1AndGammaChannel")
       endif()
       simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
         ARGS "--gtest_filter=${native_eqmom_filter}"
@@ -1290,7 +1291,7 @@ endforeach()
 foreach(_eqmom_preview_ranks IN ITEMS 2 4)
     set(_name EqmomPreparedPublication_${_eqmom_preview_ranks}procs)
     simplefluid_add_mpi_test(NAME ${_name} TARGET testBoussinesqPlanarALE PROCS ${_eqmom_preview_ranks}
-        ARGS "--gtest_filter=ReactingSpeciesModelTest.PreparedPreviewPreservesPublicationOrderAndRollback"
+        ARGS "--gtest_filter=ReactingSpeciesModelTest.PreparedPreviewPreservesPublicationOrderAndRollback:BoussinesqSpeciesPlanarALETest.NativeBeta1PreparedAndOrdinaryPublicationAgreeAfterRollback"
         LABELS "eqmom;ale;conservation;transaction" TIMEOUT 90)
     if(TEST "${_name}")
         set_tests_properties("${_name}" PROPERTIES ENVIRONMENT "OMP_NUM_THREADS=1")

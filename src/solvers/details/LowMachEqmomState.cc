@@ -402,15 +402,19 @@ EqmomFamilyCellState commit_eqmom_cell(const EqmomTransportFieldState& fields, c
                     canonical, result.shape, &inversion))
             {
                 require(reduction_changes.size() == layout.total_channels,
-                    "EQMOM kinetic reduction requires a matching transport budget.");
+                    "EQMOM shape reduction requires a matching transport budget.");
                 for (std::size_t r = 0; r < schema.segments().size(); ++r)
                 {
+                    const auto& spec = schema.segments()[r];
                     const auto before = transported.segment(schema, r);
                     const auto after = canonical.segment(schema, r);
                     for (std::size_t k = 0; k < before.size(); ++k)
                         if (before[k] != after[k])
                         {
-                            require(k >= 2 && k <= 4, "EQMOM kinetic reduction changed a protected moment.");
+                            require(spec.kernel == EqmomKernelKind::Beta && spec.primary_nodes == 2 &&
+                                        spec.coordinate == EqmomCoordinateKind::CubeRootPhysicalMass &&
+                                        std::isfinite(spec.upper_mass_kg) && k >= 2 && k <= 4,
+                                "EQMOM transport reduction changed a protected moment.");
                             auto& change = reduction_changes[layout.moment(r, k)];
                             change += after[k];
                             change += -before[k];

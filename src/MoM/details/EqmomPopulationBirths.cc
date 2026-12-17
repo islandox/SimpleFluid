@@ -69,9 +69,9 @@ ScaledMass next_beta_birth_moment(ScaledMass moment, double mean, double width, 
     return next;
 }
 
-Block beta_birth_moments(const EqmomPrimaryComponent& component)
+RawMoments beta_birth_moments(const EqmomPrimaryComponent& component)
 {
-    Block moments{};
+    RawMoments moments{};
     auto order = ScaledMass::product({component.weight});
     for (std::size_t k = 0; k < moments.size(); ++k)
     {
@@ -294,11 +294,12 @@ void targeted_birth_material(SourceWork& work, const EqmomBirthKernel& birth, do
 }
 
 std::vector<Measure> gaussian_birth_replay(const EqmomPopulationSchema& schema, std::size_t segment,
-    const EqmomPrimaryComponent& component, const Block& moments)
+    const EqmomPrimaryComponent& component, const RawMoments& moments)
 {
     EqmomExpandedMoments expanded{std::vector<double>(schema.total_moment_width())};
     auto block = expanded.segment(schema, segment);
-    std::ranges::copy(std::span{moments}.first(block.size()), block.begin());
+    const auto native = EqmomSegmentCoordinate{schema, segment}.project_raw_moments(moments);
+    std::copy_n(native.begin(), block.size(), block.begin());
     EqmomFamilyInversion inversion{std::vector<EqmomSegmentInversion>(schema.segments().size())};
     for (auto& fit : inversion.segments)
         fit.status = EqmomInversionStatus::Empty;
@@ -372,10 +373,10 @@ std::optional<EqmomPrimaryComponent> births(SourceWork& work, bool handoff)
                                ? beta_birth_moments(component)
                                : eqmom_restricted_moments(spec.kernel, component, 0, local_upper(spec));
         if (birth.target_mean_mass_kg)
-            require(positive_beta_moments(std::span{exact}.first(schema.moment_width(r))), IntegrationFailure,
+            require(positive_beta_moments(std::span{exact}.first(raw_width(schema, r))), IntegrationFailure,
                 "EQMOM targeted birth integrated moments cannot be resolved.");
-        add_block(schema, work.endpoint, r, exact);
-        add_block(schema, work.created, r, exact);
+        add_raw_moments(schema, work.endpoint, r, exact);
+        add_raw_moments(schema, work.created, r, exact);
         work.born += exact[0];
         const int units = coordinate.contraction_exponent(exact);
         Sum extensive_mass, replay_mass;
@@ -507,7 +508,7 @@ EqmomBirthKernel make_eqmom_beta_birth_for_mean_mass(const EqmomPopulationSchema
     unit.weight = 1;
     const auto moments = beta_birth_moments(unit);
     const auto rate_moments = beta_birth_moments(rate);
-    const auto orders = schema.moment_width(*r);
+    const auto orders = eqmom_event_detail::raw_width(schema, *r);
     if (!positive_beta_moments(std::span{moments}.first(orders)) ||
         !positive_beta_moments(std::span{rate_moments}.first(orders)) ||
         !agrees_with_birth_target(coordinate.segment_mass_kg(moments), target_mean_mass_kg))

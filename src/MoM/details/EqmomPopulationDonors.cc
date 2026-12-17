@@ -500,11 +500,11 @@ std::vector<double> route_signature(const SourceWork& work, std::size_t segment,
 
 struct AffineProjection
 {
-    Block before{}, after{};
+    RawMoments before{}, after{};
 };
 
 std::optional<AffineProjection> affine_projection(const SourceWork& work, std::size_t source, double anchor,
-    const Characteristic& route, const Block& restricted, std::span<const DonorPoint> points)
+    const Characteristic& route, const RawMoments& restricted, std::span<const DonorPoint> points)
 {
     if (!route.segment || points.empty() || !(points.front().fraction.growth > 0))
         return {};
@@ -541,7 +541,7 @@ std::optional<AffineProjection> affine_projection(const SourceWork& work, std::s
 
     AffineProjection result;
     constexpr double tolerance = 64 * std::numeric_limits<double>::epsilon();
-    for (std::size_t k = 0; k < schema.moment_width(source); ++k)
+    for (std::size_t k = 0; k < raw_width(schema, source); ++k)
     {
         result.before[k] = fraction * restricted[k];
         if (!agrees(result.before[k], replay_before[k].value(), tolerance))
@@ -555,8 +555,8 @@ std::optional<AffineProjection> affine_projection(const SourceWork& work, std::s
     // Integrate (intercept + derivative*y)^k analytically. When the
     // subtraction of local powers cannot resolve the mapped moment, the
     // already checked positive replay rule integrates the shifted powers directly.
-    Block power{1};
-    for (std::size_t k = 0; k < schema.moment_width(target); ++k)
+    RawMoments power{1};
+    for (std::size_t k = 0; k < raw_width(schema, target); ++k)
     {
         Sum value, magnitude;
         for (std::size_t j = 0; j <= k; ++j)
@@ -642,9 +642,9 @@ void donor_panel(
             projection = affine_projection(work, r, anchor, *affine, exact, points);
         if (projection)
         {
-            add_block(work.schema, work.consumed, r, projection->before);
-            add_block(work.schema, work.endpoint, *affine->segment, projection->after);
-            add_block(work.schema, work.created, *affine->segment, projection->after);
+            add_raw_moments(work.schema, work.consumed, r, projection->before);
+            add_raw_moments(work.schema, work.endpoint, *affine->segment, projection->after);
+            add_raw_moments(work.schema, work.created, *affine->segment, projection->after);
             for (const auto& crossing : affine->crossings)
             {
                 auto& counts = crossing.forward ? work.forward : work.backward;

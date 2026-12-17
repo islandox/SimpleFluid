@@ -16,7 +16,7 @@ It builds on Phase 1 ([low_mach_viscous_wall_ale.md](low_mach_viscous_wall_ale.m
   3. `RealizableLinearSSPRK2` (`RealizabilityOnly` and `TvdMc`, `SharedCarrier` and `SuppliedPhaseSlip`, stage-interpolated planar geometry, whole-packet returns, and frozen pressure-linearization coefficients)
 - Constructive sectional EQMOM source integration through `ReactingMixtureCoupler` (`EqmomEventBatch`, `advance_eqmom_population`, and chronological step doubling `advance_eqmom_population_substepped`), covering atomic and continuous Beta births, characteristic growth, continuous implicit film with `Dissolved` counterpart and lower-outlet returns, coalescence, breakup, disappearance, per-step corrector schedule retention, and opt-in recovery-only `EqmomBetaReductionPolicy`.
 - Pressure-conditioned caloric and capillary thermal replay (`evaluate_eqmom_thermal_replay`) wired into `LowMachMixtureSolver`'s pressure-root and equilibrium temperature loop (both zero surface tension and active capillarity on `MechanicalGasInternalEnergy` basis).
-- Exact closed-domain conservation budgets across all ranks (including empty cell owners): species moles, physical mass kg, bubble count, every active segment raw order $M_0..M_4$ (accounting explicitly for any accepted beta-reduction projection changes on $M_2..M_4$), internal energy + pressure work, and physical momentum + wall viscous impulse.
+- Exact closed-domain conservation budgets across all ranks (including empty cell owners): species moles, physical mass kg, bubble count, every native segment channel (accounting explicitly for any accepted beta-reduction projection changes on $M_2..M_4$), internal energy + pressure work, and physical momentum + wall viscous impulse.
 - Atomic `preview` / `commit` / rollback and in-memory `Checkpoint` consistency (including multi-preview retention where an earlier retained trial can be committed after a later trial fails on one rank).
 
 ### Explicitly Deferred (Gated Until Later Phases)
@@ -71,7 +71,7 @@ all dispersed phases to be bound to discrete families.
   - Carry pre-source `eqmom_shape` (`std::optional<EqmomCompactShapeState>`) and pre-source `advected_material_volume` on `TransportPhaseInventory`.
   - `Trial::eqmom_source_receipt()` retains the source batch with compact and expanded predecessor and successor stocks, chronological replay records, and signed beta-reduction moment changes.
   - `PhaseFaceTransport::eqmom_flux` exposes integrated `forward` and `backward` packets and interval-averaged `theta`, `slip_volume_flux`, `pressure_rounding_flux`, and `material_volume_flux` in EOS phase order.
-  - `Diagnostics::eqmom_beta_projection` records the global signed projection by phase and raw moment order.
+  - `Diagnostics::eqmom_beta_projection` records the global signed projection by phase and native channel. Every cubic Beta1 entry must remain zero.
 
 ## 3. Transport Integration in the Native Main Loop
 
@@ -164,9 +164,9 @@ Wire `evaluate_eqmom_thermal_replay` (`src/MoM/EqmomThermalReplay.hh`) into `Low
    - Use the returned `EqmomCapillaryEquilibriumState` for the common temperature, phase energies, total volume, and caloric susceptibility. The reported `compressibility_m3_per_Pa` is $-dV/dp_c$ along the equilibrium temperature solution. The pressure root closes $\sum_a W_a(p_c, T) = V_c^{n+1}$ and books $-p_c (W_a^{\mathrm{final}} - W_a^{\mathrm{adv}})$ per phase.
    - When `surface_tension` is null or identically zero, select the common-pressure equilibrium branch cleanly while retaining the same material/energy replay structure.
 2. **Exact Moment & Material Conservation Gate**:
-   - In addition to existing species, mass, count, energy/pressure-work, and physical momentum checks, verify global closed-domain conservation of **every active segment raw moment order $M_0..M_4$** across all owned cells:
+   - In addition to existing species, mass, count, energy/pressure-work, and physical momentum checks, verify global closed-domain conservation of **every native segment channel**, including $Z$ for cubic Beta1, across all owned cells:
      $$\sum_c \left(M_{c,s,k}^{\mathrm{new}} - M_{c,s,k}^{\mathrm{old}} - \Delta M_{c,s,k}^{\mathrm{source}} - \Delta M_{c,s,k}^{\mathrm{beta\_red}}\right) = 0$$
-     where $\Delta M^{\mathrm{beta\_red}}$ tracks only certified, opt-in beta-reduction shape projections on $M_2..M_4$ (identically zero on count, species, $M_0$, $M_1$, energy, and work volume, and identically zero when `beta_reduction` is `std::nullopt` or when all shapes are resolved!).
+     where $M_{c,s,k}$ denotes a stored invariant and $\Delta M^{\mathrm{beta\_red}}$ tracks only certified, opt-in cubic Beta2 shape projections on $M_2..M_4$ (identically zero on count, species, $M_0$, $M_1$, energy, and work volume, and identically zero when `beta_reduction` is `std::nullopt` or when all shapes are resolved!).
 
 ## 5. Module Decomposition and ABI Hygiene
 
@@ -183,7 +183,7 @@ All Phase 2 tests run in `build/gcc` (`GCC-Debug`, `SIMPLEFLUID_DEBUG_SYMBOLS=OF
 CTest discovers the serial cases individually. `LowMachEqmomNativeLoop_2procs` runs the suite on two ranks. `LowMachEqmomNativeLoop_4procs` selects the sampled-slip endpoint and retained-preview rollback cases. Both check the registered rank count and the empty-owner count.
 
 1. **Transport Parity Against Standalone Oracles (Fixed Grid & Closed Prescribed Planar ALE, Serial & MPI-2)**:
-   - Run `NativeImplicit` (`SharedCarrier` and `SuppliedPhaseSlip`), `KineticEuler` (sample slip and supplied drift), and both SSPRK2 limiters with both velocity choices. Compare the native corrector's transported species moles, kg, count, raw moments $M_0..M_4$, signed energy, advected volume, and directional packets with `advance_eqmom_fixed` or `advance_eqmom_planar_ale` at the same stage carrier flux. Check each standalone planar parcel's pressure work and independently close the native mixture's final volume and energy at its common temperature.
+   - Run `NativeImplicit` (`SharedCarrier` and `SuppliedPhaseSlip`), `KineticEuler` (sample slip and supplied drift), and both SSPRK2 limiters with both velocity choices. Compare the native corrector's transported species moles, kg, count, native segment channels, signed energy, advected volume, and directional packets with `advance_eqmom_fixed` or `advance_eqmom_planar_ale` at the same stage carrier flux. Check each standalone planar parcel's pressure work and independently close the native mixture's final volume and energy at its common temperature.
    - Exercise vacuum arrival, opposing zero-net-mass counterflow streams, and `TvdMc` whole-packet upstream return.
    - Integrate volume-dependent sampled slip against the recovered quadrature and independent ideal-gas endpoint volume at initialization and after prescribed planar motion (serial and MPI-2/4).
 2. **Constructive Sources in `ReactingMixtureCoupler` (Serial & MPI-2)**:

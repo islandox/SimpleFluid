@@ -122,7 +122,8 @@ struct Problem
 
     Problem(std::shared_ptr<Flow::Mesh> input, const std::function<Seed(Vector)>& seed,
         Scheme scheme = Scheme::NativeImplicit, bool supplied_drift = false, bool capillary = false,
-        std::vector<EqmomSegmentSpec> segments = {beta(), gamma()})
+        std::vector<EqmomSegmentSpec> segments = {beta(), gamma()},
+        EqmomClosureVersions versions = eqmom_test::centered_versions, double mass_scale = 1.)
         : mesh(std::move(input))
     {
         const auto lower = segments.front().lower_mass_kg == 0. ? EqmomLowerBoundaryPolicy::OpenZero
@@ -130,8 +131,8 @@ struct Problem
         const auto upper = std::isfinite(segments.back().upper_mass_kg) ? EqmomUpperBoundaryPolicy::FiniteOutletRequired
                                                                         : EqmomUpperBoundaryPolicy::Unbounded;
         family = std::make_shared<const EqmomPopulationSchema>(catalog, catalog->fingerprint(), family_name,
-            roles[bubble_phase], 1., std::vector<EqmomMassFraction>{{1, 0.}, {dissolved_species, 1.}, {3, 0.}},
-            std::move(segments), lower, upper, eqmom_test::centered_versions);
+            roles[bubble_phase], mass_scale, std::vector<EqmomMassFraction>{{1, 0.}, {dissolved_species, 1.}, {3, 0.}},
+            std::move(segments), lower, upper, versions);
         options.phase_roles.assign(roles.begin(), roles.end());
         options.eqmom_families = {nullptr, family, nullptr};
         options.eqmom_model.scheme = scheme;
@@ -175,7 +176,10 @@ struct Problem
                 {gas, {0., 0., carrier_moles}, initial_pressure, carrier_moles * reference_energy,
                     initial_temperature}};
             row.phase_numbers = {std::nullopt, count, std::nullopt};
-            const auto shape = eqmom_migrate_mass_pivots(*family, count, row.phases[bubble_phase].moles, start.bubbles);
+            auto pivots = start.bubbles;
+            for (auto& pivot : pivots)
+                pivot.mass_over_scale /= mass_scale;
+            const auto shape = eqmom_migrate_mass_pivots(*family, count, row.phases[bubble_phase].moles, pivots);
             row.eqmom_shape = {std::nullopt, shape, std::nullopt};
             row.velocity = start.velocity;
             if (supplied_drift)

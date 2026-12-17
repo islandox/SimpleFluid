@@ -24,6 +24,7 @@
 #include "solvers/MultiphysicsSolverCoupler.hh"
 #include "solvers/ScalarVoidFractionDriver.hh"
 #include "solvers/details/ALESpeciesVisit.hh"
+#include "solvers/unitTests/EqmomNativeBeta1Fixtures.hh"
 #include "utils/testing_environment.hh"
 
 #include <Teuchos_CommHelpers.hpp>
@@ -4250,11 +4251,12 @@ TEST(BoussinesqSpeciesPlanarALETest, EqmomMassTargetedNucleationUsesTheActualCel
     }
 }
 
-TEST(ReactingSpeciesModelTest, PreparedPreviewPreservesPublicationOrderAndRollback)
+void check_prepared_eqmom_publication(bool native_beta1)
 {
     namespace M = SimpleFluid::Testing::ReactingMixture;
     namespace R = SimpleFluid::Reacting;
     namespace E = R::eqmom_source_detail;
+    namespace B = R::native_beta1_test;
     using Flow = R::LowMachMixtureSolver;
     constexpr double cut_mass = 1e-11, target = cut_mass / 8;
     M::Mixture mixture(false, false, R::EnergyConvention::SensibleEnergy, 0);
@@ -4268,23 +4270,39 @@ TEST(ReactingSpeciesModelTest, PreparedPreviewPreservesPublicationOrderAndRollba
     options.reference_pressure = 101325.;
     options.rise_velocity_mode = SimpleFluid::BubbleRiseVelocityMode::ZeroSlip;
     options.free_surface_patches = {"zmax"};
-    options.population_substep_relative_tolerance = .01;
+    options.population_substep_relative_tolerance = native_beta1 ? .02 : .01;
     auto model = std::make_shared<R::BoussinesqEqmomOptions>();
     std::vector<R::EqmomMassFraction> fractions;
     for (const auto& species : mixture.catalog->species())
         fractions.push_back({species.id, species.id == M::gas_one ? 1. : 0.});
+    auto segments =
+        native_beta1 ? B::segments()
+                     : std::vector<R::EqmomSegmentSpec>{{0., cut_mass, R::EqmomKernelKind::Beta, 2, 3, 0,
+                                                            R::EqmomCoordinateKind::CubeRootPhysicalMass},
+                           {cut_mass, std::numeric_limits<double>::infinity(), R::EqmomKernelKind::ShiftedGamma, 1, 2}};
+    const auto lower =
+        native_beta1 ? R::EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum : R::EqmomLowerBoundaryPolicy::OpenZero;
+    const auto versions =
+        native_beta1 ? B::versions : R::EqmomClosureVersions{.inversion = R::EqmomInversionVersion::StrictCentered};
     model->schema = std::make_shared<const R::EqmomPopulationSchema>(mixture.catalog, mixture.catalog->fingerprint(),
-        "micro", Flow::PhaseRoleDescriptor{Flow::PhaseRole::DispersedGas, "micro"}, cut_mass, std::move(fractions),
-        std::vector<R::EqmomSegmentSpec>{
-            {0., cut_mass, R::EqmomKernelKind::Beta, 2, 3, 0, R::EqmomCoordinateKind::CubeRootPhysicalMass},
-            {cut_mass, std::numeric_limits<double>::infinity(), R::EqmomKernelKind::ShiftedGamma, 1, 2}},
-        R::EqmomLowerBoundaryPolicy::OpenZero, R::EqmomUpperBoundaryPolicy::Unbounded,
-        R::EqmomClosureVersions{.inversion = R::EqmomInversionVersion::StrictCentered});
+        "micro", Flow::PhaseRoleDescriptor{Flow::PhaseRole::DispersedGas, "micro"},
+        native_beta1 ? B::reference_mass : cut_mass, std::move(fractions), std::move(segments), lower,
+        R::EqmomUpperBoundaryPolicy::Unbounded, versions);
+    if (native_beta1)
+        model->beta_reduction = R::EqmomBetaReductionPolicy::qualification();
     model->slip_speed = [](double, double, double) { return 0.; };
     enum class Fault { None, Source, Publication };
     const int owner_rank = Tpetra::getDefaultComm()->getRank();
-    const auto events = [schema = model->schema, owner_rank](const R::ReactionContext& context, double duration,
-                            std::size_t owned, Fault fault)
+    std::array<double, 3> beta_mass{};
+    if (native_beta1)
+    {
+        const auto& schema = *model->schema;
+        const auto unit_stock = B::moments(schema, 1.);
+        for (std::size_t r = 0; r < beta_mass.size(); ++r)
+            beta_mass[r] = B::mass(schema, r, unit_stock.segment(schema, r));
+    }
+    const auto events = [schema = model->schema, owner_rank, native_beta1, beta_mass](
+                            const R::ReactionContext& context, double duration, std::size_t owned, Fault fault)
     {
         if (owner_rank != 0)
             return R::EqmomEventBatch{};
@@ -4299,9 +4317,17 @@ TEST(ReactingSpeciesModelTest, PreparedPreviewPreservesPublicationOrderAndRollba
         const R::EqmomTransferCounterpart donor = fault == Fault::Publication && owned == 0
             ? R::EqmomTransferCounterpart{R::EqmomReservoirExchange{"synthetic donor"}}
             : R::EqmomTransferCounterpart{R::EqmomPhaseExchange::Dissolved};
-        result.birth_kernels.push_back(R::make_eqmom_beta_birth_for_mean_mass(*schema,
-            (250000. + 100 * owned) * context.environment.bulkVolume, target,
-            {R::EqmomBetaBirthWidthBasis::FractionOfNearestEndpointDistance, .01}, donor));
+        const double rate = (250000. + 100 * owned) * context.environment.bulkVolume;
+        if (native_beta1)
+        {
+            for (const double kg : beta_mass)
+                result.birth_kernels.push_back(R::make_eqmom_beta_birth_for_mean_mass(
+                    *schema, rate, kg, {R::EqmomBetaBirthWidthBasis::AbsoluteLocal, 1. / 3.}, donor));
+            result.birth_kernels.push_back({3, {rate, .5, 0., 0.}, donor});
+        }
+        else
+            result.birth_kernels.push_back(R::make_eqmom_beta_birth_for_mean_mass(
+                *schema, rate, target, {R::EqmomBetaBirthWidthBasis::FractionOfNearestEndpointDistance, .01}, donor));
         return result;
     };
     Fault fault = Fault::None;
@@ -4332,7 +4358,11 @@ TEST(ReactingSpeciesModelTest, PreparedPreviewPreservesPublicationOrderAndRollba
     setenv("SIMPLEFLUID_EQMOM_NODE_MODE", "threads", 1);
     auto candidate = TypedSpeciesSurface::make_with_settings(options, 60, 8, true);
     auto& gas = *candidate.coupling->find_reacting_gas_model();
-    const auto accepted = gas.species_event_receipt();
+    const M::SavedReactingState<TypedSpeciesSurface::Model> accepted(gas);
+    const std::vector<R::EqmomCompactShapeState> accepted_shapes(gas.eqmom_shapes().begin(), gas.eqmom_shapes().end());
+    const auto accepted_geometry = capture_geometry(*candidate.mesh);
+    const auto accepted_primary = capture_primary(*candidate.solver);
+    const auto accepted_history = candidate.coupling->free_surface_history().size();
     for (const auto injection : {Fault::Source, Fault::Publication})
     {
         fault = injection;
@@ -4358,8 +4388,26 @@ TEST(ReactingSpeciesModelTest, PreparedPreviewPreservesPublicationOrderAndRollba
             else
                 EXPECT_STREQ(error.what(), "Reacting joint species and population preview failed on another rank.");
         }
-        EXPECT_EQ(gas.species_event_receipt(), accepted);
+        accepted.expect_restored(gas);
         EXPECT_EQ(candidate.solver->time(), 0.);
+        EXPECT_EQ(candidate.coupling->free_surface_history().size(), accepted_history);
+        const auto geometry = capture_geometry(*candidate.mesh);
+        EXPECT_GT(geometry.epoch, accepted_geometry.epoch);
+        EXPECT_EQ(geometry.cell_volumes, accepted_geometry.cell_volumes);
+        EXPECT_EQ(geometry.cell_centroids, accepted_geometry.cell_centroids);
+        EXPECT_EQ(geometry.face_centroids, accepted_geometry.face_centroids);
+        const auto primary = capture_primary(*candidate.solver);
+        EXPECT_EQ(primary.temperature, accepted_primary.temperature);
+        EXPECT_EQ(primary.pressure, accepted_primary.pressure);
+        EXPECT_EQ(primary.velocity, accepted_primary.velocity);
+        ASSERT_EQ(gas.eqmom_shapes().size(), accepted_shapes.size());
+        for (std::size_t c = 0; c < accepted_shapes.size(); ++c)
+        {
+            EXPECT_EQ(gas.eqmom_shapes()[c].omitted_count_segment, accepted_shapes[c].omitted_count_segment);
+            EXPECT_EQ(
+                gas.eqmom_shapes()[c].omitted_mass_moment_segment, accepted_shapes[c].omitted_mass_moment_segment);
+            EXPECT_EQ(gas.eqmom_shapes()[c].extra_scalars, accepted_shapes[c].extra_scalars);
+        }
         if (owner_rank == 0 && candidate.mesh->num_owned_cells())
             EXPECT_EQ(failed, 0);
         else
@@ -4382,6 +4430,21 @@ TEST(ReactingSpeciesModelTest, PreparedPreviewPreservesPublicationOrderAndRollba
         EXPECT_EQ(gas.eqmom_shapes()[owned].extra_scalars, reference.eqmom_shapes()[owned].extra_scalars);
         EXPECT_EQ(gas.population_ledgers()[owned].substeps, reference.population_ledgers()[owned].substeps);
         EXPECT_EQ(gas.thermal_source().value(cell), reference.thermal_source().value(cell));
+        if (native_beta1 && owner_rank == 0)
+        {
+            const auto& schema = *model->schema;
+            const double number = gas.population_number_field("micro").value(cell) * candidate.mesh->cell_volume(cell);
+            const auto stock = gas.cell_species_state(cell);
+            const auto actual = eqmom_unpack_moments(
+                schema, number, stock.dispersedPopulations.front().amounts, gas.eqmom_shapes()[owned]);
+            auto expected = B::moments(schema, number / 4.);
+            auto tail = expected.segment(schema, 3);
+            for (std::size_t k = 0; k < tail.size(); ++k)
+                tail[k] = std::ldexp(number / 4., -static_cast<int>(k));
+            ASSERT_GT(number, 0.);
+            for (std::size_t k = 0; k < expected.moments.size(); ++k)
+                EXPECT_NEAR(actual.moments[k], expected.moments[k], 2e-9 * expected.moments[k]);
+        }
     }
 
     const auto expect_ordinary = [&](const SimpleFluid::ReactingGasOptions& settings)
@@ -4406,6 +4469,16 @@ TEST(ReactingSpeciesModelTest, PreparedPreviewPreservesPublicationOrderAndRollba
 
     if (mode) setenv("SIMPLEFLUID_EQMOM_NODE_MODE", mode->c_str(), 1);
     else unsetenv("SIMPLEFLUID_EQMOM_NODE_MODE");
+}
+
+TEST(ReactingSpeciesModelTest, PreparedPreviewPreservesPublicationOrderAndRollback)
+{
+    check_prepared_eqmom_publication(false);
+}
+
+TEST(BoussinesqSpeciesPlanarALETest, NativeBeta1PreparedAndOrdinaryPublicationAgreeAfterRollback)
+{
+    check_prepared_eqmom_publication(true);
 }
 
 TEST(BoussinesqSpeciesPlanarALETest, EqmomTrialReductionKeepsResolvedBetaAcrossCorrectorReplay)
