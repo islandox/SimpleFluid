@@ -49,6 +49,9 @@ private:
 
 SIMPLEFLUID_EQUATIONS_LOCAL EqmomFilmValues film_values(
     const SourceWork& work, const EqmomSecondaryPoint& point, FilmCoefficientReuse* reuse);
+SIMPLEFLUID_EQUATIONS_LOCAL void add_film_signature(const EqmomPopulationSchema& schema,
+    const eqmom_source_detail::EqmomOverlap& overlap, MomentSums& sums, std::size_t donor, double local, double before,
+    double after, double original_weight, int shift);
 SIMPLEFLUID_EQUATIONS_LOCAL bool solve_continuous_film(SourceWork& work, std::size_t species, double available,
     bool complete_dissolution, FilmCoefficientReuse* reuse, double& solved, std::vector<EqmomSecondaryPoint>& points,
     std::vector<FilmSample>& samples, BirthBudget* budget = nullptr);

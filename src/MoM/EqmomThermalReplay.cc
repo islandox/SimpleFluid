@@ -948,8 +948,7 @@ void validate_mapped_allocations(const EqmomPopulationSchema& schema, const Eqmo
                     const auto route = routing.route(donor, a.donor_mass_kg, a.product_mass_kg, a.count);
                     if (route.outlet == eqmom_source_detail::OverlapOutlet::None)
                     {
-                        routing.for_each_film_destination(route, donor, a.donor_mass_kg, a.product_mass_kg, a.count,
-                            [&](std::size_t final, double count)
+                        route.for_each([&](std::size_t final, double count)
                             { expected_film.emplace_back(donor, final, a.donor_mass_kg, a.product_mass_kg, count); });
                     }
                     else

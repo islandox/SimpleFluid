@@ -216,7 +216,7 @@ struct EqmomDissolvedFilmReceipt
     /// Uptake, surviving shrinkage, then complete lower exits. The dissolved entries have the opposite sign.
     /// The kg expansion retains the paired transfer including any part below the native mole lattice.
     std::optional<std::array<EqmomFilmMaterialGroup, 3>> grouped_material;
-    /// Frozen smooth-join decisions by donor segment. Empty when the physical floor is disabled.
+    /// Frozen smooth-join decisions by donor segment. Includes binary64 retention even at zero physical floor.
     struct Retention
     {
         bool forward = false, backward = false;
