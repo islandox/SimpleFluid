@@ -43,6 +43,10 @@ struct PanelPeak
     double mode, width, lo, hi;
 };
 
+/** Finite interior Beta density times panel length, in raised binary units. */
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL double lifted_beta_weight(
+    double a, double b, double x, double length, int shift);
+
 /** Film children use the tighter native predecessor certificate. The retention parent stays on Legacy. */
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> routed_positive_rule(const PanelRequest& request,
     const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, PanelStatistics* stats = nullptr);
