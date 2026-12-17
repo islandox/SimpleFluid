@@ -213,6 +213,19 @@ For each restricted order $k=0,\ldots,4$, increase the first kernel shape by $k$
 
 If any nonzero trailing tail leaves a difference at most 1% of the enclosing probability, integrate all five orders together. Use 50% for a normal bound when the Beta tail is deep or the interval width is at most 1% of its lower coordinate. This covers steep panels where separate CDF errors can distort the conditional mean. At each node, multiply the base density weight successively by $x E[X^k]/E[X^{k+1}]$ using full-support moments. Check whole and split probabilities for every order before applying the corresponding parent moment scale. When all orders are normal and the physical mass span is at most its midpoint, match the centered mass using the same restricted count for both measures. This keeps count normalization roundoff out of the weight correction.
 
+For narrow interior restrictions with an enclosing count probability below
+$2^{-900}$, the whole panel and both halves share the binary lift
+$s=\max(512,\operatorname{ilogb}(N))$ for parent count $N$. The lift acts
+before the panel width and quadrature weights are applied. A Beta density
+that loses normal precision can use separate half powers or a resolved
+density anchor. A ShiftedGamma restriction whose enclosing count probability
+is already subnormal keeps its direct derivative and original rejection checks.
+Compare all five normalized orders in the same units at $10^{-11}$. Combine
+each split result with its full-support extensive scale before restoring
+$2^{-s}$. Raw positive rules restore the component count on each node before
+matching. Their stationary cache also checks the density shift. Omission
+decisions continue to use the original units and enclosing probabilities.
+
 A continuous Beta or ShiftedGamma tail requires a normal parent count and all five enclosing probabilities at most $2^{-200}$ for omission. With that proof, omit a subnormal restricted count before quadrature or cache lookup, independent of whether the panel would certify. Unresolved physical mass bounds still reject. For a normal restricted count, omission additionally requires numerical failure and either an original extensive order below the normal range or an enclosing probability strictly below $2^{-850}$. A large count can lift such a probability into a normal extensive order. The $2^{-200}$ test bounds the omitted fraction of each parent moment. The physical kg functional has nonnegative coefficients, so the same bound applies to parent kg. Each represented parent spans fewer than $2^{53}$ binary64 ULPs, giving a contribution below $2^{-147}$ of one parent ULP per omitted panel.
 
 When the restricted count rounds to zero and higher orders survive, the positive rule returns no nodes only if the tail passes these checks. Otherwise it rejects the restriction. A narrow interval can also fail the whole-versus-split probability check after all five bounds are available. Both estimates must be below the normal range, and the enclosing probability times the corresponding parent moment must itself be below the normal range. The same parent and five probability checks still apply. The standalone analytic query continues to reject an unresolved narrow restriction.

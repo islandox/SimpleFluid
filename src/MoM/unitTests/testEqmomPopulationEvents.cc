@@ -7376,6 +7376,90 @@ struct Run29Cell24048
     }
 };
 
+TEST(EqmomEndpointQuadratureTest, Run36Step15Cell24600NarrowBetaTail)
+{
+    namespace Source = eqmom_source_detail;
+    const auto schema = Run29Cell24048::make_schema();
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 1};
+    constexpr auto beta = EqmomKernelKind::Beta;
+    constexpr double lo = .74999829472764024, hi = .74999832137252087;
+    constexpr EqmomPrimaryComponent captured{2271056.2302454826, .0079207078973760597, 0., .0018708514748078354};
+    // Independent 80-decimal-digit integration of the local binomial
+    // series at the midpoint using the binary64 shape parameters.
+    constexpr std::array expected{2.245018286301209075e-310, 1.683759916267117518e-310, 1.262817088362673108e-310,
+        9.471106796485762486e-311, 7.103314072724758845e-311};
+    constexpr std::array large_expected{9.885348748315848271e-297, 7.413994835720632132e-297, 5.560483582681582868e-297,
+        4.170353278950743172e-297, 3.127757903183642692e-297};
+    auto large = captured;
+    large.weight = 1e20;
+    const auto small = eqmom_restricted_moments(beta, captured, lo, hi);
+    const auto raised = eqmom_restricted_moments(beta, large, lo, hi);
+    for (std::size_t k = 0; k < small.size(); ++k)
+    {
+        SCOPED_TRACE(k);
+        ASSERT_EQ(std::fpclassify(small[k]), FP_SUBNORMAL);
+        ASSERT_TRUE(std::isnormal(raised[k]));
+        EXPECT_LE(std::abs(small[k] - expected[k]), std::numeric_limits<double>::denorm_min());
+        near_source(raised[k], large_expected[k], 16 * std::numeric_limits<double>::epsilon());
+    }
+
+    auto enormous = large;
+    enormous.weight = std::scalbn(large.weight, 900);
+    const auto scaled = eqmom_restricted_moments(beta, enormous, lo, hi);
+    for (std::size_t k = 0; k < raised.size(); ++k)
+        EXPECT_EQ(scaled[k], std::scalbn(raised[k], 900));
+
+    // All five enclosing probabilities meet the existing tail bound.
+    // Only the captured subnormal count qualifies for pre-rule omission.
+    EXPECT_TRUE(Source::negligible_subnormal_count(beta, captured, lo, hi));
+    EXPECT_FALSE(Source::negligible_subnormal_count(beta, large, lo, hi));
+    for (const auto policy : rule_policies)
+    {
+        EXPECT_TRUE(Source::positive_rule(beta, captured, lo, hi, coordinate, 0, false, policy).empty());
+        ASSERT_NO_FATAL_FAILURE(check_endpoint_panel(schema, 1, large, lo, hi, 0, false, 0x1p512, policy));
+    }
+    Source::PositiveRuleCache cache{lo, hi, {}};
+    EXPECT_TRUE(Source::cached_positive_rule(beta, captured, lo, hi, coordinate, cache).empty());
+    EXPECT_TRUE(cache.panels.empty());
+    const auto fresh = Source::cached_positive_rule(beta, large, lo, hi, coordinate, cache);
+    ASSERT_FALSE(fresh.empty());
+    const auto reused = Source::cached_positive_rule(beta, large, lo, hi, coordinate, cache);
+    EXPECT_TRUE(std::ranges::equal(fresh, reused, [](const auto& a, const auto& b)
+        { return a.local == b.local && a.weight == b.weight && a.mass_kg == b.mass_kg; }));
+    Source::PanelStatistics stats;
+    EXPECT_TRUE(Source::routed_positive_rule({beta, captured, lo, hi, 0, false, false}, coordinate, &stats).empty());
+    EXPECT_FALSE(Source::routed_positive_rule({beta, large, lo, hi, 0, false, false}, coordinate, &stats).empty());
+    EXPECT_GE(stats.narrow_targets, 2u);
+}
+
+TEST(EqmomEndpointQuadratureTest, NarrowBetaLiftRecoversNormalFirstMomentBeyondUnitRange)
+{
+    // The uniform panel's first moment is below the unit lattice even
+    // with a 512-bit lift. The parent makes it normal in extensive units.
+    constexpr EqmomPrimaryComponent uniform{0x1p950, .5, 0., .5};
+    constexpr double lo = 0x1p-920, hi = lo + 0x1p-930;
+    const auto raw = eqmom_restricted_moments(EqmomKernelKind::Beta, uniform, lo, hi);
+    const double count = (hi - lo) * uniform.weight;
+    near_source(raw[0], count, 16 * std::numeric_limits<double>::epsilon());
+    ASSERT_TRUE(std::isnormal(raw[1]));
+    near_source(raw[1], count * std::midpoint(lo, hi), 16 * std::numeric_limits<double>::epsilon());
+    for (std::size_t k = 2; k < raw.size(); ++k)
+        EXPECT_EQ(raw[k], 0.);
+}
+
+TEST(EqmomEndpointQuadratureTest, NarrowGammaLiftsBeforeApplyingThePanelLength)
+{
+    // The exponential density is normal while the interval probability is
+    // subnormal. Its analytic integral is available without CDF subtraction.
+    constexpr double start = 700., h = 0x1p-30, scale = 0x1p-7;
+    constexpr EqmomPrimaryComponent exponential{0x1p100, scale, 0., scale};
+    const double expected = std::scalbn(std::exp(-start), 100) * -std::expm1(-h);
+    const auto raw =
+        eqmom_restricted_moments(EqmomKernelKind::ShiftedGamma, exponential, start * scale, (start + h) * scale);
+    EXPECT_EQ(std::fpclassify(expected / exponential.weight), FP_SUBNORMAL);
+    near_source(raw[0], expected, 1e-12);
+}
+
 TEST(EqmomOverlapTest, RequiresNormalFourthOrderAtGammaJoin)
 {
     namespace E = eqmom_source_detail;
@@ -9992,6 +10076,103 @@ TEST(EqmomOverlapTest, Run35Cell24476AdjacentCorrectorsKeepNewbornWeightsAndExit
     }
     RecordProperty("maximum_corrector_relative_change", testing::PrintToString(maximum_change));
     RecordProperty("maximum_unit_weight_error", testing::PrintToString(maximum_weight_error));
+}
+
+TEST(EqmomOverlapTest, Run36Step15Cell24600AcceptsCapturedTerminalLeaf)
+{
+    const auto schema = Run29::make_schema();
+    ASSERT_EQ(schema.fingerprint(), 17337481015724464536ULL);
+
+    // Run 36 leaf_v1. Driver step 15, rank 2, owned index 8465.
+    // The native aggregate and base are identical, with zero incoming cohort atoms.
+    constexpr double start = .022887499999999998, midpoint = .022887512207031249;
+    constexpr double duration = 2.4414062500810463e-08, end = start + duration;
+    constexpr double dissolved = 4.9457857898789823e-06, dispersed = 5.4607699226953796e-06;
+    constexpr double volume = 4.8030273280217815e-07, equilibrium = 20.934056787912979;
+    const EqmomExpandedMoments captured{{6740372188.0541811, 4615650664.0314865, 2275528474.4001503, 2271056.2302454826,
+        17988.373018290498, 69.436608052001361, 3.7324458332039697e-54, 1.9151975420571302e-56, 4.0425197128839111e-59,
+        0., 0., 0., 0., 0.}};
+    const auto initial = Run29::stocks(schema, dissolved, dispersed);
+    const auto& gas = initial.dispersedPopulations.front().amounts;
+    const double count = family_number(schema, captured);
+    const EqmomPopulationState state{count, eqmom_pack_moments(schema, count, gas, captured)};
+    ASSERT_EQ(eqmom_unpack_moments(schema, count, gas, state.shape), captured);
+    const auto inversion = invert_eqmom_moments(schema, captured);
+    ASSERT_TRUE(inversion.valid());
+    for (std::size_t segment = 0; segment < 3; ++segment)
+        EXPECT_EQ(inversion.segments[segment].status, EqmomInversionStatus::OneKernel);
+    EXPECT_EQ(inversion.segments.back().status, EqmomInversionStatus::Empty);
+
+    // Invert the host nucleation equilibrium at 101325 Pa to recover T and
+    // evaluate the host surface tension, Winter2022 diffusivity and liquid EOS.
+    constexpr double temperature = 333.5762481031118, tension = .07090316682237434;
+    constexpr double diffusivity = 1.019907432211699e-08, density = 1512.2701350612876;
+    constexpr double birth_mass = 2.2809134927749643e-21;
+    // The capture has no local power or bulk volume. Use the nominal power
+    // density and captured liquid volume for the unused candidate birth rate.
+    constexpr double birth_rate = 5.6576e9 * 1.5e-7 * volume * Run29::molar_mass / birth_mass;
+    const auto build_events = [&](const CellSpeciesState& stocks, double t, double h)
+    {
+        auto events = batch(schema, h);
+        events.step_id = 14;
+        events.substep_id = 39;
+        events.start_time_s = t;
+        events.bulk_volume_m3 = volume;
+        events.lower_outlet = EqmomPhaseExchange::Dissolved;
+        // The other liquid stocks are frozen across the leaf. Only the
+        // dissolved H2 mass changes the stage volume at fixed T and pressure.
+        const double delta = Run29::dissolved(schema, stocks) - dissolved;
+        events.film = EqmomImplicitFilm{Run29::hydrogen, std::fma(delta, Run29::molar_mass / density, volume),
+            Source::FrozenMassFilmLaw(captured_film, temperature, tension, diffusivity, density)};
+        events.birth_equilibrium_mol_per_m3 = equilibrium;
+        events.birth_kernels.push_back(make_eqmom_beta_birth_for_mean_mass(
+            schema, birth_rate, birth_mass, relative_birth, EqmomPhaseExchange::Dissolved));
+        return events;
+    };
+    std::vector<std::array<double, 5>> stages;
+    const auto refresh = [&](const CellSpeciesState& stocks, double t, double h)
+    {
+        auto events = build_events(stocks, t, h);
+        stages.push_back({t, h, events.film->liquid_volume_m3, events.birth_equilibrium_mol_per_m3.value(),
+            Run29::dissolved(schema, stocks)});
+        return events;
+    };
+    // Run 36 already exhausted its 12 halvings at dyadic node 7680.
+    auto controls = Run34Cell8273Fixture::controls();
+    controls.max_halvings = 0;
+    Source::SubstepSchedule schedule;
+    Source::NativeMaterialSteps material;
+    const auto events = build_events(initial, start, duration);
+    const auto result = Source::advance_window_substepped(
+        schema, initial, state, events, controls, refresh, &schedule, nullptr, false, nullptr, &material);
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    EXPECT_EQ(result.attempted_steps, 3u);
+    EXPECT_EQ(result.refinements, 0u);
+    EXPECT_EQ(result.crossing_refinements, 0u);
+    EXPECT_TRUE(schedule.leaves.empty());
+    ASSERT_EQ(stages.size(), 3u);
+    EXPECT_EQ(stages[0], (std::array{start, duration, volume, equilibrium, dissolved}));
+    EXPECT_EQ(stages[1], (std::array{start, midpoint - start, volume, equilibrium, dissolved}));
+    EXPECT_EQ(stages[2][0], midpoint);
+    EXPECT_EQ(stages[2][1], end - midpoint);
+
+    // Only the two half-steps publish replay. IDs 39 and 40 were captured;
+    // acceptance of the refreshed right half newly produces trial 41.
+    ASSERT_EQ(result.replay.size(), 2u);
+    EXPECT_EQ(result.replay.front()->substep_id, 40u);
+    EXPECT_EQ(result.replay.back()->substep_id, 41u);
+    EXPECT_EQ(result.replay.front()->predecessor_moments, captured);
+    for (const auto& half : result.replay)
+    {
+        EXPECT_EQ(half->step_id, 14u);
+        EXPECT_FALSE(half->beta_reduction);
+        EXPECT_FALSE(std::ranges::any_of(
+            half->allocations, [](const auto& allocation) { return allocation.kind == EqmomAllocationKind::Birth; }));
+    }
+    ASSERT_NO_FATAL_FAILURE(check_closed_window(schema, initial, result, material));
+    RecordProperty("leaf_count", testing::PrintToString(result.endpoint->population.number));
+    RecordProperty("leaf_dissolved", testing::PrintToString(Run29::dissolved(schema, result.endpoint->species)));
+    RecordProperty("leaf_dispersed", testing::PrintToString(Run29::dispersed(schema, result.endpoint->species)));
 }
 } // namespace
 } // namespace SimpleFluid::Reacting::phase22_probes
