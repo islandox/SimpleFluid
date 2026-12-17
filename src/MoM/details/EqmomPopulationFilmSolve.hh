@@ -49,7 +49,7 @@ private:
 
 SIMPLEFLUID_EQUATIONS_LOCAL EqmomFilmValues film_values(
     const SourceWork& work, const EqmomSecondaryPoint& point, FilmCoefficientReuse* reuse);
-SIMPLEFLUID_EQUATIONS_LOCAL bool solve_continuous_film(const SourceWork& work, std::size_t species,
-    double available, bool complete_dissolution, FilmCoefficientReuse* reuse, double& solved,
-    std::vector<EqmomSecondaryPoint>& points, std::vector<FilmSample>& samples);
+SIMPLEFLUID_EQUATIONS_LOCAL bool solve_continuous_film(const SourceWork& work, std::size_t species, double available,
+    bool complete_dissolution, FilmCoefficientReuse* reuse, double& solved, std::vector<EqmomSecondaryPoint>& points,
+    std::vector<FilmSample>& samples, BirthBudget* budget = nullptr);
 } // namespace SimpleFluid::Reacting::eqmom_event_detail

@@ -778,6 +778,41 @@ TEST(EqmomThermalReplayTest, CompleteFilmDissolutionReplaysExactVacuum)
     EXPECT_TRUE(replay.final.family.points.empty());
 }
 
+TEST(EqmomThermalReplayTest, ConditionalFilmKeepsAnIndependentHardCutReservoirSeparate)
+{
+    const Case c;
+    constexpr double unit = xscale / molecular_weight;
+    const std::vector moles{1.5 * unit};
+    CellSpeciesState stocks(*c.catalog);
+    stocks.dispersedPopulations.push_back({c.schema.population(), moles});
+    stocks.set_amount(*c.catalog, 1, SpeciesPhase::Dissolved, 8. * unit);
+    const EqmomPopulationState pre{1., eqmom_initialize_monodisperse(c.schema, 1., moles)};
+    auto moments = eqmom_unpack_moments(c.schema, 1., moles, pre.shape);
+    auto rule = build_eqmom_quadrature(c.schema, moments, invert_eqmom_moments(c.schema, moments));
+    EqmomEventBatch events;
+    events.family_fingerprint = c.schema.fingerprint();
+    events.duration_s = 1.;
+    events.birth_equilibrium_mol_per_m3 = 8. * unit;
+    events.film = EqmomImplicitFilm{
+        1, 1., [](const EqmomSecondaryPoint&, std::uint32_t) { return EqmomFilmValues{1., 1., 8.75 * unit}; }};
+    events.lower_outlet = EqmomReservoirExchange{"vent"};
+    events.birth_atoms = {{1., 2.5 * xscale, EqmomPhaseExchange::Dissolved}};
+    const auto update = advance_eqmom_population(c.schema, stocks, pre, events);
+    ASSERT_TRUE(update.accepted()) << update.diagnostic;
+    const auto& after = *update.endpoint;
+    const Plan plan{{1., moles, std::move(moments), std::move(rule)},
+        {after.population.number, dispersed(c, after.species), after.moments, after.quadrature}, update.replay};
+    // Half the donor dissolves and supports births. The vent takes the other half.
+    const auto replay = evaluate(c, plan, p0);
+    ASSERT_EQ(replay.materials.size(), 3u);
+    EXPECT_EQ(replay.materials[1].kind, EqmomAllocationKind::LowerOutlet);
+    near(replay.materials[1].family_mole_change.front(), -.75 * unit);
+    near(replay.materials[2].family_mole_change.front(), .75 * unit);
+    near(replay.final.phases.front().moles.front(), 8. * unit);
+    near(replay.final.family.total_mass_kg, .75 * xscale);
+    EXPECT_LT(replay.external_energy_J, 0.);
+}
+
 TEST(EqmomThermalReplayTest, OverlapRoutesUseConditionalCrossingMassAtEachJoin)
 {
     const Case base;
@@ -1856,6 +1891,71 @@ TEST(EqmomTargetedBirthThermalReplayTest, BroadenedBirthReplaysChronologicallyWi
         capillary_volume += sample.weight * reference.volume;
     }
     near(replay.final.family.total_volume_m3, capillary_volume.value());
+}
+
+TEST(EqmomTargetedBirthThermalReplayTest, SlidingBirthAndFilmKeepTheirGrossTransfersAcrossPressureReplay)
+{
+    using namespace replay_reference;
+    const Case c;
+    constexpr double unit = xscale / molecular_weight, dissolved = 8. * unit, target = 1.375 * xscale;
+    const std::vector moles{3. * unit};
+    CellSpeciesState stocks(*c.catalog);
+    stocks.dispersedPopulations.push_back({c.schema.population(), moles});
+    stocks.set_amount(*c.catalog, 1, SpeciesPhase::Dissolved, dissolved);
+    const EqmomPopulationState predecessor{1., eqmom_initialize_monodisperse(c.schema, 1., moles)};
+    auto moments = eqmom_unpack_moments(c.schema, 1., moles, predecessor.shape);
+    auto rule = build_eqmom_quadrature(c.schema, moments, invert_eqmom_moments(c.schema, moments));
+
+    EqmomEventBatch events;
+    events.family_fingerprint = c.schema.fingerprint();
+    events.duration_s = 1.;
+    events.lower_outlet = EqmomPhaseExchange::Dissolved;
+    events.birth_equilibrium_mol_per_m3 = dissolved;
+    events.film = EqmomImplicitFilm{1, 1., [](const EqmomSecondaryPoint&, std::uint32_t regime)
+        { return EqmomFilmValues{regime == 22 ? .5 : 0., 1., 9. * unit}; }};
+    events.birth_kernels = {make_eqmom_beta_birth_for_mean_mass(c.schema, 2., target,
+        {EqmomBetaBirthWidthBasis::FractionOfNearestEndpointDistance, .01}, EqmomPhaseExchange::Dissolved)};
+    const auto update = advance_eqmom_population_substepped(c.schema, stocks, predecessor, events);
+    ASSERT_TRUE(update.accepted()) << update.diagnostic;
+    ASSERT_EQ(update.replay.size(), 2u);
+    const auto& endpoint = *update.endpoint;
+    // One tail bubble returns a quarter of the mole unit in each half-step.
+    // At the threshold each half consumes precisely that amount in the Beta births.
+    near(endpoint.population.number, 1. + .5 * xscale / target);
+    near(endpoint.species.amount(*c.catalog, 1, SpeciesPhase::Dissolved), dissolved);
+    const Plan plan{{1., moles, std::move(moments), std::move(rule)},
+        {endpoint.population.number, dispersed(c, endpoint.species), endpoint.moments, endpoint.quadrature},
+        update.replay};
+    double reference_volume = 0.;
+    for (const double pressure : {p0, 1.125 * p0})
+    {
+        const auto replay = evaluate(c, plan, pressure, 0., 0., dissolved);
+        ASSERT_EQ(replay.anchors.size(), 2u);
+        std::array<Sum, 2> born, dissolved_by_film;
+        for (const auto& material : replay.materials)
+        {
+            if (material.kind != EqmomAllocationKind::Birth && material.kind != EqmomAllocationKind::Film)
+                continue;
+            ASSERT_EQ(material.family_mole_change.size(), 1u);
+            ASSERT_LT(material.substep, born.size());
+            if (material.kind == EqmomAllocationKind::Birth)
+                born[material.substep] += material.family_mole_change.front();
+            else
+                dissolved_by_film[material.substep] += -material.family_mole_change.front();
+        }
+        for (std::size_t i = 0; i < born.size(); ++i)
+        {
+            near(born[i].value(), .25 * unit);
+            near(dissolved_by_film[i].value(), .25 * unit);
+        }
+        near(replay.final.phases.front().moles.front(), dissolved);
+        near(replay.final.family.total_mass_kg, 3. * xscale);
+        EXPECT_EQ(replay.external_energy_J, 0.);
+        if (pressure == p0)
+            reference_volume = replay.final.family.total_volume_m3;
+        else
+            EXPECT_LT(replay.final.family.total_volume_m3, reference_volume);
+    }
 }
 
 TEST(EqmomCoordinateThermalReplayTest, MixedChronologicalCrossingReconcilesEnergyAndRejectsChangedAllocations)

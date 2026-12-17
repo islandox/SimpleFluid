@@ -132,10 +132,12 @@ class ContinuousFilm
     };
 
 public:
-    ContinuousFilm(const SourceWork& w, std::size_t s, double old_moles, FilmCoefficientReuse* reuse)
-        : work(w), law(*w.batch.film), coefficient_reuse(reuse), available(old_moles),
-          molar_mass(w.schema.catalog().species()[s].molarMass), lower(w.schema.segments().front().lower_mass_kg),
-          limit(w.overlap ? w.pre.moles[s] : old_moles + w.pre.moles[s]), species(s)
+    ContinuousFilm(const SourceWork& w, std::size_t s, double old_moles, FilmCoefficientReuse* reuse,
+        BirthBudget* births = nullptr)
+        : work(w), law(*w.batch.film), coefficient_reuse(reuse), budget(births), incremental(w.overlap || births),
+          available(old_moles), molar_mass(w.schema.catalog().species()[s].molarMass),
+          lower(w.schema.segments().front().lower_mass_kg),
+          limit(incremental ? w.pre.moles[s] : old_moles + w.pre.moles[s]), species(s)
     {
         const std::size_t donors = work.overlap ? work.schema.segments().size() : 1;
         if (work.overlap)
@@ -261,7 +263,21 @@ public:
         // Atomic jumps are retained. If one skips zero, no continuous root
         // can certify that substep and the source integrator can refine it.
         require(nonnegative(limit), IntegrationFailure, "Unrepresentable EQMOM continuous film inventory.");
-        if (allow_acceleration)
+        if (budget && budget->threshold_increment <= limit)
+        {
+            // The unshifted residual at the switch is -D*. Keep this exact
+            // panel partition and these samples when the duty is fractional.
+            const double delta = budget->threshold_increment;
+            std::vector<Partition> partitions(components.size());
+            require(
+                locate_panels(delta, partitions, false), IntegrationFailure, "EQMOM film threshold partition failed.");
+            const double residual = evaluate(delta, partitions, points, samples, false).first;
+            certify_predecessor(points);
+            if (budget->select(-residual))
+                return law.liquid_volume_m3 * *work.batch.birth_equilibrium_mol_per_m3;
+            initial = -budget->debit;
+        }
+        else if (!budget && allow_acceleration)
         {
             try
             {
@@ -284,7 +300,7 @@ public:
         }
         if (const auto solved = solve_bracketed(initial, points, samples, false))
         {
-            const double stock = work.overlap ? available + *solved : *solved;
+            const double stock = incremental ? available + *solved : *solved;
             require(nonnegative(stock), IntegrationFailure, "Unrepresentable EQMOM continuous film dissolved stock.");
             return stock;
         }
@@ -295,6 +311,8 @@ private:
     const SourceWork& work;
     const EqmomImplicitFilm& law;
     FilmCoefficientReuse* coefficient_reuse;
+    BirthBudget* budget;
+    bool incremental;
     double available, molar_mass, lower, limit;
     std::size_t species;
     bool allow_acceleration = true;
@@ -310,16 +328,23 @@ private:
     {
         constexpr double epsilon = std::numeric_limits<double>::epsilon();
         const double scale =
-            work.overlap ? std::max(work.pre.moles[species], std::abs(dissolved)) : std::max(available, dissolved);
+            incremental ? std::max(work.pre.moles[species], std::abs(dissolved)) : std::max(available, dissolved);
         return std::abs(residual) <= 8 * epsilon * scale;
     }
 
     std::optional<double> solve_bracketed(
         double initial, std::vector<EqmomSecondaryPoint>& points, std::vector<FilmSample>& samples, bool accelerated)
     {
-        // An overlap trial is the change in dissolved moles. Keep the increment on its
-        // own binary64 scale even if the published liquid stock rounds to its old value.
-        double lo = work.overlap ? -available : 0., hi = limit;
+        // Keep the increment on its own scale even if the published liquid
+        // stock rounds to its old value. Only search the selected branch.
+        double lo = incremental ? -available : 0., hi = limit;
+        if (budget)
+        {
+            if (budget->debit > 0)
+                lo = budget->threshold_increment;
+            else
+                hi = std::min(hi, budget->threshold_increment);
+        }
         double dissolved = std::clamp(initial, lo, hi);
         double last = dissolved, last_residual = 0.;
         std::vector<Partition> partitions(components.size());
@@ -405,7 +430,7 @@ private:
                              values.transfer_area_m2;
         require(nonnegative(alpha), IntegrationFailure, "Unrepresentable EQMOM continuous film coefficient.");
         FilmProbe probe{point.local_coordinate, point.physical_mass_kg, alpha, values.equilibrium_mol_per_m3, {}};
-        if (work.overlap && alpha > 0)
+        if (incremental && alpha > 0)
         {
             const double equilibrium_moles = law.liquid_volume_m3 * probe.equilibrium;
             if (std::isfinite(equilibrium_moles))
@@ -422,10 +447,12 @@ private:
 
     double driving_force(const FilmProbe& p, double dissolved) const
     {
-        if (!work.overlap)
+        if (!incremental)
             return std::fma(-law.liquid_volume_m3, p.equilibrium, dissolved);
         if (p.alpha == 0)
             return 0.;
+        if (budget && dissolved == budget->threshold_increment)
+            return law.liquid_volume_m3 * (*work.batch.birth_equilibrium_mol_per_m3 - p.equilibrium);
         Sum drive = p.initial_drive;
         drive += dissolved;
         return drive.value();
@@ -806,12 +833,16 @@ private:
         Sum balance, slope;
         FilmMaterial material;
         balance += dissolved;
-        if (!work.overlap)
+        if (!incremental)
             balance += -available;
+        if (budget)
+            balance += budget->debit;
+        bool all_exit = true;
         slope += 1.;
         const auto add = [&](const EqmomSecondaryPoint& point, const FilmProbe& p, double mass)
         {
             const bool exhausted = mass <= 0 && p.alpha > 0;
+            all_exit &= exhausted || mass < lower || (work.overlap && mass == lower && mass < p.mass);
             if (!trial)
             {
                 const double exchange = p.alpha * driving_force(p, dissolved);
@@ -910,8 +941,13 @@ private:
                 const auto node = freeze_probe(p);
                 add(p, node, endpoint(node, dissolved));
             }
-        for (const auto& group : material.groups(work.schema, species))
-            balance += group.family_moles;
+        // The native inventory owns the debit on complete exhaustion. The
+        // allocated film and outlet packets must independently certify it.
+        if (budget && all_exit)
+            balance += -work.pre.moles[species];
+        else
+            for (const auto& group : material.groups(work.schema, species))
+                balance += group.family_moles;
         return {balance.value(), slope.value()};
     }
 
@@ -929,11 +965,11 @@ private:
 
 bool solve_continuous_film(const SourceWork& work, std::size_t species, double available, bool complete_dissolution,
     FilmCoefficientReuse* reuse, double& solved, std::vector<EqmomSecondaryPoint>& points,
-    std::vector<FilmSample>& samples)
+    std::vector<FilmSample>& samples, BirthBudget* budget)
 {
-    if (work.overlap)
+    if (work.overlap || budget)
     {
-        ContinuousFilm continuous(work, species, available, reuse);
+        ContinuousFilm continuous(work, species, available, reuse, budget);
         solved = continuous.solve(0., points, samples);
         return true;
     }
