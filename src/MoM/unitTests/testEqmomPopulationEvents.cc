@@ -4349,6 +4349,55 @@ TEST(EqmomOverlapTest, Run26Join0UnresolvedNormalPanelStillFails)
     check_run26_panel(1., true);
 }
 
+TEST(EqmomOverlapTest, Run27LargeBetaPanelRetainsPositiveSubnormalFilmWeight)
+{
+    // Reproduce the Run 27 weight range with Beta(.08, 535). At equilibrium
+    // the first panel extends from zero to the start of the overlap.
+    const auto schema = eqmom_test::native_overlap_schema();
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 0};
+    constexpr double width = 1. / (535. + .08);
+    constexpr EqmomPrimaryComponent donor{1e9, .08 * width, 0., width};
+    const auto raw = eqmom_restricted_moments(EqmomKernelKind::Beta, donor, 0., 1.);
+    const auto native = coordinate.project_raw_moments(raw);
+    eqmom_test::NativeOverlapInput pre(schema);
+    auto block = pre.moments.segment(schema, 0);
+    std::copy_n(native.begin(), block.size(), block.begin());
+    pre.pack(1.);
+    const auto inversion = invert_eqmom_moments(schema, pre.moments);
+    ASSERT_TRUE(inversion.valid());
+    const auto rule = build_eqmom_quadrature(schema, pre.moments, inversion);
+    const auto& moles = pre.species.dispersedPopulations.front().amounts;
+    const eqmom_event_detail::Frozen frozen{
+        moles, pre.moments, inversion, rule, schema.scaled_mass(moles), donor.weight};
+    auto events = batch(schema, 1.);
+    events.film =
+        EqmomImplicitFilm{7, 1., [](const EqmomSecondaryPoint&, std::uint32_t) { return EqmomFilmValues{1., 1., 1.}; }};
+    const EqmomSourceControls controls;
+    const eqmom_event_detail::SourceWork work{schema, events, controls, frozen, false, nullptr, {}};
+    std::vector<EqmomSecondaryPoint> points;
+    std::vector<eqmom_event_detail::FilmSample> samples;
+    double solved = 0.;
+    ASSERT_TRUE(eqmom_event_detail::solve_continuous_film(work, 0, 1., false, nullptr, solved, points, samples));
+    EXPECT_EQ(solved, 1.);
+
+    Sum count;
+    double peak = 0., tail = inf;
+    for (const auto& point : points)
+    {
+        ASSERT_GT(point.weight, 0.);
+        count += point.weight;
+        if (point.physical_mass_kg < schema.segments()[1].lower_mass_kg)
+        {
+            peak = std::max(peak, point.weight);
+            tail = std::min(tail, point.weight);
+        }
+    }
+    near_source(count.value(), donor.weight, source_roundoff);
+    ASSERT_EQ(std::ilogb(peak), 29);
+    ASSERT_EQ(std::fpclassify(tail), FP_SUBNORMAL);
+    EXPECT_EQ(std::scalbn(tail, -29), 0.);
+}
+
 TEST(EqmomEndpointQuadratureTest, ExhaustedFilmTailRequiresNormalParentAndAllFiveBounds)
 {
     using eqmom_source_detail::negligible_subnormal_count;
