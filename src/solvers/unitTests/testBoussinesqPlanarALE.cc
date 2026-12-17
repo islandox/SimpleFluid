@@ -42,8 +42,10 @@
 #include <limits>
 #include <map>
 #include <memory>
+#include <mutex>
 #include <numbers>
 #include <numeric>
+#include <span>
 #include <stdexcept>
 #include <string>
 #include <type_traits>
@@ -531,6 +533,7 @@ struct FaceValues
 {
     std::vector<Pack::local_ordinal_type> local_ids;
     std::vector<double> values;
+    bool operator==(const FaceValues&) const = default;
 };
 
 FaceValues capture_owned_face_values(const Solver::face_flux_field_type& field)
@@ -3572,6 +3575,16 @@ struct ObservedGasSlots
 
     void ordinary(double value) { emitted(Dense::SlotKind::Ordinary, value, 0); }
     void signed_net(double value, double allowance) { emitted(Dense::SlotKind::SignedNet, value, allowance); }
+    void eqmom_segment(std::size_t owned, std::size_t segment, std::span<const double> block)
+    {
+        for (std::size_t k = 0; k < block.size(); ++k)
+        {
+            ASSERT_LT(ordinal, dense.size());
+            EXPECT_EQ(dense[ordinal].identity,
+                "cell[" + std::to_string(owned) + "]/eqmom/" + std::to_string(segment) + "/" + std::to_string(k));
+            ordinary(block[k]);
+        }
+    }
 
     void emitted(Dense::SlotKind kind, double value, double allowance)
     {
@@ -5120,6 +5133,398 @@ TEST(BoussinesqSpeciesPlanarALETest, EqmomOverlapHeatedCapEscapePreparedParityAn
 TEST(BoussinesqSpeciesPlanarALETest, EqmomOverlapHeatedCapEscapeStrictCenteredPreparedParityAndRollback)
 {
     check_eqmom_overlap_heated_cap_escape(SimpleFluid::Reacting::EqmomInversionVersion::StrictCentered);
+}
+
+TEST(BoussinesqSpeciesPlanarALETest, EqmomSubatomicGateAndRemoteOwner)
+{
+    namespace M = TypedSpeciesSurface::M;
+    namespace R = TypedSpeciesSurface::R;
+    using Phase = R::SpeciesPhase;
+    using Flow = R::LowMachMixtureSolver;
+    // Keep the carrier response below the gas gate on the unperturbed owner.
+    // The configured count threshold stays at one for this physical cut.
+    constexpr double cut = 1e-13, dt = .01, gate = 1e-10, relative = 2e-12;
+    constexpr double tiny = 0x1p-40;
+    const auto& comm = *Tpetra::getDefaultComm();
+    if (const char* ranks = std::getenv("SIMPLEFLUID_BOUSS_EQMOM_RANKS"))
+        ASSERT_EQ(comm.getSize(), std::stoi(ranks));
+    M::Mixture mixture(false, false, R::EnergyConvention::SensibleEnergy, 0);
+    mixture.liquid = R::make_linear_compressible_mixture_liquid(
+        mixture.catalog, M::bounds, [](std::span<const double>)
+        { return R::LinearCompressibleMixtureLiquid{300, 101325, 10, 100000, 1e-3, 1e-9, 0, .01, 0}; },
+        R::EnergyConvention::SensibleEnergy);
+    M::InitialMixture seed;
+    seed.populations = {{"micro", 0., 0., 1.}};
+
+    enum class Change
+    {
+        TinyShape,
+        ActiveShape,
+        DissolvedStock,
+        TotalCount
+    };
+    for (const auto change : {Change::TinyShape, Change::ActiveShape, Change::DissolvedStock, Change::TotalCount})
+    {
+        SCOPED_TRACE(static_cast<int>(change));
+        auto settings = M::field_options(mixture, seed);
+        settings.reference_pressure = 101325.;
+        settings.rise_velocity_mode = SimpleFluid::BubbleRiseVelocityMode::ZeroSlip;
+        settings.free_surface_patches = {"zmax"};
+        settings.population_substep_relative_tolerance = .02;
+        auto model = std::make_shared<R::BoussinesqEqmomOptions>();
+        std::vector<R::EqmomMassFraction> fractions;
+        for (const auto& species : mixture.catalog->species())
+            fractions.push_back({species.id, species.id == M::gas_one ? 1. : 0.});
+        model->schema =
+            std::make_shared<const R::EqmomPopulationSchema>(mixture.catalog, mixture.catalog->fingerprint(), "micro",
+                Flow::PhaseRoleDescriptor{Flow::PhaseRole::DispersedGas, "micro"}, cut, std::move(fractions),
+                std::vector<R::EqmomSegmentSpec>{
+                    {0., cut, R::EqmomKernelKind::Beta, 2, 4, 0, R::EqmomCoordinateKind::CubeRootPhysicalMass},
+                    {cut, std::numeric_limits<double>::infinity(), R::EqmomKernelKind::ShiftedGamma, 1, 2}},
+                R::EqmomLowerBoundaryPolicy::OpenZero, R::EqmomUpperBoundaryPolicy::Unbounded,
+                R::EqmomClosureVersions{.inversion = R::EqmomInversionVersion::StrictCentered});
+        // A configured one-count threshold makes the two test populations
+        // exactly distinguishable without relying on SI-scale inventory rounding.
+        model->minimum_overlap_transfer_mass_kg = cut;
+        model->slip_speed = [](double, double, double) { return 0.; };
+        int perturbing_rank = -1;
+        bool modified = false;
+        const auto perturb = [&](const R::ReactionContext& context)
+        { return modified && comm.getRank() == perturbing_rank && context.environment.location->ownedCell == 0; };
+        const double number = change == Change::ActiveShape ? 8. : tiny;
+        model->events = [&](const R::ReactionContext& context, double, double, double)
+        {
+            const bool changed_cell = perturb(context);
+            R::EqmomEventBatch batch;
+            if (changed_cell && change == Change::TotalCount)
+                batch.birth_kernels.push_back(R::make_eqmom_beta_birth_for_mean_mass(*model->schema, 2 * number / dt,
+                    cut / 10, {R::EqmomBetaBirthWidthBasis::FractionOfNearestEndpointDistance, .01},
+                    R::EqmomPhaseExchange::Dissolved));
+            else
+            {
+                const bool alternate = changed_cell && (change == Change::TinyShape || change == Change::ActiveShape);
+                const double a = alternate ? .75 : 2.;
+                const double b = alternate ? 1. : 2.;
+                batch.birth_kernels.push_back(
+                    {0, {number / dt, a / (a + b), 0., 1 / (a + b)}, R::EqmomPhaseExchange::Dissolved, cut / 5});
+            }
+            return batch;
+        };
+        settings.species_source = [&](const R::ReactionContext& context, double)
+        {
+            R::ReactionSourceInput source;
+            if (change == Change::DissolvedStock && perturb(context))
+                source.externalTransfers = {{"gas feed", M::gas_two, Phase::Dissolved, 1e-4, .004 * 1e-4, 0., {}, {}}};
+            return source;
+        };
+        settings.eqmom = model;
+        auto fixture = TypedSpeciesSurface::make_with_settings(settings, 60);
+        const int candidate = fixture.mesh->num_owned_cells() == 0 ? -1 : comm.getRank();
+        Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &candidate, &perturbing_rank);
+        EXPECT_GE(perturbing_rank, comm.getSize() > 1 ? 1 : 0);
+        const int empty = fixture.mesh->num_owned_cells() == 0;
+        int empty_ranks = 0;
+        Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, 1, &empty, &empty_ranks);
+        EXPECT_EQ(empty_ranks, std::max(0, comm.getSize() - 2));
+
+        DenseCorrectorTrace trace(fixture);
+        std::vector<Dense::State> trials;
+        fixture.coupling->set_ale_convergence_observer(
+            [&](const auto& row)
+            {
+                trace.observe(row);
+                trials.push_back(trace.previous);
+                modified = true;
+            });
+        ASSERT_NO_THROW(fixture.coupling->step());
+        const auto residuals = trace.check_gates();
+        ASSERT_GE(residuals.size(), 2u);
+        EXPECT_EQ(fixture.coupling->planar_ale_diagnostics().gas_state_residual_history, residuals);
+        EXPECT_EQ(trace.rows[1].gas_tolerance, gate);
+        EXPECT_EQ((trace.rows[1].blocking_mask & 0x40) != 0, change != Change::TinyShape);
+        EXPECT_LE(residuals.back(), gate);
+
+        const auto raw = Dense::compare(trials[0], trials[1], false);
+        if (comm.getRank() != perturbing_rank)
+        {
+            if (change != Change::DissolvedStock)
+                EXPECT_LE(raw.residual, gate);
+            continue;
+        }
+        const auto stock = [&](std::size_t trial, const std::string& name)
+        {
+            const auto it = std::ranges::find(trials[trial], "cell[0]/" + name, &Dense::Entry::identity);
+            if (it == trials[trial].end())
+                throw std::logic_error("Dense EQMOM oracle has no " + name);
+            return it->value;
+        };
+        EXPECT_NEAR(stock(0, "number/micro"), number, relative * number);
+        const double expected_number = change == Change::TotalCount ? 2 * number : number;
+        EXPECT_NEAR(stock(1, "number/micro"), expected_number, relative * expected_number);
+        const double kg = number * cut / 5;
+        for (std::size_t i = 0; i < 2; ++i)
+            EXPECT_NEAR(.002 * stock(i, "stock/population/micro/gas_one"), kg, relative * kg);
+        switch (change)
+        {
+            case Change::TinyShape:
+            case Change::ActiveShape:
+                EXPECT_GT(raw.residual, .1);
+                EXPECT_LT(raw.slot, trials[1].size());
+                if (raw.slot < trials[1].size())
+                    EXPECT_TRUE(trials[1][raw.slot].identity.starts_with("cell[0]/eqmom/0/"));
+                // Both beta laws have E[x^3]=1/5, while their fourth orders differ.
+                EXPECT_NEAR(stock(0, "eqmom/0/3"), number / 5, relative * number);
+                EXPECT_NEAR(stock(1, "eqmom/0/3"), number / 5, relative * number);
+                EXPECT_NEAR(stock(0, "eqmom/0/4"), number / 7, relative * number);
+                EXPECT_NEAR(stock(1, "eqmom/0/4"), number * (3. / 19), relative * number);
+                if (change == Change::ActiveShape)
+                    EXPECT_EQ(residuals[1], raw.residual);
+                break;
+            case Change::DissolvedStock:
+                EXPECT_NEAR(stock(1, "stock/dissolved/gas_two") - stock(0, "stock/dissolved/gas_two"), 1e-4, 1e-12);
+                EXPECT_EQ(residuals[1], 1.);
+                break;
+            case Change::TotalCount: {
+                EXPECT_NEAR(residuals[1], .5, relative);
+                const auto leader = Dense::compare(trials[0], trials[1]).slot;
+                EXPECT_LT(leader, trials[1].size());
+                if (leader < trials[1].size())
+                    EXPECT_EQ(trials[1][leader].identity, "cell[0]/number/micro");
+                break;
+            }
+        }
+    }
+}
+
+TEST(BoussinesqSpeciesPlanarALETest, EqmomWindowRollback)
+{
+    namespace M = TypedSpeciesSurface::M;
+    namespace R = TypedSpeciesSurface::R;
+    namespace B = R::native_beta1_test;
+    namespace E = R::eqmom_source_detail;
+    using Flow = R::LowMachMixtureSolver;
+    using Phase = R::SpeciesPhase;
+    constexpr double dt = .01, threshold = .19, rate = 250000., molar_mass = .002;
+    const auto& comm = *Tpetra::getDefaultComm();
+    if (const char* ranks = std::getenv("SIMPLEFLUID_BOUSS_EQMOM_RANKS"))
+        ASSERT_EQ(comm.getSize(), std::stoi(ranks));
+    const auto cells = comm.getSize() == 4 ? 2u : 4u;
+    M::Mixture mixture(false, false, R::EnergyConvention::SensibleEnergy, 0);
+    mixture.liquid = R::make_linear_compressible_mixture_liquid(
+        mixture.catalog, M::bounds, [](std::span<const double>)
+        { return R::LinearCompressibleMixtureLiquid{300, 101325, 10, 100000, 1e-3, 1e-9, 0, .01, 0}; },
+        R::EnergyConvention::SensibleEnergy);
+    M::InitialMixture seed;
+    seed.dissolved_one_concentration = .2;
+    seed.populations = {{"micro", 32000., 1.5 * B::reference_mass / molar_mass, 1.}};
+    auto settings = M::field_options(mixture, seed, 0., .4);
+    settings.reference_pressure = 101325.;
+    settings.rise_velocity_mode = SimpleFluid::BubbleRiseVelocityMode::ZeroSlip;
+    settings.free_surface_patches = {"zmax"};
+    settings.population_substep_relative_tolerance = .02;
+    std::vector<R::EqmomMassFraction> fractions;
+    for (const auto& species : mixture.catalog->species())
+        fractions.push_back({species.id, species.id == M::gas_one ? 1. : 0.});
+    const auto schema = std::make_shared<const R::EqmomPopulationSchema>(mixture.catalog,
+        mixture.catalog->fingerprint(), "micro", Flow::PhaseRoleDescriptor{Flow::PhaseRole::DispersedGas, "micro"},
+        B::reference_mass, std::move(fractions), B::segments(), R::EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum,
+        R::EqmomUpperBoundaryPolicy::Unbounded, B::versions);
+    const double birth_kg = B::mass(*schema, 0, B::moments(*schema, 1.).segment(*schema, 0));
+    using StageHistory = std::map<std::uint64_t, std::vector<std::array<double, 2>>>;
+    StageHistory stages;
+    std::size_t preparations = 0, helper_calls = 0;
+    std::mutex stage_mutex;
+    const auto owner_thread = std::this_thread::get_id();
+    bool active = false;
+    const auto events = [&](const R::ReactionContext& context, double duration, double, double)
+    {
+        if (!active)
+            return R::EqmomEventBatch{};
+        {
+            std::lock_guard lock(stage_mutex);
+            stages[context.environment.location->geometryCellId].push_back({context.environment.time, duration});
+            helper_calls += std::this_thread::get_id() != owner_thread;
+        }
+        R::EqmomEventBatch batch;
+        // Force the root to split while keeping both children on a smooth
+        // conditional birth and film law. Each cell follows the same window.
+        const double count_rate = duration > .75 * dt ? 2 * rate : rate;
+        batch.birth_kernels.push_back(R::make_eqmom_beta_birth_for_mean_mass(*schema, count_rate, birth_kg,
+            {R::EqmomBetaBirthWidthBasis::AbsoluteLocal, 1. / 3.}, R::EqmomPhaseExchange::Dissolved));
+        batch.birth_equilibrium_mol_per_m3 = threshold;
+        batch.lower_outlet = R::EqmomPhaseExchange::Dissolved;
+        batch.film = R::EqmomImplicitFilm{M::gas_one, context.environment.liquidVolume,
+            [](const R::EqmomSecondaryPoint& point, std::uint32_t)
+            { return R::EqmomFilmValues{point.segment_index == 3 ? 1e-10 : 0., 1., threshold + 1.}; }};
+        return batch;
+    };
+    const auto make_case = [&](bool prepared)
+    {
+        auto options = settings;
+        auto model = std::make_shared<R::BoussinesqEqmomOptions>();
+        model->schema = schema;
+        model->minimum_overlap_transfer_mass_kg = 1.6605390671738466e-27;
+        model->absolute_mass_tolerance_kg = 3.3210781343476932e-27;
+        model->slip_speed = [](double, double, double) { return 0.; };
+        model->events = events;
+        if (prepared)
+            E::bind_prepared_eqmom_callbacks(options, *model,
+                [&](const R::ReactionContext&)
+                {
+                    ++preparations;
+                    return events;
+                },
+                {});
+        options.eqmom = std::move(model);
+        return TypedSpeciesSurface::make_with_settings(options, 60, cells, true);
+    };
+    struct RestoreNodeMode
+    {
+        std::optional<std::string> previous;
+        ~RestoreNodeMode()
+        {
+            if (previous)
+                setenv("SIMPLEFLUID_EQMOM_NODE_MODE", previous->c_str(), 1);
+            else
+                unsetenv("SIMPLEFLUID_EQMOM_NODE_MODE");
+        }
+    };
+    const auto* original_mode = std::getenv("SIMPLEFLUID_EQMOM_NODE_MODE");
+    const RestoreNodeMode restore_mode{original_mode ? std::optional<std::string>{original_mode} : std::nullopt};
+    setenv("SIMPLEFLUID_EQMOM_NODE_MODE", "off", 1);
+    auto clean = make_case(false);
+    ASSERT_NO_THROW(clean.coupling->step());
+    active = true;
+    ASSERT_NO_THROW(clean.coupling->step());
+    const auto& reference = *clean.coupling->find_reacting_gas_model();
+    const auto clean_stages = stages;
+    const auto clean_geometry = capture_geometry(*clean.mesh);
+    const auto clean_primary = capture_primary(*clean.solver);
+    const auto clean_dense = check_gas_slots(reference, *clean.mesh);
+    const auto clean_flux = capture_owned_face_values(clean.solver->pressure_corrected_face_fluxes());
+    const auto clean_relative_flux = capture_owned_face_values(clean.coupling->mesh_relative_face_fluxes());
+    EXPECT_EQ(clean_stages.size(), clean.mesh->num_owned_cells());
+    for (const auto& [id, stages] : clean_stages)
+        EXPECT_TRUE(std::ranges::any_of(stages, [](const auto& stage) { return stage[1] <= dt / 4; })) << id;
+
+    std::size_t threaded_helper_calls = 0;
+    for (const bool prepared : {false, true})
+        for (const bool workers : {false, true})
+        {
+            SCOPED_TRACE(testing::Message() << "prepared " << prepared << " workers " << workers);
+            setenv("SIMPLEFLUID_EQMOM_NODE_MODE", workers ? "threads" : "off", 1);
+            active = false;
+            auto candidate = make_case(prepared);
+            auto& coupling = *candidate.coupling;
+            ASSERT_NO_THROW(coupling.step());
+            const auto& gas = *coupling.find_reacting_gas_model();
+            const M::SavedReactingState<TypedSpeciesSurface::Model> saved(gas);
+            const auto before_density = capture_owned_values(gas.population_number_field("micro"));
+            const auto before_dense = check_gas_slots(gas, *candidate.mesh);
+            const std::vector before_shapes(gas.eqmom_shapes().begin(), gas.eqmom_shapes().end());
+            const auto before_geometry = capture_geometry(*candidate.mesh);
+            const auto before_primary = capture_primary(*candidate.solver);
+            const auto before_flux = capture_owned_face_values(candidate.solver->pressure_corrected_face_fluxes());
+            const auto before_relative_flux = capture_owned_face_values(coupling.mesh_relative_face_fluxes());
+            const auto before_receipt = gas.population_escape_receipt();
+            const auto before_history = coupling.free_surface_history().size();
+            const auto before_gas_residuals = coupling.planar_ale_diagnostics().gas_state_residual_history;
+            const auto before_time = candidate.solver->time();
+            const auto before_step = candidate.solver->step_index();
+            const auto before_mass = coupling.liquid_mass_inventory().totalMass();
+            const auto before_level = top_elevation(*candidate.mesh);
+            const auto before_surface = coupling.free_surface_diagnostics();
+            const int empty = candidate.mesh->num_owned_cells() == 0;
+            int empty_ranks = 0;
+            Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, 1, &empty, &empty_ranks);
+            EXPECT_EQ(empty_ranks, std::max(0, comm.getSize() - static_cast<int>(cells)));
+
+            active = true;
+            stages.clear();
+            std::size_t observed = 0;
+            coupling.set_ale_convergence_observer(
+                [&](const auto& observation)
+                {
+                    EXPECT_EQ(observation.corrector, 1);
+                    ++observed;
+                    if (!empty)
+                    {
+                        EXPECT_NE(check_gas_slots(gas, *candidate.mesh), before_dense);
+                        const auto& ledger = gas.population_ledgers().front();
+                        EXPECT_LT(
+                            ledger.chemicalChange.amount(schema->catalog(), M::gas_one, Phase::Dispersed, "micro"), 0.);
+                        EXPECT_GE(ledger.substeps, 4u);
+                        const auto state = gas.cell_species_state(0);
+                        const double count =
+                            gas.population_number_field("micro").value(0) * candidate.mesh->cell_volume(0);
+                        const auto moments = R::eqmom_unpack_moments(
+                            *schema, count, state.dispersedPopulations.front().amounts, gas.eqmom_shapes().front());
+                        EXPECT_NEAR(moments.segment(*schema, 0).front(), rate * dt, 1e-9 * rate * dt);
+                    }
+                    if (comm.getRank() == comm.getSize() - 1)
+                        throw std::runtime_error("manufactured failure after EQMOM window staging");
+                });
+            EXPECT_THROW(coupling.step(), std::runtime_error);
+            EXPECT_EQ(observed, 1u);
+            coupling.set_ale_convergence_observer({});
+            saved.expect_restored(gas);
+            EXPECT_EQ(check_gas_slots(gas, *candidate.mesh), before_dense);
+            EXPECT_EQ(capture_owned_values(gas.population_number_field("micro")), before_density);
+            EXPECT_TRUE(std::ranges::equal(gas.eqmom_shapes(), before_shapes));
+            EXPECT_EQ(gas.population_escape_receipt(), before_receipt);
+            EXPECT_EQ(coupling.free_surface_history().size(), before_history);
+            EXPECT_EQ(coupling.planar_ale_diagnostics().gas_state_residual_history, before_gas_residuals);
+            EXPECT_EQ(candidate.solver->time(), before_time);
+            EXPECT_EQ(candidate.solver->step_index(), before_step);
+            EXPECT_EQ(coupling.liquid_mass_inventory().totalMass(), before_mass);
+            EXPECT_EQ(top_elevation(*candidate.mesh), before_level);
+            EXPECT_EQ(coupling.free_surface_diagnostics().vented_gas_moles, before_surface.vented_gas_moles);
+            EXPECT_EQ(coupling.free_surface_diagnostics().headspace_gas_moles, before_surface.headspace_gas_moles);
+            expect_geometry_restored(*candidate.mesh, before_geometry);
+            expect_primary_restored(*candidate.solver, before_primary);
+            EXPECT_EQ(capture_owned_face_values(candidate.solver->pressure_corrected_face_fluxes()), before_flux);
+            EXPECT_EQ(capture_owned_face_values(coupling.mesh_relative_face_fluxes()), before_relative_flux);
+
+            stages.clear();
+            preparations = helper_calls = 0;
+            ASSERT_NO_THROW(coupling.step());
+            EXPECT_EQ(stages, clean_stages);
+#ifdef HAVE_TEUCHOS_MPI
+            EXPECT_EQ(preparations > 0, prepared && workers && !empty);
+#else
+            EXPECT_EQ(preparations, 0u);
+#endif
+            if (prepared && workers)
+                threaded_helper_calls = helper_calls;
+            else
+                EXPECT_EQ(helper_calls, 0u);
+            EXPECT_TRUE(std::ranges::equal(gas.eqmom_shapes(), reference.eqmom_shapes()));
+            EXPECT_EQ(check_gas_slots(gas, *candidate.mesh), clean_dense);
+            EXPECT_EQ(gas.species_step_events(), reference.species_step_events());
+            EXPECT_EQ(gas.species_histories(), reference.species_histories());
+            M::expect_same_ledgers(gas.population_ledgers(), reference.population_ledgers());
+            EXPECT_EQ(gas.population_escape_receipt().events, reference.population_escape_receipt().events);
+            EXPECT_EQ(gas.species_event_receipt().revision, before_receipt.event.revision + 1);
+            EXPECT_EQ(gas.species_event_receipt().interval_end, reference.species_event_receipt().interval_end);
+            EXPECT_EQ(coupling.free_surface_history().size(), before_history + 1);
+            EXPECT_EQ(coupling.free_surface_history().size(), clean.coupling->free_surface_history().size());
+            EXPECT_EQ(coupling.planar_ale_diagnostics().gas_state_residual_history,
+                clean.coupling->planar_ale_diagnostics().gas_state_residual_history);
+            const auto geometry = capture_geometry(*candidate.mesh);
+            EXPECT_EQ(geometry.cell_volumes, clean_geometry.cell_volumes);
+            EXPECT_EQ(geometry.cell_centroids, clean_geometry.cell_centroids);
+            EXPECT_EQ(geometry.face_centroids, clean_geometry.face_centroids);
+            const auto primary = capture_primary(*candidate.solver);
+            EXPECT_EQ(primary.temperature, clean_primary.temperature);
+            EXPECT_EQ(primary.pressure, clean_primary.pressure);
+            EXPECT_EQ(primary.velocity, clean_primary.velocity);
+            EXPECT_EQ(capture_owned_face_values(candidate.solver->pressure_corrected_face_fluxes()), clean_flux);
+            EXPECT_EQ(capture_owned_face_values(coupling.mesh_relative_face_fluxes()), clean_relative_flux);
+        }
+    const double local = static_cast<double>(threaded_helper_calls);
+    double total = 0.;
+    Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, 1, &local, &total);
+    testing::Test::RecordProperty("eqmom_stage_callbacks_on_helpers", std::to_string(static_cast<std::size_t>(total)));
 }
 
 } // namespace

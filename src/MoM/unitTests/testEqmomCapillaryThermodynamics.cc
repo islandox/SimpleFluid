@@ -26,6 +26,7 @@
 #include <sstream>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace SimpleFluid::Reacting
@@ -1127,6 +1128,211 @@ TEST(EqmomThermalReplayTest, NativeBeta1RejectsChangedCurvatureAndGrossJoinRecei
         });
     reject([](auto& record) { record.crossings[0].left_incidence[0] *= 1.125; });
     reject([](auto& record) { record.crossings[0].forward_count *= 1.125; });
+}
+
+TEST(EqmomThermalReplayTest, WindowCohortsAtPressure)
+{
+    using enum EqmomAllocationKind;
+    constexpr auto beta = EqmomKernelKind::Beta;
+    constexpr auto cubic = EqmomCoordinateKind::CubeRootPhysicalMass;
+    constexpr double unit = xscale / molecular_weight, dissolved = 512. * unit;
+    constexpr double low_kg = (729. / 512.) * xscale, crossing_kg = (15625. / 512.) * xscale;
+    const Case base;
+    const Case c(
+        EqmomPopulationSchema{base.catalog, base.catalog->fingerprint(), "replay", GasRole{}, xscale, {{1, 1.}},
+            {{xscale, 8. * xscale, beta, 1, 4, 11, cubic}, {3.375 * xscale, 27. * xscale, beta, 1, 4, 22, cubic},
+                {27. * xscale, 64. * xscale, beta, 1, 4, 33, cubic},
+                {64. * xscale, 125. * xscale, beta, 1, 4, 44, cubic}},
+            EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::FiniteOutletRequired,
+            {.inversion = EqmomInversionVersion::StrictCentered, .packing = EqmomPackingVersion::NativeCubicBeta1}},
+        base.surface);
+    CellSpeciesState stocks(*c.catalog);
+    const std::vector native{(low_kg + crossing_kg) / molecular_weight};
+    stocks.dispersedPopulations.push_back({c.schema.population(), native});
+    stocks.set_amount(*c.catalog, 1, SpeciesPhase::Dissolved, dissolved);
+    EqmomExpandedMoments moments{std::vector<double>(c.schema.total_moment_width())};
+    const auto set_atom = [&](std::size_t r, double kg)
+    {
+        const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{c.schema, r};
+        const auto packet = coordinate.native_packet(coordinate.physical_mass_kg_to_local(kg), 1.);
+        std::copy_n(packet.begin(), c.schema.moment_width(r), moments.segment(c.schema, r).begin());
+    };
+    set_atom(0, low_kg);
+    set_atom(2, crossing_kg);
+    const EqmomPopulationState initial{2., eqmom_pack_moments(c.schema, 2., native, moments)};
+    moments = eqmom_unpack_moments(c.schema, initial.number, native, initial.shape);
+    auto initial_rule = build_eqmom_quadrature(c.schema, moments, invert_eqmom_moments(c.schema, moments));
+
+    EqmomEventBatch events;
+    events.family_fingerprint = c.schema.fingerprint();
+    events.step_id = 91;
+    events.duration_s = 1.;
+    events.lower_outlet = EqmomPhaseExchange::Dissolved;
+    events.birth_equilibrium_mol_per_m3 = 0.;
+    events.film = EqmomImplicitFilm{1, 1., [](const EqmomSecondaryPoint& sample, std::uint32_t tag)
+        {
+            // The two middle labels share the same film law. On the newborn
+            // label the mass decrement vanishes at its lower cut.
+            const double rate = tag == 11 ? .01 : tag == 44 ? 1e-4 * (sample.physical_mass_kg / xscale - 64.) : .08;
+            return EqmomFilmValues{rate, 1., 640. * unit};
+        }};
+    constexpr EqmomBetaBirthWidth width{EqmomBetaBirthWidthBasis::FractionOfNearestEndpointDistance, .1};
+    events.birth_kernels = {
+        make_eqmom_beta_birth_for_mean_mass(c.schema, .125, 88. * xscale, width, EqmomPhaseExchange::Dissolved),
+        make_eqmom_beta_birth_for_mean_mass(c.schema, .25, 101. * xscale, width, EqmomPhaseExchange::Dissolved)};
+    // A deliberately coarse source tolerance admits the half-step pair for
+    // the thermal replay fixture. All replay and conservation checks retain their own tolerances.
+    const auto advanced = advance_eqmom_population_substepped(
+        c.schema, stocks, initial, events, {.relative_tolerance = .4, .absolute_moment_tolerance = 0.});
+    ASSERT_TRUE(advanced.accepted()) << advanced.diagnostic;
+    ASSERT_GE(advanced.replay.size(), 2u);
+    const auto& endpoint = *advanced.endpoint;
+    const Plan plan{{initial.number, native, std::move(moments), std::move(initial_rule)},
+        {endpoint.population.number, dispersed(c, endpoint.species), endpoint.moments, endpoint.quadrature},
+        advanced.replay};
+    const auto replay_at = [&](double pressure) { return evaluate(c, plan, pressure, 0., 0., dissolved); };
+    const auto center = replay_at(p0);
+    ASSERT_EQ(center.anchors.size(), plan.substeps.size());
+    const auto sample_identity = [](const EqmomSecondaryPoint& p)
+    {
+        return std::tuple{
+            p.segment_index, p.primary_component_index, p.physical_mass_kg, p.local_coordinate, p.weight, p.is_dirac};
+    };
+    std::size_t exposed_cohorts = 0;
+    for (std::size_t i = 0; i < plan.substeps.size(); ++i)
+    {
+        SCOPED_TRACE(i);
+        const auto& step = *plan.substeps[i];
+        const auto& before = i == 0 ? plan.before.moments : plan.substeps[i - 1]->successor_moments;
+        EXPECT_EQ(step.family_fingerprint, c.schema.fingerprint());
+        EXPECT_EQ(step.predecessor_moments, before);
+        EXPECT_EQ(center.anchors[i].step_id, step.step_id);
+        EXPECT_EQ(center.anchors[i].substep_id, step.substep_id);
+        if (i > 0)
+        {
+            const auto& previous = *plan.substeps[i - 1];
+            EXPECT_EQ(step.start_time_s, previous.start_time_s + previous.duration_s);
+            EXPECT_GT(step.substep_id, previous.substep_id);
+        }
+        const auto canonical = build_eqmom_quadrature(c.schema, before, invert_eqmom_moments(c.schema, before));
+        EXPECT_LE(step.predecessor_samples.size(), c.schema.max_quadrature_points());
+        EXPECT_TRUE(
+            std::ranges::equal(step.predecessor_samples, canonical.points, {}, sample_identity, sample_identity));
+        const auto cohort_donors = std::ranges::count_if(
+            step.allocations, [](const auto& a) { return a.kind == Film && a.donor_segment == 3u; });
+        exposed_cohorts = std::max(exposed_cohorts, static_cast<std::size_t>(cohort_donors));
+    }
+    EXPECT_GT(exposed_cohorts, c.schema.max_quadrature_points());
+    EXPECT_EQ(plan.substeps.back()->successor_moments, plan.after.moments);
+    near(endpoint.moments.segment(c.schema, 3)[0], .375);
+    near(endpoint.population.number, 1.375);
+    const double final_dissolved = endpoint.species.amount(*c.catalog, 1, SpeciesPhase::Dissolved);
+    near(center.final.phases.front().moles.front(), final_dissolved);
+    near(final_dissolved + plan.after.moles.front(), dissolved + native.front());
+    EXPECT_EQ(center.external_energy_J, 0.);
+    EXPECT_EQ(center.external_energy_pressure_tangent, 0.);
+    EXPECT_GT(center.final.family.total_area_m2, 0.);
+    EXPECT_GT(center.final.family.surface_tension_N_per_m, 0.);
+
+    std::size_t crossed_step = plan.substeps.size();
+    for (const auto& crossing : center.interfaces)
+    {
+        EXPECT_EQ(crossing.right_segment, 2u);
+        EXPECT_EQ(crossing.forward_count, 0.);
+        EXPECT_GT(crossing.backward_count, 0.);
+        EXPECT_GT(crossing.common_state.node.absolute_pressure_pa, p0);
+        EXPECT_EQ(crossing.redistribution_J, 0.);
+        EXPECT_EQ(crossing.redistribution_pressure_tangent, 0.);
+        crossed_step = std::min(crossed_step, crossing.substep);
+    }
+    ASSERT_LT(crossed_step, plan.substeps.size());
+    ASSERT_EQ(center.disappearances.size(), 1u);
+    const auto& terminal = center.disappearances.front();
+    EXPECT_GT(terminal.mass_kg, 0.);
+    EXPECT_LT(terminal.mass_kg, xscale);
+    near(terminal.count, 1.);
+    ASSERT_TRUE(std::holds_alternative<EqmomPhaseExchange>(terminal.recipient));
+    EXPECT_EQ(std::get<EqmomPhaseExchange>(terminal.recipient), EqmomPhaseExchange::Dissolved);
+    const auto terminal_energy = [&](const EqmomThermalReplayEvaluation& evaluated, double pressure)
+    {
+        return redistribution(
+            terminal.mass_kg, terminal.count, evaluated.anchors[terminal.substep].temperature_K, pressure);
+    };
+    near(terminal.recipient_energy_J, terminal_energy(center, p0));
+    for (const auto& receipt : center.materials)
+    {
+        EXPECT_EQ(receipt.family_energy_J, -receipt.counterpart_energy_J);
+        EXPECT_EQ(receipt.family_energy_pressure_tangent, -receipt.counterpart_energy_pressure_tangent);
+        const double temperature = center.anchors[receipt.substep].temperature_K;
+        if (receipt.kind == Birth)
+        {
+            const double h = molecular_weight * std::fma(p0, liquid_volume(p0), liquid_energy(temperature, p0, 0.));
+            near(receipt.family_energy_J, receipt.family_mole_change.front() * h);
+        }
+        for (const auto& point : receipt.donors)
+        {
+            const auto independent = bubble(point.node.mass_kg, temperature, p0, 0.);
+            near(point.node.absolute_pressure_pa, independent.q);
+            near(point.node.area_m2, 4. * pi * independent.radius * independent.radius);
+            const double h = molecular_weight * std::fma(gas_cv + gas_r, temperature, covolume * independent.q);
+            near(point.molar_enthalpy.front(), h);
+            near(receipt.family_energy_J, receipt.family_mole_change.front() * h);
+        }
+    }
+    constexpr double dp = 10.;
+    const auto low = replay_at(p0 - dp), high = replay_at(p0 + dp);
+    near(center.final.dtemperature_dp_l, (high.final.temperature_K - low.final.temperature_K) / (2. * dp), 2e-7);
+    near(center.final.compressibility_m3_per_Pa, (low.final.total_volume_m3 - high.final.total_volume_m3) / (2. * dp),
+        2e-7);
+    near(terminal.recipient_energy_pressure_tangent,
+        (terminal_energy(high, p0 + dp) - terminal_energy(low, p0 - dp)) / (2. * dp), 2e-7);
+
+    const auto rejects = [&](std::size_t step, auto mutate)
+    {
+        auto changed = plan;
+        auto record = std::make_shared<EqmomSubstepReplayRecord>(*plan.substeps[step]);
+        mutate(*record);
+        changed.substeps[step] = std::move(record);
+        EXPECT_THROW((void) evaluate(c, changed, p0, 0., 0., dissolved), std::invalid_argument);
+    };
+    rejects(terminal.substep, [&](auto& record) { record.allocations[terminal.allocation].donor_mass_kg *= 1.125; });
+    rejects(0,
+        [&](auto& record)
+        {
+            record.signed_moment_change.segment(c.schema, 3)[2] *= 1.125;
+            record.successor_moments.segment(c.schema, 3)[2] *= 1.125;
+        });
+    const auto& routed = plan.substeps[crossed_step]->allocations;
+    const auto destination = std::ranges::find_if(routed, [](const auto& a)
+        { return a.kind == FilmDestination && a.donor_segment == 2u && a.second_donor_segment == 1u; });
+    ASSERT_NE(destination, routed.end());
+    const auto route = static_cast<std::size_t>(destination - routed.begin());
+    rejects(crossed_step, [&](auto& record) { record.allocations[route].second_donor_segment = 2u; });
+    ASSERT_TRUE(plan.substeps[crossed_step]->dissolved_film);
+    rejects(crossed_step, [](auto& record) { record.dissolved_film->retention.pop_back(); });
+    rejects(terminal.substep,
+        [](auto& record) { (*record.dissolved_film->grouped_material)[2].signed_kg_mantissa[0] *= 1.125; });
+
+    EqmomEventBatch exhaust;
+    exhaust.family_fingerprint = c.schema.fingerprint();
+    exhaust.step_id = events.step_id + 1;
+    exhaust.start_time_s = events.duration_s;
+    exhaust.duration_s = 1.;
+    exhaust.lower_outlet = EqmomPhaseExchange::Dissolved;
+    exhaust.film = EqmomImplicitFilm{
+        1, 1., [](const EqmomSecondaryPoint&, std::uint32_t) { return EqmomFilmValues{1., 1., 4096. * unit}; }};
+    const auto emptied = advance_eqmom_population(c.schema, endpoint.species, endpoint.population, exhaust);
+    ASSERT_TRUE(emptied.accepted()) << emptied.diagnostic;
+    const auto& vacuum = *emptied.endpoint;
+    auto terminal_plan = plan;
+    terminal_plan.substeps.push_back(emptied.replay.front());
+    terminal_plan.after = {vacuum.population.number, dispersed(c, vacuum.species), vacuum.moments, vacuum.quadrature};
+    const auto emptied_replay = evaluate(c, terminal_plan, p0, 0., 0., dissolved);
+    EXPECT_EQ(vacuum.population.number, 0.);
+    EXPECT_EQ(emptied_replay.final.family.total_mass_kg, 0.);
+    EXPECT_EQ(emptied_replay.final.family.total_area_m2, 0.);
+    EXPECT_TRUE(emptied_replay.final.family.points.empty());
+    near(emptied_replay.final.phases.front().moles.front(), dissolved + native.front());
 }
 
 TEST(EqmomThermalReplayTest, ContinuousBeta1ReplaysSubatomicOverlapRetention)

@@ -587,7 +587,7 @@ AdvancedFamily advance_family(const EqmomPopulationSchema& family, std::size_t c
 {
     AdvancedFamily result;
     if (controls)
-        result.advance = eqmom_source_detail::advance_substepped(
+        result.advance = eqmom_source_detail::advance_window_substepped(
             family, donor, population, events, *controls, {}, schedule, policy, false, nullptr, &result.material);
     else
         result.advance = eqmom_source_detail::advance_once(

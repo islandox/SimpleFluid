@@ -1,15 +1,17 @@
 /** @file ALESpeciesConvergence.hh
- * @brief Private arithmetic uncertainty for signed ALE source-net comparisons.
+ * @brief Private signed-net and bounded EQMOM comparisons for planar ALE.
  */
 #pragma once
 
 #include "equations/SpeciesInventoryHistory.hh"
+#include "utils/export_helper.hh"
 
 #include <algorithm>
 #include <cmath>
+#include <cstddef>
 #include <limits>
-#include <stdexcept>
 #include <span>
+#include <stdexcept>
 
 namespace SimpleFluid::detail::ale_species
 {
@@ -99,5 +101,22 @@ inline double relative_change(const ConvergenceEntry& before, const ConvergenceE
     excess += -std::scalbn(before.cancellation_allowance, shift);
     excess += -std::scalbn(after.cancellation_allowance, shift);
     return std::max(0., excess.value()) / std::scalbn(scale, shift);
+}
+
+struct SIMPLEFLUID_SOLVERS_LOCAL SegmentScale
+{
+    std::size_t offset{}, width{};
+    bool beta{};
+    double upper_kg{}, count_scale{};
+
+    bool operator==(const SegmentScale&) const = default;
+};
+
+SIMPLEFLUID_SOLVERS_LOCAL inline double segment_residual(double x, double y, double count_scale, bool certified)
+{
+    const double raw = relative_change({x}, {y});
+    if (!certified)
+        return raw;
+    return std::abs(y - x) / std::max({std::abs(x), std::abs(y), count_scale});
 }
 } // namespace SimpleFluid::detail::ale_species

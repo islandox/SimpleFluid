@@ -78,6 +78,12 @@ C++ consumers for the extended option and restart aggregates.
 
 For overlap chains, frozen film destinations record the original donor label, final label, count, and pre- and post-step kg. Thermal replay debits the original native moment block and credits the final blocks. It reconstructs each intermediate join's conditional crossing mass from the recorded endpoints and uses the exact cut mass at hard joins. The paired traffic contributes zero net family force. Directional kg and count remain separately observable across substeps, including when net count is zero.
 
+Newborn cohorts and their positive rule cache live only inside one source
+window. The accepted aggregate and chronological allocations supply the
+thermal replay. A checkpoint, a rejected trial or a new Picard evaluation
+carries no cohort array. The existing compact archive and schema bytes are
+unchanged.
+
 Qualification compares uninterrupted continuation against in-memory checkpoints and separate writer and reader processes for cubic, broadened v3 stocks. The portable comparison includes exact v13 bytes, directional packets, work and transport diagnostics. The in-memory comparison accounts for the intentionally advanced local epoch. The legacy v13 continuation, v12 rejection, and malformed-row controls remain in the same suite.
 
 Both v13 and v14 bind the exact canonical EQMOM schema, including the native packing version, coordinates and overlap boundaries. Matching row widths alone cannot establish compatibility. Each compact row must use the schema width and valid segment indices for both omissions. A mismatch on one shard rejects collectively before state publication. Restoring a different basis requires a separate physical migration. Existing five-order archives retain their original encoding.

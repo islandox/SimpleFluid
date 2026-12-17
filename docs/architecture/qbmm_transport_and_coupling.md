@@ -246,6 +246,25 @@ state. Rebuild C++ batch producers and consumers together because the batch layo
 
 ### EQMOM source step doubling
 
+One window spans a substepped source call for one cell and family. The
+[positive newborn cohorts](qbmm_kernel.md#piecewise-eqmom) and the incoming
+base share the dissolved increment, birth duty, directional retention and
+material ledger. Full and first-half trials start with the same history.
+Each accepted half passes its uncompressed successor to the next chronological
+trial, including across adjacent leaves. Film-only and zero-duty stages
+continue moving previous births. A change to incompatible physics uses the
+certified aggregate once. An applied shape reduction replaces that trial's
+history with the reduced state.
+
+Each endpoint checks the positive base and cohort projection against the
+constructive and signed balances before compact packing, inversion and
+quadrature. The aggregate supplies the comparison and thermal anchor.
+Only the accepted chronological path publishes stocks and receipts.
+Picard replay retains the minimum dyadic partition and rebuilds all cohorts
+from the interval start. The single-step API uses the ordinary closure.
+An exhausted leaf appends a local `leaf_v1` witness to the controlling
+error. Missing legs and unavailable callback details remain explicit.
+
 Compare one full step with two chronological half-steps in the same cell and family.
 For each endpoint, sum segment counts and contract each native moment block to
 physical gas mass in kg. This contraction uses $Z$ for cubic Beta1. Take the

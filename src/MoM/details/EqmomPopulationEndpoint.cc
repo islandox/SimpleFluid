@@ -202,6 +202,22 @@ std::pair<std::vector<std::size_t>, double> certify_constructive_endpoint(
     SourceWork& work, EqmomPopulationEndpoint& endpoint, bool identity)
 {
     const auto& schema = work.schema;
+    if (const auto* successor = work.measure.end)
+    {
+        // Certify the constructive shadow against the independent analytic
+        // birth and transport ledger. Never refit this shadow into the base.
+        MomentSums shadow(work.endpoint.size());
+        for (std::size_t k = 0; k < shadow.size(); ++k)
+            shadow[k] += successor->base.moments[k];
+        for (const auto& atom : successor->atoms)
+        {
+            const auto coordinate = work.overlap->coordinate(atom.segment);
+            add_atom(schema, shadow, atom.segment, coordinate.physical_mass_kg_to_local(atom.mass_kg), atom.weight);
+        }
+        for (std::size_t k = 0; k < shadow.size(); ++k)
+            require(agrees(shadow[k].value(), work.endpoint[k].value(), roundoff), IntegrationFailure,
+                "EQMOM window shadow disagrees with the constructive source.");
+    }
     endpoint.moments.moments = values(work.endpoint);
     std::vector<std::size_t> stationary;
     if (!identity && work.overlap && work.batch.film)
@@ -307,6 +323,7 @@ void close_endpoint(SourceWork& work, const EqmomPopulationState& original, Eqmo
         {
             inversion = invert_eqmom_moments(schema, endpoint.moments);
             endpoint.quadrature = build_eqmom_quadrature(schema, endpoint.moments, inversion);
+            work.reduced = true;
             thermal_anchor.reset();
             if (work.retain_replay)
                 work.record.beta_reduction = EqmomBetaReductionReplay{

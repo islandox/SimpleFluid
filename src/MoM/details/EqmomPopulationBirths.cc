@@ -319,9 +319,8 @@ std::vector<Measure> gaussian_birth_replay(const EqmomPopulationSchema& schema, 
 }
 } // namespace
 
-double maximum_birth_debit(const SourceWork& work, double molar_mass)
+double maximum_birth_debit(const EqmomPopulationSchema& schema, const EqmomEventBatch& batch, double molar_mass)
 {
-    const auto& schema = work.schema;
     const auto dissolved = [](const EqmomTransferCounterpart& counterpart)
     {
         const auto* phase = std::get_if<EqmomPhaseExchange>(&counterpart);
@@ -331,16 +330,16 @@ double maximum_birth_debit(const SourceWork& work, double molar_mass)
     const auto add = [&](double rate, double kg)
     {
         require(kg > 0 && std::isfinite(kg), InvalidInput, "Invalid conditional EQMOM birth mass.");
-        maximum.append(binary64::product_terms({work.batch.duration_s, rate, kg}, molar_mass));
+        maximum.append(binary64::product_terms({batch.duration_s, rate, kg}, molar_mass));
     };
-    for (const auto& birth : work.batch.birth_atoms)
+    for (const auto& birth : batch.birth_atoms)
     {
         require(dissolved(birth.counterpart) && nonnegative(birth.number_per_s) && schema.owning_segment(birth.mass_kg),
             InvalidInput, "Conditional EQMOM atoms require a valid dissolved birth.");
         if (birth.number_per_s > 0)
             add(birth.number_per_s, birth.mass_kg);
     }
-    for (const auto& birth : work.batch.birth_kernels)
+    for (const auto& birth : batch.birth_kernels)
     {
         const auto r = birth.segment;
         require(dissolved(birth.counterpart) && nonnegative(birth.rate.weight) && r < schema.segments().size(),
@@ -519,6 +518,8 @@ std::optional<EqmomPrimaryComponent> births(SourceWork& work, bool handoff)
         if (birth.target_mean_mass_kg)
             targeted_birth_material(work, birth, component.weight, units, extensive_mass, replay_mass,
                 samples, native_packets);
+        if (work.measure.end)
+            emit_cohort(work, r, component, exact, *birth.target_mean_mass_kg);
     }
     if (work.batch.birth_equilibrium_mol_per_m3)
     {

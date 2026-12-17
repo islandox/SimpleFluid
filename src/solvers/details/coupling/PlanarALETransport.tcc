@@ -59,10 +59,29 @@ detail::ale_species::SnapshotLayout MultiphysicsSolverCoupler<Pack>::PlanarALESt
         for (const auto& subset : subsets)
             omitted.gas_subsets += slots.liquid_only(catalog, subset.species);
     }
-    return detail::ale_species::SnapshotLayout::typed(d_solver.d_mesh->num_owned_cells(), catalog.species().size(),
-        options.population_ids.size(), events.size(), subsets.size(), omitted,
-        options.eqmom ? options.eqmom->schema->total_moment_width() : 0,
-        options.eqmom ? options.eqmom->schema->fingerprint() : 0);
+    using detail::ale_species::SnapshotLayout;
+    const auto owned = d_solver.d_mesh->num_owned_cells();
+    const auto species = catalog.species().size();
+    const auto populations = options.population_ids.size();
+    if (!options.eqmom)
+        return SnapshotLayout::typed(owned, species, populations, events.size(), subsets.size(), omitted);
+
+    if (!options.eqmom->schema)
+        throw std::invalid_argument("ALE EQMOM convergence requires a configured schema.");
+    const auto& schema = *options.eqmom->schema;
+    std::vector<detail::ale_species::SegmentScale> scales;
+    scales.reserve(schema.segments().size());
+    using enum Reacting::EqmomKernelKind;
+    for (std::size_t r = 0; r < schema.segments().size(); ++r)
+    {
+        const auto& segment = schema.segments()[r];
+        if (segment.kernel != Beta && segment.kernel != ShiftedGamma)
+            throw std::invalid_argument("Unknown ALE EQMOM kernel.");
+        scales.push_back(
+            {schema.moment_offset(r), schema.moment_width(r), segment.kernel == Beta, segment.upper_mass_kg});
+    }
+    return SnapshotLayout::typed(owned, species, populations, events.size(), subsets.size(), omitted,
+        schema.total_moment_width(), schema.fingerprint(), options.eqmom->minimum_overlap_transfer_mass_kg, scales);
 }
 
 /** @brief Save the accepted shared temperature and carrier pressure for every transport replay. */
