@@ -32,7 +32,7 @@ A sectional EQMOM family represents physical bubble mass $m$ (kg) across ordered
 - **`PhysicalMass`:** $m = m_l + ax$ with one or two primary nodes (3 or 5 moments), preserving number and mass linearly through $M_0$ and $M_1$.
 - **`CubeRootPhysicalMass`:** $s = m^{1/3} = b + ax$ with two primary nodes (5 moments), retaining the cubic mass functional through mixing and sources while compressing large mass ratios (e.g., $10^8$ kg ratio $\to \approx 464$ root-mass ratio).
 
-A finite cubic segment also admits a [single Beta kernel](../architecture/qbmm_kernel.md#native-cubic-beta1) in the mathematical kernel and storage layer. Its three extensive invariants preserve count, first local moment and physical kg under mixing. The third channel combines the quadratic and cubic moments. Surface area and other higher observables depend on the reconstructed distribution.
+A finite cubic segment also admits a [single Beta kernel](../architecture/qbmm_kernel.md#native-cubic-beta1) for sources and transport. Its three extensive invariants preserve count, first local moment and physical kg under mixing. The third channel combines the quadratic and cubic moments. Surface area and other higher observables depend on the reconstructed distribution.
 
 The opt-in cubic overlap keeps each Beta upper mass fixed and shifts the next segment's origin into its support. A chain can include Beta–Beta and Beta–Gamma joins. Its total distribution is the sum of the native unweighted distributions. Each segment retains its own label and native moment block. Hermite survival in each band describes displacement-based film transfer. Stationary bubbles retain their labels. The fixed-composition family still owns one shared species inventory and energy.
 
@@ -50,6 +50,8 @@ For zero surface tension and common gas density $\rho_g$, exact volume is $G / \
 `make_eqmom_beta_birth_for_mean_mass` takes a per-cell count rate, expected physical kg per bubble, a counterpart, and an explicit local width law. A volumetric rate is multiplied by the actual bulk cell volume once. For a `PhysicalMass` segment the coordinate mean is affine in the target. A `CubeRootPhysicalMass` segment solves for the mean of the cubic mass functional. This accounts for the second and third coordinate moments of the birth spectrum.
 
 `AbsoluteLocal` supplies $\sigma$ directly. `FractionOfNearestEndpointDistance` supplies $\rho$ for $\sigma=\rho\min(\xi,1-\xi)$. For example, $\rho=0.01$ gives about 10% coordinate coefficient of variation near the lower cut and both Beta shapes are at least 100. At $m_*/a^3=10^{-18}$ on a zero-origin cubic segment, this width yields $\xi\simeq9.90\times10^{-7}$. Absolute $\sigma=0.01$ at the same target gives $\xi\simeq5.15\times10^{-15}$ and can leave the positive source rule unable to represent interior samples. The caller supplies the width law and its physical justification.
+
+The local source step advances the frozen donor population before adding births. A newborn therefore has no film exposure until the next substep. Near a join, a full step from vacuum can have zero transfer while the second half of a subdivided step produces positive transfer. With zero absolute tolerance the relative discrepancy is one. The controller must refine or reject without publishing the failed trial. This ordering limits first-occupation predictions for births with a representable tail in an active overlap.
 
 ## Thermodynamics, Capillarity, and Algebraic Slip Closures
 

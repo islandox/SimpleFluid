@@ -1,6 +1,7 @@
 #include "solvers/details/LowMachEqmomTransport.hh"
 
 #include "FVM/ALEControlVolumeState.hh"
+#include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
 #include "equations/CollectiveValidation.hh"
 #include "geometry/GeometryExecutionGuard.hh"
 #include "solvers/details/LowMachQbmmArithmetic.hh"
@@ -369,6 +370,17 @@ SIMPLEFLUID_SOLVERS_LOCAL void add_sample_channels(const EqmomPopulationSchema& 
     for (size_t s = 0; s < layout.species_count; ++s)
         sums[s] += moles[s];
     add_product(sums[layout.internal_energy], count, internal_energy);
+    if (schema.segments()[r].cubic_beta1())
+    {
+        const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, r};
+        const auto packet = coordinate.native_packet(y, count);
+        require(std::isfinite(packet[2]) && (packet[2] > 0 || y == 0),
+            "EQMOM kinetic packet curvature is not representable.");
+        sums[layout.moment(r, 0)] += packet[0];
+        add_product(sums[layout.moment(r, 1)], count, y);
+        sums[layout.moment(r, 2)] += packet[2];
+        return;
+    }
     Sum moment;
     moment += count;
     for (size_t k = 0; k < schema.moment_width(r); ++k)

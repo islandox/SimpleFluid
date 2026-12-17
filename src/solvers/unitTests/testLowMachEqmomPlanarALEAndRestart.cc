@@ -3,6 +3,7 @@
 #include "MoM/EqmomPopulationEvents.hh"
 #include "geometry/mesh/MultiRegionMesh.hh"
 #include "solvers/LowMachEqmom.hh"
+#include "solvers/unitTests/EqmomRestartChainFixture.hh"
 #include "solvers/unitTests/EqmomV3HandoffFixtures.hh"
 #include "solvers/unitTests/QbmmRestartTestSupport.hh"
 #include "utils/CompensatedSum.hh"
@@ -2513,6 +2514,217 @@ std::vector<std::byte> archive_without_local_epoch(std::vector<std::byte> bytes)
     set_word(bytes, epoch, 0);
     refresh_checksum(bytes);
     return bytes;
+}
+
+eqmom_restart_test::Seed use_restart_chain(Fixture& fixture, const eqmom_restart_test::Chain& chain)
+{
+    fixture.state.binding =
+        binding(fixture.species_catalog, false, chain.segments(), eqmom_restart_test::mass_scale_kg, chain.versions());
+    const auto& schema = *fixture.state.binding.schema;
+    const auto seed = eqmom_restart_test::seed(schema);
+    EqmomSolverCell cell;
+    const double mass = seed.mass_kg();
+    cell.species_moles = {mass};
+    cell.number = seed.number;
+    cell.shape = eqmom_pack_moments(schema, cell.number, cell.species_moles, seed.moments);
+    cell.internal_energy_J = mass * e0;
+    cell.advected_material_volume_m3 = mass * t0 / p0;
+    cell.temperature_seed_K = t0;
+    cell.carrier_pressure_pa = p0;
+    std::ranges::fill(fixture.state.cells, cell);
+    return seed;
+}
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, NativeBeta1MovingCapV13ContinuationAndRollback)
+{
+    constexpr double expansion = 1.125, compression = .875, base_slip = .125;
+    Fixture live({0., 1.}, false), resumed({0., 1.}, false);
+    check_ranks(*live.mesh, 1);
+    auto seed = use_restart_chain(live, {});
+    use_restart_chain(resumed, {});
+    const auto& schema = *live.state.binding.schema;
+    ASSERT_EQ(schema.total_moment_width(), 14u);
+    ASSERT_EQ(schema.extra_scalar_count(), 12u);
+    for (std::size_t r = 0; r < 3; ++r)
+    {
+        ASSERT_TRUE(schema.segment_is_cubic_beta1(r));
+        ASSERT_TRUE(schema.join_has_overlap(r));
+        const auto specs = schema.segments();
+        const double lower = std::cbrt(specs[r].lower_mass_kg);
+        const double upper = std::cbrt(specs[r].upper_mass_kg);
+        near((std::cbrt(specs[r + 1].lower_mass_kg) - lower) / (upper - lower), .75, 1.);
+    }
+    EqmomPlanarMotion live_motion(live.mesh), resumed_motion(resumed.mesh);
+    auto format = restart_binding(Scheme::KineticEuler, true);
+    format.transport_identity = "segment-dependent axial slip with zmax escape";
+    const auto advance =
+        [&](Fixture& fixture, EqmomPlanarMotion& motion, double old_height, double new_height, double pressure)
+    {
+        fixture.flux(old_height, new_height);
+        const std::vector pressures(fixture.state.cells.size(), pressure);
+        return advance_eqmom_planar_ale_with_escape(fixture.carrier, fixture.state, motion, new_height, dt, "zmax",
+            {.scheme = Scheme::KineticEuler,
+                .max_substeps = 1,
+                .slip = [](const EqmomSlipSample& sample, const EqmomSolverCell&)
+                { return EqmomVector{0., 0., base_slip * (1. + sample.point.segment_index)}; },
+                .planar_carrier_pressures_pa = pressures});
+    };
+    const auto check = [&](const Fixture& fixture, const EqmomPlanarMotion& motion,
+                           const EqmomPlanarEscapeResult& result, double old_height, double height, double old_pressure,
+                           double old_temperature, double pressure, double temperature)
+    {
+        check_overlap_piston_gcl(*fixture.mesh, motion, old_height, height);
+        EXPECT_EQ(result.advance.substep_durations_s, (std::vector<double>{dt}));
+        EXPECT_EQ(reduce(*fixture.mesh, Teuchos::REDUCE_SUM, result.top_face_rows.size()), 1u);
+        const auto report = report_eqmom_state(*fixture.mesh, result.advance.state);
+        ASSERT_EQ(report.segments.size(), seed.segment_mass_kg.size());
+        Sum escaped_mass, escaped_momentum;
+        for (std::size_t r = 0; r < report.segments.size(); ++r)
+        {
+            const double speed = base_slip * (1. + r);
+            const double fraction = dt * speed / old_height;
+            auto stock = seed.moments.segment(schema, r);
+            for (const auto row : result.top_face_rows)
+            {
+                const auto& packet = result.advance.owned_faces.at(row).forward;
+                const auto actual = packet.moments.segment(schema, r);
+                for (std::size_t k = 0; k < stock.size(); ++k)
+                    near(actual[k], fraction * stock[k], fraction * stock[k]);
+            }
+            escaped_mass += fraction * seed.segment_mass_kg[r];
+            escaped_momentum += fraction * seed.segment_mass_kg[r] * speed;
+            seed.segment_mass_kg[r] *= 1. - fraction;
+            near(report.segments[r].mass_kg, seed.segment_mass_kg[r], seed.segment_mass_kg[r]);
+            ASSERT_EQ(report.segments[r].moments.size(), stock.size());
+            for (std::size_t k = 0; k < stock.size(); ++k)
+            {
+                stock[k] *= 1. - fraction;
+                near(report.segments[r].moments[k], stock[k], stock[k]);
+            }
+        }
+        for (const auto row : result.top_face_rows)
+        {
+            const auto& packet = result.advance.owned_faces.at(row).forward;
+            near(packet.species_moles.front(), escaped_mass.value(), escaped_mass.value());
+            near(packet.mass_kg, escaped_mass.value(), escaped_mass.value());
+            near(packet.momentum[2], escaped_momentum.value(), escaped_momentum.value());
+            near(packet.drift_momentum[2], escaped_momentum.value(), escaped_momentum.value());
+            near(packet.material_volume_m3, escaped_mass.value() * old_temperature / old_pressure,
+                escaped_mass.value() * old_temperature / old_pressure);
+        }
+        near(report.mass_kg, seed.mass_kg(), seed.mass_kg());
+        near(report.moment_mass_kg, seed.mass_kg(), seed.mass_kg());
+        near(report.eos_volume_m3, seed.mass_kg() * temperature / pressure, seed.mass_kg() * t0 / p0);
+        for (double work : result.advance.mechanical_work_J)
+            near(work, seed.mass_kg() * cv * (temperature - old_temperature), seed.mass_kg() * cv * t0);
+    };
+
+    const auto [p1, t1] = ideal_piston_endpoint(p0, t0, expansion);
+    const auto [p2, t2] = ideal_piston_endpoint(p1, t1, compression / expansion);
+    const auto first = advance(live, live_motion, 1., expansion, p1);
+    check(live, live_motion, first, 1., expansion, p0, t0, p1, t1);
+    live.state = first.advance.state;
+    const auto saved = serialize_eqmom_restart(*live.mesh, live.state, format, &live_motion);
+    ASSERT_EQ(word_at(saved, 8), 13u);
+    ASSERT_EQ(word_at(saved, 24), schema.canonical_bytes().size());
+    EXPECT_TRUE(std::ranges::equal(std::span{saved}.subspan(32, word_at(saved, 24)), schema.canonical_bytes()));
+    restore_eqmom_restart(*resumed.mesh, saved, resumed.state, format, &resumed_motion);
+    EXPECT_EQ(serialize_eqmom_restart(*resumed.mesh, resumed.state, format, &resumed_motion), saved);
+
+    for (const auto [fixture, motion] : {std::pair{&live, &live_motion}, std::pair{&resumed, &resumed_motion}})
+    {
+        const auto stamp = geometry_stamp(*fixture->mesh, *motion);
+        try
+        {
+            (void) advance(
+                *fixture, *motion, expansion, compression, 2 * fixture->state.binding.gas->bounds().maximum_pressure);
+            ADD_FAILURE() << "Accepted an infeasible compression pressure after sample transport.";
+        }
+        catch (const std::exception& error)
+        {
+            const bool owns_cell = !fixture->state.cells.empty();
+            const std::string_view reason =
+                owns_cell ? "could not locate a feasible temperature" : "pressure work and publication";
+            EXPECT_TRUE(std::string_view{error.what()}.contains(reason)) << error.what();
+        }
+        EXPECT_EQ(geometry_stamp(*fixture->mesh, *motion), stamp);
+        EXPECT_EQ(serialize_eqmom_restart(*fixture->mesh, fixture->state, format, motion), saved);
+    }
+    const auto uninterrupted = advance(live, live_motion, expansion, compression, p2);
+    const auto continued = advance(resumed, resumed_motion, expansion, compression, p2);
+    check(resumed, resumed_motion, continued, expansion, compression, p1, t1, p2, t2);
+    EXPECT_EQ(step_receipt_bytes(uninterrupted.advance), step_receipt_bytes(continued.advance));
+    EXPECT_EQ(serialize_eqmom_restart(*resumed.mesh, continued.advance.state, format, &resumed_motion),
+        serialize_eqmom_restart(*live.mesh, uninterrupted.advance.state, format, &live_motion));
+}
+
+TEST(LowMachEqmomPlanarALEAndRestartTest, V13RejectsNativeBeta1SchemaAndOmissionMismatches)
+{
+    using eqmom_restart_test::Basis;
+    Fixture native({0., 1.}, false), legacy({0., 1.}, false), changed({0., 1.}, false);
+    check_ranks(*native.mesh, 1);
+    use_restart_chain(native, {});
+    use_restart_chain(legacy, {.basis = Basis::CubicBeta2});
+    use_restart_chain(changed, {.overlap_start = {.75, .8125, .75}});
+    EqmomPlanarMotion native_motion(native.mesh), legacy_motion(legacy.mesh), changed_motion(changed.mesh);
+    const auto format = restart_binding(Scheme::KineticEuler, true);
+    const auto snapshot = [&](const Fixture& fixture, const EqmomPlanarMotion& motion)
+    { return serialize_eqmom_restart(*fixture.mesh, fixture.state, format, &motion); };
+    native.flux(1., 1.125);
+    native.state = advance_eqmom_planar_ale(
+        native.carrier, native.state, native_motion, 1.125, dt, {.scheme = Scheme::KineticEuler})
+                       .state;
+    const auto native_image = snapshot(native, native_motion);
+    const auto legacy_image = snapshot(legacy, legacy_motion);
+    const auto& comm = *native.mesh->owned_cell_map()->getComm();
+    const auto reject =
+        [&](Fixture& receiver, EqmomPlanarMotion& motion, std::span<const std::byte> bytes, std::string_view reason)
+    {
+        const auto before = snapshot(receiver, motion);
+        const auto stamp = geometry_stamp(*receiver.mesh, motion);
+        try
+        {
+            restore_eqmom_restart(*receiver.mesh, bytes, receiver.state, format, &motion);
+            ADD_FAILURE() << "Accepted an incompatible v13 archive.";
+        }
+        catch (const std::exception& error)
+        {
+            EXPECT_TRUE(std::string_view{error.what()}.contains(reason) ||
+                        std::string_view{error.what()}.contains("another rank"))
+                << error.what();
+        }
+        EXPECT_EQ(geometry_stamp(*receiver.mesh, motion), stamp);
+        EXPECT_EQ(snapshot(receiver, motion), before);
+    };
+    constexpr auto schema_mismatch = "canonical population schema differs";
+    reject(native, native_motion, legacy_image, schema_mismatch);
+    reject(legacy, legacy_motion, native_image, schema_mismatch);
+    // A schema mismatch on a single sender also rejects on all ranks.
+    const auto changed_image = snapshot(changed, changed_motion);
+    reject(native, native_motion, comm.getRank() + 1 == comm.getSize() ? changed_image : native_image, schema_mismatch);
+
+    const auto& schema = *native.state.binding.schema;
+    for (std::size_t tag = 0; tag < 2; ++tag)
+    {
+        auto invalid = native_image;
+        if (!native.state.cells.empty())
+        {
+            const auto config = 32 + word_at(invalid, 24);
+            const auto row = config + 8 * 8 + word_at(invalid, config);
+            const auto omission = row + 8 * (schema.catalog().species().size() + 2 + schema.extra_scalar_count() + tag);
+            set_word(invalid, omission, schema.segments().size());
+            refresh_checksum(invalid);
+        }
+        reject(native, native_motion, invalid, "omitted-segment tag");
+    }
+
+    Fixture hard_cubic({0., 1.}, false), hard_physical({0., 1.}, false);
+    use_restart_chain(hard_cubic, {.overlap_start = {1., 1., 1.}});
+    use_restart_chain(hard_physical, {.basis = Basis::PhysicalBeta1, .overlap_start = {1., 1., 1.}});
+    EXPECT_EQ(hard_cubic.state.binding.schema->extra_scalar_count(),
+        hard_physical.state.binding.schema->extra_scalar_count());
+    EqmomPlanarMotion hard_cubic_motion(hard_cubic.mesh), hard_physical_motion(hard_physical.mesh);
+    reject(hard_cubic, hard_cubic_motion, snapshot(hard_physical, hard_physical_motion), schema_mismatch);
 }
 
 TEST(LowMachEqmomPlanarALEAndRestartTest, V3PortableProcessAndInMemoryCheckpointContinueBitwise)

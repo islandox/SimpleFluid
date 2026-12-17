@@ -1,11 +1,14 @@
 #include "MoM/EqmomPopulationEvents.hh"
+#include "MoM/details/EqmomOverlap.hh"
 #include "MoM/quadratures/EqmomSourceMeasure.hh"
 #include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
+#include "MoM/unitTests/EqmomNativeOverlapFixture.hh"
 #include "MoM/unitTests/EqmomOverlapReference.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <cmath>
 #include <limits>
@@ -279,6 +282,253 @@ TEST(EqmomEndpointQuadratureTest, OccupiedSubnormalGammaStillRequiresARepresenta
     EXPECT_GT(zero_count[4], 0.);
     EXPECT_THROW(
         (void) eqmom_source_detail::positive_rule(gamma, unresolved, 2., infinity, coordinate), std::invalid_argument);
+}
+
+// Independent composite Simpson integral of a translated Beta(2,2). Split at
+// both original band edges and their preimages. Integrate the receiver at the
+// final mass and the traffic at the conditional Hermite crossing mass.
+std::array<double, 9> translated_beta22(
+    const EqmomPopulationSchema& schema, std::size_t join, double dx, unsigned panels)
+{
+    const double b = std::cbrt(schema.segments()[join].lower_mass_kg);
+    const double upper = std::cbrt(schema.segments()[join].upper_mass_kg), a = upper - b;
+    const auto& receiver = schema.segments()[join + 1];
+    const double lower = std::cbrt(receiver.lower_mass_kg);
+    const bool gamma = receiver.kernel == EqmomKernelKind::ShiftedGamma;
+    const double width = gamma ? std::cbrt(schema.mass_scale_kg()) : std::cbrt(receiver.upper_mass_kg) - lower;
+    const auto survival = [](double x)
+    {
+        const double t = std::clamp(4 * (1 - x), 0., 1.);
+        return t * t * (3 - 2 * t);
+    };
+    const std::array cuts{0., .75 - dx, .75, 1. - dx, 1.};
+    std::array<detail::CompensatedSum<double>, 9> sums;
+    for (std::size_t j = 1; j < cuts.size(); ++j)
+    {
+        const double h = (cuts[j] - cuts[j - 1]) / panels;
+        for (unsigned i = 0; i <= panels; ++i)
+        {
+            const double x = cuts[j - 1] + i * h, y = x + dx;
+            if (x == 1.)
+                continue;
+            const double factor = i == 0 || i == panels ? 1. : (i % 2 == 0 ? 2. : 4.);
+            const double weight = h * factor * 2 * x * (1 - x);
+            const double stay = survival(y) / survival(x);
+            const double kept = weight * stay, moved = weight * (1 - stay);
+            sums[0] += kept;
+            sums[1] += kept * y;
+            sums[2] += kept * y * y * (3 * b + a * y) / (3 * b + a);
+            if (moved == 0.)
+                continue;
+            const double before = b + a * x, after = b + a * y, u = (after - lower) / width;
+            sums[3] += moved;
+            sums[4] += moved * u;
+            sums[5] += moved * u * u * (gamma ? 1. : (3 * lower + width * u) / (3 * lower + width));
+            if (gamma)
+            {
+                sums[6] += moved * u * u * u;
+                sums[7] += moved * u * u * u * u;
+            }
+            sums[8] += moved * eqmom_test::analytic_crossing_mass(lower, upper, before, after);
+        }
+    }
+    std::array<double, 9> result;
+    std::ranges::transform(sums, result.begin(), [](const auto& sum) { return sum.value(); });
+    return result;
+}
+
+TEST(EqmomOverlapTest, NativeContinuousFilmMatchesConditionalHermiteIntegralAtEveryJoin)
+{
+    const auto schema = eqmom_test::native_overlap_schema();
+    constexpr double dx = 1. / 32;
+    for (std::size_t join = 0; join < 3; ++join)
+    {
+        SCOPED_TRACE(join);
+        const auto coarse = translated_beta22(schema, join, dx, 2048);
+        const auto reference = translated_beta22(schema, join, dx, 4096);
+        for (std::size_t k = 0; k < reference.size(); ++k)
+            EXPECT_NEAR(coarse[k], reference[k], 2e-11 * reference[k]);
+        const double b = std::cbrt(schema.segments()[join].lower_mass_kg);
+        const double a = std::cbrt(schema.segments()[join].upper_mass_kg) - b, d = a * dx;
+        // E[x]=1/2, E[x²]=3/10. Prescribe the exact mean uptake so the shared
+        // dissolved solution is one and the film translates root mass by d.
+        const double uptake = d * (3 * (b * b + b * a + .3 * a * a) + d * (3 * (b + .5 * a) + d));
+        eqmom_test::NativeOverlapInput input(schema);
+        input.beta22(join);
+        input.pack(1. + uptake / eqmom_test::hydrogen_kg_per_mol);
+        EqmomEventBatch events;
+        events.family_fingerprint = schema.fingerprint();
+        events.duration_s = 1.;
+        events.film = EqmomImplicitFilm{7, 1., [=](const EqmomSecondaryPoint& point, std::uint32_t)
+            {
+                const double root = b + a * point.local_coordinate;
+                const double kg = d * (3 * root * root + d * (3 * root + d));
+                return EqmomFilmValues{kg / eqmom_test::hydrogen_kg_per_mol, 1., 0.};
+            }};
+        const auto result = advance_eqmom_population(schema, input.species, input.population, events);
+        ASSERT_TRUE(result.accepted()) << result.diagnostic;
+        const auto& traffic = result.crossings.at(join);
+        constexpr double tol = 2e-9;
+        ASSERT_GT(reference[3], 0.);
+        EXPECT_NEAR(traffic.forward_count, reference[3], tol * reference[3]);
+        EXPECT_NEAR(traffic.left_incidence.at(0), reference[8], tol * reference[8]);
+        EXPECT_EQ(traffic.backward_count, 0.);
+        EXPECT_EQ(traffic.right_incidence.at(0), 0.);
+        for (const auto r : {join, join + 1})
+        {
+            const auto block = result.endpoint->moments.segment(schema, r);
+            for (std::size_t k = 0; k < block.size(); ++k)
+            {
+                const double expected = reference[3 * (r - join) + k];
+                EXPECT_NEAR(block[k], expected, tol * expected) << "segment " << r << " slot " << k;
+            }
+        }
+        const double initial = input.species.dispersedPopulations.front().amounts.at(0);
+        const double final = result.endpoint->species.dispersedPopulations.front().amounts.at(0);
+        EXPECT_NEAR((final - initial) * eqmom_test::hydrogen_kg_per_mol, uptake, tol * uptake);
+    }
+}
+
+// A direct difference of two cube roots loses an adjacent representable kg.
+// Use the log of their ratio to compute the short root interval independently.
+double root_gap(double from, double to)
+{
+    return std::cbrt(from) * std::expm1(std::log1p((to - from) / from) / 3.);
+}
+
+TEST(EqmomOverlapTest, NativeBandEdgesAndAdjacentMassesResolveBothBranches)
+{
+    const auto schema = eqmom_test::native_overlap_schema();
+    const eqmom_source_detail::EqmomOverlap router(schema);
+    for (std::size_t join = 0; join < 3; ++join)
+    {
+        SCOPED_TRACE(join);
+        const double lower = schema.segments()[join + 1].lower_mass_kg, upper = schema.segments()[join].upper_mass_kg;
+        for (const bool forward : {false, true})
+        {
+            SCOPED_TRACE(forward);
+            const double before = eqmom_test::overlap_mass(schema, join, forward ? -.25 : 1.25);
+            for (const double edge : {lower, upper})
+                for (const double after : {std::nextafter(edge, 0.), edge, std::nextafter(edge, 2 * edge)})
+                {
+                    SCOPED_TRACE(::testing::PrintToString(after));
+                    std::array<double, 4> labels{};
+                    const auto route = router.route(forward ? join : join + 1, before, after, 1.);
+                    ASSERT_EQ(route.outlet, eqmom_source_detail::OverlapOutlet::None);
+                    route.for_each([&](std::size_t r, double w) { labels.at(r) += w; });
+                    const double t =
+                        lower < after && after < upper ? std::abs(root_gap(edge, after)) / root_gap(lower, upper) : 0.;
+                    const double small = t * t * (3 - 2 * t);
+                    EXPECT_NEAR(labels[edge == lower ? join + 1 : join], small,
+                        64 * std::numeric_limits<double>::epsilon() * small);
+                    EXPECT_EQ(labels[edge == lower ? join : join + 1], 1.);
+                }
+        }
+    }
+}
+
+TEST(EqmomOverlapTest, NativeMovingDonorPreservesAndFeedsSubUlpReceiver)
+{
+    const auto schema = eqmom_test::native_overlap_schema();
+    constexpr double tiny = 1e-20, tol = 4096 * std::numeric_limits<double>::epsilon();
+    const double lower = schema.segments()[1].lower_mass_kg, upper = schema.segments()[0].upper_mass_kg;
+    const double from = eqmom_test::overlap_mass(schema, 0, -.5);
+    for (const bool enters : {false, true})
+    {
+        SCOPED_TRACE(enters);
+        const double to = enters ? lower * (1 + 2e-11) : .95 * lower;
+        eqmom_test::NativeOverlapInput input(schema);
+        input.atom(0, from);
+        input.beta22(1, tiny);
+        input.beta22(2);
+        const auto result = input.move_atoms({to - from, 0., 0., 0.});
+        ASSERT_TRUE(result.accepted()) << result.diagnostic;
+        EXPECT_EQ(input.population.number, 2.);
+        EXPECT_EQ(result.endpoint->population.number, 2.);
+        const auto before = input.moments.segment(schema, 1);
+        const auto after = result.endpoint->moments.segment(schema, 1);
+        const auto& traffic = result.crossings.at(0);
+        if (!enters)
+        {
+            EXPECT_EQ(traffic.forward_count, 0.);
+            EXPECT_TRUE(std::ranges::equal(before, after));
+            continue;
+        }
+        // Condition on the actual binary64 resized mass. A single ulp of it
+        // can change the tiny transfer by much more than roundoff in count.
+        const auto& records = result.replay.at(0)->allocations;
+        const auto moved = std::ranges::find(records, EqmomAllocationKind::Film, &EqmomFrozenAllocationReceipt::kind);
+        ASSERT_NE(moved, records.end());
+        const double post = moved->product_mass_kg;
+        EXPECT_NEAR(post, to, 8 * std::numeric_limits<double>::epsilon() * to);
+        const double z = root_gap(lower, post) / root_gap(lower, upper);
+        const double transfer = z * z * (3 - 2 * z);
+        ASSERT_GT(transfer, 0.);
+        ASSERT_LT(transfer, tiny);
+        EXPECT_NEAR(traffic.forward_count, transfer, tol * transfer);
+        EXPECT_NEAR(traffic.left_incidence.at(0), transfer * lower, 2e-9 * transfer * lower);
+        const double b = std::cbrt(lower), a = std::cbrt(schema.segments()[1].upper_mass_kg) - b;
+        const double u = root_gap(lower, post) / a;
+        const std::array delta{transfer, transfer * u, transfer * u * u * (3 * b + a * u) / (3 * b + a)};
+        const auto signed_change = result.replay.front()->signed_moment_change.segment(schema, 1);
+        for (std::size_t k = 0; k < after.size(); ++k)
+        {
+            EXPECT_NEAR(after[k], before[k] + delta[k], tol * before[k]);
+            EXPECT_NEAR(signed_change[k], delta[k], tol * delta[k]);
+        }
+    }
+}
+
+TEST(EqmomOverlapTest, NativeBackwardSubdivisionsPreserveHermiteSurvivalAtEveryJoin)
+{
+    const auto schema = eqmom_test::native_overlap_schema();
+    const eqmom_source_detail::EqmomOverlap router(schema);
+    constexpr double tol = 64 * std::numeric_limits<double>::epsilon();
+    for (std::size_t j = 0; j < 3; ++j)
+    {
+        SCOPED_TRACE(j);
+        const double lo = schema.segments()[j + 1].lower_mass_kg, hi = schema.segments()[j].upper_mass_kg;
+        const double from = eqmom_test::overlap_mass(schema, j, .5), to = eqmom_test::overlap_mass(schema, j, .25);
+        const auto right = [&](double mass)
+        {
+            const double z = root_gap(lo, mass) / root_gap(lo, hi);
+            return z * z * (3 - 2 * z);
+        };
+        const double remaining = right(to) / right(from);
+        const double kg = (1 - remaining) * eqmom_test::analytic_crossing_mass(
+                                                std::cbrt(lo), std::cbrt(hi), std::cbrt(from), std::cbrt(to));
+        for (const unsigned steps : {1, 2, 4, 8, 16})
+        {
+            SCOPED_TRACE(steps);
+            detail::CompensatedSum<double> transferred, crossing;
+            double donor = 1., before = from;
+            for (unsigned i = 1; i <= steps; ++i)
+            {
+                const double after = std::lerp(from, to, double(i) / steps);
+                const auto route = router.route(j + 1, before, after, donor);
+                detail::CompensatedSum<double> stay;
+                route.for_each(
+                    [&](std::size_t r, double w)
+                    {
+                        if (r == j)
+                        {
+                            transferred += w;
+                            crossing += w * router.crossing_mass_kg(j, before, after);
+                        }
+                        else
+                        {
+                            EXPECT_EQ(r, j + 1);
+                            stay += w;
+                        }
+                    });
+                donor = stay.value();
+                before = after;
+            }
+            EXPECT_NEAR(donor, remaining, tol * remaining);
+            EXPECT_NEAR(transferred.value(), 1 - remaining, tol * (1 - remaining));
+            EXPECT_NEAR(crossing.value(), kg, tol * kg);
+        }
+    }
 }
 } // namespace
 } // namespace SimpleFluid::Reacting

@@ -3,6 +3,7 @@
  */
 #include "MoM/EqmomPopulationEvents.hh"
 #include "MoM/details/EqmomPopulationStepper.hh"
+#include "MoM/unitTests/EqmomNativeOverlapFixture.hh"
 
 #include <gtest/gtest.h>
 
@@ -237,6 +238,150 @@ TEST(EqmomOverlapTest, RepeatedStationaryFilmPreservesEitherLabelInEachBandBitwi
             EXPECT_GT(evaluations[right ? 2 : 1], 0u);
         }
     }
+}
+
+TEST(EqmomOverlapTest, NativeStationaryFilmKeepsBothLabelsBitwiseAtEveryJoin)
+{
+    const auto schema = eqmom_test::native_overlap_schema();
+    for (std::size_t join = 0; join < 3; ++join)
+    {
+        SCOPED_TRACE(join);
+        eqmom_test::NativeOverlapInput input(schema);
+        const double mass = eqmom_test::overlap_mass(schema, join, .5);
+        input.atom(join, mass);
+        input.atom(join + 1, mass, .5);
+        // Leave the two labeled atoms explicit in compact storage.
+        input.beta22(join == 2 ? 1 : 2, 4096.);
+        input.pack(1.);
+        const auto& shape = input.population.shape;
+        const auto& native = input.species.dispersedPopulations.front().amounts;
+        const auto canonical = eqmom_unpack_moments(schema, input.population.number, native, shape);
+        for (const bool equilibrium : {false, true})
+        {
+            SCOPED_TRACE(equilibrium);
+            auto events = batch(schema);
+            events.film = EqmomImplicitFilm{7, 1., [=](const EqmomSecondaryPoint&, std::uint32_t)
+                { return equilibrium ? EqmomFilmValues{.125, 1., 1.} : EqmomFilmValues{0., 1., 2.}; }};
+            const auto result = advance_eqmom_population_substepped(schema, input.species, input.population, events,
+                {.relative_tolerance = .02, .absolute_moment_tolerance = 0.});
+            ASSERT_TRUE(result.accepted()) << result.diagnostic;
+            ASSERT_EQ(result.replay.size(), 2u);
+            const auto& end = *result.endpoint;
+            EXPECT_TRUE(same_bits(end.population.number, input.population.number));
+            EXPECT_EQ(end.population.shape.omitted_count_segment, shape.omitted_count_segment);
+            EXPECT_EQ(end.population.shape.omitted_mass_moment_segment, shape.omitted_mass_moment_segment);
+            EXPECT_TRUE(std::ranges::equal(end.population.shape.extra_scalars, shape.extra_scalars, same_bits));
+            EXPECT_TRUE(std::ranges::equal(end.moments.moments, canonical.moments, same_bits));
+            EXPECT_TRUE(std::ranges::equal(end.species.amounts, input.species.amounts, same_bits));
+            EXPECT_TRUE(std::ranges::equal(end.species.dispersedPopulations.front().amounts, native, same_bits));
+            for (const auto& record : result.replay)
+            {
+                EXPECT_TRUE(record->allocations.empty());
+                EXPECT_TRUE(std::ranges::equal(record->successor_moments.moments, canonical.moments, same_bits));
+            }
+            ASSERT_EQ(result.crossings.size(), 3u);
+            for (const auto& traffic : result.crossings)
+            {
+                EXPECT_EQ(traffic.forward_count, 0.);
+                EXPECT_EQ(traffic.backward_count, 0.);
+                EXPECT_EQ(traffic.left_incidence.at(0), 0.);
+                EXPECT_EQ(traffic.right_incidence.at(0), 0.);
+            }
+        }
+    }
+}
+
+TEST(EqmomOverlapTest, NativeExhaustedMiddleDonorKeepsSimultaneousIncomingMaterial)
+{
+    const auto schema = eqmom_test::native_overlap_schema();
+    const auto mass = [&](std::size_t j, double z) { return eqmom_test::overlap_mass(schema, j, z); };
+    const double initial = mass(0, -.5), incoming = mass(0, 1.5);
+    const double displaced = mass(1, -.5), outgoing = mass(1, 1.5);
+    eqmom_test::NativeOverlapInput input(schema);
+    input.atom(0, initial);
+    input.atom(1, displaced, 2.);
+    input.beta22(2);
+    const auto result = input.move_atoms({incoming - initial, outgoing - displaced, 0., 0.});
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    const auto& end = *result.endpoint;
+    EXPECT_EQ(end.population.number, 4.);
+    EXPECT_EQ(end.moments.segment(schema, 0)[0], 0.);
+    EXPECT_EQ(end.moments.segment(schema, 1)[0], 1.);
+    EXPECT_EQ(end.moments.segment(schema, 2)[0], 3.);
+    EXPECT_EQ(result.crossings.at(0).forward_count, 1.);
+    EXPECT_EQ(result.crossings.at(1).forward_count, 2.);
+    EXPECT_EQ(result.crossings.at(2).forward_count, 0.);
+    const auto arrived = end.quadrature.segment(1);
+    ASSERT_EQ(arrived.size(), 1u);
+    EXPECT_NEAR(arrived.front().physical_mass_kg, incoming, 4096 * std::numeric_limits<double>::epsilon() * incoming);
+    std::array<double, 2> routed{};
+    for (const auto& item : result.replay.at(0)->allocations)
+        if (item.kind == EqmomAllocationKind::FilmDestination)
+        {
+            const auto donor = item.donor_segment.value();
+            EXPECT_EQ(item.second_donor_segment, donor + 1);
+            routed.at(donor) += item.count;
+        }
+    EXPECT_EQ(routed, (std::array{1., 2.}));
+}
+
+TEST(EqmomOverlapTest, NativePositiveLowerExitReturnsFilmAndResidualHydrogenOnce)
+{
+    const auto schema = eqmom_test::native_overlap_schema();
+    eqmom_test::NativeOverlapInput input(schema);
+    input.beta22(0);
+    input.pack(0.);
+    const double minimum = schema.segments()[0].lower_mass_kg;
+    const double initial = input.species.dispersedPopulations.front().amounts.at(0);
+    auto events = batch(schema);
+    events.duration_s = 1.;
+    // Leave approximately half the minimum kg on every bubble, so the outlet
+    // must account for positive residual material as well as the film exchange.
+    events.film = EqmomImplicitFilm{7, 1., [=](const EqmomSecondaryPoint& p, std::uint32_t)
+        { return EqmomFilmValues{(p.physical_mass_kg - minimum / 2) / eqmom_test::hydrogen_kg_per_mol, 1., 1.}; }};
+    const auto missing = advance_eqmom_population(schema, input.species, input.population, events);
+    EXPECT_EQ(missing.status, EqmomEventStatus::MissingBoundaryOutlet) << missing.diagnostic;
+    EXPECT_FALSE(missing.endpoint);
+    EXPECT_TRUE(missing.replay.empty());
+    events.lower_outlet = EqmomPhaseExchange::Dissolved;
+    const auto result = advance_eqmom_population(schema, input.species, input.population, events);
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    const auto& end = *result.endpoint;
+    EXPECT_EQ(end.population.number, 0.);
+    EXPECT_TRUE(end.quadrature.points.empty());
+    EXPECT_TRUE(std::ranges::all_of(end.moments.moments, [](double x) { return x == 0.; }));
+    EXPECT_EQ(end.species.amount(schema.catalog(), 7, Phase::Dissolved), initial);
+    EXPECT_EQ(end.species.amount(schema.catalog(), 7, Phase::Dispersed, schema.population()), 0.);
+    for (const auto& traffic : result.crossings)
+        EXPECT_EQ(traffic.forward_count + traffic.backward_count, 0.);
+    const auto& record = *result.replay.at(0);
+    ASSERT_TRUE(record.dissolved_film);
+    EXPECT_TRUE(record.dissolved_film->includes_lower_outlet);
+    EXPECT_TRUE(record.dissolved_film->exhausted_original_stock);
+    ASSERT_TRUE(record.dissolved_film->grouped_material);
+    const auto& groups = *record.dissolved_film->grouped_material;
+    EXPECT_EQ(groups[0].family_moles, 0.);
+    EXPECT_EQ(groups[1].family_moles, 0.);
+    constexpr double tol = 4096 * std::numeric_limits<double>::epsilon();
+    EXPECT_NEAR(groups[2].family_moles, -initial, tol * initial);
+    detail::CompensatedSum<double> exited, film_kg, terminal_kg;
+    for (const auto& item : record.allocations)
+    {
+        if (item.kind == EqmomAllocationKind::Film)
+            film_kg += item.count * (item.donor_mass_kg - item.product_mass_kg);
+        else
+        {
+            ASSERT_EQ(item.kind, EqmomAllocationKind::LowerOutlet);
+            EXPECT_GT(item.donor_mass_kg, 0.);
+            EXPECT_LT(item.donor_mass_kg, minimum);
+            exited += item.count;
+            terminal_kg += item.count * item.donor_mass_kg;
+        }
+    }
+    EXPECT_NEAR(exited.value(), 1., tol);
+    EXPECT_GT(film_kg.value(), 0.);
+    EXPECT_GT(terminal_kg.value(), 0.);
+    EXPECT_NEAR((film_kg.value() + terminal_kg.value()) / eqmom_test::hydrogen_kg_per_mol, initial, tol * initial);
 }
 } // namespace
 } // namespace SimpleFluid::Reacting

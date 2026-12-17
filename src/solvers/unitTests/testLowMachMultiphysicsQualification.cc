@@ -7,6 +7,7 @@
 #include "solvers/ThermalStepParticipant.hh"
 #include "solvers/details/LowMachCoupledRestartIo.hh"
 #include "solvers/unitTests/CoupledRestartTestSupport.hh"
+#include "solvers/unitTests/EqmomRestartChainFixture.hh"
 #include "solvers/unitTests/QbmmRestartTestSupport.hh"
 #include "utils/CompensatedSum.hh"
 #include "utils/testing_environment.hh"
@@ -240,7 +241,7 @@ public:
         ++d_state.commits;
     }
 
-    VesselThermalPortableSerializer portable_serializer(std::optional<int> failure_rank)
+    VesselThermalPortableSerializer portable_serializer(std::optional<int> failure_rank, int failure_minimum_commits)
     {
         return VesselThermalPortableSerializer{d_serializer_id, 1,
             [this]() -> std::vector<std::byte>
@@ -253,7 +254,7 @@ public:
                 std::memcpy(buf.data() + 4 * sizeof(double), &commits, sizeof(std::int64_t));
                 return buf;
             },
-            [this, failure_rank](std::span<const std::byte> data)
+            [this, failure_rank, failure_minimum_commits](std::span<const std::byte> data)
             {
                 if (data.size() != 4 * sizeof(double) + sizeof(std::int64_t))
                     throw std::invalid_argument("Invalid WallHeatParticipant portable snapshot length.");
@@ -269,7 +270,7 @@ public:
                 d_state.trial_outward_energy = 0.0;
                 d_state.commits = static_cast<int>(commits);
                 d_state.guess.clear();
-                if (failure_rank == world_rank())
+                if (failure_rank == world_rank() && commits >= failure_minimum_commits)
                 {
                     d_failing_restore_commits = d_state.commits;
                     throw std::runtime_error(
@@ -301,6 +302,7 @@ struct CoupledSetupConfig
     bool enable_vessel_thermal = true;
     bool attach_vessel_serializer = true;
     std::optional<int> vessel_restore_failure_rank;
+    int vessel_restore_failure_minimum_commits = 0;
     std::string vessel_serializer_id = "phase6-wall-heat-v1";
     bool enable_source = true;
     bool bind_dormant_reaction = false;
@@ -319,6 +321,7 @@ struct CoupledSetupConfig
     std::string turbulent_cp_identity;
     std::uint64_t caloric_domain_revision = 0;
     bool beta_reduction_seed = false;
+    std::optional<eqmom_restart_test::Chain> restart_chain;
 };
 
 constexpr auto beta_reduction_seed_moments()
@@ -392,8 +395,17 @@ struct CoupledSystem
         std::vector<EqmomSegmentSpec> segments{
             {0.125, 1.0, EqmomKernelKind::Beta, 2, 4, 0}, {1.0, 2.0, EqmomKernelKind::Beta, 2, 4, 1}};
         auto lower_boundary = EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum;
+        auto upper_boundary = EqmomUpperBoundaryPolicy::FiniteOutletRequired;
         EqmomClosureVersions closures;
-        if (cfg.beta_reduction_seed)
+        double mass_scale = 1.0;
+        if (cfg.restart_chain)
+        {
+            segments = cfg.restart_chain->segments();
+            closures = cfg.restart_chain->versions();
+            upper_boundary = EqmomUpperBoundaryPolicy::Unbounded;
+            mass_scale = eqmom_restart_test::mass_scale_kg;
+        }
+        else if (cfg.beta_reduction_seed)
         {
             segments[0].lower_mass_kg = 0.0;
             segments[0].coordinate = EqmomCoordinateKind::CubeRootPhysicalMass;
@@ -405,8 +417,8 @@ struct CoupledSystem
         if (cfg.bind_dormant_reaction)
             gas_fractions.push_back({kSolventIsomerId, 0.0});
         sys.family = std::make_shared<const EqmomPopulationSchema>(sys.catalog, sys.catalog->fingerprint(), kFamilyName,
-            fo.phase_roles[kGasPhase], 1.0, std::move(gas_fractions), std::move(segments), lower_boundary,
-            EqmomUpperBoundaryPolicy::FiniteOutletRequired, closures);
+            fo.phase_roles[kGasPhase], mass_scale, std::move(gas_fractions), std::move(segments), lower_boundary,
+            upper_boundary, closures);
         fo.eqmom_families = {nullptr, sys.family};
         fo.eqmom_model.scheme = cfg.eqmom_scheme;
         fo.eqmom_model.use_supplied_drift = cfg.use_supplied_drift;
@@ -476,8 +488,12 @@ struct CoupledSystem
             const bool seed_top = cfg.seed_top_bubbles && is_top;
             const double standard_moles = seed_top ? seeded_kg : 0.0;
             const double standard_count = seed_top ? bin_counts[0] + bin_counts[1] : 0.0;
-            const double gas_moles = cfg.beta_reduction_seed ? reduction_seed[3] : standard_moles;
-            const double bubble_count = cfg.beta_reduction_seed ? reduction_seed[0] : standard_count;
+            auto chain_seed =
+                cfg.restart_chain ? std::optional{eqmom_restart_test::seed(*sys.family, vol)} : std::nullopt;
+            const double gas_moles =
+                chain_seed ? chain_seed->mass_kg() : (cfg.beta_reduction_seed ? reduction_seed[3] : standard_moles);
+            const double bubble_count =
+                chain_seed ? chain_seed->number : (cfg.beta_reduction_seed ? reduction_seed[0] : standard_count);
             const double vol_gas = gas_moles * kInitT / kAmbient;
             const double liquid_mass = (vol - vol_gas) * cfg.liquid_density;
             const double solute = 0.125;
@@ -494,7 +510,9 @@ struct CoupledSystem
                 phase.moles.resize(species_count);
 
             EqmomExpandedMoments mom{std::vector<double>(sys.family->total_moment_width(), 0.0)};
-            if (cfg.beta_reduction_seed)
+            if (chain_seed)
+                mom = std::move(chain_seed->moments);
+            else if (cfg.beta_reduction_seed)
                 std::ranges::copy(reduction_seed, mom.segment(*sys.family, 0).begin());
             else if (bubble_count > 0.0)
                 for (std::size_t bin = 0; bin < bin_counts.size(); ++bin)
@@ -592,7 +610,8 @@ struct CoupledSystem
             vt->recipient_phase = kLiquidPhase;
             vt->minimum_relaxation = 0.25;
             if (cfg.attach_vessel_serializer)
-                vt->portable_serializer = sys.participant->portable_serializer(cfg.vessel_restore_failure_rank);
+                vt->portable_serializer = sys.participant->portable_serializer(
+                    cfg.vessel_restore_failure_rank, cfg.vessel_restore_failure_minimum_commits);
             ro.vessel_thermal = std::move(vt);
         }
 
@@ -1102,6 +1121,165 @@ TEST_F(LowMachMultiphysicsQualificationTest, V14PortableRestartContinuationAndNe
         expect_same_wire_image(
             canonical_v14_body(candidate), canonical_v14_body(s_throw.coupler->serialize_coupled_restart()));
     }
+}
+
+CoupledSetupConfig restart_chain_config()
+{
+    CoupledSetupConfig cfg;
+    cfg.restart_chain.emplace();
+    cfg.enable_source = false;
+    cfg.enable_turbulence = false;
+    cfg.eqmom_scheme = Scheme::KineticEuler;
+    cfg.escape_eqmom = true;
+    cfg.slip_z = .25;
+    return cfg;
+}
+
+TEST_F(LowMachMultiphysicsQualificationTest, NativeBeta1V14ContinuationAndLateRestoreRollback)
+{
+    const auto cfg = restart_chain_config();
+    auto live = CoupledSystem::create(make_vessel_mesh(), cfg);
+    auto resume_cfg = cfg;
+    resume_cfg.vessel_restore_failure_rank = world_ranks() - 1;
+    resume_cfg.vessel_restore_failure_minimum_commits = 2;
+    auto resumed = CoupledSystem::create(make_vessel_mesh(), resume_cfg);
+    record_mpi_properties(*live.mesh);
+    ASSERT_EQ(live.family->total_moment_width(), 14u);
+    ASSERT_EQ(live.family->extra_scalar_count(), 12u);
+    const auto initial = measure_ledger(live);
+    const auto check = [&](const GlobalLedger& before, const GlobalLedger& after, const Coupler::Diagnostics& diag,
+                           double wall_energy_before)
+    {
+        verify_step_closures(live, before, after, diag, wall_energy_before);
+        ASSERT_GT(diag.flow.eqmom_escape.size(), kGasPhase);
+        ASSERT_TRUE(diag.flow.eqmom_escape[kGasPhase]);
+        const auto& escaped = *diag.flow.eqmom_escape[kGasPhase];
+        EXPECT_GT(escaped.mass_kg, 0.);
+        EXPECT_GT(escaped.drift_momentum.z, 0.);
+        ASSERT_EQ(escaped.moments.moments.size(), before.moments.size());
+        for (std::size_t q = 0; q < before.moments.size(); ++q)
+        {
+            const double native = before.moments[q];
+            EXPECT_GT(escaped.moments.moments[q], 0.);
+            EXPECT_NEAR(after.moments[q] + escaped.moments.moments[q], native, 1e-10 * native);
+        }
+    };
+    const auto d1 = live.coupler->advance(kDt);
+    const auto after_first = measure_ledger(live);
+    check(initial, after_first, d1, 0.);
+    ASSERT_TRUE(d1.vented_surface);
+    EXPECT_NE(d1.vented_surface->geometry_elevation, 1.5);
+    const auto first = live.coupler->serialize_coupled_restart();
+    const auto first_body = coupled_restart_test::decode_envelope(first).body;
+    EXPECT_FALSE(std::ranges::search(first_body, live.family->canonical_bytes()).empty());
+    resumed.coupler->restore_coupled_restart(first);
+    expect_same_wire_image(canonical_v14_body(first), canonical_v14_body(resumed.coupler->serialize_coupled_restart()));
+
+    const double wall_before = live.participant->committed_outward_energy();
+    const auto uninterrupted = live.coupler->advance(kDt);
+    check(after_first, measure_ledger(live), uninterrupted, wall_before);
+    const auto second = live.coupler->serialize_coupled_restart();
+
+    // The failing rank has already installed the host payload when it throws.
+    // The complete accepted solver, geometry and thermal state must survive.
+    const auto before = resumed.coupler->serialize_coupled_restart();
+    const auto epoch = resumed.mesh->geometry_epoch();
+    const auto host = resumed.participant->capture_state();
+    EXPECT_THROW(resumed.coupler->restore_coupled_restart(second), std::exception);
+    EXPECT_EQ(resumed.participant->failing_restore_commits(), world_rank() == *resume_cfg.vessel_restore_failure_rank
+                                                                  ? std::optional{live.participant->commits()}
+                                                                  : std::nullopt);
+    EXPECT_EQ(resumed.mesh->geometry_epoch(), epoch);
+    const auto restored_host = resumed.participant->capture_state();
+    EXPECT_EQ(dynamic_cast<const WallHeatParticipant::Saved&>(*host),
+        dynamic_cast<const WallHeatParticipant::Saved&>(*restored_host));
+    expect_same_wire_image(before, resumed.coupler->serialize_coupled_restart());
+    const auto continued = resumed.coupler->advance(kDt);
+    expect_exact_continuation_parity(live, uninterrupted, resumed, continued);
+    expect_same_wire_image(
+        canonical_v14_body(second), canonical_v14_body(resumed.coupler->serialize_coupled_restart()));
+}
+
+TEST_F(LowMachMultiphysicsQualificationTest, V14RejectsNativeBeta1SchemaAndOmissionMismatches)
+{
+    namespace wire = coupled_restart_io;
+    using eqmom_restart_test::Basis;
+    auto cfg = restart_chain_config();
+    auto native = CoupledSystem::create(make_vessel_mesh(), cfg);
+    record_mpi_properties(*native.mesh);
+    (void) native.coupler->advance(kDt);
+    const auto native_archive = native.coupler->serialize_coupled_restart();
+    cfg.restart_chain->basis = Basis::CubicBeta2;
+    auto legacy = CoupledSystem::create(make_vessel_mesh(), cfg);
+    const auto legacy_archive = legacy.coupler->serialize_coupled_restart();
+
+    const auto reject = [&](const CoupledSystem& receiver, std::span<const std::byte> candidate,
+                            std::string_view reason, std::string_view phase)
+    {
+        const auto before = receiver.coupler->serialize_coupled_restart();
+        const auto epoch = receiver.mesh->geometry_epoch();
+        try
+        {
+            receiver.coupler->restore_coupled_restart(candidate);
+            ADD_FAILURE() << "Accepted an incompatible v14 archive.";
+        }
+        catch (const std::exception& error)
+        {
+            EXPECT_TRUE(
+                std::string_view{error.what()}.contains(reason) || std::string_view{error.what()}.contains(phase))
+                << error.what();
+        }
+        EXPECT_EQ(receiver.mesh->geometry_epoch(), epoch);
+        expect_same_wire_image(before, receiver.coupler->serialize_coupled_restart());
+    };
+    constexpr auto schema_error = "configuration, schema, providers, or walls differ";
+    constexpr auto schema_phase = "archive envelope preflight";
+    reject(native, legacy_archive, schema_error, schema_phase);
+    reject(legacy, native_archive, schema_error, schema_phase);
+
+    cfg.restart_chain = eqmom_restart_test::Chain{.overlap_start = {.75, .8125, .75}};
+    auto changed = CoupledSystem::create(make_vessel_mesh(), cfg);
+    const auto changed_archive = changed.coupler->serialize_coupled_restart();
+    reject(native, world_rank() == world_ranks() - 1 ? changed_archive : native_archive, schema_error, schema_phase);
+
+    for (std::size_t field = 0; field < 3; ++field)
+    {
+        SCOPED_TRACE(field);
+        const auto body = coupled_restart_test::decode_envelope(native_archive).body;
+        std::vector<std::byte> invalid(body.begin(), body.end());
+        bool found = false;
+        if (world_rank() == 0 && !native.flow->state().cells.empty())
+        {
+            const auto& shape = *native.flow->state().cells.front().eqmom_shape[kGasPhase];
+            wire::Writer packed;
+            packed.double_vector(shape.extra_scalars);
+            packed.word(shape.omitted_count_segment);
+            packed.word(shape.omitted_mass_moment_segment);
+            const auto row = std::ranges::search(invalid, packed.bytes);
+            found = !row.empty();
+            if (found)
+            {
+                // Mutate the width or one of the two omission words, with
+                // correct local and image checksums.
+                const auto word = field == 0 ? 0 : shape.extra_scalars.size() + field;
+                wire::Writer damaged;
+                damaged.word(field == 0 ? shape.extra_scalars.size() - 1 : native.family->segments().size());
+                std::ranges::copy(damaged.bytes, row.begin() + word * wire::word_size);
+            }
+        }
+        ASSERT_EQ(total_sum(*native.mesh, static_cast<int>(found)), 1);
+        QRestart::append_restart_checksums(*native.mesh->owned_cell_map()->getComm(), invalid);
+        reject(native, invalid, "compact shape dimensions or omission indices", "solver shard preflight");
+    }
+
+    cfg.restart_chain = eqmom_restart_test::Chain{.overlap_start = {1., 1., 1.}};
+    auto hard_cubic = CoupledSystem::create(make_vessel_mesh(), cfg);
+    cfg.restart_chain->basis = Basis::PhysicalBeta1;
+    auto hard_physical = CoupledSystem::create(make_vessel_mesh(), cfg);
+    EXPECT_EQ(hard_cubic.family->extra_scalar_count(), hard_physical.family->extra_scalar_count());
+    EXPECT_EQ(
+        hard_cubic.family->segments().front().lower_mass_kg, hard_physical.family->segments().front().lower_mass_kg);
+    reject(hard_cubic, hard_physical.coupler->serialize_coupled_restart(), schema_error, schema_phase);
 }
 
 TEST_F(LowMachMultiphysicsQualificationTest, V14RejectsDifferentOpaquePhysicalProviders)

@@ -164,7 +164,11 @@ public:
                 const auto& kernel = primary[i];
                 if (!(kernel.width > 0))
                     continue;
-                const auto [lower_local, upper_local] = represented_support(spec.kernel, kernel);
+                // A tail invisible in the donor sum may be the entire first
+                // occupation of a receiver. Split the full native Beta support
+                // at every reachable edge before evaluating restricted measures.
+                const auto [lower_local, upper_local] =
+                    work.overlap && spec.cubic_beta1() ? std::pair{0., 1.} : represented_support(spec.kernel, kernel);
                 FilmComponent entry{r, i, rates.size(), &kernel, {}, {}, {lower_local, upper_local, {}}};
                 rates.emplace_back(&probe_storage);
                 Cuts knots{lower_local, kernel.local_mean, upper_local};
@@ -473,6 +477,12 @@ private:
             unsigned interpolation_attempts = 0;
             while (std::nextafter(left, right) < right)
             {
+                // Once the entire bracket snaps to one panel edge, further
+                // bisection cannot add a cut. Its last interior probe can
+                // already round to the excluded physical endpoint.
+                if (work.schema.segment_is_cubic_beta1(component.segment) &&
+                    (within_boundary_ulps(left, upper_bound) || within_boundary_ulps(right, lower_bound)))
+                    break;
                 double mid = std::midpoint(left, right);
                 if (accelerated && interpolation_attempts++ < 16)
                 {

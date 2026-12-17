@@ -881,7 +881,20 @@ void validate_mapped_allocations(const EqmomPopulationSchema& schema, const Eqmo
     {
         if (owner)
         {
-            const double x = EqmomSegmentCoordinate{schema, *owner}.physical_mass_kg_to_local(kg);
+            const auto coordinate = EqmomSegmentCoordinate{schema, *owner};
+            const double x = coordinate.physical_mass_kg_to_local(kg);
+            if (coordinate.cubic_beta1())
+            {
+                const auto packet = coordinate.native_packet(x, count);
+                for (std::size_t k = 0; k < schema.moment_width(*owner); ++k)
+                {
+                    const auto i = schema.moment_offset(*owner) + k;
+                    require(std::isfinite(packet[k]), "Unrepresentable native EQMOM replay packet.");
+                    delta[i] += packet[k];
+                    magnitudes[i] += std::abs(packet[k]);
+                }
+                return;
+            }
             auto term = eqmom_coordinate_detail::ScaledMass::product({count});
             for (std::size_t k = 0; k < schema.moment_width(*owner); ++k)
             {
