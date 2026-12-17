@@ -13,6 +13,8 @@ namespace SimpleFluid::Reacting
 {
 /** Count-weighted local moments of orders zero through four on [lower, upper).
  * Bounds must lie in the kernel support. A Gamma upper bound can be infinite.
+ * Deep Beta tails use a density-scaled incomplete integral before count
+ * weighting. This query never applies the positive rule's omission policy.
  * @throws std::invalid_argument For invalid input or an unrepresentable restriction.
  */
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_EXPORT std::array<double, 5> eqmom_restricted_moments(
@@ -37,10 +39,11 @@ struct MeasureNode
     EqmomKernelKind kernel, const EqmomPrimaryComponent& component, double local);
 
 /** Positive rule checked through order four against the restricted measure.
- * Count underflow, an unresolved subnormal narrow restriction, or failed
- * numerical certification can give an empty rule only for a normal parent
- * count with a below-normal restricted order and every moment-weighted tail
- * probability bounded by 2^-200.
+ * For a normal parent count, a failed numerical certificate may omit a
+ * tail only if all five enclosing probabilities are at most 2^-200 and
+ * either a restricted order is below normal or a bound is below 2^-850.
+ * Retain every certified rule. Count underflow and unresolved subnormal
+ * narrow restrictions also require the five bounds for omission.
  */
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> positive_rule(EqmomKernelKind kernel,
     const EqmomPrimaryComponent& component, double lo, double hi,
