@@ -291,8 +291,8 @@ struct Panel
         {
             // Both endpoint complements are exact here. Form the small
             // distance before rounding the abscissa back to the x coordinate.
-            const double u = cluster_upper ? std::fma(length, distance_squared * distance, 1 - hi)
-                                           : std::fma(-length, t, 1 - lo);
+            const double u =
+                cluster_upper ? std::fma(length, distance_squared * distance, 1 - hi) : std::fma(-length, t, 1 - lo);
             return {x, boost::math::ibeta_derivative(kernel.b, kernel.a, u, Binary64{}) * length * jacobian};
         }
         return {x, kernel.weighted_pdf(x, length) * jacobian};
@@ -446,25 +446,26 @@ Moments narrow_probabilities(const Kernel& kernel, double lo, double hi, const M
 {
     EndpointRules rules;
     Sums sums;
-    rules.panels(kernel, lo, hi, kernel.scale, false, [&](const Panel& panel)
-    {
-        const double end = panel.end();
-        const auto whole = evaluate_panel(panel, 0, end, 1., nullptr, &ratios);
-        const auto left = evaluate_panel(panel, 0, end / 2, 1., nullptr, &ratios);
-        const auto right = evaluate_panel(panel, end / 2, end, 1., nullptr, &ratios);
-        for (std::size_t k = 0; k < sums.size(); ++k)
+    rules.panels(kernel, lo, hi, kernel.scale, false,
+        [&](const Panel& panel)
         {
-            const double split = left[k] + right[k];
-            if (std::abs(whole[k] - split) > 1e-11 * split)
+            const double end = panel.end();
+            const auto whole = evaluate_panel(panel, 0, end, 1., nullptr, &ratios);
+            const auto left = evaluate_panel(panel, 0, end / 2, 1., nullptr, &ratios);
+            const auto right = evaluate_panel(panel, end / 2, end, 1., nullptr, &ratios);
+            for (std::size_t k = 0; k < sums.size(); ++k)
             {
-                constexpr auto message = "Unresolved EQMOM narrow restriction.";
-                if (below_normal(whole[k]) && below_normal(split) && below_normal(scales[k] * bounds[k]))
-                    throw SubnormalRestrictionFailure(message);
-                throw std::invalid_argument(message);
+                const double split = left[k] + right[k];
+                if (std::abs(whole[k] - split) > 1e-11 * split)
+                {
+                    constexpr auto message = "Unresolved EQMOM narrow restriction.";
+                    if (below_normal(whole[k]) && below_normal(split) && below_normal(scales[k] * bounds[k]))
+                        throw SubnormalRestrictionFailure(message);
+                    throw std::invalid_argument(message);
+                }
+                sums[k] += split;
             }
-            sums[k] += split;
-        }
-    });
+        });
     return moments(sums);
 }
 
@@ -533,28 +534,26 @@ void match_native_moments(std::vector<MeasureNode>& nodes, const Moments& target
     for (std::size_t k = 0; k <= coordinate.mass_order(); ++k)
         coordinate.mass_term(k, target[k]).append_to(exact, units);
 
-    std::vector<double> masses;
-    masses.reserve(nodes.size());
-    for (const auto& node : nodes)
+    for (auto& node : nodes)
     {
         const double kg = coordinate.local_to_physical_mass_kg(node.local);
         if (!(std::isfinite(kg) && kg > 0))
             throw std::invalid_argument("EQMOM source quadrature has an unresolved physical abscissa.");
-        masses.push_back(kg);
+        node.mass_kg = kg;
         ScaledMass::product({kg, node.weight}).append_to(raw_mass, units);
     }
-    const auto [lo, hi] = std::ranges::minmax_element(masses);
-    const double origin = std::midpoint(*lo, *hi), scale = *hi - *lo;
+    const auto [lo, hi] = std::ranges::minmax_element(nodes, {}, &MeasureNode::mass_kg);
+    const double origin = std::midpoint(lo->mass_kg, hi->mass_kg), scale = hi->mass_kg - lo->mass_kg;
     if (!(scale > 0))
         throw std::invalid_argument("EQMOM continuous source panel has no resolved physical mass variance.");
 
     Sum first, second;
     for (std::size_t i = 0; i < nodes.size(); ++i)
-        detail::binary64::append_product(first, nodes[i].weight / raw[0], (masses[i] - origin) / scale);
+        detail::binary64::append_product(first, nodes[i].weight / raw[0], (nodes[i].mass_kg - origin) / scale);
     const double center = first.value();
     for (std::size_t i = 0; i < nodes.size(); ++i)
     {
-        const double z = (masses[i] - origin) / scale - center;
+        const double z = (nodes[i].mass_kg - origin) / scale - center;
         detail::binary64::append_product(second, nodes[i].weight / raw[0], z * z);
     }
     const double variance = second.value();
@@ -589,10 +588,10 @@ void match_native_moments(std::vector<MeasureNode>& nodes, const Moments& target
     for (std::size_t i = 0; i < nodes.size(); ++i)
     {
         auto& node = nodes[i];
-        node.weight *= normalizer * std::fma(tilt, (masses[i] - origin) / scale - center, 1.);
+        node.weight *= normalizer * std::fma(tilt, (node.mass_kg - origin) / scale - center, 1.);
         if (!(std::isfinite(node.weight) && node.weight > 0))
             throw PanelRuleFailure("EQMOM physical mass matching cannot certify positive quadrature weights.");
-        ScaledMass::product({masses[i], node.weight}).append_to(verified, units);
+        ScaledMass::product({node.mass_kg, node.weight}).append_to(verified, units);
     }
     if (!detail::binary64::close(verified.value(), exact.value(), mass_tolerance))
         throw PanelRuleFailure("EQMOM restricted rule does not reproduce the physical kg integral.");
@@ -791,6 +790,7 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
         const double coordinate_roundoff = deviation > 0 ? 8 * epsilon * std::max(1., mean / deviation) : 8 * epsilon;
         const unsigned subdivisions = 1u << refinement;
         std::vector<MeasureNode> nodes;
+        nodes.reserve(2 * gauss_x.size());
         EndpointRules rules;
         const auto integrate = [&]
         {
@@ -828,17 +828,22 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
                     integrate_panel(nodes, nullptr);
                     continue;
                 }
-                auto previous = std::ranges::find_if(cache->panels, [&](const auto& panel)
-                    { return panel.lo == left_cut && panel.hi == right_cut; });
+                cache->consulted = true;
+                auto previous = std::ranges::find_if(
+                    cache->panels, [&](const auto& panel) { return panel.lo == left_cut && panel.hi == right_cut; });
                 if (previous == cache->panels.end() ||
-                    !std::ranges::all_of(previous->decisions, [&](const auto& decision)
-                    {
-                        return decision.accepted == converged(decision.split, decision.whole, reference,
-                            std::ldexp(panel_tolerance, -static_cast<int>(decision.depth)), coordinate_roundoff);
-                    }))
+                    !std::ranges::all_of(previous->decisions,
+                        [&](const auto& decision)
+                        {
+                            return decision.accepted ==
+                                   converged(decision.split, decision.whole, reference,
+                                       std::ldexp(panel_tolerance, -static_cast<int>(decision.depth)),
+                                       coordinate_roundoff);
+                        }))
                 {
                     PositiveRuleCache::Panel panel{left_cut, right_cut, {}, {}};
                     integrate_panel(panel.nodes, &panel.decisions);
+                    ++cache->revision;
                     if (previous == cache->panels.end())
                     {
                         cache->panels.push_back(std::move(panel));
@@ -883,8 +888,7 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
                 node.weight = std::scalbn(node.weight, -shift);
                 if (!(node.weight > 0))
                     throw PanelRuleFailure("EQMOM restricted node lost its positive count.");
-                ScaledMass::product({coordinate.local_to_physical_mass_kg(node.local), node.weight})
-                    .append_to(mass, units - shift);
+                ScaledMass::product({node.mass_kg, node.weight}).append_to(mass, units - shift);
             }
             add_moments(matched, node.local, shift ? std::scalbn(node.weight, shift) : node.weight);
         }

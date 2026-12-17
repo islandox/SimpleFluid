@@ -38,8 +38,8 @@ real_t hughmark_sherwood(real_t reynolds, real_t schmidt)
     return 2.0 + 0.27 * std::pow(reynolds, 0.63) * std::cbrt(schmidt);
 }
 
-real_t hughmark_mass_transfer_coefficient(real_t diffusivity, real_t radius, real_t liquid_density,
-                                          real_t dynamic_viscosity, real_t relative_speed)
+real_t hughmark_mass_transfer_coefficient(
+    real_t diffusivity, real_t radius, real_t liquid_density, real_t dynamic_viscosity, real_t relative_speed)
 {
     require_positive(diffusivity, "species diffusivity");
     require_positive(radius, "bubble radius");
@@ -53,9 +53,8 @@ real_t hughmark_mass_transfer_coefficient(real_t diffusivity, real_t radius, rea
 
 namespace
 {
-BubbleMassTransferResult initialize_bubble_mass_transfer(
-    BubbleMassTransferMode model, real_t diffusivity, real_t radius,
-    real_t liquid_density, real_t dynamic_viscosity, real_t relative_speed)
+BubbleMassTransferResult initialize_bubble_mass_transfer(BubbleMassTransferMode model, real_t diffusivity,
+    real_t radius, real_t liquid_density, real_t dynamic_viscosity, real_t relative_speed)
 {
     require_positive(diffusivity, "molecular diffusivity");
     require_positive(radius, "bubble radius");
@@ -72,12 +71,11 @@ BubbleMassTransferResult initialize_bubble_mass_transfer(
     result.liquid_density = liquid_density;
     result.dynamic_viscosity = dynamic_viscosity;
     result.relative_speed = std::abs(relative_speed);
-    result.reynolds = 2.0 * liquid_density * result.relative_speed * radius
-                    / dynamic_viscosity;
+    result.reynolds = 2.0 * liquid_density * result.relative_speed * radius / dynamic_viscosity;
     result.schmidt = dynamic_viscosity / (liquid_density * diffusivity);
     result.peclet = result.reynolds * result.schmidt;
-    if (!std::isfinite(result.diameter) || !std::isfinite(result.reynolds)
-        || !std::isfinite(result.schmidt) || !std::isfinite(result.peclet))
+    if (!std::isfinite(result.diameter) || !std::isfinite(result.reynolds) || !std::isfinite(result.schmidt) ||
+        !std::isfinite(result.peclet))
         throw std::invalid_argument("bubble transfer dimensionless groups must be finite.");
     return result;
 }
@@ -85,8 +83,8 @@ BubbleMassTransferResult initialize_bubble_mass_transfer(
 BubbleMassTransferResult finalize_bubble_mass_transfer(BubbleMassTransferResult result)
 {
     result.coefficient = result.sherwood * result.diffusivity / result.diameter;
-    if (!std::isfinite(result.sherwood) || !std::isfinite(result.coefficient)
-        || result.sherwood <= 0.0 || result.coefficient <= 0.0)
+    if (!std::isfinite(result.sherwood) || !std::isfinite(result.coefficient) || result.sherwood <= 0.0 ||
+        result.coefficient <= 0.0)
         throw std::invalid_argument("bubble mass-transfer result must be finite and positive.");
     return result;
 }
@@ -113,8 +111,7 @@ real_t rigid_feng_sherwood(real_t peclet)
     return high(peclet);
 }
 
-BubbleMassTransferResult feng_michaelides_bubble_mass_transfer(
-    BubbleMassTransferResult result)
+BubbleMassTransferResult feng_michaelides_bubble_mass_transfer(BubbleMassTransferResult result)
 {
     // Feng and Michaelides (2000), Powder Technology 112: p. 64 Eq. (4)
     // quotes the earlier low-Pe steady asymptote; p. 67 Eq. (19) is the
@@ -124,38 +121,33 @@ BubbleMassTransferResult feng_michaelides_bubble_mass_transfer(
     // endpoint; sigma = 0 gives the rigid endpoint.
     const auto radius_peclet = result.peclet / 2.0;
     const bool clean = result.model == BubbleMassTransferMode::FengMichaelidesClean;
-    if (result.reynolds >= 1.0 || radius_peclet > 5000.0
-        || (clean && result.peclet >= 1.0 && radius_peclet < 100.0))
+    if (result.reynolds >= 1.0 || radius_peclet > 5000.0 || (clean && result.peclet >= 1.0 && radius_peclet < 100.0))
     {
         std::ostringstream message;
         message.precision(17);
-        message << (clean ? "fengMichaelidesClean" : "fengMichaelidesRigid")
-                << " requires Re_d < 1 and ";
+        message << (clean ? "fengMichaelidesClean" : "fengMichaelidesRigid") << " requires Re_d < 1 and ";
         if (clean)
             message << "either 0 <= Pe_d < 1 (low-Pe asymptote) or 100 <= Pe_a <= 5000 (high-Pe fit, Pe_a = Pe_d/2)";
         else
             message << "0 <= Pe_d <= 10000 (Pe_a <= 5000, Pe_a = Pe_d/2)";
-        message << ": R=" << result.radius << " m, d=" << result.diameter << " m, u_rel="
-                << result.relative_speed << " m/s, rho_l=" << result.liquid_density
-                << " kg/m3, mu_l=" << result.dynamic_viscosity << " Pa s, D_m="
-                << result.diffusivity << " m2/s, Re_d=" << result.reynolds
-                << ", Sc=" << result.schmidt << ", Pe_d=" << result.peclet
-                << ", Pe_a=" << radius_peclet;
+        message << ": R=" << result.radius << " m, d=" << result.diameter << " m, u_rel=" << result.relative_speed
+                << " m/s, rho_l=" << result.liquid_density << " kg/m3, mu_l=" << result.dynamic_viscosity
+                << " Pa s, D_m=" << result.diffusivity << " m2/s, Re_d=" << result.reynolds << ", Sc=" << result.schmidt
+                << ", Pe_d=" << result.peclet << ", Pe_a=" << radius_peclet;
         throw std::domain_error(message.str());
     }
     if (!clean)
     {
         result.sherwood = rigid_feng_sherwood(result.peclet);
         result.applicability = result.peclet <= 0.3 ? BubbleMassTransferApplicability::SourceLowPeAsymptotic
-                                                   : BubbleMassTransferApplicability::SourceFitOperationalWindow;
+                                                    : BubbleMassTransferApplicability::SourceFitOperationalWindow;
         return result;
     }
     if (result.peclet < 1.0)
     {
         // Eq. (4) with sigma -> infinity (clean).
         // lim_{Pe->0} Pe^2 log(Pe) = 0; avoid log(0) explicitly.
-        const auto logarithmic = result.peclet == 0.0
-            ? 0.0 : result.peclet * result.peclet * std::log(result.peclet);
+        const auto logarithmic = result.peclet == 0.0 ? 0.0 : result.peclet * result.peclet * std::log(result.peclet);
         result.sherwood = 2.0 + 0.5 * result.peclet + (1.0 / 12.0) * logarithmic;
         result.applicability = BubbleMassTransferApplicability::SourceLowPeAsymptotic;
     }
@@ -172,8 +164,7 @@ BubbleMassTransferResult feng_michaelides_bubble_mass_transfer(
 
 template<BubbleMassTransferMode Model>
 BubbleMassTransferResult selected_bubble_mass_transfer(
-    real_t diffusivity, real_t radius, real_t liquid_density,
-    real_t dynamic_viscosity, real_t relative_speed);
+    real_t diffusivity, real_t radius, real_t liquid_density, real_t dynamic_viscosity, real_t relative_speed);
 
 template<>
 BubbleMassTransferResult selected_bubble_mass_transfer<BubbleMassTransferMode::Hughmark>(
@@ -185,12 +176,10 @@ BubbleMassTransferResult selected_bubble_mass_transfer<BubbleMassTransferMode::H
     {
         std::ostringstream message;
         message.precision(17);
-        message << "legacyHughmark requires Sc < 250: R=" << result.radius
-                << " m, d=" << result.diameter << " m, u_rel="
-                << result.relative_speed << " m/s, rho_l=" << result.liquid_density
-                << " kg/m3, mu_l=" << result.dynamic_viscosity << " Pa s, D_m="
-                << result.diffusivity << " m2/s, Re=" << result.reynolds
-                << ", Sc=" << result.schmidt << ", Pe=" << result.peclet;
+        message << "legacyHughmark requires Sc < 250: R=" << result.radius << " m, d=" << result.diameter
+                << " m, u_rel=" << result.relative_speed << " m/s, rho_l=" << result.liquid_density
+                << " kg/m3, mu_l=" << result.dynamic_viscosity << " Pa s, D_m=" << result.diffusivity
+                << " m2/s, Re=" << result.reynolds << ", Sc=" << result.schmidt << ", Pe=" << result.peclet;
         throw std::domain_error(message.str());
     }
     result.sherwood = hughmark_sherwood(result.reynolds, result.schmidt);
@@ -198,24 +187,19 @@ BubbleMassTransferResult selected_bubble_mass_transfer<BubbleMassTransferMode::H
 }
 
 template<>
-BubbleMassTransferResult
-selected_bubble_mass_transfer<BubbleMassTransferMode::SphericalDiffusion>(
-    real_t diffusivity, real_t radius, real_t liquid_density,
-    real_t dynamic_viscosity, real_t relative_speed)
+BubbleMassTransferResult selected_bubble_mass_transfer<BubbleMassTransferMode::SphericalDiffusion>(
+    real_t diffusivity, real_t radius, real_t liquid_density, real_t dynamic_viscosity, real_t relative_speed)
 {
-    auto result = initialize_bubble_mass_transfer(
-        BubbleMassTransferMode::SphericalDiffusion, diffusivity, radius,
+    auto result = initialize_bubble_mass_transfer(BubbleMassTransferMode::SphericalDiffusion, diffusivity, radius,
         liquid_density, dynamic_viscosity, relative_speed);
     if (result.relative_speed != 0.0)
     {
         std::ostringstream message;
         message.precision(17);
         message << "sphericalDiffusion is a quiescent-liquid reference requiring Pe = 0: "
-                << "R=" << result.radius << " m, d=" << result.diameter
-                << " m, u_rel=" << result.relative_speed << " m/s, rho_l="
-                << result.liquid_density << " kg/m3, mu_l="
-                << result.dynamic_viscosity << " Pa s, D_m=" << result.diffusivity
-                << " m2/s, Re=" << result.reynolds << ", Sc=" << result.schmidt
+                << "R=" << result.radius << " m, d=" << result.diameter << " m, u_rel=" << result.relative_speed
+                << " m/s, rho_l=" << result.liquid_density << " kg/m3, mu_l=" << result.dynamic_viscosity
+                << " Pa s, D_m=" << result.diffusivity << " m2/s, Re=" << result.reynolds << ", Sc=" << result.schmidt
                 << ", Pe=" << result.peclet;
         throw std::domain_error(message.str());
     }
@@ -225,34 +209,25 @@ selected_bubble_mass_transfer<BubbleMassTransferMode::SphericalDiffusion>(
 }
 
 template<>
-BubbleMassTransferResult
-selected_bubble_mass_transfer<BubbleMassTransferMode::FengMichaelidesClean>(
-    real_t diffusivity, real_t radius, real_t liquid_density,
-    real_t dynamic_viscosity, real_t relative_speed)
+BubbleMassTransferResult selected_bubble_mass_transfer<BubbleMassTransferMode::FengMichaelidesClean>(
+    real_t diffusivity, real_t radius, real_t liquid_density, real_t dynamic_viscosity, real_t relative_speed)
 {
-    const auto result = initialize_bubble_mass_transfer(
-        BubbleMassTransferMode::FengMichaelidesClean, diffusivity, radius,
-        liquid_density, dynamic_viscosity, relative_speed);
-    return finalize_bubble_mass_transfer(
-        feng_michaelides_bubble_mass_transfer(result));
+    const auto result = initialize_bubble_mass_transfer(BubbleMassTransferMode::FengMichaelidesClean, diffusivity,
+        radius, liquid_density, dynamic_viscosity, relative_speed);
+    return finalize_bubble_mass_transfer(feng_michaelides_bubble_mass_transfer(result));
 }
 
 template<>
-BubbleMassTransferResult
-selected_bubble_mass_transfer<BubbleMassTransferMode::FengMichaelidesRigid>(
-    real_t diffusivity, real_t radius, real_t liquid_density,
-    real_t dynamic_viscosity, real_t relative_speed)
+BubbleMassTransferResult selected_bubble_mass_transfer<BubbleMassTransferMode::FengMichaelidesRigid>(
+    real_t diffusivity, real_t radius, real_t liquid_density, real_t dynamic_viscosity, real_t relative_speed)
 {
-    const auto result = initialize_bubble_mass_transfer(
-        BubbleMassTransferMode::FengMichaelidesRigid, diffusivity, radius,
-        liquid_density, dynamic_viscosity, relative_speed);
-    return finalize_bubble_mass_transfer(
-        feng_michaelides_bubble_mass_transfer(result));
+    const auto result = initialize_bubble_mass_transfer(BubbleMassTransferMode::FengMichaelidesRigid, diffusivity,
+        radius, liquid_density, dynamic_viscosity, relative_speed);
+    return finalize_bubble_mass_transfer(feng_michaelides_bubble_mass_transfer(result));
 }
 } // namespace
 
-BubbleMassTransferEvaluator select_bubble_mass_transfer_evaluator(
-    BubbleMassTransferMode model)
+BubbleMassTransferEvaluator select_bubble_mass_transfer_evaluator(BubbleMassTransferMode model)
 {
     switch (model)
     {
@@ -268,8 +243,7 @@ BubbleMassTransferEvaluator select_bubble_mass_transfer_evaluator(
     throw std::invalid_argument("Unknown bubble mass-transfer mode.");
 }
 
-BubbleMassTransferResult bubble_mass_transfer(
-    BubbleMassTransferMode model, real_t diffusivity, real_t radius,
+BubbleMassTransferResult bubble_mass_transfer(BubbleMassTransferMode model, real_t diffusivity, real_t radius,
     real_t liquid_density, real_t dynamic_viscosity, real_t relative_speed)
 {
     return select_bubble_mass_transfer_evaluator(model)(
@@ -309,10 +283,8 @@ real_t celata2007_drag_coefficient(real_t reynolds, real_t eotvos)
     return celata_drag(reynolds, celata_deformed_drag(eotvos)).coefficient;
 }
 
-BubbleRiseVelocityResult
-celata2007_bubble_rise_velocity(real_t radius, real_t liquid_density, real_t gas_density,
-                                real_t dynamic_viscosity, real_t surface_tension, real_t gravity,
-                                int max_iterations, real_t relative_tolerance)
+BubbleRiseVelocityResult celata2007_bubble_rise_velocity(real_t radius, real_t liquid_density, real_t gas_density,
+    real_t dynamic_viscosity, real_t surface_tension, real_t gravity, int max_iterations, real_t relative_tolerance)
 {
     if (radius <= 0.0)
         return {};
@@ -335,21 +307,25 @@ celata2007_bubble_rise_velocity(real_t radius, real_t liquid_density, real_t gas
     const auto eotvos = 4.0 * gravity * radius * radius * density_difference / surface_tension;
     const auto velocity_scale = 8.0 * radius * gravity / 3.0;
     const auto deformed = celata_deformed_drag(eotvos);
-    auto reynolds_at = [&](real_t velocity)
+    const auto twice_liquid_density = 2.0 * liquid_density;
+    const auto force_tolerance = relative_tolerance * velocity_scale;
+    const auto reynolds_at = [&](real_t velocity)
+    { return twice_liquid_density * velocity * radius / dynamic_viscosity; };
+    const auto evaluate_drag = [&](real_t velocity, real_t reynolds)
     {
-        return 2.0 * liquid_density * velocity * radius / dynamic_viscosity;
-    };
-    auto evaluate = [&](real_t velocity)
-    {
-        const auto reynolds = require_positive(reynolds_at(velocity), "bubble Reynolds number");
-        require_non_negative(eotvos, "bubble Eotvos number");
         const auto drag = celata_drag(reynolds, deformed);
         return std::pair{drag.coefficient * velocity * velocity - velocity_scale, drag};
     };
+    const auto evaluate = [&](real_t velocity)
+    { return evaluate_drag(velocity, require_positive(reynolds_at(velocity), "bubble Reynolds number")); };
 
     constexpr auto minimum = std::numeric_limits<real_t>::min();
     auto upper = std::max(std::sqrt(velocity_scale), 1.0e-8);
-    auto upper_evaluation = evaluate(upper);
+    // Both groups are checked on the first bracket sample in their original
+    // order. Eotvos is fixed for every subsequent sample of this solve.
+    const auto upper_reynolds = require_positive(reynolds_at(upper), "bubble Reynolds number");
+    require_non_negative(eotvos, "bubble Eotvos number");
+    auto upper_evaluation = evaluate_drag(upper, upper_reynolds);
     for (int expansion = 0; upper_evaluation.first < 0.0 && expansion < 64; ++expansion)
     {
         upper *= 2.0;
@@ -395,11 +371,11 @@ celata2007_bubble_rise_velocity(real_t radius, real_t liquid_density, real_t gas
             result.residual = residual;
             result.drag_coefficient = drag.coefficient;
             result.iterations = iteration;
-            if (std::abs(result.residual) <= relative_tolerance * velocity_scale)
+            if (std::abs(result.residual) <= force_tolerance)
             {
                 result.reynolds = reynolds_at(velocity);
-                result.within_experimental_range = experimental_size_and_eotvos &&
-                    result.reynolds >= 200.0 && result.reynolds <= 1500.0;
+                result.within_experimental_range =
+                    experimental_size_and_eotvos && result.reynolds >= 200.0 && result.reynolds <= 1500.0;
                 return result;
             }
             const int side = result.residual < 0.0 ? -1 : 1;
@@ -475,7 +451,7 @@ celata2007_bubble_rise_velocity(real_t radius, real_t liquid_density, real_t gas
                 return false;
             const auto residual = evaluate(velocity).first;
             return std::abs(residual) <=
-                (relative_tolerance + 16.0 * std::numeric_limits<real_t>::epsilon()) * velocity_scale;
+                   (relative_tolerance + 16.0 * std::numeric_limits<real_t>::epsilon()) * velocity_scale;
         };
         // If the force tolerance can admit either side of a Reynolds gate,
         // retain the bisection decision using the caller's single budget.
@@ -484,10 +460,9 @@ celata2007_bubble_rise_velocity(real_t radius, real_t liquid_density, real_t gas
     return solve(accelerate);
 }
 
-BubbleRadiusResult solve_bubble_radius(real_t moles_per_bubble, real_t liquid_pressure,
-                                       real_t surface_tension, real_t gas_constant,
-                                       real_t temperature, real_t min_radius, real_t max_radius,
-                                       int max_iterations, real_t relative_tolerance)
+BubbleRadiusResult solve_bubble_radius(real_t moles_per_bubble, real_t liquid_pressure, real_t surface_tension,
+    real_t gas_constant, real_t temperature, real_t min_radius, real_t max_radius, int max_iterations,
+    real_t relative_tolerance)
 {
     if (moles_per_bubble <= 0.0)
     {
@@ -508,31 +483,26 @@ BubbleRadiusResult solve_bubble_radius(real_t moles_per_bubble, real_t liquid_pr
     const auto rhs = moles_per_bubble * gas_constant * temperature;
     const auto laplace_factor = 2.0 * surface_tension;
     auto residual = [&](real_t radius)
-    {
-        return sphere_factor *
-                   (liquid_pressure * radius * radius * radius +
-                    laplace_factor * radius * radius) -
-               rhs;
-    };
+    { return sphere_factor * (liquid_pressure * radius * radius * radius + laplace_factor * radius * radius) - rhs; };
     auto lower = min_radius;
     auto upper = max_radius;
     const auto lower_residual = residual(lower);
     const auto upper_residual = residual(upper);
     if (lower_residual > 0.0 || upper_residual < 0.0)
     {
-        return {lower_residual > 0.0 ? lower : upper,
-                lower_residual > 0.0 ? lower_residual : upper_residual, 0, false};
+        return {lower_residual > 0.0 ? lower : upper, lower_residual > 0.0 ? lower_residual : upper_residual, 0, false};
     }
 
     auto radius = 0.5 * (lower + upper);
     const bool accelerate = max_iterations > 1 && std::isfinite(lower_residual) && std::isfinite(upper_residual);
+    const auto residual_tolerance = relative_tolerance * std::max(rhs, 1.0e-300);
     BubbleRadiusResult result;
     for (int iteration = 1; iteration <= max_iterations; ++iteration)
     {
         result.radius = radius;
         result.residual = residual(radius);
         result.iterations = iteration;
-        if (std::abs(result.residual) <= relative_tolerance * std::max(rhs, 1.0e-300))
+        if (std::abs(result.residual) <= residual_tolerance)
         {
             return result;
         }
@@ -549,8 +519,9 @@ BubbleRadiusResult solve_bubble_radius(real_t moles_per_bubble, real_t liquid_pr
                 // an upper estimate inside the original physical bracket.
                 const auto volume_pressure = rhs / sphere_factor;
                 const auto pressure_radius = std::cbrt(volume_pressure / liquid_pressure);
-                const auto seed = laplace_factor > 0.0 ?
-                    std::min(pressure_radius, std::sqrt(volume_pressure / laplace_factor)) : pressure_radius;
+                const auto seed = laplace_factor > 0.0
+                                      ? std::min(pressure_radius, std::sqrt(volume_pressure / laplace_factor))
+                                      : pressure_radius;
                 if (seed > lower && seed < upper)
                 {
                     radius = seed;
@@ -578,15 +549,12 @@ real_t bubble_void_fraction(real_t number_density, real_t radius)
     return 4.0 * std::numbers::pi / 3.0 * number_density * radius * radius * radius;
 }
 
-real_t characteristic_radius(real_t micro_number, real_t micro_radius, real_t large_number,
-                             real_t large_radius)
+real_t characteristic_radius(real_t micro_number, real_t micro_radius, real_t large_number, real_t large_radius)
 {
-    const auto denominator =
-        micro_number * micro_radius * micro_radius + large_number * large_radius * large_radius;
+    const auto denominator = micro_number * micro_radius * micro_radius + large_number * large_radius * large_radius;
     if (denominator <= 0.0)
         return 0.0;
-    return (micro_number * std::pow(micro_radius, 3) + large_number * std::pow(large_radius, 3)) /
-           denominator;
+    return (micro_number * std::pow(micro_radius, 3) + large_number * std::pow(large_radius, 3)) / denominator;
 }
 
 real_t smoothed_heaviside(real_t value, ReactingHeavisideMode mode, real_t width)

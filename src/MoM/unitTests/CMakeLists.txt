@@ -1,5 +1,6 @@
 # Use the independent exact-rational moment oracle.
 find_package(Boost CONFIG REQUIRED)
+find_package(Threads REQUIRED)
 
 file(GLOB TEST_SOURCES CONFIGURE_DEPENDS "${CMAKE_CURRENT_SOURCE_DIR}/test*.cc")
 set_source_files_properties(
@@ -7,6 +8,8 @@ set_source_files_properties(
   testEqmomSchemaAndInversion.cc
   testEqmomPopulationEvents.cc
   testEqmomCapillaryThermodynamics.cc
+  EqmomFilmCoefficientReuseTests.cc
+  EqmomFilmRuleReuseTests.cc
   EqmomOverlapBalanceTests.cc
   EqmomOverlapCycleTests.cc
   EqmomOverlapScalingTests.cc
@@ -20,8 +23,11 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
     target_link_libraries(${TEST_NAME} PRIVATE Boost::headers)
   endif()
   if(TEST_NAME STREQUAL "testEqmomPopulationEvents")
+    target_link_libraries(${TEST_NAME} PRIVATE Threads::Threads)
     # Exercise the production stepper, source rule, and preview task in the test image.
     target_sources(${TEST_NAME} PRIVATE
+      EqmomFilmCoefficientReuseTests.cc
+      EqmomFilmRuleReuseTests.cc
       EqmomOverlapBalanceTests.cc
       EqmomOverlapCycleTests.cc
       EqmomOverlapScalingTests.cc
