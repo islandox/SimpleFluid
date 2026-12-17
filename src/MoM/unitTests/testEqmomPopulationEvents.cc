@@ -1303,6 +1303,127 @@ TEST(EqmomPopulationEventsTest, StepDoublingExhaustionReportsRejectedTrialAndMom
     EXPECT_FALSE(disagreed.endpoint);
 }
 
+// Manufacture certified full and refined endpoints with independent atom
+// rates. With no film or growth the half-step rates integrate to one second.
+EqmomPopulationAdvance compare_births(const EqmomPopulationSchema& schema, std::vector<EqmomBirthAtom> full,
+    std::vector<EqmomBirthAtom> refined, double rtol = .02)
+{
+    const auto vacuum = initial(schema, 0., 0., {std::vector<double>(schema.total_moment_width())});
+    const auto stages = [&](const CellSpeciesState&, double, double duration)
+    {
+        auto events = batch(schema, duration);
+        events.birth_atoms = duration == 1. ? full : refined;
+        return events;
+    };
+    return eqmom_source_detail::advance_substepped(schema, vacuum.species, vacuum.population, batch(schema, 1.),
+        {.relative_tolerance = rtol, .absolute_moment_tolerance = 0., .max_halvings = 0}, stages);
+}
+
+TEST(EqmomPopulationEventsTest, EitherSignificantCountOrSignificantMassProtectsTheWholeSegment)
+{
+    const auto schema = make_family({0., .25, inf}, {2, 2});
+    constexpr auto source = EqmomPhaseExchange::Dissolved;
+    // The Gamma atom carries about 1e-14 of the count but 1e-5 of the kg.
+    // A 0.6% change in local coordinate violates 2% only in the fourth order.
+    const EqmomBirthAtom small{1., 5e-10, source};
+    const auto heavy = compare_births(schema, {small, {1e-14, .5, source}}, {small, {1e-14, .5015, source}});
+    EXPECT_EQ(heavy.status, Status::StepSizeExhausted) << heavy.diagnostic;
+    EXPECT_TRUE(heavy.diagnostic.contains("at moment index 9.")) << heavy.diagnostic;
+
+    // Reverse the population ratio. The Beta atom now carries about 1e-5
+    // of the count and 1e-14 of the kg, with M4/N well below 1e-12.
+    const EqmomBirthAtom large{1., .5, source};
+    const auto light = compare_births(schema, {large, {1e-5, 5e-10, source}}, {large, {1e-5, 5.03e-10, source}});
+    EXPECT_EQ(light.status, Status::StepSizeExhausted) << light.diagnostic;
+    EXPECT_TRUE(light.diagnostic.contains("at moment index 4.")) << light.diagnostic;
+}
+
+TEST(EqmomPopulationEventsTest, ActiveBeta2FourthOrderRetainsRelativeToleranceAtAnyPopulationScale)
+{
+    const auto schema = make_family({0., 1.}, {2});
+    constexpr auto source = EqmomPhaseExchange::Dissolved;
+    // An atom at x has M4/N = x^4. Only M4 differs by more than 2%.
+    for (const auto [count, x] : {std::pair{1., 1e-4}, std::pair{1e-20, 1e-20}})
+    {
+        SCOPED_TRACE(count);
+        const auto result = compare_births(schema, {{count, x, source}}, {{count, 1.006 * x, source}});
+        EXPECT_EQ(result.status, Status::StepSizeExhausted) << result.diagnostic;
+        EXPECT_TRUE(result.diagnostic.contains("at moment index 4.")) << result.diagnostic;
+        EXPECT_FALSE(result.endpoint);
+        EXPECT_TRUE(result.replay.empty());
+    }
+}
+
+TEST(EqmomPopulationEventsTest, ActiveCubicBeta1RetainsRelativeToleranceOnSmallCurvature)
+{
+    const auto schema = eqmom_test::with_coordinates(make_family({0., 1.}, {1}, {}, 4),
+        std::array{EqmomCoordinateKind::CubeRootPhysicalMass},
+        EqmomClosureVersions{
+            .inversion = EqmomInversionVersion::StrictCentered, .packing = EqmomPackingVersion::NativeCubicBeta1});
+    // With zero lower mass, Z/N = x^3. These dyadic coordinates keep
+    // both atoms exact and change M1 by less than 1% but Z by over 2%.
+    constexpr auto source = EqmomPhaseExchange::Dissolved;
+    constexpr double x = 0x1p-16, y = x * 129 / 128;
+    const auto result = compare_births(schema, {{1., x * x * x, source}}, {{1., y * y * y, source}});
+    EXPECT_EQ(result.status, Status::StepSizeExhausted) << result.diagnostic;
+    EXPECT_TRUE(result.diagnostic.contains("Segment 0 slot 2 (Z)")) << result.diagnostic;
+}
+
+TEST(EqmomPopulationEventsTest, HardCutGrossTrafficIsActiveByCountOrByMassEvenWithIdenticalEndpoints)
+{
+    // Both paths end with the same two atoms. Only the refined path
+    // transports one of them across the cut before the bulk birth.
+    for (const bool forward : {true, false})
+    {
+        SCOPED_TRACE(forward);
+        const double cut = forward ? 1. : 1e-9;
+        const double bulk = forward ? 1e-9 : 1.;
+        const double n = forward ? 1e-14 : 1e-5;
+        const double from = (forward ? .5 : 1.5) * cut, to = (forward ? 1.5 : .5) * cut;
+        const auto schema = make_family({0., cut, inf}, {1, 2});
+        const auto vacuum = initial(schema, 0., 0., {std::vector<double>(schema.total_moment_width())});
+        const auto stages = [&](const CellSpeciesState&, double start, double duration)
+        {
+            auto events = batch(schema, duration);
+            constexpr auto source = EqmomPhaseExchange::Dissolved;
+            if (duration == 1.)
+                events.birth_atoms = {{1., bulk, source}, {n, to, source}};
+            else if (start == 0.)
+                events.birth_atoms = {{2 * n, from, source}};
+            else
+            {
+                events.growth = speeds(schema, {2 * (to - from)});
+                events.birth_atoms = {{2., bulk, source}};
+            }
+            return events;
+        };
+        const auto result = eqmom_source_detail::advance_substepped(schema, vacuum.species, vacuum.population,
+            batch(schema, 1.), {.relative_tolerance = .02, .absolute_moment_tolerance = 0., .max_halvings = 0}, stages);
+        EXPECT_EQ(result.status, Status::StepSizeExhausted) << result.diagnostic;
+        EXPECT_TRUE(result.diagnostic.contains("Comparison failed the gross crossing tolerance")) << result.diagnostic;
+        EXPECT_TRUE(result.diagnostic.contains(forward ? "forward count" : "backward count")) << result.diagnostic;
+        EXPECT_FALSE(result.diagnostic.contains("moment error")) << result.diagnostic;
+    }
+}
+
+TEST(EqmomPopulationEventsTest, TightToleranceNarrowsTheTraceExemptionAndDiagnosticsIgnoreTraceErrors)
+{
+    const auto schema = make_family({0., 1., 2., inf});
+    constexpr auto source = EqmomPhaseExchange::Dissolved;
+    const EqmomBirthAtom bulk{1., 1.5, source}, tail{1e-14, .5, source};
+    const auto normal = compare_births(schema, {bulk}, {bulk, tail});
+    ASSERT_TRUE(normal.accepted()) << normal.diagnostic;
+    EXPECT_EQ(normal.endpoint->moments.segment(schema, 0).front(), tail.number_per_s);
+    const auto tight = compare_births(schema, {bulk}, {bulk, tail}, 1e-10);
+    EXPECT_EQ(tight.status, Status::StepSizeExhausted) << tight.diagnostic;
+    EXPECT_TRUE(tight.diagnostic.contains("at moment index 0.")) << tight.diagnostic;
+
+    // A 100% trace mismatch must not hide the smaller active error in segment 1.
+    const auto mixed = compare_births(schema, {bulk, tail}, {{1., 1.55, source}});
+    EXPECT_EQ(mixed.status, Status::StepSizeExhausted) << mixed.diagnostic;
+    EXPECT_TRUE(mixed.diagnostic.contains("at moment index 5.")) << mixed.diagnostic;
+}
+
 TEST(EqmomPopulationEventsTest, RestrictedMomentsRetainNarrowBetaWindowsAndFarGammaTails)
 {
     constexpr double interval = 0x1p-20;
@@ -3855,31 +3976,9 @@ EqmomEventBatch native_step12_batch(const EqmomPopulationSchema& schema)
 constexpr EqmomPrimaryComponent run22_component{
     3.9650864519558457e-225, 0.00031797846115050261, 0., 0.00015645314887212966};
 
-EqmomPopulationSchema run22_schema()
-{
-    const auto base = eqmom_test::native_overlap_schema();
-    std::vector<EqmomSegmentSpec> specs(base.segments().begin(), base.segments().end());
-    // Reconstruct the first cut at twice the captured panel's lower
-    // coordinate. Preserve the exact 10 micrometre donor and use the
-    // fixture's 50 micrometre cut for the unoccupied upper segments.
-    specs[0].lower_mass_kg = 1.871111878787162e-22;
-    specs[0].upper_mass_kg = 4.780343519251241e-18;
-    specs[1].lower_mass_kg = 2.0859589031446275e-18;
-    specs[1].upper_mass_kg = 3.9345219113900975e-16;
-    for (std::size_t r : {2u, 3u})
-    {
-        const auto& left = specs[r - 1];
-        const double root = std::lerp(std::cbrt(left.lower_mass_kg), std::cbrt(left.upper_mass_kg), .75);
-        specs[r].lower_mass_kg = root * root * root;
-    }
-    return {std::make_shared<const SpeciesCatalog>(base.catalog()), base.catalog_fingerprint(), base.population(),
-        PhaseBinding{}, base.mass_scale_kg(), {{7, 1.}}, std::move(specs), base.lower_boundary_policy(),
-        base.upper_boundary_policy(), base.closure_versions()};
-}
-
 TEST(EqmomEndpointQuadratureTest, Run22Step9Cell24408PreservesParentOnSubnormalJoinPanel)
 {
-    const auto schema = run22_schema();
+    const auto schema = eqmom_test::run22_schema();
     const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 1};
     constexpr auto beta = EqmomKernelKind::Beta;
     constexpr double lo = .033623661420796161, hi = .034674400840196039;
@@ -3901,7 +4000,7 @@ TEST(EqmomEndpointQuadratureTest, Run22Step9Cell24408PreservesParentOnSubnormalJ
 
 TEST(EqmomOverlapTest, Run22ContinuousFilmConservesTinyBetaDonorAcrossJoin0)
 {
-    const auto schema = run22_schema();
+    const auto schema = eqmom_test::run22_schema();
     const auto& spec = schema.segments()[1];
     const auto& donor = run22_component;
     constexpr double rate = 1. / 64.;
@@ -4004,19 +4103,18 @@ TEST(EqmomOverlapTest, NativeFirstOccupationResolvesStep12WithoutAnAbsoluteFloor
         return stage;
     };
     EqmomSubstepControls controls{.relative_tolerance = .02, .absolute_moment_tolerance = 0., .max_halvings = 0};
-    const auto coarse = eqmom_source_detail::advance_substepped(schema, stocks, state, events, controls, stage_events);
-    EXPECT_EQ(coarse.status, Status::StepSizeExhausted) << coarse.diagnostic;
-    EXPECT_NE(coarse.diagnostic.find("join 0"), std::string::npos) << coarse.diagnostic;
-    RecordProperty("unrefined", coarse.diagnostic);
-    controls.max_halvings = 12;
     const auto result = eqmom_source_detail::advance_substepped(schema, stocks, state, events, controls, stage_events);
     ASSERT_TRUE(result.accepted()) << result.diagnostic;
     RecordProperty("refinements", static_cast<int>(result.refinements));
     RecordProperty("full_forward", testing::PrintToString(forward));
     RecordProperty("accepted_forward", testing::PrintToString(result.crossings[0].forward_count));
-    EXPECT_EQ(result.refinements, 1u);
-    EXPECT_EQ(result.crossing_refinements, 1u);
-    ASSERT_EQ(result.replay.size(), 4u);
+    EXPECT_EQ(result.refinements, 0u);
+    EXPECT_EQ(result.crossing_refinements, 0u);
+    ASSERT_EQ(result.replay.size(), 2u);
+    const auto refined = result.crossings[0].forward_count;
+    EXPECT_GT(std::abs(refined - forward), controls.relative_tolerance * std::max(refined, forward));
+    EXPECT_LT(refined, number * 1e-12);
+    EXPECT_LT(result.crossings[0].left_incidence.front(), moles.front() * .002 * 1e-12);
     for (const auto& step : result.replay)
         EXPECT_FALSE(step->beta_reduction);
     const auto receiver = result.endpoint->moments.segment(schema, 1);
@@ -4081,13 +4179,34 @@ TEST(EqmomOverlapTest, NativeVacuumBirthAndFilmExposeFirstOccupationOrdering)
     ASSERT_TRUE(second.accepted()) << second.diagnostic;
     EXPECT_GT(second.crossings[0].forward_count, 0.);
     RecordProperty("synthetic_halves_forward", testing::PrintToString(second.crossings[0].forward_count));
+    const auto trace =
+        advance_eqmom_population_substepped(schema, vacuum.species, vacuum.population, exposed, controls);
+    ASSERT_TRUE(trace.accepted()) << trace.diagnostic;
+    EXPECT_EQ(trace.refinements, 0u);
+    ASSERT_EQ(trace.replay.size(), 2u);
+    EXPECT_EQ(trace.endpoint->moments, second.endpoint->moments);
+    EXPECT_EQ(trace.crossings[0].forward_count, second.crossings[0].forward_count);
+    EXPECT_EQ(trace.crossings[0].left_incidence, second.crossings[0].left_incidence);
+    near_source(trace.endpoint->moments.segment(schema, 1).front(), trace.crossings[0].forward_count, source_roundoff);
+
+    // Move the same birth to the overlap start. Film now transfers a
+    // significant fraction of the first half's births before the next birth.
+    exposed.birth_kernels.front().rate.local_mean = .75;
+    half = exposed;
+    half.duration_s = .5;
+    const auto born = advance_eqmom_population(schema, vacuum.species, vacuum.population, half);
+    ASSERT_TRUE(born.accepted()) << born.diagnostic;
+    half.start_time_s = .5;
+    const auto moved = advance_eqmom_population(schema, born.endpoint->species, born.endpoint->population, half);
+    ASSERT_TRUE(moved.accepted()) << moved.diagnostic;
+    EXPECT_GT(moved.crossings[0].forward_count, 1e-8 * moved.endpoint->population.number);
     const auto rejected =
         advance_eqmom_population_substepped(schema, vacuum.species, vacuum.population, exposed, controls);
     EXPECT_EQ(rejected.status, Status::StepSizeExhausted) << rejected.diagnostic;
     EXPECT_EQ(rejected.refinements, controls.max_halvings);
     EXPECT_GT(rejected.crossing_refinements, 0u);
-    RecordProperty("synthetic_crossing_refinements", static_cast<int>(rejected.crossing_refinements));
-    EXPECT_NE(rejected.diagnostic.find("first occupation"), std::string::npos) << rejected.diagnostic;
+    EXPECT_TRUE(rejected.diagnostic.contains("first occupation")) << rejected.diagnostic;
+    EXPECT_TRUE(rejected.diagnostic.contains("join 0")) << rejected.diagnostic;
     EXPECT_FALSE(rejected.endpoint);
     EXPECT_TRUE(rejected.replay.empty());
 }

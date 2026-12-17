@@ -182,6 +182,30 @@ Eligible panels still attempt the positive rule with the usual tolerances and a 
 
 The v3 qualification fixtures cover fixed cubic-coordinate birth and reduction stocks in `NativeImplicit`, `KineticEuler`, and both SSPRK2 limiters. They check directional native species, kg and all raw orders, including retained donor stocks. A broadened v3 birth also supplies the closed planar piston with zero and active capillarity and the capillary-free absorbing-cap cases with kinetic or supplied linear drift. The piston fixtures check work volume, pressure work, accepted geometry epoch, and rollback after a kinetic callback rejects on one rank. These cases exercise the documented support combinations.
 
+### EQMOM source step doubling
+
+Compare one full step with two chronological half-steps in the same cell and family.
+For each endpoint, sum segment counts and contract each native moment block to
+physical gas mass in kg. This contraction uses $Z$ for cubic Beta1. Take the
+larger of the two count totals as $N$ and the larger of the two mass totals as
+$G$. With $f=\min(10^{-12},10^{-6}\,\mathrm{rtol})$, a segment is trace only
+when $N>0$, $G>0$ and **both** endpoints satisfy $N_r\le fN$ and $G_r\le fG$.
+
+Apply the same two bounds independently to each gross forward and backward
+join transfer. Compare the full receipt with the sum of the two half receipts.
+Use directional kg from the overlap receipts or the cut mass times directional
+count at a hard cut. Opposing traffic never cancels in this test.
+
+Trace segments and trace directions do not drive refinement. Every slot of
+each other segment, including Beta1 $Z$ and Beta2 $M_4$, and both count and kg
+of each other direction must satisfy
+$|a-b|\le\mathrm{atol}+\mathrm{rtol}\max(|a|,|b|)$.
+A caller's zero absolute tolerance stays zero. All trials still require
+certified inversion, quadrature and material balance. Acceptance publishes the
+two half-steps with their complete inventory and receipts, including trace
+transfers. Exhaustion reports the largest failing relative errors among the
+channels that governed acceptance.
+
 ---
 
 **Related Contracts:** [QBMM/EQMOM Kernel](qbmm_kernel.md) · [Restart & Reporting](qbmm_restart_and_reporting.md) · [Low-Mach Reacting Flow](low_mach_reacting_flow.md) · [Vessel Wall Thermal](low_mach_vessel_thermal.md) · [QBMM Qualification](../verification/qbmm_qualification.md)

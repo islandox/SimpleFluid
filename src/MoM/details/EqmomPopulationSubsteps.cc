@@ -2,6 +2,7 @@
  * @brief Chronological step doubling, schedule replay, and accepted receipt aggregation.
  */
 #include "MoM/details/EqmomPopulationFilmSolve.hh"
+#include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
 
 #include <algorithm>
 #include <bit>
@@ -23,11 +24,6 @@ bool refineable(EqmomEventStatus status)
     return status == Accepted || status == CountDonorOverdraw || status == SpeciesDonorOverdraw ||
            status == IntegrationFailure || status == UnrepresentableEndpoint || status == InconsistentEndpoint;
 }
-
-struct StepAgreement
-{
-    bool moments, crossings;
-};
 
 EqmomPopulationAdvance exhausted_trial(const char* stage, const EqmomPopulationAdvance& failed)
 {
@@ -61,112 +57,141 @@ EqmomPopulationAdvance exhausted_trial(const char* stage, const EqmomPopulationA
     return rejected(StepSizeExhausted, std::move(message).str(), failed.shortfall);
 }
 
-// Both the acceptance gate and its diagnostics compare gross directional
-// channels. Net traffic could hide an empty receiver or a reversal.
-template<class Visit>
-void compare_join(const EqmomInterfaceReceipt& full, const EqmomInterfaceReceipt& first,
-    const EqmomInterfaceReceipt& second, Visit visit)
+constexpr double family_relative_floor = 1e-12;
+
+struct FamilyScale
 {
-    Sum forward, backward;
-    forward += first.forward_count;
-    forward += second.forward_count;
-    backward += first.backward_count;
-    backward += second.backward_count;
-    visit("forward count", full.forward_count, forward.value());
-    visit("backward count", full.backward_count, backward.value());
-    if (full.boundary_mass_kg == 0)
+    double count, kg;
+};
+
+FamilyScale family_totals(const EqmomPopulationSchema& schema, const EqmomExpandedMoments& moments)
+{
+    Sum count, kg;
+    for (std::size_t r = 0; r < schema.segments().size(); ++r)
     {
-        visit("forward kg", full.left_incidence.front(), first.left_incidence.front() + second.left_incidence.front());
-        visit("backward kg", full.right_incidence.front(),
-            first.right_incidence.front() + second.right_incidence.front());
+        const auto block = moments.segment(schema, r);
+        count += block.front();
+        kg += eqmom_coordinate_detail::EqmomSegmentCoordinate{schema, r}.native_segment_mass_kg(block);
     }
+    return {count.value(), kg.value()};
 }
 
-EqmomPopulationAdvance exhausted_comparison(const EqmomPopulationSchema& schema, const EqmomPopulationAdvance& full,
-    const EqmomPopulationAdvance& first, const EqmomPopulationAdvance& second, const StepAgreement& agreement)
+// Retain only failing active channels so exhaustion cannot blame a trace
+// receiver or a large relative error already covered by the caller's atol.
+struct Mismatch
 {
-    const auto& full_moments = full.endpoint->moments.moments;
-    const auto& refined_moments = second.endpoint->moments.moments;
-    double max_relative_error = 0;
-    std::size_t max_error_index = 0;
-    for (std::size_t i = 0; i < full_moments.size(); ++i)
+    std::size_t index;
+    double full, halves, relative_error;
+    const char* channel;
+};
+
+struct StepErrors
+{
+    std::optional<Mismatch> moment, crossing;
+};
+
+StepErrors compare_steps(const EqmomPopulationSchema& schema, const EqmomPopulationAdvance& full,
+    const EqmomPopulationAdvance& first, const EqmomPopulationAdvance& second, const EqmomSubstepControls& controls)
+{
+    const auto& coarse = full.endpoint->moments;
+    const auto& fine = second.endpoint->moments;
+    const auto coarse_total = family_totals(schema, coarse);
+    const auto fine_total = family_totals(schema, fine);
+    const double trace_fraction = std::min(family_relative_floor, 1e-6 * controls.relative_tolerance);
+    const double family_count = std::max(coarse_total.count, fine_total.count);
+    const double family_kg = std::max(coarse_total.kg, fine_total.kg);
+    const auto trace_count = [&](double x, double y)
+    { return family_count > 0 && std::max(std::abs(x), std::abs(y)) <= trace_fraction * family_count; };
+    const auto trace_mass = [&](double x, double y)
+    { return family_kg > 0 && std::max(std::abs(x), std::abs(y)) <= trace_fraction * family_kg; };
+    const auto compare =
+        [&](std::optional<Mismatch>& worst, std::size_t index, double x, double y, const char* channel = nullptr)
     {
-        const double scale = std::max(std::abs(full_moments[i]), std::abs(refined_moments[i]));
-        if (scale == 0)
+        const double scale = std::max(std::abs(x), std::abs(y));
+        const double error = std::abs(x - y);
+        if (error <= controls.absolute_moment_tolerance + controls.relative_tolerance * scale)
+            return;
+        const double relative_error = error / scale;
+        if (!worst || relative_error > worst->relative_error)
+            worst = Mismatch{index, x, y, relative_error, channel};
+    };
+
+    StepErrors result;
+    for (std::size_t r = 0; r < schema.segments().size(); ++r)
+    {
+        const auto x = coarse.segment(schema, r);
+        const auto y = fine.segment(schema, r);
+        const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, r};
+        if (trace_count(x.front(), y.front()) &&
+            trace_mass(coordinate.native_segment_mass_kg(x), coordinate.native_segment_mass_kg(y)))
             continue;
-        const double relative_error = std::abs(full_moments[i] - refined_moments[i]) / scale;
-        if (relative_error > max_relative_error)
+        for (std::size_t k = 0; k < x.size(); ++k)
+            compare(result.moment, schema.moment_offset(r) + k, x[k], y[k]);
+    }
+    // Net traffic could hide a reversal. Classify each gross direction
+    // independently of the opposite direction and of either endpoint block.
+    for (std::size_t j = 0; j < full.crossings.size(); ++j)
+    {
+        const auto& whole = full.crossings[j];
+        const auto& left = first.crossings[j];
+        const auto& right = second.crossings[j];
+        for (const bool forward : {true, false})
         {
-            max_relative_error = relative_error;
-            max_error_index = i;
+            const auto count = [forward](const EqmomInterfaceReceipt& receipt)
+            { return forward ? receipt.forward_count : receipt.backward_count; };
+            const auto kg = [forward](const EqmomInterfaceReceipt& receipt)
+            { return forward ? receipt.left_incidence.front() : receipt.right_incidence.front(); };
+            const double n = count(whole), refined_n = count(left) + count(right);
+            const double cut = whole.boundary_mass_kg;
+            const double mass = cut == 0 ? kg(whole) : cut * n;
+            const double refined_mass = cut == 0 ? kg(left) + kg(right) : cut * refined_n;
+            if (trace_count(n, refined_n) && trace_mass(mass, refined_mass))
+                continue;
+            compare(result.crossing, j, n, refined_n, forward ? "forward count" : "backward count");
+            compare(result.crossing, j, mass, refined_mass, forward ? "forward kg" : "backward kg");
         }
     }
+    return result;
+}
+
+EqmomPopulationAdvance exhausted_comparison(const EqmomPopulationSchema& schema, const StepErrors& errors)
+{
     std::ostringstream message;
     message.precision(std::numeric_limits<double>::max_digits10);
     message << "EQMOM step doubling exhausted the configured refinements. Comparison failed";
-    if (!agreement.moments)
+    if (errors.moment)
         message << " the moment tolerance";
-    if (!agreement.crossings)
-        message << (agreement.moments ? " the gross crossing tolerance" : " and the gross crossing tolerance");
-    message << "; max relative moment error " << max_relative_error << " at moment index " << max_error_index << '.';
-    if (schema.closure_versions().packing != EqmomPackingVersion::NativeCubicBeta1)
-        return rejected(StepSizeExhausted, std::move(message).str());
-    for (std::size_t r = 0; r < schema.segments().size(); ++r)
+    if (errors.crossing)
+        message << (errors.moment ? " and the gross crossing tolerance" : " the gross crossing tolerance");
+    if (errors.moment)
     {
-        const auto offset = schema.moment_offset(r);
-        if (offset <= max_error_index && max_error_index < offset + schema.moment_width(r))
+        const auto& error = *errors.moment;
+        message << "; max relative moment error " << error.relative_error << " at moment index " << error.index << '.';
+        if (schema.closure_versions().packing == EqmomPackingVersion::NativeCubicBeta1)
         {
-            const auto slot = max_error_index - offset;
-            message << " Segment " << r << " slot " << slot;
-            if (schema.segment_is_cubic_beta1(r) && slot == 2)
-                message << " (Z)";
-            message << " full=" << full_moments[max_error_index] << " halves=" << refined_moments[max_error_index];
-        }
-        if (full_moments[offset] == 0 && refined_moments[offset] > 0)
-            message << " first occupation in halves for segment " << r;
-        if (r >= full.crossings.size())
-            continue;
-        double maximum = 0;
-        const char* channel = nullptr;
-        double coarse = 0, fine = 0;
-        compare_join(full.crossings[r], first.crossings[r], second.crossings[r],
-            [&](const char* name, double a, double b)
+            for (std::size_t r = 0; r < schema.segments().size(); ++r)
             {
-                const double scale = std::max(std::abs(a), std::abs(b));
-                const double error = scale > 0 ? std::abs(a - b) / scale : 0;
-                if (error > maximum)
-                {
-                    maximum = error;
-                    channel = name;
-                    coarse = a;
-                    fine = b;
-                }
-            });
-        if (channel)
-            message << " join " << r << " max relative error " << maximum << " (" << channel << " full=" << coarse
-                    << " halves=" << fine << ')';
+                const auto offset = schema.moment_offset(r);
+                if (error.index >= offset + schema.moment_width(r))
+                    continue;
+                const auto slot = error.index - offset;
+                message << " Segment " << r << " slot " << slot;
+                if (schema.segment_is_cubic_beta1(r) && slot == 2)
+                    message << " (Z)";
+                message << " full=" << error.full << " halves=" << error.halves;
+                if (slot == 0 && error.full == 0 && error.halves > 0)
+                    message << " first occupation in halves for segment " << r;
+                break;
+            }
+        }
+    }
+    if (errors.crossing)
+    {
+        const auto& error = *errors.crossing;
+        message << " join " << error.index << " max relative error " << error.relative_error << " (" << error.channel
+                << " full=" << error.full << " halves=" << error.halves << ')';
     }
     return rejected(StepSizeExhausted, std::move(message).str());
-}
-
-StepAgreement compare_steps(const EqmomPopulationAdvance& full, const EqmomPopulationAdvance& first,
-    const EqmomPopulationAdvance& second, const EqmomSubstepControls& controls)
-{
-    const auto close = [&](double a, double b)
-    {
-        return std::abs(a - b) <=
-               controls.absolute_moment_tolerance + controls.relative_tolerance * std::max(std::abs(a), std::abs(b));
-    };
-    const bool moments = std::ranges::equal(full.endpoint->moments.moments, second.endpoint->moments.moments, close);
-    for (std::size_t r = 0; r < full.crossings.size(); ++r)
-    {
-        bool agrees = true;
-        compare_join(full.crossings[r], first.crossings[r], second.crossings[r],
-            [&](const char*, double a, double b) { agrees &= close(a, b); });
-        if (!agrees)
-            return {moments, false};
-    }
-    return {moments, true};
 }
 
 EqmomPopulationAdvance join(
@@ -304,8 +329,8 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
                     return second;
                 if (full.accepted() && second.accepted())
                 {
-                    const auto agreement = compare_steps(full, first, second, controls);
-                    if (agreement.moments && agreement.crossings)
+                    const auto errors = compare_steps(schema, full, first, second, controls);
+                    if (!errors.moment && !errors.crossing)
                     {
                         if (schedule && node != 1)
                             accepted_schedule.leaves.push_back(node);
@@ -322,8 +347,8 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
                         return join(schema, std::move(first), std::move(second));
                     }
                     if (exhausted)
-                        return exhausted_comparison(schema, full, first, second, agreement);
-                    if (!agreement.crossings)
+                        return exhausted_comparison(schema, errors);
+                    if (errors.crossing)
                         ++crossing_refinements;
                 }
                 if (exhausted && full.accepted())
