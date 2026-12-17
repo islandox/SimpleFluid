@@ -194,15 +194,24 @@ EqmomQuadratureRule build_eqmom_quadrature(
                 append_point(component.local_mean, component.weight);
             else
             {
-                if (!std::isfinite(component.width) || component.width <= 0 || !std::isfinite(component.local_mean) ||
-                    component.local_mean <= 0 || (bounded && component.local_mean >= 1) || spec.quadrature_order == 0)
+                if (!std::isfinite(component.weight) || component.weight <= 0 || !std::isfinite(component.width) ||
+                    component.width <= 0 || !std::isfinite(component.local_mean) || component.local_mean <= 0 ||
+                    (bounded && component.local_mean >= 1) || spec.quadrature_order == 0)
                     throw std::invalid_argument("EQMOM secondary quadrature has invalid kernel parameters.");
                 auto matrix = jacobi_matrix(spec, component);
                 const auto first = first_eigenvector_components(matrix);
+                int weight_exponent = 0;
+                const double weight_mantissa = std::frexp(component.weight, &weight_exponent);
                 for (std::size_t i = 0; i < first.size(); ++i)
                 {
-                    const double amplitude = std::abs(first[i]);
-                    append_point(matrix.diagonal[i] * matrix.scale, (component.weight * amplitude) * amplitude);
+                    if (!std::isfinite(first[i]))
+                        throw std::invalid_argument("EQMOM secondary quadrature has a nonfinite amplitude.");
+                    // Keep both products in the normal range before rounding a subnormal weight.
+                    int amplitude_exponent = 0;
+                    const double amplitude_mantissa = std::frexp(std::abs(first[i]), &amplitude_exponent);
+                    const double weight = std::scalbn(weight_mantissa * amplitude_mantissa * amplitude_mantissa,
+                        weight_exponent + 2 * amplitude_exponent);
+                    append_point(matrix.diagonal[i] * matrix.scale, weight);
                 }
                 auto component_points = std::span(rule.points).subspan(begin);
                 std::ranges::sort(component_points, {}, &EqmomSecondaryPoint::local_coordinate);

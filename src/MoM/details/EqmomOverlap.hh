@@ -9,7 +9,7 @@
 
 namespace SimpleFluid::Reacting::eqmom_event_detail
 {
-[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL bool atom_underflows(
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL bool retain_film_packet(
     const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, std::size_t width, double y, double count);
 }
 
@@ -286,10 +286,10 @@ public:
             const EqmomSegmentCoordinate receiver{d_schema, target};
             const double y = receiver.physical_mass_kg_to_local(after);
             const auto retain = [&](double count)
-            { return eqmom_event_detail::atom_underflows(receiver, d_schema.moment_width(target), y, count); };
+            { return eqmom_event_detail::retain_film_packet(receiver, d_schema.moment_width(target), y, count); };
             if (transfer.debit != 0)
             {
-                // A large transfer can include a tiny correction. Retain only the parts that underflow.
+                // Test each positive part at its original count, including tiny corrections.
                 native.for_each([&](std::size_t r, double count)
                     { emit(r != donor && retain(count) ? donor : r, std::scalbn(count, shift)); });
                 return;
