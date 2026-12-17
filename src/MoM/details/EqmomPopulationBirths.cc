@@ -319,8 +319,75 @@ std::vector<Measure> gaussian_birth_replay(const EqmomPopulationSchema& schema, 
 }
 } // namespace
 
+double maximum_birth_debit(const SourceWork& work, double molar_mass)
+{
+    const auto& schema = work.schema;
+    const auto dissolved = [](const EqmomTransferCounterpart& counterpart)
+    {
+        const auto* phase = std::get_if<EqmomPhaseExchange>(&counterpart);
+        return phase && *phase == EqmomPhaseExchange::Dissolved;
+    };
+    Sum maximum;
+    const auto add = [&](double rate, double kg)
+    {
+        require(kg > 0 && std::isfinite(kg), InvalidInput, "Invalid conditional EQMOM birth mass.");
+        maximum.append(binary64::product_terms({work.batch.duration_s, rate, kg}, molar_mass));
+    };
+    for (const auto& birth : work.batch.birth_atoms)
+    {
+        require(dissolved(birth.counterpart) && nonnegative(birth.number_per_s) && schema.owning_segment(birth.mass_kg),
+            InvalidInput, "Conditional EQMOM atoms require a valid dissolved birth.");
+        if (birth.number_per_s > 0)
+            add(birth.number_per_s, birth.mass_kg);
+    }
+    for (const auto& birth : work.batch.birth_kernels)
+    {
+        const auto r = birth.segment;
+        require(dissolved(birth.counterpart) && nonnegative(birth.rate.weight) && r < schema.segments().size(),
+            InvalidInput, "Conditional EQMOM kernels require a valid dissolved birth.");
+        if (birth.rate.weight == 0)
+            continue;
+        const auto& spec = schema.segments()[r];
+        const EqmomSegmentCoordinate coordinate{schema, r};
+        auto unit = birth.rate;
+        unit.weight = 1;
+        require(nonnegative(unit.width) &&
+                    schema.segment_supports_mass(r, coordinate.local_to_physical_mass_kg(unit.local_mean)),
+            InvalidInput, "Invalid conditional EQMOM kernel.");
+        // In cubic coordinates the mass functional also uses orders two and three.
+        const double kg = coordinate.segment_mass_kg(
+            birth.target_mean_mass_kg ? beta_birth_moments(unit)
+                                      : eqmom_restricted_moments(spec.kernel, unit, 0, local_upper(spec)));
+        if (const auto target = birth.target_mean_mass_kg)
+            require(spec.kernel == EqmomKernelKind::Beta && unit.width > 0 && *target > spec.lower_mass_kg &&
+                        *target < spec.upper_mass_kg && agrees_with_birth_target(kg, *target),
+                InvalidInput, "Invalid conditional EQMOM Beta mass target.");
+        add(birth.rate.weight, birth.target_mean_mass_kg.value_or(kg));
+    }
+    require(nonnegative(maximum.value()), IntegrationFailure, "Unrepresentable EQMOM birth budget.");
+    return maximum.value();
+}
+
 std::optional<EqmomPrimaryComponent> births(SourceWork& work, bool handoff)
 {
+    double duty = 1.;
+    Sum prior_debit;
+    std::size_t species = 0;
+    if (work.batch.birth_equilibrium_mol_per_m3)
+    {
+        if (work.budget.debit == 0)
+            return {};
+        duty = work.budget.debit / work.budget.maximum;
+        species = work.schema.catalog().index(work.batch.film->species);
+        prior_debit = work.dissolved.debit[species];
+    }
+    const auto realized = [&](double rate)
+    {
+        const double count =
+            duty == 1 ? work.batch.duration_s * rate : binary64::product({duty, work.batch.duration_s, rate});
+        require(count > 0 && std::isfinite(count), IntegrationFailure, "Unrepresentable EQMOM birth count.");
+        return count;
+    };
     const auto& schema = work.schema;
     for (const auto& birth : work.batch.birth_atoms)
     {
@@ -328,8 +395,7 @@ std::optional<EqmomPrimaryComponent> births(SourceWork& work, bool handoff)
         require(r.has_value() && nonnegative(birth.number_per_s), InvalidInput, "Invalid EQMOM atomic birth.");
         if (!(birth.number_per_s > 0))
             continue;
-        const double count = work.batch.duration_s * birth.number_per_s;
-        require(count > 0 && std::isfinite(count), IntegrationFailure, "Unrepresentable EQMOM birth count.");
+        const double count = realized(birth.number_per_s);
         work.born += count;
         if (work.overlap)
             work.product(birth.mass_kg, count, *r);
@@ -352,9 +418,7 @@ std::optional<EqmomPrimaryComponent> births(SourceWork& work, bool handoff)
         const auto r = birth.segment;
         const auto& spec = schema.segments()[r];
         auto component = birth.rate;
-        component.weight *= work.batch.duration_s;
-        require(component.weight > 0 && std::isfinite(component.weight), IntegrationFailure,
-            "Unrepresentable EQMOM birth count.");
+        component.weight = realized(component.weight);
         const bool atomic = !(component.width > 0);
         if (std::exchange(first_from_vacuum, false) && r == 0 && spec.kernel == EqmomKernelKind::Beta && !atomic)
             singleton = component;
@@ -455,6 +519,14 @@ std::optional<EqmomPrimaryComponent> births(SourceWork& work, bool handoff)
         if (birth.target_mean_mass_kg)
             targeted_birth_material(work, birth, component.weight, units, extensive_mass, replay_mass,
                 samples, native_packets);
+    }
+    if (work.batch.birth_equilibrium_mol_per_m3)
+    {
+        Sum realized_debit = work.dissolved.debit[species];
+        for (const double part : prior_debit.components())
+            realized_debit += -part;
+        require(agrees(realized_debit.value(), work.budget.debit, roundoff), InconsistentEndpoint,
+            "EQMOM realized birth packets disagree with the coupled dissolved budget.");
     }
     return singleton;
 }

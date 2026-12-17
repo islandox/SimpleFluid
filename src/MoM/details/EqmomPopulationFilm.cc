@@ -21,6 +21,20 @@ using eqmom_source_detail::scaled_material;
 using EqmomCharacteristicDetail::Terminal;
 using enum EqmomEventStatus;
 
+bool BirthBudget::select(double available_at_threshold)
+{
+    require(std::isfinite(available_at_threshold), IntegrationFailure, "Nonfinite EQMOM threshold balance.");
+    if (available_at_threshold < 0)
+        return false;
+    if (available_at_threshold > maximum)
+    {
+        debit = maximum;
+        return false;
+    }
+    debit = available_at_threshold;
+    return true;
+}
+
 namespace
 {
 EqmomFilmValues evaluate_film(const EqmomImplicitFilm& law, const EqmomSecondaryPoint& point, std::uint32_t regime)
@@ -159,6 +173,9 @@ double solve_frozen_film(const SourceWork& work, const FilmInputs& inputs, std::
     std::span<FilmSample> samples)
 {
     Sum released;
+    // Recenter at each equilibrium with the birth debit still separate from
+    // the original stock, including after complete dissolution of a sample.
+    released += -work.budget.debit;
     double solved = inputs.available;
     while (active > 0)
     {
@@ -179,6 +196,41 @@ double solve_frozen_film(const SourceWork& work, const FilmInputs& inputs, std::
         }
     }
     return solved;
+}
+
+double solve_conditional_samples(
+    SourceWork& work, const FilmInputs& inputs, std::size_t active, std::span<FilmSample> samples)
+{
+    const auto& law = *work.batch.film;
+    const double threshold = *work.batch.birth_equilibrium_mol_per_m3;
+    for (std::size_t i = 0; i < samples.size(); ++i)
+    {
+        auto& sample = samples[i];
+        if (sample.alpha == 0)
+            continue;
+        const auto& point = work.pre.rule.points[i];
+        // At the switch the drive is exactly V*(c_* - c_eq).
+        sample.amount = sample.alpha * (law.liquid_volume_m3 * (threshold - sample.equilibrium));
+        sample.mass = std::fma(sample.amount / point.weight, inputs.molar_mass, point.physical_mass_kg);
+    }
+    Sum residual, released;
+    residual += work.budget.threshold_increment;
+    if (inputs.complete_dissolution &&
+        cap_exhausted_samples(work, inputs.molar_mass, samples, released) == samples.size())
+        residual += -work.pre.moles[inputs.species];
+    else
+        for (const auto& sample : samples)
+            residual += sample.amount;
+    if (work.budget.select(-residual.value()))
+    {
+        for (const auto& sample : samples)
+            require(nonnegative(sample.mass), SpeciesDonorOverdraw, "EQMOM film exceeds original donor mass.");
+        return law.liquid_volume_m3 * threshold;
+    }
+    // Only the threshold branch owns the provisional allocations.
+    for (auto& sample : samples)
+        sample.exhausted = false;
+    return solve_frozen_film(work, inputs, active, samples);
 }
 
 struct FilmAllocations
@@ -362,7 +414,20 @@ void audit_film_balance(SourceWork& work, const FilmInputs& inputs, const Sum& n
         audited += -part;
     require(agrees(audited.value(), solved, roundoff, available), InconsistentEndpoint,
         "EQMOM film exchange disagrees with the shared dissolved solve.");
-    if (complete_dissolution || work.overlap)
+    if (work.budget.debit > 0)
+    {
+        Sum requested;
+        if (net.value() > 0)
+            requested.append(net);
+        requested += work.budget.debit;
+        auto excess = requested;
+        excess += -available;
+        if (excess.value() > 0)
+            throw Failure{SpeciesDonorOverdraw, "Conditional EQMOM births exceed the original dissolved donor.",
+                EqmomDonorShortfall{
+                    {}, {}, work.batch.film->species, SpeciesPhase::Dissolved, requested.value(), available}};
+    }
+    if (complete_dissolution || work.overlap || work.budget.maximum > 0)
     {
         // Only net uptake from the jointly solved film exchange is an
         // original dissolved donor reservation. Later births reserve separately.
@@ -461,26 +526,49 @@ void film(SourceWork& work, const CellSpeciesState& initial, FilmCoefficientReus
     work.exact_film_identity = work.overlap.has_value();
     const auto inputs = check_film_inputs(work, initial);
     const auto& law = *work.batch.film;
+    auto& budget = work.budget;
+    if (const auto threshold = work.batch.birth_equilibrium_mol_per_m3)
+    {
+        require(!work.overlap || inputs.complete_dissolution, InvalidInput,
+            "Conditional EQMOM overlap film requires a dissolved lower outlet.");
+        budget.maximum = maximum_birth_debit(work, inputs.molar_mass);
+        budget.threshold_increment = std::fma(law.liquid_volume_m3, *threshold, -inputs.available);
+    }
     if (reuse && !reuse->begin(law))
         reuse = nullptr;
     std::vector<FilmSample> samples;
     const auto active = freeze_film_samples(work, reuse, samples);
 
+    const bool coupled = budget.maximum > 0;
+    const bool reachable = budget.threshold_increment <= work.pre.moles[inputs.species];
     if (active == 0 && (!work.overlap || work.pre.number == 0))
     {
+        if (coupled && reachable)
+            budget.select(-budget.threshold_increment);
+        budget.endpoint = inputs.available - budget.debit;
         for (std::size_t k = 0; k < work.endpoint.size(); ++k)
             work.endpoint[k] += work.pre.moments.moments[k];
         return;
     }
 
-    if ((inputs.complete_dissolution || work.overlap) && work.retain_replay)
+    if ((inputs.complete_dissolution || work.overlap || coupled) && work.retain_replay)
         work.record.dissolved_film = EqmomDissolvedFilmReceipt{law.species};
 
-    double solved = solve_frozen_film(work, inputs, active, samples);
+    // A physical lower cut can skip the off-branch root even when the
+    // combined inventory cannot reach the birth threshold.
+    const bool coupled_panels =
+        coupled &&
+        (work.overlap || (inputs.complete_dissolution &&
+                             work.schema.lower_boundary_policy() == EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum));
+    double solved = 0;
+    if (!coupled_panels)
+        solved = coupled && reachable ? solve_conditional_samples(work, inputs, active, samples)
+                                      : solve_frozen_film(work, inputs, active, samples);
     std::vector<EqmomSecondaryPoint> continuous_points;
     std::span<const EqmomSecondaryPoint> points = work.pre.rule.points;
-    if (solve_continuous_film(work, inputs.species, inputs.available, inputs.complete_dissolution,
-            reuse, solved, continuous_points, samples))
+    if ((!coupled || coupled_panels) &&
+        solve_continuous_film(work, inputs.species, inputs.available, inputs.complete_dissolution, reuse, solved,
+            continuous_points, samples, coupled ? &budget : nullptr))
     {
         points = continuous_points;
         if (work.retain_replay)
@@ -488,7 +576,8 @@ void film(SourceWork& work, const CellSpeciesState& initial, FilmCoefficientReus
     }
 
     const auto allocations = allocate_film_routes(work, inputs, points, samples, !continuous_points.empty());
-    audit_film_balance(work, inputs, allocations.net, solved);
+    budget.endpoint = solved;
+    audit_film_balance(work, inputs, allocations.net, solved + budget.debit);
     if (allocations.all_exit_lower)
         reconcile_exhausted_family(work, inputs);
 }

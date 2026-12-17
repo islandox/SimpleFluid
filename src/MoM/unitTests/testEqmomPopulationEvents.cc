@@ -6198,5 +6198,843 @@ TEST(EqmomOverlapTest, MultispeciesCollisionsAndDaughtersRouteTheSameProductMass
     }
 }
 
+EqmomEventBatch conditional_film_batch(const EqmomPopulationSchema& schema, double dt, double threshold_stock,
+    double film_equilibrium_stock, double max_birth_moles_per_s)
+{
+    // One-molar-mass fixture with V=2. The first bin has unit total film
+    // conductance per bubble and higher bins, including newborns, have none.
+    auto events = batch(schema, dt);
+    events.lower_outlet = EqmomPhaseExchange::Dissolved;
+    events.film = EqmomImplicitFilm{7, 2., [=](const EqmomSecondaryPoint&, std::uint32_t tag)
+        { return EqmomFilmValues{tag == 0 ? 2. : 0., 1., film_equilibrium_stock / 2.}; }};
+    events.birth_equilibrium_mol_per_m3 = threshold_stock / 2.;
+    events.birth_atoms = {{max_birth_moles_per_s / 4., 4., EqmomPhaseExchange::Dissolved}};
+    return events;
+}
+
+struct ConditionalFilmReceipts
+{
+    Sum births, birth_moles, film_moles, lower_exits;
+};
+
+ConditionalFilmReceipts conditional_film_receipts(const EqmomPopulationAdvance& advance)
+{
+    ConditionalFilmReceipts totals;
+    for (const auto& record : advance.replay)
+    {
+        const bool grouped = record->dissolved_film && record->dissolved_film->grouped_material;
+        if (grouped)
+            for (const auto& group : *record->dissolved_film->grouped_material)
+                totals.film_moles += group.family_moles;
+        for (const auto& allocation : record->allocations)
+        {
+            if (allocation.kind == EqmomAllocationKind::Birth)
+            {
+                totals.births += allocation.count;
+                totals.birth_moles += allocation.family_mole_change.at(0);
+            }
+            if (allocation.kind == EqmomAllocationKind::LowerOutlet)
+                totals.lower_exits += allocation.count;
+            if (!grouped &&
+                (allocation.kind == EqmomAllocationKind::Film || allocation.kind == EqmomAllocationKind::LowerOutlet))
+                for (const double amount : allocation.family_mole_change)
+                    totals.film_moles += amount;
+        }
+    }
+    return totals;
+}
+
+void check_conditional_film_balance(const EqmomPopulationSchema& schema, const EqmomPopulationAdvance& result,
+    double dissolved, double film, double birth, double total)
+{
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    ASSERT_FALSE(result.replay.empty());
+    const auto& endpoint = *result.endpoint;
+    const auto receipts = conditional_film_receipts(result);
+    const double liquid = endpoint.species.amount(schema.catalog(), 7, Phase::Dissolved);
+    near_source(liquid, dissolved);
+    near_source(receipts.film_moles.value(), film);
+    near_source(receipts.birth_moles.value(), birth);
+    near_source(mass(schema, endpoint) + liquid, total);
+}
+
+TEST(EqmomConditionalBirthTest, CoupledLinearFilmUsesTheEndpointOnAllThreeBranches)
+{
+    const auto schema = make_family({0., 3.5, 8.});
+    auto pre = dirac(schema, 3.);
+    struct Example
+    {
+        const char* name;
+        double stock, film_equilibrium, capacity, dissolved, film, birth;
+    };
+    // Here F(n)=n-e, with one predecessor and h=1. The entry from above
+    // has n0=3, e=2.5, n*=2 and B=2. Film-first would reach 2.75 and then
+    // consume only .75 to pin the endpoint. The coupled debit is 1.5.
+    constexpr std::array examples{Example{"sliding at equality", 2., 2.5, 2., 2., -.5, .5},
+        Example{"entry from above", 3., 2.5, 2., 2., -.5, 1.5},
+        Example{"entry from below", 1.75, 2.5, 2., 2., -.5, .25}, Example{"full birth", 5., 2.5, 2., 2.75, .25, 2.},
+        Example{"sub-saturation", 1., 2.5, 2., 1.75, -.75, 0.},
+        Example{"equality without return", 2., 2., 2., 2., 0., 0.},
+        Example{"zero power with active film", 2., 2.5, 0., 2.25, -.25, 0.}};
+    for (const auto& [name, stock, equilibrium, capacity, dissolved, film, birth] : examples)
+    {
+        SCOPED_TRACE(name);
+        pre.species.set_amount(schema.catalog(), 7, Phase::Dissolved, stock);
+        const auto events = conditional_film_batch(schema, 1., 2., equilibrium, capacity);
+        const auto result = advance_eqmom_population(schema, pre.species, pre.population, events);
+        ASSERT_TRUE(result.accepted()) << result.diagnostic;
+        check_conditional_film_balance(schema, result, dissolved, film, birth, stock + 3.);
+        near_source(conditional_film_receipts(result).births.value(), birth / 4.);
+        const auto& endpoint = *result.endpoint;
+        near_source(endpoint.population.number, 1. + birth / 4.);
+        const auto donor = endpoint.moments.segment(schema, 0);
+        const auto newborn = endpoint.moments.segment(schema, 1);
+        for (std::size_t k = 0; k < donor.size(); ++k)
+        {
+            near_source(donor[k], std::pow((3. + film) / 3.5, k));
+            near_source(newborn[k], (birth / 4.) * std::pow(1. / 9., k));
+        }
+        if (birth == 0.)
+            EXPECT_TRUE(std::ranges::none_of(result.replay.front()->allocations,
+                [](const auto& allocation) { return allocation.kind == EqmomAllocationKind::Birth; }));
+    }
+}
+
+TEST(EqmomConditionalBirthTest, SlidingDeparturePassesThroughZeroAndFullDuty)
+{
+    const auto schema = make_family({0., 3.5, 8.});
+    auto pre = dirac(schema, 3.);
+    pre.species.set_amount(schema.catalog(), 7, Phase::Dissolved, 2.);
+    constexpr double h = .25;
+    struct Example
+    {
+        double supply_at_threshold, duty, dissolved;
+    };
+    constexpr std::array examples{Example{-1. / 16., 0., 2. - 1. / 80.}, Example{0., 0., 2.},
+        Example{1. / 16., 1. / 16., 2.}, Example{15. / 16., 15. / 16., 2.}, Example{1., 1., 2.},
+        Example{17. / 16., 1., 2. + 1. / 80.}};
+    for (const auto& [supply, duty, dissolved] : examples)
+    {
+        SCOPED_TRACE(supply);
+        const auto events = conditional_film_batch(schema, h, 2., 2. + supply, 1.);
+        const auto result = advance_eqmom_population(schema, pre.species, pre.population, events);
+        const double birth = h * duty;
+        check_conditional_film_balance(schema, result, dissolved, 2. - dissolved - birth, birth, 5.);
+    }
+}
+
+TEST(EqmomConditionalBirthTest, ConstantSlidingPreservesIntegratedBirthsOnHalvedSteps)
+{
+    const auto schema = make_family({0., 3.5, 8.});
+    auto pre = dirac(schema, 3.);
+    pre.species.set_amount(schema.catalog(), 7, Phase::Dissolved, 2.);
+    const auto full_events = conditional_film_batch(schema, 1., 2., 2.5, 2.);
+    const auto full = advance_eqmom_population(schema, pre.species, pre.population, full_events);
+    ASSERT_TRUE(full.accepted()) << full.diagnostic;
+    check_conditional_film_balance(schema, full, 2., -.5, .5, 5.);
+
+    const auto adaptive = advance_eqmom_population_substepped(schema, pre.species, pre.population, full_events);
+    ASSERT_TRUE(adaptive.accepted()) << adaptive.diagnostic;
+    EXPECT_EQ(adaptive.refinements, 0u);
+    ASSERT_EQ(adaptive.replay.size(), 2u);
+    EXPECT_EQ(adaptive.replay[0]->successor_moments.moments, adaptive.replay[1]->predecessor_moments.moments);
+    check_conditional_film_balance(schema, adaptive, 2., -.5, .5, 5.);
+
+    for (const int steps : {2, 4, 8})
+    {
+        SCOPED_TRACE(steps);
+        const double h = 1. / steps;
+        auto state = pre;
+        Sum film, birth;
+        for (int i = 0; i < steps; ++i)
+        {
+            auto events = conditional_film_batch(schema, h, 2., 2.5, 2.);
+            events.start_time_s = i * h;
+            const auto result = advance_eqmom_population(schema, state.species, state.population, events);
+            ASSERT_TRUE(result.accepted()) << result.diagnostic;
+            check_conditional_film_balance(schema, result, 2., -.5 * h, .5 * h, 5.);
+            const auto receipts = conditional_film_receipts(result);
+            film.append(receipts.film_moles);
+            birth.append(receipts.birth_moles);
+            state = {result.endpoint->species, result.endpoint->population};
+        }
+        near_source(film.value(), -.5);
+        near_source(birth.value(), .5);
+        near_source(state.population.number, full.endpoint->population.number);
+    }
+}
+
+TEST(EqmomConditionalBirthTest, TransverseCrossingHasFirstOrderLocalBirthDiscrepancy)
+{
+    const auto schema = make_family({0., 3.5, 8.});
+    for (const double h : {.25, .125, .0625})
+    {
+        SCOPED_TRACE(h);
+        auto pre = dirac(schema, 3.);
+        const double stock = 2. - 1.25 * h;
+        pre.species.set_amount(schema.catalog(), 7, Phase::Dissolved, stock);
+        // At n*=2, the film returns 2.5 mol/s and maximal births consume
+        // 1 mol/s. The first half reaches equality with no birth debit.
+        const auto full_events = conditional_film_batch(schema, h, 2., 4.5, 1.);
+        const auto full = advance_eqmom_population(schema, pre.species, pre.population, full_events);
+        ASSERT_TRUE(full.accepted()) << full.diagnostic;
+        const double full_dissolved = 2. + .25 * h / (1. + h);
+        check_conditional_film_balance(schema, full, full_dissolved, stock - full_dissolved - h, h, stock + 3.);
+
+        auto half_events = conditional_film_batch(schema, .5 * h, 2., 4.5, 1.);
+        const auto first = advance_eqmom_population(schema, pre.species, pre.population, half_events);
+        ASSERT_TRUE(first.accepted()) << first.diagnostic;
+        check_conditional_film_balance(schema, first, 2., -1.25 * h, 0., stock + 3.);
+        half_events.start_time_s = .5 * h;
+        const auto second =
+            advance_eqmom_population(schema, first.endpoint->species, first.endpoint->population, half_events);
+        ASSERT_TRUE(second.accepted()) << second.diagnostic;
+        const double half_dissolved = 2. + .75 * h / (1. + .5 * h);
+        check_conditional_film_balance(
+            schema, second, half_dissolved, 2. - half_dissolved - .5 * h, .5 * h, stock + 3.);
+        const double unmatched_birth = conditional_film_receipts(full).birth_moles.value() -
+                                       conditional_film_receipts(first).birth_moles.value() -
+                                       conditional_film_receipts(second).birth_moles.value();
+        near_source(unmatched_birth / h, .5);
+    }
+}
+
+TEST(EqmomConditionalBirthTest, FullDutySmoothFilmConvergesUnderTimestepHalving)
+{
+    const auto schema = make_family({0., 3.5, 8.});
+    const double exact = 2. + std::exp(-1.);
+    double previous_error = 0.;
+    for (const int steps : {4, 8, 16})
+    {
+        SCOPED_TRACE(steps);
+        auto state = dirac(schema, 3.);
+        state.species.set_amount(schema.catalog(), 7, Phase::Dissolved, 3.);
+        const double h = 1. / steps;
+        Sum birth;
+        for (int i = 0; i < steps; ++i)
+        {
+            auto events = conditional_film_batch(schema, h, 1., 2.5, .5);
+            events.start_time_s = i * h;
+            const auto result = advance_eqmom_population(schema, state.species, state.population, events);
+            ASSERT_TRUE(result.accepted()) << result.diagnostic;
+            birth.append(conditional_film_receipts(result).birth_moles);
+            state = {result.endpoint->species, result.endpoint->population};
+        }
+        // Full duty gives n'=2-n. The N-step backward-Euler factor is
+        // (1+h)^(-N); the exact decay factor at unit time is exp(-1).
+        const double dissolved = state.species.amount(schema.catalog(), 7, Phase::Dissolved);
+        near_source(dissolved, 2. + std::pow(1. + h, -steps));
+        near_source(birth.value(), .5);
+        const double error = std::abs(dissolved - exact) / exact;
+        if (previous_error > 0.)
+        {
+            EXPECT_GT(previous_error / error, 1.8);
+            EXPECT_LT(previous_error / error, 2.);
+        }
+        previous_error = error;
+    }
+}
+
+TEST(EqmomConditionalBirthTest, EmptyPredecessorUsesAlgebraicBirthWithoutSampling)
+{
+    const auto schema = make_family({0., 3.5, 8.});
+    auto empty = coordinate_atom(schema, 0., 0.);
+    for (const auto& [stock, threshold, capacity, dissolved, birth] :
+        {std::array{1., 2., 2., 1., 0.}, std::array{2., 2., 2., 2., 0.}, std::array{3., 2., 2., 2., 1.},
+            std::array{5., 2., 2., 3., 2.}, std::array{.5, 0., .5, 0., .5}})
+    {
+        SCOPED_TRACE(stock);
+        empty.species.set_amount(schema.catalog(), 7, Phase::Dissolved, stock);
+        auto events = conditional_film_batch(schema, 1., threshold, 2.5, capacity);
+        events.film->values = [](const EqmomSecondaryPoint&, std::uint32_t)
+        {
+            ADD_FAILURE() << "An empty predecessor has no film samples.";
+            return EqmomFilmValues{};
+        };
+        const auto result = advance_eqmom_population(schema, empty.species, empty.population, events);
+        ASSERT_TRUE(result.accepted()) << result.diagnostic;
+        check_conditional_film_balance(schema, result, dissolved, 0., birth, stock);
+        EXPECT_TRUE(result.replay.front()->predecessor_samples.empty());
+        near_source(result.endpoint->population.number, birth / 4.);
+    }
+}
+
+TEST(EqmomConditionalBirthTest, ContinuousLowerCutAccountsForSurvivingShrinkageAndFullReturns)
+{
+    const auto schema = make_family({1., 2., 8.});
+    auto pre = slab(schema, 1., 2.);
+    for (const auto& [stock, cut, birth] :
+        {std::array{121. / 128., .375, 0.}, std::array{1.625, .25, 11. / 32.}, std::array{273. / 128., .125, .5}})
+    {
+        SCOPED_TRACE(cut);
+        pre.species.set_amount(schema.catalog(), 7, Phase::Dissolved, stock);
+        const auto events = conditional_film_batch(schema, 1., 1.75, 2., .5);
+        const auto result = advance_eqmom_population(schema, pre.species, pre.population, events);
+        ASSERT_TRUE(result.accepted()) << result.diagnostic;
+        // The unit density translates by -cut. The removed band contributes
+        // cut*(1+cut/2) mol; the rest contributes cut*(1-cut) mol.
+        const double retained = 1. - cut;
+        const double returns = cut * (1. + .5 * cut) + cut * retained;
+        check_conditional_film_balance(schema, result, 2. - cut, -returns, birth, stock + 1.5);
+        const auto& record = *result.replay.front();
+        ASSERT_TRUE(record.dissolved_film);
+        EXPECT_TRUE(record.dissolved_film->includes_lower_outlet);
+        const auto moments = result.endpoint->moments.segment(schema, 0);
+        for (std::size_t k = 0; k < moments.size(); ++k)
+            near_source(moments[k], std::pow(retained, k + 1) / (k + 1));
+        near_source(conditional_film_receipts(result).lower_exits.value(), cut);
+        near_source(result.endpoint->population.number, retained + birth / 4.);
+    }
+}
+
+TEST(EqmomConditionalBirthTest, FullyExhaustedPredecessorReturnsItsNativeStockBeforeBirthAudit)
+{
+    const auto schema = make_family({1., 3., 8.});
+    auto pre = dirac(schema, 1.25);
+    pre.species.set_amount(schema.catalog(), 7, Phase::Dissolved, 2.);
+    const auto events = conditional_film_batch(schema, 1., 2., 6., 2.);
+    const auto result = advance_eqmom_population(schema, pre.species, pre.population, events);
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    check_conditional_film_balance(schema, result, 2., -1.25, 1.25, 3.25);
+    ASSERT_TRUE(result.replay.front()->dissolved_film);
+    EXPECT_TRUE(result.replay.front()->dissolved_film->exhausted_original_stock);
+    EXPECT_EQ(result.endpoint->moments.segment(schema, 0)[0], 0.);
+    near_source(conditional_film_receipts(result).lower_exits.value(), 1.);
+    near_source(result.endpoint->population.number, 1.25 / 4.);
+}
+
+TEST(EqmomConditionalBirthTest, AtomicLowerExitThatSkipsTheRootRejectsWithoutPublication)
+{
+    const auto schema = make_family({1., 3., 8.});
+    auto pre = dirac(schema, 2.);
+    pre.species.set_amount(schema.catalog(), 7, Phase::Dissolved, 1.);
+    // The donor exits abruptly at n=2.5. The residual jumps from -.5
+    // to +.5; a debit in [0,.25] cannot make the residual zero at the switch.
+    // At n*=4 the threshold itself is unreachable, but the off branch
+    // must still certify a root across the same atomic jump.
+    for (double threshold : {2.5, 4.})
+    {
+        SCOPED_TRACE(threshold);
+        const auto events = conditional_film_batch(schema, 1., threshold, 3.5, .25);
+        const auto result = advance_eqmom_population(schema, pre.species, pre.population, events);
+        EXPECT_EQ(result.status, Status::IntegrationFailure) << result.diagnostic;
+        EXPECT_FALSE(result.endpoint);
+        EXPECT_TRUE(result.replay.empty());
+    }
+}
+
+TEST(EqmomConditionalBirthTest, OpposingDiscreteFilmTransfersReserveOnlyNetUptakeWithoutAnOutlet)
+{
+    const auto schema = make_family({0., 4., 8.});
+    auto pre = initial(schema, 2., 9., EqmomExpandedMoments{{1., .5, .25, 1., .75, .5625}});
+    pre.species.set_amount(schema.catalog(), 7, Phase::Dissolved, 1.);
+    auto events = batch(schema, 1.);
+    events.film = EqmomImplicitFilm{7, 1.,
+        [](const EqmomSecondaryPoint&, std::uint32_t tag) { return EqmomFilmValues{1., 1., tag == 0 ? 0. : 2.5}; }};
+    events.birth_equilibrium_mol_per_m3 = 1.;
+    events.birth_atoms = {{1. / 5.5, 5.5, EqmomPhaseExchange::Dissolved}};
+    // The first atom takes 1 mol and the other returns 1.5. The original
+    // stock need only fund the .5 mol birth, despite the gross film uptake.
+    eqmom_source_detail::NativeMaterialSteps material;
+    const auto result = eqmom_source_detail::advance_once(
+        schema, pre.species, pre.population, events, {}, nullptr, false, nullptr, &material);
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    check_conditional_film_balance(schema, result, 1., -.5, .5, 10.);
+    ASSERT_TRUE(result.replay.front()->dissolved_film);
+    EXPECT_FALSE(result.replay.front()->dissolved_film->includes_lower_outlet);
+    ASSERT_EQ(material.size(), 1u);
+    const auto& reserved = material.front().dissolved.front().original_debit;
+    near_source(reserved[0] + reserved[1], .5);
+}
+
+TEST(EqmomConditionalBirthTest, SameStageDissolutionCannotFundBirths)
+{
+    const auto schema = make_family({1., 3., 8.});
+    auto pre = dirac(schema, 2.);
+    pre.species.set_amount(schema.catalog(), 7, Phase::Dissolved, .5);
+    // Return 2 mol, pin dissolved stock at 1 mol and request 1.5 mol of
+    // birth. Only .5 mol of original dissolved material can fund births.
+    const auto events = conditional_film_batch(schema, 1., 1., 6., 2.);
+    const auto result = advance_eqmom_population(schema, pre.species, pre.population, events);
+    EXPECT_EQ(result.status, Status::SpeciesDonorOverdraw) << result.diagnostic;
+    ASSERT_TRUE(result.shortfall);
+    EXPECT_EQ(result.shortfall->species, 7u);
+    EXPECT_EQ(result.shortfall->phase, Phase::Dissolved);
+    near_source(result.shortfall->requested, 1.5);
+    near_source(result.shortfall->available, .5);
+    EXPECT_FALSE(result.endpoint);
+    EXPECT_TRUE(result.replay.empty());
+}
+
+TEST(EqmomConditionalBirthTest, AtomicAndCubicKernelsShareTheDutyFromThePhysicalMean)
+{
+    const auto schema = eqmom_test::with_coordinates(make_family({0., 1., 8.}, {2, 1}), std::array{cube, physical},
+        EqmomClosureVersions{.inversion = EqmomInversionVersion::StrictCentered});
+    auto empty = coordinate_atom(schema, 0., 0.);
+    empty.species.set_amount(schema.catalog(), 7, Phase::Dissolved, 3.);
+    constexpr double mean = .25, width = .01;
+    const double physical_mean = cubic_birth_mass(0., mean, width).convert_to<double>();
+    for (const bool targeted : {false, true})
+    {
+        SCOPED_TRACE(targeted);
+        auto events = conditional_film_batch(schema, 1., 2., 0., 0.);
+        events.birth_atoms = {{1., 2., EqmomPhaseExchange::Dissolved}};
+        events.birth_kernels = {targeted ? make_eqmom_beta_birth_for_mean_mass(
+                                               schema, 2., physical_mean, absolute_birth, EqmomPhaseExchange::Dissolved)
+                                         : EqmomBirthKernel{0, {2., mean, 1., width}, EqmomPhaseExchange::Dissolved}};
+        const auto result = advance_eqmom_population(schema, empty.species, empty.population, events);
+        ASSERT_TRUE(result.accepted()) << result.diagnostic;
+        check_conditional_film_balance(schema, result, 2., 0., 1., 3.);
+        const double duty = 1. / (2. + 2. * physical_mean);
+        const auto& endpoint = *result.endpoint;
+        near_source(endpoint.moments.segment(schema, 0)[0], 2. * duty);
+        near_source(endpoint.moments.segment(schema, 1)[0], duty);
+        Sum kernel_count, kernel_moles, atom_count, atom_moles;
+        for (const auto& allocation : result.replay.front()->allocations)
+        {
+            if (allocation.kind != EqmomAllocationKind::Birth)
+                continue;
+            if (allocation.product_mass_kg < 1.)
+            {
+                kernel_count += allocation.count;
+                kernel_moles += allocation.family_mole_change.at(0);
+            }
+            else
+            {
+                atom_count += allocation.count;
+                atom_moles += allocation.family_mole_change.at(0);
+            }
+        }
+        near_source(kernel_count.value(), 2. * duty);
+        near_source(atom_count.value(), duty);
+        near_source(kernel_moles.value(), 2. * duty * physical_mean);
+        near_source(atom_moles.value(), 2. * duty);
+    }
+}
+
+TEST(EqmomConditionalBirthTest, InvalidThresholdBatchesRejectBeforeSampling)
+{
+    const auto schema = make_family({0., 3.5, 8.});
+    const auto pre = dirac(schema, 3.);
+    auto events = conditional_film_batch(schema, 1., 2., 2.5, 2.);
+    events.film->values = [](const EqmomSecondaryPoint&, std::uint32_t)
+    {
+        ADD_FAILURE() << "Invalid conditional batches must reject before sampling.";
+        return EqmomFilmValues{};
+    };
+    auto negative = events, infinite = events, nan = events, dry = events, missing_film = events, mixed = events;
+    negative.birth_equilibrium_mol_per_m3 = -1.;
+    infinite.birth_equilibrium_mol_per_m3 = inf;
+    nan.birth_equilibrium_mol_per_m3 = std::numeric_limits<double>::quiet_NaN();
+    dry.film->liquid_volume_m3 = 0.;
+    missing_film.film.reset();
+    mixed.birth_atoms.push_back({1., 4., EqmomPhaseExchange::BulkGas});
+    for (const auto& invalid : {&negative, &infinite, &nan, &dry, &missing_film, &mixed})
+    {
+        const auto result = advance_eqmom_population(schema, pre.species, pre.population, *invalid);
+        EXPECT_EQ(result.status, Status::InvalidInput) << result.diagnostic;
+        EXPECT_FALSE(result.endpoint);
+        EXPECT_TRUE(result.replay.empty());
+    }
+}
+
+TEST(EqmomConditionalBirthTest, UnreachableThresholdAndZeroCapacityPreserveTheFilmSolve)
+{
+    const auto schema = overlapping_family();
+    const auto pre = coordinate_atom(schema, 1., 15.625);
+    auto events = conditional_film_batch(schema, 1., 64., 65., 0.);
+    auto reference = events;
+    reference.birth_equilibrium_mol_per_m3.reset();
+    reference.birth_atoms.clear();
+    const auto original = advance_eqmom_population(schema, pre.species, pre.population, reference);
+    ASSERT_TRUE(original.accepted()) << original.diagnostic;
+    for (const int scenario : {0, 1, 2})
+    {
+        SCOPED_TRACE(scenario);
+        auto trial = events;
+        if (scenario == 1)
+            trial.birth_atoms.clear();
+        if (scenario == 2)
+        {
+            // Evaluating this switch would overflow the equilibrium stock.
+            trial.birth_equilibrium_mol_per_m3 = std::numeric_limits<double>::max();
+            trial.birth_atoms.front().number_per_s = 1.;
+        }
+        const auto result = advance_eqmom_population(schema, pre.species, pre.population, trial);
+        ASSERT_TRUE(result.accepted()) << result.diagnostic;
+        EXPECT_EQ(result.endpoint->moments, original.endpoint->moments);
+        EXPECT_EQ(result.endpoint->species.amounts, original.endpoint->species.amounts);
+        EXPECT_EQ(result.replay.front()->dissolved_film->grouped_material,
+            original.replay.front()->dissolved_film->grouped_material);
+        EXPECT_EQ(conditional_film_receipts(result).births.value(), 0.);
+    }
+    events.lower_outlet.reset();
+    EXPECT_EQ(advance_eqmom_population(schema, pre.species, pre.population, events).status, Status::InvalidInput);
+}
+
+TEST(EqmomConditionalBirthTest, DisengagedThresholdRetainsUnconditionalBirthAndFilmReceipts)
+{
+    const auto schema = make_family({0., 3.5, 8.});
+    auto pre = dirac(schema, 3.);
+    pre.species.set_amount(schema.catalog(), 7, Phase::Dissolved, 3.);
+    auto legacy = batch(schema, 1.);
+    legacy.lower_outlet = EqmomPhaseExchange::Dissolved;
+    legacy.film = EqmomImplicitFilm{7, 2.,
+        [](const EqmomSecondaryPoint&, std::uint32_t tag) { return EqmomFilmValues{tag == 0 ? 2. : 0., 1., 1.25}; }};
+    legacy.birth_atoms = {{.5, 4., EqmomPhaseExchange::Dissolved}};
+    auto disengaged = conditional_film_batch(schema, 1., 2., 2.5, 2.);
+    disengaged.birth_equilibrium_mol_per_m3.reset();
+
+    const auto original = advance_eqmom_population(schema, pre.species, pre.population, legacy);
+    const auto result = advance_eqmom_population(schema, pre.species, pre.population, disengaged);
+    ASSERT_TRUE(original.accepted()) << original.diagnostic;
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    // The unthresholded BE film reaches 2.75 and the full birth debit then
+    // leaves .75 mol dissolved. Keep both original exchange receipts.
+    check_conditional_film_balance(schema, result, .75, .25, 2., 6.);
+    EXPECT_EQ(result.endpoint->moments.moments, original.endpoint->moments.moments);
+    const auto& actual = result.replay.front()->allocations;
+    const auto& expected = original.replay.front()->allocations;
+    ASSERT_EQ(actual.size(), expected.size());
+    for (std::size_t i = 0; i < actual.size(); ++i)
+    {
+        EXPECT_EQ(actual[i].kind, expected[i].kind);
+        EXPECT_EQ(actual[i].count, expected[i].count);
+        EXPECT_EQ(actual[i].donor_mass_kg, expected[i].donor_mass_kg);
+        EXPECT_EQ(actual[i].product_mass_kg, expected[i].product_mass_kg);
+        EXPECT_EQ(actual[i].family_mole_change, expected[i].family_mole_change);
+    }
+}
+
+// R196 Run 29, Step 10, Picard corrector 1, cell 24048. The schema and trial states
+// come from r196/run.log and diagnostic/{observer-2.log,trials.csv}.
+struct Run29Cell24048
+{
+    static constexpr SpeciesId hydrogen = 2;
+    static constexpr double birth_rate = 349014634545412.3, birth_mass = 2.2762223161236455e-21;
+    static constexpr double bulk_volume = 4.1924145316716176e-07, density = 1512.99499707458;
+    static constexpr double temperature = 332.41114231606144, tension = .07104732727661171;
+    static constexpr double pressure = 101325., henry = 1e-5, molar_mass = .002;
+    // Temperature comes from the recorded liquid mass and volume and the host EOS.
+    // The host nucleation radius correlation at these conditions gives this radius.
+    static constexpr double birth_radius = 7.092517752597063e-08;
+    static constexpr double equilibrium = henry * (pressure + 2 * tension / birth_radius);
+    static constexpr double start = .0223, duration = .0001;
+    static constexpr double leaf_start = .022324609375, leaf_duration = 2.4414062500810463e-08;
+    static constexpr double vacuum_dissolved = 8.823810834894573e-06, leaf_dissolved = 8.82350380632998e-06;
+
+    static EqmomPopulationSchema make_schema()
+    {
+        const auto catalog = std::make_shared<const SpeciesCatalog>(std::vector<SpeciesDefinition>{
+            {1, "solution_water", .018000000000000002, {{"H1", 2.}, {"O16", 1.}}, {Phase::Liquid}},
+            {hydrogen, "solution_hydrogen", molar_mass, {{"H1", 2.}},
+                {Phase::Dissolved, Phase::Dispersed, Phase::Resolved}},
+            {3, "retained_hydrogen_peroxide", .034, {{"H1", 2.}, {"O16", 2.}}, {Phase::Liquid}},
+            {103, "retained_N14", .01400132444687866, {{"N14", 1.}}, {Phase::Liquid}},
+            {104, "retained_O16", .016001513653575612, {{"O16", 1.}}, {Phase::Liquid}},
+            {105, "retained_U235", .2350222317868918, {{"U235", 1.}}, {Phase::Liquid}},
+            {106, "retained_U238", .2380225155969372, {{"U238", 1.}}, {Phase::Liquid}}});
+        return {catalog, catalog->fingerprint(), "eqmom", PhaseBinding{.identity = "eqmom"}, 2.1411969704311708e-21,
+            {{1, 0.}, {hydrogen, 1.}, {3, 0.}, {103, 0.}, {104, 0.}, {105, 0.}, {106, 0.}},
+            {{1.8667888253607224e-22, 4.7804686164174462e-18, EqmomKernelKind::Beta, 1, 4, 0, cube},
+                {2.0859589031446275e-18, 3.9345219113900975e-16, EqmomKernelKind::Beta, 1, 4, 0, cube},
+                {1.9664574287000397e-16, 4.4078864244546934e-14, EqmomKernelKind::Beta, 1, 4, 0, cube},
+                {2.1828076039362972e-14, inf, EqmomKernelKind::ShiftedGamma, 2, 4, 0, cube}},
+            EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::Unbounded,
+            {.inversion = EqmomInversionVersion::StrictCentered, .packing = EqmomPackingVersion::NativeCubicBeta1}};
+    }
+
+    static CellSpeciesState stocks(const EqmomPopulationSchema& schema, double dissolved, double dispersed)
+    {
+        const auto& catalog = schema.catalog();
+        CellSpeciesState result(catalog);
+        result.amounts = {0.01983830902619179, 0., 8.823810834894573e-06, 0.0015803310461700473, 0.0059616815355052,
+            6.766383181714894e-05, 0.0006026212394093908, 0., dissolved, 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0., 0.,
+            0., 0., 0., 0., 0., 0., 0.};
+        result.dispersedPopulations = {{schema.population(), {0., dispersed, 0., 0., 0., 0., 0.}}};
+        return result;
+    }
+
+    static double liquid_volume(const EqmomPopulationSchema& schema, const CellSpeciesState& species)
+    {
+        namespace B64 = SimpleFluid::detail::binary64;
+        const auto& catalog = schema.catalog();
+        B64::Sum liquid_mass;
+        for (const auto& definition : catalog.species())
+        {
+            const auto moles = species.amount(catalog, definition.id, Phase::Liquid) +
+                               species.amount(catalog, definition.id, Phase::Dissolved);
+            liquid_mass.append(B64::product_terms({moles, definition.molarMass}));
+        }
+        return liquid_mass.value() / density;
+    }
+
+    static EqmomFilmValues film(double kg, std::uint32_t)
+    {
+        namespace Physics = BubbleGasPhysics;
+        constexpr double gas_constant = 8.31446261815324, pi = std::numbers::pi;
+        // Winter2022 at the recovered temperature and the host reference viscosity.
+        constexpr double diffusivity = 9.993263492202253e-09, viscosity = .0023873834597070028;
+        const double moles = kg / molar_mass;
+        const double rhs = moles * gas_constant * temperature / (4 * pi / 3);
+        const double upper = std::min(std::cbrt(rhs / pressure), std::sqrt(rhs / (2 * tension)));
+        const auto radius =
+            Physics::solve_bubble_radius(moles, pressure, tension, gas_constant, temperature, .5 * upper, 2 * upper);
+        if (!radius.converged)
+            throw std::runtime_error("Run 29 cell 24048 capillary radius solve failed.");
+        const double r = radius.radius, gas_pressure = pressure + 2 * tension / r;
+        const double gas_density = gas_pressure * molar_mass / (gas_constant * temperature);
+        const auto slip = Physics::celata2007_bubble_rise_velocity(r, density, gas_density, viscosity, tension, 9.81);
+        if (!slip.converged)
+            throw std::runtime_error("Run 29 cell 24048 Celata solve failed.");
+        const auto transfer = Physics::bubble_mass_transfer(
+            BubbleMassTransferMode::FengMichaelidesRigid, diffusivity, r, density, viscosity, slip.velocity);
+        return {transfer.coefficient, 4 * pi * r * r, henry * gas_pressure};
+    }
+
+    static double dissolved(const EqmomPopulationSchema& schema, const CellSpeciesState& species)
+    {
+        return species.amount(schema.catalog(), hydrogen, Phase::Dissolved);
+    }
+
+    static double dispersed(const EqmomPopulationSchema& schema, const CellSpeciesState& species)
+    {
+        return species.amount(schema.catalog(), hydrogen, Phase::Dispersed, schema.population());
+    }
+
+    static EqmomEventBatch events(const EqmomPopulationSchema& schema, const CellSpeciesState& species, double time,
+        double step, bool conditional)
+    {
+        auto result = batch(schema, step);
+        result.step_id = 9;
+        result.start_time_s = time;
+        result.bulk_volume_m3 = bulk_volume;
+        result.lower_outlet = EqmomPhaseExchange::Dissolved;
+        const double volume = liquid_volume(schema, species);
+        result.film = EqmomImplicitFilm{hydrogen, volume, eqmom_source_detail::FrozenMassFilmLaw(film)};
+        if (conditional)
+            result.birth_equilibrium_mol_per_m3 = equilibrium;
+        if (conditional || dissolved(schema, species) > equilibrium * volume)
+            result.birth_kernels.push_back(make_eqmom_beta_birth_for_mean_mass(
+                schema, birth_rate, birth_mass, relative_birth, EqmomPhaseExchange::Dissolved));
+        return result;
+    }
+};
+
+TEST(EqmomOverlapTest, Run29Cell24048Depth12PassesConditionalBirthComparison)
+{
+    using Cell = Run29Cell24048;
+    namespace E = eqmom_source_detail;
+    const auto schema = Cell::make_schema();
+    ASSERT_EQ(schema.fingerprint(), 17337481015724464536ULL);
+
+    // Trial 551's endpoint identifies the trial 564 predecessor. Contract its two
+    // native Beta1 moment blocks to recover the unlogged named-population stock.
+    const EqmomExpandedMoments predecessor{{269274044.8348281, 9173374.767223854, 87630.18573506476,
+        1.6405396192560968e-19, 5.196067793115566e-22, 9.383368251515874e-25, 0., 0., 0., 0., 0., 0., 0., 0.}};
+    const auto initial = Cell::stocks(schema, Cell::leaf_dissolved, 3.0702856458790347e-10);
+    // Trial 564's compact scalars place both omitted slots in the occupied first segment.
+    const EqmomPopulationState state{
+        predecessor.moments.front(), {{9173374.767223854, 5.196067793115566e-22, 0., 0., 0., 0., 1.6405396192560968e-19,
+                                          0., 0., 9.383368251515874e-25, 0., 0.},
+                                         0, 0}};
+    const auto initial_gas = initial.dispersedPopulations.front().amounts;
+    const auto unpacked = eqmom_unpack_moments(schema, state.number, initial_gas, state.shape);
+    near_source(unpacked.moments, predecessor.moments, source_roundoff);
+    ASSERT_TRUE(invert_eqmom_moments(schema, unpacked).valid());
+
+    // The interval is already at depth 12 in the 100 us source tree.
+    const EqmomSubstepControls controls{.relative_tolerance = .02, .absolute_moment_tolerance = 0., .max_halvings = 0};
+    const double midpoint = .02232462158203125;
+    const auto legacy_stages = [&](const CellSpeciesState& species, double start, double step)
+    { return Cell::events(schema, species, start, step, false); };
+    auto legacy_batch = legacy_stages(initial, Cell::leaf_start, Cell::leaf_duration);
+    legacy_batch.substep_id = 564;
+    near_source(legacy_batch.film->liquid_volume_m3, 4.1921473937103245e-07, source_roundoff);
+    ASSERT_TRUE(legacy_batch.birth_kernels.empty());
+    const auto legacy_full = advance_eqmom_population(schema, initial, state, legacy_batch);
+    ASSERT_TRUE(legacy_full.accepted()) << legacy_full.diagnostic;
+    const auto legacy_left_batch = legacy_stages(initial, Cell::leaf_start, midpoint - Cell::leaf_start);
+    ASSERT_TRUE(legacy_left_batch.birth_kernels.empty());
+    const auto legacy_left = advance_eqmom_population(schema, initial, state, legacy_left_batch);
+    ASSERT_TRUE(legacy_left.accepted()) << legacy_left.diagnostic;
+    const auto& legacy_midpoint = legacy_left.endpoint->species;
+    const auto legacy_right_batch = legacy_stages(legacy_midpoint, midpoint, midpoint - Cell::leaf_start);
+    near_source(legacy_right_batch.film->liquid_volume_m3, 4.192147393711912e-07, source_roundoff);
+    near_source(Cell::dissolved(schema, legacy_midpoint), 8.823503926425836e-06, source_roundoff);
+    ASSERT_EQ(legacy_right_batch.birth_kernels.size(), 1u);
+    const auto legacy_right =
+        advance_eqmom_population(schema, legacy_midpoint, legacy_left.endpoint->population, legacy_right_batch);
+    ASSERT_TRUE(legacy_right.accepted()) << legacy_right.diagnostic;
+
+    const double full_m1 = legacy_full.endpoint->moments.moments[1];
+    const double halves_m1 = legacy_right.endpoint->moments.moments[1];
+    const double legacy_error = std::abs(full_m1 - halves_m1) / std::max(full_m1, halves_m1);
+    near_source(full_m1, 9150501.012269635, source_roundoff);
+    near_source(halves_m1, 9344193.587521035, source_roundoff);
+    near_source(legacy_error, .020728656083289266, source_roundoff);
+    EXPECT_GT(legacy_error, controls.relative_tolerance);
+    const auto rejected = E::advance_substepped(schema, initial, state, legacy_batch, controls, legacy_stages);
+    EXPECT_EQ(rejected.status, Status::StepSizeExhausted) << rejected.diagnostic;
+    EXPECT_TRUE(rejected.diagnostic.contains("Segment 0 slot 1")) << rejected.diagnostic;
+    EXPECT_EQ(rejected.attempted_steps, 3u);
+    EXPECT_FALSE(rejected.endpoint);
+    EXPECT_TRUE(rejected.replay.empty());
+    RecordProperty("legacy_m1_relative_error", testing::PrintToString(legacy_error));
+
+    const auto conditional_stages = [&](const CellSpeciesState& species, double start, double step)
+    { return Cell::events(schema, species, start, step, true); };
+    auto conditional = conditional_stages(initial, Cell::leaf_start, Cell::leaf_duration);
+    conditional.substep_id = 564;
+    near_source(conditional.birth_kernels.front().rate.local_mean, .04546678232075716, source_roundoff);
+    near_source(conditional.birth_kernels.front().rate.width, .0004546678232075716, source_roundoff);
+    const auto full = advance_eqmom_population(schema, initial, state, conditional);
+    ASSERT_TRUE(full.accepted()) << full.diagnostic;
+    E::NativeMaterialSteps material;
+    std::array dissolved_starts{Cell::leaf_dissolved, Cell::leaf_dissolved};
+    std::array dispersed_starts{Cell::dispersed(schema, initial), Cell::dispersed(schema, initial)};
+    const auto stages = [&](const CellSpeciesState& species, double start, double step)
+    {
+        if (start == midpoint)
+        {
+            dissolved_starts[1] = Cell::dissolved(schema, species);
+            dispersed_starts[1] = Cell::dispersed(schema, species);
+        }
+        return conditional_stages(species, start, step);
+    };
+    const auto accepted = E::advance_substepped(
+        schema, initial, state, conditional, controls, stages, nullptr, nullptr, false, nullptr, &material);
+    ASSERT_TRUE(accepted.accepted()) << accepted.diagnostic;
+    EXPECT_EQ(accepted.attempted_steps, 3u);
+    EXPECT_EQ(accepted.refinements, 0u);
+    EXPECT_EQ(accepted.crossing_refinements, 0u);
+    ASSERT_EQ(accepted.replay.size(), 2u);
+    ASSERT_EQ(material.size(), 2u);
+    EXPECT_EQ(accepted.replay.front()->predecessor_moments, unpacked);
+    EXPECT_EQ(accepted.replay.front()->successor_moments, accepted.replay.back()->predecessor_moments);
+    EXPECT_EQ(accepted.replay.back()->successor_moments, accepted.endpoint->moments);
+
+    // The production comparison checks every active moment and both gross directions.
+    for (std::size_t k = 0; k < schema.moment_width(0); ++k)
+    {
+        SCOPED_TRACE(k);
+        const double a = full.endpoint->moments.moments[k], b = accepted.endpoint->moments.moments[k];
+        EXPECT_LE(std::abs(a - b), controls.relative_tolerance * std::max(a, b));
+        if (k == 1)
+            RecordProperty("conditional_m1_relative_error", testing::PrintToString(std::abs(a - b) / std::max(a, b)));
+    }
+    EXPECT_TRUE(invert_eqmom_moments(schema, accepted.endpoint->moments).valid());
+    EXPECT_EQ(eqmom_unpack_moments(schema, accepted.endpoint->population.number,
+                  accepted.endpoint->species.dispersedPopulations.front().amounts, accepted.endpoint->population.shape),
+        accepted.endpoint->moments);
+
+    const double final_dissolved = Cell::dissolved(schema, accepted.endpoint->species);
+    const double final_dispersed = Cell::dispersed(schema, accepted.endpoint->species);
+    near_source(final_dissolved + final_dispersed, Cell::leaf_dissolved + dispersed_starts[0], source_roundoff);
+    near_source(Cell::dissolved(schema, full.endpoint->species), Cell::equilibrium * conditional.film->liquid_volume_m3,
+        64 * std::numeric_limits<double>::epsilon());
+
+    E::BoussinesqSourceReceipts receipts;
+    const auto compact = E::advance_substepped(
+        schema, initial, state, conditional, controls, conditional_stages, nullptr, nullptr, false, &receipts);
+    check_compact_receipts(schema, accepted, compact, receipts);
+
+    const auto exact = [](const std::array<double, 2>& parts) -> Rational
+    { return Rational(parts[0]) + Rational(parts[1]); };
+    const auto species_index = schema.catalog().index(Cell::hydrogen);
+    for (std::size_t i = 0; i < material.size(); ++i)
+    {
+        SCOPED_TRACE(i);
+        const auto& replay = *accepted.replay[i];
+        ASSERT_TRUE(replay.dissolved_film && replay.dissolved_film->grouped_material);
+        const auto& film = *replay.dissolved_film->grouped_material;
+        Sum transfers, gross, born;
+        for (const auto& entry : film)
+        {
+            transfers += entry.family_moles;
+            gross += std::abs(entry.family_moles);
+        }
+        for (const auto& allocation : replay.allocations)
+            if (allocation.kind == EqmomAllocationKind::Birth)
+            {
+                const auto birth = allocation.family_mole_change.at(species_index);
+                born += birth;
+                transfers += birth;
+                gross += birth;
+            }
+        EXPECT_LT(film[1].family_moles + film[2].family_moles, 0.);
+        EXPECT_GT(born.value(), 0.);
+        EXPECT_LT(born.value(), Cell::birth_rate * replay.duration_s * Cell::birth_mass / Cell::molar_mass);
+        const auto gas_change = exact(material[i].family.at(species_index).change);
+        const auto dissolved_change = exact(material[i].dissolved.at(species_index).change);
+        EXPECT_EQ(gas_change + dissolved_change, Rational(0));
+        EXPECT_LE(std::abs(gas_change.convert_to<double>() - transfers.value()), birth_roundoff * gross.value());
+        const double next_gas = i == 0 ? dispersed_starts[1] : final_dispersed;
+        const double next_dissolved = i == 0 ? dissolved_starts[1] : final_dissolved;
+        EXPECT_EQ(next_gas, (Rational(dispersed_starts[i]) + gas_change).convert_to<double>());
+        EXPECT_EQ(next_dissolved, (Rational(dissolved_starts[i]) + dissolved_change).convert_to<double>());
+    }
+}
+
+TEST(EqmomOverlapTest, Run29Cell24048VacuumIntervalUsesFewerConditionalBirthTrials)
+{
+    using Cell = Run29Cell24048;
+    namespace E = eqmom_source_detail;
+    const auto schema = Cell::make_schema();
+    ASSERT_EQ(schema.fingerprint(), 17337481015724464536ULL);
+    const auto initial = Cell::stocks(schema, Cell::vacuum_dissolved, 0.);
+    const EqmomPopulationState vacuum{0., {std::vector<double>(schema.extra_scalar_count()), 0, 0}};
+    const EqmomSubstepControls controls{.relative_tolerance = .02, .absolute_moment_tolerance = 0., .max_halvings = 12};
+    const auto conditional_stages = [&](const CellSpeciesState& species, double start, double step)
+    { return Cell::events(schema, species, start, step, true); };
+    const auto conditional = conditional_stages(initial, Cell::start, Cell::duration);
+    near_source(conditional.film->liquid_volume_m3, 4.192147397768878e-07, source_roundoff);
+    const auto full = advance_eqmom_population(schema, initial, vacuum, conditional);
+    ASSERT_TRUE(full.accepted()) << full.diagnostic;
+    const auto expected_birth =
+        (Rational(Cell::vacuum_dissolved) - Rational(Cell::equilibrium) * Rational(conditional.film->liquid_volume_m3))
+            .convert_to<double>();
+    near_source(Cell::dispersed(schema, full.endpoint->species), expected_birth, source_roundoff);
+    near_source(
+        full.endpoint->population.number, expected_birth * Cell::molar_mass / Cell::birth_mass, source_roundoff);
+
+    const auto legacy_stages = [&](const CellSpeciesState& species, double start, double step)
+    { return Cell::events(schema, species, start, step, false); };
+    const auto legacy_batch = legacy_stages(initial, Cell::start, Cell::duration);
+    E::BoussinesqSourceReceipts legacy_receipts;
+    const auto legacy = E::advance_substepped(
+        schema, initial, vacuum, legacy_batch, controls, legacy_stages, nullptr, nullptr, false, &legacy_receipts);
+    EXPECT_EQ(legacy.status, Status::StepSizeExhausted) << legacy.diagnostic;
+    EXPECT_FALSE(legacy.endpoint);
+    EXPECT_EQ(legacy_receipts.substeps, 0u);
+
+    E::BoussinesqSourceReceipts receipts;
+    E::SubstepSchedule schedule;
+    const auto result = E::advance_substepped(
+        schema, initial, vacuum, conditional, controls, conditional_stages, &schedule, nullptr, false, &receipts);
+    const auto depth = schedule.leaves.empty() ? 0 : std::bit_width(std::ranges::max(schedule.leaves)) - 1;
+    RecordProperty("conditional_max_depth", static_cast<int>(depth));
+    EXPECT_LT(depth, controls.max_halvings);
+    RecordProperty("legacy_trials", static_cast<int>(legacy.attempted_steps));
+    RecordProperty("conditional_trials", static_cast<int>(result.attempted_steps));
+    RecordProperty("conditional_substeps", static_cast<int>(receipts.substeps));
+    // The recorded legacy traversal reached 91 successful comparisons (182 halves)
+    // before its last rejection. The enclosing source step published none of them.
+    constexpr std::size_t run29_trials = 567, run29_successful_halves = 182;
+    RecordProperty("run29_legacy_trials", static_cast<int>(run29_trials));
+    RecordProperty("run29_legacy_successful_halves_before_rejection", static_cast<int>(run29_successful_halves));
+
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    EXPECT_GT(receipts.substeps, 0u);
+    EXPECT_EQ(legacy.attempted_steps, run29_trials);
+    EXPECT_LT(2 * receipts.substeps, run29_successful_halves);
+    EXPECT_LT(2 * result.attempted_steps, legacy.attempted_steps);
+    EXPECT_EQ(receipts.reduced_substeps, 0u);
+    EXPECT_TRUE(receipts.dissolved_counterparts);
+    EXPECT_TRUE(invert_eqmom_moments(schema, result.endpoint->moments).valid());
+    near_source(Cell::dissolved(schema, result.endpoint->species) + Cell::dispersed(schema, result.endpoint->species),
+        Cell::vacuum_dissolved, source_roundoff);
+}
+
 } // namespace
 } // namespace SimpleFluid::Reacting
