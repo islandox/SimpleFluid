@@ -3537,6 +3537,61 @@ TEST(EqmomCubicBeta1Test, ConservativePositiveMixingDistinguishesIdenticalRawSec
     EXPECT_THROW((void) build_eqmom_quadrature(schema, recovered, forged), std::invalid_argument);
 }
 
+TEST(EqmomCubicBeta1Test, Run31SubnormalSecondaryWeightsReconstructNativeStocks)
+{
+    // Run 31, Step 10, cell 24528, adaptive node 6144. Isolate the 50 µm segment
+    // with its captured cuts, the passing full trial and the rejected first half.
+    constexpr double lower = 1.9664574287000397e-16, upper = 4.4078864244546934e-14;
+    const auto schema = family({cubic_beta1(lower, upper)}, 1., Lower::ClosedPhysicalMinimum, native_versions);
+    struct Trial
+    {
+        const char* label;
+        std::array<double, 3> moments;
+    };
+    constexpr std::array trials{
+        Trial{"full_step", {3.1011014464201572e-313, 6.2807265197283454e-317, 6.9613849499031638e-321}},
+        Trial{"first_half", {1.5494852718058762e-313, 3.1364255566668179e-317, 3.4831628031807881e-321}}};
+
+    constexpr double quantum = std::numeric_limits<double>::denorm_min();
+    const Rational b(std::cbrt(lower)), a = Rational(std::cbrt(upper)) - b;
+    const Rational curvature_factor = 3 * b + a;
+    for (const auto& [label, moments] : trials)
+    {
+        SCOPED_TRACE(label);
+        const EqmomExpandedMoments expanded{{moments.begin(), moments.end()}};
+        const auto fit = invert_eqmom_moments(schema, expanded);
+        ASSERT_EQ(fit.segments.at(0).status, Status::OneKernel);
+        const auto rule = build_eqmom_quadrature(schema, expanded, fit);
+        ASSERT_EQ(rule.segment(0).size(), 4u);
+
+        // Work in units of denorm_min so the kg contraction remains representable.
+        const std::array target{moments[0] / quantum, moments[1] / quantum, moments[2] / quantum};
+        std::array<double, 3> measured{};
+        Rational measured_kg = 0;
+        for (const auto& point : rule.segment(0))
+        {
+            EXPECT_GT(point.weight, 0.);
+            const double ticks = point.weight / quantum;
+            const Rational x(point.local_coordinate), wx = Rational(ticks) * x;
+            const Rational curvature = wx * x * (3 * b + a * x) / curvature_factor;
+            // Each native packet is rounded to the subnormal lattice as it is stored.
+            measured[0] += ticks;
+            measured[1] += std::nearbyint(wx.convert_to<double>());
+            measured[2] += std::nearbyint(curvature.convert_to<double>());
+            measured_kg += Rational(ticks) * Rational(point.physical_mass_kg);
+        }
+        expect_block(measured, target, 4096 * epsilon);
+        const Rational expected_kg = Rational(lower) * Rational(target[0]) + 3 * b * b * a * Rational(target[1]) +
+                                     a * a * curvature_factor * Rational(target[2]);
+        const auto relative_error =
+            (boost::multiprecision::abs(measured_kg - expected_kg) / expected_kg).convert_to<double>();
+        EXPECT_LE(relative_error, 1e-12);
+        std::ostringstream report;
+        report << std::setprecision(std::numeric_limits<double>::max_digits10) << relative_error;
+        RecordProperty(std::string(label) + "_relative_mass_error", report.str());
+    }
+}
+
 TEST(EqmomCubicBeta1Test, UpwindMixingOfTwoContinuousShiftedBetasPreservesDyadicStocks)
 {
     const auto schema = family({cubic_beta1(1, 8)}, 1, Lower::ClosedPhysicalMinimum, native_versions);
