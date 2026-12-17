@@ -252,6 +252,7 @@ struct Panel
     bool cluster_upper;
     const EndpointRule* endpoint;
     bool cluster_lower = false, cubic_endpoint = false;
+    int density_shift = 0;
 
     [[nodiscard]] double end() const { return endpoint && !cubic_endpoint ? endpoint->length(lo, hi) : 1.; }
 
@@ -300,7 +301,19 @@ struct Panel
             // distance before rounding the abscissa back to the x coordinate.
             const double u =
                 cluster_upper ? std::fma(length, distance_squared * distance, 1 - hi) : std::fma(-length, t, 1 - lo);
+            if (density_shift)
+                return {x,
+                    eqmom_source_detail::lifted_beta_weight(kernel.b, kernel.a, u, length, density_shift) * jacobian};
             return {x, boost::math::ibeta_derivative(kernel.b, kernel.a, u, Binary64{}) * length * jacobian};
+        }
+        if (density_shift)
+        {
+            if (kernel.beta)
+                return {x,
+                    eqmom_source_detail::lifted_beta_weight(kernel.a, kernel.b, x, length, density_shift) * jacobian};
+            const auto density = boost::math::gamma_p_derivative(kernel.a, x / kernel.scale, Binary64{});
+            return {x, eqmom_coordinate_detail::mass_product_ratio(density, length, 1., kernel.scale, density_shift) *
+                           jacobian};
         }
         return {x, kernel.weighted_pdf(x, length) * jacobian};
     }
@@ -407,7 +420,11 @@ Moments evaluate_panel(const Panel& panel, double left, double right, double cou
             {
                 const double t = std::fma(sign * half, gauss_x[i], center);
                 auto node = panel.evaluate(t);
-                node.weight *= (gauss_w[i] * half) * count;
+                if (panel.density_shift && !ratios)
+                    node.weight = eqmom_coordinate_detail::mass_product_ratio(
+                        gauss_w[i] * half, count, node.weight, 1., -panel.density_shift);
+                else
+                    node.weight *= (gauss_w[i] * half) * count;
                 add(node);
             }
         }
@@ -457,14 +474,28 @@ double interval_probability(
     return difference;
 }
 
+// Only interior panels can have a nonzero trailing CDF. Keep the direct
+// Gamma test when its enclosing tail is already subnormal: lifting the
+// Jacobian cannot restore precision in the standardized derivative.
+int narrow_shift(const Kernel& kernel, const Moments& bounds, double count)
+{
+    if (bounds.front() >= 0x1p-900 || (!kernel.beta && below_normal(bounds.front())))
+        return 0;
+    // The five normalized integrals are bounded by one. A large parent
+    // can recover an otherwise invisible higher order, so include its
+    // exponent in the common lift (at most 1023 for a finite count).
+    return std::max(std::numeric_limits<double>::max_exponent / 2, std::ilogb(count));
+}
+
 Moments narrow_probabilities(const Kernel& kernel, double lo, double hi, const MomentRatios& ratios,
-    const Moments& scales, const Moments& bounds, PanelStatistics* stats)
+    const Moments& scales, const Moments& bounds, int shift, PanelStatistics* stats)
 {
     EndpointRules rules;
     Sums sums;
     rules.panels(kernel, lo, hi, kernel.scale, false,
-        [&](const Panel& panel)
+        [&](Panel panel)
         {
+            panel.density_shift = shift;
             const double end = panel.end();
             const auto whole = evaluate_panel(panel, 0, end, 1., nullptr, &ratios, stats);
             const auto left = evaluate_panel(panel, 0, end / 2, 1., nullptr, &ratios, stats);
@@ -475,7 +506,8 @@ Moments narrow_probabilities(const Kernel& kernel, double lo, double hi, const M
                 if (std::abs(whole[k] - split) > 1e-11 * split)
                 {
                     constexpr auto message = "Unresolved EQMOM narrow restriction.";
-                    if (below_normal(whole[k]) && below_normal(split) && below_normal(scales[k] * bounds[k]))
+                    const double minimum = std::scalbn(std::numeric_limits<double>::min(), shift);
+                    if (whole[k] < minimum && split < minimum && below_normal(scales[k] * bounds[k]))
                         throw SubnormalRestrictionFailure(message);
                     throw std::invalid_argument(message);
                 }
@@ -655,19 +687,23 @@ Moments restricted_moments(EqmomKernelKind kind, const EqmomPrimaryComponent& co
                 ratios[k] = std::fma(index, width, mean);
             scales[k + 1] = scales[k] * ratios[k];
         }
+        const int shift = integrate ? narrow_shift(base, bounds, component.weight) : 0;
         if (integrate)
         {
             if (narrow)
                 *narrow = true;
             if (stats)
                 ++stats->narrow_targets;
-            answer = narrow_probabilities(base, lo, hi, ratios, scales, bounds, stats);
+            answer = narrow_probabilities(base, lo, hi, ratios, scales, bounds, shift, stats);
         }
+        const double unit = shift ? std::scalbn(1., shift) : 1.;
         for (std::size_t k = 0; k < answer.size(); ++k)
         {
-            if (!(answer[k] >= 0 && answer[k] <= 1))
+            if (!(answer[k] >= 0 && answer[k] <= unit))
                 throw std::invalid_argument("Invalid EQMOM restricted probability.");
-            answer[k] *= scales[k];
+            // Apply the extensive scale before restoring the final exponent.
+            answer[k] = shift ? eqmom_coordinate_detail::mass_product_ratio(answer[k], scales[k], 1., 1., -shift)
+                              : answer[k] * scales[k];
             if (!std::isfinite(answer[k]))
                 throw std::invalid_argument("Unrepresentable EQMOM restricted moment.");
         }
@@ -1073,6 +1109,7 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
 
         const auto kernel = kernel_parameters(kind, component);
         negligible = negligible_subnormal_tail(component, reference, bounds);
+        const int density_shift = narrow ? narrow_shift(kernel, bounds, component.weight) : 0;
         if (policy == PositiveRulePolicy::KernelAdapted)
         {
             // The stationary decisions in PositiveRuleCache belong only to
@@ -1169,8 +1206,9 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
                 {
                     rules.panels(
                         kernel, left_cut, right_cut, std::max(width, deviation), cluster_upper && i + 1 == cuts.size(),
-                        [&](const Panel& panel)
+                        [&](Panel panel)
                         {
+                            panel.density_shift = density_shift;
                             const double end = panel.end();
                             for (unsigned j = 0; j < subdivisions; ++j)
                             {
@@ -1195,7 +1233,7 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
                 cache->consulted = true;
                 auto previous = std::ranges::find_if(
                     cache->panels, [&](const auto& panel) { return panel.lo == left_cut && panel.hi == right_cut; });
-                if (previous == cache->panels.end() ||
+                if (previous == cache->panels.end() || previous->density_shift != density_shift ||
                     !std::ranges::all_of(previous->decisions,
                         [&](const auto& decision)
                         {
@@ -1205,7 +1243,7 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
                                        coordinate_roundoff);
                         }))
                 {
-                    PositiveRuleCache::Panel panel{left_cut, right_cut, {}, {}};
+                    PositiveRuleCache::Panel panel{left_cut, right_cut, {}, {}, density_shift};
                     integrate_panel(panel.nodes, &panel.decisions);
                     ++cache->revision;
                     if (previous == cache->panels.end())

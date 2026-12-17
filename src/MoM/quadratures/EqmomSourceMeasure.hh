@@ -139,6 +139,7 @@ struct PositiveRuleCache
         double lo, hi;
         std::vector<Decision> decisions;
         std::vector<MeasureNode> nodes;
+        int density_shift = 0;
     };
 
     double support_lo, support_hi;

@@ -550,6 +550,40 @@ bool build_tail(Shape shape, const PanelRequest& request, unsigned order, SmallR
 }
 } // namespace
 
+double lifted_beta_weight(double a, double b, double x, double length, int shift)
+{
+    if (a == 1. && b == 1.)
+        return std::scalbn(length, shift);
+    BinaryScale scale(length);
+    scale.exponent += shift;
+    // Preserve the ordinary derivative when it retains its significand.
+    const double pdf = boost::math::ibeta_derivative(a, b, x, Binary64{});
+    if (std::isnormal(pdf))
+        return scale.weight(pdf, 0.);
+
+    // Half powers recover the density in the subnormal range. Keep the
+    // Jacobian, normalizer and both squares in separate binary units.
+    const double normalizer = boost::math::beta(a, b, Binary64{});
+    if (std::isnormal(normalizer))
+    {
+        const double left = std::pow(x, .5 * (a - 1));
+        const double right = std::exp((.5 * (b - 1)) * std::log1p(-x));
+        if (std::isnormal(left) && std::isnormal(right))
+        {
+            scale.multiply(left);
+            scale.multiply(left);
+            scale.multiply(right);
+            scale.multiply(right);
+            scale.divide(normalizer);
+            return scale.weight(1., 0.);
+        }
+    }
+    // A concentrated kernel can also lose its normalizer. Use the same
+    // resolved anchor and relative log density as the adapted panels.
+    const double log_factor = anchor_density({true, a, b, 1.}, point(x), scale, nullptr);
+    return scale.weight(1., log_factor);
+}
+
 std::optional<PanelPeak> kernel_panel_peak(const PanelRequest& request)
 {
     if (const auto shape = parameters(request))
