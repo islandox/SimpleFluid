@@ -26,6 +26,7 @@ using Binary64 = boost::math::policies::policy<boost::math::policies::promote_do
 using eqmom_source_detail::MeasureNode;
 using eqmom_source_detail::PositiveRuleCache;
 using Moments = std::array<double, 5>;
+using MomentRatios = std::array<double, 4>; // E[X^(k+1)] / E[X^k] on full support.
 using Sums = std::array<detail::CompensatedSum<double>, 5>;
 
 constexpr double deep_tail = 0x1p-850;
@@ -339,7 +340,8 @@ struct PanelNodes
     std::size_t used = 0;
 };
 
-Moments evaluate_panel(const Panel& panel, double left, double right, double count, PanelNodes* nodes)
+Moments evaluate_panel(const Panel& panel, double left, double right, double count, PanelNodes* nodes,
+    const MomentRatios* ratios = nullptr)
 {
     Sums sums;
     const auto add = [&](MeasureNode node)
@@ -350,7 +352,21 @@ Moments evaluate_panel(const Panel& panel, double left, double right, double cou
             throw std::invalid_argument("Unrepresentable EQMOM measure quadrature.");
         if (nodes != nullptr)
             nodes->values[nodes->used++] = node;
-        add_moments(sums, node.local, node.weight);
+        if (!ratios)
+        {
+            add_moments(sums, node.local, node.weight);
+            return;
+        }
+
+        // x^k f(x) / E[X^k] is the density with first shape a+k.
+        // Normalize each power before summing so even a tiny mean has
+        // representable probabilities. All orders share the same f(x).
+        sums[0] += node.weight;
+        for (std::size_t k = 0; k < ratios->size(); ++k)
+        {
+            node.weight = eqmom_coordinate_detail::mass_product_ratio(node.weight, node.local, 1., (*ratios)[k]);
+            sums[k + 1] += node.weight;
+        }
     };
 
     if (panel.endpoint && left == 0)
@@ -406,41 +422,50 @@ struct SubnormalRestrictionFailure : std::invalid_argument
     using std::invalid_argument::invalid_argument;
 };
 
-double interval_probability(const Kernel& kernel, double lo, double hi, double scale, double& leading)
+// Keep the shifted one-sided bounds for omission proofs, even when one
+// ill-conditioned CDF difference sends the entire restriction to quadrature.
+double interval_probability(const Kernel& kernel, double lo, double hi, double& leading, bool& integrate)
 {
     const double lower_hi = kernel.tail(hi, false);
     const double upper_lo = kernel.tail(lo, true);
     leading = std::min(lower_hi, upper_lo);
     const double trailing = lower_hi <= upper_lo ? kernel.tail(lo, false) : kernel.tail(hi, true);
     const double difference = leading - trailing;
-    // Avoid amplifying density roundoff when subtracting two deep normal tails.
-    const double fraction = kernel.beta && leading < deep_tail && std::isnormal(leading) ? 0.5 : 0.01;
+    // A steep, short interval can pass the usual 1% subtraction test
+    // while shape-dependent CDF errors still dominate its mass increment.
+    const bool narrow = hi - lo <= 0.01 * lo;
+    const double fraction = std::isnormal(leading) && (narrow || (kernel.beta && leading < deep_tail)) ? 0.5 : 0.01;
     if (trailing == 0 || difference > fraction * leading)
         return difference;
+    integrate = true;
+    return difference;
+}
 
-    // In a narrow interval, subtraction of nearly equal CDF values loses
-    // relative accuracy even if both CDF evaluations are individually accurate.
+Moments narrow_probabilities(const Kernel& kernel, double lo, double hi, const MomentRatios& ratios,
+    const Moments& scales, const Moments& bounds)
+{
     EndpointRules rules;
-    detail::CompensatedSum<double> integral;
+    Sums sums;
     rules.panels(kernel, lo, hi, kernel.scale, false, [&](const Panel& panel)
     {
         const double end = panel.end();
-        const double whole = evaluate_panel(panel, 0, end, 1, nullptr)[0];
-        const double left = evaluate_panel(panel, 0, end / 2, 1, nullptr)[0];
-        const double right = evaluate_panel(panel, end / 2, end, 1, nullptr)[0];
-        const double split = left + right;
-        if (std::abs(whole - split) > 1e-11 * split)
+        const auto whole = evaluate_panel(panel, 0, end, 1., nullptr, &ratios);
+        const auto left = evaluate_panel(panel, 0, end / 2, 1., nullptr, &ratios);
+        const auto right = evaluate_panel(panel, end / 2, end, 1., nullptr, &ratios);
+        for (std::size_t k = 0; k < sums.size(); ++k)
         {
-            // Neither failed estimate certifies the extensive order. Use
-            // the enclosing probability before subtracting the two tails.
-            constexpr auto message = "Unresolved EQMOM narrow restriction.";
-            if (below_normal(whole) && below_normal(split) && below_normal(scale * leading))
-                throw SubnormalRestrictionFailure(message);
-            throw std::invalid_argument(message);
+            const double split = left[k] + right[k];
+            if (std::abs(whole[k] - split) > 1e-11 * split)
+            {
+                constexpr auto message = "Unresolved EQMOM narrow restriction.";
+                if (below_normal(whole[k]) && below_normal(split) && below_normal(scales[k] * bounds[k]))
+                    throw SubnormalRestrictionFailure(message);
+                throw std::invalid_argument(message);
+            }
+            sums[k] += split;
         }
-        integral += split;
     });
-    return integral.value();
+    return moments(sums);
 }
 
 constexpr unsigned maximum_panel_depth = 24;
@@ -541,11 +566,21 @@ void match_native_moments(std::vector<MeasureNode>& nodes, const Moments& target
     double tilt = 0;
     if (!detail::binary64::close(raw_mass.value() * normalizer, exact.value(), mass_tolerance))
     {
-        // Carry the subtotal correction across the subtraction of two
-        // independently integrated extensive physical masses.
         Sum residual = exact;
-        for (double part : raw_mass.components())
-            detail::binary64::append_product(residual, -normalizer, part);
+        if (scale <= origin && std::ranges::none_of(target, below_normal))
+        {
+            // Subtraction of the midpoint is exact across this span.
+            // Give both measures the same count before comparing their
+            // centered masses, so normalizer roundoff cannot tilt the rule.
+            ScaledMass::product({-origin, target[0]}).append_to(residual, units);
+            ScaledMass::product({-center, scale, target[0]}).append_to(residual, units);
+        }
+        else
+        {
+            // Preserve the extensive subtotal on wide and subnormal panels.
+            for (double part : raw_mass.components())
+                detail::binary64::append_product(residual, -normalizer, part);
+        }
         const double desired = eqmom_coordinate_detail::mass_product_ratio(residual.value(), 1., 1., scale, units);
         tilt = (desired / target[0]) / variance;
     }
@@ -579,34 +614,37 @@ Moments restricted_moments(
 
     try
     {
-        auto kernel = kernel_parameters(kind, component);
-        const double shape = kernel.a;
-        Moments answer{};
-        double scale = component.weight;
+        const auto base = kernel_parameters(kind, component);
+        auto kernel = base;
+        Moments answer{}, scales{};
+        MomentRatios ratios{};
+        bool integrate = false;
+        scales[0] = component.weight;
+        const double mean = component.local_mean, width = component.width;
         for (std::size_t k = 0; k < answer.size(); ++k)
         {
-            const double probability = interval_probability(kernel, lo, hi, scale, bounds[k]);
             const double index = static_cast<double>(k);
-            if (!(probability >= 0 && probability <= 1))
+            kernel.a = base.a + index;
+            answer[k] = interval_probability(kernel, lo, hi, bounds[k], integrate);
+            if (k == ratios.size())
+                break;
+            if (kernel.beta)
+                ratios[k] = k == 0       ? mean
+                            : width <= 1 ? std::fma(index, width, mean) / std::fma(index, width, 1.0)
+                                         : (index + mean / width) / (index + 1 / width);
+            else
+                ratios[k] = std::fma(index, width, mean);
+            scales[k + 1] = scales[k] * ratios[k];
+        }
+        if (integrate)
+            answer = narrow_probabilities(base, lo, hi, ratios, scales, bounds);
+        for (std::size_t k = 0; k < answer.size(); ++k)
+        {
+            if (!(answer[k] >= 0 && answer[k] <= 1))
                 throw std::invalid_argument("Invalid EQMOM restricted probability.");
-            answer[k] = scale * probability;
+            answer[k] *= scales[k];
             if (!std::isfinite(answer[k]))
                 throw std::invalid_argument("Unrepresentable EQMOM restricted moment.");
-            if (k + 1 < answer.size())
-            {
-                const double mean = component.local_mean;
-                const double width = component.width;
-                if (kernel.beta)
-                {
-                    const double ratio = k == 0       ? mean
-                                         : width <= 1 ? std::fma(index, width, mean) / std::fma(index, width, 1.0)
-                                                      : (index + mean / width) / (index + 1 / width);
-                    scale *= ratio;
-                }
-                else
-                    scale *= std::fma(index, width, mean);
-                kernel.a = shape + (index + 1);
-            }
         }
         return answer;
     }
@@ -671,9 +709,9 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
     PositiveRuleCache* cache, bool mapped_at_lower = false, bool mapped_at_upper = false)
 {
     bool negligible = false;
+    Moments bounds{};
     try
     {
-        Moments bounds{};
         auto reference = restricted_moments(kind, component, lo, hi, bounds);
         if (!(reference[0] > 0))
         {
@@ -850,15 +888,6 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
     }
     catch (const SubnormalRestrictionFailure&)
     {
-        // The narrow restriction failed before all five bounds were available.
-        auto kernel = kernel_parameters(kind, component);
-        const double shape = kernel.a;
-        Moments bounds{};
-        for (std::size_t k = 0; k < bounds.size(); ++k)
-        {
-            kernel.a = shape + static_cast<double>(k);
-            bounds[k] = std::min(kernel.tail(hi, false), kernel.tail(lo, true));
-        }
         if (negligible_tail(component, bounds))
             return {};
         throw;
