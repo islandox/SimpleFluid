@@ -2391,17 +2391,30 @@ TEST(EqmomEndpointQuadratureTest, GammaFourthOrderAloneCanPreventTailOmission)
     }
 }
 
-TEST(EqmomEndpointQuadratureTest, Run24Step9Cell24408PreservesParentWhenRestrictedCountUnderflows)
+EqmomPopulationSchema step9_cell24408_schema()
 {
-    const auto schema =
-        eqmom_test::with_coordinates(make_family({1.8667888253607224e-22, 4.7804686164174462e-18}, {1}, {}, 4),
-            std::array{EqmomCoordinateKind::CubeRootPhysicalMass},
-            EqmomClosureVersions{
-                .inversion = EqmomInversionVersion::StrictCentered, .packing = EqmomPackingVersion::NativeCubicBeta1});
+    return eqmom_test::with_coordinates(make_family({1.8667888253607224e-22, 4.7804686164174462e-18}, {1}, {}, 4),
+        std::array{EqmomCoordinateKind::CubeRootPhysicalMass},
+        EqmomClosureVersions{
+            .inversion = EqmomInversionVersion::StrictCentered, .packing = EqmomPackingVersion::NativeCubicBeta1});
+}
+
+TEST(EqmomEndpointQuadratureTest, Run24Step9Cell24408RecoversSubnormalProbabilitiesAndPreservesParent)
+{
+    const auto schema = step9_cell24408_schema();
     const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 0};
     constexpr auto beta = EqmomKernelKind::Beta;
     constexpr EqmomPrimaryComponent component{1139688182.6769905, .035963126085355936, 0., .014558822612985555};
-    constexpr double lo = .99998194150429565, hi = .99998222366829104;
+    // The first three enclosing probabilities are subnormal. Independent
+    // 100-digit complementary Beta integrals give five normal extensive orders.
+    constexpr double start = .99998194150429565, end = .99998222366829104;
+    constexpr std::array expected{2.2677087250268843e-303, 2.2676680397544667e-303, 2.2676273552120063e-303,
+        2.2675866713994842e-303, 2.2675459883168901e-303};
+    near_source(eqmom_restricted_moments(beta, component, start, end), expected, 1e-12);
+    ASSERT_NO_FATAL_FAILURE(check_endpoint_panel(schema, 0, component, start, end, 0, false, 0x1p100));
+
+    // Farther out, the first two probabilities genuinely round to zero.
+    constexpr double lo = .999989, hi = .9999892;
     const auto restricted = eqmom_restricted_moments(beta, component, lo, hi);
     ASSERT_EQ(restricted[0], 0.);
     ASSERT_EQ(restricted[1], 0.);
@@ -2416,6 +2429,90 @@ TEST(EqmomEndpointQuadratureTest, Run24Step9Cell24408PreservesParentWhenRestrict
     eqmom_source_detail::PositiveRuleCache cache{lo, hi, {}};
     EXPECT_TRUE(eqmom_source_detail::cached_positive_rule(beta, component, lo, hi, coordinate, cache).empty());
     EXPECT_TRUE(cache.panels.empty());
+}
+
+TEST(EqmomEndpointQuadratureTest, Run25bStep9Cell24408RetainsAllDeepBetaTailOrders)
+{
+    const auto schema = step9_cell24408_schema();
+    constexpr auto beta = EqmomKernelKind::Beta;
+    constexpr EqmomPrimaryComponent component{6571842685.2867279, .043790732841454315, 0., .0026893875967529276};
+    constexpr double lo = .87499095140305072, hi = .87889691863439601;
+    // Independent complementary Beta integrals at 112 decimal digits on the
+    // exact binary64 inputs, rounded once to double.
+    constexpr std::array restricted{3.4100729189308461e-286, 2.9849856882692732e-286, 2.6128886998737367e-286,
+        2.2871762790262349e-286, 2.0020662098123454e-286};
+    near_source(eqmom_restricted_moments(beta, component, lo, hi), restricted, 1e-12);
+    ASSERT_NO_FATAL_FAILURE(check_endpoint_panel(schema, 0, component, lo, hi));
+
+    constexpr std::array parent{
+        component.weight, 287785807.30745685, 13340441.366510991, 652433.64505514596, 33563.690982841457};
+    near_source(eqmom_restricted_moments(beta, component, 0., 1.), parent, 1e-12);
+    check_endpoint_panel(schema, 0, component, 0., 1.);
+}
+
+TEST(EqmomEndpointQuadratureTest, DeepBetaAndGammaTailsCertifyAtUnitAndLargeCounts)
+{
+    const auto schema = make_family({0., 1., inf});
+    constexpr double gamma_scale = 0x1p-6;
+    struct Case
+    {
+        std::size_t segment;
+        EqmomPrimaryComponent component;
+        double lo, hi;
+        std::array<double, 5> expected;
+    };
+    // The Beta references use complementary Beta integrals. The exponential
+    // Gamma references use the finite upper incomplete Gamma sums for orders 0–4.
+    constexpr std::array<Case, 3> cases{{
+        {0, {1., .043790732841454315, 0., .0026893875967529276}, .8827, .885,
+            {8.7926933152390918e-306, 7.7642011516658756e-306, 6.8560138977554463e-306, 6.0540591265875597e-306,
+                5.3459105177149653e-306}},
+        {1, {1., gamma_scale, 0., gamma_scale}, 702 * gamma_scale, 703 * gamma_scale,
+            {8.4347772750192287e-306, 9.2574055944325398e-305, 1.0160264974896418e-303, 1.1151180523163391e-302,
+                1.2238740560947068e-301}},
+        {1, {0x1p100, gamma_scale, 0., gamma_scale}, 679 * gamma_scale, 680 * gamma_scale,
+            {1.0419485376185681e-265, 1.106122837190587e-264, 1.1742498761099124e-263, 1.2465731310949089e-262,
+                1.323351077058236e-261}},
+    }};
+    for (const auto& [segment, component, lo, hi, expected] : cases)
+    {
+        SCOPED_TRACE(lo);
+        const auto kind = schema.segments()[segment].kernel;
+        near_source(eqmom_restricted_moments(kind, component, lo, hi), expected, 1e-12);
+        ASSERT_NO_FATAL_FAILURE(check_endpoint_panel(schema, segment, component, lo, hi));
+    }
+}
+
+TEST(EqmomEndpointQuadratureTest, FailedDeepGammaRuleCanOmitAllNormalExtensiveOrders)
+{
+    const auto schema = make_family({0., inf});
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 0};
+    constexpr auto gamma = EqmomKernelKind::ShiftedGamma;
+    constexpr EqmomPrimaryComponent component{0x1p100, 1., 0., 1.};
+    constexpr double lo = 735., hi = 736.;
+    // The unweighted density is subnormal throughout this panel. Evaluating
+    // it before applying the count loses precision needed by the rule.
+    ASSERT_EQ(std::fpclassify(std::exp(-lo)), FP_SUBNORMAL);
+    const auto restricted = eqmom_restricted_moments(gamma, component, lo, hi);
+    ASSERT_TRUE(std::ranges::all_of(restricted, [](double order) { return std::isnormal(order); }));
+    EXPECT_TRUE(eqmom_source_detail::positive_rule(gamma, component, lo, hi, coordinate).empty());
+    eqmom_source_detail::PositiveRuleCache cache{lo, hi, {}};
+    EXPECT_TRUE(eqmom_source_detail::cached_positive_rule(gamma, component, lo, hi, coordinate, cache).empty());
+}
+
+TEST(EqmomEndpointQuadratureTest, SubnormalCountCannotOmitASignificantGammaPanel)
+{
+    const auto schema = make_family({0., inf});
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 0};
+    constexpr auto gamma = EqmomKernelKind::ShiftedGamma;
+    constexpr double scale = 0x1p-7, lo = 120 * scale, hi = 121 * scale;
+    constexpr EqmomPrimaryComponent component{0x1p-900, scale, 0., scale};
+    // The order-zero enclosing upper probability exceeds the omission bound.
+    // The extensive count rounds to a single subnormal quantum.
+    ASSERT_GT(std::exp(-lo / scale), 0x1p-200);
+    EXPECT_EQ(eqmom_restricted_moments(gamma, component, lo, hi)[0], std::numeric_limits<double>::denorm_min());
+    EXPECT_THROW(
+        (void) eqmom_source_detail::positive_rule(gamma, component, lo, hi, coordinate), std::invalid_argument);
 }
 
 TEST(EqmomEndpointQuadratureTest, NarrowRestrictionNeedsSubnormalExtensiveOrderAndNegligibleTails)
