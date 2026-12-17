@@ -95,16 +95,18 @@ void add_atom(const EqmomPopulationSchema& schema, std::span<Sum> sums, std::siz
         EqmomSegmentCoordinate{schema, r}, sums.subspan(schema.moment_offset(r), schema.moment_width(r)), y, count);
 }
 
-bool atom_underflows(const EqmomSegmentCoordinate& coordinate, std::size_t width, double y, double count)
+bool retain_film_packet(const EqmomSegmentCoordinate& coordinate, std::size_t width, double y, double count)
 {
-    // At or above unit local coordinate the raw powers cannot underflow.
-    // At zero the native higher slots are zero by construction.
+    if (!std::isnormal(count))
+        return true;
+    // At zero the higher moments vanish by construction. At or above one
+    // the raw powers cannot turn a normal count into a subnormal moment.
     if (!(y > 0 && y < 1))
         return false;
     std::array<Sum, 5> packet{};
     const auto block = std::span{packet}.first(width);
     add_atom_to_block(coordinate, block, y, count);
-    return std::ranges::any_of(block.subspan(1), [](const Sum& slot) { return slot.value() == 0; });
+    return std::ranges::any_of(block.subspan(1), [](const Sum& slot) { return !std::isnormal(slot.value()); });
 }
 
 void add_raw_moments(const EqmomPopulationSchema& schema, MomentSums& sums, std::size_t r, const RawMoments& raw)

@@ -900,6 +900,75 @@ TEST(EqmomThermalReplayTest, OverlapRoutesUseConditionalCrossingMassAtEachJoin)
     EXPECT_THROW((void) evaluate(c, tampered, p0, 0., 0., dissolved), std::invalid_argument);
 }
 
+TEST(EqmomThermalReplayTest, FilmReplaysDonorLabelForSubnormalReceiverCurvature)
+{
+    const Case base;
+    constexpr auto cubic = EqmomCoordinateKind::CubeRootPhysicalMass;
+    const Case c(
+        {base.catalog, base.catalog->fingerprint(), "replay", GasRole{}, 1., {{1, 1.}},
+            {{.125, 1., EqmomKernelKind::Beta, 1, 4, 11, cubic}, {.421875, 8., EqmomKernelKind::Beta, 1, 4, 22, cubic}},
+            EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::FiniteOutletRequired,
+            {.inversion = EqmomInversionVersion::StrictCentered, .packing = EqmomPackingVersion::NativeCubicBeta1}},
+        base.surface);
+    constexpr double count = 0x1p-975;
+    constexpr double before_mass = 125. / 512., after_root = .75 + 0x1p-14;
+    constexpr double after_mass = after_root * after_root * after_root;
+    constexpr double uptake_per_bubble = (after_mass - before_mass) / molecular_weight;
+    constexpr double dissolved = 64. * count;
+    const std::vector<double> native{count * before_mass / molecular_weight};
+    CellSpeciesState species(*c.catalog);
+    species.dispersedPopulations.push_back({c.schema.population(), native});
+    species.set_amount(*c.catalog, 1, SpeciesPhase::Dissolved, dissolved);
+    const EqmomPopulationState original{count, eqmom_initialize_monodisperse(c.schema, count, native)};
+    auto moments = eqmom_unpack_moments(c.schema, count, native, original.shape);
+    auto rule = build_eqmom_quadrature(c.schema, moments, invert_eqmom_moments(c.schema, moments));
+    EqmomEventBatch film;
+    film.family_fingerprint = c.schema.fingerprint();
+    film.duration_s = 1.;
+    film.film = EqmomImplicitFilm{1, count, [](const EqmomSecondaryPoint&, std::uint32_t)
+        { return EqmomFilmValues{1., 1., 64. - 2. * uptake_per_bubble}; }};
+    const auto advance = advance_eqmom_population(c.schema, species, original, film);
+    ASSERT_TRUE(advance.accepted()) << advance.diagnostic;
+    ASSERT_EQ(advance.replay.size(), 1u);
+    const auto& record = *advance.replay.front();
+    ASSERT_EQ(record.allocations.size(), 2u);
+    const auto& route = record.allocations.back();
+    ASSERT_EQ(route.kind, EqmomAllocationKind::FilmDestination);
+    ASSERT_EQ(route.donor_segment, 0u);
+    ASSERT_EQ(route.second_donor_segment, 0u);
+    EXPECT_EQ(route.count, count);
+    near(route.product_mass_kg, after_mass);
+    ASSERT_LT(route.donor_mass_kg, c.schema.segments()[1].lower_mass_kg);
+    ASSERT_GT(route.product_mass_kg, c.schema.segments()[1].lower_mass_kg);
+    ASSERT_LT(route.product_mass_kg, c.schema.segments()[0].upper_mass_kg);
+
+    // The roots of the overlap edges are 3/4 and 1. With a start below the
+    // band, the receiving fraction is the cubic Hermite CDF at the end root.
+    const double z = 4. * (std::cbrt(route.product_mass_kg) - .75);
+    const double crossing_count = count * z * z * (3. - 2. * z);
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate receiver{c.schema, 1};
+    const auto packet =
+        receiver.native_packet(receiver.physical_mass_kg_to_local(route.product_mass_kg), crossing_count);
+    EXPECT_TRUE(std::isnormal(packet[0]));
+    EXPECT_TRUE(std::isnormal(packet[1]));
+    EXPECT_EQ(std::fpclassify(packet[2]), FP_SUBNORMAL);
+
+    const auto& endpoint = *advance.endpoint;
+    Plan plan{{count, native, std::move(moments), std::move(rule)},
+        {endpoint.population.number, dispersed(c, endpoint.species), endpoint.moments, endpoint.quadrature},
+        advance.replay};
+    const auto replay = evaluate(c, plan, p0, 0., 0., dissolved);
+    EXPECT_TRUE(replay.interfaces.empty());
+    EXPECT_FALSE(replay.final.family.segments[1].occupied);
+    near(replay.final.family.total_mass_kg, count * after_mass);
+    near(replay.final.phases[0].moles[0], dissolved - count * uptake_per_bubble);
+
+    auto tampered = std::make_shared<EqmomSubstepReplayRecord>(record);
+    tampered->allocations.back().second_donor_segment = 1;
+    plan.substeps.front() = tampered;
+    EXPECT_THROW((void) evaluate(c, plan, p0, 0., 0., dissolved), std::invalid_argument);
+}
+
 TEST(EqmomThermalReplayTest, NativeBeta1RejectsChangedCurvatureAndGrossJoinReceipts)
 {
     const Case c(eqmom_test::native_overlap_schema(), Case{}.surface);
