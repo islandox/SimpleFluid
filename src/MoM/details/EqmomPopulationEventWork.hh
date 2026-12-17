@@ -106,6 +106,8 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL FilmRules
         unsigned depth, remaining;
         int rounding;
         bool mapped_lower, mapped_upper;
+        eqmom_source_detail::PositiveRulePolicy policy;
+        unsigned rule_version = 2;
 
         bool operator==(const Key&) const = default;
     };
@@ -165,6 +167,8 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL SourceWork
     const EqmomSourceControls& controls;
     const Frozen& pre;
     FilmRules* predecessor_rules = nullptr;
+    eqmom_source_detail::PositiveRulePolicy routed_policy = eqmom_source_detail::PositiveRulePolicy::KernelAdapted;
+    eqmom_source_detail::PanelStatistics* panel_stats = nullptr;
     std::optional<eqmom_source_detail::EqmomOverlap> overlap;
     MomentSums endpoint, consumed, created, expected_pairs, actual_pairs;
     Stocks family, dissolved, bulk;
@@ -208,6 +212,8 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL TrialStorage
     ClosureProof* successor = nullptr;
     FilmCoefficientReuse* film_reuse = nullptr;
     eqmom_source_detail::NativeMaterialStep* material = nullptr;
+    eqmom_source_detail::PositiveRulePolicy routed_policy = eqmom_source_detail::PositiveRulePolicy::KernelAdapted;
+    eqmom_source_detail::PanelStatistics* panel_stats = nullptr;
 };
 
 SIMPLEFLUID_EQUATIONS_LOCAL void require(bool condition, EqmomEventStatus status, const char* message);

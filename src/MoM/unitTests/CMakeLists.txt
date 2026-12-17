@@ -10,6 +10,7 @@ set_source_files_properties(
   testEqmomCapillaryThermodynamics.cc
   EqmomFilmCoefficientReuseTests.cc
   EqmomFilmRuleReuseTests.cc
+  EqmomKernelFilmTests.cc
   EqmomOverlapBalanceTests.cc
   EqmomOverlapCycleTests.cc
   EqmomOverlapScalingTests.cc
@@ -28,11 +29,13 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
     target_sources(${TEST_NAME} PRIVATE
       EqmomFilmCoefficientReuseTests.cc
       EqmomFilmRuleReuseTests.cc
+      EqmomKernelFilmTests.cc
       EqmomOverlapBalanceTests.cc
       EqmomOverlapCycleTests.cc
       EqmomOverlapScalingTests.cc
       ${SIMPLEFLUID_EQMOM_EVENT_SOURCES}
       ../quadratures/EqmomSourceMeasure.cc
+      ../quadratures/details/EqmomKernelPanel.cc
       ../EqmomCharacteristics.cc
       ../EqmomPopulationSchema.cc
       ../quadratures/EqmomBetaReduction.cc
@@ -46,3 +49,16 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
   simplefluid_discover_tests(${TEST_NAME}
     PROPERTIES LABELS "qbmm\\;reacting_gas\\;conservation")
 endforeach()
+
+# Isolate the allocation counter from the population and replay executables.
+add_executable(testEqmomKernelPanels
+  EqmomKernelPanelTests.cc
+  EqmomKernelPanelOracleTests.cc
+  ../quadratures/EqmomSourceMeasure.cc
+  ../quadratures/details/EqmomKernelPanel.cc
+  ../quadratures/details/EqmomSegmentCoordinate.cc)
+set_source_files_properties(EqmomKernelPanelTests.cc EqmomKernelPanelOracleTests.cc
+  PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
+target_link_libraries(testEqmomKernelPanels PRIVATE SimpleFluid::MoM GTest::gtest_main Boost::headers)
+simplefluid_configure_test_executable(testEqmomKernelPanels)
+simplefluid_discover_tests(testEqmomKernelPanels PROPERTIES LABELS "qbmm\;eqmom\;conservation")

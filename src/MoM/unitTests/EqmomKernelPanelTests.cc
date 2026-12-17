@@ -1,0 +1,407 @@
+/** @file EqmomKernelPanelTests.cc
+ * @brief Dispatch, cost, allocation and source-certificate regressions for the opt-in rules.
+ */
+#include "MoM/quadratures/details/EqmomKernelPanel.hh"
+#include "MoM/unitTests/EqmomKernelPanelFixtures.hh"
+#include "MoM/unitTests/EqmomNativeOverlapFixture.hh"
+
+#include <gtest/gtest.h>
+
+#include <algorithm>
+#include <array>
+#include <cmath>
+#include <cstdlib>
+#include <iostream>
+#include <limits>
+#include <new>
+#include <numeric>
+
+namespace
+{
+thread_local bool measuring = false;
+thread_local std::size_t allocations = 0;
+
+void* allocate(std::size_t bytes)
+{
+    if (measuring)
+        ++allocations;
+    if (void* p = std::malloc(bytes ? bytes : 1))
+        return p;
+    throw std::bad_alloc();
+}
+} // namespace
+
+void* operator new(std::size_t size)
+{
+    return allocate(size);
+}
+void* operator new[](std::size_t size)
+{
+    return allocate(size);
+}
+void operator delete(void* p) noexcept
+{
+    std::free(p);
+}
+void operator delete[](void* p) noexcept
+{
+    std::free(p);
+}
+void operator delete(void* p, std::size_t) noexcept
+{
+    std::free(p);
+}
+void operator delete[](void* p, std::size_t) noexcept
+{
+    std::free(p);
+}
+
+namespace SimpleFluid::Reacting::eqmom_source_detail
+{
+namespace
+{
+using eqmom_coordinate_detail::EqmomSegmentCoordinate;
+using enum EqmomKernelKind;
+using enum PositiveRulePolicy;
+constexpr double infinity = std::numeric_limits<double>::infinity();
+constexpr double epsilon = std::numeric_limits<double>::epsilon();
+
+using Case = eqmom_test::KernelPanelCase;
+using eqmom_test::captured;
+
+EqmomPopulationSchema captured_schema()
+{
+    const auto base = eqmom_test::native_overlap_schema();
+    std::vector<EqmomSegmentSpec> specs(base.segments().begin(), base.segments().end());
+    constexpr std::array lower{
+        1.8667888253607224e-22, 2.0859589031446275e-18, 1.9664574287000397e-16, 2.1828076039362972e-14};
+    constexpr std::array upper{4.7804686164174462e-18, 3.9345219113900975e-16, 4.4078864244546934e-14, infinity};
+    for (std::size_t i = 0; i < specs.size(); ++i)
+    {
+        specs[i].lower_mass_kg = lower[i];
+        specs[i].upper_mass_kg = upper[i];
+    }
+    return {std::make_shared<const SpeciesCatalog>(base.catalog()), base.catalog_fingerprint(), base.population(),
+        eqmom_test::NativeOverlapGas{}, base.mass_scale_kg(), {{7, 1.}}, std::move(specs), base.lower_boundary_policy(),
+        base.upper_boundary_policy(), base.closure_versions()};
+}
+
+void check_certificate(const Case& test, const EqmomSegmentCoordinate& coordinate, std::span<const MeasureNode> nodes)
+{
+    const auto target = eqmom_restricted_moments(test.kind, test.component, test.lo, test.hi);
+    ASSERT_FALSE(nodes.empty());
+    std::array<detail::CompensatedSum<double>, 5> raw{};
+    detail::CompensatedSum<double> kg;
+    const int shift = -std::ilogb(target[0]);
+    for (const auto& node : nodes)
+    {
+        ASSERT_GT(node.weight, 0.);
+        ASSERT_GT(node.local, test.lo);
+        ASSERT_LT(node.local, test.hi);
+        ASSERT_EQ(node.mass_kg, coordinate.local_to_physical_mass_kg(node.local));
+        double power = std::scalbn(node.weight, shift);
+        detail::binary64::append_product(kg, power, node.mass_kg);
+        for (auto& sum : raw)
+        {
+            sum += power;
+            power *= node.local;
+        }
+    }
+    auto scaled = target;
+    for (std::size_t k = 0; k < raw.size(); ++k)
+    {
+        scaled[k] = std::scalbn(target[k], shift);
+        ASSERT_GT(scaled[k], 0.);
+        EXPECT_LE(std::abs(raw[k].value() - scaled[k]) / scaled[k], k == 0 ? 16 * epsilon : 32e-12 + 8 * epsilon);
+    }
+    const double expected = coordinate.segment_mass_kg(scaled);
+    EXPECT_LE(std::abs(kg.value() - expected) / expected, 16 * epsilon);
+}
+
+void compare_rules(const Case& test, const EqmomSegmentCoordinate& coordinate)
+{
+    SCOPED_TRACE(test.name);
+    PanelStatistics legacy, adapted;
+    const auto before =
+        positive_rule(test.kind, test.component, test.lo, test.hi, coordinate, 0, false, Legacy, &legacy);
+    const auto after =
+        positive_rule(test.kind, test.component, test.lo, test.hi, coordinate, 0, false, KernelAdapted, &adapted);
+    std::cout << test.name << " nodes=" << before.size() << "->" << after.size()
+              << " density=" << legacy.density_evaluations << "->" << adapted.density_evaluations
+              << " target=" << adapted.target_evaluations << " fallbacks=" << adapted.fallbacks
+              << " tilt=" << adapted.max_relative_tilt << '\n';
+    check_certificate(test, coordinate, before);
+    check_certificate(test, coordinate, after);
+    EXPECT_EQ(adapted.fallbacks, 0u);
+    EXPECT_EQ(after.size(), 4u);
+    EXPECT_EQ(after.size(), adapted.retained_nodes);
+    EXPECT_LT(adapted.density_evaluations, legacy.density_evaluations);
+    EXPECT_EQ(legacy.target_evaluations, adapted.target_evaluations);
+    if (adapted.narrow_targets)
+    {
+        EXPECT_GE(adapted.target_evaluations, 48u);
+        EXPECT_EQ(adapted.orders[4], 3u);
+        EXPECT_EQ(before.size(), 16u);
+    }
+}
+
+TEST(EqmomKernelPanel, CapturedInteriorRestrictionsRetainFiveOrdersAndPhysicalMass)
+{
+    const auto schema = captured_schema();
+    for (const auto& test : captured)
+        compare_rules(test, EqmomSegmentCoordinate{schema, test.segment});
+}
+
+TEST(EqmomKernelPanel, FullAndRestrictedWork)
+{
+    const auto schema = eqmom_test::r196_source_schema();
+    for (const auto& test : {Case{"Beta", Beta, {2., .5, 0., .25}, 0., 1., 0},
+             Case{"Gamma", ShiftedGamma, {1., 1., 0., 1.}, 0., infinity, 1},
+             Case{"Left", Beta, {1., .25, 0., .25}, 0., .25, 0}, Case{"Right", Beta, {1., .75, 0., .25}, .75, 1., 0},
+             Case{"ExponentialTail", ShiftedGamma, {1., 1., 0., 1.}, 8., infinity, 1}})
+        compare_rules(test, EqmomSegmentCoordinate{schema, test.segment});
+}
+
+TEST(EqmomKernelPanel, FixedCapacityConstructionDoesNotAllocate)
+{
+    GaussianScratch scratch;
+    SmallRule rule;
+    constexpr EqmomPrimaryComponent beta{1., .5, 0., .5}, gamma{1., 1., 0., 1.};
+    const std::array requests{PanelRequest{Beta, beta, 0., 1., 0, false, false},
+        PanelRequest{ShiftedGamma, gamma, 0., infinity, 0, false, false},
+        PanelRequest{Beta, beta, .45, .46, 0, false, false}, PanelRequest{Beta, beta, 0., .1, 0, false, false},
+        PanelRequest{Beta, beta, .9, 1., 0, false, false}, PanelRequest{Beta, beta, .4, .41, 0, true, false},
+        PanelRequest{ShiftedGamma, gamma, 8., infinity, 0, false, false},
+        PanelRequest{ShiftedGamma, gamma, 0., .1, 0, false, false}};
+    bool built = true;
+    allocations = 0;
+    measuring = true;
+    for (unsigned order : {4u, 5u, 6u})
+    {
+        built &= small_beta(order, .3, .01, scratch, rule);
+        built &= small_gamma(order, 1., .01, scratch, rule);
+        built &= small_power(order, .25, scratch, rule);
+        built &= small_legendre(order, rule);
+        built &= small_laguerre(order, rule);
+    }
+    built &= small_legendre(8, rule);
+    for (const auto& request : requests)
+        built &= build_kernel_panel(request, choose_kernel_panel(request), scratch, rule) == CandidateStatus::Built;
+    measuring = false;
+    EXPECT_TRUE(built);
+    EXPECT_EQ(allocations, 0u);
+}
+
+TEST(EqmomKernelPanel, OmissionNeedsAllFiveBoundsAndPhysicalSupport)
+{
+    const auto schema = eqmom_test::r196_source_schema();
+    const EqmomSegmentCoordinate gamma{schema, 1};
+    const auto adapted = [&](EqmomPrimaryComponent c, double lo, double hi)
+    { return positive_rule(ShiftedGamma, c, lo, hi, gamma, 0, false, KernelAdapted); };
+    constexpr double scale = 0x1p-15;
+    constexpr EqmomPrimaryComponent tail{0x1p-794, scale, 0., scale};
+    EXPECT_THROW((void) adapted(tail, 153 * scale, 154 * scale), std::invalid_argument);
+    EXPECT_TRUE(adapted(tail, 156 * scale, 157 * scale).empty());
+    EXPECT_TRUE(adapted({1., 1., 0., 1.}, 746., infinity).empty());
+    EXPECT_THROW((void) adapted({0x1p-860, 1., 0., 1.}, 153., infinity), std::invalid_argument);
+    EXPECT_THROW((void) adapted({0x1p-30, 1., 0., 1.}, 0., 0x1p-1001), std::invalid_argument);
+    EXPECT_TRUE(adapted({0x1p100, 1., 0., 1.}, 735., 736.).empty());
+    EXPECT_TRUE(adapted({1., .5, 0., 0.}, 0., .5).empty());
+    ASSERT_EQ(adapted({1., .5, 0., 0.}, .5, 1.).size(), 1u);
+}
+TEST(EqmomKernelPanel, PeakWindowsCoverTheModeAndKeepBothResidualTails)
+{
+    const auto schema = eqmom_test::r196_source_schema();
+    for (const auto& test : {Case{"BetaPeak", Beta, {1., .5, 0., 5e-7}, .1, .9, 0},
+             Case{"GammaPeak", ShiftedGamma, {1., 10., 0., .001}, 2., 12., 1}})
+    {
+        SCOPED_TRACE(test.name);
+        const EqmomSegmentCoordinate coordinate{schema, test.segment};
+        const PanelRequest request{test.kind, test.component, test.lo, test.hi, 0, false, false};
+        const auto window = kernel_panel_peak(request);
+        ASSERT_TRUE(window);
+        EXPECT_EQ(choose_kernel_panel(request).method, PanelMethod::PeakLegendre);
+        EXPECT_EQ(window->lo, std::fma(-6., window->width, window->mode));
+        EXPECT_EQ(window->hi, std::fma(6., window->width, window->mode));
+        PanelStatistics stats;
+        const auto nodes =
+            positive_rule(test.kind, test.component, test.lo, test.hi, coordinate, 0, false, KernelAdapted, &stats);
+        ASSERT_EQ(stats.fallbacks, 0u);
+        EXPECT_GT(stats.orders[8], 1u);
+        ASSERT_FALSE(nodes.empty());
+        EXPECT_EQ(stats.reference_tails, 0u);
+        EXPECT_EQ(stats.methods[static_cast<std::size_t>(PanelMethod::ShoulderJacobi)], 2u);
+        EXPECT_LT(nodes.front().local, std::fma(-8., window->width, window->mode));
+        EXPECT_GT(nodes.back().local, std::fma(8., window->width, window->mode));
+        check_certificate(test, coordinate, nodes);
+        PanelStatistics baseline;
+        const auto legacy =
+            positive_rule(test.kind, test.component, test.lo, test.hi, coordinate, 0, false, Legacy, &baseline);
+        EXPECT_LE(nodes.size(), legacy.size());
+        EXPECT_LE(stats.density_evaluations, baseline.density_evaluations);
+        std::cout << test.name << " nodes=" << legacy.size() << "->" << nodes.size()
+                  << " density=" << baseline.density_evaluations << "->" << stats.density_evaluations
+                  << " GL8=" << stats.orders[8] << " reference tails=" << stats.reference_tails << '\n';
+    }
+}
+
+TEST(EqmomKernelPanel, SplitAndOrderDecisionsAreOnlyProposals)
+{
+    constexpr EqmomPrimaryComponent gamma{1., .5, 0., .125};
+    const PanelRequest before_mode{ShiftedGamma, gamma, .25, infinity, 0, false, false};
+    const auto tail = choose_kernel_panel(before_mode);
+    EXPECT_LE(std::abs(tail.split / (19. * .125) - 1), 2 * epsilon);
+    GaussianScratch scratch;
+    SmallRule rule;
+    EXPECT_EQ(build_kernel_panel(before_mode, tail, scratch, rule), CandidateStatus::Subdivide);
+    EXPECT_EQ(rule.size, 0u);
+    constexpr EqmomPrimaryComponent singular{1., .5, 0., 1.};
+    const PanelRequest near_zero{Beta, singular, 1e-6, .1, 0, false, false};
+    EXPECT_EQ(choose_kernel_panel(near_zero).split, std::sqrt(near_zero.lo) * std::sqrt(near_zero.hi));
+    const PanelRequest near_one{Beta, singular, .9, 1 - 1e-6, 0, false, false};
+    EXPECT_EQ(choose_kernel_panel(near_one).split, 1 - std::sqrt(1 - near_one.lo) * std::sqrt(1 - near_one.hi));
+    const auto schema = eqmom_test::r196_source_schema();
+    const EqmomSegmentCoordinate beta{schema, 0};
+    constexpr Case difficult{"Beta8", Beta, {1., .5, 0., 1. / 16}, .4, .6, 0};
+    PanelStatistics stats;
+    const auto accepted = positive_rule(Beta, difficult.component, .4, .6, beta, 0, false, KernelAdapted, &stats);
+    EXPECT_GT(stats.raw_failures, 0u);
+    EXPECT_GT(stats.subdivisions, 0u);
+    EXPECT_EQ(stats.fallbacks, 0u);
+    check_certificate(difficult, beta, accepted);
+    constexpr EqmomPrimaryComponent uniform{1., .5, 0., .5};
+    PanelStatistics mapped;
+    const auto both = mapped_zero_positive_rule(Beta, uniform, .35, .42, beta, true, true, KernelAdapted, &mapped);
+    EXPECT_GT(mapped.subdivisions, 0u);
+    EXPECT_GE(mapped.methods[static_cast<std::size_t>(PanelMethod::MappedJacobi)], 2u);
+    EXPECT_EQ(mapped.fallbacks, 0u);
+    check_certificate({"Both", Beta, uniform, .35, .42, 0}, beta, both);
+}
+
+TEST(EqmomKernelPanel, AdjacentEndpointsAndInvalidRequestsKeepReferenceSemantics)
+{
+    const auto schema = eqmom_test::r196_source_schema();
+    const EqmomSegmentCoordinate beta{schema, 0};
+    constexpr EqmomPrimaryComponent uniform{1., .5, 0., .5};
+    for (const auto policy : {Legacy, KernelAdapted})
+    {
+        EXPECT_THROW((void) positive_rule(Beta, uniform, std::nextafter(1., 0.), 1., beta, 0, false, policy),
+            std::invalid_argument);
+        EXPECT_THROW((void) positive_rule(Beta, uniform, 0., std::nextafter(0., 1.), beta, 0, false, policy),
+            std::invalid_argument);
+        EXPECT_THROW((void) positive_rule(Beta, uniform, .9, .8, beta, 0, false, policy), std::invalid_argument);
+        EXPECT_THROW((void) positive_rule(Beta, uniform, 0., 1., beta, 9, false, policy), std::invalid_argument);
+    }
+}
+
+TEST(EqmomKernelPanel, ExistingRawPanelCacheCannotSubstituteForAnAdaptedCertificate)
+{
+    const auto schema = eqmom_test::r196_source_schema();
+    const EqmomSegmentCoordinate coordinate{schema, 0};
+    constexpr EqmomPrimaryComponent uniform{1., .5, 0., .5};
+    PositiveRuleCache cache{.25, .375, {}};
+    const auto before = cached_positive_rule(Beta, uniform, .25, .375, coordinate, cache);
+    ASSERT_EQ(before.size(), 16u);
+    const auto revision = cache.revision;
+    const auto small = cached_positive_rule(Beta, uniform, .25, .375, coordinate, cache, KernelAdapted);
+    EXPECT_EQ(small.size(), 4u);
+    EXPECT_EQ(cache.revision, revision);
+    const auto after = cached_positive_rule(Beta, uniform, .25, .375, coordinate, cache);
+    ASSERT_EQ(before.size(), after.size());
+    for (std::size_t i = 0; i < before.size(); ++i)
+    {
+        EXPECT_EQ(before[i].local, after[i].local);
+        EXPECT_EQ(before[i].weight, after[i].weight);
+        EXPECT_EQ(before[i].mass_kg, after[i].mass_kg);
+    }
+}
+TEST(EqmomKernelPanel, ExplicitRefinementChangesTheIntegrationGrid)
+{
+    const auto schema = eqmom_test::r196_source_schema();
+    const EqmomSegmentCoordinate beta{schema, 0};
+    constexpr EqmomPrimaryComponent uniform{1., .5, 0., .5};
+    for (unsigned depth : {0u, 1u, 2u})
+    {
+        const auto nodes = positive_rule(Beta, uniform, 0., 1., beta, depth, false, KernelAdapted);
+        ASSERT_EQ(nodes.size(), 4u << depth);
+        for (std::size_t i = 0; i < nodes.size(); ++i)
+            EXPECT_EQ(std::floor(std::ldexp(nodes[i].local, depth)), static_cast<double>(i / 4));
+    }
+}
+
+TEST(EqmomKernelPanel, Run28PreservesConditionalDensityOnParentAndChildren)
+{
+    const auto& test = captured[1];
+    const auto schema = captured_schema();
+    const EqmomSegmentCoordinate coordinate{schema, test.segment};
+    const double a = test.component.local_mean / test.component.width,
+                 b = (1 - test.component.local_mean) / test.component.width;
+    const double mid = std::midpoint(test.lo, test.hi);
+    for (const auto& [lo, hi] : {std::pair{test.lo, test.hi}, std::pair{test.lo, mid}, std::pair{mid, test.hi}})
+    {
+        const auto nodes = positive_rule(Beta, test.component, lo, hi, coordinate, 0, false, KernelAdapted);
+        ASSERT_EQ(nodes.size(), 4u);
+        for (std::size_t j = 0; j < 2; ++j)
+        {
+            const auto& left = nodes[j];
+            const auto& right = nodes[3 - j];
+            const double dx = right.local - left.local;
+            const double ratio =
+                std::exp((a - 1) * std::log1p(dx / left.local) + (b - 1) * std::log1p(-dx / (1 - left.local)));
+            EXPECT_LE(std::abs((right.weight / left.weight) / ratio - 1), 1e-11);
+        }
+    }
+}
+
+TEST(EqmomKernelPanel, BeforeModeTransitionAndSteepInfiniteTailStayCertified)
+{
+    const auto schema = eqmom_test::r196_source_schema();
+    const EqmomSegmentCoordinate coord{schema, 1};
+    for (const auto& test : {Case{"BeforeMode", ShiftedGamma, {1., .5, 0., .125}, .25, infinity, 1},
+             Case{"SteepTail", ShiftedGamma, {1., 10., 0., 1.}, 1., infinity, 1}})
+    {
+        SCOPED_TRACE(test.name);
+        PanelStatistics stats;
+        const auto nodes =
+            positive_rule(test.kind, test.component, test.lo, test.hi, coord, 0, false, KernelAdapted, &stats);
+        EXPECT_EQ(stats.fallbacks, 0u);
+        EXPECT_GT(stats.subdivisions, 0u);
+        if (test.component.width == 1.)
+            EXPECT_EQ(stats.reference_tails, 1u);
+        else
+            EXPECT_GT(stats.methods[static_cast<std::size_t>(PanelMethod::ShiftedLaguerre)], 0u);
+        check_certificate(test, coord, nodes);
+    }
+}
+TEST(EqmomKernelPanel, ShiftedLaguerreVariationDependsOnTheCandidateOrder)
+{
+    // At A=1.9 and k=1.5, D4 is about 0.89 but D5 exceeds one.
+    const EqmomPrimaryComponent component{1., 1.5, 0., 1.};
+    const PanelRequest request{ShiftedGamma, component, 1.9, infinity, 0, false, false};
+    const auto choice = choose_kernel_panel(request);
+    EXPECT_EQ(choice.method, PanelMethod::ShiftedLaguerre);
+    EXPECT_EQ(choice.order, 4u);
+    SmallRule rule;
+    GaussianScratch scratch;
+    ASSERT_EQ(build_kernel_panel(request, choice, scratch, rule), CandidateStatus::Built);
+    EXPECT_EQ(rule.size, 4u);
+}
+
+TEST(EqmomKernelPanel, AFailedFifthOrderCandidateEscalatesBeforeSubdivision)
+{
+    const auto schema = eqmom_test::r196_source_schema();
+    const EqmomSegmentCoordinate coordinate{schema, 0};
+    constexpr Case test{"U-shaped", Beta, {1., .2 / (.2 + .4), 0., 1. / (.2 + .4)}, .25, .37, 0};
+    PanelStatistics stats;
+    const auto result =
+        positive_rule(test.kind, test.component, test.lo, test.hi, coordinate, 0, false, KernelAdapted, &stats);
+    EXPECT_EQ(stats.orders[5], 1u);
+    EXPECT_EQ(stats.orders[6], 1u);
+    EXPECT_EQ(stats.escalations, 1u);
+    EXPECT_EQ(stats.subdivisions, 0u);
+    EXPECT_EQ(stats.fallbacks, 0u);
+    ASSERT_EQ(result.size(), 6u);
+    check_certificate(test, coordinate, result);
+}
+} // namespace
+} // namespace SimpleFluid::Reacting::eqmom_source_detail

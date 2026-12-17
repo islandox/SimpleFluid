@@ -7,6 +7,8 @@
 #include "utils/export_helper.hh"
 
 #include <array>
+#include <cstddef>
+#include <cstdint>
 #include <vector>
 
 namespace SimpleFluid::Reacting
@@ -28,6 +30,59 @@ class EqmomSegmentCoordinate;
 
 namespace SimpleFluid::Reacting::eqmom_source_detail
 {
+/** Private policy for restricted measures. Only routed film children opt in by default. */
+enum class PositiveRulePolicy : std::uint8_t
+{
+    Legacy,
+    KernelAdapted
+};
+
+enum class PanelMethod : std::uint8_t
+{
+    FullBetaJacobi,
+    LeftJacobi,
+    RightJacobi,
+    Legendre,
+    PeakLegendre,
+    ShoulderJacobi,
+    FullGammaLaguerre,
+    ShiftedLaguerre,
+    MappedJacobi,
+    Reference,
+    Count
+};
+
+enum class FilmPanelDomain : std::uint8_t
+{
+    Full,
+    Left,
+    Right,
+    Interior,
+    Peak,
+    Mapped,
+    InfiniteTail,
+    Count
+};
+
+/** Caller-owned cumulative counters. Methods distinguish full support, endpoint, interior, peak,
+ * mapped and infinite-tail work. Density work includes anchors, smooth remainders, deep-tail
+ * derivatives and narrow target rules. Reference tails are distinct from whole-rule fallbacks.
+ */
+struct PanelStatistics
+{
+    std::array<std::size_t, static_cast<std::size_t>(PanelMethod::Count)> methods{};
+    std::array<std::size_t, 17> orders{};
+    std::array<std::size_t, static_cast<std::size_t>(FilmPanelDomain::Count)> routed_domains{};
+    // Nonempty construction counts exclude cache hits. Film callers also
+    // report the actual rule traffic including reused certificates.
+    std::size_t nonempty_rules = 0, cache_hits = 0, reused_nodes = 0;
+    std::size_t retention_rules = 0, retention_nodes = 0, routed_rules = 0, routed_nodes = 0;
+    std::size_t attempts = 0, subdivisions = 0, escalations = 0, fallbacks = 0, reference_tails = 0;
+    std::size_t density_evaluations = 0, target_evaluations = 0, narrow_targets = 0, retained_nodes = 0;
+    std::size_t raw_failures = 0, matching_failures = 0, candidate_exceptions = 0;
+    double max_relative_tilt = 0.;
+};
+
 struct MeasureNode
 {
     double local;
@@ -58,12 +113,14 @@ struct MeasureNode
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> positive_rule(EqmomKernelKind kernel,
     const EqmomPrimaryComponent& component, double lo, double hi,
     const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, unsigned refinement = 0,
-    bool cluster_upper = false);
+    bool cluster_upper = false, PositiveRulePolicy policy = PositiveRulePolicy::Legacy,
+    PanelStatistics* stats = nullptr);
 
 /** Restricted source rule with cubic clustering at or near preimages of zero physical mass. */
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> mapped_zero_positive_rule(EqmomKernelKind kernel,
     const EqmomPrimaryComponent& component, double lo, double hi,
-    const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, bool at_lower, bool at_upper);
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, bool at_lower, bool at_upper,
+    PositiveRulePolicy policy = PositiveRulePolicy::Legacy, PanelStatistics* stats = nullptr);
 
 /** Workspace for the fixed primary kernel of one continuous film component. */
 struct PositiveRuleCache
@@ -97,5 +154,6 @@ struct PositiveRuleCache
  * the assembled restriction every time. The cache is bound to this kernel. */
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> cached_positive_rule(EqmomKernelKind kernel,
     const EqmomPrimaryComponent& component, double lo, double hi,
-    const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, PositiveRuleCache& cache);
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, PositiveRuleCache& cache,
+    PositiveRulePolicy policy = PositiveRulePolicy::Legacy, PanelStatistics* stats = nullptr);
 } // namespace SimpleFluid::Reacting::eqmom_source_detail
