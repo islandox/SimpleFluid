@@ -52,7 +52,7 @@ void implicit_film_transfers(double dissolved, double volume, const std::vector<
         if (driving_numerator == 0)
             continue;
         const double transfer =
-            product({request.alpha, driving_numerator}, scale, qbmm_reconstruction_tolerance, denominator_value);
+            product({request.alpha, driving_numerator}, 1.0, qbmm_reconstruction_tolerance, denominator_value);
         emit(request, transfer);
     }
 }

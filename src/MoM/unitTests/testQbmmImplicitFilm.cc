@@ -206,6 +206,47 @@ TEST_F(QbmmImplicitFilmTest, StiffNonreferenceFilmRetainsTransferWhenEndpointRou
     }
 }
 
+TEST(QbmmImplicitFilmNormalizationTest, LargeFilmScalePreservesStiffTransfer)
+{
+    struct Request
+    {
+        double alpha;
+        double equilibrium_concentration;
+    };
+    constexpr double alpha = 0x1p1023;
+    // With one request the source's normalization guard is alpha > max / 2.
+    ASSERT_GT(alpha, std::numeric_limits<double>::max() / 2);
+    const std::vector<Request> requests{{alpha, 0}};
+    double transfer = 0;
+    int emissions = 0;
+    R::qbmm_detail::implicit_film_transfers(1.0, 1.0, requests,
+        [&](const Request&, double value)
+        {
+            transfer = value;
+            ++emissions;
+        });
+    ASSERT_EQ(emissions, 1);
+    // alpha / (1 + alpha) rounds to one; dividing once more by the guard's scale would leave 2^-1023.
+    EXPECT_EQ(transfer, 1.0);
+}
+
+TEST(QbmmImplicitFilmNormalizationTest, LargeFilmScaleRejectsSmallDissolvedStock)
+{
+    struct Request
+    {
+        double alpha;
+        double equilibrium_concentration;
+    };
+    constexpr double alpha = 0x1p1023, dissolved = 1e-30;
+    ASSERT_GT(alpha, std::numeric_limits<double>::max() / 2);
+    const std::vector<Request> requests{{alpha, 0}};
+    // TODO: pin the current rejection until the normalized numerator no longer
+    // underflows when it is scaled by alpha. The stiff transfer itself is representable.
+    EXPECT_THROW(
+        (void) R::qbmm_detail::implicit_film_transfers(dissolved, 1.0, requests, [](const Request&, double) {}),
+        std::invalid_argument);
+}
+
 TEST_F(QbmmImplicitFilmTest, StiffCloseEquilibriaRetainTheirConcentrationDifference)
 {
     constexpr double volume = .37, dissolved = .37;
