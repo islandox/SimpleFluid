@@ -725,6 +725,23 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
         if (refinement > 8)
             throw std::invalid_argument("EQMOM measure quadrature refinement exceeds its bound.");
 
+        if (below_normal(reference[0]) && negligible_tail(component, bounds))
+        {
+            // A continuous rule needs two distinct physical masses. Interior
+            // cubic nodes cannot use the segment cuts to supply that span.
+            double lower_kg = coordinate.local_to_physical_mass_kg(lo);
+            double upper_kg = std::isfinite(hi) ? coordinate.local_to_physical_mass_kg(hi) : hi;
+            if (lower_kg == 0 || (coordinate.cubic() && lo == 0))
+                lower_kg = std::nextafter(lower_kg, std::numeric_limits<double>::infinity());
+            if (coordinate.cubic() && kind == EqmomKernelKind::Beta && hi == 1)
+                upper_kg = std::nextafter(upper_kg, 0.);
+            if (!(lower_kg >= 0 && upper_kg > lower_kg) || (std::isfinite(hi) && !std::isfinite(upper_kg)))
+                throw std::invalid_argument("EQMOM continuous source panel has unresolved physical mass bounds.");
+            // Decide before quadrature so rounding of subnormal node weights
+            // cannot retain one negligible panel while omitting another.
+            return {};
+        }
+
         const auto kernel = kernel_parameters(kind, component);
         negligible = negligible_subnormal_tail(component, reference, bounds);
         // Recover even orders that rounded to zero by recomputing the
