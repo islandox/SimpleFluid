@@ -571,14 +571,15 @@ double density(EqmomKernelKind kind, const EqmomPrimaryComponent& component, dou
 
 namespace
 {
+bool below_normal(double order)
+{
+    return order < std::numeric_limits<double>::min();
+}
+
 bool negligible_subnormal_tail(
     Kernel kernel, const EqmomPrimaryComponent& component, const Moments& restricted, double lo, double hi)
 {
-    constexpr double normal_minimum = std::numeric_limits<double>::min();
-    // The restricted count is positive. Any higher order can round to
-    // zero or have a zero tolerance even when that count is normal.
-    if (component.weight < normal_minimum ||
-        !std::ranges::any_of(restricted, [](double order) { return order < normal_minimum; }))
+    if (below_normal(component.weight) || !std::ranges::any_of(restricted, below_normal))
         return false;
 
     // The fraction of each parent moment in the panel is a probability under
@@ -586,7 +587,9 @@ bool negligible_subnormal_tail(
     // probability with one enclosing tail, before multiplying by any extensive
     // moments. All coefficients of the native physical kg functional are
     // nonnegative, so the same relative bound applies to that contraction.
-    constexpr double negligible_fraction = 0x1p-1000;
+    // A binary64 parent spans fewer than 2^53 ulps, so 2^-200 of
+    // its value contributes less than 2^-147 of one ulp.
+    constexpr double negligible_fraction = 0x1p-200;
     const double shape = kernel.a;
     for (std::size_t order = 0; order < restricted.size(); ++order)
     {
@@ -619,19 +622,22 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
     {
         const auto kernel = kernel_parameters(kind, component);
         negligible = negligible_subnormal_tail(kernel, component, reference, lo, hi);
-        // A small mixture fraction can leave a normal count but only a
-        // few quanta in the fourth order. Integrate in binary count units
-        // that keep all five positive orders normal. Use a fresh workspace
-        // since neighboring restrictions can have different exponents.
+        // Recover even orders that rounded to zero by recomputing the
+        // restriction in binary count units, including for eligible tails.
+        // Beta moments cannot exceed the parent count. Leave half the
+        // positive exponent range for intermediate products.
         double count = component.weight;
-        int shift = 0;
-        if (kernel.beta && !negligible && std::isnormal(reference[0]) && std::fpclassify(reference[4]) == FP_SUBNORMAL)
+        const bool mixed_beta =
+            kernel.beta && std::isnormal(reference[0]) && std::ranges::any_of(reference, below_normal);
+        const int shift =
+            mixed_beta ? std::max(0, std::numeric_limits<double>::max_exponent / 2 - std::ilogb(count)) : 0;
+        if (shift)
         {
-            shift = std::min(128, 1023 - std::ilogb(count));
             auto scaled = component;
             scaled.weight = std::scalbn(count, shift);
             count = scaled.weight;
             reference = eqmom_restricted_moments(kind, scaled, lo, hi);
+            // Neighboring restrictions may use different count units.
             cache = nullptr;
         }
         // If a tolerance rounds to zero in this tail, the represented coarse
@@ -741,6 +747,10 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
         if (!converged(raw, reference, reference, tolerance * 8))
             throw PanelRuleFailure("EQMOM positive rule failed restricted-moment reproduction.");
         match_native_moments(nodes, reference, raw, coordinate);
+        // Every order is positive on a continuous Beta interval.
+        // Coincident underflows cannot certify a normal-count rule.
+        if (mixed_beta && reference.back() == 0)
+            throw PanelRuleFailure("EQMOM rescaled fourth moment underflowed.");
         Sums matched;
         Sum mass;
         const int units = shift ? coordinate.contraction_exponent(reference) : 0;
