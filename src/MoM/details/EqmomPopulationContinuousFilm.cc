@@ -780,15 +780,15 @@ private:
             }
             return fine;
         }
-        // The split fractions depend only on the two masses. Use common
-        // binary count units before splitting and forming the kg products.
+        // Lift both rules only when the peak is below one. Scaling down
+        // can round a positive subnormal packet to zero before routing.
         // Keep the original weights for material, replay and publication.
         double peak = 0.;
         for (const auto& node : coarse)
             peak = std::max(peak, node.weight);
         for (const auto& node : fine)
             peak = std::max(peak, node.weight);
-        const int shift = peak > 0 ? -std::ilogb(peak) : 0;
+        const int shift = peak > 0 ? std::max(0, -std::ilogb(peak)) : 0;
         if (same_signature(routed_signature(component, coarse, shift), routed_signature(component, fine, shift),
                 work.controls.integration_relative_tolerance))
             return fine;
