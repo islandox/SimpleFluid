@@ -64,12 +64,13 @@ double local_upper(const EqmomSegmentSpec& segment)
     return segment.kernel == EqmomKernelKind::Beta ? 1 : std::numeric_limits<double>::infinity();
 }
 
-void add_atom(const EqmomPopulationSchema& schema, std::span<Sum> sums, std::size_t r, double y, double count)
+namespace
 {
-    auto block = sums.subspan(schema.moment_offset(r), schema.moment_width(r));
-    if (schema.segment_is_cubic_beta1(r))
+void add_atom_to_block(const EqmomSegmentCoordinate& coordinate, std::span<Sum> block, double y, double count)
+{
+    if (coordinate.cubic_beta1())
     {
-        const auto packet = EqmomSegmentCoordinate{schema, r}.native_packet(y, count);
+        const auto packet = coordinate.native_packet(y, count);
         for (std::size_t k = 0; k < block.size(); ++k)
         {
             require(std::isfinite(packet[k]), IntegrationFailure, "Nonfinite native EQMOM source packet.");
@@ -85,6 +86,25 @@ void add_atom(const EqmomPopulationSchema& schema, std::span<Sum> sums, std::siz
         term.append_to(moment, 0);
         term = term.times(y);
     }
+}
+} // namespace
+
+void add_atom(const EqmomPopulationSchema& schema, std::span<Sum> sums, std::size_t r, double y, double count)
+{
+    add_atom_to_block(
+        EqmomSegmentCoordinate{schema, r}, sums.subspan(schema.moment_offset(r), schema.moment_width(r)), y, count);
+}
+
+bool atom_underflows(const EqmomSegmentCoordinate& coordinate, std::size_t width, double y, double count)
+{
+    // At or above unit local coordinate the raw powers cannot underflow.
+    // At zero the native higher slots are zero by construction.
+    if (!(y > 0 && y < 1))
+        return false;
+    std::array<Sum, 5> packet{};
+    const auto block = std::span{packet}.first(width);
+    add_atom_to_block(coordinate, block, y, count);
+    return std::ranges::any_of(block.subspan(1), [](const Sum& slot) { return slot.value() == 0; });
 }
 
 void add_raw_moments(const EqmomPopulationSchema& schema, MomentSums& sums, std::size_t r, const RawMoments& raw)

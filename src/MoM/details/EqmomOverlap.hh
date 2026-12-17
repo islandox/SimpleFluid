@@ -7,6 +7,12 @@
 #include <optional>
 #include <vector>
 
+namespace SimpleFluid::Reacting::eqmom_event_detail
+{
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL bool atom_underflows(
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, std::size_t width, double y, double count);
+}
+
 namespace SimpleFluid::Reacting::eqmom_source_detail
 {
 /** A positive packet or an exact donor remainder, emitted as positive binary64 packets. */
@@ -256,6 +262,49 @@ public:
             }
         }
         return {current, {OverlapPacketWeight{weight}, {}}};
+    }
+
+    /** Resolve labels at native weight, including the positive parts of an exact remainder.
+     * Only comparison signatures supply a nonzero binary shift.
+     */
+    template<class Emit>
+    void for_each_film_destination(const OverlapRoute& native, std::size_t donor, double before, double after,
+        double weight, Emit&& emit, int shift = 0) const
+    {
+        using eqmom_coordinate_detail::EqmomSegmentCoordinate;
+        const auto& source = d_schema.segments()[donor];
+        if (source.lower_mass_kg < after && after < source.upper_mass_kg)
+        {
+            const auto other = native.first_segment == donor ? 1u : 0u;
+            const auto& transfer = native.weights[other];
+            if (transfer.stock == 0)
+            {
+                emit(donor, std::scalbn(weight, shift));
+                return;
+            }
+            const auto target = native.first_segment + other;
+            const EqmomSegmentCoordinate receiver{d_schema, target};
+            const double y = receiver.physical_mass_kg_to_local(after);
+            const auto retain = [&](double count)
+            { return eqmom_event_detail::atom_underflows(receiver, d_schema.moment_width(target), y, count); };
+            if (transfer.debit != 0)
+            {
+                // A large transfer can include a tiny correction. Retain only the parts that underflow.
+                native.for_each([&](std::size_t r, double count)
+                    { emit(r != donor && retain(count) ? donor : r, std::scalbn(count, shift)); });
+                return;
+            }
+            if (retain(transfer.stock))
+            {
+                emit(donor, std::scalbn(weight, shift));
+                return;
+            }
+        }
+        // Lift before splitting to resolve small but representable gross transfers.
+        if (shift)
+            route(donor, before, after, std::scalbn(weight, shift)).for_each(emit);
+        else
+            native.for_each(emit);
     }
 
     [[nodiscard]] OverlapRoute product(double mass, double weight) const

@@ -688,7 +688,12 @@ private:
             const auto& p = *node.probe;
             const double mass = std::max(0., node.mass);
             const double count = std::scalbn(node.weight, shift);
-            const auto route = work.overlap->route(component.segment, p.mass, mass, count);
+            if (mass == p.mass)
+            {
+                add_atom(work.schema, sums, component.segment, p.local, count);
+                continue;
+            }
+            const auto route = work.overlap->route(component.segment, p.mass, mass, node.weight);
             const auto traffic = [&](std::size_t recipient, double weight)
             {
                 for_each_join(component.segment, recipient,
@@ -699,15 +704,15 @@ private:
                         add_product(sums[offset + 1], weight, work.overlap->crossing_mass_kg(join, p.mass, mass));
                     });
             };
-            route.for_each(
+            work.overlap->for_each_film_destination(
+                route, component.segment, p.mass, mass, node.weight,
                 [&](std::size_t r, double weight)
                 {
-                    const auto local = mass == p.mass
-                                           ? p.local
-                                           : EqmomSegmentCoordinate{work.schema, r}.physical_mass_kg_to_local(mass);
+                    const auto local = EqmomSegmentCoordinate{work.schema, r}.physical_mass_kg_to_local(mass);
                     add_atom(work.schema, sums, r, local, weight);
                     traffic(r, weight);
-                });
+                },
+                shift);
             const auto material = orders + 4 * joins;
             if (route.outlet == OverlapOutlet::Lower)
             {
