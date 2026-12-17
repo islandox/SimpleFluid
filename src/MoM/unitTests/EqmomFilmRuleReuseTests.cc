@@ -1,0 +1,171 @@
+/** @file EqmomFilmRuleReuseTests.cc
+ * @brief Exact predecessor restrictions, scratch isolation and native publication.
+ */
+#include "MoM/details/EqmomPopulationEventWork.hh"
+#include "MoM/unitTests/EqmomNativeOverlapFixture.hh"
+
+#include <gtest/gtest.h>
+
+#include <bit>
+#include <cmath>
+#include <future>
+#include <stdexcept>
+
+namespace SimpleFluid::Reacting
+{
+namespace
+{
+namespace E = eqmom_event_detail;
+
+void compare_film(const EqmomPopulationAdvance& observed, const EqmomPopulationAdvance& reference)
+{
+    ASSERT_TRUE(observed.accepted()) << observed.diagnostic;
+    ASSERT_TRUE(reference.accepted()) << reference.diagnostic;
+    EXPECT_EQ(observed.endpoint->moments.moments, reference.endpoint->moments.moments);
+    EXPECT_EQ(observed.endpoint->species.amounts, reference.endpoint->species.amounts);
+    EXPECT_EQ(observed.endpoint->population.shape.extra_scalars, reference.endpoint->population.shape.extra_scalars);
+    ASSERT_EQ(observed.replay.size(), 1u);
+    ASSERT_EQ(reference.replay.size(), 1u);
+    const auto& a = *observed.replay.front();
+    const auto& b = *reference.replay.front();
+    EXPECT_EQ(a.signed_moment_change.moments, b.signed_moment_change.moments);
+    ASSERT_TRUE(a.dissolved_film && b.dissolved_film);
+    ASSERT_FALSE(a.crossings.empty());
+    ASSERT_FALSE(b.crossings.empty());
+    EXPECT_EQ(a.dissolved_film->grouped_material, b.dissolved_film->grouped_material);
+    EXPECT_EQ(a.crossings.front().scaled_moments, b.crossings.front().scaled_moments);
+    ASSERT_EQ(a.allocations.size(), b.allocations.size());
+    for (std::size_t i = 0; i < a.allocations.size(); ++i)
+    {
+        const auto& x = a.allocations[i];
+        const auto& y = b.allocations[i];
+        EXPECT_EQ(x.kind, y.kind);
+        EXPECT_EQ(x.donor_segment, y.donor_segment);
+        EXPECT_EQ(x.second_donor_segment, y.second_donor_segment);
+        EXPECT_EQ(x.count, y.count);
+        EXPECT_EQ(x.donor_mass_kg, y.donor_mass_kg);
+        EXPECT_EQ(x.product_mass_kg, y.product_mass_kg);
+        EXPECT_EQ(x.family_mole_change, y.family_mole_change);
+    }
+}
+
+TEST(EqmomFilmRuleReuseTest, SharedRestrictionsPreserveFineTrialAcrossRejectionAndConcurrentSolves)
+{
+    const auto schema = eqmom_test::native_overlap_schema();
+    eqmom_test::NativeOverlapInput input(schema);
+    input.beta22(0);
+    // Moving cuts on the first donor must be rebuilt. The stationary donor
+    // supplies identical restrictions at both durations.
+    input.beta22(2);
+    input.pack(1.);
+    const double b = std::cbrt(schema.segments()[0].lower_mass_kg);
+    const double a = std::cbrt(schema.segments()[0].upper_mass_kg) - b;
+    auto law = [=](const EqmomSecondaryPoint& point, std::uint32_t)
+    {
+        if (point.segment_index == 2)
+            return EqmomFilmValues{0., 1., 0.};
+        const double y = b + a * point.local_coordinate, d = a / 32;
+        return EqmomFilmValues{d * (3 * y * y + d * (3 * y + d)) / eqmom_test::hydrogen_kg_per_mol, 1., 0.};
+    };
+    EqmomEventBatch full;
+    full.family_fingerprint = schema.fingerprint();
+    full.duration_s = 1.;
+    full.film = EqmomImplicitFilm{7, 1., law};
+    auto half = full;
+    half.duration_s /= 2;
+    std::optional<E::ClosureStorage> shared;
+    const auto run = [&](const EqmomEventBatch& events, EqmomSourceControls controls = {})
+    {
+        return E::advance_trial(
+            schema, input.species, input.population, events, controls, nullptr, false, {.shared = &shared});
+    };
+    const auto estimator = run(full);
+    ASSERT_TRUE(estimator.accepted()) << estimator.diagnostic;
+    ASSERT_TRUE(shared);
+    const auto& rules = shared->film_rules;
+    ASSERT_FALSE(rules.entries.empty());
+    EXPECT_LE(rules.nodes, E::FilmRules::max_nodes);
+    EXPECT_LE(rules.entries.size(), E::FilmRules::max_entries);
+    for (const auto& entry : rules.entries)
+    {
+        ASSERT_FALSE(entry.nodes.empty());
+        const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, entry.key.segment};
+        for (const auto& node : entry.nodes)
+        {
+            EXPECT_GT(node.weight, 0.);
+            EXPECT_EQ(node.mass_kg, coordinate.local_to_physical_mass_kg(node.local));
+        }
+    }
+
+    const auto fresh = [&] { return advance_eqmom_population(schema, input.species, input.population, half); };
+    const auto reference = fresh();
+    ASSERT_TRUE(reference.accepted()) << reference.diagnostic;
+    EXPECT_NE(estimator.endpoint->moments.moments, reference.endpoint->moments.moments);
+    std::optional<E::ClosureStorage> cold;
+    compare_film(E::advance_trial(schema, input.species, input.population, half, {}, nullptr, false, {.shared = &cold}),
+        reference);
+    ASSERT_TRUE(cold);
+    const auto hits = rules.hits;
+    compare_film(run(half), reference);
+    EXPECT_GT(rules.hits - hits, cold->film_rules.hits);
+
+    auto broken = half;
+    broken.film->values = [law, calls = 0](const EqmomSecondaryPoint& point, std::uint32_t regime) mutable
+    {
+        if (++calls == 80)
+            throw std::invalid_argument("injected film failure");
+        return law(point, regime);
+    };
+    const auto failed = run(broken);
+    EXPECT_EQ(failed.diagnostic, "injected film failure");
+    EXPECT_FALSE(failed.endpoint);
+    EXPECT_TRUE(failed.replay.empty());
+    auto worker = std::async(std::launch::async, fresh);
+    compare_film(run(half), reference);
+    compare_film(worker.get(), reference);
+
+    EqmomSourceControls changed;
+    changed.integration_relative_tolerance = std::nextafter(changed.integration_relative_tolerance, 1.);
+    compare_film(run(half, changed), advance_eqmom_population(schema, input.species, input.population, half, changed));
+    EXPECT_TRUE(std::ranges::any_of(rules.entries, [&](const auto& entry)
+        { return entry.key.tolerance == std::bit_cast<std::uint64_t>(changed.integration_relative_tolerance); }));
+}
+
+TEST(EqmomFilmRuleReuseTest, PositiveRemaindersAppendIndependentlyToBothLedgers)
+{
+    const auto schema = eqmom_test::native_overlap_schema();
+    eqmom_test::NativeOverlapInput input(schema);
+    input.beta22(0);
+    input.pack(1.);
+    const auto inversion = invert_eqmom_moments(schema, input.moments);
+    const auto rule = build_eqmom_quadrature(schema, input.moments, inversion);
+    const auto& moles = input.species.dispersedPopulations.front().amounts;
+    const E::Frozen frozen{moles, input.moments, inversion, rule, schema.scaled_mass(moles), 1.};
+    const EqmomEventBatch batch;
+    const EqmomSourceControls controls;
+    E::SourceWork work(schema, batch, controls, frozen, false, nullptr, {});
+    for (std::size_t k = 0; k < work.endpoint.size(); ++k)
+    {
+        work.endpoint[k] += 1.;
+        work.created[k] += 0x1p-51;
+    }
+    auto endpoint = work.endpoint, created = work.created;
+    for (const auto r : {0u, 3u})
+    {
+        const eqmom_source_detail::OverlapPacketWeight branch{1., 0x1p-60};
+        branch.for_each(
+            [&](double weight)
+            {
+                E::add_atom(schema, endpoint, r, .37, weight);
+                E::add_atom(schema, created, r, .37, weight);
+                work.produce(r, .37, weight);
+            });
+    }
+    for (std::size_t k = 0; k < endpoint.size(); ++k)
+    {
+        EXPECT_EQ(work.endpoint[k].components(), endpoint[k].components());
+        EXPECT_EQ(work.created[k].components(), created[k].components());
+    }
+}
+} // namespace
+} // namespace SimpleFluid::Reacting

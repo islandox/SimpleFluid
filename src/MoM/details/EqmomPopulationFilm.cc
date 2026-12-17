@@ -14,9 +14,9 @@
 namespace SimpleFluid::Reacting::eqmom_event_detail
 {
 using eqmom_coordinate_detail::EqmomSegmentCoordinate;
-using eqmom_source_detail::OverlapOutlet;
 using eqmom_source_detail::film_node_moles;
 using eqmom_source_detail::FilmMaterial;
+using eqmom_source_detail::OverlapOutlet;
 using eqmom_source_detail::scaled_material;
 using EqmomCharacteristicDetail::Terminal;
 using enum EqmomEventStatus;
@@ -66,8 +66,8 @@ FilmInputs check_film_inputs(const SourceWork& work, const CellSpeciesState& ini
         "The EQMOM film species must be allowed in Dissolved.");
     const double available = initial.amount(catalog, law.species, SpeciesPhase::Dissolved);
     const double molar_mass = catalog.species()[species].molarMass;
-    const auto* lower_outlet = work.batch.lower_outlet
-        ? std::get_if<EqmomPhaseExchange>(&*work.batch.lower_outlet) : nullptr;
+    const auto* lower_outlet =
+        work.batch.lower_outlet ? std::get_if<EqmomPhaseExchange>(&*work.batch.lower_outlet) : nullptr;
     const bool complete_dissolution = lower_outlet && *lower_outlet == EqmomPhaseExchange::Dissolved;
     return {species, available, molar_mass, complete_dissolution};
 }
@@ -77,12 +77,13 @@ std::size_t freeze_film_samples(const SourceWork& work, FilmCoefficientReuse* re
     if (work.overlap)
         return 0;
     const auto& law = *work.batch.film;
+    const double duration_per_liquid_volume = work.batch.duration_s / law.liquid_volume_m3;
     std::size_t active = 0;
     for (const auto& point : work.pre.rule.points)
     {
         const auto values = film_values(work, point, reuse);
-        const double alpha = ((work.batch.duration_s / law.liquid_volume_m3) * point.weight) *
-                             values.coefficient_m_per_s * values.transfer_area_m2;
+        const double alpha =
+            (duration_per_liquid_volume * point.weight) * values.coefficient_m_per_s * values.transfer_area_m2;
         require(nonnegative(alpha), IntegrationFailure, "Unrepresentable EQMOM film coefficient.");
         samples.push_back({alpha, values.equilibrium_mol_per_m3});
         active += alpha > 0;
@@ -90,8 +91,8 @@ std::size_t freeze_film_samples(const SourceWork& work, FilmCoefficientReuse* re
     return active;
 }
 
-double recenter_film_samples(const SourceWork& work, const FilmInputs& inputs, const Sum& released,
-    std::span<FilmSample> samples)
+double recenter_film_samples(
+    const SourceWork& work, const FilmInputs& inputs, const Sum& released, std::span<FilmSample> samples)
 {
     const auto& law = *work.batch.film;
     const auto available = inputs.available;
@@ -169,8 +170,8 @@ std::size_t cap_exhausted_samples(
     return capped;
 }
 
-double solve_frozen_film(const SourceWork& work, const FilmInputs& inputs, std::size_t active,
-    std::span<FilmSample> samples)
+double solve_frozen_film(
+    const SourceWork& work, const FilmInputs& inputs, std::size_t active, std::span<FilmSample> samples)
 {
     Sum released;
     // Recenter at each equilibrium with the birth debit still separate from
@@ -289,9 +290,9 @@ FilmAllocations allocate_film_routes(SourceWork& work, const FilmInputs& inputs,
             throw Failure{IntegrationFailure, std::move(diagnostic).str()};
         }
         work.debit(p.segment_index, p.local_coordinate, p.weight);
-        const auto route = work.overlap
-                               ? std::optional{work.overlap->route(p.segment_index, p.physical_mass_kg, mass, p.weight)}
-                               : std::nullopt;
+        const eqmom_source_detail::EqmomMassAbscissa start(p.physical_mass_kg), finish(mass);
+        const auto route =
+            work.overlap ? std::optional{work.overlap->route(p.segment_index, start, finish, p.weight)} : std::nullopt;
         const bool lower_exit = route ? route->outlet == OverlapOutlet::Lower : mass < lower_mass;
         const bool upper_exit = route && route->outlet == OverlapOutlet::Upper;
         if (route && lower_exit && mass > 0)
@@ -335,7 +336,7 @@ FilmAllocations allocate_film_routes(SourceWork& work, const FilmInputs& inputs,
                 for (std::size_t join = std::min(p.segment_index, recipient);
                     join < std::max(p.segment_index, recipient); ++join)
                 {
-                    const double crossing_mass = work.overlap->crossing_mass_kg(join, p.physical_mass_kg, mass);
+                    const double crossing_mass = work.overlap->crossing_mass_kg(join, start, finish);
                     (forward ? work.forward : work.backward)[join] += weight;
                     (forward ? work.forward_kg : work.backward_kg)[join].add({weight, crossing_mass});
                     work.net_kg[join].add({forward ? weight : -weight, crossing_mass});
@@ -351,12 +352,16 @@ FilmAllocations allocate_film_routes(SourceWork& work, const FilmInputs& inputs,
                 work.terminal(Terminal::Upper, mass, p.weight, p.segment_index, false);
             }
             else
-                route->for_each(
-                    [&](std::size_t target, double weight)
+                route->for_each_segment(
+                    [&](std::size_t target, const auto& branch)
                     {
-                        const auto local = EqmomSegmentCoordinate{schema, target}.physical_mass_kg_to_local(mass);
-                        work.produce(target, local, weight);
-                        record_route(target, weight);
+                        const auto y = work.overlap->coordinate(target).physical_mass_kg_to_local(finish);
+                        branch.for_each(
+                            [&](double weight)
+                            {
+                                work.produce(target, y, weight);
+                                record_route(target, weight);
+                            });
                     });
         }
         else if (mass > 0)
@@ -498,12 +503,14 @@ EqmomFilmValues FilmCoefficientReuse::values(
     hash *= 0xff51afd7ed558ccdULL;
     hash ^= hash >> 33;
     auto slot = static_cast<std::size_t>(hash) & mask;
+    // An odd stride visits every slot. Hash-dependent strides shorten probe chains at high occupancy.
+    const auto stride = 1 | (static_cast<std::size_t>(hash >> 32) & mask);
     while (const auto index = table.index[slot])
     {
         const auto& entry = table.entries[index - 1];
         if (entry.mass_bits == bits && entry.regime == regime)
             return entry.values;
-        slot = (slot + 1) & mask;
+        slot = (slot + stride) & mask;
     }
     const auto values = evaluate_film(law, point, regime);
     if (collect_ && table.size < max_entries)

@@ -30,23 +30,23 @@ EqmomPopulationAdvance exhausted_trial(const char* stage, const EqmomPopulationA
     const char* status = "";
     switch (failed.status)
     {
-    case CountDonorOverdraw:
-        status = "CountDonorOverdraw";
-        break;
-    case SpeciesDonorOverdraw:
-        status = "SpeciesDonorOverdraw";
-        break;
-    case IntegrationFailure:
-        status = "IntegrationFailure";
-        break;
-    case UnrepresentableEndpoint:
-        status = "UnrepresentableEndpoint";
-        break;
-    case InconsistentEndpoint:
-        status = "InconsistentEndpoint";
-        break;
-    default:
-        break;
+        case CountDonorOverdraw:
+            status = "CountDonorOverdraw";
+            break;
+        case SpeciesDonorOverdraw:
+            status = "SpeciesDonorOverdraw";
+            break;
+        case IntegrationFailure:
+            status = "IntegrationFailure";
+            break;
+        case UnrepresentableEndpoint:
+            status = "UnrepresentableEndpoint";
+            break;
+        case InconsistentEndpoint:
+            status = "InconsistentEndpoint";
+            break;
+        default:
+            break;
     }
     std::ostringstream message;
     message.precision(std::numeric_limits<double>::max_digits10);
@@ -281,7 +281,7 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
             const auto leaf = schedule->leaves[next_leaf];
             const int leaf_depth = std::bit_width(leaf) - 1;
             require(leaf_depth >= static_cast<int>(depth) && leaf_depth <= static_cast<int>(controls.max_halvings) &&
-                    (leaf >> (leaf_depth - depth)) == node,
+                        (leaf >> (leaf_depth - depth)) == node,
                 InvalidInput, "Invalid EQMOM substep schedule.");
             if (leaf == node)
             {
@@ -290,6 +290,8 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
             }
         }
         EqmomPopulationAdvance full;
+        // The closure owns certified restrictions for full and half1. Drop
+        // both before borrowing the first endpoint for the second half.
         std::optional<ClosureStorage> shared;
         std::optional<FilmCoefficientReuse> film_reuse;
         if (!retain_partition)
@@ -373,9 +375,8 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
         auto first = self(self, stocks, state, left, depth + 1, 2 * node, retain_partition);
         if (!first.accepted())
             return first;
-        auto second =
-            self(self, first.endpoint->species, first.endpoint->population, right, depth + 1, 2 * node + 1,
-                retain_partition);
+        auto second = self(self, first.endpoint->species, first.endpoint->population, right, depth + 1, 2 * node + 1,
+            retain_partition);
         if (!second.accepted())
             return second;
         return join(schema, std::move(first), std::move(second));

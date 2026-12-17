@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cfenv>
 #include <cmath>
 #include <memory_resource>
 #include <numeric>
@@ -82,41 +83,6 @@ struct FilmComponent
     double forward_start = 0., backward_end = 0.;
 };
 
-// A typical active attempt inserts about 350 probe nodes. Bound the pooled
-// storage itself; a larger map keeps its ordinary allocation and lifetime.
-class FilmProbeStorage final : public std::pmr::memory_resource
-{
-    alignas(std::max_align_t) std::array<std::byte, 24 * 1024> buffer;
-    std::size_t used = 0;
-
-    void* do_allocate(std::size_t bytes, std::size_t alignment) override
-    {
-        const auto size = std::max(bytes, std::size_t{1});
-        auto space = buffer.size() - used;
-        void* next = buffer.data() + used;
-        if (std::align(alignment, size, next, space))
-        {
-            used = buffer.size() - space + size;
-            return next;
-        }
-        return std::pmr::new_delete_resource()->allocate(bytes, alignment);
-    }
-
-    void do_deallocate(void* address, std::size_t bytes, std::size_t alignment) override
-    {
-        const std::less<const void*> before;
-        if (before(address, buffer.data()) || !before(address, buffer.data() + buffer.size()))
-            std::pmr::new_delete_resource()->deallocate(address, bytes, alignment);
-    }
-
-    bool do_is_equal(const std::pmr::memory_resource& other) const noexcept override { return this == &other; }
-
-public:
-    FilmProbeStorage() = default;
-    FilmProbeStorage(const FilmProbeStorage&) = delete;
-    FilmProbeStorage& operator=(const FilmProbeStorage&) = delete;
-};
-
 // The canonical predecessor quadrature remains the thermal state anchor.
 // These positive restricted rules are donor atoms for the film allocations only.
 class ContinuousFilm
@@ -126,6 +92,20 @@ class ContinuousFilm
         const FilmProbe* probe;
         double weight, mass;
     };
+    // One buffer per live recursion depth. Descending never invalidates a
+    // parent's coarse span or the breakpoints still being traversed.
+    struct Level
+    {
+        std::vector<RoutedNode> fine;
+        Cuts breaks;
+    };
+    std::vector<Level> levels;
+    std::vector<RoutedNode> routed;
+    MomentSums signature_sums;
+    std::vector<double> coarse_values, fine_values;
+    std::vector<FilmProbe> brackets_scratch;
+    std::vector<double> masses_scratch, drives_scratch;
+
     struct Partition
     {
         Cuts cuts;
@@ -145,6 +125,7 @@ public:
         if (work.overlap)
         {
             allow_acceleration = false;
+            levels.resize(work.controls.max_panel_refinements);
             const auto segments = work.schema.segments();
             const auto add_edge = [&](double kg)
             {
@@ -217,7 +198,7 @@ public:
                 continue;
             Cuts cuts;
             const auto mass_at = [&](const FilmProbe& p) { return endpoint(p, dissolved); };
-            const auto masses = probe_values(component, mass_at);
+            const auto masses = probe_values(component, mass_at, masses_scratch);
             if (allow_acceleration && std::ranges::is_sorted(masses))
             {
                 try
@@ -321,6 +302,7 @@ public:
 private:
     SourceWork& work;
     const EqmomImplicitFilm& law;
+    const double duration_per_volume = work.batch.duration_s / law.liquid_volume_m3;
     FilmCoefficientReuse* coefficient_reuse;
     BirthBudget* budget;
     bool incremental;
@@ -328,11 +310,17 @@ private:
     std::size_t species;
     bool allow_acceleration = true;
     Cuts edges;
+    FilmRules local_rules;
+    FilmRules& rules = work.predecessor_rules ? *work.predecessor_rules : local_rules;
+    const std::size_t solve_id = ++rules.solves;
+    std::vector<Measure> transient_rule;
     std::vector<FilmComponent> components;
     std::vector<std::pair<const EqmomSecondaryPoint*, FilmProbe>> atoms;
     // Probes live through both root methods. A map rehash preserves references to
     // them, and the attempt releases all node storage together after the solve.
-    FilmProbeStorage probe_storage;
+    alignas(std::max_align_t) std::array<std::byte, 24 * 1024> probe_buffer;
+    std::pmr::monotonic_buffer_resource probe_storage{
+        probe_buffer.data(), probe_buffer.size(), std::pmr::new_delete_resource()};
     mutable std::vector<std::pmr::unordered_map<double, FilmProbe>> rates;
 
     bool converged(double residual, double dissolved) const
@@ -376,8 +364,8 @@ private:
             else
                 hi = dissolved;
             const double secant = iteration && residual != last_residual
-                ? dissolved - residual * ((dissolved - last) / (residual - last_residual))
-                : dissolved - residual / slope;
+                                      ? dissolved - residual * ((dissolved - last) / (residual - last_residual))
+                                      : dissolved - residual / slope;
             last = dissolved;
             last_residual = residual;
             if (std::nextafter(lo, hi) >= hi)
@@ -417,13 +405,14 @@ private:
         return {0., 1.};
     }
 
-    const FilmProbe& probe(const FilmComponent& component, double local) const
+    const FilmProbe& probe(const FilmComponent& component, double local, double matched_kg = 0.) const
     {
         auto& values_at = rates[component.probe_index];
         if (const auto found = values_at.find(local); found != values_at.end())
             return found->second;
-        const auto coordinate = EqmomSegmentCoordinate{work.schema, component.segment};
-        const double mass = coordinate.local_to_physical_mass_kg(local);
+        const auto coordinate = work.overlap ? work.overlap->coordinate(component.segment)
+                                             : EqmomSegmentCoordinate{work.schema, component.segment};
+        const double mass = matched_kg > 0 ? matched_kg : coordinate.local_to_physical_mass_kg(local);
         require(nonnegative(mass), IntegrationFailure, "EQMOM continuous film has an unresolved physical abscissa.");
         // A probe at the excluded zero endpoint uses the first positive kg for the law.
         const double law_mass = mass == 0 ? std::numeric_limits<double>::denorm_min() : mass;
@@ -437,8 +426,7 @@ private:
     FilmProbe freeze_probe(const EqmomSecondaryPoint& point) const
     {
         const auto values = film_values(work, point, coefficient_reuse);
-        const double alpha = (work.batch.duration_s / law.liquid_volume_m3) * values.coefficient_m_per_s *
-                             values.transfer_area_m2;
+        const double alpha = duration_per_volume * values.coefficient_m_per_s * values.transfer_area_m2;
         require(nonnegative(alpha), IntegrationFailure, "Unrepresentable EQMOM continuous film coefficient.");
         FilmProbe probe{point.local_coordinate, point.physical_mass_kg, alpha, values.equilibrium_mol_per_m3, {}};
         if (incremental && alpha > 0)
@@ -483,9 +471,10 @@ private:
     }
 
     template<class ValueAt>
-    static std::vector<double> probe_values(const FilmComponent& component, ValueAt value_at)
+    static std::span<const double> probe_values(
+        const FilmComponent& component, ValueAt value_at, std::vector<double>& values)
     {
-        std::vector<double> values;
+        values.clear();
         values.reserve(component.probes.size());
         for (const auto& point : component.probes)
             values.push_back(value_at(point));
@@ -624,11 +613,12 @@ private:
             auto& [cuts, has_lower_cut, coarse] = partitions[i];
             const auto& rule = component.positive_rules;
             const auto& spec = segments[component.segment];
-            coarse.clear();
+            coarse.resize(cuts.size() - 1);
             for (std::size_t j = 1; j < cuts.size(); ++j)
             {
                 const double lo = cuts[j - 1], hi = cuts[j];
-                auto& panel = coarse.emplace_back();
+                auto& panel = coarse[j - 1];
+                panel.clear();
                 // Preserve the represented Beta2 rule for in-support motion.
                 // A separated exit still needs its own positive-rule certificate.
                 if (hi <= rule.support_lo || lo >= rule.support_hi)
@@ -637,7 +627,7 @@ private:
                     if (spec.lower_mass_kg < mass && mass < spec.upper_mass_kg)
                         continue;
                 }
-                panel = routed_nodes(component, lo, hi, dissolved, work.controls.max_panel_refinements);
+                append_routed_nodes(component, lo, hi, dissolved, work.controls.max_panel_refinements, panel);
                 for (const auto& node : panel)
                     accumulate(component.segment, *node.probe, node.mass, node.weight, false);
             }
@@ -665,7 +655,7 @@ private:
         for (std::size_t i = 0; i < components.size(); ++i)
         {
             auto& component = components[i];
-            const auto masses = probe_values(component, mass_at);
+            const auto masses = probe_values(component, mass_at, masses_scratch);
             if (accelerated && !std::ranges::is_sorted(masses))
                 return false;
             auto& cuts = partitions[i].cuts;
@@ -716,7 +706,7 @@ private:
                 }
             if (min_drive < 0 && max_drive > 0)
             {
-                const auto drives = probe_values(component, drive_at);
+                const auto drives = probe_values(component, drive_at, drives_scratch);
                 const auto mass_partitions = cuts.size();
                 if (!preimages(component, drives, drive_at, 0., cuts, accelerated))
                 {
@@ -731,18 +721,66 @@ private:
         return true;
     }
 
-    std::vector<Measure> restricted_rule(FilmComponent& component, double lo, double hi, unsigned retries,
-        bool at_zero_lower = false, bool at_zero_upper = false) const
+    std::span<const Measure> restricted_rule(FilmComponent& component, double lo, double hi, unsigned retries,
+        bool at_zero_lower = false, bool at_zero_upper = false)
     {
         const auto kind = work.schema.segments()[component.segment].kernel;
-        const auto coordinate = EqmomSegmentCoordinate{work.schema, component.segment};
+        const auto coordinate = work.overlap ? work.overlap->coordinate(component.segment)
+                                             : EqmomSegmentCoordinate{work.schema, component.segment};
+        auto& raw = component.positive_rules;
+        const auto bits = [](double value) { return std::bit_cast<std::uint64_t>(value); };
+        // All arithmetic is binary64 on this lane, with the same worker FP controls.
+        const FilmRules::Key key{&work.schema, component.component, component.segment, bits(lo), bits(hi),
+            bits(component.positive_rules.support_lo), bits(component.positive_rules.support_hi),
+            bits(work.controls.integration_relative_tolerance), bits(work.controls.minimum_overlap_transfer_mass_kg),
+            work.controls.max_panel_refinements, retries, std::fegetround(), at_zero_lower, at_zero_upper};
+        // Only a rule independent of the mutable raw-panel cache may
+        // cross trials. Otherwise require the same solve and panel history.
+        if (const auto found = std::ranges::find_if(rules.entries,
+                [&](const auto& entry)
+                {
+                    return entry.key == key &&
+                           (!entry.solve || (entry.solve == solve_id && entry.revision == raw.revision));
+                });
+            found != rules.entries.end())
+        {
+            ++rules.hits;
+            return found->nodes;
+        }
         try
         {
+            raw.consulted = false;
+            const auto revision = raw.revision;
             if (at_zero_lower || at_zero_upper)
-                return eqmom_source_detail::mapped_zero_positive_rule(
+                transient_rule = eqmom_source_detail::mapped_zero_positive_rule(
                     kind, *component.component, lo, hi, coordinate, at_zero_lower, at_zero_upper);
-            return eqmom_source_detail::cached_positive_rule(
-                kind, *component.component, lo, hi, coordinate, component.positive_rules);
+            else
+                transient_rule = eqmom_source_detail::cached_positive_rule(
+                    kind, *component.component, lo, hi, coordinate, component.positive_rules);
+            // Omission, failed parents and recursively concatenated rules
+            // never become certificates for this interval.
+            if (revision == raw.revision && !transient_rule.empty() &&
+                transient_rule.capacity() <= FilmRules::max_nodes)
+            {
+                // Moving cuts can fill the table during the estimator. Recycle
+                // old entries so half1 still gets its own repeated restrictions.
+                // A returned span is consumed before the next query.
+                const auto required = transient_rule.capacity();
+                if (rules.entries.size() == FilmRules::max_entries || required > FilmRules::max_nodes - rules.nodes)
+                {
+                    // Evict in batches to amortize moving the surviving descriptors.
+                    std::size_t discard = 0;
+                    do
+                        rules.nodes -= rules.entries[discard++].nodes.capacity();
+                    while (discard < rules.entries.size() / 4 || required > FilmRules::max_nodes - rules.nodes);
+                    rules.entries.erase(rules.entries.begin(), rules.entries.begin() + discard);
+                }
+                rules.nodes += required;
+                return rules.entries
+                    .emplace_back(key, std::move(transient_rule), raw.consulted ? solve_id : 0, revision)
+                    .nodes;
+            }
+            return transient_rule;
         }
         catch (const std::invalid_argument& failure)
         {
@@ -753,16 +791,19 @@ private:
             if (retries > 0 && lo < mid && mid < hi)
             {
                 auto left = restricted_rule(component, lo, mid, retries - 1, at_zero_lower, false);
+                // A noncached span expires on the next query.
+                std::vector<Measure> combined(left.begin(), left.end());
                 auto right = restricted_rule(component, mid, hi, retries - 1, false, at_zero_upper);
-                left.insert(left.end(), right.begin(), right.end());
-                return left;
+                combined.insert(combined.end(), right.begin(), right.end());
+                transient_rule = std::move(combined);
+                return transient_rule;
             }
             std::ostringstream diagnostic;
             diagnostic.precision(17);
-            diagnostic << failure.what() << " Film panel [" << lo << ',' << hi << "] with weight="
-                       << component.component->weight << " mean=" << component.component->local_mean
-                       << " width=" << component.component->width
-                       << " start_s=" << work.batch.start_time_s << " dt_s=" << work.batch.duration_s;
+            diagnostic << failure.what() << " Film panel [" << lo << ',' << hi
+                       << "] with weight=" << component.component->weight << " mean=" << component.component->local_mean
+                       << " width=" << component.component->width << " start_s=" << work.batch.start_time_s
+                       << " dt_s=" << work.batch.duration_s;
             throw Failure{IntegrationFailure, std::move(diagnostic).str()};
         }
     }
@@ -773,8 +814,8 @@ private:
         bool forward;
     };
 
-    std::vector<RoutedNode> routed_nodes(
-        FilmComponent& component, double lo, double hi, double dissolved, unsigned remaining) const
+    void append_routed_nodes(FilmComponent& component, double lo, double hi, double dissolved, unsigned remaining,
+        std::vector<RoutedNode>& points)
     {
         // At a simple zero of the mapped kg, the new cubic coordinate varies
         // as the cube root of distance from the donor cut. Cluster also when
@@ -790,11 +831,10 @@ private:
             }
         }
         const auto nodes = restricted_rule(component, lo, hi, remaining, at_lower, at_upper);
-        std::vector<RoutedNode> points;
-        points.reserve(nodes.size());
+        points.reserve(points.size() + nodes.size());
         for (const auto& node : nodes)
         {
-            const auto& p = probe(component, node.local);
+            const auto& p = probe(component, node.local, node.mass_kg);
             const double mass = endpoint(p, dissolved);
             if (!work.overlap->retention.empty())
             {
@@ -812,35 +852,40 @@ private:
             }
             points.push_back({&p, node.weight, mass});
         }
-        return points;
     }
 
-    std::vector<double> routed_signature(
-        const FilmComponent& component, std::span<const RoutedNode> nodes, int shift) const
+    std::span<const double> routed_signature(
+        const FilmComponent& component, std::span<const RoutedNode> nodes, int shift, std::vector<double>& result)
     {
         const auto orders = work.schema.total_moment_width();
         const auto joins = work.forward.size();
-        MomentSums sums(orders + 4 * joins + 5);
+        auto& sums = signature_sums;
+        sums.assign(orders + 4 * joins + 5, Sum{});
         for (const auto& node : nodes)
         {
             const auto& p = *node.probe;
             add_film_signature(
                 work.schema, *work.overlap, sums, component.segment, p.local, p.mass, node.mass, node.weight, shift);
         }
-        return values(sums);
+        values(sums, result);
+        return result;
     }
 
-    Cuts resolve_interior_breaks(const FilmComponent& component, std::span<const RoutedNode> fine, double lo,
-        double hi, double dissolved) const
+    void resolve_interior_breaks(const FilmComponent& component, std::span<const RoutedNode> fine, double lo, double hi,
+        double dissolved, Cuts& cuts)
     {
-        Cuts cuts;
+        cuts.clear();
         if (fine.size() < 2)
-            return cuts;
+            return;
         const auto [least, greatest] = std::ranges::minmax_element(fine, {}, &RoutedNode::mass);
         const auto mass_at = [&](const FilmProbe& p) { return endpoint(p, dissolved); };
         const auto drive_at = [&](const FilmProbe& p) { return driving_force(p, dissolved); };
-        std::vector<FilmProbe> brackets;
-        std::vector<double> masses, drives;
+        auto& brackets = brackets_scratch;
+        auto& masses = masses_scratch;
+        auto& drives = drives_scratch;
+        brackets.clear();
+        masses.clear();
+        drives.clear();
         brackets.reserve(fine.size());
         masses.reserve(fine.size());
         drives.reserve(fine.size());
@@ -857,14 +902,13 @@ private:
         if (min_drive < 0 && max_drive > 0)
             preimages(component, drives, drive_at, 0., cuts, false, nullptr, brackets, lo, hi);
         sort_cuts(cuts);
-        return cuts;
     }
 
-    std::vector<RoutedNode> routed_rule(FilmComponent& component, double lo, double hi, double dissolved,
-        unsigned remaining, const std::vector<RoutedNode>& coarse) const
+    void append_routed_rule(FilmComponent& component, double lo, double hi, double dissolved, unsigned remaining,
+        std::span<const RoutedNode> coarse)
     {
         if (coarse.empty())
-            return {};
+            return;
         const double mid = std::midpoint(lo, hi);
         if (!(remaining > 0 && lo < mid && mid < hi))
         {
@@ -877,7 +921,7 @@ private:
             if (count.value() < std::numeric_limits<double>::min() &&
                 eqmom_source_detail::negligible_subnormal_count(
                     work.schema.segments()[component.segment].kernel, *component.component, lo, hi))
-                return {};
+                return;
             std::ostringstream diagnostic;
             diagnostic.precision(std::numeric_limits<double>::max_digits10);
             diagnostic << "EQMOM film quadrature did not resolve destination moments and gross join transfers on donor "
@@ -885,29 +929,26 @@ private:
                        << "] at dissolved increment " << dissolved << '.';
             throw Failure{IntegrationFailure, std::move(diagnostic).str()};
         }
-        auto left = routed_nodes(component, lo, mid, dissolved, remaining - 1);
-        auto right = routed_nodes(component, mid, hi, dissolved, remaining - 1);
-        // Both children independently passed the positive rule's empty
-        // restriction checks. A single empty child still requires comparison.
-        if (left.empty() && right.empty())
-            return {};
-        std::vector<RoutedNode> fine;
-        fine.reserve(left.size() + right.size());
-        fine.insert(fine.end(), left.begin(), left.end());
-        fine.insert(fine.end(), right.begin(), right.end());
-        auto breaks = resolve_interior_breaks(component, fine, lo, hi, dissolved);
+        auto& [fine, breaks] = levels[remaining - 1];
+        fine.clear();
+        append_routed_nodes(component, lo, mid, dissolved, remaining - 1, fine);
+        const auto split = fine.size();
+        append_routed_nodes(component, mid, hi, dissolved, remaining - 1, fine);
+        // A single empty child still requires comparison.
+        if (fine.empty())
+            return;
+        resolve_interior_breaks(component, fine, lo, hi, dissolved, breaks);
         if (!breaks.empty())
         {
-            fine.clear();
             breaks.push_back(hi);
             for (const double end : breaks)
             {
-                auto rule = routed_rule(component, lo, end, dissolved, remaining - 1,
-                    routed_nodes(component, lo, end, dissolved, remaining - 1));
-                fine.insert(fine.end(), rule.begin(), rule.end());
+                fine.clear();
+                append_routed_nodes(component, lo, end, dissolved, remaining - 1, fine);
+                append_routed_rule(component, lo, end, dissolved, remaining - 1, fine);
                 lo = end;
             }
-            return fine;
+            return;
         }
         // Lift both rules only when the peak is below one. Scaling down
         // can round a positive subnormal packet to zero before routing.
@@ -918,13 +959,14 @@ private:
         for (const auto& node : fine)
             peak = std::max(peak, node.weight);
         const int shift = peak > 0 ? std::max(0, -std::ilogb(peak)) : 0;
-        if (same_signature(routed_signature(component, coarse, shift), routed_signature(component, fine, shift),
-                work.controls.integration_relative_tolerance))
-            return fine;
-        left = routed_rule(component, lo, mid, dissolved, remaining - 1, left);
-        right = routed_rule(component, mid, hi, dissolved, remaining - 1, right);
-        left.insert(left.end(), right.begin(), right.end());
-        return left;
+        if (same_signature(routed_signature(component, coarse, shift, coarse_values),
+                routed_signature(component, fine, shift, fine_values), work.controls.integration_relative_tolerance))
+        {
+            routed.insert(routed.end(), fine.begin(), fine.end());
+            return;
+        }
+        append_routed_rule(component, lo, mid, dissolved, remaining - 1, std::span{fine}.first(split));
+        append_routed_rule(component, mid, hi, dissolved, remaining - 1, std::span{fine}.subspan(split));
     }
 
     std::pair<double, double> evaluate(double dissolved, std::span<const Partition> partitions,
@@ -978,18 +1020,22 @@ private:
         for (std::size_t i = 0; i < components.size(); ++i)
         {
             auto& component = components[i];
-            const auto coordinate = EqmomSegmentCoordinate{work.schema, component.segment};
+            const auto coordinate = work.overlap ? work.overlap->coordinate(component.segment)
+                                                 : EqmomSegmentCoordinate{work.schema, component.segment};
             const auto kind = work.schema.segments()[component.segment].kernel;
             const auto& [cuts, has_lower_cut, coarse] = partitions[i];
             std::vector<FilmComponent::Panel> panels;
-            panels.reserve(cuts.size() - 1);
+            if (!work.overlap)
+                panels.reserve(cuts.size() - 1);
             for (std::size_t j = 1; j < cuts.size(); ++j)
             {
                 const double lo = cuts[j - 1], hi = cuts[j];
                 if (work.overlap)
                 {
                     const auto depth = work.controls.max_panel_refinements;
-                    for (const auto& node : routed_rule(component, lo, hi, dissolved, depth, coarse[j - 1]))
+                    routed.clear();
+                    append_routed_rule(component, lo, hi, dissolved, depth, coarse[j - 1]);
+                    for (const auto& node : routed)
                     {
                         const auto& p = *node.probe;
                         add({component.segment, component.index, p.mass, p.local, node.weight, false}, p, node.mass);
@@ -1008,8 +1054,8 @@ private:
                     continue;
                 }
                 auto& panel = panels.emplace_back(lo, hi);
-                const auto previous = std::ranges::find_if(component.panels, [=](const auto& saved)
-                    { return saved.lo == lo && saved.hi == hi; });
+                const auto previous = std::ranges::find_if(
+                    component.panels, [=](const auto& saved) { return saved.lo == lo && saved.hi == hi; });
                 if (previous != component.panels.end())
                 {
                     panel.nodes = std::move(previous->nodes);
@@ -1029,7 +1075,7 @@ private:
                             cached = cached.subspan(1);
                         const auto* p = !cached.empty() && cached.front().probe->local == node.local
                                             ? cached.front().probe
-                                            : &probe(component, node.local);
+                                            : &probe(component, node.local, node.mass_kg);
                         panel.nodes.push_back({p, node.weight});
                     }
                 }
@@ -1088,12 +1134,15 @@ void add_film_signature(const EqmomPopulationSchema& schema, const eqmom_source_
     const auto joins = schema.segments().size() - 1;
     const double mass = std::max(0., after);
     const double count = std::scalbn(original_weight, shift);
+    const auto add_packet = [&](const EqmomSegmentCoordinate& coordinate, std::size_t r, double y, double weight)
+    { add_atom(coordinate, std::span{sums}.subspan(schema.moment_offset(r), schema.moment_width(r)), y, weight); };
     if (mass == before)
     {
-        add_atom(schema, sums, donor, local, count);
+        add_packet(overlap.coordinate(donor), donor, local, count);
         return;
     }
-    const auto route = overlap.route(donor, before, mass, count);
+    const eqmom_source_detail::EqmomMassAbscissa start(before), finish(mass);
+    const auto route = overlap.route(donor, start, finish, count);
     const auto traffic = [&](std::size_t recipient, double weight)
     {
         for_each_join(donor, recipient,
@@ -1101,15 +1150,20 @@ void add_film_signature(const EqmomPopulationSchema& schema, const eqmom_source_
             {
                 const auto offset = orders + 4 * join + (forward ? 0 : 2);
                 sums[offset] += weight;
-                add_product(sums[offset + 1], weight, overlap.crossing_mass_kg(join, before, mass));
+                add_product(sums[offset + 1], weight, overlap.crossing_mass_kg(join, start, finish));
             });
     };
-    route.for_each(
-        [&](std::size_t r, double weight)
+    route.for_each_segment(
+        [&](std::size_t r, const auto& packet)
         {
-            const auto local = EqmomSegmentCoordinate{schema, r}.physical_mass_kg_to_local(mass);
-            add_atom(schema, sums, r, local, weight);
-            traffic(r, weight);
+            const auto coordinate = overlap.coordinate(r);
+            const double y = coordinate.physical_mass_kg_to_local(finish);
+            packet.for_each(
+                [&](double weight)
+                {
+                    add_packet(coordinate, r, y, weight);
+                    traffic(r, weight);
+                });
         });
     const auto material = orders + 4 * joins;
     if (route.outlet == OverlapOutlet::Lower)

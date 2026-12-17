@@ -79,8 +79,8 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL ClosureProof
     EqmomFamilyInversion inversion;
     std::optional<EqmomQuadratureRule> thermal_anchor = std::nullopt;
 
-    [[nodiscard]] bool matches(const EqmomPopulationSchema& schema, const EqmomPopulationState& state,
-        std::span<const double> stocks) const;
+    [[nodiscard]] bool matches(
+        const EqmomPopulationSchema& schema, const EqmomPopulationState& state, std::span<const double> stocks) const;
 };
 
 struct SIMPLEFLUID_EQUATIONS_LOCAL ClosureView
@@ -92,11 +92,40 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL ClosureView
     [[nodiscard]] Frozen frozen() const;
 };
 
+// Owned by one immutable predecessor. Component identity binds all primary
+// parameters, and the schema and segment bind the kernel and kg transform.
+// Only final positive rules are shared. Raw adaptive decisions stay solve-local.
+struct SIMPLEFLUID_EQUATIONS_LOCAL FilmRules
+{
+    struct Key
+    {
+        const EqmomPopulationSchema* schema;
+        const EqmomPrimaryComponent* component;
+        std::size_t segment;
+        std::uint64_t lo, hi, support_lo, support_hi, tolerance, floor;
+        unsigned depth, remaining;
+        int rounding;
+        bool mapped_lower, mapped_upper;
+
+        bool operator==(const Key&) const = default;
+    };
+    struct Entry
+    {
+        Key key;
+        std::vector<Measure> nodes;
+        std::size_t solve, revision;
+    };
+    static constexpr std::size_t max_entries = 64, max_nodes = 4096;
+    std::vector<Entry> entries;
+    std::size_t nodes = 0, hits = 0, solves = 0;
+};
+
 struct SIMPLEFLUID_EQUATIONS_LOCAL ClosureStorage
 {
     ClosureProof proof;
     EqmomExpandedMoments moments;
     EqmomQuadratureRule rule;
+    FilmRules film_rules{};
 
     [[nodiscard]] ClosureView view() const;
 };
@@ -135,6 +164,7 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL SourceWork
     const EqmomEventBatch& batch;
     const EqmomSourceControls& controls;
     const Frozen& pre;
+    FilmRules* predecessor_rules = nullptr;
     std::optional<eqmom_source_detail::EqmomOverlap> overlap;
     MomentSums endpoint, consumed, created, expected_pairs, actual_pairs;
     Stocks family, dissolved, bulk;
@@ -184,8 +214,11 @@ SIMPLEFLUID_EQUATIONS_LOCAL void require(bool condition, EqmomEventStatus status
 SIMPLEFLUID_EQUATIONS_LOCAL bool nonnegative(double value);
 SIMPLEFLUID_EQUATIONS_LOCAL bool agrees(double a, double b, double tolerance, double scale = 0);
 SIMPLEFLUID_EQUATIONS_LOCAL void add_product(Sum& sum, double a, double b);
+SIMPLEFLUID_EQUATIONS_LOCAL void values(const MomentSums& sums, std::vector<double>& result);
 SIMPLEFLUID_EQUATIONS_LOCAL std::vector<double> values(const MomentSums& sums);
 SIMPLEFLUID_EQUATIONS_LOCAL double local_upper(const EqmomSegmentSpec& segment);
+SIMPLEFLUID_EQUATIONS_LOCAL void add_atom(const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate,
+    std::span<Sum> block, double local, double count);
 SIMPLEFLUID_EQUATIONS_LOCAL void add_atom(
     const EqmomPopulationSchema& schema, std::span<Sum> sums, std::size_t r, double y, double count);
 SIMPLEFLUID_EQUATIONS_LOCAL void add_raw_moments(

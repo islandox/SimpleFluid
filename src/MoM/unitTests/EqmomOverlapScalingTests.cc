@@ -211,8 +211,9 @@ TEST(EqmomEndpointQuadratureTest, NegligibleSubnormalGammaTailDoesNotRejectItsPa
     ASSERT_FALSE(nodes.empty());
     std::array<detail::CompensatedSum<double>, 5> recovered;
     detail::CompensatedSum<double> kg;
-    for (const auto& [local, weight] : nodes)
+    for (const auto& node : nodes)
     {
+        const auto local = node.local, weight = node.weight;
         EXPECT_GT(local, hi);
         EXPECT_LT(local, neighbor_hi);
         EXPECT_GT(weight, 0.);
@@ -423,6 +424,67 @@ TEST(EqmomOverlapTest, NativeBandEdgesAndAdjacentMassesResolveBothBranches)
                         64 * std::numeric_limits<double>::epsilon() * small);
                     EXPECT_EQ(labels[edge == lower ? join : join + 1], 1.);
                 }
+        }
+    }
+}
+
+TEST(EqmomOverlapTest, SharedCubicAbscissaPreservesEndpointsAndPacketOrder)
+{
+    const auto schema = scaling_family(.75);
+    const eqmom_source_detail::EqmomOverlap router(schema);
+    using eqmom_coordinate_detail::EqmomMassAbscissa;
+    const auto left = router.coordinate(0), right = router.coordinate(1);
+    constexpr double lo = 27. / 64., hi = 1., middle = 343. / 512.;
+    const EqmomMassAbscissa start(lo), finish(middle);
+    const auto half = router.route(0, start, finish, 1.);
+    EXPECT_EQ(half.weights[0].stock, 1.);
+    EXPECT_EQ(half.weights[0].debit, .5);
+    EXPECT_EQ(half.weights[1].stock, .5);
+    EXPECT_EQ(left.physical_mass_kg_to_local(finish), .875);
+    EXPECT_EQ(right.physical_mass_kg_to_local(finish), .125);
+    EXPECT_EQ(left.local_to_physical_mass_kg(.875), middle);
+    EXPECT_EQ(right.local_to_physical_mass_kg(.125), middle);
+    EXPECT_EQ(right.physical_mass_kg_to_local(start), 0.);
+    EXPECT_EQ(left.physical_mass_kg_to_local(EqmomMassAbscissa(hi)), 1.);
+    // At 1 - 2^-53 kg the near-upper root distance is smaller than half a local ULP.
+    EXPECT_THROW(
+        (void) left.physical_mass_kg_to_local(EqmomMassAbscissa(std::nextafter(hi, 0.))), std::invalid_argument);
+
+    const EqmomMassAbscissa adjacent(std::nextafter(lo, hi));
+    const auto narrow = router.route(0, start, adjacent, 1.);
+    ASSERT_GT(narrow.weights[1].stock, 0.);
+    EXPECT_LT(narrow.weights[1].stock, std::numeric_limits<double>::epsilon() / 2);
+    EXPECT_EQ(router.crossing_mass_kg(0, start, adjacent), adjacent.kg());
+    EXPECT_EQ(router.crossing_mass_kg(0, adjacent, start), adjacent.kg());
+    using Packet = std::pair<std::size_t, double>;
+    std::vector<Packet> individual, grouped;
+    narrow.for_each([&](std::size_t r, double weight) { individual.emplace_back(r, weight); });
+    narrow.for_each_segment([&](std::size_t r, const auto& packet)
+        { packet.for_each([&](double weight) { grouped.emplace_back(r, weight); }); });
+    ASSERT_GE(individual.size(), 3);
+    EXPECT_EQ(individual.front(), (Packet{0, std::nextafter(1., 0.)}));
+    EXPECT_EQ(individual.back(), (Packet{1, narrow.weights[1].stock}));
+    EXPECT_EQ(grouped, individual);
+}
+
+TEST(EqmomOverlapTest, PreparedCubicCoordinatePreservesCompensatedPackets)
+{
+    const auto schema = eqmom_test::native_overlap_schema();
+    const eqmom_source_detail::EqmomOverlap router(schema);
+    for (std::size_t r = 0; r < 3; ++r)
+    {
+        SCOPED_TRACE(r);
+        const eqmom_coordinate_detail::EqmomSegmentCoordinate original{schema, r};
+        const auto prepared = router.coordinate(r);
+        EXPECT_EQ(std::fpclassify(prepared.native_packet(.5, std::numeric_limits<double>::min())[2]), FP_SUBNORMAL);
+        for (const double local : {0., .5, .75, .99, 1.})
+        {
+            SCOPED_TRACE(local);
+            const double kg = original.local_to_physical_mass_kg(local);
+            EXPECT_EQ(prepared.local_to_physical_mass_kg(local), kg);
+            EXPECT_EQ(prepared.physical_mass_kg_to_local(kg), original.physical_mass_kg_to_local(kg));
+            for (const double count : {std::numeric_limits<double>::min(), 1., 0x1p900})
+                EXPECT_EQ(prepared.native_packet(local, count), original.native_packet(local, count));
         }
     }
 }

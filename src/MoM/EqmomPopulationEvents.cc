@@ -38,10 +38,11 @@ void FilmTransfer::add(const EqmomPopulationSchema& schema, const EqmomOverlap& 
     // corrections below the native lattice contribute to the same decision.
     const int shift = std::max(0, -std::ilogb(weight));
     const double unit = std::scalbn(1., -shift);
-    const eqmom_coordinate_detail::EqmomSegmentCoordinate receiver{schema, target};
-    const double y = receiver.physical_mass_kg_to_local(after);
+    const auto receiver = overlap.coordinate(target);
+    const EqmomMassAbscissa start(before), finish(after);
+    const double y = receiver.physical_mass_kg_to_local(finish);
     width = schema.moment_width(target);
-    overlap.route(donor, before, after, std::scalbn(weight, shift))
+    overlap.route(donor, start, finish, std::scalbn(weight, shift))
         .for_each(
             [&](std::size_t r, double count)
             {
@@ -117,13 +118,19 @@ void add_product(Sum& sum, double a, double b)
 std::vector<double> values(const MomentSums& sums)
 {
     std::vector<double> result;
+    values(sums, result);
+    return result;
+}
+
+void values(const MomentSums& sums, std::vector<double>& result)
+{
+    result.clear();
     result.reserve(sums.size());
     for (const auto& sum : sums)
     {
         require(std::isfinite(sum.value()), IntegrationFailure, "Nonfinite EQMOM source total.");
         result.push_back(sum.value());
     }
-    return result;
 }
 
 double local_upper(const EqmomSegmentSpec& segment)
@@ -133,7 +140,8 @@ double local_upper(const EqmomSegmentSpec& segment)
 
 namespace
 {
-void add_atom_to_block(const EqmomSegmentCoordinate& coordinate, std::span<Sum> block, double y, double count)
+void add_atom_to_block(
+    const EqmomSegmentCoordinate& coordinate, std::span<Sum> block, double y, double count, std::span<Sum> created = {})
 {
     if (coordinate.cubic_beta1())
     {
@@ -142,19 +150,28 @@ void add_atom_to_block(const EqmomSegmentCoordinate& coordinate, std::span<Sum> 
         {
             require(std::isfinite(packet[k]), IntegrationFailure, "Nonfinite native EQMOM source packet.");
             block[k] += packet[k];
+            if (!created.empty())
+                created[k] += packet[k];
         }
         return;
     }
     auto term = ScaledMass::product({count});
-    for (auto& moment : block)
+    for (std::size_t k = 0; k < block.size(); ++k)
     {
         const double amount = term.in_units(0);
         require(std::isfinite(amount), IntegrationFailure, "Nonfinite EQMOM source moment product.");
-        term.append_to(moment, 0);
+        term.append_to(block[k], 0);
+        if (!created.empty())
+            term.append_to(created[k], 0);
         term = term.times(y);
     }
 }
 } // namespace
+
+void add_atom(const EqmomSegmentCoordinate& coordinate, std::span<Sum> block, double y, double count)
+{
+    add_atom_to_block(coordinate, block, y, count);
+}
 
 void add_atom(const EqmomPopulationSchema& schema, std::span<Sum> sums, std::size_t r, double y, double count)
 {
@@ -228,16 +245,15 @@ std::vector<double> native_stock(const EqmomPopulationSchema& schema, const Cell
     return moles;
 }
 
-ClosureStorage freeze(
-    const EqmomPopulationSchema& schema, const EqmomPopulationState& state, std::vector<double> moles)
+ClosureStorage freeze(const EqmomPopulationSchema& schema, const EqmomPopulationState& state, std::vector<double> moles)
 {
     const double scaled_mass = schema.scaled_mass(moles);
     auto moments = eqmom_unpack_moments(schema, state.number, moles, state.shape);
     auto inversion = invert_eqmom_moments(schema, moments);
     require(inversion.valid(), InvalidState, "EQMOM source predecessor inversion is inadmissible.");
     auto rule = build_eqmom_quadrature(schema, moments, inversion);
-    return {{schema.fingerprint(), state, std::move(moles), scaled_mass, std::move(inversion)},
-        std::move(moments), std::move(rule)};
+    return {{schema.fingerprint(), state, std::move(moles), scaled_mass, std::move(inversion)}, std::move(moments),
+        std::move(rule)};
 }
 
 void validate_batch(
@@ -336,8 +352,8 @@ eqmom_source_detail::NativeMaterialStep material_step(const SourceWork& work)
 }
 } // namespace
 
-bool ClosureProof::matches(const EqmomPopulationSchema& schema, const EqmomPopulationState& state,
-    std::span<const double> stocks) const
+bool ClosureProof::matches(
+    const EqmomPopulationSchema& schema, const EqmomPopulationState& state, std::span<const double> stocks) const
 {
     const auto same_bits = [](double a, double b)
     { return std::bit_cast<std::uint64_t>(a) == std::bit_cast<std::uint64_t>(b); };
@@ -353,7 +369,10 @@ Frozen ClosureView::frozen() const
     return {proof->moles, *moments, proof->inversion, *rule, proof->scaled_mass, proof->population.number};
 }
 
-ClosureView ClosureStorage::view() const { return {&proof, &moments, &rule}; }
+ClosureView ClosureStorage::view() const
+{
+    return {&proof, &moments, &rule};
+}
 
 Stocks::Stocks(std::size_t n) : debit(n), credit(n), reserved_debit(n) {}
 
@@ -383,15 +402,15 @@ void CompactStepReceipts::append_to(BoussinesqSourceReceipts& result, Sum& lower
 }
 
 SourceWork::SourceWork(const EqmomPopulationSchema& s, const EqmomEventBatch& b, const EqmomSourceControls& c,
-    const Frozen& f, bool replay, CompactStepReceipts* receipts, const std::optional<EqmomQuadratureRule>& thermal_anchor)
+    const Frozen& f, bool replay, CompactStepReceipts* receipts,
+    const std::optional<EqmomQuadratureRule>& thermal_anchor)
     : schema(s), batch(b), controls(c), pre(f),
       overlap(s.has_overlap() ? std::optional<EqmomOverlap>{std::in_place, s} : std::nullopt),
       endpoint(schema.total_moment_width()), consumed(endpoint.size()), created(endpoint.size()),
-      expected_pairs(endpoint.size()), actual_pairs(endpoint.size()), family(f.moles.size()),
-      dissolved(f.moles.size()), bulk(f.moles.size()), external(f.moles.size()),
-      forward(schema.segments().size() - 1), backward(forward.size()), forward_kg(overlap ? forward.size() : 0),
-      backward_kg(forward_kg.size()), net_kg(forward_kg.size()), retain_replay(replay), compact(receipts),
-      material_packet(f.moles.size())
+      expected_pairs(endpoint.size()), actual_pairs(endpoint.size()), family(f.moles.size()), dissolved(f.moles.size()),
+      bulk(f.moles.size()), external(f.moles.size()), forward(schema.segments().size() - 1), backward(forward.size()),
+      forward_kg(overlap ? forward.size() : 0), backward_kg(forward_kg.size()), net_kg(forward_kg.size()),
+      retain_replay(replay), compact(receipts), material_packet(f.moles.size())
 {
     if (!retain_replay)
         return;
@@ -483,8 +502,10 @@ void SourceWork::debit(std::size_t segment, double local, double count)
 
 void SourceWork::produce(std::size_t segment, double local, double count)
 {
-    add_atom(schema, endpoint, segment, local, count);
-    add_atom(schema, created, segment, local, count);
+    const auto offset = schema.moment_offset(segment), width = schema.moment_width(segment);
+    const auto coordinate = overlap ? overlap->coordinate(segment) : EqmomSegmentCoordinate{schema, segment};
+    add_atom_to_block(coordinate, std::span{endpoint}.subspan(offset, width), local, count,
+        std::span{created}.subspan(offset, width));
 }
 
 void SourceWork::product_destination(std::size_t segment, double mass, double count)
@@ -512,8 +533,8 @@ void SourceWork::terminal(
 
 void SourceWork::product(double mass, double count, std::size_t donor, bool reserve_family)
 {
-    require(std::isfinite(mass) && mass > 0, SupportViolation,
-        "EQMOM source product mass must be positive and finite.");
+    require(
+        std::isfinite(mass) && mass > 0, SupportViolation, "EQMOM source product mass must be positive and finite.");
     if (overlap)
     {
         const auto route = overlap->product(mass, count);
@@ -530,8 +551,8 @@ void SourceWork::product(double mass, double count, std::size_t donor, bool rese
     else if (const auto r = schema.owning_segment(mass))
         produce(*r, EqmomSegmentCoordinate{schema, *r}.physical_mass_kg_to_local(mass), count);
     else
-        terminal(mass < schema.segments().front().lower_mass_kg ? Terminal::Lower : Terminal::Upper, mass, count,
-            donor, reserve_family);
+        terminal(mass < schema.segments().front().lower_mass_kg ? Terminal::Lower : Terminal::Upper, mass, count, donor,
+            reserve_family);
 }
 
 Characteristic SourceWork::trace(std::size_t r, double mass) const
@@ -571,6 +592,8 @@ EqmomPopulationAdvance advance_trial(const EqmomPopulationSchema& schema, const 
         const auto frozen = closure.frozen();
         exception_status = InvalidInput;
         SourceWork work(schema, batch, controls, frozen, trial.replay, trial.compact, closure.proof->thermal_anchor);
+        if (storage)
+            work.predecessor_rules = &storage->film_rules;
         certify_support(work);
         if (batch.film)
             film(work, species, trial.film_reuse);

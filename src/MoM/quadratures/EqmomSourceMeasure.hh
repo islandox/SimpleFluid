@@ -32,6 +32,8 @@ struct MeasureNode
 {
     double local;
     double weight;
+    // Filled by native matching for continuous rules. Raw panel nodes and atoms leave this unset.
+    double mass_kg = 0.;
 };
 
 /** Count density at an interior point of a continuous kernel. */
@@ -84,12 +86,16 @@ struct PositiveRuleCache
 
     double support_lo, support_hi;
     std::vector<Panel> panels;
+    // Raw-panel reuse can affect how much of a negligible tail's split
+    // budget remains. Track accesses and replacements for whole-rule reuse.
+    std::size_t revision = 0;
+    bool consulted = false;
 };
 
 /** Reuse raw stationary-panel results after checking the original adaptive
  * decisions against the current interval reference. Match native moments on
  * the assembled restriction every time. The cache is bound to this kernel. */
-[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> cached_positive_rule(
-    EqmomKernelKind kernel, const EqmomPrimaryComponent& component, double lo, double hi,
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> cached_positive_rule(EqmomKernelKind kernel,
+    const EqmomPrimaryComponent& component, double lo, double hi,
     const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, PositiveRuleCache& cache);
 } // namespace SimpleFluid::Reacting::eqmom_source_detail
