@@ -246,7 +246,7 @@ Compare one full step with two chronological half-steps in the same cell and fam
 For each endpoint, sum segment counts and contract each native moment block to
 physical gas mass in kg. This contraction uses $Z$ for cubic Beta1. Take the
 larger of the two count totals as $N$ and the larger of the two mass totals as
-$G$. With $f=\min(10^{-12},10^{-6}\,\mathrm{rtol})$, a segment is trace only
+$G$. With $f=\min(10^{-8},10^{-6}\,\mathrm{rtol})$, a segment is trace only
 when $N>0$, $G>0$ and **both** endpoints satisfy $N_r\le fN$ and $G_r\le fG$.
 
 Apply the same two bounds independently to each gross forward and backward

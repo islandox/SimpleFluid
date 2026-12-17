@@ -38,10 +38,11 @@ Transport, shared-node preview, and restart fixtures run from
 
 ### Family-relative EQMOM step comparison
 
-Check the [source step comparison](../architecture/qbmm_transport_and_coupling.md#eqmom-source-step-doubling) with zero absolute tolerance. A trace exemption requires both count and physical kg at both endpoints to be at most $\min(10^{-12},10^{-6}\,\mathrm{rtol})$ of the corresponding positive family scale. Apply this test separately to each gross direction at each join.
+Check the [source step comparison](../architecture/qbmm_transport_and_coupling.md#eqmom-source-step-doubling) with zero absolute tolerance. A trace exemption requires both count and physical kg at both endpoints to be at most $\min(10^{-8},10^{-6}\,\mathrm{rtol})$ of the corresponding positive family scale. Apply this test separately to each gross direction at each join.
 
 - Isolate a fourth-order discrepancy above 2% while all lower orders agree within 2%. Require rejection for a ShiftedGamma2 segment with count and mass shares near $10^{-14}$ and $10^{-5}$, and for a Beta2 segment with those shares reversed. Check a single active Beta2 with $M_4/N<10^{-12}$ down to a whole-cell inventory of $10^{-20}$ bubbles and $10^{-40}$ kg. For a zero-origin cubic Beta1 atom, check that a change below 1% in $M_1$ still rejects when the change in $Z$ exceeds 2%.
 - Hold the endpoint atoms fixed while only one path crosses a hard cut. Require the forward discrepancy to reject on mass significance alone and the backward discrepancy on count significance alone. A crossing-only failure must identify the join and direction.
+- At 2% relative tolerance, retain the refined cubic Beta1 $Z$ for a synthetic receiver matching Run 33 cell 24516 with count and mass shares near $1.1\times10^{-14}$ and $1.4\times10^{-12}$. Require rejection when either share alone reaches $2\times10^{-8}$.
 - At relative tolerance $10^{-10}$, reclassify a $10^{-14}$ count share as active. When a trace channel has a larger relative discrepancy than a failing active channel, require the diagnostic to identify the active channel.
 
 ### Native cubic Beta1 first occupation

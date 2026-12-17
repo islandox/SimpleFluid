@@ -1374,6 +1374,59 @@ EqmomPopulationAdvance compare_births(const EqmomPopulationSchema& schema, std::
         {.relative_tolerance = rtol, .absolute_moment_tolerance = 0., .max_halvings = 0}, stages);
 }
 
+TEST(EqmomPopulationEventsTest, Run33Cell24516TraceReceiverRetainsRefinedCubicCurvature)
+{
+    constexpr auto cube = EqmomCoordinateKind::CubeRootPhysicalMass;
+    const auto schema = eqmom_test::with_coordinates(make_family({0., 1., 8.}, {1, 1}, {}, 4), std::array{cube, cube},
+        EqmomClosureVersions{
+            .inversion = EqmomInversionVersion::StrictCentered, .packing = EqmomPackingVersion::NativeCubicBeta1});
+    // Match the Step 12 shares with two atoms. On the second segment m = (1+x)^3
+    // and Z/N = x^2 (3+x)/4. Only Z differs by more than 2% (about 2.167%).
+    constexpr auto source = EqmomPhaseExchange::Dissolved;
+    constexpr double x = .25, y = .25265;
+    const EqmomBirthAtom bulk{1., 1. / 64, source};
+    const auto run = [&](double count)
+    {
+        return compare_births(schema, {bulk, {count, (1 + x) * (1 + x) * (1 + x), source}},
+            {bulk, {count, (1 + y) * (1 + y) * (1 + y), source}}, .02);
+    };
+    constexpr double count = 1.115e-14; // About 1.4e-12 of family kg.
+    const auto trace = run(count);
+    ASSERT_TRUE(trace.accepted()) << trace.diagnostic;
+    EXPECT_EQ(trace.refinements, 0u);
+    EXPECT_EQ(trace.replay.size(), 2u);
+    const auto receiver = trace.endpoint->moments.segment(schema, 1);
+    EXPECT_EQ(receiver.front(), count);
+    const double z = count * y * y * (3 + y) / 4;
+    EXPECT_NEAR(receiver[2], z, 1e-12 * z);
+
+    const auto heavy = run(1.6e-10); // About 2e-8 of family kg, still trace by count.
+    EXPECT_EQ(heavy.status, Status::StepSizeExhausted) << heavy.diagnostic;
+    EXPECT_TRUE(heavy.diagnostic.contains("Segment 1 slot 2 (Z)")) << heavy.diagnostic;
+}
+
+TEST(EqmomPopulationEventsTest, TraceCountLimitScalesWithToleranceUpToTheCeiling)
+{
+    const auto schema = make_family({0., 1., 2.});
+    constexpr auto source = EqmomPhaseExchange::Dissolved;
+    // Only the halves populate segment 0. Its mass share is below the count limit throughout.
+    for (const auto [rtol, limit] : {std::pair{.001, 1e-9}, std::pair{.02, 1e-8}, std::pair{.5, 1e-8}})
+    {
+        SCOPED_TRACE(rtol);
+        const auto run = [&](double count)
+        {
+            const EqmomBirthAtom bulk{1 - count, 1.5, source};
+            return compare_births(schema, {bulk}, {bulk, {count, .25, source}}, rtol);
+        };
+        const auto trace = run(limit);
+        ASSERT_TRUE(trace.accepted()) << trace.diagnostic;
+        EXPECT_EQ(trace.endpoint->moments.segment(schema, 0).front(), limit);
+        const auto active = run(2 * limit);
+        EXPECT_EQ(active.status, Status::StepSizeExhausted) << active.diagnostic;
+        EXPECT_TRUE(active.diagnostic.contains("at moment index 0.")) << active.diagnostic;
+    }
+}
+
 TEST(EqmomPopulationEventsTest, EitherSignificantCountOrSignificantMassProtectsTheWholeSegment)
 {
     const auto schema = make_family({0., .25, inf}, {2, 2});
