@@ -8766,12 +8766,48 @@ namespace Events = eqmom_event_detail;
 namespace Source = eqmom_source_detail;
 using Run29 = Run29Cell24048;
 
+EqmomFilmValues captured_film(
+    double kg, std::uint32_t, double temperature, double tension, double diffusivity, double density)
+{
+    constexpr double pressure = Run29::pressure, viscosity = .002387383459707003;
+    constexpr double gas_constant = 8.31446261815324, pi = std::numbers::pi;
+    const double moles = kg / Run29::molar_mass;
+    const double rhs = moles * gas_constant * temperature / (4 * pi / 3);
+    const double upper = std::min(std::cbrt(rhs / pressure), std::sqrt(rhs / (2 * tension)));
+    const auto radius = BubbleGasPhysics::solve_bubble_radius(
+        moles, pressure, tension, gas_constant, temperature, .5 * upper, 2 * upper);
+    if (!radius.converged)
+        throw std::runtime_error("R196 capillary radius solve failed.");
+    const double r = radius.radius, gas_pressure = pressure + 2 * tension / r;
+    const double gas_density = gas_pressure * Run29::molar_mass / (gas_constant * temperature);
+    const auto slip =
+        BubbleGasPhysics::celata2007_bubble_rise_velocity(r, density, gas_density, viscosity, tension, 9.81);
+    if (!slip.converged)
+        throw std::runtime_error("R196 Celata solve failed.");
+    const auto transfer = BubbleGasPhysics::bubble_mass_transfer(
+        BubbleMassTransferMode::FengMichaelidesRigid, diffusivity, r, density, viscosity, slip.velocity);
+    return {transfer.coefficient, 4 * pi * r * r, Run29::henry * gas_pressure};
+}
+
+double captured_liquid_volume(const EqmomPopulationSchema& schema, const CellSpeciesState& stocks, double density)
+{
+    namespace B64 = SimpleFluid::detail::binary64;
+    const auto& catalog = schema.catalog();
+    B64::Sum mass;
+    for (const auto& definition : catalog.species())
+    {
+        const double moles = stocks.amount(catalog, definition.id, Phase::Liquid) +
+                             stocks.amount(catalog, definition.id, Phase::Dissolved);
+        mass.append(B64::product_terms({moles, definition.molarMass}));
+    }
+    return mass.value() / density;
+}
+
 // Run 34, cell 8273, Step 10, first corrector. Compact stocks and the first
 // stage environment are from the Phase 22 design's tasks.dat record.
 struct Run34Cell8273Fixture
 {
-    static constexpr double temperature = 332.5687413362865, pressure = 101325.;
-    static constexpr double viscosity = .002387383459707003, bulk_volume = 4.192414393164028e-07;
+    static constexpr double temperature = 332.5687413362865, bulk_volume = 4.192414393164028e-07;
     static constexpr double density = 1512.8969480009569, tension = .07102780004377254;
     static constexpr double diffusivity = 1.0020941611472762e-08;
     static constexpr double birth_rate = 350525364942939.4, birth_mass = 2.2768566614986205e-21;
@@ -8819,45 +8855,16 @@ struct Run34Cell8273Fixture
         return endpoint;
     }
 
-    static EqmomFilmValues film(double kg, std::uint32_t)
-    {
-        constexpr double gas_constant = 8.31446261815324, pi = std::numbers::pi;
-        const double moles = kg / Run29::molar_mass;
-        const double rhs = moles * gas_constant * temperature / (4 * pi / 3);
-        const double upper = std::min(std::cbrt(rhs / pressure), std::sqrt(rhs / (2 * tension)));
-        const auto radius = BubbleGasPhysics::solve_bubble_radius(
-            moles, pressure, tension, gas_constant, temperature, .5 * upper, 2 * upper);
-        if (!radius.converged)
-            throw std::runtime_error("Run 34 cell 8273 capillary radius solve failed.");
-        const double r = radius.radius, gas_pressure = pressure + 2 * tension / r;
-        const double gas_density = gas_pressure * Run29::molar_mass / (gas_constant * temperature);
-        const auto slip =
-            BubbleGasPhysics::celata2007_bubble_rise_velocity(r, density, gas_density, viscosity, tension, 9.81);
-        if (!slip.converged)
-            throw std::runtime_error("Run 34 cell 8273 Celata solve failed.");
-        const auto transfer = BubbleGasPhysics::bubble_mass_transfer(
-            BubbleMassTransferMode::FengMichaelidesRigid, diffusivity, r, density, viscosity, slip.velocity);
-        return {transfer.coefficient, 4 * pi * r * r, Run29::henry * gas_pressure};
-    }
-
     static EqmomEventBatch events(
         const EqmomPopulationSchema& schema, const CellSpeciesState& stocks, double time, double step)
     {
-        namespace B64 = SimpleFluid::detail::binary64;
-        const auto& catalog = schema.catalog();
-        B64::Sum mass;
-        for (const auto& definition : catalog.species())
-        {
-            const double moles = stocks.amount(catalog, definition.id, Phase::Liquid) +
-                                 stocks.amount(catalog, definition.id, Phase::Dissolved);
-            mass.append(B64::product_terms({moles, definition.molarMass}));
-        }
         auto result = batch(schema, step);
         result.step_id = 9;
         result.start_time_s = time;
         result.bulk_volume_m3 = bulk_volume;
         result.lower_outlet = EqmomPhaseExchange::Dissolved;
-        result.film = EqmomImplicitFilm{Run29::hydrogen, mass.value() / density, Source::FrozenMassFilmLaw(film)};
+        result.film = EqmomImplicitFilm{Run29::hydrogen, captured_liquid_volume(schema, stocks, density),
+            Source::FrozenMassFilmLaw(captured_film, temperature, tension, diffusivity, density)};
         result.birth_equilibrium_mol_per_m3 = equilibrium;
         result.birth_kernels.push_back(make_eqmom_beta_birth_for_mean_mass(
             schema, birth_rate, birth_mass, relative_birth, EqmomPhaseExchange::Dissolved));
@@ -9280,6 +9287,111 @@ Window::WindowMeasure window_atoms(const EqmomPopulationSchema& schema, double k
     return {{std::vector<double>(schema.total_moment_width())}, {{0, kg, .5}, {0, kg, .5}}};
 }
 
+TEST(EqmomOverlapTest, CenteredWindowBirthShapes)
+{
+    const auto schema = window_schema();
+    const EqmomExpandedMoments vacuum{std::vector<double>(schema.total_moment_width())};
+    const auto inverse = invert_eqmom_moments(schema, vacuum);
+    const auto quadrature = build_eqmom_quadrature(schema, vacuum, inverse);
+    const std::vector<double> moles{0.};
+    const Window::Frozen frozen{moles, vacuum, inverse, quadrature, 0., 0.};
+    const auto events = batch(schema, 1.);
+    const EqmomSourceControls controls;
+    Window::SourceWork work(schema, events, controls, frozen, false, nullptr, {});
+    // The first coordinate maps x to kg = (1/4 + 3x/4)^3.
+    const auto reference = [](double mean, double width)
+    {
+        Window::RawMoments raw{1.};
+        for (unsigned k = 1; k < raw.size(); ++k)
+            raw[k] = raw[k - 1] * (mean + (k - 1) * width) / (1 + (k - 1) * width);
+        return std::pair{raw, (1 + 9 * mean + 27 * (raw[2] + raw[3])) / 64};
+    };
+
+    // These include Beta(2,2), the arcsine law and asymmetric endpoint singularities.
+    for (const auto [mean, width] : {std::pair{.001, .00001}, {.999, .00001}, {.01, .0001}, {.99, .0001}, {.5, .25},
+             {.5, 1.}, {.125, 1.}, {.375, 1.}, {.625, 1.}})
+    {
+        SCOPED_TRACE(testing::Message() << "mean=" << mean << " width=" << width);
+        Window::CohortCache cache;
+        Window::WindowMeasure start;
+        for (const double m : {mean, std::nextafter(mean, 1.)})
+        {
+            const auto [expected, kg] = reference(m, width);
+            Window::WindowMeasure end;
+            work.measure = {&start, &end, &cache};
+            try
+            {
+                Window::emit_cohort(work, 0, {1., m, kg, width}, expected, kg);
+            }
+            catch (const Window::Failure& failure)
+            {
+                FAIL() << failure.message;
+            }
+            ASSERT_EQ(end.atoms.size(), 32u);
+            ASSERT_EQ(cache.entries.size(), m == mean ? 1u : 2u);
+            const auto& rule = cache.entries.back().nodes;
+            ASSERT_EQ(rule.size(), 32u);
+            std::array<Sum, 4> raw;
+            double previous = 0;
+            for (std::size_t i = 0; i < rule.size(); ++i)
+            {
+                const auto& point = rule[i];
+                EXPECT_GT(point.local, previous);
+                EXPECT_LT(point.local, 1.);
+                EXPECT_GT(point.weight, 0.);
+                if (m == .5 && width == 1.)
+                {
+                    // Analytic arcsine quantiles are sin²(j pi / 32).
+                    const auto edge = [](std::size_t j)
+                    {
+                        const auto y = std::sin(j * std::numbers::pi / 32);
+                        return y * y;
+                    };
+                    EXPECT_GT(point.local, edge(i / 2));
+                    EXPECT_LT(point.local, edge(i / 2 + 1));
+                }
+                previous = point.local;
+                double power = point.weight;
+                for (auto& moment : raw)
+                {
+                    moment += power;
+                    power *= point.local;
+                }
+                if (m != mean)
+                {
+                    const auto& original = cache.entries.front().nodes[i];
+                    near_source(point.local, original.local, 1e-11);
+                    near_source(point.weight, original.weight, 1e-11);
+                }
+            }
+            for (std::size_t k = 0; k < raw.size(); ++k)
+                near_source(raw[k].value(), expected[k], source_roundoff);
+            Sum mass;
+            for (const auto& atom : end.atoms)
+                mass += atom.weight * atom.mass_kg;
+            near_source(mass.value(), kg, 64 * std::numeric_limits<double>::epsilon());
+        }
+    }
+
+    // A large symmetric width places the first quantile below the
+    // binary64 lattice. Reject it without publishing a partial rule.
+    Window::CohortCache cache;
+    Window::WindowMeasure start, end;
+    work.measure = {&start, &end, &cache};
+    try
+    {
+        const auto [expected, kg] = reference(.5, 200.);
+        Window::emit_cohort(work, 0, {1., .5, kg, 200.}, expected, kg);
+        FAIL() << "unrepresentable panel was accepted";
+    }
+    catch (const Window::Failure& failure)
+    {
+        EXPECT_EQ(failure.status, Status::IntegrationFailure);
+    }
+    EXPECT_TRUE(cache.entries.empty());
+    EXPECT_TRUE(end.atoms.empty());
+}
+
 TEST(EqmomOverlapTest, WindowBirthProjection)
 {
     const auto schema = window_schema();
@@ -9669,3 +9781,217 @@ TEST(EqmomOverlapTest, FailedLeafWitness)
 }
 } // namespace
 } // namespace SimpleFluid::Reacting
+
+namespace SimpleFluid::Reacting::phase22_probes
+{
+namespace
+{
+// R196 Run 35, Step 9, geometry cell 24476 (rank 2, owned index 8341).
+// Stocks and frozen film inputs are from the captured corrector tasks.
+struct Run35Corrector
+{
+    int iteration;
+    double temperature, tension, diffusivity, liquid_volume, dissolved, equilibrium;
+    double birth_rate, birth_mass, birth_mean, birth_width;
+    std::array<double, 7> liquid;
+
+    static constexpr double start = .0222, duration = .0001;
+    static constexpr double bulk_volume = 4.192181102767173e-07, density = 1512.8808022023497;
+
+    EqmomEventBatch events(
+        const EqmomPopulationSchema& schema, const CellSpeciesState& stocks, double t, double h) const
+    {
+        auto result = batch(schema, h);
+        result.step_id = 8;
+        result.start_time_s = t;
+        result.bulk_volume_m3 = bulk_volume;
+        result.lower_outlet = EqmomPhaseExchange::Dissolved;
+        result.film = EqmomImplicitFilm{Run29::hydrogen, captured_liquid_volume(schema, stocks, density),
+            Source::FrozenMassFilmLaw(captured_film, temperature, tension, diffusivity, density)};
+        result.birth_equilibrium_mol_per_m3 = equilibrium;
+        result.birth_kernels.push_back(
+            {0, {birth_rate, birth_mean, birth_mass, birth_width}, EqmomPhaseExchange::Dissolved, birth_mass});
+        return result;
+    }
+};
+
+constexpr std::array run35_correctors{
+    Run35Corrector{29, 332.5946932596164, .07102458530027536, 1.0025504209179396e-08, 4.190112179824447e-07,
+        8.826359773778447e-06, 21.029733851546244, 350756901900823.7, 2.2769611259807243e-21, .045475461742287206,
+        .0004547546174228721,
+        {.019827166269674616, 0., 8.826359773778447e-06, .0015794446024674494, .005958337492453681,
+            6.762587763169313e-05, .0006022832154213028}},
+    Run35Corrector{30, 332.5946932596165, .07102458530027535, 1.0025504209179416e-08, 4.1901121798242503e-07,
+        8.826359773778033e-06, 21.029733851546222, 350756901900823.25, 2.276961125980727e-21, .04547546174228724,
+        .0004547546174228724,
+        {.019827166269673686, 0., 8.826359773778033e-06, .0015794446024673754, .005958337492453402,
+            6.762587763168995e-05, .0006022832154212745}}};
+
+// The 50-digit incomplete-Beta calculation in oracle.csv gave the same
+// rounded unit weights for both captured binary64 parameter pairs.
+constexpr std::array run35_oracle_weights{.013776227606620953, .048723772393379043, .0286325686415424,
+    .0338674313584576, .02989845098037194, .032601549019628057, .030428001601710025, .032071998398289975,
+    .030730743475557046, .03176925652444295, .030937185678679976, .031562814321320028, .031097400731042526,
+    .031402599268957478, .031236263487992088, .031263736512007909, .031369643578153347, .031130356421846656,
+    .03151122035481594, .03098877964518406, .031677385914542645, .030822614085457355, .031894352961146601,
+    .030605647038853403, .032215305741516154, .030284694258483846, .032779028854266042, .029720971145733962,
+    .034126360102409929, .028373639897590071, .050206446359340129, .012293553640659871};
+
+TEST(EqmomOverlapTest, Run35Cell24476AdjacentCorrectorsKeepNewbornWeightsAndExitIdentities)
+{
+    const auto schema = Run29::make_schema();
+    const auto controls = Run34Cell8273Fixture::controls();
+    const Source::SubstepSchedule inherited{{4, 10, 44, 45, 23, 48, 49, 50, 51, 104, 105, 53, 27, 28, 29, 30, 31}};
+    constexpr std::size_t nodes = run35_oracle_weights.size();
+    std::array<std::vector<std::pair<std::size_t, std::size_t>>, run35_correctors.size()> exits;
+    std::array<std::vector<std::size_t>, run35_correctors.size()> survivors;
+    std::array<std::array<double, 6>, run35_correctors.size()> metrics{};
+    double maximum_weight_error = 0.;
+    for (std::size_t i = 0; i < run35_correctors.size(); ++i)
+    {
+        const auto& input = run35_correctors[i];
+        SCOPED_TRACE(input.iteration);
+        auto initial = Run29::stocks(schema, input.dissolved, 0.);
+        std::ranges::copy(input.liquid, initial.amounts.begin());
+        const EqmomPopulationState vacuum{0., {std::vector<double>(schema.extra_scalar_count()), 0, 0}};
+        auto schedule = inherited;
+        const auto stages = [&](const CellSpeciesState& stocks, double t, double h)
+        { return input.events(schema, stocks, t, h); };
+        const auto interval = stages(initial, Run35Corrector::start, Run35Corrector::duration);
+        near_source(interval.film->liquid_volume_m3, input.liquid_volume, 16 * std::numeric_limits<double>::epsilon());
+        Source::NativeMaterialSteps material;
+        const auto window = Source::advance_window_substepped(
+            schema, initial, vacuum, interval, controls, stages, &schedule, nullptr, false, nullptr, &material);
+        ASSERT_TRUE(window.accepted()) << window.diagnostic;
+        EXPECT_EQ(schedule, inherited);
+        EXPECT_EQ(window.attempted_steps, 51u);
+        ASSERT_EQ(window.replay.size(), 34u);
+        ASSERT_NO_FATAL_FAILURE(check_closed_window(schema, initial, window, material));
+
+        // Replay the accepted halves with an inspectable cache and tag packets
+        // by emission stage and node. The refreshed law retains emission order.
+        EqmomPopulationEndpoint endpoint{initial, vacuum, window.replay.front()->predecessor_moments, {}};
+        Events::WindowMeasure measure{endpoint.moments, {}};
+        Events::CohortCache cache;
+        std::vector<std::size_t> identities;
+        Sum lower_count, returned_moles;
+        std::size_t visits = 0;
+        for (std::size_t step = 0; step < window.replay.size(); ++step)
+        {
+            SCOPED_TRACE(step);
+            const auto& record = *window.replay[step];
+            auto events = stages(endpoint.species, record.start_time_s, record.duration_s);
+            events.substep_id = record.substep_id;
+            Events::WindowMeasure next;
+            Events::CompactStepReceipts receipts;
+            auto trial = Events::advance_trial(schema, endpoint.species, endpoint.population, events, controls.source,
+                nullptr, false, {.replay = false, .compact = &receipts, .measure = {&measure, &next, &cache}});
+            ASSERT_TRUE(trial.accepted()) << trial.diagnostic;
+            ASSERT_TRUE(next.bands.empty());
+            ASSERT_LE(receipts.lower_exits.size(), measure.atoms.size());
+            visits += measure.atoms.size();
+            const std::size_t retained = measure.atoms.size() - receipts.lower_exits.size();
+            ASSERT_EQ(next.atoms.size(), retained + (step < 7 ? nodes : 0));
+            std::vector<std::size_t> next_identities;
+            std::size_t kept = 0, lost = 0;
+            const double volume = events.film->liquid_volume_m3;
+            const double dissolved = Run29::dissolved(schema, trial.endpoint->species);
+            for (std::size_t j = 0; j < measure.atoms.size(); ++j)
+            {
+                const auto& atom = measure.atoms[j];
+                const auto film = events.film->values({0, 0, atom.mass_kg, 0., atom.weight, true}, 0);
+                const double drive = std::fma(-volume, film.equilibrium_mol_per_m3, dissolved);
+                const double rate = film.coefficient_m_per_s * film.transfer_area_m2;
+                const double mapped =
+                    std::fma((events.duration_s / volume) * rate * drive, Run29::molar_mass, atom.mass_kg);
+                if (mapped > schema.segments().front().lower_mass_kg)
+                {
+                    ASSERT_LT(kept, retained);
+                    EXPECT_EQ(next.atoms[kept].segment, 0u);
+                    EXPECT_EQ(next.atoms[kept++].weight, atom.weight);
+                    next_identities.push_back(identities[j]);
+                }
+                else
+                {
+                    ASSERT_LT(lost, receipts.lower_exits.size());
+                    EXPECT_EQ(receipts.lower_exits[lost++], atom.weight);
+                    lower_count += atom.weight;
+                    exits[i].emplace_back(step, identities[j]);
+                }
+            }
+            EXPECT_EQ(kept, retained);
+            EXPECT_EQ(lost, receipts.lower_exits.size());
+            for (std::size_t node = 0; node < next.atoms.size() - retained; ++node)
+                next_identities.push_back(step * nodes + node);
+            identities = std::move(next_identities);
+            returned_moles += -receipts.grouped_exchanges[1].family_moles;
+            returned_moles += -receipts.grouped_exchanges[2].family_moles;
+            endpoint = std::move(*trial.endpoint);
+            measure = std::move(next);
+        }
+        EXPECT_EQ(endpoint.moments, window.endpoint->moments);
+        EXPECT_EQ(endpoint.species.amounts, window.endpoint->species.amounts);
+        EXPECT_EQ(visits, 4922u);
+        EXPECT_EQ(exits[i].size(), 116u);
+        EXPECT_EQ(identities.size(), 108u);
+        survivors[i] = std::move(identities);
+        for (std::size_t birth = 0; birth < 4; ++birth)
+        {
+            constexpr std::array<std::size_t, 4> exit_steps{27, 30, 32, 33};
+            EXPECT_TRUE(
+                std::ranges::find(exits[i], std::pair{exit_steps[birth], birth * nodes + 16}) != exits[i].end());
+            EXPECT_TRUE(std::ranges::find(survivors[i], birth * nodes + 17) != survivors[i].end());
+        }
+
+        ASSERT_EQ(cache.entries.size(), 1u);
+        EXPECT_EQ(cache.entries.front().key.mean, std::bit_cast<std::uint64_t>(input.birth_mean));
+        EXPECT_EQ(cache.entries.front().key.width, std::bit_cast<std::uint64_t>(input.birth_width));
+        const auto& rule = cache.entries.front().nodes;
+        ASSERT_EQ(rule.size(), nodes);
+        std::array<Sum, 4> raw;
+        double weight_error = 0.;
+        for (std::size_t node = 0; node < nodes; ++node)
+        {
+            SCOPED_TRACE(node);
+            const double error = std::abs(rule[node].weight - run35_oracle_weights[node]) / run35_oracle_weights[node];
+            EXPECT_LE(error, 1e-12);
+            weight_error = std::max(weight_error, error);
+            double term = rule[node].weight;
+            for (auto& order : raw)
+            {
+                order += term;
+                term *= rule[node].local;
+            }
+        }
+        double expected = 1.;
+        for (std::size_t order = 0; order < raw.size(); ++order)
+        {
+            near_source(raw[order].value(), expected, source_roundoff);
+            const double k = static_cast<double>(order);
+            expected *= (input.birth_mean + k * input.birth_width) / (1 + k * input.birth_width);
+        }
+        maximum_weight_error = std::max(maximum_weight_error, weight_error);
+        RecordProperty(
+            "corrector_" + std::to_string(input.iteration) + "_max_weight_error", testing::PrintToString(weight_error));
+        RecordProperty("corrector_" + std::to_string(input.iteration) + "_node_17_weight",
+            testing::PrintToString(rule[17].weight));
+        const auto& end = *window.endpoint;
+        metrics[i] = {end.population.number, end.moments.segment(schema, 0)[2], Run29::dispersed(schema, end.species),
+            Run29::dissolved(schema, end.species), lower_count.value(), returned_moles.value()};
+    }
+    EXPECT_EQ(exits[0], exits[1]);
+    EXPECT_EQ(survivors[0], survivors[1]);
+    constexpr std::array metric_names{"count", "z", "dispersed", "dissolved", "lower_exit_count", "returned_moles"};
+    double maximum_change = 0.;
+    for (std::size_t i = 0; i < metric_names.size(); ++i)
+    {
+        const double change = relative_change(metrics[0][i], metrics[1][i]);
+        EXPECT_LT(change, 1e-11) << metric_names[i];
+        maximum_change = std::max(maximum_change, change);
+        RecordProperty(std::string(metric_names[i]) + "_relative_change", testing::PrintToString(change));
+    }
+    RecordProperty("maximum_corrector_relative_change", testing::PrintToString(maximum_change));
+    RecordProperty("maximum_unit_weight_error", testing::PrintToString(maximum_weight_error));
+}
+} // namespace
+} // namespace SimpleFluid::Reacting::phase22_probes

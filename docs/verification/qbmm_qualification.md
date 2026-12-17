@@ -53,6 +53,13 @@ Check the [source step comparison](../architecture/qbmm_transport_and_coupling.m
   separated entry independently on the same vacuum interval. Check exact
   attempt counts, accepted halves, schedule replay, paired material expansions
   and compact receipt order.
+- Check centered newborn rules at both ends of the support and for singular
+  Beta densities. Perturb the mean by one binary64 step and verify the
+  ordered nodes, weights and raw moments through degree three. For Run 35
+  cell 24476, compare the 32 weights at correctors 29 and 30 with the
+  independent 50-digit oracle to $10^{-12}$ relative. Require identical
+  packet exit histories and changes below $10^{-11}$ in count, $Z$,
+  dissolved and dispersed hydrogen, lower exits and dissolved returns.
 - For cell 8273 compare 32, 64, 128 and 256 uniform stages inside one window.
   Set `SIMPLEFLUID_EQMOM_FINE_SWEEP=1` for the finer sequence through 2,048.
   Check decreasing final receiver count and forward kg defects, at most 2%
