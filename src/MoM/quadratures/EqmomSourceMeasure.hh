@@ -45,10 +45,12 @@ struct MeasureNode
     EqmomKernelKind kernel, const EqmomPrimaryComponent& component, double lo, double hi);
 
 /** Positive rule checked through order four against the restricted measure.
- * For a normal parent count, a failed numerical certificate may omit a
+ * For a normal parent count, omit a subnormal restricted count before
+ * quadrature if all five enclosing probabilities are at most 2^-200.
+ * Otherwise a failed numerical certificate may omit a
  * tail only if all five enclosing probabilities are at most 2^-200 and
  * either a restricted order is below normal or a bound is below 2^-850.
- * Retain every certified rule. Count underflow and unresolved subnormal
+ * Retain every certified normal-count rule. Count underflow and unresolved subnormal
  * narrow restrictions also require the five bounds for omission.
  */
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> positive_rule(EqmomKernelKind kernel,
