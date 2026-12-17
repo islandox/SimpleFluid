@@ -2337,6 +2337,123 @@ void check_scaled_beta_rule(const eqmom_coordinate_detail::EqmomSegmentCoordinat
     EXPECT_TRUE(cache.panels.empty());
 }
 
+// Run 28, Step 9, cell 24409, corrector 5, first half-trial 22.
+constexpr EqmomPrimaryComponent run28_donor{
+    6571842257.178131, 0.04374563081553334, 2.2334449032372427e-21, 0.00274658852401427};
+
+TEST(EqmomEndpointQuadratureTest, NarrowTailOrdersShareOneConditionalDistribution)
+{
+    const auto schema = eqmom_test::with_coordinates(make_family({0., 1., inf}, {2, 2}), std::array{cube, cube});
+    struct Case
+    {
+        std::size_t segment;
+        EqmomPrimaryComponent component;
+        double lo, hi;
+        std::array<double, 5> moments;
+    };
+    // Independent high-precision integrals on binary64 endpoints. Integrate
+    // the density's Taylor series at the first Run 28 ancestor's left endpoint,
+    // expand (1-u)^k against 511 u^510 for Beta(1,511), and use finite incomplete
+    // Gamma sums for exp(-x). The Gamma intervals straddle the 1% CDF switch.
+    constexpr std::array<Case, 4> cases{{
+        {0, run28_donor, .7499887785078847, .75,
+            {3.928457426851619e-178, 2.946320972139321e-178, 2.2097241557704723e-178, 1.6572806869514838e-178,
+                1.2429511928994416e-178}},
+        {0, {1., 0x1p-9, 0., 0x1p-9}, .7, .7 + 0x1p-14,
+            {6.360672481107124e-269, 4.452661492516104e-269, 3.116996581474343e-269, 2.181991088117542e-269,
+                1.527459202212822e-269}},
+        {1, {1., 1., 0., 1.}, 650., 650. + 0x1p-10,
+            {4.9897037995002715e-286, 3.2433099056574387e-283, 2.1081530220673915e-280, 1.3703004935483717e-277,
+                8.906959897900804e-275}},
+        {1, {1., 1., 0., 1.}, 650., 650. + 0x1p-6,
+            {7.925346906123846e-285, 5.151537244512264e-282, 3.348539350671067e-279, 2.1765766704835545e-276,
+                1.4147917962415391e-273}},
+    }};
+    constexpr double tolerance = 16 * std::numeric_limits<double>::epsilon();
+    for (const auto& [segment, component, lo, hi, expected] : cases)
+    {
+        SCOPED_TRACE(hi - lo);
+        const auto kind = schema.segments()[segment].kernel;
+        const auto actual = eqmom_restricted_moments(kind, component, lo, hi);
+        near_source(actual, expected, 1e-12);
+        for (std::size_t k = 1; k < actual.size(); ++k)
+            near_source(actual[k] / actual[0], expected[k] / expected[0], tolerance);
+
+        const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, segment};
+        eqmom_source_detail::PositiveRuleCache cache{lo, hi, {}};
+        const auto rule = eqmom_source_detail::cached_positive_rule(kind, component, lo, hi, coordinate, cache);
+        ASSERT_EQ(cache.panels.size(), 1u);
+        const auto& raw = cache.panels.front().nodes;
+        ASSERT_EQ(rule.size(), raw.size());
+        ASSERT_FALSE(rule.empty());
+        // A common count normalization leaves every weight ratio unchanged.
+        const auto [first, last] = std::ranges::minmax_element(raw, {}, &eqmom_source_detail::MeasureNode::local);
+        near_source(rule.front().weight / first->weight, rule.back().weight / last->weight, tolerance);
+        check_endpoint_panel(schema, segment, component, lo, hi);
+    }
+}
+
+TEST(EqmomEndpointQuadratureTest, NarrowBetaRestrictionRecoversPowersInLiftedCountUnits)
+{
+    const auto schema = eqmom_test::with_coordinates(make_family({0., 1.}, {2}), std::array{cube});
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 0};
+    constexpr EqmomPrimaryComponent uniform{0x1p-881, .5, 0., .5};
+    constexpr double lo = 0x1p-65, hi = lo + 0x1p-76;
+    const auto raw = eqmom_restricted_moments(EqmomKernelKind::Beta, uniform, lo, hi);
+    ASSERT_TRUE(std::isnormal(raw[0]));
+    ASSERT_EQ(raw[4], 0.);
+    // Exact midpoint integrals of x^k for a unit-density slab.
+    constexpr double x = std::midpoint(lo, hi), h = (hi - lo) / 2, xx = x * x, hh = h * h;
+    std::array expected{1., x, xx + hh / 3, x * (xx + hh), xx * xx + 2 * xx * hh + hh * hh / 5};
+    for (auto& order : expected)
+        order *= hi - lo;
+    check_scaled_beta_rule(coordinate, uniform, lo, hi, 881, expected);
+}
+
+TEST(EqmomEndpointQuadratureTest, WideCubicPartitionsConserveCountAndPhysicalMass)
+{
+    const auto schema = eqmom_test::with_coordinates(make_family({0., 1., inf}, {2, 2}), std::array{cube, cube});
+    constexpr EqmomPrimaryComponent component{3., .375, 0., .125}; // Beta(3,5) or Gamma(3,1/8).
+    constexpr double tolerance = 16 * std::numeric_limits<double>::epsilon();
+    for (const auto [segment, end] : {std::pair{0u, 1.}, std::pair{1u, 1.}, std::pair{1u, inf}})
+    {
+        SCOPED_TRACE(end);
+        const auto kind = schema.segments()[segment].kernel;
+        const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, segment};
+        const auto full = eqmom_restricted_moments(kind, component, 0., end);
+        const double kg = coordinate.segment_mass_kg(full);
+        for (const double cut : {.125, .375, .75})
+        {
+            SCOPED_TRACE(cut);
+            Sum count, mass, restricted_count, restricted_mass;
+            for (const auto [lo, hi] : {std::pair{0., cut}, std::pair{cut, end}})
+            {
+                const auto part = eqmom_restricted_moments(kind, component, lo, hi);
+                const auto rule = eqmom_source_detail::positive_rule(kind, component, lo, hi, coordinate);
+                ASSERT_FALSE(rule.empty());
+                Sum n, m;
+                for (const auto& node : rule)
+                {
+                    ASSERT_GT(node.weight, 0.);
+                    n += node.weight;
+                    m += node.weight * coordinate.local_to_physical_mass_kg(node.local);
+                }
+                near_source(n.value(), part[0], tolerance);
+                const double part_kg = coordinate.segment_mass_kg(part);
+                near_source(m.value(), part_kg, tolerance);
+                restricted_count += part[0];
+                restricted_mass += part_kg;
+                count.append(n);
+                mass.append(m);
+            }
+            near_source(restricted_count.value(), full[0], tolerance);
+            near_source(restricted_mass.value(), kg, tolerance);
+            near_source(count.value(), full[0], tolerance);
+            near_source(mass.value(), kg, tolerance);
+        }
+    }
+}
+
 TEST(EqmomEndpointQuadratureTest, SmallBlendFractionRetainsAResolvedMixedOrderPanel)
 {
     // A low-weight Beta component gives a positive fourth order with
@@ -4396,6 +4513,191 @@ TEST(EqmomOverlapTest, Run27LargeBetaPanelRetainsPositiveSubnormalFilmWeight)
     ASSERT_EQ(std::ilogb(peak), 29);
     ASSERT_EQ(std::fpclassify(tail), FP_SUBNORMAL);
     EXPECT_EQ(std::scalbn(tail, -29), 0.);
+}
+
+constexpr double run28_lo = 0.74999228522417072, run28_hi = 0.74999263589579934;
+constexpr double run28_mid = std::midpoint(run28_lo, run28_hi);
+constexpr double run28_receiver_tolerance = 1e-11;
+
+EqmomPopulationSchema run28_schema()
+{
+    const auto base = eqmom_test::native_overlap_schema();
+    std::vector<EqmomSegmentSpec> specs(base.segments().begin(), base.segments().end());
+    constexpr std::array lower{
+        1.8667888253607224e-22, 2.0859589031446275e-18, 1.9664574287000397e-16, 2.1828076039362972e-14};
+    constexpr std::array upper{4.7804686164174462e-18, 3.9345219113900975e-16, 4.4078864244546934e-14, inf};
+    for (std::size_t i = 0; i < specs.size(); ++i)
+    {
+        specs[i].lower_mass_kg = lower[i];
+        specs[i].upper_mass_kg = upper[i];
+    }
+    return {std::make_shared<const SpeciesCatalog>(base.catalog()), base.catalog_fingerprint(), base.population(),
+        eqmom_test::NativeOverlapGas{}, base.mass_scale_kg(), {{7, 1.}}, std::move(specs), base.lower_boundary_policy(),
+        base.upper_boundary_policy(), base.closure_versions()};
+}
+
+void add_run28_receiver(const EqmomPopulationSchema& schema, const eqmom_source_detail::EqmomOverlap& overlap,
+    double before, double after, double weight, std::array<Sum, 3>& receiver)
+{
+    EXPECT_LT(before, schema.segments()[1].lower_mass_kg);
+    EXPECT_GT(after, schema.segments()[1].lower_mass_kg);
+    EXPECT_LT(after, schema.segments()[0].upper_mass_kg);
+    const auto route = overlap.route(0, before, after, weight);
+    EXPECT_EQ(route.outlet, eqmom_source_detail::OverlapOutlet::None);
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 1};
+    const double local = coordinate.physical_mass_kg_to_local(after);
+    route.for_each(
+        [&](std::size_t segment, double part)
+        {
+            if (segment == 1)
+            {
+                const auto native = coordinate.native_packet(local, part);
+                for (std::size_t k = 0; k < receiver.size(); ++k)
+                    receiver[k] += native[k];
+            }
+        });
+}
+
+// Post-film masses in ascending quadrature-node order from the last comparison
+// at the recorded 4.3077380349011428e-13 mol dissolved increment.
+constexpr std::array run28_post_film_kg{
+    std::array{2.0859868684776972e-18, 2.0859869311233565e-18, 2.0859870414498983e-18, 2.085987195495413e-18,
+        2.0859873876954873e-18, 2.085987611104296e-18, 2.0859878576475425e-18, 2.0859881184146382e-18,
+        2.0859883839808536e-18, 2.0859886447479933e-18, 2.085988891291321e-18, 2.0859891147002372e-18,
+        2.0859893069004294e-18, 2.0859894609460554e-18, 2.0859895712726865e-18, 2.0859896339184e-18},
+    std::array{2.0859868610714296e-18, 2.0859868923942597e-18, 2.0859869475575282e-18, 2.085987024580283e-18,
+        2.0859871206803127e-18, 2.0859872323847067e-18, 2.0859873556563122e-18, 2.0859874860398358e-18,
+        2.0859876188229144e-18, 2.0859877492064496e-18, 2.0859878724780755e-18, 2.0859879841824957e-18,
+        2.085988080282555e-18, 2.0859881573053375e-18, 2.085988212468629e-18, 2.0859882437914723e-18},
+    std::array{2.0859882586040137e-18, 2.0859882899268576e-18, 2.0859883450901516e-18, 2.0859884221129407e-18,
+        2.085988518213013e-18, 2.0859886299174568e-18, 2.085988753189117e-18, 2.0859888835726995e-18,
+        2.0859890163558375e-18, 2.0859891467394304e-18, 2.085989270011111e-18, 2.085989381715582e-18,
+        2.0859894778156837e-18, 2.085989554838501e-18, 2.0859896100018165e-18, 2.085989641324674e-18}};
+
+// Independently integrate the normalized Beta density and the Hermite
+// transfer into (N, M1, Z) using 68-digit Gauss-Legendre nodes and recorded kg.
+constexpr std::array run28_reference{
+    std::array{8.0157952214787163e-189, 7.9512690009054319e-195, 3.0613834926224801e-201},
+    std::array{3.8176700700090481e-189, 3.6926712778558439e-195, 1.3855875180911660e-201},
+    std::array{4.1981251514661003e-189, 4.2585977230438876e-195, 1.6757959745281849e-201}};
+
+TEST(EqmomOverlapTest, Run28Cell24409NarrowBetaPanelsRetainShapeAndReceiverMoments)
+{
+    const auto schema = run28_schema();
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate donor{schema, 0};
+    const eqmom_source_detail::EqmomOverlap overlap(schema);
+    constexpr std::array bounds{
+        std::pair{run28_lo, run28_hi}, std::pair{run28_lo, run28_mid}, std::pair{run28_mid, run28_hi}};
+    std::array<std::array<double, 3>, bounds.size()> routed{};
+    for (std::size_t panel = 0; panel < bounds.size(); ++panel)
+    {
+        SCOPED_TRACE(panel);
+        const auto [lo, hi] = bounds[panel];
+        const auto nodes = eqmom_source_detail::positive_rule(EqmomKernelKind::Beta, run28_donor, lo, hi, donor);
+        ASSERT_EQ(nodes.size(), run28_post_film_kg[panel].size());
+        // Symmetric Gauss-Legendre nodes have equal geometric weights. Their
+        // probability ratio depends only on the analytic Beta density, and
+        // exposes the former end-to-end weight adjustments of order 1e-7.
+        const double a = run28_donor.local_mean / run28_donor.width;
+        const double b = (1. - run28_donor.local_mean) / run28_donor.width;
+        for (std::size_t j = 0; j < nodes.size() / 2; ++j)
+        {
+            const auto& left = nodes[j];
+            const auto& right = nodes[nodes.size() - 1 - j];
+            const double dx = right.local - left.local;
+            const double log_ratio =
+                (a - 1) * std::log1p(dx / left.local) + (b - 1) * std::log1p(-dx / (1 - left.local));
+            near_source(right.weight / left.weight, std::exp(log_ratio), run28_receiver_tolerance);
+        }
+        std::array<Sum, 3> receiver{};
+        for (std::size_t j = 0; j < nodes.size(); ++j)
+            add_run28_receiver(schema, overlap, donor.local_to_physical_mass_kg(nodes[j].local),
+                run28_post_film_kg[panel][j], nodes[j].weight, receiver);
+        for (std::size_t k = 0; k < receiver.size(); ++k)
+            routed[panel][k] = receiver[k].value();
+        near_source(routed[panel], run28_reference[panel], run28_receiver_tolerance);
+    }
+    for (std::size_t k : {1u, 2u})
+    {
+        const double split = routed[1][k] + routed[2][k];
+        const double error = std::abs(routed[0][k] - split) / std::max(routed[0][k], split);
+        RecordProperty(k == 1 ? "M1_relative_error" : "Z_relative_error", error);
+        EXPECT_LE(error, run28_receiver_tolerance);
+    }
+}
+
+TEST(EqmomOverlapTest, Run28Cell24409ContinuousFilmAcceptsTheRoutedNarrowPanel)
+{
+    const auto schema = run28_schema();
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 0};
+    eqmom_test::NativeOverlapInput pre(schema);
+    const auto block = pre.moments.segment(schema, 0);
+    block[0] = run28_donor.weight;
+    block[1] = 287489385.16043586;
+    block[2] = 1860987.4839090877;
+    pre.pack(1.);
+    const auto inversion = invert_eqmom_moments(schema, pre.moments);
+    ASSERT_TRUE(inversion.valid());
+    const auto& primary = inversion.segments[0].components[0];
+    ASSERT_EQ(primary.weight, run28_donor.weight);
+    near_source(primary.local_mean, run28_donor.local_mean, 16 * std::numeric_limits<double>::epsilon());
+    near_source(primary.width, run28_donor.width, 16 * std::numeric_limits<double>::epsilon());
+    auto rule = build_eqmom_quadrature(schema, pre.moments, inversion);
+    // Bracket the growth interval with a probe carrying its integrated
+    // count, too small to change any represented predecessor moment.
+    rule.points.push_back(
+        {0, 0, coordinate.local_to_physical_mass_kg(run28_mid), run28_mid, 1.2308759206414489e-179, false});
+    for (std::size_t i = 1; i < rule.segment_offsets.size(); ++i)
+        ++rule.segment_offsets[i];
+    const auto& moles = pre.species.dispersedPopulations.front().amounts;
+    const eqmom_event_detail::Frozen frozen{
+        moles, pre.moments, inversion, rule, schema.scaled_mass(moles), run28_donor.weight};
+    auto events = batch(schema, 1.);
+    events.lower_outlet = EqmomPhaseExchange::Dissolved;
+    events.film = EqmomImplicitFilm{7, 1., [](const EqmomSecondaryPoint& point, std::uint32_t)
+        {
+            const double x = point.local_coordinate;
+            // Outside the interval the drive reverses but the displacement rounds to zero.
+            if (x < run28_lo || x >= run28_hi)
+                return EqmomFilmValues{1e-40, 1., 2.};
+            // Affine fit to the recorded positive film displacement in kg.
+            const double gain =
+                std::lerp(8.9441446796855e-23, 8.9441496696146e-23, (x - run28_lo) / (run28_hi - run28_lo));
+            return EqmomFilmValues{gain / eqmom_test::hydrogen_kg_per_mol, 1., 0.};
+        }};
+    const EqmomSourceControls controls;
+    const eqmom_event_detail::SourceWork work{schema, events, controls, frozen, false, nullptr, {}};
+    ASSERT_TRUE(work.overlap);
+    std::vector<EqmomSecondaryPoint> points;
+    std::vector<eqmom_event_detail::FilmSample> samples;
+    double solved = 0.;
+    try
+    {
+        ASSERT_TRUE(eqmom_event_detail::solve_continuous_film(work, 0, 1., false, nullptr, solved, points, samples));
+    }
+    catch (const eqmom_event_detail::Failure& failure)
+    {
+        FAIL() << failure.message;
+    }
+    EXPECT_EQ(solved, 1.);
+    ASSERT_EQ(points.size(), samples.size());
+    std::array<Sum, 3> receiver{};
+    std::size_t left = 0, right = 0;
+    for (std::size_t j = 0; j < points.size(); ++j)
+    {
+        const auto& point = points[j];
+        if (point.local_coordinate <= run28_lo || point.local_coordinate >= run28_hi)
+            continue;
+        if (point.local_coordinate < run28_mid)
+            ++left;
+        else
+            ++right;
+        add_run28_receiver(schema, *work.overlap, point.physical_mass_kg, samples[j].mass, point.weight, receiver);
+    }
+    EXPECT_EQ(left, run28_post_film_kg[1].size());
+    EXPECT_EQ(right, run28_post_film_kg[2].size());
+    for (std::size_t k = 0; k < receiver.size(); ++k)
+        near_source(receiver[k].value(), run28_reference[1][k] + run28_reference[2][k], run28_receiver_tolerance);
 }
 
 TEST(EqmomEndpointQuadratureTest, ExhaustedFilmTailRequiresNormalParentAndAllFiveBounds)
