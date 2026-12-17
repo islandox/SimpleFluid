@@ -20,6 +20,7 @@ constexpr double epsilon = std::numeric_limits<double>::epsilon();
 constexpr double moment_tolerance = 4096 * epsilon;
 
 using eqmom_quadrature_detail::first_eigenvector_components;
+using eqmom_quadrature_detail::gaussian_weight;
 using eqmom_quadrature_detail::JacobiMatrix;
 
 JacobiMatrix jacobi_matrix(const EqmomSegmentSpec& spec, const EqmomPrimaryComponent& component)
@@ -31,21 +32,7 @@ JacobiMatrix jacobi_matrix(const EqmomSegmentSpec& spec, const EqmomPrimaryCompo
         return eqmom_quadrature_detail::shifted_beta_jacobi(order, mean, width);
 
     JacobiMatrix matrix{std::vector<double>(order), std::vector<double>(order), 1.0};
-    // The shifted Gamma recurrence in y has diagonal mean + 2*n*width
-    // and squared off-diagonal n*width*(mean + (n-1)*width). Keep both
-    // terms scaled for QL, without forming alpha, Gamma(alpha), or a
-    // potentially overflowing or underflowing squared off-diagonal.
-    matrix.scale = std::max(mean, width);
-    const double scaled_mean = mean / matrix.scale;
-    const double scaled_width = width / matrix.scale;
-    matrix.diagonal[0] = scaled_mean;
-    for (std::size_t n = 1; n < order; ++n)
-    {
-        const double index = static_cast<double>(n);
-        matrix.diagonal[n] = std::fma(2 * index, scaled_width, scaled_mean);
-        matrix.off_diagonal[n - 1] =
-            std::sqrt(index * scaled_width) * std::sqrt(std::fma(index - 1, scaled_width, scaled_mean));
-    }
+    matrix.scale = eqmom_quadrature_detail::scaled_laguerre(matrix.diagonal, matrix.off_diagonal, mean, width);
     return matrix;
 }
 
@@ -206,11 +193,7 @@ EqmomQuadratureRule build_eqmom_quadrature(
                 {
                     if (!std::isfinite(first[i]))
                         throw std::invalid_argument("EQMOM secondary quadrature has a nonfinite amplitude.");
-                    // Keep both products in the normal range before rounding a subnormal weight.
-                    int amplitude_exponent = 0;
-                    const double amplitude_mantissa = std::frexp(std::abs(first[i]), &amplitude_exponent);
-                    const double weight = std::scalbn(weight_mantissa * amplitude_mantissa * amplitude_mantissa,
-                        weight_exponent + 2 * amplitude_exponent);
+                    const double weight = gaussian_weight(first[i], weight_mantissa, weight_exponent);
                     append_point(matrix.diagonal[i] * matrix.scale, weight);
                 }
                 auto component_points = std::span(rule.points).subspan(begin);
@@ -258,6 +241,5 @@ EqmomQuadratureRule build_eqmom_quadrature(
     }
     return rule;
 }
-
 
 } // namespace SimpleFluid::Reacting
