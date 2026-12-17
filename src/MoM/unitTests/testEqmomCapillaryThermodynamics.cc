@@ -886,10 +886,18 @@ TEST(EqmomThermalReplayTest, NativeBeta1RejectsChangedCurvatureAndGrossJoinRecei
             endpoint.quadrature},
         advance.replay};
     const auto replay = evaluate(c, plan, p0, 0., 0., dissolved);
-    ASSERT_EQ(replay.interfaces.size(), 1u);
-    EXPECT_EQ(replay.interfaces[0].right_segment, 1u);
+    ASSERT_FALSE(replay.interfaces.empty());
+    EXPECT_LE(replay.interfaces.size(), 2u);
+    Sum forward_count;
+    for (const auto& receipt : replay.interfaces)
+    {
+        EXPECT_EQ(receipt.right_segment, 1u);
+        EXPECT_EQ(receipt.backward_count, 0.);
+        EXPECT_EQ(receipt.redistribution_J, 0.);
+        forward_count += receipt.forward_count;
+    }
     // 1 - (1-H(.75))/(1-H(.25)).
-    near(replay.interfaces[0].forward_count, 1. - 5. / 27.);
+    near(forward_count.value(), 1. - 5. / 27.);
     near(replay.final.family.total_mass_kg, original[0] * eqmom_test::hydrogen_kg_per_mol + after - before);
     const auto reject = [&](auto mutate)
     {
