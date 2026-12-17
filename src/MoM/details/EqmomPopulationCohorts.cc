@@ -3,10 +3,15 @@
  */
 #include "MoM/details/EqmomPopulationEventWork.hh"
 
+#include "MoM/quadratures/details/EqmomSmallGaussianRule.hh"
+
 #include <algorithm>
+#include <array>
 #include <bit>
 #include <cmath>
+#include <limits>
 #include <numeric>
+#include <stdexcept>
 #include <utility>
 
 namespace SimpleFluid::Reacting::eqmom_event_detail
@@ -15,11 +20,122 @@ namespace
 {
 using enum EqmomEventStatus;
 using Bits = std::uint64_t;
+using PanelPair = std::array<Measure, 2>;
+
+PanelPair panel_pair(const std::array<Sum, 4>& sums, double scale, double probability, double mu)
+{
+    const double norm = sums[0].value();
+    require(norm > 0 && std::isfinite(norm), IntegrationFailure, "Unresolved EQMOM cohort density.");
+    const double s1 = sums[1].value() / norm, s2 = sums[2].value() / norm, s3 = sums[3].value() / norm;
+    const double v = std::fma(-s1, s1, s2);
+    require(v > 0 && std::isfinite(v), IntegrationFailure, "Unresolved EQMOM cohort variance.");
+    const double skew = std::fma(s1, std::fma(2 * s1, s1, -3 * s2), s3) / v;
+    const double d = std::hypot(skew, 2 * std::sqrt(v));
+    const double large = .5 * (d + std::abs(skew));
+    const double a = skew > 0 ? v / large : large, b = skew > 0 ? large : v / large;
+    // Recenter the numerical variance and skew, but keep the analytic
+    // first moment as the node origin. The common density scale cancels.
+    return PanelPair{
+        {{std::fma(-scale, a, mu), probability * (b / d)}, {std::fma(scale, b, mu), probability * (a / d)}}};
+}
+
+// Integrate powers of x - mu directly. Independently rounded incomplete
+// moments can lose the entire third central moment on a narrow panel.
+PanelPair centered_pair(const EqmomPrimaryComponent& unit, double lo, double hi, double probability, double mu)
+{
+    require(lo < mu && mu < hi, IntegrationFailure, "Unresolved EQMOM cohort panel mean.");
+    const double alpha = unit.local_mean / unit.width, beta = (1 - unit.local_mean) / unit.width;
+    const double length = hi - lo;
+    const double sigma = std::sqrt(unit.local_mean * (1 - unit.local_mean) * (unit.width / (1 + unit.width)));
+    // Integrate in units of the smaller of panel width and parent
+    // standard deviation so the centered powers retain their scale.
+    const double scale = std::min(length, sigma);
+    require(scale > 0, IntegrationFailure, "Unresolved EQMOM cohort panel scale.");
+
+    // Reflect at the right endpoint. For a small endpoint shape a, the
+    // substitution distance = length * t^(8/a) combines the Jacobian
+    // and the singular factor into t^7 times a common constant.
+    const bool reflect = hi == 1.;
+    const double shape = reflect ? beta : alpha;
+    const bool mapped = (lo == 0. || reflect) && shape < 8;
+    const double origin = reflect ? 1 - mu : mu;
+    const double other = reflect ? alpha : beta;
+    // In an interior interval adjacent to a singular endpoint, the
+    // density can still vary on the scale of the distance to that endpoint.
+    const bool interior = lo > 0 && hi < 1;
+    const bool from_left = reflect || (interior && lo < 1 - hi);
+    const auto sample = [&](double t)
+    {
+        if (mapped)
+        {
+            const double delta = std::fma(length, std::pow(t, 8 / shape), -origin);
+            const double log_density = (other - 1) * std::log1p(-delta / (1 - origin));
+            const double t2 = t * t;
+            return std::pair{reflect ? -delta : delta, t2 * t2 * t2 * t * std::exp(log_density)};
+        }
+        // Form the offset without first rounding x, especially near one.
+        const double dx = std::fma(from_left ? length : -length, t, from_left ? lo - mu : hi - mu);
+        const double log_density = std::fma(alpha - 1, std::log1p(dx / mu), (beta - 1) * std::log1p(-dx / (1 - mu)));
+        return std::pair{dx, std::exp(log_density)};
+    };
+
+    // On an outer quantile the mass can occupy a tiny fraction of the
+    // interval. Start at the inner edge with a parent-deviation scale
+    // and double the covered span until the complete tail is included.
+    const double initial_span = interior ? std::min({scale, lo, 1 - hi}) : scale;
+    const double first = mapped ? 1. : initial_span / length;
+    constexpr unsigned max_pieces = 256, max_tiles = 64;
+    PanelPair previous{};
+    for (unsigned pieces = 1; pieces <= max_pieces; pieces *= 2)
+    {
+        std::array<Sum, 4> sums{};
+        double begin = 0, end = first;
+        for (unsigned tile = 0; begin < 1; ++tile)
+        {
+            require(tile < max_tiles && end > begin, IntegrationFailure, "Unresolved EQMOM cohort panel span.");
+            const double step = (end - begin) / pieces;
+            for (unsigned j = 0; j < pieces; ++j)
+            {
+                const double left = std::fma(step, j, begin);
+                for (const auto& point : eqmom_source_detail::small_gaussian_detail::legendre_8.nodes)
+                {
+                    const auto [dx, density] = sample(std::fma(step, point.local, left));
+                    const double z = dx / scale;
+                    const double weight = (step * point.weight) * density;
+                    const double first_moment = weight * z;
+                    sums[0] += weight;
+                    sums[1] += first_moment;
+                    sums[2] += first_moment * z;
+                    sums[3] += first_moment * z * z;
+                }
+            }
+            begin = end;
+            end = std::min(1., 2 * end);
+        }
+        const auto current = panel_pair(sums, scale, probability, mu);
+        constexpr double tolerance = 256 * std::numeric_limits<double>::epsilon();
+        if (pieces > 1 && std::ranges::equal(previous, current, [](const Measure& x, const Measure& y)
+                              { return agrees(x.local, y.local, tolerance) && agrees(x.weight, y.weight, tolerance); }))
+            return current;
+        previous = current;
+    }
+    throw Failure{IntegrationFailure, "EQMOM centered cohort nodes and weights did not converge."};
+}
 
 std::vector<Measure> birth_rule(EqmomPrimaryComponent unit)
 {
     unit.weight = 1.;
-    const auto raw = [&](double l, double u) { return eqmom_restricted_moments(EqmomKernelKind::Beta, unit, l, u); };
+    const auto raw = [&](double l, double u)
+    {
+        try
+        {
+            return eqmom_restricted_moments(EqmomKernelKind::Beta, unit, l, u);
+        }
+        catch (const std::invalid_argument& error)
+        {
+            throw Failure{IntegrationFailure, error.what()};
+        }
+    };
     constexpr unsigned panels = 16;
     std::vector<Measure> rule;
     rule.reserve(2 * panels);
@@ -41,14 +157,7 @@ std::vector<Measure> birth_rule(EqmomPrimaryComponent unit)
         }
         const auto block = raw(lo, hi);
         require(block[0] > 0, IntegrationFailure, "Unresolved EQMOM cohort probability panel.");
-        const double mu = block[1] / block[0], second = block[2] / block[0];
-        const double v = std::fma(-mu, mu, second);
-        require(v > 0, IntegrationFailure, "Unresolved EQMOM cohort variance.");
-        const double skew = std::fma(-2 * mu, v, std::fma(-mu, second, block[3] / block[0])) / v;
-        const double d = std::hypot(skew, 2 * std::sqrt(v));
-        const double large = .5 * (d + std::abs(skew));
-        const double a = skew > 0 ? v / large : large, b = skew > 0 ? large : v / large;
-        const Measure left{mu - a, block[0] * (b / d)}, right{mu + b, block[0] * (a / d)};
+        const auto [left, right] = centered_pair(unit, lo, hi, block[0], block[1] / block[0]);
         require(lo < left.local && left.local < right.local && right.local < hi && left.weight > 0 && right.weight > 0,
             IntegrationFailure, "EQMOM cohort panel has no positive interior rule.");
         double l = left.weight, r = right.weight;

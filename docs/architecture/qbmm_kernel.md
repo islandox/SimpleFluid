@@ -189,6 +189,13 @@ lower outlet. The incoming distribution stays in the ordinary segment closure.
 For each realized birth, split the unit Beta distribution into 16 equal-probability
 panels. A positive two-point Gaussian rule on each restriction integrates raw
 powers through degree three, hence count, $M_1$, native $Z$ and physical kg.
+Keep the restricted probability and mean $\mu$ from the incomplete Beta
+moments. Integrate powers of $x-\mu$ directly with compensated binary64
+sums and a common density scale. For an endpoint shape $a<8$, mapping the
+distance from that endpoint to $L t^{8/a}$ gives a weight proportional to
+$t^7$ times the opposite endpoint factor. Refine the positive Gauss–Legendre
+rule until both abscissae and both weights agree between levels. Reject
+unresolved panels even if their raw moments alone would pass.
 The unit rule cache lives for one window and uses the exact schema, segment,
 mean and width. The analytic packet owns the birth debit and its replay.
 
