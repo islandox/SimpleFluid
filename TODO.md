@@ -33,6 +33,8 @@ Detailed workstream contracts and qualification criteria are tracked in:
 - [docs/modeling/](docs/modeling/) (reacting gas sources, bubble mass transfer, planar ALE budgets)
 - [docs/verification/](docs/verification/) (region accuracy, scaling, and convergence contracts)
 
+- Known limitation: normalized (`scale > 1`) QBMM implicit-film transfers reject extremely small `dissolved` stocks because the numerator scaling underflows; the regression suite currently pins that rejection.
+
 ## Active roadmap
 
 See the specific project documentation above for detailed implementation contracts,
