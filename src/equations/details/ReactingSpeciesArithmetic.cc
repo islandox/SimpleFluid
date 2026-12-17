@@ -152,7 +152,14 @@ std::uint64_t configuration_signature(const ReactingGasOptions& options)
     integer(static_cast<bool>(options.species_source));
     integer(static_cast<bool>(options.population_process));
     if (options.eqmom)
+    {
         integer(options.eqmom->schema->fingerprint());
+        if (options.eqmom->minimum_overlap_transfer_mass_kg > 0 || options.eqmom->absolute_mass_tolerance_kg > 0)
+        {
+            number(options.eqmom->minimum_overlap_transfer_mass_kg);
+            number(options.eqmom->absolute_mass_tolerance_kg);
+        }
+    }
     number(options.population_substep_relative_tolerance);
     integer(static_cast<bool>(options.initial_species_state));
     integer(static_cast<bool>(options.initial_population_numbers));

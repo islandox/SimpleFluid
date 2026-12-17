@@ -104,6 +104,11 @@ StepErrors compare_steps(const EqmomPopulationSchema& schema, const EqmomPopulat
     { return family_count > 0 && std::max(std::abs(x), std::abs(y)) <= trace_fraction * family_count; };
     const auto trace_mass = [&](double x, double y)
     { return family_kg > 0 && std::max(std::abs(x), std::abs(y)) <= trace_fraction * family_kg; };
+    const auto below_mass_floor = [&](double x, double y)
+    {
+        return controls.absolute_mass_tolerance_kg > 0 &&
+               std::max(std::abs(x), std::abs(y)) <= controls.absolute_mass_tolerance_kg;
+    };
     const auto compare =
         [&](std::optional<Mismatch>& worst, std::size_t index, double x, double y, const char* channel = nullptr)
     {
@@ -122,8 +127,10 @@ StepErrors compare_steps(const EqmomPopulationSchema& schema, const EqmomPopulat
         const auto x = coarse.segment(schema, r);
         const auto y = fine.segment(schema, r);
         const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, r};
-        if (trace_count(x.front(), y.front()) &&
-            trace_mass(coordinate.native_segment_mass_kg(x), coordinate.native_segment_mass_kg(y)))
+        const double mass = coordinate.native_segment_mass_kg(x);
+        const double refined_mass = coordinate.native_segment_mass_kg(y);
+        if (below_mass_floor(mass, refined_mass) ||
+            (trace_count(x.front(), y.front()) && trace_mass(mass, refined_mass)))
             continue;
         for (std::size_t k = 0; k < x.size(); ++k)
             compare(result.moment, schema.moment_offset(r) + k, x[k], y[k]);
@@ -145,7 +152,7 @@ StepErrors compare_steps(const EqmomPopulationSchema& schema, const EqmomPopulat
             const double cut = whole.boundary_mass_kg;
             const double mass = cut == 0 ? kg(whole) : cut * n;
             const double refined_mass = cut == 0 ? kg(left) + kg(right) : cut * refined_n;
-            if (trace_count(n, refined_n) && trace_mass(mass, refined_mass))
+            if (below_mass_floor(mass, refined_mass) || (trace_count(n, refined_n) && trace_mass(mass, refined_mass)))
                 continue;
             compare(result.crossing, j, n, refined_n, forward ? "forward count" : "backward count");
             compare(result.crossing, j, mass, refined_mass, forward ? "forward kg" : "backward kg");
@@ -236,7 +243,8 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
 
     using eqmom_source_detail::SubstepSchedule;
     if (!(controls.relative_tolerance > 0 && controls.relative_tolerance < 1 &&
-            nonnegative(controls.absolute_moment_tolerance) && controls.max_halvings <= 20))
+            nonnegative(controls.absolute_moment_tolerance) && nonnegative(controls.absolute_mass_tolerance_kg) &&
+            controls.max_halvings <= 20))
         return rejected(InvalidInput, "Invalid EQMOM step-doubling controls.");
 
     SubstepSchedule accepted_schedule;

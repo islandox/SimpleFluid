@@ -913,7 +913,13 @@ void validate_mapped_allocations(const EqmomPopulationSchema& schema, const Eqmo
     };
     if (schema.has_overlap())
     {
-        const eqmom_source_detail::EqmomOverlap routing(schema);
+        eqmom_source_detail::EqmomOverlap routing(schema);
+        if (record.dissolved_film && !record.dissolved_film->retention.empty())
+        {
+            require(record.dissolved_film->retention.size() == schema.segments().size(),
+                "Invalid EQMOM frozen film retention layout.");
+            routing.retention = record.dissolved_film->retention;
+        }
         using FilmBranch = std::tuple<std::size_t, std::optional<std::size_t>, double, double, double>;
         std::vector<FilmBranch> expected_film, recorded_film;
         using Terminal = std::tuple<EqmomAllocationKind, std::size_t, double>;

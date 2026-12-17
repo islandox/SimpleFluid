@@ -1304,6 +1304,60 @@ TEST(EqmomPopulationEventsTest, StepDoublingExhaustionReportsRejectedTrialAndMom
     EXPECT_FALSE(disagreed.endpoint);
 }
 
+TEST(EqmomPopulationEventsTest, MassControlsDefaultToZeroAndRejectInvalidValues)
+{
+    const auto schema = make_family({0., 1.});
+    const auto pre = dirac(schema, .5);
+    const auto events = batch(schema, 1.);
+    EqmomSubstepControls controls;
+    EXPECT_EQ(controls.source.minimum_overlap_transfer_mass_kg, 0.);
+    EXPECT_EQ(controls.absolute_mass_tolerance_kg, 0.);
+    for (const double invalid : {-1., inf, std::numeric_limits<double>::quiet_NaN()})
+    {
+        SCOPED_TRACE(invalid);
+        controls.source.minimum_overlap_transfer_mass_kg = invalid;
+        EXPECT_EQ(advance_eqmom_population(schema, pre.species, pre.population, events, controls.source).status,
+            Status::InvalidInput);
+        controls.source.minimum_overlap_transfer_mass_kg = 0.;
+        controls.absolute_mass_tolerance_kg = invalid;
+        EXPECT_EQ(advance_eqmom_population_substepped(schema, pre.species, pre.population, events, controls).status,
+            Status::InvalidInput);
+    }
+}
+
+TEST(EqmomPopulationEventsTest, AbsoluteMassToleranceRequiresBothSegmentEndpoints)
+{
+    const auto schema = make_family({0., 1.});
+    auto events = batch(schema, 1.);
+    events.disappearance =
+        EqmomDisappearanceLaw{[](double, std::uint32_t) { return .5; }, {.5}, EqmomPhaseExchange::Dissolved};
+    const auto run = [&](double count, double tolerance)
+    {
+        const double kg = .5 * count;
+        const auto pre = initial(schema, count, kg, {{count, kg, .25 * count}});
+        return advance_eqmom_population_substepped(schema, pre.species, pre.population, events,
+            {.relative_tolerance = .02,
+                .absolute_moment_tolerance = 0.,
+                .max_halvings = 0,
+                .absolute_mass_tolerance_kg = tolerance});
+    };
+    // Full and two half-steps leave 1/2 and 9/16 of the entire family.
+    // Their relative discrepancy is 1/9, independent of the initial inventory.
+    constexpr double count = 0x1p-88, kg = .5 * count;
+    for (const auto& rejected : {run(count, 0.), run(count, .53125 * kg), run(1., kg)})
+    {
+        EXPECT_EQ(rejected.status, Status::StepSizeExhausted) << rejected.diagnostic;
+        EXPECT_TRUE(rejected.diagnostic.contains("moment tolerance")) << rejected.diagnostic;
+        EXPECT_FALSE(rejected.endpoint);
+        EXPECT_TRUE(rejected.replay.empty());
+    }
+    const auto accepted = run(count, .5625 * kg);
+    ASSERT_TRUE(accepted.accepted()) << accepted.diagnostic;
+    EXPECT_EQ(accepted.refinements, 0u);
+    EXPECT_EQ(accepted.endpoint->population.number, .5625 * count);
+    EXPECT_EQ(mass(schema, *accepted.endpoint), .5625 * kg);
+}
+
 // Manufacture certified full and refined endpoints with independent atom
 // rates. With no film or growth the half-step rates integrate to one second.
 EqmomPopulationAdvance compare_births(const EqmomPopulationSchema& schema, std::vector<EqmomBirthAtom> full,
@@ -3892,16 +3946,18 @@ TEST(EqmomPreviewTaskTest, DetachedEqualsSerial)
                     *schema, 1123580636038866.8, 2.2767777218502192e-21,
                     {EqmomBetaBirthWidthBasis::FractionOfNearestEndpointDistance, .01}, EqmomPhaseExchange::Dissolved)};
             const E::StageEvents stages = [events](const CellSpeciesState&, double, double) { return events; };
-            E::EqmomPreviewTask task{schema, input->species, input->population, events, stages,
-                E::SubstepSchedule{}, EqmomBetaReductionPolicy::qualification(), accuracy};
+            E::EqmomPreviewTask task{schema, input->species, input->population, events, stages, E::SubstepSchedule{},
+                {.relative_tolerance = accuracy,
+                    .absolute_moment_tolerance = 0.,
+                    .beta_reduction = EqmomBetaReductionPolicy::qualification()}};
             auto serial_schedule = *task.schedule;
             E::BoussinesqSourceReceipts receipts;
             const auto serial = accuracy > 0
-                ? E::advance_substepped(*schema, input->species, input->population, events,
-                      {.relative_tolerance = accuracy, .absolute_moment_tolerance = 0.}, stages,
-                      &serial_schedule, &*task.reduction, false, &receipts)
-                : E::advance_once(*schema, input->species, input->population, events, {}, &*task.reduction,
-                      false, &receipts);
+                                    ? E::advance_substepped(*schema, input->species, input->population, events,
+                                          {.relative_tolerance = accuracy, .absolute_moment_tolerance = 0.}, stages,
+                                          &serial_schedule, &*task.controls.beta_reduction, false, &receipts)
+                                    : E::advance_once(*schema, input->species, input->population, events, {},
+                                          &*task.controls.beta_reduction, false, &receipts);
             ASSERT_TRUE(serial.accepted()) << serial.diagnostic;
             const auto result = E::evaluate_eqmom_preview(task);
             EXPECT_TRUE(std::ranges::equal(result.advance.endpoint->moments.moments,
@@ -3938,7 +3994,7 @@ TEST(EqmomPreviewTaskTest, DetachedFilmRetainsGrossRoutesAndNativeStocks)
         const double change = (2. / 3.) * (x - 3. / 8.) * (7. / 8. - x);
         return EqmomFilmValues{1., 1., solved - change};
     }};
-    E::EqmomPreviewTask task{schema, pre.species, pre.population, events, {}, {}, {}, 0.};
+    E::EqmomPreviewTask task{schema, pre.species, pre.population, events, {}, {}, {.relative_tolerance = 0.}};
     E::BoussinesqSourceReceipts receipts;
     const auto ordinary = E::advance_once(*schema, pre.species, pre.population, events, {}, nullptr, false, &receipts);
     ASSERT_TRUE(ordinary.accepted()) << ordinary.diagnostic;
@@ -4374,7 +4430,7 @@ void check_run26_panel(double weight, bool discontinuous = false, unsigned depth
             const double loss = discontinuous && x > std::lerp(run26_lo, run26_hi, .37) ? 2e-22 : 1e-22;
             return EqmomFilmValues{loss / eqmom_test::hydrogen_kg_per_mol, 1., 2.};
         }};
-    const eqmom_event_detail::SourceWork work{schema, events, controls, frozen, false, nullptr, {}};
+    eqmom_event_detail::SourceWork work{schema, events, controls, frozen, false, nullptr, {}};
     std::vector<EqmomSecondaryPoint> points;
     std::vector<eqmom_event_detail::FilmSample> samples;
     double solved = 0.;
@@ -4499,7 +4555,7 @@ TEST(EqmomOverlapTest, Run27LargeBetaPanelRetainsPositiveSubnormalFilmWeight)
     events.film =
         EqmomImplicitFilm{7, 1., [](const EqmomSecondaryPoint&, std::uint32_t) { return EqmomFilmValues{1., 1., 1.}; }};
     const EqmomSourceControls controls;
-    const eqmom_event_detail::SourceWork work{schema, events, controls, frozen, false, nullptr, {}};
+    eqmom_event_detail::SourceWork work{schema, events, controls, frozen, false, nullptr, {}};
     std::vector<EqmomSecondaryPoint> points;
     std::vector<eqmom_event_detail::FilmSample> samples;
     double solved = 0.;
@@ -4675,7 +4731,7 @@ TEST(EqmomOverlapTest, Run28Cell24409ContinuousFilmAcceptsTheRoutedNarrowPanel)
             return EqmomFilmValues{gain / eqmom_test::hydrogen_kg_per_mol, 1., 0.};
         }};
     const EqmomSourceControls controls;
-    const eqmom_event_detail::SourceWork work{schema, events, controls, frozen, false, nullptr, {}};
+    eqmom_event_detail::SourceWork work{schema, events, controls, frozen, false, nullptr, {}};
     ASSERT_TRUE(work.overlap);
     std::vector<EqmomSecondaryPoint> points;
     std::vector<eqmom_event_detail::FilmSample> samples;
@@ -4821,6 +4877,210 @@ TEST(EqmomOverlapTest, Run22ContinuousFilmConservesTinyBetaDonorAcrossJoin0)
     EXPECT_EQ(growth.crossings[0].backward_count, 0.);
     near_source(growth.endpoint->population.number, donor.weight, source_roundoff);
     near_source(mass(schema, *growth.endpoint) * molar_mass - initial_kg, loss_kg, controls.relative_tolerance);
+}
+
+constexpr double overlap_floor_kg = 1.67e-27;
+
+TEST(EqmomOverlapTest, ContinuousOverlapFloorRetainsTheNativeDonorUnlessSupportIsLost)
+{
+    const auto schema = eqmom_test::native_overlap_schema();
+    const auto& donor = schema.segments()[1];
+    const double molar_mass = schema.mixture_molar_mass_kg_per_mol();
+    const double target = eqmom_test::overlap_mass(schema, 1, .75);
+    // In one second a bubble moves 1/8 of the way to the target in kg.
+    // The Beta(2,2) count above the preimage of the overlap start is
+    // (1-x)^2 (1+2x). Even counting that whole tail at the donor cut is safe.
+    constexpr double count = 0x1p-36;
+    const double preimage = (8 * schema.segments()[2].lower_mass_kg - target) / 7;
+    const double low = std::cbrt(donor.lower_mass_kg);
+    const double x = (std::cbrt(preimage) - low) / (std::cbrt(donor.upper_mass_kg) - low);
+    ASSERT_LT(count * (1 - x) * (1 - x) * (1 + 2 * x) * donor.upper_mass_kg, overlap_floor_kg);
+    ASSERT_GT(count * donor.upper_mass_kg, overlap_floor_kg);
+    for (const auto [number, goal] : {std::pair{count, target}, std::pair{4096 * count, target},
+             std::pair{count / 16, eqmom_test::overlap_mass(schema, 1, 1.25)}})
+    {
+        SCOPED_TRACE(number);
+        eqmom_test::NativeOverlapInput pre(schema);
+        pre.beta22(1, number);
+        pre.pack(1.);
+        auto events = batch(schema, 1.);
+        events.film = EqmomImplicitFilm{7, 1., [=](const EqmomSecondaryPoint& p, std::uint32_t)
+            { return EqmomFilmValues{goal / (8 * molar_mass), 1., p.physical_mass_kg / goal}; }};
+        const auto ordinary = advance_eqmom_population(schema, pre.species, pre.population, events);
+        ASSERT_TRUE(ordinary.accepted()) << ordinary.diagnostic;
+        const auto& crossing = ordinary.crossings.at(1);
+        ASSERT_GT(crossing.forward_count, 0.);
+        ASSERT_TRUE(std::isnormal(crossing.left_incidence.at(0)));
+        const auto controlled = advance_eqmom_population(
+            schema, pre.species, pre.population, events, {.minimum_overlap_transfer_mass_kg = overlap_floor_kg});
+        ASSERT_TRUE(controlled.accepted()) << controlled.diagnostic;
+        const auto& next = *controlled.endpoint;
+        if (number != count)
+        {
+            // Ordinary routing applies above the floor and when any part exits the support.
+            if (number > count)
+                EXPECT_GT(crossing.left_incidence.front(), overlap_floor_kg);
+            else
+                EXPECT_LT(number * goal, overlap_floor_kg);
+            EXPECT_EQ(next.moments, ordinary.endpoint->moments);
+            EXPECT_EQ(controlled.crossings.at(1).forward_count, crossing.forward_count);
+            EXPECT_EQ(controlled.crossings.at(1).left_incidence, crossing.left_incidence);
+            continue;
+        }
+        EXPECT_LT(crossing.left_incidence.front(), overlap_floor_kg);
+        EXPECT_EQ(next.population.number, count);
+        EXPECT_EQ(next.moments.segment(schema, 1).front(), count);
+        EXPECT_EQ(next.moments.segment(schema, 2).front(), 0.);
+        const double before = pre.species.dispersedPopulations.front().amounts.front() * molar_mass;
+        const double expected = (7 * before + count * goal) / 8;
+        near_source(mass(schema, next) * molar_mass, expected, source_roundoff);
+        near_source(mass(schema, *ordinary.endpoint) * molar_mass, expected, source_roundoff);
+        ASSERT_EQ(controlled.replay.size(), 1u);
+        for (const auto& join : controlled.replay.front()->crossings)
+        {
+            EXPECT_EQ(join.forward_count, 0.);
+            EXPECT_EQ(join.backward_count, 0.);
+            EXPECT_EQ(join.left_incidence.at(0), 0.);
+            EXPECT_EQ(join.right_incidence.at(0), 0.);
+        }
+        // Account for each actual packet in exact arithmetic, independently of quadrature error.
+        Rational count_delta, mass_delta;
+        for (const auto& event : controlled.replay.front()->allocations)
+        {
+            const bool destination = event.kind == EqmomAllocationKind::FilmDestination;
+            if (destination)
+                EXPECT_EQ(event.second_donor_segment, event.donor_segment);
+            else
+                ASSERT_EQ(event.kind, EqmomAllocationKind::Film);
+            const Rational n = destination ? event.count : -event.count;
+            count_delta += n;
+            mass_delta += n * event.product_mass_kg;
+        }
+        EXPECT_EQ(count_delta, 0);
+        EXPECT_EQ(mass_delta, 0);
+    }
+}
+
+TEST(EqmomOverlapTest, ContinuousBackwardOverlapFloorUsesTheLowerTail)
+{
+    const auto schema = eqmom_test::native_overlap_schema();
+    const auto& donor = schema.segments()[1];
+    const double edge = schema.segments()[0].upper_mass_kg;
+    const double target = eqmom_test::overlap_mass(schema, 0, .25);
+    constexpr double count = 0x1p-29;
+    const double x = (std::cbrt((8 * edge - target) / 7) - std::cbrt(donor.lower_mass_kg)) /
+                     (std::cbrt(donor.upper_mass_kg) - std::cbrt(donor.lower_mass_kg));
+    // Beta(2,2) cumulative count at the last backward preimage.
+    ASSERT_LT(count * x * x * (3 - 2 * x) * edge, overlap_floor_kg);
+    ASSERT_GT(count * edge, overlap_floor_kg);
+    eqmom_test::NativeOverlapInput pre(schema);
+    pre.beta22(1, count);
+    pre.pack(1.);
+    auto events = batch(schema, 1.);
+    events.film = EqmomImplicitFilm{7, 1., [=](const EqmomSecondaryPoint& p, std::uint32_t)
+        { return EqmomFilmValues{target / (8 * eqmom_test::hydrogen_kg_per_mol), 1., p.physical_mass_kg / target}; }};
+    const auto ordinary = advance_eqmom_population(schema, pre.species, pre.population, events);
+    ASSERT_TRUE(ordinary.accepted()) << ordinary.diagnostic;
+    EXPECT_GT(ordinary.crossings[0].backward_count, 0.);
+    const auto retained = advance_eqmom_population(
+        schema, pre.species, pre.population, events, {.minimum_overlap_transfer_mass_kg = overlap_floor_kg});
+    ASSERT_TRUE(retained.accepted()) << retained.diagnostic;
+    EXPECT_EQ(retained.crossings[0].backward_count, 0.);
+    EXPECT_EQ(retained.crossings[0].right_incidence.front(), 0.);
+    EXPECT_EQ(retained.endpoint->moments.segment(schema, 1).front(), count);
+}
+
+TEST(EqmomOverlapTest, DiscreteBackwardOverlapFloorCannotRetainAnEscapingAtom)
+{
+    const auto schema = overlapping_family();
+    constexpr double count = 0x1p-96, from = 64.;
+    const auto pre = coordinate_atom(schema, count, from);
+    ASSERT_LT(from * count, overlap_floor_kg);
+    // The right donor starts at the top of [27,64]. Reaching its lower edge forces transfer.
+    for (const double to : {42.875, 27., 15.625})
+    {
+        SCOPED_TRACE(to);
+        auto events = batch(schema, 1.);
+        events.film = EqmomImplicitFilm{
+            7, 1., [=](const EqmomSecondaryPoint&, std::uint32_t) { return EqmomFilmValues{1., 1., 64. + from - to}; }};
+        const auto ordinary = advance_eqmom_population(schema, pre.species, pre.population, events);
+        ASSERT_TRUE(ordinary.accepted()) << ordinary.diagnostic;
+        EXPECT_GT(ordinary.crossings.at(0).backward_count, 0.);
+        const auto controlled = advance_eqmom_population(
+            schema, pre.species, pre.population, events, {.minimum_overlap_transfer_mass_kg = overlap_floor_kg});
+        ASSERT_TRUE(controlled.accepted()) << controlled.diagnostic;
+        const auto& join = controlled.crossings.at(0);
+        EXPECT_EQ(join.backward_count, to > 27. ? 0. : count);
+        EXPECT_EQ(join.right_incidence.at(0), to > 27. ? 0. : ordinary.crossings.at(0).right_incidence.at(0));
+        const auto arrived = controlled.endpoint->quadrature.segment(to > 27. ? 1 : 0);
+        ASSERT_EQ(arrived.size(), 1u);
+        EXPECT_EQ(arrived.front().weight, count);
+        near_source(arrived.front().physical_mass_kg, to, source_roundoff);
+    }
+}
+
+TEST(EqmomOverlapTest, AbsoluteMassToleranceAcceptsTwoRetainedHalvesAcrossTheOverlapFloor)
+{
+    const auto schema = overlapping_family();
+    constexpr double count = 0x1p-94, from = 28., to = 36., increment = to - from;
+    const auto pre = coordinate_atom(schema, count, from);
+    // The second half starts in the slower region. Its final mass is
+    // (1/2 + 1/16) of the full increment above the original mass.
+    ASSERT_GT(count * to, overlap_floor_kg);
+    ASSERT_LT(count * (from + .5625 * increment), overlap_floor_kg);
+    auto events = batch(schema, 1.);
+    events.film = EqmomImplicitFilm{7, 1., [=](const EqmomSecondaryPoint& p, std::uint32_t)
+        {
+            const double rate = p.physical_mass_kg < from + .25 * increment ? increment : increment / 8;
+            return EqmomFilmValues{rate / 64., 1., 0.};
+        }};
+    EqmomSubstepControls controls{.source = {.minimum_overlap_transfer_mass_kg = overlap_floor_kg},
+        .relative_tolerance = .02,
+        .absolute_moment_tolerance = 0.,
+        .max_halvings = 0};
+    const auto full = advance_eqmom_population(schema, pre.species, pre.population, events, controls.source);
+    ASSERT_TRUE(full.accepted()) << full.diagnostic;
+    const double gross = full.crossings.at(0).left_incidence.at(0);
+    ASSERT_GT(gross, 0.);
+    ASSERT_LT(gross, 2 * overlap_floor_kg);
+    auto half = events;
+    half.duration_s = .5;
+    const auto first = advance_eqmom_population(schema, pre.species, pre.population, half, controls.source);
+    ASSERT_TRUE(first.accepted()) << first.diagnostic;
+    EXPECT_EQ(first.crossings.at(0).forward_count, 0.);
+    half.start_time_s = .5;
+    const auto unfiltered = advance_eqmom_population(schema, first.endpoint->species, first.endpoint->population, half);
+    ASSERT_TRUE(unfiltered.accepted()) << unfiltered.diagnostic;
+    EXPECT_GT(unfiltered.crossings.at(0).forward_count, 0.);
+    for (const double tolerance : {0., gross / 2})
+    {
+        controls.absolute_mass_tolerance_kg = tolerance;
+        const auto rejected =
+            advance_eqmom_population_substepped(schema, pre.species, pre.population, events, controls);
+        EXPECT_EQ(rejected.status, Status::StepSizeExhausted) << rejected.diagnostic;
+        EXPECT_TRUE(rejected.diagnostic.contains("gross crossing tolerance")) << rejected.diagnostic;
+        EXPECT_FALSE(rejected.endpoint);
+    }
+    controls.absolute_mass_tolerance_kg = 2 * overlap_floor_kg;
+    const auto result = advance_eqmom_population_substepped(schema, pre.species, pre.population, events, controls);
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    EXPECT_EQ(result.attempted_steps, 3u);
+    EXPECT_EQ(result.refinements, 0u);
+    EXPECT_EQ(result.crossing_refinements, 0u);
+    ASSERT_EQ(result.replay.size(), 2u);
+    for (const auto& step : result.replay)
+    {
+        EXPECT_EQ(step->crossings.at(0).forward_count, 0.);
+        EXPECT_EQ(step->crossings.at(0).left_incidence.at(0), 0.);
+    }
+    eqmom_source_detail::EqmomPreviewTask task{
+        std::make_shared<const EqmomPopulationSchema>(schema), pre.species, pre.population, events, {}, {}, controls};
+    const auto preview = eqmom_source_detail::evaluate_eqmom_preview(task);
+    check_compact_receipts(schema, result, preview.advance, preview.receipts);
+    const auto retained = result.endpoint->quadrature.segment(0);
+    ASSERT_EQ(retained.size(), 1u);
+    EXPECT_EQ(retained.front().weight, count);
+    near_source(retained.front().physical_mass_kg, from + .5625 * increment, source_roundoff);
 }
 
 TEST(EqmomOverlapTest, NativeFirstOccupationResolvesStep12WithoutAnAbsoluteFloor)
@@ -5615,8 +5875,8 @@ TEST(EqmomOverlapTest, TwoJoinFilmRoutesBothDirectionsThroughAnEmptyMiddleSegmen
             EXPECT_EQ(preview.crossings[i].left_incidence, routed.crossings[i].left_incidence);
             EXPECT_EQ(preview.crossings[i].right_incidence, routed.crossings[i].right_incidence);
         }
-        eqmom_source_detail::EqmomPreviewTask task{
-            std::make_shared<const EqmomPopulationSchema>(chain), pre.species, pre.population, events, {}, {}, {}, 0.};
+        eqmom_source_detail::EqmomPreviewTask task{std::make_shared<const EqmomPopulationSchema>(chain), pre.species,
+            pre.population, events, {}, {}, {.relative_tolerance = 0.}};
         const auto detached = eqmom_source_detail::evaluate_eqmom_preview(task);
         ASSERT_TRUE(detached.advance.accepted()) << detached.advance.diagnostic;
         EXPECT_EQ(detached.receipts.exchanges, compact.exchanges);
@@ -6135,6 +6395,34 @@ TEST(EqmomOverlapTest, MonotoneSubstepsPreserveAnalyticLabelWeightsAcrossTwoJoin
     EXPECT_GE(exponent, .85);
     EXPECT_LE(exponent, 1.15);
     RecordProperty("small_step_exponent", ::testing::PrintToString(exponent));
+}
+
+TEST(EqmomOverlapTest, OverlapFloorCombinesBothPrimaryAtomsOfOneDonor)
+{
+    const auto schema = overlap_family(make_eqmom_overlapping_segments(chain_specs(), {.75, .75}));
+    constexpr std::array pivots{QbmmAtom{1., physical_cube(.8125)}, QbmmAtom{1., physical_cube(.9375)}};
+    constexpr double kg = pivots[0].mass_over_scale + pivots[1].mass_over_scale;
+    CellSpeciesState stock(schema.catalog());
+    stock.dispersedPopulations = {{"bubbles", {kg}}};
+    stock.set_amount(schema.catalog(), 7, Phase::Dissolved, 64.);
+    const EqmomPopulationState pre{2., eqmom_migrate_mass_pivots(schema, 2., std::array{kg}, pivots)};
+    auto events = batch(schema, 1.);
+    // With two unit weights each bubble gains 1/32 kg. Both remain
+    // below 1 kg individually, while their total remains above it.
+    events.film = EqmomImplicitFilm{
+        7, 1., [](const EqmomSecondaryPoint&, std::uint32_t) { return EqmomFilmValues{1., 1., 64. - 3. / 32}; }};
+    constexpr double total = kg + 2. / 32;
+    const auto split =
+        advance_eqmom_population(schema, stock, pre, events, {.minimum_overlap_transfer_mass_kg = total});
+    ASSERT_TRUE(split.accepted()) << split.diagnostic;
+    ASSERT_EQ(split.replay.front()->predecessor_samples.size(), 2u);
+    EXPECT_GT(split.crossings.at(0).forward_count, 0.);
+    const auto retained = advance_eqmom_population(
+        schema, stock, pre, events, {.minimum_overlap_transfer_mass_kg = std::nextafter(total, inf)});
+    ASSERT_TRUE(retained.accepted()) << retained.diagnostic;
+    EXPECT_EQ(retained.crossings.at(0).forward_count, 0.);
+    EXPECT_EQ(retained.endpoint->moments.segment(schema, 0).front(), 2.);
+    near_source(mass(schema, *retained.endpoint), kg + 2. / 32, source_roundoff);
 }
 
 TEST(EqmomOverlapTest, OppositeJoinTrafficRetainsDifferentMassesAndDonorVelocities)
