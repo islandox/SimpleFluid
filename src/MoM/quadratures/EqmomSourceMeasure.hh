@@ -38,6 +38,12 @@ struct MeasureNode
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL double density(
     EqmomKernelKind kernel, const EqmomPrimaryComponent& component, double local);
 
+/** Omission proof for an exhausted routed panel with subnormal total count.
+ * Requires a normal parent and all five enclosing probabilities at most 2^-200.
+ */
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL bool negligible_subnormal_count(
+    EqmomKernelKind kernel, const EqmomPrimaryComponent& component, double lo, double hi);
+
 /** Positive rule checked through order four against the restricted measure.
  * For a normal parent count, a failed numerical certificate may omit a
  * tail only if all five enclosing probabilities are at most 2^-200 and
