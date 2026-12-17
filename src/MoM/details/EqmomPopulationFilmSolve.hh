@@ -26,7 +26,7 @@ public:
     EqmomFilmValues values(const EqmomImplicitFilm& law, const EqmomSecondaryPoint& point, std::uint32_t regime);
 
 private:
-    static constexpr std::size_t max_entries = 512;
+    static constexpr std::size_t max_entries = 2048;
     struct Entry
     {
         std::uint64_t mass_bits;
