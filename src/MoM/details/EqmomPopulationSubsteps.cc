@@ -57,7 +57,7 @@ EqmomPopulationAdvance exhausted_trial(const char* stage, const EqmomPopulationA
     return rejected(StepSizeExhausted, std::move(message).str(), failed.shortfall);
 }
 
-constexpr double family_relative_floor = 1e-12;
+constexpr double family_relative_floor = 1e-8;
 
 struct FamilyScale
 {
