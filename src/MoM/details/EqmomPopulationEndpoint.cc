@@ -182,6 +182,9 @@ std::vector<double> reconcile_species(
         {
             const double before = initial.amount(catalog, id, other);
             const double after = finish_stock(*stock, s, before, id, other);
+            if (work.budget.maximum > 0 && other == SpeciesPhase::Dissolved && id == work.batch.film->species)
+                require(agrees(after, work.budget.endpoint, roundoff, before), InconsistentEndpoint,
+                    "EQMOM film and birth exchanges disagree with the coupled dissolved endpoint.");
             endpoint.species.set_amount(catalog, id, other, after);
             balance += after;
             balance += -before;

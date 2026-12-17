@@ -192,6 +192,27 @@ The routed film check accepts an empty restriction from the positive rule immedi
 
 The v3 qualification fixtures cover fixed cubic-coordinate birth and reduction stocks in `NativeImplicit`, `KineticEuler`, and both SSPRK2 limiters. They check directional native species, kg and all raw orders, including retained donor stocks. A broadened v3 birth also supplies the closed planar piston with zero and active capillarity and the capillary-free absorbing-cap cases with kinetic or supplied linear drift. The piston fixtures check work volume, pressure work, accepted geometry epoch, and rollback after a kinetic callback rejects on one rank. These cases exercise the documented support combinations.
 
+### Conditional EQMOM births
+
+An unset `EqmomEventBatch::birth_equilibrium_mol_per_m3` preserves unconditional births.
+Setting a finite $c_*\ge0$ supplies one Filippov switch for all potential birth rates in the batch.
+It requires pure-species implicit film, positive frozen liquid volume $V_\ell$, dissolved birth
+counterparts and, for overlap, a dissolved lower outlet. Providers supply maximum rates even
+below threshold when predecessor bubbles can dissolve. Chemistry has already updated the stock.
+
+Let $F_h(n)$ be signed uptake by the predecessor and $B=h\sum_j R_{\max,j}\nu_j$ the
+maximum birth debit in moles. Each $\nu_j$ uses the targeted or integrated physical mass per
+bubble. At $n_*=V_\ell c_*$ compute $D_*=n_0-n_*-F_h(n_*)$. For $0\le D_*\le B$ the
+endpoint slides at $n_*$ with debit $b=D_*$. Otherwise solve $n_1+F_h(n_1)+b=n_0$
+with $b=0$ below the switch or $b=B$ above it. Zero capacity leaves film unchanged.
+Every birth count, moment and replay packet uses the same duty $b/B$ for $B>0$.
+
+The original donor must cover $b+\max(F_h(n_1),0)$. A shortfall or an atomic exit that
+skips the root requires refinement. Newborns first see film in the next chronological
+trial. Boussinesq recomputes liquid volume between trials. Low-Mach uses the rate-state
+volume and replays accepted transfers during pressure iteration. Duty adds no restart
+state. Rebuild C++ batch producers and consumers together because the batch layout changed.
+
 ### EQMOM source step doubling
 
 Compare one full step with two chronological half-steps in the same cell and family.

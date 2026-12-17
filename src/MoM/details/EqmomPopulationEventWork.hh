@@ -104,6 +104,15 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL CompactStepReceipts
     void append_to(BoussinesqSourceReceipts& result, Sum& lower_exits_total) const;
 };
 
+// Integrated moles in one trial. A zero maximum leaves the film solver unchanged.
+struct SIMPLEFLUID_EQUATIONS_LOCAL BirthBudget
+{
+    double maximum = 0, threshold_increment = 0, debit = 0, endpoint = 0;
+
+    // True only when the threshold evaluation itself solves the inclusion.
+    bool select(double available_at_threshold);
+};
+
 struct SIMPLEFLUID_EQUATIONS_LOCAL SourceWork
 {
     const EqmomPopulationSchema& schema;
@@ -116,6 +125,7 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL SourceWork
     MomentSums external;
     MomentSums forward, backward;
     std::vector<eqmom_join_detail::TransferSum> forward_kg, backward_kg, net_kg;
+    BirthBudget budget;
     Sum born, coalesced, broken, disappeared, outlet;
     bool retain_replay, exact_film_identity = false;
     CompactStepReceipts* compact;
@@ -176,6 +186,7 @@ SIMPLEFLUID_EQUATIONS_LOCAL bool has_coalescence(const EqmomCoalescenceLaw& law)
 SIMPLEFLUID_EQUATIONS_LOCAL void certify_support(const SourceWork& work);
 SIMPLEFLUID_EQUATIONS_LOCAL void integrate_donors(SourceWork& work);
 SIMPLEFLUID_EQUATIONS_LOCAL void integrate_pairs(SourceWork& work);
+SIMPLEFLUID_EQUATIONS_LOCAL double maximum_birth_debit(const SourceWork& work, double molar_mass);
 SIMPLEFLUID_EQUATIONS_LOCAL std::optional<EqmomPrimaryComponent> births(SourceWork& work, bool handoff);
 SIMPLEFLUID_EQUATIONS_LOCAL void film(SourceWork& work, const CellSpeciesState& initial, FilmCoefficientReuse* reuse);
 

@@ -587,7 +587,11 @@ void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor
     const EqmomThermalCounterpartBinding* bound_phase = phase ? &phase_binding(config, *phase) : nullptr;
     const EqmomThermalReservoirBinding* bound_reservoir = reservoir ? &reservoir_binding(config, *reservoir) : nullptr;
     const bool shared_film = dissolved_film && allocation.kind == EqmomAllocationKind::Film;
-    const bool shared_outlet = dissolved_film && allocation.kind == EqmomAllocationKind::LowerOutlet;
+    // A conditional discrete film can share the dissolved donor while its
+    // hard-cut terminal material goes to a separate compartment.
+    const bool shared_outlet = dissolved_film && allocation.kind == EqmomAllocationKind::LowerOutlet &&
+                               (dissolved_film->includes_lower_outlet || dissolved_film->exhausted_original_stock ||
+                                   (phase && *phase == EqmomPhaseExchange::Dissolved));
     const bool grouped = grouped_film_species && (shared_film || shared_outlet);
     std::optional<FilmEnthalpyPacket> film_packet;
     double signed_mass = mass_change;

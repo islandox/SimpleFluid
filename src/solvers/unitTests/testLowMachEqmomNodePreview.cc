@@ -6,6 +6,7 @@
 #include "solvers/unitTests/LowMachEqmomNativeFixtures.hh"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <bit>
 #include <chrono>
@@ -344,6 +345,7 @@ TEST_F(LowMachEqmomNodePreview, VacantFamiliesKeepValidationAndAdmitBirths)
     problem.initialize();
     const auto original = problem.flow->state();
     bool invalid = false, birth = false;
+    std::optional<double> equilibrium;
     Coupler coupling(problem.flow,
         problem.reacting(
             [&](const MixtureEqmomContext& ctx)
@@ -352,7 +354,17 @@ TEST_F(LowMachEqmomNodePreview, VacantFamiliesKeepValidationAndAdmitBirths)
                 if (invalid && ctx.owned_cell == 1)
                     batch.disappearance.emplace(); // No rate or support bounds, even an empty donor must reject.
                 else if (birth)
+                {
                     batch.birth_atoms.push_back({2., .5, EqmomPhaseExchange::Dissolved});
+                    if (equilibrium)
+                    {
+                        batch.birth_equilibrium_mol_per_m3 = equilibrium;
+                        batch.lower_outlet = EqmomPhaseExchange::Dissolved;
+                        // The adapter must replace this volume with the rate-state liquid volume, .75/16.
+                        batch.film = EqmomImplicitFilm{dissolved_species, 1.,
+                            [](const EqmomSecondaryPoint&, std::uint32_t) { return EqmomFilmValues{0., 0., 0.}; }};
+                    }
+                }
                 return batch;
             },
             Execution::DetachedThreadSafe));
@@ -361,21 +373,46 @@ TEST_F(LowMachEqmomNodePreview, VacantFamiliesKeepValidationAndAdmitBirths)
     EXPECT_THROW((void) coupling.preview(dt), std::exception);
     same_state(problem.flow->state(), original);
     invalid = false;
-    for (bool active : {false, true})
+    struct BirthCase
     {
-        birth = active;
+        bool offered;
+        std::optional<double> threshold;
+        double count;
+    };
+    const std::array cases{BirthCase{false, std::nullopt, 0.}, BirthCase{true, std::nullopt, .25},
+        BirthCase{true, 4., .125}, BirthCase{true, 8., 0.}};
+    for (const auto& test : cases)
+    {
+        birth = test.offered;
+        equilibrium = test.threshold;
         const auto candidate = coupling.preview(dt);
         ScopedSetting off(mode, "off");
         const auto reference = coupling.preview(dt);
         same_state(candidate.state(), reference.state());
         same_diagnostics(candidate.diagnostics(), reference.diagnostics());
-        for (const auto& row : candidate.eqmom_source_receipt()->cells)
+        const auto& receipt = *candidate.eqmom_source_receipt();
+        const auto& expected = *reference.eqmom_source_receipt();
+        same_bits(receipt.final_moles, expected.final_moles);
+        for (std::size_t c = 0; c < receipt.cells.size(); ++c)
         {
-            const auto& source = row.at(bubble_phase).value();
+            const auto& source = receipt.cells[c].at(bubble_phase).value();
             EXPECT_EQ(source.predecessor.population.number, 0.);
-            EXPECT_EQ(source.successor.population.number, active ? .25 : 0.);
-            EXPECT_EQ(source.successor.moles[1], active ? .125 : 0.);
-            EXPECT_EQ(source.replay.size(), 1u);
+            // All masses, volumes and rate products in this fixture are dyadic.
+            EXPECT_EQ(source.successor.population.number, test.count);
+            EXPECT_EQ(source.successor.moles[1], .5 * test.count);
+            EXPECT_EQ(receipt.final_moles[c][liquid_phase][1], .25 - .5 * test.count);
+            ASSERT_EQ(source.replay.size(), 1u);
+            const auto& allocations = source.replay.front()->allocations;
+            if (test.count == 0.)
+                EXPECT_TRUE(allocations.empty());
+            else
+            {
+                ASSERT_EQ(allocations.size(), 1u);
+                const auto& expected_allocations = expected.cells[c].at(bubble_phase)->replay.front()->allocations;
+                ASSERT_EQ(expected_allocations.size(), 1u);
+                EXPECT_EQ(allocations.front().kind, EqmomAllocationKind::Birth);
+                same_bits(allocations.front().count, expected_allocations.front().count);
+            }
         }
     }
 }

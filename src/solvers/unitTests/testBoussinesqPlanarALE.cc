@@ -4251,14 +4251,17 @@ TEST(BoussinesqSpeciesPlanarALETest, EqmomMassTargetedNucleationUsesTheActualCel
     }
 }
 
-void check_prepared_eqmom_publication(bool native_beta1)
+void check_prepared_eqmom_publication(bool native_beta1, bool conditional_birth = false)
 {
+    SCOPED_TRACE(conditional_birth ? "conditional births" : "unconditional births");
     namespace M = SimpleFluid::Testing::ReactingMixture;
     namespace R = SimpleFluid::Reacting;
     namespace E = R::eqmom_source_detail;
     namespace B = R::native_beta1_test;
     using Flow = R::LowMachMixtureSolver;
     constexpr double cut_mass = 1e-11, target = cut_mass / 8;
+    constexpr double tail_count_density = 32000., film_coefficient = 1e-9, threshold = .2;
+    constexpr double dt = .01, gas_molar_mass = .002;
     M::Mixture mixture(false, false, R::EnergyConvention::SensibleEnergy, 0);
     mixture.liquid = R::make_linear_compressible_mixture_liquid(
         mixture.catalog, M::bounds, [](std::span<const double>)
@@ -4266,6 +4269,11 @@ void check_prepared_eqmom_publication(bool native_beta1)
         R::EnergyConvention::SensibleEnergy);
     M::InitialMixture seed;
     seed.populations = {{"micro", 0., 0., 1.}};
+    if (conditional_birth)
+    {
+        seed.dissolved_one_concentration = threshold;
+        seed.populations.front() = {"micro", tail_count_density, 1.5 * cut_mass / gas_molar_mass, 1.};
+    }
     auto options = M::field_options(mixture, seed);
     options.reference_pressure = 101325.;
     options.rise_velocity_mode = SimpleFluid::BubbleRiseVelocityMode::ZeroSlip;
@@ -4301,7 +4309,7 @@ void check_prepared_eqmom_publication(bool native_beta1)
         for (std::size_t r = 0; r < beta_mass.size(); ++r)
             beta_mass[r] = B::mass(schema, r, unit_stock.segment(schema, r));
     }
-    const auto events = [schema = model->schema, owner_rank, native_beta1, beta_mass](
+    const auto events = [schema = model->schema, owner_rank, native_beta1, beta_mass, conditional_birth](
                             const R::ReactionContext& context, double duration, std::size_t owned, Fault fault)
     {
         if (owner_rank != 0)
@@ -4328,6 +4336,14 @@ void check_prepared_eqmom_publication(bool native_beta1)
         else
             result.birth_kernels.push_back(R::make_eqmom_beta_birth_for_mean_mass(
                 *schema, rate, target, {R::EqmomBetaBirthWidthBasis::FractionOfNearestEndpointDistance, .01}, donor));
+        if (conditional_birth && fault != Fault::Publication)
+        {
+            result.birth_equilibrium_mol_per_m3 = double{threshold};
+            result.lower_outlet = R::EqmomPhaseExchange::Dissolved;
+            result.film = R::EqmomImplicitFilm{M::gas_one, context.environment.liquidVolume,
+                [](const R::EqmomSecondaryPoint& point, std::uint32_t)
+                { return R::EqmomFilmValues{point.segment_index == 1 ? film_coefficient : 0., 1., threshold + 1.}; }};
+        }
         return result;
     };
     Fault fault = Fault::None;
@@ -4351,12 +4367,18 @@ void check_prepared_eqmom_publication(bool native_beta1)
 
     const auto* previous = std::getenv("SIMPLEFLUID_EQMOM_NODE_MODE");
     const std::optional<std::string> mode = previous ? std::optional<std::string>{previous} : std::nullopt;
+    const auto cells = conditional_birth ? 2u : 8u;
     setenv("SIMPLEFLUID_EQMOM_NODE_MODE", "off", 1);
-    auto serial = TypedSpeciesSurface::make_with_settings(options, 60, 8, true);
+    auto serial = TypedSpeciesSurface::make_with_settings(options, 60, cells, true);
+    double active_tail_count = 0.;
+    if (conditional_birth && owner_rank == 0)
+        for (std::size_t c = 0; c < serial.mesh->num_owned_cells(); ++c)
+            active_tail_count +=
+                tail_count_density * serial.mesh->cell_volume(static_cast<Pack::local_ordinal_type>(c));
     serial.coupling->step();
     EXPECT_EQ(preparations, 0u);
     setenv("SIMPLEFLUID_EQMOM_NODE_MODE", "threads", 1);
-    auto candidate = TypedSpeciesSurface::make_with_settings(options, 60, 8, true);
+    auto candidate = TypedSpeciesSurface::make_with_settings(options, 60, cells, true);
     auto& gas = *candidate.coupling->find_reacting_gas_model();
     const M::SavedReactingState<TypedSpeciesSurface::Model> accepted(gas);
     const std::vector<R::EqmomCompactShapeState> accepted_shapes(gas.eqmom_shapes().begin(), gas.eqmom_shapes().end());
@@ -4420,6 +4442,26 @@ void check_prepared_eqmom_publication(bool native_beta1)
     const auto& reference = *serial.coupling->find_reacting_gas_model();
     EXPECT_EQ(gas.species_step_events(), reference.species_step_events());
     EXPECT_EQ(gas.species_subset_source_changes(), reference.species_subset_source_changes());
+    if (conditional_birth)
+    {
+        const auto& comm = *candidate.mesh->owned_cell_map()->getComm();
+        const int empty = candidate.mesh->num_owned_cells() == 0;
+        int empty_owners = 0;
+        double count = 0.;
+        Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, 1, &empty, &empty_owners);
+        Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, 1, &active_tail_count, &count);
+        EXPECT_EQ(empty_owners, std::max(0, comm.getSize() - static_cast<int>(cells)));
+        const auto& ledger = gas.species_step_events();
+        const auto dissolved = std::ranges::find_if(ledger,
+            [](const auto& event) { return event.species == M::gas_one && event.phase == R::SpeciesPhase::Dissolved; });
+        ASSERT_NE(dissolved, ledger.end());
+        // Only the original tail bubbles exchange through film. At equilibrium they return
+        // coefficient * dt moles each, and a fractional Beta birth consumes that return.
+        const double transferred = count * film_coefficient * dt;
+        ASSERT_GT(transferred, 0.);
+        EXPECT_NEAR(dissolved->interphase_inflow, transferred, 1e-6 * transferred);
+        EXPECT_NEAR(dissolved->interphase_outflow, transferred, 1e-3 * transferred);
+    }
     ASSERT_EQ(gas.eqmom_shapes().size(), reference.eqmom_shapes().size());
     for (std::size_t owned = 0; owned < gas.eqmom_shapes().size(); ++owned)
     {
@@ -4450,7 +4492,7 @@ void check_prepared_eqmom_publication(bool native_beta1)
     const auto expect_ordinary = [&](const SimpleFluid::ReactingGasOptions& settings)
     {
         const auto before = preparations;
-        auto trial = TypedSpeciesSurface::make_with_settings(settings, 60, 8, true);
+        auto trial = TypedSpeciesSurface::make_with_settings(settings, 60, cells, true);
         trial.coupling->step();
         EXPECT_EQ(preparations, before);
         EXPECT_EQ(trial.coupling->find_reacting_gas_model()->species_step_events(), reference.species_step_events());
@@ -4474,6 +4516,7 @@ void check_prepared_eqmom_publication(bool native_beta1)
 TEST(ReactingSpeciesModelTest, PreparedPreviewPreservesPublicationOrderAndRollback)
 {
     check_prepared_eqmom_publication(false);
+    check_prepared_eqmom_publication(false, true);
 }
 
 TEST(BoussinesqSpeciesPlanarALETest, NativeBeta1PreparedAndOrdinaryPublicationAgreeAfterRollback)

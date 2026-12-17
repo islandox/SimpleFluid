@@ -150,6 +150,9 @@ struct EqmomEventBatch
     std::optional<EqmomDisappearanceLaw> disappearance;
     std::optional<EqmomImplicitFilm> film;
     std::optional<EqmomTransferCounterpart> lower_outlet, upper_outlet;
+    /// Shared dissolved-equilibrium threshold for conditional births.
+    /// Disengaged preserves the existing unconditional birth semantics.
+    std::optional<double> birth_equilibrium_mol_per_m3 = std::nullopt;
 };
 
 struct EqmomPopulationState

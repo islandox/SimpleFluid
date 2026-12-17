@@ -179,6 +179,9 @@ void validate_batch(
         InvalidInput, "Invalid EQMOM panel integration controls.");
     require(!schema.has_overlap() || !batch.growth, InvalidInput,
         "EQMOM overlap uses implicit film; characteristic growth requires hard cuts.");
+    if (batch.birth_equilibrium_mol_per_m3)
+        require(batch.film && nonnegative(*batch.birth_equilibrium_mol_per_m3), InvalidInput,
+            "Conditional EQMOM birth requires a film law and a finite nonnegative equilibrium.");
     if (batch.film)
     {
         require(!batch.growth && !has_coalescence(batch.coalescence) && !batch.breakup && !batch.disappearance,
