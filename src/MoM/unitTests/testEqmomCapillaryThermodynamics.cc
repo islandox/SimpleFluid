@@ -3,11 +3,12 @@
  */
 #include "MoM/EqmomCapillaryThermodynamics.hh"
 #include "MoM/EqmomJoinTransfers.hh"
-#include "MoM/quadratures/EqmomSourceMeasure.hh"
 #include "MoM/EqmomThermalReplay.hh"
-#include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
 #include "MoM/details/EqmomSourceReceipts.hh"
+#include "MoM/quadratures/EqmomSourceMeasure.hh"
+#include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
 #include "MoM/unitTests/EqmomCoordinateFixtures.hh"
+#include "MoM/unitTests/EqmomNativeOverlapFixture.hh"
 #include "materials/PartialMolarEnthalpy.hh"
 #include "utils/CompensatedSum.hh"
 
@@ -862,6 +863,52 @@ TEST(EqmomThermalReplayTest, OverlapRoutesUseConditionalCrossingMassAtEachJoin)
     route->count = std::nextafter(route->count, 0.);
     tampered.substeps.front() = record;
     EXPECT_THROW((void) evaluate(c, tampered, p0, 0., 0., dissolved), std::invalid_argument);
+}
+
+TEST(EqmomThermalReplayTest, NativeBeta1RejectsChangedCurvatureAndGrossJoinReceipts)
+{
+    const Case c(eqmom_test::native_overlap_schema(), Case{}.surface);
+    eqmom_test::NativeOverlapInput input(c.schema);
+    const double before = eqmom_test::overlap_mass(c.schema, 0, .25);
+    const double after = eqmom_test::overlap_mass(c.schema, 0, .75);
+    input.atom(0, before);
+    input.beta22(2);
+    const auto advance = input.move_atoms({after - before, 0., 0., 0.});
+    ASSERT_TRUE(advance.accepted()) << advance.diagnostic;
+    ASSERT_EQ(advance.replay.size(), 1u);
+    const auto& pre = advance.replay.front()->predecessor_moments;
+    const auto& endpoint = *advance.endpoint;
+    const auto& original = input.species.dispersedPopulations.at(0).amounts;
+    const double dissolved = input.species.amount(*c.catalog, 7, SpeciesPhase::Dissolved);
+    const Plan plan{{input.population.number, original, pre,
+                        build_eqmom_quadrature(c.schema, pre, invert_eqmom_moments(c.schema, pre))},
+        {endpoint.population.number, endpoint.species.dispersedPopulations.at(0).amounts, endpoint.moments,
+            endpoint.quadrature},
+        advance.replay};
+    const auto replay = evaluate(c, plan, p0, 0., 0., dissolved);
+    ASSERT_EQ(replay.interfaces.size(), 1u);
+    EXPECT_EQ(replay.interfaces[0].right_segment, 1u);
+    // 1 - (1-H(.75))/(1-H(.25)).
+    near(replay.interfaces[0].forward_count, 1. - 5. / 27.);
+    near(replay.final.family.total_mass_kg, original[0] * eqmom_test::hydrogen_kg_per_mol + after - before);
+    const auto reject = [&](auto mutate)
+    {
+        auto tampered = plan;
+        auto record = std::make_shared<EqmomSubstepReplayRecord>(*plan.substeps.front());
+        mutate(*record);
+        tampered.substeps.front() = record;
+        EXPECT_THROW((void) evaluate(c, tampered, p0, 0., 0., dissolved), std::invalid_argument);
+    };
+    reject(
+        [&](auto& record)
+        {
+            // Keep the signed ledger and endpoint mutually consistent. Only
+            // remapping the frozen film destinations can certify the physical Z.
+            record.signed_moment_change.segment(c.schema, 1)[2] *= 1.125;
+            record.successor_moments.segment(c.schema, 1)[2] *= 1.125;
+        });
+    reject([](auto& record) { record.crossings[0].left_incidence[0] *= 1.125; });
+    reject([](auto& record) { record.crossings[0].forward_count *= 1.125; });
 }
 
 TEST(EqmomThermalReplayTest, ContinuousFilmPreimageReplaysNativeStockAndOutlet)

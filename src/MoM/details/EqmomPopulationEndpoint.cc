@@ -105,6 +105,10 @@ std::string endpoint_witness(const SourceWork& work, const EqmomPopulationEndpoi
 bool certify_newborn(const EqmomPopulationSchema& schema, const EqmomExpandedMoments& moments,
     const EqmomPrimaryComponent& birth, EqmomFamilyInversion& inversion, EqmomQuadratureRule& quadrature)
 {
+    // Only raw orders admit a centered Hankel certificate. The native triple
+    // must use the stateless cubic inversion of the recovered compact stock.
+    if (schema.segment_is_cubic_beta1(0))
+        return false;
     const auto block = moments.segment(schema, 0);
     if (block[0] != birth.weight ||
         !std::ranges::all_of(std::span{moments.moments}.subspan(block.size()), [](double m) { return m == 0; }))

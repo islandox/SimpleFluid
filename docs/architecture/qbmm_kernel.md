@@ -81,7 +81,7 @@ $$
 
 The rank decision uses propagated input and coefficient uncertainty. A zero-width candidate must reproduce the rounded packet at the mean or an adjacent representable mean. An unresolved gap alone cannot certify an atom. Negative gaps outside uncertainty, the upper chord, unresolved widths and unsupported endpoints reject. Forward evaluation uses the Beta recurrence through degree three to check all three invariants and kg at $512\epsilon$. One Jacobi rule checks the same quantities at $4096\epsilon$ using $\phi$ at each node. Order four covers the degree-six polynomial $m^2$. Multi-component extensions and five-moment reduction are ineligible.
 
-The native basis is supported for schema and compact storage, initialization, migration, inversion, quadrature and capillary evaluation. Source integration, transport and restart for this basis remain outside the qualified scope. Raw restricted measures must retain the cubic order until projection into the receiving basis.
+Source integration, transport, thermal replay and restart use the same native basis. Incomplete Beta and Gamma restrictions always return five raw orders. Affine maps and analytic births retain at least degree three for cubic Beta1 and project once into the receiving basis. Sampled events and kinetic transport evaluate $w(1,x,\phi(x))$ in the labeled segment. Thermal replay reconstructs debits and credits in their respective bases and checks the signed change against the physical successor before any eligible five-order reduction. A cubic Beta1 newborn uses canonical inversion of its compact state, including on a second half-step.
 
 ### Compact Shape and Closure Certificates
 

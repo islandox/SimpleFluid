@@ -61,8 +61,29 @@ EqmomPopulationAdvance exhausted_trial(const char* stage, const EqmomPopulationA
     return rejected(StepSizeExhausted, std::move(message).str(), failed.shortfall);
 }
 
-EqmomPopulationAdvance exhausted_comparison(
-    const EqmomPopulationAdvance& full, const EqmomPopulationAdvance& second, const StepAgreement& agreement)
+// Both the acceptance gate and its diagnostics compare gross directional
+// channels. Net traffic could hide an empty receiver or a reversal.
+template<class Visit>
+void compare_join(const EqmomInterfaceReceipt& full, const EqmomInterfaceReceipt& first,
+    const EqmomInterfaceReceipt& second, Visit visit)
+{
+    Sum forward, backward;
+    forward += first.forward_count;
+    forward += second.forward_count;
+    backward += first.backward_count;
+    backward += second.backward_count;
+    visit("forward count", full.forward_count, forward.value());
+    visit("backward count", full.backward_count, backward.value());
+    if (full.boundary_mass_kg == 0)
+    {
+        visit("forward kg", full.left_incidence.front(), first.left_incidence.front() + second.left_incidence.front());
+        visit("backward kg", full.right_incidence.front(),
+            first.right_incidence.front() + second.right_incidence.front());
+    }
+}
+
+EqmomPopulationAdvance exhausted_comparison(const EqmomPopulationSchema& schema, const EqmomPopulationAdvance& full,
+    const EqmomPopulationAdvance& first, const EqmomPopulationAdvance& second, const StepAgreement& agreement)
 {
     const auto& full_moments = full.endpoint->moments.moments;
     const auto& refined_moments = second.endpoint->moments.moments;
@@ -88,6 +109,43 @@ EqmomPopulationAdvance exhausted_comparison(
     if (!agreement.crossings)
         message << (agreement.moments ? " the gross crossing tolerance" : " and the gross crossing tolerance");
     message << "; max relative moment error " << max_relative_error << " at moment index " << max_error_index << '.';
+    if (schema.closure_versions().packing != EqmomPackingVersion::NativeCubicBeta1)
+        return rejected(StepSizeExhausted, std::move(message).str());
+    for (std::size_t r = 0; r < schema.segments().size(); ++r)
+    {
+        const auto offset = schema.moment_offset(r);
+        if (offset <= max_error_index && max_error_index < offset + schema.moment_width(r))
+        {
+            const auto slot = max_error_index - offset;
+            message << " Segment " << r << " slot " << slot;
+            if (schema.segment_is_cubic_beta1(r) && slot == 2)
+                message << " (Z)";
+            message << " full=" << full_moments[max_error_index] << " halves=" << refined_moments[max_error_index];
+        }
+        if (full_moments[offset] == 0 && refined_moments[offset] > 0)
+            message << " first occupation in halves for segment " << r;
+        if (r >= full.crossings.size())
+            continue;
+        double maximum = 0;
+        const char* channel = nullptr;
+        double coarse = 0, fine = 0;
+        compare_join(full.crossings[r], first.crossings[r], second.crossings[r],
+            [&](const char* name, double a, double b)
+            {
+                const double scale = std::max(std::abs(a), std::abs(b));
+                const double error = scale > 0 ? std::abs(a - b) / scale : 0;
+                if (error > maximum)
+                {
+                    maximum = error;
+                    channel = name;
+                    coarse = a;
+                    fine = b;
+                }
+            });
+        if (channel)
+            message << " join " << r << " max relative error " << maximum << " (" << channel << " full=" << coarse
+                    << " halves=" << fine << ')';
+    }
     return rejected(StepSizeExhausted, std::move(message).str());
 }
 
@@ -102,19 +160,10 @@ StepAgreement compare_steps(const EqmomPopulationAdvance& full, const EqmomPopul
     const bool moments = std::ranges::equal(full.endpoint->moments.moments, second.endpoint->moments.moments, close);
     for (std::size_t r = 0; r < full.crossings.size(); ++r)
     {
-        const auto& a = first.crossings[r];
-        const auto& b = second.crossings[r];
-        const auto& f = full.crossings[r];
-        Sum forward, backward;
-        forward += a.forward_count;
-        forward += b.forward_count;
-        backward += a.backward_count;
-        backward += b.backward_count;
-        if (!close(f.forward_count, forward.value()) || !close(f.backward_count, backward.value()))
-            return {moments, false};
-        if (f.boundary_mass_kg == 0 &&
-            (!close(f.left_incidence.front(), a.left_incidence.front() + b.left_incidence.front()) ||
-                !close(f.right_incidence.front(), a.right_incidence.front() + b.right_incidence.front())))
+        bool agrees = true;
+        compare_join(full.crossings[r], first.crossings[r], second.crossings[r],
+            [&](const char*, double a, double b) { agrees &= close(a, b); });
+        if (!agrees)
             return {moments, false};
     }
     return {moments, true};
@@ -273,7 +322,7 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
                         return join(schema, std::move(first), std::move(second));
                     }
                     if (exhausted)
-                        return exhausted_comparison(full, second, agreement);
+                        return exhausted_comparison(schema, full, first, second, agreement);
                     if (!agreement.crossings)
                         ++crossing_refinements;
                 }

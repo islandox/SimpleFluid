@@ -148,6 +148,12 @@ void summarize_allocations(const EqmomPopulationSchema& family, SourceReceipt& r
     {
         count_change += step->breakup_count;
         count_change += -step->coalescence_count;
+        if (step->beta_reduction)
+            for (std::size_t r = 0; r < family.segments().size(); ++r)
+                if (family.segments()[r].cubic_beta1())
+                    require(std::ranges::equal(step->successor_moments.segment(family, r),
+                                step->beta_reduction->physical_successor.segment(family, r)),
+                        "EQMOM source reduction changed a native cubic Beta1 invariant.");
         for (std::size_t k = 0; k < nm; ++k)
         {
             book(k, step->signed_moment_change.moments.at(k));
