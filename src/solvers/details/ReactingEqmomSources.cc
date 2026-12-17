@@ -330,15 +330,15 @@ void validate_configuration(const Solver& flow, const ReactingMixtureOptions& op
     }
     if (const auto& controls = options.eqmom_substep_controls)
     {
+        const auto allowed = [](double value) { return std::isfinite(value) && value >= 0; };
         require(controls->relative_tolerance > 0 && controls->relative_tolerance < 1 &&
-                    std::isfinite(controls->absolute_moment_tolerance) && controls->absolute_moment_tolerance >= 0 &&
-                    controls->max_halvings <= 20 &&
+                    allowed(controls->absolute_moment_tolerance) && allowed(controls->absolute_mass_tolerance_kg) &&
+                    allowed(controls->source.minimum_overlap_transfer_mass_kg) && controls->max_halvings <= 20 &&
                     controls->source.integration_relative_tolerance >= 4096 * std::numeric_limits<double>::epsilon() &&
                     controls->source.integration_relative_tolerance < 1 && controls->source.max_panel_refinements <= 8,
             "Invalid native EQMOM substep controls.");
         if (const auto& reduction = controls->beta_reduction)
         {
-            const auto allowed = [](double value) { return std::isfinite(value) && value >= 0; };
             require(allowed(reduction->maximum_between_primary_fraction) && allowed(reduction->maximum_raw_defect) &&
                         allowed(reduction->maximum_central_defect),
                 "Invalid native EQMOM source Beta reduction limits.");
@@ -397,6 +397,9 @@ void append_configuration_signature(std::ostream& out, const ReactingMixtureOpti
         out << ':' << controls->relative_tolerance << ':' << controls->absolute_moment_tolerance << ':'
             << controls->max_halvings << ':' << controls->source.integration_relative_tolerance << ':'
             << controls->source.max_panel_refinements << ':' << bool(controls->beta_reduction);
+        if (controls->source.minimum_overlap_transfer_mass_kg > 0 || controls->absolute_mass_tolerance_kg > 0)
+            out << ":mass-floors:" << controls->source.minimum_overlap_transfer_mass_kg << ':'
+                << controls->absolute_mass_tolerance_kg;
         if (const auto& reduction = controls->beta_reduction)
             out << ':' << reduction->maximum_between_primary_fraction << ':' << reduction->maximum_raw_defect << ':'
                 << reduction->maximum_central_defect;

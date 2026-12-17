@@ -43,12 +43,14 @@ StageEvents prepare_eqmom_stages(std::shared_ptr<const MixtureThermodynamics> li
 EqmomPreviewResult evaluate_eqmom_preview(EqmomPreviewTask& task)
 {
     EqmomPreviewResult result;
-    const auto* reduction = task.reduction ? &*task.reduction : nullptr;
-    result.advance = task.accuracy > 0
-        ? advance_substepped(*task.schema, task.stocks, task.population, task.batch,
-              {.relative_tolerance = task.accuracy, .absolute_moment_tolerance = 0.}, task.stages,
-              task.schedule ? &*task.schedule : nullptr, reduction, false, &result.receipts)
-        : advance_once(*task.schema, task.stocks, task.population, task.batch, {}, reduction, false, &result.receipts);
+    const auto& controls = task.controls;
+    const auto* reduction = controls.beta_reduction ? &*controls.beta_reduction : nullptr;
+    result.advance =
+        controls.relative_tolerance > 0
+            ? advance_substepped(*task.schema, task.stocks, task.population, task.batch, controls, task.stages,
+                  task.schedule ? &*task.schedule : nullptr, reduction, false, &result.receipts)
+            : advance_once(*task.schema, task.stocks, task.population, task.batch, controls.source, reduction, false,
+                  &result.receipts);
     if (!result.advance.accepted())
         throw std::runtime_error("Boussinesq EQMOM population source rejected: " + result.advance.diagnostic);
     return result;

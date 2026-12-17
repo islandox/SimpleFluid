@@ -197,7 +197,8 @@ void validate_batch(
                 std::isfinite(batch.bulk_volume_m3) && batch.bulk_volume_m3 > 0,
         InvalidInput, "Invalid EQMOM event batch provenance, time or volume.");
     require(controls.integration_relative_tolerance >= roundoff && controls.integration_relative_tolerance < 1 &&
-                controls.max_panel_refinements <= max_admitted_panel_refinements,
+                controls.max_panel_refinements <= max_admitted_panel_refinements &&
+                nonnegative(controls.minimum_overlap_transfer_mass_kg),
         InvalidInput, "Invalid EQMOM panel integration controls.");
     require(!schema.has_overlap() || !batch.growth, InvalidInput,
         "EQMOM overlap uses implicit film; characteristic growth requires hard cuts.");

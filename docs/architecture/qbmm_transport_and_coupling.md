@@ -174,6 +174,17 @@ For a chain with smooth joins, all occupied segments contribute to one film solv
 
 When the post-film mass lies strictly inside the donor support, a change of label requires a normal binary64 receiver count and, at a positive receiver coordinate, normal values for every higher native moment. Test each packet and each positive part of an exact remainder at its original weight. If a required value is zero or subnormal, keep that weight in the donor at the post-film mass without recording a crossing. The routed comparison, final allocation and thermal replay share this decision. Film exchange and total count are unchanged. At or beyond the donor boundaries, ordinary routing and strict endpoint checks apply.
 
+A positive `EqmomSourceControls::minimum_overlap_transfer_mass_kg` keeps a smooth
+transfer in the original label at its exact post-film mass when the donor stays
+strictly inside that join's support edge and the donor's band mass bound is
+strictly below the floor. At each dissolved trial, sum across all primaries
+before panel subdivision. Use the restricted count from the first forward
+preimage to the end of support, or from the start through the last backward
+preimage, times the band's upper kg edge. Add the post-film kg of moving atoms
+in the band. An exit disables retention for that donor and direction. Coarse
+and split rules, allocation and thermal replay share the frozen decision.
+Retained packets contribute no join traffic.
+
 For each routed film comparison, let $w_*$ be the largest node weight across the coarse and split rules. When $0 < w_* < 1$, shift both rules upward by $-\operatorname{ilogb}(w_*)$ binary places for native moment projection and gross kg products. Otherwise use zero shift. Decide retention at native weight. For a representable small transfer, lift before splitting to preserve its relative precision. Scaling down could round a positive subnormal packet to zero before routing. Donor and pair cubature use a fixed binary lift from the initial rule when its peak count is below one. The relative comparison retains its default $2\times10^{-9}$ tolerance. Accepted nodes, allocations and receipts keep their original weights.
 
 For zero-origin cubic destinations the derivative of the receiving coordinate can be singular at a zero-mass preimage. The film rule clusters in the cube of the donor-local distance parameter on the surviving side. Where such a panel also meets a native endpoint with density proportional to distance$^{p-1}$, the shifted Gauss–Jacobi rule uses the transformed power $3p-1$. The restricted predecessor and routed destination certificates still apply.
@@ -231,7 +242,15 @@ join transfer. Compare the full receipt with the sum of the two half receipts.
 Use directional kg from the overlap receipts or the cut mass times directional
 count at a hard cut. Opposing traffic never cancels in this test.
 
-Trace segments and trace directions do not drive refinement. Every slot of
+A positive `EqmomSubstepControls::absolute_mass_tolerance_kg` also exempts a
+segment or gross direction when **both** compared masses are at most that value.
+This skips only its step-doubling comparison. Both mass controls require finite
+nonnegative kg and default to zero, disabling each independently. Low-Mach
+passes them through `eqmom_substep_controls` and its `source` member.
+`BoussinesqEqmomOptions` exposes the same two names for ordinary and prepared
+previews.
+
+Trace and mass-exempt channels do not drive refinement. Every slot of
 each other segment, including Beta1 $Z$ and Beta2 $M_4$, and both count and kg
 of each other direction must satisfy
 $|a-b|\le\mathrm{atol}+\mathrm{rtol}\max(|a|,|b|)$.

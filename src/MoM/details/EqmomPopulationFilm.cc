@@ -576,6 +576,8 @@ void film(SourceWork& work, const CellSpeciesState& initial, FilmCoefficientReus
     }
 
     const auto allocations = allocate_film_routes(work, inputs, points, samples, !continuous_points.empty());
+    if (work.overlap && work.retain_replay)
+        work.record.dissolved_film->retention = std::move(work.overlap->retention);
     budget.endpoint = solved;
     audit_film_balance(work, inputs, allocations.net, solved + budget.debit);
     if (allocations.all_exit_lower)
