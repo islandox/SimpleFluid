@@ -900,6 +900,34 @@ TEST(EqmomThermalReplayTest, OverlapRoutesUseConditionalCrossingMassAtEachJoin)
     EXPECT_THROW((void) evaluate(c, tampered, p0, 0., 0., dissolved), std::invalid_argument);
 }
 
+void check_retained_film_replay(const EqmomSubstepReplayRecord& record, const EqmomThermalReplayEvaluation& replay)
+{
+    EXPECT_TRUE(replay.interfaces.empty());
+    EXPECT_TRUE(replay.disappearances.empty());
+    EXPECT_EQ(replay.external_energy_J, 0.);
+    EXPECT_EQ(replay.external_energy_pressure_tangent, 0.);
+    std::size_t material = 0;
+    for (std::size_t i = 0; i < record.allocations.size(); ++i)
+    {
+        const auto& allocation = record.allocations[i];
+        if (allocation.kind == EqmomAllocationKind::FilmDestination)
+            continue;
+        ASSERT_EQ(allocation.kind, EqmomAllocationKind::Film);
+        ASSERT_LT(material, replay.materials.size());
+        const auto& entry = replay.materials[material++];
+        EXPECT_EQ(entry.allocation, i);
+        EXPECT_EQ(entry.family_mole_change, allocation.family_mole_change);
+        ASSERT_EQ(entry.donors.size(), 1u);
+        ASSERT_EQ(entry.products.size(), 1u);
+        EXPECT_EQ(entry.donors.front().node.count, allocation.count);
+        EXPECT_EQ(entry.products.front().node.count, allocation.count);
+        EXPECT_EQ(entry.donors.front().node.mass_kg, allocation.donor_mass_kg);
+        EXPECT_EQ(entry.products.front().node.mass_kg, allocation.product_mass_kg);
+    }
+    EXPECT_GT(material, 0u);
+    EXPECT_EQ(material, replay.materials.size());
+}
+
 TEST(EqmomThermalReplayTest, FilmReplaysDonorLabelForSubnormalReceiverCurvature)
 {
     const Case base;
@@ -927,10 +955,15 @@ TEST(EqmomThermalReplayTest, FilmReplaysDonorLabelForSubnormalReceiverCurvature)
     film.duration_s = 1.;
     film.film = EqmomImplicitFilm{1, count, [](const EqmomSecondaryPoint&, std::uint32_t)
         { return EqmomFilmValues{1., 1., 64. - 2. * uptake_per_bubble}; }};
-    const auto advance = advance_eqmom_population(c.schema, species, original, film);
+    const EqmomSourceControls controls{.minimum_overlap_transfer_mass_kg = 0.};
+    const auto advance = advance_eqmom_population(c.schema, species, original, film, controls);
     ASSERT_TRUE(advance.accepted()) << advance.diagnostic;
     ASSERT_EQ(advance.replay.size(), 1u);
     const auto& record = *advance.replay.front();
+    ASSERT_TRUE(record.dissolved_film);
+    ASSERT_EQ(record.dissolved_film->retention.size(), c.schema.segments().size());
+    EXPECT_TRUE(record.dissolved_film->retention[0].forward);
+    EXPECT_EQ(record.crossings.at(0).forward_count, 0.);
     ASSERT_EQ(record.allocations.size(), 2u);
     const auto& route = record.allocations.back();
     ASSERT_EQ(route.kind, EqmomAllocationKind::FilmDestination);
@@ -958,13 +991,86 @@ TEST(EqmomThermalReplayTest, FilmReplaysDonorLabelForSubnormalReceiverCurvature)
         {endpoint.population.number, dispersed(c, endpoint.species), endpoint.moments, endpoint.quadrature},
         advance.replay};
     const auto replay = evaluate(c, plan, p0, 0., 0., dissolved);
-    EXPECT_TRUE(replay.interfaces.empty());
+    check_retained_film_replay(record, replay);
     EXPECT_FALSE(replay.final.family.segments[1].occupied);
     near(replay.final.family.total_mass_kg, count * after_mass);
     near(replay.final.phases[0].moles[0], dissolved - count * uptake_per_bubble);
 
     auto tampered = std::make_shared<EqmomSubstepReplayRecord>(record);
+    plan.substeps.front() = tampered;
+    tampered->dissolved_film->retention[0].forward = false;
+    EXPECT_THROW((void) evaluate(c, plan, p0, 0., 0., dissolved), std::invalid_argument);
+    tampered->dissolved_film->retention[0].forward = true;
     tampered->allocations.back().second_donor_segment = 1;
+    EXPECT_THROW((void) evaluate(c, plan, p0, 0., 0., dissolved), std::invalid_argument);
+}
+
+TEST(EqmomThermalReplayTest, Run32Cell24540ReplaysGrowingBeta1WithOmittedUpperExit)
+{
+    // Isolate the 10 micrometre donor from trial 355. Use its measured
+    // growth near the join as a constant increment at unit concentration.
+    const Case c(eqmom_test::run22_schema(), Case{}.surface);
+    constexpr std::size_t donor = 1, receiver = 2;
+    constexpr std::array stock{.0004123984711773988, 8.094630232413587e-6, 7.033494567987653e-8};
+    constexpr double growth_kg = 1.032535e-21, dissolved = 1.;
+    eqmom_test::NativeOverlapInput input(c.schema);
+    std::ranges::copy(stock, input.moments.segment(c.schema, donor).begin());
+    input.pack(dissolved);
+    const auto& native = input.species.dispersedPopulations.front().amounts;
+    const auto pre = eqmom_unpack_moments(c.schema, stock[0], native, input.population.shape);
+    const auto inversion = invert_eqmom_moments(c.schema, pre);
+    ASSERT_EQ(inversion.segments[donor].status, EqmomInversionStatus::OneKernel);
+    const auto& kernel = inversion.segments[donor].components.front();
+    const double upper = c.schema.segments()[donor].upper_mass_kg;
+    const double edge = c.schema.segments()[receiver].lower_mass_kg;
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{c.schema, donor};
+    const double exit = coordinate.physical_mass_kg_to_local(upper - growth_kg);
+    ASSERT_LT(exit, 1.);
+    ASSERT_EQ(eqmom_restricted_moments(EqmomKernelKind::Beta, kernel, exit, 1.)[0], 0.);
+
+    EqmomEventBatch film;
+    film.family_fingerprint = c.schema.fingerprint();
+    film.duration_s = 1.;
+    film.lower_outlet = EqmomPhaseExchange::Dissolved;
+    film.film = EqmomImplicitFilm{7, 1., [](const EqmomSecondaryPoint&, std::uint32_t)
+        { return EqmomFilmValues{growth_kg / eqmom_test::hydrogen_kg_per_mol, 1., 0.}; }};
+    const EqmomSourceControls controls{.minimum_overlap_transfer_mass_kg = 1.674e-27};
+    const auto advance = advance_eqmom_population(c.schema, input.species, input.population, film, controls);
+    ASSERT_TRUE(advance.accepted()) << advance.diagnostic;
+    ASSERT_EQ(advance.replay.size(), 1u);
+    const auto& record = *advance.replay.front();
+    ASSERT_TRUE(record.dissolved_film && record.dissolved_film->grouped_material);
+    ASSERT_EQ(record.dissolved_film->retention.size(), c.schema.segments().size());
+    EXPECT_TRUE(record.dissolved_film->retention[donor].forward);
+    EXPECT_EQ(record.crossings.at(donor).forward_count, 0.);
+    EXPECT_EQ(record.crossings.at(donor).left_incidence.front(), 0.);
+    Sum band_count;
+    for (const auto& route : record.allocations)
+    {
+        if (route.kind != EqmomAllocationKind::FilmDestination)
+            continue;
+        EXPECT_EQ(route.donor_segment, donor);
+        EXPECT_EQ(route.second_donor_segment, donor);
+        EXPECT_LT(route.product_mass_kg, upper);
+        near(route.product_mass_kg, route.donor_mass_kg + growth_kg);
+        if (route.donor_mass_kg < edge && route.product_mass_kg > edge)
+            band_count += route.count;
+    }
+    EXPECT_TRUE(std::isnormal(band_count.value()));
+    const auto& endpoint = *advance.endpoint;
+    const auto& after = endpoint.species.dispersedPopulations.front().amounts;
+    Plan plan{{stock[0], native, pre, build_eqmom_quadrature(c.schema, pre, inversion)},
+        {endpoint.population.number, after, endpoint.moments, endpoint.quadrature}, advance.replay};
+    const auto replay = evaluate(c, plan, p0, 0., 0., dissolved);
+    check_retained_film_replay(record, replay);
+    EXPECT_FALSE(replay.final.family.segments[receiver].occupied);
+    near(replay.final.family.total_count, stock[0]);
+    near(replay.final.family.total_mass_kg, native.front() * eqmom_test::hydrogen_kg_per_mol + stock[0] * growth_kg);
+    EXPECT_EQ(
+        replay.final.phases.front().moles.front(), endpoint.species.amount(*c.catalog, 7, SpeciesPhase::Dissolved));
+
+    auto tampered = std::make_shared<EqmomSubstepReplayRecord>(record);
+    tampered->dissolved_film->retention[donor].forward = false;
     plan.substeps.front() = tampered;
     EXPECT_THROW((void) evaluate(c, plan, p0, 0., 0., dissolved), std::invalid_argument);
 }

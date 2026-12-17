@@ -156,7 +156,7 @@ For raw moment blocks, a source half-step starting from exact vacuum can hand it
 
 The same opt-in policy reaches internal `KineticEuler` cell commits after packing and before thermodynamic recovery. Stage and interval budgets subtract the signed $M_2$–$M_4$ changes from accepted reductions using the existing conservation tolerance. Counts, native species, energy, and work volume have no projection term. Boussinesq also checks for an unresolved width after converting the extensive transported stocks to stored densities and applies the same certification against the recovered native stocks.
 
-With `EqmomPhaseExchange::Dissolved` as the declared lower outlet, the implicit film solve caps complete dissolution at each original sample's full material inventory and re-solves the common dissolved concentration for the remaining samples. If the film map sends a continuous Beta kernel on the closed lower segment across the cut, the solver locates the preimage in the original coordinate and integrates positive panels on each side. Overlapping cubic Beta1 donors use their full local support for probe and preimage construction. A tail invisible to the rounded donor can supply every positive channel of an empty receiver. For other donors, probes can omit tails only when the restricted measure returns the same binary64 values for all five full-support raw moments. A cut in such a tail keeps the frozen rule when every frozen sample agrees with the side carrying the represented measure. The common dissolved solve includes both film uptake and lower-outlet returns, and checks the panel rule against the frozen predecessor moments. The original quadrature anchors thermal replay, while the film and terminal receipts record the restricted donor panels, their transfers, and the removed count. Other outlet choices retain the donor-overdraw rejection.
+With `EqmomPhaseExchange::Dissolved` as the declared lower outlet, the implicit film solve caps complete dissolution at each original sample's full material inventory and re-solves the common dissolved concentration for the remaining samples. If the film map sends a continuous Beta kernel on the closed lower segment across the cut, the solver locates the preimage in the original coordinate and integrates positive panels on each side. Overlapping cubic Beta1 donors use their full local support for probe and preimage construction. A tail invisible to the rounded donor can supply every positive channel of an empty receiver. For other donors, the represented interval can omit tails only when the restricted measure returns the same binary64 values for all five full-support raw moments. At a smooth join, Beta2 also probes the physical edge and integrates support exits beyond that interval. In-support motion keeps the represented interval. A cut in such a tail keeps the frozen rule when every frozen sample agrees with the side carrying the represented measure. The common dissolved solve includes both film uptake and lower-outlet returns, and checks the panel rule against the frozen predecessor moments. The original quadrature anchors thermal replay, while the film and terminal receipts record the restricted donor panels, their transfers, and the removed count. Other outlet choices retain the donor-overdraw rejection.
 
 Restricted source panels with a singular or non-integer endpoint power use a
 six-point shifted Gauss–Jacobi rule for the endpoint's normalized Beta weight.
@@ -166,26 +166,38 @@ Gauss–Legendre on interior children. A separate upper clustering map uses a se
 when the lower endpoint needs Gauss–Jacobi. The positive rule must still
 reproduce the analytic restricted raw moments and the native physical kg.
 
-Continuous film panels also split at probe-bracketed zero-transfer preimages, where the equilibrium concentration equals the dissolved concentration. The root search ends at adjacent binary64 coordinates. For native cubic Beta1 it can also stop once the entire bracket snaps to the same panel edge, before an interior probe rounds to an excluded physical endpoint. The trial solve retains the analytic lower-exit mass, and the accepted panels retain the predecessor-moment and physical-kg checks.
+Continuous film panels also split at probe-bracketed zero-transfer preimages, where the equilibrium concentration equals the dissolved concentration. The root search ends at adjacent binary64 coordinates. For native cubic Beta1 and for Beta donors in an overlap chain it can also stop once the entire bracket snaps to the same panel edge, before an interior probe rounds to an excluded physical endpoint. The trial solve retains the analytic lower-exit mass, and the accepted panels retain the predecessor-moment and physical-kg checks.
 
 Continuous panel film groups material by uptake, surviving shrinkage, and lower exit before converting the compensated kg sum of each route to native moles. The film and terminal legs of a lower exit debit the same original donor inventory. The coupled balance, original donor reservations, and paired family and dissolved entries use the grouped amounts. Each group carries its signed binary-scaled kg balance and the opposite dissolved balance through the common receipt, including mass below the native mole lattice. Thermal replay reconstructs the groups from the panel nodes. It evaluates gas enthalpy and its pressure tangent at each donor's capillary pressure and evaluates lower-outlet surface energy at the post-film terminal mass.
 
 For a chain with smooth joins, all occupied segments contribute to one film solve in increments from the original dissolved stock. The film drive retains the compensated difference between the original stock and each probe's equilibrium stock. The sum with the trial increment retains representable changes in bubble mass even when the published dissolved stock rounds to its original value. Each final branch reaches its destination native moment block at the resolved post-step kg. At intermediate joins, directional kg, paired impulse and capillary replay use the conditional crossing mass of each traversed band. A hard join uses cut mass even in a mixed chain. Serial and detached Boussinesq previews use the same splitter, gross join totals, and material exchanges as full replay.
 
-When the post-film mass lies strictly inside the donor support, a change of label requires a normal binary64 receiver count and, at a positive receiver coordinate, normal values for every higher native moment. Test each packet and each positive part of an exact remainder at its original weight. If a required value is zero or subnormal, keep that weight in the donor at the post-film mass without recording a crossing. The routed comparison, final allocation and thermal replay share this decision. Film exchange and total count are unchanged. At or beyond the donor boundaries, ordinary routing and strict endpoint checks apply.
+At each dissolved trial, freeze one retention decision per donor and smooth
+join before refining the routed panels. An occupied support exit always
+disables retention in that direction. The film map partitions each primary at
+the support-edge preimages. An exit requires a positive atom or a nonempty
+positive rule on an exiting interval, using the same restricted moments and
+tail omission checks as the source. A boundary probe alone carries no count.
 
-A positive `EqmomSourceControls::minimum_overlap_transfer_mass_kg` keeps a smooth
-transfer in the original label at its exact post-film mass when the donor stays
-strictly inside that join's support edge and the donor's band mass bound is
-strictly below the floor. At each dissolved trial, sum across all primaries
-before panel subdivision. Use the restricted count from the first forward
-preimage to the end of support, or from the start through the last backward
-preimage, times the band's upper kg edge. Add the post-film kg of moving atoms
-in the band. An exit disables retention for that donor and direction. Coarse
-and split rules, allocation and thermal replay share the frozen decision.
-Retained packets contribute no join traffic.
+Otherwise keep the smooth transfer in the donor at its post-film mass if
+either of these conditions holds.
 
-For each routed film comparison, let $w_*$ be the largest node weight across the coarse and split rules. When $0 < w_* < 1$, shift both rules upward by $-\operatorname{ilogb}(w_*)$ binary places for native moment projection and gross kg products. Otherwise use zero shift. Decide retention at native weight. For a representable small transfer, lift before splitting to preserve its relative precision. Scaling down could round a positive subnormal packet to zero before routing. Donor and pair cubature use a fixed binary lift from the initial rule when its peak count is below one. The relative comparison retains its default $2\times10^{-9}$ tolerance. Accepted nodes, allocations and receipts keep their original weights.
+- The candidate receiver totals have a zero or subnormal native moment.
+  Accumulate the Hermite transfers from all primaries and atoms in binary-scaled
+  units on the initial partition. Test the summed $(N,M_1,Z)$ or raw moment
+  block in binary64, even when the physical floor is zero.
+- The donor's band mass bound is strictly below a positive
+  `EqmomSourceControls::minimum_overlap_transfer_mass_kg`. Multiply the
+  restricted count from the first forward preimage to the end of support,
+  or from the start through the last backward preimage, by the band's upper
+  kg edge. Sum across primaries and add the post-film kg of moving atoms in
+  the band.
+
+Coarse and split rules, allocation and thermal replay share the frozen
+decision. All positive parts of an active split follow the smooth rule.
+Retained transfers contribute no join traffic and preserve count and film exchange.
+
+For each routed film comparison, let $w_*$ be the largest node weight across the coarse and split rules. When $0 < w_* < 1$, shift both rules upward by $-\operatorname{ilogb}(w_*)$ binary places for native moment projection and gross kg products. Otherwise use zero shift. Apply the shift before the Hermite split to preserve small transfers. Scaling down could round a positive subnormal packet to zero before routing. Donor and pair cubature use a fixed binary lift from the initial rule when its peak count is below one. The relative comparison retains its default $2\times10^{-9}$ tolerance. Accepted nodes, allocations and receipts keep their original weights.
 
 For zero-origin cubic destinations the derivative of the receiving coordinate can be singular at a zero-mass preimage. The film rule clusters in the cube of the donor-local distance parameter on the surviving side. Where such a panel also meets a native endpoint with density proportional to distance$^{p-1}$, the shifted Gauss–Jacobi rule uses the transformed power $3p-1$. The restricted predecessor and routed destination certificates still apply.
 

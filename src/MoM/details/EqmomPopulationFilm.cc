@@ -351,7 +351,7 @@ FilmAllocations allocate_film_routes(SourceWork& work, const FilmInputs& inputs,
                 work.terminal(Terminal::Upper, mass, p.weight, p.segment_index, false);
             }
             else
-                work.overlap->for_each_film_destination(*route, p.segment_index, p.physical_mass_kg, mass, p.weight,
+                route->for_each(
                     [&](std::size_t target, double weight)
                     {
                         const auto local = EqmomSegmentCoordinate{schema, target}.physical_mass_kg_to_local(mass);
