@@ -112,6 +112,12 @@ bool ReactingGasModel<Pack, MeshType>::advance_eqmom_cell(
     {
         const Reacting::EqmomPopulationState start{numbers.front().number, d_eqmom_shapes[owned]};
         auto* schedule = d_eqmom_source_schedule.empty() ? nullptr : &d_eqmom_source_schedule[owned];
+        const Reacting::EqmomSubstepControls controls{
+            .source = {.minimum_overlap_transfer_mass_kg = model.minimum_overlap_transfer_mass_kg},
+            .relative_tolerance = accuracy,
+            .absolute_moment_tolerance = 0.,
+            .beta_reduction = model.beta_reduction,
+            .absolute_mass_tolerance_kg = model.absolute_mass_tolerance_kg};
         if (detached)
         {
             const auto count = schedule ? schedule->leaves.size() : 0;
@@ -120,7 +126,7 @@ bool ReactingGasModel<Pack, MeshType>::advance_eqmom_cell(
             {
                 jobs.push_back({owned,
                     {model.schema, std::move(state), start, std::move(batch), std::move(stages),
-                        schedule ? std::optional{*schedule} : std::nullopt, model.beta_reduction, accuracy},
+                        schedule ? std::optional{*schedule} : std::nullopt, controls},
                     std::move(numbers), std::move(populationLedger), std::move(changes), {}, {}});
             }
             catch (...)
@@ -133,10 +139,9 @@ bool ReactingGasModel<Pack, MeshType>::advance_eqmom_cell(
         const auto* beta_reduction = model.beta_reduction ? &*model.beta_reduction : nullptr;
         Reacting::eqmom_source_detail::BoussinesqSourceReceipts receipts;
         auto result = accuracy > 0 ? Reacting::eqmom_source_detail::advance_substepped(*model.schema, state, start,
-                                         batch, {.relative_tolerance = accuracy, .absolute_moment_tolerance = 0.},
-                                         stage_events, schedule, beta_reduction, false, &receipts)
-                                   : Reacting::eqmom_source_detail::advance_once(
-                                         *model.schema, state, start, batch, {}, beta_reduction, false, &receipts);
+                                         batch, controls, stage_events, schedule, beta_reduction, false, &receipts)
+                                   : Reacting::eqmom_source_detail::advance_once(*model.schema, state, start, batch,
+                                         controls.source, beta_reduction, false, &receipts);
         if (!result.accepted())
             throw std::runtime_error("Boussinesq EQMOM population source rejected: " + result.diagnostic);
         apply_eqmom_cell(step_data, owned, cell_data, receipts, result);

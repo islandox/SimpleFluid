@@ -25,5 +25,7 @@ struct BoussinesqEqmomOptions
     std::function<double(double radius_m, double temperature_K, double gas_density_kg_m3)> slip_speed;
     /** Opt in to certified one-kernel reductions at Boussinesq publication boundaries. */
     std::optional<EqmomBetaReductionPolicy> beta_reduction{};
+    /// Optional film retention and step-doubling mass floors, in kg per cell.
+    double minimum_overlap_transfer_mass_kg = 0., absolute_mass_tolerance_kg = 0.;
 };
 } // namespace SimpleFluid::Reacting

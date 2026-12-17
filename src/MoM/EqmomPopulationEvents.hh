@@ -216,6 +216,12 @@ struct EqmomDissolvedFilmReceipt
     /// Uptake, surviving shrinkage, then complete lower exits. The dissolved entries have the opposite sign.
     /// The kg expansion retains the paired transfer including any part below the native mole lattice.
     std::optional<std::array<EqmomFilmMaterialGroup, 3>> grouped_material;
+    /// Frozen smooth-join decisions by donor segment. Empty when the physical floor is disabled.
+    struct Retention
+    {
+        bool forward = false, backward = false;
+    };
+    std::vector<Retention> retention{};
 };
 
 struct EqmomBetaReductionReplay
@@ -270,6 +276,9 @@ struct EqmomSourceControls
 {
     double integration_relative_tolerance = 2e-9;
     unsigned max_panel_refinements = 6;
+    /// Physical mass floor below which an overlap transfer strictly inside donor support stays in the donor (0
+    /// disables).
+    double minimum_overlap_transfer_mass_kg = 0.;
 };
 
 struct EqmomSubstepControls
@@ -278,6 +287,9 @@ struct EqmomSubstepControls
     double relative_tolerance = 1e-3, absolute_moment_tolerance = 1e-12;
     unsigned max_halvings = 12;
     std::optional<EqmomBetaReductionPolicy> beta_reduction{};
+    /// Physical mass floor below which sub-atomic segment/crossing totals do not trigger step-doubling refinement (0
+    /// disables).
+    double absolute_mass_tolerance_kg = 0.;
 };
 
 /** Advance once from one frozen predecessor. Endpoints and replay records are published together on acceptance. */

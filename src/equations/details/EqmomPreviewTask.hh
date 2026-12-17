@@ -19,8 +19,7 @@ struct EqmomPreviewTask
     EqmomEventBatch batch;
     StageEvents stages;
     std::optional<SubstepSchedule> schedule;
-    std::optional<EqmomBetaReductionPolicy> reduction;
-    double accuracy;
+    EqmomSubstepControls controls;
 };
 
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL StageEvents prepare_eqmom_stages(

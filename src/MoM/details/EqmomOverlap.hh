@@ -1,5 +1,6 @@
 #pragma once
 
+#include "MoM/EqmomPopulationEvents.hh"
 #include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
 
 #include <array>
@@ -222,6 +223,9 @@ public:
         return band ? band->crossing_mass_kg(before, after) : d_schema.segments()[join + 1].lower_mass_kg;
     }
 
+    // One decision per original donor and direction, shared by all quadrature rules and replay.
+    std::vector<EqmomDissolvedFilmReceipt::Retention> retention;
+
     [[nodiscard]] OverlapRoute route(std::size_t donor, double before, double after, double weight) const
     {
         if (!d_schema.segment_supports_mass(donor, before) || !std::isfinite(after) ||
@@ -229,6 +233,12 @@ public:
             throw std::invalid_argument("Invalid EQMOM overlap donor, post-step mass or packet weight.");
 
         const auto segments = d_schema.segments();
+        if (!retention.empty() && segments[donor].lower_mass_kg < after && after < segments[donor].upper_mass_kg)
+        {
+            const auto& decision = retention.at(donor);
+            if (after > before ? decision.forward : decision.backward)
+                return {donor, {OverlapPacketWeight{weight}, {}}};
+        }
         std::size_t current = donor;
         if (after > before)
         {

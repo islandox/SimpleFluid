@@ -199,6 +199,8 @@ void validate_reacting_gas_options(const ReactingGasOptions& options)
     if (options.eqmom)
     {
         const auto& eqmom = *options.eqmom;
+        require_non_negative(eqmom.minimum_overlap_transfer_mass_kg, "EQMOM minimum overlap transfer mass");
+        require_non_negative(eqmom.absolute_mass_tolerance_kg, "EQMOM absolute mass tolerance");
         if (options.mode != ReactingGasMode::Species || !options.reaction_mechanism ||
             !options.gas_thermodynamics || !options.liquid_thermodynamics ||
             options.bouss_reference || options.bouss_sources || options.population_process ||
