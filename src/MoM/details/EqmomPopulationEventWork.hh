@@ -20,6 +20,22 @@
 #include <string>
 #include <vector>
 
+namespace SimpleFluid::Reacting::eqmom_source_detail
+{
+// One smooth join, one donor direction, across all continuous and atomic primaries.
+struct SIMPLEFLUID_EQUATIONS_LOCAL FilmTransfer
+{
+    eqmom_join_detail::TransferSum mass_bound;
+    std::array<eqmom_join_detail::TransferSum, 5> moments;
+    std::size_t width = 0;
+    bool occupied_exit = false;
+
+    void add(const EqmomPopulationSchema& schema, const EqmomOverlap& overlap, std::size_t donor, double before,
+        double after, double weight, bool atom = false);
+    [[nodiscard]] bool retain(double floor = 0.) const;
+};
+} // namespace SimpleFluid::Reacting::eqmom_source_detail
+
 namespace SimpleFluid::Reacting::eqmom_event_detail
 {
 using eqmom_source_detail::BoussinesqSourceReceipts;

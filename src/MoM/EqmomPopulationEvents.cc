@@ -11,6 +11,73 @@
 #include <stdexcept>
 #include <utility>
 
+namespace SimpleFluid::Reacting::eqmom_source_detail
+{
+void FilmTransfer::add(const EqmomPopulationSchema& schema, const EqmomOverlap& overlap, std::size_t donor,
+    double before, double after, double weight, bool atom)
+{
+    if (occupied_exit || after == before || weight == 0.)
+        return;
+    const auto segments = schema.segments();
+    if (after >= segments[donor].upper_mass_kg || after <= segments[donor].lower_mass_kg)
+    {
+        occupied_exit = true;
+        return;
+    }
+    const bool forward = after > before;
+    if (forward ? !schema.join_has_overlap(donor) : !donor || !schema.join_has_overlap(donor - 1))
+        return;
+    const auto target = forward ? donor + 1 : donor - 1;
+    if (forward ? after <= segments[target].lower_mass_kg : after >= segments[target].upper_mass_kg)
+        return;
+
+    if (atom)
+        mass_bound.add({weight, after});
+
+    // Lift before the Hermite split. Restore the units only on the sum so even
+    // corrections below the native lattice contribute to the same decision.
+    const int shift = std::max(0, -std::ilogb(weight));
+    const double unit = std::scalbn(1., -shift);
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate receiver{schema, target};
+    const double y = receiver.physical_mass_kg_to_local(after);
+    width = schema.moment_width(target);
+    overlap.route(donor, before, after, std::scalbn(weight, shift))
+        .for_each(
+            [&](std::size_t r, double count)
+            {
+                if (r != target)
+                    return;
+                if (receiver.cubic_beta1())
+                {
+                    const auto packet = receiver.native_packet(y, count);
+                    for (std::size_t k = 0; k < width; ++k)
+                        moments[k].add({unit, packet[k]});
+                    return;
+                }
+                // A Gamma coordinate can exceed one. Keep the exponent
+                // separate through the raw powers even for a lifted count.
+                moments[0].add({unit, count});
+                moments[1].add({unit, count, y});
+                moments[2].add({unit, count, y, y});
+                if (width == 5)
+                {
+                    moments[3].add({unit, count, y, y, y});
+                    moments[4].add({unit, count, y, y, y, y});
+                }
+            });
+}
+
+bool FilmTransfer::retain(double floor) const
+{
+    if (occupied_exit)
+        return false;
+    if (floor > 0 && mass_bound.value() < floor)
+        return true;
+    return std::ranges::any_of(
+        std::span{moments}.first(width), [](const auto& moment) { return !std::isnormal(moment.value()); });
+}
+} // namespace SimpleFluid::Reacting::eqmom_source_detail
+
 namespace SimpleFluid::Reacting::eqmom_event_detail
 {
 using eqmom_coordinate_detail::EqmomSegmentCoordinate;
@@ -93,20 +160,6 @@ void add_atom(const EqmomPopulationSchema& schema, std::span<Sum> sums, std::siz
 {
     add_atom_to_block(
         EqmomSegmentCoordinate{schema, r}, sums.subspan(schema.moment_offset(r), schema.moment_width(r)), y, count);
-}
-
-bool retain_film_packet(const EqmomSegmentCoordinate& coordinate, std::size_t width, double y, double count)
-{
-    if (!std::isnormal(count))
-        return true;
-    // At zero the higher moments vanish by construction. At or above one
-    // the raw powers cannot turn a normal count into a subnormal moment.
-    if (!(y > 0 && y < 1))
-        return false;
-    std::array<Sum, 5> packet{};
-    const auto block = std::span{packet}.first(width);
-    add_atom_to_block(coordinate, block, y, count);
-    return std::ranges::any_of(block.subspan(1), [](const Sum& slot) { return !std::isnormal(slot.value()); });
 }
 
 void add_raw_moments(const EqmomPopulationSchema& schema, MomentSums& sums, std::size_t r, const RawMoments& raw)

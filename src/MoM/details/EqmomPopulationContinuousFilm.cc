@@ -121,15 +121,16 @@ public:
 // These positive restricted rules are donor atoms for the film allocations only.
 class ContinuousFilm
 {
-    struct Partition
-    {
-        Cuts cuts;
-        bool has_lower_cut = false;
-    };
     struct RoutedNode
     {
         const FilmProbe* probe;
         double weight, mass;
+    };
+    struct Partition
+    {
+        Cuts cuts;
+        bool has_lower_cut = false;
+        std::vector<std::vector<RoutedNode>> coarse;
     };
 
 public:
@@ -175,6 +176,15 @@ public:
                 FilmComponent entry{r, i, rates.size(), &kernel, {}, {}, {lower_local, upper_local, {}}};
                 rates.emplace_back(&probe_storage);
                 Cuts knots{lower_local, kernel.local_mean, upper_local};
+                // Beta2 may have a shorter represented interval. Include the
+                // physical edges to locate even exits beyond that interval.
+                if (work.overlap && spec.kernel == EqmomKernelKind::Beta)
+                {
+                    if (r && work.schema.join_has_overlap(r - 1) && lower_local > 0.)
+                        knots.push_back(0.);
+                    if (work.schema.join_has_overlap(r) && upper_local < 1.)
+                        knots.push_back(1.);
+                }
                 for (const auto& p : work.pre.rule.segment(r))
                     if (p.primary_component_index == i)
                         cut(knots, lower_local, upper_local, p.local_coordinate);
@@ -513,7 +523,8 @@ private:
                 // Once the entire bracket snaps to one panel edge, further
                 // bisection cannot add a cut. Its last interior probe can
                 // already round to the excluded physical endpoint.
-                if (work.schema.segment_is_cubic_beta1(component.segment) &&
+                if ((work.schema.segment_is_cubic_beta1(component.segment) ||
+                        (work.overlap && work.schema.segments()[component.segment].kernel == EqmomKernelKind::Beta)) &&
                     (within_boundary_ulps(left, upper_bound) || within_boundary_ulps(right, lower_bound)))
                     break;
                 double mid = std::midpoint(left, right);
@@ -563,69 +574,83 @@ private:
 
     struct DonorBound
     {
-        eqmom_join_detail::TransferSum forward, backward;
-        bool exits_upper = false, exits_lower = false;
+        eqmom_source_detail::FilmTransfer forward, backward;
     };
 
     // A folded map can enter the band several times. Enclose all such intervals with
     // one tail and bound its post-film mass by the count times the band's upper edge.
-    void bound_overlap(FilmComponent& component, std::span<const double> masses, double dissolved, double edge,
-        Preimage extent, DonorBound& bound) const
+    void bound_overlap(
+        FilmComponent& component, std::span<const double> masses, double edge, Preimage extent, DonorBound& bound) const
     {
         const auto r = component.segment;
         const auto segments = work.schema.segments();
         const auto& spec = segments[r];
         const auto count = [&](double lo, double hi)
         { return eqmom_restricted_moments(spec.kernel, *component.component, lo, hi)[0]; };
-        // A narrow Beta2 rule can omit a tail invisible to all five represented orders.
-        // Check the physical edge too and include the omitted tail in the bound.
         if (work.schema.join_has_overlap(r) && edge == segments[r + 1].lower_mass_kg)
         {
             const double hi = component.probes.back().local;
-            bound.exits_upper |= std::ranges::max(masses) >= spec.upper_mass_kg ||
-                                 (hi < 1. && endpoint(probe(component, 1.), dissolved) >= spec.upper_mass_kg);
             component.forward_start = masses.front() >= edge ? 0. : std::min(hi, extent.first);
-            if (!bound.exits_upper && component.forward_start < 1.)
-                bound.forward.add({count(component.forward_start, 1.), spec.upper_mass_kg});
+            if (work.controls.minimum_overlap_transfer_mass_kg > 0 && component.forward_start < 1.)
+                bound.forward.mass_bound.add({count(component.forward_start, 1.), spec.upper_mass_kg});
         }
         if (r && work.schema.join_has_overlap(r - 1) && edge == segments[r - 1].upper_mass_kg)
         {
             const double lo = component.probes.front().local;
-            bound.exits_lower |= std::ranges::min(masses) <= spec.lower_mass_kg ||
-                                 (lo > 0. && endpoint(probe(component, 0.), dissolved) <= spec.lower_mass_kg);
             component.backward_end = masses.back() <= edge ? component.probes.back().local : std::max(lo, extent.last);
-            if (!bound.exits_lower && component.backward_end > 0.)
-                bound.backward.add({count(0., component.backward_end), edge});
+            if (work.controls.minimum_overlap_transfer_mass_kg > 0 && component.backward_end > 0.)
+                bound.backward.mass_bound.add({count(0., component.backward_end), edge});
         }
     }
 
-    void freeze_retention(double dissolved, std::span<DonorBound> bounds)
+    void freeze_retention(double dissolved, std::span<Partition> partitions, std::span<DonorBound> bounds)
     {
-        const auto segments = work.schema.segments();
-        // Dirac primaries share the same dissolved increment and donor bound as continuous kernels.
-        for (const auto& [point, node] : atoms)
-        {
-            const auto r = point->segment_index;
-            auto& bound = bounds[r];
-            const double mass = endpoint(node, dissolved);
-            bound.exits_upper |= mass >= segments[r].upper_mass_kg;
-            bound.exits_lower |= mass <= segments[r].lower_mass_kg;
-            if (work.schema.join_has_overlap(r) && mass > node.mass && mass > segments[r + 1].lower_mass_kg)
-                bound.forward.add({point->weight, mass});
-            if (r && work.schema.join_has_overlap(r - 1) && mass < node.mass && mass > segments[r].lower_mass_kg &&
-                mass < segments[r - 1].upper_mass_kg)
-                bound.backward.add({point->weight, mass});
-        }
-        const double floor = work.controls.minimum_overlap_transfer_mass_kg;
+        const auto& schema = work.schema;
+        const auto segments = schema.segments();
         auto& retention = work.overlap->retention;
+        retention.clear();
+        const auto accumulate = [&](std::size_t r, const FilmProbe& node, double mass, double weight, bool atom)
+        {
+            auto& transfer = mass > node.mass ? bounds[r].forward : bounds[r].backward;
+            transfer.add(schema, *work.overlap, r, node.mass, mass, weight, atom);
+        };
+
+        // The edge preimages already partition each primary. Only positive
+        // nodes of its restricted rule can occupy an exit interval. Reuse
+        // that rule, including its tail omission checks, before refinement.
+        for (std::size_t i = 0; i < components.size(); ++i)
+        {
+            auto& component = components[i];
+            auto& [cuts, has_lower_cut, coarse] = partitions[i];
+            const auto& rule = component.positive_rules;
+            const auto& spec = segments[component.segment];
+            coarse.clear();
+            for (std::size_t j = 1; j < cuts.size(); ++j)
+            {
+                const double lo = cuts[j - 1], hi = cuts[j];
+                auto& panel = coarse.emplace_back();
+                // Preserve the represented Beta2 rule for in-support motion.
+                // A separated exit still needs its own positive-rule certificate.
+                if (hi <= rule.support_lo || lo >= rule.support_hi)
+                {
+                    const double mass = endpoint(probe(component, std::midpoint(lo, hi)), dissolved);
+                    if (spec.lower_mass_kg < mass && mass < spec.upper_mass_kg)
+                        continue;
+                }
+                panel = routed_nodes(component, lo, hi, dissolved, work.controls.max_panel_refinements);
+                for (const auto& node : panel)
+                    accumulate(component.segment, *node.probe, node.mass, node.weight, false);
+            }
+        }
+        for (const auto& [point, node] : atoms)
+            accumulate(point->segment_index, node, endpoint(node, dissolved), point->weight, true);
+
+        const double floor = work.controls.minimum_overlap_transfer_mass_kg;
         retention.resize(bounds.size());
         for (std::size_t r = 0; r < bounds.size(); ++r)
         {
-            const auto& bound = bounds[r];
-            retention[r].forward =
-                work.schema.join_has_overlap(r) && !bound.exits_upper && bound.forward.value() < floor;
-            retention[r].backward =
-                r && work.schema.join_has_overlap(r - 1) && !bound.exits_lower && bound.backward.value() < floor;
+            retention[r].forward = schema.join_has_overlap(r) && bounds[r].forward.retain(floor);
+            retention[r].backward = r && schema.join_has_overlap(r - 1) && bounds[r].backward.retain(floor);
         }
     }
 
@@ -633,7 +658,7 @@ private:
     {
         const auto segments = work.schema.segments();
         std::vector<DonorBound> bounds;
-        if (work.overlap && work.controls.minimum_overlap_transfer_mass_kg > 0)
+        if (work.overlap)
             bounds.resize(segments.size());
         const auto mass_at = [&](const FilmProbe& p) { return endpoint(p, dissolved); };
         const auto drive_at = [&](const FilmProbe& p) { return driving_force(p, dissolved); };
@@ -643,14 +668,18 @@ private:
             const auto masses = probe_values(component, mass_at);
             if (accelerated && !std::ranges::is_sorted(masses))
                 return false;
-            auto& [cuts, has_lower_cut] = partitions[i];
+            auto& cuts = partitions[i].cuts;
             cuts.assign({component.probes.front().local, component.probes.back().local});
             if (!preimages(component, masses, mass_at, lower, cuts, accelerated))
                 return false;
             const auto lower_partitions = cuts.size();
-            has_lower_cut = lower_partitions == 3;
+            partitions[i].has_lower_cut = lower_partitions == 3;
             if (work.overlap)
             {
+                cut(cuts, component.probes.front().local, component.probes.back().local,
+                    component.positive_rules.support_lo);
+                cut(cuts, component.probes.front().local, component.probes.back().local,
+                    component.positive_rules.support_hi);
                 const auto mapping = EqmomSegmentCoordinate{work.schema, component.segment};
                 for (const double kg : edges)
                 {
@@ -658,11 +687,9 @@ private:
                         film_cut(cuts, component.probes.front().local, component.probes.back().local,
                             mapping.physical_mass_kg_to_local(kg));
                     Preimage extent;
-                    if (kg != lower && !preimages(component, masses, mass_at, kg, cuts, accelerated,
-                                           bounds.empty() ? nullptr : &extent))
+                    if (kg != lower && !preimages(component, masses, mass_at, kg, cuts, accelerated, &extent))
                         return false;
-                    if (!bounds.empty())
-                        bound_overlap(component, masses, dissolved, kg, extent, bounds[component.segment]);
+                    bound_overlap(component, masses, kg, extent, bounds[component.segment]);
                 }
             }
             else
@@ -700,7 +727,7 @@ private:
             sort_cuts(cuts);
         }
         if (!bounds.empty())
-            freeze_retention(dissolved, bounds);
+            freeze_retention(dissolved, partitions, bounds);
         return true;
     }
 
@@ -797,49 +824,8 @@ private:
         for (const auto& node : nodes)
         {
             const auto& p = *node.probe;
-            const double mass = std::max(0., node.mass);
-            const double count = std::scalbn(node.weight, shift);
-            if (mass == p.mass)
-            {
-                add_atom(work.schema, sums, component.segment, p.local, count);
-                continue;
-            }
-            const auto route = work.overlap->route(component.segment, p.mass, mass, node.weight);
-            const auto traffic = [&](std::size_t recipient, double weight)
-            {
-                for_each_join(component.segment, recipient,
-                    [&](std::size_t join, bool forward)
-                    {
-                        const auto offset = orders + 4 * join + (forward ? 0 : 2);
-                        sums[offset] += weight;
-                        add_product(sums[offset + 1], weight, work.overlap->crossing_mass_kg(join, p.mass, mass));
-                    });
-            };
-            work.overlap->for_each_film_destination(
-                route, component.segment, p.mass, mass, node.weight,
-                [&](std::size_t r, double weight)
-                {
-                    const auto local = EqmomSegmentCoordinate{work.schema, r}.physical_mass_kg_to_local(mass);
-                    add_atom(work.schema, sums, r, local, weight);
-                    traffic(r, weight);
-                },
-                shift);
-            const auto material = orders + 4 * joins;
-            if (route.outlet == OverlapOutlet::Lower)
-            {
-                sums[material + 2] += count;
-                add_product(sums[material + 3], count, p.mass);
-            }
-            else
-            {
-                const double change = mass - p.mass;
-                add_product(sums[material + (change < 0)], count, std::abs(change));
-                if (route.outlet == OverlapOutlet::Upper)
-                {
-                    sums[material + 4] += count;
-                    traffic(work.schema.segments().size() - 1, count);
-                }
-            }
+            add_film_signature(
+                work.schema, *work.overlap, sums, component.segment, p.local, p.mass, node.mass, node.weight, shift);
         }
         return values(sums);
     }
@@ -875,10 +861,10 @@ private:
     }
 
     std::vector<RoutedNode> routed_rule(FilmComponent& component, double lo, double hi, double dissolved,
-        unsigned remaining, std::vector<RoutedNode> coarse) const
+        unsigned remaining, const std::vector<RoutedNode>& coarse) const
     {
         if (coarse.empty())
-            return coarse;
+            return {};
         const double mid = std::midpoint(lo, hi);
         if (!(remaining > 0 && lo < mid && mid < hi))
         {
@@ -935,8 +921,8 @@ private:
         if (same_signature(routed_signature(component, coarse, shift), routed_signature(component, fine, shift),
                 work.controls.integration_relative_tolerance))
             return fine;
-        left = routed_rule(component, lo, mid, dissolved, remaining - 1, std::move(left));
-        right = routed_rule(component, mid, hi, dissolved, remaining - 1, std::move(right));
+        left = routed_rule(component, lo, mid, dissolved, remaining - 1, left);
+        right = routed_rule(component, mid, hi, dissolved, remaining - 1, right);
         left.insert(left.end(), right.begin(), right.end());
         return left;
     }
@@ -994,7 +980,7 @@ private:
             auto& component = components[i];
             const auto coordinate = EqmomSegmentCoordinate{work.schema, component.segment};
             const auto kind = work.schema.segments()[component.segment].kernel;
-            const auto& [cuts, has_lower_cut] = partitions[i];
+            const auto& [cuts, has_lower_cut, coarse] = partitions[i];
             std::vector<FilmComponent::Panel> panels;
             panels.reserve(cuts.size() - 1);
             for (std::size_t j = 1; j < cuts.size(); ++j)
@@ -1003,8 +989,7 @@ private:
                 if (work.overlap)
                 {
                     const auto depth = work.controls.max_panel_refinements;
-                    auto coarse = routed_nodes(component, lo, hi, dissolved, depth);
-                    for (const auto& node : routed_rule(component, lo, hi, dissolved, depth, std::move(coarse)))
+                    for (const auto& node : routed_rule(component, lo, hi, dissolved, depth, coarse[j - 1]))
                     {
                         const auto& p = *node.probe;
                         add({component.segment, component.index, p.mass, p.local, node.weight, false}, p, node.mass);
@@ -1095,6 +1080,54 @@ private:
     }
 };
 } // namespace
+
+void add_film_signature(const EqmomPopulationSchema& schema, const eqmom_source_detail::EqmomOverlap& overlap,
+    MomentSums& sums, std::size_t donor, double local, double before, double after, double original_weight, int shift)
+{
+    const auto orders = schema.total_moment_width();
+    const auto joins = schema.segments().size() - 1;
+    const double mass = std::max(0., after);
+    const double count = std::scalbn(original_weight, shift);
+    if (mass == before)
+    {
+        add_atom(schema, sums, donor, local, count);
+        return;
+    }
+    const auto route = overlap.route(donor, before, mass, count);
+    const auto traffic = [&](std::size_t recipient, double weight)
+    {
+        for_each_join(donor, recipient,
+            [&](std::size_t join, bool forward)
+            {
+                const auto offset = orders + 4 * join + (forward ? 0 : 2);
+                sums[offset] += weight;
+                add_product(sums[offset + 1], weight, overlap.crossing_mass_kg(join, before, mass));
+            });
+    };
+    route.for_each(
+        [&](std::size_t r, double weight)
+        {
+            const auto local = EqmomSegmentCoordinate{schema, r}.physical_mass_kg_to_local(mass);
+            add_atom(schema, sums, r, local, weight);
+            traffic(r, weight);
+        });
+    const auto material = orders + 4 * joins;
+    if (route.outlet == OverlapOutlet::Lower)
+    {
+        sums[material + 2] += count;
+        add_product(sums[material + 3], count, before);
+    }
+    else
+    {
+        const double change = mass - before;
+        add_product(sums[material + (change < 0)], count, std::abs(change));
+        if (route.outlet == OverlapOutlet::Upper)
+        {
+            sums[material + 4] += count;
+            traffic(schema.segments().size() - 1, count);
+        }
+    }
+}
 
 bool solve_continuous_film(SourceWork& work, std::size_t species, double available, bool complete_dissolution,
     FilmCoefficientReuse* reuse, double& solved, std::vector<EqmomSecondaryPoint>& points,
