@@ -435,7 +435,19 @@ std::vector<DonorPoint> plan_donor_panel(const SourceWork& work, std::size_t r, 
     return rule;
 }
 
-std::vector<double> route_signature(const SourceWork& work, std::size_t segment, const std::vector<DonorPoint>& points)
+// Keep one count unit across successive refinements, including the
+// breakup products and both pair marginals. Only lift small weights so
+// large counts cannot force representable smaller packets down to zero.
+template<class Point> int signature_shift(const std::vector<Point>& points, double Point::* count)
+{
+    double peak = 0.;
+    for (const auto& point : points)
+        peak = std::max(peak, point.*count);
+    return peak > 0 ? std::max(0, -std::ilogb(peak)) : 0;
+}
+
+std::vector<double> route_signature(
+    const SourceWork& work, std::size_t segment, const std::vector<DonorPoint>& points, int shift)
 {
     const auto width = work.schema.total_moment_width();
     const auto interfaces = work.forward.size();
@@ -448,7 +460,8 @@ std::vector<double> route_signature(const SourceWork& work, std::size_t segment,
     {
         const std::array fractions{point.fraction.coalescence, point.fraction.breakup, point.fraction.disappearance,
             point.fraction.stationary};
-        double weighted_power = point.weight;
+        const double weight = std::scalbn(point.weight, shift);
+        double weighted_power = weight;
         for (std::size_t k = 0; k < 5; ++k)
         {
             for (std::size_t operation = 0; operation < fractions.size(); ++operation)
@@ -458,8 +471,7 @@ std::vector<double> route_signature(const SourceWork& work, std::size_t segment,
         if (point.fraction.breakup > 0)
             for (const auto& outcome : point.daughters)
             {
-                const double count =
-                    detail::binary64::product({point.weight, point.fraction.breakup, outcome.probability});
+                const double count = detail::binary64::product({weight, point.fraction.breakup, outcome.probability});
                 const double first = outcome.fraction * point.mass;
                 const auto products = std::span{values_by_route}.subspan(daughter_offset);
                 add_product_signature(work, products.first(product_width), first, count);
@@ -468,7 +480,7 @@ std::vector<double> route_signature(const SourceWork& work, std::size_t segment,
         if (!point.route)
             continue;
         const auto& route = *point.route;
-        const double count = weighted_count(point.weight, point.fraction.growth);
+        const double count = weighted_count(weight, point.fraction.growth);
         for (const auto& crossing : route.crossings)
             values_by_route[width + (crossing.forward ? 0 : interfaces) + crossing.boundary_index - 1] += count;
         if (route.segment)
@@ -604,13 +616,14 @@ void donor_panel(
                                    !(work.batch.coalescence.additive > 0);
     if (!atom && (!constant_removals || (work.batch.growth && !affine)))
     {
-        auto old = route_signature(work, r, points);
+        const int shift = signature_shift(points, &DonorPoint::weight);
+        auto old = route_signature(work, r, points, shift);
         bool resolved = false;
         for (unsigned j = 1; j <= work.controls.max_panel_refinements; ++j)
         {
             points = plan_donor_panel(work, r, component, lo, hi, atom, j, affine ? &*affine : nullptr, anchor);
             work.record.donor_evaluations += points.size();
-            auto newer = route_signature(work, r, points);
+            auto newer = route_signature(work, r, points, shift);
             resolved = same_signature(old, newer, work.controls.integration_relative_tolerance);
             if (resolved)
                 break;
@@ -828,27 +841,30 @@ void integrate_pairs(SourceWork& work)
                         integrate(0, [&](const Pair& p) { publish(r, s, p.x, p.y, p.x_local, p.y_local, p.count); });
                         continue;
                     }
-                    const auto trial = [&](unsigned refinement, std::vector<Pair>& pairs)
+                    std::vector<Pair> pairs;
+                    int shift = 0;
+                    const auto trial = [&](unsigned refinement)
                     {
+                        pairs.clear();
+                        integrate(refinement, [&](const Pair& p) { pairs.push_back(p); });
+                        if (refinement == 0)
+                            shift = signature_shift(pairs, &Pair::count);
                         MomentSums sums(3 * width + 4);
                         auto channels = std::span{sums};
-                        integrate(refinement,
-                            [&](const Pair& p)
-                            {
-                                add_atom(work.schema, channels.first(width), r, p.x_local, p.count);
-                                add_atom(work.schema, channels.subspan(width, width), s, p.y_local, p.count);
-                                add_product_signature(work, channels.subspan(2 * width), p.x + p.y, p.count);
-                                pairs.push_back(p);
-                            });
+                        for (const auto& p : pairs)
+                        {
+                            const double count = std::scalbn(p.count, shift);
+                            add_atom(work.schema, channels.first(width), r, p.x_local, count);
+                            add_atom(work.schema, channels.subspan(width, width), s, p.y_local, count);
+                            add_product_signature(work, channels.subspan(2 * width), p.x + p.y, count);
+                        }
                         return values(sums);
                     };
-                    std::vector<Pair> pairs;
-                    auto previous = trial(0, pairs);
+                    auto previous = trial(0);
                     bool converged = false;
                     for (unsigned refinement = 1; refinement <= work.controls.max_panel_refinements; ++refinement)
                     {
-                        pairs.clear();
-                        auto next = trial(refinement, pairs);
+                        auto next = trial(refinement);
                         converged = same_signature(previous, next, work.controls.integration_relative_tolerance);
                         if (converged)
                             break;

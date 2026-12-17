@@ -5,6 +5,7 @@
 #include "MoM/EqmomPopulationEvents.hh"
 #include "MoM/details/EqmomOverlap.hh"
 #include "MoM/details/EqmomPopulationEventWork.hh"
+#include "MoM/details/EqmomPopulationFilmSolve.hh"
 #include "MoM/details/EqmomPopulationStepper.hh"
 #include "MoM/details/EqmomSourceReceipts.hh"
 #include "MoM/quadratures/EqmomSourceMeasure.hh"
@@ -1729,6 +1730,56 @@ TEST(EqmomCoordinateSourceTest, MixedCoalescenceCertifiesSameBinSymmetryAndUnlik
     const auto target = split.endpoint->moments.segment(schema, 1);
     for (std::size_t k = 0; k < target.size(); ++k)
         near_source(target[k], .5 * (std::pow(y, k) + std::pow(.25, k)));
+}
+
+TEST(EqmomCoordinateSourceTest, TinyBreakupAndPairCountsKeepDestinationFourthOrdersInTheComparison)
+{
+    // A uniform donor on [0,1] has a small daughter at x / 2^14.
+    // Two such donors have a product at (x+y-1) / 2^14 above the cut.
+    // The event counts are normal, while these fourth orders are subnormal.
+    const auto schema = make_family({0., 1., 16385.}, {2, 2});
+    for (bool pairs : {false, true})
+    {
+        SCOPED_TRACE(pairs);
+        const double count = pairs ? 0x1p-500 : 0x1p-1000;
+        auto moments = uniform_moments(schema, 0., 1.);
+        for (auto& value : moments.moments)
+            value *= count;
+        const auto inversion = invert_eqmom_moments(schema, moments);
+        ASSERT_TRUE(inversion.valid());
+        const auto rule = build_eqmom_quadrature(schema, moments, inversion);
+        const std::vector moles{count / 2};
+        const eqmom_event_detail::Frozen frozen{moles, moments, inversion, rule, count / 2, count};
+        auto events = batch(schema, 1.);
+        if (pairs)
+            events.coalescence.constant = .5;
+        else
+            events.breakup = EqmomBreakupLaw{[](double, std::uint32_t) { return .5; }, {.5, .5}, {}, {{0x1p-14, 1.}}};
+        const double fourth = pairs ? count * count * 0x1p-56 / 120 : count * 0x1p-56 / 10;
+        ASSERT_EQ(std::fpclassify(fourth), FP_SUBNORMAL);
+        const EqmomSourceControls controls{.max_panel_refinements = 1};
+        eqmom_event_detail::SourceWork work{schema, events, controls, frozen, false, nullptr, {}};
+        try
+        {
+            eqmom_event_detail::integrate_donors(work);
+            eqmom_event_detail::integrate_pairs(work);
+        }
+        catch (const eqmom_event_detail::Failure& failure)
+        {
+            ADD_FAILURE() << failure.message;
+            continue;
+        }
+        if (pairs)
+        {
+            near_source(work.coalesced.value(), count * count / 4);
+            near_source(work.created[schema.moment_offset(1)].value(), count * count / 8);
+        }
+        else
+        {
+            near_source(work.broken.value(), count / 2);
+            near_source(work.created[0].value(), count);
+        }
+    }
 }
 
 TEST(EqmomCoordinateSourceTest, ContinuousCubicPairUsesAnalyticDiagonalVolumeAndMixedDestinationOrders)
@@ -4138,6 +4189,179 @@ EqmomEventBatch native_step12_batch(const EqmomPopulationSchema& schema)
 
 constexpr EqmomPrimaryComponent run22_component{
     3.9650864519558457e-225, 0.00031797846115050261, 0., 0.00015645314887212966};
+
+constexpr double run26_lo = .067245035662147207, run26_hi = .067245111727087276;
+
+void check_run26_panel(double weight, bool discontinuous = false, unsigned depth = 6)
+{
+    const auto base = eqmom_test::run22_schema();
+    std::vector<EqmomSegmentSpec> specs(base.segments().begin(), base.segments().end());
+    specs[0].upper_mass_kg = 4.7804686164174462e-18;
+    const EqmomPopulationSchema schema{std::make_shared<const SpeciesCatalog>(base.catalog()),
+        base.catalog_fingerprint(), base.population(), eqmom_test::NativeOverlapGas{}, base.mass_scale_kg(), {{7, 1.}},
+        std::move(specs), base.lower_boundary_policy(), base.upper_boundary_policy(), base.closure_versions()};
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 1};
+    const double edge = schema.segments()[0].upper_mass_kg;
+    for (double x : {run26_lo, run26_hi})
+    {
+        const double gap = 1 - coordinate.local_to_physical_mass_kg(x) / edge;
+        ASSERT_GT(gap, 49e-6);
+        ASSERT_LT(gap, 52e-6);
+    }
+
+    // The Run 26 bounds are exact. Use the neighboring cell's shape
+    // and vary only its count to isolate the effect of binary units.
+    auto donor = run22_component;
+    donor.weight = weight;
+    constexpr auto beta = EqmomKernelKind::Beta;
+    // Complementary incomplete Beta integrals on the binary64 inputs,
+    // evaluated independently with 100 decimal digits.
+    constexpr double probability = 1.7963112901442789e-194;
+    const double expected_count = weight * probability;
+    const auto raw = eqmom_restricted_moments(beta, donor, 0., 1.);
+    const auto native = coordinate.project_raw_moments(raw);
+    eqmom_test::NativeOverlapInput pre(schema);
+    auto block = pre.moments.segment(schema, 1);
+    std::copy_n(native.begin(), block.size(), block.begin());
+    pre.pack(1.);
+    auto inversion = invert_eqmom_moments(schema, pre.moments);
+    ASSERT_TRUE(inversion.valid());
+    donor.physical_mean_kg = coordinate.segment_mass_kg(raw) / weight;
+    inversion.segments[1].components[0] = donor;
+    auto rule = build_eqmom_quadrature(schema, pre.moments, inversion);
+    // Supply a probe inside the negative-drive interval so the two
+    // zero-transfer cuts isolate this panel at dissolved increment zero.
+    const double mid = std::midpoint(run26_lo, run26_hi);
+    rule.points.push_back({1, 0, coordinate.local_to_physical_mass_kg(mid), mid, expected_count, false});
+    for (std::size_t i = 2; i < rule.segment_offsets.size(); ++i)
+        ++rule.segment_offsets[i];
+    const auto& moles = pre.species.dispersedPopulations.front().amounts;
+    const eqmom_event_detail::Frozen frozen{moles, pre.moments, inversion, rule, schema.scaled_mass(moles), weight};
+    const EqmomSourceControls controls{.max_panel_refinements = depth};
+    ASSERT_EQ(controls.integration_relative_tolerance, 2e-9);
+    auto events = batch(schema, 1.);
+    events.film = EqmomImplicitFilm{7, 1., [=](const EqmomSecondaryPoint& point, std::uint32_t)
+        {
+            const double x = point.local_coordinate;
+            if (x <= run26_lo || x >= run26_hi)
+                return EqmomFilmValues{1e-40, 1., 0.};
+            const double loss = discontinuous && x > std::lerp(run26_lo, run26_hi, .37) ? 2e-22 : 1e-22;
+            return EqmomFilmValues{loss / eqmom_test::hydrogen_kg_per_mol, 1., 2.};
+        }};
+    const eqmom_event_detail::SourceWork work{schema, events, controls, frozen, false, nullptr, {}};
+    std::vector<EqmomSecondaryPoint> points;
+    std::vector<eqmom_event_detail::FilmSample> samples;
+    double solved = 0.;
+    try
+    {
+        ASSERT_TRUE(eqmom_event_detail::solve_continuous_film(work, 0, 1., false, nullptr, solved, points, samples));
+    }
+    catch (const eqmom_event_detail::Failure& failure)
+    {
+        ASSERT_TRUE(discontinuous) << failure.message;
+        EXPECT_EQ(failure.status, Status::IntegrationFailure);
+        EXPECT_NE(failure.message.find("did not resolve destination moments and gross join transfers on donor 1"),
+            std::string::npos)
+            << failure.message;
+        return;
+    }
+    ASSERT_FALSE(discontinuous);
+    ASSERT_EQ(solved, 1.);
+    Sum count;
+    for (std::size_t i = 0; i < points.size(); ++i)
+    {
+        const auto& point = points[i];
+        if (run26_lo < point.local_coordinate && point.local_coordinate < run26_hi)
+        {
+            count += point.weight;
+            const double loss = point.physical_mass_kg - samples[i].mass;
+            ASSERT_GT(loss, 0.);
+            if (weight == 1e-113)
+                EXPECT_EQ(std::fpclassify(point.weight), FP_SUBNORMAL);
+            if (weight == 1e-100)
+            {
+                EXPECT_TRUE(std::isnormal(point.weight));
+                EXPECT_EQ(std::fpclassify(point.weight * loss), FP_SUBNORMAL);
+                EXPECT_EQ(std::fpclassify(point.weight *
+                                          work.overlap->crossing_mass_kg(0, point.physical_mass_kg, samples[i].mass)),
+                    FP_SUBNORMAL);
+            }
+        }
+    }
+    if (std::fpclassify(expected_count) == FP_SUBNORMAL)
+    {
+        const auto rule_on = [&](double lo, double hi)
+        { return eqmom_source_detail::positive_rule(beta, donor, lo, hi, coordinate); };
+        if (depth == 1)
+        {
+            ASSERT_FALSE(rule_on(run26_lo, run26_hi).empty());
+            ASSERT_FALSE(rule_on(run26_lo, mid).empty());
+            ASSERT_TRUE(rule_on(mid, run26_hi).empty());
+        }
+        else
+        {
+            // At this scale even an individual count has insufficient
+            // precision. The positive rule itself rejects the candidate.
+            ASSERT_TRUE(rule_on(run26_lo, run26_hi).empty());
+            auto unit = donor;
+            unit.weight = 1.;
+            const auto candidates = eqmom_source_detail::positive_rule(beta, unit, run26_lo, run26_hi, coordinate);
+            ASSERT_FALSE(candidates.empty());
+            for (const auto& node : candidates)
+            {
+                const double tiny = weight * node.weight;
+                ASSERT_EQ(std::fpclassify(tiny), FP_SUBNORMAL);
+                EXPECT_GT(std::numeric_limits<double>::denorm_min() / tiny, controls.integration_relative_tolerance);
+            }
+        }
+        // The order-four enclosing upper tail is largest (9.52e-183).
+        ASSERT_TRUE(eqmom_source_detail::negligible_subnormal_count(beta, donor, run26_lo, run26_hi));
+        EXPECT_EQ(count.value(), 0.);
+    }
+    else
+    {
+        EXPECT_FALSE(eqmom_source_detail::negligible_subnormal_count(beta, donor, run26_lo, run26_hi));
+        near_source(count.value(), expected_count, controls.integration_relative_tolerance);
+    }
+}
+
+TEST(EqmomOverlapTest, Run26Join0SubnormalMassProducts)
+{
+    check_run26_panel(1e-100);
+}
+
+TEST(EqmomOverlapTest, Run26Join0UnitWeight)
+{
+    check_run26_panel(1.);
+}
+
+TEST(EqmomOverlapTest, Run26Join0NegligibleSubnormalCount)
+{
+    // Retain certified subnormal nodes when their total is normal.
+    check_run26_panel(1e-113);
+    check_run26_panel(1e-120);
+    // Only the left child certifies. Exhaust its refinement budget.
+    check_run26_panel(6.918309709189419e-115, false, 1);
+}
+
+TEST(EqmomOverlapTest, Run26Join0UnresolvedNormalPanelStillFails)
+{
+    check_run26_panel(1., true);
+}
+
+TEST(EqmomEndpointQuadratureTest, ExhaustedFilmTailRequiresNormalParentAndAllFiveBounds)
+{
+    using eqmom_source_detail::negligible_subnormal_count;
+    constexpr auto beta = EqmomKernelKind::Beta;
+    constexpr EqmomPrimaryComponent uniform{0x1p-1022, .5, 0., .5};
+    EXPECT_FALSE(negligible_subnormal_count(beta, uniform, 0., .25));
+    EXPECT_FALSE(negligible_subnormal_count(beta, {0x1p-1023, .5, 0., .5}, 0., 0x1p-201));
+    // For an exponential at t=153 only the order-four enclosing
+    // probability exceeds 2^-200. At t=156 all five are below it.
+    constexpr EqmomPrimaryComponent exponential{0x1p-810, 1., 0., 1.};
+    EXPECT_FALSE(negligible_subnormal_count(EqmomKernelKind::ShiftedGamma, exponential, 153., 154.));
+    EXPECT_TRUE(negligible_subnormal_count(EqmomKernelKind::ShiftedGamma, exponential, 156., 157.));
+}
 
 TEST(EqmomEndpointQuadratureTest, Run22Step9Cell24408PreservesParentOnSubnormalJoinPanel)
 {

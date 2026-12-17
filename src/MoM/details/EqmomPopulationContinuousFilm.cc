@@ -650,7 +650,8 @@ private:
         return points;
     }
 
-    std::vector<double> routed_signature(const FilmComponent& component, std::span<const RoutedNode> nodes) const
+    std::vector<double> routed_signature(
+        const FilmComponent& component, std::span<const RoutedNode> nodes, int shift) const
     {
         const auto orders = work.schema.total_moment_width();
         const auto joins = work.forward.size();
@@ -659,7 +660,8 @@ private:
         {
             const auto& p = *node.probe;
             const double mass = std::max(0., node.mass);
-            const auto route = work.overlap->route(component.segment, p.mass, mass, node.weight);
+            const double count = std::scalbn(node.weight, shift);
+            const auto route = work.overlap->route(component.segment, p.mass, mass, count);
             const auto traffic = [&](std::size_t recipient, double weight)
             {
                 for_each_join(component.segment, recipient,
@@ -682,17 +684,17 @@ private:
             const auto material = orders + 4 * joins;
             if (route.outlet == OverlapOutlet::Lower)
             {
-                sums[material + 2] += node.weight;
-                add_product(sums[material + 3], node.weight, p.mass);
+                sums[material + 2] += count;
+                add_product(sums[material + 3], count, p.mass);
             }
             else
             {
                 const double change = mass - p.mass;
-                add_product(sums[material + (change < 0)], node.weight, std::abs(change));
+                add_product(sums[material + (change < 0)], count, std::abs(change));
                 if (route.outlet == OverlapOutlet::Upper)
                 {
-                    sums[material + 4] += node.weight;
-                    traffic(work.schema.segments().size() - 1, node.weight);
+                    sums[material + 4] += count;
+                    traffic(work.schema.segments().size() - 1, count);
                 }
             }
         }
@@ -737,6 +739,16 @@ private:
         const double mid = std::midpoint(lo, hi);
         if (!(remaining > 0 && lo < mid && mid < hi))
         {
+            // Binary scaling cannot recover bits already lost in a node
+            // weight. Only a failed, negligible subnormal restriction can
+            // be omitted here, even if one sibling returned no nodes.
+            Sum count;
+            for (const auto& node : coarse)
+                count += node.weight;
+            if (count.value() < std::numeric_limits<double>::min() &&
+                eqmom_source_detail::negligible_subnormal_count(
+                    work.schema.segments()[component.segment].kernel, *component.component, lo, hi))
+                return {};
             std::ostringstream diagnostic;
             diagnostic.precision(std::numeric_limits<double>::max_digits10);
             diagnostic << "EQMOM film quadrature did not resolve destination moments and gross join transfers on donor "
@@ -746,6 +758,10 @@ private:
         }
         auto left = routed_nodes(component, lo, mid, dissolved, remaining - 1);
         auto right = routed_nodes(component, mid, hi, dissolved, remaining - 1);
+        // Both children independently passed the positive rule's empty
+        // restriction checks. A single empty child still requires comparison.
+        if (left.empty() && right.empty())
+            return {};
         std::vector<RoutedNode> fine;
         fine.reserve(left.size() + right.size());
         fine.insert(fine.end(), left.begin(), left.end());
@@ -764,7 +780,16 @@ private:
             }
             return fine;
         }
-        if (same_signature(routed_signature(component, coarse), routed_signature(component, fine),
+        // The split fractions depend only on the two masses. Use common
+        // binary count units before splitting and forming the kg products.
+        // Keep the original weights for material, replay and publication.
+        double peak = 0.;
+        for (const auto& node : coarse)
+            peak = std::max(peak, node.weight);
+        for (const auto& node : fine)
+            peak = std::max(peak, node.weight);
+        const int shift = peak > 0 ? -std::ilogb(peak) : 0;
+        if (same_signature(routed_signature(component, coarse, shift), routed_signature(component, fine, shift),
                 work.controls.integration_relative_tolerance))
             return fine;
         left = routed_rule(component, lo, mid, dissolved, remaining - 1, std::move(left));

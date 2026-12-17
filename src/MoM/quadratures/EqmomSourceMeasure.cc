@@ -878,6 +878,13 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
 }
 } // namespace
 
+bool negligible_subnormal_count(EqmomKernelKind kind, const EqmomPrimaryComponent& component, double lo, double hi)
+{
+    Moments bounds{};
+    const auto restricted = restricted_moments(kind, component, lo, hi, bounds);
+    return component.width > 0 && below_normal(restricted[0]) && negligible_tail(component, bounds);
+}
+
 std::vector<MeasureNode> positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component, double lo,
     double hi, const EqmomSegmentCoordinate& coordinate, unsigned refinement, bool cluster_upper)
 {
