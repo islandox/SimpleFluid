@@ -2122,7 +2122,7 @@ TEST(EqmomEndpointQuadratureTest, Step10Cell24553MixedTailDoesNotExhaustSubdivis
         for (std::size_t k = 1; k <= 3; ++k)
             ASSERT_EQ(std::fpclassify(reference[k]), FP_SUBNORMAL);
         ASSERT_EQ(reference[4], 0.);
-        EXPECT_LT(reference[0] / component.weight, 0x1p-1000);
+        EXPECT_LT(reference[0] / component.weight, 0x1p-200);
         EXPECT_TRUE(eqmom_source_detail::positive_rule(kind, component, lo, hi, coordinate).empty());
         eqmom_source_detail::PositiveRuleCache cache{lo, hi, {}};
         EXPECT_TRUE(eqmom_source_detail::cached_positive_rule(kind, component, lo, hi, coordinate, cache).empty());
@@ -2130,22 +2130,10 @@ TEST(EqmomEndpointQuadratureTest, Step10Cell24553MixedTailDoesNotExhaustSubdivis
     }
 }
 
-TEST(EqmomEndpointQuadratureTest, SmallBlendFractionRetainsAResolvedMixedOrderPanel)
+void check_scaled_beta_rule(const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate,
+    const EqmomPrimaryComponent& component, double lo, double hi, int shift, const std::array<double, 5>& expected)
 {
-    // A low-weight Beta component gives a positive fourth order with
-    // just 22 subnormal quanta. Its panel count fraction exceeds 2^-1000.
-    const auto schema = eqmom_test::r196_source_schema();
-    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 0};
-    constexpr EqmomPrimaryComponent component{9.6191617347423889e-07, .054449999999999138, 0., .00041275};
-    constexpr double lo = .00011047337284307012, hi = .00011244611164383923;
     constexpr auto kind = EqmomKernelKind::Beta;
-    const auto raw = eqmom_restricted_moments(kind, component, lo, hi);
-    ASSERT_TRUE(std::isnormal(raw[0]));
-    ASSERT_GT(raw[0] / component.weight, 0x1p-1000);
-    ASSERT_EQ(std::fpclassify(raw[4]), FP_SUBNORMAL);
-    auto scaled = component;
-    scaled.weight *= 0x1p256;
-    const auto expected = eqmom_restricted_moments(kind, scaled, lo, hi);
     eqmom_source_detail::PositiveRuleCache cache{lo, hi, {}};
     for (bool use_cache : {false, true})
     {
@@ -2158,7 +2146,9 @@ TEST(EqmomEndpointQuadratureTest, SmallBlendFractionRetainsAResolvedMixedOrderPa
         for (const auto& node : nodes)
         {
             EXPECT_GT(node.weight, 0.);
-            double power = node.weight * 0x1p256;
+            EXPECT_GT(node.local, lo);
+            EXPECT_LT(node.local, hi);
+            double power = std::scalbn(node.weight, shift);
             kg += coordinate.local_to_physical_mass_kg(node.local) * power;
             for (auto& order : orders)
             {
@@ -2172,39 +2162,112 @@ TEST(EqmomEndpointQuadratureTest, SmallBlendFractionRetainsAResolvedMixedOrderPa
             near_source(orders[k].value(), expected[k], 32e-12);
         near_source(kg.value(), coordinate.segment_mass_kg(expected), tolerance);
     }
+    EXPECT_TRUE(cache.panels.empty());
 }
 
-TEST(EqmomEndpointQuadratureTest, MixedOrdersRequireNegligibleFractionsThroughOrderFour)
+TEST(EqmomEndpointQuadratureTest, SmallBlendFractionRetainsAResolvedMixedOrderPanel)
+{
+    // A low-weight Beta component gives a positive fourth order with
+    // just 22 subnormal quanta. Even an eligible tail must keep a certified rule.
+    const auto schema = eqmom_test::r196_source_schema();
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 0};
+    constexpr EqmomPrimaryComponent component{9.6191617347423889e-07, .054449999999999138, 0., .00041275};
+    constexpr double lo = .00011047337284307012, hi = .00011244611164383923;
+    constexpr auto kind = EqmomKernelKind::Beta;
+    const auto raw = eqmom_restricted_moments(kind, component, lo, hi);
+    ASSERT_TRUE(std::isnormal(raw[0]));
+    ASSERT_LT(raw[0] / component.weight, 0x1p-200);
+    ASSERT_EQ(std::fpclassify(raw[4]), FP_SUBNORMAL);
+    auto scaled = component;
+    scaled.weight *= 0x1p256;
+    const auto expected = eqmom_restricted_moments(kind, scaled, lo, hi);
+    check_scaled_beta_rule(coordinate, component, lo, hi, 256, expected);
+}
+
+TEST(EqmomEndpointQuadratureTest, RecoversUnderflowedBetaOrdersBeyond128Bits)
+{
+    const auto schema = eqmom_test::with_coordinates(make_family({0., 1.}, {2}), std::array{cube});
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 0};
+    constexpr EqmomPrimaryComponent uniform{0x1p-881, .5, 0., .5};
+    constexpr double lo = 0x1p-65, hi = 2 * lo;
+    const auto raw = eqmom_restricted_moments(EqmomKernelKind::Beta, uniform, lo, hi);
+    ASSERT_EQ(raw[0], 0x1p-946);
+    ASSERT_GT(raw[0] / uniform.weight, 0x1p-200);
+    ASSERT_EQ(raw[2], std::numeric_limits<double>::denorm_min());
+    ASSERT_EQ(raw[4], 0.);
+    // Integrate x^k on [lo, 2 lo] in unit parent count. Even after a
+    // 128-bit lift the extensive fourth order would still round to zero.
+    constexpr std::array expected{lo, 1.5 * 0x1p-130, (7. / 3) * 0x1p-195, 3.75 * 0x1p-260, 6.2 * 0x1p-325};
+    ASSERT_EQ(std::scalbn(expected.back(), 128 - 881), 0.);
+    check_scaled_beta_rule(coordinate, uniform, lo, hi, 881, expected);
+}
+
+TEST(EqmomEndpointQuadratureTest, SignificantBetaPanelsMustCertifyAfterRescaling)
 {
     const auto schema = eqmom_test::r196_source_schema();
-    const eqmom_coordinate_detail::EqmomSegmentCoordinate beta{schema, 0}, gamma{schema, 1};
-    // A normal parent with uniform density gives a similar extensive count
-    // at the Step 10 cut, but the relative count is exactly the panel length.
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate beta{schema, 0};
     constexpr EqmomPrimaryComponent uniform{0x1p-1000, .5, 0., .5};
     constexpr double lo = 1.7053596639488745e-05, hi = 1.732865464980308e-05;
     const auto reference = eqmom_restricted_moments(EqmomKernelKind::Beta, uniform, lo, hi);
     ASSERT_TRUE(std::isnormal(reference[0]));
     ASSERT_EQ(std::fpclassify(reference[3]), FP_SUBNORMAL);
     ASSERT_EQ(reference[4], 0.);
-    EXPECT_GT(hi - lo, 0x1p-1000);
-    EXPECT_THROW(
-        (void) eqmom_source_detail::positive_rule(EqmomKernelKind::Beta, uniform, lo, hi, beta), std::invalid_argument);
+    ASSERT_GT(hi - lo, 0x1p-200);
+    check_scaled_beta_rule(
+        beta, uniform, lo, hi, 1000, eqmom_restricted_moments(EqmomKernelKind::Beta, {1., .5, 0., .5}, lo, hi));
 
-    // For an exponential the order-k upper bound is exp(-t) sum_{j=0}^k t^j/j!.
-    // Here only order four exceeds the limit, even though M3 is subnormal.
-    constexpr double scale = 0x1p-15, t = 715.;
-    constexpr EqmomPrimaryComponent exponential{0x1p14, scale, 0., scale};
-    const double third = std::exp(-t) * (1 + t + t * t / 2 + t * t * t / 6);
-    ASSERT_LT(third, 0x1p-1000);
-    ASSERT_GT(third + std::exp(-t) * (t * t * t * t / 24), 0x1p-1000);
-    constexpr auto kind = EqmomKernelKind::ShiftedGamma;
-    const auto tail = eqmom_restricted_moments(kind, exponential, t * scale, (t + 1) * scale);
-    ASSERT_TRUE(std::isnormal(tail[0]));
-    ASSERT_EQ(std::fpclassify(tail[3]), FP_SUBNORMAL);
-    eqmom_source_detail::PositiveRuleCache cache{t * scale, (t + 1) * scale, {}};
-    EXPECT_THROW(
-        (void) eqmom_source_detail::cached_positive_rule(kind, exponential, t * scale, (t + 1) * scale, gamma, cache),
+    // With only 16 count quanta, the same uniform parent cannot supply
+    // positive weights that certify. This significant panel must reject.
+    constexpr double edge = 0x1p-70;
+    const auto tiny = eqmom_restricted_moments(EqmomKernelKind::Beta, uniform, edge, 2 * edge);
+    ASSERT_EQ(tiny[0], 16 * std::numeric_limits<double>::denorm_min());
+    ASSERT_GT(tiny[0] / uniform.weight, 0x1p-200);
+    const auto unit = make_family({0., 1.});
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate linear{unit, 0};
+    EXPECT_THROW((void) eqmom_source_detail::positive_rule(EqmomKernelKind::Beta, uniform, edge, 2 * edge, linear),
         std::invalid_argument);
+
+    // If even the rescaled fourth order underflows, agreement between
+    // two rounded zeros is no certificate for a substantial Beta interval.
+    constexpr EqmomPrimaryComponent concentrated{0x1p-800, 0x1p-530, 0., 0x1p-530};
+    const auto central = eqmom_restricted_moments(EqmomKernelKind::Beta, concentrated, 0x1p-530, 0x1p-529);
+    ASSERT_GT(central[0] / concentrated.weight, .2);
+    ASSERT_EQ(central[4], 0.);
+    EXPECT_THROW(
+        (void) eqmom_source_detail::positive_rule(EqmomKernelKind::Beta, concentrated, 0x1p-530, 0x1p-529, linear),
+        std::invalid_argument);
+}
+
+TEST(EqmomEndpointQuadratureTest, GammaFourthOrderAloneCanPreventTailOmission)
+{
+    const auto schema = eqmom_test::r196_source_schema();
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate gamma{schema, 1};
+    // For an exponential the order-k upper bound is exp(-t) sum_{j=0}^k t^j/j!.
+    // Only order four exceeds the limit at t=153. All five pass at t=156.
+    constexpr double scale = 0x1p-15;
+    constexpr EqmomPrimaryComponent exponential{0x1p-794, scale, 0., scale};
+    constexpr auto kind = EqmomKernelKind::ShiftedGamma;
+    for (const double t : {153., 156.})
+    {
+        SCOPED_TRACE(t);
+        const double third = std::exp(-t) * (1 + t + t * t / 2 + t * t * t / 6);
+        const double fourth = third + std::exp(-t) * (t * t * t * t / 24);
+        ASSERT_LT(third, 0x1p-200);
+        ASSERT_EQ(fourth > 0x1p-200, t == 153.);
+        const auto tail = eqmom_restricted_moments(kind, exponential, t * scale, (t + 1) * scale);
+        ASSERT_TRUE(std::isnormal(tail[0]));
+        ASSERT_EQ(std::fpclassify(tail[3]), FP_SUBNORMAL);
+        eqmom_source_detail::PositiveRuleCache cache{t * scale, (t + 1) * scale, {}};
+        const auto rule = [&]
+        {
+            return eqmom_source_detail::cached_positive_rule(
+                kind, exponential, t * scale, (t + 1) * scale, gamma, cache);
+        };
+        if (t == 153.)
+            EXPECT_THROW((void) rule(), std::invalid_argument);
+        else
+            EXPECT_TRUE(rule().empty());
+    }
 }
 
 TEST(EqmomEndpointQuadratureTest, TailOmissionPreservesCountAndPhysicalSupportRejections)
@@ -2219,6 +2282,16 @@ TEST(EqmomEndpointQuadratureTest, TailOmissionPreservesCountAndPhysicalSupportRe
     ASSERT_GT(tail[4], 0.);
     EXPECT_THROW(
         (void) eqmom_source_detail::positive_rule(gamma, exponential, 746., inf, coordinate), std::invalid_argument);
+
+    // For Beta(a,1) with a at the bottom of the lattice, 1 - .75^a
+    // rounds to zero before multiplication by the count. M1 survives.
+    constexpr EqmomPrimaryComponent skew{16., std::numeric_limits<double>::denorm_min(), 0., 1.};
+    constexpr auto beta = EqmomKernelKind::Beta;
+    const auto upper = eqmom_restricted_moments(beta, skew, .75, 1.);
+    ASSERT_EQ(upper[0], 0.);
+    ASSERT_GT(upper[1], 0.);
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate bounded{schema, 0};
+    EXPECT_THROW((void) eqmom_source_detail::positive_rule(beta, skew, .75, 1., bounded), std::invalid_argument);
 
     // Every local node rounds onto the positive lower kg cut. A negligible
     // probability does not make that physical coordinate representable.
@@ -3777,6 +3850,131 @@ EqmomEventBatch native_step12_batch(const EqmomPopulationSchema& schema)
         eqmom_source_detail::FrozenMassFilmLaw(
             r196_step12_film, 332.5000583546333, .07103630912850387, 1512.939678613845, 1.0008873067979198e-08)};
     return events;
+}
+
+constexpr EqmomPrimaryComponent run22_component{
+    3.9650864519558457e-225, 0.00031797846115050261, 0., 0.00015645314887212966};
+
+EqmomPopulationSchema run22_schema()
+{
+    const auto base = eqmom_test::native_overlap_schema();
+    std::vector<EqmomSegmentSpec> specs(base.segments().begin(), base.segments().end());
+    // Reconstruct the first cut at twice the captured panel's lower
+    // coordinate. Preserve the exact 10 micrometre donor and use the
+    // fixture's 50 micrometre cut for the unoccupied upper segments.
+    specs[0].lower_mass_kg = 1.871111878787162e-22;
+    specs[0].upper_mass_kg = 4.780343519251241e-18;
+    specs[1].lower_mass_kg = 2.0859589031446275e-18;
+    specs[1].upper_mass_kg = 3.9345219113900975e-16;
+    for (std::size_t r : {2u, 3u})
+    {
+        const auto& left = specs[r - 1];
+        const double root = std::lerp(std::cbrt(left.lower_mass_kg), std::cbrt(left.upper_mass_kg), .75);
+        specs[r].lower_mass_kg = root * root * root;
+    }
+    return {std::make_shared<const SpeciesCatalog>(base.catalog()), base.catalog_fingerprint(), base.population(),
+        PhaseBinding{}, base.mass_scale_kg(), {{7, 1.}}, std::move(specs), base.lower_boundary_policy(),
+        base.upper_boundary_policy(), base.closure_versions()};
+}
+
+TEST(EqmomEndpointQuadratureTest, Run22Step9Cell24408PreservesParentOnSubnormalJoinPanel)
+{
+    const auto schema = run22_schema();
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 1};
+    constexpr auto beta = EqmomKernelKind::Beta;
+    constexpr double lo = .033623661420796161, hi = .034674400840196039;
+    ASSERT_LT(coordinate.local_to_physical_mass_kg(hi), schema.segments()[0].upper_mass_kg);
+    const auto restricted = eqmom_restricted_moments(beta, run22_component, lo, hi);
+    ASSERT_EQ(std::fpclassify(restricted[0]), FP_SUBNORMAL);
+    ASSERT_EQ(restricted[4], 3 * std::numeric_limits<double>::denorm_min());
+    ASSERT_LT(restricted[0] / run22_component.weight, 0x1p-200);
+    const auto parent = eqmom_restricted_moments(beta, run22_component, 0., 1.);
+    EXPECT_EQ(eqmom_restricted_moments(beta, run22_component, 0., lo), parent);
+    for (std::size_t k = 0; k < parent.size(); ++k)
+        EXPECT_EQ(parent[k] + restricted[k], parent[k]);
+    EXPECT_EQ(coordinate.segment_mass_kg(restricted), 0.);
+    EXPECT_TRUE(eqmom_source_detail::positive_rule(beta, run22_component, lo, hi, coordinate).empty());
+    eqmom_source_detail::PositiveRuleCache cache{lo, hi, {}};
+    EXPECT_TRUE(eqmom_source_detail::cached_positive_rule(beta, run22_component, lo, hi, coordinate, cache).empty());
+    check_endpoint_panel(schema, 1, run22_component, 0., 1.);
+}
+
+TEST(EqmomOverlapTest, Run22ContinuousFilmConservesTinyBetaDonorAcrossJoin0)
+{
+    const auto schema = run22_schema();
+    const auto& spec = schema.segments()[1];
+    const auto& donor = run22_component;
+    constexpr double rate = 1. / 64.;
+    const double b = std::cbrt(spec.lower_mass_kg), a = std::cbrt(spec.upper_mass_kg) - b;
+    const double x1 = donor.local_mean;
+    const double x2 = x1 * (x1 + donor.width) / (1. + donor.width);
+    const double x3 = x2 * (x1 + 2. * donor.width) / (1. + 2. * donor.width);
+    const double excess_kg = donor.weight * a * (3. * b * b * x1 + a * (3. * b * x2 + a * x3));
+    const double initial_kg = donor.weight * spec.lower_mass_kg + excess_kg;
+
+    eqmom_test::NativeOverlapInput pre(schema);
+    auto block = pre.moments.segment(schema, 1);
+    block[0] = donor.weight;
+    block[1] = donor.weight * x1;
+    block[2] = donor.weight * (3. * b * x2 + a * x3) / (3. * b + a);
+    pre.pack(0.);
+    const double molar_mass = schema.mixture_molar_mass_kg_per_mol();
+    near_source(pre.species.amount(schema.catalog(), 7, Phase::Dispersed, schema.population()) * molar_mass, initial_kg,
+        source_roundoff);
+
+    constexpr double dt = 1.e-4 / 8192;
+    auto events = batch(schema, dt);
+    events.start_time_s = .0223 - dt;
+    // At this stock scale the dissolved concentration stays negligible beside equilibrium.
+    // Shrink toward a point just below Join 0, crossing its lower edge.
+    const double lower = spec.lower_mass_kg * (1 - 0x1p-10);
+    const double loss_kg = rate * (excess_kg + donor.weight * (spec.lower_mass_kg - lower));
+    const auto film = [lower, molar_mass](double equilibrium)
+    {
+        return EqmomImplicitFilm{7, 1., [=](const EqmomSecondaryPoint& p, std::uint32_t)
+            {
+                const double excess = std::max(0., p.physical_mass_kg - lower);
+                return EqmomFilmValues{(rate / dt) * excess / molar_mass, 1., equilibrium};
+            }};
+    };
+    events.film = film(1.);
+    const EqmomSubstepControls controls{.relative_tolerance = .02, .absolute_moment_tolerance = 0.};
+    const auto full = advance_eqmom_population(schema, pre.species, pre.population, events, controls.source);
+    ASSERT_TRUE(full.accepted()) << full.diagnostic;
+    const auto result = advance_eqmom_population_substepped(schema, pre.species, pre.population, events, controls);
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    for (const auto* advance : {&full, &result})
+    {
+        ASSERT_EQ(advance->crossings.size(), 3u);
+        const auto& join = advance->crossings[0];
+        ASSERT_EQ(join.right_incidence.size(), 1u);
+        EXPECT_GT(join.right_incidence.front(), 0.);
+        EXPECT_GT(join.backward_count, 0.);
+        EXPECT_EQ(join.forward_count, 0.);
+        for (std::size_t r : {1u, 2u})
+        {
+            EXPECT_EQ(advance->crossings[r].forward_count, 0.);
+            EXPECT_EQ(advance->crossings[r].backward_count, 0.);
+        }
+        const auto& endpoint = *advance->endpoint;
+        near_source(endpoint.moments.segment(schema, 0).front(), join.backward_count, source_roundoff);
+        near_source(endpoint.moments.segment(schema, 1).front() + join.backward_count, donor.weight, source_roundoff);
+        near_source(endpoint.population.number, donor.weight, source_roundoff);
+        const double dispersed = mass(schema, endpoint) * molar_mass;
+        const double dissolved = endpoint.species.amount(schema.catalog(), 7, Phase::Dissolved) * molar_mass;
+        near_source(dispersed + dissolved, initial_kg, source_roundoff);
+        near_source(dissolved, loss_kg, advance == &full ? source_roundoff : controls.relative_tolerance);
+    }
+
+    // Reverse the drive on the same predecessor. The tiny uptake leaves
+    // the dissolved stock unchanged on its own lattice but grows the donor.
+    pre.pack(1.);
+    events.film = film(0.);
+    const auto growth = advance_eqmom_population_substepped(schema, pre.species, pre.population, events, controls);
+    ASSERT_TRUE(growth.accepted()) << growth.diagnostic;
+    EXPECT_EQ(growth.crossings[0].backward_count, 0.);
+    near_source(growth.endpoint->population.number, donor.weight, source_roundoff);
+    near_source(mass(schema, *growth.endpoint) * molar_mass - initial_kg, loss_kg, controls.relative_tolerance);
 }
 
 TEST(EqmomOverlapTest, NativeFirstOccupationResolvesStep12WithoutAnAbsoluteFloor)
