@@ -138,12 +138,14 @@ bool ReactingGasModel<Pack, MeshType>::advance_eqmom_cell(
         }
         const auto* beta_reduction = model.beta_reduction ? &*model.beta_reduction : nullptr;
         Reacting::eqmom_source_detail::BoussinesqSourceReceipts receipts;
-        auto result = accuracy > 0 ? Reacting::eqmom_source_detail::advance_substepped(*model.schema, state, start,
-                                         batch, controls, stage_events, schedule, beta_reduction, false, &receipts)
-                                   : Reacting::eqmom_source_detail::advance_once(*model.schema, state, start, batch,
-                                         controls.source, beta_reduction, false, &receipts);
+        auto result = accuracy > 0
+                          ? Reacting::eqmom_source_detail::advance_window_substepped(*model.schema, state, start, batch,
+                                controls, stage_events, schedule, beta_reduction, false, &receipts)
+                          : Reacting::eqmom_source_detail::advance_once(
+                                *model.schema, state, start, batch, controls.source, beta_reduction, false, &receipts);
         if (!result.accepted())
-            throw std::runtime_error("Boussinesq EQMOM population source rejected: " + result.diagnostic);
+            throw std::runtime_error("Boussinesq EQMOM population source rejected: " + result.diagnostic +
+                                     " owned=" + std::to_string(owned));
         apply_eqmom_cell(step_data, owned, cell_data, receipts, result);
     }
     return false;
@@ -224,7 +226,7 @@ void ReactingGasModel<Pack, MeshType>::evaluate_eqmom_jobs(
             auto& job = jobs[index];
             try
             {
-                job.result = Eqmom::evaluate_eqmom_preview(job.task);
+                job.result = Eqmom::evaluate_eqmom_preview(job.task, job.owned);
             }
             catch (...)
             {

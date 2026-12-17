@@ -183,6 +183,24 @@ At a smooth join, the directional kg is transferred count times the conditional 
 
 Unlabeled birth atoms and the products of coalescence and breakup use the Hermite partition at their final kg. Declared birth kernels retain their segment. Characteristic growth via `EqmomGrowthLaw` requires a hard-cut family. For mixed or smooth chains, `EqmomInterfaceReceipt` stores distinct forward and backward counts and kg. The allocation vector records original and final labels for replay. `evaluate_eqmom_join_transfers` computes species and paired donor-upwind impulse from the same accepted branches and a caller-supplied original donor velocity.
 
+A substepped source window separates conditional, mass-targeted cubic Beta1
+births in an overlapping family with pure-species implicit film and a dissolved
+lower outlet. The incoming distribution stays in the ordinary segment closure.
+For each realized birth, split the unit Beta distribution into 16 equal-probability
+panels. A positive two-point Gaussian rule on each restriction integrates raw
+powers through degree three, hence count, $M_1$, native $Z$ and physical kg.
+The unit rule cache lives for one window and uses the exact schema, segment,
+mean and width. The analytic packet owns the birth debit and its replay.
+
+Check both neighboring bands by direct restriction. When a band contains
+represented probability, retain the fresh kernel for the first film exposure
+so the continuous panel solver can partition at band preimages and certify
+the routed signatures. The resulting positive packets remain separate from
+the incoming closure across joins and reversals. A fixed, mass-only law can
+combine identical label and mass bits by summing positive dyadic counts
+exactly and emitting the leading 53 bits at a time. Refreshed laws retain
+individual packets because a later callback may observe their weights.
+
 On a finite Beta integration panel within the upper half of the support, the density uses the reflected Beta shapes and a distance formed directly from the complementary panel endpoints. Restricted moments and native kg still use the local abscissa. The narrow-interval CDF fallback uses the same density evaluation, and right endpoint rules also integrate in distance from the upper cut.
 
 The private source-measure API defaults to `Legacy`. Overlap film requests `KernelAdapted` for eligible routed children. Full-support Beta and Gamma candidates use normalized Jacobi and Laguerre rules. Finite restrictions use weighted endpoint rules, smooth interior Legendre rules or composite eight-point panels around a mode. A mapped cubic endpoint absorbs the Jacobian into the endpoint power. For a localized peak the first composite candidate splits at the mode and uses interior GL8 panels up to two standard deviations wide out to six deviations on each side. A finite monotone shoulder of length $h$ can use a normalized Jacobi weight $u^{p-1}$, where $u$ runs from the far to the near end and $p=1+h|(\log f)'|$ uses the near-end slope. The integrand divides out this weight. The shoulder spans the original interval. No distance from the mode authorizes omission.

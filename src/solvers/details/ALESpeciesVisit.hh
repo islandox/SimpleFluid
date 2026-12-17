@@ -132,8 +132,8 @@ void visit_typed_gas_state(const Model& model, const Mesh& mesh, const LiquidOnl
                 species.dispersedPopulations.front().amounts, model.eqmom_shapes()[owned]);
             // The expanded block includes every segment's own order range,
             // even when native number and kg have converged.
-            for (const double moment : moments.moments)
-                sink.ordinary(moment);
+            for (std::size_t r = 0; r < schema.segments().size(); ++r)
+                sink.eqmom_segment(owned, r, moments.segment(schema, r));
         }
         // The subtractive material-volume diagnostic does not drive the ALE target.
         // Exact old/new material volumes and transport packets have their own physical gate.

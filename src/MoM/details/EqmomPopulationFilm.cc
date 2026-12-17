@@ -254,14 +254,27 @@ FilmAllocations allocate_film_routes(SourceWork& work, const FilmInputs& inputs,
     const double lower_mass = schema.segments().front().lower_mass_kg;
     bool all_exit_lower = work.overlap.has_value() || complete_dissolution ||
                           schema.lower_boundary_policy() == EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum;
+    const auto base_size = work.base ? work.base_points : points.size();
+    require(base_size <= points.size(), IntegrationFailure, "Missing EQMOM cohort donors.");
+    const auto prior = points.size() - base_size;
+    auto* successor = work.measure.end;
+    if (successor)
+        successor->atoms.reserve(prior);
     for (std::size_t i = 0; i < samples.size(); ++i)
     {
+        // Continuous panels and base Diracs are a positive prefix. Snapshot
+        // it before adding any cohort contribution, even for an empty base.
+        if (successor && i == base_size)
+            values(work.endpoint, successor->base.moments);
+        const bool cohort = i >= base_size;
         const auto& p = points[i];
         const auto& local = samples[i];
         if (!(local.alpha > 0))
         {
             all_exit_lower = false;
             work.retain(p.segment_index, p.local_coordinate, p.weight);
+            if (cohort)
+                successor->atoms.push_back({p.segment_index, p.physical_mass_kg, p.weight});
             continue;
         }
         const double amount = local.amount;
@@ -270,6 +283,8 @@ FilmAllocations allocate_film_routes(SourceWork& work, const FilmInputs& inputs,
         {
             all_exit_lower = false;
             work.retain(p.segment_index, p.local_coordinate, p.weight);
+            if (cohort)
+                successor->atoms.push_back({p.segment_index, p.physical_mass_kg, p.weight});
             continue;
         }
         work.exact_film_identity = false;
@@ -360,6 +375,8 @@ FilmAllocations allocate_film_routes(SourceWork& work, const FilmInputs& inputs,
                             [&](double weight)
                             {
                                 work.produce(target, y, weight);
+                                if (cohort)
+                                    successor->atoms.push_back({target, mass, weight});
                                 record_route(target, weight);
                             });
                     });
@@ -390,6 +407,20 @@ FilmAllocations allocate_film_routes(SourceWork& work, const FilmInputs& inputs,
         else if (destination != p.segment_index)
             for (std::size_t r = p.segment_index; r > 0 && mass < schema.segments()[r].lower_mass_kg; --r)
                 work.backward[r - 1] += p.weight;
+    }
+    if (successor)
+    {
+        if (!prior)
+            values(work.endpoint, successor->base.moments);
+        if (work.exact_film_identity && work.base)
+            *successor = *work.measure.start;
+        else if (work.exact_film_identity)
+            successor->base = work.pre.moments;
+        // A refreshed stage may later observe packet weight. Only a
+        // window with an immutable mass/regime law permits exact grouping.
+        if (prior && successor->bands.empty() && work.measure.fixed_law &&
+            work.batch.film->values.target<eqmom_source_detail::FrozenMassFilmLaw>())
+            coalesce_cohorts(*successor, *work.measure.cache);
     }
     if (grouped)
     {
@@ -538,7 +569,7 @@ void film(SourceWork& work, const CellSpeciesState& initial, FilmCoefficientReus
     {
         require(!work.overlap || inputs.complete_dissolution, InvalidInput,
             "Conditional EQMOM overlap film requires a dissolved lower outlet.");
-        budget.maximum = maximum_birth_debit(work, inputs.molar_mass);
+        budget.maximum = maximum_birth_debit(work.schema, work.batch, inputs.molar_mass);
         budget.threshold_increment = std::fma(law.liquid_volume_m3, *threshold, -inputs.available);
     }
     if (reuse && !reuse->begin(law))
