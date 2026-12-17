@@ -6,14 +6,17 @@
 
 #include <boost/math/special_functions/beta.hpp>
 #include <boost/math/special_functions/gamma.hpp>
+#include <boost/math/tools/fraction.hpp>
 
 #include <algorithm>
 #include <cmath>
+#include <cstdint>
 #include <iterator>
 #include <limits>
 #include <numeric>
 #include <optional>
 #include <stdexcept>
+#include <utility>
 
 namespace SimpleFluid::Reacting
 {
@@ -24,6 +27,31 @@ using eqmom_source_detail::MeasureNode;
 using eqmom_source_detail::PositiveRuleCache;
 using Moments = std::array<double, 5>;
 using Sums = std::array<detail::CompensatedSum<double>, 5>;
+
+constexpr double deep_tail = 0x1p-850;
+
+// DiDonato and Morris's continued fraction for x (1-x) f(x) / I_x(a,b).
+// The fraction has no tiny probability prefactor. In particular, it never
+// steps through a fractional second shape whose tail can underflow before
+// the recurrence restores the requested shape.
+struct ScaledBetaFraction
+{
+    using result_type = std::pair<double, double>;
+    double a, b, x, offset;
+    double n = 0;
+
+    result_type operator()()
+    {
+        const double m = n++;
+        if (m == 0)
+            return {0., (a / (a + 1)) * (offset + 1)};
+        const double d = a + 2 * m - 1;
+        const double r = m * ((b - m) * x / d);
+        const double numerator = r * ((a + m - 1) / d) * ((a + b + m - 1) * x);
+        const double denominator = m + r + ((a + m) / (d + 2)) * (offset + 1 + m * (2 - x));
+        return {numerator, denominator};
+    }
+};
 
 struct Kernel
 {
@@ -47,7 +75,31 @@ struct Kernel
         if (x == (beta ? 1 : std::numeric_limits<double>::infinity()))
             return upper ? 0 : 1;
         if (beta)
-            return upper ? boost::math::ibetac(a, b, x, Binary64{}) : boost::math::ibeta(a, b, x, Binary64{});
+        {
+            const double probability =
+                upper ? boost::math::ibetac(a, b, x, Binary64{}) : boost::math::ibeta(a, b, x, Binary64{});
+            if (probability >= deep_tail)
+                return probability;
+
+            // Reflect the upper tail, retaining the small coordinate on
+            // either side. A zero CDF can still have a normal density.
+            const double p = upper ? b : a, q = upper ? a : b;
+            const double u = upper ? 1 - x : x, v = upper ? x : 1 - x;
+            const double offset = p * v - q * u;
+            if (p <= 1 || offset <= 0)
+                return probability;
+            const double pdf = weighted_pdf(x, 1.);
+            if (pdf == 0)
+                return probability;
+            ScaledBetaFraction fraction{p, q, u, offset};
+            constexpr std::uintmax_t limit = 256;
+            auto terms = limit;
+            const double ratio =
+                boost::math::tools::continued_fraction_b(fraction, std::numeric_limits<double>::epsilon(), terms);
+            if (terms == limit || !(ratio > 0 && std::isfinite(ratio)))
+                throw std::invalid_argument("Unresolved EQMOM deep Beta tail.");
+            return pdf * (u * v) / ratio;
+        }
         const double scaled_x = x / scale;
         if (!std::isfinite(scaled_x))
             return upper ? 0 : 1;
@@ -354,14 +406,16 @@ struct SubnormalRestrictionFailure : std::invalid_argument
     using std::invalid_argument::invalid_argument;
 };
 
-double interval_probability(const Kernel& kernel, double lo, double hi, double scale)
+double interval_probability(const Kernel& kernel, double lo, double hi, double scale, double& leading)
 {
     const double lower_hi = kernel.tail(hi, false);
     const double upper_lo = kernel.tail(lo, true);
-    const double leading = std::min(lower_hi, upper_lo);
+    leading = std::min(lower_hi, upper_lo);
     const double trailing = lower_hi <= upper_lo ? kernel.tail(lo, false) : kernel.tail(hi, true);
     const double difference = leading - trailing;
-    if (trailing == 0 || difference > 0.01 * leading)
+    // Avoid amplifying density roundoff when subtracting two deep normal tails.
+    const double fraction = kernel.beta && leading < deep_tail && std::isnormal(leading) ? 0.5 : 0.01;
+    if (trailing == 0 || difference > fraction * leading)
         return difference;
 
     // In a narrow interval, subtraction of nearly equal CDF values loses
@@ -432,7 +486,7 @@ void append_panel(const Panel& panel, double left, double right, double count, c
     if (negligible_splits_left)
     {
         if (*negligible_splits_left == 0)
-            throw PanelRuleFailure("EQMOM subnormal tail exhausted its subdivision budget.");
+            throw PanelRuleFailure("EQMOM negligible tail exhausted its subdivision budget.");
         --*negligible_splits_left;
     }
     append_panel(panel, left, middle, count, first, left_nodes, reference, tolerance / 2, coordinate_roundoff,
@@ -508,10 +562,9 @@ void match_native_moments(std::vector<MeasureNode>& nodes, const Moments& target
     if (!detail::binary64::close(verified.value(), exact.value(), mass_tolerance))
         throw PanelRuleFailure("EQMOM restricted rule does not reproduce the physical kg integral.");
 }
-} // namespace
 
-std::array<double, 5> eqmom_restricted_moments(
-    EqmomKernelKind kind, const EqmomPrimaryComponent& component, double lo, double hi)
+Moments restricted_moments(
+    EqmomKernelKind kind, const EqmomPrimaryComponent& component, double lo, double hi, Moments& bounds)
 {
     validate(kind, component, lo, hi);
     if (lo == hi || component.weight == 0)
@@ -532,7 +585,7 @@ std::array<double, 5> eqmom_restricted_moments(
         double scale = component.weight;
         for (std::size_t k = 0; k < answer.size(); ++k)
         {
-            const double probability = interval_probability(kernel, lo, hi, scale);
+            const double probability = interval_probability(kernel, lo, hi, scale, bounds[k]);
             const double index = static_cast<double>(k);
             if (!(probability >= 0 && probability <= 1))
                 throw std::invalid_argument("Invalid EQMOM restricted probability.");
@@ -562,6 +615,14 @@ std::array<double, 5> eqmom_restricted_moments(
         throw std::invalid_argument(error.what());
     }
 }
+} // namespace
+
+std::array<double, 5> eqmom_restricted_moments(
+    EqmomKernelKind kind, const EqmomPrimaryComponent& component, double lo, double hi)
+{
+    Moments bounds{};
+    return restricted_moments(kind, component, lo, hi, bounds);
+}
 } // namespace SimpleFluid::Reacting
 
 namespace SimpleFluid::Reacting::eqmom_source_detail
@@ -588,34 +649,21 @@ double density(EqmomKernelKind kind, const EqmomPrimaryComponent& component, dou
 
 namespace
 {
-bool negligible_tail(Kernel kernel, const EqmomPrimaryComponent& component, double lo, double hi)
+bool negligible_tail(const EqmomPrimaryComponent& component, const Moments& bounds)
 {
-    if (below_normal(component.weight))
-        return false;
-
-    // The fraction of each parent moment in the panel is a probability under
-    // the kernel with its first shape increased by the order. Bound this
-    // probability with one enclosing tail, before multiplying by any extensive
-    // moments. All coefficients of the native physical kg functional are
-    // nonnegative, so the same relative bound applies to that contraction.
-    // A binary64 parent spans fewer than 2^53 ulps, so 2^-200 of
-    // its value contributes less than 2^-147 of one ulp.
-    constexpr double negligible_fraction = 0x1p-200;
-    const double shape = kernel.a;
-    for (std::size_t order = 0; order < std::tuple_size_v<Moments>; ++order)
-    {
-        kernel.a = shape + static_cast<double>(order);
-        const double bound = std::min(kernel.tail(hi, false), kernel.tail(lo, true));
-        if (!(bound >= 0 && bound <= negligible_fraction))
-            return false;
-    }
-    return true;
+    // Each bound encloses the panel under the kernel with its first shape
+    // increased by the order. The positive kg contraction inherits the
+    // same relative bound, below 2^-147 of a parent ulp.
+    return !below_normal(component.weight) &&
+           std::ranges::all_of(bounds, [](double bound) { return bound >= 0 && bound <= 0x1p-200; });
 }
 
-bool negligible_subnormal_tail(
-    Kernel kernel, const EqmomPrimaryComponent& component, const Moments& restricted, double lo, double hi)
+bool negligible_subnormal_tail(const EqmomPrimaryComponent& component, const Moments& restricted, const Moments& bounds)
 {
-    return std::ranges::any_of(restricted, below_normal) && negligible_tail(kernel, component, lo, hi);
+    // A large parent can mask near-underflow in the dimensionless tails.
+    return negligible_tail(component, bounds) &&
+           (std::ranges::any_of(restricted, below_normal) ||
+               std::ranges::any_of(bounds, [](double bound) { return bound < deep_tail; }));
 }
 
 std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component,
@@ -625,11 +673,12 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
     bool negligible = false;
     try
     {
-        auto reference = eqmom_restricted_moments(kind, component, lo, hi);
+        Moments bounds{};
+        auto reference = restricted_moments(kind, component, lo, hi, bounds);
         if (!(reference[0] > 0))
         {
             if (std::ranges::any_of(reference, [](double moment) { return moment > 0; }) &&
-                !negligible_subnormal_tail(kernel_parameters(kind, component), component, reference, lo, hi))
+                !negligible_subnormal_tail(component, reference, bounds))
                 throw std::invalid_argument("EQMOM restricted count underflowed while higher moments remain positive.");
             return {};
         }
@@ -639,7 +688,7 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
             throw std::invalid_argument("EQMOM measure quadrature refinement exceeds its bound.");
 
         const auto kernel = kernel_parameters(kind, component);
-        negligible = negligible_subnormal_tail(kernel, component, reference, lo, hi);
+        negligible = negligible_subnormal_tail(component, reference, bounds);
         // Recover even orders that rounded to zero by recomputing the
         // restriction in binary count units, including for eligible tails.
         // Beta moments cannot exceed the parent count. Leave half the
@@ -801,7 +850,16 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
     }
     catch (const SubnormalRestrictionFailure&)
     {
-        if (negligible_tail(kernel_parameters(kind, component), component, lo, hi))
+        // The narrow restriction failed before all five bounds were available.
+        auto kernel = kernel_parameters(kind, component);
+        const double shape = kernel.a;
+        Moments bounds{};
+        for (std::size_t k = 0; k < bounds.size(); ++k)
+        {
+            kernel.a = shape + static_cast<double>(k);
+            bounds[k] = std::min(kernel.tail(hi, false), kernel.tail(lo, true));
+        }
+        if (negligible_tail(component, bounds))
             return {};
         throw;
     }
