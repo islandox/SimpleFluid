@@ -1,0 +1,58 @@
+/** @file EqmomKernelPanel.hh
+ * @brief Private single-panel dispatch and positive EQMOM rule construction.
+ */
+#pragma once
+
+#include "MoM/quadratures/details/EqmomSmallGaussianRule.hh"
+
+#include <cstdint>
+#include <limits>
+#include <optional>
+
+namespace SimpleFluid::Reacting::eqmom_source_detail
+{
+enum class CandidateStatus : std::uint8_t
+{
+    Built,
+    Subdivide,
+    UseReference,
+    Unrepresentable
+};
+
+struct PanelRequest
+{
+    EqmomKernelKind kernel;
+    const EqmomPrimaryComponent& component;
+    double lo;
+    double hi;
+    unsigned refinement;
+    bool mapped_lower;
+    bool mapped_upper;
+    bool peak = false; ///< An interior child of a localized peak window.
+};
+
+struct PanelChoice
+{
+    PanelMethod method = PanelMethod::Reference;
+    unsigned order = 0;
+    double split = std::numeric_limits<double>::quiet_NaN();
+};
+
+struct PanelPeak
+{
+    double mode, width, lo, hi;
+};
+
+/** Film children use the tighter native predecessor certificate. The retention parent stays on Legacy. */
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> routed_positive_rule(const PanelRequest& request,
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, PanelStatistics* stats = nullptr);
+
+/** Find a localized peak window inside the restriction, including a nearby shoulder. */
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::optional<PanelPeak> kernel_panel_peak(const PanelRequest& request);
+
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL PanelChoice choose_kernel_panel(const PanelRequest& request);
+
+/** Build an uncertified candidate with extensive weights; clear output on failure. */
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL CandidateStatus build_kernel_panel(const PanelRequest& request,
+    const PanelChoice& choice, GaussianScratch& scratch, SmallRule& output, PanelStatistics* stats = nullptr);
+} // namespace SimpleFluid::Reacting::eqmom_source_detail

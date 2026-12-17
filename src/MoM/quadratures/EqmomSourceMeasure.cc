@@ -1,6 +1,7 @@
 #include "MoM/quadratures/EqmomSourceMeasure.hh"
 
 #include "MoM/quadratures/details/EqmomGaussianRule.hh"
+#include "MoM/quadratures/details/EqmomKernelPanel.hh"
 #include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
 #include "utils/CompensatedSum.hh"
 
@@ -24,6 +25,7 @@ namespace
 {
 using Binary64 = boost::math::policies::policy<boost::math::policies::promote_double<false>>;
 using eqmom_source_detail::MeasureNode;
+using eqmom_source_detail::PanelStatistics;
 using eqmom_source_detail::PositiveRuleCache;
 using Moments = std::array<double, 5>;
 using MomentRatios = std::array<double, 4>; // E[X^(k+1)] / E[X^k] on full support.
@@ -69,7 +71,7 @@ struct Kernel
         return boost::math::gamma_p_derivative(a, scaled_x, Binary64{}) * (jacobian / scale);
     }
 
-    [[nodiscard]] double tail(double x, bool upper) const
+    [[nodiscard]] double tail(double x, bool upper, PanelStatistics* stats) const
     {
         if (x == 0)
             return upper ? 1 : 0;
@@ -89,6 +91,11 @@ struct Kernel
             const double offset = p * v - q * u;
             if (p <= 1 || offset <= 0)
                 return probability;
+            if (stats)
+            {
+                ++stats->density_evaluations;
+                ++stats->target_evaluations;
+            }
             const double pdf = weighted_pdf(x, 1.);
             if (pdf == 0)
                 return probability;
@@ -341,8 +348,16 @@ struct PanelNodes
 };
 
 Moments evaluate_panel(const Panel& panel, double left, double right, double count, PanelNodes* nodes,
-    const MomentRatios* ratios = nullptr)
+    const MomentRatios* ratios = nullptr, PanelStatistics* stats = nullptr)
 {
+    if (stats)
+    {
+        const auto order = panel.endpoint && left == 0 ? panel.endpoint->nodes.size() : 2 * gauss_x.size();
+        ++stats->orders[order];
+        stats->density_evaluations += order;
+        if (ratios)
+            stats->target_evaluations += order;
+    }
     Sums sums;
     const auto add = [&](MeasureNode node)
     {
@@ -424,12 +439,13 @@ struct SubnormalRestrictionFailure : std::invalid_argument
 
 // Keep the shifted one-sided bounds for omission proofs, even when one
 // ill-conditioned CDF difference sends the entire restriction to quadrature.
-double interval_probability(const Kernel& kernel, double lo, double hi, double& leading, bool& integrate)
+double interval_probability(
+    const Kernel& kernel, double lo, double hi, double& leading, bool& integrate, PanelStatistics* stats)
 {
-    const double lower_hi = kernel.tail(hi, false);
-    const double upper_lo = kernel.tail(lo, true);
+    const double lower_hi = kernel.tail(hi, false, stats);
+    const double upper_lo = kernel.tail(lo, true, stats);
     leading = std::min(lower_hi, upper_lo);
-    const double trailing = lower_hi <= upper_lo ? kernel.tail(lo, false) : kernel.tail(hi, true);
+    const double trailing = lower_hi <= upper_lo ? kernel.tail(lo, false, stats) : kernel.tail(hi, true, stats);
     const double difference = leading - trailing;
     // A steep, short interval can pass the usual 1% subtraction test
     // while shape-dependent CDF errors still dominate its mass increment.
@@ -442,7 +458,7 @@ double interval_probability(const Kernel& kernel, double lo, double hi, double& 
 }
 
 Moments narrow_probabilities(const Kernel& kernel, double lo, double hi, const MomentRatios& ratios,
-    const Moments& scales, const Moments& bounds)
+    const Moments& scales, const Moments& bounds, PanelStatistics* stats)
 {
     EndpointRules rules;
     Sums sums;
@@ -450,9 +466,9 @@ Moments narrow_probabilities(const Kernel& kernel, double lo, double hi, const M
         [&](const Panel& panel)
         {
             const double end = panel.end();
-            const auto whole = evaluate_panel(panel, 0, end, 1., nullptr, &ratios);
-            const auto left = evaluate_panel(panel, 0, end / 2, 1., nullptr, &ratios);
-            const auto right = evaluate_panel(panel, end / 2, end, 1., nullptr, &ratios);
+            const auto whole = evaluate_panel(panel, 0, end, 1., nullptr, &ratios, stats);
+            const auto left = evaluate_panel(panel, 0, end / 2, 1., nullptr, &ratios, stats);
+            const auto right = evaluate_panel(panel, end / 2, end, 1., nullptr, &ratios, stats);
             for (std::size_t k = 0; k < sums.size(); ++k)
             {
                 const double split = left[k] + right[k];
@@ -481,14 +497,14 @@ struct PanelRuleFailure : std::invalid_argument
 void append_panel(const Panel& panel, double left, double right, double count, const Moments& whole,
     const PanelNodes& candidates, const Moments& reference, double tolerance, double coordinate_roundoff,
     unsigned depth, std::vector<MeasureNode>& nodes, std::vector<PositiveRuleCache::Decision>* decisions,
-    unsigned* negligible_splits_left)
+    unsigned* negligible_splits_left, PanelStatistics* stats)
 {
     const double middle = std::midpoint(left, right);
     if (!(left < middle && middle < right))
         throw PanelRuleFailure("EQMOM positive quadrature panel has no representable subdivision.");
     PanelNodes left_nodes, right_nodes;
-    const auto first = evaluate_panel(panel, left, middle, count, &left_nodes);
-    const auto second = evaluate_panel(panel, middle, right, count, &right_nodes);
+    const auto first = evaluate_panel(panel, left, middle, count, &left_nodes, nullptr, stats);
+    const auto second = evaluate_panel(panel, middle, right, count, &right_nodes, nullptr, stats);
     Moments split{};
     for (std::size_t k = 0; k < split.size(); ++k)
         split[k] = first[k] + second[k];
@@ -516,16 +532,16 @@ void append_panel(const Panel& panel, double left, double right, double count, c
         --*negligible_splits_left;
     }
     append_panel(panel, left, middle, count, first, left_nodes, reference, tolerance / 2, coordinate_roundoff,
-        depth - 1, nodes, decisions, negligible_splits_left);
+        depth - 1, nodes, decisions, negligible_splits_left, stats);
     append_panel(panel, middle, right, count, second, right_nodes, reference, tolerance / 2, coordinate_roundoff,
-        depth - 1, nodes, decisions, negligible_splits_left);
+        depth - 1, nodes, decisions, negligible_splits_left, stats);
 }
 using eqmom_coordinate_detail::EqmomSegmentCoordinate;
 using eqmom_coordinate_detail::ScaledMass;
 using eqmom_coordinate_detail::Sum;
 
-void match_native_moments(std::vector<MeasureNode>& nodes, const Moments& target, const Moments& raw,
-    const EqmomSegmentCoordinate& coordinate)
+void match_native_moments(std::span<MeasureNode> nodes, const Moments& target, const Moments& raw,
+    const EqmomSegmentCoordinate& coordinate, PanelStatistics* stats)
 {
     if (!(raw[0] > 0) || nodes.empty())
         throw std::invalid_argument("EQMOM restricted quadrature has no representable weight.");
@@ -584,6 +600,10 @@ void match_native_moments(std::vector<MeasureNode>& nodes, const Moments& target
         tilt = (desired / target[0]) / variance;
     }
 
+    if (stats)
+        stats->max_relative_tilt = std::max(
+            stats->max_relative_tilt, std::abs(tilt) * std::max(std::abs((lo->mass_kg - origin) / scale - center),
+                                                           std::abs((hi->mass_kg - origin) / scale - center)));
     Sum verified;
     for (std::size_t i = 0; i < nodes.size(); ++i)
     {
@@ -597,8 +617,8 @@ void match_native_moments(std::vector<MeasureNode>& nodes, const Moments& target
         throw PanelRuleFailure("EQMOM restricted rule does not reproduce the physical kg integral.");
 }
 
-Moments restricted_moments(
-    EqmomKernelKind kind, const EqmomPrimaryComponent& component, double lo, double hi, Moments& bounds)
+Moments restricted_moments(EqmomKernelKind kind, const EqmomPrimaryComponent& component, double lo, double hi,
+    Moments& bounds, bool* narrow = nullptr, PanelStatistics* stats = nullptr)
 {
     validate(kind, component, lo, hi);
     if (lo == hi || component.weight == 0)
@@ -624,7 +644,7 @@ Moments restricted_moments(
         {
             const double index = static_cast<double>(k);
             kernel.a = base.a + index;
-            answer[k] = interval_probability(kernel, lo, hi, bounds[k], integrate);
+            answer[k] = interval_probability(kernel, lo, hi, bounds[k], integrate, stats);
             if (k == ratios.size())
                 break;
             if (kernel.beta)
@@ -636,7 +656,13 @@ Moments restricted_moments(
             scales[k + 1] = scales[k] * ratios[k];
         }
         if (integrate)
-            answer = narrow_probabilities(base, lo, hi, ratios, scales, bounds);
+        {
+            if (narrow)
+                *narrow = true;
+            if (stats)
+                ++stats->narrow_targets;
+            answer = narrow_probabilities(base, lo, hi, ratios, scales, bounds, stats);
+        }
         for (std::size_t k = 0; k < answer.size(); ++k)
         {
             if (!(answer[k] >= 0 && answer[k] <= 1))
@@ -703,15 +729,319 @@ bool negligible_subnormal_tail(const EqmomPrimaryComponent& component, const Mom
                std::ranges::any_of(bounds, [](double bound) { return bound < deep_tail; }));
 }
 
+// Both policies share the same correction order, physical kg certificate,
+// restoration of raised weights and post-match five-order checks.
+bool match_and_certify(std::span<MeasureNode> nodes, const Moments& reference, const Moments& raw,
+    const EqmomSegmentCoordinate& coordinate, double tolerance, int shift, bool mixed_beta, PanelStatistics* stats)
+{
+    constexpr double epsilon = std::numeric_limits<double>::epsilon();
+    match_native_moments(nodes, reference, raw, coordinate, stats);
+    // Every order is positive on a continuous Beta interval.
+    // Coincident underflows cannot certify a normal-count rule.
+    if (mixed_beta && reference.back() == 0)
+        throw PanelRuleFailure("EQMOM rescaled fourth moment underflowed.");
+    Sums matched;
+    Sum mass;
+    const int units = shift ? coordinate.contraction_exponent(reference) : 0;
+    for (auto& node : nodes)
+    {
+        if (shift)
+        {
+            node.weight = std::scalbn(node.weight, -shift);
+            if (!(node.weight > 0))
+                throw PanelRuleFailure("EQMOM restricted node lost its positive count.");
+            ScaledMass::product({node.mass_kg, node.weight}).append_to(mass, units - shift);
+        }
+        add_moments(matched, node.local, shift ? std::scalbn(node.weight, shift) : node.weight);
+    }
+    if (shift)
+    {
+        Sum exact;
+        for (std::size_t k = 0; k <= coordinate.mass_order(); ++k)
+            coordinate.mass_term(k, reference[k]).append_to(exact, units);
+        if (!detail::binary64::close(mass.value(), exact.value(), 16 * epsilon))
+            throw PanelRuleFailure("EQMOM rescaled positive rule failed its physical kg certificate.");
+    }
+    const auto certified = moments(matched);
+    if (std::abs(certified[0] - reference[0]) > 16 * epsilon * reference[0] ||
+        !converged(certified, reference, reference, tolerance * 8))
+        return false;
+    std::ranges::sort(nodes, {}, &MeasureNode::local);
+    return true;
+}
+
 std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component,
     double lo, double hi, const EqmomSegmentCoordinate& coordinate, unsigned refinement, bool cluster_upper,
-    PositiveRuleCache* cache, bool mapped_at_lower = false, bool mapped_at_upper = false)
+    PositiveRuleCache* cache, bool mapped_at_lower, bool mapped_at_upper, PositiveRulePolicy policy,
+    PanelStatistics* stats, bool routed = false);
+
+// All temporary panels belong to one restriction. Only the final, globally
+// matched vector can leave the builder. In particular no child is normalized
+// against a rounded fraction of the parent.
+class AdaptedRestriction
+{
+    GaussianScratch scratch{};
+    SmallRule single{};
+    std::vector<MeasureNode> nodes;
+    PanelStatistics* stats;
+    const EqmomSegmentCoordinate& coordinate;
+    const Moments& reference;
+    double tolerance;
+    // Stop speculative subdivision before a very steep shoulder can build
+    // a large tree. The reference integrator retains its own original limits.
+    unsigned splits_left;
+    bool routed;
+
+    static PanelRequest child(const PanelRequest& parent, double lo, double hi, bool peak)
+    {
+        return {parent.kernel, parent.component, lo, hi, parent.refinement, parent.mapped_lower && lo == parent.lo,
+            parent.mapped_upper && hi == parent.hi, peak};
+    }
+
+    bool build(const PanelRequest& r, const PanelChoice& choice, SmallRule& rule)
+    {
+        if (stats)
+        {
+            ++stats->attempts;
+            ++stats->methods[static_cast<std::size_t>(choice.method)];
+            ++stats->orders[choice.order];
+        }
+        return build_kernel_panel(r, choice, scratch, rule, stats) == CandidateStatus::Built;
+    }
+
+    // A narrow target already uses its own GL16 whole/split check. Also
+    // compare the adapted candidate to two half panels, never to itself.
+    bool split_check(const PanelRequest& r, unsigned order, const Moments& raw, const Moments& target)
+    {
+        const double mid = std::midpoint(r.lo, r.hi);
+        if (!(r.lo < mid && mid < r.hi))
+            return false;
+        Sums split;
+        for (const auto& part : {child(r, r.lo, mid, r.peak), child(r, mid, r.hi, r.peak)})
+        {
+            auto choice = choose_kernel_panel(part);
+            if (choice.method == PanelMethod::Reference || std::isfinite(choice.split))
+                return false;
+            if (order <= 6)
+                choice.order = std::max(choice.order, order);
+            SmallRule half;
+            if (!build(part, choice, half))
+                return false;
+            for (const auto& node : half.active())
+                add_moments(split, node.local, node.weight);
+        }
+        return converged(raw, moments(split), target, tolerance);
+    }
+
+    bool subdivide(const PanelRequest& r, double mid, unsigned depth)
+    {
+        if (!(depth && splits_left && r.lo < mid && mid < r.hi))
+            return false;
+        --splits_left;
+        if (stats)
+            ++stats->subdivisions;
+        return append(child(r, r.lo, mid, r.peak), depth - 1) && append(child(r, mid, r.hi, r.peak), depth - 1);
+    }
+
+    void reference_tail(const PanelRequest& r)
+    {
+        // A steep infinite tail may require the original rational map or
+        // its omission proof. Keep every surviving packet in the global fit.
+        if (stats)
+        {
+            ++stats->reference_tails;
+            ++stats->methods[static_cast<std::size_t>(PanelMethod::Reference)];
+        }
+        const auto tail = integrate_positive_rule(r.kernel, r.component, r.lo, r.hi, coordinate, r.refinement, false,
+            nullptr, r.mapped_lower, r.mapped_upper, PositiveRulePolicy::Legacy, stats);
+        nodes.insert(nodes.end(), tail.begin(), tail.end());
+    }
+
+    bool peak_window(const PanelRequest& r, const PanelPeak& peak, unsigned depth, bool local_checks)
+    {
+        // Test the composite rule as a unit against the independent target.
+        // A separate relative tolerance on every tiny shoulder can require
+        // hundreds of panels even when the assembled rule is accurate.
+        double left = r.lo;
+        for (int i = -3; i <= 4; ++i)
+        {
+            const double right = i == 4 ? r.hi : std::clamp(std::fma(2. * i, peak.width, peak.mode), peak.lo, peak.hi);
+            if (left == right)
+                continue;
+            if (!depth || !splits_left)
+                return false;
+            --splits_left;
+            if (stats)
+                ++stats->subdivisions;
+            const bool shoulder = i == -3 || i == 4;
+            const auto part = child(r, left, right, !shoulder);
+            if (local_checks || (!shoulder && (left == 0 || (right == 1 && r.kernel == EqmomKernelKind::Beta))))
+            {
+                if (!append(part, depth - 1))
+                    return false;
+            }
+            else
+            {
+                SmallRule rule;
+                const PanelChoice choice =
+                    shoulder ? PanelChoice{PanelMethod::ShoulderJacobi, 6} : PanelChoice{PanelMethod::PeakLegendre, 8};
+                if (!build(part, choice, rule))
+                    return false;
+                nodes.insert(nodes.end(), rule.active().begin(), rule.active().end());
+            }
+            left = right;
+        }
+        return true;
+    }
+
+    bool append(const PanelRequest& r, unsigned depth, const Moments* whole = nullptr, bool narrow = false)
+    {
+        // Explicit refinement also changes the sampling grid for donor
+        // comparisons. Retain the rational map on refined unbounded panels.
+        if (maximum_panel_depth - depth < r.refinement)
+            return !routed && std::isfinite(r.hi) && subdivide(r, std::midpoint(r.lo, r.hi), depth);
+        auto choice = choose_kernel_panel(r);
+        if (routed && choice.method == PanelMethod::Reference)
+        {
+            // A routed comparison already partitions this interval. Avoid a
+            // second adaptive tree on steep shoulders. A monotone candidate
+            // is cheap to try, but must pass the original raw certificate.
+            const double mean = r.component.local_mean, width = r.component.width;
+            const double deviation = r.kernel == EqmomKernelKind::Beta
+                                         ? std::sqrt(mean * (1 - mean)) * std::sqrt(width / (1 + width))
+                                         : std::sqrt(mean) * std::sqrt(width);
+            if (r.mapped_lower || r.mapped_upper || !(r.lo > mean + 4 * deviation) || !std::isfinite(r.hi))
+                return false;
+            choice = {PanelMethod::ShoulderJacobi, 6};
+        }
+        if (!r.peak && choice.method == PanelMethod::PeakLegendre)
+        {
+            const auto peak = kernel_panel_peak(r);
+            if (routed && peak && (peak->mode - r.lo < 6 * peak->width || r.hi - peak->mode < 6 * peak->width))
+                return false;
+            return !narrow && peak && peak_window(r, *peak, depth, !whole);
+        }
+        if (std::isfinite(choice.split))
+            return subdivide(r, choice.split, depth);
+        if (choice.method == PanelMethod::Reference)
+        {
+            if (whole || std::isfinite(r.hi))
+                return false;
+            reference_tail(r);
+            return true;
+        }
+        Moments local{}, bounds{};
+        if (!whole)
+        {
+            local = restricted_moments(r.kernel, r.component, r.lo, r.hi, bounds, &narrow, stats);
+            if (std::ranges::any_of(local, below_normal))
+                return false;
+            whole = &local;
+        }
+
+        // For a mapped endpoint the fourth moment is degree twelve in u.
+        // Its relative truncation error need not decrease on the touching
+        // child. Apportion the whole restriction's absolute error budget
+        // dyadically and still enforce the original final five-order test.
+        const bool mapped = r.mapped_lower || r.mapped_upper;
+        const auto& scale = mapped ? reference : *whole;
+        const double tau =
+            mapped ? std::ldexp(tolerance, static_cast<int>(depth) - static_cast<int>(maximum_panel_depth)) : tolerance;
+        for (;;)
+        {
+            SmallRule rule;
+            if (!build(r, choice, rule))
+                return false;
+            Sums sums;
+            for (const auto& node : rule.active())
+                add_moments(sums, node.local, node.weight);
+            const auto raw = moments(sums);
+            if (converged(raw, *whole, scale, tau * 8) && (!narrow || split_check(r, choice.order, raw, *whole)))
+            {
+                // A single candidate needs no temporary vector. Allocate
+                // its durable cache storage only after matching succeeds.
+                if (depth == maximum_panel_depth)
+                    single = rule;
+                else
+                    nodes.insert(nodes.end(), rule.active().begin(), rule.active().end());
+                return true;
+            }
+            if (stats)
+                ++stats->raw_failures;
+            if (choice.order >= 6)
+                break;
+            ++choice.order;
+            if (stats)
+                ++stats->escalations;
+        }
+        return !routed && std::isfinite(r.hi) && subdivide(r, std::midpoint(r.lo, r.hi), depth);
+    }
+
+public:
+    AdaptedRestriction(PanelStatistics* diagnostics, const EqmomSegmentCoordinate& mapping, const Moments& target,
+        double tau, bool negligible, bool film)
+        : stats(diagnostics), coordinate(mapping), reference(target), tolerance(tau),
+          splits_left(negligible ? 64 : 256), routed(film)
+    {
+    }
+
+    std::vector<MeasureNode> integrate(const PanelRequest& request, bool narrow)
+    {
+        if (!append(request, maximum_panel_depth, &reference, narrow))
+            return {};
+        auto output = single.size ? single.active() : std::span{nodes};
+        Sums sums;
+        for (const auto& node : output)
+            add_moments(sums, node.local, node.weight);
+        const auto raw = moments(sums);
+        if (!converged(raw, reference, reference, tolerance * 8))
+        {
+            if (stats)
+                ++stats->raw_failures;
+            return {};
+        }
+        try
+        {
+            // The destination ledger must independently reproduce the frozen
+            // predecessor at 4096 epsilon. Leave room for summation and the
+            // inversion residual when approving individual film panels.
+            const double gate = routed ? std::min(tolerance, 64 * std::numeric_limits<double>::epsilon()) : tolerance;
+            if (!match_and_certify(output, reference, raw, coordinate, gate, 0, false, stats))
+            {
+                if (stats)
+                    ++stats->matching_failures;
+                return {};
+            }
+        }
+        catch (const std::invalid_argument&)
+        {
+            if (stats)
+                ++stats->matching_failures;
+            return {};
+        }
+        const double upper = request.kernel == EqmomKernelKind::Beta ? coordinate.local_to_physical_mass_kg(1.)
+                                                                     : std::numeric_limits<double>::infinity();
+        for (const auto& node : output)
+            if (!(node.local > request.lo && node.local < request.hi && node.mass_kg > coordinate.lower_mass_kg() &&
+                    node.mass_kg < upper))
+                return {};
+        if (single.size)
+            return {output.begin(), output.end()};
+        return std::move(nodes);
+    }
+};
+
+std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component,
+    double lo, double hi, const EqmomSegmentCoordinate& coordinate, unsigned refinement, bool cluster_upper,
+    PositiveRuleCache* cache, bool mapped_at_lower, bool mapped_at_upper, PositiveRulePolicy policy,
+    PanelStatistics* stats, bool routed)
 {
     bool negligible = false;
     Moments bounds{};
     try
     {
-        auto reference = restricted_moments(kind, component, lo, hi, bounds);
+        bool narrow = false;
+        auto reference = restricted_moments(kind, component, lo, hi, bounds, &narrow, stats);
         if (!(reference[0] > 0))
         {
             if (std::ranges::any_of(reference, [](double moment) { return moment > 0; }) &&
@@ -743,6 +1073,38 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
 
         const auto kernel = kernel_parameters(kind, component);
         negligible = negligible_subnormal_tail(component, reference, bounds);
+        if (policy == PositiveRulePolicy::KernelAdapted)
+        {
+            // The stationary decisions in PositiveRuleCache belong only to
+            // Legacy. An adapted fallback cannot mutate that cache either.
+            cache = nullptr;
+            // Preserve the legacy omission, raised-count and restoration
+            // certificates for mixed-scale orders and underflowed probabilities.
+            if (!std::ranges::any_of(bounds, below_normal) && !std::ranges::any_of(reference, below_normal))
+            {
+                const PanelRequest request{
+                    kind, component, lo, hi, refinement, mapped_at_lower, mapped_at_upper || cluster_upper};
+                try
+                {
+                    AdaptedRestriction adapted(stats, coordinate, reference,
+                        std::ldexp(4e-12, -static_cast<int>(refinement)), negligible, routed);
+                    auto candidate = adapted.integrate(request, narrow);
+                    if (!candidate.empty())
+                        return candidate;
+                }
+                catch (const std::invalid_argument&)
+                {
+                    // A speculative panel cannot reject or omit a restriction.
+                    if (stats)
+                        ++stats->candidate_exceptions;
+                }
+            }
+            if (stats)
+            {
+                ++stats->fallbacks;
+                ++stats->methods[static_cast<std::size_t>(PanelMethod::Reference)];
+            }
+        }
         // Recover even orders that rounded to zero by recomputing the
         // restriction in binary count units, including for eligible tails.
         // Beta moments cannot exceed the parent count. Leave half the
@@ -757,7 +1119,8 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
             auto scaled = component;
             scaled.weight = std::scalbn(count, shift);
             count = scaled.weight;
-            reference = eqmom_restricted_moments(kind, scaled, lo, hi);
+            Moments scaled_bounds{};
+            reference = restricted_moments(kind, scaled, lo, hi, scaled_bounds, nullptr, stats);
             // Neighboring restrictions may use different count units.
             cache = nullptr;
         }
@@ -814,10 +1177,11 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
                                 const double left = (static_cast<double>(j) / subdivisions) * end;
                                 const double right = (static_cast<double>(j + 1) / subdivisions) * end;
                                 PanelNodes candidates;
-                                const auto whole = evaluate_panel(panel, left, right, count, &candidates);
+                                const auto whole =
+                                    evaluate_panel(panel, left, right, count, &candidates, nullptr, stats);
                                 append_panel(panel, left, right, count, whole, candidates, reference, panel_tolerance,
                                     coordinate_roundoff, maximum_panel_depth, output, decisions,
-                                    negligible ? &negligible_splits_left : nullptr);
+                                    negligible ? &negligible_splits_left : nullptr, stats);
                             }
                         },
                         mapped_at_lower && i == 1, mapped_at_upper && i + 1 == cuts.size());
@@ -873,38 +1237,8 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
         }
         if (!converged(raw, reference, reference, tolerance * 8))
             throw PanelRuleFailure("EQMOM positive rule failed restricted-moment reproduction.");
-        match_native_moments(nodes, reference, raw, coordinate);
-        // Every order is positive on a continuous Beta interval.
-        // Coincident underflows cannot certify a normal-count rule.
-        if (mixed_beta && reference.back() == 0)
-            throw PanelRuleFailure("EQMOM rescaled fourth moment underflowed.");
-        Sums matched;
-        Sum mass;
-        const int units = shift ? coordinate.contraction_exponent(reference) : 0;
-        for (auto& node : nodes)
-        {
-            if (shift)
-            {
-                node.weight = std::scalbn(node.weight, -shift);
-                if (!(node.weight > 0))
-                    throw PanelRuleFailure("EQMOM restricted node lost its positive count.");
-                ScaledMass::product({node.mass_kg, node.weight}).append_to(mass, units - shift);
-            }
-            add_moments(matched, node.local, shift ? std::scalbn(node.weight, shift) : node.weight);
-        }
-        if (shift)
-        {
-            Sum exact;
-            for (std::size_t k = 0; k <= coordinate.mass_order(); ++k)
-                coordinate.mass_term(k, reference[k]).append_to(exact, units);
-            if (!detail::binary64::close(mass.value(), exact.value(), 16 * epsilon))
-                throw PanelRuleFailure("EQMOM rescaled positive rule failed its physical kg certificate.");
-        }
-        const auto certified = moments(matched);
-        if (std::abs(certified[0] - reference[0]) > 16 * epsilon * reference[0] ||
-            !converged(certified, reference, reference, tolerance * 8))
+        if (!match_and_certify(nodes, reference, raw, coordinate, tolerance, shift, mixed_beta, stats))
             throw PanelRuleFailure("EQMOM positive rule failed its moment-matched certificate.");
-        std::ranges::sort(nodes, {}, &MeasureNode::local);
         return nodes;
     }
     catch (const SubnormalRestrictionFailure&)
@@ -928,6 +1262,20 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
 }
 } // namespace
 
+std::vector<MeasureNode> routed_positive_rule(
+    const PanelRequest& request, const EqmomSegmentCoordinate& coordinate, PanelStatistics* stats)
+{
+    auto result = integrate_positive_rule(request.kernel, request.component, request.lo, request.hi, coordinate,
+        request.refinement, false, nullptr, request.mapped_lower, request.mapped_upper,
+        PositiveRulePolicy::KernelAdapted, stats, true);
+    if (stats && !result.empty())
+    {
+        ++stats->nonempty_rules;
+        stats->retained_nodes += result.size();
+    }
+    return result;
+}
+
 bool negligible_subnormal_count(EqmomKernelKind kind, const EqmomPrimaryComponent& component, double lo, double hi)
 {
     Moments bounds{};
@@ -936,20 +1284,44 @@ bool negligible_subnormal_count(EqmomKernelKind kind, const EqmomPrimaryComponen
 }
 
 std::vector<MeasureNode> positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component, double lo,
-    double hi, const EqmomSegmentCoordinate& coordinate, unsigned refinement, bool cluster_upper)
+    double hi, const EqmomSegmentCoordinate& coordinate, unsigned refinement, bool cluster_upper,
+    PositiveRulePolicy policy, PanelStatistics* stats)
 {
-    return integrate_positive_rule(kind, component, lo, hi, coordinate, refinement, cluster_upper, nullptr);
+    auto result = integrate_positive_rule(
+        kind, component, lo, hi, coordinate, refinement, cluster_upper, nullptr, false, false, policy, stats);
+    if (stats && !result.empty())
+    {
+        ++stats->nonempty_rules;
+        stats->retained_nodes += result.size();
+    }
+    return result;
 }
 
 std::vector<MeasureNode> mapped_zero_positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component,
-    double lo, double hi, const EqmomSegmentCoordinate& coordinate, bool at_lower, bool at_upper)
+    double lo, double hi, const EqmomSegmentCoordinate& coordinate, bool at_lower, bool at_upper,
+    PositiveRulePolicy policy, PanelStatistics* stats)
 {
-    return integrate_positive_rule(kind, component, lo, hi, coordinate, 0, false, nullptr, at_lower, at_upper);
+    auto result = integrate_positive_rule(
+        kind, component, lo, hi, coordinate, 0, false, nullptr, at_lower, at_upper, policy, stats);
+    if (stats && !result.empty())
+    {
+        ++stats->nonempty_rules;
+        stats->retained_nodes += result.size();
+    }
+    return result;
 }
 
 std::vector<MeasureNode> cached_positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component, double lo,
-    double hi, const EqmomSegmentCoordinate& coordinate, PositiveRuleCache& cache)
+    double hi, const EqmomSegmentCoordinate& coordinate, PositiveRuleCache& cache, PositiveRulePolicy policy,
+    PanelStatistics* stats)
 {
-    return integrate_positive_rule(kind, component, lo, hi, coordinate, 0, false, &cache);
+    auto result =
+        integrate_positive_rule(kind, component, lo, hi, coordinate, 0, false, &cache, false, false, policy, stats);
+    if (stats && !result.empty())
+    {
+        ++stats->nonempty_rules;
+        stats->retained_nodes += result.size();
+    }
+    return result;
 }
 } // namespace SimpleFluid::Reacting::eqmom_source_detail

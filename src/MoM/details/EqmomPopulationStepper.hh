@@ -1,6 +1,7 @@
 #pragma once
 
 #include "MoM/EqmomPopulationEvents.hh"
+#include "MoM/quadratures/EqmomSourceMeasure.hh"
 
 #include <array>
 #include <bit>
@@ -26,7 +27,7 @@ class SIMPLEFLUID_EQUATIONS_LOCAL FrozenMassFilmLaw
 {
 public:
     template<class... Inputs>
-        requires ((std::is_same_v<Inputs, double> || std::is_integral_v<Inputs> || std::is_enum_v<Inputs>) && ...)
+        requires((std::is_same_v<Inputs, double> || std::is_integral_v<Inputs> || std::is_enum_v<Inputs>) && ...)
     FrozenMassFilmLaw(EqmomFilmValues (*evaluate)(double, std::uint32_t, Inputs...), Inputs... inputs)
     {
         if (!evaluate)
@@ -43,10 +44,7 @@ public:
         return law_->evaluate(point.physical_mass_kg, regime);
     }
 
-    bool matches(const FrozenMassFilmLaw& other) const
-    {
-        return law_ == other.law_ || law_->matches(*other.law_);
-    }
+    bool matches(const FrozenMassFilmLaw& other) const { return law_ == other.law_ || law_->matches(*other.law_); }
 
 private:
     struct Evaluator
@@ -56,8 +54,7 @@ private:
         virtual bool matches(const Evaluator& other) const = 0;
     };
 
-    template<class Value>
-    static bool same_input(Value a, Value b)
+    template<class Value> static bool same_input(Value a, Value b)
     {
         if constexpr (std::is_same_v<Value, double>)
             return std::bit_cast<std::uint64_t>(a) == std::bit_cast<std::uint64_t>(b);
@@ -65,8 +62,7 @@ private:
             return a == b;
     }
 
-    template<class... Inputs>
-    struct Law final : Evaluator
+    template<class... Inputs> struct Law final : Evaluator
     {
         using Function = EqmomFilmValues (*)(double, std::uint32_t, Inputs...);
         Function function;
@@ -82,10 +78,10 @@ private:
         bool matches(const Evaluator& other) const override
         {
             const auto* candidate = dynamic_cast<const Law*>(&other);
-            return candidate && function == candidate->function &&
-                   [&]<std::size_t... I>(std::index_sequence<I...>)
-                   { return (same_input(std::get<I>(inputs), std::get<I>(candidate->inputs)) && ...); }
-                   (std::index_sequence_for<Inputs...>{});
+            return candidate && function == candidate->function && [&]<std::size_t... I>(std::index_sequence<I...>)
+            {
+                return (same_input(std::get<I>(inputs), std::get<I>(candidate->inputs)) && ...);
+            }(std::index_sequence_for<Inputs...>{});
         }
     };
 
@@ -137,8 +133,8 @@ using NativeMaterialSteps = std::vector<NativeMaterialStep>;
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL EqmomPopulationAdvance advance_once(const EqmomPopulationSchema& schema,
     const CellSpeciesState& species, const EqmomPopulationState& population, const EqmomEventBatch& batch,
     const EqmomSourceControls& controls, const EqmomBetaReductionPolicy* beta_reduction = nullptr,
-    bool reduce_resolved = false, BoussinesqSourceReceipts* receipts = nullptr,
-    NativeMaterialSteps* material = nullptr);
+    bool reduce_resolved = false, BoussinesqSourceReceipts* receipts = nullptr, NativeMaterialSteps* material = nullptr,
+    PositiveRulePolicy routed_policy = PositiveRulePolicy::KernelAdapted, PanelStatistics* panel_stats = nullptr);
 
 /**
  * Build state-dependent laws from each full or half-step predecessor. A nonempty schedule supplies the minimum
@@ -151,5 +147,6 @@ using NativeMaterialSteps = std::vector<NativeMaterialStep>;
     const CellSpeciesState& species, const EqmomPopulationState& population, const EqmomEventBatch& interval,
     const EqmomSubstepControls& controls, const StageEvents& stage_events, SubstepSchedule* schedule = nullptr,
     const EqmomBetaReductionPolicy* beta_reduction = nullptr, bool reduce_resolved = false,
-    BoussinesqSourceReceipts* receipts = nullptr, NativeMaterialSteps* material = nullptr);
+    BoussinesqSourceReceipts* receipts = nullptr, NativeMaterialSteps* material = nullptr,
+    PositiveRulePolicy routed_policy = PositiveRulePolicy::KernelAdapted, PanelStatistics* panel_stats = nullptr);
 } // namespace SimpleFluid::Reacting::eqmom_source_detail

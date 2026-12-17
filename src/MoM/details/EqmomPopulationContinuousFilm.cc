@@ -4,6 +4,7 @@
 #include "MoM/details/EqmomPopulationFilmSolve.hh"
 
 #include "MoM/details/EqmomSourceReceipts.hh"
+#include "MoM/quadratures/details/EqmomKernelPanel.hh"
 
 #include <algorithm>
 #include <bit>
@@ -21,6 +22,7 @@ namespace SimpleFluid::Reacting::eqmom_event_detail
 using eqmom_coordinate_detail::EqmomSegmentCoordinate;
 using eqmom_source_detail::FilmMaterial;
 using eqmom_source_detail::OverlapOutlet;
+using eqmom_source_detail::PositiveRulePolicy;
 using enum EqmomEventStatus;
 
 namespace
@@ -627,7 +629,7 @@ private:
                     if (spec.lower_mass_kg < mass && mass < spec.upper_mass_kg)
                         continue;
                 }
-                append_routed_nodes(component, lo, hi, dissolved, work.controls.max_panel_refinements, panel);
+                append_routed_nodes(component, lo, hi, dissolved, work.controls.max_panel_refinements, panel, true);
                 for (const auto& node : panel)
                     accumulate(component.segment, *node.probe, node.mass, node.weight, false);
             }
@@ -722,7 +724,7 @@ private:
     }
 
     std::span<const Measure> restricted_rule(FilmComponent& component, double lo, double hi, unsigned retries,
-        bool at_zero_lower = false, bool at_zero_upper = false)
+        PositiveRulePolicy policy, bool at_zero_lower = false, bool at_zero_upper = false)
     {
         const auto kind = work.schema.segments()[component.segment].kernel;
         const auto coordinate = work.overlap ? work.overlap->coordinate(component.segment)
@@ -733,7 +735,7 @@ private:
         const FilmRules::Key key{&work.schema, component.component, component.segment, bits(lo), bits(hi),
             bits(component.positive_rules.support_lo), bits(component.positive_rules.support_hi),
             bits(work.controls.integration_relative_tolerance), bits(work.controls.minimum_overlap_transfer_mass_kg),
-            work.controls.max_panel_refinements, retries, std::fegetround(), at_zero_lower, at_zero_upper};
+            work.controls.max_panel_refinements, retries, std::fegetround(), at_zero_lower, at_zero_upper, policy};
         // Only a rule independent of the mutable raw-panel cache may
         // cross trials. Otherwise require the same solve and panel history.
         if (const auto found = std::ranges::find_if(rules.entries,
@@ -745,18 +747,27 @@ private:
             found != rules.entries.end())
         {
             ++rules.hits;
+            if (work.panel_stats)
+            {
+                ++work.panel_stats->cache_hits;
+                work.panel_stats->reused_nodes += found->nodes.size();
+            }
             return found->nodes;
         }
         try
         {
             raw.consulted = false;
             const auto revision = raw.revision;
-            if (at_zero_lower || at_zero_upper)
-                transient_rule = eqmom_source_detail::mapped_zero_positive_rule(
-                    kind, *component.component, lo, hi, coordinate, at_zero_lower, at_zero_upper);
+            if (policy == PositiveRulePolicy::KernelAdapted)
+                transient_rule = eqmom_source_detail::routed_positive_rule(
+                    {kind, *component.component, lo, hi, 0, at_zero_lower, at_zero_upper}, coordinate,
+                    work.panel_stats);
+            else if (at_zero_lower || at_zero_upper)
+                transient_rule = eqmom_source_detail::mapped_zero_positive_rule(kind, *component.component, lo, hi,
+                    coordinate, at_zero_lower, at_zero_upper, policy, work.panel_stats);
             else
                 transient_rule = eqmom_source_detail::cached_positive_rule(
-                    kind, *component.component, lo, hi, coordinate, component.positive_rules);
+                    kind, *component.component, lo, hi, coordinate, component.positive_rules, policy, work.panel_stats);
             // Omission, failed parents and recursively concatenated rules
             // never become certificates for this interval.
             if (revision == raw.revision && !transient_rule.empty() &&
@@ -790,10 +801,10 @@ private:
             const double mid = lo > 0 && lo < hi / 16 ? std::sqrt(lo) * std::sqrt(hi) : std::midpoint(lo, hi);
             if (retries > 0 && lo < mid && mid < hi)
             {
-                auto left = restricted_rule(component, lo, mid, retries - 1, at_zero_lower, false);
+                auto left = restricted_rule(component, lo, mid, retries - 1, policy, at_zero_lower, false);
                 // A noncached span expires on the next query.
                 std::vector<Measure> combined(left.begin(), left.end());
-                auto right = restricted_rule(component, mid, hi, retries - 1, false, at_zero_upper);
+                auto right = restricted_rule(component, mid, hi, retries - 1, policy, false, at_zero_upper);
                 combined.insert(combined.end(), right.begin(), right.end());
                 transient_rule = std::move(combined);
                 return transient_rule;
@@ -815,7 +826,7 @@ private:
     };
 
     void append_routed_nodes(FilmComponent& component, double lo, double hi, double dissolved, unsigned remaining,
-        std::vector<RoutedNode>& points)
+        std::vector<RoutedNode>& points, bool retention = false, bool reference_children = false)
     {
         // At a simple zero of the mapped kg, the new cubic coordinate varies
         // as the cube root of distance from the donor cut. Cluster also when
@@ -830,7 +841,35 @@ private:
                 at_upper = endpoint(probe(component, hi), dissolved) < middle / 4;
             }
         }
-        const auto nodes = restricted_rule(component, lo, hi, remaining, at_lower, at_upper);
+        // Keep the occupancy/floor decision on the original certified parent.
+        // Its routed signature remains the comparator for the first two children.
+        // When only the final comparison remains, use the reference rule
+        // for both its parent and children. Sharp features and mapped zero
+        // preimages then have the original resolution before exhaustion.
+        const auto policy =
+            retention || reference_children || remaining <= 1 ? PositiveRulePolicy::Legacy : work.routed_policy;
+        const auto nodes = restricted_rule(component, lo, hi, remaining, policy, at_lower, at_upper);
+        if (auto* stats = work.panel_stats; stats && !nodes.empty())
+        {
+            if (!retention)
+            {
+                using Domain = eqmom_source_detail::FilmPanelDomain;
+                const auto kind = work.schema.segments()[component.segment].kernel;
+                const bool right = kind == EqmomKernelKind::Beta ? hi == 1. : !std::isfinite(hi);
+                const auto domain =
+                    at_lower || at_upper ? Domain::Mapped
+                    : lo == 0 && right   ? Domain::Full
+                    : !std::isfinite(hi) ? Domain::InfiniteTail
+                    : eqmom_source_detail::kernel_panel_peak({kind, *component.component, lo, hi, 0, false, false})
+                        ? Domain::Peak
+                    : lo == 0 ? Domain::Left
+                    : right   ? Domain::Right
+                              : Domain::Interior;
+                ++stats->routed_domains[static_cast<std::size_t>(domain)];
+            }
+            ++(retention ? stats->retention_rules : stats->routed_rules);
+            (retention ? stats->retention_nodes : stats->routed_nodes) += nodes.size();
+        }
         points.reserve(points.size() + nodes.size());
         for (const auto& node : nodes)
         {
@@ -931,9 +970,26 @@ private:
         }
         auto& [fine, breaks] = levels[remaining - 1];
         fine.clear();
-        append_routed_nodes(component, lo, mid, dissolved, remaining - 1, fine);
+        // A finite cubic origin has a large inverse slope near the minimum.
+        // Keep reference resolution when the parent samples this boundary layer.
+        const bool near_minimum =
+            lower > 0 && component.segment == 0 &&
+            work.schema.segment_coordinate(0) == EqmomCoordinateKind::CubeRootPhysicalMass &&
+            std::ranges::any_of(coarse, [&](const RoutedNode& p) { return p.mass > lower && p.mass / 4 < lower; });
+        // Gross transfer uses the difference of two rounded masses. When
+        // the allowed change in that difference is only a few mass ulps
+        // across the entire panel, preserve the reference sampling grid.
+        // This is only a dispatch test. No tolerance is added to the ledger.
+        const double cancellation_limit =
+            32 * std::numeric_limits<double>::epsilon() / work.controls.integration_relative_tolerance;
+        const bool cancellation =
+            std::ranges::all_of(coarse, [&](const RoutedNode& p)
+                { return std::abs(p.mass - p.probe->mass) <= cancellation_limit * p.probe->mass; }) &&
+            std::ranges::any_of(coarse, [](const RoutedNode& p) { return p.mass != p.probe->mass; });
+        const bool reference_children = near_minimum || cancellation;
+        append_routed_nodes(component, lo, mid, dissolved, remaining - 1, fine, false, reference_children);
         const auto split = fine.size();
-        append_routed_nodes(component, mid, hi, dissolved, remaining - 1, fine);
+        append_routed_nodes(component, mid, hi, dissolved, remaining - 1, fine, false, reference_children);
         // A single empty child still requires comparison.
         if (fine.empty())
             return;
@@ -1069,7 +1125,8 @@ private:
                     const auto previous_survivors = std::ranges::find(component.panels, hi, &FilmComponent::Panel::hi);
                     if (previous_survivors != component.panels.end())
                         cached = previous_survivors->nodes;
-                    for (const auto& node : restricted_rule(component, lo, hi, work.controls.max_panel_refinements))
+                    for (const auto& node : restricted_rule(
+                             component, lo, hi, work.controls.max_panel_refinements, PositiveRulePolicy::Legacy))
                     {
                         while (!cached.empty() && cached.front().probe->local < node.local)
                             cached = cached.subspan(1);

@@ -236,7 +236,8 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
     const CellSpeciesState& species, const EqmomPopulationState& population, const EqmomEventBatch& batch,
     const EqmomSubstepControls& controls, const eqmom_source_detail::StageEvents& stage_events,
     eqmom_source_detail::SubstepSchedule* schedule, const EqmomBetaReductionPolicy* beta_reduction,
-    bool reduce_resolved, BoussinesqSourceReceipts* receipts, NativeMaterialSteps* material)
+    bool reduce_resolved, BoussinesqSourceReceipts* receipts, NativeMaterialSteps* material,
+    PositiveRulePolicy routed_policy, PanelStatistics* panel_stats)
 {
     using namespace eqmom_event_detail;
     using enum EqmomEventStatus;
@@ -253,8 +254,10 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
     Sum lower_exits;
     std::size_t next_leaf = 0, attempts = 0, refinements = 0, crossing_refinements = 0;
     const auto run = [&](const CellSpeciesState& stocks, const EqmomPopulationState& state, EqmomEventBatch trial,
-                         const TrialStorage& storage)
+                         TrialStorage storage)
     {
+        storage.routed_policy = routed_policy;
+        storage.panel_stats = panel_stats;
         if (attempts > std::numeric_limits<std::uint64_t>::max() - batch.substep_id)
             return rejected(InvalidInput, "Overflowed EQMOM substep sequence.");
         if (stage_events)

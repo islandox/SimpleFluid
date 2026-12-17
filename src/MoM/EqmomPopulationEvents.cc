@@ -592,6 +592,8 @@ EqmomPopulationAdvance advance_trial(const EqmomPopulationSchema& schema, const 
         const auto frozen = closure.frozen();
         exception_status = InvalidInput;
         SourceWork work(schema, batch, controls, frozen, trial.replay, trial.compact, closure.proof->thermal_anchor);
+        work.routed_policy = trial.routed_policy;
+        work.panel_stats = trial.panel_stats;
         if (storage)
             work.predecessor_rules = &storage->film_rules;
         certify_support(work);
@@ -633,7 +635,8 @@ namespace SimpleFluid::Reacting
 EqmomPopulationAdvance eqmom_source_detail::advance_once(const EqmomPopulationSchema& schema,
     const CellSpeciesState& species, const EqmomPopulationState& population, const EqmomEventBatch& batch,
     const EqmomSourceControls& controls, const EqmomBetaReductionPolicy* beta_reduction, bool reduce_resolved,
-    BoussinesqSourceReceipts* receipts, NativeMaterialSteps* material)
+    BoussinesqSourceReceipts* receipts, NativeMaterialSteps* material, PositiveRulePolicy routed_policy,
+    PanelStatistics* panel_stats)
 {
     using eqmom_event_detail::advance_trial;
     using eqmom_event_detail::CompactStepReceipts;
@@ -642,7 +645,11 @@ EqmomPopulationAdvance eqmom_source_detail::advance_once(const EqmomPopulationSc
     CompactStepReceipts compact;
     NativeMaterialStep native;
     auto result = advance_trial(schema, species, population, batch, controls, beta_reduction, reduce_resolved,
-        {.replay = !receipts, .compact = receipts ? &compact : nullptr, .material = material ? &native : nullptr});
+        {.replay = !receipts,
+            .compact = receipts ? &compact : nullptr,
+            .material = material ? &native : nullptr,
+            .routed_policy = routed_policy,
+            .panel_stats = panel_stats});
     if (result.accepted() && receipts)
     {
         BoussinesqSourceReceipts accepted;

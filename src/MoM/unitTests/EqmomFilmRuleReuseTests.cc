@@ -109,6 +109,18 @@ TEST(EqmomFilmRuleReuseTest, SharedRestrictionsPreserveFineTrialAcrossRejectionA
     compare_film(run(half), reference);
     EXPECT_GT(rules.hits - hits, cold->film_rules.hits);
 
+    // A Legacy solve against a warmed adapted predecessor must publish
+    // exactly the same packet stream as a fresh Legacy solve.
+    using enum eqmom_source_detail::PositiveRulePolicy;
+    const auto legacy =
+        E::advance_trial(schema, input.species, input.population, half, {}, nullptr, false, {.routed_policy = Legacy});
+    compare_film(E::advance_trial(schema, input.species, input.population, half, {}, nullptr, false,
+                     {.shared = &shared, .routed_policy = Legacy}),
+        legacy);
+    compare_film(run(half), reference);
+    for (const auto policy : {Legacy, KernelAdapted})
+        EXPECT_TRUE(std::ranges::any_of(rules.entries, [&](const auto& entry) { return entry.key.policy == policy; }));
+
     auto broken = half;
     broken.film->values = [law, calls = 0](const EqmomSecondaryPoint& point, std::uint32_t regime) mutable
     {
@@ -129,6 +141,30 @@ TEST(EqmomFilmRuleReuseTest, SharedRestrictionsPreserveFineTrialAcrossRejectionA
     compare_film(run(half, changed), advance_eqmom_population(schema, input.species, input.population, half, changed));
     EXPECT_TRUE(std::ranges::any_of(rules.entries, [&](const auto& entry)
         { return entry.key.tolerance == std::bit_cast<std::uint64_t>(changed.integration_relative_tolerance); }));
+}
+
+TEST(EqmomFilmRuleReuseTest, SmallRelativeDisplacementsKeepReferenceSamplingForGrossExchange)
+{
+    const auto schema = eqmom_test::native_overlap_schema();
+    eqmom_test::NativeOverlapInput input(schema);
+    input.beta22(0);
+    input.pack(1.);
+    EqmomEventBatch events;
+    events.family_fingerprint = schema.fingerprint();
+    events.duration_s = 1.;
+    events.lower_outlet = EqmomPhaseExchange::Dissolved;
+    // The annular capillary case has relative changes of order 1e-6.
+    // The signature tolerance on the difference spans only a few kg ulps.
+    events.film = EqmomImplicitFilm{7, 1., [](const EqmomSecondaryPoint& p, std::uint32_t)
+        { return EqmomFilmValues{0x1p-20 * p.physical_mass_kg / eqmom_test::hydrogen_kg_per_mol, 1., 2.}; }};
+    eqmom_source_detail::PanelStatistics stats;
+    const auto current =
+        E::advance_trial(schema, input.species, input.population, events, {}, nullptr, false, {.panel_stats = &stats});
+    const auto legacy = E::advance_trial(schema, input.species, input.population, events, {}, nullptr, false,
+        {.routed_policy = eqmom_source_detail::PositiveRulePolicy::Legacy});
+    ASSERT_NO_FATAL_FAILURE(compare_film(current, legacy));
+    EXPECT_GT(stats.routed_nodes, 0u);
+    EXPECT_EQ(stats.attempts, 0u);
 }
 
 TEST(EqmomFilmRuleReuseTest, PositiveRemaindersAppendIndependentlyToBothLedgers)
