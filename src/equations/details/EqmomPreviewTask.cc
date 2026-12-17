@@ -40,19 +40,20 @@ StageEvents prepare_eqmom_stages(std::shared_ptr<const MixtureThermodynamics> li
     };
 }
 
-EqmomPreviewResult evaluate_eqmom_preview(EqmomPreviewTask& task)
+EqmomPreviewResult evaluate_eqmom_preview(EqmomPreviewTask& task, std::optional<std::size_t> owned)
 {
     EqmomPreviewResult result;
     const auto& controls = task.controls;
     const auto* reduction = controls.beta_reduction ? &*controls.beta_reduction : nullptr;
     result.advance =
         controls.relative_tolerance > 0
-            ? advance_substepped(*task.schema, task.stocks, task.population, task.batch, controls, task.stages,
+            ? advance_window_substepped(*task.schema, task.stocks, task.population, task.batch, controls, task.stages,
                   task.schedule ? &*task.schedule : nullptr, reduction, false, &result.receipts)
             : advance_once(*task.schema, task.stocks, task.population, task.batch, controls.source, reduction, false,
                   &result.receipts);
     if (!result.advance.accepted())
-        throw std::runtime_error("Boussinesq EQMOM population source rejected: " + result.advance.diagnostic);
+        throw std::runtime_error("Boussinesq EQMOM population source rejected: " + result.advance.diagnostic +
+                                 (owned ? " owned=" + std::to_string(*owned) : ""));
     return result;
 }
 } // namespace SimpleFluid::Reacting::eqmom_source_detail

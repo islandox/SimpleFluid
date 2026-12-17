@@ -2,6 +2,7 @@ set(SIMPLEFLUID_EQMOM_EVENT_SOURCES
     EqmomPopulationEvents.cc
     details/EqmomPopulationDonors.cc
     details/EqmomPopulationBirths.cc
+    details/EqmomPopulationCohorts.cc
     details/EqmomPopulationFilm.cc
     details/EqmomPopulationContinuousFilm.cc
     details/EqmomPopulationEndpoint.cc

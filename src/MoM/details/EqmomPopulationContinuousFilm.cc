@@ -140,54 +140,94 @@ public:
                 add_edge(segment.upper_mass_kg);
             sort_cuts(edges);
         }
-        for (std::size_t r = 0; r < donors; ++r)
+        const auto& rule = work.base ? work.base->rule : work.pre.rule;
+        const auto component = [&](std::size_t r, std::size_t i, const EqmomPrimaryComponent& kernel, bool birth)
         {
             const auto coordinate = EqmomSegmentCoordinate{work.schema, r};
             const auto& spec = work.schema.segments()[r];
-            const auto& inverted = work.pre.inversion.segments[r];
-            const auto primary = std::span{inverted.components}.first(inverted.active_components);
-            for (std::size_t i = 0; i < primary.size(); ++i)
+            // A tail invisible in the donor sum may be the entire first
+            // occupation of a receiver. Split the full native Beta support
+            // at every reachable edge before evaluating restricted measures.
+            const auto [lower_local, upper_local] =
+                work.overlap && spec.cubic_beta1() ? std::pair{0., 1.} : represented_support(spec.kernel, kernel);
+            FilmComponent entry{r, i, rates.size(), &kernel, {}, {}, {lower_local, upper_local, {}}};
+            rates.emplace_back(&probe_storage);
+            Cuts knots{lower_local, kernel.local_mean, upper_local};
+            // Beta2 may have a shorter represented interval. Include the
+            // physical edges to locate even exits beyond that interval.
+            if (work.overlap && spec.kernel == EqmomKernelKind::Beta)
             {
-                const auto& kernel = primary[i];
-                if (!(kernel.width > 0))
-                    continue;
-                // A tail invisible in the donor sum may be the entire first
-                // occupation of a receiver. Split the full native Beta support
-                // at every reachable edge before evaluating restricted measures.
-                const auto [lower_local, upper_local] =
-                    work.overlap && spec.cubic_beta1() ? std::pair{0., 1.} : represented_support(spec.kernel, kernel);
-                FilmComponent entry{r, i, rates.size(), &kernel, {}, {}, {lower_local, upper_local, {}}};
-                rates.emplace_back(&probe_storage);
-                Cuts knots{lower_local, kernel.local_mean, upper_local};
-                // Beta2 may have a shorter represented interval. Include the
-                // physical edges to locate even exits beyond that interval.
-                if (work.overlap && spec.kernel == EqmomKernelKind::Beta)
-                {
-                    if (r && work.schema.join_has_overlap(r - 1) && lower_local > 0.)
-                        knots.push_back(0.);
-                    if (work.schema.join_has_overlap(r) && upper_local < 1.)
-                        knots.push_back(1.);
-                }
-                for (const auto& p : work.pre.rule.segment(r))
+                if (r && work.schema.join_has_overlap(r - 1) && lower_local > 0.)
+                    knots.push_back(0.);
+                if (work.schema.join_has_overlap(r) && upper_local < 1.)
+                    knots.push_back(1.);
+            }
+            if (!birth)
+                for (const auto& p : rule.segment(r))
                     if (p.primary_component_index == i)
                         cut(knots, lower_local, upper_local, p.local_coordinate);
-                for (const double kg : edges)
-                    if (spec.lower_mass_kg < kg && kg < spec.upper_mass_kg)
-                        cut(knots, lower_local, upper_local, coordinate.physical_mass_kg_to_local(kg));
-                sort_cuts(knots);
-                for (std::size_t j = 0; j < knots.size(); ++j)
-                {
-                    if (j)
-                        entry.probes.push_back(probe(entry, std::midpoint(knots[j - 1], knots[j])));
-                    entry.probes.push_back(probe(entry, knots[j]));
-                }
-                components.push_back(std::move(entry));
+            for (const double kg : edges)
+                if (spec.lower_mass_kg < kg && kg < spec.upper_mass_kg)
+                    cut(knots, lower_local, upper_local, coordinate.physical_mass_kg_to_local(kg));
+            sort_cuts(knots);
+            for (std::size_t j = 0; j < knots.size(); ++j)
+            {
+                if (j)
+                    entry.probes.push_back(probe(entry, std::midpoint(knots[j - 1], knots[j])));
+                entry.probes.push_back(probe(entry, knots[j]));
             }
+            components.push_back(std::move(entry));
+        };
+        for (std::size_t r = 0; r < donors; ++r)
+        {
+            const auto& inverted = (work.base ? work.base->inversion : work.pre.inversion).segments[r];
+            const auto primary = std::span{inverted.components}.first(inverted.active_components);
+            for (std::size_t i = 0; i < primary.size(); ++i)
+                if (primary[i].width > 0)
+                    component(r, i, primary[i], false);
         }
+        base_components = components.size();
         if (work.overlap)
-            for (const auto& point : work.pre.rule.points)
+            for (const auto& point : rule.points)
                 if (point.is_dirac)
                     atoms.emplace_back(&point, freeze_probe(point));
+        base_atoms = atoms.size();
+        // Merge the base, ordinary atom spans and exceptional fresh
+        // restrictions in chronological order in evaluate_panels.
+        if (work.base)
+        {
+            const auto& history = work.measure.start->atoms;
+            cohort_points.reserve(history.size());
+            auto bands = std::span{work.measure.start->bands};
+            for (std::size_t i = 0; i < history.size();)
+            {
+                const auto& atom = history[i];
+                if (!bands.empty() && bands.front().first == i)
+                {
+                    // Replace the whole fresh panel set exactly once by the
+                    // same analytic kernel. Its refined route packets remain
+                    // cohorts. Never promote an incoming survivor to a cohort.
+                    const auto& birth = bands.front();
+                    bands = bands.subspan(1);
+                    component(atom.segment, 0, birth.component, true);
+                    if (std::ranges::any_of(components.back().probes, [](const auto& p) { return p.alpha > 0; }))
+                    {
+                        preceding_atoms.push_back(atoms.size());
+                        i += birth.size;
+                        continue;
+                    }
+                    // With no film on the support probes, keep the original
+                    // positive nodes. They still see the stage's actual law.
+                    components.pop_back();
+                    rates.pop_back();
+                }
+                ++i;
+                const auto coordinate = work.overlap->coordinate(atom.segment);
+                const auto local = coordinate.physical_mass_kg_to_local(atom.mass_kg);
+                const auto& point = cohort_points.emplace_back(atom.segment, 0, atom.mass_kg, local, atom.weight, true);
+                atoms.emplace_back(&point, freeze_probe(point));
+            }
+        }
     }
 
     bool crosses_lower(double dissolved, std::span<const FilmSample> frozen)
@@ -317,6 +357,9 @@ private:
     const std::size_t solve_id = ++rules.solves;
     std::vector<Measure> transient_rule;
     std::vector<FilmComponent> components;
+    std::size_t base_atoms = 0, base_components = 0;
+    std::vector<std::size_t> preceding_atoms;
+    std::vector<EqmomSecondaryPoint> cohort_points;
     std::vector<std::pair<const EqmomSecondaryPoint*, FilmProbe>> atoms;
     // Probes live through both root methods. A map rehash preserves references to
     // them, and the attempt releases all node storage together after the solve.
@@ -1073,8 +1116,26 @@ private:
                 slope += point.weight * p.alpha;
             return mass;
         };
+        std::size_t atom_index = 0;
+        const auto append_atoms = [&](std::size_t end)
+        {
+            while (atom_index < end)
+            {
+                const auto& [point, node] = atoms[atom_index++];
+                add(*point, node, endpoint(node, dissolved));
+            }
+        };
+        const auto finish_base = [&]
+        {
+            append_atoms(base_atoms);
+            work.base_points = points.size();
+        };
         for (std::size_t i = 0; i < components.size(); ++i)
         {
+            if (i == base_components)
+                finish_base();
+            if (i >= base_components)
+                append_atoms(preceding_atoms[i - base_components]);
             auto& component = components[i];
             const auto coordinate = work.overlap ? work.overlap->coordinate(component.segment)
                                                  : EqmomSegmentCoordinate{work.schema, component.segment};
@@ -1151,8 +1212,11 @@ private:
             component.panels = std::move(panels);
         }
         if (work.overlap)
-            for (const auto& [point, node] : atoms)
-                add(*point, node, endpoint(node, dissolved));
+        {
+            if (components.size() == base_components)
+                finish_base();
+            append_atoms(atoms.size());
+        }
         else
             for (const auto& p : work.pre.rule.points)
             {

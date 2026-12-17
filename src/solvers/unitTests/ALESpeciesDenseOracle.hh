@@ -3,6 +3,7 @@
  */
 #pragma once
 
+#include "MoM/quadratures/EqmomMoments.hh"
 #include "equations/SpeciesInventoryHistory.hh"
 
 #include <algorithm>
@@ -31,6 +32,7 @@ struct Entry
     double allowance = 0;
     SlotKind kind = SlotKind::Ordinary;
     bool structural_zero = false;
+    double subatomic_count_scale = 0;
     bool operator==(const Entry&) const = default;
 };
 using State = std::vector<Entry>;
@@ -120,6 +122,24 @@ template<class Model, class Mesh> State capture(const Model& gas, const Mesh& me
         for (const auto& bin : bins)
             out.push_back(
                 {prefix + "number/" + bin, gas.population_number_field(bin).value(cell) * mesh.cell_volume(cell)});
+        if (const auto& model = gas.options().eqmom)
+        {
+            const auto& schema = *model->schema;
+            const double total = gas.population_number_field(schema.population()).value(cell) * mesh.cell_volume(cell);
+            const auto expanded = R::eqmom_unpack_moments(
+                schema, total, stocks.dispersedPopulations.front().amounts, gas.eqmom_shapes()[owned]);
+            for (std::size_t r = 0; r < schema.segments().size(); ++r)
+            {
+                const auto& segment = schema.segments()[r];
+                const auto moments = expanded.segment(schema, r);
+                const double floor = segment.kernel == R::EqmomKernelKind::Beta
+                                         ? model->minimum_overlap_transfer_mass_kg / segment.upper_mass_kg
+                                         : 0.;
+                for (std::size_t k = 0; k < moments.size(); ++k)
+                    out.push_back({prefix + "eqmom/" + std::to_string(r) + "/" + std::to_string(k), moments[k], 0.,
+                        SlotKind::Ordinary, false, moments.front() < floor ? floor : 0.});
+            }
+        }
         out.push_back({prefix + "thermal source", gas.thermal_source().value(cell)});
         out.push_back({prefix + "liquid mass density", gas.liquid_mass_density().value(cell)});
         out.push_back({prefix + "pure liquid density", gas.pure_liquid_density().value(cell)});
@@ -187,7 +207,7 @@ struct Maximum
     std::size_t slot = std::numeric_limits<std::size_t>::max();
 };
 
-inline Maximum compare(const State& before, const State& after)
+inline Maximum compare(const State& before, const State& after, bool use_subatomic_scale = true)
 {
     if (before.size() != after.size())
         throw std::logic_error("Dense ALE species oracle changed width.");
@@ -203,7 +223,9 @@ inline Maximum compare(const State& before, const State& after)
             throw std::logic_error("Nonfinite dense ALE species value.");
         if (scale == 0)
             continue;
-        double residual = std::abs(b - a) / scale;
+        const double floor =
+            use_subatomic_scale ? std::min(before[i].subatomic_count_scale, after[i].subatomic_count_scale) : 0.;
+        double residual = std::abs(b - a) / std::max(scale, floor);
         if (da != 0 || db != 0)
         {
             // Independent dense comparison in units of the larger stock.

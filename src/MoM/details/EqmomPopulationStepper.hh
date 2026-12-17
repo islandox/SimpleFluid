@@ -143,6 +143,14 @@ using NativeMaterialSteps = std::vector<NativeMaterialStep>;
  * material and count ledger in place of thermal replay records, and is updated only on success.
  * The native material sink accompanies thermal replay on the accepted path and is also updated only on success.
  */
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL EqmomPopulationAdvance advance_window_substepped(
+    const EqmomPopulationSchema& schema, const CellSpeciesState& species, const EqmomPopulationState& population,
+    const EqmomEventBatch& interval, const EqmomSubstepControls& controls, const StageEvents& stage_events,
+    SubstepSchedule* schedule = nullptr, const EqmomBetaReductionPolicy* beta_reduction = nullptr,
+    bool reduce_resolved = false, BoussinesqSourceReceipts* receipts = nullptr, NativeMaterialSteps* material = nullptr,
+    PositiveRulePolicy routed_policy = PositiveRulePolicy::KernelAdapted, PanelStatistics* panel_stats = nullptr);
+
+// Mixed-reference stepper for explicit regression controls only.
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL EqmomPopulationAdvance advance_substepped(const EqmomPopulationSchema& schema,
     const CellSpeciesState& species, const EqmomPopulationState& population, const EqmomEventBatch& interval,
     const EqmomSubstepControls& controls, const StageEvents& stage_events, SubstepSchedule* schedule = nullptr,

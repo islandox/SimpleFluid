@@ -109,6 +109,18 @@ does not drive the ALE target or its nonlinear source gate. The independent
 level, exact material-volume packet, continuity and conservation gates remain
 mandatory.
 
+For a bounded EQMOM Beta segment with upper mass $U$, let $N_a=m_a/U$
+when the configured `minimum_overlap_transfer_mass_kg` is positive.
+If both the previous and candidate counts are strictly below $N_a$,
+the segment has less than $m_a$ kg on both sides. Every bounded native
+coordinate then contributes $|y-x|/\max(|x|,|y|,N_a)$ to the local maximum.
+The reference stores the exact candidate value. Equality on either side,
+a disabled scale or a ShiftedGamma segment keeps the ordinary relative
+comparison for every slot. Total family number, species stocks, heat and
+gross events keep their original comparisons. The single distributed maximum
+and the [gas-state gate](../modeling/planar_free_surface_volume_budget.md)
+remain unchanged.
+
 Signed compartment source nets retain their raw receipts. Their nonlinear
 comparison allows at most `epsilon_double` times the sum of that compartment's
 opposing gross chemical, external and interphase source operands per evaluation;

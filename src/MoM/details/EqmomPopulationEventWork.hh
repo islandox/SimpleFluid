@@ -122,12 +122,69 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL FilmRules
     std::size_t nodes = 0, hits = 0, solves = 0;
 };
 
+struct SIMPLEFLUID_EQUATIONS_LOCAL CohortAtom
+{
+    std::size_t segment;
+    double mass_kg, weight;
+    bool operator==(const CohortAtom&) const = default;
+};
+
+struct SIMPLEFLUID_EQUATIONS_LOCAL WindowMeasure
+{
+    EqmomExpandedMoments base;
+    std::vector<CohortAtom> atoms;
+    // A fresh kernel with directly represented band probability needs
+    // continuous preimage certification on its first moving film stage.
+    struct BandBirth
+    {
+        std::size_t first, size;
+        EqmomPrimaryComponent component;
+    };
+    std::vector<BandBirth> bands{};
+};
+
+struct SIMPLEFLUID_EQUATIONS_LOCAL CohortCache
+{
+    struct Key
+    {
+        std::uint64_t fingerprint;
+        std::size_t segment;
+        std::uint64_t mean, width;
+        bool operator==(const Key&) const = default;
+    };
+    struct Entry
+    {
+        Key key;
+        std::vector<Measure> nodes;
+    };
+    std::vector<Entry> entries;
+    std::vector<std::size_t> order, links;
+    std::vector<CohortAtom> scratch;
+};
+
+struct SIMPLEFLUID_EQUATIONS_LOCAL TrialMeasure
+{
+    const WindowMeasure* start = nullptr;
+    WindowMeasure* end = nullptr;
+    CohortCache* cache = nullptr;
+    bool fixed_law = false;
+};
+
+struct SIMPLEFLUID_EQUATIONS_LOCAL BaseClosure
+{
+    const WindowMeasure* owner;
+    EqmomFamilyInversion inversion;
+    EqmomQuadratureRule rule;
+    FilmRules rules{};
+};
+
 struct SIMPLEFLUID_EQUATIONS_LOCAL ClosureStorage
 {
     ClosureProof proof;
     EqmomExpandedMoments moments;
     EqmomQuadratureRule rule;
     FilmRules film_rules{};
+    std::optional<BaseClosure> base{};
 
     [[nodiscard]] ClosureView view() const;
 };
@@ -181,6 +238,10 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL SourceWork
     CompactStepReceipts* compact;
     EqmomSubstepReplayRecord record;
     std::vector<double> material_packet;
+    TrialMeasure measure{};
+    const BaseClosure* base = nullptr;
+    std::size_t base_points = 0;
+    bool reduced = false;
 
     SourceWork(const EqmomPopulationSchema& s, const EqmomEventBatch& b, const EqmomSourceControls& c, const Frozen& f,
         bool replay, CompactStepReceipts* receipts, const std::optional<EqmomQuadratureRule>& thermal_anchor);
@@ -214,7 +275,14 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL TrialStorage
     eqmom_source_detail::NativeMaterialStep* material = nullptr;
     eqmom_source_detail::PositiveRulePolicy routed_policy = eqmom_source_detail::PositiveRulePolicy::KernelAdapted;
     eqmom_source_detail::PanelStatistics* panel_stats = nullptr;
+    TrialMeasure measure{};
 };
+
+SIMPLEFLUID_EQUATIONS_LOCAL bool cohort_stage(
+    const EqmomPopulationSchema& schema, const EqmomEventBatch& batch, bool occupied);
+SIMPLEFLUID_EQUATIONS_LOCAL void emit_cohort(
+    SourceWork& work, std::size_t r, const EqmomPrimaryComponent& component, const RawMoments& exact, double target);
+SIMPLEFLUID_EQUATIONS_LOCAL void coalesce_cohorts(WindowMeasure& measure, CohortCache& cache);
 
 SIMPLEFLUID_EQUATIONS_LOCAL void require(bool condition, EqmomEventStatus status, const char* message);
 SIMPLEFLUID_EQUATIONS_LOCAL bool nonnegative(double value);
@@ -241,7 +309,8 @@ SIMPLEFLUID_EQUATIONS_LOCAL bool has_coalescence(const EqmomCoalescenceLaw& law)
 SIMPLEFLUID_EQUATIONS_LOCAL void certify_support(const SourceWork& work);
 SIMPLEFLUID_EQUATIONS_LOCAL void integrate_donors(SourceWork& work);
 SIMPLEFLUID_EQUATIONS_LOCAL void integrate_pairs(SourceWork& work);
-SIMPLEFLUID_EQUATIONS_LOCAL double maximum_birth_debit(const SourceWork& work, double molar_mass);
+SIMPLEFLUID_EQUATIONS_LOCAL double maximum_birth_debit(
+    const EqmomPopulationSchema& schema, const EqmomEventBatch& batch, double molar_mass);
 SIMPLEFLUID_EQUATIONS_LOCAL std::optional<EqmomPrimaryComponent> births(SourceWork& work, bool handoff);
 SIMPLEFLUID_EQUATIONS_LOCAL void film(SourceWork& work, const CellSpeciesState& initial, FilmCoefficientReuse* reuse);
 

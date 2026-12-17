@@ -26,7 +26,8 @@ struct EqmomPreviewTask
     std::shared_ptr<const MixtureThermodynamics> liquid, ReactionEnvironment environment,
     double viscosity, EqmomEvents events);
 
-[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL EqmomPreviewResult evaluate_eqmom_preview(EqmomPreviewTask& task);
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL EqmomPreviewResult evaluate_eqmom_preview(
+    EqmomPreviewTask& task, std::optional<std::size_t> owned = {});
 
 [[nodiscard]] inline bool active_eqmom_source(double number, const EqmomEventBatch& batch)
 {

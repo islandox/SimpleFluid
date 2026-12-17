@@ -596,6 +596,32 @@ EqmomPopulationAdvance advance_trial(const EqmomPopulationSchema& schema, const 
         work.panel_stats = trial.panel_stats;
         if (storage)
             work.predecessor_rules = &storage->film_rules;
+        // Only the aggregate proof owns inventories and the thermal anchor.
+        // A shared base belongs to one immutable full/first-half predecessor.
+        std::optional<BaseClosure> local_base;
+        WindowMeasure candidate;
+        const auto& measure = trial.measure;
+        const bool occupied = measure.start && !measure.start->atoms.empty();
+        if (measure.end && cohort_stage(schema, batch, occupied))
+        {
+            require(measure.cache && measure.end != measure.start, InvalidInput, "Invalid EQMOM window workspace.");
+            work.measure = {measure.start, &candidate, measure.cache, measure.fixed_law};
+            candidate.base.moments.resize(schema.total_moment_width());
+            if (occupied)
+            {
+                auto& base = storage ? storage->base : local_base;
+                if (!base || base->owner != measure.start)
+                {
+                    const auto& moments = measure.start->base;
+                    auto inversion = invert_eqmom_moments(schema, moments);
+                    require(inversion.valid(), UnrepresentableEndpoint, "Invalid EQMOM base closure.");
+                    auto rule = build_eqmom_quadrature(schema, moments, inversion);
+                    base.emplace(measure.start, std::move(inversion), std::move(rule));
+                }
+                work.base = &*base;
+                work.predecessor_rules = &base->rules;
+            }
+        }
         certify_support(work);
         if (batch.film)
             film(work, species, trial.film_reuse);
@@ -606,6 +632,18 @@ EqmomPopulationAdvance advance_trial(const EqmomPopulationSchema& schema, const 
         }
         const auto newborn = births(work, trial.successor != nullptr);
         auto result = finish(work, species, population, beta_reduction, reduce_resolved, trial.successor, newborn);
+        if (result.accepted() && measure.end)
+        {
+            const bool noop = occupied && !batch.film && !batch.growth && !batch.breakup && !batch.disappearance &&
+                              !has_coalescence(batch.coalescence) && batch.birth_atoms.empty() &&
+                              batch.birth_kernels.empty();
+            if (noop && !work.reduced)
+                *measure.end = *measure.start;
+            else if (work.reduced || (work.measure.end && candidate.atoms.empty()) || (occupied && !work.measure.end))
+                *measure.end = {result.endpoint->moments, {}};
+            else
+                *measure.end = std::move(candidate);
+        }
         if (result.accepted() && trial.material)
             *trial.material = material_step(work);
         result.attempted_steps = 1;

@@ -47,6 +47,29 @@ Check the [source step comparison](../architecture/qbmm_transport_and_coupling.m
 - At 2% relative tolerance, retain the refined cubic Beta1 $Z$ for a synthetic receiver matching Run 33 cell 24516 with count and mass shares near $1.1\times10^{-14}$ and $1.4\times10^{-12}$. Require rejection when either share alone reaches $2\times10^{-8}$.
 - At relative tolerance $10^{-10}$, reclassify a $10^{-14}$ count share as active. When a trace channel has a larger relative discrepancy than a failing active channel, require the diagnostic to identify the active channel.
 
+### Source-window cohorts and the planar ALE gas gate
+
+- Keep the mixed Run 29 stepper as a regression control. Exercise the
+  separated entry independently on the same vacuum interval. Check exact
+  attempt counts, accepted halves, schedule replay, paired material expansions
+  and compact receipt order.
+- For cell 8273 compare 32, 64, 128 and 256 uniform stages inside one window.
+  Set `SIMPLEFLUID_EQMOM_FINE_SWEEP=1` for the finer sequence through 2,048.
+  Check decreasing final receiver count and forward kg defects, at most 2%
+  change on the final doubling for all tracked channels, and normalized
+  hydrogen and count drift within $4096\epsilon$. The fitted Step 14 pair
+  exercises the terminal leaf size with no further halving. Neither local
+  step acceptance nor agreement between temporal grids establishes the
+  physical accuracy of repeatedly refitting incoming survivors.
+- Exercise overlapping births with a positive band beyond the last Gaussian
+  node, both directions of a join, terminal outlets and capillary replay.
+  Force both comparison and trial exhaustion, leaving caller outputs intact.
+- Test the [bounded gas comparison](../architecture/reacting_species_surface.md)
+  immediately below, at and above the count scale. Require an active remote
+  shape, stock or total count to block convergence. Check exact restoration
+  and deterministic retry with prepared and ordinary callbacks, worker lanes
+  and empty owners.
+
 ### Native cubic Beta1 first occupation
 
 Use the three finite cuts at 2, 10 and 50 micrometres and a ShiftedGamma2 tail. Compute each overlap start at local $x=0.75$ from the preceding shifted lower root. Use relative tolerance 0.02, zero absolute tolerance and a limit of 12 halvings. To test trace acceptance at the refinement limit, allow zero further halvings.
