@@ -37,9 +37,10 @@ struct MeasureNode
     EqmomKernelKind kernel, const EqmomPrimaryComponent& component, double local);
 
 /** Positive rule checked through order four against the restricted measure.
- * Failed subdivision or numerical certification can give an empty rule when
- * any restricted order is below the normal range and every moment-weighted
- * tail probability is bounded by 2^-200 for a normal parent count.
+ * Count underflow, an unresolved subnormal narrow restriction, or failed
+ * numerical certification can give an empty rule only for a normal parent
+ * count with a below-normal restricted order and every moment-weighted tail
+ * probability bounded by 2^-200.
  */
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> positive_rule(EqmomKernelKind kernel,
     const EqmomPrimaryComponent& component, double lo, double hi,

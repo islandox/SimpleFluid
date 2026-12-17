@@ -344,7 +344,17 @@ bool converged(const Moments& got, const Moments& expected, const Moments& refer
     return true;
 }
 
-double interval_probability(const Kernel& kernel, double lo, double hi)
+bool below_normal(double order)
+{
+    return order < std::numeric_limits<double>::min();
+}
+
+struct SubnormalRestrictionFailure : std::invalid_argument
+{
+    using std::invalid_argument::invalid_argument;
+};
+
+double interval_probability(const Kernel& kernel, double lo, double hi, double scale)
 {
     const double lower_hi = kernel.tail(hi, false);
     const double upper_lo = kernel.tail(lo, true);
@@ -366,7 +376,14 @@ double interval_probability(const Kernel& kernel, double lo, double hi)
         const double right = evaluate_panel(panel, end / 2, end, 1, nullptr)[0];
         const double split = left + right;
         if (std::abs(whole - split) > 1e-11 * split)
-            throw std::invalid_argument("Unresolved EQMOM narrow restriction.");
+        {
+            // Neither failed estimate certifies the extensive order. Use
+            // the enclosing probability before subtracting the two tails.
+            constexpr auto message = "Unresolved EQMOM narrow restriction.";
+            if (below_normal(whole) && below_normal(split) && below_normal(scale * leading))
+                throw SubnormalRestrictionFailure(message);
+            throw std::invalid_argument(message);
+        }
         integral += split;
     });
     return integral.value();
@@ -515,7 +532,7 @@ std::array<double, 5> eqmom_restricted_moments(
         double scale = component.weight;
         for (std::size_t k = 0; k < answer.size(); ++k)
         {
-            const double probability = interval_probability(kernel, lo, hi);
+            const double probability = interval_probability(kernel, lo, hi, scale);
             const double index = static_cast<double>(k);
             if (!(probability >= 0 && probability <= 1))
                 throw std::invalid_argument("Invalid EQMOM restricted probability.");
@@ -571,15 +588,9 @@ double density(EqmomKernelKind kind, const EqmomPrimaryComponent& component, dou
 
 namespace
 {
-bool below_normal(double order)
+bool negligible_tail(Kernel kernel, const EqmomPrimaryComponent& component, double lo, double hi)
 {
-    return order < std::numeric_limits<double>::min();
-}
-
-bool negligible_subnormal_tail(
-    Kernel kernel, const EqmomPrimaryComponent& component, const Moments& restricted, double lo, double hi)
-{
-    if (below_normal(component.weight) || !std::ranges::any_of(restricted, below_normal))
+    if (below_normal(component.weight))
         return false;
 
     // The fraction of each parent moment in the panel is a probability under
@@ -591,7 +602,7 @@ bool negligible_subnormal_tail(
     // its value contributes less than 2^-147 of one ulp.
     constexpr double negligible_fraction = 0x1p-200;
     const double shape = kernel.a;
-    for (std::size_t order = 0; order < restricted.size(); ++order)
+    for (std::size_t order = 0; order < std::tuple_size_v<Moments>; ++order)
     {
         kernel.a = shape + static_cast<double>(order);
         const double bound = std::min(kernel.tail(hi, false), kernel.tail(lo, true));
@@ -601,25 +612,32 @@ bool negligible_subnormal_tail(
     return true;
 }
 
+bool negligible_subnormal_tail(
+    Kernel kernel, const EqmomPrimaryComponent& component, const Moments& restricted, double lo, double hi)
+{
+    return std::ranges::any_of(restricted, below_normal) && negligible_tail(kernel, component, lo, hi);
+}
+
 std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component,
     double lo, double hi, const EqmomSegmentCoordinate& coordinate, unsigned refinement, bool cluster_upper,
     PositiveRuleCache* cache, bool mapped_at_lower = false, bool mapped_at_upper = false)
 {
-    auto reference = eqmom_restricted_moments(kind, component, lo, hi);
-    if (!(reference[0] > 0))
-    {
-        if (std::ranges::any_of(reference, [](double moment) { return moment > 0; }))
-            throw std::invalid_argument("EQMOM restricted count underflowed while higher moments remain positive.");
-        return {};
-    }
-    if (component.width == 0)
-        return {{component.local_mean, component.weight}};
-    if (refinement > 8)
-        throw std::invalid_argument("EQMOM measure quadrature refinement exceeds its bound.");
-
     bool negligible = false;
     try
     {
+        auto reference = eqmom_restricted_moments(kind, component, lo, hi);
+        if (!(reference[0] > 0))
+        {
+            if (std::ranges::any_of(reference, [](double moment) { return moment > 0; }) &&
+                !negligible_subnormal_tail(kernel_parameters(kind, component), component, reference, lo, hi))
+                throw std::invalid_argument("EQMOM restricted count underflowed while higher moments remain positive.");
+            return {};
+        }
+        if (component.width == 0)
+            return {{component.local_mean, component.weight}};
+        if (refinement > 8)
+            throw std::invalid_argument("EQMOM measure quadrature refinement exceeds its bound.");
+
         const auto kernel = kernel_parameters(kind, component);
         negligible = negligible_subnormal_tail(kernel, component, reference, lo, hi);
         // Recover even orders that rounded to zero by recomputing the
@@ -780,6 +798,12 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
             throw PanelRuleFailure("EQMOM positive rule failed its moment-matched certificate.");
         std::ranges::sort(nodes, {}, &MeasureNode::local);
         return nodes;
+    }
+    catch (const SubnormalRestrictionFailure&)
+    {
+        if (negligible_tail(kernel_parameters(kind, component), component, lo, hi))
+            return {};
+        throw;
     }
     catch (const PanelRuleFailure&)
     {

@@ -2391,6 +2391,65 @@ TEST(EqmomEndpointQuadratureTest, GammaFourthOrderAloneCanPreventTailOmission)
     }
 }
 
+TEST(EqmomEndpointQuadratureTest, Run24Step9Cell24408PreservesParentWhenRestrictedCountUnderflows)
+{
+    const auto schema =
+        eqmom_test::with_coordinates(make_family({1.8667888253607224e-22, 4.7804686164174462e-18}, {1}, {}, 4),
+            std::array{EqmomCoordinateKind::CubeRootPhysicalMass},
+            EqmomClosureVersions{
+                .inversion = EqmomInversionVersion::StrictCentered, .packing = EqmomPackingVersion::NativeCubicBeta1});
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 0};
+    constexpr auto beta = EqmomKernelKind::Beta;
+    constexpr EqmomPrimaryComponent component{1139688182.6769905, .035963126085355936, 0., .014558822612985555};
+    constexpr double lo = .99998194150429565, hi = .99998222366829104;
+    const auto restricted = eqmom_restricted_moments(beta, component, lo, hi);
+    ASSERT_EQ(restricted[0], 0.);
+    ASSERT_EQ(restricted[1], 0.);
+    for (std::size_t k = 2; k < restricted.size(); ++k)
+        ASSERT_GT(restricted[k], 0.);
+    const auto parent = eqmom_restricted_moments(beta, component, 0., 1.);
+    EXPECT_EQ(eqmom_restricted_moments(beta, component, 0., lo), parent);
+    for (std::size_t k = 0; k < parent.size(); ++k)
+        EXPECT_EQ(parent[k] + restricted[k], parent[k]);
+    check_endpoint_panel(schema, 0, component, 0., 1.);
+    EXPECT_TRUE(eqmom_source_detail::positive_rule(beta, component, lo, hi, coordinate).empty());
+    eqmom_source_detail::PositiveRuleCache cache{lo, hi, {}};
+    EXPECT_TRUE(eqmom_source_detail::cached_positive_rule(beta, component, lo, hi, coordinate, cache).empty());
+    EXPECT_TRUE(cache.panels.empty());
+}
+
+TEST(EqmomEndpointQuadratureTest, NarrowRestrictionNeedsSubnormalExtensiveOrderAndNegligibleTails)
+{
+    const auto schema = eqmom_test::annular_source_schema();
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate beta{schema, 0}, gamma{schema, 1};
+    // For a uniform Beta the enclosing order-k fraction is hi^(k+1).
+    // The count is normal but even the enclosing fourth moment is subnormal.
+    constexpr EqmomPrimaryComponent uniform{1., .5, 0., .5};
+    constexpr double lo = 0x1p-208, hi = lo + 0x1p-218;
+    constexpr auto bounded = EqmomKernelKind::Beta;
+    EXPECT_THROW((void) eqmom_restricted_moments(bounded, uniform, lo, hi), std::invalid_argument);
+    EXPECT_TRUE(eqmom_source_detail::positive_rule(bounded, uniform, lo, hi, beta).empty());
+    // Keep the enclosing fourth order subnormal while the count bound fails.
+    constexpr EqmomPrimaryComponent dilute{0x1p-40, .5, 0., .5};
+    constexpr double significant = 0x1p-199;
+    EXPECT_THROW((void) eqmom_source_detail::positive_rule(bounded, dilute, significant, significant + 0x1p-244, beta),
+        std::invalid_argument);
+
+    // The same unresolved probability can represent a normal extensive count.
+    constexpr auto kind = EqmomKernelKind::ShiftedGamma;
+    constexpr EqmomPrimaryComponent exponential{1., 1., 0., 1.};
+    constexpr double start = 720., end = start + 0x1p-10;
+    const double count = std::exp(-start) * -std::expm1(start - end);
+    ASSERT_EQ(std::fpclassify(count), FP_SUBNORMAL);
+    ASSERT_TRUE(std::isnormal(0x1p100 * count));
+    EXPECT_THROW((void) eqmom_restricted_moments(kind, exponential, start, end), std::invalid_argument);
+    EXPECT_TRUE(eqmom_source_detail::positive_rule(kind, exponential, start, end, gamma).empty());
+    EXPECT_THROW((void) eqmom_source_detail::positive_rule(kind, {0x1p100, 1., 0., 1.}, start, end, gamma),
+        std::invalid_argument);
+    EXPECT_THROW((void) eqmom_source_detail::positive_rule(kind, {0x1p-1023, 1., 0., 1.}, start, end, gamma),
+        std::invalid_argument);
+}
+
 TEST(EqmomEndpointQuadratureTest, TailOmissionPreservesCountAndPhysicalSupportRejections)
 {
     const auto schema = eqmom_test::annular_source_schema();
@@ -2401,8 +2460,15 @@ TEST(EqmomEndpointQuadratureTest, TailOmissionPreservesCountAndPhysicalSupportRe
     const auto tail = eqmom_restricted_moments(gamma, exponential, 746., inf);
     ASSERT_EQ(tail[0], 0.);
     ASSERT_GT(tail[4], 0.);
+    EXPECT_TRUE(eqmom_source_detail::positive_rule(gamma, exponential, 746., inf, coordinate).empty());
+
+    // At 153 only the fourth-order exponential tail exceeds the omission bound.
+    constexpr EqmomPrimaryComponent dilute{0x1p-860, 1., 0., 1.};
+    const auto significant = eqmom_restricted_moments(gamma, dilute, 153., inf);
+    ASSERT_EQ(significant[0], 0.);
+    ASSERT_GT(significant[4], 24 * dilute.weight * 0x1p-200);
     EXPECT_THROW(
-        (void) eqmom_source_detail::positive_rule(gamma, exponential, 746., inf, coordinate), std::invalid_argument);
+        (void) eqmom_source_detail::positive_rule(gamma, dilute, 153., inf, coordinate), std::invalid_argument);
 
     // For Beta(a,1) with a at the bottom of the lattice, 1 - .75^a
     // rounds to zero before multiplication by the count. M1 survives.
