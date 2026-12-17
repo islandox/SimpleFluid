@@ -479,6 +479,114 @@ TEST(EqmomOverlapTest, NativeMovingDonorPreservesAndFeedsSubUlpReceiver)
     }
 }
 
+TEST(EqmomOverlapTest, NativeTraceFirstOccupationPublishesBothRefinedReceipts)
+{
+    const auto schema = eqmom_test::run22_schema();
+    constexpr double number = 1e10, dissolved = 1e-5;
+    constexpr double p = .045, sigma = .0022053;
+    constexpr double m2 = p * (p + sigma) / (1 + sigma), m3 = m2 * (p + 2 * sigma) / (1 + 2 * sigma);
+    const double b = std::cbrt(schema.segments()[0].lower_mass_kg);
+    const double a = std::cbrt(schema.segments()[0].upper_mass_kg) - b;
+    eqmom_test::NativeOverlapInput input(schema);
+    auto donor = input.moments.segment(schema, 0);
+    donor[0] = number;
+    donor[1] = number * p;
+    donor[2] = number * (3 * b * m2 + a * m3) / (3 * b + a);
+    input.pack(dissolved);
+    ASSERT_EQ(input.moments.segment(schema, 1).front(), 0.);
+
+    // A smooth, saturating growth law reproduces the Run 23 count and kg scales.
+    // The refit after the first half broadens the tail exposed to the second half.
+    constexpr double molar_mass = eqmom_test::hydrogen_kg_per_mol;
+    constexpr double growth_rate = .045 / (dissolved * molar_mass), saturation_kg = 5e-20;
+    EqmomEventBatch events;
+    events.family_fingerprint = schema.fingerprint();
+    events.duration_s = 1.;
+    events.film = EqmomImplicitFilm{film_species, 1., [](const EqmomSecondaryPoint& point, std::uint32_t)
+        {
+            const double mass = point.physical_mass_kg;
+            return EqmomFilmValues{growth_rate * mass / (1 + mass / saturation_kg), 1., 0.};
+        }};
+    const EqmomSubstepControls controls{.relative_tolerance = .02, .absolute_moment_tolerance = 0., .max_halvings = 0};
+
+    const auto full = advance_eqmom_population(schema, input.species, input.population, events, controls.source);
+    ASSERT_TRUE(full.accepted()) << full.diagnostic;
+    auto half = events;
+    half.duration_s = .5;
+    const auto first = advance_eqmom_population(schema, input.species, input.population, half, controls.source);
+    ASSERT_TRUE(first.accepted()) << first.diagnostic;
+    half.start_time_s = .5;
+    const auto second =
+        advance_eqmom_population(schema, first.endpoint->species, first.endpoint->population, half, controls.source);
+    ASSERT_TRUE(second.accepted()) << second.diagnostic;
+
+    const auto& left = first.crossings.at(0);
+    const auto& right = second.crossings.at(0);
+    const double forward = left.forward_count + right.forward_count;
+    const double forward_kg = left.left_incidence.at(0) + right.left_incidence.at(0);
+    EXPECT_NEAR(forward / 1.54e-224, 1., .01);
+    EXPECT_NEAR(forward_kg / 3.23e-242, 1., .01);
+    EXPECT_NEAR(full.crossings.at(0).forward_count / forward, .52, .01);
+    EXPECT_NEAR(full.crossings.at(0).left_incidence.at(0) / forward_kg, .52, .01);
+
+    const auto gas_moles = [&](const CellSpeciesState& stock)
+    { return stock.amount(schema.catalog(), film_species, SpeciesPhase::Dispersed, schema.population()); };
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate receiver{schema, 1};
+    constexpr double trace_fraction = 1e-12;
+    for (const auto* trial : {&full, &second})
+    {
+        const auto& endpoint = *trial->endpoint;
+        const auto block = endpoint.moments.segment(schema, 1);
+        for (const double moment : block)
+            EXPECT_GT(moment, 0.);
+        EXPECT_LT(block.front() / endpoint.population.number, trace_fraction);
+        EXPECT_LT(receiver.native_segment_mass_kg(block) / (gas_moles(endpoint.species) * molar_mass), trace_fraction);
+    }
+
+    const auto result = advance_eqmom_population_substepped(schema, input.species, input.population, events, controls);
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    EXPECT_EQ(result.attempted_steps, 3u);
+    EXPECT_EQ(result.refinements, 0u);
+    EXPECT_EQ(result.crossing_refinements, 0u);
+    ASSERT_EQ(result.replay.size(), 2u);
+    for (std::size_t i = 0; i < result.replay.size(); ++i)
+    {
+        const auto& record = *result.replay[i];
+        const auto& expected = i == 0 ? left : right;
+        const auto& actual = record.crossings.at(0);
+        EXPECT_EQ(record.start_time_s, .5 * i);
+        EXPECT_EQ(record.duration_s, .5);
+        EXPECT_EQ(actual.forward_count, expected.forward_count);
+        EXPECT_EQ(actual.left_incidence, expected.left_incidence);
+    }
+    EXPECT_EQ(result.replay[1]->predecessor_moments.moments, result.replay[0]->successor_moments.moments);
+    EXPECT_EQ(result.endpoint->moments.moments, second.endpoint->moments.moments);
+    const auto received = result.endpoint->moments.segment(schema, 1);
+    EXPECT_NEAR(received.front() / forward, 1., 64 * std::numeric_limits<double>::epsilon());
+    EXPECT_NEAR(full.endpoint->moments.segment(schema, 1).front() / received.front(), .52, .01);
+    EXPECT_EQ(result.crossings.at(0).forward_count, forward);
+    EXPECT_EQ(result.crossings.at(0).left_incidence.at(0), forward_kg);
+    for (const auto& join : result.crossings)
+    {
+        EXPECT_EQ(join.backward_count, 0.);
+        EXPECT_EQ(join.right_incidence.at(0), 0.);
+        if (join.right_segment != 1)
+        {
+            EXPECT_EQ(join.forward_count, 0.);
+            EXPECT_EQ(join.left_incidence.at(0), 0.);
+        }
+    }
+
+    EXPECT_EQ(result.endpoint->population.number, number);
+    const auto& final = result.endpoint->species;
+    const double gas = gas_moles(final), original_gas = gas_moles(input.species);
+    EXPECT_GT(gas, original_gas);
+    EXPECT_EQ(gas, gas_moles(second.endpoint->species));
+    const double final_dissolved = final.amount(schema.catalog(), film_species, SpeciesPhase::Dissolved);
+    EXPECT_LT(final_dissolved, dissolved);
+    EXPECT_NEAR((gas + final_dissolved) / (original_gas + dissolved), 1., 64 * std::numeric_limits<double>::epsilon());
+}
+
 TEST(EqmomOverlapTest, NativeBackwardSubdivisionsPreserveHermiteSurvivalAtEveryJoin)
 {
     const auto schema = eqmom_test::native_overlap_schema();

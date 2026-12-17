@@ -14,16 +14,17 @@
 
 namespace SimpleFluid::Reacting::eqmom_test
 {
+struct NativeOverlapGas
+{
+    enum class Role
+    {
+        DispersedGas
+    } role = Role::DispersedGas;
+    std::string_view identity = "bubbles";
+};
+
 inline EqmomPopulationSchema native_overlap_schema()
 {
-    struct Gas
-    {
-        enum class Role
-        {
-            DispersedGas
-        } role = Role::DispersedGas;
-        std::string_view identity = "bubbles";
-    };
     const auto base = r196_source_schema();
     const auto catalog = std::make_shared<const SpeciesCatalog>(base.catalog());
     const double minimum = base.segments()[0].lower_mass_kg, split = base.segments()[0].upper_mass_kg;
@@ -41,9 +42,31 @@ inline EqmomPopulationSchema native_overlap_schema()
         lower = upper;
     }
     specs.push_back(base.segments()[1]);
-    return {catalog, catalog->fingerprint(), base.population(), Gas{}, base.mass_scale_kg(), {{7, 1.}},
+    return {catalog, catalog->fingerprint(), base.population(), NativeOverlapGas{}, base.mass_scale_kg(), {{7, 1.}},
         make_eqmom_overlapping_segments(specs, fractions), base.lower_boundary_policy(), base.upper_boundary_policy(),
         {.inversion = EqmomInversionVersion::StrictCentered, .packing = EqmomPackingVersion::NativeCubicBeta1}};
+}
+
+inline EqmomPopulationSchema run22_schema()
+{
+    const auto base = native_overlap_schema();
+    std::vector<EqmomSegmentSpec> specs(base.segments().begin(), base.segments().end());
+    // Reconstruct the first cut at twice the captured panel's lower
+    // coordinate. Preserve the exact 10 micrometre donor and use the
+    // fixture's 50 micrometre cut for the unoccupied upper segments.
+    specs[0].lower_mass_kg = 1.871111878787162e-22;
+    specs[0].upper_mass_kg = 4.780343519251241e-18;
+    specs[1].lower_mass_kg = 2.0859589031446275e-18;
+    specs[1].upper_mass_kg = 3.9345219113900975e-16;
+    for (std::size_t r : {2u, 3u})
+    {
+        const auto& left = specs[r - 1];
+        const double root = std::lerp(std::cbrt(left.lower_mass_kg), std::cbrt(left.upper_mass_kg), .75);
+        specs[r].lower_mass_kg = root * root * root;
+    }
+    return {std::make_shared<const SpeciesCatalog>(base.catalog()), base.catalog_fingerprint(), base.population(),
+        NativeOverlapGas{}, base.mass_scale_kg(), {{7, 1.}}, std::move(specs), base.lower_boundary_policy(),
+        base.upper_boundary_policy(), base.closure_versions()};
 }
 
 constexpr double hydrogen_kg_per_mol = .002;
