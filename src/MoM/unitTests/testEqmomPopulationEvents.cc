@@ -7376,6 +7376,73 @@ struct Run29Cell24048
     }
 };
 
+TEST(EqmomEndpointQuadratureTest, Run37Step19FractionalBetaFilmPanels)
+{
+    const auto schema = Run29Cell24048::make_schema();
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate{schema, 1};
+    struct Panel
+    {
+        unsigned cell;
+        EqmomPrimaryComponent donor;
+        double lo, hi;
+        std::array<double, 5> exact;
+    };
+    // Independent 80-digit positive hypergeometric series for both
+    // complementary tails, using the captured binary64 kernel parameters.
+    constexpr std::array panels{Panel{19456, {9.094745643984357, .027673453194766714, 0., .00070281590141175836},
+                                    .40862408538922651, .4192920333173763,
+                                    {7.882785795133645919e-255, 3.224603437749821133e-255, 1.319086916958477161e-255,
+                                        5.395988646579484946e-256, 2.207339610265475512e-256}},
+        Panel{19422, {9.0949471852523587, .027673465895498638, 0., .00070281898393644807}, .40862408538921274,
+            .4192920333173622,
+            {7.903579955577529640e-255, 3.233109700034821011e-255, 1.322566575779037167e-255, 5.410222912442819550e-256,
+                2.213162438774254934e-256}},
+        Panel{19405, {9.0959399900746085, .027673810844536149, 0., .00070285531603580338}, .40862408538921152,
+            .41929203331736087,
+            {8.158847374251207321e-255, 3.337531883166676172e-255, 1.365282584379813220e-255, 5.584961603304750736e-256,
+                2.284643008763509115e-256}}};
+    for (const auto& [cell, donor, lo, hi, exact] : panels)
+    {
+        SCOPED_TRACE(cell);
+        const auto reference = eqmom_restricted_moments(EqmomKernelKind::Beta, donor, lo, hi);
+        near_source(reference, exact, 1e-12);
+        double peak = 0.;
+        for (std::size_t k = 0; k < reference.size(); ++k)
+            peak = std::max(peak, std::abs(reference[k] - exact[k]) / exact[k]);
+        RecordProperty("cell_" + std::to_string(cell) + "_peak_error", testing::PrintToString(peak));
+        for (const auto policy : rule_policies)
+        {
+            SCOPED_TRACE(static_cast<int>(policy));
+            const auto rule =
+                eqmom_source_detail::positive_rule(EqmomKernelKind::Beta, donor, lo, hi, coordinate, 0, false, policy);
+            ASSERT_FALSE(rule.empty());
+            std::array<Sum, 5> raw;
+            Sum mass;
+            for (const auto& node : rule)
+            {
+                EXPECT_GT(node.local, lo);
+                EXPECT_LT(node.local, hi);
+                EXPECT_GT(node.weight, 0.);
+                double term = node.weight;
+                for (auto& order : raw)
+                {
+                    order += term;
+                    term *= node.local;
+                }
+                mass += node.weight * node.mass_kg;
+            }
+            for (std::size_t k = 0; k < raw.size(); ++k)
+            {
+                SCOPED_TRACE(k);
+                near_source(raw[k].value(), exact[k], 1e-12);
+                near_source(raw[k].value(), reference[k], 3.2e-11);
+            }
+            near_source(
+                mass.value(), coordinate.segment_mass_kg(reference), 16 * std::numeric_limits<double>::epsilon());
+        }
+    }
+}
+
 TEST(EqmomEndpointQuadratureTest, Run36Step15Cell24600NarrowBetaTail)
 {
     namespace Source = eqmom_source_detail;
@@ -10173,6 +10240,157 @@ TEST(EqmomOverlapTest, Run36Step15Cell24600AcceptsCapturedTerminalLeaf)
     RecordProperty("leaf_count", testing::PrintToString(result.endpoint->population.number));
     RecordProperty("leaf_dissolved", testing::PrintToString(Run29::dissolved(schema, result.endpoint->species)));
     RecordProperty("leaf_dispersed", testing::PrintToString(Run29::dispersed(schema, result.endpoint->species)));
+}
+} // namespace
+} // namespace SimpleFluid::Reacting::phase22_probes
+
+namespace SimpleFluid::Reacting::phase22_probes
+{
+namespace
+{
+struct Run37TerminalLeaf
+{
+    EqmomExpandedMoments aggregate;
+    double dissolved, dispersed, liquid_volume, equilibrium;
+    double temperature, tension, diffusivity, density, birth_mass;
+};
+
+void check_run37_terminal_leaf(const Run37TerminalLeaf& capture)
+{
+    const auto schema = Run29::make_schema();
+    ASSERT_EQ(schema.fingerprint(), 17337481015724464536ULL);
+
+    // Driver Step 19 has receipt revision 18. All three leaf_v1 witnesses have
+    // identical base and aggregate blocks and no incoming newborn cohort.
+    constexpr std::uint64_t step = 18, full_trial = 68;
+    constexpr double start = .023278124999999997, midpoint = .023278137207031247;
+    constexpr double duration = 2.4414062500810463e-08, end = start + duration;
+    const auto initial = Run29::stocks(schema, capture.dissolved, capture.dispersed);
+    const auto& gas = initial.dispersedPopulations.front().amounts;
+    const double count = family_number(schema, capture.aggregate);
+    const EqmomPopulationState state{count, eqmom_pack_moments(schema, count, gas, capture.aggregate)};
+    ASSERT_EQ(eqmom_unpack_moments(schema, count, gas, state.shape), capture.aggregate);
+    const auto inversion = invert_eqmom_moments(schema, capture.aggregate);
+    ASSERT_TRUE(inversion.valid());
+    for (std::size_t segment = 0; segment < 3; ++segment)
+        EXPECT_EQ(inversion.segments[segment].status, EqmomInversionStatus::OneKernel);
+    EXPECT_EQ(inversion.segments.back().status, EqmomInversionStatus::Empty);
+
+    // Recover T from each captured C* using the host nucleation and surface
+    // tension correlations at 101325 Pa. Evaluate Winter2022 diffusivity and
+    // the host liquid EOS at that T. The capture lacks per-cell power and bulk
+    // volume, so use nominal power density and the captured liquid volume for
+    // the candidate birth rate. Complete gas return would still leave the liquid undersaturated.
+    ASSERT_LT(total_hydrogen(schema, initial), capture.equilibrium * capture.liquid_volume);
+    const double birth_rate = 5.6576e9 * 1.5e-7 * capture.liquid_volume * Run29::molar_mass / capture.birth_mass;
+    const auto build_events = [&](const CellSpeciesState& stocks, double t, double h)
+    {
+        auto events = batch(schema, h);
+        events.step_id = step;
+        events.substep_id = full_trial;
+        events.start_time_s = t;
+        events.bulk_volume_m3 = capture.liquid_volume;
+        events.lower_outlet = EqmomPhaseExchange::Dissolved;
+        // Freeze the uncaptured non-H2 liquid mass. Refresh volume for the
+        // dissolved H2 change at fixed T and pressure.
+        const double delta = Run29::dissolved(schema, stocks) - capture.dissolved;
+        events.film = EqmomImplicitFilm{Run29::hydrogen,
+            std::fma(delta, Run29::molar_mass / capture.density, capture.liquid_volume),
+            Source::FrozenMassFilmLaw(
+                captured_film, capture.temperature, capture.tension, capture.diffusivity, capture.density)};
+        events.birth_equilibrium_mol_per_m3 = capture.equilibrium;
+        events.birth_kernels.push_back(make_eqmom_beta_birth_for_mean_mass(
+            schema, birth_rate, capture.birth_mass, relative_birth, EqmomPhaseExchange::Dissolved));
+        return events;
+    };
+    std::vector<std::array<double, 6>> stages;
+    const auto refresh = [&](const CellSpeciesState& stocks, double t, double h)
+    {
+        auto events = build_events(stocks, t, h);
+        stages.push_back({t, h, events.film->liquid_volume_m3, events.birth_equilibrium_mol_per_m3.value(),
+            Run29::dissolved(schema, stocks), Run29::dispersed(schema, stocks)});
+        return events;
+    };
+
+    auto controls = Run34Cell8273Fixture::controls();
+    ASSERT_EQ(controls.relative_tolerance, .02);
+    ASSERT_EQ(controls.absolute_moment_tolerance, 0.);
+    ASSERT_EQ(controls.absolute_mass_tolerance_kg, 3.3210781343476932e-27);
+    ASSERT_EQ(controls.source.minimum_overlap_transfer_mass_kg, 1.6605390671738466e-27);
+    // The captured leaf at dyadic node 7296 had already reached depth 12.
+    ASSERT_EQ(controls.max_halvings, 12u);
+    controls.max_halvings = 0;
+    Source::SubstepSchedule schedule;
+    Source::NativeMaterialSteps material;
+    const auto events = build_events(initial, start, duration);
+    const auto result = Source::advance_window_substepped(
+        schema, initial, state, events, controls, refresh, &schedule, nullptr, false, nullptr, &material);
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    EXPECT_EQ(result.attempted_steps, 3u);
+    EXPECT_EQ(result.refinements, 0u);
+    EXPECT_EQ(result.crossing_refinements, 0u);
+    EXPECT_TRUE(schedule.leaves.empty());
+    ASSERT_EQ(stages.size(), 3u);
+    EXPECT_EQ(stages[0], (std::array{start, duration, capture.liquid_volume, capture.equilibrium, capture.dissolved,
+                             capture.dispersed}));
+    EXPECT_EQ(stages[1], (std::array{start, midpoint - start, capture.liquid_volume, capture.equilibrium,
+                             capture.dissolved, capture.dispersed}));
+    EXPECT_EQ(stages[2][0], midpoint);
+    EXPECT_EQ(stages[2][1], end - midpoint);
+    EXPECT_LT(stages[2][4] + stages[2][5], capture.equilibrium * stages[2][2]);
+
+    // Full trial 68 is only used for the comparison. Left trial 69 and the
+    // refreshed right trial 70 publish the accepted chronological replay.
+    ASSERT_EQ(result.replay.size(), 2u);
+    EXPECT_EQ(result.replay.front()->predecessor_moments, capture.aggregate);
+    for (std::size_t i = 0; i < result.replay.size(); ++i)
+    {
+        SCOPED_TRACE(i);
+        const auto& half = result.replay[i];
+        EXPECT_EQ(half->step_id, step);
+        EXPECT_EQ(half->substep_id, full_trial + i + 1);
+        EXPECT_EQ(half->start_time_s, stages[i + 1][0]);
+        EXPECT_EQ(half->duration_s, stages[i + 1][1]);
+        EXPECT_FALSE(half->beta_reduction);
+        EXPECT_FALSE(std::ranges::any_of(
+            half->allocations, [](const auto& allocation) { return allocation.kind == EqmomAllocationKind::Birth; }));
+    }
+    ASSERT_NO_FATAL_FAILURE(check_closed_window(schema, initial, result, material));
+    testing::Test::RecordProperty("leaf_count", testing::PrintToString(result.endpoint->population.number));
+    testing::Test::RecordProperty(
+        "leaf_dissolved", testing::PrintToString(Run29::dissolved(schema, result.endpoint->species)));
+    testing::Test::RecordProperty(
+        "leaf_dispersed", testing::PrintToString(Run29::dispersed(schema, result.endpoint->species)));
+}
+
+TEST(EqmomOverlapTest, Run37Step19Cell19456AcceptsCapturedTerminalLeaf)
+{
+    // Rank 0, owned index 5555.
+    check_run37_terminal_leaf({{{356516.17540622503, 187044.43443652015, 57399.949790788181, 9.094745643984357,
+                                   .25168301789710956, .00289487754918367, 1.6602022579509473e-83,
+                                   1.0299246100698091e-85, 2.4275141753697382e-88, 0., 0., 0., 0., 0.}},
+        .00013058214907723023, 1.3827472109582304e-10, 6.4298605299169618e-06, 21.167634481739849, 331.1911078268656,
+        .07119878349746077, 9.780696037627008e-09, 1513.7540325767236, 2.2713139531124107e-21});
+}
+
+TEST(EqmomOverlapTest, Run37Step19Cell19422AcceptsCapturedTerminalLeaf)
+{
+    // Rank 1, owned index 5123.
+    check_run37_terminal_leaf({{{356515.20102711272, 187043.98630874325, 57399.865503972804, 9.0949471852523587,
+                                   .25168871075244248, .0028949447116603379, 1.6606904105080297e-83,
+                                   1.0302276276190407e-85, 2.4282288811166601e-88, 0., 0., 0., 0., 0.}},
+        .00013058215061201965, 1.382745169530712e-10, 6.4298605295504998e-06, 21.167634455641057, 331.19110809127363,
+        .07119878346458156, 9.780696083369392e-09, 1513.7540324122242, 2.271313954175693e-21});
+}
+
+TEST(EqmomOverlapTest, Run37Step19Cell19405AcceptsCapturedTerminalLeaf)
+{
+    // Rank 2, owned index 4609.
+    check_run37_terminal_leaf({{{356509.69504401344, 187040.97299353968, 57398.895796204313, 9.0959399900746085,
+                                   .25171932273857672, .0028953374241458421, 1.6719476165201503e-83,
+                                   1.0372157812911399e-85, 2.4447121582822017e-88, 0., 0., 0., 0., 0.}},
+        .00013058215071127535, 1.3827218396598385e-10, 6.4298605298967846e-06, 21.167634451383307, 331.191108134409,
+        .07119878345921767, 9.780696090831789e-09, 1513.7540323853877, 2.2713139543491582e-21});
 }
 } // namespace
 } // namespace SimpleFluid::Reacting::phase22_probes

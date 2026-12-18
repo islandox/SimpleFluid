@@ -209,7 +209,16 @@ An overlap film segment with no debit or credit retains its certified predecesso
 
 When a Beta panel has a normal restricted count and any higher order is subnormal or rounded to zero, recompute all five analytic orders in binary count units before integration. This applies even to a panel eligible for omission. Raise the parent count exponent to 512 if it is smaller. The restricted Beta orders are bounded by that count. Use a fresh workspace, restore the extensive node weights and recertify positivity, all five orders and physical kg in the scaled units. A fourth order still rounded to zero cannot certify a normal-count Beta panel.
 
-For each restricted order $k=0,\ldots,4$, increase the first kernel shape by $k$ and use the smaller enclosing one-sided probability as the bound for that order. Evaluate a deep Beta tail below $2^{-850}$ in its lower-tail orientation, reflecting the upper tail and retaining both endpoint distances. For first shape $p>1$ and $p(1-x)>qx$ with second shape $q$, use the continued fraction for $x(1-x)f(x)/I_x(p,q)$ when the density $f(x)$ is nonzero. This avoids underflow in intermediate shape recurrences even when the original CDF returns zero. ShiftedGamma uses the regularized Gamma tails.
+For each restricted order $k=0,\ldots,4$, increase the first kernel shape by
+$k$ and use the smaller enclosing one-sided probability as the bound. Orient
+each Beta tail as $I_u(p,q)$, retaining both $u$ and $v=1-u$ when reflecting.
+For $p>1$, $pv>qu$ and nonzero density, evaluate $uvf(u)/I_u(p,q)$ by
+continued fraction if the direct probability is below $2^{-850}$. Also use
+the fraction below $2^{-700}$ when $p>15$, $1<q<40$ and $qu>0.7$. In this
+range a small-shape recurrence can lose precision in a subnormal prefactor
+even though the resulting probability is normal. The extra guard affects
+only tail evaluation. Narrow differencing and omission retain the
+$2^{-850}$ threshold. ShiftedGamma uses the regularized Gamma tails.
 
 If any nonzero trailing tail leaves a difference at most 1% of the enclosing probability, integrate all five orders together. Use 50% for a normal bound when the Beta tail is deep or the interval width is at most 1% of its lower coordinate. This covers steep panels where separate CDF errors can distort the conditional mean. At each node, multiply the base density weight successively by $x E[X^k]/E[X^{k+1}]$ using full-support moments. Check whole and split probabilities for every order before applying the corresponding parent moment scale. When all orders are normal and the physical mass span is at most its midpoint, match the centered mass using the same restricted count for both measures. This keeps count normalization roundoff out of the weight correction.
 
