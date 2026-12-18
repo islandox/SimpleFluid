@@ -5,6 +5,8 @@
 
 #include <gtest/gtest.h>
 
+#include <array>
+#include <bit>
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
@@ -52,7 +54,63 @@ TEST(EqmomFilmCoefficientReuseTest, KeepsExactKeysWhenTheTableSpills)
     EXPECT_EQ(film_calls, filled + 2);
     sample.physical_mass_kg = adjacent_mass;
     EXPECT_EQ(reuse.values(half, sample, 0).coefficient_m_per_s, adjacent_mass);
+    // The newest full-trial key survives even if its bucket was already full.
+    EXPECT_EQ(film_calls, filled + 2);
+    sample.physical_mass_kg = std::nextafter(adjacent_mass, 2.);
+    EXPECT_EQ(reuse.values(half, sample, 0).coefficient_m_per_s, sample.physical_mass_kg);
     EXPECT_EQ(film_calls, filled + 3);
+    // Comparison-only lookups never insert misses from the second trial.
+    EXPECT_EQ(reuse.values(half, sample, 0).coefficient_m_per_s, sample.physical_mass_kg);
+    EXPECT_EQ(film_calls, filled + 4);
+}
+
+TEST(EqmomFilmCoefficientReuseTest, WindowReuseSurvivesThreeTrialsAndReplacesOnlyTheOldestCollidingKey)
+{
+    using eqmom_source_detail::FrozenMassFilmLaw;
+    const EqmomImplicitFilm law{7, 1., FrozenMassFilmLaw(sample_coefficients, .25)};
+    eqmom_event_detail::FilmCoefficientReuse reuse(true);
+    ASSERT_TRUE(reuse.begin(law));
+
+    // Exercise a four-way bucket with distinct representable masses. Their
+    // identical low hash bits must never substitute one coefficient for another.
+    std::array<double, 5> masses{};
+    std::size_t n = 0;
+    const auto first = std::bit_cast<std::uint64_t>(1.);
+    for (auto bits = first; bits < first + 100000 && n < masses.size(); ++bits)
+    {
+        auto hash = bits ^ (bits >> 33);
+        hash *= 0xff51afd7ed558ccdULL;
+        if (((hash ^ (hash >> 33)) & 4095) == 0)
+            masses[n++] = std::bit_cast<double>(bits);
+    }
+    ASSERT_EQ(n, masses.size());
+    film_calls = 0;
+    const auto sample = [&](std::size_t i)
+    {
+        EqmomSecondaryPoint point{};
+        point.physical_mass_kg = masses[i];
+        EXPECT_EQ(reuse.values(law, point, 0).coefficient_m_per_s, masses[i]);
+    };
+    for (std::size_t i = 0; i < 4; ++i)
+        sample(i);
+    EXPECT_EQ(film_calls, 4u);
+    ASSERT_TRUE(reuse.begin(law));
+    sample(0);
+    EXPECT_EQ(film_calls, 4u);
+    sample(4);
+    EXPECT_EQ(film_calls, 5u);
+    ASSERT_TRUE(reuse.begin(law));
+    for (std::size_t i = 1; i < 5; ++i)
+        sample(i);
+    EXPECT_EQ(film_calls, 5u);
+    sample(0);
+    EXPECT_EQ(film_calls, 6u);
+
+    const EqmomImplicitFilm changed{7, 1., FrozenMassFilmLaw(sample_coefficients, .5)};
+    EXPECT_FALSE(reuse.begin(changed));
+    ASSERT_TRUE(reuse.begin(law));
+    sample(0);
+    EXPECT_EQ(film_calls, 7u);
 }
 
 TEST(EqmomFilmCoefficientReuseTest, RequiresMatchingFrozenEnvironmentAndSpecies)

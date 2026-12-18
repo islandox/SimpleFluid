@@ -10,6 +10,8 @@
 #include <boost/math/tools/fraction.hpp>
 
 #include <algorithm>
+#include <bit>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <iterator>
@@ -18,12 +20,16 @@
 #include <optional>
 #include <stdexcept>
 #include <utility>
+#if defined(__x86_64__) || defined(__i386__)
+#include <xmmintrin.h>
+#endif
 
 namespace SimpleFluid::Reacting
 {
 namespace
 {
 using Binary64 = boost::math::policies::policy<boost::math::policies::promote_double<false>>;
+using eqmom_source_detail::EndpointTailCache;
 using eqmom_source_detail::MeasureNode;
 using eqmom_source_detail::PanelStatistics;
 using eqmom_source_detail::PositiveRuleCache;
@@ -74,12 +80,34 @@ struct Kernel
         return boost::math::gamma_p_derivative(a, scaled_x, Binary64{}) * (jacobian / scale);
     }
 
-    [[nodiscard]] double tail(double x, bool upper, PanelStatistics* stats) const
+    [[nodiscard]] double tail(
+        double x, bool upper, std::size_t order, EndpointTailCache::Entry* entry, PanelStatistics* stats) const
     {
         if (x == 0)
             return upper ? 1 : 0;
         if (x == (beta ? 1 : std::numeric_limits<double>::infinity()))
             return upper ? 0 : 1;
+        const auto index = order * 2 + upper;
+        const unsigned bit = 1u << index;
+        if (entry && (entry->valid & bit))
+        {
+            if (stats)
+                ++stats->cdf_hits;
+            return entry->values[index];
+        }
+        if (stats)
+            ++stats->cdf_misses;
+        const double value = evaluate_tail(x, upper, stats);
+        if (entry && value >= 0 && value <= 1)
+        {
+            entry->values[index] = value;
+            entry->valid |= bit;
+        }
+        return value;
+    }
+
+    [[nodiscard]] double evaluate_tail(double x, bool upper, PanelStatistics* stats) const
+    {
         if (beta)
         {
             const double probability =
@@ -469,15 +497,38 @@ struct SubnormalRestrictionFailure : std::invalid_argument
     using std::invalid_argument::invalid_argument;
 };
 
+// Bind both endpoints before the order loop. A colliding upper endpoint
+// must not replace the lower endpoint while the restriction is in flight.
+EndpointTailCache::Entry* bind_endpoint(EndpointTailCache& cache, const Kernel& base, double x, int rounding,
+    const EndpointTailCache::Entry* pinned = nullptr)
+{
+    if (x == 0 || (base.beta && x == 1) || !std::isfinite(x))
+        return nullptr;
+    const auto bits = [](double v) { return std::bit_cast<std::uint64_t>(v); };
+    const EndpointTailCache::Key key{bits(base.a), bits(base.b), bits(base.scale), bits(x), rounding,
+        base.beta ? EndpointTailCache::Guard::FractionalBeta : EndpointTailCache::Guard::Gamma};
+    const auto hash = (key.x ^ std::rotl(key.a, 17) ^ std::rotl(key.b, 39)) * 0x9e3779b97f4a7c15ULL;
+    auto& set = cache.sets[hash >> 60];
+    for (auto& entry : set)
+        if (entry.valid && entry.key == key)
+            return &entry;
+    const unsigned preferred = !set[0].valid ? 0 : !set[1].valid ? 1 : (hash >> 59) & 1;
+    auto& victim = set[&set[preferred] == pinned ? 1 - preferred : preferred];
+    victim.valid = 0;
+    victim.key = key;
+    return &victim;
+}
+
 // Keep the shifted one-sided bounds for omission proofs, even when one
 // ill-conditioned CDF difference sends the entire restriction to quadrature.
-double interval_probability(
-    const Kernel& kernel, double lo, double hi, double& leading, bool& integrate, PanelStatistics* stats)
+double interval_probability(const Kernel& kernel, double lo, double hi, double& leading, bool& integrate,
+    PanelStatistics* stats, std::size_t order, EndpointTailCache::Entry* lower, EndpointTailCache::Entry* upper)
 {
-    const double lower_hi = kernel.tail(hi, false, stats);
-    const double upper_lo = kernel.tail(lo, true, stats);
+    const double lower_hi = kernel.tail(hi, false, order, upper, stats);
+    const double upper_lo = kernel.tail(lo, true, order, lower, stats);
     leading = std::min(lower_hi, upper_lo);
-    const double trailing = lower_hi <= upper_lo ? kernel.tail(lo, false, stats) : kernel.tail(hi, true, stats);
+    const double trailing =
+        lower_hi <= upper_lo ? kernel.tail(lo, false, order, lower, stats) : kernel.tail(hi, true, order, upper, stats);
     const double difference = leading - trailing;
     // A steep, short interval can pass the usual 1% subtraction test
     // while shape-dependent CDF errors still dominate its mass increment.
@@ -587,6 +638,11 @@ using eqmom_coordinate_detail::EqmomSegmentCoordinate;
 using eqmom_coordinate_detail::ScaledMass;
 using eqmom_coordinate_detail::Sum;
 
+struct PhysicalRuleFailure : PanelRuleFailure
+{
+    using PanelRuleFailure::PanelRuleFailure;
+};
+
 void match_native_moments(std::span<MeasureNode> nodes, const Moments& target, const Moments& raw,
     const EqmomSegmentCoordinate& coordinate, PanelStatistics* stats)
 {
@@ -661,11 +717,11 @@ void match_native_moments(std::span<MeasureNode> nodes, const Moments& target, c
         ScaledMass::product({node.mass_kg, node.weight}).append_to(verified, units);
     }
     if (!detail::binary64::close(verified.value(), exact.value(), mass_tolerance))
-        throw PanelRuleFailure("EQMOM restricted rule does not reproduce the physical kg integral.");
+        throw PhysicalRuleFailure("EQMOM restricted rule does not reproduce the physical kg integral.");
 }
 
 Moments restricted_moments(EqmomKernelKind kind, const EqmomPrimaryComponent& component, double lo, double hi,
-    Moments& bounds, bool* narrow = nullptr, PanelStatistics* stats = nullptr)
+    Moments& bounds, bool* narrow = nullptr, PanelStatistics* stats = nullptr, EndpointTailCache* tails = nullptr)
 {
     validate(kind, component, lo, hi);
     if (lo == hi || component.weight == 0)
@@ -681,6 +737,17 @@ Moments restricted_moments(EqmomKernelKind kind, const EqmomPrimaryComponent& co
     try
     {
         const auto base = kernel_parameters(kind, component);
+        EndpointTailCache::Entry *lower = nullptr, *upper = nullptr;
+        if (tails)
+        {
+            int rounding = std::fegetround();
+#if defined(__x86_64__) || defined(__i386__)
+            // Include the lane's SSE rounding, DAZ and FTZ controls, excluding sticky exceptions.
+            rounding |= static_cast<int>((_mm_getcsr() & 0xe040u) << 12);
+#endif
+            lower = bind_endpoint(*tails, base, lo, rounding);
+            upper = bind_endpoint(*tails, base, hi, rounding, lower);
+        }
         auto kernel = base;
         Moments answer{}, scales{};
         MomentRatios ratios{};
@@ -691,7 +758,7 @@ Moments restricted_moments(EqmomKernelKind kind, const EqmomPrimaryComponent& co
         {
             const double index = static_cast<double>(k);
             kernel.a = base.a + index;
-            answer[k] = interval_probability(kernel, lo, hi, bounds[k], integrate, stats);
+            answer[k] = interval_probability(kernel, lo, hi, bounds[k], integrate, stats, k, lower, upper);
             if (k == ratios.size())
                 break;
             if (kernel.beta)
@@ -741,6 +808,13 @@ std::array<double, 5> eqmom_restricted_moments(
 
 namespace SimpleFluid::Reacting::eqmom_source_detail
 {
+Moments cached_restricted_moments(EqmomKernelKind kind, const EqmomPrimaryComponent& component, double lo, double hi,
+    EndpointTailCache& tails, PanelStatistics* stats)
+{
+    Moments bounds{};
+    return restricted_moments(kind, component, lo, hi, bounds, nullptr, stats, &tails);
+}
+
 double density(EqmomKernelKind kind, const EqmomPrimaryComponent& component, double local)
 {
     validate(kind, component, local, local);
@@ -824,13 +898,15 @@ bool match_and_certify(std::span<MeasureNode> nodes, const Moments& reference, c
 std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component,
     double lo, double hi, const EqmomSegmentCoordinate& coordinate, unsigned refinement, bool cluster_upper,
     PositiveRuleCache* cache, bool mapped_at_lower, bool mapped_at_upper, PositiveRulePolicy policy,
-    PanelStatistics* stats, bool routed = false);
+    PanelStatistics* stats, bool routed = false, EndpointTailCache* tails = nullptr,
+    LegacyReason reason = LegacyReason::Count);
 
 // All temporary panels belong to one restriction. Only the final, globally
 // matched vector can leave the builder. In particular no child is normalized
 // against a rounded fraction of the parent.
 class AdaptedRestriction
 {
+    EndpointTailCache* tails;
     GaussianScratch scratch{};
     SmallRule single{};
     std::vector<MeasureNode> nodes;
@@ -904,7 +980,8 @@ class AdaptedRestriction
             ++stats->methods[static_cast<std::size_t>(PanelMethod::Reference)];
         }
         const auto tail = integrate_positive_rule(r.kernel, r.component, r.lo, r.hi, coordinate, r.refinement, false,
-            nullptr, r.mapped_lower, r.mapped_upper, PositiveRulePolicy::Legacy, stats);
+            nullptr, r.mapped_lower, r.mapped_upper, PositiveRulePolicy::Legacy, stats, false, tails,
+            routed ? LegacyReason::Tail : LegacyReason::Count);
         nodes.insert(nodes.end(), tail.begin(), tail.end());
     }
 
@@ -984,7 +1061,7 @@ class AdaptedRestriction
         Moments local{}, bounds{};
         if (!whole)
         {
-            local = restricted_moments(r.kernel, r.component, r.lo, r.hi, bounds, &narrow, stats);
+            local = restricted_moments(r.kernel, r.component, r.lo, r.hi, bounds, &narrow, stats, tails);
             if (std::ranges::any_of(local, below_normal))
                 return false;
             whole = &local;
@@ -1030,8 +1107,8 @@ class AdaptedRestriction
 
 public:
     AdaptedRestriction(PanelStatistics* diagnostics, const EqmomSegmentCoordinate& mapping, const Moments& target,
-        double tau, bool negligible, bool film)
-        : stats(diagnostics), coordinate(mapping), reference(target), tolerance(tau),
+        double tau, bool negligible, bool film, EndpointTailCache* endpoints)
+        : tails(endpoints), stats(diagnostics), coordinate(mapping), reference(target), tolerance(tau),
           splits_left(negligible ? 64 : 256), routed(film)
     {
     }
@@ -1064,6 +1141,16 @@ public:
                 return {};
             }
         }
+        catch (const PhysicalRuleFailure&)
+        {
+            if (stats)
+            {
+                ++stats->matching_failures;
+                if (routed)
+                    ++stats->kg_failures;
+            }
+            return {};
+        }
         catch (const std::invalid_argument&)
         {
             if (stats)
@@ -1085,14 +1172,14 @@ public:
 std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component,
     double lo, double hi, const EqmomSegmentCoordinate& coordinate, unsigned refinement, bool cluster_upper,
     PositiveRuleCache* cache, bool mapped_at_lower, bool mapped_at_upper, PositiveRulePolicy policy,
-    PanelStatistics* stats, bool routed)
+    PanelStatistics* stats, bool routed, EndpointTailCache* tails, LegacyReason reason)
 {
     bool negligible = false;
     Moments bounds{};
     try
     {
         bool narrow = false;
-        auto reference = restricted_moments(kind, component, lo, hi, bounds, &narrow, stats);
+        auto reference = restricted_moments(kind, component, lo, hi, bounds, &narrow, stats, tails);
         if (!(reference[0] > 0))
         {
             if (std::ranges::any_of(reference, [](double moment) { return moment > 0; }) &&
@@ -1127,6 +1214,8 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
         const int density_shift = narrow ? narrow_shift(kernel, bounds, component.weight) : 0;
         if (policy == PositiveRulePolicy::KernelAdapted)
         {
+            if (stats && routed)
+                reason = LegacyReason::Subnormal;
             // The stationary decisions in PositiveRuleCache belong only to
             // Legacy. An adapted fallback cannot mutate that cache either.
             cache = nullptr;
@@ -1139,8 +1228,14 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
                 try
                 {
                     AdaptedRestriction adapted(stats, coordinate, reference,
-                        std::ldexp(4e-12, -static_cast<int>(refinement)), negligible, routed);
+                        std::ldexp(4e-12, -static_cast<int>(refinement)), negligible, routed, tails);
+                    const auto raw_before = stats ? stats->raw_failures : 0;
+                    const auto matched_before = stats ? stats->matching_failures : 0;
                     auto candidate = adapted.integrate(request, narrow);
+                    if (stats && routed && candidate.empty())
+                        reason = stats->matching_failures != matched_before ? LegacyReason::Matching
+                                 : stats->raw_failures != raw_before        ? LegacyReason::Raw
+                                                                            : LegacyReason::Selector;
                     if (!candidate.empty())
                         return candidate;
                 }
@@ -1148,7 +1243,11 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
                 {
                     // A speculative panel cannot reject or omit a restriction.
                     if (stats)
+                    {
                         ++stats->candidate_exceptions;
+                        if (routed)
+                            reason = LegacyReason::Exception;
+                    }
                 }
             }
             if (stats)
@@ -1157,6 +1256,8 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
                 ++stats->methods[static_cast<std::size_t>(PanelMethod::Reference)];
             }
         }
+        if (stats && reason != LegacyReason::Count)
+            ++stats->routed_legacy[static_cast<std::size_t>(reason)];
         // Recover even orders that rounded to zero by recomputing the
         // restriction in binary count units, including for eligible tails.
         // Beta moments cannot exceed the parent count. Leave half the
@@ -1172,7 +1273,7 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
             scaled.weight = std::scalbn(count, shift);
             count = scaled.weight;
             Moments scaled_bounds{};
-            reference = restricted_moments(kind, scaled, lo, hi, scaled_bounds, nullptr, stats);
+            reference = restricted_moments(kind, scaled, lo, hi, scaled_bounds, nullptr, stats, tails);
             // Neighboring restrictions may use different count units.
             cache = nullptr;
         }
@@ -1315,12 +1416,12 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
 }
 } // namespace
 
-std::vector<MeasureNode> routed_positive_rule(
-    const PanelRequest& request, const EqmomSegmentCoordinate& coordinate, PanelStatistics* stats)
+std::vector<MeasureNode> routed_positive_rule(const PanelRequest& request, const EqmomSegmentCoordinate& coordinate,
+    PanelStatistics* stats, EndpointTailCache* tails)
 {
     auto result = integrate_positive_rule(request.kernel, request.component, request.lo, request.hi, coordinate,
         request.refinement, false, nullptr, request.mapped_lower, request.mapped_upper,
-        PositiveRulePolicy::KernelAdapted, stats, true);
+        PositiveRulePolicy::KernelAdapted, stats, true, tails);
     if (stats && !result.empty())
     {
         ++stats->nonempty_rules;
@@ -1338,10 +1439,10 @@ bool negligible_subnormal_count(EqmomKernelKind kind, const EqmomPrimaryComponen
 
 std::vector<MeasureNode> positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component, double lo,
     double hi, const EqmomSegmentCoordinate& coordinate, unsigned refinement, bool cluster_upper,
-    PositiveRulePolicy policy, PanelStatistics* stats)
+    PositiveRulePolicy policy, PanelStatistics* stats, EndpointTailCache* tails)
 {
-    auto result = integrate_positive_rule(
-        kind, component, lo, hi, coordinate, refinement, cluster_upper, nullptr, false, false, policy, stats);
+    auto result = integrate_positive_rule(kind, component, lo, hi, coordinate, refinement, cluster_upper, nullptr,
+        false, false, policy, stats, false, tails);
     if (stats && !result.empty())
     {
         ++stats->nonempty_rules;
@@ -1352,10 +1453,10 @@ std::vector<MeasureNode> positive_rule(EqmomKernelKind kind, const EqmomPrimaryC
 
 std::vector<MeasureNode> mapped_zero_positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component,
     double lo, double hi, const EqmomSegmentCoordinate& coordinate, bool at_lower, bool at_upper,
-    PositiveRulePolicy policy, PanelStatistics* stats)
+    PositiveRulePolicy policy, PanelStatistics* stats, EndpointTailCache* tails, LegacyReason reason)
 {
-    auto result = integrate_positive_rule(
-        kind, component, lo, hi, coordinate, 0, false, nullptr, at_lower, at_upper, policy, stats);
+    auto result = integrate_positive_rule(kind, component, lo, hi, coordinate, 0, false, nullptr, at_lower, at_upper,
+        policy, stats, false, tails, reason);
     if (stats && !result.empty())
     {
         ++stats->nonempty_rules;
@@ -1366,10 +1467,10 @@ std::vector<MeasureNode> mapped_zero_positive_rule(EqmomKernelKind kind, const E
 
 std::vector<MeasureNode> cached_positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component, double lo,
     double hi, const EqmomSegmentCoordinate& coordinate, PositiveRuleCache& cache, PositiveRulePolicy policy,
-    PanelStatistics* stats)
+    PanelStatistics* stats, EndpointTailCache* tails, LegacyReason reason)
 {
-    auto result =
-        integrate_positive_rule(kind, component, lo, hi, coordinate, 0, false, &cache, false, false, policy, stats);
+    auto result = integrate_positive_rule(
+        kind, component, lo, hi, coordinate, 0, false, &cache, false, false, policy, stats, false, tails, reason);
     if (stats && !result.empty())
     {
         ++stats->nonempty_rules;

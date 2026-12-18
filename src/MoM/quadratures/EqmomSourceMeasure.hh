@@ -64,6 +64,22 @@ enum class FilmPanelDomain : std::uint8_t
     Count
 };
 
+// Mutually exclusive reasons for entering reference integration on routed children.
+enum class LegacyReason : std::uint8_t
+{
+    NearMinimum,
+    Cancellation,
+    FinalDepth,
+    Explicit,
+    Tail,
+    Selector,
+    Subnormal,
+    Raw,
+    Matching,
+    Exception,
+    Count
+};
+
 /** Caller-owned cumulative counters. Methods distinguish full support, endpoint, interior, peak,
  * mapped and infinite-tail work. Density work includes anchors, smooth remainders, deep-tail
  * derivatives and narrow target rules. Reference tails are distinct from whole-rule fallbacks.
@@ -80,8 +96,45 @@ struct PanelStatistics
     std::size_t attempts = 0, subdivisions = 0, escalations = 0, fallbacks = 0, reference_tails = 0;
     std::size_t density_evaluations = 0, target_evaluations = 0, narrow_targets = 0, retained_nodes = 0;
     std::size_t raw_failures = 0, matching_failures = 0, candidate_exceptions = 0;
+    std::size_t cdf_hits = 0, cdf_misses = 0;
     double max_relative_tilt = 0.;
+    std::size_t rule_evictions = 0, stable_hits = 0, stable_evictions = 0, peak_entries = 0, peak_nodes = 0;
+    std::size_t kg_failures = 0;
+    // Actual routed reference integrations only, excluding cache hits and retention.
+    std::array<std::size_t, static_cast<std::size_t>(LegacyReason::Count)> routed_legacy{};
 };
+
+/** One continuous solve's unweighted endpoint probabilities. Each slot has
+ * separate lower/upper values for the five shifts of the exact base shape.
+ * Counts, interval differences, lift decisions and certificates are never cached.
+ */
+struct EndpointTailCache
+{
+    enum class Guard : std::uint8_t
+    {
+        Gamma,
+        FractionalBeta
+    };
+    struct Key
+    {
+        std::uint64_t a, b, scale, x;
+        int rounding;
+        Guard guard;
+        bool operator==(const Key&) const = default;
+    };
+    struct Entry
+    {
+        Key key;
+        std::array<double, 10> values;
+        unsigned valid = 0;
+    };
+    std::array<std::array<Entry, 2>, 16> sets;
+};
+
+/** Apply the public restricted-moment semantics with a solve-local endpoint workspace. */
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::array<double, 5> cached_restricted_moments(EqmomKernelKind kind,
+    const EqmomPrimaryComponent& component, double lo, double hi, EndpointTailCache& tails,
+    PanelStatistics* stats = nullptr);
 
 struct MeasureNode
 {
@@ -114,13 +167,14 @@ struct MeasureNode
     const EqmomPrimaryComponent& component, double lo, double hi,
     const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, unsigned refinement = 0,
     bool cluster_upper = false, PositiveRulePolicy policy = PositiveRulePolicy::Legacy,
-    PanelStatistics* stats = nullptr);
+    PanelStatistics* stats = nullptr, EndpointTailCache* tails = nullptr);
 
 /** Restricted source rule with cubic clustering at or near preimages of zero physical mass. */
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> mapped_zero_positive_rule(EqmomKernelKind kernel,
     const EqmomPrimaryComponent& component, double lo, double hi,
     const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, bool at_lower, bool at_upper,
-    PositiveRulePolicy policy = PositiveRulePolicy::Legacy, PanelStatistics* stats = nullptr);
+    PositiveRulePolicy policy = PositiveRulePolicy::Legacy, PanelStatistics* stats = nullptr,
+    EndpointTailCache* tails = nullptr, LegacyReason reason = LegacyReason::Count);
 
 /** Workspace for the fixed primary kernel of one continuous film component. */
 struct PositiveRuleCache
@@ -156,5 +210,6 @@ struct PositiveRuleCache
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> cached_positive_rule(EqmomKernelKind kernel,
     const EqmomPrimaryComponent& component, double lo, double hi,
     const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, PositiveRuleCache& cache,
-    PositiveRulePolicy policy = PositiveRulePolicy::Legacy, PanelStatistics* stats = nullptr);
+    PositiveRulePolicy policy = PositiveRulePolicy::Legacy, PanelStatistics* stats = nullptr,
+    EndpointTailCache* tails = nullptr, LegacyReason reason = LegacyReason::Count);
 } // namespace SimpleFluid::Reacting::eqmom_source_detail

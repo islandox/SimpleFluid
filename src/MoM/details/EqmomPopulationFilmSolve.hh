@@ -17,34 +17,34 @@ struct FilmSample
     double per_bubble_amount = 0.;
 };
 
-// This table belongs to one full/first-half comparison within one cell.
+// A table belongs to one cell and never outlives its local advance.
+// Only an explicitly frozen law can reuse coefficients across comparisons.
 // Stage-dependent film alpha, root and terminal decisions stay in each attempt.
 class SIMPLEFLUID_EQUATIONS_LOCAL FilmCoefficientReuse
 {
 public:
+    explicit FilmCoefficientReuse(bool window = false) : window_(window) {}
     bool begin(const EqmomImplicitFilm& film);
     EqmomFilmValues values(const EqmomImplicitFilm& law, const EqmomSecondaryPoint& point, std::uint32_t regime);
 
 private:
-    static constexpr std::size_t max_entries = 2048;
+    static constexpr std::size_t ways = 4, window_buckets = 4096, comparison_buckets = 512;
     struct Entry
     {
         std::uint64_t mass_bits;
         std::uint32_t regime;
         EqmomFilmValues values;
     };
-    struct Table
+    struct Bucket
     {
-        // A nonzero index is installed only after storing its corresponding entry.
-        Table();
-        std::array<std::uint16_t, 2 * max_entries> index{};
-        std::array<Entry, max_entries> entries;
-        std::size_t size = 0;
+        std::array<Entry, ways> entries;
+        std::uint8_t size = 0, next = 0;
     };
-    std::unique_ptr<Table> table_;
+    std::unique_ptr<Bucket[]> table_;
     std::optional<eqmom_source_detail::FrozenMassFilmLaw> law_;
     SpeciesId species_{};
-    bool first_ = true, collect_ = true;
+    int rounding_ = 0;
+    bool window_, collect_ = true;
 };
 
 SIMPLEFLUID_EQUATIONS_LOCAL EqmomFilmValues film_values(

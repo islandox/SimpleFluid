@@ -9,8 +9,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cmath>
 #include <cstdlib>
+#include <future>
 #include <iostream>
 #include <limits>
 #include <new>
@@ -402,6 +404,85 @@ TEST(EqmomKernelPanel, AFailedFifthOrderCandidateEscalatesBeforeSubdivision)
     EXPECT_EQ(stats.fallbacks, 0u);
     ASSERT_EQ(result.size(), 6u);
     check_certificate(test, coordinate, result);
+}
+TEST(EqmomKernelPanel, EndpointTailCacheSeparatesShiftsDirectionsAndWorkers)
+{
+    const auto worker = []
+    {
+        EndpointTailCache tails;
+        PanelStatistics stats;
+        const auto check = [&](EqmomKernelKind kind, const EqmomPrimaryComponent& c, double lo, double hi)
+        {
+            const auto actual = cached_restricted_moments(kind, c, lo, hi, tails, &stats);
+            const auto expected = eqmom_restricted_moments(kind, c, lo, hi);
+            for (std::size_t k = 0; k < actual.size(); ++k)
+                EXPECT_EQ(std::bit_cast<std::uint64_t>(actual[k]), std::bit_cast<std::uint64_t>(expected[k]));
+        };
+        constexpr EqmomPrimaryComponent component{1., .25, 0., .125};
+        check(Beta, component, .125, .375);
+        EXPECT_EQ(stats.cdf_misses, 15u);
+        EXPECT_EQ(stats.cdf_hits, 0u);
+        check(Beta, component, .125, .375);
+        EXPECT_EQ(stats.cdf_hits, 15u);
+        // Both sides of the shared boundary may be required. Each side
+        // belongs to the same endpoint, but has its own rounded probability.
+        check(Beta, component, .375, .75);
+        check(Beta, component, .375, std::nextafter(.75, 1.));
+        check(Beta, {1., std::nextafter(.25, 1.), 0., .125}, .375, .75);
+        check(ShiftedGamma, component, .375, .75);
+        check(ShiftedGamma, {1., .5, 0., .25}, .375, .75);
+        // Cycle many more boundaries than the table has entries.
+        for (unsigned i = 1; i <= 96; ++i)
+            check(Beta, component, i / 128., (i + 1) / 128.);
+        EXPECT_THROW((void) cached_restricted_moments(Beta, component, .75, .375, tails), std::invalid_argument);
+        check(Beta, component, .125, .375);
+        return std::pair{stats.cdf_hits, stats.cdf_misses};
+    };
+    auto lane = std::async(std::launch::async, worker);
+    EXPECT_EQ(worker(), lane.get());
+}
+
+TEST(EqmomKernelPanel, EndpointTailCacheRetainsLiftAndFractionalGuard)
+{
+    EndpointTailCache tails;
+    PanelStatistics stats;
+    const auto check = [&](const EqmomPrimaryComponent& c, double lo, double hi)
+    {
+        const auto expected = eqmom_restricted_moments(Beta, c, lo, hi);
+        const auto actual = cached_restricted_moments(Beta, c, lo, hi, tails, &stats);
+        EXPECT_EQ(actual, expected);
+        const auto before = stats.cdf_hits;
+        EXPECT_EQ(cached_restricted_moments(Beta, c, lo, hi, tails, &stats), expected);
+        EXPECT_EQ(stats.cdf_hits - before, 15u);
+    };
+    // Run 36 cell 24600. Same normalized probabilities, different
+    // extensive products and narrow-panel binary lifts.
+    constexpr double lo = .74999829472764024, hi = .74999832137252087;
+    for (double count : {2271056.2302454826, 1e20, std::scalbn(1e20, 900)})
+        check({count, .0079207078973760597, 0., .0018708514748078354}, lo, hi);
+    EXPECT_EQ(stats.cdf_misses, 15u);
+    EXPECT_EQ(stats.narrow_targets, 6u);
+    // Run 37 cell 19456 and its reflection exercise the guarded
+    // continued fraction with the small second shape on either side.
+    constexpr EqmomPrimaryComponent donor{9.094745643984357, .027673453194766714, 0., .00070281590141175836};
+    constexpr double a = .40862408538922651, b = .4192920333173763;
+    check(donor, a, b);
+    check({donor.weight, 1 - donor.local_mean, 0., donor.width}, 1 - b, 1 - a);
+    const auto schema = captured_schema();
+    const EqmomSegmentCoordinate coordinate{schema, 1};
+    for (const auto policy : {Legacy, KernelAdapted})
+    {
+        const auto fresh = positive_rule(Beta, donor, a, b, coordinate, 0, false, policy);
+        const auto cached = positive_rule(Beta, donor, a, b, coordinate, 0, false, policy, &stats, &tails);
+        ASSERT_FALSE(fresh.empty());
+        ASSERT_EQ(cached.size(), fresh.size());
+        for (std::size_t i = 0; i < fresh.size(); ++i)
+        {
+            EXPECT_EQ(cached[i].local, fresh[i].local);
+            EXPECT_EQ(cached[i].weight, fresh[i].weight);
+            EXPECT_EQ(cached[i].mass_kg, fresh[i].mass_kg);
+        }
+    }
 }
 } // namespace
 } // namespace SimpleFluid::Reacting::eqmom_source_detail
