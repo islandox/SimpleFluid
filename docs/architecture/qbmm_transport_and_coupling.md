@@ -332,6 +332,43 @@ channels that governed acceptance.
 
 **Related Contracts:** [QBMM/EQMOM Kernel](qbmm_kernel.md) · [Restart & Reporting](qbmm_restart_and_reporting.md) · [Low-Mach Reacting Flow](low_mach_reacting_flow.md) · [Vessel Wall Thermal](low_mach_vessel_thermal.md) · [QBMM Qualification](../verification/qbmm_qualification.md)
 
+### Planar ALE replay and prescribed-energy seed
+
+The following experimental controls default to off. Set them consistently
+on all ranks before starting a step. They add no restart state.
+
+- `SIMPLEFLUID_ALE_PROVISIONAL_REPLAY=1` enables tentative chronological
+  replay for typed planar EQMOM with temporal error control. Discovery,
+  implicit roots, newly active cells and the first pass after a partition
+  change always use step doubling. Consecutive provisional passes are eligible after a certified
+  unchanged pass while the previous effective gas residual is strictly above $10^{-6}$
+  and there is room for two further correctors. It reserves the estimator ID at
+  each retained leaf, refreshes both physical stages and rebuilds cohort
+  history from the accepted interval start. A failed tentative source,
+  required Beta reduction or changed partition discards the tentative
+  batch collectively and retries the same corrector with step doubling.
+  A certified partition change resets Aitken history and supplies a new
+  certified reference. Acceptance requires consecutive certified passes on
+  the same grid. Only the candidate must have a zero blocking mask.
+  A provisional zero mask forces certification and cannot serve as a
+  reference. The corrector cap and $10^{-10}$ gas gate remain unchanged.
+- `SIMPLEFLUID_ALE_THERMAL_PREDICTOR=1` seeds only the first species-surface
+  thermal guess with accepted temperature plus prescribed substep energy
+  divided by accepted liquid mass and specific heat. The accepted volume,
+  interval power and substep duration determine the energy. Invalid capacity,
+  temperatures outside either supplied EOS range or a disabled rank restore
+  the lagged seed collectively. The energy equation still applies the physical
+  source once. Accepted temperature, pressure and the gas reference are unchanged.
+- `SIMPLEFLUID_ALE_REPLAY_TRACE=1` records provisional choices, skipped full
+  legs, retries and acceptance. `SIMPLEFLUID_ALE_SCHEDULE_DIFF_TRACE=1`
+  also reports global changed-cell and leaf-depth counts and up to eight
+  changed cells per rank, ordered by extra leaves and failure ratio. The
+  histogram columns are depth, previous leaves and current leaves. An empty
+  schedule represents the root. The ratio is the worst failing relative
+  discrepancy divided by the relative tolerance. A discrete trial failure
+  takes precedence and supplies its status instead. Successful near-misses
+  are not logged. Diagnostics never repeat a stage callback.
+
 ## Shared-node EQMOM source previews
 
 `EqmomNodePreview` in `src/MoM/details` dispatches work through Teuchos/MPI

@@ -8,6 +8,7 @@
 #include "solvers/FieldStateTransaction.hh"
 #include "solvers/MultiphysicsSolverCoupler.hh"
 #include "solvers/SafeguardedAitken.hh"
+#include "solvers/details/ALEReplayGuard.hh"
 #include "solvers/details/ALESpeciesSnapshot.hh"
 #include "solvers/details/ALESpeciesVisit.hh"
 #include "solvers/details/LowMachEqmomFacade.hh"
@@ -102,6 +103,10 @@ template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALES
     std::optional<SafeguardedAitken> target_aitken;
     std::vector<std::size_t> population_substeps;
     bool population_schedule_changed = false;
+    detail::ale_species::ReplayGuard replay_guard;
+    struct RetryCertified
+    {
+    };
     std::vector<real_t> accepted_cell_volumes;
     scalar_type accepted_mesh_volume{}, old_energy{}, time_step{};
     std::vector<scalar_type> old_material_volume, accepted_alpha;

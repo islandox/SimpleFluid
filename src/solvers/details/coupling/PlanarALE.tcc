@@ -5,6 +5,7 @@
 
 #include "MoM/details/EqmomNodePreview.hh"
 #include "equations/CollectiveValidation.hh"
+#include "solvers/details/coupling/ALEThermalPredictor.hh"
 #include "solvers/details/coupling/PlanarALE.hh"
 
 #include <Teuchos_CommHelpers.hpp>
@@ -13,6 +14,7 @@
 #include <cmath>
 #include <cstddef>
 #include <cstdint>
+#include <cstdio>
 #include <exception>
 #include <iomanip>
 #include <limits>
@@ -78,6 +80,15 @@ MultiphysicsSolverCoupler<Pack>::PlanarALEStep::PlanarALEStep(MultiphysicsSolver
     capture_thermal_state();
     initialize_iteration();
     capture_eqmom_thermodynamic_state();
+    if (eqmom_transport && coupler.d_reacting_gas_model->options().population_substep_relative_tolerance > 0)
+    {
+        auto& guard = replay_guard;
+        guard.enabled = guard.flag("SIMPLEFLUID_ALE_PROVISIONAL_REPLAY");
+        guard.diff = guard.flag("SIMPLEFLUID_ALE_SCHEDULE_DIFF_TRACE");
+        guard.trace = guard.diff || guard.flag("SIMPLEFLUID_ALE_REPLAY_TRACE");
+        collective_detail::require_uniform_value(*d_solver.d_mesh,
+            int(guard.enabled) + 2 * int(guard.diff) + 4 * int(guard.trace), "ALE EQMOM replay controls");
+    }
     if (!eqmom_transport && coupler.species_surface_enabled() &&
         coupler.d_reacting_gas_model->options().population_substep_relative_tolerance > 0)
         collective_detail::collective_local_validation(*d_solver.d_mesh, "ALE population schedule",
@@ -93,12 +104,27 @@ template<TpetraTypePack Pack> void MultiphysicsSolverCoupler<Pack>::PlanarALESte
         for (int corrector = 1; corrector <= coupler.d_free_surface_options.ale.maximum_correctors; ++corrector)
         {
             const auto timing = d_solver.d_solver_timings.scope(SolverPhase::ALETrial);
+            replay_guard.begin(
+                corrector, coupler.d_free_surface_options.ale.maximum_correctors, last_gas_state_residual);
             TrialState trial;
             prepare_trial();
             advance_flow();
             if (coupler.species_surface_enabled())
             {
-                advance_gas();
+                try
+                {
+                    advance_gas();
+                }
+                catch (const RetryCertified&)
+                {
+                    // No references or Picard guesses have advanced. Redo the
+                    // entire trial from accepted inventories on every rank.
+                    replay_guard.retry();
+                    restore_accepted(false);
+                    prepare_trial();
+                    advance_flow();
+                    advance_gas();
+                }
                 advance_temperature(trial);
                 coupler.d_reacting_gas_model->refresh_species_thermodynamics(d_solver.d_time + time_step,
                     d_solver.temperature(), d_solver.pressure(), d_solver.velocity(),
@@ -118,6 +144,8 @@ template<TpetraTypePack Pack> void MultiphysicsSolverCoupler<Pack>::PlanarALESte
             }
             preview_volume_balance(trial);
             validate_energy_balance(trial);
+            if (population_schedule_changed)
+                replay_guard.changed();
             if (corrector > 1 && population_schedule_changed)
             {
                 // The new grid defines a different map. Start a fresh secant and
@@ -128,7 +156,15 @@ template<TpetraTypePack Pack> void MultiphysicsSolverCoupler<Pack>::PlanarALESte
                 continue;
             }
             evaluate_convergence(trial, corrector);
-            if (trial.converged)
+            const bool accept =
+                population_schedule_changed && replay_guard.enabled ? false : replay_guard.accept(trial.converged);
+            if (replay_guard.trace && d_solver.d_mesh->owned_cell_map()->getComm()->getRank() == 0)
+                std::fprintf(stderr,
+                    "ALE_REPLAY step=%d corrector=%d provisional=%d skipped_full=%llu retries=%u gates_pass=%d "
+                    "accepted=%d uncertified_at_acceptance=%llu\n",
+                    accepted_step + 1, corrector, int(replay_guard.provisional), replay_guard.skipped,
+                    replay_guard.retries, int(trial.converged), int(accept), accept ? replay_guard.skipped : 0ULL);
+            if (accept)
             {
                 commit_trial(trial, corrector);
                 return;
@@ -207,8 +243,44 @@ template<TpetraTypePack Pack> void MultiphysicsSolverCoupler<Pack>::PlanarALESte
     if (coupler.d_thermal_participant || coupler.species_surface_enabled())
     {
         thermal_guess = std::make_unique<field_type>(d_solver.d_mesh, "ale_thermal_guess");
+        const auto source = d_solver.temperature().owned_read_view();
+        bool predicted = false;
+        if (coupler.species_surface_enabled() && coupler.d_prescribed_heat_source)
         {
-            const auto source = d_solver.temperature().owned_read_view();
+            // step() has refreshed interval power on the accepted mesh. Use
+            // the same V * dt * qdot scaling as the sensible-energy ledger.
+            // Only scratch is written, before the first geometry trial.
+            const auto& options = coupler.d_reacting_gas_model->options();
+            int valid = detail::ale_thermal::requested() && options.liquid_thermodynamics && options.gas_thermodynamics;
+            if (valid)
+            {
+                const auto density = coupler.d_liquid_mass_inventory->cellMassInventory().owned_read_view();
+                const auto cp = coupler.d_ale_old_heat_capacity->owned_read_view();
+                const auto power = coupler.d_prescribed_heat_source->field().owned_read_view();
+                auto destination = thermal_guess->owned_write_view();
+                for (size_t owned = 0; owned < d_solver.d_mesh->num_owned_cells(); ++owned)
+                {
+                    const auto volume = accepted_cell_volumes[owned];
+                    const auto next = detail::ale_thermal::predict(source(owned, 0),
+                        volume * time_step * power(owned, 0), volume * density(owned, 0), cp(owned, 0),
+                        options.liquid_thermodynamics->bounds(), options.gas_thermodynamics->bounds());
+                    if (!next)
+                    {
+                        valid = 0;
+                        break;
+                    }
+                    destination(owned, 0) = *next;
+                }
+            }
+            // Empty owners participate. A disabled rank or any invalid cell
+            // discards the tentative field on every rank before ghost sync.
+            int all_valid{};
+            Teuchos::reduceAll(
+                *d_solver.d_mesh->owned_cell_map()->getComm(), Teuchos::REDUCE_MIN, 1, &valid, &all_valid);
+            predicted = all_valid != 0;
+        }
+        if (!predicted)
+        {
             auto destination = thermal_guess->owned_write_view();
             for (size_t owned = 0; owned < d_solver.d_mesh->num_owned_cells(); ++owned)
                 destination(owned, 0) = source(owned, 0);

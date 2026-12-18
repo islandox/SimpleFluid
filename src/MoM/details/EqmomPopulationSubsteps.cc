@@ -10,6 +10,7 @@
 #include <iterator>
 #include <numeric>
 #include <sstream>
+#include <string_view>
 #include <utility>
 
 namespace SimpleFluid::Reacting
@@ -159,6 +160,41 @@ StepErrors compare_steps(const EqmomPopulationSchema& schema, const EqmomPopulat
         }
     }
     return result;
+}
+
+// The comparison already selected the worst active slot in each family.
+// Keep tie breaking chronological, and never run another stage to diagnose it.
+void note_comparison(eqmom_source_detail::ReplayControl& trace, const EqmomPopulationSchema& schema, std::uint32_t leaf,
+    const StepErrors& errors, double tolerance)
+{
+    const bool crossing =
+        errors.crossing && (!errors.moment || errors.crossing->relative_error > errors.moment->relative_error);
+    const auto& failure = crossing ? *errors.crossing : *errors.moment;
+    const double ratio = failure.relative_error / tolerance;
+    if (trace.leaf && (trace.status != Accepted || ratio <= trace.ratio))
+        return;
+    trace.leaf = leaf;
+    trace.ratio = ratio;
+    if (crossing)
+    {
+        const std::string_view channel(failure.channel);
+        trace.segment = failure.index;
+        trace.slot = channel.ends_with("kg") ? 1 : 0;
+        trace.reason = channel.starts_with("forward") ? (trace.slot ? "forward_kg" : "forward_count")
+                                                      : (trace.slot ? "backward_kg" : "backward_count");
+        return;
+    }
+    for (std::size_t r = 0; r < schema.segments().size(); ++r)
+    {
+        const auto offset = schema.moment_offset(r);
+        if (failure.index < offset + schema.moment_width(r))
+        {
+            trace.segment = r;
+            trace.slot = failure.index - offset;
+            trace.reason = "moment";
+            break;
+        }
+    }
 }
 
 EqmomPopulationAdvance exhausted_comparison(const EqmomPopulationSchema& schema, const StepErrors& errors)
@@ -384,12 +420,17 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
     const EqmomPopulationState& population, const EqmomEventBatch& batch, const EqmomSubstepControls& controls,
     const eqmom_source_detail::StageEvents& stage_events, eqmom_source_detail::SubstepSchedule* schedule,
     const EqmomBetaReductionPolicy* beta_reduction, bool reduce_resolved, BoussinesqSourceReceipts* receipts,
-    NativeMaterialSteps* material, PositiveRulePolicy routed_policy, PanelStatistics* panel_stats, CohortCache* cache)
+    NativeMaterialSteps* material, PositiveRulePolicy routed_policy, PanelStatistics* panel_stats, CohortCache* cache,
+    ReplayControl* replay)
 {
     using namespace eqmom_event_detail;
     using enum EqmomEventStatus;
 
     using eqmom_source_detail::SubstepSchedule;
+    if (replay)
+        *replay = {.provisional = replay->provisional, .trace = replay->trace};
+    const bool provisional = replay && replay->provisional && schedule && !schedule->leaves.empty();
+    auto* trace = replay && replay->trace ? replay : nullptr;
     if (!(controls.relative_tolerance > 0 && controls.relative_tolerance < 1 &&
             nonnegative(controls.absolute_moment_tolerance) && nonnegative(controls.absolute_mass_tolerance_kg) &&
             controls.max_halvings <= 20))
@@ -404,6 +445,7 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
     NativeMaterialSteps accepted_material;
     Sum lower_exits;
     std::size_t next_leaf = 0, attempts = 0, refinements = 0, crossing_refinements = 0;
+    std::size_t sequence = 0;
     const auto run = [&](const CellSpeciesState& stocks, const EqmomPopulationState& state, EqmomEventBatch& trial,
                          TrialStorage storage)
     {
@@ -411,7 +453,7 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
             storage.film_reuse = &window_coefficients;
         storage.routed_policy = routed_policy;
         storage.panel_stats = panel_stats;
-        if (attempts > std::numeric_limits<std::uint64_t>::max() - batch.substep_id)
+        if (sequence > std::numeric_limits<std::uint64_t>::max() - batch.substep_id)
             return rejected(InvalidInput, "Overflowed EQMOM substep sequence.");
         if (stage_events)
         {
@@ -423,8 +465,17 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
             events.bulk_volume_m3 = trial.bulk_volume_m3;
             trial = std::move(events);
         }
-        trial.substep_id = batch.substep_id + attempts++;
-        return advance_trial(schema, stocks, state, trial, controls.source, beta_reduction, reduce_resolved, storage);
+        trial.substep_id = batch.substep_id + sequence++;
+        ++attempts;
+        auto advance =
+            advance_trial(schema, stocks, state, trial, controls.source, beta_reduction, reduce_resolved, storage);
+        // A recovered shape is admissible only on the certified path.
+        // Discard all provisional state and let the owner retry collectively.
+        if (provisional && advance.accepted() &&
+            (storage.compact ? storage.compact->reduced
+                             : !advance.replay.empty() && advance.replay.front()->beta_reduction))
+            return rejected(IntegrationFailure, "EQMOM provisional replay requires certified Beta reduction.");
+        return advance;
     };
     const auto solve = [&](auto&& self, const CellSpeciesState& stocks, const EqmomPopulationState& state,
                            const EqmomEventBatch& interval, unsigned depth, std::uint32_t node, bool retain_partition,
@@ -456,7 +507,14 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
         // both before borrowing the first endpoint for the second half.
         std::optional<ClosureStorage> shared;
         std::optional<FilmCoefficientReuse> film_reuse;
-        if (!retain_partition)
+        if (!retain_partition && provisional)
+        {
+            // Reserve the full trial's ID so half-step receipts have exactly
+            // the same identity as certified replay on this partition.
+            ++sequence;
+            ++replay->skipped;
+        }
+        else if (!retain_partition)
         {
             film_reuse.emplace();
             whole = interval;
@@ -486,12 +544,12 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
                     .compact = receipts ? &first_compact : nullptr,
                     .shared = &shared,
                     .successor = &successor,
-                    .film_reuse = &*film_reuse,
+                    .film_reuse = film_reuse ? &*film_reuse : nullptr,
                     .material = material ? &first_material : nullptr,
                     .measure = path(start, midpoint)});
             film_reuse.reset();
             shared.reset();
-            if (!refineable(first.status))
+            if ((provisional && !first.accepted()) || !refineable(first.status))
                 return first;
             EqmomPopulationAdvance second;
             const auto witness = [&](EqmomPopulationAdvance failure, const char* stage)
@@ -550,11 +608,12 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
                         .borrowed = {&successor, &first.endpoint->moments, &first.endpoint->quadrature},
                         .material = material ? &second_material : nullptr,
                         .measure = path(midpoint, finish)});
-                if (!refineable(second.status))
+                if ((provisional && !second.accepted()) || !refineable(second.status))
                     return second;
-                if (full.accepted() && second.accepted())
+                if (provisional || (full.accepted() && second.accepted()))
                 {
-                    const auto errors = compare_steps(schema, full, first, second, controls);
+                    const auto errors =
+                        provisional ? StepErrors{} : compare_steps(schema, full, first, second, controls);
                     if (!errors.moment && !errors.crossing)
                     {
                         if (schedule && node != 1)
@@ -571,6 +630,8 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
                         }
                         return join(schema, std::move(first), std::move(second));
                     }
+                    if (trace)
+                        note_comparison(*trace, schema, node, errors, controls.relative_tolerance);
                     if (exhausted)
                         return witness(exhausted_comparison(schema, errors), "comparison");
                     if (errors.crossing)
@@ -584,6 +645,16 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
                 if (!full.accepted())
                     return witness(exhausted_trial("Full step", full), "full");
                 return witness(exhausted_trial("First half-step", first), "left");
+            }
+            if (trace && trace->status == Accepted && (!full.accepted() || !first.accepted() || !second.accepted()))
+            {
+                // A failed trial has no finite error ratio. Preserve the first
+                // such event in preference to any subsequent numeric mismatch.
+                trace->reason = !full.accepted() ? "full" : !first.accepted() ? "half1" : "half2";
+                trace->status = !full.accepted() ? full.status : !first.accepted() ? first.status : second.status;
+                trace->leaf = node;
+                trace->segment = trace->slot = 0;
+                trace->ratio = 0.;
             }
             ++refinements;
         }
@@ -644,7 +715,7 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
     PositiveRulePolicy routed_policy, PanelStatistics* panel_stats)
 {
     return advance_impl(schema, species, population, batch, controls, stage_events, schedule, beta_reduction,
-        reduce_resolved, receipts, material, routed_policy, panel_stats, nullptr);
+        reduce_resolved, receipts, material, routed_policy, panel_stats, nullptr, nullptr);
 }
 
 EqmomPopulationAdvance eqmom_source_detail::advance_window_substepped(const EqmomPopulationSchema& schema,
@@ -652,13 +723,13 @@ EqmomPopulationAdvance eqmom_source_detail::advance_window_substepped(const Eqmo
     const EqmomSubstepControls& controls, const eqmom_source_detail::StageEvents& stage_events,
     eqmom_source_detail::SubstepSchedule* schedule, const EqmomBetaReductionPolicy* beta_reduction,
     bool reduce_resolved, BoussinesqSourceReceipts* receipts, NativeMaterialSteps* material,
-    PositiveRulePolicy routed_policy, PanelStatistics* panel_stats)
+    PositiveRulePolicy routed_policy, PanelStatistics* panel_stats, ReplayControl* replay)
 {
     eqmom_event_detail::CohortCache cache;
     const bool eligible =
         schema.has_overlap() && schema.closure_versions().packing == EqmomPackingVersion::NativeCubicBeta1;
     return advance_impl(schema, species, population, batch, controls, stage_events, schedule, beta_reduction,
-        reduce_resolved, receipts, material, routed_policy, panel_stats, eligible ? &cache : nullptr);
+        reduce_resolved, receipts, material, routed_policy, panel_stats, eligible ? &cache : nullptr, replay);
 }
 
 EqmomPopulationAdvance advance_eqmom_population_substepped(const EqmomPopulationSchema& schema,

@@ -5,6 +5,7 @@
 
 #include "MoM/details/EqmomNodePreview.hh"
 #include "equations/details/EqmomPanelTrace.hh"
+#include "equations/details/EqmomReplay.hh"
 #include "equations/details/ReactingSpeciesArithmetic.hh"
 
 #include <algorithm>
@@ -114,6 +115,9 @@ bool ReactingGasModel<Pack, MeshType>::advance_eqmom_cell(
     {
         const Reacting::EqmomPopulationState start{numbers.front().number, d_eqmom_shapes[owned]};
         auto* schedule = d_eqmom_source_schedule.empty() ? nullptr : &d_eqmom_source_schedule[owned];
+        auto* replay = step_data.replay_batch ? step_data.replay_batch->prepare(
+                                                    owned, environment.temperature, environment.absolutePressure)
+                                              : nullptr;
         const Reacting::EqmomSubstepControls controls{
             .source = {.minimum_overlap_transfer_mass_kg = model.minimum_overlap_transfer_mass_kg},
             .relative_tolerance = accuracy,
@@ -128,7 +132,7 @@ bool ReactingGasModel<Pack, MeshType>::advance_eqmom_cell(
             {
                 jobs.push_back({owned,
                     {model.schema, std::move(state), start, std::move(batch), std::move(stages),
-                        schedule ? std::optional{*schedule} : std::nullopt, controls},
+                        schedule ? std::optional{*schedule} : std::nullopt, controls, replay},
                     std::move(numbers), std::move(populationLedger), std::move(changes), {}, {}});
             }
             catch (...)
@@ -143,7 +147,7 @@ bool ReactingGasModel<Pack, MeshType>::advance_eqmom_cell(
         auto* stats = step_data.serial_panel_stats ? &*step_data.serial_panel_stats : nullptr;
         auto result = accuracy > 0 ? Reacting::eqmom_source_detail::advance_window_substepped(*model.schema, state,
                                          start, batch, controls, stage_events, schedule, beta_reduction, false,
-                                         &receipts, nullptr, Eqmom::PositiveRulePolicy::KernelAdapted, stats)
+                                         &receipts, nullptr, Eqmom::PositiveRulePolicy::KernelAdapted, stats, replay)
                                    : Reacting::eqmom_source_detail::advance_once(*model.schema, state, start, batch,
                                          controls.source, beta_reduction, false, &receipts, nullptr,
                                          Eqmom::PositiveRulePolicy::KernelAdapted, stats);
@@ -162,6 +166,12 @@ void ReactingGasModel<Pack, MeshType>::report_species_source_failure(const Speci
     auto& event_capability = step_data.event_capability;
     auto& visiting = step_data.visiting;
 
+    // Report only the certified retry's first failure to the host.
+    if (step_data.replay_batch && step_data.replay_batch->provisional)
+    {
+        step_data.replay_batch->source_failed = true;
+        return;
+    }
     if (event_capability && event_capability->report_failure && visiting < volumes.size())
         try
         {
@@ -179,6 +189,7 @@ void ReactingGasModel<Pack, MeshType>::preview_species_sources(SpeciesAdvanceSta
 
     const auto [event_capability, admits_prepared] = Eqmom::inspect_prepared_eqmom(d_options);
     step_data.event_capability = event_capability;
+    step_data.replay_batch = Eqmom::ReplayScope::current(this);
     Eqmom::EqmomNodePreview* node = nullptr;
     if constexpr (std::same_as<Pack, DefaultTpetraTypes> && std::same_as<MeshType, MeshHandle<Pack>>)
         node = Eqmom::EqmomNodePreview::current(this);

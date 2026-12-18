@@ -50,7 +50,7 @@ EqmomPreviewResult evaluate_eqmom_preview(
         controls.relative_tolerance > 0
             ? advance_window_substepped(*task.schema, task.stocks, task.population, task.batch, controls, task.stages,
                   task.schedule ? &*task.schedule : nullptr, reduction, false, &result.receipts, nullptr,
-                  PositiveRulePolicy::KernelAdapted, panel_stats)
+                  PositiveRulePolicy::KernelAdapted, panel_stats, task.replay)
             : advance_once(*task.schema, task.stocks, task.population, task.batch, controls.source, reduction, false,
                   &result.receipts, nullptr, PositiveRulePolicy::KernelAdapted, panel_stats);
     if (!result.advance.accepted())

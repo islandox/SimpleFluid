@@ -90,6 +90,22 @@ private:
 
 using StageEvents = std::function<EqmomEventBatch(const CellSpeciesState&, double start_time_s, double duration_s)>;
 
+/** Per-cell scratch for one ALE corrector. Only a nonempty retained tree may
+ * skip estimates. A provisional endpoint is never a temporal certificate.
+ * The diagnostic describes the worst active comparison or a trial rejection.
+ */
+struct ReplayControl
+{
+    bool provisional = false;
+    bool trace = false;
+    std::size_t skipped = 0;
+    std::uint32_t leaf = 0;
+    std::size_t segment = 0, slot = 0;
+    const char* reason = "none";
+    double ratio = 0.;
+    EqmomEventStatus status = EqmomEventStatus::Accepted;
+};
+
 struct SubstepSchedule
 {
     // Chronological accuracy-test intervals in the dyadic tree rooted at 1.
@@ -148,7 +164,8 @@ using NativeMaterialSteps = std::vector<NativeMaterialStep>;
     const EqmomEventBatch& interval, const EqmomSubstepControls& controls, const StageEvents& stage_events,
     SubstepSchedule* schedule = nullptr, const EqmomBetaReductionPolicy* beta_reduction = nullptr,
     bool reduce_resolved = false, BoussinesqSourceReceipts* receipts = nullptr, NativeMaterialSteps* material = nullptr,
-    PositiveRulePolicy routed_policy = PositiveRulePolicy::KernelAdapted, PanelStatistics* panel_stats = nullptr);
+    PositiveRulePolicy routed_policy = PositiveRulePolicy::KernelAdapted, PanelStatistics* panel_stats = nullptr,
+    ReplayControl* replay = nullptr);
 
 // Mixed-reference stepper for explicit regression controls only.
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL EqmomPopulationAdvance advance_substepped(const EqmomPopulationSchema& schema,

@@ -20,6 +20,7 @@ struct EqmomPreviewTask
     StageEvents stages;
     std::optional<SubstepSchedule> schedule;
     EqmomSubstepControls controls;
+    ReplayControl* replay = nullptr; ///< Borrowed from the issuing owner through the worker join.
 };
 
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL StageEvents prepare_eqmom_stages(
