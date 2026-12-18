@@ -4,6 +4,7 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
+#include <bit>
 #include <charconv>
 #include <chrono>
 #include <climits>
@@ -20,6 +21,7 @@
 #include <stdexcept>
 #include <string_view>
 #include <thread>
+#include <utility>
 #include <vector>
 
 #ifdef __linux__
@@ -285,57 +287,183 @@ struct FpControl
     }
 };
 
+// POSIX shared memory is zero-filled on creation. Only lock-free operations
+// may touch these words across processes. Neither futex sequence is reset.
+struct NodeShared
+{
+    std::uint32_t wake, core_wake;
+    std::array<std::uint64_t, 16> free_cores;
+
+    void notify() noexcept
+    {
+        __atomic_add_fetch(&core_wake, 1u, __ATOMIC_ACQ_REL);
+        syscall(SYS_futex, &core_wake, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+    }
+
+    void release(std::size_t core) noexcept
+    {
+        __atomic_fetch_or(&free_cores[core / 64], std::uint64_t{1} << (core % 64), __ATOMIC_RELEASE);
+        notify();
+    }
+
+    std::optional<std::size_t> claim(std::size_t cores) noexcept
+    {
+        for (std::size_t i = 0; i < (cores + 63) / 64; ++i)
+        {
+            auto& word = free_cores[i];
+            auto available = __atomic_load_n(&word, __ATOMIC_ACQUIRE);
+            while (available)
+            {
+                const auto remaining = available & (available - 1);
+                if (__atomic_compare_exchange_n(
+                        &word, &available, remaining, false, __ATOMIC_ACQ_REL, __ATOMIC_ACQUIRE))
+                    return i * 64 + std::countr_zero(available);
+            }
+        }
+        return {};
+    }
+};
+
+struct CoreRange
+{
+    std::size_t first = 0, count = 0;
+};
+
+// One synchronous dispatch. All masks and job storage outlive the last
+// helper's restoration, including when the parent vetoes threaded execution.
+struct Wave
+{
+    const Mask& original;
+    const std::vector<Mask>& cores;
+    CoreRange initial;
+    NodeShared* shared;
+    const FpControl& fp;
+    std::size_t count;
+    void* payload;
+    void (*job)(void*, std::size_t) noexcept;
+    std::atomic<std::size_t> next{0}, active{initial.count}, peak{initial.count};
+    std::atomic<bool> local_done{false};
+
+    std::size_t lanes() const noexcept { return shared ? std::min(cores.size(), count) : initial.count; }
+
+    std::optional<std::size_t> await_core() noexcept
+    {
+        for (;;)
+        {
+            // Sample before scanning so a concurrent release either supplies a
+            // bit or changes the expected value and prevents a lost wakeup.
+            const auto seen = __atomic_load_n(&shared->core_wake, __ATOMIC_ACQUIRE);
+            if (local_done.load(std::memory_order_acquire) || next.load(std::memory_order_relaxed) >= count)
+                return {};
+            if (const auto core = shared->claim(cores.size()))
+                return core;
+            if (local_done.load(std::memory_order_acquire) || next.load(std::memory_order_relaxed) >= count)
+                return {};
+            const timespec watchdog{0, 50000000};
+            if (syscall(SYS_futex, &shared->core_wake, FUTEX_WAIT, seen, &watchdog, nullptr, 0) < 0 &&
+                errno != EAGAIN && errno != EINTR && errno != ETIMEDOUT)
+                return {};
+        }
+    }
+
+    void compute() noexcept
+    {
+        for (;;)
+        {
+            const auto index = next.fetch_add(1, std::memory_order_relaxed);
+            if (index >= count)
+                return;
+            if (shared && index + 1 == count)
+            {
+                local_done.store(true, std::memory_order_release);
+                shared->notify();
+            }
+            job(payload, index);
+        }
+    }
+
+    bool execute(std::size_t index, bool work, Mask& scratch) noexcept
+    {
+        auto core = initial.first + index;
+        if (index >= initial.count)
+        {
+            if (!work)
+                return true;
+            const auto claimed = await_core();
+            if (!claimed)
+                return true;
+            core = *claimed;
+            if (!fp.install() || !bind(cores[core], scratch))
+            {
+                // A failed bind may already have changed the affinity.
+                if (!bind(original, scratch))
+                    return false;
+                shared->release(core);
+                return true;
+            }
+            const auto current = active.fetch_add(1, std::memory_order_relaxed) + 1;
+            auto high = peak.load(std::memory_order_relaxed);
+            while (high < current && !peak.compare_exchange_weak(high, current, std::memory_order_relaxed))
+            {
+            }
+        }
+        if (work)
+            compute();
+        const bool restored = bind(original, scratch);
+        if (!restored || (work && !fp.install()))
+            return false;
+        if (shared && work)
+        {
+            active.fetch_sub(1, std::memory_order_relaxed);
+            shared->release(core);
+        }
+        return true;
+    }
+};
+
 class WorkerPool
 {
 public:
-    void prepare(const Mask& original, const std::vector<Mask>& lanes, const FpControl& fp)
+    void grow(const Wave& wave)
     {
-        const auto wanted = lanes.size() - 1;
-        while (helpers_.size() < wanted)
+        while (helpers_.size() + 1 < wave.lanes())
         {
             const auto index = helpers_.size() + 1;
-            helpers_.emplace_back([this, index, original, scratch = original]() mutable
-            {
-                worker(index, original, scratch);
-            });
+            helpers_.emplace_back([this, index, mask = wave.original]() mutable { worker(index, mask); });
         }
+    }
+
+    // No more allocations once the helpers can see the wave.
+    bool prepare(Wave& wave, Mask& scratch) noexcept
+    {
         {
             std::lock_guard guard(lock_);
-            lanes_ = &lanes;
-            fp_ = &fp;
+            wave_ = &wave;
             ready_ = finished_ = 0;
             bad_ = restore_failed_ = released_ = compute_ = false;
             ++generation_;
         }
         signal_.notify_all();
-    }
-
-    bool ready()
-    {
+        const bool owner_ready = wave.fp.install() && bind(wave.cores[wave.initial.first], scratch);
         std::unique_lock guard(lock_);
-        signal_.wait(guard, [&] { return ready_ + 1 == lanes_->size(); });
-        return !bad_;
+        signal_.wait(guard, [&] { return ready_ + 1 == wave.lanes(); });
+        return owner_ready && !bad_;
     }
 
-    bool run(bool work, std::size_t count, void* payload, void (*job)(void*, std::size_t) noexcept)
+    bool run(bool work, Mask& scratch)
     {
         {
             std::lock_guard guard(lock_);
             compute_ = work;
-            count_ = count;
-            payload_ = payload;
-            job_ = job;
-            next_.store(0, std::memory_order_relaxed);
             released_ = true;
         }
         signal_.notify_all();
-        if (work)
-            compute();
+        // Return the owner's core as soon as it drains, before joining helpers.
+        const bool restored = wave_->execute(0, work, scratch);
         std::unique_lock guard(lock_);
-        signal_.wait(guard, [&] { return finished_ + 1 == lanes_->size(); });
-        const bool restored = !restore_failed_;
-        lanes_ = nullptr;
-        return restored;
+        signal_.wait(guard, [&] { return finished_ + 1 == wave_->lanes(); });
+        wave_ = nullptr;
+        return restored && !restore_failed_;
     }
 
     ~WorkerPool()
@@ -352,40 +480,26 @@ private:
     std::mutex lock_;
     std::condition_variable signal_;
     std::vector<std::jthread> helpers_;
-    const std::vector<Mask>* lanes_ = nullptr;
-    const FpControl* fp_ = nullptr;
-    std::size_t generation_ = 0, ready_ = 0, finished_ = 0, count_ = 0;
+    Wave* wave_ = nullptr;
+    std::size_t generation_ = 0, ready_ = 0, finished_ = 0;
     bool bad_ = false, restore_failed_ = false, released_ = false, compute_ = false, stopping_ = false;
-    void* payload_ = nullptr;
-    void (*job_)(void*, std::size_t) noexcept = nullptr;
-    std::atomic<std::size_t> next_{0};
 
-    void compute() noexcept
-    {
-        for (;;)
-        {
-            const auto index = next_.fetch_add(1, std::memory_order_relaxed);
-            if (index >= count_)
-                return;
-            job_(payload_, index);
-        }
-    }
-
-    void worker(std::size_t index, const Mask& original, Mask& scratch)
+    void worker(std::size_t index, Mask& scratch)
     {
         std::unique_lock guard(lock_);
         std::size_t seen = 0;
         for (;;)
         {
-            signal_.wait(guard, [&] { return stopping_ || (generation_ != seen && lanes_); });
+            signal_.wait(guard, [&] { return stopping_ || (generation_ != seen && wave_); });
             if (stopping_)
                 return;
             seen = generation_;
-            if (index >= lanes_->size())
+            auto& wave = *wave_;
+            if (index >= wave.lanes())
                 continue;
-            const auto& lane = (*lanes_)[index];
             guard.unlock();
-            const bool ready = fp_->install() && bind(lane, scratch);
+            const bool ready = index >= wave.initial.count ||
+                               (wave.fp.install() && bind(wave.cores[wave.initial.first + index], scratch));
             guard.lock();
             bad_ |= !ready;
             ++ready_;
@@ -393,9 +507,7 @@ private:
             signal_.wait(guard, [&] { return released_; });
             const bool work = compute_;
             guard.unlock();
-            if (work)
-                compute();
-            const bool restored = bind(original, scratch);
+            const bool restored = wave.execute(index, work, scratch);
             guard.lock();
             restore_failed_ |= !restored;
             ++finished_;
@@ -418,15 +530,16 @@ struct EqmomNodePreview::State
     std::vector<std::array<std::uint64_t, 2>> work;
 #ifdef __linux__
     std::optional<CpuGrant> grant;
-    std::vector<int> cores;
+    std::vector<Mask> cores;
     std::unique_ptr<WorkerPool> pool;
-    std::uint32_t* wake = nullptr;
+    NodeShared* shared = nullptr;
+    std::size_t peak_lanes = 0;
     std::uint32_t target = 0;
 
     void open_wake()
     {
-        if (std::getenv("SIMPLEFLUID_EQMOM_NODE_DISABLE_FUTEX") || local_size < 2 ||
-            !__atomic_always_lock_free(sizeof(std::uint32_t), nullptr))
+        if (local_size < 2 || !__atomic_always_lock_free(sizeof(std::uint32_t), nullptr) ||
+            !__atomic_always_lock_free(sizeof(std::uint64_t), nullptr))
             return;
         // A common veto is handled by the caller before entering this method.
         std::array<char, 96> name{};
@@ -436,7 +549,11 @@ struct EqmomNodePreview::State
             std::snprintf(name.data(), name.size(), "/sf-eqmom-%ld-%lld", static_cast<long>(getpid()),
                 static_cast<long long>(Clock::now().time_since_epoch().count()));
             fd = shm_open(name.data(), O_CREAT | O_EXCL | O_RDWR, 0600);
-            if (fd < 0 || ftruncate(fd, sizeof(std::uint32_t)) != 0)
+            // Touch the backing store before mapping. A sparse tmpfs file can
+            // otherwise fault with SIGBUS when /dev/shm has no pages left.
+            const NodeShared empty{};
+            if (fd < 0 || ftruncate(fd, sizeof(NodeShared)) != 0 ||
+                syscall(SYS_write, fd, &empty, sizeof(empty)) != sizeof(empty))
             {
                 if (fd >= 0)
                 {
@@ -454,18 +571,18 @@ struct EqmomNodePreview::State
             fd = shm_open(name.data(), O_RDWR, 0);
         if (fd >= 0)
         {
-            auto* address = mmap(nullptr, sizeof(std::uint32_t), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
+            auto* address = mmap(nullptr, sizeof(NodeShared), PROT_READ | PROT_WRITE, MAP_SHARED, fd, 0);
             close(fd);
             if (address != MAP_FAILED)
-                wake = static_cast<std::uint32_t*>(address);
+                shared = static_cast<NodeShared*>(address);
         }
-        const int failed = max_vote(node, wake == nullptr);
+        const int failed = max_vote(node, shared == nullptr);
         if (local_rank == 0)
             shm_unlink(name.data());
-        if (failed && wake)
+        if (failed && shared)
         {
-            munmap(wake, sizeof(*wake));
-            wake = nullptr;
+            munmap(shared, sizeof(NodeShared));
+            shared = nullptr;
         }
     }
 
@@ -503,6 +620,7 @@ struct EqmomNodePreview::State
         const auto count = static_cast<int>(grant->original.bits.size());
         checked(MPI_Allgather(grant->original.bits.data(), count, MPI_UNSIGNED_LONG, all_masks.data(), count,
                     MPI_UNSIGNED_LONG, node), parent);
+        std::vector<int> ids;
         try
         {
             const auto online = cpu_list(read_line("/sys/devices/system/cpu/online"));
@@ -512,7 +630,11 @@ struct EqmomNodePreview::State
                 if (static_cast<std::size_t>(cpu) < grant->original.bytes() * CHAR_BIT &&
                     std::ranges::binary_search(grant->allowed, cpu) && std::ranges::binary_search(online, cpu) &&
                     physical.insert(core_identity(cpu)).second && static_cast<int>(cores.size()) < grant->cap)
-                    cores.push_back(cpu);
+                {
+                    ids.push_back(cpu);
+                    auto& mask = cores.emplace_back(Mask{std::vector<unsigned long>(grant->original.bits.size())});
+                    CPU_SET_S(cpu, mask.bytes(), mask.ptr());
+                }
             };
             if (!grant->explicit_grant.empty())
                 for (const int cpu : grant->explicit_grant) add(cpu);
@@ -540,11 +662,23 @@ struct EqmomNodePreview::State
             }
         }
         catch (...) { failed = true; }
+        // Every shared bit must denote the same PU on every participant,
+        // even if topology changed during discovery.
+        const int n = max_vote(node, failed ? INT_MAX : static_cast<int>(ids.size()));
+        if (n == INT_MAX || max_vote(node, std::cmp_not_equal(n, ids.size())))
+        {
+            cores.clear();
+            return;
+        }
+        checked(MPI_Bcast(ids.data(), n, MPI_INT, 0, node), parent);
+        for (std::size_t i = 0; i < ids.size(); ++i)
+            if (!CPU_ISSET_S(ids[i], cores[i].bytes(), cores[i].ptr()))
+                failed = true;
         if (max_vote(node, failed))
             cores.clear();
     }
 
-    std::vector<Mask> assign() const
+    CoreRange assign() const
     {
         std::vector<std::size_t> allocations(local_size, 0);
         for (int r = 0; r < local_size; ++r)
@@ -555,14 +689,19 @@ struct EqmomNodePreview::State
         while (used < cores.size())
         {
             int selected = -1;
-            double largest = 0.;
+            // Compare weight / lanes exactly, independent of rank-local
+            // rounding modes. Denominators are bounded by the Linux CPU list.
+            std::uint64_t largest = 0, divisor = 1;
             for (int r = 0; r < local_size; ++r)
                 if (allocations[r] && allocations[r] < work[r][0])
                 {
-                    const double cost = static_cast<double>(work[r][1]) / static_cast<double>(allocations[r]);
-                    if (cost > largest)
+                    const std::uint64_t weight = work[r][1], lanes = allocations[r];
+                    if (selected < 0 || weight / lanes > largest / divisor ||
+                        (weight / lanes == largest / divisor &&
+                            (weight % lanes) * divisor > (largest % divisor) * lanes))
                     {
-                        largest = cost;
+                        largest = weight;
+                        divisor = lanes;
                         selected = r;
                     }
                 }
@@ -571,14 +710,8 @@ struct EqmomNodePreview::State
             ++allocations[selected];
             ++used;
         }
-        std::vector<Mask> lanes;
         const auto offset = std::accumulate(allocations.begin(), allocations.begin() + local_rank, std::size_t{0});
-        for (std::size_t i = 0; i < allocations[local_rank]; ++i)
-        {
-            auto& mask = lanes.emplace_back(Mask{std::vector<unsigned long>(grant->original.bits.size())});
-            CPU_SET_S(cores[offset + i], mask.bytes(), mask.ptr());
-        }
-        return lanes;
+        return {offset, allocations[local_rank]};
     }
 #endif
 
@@ -683,6 +816,9 @@ void EqmomNodePreview::run_jobs(
     auto& state = *state_;
     state.hint = false;
     state.idle = weights.empty();
+#ifdef __linux__
+    state.peak_lanes = !state.idle;
+#endif
     if (!max_vote(state.parent, !weights.empty()))
         return;
 
@@ -701,46 +837,60 @@ void EqmomNodePreview::run_jobs(
     checked(MPI_Allgather(local.data(), 2, MPI_UINT64_T, state.work.data(), 2, MPI_UINT64_T, state.node), state.parent);
 
 #ifdef __linux__
-    const auto idle = std::ranges::count_if(state.work, [](const auto& info) { return info[0] == 0; });
-    state.hint = state.wake && idle > 0 && idle < state.local_size &&
-        state.target <= UINT32_MAX - static_cast<unsigned>(state.local_size);
+    state.hint =
+        state.shared && state.local_size > 1 && state.target <= UINT32_MAX - static_cast<unsigned>(state.local_size);
     if (state.mode == 2)
     {
-        std::vector<Mask> lanes;
-        std::optional<Mask> scratch;
+        // Allgather requires every previous pool to have drained. The parent
+        // fallback vote below orders this reset before any new claim or return.
+        if (state.shared && state.local_rank == 0)
+            for (auto& word : state.shared->free_cores)
+                __atomic_store_n(&word, std::uint64_t{0}, __ATOMIC_RELEASE);
+        const auto owners = std::ranges::count_if(state.work, [](const auto& info) { return info[0] != 0; });
+        const bool dynamic = state.shared && owners >= 2 && state.cores.size() <= 64 * state.shared->free_cores.size();
+        std::optional<Wave> wave;
+        Mask scratch;
         FpControl fp;
-        bool bad = false, owner_bind_attempted = false, helpers_prepared = false;
+        bool bad = false;
         try
         {
-            if (!state.cores.empty())
-                lanes = state.assign();
-            if (!lanes.empty())
+            const auto initial = state.cores.empty() ? CoreRange{} : state.assign();
+            if (initial.count)
             {
                 scratch = state.grant->original;
                 if (!fp.capture())
                     throw std::runtime_error("Cannot establish EQMOM worker floating-point controls.");
                 if (!state.pool)
                     state.pool = std::make_unique<WorkerPool>();
-                state.pool->prepare(state.grant->original, lanes, fp);
-                helpers_prepared = true;
-                owner_bind_attempted = true;
-                bad = !bind(lanes.front(), *scratch);
-                bad |= !state.pool->ready();
+                wave.emplace(state.grant->original, state.cores, initial, dynamic ? state.shared : nullptr, fp,
+                    weights.size(), payload, job);
+                state.pool->grow(*wave);
             }
         }
-        catch (...) { bad = true; }
-        const auto active_owners = static_cast<std::size_t>(state.local_size - idle);
-        const bool fallback = max_vote(state.parent, bad || active_owners > state.cores.size());
+        catch (...)
+        {
+            wave.reset();
+            bad = true;
+        }
+        if (wave)
+            bad = !state.pool->prepare(*wave, scratch);
+        const bool fallback = max_vote(state.parent, bad || std::cmp_greater(owners, state.cores.size()));
         if (state.trace)
-            std::fprintf(stderr, "EQMOM_NODE_WORK rank=%d cells=%zu lanes=%zu\n",
-                state.rank, weights.size(), fallback || lanes.empty() ? std::size_t(!weights.empty()) : lanes.size());
-        const bool helpers_restored =
-            !helpers_prepared || state.pool->run(!fallback, weights.size(), payload, job);
-        const bool owner_restored = !owner_bind_attempted || bind(state.grant->original, *scratch);
-        if (!helpers_restored || !owner_restored)
-            MPI_Abort(state.parent, 1);
-        if (!fallback && !lanes.empty())
-            return;
+            std::fprintf(stderr, "EQMOM_NODE_WORK rank=%d cells=%zu lanes=%zu\n", state.rank, weights.size(),
+                fallback || !wave ? std::size_t(!weights.empty()) : wave->initial.count);
+        if (wave)
+        {
+            if (!state.pool->run(!fallback, scratch))
+            {
+                MPI_Abort(state.parent, 1);
+                std::terminate();
+            }
+            if (!fallback)
+            {
+                state.peak_lanes = wave->peak.load(std::memory_order_relaxed);
+                return;
+            }
+        }
     }
 #else
     if (state.mode == 2)
@@ -769,18 +919,18 @@ void EqmomNodePreview::finish(std::exception_ptr failure)
     if (state.hint)
     {
         state.target += static_cast<unsigned>(state.local_size);
-        const auto ticket = __atomic_add_fetch(state.wake, 1u, __ATOMIC_ACQ_REL);
+        const auto ticket = __atomic_add_fetch(&state.shared->wake, 1u, __ATOMIC_ACQ_REL);
         if (ticket == state.target)
-            syscall(SYS_futex, state.wake, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
+            syscall(SYS_futex, &state.shared->wake, FUTEX_WAKE, INT_MAX, nullptr, nullptr, 0);
         else
         {
             while (true)
             {
-                const auto seen = __atomic_load_n(state.wake, __ATOMIC_ACQUIRE);
+                const auto seen = __atomic_load_n(&state.shared->wake, __ATOMIC_ACQUIRE);
                 if (seen >= state.target)
                     break;
                 const timespec watchdog{0, 100000000};
-                if (syscall(SYS_futex, state.wake, FUTEX_WAIT, seen, &watchdog, nullptr, 0) == 0)
+                if (syscall(SYS_futex, &state.shared->wake, FUTEX_WAIT, seen, &watchdog, nullptr, 0) == 0)
                     continue;
                 if (errno == ETIMEDOUT)
                 {
@@ -807,9 +957,9 @@ void EqmomNodePreview::finish(std::exception_ptr failure)
     }
 #ifdef __linux__
     if (state.trace)
-        std::fprintf(stderr, "EQMOM_NODE_FENCE rank=%d futex=%d idle=%d wall=%.9g cpu=%.9g\n",
-            state.rank, state.hint, state.idle,
-            std::chrono::duration<double>(Clock::now() - begin).count(), thread_cpu() - cpu);
+        std::fprintf(stderr, "EQMOM_NODE_FENCE rank=%d futex=%d idle=%d wall=%.9g cpu=%.9g peak_lanes=%zu\n",
+            state.rank, state.hint, state.idle, std::chrono::duration<double>(Clock::now() - begin).count(),
+            thread_cpu() - cpu, state.peak_lanes);
 #else
     (void)begin;
 #endif
@@ -826,9 +976,9 @@ void EqmomNodePreview::close_collectively() noexcept
         return;
 #ifdef __linux__
     state_->pool.reset();
-    if (state_->wake)
-        munmap(state_->wake, sizeof(*state_->wake));
-    state_->wake = nullptr;
+    if (state_->shared)
+        munmap(state_->shared, sizeof(NodeShared));
+    state_->shared = nullptr;
 #endif
     if (state_->node != MPI_COMM_NULL)
         checked(MPI_Comm_free(&state_->node), state_->parent);
