@@ -2,9 +2,11 @@
  * @brief Per-step certification state for retained EQMOM partitions.
  */
 #pragma once
+#include <charconv>
 #include <cstddef>
 #include <cstdint>
 #include <cstdlib>
+#include <map>
 #include <string_view>
 #include <vector>
 
@@ -21,6 +23,48 @@ struct ReplayGuard
     unsigned long long skipped = 0;
     unsigned retries = 0;
     std::vector<std::uint8_t> previous_active;
+
+    std::map<std::size_t, std::vector<std::uint32_t>> watched;
+
+    void read_watch(int step) noexcept
+    {
+        const char* env = std::getenv("SIMPLEFLUID_ALE_LEAF_WATCH");
+        if (!env || !*env)
+            return;
+        try
+        {
+            std::string_view list(env);
+            while (!list.empty())
+            {
+                const auto comma = list.find(',');
+                const auto tuple = list.substr(0, comma);
+                list.remove_prefix(tuple.size() + (comma != list.npos));
+                const auto* end = tuple.data() + tuple.size();
+                const auto* next = tuple.data();
+                auto read = [&](auto& value, bool last = false)
+                {
+                    const auto [p, ec] = std::from_chars(next, end, value);
+                    if (ec != std::errc{})
+                        return false;
+                    if (last)
+                        return p == end;
+                    if (p == end || *p != ':')
+                        return false;
+                    next = p + 1;
+                    return true;
+                };
+                int requested;
+                std::size_t owned;
+                std::uint32_t node;
+                if (read(requested) && requested == step && read(owned) && read(node, true) && node)
+                    watched[owned].push_back(node);
+            }
+        }
+        catch (...)
+        {
+            watched.clear();
+        }
+    }
 
     static bool flag(const char* name)
     {

@@ -12,6 +12,7 @@
 #include <bit>
 #include <cstdint>
 #include <cstdio>
+#include <map>
 #include <span>
 #include <vector>
 
@@ -26,6 +27,12 @@ class SIMPLEFLUID_EQUATIONS_LOCAL ReplayBatch
         double temperature = 0., pressure = 0.;
     };
 
+    struct WatchedCell
+    {
+        ReplayControl control;
+        LeafWatch watch;
+    };
+    std::map<std::size_t, WatchedCell> watched;
     std::vector<Cell> cells;
     std::vector<std::uint8_t>* previous_active = nullptr;
     std::vector<std::uint8_t> active;
@@ -34,6 +41,27 @@ public:
     bool provisional, trace;
     bool source_failed = false;
     ReplayBatch(bool provisional, bool trace) : provisional(provisional), trace(trace) {}
+    void configure_watch(const std::map<std::size_t, std::vector<std::uint32_t>>& requests) noexcept
+    {
+        try
+        {
+            for (const auto& [owned, nodes] : requests)
+                watched[owned].watch.nodes = nodes;
+        }
+        catch (...)
+        {
+            watched.clear();
+        }
+    }
+
+    void flush_watch(int step, int corrector, int rank) const noexcept
+    {
+        for (const auto& [owned, cell] : watched)
+            for (const auto& line : cell.watch.records)
+                std::fprintf(stderr, "ALE_LEAF_WATCH step=%d corrector=%d rank=%d cell=%zu %s\n", step, corrector, rank,
+                    owned, line.c_str());
+    }
+
     void resize(std::size_t size, std::vector<std::uint8_t>* previous = nullptr)
     {
         previous_active = previous;
@@ -51,10 +79,26 @@ public:
             previous_active->swap(active);
     }
 
-    ReplayControl* prepare(std::size_t owned, double temperature, double pressure)
+    ReplayControl* prepare(std::size_t owned, double temperature, double pressure, double liquid_volume = 0.)
     {
         if (previous_active)
             active.at(owned) = 1;
+        LeafWatch* watch = nullptr;
+        if (!watched.empty())
+        {
+            if (auto it = watched.find(owned); it != watched.end())
+            {
+                watch = &it->second.watch;
+                watch->temperature = temperature;
+                watch->pressure = pressure;
+                watch->liquid_volume = liquid_volume;
+                if (!provisional && !trace)
+                {
+                    it->second.control.watch = watch;
+                    return &it->second.control;
+                }
+            }
+        }
         if (!provisional && !trace)
             return nullptr;
         // An inactive cell can retain an old nonempty tree. Require a
@@ -62,7 +106,7 @@ public:
         const bool eligible =
             provisional && previous_active && owned < previous_active->size() && (*previous_active)[owned];
         auto& cell = cells.at(owned);
-        cell.control = {.provisional = eligible, .trace = trace};
+        cell.control = {.provisional = eligible, .trace = trace, .watch = watch};
         if (trace)
         {
             cell.temperature = temperature;
@@ -163,10 +207,11 @@ public:
             const auto& why = cell.control;
             std::fprintf(stderr,
                 "ALE_SCHEDULE_CELL step=%lld corrector=%zu rank=%d cell=%zu old_leaves=%zu new_leaves=%zu old_depth=%u "
-                "new_depth=%u leaf=%u segment=%zu slot=%zu reason=%s status=%d err_over_rtol=%.17g T=%.17g P=%.17g\n",
+                "new_depth=%u leaf=%u segment=%zu slot=%zu reason=%s status=%d err_over_rtol=%.17g T=%.17g P=%.17g "
+                "diagnostic=\"%s\"%s\n",
                 step, corrector, comm.getRank(), change.owned, change.old_count, change.new_count, change.old_depth,
                 change.new_depth, why.leaf, why.segment, why.slot, why.reason, static_cast<int>(why.status), why.ratio,
-                cell.temperature, cell.pressure);
+                cell.temperature, cell.pressure, why.diagnostic.c_str(), why.children.c_str());
         }
     }
 };

@@ -366,8 +366,14 @@ on all ranks before starting a step. They add no restart state.
   histogram columns are depth, previous leaves and current leaves. An empty
   schedule represents the root. The ratio is the worst failing relative
   discrepancy divided by the relative tolerance. A discrete trial failure
-  takes precedence and supplies its status instead. Successful near-misses
-  are not logged. Diagnostics never repeat a stage callback.
+  takes precedence and supplies its status, single-line diagnostic and
+  any direct child splits.
+- `SIMPLEFLUID_ALE_LEAF_WATCH=11:8117:26,11:8319:31` selects comma-separated
+  step, owner-local cell and binary node triples. Each rank independently
+  logs matching trials and direct children on every corrector after workers
+  finish. Values use decimal and hexadecimal notation. A status of -1 marks
+  a leg that did not run. The error ratio appears only for a certified
+  comparison. Diagnostics never repeat a stage callback.
 
 ## Shared-node EQMOM source previews
 

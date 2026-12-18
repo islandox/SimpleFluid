@@ -9,6 +9,7 @@
 #include <functional>
 #include <memory>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <type_traits>
 #include <utility>
@@ -90,6 +91,13 @@ private:
 
 using StageEvents = std::function<EqmomEventBatch(const CellSpeciesState&, double start_time_s, double duration_s)>;
 
+struct LeafWatch
+{
+    std::vector<std::uint32_t> nodes;
+    std::vector<std::string> records;
+    double temperature = 0., pressure = 0., liquid_volume = 0.;
+};
+
 /** Per-cell scratch for one ALE corrector. Only a nonempty retained tree may
  * skip estimates. A provisional endpoint is never a temporal certificate.
  * The diagnostic describes the worst active comparison or a trial rejection.
@@ -104,6 +112,8 @@ struct ReplayControl
     const char* reason = "none";
     double ratio = 0.;
     EqmomEventStatus status = EqmomEventStatus::Accepted;
+    LeafWatch* watch = nullptr;
+    std::string diagnostic{}, children{};
 };
 
 struct SubstepSchedule

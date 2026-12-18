@@ -83,6 +83,7 @@ MultiphysicsSolverCoupler<Pack>::PlanarALEStep::PlanarALEStep(MultiphysicsSolver
     if (eqmom_transport && coupler.d_reacting_gas_model->options().population_substep_relative_tolerance > 0)
     {
         auto& guard = replay_guard;
+        guard.read_watch(accepted_step + 1);
         guard.enabled = guard.flag("SIMPLEFLUID_ALE_PROVISIONAL_REPLAY");
         guard.diff = guard.flag("SIMPLEFLUID_ALE_SCHEDULE_DIFF_TRACE");
         guard.trace = guard.diff || guard.flag("SIMPLEFLUID_ALE_REPLAY_TRACE");

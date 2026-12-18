@@ -9888,7 +9888,7 @@ TEST(EqmomProvisionalReplay, ColdTreeIsCertifiedAndFailedHalfDoesNotRefineOrPubl
             {.relative_tolerance = .02, .absolute_moment_tolerance = 0., .max_halvings = 4},
             [&](const CellSpeciesState&, double start, double duration)
             {
-                if (start != .5 || duration != bad_duration)
+                if (start != .5 || (duration != bad_duration && !(bad_duration == .5 && duration == .25)))
                     return events;
                 auto unavailable = batch(schema, duration);
                 unavailable.birth_atoms = {{4096., .125, EqmomPhaseExchange::Dissolved}};
@@ -9911,12 +9911,27 @@ TEST(EqmomProvisionalReplay, ColdTreeIsCertifiedAndFailedHalfDoesNotRefineOrPubl
     EXPECT_EQ(receipts.exchanges, before.exchanges);
     EXPECT_EQ(receipts.substeps, before.substeps);
     replay.provisional = false;
+    Steps::LeafWatch watch;
+    watch.nodes = {3};
+    replay.watch = &watch;
     const auto refined = run(.5);
     ASSERT_TRUE(refined.accepted()) << refined.diagnostic;
     EXPECT_EQ(replay.leaf, 3u);
+    EXPECT_FALSE(replay.diagnostic.empty());
+    EXPECT_EQ(replay.diagnostic, rejected.diagnostic);
+    ASSERT_EQ(watch.records.size(), 3u);
+    EXPECT_TRUE(watch.records[0].starts_with("node=3 "));
+    EXPECT_NE(watch.records[0].find("full_diagnostic="), std::string::npos);
+    EXPECT_NE(watch.records[1].find("midpoint{atoms="), std::string::npos);
+    EXPECT_NE(replay.children.find("child={node=6 reason=full"), std::string::npos);
+    EXPECT_NE(replay.children.find(replay.diagnostic), std::string::npos);
+    EXPECT_TRUE(watch.records[1].starts_with("node=6 "));
+    EXPECT_TRUE(watch.records[2].starts_with("node=7 "));
+    EXPECT_NE(watch.records[2].find("err_over_rtol="), std::string::npos);
+    EXPECT_NE(watch.records[2].find("(0x"), std::string::npos);
     EXPECT_STREQ(replay.reason, "full");
     EXPECT_EQ(replay.status, Status::SpeciesDonorOverdraw);
-    EXPECT_EQ(schedule.leaves, (std::vector<std::uint32_t>{2, 6, 7}));
+    EXPECT_EQ(schedule.leaves, (std::vector<std::uint32_t>{2, 12, 13, 7}));
 }
 
 TEST(EqmomOverlapTest, WindowChronology)
