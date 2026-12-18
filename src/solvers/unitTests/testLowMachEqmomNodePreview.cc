@@ -312,6 +312,39 @@ TEST_F(LowMachEqmomNodePreview, OrderedSubstepsMatchOffWithOneActiveOwner)
     }
 }
 
+TEST_F(LowMachEqmomNodePreview, AllActiveOwnersPreserveNativeTrialDuringReclamation)
+{
+    Problem problem(grid({0., 1., 2., 3., 4.}, {0., 1., 2., 3., 4.}), seed);
+    problem.initialize();
+    const auto& mesh = *problem.mesh;
+    EXPECT_EQ(sum(mesh, int(mesh.num_owned_cells() > 0)), ranks());
+    ScopedSetting reference_mode(mode, "off");
+    Probe probe;
+    Coupler coupling(problem.flow, probe.controls(problem, Execution::DetachedThreadSafe));
+    const auto reference = coupling.preview(dt);
+    EXPECT_EQ(probe.helpers.load(), 0);
+
+    // At one initial lane per rank, a helper evaluation requires a returned core.
+    const bool delayed = mesh.owned_cell_map()->getComm()->getRank() == std::min(2, ranks() - 1);
+    ScopedSetting cap("SIMPLEFLUID_EQMOM_NODE_CORE_CAP", std::to_string(ranks()).c_str());
+    for (const auto* policy : {"sleep", "threads"})
+    {
+        SCOPED_TRACE(policy);
+        ScopedSetting execution(mode, policy);
+        probe.helpers = 0;
+        probe.delay_pending = delayed && ranks() > 1;
+        const auto candidate = coupling.preview(dt);
+        same_trial(candidate, reference);
+        EXPECT_FALSE(probe.delay_pending.load());
+        EXPECT_EQ(probe.misplaced.load(), 0);
+        if (std::string_view(policy) == "sleep" || ranks() == 1)
+            EXPECT_EQ(probe.helpers.load(), 0);
+        else if (delayed && std::getenv("SIMPLEFLUID_EQMOM_TEST_REQUIRE_HELPERS") &&
+                 !std::getenv("SIMPLEFLUID_EQMOM_NODE_DISABLE_FUTEX"))
+            EXPECT_GT(probe.helpers.load(), 0);
+    }
+}
+
 TEST_F(LowMachEqmomNodePreview, OwnerOnlyEventsAndUnavailableGrantsStayOnOwner)
 {
     for (const auto execution : {Execution::OwnerOnly, Execution::DetachedThreadSafe})

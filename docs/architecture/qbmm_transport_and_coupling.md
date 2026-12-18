@@ -365,15 +365,22 @@ takes one detached cell at a time with its own native
 stocks, stage events, and tentative dyadic schedule. The owner books the
 individual exchanges in owned order and swaps accepted schedules after
 publication. Workers use the owner's floating-point controls and never call
-MPI or access solver fields. The step restores affinities after each wave
-and explicitly closes the helper pool and node communicator on acceptance
-or coherent rejection. The core grant persists through the preview. Each
-wave assigns lanes using its active cell counts and schedule weights.
+MPI or access solver fields. The preview retains its core grant and
+explicitly closes the helper pool and node communicator on acceptance or
+coherent rejection.
 
-The Linux fence can use a process-shared 32-bit futex as a local arrival
-hint. MPI still supplies completion and failure status. A 100 ms watchdog
-services MPI while another local owner computes. Portable polling sleeps
-for 8–50 µs during remaining MPI waits. Set
-`SIMPLEFLUID_EQMOM_NODE_DISABLE_FUTEX=1` to measure portable polling and
-`SIMPLEFLUID_EQMOM_NODE_TRACE=1` to record lane allocation and fence wall
-and thread CPU time.
+Each threaded wave assigns one core per active owner, then distributes
+remaining cores by cell count and schedule weight. With multiple active
+owners and up to 1,024 granted cores, a shared bitmap lets waiting helpers
+claim cores as other lanes finish. Each lane restores its original affinity
+before returning its core. Helpers stop waiting when the last local job is
+claimed. The next wave gathers work after all lanes drain and clears the
+bitmap before the collective dispatch vote.
+
+On Linux, early finishers can sleep on a separate shared futex even when
+every rank started with work. A 100 ms watchdog services MPI, which supplies
+completion and failure status. If shared memory is unavailable or
+`SIMPLEFLUID_EQMOM_NODE_DISABLE_FUTEX=1`, assignments stay fixed and MPI
+polling uses 8–50 µs sleeps. With `SIMPLEFLUID_EQMOM_NODE_TRACE=1`,
+`EQMOM_NODE_WORK` records initial lanes and `EQMOM_NODE_FENCE` records
+peak concurrent lanes (`peak_lanes`), fence wall time and waiting-thread CPU time.
