@@ -49,6 +49,36 @@ void compare_film(const EqmomPopulationAdvance& observed, const EqmomPopulationA
     }
 }
 
+TEST(EqmomFilmRuleReuseTest, DisplacementCachesOnlyCertifiedCoordinatesForTheSameLayout)
+{
+    const auto schema = eqmom_test::native_overlap_schema();
+    const auto shifted = eqmom_test::run22_schema();
+    using namespace eqmom_source_detail;
+    const EqmomOverlap overlap(schema), other(shifted);
+    const double kg = eqmom_test::overlap_mass(schema, 0, .5);
+    for (const auto before : {std::nextafter(kg, 0.), std::nextafter(kg, 2 * kg)})
+    {
+        FilmGeometry geometry(before, kg);
+        for (auto r : {1u, 0u, 1u})
+        {
+            EXPECT_EQ(geometry.coordinate(overlap.coordinate(r)), overlap.coordinate(r).physical_mass_kg_to_local(kg));
+            EXPECT_EQ(geometry.coordinate(other.coordinate(r)), other.coordinate(r).physical_mass_kg_to_local(kg));
+        }
+        EXPECT_EQ(
+            overlap.crossing_mass_kg(0, geometry.start, geometry.finish), overlap.crossing_mass_kg(0, before, kg));
+        const auto donor = before < kg ? 0u : 1u;
+        for (const auto count : {1., 0x1p-1024})
+        {
+            FilmTransfer fresh, reused;
+            fresh.add(schema, overlap, donor, before, kg, count);
+            reused.add(schema, overlap, donor, geometry, count);
+            EXPECT_EQ(fresh.width, reused.width);
+            for (std::size_t k = 0; k < fresh.width; ++k)
+                EXPECT_EQ(fresh.moments[k].value(), reused.moments[k].value());
+        }
+    }
+}
+
 TEST(EqmomFilmRuleReuseTest, SharedRestrictionsPreserveFineTrialAcrossRejectionAndConcurrentSolves)
 {
     const auto schema = eqmom_test::native_overlap_schema();
@@ -120,6 +150,24 @@ TEST(EqmomFilmRuleReuseTest, SharedRestrictionsPreserveFineTrialAcrossRejectionA
     compare_film(run(half), reference);
     for (const auto policy : {Legacy, KernelAdapted})
         EXPECT_TRUE(std::ranges::any_of(rules.entries, [&](const auto& entry) { return entry.key.policy == policy; }));
+
+    ASSERT_GT(rules.protected_entries, 0u);
+    const auto key = rules.entries.front().key;
+    eqmom_source_detail::PanelStatistics pressure;
+    for (unsigned i = 1; i <= 16; ++i)
+    {
+        auto moving = half;
+        moving.duration_s += i / 128.;
+        const auto result = E::advance_trial(schema, input.species, input.population, moving, {}, nullptr, false,
+            {.shared = &shared, .panel_stats = &pressure});
+        ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    }
+    EXPECT_GT(pressure.rule_evictions, 0u);
+    EXPECT_EQ(rules.entries.front().key, key);
+    EXPECT_LE(rules.protected_entries, E::FilmRules::max_entries / 4);
+    EXPECT_LE(rules.protected_nodes, E::FilmRules::max_nodes / 4);
+    EXPECT_LE(pressure.peak_entries, E::FilmRules::max_entries);
+    EXPECT_LE(pressure.peak_nodes, E::FilmRules::max_nodes);
 
     auto broken = half;
     broken.film->values = [law, calls = 0](const EqmomSecondaryPoint& point, std::uint32_t regime) mutable

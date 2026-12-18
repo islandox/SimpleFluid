@@ -7,6 +7,7 @@
 #include "equations/CollectiveValidation.hh"
 #include "equations/details/BoussinesqEqmomReduction.hh"
 #include "materials/GasLiquidProperties.hh"
+#include "solvers/details/ALEGasLeaderTrace.hh"
 #include "solvers/details/coupling/PlanarALE.hh"
 #include "utils/CompensatedSum.hh"
 #include "utils/details/Binary64Arithmetic.hh"
@@ -32,7 +33,11 @@ template<TpetraTypePack Pack> void MultiphysicsSolverCoupler<Pack>::PlanarALESte
         [&]
         {
             if (coupler.species_surface_enabled())
+            {
                 gas_slots.emplace(coupler.d_reacting_gas_model->options().reaction_mechanism->catalog());
+                if (detail::ale_species::gas_leader_trace_enabled())
+                    gas_trace_corrector = 1;
+            }
             previous_gas_state = GasReference::capture(gas_state_layout(), [&](auto& sink) { visit_gas_state(sink); });
         });
 }
@@ -449,16 +454,22 @@ template<TpetraTypePack Pack> void MultiphysicsSolverCoupler<Pack>::PlanarALESte
     if (coupler.species_surface_enabled())
     {
         scalar_type local{};
+        std::optional<detail::ale_species::SnapshotLeaders> leaders;
+        if (gas_trace_corrector)
+            leaders.emplace();
         collective_detail::collective_local_validation(*d_solver.d_mesh, "ALE full species/event convergence",
             [&]
             {
                 trial.pending_gas_reference = GasReference::stage(
                     std::exchange(previous_gas_state, {}), gas_state_layout(),
-                    [&](auto& sink) { visit_gas_state(sink); }, last_local_species);
+                    [&](auto& sink) { visit_gas_state(sink); }, last_local_species, leaders ? &*leaders : nullptr);
                 local = last_local_species.residual;
             });
         Teuchos::reduceAll(
             *d_solver.d_mesh->owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 1, &local, &trial.gas_state_residual);
+        if (leaders)
+            detail::ale_species::trace_gas_leaders(d_solver.d_mesh->owned_cell_map()->getComm()->getRank(),
+                static_cast<long long>(accepted_step) + 1, gas_trace_corrector++, trial.gas_state_residual, *leaders);
         trial.gas_field_residual.fill(
             0); // The full-schema gate above is authoritative; no fixed-slot observation is retained.
         return;

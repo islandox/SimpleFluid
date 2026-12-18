@@ -119,6 +119,8 @@ template<TpetraTypePack Pack> struct MultiphysicsSolverCoupler<Pack>::PlanarALES
         last_pool_volume_tolerance{};
     scalar_type last_material_state_residual{}, last_gas_state_residual{}, last_thermal_state_residual{};
     detail::ale_species::SnapshotMaximum last_local_species;
+    // A schedule change can replay a corrector without appending residual history.
+    std::size_t gas_trace_corrector = 0;
     static constexpr scalar_type state_relative_tolerance{1.0e-10};
     std::vector<scalar_type> level_residual_history, target_change_history, continuity_maximum_history;
     std::vector<scalar_type> material_state_residual_history, gas_state_residual_history;

@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cfenv>
 #include <cmath>
 #include <sstream>
 #include <utility>
@@ -501,53 +502,51 @@ void reconcile_exhausted_family(SourceWork& work, const FilmInputs& inputs)
 }
 } // namespace
 
-FilmCoefficientReuse::Table::Table() {}
-
 bool FilmCoefficientReuse::begin(const EqmomImplicitFilm& film)
 {
     // A library that cannot recognize hidden RTTI across images simply uses
     // the supplied callback with its ordinary evaluation semantics.
     const auto* law = film.values.target<eqmom_source_detail::FrozenMassFilmLaw>();
-    if (std::exchange(first_, false))
+    const int rounding = std::fegetround();
+    if (!law || rounding == -1 || (law_ && (species_ != film.species || rounding_ != rounding || !law_->matches(*law))))
     {
-        if (!law)
-            return false;
-        law_ = *law;
-        species_ = film.species;
-        return true;
+        // A refreshed environment or opaque callback ends the old lifetime.
+        // Evaluate this stage directly and allow a later one to start fresh.
+        table_.reset();
+        law_.reset();
+        return false;
     }
-    collect_ = false;
-    return table_ && law && species_ == film.species && law_->matches(*law);
+    collect_ = window_ || !law_;
+    law_ = *law;
+    species_ = film.species;
+    rounding_ = rounding;
+    return true;
 }
 
 EqmomFilmValues FilmCoefficientReuse::values(
     const EqmomImplicitFilm& law, const EqmomSecondaryPoint& point, std::uint32_t regime)
 {
+    const std::size_t buckets = window_ ? window_buckets : comparison_buckets;
     if (!table_)
-        table_ = std::make_unique<Table>();
-    auto& table = *table_;
+        table_ = std::make_unique_for_overwrite<Bucket[]>(buckets);
     const auto bits = std::bit_cast<std::uint64_t>(point.physical_mass_kg);
-    constexpr auto mask = max_entries * 2 - 1;
-    // Mix the significand and exponent before indexing the power-of-two table.
     auto hash = bits ^ (static_cast<std::uint64_t>(regime) << 32);
     hash ^= hash >> 33;
     hash *= 0xff51afd7ed558ccdULL;
     hash ^= hash >> 33;
-    auto slot = static_cast<std::size_t>(hash) & mask;
-    // An odd stride visits every slot. Hash-dependent strides shorten probe chains at high occupancy.
-    const auto stride = 1 | (static_cast<std::size_t>(hash >> 32) & mask);
-    while (const auto index = table.index[slot])
-    {
-        const auto& entry = table.entries[index - 1];
+    auto& bucket = table_[hash & (buckets - 1)];
+    for (const auto& entry : std::span{bucket.entries}.first(bucket.size))
         if (entry.mass_bits == bits && entry.regime == regime)
             return entry.values;
-        slot = (slot + stride) & mask;
-    }
     const auto values = evaluate_film(law, point, regime);
-    if (collect_ && table.size < max_entries)
+    if (collect_)
     {
-        table.entries[table.size++] = {bits, regime, values};
-        table.index[slot] = static_cast<std::uint16_t>(table.size);
+        // FIFO replacement bounds the probe count even when the working
+        // set exceeds capacity. A failed evaluation leaves the bucket intact.
+        bucket.entries[bucket.next] = {bits, regime, values};
+        bucket.next = (bucket.next + 1) % ways;
+        if (bucket.size < ways)
+            ++bucket.size;
     }
     return values;
 }

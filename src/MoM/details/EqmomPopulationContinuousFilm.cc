@@ -21,9 +21,13 @@ namespace SimpleFluid::Reacting::eqmom_event_detail
 {
 using eqmom_coordinate_detail::EqmomSegmentCoordinate;
 using eqmom_source_detail::FilmMaterial;
+using eqmom_source_detail::LegacyReason;
 using eqmom_source_detail::OverlapOutlet;
 using eqmom_source_detail::PositiveRulePolicy;
 using enum EqmomEventStatus;
+
+static void signature_packet(const EqmomPopulationSchema&, const eqmom_source_detail::EqmomOverlap&, MomentSums&,
+    std::size_t, double, const eqmom_source_detail::FilmGeometry&, double, int);
 
 namespace
 {
@@ -89,10 +93,14 @@ struct FilmComponent
 // These positive restricted rules are donor atoms for the film allocations only.
 class ContinuousFilm
 {
-    struct RoutedNode
+    struct Destination
     {
         const FilmProbe* probe;
         double weight, mass;
+    };
+    struct RoutedNode : Destination
+    {
+        eqmom_source_detail::FilmGeometry geometry;
     };
     // One buffer per live recursion depth. Descending never invalidates a
     // parent's coarse span or the breakpoints still being traversed.
@@ -102,7 +110,7 @@ class ContinuousFilm
         Cuts breaks;
     };
     std::vector<Level> levels;
-    std::vector<RoutedNode> routed;
+    std::vector<Destination> routed;
     MomentSums signature_sums;
     std::vector<double> coarse_values, fine_values;
     std::vector<FilmProbe> brackets_scratch;
@@ -352,6 +360,7 @@ private:
     std::size_t species;
     bool allow_acceleration = true;
     Cuts edges;
+    mutable eqmom_source_detail::EndpointTailCache tails;
     FilmRules local_rules;
     FilmRules& rules = work.predecessor_rules ? *work.predecessor_rules : local_rules;
     const std::size_t solve_id = ++rules.solves;
@@ -620,7 +629,10 @@ private:
         const auto segments = work.schema.segments();
         const auto& spec = segments[r];
         const auto count = [&](double lo, double hi)
-        { return eqmom_restricted_moments(spec.kernel, *component.component, lo, hi)[0]; };
+        {
+            return eqmom_source_detail::cached_restricted_moments(
+                spec.kernel, *component.component, lo, hi, tails, work.panel_stats)[0];
+        };
         if (work.schema.join_has_overlap(r) && edge == segments[r + 1].lower_mass_kg)
         {
             const double hi = component.probes.back().local;
@@ -674,7 +686,11 @@ private:
                 }
                 append_routed_nodes(component, lo, hi, dissolved, work.controls.max_panel_refinements, panel, true);
                 for (const auto& node : panel)
-                    accumulate(component.segment, *node.probe, node.mass, node.weight, false);
+                {
+                    auto& bound = bounds[component.segment];
+                    auto& transfer = node.mass > node.probe->mass ? bound.forward : bound.backward;
+                    transfer.add(schema, *work.overlap, component.segment, node.geometry, node.weight);
+                }
             }
         }
         for (const auto& [point, node] : atoms)
@@ -767,7 +783,8 @@ private:
     }
 
     std::span<const Measure> restricted_rule(FilmComponent& component, double lo, double hi, unsigned retries,
-        PositiveRulePolicy policy, bool at_zero_lower = false, bool at_zero_upper = false)
+        PositiveRulePolicy policy, bool at_zero_lower = false, bool at_zero_upper = false,
+        LegacyReason reason = LegacyReason::Count)
     {
         const auto kind = work.schema.segments()[component.segment].kernel;
         const auto coordinate = work.overlap ? work.overlap->coordinate(component.segment)
@@ -784,7 +801,7 @@ private:
         if (const auto found = std::ranges::find_if(rules.entries,
                 [&](const auto& entry)
                 {
-                    return entry.key == key &&
+                    return entry.key.lo == key.lo && entry.key.hi == key.hi && entry.key == key &&
                            (!entry.solve || (entry.solve == solve_id && entry.revision == raw.revision));
                 });
             found != rules.entries.end())
@@ -793,9 +810,10 @@ private:
             if (work.panel_stats)
             {
                 ++work.panel_stats->cache_hits;
+                work.panel_stats->stable_hits += key.lo == key.support_lo || key.hi == key.support_hi;
                 work.panel_stats->reused_nodes += found->nodes.size();
             }
-            return found->nodes;
+            return rules.reuse(*found);
         }
         try
         {
@@ -803,14 +821,14 @@ private:
             const auto revision = raw.revision;
             if (policy == PositiveRulePolicy::KernelAdapted)
                 transient_rule = eqmom_source_detail::routed_positive_rule(
-                    {kind, *component.component, lo, hi, 0, at_zero_lower, at_zero_upper}, coordinate,
-                    work.panel_stats);
+                    {kind, *component.component, lo, hi, 0, at_zero_lower, at_zero_upper}, coordinate, work.panel_stats,
+                    &tails);
             else if (at_zero_lower || at_zero_upper)
                 transient_rule = eqmom_source_detail::mapped_zero_positive_rule(kind, *component.component, lo, hi,
-                    coordinate, at_zero_lower, at_zero_upper, policy, work.panel_stats);
+                    coordinate, at_zero_lower, at_zero_upper, policy, work.panel_stats, &tails, reason);
             else
-                transient_rule = eqmom_source_detail::cached_positive_rule(
-                    kind, *component.component, lo, hi, coordinate, component.positive_rules, policy, work.panel_stats);
+                transient_rule = eqmom_source_detail::cached_positive_rule(kind, *component.component, lo, hi,
+                    coordinate, component.positive_rules, policy, work.panel_stats, &tails, reason);
             // Omission, failed parents and recursively concatenated rules
             // never become certificates for this interval.
             if (revision == raw.revision && !transient_rule.empty() &&
@@ -820,16 +838,34 @@ private:
                 // old entries so half1 still gets its own repeated restrictions.
                 // A returned span is consumed before the next query.
                 const auto required = transient_rule.capacity();
+                if (required > FilmRules::max_nodes - rules.protected_nodes)
+                    return transient_rule;
                 if (rules.entries.size() == FilmRules::max_entries || required > FilmRules::max_nodes - rules.nodes)
                 {
                     // Evict in batches to amortize moving the surviving descriptors.
+                    const auto first = rules.entries.begin() + rules.protected_entries;
                     std::size_t discard = 0;
                     do
-                        rules.nodes -= rules.entries[discard++].nodes.capacity();
-                    while (discard < rules.entries.size() / 4 || required > FilmRules::max_nodes - rules.nodes);
-                    rules.entries.erase(rules.entries.begin(), rules.entries.begin() + discard);
+                        rules.nodes -= first[discard++].nodes.capacity();
+                    while (discard < (rules.entries.size() - rules.protected_entries) / 4 ||
+                           required > FilmRules::max_nodes - rules.nodes);
+                    if (auto* stats = work.panel_stats)
+                    {
+                        stats->rule_evictions += discard;
+                        for (std::size_t i = 0; i < discard; ++i)
+                        {
+                            const auto& k = first[i].key;
+                            stats->stable_evictions += k.lo == k.support_lo || k.hi == k.support_hi;
+                        }
+                    }
+                    rules.entries.erase(first, first + discard);
                 }
                 rules.nodes += required;
+                if (auto* stats = work.panel_stats)
+                {
+                    stats->peak_nodes = std::max(stats->peak_nodes, rules.nodes);
+                    stats->peak_entries = std::max(stats->peak_entries, rules.entries.size() + 1);
+                }
                 return rules.entries
                     .emplace_back(key, std::move(transient_rule), raw.consulted ? solve_id : 0, revision)
                     .nodes;
@@ -844,10 +880,10 @@ private:
             const double mid = lo > 0 && lo < hi / 16 ? std::sqrt(lo) * std::sqrt(hi) : std::midpoint(lo, hi);
             if (retries > 0 && lo < mid && mid < hi)
             {
-                auto left = restricted_rule(component, lo, mid, retries - 1, policy, at_zero_lower, false);
+                auto left = restricted_rule(component, lo, mid, retries - 1, policy, at_zero_lower, false, reason);
                 // A noncached span expires on the next query.
                 std::vector<Measure> combined(left.begin(), left.end());
-                auto right = restricted_rule(component, mid, hi, retries - 1, policy, false, at_zero_upper);
+                auto right = restricted_rule(component, mid, hi, retries - 1, policy, false, at_zero_upper, reason);
                 combined.insert(combined.end(), right.begin(), right.end());
                 transient_rule = std::move(combined);
                 return transient_rule;
@@ -869,7 +905,7 @@ private:
     };
 
     void append_routed_nodes(FilmComponent& component, double lo, double hi, double dissolved, unsigned remaining,
-        std::vector<RoutedNode>& points, bool retention = false, bool reference_children = false)
+        std::vector<RoutedNode>& points, bool retention = false, LegacyReason reason = LegacyReason::Count)
     {
         // At a simple zero of the mapped kg, the new cubic coordinate varies
         // as the cube root of distance from the donor cut. Cluster also when
@@ -889,9 +925,11 @@ private:
         // When only the final comparison remains, use the reference rule
         // for both its parent and children. Sharp features and mapped zero
         // preimages then have the original resolution before exhaustion.
-        const auto policy =
-            retention || reference_children || remaining <= 1 ? PositiveRulePolicy::Legacy : work.routed_policy;
-        const auto nodes = restricted_rule(component, lo, hi, remaining, policy, at_lower, at_upper);
+        const auto policy = retention || reason != LegacyReason::Count || remaining <= 1 ? PositiveRulePolicy::Legacy
+                                                                                         : work.routed_policy;
+        if (!retention && policy == PositiveRulePolicy::Legacy && reason == LegacyReason::Count)
+            reason = remaining <= 1 ? LegacyReason::FinalDepth : LegacyReason::Explicit;
+        const auto nodes = restricted_rule(component, lo, hi, remaining, policy, at_lower, at_upper, reason);
         if (auto* stats = work.panel_stats; stats && !nodes.empty())
         {
             if (!retention)
@@ -932,7 +970,7 @@ private:
                         (node.local > component.backward_end && mass < segments[r - 1].upper_mass_kg)))
                     throw MissedBand{r, false};
             }
-            points.push_back({&p, node.weight, mass});
+            points.push_back({{&p, node.weight, mass}, {p.mass, mass}});
         }
     }
 
@@ -946,8 +984,8 @@ private:
         for (const auto& node : nodes)
         {
             const auto& p = *node.probe;
-            add_film_signature(
-                work.schema, *work.overlap, sums, component.segment, p.local, p.mass, node.mass, node.weight, shift);
+            signature_packet(
+                work.schema, *work.overlap, sums, component.segment, p.local, node.geometry, node.weight, shift);
         }
         values(sums, result);
         return result;
@@ -1029,7 +1067,9 @@ private:
             std::ranges::all_of(coarse, [&](const RoutedNode& p)
                 { return std::abs(p.mass - p.probe->mass) <= cancellation_limit * p.probe->mass; }) &&
             std::ranges::any_of(coarse, [](const RoutedNode& p) { return p.mass != p.probe->mass; });
-        const bool reference_children = near_minimum || cancellation;
+        const auto reference_children = near_minimum   ? LegacyReason::NearMinimum
+                                        : cancellation ? LegacyReason::Cancellation
+                                                       : LegacyReason::Count;
         append_routed_nodes(component, lo, mid, dissolved, remaining - 1, fine, false, reference_children);
         const auto split = fine.size();
         append_routed_nodes(component, mid, hi, dissolved, remaining - 1, fine, false, reference_children);
@@ -1164,7 +1204,8 @@ private:
                 // fixed-route slope on its left panel. Debit the original kg.
                 if (trial && has_lower_cut && representative < lower)
                 {
-                    const auto moments = eqmom_restricted_moments(kind, *component.component, lo, hi);
+                    const auto moments = eqmom_source_detail::cached_restricted_moments(
+                        kind, *component.component, lo, hi, tails, work.panel_stats);
                     if (moments[0] == 0 && std::ranges::any_of(moments, [](double m) { return m > 0; }))
                         throw Failure{IntegrationFailure, "EQMOM lower-exit count underflowed."};
                     material.subtract_lower_exit_mass(coordinate, moments);
@@ -1251,9 +1292,18 @@ private:
 void add_film_signature(const EqmomPopulationSchema& schema, const eqmom_source_detail::EqmomOverlap& overlap,
     MomentSums& sums, std::size_t donor, double local, double before, double after, double original_weight, int shift)
 {
+    signature_packet(schema, overlap, sums, donor, local, {before, after}, original_weight, shift);
+}
+
+static void signature_packet(const EqmomPopulationSchema& schema, const eqmom_source_detail::EqmomOverlap& overlap,
+    MomentSums& sums, std::size_t donor, double local, const eqmom_source_detail::FilmGeometry& geometry,
+    double original_weight, int shift)
+{
     const auto orders = schema.total_moment_width();
     const auto joins = schema.segments().size() - 1;
-    const double mass = std::max(0., after);
+    const auto& start = geometry.start;
+    const auto& finish = geometry.finish;
+    const double before = start.kg(), mass = finish.kg();
     const double count = std::scalbn(original_weight, shift);
     const auto add_packet = [&](const EqmomSegmentCoordinate& coordinate, std::size_t r, double y, double weight)
     { add_atom(coordinate, std::span{sums}.subspan(schema.moment_offset(r), schema.moment_width(r)), y, weight); };
@@ -1262,8 +1312,11 @@ void add_film_signature(const EqmomPopulationSchema& schema, const eqmom_source_
         add_packet(overlap.coordinate(donor), donor, local, count);
         return;
     }
-    const eqmom_source_detail::EqmomMassAbscissa start(before), finish(mass);
+
     const auto route = overlap.route(donor, start, finish, count);
+    // Correction packets visit the same join with the same displacement.
+    std::size_t last_join = joins;
+    double crossing = 0.;
     const auto traffic = [&](std::size_t recipient, double weight)
     {
         for_each_join(donor, recipient,
@@ -1271,14 +1324,19 @@ void add_film_signature(const EqmomPopulationSchema& schema, const eqmom_source_
             {
                 const auto offset = orders + 4 * join + (forward ? 0 : 2);
                 sums[offset] += weight;
-                add_product(sums[offset + 1], weight, overlap.crossing_mass_kg(join, start, finish));
+                if (join != last_join)
+                {
+                    crossing = overlap.crossing_mass_kg(join, start, finish);
+                    last_join = join;
+                }
+                add_product(sums[offset + 1], weight, crossing);
             });
     };
     route.for_each_segment(
         [&](std::size_t r, const auto& packet)
         {
             const auto coordinate = overlap.coordinate(r);
-            const double y = coordinate.physical_mass_kg_to_local(finish);
+            const double y = geometry.coordinate(coordinate);
             packet.for_each(
                 [&](double weight)
                 {

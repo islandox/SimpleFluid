@@ -22,6 +22,31 @@
 
 namespace SimpleFluid::Reacting::eqmom_source_detail
 {
+// One donor displacement within a single dissolved trial. Geometry is
+// independent of the lifted count and the frozen retention decision.
+struct FilmGeometry
+{
+    EqmomMassAbscissa start, finish;
+    mutable const EqmomSegmentSpec* receiver = nullptr;
+    mutable double local = 0.;
+    FilmGeometry(double before, double after) : start(before), finish(std::max(0., after)) {}
+
+    double coordinate(const EqmomSegmentCoordinate& mapping) const
+    {
+        // The immutable schema owns one distinct spec per segment. Preserve
+        // the first (retention) receiver even when the donor is visited first.
+        if (receiver == &mapping.specification())
+            return local;
+        const double y = mapping.physical_mass_kg_to_local(finish);
+        if (!receiver)
+        {
+            local = y;
+            receiver = &mapping.specification();
+        }
+        return y;
+    }
+};
+
 // One smooth join, one donor direction, across all continuous and atomic primaries.
 struct SIMPLEFLUID_EQUATIONS_LOCAL FilmTransfer
 {
@@ -32,6 +57,8 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL FilmTransfer
 
     void add(const EqmomPopulationSchema& schema, const EqmomOverlap& overlap, std::size_t donor, double before,
         double after, double weight, bool atom = false);
+    void add(const EqmomPopulationSchema& schema, const EqmomOverlap& overlap, std::size_t donor,
+        const FilmGeometry& geometry, double weight, bool atom = false);
     [[nodiscard]] bool retain(double floor = 0.) const;
 };
 } // namespace SimpleFluid::Reacting::eqmom_source_detail
@@ -117,9 +144,29 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL FilmRules
         std::vector<Measure> nodes;
         std::size_t solve, revision;
     };
-    static constexpr std::size_t max_entries = 64, max_nodes = 4096;
+    static constexpr std::size_t max_entries = 96, max_nodes = 4096;
     std::vector<Entry> entries;
     std::size_t nodes = 0, hits = 0, solves = 0;
+    // Reserve at most a quarter of each budget for immutable restrictions
+    // with demonstrated reuse. The remaining entries rotate as cuts move.
+    std::size_t protected_entries = 0, protected_nodes = 0;
+
+    std::span<const Measure> reuse(Entry& entry)
+    {
+        if (!entry.solve &&
+            (entry.key.lo == entry.key.support_lo || entry.key.hi == entry.key.support_hi ||
+                entry.key.policy == eqmom_source_detail::PositiveRulePolicy::Legacy) &&
+            &entry >= entries.data() + protected_entries && protected_entries < max_entries / 4 &&
+            entry.nodes.capacity() <= max_nodes / 4 - protected_nodes)
+        {
+            protected_nodes += entry.nodes.capacity();
+            auto& slot = entries[protected_entries++];
+            if (&entry != &slot)
+                std::swap(entry, slot);
+            return slot.nodes;
+        }
+        return entry.nodes;
+    }
 };
 
 struct SIMPLEFLUID_EQUATIONS_LOCAL CohortAtom
