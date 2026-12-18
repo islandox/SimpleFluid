@@ -235,6 +235,71 @@ Moments restricted_oracle(EqmomKernelKind kind, const EqmomPrimaryComponent& com
     return answer;
 }
 
+TEST(EqmomKernelPanelOracle, FractionalBetaTailBoundaryAndReflection)
+{
+    using Binary64 = boost::math::policies::policy<boost::math::policies::promote_double<false>>;
+    // Dyadic endpoints and complementary means make reflection exact.
+    // The three cuts put the count above, just below and well below the
+    // recurrence guard. The last leading tail is still above 2^-850.
+    for (const double shape : {39., 39.375, 39.99, 40., 40.5})
+    {
+        SCOPED_TRACE(shape);
+        constexpr double width = 0x1p-11;
+        const double mean = 1 - (1 - shape * width);
+        const EqmomPrimaryComponent upper{1., mean, 0., width}, lower{1., 1 - mean, 0., width};
+        const double a = mean / width, b = (1 - mean) / width;
+        for (const double lo : {.265625, .26953125, .3046875})
+        {
+            SCOPED_TRACE(lo);
+            const double tail = eqmom_restricted_moments(beta, upper, lo, 1.)[0];
+            const double reflected = eqmom_restricted_moments(beta, lower, 0., 1. - lo)[0];
+            const Real reference = beta_probability(Real(a), Real(b), Real(lo), 1);
+            expect_relative(tail, reference, oracle_tolerance);
+            expect_relative(reflected, reference, oracle_tolerance);
+            if (reference >= ldexp(Real(1), -700) || a >= 40)
+            {
+                EXPECT_EQ(tail, boost::math::ibetac(a, b, lo, Binary64{}));
+                EXPECT_EQ(reflected, boost::math::ibeta(b, a, 1. - lo, Binary64{}));
+            }
+            for (const double span : {0x1p-7, 0x1p-20})
+            {
+                SCOPED_TRACE(span);
+                const double hi = lo + span;
+                const auto check = [](const EqmomPrimaryComponent& donor, double l, double h)
+                {
+                    const auto expected = restricted_oracle(beta, donor, l, h);
+                    const auto result = eqmom_restricted_moments(beta, donor, l, h);
+                    for (std::size_t k = 0; k < result.size(); ++k)
+                    {
+                        SCOPED_TRACE(k);
+                        expect_relative(result[k], expected[k], oracle_tolerance);
+                    }
+                };
+                check(upper, lo, hi);
+                check(lower, 1. - hi, 1. - lo);
+            }
+        }
+    }
+}
+
+TEST(EqmomKernelPanelOracle, FractionalBetaTailKeepsTheSmallComplement)
+{
+    // The second case has 1-x == 1 in binary64 and a finite derivative
+    // despite overflow in the direct derivative's intermediate product.
+    for (const auto [p, q] : {std::pair{0x1p30, std::nextafter(39., 40.)}, {0x1p720, 39.375}})
+    {
+        SCOPED_TRACE(p);
+        const double width = 1 / (p + q), x = 705 / p;
+        const EqmomPrimaryComponent component{1., q * width, 0., width};
+        ASSERT_EQ(component.local_mean / width, q);
+        ASSERT_EQ((1 - component.local_mean) / width, p);
+        const double result = eqmom_restricted_moments(beta, component, x, 1.)[0];
+        const Real reference =
+            p == 0x1p30 ? beta_probability(Real(q), Real(p), Real(x), 1) : boost::math::gamma_q(Real(q), Real(705));
+        expect_relative(result, reference, oracle_tolerance);
+    }
+}
+
 TEST(EqmomKernelPanelOracle, ExtensiveShiftedExponentialSurvivesUnderflowOfTheDensity)
 {
     // The raw builder can carry the parent count through exp(-1000).
