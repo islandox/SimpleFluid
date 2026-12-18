@@ -375,6 +375,15 @@ template<TpetraTypePack Pack> void MultiphysicsSolverCoupler<Pack>::PlanarALESte
                         batch.resize(previous_eqmom_schedule.size(),
                             replay_guard.enabled ? &replay_guard.previous_active : nullptr);
                     });
+            const bool watching = !replay_guard.watched.empty();
+            if (watching)
+                batch.configure_watch(replay_guard.watched);
+            const auto flush_watch = [&]
+            {
+                if (watching)
+                    batch.flush_watch(accepted_step + 1, replay_guard.corrector,
+                        d_solver.d_mesh->owned_cell_map()->getComm()->getRank());
+            };
             std::exception_ptr provisional_error;
             gas.d_population_substep_schedule = population_substeps;
             if (eqmom_transport)
@@ -401,16 +410,18 @@ template<TpetraTypePack Pack> void MultiphysicsSolverCoupler<Pack>::PlanarALESte
                         *coupler.d_mesh_relative_face_flux, d_solver.stored_material_properties(),
                         &*coupler.d_active_ale, coupler.d_free_surface_options.gravity_axis);
                 };
-                if (replay_guard.enabled || replay_guard.diff)
+                if (replay_guard.enabled || replay_guard.diff || watching)
                 {
                     Source::ReplayScope scope(&gas, batch);
                     advance();
                 }
                 else
                     advance();
+                flush_watch();
             }
             catch (...)
             {
+                flush_watch();
                 gas.d_eqmom_transport = nullptr;
                 gas.d_eqmom_source_schedule = {};
                 gas.d_population_substep_schedule = {};

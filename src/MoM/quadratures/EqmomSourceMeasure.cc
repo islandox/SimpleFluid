@@ -681,8 +681,28 @@ void match_native_moments(std::span<MeasureNode> nodes, const Moments& target, c
 
     const double normalizer = target[0] / raw[0];
     constexpr double mass_tolerance = 16 * std::numeric_limits<double>::epsilon();
-    double tilt = 0;
-    if (!detail::binary64::close(raw_mass.value() * normalizer, exact.value(), mass_tolerance))
+    const auto accumulate = [units](Sum& sum, double kg, double weight)
+    {
+        if (!(std::isfinite(weight) && weight > 0))
+            throw PanelRuleFailure("EQMOM physical mass matching cannot certify positive quadrature weights.");
+        ScaledMass::product({kg, weight}).append_to(sum, units);
+    };
+    if (detail::binary64::close(raw_mass.value() * normalizer, exact.value(), mass_tolerance))
+    {
+        // Rounding each normalized weight can move the sum across the kg gate.
+        // Keep the originals for the same centered correction used below.
+        Sum verified;
+        for (const auto& node : nodes)
+            accumulate(verified, node.mass_kg, node.weight * normalizer);
+        if (detail::binary64::close(verified.value(), exact.value(), mass_tolerance))
+        {
+            for (auto& node : nodes)
+                node.weight *= normalizer;
+            return;
+        }
+    }
+
+    const double tilt = [&]
     {
         Sum residual = exact;
         if (scale <= origin && std::ranges::none_of(target, below_normal))
@@ -700,21 +720,18 @@ void match_native_moments(std::span<MeasureNode> nodes, const Moments& target, c
                 detail::binary64::append_product(residual, -normalizer, part);
         }
         const double desired = eqmom_coordinate_detail::mass_product_ratio(residual.value(), 1., 1., scale, units);
-        tilt = (desired / target[0]) / variance;
-    }
+        return (desired / target[0]) / variance;
+    }();
 
     if (stats)
         stats->max_relative_tilt = std::max(
             stats->max_relative_tilt, std::abs(tilt) * std::max(std::abs((lo->mass_kg - origin) / scale - center),
                                                            std::abs((hi->mass_kg - origin) / scale - center)));
     Sum verified;
-    for (std::size_t i = 0; i < nodes.size(); ++i)
+    for (auto& node : nodes)
     {
-        auto& node = nodes[i];
         node.weight *= normalizer * std::fma(tilt, (node.mass_kg - origin) / scale - center, 1.);
-        if (!(std::isfinite(node.weight) && node.weight > 0))
-            throw PanelRuleFailure("EQMOM physical mass matching cannot certify positive quadrature weights.");
-        ScaledMass::product({node.mass_kg, node.weight}).append_to(verified, units);
+        accumulate(verified, node.mass_kg, node.weight);
     }
     if (!detail::binary64::close(verified.value(), exact.value(), mass_tolerance))
         throw PhysicalRuleFailure("EQMOM restricted rule does not reproduce the physical kg integral.");

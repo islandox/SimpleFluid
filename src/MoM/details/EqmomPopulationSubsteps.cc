@@ -7,6 +7,8 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <cstdio>
+#include <iomanip>
 #include <iterator>
 #include <numeric>
 #include <sstream>
@@ -91,8 +93,10 @@ struct StepErrors
     std::optional<Mismatch> moment, crossing;
 };
 
+template<bool measure = false>
 StepErrors compare_steps(const EqmomPopulationSchema& schema, const EqmomPopulationAdvance& full,
-    const EqmomPopulationAdvance& first, const EqmomPopulationAdvance& second, const EqmomSubstepControls& controls)
+    const EqmomPopulationAdvance& first, const EqmomPopulationAdvance& second, const EqmomSubstepControls& controls,
+    double* peak = nullptr)
 {
     const auto& coarse = full.endpoint->moments;
     const auto& fine = second.endpoint->moments;
@@ -115,6 +119,9 @@ StepErrors compare_steps(const EqmomPopulationSchema& schema, const EqmomPopulat
     {
         const double scale = std::max(std::abs(x), std::abs(y));
         const double error = std::abs(x - y);
+        if constexpr (measure)
+            if (scale > 0)
+                *peak = std::max(*peak, error / scale);
         if (error <= controls.absolute_moment_tolerance + controls.relative_tolerance * scale)
             return;
         const double relative_error = error / scale;
@@ -160,6 +167,113 @@ StepErrors compare_steps(const EqmomPopulationSchema& schema, const EqmomPopulat
         }
     }
     return result;
+}
+
+std::string single_line(std::string text)
+{
+    for (char& c : text)
+        if (static_cast<unsigned char>(c) < 32 || c == 127)
+            c = ' ';
+    return text;
+}
+
+// Diagnostic only. Never refresh a callback or borrow a moved endpoint.
+void record_leaf(eqmom_source_detail::LeafWatch& watch, std::uint32_t node, std::size_t leaves,
+    const EqmomPopulationSchema& schema, const EqmomSubstepControls& controls, const CellSpeciesState& stocks,
+    const EqmomPopulationState& state, const WindowMeasure& start, const EqmomEventBatch& interval,
+    const EqmomEventBatch& left, const EqmomEventBatch& right, const WindowMeasure& midpoint,
+    const EqmomPopulationAdvance* full, const EqmomPopulationAdvance* first,
+    const EqmomPopulationAdvance* second) noexcept
+try
+{
+    if (std::find(watch.nodes.begin(), watch.nodes.end(), node) == watch.nodes.end() &&
+        std::find(watch.nodes.begin(), watch.nodes.end(), node / 2) == watch.nodes.end())
+        return;
+    std::ostringstream out;
+    out << "node=" << node << " incoming_leaves=" << leaves;
+    const auto value = [&](const char* name, double x)
+    {
+        char bits[96];
+        std::snprintf(bits, sizeof bits, "%.17g(%a)", x, x);
+        out << ' ' << name << '=' << bits;
+    };
+    const auto end = interval.start_time_s + interval.duration_s;
+    value("t_start", interval.start_time_s);
+    value("t_mid", std::midpoint(interval.start_time_s, end));
+    value("t_end", end);
+    value("dt", interval.duration_s);
+    value("T", watch.temperature);
+    value("P", watch.pressure);
+    value("bulk_m3", interval.bulk_volume_m3);
+    value("liquid_m3", left.film ? left.film->liquid_volume_m3 : watch.liquid_volume);
+    const auto leg = [&](const char* label, const EqmomPopulationAdvance* result)
+    {
+        out << ' ' << label << '=' << (result ? static_cast<int>(result->status) : -1);
+        if (result && !result->accepted())
+            out << ' ' << label << "_diagnostic=" << std::quoted(single_line(result->diagnostic));
+    };
+    leg("full", full);
+    leg("half1", first);
+    leg("half2", second);
+    if (full && second && full->accepted() && second->accepted())
+    {
+        double peak = 0.;
+        compare_steps<true>(schema, *full, *first, *second, controls, &peak);
+        value("err_over_rtol", peak / controls.relative_tolerance);
+    }
+    const auto snapshot = [&](const char* label, const CellSpeciesState& species, const EqmomExpandedMoments& moments,
+                              const WindowMeasure& history)
+    {
+        out << ' ' << label << "{atoms=" << history.atoms.size();
+        for (const auto& item : schema.catalog().species())
+            if (schema.mass_fractions()[schema.catalog().index(item.id)] > 0)
+            {
+                out << " species=" << item.id;
+                value("phase_mol",
+                    species.amount(schema.catalog(), item.id, SpeciesPhase::Dispersed, schema.population()));
+                value("dissolved_mol", species.amount(schema.catalog(), item.id, SpeciesPhase::Dissolved));
+            }
+        for (std::size_t r = 0; r < schema.segments().size(); ++r)
+        {
+            out << " segment=" << r;
+            const auto block = moments.segment(schema, r);
+            for (std::size_t k = 0; k < block.size(); ++k)
+                value(k == 0                                         ? "N"
+                      : k == 1                                       ? "M1"
+                      : k == 2 && schema.segments()[r].cubic_beta1() ? "Z"
+                                                                     : "M",
+                    block[k]);
+        }
+        out << '}';
+    };
+    std::vector<double> moles;
+    for (const auto& item : schema.catalog().species())
+        moles.push_back(stocks.amount(schema.catalog(), item.id, SpeciesPhase::Dispersed, schema.population()));
+    snapshot("start", stocks, eqmom_unpack_moments(schema, state.number, moles, state.shape), start);
+    if (second)
+    {
+        if (right.film)
+            value("mid_liquid_m3", right.film->liquid_volume_m3);
+        snapshot("midpoint", first->endpoint->species, first->endpoint->moments, midpoint);
+    }
+    watch.records.push_back(std::move(out).str());
+}
+catch (...)
+{ /* A diagnostic must never supersede a trial result. */
+}
+
+void note_child(eqmom_source_detail::ReplayControl& trace, std::uint32_t node, const char* reason,
+    EqmomEventStatus status, double ratio, const std::string& diagnostic) noexcept
+try
+{
+    std::ostringstream out;
+    out << " child={node=" << node << " reason=" << reason << " status=" << static_cast<int>(status)
+        << " err_over_rtol=" << std::setprecision(17) << ratio << " diagnostic=" << std::quoted(single_line(diagnostic))
+        << '}';
+    trace.children += out.str();
+}
+catch (...)
+{
 }
 
 // The comparison already selected the worst active slot in each family.
@@ -428,7 +542,8 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
 
     using eqmom_source_detail::SubstepSchedule;
     if (replay)
-        *replay = {.provisional = replay->provisional, .trace = replay->trace};
+        *replay = {.provisional = replay->provisional, .trace = replay->trace, .watch = replay->watch};
+    auto* watch = replay ? replay->watch : nullptr;
     const bool provisional = replay && replay->provisional && schedule && !schedule->leaves.empty();
     auto* trace = replay && replay->trace ? replay : nullptr;
     if (!(controls.relative_tolerance > 0 && controls.relative_tolerance < 1 &&
@@ -477,9 +592,11 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
             return rejected(IntegrationFailure, "EQMOM provisional replay requires certified Beta reduction.");
         return advance;
     };
-    const auto solve = [&](auto&& self, const CellSpeciesState& stocks, const EqmomPopulationState& state,
-                           const EqmomEventBatch& interval, unsigned depth, std::uint32_t node, bool retain_partition,
-                           const WindowMeasure& start, WindowMeasure& finish) -> EqmomPopulationAdvance
+    // Dispatch once per job. The ordinary recursion has no watcher checks.
+    const auto solve = [&](auto watching, auto&& self, const CellSpeciesState& stocks,
+                           const EqmomPopulationState& state, const EqmomEventBatch& interval, unsigned depth,
+                           std::uint32_t node, bool retain_partition, const WindowMeasure& start,
+                           WindowMeasure& finish) -> EqmomPopulationAdvance
     {
         const bool exhausted = depth == controls.max_halvings;
         if (retain_partition)
@@ -523,7 +640,12 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
             if (!exhausted)
                 coarse = {};
             if (!refineable(full.status))
+            {
+                if constexpr (watching)
+                    record_leaf(*watch, node, schedule ? std::max<std::size_t>(1, schedule->leaves.size()) : 1, schema,
+                        controls, stocks, state, start, interval, whole, interval, midpoint, &full, nullptr, nullptr);
                 return full;
+            }
         }
         const double end = interval.start_time_s + interval.duration_s;
         const double mid = std::midpoint(interval.start_time_s, end);
@@ -549,6 +671,17 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
                     .measure = path(start, midpoint)});
             film_reuse.reset();
             shared.reset();
+            const auto observe = [&](const EqmomPopulationAdvance* second)
+            {
+                record_leaf(*watch, node, schedule ? std::max<std::size_t>(1, schedule->leaves.size()) : 1, schema,
+                    controls, stocks, state, start, interval, left, right, midpoint, provisional ? nullptr : &full,
+                    &first, second);
+            };
+            if constexpr (watching)
+            {
+                if (!first.accepted())
+                    observe(nullptr);
+            }
             if ((provisional && !first.accepted()) || !refineable(first.status))
                 return first;
             EqmomPopulationAdvance second;
@@ -608,6 +741,8 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
                         .borrowed = {&successor, &first.endpoint->moments, &first.endpoint->quadrature},
                         .material = material ? &second_material : nullptr,
                         .measure = path(midpoint, finish)});
+                if constexpr (watching)
+                    observe(&second);
                 if ((provisional && !second.accepted()) || !refineable(second.status))
                     return second;
                 if (provisional || (full.accepted() && second.accepted()))
@@ -631,7 +766,16 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
                         return join(schema, std::move(first), std::move(second));
                     }
                     if (trace)
-                        note_comparison(*trace, schema, node, errors, controls.relative_tolerance);
+                    {
+                        if (trace->status != Accepted && node / 2 == trace->leaf)
+                        {
+                            ReplayControl child;
+                            note_comparison(child, schema, node, errors, controls.relative_tolerance);
+                            note_child(*trace, node, child.reason, Accepted, child.ratio, {});
+                        }
+                        else
+                            note_comparison(*trace, schema, node, errors, controls.relative_tolerance);
+                    }
                     if (exhausted)
                         return witness(exhausted_comparison(schema, errors), "comparison");
                     if (errors.crossing)
@@ -646,26 +790,37 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
                     return witness(exhausted_trial("Full step", full), "full");
                 return witness(exhausted_trial("First half-step", first), "left");
             }
-            if (trace && trace->status == Accepted && (!full.accepted() || !first.accepted() || !second.accepted()))
+            if (trace && (!full.accepted() || !first.accepted() || !second.accepted()))
             {
                 // A failed trial has no finite error ratio. Preserve the first
                 // such event in preference to any subsequent numeric mismatch.
-                trace->reason = !full.accepted() ? "full" : !first.accepted() ? "half1" : "half2";
-                trace->status = !full.accepted() ? full.status : !first.accepted() ? first.status : second.status;
-                trace->leaf = node;
-                trace->segment = trace->slot = 0;
-                trace->ratio = 0.;
+                const auto* reason = !full.accepted() ? "full" : !first.accepted() ? "half1" : "half2";
+                auto& failed = !full.accepted() ? full : !first.accepted() ? first : second;
+                if (trace->status != Accepted)
+                {
+                    if (node / 2 == trace->leaf)
+                        note_child(*trace, node, reason, failed.status, 0., failed.diagnostic);
+                }
+                else
+                {
+                    trace->reason = reason;
+                    trace->status = failed.status;
+                    trace->diagnostic = single_line(std::move(failed.diagnostic));
+                    trace->leaf = node;
+                    trace->segment = trace->slot = 0;
+                    trace->ratio = 0.;
+                }
             }
             ++refinements;
         }
         full = {};
         midpoint = {};
         finish = {};
-        auto first = self(self, stocks, state, left, depth + 1, 2 * node, retain_partition, start, midpoint);
+        auto first = self(watching, self, stocks, state, left, depth + 1, 2 * node, retain_partition, start, midpoint);
         if (!first.accepted())
             return first;
-        auto second = self(self, first.endpoint->species, first.endpoint->population, right, depth + 1, 2 * node + 1,
-            retain_partition, midpoint, finish);
+        auto second = self(watching, self, first.endpoint->species, first.endpoint->population, right, depth + 1,
+            2 * node + 1, retain_partition, midpoint, finish);
         if (!second.accepted())
             return second;
         return join(schema, std::move(first), std::move(second));
@@ -674,7 +829,12 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
     try
     {
         WindowMeasure finish;
-        auto result = solve(solve, species, population, batch, 0, 1, schedule && !schedule->leaves.empty(), {}, finish);
+        const auto run_tree = [&](auto watching)
+        {
+            return solve(
+                watching, solve, species, population, batch, 0, 1, schedule && !schedule->leaves.empty(), {}, finish);
+        };
+        auto result = watch ? run_tree(std::true_type{}) : run_tree(std::false_type{});
         if (result.accepted() && schedule)
         {
             require(next_leaf == schedule->leaves.size(), InvalidInput, "Extra leaves in EQMOM substep schedule.");
