@@ -1,4 +1,5 @@
 #include "MoM/details/EqmomNodePreview.hh"
+#include "solvers/unitTests/EqmomNodeTestSupport.hh"
 
 #include <Teuchos_DefaultMpiComm.hpp>
 #include <gtest/gtest.h>
@@ -6,14 +7,20 @@
 #include <algorithm>
 #include <array>
 #include <atomic>
-#include <chrono>
+#include <bit>
 #include <cfenv>
+#include <chrono>
 #include <cmath>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <exception>
+#include <filesystem>
+#include <fstream>
+#include <memory>
 #include <numeric>
 #include <stdexcept>
+#include <string>
 #include <thread>
 #include <vector>
 
@@ -153,6 +160,361 @@ TEST(EqmomNodePreviewTest, UnavailableGrantFallsBackBeforeDispatch)
     preview.close_collectively();
     EXPECT_EQ(count, 8);
     unsetenv("SIMPLEFLUID_EQMOM_NODE_CPUS");
+}
+
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+using Clock = std::chrono::steady_clock;
+constexpr int max_ranks = 4;
+constexpr std::size_t busy_cells = 96;
+
+bool has_cpu_budget(int count)
+{
+    std::ifstream groups("/proc/self/cgroup");
+    std::string membership;
+    while (std::getline(groups, membership) && !membership.starts_with("0::/"))
+    {
+    }
+    if (!membership.starts_with("0::/") || membership.find("..") != std::string::npos)
+        return false;
+    const std::filesystem::path root = "/sys/fs/cgroup";
+    auto path = root;
+    if (membership.size() > 4)
+        path /= membership.substr(4);
+    for (;; path = path.parent_path())
+    {
+        std::ifstream cpu_max(path / "cpu.max");
+        std::string quota;
+        std::uint64_t period = 0;
+        if (!(cpu_max >> quota >> period) || !period ||
+            (quota != "max" && std::strtoull(quota.c_str(), nullptr, 10) / period < static_cast<unsigned>(count)))
+            return false;
+        if (path == root)
+            return true;
+    }
+}
+
+void record_peak(int& peak, int active)
+{
+    std::atomic_ref value(peak);
+    auto previous = value.load();
+    while (previous < active && !value.compare_exchange_weak(previous, active))
+    {
+    }
+}
+
+struct CallbackOccupancy
+{
+    static_assert(std::atomic_ref<int>::is_always_lock_free);
+    int active = 0, peak = 0, invalid = 0;
+    std::array<int, max_ranks> core_active{}, owner_active{}, owner_peak{};
+
+    int enter(const std::array<int, CPU_SETSIZE>& core_slot)
+    {
+        cpu_set_t affinity{};
+        const int cpu = sched_getcpu();
+        const int slot = cpu >= 0 && cpu < CPU_SETSIZE ? core_slot[cpu] : -1;
+        if (slot < 0 || sched_getaffinity(0, sizeof(affinity), &affinity) != 0 || CPU_COUNT(&affinity) != 1 ||
+            !CPU_ISSET(cpu, &affinity))
+            ++std::atomic_ref(invalid);
+        if (slot >= 0 && ++std::atomic_ref(core_active[slot]) != 1)
+            ++std::atomic_ref(invalid);
+        record_peak(peak, ++std::atomic_ref(active));
+        record_peak(owner_peak[rank], ++std::atomic_ref(owner_active[rank]));
+        return slot;
+    }
+
+    void leave(int slot)
+    {
+        --std::atomic_ref(owner_active[rank]);
+        --std::atomic_ref(active);
+        if (slot >= 0)
+            --std::atomic_ref(core_active[slot]);
+    }
+};
+
+struct OccupancyWindow
+{
+    MPI_Comm node = MPI_COMM_NULL;
+    MPI_Win window = MPI_WIN_NULL;
+    CallbackOccupancy* occupancy = nullptr;
+    bool locked = false;
+
+    bool open()
+    {
+        MPI_Comm_set_errhandler(node, MPI_ERRORS_RETURN);
+        void* base = nullptr;
+        const MPI_Aint capacity = sizeof(CallbackOccupancy);
+        if (MPI_Win_allocate_shared(rank == 0 ? capacity : 0, 1, MPI_INFO_NULL, node, &base, &window) != MPI_SUCCESS)
+            return false;
+        MPI_Win_set_errhandler(window, MPI_ERRORS_RETURN);
+        MPI_Aint bytes = 0;
+        int disp = 0, present = 0;
+        int* model = nullptr;
+        if (MPI_Win_shared_query(window, 0, &bytes, &disp, &base) != MPI_SUCCESS || bytes != capacity || !base ||
+            MPI_Win_get_attr(window, MPI_WIN_MODEL, &model, &present) != MPI_SUCCESS || !present ||
+            *model != MPI_WIN_UNIFIED)
+            return false;
+        locked = MPI_Win_lock_all(0, window) == MPI_SUCCESS;
+        occupancy = static_cast<CallbackOccupancy*>(base);
+        return locked;
+    }
+
+    void reset() const
+    {
+        MPI_Barrier(node);
+        if (rank == 0)
+            std::construct_at(occupancy);
+        EXPECT_EQ(MPI_Win_sync(window), MPI_SUCCESS);
+        MPI_Barrier(node);
+        EXPECT_EQ(MPI_Win_sync(window), MPI_SUCCESS);
+    }
+
+    void close()
+    {
+        if (locked)
+            MPI_Win_unlock_all(window);
+        if (window != MPI_WIN_NULL)
+            MPI_Win_free(&window);
+        if (node != MPI_COMM_NULL)
+            MPI_Comm_free(&node);
+    }
+};
+
+bool all_ranks(bool local)
+{
+    const int value = local;
+    int global = 0;
+    MPI_Allreduce(&value, &global, 1, MPI_INT, MPI_MIN, MPI_COMM_WORLD);
+    return global != 0;
+}
+#endif
+
+TEST(EqmomNodePreviewTest, AllActiveOwnersReuseCoresAndDrainFailures)
+{
+    const bool required = std::getenv("SIMPLEFLUID_EQMOM_TEST_REQUIRE_HELPERS") != nullptr;
+#if defined(__linux__) && (defined(__x86_64__) || defined(__i386__))
+    ASSERT_TRUE(ranks == 2 || ranks == max_ranks);
+    ASSERT_GE(provided, MPI_THREAD_FUNNELED);
+    RecordProperty("actual_mpi_ranks", ranks);
+    std::fenv_t original_fp{};
+    ASSERT_TRUE(all_ranks(std::fegetenv(&original_fp) == 0));
+    OccupancyWindow probe;
+    MPI_Comm_split_type(MPI_COMM_WORLD, MPI_COMM_TYPE_SHARED, rank, MPI_INFO_NULL, &probe.node);
+    int local_ranks = 0;
+    MPI_Comm_size(probe.node, &local_ranks);
+    cpu_set_t original{};
+    const bool has_node_budget = all_ranks(
+        local_ranks == ranks && has_cpu_budget(ranks) && sched_getaffinity(0, sizeof(original), &original) == 0);
+    std::array<int, CPU_SETSIZE> allowed{};
+    for (int cpu = 0; cpu < CPU_SETSIZE; ++cpu)
+        allowed[cpu] = CPU_ISSET(cpu, &original);
+    MPI_Allreduce(MPI_IN_PLACE, allowed.data(), CPU_SETSIZE, MPI_INT, MPI_MAX, MPI_COMM_WORLD);
+    // Pick one OS CPU per physical core, using only CPUs in the launcher masks.
+    std::array<int, CPU_SETSIZE> core_slot;
+    core_slot.fill(-1);
+    std::vector<int> siblings;
+    std::string cpus;
+    for (int cpu = 0; cpu < CPU_SETSIZE && static_cast<int>(siblings.size()) < ranks; ++cpu)
+    {
+        if (!allowed[cpu])
+            continue;
+        std::ifstream topology("/sys/devices/system/cpu/cpu" + std::to_string(cpu) + "/topology/thread_siblings_list");
+        int first_sibling = -1;
+        if (!(topology >> first_sibling) || std::ranges::find(siblings, first_sibling) != siblings.end())
+            continue;
+        core_slot[cpu] = static_cast<int>(siblings.size());
+        siblings.push_back(first_sibling);
+        if (!cpus.empty())
+            cpus += ',';
+        cpus += std::to_string(cpu);
+    }
+    const char* unavailable = nullptr;
+    if (!has_node_budget)
+        unavailable = "The launch did not provide one Linux cgroup v2 node with a CPU budget for all ranks.";
+    else if (!all_ranks(siblings.size() == static_cast<std::size_t>(ranks)))
+        unavailable = "The launch masks do not include a distinct physical core for every rank.";
+    else if (!all_ranks(probe.open()))
+        unavailable = "The MPI window does not support unified shared memory.";
+    if (unavailable)
+    {
+        probe.close();
+        if (!required)
+            GTEST_SKIP() << unavailable;
+        FAIL() << unavailable;
+    }
+    auto& occupancy = *probe.occupancy;
+
+    using SimpleFluid::Reacting::eqmom_node_test::ScopedSetting;
+    const auto comm = parent();
+    constexpr int model = 0;
+    const auto job_bits = [](std::size_t ordinal)
+    { return std::bit_cast<std::uint64_t>(std::fma(static_cast<double>(ordinal + 1), .01, -.25 * (rank + 1))); };
+    constexpr std::array rounding_modes{FE_DOWNWARD, FE_UPWARD};
+    std::array<std::array<std::uint64_t, busy_cells>, rounding_modes.size()> reference{};
+    {
+        const ScopedSetting off("SIMPLEFLUID_EQMOM_NODE_MODE", "off");
+        EqmomNodePreview preview(comm, &model);
+        EXPECT_EQ(EqmomNodePreview::current(&model), nullptr);
+        EXPECT_FALSE(preview.permits(true));
+        for (std::size_t rounding = 0; rounding < rounding_modes.size(); ++rounding)
+        {
+            EXPECT_EQ(std::fesetround(rounding_modes[rounding]), 0);
+            for (std::size_t ordinal = 0; ordinal < busy_cells; ++ordinal)
+                reference[rounding][ordinal] = job_bits(ordinal);
+        }
+        preview.close_collectively();
+    }
+
+    const ScopedSetting mode("SIMPLEFLUID_EQMOM_NODE_MODE", "threads");
+    const ScopedSetting cap("SIMPLEFLUID_EQMOM_NODE_CORE_CAP", std::to_string(ranks).c_str());
+    const ScopedSetting grant("SIMPLEFLUID_EQMOM_NODE_CPUS", cpus.c_str());
+    const ScopedSetting trace("SIMPLEFLUID_EQMOM_NODE_TRACE", "1");
+    constexpr auto disable_futex = "SIMPLEFLUID_EQMOM_NODE_DISABLE_FUTEX";
+    const ScopedSetting futex(disable_futex, "1");
+    const auto owner = std::this_thread::get_id();
+    for (const bool portable : {false, true})
+    {
+        SCOPED_TRACE(portable);
+        EXPECT_EQ(portable ? setenv(disable_futex, "1", 1) : unsetenv(disable_futex), 0);
+        EqmomNodePreview preview(comm, &model);
+        for (int iteration = 0; iteration < (portable ? 2 : 11); ++iteration)
+        {
+            SCOPED_TRACE(iteration);
+            const bool skew = iteration % 2;
+            const int heavy = (2 + iteration / 2) % ranks;
+            const bool busy = skew && rank == heavy;
+            const bool reject = !portable && iteration == 9;
+            const std::size_t rounding = (iteration + iteration / 2) % rounding_modes.size();
+            EXPECT_EQ(std::fesetround(rounding_modes[rounding]), 0);
+            // Start with no helpers, then grow and reuse each rank's pool.
+            const auto cells_this_wave = busy ? busy_cells : (skew || iteration == 0 ? 1u : 8u);
+            const std::vector<std::uint64_t> weights(cells_this_wave, busy ? 13 : 1);
+            std::vector<std::atomic<int>> visits(weights.size());
+            std::vector<std::uint64_t> bits(weights.size());
+            std::atomic<bool> injected = false;
+            std::atomic<int> incorrect_rounding = 0;
+            std::exception_ptr failure;
+            probe.reset();
+            const auto deadline = Clock::now() + 500ms;
+            const auto wait_for_peak = [&](int& peak)
+            {
+                while (std::atomic_ref(peak).load() < ranks && Clock::now() < deadline)
+                    std::this_thread::sleep_for(250us);
+            };
+
+            testing::internal::CaptureStderr();
+            preview.run(weights,
+                [&](std::size_t ordinal) noexcept
+                {
+                    const int slot = occupancy.enter(core_slot);
+                    const bool helper = std::this_thread::get_id() != owner;
+                    // Keep one callback from each initial lane live together. On the busy rank,
+                    // hold reclaimed helpers briefly while the owner continues advancing jobs.
+                    if (ordinal == 0)
+                        wait_for_peak(occupancy.peak);
+                    if (busy && helper && !portable)
+                        wait_for_peak(occupancy.owner_peak[rank]);
+                    const auto end = Clock::now() + (busy ? 4ms : 1ms);
+                    while (Clock::now() < end)
+                    {
+                    }
+                    if (std::fegetround() != rounding_modes[rounding])
+                        ++incorrect_rounding;
+                    if (++visits[ordinal] == 1)
+                        bits[ordinal] = job_bits(ordinal);
+                    if (reject && busy && helper && std::atomic_ref(occupancy.owner_peak[rank]).load() == ranks &&
+                        !injected.exchange(true))
+                    {
+                        try
+                        {
+                            throw std::domain_error("reclaimed helper source failure");
+                        }
+                        catch (...)
+                        {
+                            failure = std::current_exception();
+                        }
+                    }
+                    occupancy.leave(slot);
+                });
+            cpu_set_t restored{};
+            EXPECT_EQ(sched_getaffinity(0, sizeof(restored), &restored), 0);
+            EXPECT_TRUE(CPU_EQUAL(&original, &restored));
+            try
+            {
+                preview.finish(failure);
+                EXPECT_FALSE(reject);
+            }
+            catch (const std::domain_error& error)
+            {
+                EXPECT_TRUE(reject && busy);
+                EXPECT_STREQ(error.what(), "reclaimed helper source failure");
+            }
+            catch (const std::runtime_error& error)
+            {
+                EXPECT_TRUE(reject && !busy);
+                EXPECT_STREQ(error.what(), "Reacting joint species and population preview failed on another rank.");
+            }
+            catch (...)
+            {
+                ADD_FAILURE() << "Unexpected preview failure type.";
+            }
+            const auto log = testing::internal::GetCapturedStderr();
+            std::fputs(log.c_str(), stderr);
+
+            EXPECT_EQ(injected.load(), reject && busy);
+            EXPECT_EQ(incorrect_rounding.load(), 0);
+            EXPECT_EQ(std::fegetround(), rounding_modes[rounding]);
+            EXPECT_EQ(std::atomic_ref(occupancy.active).load(), 0);
+            EXPECT_EQ(std::atomic_ref(occupancy.invalid).load(), 0);
+            EXPECT_EQ(std::atomic_ref(occupancy.peak).load(), ranks);
+            const auto expected_peak = busy && !portable ? ranks : 1;
+            if (skew || portable)
+                EXPECT_EQ(std::atomic_ref(occupancy.owner_peak[rank]).load(), expected_peak);
+            for (std::size_t ordinal = 0; ordinal < weights.size(); ++ordinal)
+            {
+                EXPECT_EQ(visits[ordinal].load(), 1);
+                EXPECT_EQ(bits[ordinal], reference[rounding][ordinal]);
+            }
+
+            int trace_rank = -1, used_futex = -1, idle = -1;
+            double wall = 0., cpu = 0.;
+            std::size_t cells = 0, lanes = 0, peak = 0;
+            auto pos = log.find("EQMOM_NODE_WORK");
+            EXPECT_EQ(pos == std::string::npos
+                          ? 0
+                          : std::sscanf(log.c_str() + pos, "EQMOM_NODE_WORK rank=%d cells=%zu lanes=%zu", &trace_rank,
+                                &cells, &lanes),
+                3);
+            EXPECT_EQ(trace_rank, rank);
+            EXPECT_EQ(cells, weights.size());
+            EXPECT_EQ(lanes, 1u);
+            pos = log.find("EQMOM_NODE_FENCE");
+            EXPECT_EQ(pos == std::string::npos
+                          ? 0
+                          : std::sscanf(log.c_str() + pos,
+                                "EQMOM_NODE_FENCE rank=%d futex=%d idle=%d wall=%lf cpu=%lf peak_lanes=%zu",
+                                &trace_rank, &used_futex, &idle, &wall, &cpu, &peak),
+                6);
+            EXPECT_EQ(trace_rank, rank);
+            EXPECT_EQ(used_futex, portable ? 0 : 1);
+            EXPECT_EQ(idle, 0);
+            if (skew || portable)
+                EXPECT_EQ(peak, static_cast<std::size_t>(expected_peak));
+            if (skew && !busy && !portable)
+            {
+                EXPECT_GT(wall, .02);
+                EXPECT_LT(cpu, .001 + .01 * wall);
+            }
+        }
+        preview.close_collectively();
+    }
+    probe.close();
+    EXPECT_EQ(std::fesetenv(&original_fp), 0);
+#else
+    if (!required)
+        GTEST_SKIP() << "The reclaim fixture requires Linux x86 affinity and floating-point controls.";
+    FAIL() << "The requested reclaim fixture requires Linux x86.";
+#endif
 }
 
 TEST(EqmomNodePreviewTest, IdleFenceLatency)
