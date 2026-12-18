@@ -2063,6 +2063,26 @@ TEST(EqmomCoordinateSourceTest, SubstepsReduceCertifiedBetaBeforeTheNextReplayPr
         controls, {}, nullptr, &*controls.beta_reduction, true, &receipts);
     check_compact_receipts(schema, reduced, compact, receipts);
     EXPECT_EQ(receipts.reduced_substeps, 1u);
+
+    // Both replay formats must abandon a speculative reduction and retain
+    // the previously published receipts and schedule for a certified retry.
+    eqmom_source_detail::ReplayControl replay{.provisional = true};
+    eqmom_source_detail::SubstepSchedule schedule{{2, 3}};
+    const auto previous = receipts;
+    for (const bool compact_mode : {false, true})
+    {
+        const auto provisional = eqmom_source_detail::advance_window_substepped(schema, stock.species, stock.population,
+            interval, controls, {}, &schedule, &*controls.beta_reduction, true, compact_mode ? &receipts : nullptr,
+            nullptr, RulePolicy::KernelAdapted, nullptr, &replay);
+        EXPECT_EQ(provisional.status, Status::IntegrationFailure) << provisional.diagnostic;
+        EXPECT_TRUE(provisional.diagnostic.contains("certified Beta reduction"));
+        EXPECT_FALSE(provisional.endpoint);
+        EXPECT_TRUE(provisional.replay.empty());
+        EXPECT_EQ(receipts.reduced_substeps, previous.reduced_substeps);
+        EXPECT_EQ(receipts.exchanges, previous.exchanges);
+        EXPECT_EQ(schedule.leaves, (std::vector<std::uint32_t>{2, 3}));
+        EXPECT_EQ(replay.skipped, 1u);
+    }
 }
 
 TEST(EqmomCoordinateSourceTest, ThreeKernelClosurePreservesNativeStockAndPhysicalReplay)
@@ -9762,6 +9782,141 @@ TEST(EqmomOverlapTest, WindowRoutes)
         EXPECT_EQ(result.endpoint->species.amounts, reference.endpoint->species.amounts);
         EXPECT_EQ(start.atoms.size(), 2u);
     }
+}
+
+TEST(EqmomProvisionalReplay, ChronologicalCohortsKeepCertifiedIdsAndCatchALateSplit)
+{
+    const auto schema = window_schema();
+    const auto input = coordinate_atom(schema, 0., 0.);
+    auto events = window_birth(schema, 1.);
+    events.substep_id = 100;
+    const EqmomSubstepControls controls{.relative_tolerance = .02, .absolute_moment_tolerance = 0., .max_halvings = 4};
+    Steps::SubstepSchedule schedule{{2, 3}};
+    Steps::ReplayControl replay{.trace = true};
+    std::vector<std::pair<double, double>> calls;
+    bool late = false;
+    const auto stages = [&](const CellSpeciesState&, double start, double duration)
+    {
+        calls.emplace_back(start, duration);
+        auto stage = events;
+        // Only the omitted right estimator sees this late change. Neither
+        // the endpoints nor the chronological grid detect it on their own.
+        if (late && start == .5 && duration == .5)
+            stage.birth_kernels.front().rate.weight *= 2;
+        return stage;
+    };
+    const auto run = [&](Steps::BoussinesqSourceReceipts* compact = nullptr)
+    {
+        calls.clear();
+        return Steps::advance_window_substepped(schema, input.species, input.population, events, controls, stages,
+            &schedule, nullptr, false, compact, nullptr, RulePolicy::KernelAdapted, nullptr, &replay);
+    };
+    const auto certified = run();
+    ASSERT_TRUE(certified.accepted()) << certified.diagnostic;
+    EXPECT_EQ(calls.size(), 6u);
+    EXPECT_EQ(replay.skipped, 0u);
+    EXPECT_EQ(replay.leaf, 0u);
+    ASSERT_EQ(certified.replay.size(), 4u);
+    Steps::BoussinesqSourceReceipts reference;
+    ASSERT_TRUE(run(&reference).accepted());
+    late = true;
+    replay.provisional = true;
+    const auto provisional = run();
+    ASSERT_TRUE(provisional.accepted()) << provisional.diagnostic;
+    EXPECT_EQ(calls, (std::vector<std::pair<double, double>>{{0., .25}, {.25, .25}, {.5, .25}, {.75, .25}}));
+    EXPECT_EQ(provisional.attempted_steps, 4u);
+    EXPECT_EQ(replay.skipped, 2u);
+    EXPECT_EQ(schedule.leaves, (std::vector<std::uint32_t>{2, 3}));
+    EXPECT_EQ(provisional.endpoint->moments, certified.endpoint->moments);
+    EXPECT_EQ(provisional.endpoint->species.amounts, certified.endpoint->species.amounts);
+    EXPECT_EQ(provisional.endpoint->species.dispersedPopulations.front().amounts,
+        certified.endpoint->species.dispersedPopulations.front().amounts);
+    ASSERT_EQ(provisional.replay.size(), certified.replay.size());
+    constexpr std::array ids{101u, 102u, 104u, 105u};
+    for (std::size_t i = 0; i < ids.size(); ++i)
+    {
+        const auto& a = *provisional.replay[i];
+        const auto& b = *certified.replay[i];
+        EXPECT_EQ(a.substep_id, b.substep_id);
+        EXPECT_EQ(a.substep_id, ids[i]);
+        EXPECT_EQ(a.predecessor_moments, b.predecessor_moments);
+        EXPECT_EQ(a.successor_moments, b.successor_moments);
+        EXPECT_EQ(a.signed_moment_change, b.signed_moment_change);
+        ASSERT_EQ(a.allocations.size(), b.allocations.size());
+        for (std::size_t j = 0; j < a.allocations.size(); ++j)
+        {
+            EXPECT_EQ(a.allocations[j].kind, b.allocations[j].kind);
+            EXPECT_EQ(a.allocations[j].count, b.allocations[j].count);
+            EXPECT_EQ(a.allocations[j].product_mass_kg, b.allocations[j].product_mass_kg);
+            EXPECT_EQ(a.allocations[j].family_mole_change, b.allocations[j].family_mole_change);
+        }
+    }
+    Steps::BoussinesqSourceReceipts compact;
+    ASSERT_TRUE(run(&compact).accepted());
+    EXPECT_EQ(compact.exchanges, reference.exchanges);
+    EXPECT_EQ(compact.lower_exit_count, reference.lower_exit_count);
+    EXPECT_EQ(compact.substeps, reference.substeps);
+    replay.provisional = false;
+    const auto refined = run();
+    ASSERT_TRUE(refined.accepted()) << refined.diagnostic;
+    EXPECT_EQ(refined.refinements, 1u);
+    EXPECT_EQ(schedule.leaves, (std::vector<std::uint32_t>{2, 6, 7}));
+    EXPECT_EQ(replay.leaf, 3u);
+    EXPECT_STREQ(replay.reason, "moment");
+    EXPECT_EQ(replay.segment, 0u);
+    EXPECT_NEAR(replay.ratio, (1. / 3.) / controls.relative_tolerance, 1e-11);
+    EXPECT_EQ(replay.skipped, 0u);
+    const auto verification = run();
+    ASSERT_TRUE(verification.accepted());
+    EXPECT_EQ(replay.leaf, 0u);
+    EXPECT_EQ(verification.refinements, 0u);
+    EXPECT_EQ(verification.endpoint->moments, refined.endpoint->moments);
+}
+
+TEST(EqmomProvisionalReplay, ColdTreeIsCertifiedAndFailedHalfDoesNotRefineOrPublish)
+{
+    const auto schema = window_schema();
+    const auto input = coordinate_atom(schema, 0., 0.);
+    const auto events = window_birth(schema, 1.);
+    Steps::SubstepSchedule schedule;
+    Steps::ReplayControl replay{.provisional = true, .trace = true};
+    Steps::BoussinesqSourceReceipts receipts;
+    const auto run = [&](double bad_duration)
+    {
+        return Steps::advance_window_substepped(
+            schema, input.species, input.population, events,
+            {.relative_tolerance = .02, .absolute_moment_tolerance = 0., .max_halvings = 4},
+            [&](const CellSpeciesState&, double start, double duration)
+            {
+                if (start != .5 || duration != bad_duration)
+                    return events;
+                auto unavailable = batch(schema, duration);
+                unavailable.birth_atoms = {{4096., .125, EqmomPhaseExchange::Dissolved}};
+                return unavailable;
+            },
+            &schedule, nullptr, false, &receipts, nullptr, RulePolicy::KernelAdapted, nullptr, &replay);
+    };
+    const auto cold = run(0.);
+    ASSERT_TRUE(cold.accepted()) << cold.diagnostic;
+    EXPECT_EQ(cold.attempted_steps, 3u);
+    EXPECT_EQ(replay.skipped, 0u);
+    schedule.leaves = {2, 3};
+    const auto before = receipts;
+    const auto rejected = run(.25);
+    EXPECT_EQ(rejected.status, Status::SpeciesDonorOverdraw) << rejected.diagnostic;
+    EXPECT_FALSE(rejected.endpoint);
+    EXPECT_EQ(rejected.refinements, 0u);
+    EXPECT_EQ(replay.skipped, 2u);
+    EXPECT_EQ(schedule.leaves, (std::vector<std::uint32_t>{2, 3}));
+    EXPECT_EQ(receipts.exchanges, before.exchanges);
+    EXPECT_EQ(receipts.substeps, before.substeps);
+    replay.provisional = false;
+    const auto refined = run(.5);
+    ASSERT_TRUE(refined.accepted()) << refined.diagnostic;
+    EXPECT_EQ(replay.leaf, 3u);
+    EXPECT_STREQ(replay.reason, "full");
+    EXPECT_EQ(replay.status, Status::SpeciesDonorOverdraw);
+    EXPECT_EQ(schedule.leaves, (std::vector<std::uint32_t>{2, 6, 7}));
 }
 
 TEST(EqmomOverlapTest, WindowChronology)

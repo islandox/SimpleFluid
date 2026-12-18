@@ -14,6 +14,11 @@
 #include <span>
 #include <vector>
 
+namespace SimpleFluid::Reacting::eqmom_source_detail
+{
+class SIMPLEFLUID_EQUATIONS_LOCAL ReplayBatch;
+}
+
 namespace SimpleFluid
 {
 
@@ -71,6 +76,7 @@ struct ReactingGasModel<Pack, MeshType>::SpeciesAdvanceState
     std::vector<std::uint64_t> weights{};
     std::size_t visiting = 0;
     std::optional<Reacting::eqmom_source_detail::PanelStatistics> serial_panel_stats;
+    Reacting::eqmom_source_detail::ReplayBatch* replay_batch = nullptr;
 };
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>

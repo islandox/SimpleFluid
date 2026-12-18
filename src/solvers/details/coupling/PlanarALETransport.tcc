@@ -6,6 +6,7 @@
 #include "equations/BoussinesqEqmomOptions.hh"
 #include "equations/CollectiveValidation.hh"
 #include "equations/details/BoussinesqEqmomReduction.hh"
+#include "equations/details/EqmomReplay.hh"
 #include "materials/GasLiquidProperties.hh"
 #include "solvers/details/ALEGasLeaderTrace.hh"
 #include "solvers/details/coupling/PlanarALE.hh"
@@ -365,6 +366,16 @@ template<TpetraTypePack Pack> void MultiphysicsSolverCoupler<Pack>::PlanarALESte
                         else
                             previous_schedule = population_substeps;
                     });
+            namespace Source = Reacting::eqmom_source_detail;
+            Source::ReplayBatch batch{replay_guard.provisional, replay_guard.diff};
+            if (replay_guard.enabled || replay_guard.diff)
+                collective_detail::collective_local_validation(*d_solver.d_mesh, "ALE EQMOM replay storage",
+                    [&]
+                    {
+                        batch.resize(previous_eqmom_schedule.size(),
+                            replay_guard.enabled ? &replay_guard.previous_active : nullptr);
+                    });
+            std::exception_ptr provisional_error;
             gas.d_population_substep_schedule = population_substeps;
             if (eqmom_transport)
                 gas.d_eqmom_source_schedule = eqmom_transport->source_schedule;
@@ -383,21 +394,63 @@ template<TpetraTypePack Pack> void MultiphysicsSolverCoupler<Pack>::PlanarALESte
                             });
                     }
                 }
-                coupler.d_reacting_gas_transport_driver->advance(d_solver.d_time + time_step, time_step,
-                    typed ? *thermal_guess : d_solver.temperature(), d_solver.pressure(), d_solver.velocity(),
-                    *coupler.d_mesh_relative_face_flux, d_solver.stored_material_properties(), &*coupler.d_active_ale,
-                    coupler.d_free_surface_options.gravity_axis);
+                const auto advance = [&]
+                {
+                    coupler.d_reacting_gas_transport_driver->advance(d_solver.d_time + time_step, time_step,
+                        typed ? *thermal_guess : d_solver.temperature(), d_solver.pressure(), d_solver.velocity(),
+                        *coupler.d_mesh_relative_face_flux, d_solver.stored_material_properties(),
+                        &*coupler.d_active_ale, coupler.d_free_surface_options.gravity_axis);
+                };
+                if (replay_guard.enabled || replay_guard.diff)
+                {
+                    Source::ReplayScope scope(&gas, batch);
+                    advance();
+                }
+                else
+                    advance();
             }
             catch (...)
             {
                 gas.d_eqmom_transport = nullptr;
                 gas.d_eqmom_source_schedule = {};
                 gas.d_population_substep_schedule = {};
-                throw;
+                if (!replay_guard.provisional)
+                    throw;
+                provisional_error = std::current_exception();
             }
             gas.d_eqmom_transport = nullptr;
             gas.d_eqmom_source_schedule = {};
             gas.d_population_substep_schedule = {};
+            const auto& comm = *d_solver.d_mesh->owned_cell_map()->getComm();
+            if (replay_guard.provisional)
+            {
+                // A failure before reaching the source (for example a
+                // transport configuration error) is not a replay failure.
+                const unsigned long long local[]{batch.skipped(), batch.source_failed, bool(provisional_error),
+                    previous_eqmom_schedule != eqmom_transport->source_schedule};
+                unsigned long long global[4]{};
+                Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, 4, local, global);
+                replay_guard.skipped = global[0];
+                if (global[2] && !global[0] && !global[1])
+                {
+                    if (provisional_error)
+                        std::rethrow_exception(provisional_error);
+                    throw std::runtime_error("ALE gas advance failed on another rank before provisional replay.");
+                }
+                if (global[2] || global[3])
+                {
+                    eqmom_transport->source_schedule.swap(previous_eqmom_schedule);
+                    if (replay_guard.trace && comm.getRank() == 0)
+                        std::fprintf(stderr,
+                            "ALE_REPLAY_RETRY step=%d corrector=%d discarded_skips=%llu source_failure=%d "
+                            "grid_changed=%d\n",
+                            accepted_step + 1, replay_guard.corrector, global[0], int(global[1] != 0),
+                            int(global[3] != 0));
+                    throw RetryCertified{};
+                }
+            }
+            if (replay_guard.enabled)
+                batch.complete();
             if (monitor_schedule)
             {
                 const int local = eqmom_transport ? previous_eqmom_schedule != eqmom_transport->source_schedule
@@ -406,6 +459,9 @@ template<TpetraTypePack Pack> void MultiphysicsSolverCoupler<Pack>::PlanarALESte
                 Teuchos::reduceAll(
                     *d_solver.d_mesh->owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 1, &local, &changed);
                 population_schedule_changed = changed != 0;
+                if (changed && replay_guard.diff)
+                    batch.trace_changes(comm, accepted_step + 1, replay_guard.corrector, previous_eqmom_schedule,
+                        eqmom_transport->source_schedule);
             }
         }
         {
