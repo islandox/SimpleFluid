@@ -32,6 +32,9 @@ using MomentRatios = std::array<double, 4>; // E[X^(k+1)] / E[X^k] on full suppo
 using Sums = std::array<detail::CompensatedSum<double>, 5>;
 
 constexpr double deep_tail = 0x1p-850;
+// Only the CDF algorithm changes here. Omission and narrow differencing
+// continue to use deep_tail.
+constexpr double beta_recurrence_tail = 0x1p-700;
 
 // DiDonato and Morris's continued fraction for x (1-x) f(x) / I_x(a,b).
 // The fraction has no tiny probability prefactor. In particular, it never
@@ -81,13 +84,19 @@ struct Kernel
         {
             const double probability =
                 upper ? boost::math::ibetac(a, b, x, Binary64{}) : boost::math::ibeta(a, b, x, Binary64{});
-            if (probability >= deep_tail)
+            if (probability >= beta_recurrence_tail)
                 return probability;
 
             // Reflect the upper tail, retaining the small coordinate on
             // either side. A zero CDF can still have a normal density.
             const double p = upper ? b : a, q = upper ? a : b;
             const double u = upper ? 1 - x : x, v = upper ? x : 1 - x;
+            // Boost's small-second-shape recurrence can lose bits in the
+            // fractional prefix before summing back to a normal tail.
+            // Include its integer shortcut, which also starts with a power.
+            const bool small_shape_step = p > 15 && q > 1 && q < 40 && q * u > .7;
+            if (probability >= deep_tail && !small_shape_step)
+                return probability;
             const double offset = p * v - q * u;
             if (p <= 1 || offset <= 0)
                 return probability;
@@ -96,7 +105,13 @@ struct Kernel
                 ++stats->density_evaluations;
                 ++stats->target_evaluations;
             }
-            const double pdf = weighted_pdf(x, 1.);
+            // An extreme reflected shape can overflow the derivative's
+            // intermediate 1/(u*v) times sqrt(p). For
+            // z = p*v < 1024 and q < 40 the log correction to the scaled
+            // Gamma density is bounded by (z*z + q*q)/p < 2^-491.
+            const double pdf = small_shape_step && p > 0x1p512 && p * v < 1024
+                                   ? p * boost::math::gamma_p_derivative(q, p * v, Binary64{})
+                                   : weighted_pdf(x, 1.);
             if (pdf == 0)
                 return probability;
             ScaledBetaFraction fraction{p, q, u, offset};
