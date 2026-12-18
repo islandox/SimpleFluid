@@ -11,6 +11,7 @@
 #include <array>
 #include <bit>
 #include <cmath>
+#include <cstdint>
 #include <cstdlib>
 #include <future>
 #include <iostream>
@@ -144,6 +145,37 @@ void compare_rules(const Case& test, const EqmomSegmentCoordinate& coordinate)
         EXPECT_GE(adapted.target_evaluations, 48u);
         EXPECT_EQ(adapted.orders[4], 3u);
         EXPECT_EQ(before.size(), 16u);
+    }
+}
+
+TEST(EqmomKernelPanel, Step11RoundedNormalizationPreservesTracePanelMass)
+{
+    const auto schema = captured_schema();
+    const EqmomSegmentCoordinate coordinate(schema, 1);
+    // At C3 and C8 the normalized subtotal was within 16 epsilon, but
+    // summing the rounded weights moved the result one spacing outside.
+    constexpr double lo = .067249751688431531, hi = .077914355537008026;
+    constexpr std::array panels{
+        Case{"C3 cell 8319", Beta, {8.7063497787795828e-49, .018691477816757625, 0., 6.7624657368205783e-05}, lo,
+            .077914373475980694, 1},
+        Case{"C7 cell 8117 on C8 bounds", Beta, {5.5370057535093256e-49, .01136912821824386, 0., .00011453473699521672},
+            lo, hi, 1},
+        Case{
+            "C8 cell 8117", Beta, {5.5370057534843082e-49, .011369128218243733, 0., .00011453473699521565}, lo, hi, 1}};
+    for (auto panel : panels)
+    {
+        SCOPED_TRACE(panel.name);
+        const auto upper = std::bit_cast<std::int64_t>(panel.hi);
+        for (int offset = -32; offset <= 32; ++offset)
+        {
+            SCOPED_TRACE(offset);
+            panel.hi = std::bit_cast<double>(upper + offset);
+            const auto legacy = positive_rule(Beta, panel.component, lo, panel.hi, coordinate, 0, false, Legacy);
+            check_certificate(panel, coordinate, legacy);
+            const auto routed =
+                routed_positive_rule({Beta, panel.component, lo, panel.hi, 0, false, false}, coordinate);
+            check_certificate(panel, coordinate, routed);
+        }
     }
 }
 

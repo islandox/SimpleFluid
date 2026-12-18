@@ -170,6 +170,34 @@ TEST(EqmomTrace, ReappearingCellsAndAbortedBatchesKeepCertification)
     EXPECT_EQ(active, (std::vector<std::uint8_t>{1, 1}));
 }
 
+TEST(EqmomTrace, LeafWatchFiltersByStepAndFlushesEveryCorrectorInOwnerOrder)
+{
+    const Flag flag("SIMPLEFLUID_ALE_LEAF_WATCH");
+    const auto capture = []
+    {
+        Gas::ReplayGuard guard;
+        guard.read_watch(11);
+        testing::internal::CaptureStderr();
+        for (int corrector : {7, 8})
+        {
+            Panel::ReplayBatch batch(false, false);
+            batch.configure_watch(guard.watched);
+            for (auto cell : {8319, 8117, 5})
+                if (auto* control = batch.prepare(cell, 300, 1))
+                    for (auto node : control->watch->nodes)
+                        control->watch->records.push_back("node=" + std::to_string(node));
+            batch.flush_watch(11, corrector, 2);
+        }
+        return testing::internal::GetCapturedStderr();
+    };
+    EXPECT_TRUE(capture().empty());
+    setenv(flag.name, "10:5:2,11:8319:31,bad,11:8117:26", 1);
+    EXPECT_EQ(capture(), "ALE_LEAF_WATCH step=11 corrector=7 rank=2 cell=8117 node=26\n"
+                         "ALE_LEAF_WATCH step=11 corrector=7 rank=2 cell=8319 node=31\n"
+                         "ALE_LEAF_WATCH step=11 corrector=8 rank=2 cell=8117 node=26\n"
+                         "ALE_LEAF_WATCH step=11 corrector=8 rank=2 cell=8319 node=31\n");
+}
+
 TEST(EqmomTrace, ReplayControlIsScopedToIssuingModel)
 {
     Panel::ReplayBatch first(true, false), other(false, true);

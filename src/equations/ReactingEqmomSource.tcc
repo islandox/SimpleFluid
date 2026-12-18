@@ -115,8 +115,8 @@ bool ReactingGasModel<Pack, MeshType>::advance_eqmom_cell(
     {
         const Reacting::EqmomPopulationState start{numbers.front().number, d_eqmom_shapes[owned]};
         auto* schedule = d_eqmom_source_schedule.empty() ? nullptr : &d_eqmom_source_schedule[owned];
-        auto* replay = step_data.replay_batch ? step_data.replay_batch->prepare(
-                                                    owned, environment.temperature, environment.absolutePressure)
+        auto* replay = step_data.replay_batch ? step_data.replay_batch->prepare(owned, environment.temperature,
+                                                    environment.absolutePressure, environment.liquidVolume)
                                               : nullptr;
         const Reacting::EqmomSubstepControls controls{
             .source = {.minimum_overlap_transfer_mass_kg = model.minimum_overlap_transfer_mass_kg},
