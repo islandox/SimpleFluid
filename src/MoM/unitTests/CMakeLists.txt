@@ -59,6 +59,6 @@ add_executable(testEqmomKernelPanels
   ../quadratures/details/EqmomSegmentCoordinate.cc)
 set_source_files_properties(EqmomKernelPanelTests.cc EqmomKernelPanelOracleTests.cc
   PROPERTIES SKIP_PRECOMPILE_HEADERS ON)
-target_link_libraries(testEqmomKernelPanels PRIVATE SimpleFluid::MoM GTest::gtest_main Boost::headers)
+target_link_libraries(testEqmomKernelPanels PRIVATE Threads::Threads SimpleFluid::MoM GTest::gtest_main Boost::headers)
 simplefluid_configure_test_executable(testEqmomKernelPanels)
 simplefluid_discover_tests(testEqmomKernelPanels PROPERTIES LABELS "qbmm\;eqmom\;conservation")

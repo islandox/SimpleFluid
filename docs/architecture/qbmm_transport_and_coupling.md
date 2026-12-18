@@ -201,6 +201,17 @@ The retention parent always uses the Legacy measure. Its routed signature is com
 
 The private stepper permits explicit Legacy comparisons. The predecessor cache distinguishes the policy and rule version as well as the exact component, interval, transform, controls and remaining budget. Only certified rules independent of the mutable panel history may cross from a full trial to the first half. Each dissolved iterate recomputes the retention decision, routes and physical packets.
 
+Within an immutable predecessor the rule cache can protect a reused Legacy
+or support-anchored certificate against moving cuts. Protection is bounded to
+one quarter of the entry and node budgets. Rules that depend on the mutable
+raw-panel history stay tied to that solve and revision. The overlap window
+can also reuse successful frozen coefficients for identical mass bits and
+regime while the species, evaluator, scalar inputs and rounding mode match.
+Arbitrary callbacks remain uncached. Geometry reuse is confined to one
+donor displacement, with a distinct receiver mapping for each segment.
+No trial duration, dissolved state, retention decision or lifted weight is
+stored in the frozen coefficient table.
+
 For each routed film comparison, let $w_*$ be the largest node weight across the coarse and split rules. When $0 < w_* < 1$, shift both rules upward by $-\operatorname{ilogb}(w_*)$ binary places for native moment projection and gross kg products. Otherwise use zero shift. Apply the shift before the Hermite split to preserve small transfers. Scaling down could round a positive subnormal packet to zero before routing. Donor and pair cubature use a fixed binary lift from the initial rule when its peak count is below one. The relative comparison retains its default $2\times10^{-9}$ tolerance. Accepted nodes, allocations and receipts keep their original weights.
 
 For zero-origin cubic destinations the derivative of the receiving coordinate can be singular at a zero-mass preimage. The film rule clusters in the cube of the donor-local distance parameter on the surviving side. Where such a panel also meets a native endpoint with density proportional to distance$^{p-1}$, the shifted Gauss–Jacobi rule uses the transformed power $3p-1$. The restricted predecessor and routed destination certificates still apply.
@@ -338,6 +349,22 @@ failure reduction. `threads` also assigns physical cores to active owners.
 Both require MPI initialized on the calling thread with at least
 `MPI_THREAD_FUNNELED`. Keep `OMP_NUM_THREADS=1`. A conflicting preview or
 insufficient MPI thread support selects ordinary execution.
+
+Two optional diagnostics default to off. Set
+`SIMPLEFLUID_ALE_GAS_LEADER_TRACE=1` to report each rank's effective
+full-schema gas leader at a planar ALE convergence check. Positive global
+ties all report `winner=1`. The cell is owner-local and absent coordinates
+use -1. `winner_raw` is the raw change at that leader. `raw` and `unscaled`
+are the independent rank maxima. This uses the existing reduction.
+
+Set `SIMPLEFLUID_EQMOM_PANEL_TRACE=1` to report rank-local Boussinesq
+source batch totals after worker completion. The method order is the
+private `PanelMethod` enumeration. The `routed_legacy` bins count actual
+reference integrations, excluding retention and cache hits, in order of
+near minimum, cancellation, final depth, explicit Legacy, reference tail,
+selector, subnormal, raw certificate, matching and exception. The kg failure
+count is a subset of matching. Stable hit and eviction counters denote
+support-anchored restrictions. No trace requires a worker MPI call.
 
 For Boussinesq, admission requires a matching prepared heat and chemistry
 package with its original EOS and mechanism identities.

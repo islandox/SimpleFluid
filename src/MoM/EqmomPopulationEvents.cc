@@ -16,6 +16,13 @@ namespace SimpleFluid::Reacting::eqmom_source_detail
 void FilmTransfer::add(const EqmomPopulationSchema& schema, const EqmomOverlap& overlap, std::size_t donor,
     double before, double after, double weight, bool atom)
 {
+    add(schema, overlap, donor, FilmGeometry(before, after), weight, atom);
+}
+
+void FilmTransfer::add(const EqmomPopulationSchema& schema, const EqmomOverlap& overlap, std::size_t donor,
+    const FilmGeometry& geometry, double weight, bool atom)
+{
+    const double before = geometry.start.kg(), after = geometry.finish.kg();
     if (occupied_exit || after == before || weight == 0.)
         return;
     const auto segments = schema.segments();
@@ -39,10 +46,9 @@ void FilmTransfer::add(const EqmomPopulationSchema& schema, const EqmomOverlap& 
     const int shift = std::max(0, -std::ilogb(weight));
     const double unit = std::scalbn(1., -shift);
     const auto receiver = overlap.coordinate(target);
-    const EqmomMassAbscissa start(before), finish(after);
-    const double y = receiver.physical_mass_kg_to_local(finish);
+    const double y = geometry.coordinate(receiver);
     width = schema.moment_width(target);
-    overlap.route(donor, start, finish, std::scalbn(weight, shift))
+    overlap.route(donor, geometry.start, geometry.finish, std::scalbn(weight, shift))
         .for_each(
             [&](std::size_t r, double count)
             {

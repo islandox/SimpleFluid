@@ -4,12 +4,14 @@
 #include "equations/details/ReactingSpeciesAdvanceState.hh"
 
 #include "MoM/details/EqmomNodePreview.hh"
+#include "equations/details/EqmomPanelTrace.hh"
 #include "equations/details/ReactingSpeciesArithmetic.hh"
 
 #include <algorithm>
 #include <atomic>
 #include <concepts>
 #include <exception>
+#include <new>
 #include <stdexcept>
 #include <utility>
 
@@ -138,11 +140,13 @@ bool ReactingGasModel<Pack, MeshType>::advance_eqmom_cell(
         }
         const auto* beta_reduction = model.beta_reduction ? &*model.beta_reduction : nullptr;
         Reacting::eqmom_source_detail::BoussinesqSourceReceipts receipts;
-        auto result = accuracy > 0
-                          ? Reacting::eqmom_source_detail::advance_window_substepped(*model.schema, state, start, batch,
-                                controls, stage_events, schedule, beta_reduction, false, &receipts)
-                          : Reacting::eqmom_source_detail::advance_once(
-                                *model.schema, state, start, batch, controls.source, beta_reduction, false, &receipts);
+        auto* stats = step_data.serial_panel_stats ? &*step_data.serial_panel_stats : nullptr;
+        auto result = accuracy > 0 ? Reacting::eqmom_source_detail::advance_window_substepped(*model.schema, state,
+                                         start, batch, controls, stage_events, schedule, beta_reduction, false,
+                                         &receipts, nullptr, Eqmom::PositiveRulePolicy::KernelAdapted, stats)
+                                   : Reacting::eqmom_source_detail::advance_once(*model.schema, state, start, batch,
+                                         controls.source, beta_reduction, false, &receipts, nullptr,
+                                         Eqmom::PositiveRulePolicy::KernelAdapted, stats);
         if (!result.accepted())
             throw std::runtime_error("Boussinesq EQMOM population source rejected: " + result.diagnostic +
                                      " owned=" + std::to_string(owned));
@@ -183,6 +187,9 @@ void ReactingGasModel<Pack, MeshType>::preview_species_sources(SpeciesAdvanceSta
     if (prepared)
         evaluate_eqmom_jobs(step_data, *node);
     else
+    {
+        if (step_data.eqmom && Eqmom::panel_trace_enabled())
+            step_data.serial_panel_stats.emplace();
         collective_detail::collective_local_validation(*d_mesh, "Reacting joint species and population preview",
             [&]
             {
@@ -196,6 +203,10 @@ void ReactingGasModel<Pack, MeshType>::preview_species_sources(SpeciesAdvanceSta
                     throw;
                 }
             });
+        if (step_data.serial_panel_stats)
+            Eqmom::trace_panels(d_mesh->owned_cell_map()->getComm()->getRank(), step_data.input.time,
+                step_data.input.dt, false, {&*step_data.serial_panel_stats, 1});
+    }
 }
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
@@ -217,6 +228,10 @@ void ReactingGasModel<Pack, MeshType>::evaluate_eqmom_jobs(
         failure = std::current_exception();
     }
 
+    const bool trace = Eqmom::panel_trace_enabled();
+    std::unique_ptr<Eqmom::PanelStatistics[]> counters;
+    if (trace && !jobs.empty())
+        counters.reset(new (std::nothrow) Eqmom::PanelStatistics[jobs.size()]);
     std::atomic<std::size_t> cutoff{jobs.size()};
     node.run(weights,
         [&](std::size_t index) noexcept
@@ -226,7 +241,7 @@ void ReactingGasModel<Pack, MeshType>::evaluate_eqmom_jobs(
             auto& job = jobs[index];
             try
             {
-                job.result = Eqmom::evaluate_eqmom_preview(job.task, job.owned);
+                job.result = Eqmom::evaluate_eqmom_preview(job.task, job.owned, counters ? &counters[index] : nullptr);
             }
             catch (...)
             {
@@ -269,6 +284,9 @@ void ReactingGasModel<Pack, MeshType>::evaluate_eqmom_jobs(
     if (failure)
         report_species_source_failure(step_data);
     node.finish(failure);
+    if (trace && (counters || jobs.empty()))
+        Eqmom::trace_panels(d_mesh->owned_cell_map()->getComm()->getRank(), step_data.input.time, step_data.input.dt,
+            true, {counters.get(), jobs.size()});
 }
 
 } // namespace SimpleFluid

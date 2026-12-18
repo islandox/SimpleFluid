@@ -49,7 +49,8 @@ struct PanelPeak
 
 /** Film children use the tighter native predecessor certificate. The retention parent stays on Legacy. */
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> routed_positive_rule(const PanelRequest& request,
-    const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, PanelStatistics* stats = nullptr);
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, PanelStatistics* stats = nullptr,
+    EndpointTailCache* tails = nullptr);
 
 /** Find a localized peak window inside the restriction, including a nearby shoulder. */
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::optional<PanelPeak> kernel_panel_peak(const PanelRequest& request);

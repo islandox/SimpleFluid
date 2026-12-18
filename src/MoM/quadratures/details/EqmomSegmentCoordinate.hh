@@ -144,6 +144,7 @@ public:
     [[nodiscard]] std::size_t native_mass_slot() const { return d_spec.native_mass_slot(); }
     // Degree of the raw polynomial, including for a three-invariant cubic Beta.
     [[nodiscard]] std::size_t mass_order() const { return cubic() ? 3 : 1; }
+    [[nodiscard]] const EqmomSegmentSpec& specification() const { return d_spec; }
     [[nodiscard]] double lower_mass_kg() const { return d_spec.lower_mass_kg; }
     [[nodiscard]] double upper_root() const { return d_layout.upper_root; }
 

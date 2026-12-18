@@ -395,6 +395,10 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
             controls.max_halvings <= 20))
         return rejected(InvalidInput, "Invalid EQMOM step-doubling controls.");
 
+    // The overlap window may revisit the same exact masses after subdivision.
+    // Revalidate the law on every trial. The coefficient table owns no probes,
+    // material, dissolved roots, closure or duration-dependent quantities.
+    FilmCoefficientReuse window_coefficients(true);
     SubstepSchedule accepted_schedule;
     BoussinesqSourceReceipts accepted_receipts;
     NativeMaterialSteps accepted_material;
@@ -403,6 +407,8 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
     const auto run = [&](const CellSpeciesState& stocks, const EqmomPopulationState& state, EqmomEventBatch& trial,
                          TrialStorage storage)
     {
+        if (schema.has_overlap())
+            storage.film_reuse = &window_coefficients;
         storage.routed_policy = routed_policy;
         storage.panel_stats = panel_stats;
         if (attempts > std::numeric_limits<std::uint64_t>::max() - batch.substep_id)

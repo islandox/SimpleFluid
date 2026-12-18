@@ -3,8 +3,8 @@
 
 namespace SimpleFluid::Reacting::eqmom_source_detail
 {
-StageEvents prepare_eqmom_stages(std::shared_ptr<const MixtureThermodynamics> liquid,
-    ReactionEnvironment environment, double viscosity, EqmomEvents events)
+StageEvents prepare_eqmom_stages(std::shared_ptr<const MixtureThermodynamics> liquid, ReactionEnvironment environment,
+    double viscosity, EqmomEvents events)
 {
     return [liquid = std::move(liquid), environment, viscosity, events = std::move(events)](
                const CellSpeciesState& stocks, double start, double step)
@@ -18,8 +18,8 @@ StageEvents prepare_eqmom_stages(std::shared_ptr<const MixtureThermodynamics> li
         for (std::size_t s = 0; s < moles.size(); ++s)
         {
             const auto id = catalog.species()[s].id;
-            moles[s] = stocks.amount(catalog, id, SpeciesPhase::Liquid) +
-                       stocks.amount(catalog, id, SpeciesPhase::Dissolved);
+            moles[s] =
+                stocks.amount(catalog, id, SpeciesPhase::Liquid) + stocks.amount(catalog, id, SpeciesPhase::Dissolved);
             mass.append(B64::product_terms({moles[s], catalog.species()[s].molarMass}));
         }
         const double liquid_mass = mass.value();
@@ -40,7 +40,8 @@ StageEvents prepare_eqmom_stages(std::shared_ptr<const MixtureThermodynamics> li
     };
 }
 
-EqmomPreviewResult evaluate_eqmom_preview(EqmomPreviewTask& task, std::optional<std::size_t> owned)
+EqmomPreviewResult evaluate_eqmom_preview(
+    EqmomPreviewTask& task, std::optional<std::size_t> owned, PanelStatistics* panel_stats)
 {
     EqmomPreviewResult result;
     const auto& controls = task.controls;
@@ -48,9 +49,10 @@ EqmomPreviewResult evaluate_eqmom_preview(EqmomPreviewTask& task, std::optional<
     result.advance =
         controls.relative_tolerance > 0
             ? advance_window_substepped(*task.schema, task.stocks, task.population, task.batch, controls, task.stages,
-                  task.schedule ? &*task.schedule : nullptr, reduction, false, &result.receipts)
+                  task.schedule ? &*task.schedule : nullptr, reduction, false, &result.receipts, nullptr,
+                  PositiveRulePolicy::KernelAdapted, panel_stats)
             : advance_once(*task.schema, task.stocks, task.population, task.batch, controls.source, reduction, false,
-                  &result.receipts);
+                  &result.receipts, nullptr, PositiveRulePolicy::KernelAdapted, panel_stats);
     if (!result.advance.accepted())
         throw std::runtime_error("Boussinesq EQMOM population source rejected: " + result.advance.diagnostic +
                                  (owned ? " owned=" + std::to_string(*owned) : ""));

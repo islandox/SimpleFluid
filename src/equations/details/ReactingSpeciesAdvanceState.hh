@@ -70,6 +70,7 @@ struct ReactingGasModel<Pack, MeshType>::SpeciesAdvanceState
     std::vector<SourceJob> jobs{};
     std::vector<std::uint64_t> weights{};
     std::size_t visiting = 0;
+    std::optional<Reacting::eqmom_source_detail::PanelStatistics> serial_panel_stats;
 };
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
