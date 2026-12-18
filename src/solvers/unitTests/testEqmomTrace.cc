@@ -2,7 +2,10 @@
  * @brief Opt-in leader attribution and owner-side aggregation of per-job panel diagnostics.
  */
 #include "equations/details/EqmomPanelTrace.hh"
+#include "equations/details/EqmomReplay.hh"
 #include "solvers/details/ALEGasLeaderTrace.hh"
+#include "solvers/details/ALEReplayGuard.hh"
+#include <Teuchos_DefaultSerialComm.hpp>
 
 #include <gtest/gtest.h>
 
@@ -108,4 +111,156 @@ TEST(EqmomTrace, DetachedCountersFoldOnceWithPerJobHighWaterMarks)
         EXPECT_NE(message.find(field), std::string::npos) << field;
     EXPECT_EQ(std::count(message.begin(), message.end(), '\n'), 1);
 }
+TEST(EqmomTrace, ScheduleChangesIncludeImplicitRootAndWorstLeaf)
+{
+    const Teuchos::SerialComm<int> comm;
+    std::array<Panel::SubstepSchedule, 3> old{}, next{};
+    old[1].leaves = {2, 3};
+    next[0].leaves = {2, 3};
+    next[1].leaves = {4, 5, 6, 7};
+    const auto emit = [&](bool enabled)
+    {
+        Panel::ReplayBatch batch(false, enabled);
+        batch.resize(old.size());
+        if (auto* cell = batch.prepare(1, 300., 101325.))
+        {
+            cell->leaf = 2;
+            cell->segment = 1;
+            cell->slot = 2;
+            cell->reason = "moment";
+            cell->ratio = 1.25;
+        }
+        testing::internal::CaptureStderr();
+        batch.trace_changes(comm, 11, 8, old, next);
+        return testing::internal::GetCapturedStderr();
+    };
+    EXPECT_TRUE(emit(false).empty());
+    const auto text = emit(true);
+    EXPECT_NE(
+        text.find(
+            "ALE_SCHEDULE_DIFF step=11 corrector=8 changed_cells=2 delta_leaves=3 depth_old_new=0:1:0,1:2:2,2:0:4"),
+        std::string::npos);
+    EXPECT_NE(
+        text.find(
+            "rank=0 cell=1 old_leaves=2 new_leaves=4 old_depth=1 new_depth=2 leaf=2 segment=1 slot=2 reason=moment"),
+        std::string::npos);
+    EXPECT_NE(text.find("err_over_rtol=1.25 T=300 P=101325"), std::string::npos);
+    EXPECT_EQ(std::count(text.begin(), text.end(), '\n'), 3);
+}
+
+TEST(EqmomTrace, ReappearingCellsAndAbortedBatchesKeepCertification)
+{
+    std::vector<std::uint8_t> active;
+    Panel::ReplayBatch discovery(false, false);
+    discovery.resize(2, &active);
+    EXPECT_EQ(discovery.prepare(0, 300, 1), nullptr);
+    discovery.complete();
+    EXPECT_EQ(active, (std::vector<std::uint8_t>{1, 0}));
+    {
+        Panel::ReplayBatch abandoned(true, false);
+        abandoned.resize(2, &active);
+        EXPECT_FALSE(abandoned.prepare(1, 300, 1)->provisional);
+    }
+    EXPECT_EQ(active, (std::vector<std::uint8_t>{1, 0}));
+    Panel::ReplayBatch next(true, false);
+    next.resize(2, &active);
+    EXPECT_TRUE(next.prepare(0, 300, 1)->provisional);
+    EXPECT_FALSE(next.prepare(1, 300, 1)->provisional);
+    next.complete();
+    EXPECT_EQ(active, (std::vector<std::uint8_t>{1, 1}));
+}
+
+TEST(EqmomTrace, ReplayControlIsScopedToIssuingModel)
+{
+    Panel::ReplayBatch first(true, false), other(false, true);
+    std::vector<std::uint8_t> previous{1, 1};
+    first.resize(2, &previous);
+    ASSERT_EQ(Panel::ReplayScope::current(&first), nullptr);
+    {
+        Panel::ReplayScope outer(&first, first);
+        ASSERT_EQ(Panel::ReplayScope::current(&first), &first);
+        EXPECT_EQ(Panel::ReplayScope::current(&other), nullptr);
+        auto* a = first.prepare(0, 300, 1);
+        auto* b = first.prepare(1, 300, 1);
+        ASSERT_TRUE(a && b && a != b && a->provisional && b->provisional);
+        a->skipped = 4;
+        b->skipped = 2;
+        EXPECT_EQ(first.skipped(), 6u);
+        {
+            Panel::ReplayScope nested(&other, other);
+            EXPECT_EQ(Panel::ReplayScope::current(&other), &other);
+            EXPECT_EQ(Panel::ReplayScope::current(&first), nullptr);
+        }
+        EXPECT_EQ(Panel::ReplayScope::current(&first), &first);
+    }
+    EXPECT_EQ(Panel::ReplayScope::current(&first), nullptr);
+}
 } // namespace
+
+TEST(EqmomReplayGuard, SteadyContractionSkipsConsecutiveEstimatorsAndAcceptsWithoutDelay)
+{
+    using SimpleFluid::detail::ale_species::ReplayGuard;
+    ReplayGuard guard, control;
+    guard.enabled = true;
+    guard.changed();
+    control.changed();
+    constexpr std::array residuals{1., 7.9e-4, 1.4e-5, 7.5e-8, 1.2e-9, 8e-12};
+    for (int c = 4; c <= 8; ++c)
+    {
+        SCOPED_TRACE(c);
+        guard.begin(c, 10, residuals[c - 4]);
+        control.begin(c, 10, residuals[c - 4]);
+        EXPECT_EQ(guard.provisional, c == 5 || c == 6);
+        EXPECT_FALSE(control.provisional);
+        const bool converged = residuals[c - 3] <= 1e-10;
+        const bool accepted = guard.accept(converged);
+        EXPECT_EQ(accepted, control.accept(converged));
+        EXPECT_EQ(accepted, c == 8);
+    }
+}
+
+TEST(EqmomReplayGuard, ProvisionalConvergenceNeedsANewReferenceAndCandidate)
+{
+    SimpleFluid::detail::ale_species::ReplayGuard guard;
+    guard.enabled = true;
+    guard.begin(1, 20, 1.);
+    EXPECT_FALSE(guard.provisional);
+    guard.changed();
+    guard.begin(2, 20, 1.);
+    EXPECT_FALSE(guard.provisional);
+    EXPECT_FALSE(guard.accept(false));
+    guard.begin(3, 20, 1e-5);
+    ASSERT_TRUE(guard.provisional);
+    EXPECT_FALSE(guard.accept(true));
+    EXPECT_TRUE(guard.provisional_converged);
+    EXPECT_FALSE(guard.prev_certified);
+    guard.begin(4, 20, 1.);
+    EXPECT_FALSE(guard.provisional);
+    EXPECT_FALSE(guard.accept(true));
+    guard.begin(5, 20, 0.);
+    EXPECT_FALSE(guard.provisional);
+    EXPECT_TRUE(guard.accept(true));
+}
+
+TEST(EqmomReplayGuard, SplitSuppliesReferenceButRetryDiscardsIt)
+{
+    SimpleFluid::detail::ale_species::ReplayGuard guard;
+    guard.enabled = true;
+    guard.changed();
+    guard.begin(2, 20, 1.);
+    EXPECT_FALSE(guard.provisional);
+    EXPECT_TRUE(guard.accept(true));
+    guard.retry();
+    EXPECT_FALSE(guard.accept(false));
+    guard.begin(3, 20, 1e-6);
+    EXPECT_FALSE(guard.provisional);
+    EXPECT_FALSE(guard.accept(false));
+    guard.begin(4, 20, 1.);
+    ASSERT_TRUE(guard.provisional);
+    guard.skipped = 2;
+    guard.retry();
+    EXPECT_EQ(guard.skipped, 0u);
+    EXPECT_FALSE(guard.grid_settled);
+    EXPECT_FALSE(guard.provisional);
+    EXPECT_FALSE(guard.accept(true));
+}
