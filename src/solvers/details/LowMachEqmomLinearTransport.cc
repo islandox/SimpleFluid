@@ -4,6 +4,7 @@
 #include "FVM/details/OperatorDetails.hh"
 #include "equations/CollectiveValidation.hh"
 #include "geometry/GeometryExecutionGuard.hh"
+#include "solvers/details/LowMachLinearPacketMarker.hh"
 #include "utils/details/Binary64Arithmetic.hh"
 
 #include <algorithm>
@@ -601,7 +602,8 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Block> linear_stage(const Mesh& mesh, cons
                     const auto& packet = packets[f];
                     for (size_t q = 0; q < packet_width; ++q)
                         destination(face.face, offset + q) = packet.values[q];
-                    destination(face.face, offset + packet_width) = packet.returned ? -1. : 1.;
+                    destination(face.face, offset + packet_width) =
+                        packet_marker_value(packet.returned ? LinearPacketMarker::Returned : LinearPacketMarker::Sent);
                 }
             }
         });
@@ -620,8 +622,9 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Block> linear_stage(const Mesh& mesh, cons
                     const size_t offset = side * slot_width;
                     const bool selected = side == 0 ? rate > 0. : rate < 0.;
                     const double marker = packets(row, offset + packet_width);
-                    const bool returned = selected && mc && marker == -1.;
-                    require_linear(returned || marker == (selected ? 1. : 0.),
+                    const bool returned = selected && mc && marker == packet_marker_value(LinearPacketMarker::Returned);
+                    require_linear(returned || marker == packet_marker_value(selected ? LinearPacketMarker::Sent
+                                                                                      : LinearPacketMarker::Empty),
                         "EQMOM linear face lacks a unique canonical donor certificate.");
                     diagnostics.returned += returned;
                     for (size_t q = 0; q < packet_width; ++q)

@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <cstring>
 #include <exception>
 #include <limits>
@@ -33,6 +34,14 @@ using Data = Meshes::UnstructuredMeshData;
 using ID = Data::ID;
 using Bytes = std::vector<char>;
 using Key = std::vector<ID>;
+
+enum class SourceRecordKind : std::uint8_t
+{
+    FaceCandidate = 0,
+    BoundaryName = 1,
+    NodeCoordinates = 2,
+    PhysicalFace = 3
+};
 
 // No allocation is performed in the failure handler before agreement.
 template<class Function> void phase(const Teuchos::Comm<int>& comm, const char* name, Function&& function)
@@ -339,7 +348,7 @@ void synchronize_stk_face_authority(Data& data, const Teuchos::RCP<const Teuchos
                 if (id < 0)
                     throw std::invalid_argument("Invalid input boundary catalog ID.");
                 auto& writer = outgoing[destination(static_cast<ID>(id))];
-                writer.scalar<std::uint8_t>(1);
+                writer.scalar(SourceRecordKind::BoundaryName);
                 writer.scalar<std::int32_t>(id);
                 writer.text(name);
             }
@@ -356,14 +365,14 @@ void synchronize_stk_face_authority(Data& data, const Teuchos::RCP<const Teuchos
                     (face.boundary_id >= 0 && face.neighbor != Data::invalid_id))
                     throw std::invalid_argument("Invalid source face boundary label.");
                 auto& writer = outgoing[destination(id)];
-                writer.scalar<std::uint8_t>(0);
+                writer.scalar(SourceRecordKind::FaceCandidate);
                 writer.scalar(priority);
                 writer.face(face);
                 std::uint64_t key_hash = 0;
                 for (auto node : key)
                     key_hash = native_partition_detail::directory_hash(key_hash ^ node);
                 auto& physical = outgoing[key_hash % static_cast<std::uint64_t>(ranks)];
-                physical.scalar<std::uint8_t>(3);
+                physical.scalar(SourceRecordKind::PhysicalFace);
                 physical.ids(key);
                 write_topology(physical, face);
                 for (auto node_id : key)
@@ -374,7 +383,7 @@ void synchronize_stk_face_authority(Data& data, const Teuchos::RCP<const Teuchos
                     if (sent_nodes.insert(node_id).second)
                     {
                         auto& node_writer = outgoing[destination(node_id)];
-                        node_writer.scalar<std::uint8_t>(2);
+                        node_writer.scalar(SourceRecordKind::NodeCoordinates);
                         node_writer.scalar(node_id);
                         node_writer.vector(node.coordinates);
                     }
@@ -394,8 +403,8 @@ void synchronize_stk_face_authority(Data& data, const Teuchos::RCP<const Teuchos
                 Reader reader{incoming[producer]};
                 while (!reader.done())
                 {
-                    const auto kind = reader.scalar<std::uint8_t>();
-                    if (kind == 0)
+                    const auto kind = reader.scalar<SourceRecordKind>();
+                    if (kind == SourceRecordKind::FaceCandidate)
                     {
                         const auto priority = reader.scalar<ID>();
                         auto face = reader.face();
@@ -414,7 +423,7 @@ void synchronize_stk_face_authority(Data& data, const Teuchos::RCP<const Teuchos
                                 where->second = {std::move(face), priority, producer, shape};
                         }
                     }
-                    else if (kind == 1)
+                    else if (kind == SourceRecordKind::BoundaryName)
                     {
                         const int id = reader.scalar<std::int32_t>();
                         auto name = reader.text();
@@ -422,7 +431,7 @@ void synchronize_stk_face_authority(Data& data, const Teuchos::RCP<const Teuchos
                         if (!inserted && where->second != name)
                             throw std::invalid_argument("Input boundary catalogs disagree.");
                     }
-                    else if (kind == 2)
+                    else if (kind == SourceRecordKind::NodeCoordinates)
                     {
                         const auto id = reader.scalar<ID>();
                         const auto coordinates = reader.vector();
@@ -431,7 +440,7 @@ void synchronize_stk_face_authority(Data& data, const Teuchos::RCP<const Teuchos
                             throw std::invalid_argument(
                                 "Shared input source node coordinate representations disagree.");
                     }
-                    else if (kind == 3)
+                    else if (kind == SourceRecordKind::PhysicalFace)
                     {
                         auto key = reader.ids();
                         const auto shape = read_topology(reader);

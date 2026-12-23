@@ -131,7 +131,7 @@ Meshes::UnstructuredMeshData MeshFactory::build_source(const Teuchos::RCP<const 
             if (comm->getRank() == 0)
             {
                 detail::NativeMeshGeneratorOptions options;
-                options.domain_type = static_cast<uint8_t>(d_domain_type);
+                options.domain_type = d_domain_type;
                 options.dimension = d_dimension;
                 options.box_cell_edges = d_box_cell_edges;
                 options.annulus_cell_edges = d_annulus_cell_edges;

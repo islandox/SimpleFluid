@@ -130,14 +130,14 @@ auto Topology::select(const Boxes& boxes, size_t local) -> Coordinates
         p[a] += b.begin[a];
     return p;
 }
-auto Topology::shape(unsigned kind, unsigned orientation) const noexcept -> Coordinates
+auto Topology::shape(EntityKind kind, unsigned orientation) const noexcept -> Coordinates
 {
     const auto& i = d_source->indexer();
     Coordinates result{};
     for (unsigned a = 0; a < 3; ++a)
-        result[a] = kind == 0   ? i.num_cells_per_dim[a]
-                    : kind == 2 ? i.num_nodes_per_dim[a]
-                                : i.num_faces_per_dim_per_orientation[orientation][a];
+        result[a] = kind == EntityKind::Cell ? i.num_cells_per_dim[a]
+                  : kind == EntityKind::Node ? i.num_nodes_per_dim[a]
+                                             : i.num_faces_per_dim_per_orientation[orientation][a];
     return result;
 }
 void Topology::add_wrapped(Boxes& boxes, Box box, Coordinates n) const
@@ -176,7 +176,7 @@ Topology::DecomposedOrthogonalTopology(
 {
     if (!d_source)
         throw std::invalid_argument("Missing orthogonal source topology.");
-    const auto n = shape(0);
+    const auto n = shape(EntityKind::Cell);
     bool empty = false;
     for (unsigned a = 0; a < 3; ++a)
     {
@@ -244,7 +244,7 @@ Topology::DecomposedOrthogonalTopology(
         auto owner_faces = owned;
         ++owner_faces.begin[o];
         ++owner_faces.end[o];
-        add_wrapped(d_faces[0][o], owner_faces, shape(1, o));
+        add_wrapped(d_faces[0][o], owner_faces, shape(EntityKind::Face, o));
         if (!d_source->indexer().periodic_dimensions[o] && begin[o] == 0)
         {
             auto lower = owned;
@@ -255,7 +255,7 @@ Topology::DecomposedOrthogonalTopology(
         for (auto b : all)
         {
             ++b.end[o];
-            add_wrapped(faces, b, shape(1, o));
+            add_wrapped(faces, b, shape(EntityKind::Face, o));
         }
         for (const auto& b : faces)
         {
@@ -280,7 +280,7 @@ Topology::DecomposedOrthogonalTopology(
     {
         for (unsigned a = 0; a < 3; ++a)
             ++b.end[a];
-        add_wrapped(d_nodes, b, shape(2));
+        add_wrapped(d_nodes, b, shape(EntityKind::Node));
     }
     d_local_nodes = count(d_nodes);
     for (auto& boxes : d_cells)
@@ -321,7 +321,7 @@ size_t Topology::owned_face_local_id(FaceID f) const noexcept
     const unsigned o = f.orientation;
     Coordinates p{f.i, f.j, f.k};
     const auto periodic = d_source->indexer().periodic_dimensions[o];
-    p[o] = p[o] ? p[o] - 1 : periodic ? shape(0)[o] - 1 : 0;
+    p[o] = p[o] ? p[o] - 1 : periodic ? shape(EntityKind::Cell)[o] - 1 : 0;
     for (unsigned a = 0; a < 3; ++a)
         if (p[a] < d_owned_begin[a] || p[a] >= d_owned_end[a])
             return invalid_local_id();
@@ -329,7 +329,7 @@ size_t Topology::owned_face_local_id(FaceID f) const noexcept
     for (unsigned a = 0; a < 3; ++a)
         if (a != o)
             p[a] -= d_owned_begin[a];
-    const auto seam = periodic && d_owned_end[o] == shape(0)[o];
+    const auto seam = periodic && d_owned_end[o] == shape(EntityKind::Cell)[o];
     if (seam)
         p[o] = p[o] == 0 ? 0 : p[o] - d_owned_begin[o];
     else
@@ -346,7 +346,7 @@ auto Topology::owned_source_face(size_t local) const -> FaceID
         if (a != o)
             p[a] += d_owned_begin[a];
     const auto periodic = d_source->indexer().periodic_dimensions[o];
-    const auto seam = periodic && d_owned_end[o] == shape(0)[o];
+    const auto seam = periodic && d_owned_end[o] == shape(EntityKind::Cell)[o];
     if (seam)
         p[o] = p[o] == 0 ? 0 : p[o] + d_owned_begin[o];
     else
@@ -388,7 +388,7 @@ size_t Topology::face_local_id(FaceID f) const noexcept
 {
     if (f.orientation >= 3)
         return invalid_local_id();
-    const auto n = shape(1, f.orientation);
+    const auto n = shape(EntityKind::Face, f.orientation);
     if (f.i >= n[0] || f.j >= n[1] || f.k >= n[2])
         return invalid_local_id();
     const auto owned = owned_face_local_id(f);
@@ -424,7 +424,7 @@ EntityRange<size_t> Topology::cell_faces(size_t cell) const
             const auto o = static_cast<unsigned>(entry / 2);
             if (entry % 2)
                 ++p[o];
-            if (p[o] == self.shape(1, o)[o])
+            if (p[o] == self.shape(EntityKind::Face, o)[o])
                 p[o] = 0;
             return self.face_local_id({static_cast<Ordinal>(p[0]), static_cast<Ordinal>(p[1]),
                 static_cast<Ordinal>(p[2]), static_cast<uint8_t>(o)});

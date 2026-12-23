@@ -42,7 +42,8 @@ struct LowMachMixtureSolver::Implementation::QbmmEncoder : private ArchiveMode
                                   : linear          ? qbmm_linear_restart_version
                                                     : qbmm_fixed_restart_version;
     RestartWriter writer;
-    std::uint64_t checksum = 0, model = 0, motion_configuration = 0, controller_history = 0;
+    RestartModel model{};
+    std::uint64_t checksum = 0, motion_configuration = 0, controller_history = 0;
     std::uint64_t physical_fingerprint = 0;
     std::uint64_t controller_binding = 0, planar_linear_controls = 0, pool_configuration = 0,
                   capillary_configuration = 0;
@@ -255,7 +256,7 @@ private:
         }
         else if ((tagged || forced_pool) && force)
             writer(restart_force_binding(*signature, *force, forced_pool ? pool_configuration : physical_fingerprint));
-        writer(model, d->qbmm_legacy_default_only);
+        writer(static_cast<std::uint64_t>(model), d->qbmm_legacy_default_only);
         if (kinetic && !planar_kinetic)
             writer(restart_kinetic_policy_fingerprint(d->options));
         if (linear)

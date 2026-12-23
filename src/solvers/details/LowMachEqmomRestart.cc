@@ -12,6 +12,7 @@
 #include <limits>
 #include <stdexcept>
 #include <type_traits>
+#include <utility>
 
 namespace SimpleFluid::Reacting::eqmom_restart_detail
 {
@@ -166,20 +167,38 @@ SIMPLEFLUID_SOLVERS_LOCAL std::uint64_t checksum(std::span<const std::byte> byte
 
 SIMPLEFLUID_SOLVERS_LOCAL std::uint64_t payload_tag(const EqmomRestartBinding& config, bool planar, bool capillary)
 {
-    std::uint64_t scheme = 0;
+    // The low three bits are stable v13 codes independent of the solver enum order.
+    enum class Scheme : std::uint64_t
+    {
+        FixedImplicit = 0,
+        FixedKinetic = 1,
+        FixedLinear = 2,
+        FixedTvdMc = 3,
+        PlanarImplicit = 4,
+        PlanarLinear = 5,
+        PlanarTvdMc = 6,
+        PlanarKinetic = 7
+    };
+    enum class Flag : std::uint64_t
+    {
+        Capillary = 0x8,
+        SuppliedDrift = 0x10,
+        IntactBubbles = 0x20
+    };
+    Scheme scheme;
     switch (config.scheme)
     {
         case EqmomTransportScheme::NativeImplicit:
-            scheme = planar ? 4 : 0;
+            scheme = planar ? Scheme::PlanarImplicit : Scheme::FixedImplicit;
             break;
         case EqmomTransportScheme::KineticEuler:
-            scheme = planar ? 7 : 1;
+            scheme = planar ? Scheme::PlanarKinetic : Scheme::FixedKinetic;
             break;
         case EqmomTransportScheme::RealizableLinearSSPRK2:
-            scheme = planar ? 5 : 2;
+            scheme = planar ? Scheme::PlanarLinear : Scheme::FixedLinear;
             break;
         case EqmomTransportScheme::TvdMc:
-            scheme = planar ? 6 : 3;
+            scheme = planar ? Scheme::PlanarTvdMc : Scheme::FixedTvdMc;
             break;
         default:
             throw std::invalid_argument("Unknown EQMOM v13 transport scheme.");
@@ -190,7 +209,14 @@ SIMPLEFLUID_SOLVERS_LOCAL std::uint64_t payload_tag(const EqmomRestartBinding& c
                     (config.scheme == EqmomTransportScheme::KineticEuler || config.use_supplied_drift)),
         "Invalid EQMOM v13 escape policy, transport scheme or motion binding.");
     // Preserve the original tag for every default v13 continuation.
-    return scheme | (capillary ? 0x8 : 0) | (config.use_supplied_drift ? 0x10 : 0) | (intact ? 0x20 : 0);
+    auto tag = std::to_underlying(scheme);
+    if (capillary)
+        tag |= std::to_underlying(Flag::Capillary);
+    if (config.use_supplied_drift)
+        tag |= std::to_underlying(Flag::SuppliedDrift);
+    if (intact)
+        tag |= std::to_underlying(Flag::IntactBubbles);
+    return tag;
 }
 
 SIMPLEFLUID_SOLVERS_LOCAL Bytes provider_binding(

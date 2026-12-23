@@ -3,6 +3,7 @@
  */
 #pragma once
 
+#include "FVM/FaceCoefficientInterpolation.hh"
 #include "FVM/details/OperatorDetails.hh"
 
 #include <Teuchos_CommHelpers.hpp>
@@ -10,10 +11,31 @@
 #include <array>
 #include <cmath>
 #include <stdexcept>
+#include <utility>
 #include <vector>
 
 namespace SimpleFluid::FVM::detail
 {
+
+enum class FaceCoefficientInterpolationVote : int
+{
+    Harmonic = 0,
+    Linear = 1,
+    Invalid = 2
+};
+
+inline constexpr FaceCoefficientInterpolationVote face_coefficient_interpolation_vote(
+    FaceCoefficientInterpolation interpolation) noexcept
+{
+    switch (interpolation)
+    {
+        case FaceCoefficientInterpolation::Harmonic:
+            return FaceCoefficientInterpolationVote::Harmonic;
+        case FaceCoefficientInterpolation::Linear:
+            return FaceCoefficientInterpolationVote::Linear;
+    }
+    return FaceCoefficientInterpolationVote::Invalid;
+}
 
 template<class MeshType, size_t StateCount>
 std::array<int, StateCount> reduce_transport_validation_state(

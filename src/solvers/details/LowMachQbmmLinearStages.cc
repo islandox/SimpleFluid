@@ -73,8 +73,10 @@ void stage_packets(const Mesh& mesh, const Flow::Options& options, const FaceRat
                 const bool selected = !wall && outward >= 0;
                 const size_t first = (a * sides + side) * columns.width();
                 const double marker = traces(face, first + columns.marker());
-                const bool returned = tvd_mc && selected && outward > 0 && marker == TraceColumns::returned_marker;
-                require(returned || marker == (selected ? 1. : 0.),
+                const bool returned =
+                    tvd_mc && selected && outward > 0 && marker == packet_marker_value(LinearPacketMarker::Returned);
+                require(returned || marker == packet_marker_value(
+                                                  selected ? LinearPacketMarker::Sent : LinearPacketMarker::Empty),
                     "QBMM linear face has no unique certified donor trace.");
                 // The canonical owner publishes zeros for both cells and counts
                 // one return, independent of which rank owns the donor.

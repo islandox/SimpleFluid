@@ -229,7 +229,7 @@ VTUWriter::TopologyHandle MeshHandle<Pack>::orthogonal_vtu_topology(const MeshTy
                         (cell.i + corner[0]) +
                         edges[0].size() * ((cell.j + corner[1]) + edges[1].size() * (cell.k + corner[2])));
                 offsets.push_back(connectivity.size());
-                cell_types.push_back(12);
+                cell_types.push_back(static_cast<std::uint8_t>(MeshUtils::VtkCellType::Hexahedron));
             }
             return VTUWriter::make_topology(
                 std::move(points), std::move(connectivity), std::move(offsets), std::move(cell_types));
@@ -248,7 +248,7 @@ VTUWriter::TopologyHandle MeshHandle<Pack>::orthogonal_vtu_topology(const MeshTy
             connectivity.push_back(static_cast<global_index_t>(mesh.node_local_id(node)));
         }
         offsets.push_back(static_cast<global_index_t>(connectivity.size()));
-        cell_types.push_back(12); // VTK_HEXAHEDRON
+        cell_types.push_back(static_cast<std::uint8_t>(MeshUtils::VtkCellType::Hexahedron));
     }
 
     return VTUWriter::make_topology(
@@ -307,17 +307,17 @@ VTUWriter::TopologyHandle MeshHandle<Pack>::semi_structured_vtu_topology(const S
         offsets.push_back(static_cast<global_index_t>(connectivity.size()));
         if (xy_nodes.size() == 3)
         {
-            cell_types.push_back(13); // VTK_WEDGE
+            cell_types.push_back(static_cast<std::uint8_t>(MeshUtils::VtkCellType::Wedge));
             face_offsets.push_back(-1);
         }
         else if (xy_nodes.size() == 4)
         {
-            cell_types.push_back(12); // VTK_HEXAHEDRON
+            cell_types.push_back(static_cast<std::uint8_t>(MeshUtils::VtkCellType::Hexahedron));
             face_offsets.push_back(-1);
         }
         else
         {
-            cell_types.push_back(42); // VTK_POLYHEDRON
+            cell_types.push_back(static_cast<std::uint8_t>(MeshUtils::VtkCellType::Polyhedron));
             const auto node = [&](size_t i, auto layer)
             { return local_node(SemiStructured::NodeID{xy_nodes[i], layer}); };
             faces.push_back(static_cast<global_index_t>(xy_nodes.size() + 2));

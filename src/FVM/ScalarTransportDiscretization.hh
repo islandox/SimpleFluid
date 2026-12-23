@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "FVM/details/TransportFieldSelection.hh"
+
 #include <Teuchos_CommHelpers.hpp>
 
 #include <algorithm>
@@ -13,6 +15,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace SimpleFluid::FVM
 {
@@ -77,47 +80,61 @@ constexpr ScalarTransientCoefficients<Scalar> scalar_transient_coefficients(Scal
     throw std::invalid_argument("Unknown scalar transport time scheme.");
 }
 
-/** @brief Stable integer code used by collective policy validation. */
-constexpr int scalar_time_scheme_code(ScalarTimeScheme scheme) noexcept
+/** @brief Stable tags used by collective policy validation. */
+enum class ScalarTimeSchemeVote : int
+{
+    BackwardEuler = 0,
+    BDF2 = 1,
+    Invalid = 2
+};
+
+constexpr ScalarTimeSchemeVote scalar_time_scheme_vote(ScalarTimeScheme scheme) noexcept
 {
     switch (scheme)
     {
         case ScalarTimeScheme::BackwardEuler:
-            return 0;
+            return ScalarTimeSchemeVote::BackwardEuler;
         case ScalarTimeScheme::BDF2:
-            return 1;
+            return ScalarTimeSchemeVote::BDF2;
     }
-    return 2;
+    return ScalarTimeSchemeVote::Invalid;
 }
 
-/** @brief Stable integer code used by collective policy validation. */
-constexpr int scalar_convection_scheme_code(ScalarConvectionScheme scheme) noexcept
+/** @brief Stable tags used by collective policy validation. */
+enum class ScalarConvectionSchemeVote : int
+{
+    Upwind = 0,
+    BoundedLinearUpwind = 1,
+    Invalid = 2
+};
+
+constexpr ScalarConvectionSchemeVote scalar_convection_scheme_vote(ScalarConvectionScheme scheme) noexcept
 {
     switch (scheme)
     {
         case ScalarConvectionScheme::Upwind:
-            return 0;
+            return ScalarConvectionSchemeVote::Upwind;
         case ScalarConvectionScheme::BoundedLinearUpwind:
-            return 1;
+            return ScalarConvectionSchemeVote::BoundedLinearUpwind;
     }
-    return 2;
+    return ScalarConvectionSchemeVote::Invalid;
 }
 
 /** Classify local policy and older-field selection without communication. */
 inline std::array<int, 6> scalar_transport_discretization_state(
-    ScalarTransportDiscretization discretization, int older_field_state) noexcept
+    ScalarTransportDiscretization discretization, TransportFieldSelection older_field_state) noexcept
 {
-    const auto time_state = scalar_time_scheme_code(discretization.time);
-    const auto convection_state = scalar_convection_scheme_code(discretization.convection);
-    return {time_state, -time_state, convection_state, -convection_state,
-        older_field_state, -older_field_state};
+    const auto time_state = std::to_underlying(scalar_time_scheme_vote(discretization.time));
+    const auto convection_state = std::to_underlying(scalar_convection_scheme_vote(discretization.convection));
+    const auto older = std::to_underlying(older_field_state);
+    return {time_state, -time_state, convection_state, -convection_state, older, -older};
 }
 
 inline void report_scalar_transport_discretization_state(
     const std::array<int, 6>& global_state, std::string_view context)
 {
     const auto prefix = std::string(context);
-    if (global_state[0] == 2)
+    if (static_cast<ScalarTimeSchemeVote>(global_state[0]) == ScalarTimeSchemeVote::Invalid)
     {
         throw std::invalid_argument(prefix + " received an unknown scalar time scheme.");
     }
@@ -126,7 +143,7 @@ inline void report_scalar_transport_discretization_state(
         throw std::invalid_argument(prefix + " requires every rank to use the same scalar "
                                              "time scheme.");
     }
-    if (global_state[2] == 2)
+    if (static_cast<ScalarConvectionSchemeVote>(global_state[2]) == ScalarConvectionSchemeVote::Invalid)
     {
         throw std::invalid_argument(prefix + " received an unknown scalar convection scheme.");
     }
@@ -140,33 +157,44 @@ inline void report_scalar_transport_discretization_state(
         throw std::invalid_argument(prefix + " requires every rank to select the same category "
                                              "of older field.");
     }
-    if (global_state[4] == 2)
+    if (static_cast<TransportFieldSelection>(global_state[4]) == TransportFieldSelection::Invalid)
     {
         throw std::invalid_argument(prefix + " requires the older field on the transported-field "
                                              "mesh.");
     }
-    if (global_state[0] == 1 && global_state[4] != 1)
+    if (static_cast<ScalarTimeSchemeVote>(global_state[0]) == ScalarTimeSchemeVote::BDF2 &&
+        static_cast<TransportFieldSelection>(global_state[4]) != TransportFieldSelection::Present)
     {
         throw std::invalid_argument(prefix + " requires an older field for BDF2.");
     }
 }
 
+enum class AssemblyModeVote : int
+{
+    Transient = 0,
+    Steady = 1,
+    Invalid = 2
+};
+
 /** Collectively reject unknown or rank-inconsistent assembly modes. */
 template<class MeshType>
 void validate_assembly_mode(const MeshType& mesh, AssemblyMode mode)
 {
-    const int code = mode == AssemblyMode::Transient ? 0 : mode == AssemblyMode::Steady ? 1 : 2;
+    const auto vote = mode == AssemblyMode::Transient ? AssemblyModeVote::Transient
+                      : mode == AssemblyMode::Steady  ? AssemblyModeVote::Steady
+                                                      : AssemblyModeVote::Invalid;
+    const auto code = std::to_underlying(vote);
     const std::array<int, 2> local{code, -code};
     auto global = local;
     Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 2, local.data(), global.data());
-    if (global[0] > 1 || global[0] != -global[1])
+    if (static_cast<AssemblyModeVote>(global[0]) == AssemblyModeVote::Invalid || global[0] != -global[1])
         throw std::invalid_argument("Assembly mode must be valid and identical on every rank.");
 }
 
 /** Collectively validate a policy and older-field selection. */
 template<class MeshType>
-void validate_scalar_transport_discretization(
-    const MeshType& mesh, ScalarTransportDiscretization discretization, int older_field_state, std::string_view context)
+void validate_scalar_transport_discretization(const MeshType& mesh, ScalarTransportDiscretization discretization,
+    TransportFieldSelection older_field_state, std::string_view context)
 {
     validate_assembly_mode(mesh, discretization.mode);
     const auto local_state = scalar_transport_discretization_state(discretization, older_field_state);

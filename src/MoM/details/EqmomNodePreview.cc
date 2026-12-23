@@ -48,6 +48,15 @@ thread_local EqmomNodePreview* current_preview = nullptr;
 constexpr auto peer_failure = "Reacting joint species and population preview failed on another rank.";
 
 #ifdef HAVE_TEUCHOS_MPI
+// Preserve the ordering used by the MPI maximum vote, including invalid input.
+enum class NodeMode : int
+{
+    Off = 0,
+    Sleep = 1,
+    Threads = 2,
+    Invalid = 3
+};
+
 void checked(int result, MPI_Comm comm) noexcept
 {
     if (result != MPI_SUCCESS)
@@ -64,15 +73,18 @@ int max_vote(MPI_Comm comm, int local)
     return global;
 }
 
-int requested_mode()
+NodeMode requested_mode()
 {
     // SIMPLEFLUID_EQMOM_NODE_MODE=off|sleep|threads (default off).
     const char* value = std::getenv("SIMPLEFLUID_EQMOM_NODE_MODE");
     const std::string_view mode = value ? value : "off";
-    if (mode == "off") return 0;
-    if (mode == "sleep") return 1;
-    if (mode == "threads") return 2;
-    return 3;
+    if (mode == "off")
+        return NodeMode::Off;
+    if (mode == "sleep")
+        return NodeMode::Sleep;
+    if (mode == "threads")
+        return NodeMode::Threads;
+    return NodeMode::Invalid;
 }
 
 #ifdef __linux__
@@ -525,7 +537,8 @@ struct EqmomNodePreview::State
     const void* model = nullptr;
 #ifdef HAVE_TEUCHOS_MPI
     MPI_Comm parent = MPI_COMM_NULL, node = MPI_COMM_NULL;
-    int mode = 0, rank = 0, local_rank = 0, local_size = 0;
+    NodeMode mode = NodeMode::Off;
+    int rank = 0, local_rank = 0, local_size = 0;
     bool hint = false, trace = false, idle = false;
     std::vector<std::array<std::uint64_t, 2>> work;
 #ifdef __linux__
@@ -731,7 +744,7 @@ struct EqmomNodePreview::State
             return false;
         }
 #ifdef __linux__
-        if (mode == 2)
+        if (mode == NodeMode::Threads)
             discover_cores();
         if (!max_vote(node, std::getenv("SIMPLEFLUID_EQMOM_NODE_DISABLE_FUTEX") != nullptr))
             open_wake();
@@ -756,12 +769,12 @@ EqmomNodePreview::EqmomNodePreview(const Teuchos::RCP<const Teuchos::Comm<int>>&
         return;
     checked(MPI_Query_thread(&thread), parent);
     checked(MPI_Is_thread_main(&main), parent);
-    const int requested = requested_mode();
-    const int greatest = max_vote(parent, requested);
-    if (greatest == 0)
+    const auto requested = requested_mode();
+    const auto greatest = static_cast<NodeMode>(max_vote(parent, std::to_underlying(requested)));
+    if (greatest == NodeMode::Off)
         return;
     const int mismatch = max_vote(parent, requested != greatest);
-    if (mismatch || greatest > 2)
+    if (mismatch || greatest == NodeMode::Invalid)
         throw std::invalid_argument("SIMPLEFLUID_EQMOM_NODE_MODE must be off, sleep, or threads and agree across ranks.");
     if (max_vote(parent, !main || thread < MPI_THREAD_FUNNELED || current_preview != nullptr))
         return;
@@ -839,7 +852,7 @@ void EqmomNodePreview::run_jobs(
 #ifdef __linux__
     state.hint =
         state.shared && state.local_size > 1 && state.target <= UINT32_MAX - static_cast<unsigned>(state.local_size);
-    if (state.mode == 2)
+    if (state.mode == NodeMode::Threads)
     {
         // Allgather requires every previous pool to have drained. The parent
         // fallback vote below orders this reset before any new claim or return.
@@ -893,7 +906,7 @@ void EqmomNodePreview::run_jobs(
         }
     }
 #else
-    if (state.mode == 2)
+    if (state.mode == NodeMode::Threads)
         (void)max_vote(state.parent, !weights.empty());
 #endif
     serial();

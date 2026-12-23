@@ -4,12 +4,14 @@
 #pragma once
 
 #include "FVM/NonOrthogonalTreatment.hh"
+#include "FVM/details/TransportFieldSelection.hh"
 #include "FVM/details/TransportValidation.hh"
 
 #include <array>
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <utility>
 
 namespace SimpleFluid::FVM::detail
 {
@@ -20,37 +22,46 @@ template<class Scalar> struct NonOrthogonalWeights
     Scalar explicit_{};
 };
 
-inline constexpr int non_orthogonal_treatment_code(NonOrthogonalTreatment treatment) noexcept
+enum class NonOrthogonalTreatmentVote : int
+{
+    Explicit = 0,
+    Implicit = 1,
+    Hybrid = 2,
+    Invalid = 3
+};
+
+inline constexpr NonOrthogonalTreatmentVote non_orthogonal_treatment_vote(NonOrthogonalTreatment treatment) noexcept
 {
     switch (treatment)
     {
         case NonOrthogonalTreatment::Explicit:
-            return 0;
+            return NonOrthogonalTreatmentVote::Explicit;
         case NonOrthogonalTreatment::Implicit:
-            return 1;
+            return NonOrthogonalTreatmentVote::Implicit;
         case NonOrthogonalTreatment::Hybrid:
-            return 2;
+            return NonOrthogonalTreatmentVote::Hybrid;
     }
-    return 3;
+    return NonOrthogonalTreatmentVote::Invalid;
 }
 
 inline std::array<int, 4> non_orthogonal_selection_state(
-    NonOrthogonalTreatment treatment, int correction_state) noexcept
+    NonOrthogonalTreatment treatment, TransportFieldSelection correction_state) noexcept
 {
-    const auto code = non_orthogonal_treatment_code(treatment);
-    return {code, -code, correction_state, -correction_state};
+    const auto code = std::to_underlying(non_orthogonal_treatment_vote(treatment));
+    const auto field = std::to_underlying(correction_state);
+    return {code, -code, field, -field};
 }
 
 inline void report_non_orthogonal_selection_state(const std::array<int, 4>& state, std::string_view context)
 {
     const auto prefix = std::string(context);
-    if (state[0] == 3)
+    if (static_cast<NonOrthogonalTreatmentVote>(state[0]) == NonOrthogonalTreatmentVote::Invalid)
         throw std::invalid_argument(prefix + " received an unknown non-orthogonal treatment.");
     if (state[0] != -state[1])
         throw std::invalid_argument(prefix + " requires every rank to use the same non-orthogonal treatment.");
     if (state[2] != -state[3])
         throw std::invalid_argument(prefix + " requires every rank to select the same category of correction field.");
-    if (state[2] == 2)
+    if (static_cast<TransportFieldSelection>(state[2]) == TransportFieldSelection::Invalid)
         throw std::invalid_argument(prefix + " requires the correction field on the transported-field mesh.");
 }
 
@@ -69,8 +80,8 @@ template<class Scalar> NonOrthogonalWeights<Scalar> non_orthogonal_weights(NonOr
 }
 
 template<class Scalar, class MeshType>
-NonOrthogonalWeights<Scalar> validate_non_orthogonal_selection(
-    const MeshType& mesh, NonOrthogonalTreatment treatment, int correction_state, std::string_view context)
+NonOrthogonalWeights<Scalar> validate_non_orthogonal_selection(const MeshType& mesh, NonOrthogonalTreatment treatment,
+    TransportFieldSelection correction_state, std::string_view context)
 {
     const auto state =
         reduce_transport_validation_state(mesh, non_orthogonal_selection_state(treatment, correction_state));

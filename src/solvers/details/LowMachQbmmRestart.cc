@@ -41,7 +41,8 @@ struct LowMachMixtureSolver::Implementation::QbmmDecoder : private ArchiveMode
     std::vector<double> face_flux;
     std::optional<std::uint64_t> controller_signature;
     std::shared_ptr<const QbmmPublication> publication;
-    std::uint64_t version = 0, model = 0, saved_generation = 0, checksum = 0, image_checksum = 0;
+    RestartModel model{};
+    std::uint64_t version = 0, saved_generation = 0, checksum = 0, image_checksum = 0;
     std::uint64_t accepted_geometry = 0, motion_configuration = 0, controller_history = 0;
     std::uint64_t physical_fingerprint = 0;
     std::uint64_t controller_binding = 0, pool_configuration = 0, capillary_configuration = 0;
@@ -305,7 +306,7 @@ private:
         model = restart_model_code(d->options);
         if (version >= 5)
         {
-            reader.expect(model, "QBMM restart transport or velocity model differs.");
+            reader.expect(static_cast<std::uint64_t>(model), "QBMM restart transport or velocity model differs.");
             reader(legacy_default_only);
         }
         else
@@ -726,7 +727,7 @@ void LowMachMixtureSolver::restore_qbmm_checkpoint(const LowMachMixtureSolver& p
     State candidate;
     Diagnostics statistics;
     std::shared_ptr<const QbmmPublication> publication;
-    std::uint64_t model = 0;
+    RestartModel model{};
     collective_detail::collective_local_validation(mesh, "Count-only checkpoint migration authority",
         [&]
         {
@@ -777,7 +778,7 @@ void LowMachMixtureSolver::restore_qbmm_checkpoint(const LowMachMixtureSolver& p
             statistics.impulse_parts.reset(); // The migrated stock has no accepted QBMM interval.
         });
     require_uniform_restart_state(mesh, candidate, saved.generation);
-    collective_detail::require_uniform_value(mesh, model, "QBMM migration velocity model");
+    collective_detail::require_uniform_value(mesh, static_cast<std::uint64_t>(model), "QBMM migration velocity model");
     supply_qbmm_shape(candidate, initialization);
     collective_detail::collective_local_validation(mesh, "Migrated QBMM checkpoint physical state",
         [&]

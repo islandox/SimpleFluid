@@ -103,25 +103,38 @@ std::vector<std::vector<char>> gather_bytes(const Comm& comm,int root,const std:
     return incoming;
 }
 
+enum class FragmentKind : int
+{
+    OrthogonalBox = 0,
+    ExtrudedProduct = 1,
+    ExplicitCells = 2
+};
+
 inline void write_fragment(Writer& writer, const CompositeRegionFragment& fragment)
 {
     writer.value<uint64_t>(fragment.region);
     writer.value<int>(static_cast<int>(fragment.family));
-    writer.value<int>(static_cast<int>(fragment.selection.index()));
     std::visit([&](const auto& selection)
     {
         using T = std::remove_cvref_t<decltype(selection)>;
         if constexpr (std::same_as<T, CompositeRegionFragment::OrthogonalBox>)
         {
+            writer.value(FragmentKind::OrthogonalBox);
             for (auto v : selection.begin) writer.value<uint64_t>(v);
             for (auto v : selection.extent) writer.value<uint64_t>(v);
         }
         else if constexpr (std::same_as<T, CompositeRegionFragment::ExtrudedProduct>)
         {
+            writer.value(FragmentKind::ExtrudedProduct);
             writer.vector(selection.base_cells);
             writer.value<uint64_t>(selection.layer_begin); writer.value<uint64_t>(selection.layer_count);
         }
-        else writer.vector(selection.cells);
+        else
+        {
+            static_assert(std::same_as<T, CompositeRegionFragment::ExplicitCells>);
+            writer.value(FragmentKind::ExplicitCells);
+            writer.vector(selection.cells);
+        }
     }, fragment.selection);
 }
 inline CompositeRegionFragment read_fragment(Reader& reader)
@@ -129,23 +142,23 @@ inline CompositeRegionFragment read_fragment(Reader& reader)
     CompositeRegionFragment fragment;
     fragment.region = reader.value<uint64_t>();
     fragment.family = static_cast<Meshes::RegionLayout::Family>(reader.value<int>());
-    switch (reader.value<int>())
+    switch (reader.value<FragmentKind>())
     {
-    case 0:
+    case FragmentKind::OrthogonalBox:
     {
         CompositeRegionFragment::OrthogonalBox selection;
         for (auto& v : selection.begin) v = reader.value<uint64_t>();
         for (auto& v : selection.extent) v = reader.value<uint64_t>();
         fragment.selection = selection; break;
     }
-    case 1:
+    case FragmentKind::ExtrudedProduct:
     {
         CompositeRegionFragment::ExtrudedProduct selection;
         selection.base_cells = reader.vector<ID>();
         selection.layer_begin = reader.value<uint64_t>(); selection.layer_count = reader.value<uint64_t>();
         fragment.selection = std::move(selection); break;
     }
-    case 2: fragment.selection = CompositeRegionFragment::ExplicitCells{reader.vector<ID>()}; break;
+    case FragmentKind::ExplicitCells: fragment.selection = CompositeRegionFragment::ExplicitCells{reader.vector<ID>()}; break;
     default: throw std::invalid_argument("Invalid composite fragment kind.");
     }
     return fragment;

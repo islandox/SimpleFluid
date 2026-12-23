@@ -49,13 +49,13 @@ SIMPLEFLUID_LOCAL StoredScalarTimeAndCorrection<typename Pack::scalar_type> vali
     const auto context = metadata.diagnostic;
     const auto has_distinct_old_storage = metadata.has_distinct_old_storage;
     const auto rhs_only = metadata.rhs_only;
-    const auto older_field_state = older_values == nullptr ? 0 : older_values->mesh_ptr().get() == &mesh ? 1 : 2;
+    const auto older_field_state = transport_field_selection(mesh, older_values);
     validate_assembly_mode(mesh, discretization.mode);
     const auto policy_state = scalar_transport_discretization_state(discretization, older_field_state);
     const std::array<int, 5> local_optional_state{has_distinct_old_storage ? 1 : 0, has_distinct_old_storage ? -1 : 0,
         ale == nullptr ? 0 : 1, ale == nullptr ? 0 : -1,
         !cached_rhs.is_null() && cached_rhs->getMap().get() != mesh.owned_cell_map().get() ? 1 : 0};
-    const int correction_state = correction_field == nullptr ? 0 : correction_field->mesh_ptr().get() == &mesh ? 1 : 2;
+    const auto correction_state = transport_field_selection(mesh, correction_field);
     const auto treatment_state = non_orthogonal_selection_state(treatment, correction_state);
     std::array<int, 15> local_preflight{};
     std::copy(policy_state.begin(), policy_state.end(), local_preflight.begin());
@@ -180,16 +180,7 @@ SIMPLEFLUID_LOCAL StoredScalarCoefficientValidation validate_stored_scalar_coeff
             }
         }
     }
-    int interpolation_state = 2;
-    switch (coefficient_interpolation)
-    {
-        case FaceCoefficientInterpolation::Harmonic:
-            interpolation_state = 0;
-            break;
-        case FaceCoefficientInterpolation::Linear:
-            interpolation_state = 1;
-            break;
-    }
+    const auto interpolation_state = std::to_underlying(face_coefficient_interpolation_vote(coefficient_interpolation));
     const auto validation_state = reduce_transport_validation_state(
         mesh, std::array<int, 9>{incompatible_fields, !std::isfinite(time_step) || time_step <= scalar_type{} ? 1 : 0,
                   invalid_boundary_cache, invalid_geometry_cache, invalid_coefficients, interpolation_state,
@@ -220,7 +211,9 @@ SIMPLEFLUID_LOCAL StoredScalarCoefficientValidation validate_stored_scalar_coeff
         throw std::invalid_argument(prefix + " requires finite positive storage and finite "
                                              "non-negative advection and diffusion coefficients.");
     }
-    if (validation_state[5] == 2 || -validation_state[6] != validation_state[5])
+    if (static_cast<FaceCoefficientInterpolationVote>(validation_state[5]) ==
+            FaceCoefficientInterpolationVote::Invalid ||
+        -validation_state[6] != validation_state[5])
     {
         throw std::invalid_argument(prefix + " requires every rank to use the same valid "
                                              "face-coefficient interpolation.");
