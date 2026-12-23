@@ -4,6 +4,7 @@
 #include "geometry/GeometryExecutionGuard.hh"
 #include "solvers/details/LowMachEqmomFacade.hh"
 #include "solvers/details/LowMachEqmomPlanarMotion.hh"
+#include "solvers/details/MetadataAgreement.hh"
 #include "utils/Require.hh"
 
 #include <algorithm>
@@ -416,26 +417,7 @@ SIMPLEFLUID_SOLVERS_LOCAL std::uint64_t geometry_fingerprint(const EqmomMesh& me
 SIMPLEFLUID_SOLVERS_LOCAL void require_uniform_bytes(
     const EqmomMesh& mesh, std::span<const std::byte> local, const char* context)
 {
-    int count = 0;
-    std::vector<unsigned char> root;
-    collective_detail::collective_local_validation(mesh, context,
-        [&]
-        {
-            count = eqmom_transport_detail::checked_eqmom_count(local.size());
-            root.reserve(local.size());
-            for (const auto byte : local)
-                root.push_back(std::to_integer<unsigned char>(byte));
-        });
-    collective_detail::require_uniform_value(mesh, count, context);
-    if (count > 0)
-        Teuchos::broadcast(*mesh.owned_cell_map()->getComm(), 0, count, root.data());
-    collective_detail::collective_local_validation(mesh, context,
-        [&]
-        {
-            require(
-                std::ranges::equal(root, local, [](auto a, auto b) { return a == std::to_integer<unsigned char>(b); }),
-                context);
-        });
+    collective_detail::require_uniform_bytes(mesh, local, context, eqmom_transport_detail::checked_eqmom_count);
 }
 
 struct SIMPLEFLUID_SOLVERS_LOCAL ArchiveLayout

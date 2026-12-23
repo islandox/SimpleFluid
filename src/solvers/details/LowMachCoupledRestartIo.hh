@@ -9,6 +9,7 @@
 #include "geometry/GeometryExecutionGuard.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 #include "utils/CompensatedSum.hh"
+#include "solvers/details/MetadataAgreement.hh"
 #include "utils/Require.hh"
 
 #include <Teuchos_CommHelpers.hpp>
@@ -377,26 +378,10 @@ public:
 SIMPLEFLUID_SOLVERS_LOCAL inline void require_uniform_bytes(
     const Mesh& mesh, std::span<const std::byte> local, const char* context)
 {
-    int count = 0;
-    std::vector<unsigned char> root;
-    collective_detail::collective_local_validation(mesh, context,
-        [&]
+    collective_detail::require_uniform_bytes(mesh, local, context, [&](std::size_t size)
         {
-            require(local.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max()), context);
-            count = static_cast<int>(local.size());
-            root.reserve(local.size());
-            for (const auto b : local)
-                root.push_back(std::to_integer<unsigned char>(b));
-        });
-    collective_detail::require_uniform_value(mesh, count, context);
-    if (count > 0)
-        Teuchos::broadcast(*mesh.owned_cell_map()->getComm(), 0, count, root.data());
-    collective_detail::collective_local_validation(mesh, context,
-        [&]
-        {
-            require(std::ranges::equal(root, local,
-                        [](unsigned char a, std::byte b) { return a == std::to_integer<unsigned char>(b); }),
-                context);
+            require(size <= static_cast<std::size_t>(std::numeric_limits<int>::max()), context);
+            return static_cast<int>(size);
         });
 }
 

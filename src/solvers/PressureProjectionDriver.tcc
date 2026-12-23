@@ -8,6 +8,7 @@
 #include "equations/CollectiveValidation.hh"
 #include "equations/EquationValidation.hh"
 #include "equations/details/LinearSolverOptionAgreement.hh"
+#include "parallel/CollectiveAgreement.hh"
 #include "solvers/PressureProjectionDriver.hh"
 #include "solvers/ScaledLinearOperator.hh"
 #include "solvers/details/AssembledPressureOperator.hh"
@@ -206,35 +207,23 @@ template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType>
 void PressureProjectionDriver<Pack, MeshType>::validate_projection_policy(
     const equation_type& equation, PressureProjectionMethod method, const LinearSolverOptions& options) const
 {
-    std::exception_ptr failure;
-    try
-    {
-        if (equation.d_mesh.get() != d_mesh.get())
-            throw std::invalid_argument("Pressure projection driver and equation must use the same mesh.");
-        BelosLinearSolver<Pack>::validate_options(options);
-        if (method != PressureProjectionMethod::Anderson && method != PressureProjectionMethod::FullOperator &&
-            method != PressureProjectionMethod::AssembledFullOperator)
-            throw std::invalid_argument("Unknown PressureProjectionMethod value.");
-        if (method == PressureProjectionMethod::AssembledFullOperator &&
-            equation.d_gradient_scheme != FVM::CellGradientScheme::LeastSquares)
-            throw std::invalid_argument("AssembledFullOperator requires the least-squares pressure gradient.");
-        if (method != PressureProjectionMethod::Anderson && options.backend == LinearSolverBackend::Cg)
-            throw std::invalid_argument("FullOperator pressure projection requires a nonsymmetric Krylov backend.");
-    }
-    catch (...)
-    {
-        failure = std::current_exception();
-    }
     const auto comm = d_mesh->owned_cell_map()->getComm();
-    const int local_invalid = failure ? 1 : 0;
-    int invalid = 0;
-    Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, 1, &local_invalid, &invalid);
-    if (invalid)
-    {
-        if (failure)
-            std::rethrow_exception(failure);
-        throw std::invalid_argument("Invalid pressure-projection policy on another rank.");
-    }
+    detail::collective_stage(
+        *comm, [] { return std::invalid_argument("Invalid pressure-projection policy on another rank."); },
+        [&]
+        {
+            if (equation.d_mesh.get() != d_mesh.get())
+                throw std::invalid_argument("Pressure projection driver and equation must use the same mesh.");
+            BelosLinearSolver<Pack>::validate_options(options);
+            if (method != PressureProjectionMethod::Anderson && method != PressureProjectionMethod::FullOperator &&
+                method != PressureProjectionMethod::AssembledFullOperator)
+                throw std::invalid_argument("Unknown PressureProjectionMethod value.");
+            if (method == PressureProjectionMethod::AssembledFullOperator &&
+                equation.d_gradient_scheme != FVM::CellGradientScheme::LeastSquares)
+                throw std::invalid_argument("AssembledFullOperator requires the least-squares pressure gradient.");
+            if (method != PressureProjectionMethod::Anderson && options.backend == LinearSolverBackend::Cg)
+                throw std::invalid_argument("FullOperator pressure projection requires a nonsymmetric Krylov backend.");
+        });
     const auto local =
         collective_detail::linear_controls(options, method, options.absolute_tolerance, equation.d_gradient_scheme);
     if (!collective_detail::uniform_controls(*comm, local))
@@ -536,12 +525,7 @@ auto PressureProjectionDriver<Pack, MeshType>::project_impl(const equation_type&
     const std::array<scalar_type, 5> local_controls{time_step, reference_density,
         accumulated_pressure ? scalar_type{1} : scalar_type{}, static_cast<scalar_type>(reuse_cached_predictor_flux),
         static_cast<scalar_type>(enforce_global_compatibility)};
-    std::array<scalar_type, 5> minimum_controls{}, maximum_controls{};
-    Teuchos::reduceAll(comm, Teuchos::REDUCE_MIN, static_cast<int>(local_controls.size()), local_controls.data(),
-        minimum_controls.data());
-    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, static_cast<int>(local_controls.size()), local_controls.data(),
-        maximum_controls.data());
-    if (minimum_controls != maximum_controls)
+    if (!collective_detail::uniform_controls(comm, local_controls))
         throw std::invalid_argument("Pressure projection controls must agree on every mesh rank.");
 
     const auto geometry_epoch = mesh_geometry_epoch(*d_mesh);

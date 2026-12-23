@@ -7,12 +7,11 @@
 #include "solvers/details/LowMachQbmmControllerRestart.hh"
 #include "solvers/details/LowMachQbmmState.hh"
 #include "solvers/details/ReactingMixtureSourceEngine.hh"
+#include "solvers/details/MetadataAgreement.hh"
 #include "utils/Require.hh"
-#include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <cmath>
 #include <iomanip>
-#include <limits>
 #include <locale>
 #include <new>
 #include <set>
@@ -34,29 +33,6 @@ using qbmm_configuration_detail::configure_qbmm_sources;
 
 namespace
 {
-void uniform_text(const Solver::Mesh& mesh, const std::string& text)
-{
-    collective_detail::collective_local_validation(mesh, "Reacting mixture schema length", [&]
-        { require(text.size() <= size_t(std::numeric_limits<int>::max()), "Reacting configuration is too large."); });
-    const int size = static_cast<int>(text.size());
-    collective_detail::require_uniform_value(mesh, size, "Reacting mixture configuration length");
-    std::vector<int> values, lower, upper;
-    collective_detail::collective_local_validation(mesh, "Controller metadata buffers",
-        [&]
-        {
-            values.assign(text.begin(), text.end());
-            lower.resize(size);
-            upper.resize(size);
-        });
-    if (size)
-    {
-        const auto comm = mesh.owned_cell_map()->getComm();
-        Teuchos::reduceAll(*comm, Teuchos::REDUCE_MIN, size, values.data(), lower.data());
-        Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, size, values.data(), upper.data());
-    }
-    require(lower == upper, "Reacting mixture configuration must agree on every rank.");
-}
-
 // Preallocate both object storage and its shared control block inside a local fence.
 // Moved constructor inputs then enter the adapter's own communicating constructor without a rank-local allocation.
 struct FaceStageStorage
@@ -115,7 +91,10 @@ ReactingMixtureCoupler::Implementation::Implementation(std::shared_ptr<Solver> s
         vessel_thermal.emplace(*flow, this->options);
     }
     auto schema_signature = encode_configuration(mesh, moving);
-    uniform_text(mesh, schema_signature);
+    collective_detail::require_uniform_text(mesh, schema_signature,
+        {.size_check = "Reacting mixture schema length", .too_large = "Reacting configuration is too large.",
+            .length = "Reacting mixture configuration length", .buffers = "Controller metadata buffers",
+            .mismatch = "Reacting mixture configuration must agree on every rank."});
     configuration_signature = schema_signature;
     construct_face_stages(mesh, moving);
     construct_motion(mesh, moving);

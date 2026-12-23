@@ -14,10 +14,14 @@
 #include <optional>
 #include <sstream>
 #include <stdexcept>
+#include <tuple>
 #include <utility>
 #include <vector>
 
 #ifdef SIMPLEFLUID_ENABLE_NOX
+#include "equations/details/LinearSolverOptionAgreement.hh"
+#include <BelosBiCGStabSolMgr.hpp>
+#include <BelosPseudoBlockGmresSolMgr.hpp>
 #include <NOX_Config.h>
 #ifndef HAVE_NOX_THYRA
 #error "SIMPLEFLUID_ENABLE_NOX requires Trilinos NOX with Thyra support"
@@ -921,17 +925,19 @@ void validate(
                 positive(l.tolerance) && l.tolerance < 1.0 && positive(n.preconditioner_stagnation_ratio) &&
                 n.preconditioner_stagnation_ratio <= 1.0,
         "Invalid NOX nonlinear or linear solve controls");
-    const std::array<double, 26> controls = {double(n.backend), double(n.linearization), double(n.maximum_iterations),
-        double(n.maximum_backtracks), double(n.krylov_restart), n.relative_tolerance, n.absolute_tolerance,
-        n.continuity_tolerance, n.velocity_scale, n.pressure_scale, n.momentum_residual_scale,
-        n.continuity_residual_scale, n.forcing_initial, n.forcing_minimum, n.forcing_maximum, n.armijo,
-        n.backtrack_factor, n.minimum_step, double(l.max_iterations), l.tolerance, double(l.verbosity),
-        double(l.backend), double(l.preconditioner), double(l.reuse_preconditioner), double(n.preconditioner_update),
-        n.preconditioner_stagnation_ratio};
-    std::array<double, controls.size()> minima{}, maxima{};
-    Teuchos::reduceAll(*map.getComm(), Teuchos::REDUCE_MIN, int(controls.size()), controls.data(), minima.data());
-    Teuchos::reduceAll(*map.getComm(), Teuchos::REDUCE_MAX, int(controls.size()), controls.data(), maxima.data());
-    require(minima == maxima, "NOX solve controls differ between ranks");
+    // Preserve the position of the six linear controls in the combined reduction.
+    const auto controls = std::apply(
+        [&](auto... linear)
+        {
+            return std::array{double(n.backend), double(n.linearization), double(n.maximum_iterations),
+                double(n.maximum_backtracks), double(n.krylov_restart), n.relative_tolerance, n.absolute_tolerance,
+                n.continuity_tolerance, n.velocity_scale, n.pressure_scale, n.momentum_residual_scale,
+                n.continuity_residual_scale, n.forcing_initial, n.forcing_minimum, n.forcing_maximum, n.armijo,
+                n.backtrack_factor, n.minimum_step, linear..., double(n.preconditioner_update),
+                n.preconditioner_stagnation_ratio};
+        },
+        collective_detail::linear_controls(l));
+    require(collective_detail::uniform_controls(*map.getComm(), controls), "NOX solve controls differ between ranks");
 }
 } // namespace
 #endif
