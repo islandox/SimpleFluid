@@ -6,6 +6,7 @@
 #include "FVM/details/DiagnosticCapture.hh"
 #include "FVM/details/FieldStoredTransportSystem.hh"
 #include "FVM/details/TransportAssemblyGeometry.hh"
+#include "FVM/details/transport/UpwindFace.hh"
 
 #include <Teuchos_RCP.hpp>
 #include <array>
@@ -398,40 +399,12 @@ SIMPLEFLUID_LOCAL void assemble_stored_momentum_rows(const MomentumTerms<Pack, M
                     const auto face_lid = face.face_lid;
                     using face_type = std::remove_cvref_t<decltype(face)>;
                     constexpr auto is_interior = face_type::interior;
-                    local_ordinal_type other{};
-                    if constexpr (is_interior)
-                    {
-                        other = face.other;
-                        row_values.ensure(other);
-                    }
-
-                    const auto owner_flux = flux_values(face_lid, 0);
-                    const auto outward_flux = face_type::owned_orientation ? owner_flux : -owner_flux;
-                    if (outward_flux >= scalar_type{})
-                    {
-                        add_matrix_entry(row_values, cell_lid, outward_flux);
-                    }
-                    else if constexpr (is_interior)
-                    {
-                        add_matrix_entry(row_values, other, outward_flux);
-                    }
-                    else if constexpr (face_type::boundary)
-                    {
-                        const auto index = packed_face_local_id(mesh, face_lid);
-                        if (index < locations->size() && (*locations)[index].active)
-                        {
-                            const auto location = (*locations)[index];
-                            const auto value = boundary_value(location.batch_id, location.in_batch_id);
-                            for (size_t component = 0; component < components; ++component)
-                            {
-                                rhs.sumIntoLocalValue(cell_lid, component, -outward_flux * value.component(component));
-                            }
-                        }
-                    }
+                    add_upwind_face(mesh, face, cell_lid, row_values,
+                        [&](auto id) { return flux_values(id, 0); }, *locations, boundary_value, rhs);
 
                     if constexpr (is_interior)
                     {
-                        diffusion.add_interior_face(metrics, face_lid, other);
+                        diffusion.add_interior_face(metrics, face_lid, face.other);
                         return;
                     }
 
