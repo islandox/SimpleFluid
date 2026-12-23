@@ -9,8 +9,8 @@
 #include "solvers/details/LowMachEqmomNativeThermal.hh"
 #include "solvers/details/LowMachVentedSurface.hh"
 #include "utils/CompensatedSum.hh"
-#include "utils/details/Binary64Arithmetic.hh"
 #include "utils/Require.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 
 #include <algorithm>
 #include <array>
@@ -28,7 +28,6 @@ using Solver = LowMachMixtureSolver;
 using Sum = detail::CompensatedSum<double>;
 using Receipt = Solver::EqmomEscapeReceipt;
 using collective_detail::collective_local_validation;
-
 
 bool nonnegative(double value)
 {
@@ -140,6 +139,11 @@ private:
     std::optional<HeightPoint> d_previous, d_positive, d_negative;
 };
 
+struct GasSource
+{
+    Sum net, generated, consumed;
+};
+
 // Liquid and dissolved amounts occupy a single liquid phase. Only the gas phases and dissolved
 // compartments contribute to the surface model's gas accounting subset.
 std::vector<double> global_gas_inventory(const Solver::Mesh& mesh, const ReactingMixtureOptions& options,
@@ -150,11 +154,11 @@ std::vector<double> global_gas_inventory(const Solver::Mesh& mesh, const Reactin
     collective_local_validation(mesh, "Vented surface gas inventory packets",
         [&]
         {
-            require(ns <= static_cast<size_t>(std::numeric_limits<int>::max()) / 3 &&
+            require(ns <= static_cast<size_t>(std::numeric_limits<int>::max()) / 5 &&
                         (sources.empty() || sources.size() == state.cells.size()),
                 "Vented surface gas inventory layout is invalid.");
             const auto& liquid = options.phases[options.liquid_phase];
-            std::vector<Sum> sums(3 * ns);
+            std::vector<Sum> sums(5 * ns);
             for (size_t c = 0; c < state.cells.size(); ++c)
                 for (size_t a = 0; a < options.phases.size(); ++a)
                 {
@@ -170,7 +174,16 @@ std::vector<double> global_gas_inventory(const Solver::Mesh& mesh, const Reactin
                             continue;
                         sums[offset + s] += phase.moles[s];
                         if (source && !source->empty())
-                            sums[2 * ns + s] += (*source)[s];
+                        {
+                            // Split before summing across cells or phases. A dissolved/gas
+                            // transfer contributes to both gross reports and cancels in net.
+                            const double amount = (*source)[s];
+                            sums[2 * ns + s] += amount;
+                            if (amount > 0.)
+                                sums[3 * ns + s] += amount;
+                            else
+                                sums[4 * ns + s] += -amount;
+                        }
                     }
                 }
             local.resize(sums.size());
@@ -183,8 +196,27 @@ std::vector<double> global_gas_inventory(const Solver::Mesh& mesh, const Reactin
     return global;
 }
 
+void report_sources(FreeSurfaceGasInventory& gas, const SpeciesCatalog& catalog, std::span<const GasSource> sources)
+{
+    gas.net_source_moles.emplace();
+    for (size_t s = 0; s < sources.size(); ++s)
+    {
+        const auto& name = catalog.species()[s].name;
+        const auto& source = sources[s];
+        require(nonnegative(source.generated.value()) && nonnegative(source.consumed.value()) &&
+                    std::isfinite(source.net.value()),
+            "Invalid vented gas source inventory.");
+        if (const auto net = source.net.value(); net != 0.)
+            gas.net_source_moles->emplace(name, net);
+        if (const auto generated = source.generated.value(); generated > 0.)
+            gas.generated_moles.emplace(name, generated);
+        if (const auto consumed = source.consumed.value(); consumed > 0.)
+            gas.consumed_moles.emplace(name, consumed);
+    }
+}
+
 FreeSurfaceUpdate make_update(const ReactingMixtureOptions& options, const Solver::State& state,
-    std::span<const double> inventory, std::span<Sum> net_source, std::span<const Sum> escaped, double liquid,
+    std::span<const double> inventory, std::span<GasSource> sources, std::span<const Sum> escaped, double liquid,
     double gas, double dt)
 {
     const auto& species = options.mechanism->catalog().species();
@@ -194,7 +226,6 @@ FreeSurfaceUpdate make_update(const ReactingMixtureOptions& options, const Solve
     update.bubble_volume_at_pressure = [gas](double) { return gas; };
     update.time = state.time;
     update.time_step = dt;
-    update.gas.net_source_moles.emplace();
     for (size_t s = 0; s < ns; ++s)
     {
         const auto& name = species[s].name;
@@ -204,11 +235,13 @@ FreeSurfaceUpdate make_update(const ReactingMixtureOptions& options, const Solve
             update.gas.dissolved_moles.emplace(name, inventory[s]);
         if (inventory[ns + s] > 0.)
             update.gas.submerged_moles.emplace(name, inventory[ns + s]);
-        if (const auto net = accumulate(net_source[s], inventory[2 * ns + s]); net != 0.)
-            update.gas.net_source_moles->emplace(name, net);
+        sources[s].net += inventory[2 * ns + s];
+        sources[s].generated += inventory[3 * ns + s];
+        sources[s].consumed += inventory[4 * ns + s];
         if (const auto vented = escaped[s].value(); vented > 0.)
             update.gas.escaped_moles_this_step.emplace(name, vented);
     }
+    report_sources(update.gas, options.mechanism->catalog(), sources);
     return update;
 }
 } // namespace
@@ -216,7 +249,7 @@ FreeSurfaceUpdate make_update(const ReactingMixtureOptions& options, const Solve
 struct Receiver
 {
     std::vector<std::optional<FamilyReceiver>> families;
-    std::vector<Sum> net_source;
+    std::vector<GasSource> sources;
 
     [[nodiscard]] std::vector<std::optional<Receipt>> totals() const
     {
@@ -276,7 +309,7 @@ ReactingVentedSurface::ReactingVentedSurface(
             d_model = std::make_unique<PlanarFreeSurfaceModel>(
                 make_vessel_volume_map(model), make_headspace_model(model), controls.coupling);
             receiver = std::make_shared<Receiver>();
-            receiver->net_source.resize(ns);
+            receiver->sources.resize(ns);
             if (!controls.escape_eqmom)
                 return;
 
@@ -355,7 +388,7 @@ ReactingVentedSurface::ReactingVentedSurface(
                 "Vented initial liquid and gas EOS volume must fill the accepted mesh.");
             const std::vector<Sum> escaped(ns);
             const auto update =
-                make_update(options, flow.state(), inventory, receiver->net_source, escaped, global[2], global[3], 0.);
+                make_update(options, flow.state(), inventory, receiver->sources, escaped, global[2], global[3], 0.);
             d_model->initialize(update);
             d_receiver = std::move(receiver);
         });
@@ -382,7 +415,7 @@ Preview ReactingVentedSurface::preview(const Solver& flow, const ReactingMixture
             [&]
             {
                 receiver = std::make_shared<Receiver>(*d_receiver);
-                std::vector<Sum> escaped(receiver->net_source.size());
+                std::vector<Sum> escaped(receiver->sources.size());
                 if (controls.escape_eqmom)
                 {
                     require(statistics.eqmom_escape.size() == receiver->families.size(),
@@ -400,7 +433,7 @@ Preview ReactingVentedSurface::preview(const Solver& flow, const ReactingMixture
                             escaped[s] += packet.species_moles[s];
                     }
                 }
-                const auto update = make_update(options, candidate.state(), inventory, receiver->net_source, escaped,
+                const auto update = make_update(options, candidate.state(), inventory, receiver->sources, escaped,
                     volume.liquid_volume_m3, volume.gas_volume_m3, dt);
                 model.emplace(d_model->previewUpdate(update));
             });
@@ -468,6 +501,10 @@ namespace
 {
 using IoWriter = coupled_restart_io::Writer;
 using IoReader = coupled_restart_io::Reader;
+
+// Distinct from any valid species count. Unmodified v14 receivers had only
+// signed sums and could pass the surface gate only with zero net sources.
+constexpr std::uint64_t gross_source_tag = 0x534f555243453031ULL; // SOURCE01
 
 void write_population_map(IoWriter& w, const GasMolesByPopulation& pop)
 {
@@ -650,9 +687,20 @@ std::vector<std::byte> ReactingVentedSurface::serialize_state() const
         w.compensated_sum_long_double(sum);
     }
 
-    w.word(d_receiver->net_source.size());
-    for (const auto& s : d_receiver->net_source)
-        w.compensated_sum_double(s);
+    const auto& diagnostics = d_model->d_diagnostics;
+    const bool gross = !diagnostics.generated_gas_moles.empty() || !diagnostics.consumed_gas_moles.empty();
+    if (gross)
+        w.word(gross_source_tag);
+    w.word(d_receiver->sources.size());
+    for (const auto& source : d_receiver->sources)
+    {
+        w.compensated_sum_double(source.net);
+        if (gross)
+        {
+            w.compensated_sum_double(source.generated);
+            w.compensated_sum_double(source.consumed);
+        }
+    }
     w.word(d_receiver->families.size());
     for (const auto& fam : d_receiver->families)
     {
@@ -680,7 +728,8 @@ std::vector<std::byte> ReactingVentedSurface::serialize_state() const
     return std::move(w.bytes);
 }
 
-Checkpoint ReactingVentedSurface::prepare_restore_state(std::span<const std::byte> payload) const
+Checkpoint ReactingVentedSurface::prepare_restore_state(
+    std::span<const std::byte> payload, const SpeciesCatalog& catalog) const
 {
     require(d_model && d_model->d_headspace && d_receiver, "Vented surface receiver is uninitialized.");
     require(d_model->d_headspace->mode() == HeadspaceMode::Vented,
@@ -731,11 +780,46 @@ Checkpoint ReactingVentedSurface::prepare_restore_state(std::span<const std::byt
     snap.d_update_generation = d_model->d_update_generation + 1;
 
     auto receiver = std::make_shared<Receiver>();
-    const std::size_t net_ns = r.word();
-    require(net_ns == d_receiver->net_source.size(), "Vented receiver species layout differs.");
-    receiver->net_source.resize(net_ns);
-    for (auto& s : receiver->net_source)
-        s = r.compensated_sum_double();
+    const auto tag_or_count = r.word();
+    const bool gross = tag_or_count == gross_source_tag;
+    const auto ns = gross ? r.word() : tag_or_count;
+    require(
+        ns == d_receiver->sources.size() && ns == catalog.species().size(), "Vented receiver species layout differs.");
+    receiver->sources.resize(ns);
+    for (auto& source : receiver->sources)
+    {
+        source.net = r.compensated_sum_double();
+        if (gross)
+        {
+            source.generated = r.compensated_sum_double();
+            source.consumed = r.compensated_sum_double();
+        }
+    }
+    const auto& diagnostics = snap.d_diagnostics;
+    FreeSurfaceUpdate update;
+    update.liquid_volume_at_pressure = [&](double) { return diagnostics.liquid_volume; };
+    update.bubble_volume_at_pressure = [&](double) { return diagnostics.submerged_bubble_volume; };
+    update.time = diagnostics.time;
+    update.time_step = diagnostics.time_step;
+    report_sources(update.gas, catalog, receiver->sources);
+    require(gross == (!diagnostics.generated_gas_moles.empty() || !diagnostics.consumed_gas_moles.empty()) &&
+                update.gas.generated_moles == diagnostics.generated_gas_moles &&
+                update.gas.consumed_moles == diagnostics.consumed_gas_moles &&
+                update.gas.net_source_moles == diagnostics.net_source_gas_moles,
+        "Vented receiver gas sources differ from archived diagnostics.");
+    // Recheck the physical balance even if a resealed image changes the
+    // diagnostics and accumulators together. The saved headspace already
+    // contains the last escape, so this replay has no new escape packet.
+    update.gas.dissolved_moles = diagnostics.dissolved_gas_moles;
+    update.gas.submerged_moles = diagnostics.submerged_gas_moles;
+    update.gas.other_sink_moles = diagnostics.other_sink_gas_moles;
+    detail::planar_free_surface::validate_update(update, false, snap.d_initial_gas_moles);
+    (void) detail::planar_free_surface::make_diagnostics(
+        {diagnostics.liquid_volume, diagnostics.submerged_bubble_volume, 0., hs}, update, false,
+        {*d_model->d_volume_map, *snap.d_headspace, d_model->d_coupling, diagnostics, snap.d_initial_gas_moles,
+            snap.d_initial_pool_level, d_model->d_validity_warning_relative_level_change,
+            d_model->d_configured_level_underflow, d_model->d_configured_level_overflow});
+
     const std::size_t n_fam = r.word();
     require(n_fam == d_receiver->families.size(), "Vented receiver family count differs.");
     receiver->families.resize(n_fam);

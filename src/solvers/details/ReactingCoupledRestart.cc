@@ -339,7 +339,8 @@ void Access::restore(const CouplerView& view, std::span<const std::byte> payload
             if (has_vented)
             {
                 archived_vented = r.blob();
-                prepared_surface.emplace(view.vented_surface->prepare_restore_state(archived_vented));
+                prepared_surface.emplace(
+                    view.vented_surface->prepare_restore_state(archived_vented, view.options.mechanism->catalog()));
             }
             const bool has_vessel = r.flag();
             require(has_vessel == (view.vessel_thermal != nullptr), "Coupled v14 vessel thermal presence differs.");

@@ -105,6 +105,15 @@ Each rank writes a little-endian `uint64_t` / IEEE `binary64` shard containing:
      value of its stored accumulator before restore. Gas internal energy,
      enthalpy and momentum remain signed. Both components of each sum
      survive restore so a sub-ULP credit contributes to later increments.
+     The vented payload retains the original species count and signed sums
+     when both gross source reports are empty. Once either report is
+     nonempty, the word `0x534f555243453031` precedes the species count.
+     Each species then carries compensated sums for signed source,
+     generation and consumption in that order. Restore checks all three
+     against the catalog and diagnostics and reapplies the surface
+     representation and physical gas balance bounds. The restored headspace
+     already includes the accepted escape. Earlier v14 readers reject this tag as an
+     invalid species count. The outer v14 schema is unchanged.
      The separate last-step flow packet must match the phase and family
      layout, reconcile species, kg and moments, and report ambient work
      and exported enthalpy on the same gas volume and energy basis.

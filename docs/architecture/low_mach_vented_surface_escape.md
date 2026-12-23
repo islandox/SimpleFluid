@@ -178,6 +178,21 @@ All five physical conservation laws must close to solver tolerances on every acc
 
 ### Receiver Credit and Atomic Rollback
 
+The gas balance includes dissolved species in the solution and all gas
+phases. For each species the controller splits the integrated source in
+each owned cell and phase by sign before the global reduction. Positive
+amounts increment cumulative generation and negative amounts increment
+cumulative consumption by their magnitude. The available source is the
+combined phase increment, so these reports cannot resolve opposing
+reactions within one phase of one cell. A pure dissolved-to-bubble
+transfer contributes equally to the two gross reports. Escape has its
+own receipt and contributes to neither source report.
+
+The signed source accumulates independently and drives physical closure.
+The rounded gross reports must agree with it within the surface model's
+representation bound. All three sums retain compensation across accepted
+steps and belong to the same receiver candidate as the family receipts.
+
 - During `preview`, `PlanarFreeSurfaceModel::previewUpdate` and the vent receiver cursor are evaluated purely as immutable candidates; accepted histories, `PlanarFreeSurfaceModel` state, and cumulative vent moles remain untouched.
 - During `commit`, the exact committed trial's geometry certificate, flow state, `PlanarFreeSurfaceModel::UpdatePreview`, and vent receiver cursor advance **exactly once** using no-throw publication after collective preflight.
 - On any failure (including single-rank failure after receiver preview), all ranks fence and restore accepted geometry, absolute flux, flow state, `PlanarFreeSurfaceModel` state, and receiver cursors cleanly, preserving any earlier valid retained previews.

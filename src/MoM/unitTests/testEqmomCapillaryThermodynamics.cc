@@ -596,8 +596,7 @@ PartialMolarEnthalpyLaw liquid_enthalpy(const Case& c, double ref)
     return {{"compressible-liquid-h", 1, c.catalog->fingerprint()}, limits,
         [ref, weight = c.schema.mixture_molar_mass_kg_per_mol()](double t, double p, std::span<const double>)
         {
-            return PartialMolarEnthalpyPoint{
-                {weight * std::fma(p, liquid_volume(p), liquid_energy(t, p, ref))},
+            return PartialMolarEnthalpyPoint{{weight * std::fma(p, liquid_volume(p), liquid_energy(t, p, ref))},
                 {weight * liquid_cv}, {weight * liquid_volume(p)}};
         }};
 }
@@ -687,7 +686,7 @@ Plan source_plan(const Case& c, bool lower_dissolution = false, bool complete_fi
         EqmomEventBatch film;
         film.lower_outlet = EqmomPhaseExchange::Dissolved;
         film.film = EqmomImplicitFilm{1, 1., [](const EqmomSecondaryPoint&, std::uint32_t)
-        { return EqmomFilmValues{1., 1., 16. * xscale / molecular_weight}; }};
+            { return EqmomFilmValues{1., 1., 16. * xscale / molecular_weight}; }};
         step(film);
         return plan;
     }
@@ -721,9 +720,8 @@ Plan source_plan(const Case& c, bool lower_dissolution = false, bool complete_fi
     return plan;
 }
 
-EqmomThermalReplayEvaluation evaluate(
-    const Case& c, const Plan& plan, double pressure, double formation_reference = 0, double enthalpy_partial_error = 0,
-    double dissolved_moles = 8. * xscale / molecular_weight)
+EqmomThermalReplayEvaluation evaluate(const Case& c, const Plan& plan, double pressure, double formation_reference = 0,
+    double enthalpy_partial_error = 0, double dissolved_moles = 8. * xscale / molecular_weight)
 {
     const auto gas_eos = gas(c, formation_reference);
     const auto liquid_eos = liquid(c, formation_reference);
@@ -1500,7 +1498,7 @@ TEST(EqmomThermalReplayTest, ContinuousFilmPreimageReplaysNativeStockAndOutlet)
     film.duration_s = 1.;
     film.lower_outlet = EqmomPhaseExchange::Dissolved;
     film.film = EqmomImplicitFilm{1, 1., [unit](const EqmomSecondaryPoint&, std::uint32_t)
-    { return EqmomFilmValues{1., 1., (8. + 3. * cut - .5 * cut * cut) * unit}; }};
+        { return EqmomFilmValues{1., 1., (8. + 3. * cut - .5 * cut * cut) * unit}; }};
     const auto advance = advance_eqmom_population(c.schema, stocks, predecessor, film);
     ASSERT_TRUE(advance.accepted()) << advance.diagnostic;
     const auto& endpoint = *advance.endpoint;
@@ -1566,11 +1564,11 @@ TEST(EqmomThermalReplayTest, ContinuousFilmResolvesBothGrossTransferDirections)
     film.duration_s = 1.;
     film.lower_outlet = EqmomPhaseExchange::Dissolved;
     film.film = EqmomImplicitFilm{1, 1., [](const EqmomSecondaryPoint& point, std::uint32_t)
-    {
-        const double x = point.local_coordinate;
-        const double change = (2. / 3) * (x - first_zero) * (second_zero - x);
-        return EqmomFilmValues{1., 1., std::fma(-change, unit, solved)};
-    }};
+        {
+            const double x = point.local_coordinate;
+            const double change = (2. / 3) * (x - first_zero) * (second_zero - x);
+            return EqmomFilmValues{1., 1., std::fma(-change, unit, solved)};
+        }};
 
     for (const double starting_moles : {dissolved, std::nextafter(dissolved, 2 * dissolved)})
     {
@@ -1653,8 +1651,8 @@ TEST(EqmomThermalReplayTest, GroupedContinuousFilmReplaysSubnormalTerminalDonors
     const double shrink = root * root * root - lower;
     const double coefficient = 1e-6 / count;
     const double equilibrium = dissolved + shrink / (molecular_weight * coefficient);
-    film.film = EqmomImplicitFilm{1, 1., [=](const EqmomSecondaryPoint&, std::uint32_t)
-    { return EqmomFilmValues{coefficient, 1., equilibrium}; }};
+    film.film = EqmomImplicitFilm{1, 1.,
+        [=](const EqmomSecondaryPoint&, std::uint32_t) { return EqmomFilmValues{coefficient, 1., equilibrium}; }};
     const auto advance = advance_eqmom_population(c.schema, stocks, state, film);
     ASSERT_TRUE(advance.accepted()) << advance.diagnostic;
     ASSERT_EQ(advance.replay.size(), 1u);
@@ -1693,8 +1691,8 @@ TEST(EqmomThermalReplayTest, GroupedContinuousFilmReplaysSubnormalTerminalDonors
     const double liquid_before_kg = dissolved * molecular_weight;
     const double liquid_after_kg = dissolved_after * molecular_weight;
     const double gas_after_kg = plan.after.moles.front() * molecular_weight;
-    const double initial_enthalpy = gas_kg * ((gas_cv + gas_r) * t0 + covolume * p0) +
-                                   liquid_before_kg * (liquid_cv * t0 + liquid_v0 * p0);
+    const double initial_enthalpy =
+        gas_kg * ((gas_cv + gas_r) * t0 + covolume * p0) + liquid_before_kg * (liquid_cv * t0 + liquid_v0 * p0);
     const double heat_capacity = gas_after_kg * (gas_cv + gas_r) + liquid_after_kg * liquid_cv;
     const double expected_temperature =
         (initial_enthalpy - p0 * (gas_after_kg * covolume + liquid_after_kg * liquid_v0)) / heat_capacity;
@@ -1715,8 +1713,7 @@ TEST(EqmomThermalReplayTest, SingularExitReplaysRestrictedInventoryAndRejectsTam
     constexpr double count = 11988217459.369318;
     constexpr double dissolved = 1.1548680896268904e-05 * .002 / molecular_weight;
     const std::vector moles{1.7563154854486969e-07 * .002 / molecular_weight};
-    EqmomExpandedMoments moments{{count, 80708572.975836486, 585165.236212736, 4476.0607363849058,
-        36.018157837789573}};
+    EqmomExpandedMoments moments{{count, 80708572.975836486, 585165.236212736, 4476.0607363849058, 36.018157837789573}};
     const EqmomPopulationState state{count, eqmom_pack_moments(c.schema, count, moles, moments)};
     moments = eqmom_unpack_moments(c.schema, count, moles, state.shape);
     const auto inversion = invert_eqmom_moments(c.schema, moments);
@@ -1735,8 +1732,8 @@ TEST(EqmomThermalReplayTest, SingularExitReplaysRestrictedInventoryAndRejectsTam
     const double shrink = coordinate.local_to_physical_mass_kg(1.7676737810953099e-05) - coordinate.lower_mass_kg();
     const double equilibrium = dissolved + shrink / (molecular_weight * coefficient);
     const double rate = coefficient / film.duration_s;
-    film.film = EqmomImplicitFilm{1, 1., [=](const EqmomSecondaryPoint&, std::uint32_t)
-    { return EqmomFilmValues{rate, 1., equilibrium}; }};
+    film.film = EqmomImplicitFilm{
+        1, 1., [=](const EqmomSecondaryPoint&, std::uint32_t) { return EqmomFilmValues{rate, 1., equilibrium}; }};
 
     const auto advance = advance_eqmom_population(c.schema, stocks, state, film);
     ASSERT_TRUE(advance.accepted()) << advance.diagnostic;
@@ -1825,7 +1822,8 @@ TEST(EqmomThermalReplayTest, CapturedCelataFilmPreservesBothExitLegsAndCapillary
         const auto before_rule = build_eqmom_quadrature(c.schema, before, invert_eqmom_moments(c.schema, before));
         const Plan plan{{trial.cell.moments.front(), {trial.cell.gas_moles}, before, before_rule},
             {endpoint.population.number, endpoint.species.dispersedPopulations.at(0).amounts, endpoint.moments,
-                endpoint.quadrature}, advance.replay};
+                endpoint.quadrature},
+            advance.replay};
         const auto replay = evaluate(c, plan, p0, 0., 0., trial.cell.dissolved_moles);
         ASSERT_EQ(replay.anchors.size(), 1u);
         ASSERT_EQ(replay.materials.size(), record.allocations.size());
@@ -1935,8 +1933,8 @@ TEST(EqmomThermalReplayTest, ThreeKernelPredecessorKeepsContinuousFilmAndThermal
     constexpr double lower = 1.8667888253607224e-22 * 0x1p12;
     constexpr double upper = 4.4078864244546934e-14 * 0x1p12;
     const Case c(lower, upper);
-    EqmomExpandedMoments moments{{5584887298.8971109, 11552542.618324278, 24719.065804378894,
-        54.651170875624373, .12570934819896568}};
+    EqmomExpandedMoments moments{
+        {5584887298.8971109, 11552542.618324278, 24719.065804378894, 54.651170875624373, .12570934819896568}};
     for (auto& value : moments.moments)
         value *= 0x1p-32;
     const auto count = moments.moments[0];
@@ -1963,8 +1961,8 @@ TEST(EqmomThermalReplayTest, ThreeKernelPredecessorKeepsContinuousFilmAndThermal
     const double cut_root = b + a * .0012;
     const double target_shrinkage = cut_root * cut_root * cut_root - lower;
     const double equilibrium = dissolved + target_shrinkage / (coefficient * molecular_weight);
-    film.film = EqmomImplicitFilm{1, 1., [=](const EqmomSecondaryPoint&, std::uint32_t)
-    { return EqmomFilmValues{coefficient, 1., equilibrium}; }};
+    film.film = EqmomImplicitFilm{1, 1.,
+        [=](const EqmomSecondaryPoint&, std::uint32_t) { return EqmomFilmValues{coefficient, 1., equilibrium}; }};
     const auto advance = advance_eqmom_population(c.schema, stocks, population, film);
     ASSERT_TRUE(advance.accepted()) << advance.diagnostic;
     ASSERT_EQ(advance.replay.size(), 1u);
@@ -2009,10 +2007,10 @@ TEST(EqmomThermalReplayTest, ThreeKernelPredecessorKeepsContinuousFilmAndThermal
     const double gas_after = plan.after.moles.front() * molecular_weight;
     const double liquid_after = liquid_before + kg - gas_after;
     const double heat_capacity_after = gas_after * (gas_cv + gas_r) + liquid_after * liquid_cv;
-    const double initial_enthalpy = kg * ((gas_cv + gas_r) * t0 + covolume * p0) +
-                                  liquid_before * (liquid_cv * t0 + liquid_v0 * p0);
-    const double expected_temperature = (initial_enthalpy - p0 * (gas_after * covolume + liquid_v0 * liquid_after)) /
-                                        heat_capacity_after;
+    const double initial_enthalpy =
+        kg * ((gas_cv + gas_r) * t0 + covolume * p0) + liquid_before * (liquid_cv * t0 + liquid_v0 * p0);
+    const double expected_temperature =
+        (initial_enthalpy - p0 * (gas_after * covolume + liquid_v0 * liquid_after)) / heat_capacity_after;
     near(replay.final.temperature_K, expected_temperature);
 }
 
@@ -2369,6 +2367,186 @@ TEST(EqmomCoordinateCapillaryTest, CubicAndMixedZeroTensionGeometryMatchesAnalyt
     tangent << std::scientific << maximum_tangent_error;
     testing::Test::RecordProperty("max_capillary_geometry_relative_error", geometry.str());
     testing::Test::RecordProperty("max_capillary_fd_tangent_relative_error", tangent.str());
+}
+
+TEST(EqmomCoordinateCapillaryTest, AtmosphericHydrogenRecoversNanometreAndMillimetreBubblesTogether)
+{
+    using family_reference::GasBinding;
+    using family_reference::near_fraction;
+    using family_reference::Sum;
+    constexpr double pressure = 101325., temperature = 300., sigma = .07531;
+    constexpr double molar_mass = .00201588, gas_constant = 8.31446261815324, cv_molar = 20.4;
+    constexpr double specific_R = gas_constant / molar_mass, sigma_T = -1.5e-4;
+    constexpr double four_pi = 4 * std::numbers::pi;
+    constexpr double epsilon = std::numeric_limits<double>::epsilon();
+    constexpr auto cubic = EqmomCoordinateKind::CubeRootPhysicalMass;
+    constexpr auto beta = EqmomKernelKind::Beta;
+    const auto mass_at_radius = [](double radius)
+    { return (pressure * radius + 2 * sigma) * (four_pi / 3) * radius * radius / (specific_R * temperature); };
+    const auto catalog = std::make_shared<const SpeciesCatalog>(
+        std::vector<SpeciesDefinition>{{7, "H2", molar_mass, {{"H", 2}}, {SpeciesPhase::Dispersed}}});
+    const double cut0 = mass_at_radius(5.e-9), cut1 = mass_at_radius(30.e-9), cut2 = mass_at_radius(80.e-9);
+    const double cut3 = mass_at_radius(1.e-3), big_mass = mass_at_radius(1.e-2);
+    const double tail_width = (std::cbrt(big_mass) - std::cbrt(cut3)) / 8;
+    const double mass_scale = tail_width * tail_width * tail_width;
+    const EqmomPopulationSchema schema{catalog, catalog->fingerprint(), "bubbles", GasBinding{}, mass_scale, {{7, 1.}},
+        {{cut0, cut1, beta, 1, 4, 0, cubic}, {cut1, cut2, beta, 1, 4, 1, cubic}, {cut2, cut3, beta, 1, 4, 2, cubic},
+            {cut3, std::numeric_limits<double>::infinity(), EqmomKernelKind::ShiftedGamma, 2, 4, 3, cubic}},
+        EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::Unbounded,
+        {.inversion = EqmomInversionVersion::StrictCentered, .packing = EqmomPackingVersion::NativeCubicBeta1}};
+    const ThermodynamicBounds bounds{280., 320., 1.e4, 1.e8};
+    const auto gas = make_ideal_gas_mixture(catalog, {{cv_molar, temperature, cv_molar * temperature}}, bounds);
+    const SurfaceTensionLaw law{"atmospheric-hydrogen", 1, 280., 320., false,
+        [](double t) { return SurfaceTensionPoint{std::fma(sigma_T, t - temperature, sigma), sigma_T}; }};
+
+    constexpr std::array radii{10.e-9, 63.7e-9, 100.e-9};
+    constexpr double nano_count = 0x1p24, tail_count = 2.;
+    EqmomExpandedMoments moments{std::vector<double>(schema.total_moment_width())};
+    Sum mass;
+    for (std::size_t i = 0; i < radii.size(); ++i)
+    {
+        const double kg = mass_at_radius(radii[i]);
+        const eqmom_coordinate_detail::EqmomSegmentCoordinate coord{schema, i};
+        const auto packet = coord.native_packet(coord.physical_mass_kg_to_local(kg), nano_count);
+        std::ranges::copy_n(packet.begin(), moments.segment(schema, i).size(), moments.segment(schema, i).begin());
+        mass += nano_count * kg;
+    }
+    // The two-atom Gamma2 limit has one bubble at local coordinate zero
+    // and one at eight, which sets their radii to 1 mm and 10 mm.
+    auto tail = moments.segment(schema, radii.size());
+    constexpr std::array tail_raw{2., 8., 64., 512., 4096.};
+    std::ranges::copy(tail_raw, tail.begin());
+    mass += cut3;
+    mass += big_mass;
+    constexpr double count = radii.size() * nano_count + tail_count;
+    const std::array moles{mass.value() / molar_mass};
+    const auto fit = invert_eqmom_moments(schema, moments);
+    ASSERT_TRUE(fit.valid());
+    const auto rule = build_eqmom_quadrature(schema, moments, fit);
+    const auto family = solve_eqmom_capillary_family(
+        schema, count, moles, moments, rule, *gas, law, temperature, pressure, {{}, pressure}, {false, true});
+    ASSERT_EQ(family.segments.size(), 4u);
+    for (std::size_t i = 0; i < radii.size(); ++i)
+    {
+        ASSERT_EQ(family.segment_points(i).size(), 1u);
+        const auto& node = family.segment_points(i).front().node;
+        near_fraction(node.radius_m, radii[i]);
+        // At the common lower endpoint the unshifted ideal-gas radius makes
+        // the pressure residual slope negative for each of these samples.
+        const double lower_radius =
+            std::cbrt(mass_at_radius(radii[i]) * specific_R * temperature / ((four_pi / 3) * pressure));
+        EXPECT_LT(1 - 2 * sigma / (3 * lower_radius * pressure), 0.);
+    }
+    ASSERT_EQ(family.segment_points(3).size(), 2u);
+    near_fraction(family.segment_points(3).front().node.radius_m, 1.e-3);
+    near_fraction(family.segment_points(3).back().node.radius_m, 1.e-2);
+
+    Sum volume, volume_p, volume_T;
+    for (const auto& [sample, node] : family.points)
+    {
+        SCOPED_TRACE(sample.physical_mass_kg);
+        // Independent radius-space root of p*r^3 + 2*sigma*r^2 = C.
+        const double C = sample.physical_mass_kg * specific_R * temperature / (four_pi / 3);
+        double lo = 0., hi = std::cbrt(C / pressure);
+        for (int k = 0; k < 64; ++k)
+        {
+            const double r = std::midpoint(lo, hi);
+            if (r * r * (pressure * r + 2 * sigma) > C)
+                hi = r;
+            else
+                lo = r;
+        }
+        const double r = std::midpoint(lo, hi), q = pressure + 2 * sigma / r;
+        const double slope = r * (3 * pressure * r + 4 * sigma);
+        const double rp = -r * r * r / slope, rT = (C / temperature - 2 * sigma_T * r * r) / slope;
+        const double V = four_pi / 3 * r * r * r, Vp = four_pi * r * r * rp, VT = four_pi * r * r * rT;
+        near_fraction(node.absolute_pressure_pa, q);
+        EXPECT_GT(node.stability_margin, 2. / 3.);
+        near_fraction(node.stability_margin, (2 + pressure / q) / 3);
+        near_fraction(node.dp_a_dp_l, 1 - 2 * sigma * rp / (r * r));
+        near_fraction(node.dp_a_dT, 2 * sigma_T / r - 2 * sigma * rT / (r * r));
+        near_fraction(node.volume_m3, V);
+        near_fraction(node.dvolume_dp_l, Vp);
+        near_fraction(node.dvolume_dT, VT);
+        EXPECT_LE(std::abs(std::fma(-sigma, 2 / node.radius_m, node.absolute_pressure_pa - pressure)),
+            16 * epsilon * node.absolute_pressure_pa);
+        volume += sample.weight * V;
+        volume_p += sample.weight * Vp;
+        volume_T += sample.weight * VT;
+    }
+
+    const double heat_capacity = moles[0] * cv_molar;
+    const PartialMolarEnthalpyLaw enthalpy{{"ideal-hydrogen", 1, catalog->fingerprint()}, bounds,
+        [](double t, double, std::span<const double>)
+        {
+            constexpr double cp = cv_molar + gas_constant;
+            return PartialMolarEnthalpyPoint{{cp * t}, {cp}, {0.}};
+        }};
+    const EqmomFrozenThermalStock stock{count, moles, moments, rule};
+    const EqmomCellThermalInput input{stock, stock, {}, {}, heat_capacity * temperature, volume.value(), {}};
+    const EqmomThermalReplayConfig config{schema, *gas, law, enthalpy, {}, {}, {}, {false, true}};
+    const auto replay = evaluate_eqmom_thermal_replay(config, input, pressure);
+    near_fraction(replay.final.temperature_K, temperature);
+    near_fraction(replay.final.total_volume_m3, volume.value());
+    const double dT_dp = -pressure * volume_p.value() / (heat_capacity + pressure * volume_T.value());
+    near_fraction(replay.final.dtemperature_dp_l, dT_dp);
+    near_fraction(replay.final.compressibility_m3_per_Pa, -volume_p.value() - volume_T.value() * dT_dp);
+
+    const auto& nano = family.segment_points(1).front().node;
+    const std::array fractions{1.};
+    const double q = nano.absolute_pressure_pa;
+    // The first range ends below the stable root, and the second starts above it.
+    for (const auto interval : {CaloricPressureInterval{pressure, .95 * q}, CaloricPressureInterval{1.05 * q, 1.e8}})
+        EXPECT_THROW(
+            (void) solve_qbmm_capillary_node(*gas, fractions, law, nano.mass_kg, 1., temperature, pressure, {interval}),
+            std::domain_error);
+}
+
+TEST(EqmomCoordinateCapillaryTest, UnstableOrNonmonotonePressureSamplesCannotAdmitABracket)
+{
+    constexpr double p = 101325., T = 300., sigma = .07531;
+    constexpr double mass = (4. / 3.) * std::numbers::pi * (2 * sigma) * (2 * sigma) * (2 * sigma);
+    const auto catalog = std::make_shared<const SpeciesCatalog>(
+        std::vector<SpeciesDefinition>{{7, "H2", .00201588, {{"H", 2}}, {SpeciesPhase::Dispersed}}});
+    // With v=1/L^3 and this bubble mass, the Laplace jump is L itself.
+    // The residual F=(q-p)-L starts negative, rises above zero, decreases
+    // in the unstable third interval, and then rises toward the upper bound.
+    const MixtureThermodynamics gas{catalog, {280., 320., p, p + 100}, EOSKind::Gas,
+        [](double t, double q, std::span<const double>)
+        {
+            constexpr std::array offsets{0., 10., 30., 60.}, jumps{1., 12., 18., 54.}, slopes{1.1, .3, 1.2, .2};
+            const double x = q - p;
+            double integral_v = 0.;
+            std::size_t i = 0;
+            for (; i + 1 < offsets.size() && x >= offsets[i + 1]; ++i)
+                integral_v += (1 / (jumps[i] * jumps[i]) - 1 / (jumps[i + 1] * jumps[i + 1])) / (2 * slopes[i]);
+            const double jump = std::fma(slopes[i], x - offsets[i], jumps[i]);
+            integral_v += (1 / (jumps[i] * jumps[i]) - 1 / (jump * jump)) / (2 * slopes[i]);
+            const double rho = jump * jump * jump, rho_p = 3 * jump * jump * slopes[i];
+            const double h = 7000 * t + integral_v;
+            return MixtureThermodynamicPoint{rho, h - q / rho, h, 7000., q * rho_p / (rho * rho), 0., rho_p, {q}};
+        }};
+    const auto law = make_constant_surface_tension_law(sigma);
+    const std::array fractions{1.};
+    const auto solve = [&](double lo, double hi, std::optional<double> seed = {})
+    { return solve_qbmm_capillary_node(gas, fractions, law, mass, 1., T, p, {CaloricPressureInterval{lo, hi}, seed}); };
+    // At offset 10 + 2/0.7 the stable seed resolves F, but the upper endpoint is unstable.
+    EXPECT_THROW((void) solve(p, p + 50, p + 10 + 2 / .7), std::domain_error);
+    EXPECT_THROW((void) solve(p, p + 50), std::domain_error);          // Unstable upper bound.
+    EXPECT_THROW((void) solve(p, p + 11), std::domain_error);          // Stable upper bound with negative residual.
+    EXPECT_THROW((void) solve(p, p + 100), std::domain_error);         // Unstable, positive-residual midpoint.
+    EXPECT_THROW((void) solve(p + 50, p + 100), std::domain_error);    // No admissible lower bound.
+    EXPECT_THROW((void) solve(p, p + 100, p + 50), std::domain_error); // Unresolved seed on the unstable side.
+    try
+    {
+        // Both the seed and the upper bound are stable, but F(seed) > F(upper).
+        (void) solve(p, p + 65, p + 28);
+        FAIL() << "A sampled nonmonotone branch must be rejected before narrowing the bracket.";
+    }
+    catch (const std::domain_error& error)
+    {
+        EXPECT_NE(std::string_view{error.what()}.find("non-monotone"), std::string_view::npos);
+    }
 }
 
 TEST(EqmomTargetedBirthThermalReplayTest, BroadenedBirthReplaysChronologicallyWithCapillaryPressure)
