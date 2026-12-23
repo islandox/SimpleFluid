@@ -54,6 +54,104 @@ void compare_film(const EqmomPopulationAdvance& observed, const EqmomPopulationA
     }
 }
 
+TEST(EqmomFilmRuleReuseTest, WheelerCacheSeparatesPolicyAndStandardReplay)
+{
+    using eqmom_source_detail::WheelerMode;
+    const E::FilmRules::Key standard{};
+    auto r6 = standard;
+    r6.wheeler = WheelerMode::R6;
+    auto r4 = r6;
+    r4.wheeler = WheelerMode::R4;
+    auto stress = r6;
+    stress.wheeler = WheelerMode::All6;
+    EXPECT_NE(standard, r6);
+    EXPECT_NE(r6, r4);
+    EXPECT_NE(r6, stress);
+    auto speculative = r6;
+    speculative.role = E::FilmRules::Role::Speculative;
+    EXPECT_TRUE(speculative.matches(r6));
+    EXPECT_FALSE(speculative.matches(standard));
+    EXPECT_FALSE(speculative.matches(r4));
+    EXPECT_FALSE(speculative.matches(stress));
+}
+
+// The unguarded R6 comparison exhausted the 50 micrometre donor at
+// temporal node 4096 on [0.050331121602221598, 0.061263445767667048].
+TEST(EqmomFilmRuleReuseTest, WheelerUnwindsThreeOccupiedDonorsBeforeSpendingDepth)
+{
+    using namespace eqmom_source_detail;
+    constexpr auto flag = "SIMPLEFLUID_EQMOM_PEAK_WHEELER";
+    struct Restore
+    {
+        const char* key;
+        std::optional<std::string> old;
+        ~Restore()
+        {
+            if (old)
+                setenv(key, old->c_str(), 1);
+            else
+                unsetenv(key);
+        }
+    } restore{flag, {}};
+    if (const auto* value = std::getenv(flag))
+        restore.old = value;
+    const auto schema = eqmom_test::native_overlap_schema();
+    eqmom_test::NativeOverlapInput input(schema);
+    std::ranges::copy(
+        std::array{29082496710.468906, 1590100351.295223, 25120987.97312575}, input.moments.segment(schema, 0).begin());
+    for (std::size_t r : {1u, 2u})
+    {
+        const auto spec = schema.segments()[r];
+        const double b = std::cbrt(spec.lower_mass_kg), a = std::cbrt(spec.upper_mass_kg) - b;
+        const double n = r == 1 ? 665.897 : .125, mean = .04, width = .01;
+        const double m2 = mean * (mean + width) / (1 + width);
+        const double m3 = m2 * (mean + 2 * width) / (1 + 2 * width);
+        std::ranges::copy(
+            std::array{n, n * mean, n * (3 * b * m2 + a * m3) / (3 * b + a)}, input.moments.segment(schema, r).begin());
+    }
+    input.pack(2.8707947814577777e-05);
+    EqmomEventBatch events;
+    events.family_fingerprint = schema.fingerprint();
+    events.step_id = 11;
+    events.substep_id = 100;
+    events.start_time_s = .0225;
+    events.duration_s = 102.4e-6;
+    events.bulk_volume_m3 = 1.3628953392322849e-6;
+    events.lower_outlet = EqmomPhaseExchange::Dissolved;
+    events.film = EqmomImplicitFilm{7, 1.3627461292076972e-6,
+        eqmom_test::rigid_law(1.0008873067979198e-08, 1512.939678613845, .0023873834597070028, 332.5000583546333,
+            101325., .07103630912850387)};
+    events.birth_equilibrium_mol_per_m3 = 20.4;
+    constexpr EqmomBetaBirthWidth width{EqmomBetaBirthWidthBasis::FractionOfNearestEndpointDistance, .01};
+    events.birth_kernels = {make_eqmom_beta_birth_for_mean_mass(
+        schema, 1127163807453175.2, 2.2765802001421209e-21, width, EqmomPhaseExchange::Dissolved)};
+    EqmomSubstepControls controls;
+    controls.source.minimum_overlap_transfer_mass_kg = 1.6605390671738466e-27;
+    controls.relative_tolerance = .02;
+    controls.absolute_moment_tolerance = 0.;
+    controls.max_halvings = 12;
+    controls.absolute_mass_tolerance_kg = 3.321078134347693e-27;
+    std::size_t scoped_attempts = 0, scoped_unwinds = 0;
+    for (const char* mode : {"6", "6:all"})
+    {
+        SCOPED_TRACE(mode);
+        ASSERT_EQ(setenv(flag, mode, 1), 0);
+        PanelStatistics stats;
+        SubstepSchedule schedule;
+        const auto result = advance_window_substepped(schema, input.species, input.population, events, controls, {},
+            &schedule, nullptr, true, nullptr, nullptr, PositiveRulePolicy::KernelAdapted, &stats);
+        ASSERT_TRUE(result.accepted()) << result.diagnostic;
+        EXPECT_EQ(schedule.leaves, (std::vector<std::uint32_t>{16, 17, 9, 10, 11, 24, 25, 13, 14, 30, 31}));
+        EXPECT_EQ(result.replay.size(), 22u);
+        EXPECT_EQ(result.attempted_steps, 63u);
+        EXPECT_GT(stats.wheeler_attempts, scoped_attempts);
+        EXPECT_EQ(stats.wheeler_attempts, stats.wheeler_certified + stats.wheeler_fallbacks);
+        EXPECT_GT(stats.wheeler_unwinds, scoped_unwinds);
+        scoped_attempts = stats.wheeler_attempts;
+        scoped_unwinds = stats.wheeler_unwinds;
+    }
+}
+
 TEST(EqmomFilmRuleReuseTest, PhysicalEnclosureSpansRigidTransferAndDragRegimes)
 {
     using namespace eqmom_source_detail;

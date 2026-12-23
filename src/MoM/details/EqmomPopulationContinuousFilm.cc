@@ -108,6 +108,26 @@ RetentionMode retention_mode()
     return value == "1" ? RetentionMode::Enabled : value == "shadow" ? RetentionMode::Shadow : RetentionMode::Off;
 }
 
+using eqmom_source_detail::WheelerMode;
+using eqmom_source_detail::WheelerTrial;
+
+WheelerMode wheeler_mode(const EqmomImplicitFilm& film)
+{
+    const auto* flag = std::getenv("SIMPLEFLUID_EQMOM_PEAK_WHEELER");
+    if (!flag || *flag == '0' || !film.values.target<eqmom_source_detail::FrozenMassFilmLaw>())
+        return WheelerMode::Off;
+    const std::string_view value(flag);
+    if (value == "6" || value == "1")
+        return WheelerMode::R6;
+    if (value == "4")
+        return WheelerMode::R4;
+    if (value == "6:all")
+        return WheelerMode::All6;
+    if (value == "4:all")
+        return WheelerMode::All4;
+    return WheelerMode::Off;
+}
+
 class ContinuousFilm
 {
     struct RetryLegacy
@@ -150,12 +170,13 @@ class ContinuousFilm
 
 public:
     bool used_parent = false;
+    bool used_wheeler = false;
     ContinuousFilm(SourceWork& w, std::size_t s, double old_moles, FilmCoefficientReuse* reuse,
-        BirthBudget* births = nullptr, RetentionMode setting = RetentionMode::Off)
+        BirthBudget* births = nullptr, RetentionMode setting = RetentionMode::Off, WheelerMode peak = WheelerMode::Off)
         : work(w), law(*w.batch.film), coefficient_reuse(reuse), budget(births), incremental(w.overlap || births),
           available(old_moles), molar_mass(w.schema.catalog().species()[s].molarMass),
           lower(w.schema.segments().front().lower_mass_kg),
-          limit(incremental ? w.pre.moles[s] : old_moles + w.pre.moles[s]), species(s), mode(setting)
+          limit(incremental ? w.pre.moles[s] : old_moles + w.pre.moles[s]), species(s), mode(setting), wheeler(peak)
     {
         const std::size_t donors = work.overlap ? work.schema.segments().size() : 1;
         if (work.overlap)
@@ -385,6 +406,7 @@ private:
     double available, molar_mass, lower, limit;
     std::size_t species;
     RetentionMode mode;
+    const WheelerMode wheeler;
     using FrozenLaw = eqmom_source_detail::FrozenMassFilmLaw;
     const FrozenLaw::Enclosure* enclosure() const
     {
@@ -995,23 +1017,27 @@ private:
 
     std::span<const Measure> restricted_rule(FilmComponent& component, double lo, double hi, unsigned retries,
         PositiveRulePolicy policy, bool at_zero_lower = false, bool at_zero_upper = false,
-        LegacyReason reason = LegacyReason::Count)
+        LegacyReason reason = LegacyReason::Count, WheelerTrial* trial = nullptr)
     {
         const auto kind = work.schema.segments()[component.segment].kernel;
         const auto coordinate = work.overlap ? work.overlap->coordinate(component.segment)
                                              : EqmomSegmentCoordinate{work.schema, component.segment};
         auto& raw = component.positive_rules;
-        const auto key = rule_key(component, lo, hi, retries, policy, at_zero_lower, at_zero_upper);
+        auto key = rule_key(component, lo, hi, retries, policy, at_zero_lower, at_zero_upper);
+        if (trial)
+            key.wheeler = trial->mode;
         // Only a rule independent of the mutable raw-panel cache may
         // cross trials. Otherwise require the same solve and panel history.
         if (const auto found = std::ranges::find_if(rules.entries,
                 [&](const auto& entry)
                 {
-                    return entry.key.lo == key.lo && entry.key.hi == key.hi && entry.key == key &&
+                    return entry.key.lo == key.lo && entry.key.hi == key.hi && entry.key.matches(key) &&
                            (!entry.solve || (entry.solve == solve_id && entry.revision == raw.revision));
                 });
             found != rules.entries.end())
         {
+            if (trial)
+                trial->speculative = found->key.role == FilmRules::Role::Speculative;
             ++rules.hits;
             if (work.panel_stats)
             {
@@ -1028,7 +1054,7 @@ private:
             if (policy == PositiveRulePolicy::KernelAdapted)
                 transient_rule = eqmom_source_detail::routed_positive_rule(
                     {kind, *component.component, lo, hi, 0, at_zero_lower, at_zero_upper}, coordinate, work.panel_stats,
-                    &tails);
+                    &tails, trial);
             else if (at_zero_lower || at_zero_upper)
                 transient_rule = eqmom_source_detail::mapped_zero_positive_rule(kind, *component.component, lo, hi,
                     coordinate, at_zero_lower, at_zero_upper, policy, work.panel_stats, &tails, reason);
@@ -1073,6 +1099,8 @@ private:
                     stats->peak_nodes = std::max(stats->peak_nodes, rules.nodes);
                     stats->peak_entries = std::max(stats->peak_entries, rules.entries.size() + 1);
                 }
+                if (trial && trial->speculative)
+                    key.role = FilmRules::Role::Speculative;
                 return rules.entries
                     .emplace_back(key, std::move(transient_rule), raw.consulted ? solve_id : 0, revision)
                     .nodes;
@@ -1112,7 +1140,8 @@ private:
     };
 
     void append_routed_nodes(FilmComponent& component, double lo, double hi, double dissolved, unsigned remaining,
-        std::vector<RoutedNode>& points, bool retention = false, LegacyReason reason = LegacyReason::Count)
+        std::vector<RoutedNode>& points, bool retention = false, LegacyReason reason = LegacyReason::Count,
+        WheelerTrial* comparison = nullptr)
     {
         // At a simple zero of the mapped kg, the new cubic coordinate varies
         // as the cube root of distance from the donor cut. Cluster also when
@@ -1138,7 +1167,14 @@ private:
             reason = remaining <= 1 ? LegacyReason::FinalDepth : LegacyReason::Explicit;
         std::span<const Measure> nodes;
         const auto standard = [&]
-        { return restricted_rule(component, lo, hi, remaining, policy, at_lower, at_upper, reason); };
+        {
+            if (!comparison || policy != PositiveRulePolicy::KernelAdapted || at_lower || at_upper)
+                return restricted_rule(component, lo, hi, remaining, policy, at_lower, at_upper, reason);
+            WheelerTrial child{comparison->mode, component.segment};
+            auto rule = restricted_rule(component, lo, hi, remaining, policy, false, false, reason, &child);
+            comparison->speculative |= child.speculative;
+            return rule;
+        };
         if (retention && work.panel_stats)
             ++work.panel_stats->retention_total;
         if (retention && enclosed && remaining > 1 && !at_lower && !at_upper &&
@@ -1300,13 +1336,70 @@ private:
         const auto reference_children = near_minimum   ? LegacyReason::NearMinimum
                                         : cancellation ? LegacyReason::Cancellation
                                                        : LegacyReason::Count;
-        append_routed_nodes(component, lo, mid, dissolved, remaining - 1, fine, false, reference_children);
-        const auto split = fine.size();
-        append_routed_nodes(component, mid, hi, dissolved, remaining - 1, fine, false, reference_children);
-        // A single empty child still requires comparison.
-        if (fine.empty())
-            return;
-        resolve_interior_breaks(component, fine, lo, hi, dissolved, breaks);
+        // Only sibling probes may speculate. A coarse rule is always
+        // authoritative, including one rebuilt at an interior break.
+        WheelerTrial attempt{wheeler, component.segment};
+        WheelerTrial* trial = attempt.order() && component.probe_index < base_components &&
+                                      work.schema.segments()[component.segment].kernel == EqmomKernelKind::Beta &&
+                                      reference_children == LegacyReason::Count && remaining > 2
+                                  ? &attempt
+                                  : nullptr;
+        std::size_t split;
+        for (;;)
+        {
+            try
+            {
+                append_routed_nodes(
+                    component, lo, mid, dissolved, remaining - 1, fine, false, reference_children, trial);
+                split = fine.size();
+                append_routed_nodes(
+                    component, mid, hi, dissolved, remaining - 1, fine, false, reference_children, trial);
+                // A single empty child still requires comparison.
+                if (fine.empty())
+                    return;
+                resolve_interior_breaks(component, fine, lo, hi, dissolved, breaks);
+                if (breaks.empty())
+                {
+                    // Lift both rules only when the peak is below one. Scaling down
+                    // can round a positive subnormal packet to zero before routing.
+                    // Keep the original weights for material, replay and publication.
+                    double peak = 0.;
+                    for (const auto& node : coarse)
+                        peak = std::max(peak, node.weight);
+                    for (const auto& node : fine)
+                        peak = std::max(peak, node.weight);
+                    const int shift = peak > 0 ? std::max(0, -std::ilogb(peak)) : 0;
+                    // A local match at the ordinary gate can still amplify
+                    // through repeated film updates (Step 12 and Run 29).
+                    // Reserve four bits of margin only for speculation.
+                    const double tolerance = work.controls.integration_relative_tolerance;
+                    if (same_signature(routed_signature(component, coarse, shift, coarse_values),
+                            routed_signature(component, fine, shift, fine_values),
+                            attempt.speculative ? tolerance / 16 : tolerance))
+                    {
+                        routed.insert(routed.end(), fine.begin(), fine.end());
+                        used_wheeler |= attempt.speculative;
+                        return;
+                    }
+                }
+            }
+            catch (...)
+            {
+                // In particular a speculative MissedBand must not change
+                // retention. Let the ordinary probes determine precedence.
+                if (!attempt.speculative)
+                    throw;
+            }
+            if (!attempt.speculative)
+                break;
+            // Discard both children before descending, with no depth debit.
+            if (work.panel_stats)
+                ++work.panel_stats->wheeler_unwinds;
+            trial = nullptr;
+            attempt.speculative = false;
+            fine.clear();
+            breaks.clear();
+        }
         if (!breaks.empty())
         {
             if (used_parent)
@@ -1319,21 +1412,6 @@ private:
                 append_routed_rule(component, lo, end, dissolved, remaining - 1, fine);
                 lo = end;
             }
-            return;
-        }
-        // Lift both rules only when the peak is below one. Scaling down
-        // can round a positive subnormal packet to zero before routing.
-        // Keep the original weights for material, replay and publication.
-        double peak = 0.;
-        for (const auto& node : coarse)
-            peak = std::max(peak, node.weight);
-        for (const auto& node : fine)
-            peak = std::max(peak, node.weight);
-        const int shift = peak > 0 ? std::max(0, -std::ilogb(peak)) : 0;
-        if (same_signature(routed_signature(component, coarse, shift, coarse_values),
-                routed_signature(component, fine, shift, fine_values), work.controls.integration_relative_tolerance))
-        {
-            routed.insert(routed.end(), fine.begin(), fine.end());
             return;
         }
         append_routed_rule(component, lo, mid, dissolved, remaining - 1, std::span{fine}.first(split));
@@ -1611,25 +1689,39 @@ bool solve_continuous_film(SourceWork& work, std::size_t species, double availab
 {
     if (work.overlap || budget)
     {
-        ContinuousFilm continuous(work, species, available, reuse, budget, retention_mode());
+        auto setting = retention_mode();
+        auto peak = work.overlap ? wheeler_mode(*work.batch.film) : WheelerMode::Off;
         const auto original = budget ? *budget : BirthBudget{};
-        try
+        for (;;)
         {
-            solved = continuous.solve(0., points, samples);
+            ContinuousFilm continuous(work, species, available, reuse, budget, setting, peak);
+            try
+            {
+                solved = continuous.solve(0., points, samples);
+                return true;
+            }
+            catch (...)
+            {
+                // An accepted comparison can perturb a later dissolved iterate.
+                // Replay the entire solve before reporting any such failure.
+                if (continuous.used_wheeler)
+                {
+                    peak = WheelerMode::Off;
+                    if (work.panel_stats)
+                        ++work.panel_stats->wheeler_unwinds;
+                }
+                else if (continuous.used_parent)
+                {
+                    setting = RetentionMode::Off;
+                    peak = WheelerMode::Off;
+                }
+                else
+                    throw;
+                if (budget)
+                    *budget = original;
+                work.overlap->retention.clear();
+            }
         }
-        catch (...)
-        {
-            if (!continuous.used_parent)
-                throw;
-            // Restart from the original budget, with fresh partitions, raw
-            // caches and frozen decisions. Legacy owns failure precedence.
-            if (budget)
-                *budget = original;
-            work.overlap->retention.clear();
-            ContinuousFilm legacy(work, species, available, reuse, budget);
-            solved = legacy.solve(0., points, samples);
-        }
-        return true;
     }
     const auto& schema = work.schema;
     if (complete_dissolution && schema.lower_boundary_policy() == EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum &&

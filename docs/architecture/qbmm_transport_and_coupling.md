@@ -199,6 +199,25 @@ Retained transfers contribute no join traffic and preserve count and film exchan
 
 The retention parent uses Legacy unless it passes the pre-check below. Its routed signature is compared with the two independently certified children. Children default to the [kernel-adapted rules](qbmm_kernel.md) with a tighter post-match raw tolerance of $512\epsilon$ plus the existing roundoff allowance, leaving room for the $4096\epsilon$ predecessor check. Unresolved candidates use the reference measure. Reference resolution also applies to the last parent/children comparison before depth exhaustion and to children of first-segment cubic panels sampling surviving masses below four times a positive physical minimum. For nonstationary panels, reference sampling also applies when every parent displacement satisfies $\tau_{film}|m'-m|\le32\epsilon m$. This guards against cancellation in the gross kg difference. These choices only select quadrature. Interior crossings still force repartitioning, and all native and gross channels must pass the same comparison.
 
+#### Experimental peak recovery
+
+`SIMPLEFLUID_EQMOM_PEAK_WHEELER` defaults to off (`0`). Set `6` (alias
+`1`) or `4` consistently before launching ranks to try one six- or
+four-node rule on clipped Beta peaks of base donors 0 and 1 with a frozen
+mass law. The `6:all` and `4:all` overrides include higher donor indices
+for stress testing. Retention parents, exceptional birth bands, mapped
+panels and forced reference comparisons are excluded.
+
+Only the two children being compared can speculate. Cache entries carry
+the policy and retain the speculative tag. Speculative comparisons require
+agreement to one sixteenth of the film tolerance to limit amplification
+over repeated updates. Ordinary replay retains the original tolerance.
+A signature miss, interior break or missed band discards both trial results and repeats
+the comparison with ordinary rules at the same depth, before either
+child can become a parent. If an accepted comparison perturbs a later
+iterate that fails, the film solve restarts from the original budget
+without Wheeler. Physical publication still uses unlifted weights.
+
 #### Retention pre-check
 
 `SIMPLEFLUID_EQMOM_ADAPTED_RETENTION` defaults to `1`. Set it consistently
@@ -444,7 +463,9 @@ use -1. `winner_raw` is the raw change at that leader. `raw` and `unscaled`
 are the independent rank maxima. This uses the existing reduction.
 
 Set `SIMPLEFLUID_EQMOM_PANEL_TRACE=1` to report rank-local Boussinesq
-source batch totals after worker completion. The original method bins follow
+source batch totals after worker completion. The appended `peak_wheeler` field counts attempts, certified donor rules,
+construction or certification fallbacks, and speculative unwinds. A cached
+rule can unwind more than once. The original method bins follow
 the private `PanelMethod` enumeration through `Reference`. The separate
 `beta_laguerre`, `orders_10_12` and `raw_10_12` fields report finite Beta
 Laguerre builds, higher order attempts and their terminal raw misses

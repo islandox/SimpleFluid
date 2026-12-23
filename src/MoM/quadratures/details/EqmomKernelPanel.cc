@@ -652,6 +652,153 @@ bool beta_laguerre(Shape shape, const PanelRequest& r, unsigned order, SmallRule
 }
 } // namespace
 
+namespace
+{
+// Boundary term W x (1-x) f(x) for the integration-by-parts recurrence.
+// beta_pdf uses the smaller argument and swaps shapes on reflection.
+bool boundary_flux(Shape shape, double count, double x, double& flux, PanelStatistics* stats)
+{
+    if (x == 0 || x == 1)
+    {
+        flux = 0;
+        return true;
+    }
+    density_evaluation(stats);
+    const double pdf = beta_pdf(shape, point(x));
+    if (!(pdf > 0 && std::isnormal(pdf)))
+        return false;
+    BinaryScale scale(count);
+    scale.multiply(pdf);
+    scale.multiply(x);
+    scale.multiply(1 - x);
+    flux = scale.weight(1., 0.);
+    return std::isnormal(flux);
+}
+
+bool advance_flux(double& flux, double x)
+{
+    if (flux == 0)
+        return true;
+    flux *= x;
+    return std::isnormal(flux);
+}
+} // namespace
+
+bool build_peak_wheeler(const PanelRequest& r, unsigned order, const std::array<double, 5>& target, SmallRule& output,
+    PanelStatistics* stats)
+{
+    output.size = 0;
+    if ((order != 4 && order != 6) || r.kernel != EqmomKernelKind::Beta || r.refinement || r.mapped_lower ||
+        r.mapped_upper || r.peak)
+        return false;
+    const auto shape = parameters(r);
+    if (!shape || !shape->interior_peak() ||
+        !std::ranges::all_of(target, [](double x) { return x > 0 && std::isnormal(x); }))
+        return false;
+    const double c = target[1] / target[0];
+    if (!(std::isnormal(c) && r.lo < c && c < r.hi))
+        return false;
+    double left, right;
+    if (!boundary_flux(*shape, r.component.weight, r.lo, left, stats) ||
+        !boundary_flux(*shape, r.component.weight, r.hi, right, stats))
+        return false;
+    constexpr double eps = std::numeric_limits<double>::epsilon();
+    constexpr double guard = 4096 * eps;
+    using Row = std::array<double, 12>;
+    Row moments{};
+    std::ranges::copy(target, moments.begin());
+    for (unsigned j = 0; j < 2 * order - 1; ++j)
+    {
+        if (j >= 4)
+        {
+            const double a = shape->a + j;
+            const double subtotal = std::fma(a, moments[j], left);
+            const double numerator = subtotal - right;
+            if (!std::isnormal(a * moments[j]) || !std::isnormal(numerator) || !(numerator > guard * subtotal))
+                return false;
+            moments[j + 1] = numerator / (shape->a + shape->b + j);
+            if (!std::isnormal(moments[j + 1]))
+                return false;
+        }
+        if (j + 2 < 2 * order && (!advance_flux(left, r.lo) || !advance_flux(right, r.hi)))
+            return false;
+    }
+
+    // Monomial Wheeler in y=x/c. Reject small pivots relative to the
+    // original even moment, including cancellation accumulated in earlier rows.
+    std::array<Row, 3> rows{};
+    std::array<double, 6> even{};
+    double power = 1;
+    for (unsigned j = 0; j < 2 * order; ++j)
+    {
+        const double ratio = moments[j] / target[0];
+        if (!std::isnormal(ratio))
+            return false;
+        const double normalized = ratio / power;
+        if (!std::isnormal(normalized))
+            return false;
+        rows[0][j] = normalized;
+        if (j % 2 == 0)
+            even[j / 2] = normalized;
+        if (j + 1 < 2 * order)
+        {
+            power *= c;
+            if (!std::isnormal(power))
+                return false;
+        }
+    }
+    GaussianScratch scratch;
+    for (unsigned i = 0; i < order; ++i)
+    {
+        const auto& previous = rows[(i + 2) % 3];
+        const auto& row = rows[i % 3];
+        auto& next = rows[(i + 1) % 3];
+        if (!(row[i] > guard * even[i] && std::isnormal(row[i])))
+            return false;
+        const double b = i ? row[i] / previous[i - 1] : 0.;
+        const double a = row[i + 1] / row[i] - (i ? previous[i] / previous[i - 1] : 0.);
+        if (!(a > 0 && std::isnormal(a)) || (i && !(b > 0 && std::isnormal(b))))
+            return false;
+        scratch.diagonal[i] = a;
+        if (i)
+            scratch.off_diagonal[i - 1] = std::sqrt(b);
+        for (unsigned j = i + 1; j < 2 * order - i - 1; ++j)
+        {
+            next[j] = row[j + 1] - a * row[j] - (i ? b * previous[j] : 0.);
+            if (!std::isfinite(next[j]))
+                return false;
+        }
+    }
+    SmallRule rule;
+    if (!small_gaussian_detail::solve_rule(std::span{scratch.diagonal}.first(order),
+            std::span{scratch.off_diagonal}.first(order), std::span{scratch.first}.first(order), c, r.hi, target[0],
+            rule))
+        return false;
+    // This checks the solve, not the independence of the higher moments.
+    Row actual{};
+    double last = r.lo;
+    for (const auto& node : rule.active())
+    {
+        if (!(node.local > last && node.local < r.hi && node.weight > 0 && std::isnormal(node.weight)))
+            return false;
+        last = node.local;
+        double term = node.weight;
+        for (unsigned j = 0; j < 2 * order; ++j)
+        {
+            if (!std::isnormal(term))
+                return false;
+            actual[j] += term;
+            if (j + 1 < 2 * order)
+                term *= node.local;
+        }
+    }
+    for (unsigned j = 0; j < 2 * order; ++j)
+        if (!(std::abs(actual[j] - moments[j]) <= 256 * eps * moments[j]))
+            return false;
+    output = rule;
+    return true;
+}
+
 PanelChoice static_beta_panel(const PanelRequest& r)
 {
     const auto shape = parameters(r);

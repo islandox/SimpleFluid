@@ -950,7 +950,7 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
     double lo, double hi, const EqmomSegmentCoordinate& coordinate, unsigned refinement, bool cluster_upper,
     PositiveRuleCache* cache, bool mapped_at_lower, bool mapped_at_upper, PositiveRulePolicy policy,
     PanelStatistics* stats, bool routed = false, EndpointTailCache* tails = nullptr,
-    LegacyReason reason = LegacyReason::Count, bool retention = false);
+    LegacyReason reason = LegacyReason::Count, bool retention = false, WheelerTrial* trial = nullptr);
 
 // All temporary panels belong to one restriction. Only the final, globally
 // matched vector can leave the builder. In particular no child is normalized
@@ -1212,6 +1212,28 @@ public:
         return {};
     }
 
+    std::vector<MeasureNode> wheeler(const PanelRequest& r, WheelerTrial& trial)
+    {
+        if (!trial.order() || r.kernel != EqmomKernelKind::Beta || r.mapped_lower || r.mapped_upper || r.refinement)
+            return {};
+        if (stats)
+            ++stats->wheeler_attempts;
+        SmallRule rule;
+        if (build_peak_wheeler(r, trial.order(), reference, rule, stats) && certify(r, rule.active()) &&
+            std::ranges::all_of(rule.active(), [](const auto& n) { return std::isnormal(n.weight); }))
+        {
+            std::vector<MeasureNode> result(rule.active().begin(), rule.active().end());
+            trial.speculative = true;
+            if (stats)
+                ++stats->wheeler_certified;
+            return result;
+        }
+        if (stats)
+            ++stats->wheeler_fallbacks;
+        failure = PanelFailure::PeakClearance;
+        return {};
+    }
+
     std::vector<MeasureNode> recover(const PanelRequest& r)
     {
         if (static_trial)
@@ -1324,7 +1346,8 @@ private:
 std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const EqmomPrimaryComponent& component,
     double lo, double hi, const EqmomSegmentCoordinate& coordinate, unsigned refinement, bool cluster_upper,
     PositiveRuleCache* cache, bool mapped_at_lower, bool mapped_at_upper, PositiveRulePolicy policy,
-    PanelStatistics* stats, bool routed, EndpointTailCache* tails, LegacyReason reason, bool retention)
+    PanelStatistics* stats, bool routed, EndpointTailCache* tails, LegacyReason reason, bool retention,
+    WheelerTrial* trial)
 {
     bool negligible = false;
     Moments bounds{};
@@ -1383,7 +1406,14 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
                         std::ldexp(4e-12, -static_cast<int>(refinement)), negligible, routed, tails);
                     auto candidate = adapted.integrate(request, narrow);
                     if (candidate.empty() && routed && !narrow)
-                        candidate = adapted.recover(request);
+                    {
+                        if (trial && adapted.terminal() == PanelFailure::PeakClearance && !negligible &&
+                            std::ranges::all_of(reference, [](double x) { return std::isnormal(x); }) &&
+                            std::ranges::all_of(bounds, [](double x) { return std::isnormal(x); }))
+                            candidate = adapted.wheeler(request, *trial);
+                        else
+                            candidate = adapted.recover(request);
+                    }
                     if (stats && routed && candidate.empty())
                     {
                         const auto terminal = adapted.terminal();
@@ -1657,11 +1687,13 @@ std::optional<std::vector<MeasureNode>> try_retention_rule(
 }
 
 std::vector<MeasureNode> routed_positive_rule(const PanelRequest& request, const EqmomSegmentCoordinate& coordinate,
-    PanelStatistics* stats, EndpointTailCache* tails)
+    PanelStatistics* stats, EndpointTailCache* tails, WheelerTrial* trial)
 {
+    if (trial)
+        trial->speculative = false;
     auto result = integrate_positive_rule(request.kernel, request.component, request.lo, request.hi, coordinate,
         request.refinement, false, nullptr, request.mapped_lower, request.mapped_upper,
-        PositiveRulePolicy::KernelAdapted, stats, true, tails);
+        PositiveRulePolicy::KernelAdapted, stats, true, tails, LegacyReason::Count, false, trial);
     if (stats && !result.empty())
     {
         ++stats->nonempty_rules;
