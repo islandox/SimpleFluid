@@ -8,6 +8,7 @@
 #include "FVM/CellOperators.hh"
 #include "equations/CollectiveValidation.hh"
 #include "equations/EquationValidation.hh"
+#include "equations/details/LinearSolverOptionAgreement.hh"
 #include "solvers/NonOrthogonalDiffusionSolve.hh"
 
 #include <Teuchos_CommHelpers.hpp>
@@ -129,16 +130,8 @@ void WallDistanceSolveDriver<Pack, MeshType>::solve(const equation_type& equatio
         *mesh, static_cast<int>(options.non_orthogonal_treatment), "Poisson wall-distance non-orthogonal treatment");
     collective_detail::require_uniform_value(
         *mesh, options.non_orthogonal_correctors, "Poisson wall-distance non-orthogonal correctors");
-    collective_detail::require_uniform_value(
-        *mesh, options.linear_solver.max_iterations, "Poisson wall-distance maximum iterations");
-    collective_detail::require_uniform_value(
-        *mesh, options.linear_solver.tolerance, "Poisson wall-distance linear tolerance");
-    collective_detail::require_uniform_value(
-        *mesh, options.linear_solver.verbosity, "Poisson wall-distance linear verbosity");
-    collective_detail::require_uniform_value(
-        *mesh, static_cast<int>(options.linear_solver.preconditioner), "Poisson wall-distance preconditioner");
-    collective_detail::require_uniform_value(
-        *mesh, options.linear_solver.reuse_preconditioner ? 1 : 0, "Poisson wall-distance preconditioner reuse");
+    collective_detail::require_uniform_linear_options<collective_detail::LinearOptionSet::WallDistance>(
+        *mesh, options.linear_solver, "Poisson wall-distance");
 
     const auto communicator = mesh->owned_cell_map()->getComm();
     for (const auto& selected_name : selected_names)

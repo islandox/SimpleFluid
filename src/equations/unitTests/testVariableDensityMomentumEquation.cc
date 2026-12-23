@@ -469,7 +469,7 @@ TEST(VariableDensityMomentumTest, MalformedAndRankAsymmetricLinearPoliciesReject
     rejects(invalid);
     if (comm->getSize() > 1)
     {
-        for (int choice = 0; choice < 7; ++choice)
+        for (int choice = 0; choice < 9; ++choice)
         {
             SCOPED_TRACE(choice);
             LinearSolverOptions selected;
@@ -489,6 +489,10 @@ TEST(VariableDensityMomentumTest, MalformedAndRankAsymmetricLinearPoliciesReject
                     selected.reuse_preconditioner = true;
                 if (choice == 6)
                     selected.absolute_tolerance = 1e-10;
+                if (choice == 7)
+                    selected.max_batch_width = 2;
+                if (choice == 8)
+                    selected.multi_rhs_policy = MultiRhsExecutionPolicy::ColumnSerial;
             }
             rejects(selected);
         }

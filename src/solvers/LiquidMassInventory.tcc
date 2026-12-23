@@ -8,6 +8,7 @@
 #include "FVM/TransportSystemFactory.hh"
 #include "equations/CollectiveValidation.hh"
 #include "equations/details/LiquidMassBalanceModel.hh"
+#include "equations/details/LinearSolverOptionAgreement.hh"
 #include "geometry/MeshConcepts.hh"
 #include "solvers/LiquidMassInventory.hh"
 
@@ -114,13 +115,7 @@ auto LiquidMassInventory<Pack, MeshType>::previewCellwiseAdvance(scalar_type tim
         std::isfinite(linear_options.tolerance) && linear_options.tolerance > 0.0 ? 1 : 0,
         linear_options.max_iterations > 0 ? 1 : 0, linear_options.max_iterations, linear_options.verbosity, backend,
         preconditioner, linear_options.reuse_preconditioner ? 1 : 0, ale != nullptr ? 1 : 0, d_species_bound ? 1 : 0};
-    std::array<int, 14> minimum_control{};
-    std::array<int, 14> maximum_control{};
-    Teuchos::reduceAll(*communicator, Teuchos::REDUCE_MIN, static_cast<int>(local_control.size()), local_control.data(),
-        minimum_control.data());
-    Teuchos::reduceAll(*communicator, Teuchos::REDUCE_MAX, static_cast<int>(local_control.size()), local_control.data(),
-        maximum_control.data());
-    if (minimum_control != maximum_control)
+    if (!collective_detail::uniform_controls(*communicator, local_control))
     {
         throw std::invalid_argument("Cellwise liquid-mass mode, optional sources, timestep validity, and linear "
                                     "solver controls must match on every rank.");
@@ -149,13 +144,7 @@ auto LiquidMassInventory<Pack, MeshType>::previewCellwiseAdvance(scalar_type tim
     BelosLinearSolver<Pack>::validate_options(linear_options);
     const std::array<scalar_type, 2> local_scalar_control{
         time_step, static_cast<scalar_type>(linear_options.tolerance)};
-    std::array<scalar_type, 2> minimum_scalar_control{};
-    std::array<scalar_type, 2> maximum_scalar_control{};
-    Teuchos::reduceAll(*communicator, Teuchos::REDUCE_MIN, static_cast<int>(local_scalar_control.size()),
-        local_scalar_control.data(), minimum_scalar_control.data());
-    Teuchos::reduceAll(*communicator, Teuchos::REDUCE_MAX, static_cast<int>(local_scalar_control.size()),
-        local_scalar_control.data(), maximum_scalar_control.data());
-    if (minimum_scalar_control != maximum_scalar_control)
+    if (!collective_detail::uniform_controls(*communicator, local_scalar_control))
     {
         throw std::invalid_argument(
             "Cellwise liquid-mass timestep and linear tolerance must match exactly on every rank.");

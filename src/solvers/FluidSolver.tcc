@@ -10,6 +10,7 @@
  */
 
 #include "equations/EquationValidation.hh"
+#include "equations/details/LinearSolverOptionAgreement.hh"
 #include "geometry/MeshConcepts.hh"
 #include "solvers/FluidSolver.hh"
 
@@ -369,13 +370,7 @@ void FluidSolver<Pack>::set_momentum_linear_solver_options(LinearSolverOptions o
         if (failure) std::rethrow_exception(failure);
         throw std::invalid_argument("Invalid momentum linear policy on another rank.");
     }
-    const std::array<double, 6> local{static_cast<double>(options.max_iterations), options.tolerance,
-        static_cast<double>(options.verbosity), static_cast<double>(options.backend),
-        static_cast<double>(options.preconditioner), options.reuse_preconditioner ? 1.0 : 0.0};
-    std::array<double, 6> minimum{}, maximum{};
-    Teuchos::reduceAll(*comm, Teuchos::REDUCE_MIN, 6, local.data(), minimum.data());
-    Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, 6, local.data(), maximum.data());
-    if (minimum != maximum)
+    if (!collective_detail::uniform_controls(*comm, collective_detail::linear_controls(options)))
         throw std::invalid_argument("Momentum linear policy must agree on every mesh rank.");
     d_momentum_linear_options = std::move(options);
 }

@@ -5,6 +5,7 @@
 #include "solvers/ReactingGasTransportDriver.hh"
 
 #include "equations/CollectiveValidation.hh"
+#include "equations/details/LinearSolverOptionAgreement.hh"
 #include "geometry/GeometryEpoch.hh"
 
 #include <optional>
@@ -82,19 +83,8 @@ void ReactingGasTransportDriver<Pack, MeshType>::set_transport_linear_solver_opt
                 "Reacting transport requires GMRES or BiCGStab for its nonsymmetric systems.");
         }
     });
-    collective_detail::require_uniform_value(
-        *d_mesh, static_cast<int>(options.backend), context);
-    collective_detail::require_uniform_value(
-        *d_mesh, static_cast<int>(options.preconditioner), context);
-    collective_detail::require_uniform_value(*d_mesh, options.max_iterations, context);
-    collective_detail::require_uniform_value(*d_mesh, options.tolerance, context);
-    collective_detail::require_uniform_value(*d_mesh, options.verbosity, context);
-    collective_detail::require_uniform_value(
-        *d_mesh, static_cast<int>(options.reuse_preconditioner), context);
-    collective_detail::require_uniform_value(*d_mesh, options.max_batch_width, context);
-    collective_detail::require_uniform_value(
-        *d_mesh, static_cast<int>(options.multi_rhs_policy), context);
-    collective_detail::require_uniform_value(*d_mesh, options.absolute_tolerance, context);
+    collective_detail::require_uniform_linear_options<collective_detail::LinearOptionSet::ReactingTransport>(
+        *d_mesh, options, context);
 
     synchronize_configuration();
     d_transport_solver.reset();

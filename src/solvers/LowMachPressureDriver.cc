@@ -5,6 +5,7 @@
 #include "FVM/CellOperators.hh"
 #include "equations/CollectiveValidation.hh"
 #include "equations/EquationValidation.hh"
+#include "equations/details/LinearSolverOptionAgreement.hh"
 #include "solvers/BelosLinearSolver.hh"
 #include "solvers/details/AssembledPressureOperator.hh"
 #include "utils/CompensatedSum.hh"
@@ -196,13 +197,7 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
                         throw std::invalid_argument("Nonfinite projection velocity.");
             }
         });
-    collective_detail::require_uniform_value(mesh, options.max_iterations, "Pressure linear iteration limit");
-    collective_detail::require_uniform_value(mesh, options.tolerance, "Pressure linear tolerance");
-    collective_detail::require_uniform_value(mesh, options.absolute_tolerance, "Pressure absolute linear tolerance");
-    collective_detail::require_uniform_value(mesh, options.verbosity, "Pressure linear verbosity");
-    collective_detail::require_uniform_value(mesh, int(options.backend), "Pressure linear backend");
-    collective_detail::require_uniform_value(mesh, int(options.preconditioner), "Pressure preconditioner");
-    collective_detail::require_uniform_value(mesh, int(options.reuse_preconditioner), "Pressure preconditioner reuse");
+    collective_detail::require_uniform_linear_options(mesh, options, "Pressure");
 
     auto closed = equation.close(input, mode, tolerance);
     const auto map = mesh.owned_cell_map();
@@ -303,8 +298,8 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
     const bool bordered = nonzero_source != 0;
     if (bordered)
     {
-        collective_detail::require_uniform_value(mesh, options.max_batch_width, "Pressure linear batch width");
-        collective_detail::require_uniform_value(mesh, int(options.multi_rhs_policy), "Pressure linear batch policy");
+        collective_detail::require_uniform_batch_options(
+            mesh, options, "Pressure linear batch width", "Pressure linear batch policy");
         Pack::multi_vector_type sources(map, 3), responses(map, 3);
         {
             const auto source = rhs->getLocalViewHost(Tpetra::Access::ReadOnly);

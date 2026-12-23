@@ -16,6 +16,7 @@
 #include "FVM/NonOrthogonalTreatment.hh"
 #include "FVM/NonOrthogonalCorrection.hh"
 #include "FVM/details/OperatorDetails.hh"
+#include "equations/details/LinearSolverOptionAgreement.hh"
 #include "fields/FieldStored.hh"
 #include "solvers/BelosLinearSolver.hh"
 
@@ -57,24 +58,20 @@ void validate_steady_diffusion_controls(const MeshType& mesh, typename Pack::sca
                                     "correctors, and positive finite correction controls on every rank.");
     }
 
-    const std::array<int, 8> integral{static_cast<int>(treatment), correctors, correction_options.max_iterations,
-        linear_options.max_iterations, linear_options.verbosity, static_cast<int>(linear_options.backend),
-        static_cast<int>(linear_options.preconditioner), linear_options.reuse_preconditioner ? 1 : 0};
-    auto integral_min = integral, integral_max = integral;
-    const std::array<real_t, 4> real{diffusivity, linear_options.tolerance, correction_options.update_tolerance,
-        correction_options.residual_tolerance};
-    auto real_min = real, real_max = real;
     if (comm->getSize() > 1)
     {
-        Teuchos::reduceAll(*comm, Teuchos::REDUCE_MIN, int(integral.size()), integral.data(), integral_min.data());
-        Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, int(integral.size()), integral.data(), integral_max.data());
-        Teuchos::reduceAll(*comm, Teuchos::REDUCE_MIN, int(real.size()), real.data(), real_min.data());
-        Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, int(real.size()), real.data(), real_max.data());
-    }
-    if (integral_min != integral_max || real_min != real_max)
-    {
-        throw std::invalid_argument("solve_non_orthogonal_diffusion requires identical solver controls and "
-                                    "diffusivity on every rank.");
+        const std::array<int, 8> integral{static_cast<int>(treatment), correctors, correction_options.max_iterations,
+            linear_options.max_iterations, linear_options.verbosity, static_cast<int>(linear_options.backend),
+            static_cast<int>(linear_options.preconditioner), linear_options.reuse_preconditioner ? 1 : 0};
+        const std::array<real_t, 4> real{diffusivity, linear_options.tolerance, correction_options.update_tolerance,
+            correction_options.residual_tolerance};
+        const bool integral_agrees = collective_detail::uniform_controls(*comm, integral);
+        const bool real_agrees = collective_detail::uniform_controls(*comm, real);
+        if (!integral_agrees || !real_agrees)
+        {
+            throw std::invalid_argument("solve_non_orthogonal_diffusion requires identical solver controls and "
+                                        "diffusivity on every rank.");
+        }
     }
 }
 

@@ -387,8 +387,7 @@ void gauss_linear_cell_gradient(const ScalarCellFieldStored<Pack, MeshType>& fie
     BoundaryConditionProvider boundary_condition, BoundaryValueProvider boundary_value,
     VectorCellFieldStored<Pack, MeshType>& gradients, const GaussLinearGradientCache<Pack, MeshType>& cache)
 {
-    detail::cached_gauss_linear_scalar_gradient<Pack>(
-        field, boundary_condition, boundary_value, gradients, cache);
+    detail::cached_gauss_linear_gradient(field, gradients, cache, boundary_condition, boundary_value);
 }
 
 /** @brief Reconstruct a cached Gauss gradient using a boundary map. */
@@ -425,7 +424,7 @@ void gauss_linear_cell_gradient(const VectorCellFieldStored<Pack, MeshType>& fie
     BoundaryValueProvider boundary_value, TensorCellFieldStored<Pack, MeshType>& gradients,
     const GaussLinearGradientCache<Pack, MeshType>& cache)
 {
-    detail::cached_gauss_linear_vector_gradient<Pack>(field, boundary_value, gradients, cache);
+    detail::cached_gauss_linear_gradient(field, gradients, cache, boundary_value);
 }
 
 /**

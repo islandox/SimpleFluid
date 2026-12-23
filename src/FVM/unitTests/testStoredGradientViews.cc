@@ -255,6 +255,54 @@ TEST(StoredGradientViewsTest, RegionGaussPreservesExactOrderForAllProvidersAndIn
         compare_gauss(std::make_shared<Handle>(geometry));
 }
 
+TEST(StoredGradientViewsTest, GaussRecoversAffineFieldsAcrossUnequalCellWidths)
+{
+    // A shared interpolation error could pass cached versus uncached comparisons.
+    // Use analytic slopes and unequal distances on every interior face instead.
+    auto mesh = std::make_shared<Handle>(
+        std::make_shared<Meshes::OrthogonalCartesian3D>(Vec3D<ArrReal>{{{0, 1, 3, 7}, {0, 2, 3, 5}, {0, 1, 4, 6}}}));
+    const auto affine = [](Vec p)
+    { return Vec{2 * p.x - 3 * p.y + p.z, p.x + 4 * p.y - 2 * p.z, -p.x + p.y + 3 * p.z}; };
+    const Vec slope{2, -3, 1};
+    Scalar scalar(mesh, "scalar");
+    Vector vector(mesh, "vector"), expected(mesh, slope, "expected");
+    Tensor expected_tensor(mesh, {slope, Vec{1, 4, -2}, Vec{-1, 1, 3}}, "expected_tensor");
+    for (size_t cell = 0; cell < mesh->num_owned_cells(); ++cell)
+    {
+        const auto value = affine(mesh->cell_centroid(cell));
+        scalar.set_owned_value(cell, value.x);
+        vector.set_owned_value(cell, value);
+    }
+    scalar.sync_ghosts();
+    vector.sync_ghosts();
+    const auto point = [&](int batch, size_t index)
+    { return mesh->face_centroid(mesh->boundary_face_batch(batch).face_lids[index]); };
+    const auto bc = [&](int batch, size_t index)
+    {
+        return point(batch, index).x == 0 ? BoundaryCondition{BoundaryConditionType::Neumann, -2}
+                                          : BoundaryCondition{BoundaryConditionType::Dirichlet, 0};
+    };
+    const auto scalar_boundary = [&](int batch, size_t index)
+    {
+        const auto p = point(batch, index);
+        EXPECT_NE(p.x, 0);
+        return affine(p).x;
+    };
+    const auto vector_boundary = [&](int batch, size_t index) { return affine(point(batch, index)); };
+    GaussCache cache(mesh);
+    const auto check = [&](const auto&... geometry)
+    {
+        Vector gradient(mesh, "gradient");
+        Tensor tensor(mesh, "tensor");
+        FVM::gauss_linear_cell_gradient(scalar, bc, scalar_boundary, gradient, geometry...);
+        FVM::gauss_linear_cell_gradient(vector, vector_boundary, tensor, geometry...);
+        test::expect_independent_gradients_near(gradient, expected, 32);
+        test::expect_independent_gradients_near(tensor, expected_tensor, 32);
+    };
+    check();
+    check(cache);
+}
+
 TEST(StoredGradientViewsTest, MotionRefreshRollbackAndStaleCachePreserveGradientContracts)
 {
     for (const auto& geometry : {test::two_regions(), test::coarse_fine_regions(), test::periodic_regions(),

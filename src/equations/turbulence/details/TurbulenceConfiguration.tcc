@@ -4,6 +4,7 @@
 
 #include "equations/turbulence/details/TurbulenceState.hh"
 #include "equations/CollectiveValidation.hh"
+#include "equations/details/LinearSolverOptionAgreement.hh"
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -58,30 +59,8 @@ auto TurbulenceModel<Pack, MeshType>::prepare_configuration(
         *d_mesh,
         options.wall_distance_equation.non_orthogonal_correctors,
         "Turbulence wall-distance correctors");
-    collective_detail::require_uniform_value(
-        *d_mesh,
-        options.wall_distance_equation.linear_solver.max_iterations,
-        "Turbulence wall-distance maximum iterations");
-    collective_detail::require_uniform_value(
-        *d_mesh,
-        options.wall_distance_equation.linear_solver.tolerance,
-        "Turbulence wall-distance linear tolerance");
-    collective_detail::require_uniform_value(
-        *d_mesh,
-        options.wall_distance_equation.linear_solver.verbosity,
-        "Turbulence wall-distance linear verbosity");
-    collective_detail::require_uniform_value(
-        *d_mesh,
-        static_cast<int>(
-            options.wall_distance_equation.linear_solver.preconditioner),
-        "Turbulence wall-distance preconditioner");
-    collective_detail::require_uniform_value(
-        *d_mesh,
-        options.wall_distance_equation.linear_solver
-                .reuse_preconditioner
-            ? 1
-            : 0,
-        "Turbulence wall-distance preconditioner reuse");
+    collective_detail::require_uniform_linear_options<collective_detail::LinearOptionSet::WallDistance>(
+        *d_mesh, options.wall_distance_equation.linear_solver, "Turbulence wall-distance");
     const real_t wall_scalar_options[] = {
         options.wall_options.c_mu,
         options.wall_options.kappa,

@@ -5,6 +5,7 @@
 #include "FVM/details/FieldStoredTransportSystem.hh"
 #include "equations/CollectiveValidation.hh"
 #include "equations/EquationValidation.hh"
+#include "equations/details/LinearSolverOptionAgreement.hh"
 #include "solvers/details/LowMachCarrierTransport.hh"
 #include "solvers/details/LowMachEqmomNative.hh"
 #include "solvers/details/LowMachMixtureSolverInternal.hh"
@@ -241,9 +242,8 @@ void LowMachMixtureSolver::Implementation::agree_transport_controls() const
 {
     collective_detail::require_uniform_value(
         *mesh, static_cast<int>(options.use_multi_rhs_transport), "Low-Mach multi-RHS transport selection");
-    collective_detail::require_uniform_value(*mesh, options.linear.max_batch_width, "Low-Mach linear max batch width");
-    collective_detail::require_uniform_value(
-        *mesh, static_cast<int>(options.linear.multi_rhs_policy), "Low-Mach linear multi-RHS policy");
+    collective_detail::require_uniform_batch_options(
+        *mesh, options.linear, "Low-Mach linear max batch width", "Low-Mach linear multi-RHS policy");
     collective_detail::require_uniform_value(
         *mesh, options.linear.absolute_tolerance, "Low-Mach absolute linear tolerance");
     collective_detail::require_uniform_value(*mesh, options.minimum_pressure, "Low-Mach minimum pressure");
@@ -370,16 +370,8 @@ void LowMachMixtureSolver::Implementation::agree_population_bindings() const
             collective_detail::require_uniform_value(
                 *mesh, options.qbmm_model.maximum_linear_substeps, "QBMM linear subcycle limit");
         }
-        const auto& linear = options.linear;
-        collective_detail::require_uniform_value(
-            *mesh, linear.max_iterations, "Native QBMM transport iteration budget");
-        collective_detail::require_uniform_value(*mesh, linear.tolerance, "Native QBMM transport linear tolerance");
-        collective_detail::require_uniform_value(*mesh, linear.verbosity, "Native QBMM transport linear verbosity");
-        collective_detail::require_uniform_value(*mesh, int(linear.backend), "Native QBMM transport linear backend");
-        collective_detail::require_uniform_value(
-            *mesh, int(linear.preconditioner), "Native QBMM transport preconditioner");
-        collective_detail::require_uniform_value(
-            *mesh, int(linear.reuse_preconditioner), "Native QBMM transport preconditioner reuse");
+        collective_detail::require_uniform_linear_options<collective_detail::LinearOptionSet::NativeQbmm>(
+            *mesh, options.linear, "Native QBMM transport");
     }
     for (const auto& family : options.qbmm_families)
     {
