@@ -694,6 +694,31 @@ TEST(ReactingMixtureCouplerTest, NamedGasBinsReceiveOnlyTheirDeclaredStoichiomet
     controller.commit(trial);
 }
 
+TEST(ReactingMixtureCouplerTest, DivergentSourceIdentityRejectsBeforeControllerLease)
+{
+    Fixture f;
+    const auto comm = f.grid->owned_cell_map()->getComm();
+    if (comm->getSize() == 1)
+        GTEST_SKIP() << "Requires different metadata on two or more ranks.";
+
+    const auto accepted = f.flow->state();
+    for (bool change_length : {false, true})
+    {
+        SCOPED_TRACE(change_length);
+        auto options = f.options();
+        if (comm->getRank() == comm->getSize() - 1)
+        {
+            if (change_length)
+                options.source_identity += "-extra";
+            else
+                options.source_identity.back() = '2';
+        }
+        EXPECT_THROW((void) Coupler(f.flow, std::move(options)), std::invalid_argument);
+        expect_state_equal(f.flow->state(), accepted);
+    }
+    EXPECT_NO_THROW((void) Coupler(f.flow, f.options()));
+}
+
 TEST(ReactingMixtureCouplerTest, MPIFixtureExercisesActualPartitionAndEmptyOwners)
 {
     Fixture f;

@@ -12,6 +12,7 @@
 #include "equations/EquationValidation.hh"
 #include "equations/details/LinearSolverOptionAgreement.hh"
 #include "geometry/MeshConcepts.hh"
+#include "parallel/CollectiveAgreement.hh"
 #include "solvers/FluidSolver.hh"
 
 #include <Teuchos_CommHelpers.hpp>
@@ -358,18 +359,10 @@ auto FluidSolver<Pack>::pressure_linear_solver_options() const noexcept
 template<TpetraTypePack Pack>
 void FluidSolver<Pack>::set_momentum_linear_solver_options(LinearSolverOptions options)
 {
-    std::exception_ptr failure;
-    try { BelosLinearSolver<Pack>::validate_options(options); }
-    catch (...) { failure = std::current_exception(); }
     const auto comm = d_mesh->owned_cell_map()->getComm();
-    const int local_invalid = failure ? 1 : 0;
-    int invalid = 0;
-    Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, 1, &local_invalid, &invalid);
-    if (invalid)
-    {
-        if (failure) std::rethrow_exception(failure);
-        throw std::invalid_argument("Invalid momentum linear policy on another rank.");
-    }
+    detail::collective_stage(
+        *comm, [] { return std::invalid_argument("Invalid momentum linear policy on another rank."); },
+        [&] { BelosLinearSolver<Pack>::validate_options(options); });
     if (!collective_detail::uniform_controls(*comm, collective_detail::linear_controls(options)))
         throw std::invalid_argument("Momentum linear policy must agree on every mesh rank.");
     d_momentum_linear_options = std::move(options);

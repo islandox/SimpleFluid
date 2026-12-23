@@ -9,6 +9,7 @@
 #include "solvers/details/LowMachQbmmState.hh"
 #include "solvers/details/LowMachRawSpeciesInventory.hh"
 #include "solvers/details/LowMachSourceStage.hh"
+#include "solvers/details/MetadataAgreement.hh"
 #include "utils/Require.hh"
 #include "utils/details/Binary64Arithmetic.hh"
 #include <Teuchos_CommHelpers.hpp>
@@ -60,32 +61,6 @@ StageStamp stamp(const Flow::SourceStageContext& context)
     const auto& s = context.transport;
     return {&context.mesh, s.accepted_revision, s.accepted_generation, s.old_geometry_epoch, s.new_geometry_epoch,
         s.schema_fingerprint, s.accepted_time, s.time_step, s.stage};
-}
-void uniform_text(const Mesh& mesh, const std::string& text)
-{
-    int size = 0;
-    collective_detail::collective_local_validation(mesh, "Face law metadata size",
-        [&]
-        {
-            require(text.size() <= std::size_t(std::numeric_limits<int>::max()), "Face law metadata is too large.");
-            size = static_cast<int>(text.size());
-        });
-    collective_detail::require_uniform_value(mesh, size, "Face law metadata length");
-    std::vector<int> local, minimum, maximum;
-    collective_detail::collective_local_validation(mesh, "Face law metadata buffers",
-        [&]
-        {
-            local.assign(text.begin(), text.end());
-            minimum.resize(size);
-            maximum.resize(size);
-        });
-    if (size > 0)
-    {
-        const auto comm = mesh.owned_cell_map()->getComm();
-        Teuchos::reduceAll(*comm, Teuchos::REDUCE_MIN, size, local.data(), minimum.data());
-        Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, size, local.data(), maximum.data());
-    }
-    require(minimum == maximum, "Face law identities/schema/bindings must agree on every rank.");
 }
 std::uint64_t integer_identity(GO id)
 {
@@ -371,7 +346,10 @@ LowMachFaceTransportAdapter::LowMachFaceTransportAdapter(std::shared_ptr<const M
                         !overlap_faces_.is_null(),
                 "Face adapter requires native field maps.");
         });
-    uniform_text(*mesh_, signature);
+    collective_detail::require_uniform_text(*mesh_, signature,
+        {.size_check = "Face law metadata size", .too_large = "Face law metadata is too large.",
+            .length = "Face law metadata length", .buffers = "Face law metadata buffers",
+            .mismatch = "Face law identities/schema/bindings must agree on every rank."});
     if (topology_ == FaceTopology::ClosedAzimuthalFourier)
     {
         std::size_t global_seam_faces = 0;
