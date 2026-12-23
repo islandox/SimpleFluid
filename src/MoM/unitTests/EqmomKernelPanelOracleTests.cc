@@ -112,7 +112,7 @@ TEST(EqmomSmallGaussianOracle, BetaAndOneSidedPowerExactness)
         1e-8, 1e-5, 1e-3, .01, .1, .25, .5, .9, 1., 1.01, 1.5, 2., 4., 8., 16., 64., 256., 1e3, 1e4, 1e5, 1e6};
     SmallRule rule;
     GaussianScratch scratch;
-    for (const auto order : {4u, 5u, 6u})
+    for (const auto order : {4u, 5u, 6u, 8u})
     {
         SCOPED_TRACE(order);
         for (const double a : shapes)
@@ -120,6 +120,8 @@ TEST(EqmomSmallGaussianOracle, BetaAndOneSidedPowerExactness)
             SCOPED_TRACE(a);
             ASSERT_TRUE(eqmom_source_detail::small_power(order, a, scratch, rule));
             check_gaussian(rule, order, 1., a, 1, 1);
+            if (order == 8)
+                continue;
             for (const double b : shapes)
             {
                 SCOPED_TRACE(b);
@@ -507,6 +509,33 @@ TEST(EqmomKernelPanelOracle, GammaRestrictionsOnPhysicalAndShiftedCubicCoordinat
             Restriction{"short interior", exponential, 1., 1.02},
             Restriction{"narrow peak far from lower bound", narrow, 2., 12.},
             Restriction{"represented far exponential tail", exponential, 700., 700.125}});
+}
+
+TEST(EqmomKernelPanelOracle, RoutedShouldersAndSplitAgreeWithIndependentBetaIntegrals)
+{
+    using namespace eqmom_source_detail;
+    const auto schema = source_schema(beta, cubic, 2.0859589031446275e-18, 3.9345219113900975e-16);
+    const EqmomSegmentCoordinate coordinate(schema, 0);
+    const std::array cases{Restriction{"left", beta_component(1000, 1000), .4, .402},
+        Restriction{"right", beta_component(1000, 1000), .598, .6},
+        Restriction{"steep", {665.89700000145115, .051884573166901475, 0., .0073035358185638199}, .40144955721797815,
+            .74632025047106132},
+        Restriction{"split", {665.89700000145115, .051884573166901475, 0., .0073035358185638199}, .022466638114204053,
+            .044933276228408106},
+        Restriction{"matching", {29082496710.468906, .054675510398074945, 0., .025643335443321515}, .025702189439050581,
+            .051404378878101162}};
+    for (const auto& test : cases)
+    {
+        SCOPED_TRACE(test.name);
+        const PanelRequest r{beta, test.component, test.lo, test.hi, 0, false, false};
+        PanelStatistics stats;
+        const auto nodes = routed_positive_rule(r, coordinate, &stats);
+        const auto legacy = positive_rule(beta, test.component, test.lo, test.hi, coordinate);
+        EXPECT_EQ(stats.fallbacks, 0u);
+        EXPECT_GT(stats.orders[8], 0u);
+        check_restricted_nodes(schema, test.component, test.lo, test.hi, nodes);
+        check_restricted_nodes(schema, test.component, test.lo, test.hi, legacy);
+    }
 }
 
 TEST(EqmomKernelPanelOracle, CapturedDonorsMatchIndependentComplementaryBetaIntegrals)

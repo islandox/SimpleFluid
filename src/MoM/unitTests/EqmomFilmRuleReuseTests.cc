@@ -2,12 +2,14 @@
  * @brief Exact predecessor restrictions, scratch isolation and native publication.
  */
 #include "MoM/details/EqmomPopulationEventWork.hh"
+#include "MoM/details/EqmomPopulationFilmSolve.hh"
 #include "MoM/unitTests/EqmomNativeOverlapFixture.hh"
 
 #include <gtest/gtest.h>
 
 #include <bit>
 #include <cmath>
+#include <cstdlib>
 #include <future>
 #include <stdexcept>
 
@@ -47,6 +49,120 @@ void compare_film(const EqmomPopulationAdvance& observed, const EqmomPopulationA
         EXPECT_EQ(x.product_mass_kg, y.product_mass_kg);
         EXPECT_EQ(x.family_mole_change, y.family_mole_change);
     }
+}
+
+TEST(EqmomFilmRuleReuseTest, RetentionFloorEqualityAndOccupiedExitAreStrict)
+{
+    eqmom_source_detail::FilmTransfer transfer;
+    transfer.mass_bound.add({.25, .5});
+    EXPECT_FALSE(transfer.retain(.125));
+    EXPECT_TRUE(transfer.retain(std::nextafter(.125, 1.)));
+    transfer.occupied_exit = true;
+    EXPECT_FALSE(transfer.retain(1.));
+}
+
+TEST(EqmomFilmRuleReuseTest, CertifiedInteriorRetentionAndShadowKeepFilmAndRawHistory)
+{
+    constexpr auto flag = "SIMPLEFLUID_EQMOM_ADAPTED_RETENTION";
+    struct Restore
+    {
+        const char* key;
+        std::optional<std::string> old;
+        ~Restore()
+        {
+            if (old)
+                setenv(key, old->c_str(), 1);
+            else
+                unsetenv(key);
+        }
+    } restore{flag, {}};
+    if (const auto* saved = std::getenv(flag))
+        restore.old = saved;
+    const auto schema = eqmom_test::native_overlap_schema();
+    eqmom_test::NativeOverlapInput input(schema);
+    input.beta22(0);
+    input.pack(1.);
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate(schema, 0);
+    const double a = coordinate.local_to_physical_mass_kg(.25), b = coordinate.local_to_physical_mass_kg(.5);
+    // Two drive reversals delimit a strictly interior parent. Even the
+    // maximum permitted displacement is below half a kg spacing.
+    E::EnclosedFilmLaw law{[=](double kg, unsigned) { return EqmomFilmValues{1e-60, 1., kg > a && kg < b ? .5 : 1.5}; },
+        [](double, double, unsigned) { return E::EnclosedFilmLaw::Bounds{{1e-60, 1., .5}, {1e-60, 1., 1.5}}; }};
+    EqmomEventBatch events;
+    events.family_fingerprint = schema.fingerprint();
+    events.duration_s = 1.;
+    events.film = EqmomImplicitFilm{7, 1., law};
+    std::optional<E::ClosureStorage> shared;
+    eqmom_source_detail::PanelStatistics stats;
+    const auto run = [&](const char* mode, unsigned depth = 6)
+    {
+        setenv(flag, mode, 1);
+        stats = {};
+        EqmomSourceControls controls;
+        controls.max_panel_refinements = depth;
+        return E::advance_trial(schema, input.species, input.population, events, controls, nullptr, false,
+            {.shared = &shared, .panel_stats = &stats});
+    };
+    auto reference = run("0");
+    ASSERT_TRUE(reference.accepted()) << reference.diagnostic;
+    ASSERT_TRUE(shared);
+    EXPECT_TRUE(shared->film_rules.parents.empty());
+    for (auto mode : {"shadow", "1"})
+    {
+        compare_film(run(mode), reference);
+        EXPECT_GT(stats.retention_total, stats.retention_eligible);
+        EXPECT_GT(stats.retention_adapted_used, 0u);
+        EXPECT_EQ(stats.retention_shadow_decision_flips, 0u);
+        EXPECT_GT(stats.retention_legacy_nodes, stats.retention_adapted_nodes);
+        ASSERT_FALSE(shared->film_rules.parents.empty());
+        auto key = shared->film_rules.parents.front().key;
+        EXPECT_EQ(key.role, E::FilmRules::Role::AdaptedRetention);
+        key.role = E::FilmRules::Role::Standard;
+        EXPECT_NE(key, shared->film_rules.parents.front().key);
+    }
+    // No callback may authorize a parent when its enclosure is unavailable.
+    auto rejected = law;
+    rejected.enclose = [](double, double, unsigned) -> std::optional<E::EnclosedFilmLaw::Bounds>
+    { throw std::invalid_argument("unresolved panel"); };
+    events.film->values = rejected;
+    compare_film(run("1"), reference);
+    EXPECT_EQ(stats.retention_eligible, 0u);
+    events.film->values = law;
+    const auto shallow = run("0", 1);
+    EXPECT_EQ(run("1", 1).status, shallow.status);
+    EXPECT_EQ(stats.retention_eligible, 0u);
+    events.film->values = [law](const EqmomSecondaryPoint& p, unsigned regime) { return law(p, regime); };
+    compare_film(run("1"), reference);
+    EXPECT_EQ(stats.retention_eligible, 0u);
+    // Move the first drive cut into the positive-minimum boundary layer.
+    auto near = law;
+    const double edge = coordinate.local_to_physical_mass_kg(.0001);
+    ASSERT_LT(edge, 4 * schema.segments()[0].lower_mass_kg);
+    near.evaluate = [=](double kg, unsigned) { return EqmomFilmValues{1e-60, 1., kg > edge && kg < b ? .5 : 1.5}; };
+    events.film->values = near;
+    const auto boundary = run("0");
+    compare_film(run("1"), boundary);
+    EXPECT_EQ(stats.retention_eligible, 0u);
+
+    // A nonzero, cancellation-sensitive displacement must not pass the
+    // rounded-identity test or change the original lower-exit rejection.
+    auto small = law;
+    small.evaluate = [=](double kg, unsigned) { return EqmomFilmValues{1e-23, 1., kg > a && kg < b ? .5 : 1.5}; };
+    small.enclose = [](double, double, unsigned)
+    { return E::EnclosedFilmLaw::Bounds{{1e-23, 1., .5}, {1e-23, 1., 1.5}}; };
+    events.film->values = small;
+    const auto exit = run("0");
+    ASSERT_FALSE(exit.accepted());
+    const auto retry = run("1");
+    EXPECT_EQ(retry.status, exit.status);
+    EXPECT_EQ(retry.diagnostic, exit.diagnostic);
+    EXPECT_EQ(stats.retention_eligible, 0u);
+
+    // A wider valid enclosure cannot exclude cancellation or occupied exits.
+    law.enclose = [](double, double, unsigned) { return E::EnclosedFilmLaw::Bounds{{0., 0., 0.}, {1., 1., 2.}}; };
+    events.film->values = law;
+    compare_film(run("1"), reference);
+    EXPECT_EQ(stats.retention_eligible, 0u);
 }
 
 TEST(EqmomFilmRuleReuseTest, DisplacementCachesOnlyCertifiedCoordinatesForTheSameLayout)

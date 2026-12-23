@@ -10,10 +10,12 @@
 #include <bit>
 #include <cfenv>
 #include <cmath>
+#include <cstdlib>
 #include <memory_resource>
 #include <numeric>
 #include <sstream>
 #include <stdexcept>
+#include <string_view>
 #include <unordered_map>
 #include <utility>
 
@@ -91,8 +93,26 @@ struct FilmComponent
 
 // The canonical predecessor quadrature remains the thermal state anchor.
 // These positive restricted rules are donor atoms for the film allocations only.
+enum class RetentionMode
+{
+    Off,
+    Shadow,
+    Enabled
+};
+RetentionMode retention_mode()
+{
+    const char* flag = std::getenv("SIMPLEFLUID_EQMOM_ADAPTED_RETENTION");
+    if (!flag)
+        return RetentionMode::Off;
+    const std::string_view value(flag);
+    return value == "1" ? RetentionMode::Enabled : value == "shadow" ? RetentionMode::Shadow : RetentionMode::Off;
+}
+
 class ContinuousFilm
 {
+    struct RetryLegacy
+    {
+    };
     struct Destination
     {
         const FilmProbe* probe;
@@ -124,12 +144,13 @@ class ContinuousFilm
     };
 
 public:
-    ContinuousFilm(
-        SourceWork& w, std::size_t s, double old_moles, FilmCoefficientReuse* reuse, BirthBudget* births = nullptr)
+    bool used_parent = false;
+    ContinuousFilm(SourceWork& w, std::size_t s, double old_moles, FilmCoefficientReuse* reuse,
+        BirthBudget* births = nullptr, RetentionMode setting = RetentionMode::Off)
         : work(w), law(*w.batch.film), coefficient_reuse(reuse), budget(births), incremental(w.overlap || births),
           available(old_moles), molar_mass(w.schema.catalog().species()[s].molarMass),
           lower(w.schema.segments().front().lower_mass_kg),
-          limit(incremental ? w.pre.moles[s] : old_moles + w.pre.moles[s]), species(s)
+          limit(incremental ? w.pre.moles[s] : old_moles + w.pre.moles[s]), species(s), mode(setting)
     {
         const std::size_t donors = work.overlap ? work.schema.segments().size() : 1;
         if (work.overlap)
@@ -358,6 +379,8 @@ private:
     bool incremental;
     double available, molar_mass, lower, limit;
     std::size_t species;
+    RetentionMode mode;
+    const EnclosedFilmLaw* enclosed = mode == RetentionMode::Off ? nullptr : law.values.target<EnclosedFilmLaw>();
     bool allow_acceleration = true;
     Cuts edges;
     mutable eqmom_source_detail::EndpointTailCache tails;
@@ -782,6 +805,168 @@ private:
         return true;
     }
 
+    FilmRules::Key rule_key(const FilmComponent& component, double lo, double hi, unsigned retries,
+        PositiveRulePolicy policy, bool at_zero_lower, bool at_zero_upper) const
+    {
+        const auto bits = [](double value) { return std::bit_cast<std::uint64_t>(value); };
+        // All arithmetic is binary64 on this lane, with the same worker FP controls.
+        return FilmRules::Key{&work.schema, component.component, component.segment, bits(lo), bits(hi),
+            bits(component.positive_rules.support_lo), bits(component.positive_rules.support_hi),
+            bits(work.controls.integration_relative_tolerance), bits(work.controls.minimum_overlap_transfer_mass_kg),
+            work.controls.max_panel_refinements, retries, std::fegetround(), at_zero_lower, at_zero_upper, policy};
+    }
+
+    // Bound the rounded endpoint on the closed panel. The cubic mass
+    // polynomial has only positive terms. In normal arithmetic the two
+    // endpoint evaluations enclose its range after padding for coefficient
+    // products and compensated summation. Reject unresolved scales.
+    struct Interior
+    {
+        double low, high;
+        bool identity;
+    };
+
+    std::optional<Interior> interior(const FilmComponent& c, double lo, double hi, double dissolved) const
+    {
+        const auto r = c.segment;
+        const auto& schema = work.schema;
+        const auto specs = schema.segments();
+        const auto& spec = specs[r];
+        if (!spec.cubic_beta1() || c.probe_index >= base_components ||
+            !(c.positive_rules.support_lo < lo && lo < hi && hi < c.positive_rules.support_hi) ||
+            std::fegetround() != FE_TONEAREST || (budget && dissolved == budget->threshold_increment))
+            return {};
+        const auto coord = work.overlap->coordinate(r);
+        constexpr double eps = std::numeric_limits<double>::epsilon();
+        const double a = coord.local_to_physical_mass_kg(lo) * (1 - 512 * eps);
+        const double b = coord.local_to_physical_mass_kg(hi) * (1 + 512 * eps);
+        if (!(a > std::numeric_limits<double>::min() / eps && a < b && std::isfinite(b)))
+            return {};
+        const auto bounds = enclosed->enclose(a, b, spec.law_regime_tag);
+        if (!bounds)
+            return {};
+        const auto [k0, s0, e0] = bounds->low;
+        const auto [k1, s1, e1] = bounds->high;
+        if (!(nonnegative(k0) && nonnegative(k1) && k0 <= k1 && nonnegative(s0) && nonnegative(s1) && s0 <= s1 &&
+                nonnegative(e0) && nonnegative(e1) && e0 <= e1))
+            return {};
+
+        // The same sequence of nonnegative multiplications is monotone.
+        // Bound the error of the product, its FMA remainder and four
+        // compensated additions by an absolute budget on the input scale.
+        const double alpha0 = duration_per_volume * k0 * s0, alpha1 = duration_per_volume * k1 * s1;
+        const double v = law.liquid_volume_m3;
+        const double size = std::abs(available) + std::abs(dissolved) + v * e1;
+        const double pad = 128 * eps * size + 128 * std::numeric_limits<double>::min();
+        const double d0 = (available - v * e1) + dissolved - pad, d1 = (available - v * e0) + dissolved + pad;
+        if (!(nonnegative(alpha0) && nonnegative(alpha1) && std::isfinite(d0) && std::isfinite(d1)))
+            return {};
+        const double delta0 = (d0 < 0 ? alpha1 : alpha0) * d0;
+        const double delta1 = (d1 > 0 ? alpha1 : alpha0) * d1;
+        // Bound the last product and FMA, including a possible subnormal
+        // product. Less than a quarter of the minimum spacing proves identity.
+        const double tiny = std::numeric_limits<double>::min();
+        const double max_delta = std::max(std::abs(delta0), std::abs(delta1)) * molar_mass;
+        if (!std::isfinite(max_delta))
+            return {};
+        const bool identity = max_delta + tiny < (eps / 8) * a;
+        const double limit = 32 * eps / work.controls.integration_relative_tolerance;
+        const double margin = 8 * eps * (b + max_delta) + 8 * tiny;
+        if (!identity && !(delta0 * molar_mass > limit * b + margin || delta1 * molar_mass < -limit * b - margin))
+            return {};
+        const double L = std::fma(delta0, molar_mass, a) - margin;
+        const double U = std::fma(delta1, molar_mass, b) + margin;
+        const double low = r && schema.join_has_overlap(r - 1) ? specs[r - 1].upper_mass_kg : spec.lower_mass_kg;
+        const double high = schema.join_has_overlap(r) ? specs[r + 1].lower_mass_kg : spec.upper_mass_kg;
+        if (!(L > low && U < high && (r || L > 4 * lower)))
+            return {};
+        return Interior{low, high, identity};
+    }
+
+    std::span<const Measure> retention_parent(
+        FilmComponent& c, double lo, double hi, double dissolved, unsigned remaining, std::span<const Measure> legacy)
+    {
+        auto* stats = work.panel_stats;
+        const auto guard = interior(c, lo, hi, dissolved);
+        if (!guard)
+            return legacy;
+        auto key = rule_key(c, lo, hi, remaining, PositiveRulePolicy::KernelAdapted, false, false);
+        key.role = FilmRules::Role::AdaptedRetention;
+        auto& pool = rules.parents;
+        auto found = std::ranges::find(pool, key, &FilmRules::Parent::key);
+        if (found == pool.end())
+        {
+            auto rule = eqmom_source_detail::try_retention_rule(
+                {EqmomKernelKind::Beta, *c.component, lo, hi, 0, false, false}, work.overlap->coordinate(c.segment));
+            if (!rule)
+                return legacy;
+            // On first use establish the actual node budget independently.
+            // Shadow already owns a reference. Enabled mode must not touch
+            // the raw-panel history even when the candidate fails.
+            const auto count = mode == RetentionMode::Shadow
+                                   ? legacy.size()
+                                   : eqmom_source_detail::positive_rule(EqmomKernelKind::Beta, *c.component, lo, hi,
+                                         work.overlap->coordinate(c.segment))
+                                         .size();
+            if (rule->empty() || rule->size() > count)
+            {
+                if (stats)
+                {
+                    ++stats->retention_eligible;
+                    ++stats->retention_adapted_fallback;
+                }
+                return legacy;
+            }
+            if (pool.size() == 16)
+                pool.clear();
+            pool.push_back({key, std::move(*rule), count});
+            found = std::prev(pool.end());
+        }
+        const auto& candidate = found->nodes;
+        // Each decision contribution must be empty, for both directions.
+        // Shadow probes are private and cannot affect the authoritative map.
+        const auto clear = [&](std::span<const Measure> nodes)
+        {
+            for (const auto& n : nodes)
+            {
+                const auto p = freeze_probe({c.segment, c.index, n.mass_kg, n.local, 0., false});
+                const double m = endpoint(p, dissolved);
+                if (!(m > guard->low && m < guard->high && (c.segment || m > 4 * lower)))
+                    return false;
+                if (guard->identity ? m != p.mass
+                                    : std::abs(m - p.mass) <= 32 * std::numeric_limits<double>::epsilon() /
+                                                                  work.controls.integration_relative_tolerance * p.mass)
+                    return false;
+            }
+            return true;
+        };
+        const bool valid = clear(candidate);
+        const bool reference = mode != RetentionMode::Shadow || clear(legacy);
+        const auto count = mode == RetentionMode::Shadow ? legacy.size() : found->legacy_size;
+        if (stats)
+            ++stats->retention_eligible;
+        if (!valid || !reference || candidate.size() > count)
+        {
+            if (stats)
+            {
+                ++stats->retention_adapted_fallback;
+                if (mode == RetentionMode::Shadow && valid != reference)
+                    ++stats->retention_shadow_decision_flips;
+            }
+            return legacy;
+        }
+        if (stats)
+        {
+            ++stats->retention_adapted_used;
+            stats->retention_legacy_nodes += count;
+            stats->retention_adapted_nodes += candidate.size();
+        }
+        if (mode == RetentionMode::Shadow)
+            return legacy;
+        used_parent = true;
+        return candidate;
+    }
+
     std::span<const Measure> restricted_rule(FilmComponent& component, double lo, double hi, unsigned retries,
         PositiveRulePolicy policy, bool at_zero_lower = false, bool at_zero_upper = false,
         LegacyReason reason = LegacyReason::Count)
@@ -790,12 +975,7 @@ private:
         const auto coordinate = work.overlap ? work.overlap->coordinate(component.segment)
                                              : EqmomSegmentCoordinate{work.schema, component.segment};
         auto& raw = component.positive_rules;
-        const auto bits = [](double value) { return std::bit_cast<std::uint64_t>(value); };
-        // All arithmetic is binary64 on this lane, with the same worker FP controls.
-        const FilmRules::Key key{&work.schema, component.component, component.segment, bits(lo), bits(hi),
-            bits(component.positive_rules.support_lo), bits(component.positive_rules.support_hi),
-            bits(work.controls.integration_relative_tolerance), bits(work.controls.minimum_overlap_transfer_mass_kg),
-            work.controls.max_panel_refinements, retries, std::fegetround(), at_zero_lower, at_zero_upper, policy};
+        const auto key = rule_key(component, lo, hi, retries, policy, at_zero_lower, at_zero_upper);
         // Only a rule independent of the mutable raw-panel cache may
         // cross trials. Otherwise require the same solve and panel history.
         if (const auto found = std::ranges::find_if(rules.entries,
@@ -828,7 +1008,8 @@ private:
                     coordinate, at_zero_lower, at_zero_upper, policy, work.panel_stats, &tails, reason);
             else
                 transient_rule = eqmom_source_detail::cached_positive_rule(kind, *component.component, lo, hi,
-                    coordinate, component.positive_rules, policy, work.panel_stats, &tails, reason);
+                    coordinate, component.positive_rules, policy, work.panel_stats, &tails, reason,
+                    work.overlap && reason == LegacyReason::Count);
             // Omission, failed parents and recursively concatenated rules
             // never become certificates for this interval.
             if (revision == raw.revision && !transient_rule.empty() &&
@@ -920,7 +1101,7 @@ private:
                 at_upper = endpoint(probe(component, hi), dissolved) < middle / 4;
             }
         }
-        // Keep the occupancy/floor decision on the original certified parent.
+        // The default occupancy/floor comparator is the certified Legacy parent.
         // Its routed signature remains the comparator for the first two children.
         // When only the final comparison remains, use the reference rule
         // for both its parent and children. Sharp features and mapped zero
@@ -929,7 +1110,32 @@ private:
                                                                                          : work.routed_policy;
         if (!retention && policy == PositiveRulePolicy::Legacy && reason == LegacyReason::Count)
             reason = remaining <= 1 ? LegacyReason::FinalDepth : LegacyReason::Explicit;
-        const auto nodes = restricted_rule(component, lo, hi, remaining, policy, at_lower, at_upper, reason);
+        std::span<const Measure> nodes;
+        const auto standard = [&]
+        { return restricted_rule(component, lo, hi, remaining, policy, at_lower, at_upper, reason); };
+        if (retention && work.panel_stats)
+            ++work.panel_stats->retention_total;
+        if (retention && enclosed && remaining > 1 && !at_lower && !at_upper &&
+            work.routed_policy == PositiveRulePolicy::KernelAdapted)
+        {
+            if (mode == RetentionMode::Shadow)
+                nodes = standard();
+            try
+            {
+                nodes = retention_parent(component, lo, hi, dissolved, remaining, nodes);
+            }
+            catch (const std::exception&)
+            {
+                // No partial candidate escapes. Preserve the ordinary rejection path.
+            }
+            catch (const Failure&)
+            {
+            }
+            if (nodes.empty() && mode == RetentionMode::Enabled)
+                nodes = standard();
+        }
+        else
+            nodes = standard();
         if (auto* stats = work.panel_stats; stats && !nodes.empty())
         {
             if (!retention)
@@ -1079,6 +1285,8 @@ private:
         resolve_interior_breaks(component, fine, lo, hi, dissolved, breaks);
         if (!breaks.empty())
         {
+            if (used_parent)
+                throw RetryLegacy{};
             breaks.push_back(hi);
             for (const double end : breaks)
             {
@@ -1120,6 +1328,8 @@ private:
             }
             catch (const MissedBand& missed)
             {
+                if (used_parent)
+                    throw RetryLegacy{};
                 auto& decision = work.overlap->retention[missed.donor];
                 (missed.forward ? decision.forward : decision.backward) = false;
             }
@@ -1368,8 +1578,24 @@ bool solve_continuous_film(SourceWork& work, std::size_t species, double availab
 {
     if (work.overlap || budget)
     {
-        ContinuousFilm continuous(work, species, available, reuse, budget);
-        solved = continuous.solve(0., points, samples);
+        ContinuousFilm continuous(work, species, available, reuse, budget, retention_mode());
+        const auto original = budget ? *budget : BirthBudget{};
+        try
+        {
+            solved = continuous.solve(0., points, samples);
+        }
+        catch (...)
+        {
+            if (!continuous.used_parent)
+                throw;
+            // Restart from the original budget, with fresh partitions, raw
+            // caches and frozen decisions. Legacy owns failure precedence.
+            if (budget)
+                *budget = original;
+            work.overlap->retention.clear();
+            ContinuousFilm legacy(work, species, available, reuse, budget);
+            solved = legacy.solve(0., points, samples);
+        }
         return true;
     }
     const auto& schema = work.schema;

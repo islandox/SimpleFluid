@@ -80,6 +80,37 @@ enum class LegacyReason : std::uint8_t
     Count
 };
 
+// Exactly one terminal outcome per routed fallback. Intermediate attempts
+// (including failed lower orders) never contribute to these bins.
+enum class PanelFailure : std::uint8_t
+{
+    Split,
+    LeftShoulder,
+    Shoulder,
+    PeakClearance,
+    PeakNarrow,
+    Build,
+    Support,
+    Budget,
+    OrderSix,
+    ChildUnavailable,
+    ChildDisagreement,
+    Composite,
+    OrderEight,
+    FiveOrders,
+    CountMismatch,
+    Mass,
+    Positive,
+    Subnormal,
+    Exception,
+    Count
+};
+
+struct PanelCacheStatistics
+{
+    std::size_t lookups = 0, hits = 0, cold = 0, shift = 0, decisions = 0;
+};
+
 /** Caller-owned cumulative counters. Methods distinguish full support, endpoint, interior, peak,
  * mapped and infinite-tail work. Density work includes anchors, smooth remainders, deep-tail
  * derivatives and narrow target rules. Reference tails are distinct from whole-rule fallbacks.
@@ -100,6 +131,10 @@ struct PanelStatistics
     double max_relative_tilt = 0.;
     std::size_t rule_evictions = 0, stable_hits = 0, stable_evictions = 0, peak_entries = 0, peak_nodes = 0;
     std::size_t kg_failures = 0;
+    std::size_t retention_total = 0, retention_eligible = 0, retention_adapted_used = 0, retention_adapted_fallback = 0;
+    std::size_t retention_shadow_decision_flips = 0, retention_legacy_nodes = 0, retention_adapted_nodes = 0;
+    std::array<std::size_t, static_cast<std::size_t>(PanelFailure::Count)> terminal{};
+    PanelCacheStatistics retention_cache{}, routed_cache{}, other_cache{};
     // Actual routed reference integrations only, excluding cache hits and retention.
     std::array<std::size_t, static_cast<std::size_t>(LegacyReason::Count)> routed_legacy{};
 };
@@ -211,5 +246,5 @@ struct PositiveRuleCache
     const EqmomPrimaryComponent& component, double lo, double hi,
     const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, PositiveRuleCache& cache,
     PositiveRulePolicy policy = PositiveRulePolicy::Legacy, PanelStatistics* stats = nullptr,
-    EndpointTailCache* tails = nullptr, LegacyReason reason = LegacyReason::Count);
+    EndpointTailCache* tails = nullptr, LegacyReason reason = LegacyReason::Count, bool retention = false);
 } // namespace SimpleFluid::Reacting::eqmom_source_detail

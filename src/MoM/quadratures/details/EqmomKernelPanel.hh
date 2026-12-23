@@ -47,7 +47,12 @@ struct PanelPeak
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL double lifted_beta_weight(
     double a, double b, double x, double length, int shift);
 
-/** Film children use the tighter native predecessor certificate. The retention parent stays on Legacy. */
+// nullopt denotes an ineligible target. An empty vector denotes failed certification.
+// This query never consults a Legacy cache or falls through to reference integration.
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::optional<std::vector<MeasureNode>> try_retention_rule(
+    const PanelRequest&, const eqmom_coordinate_detail::EqmomSegmentCoordinate&);
+
+/** Film children use the tighter native predecessor certificate. Retention defaults to Legacy. */
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> routed_positive_rule(const PanelRequest& request,
     const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, PanelStatistics* stats = nullptr,
     EndpointTailCache* tails = nullptr);
@@ -56,6 +61,9 @@ struct PanelPeak
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::optional<PanelPeak> kernel_panel_peak(const PanelRequest& request);
 
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL PanelChoice choose_kernel_panel(const PanelRequest& request);
+
+/** One bounded retry for a routed miss. A finite cut requires both pieces. */
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL PanelChoice routed_rescue(const PanelRequest&);
 
 /** Build an uncertified candidate with extensive weights; clear output on failure. */
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL CandidateStatus build_kernel_panel(const PanelRequest& request,
