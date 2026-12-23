@@ -15,6 +15,7 @@
 #include "examples/ExampleRunner.hh"
 #include "geometry/unitTests/test_mesh_helpers.hh"
 #include "solvers/FluidSolver.hh"
+#include "solvers/IncompressibleIsothermalSolver.hh"
 #include "utils/testing_environment.hh"
 
 #include <Teuchos_CommHelpers.hpp>
@@ -674,6 +675,17 @@ TEST(FluidSolverMultiRankTest, ParallelOutputRejectsRankVaryingArguments)
             base.string() + ".vtu", output_options),
         std::invalid_argument);
 
+    SimpleFluid::IncompressibleIsothermalSolver<Pack> isothermal(mesh, {});
+    const auto common_filename = base.string() + ".vtu";
+    EXPECT_THROW(isothermal.write_parallel_solution_vtu(common_filename, output_options), std::invalid_argument);
+    // Only the isothermal writer ignores the free-surface field selection.
+    output_options = {};
+    output_options.include_free_surface_fields = rank == 0;
+    EXPECT_THROW(solver.write_parallel_solution_vtu(common_filename, output_options), std::invalid_argument);
+    EXPECT_NO_THROW(isothermal.write_parallel_solution_vtu(common_filename, output_options));
+    EXPECT_TRUE(std::filesystem::exists(
+        SimpleFluid::VTUWriter::rank_piece_filename(common_filename, rank, rank_count)));
+
     std::error_code cleanup_error;
     std::filesystem::remove(
         SimpleFluid::VTUWriter::rank_piece_filename(
@@ -681,7 +693,6 @@ TEST(FluidSolverMultiRankTest, ParallelOutputRejectsRankVaryingArguments)
         cleanup_error);
     EXPECT_FALSE(cleanup_error);
     cleanup_error.clear();
-    const auto common_filename = base.string() + ".vtu";
     std::filesystem::remove(
         SimpleFluid::VTUWriter::rank_piece_filename(
             common_filename, rank, rank_count),
