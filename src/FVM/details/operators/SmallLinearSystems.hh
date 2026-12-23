@@ -1,5 +1,5 @@
 /** @file SmallLinearSystems.hh
- * @brief Inline component access and small normal-system solves.
+ * @brief Inline component access and small normal-system assembly and solves.
  */
 #pragma once
 
@@ -35,6 +35,13 @@ inline real_t component_value(const MeshUtils::Vec3& vector, size_t index)
 {
     return vector.component(index);
 }
+
+/** @brief Add a direction's outer product to the upper triangle in place. */
+template<class Vector>
+inline void accumulate_normal_matrix(std::array<std::array<real_t, 3>, 3>& normal, const Vector& direction);
+
+/** @brief Copy the accumulated upper triangle to the lower triangle before solving. */
+inline void mirror_normal_matrix(std::array<std::array<real_t, 3>, 3>& normal);
 
 /**
  * @brief Solve a symmetric positive-semidefinite 3x3 system with a

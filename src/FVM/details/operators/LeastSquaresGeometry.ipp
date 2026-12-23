@@ -137,20 +137,11 @@ std::vector<LeastSquaresGradientStencil<MeshType>> least_squares_gradient_stenci
             visit_traverse_gradient_samples<MeshType, false>(traversal.cell_faces(cell_lid), cell.geometry(),
                 [&](const auto& sample)
                 {
-                    const auto& d = sample.direction;
                     samples.push_back(sample);
-
-                    normal[0][0] += d.x * d.x;
-                    normal[0][1] += d.x * d.y;
-                    normal[0][2] += d.x * d.z;
-                    normal[1][1] += d.y * d.y;
-                    normal[1][2] += d.y * d.z;
-                    normal[2][2] += d.z * d.z;
+                    accumulate_normal_matrix(normal, sample.direction);
                 });
 
-            normal[1][0] = normal[0][1];
-            normal[2][0] = normal[0][2];
-            normal[2][1] = normal[1][2];
+            mirror_normal_matrix(normal);
 
             std::unordered_map<local_ordinal_type, typename MeshType::Vec3> coefficients;
             coefficients.reserve(samples.size() + 1);
@@ -214,18 +205,10 @@ std::vector<BoundaryAwareGradientCellGeometry<MeshType>> boundary_aware_gradient
                             return;
                         boundary_samples.push_back(sample);
                     }
-                    const auto& direction = sample.direction;
-                    normal[0][0] += direction.x * direction.x;
-                    normal[0][1] += direction.x * direction.y;
-                    normal[0][2] += direction.x * direction.z;
-                    normal[1][1] += direction.y * direction.y;
-                    normal[1][2] += direction.y * direction.z;
-                    normal[2][2] += direction.z * direction.z;
+                    accumulate_normal_matrix(normal, sample.direction);
                 });
 
-            normal[1][0] = normal[0][1];
-            normal[2][0] = normal[0][2];
-            normal[2][1] = normal[1][2];
+            mirror_normal_matrix(normal);
             std::unordered_map<local_ordinal_type, vec_type> coefficients;
             auto& cell_geometry = geometry[static_cast<size_t>(cell_lid)];
             for (const auto& sample : interior_samples)

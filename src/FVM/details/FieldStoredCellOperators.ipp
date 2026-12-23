@@ -3,10 +3,35 @@
  */
 #pragma once
 
+#include "FVM/FieldViewAccess.hh"
 #include "geometry/MeshConcepts.hh"
 
 namespace SimpleFluid::FVM::detail
 {
+
+void add_stored_vector_gradient(auto& gradient, const auto& weight, const auto& delta)
+{
+    for (size_t component = 0; component < 3; ++component)
+        gradient[component] = gradient[component] + weight * delta.component(component);
+}
+
+template<TpetraTypePack Pack>
+void add_stored_vector_gradient_neighbor(
+    auto& gradient, const auto& weight, const auto& values, auto other_lid, const auto& value_p)
+{
+    const auto delta = vector_view_value<Pack>(values, other_lid) - value_p;
+    add_stored_vector_gradient(gradient, weight, delta);
+}
+
+void write_stored_vector_gradient(auto& output, auto cell_lid, const auto& gradient)
+{
+    for (size_t component = 0; component < 3; ++component)
+    {
+        output(cell_lid, component * 3 + 0) = gradient[component].x;
+        output(cell_lid, component * 3 + 1) = gradient[component].y;
+        output(cell_lid, component * 3 + 2) = gradient[component].z;
+    }
+}
 
 template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType, class BoundaryConditionProvider,
     class BoundaryValueProvider>
@@ -22,23 +47,9 @@ void stored_scalar_cell_gradient(const ScalarCellFieldStored<Pack, MeshType>& fi
     auto gradient_values = gradients.owned_write_view();
     for (size_t owned = 0; owned < stencils.size(); ++owned)
     {
-        // Difference form relative to the owning cell's value: interior
-        // entries skip their self term and unfolded Dirichlet-like boundary
-        // terms act on prescribed-value differences, so a constant field
-        // with matching boundary values reproduces a bit-exact zero.
         const auto cell_lid = static_cast<local_ordinal_type>(owned);
-        const auto value_p = local_values(cell_lid, 0);
-        auto gradient = stencils[owned].constant;
-        for (const auto& entry : stencils[owned].entries)
-        {
-            if (entry.cell_lid == cell_lid)
-                continue;
-            gradient = gradient + entry.coefficient * (local_values(entry.cell_lid, 0) - value_p);
-        }
-        for (const auto& term : stencils[owned].boundary_terms)
-        {
-            gradient = gradient + term.basis * (term.value - value_p);
-        }
+        const auto gradient =
+            apply_stored_scalar_gradient<typename MeshType::Vec3>(stencils[owned], local_values, cell_lid);
         gradient_values(cell_lid, 0) = gradient.x;
         gradient_values(cell_lid, 1) = gradient.y;
         gradient_values(cell_lid, 2) = gradient.z;
@@ -114,36 +125,21 @@ void stored_vector_cell_gradient(const VectorCellFieldStored<Pack, MeshType>& fi
         // Difference form relative to the owning cell's components; the
         // boundary terms share one basis and act per component.
         const auto cell_lid = static_cast<local_ordinal_type>(owned);
-        const vec_type value_p{
-            local_values(cell_lid, 0), local_values(cell_lid, 1), local_values(cell_lid, 2)};
+        const auto value_p = vector_view_value<Pack>(local_values, cell_lid);
         tensor_type gradient = stencils[owned].constants;
         for (const auto& entry : stencils[owned].entries)
         {
             if (entry.cell_lid == cell_lid)
                 continue;
-            const vec_type delta = vec_type{
-                local_values(entry.cell_lid, 0), local_values(entry.cell_lid, 1), local_values(entry.cell_lid, 2)} -
-                value_p;
-            for (size_t component = 0; component < 3; ++component)
-            {
-                gradient[component] = gradient[component] + entry.coefficient * delta.component(component);
-            }
+            add_stored_vector_gradient_neighbor<Pack>(gradient, entry.coefficient, local_values, entry.cell_lid, value_p);
         }
         for (const auto& term : stencils[owned].boundary_terms)
         {
             const vec_type delta = vec_type{
                 term.value[0] - value_p.x, term.value[1] - value_p.y, term.value[2] - value_p.z};
-            for (size_t component = 0; component < 3; ++component)
-            {
-                gradient[component] = gradient[component] + term.basis * delta.component(component);
-            }
+            add_stored_vector_gradient(gradient, term.basis, delta);
         }
-        for (size_t component = 0; component < 3; ++component)
-        {
-            gradient_values(cell_lid, component * 3 + 0) = gradient[component].x;
-            gradient_values(cell_lid, component * 3 + 1) = gradient[component].y;
-            gradient_values(cell_lid, component * 3 + 2) = gradient[component].z;
-        }
+        write_stored_vector_gradient(gradient_values, cell_lid, gradient);
     }
 }
 
@@ -152,7 +148,6 @@ void stored_cached_vector_cell_gradient(const VectorCellFieldStored<Pack, MeshTy
     BoundaryValueProvider boundary_value, TensorCellFieldStored<Pack, MeshType>& gradients, const Cache& cache)
 {
     using local_ordinal_type = typename Pack::local_ordinal_type;
-    using vec_type = vec3<typename Pack::scalar_type>;
     using tensor_type = typename TensorCellFieldStored<Pack, MeshType>::value_type;
 
     require_same_stored_mesh(field, gradients, "cell_gradient");
@@ -163,33 +158,18 @@ void stored_cached_vector_cell_gradient(const VectorCellFieldStored<Pack, MeshTy
     visit_cached_gradient_rows<true>(cache,
         [&](local_ordinal_type cell_lid, const auto& geometry)
         {
-            const auto value_p =
-                vec_type{owned_values(cell_lid, 0), owned_values(cell_lid, 1), owned_values(cell_lid, 2)};
+            const auto value_p = vector_view_value<Pack>(owned_values, cell_lid);
             tensor_type gradient{};
             for (const auto& sample : geometry.interior_samples)
             {
-                const auto delta = vec_type{local_values(sample.other_lid, 0), local_values(sample.other_lid, 1),
-                                       local_values(sample.other_lid, 2)} -
-                                   value_p;
-                for (size_t component = 0; component < 3; ++component)
-                {
-                    gradient[component] = gradient[component] + sample.weight * delta.component(component);
-                }
+                add_stored_vector_gradient_neighbor<Pack>(gradient, sample.weight, local_values, sample.other_lid, value_p);
             }
             for (const auto& sample : geometry.boundary_samples)
             {
                 const auto delta = boundary_value(sample.location.batch_id, sample.location.in_batch_id) - value_p;
-                for (size_t component = 0; component < 3; ++component)
-                {
-                    gradient[component] = gradient[component] + sample.weight * delta.component(component);
-                }
+                add_stored_vector_gradient(gradient, sample.weight, delta);
             }
-            for (size_t component = 0; component < 3; ++component)
-            {
-                gradient_values(cell_lid, component * 3 + 0) = gradient[component].x;
-                gradient_values(cell_lid, component * 3 + 1) = gradient[component].y;
-                gradient_values(cell_lid, component * 3 + 2) = gradient[component].z;
-            }
+            write_stored_vector_gradient(gradient_values, cell_lid, gradient);
         });
 }
 
