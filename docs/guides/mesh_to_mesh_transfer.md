@@ -72,13 +72,17 @@ providers are rejected, even if they report a hexahedron or prism cell type.
 
 For XY/Z cells, overlap is the polygon/annular-sector intersection area times
 the axial overlap. Swept R–Z cells use the separate construction below.
-Sector spans are split into wedges no wider than pi, clipped by straight radial
-half-planes, and integrated against the circular arcs analytically in extended
-precision. Curved boundaries are not replaced by polygons or bounding boxes.
-Only signed empty-intersection cancellation within an explicit floating-point
-roundoff bound is set to zero; native cell volumes and uncovered-inventory
-reports are never rescaled. Composite node coordinates include current affine
-Z motion; geometry IDs remain independent of field-map reordering.
+For partial turns, the algorithm clips the polygon to radial wedges no wider
+than pi. It integrates circular arcs analytically with compensated binary64
+arithmetic. On each edge, the same circle roots define the cuts and the span
+inside each open disk. A nonpositive discriminant gives an empty span, including
+at tangency. The inner span lies within the outer span, so the two chord
+contributions cancel there.
+
+Only negative cancellation within the explicit floating-point roundoff bound
+is set to zero. Native cell volumes and uncovered-inventory reports are never
+rescaled. Composite node coordinates include current affine Z motion.
+Geometry IDs remain independent of field-map reordering.
 
 Polygonal and circular vessel boundaries generally enclose different domains.
 Use `AllowPartial` and inspect the uncovered inventories, or supply genuinely

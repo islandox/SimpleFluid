@@ -38,7 +38,8 @@ inline double dot(PolygonPoint a, PolygonPoint b)
 // small cells far from the origin. This is geometry, never a volume correction.
 inline double polygon_area(std::span<const PolygonPoint> polygon)
 {
-    if (polygon.size() < 3) return 0;
+    if (polygon.size() < 3)
+        return 0;
     Sum twice;
     for (size_t i = 1; i + 1 < polygon.size(); ++i)
     {
@@ -52,24 +53,29 @@ inline double polygon_area(std::span<const PolygonPoint> polygon)
 
 inline bool convex_polygon(std::span<const PolygonPoint> polygon)
 {
-    if (polygon.size() < 3 || !(polygon_area(polygon) > 0)) return false;
+    if (polygon.size() < 3 || !(polygon_area(polygon) > 0))
+        return false;
     // Every other point must lie on the interior side of every directed edge.
     // Checking all points also rejects self-intersecting positive-area loops.
     for (size_t i = 0; i < polygon.size(); ++i)
     {
         for (size_t j = 0; j < i; ++j)
-            if (polygon[i] == polygon[j]) return false;
+            if (polygon[i] == polygon[j])
+                return false;
         const auto a = polygon[i], b = polygon[(i + 1) % polygon.size()];
         const PolygonPoint edge{b[0] - a[0], b[1] - a[1]};
-        if (!(dot(edge, edge) > 0)) return false;
+        if (!(dot(edge, edge) > 0))
+            return false;
         for (size_t j = 0; j < polygon.size(); ++j)
         {
             // The edge's endpoints are on its supporting line by construction.
             // Fused multiply-subtract can round cross(edge, edge) below zero.
-            if (j == i || j == (i + 1) % polygon.size()) continue;
+            if (j == i || j == (i + 1) % polygon.size())
+                continue;
             const auto vertex = polygon[j];
             const PolygonPoint displacement{vertex[0] - a[0], vertex[1] - a[1]};
-            if (cross(edge, displacement) < 0) return false;
+            if (cross(edge, displacement) < 0)
+                return false;
         }
     }
     return true;
@@ -95,14 +101,15 @@ inline std::array<double, 2> polygon_radial_bounds(std::span<const PolygonPoint>
     if (contains_origin)
         lower = 0.;
     return {std::max(0.0, std::nextafter(lower, -std::numeric_limits<double>::infinity())),
-            std::nextafter(upper, std::numeric_limits<double>::infinity())};
+        std::nextafter(upper, std::numeric_limits<double>::infinity())};
 }
 
 // Intersect a convex polygon with the half-plane cross(ray,p)*side >= 0.
 inline std::vector<PolygonPoint> clip_ray(std::span<const PolygonPoint> polygon, PolygonPoint ray, double side)
 {
     std::vector<PolygonPoint> result;
-    if (polygon.empty()) return result;
+    if (polygon.empty())
+        return result;
     result.reserve(polygon.size() + 1);
     auto a = polygon.back();
     auto da = side * cross(ray, a);
@@ -117,7 +124,8 @@ inline std::vector<PolygonPoint> clip_ray(std::span<const PolygonPoint> polygon,
             const double along = std::lerp(dot(ray, a), dot(ray, b), fraction);
             result.push_back({along * ray[0], along * ray[1]});
         }
-        if (db >= 0) result.push_back(b);
+        if (db >= 0)
+            result.push_back(b);
         a = b;
         da = db;
     }
@@ -135,45 +143,79 @@ inline void annular_edge_area(
     if (!(aa > 0))
         return;
     const double ab = dot(a, delta), edge_cross = cross(a, b);
-    std::array<double, 6> cuts{0., 1.};
-    size_t count = 2;
-    const auto append_roots = [&](double radius)
+    struct Interval
     {
-        if (radius == 0.)
-            return;
-        const double rr = radius * radius;
-        Sum discriminant;
-        binary64::append_product(discriminant, aa, rr);
-        binary64::append_product(discriminant, -edge_cross, edge_cross);
-        if (discriminant.value() <= 0.)
-            return;
-        const double root = std::sqrt(discriminant.value());
-        const double q = -ab - std::copysign(root, ab);
-        const double norm_a = std::hypot(a[0], a[1]);
-        const double c = (norm_a - radius) * (norm_a + radius);
-        for (const double t : {q / aa, q == 0. ? -ab / aa : c / q})
-            if (t > 0. && t < 1.)
-                cuts[count++] = t;
+        double lo, hi;
     };
-    append_roots(inner);
-    append_roots(outer);
-    std::sort(cuts.begin(), cuts.begin() + count);
-    const double annulus = (outer - inner) * (outer + inner);
-    for (size_t i = 1; i < count; ++i)
+    // If the perpendicular foot lies on the edge, translate [0,1] so
+    // that the foot is zero. Even two roots that would round to the
+    // same t then retain their separation and their distinct arc angles.
+    const double bd = dot(b, delta);
+    const bool centered = ab <= 0. && bd >= 0.;
+    const Interval segment = centered ? Interval{ab / aa, bd / aa} : Interval{0., 1.};
+    // On a monotone segment measure from the nearer endpoint. Keep
+    // edge_cross in the original orientation for the signed integral.
+    if (bd < 0.)
+        std::swap(a, b);
+    const auto point = [&](double t) -> PolygonPoint
     {
-        const double t0 = cuts[i - 1], t1 = cuts[i], width = t1 - t0;
-        if (!(width > 0))
-            continue;
-        const double middle = std::midpoint(t0, t1);
-        const PolygonPoint m{std::lerp(a[0], b[0], middle), std::lerp(a[1], b[1], middle)};
-        const double radius = std::hypot(m[0], m[1]);
-        if (radius < inner)
-            continue;
-        const PolygonPoint p{std::lerp(a[0], b[0], t0), std::lerp(a[1], b[1], t0)};
-        const PolygonPoint q{std::lerp(a[0], b[0], t1), std::lerp(a[1], b[1], t1)};
+        if (t == segment.lo)
+            return a;
+        if (t == segment.hi)
+            return b;
+        if (!centered)
+            return {std::lerp(a[0], b[0], t), std::lerp(a[1], b[1], t)};
+        const double scale = edge_cross / aa;
+        return {std::fma(t, delta[0], scale * delta[1]), std::fma(t, delta[1], -scale * delta[0])};
+    };
+    // The open disk occupies exactly the span between the two roots.
+    // Intersect the inner span with the outer one so even rounded roots
+    // stay nested. Empty spans sit at the start and introduce no cut.
+    const auto disk_interval = [&](double radius, Interval bounds) -> Interval
+    {
+        const Interval empty{bounds.lo, bounds.lo};
+        if (radius == 0. || bounds.lo == bounds.hi)
+            return empty;
+        // The discriminant is fourth order in length. Scale both
+        // products together when their range exceeds that of the areas.
+        const double rr = radius * radius;
+        int exponent = 0;
+        if (!std::isnormal(aa * rr) || !std::isfinite(edge_cross * edge_cross))
+            std::frexp(std::max({aa, rr, std::abs(edge_cross)}), &exponent);
+        Sum discriminant;
+        binary64::append_scaled_product(discriminant, aa, rr, -2 * exponent);
+        binary64::append_scaled_product(discriminant, -edge_cross, edge_cross, -2 * exponent);
+        if (discriminant.value() <= 0.)
+            return empty;
+        const double root = std::scalbn(std::sqrt(discriminant.value()), exponent);
+        if (centered)
+        {
+            const double half_width = root / aa;
+            return {std::max(bounds.lo, -half_width), std::min(bounds.hi, half_width)};
+        }
+        // The negative root lies behind the nearer endpoint. Only
+        // the other root can cut the segment.
+        const double q = (bd < 0. ? bd : -ab) - root;
+        // Recover the other root without subtracting nearly equal terms
+        // or rounding a near-boundary endpoint's norm to the radius.
+        Sum c;
+        binary64::append_product(c, a[0], a[0]);
+        binary64::append_product(c, a[1], a[1]);
+        binary64::append_product(c, -radius, radius);
+        return {bounds.lo, std::clamp(c.value() / q, bounds.lo, bounds.hi)};
+    };
+    const auto outer_disk = disk_interval(outer, segment);
+    const auto inner_disk = disk_interval(inner, outer_disk);
+    const double annulus = (outer - inner) * (outer + inner);
+    const auto add_interval = [&](double t0, double t1, bool common_arc)
+    {
+        if (!(t1 > t0))
+            return;
+        const double width = t0 == segment.lo && t1 == segment.hi ? 1. : t1 - t0;
+        const auto p = point(t0), q = point(t1);
         const double chord = width * edge_cross;
         const double angle = std::atan2(chord, dot(p, q));
-        if (radius >= outer)
+        if (common_arc)
         {
             binary64::append_product(area, .5 * annulus, angle);
             uncertain_magnitude += .5 * annulus * std::abs(angle);
@@ -184,14 +226,20 @@ inline void annular_edge_area(
             binary64::append_product(area, -.5 * inner * inner, angle);
             uncertain_magnitude += .5 * (std::abs(chord) + inner * inner * std::abs(angle));
         }
-    }
+    };
+    // Outside both disks the arcs share an angle. Inside both disks
+    // the identical chords cancel. No midpoint side test is needed.
+    add_interval(segment.lo, outer_disk.lo, true);
+    add_interval(outer_disk.lo, inner_disk.lo, false);
+    add_interval(inner_disk.hi, outer_disk.hi, false);
+    add_interval(outer_disk.hi, segment.hi, true);
 }
 
-inline double polygon_sector_area(std::span<const PolygonPoint> polygon,
-                                  double inner, double outer,
-                                  double angle, double width)
+inline double polygon_sector_area(
+    std::span<const PolygonPoint> polygon, double inner, double outer, double angle, double width)
 {
-    if (!(outer > inner) || !(width > 0)) return 0;
+    if (!(outer > inner) || !(width > 0))
+        return 0;
     Sum result, magnitude;
     const auto add_polygon = [&](std::span<const PolygonPoint> clipped)
     {
