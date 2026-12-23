@@ -258,6 +258,65 @@ TEST(LiquidMassInventoryMultiRankTest, CellwiseAdvanceCollectivelyRejectsDiverge
     EXPECT_DOUBLE_EQ(inventory.totalMass(), 4000.0);
 }
 
+TEST(LiquidMassInventoryMultiRankTest, EmptyRankLinearOptionsRejectCollectivelyAndPreserveLivePreview)
+{
+    using Inventory = SimpleFluid::LiquidMassInventory<Pack>;
+    auto geometry = std::make_shared<SimpleFluid::Meshes::OrthogonalCartesian3D>(
+        SimpleFluid::Vec3D<SimpleFluid::ArrReal>{{{0., 1.}, {0., 1.}, {0., 1.}}});
+    Mesh::DistributionOptions distribution;
+    distribution.allow_empty_partitions = true;
+    auto mesh = std::make_shared<Mesh>(std::move(geometry), distribution);
+    const auto comm = mesh->owned_cell_map()->getComm();
+    ASSERT_EQ(comm->getSize(), 2);
+    const bool empty = mesh->num_owned_cells() == 0;
+    ASSERT_EQ(global_sum(*comm, empty), 1.);
+
+    SimpleFluid::LiquidMassInventoryOptions options;
+    options.mode = SimpleFluid::LiquidVolumeMode::CellMassInventory;
+    Inventory inventory(mesh, options);
+    inventory.initialize(1., [](Pack::local_ordinal_type) { return 1000.; });
+    Inventory::face_flux_field_type flux(mesh, 0., "liquidMassFlux");
+    Inventory::field_type evaporation(mesh, 4., "evaporationMassRate");
+    const auto retained = inventory.previewCellwiseAdvance(.5, flux, &evaporation);
+    const auto reject = [&](const char* control, auto change)
+    {
+        SCOPED_TRACE(control);
+        SimpleFluid::LinearSolverOptions linear;
+        if (empty)
+            change(linear);
+        EXPECT_THROW(static_cast<void>(inventory.previewCellwiseAdvance(.5, flux, nullptr, nullptr, linear)),
+            std::invalid_argument);
+        EXPECT_DOUBLE_EQ(inventory.totalMass(), 1000.);
+        const auto& trial = inventory.trialCellMassInventory(retained);
+        if (!empty)
+        {
+            EXPECT_DOUBLE_EQ(inventory.cellMassInventory().value(0), 1000.);
+            EXPECT_NEAR(trial.value(0), 998., 1.e-10);
+        }
+    };
+    reject("negative batch width", [](auto& linear) { linear.max_batch_width = -1; });
+    reject("nonfinite tolerance",
+        [](auto& linear) { linear.absolute_tolerance = std::numeric_limits<double>::quiet_NaN(); });
+    reject("unknown policy",
+        [](auto& linear) { linear.multi_rhs_policy = static_cast<SimpleFluid::MultiRhsExecutionPolicy>(-1); });
+    reject("incompatible policy and width",
+        [](auto& linear)
+        {
+            linear.multi_rhs_policy = SimpleFluid::MultiRhsExecutionPolicy::BatchedKrylov;
+            linear.max_batch_width = 1;
+        });
+    reject("different absolute tolerance", [](auto& linear) { linear.absolute_tolerance = 1.e-10; });
+    reject("different batch width", [](auto& linear) { linear.max_batch_width = 2; });
+    reject("different policy",
+        [](auto& linear) { linear.multi_rhs_policy = SimpleFluid::MultiRhsExecutionPolicy::ColumnSerial; });
+
+    inventory.commitPhaseChange(retained);
+    EXPECT_NEAR(inventory.totalMass(), 998., 1.e-10);
+    const auto replay = inventory.previewCellwiseAdvance(.5, flux, &evaporation);
+    inventory.commitPhaseChange(replay);
+    EXPECT_NEAR(inventory.totalMass(), 996., 1.e-10);
+}
+
 TEST(LiquidMassInventoryMultiRankTest, DensityChangeCollectivelyInvalidatesCellwisePreview)
 {
     using NativeMesh = SimpleFluid::MeshHandle<Pack>;

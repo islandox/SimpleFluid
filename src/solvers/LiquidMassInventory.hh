@@ -156,6 +156,9 @@ public:
      * reference control volume and kg/(m^3 s), respectively. Physical
      * boundary flux is deliberately unsupported until an inlet composition
      * contract exists; all boundary face fluxes must therefore be zero.
+     * All ranks, including empty owners, must supply valid and identical
+     * linear solver options. Rejection of these controls leaves an earlier
+     * live preview usable.
      * Accepted state is unchanged until commitPhaseChange() receives the
      * returned nonce-bearing token.
      */
