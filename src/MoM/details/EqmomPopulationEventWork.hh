@@ -124,6 +124,11 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL ClosureView
 // Only final positive rules are shared. Raw adaptive decisions stay solve-local.
 struct SIMPLEFLUID_EQUATIONS_LOCAL FilmRules
 {
+    enum class Role
+    {
+        Standard,
+        AdaptedRetention
+    };
     struct Key
     {
         const EqmomPopulationSchema* schema;
@@ -134,7 +139,8 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL FilmRules
         int rounding;
         bool mapped_lower, mapped_upper;
         eqmom_source_detail::PositiveRulePolicy policy;
-        unsigned rule_version = 2;
+        unsigned rule_version = 3;
+        Role role = Role::Standard;
 
         bool operator==(const Key&) const = default;
     };
@@ -146,6 +152,14 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL FilmRules
     };
     static constexpr std::size_t max_entries = 96, max_nodes = 4096;
     std::vector<Entry> entries;
+    // Separate, bounded pool. Speculation must not evict or promote standard entries.
+    struct Parent
+    {
+        Key key;
+        std::vector<Measure> nodes;
+        std::size_t legacy_size;
+    };
+    std::vector<Parent> parents;
     std::size_t nodes = 0, hits = 0, solves = 0;
     // Reserve at most a quarter of each budget for immutable restrictions
     // with demonstrated reuse. The remaining entries rotate as cuts move.

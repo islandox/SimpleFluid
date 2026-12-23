@@ -83,6 +83,10 @@ TEST(EqmomTrace, DetachedCountersFoldOnceWithPerJobHighWaterMarks)
 {
     const Flag flag("SIMPLEFLUID_EQMOM_PANEL_TRACE");
     std::array<Panel::PanelStatistics, 2> jobs{};
+    jobs[0].terminal[static_cast<std::size_t>(Panel::PanelFailure::FiveOrders)] = 2;
+    jobs[1].terminal[static_cast<std::size_t>(Panel::PanelFailure::FiveOrders)] = 1;
+    jobs[0].retention_cache = {2, 1, 1, 0, 0};
+    jobs[1].retention_cache = {2, 0, 0, 1, 1};
     jobs[0].cache_hits = 3;
     jobs[1].cache_hits = 4;
     jobs[0].peak_nodes = 8;
@@ -91,6 +95,11 @@ TEST(EqmomTrace, DetachedCountersFoldOnceWithPerJobHighWaterMarks)
     jobs[1].orders[4] = 2;
     jobs[0].routed_legacy[9] = 2;
     jobs[1].routed_legacy[9] = 3;
+    jobs[0].retention_total = 8;
+    jobs[1].retention_total = 7;
+    jobs[1].retention_eligible = 3;
+    jobs[1].retention_adapted_used = 2;
+    jobs[1].retention_adapted_fallback = 1;
     jobs[0].retention_nodes = 16;
     jobs[1].routed_nodes = 8;
     const auto emit = [&]
@@ -106,8 +115,10 @@ TEST(EqmomTrace, DetachedCountersFoldOnceWithPerJobHighWaterMarks)
     ASSERT_EQ(setenv(flag.name, "1", 1), 0);
     const auto message = emit();
     EXPECT_NE(message.find("EQMOM_PANEL rank=1 time=0.25 dt=0.125 detached=1"), std::string::npos);
-    for (const auto field : {"cache_hits=7 ", "peak_nodes=8 ", "retention_nodes=16 ", "routed_nodes=8 ",
-             "orders_4_5_6_8_16=3,0,0,0,0 ", "routed_legacy=0,0,0,0,0,0,0,0,0,5 "})
+    for (const auto field : {"retention_total=15 retention_eligible=3 retention_adapted_used=2 "
+                             "retention_adapted_fallback=1 retention_shadow_decision_flips=0 ",
+             "matching=3,0,0,0 ", "retention_cache=4,1,1,1,1 ", "cache_hits=7 ", "peak_nodes=8 ", "retention_nodes=16 ",
+             "routed_nodes=8 ", "orders_4_5_6_8_16=3,0,0,0,0 ", "routed_legacy=0,0,0,0,0,0,0,0,0,5 "})
         EXPECT_NE(message.find(field), std::string::npos) << field;
     EXPECT_EQ(std::count(message.begin(), message.end(), '\n'), 1);
 }

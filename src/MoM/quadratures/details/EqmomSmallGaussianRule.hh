@@ -224,7 +224,7 @@ SIMPLEFLUID_EQUATIONS_LOCAL inline constexpr SmallRule laguerre_6{
 {
     using namespace small_gaussian_detail;
     output.size = 0;
-    if (!valid_order(order) || !(p > 0 && std::isfinite(p)))
+    if ((!valid_order(order) && order != 8) || !(p > 0 && std::isfinite(p)))
         return false;
 
     auto diagonal = std::span{scratch.diagonal}.first(order);
