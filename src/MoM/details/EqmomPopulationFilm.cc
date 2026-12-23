@@ -371,7 +371,7 @@ FilmAllocations allocate_film_routes(SourceWork& work, const FilmInputs& inputs,
                 route->for_each_segment(
                     [&](std::size_t target, const auto& branch)
                     {
-                        const auto y = work.overlap->coordinate(target).physical_mass_kg_to_local(finish);
+                        const auto y = local.receiver.coordinate(work.overlap->coordinate(target), finish);
                         branch.for_each(
                             [&](double weight)
                             {

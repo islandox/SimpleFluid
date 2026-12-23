@@ -498,12 +498,16 @@ void SourceWork::reserve_original_material(double scaled_mass)
 
 void SourceWork::retain(std::size_t segment, double local, double count)
 {
-    add_atom(schema, endpoint, segment, local, count);
+    const auto coordinate = overlap ? overlap->coordinate(segment) : EqmomSegmentCoordinate{schema, segment};
+    add_atom(coordinate, std::span{endpoint}.subspan(schema.moment_offset(segment), schema.moment_width(segment)),
+        local, count);
 }
 
 void SourceWork::debit(std::size_t segment, double local, double count)
 {
-    add_atom(schema, consumed, segment, local, count);
+    const auto coordinate = overlap ? overlap->coordinate(segment) : EqmomSegmentCoordinate{schema, segment};
+    add_atom(coordinate, std::span{consumed}.subspan(schema.moment_offset(segment), schema.moment_width(segment)),
+        local, count);
 }
 
 void SourceWork::produce(std::size_t segment, double local, double count)

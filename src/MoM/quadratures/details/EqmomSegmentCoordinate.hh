@@ -3,6 +3,7 @@
 #include "MoM/EqmomPopulationSchema.hh"
 #include "utils/details/Binary64Arithmetic.hh"
 
+#include <cfenv>
 #include <numeric>
 #include <optional>
 
@@ -16,7 +17,7 @@ using binary64::Sum;
 inline int mass_unit_exponent(const EqmomPopulationSchema& schema)
 {
     int exponent;
-    const double mantissa = std::frexp(schema.mass_scale_kg(), &exponent);
+    const double mantissa = dyadic_fraction(schema.mass_scale_kg(), &exponent);
     return mantissa == 0.5 ? exponent - 1 : exponent;
 }
 
@@ -27,14 +28,14 @@ SIMPLEFLUID_EQUATIONS_LOCAL void species_moles(
 inline void append_native_mass_product(Sum& sum, double a, double b, int unit_exponent, bool check_term_range = true)
 {
     int a_exp, b_exp;
-    const double a_mantissa = std::frexp(a, &a_exp), b_mantissa = std::frexp(b, &b_exp);
+    const double a_mantissa = dyadic_fraction(a, &a_exp), b_mantissa = dyadic_fraction(b, &b_exp);
     const int exponent = a_exp + b_exp - unit_exponent;
     const double product = a_mantissa * b_mantissa;
-    const double leading = std::scalbn(product, exponent);
+    const double leading = dyadic_scale(product, exponent);
     if (!std::isfinite(leading) || (check_term_range && leading == 0 && a != 0 && b != 0))
         throw std::invalid_argument("Unrepresentable EQMOM mass product.");
     sum += leading;
-    sum += std::scalbn(std::fma(a_mantissa, b_mantissa, -product), exponent);
+    sum += dyadic_scale(std::fma(a_mantissa, b_mantissa, -product), exponent);
 }
 
 inline void append_species_mass(Sum& sum, const EqmomPopulationSchema& schema, std::span<const double> moles,
@@ -60,7 +61,7 @@ struct ScaledMass
 {
     struct Factor
     {
-        explicit Factor(double value) { fraction = std::frexp(value, &exponent); }
+        explicit Factor(double value) { fraction = dyadic_fraction(value, &exponent); }
 
         double fraction;
         int exponent = 0;
@@ -76,13 +77,56 @@ struct ScaledMass
         return result;
     }
 
-    [[nodiscard]] ScaledMass times(Factor factor) const
+    // Preserve both Neumaier components. Under round-to-nearest a
+    // normal product dominates its FMA residual. The trailing product
+    // still needs a separately rounded multiply and a magnitude test.
+    [[gnu::always_inline]] void multiply_by(Factor factor, bool nearest)
     {
         if (factor.fraction == 0 || mantissa.value() == 0)
-            return {};
+        {
+            *this = {};
+            return;
+        }
+        exponent += factor.exponent;
+        if (!nearest) [[unlikely]]
+        {
+            binary64::multiply(mantissa, factor.fraction);
+            return;
+        }
+        const auto [high, correction] = mantissa.components();
+        const double p = high * factor.fraction;
+        if (!std::isnormal(p))
+            return;
+        const double residual = std::fma(high, factor.fraction, -p);
+        const double next = p + residual;
+        const double low = 0. + ((p - next) + residual);
+        // Keep the multiply separate from all three compensated additions,
+        // even when the compiler contracts across statements.
+#if defined(__GNUC__) && !defined(__clang__) && __GNUC__ >= 10
+        const double tail = __builtin_assoc_barrier(correction * factor.fraction);
+#else
+        const volatile double rounded = correction * factor.fraction;
+        const double tail = rounded;
+#endif
+        const double total = next + tail;
+        const double error = std::abs(next) >= std::abs(tail) ? (next - total) + tail : (tail - total) + next;
+        mantissa = Sum::from_components(total, low + error);
+    }
+
+    [[nodiscard, gnu::always_inline]] ScaledMass times(Factor factor) const
+    {
         auto result = *this;
-        binary64::multiply(result.mantissa, factor.fraction);
-        result.exponent += factor.exponent;
+        result.multiply_by(factor, std::fegetround() == FE_TONEAREST);
+        return result;
+    }
+
+    [[nodiscard]] static ScaledMass positive_product(double kg, double weight)
+    {
+        if (!(kg > 0 && weight > 0 && std::isfinite(kg) && std::isfinite(weight)) || std::fegetround() != FE_TONEAREST)
+            return product({kg, weight});
+        const Factor first(kg);
+        ScaledMass result{Sum::from_components(first.fraction, 0.), first.exponent};
+        result.multiply_by(Factor(weight), true);
         return result;
     }
 
@@ -91,10 +135,10 @@ struct ScaledMass
     void append_to(Sum& sum, int units) const
     {
         for (const double part : mantissa.components())
-            sum += std::scalbn(part, exponent - units);
+            sum += dyadic_scale(part, exponent - units);
     }
 
-    [[nodiscard]] double in_units(int units) const { return std::scalbn(mantissa.value(), exponent - units); }
+    [[nodiscard]] double in_units(int units) const { return dyadic_scale(mantissa.value(), exponent - units); }
 };
 
 // Reuse the bracketed root only for the original kg abscissa. Delay its
@@ -161,9 +205,14 @@ public:
         // Expand the increment ax [3b² + ax (3b + ax)] about the exact
         // lower endpoint. Each power combines its exponent with the coefficient.
         const ScaledMass::Factor factor(local);
-        const auto linear = coefficient(1).times(factor);
-        const auto quadratic = coefficient(2).times(factor).times(factor);
-        const auto cubic_term = coefficient(3).times(factor).times(factor).times(factor);
+        const bool nearest = std::fegetround() == FE_TONEAREST;
+        auto linear = coefficient(1), quadratic = coefficient(2), cubic_term = coefficient(3);
+        linear.multiply_by(factor, nearest);
+        quadratic.multiply_by(factor, nearest);
+        quadratic.multiply_by(factor, nearest);
+        cubic_term.multiply_by(factor, nearest);
+        cubic_term.multiply_by(factor, nearest);
+        cubic_term.multiply_by(factor, nearest);
         const auto lower = d_constants ? d_constants->lower : ScaledMass::product({d_spec.lower_mass_kg});
         const std::array terms{lower, linear, quadratic, cubic_term};
         const double mass = sum_mass_kg(terms);
@@ -265,8 +314,15 @@ public:
                 return {count, count, count};
             // Combine powers with the count before rounding, even if x^3 underflows.
             const ScaledMass::Factor stock(count), factor(local);
-            const auto quadratic = coefficient(2).times(stock).times(factor).times(factor);
-            const auto cubic_term = coefficient(3).times(stock).times(factor).times(factor).times(factor);
+            const bool nearest = std::fegetround() == FE_TONEAREST;
+            auto quadratic = coefficient(2), cubic_term = coefficient(3);
+            quadratic.multiply_by(stock, nearest);
+            quadratic.multiply_by(factor, nearest);
+            quadratic.multiply_by(factor, nearest);
+            cubic_term.multiply_by(stock, nearest);
+            cubic_term.multiply_by(factor, nearest);
+            cubic_term.multiply_by(factor, nearest);
+            cubic_term.multiply_by(factor, nearest);
             packet[2] = curvature_ratio(quadratic, cubic_term);
         }
         else
@@ -405,13 +461,13 @@ private:
         // An intermediate rounding exactly halfway between two subnormal
         // stocks still needs the sign of the quotient's trailing part.
         constexpr int quantum = std::numeric_limits<double>::min_exponent - std::numeric_limits<double>::digits;
-        const double result = std::scalbn(rounded, shift);
+        const double result = dyadic_scale(rounded, shift);
         if (std::abs(result) <= std::numeric_limits<double>::min() && rounded != 0)
         {
-            const double units = std::scalbn(rounded, shift - quantum);
+            const double units = dyadic_scale(rounded, shift - quantum);
             const double tail = (ratio - rounded) + correction;
             if (std::abs(units - std::trunc(units)) == .5 && tail != 0)
-                return std::scalbn(tail < 0 ? std::floor(units) : std::ceil(units), quantum);
+                return dyadic_scale(tail < 0 ? std::floor(units) : std::ceil(units), quantum);
         }
         return result;
     }
@@ -439,7 +495,7 @@ private:
         Sum sum;
         for (const auto& term : terms)
             term.append_to(sum, units);
-        return std::scalbn(sum.value(), units);
+        return dyadic_scale(sum.value(), units);
     }
 
     [[nodiscard]] ScaledMass coefficient(std::size_t order) const

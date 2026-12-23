@@ -183,6 +183,15 @@ TEST(EqmomFilmRuleReuseTest, DisplacementCachesOnlyCertifiedCoordinatesForTheSam
         EXPECT_EQ(
             overlap.crossing_mass_kg(0, geometry.start, geometry.finish), overlap.crossing_mass_kg(0, before, kg));
         const auto donor = before < kg ? 0u : 1u;
+        const auto cached = geometry.certified_receiver();
+        const EqmomMassAbscissa same(kg), changed(before);
+        for (auto r : {0u, 1u})
+        {
+            const auto mapping = overlap.coordinate(r), different = other.coordinate(r);
+            EXPECT_EQ(cached.coordinate(mapping, same), mapping.physical_mass_kg_to_local(same));
+            EXPECT_EQ(cached.coordinate(mapping, changed), mapping.physical_mass_kg_to_local(changed));
+            EXPECT_EQ(cached.coordinate(different, same), different.physical_mass_kg_to_local(same));
+        }
         for (const auto count : {1., 0x1p-1024})
         {
             FilmTransfer fresh, reused;
