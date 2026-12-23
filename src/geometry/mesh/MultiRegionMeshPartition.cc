@@ -18,6 +18,25 @@ using Vec3 = MeshUtils::Vec3;
 // Internal MPI wire format: one executable, little-endian scalar representation.
 // No pointers, size_t container objects, or borrowed storage are transmitted.
 constexpr uint64_t partition_magic = 0x5346524547490002ULL;
+enum class RegionTag : uint32_t
+{
+    Cartesian = 0,
+    NativeCartesian = 1,
+    NativeSemiStructured = 2,
+    NativeUnstructured = 3,
+    NativeCylindrical = 4,
+    Extruded = 5,
+    SweptRZ = 6,
+    DistributedExplicit = 7
+};
+
+enum class InterfaceTag : uint32_t
+{
+    StructuredPatch = 0,
+    ExplicitConforming = 1,
+    Nonconforming = 2
+};
+
 struct Writer
 {
     ::SimpleFluid::detail::PacketWriter pack;
@@ -173,9 +192,33 @@ DistributedExplicitRegion read_explicit(Reader& r, std::string name, RegionLayou
     return {std::move(name), provider, provider};
 }
 template<class Region>
-void write_region(Writer& w, const Region& region, uint32_t tag, const std::set<ID>& visible)
+constexpr RegionTag region_tag()
 {
-    w.value(tag); w.string(region.name()); write_layout(w, region.layout());
+    if constexpr (std::same_as<Region, CartesianRegion>)
+        return RegionTag::Cartesian;
+    else if constexpr (std::same_as<Region, NativeIsoRegion<OrthogonalCartesian3D>>)
+        return RegionTag::NativeCartesian;
+    else if constexpr (std::same_as<Region, NativeIsoRegion<SemiStructuredXY_Z>>)
+        return RegionTag::NativeSemiStructured;
+    else if constexpr (std::same_as<Region, NativeIsoRegion<UnstructuredMesh>>)
+        return RegionTag::NativeUnstructured;
+    else if constexpr (std::same_as<Region, NativeIsoRegion<OrthogonalCylindrial3D>>)
+        return RegionTag::NativeCylindrical;
+    else if constexpr (std::same_as<Region, ExtrudedRegion>)
+        return RegionTag::Extruded;
+    else if constexpr (std::same_as<Region, SweptRZRegion>)
+        return RegionTag::SweptRZ;
+    else
+    {
+        static_assert(std::same_as<Region, DistributedExplicitRegion>);
+        return RegionTag::DistributedExplicit;
+    }
+}
+
+template<class Region>
+void write_region(Writer& w, const Region& region, const std::set<ID>& visible)
+{
+    w.value(region_tag<Region>()); w.string(region.name()); write_layout(w, region.layout());
     const auto& t = region.topology(); const auto& g = region.geometry();
     if constexpr (std::same_as<Region, NativeIsoRegion<UnstructuredMesh>>
                   || std::same_as<Region, DistributedExplicitRegion>)
@@ -238,7 +281,7 @@ struct TopologyCache
 
 MultiRegionMesh::Region read_region(Reader& r, TopologyCache* cache = nullptr)
 {
-    const auto tag = r.value<uint32_t>(); auto name = r.string(); const auto layout = read_layout(r);
+    const auto tag = r.value<RegionTag>(); auto name = r.string(); const auto layout = read_layout(r);
     const auto checked = [&layout](MultiRegionMesh::Region result)
     {
         const auto actual = std::visit([](const auto& region) { return region.layout(); }, result);
@@ -247,16 +290,19 @@ MultiRegionMesh::Region read_region(Reader& r, TopologyCache* cache = nullptr)
             throw std::invalid_argument("Reconstructed partition region differs from its declared layout.");
         return result;
     };
-    if (tag == 3 || tag == 7) return checked(read_explicit(r, std::move(name), layout));
-    if (tag == 0 || tag == 1 || tag == 4)
+    if (tag == RegionTag::NativeUnstructured || tag == RegionTag::DistributedExplicit)
+        return checked(read_explicit(r, std::move(name), layout));
+    if (tag == RegionTag::Cartesian || tag == RegionTag::NativeCartesian || tag == RegionTag::NativeCylindrical)
     {
         Vec3D<ArrReal> edges;
         for (auto& axis : edges) axis = r.array<real_t>();
         OrthoMeshTopo::BoundaryNames names;
         for (auto& n : names) n = r.string();
-        if (tag == 1) return checked(native_region(std::move(name), std::make_shared<OrthogonalCartesian3D>(edges,
-            Vec3D<bool>{layout.periodic[0], layout.periodic[1], layout.periodic[2]})));
-        if (tag == 4) return checked(native_region(std::move(name), std::make_shared<OrthogonalCylindrial3D>(edges)));
+        if (tag == RegionTag::NativeCartesian)
+            return checked(native_region(std::move(name), std::make_shared<OrthogonalCartesian3D>(edges,
+                Vec3D<bool>{layout.periodic[0], layout.periodic[1], layout.periodic[2]})));
+        if (tag == RegionTag::NativeCylindrical)
+            return checked(native_region(std::move(name), std::make_shared<OrthogonalCylindrial3D>(edges)));
         for (size_t axis = 0; axis < 3; ++axis)
             if (!layout.extents[axis] || layout.extents[axis] >= std::numeric_limits<unsigned>::max()
                 || edges[axis].size() != layout.extents[axis] + 1 || layout.periodic[axis])
@@ -278,7 +324,8 @@ MultiRegionMesh::Region read_region(Reader& r, TopologyCache* cache = nullptr)
         }
         return checked(CartesianRegion(std::move(name), std::move(topology), std::make_shared<const RectilinearGeometry>(std::move(edges))));
     }
-    if (tag != 2 && tag != 5 && tag != 6) throw std::invalid_argument("Unknown partition region provider tag.");
+    if (tag != RegionTag::NativeSemiStructured && tag != RegionTag::Extruded && tag != RegionTag::SweptRZ)
+        throw std::invalid_argument("Unknown partition region provider tag.");
     auto base = r.vec3_array(); auto layers = r.array<real_t>();
     if (base.empty() || base.size() > std::numeric_limits<unsigned>::max() || layers.size() < 2
         || layers.size() > std::numeric_limits<unsigned>::max())
@@ -296,7 +343,7 @@ MultiRegionMesh::Region read_region(Reader& r, TopologyCache* cache = nullptr)
             throw std::invalid_argument("Invalid or repeated extruded partition boundary alias.");
         if (source != target) aliases.emplace(std::move(source), std::move(target));
     }
-    if (tag == 2)
+    if (tag == RegionTag::NativeSemiStructured)
     {
         if (!aliases.empty()) throw std::invalid_argument("Native extrusion cannot carry boundary aliases.");
         return checked(native_region(std::move(name), std::make_shared<SemiStructuredXY_Z>(base, loops, layers, boundaries)));
@@ -321,7 +368,7 @@ MultiRegionMesh::Region read_region(Reader& r, TopologyCache* cache = nullptr)
         topology = std::make_shared<const ExtrudedTopology>(base.size(), loops, layers.size() - 1, boundaries, std::move(aliases));
         if (cache) cache->extruded.emplace(std::move(key.pack.bytes), topology);
     }
-    if (tag == 5) return checked(ExtrudedRegion(std::move(name), topology,
+    if (tag == RegionTag::Extruded) return checked(ExtrudedRegion(std::move(name), topology,
         std::make_shared<const ExtrudedGeometry>(topology, std::move(base), std::move(layers))));
     return checked(SweptRZRegion(std::move(name), topology,
         std::make_shared<const SweptRZGeometry>(topology, std::move(base), std::move(layers))));
@@ -346,12 +393,12 @@ StructuredPatch read_patch(Reader& r)
 }
 void write_interface(Writer& w, const MultiRegionMesh::Interface& interface)
 {
-    w.value(uint32_t(interface.index()));
     std::visit([&](const auto& v)
     {
         using T = std::remove_cvref_t<decltype(v)>;
         if constexpr (std::same_as<T, StructuredPatchInterface>)
         {
+            w.value(InterfaceTag::StructuredPatch);
             write_patch(w, v.first); write_patch(w, v.second);
             for (auto entry : v.permutation) w.value(entry);
             for (auto b : v.reversed) w.boolean(b);
@@ -360,12 +407,15 @@ void write_interface(Writer& w, const MultiRegionMesh::Interface& interface)
         }
         else if constexpr (std::same_as<T, ExplicitConformingInterface>)
         {
+            w.value(InterfaceTag::ExplicitConforming);
             w.value(v.first_region); w.value(v.second_region); w.value(v.first_boundary); w.value(v.second_boundary);
             w.value(uint64_t(v.faces.size()));
             for (auto [a,b] : v.faces) { w.value(a); w.value(b); }
         }
         else
         {
+            static_assert(std::same_as<T, NonconformingInterface>);
+            w.value(InterfaceTag::Nonconforming);
             w.value(v.coarse_region); w.value(v.fine_region); w.value(v.coarse_boundary); w.value(v.fine_boundary);
             w.value(uint64_t(v.faces.size()));
             for (const auto& f : v.faces) { w.value(f.coarse_face); w.array(f.fine_faces); }
@@ -374,8 +424,8 @@ void write_interface(Writer& w, const MultiRegionMesh::Interface& interface)
 }
 MultiRegionMesh::Interface read_interface(Reader& r)
 {
-    const auto tag = r.value<uint32_t>();
-    if (tag == 0)
+    const auto tag = r.value<InterfaceTag>();
+    if (tag == InterfaceTag::StructuredPatch)
     {
         StructuredPatchInterface s;
         s.first = read_patch(r); s.second = read_patch(r);
@@ -385,7 +435,7 @@ MultiRegionMesh::Interface read_interface(Reader& r)
         s.validate_mapping();
         return s;
     }
-    if (tag == 1)
+    if (tag == InterfaceTag::ExplicitConforming)
     {
         ExplicitConformingInterface e;
         e.first_region = r.value<size_t>(); e.second_region = r.value<size_t>();
@@ -394,7 +444,7 @@ MultiRegionMesh::Interface read_interface(Reader& r)
         for (auto& [a,b] : e.faces) { a = r.value<ID>(); b = r.value<ID>(); }
         return e;
     }
-    if (tag != 2) throw std::invalid_argument("Unknown partition interface tag.");
+    if (tag != InterfaceTag::Nonconforming) throw std::invalid_argument("Unknown partition interface tag.");
     NonconformingInterface n;
     n.coarse_region = r.value<size_t>(); n.fine_region = r.value<size_t>();
     n.coarse_boundary = r.value<int>(); n.fine_boundary = r.value<int>();
@@ -427,7 +477,7 @@ std::vector<char> MultiRegionMesh::serialize_partition(std::span<const ID> visib
     Writer w;
     w.value(partition_magic); w.value(uint64_t(d_regions.size()));
     for (size_t i = 0; i < d_regions.size(); ++i)
-        std::visit([&](const auto& region) { write_region(w, region, d_regions[i].index(), selected[i]); }, d_regions[i]);
+        std::visit([&](const auto& region) { write_region(w, region, selected[i]); }, d_regions[i]);
     w.value(uint64_t(d_interfaces.size()));
     for (const auto& interface : d_interfaces) write_interface(w, interface);
     w.value(d_tolerance.absolute_length); w.value(d_tolerance.relative);
@@ -671,7 +721,7 @@ std::shared_ptr<MultiRegionMesh> MultiRegionMesh::merge_partitions(
             // Reconstruct ownership-independent descriptors so the merged
             // source retains no providers or borrowed data from input shards.
             Writer writer;
-            std::visit([&](const auto& r) { write_region(writer, r, reference.d_regions[region].index(), {}); },
+            std::visit([&](const auto& r) { write_region(writer, r, {}); },
                        reference.d_regions[region]);
             Reader reader{writer.pack.bytes};
             regions.push_back(read_region(reader, &topology_cache));

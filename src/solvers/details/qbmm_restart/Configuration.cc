@@ -372,7 +372,7 @@ std::uint64_t restart_schema_fingerprint(
     return hash.value;
 }
 
-std::uint64_t restart_model_code(const Solver::Options& options)
+RestartModel restart_model_code(const Solver::Options& options)
 {
     const auto& model = options.qbmm_model;
     check(model.transport.mode == FVM::AssemblyMode::Transient &&
@@ -388,12 +388,13 @@ std::uint64_t restart_model_code(const Solver::Options& options)
     switch (model.velocity)
     {
         case QbmmModelOptions::Velocity::SharedCarrier:
-            return uses_qbmm_linear_transport(model) ? 3 : 0;
+            return uses_qbmm_linear_transport(model) ? RestartModel::LinearSharedCarrier
+                                                     : RestartModel::ImplicitSharedCarrier;
         case QbmmModelOptions::Velocity::SuppliedPhaseSlip:
-            return uses_qbmm_linear_transport(model) ? 4 : 1;
+            return uses_qbmm_linear_transport(model) ? RestartModel::LinearPhaseSlip : RestartModel::ImplicitPhaseSlip;
         case QbmmModelOptions::Velocity::NodeDependentSlip:
             check(uses_qbmm_kinetic_transport(model), "QBMM restart node slip requires the kinetic integrator.");
-            return 2;
+            return RestartModel::KineticNodeSlip;
         default:
             throw std::invalid_argument("QBMM restart has an unsupported velocity model.");
     }
@@ -622,8 +623,8 @@ std::uint64_t restart_fixed_controller_binding(
 
 void validate_legacy_restart_model(const Solver::Options& options)
 {
-    check(
-        !options.qbmm_model.bulk_gas_conversion && !options.qbmm_model.capillarity && restart_model_code(options) == 0,
+    check(!options.qbmm_model.bulk_gas_conversion && !options.qbmm_model.capillarity &&
+              restart_model_code(options) == RestartModel::ImplicitSharedCarrier,
         "QBMM restart versions 1-4 require the zero-slip shared-carrier model.");
     for (const auto& family : options.qbmm_families)
         check(!family || family->closure_versions().laws.empty(),
@@ -632,7 +633,7 @@ void validate_legacy_restart_model(const Solver::Options& options)
 
 void require_uniform_restart_configuration(const Solver::Mesh& mesh, const Solver::Options& options,
     std::span<const std::shared_ptr<const MixtureThermodynamics>> eos, const Solver::State& state,
-    std::optional<std::uint64_t> controller, std::uint64_t model, bool legacy_default_only)
+    std::optional<std::uint64_t> controller, RestartModel model, bool legacy_default_only)
 {
     RestartHash hash;
     collective_detail::collective_local_validation(mesh, "QBMM restart fingerprint preparation",
@@ -640,7 +641,7 @@ void require_uniform_restart_configuration(const Solver::Mesh& mesh, const Solve
         {
             hash.word(restart_schema_fingerprint(options, eos));
             hash.word(eos.front()->catalog().fingerprint());
-            hash.word(model);
+            hash.word(static_cast<std::uint64_t>(model));
             if (uses_qbmm_kinetic_transport(options.qbmm_model))
                 hash.word(restart_kinetic_policy_fingerprint(options));
             if (uses_qbmm_linear_transport(options.qbmm_model))

@@ -1166,7 +1166,7 @@ void stage_traces(const Flow::Options& options, const Flow::State& accepted, con
                 const auto& trace = limited.block;
                 if (limited.returned)
                 {
-                    traces(face.face, first + columns.marker()) = TraceColumns::returned_marker;
+                    traces(face.face, first + columns.marker()) = packet_marker_value(LinearPacketMarker::Returned);
                     continue;
                 }
                 for (size_t q = 0; q < columns.block; ++q)
@@ -1185,7 +1185,7 @@ void stage_traces(const Flow::Options& options, const Flow::State& accepted, con
                     traces(face.face, first + columns.density()) = point.density;
                     traces(face.face, first + columns.caloric()) = point.caloric_specific;
                 }
-                traces(face.face, first + columns.marker()) = 1.;
+                traces(face.face, first + columns.marker()) = packet_marker_value(LinearPacketMarker::Sent);
                 traces(face.face, first + columns.volume()) = stencil.volume;
                 for (size_t axis = 0; axis < dimensions; ++axis)
                     traces(face.face, first + columns.carrier() + axis) = donor.velocity.component(axis);

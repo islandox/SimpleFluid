@@ -86,6 +86,7 @@ private:
     SIMPLEFLUID_LOCAL static size_t lookup(const Boxes& boxes, Coordinates p) noexcept;
     SIMPLEFLUID_LOCAL static Coordinates select(const Boxes& boxes, size_t local);
     SIMPLEFLUID_LOCAL void add_wrapped(Boxes& boxes, Box box, Coordinates shape) const;
-    SIMPLEFLUID_LOCAL Coordinates shape(unsigned kind, unsigned orientation = 0) const noexcept;
+    enum class EntityKind { Cell, Face, Node };
+    SIMPLEFLUID_LOCAL Coordinates shape(EntityKind kind, unsigned orientation = 0) const noexcept;
 };
 } // namespace SimpleFluid::Meshes

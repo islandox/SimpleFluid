@@ -4,6 +4,7 @@
 #pragma once
 
 #include "equations/CollectiveValidation.hh"
+#include "solvers/details/LowMachLinearPacketMarker.hh"
 #include "solvers/details/LowMachQbmmLinearTransport.hh"
 
 #include <algorithm>
@@ -102,7 +103,6 @@ public:
 
 struct SIMPLEFLUID_SOLVERS_LOCAL TraceColumns
 {
-    static constexpr double returned_marker = -1.;
     size_t block;
     bool supplied_slip;
     size_t density() const { return block; }

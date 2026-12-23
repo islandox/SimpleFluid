@@ -19,6 +19,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 #include <numeric>
 #include <span>
@@ -103,10 +104,18 @@ enum class FaceType : uint8_t
 
 using Vec3 = vec3<real_t>;
 
+/** @brief VTK unstructured-grid cell type identifiers. */
+enum class VtkCellType : std::uint8_t
+{
+    Hexahedron = 12,
+    Wedge = 13,
+    Polyhedron = 42,
+    BezierHexahedron = 79,
+    BezierWedge = 80
+};
+
 /**
  * @brief Map a mesh cell type to its VTU cell type identifier.
- *
- * VTU convention: 12 = hexahedron, 13 = wedge/triangular prism.
  *
  * @param type Mesh cell type.
  * @return VTU cell type code.
@@ -117,11 +126,11 @@ inline int vtu_cell_type_code(CellType type)
     switch (type)
     {
         case CellType::HEXAHEDRON:
-            return 12;
+            return static_cast<int>(VtkCellType::Hexahedron);
         case CellType::TRIPRISM:
-            return 13;
+            return static_cast<int>(VtkCellType::Wedge);
         case CellType::POLYHEDRON:
-            return 42;
+            return static_cast<int>(VtkCellType::Polyhedron);
         default:
             break;
     }

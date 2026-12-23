@@ -160,7 +160,7 @@ void agree_shared_entities(const std::vector<Bytes>& incoming, OwnerRanks& direc
 {
     std::map<std::vector<ID>, Bytes> face_records;
     std::map<std::vector<ID>, std::set<ID>> face_incidence;
-    std::map<std::pair<std::uint8_t, ID>, ID> ordinal_records;
+    std::map<std::pair<SharedEntityRecord, ID>, ID> ordinal_records;
     std::unordered_map<ID, std::vector<ID>> face_keys;
     std::unordered_map<ID, Bytes> node_records;
     for (const auto& bytes : incoming)
@@ -168,8 +168,8 @@ void agree_shared_entities(const std::vector<Bytes>& incoming, OwnerRanks& direc
         Reader reader{bytes};
         while (!reader.done())
         {
-            const auto kind = reader.scalar<std::uint8_t>();
-            if (kind == 0 || kind == 2)
+            const auto kind = reader.scalar<SharedEntityRecord>();
+            if (kind == SharedEntityRecord::FaceIncidence || kind == SharedEntityRecord::FaceIdentity)
             {
                 const auto face = reader.face();
                 auto key = face.node_ids;
@@ -178,7 +178,7 @@ void agree_shared_entities(const std::vector<Bytes>& incoming, OwnerRanks& direc
                 canonical.algebraic_id = algebraic(face.id, face.algebraic_id);
                 Writer writer;
                 writer.face(canonical);
-                if (kind == 0)
+                if (kind == SharedEntityRecord::FaceIncidence)
                 {
                     face_incidence[key].insert(reader.scalar<ID>());
                     const auto [it, inserted] = face_records.emplace(key, writer.bytes);
@@ -192,14 +192,15 @@ void agree_shared_entities(const std::vector<Bytes>& incoming, OwnerRanks& direc
                         throw std::invalid_argument("Source face ID reused for different topology.");
                 }
             }
-            else if (kind >= 3 && kind <= 5)
+            else if (kind == SharedEntityRecord::CellOrdinal || kind == SharedEntityRecord::FaceOrdinal ||
+                     kind == SharedEntityRecord::NodeOrdinal)
             {
                 const auto ordinal = reader.scalar<ID>(), source_id = reader.scalar<ID>();
                 const auto [it, inserted] = ordinal_records.emplace(std::make_pair(kind, ordinal), source_id);
                 if (!inserted && it->second != source_id)
                     throw std::invalid_argument("Native algebraic ordinal reused for distinct source entities.");
             }
-            else if (kind == 1)
+            else if (kind == SharedEntityRecord::Node)
             {
                 const auto node = reader.node();
                 const int owner = reader.scalar<std::int32_t>();

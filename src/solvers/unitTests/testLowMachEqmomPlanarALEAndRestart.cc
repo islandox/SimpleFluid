@@ -26,6 +26,7 @@
 #include <string>
 #include <string_view>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace SimpleFluid::Reacting
@@ -1314,10 +1315,20 @@ TEST(LowMachEqmomPlanarALEAndRestartTest, MixedKineticCapAndInteriorShareOneNear
     testing::Test::RecordProperty("max_mixed_near_cfl_relative_error", metric.str());
 }
 
+std::uint64_t word_at(std::span<const std::byte> bytes, std::size_t offset)
+{
+    std::uint64_t word = 0;
+    for (std::size_t k = 0; k < 8; ++k)
+        word |= std::to_integer<std::uint64_t>(bytes[offset + k]) << (8 * k);
+    return word;
+}
+
 TEST(LowMachEqmomPlanarALEAndRestartTest, FixedV13RestartsAllTransportSchemesAndContinues)
 {
-    for (const auto scheme :
-        {Scheme::NativeImplicit, Scheme::KineticEuler, Scheme::RealizableLinearSSPRK2, Scheme::TvdMc})
+    // Fixed v13 wire tags include capillarity for every case and supplied drift for implicit transport.
+    constexpr std::array cases{std::pair{Scheme::NativeImplicit, 0x18u}, std::pair{Scheme::KineticEuler, 0x09u},
+        std::pair{Scheme::RealizableLinearSSPRK2, 0x0au}, std::pair{Scheme::TvdMc, 0x0bu}};
+    for (const auto& [scheme, expected_tag] : cases)
     {
         SCOPED_TRACE(static_cast<unsigned>(scheme));
         Fixture live({0., 1., 2.}, true, true);
@@ -1332,6 +1343,8 @@ TEST(LowMachEqmomPlanarALEAndRestartTest, FixedV13RestartsAllTransportSchemesAnd
         live.flux(2., 2., .125);
         live.state = advance_eqmom_fixed(live.carrier, live.state, dt, opts).state;
         const auto bytes = serialize_eqmom_restart(*live.mesh, live.state, format);
+        ASSERT_GE(bytes.size(), 24u);
+        EXPECT_EQ(word_at(bytes, 16), expected_tag);
         Fixture restored({0., 1., 2.}, true);
         restored.state.step = 47;
         restored.flux(2., 2., .125);
@@ -1434,14 +1447,6 @@ void set_word(std::vector<std::byte>& bytes, std::size_t offset, std::uint64_t w
 {
     for (std::size_t k = 0; k < 8; ++k)
         bytes.at(offset + k) = static_cast<std::byte>((word >> (8 * k)) & 255);
-}
-
-std::uint64_t word_at(std::span<const std::byte> bytes, std::size_t offset)
-{
-    std::uint64_t word = 0;
-    for (std::size_t k = 0; k < 8; ++k)
-        word |= std::to_integer<std::uint64_t>(bytes[offset + k]) << (8 * k);
-    return word;
 }
 
 void refresh_checksum(std::vector<std::byte>& bytes)
@@ -2808,6 +2813,8 @@ TEST(LowMachEqmomPlanarALEAndRestartTest, V13ChecksummedTamperingFailsCollective
     const auto stamp = geometry_stamp(*dest.mesh, stationary);
     ASSERT_GE(bytes.size(), 40u);
     EXPECT_EQ(word_at(bytes, 8), 13u);
+    // Independent v13 wire contract for planar implicit transport with capillarity.
+    EXPECT_EQ(word_at(bytes, 16), 0x0cu);
     const auto schema_bytes = live.state.binding.schema->canonical_bytes();
     constexpr std::size_t schema_offset = 32, segment_width = 36;
     ASSERT_EQ(word_at(bytes, 24), schema_bytes.size());
@@ -2819,6 +2826,7 @@ TEST(LowMachEqmomPlanarALEAndRestartTest, V13ChecksummedTamperingFailsCollective
     ASSERT_GE(bytes.size(), schema_end + 32);
     const auto config_length = word_at(bytes, schema_end);
     ASSERT_LE(config_length, bytes.size() - schema_end - 32);
+    EXPECT_EQ(word_at(bytes, schema_end + 8), 0x0cu);
     const std::size_t partition_digest = schema_end + 8 + static_cast<std::size_t>(config_length);
     const std::size_t geometry_digest = partition_digest + 8;
     const auto& comm = *dest.mesh->owned_cell_map()->getComm();

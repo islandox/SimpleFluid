@@ -26,11 +26,25 @@
 namespace SimpleFluid::FVM::detail
 {
 
+enum class TransportFaceCategory : unsigned
+{
+    InteriorOwner,
+    InteriorNeighbor,
+    BoundaryOwner,
+    BoundaryNeighbor,
+    OtherOwner,
+    OtherNeighbor
+};
+
 /** Geometry-independent runs retain the original row/incidence and boundary-slot order. */
 template<SimpleFluid::MeshType MeshType> struct TransportAssemblyBatches
 {
     using local_ordinal_type = typename MeshType::local_ordinal_type;
-    struct Run { size_t begin{}, end{}; unsigned category{}; };
+    struct Run
+    {
+        size_t begin{}, end{};
+        TransportFaceCategory category{};
+    };
     struct BoundaryEntry { local_ordinal_type face_lid{}, owner{}; size_t in_batch_id{}; };
     struct BoundaryBatch { int id{}; std::vector<BoundaryEntry> faces; };
     std::vector<size_t> row_offsets;
@@ -96,8 +110,11 @@ std::shared_ptr<const TransportAssemblyBatches<MeshType>> make_transport_assembl
         for (size_t index = first; index < geometry.face_offsets[cell + 1]; ++index)
         {
             const auto& face = geometry.faces[index];
-            const unsigned category = (face.interior ? 0U : (face.boundary ? 2U : 4U))
-                                      + (face.owned_orientation ? 0U : 1U);
+            using Category = TransportFaceCategory;
+            const auto category =
+                face.interior   ? (face.owned_orientation ? Category::InteriorOwner : Category::InteriorNeighbor)
+                : face.boundary ? (face.owned_orientation ? Category::BoundaryOwner : Category::BoundaryNeighbor)
+                                : (face.owned_orientation ? Category::OtherOwner : Category::OtherNeighbor);
             if (index != first && result->runs.back().category == category)
                 result->runs.back().end = index + 1;
             else result->runs.push_back({index, index + 1, category});
@@ -289,13 +306,26 @@ void visit_transport_face_runs(const TransportAssemblyGeometry<MeshType>& geomet
         const auto& run = batches.runs[index];
         switch (run.category)
         {
-        case 0: visit.template operator()<true, false, true>(run); break;
-        case 1: visit.template operator()<true, false, false>(run); break;
-        case 2: visit.template operator()<false, true, true>(run); break;
-        case 3: visit.template operator()<false, true, false>(run); break;
-        case 4: visit.template operator()<false, false, true>(run); break;
-        case 5: visit.template operator()<false, false, false>(run); break;
-        default: throw std::logic_error("Invalid transport face batch category.");
+            case TransportFaceCategory::InteriorOwner:
+                visit.template operator()<true, false, true>(run);
+                break;
+            case TransportFaceCategory::InteriorNeighbor:
+                visit.template operator()<true, false, false>(run);
+                break;
+            case TransportFaceCategory::BoundaryOwner:
+                visit.template operator()<false, true, true>(run);
+                break;
+            case TransportFaceCategory::BoundaryNeighbor:
+                visit.template operator()<false, true, false>(run);
+                break;
+            case TransportFaceCategory::OtherOwner:
+                visit.template operator()<false, false, true>(run);
+                break;
+            case TransportFaceCategory::OtherNeighbor:
+                visit.template operator()<false, false, false>(run);
+                break;
+            default:
+                throw std::logic_error("Invalid transport face batch category.");
         }
     }
 }

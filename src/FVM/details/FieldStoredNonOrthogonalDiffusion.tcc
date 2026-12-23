@@ -36,7 +36,7 @@ StoredDiffusionWeights<typename Pack::scalar_type> validate_stored_diffusion_sel
     const ScalarCellFieldStored<Pack, MeshType>* correction_field, std::string_view context)
 {
     using scalar_type = typename Pack::scalar_type;
-    const int field_state = correction_field == nullptr ? 0 : correction_field->mesh_ptr().get() == &mesh ? 1 : 2;
+    const auto field_state = transport_field_selection(mesh, correction_field);
     const auto selection = non_orthogonal_selection_state(treatment, field_state);
     const auto state = reduce_transport_validation_state(
         mesh, std::array<int, 5>{!std::isfinite(diffusivity) || diffusivity < scalar_type{} ? 1 : 0, selection[0],
@@ -148,8 +148,7 @@ DiffusionSystem<Pack> stored_implicit_diffusion_system(const MeshType& mesh, typ
     using local_ordinal_type = typename Pack::local_ordinal_type;
 
     const int correction_active = implicit_weight > scalar_type{} ? 1 : 0;
-    const int field_state =
-        partition_correction_field == nullptr ? 0 : (partition_correction_field->mesh_ptr().get() == &mesh ? 1 : 2);
+    const auto field_state = std::to_underlying(transport_field_selection(mesh, partition_correction_field));
     const int invalid_weight =
         !std::isfinite(implicit_weight) || implicit_weight < scalar_type{} || implicit_weight > scalar_type{1};
     const auto state = reduce_transport_validation_state(mesh,
@@ -173,12 +172,12 @@ DiffusionSystem<Pack> stored_implicit_diffusion_system(const MeshType& mesh, typ
     {
         throw std::invalid_argument("Ranks must supply a consistent partition correction field.");
     }
-    if (state[4] == 2)
+    if (static_cast<TransportFieldSelection>(state[4]) == TransportFieldSelection::Invalid)
     {
         throw std::invalid_argument("implicit_non_orthogonal_diffusion_system requires its "
                                     "partition correction field on the target mesh.");
     }
-    if (state[2] != 0 && state[4] == 0)
+    if (state[2] != 0 && static_cast<TransportFieldSelection>(state[4]) == TransportFieldSelection::Absent)
     {
         int local_partition_face = 0;
         for (size_t owned = 0; owned < mesh.num_owned_cells() && local_partition_face == 0; ++owned)

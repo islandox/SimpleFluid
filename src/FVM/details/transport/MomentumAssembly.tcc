@@ -99,16 +99,7 @@ SIMPLEFLUID_LOCAL StoredNonOrthogonalWeights<typename Pack::scalar_type> validat
             invalid_viscosity = invalid_viscosity || !std::isfinite(viscosity) || viscosity < scalar_type{};
         }
     }
-    int interpolation_state = 2;
-    switch (coefficient_interpolation)
-    {
-        case FaceCoefficientInterpolation::Harmonic:
-            interpolation_state = 0;
-            break;
-        case FaceCoefficientInterpolation::Linear:
-            interpolation_state = 1;
-            break;
-    }
+    const auto interpolation_state = std::to_underlying(face_coefficient_interpolation_vote(coefficient_interpolation));
     const auto validation_state = reduce_transport_validation_state(
         mesh, std::array<int, 7>{incompatible_fields,
                   !std::isfinite(time_step) || time_step <= scalar_type{} || !std::isfinite(reference_density) ||
@@ -141,7 +132,9 @@ SIMPLEFLUID_LOCAL StoredNonOrthogonalWeights<typename Pack::scalar_type> validat
         throw std::invalid_argument("physical_momentum_transport_system requires finite "
                                     "non-negative dynamic viscosity.");
     }
-    if (validation_state[5] == 2 || -validation_state[6] != validation_state[5])
+    if (static_cast<FaceCoefficientInterpolationVote>(validation_state[5]) ==
+            FaceCoefficientInterpolationVote::Invalid ||
+        -validation_state[6] != validation_state[5])
     {
         throw std::invalid_argument("physical_momentum_transport_system requires every rank to use the same valid "
                                     "face-coefficient interpolation.");
