@@ -218,7 +218,17 @@ shifted order, direction, floating-point controls and guard mode. A hit
 reuses the guarded probability only. Enclosures, narrow-interval fallback,
 density scaling and omission proofs still run for each restriction.
 
-An eligible finite routed restriction with an analytic target can retry once after a selector, raw or five-order matching miss. It rebuilds from the original bounds with eight-point Legendre or one-sided Jacobi rules, using at most two pieces and 16 nodes. A split keeps both pieces and matches their combined moments once. Reflected monotone shoulders use the same near-edge slope criterion on either side of the mode. Clipped peaks, mapped endpoints and numerical narrow targets retain the existing fallback. Retention parents default to Legacy, with a [guarded experimental option](qbmm_transport_and_coupling.md).
+For a monotone finite Beta restriction with an independent analytic target, a
+static rule can replace a split suggestion. Write $V=h|\ell'(e)|$ and
+$Q=-h^2\ell''(e)/2$ at the edge nearest the mode, with $h$ the panel width.
+Moderate variation and curvature permit GL10 or GL12. At $V\ge36$ and
+$Q/V^2\le0.013$, an eight- or ten-point standard Laguerre rule samples
+distance $ht/V$ from the near edge. Its weight includes the density ratio
+to that edge and the factor $e^t$. All nodes must be strictly inside the
+original panel. The finite interval remains the authority for every
+certificate. A failed static rule goes directly to Legacy.
+
+Other eligible finite routed restrictions with an analytic target can retry once after a selector, raw or five-order matching miss. The retry rebuilds from the original bounds with eight-point Legendre or one-sided Jacobi rules, using at most two pieces and 16 nodes. A split keeps both pieces and matches their combined moments once. Reflected monotone shoulders use the same near-edge slope criterion on either side of the mode. Clipped peaks, mapped endpoints and numerical narrow targets retain the existing fallback. Retention parents default to Legacy, with a [guarded experimental option](qbmm_transport_and_coupling.md).
 
 Each candidate must reproduce all five restricted orders before and after the common native mass match. At refinement $r$, the absolute allowance for order $j$ is $8(4\times10^{-12})2^{-r} M_j + 8\epsilon\max(\widehat M_j,M_j)$. For routed post-match checks the relative coefficient is capped at $512\epsilon$ before adding the rounding term. Count and physical kg retain the $16\epsilon$ certificates. Only an independently resolved analytic restriction permits skipping the inner half-panel comparison. A numerical narrow-interval target retains its own whole and split calculation, and the candidate also checks both halves. Failed candidates return to the reference integrator with the original bounds and controls. A donor certificate alone gives no guarantee about routed receiver signatures.
 

@@ -49,6 +49,7 @@ enum class PanelMethod : std::uint8_t
     ShiftedLaguerre,
     MappedJacobi,
     Reference,
+    BetaLaguerre,
     Count
 };
 
@@ -97,6 +98,8 @@ enum class PanelFailure : std::uint8_t
     ChildDisagreement,
     Composite,
     OrderEight,
+    OrderTen,
+    OrderTwelve,
     FiveOrders,
     CountMismatch,
     Mass,

@@ -300,11 +300,36 @@ TEST(EqmomKernelPanel, FixedCapacityConstructionDoesNotAllocate)
     }
     built &= small_power(8, 70., scratch, rule);
     built &= small_legendre(8, rule);
+    built &= small_legendre(10, rule);
+    built &= small_legendre(12, rule);
+    built &= small_laguerre(8, rule);
+    built &= small_laguerre(10, rule);
+    constexpr EqmomPrimaryComponent shoulder{1., .04, 0., .01};
+    const PanelRequest panel{Beta, shoulder, .39959566650246836, .74261246904004174, 0, false, false};
+    built &= build_kernel_panel(panel, static_beta_panel(panel), scratch, rule) == CandidateStatus::Built;
     for (const auto& request : requests)
         built &= build_kernel_panel(request, choose_kernel_panel(request), scratch, rule) == CandidateStatus::Built;
     measuring = false;
     EXPECT_TRUE(built);
     EXPECT_EQ(allocations, 0u);
+}
+
+TEST(EqmomKernelPanel, StaticShoulderScreensPreserveFiniteSupport)
+{
+    constexpr EqmomPrimaryComponent donor{1., .04, 0., .01};
+    const auto method = [&](double lo, double hi, bool mapped = false)
+    { return static_beta_panel({Beta, donor, lo, hi, 0, mapped, false}).method; };
+    EXPECT_EQ(method(.39, .74, true), PanelMethod::Reference);
+    EXPECT_EQ(method(.01, .1), PanelMethod::Reference);
+    const double lo = .4, slope = 95 / .6 - 3 / .4;
+    EXPECT_EQ(method(lo, lo + 35.99 / slope), PanelMethod::Reference);
+    EXPECT_EQ(method(lo, lo + 36.01 / slope), PanelMethod::BetaLaguerre);
+    GaussianScratch scratch;
+    SmallRule rule;
+    EXPECT_NE(build_kernel_panel(
+                  {Beta, donor, lo, lo + 10 / slope, 0, false, false}, {PanelMethod::BetaLaguerre, 10}, scratch, rule),
+        CandidateStatus::Built);
+    EXPECT_EQ(rule.size, 0u);
 }
 
 TEST(EqmomKernelPanel, OmissionNeedsAllFiveBoundsAndPhysicalSupport)

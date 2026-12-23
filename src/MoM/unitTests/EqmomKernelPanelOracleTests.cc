@@ -79,7 +79,7 @@ void check_gaussian(const SmallRule& rule, unsigned order, double upper, const R
         ASSERT_GT(node.weight, 0.);
         ASSERT_TRUE(std::isfinite(node.weight));
     }
-    const auto actual = power_sums<16>(rule.active(), 2 * order);
+    const auto actual = power_sums<24>(rule.active(), 2 * order);
     Real expected = count;
     for (unsigned k = 0; k < 2 * order; ++k)
     {
@@ -94,12 +94,12 @@ void check_gaussian(const SmallRule& rule, unsigned order, double upper, const R
 TEST(EqmomSmallGaussianOracle, LegendreAndOrdinaryLaguerreExactness)
 {
     SmallRule rule;
-    for (const auto order : {4u, 5u, 6u, 8u})
+    for (const auto order : {4u, 5u, 6u, 8u, 10u, 12u})
     {
         SCOPED_TRACE(order);
         ASSERT_TRUE(eqmom_source_detail::small_legendre(order, rule));
         check_gaussian(rule, order, 1., 1, 1, 1);
-        if (order == 8)
+        if (order == 12)
             continue;
         ASSERT_TRUE(eqmom_source_detail::small_laguerre(order, rule));
         check_gaussian(rule, order, infinity, 1, 0, 1);
@@ -532,9 +532,96 @@ TEST(EqmomKernelPanelOracle, RoutedShouldersAndSplitAgreeWithIndependentBetaInte
         const auto nodes = routed_positive_rule(r, coordinate, &stats);
         const auto legacy = positive_rule(beta, test.component, test.lo, test.hi, coordinate);
         EXPECT_EQ(stats.fallbacks, 0u);
-        EXPECT_GT(stats.orders[8], 0u);
+        EXPECT_GT(stats.orders[8] + stats.orders[10], 0u);
         check_restricted_nodes(schema, test.component, test.lo, test.hi, nodes);
         check_restricted_nodes(schema, test.component, test.lo, test.hi, legacy);
+    }
+}
+
+TEST(EqmomKernelPanelOracle, StaticShouldersReproduceFiniteBetaIntegrals)
+{
+    using namespace eqmom_source_detail;
+    const auto schema = source_schema(beta, cubic, 2.0859589031446275e-18, 3.9345219113900975e-16);
+    const EqmomSegmentCoordinate coordinate(schema, 0);
+    const EqmomPrimaryComponent donor{29082496710.468906, .054675510398074945, 0., .025643335443321515};
+    const auto check = [&](const Restriction& test, unsigned order, PanelMethod method)
+    {
+        SCOPED_TRACE(test.name);
+        const PanelRequest r{beta, test.component, test.lo, test.hi, 0, false, false};
+        const auto proposal = static_beta_panel(r);
+        EXPECT_EQ(proposal.order, order);
+        EXPECT_EQ(proposal.method, method);
+        PanelStatistics stats;
+        const auto nodes = routed_positive_rule(r, coordinate, &stats);
+        EXPECT_EQ(stats.fallbacks, 0u);
+        EXPECT_EQ(stats.orders[order], 1u);
+        EXPECT_EQ(nodes.size(), order);
+        check_restricted_nodes(schema, test.component, test.lo, test.hi, nodes);
+        check_restricted_nodes(schema, test.component, test.lo, test.hi,
+            positive_rule(beta, test.component, test.lo, test.hi, coordinate));
+    };
+    check({"GL10", donor, .62919941235276422, .68959970617638211}, 10, PanelMethod::Legendre);
+    check({"GL12 split", {59705660651.110794, .12107397308740282, 0., .049834018978120086}, .38743974542118592,
+              .71890383545153447},
+        12, PanelMethod::Legendre);
+    check({"Laguerre8", {1.3943542065652171e-53, .0013182033309520743, 0., .00042303888937543336}, .024860372442746588,
+              .049720744885493176},
+        8, PanelMethod::BetaLaguerre);
+    check({"Laguerre10 right", {665.89700000000005, .04, 0., .0099999999999999985}, .39959566650246836,
+              .74261246904004174},
+        10, PanelMethod::BetaLaguerre);
+    check({"Laguerre10 attached", {1., .13043478260869565, 0., .0017391304347826088}, 0., .030917013167172838}, 10,
+        PanelMethod::BetaLaguerre);
+}
+
+// Rejected proposals stay test-only. On this curved Beta shoulder the
+// transformed density is finite, but a low-order rule misses the far end.
+TEST(EqmomKernelPanelOracle, ExponentialAndAsymmetricSplitMissTheRawGate)
+{
+    using namespace eqmom_source_detail;
+    for (bool reflect : {false, true})
+    {
+        const auto c = reflect ? beta_component(500, 10) : beta_component(10, 500);
+        const double lo = reflect ? 1 - .09424802444619354 : .042863654188643442;
+        const double hi = reflect ? 1 - .042863654188643442 : .09424802444619354;
+        const double h = hi - lo, e = reflect ? hi : lo, a = c.local_mean / c.width, b = (1 - c.local_mean) / c.width;
+        const double v = h * std::abs((a - 1) / e - (b - 1) / (1 - e)),
+                     q = .5 * h * h * ((a - 1) / (e * e) + (b - 1) / ((1 - e) * (1 - e)));
+        ASSERT_GT(v, 12.);
+        ASSERT_LT(v, 36.);
+        const auto target = restricted_oracle(beta, c, lo, hi);
+        for (unsigned order : {8u, 10u, 0u})
+        {
+            Real count = 0;
+            const auto piece = [&](unsigned n, double start, double width)
+            {
+                SmallRule rule;
+                ASSERT_TRUE(small_legendre(n, rule));
+                for (auto point : rule.active())
+                {
+                    const double u =
+                        order ? -std::log1p(point.local * std::expm1(-v)) / v : std::fma(width, point.local, start);
+                    const double jac =
+                        order ? -std::expm1(-v) / (v * std::fma(point.local, std::expm1(-v), 1.)) : width;
+                    const double x = std::fma(reflect ? -h : h, u, e);
+                    ASSERT_GT(x, lo);
+                    ASSERT_LT(x, hi);
+                    const double weight = point.weight * h * jac * density(beta, c, x);
+                    ASSERT_GT(weight, 0.);
+                    ASSERT_TRUE(std::isfinite(weight));
+                    count += weight;
+                }
+            };
+            if (order)
+                piece(order, 0., 1.);
+            else
+            {
+                const double cut = std::min(.5, 4 / (v + std::sqrt(2 * q)));
+                piece(8, 0., cut);
+                piece(6, cut, 1 - cut);
+            }
+            EXPECT_GT(abs(count / target[0] - 1), raw_tolerance);
+        }
     }
 }
 

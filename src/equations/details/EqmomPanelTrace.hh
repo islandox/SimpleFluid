@@ -88,16 +88,17 @@ SIMPLEFLUID_EQUATIONS_LOCAL inline void trace_panels(
         "selector=%zu,%zu,%zu,%zu,%zu,%zu,%zu,%zu raw=%zu,%zu,%zu,%zu,%zu matching=%zu,%zu,%zu,%zu subnormal=%zu "
         "exception=%zu retention_cache=%zu,%zu,%zu,%zu,%zu routed_cache=%zu,%zu,%zu,%zu,%zu retention_total=%zu "
         "retention_eligible=%zu retention_adapted_used=%zu retention_adapted_fallback=%zu "
-        "retention_shadow_decision_flips=%zu retention_legacy_nodes=%zu retention_adapted_nodes=%zu\n",
+        "retention_shadow_decision_flips=%zu retention_legacy_nodes=%zu retention_adapted_nodes=%zu "
+        "orders_10_12=%zu,%zu beta_laguerre=%zu raw_10_12=%zu,%zu\n",
         rank, time, dt, int(detached), total.nonempty_rules, total.retained_nodes, total.retention_rules,
         total.retention_nodes, total.routed_rules, total.routed_nodes, total.density_evaluations, total.fallbacks,
         total.cache_hits, total.reused_nodes, total.rule_evictions, total.stable_hits, total.stable_evictions,
         total.peak_entries, total.peak_nodes, total.cdf_hits, total.cdf_misses, o[4], o[5], o[6], o[8], o[16], m[0],
         m[1], m[2], m[3], m[4], m[5], m[6], m[7], m[8], m[9], l[0], l[1], l[2], l[3], l[4], l[5], l[6], l[7], l[8],
-        l[9], total.kg_failures, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[13],
-        t[14], t[15], t[16], t[17], t[18], a.lookups, a.hits, a.cold, a.shift, a.decisions, b.lookups, b.hits, b.cold,
+        l[9], total.kg_failures, t[0], t[1], t[2], t[3], t[4], t[5], t[6], t[7], t[8], t[9], t[10], t[11], t[12], t[15],
+        t[16], t[17], t[18], t[19], t[20], a.lookups, a.hits, a.cold, a.shift, a.decisions, b.lookups, b.hits, b.cold,
         b.shift, b.decisions, total.retention_total, total.retention_eligible, total.retention_adapted_used,
         total.retention_adapted_fallback, total.retention_shadow_decision_flips, total.retention_legacy_nodes,
-        total.retention_adapted_nodes);
+        total.retention_adapted_nodes, o[10], o[12], m[10], t[13], t[14]);
 }
 } // namespace SimpleFluid::Reacting::eqmom_source_detail

@@ -62,6 +62,9 @@ struct PanelPeak
 
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL PanelChoice choose_kernel_panel(const PanelRequest& request);
 
+/** Static alternative for a finite monotone Beta panel rejected by the smooth selector. */
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL PanelChoice static_beta_panel(const PanelRequest&);
+
 /** One bounded retry for a routed miss. A finite cut requires both pieces. */
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL PanelChoice routed_rescue(const PanelRequest&);
 

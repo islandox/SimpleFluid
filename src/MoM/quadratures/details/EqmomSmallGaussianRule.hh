@@ -19,7 +19,7 @@ namespace SimpleFluid::Reacting::eqmom_source_detail
 /** Ordered nodes with positive weights. A failed construction leaves the active span empty. */
 struct SIMPLEFLUID_EQUATIONS_LOCAL SmallRule
 {
-    std::array<MeasureNode, 8> nodes{};
+    std::array<MeasureNode, 12> nodes{};
     std::uint8_t size = 0;
 
     [[nodiscard]] std::span<MeasureNode> active() noexcept { return std::span{nodes}.first(size); }
@@ -104,6 +104,60 @@ SIMPLEFLUID_EQUATIONS_LOCAL inline constexpr SmallRule laguerre_6{
     }},
     6};
 
+SIMPLEFLUID_EQUATIONS_LOCAL inline constexpr SmallRule legendre_10{{{
+                                                                       {0x1.ab83f3aa1a507p-7, 0x1.1115f8b62dc1fp-5},
+                                                                       {0x1.1459a858d3435p-4, 0x1.32138c878efe5p-4},
+                                                                       {0x1.4848dbae43cd1p-3, 0x1.c0b059d00bc31p-4},
+                                                                       {0x1.2219ffb7f4a92p-2, 0x1.13baa7a559bfep-3},
+                                                                       {0x1.b3c6be1db8762p-2, 0x1.2e9de7014d6efp-3},
+                                                                       {0x1.261ca0f123c4fp-1, 0x1.2e9de7014d6efp-3},
+                                                                       {0x1.6ef3002405ab7p-1, 0x1.13baa7a559bfep-3},
+                                                                       {0x1.adedc9146f0ccp-1, 0x1.c0b059d00bc31p-4},
+                                                                       {0x1.dd74caf4e5979p-1, 0x1.32138c878efe5p-4},
+                                                                       {0x1.f951f0315796cp-1, 0x1.1115f8b62dc1fp-5},
+                                                                   }},
+    10};
+SIMPLEFLUID_EQUATIONS_LOCAL inline constexpr SmallRule legendre_12{{{
+                                                                       {0x1.2e1c4e37a2fdep-7, 0x1.8275d9dea6d8fp-6},
+                                                                       {0x1.88bc58023ba64p-5, 0x1.b60602bce6181p-5},
+                                                                       {0x1.d73d4449dc328p-4, 0x1.47d7258f22d8fp-4},
+                                                                       {0x1.a6961f47f100fp-3, 0x1.a0163e6b1ab72p-4},
+                                                                       {0x1.43ab96faba731p-2, 0x1.de3155c256ab5p-4},
+                                                                       {0x1.bfe1681c273c7p-2, 0x1.fe40ce6d4f025p-4},
+                                                                       {0x1.200f4bf1ec61dp-1, 0x1.fe40ce6d4f025p-4},
+                                                                       {0x1.5e2a3482a2c67p-1, 0x1.de3155c256ab5p-4},
+                                                                       {0x1.965a782e03bfcp-1, 0x1.a0163e6b1ab72p-4},
+                                                                       {0x1.c5185776c479bp-1, 0x1.47d7258f22d8fp-4},
+                                                                       {0x1.e7743a7fdc45ap-1, 0x1.b60602bce6181p-5},
+                                                                       {0x1.fb478ec721741p-1, 0x1.8275d9dea6d8fp-6},
+                                                                   }},
+    12};
+
+SIMPLEFLUID_EQUATIONS_LOCAL inline constexpr SmallRule laguerre_8{{{
+                                                                      {0x1.5cbb915f670afp-3, 0x1.7a0c92d51d657p-2},
+                                                                      {0x1.ceb1ffd1617fdp-1, 0x1.acd6711e60ff2p-2},
+                                                                      {0x1.20239b4fde732p+1, 0x1.680733b342602p-3},
+                                                                      {0x1.11119d974e47bp+2, 0x1.11265f197bb3ap-5},
+                                                                      {0x1.c2f01d367f568p+2, 0x1.6e491379be760p-9},
+                                                                      {0x1.5845c35e27087p+3, 0x1.7cb24556fcd7fp-14},
+                                                                      {0x1.f7b3a3b1a44fdp+3, 0x1.c79336fddf81fp-21},
+                                                                      {0x1.6dcf63396143ep+4, 0x1.201286cd734ecp-30},
+                                                                  }},
+    8};
+SIMPLEFLUID_EQUATIONS_LOCAL inline constexpr SmallRule laguerre_10{{{
+                                                                       {0x1.1a33768c970c9p-3, 0x1.3bd7fce3cf5f3p-2},
+                                                                       {0x1.757b111411adfp-1, 0x1.9abf2ec5fba27p-2},
+                                                                       {0x1.ceef8f76edab9p+0, 0x1.be9a961cb3158p-3},
+                                                                       {0x1.b3622dede64a3p+1, 0x1.fc9ed52df0e64p-5},
+                                                                       {0x1.635c18c52f60ap+2, 0x1.37588055dc806p-7},
+                                                                       {0x1.0a909c7e41380p+3, 0x1.8acb133884d94p-11},
+                                                                       {0x1.7b004b28537adp+3, 0x1.da1c7bd225785p-16},
+                                                                       {0x1.0477d70f4ebbcp+4, 0x1.c84440dfb409fp-22},
+                                                                       {0x1.5ff203f6e1d6fp+4, 0x1.f9a7ddd2bcda1p-30},
+                                                                       {0x1.debb2cca53dc4p+4, 0x1.16fe3e009670fp-40},
+                                                                   }},
+    10};
+
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL inline bool valid_order(unsigned order) noexcept
 {
     return order >= 4 && order <= 6;
@@ -157,6 +211,12 @@ SIMPLEFLUID_EQUATIONS_LOCAL inline constexpr SmallRule laguerre_6{
         case 8:
             output = legendre_8;
             return true;
+        case 10:
+            output = legendre_10;
+            return true;
+        case 12:
+            output = legendre_12;
+            return true;
         default:
             output.size = 0;
             return false;
@@ -177,6 +237,12 @@ SIMPLEFLUID_EQUATIONS_LOCAL inline constexpr SmallRule laguerre_6{
             return true;
         case 6:
             output = laguerre_6;
+            return true;
+        case 8:
+            output = laguerre_8;
+            return true;
+        case 10:
+            output = laguerre_10;
             return true;
         default:
             output.size = 0;
