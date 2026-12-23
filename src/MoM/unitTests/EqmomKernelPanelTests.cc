@@ -582,7 +582,14 @@ TEST(EqmomKernelPanel, RetentionTrialRejectsMappedAndUnresolvedWithoutRawCacheMu
     PositiveRuleCache cache{.25, .375, {}};
     const auto original = cached_positive_rule(Beta, uniform, .25, .375, coordinate, cache);
     auto revision = cache.revision;
-    auto candidate = try_retention_rule({Beta, uniform, .25, .375, 0, false, false}, coordinate);
+    PanelStatistics stats;
+    EndpointTailCache tails;
+    auto candidate = try_retention_rule({Beta, uniform, .25, .375, 0, false, false}, coordinate, &stats, &tails);
+    EXPECT_EQ(stats.orders[16], 0u);
+    EXPECT_GT(stats.attempts, 0u);
+    // Normal count alone does not prove a complete positive GL16 grid.
+    EXPECT_FALSE(try_retention_rule({Beta, {0x1p-500, .5, 0., .5}, .25, .375, 0, false, false}, coordinate));
+    EXPECT_FALSE(try_retention_rule({Beta, uniform, .25, std::nextafter(.25, 1.), 0, false, false}, coordinate));
     ASSERT_TRUE(candidate);
     EXPECT_EQ(candidate->size(), 4u);
     EXPECT_FALSE(try_retention_rule({Beta, uniform, .25, .375, 0, true, false}, coordinate));

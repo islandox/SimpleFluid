@@ -103,7 +103,7 @@ RetentionMode retention_mode()
 {
     const char* flag = std::getenv("SIMPLEFLUID_EQMOM_ADAPTED_RETENTION");
     if (!flag)
-        return RetentionMode::Off;
+        return RetentionMode::Enabled;
     const std::string_view value(flag);
     return value == "1" ? RetentionMode::Enabled : value == "shadow" ? RetentionMode::Shadow : RetentionMode::Off;
 }
@@ -385,7 +385,18 @@ private:
     double available, molar_mass, lower, limit;
     std::size_t species;
     RetentionMode mode;
-    const EnclosedFilmLaw* enclosed = mode == RetentionMode::Off ? nullptr : law.values.target<EnclosedFilmLaw>();
+    using FrozenLaw = eqmom_source_detail::FrozenMassFilmLaw;
+    const FrozenLaw::Enclosure* enclosure() const
+    {
+        if (mode == RetentionMode::Off)
+            return nullptr;
+        if (const auto* frozen = law.values.target<FrozenLaw>())
+            return frozen->enclosure();
+        if (const auto* direct = law.values.target<EnclosedFilmLaw>())
+            return &direct->enclose;
+        return nullptr;
+    }
+    const FrozenLaw::Enclosure* enclosed = enclosure();
     bool allow_acceleration = true;
     Cuts edges;
     mutable eqmom_source_detail::EndpointTailCache tails;
@@ -505,9 +516,9 @@ private:
         return values_at.emplace(local, p).first->second;
     }
 
-    FilmProbe freeze_probe(const EqmomSecondaryPoint& point) const
+    FilmProbe freeze_probe(const EqmomSecondaryPoint& point, bool isolated = false) const
     {
-        const auto values = film_values(work, point, coefficient_reuse);
+        const auto values = film_values(work, point, isolated ? nullptr : coefficient_reuse);
         const double alpha = duration_per_volume * values.coefficient_m_per_s * values.transfer_area_m2;
         require(nonnegative(alpha), IntegrationFailure, "Unrepresentable EQMOM continuous film coefficient.");
         FilmProbe probe{point.local_coordinate, point.physical_mass_kg, alpha, values.equilibrium_mol_per_m3, {}};
@@ -828,7 +839,7 @@ private:
     struct Interior
     {
         double low, high;
-        bool identity;
+        int direction;
     };
 
     std::optional<Interior> interior(const FilmComponent& c, double lo, double hi, double dissolved) const
@@ -847,7 +858,7 @@ private:
         const double b = coord.local_to_physical_mass_kg(hi) * (1 + 512 * eps);
         if (!(a > std::numeric_limits<double>::min() / eps && a < b && std::isfinite(b)))
             return {};
-        const auto bounds = enclosed->enclose(a, b, spec.law_regime_tag);
+        const auto bounds = (*enclosed)(a, b, spec.law_regime_tag);
         if (!bounds)
             return {};
         const auto [k0, s0, e0] = bounds->low;
@@ -881,11 +892,17 @@ private:
             return {};
         const double L = std::fma(delta0, molar_mass, a) - margin;
         const double U = std::fma(delta1, molar_mass, b) + margin;
-        const double low = r && schema.join_has_overlap(r - 1) ? specs[r - 1].upper_mass_kg : spec.lower_mass_kg;
-        const double high = schema.join_has_overlap(r) ? specs[r + 1].lower_mass_kg : spec.upper_mass_kg;
+        // FilmTransfer only tests the band in the direction of motion.
+        // A strictly positive (negative) displacement excludes the entire
+        // backward (forward) branch, even on a cut touching its boundary.
+        const int direction = identity ? 0 : delta0 > 0 ? 1 : -1;
+        const double low =
+            direction < 0 && r && schema.join_has_overlap(r - 1) ? specs[r - 1].upper_mass_kg : spec.lower_mass_kg;
+        const double high =
+            direction > 0 && schema.join_has_overlap(r) ? specs[r + 1].lower_mass_kg : spec.upper_mass_kg;
         if (!(L > low && U < high && (r || L > 4 * lower)))
             return {};
-        return Interior{low, high, identity};
+        return Interior{low, high, direction};
     }
 
     std::span<const Measure> retention_parent(
@@ -901,19 +918,13 @@ private:
         auto found = std::ranges::find(pool, key, &FilmRules::Parent::key);
         if (found == pool.end())
         {
-            auto rule = eqmom_source_detail::try_retention_rule(
-                {EqmomKernelKind::Beta, *c.component, lo, hi, 0, false, false}, work.overlap->coordinate(c.segment));
+            const bool enabled = mode == RetentionMode::Enabled;
+            auto rule =
+                eqmom_source_detail::try_retention_rule({EqmomKernelKind::Beta, *c.component, lo, hi, 0, false, false},
+                    work.overlap->coordinate(c.segment), enabled ? stats : nullptr, enabled ? &tails : nullptr);
             if (!rule)
                 return legacy;
-            // On first use establish the actual node budget independently.
-            // Shadow already owns a reference. Enabled mode must not touch
-            // the raw-panel history even when the candidate fails.
-            const auto count = mode == RetentionMode::Shadow
-                                   ? legacy.size()
-                                   : eqmom_source_detail::positive_rule(EqmomKernelKind::Beta, *c.component, lo, hi,
-                                         work.overlap->coordinate(c.segment))
-                                         .size();
-            if (rule->empty() || rule->size() > count)
+            if (rule->empty())
             {
                 if (stats)
                 {
@@ -922,10 +933,17 @@ private:
                 }
                 return legacy;
             }
-            if (pool.size() == 16)
-                pool.clear();
-            pool.push_back({key, std::move(*rule), count});
-            found = std::prev(pool.end());
+            if (pool.size() < FilmRules::max_parents)
+            {
+                pool.push_back({key, std::move(*rule)});
+                found = std::prev(pool.end());
+            }
+            else
+            {
+                found = pool.begin() + rules.next_parent;
+                *found = {key, std::move(*rule)};
+                rules.next_parent = (rules.next_parent + 1) % FilmRules::max_parents;
+            }
         }
         const auto& candidate = found->nodes;
         // Each decision contribution must be empty, for both directions.
@@ -934,23 +952,26 @@ private:
         {
             for (const auto& n : nodes)
             {
-                const auto p = freeze_probe({c.segment, c.index, n.mass_kg, n.local, 0., false});
+                const auto& p = mode == RetentionMode::Shadow
+                                    ? freeze_probe({c.segment, c.index, n.mass_kg, n.local, 0., false}, true)
+                                    : probe(c, n.local, n.mass_kg);
                 const double m = endpoint(p, dissolved);
                 if (!(m > guard->low && m < guard->high && (c.segment || m > 4 * lower)))
                     return false;
-                if (guard->identity ? m != p.mass
-                                    : std::abs(m - p.mass) <= 32 * std::numeric_limits<double>::epsilon() /
-                                                                  work.controls.integration_relative_tolerance * p.mass)
+                if (guard->direction == 0
+                        ? m != p.mass
+                        : guard->direction * (m - p.mass) <= 32 * std::numeric_limits<double>::epsilon() /
+                                                                 work.controls.integration_relative_tolerance * p.mass)
                     return false;
             }
             return true;
         };
         const bool valid = clear(candidate);
         const bool reference = mode != RetentionMode::Shadow || clear(legacy);
-        const auto count = mode == RetentionMode::Shadow ? legacy.size() : found->legacy_size;
+
         if (stats)
             ++stats->retention_eligible;
-        if (!valid || !reference || candidate.size() > count)
+        if (!valid || !reference || (mode == RetentionMode::Shadow && candidate.size() > legacy.size()))
         {
             if (stats)
             {
@@ -963,7 +984,7 @@ private:
         if (stats)
         {
             ++stats->retention_adapted_used;
-            stats->retention_legacy_nodes += count;
+            stats->retention_legacy_nodes += legacy.size();
             stats->retention_adapted_nodes += candidate.size();
         }
         if (mode == RetentionMode::Shadow)
@@ -1106,8 +1127,8 @@ private:
                 at_upper = endpoint(probe(component, hi), dissolved) < middle / 4;
             }
         }
-        // The default occupancy/floor comparator is the certified Legacy parent.
-        // Its routed signature remains the comparator for the first two children.
+        // Legacy remains the comparator unless the entire panel proves
+        // an empty transfer contribution and the candidate certifies.
         // When only the final comparison remains, use the reference rule
         // for both its parent and children. Sharp features and mapped zero
         // preimages then have the original resolution before exhaustion.
@@ -1129,12 +1150,10 @@ private:
             {
                 nodes = retention_parent(component, lo, hi, dissolved, remaining, nodes);
             }
-            catch (const std::exception&)
+            catch (...)
             {
-                // No partial candidate escapes. Preserve the ordinary rejection path.
-            }
-            catch (const Failure&)
-            {
+                // A speculative bound or probe cannot replace a Legacy
+                // result or change which ordinary failure is reported.
             }
             if (nodes.empty() && mode == RetentionMode::Enabled)
                 nodes = standard();

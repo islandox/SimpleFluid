@@ -23,6 +23,26 @@ EqmomFilmValues sample_coefficients(double mass, std::uint32_t regime, double eq
     return {mass, 1. + regime, equilibrium};
 }
 
+TEST(EqmomFilmCoefficientReuseTest, EnclosureDoesNotChangeExactMassCacheIdentity)
+{
+    using eqmom_source_detail::FrozenMassFilmLaw;
+    static_assert(sizeof(FrozenMassFilmLaw) == sizeof(std::shared_ptr<const void>));
+    const FrozenMassFilmLaw plain(sample_coefficients, .25);
+    const auto bounded = plain.with_enclosure([](double lo, double hi, std::uint32_t tag)
+        { return FrozenMassFilmLaw::Bounds{sample_coefficients(lo, tag, .25), sample_coefficients(hi, tag, .25)}; });
+    const EqmomImplicitFilm first{7, 1., bounded}, second{7, .75, plain};
+    eqmom_event_detail::FilmCoefficientReuse cache;
+    ASSERT_TRUE(cache.begin(first));
+    EqmomSecondaryPoint p{};
+    p.physical_mass_kg = 1.;
+    film_calls = 0;
+    EXPECT_EQ(cache.values(first, p, 0).coefficient_m_per_s, 1.);
+    ASSERT_TRUE(cache.begin(second));
+    EXPECT_EQ(cache.values(second, p, 0).coefficient_m_per_s, 1.);
+    EXPECT_EQ(film_calls, 1u);
+    EXPECT_FALSE(bounded.matches(FrozenMassFilmLaw(sample_coefficients, .5)));
+}
+
 TEST(EqmomFilmCoefficientReuseTest, KeepsExactKeysWhenTheTableSpills)
 {
     using eqmom_event_detail::FilmCoefficientReuse;

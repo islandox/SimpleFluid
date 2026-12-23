@@ -197,23 +197,50 @@ Coarse and split rules, allocation and thermal replay share the frozen
 decision. All positive parts of an active split follow the smooth rule.
 Retained transfers contribute no join traffic and preserve count and film exchange.
 
-The retention parent defaults to the Legacy measure. Its routed signature is compared with the two independently certified children. Children default to the [kernel-adapted rules](qbmm_kernel.md) with a tighter post-match raw tolerance of $512\epsilon$ plus the existing roundoff allowance, leaving room for the $4096\epsilon$ predecessor check. Unresolved candidates use the reference measure. Reference resolution also applies to the last parent/children comparison before depth exhaustion and to children of first-segment cubic panels sampling surviving masses below four times a positive physical minimum. For nonstationary panels, reference sampling also applies when every parent displacement satisfies $\tau_{film}|m'-m|\le32\epsilon m$. This guards against cancellation in the gross kg difference. These choices only select quadrature. Interior crossings still force repartitioning, and all native and gross channels must pass the same comparison.
+The retention parent uses Legacy unless it passes the pre-check below. Its routed signature is compared with the two independently certified children. Children default to the [kernel-adapted rules](qbmm_kernel.md) with a tighter post-match raw tolerance of $512\epsilon$ plus the existing roundoff allowance, leaving room for the $4096\epsilon$ predecessor check. Unresolved candidates use the reference measure. Reference resolution also applies to the last parent/children comparison before depth exhaustion and to children of first-segment cubic panels sampling surviving masses below four times a positive physical minimum. For nonstationary panels, reference sampling also applies when every parent displacement satisfies $\tau_{film}|m'-m|\le32\epsilon m$. This guards against cancellation in the gross kg difference. These choices only select quadrature. Interior crossings still force repartitioning, and all native and gross channels must pass the same comparison.
 
-The experimental `SIMPLEFLUID_EQMOM_ADAPTED_RETENTION` control defaults
-to `0`. Set it consistently before launching all ranks. With `shadow`,
-Legacy remains authoritative. With `1`, only a private `EnclosedFilmLaw`
-provider can authorize a smaller parent. Its bounds must enclose every
-rounded coefficient, area and equilibrium value over the closed kg range.
-Ordinary callbacks and `FrozenMassFilmLaw` alone supply no such proof.
+#### Retention pre-check
 
-Only strictly interior unmapped native cubic Beta1 base panels with normal
-analytic targets and more than one refinement remaining can qualify.
-An outward mass enclosure must exclude both transfer bands, occupied exits,
-the positive-minimum layer and ambiguous cancellation. A provably unchanged
-rounded mass is permitted. A private role-keyed cache stores successful
-rules within the Legacy node budget. The routed mass and moment certificates
-still apply. An unexpected break or missed band after use restarts the solve
-with Legacy and the original birth budget.
+`SIMPLEFLUID_EQMOM_ADAPTED_RETENTION` defaults to `1`. Set it consistently
+before launching all ranks. Use `0` for Legacy or `shadow` for an authoritative
+Legacy solve with isolated candidate checks. A frozen mass law opts in with
+`FrozenMassFilmLaw::with_enclosure`. The pure provider must enclose the
+rounded coefficient, area and equilibrium on a closed kg interval or
+decline. It leaves the frozen evaluator's cache identity intact. Ordinary
+callbacks and frozen laws without a provider stay on Legacy.
+
+For a strictly interior unmapped native cubic Beta1 base panel with more
+than one refinement remaining, bound the rounded final mass using the
+initial mass interval, nonnegative coefficient and area bounds and a
+compensated drive error allowance. Both exits and the positive-minimum
+layer must be excluded. The displacement must be exactly zero throughout
+or have one proved sign and clear the cancellation threshold throughout.
+For growth the upper enclosure must stay strictly below the next band's
+lower edge. For shrinkage the lower enclosure must exceed the preceding
+band's upper edge. The opposite direction contributes nothing by the
+definition of the displacement route. Identity contributes to neither
+direction. This leaves the aggregate floor and first-occupation tests
+unchanged. Equality at an active edge does not qualify.
+
+The ideal capillary `RigidFilmBounds` provider supports positive surface
+tension, Celata slip and rigid Feng–Michaelides transfer within the
+validated normal range. The radius bracket is checked against the
+increasing pressure-volume polynomial with slack for the default radius
+residual. Area increases with radius and Henry equilibrium decreases.
+The Celata drag is at least $24/Re$, so force balance gives an upper
+speed bound $2\rho_l g r^2/(9\mu_l)$ before residual and rounding
+allowances. The transfer Reynolds and Peclet bounds use the transfer
+liquid properties, which may differ from the slip properties. The
+Sherwood envelope covers both blends and all three branches within
+$Re_d<1$ and $Pe_d\le10000$. It requires no endpoint monotonicity of
+speed or transfer coefficient. An unsupported window uses Legacy.
+
+The pre-check also requires the [restricted measure certificates](qbmm_kernel.md).
+A 64-entry FIFO stores only certified retention rules under a separate
+role key. Every dissolved trial repeats the outward test. A failed
+proposal uses the original Legacy cache. An unexpected interior break
+or missed band after use restarts the solve with Legacy and the
+original birth budget.
 
 The private stepper permits explicit Legacy comparisons. The predecessor cache distinguishes the policy and rule version as well as the exact component, interval, transform, controls and remaining budget. Only certified rules independent of the mutable panel history may cross from a full trial to the first half. Each dissolved iterate recomputes the retention decision, routes and physical packets.
 
@@ -432,7 +459,8 @@ builds, density-shift invalidations and decision invalidations, in that order.
 Divide node totals by nonempty rule uses for traffic averages.
 The retention audit counts all parent requests including empty outcomes.
 Eligible requests split into successful substitutions (would-be substitutions
-in shadow) and fallbacks. Paired node totals cover successful candidates only.
+in shadow) and fallbacks. The paired Legacy node total is measured in shadow mode only.
+Enabled mode never constructs a Legacy rule just to count it.
 Shadow checks both rules for an empty directional contribution and agreement
 with the cancellation and minimum-mass guards. Stable hit and eviction counters denote
 support-anchored restrictions. No trace requires a worker MPI call.
