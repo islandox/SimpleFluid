@@ -5,6 +5,7 @@
 #include "FVM/TransportSystem.hh"
 #include "FVM/details/FieldStoredTransportSystem.hh"
 #include "FVM/details/TransportAssemblyGeometry.hh"
+#include "FVM/details/transport/UpwindFace.hh"
 
 #include <Teuchos_RCP.hpp>
 #include <array>
@@ -80,35 +81,13 @@ SIMPLEFLUID_LOCAL TransportSystem<Pack> assemble_stored_scalar(ScalarTerms<Pack,
                     const auto face_lid = face.face_lid;
                     using face_type = std::remove_cvref_t<decltype(face)>;
                     constexpr auto is_interior = face_type::interior;
-                    local_ordinal_type other{};
-                    if constexpr (is_interior)
-                    {
-                        other = face.other;
-                        row_values.ensure(other);
-                    }
-
-                    const auto owner_flux = face_fluxes.local_value(face_lid);
-                    const auto outward_flux = face_type::owned_orientation ? owner_flux : -owner_flux;
-                    if (outward_flux >= scalar_type{})
-                    {
-                        add_matrix_entry(row_values, cell_lid, outward_flux);
-                    }
-                    else if constexpr (is_interior)
-                    {
-                        add_matrix_entry(row_values, other, outward_flux);
-                    }
-                    else if constexpr (face_type::boundary)
-                    {
-                        const auto index = packed_face_local_id(mesh, face_lid);
-                        if (index < boundary_locations.size() && boundary_locations[index].active)
-                        {
-                            const auto location = boundary_locations[index];
-                            rhs_value -= outward_flux * boundary_value(location.batch_id, location.in_batch_id);
-                        }
-                    }
+                    add_upwind_face(
+                        mesh, face, cell_lid, row_values, [&](auto id) { return face_fluxes.local_value(id); },
+                        boundary_locations, boundary_value, rhs_value);
 
                     if constexpr (is_interior)
                     {
+                        const auto other = face.other;
                         if (diffusivity > scalar_type{})
                         {
                             const auto coefficient =
@@ -282,32 +261,9 @@ SIMPLEFLUID_LOCAL TransportSystem<Pack> assemble_stored_corrected_scalar(ScalarT
                     const auto face_lid = face.face_lid;
                     using face_type = std::remove_cvref_t<decltype(face)>;
                     constexpr auto is_interior = face_type::interior;
-                    local_ordinal_type other{};
-                    if constexpr (is_interior)
-                    {
-                        other = face.other;
-                        row_values.ensure(other);
-                    }
-
-                    const auto owner_flux = face_fluxes.local_value(face_lid);
-                    const auto outward_flux = face_type::owned_orientation ? owner_flux : -owner_flux;
-                    if (outward_flux >= scalar_type{})
-                    {
-                        add_matrix_entry(row_values, cell_lid, outward_flux);
-                    }
-                    else if constexpr (is_interior)
-                    {
-                        add_matrix_entry(row_values, other, outward_flux);
-                    }
-                    else if constexpr (face_type::boundary)
-                    {
-                        const auto index = packed_face_local_id(mesh, face_lid);
-                        if (index < locations->size() && (*locations)[index].active)
-                        {
-                            const auto location = (*locations)[index];
-                            rhs_value -= outward_flux * boundary_value(location.batch_id, location.in_batch_id);
-                        }
-                    }
+                    add_upwind_face(
+                        mesh, face, cell_lid, row_values, [&](auto id) { return face_fluxes.local_value(id); },
+                        *locations, boundary_value, rhs_value);
 
                     if (diffusivity <= scalar_type{})
                     {
@@ -315,6 +271,7 @@ SIMPLEFLUID_LOCAL TransportSystem<Pack> assemble_stored_corrected_scalar(ScalarT
                     }
                     if constexpr (is_interior)
                     {
+                        const auto other = face.other;
                         const auto coefficient =
                             interior_diffusion_coefficient(metrics, face_lid, cell_lid, other, diffusivity);
                         add_matrix_entry(row_values, cell_lid, coefficient);

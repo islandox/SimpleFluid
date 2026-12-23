@@ -288,12 +288,31 @@ TEST(BasicTransportAssemblyTest, NativePartitionFluxMatchesIndependentTwoCellBal
     for (const auto face : flux.owned_face_ids())
         flux.set_value(face, .5 * mesh->face_normal(face).x * mesh->face_area(face));
     flux.sync_ghosts();
-    const auto system = Factory::assemble(Factory::VectorTerms{
-            .history = {old, 1.}, .face_fluxes = flux, .coefficients = {0.},
-            .source = [](LO) { return Vec{}; }},
+    const auto inflow = [](int, size_t) { return Vec{2., -1., 4.}; };
+    const Factory::VectorTerms terms{.history = {old, 1.}, .face_fluxes = flux, .coefficients = {0.}};
+    const auto basic = Factory::assemble(terms,
         Factory::BasicVectorBoundary{
             .condition = [](int, size_t) { return VectorBoundaryCondition{BoundaryConditionType::Dirichlet, {}}; },
-            .value = [](int, size_t) { return Vec{2., -1., 4.}; }}, {}, {});
+            .value = inflow},
+        {}, {});
+    const auto velocity = Factory::assemble(terms, Factory::VelocityBoundary{.value = inflow}, {}, {});
+    FieldType viscosity(mesh, 0., "viscosity");
+    const auto momentum = Factory::assemble(
+        Factory::MomentumTerms{.history = {old, 1.}, .face_fluxes = flux, .material = {viscosity, 1.}},
+        Factory::MomentumBoundary{.value = inflow}, {}, {});
+
+    // Both scalar paths solve for the first component of the same flow.
+    FieldType scalar(mesh, "scalar");
+    for (size_t local = 0; local < mesh->num_owned_cells(); ++local)
+        scalar.set_owned_value(local, old.value(local).x);
+    scalar.sync_ghosts();
+    const Factory::ScalarTerms scalar_terms{.history = {scalar, 1.}, .face_fluxes = flux, .coefficients = {0.}};
+    const Factory::ScalarBoundary boundary{
+        .condition = [](int, size_t) { return BoundaryCondition{BoundaryConditionType::Dirichlet, 0.}; },
+        .value = [](int, size_t) { return 2.; }};
+    const auto plain = Factory::assemble(scalar_terms, boundary, {}, {});
+    const auto corrected = Factory::assemble(
+        scalar_terms, boundary, {.correction = {{.treatment = FVM::NonOrthogonalTreatment::Explicit}}}, {});
     const std::array<std::array<double, 2>, 2> expected_matrix{{{{1.5, 0.}}, {{-.5, 1.5}}}};
     const std::array<std::array<double, 3>, 2> expected_rhs{{{{2., 1.5, 5.}}, {{4., 5., 6.}}}};
     int local_remote_faces = 0;
@@ -302,15 +321,26 @@ TEST(BasicTransportAssemblyTest, NativePartitionFluxMatchesIndependentTwoCellBal
         const auto row = static_cast<LO>(local);
         const auto gid = static_cast<size_t>(mesh->owned_cell_map()->getGlobalElement(row));
         ASSERT_LT(gid, expected_matrix.size());
-        for (size_t other = 0; other < expected_matrix[gid].size(); ++other)
+        const auto check_matrix = [&](const auto& matrix)
         {
-            const auto column = system.matrix->getColMap()->getLocalElement(
-                static_cast<Pack::global_ordinal_type>(other));
-            ASSERT_GE(column, 0);
-            EXPECT_DOUBLE_EQ(local_matrix_entry(*system.matrix, row, column), expected_matrix[gid][other]);
+            for (size_t other = 0; other < expected_matrix[gid].size(); ++other)
+            {
+                const auto column = matrix.getColMap()->getLocalElement(static_cast<Pack::global_ordinal_type>(other));
+                ASSERT_GE(column, 0);
+                EXPECT_DOUBLE_EQ(local_matrix_entry(matrix, row, column), expected_matrix[gid][other]);
+            }
+        };
+        for (const auto* system : {&basic, &velocity, &momentum})
+        {
+            check_matrix(*system->matrix);
+            for (size_t component = 0; component < expected_rhs[gid].size(); ++component)
+                EXPECT_DOUBLE_EQ(system->rhs->getData(component)[local], expected_rhs[gid][component]);
         }
-        for (size_t component = 0; component < expected_rhs[gid].size(); ++component)
-            EXPECT_DOUBLE_EQ(system.rhs->getData(component)[local], expected_rhs[gid][component]);
+        for (const auto* system : {&plain, &corrected})
+        {
+            check_matrix(*system->matrix);
+            EXPECT_DOUBLE_EQ(system->rhs->getData()[local], expected_rhs[gid][0]);
+        }
         for (const auto face : mesh->faces(row))
             if (!flux.is_owned_face(face)) ++local_remote_faces;
     }
