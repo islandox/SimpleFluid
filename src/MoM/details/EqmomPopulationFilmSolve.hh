@@ -31,6 +31,7 @@ struct FilmSample
     double amount = 0., mass = 0.;
     bool exhausted = false;
     double per_bubble_amount = 0.;
+    eqmom_source_detail::FilmReceiver receiver{};
 };
 
 // A table belongs to one cell and never outlives its local advance.

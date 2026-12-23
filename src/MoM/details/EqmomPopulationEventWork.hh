@@ -12,6 +12,7 @@
 #include "utils/CompensatedSum.hh"
 
 #include <array>
+#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <limits>
@@ -22,6 +23,22 @@
 
 namespace SimpleFluid::Reacting::eqmom_source_detail
 {
+// Copied out of a certified routed signature. The schema owns a unique
+// spec for each label. The cache is local to the corresponding film trial.
+struct FilmReceiver
+{
+    const EqmomSegmentSpec* spec = nullptr;
+    double mass = 0., local = 0.;
+
+    double coordinate(const EqmomSegmentCoordinate& mapping, const EqmomMassAbscissa& finish) const
+    {
+        if (spec == &mapping.specification() &&
+            std::bit_cast<std::uint64_t>(mass) == std::bit_cast<std::uint64_t>(finish.kg()))
+            return local;
+        return mapping.physical_mass_kg_to_local(finish);
+    }
+};
+
 // One donor displacement within a single dissolved trial. Geometry is
 // independent of the lifted count and the frozen retention decision.
 struct FilmGeometry
@@ -30,6 +47,8 @@ struct FilmGeometry
     mutable const EqmomSegmentSpec* receiver = nullptr;
     mutable double local = 0.;
     FilmGeometry(double before, double after) : start(before), finish(std::max(0., after)) {}
+
+    FilmReceiver certified_receiver() const { return {receiver, finish.kg(), local}; }
 
     double coordinate(const EqmomSegmentCoordinate& mapping) const
     {

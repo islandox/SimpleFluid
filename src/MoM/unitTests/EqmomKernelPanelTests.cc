@@ -10,6 +10,8 @@
 #include <algorithm>
 #include <array>
 #include <bit>
+#include <cerrno>
+#include <cfenv>
 #include <cmath>
 #include <cstdint>
 #include <cstdlib>
@@ -145,6 +147,144 @@ void compare_rules(const Case& test, const EqmomSegmentCoordinate& coordinate)
         EXPECT_GE(adapted.target_evaluations, 48u);
         EXPECT_EQ(adapted.orders[4], 3u);
         EXPECT_EQ(before.size(), 16u);
+    }
+}
+
+// Compare against the generic arithmetic, including both parts of each
+// subtotal. Restoring the environment matters for other tests in this image.
+struct ArithmeticEnvironment
+{
+    std::fenv_t saved{};
+    int saved_errno = errno;
+    ArithmeticEnvironment() { std::fegetenv(&saved); }
+    ~ArithmeticEnvironment()
+    {
+        std::fesetenv(&saved);
+        errno = saved_errno;
+    }
+};
+
+auto bits_of(double value)
+{
+    return std::bit_cast<std::uint64_t>(value);
+}
+
+TEST(EqmomBinary64, AllExponentFieldsAndBoundaryShifts)
+{
+    ArithmeticEnvironment restore;
+    using namespace eqmom_coordinate_detail;
+    using Limits = std::numeric_limits<int>;
+    for (int rounding : {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO})
+    {
+        ASSERT_EQ(std::fesetround(rounding), 0);
+        for (std::uint64_t field = 0; field <= 2047; ++field)
+            for (auto sign : {0ULL, 1ULL << 63})
+                for (auto trailing : {0ULL, 1ULL, 1ULL << 51, (1ULL << 52) - 1})
+                {
+                    volatile double input = std::bit_cast<double>(sign | (field << 52) | trailing);
+                    const double x = input;
+                    int a = 0, b = 0;
+                    ASSERT_EQ(bits_of(dyadic_fraction(x, &a)), bits_of(std::frexp(x, &b)));
+                    if (field != 2047)
+                        ASSERT_EQ(a, b);
+                    const int e = static_cast<int>(field);
+                    for (int shift : {Limits::min(), -1075, -1074, -1023, -1022, -1, 0, 1, 1022, 1023, 1074,
+                             Limits::max(), -e, 1 - e, 2046 - e, 2047 - e})
+                    {
+                        ASSERT_EQ(bits_of(dyadic_scale(x, shift)), bits_of(std::scalbn(x, shift)))
+                            << std::hexfloat << x << " shift " << shift;
+                    }
+                }
+        // Both sides of a tie rounding from the largest subnormal into the minimum normal.
+        for (double x : {0x1.ffffffffffffep-1022, 0x1.fffffffffffffp-1022, 0x1p-1021, -0x1.fffffffffffffp-1022,
+                 0x1p-1022, -0x1p-1022})
+            for (int shift : {-1, -53, 2046})
+            {
+                volatile double input = x;
+                std::feclearexcept(FE_ALL_EXCEPT);
+                errno = 0;
+                const double expected = std::scalbn(input, shift);
+                const int error = errno, flags = std::fetestexcept(FE_ALL_EXCEPT);
+                std::feclearexcept(FE_ALL_EXCEPT);
+                errno = 0;
+                const double result = dyadic_scale(input, shift);
+                const int actual_error = errno, actual_flags = std::fetestexcept(FE_ALL_EXCEPT);
+                EXPECT_EQ(bits_of(result), bits_of(expected));
+                EXPECT_EQ(actual_error, error);
+                EXPECT_EQ(actual_flags, flags);
+            }
+    }
+}
+
+TEST(EqmomBinary64, ScaledChainsPreserveEachCompensatedComponent)
+{
+    ArithmeticEnvironment restore;
+    using namespace eqmom_coordinate_detail;
+    const auto compare = [](const ScaledMass& a, const ScaledMass& b)
+    {
+        ASSERT_EQ(a.exponent, b.exponent);
+        for (auto i : {0, 1})
+            ASSERT_EQ(bits_of(a.mantissa.components()[i]), bits_of(b.mantissa.components()[i]));
+        ASSERT_EQ(bits_of(a.in_units(0)), bits_of(std::scalbn(b.mantissa.value(), b.exponent)));
+    };
+    constexpr std::array values{0., -0., 0x1p-1074, -0x1p-1074, 0x0.fffffffffffffp-1022, 0x1p-1022, 0x1p-900,
+        0x1.0000000000001p-1, -.5, .7, .9999999999999999, 1., -1., 1.1, 0x1.fffffffffffffp1023};
+    for (int rounding : {FE_TONEAREST, FE_UPWARD, FE_DOWNWARD, FE_TOWARDZERO})
+    {
+        ASSERT_EQ(std::fesetround(rounding), 0);
+        for (double a : values)
+            for (double b : values)
+            {
+                auto reference = ScaledMass::product({a, b});
+                auto result = ScaledMass::positive_product(a, b);
+                compare(result, reference);
+                for (double x : {.7, -.375, 0x1.0000000000001p-1, 0x1p-1074, -0.})
+                {
+                    int shift;
+                    const auto fraction = std::frexp(x, &shift);
+                    if (fraction == 0 || reference.mantissa.value() == 0)
+                        reference = {};
+                    else
+                    {
+                        detail::binary64::multiply(reference.mantissa, fraction);
+                        reference.exponent += shift;
+                    }
+                    result.multiply_by(ScaledMass::Factor(x), rounding == FE_TONEAREST);
+                    compare(result, reference);
+                }
+            }
+    }
+}
+TEST(EqmomBinary64, CompensatedResidualsAndUnrepresentableProducts)
+{
+    using namespace eqmom_coordinate_detail;
+    ArithmeticEnvironment restore;
+    ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+    // A zero term resets its exponent. If a nonzero term fails the
+    // normal-product guard the old mantissa survives the exponent advance.
+    for (double high : {0., -0., 0x1p-1074, 0x1p-1022, 1., -1., .75, -.75})
+    {
+        for (double low : {0., -0., 0x1p-1074, -0x1p-1074, 0x1p-53, -0x1p-53, .75, -.75})
+        {
+            for (double multiplier : {0., -0., .5, -.5, .9, 2., 0x1p-1074})
+            {
+                ScaledMass actual{Sum::from_components(high, low), 13};
+                auto expected = actual;
+                int shift;
+                const double factor = std::frexp(multiplier, &shift);
+                if (factor == 0 || expected.mantissa.value() == 0)
+                    expected = {};
+                else
+                {
+                    detail::binary64::multiply(expected.mantissa, factor);
+                    expected.exponent += shift;
+                }
+                actual.multiply_by(ScaledMass::Factor(multiplier), true);
+                ASSERT_EQ(actual.exponent, expected.exponent);
+                for (auto i : {0, 1})
+                    ASSERT_EQ(bits_of(actual.mantissa.components()[i]), bits_of(expected.mantissa.components()[i]));
+            }
+        }
     }
 }
 

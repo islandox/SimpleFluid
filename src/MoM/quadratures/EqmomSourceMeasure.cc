@@ -179,15 +179,25 @@ Kernel kernel_parameters(EqmomKernelKind kind, const EqmomPrimaryComponent& comp
     return {beta, a, b, component.width};
 }
 
-void add_moments(Sums& sums, double x, double weight)
+[[gnu::flatten]] void add_moments(Sums& sums, double x, double weight)
 {
-    for (auto& sum : sums)
+    const auto append = [&](auto& sum)
     {
         if (!std::isfinite(weight))
             throw std::invalid_argument("Unrepresentable EQMOM restricted moment.");
         sum += weight;
-        weight *= x;
-    }
+    };
+    append(sums[0]);
+    weight *= x;
+    append(sums[1]);
+    weight *= x;
+    append(sums[2]);
+    weight *= x;
+    append(sums[3]);
+    weight *= x;
+    append(sums[4]);
+    // The original loop also evaluated this final product (FP exceptions).
+    [[maybe_unused]] const volatile double last = weight * x;
 }
 
 Moments moments(const Sums& sums)
@@ -659,21 +669,34 @@ void match_native_moments(std::span<MeasureNode> nodes, const Moments& target, c
         if (!(std::isfinite(kg) && kg > 0))
             throw std::invalid_argument("EQMOM source quadrature has an unresolved physical abscissa.");
         node.mass_kg = kg;
-        ScaledMass::product({kg, node.weight}).append_to(raw_mass, units);
+        ScaledMass::positive_product(kg, node.weight).append_to(raw_mass, units);
     }
     const auto [lo, hi] = std::ranges::minmax_element(nodes, {}, &MeasureNode::mass_kg);
     const double origin = std::midpoint(lo->mass_kg, hi->mass_kg), scale = hi->mass_kg - lo->mass_kg;
     if (!(scale > 0))
         throw std::invalid_argument("EQMOM continuous source panel has no resolved physical mass variance.");
 
+    struct Quotients
+    {
+        double weight, offset;
+    };
+    std::array<Quotients, 16> rounded;
+    const bool small = nodes.size() <= rounded.size();
     Sum first, second;
     for (std::size_t i = 0; i < nodes.size(); ++i)
-        detail::binary64::append_product(first, nodes[i].weight / raw[0], (nodes[i].mass_kg - origin) / scale);
+    {
+        const double weight = nodes[i].weight / raw[0], offset = (nodes[i].mass_kg - origin) / scale;
+        if (small)
+            rounded[i] = {weight, offset};
+        detail::binary64::append_product(first, weight, offset);
+    }
     const double center = first.value();
+    const auto centered = [&](std::size_t i)
+    { return (small ? rounded[i].offset : (nodes[i].mass_kg - origin) / scale) - center; };
     for (std::size_t i = 0; i < nodes.size(); ++i)
     {
-        const double z = (nodes[i].mass_kg - origin) / scale - center;
-        detail::binary64::append_product(second, nodes[i].weight / raw[0], z * z);
+        const double z = centered(i);
+        detail::binary64::append_product(second, small ? rounded[i].weight : nodes[i].weight / raw[0], z * z);
     }
     const double variance = second.value();
     if (!(std::isfinite(variance) && variance > 0))
@@ -685,7 +708,7 @@ void match_native_moments(std::span<MeasureNode> nodes, const Moments& target, c
     {
         if (!(std::isfinite(weight) && weight > 0))
             throw PanelRuleFailure("EQMOM physical mass matching cannot certify positive quadrature weights.");
-        ScaledMass::product({kg, weight}).append_to(sum, units);
+        ScaledMass::positive_product(kg, weight).append_to(sum, units);
     };
     if (detail::binary64::close(raw_mass.value() * normalizer, exact.value(), mass_tolerance))
     {
@@ -728,9 +751,10 @@ void match_native_moments(std::span<MeasureNode> nodes, const Moments& target, c
             stats->max_relative_tilt, std::abs(tilt) * std::max(std::abs((lo->mass_kg - origin) / scale - center),
                                                            std::abs((hi->mass_kg - origin) / scale - center)));
     Sum verified;
-    for (auto& node : nodes)
+    for (std::size_t i = 0; i < nodes.size(); ++i)
     {
-        node.weight *= normalizer * std::fma(tilt, (node.mass_kg - origin) / scale - center, 1.);
+        auto& node = nodes[i];
+        node.weight *= normalizer * std::fma(tilt, centered(i), 1.);
         accumulate(verified, node.mass_kg, node.weight);
     }
     if (!detail::binary64::close(verified.value(), exact.value(), mass_tolerance))
@@ -893,7 +917,7 @@ bool match_and_certify(std::span<MeasureNode> nodes, const Moments& reference, c
             node.weight = std::scalbn(node.weight, -shift);
             if (!(node.weight > 0))
                 throw PanelRuleFailure("EQMOM restricted node lost its positive count.");
-            ScaledMass::product({node.mass_kg, node.weight}).append_to(mass, units - shift);
+            ScaledMass::positive_product(node.mass_kg, node.weight).append_to(mass, units - shift);
         }
         add_moments(matched, node.local, shift ? std::scalbn(node.weight, shift) : node.weight);
     }
@@ -936,6 +960,7 @@ class AdaptedRestriction
     EndpointTailCache* tails;
     GaussianScratch scratch{};
     SmallRule single{};
+    Moments single_raw{};
     std::vector<MeasureNode> nodes;
     PanelStatistics* stats;
     const EqmomSegmentCoordinate& coordinate;
@@ -1139,7 +1164,10 @@ class AdaptedRestriction
                 // A single candidate needs no temporary vector. Allocate
                 // its durable cache storage only after matching succeeds.
                 if (depth == maximum_panel_depth)
+                {
                     single = rule;
+                    single_raw = raw;
+                }
                 else
                     nodes.insert(nodes.end(), rule.active().begin(), rule.active().end());
                 return true;
@@ -1175,7 +1203,7 @@ public:
         if (!append(request, maximum_panel_depth, &reference, narrow))
             return {};
         auto output = single.size ? single.active() : std::span{nodes};
-        if (certify(request, output))
+        if (certify(request, output, single.size ? &single_raw : nullptr))
         {
             if (single.size)
                 return {output.begin(), output.end()};
@@ -1228,12 +1256,20 @@ public:
     }
 
 private:
-    bool certify(const PanelRequest& request, std::span<MeasureNode> output)
+    bool certify(const PanelRequest& request, std::span<MeasureNode> output, const Moments* single_sums = nullptr)
     {
-        Sums sums;
-        for (const auto& node : output)
-            add_moments(sums, node.local, node.weight);
-        const auto raw = moments(sums);
+        // Only a single unchanged rule has exactly this encounter order.
+        // Concatenated and recovered rules must accumulate from their nodes.
+        Moments raw;
+        if (single_sums)
+            raw = *single_sums;
+        else
+        {
+            Sums sums;
+            for (const auto& node : output)
+                add_moments(sums, node.local, node.weight);
+            raw = moments(sums);
+        }
         if (!converged(raw, reference, reference, tolerance * 8))
         {
             if (stats)

@@ -130,7 +130,12 @@ class ContinuousFilm
         Cuts breaks;
     };
     std::vector<Level> levels;
-    std::vector<Destination> routed;
+    struct AcceptedNode : Destination
+    {
+        eqmom_source_detail::FilmReceiver receiver;
+        AcceptedNode(const RoutedNode& node) : Destination(node), receiver(node.geometry.certified_receiver()) {}
+    };
+    std::vector<AcceptedNode> routed;
     MomentSums signature_sums;
     std::vector<double> coarse_values, fine_values;
     std::vector<FilmProbe> brackets_scratch;
@@ -1349,7 +1354,8 @@ private:
             balance += budget->debit;
         bool all_exit = true;
         slope += 1.;
-        const auto add = [&](const EqmomSecondaryPoint& point, const FilmProbe& p, double mass)
+        const auto add = [&](const EqmomSecondaryPoint& point, const FilmProbe& p, double mass,
+                             eqmom_source_detail::FilmReceiver receiver = {})
         {
             const bool exhausted = mass <= 0 && p.alpha > 0;
             all_exit &= exhausted || mass < lower || (work.overlap && mass == lower && mass < p.mass);
@@ -1359,7 +1365,8 @@ private:
                 const double per_bubble = exhausted ? -(point.physical_mass_kg / molar_mass) : exchange;
                 const double amount = point.weight * per_bubble;
                 points.push_back(point);
-                samples.push_back({p.alpha, p.equilibrium, amount, exhausted ? 0. : mass, exhausted, per_bubble});
+                samples.push_back(
+                    {p.alpha, p.equilibrium, amount, exhausted ? 0. : mass, exhausted, per_bubble, receiver});
             }
             material.add(point.weight, point.physical_mass_kg, exhausted ? 0. : mass, lower, work.overlap.has_value());
             if (mass >= lower && !(work.overlap && mass == lower && mass < point.physical_mass_kg))
@@ -1405,7 +1412,8 @@ private:
                     for (const auto& node : routed)
                     {
                         const auto& p = *node.probe;
-                        add({component.segment, component.index, p.mass, p.local, node.weight, false}, p, node.mass);
+                        add({component.segment, component.index, p.mass, p.local, node.weight, false}, p, node.mass,
+                            node.receiver);
                     }
                     continue;
                 }
@@ -1491,7 +1499,13 @@ private:
     {
         MomentSums reconstructed(work.schema.total_moment_width());
         for (const auto& point : points)
-            add_atom(work.schema, reconstructed, point.segment_index, point.local_coordinate, point.weight);
+        {
+            const auto r = point.segment_index;
+            const auto coordinate = work.overlap ? work.overlap->coordinate(r) : EqmomSegmentCoordinate{work.schema, r};
+            add_atom(coordinate,
+                std::span{reconstructed}.subspan(work.schema.moment_offset(r), work.schema.moment_width(r)),
+                point.local_coordinate, point.weight);
+        }
         for (std::size_t k = 0; k < reconstructed.size(); ++k)
             require(agrees(reconstructed[k].value(), work.pre.moments.moments[k], roundoff), IntegrationFailure,
                 "EQMOM continuous film panels do not reproduce the predecessor moments.");
