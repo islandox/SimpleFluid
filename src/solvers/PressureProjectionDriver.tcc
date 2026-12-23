@@ -7,6 +7,7 @@
 #include "FVM/MatrixOperators.hh"
 #include "equations/CollectiveValidation.hh"
 #include "equations/EquationValidation.hh"
+#include "equations/details/LinearSolverOptionAgreement.hh"
 #include "solvers/PressureProjectionDriver.hh"
 #include "solvers/ScaledLinearOperator.hh"
 #include "solvers/details/AssembledPressureOperator.hh"
@@ -234,14 +235,9 @@ void PressureProjectionDriver<Pack, MeshType>::validate_projection_policy(
             std::rethrow_exception(failure);
         throw std::invalid_argument("Invalid pressure-projection policy on another rank.");
     }
-    const std::array<double, 9> local{static_cast<double>(options.max_iterations), options.tolerance,
-        static_cast<double>(options.verbosity), static_cast<double>(options.backend),
-        static_cast<double>(options.preconditioner), options.reuse_preconditioner ? 1.0 : 0.0,
-        static_cast<double>(method), options.absolute_tolerance, static_cast<double>(equation.d_gradient_scheme)};
-    std::array<double, 9> minimum{}, maximum{};
-    Teuchos::reduceAll(*comm, Teuchos::REDUCE_MIN, static_cast<int>(local.size()), local.data(), minimum.data());
-    Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, static_cast<int>(local.size()), local.data(), maximum.data());
-    if (minimum != maximum)
+    const auto local =
+        collective_detail::linear_controls(options, method, options.absolute_tolerance, equation.d_gradient_scheme);
+    if (!collective_detail::uniform_controls(*comm, local))
         throw std::invalid_argument("Pressure-projection policy must agree on every mesh rank.");
 }
 

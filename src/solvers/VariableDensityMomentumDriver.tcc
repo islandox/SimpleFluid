@@ -8,6 +8,7 @@
 #include "FVM/TransportSystemFactory.hh"
 #include "equations/CollectiveValidation.hh"
 #include "equations/EquationValidation.hh"
+#include "equations/details/LinearSolverOptionAgreement.hh"
 
 #include <array>
 #include <cmath>
@@ -98,16 +99,9 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance_with_b
             EquationValidation::require_mesh_match(*d_mesh, velocity, "VariableDensityMomentumDriver");
             BelosLinearSolver<Pack>::validate_options(linear);
         });
-    collective_detail::require_uniform_value(*d_mesh, linear.max_iterations, "Momentum linear iteration limit");
-    collective_detail::require_uniform_value(*d_mesh, linear.tolerance, "Momentum linear tolerance");
-    collective_detail::require_uniform_value(*d_mesh, linear.absolute_tolerance, "Momentum absolute linear tolerance");
-    collective_detail::require_uniform_value(*d_mesh, linear.verbosity, "Momentum linear verbosity");
-    collective_detail::require_uniform_value(*d_mesh, int(linear.backend), "Momentum linear backend");
-    collective_detail::require_uniform_value(*d_mesh, int(linear.preconditioner), "Momentum preconditioner");
-    collective_detail::require_uniform_value(
-        *d_mesh, int(linear.reuse_preconditioner), "Momentum preconditioner reuse");
-    collective_detail::require_uniform_value(*d_mesh, linear.max_batch_width, "Momentum linear batch width");
-    collective_detail::require_uniform_value(*d_mesh, int(linear.multi_rhs_policy), "Momentum multi-RHS policy");
+    collective_detail::require_uniform_linear_options(*d_mesh, linear, "Momentum");
+    collective_detail::require_uniform_batch_options(
+        *d_mesh, linear, "Momentum linear batch width", "Momentum multi-RHS policy");
     equation.prepare_step(input, d_scratch);
     d_geometry.refresh();
     d_candidate.owned_data().update(scalar_type{1}, input.old_velocity.owned_data(), scalar_type{});

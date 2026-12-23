@@ -8,6 +8,7 @@
 #include "utils/export_helper.hh"
 
 #include "FVM/details/CachedGradientRows.hh"
+#include "FVM/details/GaussLinearRow.hh"
 #include "FVM/details/OperatorDetails.hh"
 #include "FVM/details/ResolvedDiffusionGeometry.hh"
 #include "FVM/details/StoredMeshIdentity.hh"
