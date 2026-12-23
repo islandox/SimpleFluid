@@ -568,7 +568,7 @@ void validate_topology(const VTUWriter::Topology& topology_data)
         }
     }
 
-    constexpr std::uint8_t polyhedron_type = 42;
+    constexpr auto polyhedron_type = static_cast<std::uint8_t>(MeshUtils::VtkCellType::Polyhedron);
     const bool has_polyhedra = std::find(topology_data.cell_types.begin(),
         topology_data.cell_types.end(), polyhedron_type) != topology_data.cell_types.end();
     if (has_polyhedra || !topology_data.faces.empty() || !topology_data.face_offsets.empty())
@@ -662,8 +662,9 @@ void VTUWriter::validate_higher_order_geometry(const HigherOrderGeometry& geomet
     }
     for (size_t cell = 0; cell < num_cells(); ++cell)
     {
-        const auto type = mesh.cell_types[cell];
-        if (type != 79 && type != 80)
+        const auto type = static_cast<MeshUtils::VtkCellType>(mesh.cell_types[cell]);
+        const bool is_bezier_wedge = type == MeshUtils::VtkCellType::BezierWedge;
+        if (type != MeshUtils::VtkCellType::BezierHexahedron && !is_bezier_wedge)
         {
             if (active && (geometry.degrees[3*cell] || geometry.degrees[3*cell+1] || geometry.degrees[3*cell+2]))
                 throw std::invalid_argument("VTUWriter ordinary cells require zero Bezier degrees.");
@@ -672,7 +673,7 @@ void VTUWriter::validate_higher_order_geometry(const HigherOrderGeometry& geomet
         if (!active)
             throw std::invalid_argument("VTUWriter Bezier cells require rational geometry attributes.");
         const auto p = geometry.degrees[3*cell], q = geometry.degrees[3*cell+1], r = geometry.degrees[3*cell+2];
-        if (p < 1 || q < 1 || r < 1 || (type == 80 && p != q))
+        if (p < 1 || q < 1 || r < 1 || (is_bezier_wedge && p != q))
             throw std::invalid_argument("VTUWriter invalid Bezier cell degrees.");
         const auto count = mesh.cell_offsets[cell] - (cell ? mesh.cell_offsets[cell-1] : 0);
         const auto multiply = [count](std::uint64_t a, std::uint64_t b) {
@@ -681,8 +682,10 @@ void VTUWriter::validate_higher_order_geometry(const HigherOrderGeometry& geomet
             return a * b;
         };
         const auto a = static_cast<std::uint64_t>(p) + 1;
-        const auto b = static_cast<std::uint64_t>(type == 80 ? p : q) + (type == 80 ? 2 : 1);
-        const auto base = type == 80 ? multiply(a % 2 == 0 ? a / 2 : a, a % 2 == 0 ? b : b / 2) : multiply(a, b);
+        const auto b = static_cast<std::uint64_t>(is_bezier_wedge ? p : q) + (is_bezier_wedge ? 2 : 1);
+        const auto base = is_bezier_wedge
+            ? multiply(a % 2 == 0 ? a / 2 : a, a % 2 == 0 ? b : b / 2)
+            : multiply(a, b);
         if (multiply(base, static_cast<std::uint64_t>(r) + 1) != static_cast<std::uint64_t>(count))
             throw std::invalid_argument("VTUWriter Bezier degrees do not match the cell point count.");
     }

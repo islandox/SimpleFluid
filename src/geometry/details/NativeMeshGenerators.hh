@@ -3,14 +3,14 @@
  */
 #pragma once
 
-#include "geometry/BoundaryLayerMeshFactory.hh"
+#include "geometry/MeshFactory.hh"
 #include "geometry/details/NativeMeshAssembly.hh"
 
 namespace SimpleFluid::detail
 {
 struct NativeMeshGeneratorOptions
 {
-    uint8_t domain_type = 0;
+    MeshFactory::DomainType domain_type = MeshFactory::DomainType::BOX;
     int dimension = 3;
     Vec3D<ArrReal> box_cell_edges;
     Vec3D<ArrReal> annulus_cell_edges;
@@ -22,6 +22,6 @@ struct NativeMeshGeneratorOptions
     Arr<BoundaryLayerMeshFactory::BoundaryLayerSpec> boundary_layer_specs;
 };
 
-/** Generate BOX=0, CYLINDER=1, SPHERE=2, ANNULUS=4; no MPI calls. */
+/** Generate a box, cylinder, sphere or annulus without MPI calls. */
 Meshes::UnstructuredMeshData generate_native_mesh(const NativeMeshGeneratorOptions& options);
 } // namespace SimpleFluid::detail

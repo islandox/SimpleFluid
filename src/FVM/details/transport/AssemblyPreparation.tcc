@@ -104,7 +104,7 @@ template<TpetraTypePack Pack, SimpleFluid::MeshType MeshType, class Field>
 StoredNonOrthogonalWeights<typename Pack::scalar_type> validate_stored_non_orthogonal_selection(
     const MeshType& mesh, NonOrthogonalTreatment treatment, const Field* correction_field, std::string_view context)
 {
-    const int field_state = correction_field == nullptr ? 0 : correction_field->mesh_ptr().get() == &mesh ? 1 : 2;
+    const auto field_state = transport_field_selection(mesh, correction_field);
     return validate_non_orthogonal_selection<typename Pack::scalar_type>(mesh, treatment, field_state, context);
 }
 

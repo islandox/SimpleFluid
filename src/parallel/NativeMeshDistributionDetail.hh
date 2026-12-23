@@ -22,6 +22,16 @@
 
 namespace SimpleFluid::native_partition_detail
 {
+enum class SharedEntityRecord : std::uint8_t
+{
+    FaceIncidence = 0,
+    Node = 1,
+    FaceIdentity = 2,
+    CellOrdinal = 3,
+    FaceOrdinal = 4,
+    NodeOrdinal = 5
+};
+
 using Data = Meshes::UnstructuredMeshData;
 using ID = Data::ID;
 using Bytes = std::vector<char>;

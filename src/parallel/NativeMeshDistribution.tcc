@@ -434,7 +434,7 @@ void validate_shared_entities(
                 const int owner = exchange.rank;
                 const auto cell_ordinal = algebraic(id, data.cells[0].algebraic_id);
                 auto& cell_writer = exchange.outgoing[exchange.directory_rank(cell_ordinal)];
-                cell_writer.template scalar<std::uint8_t>(3);
+                cell_writer.scalar(SharedEntityRecord::CellOrdinal);
                 cell_writer.scalar(cell_ordinal);
                 cell_writer.scalar(id);
                 // Shared face agreement is keyed by node set, so two different IDs
@@ -443,27 +443,27 @@ void validate_shared_entities(
                 for (const auto& face : data.faces)
                 {
                     auto& writer = exchange.outgoing[face_hash(face.node_ids) % ranks];
-                    writer.template scalar<std::uint8_t>(0);
+                    writer.scalar(SharedEntityRecord::FaceIncidence);
                     writer.face(face);
                     writer.scalar(id);
                     const auto ordinal = algebraic(face.id, face.algebraic_id);
                     auto& ordinal_writer = exchange.outgoing[exchange.directory_rank(ordinal)];
-                    ordinal_writer.template scalar<std::uint8_t>(4);
+                    ordinal_writer.scalar(SharedEntityRecord::FaceOrdinal);
                     ordinal_writer.scalar(ordinal);
                     ordinal_writer.scalar(face.id);
                     auto& identity_writer = exchange.outgoing[exchange.directory_rank(face.id)];
-                    identity_writer.template scalar<std::uint8_t>(2);
+                    identity_writer.scalar(SharedEntityRecord::FaceIdentity);
                     identity_writer.face(face);
                 }
                 for (const auto& node : data.nodes)
                 {
                     auto& writer = exchange.outgoing[exchange.directory_rank(node.id)];
-                    writer.template scalar<std::uint8_t>(1);
+                    writer.scalar(SharedEntityRecord::Node);
                     writer.node(node);
                     writer.template scalar<std::int32_t>(owner);
                     const auto ordinal = algebraic(node.id, node.algebraic_id);
                     auto& ordinal_writer = exchange.outgoing[exchange.directory_rank(ordinal)];
-                    ordinal_writer.template scalar<std::uint8_t>(5);
+                    ordinal_writer.scalar(SharedEntityRecord::NodeOrdinal);
                     ordinal_writer.scalar(ordinal);
                     ordinal_writer.scalar(node.id);
                 }

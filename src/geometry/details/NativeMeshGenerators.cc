@@ -543,16 +543,16 @@ Data generate_native_mesh(const NativeMeshGeneratorOptions& options)
     Generator g{options, {}, {}, {}};
     switch (options.domain_type)
     {
-        case 0:
+        case MeshFactory::DomainType::BOX:
             g.box();
             break;
-        case 1:
+        case MeshFactory::DomainType::CYLINDER:
             g.cylinder();
             break;
-        case 2:
+        case MeshFactory::DomainType::SPHERE:
             g.sphere();
             break;
-        case 4:
+        case MeshFactory::DomainType::ANNULUS:
             g.annulus();
             break;
         default:

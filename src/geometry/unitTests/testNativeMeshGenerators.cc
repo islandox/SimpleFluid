@@ -84,7 +84,7 @@ TEST(NativeMeshGeneratorsTest, BoxBoundaryLayersRetainBaseCellCountAndWallWidths
 TEST(NativeMeshGeneratorsTest, CylinderUsesPolygonalDiskAndPrismExtrusion)
 {
     Options o;
-    o.domain_type = 1;
+    o.domain_type = MeshFactory::DomainType::CYLINDER;
     o.radius = 1;
     o.cylinder_height = 2;
     o.mesh_size = 1;
@@ -107,7 +107,7 @@ TEST(NativeMeshGeneratorsTest, CylinderUsesPolygonalDiskAndPrismExtrusion)
 TEST(NativeMeshGeneratorsTest, AnnulusClosesSeamAndKeepsFacetedVolume)
 {
     Options o;
-    o.domain_type = 4;
+    o.domain_type = MeshFactory::DomainType::ANNULUS;
     o.annulus_cell_edges = {ArrReal{1, 2}, ArrReal{0, pi / 2, pi, 3 * pi / 2, 2 * pi}, ArrReal{0, 3}};
     o.domain_exterior_face_types = {"inner", "outer", "bottom", "top"};
     const auto data = detail::generate_native_mesh(o);
@@ -125,7 +125,7 @@ TEST(NativeMeshGeneratorsTest, AnnulusClosesSeamAndKeepsFacetedVolume)
 TEST(NativeMeshGeneratorsTest, AnnularSectorRetainsPhysicalThetaFaces)
 {
     Options o;
-    o.domain_type = 4;
+    o.domain_type = MeshFactory::DomainType::ANNULUS;
     o.annulus_cell_edges = {ArrReal{1, 2}, ArrReal{0, pi / 3}, ArrReal{0, 2}};
     o.domain_exterior_face_types = {"inner", "outer", "theta0", "theta1", "bottom", "top"};
     const auto data = detail::generate_native_mesh(o);
@@ -139,7 +139,7 @@ TEST(NativeMeshGeneratorsTest, AnnularSectorRetainsPhysicalThetaFaces)
 TEST(NativeMeshGeneratorsTest, SphereUsesSpherifiedCubeCoordinatesAndFacetedMetrics)
 {
     Options o;
-    o.domain_type = 2;
+    o.domain_type = MeshFactory::DomainType::SPHERE;
     o.radius = 2;
     o.mesh_size = 4;
     o.domain_exterior_face_types = {"surface"};
@@ -226,7 +226,7 @@ TEST(NativeMeshGeneratorsTest, BenchmarkNativeBuilderPreservesAffineShearAndMetr
 TEST(NativeMeshGeneratorsTest, InvalidCylinderLengthAndSpacingRejectBeforeCountConversion)
 {
     Options base;
-    base.domain_type = 1;
+    base.domain_type = MeshFactory::DomainType::CYLINDER;
     base.domain_exterior_face_types = {"radial", "bottom", "top"};
     const double nan = std::numeric_limits<double>::quiet_NaN();
     const double infinity = std::numeric_limits<double>::infinity();
@@ -247,7 +247,7 @@ TEST(NativeMeshGeneratorsTest, InvalidCylinderLengthAndSpacingRejectBeforeCountC
 TEST(NativeMeshGeneratorsTest, UnrepresentableCellCountsRejectBeforeAllocation)
 {
     Options options;
-    options.domain_type = 1;
+    options.domain_type = MeshFactory::DomainType::CYLINDER;
     options.domain_exterior_face_types = {"radial", "bottom", "top"};
     // An exactly represented finite quotient at size_t's exclusive upper bound.
     options.radius = std::ldexp(1.0, std::numeric_limits<size_t>::digits);
@@ -255,7 +255,7 @@ TEST(NativeMeshGeneratorsTest, UnrepresentableCellCountsRejectBeforeAllocation)
     options.radius = 1;
     options.mesh_size = std::numeric_limits<double>::denorm_min();
     EXPECT_THROW(detail::generate_native_mesh(options), std::overflow_error);
-    options.domain_type = 2;
+    options.domain_type = MeshFactory::DomainType::SPHERE;
     options.domain_exterior_face_types = {"surface"};
     options.mesh_size = 1;
     options.radius = std::numeric_limits<double>::max();

@@ -38,12 +38,19 @@ SIMPLEFLUID_LOCAL void validate_multi_column_count(const MeshType& mesh, size_t 
     }
 }
 
+enum class ColumnOldState : int
+{
+    ExtensiveInventory = 0,
+    Field = 1,
+    Missing = 2
+};
+
 struct SIMPLEFLUID_LOCAL MultiColumnFieldLayout
 {
     int incompatible_fields;
     int missing_old_state;
     int unsupported_extensive_mode;
-    int older_field_state;
+    TransportFieldSelection older_field_state;
     std::vector<int> presence;
 };
 
@@ -74,10 +81,10 @@ SIMPLEFLUID_LOCAL MultiColumnFieldLayout inspect_multi_column_fields(
     for (size_t col_idx = 0; col_idx < num_columns; ++col_idx)
     {
         const auto& col = terms.columns[col_idx];
-        int old_mode = 2;
+        auto old_mode = ColumnOldState::Missing;
         if (col.old_values != nullptr)
         {
-            old_mode = 1;
+            old_mode = ColumnOldState::Field;
             if (col.old_values->mesh_ptr().get() != face_fluxes.mesh_ptr().get())
             {
                 incompatible_fields = 1;
@@ -85,7 +92,7 @@ SIMPLEFLUID_LOCAL MultiColumnFieldLayout inspect_multi_column_fields(
         }
         else if (col.extensive_old_inventories.size() == mesh.num_owned_cells())
         {
-            old_mode = 0;
+            old_mode = ColumnOldState::ExtensiveInventory;
             if (discretization.time != ScalarTimeScheme::BackwardEuler ||
                 discretization.convection != ScalarConvectionScheme::Upwind)
             {
@@ -96,7 +103,7 @@ SIMPLEFLUID_LOCAL MultiColumnFieldLayout inspect_multi_column_fields(
         {
             missing_old_state = 1;
         }
-        local_column_presence[2 * col_idx + 0] = old_mode;
+        local_column_presence[2 * col_idx + 0] = std::to_underlying(old_mode);
         local_column_presence[2 * col_idx + 1] = col.lagged_correction_field != nullptr ? 1 : 0;
         if (col.older_values != nullptr)
         {
@@ -112,8 +119,10 @@ SIMPLEFLUID_LOCAL MultiColumnFieldLayout inspect_multi_column_fields(
             incompatible_fields = 1;
         }
     }
-    const int older_field_state =
-        older_present_count == 0 ? 0 : (older_present_count == static_cast<int>(num_columns) ? 1 : 2);
+    const auto older_field_state = older_present_count == 0 ? TransportFieldSelection::Absent
+                                   : older_present_count == static_cast<int>(num_columns)
+                                       ? TransportFieldSelection::Present
+                                       : TransportFieldSelection::Invalid;
     return {incompatible_fields, missing_old_state, unsupported_extensive_mode, older_field_state,
         std::move(local_column_presence)};
 }
@@ -176,7 +185,7 @@ SIMPLEFLUID_LOCAL MultiColumnPolicy<typename Pack::scalar_type> validate_multi_c
             ? 1
             : 0,
         layout.missing_old_state, layout.unsupported_extensive_mode};
-    const int correction_state = correction_field == nullptr ? 0 : correction_field->mesh_ptr().get() == &mesh ? 1 : 2;
+    const auto correction_state = transport_field_selection(mesh, correction_field);
     const auto treatment_state = non_orthogonal_selection_state(treatment, correction_state);
     std::array<int, 17> local_preflight{};
     std::copy(policy_state.begin(), policy_state.end(), local_preflight.begin());
@@ -310,16 +319,7 @@ SIMPLEFLUID_LOCAL auto prepare_multi_column_coefficients(const MultiColumnWeight
             }
         }
     }
-    int interpolation_state = 2;
-    switch (coefficient_interpolation)
-    {
-        case FaceCoefficientInterpolation::Harmonic:
-            interpolation_state = 0;
-            break;
-        case FaceCoefficientInterpolation::Linear:
-            interpolation_state = 1;
-            break;
-    }
+    const auto interpolation_state = std::to_underlying(face_coefficient_interpolation_vote(coefficient_interpolation));
     const auto validation_state = reduce_transport_validation_state(
         mesh, std::array<int, 8>{incompatible_fields, !std::isfinite(time_step) || time_step <= scalar_type{} ? 1 : 0,
                   invalid_boundary_cache, invalid_geometry_cache, invalid_coefficients, interpolation_state,
@@ -349,7 +349,9 @@ SIMPLEFLUID_LOCAL auto prepare_multi_column_coefficients(const MultiColumnWeight
         throw std::invalid_argument(
             prefix + " requires finite positive storage and finite non-negative advection and diffusion coefficients.");
     }
-    if (validation_state[5] == 2 || -validation_state[6] != validation_state[5])
+    if (static_cast<FaceCoefficientInterpolationVote>(validation_state[5]) ==
+            FaceCoefficientInterpolationVote::Invalid ||
+        -validation_state[6] != validation_state[5])
     {
         throw std::invalid_argument(
             prefix + " requires every rank to use the same valid face-coefficient interpolation.");

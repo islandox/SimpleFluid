@@ -58,6 +58,15 @@ constexpr std::uint64_t qbmm_pool_restart_policy_revision = 1;
 constexpr std::uint64_t qbmm_planar_forced_implicit_restart_revision = 1;
 constexpr std::uint64_t qbmm_planar_forced_linear_restart_revision = 1;
 
+enum class RestartModel : std::uint64_t
+{
+    ImplicitSharedCarrier = 0,
+    ImplicitPhaseSlip = 1,
+    KineticNodeSlip = 2,
+    LinearSharedCarrier = 3,
+    LinearPhaseSlip = 4
+};
+
 enum class RestartPayload : std::uint64_t
 {
     FixedImplicit = 1,
@@ -177,7 +186,7 @@ SIMPLEFLUID_SOLVERS_LOCAL std::uint64_t restart_planar_configuration_fingerprint
     const Solver::PlanarMotion& motion, std::string_view target_identity, std::uint64_t target_revision);
 SIMPLEFLUID_SOLVERS_LOCAL std::uint64_t restart_schema_fingerprint(
     const Solver::Options& options, std::span<const std::shared_ptr<const MixtureThermodynamics>> eos);
-SIMPLEFLUID_SOLVERS_LOCAL std::uint64_t restart_model_code(const Solver::Options& options);
+SIMPLEFLUID_SOLVERS_LOCAL RestartModel restart_model_code(const Solver::Options& options);
 SIMPLEFLUID_SOLVERS_LOCAL std::uint64_t restart_kinetic_policy_fingerprint(const Solver::Options& options);
 SIMPLEFLUID_SOLVERS_LOCAL std::uint64_t restart_advance_controls(const Solver::Options& options);
 SIMPLEFLUID_SOLVERS_LOCAL RestartWriter restart_pool_configuration(const Solver::Options& options,
@@ -195,7 +204,7 @@ SIMPLEFLUID_SOLVERS_LOCAL std::uint64_t restart_fixed_controller_binding(
 SIMPLEFLUID_SOLVERS_LOCAL void validate_legacy_restart_model(const Solver::Options& options);
 SIMPLEFLUID_SOLVERS_LOCAL void require_uniform_restart_configuration(const Solver::Mesh& mesh,
     const Solver::Options& options, std::span<const std::shared_ptr<const MixtureThermodynamics>> eos,
-    const Solver::State& state, std::optional<std::uint64_t> controller, std::uint64_t model,
+    const Solver::State& state, std::optional<std::uint64_t> controller, RestartModel model,
     bool legacy_default_only = false);
 SIMPLEFLUID_SOLVERS_LOCAL RestartWriter restart_wall_momentum_binding(
     const Solver::Options& options, std::span<const std::shared_ptr<const MixtureThermodynamics>> eos);
