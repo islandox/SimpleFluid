@@ -402,6 +402,41 @@ TEST(CoupledBlockOperatorTest, ProductionReuseAndStorageRelease)
     EXPECT_LT(cleared.value_bytes + cleared.graph_bytes, warm.value_bytes + warm.graph_bytes);
 }
 
+TEST(CoupledBlockOperatorTest, FixedFluxRevisionMustAgreeBeforeSampling)
+{
+    const auto mesh = make_mesh(0);
+    const auto comm = mesh->owned_cell_map()->getComm();
+    Solver solver(mesh);
+    ScalarFaceFieldStored<Pack> flux(mesh, 0., "phi");
+    int calls = 0;
+    const auto install = [&]
+    {
+        solver.set_fixed_boundary_flux_provider(
+            {"zmax"},
+            [&](int, size_t, LO)
+            {
+                ++calls;
+                return .125;
+            },
+            7);
+    };
+    install();
+    if (comm->getSize() > 1)
+    {
+        // Names and generation agree, but only one rank replaced its provider.
+        if (comm->getRank() == 0)
+            install();
+        EXPECT_THROW(solver.apply_fixed_boundary_fluxes(flux), std::invalid_argument);
+        EXPECT_EQ(calls, 0);
+        if (comm->getRank() != 0)
+            install();
+    }
+    solver.apply_fixed_boundary_fluxes(flux);
+    int total_calls = 0;
+    Teuchos::reduceAll(*comm, Teuchos::REDUCE_SUM, 1, &calls, &total_calls);
+    EXPECT_GT(total_calls, 0);
+}
+
 TEST(CoupledBlockOperatorTest, BoundaryAffineAndFixedFluxEquivalence)
 {
     const auto mesh = make_mesh(0);
