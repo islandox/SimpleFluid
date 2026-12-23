@@ -227,6 +227,34 @@ bool same_signature(std::span<const double> old, std::span<const double> newer, 
     return std::ranges::equal(old, newer, [=](double a, double b) { return agrees(a, b, tolerance); });
 }
 
+bool same_routed_signature(std::span<const double> coarse, std::span<const double> fine, double tolerance,
+    std::size_t orders, double number, double mass_kg, int shift)
+{
+    if (coarse.size() != fine.size() || orders > fine.size() || fine.size() - orders < 5 ||
+        !same_signature(coarse.first(orders), fine.first(orders), tolerance))
+        return false;
+    // Use the frozen dispersed inventory, excluding dissolved material which
+    // may be much larger. Never compare a packet count to a mass in kg.
+    const auto floor = [shift](double stock)
+    {
+        const double lifted = std::scalbn(1.e-12 * stock, shift);
+        return std::isfinite(lifted) && lifted > 0 ? lifted : 0.;
+    };
+    const double counts = floor(number), kg = floor(mass_kg);
+    const auto material = fine.size() - 5;
+    for (auto i = orders; i < fine.size(); ++i)
+    {
+        const double a = coarse[i], b = fine[i];
+        // Joins alternate count and kg. Material ends in lower count,
+        // lower kg and upper count after the two directional kg changes.
+        const bool count = i < material ? (i - orders) % 2 == 0 : i == material + 2 || i == material + 4;
+        if ((a == 0) != (b == 0) || (a != 0 && std::signbit(a) != std::signbit(b)) ||
+            !agrees(a, b, tolerance, count ? counts : kg))
+            return false;
+    }
+    return true;
+}
+
 namespace
 {
 SpeciesPhase exchange_phase(EqmomPhaseExchange phase)

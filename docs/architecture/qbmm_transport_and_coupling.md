@@ -199,6 +199,23 @@ Retained transfers contribute no join traffic and preserve count and film exchan
 
 The retention parent uses Legacy unless it passes the pre-check below. Its routed signature is compared with the two independently certified children. Children default to the [kernel-adapted rules](qbmm_kernel.md) with a tighter post-match raw tolerance of $512\epsilon$ plus the existing roundoff allowance, leaving room for the $4096\epsilon$ predecessor check. Unresolved candidates use the reference measure. Reference resolution also applies to the last parent/children comparison before depth exhaustion and to children of first-segment cubic panels sampling surviving masses below four times a positive physical minimum. For nonstationary panels, reference sampling also applies when every parent displacement satisfies $\tau_{film}|m'-m|\le32\epsilon m$. This guards against cancellation in the gross kg difference. These choices only select quadrature. Interior crossings still force repartitioning, and all native and gross channels must pass the same comparison.
 
+#### Experimental film quadrature
+
+These controls default to off. Use the same settings on every rank for
+the lifetime of the run.
+
+- `SIMPLEFLUID_EQMOM_SIGNATURE_FLOOR=1` leaves every segment moment
+  strictly relative. For ordinary comparisons only, gross join and cell
+  exchange channels may use a scale of $10^{-12}$ times the frozen
+  dispersed number or mass in kg, in the same binary lift as the packets.
+  Zero and sign must agree. An unavailable scale contributes no allowance.
+  This comparison cannot set or change the frozen retention flags.
+- `SIMPLEFLUID_EQMOM_K15=1` enables the [embedded check](qbmm_kernel.md#embedded-film-check)
+  on ordinary finite film roots. The policy is part of the rule cache key.
+- `SIMPLEFLUID_EQMOM_PEAK_WHEELER=6:tail5` combines the scoped six-node
+  peak rule with a five-node retry on eligible low-probability Beta tails.
+  The peak and tail attempts are mutually exclusive.
+
 #### Experimental peak recovery
 
 `SIMPLEFLUID_EQMOM_PEAK_WHEELER` defaults to off (`0`). Set `6` (alias
@@ -465,7 +482,8 @@ are the independent rank maxima. This uses the existing reduction.
 Set `SIMPLEFLUID_EQMOM_PANEL_TRACE=1` to report rank-local Boussinesq
 source batch totals after worker completion. The appended `peak_wheeler` field counts attempts, certified donor rules,
 construction or certification fallbacks, and speculative unwinds. A cached
-rule can unwind more than once. The original method bins follow
+rule can unwind more than once. The appended `order15` counts embedded
+root tests. The original method bins follow
 the private `PanelMethod` enumeration through `Reference`. The separate
 `beta_laguerre`, `orders_10_12` and `raw_10_12` fields report finite Beta
 Laguerre builds, higher order attempts and their terminal raw misses

@@ -121,6 +121,8 @@ WheelerMode wheeler_mode(const EqmomImplicitFilm& film)
         return WheelerMode::R6;
     if (value == "4")
         return WheelerMode::R4;
+    if (value == "6:tail5")
+        return WheelerMode::R6Tail5;
     if (value == "6:all")
         return WheelerMode::All6;
     if (value == "4:all")
@@ -407,6 +409,12 @@ private:
     std::size_t species;
     RetentionMode mode;
     const WheelerMode wheeler;
+    const bool k15 = eqmom_source_detail::k15_enabled();
+    const bool split_signature = []
+    {
+        const char* value = std::getenv("SIMPLEFLUID_EQMOM_SIGNATURE_FLOOR");
+        return value && std::string_view(value) == "1";
+    }();
     using FrozenLaw = eqmom_source_detail::FrozenMassFilmLaw;
     const FrozenLaw::Enclosure* enclosure() const
     {
@@ -1024,6 +1032,7 @@ private:
                                              : EqmomSegmentCoordinate{work.schema, component.segment};
         auto& raw = component.positive_rules;
         auto key = rule_key(component, lo, hi, retries, policy, at_zero_lower, at_zero_upper);
+        key.k15 = k15 && reason == LegacyReason::Count && !at_zero_lower && !at_zero_upper;
         if (trial)
             key.wheeler = trial->mode;
         // Only a rule independent of the mutable raw-panel cache may
@@ -1372,10 +1381,14 @@ private:
                     // A local match at the ordinary gate can still amplify
                     // through repeated film updates (Step 12 and Run 29).
                     // Reserve four bits of margin only for speculation.
-                    const double tolerance = work.controls.integration_relative_tolerance;
-                    if (same_signature(routed_signature(component, coarse, shift, coarse_values),
-                            routed_signature(component, fine, shift, fine_values),
-                            attempt.speculative ? tolerance / 16 : tolerance))
+                    const double tolerance =
+                        work.controls.integration_relative_tolerance / (attempt.speculative ? 16 : 1);
+                    const auto a = routed_signature(component, coarse, shift, coarse_values);
+                    const auto b = routed_signature(component, fine, shift, fine_values);
+                    if (same_signature(a, b, tolerance) ||
+                        (split_signature && reference_children == LegacyReason::Count && remaining > 2 &&
+                            same_routed_signature(a, b, tolerance, work.schema.total_moment_width(), work.pre.number,
+                                work.pre.scaled_mass * work.schema.mass_scale_kg(), shift)))
                     {
                         routed.insert(routed.end(), fine.begin(), fine.end());
                         used_wheeler |= attempt.speculative;

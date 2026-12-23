@@ -54,10 +54,38 @@ void compare_film(const EqmomPopulationAdvance& observed, const EqmomPopulationA
     }
 }
 
+TEST(EqmomFilmRuleReuseTest, LiftedExchangeFloorKeepsNativeOrdersAndDirectionalSupport)
+{
+    // Two native orders, one join and the five cell channels.
+    constexpr double tolerance = 2e-9;
+    std::array<double, 11> a;
+    a.fill(1.e-20);
+    for (std::size_t i = 0; i < a.size(); ++i)
+    {
+        SCOPED_TRACE(i);
+        auto b = a;
+        b[i] *= 2;
+        const auto compare = [&](double count, double mass, int shift)
+        { return E::same_routed_signature(a, b, tolerance, 2, count, mass, shift); };
+        const bool count = i == 2 || i == 4 || i == 8 || i == 10;
+        EXPECT_FALSE(compare(1., 1., 0));
+        EXPECT_EQ(compare(1., 0., 4), count);
+        EXPECT_EQ(compare(0., 1., 4), !count && i >= 2);
+        EXPECT_FALSE(compare(0., 0., 4));
+        b[i] = -a[i];
+        EXPECT_FALSE(compare(1., 1., 4));
+        b[i] = 0;
+        EXPECT_FALSE(compare(1., 1., 4));
+    }
+}
+
 TEST(EqmomFilmRuleReuseTest, WheelerCacheSeparatesPolicyAndStandardReplay)
 {
     using eqmom_source_detail::WheelerMode;
     const E::FilmRules::Key standard{};
+    auto embedded = standard;
+    embedded.k15 = true;
+    EXPECT_FALSE(standard.matches(embedded));
     auto r6 = standard;
     r6.wheeler = WheelerMode::R6;
     auto r4 = r6;

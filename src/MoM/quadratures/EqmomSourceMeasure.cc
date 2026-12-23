@@ -14,10 +14,12 @@
 #include <cfenv>
 #include <cmath>
 #include <cstdint>
+#include <cstdlib>
 #include <iterator>
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <span>
 #include <stdexcept>
 #include <utility>
 #if defined(__x86_64__) || defined(__i386__)
@@ -217,6 +219,66 @@ constexpr std::array gauss_x{0.095012509837637440, 0.28160355077925891, 0.458016
     0.75540440835500303, 0.86563120238783174, 0.94457502307323258, 0.98940093499164993};
 constexpr std::array gauss_w{0.18945061045506850, 0.18260341504492359, 0.16915651939500254, 0.14959598881657673,
     0.12462897125553387, 0.095158511682492785, 0.062253523938647893, 0.027152459411754095};
+
+struct KronrodNode
+{
+    double x, gauss, kronrod;
+};
+
+// G7 is embedded at the odd indices of the symmetric K15 rule.
+constexpr std::array<KronrodNode, 15> kronrod_nodes{{
+    {-0.9914553711208126, 0., 0.022935322010529224},
+    {-0.9491079123427585, 0.1294849661688697, 0.06309209262997856},
+    {-0.8648644233597691, 0., 0.10479001032225019},
+    {-0.7415311855993945, 0.27970539148927664, 0.14065325971552592},
+    {-0.5860872354676911, 0., 0.1690047266392679},
+    {-0.4058451513773972, 0.3818300505051189, 0.19035057806478542},
+    {-0.20778495500789848, 0., 0.20443294007529889},
+    {0., 0.4179591836734694, 0.20948214108472782},
+    {0.20778495500789848, 0., 0.20443294007529889},
+    {0.4058451513773972, 0.3818300505051189, 0.19035057806478542},
+    {0.5860872354676911, 0., 0.1690047266392679},
+    {0.7415311855993945, 0.27970539148927664, 0.14065325971552592},
+    {0.8648644233597691, 0., 0.10479001032225019},
+    {0.9491079123427585, 0.1294849661688697, 0.06309209262997856},
+    {0.9914553711208126, 0., 0.022935322010529224},
+}};
+
+static_assert(
+    []
+    {
+        std::array<double, 14> gauss{};
+        std::array<double, 24> kronrod{};
+        double previous = -1.;
+        for (std::size_t i = 0; i < kronrod_nodes.size(); ++i)
+        {
+            const auto [x, g, k] = kronrod_nodes[i];
+            const auto mirror = kronrod_nodes[kronrod_nodes.size() - 1 - i];
+            if (!(previous < x && x < 1. && k > 0. && (i % 2 ? g > 0. : g == 0.) && x == -mirror.x &&
+                    g == mirror.gauss && k == mirror.kronrod))
+                return false;
+            previous = x;
+            double power = 1.;
+            for (std::size_t order = 0; order < kronrod.size(); ++order)
+            {
+                kronrod[order] += k * power;
+                if (order < gauss.size())
+                    gauss[order] += g * power;
+                power *= x;
+            }
+        }
+        constexpr double tolerance = 8 * std::numeric_limits<double>::epsilon();
+        for (std::size_t order = 0; order < kronrod.size(); ++order)
+        {
+            const double exact = order % 2 ? 0. : 2. / static_cast<double>(order + 1);
+            if (const double residual = kronrod[order] - exact; residual < -tolerance || residual > tolerance)
+                return false;
+            if (order < gauss.size())
+                if (const double residual = gauss[order] - exact; residual < -tolerance || residual > tolerance)
+                    return false;
+        }
+        return true;
+    }());
 
 // Integer powers already resolve with Gauss-Legendre in the linear coordinate.
 bool needs_endpoint_rule(double shape)
@@ -497,6 +559,40 @@ bool converged(const Moments& got, const Moments& expected, const Moments& refer
     return true;
 }
 
+bool evaluate_kronrod(
+    const Panel& panel, double count, PanelNodes& nodes, Moments& gauss, Moments& kronrod, PanelStatistics* stats)
+{
+    if (stats)
+        ++stats->orders[kronrod_nodes.size()];
+    Sums gs, ks;
+    double previous = panel.lo;
+    for (const auto [x, g, k] : kronrod_nodes)
+    {
+        if (stats)
+            ++stats->density_evaluations;
+        auto node = panel.evaluate(std::fma(.5, x, .5));
+        if (!(previous < node.local && node.local < panel.hi))
+            return false;
+        previous = node.local;
+        if (g > 0.)
+        {
+            const double weight = node.weight * ((g * .5) * count);
+            if (!(weight > 0. && std::isfinite(weight)))
+                return false;
+            add_moments(gs, node.local, weight);
+        }
+        node.weight *= (k * .5) * count;
+        if (!(node.weight > 0. && std::isfinite(node.weight)))
+            return false;
+        add_moments(ks, node.local, node.weight);
+        nodes.values[nodes.used++] = node;
+    }
+    gauss = moments(gs);
+    kronrod = moments(ks);
+    const auto finite = [](double value) { return std::isfinite(value); };
+    return std::ranges::all_of(gauss, finite) && std::ranges::all_of(kronrod, finite);
+}
+
 bool below_normal(double order)
 {
     return order < std::numeric_limits<double>::min();
@@ -644,6 +740,46 @@ void append_panel(const Panel& panel, double left, double right, double count, c
     append_panel(panel, middle, right, count, second, right_nodes, reference, tolerance / 2, coordinate_roundoff,
         depth - 1, nodes, decisions, negligible_splits_left, stats);
 }
+
+void append_kronrod_root(const Panel& panel, double count, const Moments& reference, double tolerance,
+    double coordinate_roundoff, std::vector<MeasureNode>& output, std::vector<PositiveRuleCache::Decision>* decisions,
+    PanelStatistics* stats)
+{
+    PanelNodes nodes;
+    Moments gauss, kronrod;
+    const bool valid = evaluate_kronrod(panel, count, nodes, gauss, kronrod, stats);
+    if (valid)
+    {
+        const bool accepted = converged(kronrod, gauss, reference, tolerance, coordinate_roundoff);
+        if (decisions)
+            decisions->push_back({gauss, kronrod, 0, accepted});
+        if (accepted)
+        {
+            output.insert(output.end(), nodes.values.begin(), nodes.values.begin() + nodes.used);
+            return;
+        }
+    }
+
+    nodes.used = 0;
+    const auto whole = evaluate_panel(panel, 0., 1., count, &nodes, nullptr, stats);
+    if (valid && nodes.used == nodes.values.size() &&
+        std::ranges::all_of(
+            nodes.values, [&](const auto& node) { return panel.lo < node.local && node.local < panel.hi; }) &&
+        std::ranges::all_of(whole, [](double value) { return std::isfinite(value); }))
+    {
+        const bool accepted = converged(whole, kronrod, reference, tolerance, coordinate_roundoff);
+        if (decisions)
+            decisions->push_back({kronrod, whole, 0, accepted});
+        if (accepted)
+        {
+            output.insert(output.end(), nodes.values.begin(), nodes.values.end());
+            return;
+        }
+    }
+    append_panel(panel, 0., 1., count, whole, nodes, reference, tolerance, coordinate_roundoff, maximum_panel_depth,
+        output, decisions, nullptr, stats);
+}
+
 using eqmom_coordinate_detail::EqmomSegmentCoordinate;
 using eqmom_coordinate_detail::ScaledMass;
 using eqmom_coordinate_detail::Sum;
@@ -849,6 +985,12 @@ std::array<double, 5> eqmom_restricted_moments(
 
 namespace SimpleFluid::Reacting::eqmom_source_detail
 {
+bool k15_enabled()
+{
+    const auto* flag = std::getenv("SIMPLEFLUID_EQMOM_K15");
+    return flag && flag[0] == '1' && flag[1] == '\0';
+}
+
 Moments cached_restricted_moments(EqmomKernelKind kind, const EqmomPrimaryComponent& component, double lo, double hi,
     EndpointTailCache& tails, PanelStatistics* stats)
 {
@@ -1216,10 +1358,24 @@ public:
     {
         if (!trial.order() || r.kernel != EqmomKernelKind::Beta || r.mapped_lower || r.mapped_upper || r.refinement)
             return {};
+        const auto terminal = failure;
+        unsigned order = trial.order();
+        if (terminal != PanelFailure::PeakClearance)
+        {
+            // Only rescue unresolved low-probability intervals after the
+            // static rules. Exclude narrow conditional distributions where
+            // the monomial pivots lose rank. This is a dispatch screen only.
+            if (trial.mode != WheelerMode::R6Tail5 ||
+                (terminal != PanelFailure::OrderSix && terminal != PanelFailure::FiveOrders) ||
+                reference[0] > r.component.weight / 64 ||
+                reference[2] / reference[1] <= (1. + 0x1p-10) * (reference[1] / reference[0]))
+                return {};
+            order = 5;
+        }
         if (stats)
             ++stats->wheeler_attempts;
         SmallRule rule;
-        if (build_peak_wheeler(r, trial.order(), reference, rule, stats) && certify(r, rule.active()) &&
+        if (build_peak_wheeler(r, order, reference, rule, stats) && certify(r, rule.active()) &&
             std::ranges::all_of(rule.active(), [](const auto& n) { return std::isnormal(n.weight); }))
         {
             std::vector<MeasureNode> result(rule.active().begin(), rule.active().end());
@@ -1230,7 +1386,7 @@ public:
         }
         if (stats)
             ++stats->wheeler_fallbacks;
-        failure = PanelFailure::PeakClearance;
+        failure = terminal;
         return {};
     }
 
@@ -1407,12 +1563,13 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
                     auto candidate = adapted.integrate(request, narrow);
                     if (candidate.empty() && routed && !narrow)
                     {
-                        if (trial && adapted.terminal() == PanelFailure::PeakClearance && !negligible &&
-                            std::ranges::all_of(reference, [](double x) { return std::isnormal(x); }) &&
+                        const bool peak = adapted.terminal() == PanelFailure::PeakClearance;
+                        if (!peak)
+                            candidate = adapted.recover(request);
+                        if (candidate.empty() && trial && (peak || trial->mode == WheelerMode::R6Tail5) &&
+                            !negligible && std::ranges::all_of(reference, [](double x) { return std::isnormal(x); }) &&
                             std::ranges::all_of(bounds, [](double x) { return std::isnormal(x); }))
                             candidate = adapted.wheeler(request, *trial);
-                        else
-                            candidate = adapted.recover(request);
                     }
                     if (stats && routed && candidate.empty())
                     {
@@ -1476,6 +1633,13 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
         const double width = component.width;
         const double deviation = kernel.beta ? std::sqrt(mean * (1 - mean)) * std::sqrt(width / (1 + width))
                                              : std::sqrt(mean) * std::sqrt(width);
+        const auto normal = [](double value) { return std::isnormal(value); };
+        bool k15 = (retention || routed) && k15_enabled() && std::isfinite(hi) && !mapped_at_lower &&
+                   !mapped_at_upper && !cluster_upper && !refinement && !narrow && !shift && !density_shift &&
+                   !mixed_beta && !negligible && reason != LegacyReason::NearMinimum &&
+                   reason != LegacyReason::Cancellation && reason != LegacyReason::FinalDepth &&
+                   reason != LegacyReason::Explicit && std::ranges::all_of(reference, normal) &&
+                   std::ranges::all_of(bounds, normal);
         std::vector<double> cuts{lo, hi};
         const auto insert_cut = [&](double offset)
         {
@@ -1483,10 +1647,15 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
             if (lo < cut && cut < hi)
                 cuts.push_back(cut);
         };
-        for (const double offset : {-8.0, -2.0, 0.0, 2.0, 8.0})
-            insert_cut(offset);
-        if (!kernel.beta && lo < width && width < hi)
-            cuts.push_back(width);
+        const auto reset_cuts = [&]
+        {
+            cuts.assign({lo, hi});
+            for (const double offset : {-8.0, -2.0, 0.0, 2.0, 8.0})
+                insert_cut(offset);
+            if (!kernel.beta && lo < width && width < hi)
+                cuts.push_back(width);
+        };
+        reset_cuts();
 
         constexpr double epsilon = std::numeric_limits<double>::epsilon();
         const double tolerance = std::ldexp(4e-12, -static_cast<int>(refinement));
@@ -1499,6 +1668,21 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
         std::vector<MeasureNode> nodes;
         nodes.reserve(2 * gauss_x.size());
         EndpointRules rules;
+        struct PendingPanels
+        {
+            // Six initial Beta intervals and at most two new intervals for each retry cut.
+            std::array<PositiveRuleCache::Panel, 14> entries;
+            std::size_t size = 0;
+            bool consulted = false;
+        };
+        std::optional<PendingPanels> pending;
+        if (k15 && cache)
+            pending.emplace();
+        const auto find_panel = [](auto& panels, double left, double right, bool embedded)
+        {
+            return std::ranges::find_if(panels,
+                [&](const auto& panel) { return panel.lo == left && panel.hi == right && panel.k15 == embedded; });
+        };
         const auto integrate = [&]
         {
             std::ranges::sort(cuts);
@@ -1516,6 +1700,12 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
                         [&](Panel panel)
                         {
                             panel.density_shift = density_shift;
+                            if (k15 && !panel.endpoint && !panel.cluster_lower && !panel.cluster_upper)
+                            {
+                                append_kronrod_root(panel, count, reference, panel_tolerance, coordinate_roundoff,
+                                    output, decisions, stats);
+                                return;
+                            }
                             const double end = panel.end();
                             for (unsigned j = 0; j < subdivisions; ++j)
                             {
@@ -1544,11 +1734,21 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
                                         : nullptr;
                 if (telemetry)
                     ++telemetry->lookups;
-                cache->consulted = true;
-                auto previous = std::ranges::find_if(
-                    cache->panels, [&](const auto& panel) { return panel.lo == left_cut && panel.hi == right_cut; });
-                if (previous == cache->panels.end() || previous->density_shift != density_shift ||
-                    !std::ranges::all_of(previous->decisions,
+                auto previous = find_panel(cache->panels, left_cut, right_cut, k15);
+                auto* reusable = previous == cache->panels.end() ? nullptr : &*previous;
+                PositiveRuleCache::Panel* staged_panel = nullptr;
+                if (pending)
+                {
+                    pending->consulted = true;
+                    auto staged = std::span(pending->entries).first(pending->size);
+                    const auto found = find_panel(staged, left_cut, right_cut, true);
+                    if (found != staged.end())
+                        reusable = staged_panel = &*found;
+                }
+                else
+                    cache->consulted = true;
+                if (!reusable || reusable->density_shift != density_shift ||
+                    !std::ranges::all_of(reusable->decisions,
                         [&](const auto& decision)
                         {
                             return decision.accepted ==
@@ -1558,45 +1758,111 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
                         }))
                 {
                     if (telemetry)
-                        ++(previous == cache->panels.end()             ? telemetry->cold
-                            : previous->density_shift != density_shift ? telemetry->shift
+                        ++(!reusable                                   ? telemetry->cold
+                            : reusable->density_shift != density_shift ? telemetry->shift
                                                                        : telemetry->decisions);
-                    PositiveRuleCache::Panel panel{left_cut, right_cut, {}, {}, density_shift};
+                    PositiveRuleCache::Panel panel{left_cut, right_cut, {}, {}, density_shift, k15};
                     integrate_panel(panel.nodes, &panel.decisions);
-                    ++cache->revision;
-                    if (previous == cache->panels.end())
+                    if (pending)
+                    {
+                        if (!staged_panel)
+                        {
+                            if (pending->size == pending->entries.size())
+                                throw PanelRuleFailure("EQMOM embedded rule exceeded stationary cache staging.");
+                            staged_panel = &pending->entries[pending->size++];
+                        }
+                        *staged_panel = std::move(panel);
+                        reusable = staged_panel;
+                    }
+                    else if (previous == cache->panels.end())
                     {
                         cache->panels.push_back(std::move(panel));
-                        previous = std::prev(cache->panels.end());
+                        reusable = &cache->panels.back();
+                        ++cache->revision;
                     }
                     else
+                    {
                         *previous = std::move(panel);
+                        ++cache->revision;
+                    }
                 }
                 else if (telemetry)
                     ++telemetry->hits;
-                nodes.insert(nodes.end(), previous->nodes.begin(), previous->nodes.end());
+                nodes.insert(nodes.end(), reusable->nodes.begin(), reusable->nodes.end());
             }
             Sums sums;
             for (const auto& node : nodes)
                 add_moments(sums, node.local, node.weight);
             return moments(sums);
         };
-        auto raw = integrate();
-        if (kernel.beta && kernel.a >= 1 && kernel.b >= 1 && !converged(raw, reference, reference, tolerance * 8))
+        const auto certify = [&]
         {
-            // For a narrow skewed Beta, both rules on a long outer panel
-            // can miss the same tail just beyond eight deviations. Resolve
-            // that tail before retrying the unchanged analytic certificate.
-            const auto original_cuts = cuts.size();
-            for (const double offset : {-32., -16., 16., 32.})
-                insert_cut(offset);
-            if (cuts.size() > original_cuts)
-                raw = integrate();
+            auto raw = integrate();
+            if (kernel.beta && kernel.a >= 1 && kernel.b >= 1 && !converged(raw, reference, reference, tolerance * 8))
+            {
+                // For a narrow skewed Beta, both rules on a long outer panel
+                // can miss the same tail just beyond eight deviations. Resolve
+                // that tail before retrying the unchanged analytic certificate.
+                const auto original_cuts = cuts.size();
+                for (const double offset : {-32., -16., 16., 32.})
+                    insert_cut(offset);
+                if (cuts.size() > original_cuts)
+                    raw = integrate();
+            }
+            if (!converged(raw, reference, reference, tolerance * 8))
+                throw PanelRuleFailure("EQMOM positive rule failed restricted-moment reproduction.");
+            if (!match_and_certify(nodes, reference, raw, coordinate, tolerance, shift, mixed_beta, stats))
+                throw PanelRuleFailure("EQMOM positive rule failed its moment-matched certificate.");
+        };
+        if (k15)
+        {
+            bool certified = false;
+            try
+            {
+                certify();
+                certified = true;
+            }
+            catch (const PhysicalRuleFailure&)
+            {
+                if (stats)
+                    ++stats->kg_failures;
+            }
+            catch (const std::invalid_argument&)
+            {
+                if (stats)
+                    ++stats->candidate_exceptions;
+            }
+            catch (const std::runtime_error&)
+            {
+                if (stats)
+                    ++stats->candidate_exceptions;
+            }
+            if (certified)
+            {
+                if (pending)
+                {
+                    cache->consulted |= pending->consulted;
+                    for (auto& panel : std::span(pending->entries).first(pending->size))
+                    {
+                        const auto left = std::ranges::lower_bound(cuts, panel.lo);
+                        if (left == cuts.end() || *left != panel.lo || std::next(left) == cuts.end() ||
+                            *std::next(left) != panel.hi)
+                            continue;
+                        auto previous = find_panel(cache->panels, panel.lo, panel.hi, true);
+                        if (previous == cache->panels.end())
+                            cache->panels.push_back(std::move(panel));
+                        else
+                            *previous = std::move(panel);
+                        ++cache->revision;
+                    }
+                }
+                return nodes;
+            }
+            pending.reset();
+            k15 = false;
+            reset_cuts();
         }
-        if (!converged(raw, reference, reference, tolerance * 8))
-            throw PanelRuleFailure("EQMOM positive rule failed restricted-moment reproduction.");
-        if (!match_and_certify(nodes, reference, raw, coordinate, tolerance, shift, mixed_beta, stats))
-            throw PanelRuleFailure("EQMOM positive rule failed its moment-matched certificate.");
+        certify();
         return nodes;
     }
     catch (const SubnormalRestrictionFailure&)
