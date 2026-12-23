@@ -599,6 +599,76 @@ PanelChoice choose_kernel_panel(const PanelRequest& request)
     return std::isfinite(request.hi) ? finite_panel(*shape, request) : gamma_tail(*shape, request);
 }
 
+namespace
+{
+struct Shoulder
+{
+    double edge, variation, curvature;
+    bool left;
+};
+
+std::optional<Shoulder> beta_shoulder(const PanelRequest& r, Shape shape)
+{
+    if (!shape.beta || !shape.interior_peak() || r.refinement || r.mapped_lower || r.mapped_upper || r.peak)
+        return {};
+    const double mode = shape.stationary(), h = r.hi - r.lo;
+    const bool left = r.hi < mode;
+    if (!(left || r.lo > mode))
+        return {};
+    const double edge = left ? r.hi : r.lo;
+    const double a = (shape.a - 1) / edge, b = (shape.b - 1) / (1 - edge);
+    const double v = h * std::abs(a - b), q = .5 * h * h * (a / edge + b / (1 - edge));
+    if (!(v > 3 && std::isfinite(v) && std::isfinite(q)))
+        return {};
+    return Shoulder{edge, v, q, left};
+}
+
+// The finite panel remains the authority. All tabulated nodes must fit,
+// and all five orders must pass against the original two-sided target.
+bool beta_laguerre(Shape shape, const PanelRequest& r, unsigned order, SmallRule& rule, PanelStatistics* stats)
+{
+    const auto side = beta_shoulder(r, shape);
+    if (!side || side->variation < 36 || (order != 8 && order != 10) || !small_laguerre(order, rule))
+        return false;
+    const Point anchor = point(side->edge);
+    const RelativeDensity relative(shape, anchor);
+    BinaryScale base(r.component.weight);
+    base.multiply(r.hi - r.lo);
+    base.divide(side->variation);
+    const double log_base = anchor_density(shape, anchor, base, stats);
+    if (stats)
+        stats->density_evaluations += rule.size;
+    for (auto& node : rule.active())
+    {
+        const double t = node.local;
+        if (!(t < side->variation))
+            return false;
+        const auto x = map_point(r, t / side->variation, side->left, true);
+        node = {x.local, base.weight(node.weight, log_base + (relative(x) + t))};
+    }
+    if (side->left)
+        std::ranges::reverse(rule.active());
+    return true;
+}
+} // namespace
+
+PanelChoice static_beta_panel(const PanelRequest& r)
+{
+    const auto shape = parameters(r);
+    if (!shape)
+        return {};
+    const auto side = beta_shoulder(r, *shape);
+    if (!side)
+        return {};
+    const double v = side->variation, q = side->curvature;
+    // Work screens only. The relative density varies on the scale h/V.
+    if (v >= 36 && q <= .013 * v * v)
+        return {PanelMethod::BetaLaguerre, !side->left && q <= .005 * v * v ? 8u : 10u};
+    if (r.lo > 0 && r.hi < 1 && q <= 8 && (v <= 15 || (v <= 17 && q >= 3)))
+        return {PanelMethod::Legendre, v <= 7 ? 10u : 12u};
+    return {};
+}
+
 PanelChoice routed_rescue(const PanelRequest& r)
 {
     using enum PanelMethod;
@@ -671,16 +741,21 @@ CandidateStatus build_kernel_panel(const PanelRequest& request, const PanelChoic
         case Legendre:
         case PeakLegendre:
             if (finite && !left && !right && !mapped &&
-                (choice.method == Legendre ? (choice.order <= 6 || choice.order == 8)
-                                           : request.peak && shape->interior_peak() && choice.order == 8))
+                (choice.method == Legendre
+                        ? (choice.order <= 6 || choice.order == 8 || choice.order == 10 || choice.order == 12)
+                        : request.peak && shape->interior_peak() && choice.order == 8))
                 built = build_finite(*shape, request, choice.order, false, scratch, rule, stats);
+            break;
+        case BetaLaguerre:
+            built = beta_laguerre(*shape, request, choice.order, rule, stats);
             break;
         case ShoulderJacobi:
             if (finite && !mapped && shape->interior_peak())
                 built = build_shoulder(*shape, request, choice.order, scratch, rule, stats);
             break;
         case ShiftedLaguerre:
-            if (!finite && !left && !mapped && request.lo / shape->scale >= std::max(shape->a - 1, 0.))
+            if (choice.order <= 6 && !finite && !left && !mapped &&
+                request.lo / shape->scale >= std::max(shape->a - 1, 0.))
                 built = build_tail(*shape, request, choice.order, rule, stats);
             break;
         case MappedJacobi:
