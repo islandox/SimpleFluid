@@ -113,7 +113,7 @@ struct Configuration
     double density = 8., expansion = 0., compressibility = 0.;
     double slip = 0., ordinary_gas_moles = 0.;
     bool stratified = false, walls = false, supplied_drift = false, capillary = false;
-    bool seed_all_layers = false;
+    bool seed_all_layers = false, reacting_vapor = false;
     std::optional<Scheme> scheme;
 };
 
@@ -134,7 +134,8 @@ struct Vessel
           config(configuration)
     {
         catalog = std::make_shared<const SpeciesCatalog>(std::vector<SpeciesDefinition>{
-            {1, "L", 1., {{"L", 1.}}, {SpeciesPhase::Liquid}}, {2, "H", 1., {{"H", 1.}}, {SpeciesPhase::Liquid}},
+            {1, "L", 1., {{config.reacting_vapor ? "V" : "L", 1.}}, {SpeciesPhase::Liquid}},
+            {2, "H", 1., {{"H", 1.}}, {SpeciesPhase::Liquid}},
             {vapor_id, vapor_name, 1., {{"V", 1.}},
                 {SpeciesPhase::Dissolved, SpeciesPhase::Dispersed, SpeciesPhase::Resolved}}});
         gas = make_ideal_gas_mixture(catalog,
@@ -151,6 +152,9 @@ struct Vessel
         options.maximum_pressure = 32.;
         options.linear.preconditioner = LinearPreconditioner::None;
         options.linear.tolerance = 1e-12;
+        if (config.reacting_vapor)
+            options.qbmm_eos_law_identities = {
+                ThermalLawIdentity{"reacting escape test liquid", 1, catalog->fingerprint()}, std::nullopt};
         options.phase_roles = {{Flow::PhaseRole::BulkLiquid, "pool"},
             {config.scheme ? Flow::PhaseRole::DispersedGas : Flow::PhaseRole::BulkGas,
                 config.scheme ? family_name : "ordinary gas"}};
@@ -178,6 +182,9 @@ struct Vessel
         {
             options.wall_momentum.policy = Flow::WallMomentumPolicy::PhysicalViscousWalls;
             options.mixture_dynamic_viscosity = [](auto, auto) { return .04; };
+            if (config.reacting_vapor)
+                options.qbmm_mixture_viscosity_identity =
+                    ThermalLawIdentity{"reacting escape test viscosity", 1, catalog->fingerprint()};
             for (const auto* name : {"xmin", "xmax", "ymin", "ymax", "zmin", cap})
                 options.wall_momentum.patches[name] = {};
             options.wall_momentum.patches[cap].condition = Flow::WallVelocityCondition::MovingFreeSurfaceCap;
@@ -270,6 +277,16 @@ struct Vessel
     }
 };
 
+ReactingMixtureOptions reacting_vapor_controls(const Vessel& v, MixtureVentedSurfaceOptions surface)
+{
+    auto controls = v.reacting(std::move(surface));
+    controls.mechanism = std::make_shared<const ReactionMechanism>(v.catalog,
+        std::vector<ReactionDefinition>{{1, "liquid to dissolved vapor",
+            {{1, SpeciesPhase::Liquid, -1., {}}, {vapor_id, SpeciesPhase::Dissolved, 1., {}}}, 0.}},
+        v.gas->energy_convention());
+    return controls;
+}
+
 class LowMachVentedSurfaceEscape : public testing::Test
 {
     void SetUp() override
@@ -336,13 +353,13 @@ double receiver_amount(const FreeSurfaceDiagnostics& d)
 
 void check_open_budget(const Inventory& before, const Inventory& after, const Coupler::Diagnostics& d,
     const Flow::EqmomEscapeReceipt* escape = nullptr, double birth_count = 0.,
-    std::span<const double> film_moments = {})
+    std::span<const double> film_moments = {}, std::array<double, 3> chemical_change = {})
 {
     const double lost_mass = escape ? escape->mass_kg : 0.;
     for (std::size_t s = 0; s < before.moles.size(); ++s)
     {
         const double lost_moles = escape ? escape->species_moles[s] : 0.;
-        near(after.moles[s] + lost_moles, before.moles[s], before.moles[s]);
+        near(after.moles[s] + lost_moles, before.moles[s] + chemical_change[s], before.moles[s]);
     }
     near(after.mass + lost_mass, before.mass, before.mass);
     const double lost_energy = escape ? escape->internal_energy_J : 0.;
@@ -901,14 +918,15 @@ TEST_F(LowMachVentedSurfaceEscape, IntactLastStepEscapeMustMatchTheFamilyAndAmbi
     reject([](auto& packet) { packet.exported_enthalpy_J = packet.internal_energy_J; });
     reject([](auto& packet) { packet.count *= .5; });
     reject([](auto& packet) { packet.mass_kg = -packet.mass_kg; });
-    reject([](auto& packet)
-    {
-        packet.count = packet.mass_kg = packet.material_volume_m3 = packet.internal_energy_J = 0.;
-        packet.boundary_pressure_work_J = packet.exported_enthalpy_J = 0.;
-        std::ranges::fill(packet.species_moles, 0.);
-        std::ranges::fill(packet.moments.moments, 0.);
-        // A nonzero impulse alone cannot cross an idle cap.
-    });
+    reject(
+        [](auto& packet)
+        {
+            packet.count = packet.mass_kg = packet.material_volume_m3 = packet.internal_energy_J = 0.;
+            packet.boundary_pressure_work_J = packet.exported_enthalpy_J = 0.;
+            std::ranges::fill(packet.species_moles, 0.);
+            std::ranges::fill(packet.moments.moments, 0.);
+            // A nonzero impulse alone cannot cross an idle cap.
+        });
     reject(
         [](auto& packet)
         {
@@ -963,6 +981,95 @@ TEST_F(LowMachVentedSurfaceEscape, IntactContinuousSupportMustFitTheInternalPres
     v.initialize();
     Coupler qualified(v.flow, v.reacting(intact_surface(v)));
     EXPECT_GT(qualified.preview(dt).diagnostics().flow.eqmom_escape.at(vapor)->mass_kg, 0.);
+}
+
+TEST_F(LowMachVentedSurfaceEscape, SignedDissolvedSourceSurvivesCheckpointAndRejectsResealedGrossChanges)
+{
+    namespace wire = coupled_restart_io;
+    constexpr double initial = .0625;
+    for (double extent : {.015625, -.015625})
+    {
+        SCOPED_TRACE(extent);
+        Vessel v({0., 1.}, {0., 1.}, false, {.reacting_vapor = true});
+        for (auto& cell : v.initial.cells)
+        {
+            cell.phases[solution].moles[0] -= initial;
+            cell.phases[solution].moles[2] = initial;
+        }
+        v.initialize();
+        auto controls = reacting_vapor_controls(v, v.surface(false));
+        controls.source_identity = "signed dissolved vapor extent";
+        controls.source = [extent](const CoupledReactionContext&, double)
+        {
+            ReactionSourceInput input;
+            input.integratedExtents = {{1, extent}};
+            return input;
+        };
+        Coupler controller(v.flow, controls);
+        (void) controller.advance(dt);
+        const auto saved = controller.checkpoint();
+        const auto image = controller.serialize_coupled_restart();
+        const auto check = [&](int steps)
+        {
+            const auto& d = controller.diagnostics().vented_surface->surface;
+            const double net = steps * extent;
+            // All amounts in this closed, single-cell balance are exact dyadic fractions.
+            EXPECT_EQ(d.dissolved_gas_moles.at(vapor_name), initial + net);
+            EXPECT_EQ(d.net_source_gas_moles.value().at(vapor_name), net);
+            EXPECT_EQ((net > 0 ? d.generated_gas_moles : d.consumed_gas_moles).at(vapor_name), std::abs(net));
+            EXPECT_TRUE((net > 0 ? d.consumed_gas_moles : d.generated_gas_moles).empty());
+        };
+        check(1);
+        (void) controller.advance(dt);
+        check(2);
+        controller.restore(saved);
+        check(1);
+        const auto retained = controller.preview(dt);
+        const auto before = controller.serialize_coupled_restart();
+        const auto frame = coupled_restart_test::decode_envelope(image);
+        // Last species, then the empty family table. Refresh both checksums so
+        // the receiver must reconcile each compensated total with its report.
+        const auto tail = frame.vented.last(7 * wire::word_size);
+        for (size_t word : {0u, 2u, 4u})
+        {
+            std::vector<std::byte> damaged(frame.body.begin(), frame.body.end());
+            damaged.at((tail.data() - frame.body.data()) + word * wire::word_size) ^= std::byte{1};
+            Testing::QbmmRestart::append_restart_checksums(*v.mesh->owned_cell_map()->getComm(), damaged);
+            EXPECT_THROW(controller.restore_coupled_restart(damaged), std::exception);
+            EXPECT_EQ(controller.serialize_coupled_restart(), before);
+        }
+        // Change both reports and both accumulators consistently. Only
+        // physical closure against the unchanged dissolved stock can catch it.
+        if (extent > 0.)
+        {
+            wire::Writer report, replacement;
+            report.text(vapor_name);
+            report.number(extent);
+            replacement.number(2 * extent);
+            std::vector<std::byte> damaged(frame.body.begin(), frame.body.end());
+            auto remaining = frame.vented;
+            for (int i = 0; i < 2; ++i)
+            {
+                const auto entry = std::ranges::search(remaining, report.bytes);
+                ASSERT_FALSE(entry.empty());
+                const auto end = std::to_address(entry.end());
+                std::ranges::copy(replacement.bytes, damaged.begin() + (end - frame.body.data()) - wire::word_size);
+                remaining = remaining.subspan(end - remaining.data());
+            }
+            for (size_t word : {0u, 2u})
+                std::ranges::copy(
+                    replacement.bytes, damaged.begin() + (tail.data() - frame.body.data()) + word * wire::word_size);
+            Testing::QbmmRestart::append_restart_checksums(*v.mesh->owned_cell_map()->getComm(), damaged);
+            EXPECT_THROW(controller.restore_coupled_restart(damaged), std::exception);
+            EXPECT_EQ(controller.serialize_coupled_restart(), before);
+        }
+        controller.commit(retained);
+        check(2);
+        controller.restore_coupled_restart(image);
+        check(1);
+        (void) controller.advance(dt);
+        check(2);
+    }
 }
 
 TEST_F(LowMachVentedSurfaceEscape, SignedHeatingChangesHeightAtFixedAmbientPressure)
@@ -1284,35 +1391,76 @@ TEST_F(LowMachVentedSurfaceEscape, FullRingKineticTransportCrossesAxialFacesAndE
 TEST_F(LowMachVentedSurfaceEscape, ActiveBirthAndFilmWithEscapeAndStressFreeViscousCap)
 {
     constexpr double rate = .0625, film_coefficient = .5, equilibrium = .125;
-    Vessel v({0., 1., 2.}, {0., 1.}, false, {.slip = speed, .walls = true, .scheme = Scheme::KineticEuler});
+    constexpr double extent = .0078125;
+    constexpr std::array chemistry{
+        std::array{2 * extent, -extent}, std::array{0., 0.}, std::array{extent, -3 * extent}};
+    const Configuration config{.slip = speed, .walls = true, .reacting_vapor = true, .scheme = Scheme::KineticEuler};
+    Vessel v({0., 1., 2.}, {0., 1.}, false, config);
     v.initialize();
-    auto controls = v.reacting(v.surface(true));
-    const auto solution_enthalpy = std::make_shared<const PartialMolarEnthalpyLaw>(
-        PartialMolarEnthalpyLaw{{"analytic incompressible pool enthalpy", 1, v.catalog->fingerprint()}, bounds,
-            [](double t, double p, std::span<const double>)
-            {
-                return PartialMolarEnthalpyPoint{
-                    std::vector(3, energy_reference + cp_liquid * (t - initial_temperature) + p / 8.),
-                    std::vector(3, cp_liquid), std::vector(3, .125)};
-            }});
-    controls.eqmom_population = std::make_shared<const MixtureEqmomProvider>(
-        MixtureEqmomProvider{{"dissolved vapor feeds surface emission", 1, v.catalog->fingerprint()},
-            [mesh = v.mesh](const MixtureEqmomContext& context)
+    const auto& comm = *v.mesh->owned_cell_map()->getComm();
+    const auto layer = [](const Flow::Mesh& mesh, size_t cell)
+    { return mesh.cell_centroid(static_cast<LO>(cell)).z < 1. ? 0u : 1u; };
+    const auto options = [&](const Vessel& test_vessel, MixtureVentedSurfaceOptions surface)
+    {
+        auto controls = reacting_vapor_controls(test_vessel, std::move(surface));
+        controls.source_identity = "opposed layerwise vapor production and consumption";
+        controls.source = [mesh = test_vessel.mesh, layer, chemistry](const CoupledReactionContext& context, double)
+        {
+            ReactionSourceInput input;
+            const auto step =
+                std::min(static_cast<size_t>(context.reaction.environment.time / dt), chemistry.size() - 1);
+            input.integratedExtents = {{1, chemistry[step][layer(*mesh, context.owned_cell)]}};
+            return input;
+        };
+        const auto fingerprint = test_vessel.catalog->fingerprint();
+        const auto solution_enthalpy = std::make_shared<const PartialMolarEnthalpyLaw>(
+            PartialMolarEnthalpyLaw{{"analytic incompressible pool enthalpy", 1, fingerprint}, bounds,
+                [](double t, double p, std::span<const double>)
+                {
+                    return PartialMolarEnthalpyPoint{
+                        std::vector(3, energy_reference + cp_liquid * (t - initial_temperature) + p / 8.),
+                        std::vector(3, cp_liquid), std::vector(3, .125)};
+                }});
+        controls.eqmom_population = std::make_shared<const MixtureEqmomProvider>(MixtureEqmomProvider{
+            {"dissolved vapor feeds surface emission", 1, fingerprint},
+            [mesh = test_vessel.mesh, layer](const MixtureEqmomContext& context)
             {
                 EqmomEventBatch events;
                 if (context.accepted_time < 2 * dt)
                     events.birth_kernels.push_back(make_eqmom_beta_birth_for_mean_mass(context.family, rate,
                         mean_masses[0], {EqmomBetaBirthWidthBasis::AbsoluteLocal, .5}, EqmomPhaseExchange::Dissolved));
-                else if (mesh->cell_centroid(static_cast<LO>(context.owned_cell)).z < 1.)
+                else if (layer(*mesh, context.owned_cell) == 0)
                     events.film = EqmomImplicitFilm{vapor_id, context.phase_volumes[solution],
                         [](const EqmomSecondaryPoint& point, std::uint32_t)
                         { return EqmomFilmValues{film_coefficient * point.local_coordinate, 1., equilibrium}; }};
                 return events;
             },
             solution_enthalpy});
-    Coupler coupler(v.flow, controls);
-    double vented = 0.;
-    for (int step = 0; step < 3; ++step)
+        return controls;
+    };
+    bool reject = false;
+    int rejections = 0;
+    const auto validate = [&](const MixtureVentedSurfaceDiagnostics& candidate)
+    {
+        EXPECT_GT(receiver_amount(candidate.surface), 0.);
+        if (reject && comm.getRank() == comm.getSize() - 1)
+        {
+            ++rejections;
+            throw std::runtime_error("Injected late failure with active vented gas accounting.");
+        }
+    };
+    auto surface = v.surface(true);
+    surface.validate_preview = validate;
+    Coupler coupler(v.flow, options(v, std::move(surface)));
+    const double initial_gas = inventory(v, v.flow->state()).moles[2];
+    const auto gas_amount = [](const GasMolesBySpecies& amounts)
+    {
+        const auto it = amounts.find(vapor_name);
+        return it == amounts.end() ? 0. : it->second;
+    };
+    double vented = 0., generated = 0., consumed = 0., net = 0.;
+    std::vector<std::byte> first_image;
+    for (size_t step = 0; step < chemistry.size(); ++step)
     {
         SCOPED_TRACE(step);
         const auto before = inventory(v, v.flow->state());
@@ -1322,19 +1470,20 @@ TEST_F(LowMachVentedSurfaceEscape, ActiveBirthAndFilmWithEscapeAndStressFreeVisc
         EXPECT_GT(escaped.mass_kg, 0.);
         const auto after = inventory(v, trial.state());
         const bool film = step == 2;
-        const double count = film ? 0. : total(*v.mesh, static_cast<double>(v.mesh->num_owned_cells())) * rate * dt;
+        const double count = film ? 0. : 2 * rate * dt;
         near(trial.diagnostics().population_births[vapor], count, count);
         std::vector<double> changes;
         if (film)
-        {
             changes.resize(v.family->total_moment_width());
-            for (std::size_t c = 0; c < trial.state().cells.size(); ++c)
+        double local_generated = 0., local_consumed = 0., local_dissolved = 0., local_submerged = 0.;
+        for (size_t c = 0; c < trial.state().cells.size(); ++c)
+        {
+            const auto cell_layer = layer(*v.mesh, c);
+            const auto& transported = trial.transport_snapshot().cells[c].phases;
+            const auto& final = trial.state().cells[c].phases;
+            double transfer = film ? 0. : rate * dt * mean_masses[0];
+            if (film && cell_layer == 0)
             {
-                if (v.mesh->cell_centroid(static_cast<LO>(c)).z >= 1.)
-                    continue;
-                const auto& transported = trial.transport_snapshot().cells[c].phases;
-                const auto& final = trial.state().cells[c].phases;
-                EXPECT_GT(final[solution].moles[2], transported[solution].moles[2]);
                 const double liquid_volume =
                     std::accumulate(transported[solution].moles.begin(), transported[solution].moles.end(), 0.) / 8.;
                 const double delta_mass_per_coordinate =
@@ -1350,19 +1499,74 @@ TEST_F(LowMachVentedSurfaceEscape, ActiveBirthAndFilmWithEscapeAndStressFreeVisc
                     const double factor =
                         1. + delta_mass_per_coordinate / (segment.upper_mass_kg - segment.lower_mass_kg);
                     EXPECT_TRUE(factor > 0. && factor < 1.);
+                    transfer += delta_mass_per_coordinate * moments[1];
                     for (std::size_t k = 1; k < moments.size(); ++k)
                         changes[v.family->moment_offset(bin) + k] += moments[k] * (std::pow(factor, k) - 1.);
                 }
             }
-            for (double& change : changes)
-                change = total(*v.mesh, change);
+            const double dissolved_change = chemistry[step][cell_layer] - transfer;
+            near(final[solution].moles[2] - transported[solution].moles[2], dissolved_change, extent);
+            near(final[vapor].moles[2] - transported[vapor].moles[2], transfer, extent);
+            local_generated += std::max(dissolved_change, 0.) + std::max(transfer, 0.);
+            local_consumed += std::max(-dissolved_change, 0.) + std::max(-transfer, 0.);
+            local_dissolved += final[solution].moles[2];
+            local_submerged += final[vapor].moles[2];
         }
-        check_open_budget(before, after, trial.diagnostics(), &escaped, count, changes);
+        for (double& change : changes)
+            change = total(*v.mesh, change);
+        const double step_net = chemistry[step][0] + chemistry[step][1];
+        check_open_budget(before, after, trial.diagnostics(), &escaped, count, changes, {-step_net, 0., step_net});
+        generated += total(*v.mesh, local_generated);
+        consumed += total(*v.mesh, local_consumed);
+        net += step_net;
         vented += escaped.species_moles[2];
-        near(receiver_amount(trial.diagnostics().vented_surface->surface), vented, vented);
+        const auto& candidate = trial.diagnostics().vented_surface->surface;
+        ASSERT_TRUE(candidate.net_source_gas_moles);
+        EXPECT_EQ(candidate.generated_gas_moles.size(), 1u);
+        EXPECT_EQ(candidate.consumed_gas_moles.size(), 1u);
+        near(gas_amount(candidate.generated_gas_moles), generated, generated);
+        near(gas_amount(candidate.consumed_gas_moles), consumed, consumed);
+        near(gas_amount(*candidate.net_source_gas_moles), net, extent);
+        const double dissolved = total(*v.mesh, local_dissolved);
+        const double submerged = total(*v.mesh, local_submerged);
+        near(gas_amount(candidate.dissolved_gas_moles), dissolved, dissolved);
+        near(gas_amount(candidate.submerged_gas_moles), submerged, submerged);
+        near(receiver_amount(candidate), vented, vented);
+        near(dissolved + submerged + vented, initial_gas + net, initial_gas);
+        if (step == 1)
+        {
+            const auto prior = coupler.serialize_coupled_restart();
+            const auto epoch = v.mesh->geometry_epoch();
+            reject = true;
+            EXPECT_THROW((void) coupler.preview(dt), std::exception);
+            reject = false;
+            EXPECT_EQ(total(*v.mesh, rejections), 1);
+            EXPECT_EQ(v.mesh->geometry_epoch(), epoch);
+            EXPECT_EQ(coupler.serialize_coupled_restart(), prior);
+        }
         coupler.commit(trial);
-        near(receiver_amount(coupler.diagnostics().vented_surface->surface), vented, vented);
+        const auto& accepted = coupler.diagnostics().vented_surface->surface;
+        EXPECT_EQ(accepted.generated_gas_moles, candidate.generated_gas_moles);
+        EXPECT_EQ(accepted.consumed_gas_moles, candidate.consumed_gas_moles);
+        EXPECT_EQ(accepted.net_source_gas_moles, candidate.net_source_gas_moles);
+        EXPECT_EQ(accepted.vented_gas_moles, candidate.vented_gas_moles);
+        if (step == 0)
+            first_image = coupler.serialize_coupled_restart();
     }
+
+    Vessel resumed({0., 1., 2.}, {0., 1.}, false, config);
+    resumed.initialize();
+    auto resumed_surface = resumed.surface(true);
+    resumed_surface.validate_preview = validate;
+    Coupler fresh(resumed.flow, options(resumed, std::move(resumed_surface)));
+    fresh.restore_coupled_restart(first_image);
+    const auto restored = fresh.serialize_coupled_restart();
+    EXPECT_TRUE(std::ranges::equal(coupled_restart_test::decode_envelope(restored).vented,
+        coupled_restart_test::decode_envelope(first_image).vented));
+    (void) fresh.advance(dt);
+    (void) fresh.advance(dt);
+    EXPECT_EQ(coupled_restart_test::canonical_v14_body(fresh.serialize_coupled_restart()),
+        coupled_restart_test::canonical_v14_body(coupler.serialize_coupled_restart()));
 }
 
 void check_same(const Flow::State& a, const Flow::State& b, bool revision = true)

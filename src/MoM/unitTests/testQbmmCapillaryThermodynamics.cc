@@ -206,12 +206,15 @@ TEST(QbmmCapillaryThermodynamicsTest, EosBoundsConstrainInternalAbsolutePressure
     near_relative(tiny.stability_margin, 1., 1e-14);
 }
 
-TEST(QbmmCapillaryThermodynamicsTest, ResolvedWarmPressureUsesOneEosEvaluation)
+TEST(QbmmCapillaryThermodynamicsTest, ResolvedWarmPressureChecksUpperEndpointOnce)
 {
     const auto species = catalog();
     const auto ideal = ideal_gas(species);
-    const auto law = R::make_constant_surface_tension_law(sigma0);
-    const double seed = reference_node(scale, temperature, liquid_pressure, sigma0, 400., 1000.).pressure;
+    // At q=RT the density is exactly one. Unit radius and a one-pascal
+    // jump place the root exactly on either endpoint without sign ambiguity.
+    constexpr double seed = 400. * temperature, carrier = seed - 1.;
+    const double mass = sphere_volume(1.);
+    const auto law = R::make_constant_surface_tension_law(.5);
     unsigned calls = 0;
     const R::MixtureThermodynamics gas{species, bounds, R::EOSKind::Gas,
         [&](double t, double p, std::span<const double> x)
@@ -219,16 +222,20 @@ TEST(QbmmCapillaryThermodynamicsTest, ResolvedWarmPressureUsesOneEosEvaluation)
             ++calls;
             return ideal->evaluate(t, p, x);
         }};
-    for (const auto interval : {R::CaloricPressureInterval{liquid_pressure, bounds.maximum_pressure},
-             R::CaloricPressureInterval{seed, bounds.maximum_pressure},
-             R::CaloricPressureInterval{liquid_pressure, seed}})
+    for (const auto interval : {R::CaloricPressureInterval{carrier, bounds.maximum_pressure},
+             R::CaloricPressureInterval{seed, bounds.maximum_pressure}, R::CaloricPressureInterval{carrier, seed}})
     {
         calls = 0;
         const auto node =
-            R::solve_qbmm_capillary_node(gas, pure_x, law, scale, 1., temperature, liquid_pressure, {interval, seed});
-        EXPECT_EQ(calls, 1u);
+            R::solve_qbmm_capillary_node(gas, pure_x, law, mass, 1., temperature, carrier, {interval, seed});
+        EXPECT_EQ(calls, interval.upper == seed ? 1u : 2u);
         EXPECT_EQ(node.absolute_pressure_pa, seed);
     }
+    // Both excluded roots are within the numerical residual tolerance.
+    for (const auto interval : {R::CaloricPressureInterval{carrier, std::nextafter(seed, carrier)},
+             R::CaloricPressureInterval{std::nextafter(seed, bounds.maximum_pressure), bounds.maximum_pressure}})
+        EXPECT_THROW((void) R::solve_qbmm_capillary_node(gas, pure_x, law, mass, 1., temperature, carrier, {interval}),
+            std::domain_error);
 }
 
 TEST(QbmmCapillaryThermodynamicsTest, ConvergesRelativeToInternalPressureBelowOnePascal)

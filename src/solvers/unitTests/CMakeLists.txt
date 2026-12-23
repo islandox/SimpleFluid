@@ -321,7 +321,14 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       set(test "LowMachVentedSurfaceEscape_${ranks}procs")
       set(vented_surface_filter "*")
       if(ranks EQUAL 4)
-        set(vented_surface_filter "LowMachVentedSurfaceEscape.InvalidCapAndIncompatibleEscapeRejectCollectively:LowMachVentedSurfaceEscape.RetainedPreviewSurvivesRankLocalFailureAfterReceiverPreview:LowMachVentedSurfaceEscape.FullRingKineticTransportCrossesAxialFacesAndEscapes:LowMachVentedSurfaceEscape.PortableRestartRetainsSubUlpHeadspaceEscapeCredit:LowMachVentedSurfaceEscape.Intact*")
+        string(CONCAT vented_surface_filter
+          "LowMachVentedSurfaceEscape.InvalidCapAndIncompatibleEscapeRejectCollectively"
+          ":LowMachVentedSurfaceEscape.RetainedPreviewSurvivesRankLocalFailureAfterReceiverPreview"
+          ":LowMachVentedSurfaceEscape.FullRingKineticTransportCrossesAxialFacesAndEscapes"
+          ":LowMachVentedSurfaceEscape.PortableRestartRetainsSubUlpHeadspaceEscapeCredit"
+          ":LowMachVentedSurfaceEscape.SignedDissolvedSourceSurvivesCheckpointAndRejectsResealedGrossChanges"
+          ":LowMachVentedSurfaceEscape.ActiveBirthAndFilmWithEscapeAndStressFreeViscousCap"
+          ":LowMachVentedSurfaceEscape.Intact*")
       endif()
       simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
         ARGS "--gtest_filter=${vented_surface_filter}"

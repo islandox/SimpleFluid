@@ -118,10 +118,20 @@ PressureSample make_pressure_sample(
     const double alpha = point.density_pressure / point.density;
     const double margin = std::fma(-laplace / 3, alpha, 1.0);
     const double residual = std::fma(-sigma, jump_per_tension, q - carrier_pressure);
-    if (!std::isfinite(laplace) || !std::isfinite(margin) || margin <= minimum_stability_margin ||
-        !std::isfinite(residual))
-        throw std::domain_error("QBMM capillary EOS/Laplace branch is unstable or unrepresentable.");
+    if (!std::isfinite(laplace) || !std::isfinite(margin) || !std::isfinite(residual))
+        throw std::domain_error("QBMM capillary EOS/Laplace pressure sample is unrepresentable.");
     return {q, volume, radius, laplace, alpha, margin, residual, std::move(point)};
+}
+
+bool stable(const PressureSample& sample)
+{
+    return sample.margin > minimum_stability_margin;
+}
+
+void require_stable(const PressureSample& sample)
+{
+    if (!stable(sample))
+        throw std::domain_error("QBMM capillary EOS/Laplace branch is unstable at a sampled pressure.");
 }
 
 void require_monotone(const PressureSample& lower, const PressureSample& upper)
@@ -146,11 +156,7 @@ PressureSample solve_pressure(const MixtureThermodynamics& gas, std::span<const 
 
     std::optional<PressureSample> seed;
     if (pressure_seed && *pressure_seed >= interval.lower && *pressure_seed <= interval.upper)
-    {
         seed = evaluate(*pressure_seed);
-        if (resolved_root(*seed))
-            return std::move(*seed);
-    }
     const auto sample_at = [&](double q)
     {
         if (!seed || seed->pressure != q)
@@ -160,30 +166,68 @@ PressureSample solve_pressure(const MixtureThermodynamics& gas, std::span<const 
         return sample;
     };
 
-    auto lower = sample_at(interval.lower);
-    if (interval.lower == interval.upper)
-    {
-        if (resolved_root(lower))
-            return lower;
-        throw std::domain_error("QBMM capillary root is outside the singleton internal-pressure interval.");
-    }
+    // The residual tolerance measures root accuracy inside the admitted
+    // interval. It must never move an excluded root across either endpoint.
     auto upper = sample_at(interval.upper);
+    require_stable(upper);
+    if (upper.residual < 0)
+        throw std::domain_error("QBMM capillary root is above the admitted internal-pressure branch.");
+    if (upper.residual == 0)
+        return upper;
+    if (interval.lower == interval.upper)
+        throw std::domain_error("QBMM capillary root is outside the singleton internal-pressure interval.");
+    if (seed && seed->pressure > interval.lower && stable(*seed) && resolved_root(*seed))
+    {
+        require_monotone(*seed, upper);
+        return std::move(*seed);
+    }
+
+    auto lower = sample_at(interval.lower);
+    // A small bubble can have a negative residual at the carrier pressure
+    // even though the pressure derivative there is below the stability gate.
+    // Advance through that part of the search range before solving on a stable bracket.
+    while (!stable(lower))
+    {
+        if (lower.residual >= 0)
+            throw std::domain_error("QBMM capillary root could not be bracketed by a stable lower pressure.");
+
+        double pressure = std::midpoint(lower.pressure, upper.pressure);
+        if (seed && seed->pressure > lower.pressure && seed->pressure < upper.pressure)
+            pressure = seed->pressure;
+        if (pressure == lower.pressure || pressure == upper.pressure)
+            throw std::domain_error("QBMM capillary root could not be bracketed by a stable lower pressure.");
+        auto sample = sample_at(pressure);
+        if (stable(sample))
+            require_monotone(sample, upper);
+        else if (sample.residual >= 0)
+            throw std::domain_error("QBMM capillary EOS/Laplace branch becomes unstable across the root.");
+
+        if (sample.residual == 0)
+            return sample;
+        if (sample.residual < 0)
+            lower = std::move(sample);
+        else
+            upper = std::move(sample);
+    }
     require_monotone(lower, upper);
 
+    if (lower.residual > 0)
+        throw std::domain_error("QBMM capillary root is below the admitted internal-pressure branch.");
     if (resolved_root(lower))
         return lower;
     if (resolved_root(upper))
         return upper;
-    if (lower.residual > 0 || upper.residual < 0)
-        throw std::domain_error("QBMM capillary root is outside the admitted internal-pressure branch.");
 
-    double q = seed ? seed->pressure : std::midpoint(lower.pressure, upper.pressure);
+    double q = std::midpoint(lower.pressure, upper.pressure);
+    if (seed && seed->pressure > lower.pressure && seed->pressure < upper.pressure)
+        q = seed->pressure;
     for (int iteration = 0; iteration < 192; ++iteration)
     {
         if (upper.pressure - lower.pressure <= 4 * epsilon * q)
-            return std::abs(lower.residual) <= std::abs(upper.residual) ? std::move(lower) : std::move(upper);
+            break;
 
         auto sample = sample_at(q);
+        require_stable(sample);
         require_monotone(lower, sample);
         require_monotone(sample, upper);
         if (resolved_root(sample))
@@ -204,6 +248,7 @@ PressureSample solve_pressure(const MixtureThermodynamics& gas, std::span<const 
 QbmmCapillaryNodeState node_state(
     PressureSample sample, double mass, double count, double carrier_pressure, SurfaceTensionPoint tension)
 {
+    require_stable(sample);
     QbmmCapillaryNodeState node;
     node.count = count;
     node.mass_kg = mass;

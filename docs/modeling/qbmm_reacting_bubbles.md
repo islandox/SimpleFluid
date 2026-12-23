@@ -38,6 +38,8 @@ The opt-in cubic overlap keeps each Beta upper mass fixed and shifts the next se
 
 For zero surface tension and common gas density $\rho_g$, exact volume is $G / \rho_g$ and interfacial area is $(36\pi)^{1/3} \rho_g^{-2/3} \int s^2 \, dN$. Positive surface tension uses a separate physical EOS/Laplace solve per sample. See [the piecewise EQMOM contract](../architecture/qbmm_kernel.md#piecewise-eqmom).
 
+For positive surface tension, the search range intersects the gas EOS pressure bounds, the optional internal-pressure interval, and $q \ge p_l$. A pressure sample is stable when the slope of the Laplace residual $F(q) = q - p_l - 2\sigma/r(q)$ exceeds the stability margin floor of $10^{-12}$. A stable in-range warm pressure that resolves the residual still requires a stable upper endpoint and a monotone residual up to that sample. A negative residual at an unstable lower limit allows the solver to search for a stable lower sample for that bubble. The upper limit must be stable, and this search needs a stable bracket with opposite residual signs or an endpoint root. The solver checks stability and monotonicity at the sampled pressures on the admitted bracket. The supplied EOS and interval must describe a connected stable branch there. Continuous EQMOM support and represented-sample admission still apply to the original pressure range.
+
 ## Population Events and Unresolved BulkGas Pool
 
 - **Constructive Atomic Events:** Local source substeps reconstruct a nonnegative atomic measure from the pre-material transported state, reserve all outgoing species and donor counts simultaneously, apply paired events, and compress back to quadrature:
