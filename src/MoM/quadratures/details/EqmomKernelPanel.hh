@@ -53,10 +53,14 @@ struct PanelPeak
     const PanelRequest&, const eqmom_coordinate_detail::EqmomSegmentCoordinate&, PanelStatistics* stats = nullptr,
     EndpointTailCache* tails = nullptr);
 
+/** Construct an uncommitted Gaussian from an analytic finite Beta restriction. */
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL bool build_peak_wheeler(const PanelRequest&, unsigned order,
+    const std::array<double, 5>& target, SmallRule&, PanelStatistics* stats = nullptr);
+
 /** Film children use the tighter native predecessor certificate. Retention defaults to Legacy. */
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> routed_positive_rule(const PanelRequest& request,
     const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate, PanelStatistics* stats = nullptr,
-    EndpointTailCache* tails = nullptr);
+    EndpointTailCache* tails = nullptr, WheelerTrial* trial = nullptr);
 
 /** Find a localized peak window inside the restriction, including a nearby shoulder. */
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::optional<PanelPeak> kernel_panel_peak(const PanelRequest& request);

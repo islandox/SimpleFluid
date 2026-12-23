@@ -146,6 +146,7 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL FilmRules
     enum class Role
     {
         Standard,
+        Speculative,
         AdaptedRetention
     };
     struct Key
@@ -158,10 +159,24 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL FilmRules
         int rounding;
         bool mapped_lower, mapped_upper;
         eqmom_source_detail::PositiveRulePolicy policy;
-        unsigned rule_version = 3;
+        eqmom_source_detail::WheelerMode wheeler = eqmom_source_detail::WheelerMode::Off;
+        unsigned rule_version = 4;
         Role role = Role::Standard;
 
         bool operator==(const Key&) const = default;
+
+        // A Wheeler probe may reuse either outcome of that exact request.
+        // Ordinary replay must never see a speculative result.
+        bool matches(const Key& request) const
+        {
+            if (role != Role::Speculative)
+                return *this == request;
+            if (request.role != Role::Standard || request.wheeler == eqmom_source_detail::WheelerMode::Off)
+                return false;
+            auto probe = request;
+            probe.role = Role::Speculative;
+            return *this == probe;
+        }
     };
     struct Entry
     {

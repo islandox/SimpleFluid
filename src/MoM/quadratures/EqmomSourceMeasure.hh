@@ -65,6 +65,31 @@ enum class FilmPanelDomain : std::uint8_t
     Count
 };
 
+enum class WheelerMode : std::uint8_t
+{
+    Off,
+    R4,
+    R6,
+    All4,
+    All6
+};
+
+struct WheelerTrial
+{
+    WheelerMode mode;
+    std::size_t donor;
+    bool speculative = false;
+
+    unsigned order() const
+    {
+        if (mode == WheelerMode::All4 || (donor <= 1 && mode == WheelerMode::R4))
+            return 4;
+        if (mode == WheelerMode::All6 || (donor <= 1 && mode == WheelerMode::R6))
+            return 6;
+        return 0;
+    }
+};
+
 // Mutually exclusive reasons for entering reference integration on routed children.
 enum class LegacyReason : std::uint8_t
 {
@@ -134,6 +159,7 @@ struct PanelStatistics
     double max_relative_tilt = 0.;
     std::size_t rule_evictions = 0, stable_hits = 0, stable_evictions = 0, peak_entries = 0, peak_nodes = 0;
     std::size_t kg_failures = 0;
+    std::size_t wheeler_attempts = 0, wheeler_certified = 0, wheeler_fallbacks = 0, wheeler_unwinds = 0;
     std::size_t retention_total = 0, retention_eligible = 0, retention_adapted_used = 0, retention_adapted_fallback = 0;
     std::size_t retention_shadow_decision_flips = 0, retention_legacy_nodes = 0, retention_adapted_nodes = 0;
     std::array<std::size_t, static_cast<std::size_t>(PanelFailure::Count)> terminal{};

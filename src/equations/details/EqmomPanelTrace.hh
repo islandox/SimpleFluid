@@ -64,6 +64,10 @@ SIMPLEFLUID_EQUATIONS_LOCAL inline void trace_panels(
         total.cdf_hits += job.cdf_hits;
         total.cdf_misses += job.cdf_misses;
         total.kg_failures += job.kg_failures;
+        total.wheeler_attempts += job.wheeler_attempts;
+        total.wheeler_certified += job.wheeler_certified;
+        total.wheeler_fallbacks += job.wheeler_fallbacks;
+        total.wheeler_unwinds += job.wheeler_unwinds;
         total.retention_total += job.retention_total;
         total.retention_eligible += job.retention_eligible;
         total.retention_adapted_used += job.retention_adapted_used;
@@ -89,7 +93,7 @@ SIMPLEFLUID_EQUATIONS_LOCAL inline void trace_panels(
         "exception=%zu retention_cache=%zu,%zu,%zu,%zu,%zu routed_cache=%zu,%zu,%zu,%zu,%zu retention_total=%zu "
         "retention_eligible=%zu retention_adapted_used=%zu retention_adapted_fallback=%zu "
         "retention_shadow_decision_flips=%zu retention_legacy_nodes=%zu retention_adapted_nodes=%zu "
-        "orders_10_12=%zu,%zu beta_laguerre=%zu raw_10_12=%zu,%zu\n",
+        "orders_10_12=%zu,%zu beta_laguerre=%zu raw_10_12=%zu,%zu peak_wheeler=%zu,%zu,%zu,%zu\n",
         rank, time, dt, int(detached), total.nonempty_rules, total.retained_nodes, total.retention_rules,
         total.retention_nodes, total.routed_rules, total.routed_nodes, total.density_evaluations, total.fallbacks,
         total.cache_hits, total.reused_nodes, total.rule_evictions, total.stable_hits, total.stable_evictions,
@@ -99,6 +103,7 @@ SIMPLEFLUID_EQUATIONS_LOCAL inline void trace_panels(
         t[16], t[17], t[18], t[19], t[20], a.lookups, a.hits, a.cold, a.shift, a.decisions, b.lookups, b.hits, b.cold,
         b.shift, b.decisions, total.retention_total, total.retention_eligible, total.retention_adapted_used,
         total.retention_adapted_fallback, total.retention_shadow_decision_flips, total.retention_legacy_nodes,
-        total.retention_adapted_nodes, o[10], o[12], m[10], t[13], t[14]);
+        total.retention_adapted_nodes, o[10], o[12], m[10], t[13], t[14], total.wheeler_attempts,
+        total.wheeler_certified, total.wheeler_fallbacks, total.wheeler_unwinds);
 }
 } // namespace SimpleFluid::Reacting::eqmom_source_detail

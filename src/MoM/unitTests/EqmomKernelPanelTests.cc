@@ -416,6 +416,54 @@ TEST(EqmomKernelPanel, FullAndRestrictedWork)
         compare_rules(test, EqmomSegmentCoordinate{schema, test.segment});
 }
 
+TEST(EqmomKernelPanel, WheelerAdmissionAndRankLossLeaveTheReferenceIntact)
+{
+    const auto schema = eqmom_test::native_overlap_schema();
+    const EqmomSegmentCoordinate coordinate(schema, 0);
+    const EqmomPrimaryComponent donor{29082496710.468906, .054675510398074945, 0., .025643335443321515};
+    const PanelRequest request{Beta, donor, .054783331193679369, .37115557117380793, 0, false, false};
+    const auto legacy = routed_positive_rule(request, coordinate);
+    PanelStatistics stats;
+    WheelerTrial trial{WheelerMode::R6, 2};
+    const auto excluded = routed_positive_rule(request, coordinate, &stats, nullptr, &trial);
+    EXPECT_FALSE(trial.speculative);
+    EXPECT_EQ(stats.wheeler_attempts, 0u);
+    ASSERT_EQ(excluded.size(), legacy.size());
+    for (std::size_t i = 0; i < legacy.size(); ++i)
+    {
+        EXPECT_EQ(excluded[i].weight, legacy[i].weight);
+        EXPECT_EQ(excluded[i].local, legacy[i].local);
+    }
+    trial.mode = WheelerMode::All6;
+    const auto enabled = routed_positive_rule(request, coordinate, &stats, nullptr, &trial);
+    EXPECT_TRUE(trial.speculative);
+    EXPECT_EQ(enabled.size(), 6u);
+    EXPECT_EQ(stats.wheeler_certified, 1u);
+    // A near-atomic, clipped peak has normal targets but insufficient
+    // precision in its monomial pivots. No failed weights may survive.
+    const EqmomPrimaryComponent concentrated{1., .5, 0., 5e-7};
+    const PanelRequest hard{Beta, concentrated, .5, .504, 0, false, false};
+    const auto baseline = routed_positive_rule(hard, coordinate);
+    const auto fallback = routed_positive_rule(hard, coordinate, &stats, nullptr, &trial);
+    ASSERT_EQ(fallback.size(), baseline.size());
+    EXPECT_FALSE(trial.speculative);
+    EXPECT_EQ(stats.wheeler_attempts, 2u);
+    EXPECT_EQ(stats.wheeler_fallbacks, 1u);
+    for (std::size_t i = 0; i < baseline.size(); ++i)
+    {
+        EXPECT_EQ(fallback[i].local, baseline[i].local);
+        EXPECT_EQ(fallback[i].weight, baseline[i].weight);
+        EXPECT_EQ(fallback[i].mass_kg, baseline[i].mass_kg);
+    }
+    SmallRule rule;
+    const auto targets = eqmom_restricted_moments(Beta, donor, request.lo, request.hi);
+    EXPECT_FALSE(build_peak_wheeler({Beta, donor, request.lo, request.hi, 0, true, false}, 6, targets, rule));
+    EXPECT_FALSE(build_peak_wheeler({Beta, donor, request.lo, request.hi, 1, false, false}, 6, targets, rule));
+    EXPECT_FALSE(build_peak_wheeler(request, 5, targets, rule));
+    EXPECT_FALSE(build_peak_wheeler(request, 4, {1., .125, .015625, .001953125, .000244140625}, rule));
+    EXPECT_TRUE(rule.active().empty());
+}
+
 TEST(EqmomKernelPanel, FixedCapacityConstructionDoesNotAllocate)
 {
     GaussianScratch scratch;
@@ -427,9 +475,14 @@ TEST(EqmomKernelPanel, FixedCapacityConstructionDoesNotAllocate)
         PanelRequest{Beta, beta, .9, 1., 0, false, false}, PanelRequest{Beta, beta, .4, .41, 0, true, false},
         PanelRequest{ShiftedGamma, gamma, 8., infinity, 0, false, false},
         PanelRequest{ShiftedGamma, gamma, 0., .1, 0, false, false}};
+    constexpr EqmomPrimaryComponent peak{29082496710.468906, .054675510398074945, 0., .025643335443321515};
+    const PanelRequest restriction{Beta, peak, .054783331193679369, .37115557117380793, 0, false, false};
+    const auto moments = eqmom_restricted_moments(Beta, peak, restriction.lo, restriction.hi);
     bool built = true;
     allocations = 0;
     measuring = true;
+    for (unsigned order : {4u, 6u})
+        built &= build_peak_wheeler(restriction, order, moments, rule);
     for (unsigned order : {4u, 5u, 6u})
     {
         built &= small_beta(order, .3, .01, scratch, rule);

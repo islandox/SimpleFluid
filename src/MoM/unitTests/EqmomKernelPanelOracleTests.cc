@@ -6,6 +6,7 @@
 #include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
 #include "MoM/quadratures/details/EqmomSmallGaussianRule.hh"
 #include "MoM/unitTests/EqmomKernelPanelFixtures.hh"
+#include "MoM/unitTests/EqmomNativeOverlapFixture.hh"
 
 #include <boost/math/special_functions/beta.hpp>
 #include <boost/math/special_functions/gamma.hpp>
@@ -621,6 +622,68 @@ TEST(EqmomKernelPanelOracle, ExponentialAndAsymmetricSplitMissTheRawGate)
                 piece(6, cut, 1 - cut);
             }
             EXPECT_GT(abs(count / target[0] - 1), raw_tolerance);
+        }
+    }
+}
+
+TEST(EqmomKernelPanelOracle, WheelerMatchesIndependentShiftedBetaThroughDegreeEleven)
+{
+    using namespace eqmom_source_detail;
+    const auto schema = eqmom_test::native_overlap_schema();
+    // Captured panel geometries include an outside mode and a right clip.
+    constexpr std::array cases{
+        eqmom_test::KernelPanelCase{"decay", beta, {29082496710.468906, .054675510398074945, 0., .025643335443321515},
+            .054783331193679369, .37115557117380793, 0},
+        eqmom_test::KernelPanelCase{"attached", beta,
+            {1.4511154369092572e-9, .005027666667610894, 0., .0015191203092192371}, 0., .022466638085895475, 1},
+        eqmom_test::KernelPanelCase{"inside", beta, {666.0423244823465, .062417582849183445, 0., .005736104741758369},
+            .056578863964895004, .4030660515489155, 1},
+        eqmom_test::KernelPanelCase{
+            "right clip", beta, {10000., .25, 0., .004000000000000009}, .0503311216022216, .40009808120939533, 2}};
+    for (const auto& test : cases)
+    {
+        SCOPED_TRACE(test.name);
+        const auto& c = test.component;
+        const EqmomSegmentCoordinate coordinate(schema, test.segment);
+        const PanelRequest request{beta, c, test.lo, test.hi, 0, false, false};
+        const auto targets = eqmom_restricted_moments(beta, c, test.lo, test.hi);
+        const Real mean = c.local_mean, width = c.width, a = mean / width, b = (1 - mean) / width;
+        std::array<Real, 12> expected{};
+        Real multiplier = c.weight;
+        for (unsigned k = 0; k < 12; ++k)
+        {
+            expected[k] = multiplier * beta_probability(a + k, b, test.lo, test.hi);
+            multiplier *= (a + k) / (a + b + k);
+        }
+        for (auto mode : {WheelerMode::All4, WheelerMode::All6})
+        {
+            WheelerTrial trial{mode, test.segment};
+            SmallRule raw;
+            ASSERT_TRUE(build_peak_wheeler(request, trial.order(), targets, raw));
+            const auto powers = power_sums<12>(raw.active(), 2 * trial.order());
+            for (unsigned k = 0; k < 2 * trial.order(); ++k)
+                expect_relative(powers[k], expected[k], oracle_tolerance);
+            PanelStatistics stats;
+            const auto nodes = routed_positive_rule(request, coordinate, &stats, nullptr, &trial);
+            ASSERT_TRUE(trial.speculative);
+            ASSERT_EQ(nodes.size(), trial.order());
+            EXPECT_EQ(stats.wheeler_attempts, 1u);
+            EXPECT_EQ(stats.wheeler_certified, 1u);
+            EXPECT_LE(stats.density_evaluations, 2u);
+            const auto actual = power_sums<5>(nodes);
+            Real kg = 0;
+            for (auto node : nodes)
+            {
+                EXPECT_GT(node.local, test.lo);
+                EXPECT_LT(node.local, test.hi);
+                EXPECT_GT(node.weight, 0.);
+                EXPECT_TRUE(std::isnormal(node.weight));
+                EXPECT_EQ(node.mass_kg, coordinate.local_to_physical_mass_kg(node.local));
+                kg += Real(node.weight) * node.mass_kg;
+            }
+            for (unsigned k = 0; k < 5; ++k)
+                expect_relative(actual[k], expected[k], oracle_tolerance);
+            expect_relative(kg, coordinate.segment_mass_kg(targets), stock_tolerance + epsilon);
         }
     }
 }

@@ -228,7 +228,25 @@ to that edge and the factor $e^t$. All nodes must be strictly inside the
 original panel. The finite interval remains the authority for every
 certificate. A failed static rule goes directly to Legacy.
 
-Other eligible finite routed restrictions with an analytic target can retry once after a selector, raw or five-order matching miss. The retry rebuilds from the original bounds with eight-point Legendre or one-sided Jacobi rules, using at most two pieces and 16 nodes. A split keeps both pieces and matches their combined moments once. Reflected monotone shoulders use the same near-edge slope criterion on either side of the mode. Clipped peaks, mapped endpoints and numerical narrow targets retain the existing fallback. Retention parents use a separate [guarded pre-check](qbmm_transport_and_coupling.md#retention-pre-check).
+Other eligible finite routed restrictions with an analytic target can retry once after a selector, raw or five-order matching miss. The retry rebuilds from the original bounds with eight-point Legendre or one-sided Jacobi rules, using at most two pieces and 16 nodes. A split keeps both pieces and matches their combined moments once. Reflected monotone shoulders use the same near-edge slope criterion on either side of the mode. Mapped endpoints and numerical narrow targets retain the existing fallback. Clipped peaks use Legacy unless the experimental Wheeler policy below applies. Retention parents use a separate [guarded pre-check](qbmm_transport_and_coupling.md#retention-pre-check).
+
+For a routed finite Beta panel rejected solely for insufficient peak
+clearance, an [experimental policy](qbmm_transport_and_coupling.md#experimental-peak-recovery)
+can try one restricted Gaussian rule. It requires normal analytic targets
+and bounds and keeps $M_0$ through $M_4$ unchanged. With normalized Beta
+density $f$ and count $W$, the boundary terms are
+$D_j(x)=W x^{j+1}(1-x)f(x)$, zero at either endpoint. Integration by parts
+gives $M_{j+1}=((\alpha+j)M_j+D_j(l)-D_j(u))/(\alpha+\beta+j)$.
+This introduces no further CDF queries.
+
+Three rolling rows of the Wheeler recurrence use the coordinate
+$x/(M_1/M_0)$. A pivot no larger than $4096\epsilon$ times its normalized
+even moment rejects the candidate. The tridiagonal solve must produce
+strictly interior increasing nodes and positive normal weights, and
+reproduce the generated moments through degree $2n-1$ within
+$256\epsilon$ relative error. This internal check supplements the
+original raw, matched and routed certificates. Any unresolved construction
+returns to Legacy without trying another order.
 
 A retention candidate requires five normal analytic targets and normal
 probability bounds outside the negligible-tail policy. It uses the routed
