@@ -417,8 +417,11 @@ use -1. `winner_raw` is the raw change at that leader. `raw` and `unscaled`
 are the independent rank maxima. This uses the existing reduction.
 
 Set `SIMPLEFLUID_EQMOM_PANEL_TRACE=1` to report rank-local Boussinesq
-source batch totals after worker completion. The method order is the
-private `PanelMethod` enumeration. The `routed_legacy` bins count actual
+source batch totals after worker completion. The original method bins follow
+the private `PanelMethod` enumeration through `Reference`. The separate
+`beta_laguerre`, `orders_10_12` and `raw_10_12` fields report finite Beta
+Laguerre builds, higher order attempts and their terminal raw misses
+without changing the original bin positions. The `routed_legacy` bins count actual
 reference integrations, excluding retention and cache hits, in order of
 near minimum, cancellation, final depth, explicit Legacy, reference tail,
 selector, subnormal, raw certificate, matching and exception. The selector, raw and matching subcounts follow the private

@@ -945,6 +945,7 @@ class AdaptedRestriction
     // a large tree. The reference integrator retains its own original limits.
     unsigned splits_left;
     bool routed;
+    bool static_trial = false; // A static miss goes straight to the certified reference.
     PanelFailure failure = PanelFailure::Budget;
 
     bool reject(PanelFailure why)
@@ -1064,6 +1065,15 @@ class AdaptedRestriction
         if (maximum_panel_depth - depth < r.refinement)
             return !routed && std::isfinite(r.hi) && subdivide(r, std::midpoint(r.lo, r.hi), depth);
         auto choice = choose_kernel_panel(r);
+        if (routed && whole && !narrow && choice.method == PanelMethod::Reference && r.kernel == EqmomKernelKind::Beta)
+        {
+            const auto proposal = static_beta_panel(r);
+            if (proposal.method != PanelMethod::Reference)
+            {
+                choice = proposal;
+                static_trial = true;
+            }
+        }
         if (routed && choice.method == PanelMethod::Reference)
         {
             // A routed comparison already partitions this interval. Avoid a
@@ -1137,7 +1147,10 @@ class AdaptedRestriction
             if (stats)
                 ++stats->raw_failures;
             if (!accurate)
-                failure = PanelFailure::OrderSix;
+                failure = choice.order == 12   ? PanelFailure::OrderTwelve
+                          : choice.order == 10 ? PanelFailure::OrderTen
+                          : choice.order == 8  ? PanelFailure::OrderEight
+                                               : PanelFailure::OrderSix;
             if (choice.order >= 6)
                 break;
             ++choice.order;
@@ -1173,6 +1186,8 @@ public:
 
     std::vector<MeasureNode> recover(const PanelRequest& r)
     {
+        if (static_trial)
+            return {};
         if (failure != PanelFailure::Split && failure != PanelFailure::LeftShoulder &&
             failure != PanelFailure::OrderSix && failure != PanelFailure::FiveOrders)
             return {};
