@@ -92,6 +92,7 @@ TEST(EqmomTrace, DetachedCountersFoldOnceWithPerJobHighWaterMarks)
     jobs[0].peak_nodes = 8;
     jobs[1].peak_nodes = 6;
     jobs[0].orders[4] = 1;
+    jobs[0].orders[15] = 9;
     jobs[0].orders[10] = 3;
     jobs[1].orders[12] = 4;
     jobs[1].methods[static_cast<std::size_t>(Panel::PanelMethod::BetaLaguerre)] = 2;
@@ -123,7 +124,7 @@ TEST(EqmomTrace, DetachedCountersFoldOnceWithPerJobHighWaterMarks)
     EXPECT_TRUE(emit().empty());
     ASSERT_EQ(setenv(flag.name, "1", 1), 0);
     const auto message = emit();
-    EXPECT_NE(message.find("peak_wheeler=5,4,1,2\n"), std::string::npos);
+    EXPECT_NE(message.find("peak_wheeler=5,4,1,2 order15=9\n"), std::string::npos);
     EXPECT_NE(message.find("orders_10_12=3,4 beta_laguerre=2 "), std::string::npos);
     EXPECT_NE(message.find("EQMOM_PANEL rank=1 time=0.25 dt=0.125 detached=1"), std::string::npos);
     for (const auto field : {"retention_total=15 retention_eligible=3 retention_adapted_used=2 "

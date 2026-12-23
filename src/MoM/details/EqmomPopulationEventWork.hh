@@ -160,7 +160,8 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL FilmRules
         bool mapped_lower, mapped_upper;
         eqmom_source_detail::PositiveRulePolicy policy;
         eqmom_source_detail::WheelerMode wheeler = eqmom_source_detail::WheelerMode::Off;
-        unsigned rule_version = 4;
+        std::uint16_t rule_version = 5;
+        bool k15 = false;
         Role role = Role::Standard;
 
         bool operator==(const Key&) const = default;
@@ -400,6 +401,8 @@ SIMPLEFLUID_EQUATIONS_LOCAL std::vector<Measure> panel_rule(const EqmomPopulatio
     bool cluster_upper = false);
 SIMPLEFLUID_EQUATIONS_LOCAL bool same_signature(
     std::span<const double> old, std::span<const double> newer, double tolerance);
+SIMPLEFLUID_EQUATIONS_LOCAL bool same_routed_signature(std::span<const double> coarse, std::span<const double> fine,
+    double tolerance, std::size_t orders, double number, double mass_kg, int shift);
 SIMPLEFLUID_EQUATIONS_LOCAL bool has_coalescence(const EqmomCoalescenceLaw& law);
 
 SIMPLEFLUID_EQUATIONS_LOCAL void certify_support(const SourceWork& work);

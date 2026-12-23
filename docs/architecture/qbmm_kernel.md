@@ -248,6 +248,13 @@ $256\epsilon$ relative error. This internal check supplements the
 original raw, matched and routed certificates. Any unresolved construction
 returns to Legacy without trying another order.
 
+The optional five-node tail rule uses the same recurrence after ordinary
+static recovery still reports a sixth-order raw or post-match five-order
+miss. It requires $M_0/W \le 1/64$ and a squared conditional coefficient
+of variation greater than $2^{-10}$ to screen ill-conditioned pivots.
+These tests select candidates only. The analytic, physical and speculative
+comparison certificates remain mandatory.
+
 A retention candidate requires five normal analytic targets and normal
 probability bounds outside the negligible-tail policy. It uses the routed
 certificates and at most 16 nodes. A strictly interior Legacy rule can
@@ -261,6 +268,20 @@ construction can reuse endpoint probabilities but leaves the Legacy
 raw-panel cache untouched.
 
 Each candidate must reproduce all five restricted orders before and after the common native mass match. At refinement $r$, the absolute allowance for order $j$ is $8(4\times10^{-12})2^{-r} M_j + 8\epsilon\max(\widehat M_j,M_j)$. For routed post-match checks the relative coefficient is capped at $512\epsilon$ before adding the rounding term. Count and physical kg retain the $16\epsilon$ certificates. Only an independently resolved analytic restriction permits skipping the inner half-panel comparison. A numerical narrow-interval target retains its own whole and split calculation, and the candidate also checks both halves. Failed candidates return to the reference integrator with the original bounds and controls. A donor certificate alone gives no guarantee about routed receiver signatures.
+
+#### Embedded film check
+
+For an ordinary finite reference root, the optional G7–K15 pair evaluates
+one density at each of 15 shared abscissae. Agreement retains K15. On
+disagreement, compare K15 with the GL16 whole at the same tolerance and
+retain GL16 on agreement. Otherwise the usual bisection reuses that whole.
+The three paths therefore need 15, 31 or 63 evaluations before deeper
+subdivision. Existing mean cuts, endpoint rules, mapped panels, narrow
+targets, lifted restrictions and protected reference children keep their
+original treatment. Stationary histories distinguish the estimator and
+recheck both decisions as applicable. Only a certified assembly publishes
+new embedded entries. Failed assemblies retry the original estimator.
+
 
 The mass-targeted Beta birth builder brackets an interior mean for a finite segment. It compares binary-scaled mass increments above the exact lower cut or deficits from the upper cut, retaining the stored cubic coefficient products. Rates are per cell and a zero rate is empty. The target reserves the integrated native species packet, and the analytic product and frozen positive replay must each certify kg and species at $64\epsilon$ per event. The positive replay retains its source certificates. A targeted full-support Beta whose adaptive tail packets cannot represent moles can use a certified Gaussian replay of the same kernel. Positive samples that round onto a support boundary reject. The legacy raw birth takes its material authority from the supplied kernel's actual moments.
 

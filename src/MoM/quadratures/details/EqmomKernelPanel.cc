@@ -688,7 +688,7 @@ bool build_peak_wheeler(const PanelRequest& r, unsigned order, const std::array<
     PanelStatistics* stats)
 {
     output.size = 0;
-    if ((order != 4 && order != 6) || r.kernel != EqmomKernelKind::Beta || r.refinement || r.mapped_lower ||
+    if ((order < 4 || order > 6) || r.kernel != EqmomKernelKind::Beta || r.refinement || r.mapped_lower ||
         r.mapped_upper || r.peak)
         return false;
     const auto shape = parameters(r);

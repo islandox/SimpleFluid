@@ -20,6 +20,8 @@
 #include <limits>
 #include <new>
 #include <numeric>
+#include <optional>
+#include <string>
 
 namespace
 {
@@ -324,7 +326,16 @@ TEST(EqmomKernelPanel, RoutedFailuresKeepTheLastCertificateAndLegacyRule)
     {
         PanelStatistics stats;
         auto nodes = routed_positive_rule({Beta, donor, lo, hi, 0, false, false}, coordinate, &stats);
-        const auto legacy = positive_rule(Beta, donor, lo, hi, coordinate);
+        const auto original = positive_rule(Beta, donor, lo, hi, coordinate);
+        // A routed fallback must reproduce the selected film estimator.
+        // Non-film positive_rule always retains the original GL16 layout.
+        PositiveRuleCache cache{lo, hi, {}};
+        const auto legacy = k15_enabled() ? cached_positive_rule(Beta, donor, lo, hi, coordinate, cache, Legacy,
+                                                nullptr, nullptr, LegacyReason::Count, true)
+                                          : original;
+        EXPECT_EQ(stats.orders[15] > 0, k15_enabled());
+        EXPECT_LE(nodes.size(), original.size());
+        check_certificate({"fallback", Beta, donor, lo, hi, 1}, coordinate, nodes);
         ASSERT_EQ(nodes.size(), legacy.size());
         for (std::size_t i = 0; i < nodes.size(); ++i)
         {
@@ -366,6 +377,126 @@ TEST(EqmomKernelPanel, StationarySubpanelsDistinguishHitsAndInvalidations)
     EXPECT_EQ(c.shift, 1u);
     EXPECT_EQ(c.decisions, 1u);
     EXPECT_EQ(c.cold, 1u);
+}
+
+TEST(EqmomKernelPanel, KronrodRootPromotesBeforeBisecting)
+{
+    struct RestoreFlag
+    {
+        static constexpr const char* name() { return "SIMPLEFLUID_EQMOM_K15"; }
+        const char* previous = std::getenv(name());
+        const std::optional<std::string> saved = previous ? std::optional<std::string>{previous} : std::nullopt;
+        ~RestoreFlag()
+        {
+            if (saved)
+                setenv(name(), saved->c_str(), 1);
+            else
+                unsetenv(name());
+        }
+    } flag;
+    const auto schema = captured_schema();
+    const EqmomSegmentCoordinate coordinate(schema, 1);
+    constexpr Case uniform{"uniform", Beta, {1., .5, 0., .5}, .25, .375, 1};
+    constexpr Case promotion{"promotion", Beta, {1., .5, 0., .01}, .25, .375, 1};
+    constexpr Case subdivision{"subdivision", Beta, {1., .5, 0., .01}, .01, .10, 1};
+    const auto build = [&](const Case& test, PositiveRuleCache& cache, PanelStatistics& stats,
+                           LegacyReason reason = LegacyReason::Count)
+    {
+        return cached_positive_rule(
+            test.kind, test.component, test.lo, test.hi, coordinate, cache, Legacy, &stats, nullptr, reason, true);
+    };
+    const auto expect_same = [](const auto& actual, const auto& expected)
+    {
+        ASSERT_EQ(actual.size(), expected.size());
+        for (std::size_t i = 0; i < actual.size(); ++i)
+        {
+            EXPECT_EQ(actual[i].local, expected[i].local);
+            EXPECT_EQ(actual[i].weight, expected[i].weight);
+            EXPECT_EQ(actual[i].mass_kg, expected[i].mass_kg);
+        }
+    };
+
+    PositiveRuleCache cache{uniform.lo, uniform.hi, {}};
+    ASSERT_EQ(setenv(flag.name(), "0", 1), 0);
+    PanelStatistics legacy_stats;
+    const auto legacy = build(uniform, cache, legacy_stats);
+    ASSERT_EQ(legacy.size(), 16u);
+    EXPECT_EQ(legacy_stats.orders[16], 3u);
+    EXPECT_EQ(legacy_stats.orders[15], 0u);
+
+    ASSERT_EQ(setenv(flag.name(), "1", 1), 0);
+    PanelStatistics embedded_stats;
+    const auto embedded = build(uniform, cache, embedded_stats);
+    check_certificate(uniform, coordinate, embedded);
+    ASSERT_EQ(embedded.size(), 15u);
+    EXPECT_EQ(embedded_stats.orders[15], 1u);
+    EXPECT_EQ(embedded_stats.orders[16], 0u);
+    EXPECT_EQ(embedded_stats.density_evaluations, 15u);
+    ASSERT_EQ(cache.panels.size(), 2u);
+    EXPECT_FALSE(cache.panels.front().k15);
+    EXPECT_TRUE(cache.panels.back().k15);
+    const auto revision = cache.revision;
+
+    PanelStatistics reused_stats;
+    expect_same(build(uniform, cache, reused_stats), embedded);
+    EXPECT_EQ(reused_stats.retention_cache.hits, 1u);
+    EXPECT_EQ(reused_stats.density_evaluations, 0u);
+    EXPECT_EQ(cache.revision, revision);
+
+    // A corrupt embedded subtotal still cannot leave the original moment gate.
+    // Retrying must reuse the separate unmodified GL16 history.
+    cache.panels.back().nodes.front().weight *= 2.;
+    PanelStatistics retry_stats;
+    expect_same(build(uniform, cache, retry_stats), legacy);
+    EXPECT_EQ(retry_stats.retention_cache.hits, 2u);
+    EXPECT_EQ(cache.revision, revision);
+    for (const auto reason : {LegacyReason::NearMinimum, LegacyReason::Cancellation, LegacyReason::FinalDepth})
+    {
+        PanelStatistics protected_stats;
+        expect_same(build(uniform, cache, protected_stats, reason), legacy);
+        EXPECT_EQ(protected_stats.retention_cache.hits, 1u);
+        EXPECT_EQ(protected_stats.orders[15], 0u);
+    }
+
+    PositiveRuleCache promoted_cache{promotion.lo, promotion.hi, {}};
+    PanelStatistics promoted_stats;
+    const auto promoted = build(promotion, promoted_cache, promoted_stats);
+    check_certificate(promotion, coordinate, promoted);
+    EXPECT_EQ(promoted.size(), 16u);
+    EXPECT_EQ(promoted_stats.orders[15], 1u);
+    EXPECT_EQ(promoted_stats.orders[16], 1u);
+    EXPECT_EQ(promoted_stats.density_evaluations, 31u);
+
+    PositiveRuleCache split_cache{subdivision.lo, subdivision.hi, {}};
+    PanelStatistics split_stats;
+    const auto split = build(subdivision, split_cache, split_stats);
+    check_certificate(subdivision, coordinate, split);
+    EXPECT_EQ(split_stats.orders[15], 1u);
+    EXPECT_GT(split.size(), 16u);
+    ASSERT_EQ(setenv(flag.name(), "0", 1), 0);
+    PanelStatistics standard_stats;
+    expect_same(build(subdivision, split_cache, standard_stats), split);
+    EXPECT_EQ(standard_stats.orders[16], split_stats.orders[16]);
+}
+
+TEST(EqmomKernelPanel, ScreenedTailUsesOneFiveNodeRuleOnlyOnEligibleDonors)
+{
+    const auto schema = captured_schema();
+    const EqmomSegmentCoordinate coordinate(schema, 0);
+    constexpr Case tail{"tail", Beta, {29082496710.468906, .054675510398074945, 0., .025643335443321515},
+        .37115557117380793, .68752781115393646, 0};
+    PanelStatistics stats;
+    WheelerTrial trial{WheelerMode::R6Tail5, 0};
+    const PanelRequest request{Beta, tail.component, tail.lo, tail.hi, 0, false, false};
+    const auto nodes = routed_positive_rule(request, coordinate, &stats, nullptr, &trial);
+    ASSERT_TRUE(trial.speculative);
+    ASSERT_EQ(nodes.size(), 5u);
+    EXPECT_EQ(stats.wheeler_attempts, 1u);
+    check_certificate(tail, coordinate, nodes);
+    trial.donor = 2;
+    static_cast<void>(routed_positive_rule(request, coordinate, &stats, nullptr, &trial));
+    EXPECT_FALSE(trial.speculative);
+    EXPECT_EQ(stats.wheeler_attempts, 1u);
 }
 
 TEST(EqmomKernelPanel, Step11RoundedNormalizationPreservesTracePanelMass)
@@ -459,7 +590,7 @@ TEST(EqmomKernelPanel, WheelerAdmissionAndRankLossLeaveTheReferenceIntact)
     const auto targets = eqmom_restricted_moments(Beta, donor, request.lo, request.hi);
     EXPECT_FALSE(build_peak_wheeler({Beta, donor, request.lo, request.hi, 0, true, false}, 6, targets, rule));
     EXPECT_FALSE(build_peak_wheeler({Beta, donor, request.lo, request.hi, 1, false, false}, 6, targets, rule));
-    EXPECT_FALSE(build_peak_wheeler(request, 5, targets, rule));
+    EXPECT_FALSE(build_peak_wheeler(request, 7, targets, rule));
     EXPECT_FALSE(build_peak_wheeler(request, 4, {1., .125, .015625, .001953125, .000244140625}, rule));
     EXPECT_TRUE(rule.active().empty());
 }
@@ -481,7 +612,7 @@ TEST(EqmomKernelPanel, FixedCapacityConstructionDoesNotAllocate)
     bool built = true;
     allocations = 0;
     measuring = true;
-    for (unsigned order : {4u, 6u})
+    for (unsigned order : {4u, 5u, 6u})
         built &= build_peak_wheeler(restriction, order, moments, rule);
     for (unsigned order : {4u, 5u, 6u})
     {

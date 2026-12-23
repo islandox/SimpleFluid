@@ -71,7 +71,8 @@ enum class WheelerMode : std::uint8_t
     R4,
     R6,
     All4,
-    All6
+    All6,
+    R6Tail5
 };
 
 struct WheelerTrial
@@ -84,7 +85,7 @@ struct WheelerTrial
     {
         if (mode == WheelerMode::All4 || (donor <= 1 && mode == WheelerMode::R4))
             return 4;
-        if (mode == WheelerMode::All6 || (donor <= 1 && mode == WheelerMode::R6))
+        if (mode == WheelerMode::All6 || (donor <= 1 && (mode == WheelerMode::R6 || mode == WheelerMode::R6Tail5)))
             return 6;
         return 0;
     }
@@ -208,6 +209,9 @@ struct MeasureNode
     double mass_kg = 0.;
 };
 
+/** Whether ordinary finite film roots may try the embedded G7–K15 rule. */
+[[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL bool k15_enabled();
+
 /** Count density at an interior point of a continuous kernel. */
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL double density(
     EqmomKernelKind kernel, const EqmomPrimaryComponent& component, double local);
@@ -258,6 +262,7 @@ struct PositiveRuleCache
         std::vector<Decision> decisions;
         std::vector<MeasureNode> nodes;
         int density_shift = 0;
+        bool k15 = false;
     };
 
     double support_lo, support_hi;
