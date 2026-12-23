@@ -197,7 +197,23 @@ Coarse and split rules, allocation and thermal replay share the frozen
 decision. All positive parts of an active split follow the smooth rule.
 Retained transfers contribute no join traffic and preserve count and film exchange.
 
-The retention parent always uses the Legacy measure. Its routed signature is compared with the two independently certified children. Children default to the [kernel-adapted rules](qbmm_kernel.md) with a tighter post-match raw tolerance of $512\epsilon$ plus the existing roundoff allowance, leaving room for the $4096\epsilon$ predecessor check. Unresolved candidates use the reference measure. Reference resolution also applies to the last parent/children comparison before depth exhaustion and to children of first-segment cubic panels sampling surviving masses below four times a positive physical minimum. For nonstationary panels, reference sampling also applies when every parent displacement satisfies $\tau_{film}|m'-m|\le32\epsilon m$. This guards against cancellation in the gross kg difference. These choices only select quadrature. Interior crossings still force repartitioning, and all native and gross channels must pass the same comparison.
+The retention parent defaults to the Legacy measure. Its routed signature is compared with the two independently certified children. Children default to the [kernel-adapted rules](qbmm_kernel.md) with a tighter post-match raw tolerance of $512\epsilon$ plus the existing roundoff allowance, leaving room for the $4096\epsilon$ predecessor check. Unresolved candidates use the reference measure. Reference resolution also applies to the last parent/children comparison before depth exhaustion and to children of first-segment cubic panels sampling surviving masses below four times a positive physical minimum. For nonstationary panels, reference sampling also applies when every parent displacement satisfies $\tau_{film}|m'-m|\le32\epsilon m$. This guards against cancellation in the gross kg difference. These choices only select quadrature. Interior crossings still force repartitioning, and all native and gross channels must pass the same comparison.
+
+The experimental `SIMPLEFLUID_EQMOM_ADAPTED_RETENTION` control defaults
+to `0`. Set it consistently before launching all ranks. With `shadow`,
+Legacy remains authoritative. With `1`, only a private `EnclosedFilmLaw`
+provider can authorize a smaller parent. Its bounds must enclose every
+rounded coefficient, area and equilibrium value over the closed kg range.
+Ordinary callbacks and `FrozenMassFilmLaw` alone supply no such proof.
+
+Only strictly interior unmapped native cubic Beta1 base panels with normal
+analytic targets and more than one refinement remaining can qualify.
+An outward mass enclosure must exclude both transfer bands, occupied exits,
+the positive-minimum layer and ambiguous cancellation. A provably unchanged
+rounded mass is permitted. A private role-keyed cache stores successful
+rules within the Legacy node budget. The routed mass and moment certificates
+still apply. An unexpected break or missed band after use restarts the solve
+with Legacy and the original birth budget.
 
 The private stepper permits explicit Legacy comparisons. The predecessor cache distinguishes the policy and rule version as well as the exact component, interval, transform, controls and remaining budget. Only certified rules independent of the mutable panel history may cross from a full trial to the first half. Each dissolved iterate recomputes the retention decision, routes and physical packets.
 
@@ -405,8 +421,17 @@ source batch totals after worker completion. The method order is the
 private `PanelMethod` enumeration. The `routed_legacy` bins count actual
 reference integrations, excluding retention and cache hits, in order of
 near minimum, cancellation, final depth, explicit Legacy, reference tail,
-selector, subnormal, raw certificate, matching and exception. The kg failure
-count is a subset of matching. Stable hit and eviction counters denote
+selector, subnormal, raw certificate, matching and exception. The selector, raw and matching subcounts follow the private
+`PanelFailure` order. Each routed fallback records only its terminal reason.
+The existing kg counter includes failed matching attempts. Retention and
+routed cache counts list eligible stationary subpanel lookups, hits, cold
+builds, density-shift invalidations and decision invalidations, in that order.
+Divide node totals by nonempty rule uses for traffic averages.
+The retention audit counts all parent requests including empty outcomes.
+Eligible requests split into successful substitutions (would-be substitutions
+in shadow) and fallbacks. Paired node totals cover successful candidates only.
+Shadow checks both rules for an empty directional contribution and agreement
+with the cancellation and minimum-mass guards. Stable hit and eviction counters denote
 support-anchored restrictions. No trace requires a worker MPI call.
 
 For Boussinesq, admission requires a matching prepared heat and chemistry

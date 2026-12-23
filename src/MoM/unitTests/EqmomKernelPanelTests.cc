@@ -148,6 +148,86 @@ void compare_rules(const Case& test, const EqmomSegmentCoordinate& coordinate)
     }
 }
 
+TEST(EqmomKernelPanel, RoutedRecoveryCertifiesOnceAndCountsOnlyTerminalMisses)
+{
+    const auto schema = captured_schema();
+    const EqmomSegmentCoordinate coordinate(schema, 1);
+    const auto check = [&](const Case& test, unsigned size, bool matching)
+    {
+        SCOPED_TRACE(test.name);
+        PanelStatistics stats;
+        const PanelRequest r{Beta, test.component, test.lo, test.hi, 0, false, false};
+        const auto nodes = routed_positive_rule(r, coordinate, &stats);
+        check_certificate(test, coordinate, nodes);
+        EXPECT_EQ(stats.fallbacks, 0u);
+        EXPECT_EQ(std::accumulate(stats.terminal.begin(), stats.terminal.end(), std::size_t{}), 0u);
+        EXPECT_EQ(nodes.size(), size);
+        if (matching)
+            EXPECT_EQ(stats.matching_failures, 1u);
+        else
+            EXPECT_TRUE(std::isfinite(choose_kernel_panel(r).split));
+    };
+    check({"post-match", Beta, {29082496710.468906, .054675510398074945, 0., .025643335443321515}, .025702189439050581,
+              .051404378878101162, 1},
+        8, true);
+    check({"finite split", Beta, {665.89700000145115, .051884573166901475, 0., .0073035358185638199},
+              .022466638114204053, .044933276228408106, 1},
+        16, false);
+}
+
+TEST(EqmomKernelPanel, RoutedFailuresKeepTheLastCertificateAndLegacyRule)
+{
+    const auto schema = captured_schema();
+    const EqmomSegmentCoordinate coordinate(schema, 1);
+    const EqmomPrimaryComponent donor{1., .5, 0., .0005};
+    const auto check = [&](double lo, double hi, PanelFailure reason)
+    {
+        PanelStatistics stats;
+        auto nodes = routed_positive_rule({Beta, donor, lo, hi, 0, false, false}, coordinate, &stats);
+        const auto legacy = positive_rule(Beta, donor, lo, hi, coordinate);
+        ASSERT_EQ(nodes.size(), legacy.size());
+        for (std::size_t i = 0; i < nodes.size(); ++i)
+        {
+            EXPECT_EQ(nodes[i].local, legacy[i].local);
+            EXPECT_EQ(nodes[i].weight, legacy[i].weight);
+        }
+        EXPECT_EQ(stats.fallbacks, 1u);
+        EXPECT_EQ(std::accumulate(stats.terminal.begin(), stats.terminal.end(), std::size_t{}), 1u);
+        EXPECT_EQ(stats.terminal[static_cast<std::size_t>(reason)], 1u);
+    };
+    check(.49, .75, PanelFailure::PeakClearance);
+    check(.36, .362, PanelFailure::FiveOrders);
+    check(.638, .64, PanelFailure::FiveOrders);
+}
+
+TEST(EqmomKernelPanel, StationarySubpanelsDistinguishHitsAndInvalidations)
+{
+    const auto schema = captured_schema();
+    const EqmomSegmentCoordinate coordinate(schema, 1);
+    PositiveRuleCache cache{.25, .375, {}};
+    PanelStatistics stats;
+    const auto build = [&]
+    {
+        return cached_positive_rule(
+            Beta, {1., .5, 0., .5}, .25, .375, coordinate, cache, Legacy, &stats, nullptr, LegacyReason::Count, true);
+    };
+    ASSERT_FALSE(build().empty());
+    ASSERT_FALSE(cache.panels.empty());
+    ASSERT_FALSE(build().empty());
+    ++cache.panels.front().density_shift;
+    ASSERT_FALSE(build().empty());
+    ASSERT_FALSE(cache.panels.front().decisions.empty());
+    auto& decision = cache.panels.front().decisions.front();
+    decision.accepted = !decision.accepted;
+    ASSERT_FALSE(build().empty());
+    const auto& c = stats.retention_cache;
+    EXPECT_EQ(c.lookups, 4u);
+    EXPECT_EQ(c.hits, 1u);
+    EXPECT_EQ(c.shift, 1u);
+    EXPECT_EQ(c.decisions, 1u);
+    EXPECT_EQ(c.cold, 1u);
+}
+
 TEST(EqmomKernelPanel, Step11RoundedNormalizationPreservesTracePanelMass)
 {
     const auto schema = captured_schema();
@@ -218,6 +298,7 @@ TEST(EqmomKernelPanel, FixedCapacityConstructionDoesNotAllocate)
         built &= small_legendre(order, rule);
         built &= small_laguerre(order, rule);
     }
+    built &= small_power(8, 70., scratch, rule);
     built &= small_legendre(8, rule);
     for (const auto& request : requests)
         built &= build_kernel_panel(request, choose_kernel_panel(request), scratch, rule) == CandidateStatus::Built;
@@ -326,6 +407,28 @@ TEST(EqmomKernelPanel, AdjacentEndpointsAndInvalidRequestsKeepReferenceSemantics
         EXPECT_THROW((void) positive_rule(Beta, uniform, .9, .8, beta, 0, false, policy), std::invalid_argument);
         EXPECT_THROW((void) positive_rule(Beta, uniform, 0., 1., beta, 9, false, policy), std::invalid_argument);
     }
+}
+
+TEST(EqmomKernelPanel, RetentionTrialRejectsMappedAndUnresolvedWithoutRawCacheMutation)
+{
+    const auto schema = captured_schema();
+    const EqmomSegmentCoordinate coordinate(schema, 1);
+    constexpr EqmomPrimaryComponent uniform{1., .5, 0., .5};
+    PositiveRuleCache cache{.25, .375, {}};
+    const auto original = cached_positive_rule(Beta, uniform, .25, .375, coordinate, cache);
+    auto revision = cache.revision;
+    auto candidate = try_retention_rule({Beta, uniform, .25, .375, 0, false, false}, coordinate);
+    ASSERT_TRUE(candidate);
+    EXPECT_EQ(candidate->size(), 4u);
+    EXPECT_FALSE(try_retention_rule({Beta, uniform, .25, .375, 0, true, false}, coordinate));
+    EXPECT_FALSE(try_retention_rule({Beta, uniform, .25, .375, 0, false, true}, coordinate));
+    EXPECT_FALSE(try_retention_rule({Beta, uniform, 0., .375, 0, false, false}, coordinate));
+    EXPECT_FALSE(try_retention_rule({Beta, {0x1p-1040, .5, 0., .5}, .25, .375, 0, false, false}, coordinate));
+    const auto reused = cached_positive_rule(Beta, uniform, .25, .375, coordinate, cache);
+    EXPECT_EQ(cache.revision, revision);
+    ASSERT_EQ(reused.size(), original.size());
+    for (std::size_t i = 0; i < original.size(); ++i)
+        EXPECT_EQ(reused[i].weight, original[i].weight);
 }
 
 TEST(EqmomKernelPanel, ExistingRawPanelCacheCannotSubstituteForAnAdaptedCertificate)

@@ -9,6 +9,22 @@
 
 namespace SimpleFluid::Reacting::eqmom_event_detail
 {
+// A distinct callable keeps the existing frozen-law ABI intact. The provider
+// must be pure and bound every returned binary64 value on the closed kg interval.
+struct SIMPLEFLUID_EQUATIONS_LOCAL EnclosedFilmLaw
+{
+    struct Bounds
+    {
+        EqmomFilmValues low, high;
+    };
+    std::function<EqmomFilmValues(double, std::uint32_t)> evaluate;
+    std::function<std::optional<Bounds>(double, double, std::uint32_t)> enclose;
+    EqmomFilmValues operator()(const EqmomSecondaryPoint& p, std::uint32_t regime) const
+    {
+        return evaluate(p.physical_mass_kg, regime);
+    }
+};
+
 struct FilmSample
 {
     double alpha, equilibrium;

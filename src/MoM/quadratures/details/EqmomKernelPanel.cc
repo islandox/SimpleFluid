@@ -599,6 +599,40 @@ PanelChoice choose_kernel_panel(const PanelRequest& request)
     return std::isfinite(request.hi) ? finite_panel(*shape, request) : gamma_tail(*shape, request);
 }
 
+PanelChoice routed_rescue(const PanelRequest& r)
+{
+    using enum PanelMethod;
+    if (r.refinement || r.mapped_lower || r.mapped_upper || !std::isfinite(r.hi))
+        return {};
+    const auto shape = parameters(r);
+    if (!shape)
+        return {};
+    const double h = r.hi - r.lo;
+    const auto first = choose_kernel_panel(r);
+    if (first.method == Legendre)
+        return {Legendre, 8};
+    if (first.method != Reference || !std::isfinite(first.split))
+        return {};
+    const double mode = shape->stationary(), s = shape->deviation(r.component.local_mean);
+    const bool left = r.hi < mode - 4 * s;
+    if (shape->interior_peak() && (left || r.lo > mode + 4 * s))
+    {
+        const double edge = left ? r.hi : r.lo;
+        const double slope = (shape->a - 1) / edge - (shape->beta ? (shape->b - 1) / (1 - edge) : 1 / shape->scale);
+        const double variation = h * std::abs(slope);
+        // A power rule pays for a second eigensolve only on very steep
+        // shoulders. For a short interior use the tabulated rule instead.
+        if (variation >= 60)
+            return {ShoulderJacobi, 8};
+        if (variation <= 3 && r.lo > 0 && (!shape->beta || r.hi < 1))
+            return {Legendre, 8};
+        return {};
+    }
+    if (h > 4 * s)
+        return {};
+    return {Legendre, 8, first.split};
+}
+
 CandidateStatus build_kernel_panel(const PanelRequest& request, const PanelChoice& choice, GaussianScratch& scratch,
     SmallRule& output, PanelStatistics* stats)
 {
@@ -637,7 +671,7 @@ CandidateStatus build_kernel_panel(const PanelRequest& request, const PanelChoic
         case Legendre:
         case PeakLegendre:
             if (finite && !left && !right && !mapped &&
-                (choice.method == Legendre ? choice.order <= 6
+                (choice.method == Legendre ? (choice.order <= 6 || choice.order == 8)
                                            : request.peak && shape->interior_peak() && choice.order == 8))
                 built = build_finite(*shape, request, choice.order, false, scratch, rule, stats);
             break;
