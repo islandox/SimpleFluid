@@ -10,10 +10,14 @@
 #include "equations/details/LiquidMassBalanceModel.hh"
 #include "equations/details/LinearSolverOptionAgreement.hh"
 #include "geometry/MeshConcepts.hh"
+#include "parallel/CollectiveAgreement.hh"
 #include "solvers/LiquidMassInventory.hh"
 
+#include <array>
+#include <exception>
 #include <iomanip>
 #include <sstream>
+#include <type_traits>
 
 namespace SimpleFluid
 {
@@ -104,50 +108,51 @@ auto LiquidMassInventory<Pack, MeshType>::previewCellwiseAdvance(scalar_type tim
     const field_type* condensation_mass_rate, const LinearSolverOptions& linear_options,
     const FVM::ALEControlVolumeState* ale) -> PhaseChangePreview
 {
-    requireInitialized();
     const auto communicator = d_mesh->owned_cell_map()->getComm();
 
-    const int backend = static_cast<int>(linear_options.backend);
-    const int preconditioner = static_cast<int>(linear_options.preconditioner);
-    const std::array<int, 14> local_control{static_cast<int>(d_options.mode),
-        d_options.depletion_policy == FreeSurfaceRangePolicy::Error ? 1 : 0, evaporation_mass_rate != nullptr ? 1 : 0,
-        condensation_mass_rate != nullptr ? 1 : 0, std::isfinite(time_step) && time_step > scalar_type{} ? 1 : 0,
-        std::isfinite(linear_options.tolerance) && linear_options.tolerance > 0.0 ? 1 : 0,
-        linear_options.max_iterations > 0 ? 1 : 0, linear_options.max_iterations, linear_options.verbosity, backend,
-        preconditioner, linear_options.reuse_preconditioner ? 1 : 0, ale != nullptr ? 1 : 0, d_species_bound ? 1 : 0};
+    // Agree validation failures in the existing integer reduction before any
+    // rank throws or passes a nonfinite tolerance to a floating-point reduction.
+    const auto linear_error =
+        detail::capture_local_failure([&] { BelosLinearSolver<Pack>::validate_options(linear_options); });
+    const bool valid_step = std::isfinite(time_step) && time_step > scalar_type{};
+    const auto local_control = std::to_array<int>({d_initialized, static_cast<int>(d_options.mode),
+        d_options.depletion_policy == FreeSurfaceRangePolicy::Error, evaporation_mass_rate != nullptr,
+        condensation_mass_rate != nullptr, valid_step, ale != nullptr, d_species_bound, linear_error != nullptr,
+        linear_options.max_iterations, linear_options.verbosity, static_cast<int>(linear_options.backend),
+        static_cast<int>(linear_options.preconditioner), linear_options.reuse_preconditioner,
+        linear_options.max_batch_width, static_cast<int>(linear_options.multi_rhs_policy)});
     if (!collective_detail::uniform_controls(*communicator, local_control))
     {
         throw std::invalid_argument("Cellwise liquid-mass mode, optional sources, timestep validity, and linear "
                                     "solver controls must match on every rank.");
     }
-    if (local_control[13] != 0)
+    requireInitialized();
+    if (d_species_bound)
         throw std::logic_error(
             "Species-bound liquid mass cannot run an independent mass transport; use previewSpeciesMass.");
-    if (local_control[0] != static_cast<int>(LiquidVolumeMode::CellMassInventory))
+    if (d_options.mode != LiquidVolumeMode::CellMassInventory)
     {
         throw std::logic_error("previewCellwiseAdvance requires cellMassInventory mode.");
     }
-    if (local_control[1] == 0)
+    if (d_options.depletion_policy != FreeSurfaceRangePolicy::Error)
     {
         throw std::logic_error("cellMassInventory requires error depletion policy because source-side phase "
                                "acceptance cannot be conservatively clamped here.");
     }
-    if (local_control[4] == 0 || linear_options.backend == LinearSolverBackend::Cg ||
+    if (!valid_step || linear_options.backend == LinearSolverBackend::Cg ||
         linear_options.preconditioner == LinearPreconditioner::DIC)
     {
         throw std::invalid_argument("Cellwise liquid-mass advance requires a positive finite timestep and "
                                     "nonsymmetric-compatible linear solver controls.");
     }
-    // Enum values and numeric validity already agree across ranks above.
-    // Share backend validation so newly supported transport policies work
-    // here without maintaining a second list of enum limits.
-    BelosLinearSolver<Pack>::validate_options(linear_options);
-    const std::array<scalar_type, 2> local_scalar_control{
-        time_step, static_cast<scalar_type>(linear_options.tolerance)};
+    if (linear_error)
+        std::rethrow_exception(linear_error);
+    const std::array<std::common_type_t<scalar_type, real_t>, 3> local_scalar_control{
+        time_step, linear_options.tolerance, linear_options.absolute_tolerance};
     if (!collective_detail::uniform_controls(*communicator, local_scalar_control))
     {
         throw std::invalid_argument(
-            "Cellwise liquid-mass timestep and linear tolerance must match exactly on every rank.");
+            "Cellwise liquid-mass timestep and linear tolerances must match exactly on every rank.");
     }
     MassBalance<Pack, MeshType>::validate_cellwise_inputs(*d_mesh, time_step, liquid_face_flux, d_cell_mass_inventory,
         evaporation_mass_rate, condensation_mass_rate, ale);
