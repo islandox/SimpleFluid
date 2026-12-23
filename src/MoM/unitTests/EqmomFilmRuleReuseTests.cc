@@ -11,6 +11,9 @@
 #include <cmath>
 #include <cstdlib>
 #include <future>
+#include <iostream>
+#include <numbers>
+#include <numeric>
 #include <stdexcept>
 
 namespace SimpleFluid::Reacting
@@ -49,6 +52,140 @@ void compare_film(const EqmomPopulationAdvance& observed, const EqmomPopulationA
         EXPECT_EQ(x.product_mass_kg, y.product_mass_kg);
         EXPECT_EQ(x.family_mole_change, y.family_mole_change);
     }
+}
+
+TEST(EqmomFilmRuleReuseTest, PhysicalEnclosureSpansRigidTransferAndDragRegimes)
+{
+    using namespace eqmom_source_detail;
+    constexpr double R = 8.31446261815324, temperature = 332.5, pressure = 101325., tension = .071, gravity = 9.81;
+    constexpr double rho = 1513., viscosity = .00239;
+    const auto mass = [](double r)
+    { return (4 * std::numbers::pi / 3) * r * r * (pressure * r + 2 * tension) * .002 / (R * temperature); };
+    std::array<unsigned, 5> regimes{};
+    bool deformed = false, spherical = false;
+    for (double center : {1e-7, 1e-6, 1e-5, 3e-5, 1e-3, 4e-3})
+    {
+        // Separate slip properties keep the transfer correlation within
+        // its Re window even for the deformed Celata branch.
+        const bool large = center >= 1e-3;
+        const double transfer_rho = large ? 1. : rho, transfer_mu = large ? 10. : viscosity;
+        const double lo = mass(center * .995), hi = mass(center * 1.005);
+        for (double D : {1e-3, 1e-4, 1e-5, 1e-7, 1e-8, 5e-9, 1e-9, 1e-10, 1.22e-11, 1e-11, 1e-12, 1e-13})
+        {
+            const RigidFilmBounds envelope{
+                D, transfer_rho, transfer_mu, .002, temperature, pressure, tension, 1e-5, rho, viscosity, gravity};
+            const auto bounds = envelope(lo, hi, 0);
+            if (!bounds)
+                continue;
+            for (unsigned j = 0; j <= 128; ++j)
+            {
+                const double n = std::lerp(lo, hi, j / 128.) / .002;
+                const double rhs = n * R * temperature / (4 * std::numbers::pi / 3);
+                const double seed = std::min(std::cbrt(rhs / pressure), std::sqrt(rhs / (2 * tension)));
+                const auto bubble =
+                    BubbleGasPhysics::solve_bubble_radius(n, pressure, tension, R, temperature, seed / 2, seed * 2);
+                ASSERT_TRUE(bubble.converged);
+                const double r = bubble.radius, p = pressure + 2 * tension / r;
+                const auto slip = BubbleGasPhysics::celata2007_bubble_rise_velocity(
+                    r, rho, p * .002 / (R * temperature), viscosity, tension, gravity);
+                ASSERT_TRUE(slip.converged);
+                const double sphere = 24 * (1 + .15 * std::pow(slip.reynolds, .687)) / slip.reynolds;
+                deformed |= slip.drag_coefficient > 1.01 * sphere;
+                spherical |= slip.drag_coefficient <= 1.01 * sphere;
+                const auto transfer = BubbleGasPhysics::bubble_mass_transfer(
+                    BubbleMassTransferMode::FengMichaelidesRigid, D, r, transfer_rho, transfer_mu, slip.velocity);
+                const double pe = transfer.peclet;
+                ++regimes[pe <= .3 ? 0 : pe < 1 ? 1 : pe <= 200 ? 2 : pe < 250 ? 3 : 4];
+                ASSERT_LE(bounds->low.coefficient_m_per_s, transfer.coefficient);
+                ASSERT_GE(bounds->high.coefficient_m_per_s, transfer.coefficient);
+                ASSERT_LE(bounds->low.transfer_area_m2, 4 * std::numbers::pi * r * r);
+                ASSERT_GE(bounds->high.transfer_area_m2, 4 * std::numbers::pi * r * r);
+                ASSERT_LE(bounds->low.equilibrium_mol_per_m3, 1e-5 * p);
+                ASSERT_GE(bounds->high.equilibrium_mol_per_m3, 1e-5 * p);
+            }
+        }
+    }
+    std::cout << "rigid enclosure samples=" << std::accumulate(regimes.begin(), regimes.end(), 0u) << " by regime";
+    for (auto n : regimes)
+        std::cout << ' ' << n;
+    std::cout << '\n';
+    for (auto count : regimes)
+        EXPECT_GT(count, 0u);
+    EXPECT_TRUE(deformed);
+    EXPECT_TRUE(spherical);
+    const RigidFilmBounds restricted{
+        1e-8, rho, viscosity, .002, temperature, pressure, tension, 1e-5, rho, viscosity, gravity};
+    EXPECT_FALSE(restricted(0., mass(1e-5), 0));
+    EXPECT_FALSE(restricted(mass(1e-5), mass(.01), 0));
+}
+
+TEST(EqmomFilmRuleReuseTest, PhysicalRetentionKeepsFrozenIdentityAndShadowDecisions)
+{
+    using namespace eqmom_source_detail;
+    constexpr auto flag = "SIMPLEFLUID_EQMOM_ADAPTED_RETENTION";
+    struct Restore
+    {
+        const char* key;
+        std::optional<std::string> saved;
+        ~Restore()
+        {
+            if (saved)
+                setenv(key, saved->c_str(), 1);
+            else
+                unsetenv(key);
+        }
+    } restore{flag, {}};
+    if (auto* old = std::getenv(flag))
+        restore.saved = old;
+    const auto schema = eqmom_test::native_overlap_schema();
+    eqmom_test::NativeOverlapInput input(schema);
+    const auto spec = schema.segments()[1];
+    const double b = std::cbrt(spec.lower_mass_kg), a = std::cbrt(spec.upper_mass_kg) - b;
+    constexpr double n = 665.897, mean = .04, width = .01;
+    constexpr double m2 = mean * (mean + width) / (1 + width), m3 = m2 * (mean + 2 * width) / (1 + 2 * width);
+    std::ranges::copy(
+        std::array{n, n * mean, n * (3 * b * m2 + a * m3) / (3 * b + a)}, input.moments.segment(schema, 1).begin());
+    input.pack(2.8707947814577777e-05);
+    EqmomEventBatch batch;
+    batch.family_fingerprint = schema.fingerprint();
+    batch.duration_s = 3.125e-6;
+    auto law = eqmom_test::rigid_law(1e-8, 1513., .00239, 332.5, 101325., .071);
+    auto plain = law.with_enclosure({});
+    EXPECT_TRUE(law.matches(plain));
+    EXPECT_TRUE(plain.matches(law));
+    EXPECT_FALSE(plain.enclosure());
+    ASSERT_TRUE(law.enclosure());
+    batch.film = EqmomImplicitFilm{7, 1.3627461292076972e-6, law};
+    E::FilmCoefficientReuse reuse;
+    ASSERT_TRUE(reuse.begin(*batch.film));
+    PanelStatistics stats;
+    auto run = [&](const char* mode)
+    {
+        if (mode)
+            setenv(flag, mode, 1);
+        else
+            unsetenv(flag);
+        stats = {};
+        return E::advance_trial(
+            schema, input.species, input.population, batch, {}, nullptr, false, {.panel_stats = &stats});
+    };
+    const auto reference = run("0");
+    ASSERT_TRUE(reference.accepted()) << reference.diagnostic;
+    const auto shadow = run("shadow");
+    compare_film(shadow, reference);
+    EXPECT_GT(stats.retention_adapted_used, 0u);
+    EXPECT_LT(stats.retention_adapted_nodes, stats.retention_legacy_nodes);
+    EXPECT_EQ(stats.retention_shadow_decision_flips, 0u);
+    const auto active = run("1");
+    ASSERT_TRUE(active.accepted()) << active.diagnostic;
+    EXPECT_GT(stats.retention_adapted_used, 0u);
+    EXPECT_EQ(active.endpoint->moments.moments, reference.endpoint->moments.moments);
+    EXPECT_EQ(active.endpoint->species.amounts, reference.endpoint->species.amounts);
+    compare_film(run(nullptr), active);
+    EXPECT_GT(stats.retention_adapted_used, 0u);
+    batch.film->values = plain;
+    compare_film(run("1"), reference);
+    EXPECT_EQ(stats.retention_eligible, 0u);
 }
 
 TEST(EqmomFilmRuleReuseTest, RetentionFloorEqualityAndOccupiedExitAreStrict)
@@ -113,7 +250,10 @@ TEST(EqmomFilmRuleReuseTest, CertifiedInteriorRetentionAndShadowKeepFilmAndRawHi
         EXPECT_GT(stats.retention_total, stats.retention_eligible);
         EXPECT_GT(stats.retention_adapted_used, 0u);
         EXPECT_EQ(stats.retention_shadow_decision_flips, 0u);
-        EXPECT_GT(stats.retention_legacy_nodes, stats.retention_adapted_nodes);
+        if (std::string_view(mode) == "shadow")
+            EXPECT_GT(stats.retention_legacy_nodes, stats.retention_adapted_nodes);
+        else
+            EXPECT_EQ(stats.retention_legacy_nodes, 0u);
         ASSERT_FALSE(shared->film_rules.parents.empty());
         auto key = shared->film_rules.parents.front().key;
         EXPECT_EQ(key.role, E::FilmRules::Role::AdaptedRetention);
@@ -134,11 +274,13 @@ TEST(EqmomFilmRuleReuseTest, CertifiedInteriorRetentionAndShadowKeepFilmAndRawHi
     events.film->values = [law](const EqmomSecondaryPoint& p, unsigned regime) { return law(p, regime); };
     compare_film(run("1"), reference);
     EXPECT_EQ(stats.retention_eligible, 0u);
-    // Move the first drive cut into the positive-minimum boundary layer.
+    // A single drive reversal leaves just one interior panel, starting
+    // within the positive-minimum layer. A second reversal would also
+    // create a separate, eligible identity panel above it.
     auto near = law;
     const double edge = coordinate.local_to_physical_mass_kg(.0001);
     ASSERT_LT(edge, 4 * schema.segments()[0].lower_mass_kg);
-    near.evaluate = [=](double kg, unsigned) { return EqmomFilmValues{1e-60, 1., kg > edge && kg < b ? .5 : 1.5}; };
+    near.evaluate = [=](double kg, unsigned) { return EqmomFilmValues{1e-60, 1., kg > edge ? .5 : 1.5}; };
     events.film->values = near;
     const auto boundary = run("0");
     compare_film(run("1"), boundary);

@@ -50,7 +50,8 @@ struct PanelPeak
 // nullopt denotes an ineligible target. An empty vector denotes failed certification.
 // This query never consults a Legacy cache or falls through to reference integration.
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::optional<std::vector<MeasureNode>> try_retention_rule(
-    const PanelRequest&, const eqmom_coordinate_detail::EqmomSegmentCoordinate&);
+    const PanelRequest&, const eqmom_coordinate_detail::EqmomSegmentCoordinate&, PanelStatistics* stats = nullptr,
+    EndpointTailCache* tails = nullptr);
 
 /** Film children use the tighter native predecessor certificate. Retention defaults to Legacy. */
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL std::vector<MeasureNode> routed_positive_rule(const PanelRequest& request,

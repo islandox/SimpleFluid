@@ -228,7 +228,19 @@ to that edge and the factor $e^t$. All nodes must be strictly inside the
 original panel. The finite interval remains the authority for every
 certificate. A failed static rule goes directly to Legacy.
 
-Other eligible finite routed restrictions with an analytic target can retry once after a selector, raw or five-order matching miss. The retry rebuilds from the original bounds with eight-point Legendre or one-sided Jacobi rules, using at most two pieces and 16 nodes. A split keeps both pieces and matches their combined moments once. Reflected monotone shoulders use the same near-edge slope criterion on either side of the mode. Clipped peaks, mapped endpoints and numerical narrow targets retain the existing fallback. Retention parents default to Legacy, with a [guarded experimental option](qbmm_transport_and_coupling.md).
+Other eligible finite routed restrictions with an analytic target can retry once after a selector, raw or five-order matching miss. The retry rebuilds from the original bounds with eight-point Legendre or one-sided Jacobi rules, using at most two pieces and 16 nodes. A split keeps both pieces and matches their combined moments once. Reflected monotone shoulders use the same near-edge slope criterion on either side of the mode. Clipped peaks, mapped endpoints and numerical narrow targets retain the existing fallback. Retention parents use a separate [guarded pre-check](qbmm_transport_and_coupling.md#retention-pre-check).
+
+A retention candidate requires five normal analytic targets and normal
+probability bounds outside the negligible-tail policy. It uses the routed
+certificates and at most 16 nodes. A strictly interior Legacy rule can
+skip zero weights, so the node budget requires at least one base panel
+with a positive GL16 weight floor through depth 24. For log-concave Beta
+with mode $m$, $f(m)\ge1$ and $\log u\ge1-1/u$ imply
+$\log f(x)\ge-(a+b-2)(x-m)^2/[x(1-x)]$. Check both ends of a base
+interval and reserve exponent room for its width, further cuts, quadrature
+weights and parent count. If this proof fails, use Legacy. Candidate
+construction can reuse endpoint probabilities but leaves the Legacy
+raw-panel cache untouched.
 
 Each candidate must reproduce all five restricted orders before and after the common native mass match. At refinement $r$, the absolute allowance for order $j$ is $8(4\times10^{-12})2^{-r} M_j + 8\epsilon\max(\widehat M_j,M_j)$. For routed post-match checks the relative coefficient is capped at $512\epsilon$ before adding the rounding term. Count and physical kg retain the $16\epsilon$ certificates. Only an independently resolved analytic restriction permits skipping the inner half-panel comparison. A numerical narrow-interval target retains its own whole and split calculation, and the candidate also checks both halves. Failed candidates return to the reference integrator with the original bounds and controls. A donor certificate alone gives no guarantee about routed receiver signatures.
 

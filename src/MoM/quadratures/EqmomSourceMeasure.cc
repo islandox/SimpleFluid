@@ -1590,17 +1590,53 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
 }
 } // namespace
 
+// A zero PDF can drop a Legacy node even on an interior interval. Count
+// only a base panel whose entire GL16 tree is clear of underflow. For
+// log-concave Beta, f(mode)>=1 and log(u)>=1-1/u gives the lower bound
+// log f(x) >= -(a+b-2)(x-mode)^2/(x(1-x)). The minimum is at an end.
+static bool full_legacy_panel(const PanelRequest& r)
+{
+    const auto& c = r.component;
+    const double a = c.local_mean / c.width, b = (1 - c.local_mean) / c.width;
+    if (!(a >= 1 && b >= 1 && a + b < 0x1p48 && c.weight > 0x1p-300))
+        return false;
+    const double mode = a == 1 && b == 1 ? .5 : (a - 1) / ((a - 1) + (b - 1));
+    const auto safe = [&](double x)
+    {
+        const double delta = x - mode;
+        return (a + b - 2) * delta * delta < 350 * x * (1 - x);
+    };
+    const double deviation = std::sqrt(c.local_mean * (1 - c.local_mean)) * std::sqrt(c.width / (1 + c.width));
+    double left = r.lo;
+    for (double offset : {-8., -2., 0., 2., 8., std::numeric_limits<double>::infinity()})
+    {
+        const double right = std::min(r.hi, std::fma(offset, deviation, c.local_mean));
+        if (right <= left)
+            continue;
+        // Additional tail cuts can split this base interval into at most
+        // five parts. The longest retains at least a fifth of its length.
+        // Length > 2^-100, density > exp(-350), count > 2^-300 and
+        // min GL weight times half-width > 2^-32 even at depth 24.
+        if (left > 0x1p-48 && right < 1 - 0x1p-48 && right - left > 0x1p-100 && safe(left) && safe(right))
+            return true;
+        if (right == r.hi)
+            break;
+        left = right;
+    }
+    return false;
+}
+
 std::optional<std::vector<MeasureNode>> try_retention_rule(
-    const PanelRequest& r, const EqmomSegmentCoordinate& coordinate)
+    const PanelRequest& r, const EqmomSegmentCoordinate& coordinate, PanelStatistics* stats, EndpointTailCache* tails)
 {
     const auto& c = r.component;
     if (!coordinate.cubic_beta1() || r.kernel != EqmomKernelKind::Beta || r.mapped_lower || r.mapped_upper ||
         r.refinement || !(0 < r.lo && r.lo < r.hi && r.hi < 1) || !std::isnormal(c.weight) ||
-        !std::isnormal(c.local_mean) || !std::isnormal(c.width))
+        !std::isnormal(c.local_mean) || !std::isnormal(c.width) || !full_legacy_panel(r))
         return {};
     Moments bounds{};
     bool narrow = false;
-    auto target = restricted_moments(r.kernel, c, r.lo, r.hi, bounds, &narrow);
+    auto target = restricted_moments(r.kernel, c, r.lo, r.hi, bounds, &narrow, stats, tails);
     const auto normal = [](double x) { return x > 0 && std::isnormal(x); };
     if (narrow || negligible_tail(c, bounds) || !std::ranges::all_of(bounds, normal) ||
         !std::ranges::all_of(target, normal))
@@ -1609,17 +1645,13 @@ std::optional<std::vector<MeasureNode>> try_retention_rule(
     // retry use at most sixteen retained nodes and the routed matching gate.
     if (kernel_panel_peak(r))
         return std::vector<MeasureNode>{};
-    AdaptedRestriction adapted(nullptr, coordinate, target, 4e-12, false, true, nullptr);
+    AdaptedRestriction adapted(stats, coordinate, target, 4e-12, false, true, tails);
     auto result = adapted.integrate(r, false);
     if (result.empty())
         result = adapted.recover(r);
-    if (result.size() > 16 || !std::ranges::all_of(result,
-                                  [&](const auto& node)
-                                  {
-                                      return normal(node.weight) &&
-                                             coordinate.local_to_physical_mass_kg(r.lo) < node.mass_kg &&
-                                             node.mass_kg < coordinate.local_to_physical_mass_kg(r.hi);
-                                  }))
+    const double lower = coordinate.local_to_physical_mass_kg(r.lo), upper = coordinate.local_to_physical_mass_kg(r.hi);
+    if (result.size() > 16 || !std::ranges::all_of(result, [&](const auto& node)
+                                  { return normal(node.weight) && lower < node.mass_kg && node.mass_kg < upper; }))
         result.clear();
     return result;
 }

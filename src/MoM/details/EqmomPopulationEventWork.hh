@@ -176,9 +176,10 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL FilmRules
     {
         Key key;
         std::vector<Measure> nodes;
-        std::size_t legacy_size;
     };
+    static constexpr std::size_t max_parents = 64;
     std::vector<Parent> parents;
+    std::size_t next_parent = 0;
     std::size_t nodes = 0, hits = 0, solves = 0;
     // Reserve at most a quarter of each budget for immutable restrictions
     // with demonstrated reuse. The remaining entries rotate as cuts move.

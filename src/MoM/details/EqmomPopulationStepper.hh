@@ -8,6 +8,7 @@
 #include <cstdint>
 #include <functional>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <string>
 #include <tuple>
@@ -16,6 +17,7 @@
 #include <vector>
 
 #define SIMPLEFLUID_HAVE_EQMOM_FROZEN_MASS_FILM_LAW 1
+#define SIMPLEFLUID_HAVE_EQMOM_FILM_ENCLOSURE 1
 
 namespace SimpleFluid::Reacting::eqmom_source_detail
 {
@@ -45,7 +47,21 @@ public:
         return law_->evaluate(point.physical_mass_kg, regime);
     }
 
-    bool matches(const FrozenMassFilmLaw& other) const { return law_ == other.law_ || law_->matches(*other.law_); }
+    struct Bounds
+    {
+        EqmomFilmValues low, high;
+    };
+    using Enclosure = std::function<std::optional<Bounds>(double, double, std::uint32_t)>;
+
+    // A pure provider must enclose all three rounded outputs on the closed
+    // kg interval or decline. It never supplies the actual film coefficients.
+    [[nodiscard]] FrozenMassFilmLaw with_enclosure(Enclosure bounds) const;
+    [[nodiscard]] const Enclosure* enclosure() const noexcept;
+
+    bool matches(const FrozenMassFilmLaw& other) const
+    {
+        return law_ == other.law_ || evaluator().matches(other.evaluator());
+    }
 
 private:
     struct Evaluator
@@ -54,6 +70,29 @@ private:
         virtual EqmomFilmValues evaluate(double mass, std::uint32_t regime) const = 0;
         virtual bool matches(const Evaluator& other) const = 0;
     };
+
+    // Keep the original evaluator vtable and the single shared_ptr layout
+    // intact for callbacks compiled against earlier headers.
+    struct Bounded final : Evaluator
+    {
+        std::shared_ptr<const Evaluator> source;
+        Enclosure bounds;
+        Bounded(std::shared_ptr<const Evaluator> input, Enclosure provider)
+            : source(std::move(input)), bounds(std::move(provider))
+        {
+        }
+        EqmomFilmValues evaluate(double mass, std::uint32_t regime) const override
+        {
+            return source->evaluate(mass, regime);
+        }
+        bool matches(const Evaluator& other) const override { return source->matches(other); }
+    };
+
+    const Evaluator& evaluator() const
+    {
+        const auto* bounded = dynamic_cast<const Bounded*>(law_.get());
+        return bounded ? *bounded->source : *law_;
+    }
 
     template<class Value> static bool same_input(Value a, Value b)
     {
@@ -88,6 +127,22 @@ private:
 
     std::shared_ptr<const Evaluator> law_;
 };
+
+inline FrozenMassFilmLaw FrozenMassFilmLaw::with_enclosure(Enclosure bounds) const
+{
+    FrozenMassFilmLaw result = *this;
+    if (const auto* bounded = dynamic_cast<const Bounded*>(law_.get()))
+        result.law_ = bounded->source;
+    if (bounds)
+        result.law_ = std::make_shared<const Bounded>(result.law_, std::move(bounds));
+    return result;
+}
+
+inline const FrozenMassFilmLaw::Enclosure* FrozenMassFilmLaw::enclosure() const noexcept
+{
+    const auto* bounded = dynamic_cast<const Bounded*>(law_.get());
+    return bounded ? &bounded->bounds : nullptr;
+}
 
 using StageEvents = std::function<EqmomEventBatch(const CellSpeciesState&, double start_time_s, double duration_s)>;
 
