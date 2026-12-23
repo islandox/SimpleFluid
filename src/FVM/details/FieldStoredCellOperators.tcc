@@ -62,7 +62,6 @@ void stored_vector_cell_gradient(
     const VectorCellFieldStored<Pack, MeshType>& field, TensorCellFieldStored<Pack, MeshType>& gradients)
 {
     using local_ordinal_type = typename Pack::local_ordinal_type;
-    using vec_type = vec3<typename Pack::scalar_type>;
     using tensor_type = typename TensorCellFieldStored<Pack, MeshType>::value_type;
 
     require_same_stored_mesh(field, gradients, "cell_gradient");
@@ -72,8 +71,7 @@ void stored_vector_cell_gradient(
     for (size_t owned = 0; owned < stencils.size(); ++owned)
     {
         const auto cell_lid = static_cast<local_ordinal_type>(owned);
-        const vec_type value_p{
-            local_values(cell_lid, 0), local_values(cell_lid, 1), local_values(cell_lid, 2)};
+        const auto value_p = vector_view_value<Pack>(local_values, cell_lid);
         tensor_type gradient{};
         for (const auto& entry : stencils[owned])
         {
@@ -82,20 +80,9 @@ void stored_vector_cell_gradient(
             // bit-exact zero gradient for constant fields.
             if (entry.cell_lid == cell_lid)
                 continue;
-            const vec_type delta = vec_type{
-                local_values(entry.cell_lid, 0), local_values(entry.cell_lid, 1), local_values(entry.cell_lid, 2)} -
-                value_p;
-            for (size_t component = 0; component < 3; ++component)
-            {
-                gradient[component] = gradient[component] + entry.coefficient * delta.component(component);
-            }
+            add_stored_vector_gradient_neighbor<Pack>(gradient, entry.coefficient, local_values, entry.cell_lid, value_p);
         }
-        for (size_t component = 0; component < 3; ++component)
-        {
-            gradient_values(cell_lid, component * 3 + 0) = gradient[component].x;
-            gradient_values(cell_lid, component * 3 + 1) = gradient[component].y;
-            gradient_values(cell_lid, component * 3 + 2) = gradient[component].z;
-        }
+        write_stored_vector_gradient(gradient_values, cell_lid, gradient);
     }
 }
 
@@ -104,7 +91,6 @@ void stored_cached_vector_cell_gradient(const VectorCellFieldStored<Pack, MeshTy
     TensorCellFieldStored<Pack, MeshType>& gradients, const Cache& cache)
 {
     using local_ordinal_type = typename Pack::local_ordinal_type;
-    using vec_type = vec3<typename Pack::scalar_type>;
     using tensor_type = typename TensorCellFieldStored<Pack, MeshType>::value_type;
 
     require_same_stored_mesh(field, gradients, "cell_gradient");
@@ -115,25 +101,13 @@ void stored_cached_vector_cell_gradient(const VectorCellFieldStored<Pack, MeshTy
     visit_cached_gradient_rows<false>(cache,
         [&](local_ordinal_type cell_lid, const auto& geometry)
         {
-            const auto value_p =
-                vec_type{owned_values(cell_lid, 0), owned_values(cell_lid, 1), owned_values(cell_lid, 2)};
+            const auto value_p = vector_view_value<Pack>(owned_values, cell_lid);
             tensor_type gradient{};
             for (const auto& sample : geometry.interior_samples)
             {
-                const auto delta = vec_type{local_values(sample.other_lid, 0), local_values(sample.other_lid, 1),
-                                       local_values(sample.other_lid, 2)} -
-                                   value_p;
-                for (size_t component = 0; component < 3; ++component)
-                {
-                    gradient[component] = gradient[component] + sample.weight * delta.component(component);
-                }
+                add_stored_vector_gradient_neighbor<Pack>(gradient, sample.weight, local_values, sample.other_lid, value_p);
             }
-            for (size_t component = 0; component < 3; ++component)
-            {
-                gradient_values(cell_lid, component * 3 + 0) = gradient[component].x;
-                gradient_values(cell_lid, component * 3 + 1) = gradient[component].y;
-                gradient_values(cell_lid, component * 3 + 2) = gradient[component].z;
-            }
+            write_stored_vector_gradient(gradient_values, cell_lid, gradient);
         });
 }
 

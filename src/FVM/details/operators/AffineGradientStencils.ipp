@@ -92,16 +92,6 @@ void build_scalar_affine_cell_stencil(const auto& traversal, const auto& cell, c
     const auto faces = traversal.cell_faces(cell_lid).all();
     std::array<std::array<real_t, 3>, 3> normal{};
 
-    auto add_direction = [&](const vec_type& direction)
-    {
-        normal[0][0] += direction.x * direction.x;
-        normal[0][1] += direction.x * direction.y;
-        normal[0][2] += direction.x * direction.z;
-        normal[1][1] += direction.y * direction.y;
-        normal[1][2] += direction.y * direction.z;
-        normal[2][2] += direction.z * direction.z;
-    };
-
     // Robin supplies (n + r*d).grad(T) = r*(T_ambient - T_cell).
     // Scale by r + 1/|d| to retain length units and a regular r=0 limit.
     const auto robin_sample = [&](auto face_lid, const auto& condition)
@@ -124,7 +114,7 @@ void build_scalar_affine_cell_stencil(const auto& traversal, const auto& cell, c
                 if (face.owner() == access_type::invalid_local_id() ||
                     face.neighbor() == access_type::invalid_local_id())
                     throw std::invalid_argument("Gradient traversal requires adjacent cells in the local cell map.");
-                add_direction(access.cell_center_vector(face.id(), cell_lid));
+                accumulate_normal_matrix<vec_type>(normal, access.cell_center_vector(face.id(), cell_lid));
             }
             else
             {
@@ -140,15 +130,14 @@ void build_scalar_affine_cell_stencil(const auto& traversal, const auto& cell, c
                     throw std::invalid_argument("Affine scalar gradients support only Dirichlet and "
                                                 "Neumann or Robin boundary conditions.");
                 }
-                add_direction(condition.type == BoundaryConditionType::Robin
-                                  ? robin_sample(face.id(), condition).first
-                                  : access.face_centroid(face.id()) - access.cell_centroid(cell_lid));
+                accumulate_normal_matrix<vec_type>(normal,
+                    condition.type == BoundaryConditionType::Robin
+                        ? robin_sample(face.id(), condition).first
+                        : access.face_centroid(face.id()) - access.cell_centroid(cell_lid));
             }
         });
 
-    normal[1][0] = normal[0][1];
-    normal[2][0] = normal[0][2];
-    normal[2][1] = normal[1][2];
+    mirror_normal_matrix(normal);
     std::unordered_map<local_ordinal_type, vec_type> coefficients;
     auto& stencil = stencils[owned];
 
@@ -263,15 +252,6 @@ void build_vector_affine_cell_stencil(
     const auto& access = cell.geometry();
     const auto faces = traversal.cell_faces(cell_lid).all();
     std::array<std::array<real_t, 3>, 3> normal{};
-    auto add_direction = [&](const vec_type& direction)
-    {
-        normal[0][0] += direction.x * direction.x;
-        normal[0][1] += direction.x * direction.y;
-        normal[0][2] += direction.x * direction.z;
-        normal[1][1] += direction.y * direction.y;
-        normal[1][2] += direction.y * direction.z;
-        normal[2][2] += direction.z * direction.z;
-    };
 
     faces.apply(access,
         [&](const auto& face)
@@ -281,21 +261,20 @@ void build_vector_affine_cell_stencil(
                 if (face.owner() == access_type::invalid_local_id() ||
                     face.neighbor() == access_type::invalid_local_id())
                     throw std::invalid_argument("Gradient traversal requires adjacent cells in the local cell map.");
-                add_direction(access.cell_center_vector(face.id(), cell_lid));
+                accumulate_normal_matrix<vec_type>(normal, access.cell_center_vector(face.id(), cell_lid));
             }
             else if (face.boundary_id() != MeshType::invalid_boundary_id)
             {
                 const auto location = boundary_locations.at(static_cast<size_t>(face.id()));
                 if (location.active)
                 {
-                    add_direction(access.face_centroid(face.id()) - access.cell_centroid(cell_lid));
+                    accumulate_normal_matrix<vec_type>(
+                        normal, access.face_centroid(face.id()) - access.cell_centroid(cell_lid));
                 }
             }
         });
 
-    normal[1][0] = normal[0][1];
-    normal[2][0] = normal[0][2];
-    normal[2][1] = normal[1][2];
+    mirror_normal_matrix(normal);
     std::unordered_map<local_ordinal_type, vec_type> coefficients;
     auto& stencil = stencils[owned];
 

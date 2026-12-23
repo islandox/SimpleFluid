@@ -7,6 +7,7 @@
 #include "geometry/MeshConcepts.hh"
 #include "FVM/CellOperators.hh"
 #include "FVM/details/DiagnosticCapture.hh"
+#include "FVM/details/operators/SmallLinearSystems.hh"
 
 #include <cstdint>
 #include <fstream>
@@ -90,19 +91,11 @@ auto CellGradientCache<Pack, MeshType>::build_geometry(
                     interior_samples.push_back(sample);
                 // Accumulate in original mixed incidence order, before grouping
                 // independent inverse applications by output sample category.
-                const auto& direction = sample.direction;
-                normal[0][0] += direction.x * direction.x;
-                normal[0][1] += direction.x * direction.y;
-                normal[0][2] += direction.x * direction.z;
-                normal[1][1] += direction.y * direction.y;
-                normal[1][2] += direction.y * direction.z;
-                normal[2][2] += direction.z * direction.z;
+                detail::accumulate_normal_matrix(normal, sample.direction);
             });
             if constexpr (IncludeBoundary)
                 if (boundary_samples.empty()) return;
-            normal[1][0] = normal[0][1];
-            normal[2][0] = normal[0][2];
-            normal[2][1] = normal[1][2];
+            detail::mirror_normal_matrix(normal);
 
             const auto inverse = inverse_columns(normal);
             auto& cell_geometry = geometry[static_cast<size_t>(cell_lid)];
@@ -239,20 +232,9 @@ void CellGradientCache<Pack, MeshType>::build_region_geometry(GeometrySnapshot& 
         std::vector<sample_type> interior_samples, boundary_samples;
         interior_samples.reserve(6);
         boundary_samples.reserve(6);
-        const auto accumulate = [](normal_type& normal, const auto& direction)
-        {
-            normal[0][0] += direction.x * direction.x;
-            normal[0][1] += direction.x * direction.y;
-            normal[0][2] += direction.x * direction.z;
-            normal[1][1] += direction.y * direction.y;
-            normal[1][2] += direction.y * direction.z;
-            normal[2][2] += direction.z * direction.z;
-        };
         const auto store = [&]<bool IncludeBoundary>(CellGeometry& row, normal_type normal)
         {
-            normal[1][0] = normal[0][1];
-            normal[2][0] = normal[0][2];
-            normal[2][1] = normal[1][2];
+            detail::mirror_normal_matrix(normal);
             const auto inverse = inverse_columns(normal);
             row.interior_samples.reserve(interior_samples.size());
             for (const auto& sample : interior_samples)
@@ -284,8 +266,8 @@ void CellGradientCache<Pack, MeshType>::build_region_geometry(GeometrySnapshot& 
                         throw std::invalid_argument("Gradient traversal requires adjacent cells in the local cell map.");
                     sample.direction = face.cell_center_vector(canonical_cell);
                     interior_samples.push_back(sample);
-                    accumulate(interior_normal, sample.direction);
-                    if (!boundary_samples.empty()) accumulate(boundary_normal, sample.direction);
+                    detail::accumulate_normal_matrix(interior_normal, sample.direction);
+                    if (!boundary_samples.empty()) detail::accumulate_normal_matrix(boundary_normal, sample.direction);
                 }
                 else
                 {
@@ -298,7 +280,7 @@ void CellGradientCache<Pack, MeshType>::build_region_geometry(GeometrySnapshot& 
                     // matrices have exactly the same ordered interior sum.
                     if (boundary_samples.empty()) boundary_normal = interior_normal;
                     boundary_samples.push_back(sample);
-                    accumulate(boundary_normal, sample.direction);
+                    detail::accumulate_normal_matrix(boundary_normal, sample.direction);
                 }
             });
             store.template operator()<false>(next.interior[static_cast<size_t>(cell)], interior_normal);
@@ -326,20 +308,9 @@ void CellGradientCache<Pack, MeshType>::build_layered_geometry(GeometrySnapshot&
         - compact.layout->cell_incidence_count(::SimpleFluid::detail::StructuredTraverseSelection::Interior));
     const auto traversal = d_traverse_plan->acquire();
     using normal_type = std::array<std::array<real_t, 3>, 3>;
-    const auto accumulate = [](normal_type& normal, const auto& direction)
-    {
-        normal[0][0] += direction.x * direction.x;
-        normal[0][1] += direction.x * direction.y;
-        normal[0][2] += direction.x * direction.z;
-        normal[1][1] += direction.y * direction.y;
-        normal[1][2] += direction.y * direction.z;
-        normal[2][2] += direction.z * direction.z;
-    };
     const auto inverse = [](normal_type normal)
     {
-        normal[1][0] = normal[0][1];
-        normal[2][0] = normal[0][2];
-        normal[2][1] = normal[1][2];
+        detail::mirror_normal_matrix(normal);
         return inverse_columns(normal);
     };
     // Reused scratch grows to the largest polygon, never one allocation per cell.
@@ -358,9 +329,9 @@ void CellGradientCache<Pack, MeshType>::build_layered_geometry(GeometrySnapshot&
             if constexpr (decltype(sample)::is_interior)
             {
                 inner_samples.push_back(sample);
-                accumulate(inner_normal, sample.direction);
+                detail::accumulate_normal_matrix(inner_normal, sample.direction);
                 if constexpr (!cell_type::is_interior)
-                    if (!boundary_samples.empty()) accumulate(boundary_normal, sample.direction);
+                    if (!boundary_samples.empty()) detail::accumulate_normal_matrix(boundary_normal, sample.direction);
             }
             else
             {
@@ -369,7 +340,7 @@ void CellGradientCache<Pack, MeshType>::build_layered_geometry(GeometrySnapshot&
                     sample.direction = d_boundary_direction(sample.face_lid, cell_lid);
                 if (boundary_samples.empty()) boundary_normal = inner_normal;
                 boundary_samples.push_back(sample);
-                accumulate(boundary_normal, sample.direction);
+                detail::accumulate_normal_matrix(boundary_normal, sample.direction);
             }
         });
         const auto inner_inverse = inverse(inner_normal);
@@ -419,20 +390,9 @@ void CellGradientCache<Pack, MeshType>::build_structured_geometry(
     compact.boundary_samples.reserve(boundary_faces);
     const auto traversal = d_traverse_plan->acquire();
     using normal_type = std::array<std::array<real_t, 3>, 3>;
-    const auto accumulate = [](normal_type& normal, const auto& direction)
-    {
-        normal[0][0] += direction.x * direction.x;
-        normal[0][1] += direction.x * direction.y;
-        normal[0][2] += direction.x * direction.z;
-        normal[1][1] += direction.y * direction.y;
-        normal[1][2] += direction.y * direction.z;
-        normal[2][2] += direction.z * direction.z;
-    };
     const auto inverse = [](normal_type normal)
     {
-        normal[1][0] = normal[0][1];
-        normal[2][0] = normal[0][2];
-        normal[2][1] = normal[1][2];
+        detail::mirror_normal_matrix(normal);
         return inverse_columns(normal);
     };
     // The proven interior kernel needs only neighbor IDs and displacements.
@@ -449,7 +409,7 @@ void CellGradientCache<Pack, MeshType>::build_structured_geometry(
         {
             row.neighbors[inner] = sample.other_lid;
             row.weights[inner++] = sample.direction;
-            accumulate(normal, sample.direction);
+            detail::accumulate_normal_matrix(normal, sample.direction);
         });
         if (inner != 6) throw std::logic_error("Structured interior gradient requires six incidences.");
         const auto columns = inverse(normal);
@@ -473,8 +433,8 @@ void CellGradientCache<Pack, MeshType>::build_structured_geometry(
             if constexpr (decltype(sample)::is_interior)
             {
                 inner_samples[inner++] = sample;
-                accumulate(inner_normal, sample.direction);
-                if (boundary) accumulate(boundary_normal, sample.direction);
+                detail::accumulate_normal_matrix(inner_normal, sample.direction);
+                if (boundary) detail::accumulate_normal_matrix(boundary_normal, sample.direction);
             }
             else
             {
@@ -491,7 +451,7 @@ void CellGradientCache<Pack, MeshType>::build_structured_geometry(
                 if (!boundary) boundary_normal = inner_normal;
                 selected_locations[boundary] = location;
                 boundary_samples[boundary++] = sample;
-                accumulate(boundary_normal, sample.direction);
+                detail::accumulate_normal_matrix(boundary_normal, sample.direction);
             }
         });
         const auto inner_inverse = inverse(inner_normal);

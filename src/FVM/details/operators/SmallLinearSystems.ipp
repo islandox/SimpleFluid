@@ -4,6 +4,24 @@
 
 namespace SimpleFluid::FVM::detail
 {
+template<class Vector>
+inline void accumulate_normal_matrix(std::array<std::array<real_t, 3>, 3>& normal, const Vector& direction)
+{
+    normal[0][0] += direction.x * direction.x;
+    normal[0][1] += direction.x * direction.y;
+    normal[0][2] += direction.x * direction.z;
+    normal[1][1] += direction.y * direction.y;
+    normal[1][2] += direction.y * direction.z;
+    normal[2][2] += direction.z * direction.z;
+}
+
+inline void mirror_normal_matrix(std::array<std::array<real_t, 3>, 3>& normal)
+{
+    normal[1][0] = normal[0][1];
+    normal[2][0] = normal[0][2];
+    normal[2][1] = normal[1][2];
+}
+
 inline MeshUtils::Vec3 solve_symmetric_3x3_pseudoinverse(
     const std::array<std::array<real_t, 3>, 3>& input, const MeshUtils::Vec3& rhs)
 {

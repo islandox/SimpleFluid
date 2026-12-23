@@ -398,6 +398,38 @@ void GaussLinearGradientCache<Pack, MeshType>::refresh()
             return;
         }
     }
+    // Structured refreshes retain boundary locations after the original
+    // face lookup table has been released.
+    const auto build_face = [&](const auto& incidence, local_ordinal_type cell_lid,
+                                const boundary_location_type* retained)
+    {
+        using incidence_type = std::remove_cvref_t<decltype(incidence)>;
+        using access_type = std::remove_cvref_t<decltype(incidence.geometry())>;
+        const auto& access = incidence.geometry();
+        FaceGeometry face;
+        face.face_lid = incidence.id();
+        face.area = access.face_area_vector_outward(face.face_lid, cell_lid);
+        face.interior = incidence_type::is_interior;
+        if constexpr (incidence_type::is_interior)
+        {
+            face.other_lid = incidence.orientation() > 0 ? incidence.neighbor() : incidence.owner();
+            if (face.other_lid == access_type::invalid_local_id())
+                throw std::invalid_argument("Gauss-linear gradient cache requires adjacent cells in the local map.");
+            face.cell_distance = access.cell_to_face_distance(face.face_lid, cell_lid);
+            face.other_distance = access.cell_to_face_distance(face.face_lid, face.other_lid);
+        }
+        else if (incidence.boundary_id() != mesh_type::invalid_boundary_id)
+        {
+            face.boundary = retained ? *retained : locations.at(static_cast<size_t>(face.face_lid));
+            if (face.boundary.active)
+            {
+                const auto direction = access.face_centroid(face.face_lid) - access.cell_centroid(cell_lid);
+                face.normal_distance = static_cast<typename mesh_type::scalar_type>(
+                    direction.dot(access.face_normal_outward(face.face_lid, cell_lid)));
+            }
+        }
+        return face;
+    };
     if (d_traverse_plan->uses_structured_ranges())
     {
         snapshot->structured = std::make_unique<StructuredGeometry>();
@@ -430,32 +462,8 @@ void GaussLinearGradientCache<Pack, MeshType>::refresh()
             size_t slot = 0;
             traverse.cell_faces(cell).all().apply(cell.geometry(), [&](const auto& incidence)
             {
-                using incidence_type = std::remove_cvref_t<decltype(incidence)>;
-                using access_type = std::remove_cvref_t<decltype(incidence.geometry())>;
-                const auto& access = incidence.geometry();
-                FaceGeometry face;
-                face.face_lid = incidence.id();
-                face.area = access.face_area_vector_outward(face.face_lid, cell_lid);
-                face.interior = incidence_type::is_interior;
-                if constexpr (incidence_type::is_interior)
-                {
-                    face.other_lid = incidence.orientation() > 0 ? incidence.neighbor() : incidence.owner();
-                    if (face.other_lid == access_type::invalid_local_id())
-                        throw std::invalid_argument("Gauss-linear gradient cache requires adjacent cells in the local map.");
-                    face.cell_distance = access.cell_to_face_distance(face.face_lid, cell_lid);
-                    face.other_distance = access.cell_to_face_distance(face.face_lid, face.other_lid);
-                }
-                else if (incidence.boundary_id() != mesh_type::invalid_boundary_id)
-                {
-                    face.boundary = previous_boundary ? (*previous_boundary)[slot].boundary
-                        : locations.at(static_cast<size_t>(face.face_lid));
-                    if (face.boundary.active)
-                    {
-                        const auto direction = access.face_centroid(face.face_lid) - access.cell_centroid(cell_lid);
-                        face.normal_distance = static_cast<typename mesh_type::scalar_type>(
-                            direction.dot(access.face_normal_outward(face.face_lid, cell_lid)));
-                    }
-                }
+                const auto* retained = previous_boundary ? &(*previous_boundary)[slot].boundary : nullptr;
+                const auto face = build_face(incidence, cell_lid, retained);
                 if constexpr (Interior)
                 {
                     auto& row = structured.interior.back();
@@ -488,32 +496,7 @@ void GaussLinearGradientCache<Pack, MeshType>::refresh()
         geometry.volumes.push_back(cell.volume());
         traverse.cell_faces(cell).all().apply(cell.geometry(), [&](const auto& incidence)
         {
-            using incidence_type = std::remove_cvref_t<decltype(incidence)>;
-            using access_type = std::remove_cvref_t<decltype(incidence.geometry())>;
-            const auto& access = incidence.geometry();
-            FaceGeometry face;
-            face.face_lid = incidence.id();
-            face.area = access.face_area_vector_outward(face.face_lid, cell_lid);
-            face.interior = incidence_type::is_interior;
-            if constexpr (incidence_type::is_interior)
-            {
-                face.other_lid = incidence.orientation() > 0 ? incidence.neighbor() : incidence.owner();
-                if (face.other_lid == access_type::invalid_local_id())
-                    throw std::invalid_argument("Gauss-linear gradient cache requires adjacent cells in the local map.");
-                face.cell_distance = access.cell_to_face_distance(face.face_lid, cell_lid);
-                face.other_distance = access.cell_to_face_distance(face.face_lid, face.other_lid);
-            }
-            else if (incidence.boundary_id() != mesh_type::invalid_boundary_id)
-            {
-                face.boundary = locations.at(static_cast<size_t>(face.face_lid));
-                if (face.boundary.active)
-                {
-                    const auto direction = access.face_centroid(face.face_lid) - access.cell_centroid(cell_lid);
-                    face.normal_distance = static_cast<typename mesh_type::scalar_type>(
-                        direction.dot(access.face_normal_outward(face.face_lid, cell_lid)));
-                }
-            }
-            geometry.faces.push_back(face);
+            geometry.faces.push_back(build_face(incidence, cell_lid, nullptr));
         });
     });
     geometry.offsets.push_back(geometry.faces.size());
