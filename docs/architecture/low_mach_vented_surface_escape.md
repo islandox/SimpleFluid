@@ -141,9 +141,37 @@ The new geometry supplies all exterior sweep rates and the mesh flux
 subtracted in transport. The pressure equation continues to use absolute
 flux. The top gauge is anchored on every corrector.
 
-The controller discards the guess on return or failure. A v14 archive
-binds the warm-start policy in the surface signature and stores no guess
-data. The cold policy preserves the original signature.
+For full-height affine motion, the solver also predicts velocity and
+pressure. When the last two converged heights enclose the proposed height,
+linearly interpolate their projected velocities and mechanical pressures.
+Map each face rate to the target geometry before interpolation. Only
+kinematic quantities are retained from the older sample. In particular,
+the most recent recovered temperature and its resolution stay together
+even when phase occupancy changed.
+
+Otherwise let $x$ be the fractional axial position from bottom to cap,
+$\Delta h$ the change between trial heights, $M$ the accepted mass and
+$A$ the cap area. A uniform stretching column has an incremental axial
+velocity $x\Delta h/\Delta t$. Integrating the corresponding backward
+Euler acceleration with the mean density gives the pressure increment
+
+$$
+\Delta\pi=\frac{M\Delta h}{2A\Delta t^2}
+  \left(\langle x^2\rangle_{\mathrm{cap}}-x^2\right).
+$$
+
+The cap average uses the adjacent cell centers weighted by cap face area.
+The predictor removes the hydrostatic top offset with the new volumes
+and shifts source pressures by the mechanical increment. Both transport
+and source pressures must remain admissible on every rank. If the
+prediction is inadmissible, retain the verified single-height guess.
+Partial-height deformation uses that single-height transfer directly.
+These estimates change only the initial iterate. They add no momentum,
+pressure work or source to the physical balance.
+
+The controller discards all guesses on return or failure. A v14 archive
+binds the predictor through the `warm-height-v2` surface signature and
+stores no guess data. The cold policy preserves the original signature.
 
 ### Viscous convergence on a composite
 

@@ -146,16 +146,21 @@ Solver::Trial ReactingMixtureCoupler::Implementation::run_flow_preview(double dt
     if (vented_surface)
     {
         const auto& controls = *options.vented_surface;
-        std::optional<vented_detail::HeightSeed> seed;
+        vented_detail::HeightHistory heights;
+        heights.axis = static_cast<size_t>(motion->options().axis);
+        heights.bottom = motion->reference_geometry_edges()[heights.axis].front();
+        heights.full_height = motion->options().deformation_start_elevation.value_or(heights.bottom) == heights.bottom;
         const vented_detail::Boundary boundary{controls.ambient_pressure, vented_surface->cap_faces(),
             controls.escape_eqmom, controls.eqmom_escape_policy,
-            controls.warm_start_height_iterations ? &seed : nullptr};
+            controls.warm_start_height_iterations ? &heights : nullptr};
         std::function<Solver::Trial(double)> stage_flow;
         collective_detail::collective_local_validation(mesh, "Prepare vented flow preview callback",
             [&]
             {
                 stage_flow = [&](double elevation)
                 {
+                    heights.previous = heights.target;
+                    heights.target = elevation;
                     return flow->preview_vented(
                         dt, *motion, elevation, make_source_provider(receipt), &*lease, boundary, vessel_tx);
                 };

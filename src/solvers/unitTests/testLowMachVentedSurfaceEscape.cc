@@ -1364,6 +1364,96 @@ TEST_F(LowMachVentedSurfaceEscape, WarmHeightPreviewsRetainFreshInventoryAndRoll
     }
 }
 
+TEST_F(LowMachVentedSurfaceEscape, WarmHeightPredictsColumnAccelerationAndRejectsOutOfDomainPressure)
+{
+    // At the first (stationary) height every cell receives the same specific heat input.
+    // The compatible flow is at rest. The next trial changes the cap speed by dh/dt.
+    struct Load
+    {
+        double change, duration;
+        bool narrow_gas = false;
+    };
+    for (const auto [change, duration, narrow_gas] :
+        {Load{.125, dt}, Load{-.125, dt}, Load{-.125, dt / 4}, Load{.125, dt, true}})
+    {
+        SCOPED_TRACE(testing::Message() << "dT=" << change << " duration=" << duration << " narrow gas=" << narrow_gas);
+        const Configuration config{.expansion = 1. / 64., .compressibility = 1. / 128.};
+        Vessel v({0., 1., 2.}, {0., 1.}, false, config);
+        auto gas_bounds = bounds;
+        if (narrow_gas)
+        {
+            // The predicted pressure at the lower cell is valid for liquid but would prevent
+            // thermal recovery of gas arriving in a previously vacant slot.
+            gas_bounds.maximum_pressure = ambient + .5;
+            v.gas = make_ideal_gas_mixture(v.catalog,
+                std::vector<IdealGasCaloricSpecies>(3, {cv, initial_temperature, energy_reference}), gas_bounds,
+                EnergyConvention::IncludesFormationEnergy, 1.);
+            for (auto& cell : v.initial.cells)
+                cell.phases[vapor].thermodynamics = v.gas;
+        }
+        v.initialize();
+        auto surface = v.surface(false);
+        surface.warm_start_height_iterations = true;
+        surface.collect_height_timings = true;
+        const double heat = config.density * cp_liquid * change;
+        auto options = v.reacting(surface, heat);
+        struct Sample
+        {
+            double volume, speed, pressure;
+            double last_speed = 0., last_gauge = 0., last_temperature = 0.;
+            double first_temperature = 0.;
+        };
+        std::vector<std::vector<Sample>> visits(v.mesh->num_owned_cells());
+        options.source = [&](const CoupledReactionContext& context, double)
+        {
+            auto& history = visits[context.owned_cell];
+            const auto& state = context.thermodynamic_trial;
+            const auto volume = context.reaction.environment.bulkVolume;
+            if (history.empty() || history.back().volume != volume)
+                history.push_back({.volume = volume,
+                    .speed = state.velocity.z,
+                    .pressure = state.phases[solution].absolute_pressure,
+                    .first_temperature = state.phases[solution].temperature});
+            history.back().last_speed = state.velocity.z;
+            history.back().last_gauge = state.mechanical_pressure;
+            history.back().last_temperature = state.phases[solution].temperature;
+            ReactionSourceInput input;
+            input.heat.integratedEnergy = heat;
+            return input;
+        };
+        Coupler controller(v.flow, std::move(options));
+        const auto trial = controller.preview(duration);
+        check_surface(v, trial);
+        const auto& work = trial.diagnostics().vented_surface->height_timings;
+        ASSERT_GT(work.size(), 2U);
+        const double dh = work[1].elevation - v.height;
+        EXPECT_GT(dh * change, 0.);
+        // Integrate rho*a(z) from z/H=1/4 to 3/4. The upper cell pins the cap gauge.
+        const double bottom_increment = config.density * v.height * dh / (4. * duration * duration);
+        const bool admissible = ambient + bottom_increment >= bounds.minimum_pressure &&
+                                ambient + bottom_increment <= gas_bounds.maximum_pressure;
+        EXPECT_EQ(admissible, duration == dt && !narrow_gas);
+        EXPECT_TRUE(work[1].warm_started);
+        const double weight = (work[2].elevation - v.height) / dh;
+        ASSERT_GT(weight, 0.);
+        ASSERT_LT(weight, 1.);
+        for (size_t c = 0; c < visits.size(); ++c)
+        {
+            ASSERT_GT(visits[c].size(), 2U);
+            const double fraction = v.mesh->cell_centroid(static_cast<LO>(c)).z / v.height;
+            const auto& sample = visits[c][1];
+            near(sample.speed, admissible ? fraction * dh / duration : 0., std::abs(dh / duration));
+            near(sample.pressure, ambient + (admissible && fraction < .5 ? bottom_increment : 0.), ambient);
+            // The first height was stationary. The third lies between the two converged samples.
+            // Source inputs at their last evaluations agree with the endpoints to corrector accuracy.
+            const auto& bracketed = visits[c][2];
+            near(bracketed.speed, weight * sample.last_speed, std::abs(dh / duration));
+            near(bracketed.pressure, ambient + weight * sample.last_gauge, ambient);
+            near(bracketed.first_temperature, sample.last_temperature, initial_temperature);
+        }
+    }
+}
+
 TEST_F(LowMachVentedSurfaceEscape, WarmHeightPolicyAgreesAcrossRanksAndBindsRestart)
 {
     Vessel v({0., 1.}, {0., 1.}, false), other({0., 1.}, {0., 1.}, false);

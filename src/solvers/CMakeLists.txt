@@ -52,6 +52,7 @@ set(SIMPLEFLUID_SOLVER_SOURCES
     details/LowMachPlanarALE.cc
     details/LowMachViscousMomentum.cc
     details/LowMachVentedSurface.cc
+    details/LowMachHeightPredictor.cc
     details/ReactingVentedSurface.cc
     details/LowMachVesselThermal.cc
     details/ReactingVesselThermal.cc

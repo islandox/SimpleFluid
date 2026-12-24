@@ -46,6 +46,31 @@ void HeightSeed::capture(const Mesh& mesh, const Flow::State& trial, const Flow:
     }
 }
 
+bool HeightSeed::admissible(const Flow::Options& options, size_t c, Flow::Vector velocity, double gauge) const
+{
+    const auto& cell = cells[c];
+    const auto absolute = pressure + gauge;
+    const auto change = gauge - cell.mechanical_pressure;
+    if (!std::isfinite(absolute) || !std::isfinite(velocity.x) || !std::isfinite(velocity.y) ||
+        !std::isfinite(velocity.z))
+        return false;
+    for (size_t a = 0; a < cell.phases.size(); ++a)
+    {
+        const auto& phase = cell.phases[a];
+        const auto bounds = eqmom_native_detail::pressure_temperature_bounds(options, phase, a);
+        // Transport uses the projected pressure. Source rates use the last caloric pressure
+        // shifted by the same increment. A vacant slot may receive material on this trial.
+        const auto source = phase.temperature == 0. ? absolute : phase.absolute_pressure + change;
+        if (phase.temperature != 0. &&
+            !(phase.temperature >= bounds.minimum_temperature && phase.temperature <= bounds.maximum_temperature))
+            return false;
+        if (!(absolute >= bounds.minimum_pressure && absolute <= bounds.maximum_pressure &&
+                source >= bounds.minimum_pressure && source <= bounds.maximum_pressure))
+            return false;
+    }
+    return true;
+}
+
 bool HeightSeed::prepare(
     const Mesh& mesh, const Flow::Options& options, const Flow::State& accepted, std::span<const double> sweep)
 {
@@ -56,26 +81,17 @@ bool HeightSeed::prepare(
     for (size_t c = 0; c < cells.size(); ++c)
     {
         const auto& cell = cells[c];
-        const auto absolute = pressure + cell.mechanical_pressure;
-        if (!std::isfinite(absolute) || !std::isfinite(cell.velocity.x) || !std::isfinite(cell.velocity.y) ||
-            !std::isfinite(cell.velocity.z) || cell.phases.size() != accepted.cells[c].phases.size())
+        if (cell.phases.size() != accepted.cells[c].phases.size())
             return false;
         if (!resolution.empty() &&
             (resolution[c].size() != cell.phases.size() ||
                 !std::ranges::all_of(resolution[c], [](double r) { return std::isfinite(r) && r >= 0.; })))
             return false;
         for (size_t a = 0; a < cell.phases.size(); ++a)
-        {
-            const auto& phase = cell.phases[a];
-            if (phase.thermodynamics != accepted.cells[c].phases[a].thermodynamics)
+            if (cell.phases[a].thermodynamics != accepted.cells[c].phases[a].thermodynamics)
                 return false;
-            if (phase.temperature == 0.)
-                continue; // A phase arriving during the new transport receives its ordinary thermal guess.
-            const auto bounds = eqmom_native_detail::pressure_temperature_bounds(options, phase, a);
-            if (!(phase.temperature >= bounds.minimum_temperature && phase.temperature <= bounds.maximum_temperature &&
-                    absolute >= bounds.minimum_pressure && absolute <= bounds.maximum_pressure))
-                return false;
-        }
+        if (!admissible(options, c, cell.velocity, cell.mechanical_pressure))
+            return false;
     }
     for (size_t f = 0; f < faces.size(); ++f)
     {

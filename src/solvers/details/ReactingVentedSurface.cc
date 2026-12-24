@@ -282,7 +282,7 @@ std::string ReactingVentedSurface::signature(const MixtureVentedSurfaceOptions& 
     if (options.eqmom_escape_policy != EqmomEscapePolicy::CapillaryFree)
         out << ":eqmom-outlet-v1:" << static_cast<unsigned>(options.eqmom_escape_policy);
     if (options.warm_start_height_iterations)
-        out << ":warm-height-v1";
+        out << ":warm-height-v2";
     return out.str();
 }
 

@@ -42,19 +42,45 @@ struct SIMPLEFLUID_SOLVERS_LOCAL HeightSeed
 
     void capture(const Mesh& mesh, const Flow::State& trial, const Flow::Traits::vector_cell_type& velocity,
         std::span<const double> flux, std::span<const double> sweep, std::vector<std::vector<double>>&& recovered);
+    [[nodiscard]] bool admissible(const Flow::Options& options, size_t cell, Flow::Vector velocity, double gauge) const;
     [[nodiscard]] bool prepare(
         const Mesh& mesh, const Flow::Options& options, const Flow::State& accepted, std::span<const double> sweep);
 };
 
+struct SIMPLEFLUID_SOLVERS_LOCAL HeightHistory;
 struct SIMPLEFLUID_SOLVERS_LOCAL Boundary
 {
     double ambient_pressure;
     std::span<const unsigned char> cap_faces; ///< Native local-face order, including overlap.
     bool escape_eqmom = false;
     EqmomEscapePolicy escape_policy = EqmomEscapePolicy::CapillaryFree;
-    std::optional<HeightSeed>* height_seed = nullptr; ///< Borrowed from this controller preview only.
+    HeightHistory* heights = nullptr; ///< Borrowed from this controller preview only.
 
     [[nodiscard]] bool cap(LO face) const { return cap_faces[static_cast<size_t>(face)] != 0; }
+};
+
+/** Retain only kinematics for the earlier of two converged samples. */
+struct SIMPLEFLUID_SOLVERS_LOCAL HeightHistory
+{
+    struct Point
+    {
+        Flow::Vector velocity;
+        double mechanical_pressure;
+    };
+    struct Sample
+    {
+        double elevation = 0.;
+        std::vector<Point> cells;
+        std::vector<HeightSeed::Face> faces;
+    };
+    std::optional<HeightSeed> latest;
+    std::optional<Sample> earlier;
+    double previous = 0., target = 0., bottom = 0.;
+    size_t axis = 0;
+    bool full_height = false;
+
+    [[nodiscard]] bool prepare(const Mesh& mesh, const Flow::Options& options, const Flow::State& accepted,
+        const Boundary& boundary, const FVM::ALEControlVolumeState& ale, double dt, Flow::Vector acceleration);
 };
 
 SIMPLEFLUID_SOLVERS_LOCAL void validate_boundary(const Mesh& mesh, const Flow::Options& options,

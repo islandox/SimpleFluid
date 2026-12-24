@@ -246,15 +246,12 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_stat
     d->trial_flux.sync_ghosts();
 
     prepare_accepted_caloric_state();
-    if (vented && vented->height_seed && vented->height_seed->has_value())
+    if (vented && vented->heights && vented->heights->latest)
     {
-        auto& prior = **vented->height_seed;
-        int local = 0, compatible = 0;
-        collective_detail::collective_local_validation(mesh, "Vented height initial guess",
-            [&] { local = prior.prepare(mesh, d->options, accepted, ale->face_mesh_fluxes()); });
-        Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MIN, 1, &local, &compatible);
-        if (compatible)
+        auto& heights = *vented->heights;
+        if (heights.prepare(mesh, d->options, accepted, *vented, *ale, dt, force.value_or(Vector{})))
         {
+            auto& prior = *heights.latest;
             auto& guess = history.thermodynamic_guess;
             guess.cells = std::move(prior.cells);
             guess.thermodynamic_pressure = prior.pressure;
@@ -269,7 +266,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_stat
             if (auto* timing = height_timing_detail::current)
                 timing->warm_started = true;
         }
-        vented->height_seed->reset();
+        heights.latest.reset();
     }
     if (vessel_thermal)
     {
@@ -473,8 +470,8 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_preview() -> T
             staged.face_flux.resize(mesh.num_owned_faces());
             for (size_t f = 0; f < staged.face_flux.size(); ++f)
                 staged.face_flux[f] = d->trial_flux.local_value(static_cast<LO>(f));
-            if (vented && vented->height_seed)
-                vented->height_seed->emplace().capture(mesh, trial, d->u, staged.face_flux, ale->face_mesh_fluxes(),
+            if (vented && vented->heights)
+                vented->heights->latest.emplace().capture(mesh, trial, d->u, staged.face_flux, ale->face_mesh_fluxes(),
                     history.temperature_resolution.take_recovered());
             if (!qbmm_families.empty())
             {
