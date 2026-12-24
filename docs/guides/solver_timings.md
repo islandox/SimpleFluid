@@ -30,8 +30,10 @@ In [coupled Picard mode](../architecture/low_mach_vented_surface_escape.md#coupl
 the flow and controller counters already include all heights. The source
 stage index, gross-event and Fourier traces and vessel receipt describe the retained
 geometry. Time the full advance separately to include publication, host
-validation and rejected steps. The [vented flow comparison](../qualification/low_mach_vented_flow.md)
-covers the nested policy with independent solver and warm-start selections.
+validation and rejected steps. The [nested comparison](../qualification/low_mach_vented_flow.md)
+covers independent solver and warm-start selections. The
+[coupled height comparison](../qualification/low_mach_coupled_height.md)
+uses the same signed heat check in all three height configurations.
 
 ### Host integration
 
@@ -52,7 +54,8 @@ flow.momentum_linear = policy(input.momentum_solver_backend, input.momentum_prec
 flow.carrier_transport_linear = policy(input.temperature_solver_backend, input.temperature_preconditioner);
 
 // Set these before moving the surface options into the reacting controller.
-surface.warm_start_height_iterations = true;
+using Surface = SimpleFluid::Reacting::MixtureVentedSurfaceOptions;
+surface.height_coupling = Surface::HeightCoupling::CoupledPicard;
 surface.collect_height_timings = true;
 ```
 
@@ -65,6 +68,20 @@ fluid tolerance separately, set both overrides' `tolerance` to
 `input.fluid_linear_tolerance` after checking it is positive and finite.
 Rebuild the host with matching headers and libraries. Use the same effective
 policies and height coupling on restart.
+
+The default `Nested` policy converges a complete flow preview at each
+elevation. Set `surface.warm_start_height_iterations = true` to transfer
+guesses between nested solves. `CoupledPicard` transfers admissible
+guesses automatically and shares the smaller flow and reacting corrector
+limit across all elevations, including rejected pressure trials.
+Collecting timings is optional for both policies.
+
+For live flow diagnostics, report `maximum_event_residual` separately
+from the optional `maximum_fourier_residual`. The latter uses
+`flow.thermal_relative_tolerance`. On source exhaustion the two
+accessors `gross_residual_evaluations()` and `fourier_residual_evaluations()`
+describe the last attempted geometry. Check the optional witness before
+reading a face ID, signed packets or uncertainty bounds.
 
 For a vented controller, inspect `trial.diagnostics().vented_surface->height_timings`
 after the preview. Sum each rank's times over heights and take rank maxima
