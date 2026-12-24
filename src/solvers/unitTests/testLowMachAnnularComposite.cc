@@ -24,6 +24,7 @@
 #include <functional>
 #include <gtest/gtest.h>
 #include <iomanip>
+#include <iostream>
 #include <limits>
 #include <map>
 #include <memory>
@@ -42,6 +43,7 @@ namespace
 const auto environment = testing::AddGlobalTestEnvironment(new eqmom_node_test::NodeEnvironment);
 using Flow = LowMachMixtureSolver;
 using Coupler = ReactingMixtureCoupler;
+using HeightCoupling = MixtureVentedSurfaceOptions::HeightCoupling;
 using Mesh = Flow::Mesh;
 using LO = Flow::Pack::local_ordinal_type;
 using Vector = Flow::Vector;
@@ -970,7 +972,21 @@ struct VentedGas
     VentedGas& operator=(const VentedGas&) = delete;
 };
 
-void check_heated_cap(bool split_momentum, bool split_transport, bool warm = false)
+struct HeatedCapResult
+{
+    struct Cell
+    {
+        Flow::Pack::global_ordinal_type geometry_id;
+        double temperature, pressure, mass, energy;
+        Vector velocity;
+    };
+    int source_evaluations = 0;
+    double elevation = 0.;
+    std::vector<Cell> cells;
+};
+
+void check_heated_cap(bool split_momentum, bool split_transport, bool warm = false,
+    HeightCoupling height_coupling = HeightCoupling::Nested, HeatedCapResult* result = nullptr)
 {
     // Reduce the first heated step to a mitered annulus with empty
     // dispersed stock and no chemistry. Radial heating keeps the azimuthal
@@ -1079,15 +1095,18 @@ void check_heated_cap(bool split_momentum, bool split_transport, bool warm = fal
         }
     }
     flow->initialize(std::move(initial));
+    constexpr int maximum_source_evaluations = 20;
     ReactingMixtureOptions reacting;
-    reacting.maximum_correctors = 20;
+    reacting.maximum_correctors = maximum_source_evaluations;
     reacting.mechanism = std::make_shared<const ReactionMechanism>(
         catalog, std::vector<ReactionDefinition>{}, liquid->energy_convention());
     reacting.phases = {{SpeciesPhase::Liquid}, {SpeciesPhase::Dispersed, "vapor", {}}};
     reacting.body_acceleration = Vector{0., 0., gravity};
     reacting.source_identity = "prescribed radial heat";
-    reacting.source = [&cell_power](const CoupledReactionContext& context, double step)
+    size_t source_calls = 0;
+    reacting.source = [&](const CoupledReactionContext& context, double step)
     {
+        ++source_calls;
         ReactionSourceInput source;
         source.heat.integratedEnergy = step * cell_power.at(context.owned_cell);
         return source;
@@ -1104,12 +1123,16 @@ void check_heated_cap(bool split_momentum, bool split_transport, bool warm = fal
     surface.maximum_height_iterations = 30;
     surface.collect_height_timings = true;
     surface.warm_start_height_iterations = warm;
+    surface.height_coupling = height_coupling;
     surface.level_relative_tolerance = 0.;
     surface.escape_eqmom = true;
+    const auto surface_controls = surface.coupling;
+    const double level_tolerance = surface.level_absolute_tolerance;
     reacting.vented_surface = std::make_shared<const MixtureVentedSurfaceOptions>(std::move(surface));
 
     Coupler controller(flow, std::move(reacting));
     const auto epoch = mesh.geometry_epoch();
+    const auto start = std::chrono::steady_clock::now();
     const auto trial = [&]
     {
         try
@@ -1133,26 +1156,37 @@ void check_heated_cap(bool split_momentum, bool split_transport, bool warm = fal
             throw;
         }
     }();
+    const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
     const auto& diagnostics = trial.diagnostics();
     const auto& accepted = diagnostics.flow;
+    const bool coupled = height_coupling == HeightCoupling::CoupledPicard;
     EXPECT_EQ(accepted.correctors, accepted.source_evaluations);
-    EXPECT_LE(accepted.correctors, 12);
+    EXPECT_LE(accepted.correctors, coupled ? maximum_source_evaluations : 12);
     const auto& surface_work = *diagnostics.vented_surface;
     const auto& timings = surface_work.height_timings;
     ASSERT_EQ(timings.size(), static_cast<size_t>(surface_work.height_iterations));
     ASSERT_GT(timings.size(), 1U);
     EXPECT_EQ(timings.back().elevation, surface_work.geometry_elevation);
-    EXPECT_EQ(timings.back().correctors, accepted.correctors);
+    const auto& trace = accepted.gross_residual_evaluations;
+    EXPECT_EQ(timings.back().correctors, coupled ? static_cast<int>(trace.size()) : accepted.correctors);
     EXPECT_GE(timings.back().refinements, accepted.transport_consistency_refinements);
     EXPECT_GE(timings.back().pressure.iterations, static_cast<size_t>(accepted.pressure_linear.iterations));
     EXPECT_GE(timings.back().momentum.iterations, static_cast<size_t>(accepted.momentum_linear.iterations));
     EXPECT_GE(timings.back().carrier.iterations, static_cast<size_t>(accepted.transport_linear.iterations));
     EXPECT_GE(timings.back().carrier.preconditioner_builds, accepted.transport_multi_rhs.preconditioner_builds);
-    for (const auto& work : timings)
+    int total_source_evaluations = 0;
+    const std::string work_prefix = coupled ? "coupled_" : warm ? "warm_nested_" : "nested_";
+    for (size_t index = 0; index < timings.size(); ++index)
     {
-        EXPECT_EQ(work.warm_started, warm && &work != &timings.front());
-        EXPECT_GE(work.correctors, 2);
+        const auto& work = timings[index];
+        SCOPED_TRACE(index + 1);
+        EXPECT_EQ(work.warm_started, (coupled || warm) && index != 0);
+        EXPECT_GE(work.correctors, coupled ? 1 : 2);
         EXPECT_EQ(work.source_evaluations, work.correctors);
+        total_source_evaluations += work.source_evaluations;
+        if (result)
+            testing::Test::RecordProperty(
+                work_prefix + "height_" + std::to_string(index + 1) + "_evaluations", work.source_evaluations);
         EXPECT_GT(work.geometry_seconds, 0.);
         EXPECT_GT(work.thermo_seconds, 0.);
         EXPECT_GT(work.fourier_seconds, 0.);
@@ -1176,14 +1210,42 @@ void check_heated_cap(bool split_momentum, bool split_transport, bool warm = fal
             EXPECT_EQ(solve->preconditioner, expected.preconditioner);
         }
     }
+    EXPECT_EQ(source_calls, static_cast<size_t>(total_source_evaluations) * mesh.num_owned_cells());
+    if (coupled)
+    {
+        EXPECT_EQ(total_source_evaluations, accepted.source_evaluations);
+        EXPECT_LE(total_source_evaluations, std::min(maximum_source_evaluations, flow_options.maximum_correctors));
+        ASSERT_GE(trace.size(), 2U);
+        EXPECT_EQ(trace.front().evaluation, 1);
+        EXPECT_FALSE(trace.front().winner);
+        EXPECT_EQ(trace.back().evaluation, timings.back().source_evaluations);
+        EXPECT_TRUE(trace.back().winner);
+        EXPECT_LE(trace.back().normalized_residual, 1.);
+        EXPECT_LE(trace.back().normalized_flux_change, 1.);
+        EXPECT_GT(accepted.maximum_fourier_gross_comparison_uncertainty_j.value_or(0.), 0.);
+    }
+    EXPECT_LE(accepted.maximum_source_residual, 1.);
+    EXPECT_LE(accepted.maximum_transport_residual, 1.);
+    EXPECT_LE(accepted.maximum_thermal_residual, 1.);
     EXPECT_LE(accepted.maximum_event_residual, 1.);
-    testing::Test::RecordProperty("source_correctors", accepted.correctors);
-    record_metric("gross_residual", accepted.maximum_event_residual);
+    testing::Test::RecordProperty(result ? work_prefix + "source_evaluations" : "source_correctors",
+        result ? total_source_evaluations : accepted.correctors);
+    record_metric(result ? work_prefix + "gross_residual" : "gross_residual", accepted.maximum_event_residual);
     EXPECT_TRUE(accepted.pressure_linear.converged);
     EXPECT_LE(accepted.pressure_linear.achieved_tolerance, flow_options.linear.tolerance);
     EXPECT_GT(accepted.kinetic_substeps, 0);
     EXPECT_GT(diagnostics.vented_surface->geometry_elevation, height);
     EXPECT_EQ(mesh.geometry_epoch(), epoch);
+    const auto& vented = accepted.vented_surface.value();
+    EXPECT_LE(accepted.maximum_occupancy_error, flow_options.volume_relative_tolerance);
+    EXPECT_LE(accepted.maximum_continuity_residual,
+        flow_options.continuity_tolerance * std::max(1., vented.physical_continuity_scale));
+    EXPECT_LE(
+        std::abs(vented.volume_residual_m3), surface_controls.volume_absolute_tolerance +
+                                                 surface_controls.volume_relative_tolerance * vented.mesh_volume_m3);
+    EXPECT_LE(std::abs(vented.top_pressure_residual_pa),
+        surface_controls.absolute_tolerance + surface_controls.relative_tolerance * p0);
+    EXPECT_NEAR(surface_work.surface.pool_level, surface_work.geometry_elevation, level_tolerance);
 
     double mass = 0., energy = 0., sweep = 0.;
     for (const auto& cell : trial.state().cells)
@@ -1205,14 +1267,42 @@ void check_heated_cap(bool split_momentum, bool split_transport, bool warm = fal
     const double prescribed_heat = dt * global_sum(mesh, local_power);
     const double conservation = flow_options.conservation_relative_tolerance;
     EXPECT_NEAR(diagnostics.external_heat, prescribed_heat, conservation * prescribed_heat);
-    EXPECT_NEAR(global_sum(mesh, mass - initial_mass), 0., conservation * global_sum(mesh, initial_mass));
-    EXPECT_NEAR(global_sum(mesh, energy - initial_energy), prescribed_heat + accepted.pressure_work,
-        conservation * global_sum(mesh, initial_energy));
+    const double mass_error = global_sum(mesh, mass - initial_mass);
+    const double energy_error = global_sum(mesh, energy - initial_energy) - (prescribed_heat + accepted.pressure_work);
+    EXPECT_NEAR(mass_error, 0., conservation * global_sum(mesh, initial_mass));
+    EXPECT_NEAR(energy_error, 0., conservation * global_sum(mesh, initial_energy));
     EXPECT_NEAR(dt * global_sum(mesh, sweep), grid.area * (diagnostics.vented_surface->geometry_elevation - height),
         1.e-12 * grid.area * height);
     controller.commit(trial);
     EXPECT_EQ(flow->state().time, dt);
     EXPECT_EQ(grid.geometry->axial_edges().back(), diagnostics.vented_surface->geometry_elevation);
+    if (result)
+    {
+        result->source_evaluations = total_source_evaluations;
+        result->elevation = surface_work.geometry_elevation;
+        double maximum_time = 0.;
+        const auto& comm = *mesh.owned_cell_map()->getComm();
+        Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &elapsed, &maximum_time);
+        record_metric(work_prefix + "preview_seconds", maximum_time);
+        record_metric(work_prefix + "mass_error_kg", mass_error);
+        record_metric(work_prefix + "energy_error_j", energy_error);
+        if (comm.getRank() == 0)
+        {
+            std::ostringstream summary;
+            summary << std::setprecision(12) << "Heated cap " << work_prefix << "preview_seconds=" << maximum_time
+                    << " mass_error_kg=" << mass_error << " energy_error_j=" << energy_error
+                    << " gross_residual=" << accepted.maximum_event_residual << " evaluations=";
+            for (const auto& frame : timings)
+                summary << ' ' << frame.source_evaluations;
+            std::cout << summary.str() << '\n';
+        }
+        for (size_t c = 0; c < flow->state().cells.size(); ++c)
+        {
+            const auto& phase = flow->state().cells[c].phases[0];
+            result->cells.push_back({mesh.cell_geometry_global_id(static_cast<LO>(c)), phase.temperature,
+                phase.absolute_pressure, phase.moles[0], phase.internal_energy, flow->state().cells[c].velocity});
+        }
+    }
 }
 
 TEST_F(LowMachAnnularComposite, HeatedHydrostaticCapConvergesWithInitiallyIsothermalContacts)
@@ -1249,6 +1339,47 @@ TEST_F(LowMachAnnularComposite, WarmProjectedFluxRetainsTheIntegratedPressureCor
 TEST_F(LowMachAnnularComposite, WarmHeatedCapKeepsTheFourierAndPressureGates)
 {
     check_heated_cap(true, true, true);
+}
+
+TEST_F(LowMachAnnularComposite, CoupledPicardHeatedCapKeepsFourierAndPressureGates)
+{
+    HeatedCapResult nested, warm_nested, coupled;
+    ASSERT_NO_FATAL_FAILURE(check_heated_cap(true, true, false, HeightCoupling::Nested, &nested));
+    ASSERT_NO_FATAL_FAILURE(check_heated_cap(true, true, true, HeightCoupling::Nested, &warm_nested));
+    ASSERT_NO_FATAL_FAILURE(check_heated_cap(true, true, false, HeightCoupling::CoupledPicard, &coupled));
+    EXPECT_LT(coupled.source_evaluations, nested.source_evaluations);
+    EXPECT_LT(coupled.source_evaluations, warm_nested.source_evaluations);
+    // Independently converged routes agree on the cap and on the owned liquid endpoint.
+    const double relative_tolerance = 16. * Flow::Options{}.thermal_relative_tolerance;
+    for (const auto* reference : {&nested, &warm_nested})
+    {
+        EXPECT_NEAR(
+            coupled.elevation, reference->elevation, 2. * MixtureVentedSurfaceOptions{}.level_absolute_tolerance);
+        EXPECT_EQ(coupled.cells.size(), reference->cells.size());
+        std::array<double, 4> local{}, global{};
+        for (size_t c = 0; c < std::min(coupled.cells.size(), reference->cells.size()); ++c)
+        {
+            const auto& actual = coupled.cells[c];
+            const auto& expected = reference->cells[c];
+            SCOPED_TRACE(expected.geometry_id);
+            EXPECT_EQ(actual.geometry_id, expected.geometry_id);
+            EXPECT_NEAR(actual.temperature, expected.temperature, relative_tolerance * expected.temperature);
+            EXPECT_NEAR(actual.pressure, expected.pressure, relative_tolerance * expected.pressure);
+            EXPECT_NEAR(actual.mass, expected.mass, relative_tolerance * expected.mass);
+            EXPECT_NEAR(actual.energy, expected.energy, relative_tolerance * std::abs(expected.energy));
+            local[0] = std::max(local[0], expected.velocity.norm());
+            local[1] = std::max(local[1], (actual.velocity - expected.velocity).norm());
+            local[2] = std::max(local[2], std::abs(actual.temperature - expected.temperature));
+            local[3] = std::max(local[3], std::abs(actual.pressure - expected.pressure));
+        }
+        const auto comm = Tpetra::getDefaultComm();
+        Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, int(local.size()), local.data(), global.data());
+        EXPECT_LE(global[1], relative_tolerance * global[0]);
+        if (comm->getRank() == 0)
+            std::cout << "Heated cap differences from " << (reference == &nested ? "nested" : "warm nested")
+                      << " velocity_m_s=" << global[1] << " temperature_K=" << global[2] << " pressure_Pa=" << global[3]
+                      << '\n';
+    }
 }
 
 struct SplitColumn : CompositeVessel

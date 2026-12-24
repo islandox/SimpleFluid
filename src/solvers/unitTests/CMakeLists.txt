@@ -280,16 +280,27 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
     target_link_libraries(${TEST_NAME} Threads::Threads)
     set(mitered_gas "LowMachAnnularComposite.MiteredOverlapFilmConductionAndCelataEscape")
     set(intact_gas "LowMachAnnularComposite.IntactFilmAndEscapeMatchOffAcrossTiledMovingInterface")
+    set(coupled_height "LowMachAnnularComposite.CoupledPicard*")
+    simplefluid_discover_tests(${TEST_NAME} TEST_FILTER "${coupled_height}"
+      PROPERTIES LABELS "low_mach\;reacting\;ale\;multi_region\;eqmom\;conservation\;integration"
+        TIMEOUT 180 ENVIRONMENT "SIMPLEFLUID_ANNULAR_ALE_RANKS=1\;OMP_NUM_THREADS=1")
     simplefluid_discover_tests(${TEST_NAME} TEST_FILTER "${mitered_gas}"
       PROPERTIES LABELS "low_mach\;reacting\;ale\;multi_region\;eqmom\;conservation\;integration"
         TIMEOUT 600 ENVIRONMENT "SIMPLEFLUID_ANNULAR_ALE_RANKS=1")
     simplefluid_discover_tests(${TEST_NAME} TEST_FILTER "${intact_gas}"
       PROPERTIES LABELS "low_mach\;ale\;multi_region\;eqmom\;capillary\;integration\;transaction"
         TIMEOUT 180 ENVIRONMENT "SIMPLEFLUID_ANNULAR_ALE_RANKS=1\;OMP_NUM_THREADS=1")
-    simplefluid_discover_tests(${TEST_NAME} TEST_FILTER "-${mitered_gas}:${intact_gas}"
+    simplefluid_discover_tests(${TEST_NAME} TEST_FILTER "-${mitered_gas}:${intact_gas}:${coupled_height}"
       PROPERTIES LABELS "low_mach\;reacting\;ale\;multi_region\;conservation\;transaction"
         TIMEOUT 60 ENVIRONMENT "SIMPLEFLUID_ANNULAR_ALE_RANKS=1")
     foreach(ranks IN ITEMS 2 4)
+      set(test "LowMachCoupledPicard_${ranks}procs")
+      simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
+        ARGS "--gtest_filter=${coupled_height}"
+        LABELS "mpi;low_mach;reacting;ale;multi_region;eqmom;conservation;transaction;empty_rank" TIMEOUT 180)
+      if(TEST "${test}")
+        set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_ANNULAR_ALE_RANKS=${ranks};OMP_NUM_THREADS=1")
+      endif()
       set(warm_height "LowMachAnnularComposite.Warm*")
       set(test "LowMachWarmHeight_${ranks}procs")
       simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
@@ -308,7 +319,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       endif()
       set(test "LowMachAnnularComposite_${ranks}procs")
       simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
-        ARGS "--gtest_filter=-${mitered_gas}:${intact_gas}:${linear_policies}:${warm_height}"
+        ARGS "--gtest_filter=-${mitered_gas}:${intact_gas}:${linear_policies}:${warm_height}:${coupled_height}"
         LABELS "mpi;low_mach;reacting;ale;multi_region;conservation;transaction" TIMEOUT 180)
       if(TEST "${test}")
         set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_ANNULAR_ALE_RANKS=${ranks}")
