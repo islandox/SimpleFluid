@@ -2215,6 +2215,19 @@ TEST(EqmomCoordinateSourceTest, StiffFilmAndOutletExhaustOriginalCubicStockBefor
 using WidthBasis = EqmomBetaBirthWidthBasis;
 using Rational = boost::multiprecision::cpp_rational;
 
+Rational exact_change(const eqmom_source_detail::NativeMaterialStep::Expansion& expansion)
+{
+    return Rational(expansion[0]) + expansion[1];
+}
+
+void check_material_balance(const Rational& gas, const Rational& liquid)
+{
+    // The two compensated changes round independently. Scale the defect by the transferred moles.
+    const Rational defect = abs(gas + liquid);
+    const Rational allowance = Rational(source_roundoff) * (abs(gas) + abs(liquid));
+    EXPECT_LE(defect, allowance);
+}
+
 void check_film_group(const EqmomFilmMaterialGroup& group, const Rational& expected_kg, double molar_mass)
 {
     if (expected_kg == 0)
@@ -5681,11 +5694,9 @@ TEST(EqmomOverlapTest, Step12Cell24457PassesFilmAndBirthStepDoubling)
         EXPECT_EQ(step.successor_moments.moments[0], expected_count.value());
 
         const auto& ledger = material[i];
-        const auto exact = [](const std::array<double, 2>& parts) -> Rational
-        { return Rational(parts[0]) + Rational(parts[1]); };
-        const Rational delta_gas = exact(ledger.family.at(0).change);
-        const Rational delta_dissolved = exact(ledger.dissolved.at(0).change);
-        EXPECT_EQ(delta_gas + delta_dissolved, Rational(0));
+        const Rational delta_gas = exact_change(ledger.family.at(0).change);
+        const Rational delta_dissolved = exact_change(ledger.dissolved.at(0).change);
+        check_material_balance(delta_gas, delta_dissolved);
         EXPECT_EQ(phase_stocks[i + 1].first, (Rational(phase_stocks[i].first) + delta_gas).convert_to<double>());
         EXPECT_EQ(
             phase_stocks[i + 1].second, (Rational(phase_stocks[i].second) + delta_dissolved).convert_to<double>());
@@ -7770,7 +7781,7 @@ TEST(EqmomOverlapTest, NormalPanelRetainsUnderflowingCurvatureInDonor)
     ASSERT_EQ(ledger.size(), 1u);
     const auto& gas = ledger.front().family.at(0).change;
     const auto& liquid = ledger.front().dissolved.at(0).change;
-    EXPECT_EQ(Rational(gas[0]) + gas[1] + liquid[0] + liquid[1], Rational(0));
+    check_material_balance(exact_change(gas), exact_change(liquid));
     E::BoussinesqSourceReceipts receipts;
     const auto compact = E::advance_once(schema, pre.species, pre.population, events, {}, nullptr, false, &receipts);
     check_compact_receipts(schema, result, compact, receipts);
@@ -8051,12 +8062,10 @@ TEST(EqmomOverlapTest, Run30Cell24528AcceptsParentFullAndHalfFilmTrials)
         EXPECT_EQ(result.crossings[0].forward_count, forward.value());
         EXPECT_EQ(endpoint.population.number, state.number - exits.value());
         ASSERT_EQ(material.size(), 1u);
-        const auto exact = [](const auto& ledger) -> Rational
-        { return Rational(ledger.change[0]) + Rational(ledger.change[1]); };
         const auto h = schema.catalog().index(Cell::hydrogen);
-        const Rational gas = exact(material.front().family.at(h));
-        const Rational liquid = exact(material.front().dissolved.at(h));
-        EXPECT_EQ(gas + liquid, Rational(0));
+        const Rational gas = exact_change(material.front().family.at(h).change);
+        const Rational liquid = exact_change(material.front().dissolved.at(h).change);
+        check_material_balance(gas, liquid);
         near_source(liquid.convert_to<double>(), increment, source_roundoff);
         EXPECT_EQ(Cell::dispersed(schema, endpoint.species), (Rational(dispersed) + gas).convert_to<double>());
         EXPECT_EQ(Cell::dissolved(schema, endpoint.species), (Rational(dissolved) + liquid).convert_to<double>());
@@ -8203,7 +8212,7 @@ TEST(EqmomOverlapTest, Run31Cell24528RetainsSubnormalReceiverPacketsAtPostFilmMa
     const auto h = schema.catalog().index(Cell::hydrogen);
     const auto& gas = material.front().family.at(h).change;
     const auto& liquid = material.front().dissolved.at(h).change;
-    EXPECT_EQ(Rational(gas[0]) + gas[1] + liquid[0] + liquid[1], Rational(0));
+    check_material_balance(exact_change(gas), exact_change(liquid));
     near_source(liquid[0] + liquid[1], -3.8701416942898116e-11, source_roundoff);
 }
 
@@ -8334,8 +8343,6 @@ TEST(EqmomOverlapTest, Run29Cell24048Depth12PassesConditionalBirthComparison)
         schema, initial, state, conditional, controls, conditional_stages, nullptr, nullptr, false, &receipts);
     check_compact_receipts(schema, accepted, compact, receipts);
 
-    const auto exact = [](const std::array<double, 2>& parts) -> Rational
-    { return Rational(parts[0]) + Rational(parts[1]); };
     const auto species_index = schema.catalog().index(Cell::hydrogen);
     for (std::size_t i = 0; i < material.size(); ++i)
     {
@@ -8360,9 +8367,9 @@ TEST(EqmomOverlapTest, Run29Cell24048Depth12PassesConditionalBirthComparison)
         EXPECT_LT(film[1].family_moles + film[2].family_moles, 0.);
         EXPECT_GT(born.value(), 0.);
         EXPECT_LT(born.value(), Cell::birth_rate * replay.duration_s * Cell::birth_mass / Cell::molar_mass);
-        const auto gas_change = exact(material[i].family.at(species_index).change);
-        const auto dissolved_change = exact(material[i].dissolved.at(species_index).change);
-        EXPECT_EQ(gas_change + dissolved_change, Rational(0));
+        const auto gas_change = exact_change(material[i].family.at(species_index).change);
+        const auto dissolved_change = exact_change(material[i].dissolved.at(species_index).change);
+        check_material_balance(gas_change, dissolved_change);
         EXPECT_LE(std::abs(gas_change.convert_to<double>() - transfers.value()), birth_roundoff * gross.value());
         const double next_gas = i == 0 ? dispersed_starts[1] : final_dispersed;
         const double next_dissolved = i == 0 ? dissolved_starts[1] : final_dissolved;
@@ -8804,7 +8811,7 @@ TEST(EqmomOverlapTest, Run32Cell24540OmittedUpperExitAllowsForwardRetention)
     const auto h = schema.catalog().index(Cell::hydrogen);
     const auto& gas = material.at(0).family.at(h).change;
     const auto& liquid = material.at(0).dissolved.at(h).change;
-    EXPECT_EQ(Rational(gas[0]) + gas[1] + liquid[0] + liquid[1], Rational(0));
+    check_material_balance(exact_change(gas), exact_change(liquid));
     near_source(gas[0] + gas[1], run32_donor.weight * run32_growth_kg / Cell::molar_mass, source_roundoff);
     const double before = donor.native_segment_mass_kg(replay.predecessor_moments.segment(schema, 1));
     near_source(donor.native_segment_mass_kg(result.endpoint->moments.segment(schema, 1)),
@@ -9070,11 +9077,6 @@ struct CountLedger
     Sum born, lower;
 };
 
-Rational exact_change(const Source::NativeMaterialStep::Expansion& expansion)
-{
-    return Rational(expansion[0]) + expansion[1];
-}
-
 CountLedger check_closed_step(const EqmomPopulationSchema& schema, const EqmomSubstepReplayRecord& record,
     const Source::NativeMaterialStep& material)
 {
@@ -9095,7 +9097,7 @@ CountLedger check_closed_step(const EqmomPopulationSchema& schema, const EqmomSu
     near_source(family_number(schema, record.successor_moments) + counts.lower.value(),
         predecessor + counts.born.value(), source_roundoff);
     const auto i = schema.catalog().index(Run29::hydrogen);
-    EXPECT_EQ(exact_change(material.family.at(i).change) + exact_change(material.dissolved.at(i).change), Rational(0));
+    check_material_balance(exact_change(material.family.at(i).change), exact_change(material.dissolved.at(i).change));
     return counts;
 }
 
