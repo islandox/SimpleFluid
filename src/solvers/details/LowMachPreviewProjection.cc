@@ -195,9 +195,9 @@ double LowMachMixtureSolver::Implementation::LowMachPreview::update_projected_st
     return flux_change;
 }
 
-bool LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(const CorrectorState& current,
+auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(const CorrectorState& current,
     const MomentumState& momentum, const LowMachPressureDriver::Result& projected,
-    const std::vector<double>& previous_flux, double flux_change)
+    const std::vector<double>& previous_flux, double flux_change) -> Outcome
 {
     double thermal_residual = 0;
     collective_detail::collective_local_validation(mesh, "Pressure/thermal corrector convergence",
@@ -253,7 +253,31 @@ bool LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
     const bool needs_full_update =
         history.held_material_guess && !history.held_material_guess->passed_flow_gates && passed_flow_gates;
     history.held_material_guess.reset();
-    if (material_convergence && viscous_convergence && !needs_full_update)
+    const bool converged = material_convergence && viscous_convergence && !needs_full_update;
+    if (vented && vented->coupled)
+    {
+        auto& step = *vented->coupled;
+        const auto& volume = *result.vented_surface;
+        // On a constant-area vessel, scale the level test by the larger of
+        // the mesh and EOS depths, just as in the final surface model.
+        const double level_scale = std::max(volume.mesh_volume_m3, volume.liquid_volume_m3 + volume.gas_volume_m3);
+        const double threshold = std::min({step.volume_absolute + step.volume_relative * volume.mesh_volume_m3,
+            step.level_absolute_volume + step.level_relative * level_scale,
+            d->options.volume_relative_tolerance * volume.mesh_volume_m3});
+        // The projection removes the compatible spatial modes. The remaining volume rate
+        // includes the linearized pressure response, and is only a predictor for the next
+        // height. The measured EOS volume still controls acceptance.
+        const double predicted = dt * projected.vented_volume_rate_defect;
+        check(std::isfinite(predicted), "Nonfinite coupled projected volume correction.");
+        if (std::abs(volume.volume_residual_m3) > threshold && (std::abs(predicted) > threshold || converged))
+        {
+            check_corrector_budget(current.iteration, projected, flux_change, viscous_error, vessel_thermal_residual,
+                turbulent_thermal_residual);
+            step.residual = converged ? volume.volume_residual_m3 : predicted;
+            return Outcome::Restage;
+        }
+    }
+    if (converged)
     {
         collective_detail::collective_local_validation(mesh, "Accepted low-Mach uniform pressure",
             [&]
@@ -263,7 +287,7 @@ bool LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
                     "Accepted uniform pressure after mechanical gauge transfer is outside its declared "
                     "bracket.");
             });
-        return true;
+        return Outcome::Converged;
     }
 
     check_corrector_budget(
@@ -299,17 +323,18 @@ bool LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
             .conditioned_thermal = result.maximum_conditioned_thermal_residual,
             .fourier_uncertainty = result.maximum_fourier_gross_comparison_uncertainty_j,
             .passed_flow_gates = passed_flow_gates};
-        return false;
+        return Outcome::Iterate;
     }
     update_corrector_guess(current, physical_convergence, previous_flux);
-    return false;
+    return Outcome::Iterate;
 }
 
 void LowMachMixtureSolver::Implementation::LowMachPreview::check_corrector_budget(int iteration,
     const LowMachPressureDriver::Result& projected, double flux_change, double viscous_error,
     double vessel_thermal_residual, double turbulent_thermal_residual)
 {
-    if (provider && iteration + 1 >= maximum_source_evaluations)
+    const int used = vented && vented->coupled ? vented->coupled->evaluations : iteration + 1;
+    if (provider && used >= maximum_source_evaluations)
     {
         std::ostringstream message;
         message << "Low-Mach source corrector exhausted " << maximum_source_evaluations
@@ -327,7 +352,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::check_corrector_budge
                 << result.maximum_fourier_gross_comparison_uncertainty_j.value_or(0.);
         throw SourceCorrectorExhausted(message.str(), std::move(stage), std::move(gross_residual_evaluations));
     }
-    if (iteration + 1 >= d->options.maximum_correctors)
+    if (used >= d->options.maximum_correctors)
     {
         std::ostringstream message;
         message.precision(17);

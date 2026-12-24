@@ -251,8 +251,14 @@ struct MixtureVentedSurfaceOptions
      */
     EqmomEscapePolicy eqmom_escape_policy = EqmomEscapePolicy::CapillaryFree;
     bool collect_height_timings = false; ///< Report local stage times and work without adding timing collectives.
-    /** Reuse the last converged inner solution as a nonlinear guess only within this preview. */
+    /** Nested only. CoupledPicard always transfers admissible guesses within the preview. */
     bool warm_start_height_iterations = false;
+    enum class HeightCoupling
+    {
+        Nested,       ///< Converge each provisional height independently.
+        CoupledPicard ///< Update the height inside the shared flow/source iteration budget.
+    };
+    HeightCoupling height_coupling = HeightCoupling::Nested;
 };
 
 /** Kinetics-only local input. Configured slots/laws are immutable; callback returns amounts only. */
@@ -357,7 +363,7 @@ class SIMPLEFLUID_SOLVERS_EXPORT ReactingMixtureCoupler
 public:
     struct Diagnostics
     {
-        int correctors = 0;
+        int correctors = 0; ///< Whole step for CoupledPicard, retained height for Nested.
         std::vector<double> reaction_extents; ///< MPI signed totals, mol/reaction for this accepted interval.
         std::vector<double> forward_reaction_extents, reverse_reaction_extents; ///< Nonnegative gross accepted extents.
         double chemical_heat = 0, external_heat = 0, transfer_energy = 0, external_mass = 0;

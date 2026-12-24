@@ -124,7 +124,7 @@ public:
     }
 
     // An out-of-domain projection is never a bracket sample. Backtrack
-    // toward a completed inner solution. On the first attempt only, the
+    // toward the last feasible projection. On the first attempt only, the
     // pre-projection EOS volumes can supply a fresh geometric estimate.
     double retry(double rejected, double volume_residual, int index) const
     {
@@ -136,6 +136,24 @@ public:
         if (index == 0 && std::isfinite(volume_residual))
             return std::clamp(rejected + volume_residual / d_area, d_lower, d_upper);
         return rejected;
+    }
+
+    // Provisional Picard residuals depend on the current flow guess. Use the last
+    // two feasible projections for a local slope, never for a permanent bracket.
+    double coupled_next(HeightPoint point)
+    {
+        const double displacement = point.residual / d_area;
+        double proposal = point.elevation + displacement;
+        if (d_previous && point.residual != d_previous->residual)
+        {
+            const double slope = (point.elevation - d_previous->elevation) / (point.residual - d_previous->residual);
+            const double correction = -point.residual * slope;
+            if (std::isfinite(correction) && correction * displacement > 0. &&
+                std::abs(correction) <= 2. * std::abs(displacement) && point.elevation + correction != point.elevation)
+                proposal = point.elevation + correction;
+        }
+        d_previous = point;
+        return std::clamp(proposal, d_lower, d_upper);
     }
 
     double next(HeightPoint point)
@@ -315,7 +333,9 @@ std::string ReactingVentedSurface::signature(const MixtureVentedSurfaceOptions& 
     // Keep the original identity for capillary-free v14 images.
     if (options.eqmom_escape_policy != EqmomEscapePolicy::CapillaryFree)
         out << ":eqmom-outlet-v1:" << static_cast<unsigned>(options.eqmom_escape_policy);
-    if (options.warm_start_height_iterations)
+    if (options.height_coupling == MixtureVentedSurfaceOptions::HeightCoupling::CoupledPicard)
+        out << ":coupled-picard-v1";
+    else if (options.warm_start_height_iterations)
         out << ":warm-height-v2";
     return out.str();
 }
@@ -333,6 +353,9 @@ ReactingVentedSurface::ReactingVentedSurface(
     collective_local_validation(mesh, "Native vented surface capability",
         [&]
         {
+            using Mode = MixtureVentedSurfaceOptions::HeightCoupling;
+            require(controls.height_coupling == Mode::Nested || controls.height_coupling == Mode::CoupledPicard,
+                "Unknown vented height coupling policy.");
             require(controls.vessel.mode == VesselVolumeMapMode::ConstantArea && controls.vessel.height_table.empty() &&
                         controls.vessel.volume_table.empty() && nonnegative(controls.level_absolute_tolerance) &&
                         nonnegative(controls.level_relative_tolerance) &&
@@ -432,7 +455,7 @@ ReactingVentedSurface::ReactingVentedSurface(
 }
 
 Preview ReactingVentedSurface::preview(const Solver& flow, const ReactingMixtureOptions& options,
-    const Solver::PlanarMotion& motion, double dt, const std::function<Solver::Trial(double)>& stage_flow) const
+    const Solver::PlanarMotion& motion, double dt, const StageFlow& stage_flow) const
 {
     const auto& controls = *options.vented_surface;
     const auto& mesh = *flow.mesh();
@@ -442,16 +465,25 @@ Preview ReactingVentedSurface::preview(const Solver& flow, const ReactingMixture
     HeightIteration search(
         controls, accepted.new_surface_elevation, motion.options().deformation_start_elevation.value_or(bottom));
     double elevation = search.initial(accepted, dt);
+    const bool coupled = controls.height_coupling == MixtureVentedSurfaceOptions::HeightCoupling::CoupledPicard;
+    const int budget = std::min(options.maximum_correctors, flow.options().maximum_correctors);
+    vented_detail::CoupledStep step{.volume_absolute = controls.coupling.volume_absolute_tolerance,
+        .volume_relative = controls.coupling.volume_relative_tolerance,
+        .level_absolute_volume = controls.vessel.cross_section_area * controls.level_absolute_tolerance,
+        .level_relative = controls.level_relative_tolerance};
     std::vector<LowMachHeightTiming> timings;
     for (int index = 0; index < controls.maximum_height_iterations; ++index)
     {
         LowMachHeightTiming timing{.elevation = elevation};
-        Solver::Trial candidate;
+        const int start = step.evaluations;
+        if (coupled && start >= budget)
+            throw std::runtime_error("Coupled vented preview exhausted its shared corrector budget.");
+        std::optional<Solver::Trial> staged;
         try
         {
             height_timing_detail::Scope scope(controls.collect_height_timings ? &timing : nullptr);
             height_timing_detail::Timer total(&LowMachHeightTiming::total_seconds);
-            candidate = stage_flow(elevation);
+            staged = stage_flow(elevation, coupled ? &step : nullptr);
         }
         catch (const vented_detail::ProjectedPressureOutsideDomain& failure)
         {
@@ -472,6 +504,24 @@ Preview ReactingVentedSurface::preview(const Solver& flow, const ReactingMixture
             elevation = next;
             continue;
         }
+        if (!staged)
+        {
+            collective_local_validation(mesh, "Provisional vented height timing",
+                [&]
+                {
+                    if (controls.collect_height_timings)
+                    {
+                        timing.correctors = timing.source_evaluations = step.evaluations - start;
+                        timings.push_back(timing);
+                    }
+                });
+            const double next = search.coupled_next({elevation, step.residual});
+            if (next == elevation)
+                throw std::runtime_error("Coupled vented height correction stalled at its geometric bounds.");
+            elevation = next;
+            continue;
+        }
+        auto& candidate = *staged;
         const auto& statistics = candidate.diagnostics();
         const auto& volume = statistics.vented_surface.value();
         const auto inventory = global_gas_inventory(mesh, options, candidate.state(), candidate.integrated_sources());
@@ -482,8 +532,8 @@ Preview ReactingVentedSurface::preview(const Solver& flow, const ReactingMixture
             {
                 if (controls.collect_height_timings)
                 {
-                    timing.correctors = statistics.correctors;
-                    timing.source_evaluations = statistics.source_evaluations;
+                    timing.correctors = statistics.correctors - start;
+                    timing.source_evaluations = statistics.source_evaluations - start;
                     timings.push_back(timing);
                 }
                 receiver = std::make_shared<Receiver>(*d_receiver);
@@ -535,7 +585,8 @@ Preview ReactingVentedSurface::preview(const Solver& flow, const ReactingMixture
                 });
             return {std::move(candidate), {std::move(*model), std::move(receiver)}, std::move(diagnostics)};
         }
-        const auto next = search.next({elevation, volume.volume_residual_m3});
+        const HeightPoint point{elevation, volume.volume_residual_m3};
+        const auto next = coupled ? search.coupled_next(point) : search.next(point);
         if (next == elevation)
             throw std::runtime_error("Vented surface has no admissible height step within its configured bounds.");
         elevation = next;

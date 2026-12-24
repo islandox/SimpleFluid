@@ -68,7 +68,7 @@ Each rank writes a little-endian `uint64_t` / IEEE `binary64` shard containing:
      fingerprint & reaction count, phase bindings, `face_transport`,
      `population_events`, `interphase`, `qbmm_population`, `eqmom_population`,
      `body_acceleration`, `planar_motion` identity/revision/axis/options/reference edges,
-     `vented_surface` signature (including opt-in warm starts) and
+     `vented_surface` signature (including the height coupling and effective warm-start policy) and
      `escape_eqmom`, and `vessel_thermal`
      signature/recipient/relaxation/`portable_serializer` identity & revision.
    - `LowMachMixtureSolver::Options`: thermal mode, pressure bracket & tolerances,

@@ -150,15 +150,19 @@ Solver::Trial ReactingMixtureCoupler::Implementation::run_flow_preview(double dt
         heights.axis = static_cast<size_t>(motion->options().axis);
         heights.bottom = motion->reference_geometry_edges()[heights.axis].front();
         heights.full_height = motion->options().deformation_start_elevation.value_or(heights.bottom) == heights.bottom;
-        const vented_detail::Boundary boundary{controls.ambient_pressure, vented_surface->cap_faces(),
-            controls.escape_eqmom, controls.eqmom_escape_policy,
-            controls.warm_start_height_iterations ? &heights : nullptr};
-        std::function<Solver::Trial(double)> stage_flow;
+        vented_detail::Boundary boundary{controls.ambient_pressure, vented_surface->cap_faces(), controls.escape_eqmom,
+            controls.eqmom_escape_policy,
+            controls.warm_start_height_iterations ||
+                    controls.height_coupling == MixtureVentedSurfaceOptions::HeightCoupling::CoupledPicard
+                ? &heights
+                : nullptr};
+        reacting_surface_detail::ReactingVentedSurface::StageFlow stage_flow;
         collective_detail::collective_local_validation(mesh, "Prepare vented flow preview callback",
             [&]
             {
-                stage_flow = [&](double elevation)
+                stage_flow = [&](double elevation, vented_detail::CoupledStep* coupled)
                 {
+                    boundary.coupled = coupled;
                     heights.previous = heights.target;
                     heights.target = elevation;
                     return flow->preview_vented(
@@ -172,14 +176,17 @@ Solver::Trial ReactingMixtureCoupler::Implementation::run_flow_preview(double dt
     if (motion)
     {
         if (vessel_tx)
-            return flow->preview_planar_impl(
-                dt, *motion, target_surface, {}, std::move(provider), &*lease, has_qbmm, nullptr, vessel_tx);
+            return flow
+                ->preview_planar_impl(
+                    dt, *motion, target_surface, {}, std::move(provider), &*lease, has_qbmm, nullptr, vessel_tx)
+                .value();
         return has_qbmm ? flow->preview_ale_with_qbmm_sources(dt, *motion, target_surface, std::move(provider), &*lease)
                         : flow->preview_ale_with_sources(dt, *motion, target_surface, std::move(provider), &*lease);
     }
     if (vessel_tx)
-        return flow->preview_impl(
-            dt, {}, std::move(provider), &*lease, nullptr, has_qbmm, nullptr, {}, nullptr, vessel_tx);
+        return flow
+            ->preview_impl(dt, {}, std::move(provider), &*lease, nullptr, has_qbmm, nullptr, {}, nullptr, vessel_tx)
+            .value();
     return has_qbmm ? flow->preview_with_qbmm_sources(dt, std::move(provider), &*lease)
                     : flow->preview_with_sources(dt, std::move(provider), &*lease);
 }

@@ -671,7 +671,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview(
     double dt, const std::vector<CellSources>& sources, const ControllerLease* controller)
 {
     require_uniform_advancement(*d->mesh, AdvancementOperation::Preview);
-    return preview_impl(dt, sources, nullptr, controller);
+    return preview_impl(dt, sources, nullptr, controller).value();
 }
 
 LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_with_sources(
@@ -680,14 +680,14 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_with_sources(
     require_uniform_advancement(*d->mesh, AdvancementOperation::PreviewWithSources);
     collective_detail::collective_local_validation(*d->mesh, "Source provider ownership",
         [&] { check(bool(provider), "preview_with_sources requires an immutable shared provider."); });
-    return preview_impl(dt, {}, std::move(provider), controller);
+    return preview_impl(dt, {}, std::move(provider), controller).value();
 }
 
 LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_with_qbmm_sources(
     double dt, std::shared_ptr<const SourceStageProvider> provider, const ControllerLease* controller)
 {
     require_uniform_advancement(*d->mesh, AdvancementOperation::PreviewWithQbmmSources);
-    return preview_impl(dt, {}, std::move(provider), controller, nullptr, true);
+    return preview_impl(dt, {}, std::move(provider), controller, nullptr, true).value();
 }
 
 void LowMachMixtureSolver::require_controller(const ControllerLease* controller) const

@@ -27,7 +27,8 @@ using collective_detail::require_uniform_value;
 } // namespace
 
 void HeightSeed::capture(const Mesh& mesh, const Flow::State& trial, const Flow::Traits::vector_cell_type& velocity,
-    std::span<const double> flux, std::span<const double> sweep, std::vector<std::vector<double>>&& recovered)
+    const Flow::Traits::scalar_face_type& flux, std::span<const double> sweep,
+    std::vector<std::vector<double>>&& recovered)
 {
     pressure = trial.thermodynamic_pressure;
     cells = trial.cells;
@@ -42,7 +43,7 @@ void HeightSeed::capture(const Mesh& mesh, const Flow::State& trial, const Flow:
         const auto neighbor = mesh.opposite_or_periodic_neighbor_cell(face, owner);
         // The pressure projection synchronized both adjacent velocities on the live trial geometry.
         faces[f] = {mesh.face_area_vector(face), (velocity.local_value(owner) + velocity.local_value(neighbor)) * .5,
-            flux[f], sweep[f]};
+            flux.local_value(face), sweep[f]};
     }
 }
 

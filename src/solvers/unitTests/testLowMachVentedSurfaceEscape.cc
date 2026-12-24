@@ -34,6 +34,7 @@ using Coupler = ReactingMixtureCoupler;
 using Vector = Flow::Vector;
 using LO = Flow::Pack::local_ordinal_type;
 using Scheme = EqmomTransportScheme;
+using HeightCoupling = MixtureVentedSurfaceOptions::HeightCoupling;
 constexpr std::size_t solution = 0, vapor = 1;
 constexpr SpeciesId vapor_id = 3;
 constexpr char family_name[] = "surface vapor";
@@ -397,6 +398,38 @@ void check_surface(const Vessel& v, const Coupler::Trial& trial, double pressure
             EXPECT_EQ(flux.carrier_volume_flux, flux.mesh_volume_flux);
         }
     EXPECT_GT(total(*v.mesh, faces), 0);
+}
+
+void check_same(const Flow::State& a, const Flow::State& b, bool revision);
+void check_same_surface(const MixtureVentedSurfaceDiagnostics& a, const MixtureVentedSurfaceDiagnostics& b);
+
+void check_coupled_height_work(const Coupler::Trial& trial, int corrector_limit)
+{
+    const auto& diagnostics = trial.diagnostics();
+    ASSERT_TRUE(diagnostics.vented_surface);
+    const auto& surface = *diagnostics.vented_surface;
+    const auto& heights = surface.height_timings;
+    ASSERT_FALSE(heights.empty());
+    EXPECT_EQ(heights.size(), static_cast<std::size_t>(surface.height_iterations));
+    EXPECT_EQ(heights.back().elevation, surface.geometry_elevation);
+    EXPECT_FALSE(heights.front().warm_started);
+    int correctors = 0, sources = 0;
+    for (const auto& height : heights)
+    {
+        EXPECT_GE(height.correctors, 1);
+        EXPECT_EQ(height.correctors, height.source_evaluations);
+        correctors += height.correctors;
+        sources += height.source_evaluations;
+    }
+    EXPECT_LE(correctors, corrector_limit);
+    EXPECT_EQ(diagnostics.correctors, correctors);
+    EXPECT_EQ(diagnostics.flow.correctors, correctors);
+    EXPECT_EQ(diagnostics.flow.source_evaluations, sources);
+    EXPECT_GE(heights.back().source_evaluations, 2);
+    EXPECT_EQ(
+        trial.transport_snapshot().stage.corrector + 1, static_cast<std::size_t>(heights.back().source_evaluations));
+    EXPECT_EQ(diagnostics.flow.gross_residual_evaluations.size(),
+        static_cast<std::size_t>(heights.back().source_evaluations));
 }
 
 // A shifted gas distinguishes e(T,p_b) from e(T,p_carrier) even at uniform T.
@@ -1185,6 +1218,185 @@ TEST_F(LowMachVentedSurfaceEscape, SignedHeatingChangesHeightAtFixedAmbientPress
         }
 }
 
+TEST_F(LowMachVentedSurfaceEscape, CoupledPicardSignedHeatingUsesFreshStockAtEveryHeight)
+{
+    const Configuration settings{.expansion = 1. / 64., .compressibility = 1. / 128.};
+    for (const double temperature_change : {-.125, .125})
+    {
+        SCOPED_TRACE(temperature_change);
+        Vessel v({0., 1.}, {0., 1.}, false, settings);
+        v.initialize();
+        const auto accepted = v.flow->state();
+        const auto before = inventory(v, accepted);
+        const auto old_volumes = cell_volumes(*v.mesh);
+        const auto old_flux = accepted_flux(*v.flow);
+        const auto old_epoch = v.mesh->geometry_epoch();
+        EXPECT_EQ(total(*v.mesh, int(accepted.cells.empty())), ranks() - 1);
+        auto surface = v.surface(false);
+        surface.height_coupling = HeightCoupling::CoupledPicard;
+        surface.collect_height_timings = true;
+
+        const double heat = settings.density * cp_liquid * temperature_change;
+        auto options = v.reacting(surface, heat);
+        std::vector<double> source_volumes;
+        options.source = [&](const CoupledReactionContext& context, double)
+        {
+            source_volumes.push_back(context.reaction.environment.bulkVolume);
+            const auto& stock = context.transported.phases[solution];
+            const auto& old = accepted.cells[context.owned_cell].phases[solution];
+            EXPECT_EQ(stock.moles, old.moles);
+            EXPECT_EQ(stock.internal_energy, old.internal_energy);
+            ReactionSourceInput source;
+            source.heat.integratedEnergy = heat;
+            return source;
+        };
+        const int corrector_limit = std::min(v.options.maximum_correctors, options.maximum_correctors);
+        Coupler controller(v.flow, std::move(options));
+        const auto trial = controller.preview(dt);
+        check_surface(v, trial);
+        check_coupled_height_work(trial, corrector_limit);
+        const auto& diagnostics = trial.diagnostics();
+        const auto& result = *diagnostics.vented_surface;
+        const auto& heights = result.height_timings;
+        ASSERT_GE(heights.size(), 2u);
+        EXPECT_EQ(heights.front().elevation, v.height);
+        EXPECT_EQ(heights.front().correctors, 1);
+        EXPECT_GT((heights[1].elevation - v.height) * temperature_change, 0.);
+        EXPECT_TRUE(heights[1].warm_started);
+        if (accepted.cells.empty())
+            EXPECT_TRUE(source_volumes.empty());
+        else
+        {
+            std::size_t visit = 0;
+            for (const auto& height : heights)
+                for (int evaluation = 0; evaluation < height.source_evaluations; ++evaluation)
+                {
+                    if (visit < source_volumes.size())
+                        near(source_volumes[visit], height.elevation * v.area, v.height * v.area, 2e-12);
+                    ++visit;
+                }
+            EXPECT_EQ(visit, source_volumes.size());
+        }
+
+        // At uniform ambient pressure, Q = m*cp*dT and the liquid specific volume is linear in T.
+        const double displacement = v.height * settings.expansion * temperature_change;
+        near(result.geometry_elevation, v.height + displacement, v.height, 5e-10);
+        near(diagnostics.external_heat, heat, heat, 2e-12);
+        near(diagnostics.flow.pressure_work, -ambient * v.area * displacement, ambient * v.area);
+        EXPECT_LE(diagnostics.flow.maximum_occupancy_error, v.options.volume_relative_tolerance);
+        EXPECT_LE(diagnostics.flow.maximum_continuity_residual,
+            v.options.continuity_tolerance * std::max(1., diagnostics.flow.vented_surface->physical_continuity_scale));
+        for (const auto& cell : trial.state().cells)
+        {
+            near(cell.phases[solution].temperature, initial_temperature + temperature_change, initial_temperature);
+            near(cell.phases[solution].absolute_pressure, ambient, ambient);
+        }
+        const auto& transport = trial.transport_snapshot();
+        EXPECT_EQ(transport.old_control_volumes, old_volumes);
+        double local_cap_sweep = 0.;
+        for (const auto f : v.flow->volume_flux().owned_face_ids())
+            if (is_cap(*v.mesh, f))
+                local_cap_sweep +=
+                    dt * trial.owned_phase_transport()[v.flow->volume_flux().owned_row(f)].mesh_volume_flux;
+        near(total(*v.mesh, local_cap_sweep), v.area * displacement, v.area * v.height, 5e-10);
+        check_open_budget(before, inventory(v, trial.state()), diagnostics);
+        check_same(v.flow->state(), accepted, true);
+        EXPECT_EQ(cell_volumes(*v.mesh), old_volumes);
+        EXPECT_EQ(accepted_flux(*v.flow), old_flux);
+        EXPECT_EQ(v.mesh->geometry_epoch(), old_epoch);
+        controller.commit(trial);
+        EXPECT_EQ(cell_volumes(*v.mesh), transport.new_control_volumes);
+        EXPECT_EQ(v.flow->state().time, dt);
+        EXPECT_EQ(controller.diagnostics().correctors, diagnostics.correctors);
+    }
+}
+
+TEST_F(LowMachVentedSurfaceEscape, CoupledPicardRelativeLevelUsesTheLargerDepth)
+{
+    // A deliberate tolerance boundary: at fixed ambient pressure 4 J gives a depth
+    // increment of 1/512 m. Only the model depth is large enough for the relative gate.
+    constexpr double displacement = 1. / 512., relative = .00195;
+    static_assert(displacement > relative && displacement < relative * (1. + displacement));
+    Vessel v({0., 1.}, {0., 1.}, false, {.expansion = 1. / 64., .compressibility = 1. / 128.});
+    v.options.volume_relative_tolerance = .003;
+    v.options.continuity_tolerance = .02;
+    v.initialize();
+    auto surface = v.surface(false);
+    surface.height_coupling = HeightCoupling::CoupledPicard;
+    surface.maximum_height_iterations = 1;
+    surface.coupling.volume_relative_tolerance = .003;
+    surface.level_absolute_tolerance = 0.;
+    surface.level_relative_tolerance = relative;
+    Coupler controller(v.flow, v.reacting(surface, 4.));
+    const auto trial = controller.preview(dt);
+    const auto& final = trial.diagnostics().vented_surface.value();
+    EXPECT_EQ(final.height_iterations, 1);
+    near(final.surface.pool_level, 1. + displacement, v.height, 1e-12);
+    EXPECT_EQ(final.geometry_elevation, v.height);
+}
+
+TEST_F(LowMachVentedSurfaceEscape, CoupledPicardEnforcesHeightAndSharedCorrectorBudgets)
+{
+    struct Limits
+    {
+        int height, flow, reacting, expected_evaluations;
+    };
+    for (const auto [height_limit, flow_limit, reacting_limit, expected_evaluations] :
+        {Limits{1, 20, 20, 1}, Limits{20, 2, 20, 2}, Limits{20, 20, 2, 2}, Limits{2, 3, 3, 3}})
+    {
+        SCOPED_TRACE(testing::Message() << "height=" << height_limit << " flow=" << flow_limit
+                                        << " reacting=" << reacting_limit);
+        Vessel v({0., 1.}, {0., 1.}, false, {.expansion = 1. / 64., .compressibility = 1. / 128.});
+        v.options.maximum_correctors = flow_limit;
+        v.initialize();
+        const auto accepted = v.flow->state();
+        const auto old_volumes = cell_volumes(*v.mesh);
+        const auto old_flux = accepted_flux(*v.flow);
+        const auto old_epoch = v.mesh->geometry_epoch();
+        auto surface = v.surface(false);
+        surface.height_coupling = HeightCoupling::CoupledPicard;
+        surface.maximum_height_iterations = height_limit;
+        int validations = 0;
+        surface.validate_preview = [&](const auto&) { ++validations; };
+        auto options = v.reacting(surface, 4.);
+        options.maximum_correctors = reacting_limit;
+        std::vector<double> source_volumes;
+        options.source = [&](const CoupledReactionContext& context, double)
+        {
+            source_volumes.push_back(context.reaction.environment.bulkVolume);
+            ReactionSourceInput source;
+            source.heat.integratedEnergy = 4.;
+            return source;
+        };
+        Coupler controller(v.flow, std::move(options));
+        const auto old_surface = *controller.diagnostics().vented_surface;
+        if (expected_evaluations == 3)
+        {
+            const auto trial = controller.preview(dt);
+            EXPECT_EQ(trial.diagnostics().correctors, 3);
+            EXPECT_EQ(trial.diagnostics().vented_surface->height_iterations, 2);
+            EXPECT_TRUE(trial.diagnostics().vented_surface->height_timings.empty());
+            EXPECT_EQ(total(*v.mesh, static_cast<int>(source_volumes.size())), 3);
+            EXPECT_EQ(validations, 1);
+            continue;
+        }
+        EXPECT_THROW((void) controller.preview(dt), std::exception);
+        EXPECT_EQ(total(*v.mesh, static_cast<int>(source_volumes.size())), expected_evaluations);
+        EXPECT_EQ(total(*v.mesh, validations), 0);
+        if (!source_volumes.empty())
+        {
+            EXPECT_EQ(source_volumes.front(), v.area * v.height);
+            if (expected_evaluations > 1)
+                EXPECT_GT(source_volumes.back(), source_volumes.front());
+        }
+        check_same(v.flow->state(), accepted, true);
+        check_same_surface(*controller.diagnostics().vented_surface, old_surface);
+        EXPECT_EQ(cell_volumes(*v.mesh), old_volumes);
+        EXPECT_EQ(accepted_flux(*v.flow), old_flux);
+        EXPECT_EQ(v.mesh->geometry_epoch(), old_epoch);
+    }
+}
+
 constexpr double column_pressure = 101325., column_temperature = 298., column_density = 1500.;
 constexpr double column_height = .6, column_heat_capacity = 2250., column_expansion = 4e-4;
 constexpr ThermodynamicBounds column_bounds{149., 1531., .5 * column_pressure, 1.5 * column_pressure};
@@ -1205,8 +1417,11 @@ struct CompressibleColumn
 {
     Vessel vessel{{0., .15, .30, .45, column_height}, {0., 1.}, false};
     std::unique_ptr<Coupler> controller;
+    const HeightCoupling height_coupling;
+    bool saw_pressure_retry = false;
 
-    explicit CompressibleColumn(bool warm, int budget = 20)
+    explicit CompressibleColumn(bool warm, int budget = 20, HeightCoupling coupling = HeightCoupling::Nested)
+        : height_coupling(coupling)
     {
         constexpr double compressibility = 2e-10;
         vessel.liquid = make_linear_compressible_mixture_liquid(vessel.catalog, column_bounds,
@@ -1236,6 +1451,7 @@ struct CompressibleColumn
         surface.coupling.minimum_absolute_pressure = column_bounds.minimum_pressure;
         surface.coupling.maximum_absolute_pressure = column_bounds.maximum_pressure;
         surface.collect_height_timings = true;
+        surface.height_coupling = height_coupling;
         surface.warm_start_height_iterations = warm;
         auto options = vessel.reacting(std::move(surface));
         options.source_identity = "compressible timestep column heat per reference volume";
@@ -1279,17 +1495,32 @@ struct CompressibleColumn
             near(surface.height_timings.front().elevation, old_elevation + duration * previous_speed, column_height,
                 2e-14);
             EXPECT_FALSE(surface.height_timings.front().warm_started);
-            if (step == column_deceleration || step == column_heat_jump)
+            if (height_coupling == HeightCoupling::CoupledPicard)
             {
-                // The direct volume update overshoots the pressure domain on the
-                // first projection. A retry must bisect toward the feasible height.
+                check_coupled_height_work(*trial, ReactingMixtureOptions{}.maximum_correctors);
                 const auto& heights = surface.height_timings;
-                ASSERT_GE(heights.size(), 3u);
-                EXPECT_EQ(heights[1].correctors, 1);
-                EXPECT_EQ(heights[2].elevation, std::midpoint(heights[0].elevation, heights[1].elevation));
-                EXPECT_FALSE(heights[2].warm_started);
+                for (std::size_t i = 1; i + 1 < heights.size(); ++i)
+                    if (!heights[i + 1].warm_started &&
+                        heights[i + 1].elevation == std::midpoint(heights[i - 1].elevation, heights[i].elevation))
+                    {
+                        EXPECT_EQ(heights[i].correctors, 1);
+                        saw_pressure_retry = true;
+                    }
             }
-            EXPECT_LE(surface.height_iterations, 6);
+            else
+            {
+                if (step == column_deceleration || step == column_heat_jump)
+                {
+                    // The direct volume update overshoots the pressure domain on the
+                    // first projection. A retry must bisect toward the feasible height.
+                    const auto& heights = surface.height_timings;
+                    ASSERT_GE(heights.size(), 3u);
+                    EXPECT_EQ(heights[1].correctors, 1);
+                    EXPECT_EQ(heights[2].elevation, std::midpoint(heights[0].elevation, heights[1].elevation));
+                    EXPECT_FALSE(heights[2].warm_started);
+                }
+                EXPECT_LE(surface.height_iterations, 6);
+            }
             near(diagnostics.external_heat, deposited_heat, deposited_heat, 2e-12);
             EXPECT_EQ(receiver_amount(surface.surface), 0.);
             for (const auto& cell : trial->state().cells)
@@ -1314,6 +1545,13 @@ TEST_F(LowMachVentedSurfaceEscape, CompressibleColumnSurvivesTimestepCuts)
         CompressibleColumn column(warm);
         column.advance(0, column_steps.size());
     }
+}
+
+TEST_F(LowMachVentedSurfaceEscape, CoupledPicardCompressibleColumnBacktracksAfterPressureRejection)
+{
+    CompressibleColumn column(false, 20, HeightCoupling::CoupledPicard);
+    ASSERT_NO_FATAL_FAILURE(column.advance(0, column_steps.size()));
+    EXPECT_TRUE(column.saw_pressure_retry);
 }
 
 TEST_F(LowMachVentedSurfaceEscape, CompressibleColumnCannotPublishAnInfeasibleHeight)
@@ -1376,8 +1614,111 @@ TEST_F(LowMachVentedSurfaceEscape, CompressibleColumnV14ContinuesAcrossTimestepC
     }
 }
 
-void check_same(const Flow::State& a, const Flow::State& b, bool revision);
-void check_same_surface(const MixtureVentedSurfaceDiagnostics& a, const MixtureVentedSurfaceDiagnostics& b);
+TEST_F(LowMachVentedSurfaceEscape, CoupledPicardV14BindsPolicyAndContinuesAcrossTimestepCut)
+{
+    namespace restart = Testing::QbmmRestart;
+    using coupled_restart_test::canonical_v14_body;
+    const auto* input = std::getenv("SIMPLEFLUID_COUPLED_HEIGHT_V14_READ");
+    const auto* output = std::getenv("SIMPLEFLUID_COUPLED_HEIGHT_V14_WRITE");
+    if (const auto* expected = std::getenv("SIMPLEFLUID_COUPLED_HEIGHT_V14_RANKS"))
+        ASSERT_EQ(ranks(), std::stoi(expected));
+
+    constexpr Configuration settings{.expansion = 1. / 64., .compressibility = 1. / 128.};
+    constexpr double first_rate = 32., next_rate = -16.;
+    constexpr double cut = dt / 4.;
+    const auto initialize = [](Vessel& v)
+    {
+        v.options.qbmm_eos_law_identities = {
+            ThermalLawIdentity{"vented column liquid", 1, v.catalog->fingerprint()}, std::nullopt};
+        v.initialize();
+    };
+    const auto configure = [=](const Vessel& v, HeightCoupling coupling)
+    {
+        auto surface = v.surface(false);
+        surface.height_coupling = coupling;
+        surface.collect_height_timings = true;
+        auto options = v.reacting(std::move(surface));
+        options.source_identity = "vented column time-dependent heat";
+        options.source = [=](const CoupledReactionContext& context, double duration)
+        {
+            ReactionSourceInput source;
+            source.heat.integratedEnergy =
+                (context.reaction.environment.time == 0. ? first_rate : next_rate) * duration;
+            return source;
+        };
+        return options;
+    };
+    const auto continue_after_cut = [=](Vessel& v, Coupler& controller)
+    {
+        const double old_elevation = controller.diagnostics().vented_surface->geometry_elevation;
+        const double displacement = old_elevation - v.height;
+        EXPECT_GT(displacement, 0.);
+        const auto trial = controller.preview(cut);
+        check_surface(v, trial);
+        check_coupled_height_work(trial, ReactingMixtureOptions{}.maximum_correctors);
+        const auto& surface = *trial.diagnostics().vented_surface;
+        ASSERT_FALSE(surface.height_timings.empty());
+        near(surface.height_timings.front().elevation, old_elevation + displacement * cut / dt, v.height, 2e-14);
+        EXPECT_LT(surface.geometry_elevation, old_elevation);
+        const double heat = first_rate * dt + next_rate * cut;
+        const double expected = v.height * (1. + settings.expansion * heat / (settings.density * cp_liquid));
+        near(surface.geometry_elevation, expected, v.height, 5e-10);
+        controller.commit(trial);
+        EXPECT_EQ(v.flow->state().time, dt + cut);
+    };
+
+    Vessel v({0., 1.}, {0., 1.}, false, settings);
+    initialize(v);
+    const auto& comm = *v.mesh->owned_cell_map()->getComm();
+    if (comm.getSize() > 1)
+    {
+        const auto mode = comm.getRank() == comm.getSize() - 1 ? HeightCoupling::CoupledPicard : HeightCoupling::Nested;
+        EXPECT_THROW((void) Coupler(v.flow, configure(v, mode)), std::invalid_argument);
+    }
+    EXPECT_THROW((void) Coupler(v.flow, configure(v, static_cast<HeightCoupling>(-1))), std::invalid_argument);
+    Coupler controller(v.flow, configure(v, HeightCoupling::CoupledPicard));
+    if (input)
+    {
+        controller.restore_coupled_restart(restart::read_restart(comm, input, ".first"));
+        ASSERT_NO_FATAL_FAILURE(continue_after_cut(v, controller));
+        EXPECT_EQ(canonical_v14_body(controller.serialize_coupled_restart()),
+            canonical_v14_body(restart::read_restart(comm, input, ".last")));
+        return;
+    }
+
+    {
+        Vessel baseline({0., 1.}, {0., 1.}, false, settings);
+        initialize(baseline);
+        const auto default_mode = baseline.surface(false).height_coupling;
+        EXPECT_EQ(default_mode, HeightCoupling::Nested);
+        Coupler nested(baseline.flow, configure(baseline, default_mode));
+        const auto nested_image = nested.serialize_coupled_restart();
+        const auto coupled_image = controller.serialize_coupled_restart();
+        EXPECT_NE(canonical_v14_body(coupled_image), canonical_v14_body(nested_image));
+        EXPECT_THROW(controller.restore_coupled_restart(nested_image), std::exception);
+        EXPECT_THROW(nested.restore_coupled_restart(coupled_image), std::exception);
+        EXPECT_EQ(controller.serialize_coupled_restart(), coupled_image);
+        EXPECT_EQ(nested.serialize_coupled_restart(), nested_image);
+    }
+    controller.commit(controller.preview(dt));
+    const auto first = controller.serialize_coupled_restart();
+    ASSERT_NO_FATAL_FAILURE(continue_after_cut(v, controller));
+    const auto last = controller.serialize_coupled_restart();
+    if (output)
+    {
+        restart::write_restart(comm, output, ".first", first);
+        restart::write_restart(comm, output, ".last", last);
+    }
+    else
+    {
+        Vessel fresh({0., 1.}, {0., 1.}, false, settings);
+        initialize(fresh);
+        Coupler restored(fresh.flow, configure(fresh, HeightCoupling::CoupledPicard));
+        restored.restore_coupled_restart(first);
+        ASSERT_NO_FATAL_FAILURE(continue_after_cut(fresh, restored));
+        EXPECT_EQ(canonical_v14_body(restored.serialize_coupled_restart()), canonical_v14_body(last));
+    }
+}
 
 TEST_F(LowMachVentedSurfaceEscape, WarmHeightPreviewsRetainFreshInventoryAndRollback)
 {
@@ -2303,6 +2644,93 @@ void check_same_surface(const MixtureVentedSurfaceDiagnostics& a, const MixtureV
             EXPECT_EQ(x->exported_enthalpy_J, y->exported_enthalpy_J);
         }
     }
+}
+
+TEST_F(LowMachVentedSurfaceEscape, CoupledPicardRetainsPreviewAfterRankLocalFailure)
+{
+    Vessel v({0., 1.}, {0., 1.}, false,
+        {.expansion = 1. / 64., .compressibility = 1. / 128., .slip = speed, .scheme = Scheme::KineticEuler});
+    v.initialize();
+    const auto& comm = *v.mesh->owned_cell_map()->getComm();
+    auto surface = v.surface(true);
+    surface.height_coupling = HeightCoupling::CoupledPicard;
+    surface.collect_height_timings = true;
+    bool reject_source = false, reject_receiver = false;
+    int source_failures = 0, receiver_failures = 0;
+    surface.validate_preview = [&](const MixtureVentedSurfaceDiagnostics& candidate)
+    {
+        EXPECT_GT(receiver_amount(candidate.surface), 0.);
+        if (reject_receiver && comm.getRank() == comm.getSize() - 1)
+        {
+            ++receiver_failures;
+            throw std::runtime_error("Injected rank-local rejection of the receiver candidate");
+        }
+    };
+    constexpr double heat = -.5;
+    auto options = v.reacting(surface, heat);
+    options.source = [&](const CoupledReactionContext& context, double)
+    {
+        if (reject_source && context.reaction.environment.bulkVolume != v.area * v.height)
+        {
+            ++source_failures;
+            throw std::runtime_error("Injected rejection of the source on a moved height");
+        }
+        ReactionSourceInput source;
+        source.heat.integratedEnergy = heat;
+        return source;
+    };
+    const int corrector_limit = std::min(v.options.maximum_correctors, options.maximum_correctors);
+    Coupler controller(v.flow, std::move(options));
+    const auto accepted = v.flow->state();
+    const auto before = inventory(v, accepted);
+    const auto old_surface = *controller.diagnostics().vented_surface;
+    const auto old_volumes = cell_volumes(*v.mesh);
+    const auto old_flux = accepted_flux(*v.flow);
+    const auto old_epoch = v.mesh->geometry_epoch();
+    const auto unchanged = [&]
+    {
+        check_same(v.flow->state(), accepted);
+        check_same_surface(*controller.diagnostics().vented_surface, old_surface);
+        EXPECT_EQ(cell_volumes(*v.mesh), old_volumes);
+        EXPECT_EQ(accepted_flux(*v.flow), old_flux);
+        EXPECT_EQ(v.mesh->geometry_epoch(), old_epoch);
+    };
+
+    const auto retained = controller.preview(dt);
+    check_surface(v, retained);
+    check_coupled_height_work(retained, corrector_limit);
+    const auto& diagnostics = retained.diagnostics();
+    const auto& candidate = *diagnostics.vented_surface;
+    ASSERT_TRUE(diagnostics.flow.eqmom_escape.at(vapor));
+    const auto& escaped = *diagnostics.flow.eqmom_escape[vapor];
+    const double escape_fraction = speed * dt / v.height;
+    near(escaped.count, seeded_count * escape_fraction, seeded_count * escape_fraction);
+    near(receiver_amount(candidate.surface), seeded_kg * escape_fraction, seeded_kg * escape_fraction);
+    check_open_budget(before, inventory(v, retained.state()), diagnostics, &escaped);
+    unchanged();
+
+    reject_source = true;
+    EXPECT_THROW((void) controller.preview(dt), std::exception);
+    reject_source = false;
+    EXPECT_EQ(total(*v.mesh, source_failures), 1);
+    unchanged();
+
+    reject_receiver = true;
+    EXPECT_THROW((void) controller.preview(dt), std::exception);
+    reject_receiver = false;
+    EXPECT_EQ(total(*v.mesh, receiver_failures), 1);
+    unchanged();
+
+    const auto repeated = controller.preview(dt);
+    check_same(repeated.state(), retained.state());
+    check_same_surface(*repeated.diagnostics().vented_surface, candidate);
+    unchanged();
+    controller.commit(retained);
+    check_same(v.flow->state(), retained.state(), false);
+    check_same_surface(*controller.diagnostics().vented_surface, candidate);
+    EXPECT_EQ(cell_volumes(*v.mesh), retained.transport_snapshot().new_control_volumes);
+    EXPECT_THROW(controller.commit(repeated), std::exception);
+    check_same_surface(*controller.diagnostics().vented_surface, candidate);
 }
 
 TEST_F(LowMachVentedSurfaceEscape, RetainedPreviewSurvivesRankLocalFailureAfterReceiverPreview)

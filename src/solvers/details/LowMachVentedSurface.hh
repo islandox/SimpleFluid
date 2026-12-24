@@ -60,12 +60,23 @@ struct SIMPLEFLUID_SOLVERS_LOCAL HeightSeed
     std::vector<Face> faces;
 
     void capture(const Mesh& mesh, const Flow::State& trial, const Flow::Traits::vector_cell_type& velocity,
-        std::span<const double> flux, std::span<const double> sweep, std::vector<std::vector<double>>&& recovered);
+        const Flow::Traits::scalar_face_type& flux, std::span<const double> sweep,
+        std::vector<std::vector<double>>&& recovered);
     [[nodiscard]] bool admissible(const Flow::Options& options, size_t cell, Flow::Vector velocity, double gauge) const;
     [[nodiscard]] bool prepare(
         const Mesh& mesh, const Flow::Options& options, const Flow::State& accepted, std::span<const double> sweep);
 };
 
+/** Shared by all geometry frames of one coupled preview. The controller owns the
+ * height search and the flow corrector supplies a new proposal after projection.
+ */
+struct SIMPLEFLUID_SOLVERS_LOCAL CoupledStep
+{
+    int evaluations = 0;
+    double volume_absolute = 0., volume_relative = 0.;
+    double level_absolute_volume = 0., level_relative = 0.;
+    double residual = 0.;
+};
 struct SIMPLEFLUID_SOLVERS_LOCAL HeightHistory;
 struct SIMPLEFLUID_SOLVERS_LOCAL Boundary
 {
@@ -74,6 +85,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL Boundary
     bool escape_eqmom = false;
     EqmomEscapePolicy escape_policy = EqmomEscapePolicy::CapillaryFree;
     HeightHistory* heights = nullptr; ///< Borrowed from this controller preview only.
+    CoupledStep* coupled = nullptr;
 
     [[nodiscard]] bool cap(LO face) const { return cap_faces[static_cast<size_t>(face)] != 0; }
 };

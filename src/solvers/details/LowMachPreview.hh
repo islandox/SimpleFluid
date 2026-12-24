@@ -37,7 +37,7 @@ struct LowMachMixtureSolver::Implementation::LowMachPreview
         const qbmm_linear_detail::PlanarTransportGeometry* explicit_geometry,
         std::span<const eqmom_transport_detail::EqmomPlanarFaceGeometry> eqmom_old_faces,
         const vented_detail::Boundary* vented, vessel_thermal_detail::Transaction* vessel_thermal);
-    Trial run();
+    std::optional<Trial> run();
 
 private:
     LowMachMixtureSolver& solver;
@@ -189,7 +189,13 @@ private:
     void prepare_accepted_state();
     void prepare_accepted_caloric_state();
     double trial_volume(LO cell) const;
-    bool correct(int iteration);
+    enum class Outcome
+    {
+        Iterate,
+        Restage,
+        Converged
+    };
+    Outcome correct(int iteration);
     void verify_conservation();
     Trial finish_preview();
     void rollback();
@@ -238,7 +244,7 @@ private:
         MomentumState& momentum, CellPressureGradient cell_gradient, const FaceField& predictor);
     double update_projected_state(
         const std::vector<Vector>& predicted_velocity, const std::vector<double>& previous_flux);
-    bool finish_corrector(const CorrectorState& current, const MomentumState& momentum,
+    Outcome finish_corrector(const CorrectorState& current, const MomentumState& momentum,
         const LowMachPressureDriver::Result& projected, const std::vector<double>& previous_flux, double flux_change);
     void compare_conditioned_receipts();
     void compare_pool_events(int iteration);

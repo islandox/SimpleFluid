@@ -24,15 +24,16 @@ For usage examples, see the instrumentation headers in `src/solvers/`.
 ## Vented low-Mach flow
 
 The [height diagnostics](../architecture/low_mach_vented_surface_escape.md#per-height-work-diagnostics)
-cover every completed inner flow preview in an accepted height search.
-The ordinary flow diagnostics describe the retained height and its final
-corrector. Use the sum of the height records to count all evaluations.
-Time the full advance separately to include the outer search, publication
-and any host validation. Rejected attempts do not publish height records.
-The [Run 40b comparison](../qualification/low_mach_vented_flow.md) gives a
-worked example with independent algorithm and warm-start selections.
+cover every attempted height of a successful preview, including pressure
+retries. In nested mode, sum the height records to count all evaluations.
+In [coupled Picard mode](../architecture/low_mach_vented_surface_escape.md#coupled-picard-iteration)
+the flow and controller counters already include all heights. The source
+stage index, gross-event trace and vessel receipt describe the retained
+geometry. Time the full advance separately to include publication, host
+validation and rejected steps. The [vented flow comparison](../qualification/low_mach_vented_flow.md)
+covers the nested policy with independent solver and warm-start selections.
 
-### Hydra-TF integration
+### Host integration
 
 In the host's low-Mach physics setup, first populate `flow.linear` from
 the pressure controls. To select different algorithms, copy that policy
@@ -63,7 +64,7 @@ settings for a controlled algorithm comparison. To evaluate the host's
 fluid tolerance separately, set both overrides' `tolerance` to
 `input.fluid_linear_tolerance` after checking it is positive and finite.
 Rebuild the host with matching headers and libraries. Use the same effective
-policies and warm-start setting on restart.
+policies and height coupling on restart.
 
 For a vented controller, inspect `trial.diagnostics().vented_surface->height_timings`
 after the preview. Sum each rank's times over heights and take rank maxima

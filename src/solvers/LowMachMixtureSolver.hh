@@ -620,6 +620,7 @@ public:
     };
     struct Diagnostics
     {
+        /// CoupledPicard includes provisional heights and pressure retries in both counters.
         int correctors = 0, source_evaluations = 0;
         double maximum_source_residual = 0, maximum_transport_residual = 0, maximum_thermal_residual = 0;
         double maximum_event_residual = 0;
@@ -708,7 +709,7 @@ public:
         double maximum_linear_stage_residual = 0, maximum_linear_step_residual = 0;
         ///< Local block residuals normalized by the physical conservation gate, reduced over owners.
         std::uint64_t linear_upstream_returned_packets = 0; ///< Global stage-packet count in the final corrector.
-        std::vector<GrossResidualEvaluation> gross_residual_evaluations; ///< Live source trace; omitted by restart.
+        std::vector<GrossResidualEvaluation> gross_residual_evaluations; ///< Final geometry only, omitted by restart.
         std::optional<Vector> body_acceleration_m_per_s2;
         std::optional<ExternalImpulseParts> impulse_parts; ///< Accepted global body and other impulses in kg m/s.
         std::optional<QbmmPoolDiagnostics> pool_conversion;
@@ -1141,18 +1142,19 @@ private:
         double time_step, std::shared_ptr<const SourceStageProvider> provider, const ControllerLease* controller);
     SIMPLEFLUID_SOLVERS_LOCAL Trial preview_ale_with_qbmm_sources(double time_step, PlanarMotion& motion,
         double target_surface, std::shared_ptr<const SourceStageProvider> provider, const ControllerLease* controller);
-    SIMPLEFLUID_SOLVERS_LOCAL Trial preview_impl(double time_step, const std::vector<CellSources>& fixed_sources,
-        std::shared_ptr<const SourceStageProvider> provider, const ControllerLease* controller,
-        const FVM::ALEControlVolumeState* ale = nullptr, bool coherent_qbmm = false,
+    SIMPLEFLUID_SOLVERS_LOCAL std::optional<Trial> preview_impl(double time_step,
+        const std::vector<CellSources>& fixed_sources, std::shared_ptr<const SourceStageProvider> provider,
+        const ControllerLease* controller, const FVM::ALEControlVolumeState* ale = nullptr, bool coherent_qbmm = false,
         const qbmm_linear_detail::PlanarTransportGeometry* explicit_geometry = nullptr,
         std::span<const eqmom_transport_detail::EqmomPlanarFaceGeometry> eqmom_old_faces = {},
         const vented_detail::Boundary* vented = nullptr, vessel_thermal_detail::Transaction* vessel_thermal = nullptr);
-    SIMPLEFLUID_SOLVERS_LOCAL Trial preview_planar_impl(double time_step, PlanarMotion& motion, double target_surface,
-        const std::vector<CellSources>& fixed_sources, std::shared_ptr<const SourceStageProvider> provider,
-        const ControllerLease* controller, bool coherent_qbmm = false, const vented_detail::Boundary* vented = nullptr,
-        vessel_thermal_detail::Transaction* vessel_thermal = nullptr);
-    SIMPLEFLUID_SOLVERS_LOCAL Trial preview_vented(double time_step, PlanarMotion& motion, double target_surface,
+    SIMPLEFLUID_SOLVERS_LOCAL std::optional<Trial> preview_planar_impl(double time_step, PlanarMotion& motion,
+        double target_surface, const std::vector<CellSources>& fixed_sources,
         std::shared_ptr<const SourceStageProvider> provider, const ControllerLease* controller,
+        bool coherent_qbmm = false, const vented_detail::Boundary* vented = nullptr,
+        vessel_thermal_detail::Transaction* vessel_thermal = nullptr);
+    SIMPLEFLUID_SOLVERS_LOCAL std::optional<Trial> preview_vented(double time_step, PlanarMotion& motion,
+        double target_surface, std::shared_ptr<const SourceStageProvider> provider, const ControllerLease* controller,
         const vented_detail::Boundary& boundary, vessel_thermal_detail::Transaction* vessel_thermal = nullptr);
     SIMPLEFLUID_SOLVERS_LOCAL std::shared_ptr<ALEGeometryCertificate> capture_accepted_geometry(
         const PlanarMotion& motion) const;

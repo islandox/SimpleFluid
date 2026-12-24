@@ -28,7 +28,7 @@ It builds on Phase 1 ([low_mach_viscous_wall_ale.md](low_mach_viscous_wall_ale.m
 
 ### Ownership Split
 
-- **`ReactingMixtureCoupler`** owns the vented free-surface controller: `PlanarALEMeshMotion` lease, `PlanarFreeSurfaceModel` (backed by constant-area `VesselVolumeMap` and vented ambient `HeadspaceModel`), outer elevation iteration $h^{(k)}$, and cumulative vent receiver ledgers/histories.
+- **`ReactingMixtureCoupler`** owns the vented free-surface controller: `PlanarALEMeshMotion` lease, `PlanarFreeSurfaceModel` (backed by constant-area `VesselVolumeMap` and vented ambient `HeadspaceModel`), elevation updates $h^{(k)}$, and cumulative vent receiver ledgers/histories.
 - **`LowMachMixtureSolver`** owns conservative transport, cap escape packet extraction during sectional EQMOM transport, top-anchored absolute pressure / caloric EOS recovery, momentum + viscous wall traction, vented-cap pressure projection, and per-trial conservation verification.
 
 ### Configuration (`ReactingMixtureOptions` & `LowMachMixtureSolver::Options`)
@@ -75,7 +75,12 @@ The carrier, momentum and pressure records count actual preconditioner
 builds and Krylov passes inside these intervals. They include correction
 passes and count a batched iteration once. Backend and preconditioner
 describe the last executed pass and are absent if no pass ran.
-The final corrector diagnostics retain their usual meaning. Timings have no
+For `Nested`, the controller and flow corrector counts and the source
+evaluation count describe the retained height. For `CoupledPicard` these
+three counters include all heights and pressure retries, even with timing
+disabled. The transport stage index, gross-event trace and participant
+receipts always refer to the final geometry. Each timing record reports
+only its own height. Timings have no
 effect on convergence or portable restart identity and are omitted from
 portable archives.
 
@@ -100,7 +105,7 @@ In vented mode:
      - Admits a frozen nonnegative outward boundary material rate $W_{\mathrm{esc},f} / \Delta t \ge 0$ (from escaping dispersed bubble packets) on cap faces in the continuity balance, while still enforcing zero boundary slip/anchor on all closed side/bottom walls!
      - Preserves the caloric diagonal $\chi_c / \Delta t$ and normalized true-residual convergence checks so dense liquid + small gas inventory + small $\Delta t$ remains unconditionally well-conditioned.
      - Holds the ambient pressure gauge. The inner pressure solve removes the compatible part of the continuity residual while retaining the global volume mode for the height iteration. The accepted trial satisfies the physical local residuals and the true global volume mismatch $R_V(h^{(k)}) = \sum_c W_{\mathrm{EOS},c} - V_{\mathrm{mesh}}(h^{(k)})$.
-3. **Outer Elevation Iteration in `ReactingMixtureCoupler`**:
+3. **Default nested elevation iteration in `ReactingMixtureCoupler`**
    - Given trial height $h^{(k)}$:
      1. Stage planar geometry from the accepted frame (`motion.begin_trial(h^{(k)}, dt)`), certifying $V_c^n$, $V_c^{n+1}(h^{(k)})$, and swept face rates $w_f(h^{(k)})$ satisfying discrete GCL.
      2. Run the inner vented `LowMachMixtureSolver` trial (transport with cap escape -> sources -> EOS caloric recovery at top-anchored pressure -> momentum + viscous walls -> vented pressure projection) to obtain converged inner flow fields, escaped cap packets, total submerged EOS volume $W_{\mathrm{EOS}}(h^{(k)})$, and top-pressure datum residual.
@@ -110,6 +115,57 @@ In vented mode:
         - Top absolute pressure datum: $|p_{\mathrm{abs,top}} - p_h| \le \text{tol}_p$,
         - Local EOS occupancy and physical continuity residuals ($\le$ solver tolerances).
      5. If not converged, discard tentative candidate ledgers, restage from the **accepted** geometry frame, and update $h^{(k+1)}$ via safeguarded secant / bracketed root-finding (respecting `PlanarALEMeshMotionOptions` min/max elevation bounds and maximum height iterations).
+
+### Coupled Picard iteration
+
+Select the policy on the vented surface before constructing the controller.
+
+```cpp
+using Surface = SimpleFluid::Reacting::MixtureVentedSurfaceOptions;
+surface.height_coupling = Surface::HeightCoupling::CoupledPicard;
+```
+
+The default remains `Nested`. Both policies retain the same cap pressure,
+physical conservation, local occupancy, continuity and surface model gates.
+The coupled policy updates the height inside the flow fixed point. Each
+evaluation transports the accepted inventory, evaluates sources, recovers
+the thermodynamic state, solves momentum and projects pressure. The
+controller owns the geometry and makes one of three decisions.
+
+1. **Move.** If both the EOS volume defect and the projected global volume
+   correction exceed the movement threshold, restage immediately. At a
+   converged flow iterate the measured defect alone decides. The threshold
+   is the minimum of the surface and solver volume tolerances and the
+   level tolerance converted to volume using the constant area. The
+   relative level term uses the larger of the mesh and EOS depths.
+2. **Continue on the same frame.** Keep the current height while the
+   corrections settle. Recheck the height on each projection. A changed
+   geometry always requires at least two fresh evaluations on that frame
+   before acceptance. All source, transport, thermal, viscous and Fourier
+   comparisons must pass there.
+3. **Verify the endpoint.** Only a converged candidate can enter final
+   conservation checks and the surface and receiver preview. The actual
+   model level, EOS volume, physical continuity, occupancy and top pressure
+   must all pass. Failure to close the surface can request another move.
+
+For an unconverged flow the projection's remaining volume rate
+`vented_volume_rate_defect` includes the linearized pressure response.
+Use $r=\Delta t\,\dot V_{\mathrm{defect}}$ as a predictor only.
+The direct update is $h+r/A$. A secant estimate from the last two feasible
+projections can replace the direct increment if it is finite, points in
+the same direction, changes the represented elevation and is at most
+twice as large. Provisional residuals do not establish a persistent root
+bracket. The accepted-frame motion bounds apply to every proposal.
+
+On a move, transfer only the admissible numerical guess described below.
+Discard the comparison history, events, escape credit and participant
+trials. Restore the original geometry before staging the next target.
+An intermediate projection cannot produce a committable trial.
+`maximum_height_iterations` counts all attempted frames. The smaller
+of the flow and reacting `maximum_correctors` limits all evaluations
+combined, including pressure-domain retries. Exhaustion rejects the step.
+The v14 surface signature binds `coupled-picard-v1`. Both settings of
+`warm_start_height_iterations` select the same coupled behavior.
 
 ### First height after an accepted interval
 
@@ -142,8 +198,9 @@ can overshoot even when a feasible root exists. Before a projected
 pressure becomes a donor input, the owners check it against the carrier
 pressure domains of occupied phases. Ranks agree on any violation in the
 flux-change reduction. The solver discards the trial and restores the
-accepted frame before the next attempt. With a completed inner solution,
-the retry bisects the distance from its elevation to the rejected target.
+accepted frame before the next attempt. The retry bisects toward the last feasible height sample if one exists.
+This sample is a completed solve in nested mode or a valid projection in
+coupled mode.
 If the first height attempt exceeds the domain, its pre-projection volume
 defect can supply one new geometric estimate. A rejected target contributes
 no root sample, warm seed or receiver credit.
@@ -156,9 +213,10 @@ continuity and conservation checks apply to the new trial.
 ### Initial guesses at successive heights
 
 `MixtureVentedSurfaceOptions::warm_start_height_iterations` defaults to
-`false`. When enabled, the first height of each preview starts cold. After
-a converged inner solution passes conservation, the controller may seed
-the next height with that solution's thermodynamic and velocity guesses.
+`false` and applies to nested solves. When enabled it transfers a converged
+inner solution after conservation checks. Coupled Picard always transfers
+the most recent admissible projection, even before inner convergence.
+The first height of either policy starts from accepted flow fields.
 All ranks agree on admission before changing the initial iterate. An
 incompatible guess leaves the cold initialization intact. A rejected
 projection consumes the seed, so the retry starts cold. Timed previews
@@ -170,7 +228,7 @@ the thermodynamic guess are seeded. The final recovered temperature
 carries its own Kelvin resolution. Source evaluation uses the newly
 transported composition and stocks. Each height constructs a new provider,
 receipt, convergence history, heat comparison and participant trial.
-Every gate and iteration limit applies independently at each height.
+Nested solves have independent corrector budgets per height. Coupled solves share one budget.
 
 On interior faces, let $S$ and $S'$ be the old and new **trial** oriented
 area vectors, $\bar u$ the mean projected velocity of the two adjacent
@@ -184,7 +242,7 @@ subtracted in transport. The pressure equation continues to use absolute
 flux. The top gauge is anchored on every corrector.
 
 For full-height affine motion, the solver also predicts velocity and
-pressure. When the last two converged heights enclose the proposed height,
+pressure. When the last two eligible heights enclose the proposed height,
 linearly interpolate their projected velocities and mechanical pressures.
 Map each face rate to the target geometry before interpolation. Only
 kinematic quantities are retained from the older sample. In particular,
@@ -211,9 +269,9 @@ Partial-height deformation uses that single-height transfer directly.
 These estimates change only the initial iterate. They add no momentum,
 pressure work or source to the physical balance.
 
-The controller discards all guesses on return or failure. A v14 archive
-binds the predictor through the `warm-height-v2` surface signature and
-stores no guess data. The cold policy preserves the original signature.
+The controller discards all guesses on return or failure. Nested warm
+starts bind `warm-height-v2` in v14. Nested cold starts preserve the original
+signature. No policy stores guess data in the archive.
 
 ### Viscous convergence on a composite
 
@@ -254,8 +312,9 @@ uncertainty replaces it only when the solver advances the temperature
 guess and applies the Fourier correction. With sectional EQMOM the
 [final caloric root](low_mach_reacting_flow.md#temperature-resolution-in-the-fourier-comparison)
 supplies that resolution even before the first bubble birth. This
-comparison still has to pass before a viscous-only repeat or a new
-height trial can begin.
+comparison must pass before a viscous-only repeat, a nested height
+update or acceptance. A coupled height change invalidates the comparison
+and starts a fresh sequence on the new frame.
 Each repeat consumes the usual corrector and source evaluation budget.
 Transport, sources, momentum and pressure projection all run again.
 

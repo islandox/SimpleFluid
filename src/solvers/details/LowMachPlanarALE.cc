@@ -114,7 +114,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_ale(double dt, PlanarM
     const std::vector<CellSources>& sources, const ControllerLease* controller)
 {
     require_uniform_advancement(*d->mesh, AdvancementOperation::PreviewPlanar);
-    return preview_planar_impl(dt, motion, target_surface, sources, nullptr, controller);
+    return preview_planar_impl(dt, motion, target_surface, sources, nullptr, controller).value();
 }
 LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_ale_with_sources(double dt, PlanarMotion& motion,
     double target_surface, std::shared_ptr<const SourceStageProvider> provider, const ControllerLease* controller)
@@ -122,7 +122,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_ale_with_sources(doubl
     require_uniform_advancement(*d->mesh, AdvancementOperation::PreviewPlanarWithSources);
     collective_detail::collective_local_validation(*d->mesh, "Planar source provider ownership",
         [&] { check(bool(provider), "Planar source preview requires an immutable provider."); });
-    return preview_planar_impl(dt, motion, target_surface, {}, std::move(provider), controller);
+    return preview_planar_impl(dt, motion, target_surface, {}, std::move(provider), controller).value();
 }
 LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_ale_with_qbmm_sources(double dt, PlanarMotion& motion,
     double target_surface, std::shared_ptr<const SourceStageProvider> provider, const ControllerLease* controller)
@@ -130,9 +130,9 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_ale_with_qbmm_sources(
     require_uniform_advancement(*d->mesh, AdvancementOperation::PreviewPlanarWithQbmmSources);
     collective_detail::collective_local_validation(*d->mesh, "Planar source provider ownership",
         [&] { check(bool(provider), "Planar source preview requires an immutable provider."); });
-    return preview_planar_impl(dt, motion, target_surface, {}, std::move(provider), controller, true);
+    return preview_planar_impl(dt, motion, target_surface, {}, std::move(provider), controller, true).value();
 }
-LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt, PlanarMotion& motion,
+std::optional<LowMachMixtureSolver::Trial> LowMachMixtureSolver::preview_planar_impl(double dt, PlanarMotion& motion,
     double target_surface, const std::vector<CellSources>& sources, std::shared_ptr<const SourceStageProvider> provider,
     const ControllerLease* controller, bool coherent_qbmm, const vented_detail::Boundary* vented,
     vessel_thermal_detail::Transaction* vessel_thermal)
@@ -220,7 +220,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt,
             certificate->time_step = dt;
         });
     auto accepted_frame = capture_planar_motion_frame(motion, force.has_value() || vented);
-    Trial result;
+    std::optional<Trial> result;
     try
     {
         motion.begin_trial_impl(target_surface, dt, accepted_frame.preserve);
@@ -246,7 +246,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt,
         geometry_timer.stop();
         result = preview_impl(dt, sources, std::move(provider), controller, &ale, coherent_qbmm,
             explicit_family ? &geometry : nullptr, eqmom_old_faces, vented, vessel_thermal);
-        result.ale_geometry = certificate;
+        if (result)
+            result->ale_geometry = certificate;
     }
     catch (...)
     {
@@ -258,8 +259,8 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt,
     return result;
 }
 
-LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_vented(double dt, PlanarMotion& motion, double target_surface,
-    std::shared_ptr<const SourceStageProvider> provider, const ControllerLease* controller,
+std::optional<LowMachMixtureSolver::Trial> LowMachMixtureSolver::preview_vented(double dt, PlanarMotion& motion,
+    double target_surface, std::shared_ptr<const SourceStageProvider> provider, const ControllerLease* controller,
     const vented_detail::Boundary& boundary, vessel_thermal_detail::Transaction* vessel_thermal)
 {
     require_uniform_advancement(*d->mesh, AdvancementOperation::PreviewVented);

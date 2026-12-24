@@ -342,6 +342,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
           ":LowMachVentedSurfaceEscape.RetainedPreviewSurvivesRankLocalFailureAfterReceiverPreview"
           ":LowMachVentedSurfaceEscape.RestartBindsEffectiveLinearPoliciesByEquation"
           ":LowMachVentedSurfaceEscape.Warm*"
+          ":LowMachVentedSurfaceEscape.CoupledPicard*"
           ":LowMachVentedSurfaceEscape.CompressibleColumn*"
           ":LowMachVentedSurfaceEscape.FullRingKineticTransportCrossesAxialFacesAndEscapes"
           ":LowMachVentedSurfaceEscape.PortableRestartRetainsSubUlpHeadspaceEscapeCredit"
@@ -570,6 +571,9 @@ add_qbmm_restart_tests(LowMachEqmomV13Fresh testLowMachEqmomPlanarALEAndRestart
 add_qbmm_restart_tests(LowMachIntactV14Fresh testLowMachVentedSurfaceEscape
     LowMachVentedSurfaceEscape.IntactV14RestoresSignedReceiverAndContinuesBitwise SIMPLEFLUID_INTACT
     "low_mach;reacting;eqmom;capillary;free_surface;ale;restart;transaction;empty_rank")
+add_qbmm_restart_tests(LowMachCoupledHeightV14Fresh testLowMachVentedSurfaceEscape
+    LowMachVentedSurfaceEscape.CoupledPicardV14BindsPolicyAndContinuesAcrossTimestepCut SIMPLEFLUID_COUPLED_HEIGHT_V14
+    "low_mach;reacting;free_surface;ale;restart;transaction")
 add_qbmm_restart_tests(LowMachColumnV14Fresh testLowMachVentedSurfaceEscape
     LowMachVentedSurfaceEscape.CompressibleColumnV14ContinuesAcrossTimestepCut SIMPLEFLUID_COLUMN_V14
     "low_mach;reacting;free_surface;ale;restart;transaction")

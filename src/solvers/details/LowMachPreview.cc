@@ -35,9 +35,9 @@ using low_mach_detail::check;
 using low_mach_detail::fractions;
 using low_mach_detail::phase_mass;
 
-LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_impl(double dt, const std::vector<CellSources>& fixed_sources,
-    std::shared_ptr<const SourceStageProvider> provider, const ControllerLease* controller,
-    const FVM::ALEControlVolumeState* ale, bool coherent_qbmm,
+std::optional<LowMachMixtureSolver::Trial> LowMachMixtureSolver::preview_impl(double dt,
+    const std::vector<CellSources>& fixed_sources, std::shared_ptr<const SourceStageProvider> provider,
+    const ControllerLease* controller, const FVM::ALEControlVolumeState* ale, bool coherent_qbmm,
     const qbmm_linear_detail::PlanarTransportGeometry* explicit_geometry,
     std::span<const eqmom_transport_detail::EqmomPlanarFaceGeometry> eqmom_old_faces,
     const vented_detail::Boundary* vented, vessel_thermal_detail::Transaction* vessel_thermal)
@@ -59,7 +59,7 @@ LowMachMixtureSolver::Implementation::LowMachPreview::LowMachPreview(LowMachMixt
 {
 }
 
-auto LowMachMixtureSolver::Implementation::LowMachPreview::run() -> Trial
+auto LowMachMixtureSolver::Implementation::LowMachPreview::run() -> std::optional<Trial>
 {
     std::optional<Mesh::MultiRegion::ExecutionView> geometry;
     if (const auto* composite = std::get_if<Mesh::MultiRegionPtr>(&mesh.variant()))
@@ -70,17 +70,36 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::run() -> Trial
     try
     {
         prepare_accepted_state();
-        for (int iteration = 0; iteration < d->options.maximum_correctors; ++iteration)
-            if (correct(iteration))
+        for (int iteration = 0;; ++iteration)
+        {
+            const auto outcome = correct(iteration);
+            if (outcome == Outcome::Converged)
+            {
+                verify_conservation();
+                return finish_preview();
+            }
+            if (outcome == Outcome::Restage)
+            {
+                // Keep only numerical guesses. No Trial, receiver, turbulence update
+                // or converged vessel receipt can be built from a provisional iterate.
+                collective_detail::collective_local_validation(mesh, "Coupled height iterate",
+                    [&]
+                    {
+                        vented->heights->latest.emplace().capture(mesh, trial, d->u, d->trial_flux,
+                            ale->face_mesh_fluxes(), history.temperature_resolution.take_recovered());
+                    });
                 break;
-        verify_conservation();
-        return finish_preview();
+            }
+        }
     }
     catch (...)
     {
         rollback();
         throw;
     }
+    // Finish rollback before asking the controller to move the mesh.
+    rollback();
+    return std::nullopt;
 }
 
 void LowMachMixtureSolver::Implementation::LowMachPreview::validate_inputs()
@@ -337,7 +356,7 @@ double LowMachMixtureSolver::Implementation::LowMachPreview::trial_volume(LO cel
     return ale ? ale->new_cell_volumes()[cell] : mesh.cell_volume(cell);
 }
 
-bool LowMachMixtureSolver::Implementation::LowMachPreview::correct(int iteration)
+auto LowMachMixtureSolver::Implementation::LowMachPreview::correct(int iteration) -> Outcome
 {
     using height_timing_detail::Timer;
     Timer corrector_timer(&LowMachHeightTiming::corrector_seconds);
@@ -357,6 +376,8 @@ bool LowMachMixtureSolver::Implementation::LowMachPreview::correct(int iteration
     result.family_transport = d->options.qbmm_model.family_transport;
     result.body_acceleration_m_per_s2 = provider ? provider->body_acceleration : std::nullopt;
     result.correctors = iteration + 1;
+    if (vented && vented->coupled)
+        ++vented->coupled->evaluations;
     pressure_debit = {};
 
     {
@@ -407,10 +428,10 @@ bool LowMachMixtureSolver::Implementation::LowMachPreview::correct(int iteration
     const auto projected = project_pressure(momentum, cell_gradient, predictor);
     const double flux_change = update_projected_state(predicted_velocity, previous_flux);
     projection_timer.stop();
-    const bool complete = finish_corrector(current, momentum, projected, previous_flux, flux_change);
+    const auto complete = finish_corrector(current, momentum, projected, previous_flux, flux_change);
     // The source comparison uses capacities belonging to the input guess.
     // Keep those scales together when only the viscous iterate advances.
-    if ((capillary || sectional_thermal) && (complete || !history.held_material_guess))
+    if ((capillary || sectional_thermal) && (complete == Outcome::Converged || !history.held_material_guess))
         for (size_t c = 0; c < nc; ++c)
             new_caloric_scales[c] = std::move(closure.thermal[c].caloric_scales);
     return complete;
@@ -472,7 +493,7 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_preview() -> T
             for (size_t f = 0; f < staged.face_flux.size(); ++f)
                 staged.face_flux[f] = d->trial_flux.local_value(static_cast<LO>(f));
             if (vented && vented->heights)
-                vented->heights->latest.emplace().capture(mesh, trial, d->u, staged.face_flux, ale->face_mesh_fluxes(),
+                vented->heights->latest.emplace().capture(mesh, trial, d->u, d->trial_flux, ale->face_mesh_fluxes(),
                     history.temperature_resolution.take_recovered());
             if (!qbmm_families.empty())
             {
@@ -504,6 +525,8 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_preview() -> T
         vessel_thermal->restore_substep_baseline(mesh);
     }
     result.gross_residual_evaluations = std::move(gross_residual_evaluations);
+    if (vented && vented->coupled)
+        result.correctors = result.source_evaluations = vented->coupled->evaluations;
     staged.statistics = std::move(result);
     staged.transport = std::move(last_transport);
     staged.sources = std::move(sources);
