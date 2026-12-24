@@ -11,6 +11,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <utility>
 #include <vector>
 
 namespace SimpleFluid::Reacting::fourier_thermal_detail
@@ -29,6 +30,8 @@ class SIMPLEFLUID_SOLVERS_LOCAL TemperatureResolution
 
 public:
     [[nodiscard]] const Rows& guess() const noexcept { return d_guess; }
+    void seed_guess(Rows&& rows) noexcept { d_guess = std::move(rows); }
+    [[nodiscard]] Rows take_recovered() noexcept { return std::move(d_recovered); }
 
     /** Called after the source evaluation. Reuse its storage in place
      * when this corrector can only advance to the recovered state.

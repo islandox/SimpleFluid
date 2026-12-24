@@ -251,6 +251,8 @@ struct MixtureVentedSurfaceOptions
      */
     EqmomEscapePolicy eqmom_escape_policy = EqmomEscapePolicy::CapillaryFree;
     bool collect_height_timings = false; ///< Report local stage times and work without adding timing collectives.
+    /** Reuse the last converged inner solution as a nonlinear guess only within this preview. */
+    bool warm_start_height_iterations = false;
 };
 
 /** Kinetics-only local input. Configured slots/laws are immutable; callback returns amounts only. */

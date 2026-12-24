@@ -427,9 +427,9 @@ BubblePoint bubble_point(double mass, double t, double p)
 
 constexpr std::array signed_slip{speed, -.5 * speed};
 
-void seed_intact(Vessel& v)
+void seed_intact(Vessel& v, ThermodynamicBounds gas_bounds = bounds)
 {
-    v.gas = std::make_shared<const MixtureThermodynamics>(v.catalog, bounds, EOSKind::Gas,
+    v.gas = std::make_shared<const MixtureThermodynamics>(v.catalog, gas_bounds, EOSKind::Gas,
         EnthalpyPressureDependence::PressureIndependent,
         [](double t, double p, std::span<const double> x)
         {
@@ -496,6 +496,30 @@ MixtureVentedSurfaceOptions intact_surface(const Vessel& v)
     auto surface = v.surface(true);
     surface.eqmom_escape_policy = EqmomEscapePolicy::IntactBubbles;
     return surface;
+}
+
+TEST_F(LowMachVentedSurfaceEscape, WarmIntactGasUsesTheCarrierPressureDomain)
+{
+    Vessel v({0., 1.}, {0., 1.}, false, {.capillary = true, .scheme = Scheme::KineticEuler});
+    auto gas_bounds = bounds;
+    gas_bounds.minimum_pressure = ambient + .03125;
+    for (const double m : mean_masses)
+        ASSERT_GT(bubble_point(m, initial_temperature, ambient).pressure, gas_bounds.minimum_pressure);
+    seed_intact(v, gas_bounds);
+    v.initialize();
+    auto surface = intact_surface(v);
+    surface.warm_start_height_iterations = true;
+    surface.collect_height_timings = true;
+    Coupler controller(v.flow, v.reacting(surface, .5));
+    const auto trial = controller.preview(dt);
+    check_surface(v, trial);
+    const auto& work = trial.diagnostics().vented_surface->height_timings;
+    ASSERT_GT(work.size(), 1U);
+    EXPECT_TRUE(work.back().warm_started);
+    for (const auto& cell : trial.state().cells)
+        EXPECT_LT(cell.phases[solution].absolute_pressure, gas_bounds.minimum_pressure);
+    check_open_budget(inventory(v, v.flow->state()), inventory(v, trial.state()), trial.diagnostics(),
+        &trial.diagnostics().flow.eqmom_escape.at(vapor).value());
 }
 
 TEST_F(LowMachVentedSurfaceEscape, IntactKineticEscapeCarriesLaplaceVolumeSignedGasEnergyAndImpulse)
@@ -1161,6 +1185,216 @@ TEST_F(LowMachVentedSurfaceEscape, SignedHeatingChangesHeightAtFixedAmbientPress
         }
 }
 
+void check_same(const Flow::State& a, const Flow::State& b, bool revision);
+void check_same_surface(const MixtureVentedSurfaceDiagnostics& a, const MixtureVentedSurfaceDiagnostics& b);
+
+TEST_F(LowMachVentedSurfaceEscape, WarmHeightPreviewsRetainFreshInventoryAndRollback)
+{
+    const Configuration settings{.expansion = 1. / 64., .compressibility = 1. / 128.};
+    for (const double temperature_change : {-.125, .125})
+    {
+        SCOPED_TRACE(temperature_change);
+        Vessel v({0., 1.}, {0., 1.}, false, settings), cold({0., 1.}, {0., 1.}, false, settings);
+        v.initialize();
+        cold.initialize();
+        const auto& comm = *v.mesh->owned_cell_map()->getComm();
+        const bool empty = v.mesh->num_owned_cells() == 0;
+        EXPECT_EQ(total(*v.mesh, int(empty)), comm.getSize() - 1);
+
+        struct SourceVisit
+        {
+            double volume, first_temperature, last_temperature;
+        };
+        std::vector<SourceVisit> warmed, fresh;
+        bool reject = false;
+        bool reject_source = false;
+        int source_failures = 0;
+        int local_rejections = 0;
+        const double heat = settings.density * cp_liquid * temperature_change;
+        const auto controls = [&](const Vessel& fixture, bool warm, std::vector<SourceVisit>& visits)
+        {
+            auto surface = fixture.surface(false);
+            surface.collect_height_timings = true;
+            surface.warm_start_height_iterations = warm;
+            surface.validate_preview = [&, warm](const MixtureVentedSurfaceDiagnostics& candidate)
+            {
+                if (reject && warm && comm.getRank() == comm.getSize() - 1 && !candidate.height_timings.empty() &&
+                    candidate.height_timings.back().warm_started)
+                {
+                    ++local_rejections;
+                    throw std::runtime_error("Reject warmed height candidate on one rank");
+                }
+            };
+            auto options = fixture.reacting(std::move(surface), heat);
+            options.source = [&visits, heat, &reject_source, &source_failures](
+                                 const CoupledReactionContext& context, double)
+            {
+                const double volume = context.reaction.environment.bulkVolume;
+                const double temperature = context.reaction.environment.temperature;
+                if (visits.empty() || volume != visits.back().volume)
+                    visits.push_back({volume, temperature, temperature});
+                else
+                    visits.back().last_temperature = temperature;
+                if (reject_source && visits.size() == 2)
+                {
+                    ++source_failures;
+                    throw std::runtime_error("Reject the first source evaluation on the second height");
+                }
+                ReactionSourceInput output;
+                output.heat.integratedEnergy = heat;
+                return output;
+            };
+            return options;
+        };
+
+        Coupler tested(v.flow, controls(v, true, warmed));
+        Coupler reference(cold.flow, controls(cold, false, fresh));
+        const auto old_flow = v.flow->state();
+        const auto old_surface = *tested.diagnostics().vented_surface;
+        const auto old_volumes = cell_volumes(*v.mesh);
+        const auto old_flux = accepted_flux(*v.flow);
+        const auto old_epoch = v.mesh->geometry_epoch();
+        const auto before = inventory(v, old_flow);
+        const auto unchanged = [&]
+        {
+            check_same(v.flow->state(), old_flow, true);
+            check_same_surface(*tested.diagnostics().vented_surface, old_surface);
+            EXPECT_EQ(cell_volumes(*v.mesh), old_volumes);
+            EXPECT_EQ(accepted_flux(*v.flow), old_flux);
+            EXPECT_EQ(v.mesh->geometry_epoch(), old_epoch);
+        };
+
+        const auto check_source_visits = [&](const Coupler::Trial& trial, bool warm, const auto& visits)
+        {
+            const auto& surface = trial.diagnostics().vented_surface.value();
+            const auto& timings = surface.height_timings;
+            EXPECT_EQ(timings.size(), static_cast<std::size_t>(surface.height_iterations));
+            ASSERT_GT(timings.size(), 1U);
+            if (empty)
+                EXPECT_TRUE(visits.empty());
+            else
+                ASSERT_EQ(visits.size(), timings.size());
+            for (std::size_t i = 0; i < timings.size(); ++i)
+            {
+                const bool seeded = warm && i != 0;
+                EXPECT_EQ(timings[i].warm_started, seeded);
+                EXPECT_GE(timings[i].source_evaluations, 2);
+                if (empty)
+                    continue;
+                const auto& source = visits[i];
+                near(source.volume, v.area * timings[i].elevation, v.area * v.height, 2e-12);
+                if (seeded)
+                {
+                    near(source.first_temperature, visits[i - 1].last_temperature, initial_temperature);
+                    EXPECT_GT((source.first_temperature - initial_temperature) / temperature_change, .5);
+                }
+                else
+                    EXPECT_DOUBLE_EQ(source.first_temperature, old_flow.cells.front().phases[solution].temperature);
+            }
+        };
+
+        const auto retained = tested.preview(dt);
+        const auto fresh_trial = reference.preview(dt);
+        check_source_visits(retained, true, warmed);
+        check_source_visits(fresh_trial, false, fresh);
+        check_surface(v, retained);
+        check_surface(cold, fresh_trial);
+        const auto& surface = retained.diagnostics().vented_surface.value();
+        const auto& snapshot = retained.transport_snapshot();
+        const double displacement = settings.expansion * temperature_change;
+        near(surface.geometry_elevation, v.height + displacement, v.height, 5e-10);
+        near(surface.geometry_elevation, fresh_trial.diagnostics().vented_surface->geometry_elevation, v.height, 5e-10);
+        near(retained.diagnostics().flow.pressure_work, -ambient * v.area * displacement, ambient * v.area);
+        EXPECT_EQ(receiver_amount(surface.surface), 0.);
+        EXPECT_EQ(snapshot.old_control_volumes, old_volumes);
+        for (std::size_t c = 0; c < snapshot.cells.size(); ++c)
+        {
+            const auto& transported = snapshot.cells[c].phases[solution];
+            const auto& old = old_flow.cells[c].phases[solution];
+            EXPECT_EQ(transported.moles, old.moles);
+            EXPECT_DOUBLE_EQ(transported.internal_energy, old.internal_energy);
+            const auto& after = retained.state().cells[c].phases[solution];
+            const auto& fresh_after = fresh_trial.state().cells[c].phases[solution];
+            near(after.temperature, initial_temperature + temperature_change, initial_temperature);
+            near(after.temperature, fresh_after.temperature, initial_temperature);
+            near(after.internal_energy, fresh_after.internal_energy, settings.density * cp_liquid);
+            near(after.absolute_pressure, ambient, ambient);
+        }
+        double local_swept = 0.;
+        for (const auto face : v.flow->volume_flux().owned_face_ids())
+        {
+            const auto& flux = retained.owned_phase_transport()[v.flow->volume_flux().owned_row(face)];
+            EXPECT_DOUBLE_EQ(flux.carrier_volume_flux, flux.mesh_volume_flux);
+            EXPECT_TRUE(std::ranges::all_of(flux.relative_phase_volume_flux, [](double q) { return q == 0.; }));
+            if (!is_cap(*v.mesh, face))
+                EXPECT_DOUBLE_EQ(flux.mesh_volume_flux, 0.);
+            local_swept += dt * flux.mesh_volume_flux;
+        }
+        const double swept_volume = total(*v.mesh, local_swept);
+        const double cell_volume_change = total(
+            *v.mesh, std::accumulate(snapshot.new_control_volumes.begin(), snapshot.new_control_volumes.end(), 0.) -
+                         std::accumulate(old_volumes.begin(), old_volumes.end(), 0.));
+        near(swept_volume, cell_volume_change, v.area * v.height, 2e-12);
+        EXPECT_GT(swept_volume * temperature_change, 0.);
+        check_open_budget(before, inventory(v, retained.state()), retained.diagnostics());
+        unchanged();
+
+        warmed.clear();
+        const auto repeated = tested.preview(dt);
+        check_source_visits(repeated, true, warmed);
+        check_same(repeated.state(), retained.state(), false);
+        unchanged();
+
+        warmed.clear();
+        reject_source = true;
+        EXPECT_THROW((void) tested.preview(dt), std::exception);
+        reject_source = false;
+        EXPECT_EQ(total(*v.mesh, source_failures), 1);
+        unchanged();
+
+        warmed.clear();
+        reject = true;
+        EXPECT_THROW((void) tested.preview(dt), std::exception);
+        EXPECT_EQ(total(*v.mesh, local_rejections), 1);
+        unchanged();
+        tested.commit(retained);
+        check_same(v.flow->state(), retained.state(), false);
+        check_same_surface(*tested.diagnostics().vented_surface, surface);
+        EXPECT_EQ(cell_volumes(*v.mesh), snapshot.new_control_volumes);
+    }
+}
+
+TEST_F(LowMachVentedSurfaceEscape, WarmHeightPolicyAgreesAcrossRanksAndBindsRestart)
+{
+    Vessel v({0., 1.}, {0., 1.}, false), other({0., 1.}, {0., 1.}, false);
+    for (auto* fixture : {&v, &other})
+    {
+        fixture->options.qbmm_eos_law_identities = {
+            ThermalLawIdentity{"warm height test liquid", 1, fixture->catalog->fingerprint()}, std::nullopt};
+        fixture->initialize();
+    }
+    const auto& comm = *v.mesh->owned_cell_map()->getComm();
+    if (comm.getSize() > 1)
+    {
+        auto disagree = v.surface(false);
+        disagree.warm_start_height_iterations = comm.getRank() == comm.getSize() - 1;
+        EXPECT_THROW((void) Coupler(v.flow, v.reacting(std::move(disagree))), std::invalid_argument);
+    }
+    auto warm_options = v.surface(false);
+    warm_options.warm_start_height_iterations = true;
+    Coupler warm(v.flow, v.reacting(std::move(warm_options)));
+    Coupler cold(other.flow, other.reacting(other.surface(false)));
+    const auto warm_image = warm.serialize_coupled_restart();
+    const auto cold_image = cold.serialize_coupled_restart();
+    EXPECT_THROW(warm.restore_coupled_restart(cold_image), std::exception);
+    EXPECT_THROW(cold.restore_coupled_restart(warm_image), std::exception);
+    EXPECT_EQ(warm.serialize_coupled_restart(), warm_image);
+    EXPECT_EQ(cold.serialize_coupled_restart(), cold_image);
+    EXPECT_NO_THROW(cold.restore_coupled_restart(cold_image));
+    EXPECT_EQ(coupled_restart_test::canonical_v14_body(cold.serialize_coupled_restart()),
+        coupled_restart_test::canonical_v14_body(cold_image));
+}
+
 TEST_F(LowMachVentedSurfaceEscape, StratifiedHydrostaticColumnRetainsTheTopDatum)
 {
     for (const bool viscous : {false, true})
@@ -1429,20 +1663,34 @@ TEST_F(LowMachVentedSurfaceEscape, FullRingKineticTransportCrossesAxialFacesAndE
     EXPECT_EQ(receiver.physical_momentum, escaped.physical_momentum);
 }
 
-TEST_F(LowMachVentedSurfaceEscape, ActiveBirthAndFilmWithEscapeAndStressFreeViscousCap)
+void check_active_birth_and_film(bool warm)
 {
     constexpr double rate = .0625, film_coefficient = .5, equilibrium = .125;
     constexpr double extent = .0078125;
     constexpr std::array chemistry{
         std::array{2 * extent, -extent}, std::array{0., 0.}, std::array{extent, -3 * extent}};
     const Configuration config{.slip = speed, .walls = true, .reacting_vapor = true, .scheme = Scheme::KineticEuler};
+    const auto initialize = [warm](Vessel& vessel)
+    {
+        if (warm)
+        {
+            auto advective = vessel.options.linear;
+            advective.backend = LinearSolverBackend::BiCGStab;
+            advective.preconditioner = LinearPreconditioner::ILU0;
+            vessel.options.momentum_linear = advective;
+            vessel.options.carrier_transport_linear = advective;
+        }
+        vessel.initialize();
+    };
     Vessel v({0., 1., 2.}, {0., 1.}, false, config);
-    v.initialize();
+    initialize(v);
     const auto& comm = *v.mesh->owned_cell_map()->getComm();
     const auto layer = [](const Flow::Mesh& mesh, size_t cell)
     { return mesh.cell_centroid(static_cast<LO>(cell)).z < 1. ? 0u : 1u; };
     const auto options = [&](const Vessel& test_vessel, MixtureVentedSurfaceOptions surface)
     {
+        surface.collect_height_timings = warm;
+        surface.warm_start_height_iterations = warm;
         auto controls = reacting_vapor_controls(test_vessel, std::move(surface));
         controls.source_identity = "opposed layerwise vapor production and consumption";
         controls.source = [mesh = test_vessel.mesh, layer, chemistry](const CoupledReactionContext& context, double)
@@ -1507,6 +1755,14 @@ TEST_F(LowMachVentedSurfaceEscape, ActiveBirthAndFilmWithEscapeAndStressFreeVisc
         const auto before = inventory(v, v.flow->state());
         const auto trial = coupler.preview(dt);
         check_surface(v, trial);
+        if (warm)
+        {
+            const auto& work = trial.diagnostics().vented_surface->height_timings;
+            ASSERT_GT(work.size(), 1U);
+            EXPECT_FALSE(work.front().warm_started);
+            EXPECT_TRUE(work.back().warm_started);
+            EXPECT_GE(work.back().correctors, 2);
+        }
         const auto& escaped = *trial.diagnostics().flow.eqmom_escape.at(vapor);
         EXPECT_GT(escaped.mass_kg, 0.);
         const auto after = inventory(v, trial.state());
@@ -1596,7 +1852,7 @@ TEST_F(LowMachVentedSurfaceEscape, ActiveBirthAndFilmWithEscapeAndStressFreeVisc
     }
 
     Vessel resumed({0., 1., 2.}, {0., 1.}, false, config);
-    resumed.initialize();
+    initialize(resumed);
     auto resumed_surface = resumed.surface(true);
     resumed_surface.validate_preview = validate;
     Coupler fresh(resumed.flow, options(resumed, std::move(resumed_surface)));
@@ -1608,6 +1864,16 @@ TEST_F(LowMachVentedSurfaceEscape, ActiveBirthAndFilmWithEscapeAndStressFreeVisc
     (void) fresh.advance(dt);
     EXPECT_EQ(coupled_restart_test::canonical_v14_body(fresh.serialize_coupled_restart()),
         coupled_restart_test::canonical_v14_body(coupler.serialize_coupled_restart()));
+}
+
+TEST_F(LowMachVentedSurfaceEscape, ActiveBirthAndFilmWithEscapeAndStressFreeViscousCap)
+{
+    check_active_birth_and_film(false);
+}
+
+TEST_F(LowMachVentedSurfaceEscape, WarmSplitSolvesRetainActiveBirthFilmAndEscape)
+{
+    check_active_birth_and_film(true);
 }
 
 void check_same(const Flow::State& a, const Flow::State& b, bool revision = true)

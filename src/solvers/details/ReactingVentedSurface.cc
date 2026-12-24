@@ -281,6 +281,8 @@ std::string ReactingVentedSurface::signature(const MixtureVentedSurfaceOptions& 
     // Keep the original identity for capillary-free v14 images.
     if (options.eqmom_escape_policy != EqmomEscapePolicy::CapillaryFree)
         out << ":eqmom-outlet-v1:" << static_cast<unsigned>(options.eqmom_escape_policy);
+    if (options.warm_start_height_iterations)
+        out << ":warm-height-v1";
     return out.str();
 }
 

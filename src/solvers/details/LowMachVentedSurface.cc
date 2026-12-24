@@ -4,15 +4,17 @@
 #include "solvers/details/LowMachVentedSurface.hh"
 
 #include "equations/CollectiveValidation.hh"
+#include "solvers/details/LowMachEqmomNativeThermal.hh"
 #include "solvers/details/LowMachEqmomState.hh"
 #include "utils/CompensatedSum.hh"
-#include "utils/details/Binary64Arithmetic.hh"
 #include "utils/Require.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 
 #include <algorithm>
 #include <cmath>
 #include <limits>
 #include <stdexcept>
+#include <utility>
 
 namespace SimpleFluid::Reacting::vented_detail
 {
@@ -23,6 +25,73 @@ using collective_detail::collective_local_validation;
 using collective_detail::require_uniform_value;
 
 } // namespace
+
+void HeightSeed::capture(const Mesh& mesh, const Flow::State& trial, const Flow::Traits::vector_cell_type& velocity,
+    std::span<const double> flux, std::span<const double> sweep, std::vector<std::vector<double>>&& recovered)
+{
+    pressure = trial.thermodynamic_pressure;
+    cells = trial.cells;
+    resolution = std::move(recovered);
+    faces.resize(mesh.num_owned_faces());
+    for (size_t f = 0; f < faces.size(); ++f)
+    {
+        const auto face = static_cast<LO>(f);
+        if (mesh.is_geometry_exterior_face(face))
+            continue;
+        const auto owner = mesh.owner_cell(face);
+        const auto neighbor = mesh.opposite_or_periodic_neighbor_cell(face, owner);
+        // The pressure projection synchronized both adjacent velocities on the live trial geometry.
+        faces[f] = {mesh.face_area_vector(face), (velocity.local_value(owner) + velocity.local_value(neighbor)) * .5,
+            flux[f], sweep[f]};
+    }
+}
+
+bool HeightSeed::prepare(
+    const Mesh& mesh, const Flow::Options& options, const Flow::State& accepted, std::span<const double> sweep)
+{
+    if (cells.size() != accepted.cells.size() || faces.size() != mesh.num_owned_faces() ||
+        sweep.size() < faces.size() || (!resolution.empty() && resolution.size() != cells.size()) ||
+        !(pressure >= options.minimum_pressure && pressure <= options.maximum_pressure))
+        return false;
+    for (size_t c = 0; c < cells.size(); ++c)
+    {
+        const auto& cell = cells[c];
+        const auto absolute = pressure + cell.mechanical_pressure;
+        if (!std::isfinite(absolute) || !std::isfinite(cell.velocity.x) || !std::isfinite(cell.velocity.y) ||
+            !std::isfinite(cell.velocity.z) || cell.phases.size() != accepted.cells[c].phases.size())
+            return false;
+        if (!resolution.empty() &&
+            (resolution[c].size() != cell.phases.size() ||
+                !std::ranges::all_of(resolution[c], [](double r) { return std::isfinite(r) && r >= 0.; })))
+            return false;
+        for (size_t a = 0; a < cell.phases.size(); ++a)
+        {
+            const auto& phase = cell.phases[a];
+            if (phase.thermodynamics != accepted.cells[c].phases[a].thermodynamics)
+                return false;
+            if (phase.temperature == 0.)
+                continue; // A phase arriving during the new transport receives its ordinary thermal guess.
+            const auto bounds = eqmom_native_detail::pressure_temperature_bounds(options, phase, a);
+            if (!(phase.temperature >= bounds.minimum_temperature && phase.temperature <= bounds.maximum_temperature &&
+                    absolute >= bounds.minimum_pressure && absolute <= bounds.maximum_pressure))
+                return false;
+        }
+    }
+    for (size_t f = 0; f < faces.size(); ++f)
+    {
+        const auto face = static_cast<LO>(f);
+        if (mesh.is_geometry_exterior_face(face))
+            continue;
+        // Preserve relative co-motion while the cap speed changes. Sloped faces rotate under
+        // axial stretch, so the transverse velocity also sees a change in oriented area.
+        // The transferred iterate is absolute. Transport subtracts this trial's sweep once.
+        auto& prior = faces[f];
+        prior.flux = prior.projected_flux(mesh.face_area_vector(face), sweep[f]);
+        if (!std::isfinite(prior.flux))
+            return false;
+    }
+    return true;
+}
 
 void validate_boundary(const Mesh& mesh, const Flow::Options& options, const Boundary& boundary, size_t axis,
     std::optional<Flow::Vector> acceleration)

@@ -8,6 +8,7 @@
 #include "solvers/LowMachQbmmCelata2007Slip.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "solvers/details/LowMachEqmomNativeSources.hh"
+#include "solvers/details/LowMachVentedSurface.hh"
 #include "solvers/unitTests/CoupledRestartTestSupport.hh"
 #include "solvers/unitTests/EqmomNodeTestSupport.hh"
 #include "solvers/unitTests/PrescribedFluxParticipant.hh"
@@ -766,7 +767,7 @@ struct VentedGas
 
     explicit VentedGas(const CompositeVessel& grid, bool film, int evaluation_cap = 0,
         SP<ThermalStepParticipant<Flow::Pack>> wall = {}, std::function<double(size_t)> heat = {},
-        IntactFilm* intact = nullptr, bool collect_timings = false)
+        IntactFilm* intact = nullptr, bool collect_timings = false, bool warm = false)
     {
         auto options = controls();
         catalog = std::make_shared<const SpeciesCatalog>(
@@ -900,6 +901,7 @@ struct VentedGas
         auto cap = grid.surface();
         cap.escape_eqmom = true;
         cap.collect_height_timings = collect_timings;
+        cap.warm_start_height_iterations = warm;
         if (intact)
             cap.eqmom_escape_policy = EqmomEscapePolicy::IntactBubbles;
         cap.validate_preview = [this, rank = Tpetra::getDefaultComm()->getRank()](const auto&)
@@ -968,7 +970,7 @@ struct VentedGas
     VentedGas& operator=(const VentedGas&) = delete;
 };
 
-void check_heated_cap(bool split_momentum, bool split_transport)
+void check_heated_cap(bool split_momentum, bool split_transport, bool warm = false)
 {
     // Reduce the first heated step to a mitered annulus with empty
     // dispersed stock and no chemistry. Radial heating keeps the azimuthal
@@ -1101,6 +1103,7 @@ void check_heated_cap(bool split_momentum, bool split_transport)
     surface.coupling.maximum_absolute_pressure = flow_options.maximum_pressure;
     surface.maximum_height_iterations = 30;
     surface.collect_height_timings = true;
+    surface.warm_start_height_iterations = warm;
     surface.level_relative_tolerance = 0.;
     surface.escape_eqmom = true;
     reacting.vented_surface = std::make_shared<const MixtureVentedSurfaceOptions>(std::move(surface));
@@ -1147,7 +1150,7 @@ void check_heated_cap(bool split_momentum, bool split_transport)
     EXPECT_GE(timings.back().carrier.preconditioner_builds, accepted.transport_multi_rhs.preconditioner_builds);
     for (const auto& work : timings)
     {
-        EXPECT_FALSE(work.warm_started);
+        EXPECT_EQ(work.warm_started, warm && &work != &timings.front());
         EXPECT_GE(work.correctors, 2);
         EXPECT_EQ(work.source_evaluations, work.correctors);
         EXPECT_GT(work.geometry_seconds, 0.);
@@ -1225,6 +1228,27 @@ TEST_F(LowMachAnnularComposite, HeatedCapWithIndependentMomentumSolver)
 TEST_F(LowMachAnnularComposite, HeatedCapWithIndependentCarrierSolver)
 {
     check_heated_cap(false, true);
+}
+
+TEST_F(LowMachAnnularComposite, WarmProjectedFluxRetainsTheIntegratedPressureCorrection)
+{
+    // Axial stretching doubles the horizontal area component of this tilted face. A uniform
+    // axial velocity still has the same normal volume rate. All values are exact dyadics.
+    const Vector next{2., 0., 2.};
+    const vented_detail::HeightSeed::Face axial{{1., 0., 2.}, {0., 0., 2.}, 4.125};
+    EXPECT_EQ(axial.projected_flux(next, 0.), 4.125);
+    const vented_detail::HeightSeed::Face oblique{{1., 0., 2.}, {-3., 0., 2.}, 1.125};
+    EXPECT_EQ(oblique.projected_flux(next, 0.), -1.875);
+    EXPECT_EQ(oblique.projected_flux(oblique.area, 0.), oblique.flux);
+    const vented_detail::HeightSeed::Face moving{{1., 0., 2.}, {0., 0., .25}, .5, .5};
+    EXPECT_EQ(moving.projected_flux(next, -.125), -.125);
+    const vented_detail::HeightSeed::Face through{{1., 0., 2.}, {1., 0., 0.}, .625, .5};
+    EXPECT_EQ(through.projected_flux(next, -.125), 1.);
+}
+
+TEST_F(LowMachAnnularComposite, WarmHeatedCapKeepsTheFourierAndPressureGates)
+{
+    check_heated_cap(true, true, true);
 }
 
 struct SplitColumn : CompositeVessel
@@ -1510,6 +1534,35 @@ void check_overlap_film(bool corners)
     EXPECT_EQ(grid.mesh->geometry_epoch(), epoch);
     EXPECT_GT(trial.diagnostics().flow.maximum_fourier_gross_comparison_uncertainty_j.value_or(0.), 0.);
     verify_overlap_film(grid, gas, trial, corners, false);
+}
+
+TEST_F(LowMachAnnularComposite, WarmIntactFilmAndEscapeKeepOnlyTheConvergedReceiver)
+{
+    const SplitColumn grid;
+    IntactFilm probe;
+    VentedGas gas(grid, true, 0, {}, {}, &probe, true, true);
+    const auto trial = gas.controller->preview(film_dt);
+    const auto& timings = trial.diagnostics().vented_surface->height_timings;
+    ASSERT_GT(timings.size(), 1U);
+    EXPECT_FALSE(timings.front().warm_started);
+    EXPECT_TRUE(timings.back().warm_started);
+    EXPECT_GE(timings.back().source_evaluations, 2);
+    const auto epoch = grid.mesh->geometry_epoch();
+    gas.reject = true;
+    EXPECT_THROW((void) gas.controller->preview(film_dt), std::exception);
+    gas.reject = false;
+    EXPECT_EQ(grid.mesh->geometry_epoch(), epoch);
+    EXPECT_EQ(gas.controller->diagnostics().vented_surface->receiver.at(1)->mass_kg, 0.);
+    verify_overlap_film(grid, gas, trial, false, true);
+    const auto archive = gas.controller->serialize_coupled_restart();
+    const auto continuous = gas.controller->advance(film_dt);
+    const auto reference = coupled_restart_test::canonical_v14_body(gas.controller->serialize_coupled_restart());
+    gas.controller->restore_coupled_restart(archive);
+    EXPECT_TRUE(gas.controller->diagnostics().vented_surface->height_timings.empty());
+    const auto replay = gas.controller->advance(film_dt);
+    EXPECT_FALSE(replay.vented_surface->height_timings.front().warm_started);
+    EXPECT_EQ(continuous.vented_surface->height_iterations, replay.vented_surface->height_iterations);
+    EXPECT_EQ(coupled_restart_test::canonical_v14_body(gas.controller->serialize_coupled_restart()), reference);
 }
 
 TEST_F(LowMachAnnularComposite, IntactFilmAndEscapeMatchOffAcrossTiledMovingInterface)

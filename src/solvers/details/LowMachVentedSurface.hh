@@ -7,6 +7,8 @@
 #include "utils/CompensatedSum.hh"
 #include <algorithm>
 #include <cmath>
+#include <optional>
+#include <vector>
 
 namespace SimpleFluid::Reacting::vented_detail
 {
@@ -15,12 +17,42 @@ using Mesh = Flow::Mesh;
 using LO = Flow::Pack::local_ordinal_type;
 using ScalarField = Flow::Traits::scalar_cell_type;
 
+/** A nonlinear initial guess, never a transport baseline. All faces are owner-oriented. */
+struct SIMPLEFLUID_SOLVERS_LOCAL HeightSeed
+{
+    struct Face
+    {
+        Flow::Vector area{}, velocity{};
+        double flux = 0., sweep = 0.;
+
+        [[nodiscard]] double projected_flux(Flow::Vector next_area, double next_sweep) const
+        {
+            detail::CompensatedSum<double> rate;
+            rate += flux;
+            rate += -sweep;
+            rate += next_sweep;
+            rate += velocity.dot(next_area - area);
+            return rate.value();
+        }
+    };
+    double pressure = 0.;
+    std::vector<Flow::CellState> cells;
+    std::vector<std::vector<double>> resolution;
+    std::vector<Face> faces;
+
+    void capture(const Mesh& mesh, const Flow::State& trial, const Flow::Traits::vector_cell_type& velocity,
+        std::span<const double> flux, std::span<const double> sweep, std::vector<std::vector<double>>&& recovered);
+    [[nodiscard]] bool prepare(
+        const Mesh& mesh, const Flow::Options& options, const Flow::State& accepted, std::span<const double> sweep);
+};
+
 struct SIMPLEFLUID_SOLVERS_LOCAL Boundary
 {
     double ambient_pressure;
     std::span<const unsigned char> cap_faces; ///< Native local-face order, including overlap.
     bool escape_eqmom = false;
     EqmomEscapePolicy escape_policy = EqmomEscapePolicy::CapillaryFree;
+    std::optional<HeightSeed>* height_seed = nullptr; ///< Borrowed from this controller preview only.
 
     [[nodiscard]] bool cap(LO face) const { return cap_faces[static_cast<size_t>(face)] != 0; }
 };

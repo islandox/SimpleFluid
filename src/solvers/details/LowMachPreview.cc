@@ -246,6 +246,31 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_stat
     d->trial_flux.sync_ghosts();
 
     prepare_accepted_caloric_state();
+    if (vented && vented->height_seed && vented->height_seed->has_value())
+    {
+        auto& prior = **vented->height_seed;
+        int local = 0, compatible = 0;
+        collective_detail::collective_local_validation(mesh, "Vented height initial guess",
+            [&] { local = prior.prepare(mesh, d->options, accepted, ale->face_mesh_fluxes()); });
+        Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MIN, 1, &local, &compatible);
+        if (compatible)
+        {
+            auto& guess = history.thermodynamic_guess;
+            guess.cells = std::move(prior.cells);
+            guess.thermodynamic_pressure = prior.pressure;
+            history.temperature_resolution.seed_guess(std::move(prior.resolution));
+            // Only the nonlinear iterate changes. Old density, velocity, EOS volumes and inventories
+            // are frozen above. Transport still starts with trial = accepted on every corrector.
+            d->publish_fields(guess, false, ale->new_cell_volumes());
+            for (size_t f = 0; f < prior.faces.size(); ++f)
+                if (!mesh.is_geometry_exterior_face(static_cast<LO>(f)))
+                    d->trial_flux.set_owned_value(static_cast<LO>(f), prior.faces[f].flux);
+            // transport_material overwrites exterior faces from this sweep and synchronizes every rank.
+            if (auto* timing = height_timing_detail::current)
+                timing->warm_started = true;
+        }
+        vented->height_seed->reset();
+    }
     if (vessel_thermal)
     {
         vessel_thermal->begin_flow_preview(mesh, d->options, accepted);
@@ -448,6 +473,9 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_preview() -> T
             staged.face_flux.resize(mesh.num_owned_faces());
             for (size_t f = 0; f < staged.face_flux.size(); ++f)
                 staged.face_flux[f] = d->trial_flux.local_value(static_cast<LO>(f));
+            if (vented && vented->height_seed)
+                vented->height_seed->emplace().capture(mesh, trial, d->u, staged.face_flux, ale->face_mesh_fluxes(),
+                    history.temperature_resolution.take_recovered());
             if (!qbmm_families.empty())
             {
                 qbmm_detail::validate_stamps(d->options, trial);

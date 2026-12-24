@@ -322,6 +322,7 @@ struct CoupledSetupConfig
     std::uint64_t caloric_domain_revision = 0;
     bool beta_reduction_seed = false;
     std::optional<eqmom_restart_test::Chain> restart_chain;
+    bool warm_heights = false;
 };
 
 constexpr auto beta_reduction_seed_moments()
@@ -551,6 +552,8 @@ struct CoupledSystem
         vent->coupling.minimum_absolute_pressure = 2.0;
         vent->coupling.maximum_absolute_pressure = 32.0;
         vent->escape_eqmom = cfg.escape_eqmom;
+        vent->warm_start_height_iterations = cfg.warm_heights;
+        vent->collect_height_timings = cfg.warm_heights;
         ro.vented_surface = std::move(vent);
 
         if (cfg.enable_source)
@@ -793,6 +796,28 @@ protected:
             ASSERT_EQ(world_ranks(), std::stoi(expected_v14));
     }
 };
+
+TEST_F(LowMachMultiphysicsQualificationTest, WarmHeightsCommitVesselHeatAndTurbulenceOnlyOnce)
+{
+    auto sys = CoupledSystem::create(make_vessel_mesh(), {.warm_heights = true});
+    const auto before = measure_ledger(sys);
+    const auto baseline = sys.coupler->serialize_coupled_restart();
+    const auto initial_heat = sys.participant->committed_outward_energy();
+    const auto trial = sys.coupler->preview(kDt);
+    const auto& work = trial.diagnostics().vented_surface->height_timings;
+    ASSERT_GT(work.size(), 1U);
+    EXPECT_FALSE(work.front().warm_started);
+    EXPECT_TRUE(work.back().warm_started);
+    EXPECT_GT(work.back().fourier_correction_seconds, 0.);
+    EXPECT_EQ(sys.participant->commits(), 0);
+    EXPECT_EQ(sys.coupler->serialize_coupled_restart(), baseline);
+    sys.coupler->commit(trial);
+    const auto& accepted = sys.coupler->diagnostics();
+    EXPECT_EQ(sys.participant->commits(), 1);
+    EXPECT_GT(accepted.flow.turbulence->integrated_turbulent_fourier_exchange_j, 0.);
+    EXPECT_EQ(accepted.flow.turbulence->wall_distance_epoch, accepted.flow.turbulence->geometry_epoch);
+    verify_step_closures(sys, before, measure_ledger(sys), accepted, initial_heat);
+}
 
 TEST_F(LowMachMultiphysicsQualificationTest, TurbulentVentedHeatedSectionalEqmomOracle)
 {

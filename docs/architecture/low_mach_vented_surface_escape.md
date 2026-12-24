@@ -111,6 +111,40 @@ In vented mode:
         - Local EOS occupancy and physical continuity residuals ($\le$ solver tolerances).
      5. If not converged, discard tentative candidate ledgers, restage from the **accepted** geometry frame, and update $h^{(k+1)}$ via safeguarded secant / bracketed root-finding (respecting `PlanarALEMeshMotionOptions` min/max elevation bounds and maximum height iterations).
 
+### Initial guesses at successive heights
+
+`MixtureVentedSurfaceOptions::warm_start_height_iterations` defaults to
+`false`. When enabled, the first height of each preview starts cold. After
+a converged inner solution passes conservation, the controller may seed
+the next height with that solution's thermodynamic and velocity guesses.
+All ranks agree on admission before changing the initial iterate. An
+incompatible guess leaves the cold initialization intact. A subsequent
+solver failure follows normal rejection and rollback. Timed previews
+report the decision in `warm_started`.
+
+The old density and velocity, species, moments, internal energy and work
+volumes come from the original accepted state. Only the working fields and
+the thermodynamic guess are seeded. The final recovered temperature
+carries its own Kelvin resolution. Source evaluation uses the newly
+transported composition and stocks. Each height constructs a new provider,
+receipt, convergence history, heat comparison and participant trial.
+Every gate and iteration limit applies independently at each height.
+
+On interior faces, let $S$ and $S'$ be the old and new **trial** oriented
+area vectors, $\bar u$ the mean projected velocity of the two adjacent
+cells, $w,w'$ the corresponding certified swept rates, and $\phi$ the
+previous projected absolute rate. Use
+$\phi'=w'+(\phi-w)+\bar u\cdot(S'-S)$ as the starting absolute rate.
+This preserves relative co-motion under uniform axial expansion and
+retains the integrated pressure correction when a sloping face rotates.
+The new geometry supplies all exterior sweep rates and the mesh flux
+subtracted in transport. The pressure equation continues to use absolute
+flux. The top gauge is anchored on every corrector.
+
+The controller discards the guess on return or failure. A v14 archive
+binds the warm-start policy in the surface signature and stores no guess
+data. The cold policy preserves the original signature.
+
 ### Viscous convergence on a composite
 
 A small change in the projected flux can still alter the last digits of
@@ -162,7 +196,8 @@ The gross trace records each actual evaluation. A failed
 material check resumes normal coupled updates. A height that first passes
 the absolute occupancy, volume or physical continuity limits during a
 repeat requires a fresh coupled update before it may be accepted. Each
-new elevation starts from the original accepted state.
+new elevation starts from the original accepted inventory, with optional
+[initial guesses](#initial-guesses-at-successive-heights) for the nonlinear iteration.
 
 ## 4. Top-Surface Bubble Escape and Conservation Ledgers
 

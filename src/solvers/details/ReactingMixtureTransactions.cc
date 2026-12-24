@@ -146,8 +146,10 @@ Solver::Trial ReactingMixtureCoupler::Implementation::run_flow_preview(double dt
     if (vented_surface)
     {
         const auto& controls = *options.vented_surface;
-        const vented_detail::Boundary boundary{
-            controls.ambient_pressure, vented_surface->cap_faces(), controls.escape_eqmom, controls.eqmom_escape_policy};
+        std::optional<vented_detail::HeightSeed> seed;
+        const vented_detail::Boundary boundary{controls.ambient_pressure, vented_surface->cap_faces(),
+            controls.escape_eqmom, controls.eqmom_escape_policy,
+            controls.warm_start_height_iterations ? &seed : nullptr};
         std::function<Solver::Trial(double)> stage_flow;
         collective_detail::collective_local_validation(mesh, "Prepare vented flow preview callback",
             [&]

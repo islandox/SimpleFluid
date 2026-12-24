@@ -290,6 +290,14 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       PROPERTIES LABELS "low_mach\;reacting\;ale\;multi_region\;conservation\;transaction"
         TIMEOUT 60 ENVIRONMENT "SIMPLEFLUID_ANNULAR_ALE_RANKS=1")
     foreach(ranks IN ITEMS 2 4)
+      set(warm_height "LowMachAnnularComposite.Warm*")
+      set(test "LowMachWarmHeight_${ranks}procs")
+      simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
+        ARGS "--gtest_filter=${warm_height}"
+        LABELS "mpi;low_mach;reacting;ale;multi_region;eqmom;conservation;transaction;empty_rank" TIMEOUT 180)
+      if(TEST "${test}")
+        set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_ANNULAR_ALE_RANKS=${ranks};OMP_NUM_THREADS=1")
+      endif()
       set(linear_policies "LowMachAnnularComposite.HeatedCapWith*")
       set(test "LowMachLinearPolicies_${ranks}procs")
       simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
@@ -300,7 +308,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       endif()
       set(test "LowMachAnnularComposite_${ranks}procs")
       simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
-        ARGS "--gtest_filter=-${mitered_gas}:${intact_gas}:${linear_policies}"
+        ARGS "--gtest_filter=-${mitered_gas}:${intact_gas}:${linear_policies}:${warm_height}"
         LABELS "mpi;low_mach;reacting;ale;multi_region;conservation;transaction" TIMEOUT 180)
       if(TEST "${test}")
         set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_ANNULAR_ALE_RANKS=${ranks}")
@@ -333,6 +341,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
           "LowMachVentedSurfaceEscape.InvalidCapAndIncompatibleEscapeRejectCollectively"
           ":LowMachVentedSurfaceEscape.RetainedPreviewSurvivesRankLocalFailureAfterReceiverPreview"
           ":LowMachVentedSurfaceEscape.RestartBindsEffectiveLinearPoliciesByEquation"
+          ":LowMachVentedSurfaceEscape.Warm*"
           ":LowMachVentedSurfaceEscape.FullRingKineticTransportCrossesAxialFacesAndEscapes"
           ":LowMachVentedSurfaceEscape.PortableRestartRetainsSubUlpHeadspaceEscapeCredit"
           ":LowMachVentedSurfaceEscape.SignedDissolvedSourceSurvivesCheckpointAndRejectsResealedGrossChanges"
