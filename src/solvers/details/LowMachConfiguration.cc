@@ -50,8 +50,9 @@ Solver::Options LowMachMixtureSolver::Implementation::validate_mesh_options(cons
     return options;
 }
 
-bool LowMachMixtureSolver::Implementation::validate_composite_frame(const Mesh& mesh, const Options& options)
+bool LowMachMixtureSolver::Implementation::validate_composite_frame() const
 {
+    const auto& mesh = *this->mesh;
     const auto* composite = std::get_if<Mesh::MultiRegionPtr>(&mesh.variant());
     if (!composite)
         return false;
@@ -112,10 +113,15 @@ bool LowMachMixtureSolver::Implementation::validate_composite_frame(const Mesh& 
             [&]
             {
                 check(!turbulence_detail::State::active(options), "Skew composite transport requires laminar flow.");
-                check(options.linear.backend != LinearSolverBackend::Cg &&
-                          options.linear.preconditioner != LinearPreconditioner::DIC &&
-                          options.linear.preconditioner != LinearPreconditioner::MueLuSymmetric,
-                    "Skew composite pressure and transport require a nonsymmetric linear policy.");
+                const auto nonsymmetric = [](const LinearSolverOptions& policy)
+                {
+                    return policy.backend != LinearSolverBackend::Cg &&
+                           policy.preconditioner != LinearPreconditioner::DIC &&
+                           policy.preconditioner != LinearPreconditioner::MueLuSymmetric;
+                };
+                check(nonsymmetric(options.linear) && nonsymmetric(momentum_linear) &&
+                          nonsymmetric(carrier_transport_linear),
+                    "Skew composite pressure, momentum and transport require nonsymmetric linear policies.");
             });
     return skew != 0;
 }
@@ -124,16 +130,16 @@ LowMachMixtureSolver::Implementation::Implementation(
     SP<const Mesh> grid, std::vector<std::shared_ptr<const MixtureThermodynamics>> providers, Options controls)
     : mesh(EquationValidation::require_non_null_mesh(std::move(grid), "LowMachMixtureSolver")),
       eos(std::move(providers)), options(validate_mesh_options(*mesh, std::move(controls))),
-      composite_skew(validate_composite_frame(*mesh, options)),
-      rho(mesh, "mixture_density"), old_rho(mesh, "accepted_density"), mu(mesh, "mixture_dynamic_viscosity"),
-      mechanical_pressure(mesh, "mechanical_pressure"), old_scalar(mesh, "mixture_transport_old"),
-      scalar(mesh, "mixture_transport_trial"), unit(mesh, 1.0, "mixture_unit_weight"),
-      zero(mesh, 0.0, "mixture_no_diffusion"), published_rho(mesh, "accepted_mixture_density"),
-      u(mesh, "continuous_velocity"), old_u(mesh, "accepted_continuous_velocity"),
-      pressure_gradient(mesh, "mechanical_pressure_gradient"), published_u(mesh, "accepted_velocity"),
-      flux(mesh, 0.0, "accepted_volume_flux"), trial_flux(mesh, 0.0, "trial_volume_flux"),
-      mass_flux(mesh, 0.0, "actual_mass_flux"), geometry(*mesh), gradient_cache(mesh), momentum(mesh),
-      momentum_driver(mesh), pressure(std::in_place, mesh), pressure_driver(std::in_place, mesh),
+      composite_skew(validate_composite_frame()), rho(mesh, "mixture_density"), old_rho(mesh, "accepted_density"),
+      mu(mesh, "mixture_dynamic_viscosity"), mechanical_pressure(mesh, "mechanical_pressure"),
+      old_scalar(mesh, "mixture_transport_old"), scalar(mesh, "mixture_transport_trial"),
+      unit(mesh, 1.0, "mixture_unit_weight"), zero(mesh, 0.0, "mixture_no_diffusion"),
+      published_rho(mesh, "accepted_mixture_density"), u(mesh, "continuous_velocity"),
+      old_u(mesh, "accepted_continuous_velocity"), pressure_gradient(mesh, "mechanical_pressure_gradient"),
+      published_u(mesh, "accepted_velocity"), flux(mesh, 0.0, "accepted_volume_flux"),
+      trial_flux(mesh, 0.0, "trial_volume_flux"), mass_flux(mesh, 0.0, "actual_mass_flux"), geometry(*mesh),
+      gradient_cache(mesh), momentum(mesh), momentum_driver(mesh), pressure(std::in_place, mesh),
+      pressure_driver(std::in_place, mesh),
       turbulence(turbulence_detail::State::active(this->options)
                      ? std::make_unique<turbulence_detail::State>(mesh, this->options)
                      : nullptr)
@@ -208,11 +214,12 @@ void LowMachMixtureSolver::Implementation::validate_local_configuration()
                     if (law)
                         law = std::make_shared<const QbmmNodeSlipLaw>(*law);
             planar_owner = std::make_shared<const ALEGeometryCertificate::OwnerIdentity>();
-            if (!options.qbmm_families.empty())
+            for (const auto* policy : {&std::as_const(options).linear, &momentum_linear, &carrier_transport_linear})
             {
-                BelosLinearSolver<Pack>::validate_options(options.linear);
-                check(options.linear.absolute_tolerance == 0,
-                    "Native QBMM requires the historical relative-only linear tolerance.");
+                BelosLinearSolver<Pack>::validate_options(*policy);
+                if (!options.qbmm_families.empty())
+                    check(policy->absolute_tolerance == 0,
+                        "Native QBMM requires the historical relative-only linear tolerance.");
             }
             if (std::holds_alternative<Mesh::MultiRegionPtr>(mesh->variant()))
                 return; // validate_composite_frame checked the owned and halo incidences before cache construction.
@@ -242,10 +249,17 @@ void LowMachMixtureSolver::Implementation::agree_transport_controls() const
 {
     collective_detail::require_uniform_value(
         *mesh, static_cast<int>(options.use_multi_rhs_transport), "Low-Mach multi-RHS transport selection");
-    collective_detail::require_uniform_batch_options(
-        *mesh, options.linear, "Low-Mach linear max batch width", "Low-Mach linear multi-RHS policy");
-    collective_detail::require_uniform_value(
-        *mesh, options.linear.absolute_tolerance, "Low-Mach absolute linear tolerance");
+    // Compare resolved values in a fixed order, including on empty owners. An explicit copy
+    // of the default policy is equivalent to leaving the corresponding override unset.
+    const auto agrees = [&](const LinearSolverOptions& policy)
+    {
+        const auto values = collective_detail::linear_controls(
+            policy, policy.absolute_tolerance, policy.max_batch_width, policy.multi_rhs_policy);
+        return collective_detail::uniform_controls(*mesh->owned_cell_map()->getComm(), values);
+    };
+    check(agrees(options.linear), "Low-Mach pressure linear options differ across ranks.");
+    check(agrees(momentum_linear), "Low-Mach momentum linear options differ across ranks.");
+    check(agrees(carrier_transport_linear), "Low-Mach carrier transport linear options differ across ranks.");
     collective_detail::require_uniform_value(*mesh, options.minimum_pressure, "Low-Mach minimum pressure");
     collective_detail::require_uniform_value(*mesh, options.maximum_pressure, "Low-Mach maximum pressure");
     collective_detail::require_uniform_value(*mesh, options.maximum_correctors, "Low-Mach maximum correctors");
@@ -370,8 +384,6 @@ void LowMachMixtureSolver::Implementation::agree_population_bindings() const
             collective_detail::require_uniform_value(
                 *mesh, options.qbmm_model.maximum_linear_substeps, "QBMM linear subcycle limit");
         }
-        collective_detail::require_uniform_linear_options<collective_detail::LinearOptionSet::NativeQbmm>(
-            *mesh, options.linear, "Native QBMM transport");
     }
     for (const auto& family : options.qbmm_families)
     {

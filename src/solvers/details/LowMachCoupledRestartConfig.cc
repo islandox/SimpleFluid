@@ -310,6 +310,28 @@ std::vector<std::byte> Access::encode_solver_config(
         for (const auto& ax : edges)
             w.double_vector(ax);
     }
+    // Preserve the original v14 byte stream for inherited or explicitly identical policies.
+    // Encode both roles in a fixed order so swapping their policies changes the binding.
+    if (opts.momentum_linear || opts.carrier_transport_linear)
+    {
+        const auto encode = [](LinearSolverOptions policy)
+        {
+            // Agreement treats signed zeros alike. Leave the original base bytes above untouched.
+            if (policy.absolute_tolerance == 0.)
+                policy.absolute_tolerance = 0.;
+            IoWriter record;
+            record.linear_solver_options(policy);
+            return std::move(record.bytes);
+        };
+        const auto base = encode(opts.linear), momentum = encode(d.momentum_linear),
+                   carrier = encode(d.carrier_transport_linear);
+        if (momentum != base || carrier != base)
+        {
+            w.text("low-mach-linear-policies-v1");
+            w.blob(momentum);
+            w.blob(carrier);
+        }
+    }
     return std::move(w.bytes);
 }
 } // namespace SimpleFluid::Reacting::coupled_restart_detail

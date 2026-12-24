@@ -640,6 +640,18 @@ TEST_F(LowMachAnnularComposite, RefusesIncompatiblePressureAndInvalidCapWithoutP
     options.linear.backend = LinearSolverBackend::Cg;
     options.linear.preconditioner = LinearPreconditioner::None;
     EXPECT_THROW((Flow(grid.mesh, {liquid.eos}, options)), std::exception);
+    for (auto override : {&Flow::Options::momentum_linear, &Flow::Options::carrier_transport_linear})
+    {
+        auto mixed = controls();
+        mixed.*override = options.linear;
+        EXPECT_THROW((Flow(grid.mesh, {liquid.eos}, mixed)), std::exception);
+        for (const auto prec : {LinearPreconditioner::DIC, LinearPreconditioner::MueLuSymmetric})
+        {
+            (mixed.*override)->backend = LinearSolverBackend::Gmres;
+            (mixed.*override)->preconditioner = prec;
+            EXPECT_THROW((Flow(grid.mesh, {liquid.eos}, mixed)), std::exception);
+        }
+    }
     for (const char* name : {"missing", "rmax", "zmin"})
     {
         auto cap = grid.surface();
@@ -956,7 +968,7 @@ struct VentedGas
     VentedGas& operator=(const VentedGas&) = delete;
 };
 
-TEST_F(LowMachAnnularComposite, HeatedHydrostaticCapConvergesWithInitiallyIsothermalContacts)
+void check_heated_cap(bool split_momentum, bool split_transport)
 {
     // Reduce the first heated step to a mitered annulus with empty
     // dispersed stock and no chemistry. Radial heating keeps the azimuthal
@@ -1004,6 +1016,13 @@ TEST_F(LowMachAnnularComposite, HeatedHydrostaticCapConvergesWithInitiallyIsothe
     flow_options.linear.tolerance = 1.e-10;
     flow_options.linear.max_iterations = 1000;
     flow_options.linear.verbosity = 0;
+    auto advection = flow_options.linear;
+    advection.backend = LinearSolverBackend::BiCGStab;
+    advection.preconditioner = LinearPreconditioner::ILU0;
+    if (split_momentum)
+        flow_options.momentum_linear = advection;
+    if (split_transport)
+        flow_options.carrier_transport_linear = advection;
     flow_options.phase_roles = {{Flow::PhaseRole::BulkLiquid, "solution"}, {Flow::PhaseRole::DispersedGas, "vapor"}};
     constexpr auto cubic = EqmomCoordinateKind::CubeRootPhysicalMass;
     const auto family = std::make_shared<const EqmomPopulationSchema>(catalog, fingerprint, "vapor",
@@ -1147,12 +1166,15 @@ TEST_F(LowMachAnnularComposite, HeatedHydrostaticCapConvergesWithInitiallyIsothe
             EXPECT_GT(solve->preconditioner_builds, 0U);
             EXPECT_GT(solve->setup_seconds, 0.);
             EXPECT_GT(solve->krylov_seconds, 0.);
-            EXPECT_EQ(solve->backend, flow_options.linear.backend);
-            EXPECT_EQ(solve->preconditioner, flow_options.linear.preconditioner);
+            const bool split =
+                (solve == &work.momentum && split_momentum) || (solve == &work.carrier && split_transport);
+            const auto& expected = split ? advection : flow_options.linear;
+            EXPECT_EQ(solve->backend, expected.backend);
+            EXPECT_EQ(solve->preconditioner, expected.preconditioner);
         }
     }
     EXPECT_LE(accepted.maximum_event_residual, 1.);
-    RecordProperty("source_correctors", accepted.correctors);
+    testing::Test::RecordProperty("source_correctors", accepted.correctors);
     record_metric("gross_residual", accepted.maximum_event_residual);
     EXPECT_TRUE(accepted.pressure_linear.converged);
     EXPECT_LE(accepted.pressure_linear.achieved_tolerance, flow_options.linear.tolerance);
@@ -1188,6 +1210,21 @@ TEST_F(LowMachAnnularComposite, HeatedHydrostaticCapConvergesWithInitiallyIsothe
     controller.commit(trial);
     EXPECT_EQ(flow->state().time, dt);
     EXPECT_EQ(grid.geometry->axial_edges().back(), diagnostics.vented_surface->geometry_elevation);
+}
+
+TEST_F(LowMachAnnularComposite, HeatedHydrostaticCapConvergesWithInitiallyIsothermalContacts)
+{
+    check_heated_cap(false, false);
+}
+
+TEST_F(LowMachAnnularComposite, HeatedCapWithIndependentMomentumSolver)
+{
+    check_heated_cap(true, false);
+}
+
+TEST_F(LowMachAnnularComposite, HeatedCapWithIndependentCarrierSolver)
+{
+    check_heated_cap(false, true);
 }
 
 struct SplitColumn : CompositeVessel

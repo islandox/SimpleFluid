@@ -76,6 +76,11 @@ Each rank writes a little-endian `uint64_t` / IEEE `binary64` shard containing:
      and `turbulence` options (model, wall treatment, wall boundaries, `Pr_t`,
      floors, `SSTKOmegaEquation::Coefficients`, `SSTSASOptions`, boundary
      conditions, gradient/interpolation schemes, and `c_p` overrides).
+   - The solver blob retains the original v14 encoding when both
+     [linear overrides](low_mach_reacting_flow.md#linear-solver-selection)
+     inherit or reproduce `linear`. Otherwise a tagged extension records
+     the complete effective momentum and carrier policies in that order.
+     A policy mismatch rejects during collective preflight, before restore.
 3. **Partition & Geometry Frame:** Rank-local ordered map/cell/face/boundary
    `partition_fingerprint` (including empty owners), `geometry_fingerprint`,
    accepted time, revision, thermodynamic pressure, and coupler generation.

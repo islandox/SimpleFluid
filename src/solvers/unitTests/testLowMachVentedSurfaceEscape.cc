@@ -1072,6 +1072,46 @@ TEST_F(LowMachVentedSurfaceEscape, SignedDissolvedSourceSurvivesCheckpointAndRej
     }
 }
 
+TEST_F(LowMachVentedSurfaceEscape, RestartBindsEffectiveLinearPoliciesByEquation)
+{
+    using coupled_restart_test::canonical_v14_body;
+    const Configuration settings{.expansion = 1. / 64., .compressibility = 1. / 128., .reacting_vapor = true};
+    const auto checkpoint = [&](bool momentum, bool carrier, bool explicit_defaults, std::span<const std::byte> other)
+    {
+        Vessel v({0., 1.}, {0., 1., 2.}, true, settings);
+        auto advection = v.options.linear;
+        advection.backend = LinearSolverBackend::BiCGStab;
+        if (momentum || explicit_defaults)
+            v.options.momentum_linear = momentum ? advection : v.options.linear;
+        if (carrier || explicit_defaults)
+            v.options.carrier_transport_linear = carrier ? advection : v.options.linear;
+        if (explicit_defaults && Tpetra::getDefaultComm()->getRank() == 0)
+            v.options.momentum_linear->absolute_tolerance = -0.;
+        v.initialize();
+        Coupler controller(v.flow, v.reacting(v.surface(false), .125));
+        (void) controller.advance(dt);
+        const auto saved = controller.serialize_coupled_restart();
+        if (!other.empty())
+        {
+            const auto epoch = v.mesh->geometry_epoch();
+            const auto retained = controller.preview(dt);
+            EXPECT_THROW(controller.restore_coupled_restart(other), std::exception);
+            EXPECT_EQ(v.mesh->geometry_epoch(), epoch);
+            EXPECT_EQ(controller.serialize_coupled_restart(), saved);
+            controller.commit(retained);
+        }
+        controller.restore_coupled_restart(saved);
+        EXPECT_EQ(v.flow->state().time, dt);
+        return saved;
+    };
+    const auto base = checkpoint(false, false, false, {});
+    const auto redundant = checkpoint(false, false, true, {});
+    EXPECT_EQ(canonical_v14_body(base), canonical_v14_body(redundant));
+    const auto momentum = checkpoint(true, false, false, base);
+    const auto carrier = checkpoint(false, true, false, momentum);
+    (void) checkpoint(false, false, false, carrier);
+}
+
 TEST_F(LowMachVentedSurfaceEscape, SignedHeatingChangesHeightAtFixedAmbientPressure)
 {
     for (const bool dense : {false, true})

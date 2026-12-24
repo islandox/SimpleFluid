@@ -158,6 +158,8 @@ struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::Implementation
     std::shared_ptr<const ALEGeometryCertificate::OwnerIdentity> planar_owner;
     std::vector<std::shared_ptr<const MixtureThermodynamics>> eos;
     Options options;
+    const LinearSolverOptions momentum_linear = options.momentum_linear.value_or(options.linear);
+    const LinearSolverOptions carrier_transport_linear = options.carrier_transport_linear.value_or(options.linear);
     bool composite_skew = false; ///< Collectively agreed for this numeric geometry, including wall faces.
     State accepted;
     Diagnostics diagnostics;
@@ -220,7 +222,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::Implementation
     std::optional<LowMachPressureDriver> pressure_driver;
     std::unique_ptr<turbulence_detail::State> turbulence;
     static Options validate_mesh_options(const Mesh& mesh, Options options);
-    static bool validate_composite_frame(const Mesh& mesh, const Options& options);
+    bool validate_composite_frame() const;
     Implementation(
         SP<const Mesh> grid, std::vector<std::shared_ptr<const MixtureThermodynamics>> providers, Options controls);
     ~Implementation();

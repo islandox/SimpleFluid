@@ -461,6 +461,28 @@ void expect_restored(const Fixture& fixture, const Flow::QbmmReport& report)
     expect_report(fixture, fixture.flow->state(), report);
 }
 
+TEST(QbmmCapillaryRestart, EffectiveLinearControlsBindAdvancementButNotBatchLayout)
+{
+    Fixture original;
+    original.flow->advance(dt);
+    const auto image = original.flow->serialize_qbmm_restart();
+    auto opts = original.options;
+    opts.momentum_linear = opts.linear;
+    opts.carrier_transport_linear = opts.linear;
+    opts.carrier_transport_linear->max_batch_width = 1;
+    Flow equivalent(original.mesh, original.eos, opts);
+    equivalent.restore_qbmm_restart(image);
+    compare_states(equivalent.state(), original.flow->state());
+    for (const auto role : {&Flow::Options::momentum_linear, &Flow::Options::carrier_transport_linear})
+    {
+        auto changed = opts;
+        ++(changed.*role)->max_iterations;
+        Flow receiver(original.mesh, original.eos, changed);
+        EXPECT_THROW(receiver.restore_qbmm_restart(image), std::exception);
+        EXPECT_FALSE(receiver.initialized());
+    }
+}
+
 TEST(QbmmCapillaryRestart, FixedTransportModesContinueWithAndWithoutForcing)
 {
     for (const auto mode : modes)

@@ -290,9 +290,17 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       PROPERTIES LABELS "low_mach\;reacting\;ale\;multi_region\;conservation\;transaction"
         TIMEOUT 60 ENVIRONMENT "SIMPLEFLUID_ANNULAR_ALE_RANKS=1")
     foreach(ranks IN ITEMS 2 4)
+      set(linear_policies "LowMachAnnularComposite.HeatedCapWith*")
+      set(test "LowMachLinearPolicies_${ranks}procs")
+      simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
+        ARGS "--gtest_filter=${linear_policies}"
+        LABELS "mpi;low_mach;reacting;ale;multi_region;conservation" TIMEOUT 180)
+      if(TEST "${test}")
+        set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_ANNULAR_ALE_RANKS=${ranks}")
+      endif()
       set(test "LowMachAnnularComposite_${ranks}procs")
       simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
-        ARGS "--gtest_filter=-${mitered_gas}:${intact_gas}"
+        ARGS "--gtest_filter=-${mitered_gas}:${intact_gas}:${linear_policies}"
         LABELS "mpi;low_mach;reacting;ale;multi_region;conservation;transaction" TIMEOUT 180)
       if(TEST "${test}")
         set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_ANNULAR_ALE_RANKS=${ranks}")
@@ -324,6 +332,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
         string(CONCAT vented_surface_filter
           "LowMachVentedSurfaceEscape.InvalidCapAndIncompatibleEscapeRejectCollectively"
           ":LowMachVentedSurfaceEscape.RetainedPreviewSurvivesRankLocalFailureAfterReceiverPreview"
+          ":LowMachVentedSurfaceEscape.RestartBindsEffectiveLinearPoliciesByEquation"
           ":LowMachVentedSurfaceEscape.FullRingKineticTransportCrossesAxialFacesAndEscapes"
           ":LowMachVentedSurfaceEscape.PortableRestartRetainsSubUlpHeadspaceEscapeCredit"
           ":LowMachVentedSurfaceEscape.SignedDissolvedSourceSurvivesCheckpointAndRejectsResealedGrossChanges"

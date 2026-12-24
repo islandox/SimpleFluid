@@ -438,11 +438,29 @@ std::uint64_t restart_advance_controls(const Solver::Options& options)
         hash.word(options.caloric_domain_provider->revision);
     }
     hash.word(bool(options.mixture_dynamic_viscosity));
-    hash.word(static_cast<std::uint64_t>(options.linear.backend));
-    hash.word(static_cast<std::uint64_t>(options.linear.preconditioner));
-    hash.word(options.linear.reuse_preconditioner);
-    hash.word(options.linear.max_iterations);
-    hash.number(options.linear.tolerance);
+    const auto append = [&](const LinearSolverOptions& policy)
+    {
+        hash.word(static_cast<std::uint64_t>(policy.backend));
+        hash.word(static_cast<std::uint64_t>(policy.preconditioner));
+        hash.word(policy.reuse_preconditioner);
+        hash.word(policy.max_iterations);
+        hash.number(policy.tolerance);
+    };
+    append(options.linear);
+    const auto differs = [&](const LinearSolverOptions& policy)
+    {
+        return policy.backend != options.linear.backend || policy.preconditioner != options.linear.preconditioner ||
+               policy.reuse_preconditioner != options.linear.reuse_preconditioner ||
+               policy.max_iterations != options.linear.max_iterations || policy.tolerance != options.linear.tolerance;
+    };
+    const auto& momentum = options.momentum_linear ? *options.momentum_linear : options.linear;
+    const auto& carrier = options.carrier_transport_linear ? *options.carrier_transport_linear : options.linear;
+    if (differs(momentum) || differs(carrier))
+    {
+        hash.string("low-mach-linear-policies-v1");
+        append(momentum);
+        append(carrier);
+    }
     return hash.value;
 }
 

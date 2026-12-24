@@ -1628,6 +1628,12 @@ TEST(LowMachQbmmStateTest, LinearSolverOptionsMustAgreeOnEveryOwner)
     if (last)
         options.linear.absolute_tolerance = 1e-10;
     EXPECT_THROW((void) Flow(f.mesh, f.eos, options), std::exception);
+    for (auto role : {&Flow::Options::momentum_linear, &Flow::Options::carrier_transport_linear})
+    {
+        options = f.options;
+        (options.*role).emplace(options.linear).absolute_tolerance = 1e-10;
+        EXPECT_THROW((void) Flow(f.mesh, f.eos, options), std::exception);
+    }
 }
 
 void bind_native_laws(Fixture& fixture, std::vector<R::QbmmLawMetadata> laws)

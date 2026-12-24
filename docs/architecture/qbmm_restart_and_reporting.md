@@ -88,6 +88,14 @@ Qualification compares uninterrupted continuation against in-memory checkpoints 
 
 Both v13 and v14 bind the exact canonical EQMOM schema, including the native packing version, coordinates and overlap boundaries. Matching row widths alone cannot establish compatibility. Each compact row must use the schema width and valid segment indices for both omissions. A mismatch on one shard rejects collectively before state publication. Restoring a different basis requires a separate physical migration. Existing five-order archives retain their original encoding.
 
+For tagged QBMM payloads that bind advancement controls, changing the
+effective momentum or unbound carrier backend, preconditioner, reuse flag,
+iteration budget or tolerance changes that binding. The existing
+fingerprint remains unchanged for inherited or equivalent policies.
+Batch layout, scalar versus grouped execution and verbosity remain outside
+the legacy advancement fingerprint. Coupled v14 additionally checks those
+execution controls in its full configuration blob.
+
 ## Reporting and Diagnostics
 
 When a discrete QBMM family shares the mixture with a separate sectional

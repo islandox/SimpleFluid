@@ -43,6 +43,39 @@ or final check restores the accepted turbulence and flow fields and the
 vessel participant's substep baseline when those paths are active. Planar
 motion and controller rollback remain with their enclosing transactions.
 
+## Linear solver selection
+
+`LowMachMixtureSolver::Options::linear` controls the pressure projection,
+native QBMM transport and turbulence transport. Two optional complete
+`LinearSolverOptions` values select the other equations.
+
+| Override | Equations |
+|---|---|
+| `momentum_linear` | All three momentum components |
+| `carrier_transport_linear` | Species, energy and any count-only population on unbound carriers, in scalar and grouped solves |
+
+An unset override inherits `linear`. For a change of algorithm only, copy
+`linear` after setting its tolerances, iteration budget and batch policy,
+then change the backend and preconditioner on the copy. For example,
+
+```cpp
+auto advection = options.linear;
+advection.backend = SimpleFluid::LinearSolverBackend::BiCGStab;
+advection.preconditioner = SimpleFluid::LinearPreconditioner::ILU0;
+options.momentum_linear = advection;
+options.carrier_transport_linear = advection;
+```
+
+Construction validates the three effective policies and requires agreement
+on every rank. Skew composites require nonsymmetric policies for all three
+roles. Native QBMM requires zero absolute tolerance for each. The carrier
+policy governs both the initial solve and the remaining componentwise
+balance and original-matrix residual checks. The scalar final matrix check
+uses the relative tolerance. The grouped check also accepts a positive
+absolute bound when configured. An algorithm selection never
+bypasses a physical gate or permits reuse across changed operator values.
+Rebuild C++ consumers after the options layout change.
+
 ## Composite axial geometry
 
 The laminar solver accepts closed `MultiRegionMesh` domains

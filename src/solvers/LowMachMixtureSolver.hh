@@ -203,7 +203,7 @@ public:
         double source_relative_tolerance = 1e-8, thermal_relative_tolerance = 2e-9;
         int maximum_caloric_seed_evaluations = 64;
         std::shared_ptr<const CaloricPressureDomainProvider> caloric_domain_provider;
-        LinearSolverOptions linear;
+        LinearSolverOptions linear; ///< Pressure, native QBMM, turbulence and fallback for the overrides below.
         bool use_multi_rhs_transport = true;
         std::function<double(std::span<const PhaseThermalState>, std::span<const double>)> mixture_dynamic_viscosity;
         std::vector<PhaseRoleDescriptor> phase_roles; ///< Constructor-copied immutable schema, aligned with EOS phases.
@@ -228,6 +228,9 @@ public:
         std::vector<std::shared_ptr<const EqmomNativeSlipLaw>> eqmom_slip_laws;
         std::vector<std::shared_ptr<const SurfaceTensionLaw>> eqmom_surface_tension_laws;
         TurbulenceOptions turbulence{};
+        /** Complete policies. Unset overrides inherit linear, including tolerances and batch controls. */
+        std::optional<LinearSolverOptions> momentum_linear{};          ///< All three momentum components.
+        std::optional<LinearSolverOptions> carrier_transport_linear{}; ///< Unbound scalar and grouped transport.
     };
     struct QbmmKineticClosure
     {

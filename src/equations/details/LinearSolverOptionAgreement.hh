@@ -25,12 +25,10 @@ void require_uniform_batch_options(
 }
 
 // Each caller selects a fixed sequence, independent of rank-local option values.
-// Native QBMM has already agreed the absolute tolerance at transport setup.
 // Wall distance historically leaves backend agreement to the diffusion solve.
 enum class LinearOptionSet
 {
     Scalar,
-    NativeQbmm,
     WallDistance,
     ReactingTransport
 };
@@ -58,7 +56,6 @@ void require_uniform_linear_options(const MeshType& mesh, const LinearSolverOpti
     if constexpr (reacting)
         require_backend();
     constexpr auto iteration_label = Set == LinearOptionSet::WallDistance ? " maximum iterations"
-                                     : Set == LinearOptionSet::NativeQbmm ? " iteration budget"
                                                                           : " linear iteration limit";
     require(options.max_iterations, iteration_label);
     require(options.tolerance, " linear tolerance");

@@ -548,7 +548,7 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::solve_momentum(Moment
             .treatment = physical_walls ? FVM::NonOrthogonalTreatment::Explicit : FVM::NonOrthogonalTreatment::Implicit,
             .ale = ale,
             .bidirectional_mass_flux = momentum.bidirectional ? &*momentum.bidirectional : nullptr},
-        d->u, d->options.linear, wall_molecular_mu, wall_momentum && wall_momentum->has_deferred_diffusion());
+        d->u, d->momentum_linear, wall_molecular_mu, wall_momentum && wall_momentum->has_deferred_diffusion());
     if (wall_momentum)
         wall_ledger = wall_momentum->wall_ledger(d->u, d->mu, dt, wall_molecular_mu);
 

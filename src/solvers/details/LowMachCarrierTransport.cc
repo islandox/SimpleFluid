@@ -229,13 +229,14 @@ void LowMachMixtureSolver::Implementation::transport(std::span<const double> old
     auto* timing = height_timing_detail::current;
     linear_timing_detail::Scope linear_work(timing ? &timing->carrier : nullptr);
     transport_solver.notify_operator_values_changed();
-    const auto result =
-        transport_solver.solve_with_statistics(system.matrix, *system.rhs, scalar.owned_data(), options.linear);
+    const auto result = transport_solver.solve_with_statistics(
+        system.matrix, *system.rhs, scalar.owned_data(), carrier_transport_linear);
     if (!result.converged)
         throw std::runtime_error("Low-Mach phase transport failed true linear residual gate.");
     height_timing_detail::Timer repair(&LowMachHeightTiming::carrier_repair_seconds);
-    const auto consistent = transport_consistency_detail::enforce(mesh, old_amount, phase_flux, dt, scalar, new_amount,
-        *system.matrix, *system.rhs, result, options.linear, options.conservation_relative_tolerance, quantity, ale);
+    const auto consistent =
+        transport_consistency_detail::enforce(mesh, old_amount, phase_flux, dt, scalar, new_amount, *system.matrix,
+            *system.rhs, result, carrier_transport_linear, options.conservation_relative_tolerance, quantity, ale);
     repair.stop();
     statistics.transport_linear.add(consistent.linear);
     statistics.transport_consistency_refinements += consistent.refinements;
@@ -493,7 +494,7 @@ LinearSolveStatistics LowMachMixtureSolver::Implementation::UnboundCarrierTransp
 {
     solver.transport_solver.notify_operator_values_changed();
     MultiRhsSolveOptions multi_opts;
-    multi_opts.solver = solver.options.linear;
+    multi_opts.solver = solver.carrier_transport_linear;
     multi_opts.active_columns = active;
     auto linear_result =
         solver.transport_solver.solve_multi_rhs_with_statistics(system.matrix, *system.rhs, buffer_mv, multi_opts);
@@ -641,7 +642,7 @@ void LowMachMixtureSolver::Implementation::UnboundCarrierTransport::transport_gr
     height_timing_detail::Timer repair(&LowMachHeightTiming::carrier_repair_seconds);
     const auto consistent = transport_consistency_detail::enforce_batch(solver.mesh, old_spans, columns.quantities,
         columns.active, *phase_fluxes[columns.phase], dt, buffer_mv, new_amounts, *system.matrix, *system.rhs,
-        linear_result, solver.options.linear, solver.options.conservation_relative_tolerance, ale,
+        linear_result, solver.carrier_transport_linear, solver.options.conservation_relative_tolerance, ale,
         solver.transport_workspaces[group_index], refine_fourier_transport);
 
     repair.stop();

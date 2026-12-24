@@ -1,6 +1,7 @@
 /** @file testLowMachMultiRhsTransport.cc
  * @brief Phase 2 regressions for carrier-grouped MultiVector transport and batched conservation repair.
  */
+#include "FVM/CellOperators.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 #include "utils/testing_environment.hh"
@@ -16,6 +17,7 @@
 #include <optional>
 #include <stdexcept>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace
@@ -192,6 +194,173 @@ struct MultiCarrierFixture
         }
     }
 };
+
+void expect_bulk_species_residual(const MultiCarrierFixture& fixture, const Flow::Trial& trial, double tolerance)
+{
+    constexpr std::size_t bulk_gas = 1, species = 0;
+    const auto& mesh = *fixture.mesh;
+    const auto& snapshot = trial.transport_snapshot();
+    const auto packets = trial.owned_phase_transport();
+    const auto comm = mesh.owned_cell_map()->getComm();
+    int invalid = snapshot.cells.size() != mesh.num_owned_cells() ||
+                  snapshot.new_control_volumes.size() != mesh.num_owned_cells() ||
+                  packets.size() != mesh.num_owned_faces();
+    for (const auto& cell : snapshot.cells)
+        invalid |= cell.phases.size() <= bulk_gas || cell.phases[bulk_gas].moles.empty();
+    for (const auto& packet : packets)
+        invalid |= packet.relative_phase_volume_flux.size() <= bulk_gas;
+    int global_invalid = 0;
+    Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, 1, &invalid, &global_invalid);
+    ASSERT_EQ(global_invalid, 0);
+
+    Flow::Traits::scalar_cell_type concentration(fixture.mesh, 0., "test_bulk_species_concentration");
+    Flow::Traits::scalar_face_type molar_flux(fixture.mesh, 0., "test_bulk_species_flux");
+    for (std::size_t c = 0; c < snapshot.cells.size(); ++c)
+        concentration.set_owned_value(
+            static_cast<LO>(c), snapshot.cells[c].phases[bulk_gas].moles[species] / snapshot.new_control_volumes[c]);
+    concentration.sync_ghosts();
+    for (std::size_t f = 0; f < packets.size(); ++f)
+    {
+        const auto face = static_cast<LO>(f);
+        const double relative_flux = packets[f].relative_phase_volume_flux[bulk_gas];
+        if (mesh.is_geometry_exterior_face(face))
+        {
+            EXPECT_DOUBLE_EQ(relative_flux, 0.);
+            continue;
+        }
+        const LO owner = mesh.owner_cell(face);
+        const LO donor = relative_flux >= 0 ? owner : mesh.opposite_or_periodic_neighbor_cell(face, owner);
+        molar_flux.set_owned_value(face, relative_flux * concentration.local_value(donor));
+    }
+    molar_flux.sync_ghosts();
+
+    // Independently evaluate M_new - M_old + dt * div(F_upwind) for a nontrivial carrier column.
+    std::array<double, 3> local{}, global{};
+    for (std::size_t c = 0; c < snapshot.cells.size(); ++c)
+    {
+        const double old_amount = fixture.initial.cells[c].phases[bulk_gas].moles[species];
+        const double change = snapshot.cells[c].phases[bulk_gas].moles[species] - old_amount;
+        const double divergence = FVM::cell_flux_balance(mesh, molar_flux, static_cast<LO>(c));
+        const double residual = change + snapshot.time_step * divergence;
+        local[0] += residual * residual;
+        local[1] += old_amount * old_amount;
+        local[2] += change * change;
+    }
+    Teuchos::reduceAll(*comm, Teuchos::REDUCE_SUM, static_cast<int>(local.size()), local.data(), global.data());
+    ASSERT_GT(global[1], 0.);
+    EXPECT_GT(global[2], 0.);
+    EXPECT_LE(std::sqrt(global[0] / global[1]), tolerance);
+}
+
+TEST(LowMachMultiRhsTransportTest, EffectiveCarrierOverridePreservesFallbackAndTrueResidual)
+{
+    MultiCarrierFixture fixture({0., 0.25, 0.5, 0.75, 1.}, 0.);
+    const auto comm = fixture.mesh->owned_cell_map()->getComm();
+    const auto preview = [&](const Flow::Options& options)
+    {
+        Flow flow(fixture.mesh, {fixture.liquid, fixture.gas, fixture.gas}, options);
+        flow.initialize(fixture.initial);
+        return flow.preview(0.05);
+    };
+    const auto fallback = preview(fixture.options);
+    auto equivalent = fixture.options;
+    if (comm->getRank() == 0)
+        equivalent.momentum_linear = equivalent.linear;
+    if (comm->getSize() == 1 || comm->getRank() != 0)
+        equivalent.carrier_transport_linear = equivalent.linear;
+    const auto explicit_fallback = preview(equivalent);
+    expect_state_and_snapshot_near(fallback, explicit_fallback, 1e-13);
+    EXPECT_EQ(fallback.diagnostics().transport_linear.iterations,
+        explicit_fallback.diagnostics().transport_linear.iterations);
+    EXPECT_EQ(
+        fallback.diagnostics().pressure_linear.iterations, explicit_fallback.diagnostics().pressure_linear.iterations);
+
+    auto options = fixture.options;
+    auto& carrier = options.carrier_transport_linear.emplace(options.linear);
+    carrier.backend = LinearSolverBackend::BiCGStab;
+    carrier.preconditioner = LinearPreconditioner::ILU0;
+    carrier.multi_rhs_policy = MultiRhsExecutionPolicy::ColumnSerial;
+    for (const bool grouped : {false, true})
+    {
+        SCOPED_TRACE(grouped ? "grouped transport" : "scalar transport");
+        options.use_multi_rhs_transport = grouped;
+        const auto trial = preview(options);
+        expect_state_and_snapshot_near(fallback, trial, 1e-10);
+        const auto& diagnostics = trial.diagnostics();
+        EXPECT_TRUE(diagnostics.pressure_linear.converged);
+        EXPECT_LE(diagnostics.pressure_linear.achieved_tolerance, options.linear.tolerance);
+        EXPECT_TRUE(diagnostics.transport_linear.converged);
+        EXPECT_GT(diagnostics.transport_linear.iterations, 0);
+        EXPECT_LE(diagnostics.transport_linear.achieved_tolerance, carrier.tolerance);
+        EXPECT_LE(diagnostics.maximum_species_transport_residual, 1.);
+        expect_bulk_species_residual(fixture, trial, carrier.tolerance);
+        if (grouped)
+        {
+            const auto& work = diagnostics.transport_multi_rhs;
+            EXPECT_EQ(work.operator_groups, 3U);
+            EXPECT_EQ(work.preconditioner_builds, 3U);
+            EXPECT_EQ(work.column_serial_solves, 3U);
+            EXPECT_EQ(work.batched_krylov_solves, 0U);
+        }
+    }
+}
+
+TEST(LowMachMultiRhsTransportTest, EffectiveLinearPoliciesRejectInvalidAndDisagreeingControls)
+{
+    MultiCarrierFixture fixture({0., 1.});
+    const auto comm = fixture.mesh->owned_cell_map()->getComm();
+    const int empty = fixture.mesh->num_owned_cells() == 0;
+    int empty_ranks = 0;
+    Teuchos::reduceAll(*comm, Teuchos::REDUCE_SUM, 1, &empty, &empty_ranks);
+    ASSERT_EQ(empty_ranks, comm->getSize() - 1);
+
+    struct Policy
+    {
+        const char* name;
+        LinearSolverOptions& (*select)(Flow::Options&);
+    };
+    const Policy policies[]{{"pressure", [](Flow::Options& o) -> LinearSolverOptions& { return o.linear; }},
+        {"momentum", [](Flow::Options& o) -> LinearSolverOptions& { return *o.momentum_linear; }},
+        {"carrier transport", [](Flow::Options& o) -> LinearSolverOptions& { return *o.carrier_transport_linear; }}};
+    struct Change
+    {
+        const char* name;
+        void (*apply)(LinearSolverOptions&);
+    };
+    const Change changes[]{{"iteration limit", [](LinearSolverOptions& p) { ++p.max_iterations; }},
+        {"relative tolerance", [](LinearSolverOptions& p) { p.tolerance *= 0.5; }},
+        {"absolute tolerance", [](LinearSolverOptions& p) { p.absolute_tolerance = 1e-15; }},
+        {"verbosity", [](LinearSolverOptions& p) { p.verbosity = 0; }},
+        {"backend", [](LinearSolverOptions& p) { p.backend = LinearSolverBackend::BiCGStab; }},
+        {"preconditioner", [](LinearSolverOptions& p) { p.preconditioner = LinearPreconditioner::Jacobi; }},
+        {"preconditioner reuse", [](LinearSolverOptions& p) { p.reuse_preconditioner = true; }},
+        {"batch width", [](LinearSolverOptions& p) { p.max_batch_width = 2; }},
+        {"batch policy", [](LinearSolverOptions& p) { p.multi_rhs_policy = MultiRhsExecutionPolicy::ColumnSerial; }}};
+
+    const auto providers = std::vector{fixture.liquid, fixture.gas, fixture.gas};
+    auto uniform = fixture.options;
+    uniform.momentum_linear = uniform.linear;
+    uniform.carrier_transport_linear = uniform.linear;
+    for (const auto& policy : policies)
+    {
+        SCOPED_TRACE(policy.name);
+        auto invalid = uniform;
+        auto& bad = policy.select(invalid);
+        bad.backend = LinearSolverBackend::Cg;
+        bad.preconditioner = LinearPreconditioner::ILU0;
+        EXPECT_THROW((void) Flow(fixture.mesh, providers, invalid), std::invalid_argument);
+        if (empty_ranks == 0)
+            continue;
+        for (const auto& change : changes)
+        {
+            SCOPED_TRACE(change.name);
+            auto disagree = uniform;
+            if (empty)
+                change.apply(policy.select(disagree));
+            EXPECT_THROW((void) Flow(fixture.mesh, providers, disagree), std::invalid_argument);
+        }
+    }
+}
 
 TEST(LowMachMultiRhsTransportTest, RejectsCarrierIdentitiesThatCollideAfterDefaults)
 {
@@ -733,13 +902,12 @@ TEST(LowMachMultiRhsTransportTest, MpiEmptyOwnerCrossPartitionAleAndRollback)
             { return R::LinearCompressibleMixtureLiquid{300, 100000, 1000, 4000, 0, 5e-9, 1e6, 0, 0}; });
         auto gas = R::make_ideal_gas_mixture(catalog, {{20, 300, 6000}, {20, 300, 6000}}, {250, 600, 10000, 2000000});
 
-        Flow::Options tight;
-        tight.minimum_pressure = 20000;
-        tight.maximum_pressure = 1000000;
-        tight.thermal_mode = R::PhaseThermalMode::SeparatePhaseTemperatures;
-        tight.linear.tolerance = 1e-13;
-        tight.linear.max_iterations = 1; // Forces failure when repair or Krylov exceeds 1 iteration.
-        tight.phase_roles = {{Flow::PhaseRole::BulkLiquid, "liq"}, {Flow::PhaseRole::BulkGas, "gas"}};
+        Flow::Options good;
+        good.minimum_pressure = 20000;
+        good.maximum_pressure = 1000000;
+        good.thermal_mode = R::PhaseThermalMode::SeparatePhaseTemperatures;
+        good.linear.tolerance = 1e-13;
+        good.phase_roles = {{Flow::PhaseRole::BulkLiquid, "liq"}, {Flow::PhaseRole::BulkGas, "gas"}};
 
         Flow::State init;
         init.thermodynamic_pressure = 100000;
@@ -758,17 +926,36 @@ TEST(LowMachMultiRhsTransportTest, MpiEmptyOwnerCrossPartitionAleAndRollback)
                 Flow::Vector{}, Flow::Vector{0, 0, z > 0.25 && z < 0.75 ? 0.2 : 0.0}};
         }
 
-        Flow failing(mesh, {liquid, gas}, tight);
-        failing.initialize(init);
-        const auto cp = failing.checkpoint();
-        const auto saved_state = failing.state();
-        EXPECT_THROW((void) failing.preview(0.05), std::runtime_error);
-        EXPECT_EQ(failing.state().revision, saved_state.revision);
-        EXPECT_DOUBLE_EQ(failing.state().thermodynamic_pressure, saved_state.thermodynamic_pressure);
-        failing.restore(cp);
+        for (const auto [grouped, split] : {std::pair{true, false}, std::pair{false, true}, std::pair{true, true}})
+        {
+            SCOPED_TRACE(grouped ? "grouped transport" : "scalar transport");
+            SCOPED_TRACE(split ? "carrier override" : "shared policy");
+            auto limited = good;
+            limited.use_multi_rhs_transport = grouped;
+            auto& policy = split ? limited.carrier_transport_linear.emplace(good.linear) : limited.linear;
+            policy.max_iterations = 1;
+            Flow failing(mesh, {liquid, gas}, limited);
+            failing.initialize(init);
+            const auto cp = failing.checkpoint();
+            const auto saved_state = failing.state();
+            try
+            {
+                (void) failing.preview(0.05);
+                ADD_FAILURE() << "One carrier iteration should fail to transport the nonuniform gas inventory.";
+            }
+            catch (const std::runtime_error& error)
+            {
+                const std::string message = error.what();
+                EXPECT_TRUE(
+                    message.find("phase transport failed true linear residual gate") != std::string::npos ||
+                    message.find("local transport exhausted the original scalar iteration budget") != std::string::npos)
+                    << message;
+            }
+            EXPECT_EQ(failing.state().revision, saved_state.revision);
+            EXPECT_DOUBLE_EQ(failing.state().thermodynamic_pressure, saved_state.thermodynamic_pressure);
+            failing.restore(cp);
+        }
 
-        auto good = tight;
-        good.linear.max_iterations = 200;
         Flow ref_solver(mesh, {liquid, gas}, good);
         ref_solver.initialize(init);
         const auto cp_ok = ref_solver.checkpoint();
