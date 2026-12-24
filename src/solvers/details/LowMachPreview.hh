@@ -186,6 +186,7 @@ private:
 
     void validate_inputs();
     void prepare_source_stage();
+    void capture_height_seed();
     void prepare_accepted_state();
     void prepare_accepted_caloric_state();
     double trial_volume(LO cell) const;

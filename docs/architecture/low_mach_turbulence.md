@@ -138,6 +138,13 @@ Discrete QBMM and sectional EQMOM use their family thermodynamics at the
 Laplace-shifted bubble pressures. The turbulent Fourier corrector uses the
 same family enthalpy derivative for its cell heat capacity.
 
+During a coupled height update the first exchange on the new frame can use
+the preceding iterate's owned cell conductivity as a lagged guess. The
+solver synchronizes the guess, rebuilds face conductances on the new mesh
+and evaluates the closure again before checking convergence. The accepted
+state remains the starting point for $k$ and $\omega$. Wall distance stays
+bound to its geometry epoch. A cold retry discards the conductivity guess.
+
 - On every owned interior (and periodic/azimuthal-seam) face $f$, canonical
   harmonic interpolation yields $G_{t,f} = k_{t,f} A_f^{\mathrm{trial}} / d_f^{\mathrm{trial}}$
   and pairwise energy transfer $Q_{t,f} = \Delta t\, G_{t,f} (T_L - T_R)$.

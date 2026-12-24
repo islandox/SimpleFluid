@@ -79,6 +79,10 @@ bool HeightSeed::prepare(
         sweep.size() < faces.size() || (!resolution.empty() && resolution.size() != cells.size()) ||
         !(pressure >= options.minimum_pressure && pressure <= options.maximum_pressure))
         return false;
+    if (!lagged_conductivity.empty() &&
+        (lagged_conductivity.size() != cells.size() ||
+            !std::ranges::all_of(lagged_conductivity, [](double k) { return std::isfinite(k) && k >= 0.; })))
+        return false;
     for (size_t c = 0; c < cells.size(); ++c)
     {
         const auto& cell = cells[c];

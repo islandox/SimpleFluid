@@ -57,6 +57,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL HeightSeed
     double pressure = 0.;
     std::vector<Flow::CellState> cells;
     std::vector<std::vector<double>> resolution;
+    std::vector<double> lagged_conductivity; ///< Eddy conductivity guess on owned cells, W/(m K).
     std::vector<Face> faces;
 
     void capture(const Mesh& mesh, const Flow::State& trial, const Flow::Traits::vector_cell_type& velocity,

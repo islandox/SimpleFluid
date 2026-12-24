@@ -75,7 +75,8 @@ public:
         const vented_detail::Boundary* vented, Flow::Diagnostics& initial_diagnostics);
 
     void begin_preview(const Flow::Options& options, const Flow::State& accepted, const FVM::ALEControlVolumeState* ale,
-        const vented_detail::Boundary* vented);
+        const vented_detail::Boundary* vented, std::span<const double> conductivity_guess);
+    void copy_lagged_conductivity(std::vector<double>& out) const;
 
     void update_lagged_properties(const Flow::Options& options, const Flow::State& state,
         std::span<const std::vector<double>> phase_volumes, const ScalarField& rho,

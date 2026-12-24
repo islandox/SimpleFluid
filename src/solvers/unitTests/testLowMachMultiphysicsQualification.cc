@@ -46,6 +46,7 @@ using Pack = Flow::Pack;
 using LO = Pack::local_ordinal_type;
 using Vector = Flow::Vector;
 using Scheme = EqmomTransportScheme;
+using HeightCoupling = MixtureVentedSurfaceOptions::HeightCoupling;
 using Sum = detail::CompensatedSum<double>;
 namespace QRestart = SimpleFluid::Testing::QbmmRestart;
 
@@ -323,6 +324,7 @@ struct CoupledSetupConfig
     bool beta_reduction_seed = false;
     std::optional<eqmom_restart_test::Chain> restart_chain;
     bool warm_heights = false;
+    HeightCoupling height_coupling = HeightCoupling::Nested;
 };
 
 constexpr auto beta_reduction_seed_moments()
@@ -553,7 +555,8 @@ struct CoupledSystem
         vent->coupling.maximum_absolute_pressure = 32.0;
         vent->escape_eqmom = cfg.escape_eqmom;
         vent->warm_start_height_iterations = cfg.warm_heights;
-        vent->collect_height_timings = cfg.warm_heights;
+        vent->height_coupling = cfg.height_coupling;
+        vent->collect_height_timings = cfg.warm_heights || cfg.height_coupling == HeightCoupling::CoupledPicard;
         ro.vented_surface = std::move(vent);
 
         if (cfg.enable_source)
@@ -816,6 +819,41 @@ TEST_F(LowMachMultiphysicsQualificationTest, WarmHeightsCommitVesselHeatAndTurbu
     EXPECT_EQ(sys.participant->commits(), 1);
     EXPECT_GT(accepted.flow.turbulence->integrated_turbulent_fourier_exchange_j, 0.);
     EXPECT_EQ(accepted.flow.turbulence->wall_distance_epoch, accepted.flow.turbulence->geometry_epoch);
+    verify_step_closures(sys, before, measure_ledger(sys), accepted, initial_heat);
+}
+
+TEST_F(LowMachMultiphysicsQualificationTest, CoupledPicardCommitsVesselHeatAndTurbulenceOnce)
+{
+    auto sys = CoupledSystem::create(make_vessel_mesh(), {.height_coupling = HeightCoupling::CoupledPicard});
+    const auto before = measure_ledger(sys);
+    const auto baseline = sys.coupler->serialize_coupled_restart();
+    const auto epoch = sys.mesh->geometry_epoch();
+    const auto initial_heat = sys.participant->committed_outward_energy();
+    const auto trial = sys.coupler->preview(kDt);
+    const auto& preview = trial.diagnostics();
+    ASSERT_TRUE(preview.vented_surface);
+    const auto& work = preview.vented_surface->height_timings;
+    ASSERT_GT(work.size(), 1U);
+    EXPECT_FALSE(work.front().warm_started);
+    EXPECT_TRUE(work.back().warm_started);
+    EXPECT_GE(work.back().source_evaluations, 2);
+    EXPECT_EQ(preview.flow.gross_residual_evaluations.size(), static_cast<size_t>(work.back().source_evaluations));
+    EXPECT_LE(preview.flow.maximum_event_residual, 1.);
+    EXPECT_LE(preview.flow.maximum_transport_residual, 1.);
+    ASSERT_TRUE(preview.vessel_thermal);
+    EXPECT_LE(preview.vessel_thermal->maximum_residual, 1.);
+    EXPECT_GT(preview.vessel_thermal->fluid_heat_added_j, 0.);
+    EXPECT_EQ(sys.participant->commits(), 0);
+    EXPECT_EQ(sys.mesh->geometry_epoch(), epoch);
+    EXPECT_EQ(sys.coupler->serialize_coupled_restart(), baseline);
+
+    sys.coupler->commit(trial);
+    const auto& accepted = sys.coupler->diagnostics();
+    EXPECT_EQ(sys.participant->commits(), 1);
+    ASSERT_TRUE(accepted.flow.turbulence);
+    EXPECT_GT(accepted.flow.turbulence->integrated_turbulent_fourier_exchange_j, 0.);
+    EXPECT_EQ(accepted.flow.turbulence->wall_distance_epoch, sys.mesh->geometry_epoch());
+    EXPECT_EQ(accepted.flow.turbulence->geometry_epoch, sys.mesh->geometry_epoch());
     verify_step_closures(sys, before, measure_ledger(sys), accepted, initial_heat);
 }
 

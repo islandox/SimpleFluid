@@ -225,7 +225,10 @@ report the decision in `warm_started`.
 The old density and velocity, species, moments, internal energy and work
 volumes come from the original accepted state. Only the working fields and
 the thermodynamic guess are seeded. The final recovered temperature
-carries its own Kelvin resolution. Source evaluation uses the newly
+carries its own Kelvin resolution. With turbulence enabled, a coupled move
+also seeds the [lagged cell conductivity](low_mach_turbulence.md#common-temperature-eddy-thermal-conductivity-and-interior-fourier-path).
+The turbulence equations still advance from accepted fields and the face
+conductances use the new geometry. Source evaluation uses the newly
 transported composition and stocks. Each height constructs a new provider,
 receipt, convergence history, heat comparison and participant trial.
 Nested solves have independent corrector budgets per height. Coupled solves share one budget.

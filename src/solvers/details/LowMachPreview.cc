@@ -82,12 +82,8 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::run() -> std::optiona
             {
                 // Keep only numerical guesses. No Trial, receiver, turbulence update
                 // or converged vessel receipt can be built from a provisional iterate.
-                collective_detail::collective_local_validation(mesh, "Coupled height iterate",
-                    [&]
-                    {
-                        vented->heights->latest.emplace().capture(mesh, trial, d->u, d->trial_flux,
-                            ale->face_mesh_fluxes(), history.temperature_resolution.take_recovered());
-                    });
+                collective_detail::collective_local_validation(
+                    mesh, "Coupled height iterate", [&] { capture_height_seed(); });
                 break;
             }
         }
@@ -243,6 +239,15 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_source_stage(
     }
 }
 
+void LowMachMixtureSolver::Implementation::LowMachPreview::capture_height_seed()
+{
+    auto& seed = vented->heights->latest.emplace();
+    seed.capture(
+        mesh, trial, d->u, d->trial_flux, ale->face_mesh_fluxes(), history.temperature_resolution.take_recovered());
+    if (vented->coupled && d->turbulence)
+        d->turbulence->copy_lagged_conductivity(seed.lagged_conductivity);
+}
+
 void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_state()
 {
     column_axis =
@@ -266,6 +271,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_stat
     d->trial_flux.sync_ghosts();
 
     prepare_accepted_caloric_state();
+    std::vector<double> conductivity_guess;
     if (vented && vented->heights && vented->heights->latest)
     {
         auto& heights = *vented->heights;
@@ -276,6 +282,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_stat
             guess.cells = std::move(prior.cells);
             guess.thermodynamic_pressure = prior.pressure;
             history.temperature_resolution.seed_guess(std::move(prior.resolution));
+            conductivity_guess = std::move(prior.lagged_conductivity);
             // Only the nonlinear iterate changes. Old density, velocity, EOS volumes and inventories
             // are frozen above. Transport still starts with trial = accepted on every corrector.
             d->publish_fields(guess, false, ale->new_cell_volumes());
@@ -294,7 +301,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_stat
         wall_recipient = vessel_thermal->recipient_phase();
     }
     if (d->turbulence)
-        d->turbulence->begin_preview(d->options, accepted, ale, vented);
+        d->turbulence->begin_preview(d->options, accepted, ale, vented, conductivity_guess);
 }
 
 void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_caloric_state()
@@ -493,8 +500,7 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_preview() -> T
             for (size_t f = 0; f < staged.face_flux.size(); ++f)
                 staged.face_flux[f] = d->trial_flux.local_value(static_cast<LO>(f));
             if (vented && vented->heights)
-                vented->heights->latest.emplace().capture(mesh, trial, d->u, d->trial_flux, ale->face_mesh_fluxes(),
-                    history.temperature_resolution.take_recovered());
+                capture_height_seed();
             if (!qbmm_families.empty())
             {
                 qbmm_detail::validate_stamps(d->options, trial);

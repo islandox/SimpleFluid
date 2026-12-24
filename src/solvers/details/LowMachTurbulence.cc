@@ -255,21 +255,32 @@ void State::initialize(const Flow::Options& options, Flow::State& accepted, cons
 }
 
 void State::begin_preview(const Flow::Options& options, const Flow::State& accepted,
-    const FVM::ALEControlVolumeState* ale, const vented_detail::Boundary* vented)
+    const FVM::ALEControlVolumeState* ale, const vented_detail::Boundary* vented,
+    std::span<const double> conductivity_guess)
 {
     validate_no_drift(*m->mesh, accepted.cells);
     m->ensure_wall_distance(options, vented, d_accepted_snapshot.get());
     m->last_fourier_faces.clear();
     m->last_fourier_active = false;
     m->reynolds_stress_force.put_scalar(Vector{});
-    // Start each trial's lagged conductivity from the accepted turbulence snapshot on trial wall distance.
+    // The first Fourier exchange uses a lagged cell coefficient. Rebuild its
+    // face conductances on this geometry and re-evaluate the closure before
+    // the residual check. Never carry wall distances, k or omega candidates.
     m->trial_nu_t.owned_data().update(1.0, m->nu_t.owned_data(), 0.0);
     m->trial_mu_t.owned_data().update(1.0, m->mu_t.owned_data(), 0.0);
-    m->trial_k_t.owned_data().update(1.0, m->k_t.owned_data(), 0.0);
+    if (conductivity_guess.empty())
+        m->trial_k_t.owned_data().update(1.0, m->k_t.owned_data(), 0.0);
+    else
+        Impl::write_scalar_values(conductivity_guess, m->trial_k_t);
     m->trial_nu_t.sync_ghosts();
     m->trial_mu_t.sync_ghosts();
     m->trial_k_t.sync_ghosts();
     (void) ale;
+}
+
+void State::copy_lagged_conductivity(std::vector<double>& out) const
+{
+    Impl::copy_scalar_values(m->trial_k_t, out);
 }
 
 std::shared_ptr<const Candidate> State::capture_candidate(const Flow::Options& options) const
