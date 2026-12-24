@@ -1,11 +1,11 @@
 /** @file LowMachPreviewProjection.cc
  * @brief Project the carrier flux and enforce convergence, exhaustion and Fourier relaxation.
  */
-#include "solvers/details/LowMachPreview.hh"
 #include "FVM/ALEControlVolumeState.hh"
 #include "equations/CollectiveValidation.hh"
 #include "equations/details/LowMachPressureFace.hh"
 #include "solvers/details/LowMachHydrostatic.hh"
+#include "solvers/details/LowMachPreview.hh"
 #include "solvers/details/LowMachSourceStage.hh"
 #include "solvers/details/LowMachTurbulence.hh"
 #include "solvers/details/LowMachVentedSurface.hh"
@@ -58,8 +58,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_predictor(
                 else if (balanced_forcing)
                     pressure_difference = balanced_pressure_residual(
                         pressure_difference, mean_density, *force, mesh.cell_center_vector(face, owner));
-                const auto response =
-                    low_mach_pressure_detail::pressure_response(mesh, face, owner, dt / mean_density);
+                const auto response = low_mach_pressure_detail::pressure_response(mesh, face, owner, dt / mean_density);
                 double flux = velocity.dot(mesh.face_area_vector(face)) - response.normal * pressure_difference;
                 if (d->composite_skew)
                 {
@@ -322,9 +321,15 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::update_corrector_gues
     // damps the thermal step to suppress a Fourier reversal.
     constexpr double relaxed_step = .25;
     const bool tvd_mc = d->options.qbmm_model.linear_slope_limiter == QbmmModelOptions::LinearSlopeLimiter::TvdMc;
-    const bool relax_fourier = linear && forced_explicit_family && physical_convergence &&
-                               gross_residual_evaluations.back().winner &&
-                               gross_residual_evaluations.back().winner->fourier_stage.has_value();
+    const bool late_fourier = physical_convergence && !gross_residual_evaluations.empty() &&
+                              gross_residual_evaluations.back().winner &&
+                              gross_residual_evaluations.back().winner->fourier_stage.has_value();
+    const bool relax_fourier = linear && forced_explicit_family && late_fourier;
+    // A converged carrier flux can still yield alternating mass and energy
+    // solve errors on nearly isothermal contacts. Retain refinement for
+    // this height only, using the same global comparison on every rank.
+    history.refine_fourier_transport |= vented && d->composite_skew && has_eqmom && use_multi_rhs_transport &&
+                                        late_fourier && result.maximum_event_residual > 1.;
     // Keep damping the grouped solve once late Fourier correction begins on a layered mesh.
     // Returning to the full step when a residual crosses its limit can restart the oscillation.
     history.relax_grouped_fourier_coupling |= relax_fourier && result.transport_multi_rhs.active_columns > 0 &&

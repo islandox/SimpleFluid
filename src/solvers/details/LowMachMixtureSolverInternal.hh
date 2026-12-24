@@ -263,6 +263,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::Implementation
     void transport_unbound_carriers(const State& accepted_state, State& trial_state,
         const std::vector<std::unique_ptr<low_mach_detail::FaceField>>& phase_fluxes, double dt,
         int corrector_iteration, Diagnostics& statistics, std::vector<CarrierSpeciesSlot>& species_slots,
-        double& local_caloric_transport, double& local_energy_transport, const FVM::ALEControlVolumeState* ale);
+        double& local_caloric_transport, double& local_energy_transport, const FVM::ALEControlVolumeState* ale,
+        bool refine_fourier_transport);
 };
 } // namespace SimpleFluid::Reacting

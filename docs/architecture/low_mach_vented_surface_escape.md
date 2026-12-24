@@ -82,6 +82,22 @@ In vented mode:
 
 ### Viscous convergence on a composite
 
+A small change in the projected flux can still alter the last digits of
+the transported species and energy enough to reverse a weak heat packet.
+On a skew vented composite with sectional EQMOM and grouped carrier
+transport, a failing Fourier winner after physical convergence enables
+transport refinement for the remaining correctors at that elevation.
+Every rank uses the same global winner, including ranks without cells.
+
+For each active species or energy column whose relative local balance
+defect exceeds binary64 epsilon, the solver requests one conservative
+upwind sweep if the column has a remaining iteration and has not already
+been refined. The existing componentwise balance and stored-matrix
+residual checks apply again. The solver recomputes the heat and compares
+it with the previous packet. The refinement changes neither the heat
+comparison threshold nor the configured iteration budgets. A new height
+starts with the ordinary transport solve.
+
 A provisional elevation can satisfy the compatible material balance while
 its global volume, local occupancy or physical continuity still prevents
 commit. In nearly stationary flow, updating the already converged
@@ -100,7 +116,11 @@ compares the resulting phase energies and the plan against the prior evaluation.
 The Kelvin uncertainty attached to a Fourier contact follows its input
 temperature. A repeated input retains the same bound. The newly recovered
 uncertainty replaces it only when the solver advances the temperature
-guess and applies the Fourier correction.
+guess and applies the Fourier correction. With sectional EQMOM the
+[final caloric root](low_mach_reacting_flow.md#temperature-resolution-in-the-fourier-comparison)
+supplies that resolution even before the first bubble birth. This
+comparison still has to pass before a viscous-only repeat or a new
+height trial can begin.
 Each repeat consumes the usual corrector and source evaluation budget.
 Transport, sources, momentum and pressure projection all run again.
 

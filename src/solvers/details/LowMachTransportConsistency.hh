@@ -504,8 +504,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL BatchedWorkspace
         const std::array<int, 5> local{
             !cell_import || owned_cell_map != cell_owned_map || overlap_cell_map != cell_overlap_map,
             !face_import || owned_face_map != face_owned_map_now || overlap_face_map != face_overlap_map_now,
-            wrong_width(conc_owned) || wrong_width(conc_overlap),
-            wrong_width(face_owned) || wrong_width(face_overlap),
+            wrong_width(conc_owned) || wrong_width(conc_overlap), wrong_width(face_owned) || wrong_width(face_overlap),
             store_residual && wrong_width(residual_mv)};
         std::array<int, 5> refresh{};
         Teuchos::reduceAll(*cell_owned_map->getComm(), Teuchos::REDUCE_MAX, static_cast<int>(local.size()),
@@ -577,7 +576,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline BatchedResult enforce_batch(const SP<const Flow
     const Flow::Pack::multi_vector_type& solution_owned, std::vector<std::vector<double>>& new_amounts,
     const Flow::Pack::matrix_type& matrix, const Flow::Pack::multi_vector_type& rhs, LinearSolveStatistics linear,
     const LinearSolverOptions& options, double physical_tolerance, const FVM::ALEControlVolumeState* ale,
-    BatchedWorkspace& ws)
+    BatchedWorkspace& ws, bool refine_fourier_transport)
 {
     const auto repair_start = std::chrono::steady_clock::now();
     const auto& mesh = *grid;
@@ -596,8 +595,8 @@ SIMPLEFLUID_SOLVERS_LOCAL inline BatchedResult enforce_batch(const SP<const Flow
         return result;
     }
 
-    if (quantities.size() != ncols || active_columns.size() != ncols ||
-        solution_owned.getNumVectors() != ncols || rhs.getNumVectors() != ncols)
+    if (quantities.size() != ncols || active_columns.size() != ncols || solution_owned.getNumVectors() != ncols ||
+        rhs.getNumVectors() != ncols)
     {
         throw std::invalid_argument("Low-Mach batched transport consistency column count mismatch.");
     }
@@ -887,7 +886,16 @@ SIMPLEFLUID_SOLVERS_LOCAL inline BatchedResult enforce_batch(const SP<const Flow
                     result.linear.column_statistics[k].achieved_tolerance = achieved;
                     result.linear.column_statistics[k].converged = col_conv;
                 }
-                if (col_conv && (global_restart[k] == 0 || result.column_refinements[k] > 0))
+                // For a late Fourier failure, spend at most one remaining iteration
+                // on a conservative upwind sweep of each under-resolved thermal
+                // operand. The next pass rechecks the same local and CRS gates.
+                const int iterations = k < result.linear.column_statistics.size()
+                                           ? result.linear.column_statistics[k].iterations
+                                           : result.linear.iterations;
+                const bool refine = refine_fourier_transport && quantities[k] != Quantity::Population &&
+                                    result.column_refinements[k] == 0 && iterations < options.max_iterations &&
+                                    global_errors[k] > std::numeric_limits<double>::epsilon() / physical_tolerance;
+                if (!refine && col_conv && (global_restart[k] == 0 || result.column_refinements[k] > 0))
                 {
                     // Freeze accepted column so slower columns never alter its returned fields or packets.
                     column_done[k] = true;
@@ -912,8 +920,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline BatchedResult enforce_batch(const SP<const Flow
                 std::ostringstream message;
                 message.precision(17);
                 message << "Low-Mach local transport exhausted the original scalar iteration budget: column=" << k
-                        << ", local balance=" << global_errors[k]
-                        << ", Krylov iterations=" << col_krylov_iters
+                        << ", local balance=" << global_errors[k] << ", Krylov iterations=" << col_krylov_iters
                         << ", remaining iterations=" << remaining_iterations
                         << ", balance refinements=" << result.column_refinements[k];
                 throw std::runtime_error(message.str());

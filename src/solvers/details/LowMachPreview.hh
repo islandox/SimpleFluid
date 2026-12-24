@@ -116,6 +116,7 @@ private:
         std::optional<MaterialChecks> held_material_guess;
         bool rounded_hydrostatic_rest = false;
         bool relax_grouped_fourier_coupling = false;
+        bool refine_fourier_transport = false;
     } history;
 
     // Data retained across the transport, source and pressure phases of exactly one iteration.

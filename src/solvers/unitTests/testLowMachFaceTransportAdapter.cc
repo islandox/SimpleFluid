@@ -529,6 +529,74 @@ TEST(LowMachFaceTransportTest, FourierInversionResolutionDistinguishesJitterFrom
         EXPECT_GT(residual, 1.);
 }
 
+TEST(LowMachFaceTransportTest, SectionalRecoveryStillRejectsResolvedHeatOnAnAlmostIsothermalContact)
+{
+    namespace N = R::native_eqmom_test;
+    // Give the upper cell a large but admissible energy reference. Its
+    // caloric seed can satisfy the energy test with a residual larger than
+    // the lower cell's entire temperature increment times its heat capacity.
+    constexpr double reference = 4096.;
+    N::Problem p(
+        N::grid({0., 1., 2.}), [](Flow::Vector x)
+        { return x.z < 1. ? N::Seed{{}, {}, {}, .75} : N::Seed{{}, {}, {}, .5, .25}; }, N::Scheme::KineticEuler);
+    p.liquid = R::make_linear_compressible_mixture_liquid(p.catalog, N::bounds,
+        [](std::span<const double> x)
+        {
+            return R::LinearCompressibleMixtureLiquid{N::initial_temperature, N::initial_pressure, N::liquid_density,
+                N::heat_capacity, 0., 0., x[1] > 0 ? reference : N::reference_energy, 0., 0.};
+        });
+    for (auto& cell : p.initial.cells)
+    {
+        auto& liquid = cell.phases[N::liquid_phase];
+        liquid.thermodynamics = p.liquid;
+        if (liquid.moles[1] > 0)
+            liquid.internal_energy = .75 * reference;
+    }
+    p.initialize();
+    auto controls = p.reacting([](const auto&) { return R::EqmomEventBatch{}; });
+    controls.maximum_correctors = 2;
+    controls.source_identity = "small asymmetric heating";
+    controls.source = [&](const R::CoupledReactionContext& context, double)
+    {
+        R::ReactionSourceInput source;
+        source.heat.integratedEnergy =
+            p.mesh->cell_centroid(static_cast<LO>(context.owned_cell)).z < 1. ? 0x1p-39 : 0x1p-37;
+        return source;
+    };
+    const auto fingerprint = p.catalog->fingerprint();
+    controls.face_transport = {{.identity = "weak contact",
+        .schema_fingerprint = fingerprint,
+        .physical_phase = N::liquid_phase,
+        .fourier = R::MixtureFourierLaw{"constant conductance", 1, fingerprint, [](const auto&) { return 2.; }}}};
+    N::Coupler controller(p.flow, std::move(controls));
+    const auto epoch = p.mesh->geometry_epoch();
+    try
+    {
+        (void) controller.preview(N::dt);
+        FAIL() << "A resolved change in the signed Fourier packet passed the gross gate.";
+    }
+    catch (const Flow::SourceCorrectorExhausted& error)
+    {
+        const auto history = error.gross_residual_evaluations();
+        ASSERT_EQ(history.size(), 2u);
+        ASSERT_TRUE(history.back().winner);
+        const auto& face = *history.back().winner;
+        EXPECT_EQ(face.fourier_stage, 0u);
+        EXPECT_EQ(face.previous_packet, 0.);
+        // A tolerance times G*dt*T would hide this change. Only the two
+        // facing operand bounds may be deducted from the measured heat.
+        const double magnitude = std::abs(face.current_packet);
+        const double allowance = face.current_packet > 0 ? face.current_decrease + face.previous_increase
+                                                         : face.current_increase + face.previous_decrease;
+        EXPECT_LT(magnitude, face.relative_tolerance * 2. * N::dt * N::initial_temperature);
+        EXPECT_GT(magnitude, 10 * allowance);
+        EXPECT_EQ(face.scale, magnitude);
+        EXPECT_GT(history.back().normalized_residual, 1.);
+    }
+    EXPECT_EQ(p.mesh->geometry_epoch(), epoch);
+    EXPECT_EQ(p.flow->state().time, 0.);
+}
+
 TEST(LowMachFaceTransportTest, AnnularCompositeFourierMatchesLinearNormalFluxAcrossALEEpochs)
 {
     using Factory = S::AnnularSemiStructuredMeshFactory;
@@ -1374,8 +1442,8 @@ TEST(LowMachFaceTransportTest, NetSourceCannotEraseFiniteStockAfterHugeDepletion
 {
     F::LocalSourceAccumulator sums;
     sums.reset(1, 1, 1);
-    sums.add_material(0, 0, 0, -1e20);  // Chemistry exhausts the transported donor.
-    sums.add_material(0, 0, 0, 1.);     // A later physical face stage credits one real mole.
+    sums.add_material(0, 0, 0, -1e20); // Chemistry exhausts the transported donor.
+    sums.add_material(0, 0, 0, 1.);    // A later physical face stage credits one real mole.
     const auto packets = sums.finalize();
     EXPECT_DOUBLE_EQ(packets[0].species_moles[0][0], -1e20);
     EXPECT_THROW(F::validate_source_endpoint(1e20, packets[0].species_moles[0][0], 1.), std::invalid_argument);

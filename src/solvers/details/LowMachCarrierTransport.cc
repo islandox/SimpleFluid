@@ -270,6 +270,7 @@ struct LowMachMixtureSolver::Implementation::UnboundCarrierTransport
     double& local_caloric_transport;
     double& local_energy_transport;
     const FVM::ALEControlVolumeState* ale;
+    bool refine_fourier_transport;
 
     const std::size_t nc = accepted_state.cells.size();
     const std::size_t np = solver.eos.size();
@@ -628,7 +629,7 @@ void LowMachMixtureSolver::Implementation::UnboundCarrierTransport::transport_gr
     const auto consistent = transport_consistency_detail::enforce_batch(solver.mesh, old_spans, columns.quantities,
         columns.active, *phase_fluxes[columns.phase], dt, buffer_mv, new_amounts, *system.matrix, *system.rhs,
         linear_result, solver.options.linear, solver.options.conservation_relative_tolerance, ale,
-        solver.transport_workspaces[group_index]);
+        solver.transport_workspaces[group_index], refine_fourier_transport);
 
     statistics.transport_linear.add(consistent.linear);
     statistics.transport_consistency_refinements += consistent.total_refinements;
@@ -644,10 +645,10 @@ void LowMachMixtureSolver::Implementation::UnboundCarrierTransport::transport_gr
 void LowMachMixtureSolver::Implementation::transport_unbound_carriers(const State& accepted_state, State& trial_state,
     const std::vector<std::unique_ptr<FaceField>>& phase_fluxes, double dt, int corrector_iteration,
     Diagnostics& statistics, std::vector<CarrierSpeciesSlot>& species_slots, double& local_caloric_transport,
-    double& local_energy_transport, const FVM::ALEControlVolumeState* ale)
+    double& local_energy_transport, const FVM::ALEControlVolumeState* ale, bool refine_fourier_transport)
 {
     UnboundCarrierTransport{*this, accepted_state, trial_state, phase_fluxes, dt, statistics, species_slots,
-        local_caloric_transport, local_energy_transport, ale}
+        local_caloric_transport, local_energy_transport, ale, refine_fourier_transport}
         .run(corrector_iteration);
 }
 } // namespace SimpleFluid::Reacting

@@ -39,8 +39,12 @@ struct SIMPLEFLUID_SOLVERS_LOCAL ThermalRecovery
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL std::vector<EqmomEquilibriumPhaseClosure> conditioned_phase_closures(
     const LowMachMixtureSolver::CellState& cell, const LowMachMixtureSolver::Options& options,
     const SourceBatch* sources, std::size_t owned_cell);
+/** Recover the final common-temperature endpoint at carrier pressure.
+ * When requested, fill the physical phase slots with the final caloric
+ * resolution in kelvins for the next Fourier guess. Absent slots receive zero.
+ */
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL ThermalRecovery recover_work(const LowMachMixtureSolver::CellState& cell,
     const LowMachMixtureSolver::Options& options, const SourceBatch* sources, std::size_t owned_cell,
     std::span<const double> advected_volumes, double carrier_pressure,
-    std::optional<double> conditioned_total_energy = {});
+    std::optional<double> conditioned_total_energy = {}, std::span<double> temperature_resolution = {});
 } // namespace SimpleFluid::Reacting::eqmom_native_detail

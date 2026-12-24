@@ -955,6 +955,203 @@ struct VentedGas
     VentedGas& operator=(const VentedGas&) = delete;
 };
 
+TEST_F(LowMachAnnularComposite, HeatedHydrostaticCapConvergesWithInitiallyIsothermalContacts)
+{
+    // Reduce the first heated step to a mitered annulus with empty
+    // dispersed stock and no chemistry. Radial heating keeps the azimuthal
+    // contacts initially isothermal while depositing a finite energy packet.
+    constexpr double dt = .005, p0 = 101325., t0 = 298.15, rho0 = 1534., cp = 2694.;
+    constexpr double alpha = .00045, chi = 4.e-9, gravity = -9.81, mu = .002, conductivity = .55;
+    constexpr double volumetric_power = 5.6576e9;
+    constexpr ThermodynamicBounds liquid_bounds{250., 400., .5 * p0, 1.5 * p0};
+    const Annulus grid(true, true, .15, .02);
+    const auto& mesh = *grid.mesh;
+    const auto catalog = std::make_shared<const SpeciesCatalog>(
+        std::vector<SpeciesDefinition>{{1, "solution", 1., {{"L", 1}}, {SpeciesPhase::Liquid}},
+            {2, "vapor", 1., {{"V", 1}}, {SpeciesPhase::Dispersed}}});
+    const auto fingerprint = catalog->fingerprint();
+    const auto liquid = std::make_shared<const MixtureThermodynamics>(catalog, liquid_bounds, EOSKind::Liquid,
+        [](double t, double p, std::span<const double>)
+        {
+            // Gibbs-consistent compressible extension of the heated liquid's ambient-pressure law.
+            const double factor = 1. - alpha * (t - t0);
+            const double v0 = 1. / (rho0 * factor);
+            const double v0_t = alpha * v0 / factor;
+            const double v0_tt = 2. * alpha * v0_t / factor;
+            const double dp = p - p0;
+            const double v_p = -chi / rho0;
+            const double v = v0 + v_p * dp;
+            const double h = cp * t + (v0 - t * v0_t) * dp + .5 * v_p * dp * dp;
+            return MixtureThermodynamicPoint{.density = 1. / v,
+                .internal_energy = h - p * v,
+                .enthalpy = h,
+                .internal_energy_temperature = cp - t * v0_tt * dp - p * v0_t,
+                .internal_energy_pressure = -t * v0_t - p * v_p,
+                .density_temperature = -v0_t / (v * v),
+                .density_pressure = -v_p / (v * v),
+                .dynamic_viscosity = mu,
+                .thermal_conductivity = conductivity};
+        });
+    const auto gas =
+        make_ideal_gas_mixture(catalog, std::vector<IdealGasCaloricSpecies>(2, {20., t0, 0.}), liquid_bounds);
+
+    Flow::Options flow_options;
+    flow_options.minimum_pressure = liquid_bounds.minimum_pressure;
+    flow_options.maximum_pressure = liquid_bounds.maximum_pressure;
+    flow_options.linear.backend = LinearSolverBackend::Gmres;
+    flow_options.linear.preconditioner = LinearPreconditioner::MueLu;
+    flow_options.linear.tolerance = 1.e-10;
+    flow_options.linear.max_iterations = 1000;
+    flow_options.linear.verbosity = 0;
+    flow_options.phase_roles = {{Flow::PhaseRole::BulkLiquid, "solution"}, {Flow::PhaseRole::DispersedGas, "vapor"}};
+    constexpr auto cubic = EqmomCoordinateKind::CubeRootPhysicalMass;
+    const auto family = std::make_shared<const EqmomPopulationSchema>(catalog, fingerprint, "vapor",
+        flow_options.phase_roles[1], 1.e-12, std::vector<EqmomMassFraction>{{1, 0.}, {2, 1.}},
+        std::vector<EqmomSegmentSpec>{
+            {1.e-13, std::numeric_limits<double>::infinity(), EqmomKernelKind::ShiftedGamma, 2, 4, 0, cubic}},
+        EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::Unbounded);
+    flow_options.eqmom_families = {nullptr, family};
+    flow_options.eqmom_model.scheme = EqmomTransportScheme::KineticEuler;
+    flow_options.eqmom_slip_laws = {
+        nullptr, std::make_shared<const Flow::EqmomNativeSlipLaw>(Flow::EqmomNativeSlipLaw{"constant axial vapor slip",
+                     1, fingerprint, [](const auto&, const auto&) { return Vector{0., 0., .01}; }, {}})};
+    flow_options.mixture_dynamic_viscosity = [](auto, auto) { return mu; };
+    flow_options.qbmm_eos_law_identities = {
+        ThermalLawIdentity{"heated compressible liquid", 1, fingerprint}, std::nullopt};
+    flow_options.qbmm_mixture_viscosity_identity = ThermalLawIdentity{"heated liquid viscosity", 1, fingerprint};
+    flow_options.wall_momentum.policy = Flow::WallMomentumPolicy::PhysicalViscousWalls;
+    flow_options.wall_momentum.stress = Flow::ViscousStressForm::FullNewtonianDeviatoric;
+    for (const auto& name : grid.fixed_walls)
+        flow_options.wall_momentum.patches[name] = {};
+    flow_options.wall_momentum.patches["zmax"].condition = Flow::WallVelocityCondition::MovingFreeSurfaceCap;
+    const auto flow = std::make_shared<Flow>(grid.mesh, std::vector{liquid, gas}, flow_options);
+    const std::vector<double> empty_gas(2, 0.);
+    const auto empty_shape = eqmom_initialize_monodisperse(*family, 0., empty_gas);
+
+    Flow::State initial;
+    initial.thermodynamic_pressure = p0;
+    std::vector<double> cell_power;
+    double initial_mass = 0., initial_energy = 0., local_power = 0.;
+    {
+        const auto lease = acquire_mesh_execution(mesh);
+        for (size_t c = 0; c < mesh.num_owned_cells(); ++c)
+        {
+            const auto cell = static_cast<LO>(c);
+            const auto center = mesh.cell_centroid(cell);
+            const double volume = mesh.cell_volume(cell);
+            const double head = rho0 * gravity * (center.z - height);
+            const double pressure = p0 + 2. * head / (1. + std::sqrt(1. - 2. * chi * head));
+            const auto point = liquid->evaluate(t0, pressure, std::array{1., 0.});
+            const double mass = point.density * volume;
+            const double energy = mass * point.internal_energy;
+            auto& row = initial.cells.emplace_back();
+            row.mechanical_pressure = pressure - p0;
+            row.phases = {{liquid, {mass, 0.}, pressure, energy, t0}, {gas, empty_gas, pressure, 0., 0.}};
+            row.phase_numbers = {std::nullopt, 0.};
+            row.eqmom_shape = {std::nullopt, empty_shape};
+            initial_mass += mass;
+            initial_energy += energy;
+            const double radius = std::hypot(center.x, center.y);
+            const double shape = 1. + .2 * (.5 - (radius - .04) / (.25 - .04)) + .05 * (center.z / height - .5);
+            local_power += cell_power.emplace_back(volumetric_power * shape * volume);
+        }
+    }
+    flow->initialize(std::move(initial));
+    ReactingMixtureOptions reacting;
+    reacting.maximum_correctors = 20;
+    reacting.mechanism = std::make_shared<const ReactionMechanism>(
+        catalog, std::vector<ReactionDefinition>{}, liquid->energy_convention());
+    reacting.phases = {{SpeciesPhase::Liquid}, {SpeciesPhase::Dispersed, "vapor", {}}};
+    reacting.body_acceleration = Vector{0., 0., gravity};
+    reacting.source_identity = "prescribed radial heat";
+    reacting.source = [&cell_power](const CoupledReactionContext& context, double step)
+    {
+        ReactionSourceInput source;
+        source.heat.integratedEnergy = step * cell_power.at(context.owned_cell);
+        return source;
+    };
+    reacting.face_transport = {{.identity = "heated annular Fourier contacts",
+        .schema_fingerprint = fingerprint,
+        .physical_phase = 0,
+        .fourier = MixtureFourierLaw{"annular liquid conduction", 1, fingerprint,
+            [](const MixtureFaceContext& face) { return conductivity * face.area / face.center_distance; }}}};
+    auto surface = grid.surface();
+    surface.ambient_pressure = p0;
+    surface.coupling.minimum_absolute_pressure = flow_options.minimum_pressure;
+    surface.coupling.maximum_absolute_pressure = flow_options.maximum_pressure;
+    surface.maximum_height_iterations = 30;
+    surface.level_relative_tolerance = 0.;
+    surface.escape_eqmom = true;
+    reacting.vented_surface = std::make_shared<const MixtureVentedSurfaceOptions>(std::move(surface));
+
+    Coupler controller(flow, std::move(reacting));
+    const auto epoch = mesh.geometry_epoch();
+    const auto trial = [&]
+    {
+        try
+        {
+            return controller.preview(dt);
+        }
+        catch (const Flow::SourceCorrectorExhausted& error)
+        {
+            const auto& last = error.gross_residual_evaluations().back();
+            if (last.winner && last.winner->fourier_stage)
+            {
+                const auto& face = *last.winner;
+                const double facing_bound = face.current_packet >= face.previous_packet
+                                                ? face.current_decrease + face.previous_increase
+                                                : face.previous_decrease + face.current_increase;
+                ADD_FAILURE() << std::setprecision(17) << "Evaluation " << last.evaluation << " face "
+                              << face.geometry_face.value() << " Fourier residual " << last.normalized_residual
+                              << ", signed packets " << face.previous_packet << " -> " << face.current_packet
+                              << " J, facing bound " << facing_bound << " J";
+            }
+            throw;
+        }
+    }();
+    const auto& diagnostics = trial.diagnostics();
+    const auto& accepted = diagnostics.flow;
+    EXPECT_EQ(accepted.correctors, accepted.source_evaluations);
+    EXPECT_LE(accepted.correctors, 12);
+    EXPECT_LE(accepted.maximum_event_residual, 1.);
+    RecordProperty("source_correctors", accepted.correctors);
+    record_metric("gross_residual", accepted.maximum_event_residual);
+    EXPECT_TRUE(accepted.pressure_linear.converged);
+    EXPECT_LE(accepted.pressure_linear.achieved_tolerance, flow_options.linear.tolerance);
+    EXPECT_GT(accepted.kinetic_substeps, 0);
+    EXPECT_GT(diagnostics.vented_surface->geometry_elevation, height);
+    EXPECT_EQ(mesh.geometry_epoch(), epoch);
+
+    double mass = 0., energy = 0., sweep = 0.;
+    for (const auto& cell : trial.state().cells)
+    {
+        EXPECT_GT(cell.phases[0].temperature, t0);
+        EXPECT_EQ(cell.phases[1].moles, empty_gas);
+        EXPECT_EQ(cell.phases[1].internal_energy, 0.);
+        EXPECT_EQ(cell.phase_numbers[1], 0.);
+        mass += cell.phases[0].moles[0];
+        energy += cell.phases[0].internal_energy;
+    }
+    for (const auto face : flow->volume_flux().owned_face_ids())
+        if (mesh.is_geometry_exterior_face(face))
+        {
+            const auto& packet = trial.owned_phase_transport()[flow->volume_flux().owned_row(face)];
+            EXPECT_EQ(packet.carrier_volume_flux, packet.mesh_volume_flux);
+            sweep += packet.mesh_volume_flux;
+        }
+    const double prescribed_heat = dt * global_sum(mesh, local_power);
+    const double conservation = flow_options.conservation_relative_tolerance;
+    EXPECT_NEAR(diagnostics.external_heat, prescribed_heat, conservation * prescribed_heat);
+    EXPECT_NEAR(global_sum(mesh, mass - initial_mass), 0., conservation * global_sum(mesh, initial_mass));
+    EXPECT_NEAR(global_sum(mesh, energy - initial_energy), prescribed_heat + accepted.pressure_work,
+        conservation * global_sum(mesh, initial_energy));
+    EXPECT_NEAR(dt * global_sum(mesh, sweep), grid.area * (diagnostics.vented_surface->geometry_elevation - height),
+        1.e-12 * grid.area * height);
+    controller.commit(trial);
+    EXPECT_EQ(flow->state().time, dt);
+    EXPECT_EQ(grid.geometry->axial_edges().back(), diagnostics.vented_surface->geometry_elevation);
+}
+
 struct SplitColumn : CompositeVessel
 {
     explicit SplitColumn(double fine_right = 1.)

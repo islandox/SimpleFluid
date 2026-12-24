@@ -27,8 +27,8 @@ struct SectionalConditioning
 
 SectionalConditioning evaluate_sectional_conditioning(const Solver::CellState& transported,
     const Solver::Options& options, const FrozenInterphasePlan& plan, std::span<const double> caloric_energy_target,
-    std::span<const double> advected_volumes, double pressure, std::span<double> temperature_resolution,
-    const eqmom_native_detail::SourceBatch* sources, std::size_t owned_cell)
+    std::span<const double> advected_volumes, double pressure, const eqmom_native_detail::SourceBatch* sources,
+    std::size_t owned_cell)
 {
     auto prior_phases = transported.phases;
     for (std::size_t a = 0; a < prior_phases.size(); ++a)
@@ -37,8 +37,7 @@ SectionalConditioning evaluate_sectional_conditioning(const Solver::CellState& t
         eqmom_native_detail::conditioned_phase_closures(transported, options, sources, owned_cell);
     auto evaluated = conditioned_thermal_detail::evaluate_with_resolution(plan, prior_phases, caloric_energy_target,
         advected_volumes, pressure, options.thermal_mode,
-        {options.conservation_relative_tolerance, options.thermal_relative_tolerance}, temperature_resolution,
-        frozen_phases);
+        {options.conservation_relative_tolerance, options.thermal_relative_tolerance}, {}, frozen_phases);
     NativeSum energy;
     for (std::size_t a = 0; a < prior_phases.size(); ++a)
     {
@@ -90,12 +89,12 @@ CaloricCell recover_sectional(const Solver::CellState& transported, std::span<co
         if (conditioned_plan)
         {
             auto evaluated = evaluate_sectional_conditioning(transported, options, *conditioned_plan,
-                caloric_energy_target, advected_volumes, pressure, temperature_resolution, sources, owned_cell);
+                caloric_energy_target, advected_volumes, pressure, sources, owned_cell);
             conditioned = std::move(evaluated.evaluation);
             conditioned_total_energy = evaluated.total_energy;
         }
-        auto recovered = eqmom_native_detail::recover_work(
-            transported, options, sources, owned_cell, advected_volumes, pressure, conditioned_total_energy);
+        auto recovered = eqmom_native_detail::recover_work(transported, options, sources, owned_cell, advected_volumes,
+            pressure, conditioned_total_energy, temperature_resolution);
         NativeSum reservoir;
         for (const double energy : recovered.replay_external_energy)
             reservoir += energy;

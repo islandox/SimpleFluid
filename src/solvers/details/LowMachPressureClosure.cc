@@ -32,7 +32,7 @@ double LowMachMixtureSolver::Implementation::PressureClosure::constrain_pressure
     collective_detail::collective_local_validation(mesh, "Low-Mach pressure validity interval",
         [&]
         {
-            if (!thermal_batch || !has_fourier_stages)
+            if (!has_fourier_stages || (!thermal_batch && !sectional_thermal))
                 conditioned_temperature_resolution.clear();
             else if (conditioned_temperature_resolution.empty() && nc != 0)
                 conditioned_temperature_resolution.assign(nc, std::vector<double>(np));

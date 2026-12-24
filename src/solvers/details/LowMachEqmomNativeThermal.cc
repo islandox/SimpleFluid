@@ -308,7 +308,7 @@ std::vector<EqmomEquilibriumPhaseClosure> conditioned_phase_closures(
 
 ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Options& options, const SourceBatch* sources,
     std::size_t owned_cell, std::span<const double> advected_volumes, double pressure,
-    std::optional<double> conditioned_total_energy)
+    std::optional<double> conditioned_total_energy, std::span<double> temperature_resolution)
 {
     if (!(pressure > 0 && std::isfinite(pressure)))
         throw EqmomCaloricRangeError("Native sectional EQMOM needs positive carrier pressure.");
@@ -338,6 +338,9 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
         }
     }
 
+    check(temperature_resolution.empty() || temperature_resolution.size() == count,
+        "Sectional Fourier resolution must follow the physical phase layout.");
+    double radius = 0.;
     auto seed = temperature_seed(cell);
     for (std::size_t a = 0; a < count; ++a)
     {
@@ -398,6 +401,22 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
         auto evaluated =
             eqmom_thermal_detail::evaluate_eqmom_thermal_replay(config, input, pressure, {others.closures, seed});
         seed = evaluated.final.temperature_K;
+        if (!temperature_resolution.empty())
+        {
+            // Only the final common-temperature root supplies the next Fourier guess.
+            // Convert its measured defect and one rounding of each side of the
+            // extensive energy balance to kelvins. Cap both contributions on
+            // the sensible scale, even for a large formation reference.
+            const auto& root = evaluated.final;
+            constexpr double eps = std::numeric_limits<double>::epsilon();
+            constexpr double u = .5 * eps;
+            const double operands = u * std::abs(root.total_internal_energy_J) + u * std::abs(input.advected_energy_J) +
+                                    u * std::abs(external_energy.value() + evaluated.external_energy_J) +
+                                    (u * pressure) * root.total_volume_m3 + (u * pressure) * input.work_volume_m3;
+            const double limit = eps * root.temperature_K;
+            radius = std::min(limit, std::abs(root.energy_residual_J) / root.dresidual_dT) +
+                     std::min(limit, operands / root.dresidual_dT);
+        }
         external_energy += evaluated.external_energy_J;
         external_tangent += evaluated.external_energy_pressure_tangent;
         result.replay_external_energy[a] = evaluated.external_energy_J;
@@ -414,6 +433,8 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
         check(matched_stock(phase.moles, cell.phases[a].moles),
             "Native EQMOM pressure replay differs from its applied species endpoint.");
         phase.moles = cell.phases[a].moles;
+        if (!temperature_resolution.empty())
+            temperature_resolution[a] = phase.temperature > 0 ? radius : 0.;
         const auto physical = sample_accepted_phase(result.cell, options, a);
         result.viscosities[a] = physical.viscosity;
         result.caloric_scales[a] = physical.caloric_scale;

@@ -176,6 +176,40 @@ temperature derivative of surface tension, even for a liquid contact.
 Each occupied family constrains the common temperature to its EOS and
 surface-tension intervals. Unpaired diffusion of sectional gas is excluded.
 
+### Temperature resolution in the Fourier comparison
+
+The signed heat comparison uses the gap between the two packet intervals
+divided by the gross relative tolerance times $\max(|Q_f^n|,|Q_f^{n-1}|)$,
+where the superscripts denote consecutive corrector evaluations. Overlapping
+intervals have zero gap. A nearly isothermal contact keeps its own heat
+scale. Using $G\Delta t\,T$ or the deposited cell energy as the denominator
+would hide resolved changes in a small heat flux.
+
+With native sectional EQMOM, the final common-temperature energy solve
+supplies the temperature even for an empty bubble family. At fixed carrier
+pressure let $R$ be the measured final energy residual, $C_R=\partial R/\partial T$
+its positive slope, and $B$ the sum of the magnitudes of the final and
+advected internal energies, net external replay energy and both $pV$ terms.
+The local first-order temperature resolution in kelvins is
+
+$$
+r_T = \min(\epsilon T, |R|/C_R) + \min(\epsilon T, (\epsilon/2)B/C_R).
+$$
+
+The second term accounts for binary64 rounding of the energy operands.
+The sensible scale caps both terms to prevent large formation references
+from hiding resolved changes in contact heat. Only the final replay
+supplies this estimate, including when
+an earlier pressure-conditioned stage prepared its energy target.
+Absent phases have zero radius.
+
+The implicit Fourier update carries the direct local response of this
+radius through the same heat capacity, step fraction and diagonal used
+for the temperature increment. Each signed two-point and least-squares
+term propagates the resulting radii together with the directional half
+spacings of its temperature operands. This affects only the comparison.
+The complete signed packet still enters the two energy balances.
+
 ## Physical Wall Momentum
 
 `Options::wall_momentum` selects the default `LegacyInviscidSlip` or

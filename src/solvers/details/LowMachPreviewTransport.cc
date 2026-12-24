@@ -1,10 +1,10 @@
 /** @file LowMachPreviewTransport.cc
  * @brief Transport phase inventories and reconstruct canonical material volumes and receipts.
  */
-#include "solvers/details/LowMachPreview.hh"
 #include "FVM/ALEControlVolumeState.hh"
-#include "equations/CollectiveValidation.hh"
 #include "FVM/CellOperators.hh"
+#include "equations/CollectiveValidation.hh"
+#include "solvers/details/LowMachPreview.hh"
 #include "solvers/details/LowMachQbmmLinearTransport.hh"
 #include "solvers/details/LowMachSourceStage.hh"
 #include "solvers/details/LowMachTransportConsistency.hh"
@@ -56,7 +56,8 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::transport_material(Co
     if (use_multi_rhs_transport)
     {
         d->transport_unbound_carriers(accepted, trial, current.phase_flux, dt, current.iteration, result,
-            current.species_slots, current.local_caloric_transport, current.local_energy_transport, ale);
+            current.species_slots, current.local_caloric_transport, current.local_energy_transport, ale,
+            history.refine_fourier_transport);
     }
     for (size_t a = 0; a < np; ++a)
     {
