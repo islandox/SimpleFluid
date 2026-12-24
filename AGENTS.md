@@ -10,6 +10,19 @@ any more specific directory guidance.
 - Commit, push, publish, or run broad benchmarks only when requested. Explain
   the need and get direction before running a full suite or toolchain matrix.
 
+## Repository references
+
+- Keep commit subjects and bodies, documentation, code, comments, diagnostics,
+  test names, and fixtures free of downstream project names, experiment names,
+  and external case or run identifiers. Describe the physical setup, numerical
+  behavior, or integration role instead.
+- Do not cite untracked or ignored files, machine-local paths, or private
+  reports as evidence. Use tracked repository-relative paths, published
+  citations, or reproducible commands with caller-selected output paths.
+  Preserve numerical inputs, measured results, failures, skips, and limitations.
+- Before committing, check both the staged diff and the proposed message for
+  these references, including identifiers and filenames.
+
 ## Before editing
 
 Read the relevant public header, implementation fragments, tests, and CMake
