@@ -6,6 +6,7 @@
 #include "FVM/details/OperatorDetails.hh"
 #include "equations/CollectiveValidation.hh"
 #include "solvers/details/LowMachEqmomNativeThermal.hh"
+#include "solvers/details/LowMachFourierScale.hh"
 #include "solvers/details/LowMachMixtureSolverInternal.hh"
 
 #include <Teuchos_CommHelpers.hpp>
@@ -310,9 +311,20 @@ double State::evaluate_turbulent_fourier_residual(const Flow::Options& options, 
                                                         mesh, f.face, f.owner, f.neighbor, kf_new)
                                                   : 0.0;
                 const double q_rec = dt * g_new * (t_rec_l - t_rec_r);
-                const double dq = std::abs(q_rec - f.heat_owner_to_neighbor);
-                const double q_scale = std::max({std::abs(q_rec), std::abs(f.heat_owner_to_neighbor),
-                    dt * g_new * std::max({t_rec_l, t_rec_r, 1.0})});
+                check(std::isfinite(q_rec), "Recovered turbulent Fourier heat is nonfinite.");
+                if (q_rec != f.heat_owner_to_neighbor)
+                {
+                    using fourier_thermal_detail::HeatScale;
+                    const auto scale = std::max(HeatScale::contact(g_new, dt, t_rec_l, t_rec_r),
+                        HeatScale::contact(f.conductance, dt, f.t_guess_owner, f.t_guess_neighbor));
+                    // Only rescale the subtraction when opposing packets could overflow.
+                    const double factor = std::max(std::abs(q_rec), std::abs(f.heat_owner_to_neighbor)) >
+                                                  std::numeric_limits<double>::max() / 2.
+                                              ? .5
+                                              : 1.;
+                    const double gap = std::abs(factor * q_rec - factor * f.heat_owner_to_neighbor);
+                    local_max = std::max(local_max, scale.normalized_gap(gap, tol, factor));
+                }
                 if (f.owned_owner)
                 {
                     const double temp = [&]
@@ -334,10 +346,6 @@ double State::evaluate_turbulent_fourier_residual(const Flow::Options& options, 
                         return t_rec_r;
                     }();
                     local_max = std::max(local_max, std::abs(t_rec_r - temp) / (tol * std::max(t_rec_r, 1.0)));
-                }
-                if (q_scale > 0.0)
-                {
-                    local_max = std::max(local_max, dq / (tol * q_scale));
                 }
             }
         });

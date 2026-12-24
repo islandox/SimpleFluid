@@ -676,6 +676,54 @@ TEST_F(LowMachTurbulenceTest, TinyWallNormalImpulseStillRequiresConvergedDeviato
         EXPECT_EQ(limited.flow->velocity().owned_value(static_cast<LO>(c)), before.cells[c].velocity);
 }
 
+TEST_F(LowMachTurbulenceTest, NearlyIsothermalExchangeUsesBothConductanceTemperatureScales)
+{
+    // Equal liquid cells exchange half their initial temperature difference.
+    // The prescribed eddy heat capacity drops eightfold at the midpoint.
+    // At that temperature the recovered heat vanishes. The lagged heat is
+    // within the thermal tolerance on its own conductance-temperature scale.
+    constexpr double dt = .25, jump = 0x1p-29, temperature = 300.;
+    constexpr double density = 1000., cp = 4000., cell_capacity = .5 * density * cp;
+    constexpr double nu_t = .5, conductance = density * nu_t * cp / .5;
+    static_assert(dt * conductance == .5 * cell_capacity);
+    auto opts = base_flow_options();
+    ASSERT_LT(jump, opts.thermal_relative_tolerance * temperature);
+    ASSERT_GT(8. * jump, opts.thermal_relative_tolerance * temperature);
+    opts.maximum_correctors = 1;
+    opts.turbulence.model = TurbulenceModelType::SSTKOmega;
+    opts.turbulence.initial_wall_distance = .5;
+    opts.turbulence.initial_turbulent_kinetic_energy = 1.;
+    opts.turbulence.initial_specific_dissipation_rate = 2.;
+    opts.turbulence.turbulent_prandtl_number = 1.;
+    opts.turbulence.include_isotropic_reynolds_stress = false;
+    opts.turbulence.mixture_specific_heat_capacity = [](const auto& phases, auto)
+    {
+        const double delta = phases[0].temperature - temperature;
+        return delta > .25 * jump && delta < .75 * jump ? cp / 8. : cp;
+    };
+    auto mesh = make_box_mesh({0., .5, 1.}, {0., 1.}, {0., 1.}, {static_cast<size_t>(world_ranks()), 1, 1});
+    auto liquid = LiquidMixtureSetup::create(mesh, opts, temperature, density, cp, 0., 0., .01, 0.,
+        [](size_t, const Vector& center, Flow::CellState& cell, double)
+        {
+            if (center.x > .5)
+            {
+                cell.phases[0].temperature += jump;
+                cell.phases[0].internal_energy = cell_capacity * jump;
+            }
+        });
+    const auto trial = liquid.flow->preview(dt);
+    const auto& d = trial.diagnostics();
+    ASSERT_TRUE(d.turbulence);
+    EXPECT_EQ(d.correctors, 1);
+    const double heat = dt * conductance * jump;
+    EXPECT_NEAR(d.turbulence->integrated_turbulent_fourier_exchange_j, heat, 1.e-12 * heat);
+    for (const auto& cell : trial.state().cells)
+        EXPECT_NEAR(cell.phases[0].temperature, temperature + .5 * jump,
+            4 * std::numeric_limits<double>::epsilon() * temperature);
+    EXPECT_NEAR(fluid_internal_energy(*mesh, trial.state()), 2. * heat, 1.e-10 * heat);
+    EXPECT_EQ(liquid.flow->state().time, 0.);
+}
+
 TEST_F(LowMachTurbulenceTest, VariableDensityDistinguishesRhoKGradientReynoldsStressAndTurbulentConductivity)
 {
     const std::array<std::size_t, 3> x_part{static_cast<std::size_t>(world_ranks()), 1, 1};
@@ -813,6 +861,11 @@ TEST_F(LowMachTurbulenceTest, VariableDensityDistinguishesRhoKGradientReynoldsSt
         EXPECT_FALSE(d_lam.turbulence.has_value());
         ASSERT_TRUE(d_turb.turbulence.has_value());
         EXPECT_GT(d_turb.turbulence->integrated_turbulent_fourier_exchange_j, 1.0);
+        // This independent eddy heat exchange has no molecular face law or gross receipts.
+        EXPECT_FALSE(d_turb.maximum_fourier_residual);
+        EXPECT_TRUE(d_turb.fourier_residual_evaluations.empty());
+        EXPECT_TRUE(d_turb.gross_residual_evaluations.empty());
+        EXPECT_EQ(d_turb.maximum_event_residual, 0.);
         EXPECT_NEAR(e1, e0, 1.0e-7);
         EXPECT_LT(std::abs(d_turb.internal_energy_error), 1.0e-7);
 

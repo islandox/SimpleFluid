@@ -157,6 +157,12 @@ bound to its geometry epoch. A cold retry discards the conductivity guess.
   Fourier contact conductances and stiff `VesselThermal` wall conductances until
   $T_{\mathrm{recovered}} = T_{\mathrm{guess}}$ within tolerance.
 
+The eddy heat check compares the recovered and lagged signed packets
+using the larger of their two $G_t\Delta t\max(|T_L|,|T_R|)$ scales and
+`thermal_relative_tolerance`. The adjacent temperature changes must
+also converge. These checks belong to the turbulence closure. They do
+not create molecular face or gross-event trace entries.
+
 ## 3. Solid-Wall-Only Poisson Distance and Geometry-Epoch Caching
 
 Wall distance $d_w > 0$ (unless overridden by `initial_wall_distance`) is
