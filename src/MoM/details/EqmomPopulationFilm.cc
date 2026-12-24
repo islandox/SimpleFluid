@@ -528,7 +528,8 @@ EqmomFilmValues FilmCoefficientReuse::values(
 {
     const std::size_t buckets = window_ ? window_buckets : comparison_buckets;
     if (!table_)
-        table_ = std::make_unique_for_overwrite<Bucket[]>(buckets);
+        table_ = window_ ? std::make_unique_for_overwrite<Bucket[]>(window_buckets)
+                         : std::make_unique_for_overwrite<Bucket[]>(comparison_buckets);
     const auto bits = std::bit_cast<std::uint64_t>(point.physical_mass_kg);
     auto hash = bits ^ (static_cast<std::uint64_t>(regime) << 32);
     hash ^= hash >> 33;
