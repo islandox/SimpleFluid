@@ -377,17 +377,17 @@ void check_open_budget(const Inventory& before, const Inventory& after, const Co
     }
 }
 
-void check_surface(const Vessel& v, const Coupler::Trial& trial)
+void check_surface(const Vessel& v, const Coupler::Trial& trial, double pressure = ambient)
 {
     ASSERT_TRUE(trial.diagnostics().vented_surface);
     const auto& control = *trial.diagnostics().vented_surface;
     ASSERT_TRUE(trial.diagnostics().flow.vented_surface);
     const auto& flow = *trial.diagnostics().flow.vented_surface;
-    EXPECT_EQ(control.surface.headspace.pressure, ambient);
+    EXPECT_EQ(control.surface.headspace.pressure, pressure);
     near(control.geometry_elevation, flow.mesh_volume_m3 / v.area, v.height);
     near(flow.liquid_volume_m3 + flow.gas_volume_m3, flow.mesh_volume_m3, flow.mesh_volume_m3);
     near(flow.volume_residual_m3, 0., flow.mesh_volume_m3);
-    near(flow.top_pressure_residual_pa, 0., ambient, 2e-11);
+    near(flow.top_pressure_residual_pa, 0., pressure, 2e-11);
     int faces = 0;
     for (const auto f : v.flow->volume_flux().owned_face_ids())
         if (is_cap(*v.mesh, f))
@@ -1183,6 +1183,197 @@ TEST_F(LowMachVentedSurfaceEscape, SignedHeatingChangesHeightAtFixedAmbientPress
             EXPECT_EQ(v.flow->state().time, duration);
             EXPECT_EQ(coupler.diagnostics().vented_surface->geometry_elevation, surface.geometry_elevation);
         }
+}
+
+constexpr double column_pressure = 101325., column_temperature = 298., column_density = 1500.;
+constexpr double column_height = .6, column_heat_capacity = 2250., column_expansion = 4e-4;
+constexpr ThermodynamicBounds column_bounds{149., 1531., .5 * column_pressure, 1.5 * column_pressure};
+constexpr std::array column_steps{.005, .005, .005, .005, .001, .001, .0001, .0001, .0001};
+constexpr std::size_t column_first_cut = 4, column_deceleration = 7, column_heat_jump = 8;
+
+double column_heat_density(double start_time)
+{
+    // The breakpoints lie between the prescribed fine-step starts, so the source
+    // selects the same rates from the restored clock and the uninterrupted clock.
+    // A stationary trial at the first cut asks the rising column to lose nearly
+    // .32 m/s in 1 ms. The physical load changes at 100 us are much smaller.
+    const double expansion_speed = start_time < .02205 ? .32 : start_time < .02215 ? .280 : .360;
+    return column_density * column_heat_capacity * expansion_speed / (column_expansion * column_height);
+}
+
+struct CompressibleColumn
+{
+    Vessel vessel{{0., .15, .30, .45, column_height}, {0., 1.}, false};
+    std::unique_ptr<Coupler> controller;
+
+    explicit CompressibleColumn(bool warm, int budget = 20)
+    {
+        constexpr double compressibility = 2e-10;
+        vessel.liquid = make_linear_compressible_mixture_liquid(vessel.catalog, column_bounds,
+            [](std::span<const double>)
+            {
+                return LinearCompressibleMixtureLiquid{column_temperature, column_pressure, column_density,
+                    column_heat_capacity, column_expansion, compressibility, 0., 0., 0.};
+            });
+        vessel.gas =
+            make_ideal_gas_mixture(vessel.catalog, std::vector<IdealGasCaloricSpecies>(3, {cv, column_temperature, 0.}),
+                column_bounds, EnergyConvention::IncludesFormationEnergy);
+        vessel.options.minimum_pressure = column_bounds.minimum_pressure;
+        vessel.options.maximum_pressure = column_bounds.maximum_pressure;
+        vessel.options.qbmm_eos_law_identities = {
+            ThermalLawIdentity{"compressible timestep column liquid", 1, vessel.catalog->fingerprint()}, std::nullopt};
+        vessel.initial.thermodynamic_pressure = column_pressure;
+        const auto volumes = cell_volumes(*vessel.mesh);
+        for (std::size_t c = 0; c < volumes.size(); ++c)
+            vessel.initial.cells[c].phases = {
+                {vessel.liquid, {column_density * volumes[c], 0., 0.}, column_pressure, 0., column_temperature},
+                {vessel.gas, {0., 0., 0.}, column_pressure, 0., 0.}};
+        vessel.initialize();
+
+        auto surface = vessel.surface(false);
+        surface.maximum_height_iterations = budget;
+        surface.ambient_pressure = column_pressure;
+        surface.coupling.minimum_absolute_pressure = column_bounds.minimum_pressure;
+        surface.coupling.maximum_absolute_pressure = column_bounds.maximum_pressure;
+        surface.collect_height_timings = true;
+        surface.warm_start_height_iterations = warm;
+        auto options = vessel.reacting(std::move(surface));
+        options.source_identity = "compressible timestep column heat per reference volume";
+        options.source = [volumes](const CoupledReactionContext& context, double duration)
+        {
+            ReactionSourceInput source;
+            source.heat.integratedEnergy =
+                column_heat_density(context.reaction.environment.time) * duration * volumes[context.owned_cell];
+            return source;
+        };
+        controller = std::make_unique<Coupler>(vessel.flow, std::move(options));
+    }
+
+    void advance(std::size_t begin, std::size_t end)
+    {
+        for (std::size_t step = begin; step < end; ++step)
+        {
+            SCOPED_TRACE(testing::Message() << "column step=" << step << " dt=" << column_steps[step]);
+            const auto& state = vessel.flow->state();
+            const auto before = inventory(vessel, state);
+            const double duration = column_steps[step];
+            const double deposited_heat = column_heat_density(state.time) * duration * column_height * vessel.area;
+            const double old_elevation = controller->diagnostics().vented_surface->geometry_elevation;
+            const auto& flux = vessel.flow->volume_flux();
+            double local_cap_flux = 0.;
+            for (const auto f : flux.owned_face_ids())
+                if (is_cap(*vessel.mesh, f))
+                    local_cap_flux += flux.owned_value(f);
+            const double previous_speed = total(*vessel.mesh, local_cap_flux) / vessel.area;
+            std::optional<Coupler::Trial> trial;
+            ASSERT_NO_THROW(trial.emplace(controller->preview(duration)));
+            check_surface(vessel, *trial, column_pressure);
+            const auto& diagnostics = trial->diagnostics();
+            const auto& surface = *diagnostics.vented_surface;
+            const auto cap_speed = (surface.geometry_elevation - old_elevation) / duration;
+            EXPECT_GT(cap_speed, 0.);
+            if (step == column_deceleration || step == column_heat_jump)
+                EXPECT_GT((cap_speed - previous_speed) * (step == column_heat_jump ? 1. : -1.), 0.);
+            EXPECT_EQ(surface.height_timings.size(), static_cast<std::size_t>(surface.height_iterations));
+            ASSERT_FALSE(surface.height_timings.empty());
+            near(surface.height_timings.front().elevation, old_elevation + duration * previous_speed, column_height,
+                2e-14);
+            EXPECT_FALSE(surface.height_timings.front().warm_started);
+            if (step == column_deceleration || step == column_heat_jump)
+            {
+                // The direct volume update overshoots the pressure domain on the
+                // first projection. A retry must bisect toward the feasible height.
+                const auto& heights = surface.height_timings;
+                ASSERT_GE(heights.size(), 3u);
+                EXPECT_EQ(heights[1].correctors, 1);
+                EXPECT_EQ(heights[2].elevation, std::midpoint(heights[0].elevation, heights[1].elevation));
+                EXPECT_FALSE(heights[2].warm_started);
+            }
+            EXPECT_LE(surface.height_iterations, 6);
+            near(diagnostics.external_heat, deposited_heat, deposited_heat, 2e-12);
+            EXPECT_EQ(receiver_amount(surface.surface), 0.);
+            for (const auto& cell : trial->state().cells)
+            {
+                const auto& liquid = cell.phases[solution];
+                EXPECT_GT(liquid.temperature, column_bounds.minimum_temperature);
+                EXPECT_LT(liquid.temperature, column_bounds.maximum_temperature);
+                EXPECT_GT(liquid.absolute_pressure, column_bounds.minimum_pressure);
+                EXPECT_LT(liquid.absolute_pressure, column_bounds.maximum_pressure);
+            }
+            check_open_budget(before, inventory(vessel, trial->state()), diagnostics);
+            controller->commit(*trial);
+        }
+    }
+};
+
+TEST_F(LowMachVentedSurfaceEscape, CompressibleColumnSurvivesTimestepCuts)
+{
+    for (bool warm : {false, true})
+    {
+        SCOPED_TRACE(testing::Message() << "warm=" << warm);
+        CompressibleColumn column(warm);
+        column.advance(0, column_steps.size());
+    }
+}
+
+TEST_F(LowMachVentedSurfaceEscape, CompressibleColumnCannotPublishAnInfeasibleHeight)
+{
+    // Starting from rest at this heating rate would require an excessive
+    // acceleration in 100 microseconds. The second attempt exhausts the budget.
+    for (bool warm : {false, true})
+    {
+        CompressibleColumn column(warm, 2);
+        const auto before = column.controller->serialize_coupled_restart();
+        const auto epoch = column.vessel.mesh->geometry_epoch();
+        EXPECT_THROW((void) column.controller->preview(.0001), std::domain_error);
+        EXPECT_EQ(column.vessel.mesh->geometry_epoch(), epoch);
+        EXPECT_EQ(column.controller->serialize_coupled_restart(), before);
+    }
+}
+
+TEST_F(LowMachVentedSurfaceEscape, CompressibleColumnV14ContinuesAcrossTimestepCut)
+{
+    namespace restart = Testing::QbmmRestart;
+    using coupled_restart_test::canonical_v14_body;
+    const auto* input = std::getenv("SIMPLEFLUID_COLUMN_V14_READ");
+    const auto* output = std::getenv("SIMPLEFLUID_COLUMN_V14_WRITE");
+    if (const auto* expected = std::getenv("SIMPLEFLUID_COLUMN_V14_RANKS"))
+        ASSERT_EQ(ranks(), std::stoi(expected));
+    for (bool warm : {false, true})
+    {
+        SCOPED_TRACE(testing::Message() << "warm=" << warm);
+        CompressibleColumn column(warm);
+        const auto& comm = *column.vessel.mesh->owned_cell_map()->getComm();
+        const char* first_stage = warm ? ".warm.first" : ".cold.first";
+        const char* last_stage = warm ? ".warm.last" : ".cold.last";
+        const auto continue_image = [&](CompressibleColumn& fresh, const auto& first, const auto& last)
+        {
+            fresh.controller->restore_coupled_restart(first);
+            ASSERT_NO_FATAL_FAILURE(fresh.advance(column_first_cut, column_steps.size()));
+            EXPECT_EQ(canonical_v14_body(fresh.controller->serialize_coupled_restart()), canonical_v14_body(last));
+        };
+        if (input)
+        {
+            const auto first = restart::read_restart(comm, input, first_stage);
+            const auto last = restart::read_restart(comm, input, last_stage);
+            ASSERT_NO_FATAL_FAILURE(continue_image(column, first, last));
+            continue;
+        }
+        ASSERT_NO_FATAL_FAILURE(column.advance(0, column_first_cut));
+        const auto first = column.controller->serialize_coupled_restart();
+        ASSERT_NO_FATAL_FAILURE(column.advance(column_first_cut, column_steps.size()));
+        const auto last = column.controller->serialize_coupled_restart();
+        if (output)
+        {
+            restart::write_restart(comm, output, first_stage, first);
+            restart::write_restart(comm, output, last_stage, last);
+        }
+        else
+        {
+            CompressibleColumn fresh(warm);
+            ASSERT_NO_FATAL_FAILURE(continue_image(fresh, first, last));
+        }
+    }
 }
 
 void check_same(const Flow::State& a, const Flow::State& b, bool revision);

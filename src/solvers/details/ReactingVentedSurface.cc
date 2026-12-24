@@ -104,6 +104,40 @@ public:
         }
     }
 
+    [[nodiscard]] double initial(const MeshMotionDiagnostics& motion, double dt) const
+    {
+        const double accepted = motion.new_surface_elevation;
+        if (motion.time_step == 0. || accepted == motion.old_surface_elevation)
+            return accepted;
+
+        // The planar cap translates uniformly. Its accepted displacement
+        // gives the area-mean normal speed without a partition-dependent sum.
+        const double speed = (accepted - motion.old_surface_elevation) / motion.time_step;
+        const double predicted = std::fma(speed, dt, accepted);
+        // Avoid a nearly collapsed mesh or a full vessel on an extrapolation.
+        // The closure itself still has the entire admissible search interval.
+        if (predicted < d_lower)
+            return std::midpoint(d_lower, accepted);
+        if (predicted > d_upper)
+            return std::midpoint(accepted, d_upper);
+        return predicted;
+    }
+
+    // An out-of-domain projection is never a bracket sample. Backtrack
+    // toward a completed inner solution. On the first attempt only, the
+    // pre-projection EOS volumes can supply a fresh geometric estimate.
+    double retry(double rejected, double volume_residual, int index) const
+    {
+        if (d_previous)
+        {
+            const double next = std::midpoint(d_previous->elevation, rejected);
+            return next == d_previous->elevation ? rejected : next;
+        }
+        if (index == 0 && std::isfinite(volume_residual))
+            return std::clamp(rejected + volume_residual / d_area, d_lower, d_upper);
+        return rejected;
+    }
+
     double next(HeightPoint point)
     {
         const auto use_bracket = d_positive && d_negative;
@@ -404,18 +438,40 @@ Preview ReactingVentedSurface::preview(const Solver& flow, const ReactingMixture
     const auto& mesh = *flow.mesh();
     const auto axis = static_cast<size_t>(motion.options().axis);
     const double bottom = motion.reference_geometry_edges()[axis].front();
-    double elevation = motion.diagnostics().new_surface_elevation;
-    HeightIteration search(controls, elevation, motion.options().deformation_start_elevation.value_or(bottom));
+    const auto& accepted = motion.diagnostics();
+    HeightIteration search(
+        controls, accepted.new_surface_elevation, motion.options().deformation_start_elevation.value_or(bottom));
+    double elevation = search.initial(accepted, dt);
     std::vector<LowMachHeightTiming> timings;
     for (int index = 0; index < controls.maximum_height_iterations; ++index)
     {
         LowMachHeightTiming timing{.elevation = elevation};
-        auto candidate = [&]
+        Solver::Trial candidate;
+        try
         {
             height_timing_detail::Scope scope(controls.collect_height_timings ? &timing : nullptr);
             height_timing_detail::Timer total(&LowMachHeightTiming::total_seconds);
-            return stage_flow(elevation);
-        }();
+            candidate = stage_flow(elevation);
+        }
+        catch (const vented_detail::ProjectedPressureOutsideDomain& failure)
+        {
+            // The planar transaction has already restored the accepted frame.
+            const double next = search.retry(elevation, failure.volume_residual, index);
+            if (next == elevation || index + 1 == controls.maximum_height_iterations)
+                throw std::domain_error(failure.what());
+            collective_local_validation(mesh, "Vented rejected height timing",
+                [&]
+                {
+                    if (controls.collect_height_timings)
+                    {
+                        timing.correctors = failure.correctors;
+                        timing.source_evaluations = failure.source_evaluations;
+                        timings.push_back(timing);
+                    }
+                });
+            elevation = next;
+            continue;
+        }
         const auto& statistics = candidate.diagnostics();
         const auto& volume = statistics.vented_surface.value();
         const auto inventory = global_gas_inventory(mesh, options, candidate.state(), candidate.integrated_sources());

@@ -18,6 +18,7 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdint>
+#include <exception>
 #include <limits>
 #include <memory>
 #include <optional>
@@ -62,8 +63,8 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::run() -> Trial
 {
     std::optional<Mesh::MultiRegion::ExecutionView> geometry;
     if (const auto* composite = std::get_if<Mesh::MultiRegionPtr>(&mesh.variant()))
-        collective_detail::collective_local_validation(mesh, "Low-Mach composite execution geometry",
-            [&] { geometry.emplace(composite->get()); });
+        collective_detail::collective_local_validation(
+            mesh, "Low-Mach composite execution geometry", [&] { geometry.emplace(composite->get()); });
     validate_inputs();
     prepare_source_stage();
     try
@@ -528,6 +529,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::rollback()
 {
     if (d->turbulence)
         d->turbulence->restore_accepted();
+    std::exception_ptr restore_error;
     if (vessel_thermal)
     {
         try
@@ -536,8 +538,12 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::rollback()
         }
         catch (...)
         {
+            restore_error = std::current_exception();
         }
     }
     d->publish_fields(accepted, false, ale ? ale->old_cell_volumes() : std::span<const double>{});
+    // A rejected height can be retried only after a successful rollback.
+    if (restore_error)
+        std::rethrow_exception(restore_error);
 }
 } // namespace SimpleFluid::Reacting

@@ -54,7 +54,7 @@ sweeps like any other internal face.
 ### Per-height work diagnostics
 
 Set `MixtureVentedSurfaceOptions::collect_height_timings` to retain one
-`height_timings` record per completed flow preview in the returned surface
+`height_timings` record per attempted height, including a pressure retry, in the returned surface
 diagnostics. The default is off. Timings are rank-local wall seconds.
 The solver adds no timing collectives. To compare full steps across ranks,
 sum each rank's height records first, then take the maximum across ranks.
@@ -111,6 +111,48 @@ In vented mode:
         - Local EOS occupancy and physical continuity residuals ($\le$ solver tolerances).
      5. If not converged, discard tentative candidate ledgers, restage from the **accepted** geometry frame, and update $h^{(k+1)}$ via safeguarded secant / bracketed root-finding (respecting `PlanarALEMeshMotionOptions` min/max elevation bounds and maximum height iterations).
 
+### First height after an accepted interval
+
+Both initialization policies extrapolate the cap position from the accepted
+planar motion frame. For a preceding interval of duration $\Delta t_n>0$,
+the first target is
+
+$$
+h^{(0)}=h_n+\Delta t_{n+1}\frac{h_n-h_{n-1}}{\Delta t_n}.
+$$
+
+Every upper face undergoes the same normal displacement. The ratio is
+therefore the area-weighted cap speed, with no partition-dependent sum.
+The motion frame already stores both elevations and the duration in the
+checkpoint and v14 archive. The initial stationary frame and a zero
+displacement reproduce $h_n$ exactly. An extrapolation beyond a search
+limit uses an interior point between that limit and $h_n$. The vessel,
+deformation start and maximum displacement still bound the search
+relative to the accepted elevation.
+
+This avoids imposing a sudden stop on the first pressure projection when
+the time step decreases. The predicted elevation determines trial geometry
+and its certified sweep only. The first flow solve still starts from the
+accepted state, with no extrapolation of inventories or pressure.
+
+### Provisional pressure outside the EOS domain
+
+During a rapid change in expansion rate a volume-based height proposal
+can overshoot even when a feasible root exists. Before a projected
+pressure becomes a donor input, the owners check it against the carrier
+pressure domains of occupied phases. Ranks agree on any violation in the
+flux-change reduction. The solver discards the trial and restores the
+accepted frame before the next attempt. With a completed inner solution,
+the retry bisects the distance from its elevation to the rejected target.
+If the first height attempt exceeds the domain, its pre-projection volume
+defect can supply one new geometric estimate. A rejected target contributes
+no root sample, warm seed or receiver credit.
+
+Every attempt consumes a height iteration. A retry without representable
+progress or with an exhausted budget fails. Provider errors, failed linear
+solves and other EOS errors still propagate. A failed rollback also prevents retry. All pressure, occupancy,
+continuity and conservation checks apply to the new trial.
+
 ### Initial guesses at successive heights
 
 `MixtureVentedSurfaceOptions::warm_start_height_iterations` defaults to
@@ -118,8 +160,8 @@ In vented mode:
 a converged inner solution passes conservation, the controller may seed
 the next height with that solution's thermodynamic and velocity guesses.
 All ranks agree on admission before changing the initial iterate. An
-incompatible guess leaves the cold initialization intact. A subsequent
-solver failure follows normal rejection and rollback. Timed previews
+incompatible guess leaves the cold initialization intact. A rejected
+projection consumes the seed, so the retry starts cold. Timed previews
 report the decision in `warm_started`.
 
 The old density and velocity, species, moments, internal energy and work

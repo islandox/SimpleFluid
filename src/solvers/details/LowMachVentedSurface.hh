@@ -7,6 +7,7 @@
 #include "utils/CompensatedSum.hh"
 #include <algorithm>
 #include <cmath>
+#include <exception>
 #include <optional>
 #include <vector>
 
@@ -16,6 +17,24 @@ using Flow = LowMachMixtureSolver;
 using Mesh = Flow::Mesh;
 using LO = Flow::Pack::local_ordinal_type;
 using ScalarField = Flow::Traits::scalar_cell_type;
+
+/** An unsuccessful projected iterate, signalled on all ranks before donor reuse. */
+struct SIMPLEFLUID_SOLVERS_LOCAL ProjectedPressureOutsideDomain final : std::exception
+{
+    double volume_residual;
+    int correctors, source_evaluations;
+
+    explicit ProjectedPressureOutsideDomain(const Flow::Diagnostics& diagnostics) noexcept
+        : volume_residual(diagnostics.vented_surface->volume_residual_m3), correctors(diagnostics.correctors),
+          source_evaluations(diagnostics.source_evaluations)
+    {
+    }
+
+    const char* what() const noexcept override
+    {
+        return "Vented height projects an occupied phase outside its pressure domain.";
+    }
+};
 
 /** A nonlinear initial guess, never a transport baseline. All faces are owner-oriented. */
 struct SIMPLEFLUID_SOLVERS_LOCAL HeightSeed

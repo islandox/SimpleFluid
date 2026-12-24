@@ -5,6 +5,7 @@
 #include "equations/CollectiveValidation.hh"
 #include "equations/details/LowMachPressureFace.hh"
 #include "solvers/details/LinearSolveTiming.hh"
+#include "solvers/details/LowMachEqmomNativeThermal.hh"
 #include "solvers/details/LowMachHeightTiming.hh"
 #include "solvers/details/LowMachHydrostatic.hh"
 #include "solvers/details/LowMachPreview.hh"
@@ -146,6 +147,7 @@ LowMachPressureDriver::Result LowMachMixtureSolver::Implementation::LowMachPrevi
 double LowMachMixtureSolver::Implementation::LowMachPreview::update_projected_state(
     const std::vector<Vector>& predicted_velocity, const std::vector<double>& previous_flux)
 {
+    bool outside = false;
     double flux_change = 0, smallest_volume = std::numeric_limits<double>::infinity();
     collective_detail::collective_local_validation(mesh, "Projected carrier velocity and pressure impulse",
         [&]
@@ -155,6 +157,21 @@ double LowMachMixtureSolver::Implementation::LowMachPreview::update_projected_st
                 const LO cell = static_cast<LO>(c);
                 trial.cells[c].velocity = d->u.local_value(cell);
                 trial.cells[c].mechanical_pressure = d->mechanical_pressure.local_value(cell);
+                if (vented)
+                {
+                    // This is the pressure the next transport pass would use.
+                    // A capillary phase has separate carrier and bubble domains.
+                    const double p = trial.thermodynamic_pressure + trial.cells[c].mechanical_pressure;
+                    check(std::isfinite(p), "Vented projected absolute pressure is nonfinite.");
+                    for (size_t a = 0; a < np; ++a)
+                    {
+                        const auto& phase = trial.cells[c].phases[a];
+                        if (phase.temperature == 0.)
+                            continue;
+                        const auto bounds = eqmom_native_detail::pressure_temperature_bounds(d->options, phase, a);
+                        outside |= p < bounds.minimum_pressure || p > bounds.maximum_pressure;
+                    }
+                }
                 for (size_t axis = 0; axis < pressure_debit.size(); ++axis)
                     add_product(pressure_debit[axis], (predicted_velocity[c] - d->u.local_value(cell)).component(axis),
                         d->rho.local_value(cell) * trial_volume(cell));
@@ -167,7 +184,12 @@ double LowMachMixtureSolver::Implementation::LowMachPreview::update_projected_st
     double global_smallest_volume = 0;
     Teuchos::reduceAll(
         *mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MIN, 1, &smallest_volume, &global_smallest_volume);
-    flux_change = d->maximum(flux_change) * dt / global_smallest_volume;
+    const std::array<double, 2> local{flux_change, double(outside)};
+    std::array<double, 2> global{};
+    Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 2, local.data(), global.data());
+    if (global[1] != 0.)
+        throw vented_detail::ProjectedPressureOutsideDomain(result);
+    flux_change = global[0] * dt / global_smallest_volume;
     if (provider)
         gross_residual_evaluations.back().normalized_flux_change = flux_change / d->options.volume_relative_tolerance;
     return flux_change;
