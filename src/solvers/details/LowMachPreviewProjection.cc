@@ -227,12 +227,13 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
         result.maximum_fourier_gross_comparison_uncertainty_j =
             std::max(result.maximum_fourier_gross_comparison_uncertainty_j, prior->fourier_uncertainty);
     }
+    const double continuity_limit = d->options.continuity_tolerance * std::max(1.0, projected.continuity_scale);
     const bool physical_convergence =
         (vented ? momentum.compatible_occupancy : result.maximum_occupancy_error) <=
             d->options.volume_relative_tolerance &&
         flux_change <= d->options.volume_relative_tolerance &&
         (vented ? projected.maximum_compatible_continuity_residual : result.maximum_continuity_residual) <=
-            d->options.continuity_tolerance * std::max(1.0, projected.continuity_scale) &&
+            continuity_limit &&
         (!vented || result.vented_surface->top_pressure_residual_pa <=
                         d->options.volume_relative_tolerance * vented->ambient_pressure) &&
         result.maximum_thermal_residual <= 1 && result.maximum_conditioned_thermal_residual <= 1 &&
@@ -269,11 +270,21 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
         // height. The measured EOS volume still controls acceptance.
         const double predicted = dt * projected.vented_volume_rate_defect;
         check(std::isfinite(predicted), "Nonfinite coupled projected volume correction.");
-        if (std::abs(volume.volume_residual_m3) > threshold && (std::abs(predicted) > threshold || converged))
+        // The physical continuity limit is a rate. At small dt it can require a
+        // much smaller volume correction than the level and EOS tolerances.
+        // Once the compatible modes pass, the reverse triangle inequality
+        // bounds the remaining volume mode from below on the worst cell.
+        const bool unresolved_rate =
+            projected.maximum_compatible_continuity_residual <= continuity_limit &&
+            projected.maximum_continuity_residual - projected.maximum_compatible_continuity_residual > continuity_limit;
+        const bool unresolved_volume = std::abs(volume.volume_residual_m3) > threshold;
+        const bool volume_move = unresolved_volume && (std::abs(predicted) > threshold || converged);
+        const bool rate_move = unresolved_rate && step.can_move(vented->heights->target, predicted);
+        if (volume_move || rate_move)
         {
             check_corrector_budget(current.iteration, projected, flux_change, viscous_error, vessel_thermal_residual,
                 turbulent_thermal_residual);
-            step.residual = converged ? volume.volume_residual_m3 : predicted;
+            step.residual = volume_move && converged ? volume.volume_residual_m3 : predicted;
             return Outcome::Restage;
         }
     }

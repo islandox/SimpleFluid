@@ -769,7 +769,8 @@ struct VentedGas
 
     explicit VentedGas(const CompositeVessel& grid, bool film, int evaluation_cap = 0,
         SP<ThermalStepParticipant<Flow::Pack>> wall = {}, std::function<double(size_t)> heat = {},
-        IntactFilm* intact = nullptr, bool collect_timings = false, bool warm = false)
+        IntactFilm* intact = nullptr, bool collect_timings = false, bool warm = false,
+        HeightCoupling height_coupling = HeightCoupling::Nested)
     {
         auto options = controls();
         catalog = std::make_shared<const SpeciesCatalog>(
@@ -904,6 +905,7 @@ struct VentedGas
         cap.escape_eqmom = true;
         cap.collect_height_timings = collect_timings;
         cap.warm_start_height_iterations = warm;
+        cap.height_coupling = height_coupling;
         if (intact)
             cap.eqmom_escape_policy = EqmomEscapePolicy::IntactBubbles;
         cap.validate_preview = [this, rank = Tpetra::getDefaultComm()->getRank()](const auto&)
@@ -1694,6 +1696,39 @@ TEST_F(LowMachAnnularComposite, WarmIntactFilmAndEscapeKeepOnlyTheConvergedRecei
     EXPECT_FALSE(replay.vented_surface->height_timings.front().warm_started);
     EXPECT_EQ(continuous.vented_surface->height_iterations, replay.vented_surface->height_iterations);
     EXPECT_EQ(coupled_restart_test::canonical_v14_body(gas.controller->serialize_coupled_restart()), reference);
+}
+
+TEST_F(LowMachAnnularComposite, CoupledPicardIntactFilmRetainsPreviewAfterRankFailure)
+{
+    const SplitColumn grid;
+    IntactFilm probe;
+    VentedGas gas(grid, true, 0, {}, {}, &probe, true, false, HeightCoupling::CoupledPicard);
+    auto& controller = *gas.controller;
+    const auto baseline = controller.serialize_coupled_restart();
+    const auto epoch = grid.mesh->geometry_epoch();
+    const auto retained = controller.preview(film_dt);
+    const auto& diagnostics = retained.diagnostics();
+    const auto& work = diagnostics.vented_surface->height_timings;
+    ASSERT_GT(work.size(), 1U);
+    EXPECT_FALSE(work.front().warm_started);
+    EXPECT_TRUE(work.back().warm_started);
+    EXPECT_GE(work.back().source_evaluations, 2);
+    EXPECT_GT(work.back().eqmom_source_seconds, 0.);
+    EXPECT_GT(global_sum(*grid.mesh, probe.calls.load()), 0.);
+    const auto& packet = diagnostics.flow.eqmom_escape.at(1).value();
+    EXPECT_GT(packet.material_volume_m3, 0.);
+    EXPECT_GT(packet.physical_momentum.z, 0.);
+    EXPECT_NEAR(packet.exported_enthalpy_J, packet.internal_energy_J + ambient * packet.material_volume_m3,
+        2.e-12 * ambient * packet.material_volume_m3);
+    EXPECT_EQ(controller.serialize_coupled_restart(), baseline);
+
+    gas.reject = true;
+    EXPECT_THROW((void) controller.preview(film_dt), std::exception);
+    EXPECT_EQ(global_sum(*grid.mesh, gas.rejected), 1.);
+    EXPECT_EQ(grid.mesh->geometry_epoch(), epoch);
+    EXPECT_EQ(controller.serialize_coupled_restart(), baseline);
+    verify_overlap_film(grid, gas, retained, false, true);
+    EXPECT_EQ(controller.diagnostics().vented_surface->receiver.at(1)->mass_kg, packet.mass_kg);
 }
 
 TEST_F(LowMachAnnularComposite, IntactFilmAndEscapeMatchOffAcrossTiledMovingInterface)

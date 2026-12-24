@@ -1335,6 +1335,34 @@ TEST_F(LowMachVentedSurfaceEscape, CoupledPicardRelativeLevelUsesTheLargerDepth)
     EXPECT_EQ(final.geometry_elevation, v.height);
 }
 
+TEST_F(LowMachVentedSurfaceEscape, CoupledPicardMovesForContinuityWithinTheLevelAndVolumeLimits)
+{
+    // The heated unit column expands less than either geometric tolerance,
+    // yet its uncorrected volume rate exceeds the physical continuity limit.
+    constexpr double expansion = 1. / 64., displacement = 0x1p-34;
+    Vessel v({0., 1.}, {0., 1.}, false, {.expansion = expansion, .compressibility = 1. / 128.});
+    v.initialize();
+    auto surface = v.surface(false);
+    ASSERT_LT(displacement, surface.level_absolute_tolerance);
+    ASSERT_LT(displacement, surface.coupling.volume_absolute_tolerance + surface.coupling.volume_relative_tolerance);
+    ASSERT_LT(displacement, v.options.volume_relative_tolerance);
+    ASSERT_GT(displacement / dt, v.options.continuity_tolerance);
+    surface.height_coupling = HeightCoupling::CoupledPicard;
+    surface.collect_height_timings = true;
+    auto controls = v.reacting(surface, v.config.density * cp_liquid * displacement / expansion);
+    controls.maximum_correctors = 3;
+    Coupler controller(v.flow, std::move(controls));
+    const auto trial = controller.preview(dt);
+    const auto& diagnostics = trial.diagnostics();
+    const auto& work = diagnostics.vented_surface->height_timings;
+    ASSERT_EQ(work.size(), 2u);
+    EXPECT_EQ(work.front().source_evaluations, 1);
+    EXPECT_EQ(work.back().source_evaluations, 2);
+    EXPECT_NEAR(work.back().elevation, 1. + displacement, 8. * std::numeric_limits<double>::epsilon());
+    EXPECT_LE(diagnostics.flow.maximum_continuity_residual, v.options.continuity_tolerance);
+    check_surface(v, trial);
+}
+
 TEST_F(LowMachVentedSurfaceEscape, CoupledPicardEnforcesHeightAndSharedCorrectorBudgets)
 {
     struct Limits

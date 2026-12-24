@@ -134,10 +134,16 @@ controller owns the geometry and makes one of three decisions.
 
 1. **Move.** If both the EOS volume defect and the projected global volume
    correction exceed the movement threshold, restage immediately. At a
-   converged flow iterate the measured defect alone decides. The threshold
+   converged flow iterate the measured defect controls the volume test. The threshold
    is the minimum of the surface and solver volume tolerances and the
    level tolerance converted to volume using the constant area. The
    relative level term uses the larger of the mesh and EOS depths.
+   The remaining volume mode can also violate physical continuity even
+   when the volume test passes, especially at short time steps. Once the
+   compatible continuity residual passes, subtract its maximum from the
+   physical maximum. If this lower bound on the volume mode exceeds the
+   continuity limit, make a projected move when the proposed height is
+   representable and inside the allowed range.
 2. **Continue on the same frame.** Keep the current height while the
    corrections settle. Recheck the height on each projection. A changed
    geometry always requires at least two fresh evaluations on that frame

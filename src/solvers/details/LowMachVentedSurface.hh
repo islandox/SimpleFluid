@@ -76,7 +76,13 @@ struct SIMPLEFLUID_SOLVERS_LOCAL CoupledStep
     int evaluations = 0;
     double volume_absolute = 0., volume_relative = 0.;
     double level_absolute_volume = 0., level_relative = 0.;
+    double area = 0., lower = 0., upper = 0.;
     double residual = 0.;
+
+    [[nodiscard]] bool can_move(double elevation, double correction) const
+    {
+        return std::clamp(elevation + correction / area, lower, upper) != elevation;
+    }
 };
 struct SIMPLEFLUID_SOLVERS_LOCAL HeightHistory;
 struct SIMPLEFLUID_SOLVERS_LOCAL Boundary

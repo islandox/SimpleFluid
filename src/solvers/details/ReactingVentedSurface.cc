@@ -104,6 +104,17 @@ public:
         }
     }
 
+    [[nodiscard]] vented_detail::CoupledStep coupled_step(const MixtureVentedSurfaceOptions& controls) const
+    {
+        return {.volume_absolute = controls.coupling.volume_absolute_tolerance,
+            .volume_relative = controls.coupling.volume_relative_tolerance,
+            .level_absolute_volume = d_area * controls.level_absolute_tolerance,
+            .level_relative = controls.level_relative_tolerance,
+            .area = d_area,
+            .lower = d_lower,
+            .upper = d_upper};
+    }
+
     [[nodiscard]] double initial(const MeshMotionDiagnostics& motion, double dt) const
     {
         const double accepted = motion.new_surface_elevation;
@@ -467,10 +478,7 @@ Preview ReactingVentedSurface::preview(const Solver& flow, const ReactingMixture
     double elevation = search.initial(accepted, dt);
     const bool coupled = controls.height_coupling == MixtureVentedSurfaceOptions::HeightCoupling::CoupledPicard;
     const int budget = std::min(options.maximum_correctors, flow.options().maximum_correctors);
-    vented_detail::CoupledStep step{.volume_absolute = controls.coupling.volume_absolute_tolerance,
-        .volume_relative = controls.coupling.volume_relative_tolerance,
-        .level_absolute_volume = controls.vessel.cross_section_area * controls.level_absolute_tolerance,
-        .level_relative = controls.level_relative_tolerance};
+    auto step = search.coupled_step(controls);
     std::vector<LowMachHeightTiming> timings;
     for (int index = 0; index < controls.maximum_height_iterations; ++index)
     {
