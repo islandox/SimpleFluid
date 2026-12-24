@@ -5,6 +5,7 @@
 #include "equations/CollectiveValidation.hh"
 #include "geometry/GeometryEpoch.hh"
 #include "solvers/details/LowMachEqmomNative.hh"
+#include "solvers/details/LowMachHeightTiming.hh"
 #include "solvers/details/LowMachMixtureSolverInternal.hh"
 #include "solvers/details/LowMachQbmmLinearTransport.hh"
 #include "solvers/details/LowMachQbmmState.hh"
@@ -138,6 +139,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt,
 {
     require_controller(controller);
     const auto& mesh = *d->mesh;
+    height_timing_detail::Timer geometry_timer(&LowMachHeightTiming::geometry_seconds);
     const auto force = d->active_body_acceleration ? acceleration_vector(d->active_body_acceleration)
                                                    : (provider ? provider->body_acceleration : std::nullopt);
     const bool linear = uses_qbmm_linear_transport(d->options.qbmm_model);
@@ -241,6 +243,7 @@ LowMachMixtureSolver::Trial LowMachMixtureSolver::preview_planar_impl(double dt,
         const qbmm_linear_detail::PlanarTransportGeometry geometry{ale, old_faces, old_cell_centers};
         if (sectional)
             eqmom_native_detail::validate_geometry(mesh, true);
+        geometry_timer.stop();
         result = preview_impl(dt, sources, std::move(provider), controller, &ale, coherent_qbmm,
             explicit_family ? &geometry : nullptr, eqmom_old_faces, vented, vessel_thermal);
         result.ale_geometry = certificate;

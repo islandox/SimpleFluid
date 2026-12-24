@@ -7,6 +7,7 @@
 #include "solvers/details/LowMachEqmomFacade.hh"
 #include "solvers/details/LowMachEqmomNative.hh"
 #include "solvers/details/LowMachEqmomNativeThermal.hh"
+#include "solvers/details/LowMachHeightTiming.hh"
 #include "solvers/details/LowMachVentedSurface.hh"
 #include "utils/CompensatedSum.hh"
 #include "utils/Require.hh"
@@ -403,9 +404,16 @@ Preview ReactingVentedSurface::preview(const Solver& flow, const ReactingMixture
     const double bottom = motion.reference_geometry_edges()[axis].front();
     double elevation = motion.diagnostics().new_surface_elevation;
     HeightIteration search(controls, elevation, motion.options().deformation_start_elevation.value_or(bottom));
+    std::vector<LowMachHeightTiming> timings;
     for (int index = 0; index < controls.maximum_height_iterations; ++index)
     {
-        auto candidate = stage_flow(elevation);
+        LowMachHeightTiming timing{.elevation = elevation};
+        auto candidate = [&]
+        {
+            height_timing_detail::Scope scope(controls.collect_height_timings ? &timing : nullptr);
+            height_timing_detail::Timer total(&LowMachHeightTiming::total_seconds);
+            return stage_flow(elevation);
+        }();
         const auto& statistics = candidate.diagnostics();
         const auto& volume = statistics.vented_surface.value();
         const auto inventory = global_gas_inventory(mesh, options, candidate.state(), candidate.integrated_sources());
@@ -414,6 +422,12 @@ Preview ReactingVentedSurface::preview(const Solver& flow, const ReactingMixture
         collective_local_validation(mesh, "Vented surface and receiver preview",
             [&]
             {
+                if (controls.collect_height_timings)
+                {
+                    timing.correctors = statistics.correctors;
+                    timing.source_evaluations = statistics.source_evaluations;
+                    timings.push_back(timing);
+                }
                 receiver = std::make_shared<Receiver>(*d_receiver);
                 std::vector<Sum> escaped(receiver->sources.size());
                 if (controls.escape_eqmom)
@@ -456,7 +470,8 @@ Preview ReactingVentedSurface::preview(const Solver& flow, const ReactingMixture
                 [&]
                 {
                     const auto model_candidate = d_model->prepare_vented_update(*model);
-                    diagnostics = {model_candidate.d_diagnostics, index + 1, elevation, receiver->totals()};
+                    diagnostics = {
+                        model_candidate.d_diagnostics, index + 1, elevation, receiver->totals(), std::move(timings)};
                     if (controls.validate_preview)
                         controls.validate_preview(diagnostics);
                 });

@@ -9,6 +9,7 @@
 #include "equations/CollectiveValidation.hh"
 #include "equations/EquationValidation.hh"
 #include "equations/details/LinearSolverOptionAgreement.hh"
+#include "solvers/details/LowMachHeightTiming.hh"
 
 #include <array>
 #include <cmath>
@@ -108,6 +109,7 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance_with_b
     LinearSolveSummary summary;
     for (size_t axis = 0; axis < 3; ++axis)
     {
+        Reacting::height_timing_detail::Timer assembly(&Reacting::LowMachHeightTiming::momentum_assembly_seconds);
         auto component = equation.close_component(axis, input, d_scratch);
         component.boundary.coefficients = boundary_dynamic_viscosity;
         // Weighted scalar assembly collectively checks lagged-field presence. Explicit treatment
@@ -122,6 +124,7 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance_with_b
         if (component.bidirectional_mass_flux)
             assemble_counterflow(*system.matrix, *component.bidirectional_mass_flux);
 
+        assembly.stop();
         d_rhs = system.rhs;
         d_solver.notify_operator_values_changed();
         const auto statistics =

@@ -5,6 +5,7 @@
 #include "FVM/details/operators/LeastSquaresGeometry.hh"
 #include "equations/CollectiveValidation.hh"
 #include "solvers/details/LowMachEqmomCapillaryStock.hh"
+#include "solvers/details/LowMachHeightTiming.hh"
 #include "solvers/details/LowMachPlanarGeometry.hh"
 #include "solvers/details/LowMachQbmmState.hh"
 #include "solvers/details/LowMachRawSpeciesInventory.hh"
@@ -1262,6 +1263,7 @@ Receipt LowMachFaceTransportAdapter::preview_impl(const Flow::SourceStageContext
     std::span<const CellSpeciesState> post_chemistry, std::span<const Flow::CellState> prepared_caloric_guesses,
     std::span<const std::vector<std::array<long double, 2>>> owner_parts, bool raw_authority) const
 {
+    height_timing_detail::Timer timer(&LowMachHeightTiming::fourier_seconds, options_.fourier.has_value());
     collective_detail::require_uniform_value(*mesh_, int(raw_authority), "Face raw predecessor authority");
     Preview preview(*this, context, post_chemistry, prepared_caloric_guesses, owner_parts, raw_authority);
     std::optional<Mesh::MultiRegion::ExecutionView> execution;

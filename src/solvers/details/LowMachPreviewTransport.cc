@@ -4,6 +4,7 @@
 #include "FVM/ALEControlVolumeState.hh"
 #include "FVM/CellOperators.hh"
 #include "equations/CollectiveValidation.hh"
+#include "solvers/details/LowMachHeightTiming.hh"
 #include "solvers/details/LowMachPreview.hh"
 #include "solvers/details/LowMachQbmmLinearTransport.hh"
 #include "solvers/details/LowMachSourceStage.hh"
@@ -49,9 +50,11 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::transport_material(Co
 
     if (explicit_family)
         transport_explicit_families(current);
+    height_timing_detail::Timer eqmom_timer(&LowMachHeightTiming::eqmom_transport_seconds, has_eqmom);
     current.eqmom_faces = eqmom_native_detail::transport(d->options, d->eos, accepted, trial, d->trial_flux, dt, ale,
         eqmom_old_faces, old_volumes, current.adv_volumes, result, current.local_energy_transport, vented);
 
+    eqmom_timer.stop();
     prepare_phase_fluxes(current);
     if (use_multi_rhs_transport)
     {

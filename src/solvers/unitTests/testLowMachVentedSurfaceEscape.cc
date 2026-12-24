@@ -1103,6 +1103,7 @@ TEST_F(LowMachVentedSurfaceEscape, SignedHeatingChangesHeightAtFixedAmbientPress
             EXPECT_GT((surface.geometry_elevation - v.height) * sign, 0.);
             near(surface.geometry_elevation, v.height + predicted_change, v.height, 5e-10);
             EXPECT_GT(surface.height_iterations, 1);
+            EXPECT_TRUE(surface.height_timings.empty());
             EXPECT_EQ(receiver_amount(surface.surface), 0.);
             for (const auto& cell : trial.state().cells)
             {

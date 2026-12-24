@@ -2,6 +2,7 @@
  * @brief Coordinate native batched PCG and BiCGStab solves and residual corrections.
  */
 #include "solvers/BelosLinearSolver.hh"
+#include "solvers/details/LinearSolveTiming.hh"
 #include "solvers/details/belos/BatchWork.hh"
 #include "solvers/details/belos/BatchedKrylov.hh"
 #include "solvers/details/belos/ColumnAcceptance.hh"
@@ -31,10 +32,10 @@ public:
     using magnitude_type = typename BelosLinearSolver<Pack>::magnitude_type;
     using post_solve_hook = std::function<void(multi_vector_type&, std::size_t)>;
 
-    NativeBatchPassRunner(LinearSolverBackend backend, const Teuchos::RCP<const operator_type>& op,
+    NativeBatchPassRunner(const LinearSolverOptions& options, const Teuchos::RCP<const operator_type>& op,
         const Teuchos::RCP<const operator_type>& preconditioner, const post_solve_hook& hook,
         LinearSolveTimings& timings)
-        : d_backend(backend), d_operator(op), d_preconditioner(preconditioner), d_hook(hook), d_timings(timings)
+        : d_options(options), d_operator(op), d_preconditioner(preconditioner), d_hook(hook), d_timings(timings)
     {
     }
 
@@ -45,10 +46,12 @@ public:
         const auto solve_start = std::chrono::steady_clock::now();
         const auto& residual = get_residual();
         auto work =
-            d_backend == LinearSolverBackend::Cg
+            d_options.backend == LinearSolverBackend::Cg
                 ? run_batched_pcg_pass<Pack>(d_operator, d_preconditioner, residual, solution, bounds, budget)
                 : run_batched_bicgstab_pass<Pack>(d_operator, d_preconditioner, residual, solution, bounds, budget);
-        d_timings.solve_seconds += elapsed_seconds(solve_start);
+        const double seconds = elapsed_seconds(solve_start);
+        d_timings.solve_seconds += seconds;
+        linear_timing_detail::Scope::record_krylov_pass(seconds, work.batch_iterations, d_options);
         if (d_hook)
         {
             d_hook(solution, d_hook_pass_index++);
@@ -57,7 +60,7 @@ public:
     }
 
 private:
-    LinearSolverBackend d_backend;
+    const LinearSolverOptions& d_options;
     const Teuchos::RCP<const operator_type>& d_operator;
     const Teuchos::RCP<const operator_type>& d_preconditioner;
     const post_solve_hook& d_hook;
@@ -157,8 +160,7 @@ LinearSolveStatistics BelosLinearSolver<Pack>::solve_batched_native_impl(
     const auto active_prec =
         options.preconditioner == LinearPreconditioner::None ? Teuchos::RCP<const operator_type>{} : d_preconditioner;
 
-    NativeBatchPassRunner<Pack> runner(
-        options.backend, counting_op_base, active_prec, d_batched_post_solve_hook, timings);
+    NativeBatchPassRunner<Pack> runner(options, counting_op_base, active_prec, d_batched_post_solve_hook, timings);
     const auto bounds = native_initial_bounds<Pack>(rhs, policy);
     const auto initial_pass = runner.solve(get_workspace, solution, bounds, options.max_iterations);
     int iterations = initial_pass.batch_iterations;

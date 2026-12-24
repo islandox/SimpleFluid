@@ -3,12 +3,14 @@
  */
 #include "solvers/BelosLinearSolver.hh"
 #include "solvers/DICPreconditioner.hh"
+#include "solvers/details/LinearSolveTiming.hh"
 
 #include <Ifpack2_Factory.hpp>
 #include <MueLu_CreateTpetraPreconditioner.hpp>
 #include <Teuchos_ParameterList.hpp>
 #include <Teuchos_RCP.hpp>
 
+#include <chrono>
 #include <optional>
 #include <stdexcept>
 #include <string>
@@ -100,6 +102,8 @@ void BelosLinearSolver<Pack>::configure_preconditioner(const Teuchos::RCP<const 
         return;
     }
 
+    auto* timing = linear_timing_detail::Scope::current();
+    const auto setup_start = timing ? std::chrono::steady_clock::now() : std::chrono::steady_clock::time_point{};
     switch (options.preconditioner)
     {
         case LinearPreconditioner::DIC:
@@ -195,6 +199,11 @@ void BelosLinearSolver<Pack>::configure_preconditioner(const Teuchos::RCP<const 
     d_preconditioner_operator = crs_matrix;
     d_preconditioner_kind = options.preconditioner;
     ++d_preconditioner_setup_count;
+    if (timing)
+    {
+        timing->setup_seconds += std::chrono::duration<double>(std::chrono::steady_clock::now() - setup_start).count();
+        ++timing->preconditioner_builds;
+    }
     // Belos CG applies this inverse to the residual in its PCG recurrence
     // and applies the original A to search directions. BiCGStab requires
     // right attachment; retaining it also avoids preconditioned norm scaling.

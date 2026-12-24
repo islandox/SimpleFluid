@@ -1,13 +1,15 @@
 /** @file LowMachPreviewMomentum.cc
  * @brief Assemble directional momentum packets, recover EOS properties and advance velocity.
  */
-#include "solvers/details/LowMachPreview.hh"
 #include "FVM/ALEControlVolumeState.hh"
-#include "equations/CollectiveValidation.hh"
 #include "FVM/CellOperators.hh"
+#include "equations/CollectiveValidation.hh"
+#include "solvers/details/LinearSolveTiming.hh"
 #include "solvers/details/LowMachConservation.hh"
+#include "solvers/details/LowMachHeightTiming.hh"
 #include "solvers/details/LowMachHydrostatic.hh"
 #include "solvers/details/LowMachPressureClosure.hh"
+#include "solvers/details/LowMachPreview.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
 #include "solvers/details/LowMachTurbulence.hh"
 #include "solvers/details/LowMachVentedSurface.hh"
@@ -528,6 +530,8 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::solve_momentum(Moment
         wall_momentum && d->turbulence ? d->turbulence->resolved_wall_molecular_viscosity() : nullptr;
     if (wall_momentum)
         wall_momentum->prepare_explicit_traction(d->u, d->mu, d->gradient_cache, wall_molecular_mu);
+    auto* timing = height_timing_detail::current;
+    linear_timing_detail::Scope linear_work(timing ? &timing->momentum : nullptr);
     result.momentum_linear = d->momentum_driver.advance_with_boundary_viscosity(d->momentum,
         {.old_velocity = d->old_u,
             .old_density = d->old_rho,

@@ -3,6 +3,7 @@
  */
 #include "MoM/details/EqmomNodePreview.hh"
 #include "equations/CollectiveValidation.hh"
+#include "solvers/details/LowMachHeightTiming.hh"
 #include "solvers/details/LowMachPopulationSource.hh"
 #include "solvers/details/LowMachQbmmConfiguration.hh"
 #include "solvers/details/LowMachQbmmState.hh"
@@ -172,8 +173,11 @@ SourceEngine::Prepared SourceEngine::prepare(const Solver::SourceStageContext& c
                     const auto eqmom = [&]
                     {
                         if (sectional)
+                        {
+                            height_timing_detail::Timer timer(&LowMachHeightTiming::eqmom_source_seconds);
                             prepare_sectional_sources(current, donors, raw_donors, sums, gross, guesses, qbmm,
                                 *sectional, eqmom_schedules, node, node_phase);
+                        }
                     };
                     const auto impulse = [&]
                     {

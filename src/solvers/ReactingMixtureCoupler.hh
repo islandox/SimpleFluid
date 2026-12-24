@@ -7,6 +7,7 @@
 #include "equations/BubblePopulationKinetics.hh"
 #include "equations/PlanarFreeSurfaceClosure.hh"
 #include "equations/ReactionMechanism.hh"
+#include "solvers/LowMachHeightTiming.hh"
 #include "solvers/LowMachMixtureSolver.hh"
 #include "solvers/MixtureFaceTransport.hh"
 #include "solvers/ThermalStepParticipant.hh"
@@ -227,6 +228,7 @@ struct MixtureVentedSurfaceDiagnostics
     int height_iterations = 0;
     double geometry_elevation = 0;                                                 ///< Exact staged cap elevation [m].
     std::vector<std::optional<LowMachMixtureSolver::EqmomEscapeReceipt>> receiver; ///< Cumulative, EOS-indexed.
+    std::vector<LowMachHeightTiming> height_timings{}; ///< Rank-local flow previews in height order, if requested.
 };
 
 /** Immutable vented surface configuration. The vessel top bounds the allowed surface elevation. */
@@ -248,6 +250,7 @@ struct MixtureVentedSurfaceOptions
      * The carrier supplies the ambient pressure work. Requires escape_eqmom.
      */
     EqmomEscapePolicy eqmom_escape_policy = EqmomEscapePolicy::CapillaryFree;
+    bool collect_height_timings = false; ///< Report local stage times and work without adding timing collectives.
 };
 
 /** Kinetics-only local input. Configured slots/laws are immutable; callback returns amounts only. */

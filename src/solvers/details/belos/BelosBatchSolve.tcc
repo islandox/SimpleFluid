@@ -2,6 +2,7 @@
  * @brief Drive batched GMRES, record iterations and retry eligible columns.
  */
 #include "solvers/BelosLinearSolver.hh"
+#include "solvers/details/LinearSolveTiming.hh"
 #include "solvers/details/belos/BatchWork.hh"
 #include "solvers/details/belos/ColumnAcceptance.hh"
 #include "solvers/details/belos/DefectCorrection.hh"
@@ -192,13 +193,17 @@ template<TpetraTypePack Pack> struct BelosBatchProblem
     const Teuchos::RCP<multi_vector_type>& residual;
     const Teuchos::RCP<multi_vector_type>& original_x;
     const Teuchos::RCP<const multi_vector_type>& original_b;
+    const LinearSolverOptions& options;
 
-    Belos::ReturnType solve(LinearSolveTimings& timings) const
+    std::pair<Belos::ReturnType, int> solve(LinearSolveTimings& timings) const
     {
         const auto start = std::chrono::steady_clock::now();
         const auto status = manager->solve();
-        timings.solve_seconds += elapsed_seconds(start);
-        return status;
+        const double seconds = elapsed_seconds(start);
+        timings.solve_seconds += seconds;
+        const int iterations = manager->getNumIters();
+        linear_timing_detail::Scope::record_krylov_pass(seconds, iterations, options);
+        return {status, iterations};
     }
 
     void restore_original_vectors() const
@@ -254,10 +259,10 @@ BelosCorrectionResult solve_gmres_correction_group(const DefectCorrectionGroup& 
             return {false, false, 0};
         }
 
-        const auto status = batch.solve(timings);
+        const auto [status, iterations] = batch.solve(timings);
         // A later group's solve replaces the manager's loss-of-accuracy flag.
         const bool retry_eligible = status == Belos::Converged || batch.manager->isLOADetected();
-        result.iterations = batch.manager->getNumIters();
+        result.iterations = iterations;
         recorder.accumulate(group.columns, result.iterations, work.iterations);
         for (const int col : group.columns)
         {
@@ -324,8 +329,7 @@ BelosCorrectionResult refine_belos_scalar(real_t tolerance, const BelosBatchProb
         return {false, false, 0};
     }
 
-    const auto status = batch.solve(timings);
-    const int iterations = batch.manager->getNumIters();
+    const auto [status, iterations] = batch.solve(timings);
     recorder.accumulate(column_scope, iterations, work.iterations);
     ++work.refinements[0];
     work.retry_eligible[0] = status == Belos::Converged;
@@ -404,10 +408,9 @@ LinearSolveStatistics BelosLinearSolver<Pack>::solve_contiguous_batch(const Teuc
         d_backend = options.backend;
     }
 
-    const BelosBatchProblem<Pack> batch{d_problem, d_solver, d_parameters, d_residual_workspace, x, b};
+    const BelosBatchProblem<Pack> batch{d_problem, d_solver, d_parameters, d_residual_workspace, x, b, options};
     recorder.install(d_solver);
-    auto return_status = batch.solve(timings);
-    int iterations = d_solver->getNumIters();
+    auto [return_status, iterations] = batch.solve(timings);
     recorder.accumulate(initial_columns, iterations, column_iterations);
     const bool initial_retry_eligible = return_status == Belos::Converged || (gmres && d_solver->isLOADetected());
     std::vector<bool> retry_eligible(width, initial_retry_eligible);

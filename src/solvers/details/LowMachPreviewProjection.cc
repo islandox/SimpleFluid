@@ -4,6 +4,8 @@
 #include "FVM/ALEControlVolumeState.hh"
 #include "equations/CollectiveValidation.hh"
 #include "equations/details/LowMachPressureFace.hh"
+#include "solvers/details/LinearSolveTiming.hh"
+#include "solvers/details/LowMachHeightTiming.hh"
 #include "solvers/details/LowMachHydrostatic.hh"
 #include "solvers/details/LowMachPreview.hh"
 #include "solvers/details/LowMachSourceStage.hh"
@@ -121,6 +123,8 @@ LowMachPressureDriver::Result LowMachMixtureSolver::Implementation::LowMachPrevi
     Pressure::Input pressure_input{d->rho, dt, momentum.target, predictor, cell_gradient};
     if (vented)
         pressure_input.vented_cap = Pressure::VentedCap{vented->cap_faces.first(mesh.num_owned_faces())};
+    auto* timing = height_timing_detail::current;
+    linear_timing_detail::Scope linear_work(timing ? &timing->pressure : nullptr);
     auto projected = d->pressure_driver->project(*d->pressure, pressure_input, pressure_mode,
         {d->trial_flux, d->mechanical_pressure, d->u}, d->options.linear, d->options.continuity_tolerance);
     trial.thermodynamic_pressure += projected.thermodynamic_pressure_increment;

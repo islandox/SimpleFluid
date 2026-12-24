@@ -754,7 +754,7 @@ struct VentedGas
 
     explicit VentedGas(const CompositeVessel& grid, bool film, int evaluation_cap = 0,
         SP<ThermalStepParticipant<Flow::Pack>> wall = {}, std::function<double(size_t)> heat = {},
-        IntactFilm* intact = nullptr)
+        IntactFilm* intact = nullptr, bool collect_timings = false)
     {
         auto options = controls();
         catalog = std::make_shared<const SpeciesCatalog>(
@@ -887,6 +887,7 @@ struct VentedGas
         }
         auto cap = grid.surface();
         cap.escape_eqmom = true;
+        cap.collect_height_timings = collect_timings;
         if (intact)
             cap.eqmom_escape_policy = EqmomEscapePolicy::IntactBubbles;
         cap.validate_preview = [this, rank = Tpetra::getDefaultComm()->getRank()](const auto&)
@@ -1080,6 +1081,7 @@ TEST_F(LowMachAnnularComposite, HeatedHydrostaticCapConvergesWithInitiallyIsothe
     surface.coupling.minimum_absolute_pressure = flow_options.minimum_pressure;
     surface.coupling.maximum_absolute_pressure = flow_options.maximum_pressure;
     surface.maximum_height_iterations = 30;
+    surface.collect_height_timings = true;
     surface.level_relative_tolerance = 0.;
     surface.escape_eqmom = true;
     reacting.vented_surface = std::make_shared<const MixtureVentedSurfaceOptions>(std::move(surface));
@@ -1113,6 +1115,42 @@ TEST_F(LowMachAnnularComposite, HeatedHydrostaticCapConvergesWithInitiallyIsothe
     const auto& accepted = diagnostics.flow;
     EXPECT_EQ(accepted.correctors, accepted.source_evaluations);
     EXPECT_LE(accepted.correctors, 12);
+    const auto& surface_work = *diagnostics.vented_surface;
+    const auto& timings = surface_work.height_timings;
+    ASSERT_EQ(timings.size(), static_cast<size_t>(surface_work.height_iterations));
+    ASSERT_GT(timings.size(), 1U);
+    EXPECT_EQ(timings.back().elevation, surface_work.geometry_elevation);
+    EXPECT_EQ(timings.back().correctors, accepted.correctors);
+    EXPECT_GE(timings.back().refinements, accepted.transport_consistency_refinements);
+    EXPECT_GE(timings.back().pressure.iterations, static_cast<size_t>(accepted.pressure_linear.iterations));
+    EXPECT_GE(timings.back().momentum.iterations, static_cast<size_t>(accepted.momentum_linear.iterations));
+    EXPECT_GE(timings.back().carrier.iterations, static_cast<size_t>(accepted.transport_linear.iterations));
+    EXPECT_GE(timings.back().carrier.preconditioner_builds, accepted.transport_multi_rhs.preconditioner_builds);
+    for (const auto& work : timings)
+    {
+        EXPECT_FALSE(work.warm_started);
+        EXPECT_GE(work.correctors, 2);
+        EXPECT_EQ(work.source_evaluations, work.correctors);
+        EXPECT_GT(work.geometry_seconds, 0.);
+        EXPECT_GT(work.thermo_seconds, 0.);
+        EXPECT_GT(work.fourier_seconds, 0.);
+        EXPECT_GT(work.eqmom_transport_seconds, 0.);
+        EXPECT_EQ(work.eqmom_source_seconds, 0.);
+        EXPECT_GE(work.total_seconds, work.corrector_seconds);
+        EXPECT_GE(work.corrector_seconds, work.transport_seconds + work.source_seconds + work.thermo_seconds +
+                                              work.momentum_seconds + work.projection_seconds);
+        EXPECT_GE(work.transport_seconds, work.carrier_assembly_seconds + work.carrier_repair_seconds);
+        EXPECT_GE(work.momentum_seconds, work.momentum_assembly_seconds);
+        for (const auto* solve : {&work.carrier, &work.momentum, &work.pressure})
+        {
+            EXPECT_GT(solve->krylov_passes, 0U);
+            EXPECT_GT(solve->preconditioner_builds, 0U);
+            EXPECT_GT(solve->setup_seconds, 0.);
+            EXPECT_GT(solve->krylov_seconds, 0.);
+            EXPECT_EQ(solve->backend, flow_options.linear.backend);
+            EXPECT_EQ(solve->preconditioner, flow_options.linear.preconditioner);
+        }
+    }
     EXPECT_LE(accepted.maximum_event_residual, 1.);
     RecordProperty("source_correctors", accepted.correctors);
     record_metric("gross_residual", accepted.maximum_event_residual);
@@ -1450,7 +1488,7 @@ TEST_F(LowMachAnnularComposite, IntactFilmAndEscapeMatchOffAcrossTiledMovingInte
         const bool threaded = std::string_view(policy) == "threads";
         const SplitColumn grid;
         IntactFilm probe;
-        VentedGas gas(grid, true, 0, {}, {}, &probe);
+        VentedGas gas(grid, true, 0, {}, {}, &probe, threaded);
         auto& controller = *gas.controller;
         const auto epoch = grid.mesh->geometry_epoch();
         const auto start = std::chrono::steady_clock::now();
@@ -1458,6 +1496,15 @@ TEST_F(LowMachAnnularComposite, IntactFilmAndEscapeMatchOffAcrossTiledMovingInte
         const auto elapsed = std::chrono::steady_clock::now() - start;
         record_metric(std::string(policy) + "_preview_s", std::chrono::duration<double>(elapsed).count());
         EXPECT_EQ(grid.mesh->geometry_epoch(), epoch);
+        const auto& timings = trial.diagnostics().vented_surface->height_timings;
+        if (threaded)
+        {
+            ASSERT_FALSE(timings.empty());
+            EXPECT_GT(timings.back().eqmom_source_seconds, 0.);
+            EXPECT_GE(timings.back().source_seconds, timings.back().eqmom_source_seconds);
+        }
+        else
+            EXPECT_TRUE(timings.empty());
         const auto& packet = *trial.diagnostics().flow.eqmom_escape.at(1);
         EXPECT_GT(packet.material_volume_m3, 0.);
         EXPECT_GT(packet.physical_momentum.z, 0.);

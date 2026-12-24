@@ -3,6 +3,7 @@
 #include "equations/CollectiveValidation.hh"
 #include "solvers/BelosLinearSolver.hh"
 #include "solvers/details/LowMachFaceTransportAdapter.hh"
+#include "solvers/details/LowMachHeightTiming.hh"
 #include "utils/details/Binary64Arithmetic.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
@@ -321,6 +322,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void correct(const Flow::Mesh& mesh, double dt,
         turbulent_stage != nullptr && turbulent_stage->active && mode == PhaseThermalMode::Equilibrium;
     if (stages.empty() && !has_turbulent)
         return;
+    height_timing_detail::Timer timer(&LowMachHeightTiming::fourier_correction_seconds);
     if (mode == PhaseThermalMode::Equilibrium)
         return correct_block(mesh, dt, stages, std::nullopt, guess, maximum_step, temperature_resolution,
             wall_conductances, updated_cells, has_turbulent ? turbulent_stage : nullptr);

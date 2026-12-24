@@ -6,6 +6,7 @@
 #include "equations/CollectiveValidation.hh"
 #include "solvers/details/LowMachConservation.hh"
 #include "solvers/details/LowMachEqmomNativeThermal.hh"
+#include "solvers/details/LowMachHeightTiming.hh"
 #include "solvers/details/LowMachHydrostatic.hh"
 #include "solvers/details/LowMachPressureClosure.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
@@ -315,6 +316,8 @@ double LowMachMixtureSolver::Implementation::LowMachPreview::trial_volume(LO cel
 
 bool LowMachMixtureSolver::Implementation::LowMachPreview::correct(int iteration)
 {
+    using height_timing_detail::Timer;
+    Timer corrector_timer(&LowMachHeightTiming::corrector_seconds);
     std::optional<CorrectorState> storage;
     collective_detail::collective_local_validation(mesh, "Low-Mach corrector snapshot",
         [&]
@@ -333,13 +336,22 @@ bool LowMachMixtureSolver::Implementation::LowMachPreview::correct(int iteration
     result.correctors = iteration + 1;
     pressure_debit = {};
 
-    transport_material(current);
-    capture_transport(current);
-    if (provider)
-        evaluate_sources(current);
-    apply_sources(current);
+    {
+        Timer transport_timer(&LowMachHeightTiming::transport_seconds);
+        transport_material(current);
+        capture_transport(current);
+        if (auto* timing = height_timing_detail::current)
+            timing->refinements += result.transport_consistency_refinements;
+    }
+    {
+        Timer source_timer(&LowMachHeightTiming::source_seconds);
+        if (provider)
+            evaluate_sources(current);
+        apply_sources(current);
+    }
 
     // Pressure trials reuse these frozen receipts, including during caloric seed discovery.
+    Timer thermo_timer(&LowMachHeightTiming::thermo_seconds);
     Implementation::PressureClosure closure{.flow = *d,
         .trial = trial,
         .result = result,
@@ -356,10 +368,14 @@ bool LowMachMixtureSolver::Implementation::LowMachPreview::correct(int iteration
         .conditioned_temperature_resolution = history.temperature_resolution.begin_recovery(may_hold_material_guess),
         .capillary_seeds = capillary_seeds};
     closure.solve(history.thermodynamic_guess.thermodynamic_pressure);
+    thermo_timer.stop();
+    Timer momentum_timer(&LowMachHeightTiming::momentum_seconds);
     MomentumState momentum(*this);
     assemble_momentum_packets(current, momentum);
     recover_properties(current, closure, momentum);
     const auto cell_gradient = solve_momentum(momentum);
+    momentum_timer.stop();
+    Timer projection_timer(&LowMachHeightTiming::projection_seconds);
     FaceField predictor(d->mesh, 0.0, "low_mach_velocity_predictor_flux");
     std::vector<double> previous_flux;
     prepare_predictor(predictor, previous_flux);
@@ -367,6 +383,7 @@ bool LowMachMixtureSolver::Implementation::LowMachPreview::correct(int iteration
     capture_predictor(predicted_velocity);
     const auto projected = project_pressure(momentum, cell_gradient, predictor);
     const double flux_change = update_projected_state(predicted_velocity, previous_flux);
+    projection_timer.stop();
     const bool complete = finish_corrector(current, momentum, projected, previous_flux, flux_change);
     // The source comparison uses capacities belonging to the input guess.
     // Keep those scales together when only the viscous iterate advances.

@@ -6,7 +6,9 @@
 #include "FVM/ALEControlVolumeState.hh"
 #include "FVM/TransportSystemFactory.hh"
 #include "equations/CollectiveValidation.hh"
+#include "solvers/details/LinearSolveTiming.hh"
 #include "solvers/details/LowMachEqmomNative.hh"
+#include "solvers/details/LowMachHeightTiming.hh"
 #include "solvers/details/LowMachMixtureSolverInternal.hh"
 #include "solvers/details/LowMachQbmmState.hh"
 #include "solvers/details/LowMachQbmmTransport.hh"
@@ -221,14 +223,20 @@ void LowMachMixtureSolver::Implementation::transport(std::span<const double> old
         });
     old_scalar.sync_ghosts();
     scalar.owned_data().update(1.0, old_scalar.owned_data(), 0.0);
+    height_timing_detail::Timer assembly(&LowMachHeightTiming::carrier_assembly_seconds);
     auto system = assemble_phase_transport(phase_flux, dt, ale);
+    assembly.stop();
+    auto* timing = height_timing_detail::current;
+    linear_timing_detail::Scope linear_work(timing ? &timing->carrier : nullptr);
     transport_solver.notify_operator_values_changed();
     const auto result =
         transport_solver.solve_with_statistics(system.matrix, *system.rhs, scalar.owned_data(), options.linear);
     if (!result.converged)
         throw std::runtime_error("Low-Mach phase transport failed true linear residual gate.");
+    height_timing_detail::Timer repair(&LowMachHeightTiming::carrier_repair_seconds);
     const auto consistent = transport_consistency_detail::enforce(mesh, old_amount, phase_flux, dt, scalar, new_amount,
         *system.matrix, *system.rhs, result, options.linear, options.conservation_relative_tolerance, quantity, ale);
+    repair.stop();
     statistics.transport_linear.add(consistent.linear);
     statistics.transport_consistency_refinements += consistent.refinements;
     statistics.maximum_initial_transport_residual =
@@ -622,15 +630,21 @@ void LowMachMixtureSolver::Implementation::UnboundCarrierTransport::transport_gr
     std::vector<std::span<const double>> old_spans(ncols);
     for (std::size_t k = 0; k < ncols; ++k)
         old_spans[k] = columns.old_amounts[k];
+    height_timing_detail::Timer assembly(&LowMachHeightTiming::carrier_assembly_seconds);
     const auto system = assemble_group(columns, old_spans);
+    assembly.stop();
+    auto* timing = height_timing_detail::current;
+    linear_timing_detail::Scope linear_work(timing ? &timing->carrier : nullptr);
     const auto linear_result = solve_group(system, buffer_mv, columns.active);
 
     std::vector<std::vector<double>> new_amounts;
+    height_timing_detail::Timer repair(&LowMachHeightTiming::carrier_repair_seconds);
     const auto consistent = transport_consistency_detail::enforce_batch(solver.mesh, old_spans, columns.quantities,
         columns.active, *phase_fluxes[columns.phase], dt, buffer_mv, new_amounts, *system.matrix, *system.rhs,
         linear_result, solver.options.linear, solver.options.conservation_relative_tolerance, ale,
         solver.transport_workspaces[group_index], refine_fourier_transport);
 
+    repair.stop();
     statistics.transport_linear.add(consistent.linear);
     statistics.transport_consistency_refinements += consistent.total_refinements;
     statistics.maximum_initial_transport_residual =

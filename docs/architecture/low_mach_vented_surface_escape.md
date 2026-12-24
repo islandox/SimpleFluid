@@ -51,6 +51,37 @@ with owned entities only. Each moving trial rechecks the cap on the live
 affine frame. Interior transitions with axial area carry their signed mesh
 sweeps like any other internal face.
 
+### Per-height work diagnostics
+
+Set `MixtureVentedSurfaceOptions::collect_height_timings` to retain one
+`height_timings` record per completed flow preview in the returned surface
+diagnostics. The default is off. Timings are rank-local wall seconds.
+The solver adds no timing collectives. To compare full steps across ranks,
+sum each rank's height records first, then take the maximum across ranks.
+The maximum of each substage can occur on a different rank.
+
+`total_seconds` covers the flow callback, including preparation and restoration
+of the trial geometry. It excludes the outer receiver and height search.
+`geometry_seconds` measures preparation only. `corrector_seconds` includes
+all correctors at this height. The transport, source, thermodynamic pressure
+recovery, momentum and projection intervals run in sequence within it.
+Transport includes sectional transport, carrier assembly and consistency
+checks. Sources include the Fourier face stages (including any colocated
+diffusion) and sectional event preparation. The implicit Fourier temperature
+correction runs separately during the guess update. Residual comparisons
+and other corrector work account for the remaining time.
+
+The carrier, momentum and pressure records count actual preconditioner
+builds and Krylov passes inside these intervals. They include correction
+passes and count a batched iteration once. Backend and preconditioner
+describe the last executed pass and are absent if no pass ran.
+The final corrector diagnostics retain their usual meaning. Timings have no
+effect on convergence or portable restart identity and are omitted from
+portable archives.
+
+Rebuild downstream C++ consumers with the matching solver library. The
+public options and by-value diagnostics have gained members.
+
 ## 3. Vented Top-Anchored Pressure and Height Closure
 
 ### Avoiding False Surface Convergence
