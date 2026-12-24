@@ -98,6 +98,15 @@ execution controls in its full configuration blob.
 
 ## Reporting and Diagnostics
 
+Live convergence reports expose separate `maximum_event_residual` and
+`maximum_fourier_residual` values. In-memory checkpoints preserve both
+and the corresponding evaluation traces. Portable archives retain the
+stored event maximum and, where supported, the Fourier comparison bound
+in joules. Older event maxima may include signed heat. The independent
+Fourier residual and both traces are unavailable after portable restore
+until a new interval supplies them. A stored uncertainty of zero alone
+does not establish convergence of any individual contact.
+
 When a discrete QBMM family shares the mixture with a separate sectional
 family, the latter contributes to both dispersed and total gas fractions.
 For active sectional capillarity, use the sum of the Laplace-shifted

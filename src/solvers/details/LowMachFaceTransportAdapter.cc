@@ -5,6 +5,7 @@
 #include "FVM/details/operators/LeastSquaresGeometry.hh"
 #include "equations/CollectiveValidation.hh"
 #include "solvers/details/LowMachEqmomCapillaryStock.hh"
+#include "solvers/details/LowMachFourierScale.hh"
 #include "solvers/details/LowMachHeightTiming.hh"
 #include "solvers/details/LowMachPlanarGeometry.hh"
 #include "solvers/details/LowMachQbmmState.hh"
@@ -421,13 +422,13 @@ struct LowMachFaceTransportAdapter::Preview
             : owner_enthalpy(1 + species_count), neighbor_enthalpy(1 + 2 * species_count),
               owner_counter_enthalpy(1 + 3 * species_count), neighbor_counter_enthalpy(owner_counter_enthalpy + 1),
               heat(neighbor_counter_enthalpy + 1), heat_decrease(heat + 1), heat_increase(heat + 2),
-              conductance(heat + 3)
+              conductance(heat + 3), thermal_scale(heat + 4), scale_exponent(heat + 5)
         {
         }
 
-        std::size_t count(bool fourier) const { return heat_decrease + (fourier ? 3 : 0); }
+        std::size_t count(bool fourier) const { return fourier ? scale_exponent + 1 : heat_decrease; }
         std::size_t owner_enthalpy, neighbor_enthalpy, owner_counter_enthalpy, neighbor_counter_enthalpy;
-        std::size_t heat, heat_decrease, heat_increase, conductance;
+        std::size_t heat, heat_decrease, heat_increase, conductance, thermal_scale, scale_exponent;
     };
 
     Preview(const LowMachFaceTransportAdapter& producer, const Flow::SourceStageContext& stage,
@@ -851,6 +852,11 @@ void LowMachFaceTransportAdapter::Preview::pack_fourier(
     const double g = fourier.conductance(law);
     require(std::isfinite(g) && g >= 0 && (g == 0 || (a.phase_volume > 0 && b.phase_volume > 0)),
         "Fourier contact requires finite nonnegative conductance and two occupied selected phases.");
+    // Use the supplied law before the skew split changes the implicit coefficient.
+    const auto [scale, exponent] =
+        fourier_thermal_detail::HeatScale::contact(g, law.time_step, a.temperature, b.temperature);
+    owned_packets->replaceLocalValue(row, packet_columns.thermal_scale, scale);
+    owned_packets->replaceLocalValue(row, packet_columns.scale_exponent, exponent);
     if (composite_fourier)
         return pack_composite_contact(row, law, g, face, owner);
     owned_packets->replaceLocalValue(row, packet_columns.conductance, g);
@@ -1047,7 +1053,8 @@ void LowMachFaceTransportAdapter::Preview::decode_incident_faces()
                     overlap_packets->getData(packet_columns.heat_decrease)[row],
                     overlap_packets->getData(packet_columns.heat_increase)[row],
                     overlap_packets->getData(packet_columns.conductance)[row], mesh.cell_global_id(owner),
-                    mesh.cell_global_id(neighbor)});
+                    mesh.cell_global_id(neighbor), overlap_packets->getData(packet_columns.thermal_scale)[row],
+                    static_cast<int>(overlap_packets->getData(packet_columns.scale_exponent)[row])});
     }
 }
 
@@ -1256,7 +1263,7 @@ void LowMachFaceTransportAdapter::Preview::append_fourier_side(const FourierFace
     const double magnitude = std::abs(q);
     gross[*c][2 * ns + 4 + direction] += magnitude;
     resolution[*c].push_back({face.geometry_identity, q, sign > 0 ? face.decrease : face.increase,
-        sign > 0 ? face.increase : face.decrease});
+        sign > 0 ? face.increase : face.decrease, face.thermal_scale, face.thermal_scale_exponent});
 }
 
 Receipt LowMachFaceTransportAdapter::preview_impl(const Flow::SourceStageContext& context,

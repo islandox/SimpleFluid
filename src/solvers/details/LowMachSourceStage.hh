@@ -3,8 +3,9 @@
  */
 #pragma once
 #include "solvers/LowMachMixtureSolver.hh"
-#include "utils/details/Binary64Arithmetic.hh"
+#include "solvers/details/LowMachFourierScale.hh"
 #include "utils/Require.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 #include <algorithm>
 #include <cmath>
 #include <limits>
@@ -106,6 +107,15 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_event_shape(
     for (size_t c = 0; c < current.size(); ++c)
         require(current[c].size() == previous[c].size(), "Source stage changed its gross-event dimensions.");
 }
+SIMPLEFLUID_SOLVERS_LOCAL inline void validate_fourier_face(const Flow::FourierFaceResolution& face)
+{
+    require(std::isfinite(face.energy) && std::isfinite(face.decrease) && face.decrease >= 0 &&
+                std::isfinite(face.increase) && face.increase >= 0,
+        "Fourier packet and temperature resolution must be finite, with nonnegative bounds.");
+    const fourier_thermal_detail::HeatScale scale{face.thermal_scale, face.thermal_scale_exponent};
+    require(scale.valid() && (scale.value > 0. || face.energy == 0.), "Invalid Fourier thermal comparison scale.");
+}
+
 SIMPLEFLUID_SOLVERS_LOCAL inline void validate_fourier_resolution(
     const Flow::FourierGrossResolutions& resolution, const std::vector<std::vector<double>>& events)
 {
@@ -126,9 +136,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_fourier_resolution(
                 const auto& face = faces[i];
                 require(i == 0 || faces[i - 1].geometry_identity < face.geometry_identity,
                     "Fourier resolution faces must have unique ordered canonical identities.");
-                require(std::isfinite(face.energy) && std::isfinite(face.decrease) && face.decrease >= 0 &&
-                            std::isfinite(face.increase) && face.increase >= 0,
-                    "Fourier packet and temperature resolution must be finite, with nonnegative bounds.");
+                validate_fourier_face(face);
                 gross[face.energy < 0 ? 1 : 0] += std::abs(static_cast<double>(face.energy));
             }
             for (size_t sign = 0; sign < gross.size(); ++sign)
@@ -181,49 +189,69 @@ SIMPLEFLUID_SOLVERS_LOCAL inline std::array<double, 2> fourier_temperature_bound
     return {bound(owner_down, neighbor_up), bound(owner_up, neighbor_down)};
 }
 
-struct GrossComparison
+struct ResidualMaximum
 {
     double residual = 0;
-    double fourier_uncertainty = 0;
     std::optional<Flow::GrossResidualWitness> winner;
 
-    void include(const GrossComparison& local)
+    void include(double value, const Flow::GrossResidualWitness& candidate)
     {
         const auto key = [](const Flow::GrossResidualWitness& value)
         {
             return std::tie(value.geometry_cell, value.channel_metadata.stage, value.channel_metadata.stage_index,
                 value.channel, value.geometry_face);
         };
-        if (local.winner && (!winner || local.residual > residual ||
-                                (local.residual == residual && key(*local.winner) < key(*winner))))
-            winner = local.winner;
-        residual = std::max(residual, local.residual);
-        fourier_uncertainty = std::max(fourier_uncertainty, local.fourier_uncertainty);
+        if (!winner || value > residual || (value == residual && key(candidate) < key(*winner)))
+        {
+            winner = candidate;
+            residual = value;
+        }
     }
 };
 
-SIMPLEFLUID_SOLVERS_LOCAL inline GrossComparison fourier_face_error(
+struct FourierComparison : ResidualMaximum
+{
+    double fourier_uncertainty = 0;
+};
+
+SIMPLEFLUID_SOLVERS_LOCAL inline FourierComparison fourier_face_error(
     std::span<const Flow::FourierFaceResolution> current, std::span<const Flow::FourierFaceResolution> previous,
     double tolerance, Flow::Pack::global_ordinal_type cell = {}, size_t stage = 0, size_t channel = 0)
 {
     require(current.size() == previous.size(), "Fourier resolution face count changed between correctors.");
-    GrossComparison maximum;
+    FourierComparison maximum;
     for (size_t i = 0; i < current.size(); ++i)
     {
         const auto& now = current[i];
         const auto& old = previous[i];
         require(now.geometry_identity == old.geometry_identity, "Fourier resolution canonical face changed.");
         const auto direction = [](double packet) { return (packet > 0) - (packet < 0); };
-        const double scale = std::max(std::abs(now.energy), std::abs(old.energy));
-        const Flow::GrossResidualWitness witness{.geometry_cell = cell, .geometry_face = now.geometry_identity,
-            .fourier_stage = stage, .channel_metadata = {Flow::GrossResidualStage::FaceTransport, stage, std::nullopt},
-            .channel = channel, .current_direction = direction(now.energy), .previous_direction = direction(old.energy),
-            .current_packet = now.energy, .previous_packet = old.energy, .scale = scale, .relative_tolerance = tolerance,
-            .current_decrease = now.decrease, .current_increase = now.increase,
-            .previous_decrease = old.decrease, .previous_increase = old.increase};
+        using fourier_thermal_detail::HeatScale;
+        const auto reference = std::max(HeatScale{now.thermal_scale, now.thermal_scale_exponent},
+            HeatScale{old.thermal_scale, old.thermal_scale_exponent});
+        // Two insulated sides have no participating contact. A switch in
+        // either direction still compares against the conducting scale.
+        if (reference.value == 0. && now.energy == 0. && old.energy == 0.)
+            continue;
+        const Flow::GrossResidualWitness witness{.geometry_cell = cell,
+            .geometry_face = now.geometry_identity,
+            .fourier_stage = stage,
+            .channel_metadata = {Flow::GrossResidualStage::FaceTransport, stage, std::nullopt},
+            .channel = channel,
+            .current_direction = direction(now.energy),
+            .previous_direction = direction(old.energy),
+            .current_packet = now.energy,
+            .previous_packet = old.energy,
+            .scale = reference.value,
+            .relative_tolerance = tolerance,
+            .current_decrease = now.decrease,
+            .current_increase = now.increase,
+            .previous_decrease = old.decrease,
+            .previous_increase = old.increase,
+            .scale_exponent = reference.exponent};
         if (now.energy == old.energy)
         {
-            maximum.include({0, 0, witness});
+            maximum.include(0, witness);
             continue;
         }
         const auto& greater = now.energy > old.energy ? now : old;
@@ -232,7 +260,8 @@ SIMPLEFLUID_SOLVERS_LOCAL inline GrossComparison fourier_face_error(
         const double decrease = greater.decrease, increase = lesser.increase;
         // One quarter scale accommodates both signed packets and both bounds.
         constexpr double quarter_maximum = std::numeric_limits<double>::max() / 4;
-        const double factor = std::max({scale, decrease, increase}) > quarter_maximum ? .25 : 1.;
+        const double factor =
+            std::max({std::abs(high), std::abs(low), decrease, increase}) > quarter_maximum ? .25 : 1.;
         const double uncertainty = factor * decrease + factor * increase;
         detail::CompensatedSum<double> excess;
         excess += factor * high;
@@ -240,8 +269,34 @@ SIMPLEFLUID_SOLVERS_LOCAL inline GrossComparison fourier_face_error(
         excess += -factor * decrease;
         excess += -factor * increase;
         const double gap = std::max(0., excess.value());
-        maximum.include({normalized(gap, factor * scale, tolerance),
-            static_cast<double>(std::min(uncertainty, factor * std::numeric_limits<double>::max()) / factor), witness});
+        maximum.include(reference.normalized_gap(gap, tolerance, factor), witness);
+        maximum.fourier_uncertainty = std::max(
+            maximum.fourier_uncertainty, std::min(uncertainty, factor * std::numeric_limits<double>::max()) / factor);
+    }
+    return maximum;
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL inline FourierComparison fourier_error(const Flow::FourierGrossResolutions& current,
+    const Flow::FourierGrossResolutions& previous, double thermal_tolerance, const Flow::Mesh& mesh)
+{
+    require(current.size() == previous.size(), "Fourier resolution rows changed between correctors.");
+    FourierComparison maximum;
+    for (size_t c = 0; c < current.size(); ++c)
+    {
+        const auto cell = mesh.cell_geometry_global_id(static_cast<Flow::Pack::local_ordinal_type>(c));
+        require(current[c].size() == previous[c].size(), "Fourier resolution stage count changed.");
+        for (size_t stage = 0; stage < current[c].size(); ++stage)
+        {
+            const auto& now = current[c][stage];
+            const auto& old = previous[c][stage];
+            require(now.positive_channel() == old.positive_channel() && now.face_stage() == old.face_stage(),
+                "Fourier resolution stage or channel changed.");
+            const auto faces = fourier_face_error(
+                now.faces(), old.faces(), thermal_tolerance, cell, now.face_stage(), now.positive_channel());
+            if (faces.winner)
+                maximum.include(faces.residual, *faces.winner);
+            maximum.fourier_uncertainty = std::max(maximum.fourier_uncertainty, faces.fourier_uncertainty);
+        }
     }
     return maximum;
 }
@@ -259,35 +314,26 @@ SIMPLEFLUID_SOLVERS_LOCAL inline double event_error(
         }
     return maximum;
 }
-SIMPLEFLUID_SOLVERS_LOCAL inline GrossComparison event_error(const std::vector<std::vector<double>>& current,
+SIMPLEFLUID_SOLVERS_LOCAL inline ResidualMaximum event_error(const std::vector<std::vector<double>>& current,
     const std::vector<std::vector<double>>& previous, double tolerance,
-    const Flow::FourierGrossResolutions& current_fourier, const Flow::FourierGrossResolutions& previous_fourier,
-    const Flow::Mesh& mesh, std::span<const Flow::GrossChannelMetadata> metadata)
+    const Flow::FourierGrossResolutions& current_fourier, const Flow::Mesh& mesh,
+    std::span<const Flow::GrossChannelMetadata> metadata)
 {
-    require(current_fourier.size() == previous_fourier.size(), "Fourier gross resolution rows changed.");
+    require(current_fourier.empty() || current_fourier.size() == current.size(), "Fourier resolution rows differ.");
     validate_event_shape(current, previous);
-    GrossComparison maximum;
+    ResidualMaximum maximum;
     for (size_t c = 0; c < current.size(); ++c)
     {
         const auto cell = mesh.cell_geometry_global_id(static_cast<Flow::Pack::local_ordinal_type>(c));
         using FourierStages = std::span<const Flow::FourierGrossResolution>;
         const auto now_stages = current_fourier.empty() ? FourierStages{} : FourierStages(current_fourier[c]);
-        const auto old_stages = previous_fourier.empty() ? FourierStages{} : FourierStages(previous_fourier[c]);
-        require(now_stages.size() == old_stages.size(), "Fourier gross resolution stage count changed.");
-        for (size_t stage = 0; stage < now_stages.size(); ++stage)
-            require(now_stages[stage].positive_channel() == old_stages[stage].positive_channel() &&
-                        now_stages[stage].face_stage() == old_stages[stage].face_stage(),
-                "Fourier gross resolution stage or channel changed.");
         size_t stage = 0;
         for (size_t i = 0; i < current[c].size(); ++i)
         {
             if (stage < now_stages.size() && i == now_stages[stage].positive_channel())
             {
-                // The raw directional aggregates stay in the receipt. Compare
-                // their constituent signed contacts with each face's own scale.
-                const auto& now = now_stages[stage];
-                maximum.include(fourier_face_error(
-                    now.faces(), old_stages[stage].faces(), tolerance, cell, now.face_stage(), i));
+                // Only the validated heat pair is covered by the signed face
+                // check. Diffusion in the same stage stays in this comparison.
                 ++stage;
                 ++i;
                 continue;
@@ -298,7 +344,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline GrossComparison event_error(const std::vector<s
                 .fourier_stage = std::nullopt, .channel_metadata = channel, .channel = i,
                 .current_direction = channel.direction, .previous_direction = channel.direction,
                 .current_packet = now, .previous_packet = old, .scale = scale, .relative_tolerance = tolerance};
-            maximum.include({normalized(static_cast<double>(now) - old, scale, tolerance), 0, witness});
+            maximum.include(normalized(now - old, scale, tolerance), witness);
         }
     }
     return maximum;

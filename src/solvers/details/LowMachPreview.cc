@@ -531,6 +531,7 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_preview() -> T
         vessel_thermal->restore_substep_baseline(mesh);
     }
     result.gross_residual_evaluations = std::move(gross_residual_evaluations);
+    result.fourier_residual_evaluations = std::move(fourier_residual_evaluations);
     if (vented && vented->coupled)
         result.correctors = result.source_evaluations = vented->coupled->evaluations;
     staged.statistics = std::move(result);

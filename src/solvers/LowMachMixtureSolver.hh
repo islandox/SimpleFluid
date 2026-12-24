@@ -200,7 +200,8 @@ public:
         double volume_relative_tolerance = 2e-9, conservation_relative_tolerance = 2e-10;
         double continuity_tolerance = 1e-10;
         int maximum_correctors = 80, maximum_pressure_iterations = 100;
-        double source_relative_tolerance = 1e-8, thermal_relative_tolerance = 2e-9;
+        double source_relative_tolerance = 1e-8;  ///< Source packets and non-Fourier gross events.
+        double thermal_relative_tolerance = 2e-9; ///< Thermal state and signed face heat comparisons.
         int maximum_caloric_seed_evaluations = 64;
         std::shared_ptr<const CaloricPressureDomainProvider> caloric_domain_provider;
         LinearSolverOptions linear; ///< Pressure, native QBMM, turbulence and fallback for the overrides below.
@@ -372,6 +373,8 @@ public:
         Pack::global_ordinal_type geometry_identity;
         double energy;             ///< Exact signed energy received by this owned cell, J.
         double decrease, increase; ///< Distances to the temperature-operand interval endpoints, J.
+        double thermal_scale = 0;  ///< Supplied G times dt times the larger absolute contact temperature, J.
+        int thermal_scale_exponent = 0; ///< Multiply by 2^exponent for scales outside the normal binary64 range.
     };
     class FourierGrossResolution
     {
@@ -397,7 +400,9 @@ public:
         /** Nonnegative integrated gross events in the provider's immutable schema/order.
          * Empty outer vector disables this convergence channel. Otherwise there is
          * one fixed-size event vector per owned cell; dimensions cannot change
-         * between correctors. Empty owners still participate in all collectives.
+         * between correctors. The canonical Fourier adapter retains both
+         * directional totals here and compares their signed faces separately.
+         * Empty owners still participate in all collectives.
          */
         std::vector<std::vector<double>> gross_events;
         std::shared_ptr<const PressureConditionedThermalBatch>
@@ -507,6 +512,7 @@ public:
         double scale = 0, relative_tolerance = 0;
         double current_decrease = 0, current_increase = 0; ///< Fourier operand interval radii, J.
         double previous_decrease = 0, previous_increase = 0;
+        int scale_exponent = 0; ///< Signed heat uses scale * 2^scale_exponent in joules.
         bool operator==(const GrossResidualWitness&) const = default;
     };
     struct GrossResidualEvaluation
@@ -516,13 +522,17 @@ public:
         std::optional<GrossResidualWitness> winner; ///< Disengaged when no current/previous pair exists.
         bool operator==(const GrossResidualEvaluation&) const = default;
     };
+    /// Same operand layout as gross events, with a separate maximum and per-face witness.
+    using FourierResidualEvaluation = GrossResidualEvaluation;
     class SIMPLEFLUID_SOLVERS_EXPORT SourceCorrectorExhausted final : public std::runtime_error
     {
         friend class LowMachMixtureSolver;
         SourceStageMetadata stage_;
         std::vector<GrossResidualEvaluation> evaluations_;
-        SIMPLEFLUID_SOLVERS_LOCAL SourceCorrectorExhausted(
-            const std::string& message, SourceStageMetadata stage, std::vector<GrossResidualEvaluation> evaluations);
+        std::vector<FourierResidualEvaluation> fourier_evaluations_;
+        SIMPLEFLUID_SOLVERS_LOCAL SourceCorrectorExhausted(const std::string& message, SourceStageMetadata stage,
+            std::vector<GrossResidualEvaluation> evaluations,
+            std::vector<FourierResidualEvaluation> fourier_evaluations);
 
     public:
         ~SourceCorrectorExhausted() noexcept override;
@@ -530,6 +540,10 @@ public:
         [[nodiscard]] std::span<const GrossResidualEvaluation> gross_residual_evaluations() const noexcept
         {
             return evaluations_;
+        }
+        [[nodiscard]] std::span<const FourierResidualEvaluation> fourier_residual_evaluations() const noexcept
+        {
+            return fourier_evaluations_;
         }
     };
     struct QbmmPoolDirectionDiagnostics
@@ -623,7 +637,7 @@ public:
         /// CoupledPicard includes provisional heights and pressure retries in both counters.
         int correctors = 0, source_evaluations = 0;
         double maximum_source_residual = 0, maximum_transport_residual = 0, maximum_thermal_residual = 0;
-        double maximum_event_residual = 0;
+        double maximum_event_residual = 0;        ///< Live gross-event gate excludes signed Fourier heat.
         double maximum_shape_source_residual = 0; ///< Signed H2,H3 source convergence, normalized physical gate.
         double maximum_conditioned_thermal_residual =
             0; ///< Actual evaluated energy + raw plan convergence, normalized physical gate.
@@ -713,6 +727,9 @@ public:
         std::optional<Vector> body_acceleration_m_per_s2;
         std::optional<ExternalImpulseParts> impulse_parts; ///< Accepted global body and other impulses in kg m/s.
         std::optional<QbmmPoolDiagnostics> pool_conversion;
+        std::optional<double> maximum_fourier_residual; ///< Normalized signed face heat, live Fourier stages only.
+        std::vector<FourierResidualEvaluation>
+            fourier_residual_evaluations; ///< Final geometry only, omitted by restart.
     };
     enum class QbmmStateKind
     {
@@ -867,6 +884,7 @@ public:
         ///< Shape residuals are disengaged when omitted by the source archive.
         std::optional<double> maximum_fourier_gross_comparison_uncertainty_j;
         ///< Fourier operand comparison bound in joules, disengaged when unavailable.
+        std::optional<double> maximum_fourier_residual; ///< Signed face heat gate, absent from portable archives.
     };
     enum class QbmmMaterialBalanceBasis
     {

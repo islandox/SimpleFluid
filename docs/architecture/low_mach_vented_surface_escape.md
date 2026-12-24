@@ -78,7 +78,7 @@ describe the last executed pass and are absent if no pass ran.
 For `Nested`, the controller and flow corrector counts and the source
 evaluation count describe the retained height. For `CoupledPicard` these
 three counters include all heights and pressure retries, even with timing
-disabled. The transport stage index, gross-event trace and participant
+disabled. The transport stage index, gross-event and Fourier traces and participant
 receipts always refer to the final geometry. Each timing record reports
 only its own height. Timings have no
 effect on convergence or portable restart identity and are omitted from
@@ -287,9 +287,10 @@ signature. No policy stores guess data in the archive.
 A small change in the projected flux can still alter the last digits of
 the transported species and energy enough to reverse a weak heat packet.
 On a skew vented composite with sectional EQMOM and grouped carrier
-transport, a failing Fourier winner after physical convergence enables
+transport, a failing signed heat check after physical convergence enables
 transport refinement for the remaining correctors at that elevation.
-Every rank uses the same global winner, including ranks without cells.
+Every rank uses the same global Fourier residual, including ranks without
+cells. The gross-event maximum has no bearing on this decision.
 
 For each active species or energy column whose relative local balance
 defect exceeds binary64 epsilon, the solver requests one conservative
@@ -328,9 +329,10 @@ Each repeat consumes the usual corrector and source evaluation budget.
 Transport, sources, momentum and pressure projection all run again.
 
 During these repeats the reported source, transport, shape, conditioned
-thermal and gross residuals retain the maximum of the independently converged comparisons
-and the new ones, together with the maximum Fourier operand uncertainty.
-The gross trace records each actual evaluation. A failed
+thermal, gross-event and signed Fourier residuals each retain the larger
+of the independently converged and repeated comparisons. The same rule
+applies to the Fourier operand uncertainty. The gross-event and Fourier
+traces record each actual evaluation. A failed
 material check resumes normal coupled updates. A height that first passes
 the absolute occupancy, volume or physical continuity limits during a
 repeat requires a fresh coupled update before it may be accepted. Each

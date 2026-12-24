@@ -73,7 +73,15 @@ Explicit two-stage SSPRK(2,2) reconstruction over one-ring cell halos using bulk
 ## Body Force, Hydrostatic Balance, and Coupled Fourier Corrector
 
 - **Hydrostatic Pressure & Split Impulses:** Uniform `body_acceleration` (including explicit zero forcing) selects `CellPressureGradient::Interior` and interior hydrostatic edge residuals $r_f = \pi_R - \pi_L - \bar\rho_f g\cdot d_f$ (adding local $\rho_c g$ to $G_c\pi$, with zero static-wall flux). Each source candidate books one post-material $M_c g \Delta t$ in `CellSources::momentum`; split body, external, and pressure impulses are tracked separately without cross-cancellation. Stationary 1D/axial columns check that one pressure datum fits every cell's asymmetric binary64 rounding interval; unconditioned caloric recovery preserves exact stationary common-temperature seeds.
-- **Fourier Thermal Corrector:** After a failed outer evaluation, the host solves $(C + \Delta t L_G)\delta T = C(T_{\mathrm{recovered}} - T_{\mathrm{guess}})$ within incident temperature bounds as a guess only, then restarts transport and sources from accepted inventories. Canonical face packets compare signed intervals using midpoint representable temperature bounds and Kelvin-radius sensitivity, booking one exact $(-Q_f, +Q_f)$ pair per contact (`SourceCorrectorExhausted` exposes winning witness traces on cap exhaustion). Forced linear transport engages quarter-step damping on late Fourier reversals (retained across correctors of the active trial).
+- **Fourier thermal corrector.** After a failed evaluation, the host solves
+  $(C + \Delta t L_G)\delta T = C(T_{\mathrm{recovered}} - T_{\mathrm{guess}})$
+  for a bounded guess and repeats transport and sources from accepted
+  inventories. Each contact books one exact $(-Q_f,+Q_f)$ pair. The
+  [signed heat comparison](low_mach_reacting_flow.md#temperature-resolution-in-the-fourier-comparison)
+  uses the thermal relative tolerance and runs separately from gross-event
+  convergence. Forced linear transport can damp a late Fourier correction
+  to a quarter step. The grouped layered solve retains this damping for
+  subsequent correctors on that frame.
 
 ## Prescribed Planar ALE and `BulkGas` Pool Coupling
 

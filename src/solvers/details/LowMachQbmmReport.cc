@@ -882,6 +882,7 @@ LowMachMixtureSolver::QbmmReport LowMachMixtureSolver::qbmm_report_impl(const Tr
                 convergence.correctors = diagnostics.correctors;
                 convergence.source_evaluations = diagnostics.source_evaluations;
                 convergence.maximum_event_residual = diagnostics.maximum_event_residual;
+                convergence.maximum_fourier_residual = diagnostics.maximum_fourier_residual;
                 convergence.maximum_fourier_gross_comparison_uncertainty_j =
                     diagnostics.maximum_fourier_gross_comparison_uncertainty_j;
                 const auto version = trial || !d->qbmm_publication ? 3 : d->qbmm_publication->shape_diagnostics_version;

@@ -59,6 +59,8 @@ struct FourierFaceLedger
     double decrease = 0, increase = 0;    ///< Canonical signed packet's binary64 temperature operand bounds, J.
     double conductance = 0;               ///< W/K of the positive implicit component of the face-normal derivative.
     GO owner_cell = 0, neighbor_cell = 0; ///< Algebraic cell map IDs for the thermal block.
+    double thermal_scale = 0;             ///< G dt max(|T_owner|, |T_neighbor|) using the supplied face law, J.
+    int thermal_scale_exponent = 0;
 };
 struct FourierCellLinearization
 {

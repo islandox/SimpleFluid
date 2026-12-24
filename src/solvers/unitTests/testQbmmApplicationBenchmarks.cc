@@ -10,6 +10,7 @@
 #include "equations/CollectiveValidation.hh"
 #include "geometry/mesh/OrthogonalCartesian3D.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
+#include "solvers/details/LowMachFourierScale.hh"
 #include "solvers/details/LowMachSourceStage.hh"
 #include "utils/testing_environment.hh"
 #include <Teuchos_CommHelpers.hpp>
@@ -405,6 +406,7 @@ FourierBalance checked_step(Fixture& f, Controller& controller, double dt)
     EXPECT_LE(diag.maximum_thermal_residual, 1);
     EXPECT_LE(diag.maximum_conditioned_thermal_residual, 1);
     EXPECT_LE(diag.maximum_event_residual, 1);
+    EXPECT_LE(diag.maximum_fourier_residual.value_or(std::numeric_limits<double>::infinity()), 1);
     EXPECT_LE(diag.maximum_shape_source_residual, 1);
     EXPECT_LE(diag.maximum_shape_transport_residual, 1);
     EXPECT_LE(diag.maximum_species_transport_residual, 1);
@@ -767,7 +769,8 @@ Observables run_case(CaseOptions options, double dt, const char* label = nullptr
         testing::Test::RecordProperty("mpi_ranks", ranks);
     }
     int maximum_evaluations = 0;
-    double maximum_fourier_uncertainty = 0, maximum_event_residual = 0, maximum_flux_residual = 0;
+    double maximum_fourier_residual = 0, maximum_fourier_uncertainty = 0;
+    double maximum_event_residual = 0, maximum_flux_residual = 0;
     double maximum_mass_defect = 0, maximum_energy_defect = 0, maximum_occupancy = 0, maximum_continuity = 0;
     FourierBalance maximum_fourier;
     const auto steps = std::lround(horizon / dt);
@@ -789,6 +792,7 @@ Observables run_case(CaseOptions options, double dt, const char* label = nullptr
         const auto& flow = controller.diagnostics().flow;
         maximum_evaluations = std::max(maximum_evaluations, flow.source_evaluations);
         maximum_event_residual = std::max(maximum_event_residual, flow.maximum_event_residual);
+        maximum_fourier_residual = std::max(maximum_fourier_residual, flow.maximum_fourier_residual.value_or(0.));
         maximum_fourier.exchange = std::max(maximum_fourier.exchange, fourier.exchange);
         maximum_fourier.maximum_pair_defect =
             std::max(maximum_fourier.maximum_pair_defect, fourier.maximum_pair_defect);
@@ -805,6 +809,21 @@ Observables run_case(CaseOptions options, double dt, const char* label = nullptr
             EXPECT_EQ(accepted.normalized_residual, flow.maximum_event_residual);
             EXPECT_LE(accepted.normalized_flux_change, 1);
             maximum_flux_residual = std::max(maximum_flux_residual, accepted.normalized_flux_change);
+        }
+        for (const auto& evaluation : flow.gross_residual_evaluations)
+            EXPECT_FALSE(evaluation.winner && evaluation.winner->fourier_stage);
+        EXPECT_EQ(flow.fourier_residual_evaluations.size(), static_cast<size_t>(flow.source_evaluations));
+        if (!flow.fourier_residual_evaluations.empty())
+        {
+            const auto& accepted = flow.fourier_residual_evaluations.back();
+            EXPECT_EQ(accepted.normalized_residual, flow.maximum_fourier_residual);
+            if (fourier.exchange > 0.)
+                EXPECT_TRUE(accepted.winner);
+            if (const auto& winner = accepted.winner)
+            {
+                EXPECT_TRUE(winner->fourier_stage);
+                EXPECT_EQ(winner->relative_tolerance, f.solver->options().thermal_relative_tolerance);
+            }
         }
         const auto uncertainty = flow.maximum_fourier_gross_comparison_uncertainty_j;
         EXPECT_TRUE(uncertainty.has_value());
@@ -828,6 +847,7 @@ Observables run_case(CaseOptions options, double dt, const char* label = nullptr
         testing::Test::RecordProperty(prefix + "_dt_s", dt);
         testing::Test::RecordProperty(prefix + "_horizon_s", f.solver->state().time);
         testing::Test::RecordProperty(prefix + "_maximum_event_residual", maximum_event_residual);
+        testing::Test::RecordProperty(prefix + "_maximum_fourier_residual", maximum_fourier_residual);
         testing::Test::RecordProperty(prefix + "_maximum_flux_residual", maximum_flux_residual);
         testing::Test::RecordProperty(prefix + "_maximum_fourier_exchange_J", maximum_fourier.exchange);
         testing::Test::RecordProperty(prefix + "_maximum_fourier_pair_defect_J", maximum_fourier.maximum_pair_defect);
@@ -842,6 +862,7 @@ Observables run_case(CaseOptions options, double dt, const char* label = nullptr
                     << " N=" << options.cells_per_side << " dt_s=" << dt << " accepted_steps=" << steps
                     << " accepted_time_s=" << f.solver->state().time << " max_evaluations=" << maximum_evaluations
                     << " max_event_residual=" << maximum_event_residual
+                    << " max_fourier_residual=" << maximum_fourier_residual
                     << " max_flux_residual=" << maximum_flux_residual
                     << " max_fourier_exchange_J=" << maximum_fourier.exchange
                     << " max_fourier_pair_defect_J=" << maximum_fourier.maximum_pair_defect
@@ -867,36 +888,43 @@ TEST(QbmmApplicationBenchmarks, FourierOperandResolutionRetainsResolvedHeatAndGr
     using Face = Solver::FourierFaceResolution;
     static_assert(!std::is_default_constructible_v<Solver::FourierGrossResolution>);
     static_assert(!std::is_constructible_v<Solver::FourierGrossResolution, size_t, std::vector<Face>>);
-    constexpr double tolerance = 1e-8;
+    constexpr double thermal_tolerance = 2.e-9;
     // At 300 K, each rounding cell has a half-ULP radius. With dt*g=1 J/K
     // the two temperature radii sum to one ULP in the canonical heat packet.
     const double quantum = std::nextafter(300., 301.) - 300.;
-    const auto comparison = [&](double now, double old, double uncertainty)
+    const auto comparison = [&](double now, double old, double uncertainty, double thermal_scale)
     {
-        const std::array current{Face{1, now, uncertainty, uncertainty}};
-        const std::array previous{Face{1, old, uncertainty, uncertainty}};
-        return Source::fourier_face_error(current, previous, tolerance).residual;
+        const std::array current{Face{1, now, uncertainty, uncertainty, thermal_scale}};
+        const std::array previous{Face{1, old, uncertainty, uncertainty, thermal_scale}};
+        return Source::fourier_face_error(current, previous, thermal_tolerance).residual;
     };
-    const double heat = 6580000 * quantum;
-    EXPECT_EQ(comparison(heat + 2 * quantum, heat, quantum), 0);
-    EXPECT_GT(comparison(heat + 3 * quantum, heat, quantum), 1);
-    EXPECT_EQ(comparison(0, 2 * quantum, quantum), 0);
-    EXPECT_GT(comparison(0, 3 * quantum, quantum), 1);
-    EXPECT_EQ(comparison(quantum, -quantum, quantum), 0);
-    EXPECT_GT(comparison(2 * quantum, -2 * quantum, quantum), 1);
-    EXPECT_GT(comparison(3 * quantum * 1e-200, 0, quantum * 1e-200), 1);
-    EXPECT_GT(Source::event_error({{1e-250, 1e-250}}, {{2e-250, 2e-250}}, tolerance), 1);
+    constexpr double thermal_scale = 300.;
+    const double quantum_residual = quantum / thermal_scale / thermal_tolerance;
+    constexpr double heat = 0x1p-16;
+    EXPECT_EQ(comparison(heat + 2 * quantum, heat, quantum, thermal_scale), 0);
+    EXPECT_DOUBLE_EQ(comparison(heat + 3 * quantum, heat, quantum, thermal_scale), quantum_residual);
+    EXPECT_EQ(comparison(0, 2 * quantum, quantum, thermal_scale), 0);
+    EXPECT_DOUBLE_EQ(comparison(0, 3 * quantum, quantum, thermal_scale), quantum_residual);
+    EXPECT_EQ(comparison(quantum, -quantum, quantum, thermal_scale), 0);
+    EXPECT_DOUBLE_EQ(comparison(2 * quantum, -2 * quantum, quantum, thermal_scale), 2 * quantum_residual);
+    constexpr double weak_conductance = 0x1p-660;
+    EXPECT_DOUBLE_EQ(
+        comparison(3 * quantum * weak_conductance, 0., quantum * weak_conductance, thermal_scale * weak_conductance),
+        quantum_residual);
+    constexpr double source_tolerance = 1.e-8;
+    EXPECT_GT(Source::event_error({{1e-250, 1e-250}}, {{2e-250, 2e-250}}, source_tolerance), 1);
 }
 
 TEST(QbmmApplicationBenchmarks, FourierResolutionMatchesContactsAndUsesAsymmetricMidpoints)
 {
     namespace Source = R::source_stage_detail;
     using Face = Solver::FourierFaceResolution;
-    constexpr double tolerance = 1e-8;
+    constexpr double tolerance = 2.e-9;
     const auto contact = [](int id, double owner, double neighbor, double integrated_conductance)
     {
         const auto [decrease, increase] = Source::fourier_temperature_bounds(owner, neighbor, integrated_conductance);
-        return Face{id, integrated_conductance * (owner - neighbor), decrease, increase};
+        return Face{id, integrated_conductance * (owner - neighbor), decrease, increase,
+            integrated_conductance * std::max(std::abs(owner), std::abs(neighbor))};
     };
     const double u = std::nextafter(300., 301.) - 300.;
     const auto isothermal = contact(3, 300., 300., 1024.);
@@ -906,8 +934,9 @@ TEST(QbmmApplicationBenchmarks, FourierResolutionMatchesContactsAndUsesAsymmetri
     EXPECT_DOUBLE_EQ(isothermal.increase, 1024 * u);
     const auto on = Source::fourier_face_error(current, previously_zero, tolerance);
     const auto reversal = Source::fourier_face_error(current, previously_reversed, tolerance);
-    EXPECT_DOUBLE_EQ(on.residual, .98 / tolerance);
-    EXPECT_DOUBLE_EQ(reversal.residual, 1.98 / tolerance);
+    EXPECT_DOUBLE_EQ(on.residual, 98 * u / (300. + 100 * u) / tolerance);
+    EXPECT_DOUBLE_EQ(reversal.residual, 198 * u / (300. + 100 * u) / tolerance);
+    EXPECT_LT(reversal.residual, 1.);
     EXPECT_DOUBLE_EQ(on.fourier_uncertainty, 2 * u);
     EXPECT_DOUBLE_EQ(reversal.fourier_uncertainty, 2 * u);
     const std::array other_face{isothermal, contact(6, 300., 300., 1.)};
@@ -925,8 +954,9 @@ TEST(QbmmApplicationBenchmarks, FourierResolutionMatchesContactsAndUsesAsymmetri
     EXPECT_DOUBLE_EQ(old[0].increase, s / 2);
     const auto boundary = Source::fourier_face_error(now, old, tolerance);
     EXPECT_DOUBLE_EQ(boundary.fourier_uncertainty, s);
-    EXPECT_DOUBLE_EQ(boundary.residual, .5 / tolerance);
+    EXPECT_DOUBLE_EQ(boundary.residual, (s / 2) / 256. / tolerance);
     ASSERT_TRUE(boundary.winner);
+    EXPECT_EQ(boundary.winner->scale, 256.);
     EXPECT_EQ(boundary.winner->current_direction, 1);
     EXPECT_EQ(boundary.winner->previous_direction, -1);
     EXPECT_EQ(boundary.winner->current_packet, s);
@@ -937,18 +967,54 @@ TEST(QbmmApplicationBenchmarks, FourierResolutionMatchesContactsAndUsesAsymmetri
     EXPECT_EQ(boundary.winner->previous_increase, s / 2);
 }
 
+TEST(QbmmApplicationBenchmarks, FourierContactChangeUsesLargerEvaluatedThermalScale)
+{
+    namespace Source = R::source_stage_detail;
+    using Face = Solver::FourierFaceResolution;
+    constexpr double tolerance = 2.e-9, step = .25;
+    const auto contact = [](double owner, double neighbor, double conductance)
+    {
+        const auto [decrease, increase] =
+            Source::fourier_temperature_bounds(owner, neighbor, conductance, 0., 0., step);
+        return std::array{Face{1, step * conductance * (owner - neighbor), decrease, increase,
+            step * conductance * std::max(std::abs(owner), std::abs(neighbor))}};
+    };
+    constexpr double jump = 0x1p-20;
+    const double u = std::nextafter(300., 301.) - 300.;
+    const auto active = contact(300. + jump, 300., 8.);
+    const auto insulated = contact(400., 350., 0.);
+    const auto warmer = contact(400., 400., 8.);
+    const auto more_conductive = contact(300. + jump, 300. + jump, 16.);
+    EXPECT_EQ(insulated[0].energy, 0.);
+    EXPECT_EQ(insulated[0].thermal_scale, 0.);
+    const auto disabled = Source::fourier_face_error(insulated, insulated, tolerance);
+    EXPECT_EQ(disabled.residual, 0.);
+    EXPECT_FALSE(disabled.winner);
+    const auto enabled = Source::fourier_face_error(active, insulated, tolerance);
+    EXPECT_DOUBLE_EQ(enabled.residual, (2 * jump - 2 * u) / (2 * (300. + jump)) / tolerance);
+    EXPECT_GT(enabled.residual, 1.);
+    EXPECT_EQ(Source::fourier_face_error(insulated, active, tolerance).residual, enabled.residual);
+    const auto temperature_change = Source::fourier_face_error(active, warmer, tolerance);
+    EXPECT_DOUBLE_EQ(temperature_change.residual, (2 * jump - 4 * u) / 800. / tolerance);
+    const auto conductance_change = Source::fourier_face_error(active, more_conductive, tolerance);
+    EXPECT_DOUBLE_EQ(conductance_change.residual, (2 * jump - 6 * u) / (4 * (300. + jump)) / tolerance);
+    EXPECT_LT(conductance_change.residual, 1.);
+    ASSERT_TRUE(conductance_change.winner);
+    EXPECT_EQ(conductance_change.winner->scale, 4 * (300. + jump));
+}
+
 TEST(QbmmApplicationBenchmarks, FourierWitnessKeepsWinningFaceOperandsIndependentOfMaximumUncertainty)
 {
     namespace Source = R::source_stage_detail;
     using Face = Solver::FourierFaceResolution;
-    // Face 17 has gap (8-0)-(1+1)=6 J and scale 8 J. Face 19 has
+    // Face 17 has gap (8-0)-(1+1)=6 J and thermal scale 32 J. Face 19 has
     // a wider uncertainty (8+8)=16 J and zero gap.
-    constexpr std::array current{Face{17, 8, 1, 32}, Face{19, 8, 8, 8}};
-    constexpr std::array previous{Face{17, 0, 64, 1}, Face{19, 0, 8, 8}};
+    constexpr std::array current{Face{17, 8, 1, 32, 16}, Face{19, 8, 8, 8, 16}};
+    constexpr std::array previous{Face{17, 0, 64, 1, 32}, Face{19, 0, 8, 8, 16}};
     constexpr double tolerance = .125;
     const auto comparison = Source::fourier_face_error(current, previous, tolerance, 23, 2, 7);
     EXPECT_EQ(comparison.fourier_uncertainty, 16);
-    EXPECT_EQ(comparison.residual, 6);
+    EXPECT_EQ(comparison.residual, 1.5);
     ASSERT_TRUE(comparison.winner);
     const auto& winner = *comparison.winner;
     EXPECT_EQ(winner.geometry_cell, 23);
@@ -961,7 +1027,7 @@ TEST(QbmmApplicationBenchmarks, FourierWitnessKeepsWinningFaceOperandsIndependen
     EXPECT_EQ(winner.previous_direction, 0);
     EXPECT_EQ(winner.current_packet, 8);
     EXPECT_EQ(winner.previous_packet, 0);
-    EXPECT_EQ(winner.scale, 8);
+    EXPECT_EQ(winner.scale, 32);
     EXPECT_EQ(winner.relative_tolerance, tolerance);
     EXPECT_EQ(winner.current_decrease, 1);
     EXPECT_EQ(winner.current_increase, 32);
@@ -969,11 +1035,42 @@ TEST(QbmmApplicationBenchmarks, FourierWitnessKeepsWinningFaceOperandsIndependen
     EXPECT_EQ(winner.previous_increase, 1);
 }
 
+TEST(QbmmApplicationBenchmarks, FourierComparisonKeepsOverflowingThermalScaleAndSignedGapFinite)
+{
+    namespace Source = R::source_stage_detail;
+    using Face = Solver::FourierFaceResolution;
+    constexpr double tolerance = 2.e-9, heat = 0x1.8p1023;
+    // The signed gap is 3 * 2^1023 J and the larger scale is 2^1025 J.
+    const auto [first, e1] = R::fourier_thermal_detail::HeatScale::contact(0x1p1017, .5, 256., 64.);
+    const auto [second, e2] = R::fourier_thermal_detail::HeatScale::contact(0x1p1017, 1., 64., 256.);
+    EXPECT_EQ(first, .5);
+    EXPECT_EQ(e1, 1025);
+    const std::array current{Face{1, heat, 0., 0., first, e1}};
+    const std::array previous{Face{1, -heat, 0., 0., second, e2}};
+    const auto comparison = Source::fourier_face_error(current, previous, tolerance);
+    EXPECT_DOUBLE_EQ(comparison.residual, .75 / tolerance);
+    ASSERT_TRUE(comparison.winner);
+    EXPECT_EQ(comparison.winner->scale, .5);
+    EXPECT_EQ(comparison.winner->scale_exponent, 1026);
+
+    // The product can also be below the smallest representable double.
+    const auto [tiny, exponent] = R::fourier_thermal_detail::HeatScale::contact(0x1p-1020, 0x1p-72, 256., 256.);
+    EXPECT_EQ(tiny, .5);
+    EXPECT_EQ(exponent, -1083);
+    const std::array insulated{Face{1, 0., 0., 0., 0.}};
+    const std::array isothermal{Face{1, 0., 0., 0., tiny, exponent}};
+    const auto equal = Source::fourier_face_error(insulated, isothermal, tolerance);
+    EXPECT_EQ(equal.residual, 0.);
+    ASSERT_TRUE(equal.winner);
+    EXPECT_EQ(equal.winner->scale, tiny);
+    EXPECT_EQ(equal.winner->scale_exponent, exponent);
+}
+
 TEST(QbmmApplicationBenchmarks, FourierSubnormalBoundsUseStrictComparison)
 {
     namespace Source = R::source_stage_detail;
     using Face = Solver::FourierFaceResolution;
-    constexpr double tolerance = 1e-8;
+    constexpr double tolerance = 2.e-9;
     constexpr double quantum = std::numeric_limits<double>::denorm_min();
     const double u = std::nextafter(300., 301.) - 300.;
     // One temperature ULP transfers 1.25 heat quanta. Rounding both bounds
@@ -984,7 +1081,7 @@ TEST(QbmmApplicationBenchmarks, FourierSubnormalBoundsUseStrictComparison)
         const auto [decrease, increase] = Source::fourier_temperature_bounds(owner, 300., conductance);
         EXPECT_EQ(decrease, 0.);
         EXPECT_EQ(increase, 0.);
-        return std::array{Face{1, heat_quanta * quantum, decrease, increase}};
+        return std::array{Face{1, heat_quanta * quantum, decrease, increase, conductance * std::max(owner, 300.)}};
     };
     // 1.25 and -1.25 quanta round to +/-1. Four temperature ULPs give 5.
     const auto zero = packet(300., 0);
@@ -995,17 +1092,20 @@ TEST(QbmmApplicationBenchmarks, FourierSubnormalBoundsUseStrictComparison)
     ASSERT_EQ(small[0].energy, quantum);
     ASSERT_EQ(large[0].energy, 5 * quantum);
     ASSERT_EQ(negative[0].energy, -quantum);
-    EXPECT_DOUBLE_EQ(Source::fourier_face_error(small, zero, tolerance).residual, 1. / tolerance);
+    const double small_scale = conductance * (300. + u);
+    const double large_scale = conductance * (300. + 4 * u);
+    EXPECT_DOUBLE_EQ(Source::fourier_face_error(small, zero, tolerance).residual, quantum / small_scale / tolerance);
     const auto change = Source::fourier_face_error(large, small, tolerance);
-    EXPECT_DOUBLE_EQ(change.residual, .8 / tolerance);
+    EXPECT_DOUBLE_EQ(change.residual, (4 * quantum) / large_scale / tolerance);
     EXPECT_EQ(change.fourier_uncertainty, 0.);
     ASSERT_TRUE(change.winner);
     EXPECT_EQ(change.winner->previous_packet, quantum);
     EXPECT_EQ(change.winner->current_packet, 5 * quantum);
-    EXPECT_EQ(change.winner->scale, 5 * quantum);
+    EXPECT_EQ(change.winner->scale, large_scale);
     EXPECT_EQ(change.winner->previous_increase, 0.);
     EXPECT_EQ(change.winner->current_decrease, 0.);
-    EXPECT_DOUBLE_EQ(Source::fourier_face_error(small, negative, tolerance).residual, 2. / tolerance);
+    EXPECT_DOUBLE_EQ(
+        Source::fourier_face_error(small, negative, tolerance).residual, (2 * quantum) / small_scale / tolerance);
 
     // At the binade boundary the increase uses 3*u/4. This conductance
     // gives min-normal minus a quarter heat quantum, which rounds to
@@ -1041,6 +1141,8 @@ TEST(QbmmApplicationBenchmarks, FourierResolutionRowsRequireReactingControllerAu
     {
         const auto lease = count_only->acquire_controller();
         const auto retained = count_only->preview(step_size, {}, &lease);
+        EXPECT_FALSE(retained.diagnostics().maximum_fourier_residual);
+        EXPECT_TRUE(retained.diagnostics().fourier_residual_evaluations.empty());
         const auto revision = count_only->state().revision;
         const auto time = count_only->state().time;
         const auto provider = std::make_shared<const Solver::SourceStageProvider>(
@@ -1077,6 +1179,7 @@ TEST(QbmmApplicationBenchmarks, FourierResolutionRowsRequireReactingControllerAu
     Controller controller(count_only, std::move(reacting));
     const auto trusted = controller.preview(step_size);
     EXPECT_EQ(trusted.diagnostics().flow.maximum_fourier_gross_comparison_uncertainty_j, 0.);
+    EXPECT_EQ(trusted.diagnostics().flow.maximum_fourier_residual, 0.);
     controller.commit(trusted);
     EXPECT_EQ(count_only->state().time, 2 * step_size);
 }

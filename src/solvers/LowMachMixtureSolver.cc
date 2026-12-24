@@ -70,9 +70,11 @@ double energy_sum(const Solver::CellState& cell)
 }
 } // namespace
 
-LowMachMixtureSolver::SourceCorrectorExhausted::SourceCorrectorExhausted(
-    const std::string& message, SourceStageMetadata stage, std::vector<GrossResidualEvaluation> evaluations)
-    : std::runtime_error(message), stage_(std::move(stage)), evaluations_(std::move(evaluations))
+LowMachMixtureSolver::SourceCorrectorExhausted::SourceCorrectorExhausted(const std::string& message,
+    SourceStageMetadata stage, std::vector<GrossResidualEvaluation> evaluations,
+    std::vector<FourierResidualEvaluation> fourier_evaluations)
+    : std::runtime_error(message), stage_(std::move(stage)), evaluations_(std::move(evaluations)),
+      fourier_evaluations_(std::move(fourier_evaluations))
 {
 }
 

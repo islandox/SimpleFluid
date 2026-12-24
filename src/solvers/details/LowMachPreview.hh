@@ -110,7 +110,7 @@ private:
         struct MaterialChecks
         {
             double source, transport, shape, events, conditioned_thermal;
-            std::optional<double> fourier_uncertainty;
+            std::optional<double> fourier, fourier_uncertainty;
             bool passed_flow_gates;
         };
         std::optional<MaterialChecks> held_material_guess;
@@ -159,6 +159,7 @@ private:
     std::vector<QbmmKineticLawReceipt> last_kinetic_law_receipts;
     std::vector<std::vector<double>> gross_events;
     std::vector<GrossResidualEvaluation> gross_residual_evaluations;
+    std::vector<FourierResidualEvaluation> fourier_residual_evaluations;
     QbmmSourceCells qbmm_cells;
     std::shared_ptr<const eqmom_native_detail::SourceBatch> eqmom_sources;
     std::shared_ptr<const PressureConditionedThermalBatch> thermal_batch;

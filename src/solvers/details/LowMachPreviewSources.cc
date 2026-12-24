@@ -1,5 +1,5 @@
 /** @file LowMachPreviewSources.cc
- * @brief Evaluate source packets once per corrector and compare frozen receipts and gross events.
+ * @brief Compare consecutive source receipts, gross events and signed Fourier contacts.
  */
 #include "solvers/details/LowMachPreview.hh"
 #include "FVM/ALEControlVolumeState.hh"
@@ -29,7 +29,7 @@ namespace
 using low_mach_detail::GO;
 using low_mach_detail::Solver;
 
-std::optional<Solver::GrossResidualWitness> select_gross_residual_winner(const Teuchos::Comm<int>& comm,
+std::optional<Solver::GrossResidualWitness> select_residual_winner(const Teuchos::Comm<int>& comm,
     const std::optional<Solver::GrossResidualWitness>& local, double local_residual, double maximum_residual)
 {
     if (comm.getSize() == 1)
@@ -55,7 +55,7 @@ std::optional<Solver::GrossResidualWitness> select_gross_residual_winner(const T
     const auto encode_direction = [](std::optional<int> direction)
     { return static_cast<WireIndex>(direction.value_or(2) + 1); };
     std::array<WireIndex, 8> ids{};
-    std::array<double, 8> operands{};
+    std::array<double, 9> operands{};
     if (comm.getRank() == owner)
     {
         const auto& w = *local;
@@ -64,14 +64,15 @@ std::optional<Solver::GrossResidualWitness> select_gross_residual_winner(const T
             w.geometry_face.has_value(), encode_direction(w.channel_metadata.direction),
             encode_direction(w.current_direction), encode_direction(w.previous_direction)};
         operands = {w.current_packet, w.previous_packet, w.scale, w.relative_tolerance, w.current_decrease,
-            w.current_increase, w.previous_decrease, w.previous_increase};
+            w.current_increase, w.previous_decrease, w.previous_increase, double(w.scale_exponent)};
     }
     Teuchos::broadcast(comm, owner, int(ids.size()), ids.data());
     Teuchos::broadcast(comm, owner, int(operands.size()), operands.data());
     const auto direction = [](WireIndex encoded) -> std::optional<int>
     { return encoded == 3 ? std::nullopt : std::optional<int>(static_cast<int>(encoded) - 1); };
     const auto [face, channel, stage, stage_index, face_present, slot_direction, now_direction, old_direction] = ids;
-    const auto [now, old, scale, tolerance, now_decrease, now_increase, old_decrease, old_increase] = operands;
+    const auto [now, old, scale, tolerance, now_decrease, now_increase, old_decrease, old_increase, exponent] =
+        operands;
     return Solver::GrossResidualWitness{.geometry_cell = cell,
         .geometry_face = face_present ? std::optional<GO>(static_cast<GO>(face)) : std::nullopt,
         .fourier_stage = face_present ? std::optional<size_t>(static_cast<size_t>(stage_index)) : std::nullopt,
@@ -87,7 +88,8 @@ std::optional<Solver::GrossResidualWitness> select_gross_residual_winner(const T
         .current_decrease = now_decrease,
         .current_increase = now_increase,
         .previous_decrease = old_decrease,
-        .previous_increase = old_increase};
+        .previous_increase = old_increase,
+        .scale_exponent = static_cast<int>(exponent)};
 }
 } // namespace
 
@@ -246,8 +248,11 @@ bool LowMachMixtureSolver::Implementation::LowMachPreview::validate_event_channe
 void LowMachMixtureSolver::Implementation::LowMachPreview::compare_sources(
     const CorrectorState& current, SourceStageResult& evaluated, bool global_events)
 {
-    source_stage_detail::GrossComparison comparison;
+    source_stage_detail::ResidualMaximum comparison;
+    source_stage_detail::FourierComparison fourier;
     comparison.residual = global_events ? std::numeric_limits<double>::infinity() : 0;
+    const bool local_fourier = !evaluated.fourier_gross_resolution.empty();
+    fourier.residual = local_fourier ? std::numeric_limits<double>::infinity() : 0;
     double source_residual = std::numeric_limits<double>::infinity();
     double transport_residual = std::numeric_limits<double>::infinity();
     double shape_residual = coherent_qbmm ? std::numeric_limits<double>::infinity() : 0;
@@ -257,8 +262,10 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::compare_sources(
             [&]
             {
                 comparison = source_stage_detail::event_error(gross_events, history.previous_events,
-                    source_options->source_relative_tolerance, evaluated.fourier_gross_resolution,
-                    history.previous_fourier_resolution, mesh, evaluated.gross_channel_metadata);
+                    source_options->source_relative_tolerance, evaluated.fourier_gross_resolution, mesh,
+                    evaluated.gross_channel_metadata);
+                fourier = source_stage_detail::fourier_error(evaluated.fourier_gross_resolution,
+                    history.previous_fourier_resolution, d->options.thermal_relative_tolerance, mesh);
                 source_residual = source_stage_detail::source_error(sources, history.previous_sources, last_transport,
                     history.thermodynamic_guess, accepted, *source_options, new_caloric_scales, old_caloric_scales);
                 transport_residual = source_stage_detail::transport_error(last_transport, *history.previous_transport,
@@ -270,17 +277,24 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::compare_sources(
     }
     qbmm_cells = std::move(evaluated.qbmm_cells);
     result.source_evaluations = current.iteration + 1;
-    const std::array local_event_comparison{comparison.residual, comparison.fourier_uncertainty};
-    std::array<double, 2> global_event_comparison;
+    // Empty owners have no resolution rows. Decide participation in the
+    // two independent witness elections from communicator-wide information.
+    const std::array local{comparison.residual, fourier.residual, fourier.fourier_uncertainty, double(local_fourier)};
+    std::array<double, 4> global;
     const auto comm = mesh.owned_cell_map()->getComm();
-    Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, int(local_event_comparison.size()), local_event_comparison.data(),
-        global_event_comparison.data());
-    result.maximum_event_residual = global_event_comparison[0];
+    Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, int(local.size()), local.data(), global.data());
+    const auto [gross_maximum, fourier_maximum, uncertainty, has_fourier] = global;
+    result.maximum_event_residual = gross_maximum;
+    if (has_fourier)
+        result.maximum_fourier_residual = fourier_maximum;
     if (history.previous_transport)
-        result.maximum_fourier_gross_comparison_uncertainty_j = global_event_comparison[1];
-    auto winner = global_events && history.previous_transport ? select_gross_residual_winner(*comm, comparison.winner,
-                                                                    comparison.residual, result.maximum_event_residual)
-                                                              : std::nullopt;
+        result.maximum_fourier_gross_comparison_uncertainty_j = uncertainty;
+    auto winner = global_events && history.previous_transport
+                      ? select_residual_winner(*comm, comparison.winner, comparison.residual, gross_maximum)
+                      : std::nullopt;
+    auto fourier_winner = has_fourier && history.previous_transport
+                              ? select_residual_winner(*comm, fourier.winner, fourier.residual, fourier_maximum)
+                              : std::nullopt;
     result.maximum_source_residual = d->maximum(source_residual);
     result.maximum_transport_residual = d->maximum(transport_residual);
     if (coherent_qbmm)
@@ -295,6 +309,9 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::compare_sources(
             history.previous_gross_metadata = std::move(evaluated.gross_channel_metadata);
             gross_residual_evaluations.push_back(
                 {result.source_evaluations, result.maximum_event_residual, 0, std::move(winner)});
+            if (has_fourier)
+                fourier_residual_evaluations.push_back(
+                    {result.source_evaluations, fourier_maximum, 0, std::move(fourier_winner)});
         });
 }
 
@@ -432,14 +449,14 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::compare_pool_events(i
     {
         auto conversion =
             qbmm_detail::pool_gross(*pool, mesh, qbmm_cells, thermal_batch.get(), last_thermal_evaluations);
-        source_stage_detail::GrossComparison comparison;
+        source_stage_detail::ResidualMaximum comparison;
         collective_detail::collective_local_validation(mesh, "QBMM pool gross convergence",
             [&]
             {
                 if (iteration > 0)
                 {
                     comparison = source_stage_detail::event_error(conversion.rows, history.previous_pool_events,
-                        source_options->source_relative_tolerance, {}, {}, mesh, conversion.metadata);
+                        source_options->source_relative_tolerance, {}, mesh, conversion.metadata);
                     if (comparison.winner)
                         comparison.winner->channel += gross_events.front().size();
                 }
@@ -449,7 +466,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::compare_pool_events(i
         const double residual = d->maximum(comparison.residual);
         if (residual > result.maximum_event_residual)
         {
-            gross_residual_evaluations.back().winner = select_gross_residual_winner(
+            gross_residual_evaluations.back().winner = select_residual_winner(
                 *mesh.owned_cell_map()->getComm(), comparison.winner, comparison.residual, residual);
             result.maximum_event_residual = residual;
             gross_residual_evaluations.back().normalized_residual = residual;

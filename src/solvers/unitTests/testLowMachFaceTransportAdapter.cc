@@ -491,51 +491,141 @@ TEST(LowMachFaceTransportTest, FourierInversionResolutionDistinguishesJitterFrom
     auto controls = f.options();
     controls.diffusion.reset();
     F::LowMachFaceTransportAdapter adapter(f.mesh, f.catalog, std::move(controls), f.bindings());
-    const double ulp = std::nextafter(300., 301.) - 300.;
-    const double root_radius = .5 * std::numeric_limits<double>::epsilon() * 300.;
+    constexpr double base = 300., integrated_conductance = .125 * 2., thermal_tolerance = 1e-8;
+    const double ulp = std::nextafter(base, 301.) - base;
+    const double root_radius = .5 * std::numeric_limits<double>::epsilon() * base;
     const std::vector<std::vector<double>> resolution(f.thermal.cells.size(), {root_radius});
     const auto evaluate = [&](double difference, bool include_resolution)
     {
         for (std::size_t c = 0; c < f.thermal.cells.size(); ++c)
         {
             const bool lower = f.mesh->cell_centroid(static_cast<LO>(c)).z < .5;
-            f.thermal.cells[c].phases[0].temperature = 300. + (lower ? difference : 0.);
+            f.thermal.cells[c].phases[0].temperature = base + (lower ? difference : 0.);
         }
         auto context = f.context();
         if (include_resolution)
             context.conditioned_temperature_resolution_K = resolution;
         return adapter.preview(context, f.post_chemistry);
     };
-    const auto compare = [&](const F::Receipt& now, const F::Receipt& previous)
+    const auto compare = [&](const F::Receipt& now, const F::Receipt& previous, double tolerance)
     {
-        return R::source_stage_detail::event_error(now.rounded.gross_events, previous.rounded.gross_events, 1e-8,
-            now.rounded.fourier_gross_resolution, previous.rounded.fourier_gross_resolution, *f.mesh, {});
+        return R::source_stage_detail::fourier_error(
+            now.rounded.fourier_gross_resolution, previous.rounded.fourier_gross_resolution, tolerance, *f.mesh);
     };
 
     const auto isothermal = evaluate(0., true);
     const auto jitter = evaluate(3 * ulp, true);
     const auto rounded_only = evaluate(3 * ulp, false);
     EXPECT_EQ(jitter.rounded.gross_events, rounded_only.rounded.gross_events);
-    EXPECT_GT(f.sum(compare(rounded_only, evaluate(0., false)).residual), 1.);
-    const auto accepted = compare(jitter, isothermal);
+    // With rounding alone two facing intervals remove 2 ULPs from the 3-ULP jump.
+    // Use half the remaining Kelvin gap as the strict tolerance to measure the inversion allowance.
+    const double strict = .5 * ulp / (base + 3 * ulp);
+    const auto rounding = compare(rounded_only, evaluate(0., false), strict);
+    EXPECT_GT(f.sum(rounding.residual), 1.);
+    if (rounding.winner)
+        EXPECT_DOUBLE_EQ(rounding.residual, 2.);
+    const auto accepted = compare(jitter, isothermal, strict);
     EXPECT_EQ(f.sum(accepted.residual), 0.);
     if (accepted.winner)
-        EXPECT_DOUBLE_EQ(accepted.fourier_uncertainty, 2 * .25 * (ulp + 2 * root_radius));
+        EXPECT_DOUBLE_EQ(accepted.fourier_uncertainty, 2 * integrated_conductance * (ulp + 2 * root_radius));
     const auto resolved = evaluate(8 * ulp, true);
-    EXPECT_GT(f.sum(compare(resolved, isothermal).residual), 1.);
+    EXPECT_GT(f.sum(compare(resolved, isothermal, strict).residual), 1.);
     const auto reversed = evaluate(-8 * ulp, true);
-    for (const double residual :
-        {f.sum(compare(resolved, reversed).residual), f.sum(compare(reversed, resolved).residual)})
-        EXPECT_GT(residual, 1.);
+    const double near_zero = f.sum(compare(resolved, reversed, thermal_tolerance).residual);
+    EXPECT_GT(near_zero, 0.);
+    EXPECT_LT(near_zero, 1.);
+
+    const auto hot = evaluate(1., true);
+    const auto cold = evaluate(-1., true);
+    for (const auto& change : {compare(hot, cold, thermal_tolerance), compare(cold, hot, thermal_tolerance)})
+    {
+        EXPECT_GT(f.sum(change.residual), 1.);
+        if (change.winner)
+        {
+            const double scale = integrated_conductance * (base + 1.);
+            EXPECT_EQ(change.winner->scale, scale);
+            const double expected = 2. * integrated_conductance / (thermal_tolerance * scale);
+            EXPECT_NEAR(change.residual, expected, 2e-12 * expected);
+        }
+    }
+
+    // The signed packets still reproduce both directional receipt channels exactly.
+    const auto check_directional_receipt = [&](const F::Receipt& receipt, double difference)
+    {
+        const auto& rounded = receipt.rounded;
+        ASSERT_EQ(rounded.fourier_gross_resolution.size(), rounded.gross_events.size());
+        R::source_stage_detail::validate_fourier_resolution(rounded.fourier_gross_resolution, rounded.gross_events);
+        for (std::size_t c = 0; c < rounded.gross_events.size(); ++c)
+        {
+            const auto& stages = rounded.fourier_gross_resolution[c];
+            ASSERT_EQ(stages.size(), 1u);
+            const auto& stage = stages.front();
+            ASSERT_EQ(stage.faces().size(), 1u);
+            const bool lower = f.mesh->cell_centroid(static_cast<LO>(c)).z < .5;
+            const double packet = (lower ? -1. : 1.) * integrated_conductance * difference;
+            const auto& face = stage.faces().front();
+            EXPECT_EQ(face.energy, packet);
+            EXPECT_EQ(face.thermal_scale, integrated_conductance * std::max(base, base + difference));
+            EXPECT_EQ(face.thermal_scale_exponent, 0);
+            EXPECT_EQ(rounded.gross_events[c][stage.positive_channel()], std::max(0., packet));
+            EXPECT_EQ(rounded.gross_events[c][stage.positive_channel() + 1], std::max(0., -packet));
+        }
+    };
+    check_directional_receipt(resolved, 8 * ulp);
+    check_directional_receipt(reversed, -8 * ulp);
+    const auto& layout = resolved.rounded.fourier_gross_resolution;
+    const auto unchanged_gross = R::source_stage_detail::event_error(
+        resolved.rounded.gross_events, reversed.rounded.gross_events, 1e-8, layout, *f.mesh, {});
+    EXPECT_EQ(f.sum(unchanged_gross.residual), 0.);
+    if (!layout.empty() && !layout.front().empty())
+    {
+        auto inconsistent = resolved.rounded.gross_events;
+        inconsistent.front()[layout.front().front().positive_channel()] += 1.;
+        EXPECT_THROW(R::source_stage_detail::validate_fourier_resolution(layout, inconsistent), std::invalid_argument);
+    }
+
+    auto ordinary_current = resolved.rounded.gross_events, ordinary_previous = reversed.rounded.gross_events;
+    for (std::size_t c = 0; c < ordinary_current.size(); ++c)
+    {
+        const bool lower = f.mesh->cell_centroid(static_cast<LO>(c)).z < .5;
+        ordinary_current[c].push_back(lower ? 2. : 1.);
+        ordinary_previous[c].push_back(1.);
+    }
+    const auto changed_gross =
+        R::source_stage_detail::event_error(ordinary_current, ordinary_previous, .125, layout, *f.mesh, {});
+    EXPECT_EQ(f.sum(changed_gross.residual), 4.);
+    if (changed_gross.residual > 0.)
+    {
+        ASSERT_TRUE(changed_gross.winner);
+        EXPECT_FALSE(changed_gross.winner->fourier_stage);
+        EXPECT_EQ(changed_gross.winner->current_packet, 2.);
+        EXPECT_EQ(changed_gross.winner->previous_packet, 1.);
+    }
 }
 
-TEST(LowMachFaceTransportTest, SectionalRecoveryStillRejectsResolvedHeatOnAnAlmostIsothermalContact)
+TEST(LowMachFaceTransportTest, FourierFaceValidationRejectsInvalidThermalScales)
+{
+    Flow::FourierFaceResolution face{
+        .geometry_identity = 0, .energy = 1., .decrease = 0., .increase = 0., .thermal_scale = 2.};
+    EXPECT_NO_THROW(R::source_stage_detail::validate_fourier_face(face));
+    for (const double bad_scale :
+        {0., -1., std::numeric_limits<double>::infinity(), std::numeric_limits<double>::quiet_NaN()})
+    {
+        face.thermal_scale = bad_scale;
+        EXPECT_THROW(R::source_stage_detail::validate_fourier_face(face), std::invalid_argument);
+    }
+    face.energy = 0.;
+    face.thermal_scale = 0.;
+    EXPECT_NO_THROW(R::source_stage_detail::validate_fourier_face(face));
+}
+
+TEST(LowMachFaceTransportTest, SectionalRecoveryKeepsSmallResolvedHeatWithinTheKelvinScale)
 {
     namespace N = R::native_eqmom_test;
     // Give the upper cell a large but admissible energy reference. Its
     // caloric seed can satisfy the energy test with a residual larger than
     // the lower cell's entire temperature increment times its heat capacity.
-    constexpr double reference = 4096.;
+    constexpr double reference = 4096., conductance = 2.;
     N::Problem p(
         N::grid({0., 1., 2.}), [](Flow::Vector x)
         { return x.z < 1. ? N::Seed{{}, {}, {}, .75} : N::Seed{{}, {}, {}, .5, .25}; }, N::Scheme::KineticEuler);
@@ -567,33 +657,47 @@ TEST(LowMachFaceTransportTest, SectionalRecoveryStillRejectsResolvedHeatOnAnAlmo
     controls.face_transport = {{.identity = "weak contact",
         .schema_fingerprint = fingerprint,
         .physical_phase = N::liquid_phase,
-        .fourier = R::MixtureFourierLaw{"constant conductance", 1, fingerprint, [](const auto&) { return 2.; }}}};
+        .fourier =
+            R::MixtureFourierLaw{"constant conductance", 1, fingerprint, [](const auto&) { return conductance; }}}};
     N::Coupler controller(p.flow, std::move(controls));
     const auto epoch = p.mesh->geometry_epoch();
-    try
+    const auto revision = p.flow->state().revision;
+    const auto check_gross = [](const auto& trace)
     {
-        (void) controller.preview(N::dt);
-        FAIL() << "A resolved change in the signed Fourier packet passed the gross gate.";
-    }
-    catch (const Flow::SourceCorrectorExhausted& error)
+        ASSERT_EQ(trace.size(), 2u);
+        EXPECT_LE(trace.back().normalized_residual, 1.);
+        if (trace.back().winner)
+            EXPECT_FALSE(trace.back().winner->fourier_stage);
+    };
+    const auto check_fourier = [&](const auto& history)
     {
-        const auto history = error.gross_residual_evaluations();
         ASSERT_EQ(history.size(), 2u);
+        EXPECT_FALSE(history.front().winner);
         ASSERT_TRUE(history.back().winner);
         const auto& face = *history.back().winner;
         EXPECT_EQ(face.fourier_stage, 0u);
+        EXPECT_EQ(face.relative_tolerance, p.options.thermal_relative_tolerance);
         EXPECT_EQ(face.previous_packet, 0.);
-        // A tolerance times G*dt*T would hide this change. Only the two
-        // facing operand bounds may be deducted from the measured heat.
+        // The heat exceeds the numerical interval but stays within the Kelvin-scaled physical tolerance.
         const double magnitude = std::abs(face.current_packet);
         const double allowance = face.current_packet > 0 ? face.current_decrease + face.previous_increase
                                                          : face.current_increase + face.previous_decrease;
-        EXPECT_LT(magnitude, face.relative_tolerance * 2. * N::dt * N::initial_temperature);
+        const double reference_scale = conductance * N::dt * N::initial_temperature;
         EXPECT_GT(magnitude, 10 * allowance);
-        EXPECT_EQ(face.scale, magnitude);
-        EXPECT_GT(history.back().normalized_residual, 1.);
-    }
+        EXPECT_NEAR(face.scale, reference_scale, 1e-10 * reference_scale);
+        const double residual = (magnitude - allowance) / (face.relative_tolerance * face.scale);
+        EXPECT_NEAR(history.back().normalized_residual, residual, 1e-10 * residual);
+        EXPECT_GT(history.back().normalized_residual, 0.);
+        EXPECT_LE(history.back().normalized_residual, 1.);
+    };
+    const auto trial = controller.preview(N::dt);
+    const auto& diagnostics = trial.diagnostics().flow;
+    EXPECT_EQ(diagnostics.source_evaluations, 2);
+    EXPECT_LE(diagnostics.maximum_fourier_residual.value_or(std::numeric_limits<double>::infinity()), 1.);
+    check_gross(diagnostics.gross_residual_evaluations);
+    check_fourier(diagnostics.fourier_residual_evaluations);
     EXPECT_EQ(p.mesh->geometry_epoch(), epoch);
+    EXPECT_EQ(p.flow->state().revision, revision);
     EXPECT_EQ(p.flow->state().time, 0.);
 }
 
@@ -629,6 +733,8 @@ TEST(LowMachFaceTransportTest, AnnularCompositeFourierMatchesLinearNormalFluxAcr
             f.thermal.cells[c].phases[0].temperature = 300. + gradient.dot(f.mesh->cell_centroid(cell));
         }
         const auto receipt = adapter.preview(f.context(), f.post_chemistry);
+        const auto& fourier_resolution = receipt.rounded.fourier_gross_resolution;
+        EXPECT_EQ(fourier_resolution.size(), f.mesh->num_owned_cells());
         const double integrated_k = f.transport.time_step * conductivity;
         double expected_owners = 0, actual_owners = 0, cut_faces = 0, distinguishable_skew = 0, energy = 0, gross = 0;
         double joined_heat = 0.;
@@ -659,6 +765,27 @@ TEST(LowMachFaceTransportTest, AnnularCompositeFourierMatchesLinearNormalFluxAcr
             actual_owners += packet->owner.has_value();
             cut_faces += packet->owner.has_value() != packet->neighbor.has_value();
             const auto d = f.mesh->cell_centroid(neighbor) - f.mesh->cell_centroid(owner);
+            const double maximum_temperature = 300. + std::max(gradient.dot(f.mesh->cell_centroid(owner)),
+                                                          gradient.dot(f.mesh->cell_centroid(neighbor)));
+            const double thermal_scale = integrated_k * area_vector.norm() / d.norm() * maximum_temperature;
+            for (const auto c : {packet->owner, packet->neighbor})
+                if (c && *c < fourier_resolution.size())
+                {
+                    const auto& stages = fourier_resolution[*c];
+                    EXPECT_EQ(stages.size(), 1u);
+                    if (stages.empty())
+                        continue;
+                    const auto records = stages.front().faces();
+                    const auto record = std::ranges::lower_bound(
+                        records, packet->geometry_identity, {}, &Flow::FourierFaceResolution::geometry_identity);
+                    EXPECT_TRUE(record != records.end() && record->geometry_identity == packet->geometry_identity);
+                    if (record != records.end())
+                    {
+                        EXPECT_EQ(record->thermal_scale_exponent, 0);
+                        EXPECT_NEAR(record->thermal_scale, thermal_scale,
+                            32 * std::numeric_limits<double>::epsilon() * thermal_scale);
+                    }
+                }
             const double uncorrected = -integrated_k * area_vector.norm() * gradient.dot(d) / d.norm();
             distinguishable_skew += std::abs(expected - uncorrected) > 1e-3 * scale;
             if (owned_a)
@@ -898,13 +1025,19 @@ TEST(LowMachFaceTransportTest, CompositeFourierSkewStencilExcludesAbsentPhasesAn
     const auto uniform = evaluate(0.);
     const auto jitter = evaluate(2 * ulp);
     const auto resolved = evaluate(64 * ulp);
-    const auto error = [&](const F::Receipt& receipt)
+    const auto error = [&](const F::Receipt& receipt, double tolerance)
     {
-        return R::source_stage_detail::event_error(receipt.rounded.gross_events, uniform.rounded.gross_events, 1e-8,
-            receipt.rounded.fourier_gross_resolution, uniform.rounded.fourier_gross_resolution, *f.mesh, {});
+        return R::source_stage_detail::fourier_error(
+            receipt.rounded.fourier_gross_resolution, uniform.rounded.fourier_gross_resolution, tolerance, *f.mesh);
     };
-    EXPECT_DOUBLE_EQ(f.sum(error(jitter).residual), 0.);
-    EXPECT_GT(f.sum(error(resolved).residual), 1.);
+    constexpr double thermal_tolerance = 1e-8;
+    const double strict = .5 * ulp / 300.;
+    EXPECT_DOUBLE_EQ(f.sum(error(jitter, strict).residual), 0.);
+    EXPECT_GT(f.sum(error(resolved, strict).residual), 1.);
+    const double microscopic = f.sum(error(resolved, thermal_tolerance).residual);
+    EXPECT_GT(microscopic, 0.);
+    EXPECT_LT(microscopic, 1.);
+    EXPECT_GT(f.sum(error(evaluate(1.), thermal_tolerance).residual), 1.);
     double perturbed_contact = 0;
     for (const auto& face : jitter.fourier_faces)
     {

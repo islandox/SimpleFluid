@@ -28,7 +28,7 @@ cover every attempted height of a successful preview, including pressure
 retries. In nested mode, sum the height records to count all evaluations.
 In [coupled Picard mode](../architecture/low_mach_vented_surface_escape.md#coupled-picard-iteration)
 the flow and controller counters already include all heights. The source
-stage index, gross-event trace and vessel receipt describe the retained
+stage index, gross-event and Fourier traces and vessel receipt describe the retained
 geometry. Time the full advance separately to include publication, host
 validation and rejected steps. The [vented flow comparison](../qualification/low_mach_vented_flow.md)
 covers the nested policy with independent solver and warm-start selections.

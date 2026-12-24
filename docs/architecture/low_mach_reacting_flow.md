@@ -196,8 +196,8 @@ book the same packet with opposite signs, including at partition cuts.
 
 The thermal corrector uses the positive conductance $k_f a$ for its
 implicit matrix. It freezes the gradient contribution during that solve.
-The next outer evaluation recomputes the full packet and must meet the
-same energy, temperature and signed gross-event gates. Prescribed species
+The next evaluation recomputes the full packet and must meet the
+energy, temperature, signed heat and gross-event gates. Prescribed species
 diffusion contacts remain separate from the molecular heat law.
 
 For a sectional family with active surface tension, the face sample
@@ -211,12 +211,45 @@ surface-tension intervals. Unpaired diffusion of sectional gas is excluded.
 
 ### Temperature resolution in the Fourier comparison
 
-The signed heat comparison uses the gap between the two packet intervals
-divided by the gross relative tolerance times $\max(|Q_f^n|,|Q_f^{n-1}|)$,
-where the superscripts denote consecutive corrector evaluations. Overlapping
-intervals have zero gap. A nearly isothermal contact keeps its own heat
-scale. Using $G\Delta t\,T$ or the deposited cell energy as the denominator
-would hide resolved changes in a small heat flux.
+Each ordered Fourier stage compares the signed heat packets on each
+canonical face between consecutive correctors on the same geometry.
+For a face with owner and neighbour temperatures $T_o$ and $T_n$ in
+kelvins, the scale $S_f$ is an energy in joules. With
+$\tau_T =$ `LowMachMixtureSolver::Options::thermal_relative_tolerance`,
+the face residual at evaluation $k$ is
+
+$$
+S_f^k = G_f^k\,\Delta t\,\max(|T_o^k|, |T_n^k|), \qquad
+r_f^k = \frac{\operatorname{gap}(I_f^k,I_f^{k-1})}
+{\tau_T\,\max(S_f^k,S_f^{k-1})}.
+$$
+
+$I_f$ is the signed heat interval with the directional operand bounds
+described below. Overlapping intervals give a zero residual. An
+isothermal conducting face retains its full temperature scale even
+when heat changes sign. The canonical owner uses the supplied $G_f$
+before splitting the implicit and tangential parts on a skew mesh.
+When conductance switches on or off, the conducting evaluation supplies
+the scale. Two insulating evaluations transfer zero heat. The witness
+stores $S$ as `scale` times $2^{\text{scale_exponent}}$ so an extreme
+reference product can be compared without overflowing or underflowing.
+
+The raw gross receipt retains both directional heat totals. Each total
+must exactly match the signed face records for that cell. Only those
+validated channel pairs are excluded from `maximum_event_residual`.
+Diffusion in the same stage, chemistry, population events and pool
+conversion still use the source tolerance. The total source energy and
+pressure-conditioned replay checks still include the applied heat.
+
+Acceptance requires both the global gross-event maximum and the independent
+`maximum_fourier_residual` to be at most one. The latter is absent when no
+Fourier stage is configured. A configured stage without contacts has a
+zero residual after a pair of evaluations. Its witness is absent.
+`gross_residual_evaluations` and `fourier_residual_evaluations` expose
+separate winning operands on every rank, including empty owners. Each trace
+starts without a previous operand and records the projected flux change.
+`SourceCorrectorExhausted` retains both traces on rejection. Vessel and
+turbulent thermal closures keep their own convergence checks.
 
 With native sectional EQMOM, the final common-temperature energy solve
 supplies the temperature even for an empty bubble family. At fixed carrier

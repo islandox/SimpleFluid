@@ -7,6 +7,7 @@
 #include <array>
 #include <cmath>
 #include <gtest/gtest.h>
+#include <limits>
 #include <memory>
 #include <optional>
 
@@ -28,7 +29,8 @@ struct Fixture
     std::shared_ptr<const R::ReactionMechanism> mechanism;
     std::shared_ptr<Flow> flow;
     explicit Fixture(bool thermal = false, bool reaction_everywhere = false, double heat = 0,
-        double interface_height = .5, std::optional<std::array<double, 2>> initial_temperatures = std::nullopt)
+        double interface_height = .5, std::optional<std::array<double, 2>> initial_temperatures = std::nullopt,
+        double thermal_tolerance = Flow::Options{}.thermal_relative_tolerance)
     {
         Flow::Mesh::DistributionOptions distribution;
         distribution.allow_empty_partitions = true;
@@ -50,6 +52,7 @@ struct Fixture
         Flow::Options controls;
         controls.minimum_pressure = 20000;
         controls.maximum_pressure = 1000000;
+        controls.thermal_relative_tolerance = thermal_tolerance;
         controls.linear.preconditioner = LinearPreconditioner::None;
         controls.linear.tolerance = 1e-12;
         flow = std::make_shared<Flow>(mesh, std::vector{liquid}, controls);
@@ -157,6 +160,8 @@ TEST(ReactingMixtureFaceCouplingTest, DiffusionUsesActualPostChemistryDonorsAndE
         EXPECT_NEAR(trial.state().cells[c].phases[0].internal_energy, 0, 1e-8);
     }
     EXPECT_DOUBLE_EQ(trial.diagnostics().net_thermal_energy, 0);
+    EXPECT_FALSE(trial.diagnostics().flow.maximum_fourier_residual);
+    EXPECT_TRUE(trial.diagnostics().flow.fourier_residual_evaluations.empty());
     EXPECT_NEAR(trial.diagnostics().flow.mass_error, 0, 1e-12);
     expect_same(f.flow->state(), before);
     EXPECT_EQ(
@@ -186,6 +191,80 @@ TEST(ReactingMixtureFaceCouplingTest, FourierClosesTheCoupledTwoCellEnergyBalanc
     const auto accepted = f.flow->state();
     controller.restore(checkpoint);
     expect_same(controller.preview(.125).state(), accepted);
+}
+TEST(ReactingMixtureFaceCouplingTest, SignedFourierUsesTheThermalToleranceIndependentlyOfGrossEvents)
+{
+    // With a 1 K jump the first guess transfers dt*G. The implicit update
+    // changes the jump by the sum of the two cells' temperature increments.
+    constexpr double dt = .125, conductance = 1. / 512., first_packet = dt * conductance;
+    constexpr double packet = first_packet / (1. + 2. * first_packet / capacity);
+    constexpr double thermal_scale = dt * conductance * 301.;
+    constexpr double relative_change = (first_packet - packet) / thermal_scale;
+    constexpr double strict = 1e-9, loose = 1e-8;
+    static_assert(strict < relative_change && relative_change < loose);
+    for (const bool strict_thermal : {true, false})
+    {
+        const double thermal = strict_thermal ? strict : loose;
+        const double source = strict_thermal ? loose : strict;
+        SCOPED_TRACE(thermal);
+        Fixture f(true, false, 0., .5, std::nullopt, thermal);
+        auto options = f.options();
+        options.maximum_correctors = 2;
+        options.source_relative_tolerance = source;
+        options.face_transport = {f.contacts(0., conductance)};
+        Controller controller(f.flow, options);
+        const auto before = f.flow->state();
+        const auto check_traces = [&](const auto& events, const auto& heat)
+        {
+            ASSERT_EQ(events.size(), 2u);
+            EXPECT_EQ(events.back().normalized_residual, 0.);
+            ASSERT_TRUE(events.back().winner);
+            EXPECT_FALSE(events.back().winner->fourier_stage);
+            EXPECT_EQ(events.back().winner->relative_tolerance, source);
+            ASSERT_EQ(heat.size(), 2u);
+            EXPECT_FALSE(heat.front().winner);
+            EXPECT_EQ(heat.back().evaluation, 2);
+            EXPECT_EQ(heat.back().normalized_flux_change, events.back().normalized_flux_change);
+            ASSERT_TRUE(heat.back().winner);
+            const auto& w = *heat.back().winner;
+            EXPECT_TRUE(w.geometry_face);
+            EXPECT_EQ(w.fourier_stage, 0u);
+            EXPECT_EQ(w.relative_tolerance, thermal);
+            EXPECT_EQ(std::abs(w.previous_packet), first_packet);
+            EXPECT_NEAR(std::abs(w.current_packet), packet, 1e-10 * packet);
+            EXPECT_EQ(w.current_direction, w.current_packet > 0. ? 1 : -1);
+            EXPECT_EQ(w.current_direction, w.previous_direction);
+            EXPECT_EQ(w.scale, thermal_scale);
+            EXPECT_EQ(w.scale_exponent, 0);
+            const double expected = relative_change / thermal;
+            EXPECT_NEAR(heat.back().normalized_residual, expected, 1e-4 * expected);
+            EXPECT_EQ(heat.back().normalized_residual > 1., strict_thermal);
+        };
+        try
+        {
+            const auto trial = controller.preview(dt);
+            EXPECT_FALSE(strict_thermal);
+            const auto& d = trial.diagnostics().flow;
+            EXPECT_EQ(d.maximum_event_residual, 0.);
+            check_traces(d.gross_residual_evaluations, d.fourier_residual_evaluations);
+            EXPECT_LE(d.maximum_fourier_residual.value_or(std::numeric_limits<double>::infinity()), 1.);
+            double change = 0.;
+            for (size_t c = 0; c < before.cells.size(); ++c)
+            {
+                const double energy =
+                    trial.state().cells[c].phases[0].internal_energy - before.cells[c].phases[0].internal_energy;
+                EXPECT_NEAR(energy, f.lower(c) ? packet : -packet, 1e-9 * packet);
+                change += energy;
+            }
+            EXPECT_NEAR(f.sum(change), 0., 1e-9 * packet);
+        }
+        catch (const Flow::SourceCorrectorExhausted& error)
+        {
+            EXPECT_TRUE(strict_thermal) << error.what();
+            check_traces(error.gross_residual_evaluations(), error.fourier_residual_evaluations());
+        }
+        expect_same(f.flow->state(), before);
+    }
 }
 TEST(ReactingMixtureFaceCouplingTest, StiffFourierContactMatchesUnequalCapacityClosedForm)
 {
@@ -232,6 +311,8 @@ TEST(ReactingMixtureFaceCouplingTest, StiffFourierContactMatchesUnequalCapacityC
         EXPECT_EQ(trial.diagnostics().net_thermal_energy, 0);
         EXPECT_LE(trial.diagnostics().flow.source_evaluations, 80);
         EXPECT_LE(trial.diagnostics().flow.maximum_event_residual, 1);
+        EXPECT_LE(
+            trial.diagnostics().flow.maximum_fourier_residual.value_or(std::numeric_limits<double>::infinity()), 1);
         expect_same(f.flow->state(), before);
         controller.commit(trial);
         EXPECT_EQ(f.flow->state().time, dt);

@@ -192,6 +192,8 @@ double LowMachMixtureSolver::Implementation::LowMachPreview::update_projected_st
     flux_change = global[0] * dt / global_smallest_volume;
     if (provider)
         gross_residual_evaluations.back().normalized_flux_change = flux_change / d->options.volume_relative_tolerance;
+    if (!fourier_residual_evaluations.empty())
+        fourier_residual_evaluations.back().normalized_flux_change = flux_change / d->options.volume_relative_tolerance;
     return flux_change;
 }
 
@@ -215,13 +217,14 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
     compare_pool_events(current.iteration);
     // A repeated material input may reproduce an identical packet. Retain
     // the independently measured changes as well as the new comparisons.
-    // The per-evaluation gross trace continues to record each actual pair.
+    // Both per-evaluation traces continue to record each actual pair.
     if (const auto& prior = history.held_material_guess)
     {
         result.maximum_source_residual = std::max(result.maximum_source_residual, prior->source);
         result.maximum_transport_residual = std::max(result.maximum_transport_residual, prior->transport);
         result.maximum_shape_source_residual = std::max(result.maximum_shape_source_residual, prior->shape);
         result.maximum_event_residual = std::max(result.maximum_event_residual, prior->events);
+        result.maximum_fourier_residual = std::max(result.maximum_fourier_residual, prior->fourier);
         result.maximum_conditioned_thermal_residual =
             std::max(result.maximum_conditioned_thermal_residual, prior->conditioned_thermal);
         result.maximum_fourier_gross_comparison_uncertainty_j =
@@ -248,7 +251,8 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
                                                      d->gradient_cache, dt, viscous_tolerance, wall_molecular_mu)
                                                : 0.;
     const bool viscous_convergence = viscous_error <= viscous_tolerance;
-    const bool material_convergence = physical_convergence && (!provider || result.maximum_event_residual <= 1);
+    const bool material_convergence =
+        physical_convergence && result.maximum_event_residual <= 1 && result.maximum_fourier_residual.value_or(0.) <= 1;
     const bool passed_flow_gates = vented && vented_detail::satisfies_flow_gates(d->options, result);
     // A previously incompatible elevation cannot become eligible on a held input alone.
     const bool needs_full_update =
@@ -332,6 +336,7 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
             .shape = result.maximum_shape_source_residual,
             .events = result.maximum_event_residual,
             .conditioned_thermal = result.maximum_conditioned_thermal_residual,
+            .fourier = result.maximum_fourier_residual,
             .fourier_uncertainty = result.maximum_fourier_gross_comparison_uncertainty_j,
             .passed_flow_gates = passed_flow_gates};
         return Outcome::Iterate;
@@ -358,10 +363,13 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::check_corrector_budge
                 << ", thermal=" << result.maximum_thermal_residual << ", vessel_thermal=" << vessel_thermal_residual
                 << ", turbulent_thermal=" << turbulent_thermal_residual
                 << ", conditioned=" << result.maximum_conditioned_thermal_residual
-                << ", gross=" << result.maximum_event_residual << ", shape=" << result.maximum_shape_source_residual
-                << ", viscous error=" << viscous_error << ", Fourier operand uncertainty [J]="
+                << ", gross=" << result.maximum_event_residual
+                << ", fourier=" << result.maximum_fourier_residual.value_or(0.)
+                << ", shape=" << result.maximum_shape_source_residual << ", viscous error=" << viscous_error
+                << ", Fourier operand uncertainty [J]="
                 << result.maximum_fourier_gross_comparison_uncertainty_j.value_or(0.);
-        throw SourceCorrectorExhausted(message.str(), std::move(stage), std::move(gross_residual_evaluations));
+        throw SourceCorrectorExhausted(message.str(), std::move(stage), std::move(gross_residual_evaluations),
+            std::move(fourier_residual_evaluations));
     }
     if (used >= d->options.maximum_correctors)
     {
@@ -378,20 +386,18 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::check_corrector_budge
 void LowMachMixtureSolver::Implementation::LowMachPreview::update_corrector_guess(
     const CorrectorState& current, bool physical_convergence, const std::vector<double>& previous_flux)
 {
-    // Damp the coupled pressure and carrier guesses when a late Fourier residual dominates.
+    // Damp the coupled pressure and carrier guesses when signed heat still fails.
     // TVD-MC keeps the full bounded thermal update. The realizability-only method also
     // damps the thermal step to suppress a Fourier reversal.
     constexpr double relaxed_step = .25;
     const bool tvd_mc = d->options.qbmm_model.linear_slope_limiter == QbmmModelOptions::LinearSlopeLimiter::TvdMc;
-    const bool late_fourier = physical_convergence && !gross_residual_evaluations.empty() &&
-                              gross_residual_evaluations.back().winner &&
-                              gross_residual_evaluations.back().winner->fourier_stage.has_value();
+    const bool late_fourier = physical_convergence && result.maximum_fourier_residual.value_or(0.) > 1.;
     const bool relax_fourier = linear && forced_explicit_family && late_fourier;
     // A converged carrier flux can still yield alternating mass and energy
     // solve errors on nearly isothermal contacts. Retain refinement for
     // this height only, using the same global comparison on every rank.
-    history.refine_fourier_transport |= vented && d->composite_skew && has_eqmom && use_multi_rhs_transport &&
-                                        late_fourier && result.maximum_event_residual > 1.;
+    history.refine_fourier_transport |=
+        vented && d->composite_skew && has_eqmom && use_multi_rhs_transport && late_fourier;
     // Keep damping the grouped solve once late Fourier correction begins on a layered mesh.
     // Returning to the full step when a residual crosses its limit can restart the oscillation.
     history.relax_grouped_fourier_coupling |= relax_fourier && result.transport_multi_rhs.active_columns > 0 &&
