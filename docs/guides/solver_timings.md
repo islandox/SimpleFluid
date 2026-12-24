@@ -20,3 +20,53 @@ The solver timing framework provides rank-local, inclusive wall-clock measuremen
 - **Diagnostic Usage:** Phase timings are intended for performance characterization. They should not be utilized as control mechanisms for the solver's physical advancement or as a substitute for explicit convergence gates.
 
 For usage examples, see the instrumentation headers in `src/solvers/`.
+
+## Vented low-Mach flow
+
+The [height diagnostics](../architecture/low_mach_vented_surface_escape.md#per-height-work-diagnostics)
+cover every completed inner flow preview in an accepted height search.
+The ordinary flow diagnostics describe the retained height and its final
+corrector. Use the sum of the height records to count all evaluations.
+Time the full advance separately to include the outer search, publication
+and any host validation. Rejected attempts do not publish height records.
+The [Run 40b comparison](../qualification/low_mach_vented_flow.md) gives a
+worked example with independent algorithm and warm-start selections.
+
+### Hydra-TF integration
+
+In the host's low-Mach physics setup, first populate `flow.linear` from
+the pressure controls. To select different algorithms, copy that policy
+and override the corresponding backend and preconditioner before constructing
+the solver. A minimal mapping from the existing case inputs is
+
+```cpp
+const auto policy = [&](std::string_view backend, std::string_view preconditioner)
+{
+    auto result = flow.linear;
+    result.backend = SimpleFluid::parse_linear_solver_backend(backend);
+    result.preconditioner = SimpleFluid::parse_linear_preconditioner(preconditioner);
+    return result;
+};
+flow.momentum_linear = policy(input.momentum_solver_backend, input.momentum_preconditioner);
+flow.carrier_transport_linear = policy(input.temperature_solver_backend, input.temperature_preconditioner);
+
+// Set these before moving the surface options into the reacting controller.
+surface.warm_start_height_iterations = true;
+surface.collect_height_timings = true;
+```
+
+The temperature selection applies to the shared unbound carrier operator,
+including species and energy. Pressure, native QBMM and turbulence retain
+their [existing policy](../architecture/low_mach_reacting_flow.md#linear-solver-selection).
+The copy preserves the pressure tolerance, iteration limit and batch
+settings for a controlled algorithm comparison. To evaluate the host's
+fluid tolerance separately, set both overrides' `tolerance` to
+`input.fluid_linear_tolerance` after checking it is positive and finite.
+Rebuild the host with matching headers and libraries. Use the same effective
+policies and warm-start setting on restart.
+
+For a vented controller, inspect `trial.diagnostics().vented_surface->height_timings`
+after the preview. Sum each rank's times over heights and take rank maxima
+at a safe reporting point. Count a shared corrector once across ranks.
+Do not add nested times to their parent or infer EQMOM execution time
+from the `EQMOM_NODE_FENCE` wait trace.
