@@ -1143,9 +1143,10 @@ void check_heated_cap(bool split_momentum, bool split_transport, bool warm = fal
         }
         catch (const Flow::SourceCorrectorExhausted& error)
         {
-            const auto& last = error.gross_residual_evaluations().back();
-            if (last.winner && last.winner->fourier_stage)
+            const auto heat = error.fourier_residual_evaluations();
+            if (!heat.empty() && heat.back().winner)
             {
+                const auto& last = heat.back();
                 const auto& face = *last.winner;
                 const double facing_bound = face.current_packet >= face.previous_packet
                                                 ? face.current_decrease + face.previous_increase
@@ -1170,6 +1171,10 @@ void check_heated_cap(bool split_momentum, bool split_transport, bool warm = fal
     ASSERT_GT(timings.size(), 1U);
     EXPECT_EQ(timings.back().elevation, surface_work.geometry_elevation);
     const auto& trace = accepted.gross_residual_evaluations;
+    const auto& heat = accepted.fourier_residual_evaluations;
+    ASSERT_EQ(heat.size(), trace.size());
+    ASSERT_TRUE(accepted.maximum_fourier_residual);
+    EXPECT_LE(*accepted.maximum_fourier_residual, 1.);
     EXPECT_EQ(timings.back().correctors, coupled ? static_cast<int>(trace.size()) : accepted.correctors);
     EXPECT_GE(timings.back().refinements, accepted.transport_consistency_refinements);
     EXPECT_GE(timings.back().pressure.iterations, static_cast<size_t>(accepted.pressure_linear.iterations));
@@ -1221,9 +1226,16 @@ void check_heated_cap(bool split_momentum, bool split_transport, bool warm = fal
         EXPECT_EQ(trace.front().evaluation, 1);
         EXPECT_FALSE(trace.front().winner);
         EXPECT_EQ(trace.back().evaluation, timings.back().source_evaluations);
-        EXPECT_TRUE(trace.back().winner);
+        ASSERT_TRUE(trace.back().winner);
+        EXPECT_FALSE(trace.back().winner->fourier_stage);
         EXPECT_LE(trace.back().normalized_residual, 1.);
         EXPECT_LE(trace.back().normalized_flux_change, 1.);
+        EXPECT_FALSE(heat.front().winner);
+        ASSERT_TRUE(heat.back().winner);
+        EXPECT_TRUE(heat.back().winner->fourier_stage);
+        EXPECT_EQ(heat.back().winner->relative_tolerance, flow_options.thermal_relative_tolerance);
+        EXPECT_EQ(heat.back().normalized_flux_change, trace.back().normalized_flux_change);
+        EXPECT_LE(heat.back().normalized_residual, *accepted.maximum_fourier_residual);
         EXPECT_GT(accepted.maximum_fourier_gross_comparison_uncertainty_j.value_or(0.), 0.);
     }
     EXPECT_LE(accepted.maximum_source_residual, 1.);
@@ -1233,6 +1245,7 @@ void check_heated_cap(bool split_momentum, bool split_transport, bool warm = fal
     testing::Test::RecordProperty(result ? work_prefix + "source_evaluations" : "source_correctors",
         result ? total_source_evaluations : accepted.correctors);
     record_metric(result ? work_prefix + "gross_residual" : "gross_residual", accepted.maximum_event_residual);
+    record_metric(result ? work_prefix + "fourier_residual" : "fourier_residual", *accepted.maximum_fourier_residual);
     EXPECT_TRUE(accepted.pressure_linear.converged);
     EXPECT_LE(accepted.pressure_linear.achieved_tolerance, flow_options.linear.tolerance);
     EXPECT_GT(accepted.kinetic_substeps, 0);
@@ -1293,7 +1306,8 @@ void check_heated_cap(bool split_momentum, bool split_transport, bool warm = fal
             std::ostringstream summary;
             summary << std::setprecision(12) << "Heated cap " << work_prefix << "preview_seconds=" << maximum_time
                     << " mass_error_kg=" << mass_error << " energy_error_j=" << energy_error
-                    << " gross_residual=" << accepted.maximum_event_residual << " evaluations=";
+                    << " gross_residual=" << accepted.maximum_event_residual
+                    << " fourier_residual=" << *accepted.maximum_fourier_residual << " evaluations=";
             for (const auto& frame : timings)
                 summary << ' ' << frame.source_evaluations;
             std::cout << summary.str() << '\n';
@@ -1513,6 +1527,7 @@ void verify_overlap_film(
     EXPECT_GT(escaped.count, 0.);
     EXPECT_GT(global_sum(*grid.mesh, static_cast<double>(gas.conducting_pairs)), 0.);
     EXPECT_LE(ledger.flow.maximum_event_residual, 1.);
+    EXPECT_LE(ledger.flow.maximum_fourier_residual.value_or(std::numeric_limits<double>::infinity()), 1.);
     EXPECT_EQ(ledger.flow.source_evaluations, ledger.flow.correctors);
     EXPECT_EQ(ledger.correctors, ledger.flow.correctors);
     EXPECT_LE(ledger.correctors, ReactingMixtureOptions{}.maximum_correctors);
@@ -1898,6 +1913,10 @@ TEST_F(LowMachAnnularComposite, RankLocalReceiverRejectionKeepsTheEarlierGasTria
     EXPECT_GT(flow.maximum_fourier_gross_comparison_uncertainty_j.value_or(0.), 0.);
     if (!flow.gross_residual_evaluations.empty())
         EXPECT_GE(flow.maximum_event_residual, flow.gross_residual_evaluations.back().normalized_residual);
+    ASSERT_TRUE(flow.maximum_fourier_residual);
+    EXPECT_LE(*flow.maximum_fourier_residual, 1.);
+    ASSERT_EQ(flow.fourier_residual_evaluations.size(), static_cast<size_t>(flow.source_evaluations));
+    EXPECT_GE(*flow.maximum_fourier_residual, flow.fourier_residual_evaluations.back().normalized_residual);
 }
 
 TEST_F(LowMachAnnularComposite, VentedGasCommitsOnlyTheAcceptedWettedWallHeat)

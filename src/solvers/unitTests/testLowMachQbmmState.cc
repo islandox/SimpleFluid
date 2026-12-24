@@ -863,6 +863,14 @@ TEST(LowMachQbmmStateTest, PortableFourierUncertaintyRoundTripsAnAcceptedContact
     }
     const double uncertainty = original->diagnostics().maximum_fourier_gross_comparison_uncertainty_j.value_or(0.);
     ASSERT_GT(uncertainty, 0.);
+    const auto& active = original->diagnostics();
+    ASSERT_TRUE(active.maximum_fourier_residual);
+    EXPECT_LE(*active.maximum_fourier_residual, 1.);
+    ASSERT_FALSE(active.fourier_residual_evaluations.empty());
+    EXPECT_EQ(active.fourier_residual_evaluations.back().normalized_residual, *active.maximum_fourier_residual);
+    const auto live_report = original->qbmm_report();
+    ASSERT_TRUE(live_report.convergence);
+    EXPECT_EQ(live_report.convergence->maximum_fourier_residual, active.maximum_fourier_residual);
     // Both temperatures stay in the same binary64 binade. The comparison
     // uses one operand-spacing bound per evaluation at dt * conductance = .01 J/K.
     EXPECT_DOUBLE_EQ(uncertainty, .02 * (std::nextafter(300., 301.) - 300.));
@@ -884,8 +892,11 @@ TEST(LowMachQbmmStateTest, PortableFourierUncertaintyRoundTripsAnAcceptedContact
     EXPECT_EQ(calls, before_restore);
     expect_state(restored->state(), unknown->state());
     EXPECT_EQ(restored->diagnostics().maximum_fourier_gross_comparison_uncertainty_j, uncertainty);
+    EXPECT_FALSE(restored->diagnostics().maximum_fourier_residual);
+    EXPECT_TRUE(restored->diagnostics().fourier_residual_evaluations.empty());
     const auto report = restored->qbmm_report();
     ASSERT_TRUE(report.convergence);
+    EXPECT_FALSE(report.convergence->maximum_fourier_residual);
     EXPECT_EQ(report.convergence->maximum_fourier_gross_comparison_uncertainty_j, uncertainty);
     EXPECT_EQ(restored->serialize_qbmm_restart(), restart_with_fourier_uncertainty(f, reencoded_unknown, uncertainty));
 
@@ -894,12 +905,17 @@ TEST(LowMachQbmmStateTest, PortableFourierUncertaintyRoundTripsAnAcceptedContact
     const auto trial = controller.preview(.01);
     const auto trial_report = controller.qbmm_report(trial);
     ASSERT_TRUE(trial_report.convergence);
+    ASSERT_TRUE(trial_report.convergence->maximum_fourier_residual);
+    EXPECT_EQ(trial_report.convergence->maximum_fourier_residual, trial.diagnostics().flow.maximum_fourier_residual);
     EXPECT_EQ(trial_report.convergence->maximum_fourier_gross_comparison_uncertainty_j,
         trial.diagnostics().flow.maximum_fourier_gross_comparison_uncertainty_j);
     controller.commit(trial);
+    EXPECT_EQ(restored->diagnostics().maximum_fourier_residual, trial_report.convergence->maximum_fourier_residual);
     EXPECT_EQ(restored->diagnostics().maximum_fourier_gross_comparison_uncertainty_j,
         trial_report.convergence->maximum_fourier_gross_comparison_uncertainty_j);
     controller.restore(checkpoint);
+    EXPECT_FALSE(restored->diagnostics().maximum_fourier_residual);
+    EXPECT_TRUE(restored->diagnostics().fourier_residual_evaluations.empty());
     EXPECT_EQ(restored->diagnostics().maximum_fourier_gross_comparison_uncertainty_j, uncertainty);
 }
 
@@ -915,6 +931,7 @@ TEST(LowMachQbmmStateTest, PortableFourierUncertaintyRetainsTheKnownZeroOfAnUnch
     }
     ASSERT_GE(original->diagnostics().source_evaluations, 2);
     ASSERT_EQ(original->diagnostics().maximum_fourier_gross_comparison_uncertainty_j, 0.);
+    EXPECT_EQ(original->diagnostics().maximum_fourier_residual, 0.);
     auto restored = f.solver();
     restored->restore_qbmm_restart(original->serialize_qbmm_restart());
     EXPECT_EQ(restored->diagnostics().maximum_fourier_gross_comparison_uncertainty_j, 0.);

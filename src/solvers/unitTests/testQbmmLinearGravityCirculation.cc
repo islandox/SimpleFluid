@@ -374,9 +374,10 @@ struct Metrics
 {
     double pressure_work = 0., fourier_exchange = 0., maximum_pair_defect = 0., maximum_occupancy = 0.;
     double maximum_continuity = 0., maximum_solver_residual = 0., maximum_linear_cfl = 0.;
+    double maximum_event_residual = 0., maximum_fourier_residual = 0.;
     double maximum_momentum_defect = 0., seam_fourier_exchange = 0., partition_seam_fourier_exchange = 0.;
     double maximum_frozen_fourier_discrepancy = 0., maximum_recovered_fourier_discrepancy = 0.;
-    double maximum_recovered_fourier_discrepancy_ulps = 0., maximum_relative_recovered_fourier_discrepancy = 0.;
+    double maximum_recovered_fourier_discrepancy_ulps = 0., maximum_temperature_scaled_fourier_discrepancy = 0.;
     std::array<double, 2> wall_joules{};
     int maximum_evaluations = 0;
 };
@@ -423,7 +424,7 @@ void compare_fourier_temperatures(const Vessel& vessel, const Controller::Trial&
                     std::max({owner, neighbor, frozen.owner_temperature, frozen.neighbor_temperature});
                 const double ulp =
                     std::nextafter(largest_temperature, std::numeric_limits<double>::infinity()) - largest_temperature;
-                const double heat_scale = std::max(std::abs(applied), std::abs(recovered_heat));
+                const double heat_scale = weight * largest_temperature;
                 local[1] = std::max(local[1], discrepancy);
                 local[2] = std::max(local[2], discrepancy / (weight * ulp));
                 if (heat_scale > 0.)
@@ -436,8 +437,8 @@ void compare_fourier_temperatures(const Vessel& vessel, const Controller::Trial&
     metrics.maximum_recovered_fourier_discrepancy = std::max(metrics.maximum_recovered_fourier_discrepancy, global[1]);
     metrics.maximum_recovered_fourier_discrepancy_ulps =
         std::max(metrics.maximum_recovered_fourier_discrepancy_ulps, global[2]);
-    metrics.maximum_relative_recovered_fourier_discrepancy =
-        std::max(metrics.maximum_relative_recovered_fourier_discrepancy, global[3]);
+    metrics.maximum_temperature_scaled_fourier_discrepancy =
+        std::max(metrics.maximum_temperature_scaled_fourier_discrepancy, global[3]);
 }
 
 void check_step(const Vessel& vessel, Controller& controller, double dt, Metrics& metrics)
@@ -484,6 +485,9 @@ void check_step(const Vessel& vessel, Controller& controller, double dt, Metrics
         diagnostics.maximum_linear_stage_residual, diagnostics.maximum_linear_step_residual};
     for (const double residual : gates)
         EXPECT_LE(residual, 1.);
+    const double fourier_residual =
+        diagnostics.maximum_fourier_residual.value_or(std::numeric_limits<double>::infinity());
+    EXPECT_LE(fourier_residual, 1.);
     EXPECT_LE(diagnostics.maximum_occupancy_error, controls.volume_relative_tolerance);
     EXPECT_LE(diagnostics.maximum_continuity_residual, controls.continuity_tolerance);
     for (size_t s = 0; s < phases; ++s)
@@ -678,7 +682,10 @@ void check_step(const Vessel& vessel, Controller& controller, double dt, Metrics
     metrics.maximum_evaluations = std::max(metrics.maximum_evaluations, diagnostics.source_evaluations);
     metrics.maximum_occupancy = std::max(metrics.maximum_occupancy, diagnostics.maximum_occupancy_error);
     metrics.maximum_continuity = std::max(metrics.maximum_continuity, diagnostics.maximum_continuity_residual);
-    metrics.maximum_solver_residual = std::max(metrics.maximum_solver_residual, std::ranges::max(gates));
+    metrics.maximum_solver_residual =
+        std::max({metrics.maximum_solver_residual, std::ranges::max(gates), fourier_residual});
+    metrics.maximum_event_residual = std::max(metrics.maximum_event_residual, diagnostics.maximum_event_residual);
+    metrics.maximum_fourier_residual = std::max(metrics.maximum_fourier_residual, fourier_residual);
     metrics.maximum_linear_cfl = std::max(metrics.maximum_linear_cfl, diagnostics.maximum_linear_cfl);
     controller.commit(trial);
     EXPECT_EQ(vessel.flow->state().time, time + dt);
@@ -833,23 +840,40 @@ Observables run(Geometry geometry, unsigned n, double dt, double acceleration, d
             {
                 std::ostringstream trace;
                 trace << std::setprecision(17);
+                const auto write_residual = [&](const auto& eval, const char* label) -> std::ostream&
+                {
+                    return trace << "Circulation " << name << " rejected time=" << vessel.flow->state().time
+                                 << " evaluation=" << eval.evaluation << ' ' << label << '='
+                                 << eval.normalized_residual;
+                };
                 for (const auto& eval : error.gross_residual_evaluations())
                 {
-                    trace << "Q8c " << name << " rejected time=" << vessel.flow->state().time
-                          << " evaluation=" << eval.evaluation << " gross=" << eval.normalized_residual
-                          << " flux=" << eval.normalized_flux_change;
-                    if (eval.winner)
+                    write_residual(eval, "gross_event") << " flux=" << eval.normalized_flux_change;
+                    if (const auto& witness = eval.winner)
                     {
-                        const auto& w = *eval.winner;
+                        const auto& w = *witness;
                         trace << " stage=" << static_cast<int>(w.channel_metadata.stage)
                               << " stage_index=" << w.channel_metadata.stage_index << " channel=" << w.channel
-                              << " cell=" << w.geometry_cell << " face=" << w.geometry_face.value_or(-1)
-                              << " Fourier_stage=" << w.fourier_stage.value_or(-1)
+                              << " cell=" << w.geometry_cell << " current_direction=" << w.current_direction.value_or(0)
+                              << " previous_direction=" << w.previous_direction.value_or(0)
+                              << " current=" << w.current_packet << " previous=" << w.previous_packet
+                              << " scale=" << w.scale << " tolerance=" << w.relative_tolerance;
+                    }
+                    trace << '\n';
+                }
+                for (const auto& eval : error.fourier_residual_evaluations())
+                {
+                    write_residual(eval, "fourier") << " flux=" << eval.normalized_flux_change;
+                    if (const auto& witness = eval.winner)
+                    {
+                        const auto& w = *witness;
+                        trace << " cell=" << w.geometry_cell << " face=" << w.geometry_face.value_or(-1)
+                              << " fourier_stage=" << w.fourier_stage.value_or(0)
                               << " current_direction=" << w.current_direction.value_or(0)
                               << " previous_direction=" << w.previous_direction.value_or(0)
                               << " current=" << w.current_packet << " previous=" << w.previous_packet
-                              << " scale=" << w.scale << " tolerance=" << w.relative_tolerance
-                              << " current_decrease=" << w.current_decrease
+                              << " scale=" << w.scale << " scale_exponent=" << w.scale_exponent
+                              << " tolerance=" << w.relative_tolerance << " current_decrease=" << w.current_decrease
                               << " current_increase=" << w.current_increase
                               << " previous_decrease=" << w.previous_decrease
                               << " previous_increase=" << w.previous_increase;
@@ -906,12 +930,14 @@ Observables run(Geometry geometry, unsigned n, double dt, double acceleration, d
         std::pair{"maximum_recovered_fourier_discrepancy_temperature_ulps",
             metrics.maximum_recovered_fourier_discrepancy_ulps},
         std::pair{
-            "maximum_relative_recovered_fourier_discrepancy", metrics.maximum_relative_recovered_fourier_discrepancy},
+            "maximum_temperature_scaled_fourier_discrepancy", metrics.maximum_temperature_scaled_fourier_discrepancy},
         std::pair{"pressure_work_J", metrics.pressure_work},
         std::pair{"maximum_momentum_defect_kg_m_per_s", metrics.maximum_momentum_defect},
         std::pair{"maximum_occupancy_error", metrics.maximum_occupancy},
         std::pair{"maximum_continuity_residual_per_s", metrics.maximum_continuity},
         std::pair{"maximum_normalized_solver_residual", metrics.maximum_solver_residual},
+        std::pair{"maximum_event_residual", metrics.maximum_event_residual},
+        std::pair{"maximum_fourier_residual", metrics.maximum_fourier_residual},
         std::pair{"maximum_linear_cfl", metrics.maximum_linear_cfl},
         std::pair{"maximum_corrector_evaluations", double(metrics.maximum_evaluations)}};
     std::ostringstream summary;
@@ -1020,6 +1046,8 @@ TEST(QbmmCylindricalKineticHeat, HeatedClosedVessels)
             std::pair{"maximum_occupancy", metrics.maximum_occupancy},
             std::pair{"maximum_continuity", metrics.maximum_continuity},
             std::pair{"maximum_residual", metrics.maximum_solver_residual},
+            std::pair{"maximum_event_residual", metrics.maximum_event_residual},
+            std::pair{"maximum_fourier_residual", metrics.maximum_fourier_residual},
             std::pair{"maximum_momentum_defect_kg_m_s", metrics.maximum_momentum_defect}};
         for (const auto& [label, value] : values)
         {
