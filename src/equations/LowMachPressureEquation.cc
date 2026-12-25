@@ -10,6 +10,7 @@
 #include "utils/CompensatedSum.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <sstream>
@@ -483,23 +484,23 @@ LowMachPressureEquation::Candidate LowMachPressureEquation::recover_candidate(
                 }
             }
         });
-    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &local_maximum, &residuals.maximum_continuity_residual);
-    residuals.maximum_compatible_continuity_residual = residuals.maximum_continuity_residual;
+    const std::array local{local_maximum, local_compatible_maximum, local_linearized_maximum, local_correction_scale};
+    std::array<double, 4> maxima{};
+    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, static_cast<int>(local.size()), local.data(), maxima.data());
+    residuals.maximum_continuity_residual = maxima[0];
+    residuals.maximum_compatible_continuity_residual = maxima[1];
+    residuals.maximum_linearized_continuity_residual = maxima[2];
     if (closed.vented)
     {
         const double cap_correction = local_cap_correction.value();
-        double global_cap_correction = 0, global_correction_scale = 0;
+        double global_cap_correction = 0;
         Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, 1, &cap_correction, &global_cap_correction);
-        Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &local_correction_scale, &global_correction_scale);
-        Teuchos::reduceAll(
-            comm, Teuchos::REDUCE_MAX, 1, &local_compatible_maximum, &residuals.maximum_compatible_continuity_residual);
+        const double global_correction_scale = maxima[3];
         if (!std::isfinite(global_cap_correction) ||
             std::abs(global_cap_correction) >
                 256 * std::numeric_limits<double>::epsilon() * std::max(1., global_correction_scale))
             throw std::runtime_error("Vented pressure correction fails the top pressure datum gate.");
     }
-    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &local_linearized_maximum,
-        &residuals.maximum_linearized_continuity_residual);
     if (residuals.maximum_linearized_continuity_residual > closed.continuity_limit)
         throw std::runtime_error("Low-Mach pressure correction fails its linearized continuity residual gate.");
     if (!closed.reactive && residuals.maximum_compatible_continuity_residual > closed.continuity_limit)

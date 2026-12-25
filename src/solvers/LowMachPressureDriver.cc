@@ -197,11 +197,17 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
                         throw std::invalid_argument("Nonfinite projection velocity.");
             }
         });
-    collective_detail::require_uniform_linear_options(mesh, options, "Pressure");
-
-    auto closed = equation.close(input, mode, tolerance);
     const auto map = mesh.owned_cell_map();
     const auto& comm = *map->getComm();
+    // Check all controls in one pair of reductions. On disagreement keep the
+    // field-specific diagnostics and require batch controls only for a bordered solve.
+    const auto controls = collective_detail::linear_controls(
+        options, options.absolute_tolerance, options.max_batch_width, options.multi_rhs_policy);
+    const bool uniform = collective_detail::uniform_controls(comm, controls);
+    if (!uniform)
+        collective_detail::require_uniform_linear_options(mesh, options, "Pressure");
+
+    auto closed = equation.close(input, mode, tolerance);
     const auto overlap = mesh.overlap_cell_map();
     const auto nc = mesh.num_owned_cells();
     Teuchos::RCP<Pack::matrix_type> matrix;
@@ -298,8 +304,9 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
     const bool bordered = nonzero_source != 0;
     if (bordered)
     {
-        collective_detail::require_uniform_batch_options(
-            mesh, options, "Pressure linear batch width", "Pressure linear batch policy");
+        if (!uniform)
+            collective_detail::require_uniform_batch_options(
+                mesh, options, "Pressure linear batch width", "Pressure linear batch policy");
         Pack::multi_vector_type sources(map, 3), responses(map, 3);
         {
             const auto source = rhs->getLocalViewHost(Tpetra::Access::ReadOnly);

@@ -866,11 +866,12 @@ TEST(LowMachPressureContractsTest, VentedCapKeepsAmbientGaugeAndReturnsIncompati
     f.predictor.sync_ghosts();
     const Pressure::Input vented_input{
         f.rho, 1., f.target, f.predictor, Pressure::CellPressureGradient::HomogeneousNeumann, Pressure::VentedCap{cap}};
+    auto controls = f.linear();
     const auto project = [&]
     {
         return driver.project(equation, vented_input,
             Pressure::AnchoredMaterialALE{{f.chi, f.theta, f.slip, reference}, ale},
-            {f.corrected, f.mechanical, f.velocity}, f.linear(), 1e-12);
+            {f.corrected, f.mechanical, f.velocity}, controls, 1e-12);
     };
     constexpr double escape_rate = .125, volume_defect = .4;
     // The cap correction is zero, and the lower-cell correction of 2 Pa
@@ -886,6 +887,26 @@ TEST(LowMachPressureContractsTest, VentedCapKeepsAmbientGaugeAndReturnsIncompati
             const bool lower = f.lower(static_cast<LO>(c));
             f.target[c] =
                 (lower ? material_rate + 2. * susceptibility : escape_rate - material_rate) + .5 * volume_defect;
+        }
+        const auto comm = f.grid->owned_cell_map()->getComm();
+        if (comm->getSize() > 1)
+        {
+            // Exercise both the single-column solve and the three-column reactive cap.
+            for (const bool change_width : {true, false})
+            {
+                SCOPED_TRACE(change_width);
+                if (comm->getRank() == f.bad_rank)
+                {
+                    if (change_width)
+                        controls.max_batch_width = 1;
+                    else
+                        controls.multi_rhs_policy = S::MultiRhsExecutionPolicy::ColumnSerial;
+                }
+                const auto saved = f.snapshot();
+                EXPECT_THROW((void) project(), std::invalid_argument);
+                f.unchanged(saved);
+                controls = f.linear();
+            }
         }
         const auto projected = project();
         EXPECT_TRUE(projected.linear.converged);
