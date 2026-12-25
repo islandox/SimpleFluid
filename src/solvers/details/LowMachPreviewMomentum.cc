@@ -318,8 +318,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
                 momentum.carrier_fraction.local_value(static_cast<LO>(f)) * ale->face_mesh_fluxes()[f]);
         theta_mesh_correction.sync_ghosts();
     }
-    double local_work = 0, local_roundoff = 0, local_work_magnitude = 0, local_pressure_operands = 0,
-           local_raw_roundoff = 0;
+    double local_work = 0, local_roundoff = 0, local_work_magnitude = 0, local_raw_roundoff = 0;
     NativeSum local_liquid_volume, local_gas_volume;
     NativeSum local_eqmom_reservoir_energy;
     // A newly produced population can disappear again at the very next
@@ -417,7 +416,6 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
                 }
                 local_work += thermal[c].work;
                 local_work_magnitude += thermal[c].work_magnitude;
-                local_pressure_operands += thermal[c].pressure_operands;
                 local_roundoff += thermal[c].roundoff;
                 double mass = 0;
                 for (const auto& phase : trial.cells[c].phases)
@@ -433,22 +431,31 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
         });
 
     update_viscosity(closure);
+    // The conservation ledger consumes the transport scales only after
+    // convergence. Reduce them alongside this corrector's EOS totals.
+    const std::array local{current.local_caloric_transport, current.local_energy_transport, local_liquid_volume.value(),
+        local_gas_volume.value(), local_work, local_eqmom_reservoir_energy.value(), local_work_magnitude,
+        local_roundoff, local_raw_roundoff};
+    std::array<double, local.size()> global{};
+    Teuchos::reduceAll(
+        *mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, int(local.size()), local.data(), global.data());
+    const auto [caloric, energy, liquid, gas, work, reservoir, magnitude, roundoff, raw] = global;
+    caloric_transport_magnitude = caloric;
+    energy_transport_operand_magnitude = energy;
     if (vented)
     {
         auto& surface = *result.vented_surface;
-        surface.liquid_volume_m3 = d->sum(local_liquid_volume.value());
-        surface.gas_volume_m3 = d->sum(local_gas_volume.value());
+        surface.liquid_volume_m3 = liquid;
+        surface.gas_volume_m3 = gas;
         surface.top_pressure_residual_pa = std::abs(vented_detail::top_pressure_offset(
             mesh, *vented, d->rho, d->mechanical_pressure, force.value_or(Vector{})));
     }
-    result.pressure_work = d->sum(local_work);
+    result.pressure_work = work;
     if (sectional_thermal)
-        result.eqmom_reservoir_energy = d->sum(local_eqmom_reservoir_energy.value());
-    phase_work_magnitude = d->sum(local_work_magnitude);
-    // Keep the pressure-operand reduction in the collective sequence.
-    static_cast<void>(d->sum(local_pressure_operands));
-    result.empty_phase_energy_roundoff = d->sum(local_roundoff);
-    result.conditioned_raw_energy_roundoff_bound = d->sum(local_raw_roundoff);
+        result.eqmom_reservoir_energy = reservoir;
+    phase_work_magnitude = magnitude;
+    result.empty_phase_energy_roundoff = roundoff;
+    result.conditioned_raw_energy_roundoff_bound = raw;
 }
 
 void LowMachMixtureSolver::Implementation::LowMachPreview::update_viscosity(const PressureClosure& closure)

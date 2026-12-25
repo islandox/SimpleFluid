@@ -507,8 +507,6 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::assemble_material_flu
 
 void LowMachMixtureSolver::Implementation::LowMachPreview::capture_transport(CorrectorState& current)
 {
-    caloric_transport_magnitude = d->sum(current.local_caloric_transport);
-    energy_transport_operand_magnitude = d->sum(current.local_energy_transport);
     stage.corrector = static_cast<size_t>(current.iteration);
     collective_detail::collective_local_validation(mesh, "Immutable transport snapshot",
         [&]
