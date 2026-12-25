@@ -185,9 +185,15 @@ LowMachPressureEquation::Closure LowMachPressureEquation::close(
             closed.continuity_rhs.resize(nc);
             closed.velocity_mobility.resize(nc);
             closed.faces.resize(mesh.num_faces());
+            const auto densities = rho.local_read_view();
+            const auto predictors = predictor.local_read_view();
+            using FaceView = decltype(predictor.local_read_view());
+            const auto fractions = fraction ? fraction->local_read_view() : FaceView{};
+            const auto rates = slip_or_anchor ? slip_or_anchor->local_read_view() : FaceView{};
+            const auto references = reference ? reference->local_read_view() : FaceView{};
             for (size_t c = 0; c < mesh.num_local_cells(); ++c)
             {
-                const double density = rho.local_value(static_cast<LO>(c));
+                const double density = densities(c, 0);
                 if (!std::isfinite(density) || density <= 0)
                     throw std::invalid_argument("Projection requires synchronized positive actual mixture density.");
                 if (c < nc)
@@ -234,10 +240,10 @@ LowMachPressureEquation::Closure LowMachPressureEquation::close(
                 }
                 if (closed.material)
                 {
-                    law.fraction = fraction->local_value(face);
-                    law.rate = slip_or_anchor->local_value(face);
+                    law.fraction = fractions(face, 0);
+                    law.rate = rates(face, 0);
                     if (closed.anchored)
-                        law.reference = reference->local_value(face);
+                        law.reference = references(face, 0);
                     if (!std::isfinite(law.fraction) || law.fraction < 0 || !std::isfinite(law.rate) ||
                         !std::isfinite(law.reference) || (!closed.anchored && law.fraction == 0 && law.rate != 0))
                         throw std::invalid_argument("Material face fraction or flux data is invalid.");
@@ -253,7 +259,7 @@ LowMachPressureEquation::Closure LowMachPressureEquation::close(
 
                 if (face_owned)
                 {
-                    law.predictor = predictor.local_value(face);
+                    law.predictor = predictors(face, 0);
                     if (!std::isfinite(law.predictor))
                         throw std::invalid_argument("Nonfinite predictor volume flux.");
                     if (wall && law.predictor != wall_flux)
@@ -271,7 +277,7 @@ LowMachPressureEquation::Closure LowMachPressureEquation::close(
                     continue;
                 if (owner < 0 || neighbor < 0)
                     throw std::invalid_argument("Owned projection incidence lacks its adjacent halo cell.");
-                const double mean_density = 0.5 * rho.local_value(owner) + 0.5 * rho.local_value(neighbor);
+                const double mean_density = 0.5 * densities(owner, 0) + 0.5 * densities(neighbor, 0);
                 const auto response = low_mach_pressure_detail::pressure_response(mesh, face, owner, dt / mean_density);
                 law.carrier_mobility = response.normal;
                 law.gradient_mobility = response.tangent;
@@ -332,13 +338,14 @@ LowMachPressureEquation::Closure LowMachPressureEquation::close(
         collective_detail::collective_local_validation(mesh, "Predicted material flux packets",
             [&]
             {
+                auto values = material_predictor->owned_write_view();
                 for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
                 {
                     const auto& law = closed.faces[f];
                     const double flux = law.material_flux(law.predictor, closed.anchored);
                     if (!std::isfinite(flux))
                         throw std::invalid_argument("Predicted material flux overflow.");
-                    material_predictor->set_owned_value(static_cast<LO>(f), flux);
+                    values(material_predictor->owned_row(static_cast<LO>(f)), 0) = flux;
                 }
             });
         material_predictor->sync_ghosts();
@@ -348,9 +355,10 @@ LowMachPressureEquation::Closure LowMachPressureEquation::close(
     collective_detail::collective_local_validation(mesh, "Low-Mach pressure compatibility operands",
         [&]
         {
+            const auto values = continuity_predictor.local_read_view();
             for (size_t c = 0; c < target.size(); ++c)
             {
-                const double balance = FVM::cell_flux_balance(mesh, continuity_predictor, static_cast<LO>(c));
+                const double balance = FVM::cell_flux_balance(mesh, continuity_predictor, values, static_cast<LO>(c));
                 const double residual = target[c] - balance;
                 if (!std::isfinite(residual))
                     throw std::invalid_argument("Pressure row is not finitely representable and positive.");
@@ -411,21 +419,25 @@ LowMachPressureEquation::Candidate LowMachPressureEquation::recover_candidate(
     collective_detail::collective_local_validation(mesh, "Low-Mach corrected face flux",
         [&]
         {
+            const auto increments = correction.local_read_view();
+            const auto gradients = gradient.local_read_view();
+            const auto read_gradient = [&](LO cell)
+            { return Mesh::Vec3{gradients(cell, 0), gradients(cell, 1), gradients(cell, 2)}; };
+            auto values = candidate_flux.owned_write_view();
             for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
             {
                 const auto& law = closed.faces[f];
                 double flux = law.predictor;
                 if (law.carrier_mobility > 0)
                 {
-                    flux += law.carrier_mobility *
-                            (correction.local_value(law.owner) - correction.local_value(law.neighbor));
+                    flux += law.carrier_mobility * (increments(law.owner, 0) - increments(law.neighbor, 0));
                     if (closed.corrected)
-                        flux -= law.gradient_mobility.dot(
-                            (gradient.local_value(law.owner) + gradient.local_value(law.neighbor)) * .5);
+                        flux -=
+                            law.gradient_mobility.dot((read_gradient(law.owner) + read_gradient(law.neighbor)) * .5);
                 }
                 if (!std::isfinite(flux))
                     throw std::invalid_argument("Projected physical face flux is nonfinite.");
-                candidate_flux.set_owned_value(static_cast<LO>(f), flux);
+                values(candidate_flux.owned_row(static_cast<LO>(f)), 0) = flux;
             }
         });
     candidate_flux.sync_ghosts();
@@ -436,14 +448,15 @@ LowMachPressureEquation::Candidate LowMachPressureEquation::recover_candidate(
         collective_detail::collective_local_validation(mesh, "Corrected material flux packets",
             [&]
             {
+                const auto carrier = candidate_flux.local_read_view();
+                auto values = material_candidate->owned_write_view();
                 for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
                 {
                     const auto face = static_cast<LO>(f);
-                    const double flux =
-                        closed.faces[f].material_flux(candidate_flux.local_value(face), closed.anchored);
+                    const double flux = closed.faces[f].material_flux(carrier(face, 0), closed.anchored);
                     if (!std::isfinite(flux))
                         throw std::invalid_argument("Corrected material flux overflow.");
-                    material_candidate->set_owned_value(face, flux);
+                    values(material_candidate->owned_row(face), 0) = flux;
                 }
             });
         material_candidate->sync_ghosts();
@@ -461,11 +474,14 @@ LowMachPressureEquation::Candidate LowMachPressureEquation::recover_candidate(
     collective_detail::collective_local_validation(mesh, "Low-Mach pressure residuals",
         [&]
         {
+            const auto increments = correction.local_read_view();
+            const auto values = continuity_candidate.local_read_view();
             for (size_t c = 0; c < mesh.num_owned_cells(); ++c)
             {
                 const auto cell = static_cast<LO>(c);
-                const double increment = correction.local_value(cell);
-                const double physical = FVM::cell_flux_balance(mesh, continuity_candidate, cell) - closed.target[c];
+                const double increment = increments(cell, 0);
+                const double physical =
+                    FVM::cell_flux_balance(mesh, continuity_candidate, values, cell) - closed.target[c];
                 const double compatible =
                     closed.vented ? std::fma(residuals.vented_volume_rate_defect, closed.volume_weights[c], physical)
                                   : physical;
@@ -509,15 +525,18 @@ LowMachPressureEquation::Candidate LowMachPressureEquation::recover_candidate(
     collective_detail::collective_local_validation(mesh, "Low-Mach projected cell state",
         [&]
         {
+            const auto increments = correction.local_read_view();
+            const auto pressures = state.mechanical_pressure.local_read_view();
+            const auto velocities = state.velocity.local_read_view();
+            const auto gradients = gradient.local_read_view();
             result.mechanical_pressure.resize(mesh.num_owned_cells());
             result.velocity.resize(mesh.num_owned_cells());
             for (size_t c = 0; c < mesh.num_owned_cells(); ++c)
             {
-                const auto cell = static_cast<LO>(c);
-                result.mechanical_pressure[c] =
-                    state.mechanical_pressure.local_value(cell) + correction.local_value(cell);
-                result.velocity[c] = state.velocity.local_value(cell) -
-                                     gradient.local_value(cell) * closed.velocity_mobility[c];
+                result.mechanical_pressure[c] = pressures(c, 0) + increments(c, 0);
+                const Mesh::Vec3 velocity{velocities(c, 0), velocities(c, 1), velocities(c, 2)};
+                const Mesh::Vec3 grad{gradients(c, 0), gradients(c, 1), gradients(c, 2)};
+                result.velocity[c] = velocity - grad * closed.velocity_mobility[c];
                 if (!std::isfinite(result.mechanical_pressure[c]))
                     throw std::invalid_argument("Projected pressure is nonfinite.");
                 for (size_t axis = 0; axis < 3; ++axis)

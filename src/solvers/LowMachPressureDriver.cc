@@ -333,13 +333,14 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
             EquationValidation::require_mesh_match(mesh, state.corrected_carrier_flux, "LowMachPressureDriver");
             EquationValidation::require_mesh_match(mesh, state.mechanical_pressure, "LowMachPressureDriver");
             EquationValidation::require_mesh_match(mesh, state.velocity, "LowMachPressureDriver");
+            const auto pressures = state.mechanical_pressure.local_read_view();
+            const auto velocities = state.velocity.local_read_view();
             for (size_t c = 0; c < mesh.num_owned_cells(); ++c)
             {
-                const auto cell = static_cast<LO>(c);
-                if (!std::isfinite(state.mechanical_pressure.local_value(cell)))
+                if (!std::isfinite(pressures(c, 0)))
                     throw std::invalid_argument("Nonfinite mechanical pressure.");
                 for (size_t axis = 0; axis < 3; ++axis)
-                    if (!std::isfinite(state.velocity.local_value(cell).component(axis)))
+                    if (!std::isfinite(velocities(c, axis)))
                         throw std::invalid_argument("Nonfinite projection velocity.");
             }
         });
@@ -507,10 +508,15 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
     Equation::FaceField candidate_flux(d->mesh, 0.0, "candidate_low_mach_flux");
     const auto candidate = equation.recover_candidate(closed, d->correction, state, {candidate_flux, d->gradient});
     static_cast<Equation::PhysicalResiduals&>(result) = candidate.residuals;
-    for (size_t c = 0; c < nc; ++c)
     {
-        state.mechanical_pressure.set_owned_value(static_cast<LO>(c), candidate.mechanical_pressure[c]);
-        state.velocity.set_owned_value(static_cast<LO>(c), candidate.velocity[c]);
+        auto pressures = state.mechanical_pressure.owned_write_view();
+        auto velocities = state.velocity.owned_write_view();
+        for (size_t c = 0; c < nc; ++c)
+        {
+            pressures(c, 0) = candidate.mechanical_pressure[c];
+            for (size_t axis = 0; axis < 3; ++axis)
+                velocities(c, axis) = candidate.velocity[c].component(axis);
+        }
     }
     state.mechanical_pressure.sync_ghosts();
     state.velocity.sync_ghosts();
