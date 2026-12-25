@@ -100,9 +100,15 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance_with_b
             EquationValidation::require_mesh_match(*d_mesh, velocity, "VariableDensityMomentumDriver");
             BelosLinearSolver<Pack>::validate_options(linear);
         });
-    collective_detail::require_uniform_linear_options(*d_mesh, linear, "Momentum");
-    collective_detail::require_uniform_batch_options(
-        *d_mesh, linear, "Momentum linear batch width", "Momentum multi-RHS policy");
+    const auto controls = collective_detail::linear_controls(
+        linear, linear.absolute_tolerance, linear.max_batch_width, linear.multi_rhs_policy);
+    if (!collective_detail::uniform_controls(*d_mesh->owned_cell_map()->getComm(), controls))
+    {
+        // Preserve the option-specific diagnostics before any force callback or solve.
+        collective_detail::require_uniform_linear_options(*d_mesh, linear, "Momentum");
+        collective_detail::require_uniform_batch_options(
+            *d_mesh, linear, "Momentum linear batch width", "Momentum multi-RHS policy");
+    }
     equation.prepare_step(input, d_scratch);
     d_geometry.refresh();
     d_candidate.owned_data().update(scalar_type{1}, input.old_velocity.owned_data(), scalar_type{});

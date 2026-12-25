@@ -351,8 +351,8 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
         });
     const auto map = mesh.owned_cell_map();
     const auto& comm = *map->getComm();
-    // Check all controls in one pair of reductions. On disagreement keep the
-    // field-specific diagnostics and require batch controls only for a bordered solve.
+    // On disagreement preserve field-specific diagnostics. The bordered path
+    // checks batch controls below. Belos checks them even for a single column.
     const auto controls = collective_detail::linear_controls(
         options, options.absolute_tolerance, options.max_batch_width, options.multi_rhs_policy);
     const bool uniform = collective_detail::uniform_controls(comm, controls);
