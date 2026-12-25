@@ -36,26 +36,34 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_predictor(
     collective_detail::collective_local_validation(mesh, "Low-Mach Rhie-Chow face predictor",
         [&]
         {
+            const auto rates = d->trial_flux.local_read_view();
+            const auto densities = d->rho.local_read_view();
+            const auto velocities = d->u.local_read_view();
+            const auto gradients = d->pressure_gradient.local_read_view();
+            const auto pressures = d->mechanical_pressure.local_read_view();
+            auto predicted = predictor.owned_write_view();
+            const auto read_vector = [](const auto& values, LO cell)
+            { return Vector{values(cell, 0), values(cell, 1), values(cell, 2)}; };
             previous_flux.resize(mesh.num_owned_faces());
             for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
             {
                 const LO face = static_cast<LO>(f);
-                previous_flux[f] = d->trial_flux.local_value(face);
+                previous_flux[f] = rates(f, 0);
                 if (mesh.is_geometry_exterior_face(face))
                 {
-                    predictor.set_owned_value(face, ale ? ale->face_mesh_fluxes()[f] : 0.);
+                    predicted(predictor.owned_row(face), 0) = ale ? ale->face_mesh_fluxes()[f] : 0.;
                     continue;
                 }
                 const LO owner = mesh.owner_cell(face), neighbor = mesh.neighbor_cell(face);
-                const double owner_density = d->rho.local_value(owner);
-                const double neighbor_density = d->rho.local_value(neighbor);
-                auto velocity = (d->u.local_value(owner) + d->u.local_value(neighbor)) * 0.5;
-                velocity = velocity + (d->pressure_gradient.local_value(owner) / owner_density +
-                                          d->pressure_gradient.local_value(neighbor) / neighbor_density) *
-                                          (0.5 * dt);
+                const double owner_density = densities(owner, 0);
+                const double neighbor_density = densities(neighbor, 0);
+                const auto owner_gradient = read_vector(gradients, owner);
+                const auto neighbor_gradient = read_vector(gradients, neighbor);
+                auto velocity = (read_vector(velocities, owner) + read_vector(velocities, neighbor)) * 0.5;
+                velocity =
+                    velocity + (owner_gradient / owner_density + neighbor_gradient / neighbor_density) * (0.5 * dt);
                 const double mean_density = .5 * owner_density + .5 * neighbor_density;
-                double pressure_difference =
-                    d->mechanical_pressure.local_value(neighbor) - d->mechanical_pressure.local_value(owner);
+                double pressure_difference = pressures(neighbor, 0) - pressures(owner, 0);
                 if (history.rounded_hydrostatic_rest)
                     pressure_difference = 0.;
                 else if (balanced_forcing)
@@ -66,12 +74,11 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_predictor(
                 if (d->composite_skew)
                 {
                     // In the balanced form both cell gradients already have rho*g removed.
-                    const auto gradient =
-                        (d->pressure_gradient.local_value(owner) + d->pressure_gradient.local_value(neighbor)) * .5;
+                    const auto gradient = (owner_gradient + neighbor_gradient) * .5;
                     flux -= response.tangent.dot(gradient);
                 }
                 check(std::isfinite(flux), "Low-Mach Rhie-Chow predictor flux is nonfinite.");
-                predictor.set_owned_value(face, flux);
+                predicted(predictor.owned_row(face), 0) = flux;
             }
         });
     predictor.sync_ghosts();
@@ -82,16 +89,17 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::capture_predictor(std
     collective_detail::collective_local_validation(mesh, "Carrier predictor pressure impulse",
         [&]
         {
+            const auto velocities = d->u.local_read_view();
+            const auto gradients = d->pressure_gradient.local_read_view();
             predicted_velocity.resize(nc);
             for (size_t c = 0; c < nc; ++c)
             {
                 const LO cell = static_cast<LO>(c);
-                predicted_velocity[c] = d->u.local_value(cell);
+                predicted_velocity[c] = {velocities(c, 0), velocities(c, 1), velocities(c, 2)};
                 const double volume = trial_volume(cell);
                 for (size_t axis = 0; axis < pressure_debit.size(); ++axis)
                 {
-                    add_product(
-                        pressure_debit[axis], d->pressure_gradient.local_value(cell).component(axis), dt * volume);
+                    add_product(pressure_debit[axis], gradients(c, axis), dt * volume);
                     if (balanced_forcing)
                         pressure_debit[axis] += sources[c].impulse_parts.value().body.component(axis);
                 }
@@ -152,11 +160,15 @@ double LowMachMixtureSolver::Implementation::LowMachPreview::update_projected_st
     collective_detail::collective_local_validation(mesh, "Projected carrier velocity and pressure impulse",
         [&]
         {
+            const auto velocities = d->u.local_read_view();
+            const auto pressures = d->mechanical_pressure.local_read_view();
+            const auto densities = d->rho.local_read_view();
+            const auto rates = d->trial_flux.local_read_view();
             for (size_t c = 0; c < nc; ++c)
             {
                 const LO cell = static_cast<LO>(c);
-                trial.cells[c].velocity = d->u.local_value(cell);
-                trial.cells[c].mechanical_pressure = d->mechanical_pressure.local_value(cell);
+                trial.cells[c].velocity = {velocities(c, 0), velocities(c, 1), velocities(c, 2)};
+                trial.cells[c].mechanical_pressure = pressures(c, 0);
                 if (vented)
                 {
                     // This is the pressure the next transport pass would use.
@@ -172,14 +184,14 @@ double LowMachMixtureSolver::Implementation::LowMachPreview::update_projected_st
                         outside |= p < bounds.minimum_pressure || p > bounds.maximum_pressure;
                     }
                 }
+                const auto change = predicted_velocity[c] - trial.cells[c].velocity;
+                const double mass = densities(c, 0) * trial_volume(cell);
                 for (size_t axis = 0; axis < pressure_debit.size(); ++axis)
-                    add_product(pressure_debit[axis], (predicted_velocity[c] - d->u.local_value(cell)).component(axis),
-                        d->rho.local_value(cell) * trial_volume(cell));
+                    add_product(pressure_debit[axis], change.component(axis), mass);
                 smallest_volume = std::min(smallest_volume, mesh.cell_volume(cell));
             }
             for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
-                flux_change =
-                    std::max(flux_change, std::abs(d->trial_flux.local_value(static_cast<LO>(f)) - previous_flux[f]));
+                flux_change = std::max(flux_change, std::abs(rates(f, 0) - previous_flux[f]));
         });
     double global_smallest_volume = 0;
     Teuchos::reduceAll(
