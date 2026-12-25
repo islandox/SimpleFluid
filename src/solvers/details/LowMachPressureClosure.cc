@@ -11,9 +11,11 @@
 #include "solvers/details/LowMachVentedSurface.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <exception>
 #include <numeric>
+#include <optional>
 #include <span>
 #include <vector>
 
@@ -36,16 +38,20 @@ double LowMachMixtureSolver::Implementation::PressureClosure::constrain_pressure
                 conditioned_temperature_resolution.clear();
             else if (conditioned_temperature_resolution.empty() && nc != 0)
                 conditioned_temperature_resolution.assign(nc, std::vector<double>(np));
+            const auto mechanical = flow.mechanical_pressure.local_read_view();
+            // The family mask is common to all cells. Overwrite every
+            // selected bound before passing the row to the thermal law.
+            std::vector<std::optional<ThermodynamicBounds>> frozen_bounds;
+            if (thermal_batch && sectional_thermal && nc != 0)
+                frozen_bounds.resize(np);
             for (size_t c = 0; c < nc; ++c)
             {
                 local_domain_volume += mesh.cell_volume(static_cast<LO>(c));
-                trial.cells[c].mechanical_pressure = flow.mechanical_pressure.local_value(static_cast<LO>(c));
+                trial.cells[c].mechanical_pressure = mechanical(c, 0);
                 if (thermal_batch)
                 {
-                    std::vector<std::optional<ThermodynamicBounds>> frozen_bounds;
                     if (sectional_thermal)
                     {
-                        frozen_bounds.resize(np);
                         for (std::size_t a = 0; a < np; ++a)
                             if (flow.options.eqmom_families[a])
                                 frozen_bounds[a] = eqmom_native_detail::pressure_temperature_bounds(
@@ -77,8 +83,11 @@ double LowMachMixtureSolver::Implementation::PressureClosure::constrain_pressure
                 }
             }
         });
-    Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 1, &local_lower, &lower);
-    Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MIN, 1, &local_upper, &upper);
+    const std::array local{local_lower, -local_upper};
+    std::array<double, 2> interval;
+    Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 2, local.data(), interval.data());
+    lower = interval[0];
+    upper = -interval[1];
     check(std::isfinite(lower) && std::isfinite(upper) && lower <= upper,
         "Low-Mach phases have no common supplied pressure interval.");
 
@@ -263,7 +272,6 @@ void LowMachMixtureSolver::Implementation::PressureClosure::solve(double pressur
     double last_feasible_pressure = p0;
     bool have_feasible_pressure = false;
     bool saw_positive = false, saw_negative = false;
-    const double domain_volume = flow.sum(local_domain_volume);
     for (int pressure_iteration = 0;; ++pressure_iteration)
     {
         double local_volume = 0, local_derivative = 0;
@@ -324,7 +332,12 @@ void LowMachMixtureSolver::Implementation::PressureClosure::solve(double pressur
         }
         last_feasible_pressure = p0;
         have_feasible_pressure = true;
-        const double total_volume = flow.sum(local_volume);
+        // Reduce only complete caloric sweeps. Backtracking and discovery
+        // above cannot consume a partial volume or pressure derivative.
+        const std::array local{local_domain_volume, local_volume, local_derivative};
+        std::array<double, 3> global;
+        Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, 3, local.data(), global.data());
+        const auto [domain_volume, total_volume, derivative] = global;
         const double residual = total_volume - domain_volume;
         if (vented)
         {
@@ -338,7 +351,6 @@ void LowMachMixtureSolver::Implementation::PressureClosure::solve(double pressur
             break;
         check(pressure_iteration < flow.options.maximum_pressure_iterations,
             "Uniform low-Mach pressure closure did not converge.");
-        const double derivative = flow.sum(local_derivative);
         check(std::isfinite(derivative) && derivative < 0, "Low-Mach mixture has unstable pressure susceptibility.");
         if (residual > 0)
         {
