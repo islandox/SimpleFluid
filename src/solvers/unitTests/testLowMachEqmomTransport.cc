@@ -619,6 +619,55 @@ TEST(LowMachEqmomTransportTest, V3TransportsTargetedBirthAndExplicitReductionWit
     }
 }
 
+TEST(LowMachEqmomTransportTest, KineticHaloGrowsWhenTwoSegmentsMeetAcrossOwners)
+{
+    Problem problem(cartesian({0., 1., 2., 3.}), {beta(.5, 1.), tail(1.)});
+    check_ownership(*problem.mesh, 3, 3);
+    problem.fields.native_pressure_receipts = true;
+    for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+    {
+        const auto x = problem.mesh->cell_centroid(static_cast<LO>(c)).x;
+        auto moments = problem.blank();
+        if (x < 2.)
+            problem.atom(moments, x < 1. ? 0 : 1, .5, 0.);
+        problem.set(c, moments);
+    }
+    for (const LO face : problem.carrier.owned_face_ids())
+        for (double cut : {1., 2.})
+            problem.flux_between(face, .5, [cut](const Vector& p) { return p.x < cut; });
+
+    // Each Euler stage sends half the upstream stock. The middle donor
+    // carries both lower-endpoint atoms in the second stage.
+    EqmomKineticOptions options;
+    options.cfl = .5;
+    const auto result = problem.advance(Method::Kinetic, 2., options);
+    EXPECT_EQ(result.substep_durations_s, (std::vector<double>{1., 1.}));
+    check_conservation(problem, result);
+    constexpr std::array first{.125, .25, .125}, second{0., .125, .375};
+    for (std::size_t c = 0; c < result.state.cells.size(); ++c)
+    {
+        const auto i = static_cast<std::size_t>(problem.mesh->cell_centroid(static_cast<LO>(c)).x);
+        const auto& cell = result.state.cells[c];
+        const auto& schema = *result.state.schema;
+        const auto moments = eqmom_unpack_moments(schema, cell.number, cell.species_moles, cell.shape);
+        EXPECT_EQ(moments.segment(schema, 0).front(), first.at(i));
+        EXPECT_EQ(moments.segment(schema, 1).front(), second.at(i));
+        EXPECT_EQ(cell.species_moles.at(0), .5 * first.at(i) + second.at(i));
+    }
+    for (const LO face : problem.carrier.owned_face_ids())
+        if (problem.mesh->is_interior_face(face))
+        {
+            const auto& receipt = result.owned_faces.at(problem.carrier.owned_row(face));
+            const bool forward = problem.carrier.owned_value(face) > 0.;
+            const double mass = problem.mesh->face_centroid(face).x < 1.5 ? .1875 : .4375;
+            EXPECT_EQ(receipt.forward.mass_kg, forward ? mass : 0.);
+            EXPECT_EQ(receipt.backward.mass_kg, forward ? 0. : mass);
+            const double theta = mass * reference_temperature / pressure / .5;
+            EXPECT_NEAR(receipt.integrated_theta, theta, 128 * epsilon * theta);
+            EXPECT_EQ(receipt.integrated_slip_volume_m3, 0.);
+        }
+}
+
 TEST(LowMachEqmomTransportTest, ClosedMinimumDiracCrossesIntoAnEmptyCell)
 {
     constexpr double minimum_mass = .5, initial_count = .5, rate = .25, dt = .5;

@@ -90,6 +90,12 @@ performs the following steps.
    - Frozen pressure-projection coefficients (`theta`, `slip_volume_flux`, `pressure_rounding_flux`, and `material_volume_flux`) feed directly into `LowMachPressureEquation` (`Material` / `MaterialALE` for `NativeImplicit`; `KineticMaterial` / `AnchoredMaterialALE` for `KineticEuler` and `RealizableLinearSSPRK2`).
    - Transported species moles, count, internal energy, `advected_material_volume_m3`, and compact shape populate `TransportSnapshot` for the source stage!
 
+The kinetic trace and normal-speed exchanges use the largest active
+quadrature count seen on any rank so far in the interval. This width
+can grow when incoming populations mix. Each donor still carries its
+own active count. Empty ranks participate and the full schema remains
+the upper bound. The directional packet and restart layouts are fixed.
+
 ## 4. Constructive Sources and Capillary Thermal Replay
 
 An ordered interphase heat stage can exchange energy with a frozen

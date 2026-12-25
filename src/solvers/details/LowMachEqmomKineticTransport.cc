@@ -761,7 +761,9 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
             });
         int global_capacity = 0;
         Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &local_capacity, &global_capacity);
-        const size_t capacity = layout->max_quadrature_points;
+        // All ranks use the same stride. Retain the largest width seen during
+        // this interval so that changes of support never shrink and regrow the buffers.
+        const size_t capacity = std::max(halo_capacity, static_cast<size_t>(global_capacity));
         if (global_capacity == 0)
         {
             collective_detail::collective_local_validation(
