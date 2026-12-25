@@ -129,6 +129,7 @@ private:
         double local_caloric_transport = 0, local_energy_transport = 0;
         std::vector<std::vector<double>> adv_volumes;
         std::vector<std::unique_ptr<ScalarField>> transported_species;
+        std::vector<std::vector<double>> donor_mass_density; // Only unbound phases, in overlap cell order.
         std::vector<Implementation::CarrierSpeciesSlot> species_slots;
         std::vector<std::unique_ptr<FaceField>> material_face_fraction;
         std::vector<std::vector<double>> small_fraction_volume_flux;
@@ -206,7 +207,6 @@ private:
     void rollback();
 
     void transport_material(CorrectorState& current);
-    double species_donor_concentration(const CorrectorState& current, size_t a, size_t s, LO donor) const;
     void transport_explicit_families(CorrectorState& current);
     void prepare_phase_fluxes(CorrectorState& current);
     void transport_population_number(CorrectorState& current, size_t a);

@@ -158,10 +158,10 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::add_phase_momentum(co
     const double phi = receipt.relative_phase_volume_flux[a];
     const LO donor = phi >= 0 ? owner : neighbor;
     const auto donor_drift = FVM::detail::vector_view_value<Pack>(drift, donor);
-    const auto& species = d->eos[a]->catalog().species();
     NativeSum phase_mass;
     if (packet)
     {
+        const auto& species = d->eos[a]->catalog().species();
         for (size_t s = 0; s < ns; ++s)
             phase_mass += packet->species_molar_flux[s] * species[s].molarMass;
         packet->derived_mass_flux = phase_mass.value();
@@ -174,10 +174,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::add_phase_momentum(co
     }
     else if (phi != 0)
     {
-        NativeSum mass_density;
-        for (size_t s = 0; s < ns; ++s)
-            mass_density += species_donor_concentration(current, a, s, donor) * species[s].molarMass;
-        phase_mass += (phi * duration) * mass_density.value();
+        phase_mass += (phi * duration) * current.donor_mass_density[a].at(donor);
     }
 
     // Sum signed mass independently of the two published directional rates.

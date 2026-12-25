@@ -13,6 +13,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <optional>
 #include <stdexcept>
@@ -389,6 +390,61 @@ TEST(LowMachMultiRhsTransportTest, RejectsCarrierIdentitiesThatCollideAfterDefau
     EXPECT_NO_THROW((Flow(f.mesh, {f.liquid, f.gas}, distinct_defaults)));
 }
 
+void expect_transported_mass_rates(const SP<Flow::Mesh>& mesh, const Flow::Trial& trial)
+{
+    // Reconstruct the pre-source density from the two independent species
+    // inventories on the end-of-step control volumes, including ALE motion.
+    const auto& snapshot = trial.transport_snapshot();
+    const auto packets = trial.owned_phase_transport();
+    int invalid = snapshot.cells.size() != mesh->num_owned_cells() ||
+                  snapshot.new_control_volumes.size() != mesh->num_owned_cells() ||
+                  packets.size() != mesh->num_owned_faces();
+    for (const auto& cell : snapshot.cells)
+    {
+        invalid |= cell.phases.size() != 3;
+        for (const auto& phase : cell.phases)
+            invalid |= phase.moles.size() != 2;
+    }
+    for (const auto& packet : packets)
+        invalid |= packet.relative_phase_volume_flux.size() != 3;
+    int global_invalid = 0;
+    Teuchos::reduceAll(*mesh->owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 1, &invalid, &global_invalid);
+    ASSERT_EQ(global_invalid, 0);
+    std::vector<double> forward(packets.size()), backward(packets.size());
+    Flow::Traits::scalar_cell_type density(mesh, 0., "transported_phase_mass_density");
+    for (size_t a = 0; a < 3; ++a)
+    {
+        for (size_t c = 0; c < snapshot.cells.size(); ++c)
+        {
+            const auto& n = snapshot.cells[c].phases[a].moles;
+            density.set_owned_value(static_cast<LO>(c), (.02 * n[0] + .04 * n[1]) / snapshot.new_control_volumes[c]);
+        }
+        density.sync_ghosts();
+        for (size_t f = 0; f < packets.size(); ++f)
+        {
+            const auto face = static_cast<LO>(f);
+            if (mesh->is_geometry_exterior_face(face))
+                continue;
+            const auto owner = mesh->owner_cell(face);
+            const double rate = packets[f].relative_phase_volume_flux[a];
+            const auto donor = rate >= 0 ? owner : mesh->opposite_or_periodic_neighbor_cell(face, owner);
+            (rate >= 0 ? forward[f] : backward[f]) += std::abs(rate) * density.local_value(donor);
+        }
+    }
+    int opposing = 0;
+    for (size_t f = 0; f < packets.size(); ++f)
+    {
+        const double relative = 64. * std::numeric_limits<double>::epsilon();
+        EXPECT_NEAR(packets[f].forward_mass_flux, forward[f], relative * forward[f]);
+        EXPECT_NEAR(packets[f].backward_mass_flux, backward[f], relative * backward[f]);
+        EXPECT_NEAR(packets[f].momentum_mass_flux, forward[f] - backward[f], relative * (forward[f] + backward[f]));
+        opposing += forward[f] > 0. && backward[f] > 0.;
+    }
+    int total = 0;
+    Teuchos::reduceAll(*mesh->owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, 1, &opposing, &total);
+    EXPECT_GT(total, 0);
+}
+
 TEST(LowMachMultiRhsTransportTest, ScalarVsMultiRhsExactParityFixedAndALE)
 {
     for (const double shift : {0.0, 1.0e6})
@@ -415,6 +471,8 @@ TEST(LowMachMultiRhsTransportTest, ScalarVsMultiRhsExactParityFixedAndALE)
         const auto scalar_fixed = scalar_solver.preview(0.05, sources);
         const auto multi_fixed = multi_solver.preview(0.05, sources);
         expect_state_and_snapshot_near(scalar_fixed, multi_fixed, 1e-10);
+        expect_transported_mass_rates(f.mesh, scalar_fixed);
+        expect_transported_mass_rates(f.mesh, multi_fixed);
         EXPECT_EQ(multi_fixed.diagnostics().transport_multi_rhs.operator_groups, 3U);
 
         // Moving planar ALE comparison.
@@ -429,6 +487,8 @@ TEST(LowMachMultiRhsTransportTest, ScalarVsMultiRhsExactParityFixedAndALE)
         const auto scalar_ale = ale_scalar.preview_ale(0.05, motion_s, 1.02, sources);
         const auto multi_ale = ale_multi.preview_ale(0.05, motion_m, 1.02, sources);
         expect_state_and_snapshot_near(scalar_ale, multi_ale, 1e-10);
+        expect_transported_mass_rates(mesh_s, scalar_ale);
+        expect_transported_mass_rates(mesh_m, multi_ale);
         EXPECT_EQ(multi_ale.diagnostics().transport_multi_rhs.operator_groups, 3U);
     }
 }

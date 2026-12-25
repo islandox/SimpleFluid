@@ -369,8 +369,11 @@ Transport is performed componentwise to ensure mass and inventory conservation.
 For an ordinary upwind material-volume flux, all outgoing faces of a
 donor use the same transported species concentrations and the same
 pressure and temperature guess. Each rank evaluates that donor's EOS
-on first use within the phase sweep. The cached densities expire before
-the next sweep. Each face still computes its own signed flux, including
+on first use within the phase sweep. The EOS density expires with the
+sweep. For unbound phases, the transported mass density remains available
+to the same corrector's momentum assembly. It uses the pre-source species
+even if the source callback subsequently changes the inventory.
+Each face still computes its own signed flux, including
 the direct product when the material fraction is too small to resolve.
 Capillary transport retains its separate volume recovery.
 

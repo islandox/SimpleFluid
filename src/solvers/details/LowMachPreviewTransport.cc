@@ -12,6 +12,7 @@
 #include "solvers/details/LowMachVentedSurface.hh"
 #include "utils/DEBUG_MACROS.h"
 #include "utils/details/Binary64Arithmetic.hh"
+#include <Teuchos_ArrayRCP.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
@@ -34,7 +35,7 @@ using low_mach_detail::phase_mass;
 LowMachMixtureSolver::Implementation::LowMachPreview::CorrectorState::CorrectorState(
     const LowMachPreview& preview, int iteration)
     : iteration(iteration), adv_volumes(preview.nc, std::vector<double>(preview.np)),
-      transported_species(preview.use_multi_rhs_transport ? 0 : preview.np * preview.ns),
+      transported_species(preview.use_multi_rhs_transport ? 0 : preview.ns), donor_mass_density(preview.np),
       material_face_fraction(preview.np), small_fraction_volume_flux(preview.np), drift(preview.np),
       phase_flux(preview.np), qbmm_face_flux(preview.np), before(preview.nc)
 {
@@ -83,19 +84,6 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::transport_material(Co
         }
         recover_material_volume(current, a, qbmm_bound);
     }
-}
-
-double LowMachMixtureSolver::Implementation::LowMachPreview::species_donor_concentration(
-    const CorrectorState& current, size_t a, size_t s, LO donor) const
-{
-    if (d->is_qbmm_bound(a))
-        return d->qbmm_block_workspaces[a].conc_overlap->getData(s)[donor];
-    if (use_multi_rhs_transport)
-    {
-        const auto& slot = current.species_slots[a * ns + s];
-        return d->transport_workspaces[slot.group_index].conc_overlap->getData(slot.column_index)[donor];
-    }
-    return current.transported_species[a * ns + s]->local_value(donor);
 }
 
 void LowMachMixtureSolver::Implementation::LowMachPreview::transport_explicit_families(CorrectorState& current)
@@ -294,7 +282,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::transport_species_ene
             field->set_owned_value(
                 static_cast<LO>(c), trial.cells[c].phases[a].moles[s] / mesh.cell_volume(static_cast<LO>(c)));
         field->sync_ghosts();
-        current.transported_species[a * ns + s] = std::move(field);
+        current.transported_species[s] = std::move(field);
     }
     for (size_t c = 0; c < nc; ++c)
         current.before[c] = accepted.cells[c].phases[a].internal_energy;
@@ -398,6 +386,10 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_material_volu
         phase_pressure->sync_ghosts();
 
     assemble_material_flux(current, a, qbmm_bound, capillary_family, phase_trace, phase_pressure, material_volume_flux);
+    // Momentum now needs only the frozen mass density for each unbound donor.
+    if (!qbmm_bound && !use_multi_rhs_transport)
+        for (auto& field : current.transported_species)
+            field.reset();
     current.material_face_fraction[a]->sync_ghosts();
     material_volume_flux.sync_ghosts();
     collective_detail::collective_local_validation(mesh, "Phase transport stock/material-volume support",
@@ -426,6 +418,8 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::assemble_material_flu
     collective_detail::collective_local_validation(mesh, "Canonical phase material-volume packets",
         [&]
         {
+            if (mesh.num_owned_faces() == 0)
+                return;
             const auto trace = phase_trace.local_read_view();
             const auto pressures = phase_pressure ? std::optional{phase_pressure->local_read_view()} : std::nullopt;
             const auto phase_rates = current.phase_flux[a]->local_read_view();
@@ -436,24 +430,42 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::assemble_material_flu
             const auto& species = d->eos[a]->catalog().species();
             // During one phase sweep every outgoing face of a donor uses
             // the same synchronized composition, temperature and pressure.
-            struct Donor
+            std::vector<Teuchos::ArrayRCP<const double>> concentrations;
+            if (!capillary_family)
             {
-                double mass_density = 0.;
-                double density = 0.; // Empty stock only. An evaluated EOS density must be positive.
-            };
-            std::vector<std::optional<Donor>> donors(capillary_family ? 0 : mesh.num_local_cells());
+                concentrations.reserve(ns);
+                for (size_t s = 0; s < ns; ++s)
+                {
+                    if (qbmm_bound)
+                        concentrations.push_back(d->qbmm_block_workspaces[a].conc_overlap->getData(s));
+                    else if (use_multi_rhs_transport)
+                    {
+                        const auto& slot = current.species_slots[a * ns + s];
+                        concentrations.push_back(
+                            d->transport_workspaces[slot.group_index].conc_overlap->getData(slot.column_index));
+                    }
+                    else
+                        concentrations.push_back(current.transported_species[s]->overlap_data().getData(0));
+                }
+            }
+            std::vector<std::optional<double>> densities(capillary_family ? 0 : mesh.num_local_cells());
+            // Bound families deliver their own mass packets to momentum.
+            std::vector<double> qbmm_mass_density;
+            auto& transported = qbmm_bound ? qbmm_mass_density : current.donor_mass_density[a];
+            transported.resize(densities.size());
             const auto evaluate = [&](LO donor)
             {
                 double amount = 0;
                 NativeSum transported_mass_density;
                 for (size_t s = 0; s < ns; ++s)
                 {
-                    x[s] = species_donor_concentration(current, a, s, donor);
+                    x[s] = concentrations[s][donor];
                     amount += x[s];
                     transported_mass_density += x[s] * species[s].molarMass;
                 }
+                transported[donor] = transported_mass_density.value();
                 if (amount == 0)
-                    return Donor{};
+                    return 0.; // An evaluated EOS density must be positive.
                 if (!std::isfinite(amount))
                 {
                     const double scale = *std::max_element(x.begin(), x.end());
@@ -464,7 +476,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::assemble_material_flu
                 for (double& value : x)
                     value /= amount;
                 const auto point = d->eos[a]->evaluate(trace(donor, 0), (*pressures)(donor, 0), x);
-                return Donor{transported_mass_density.value(), point.density};
+                return point.density;
             };
             for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
             {
@@ -488,10 +500,10 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::assemble_material_flu
                 }
                 else
                 {
-                    auto& cached = donors.at(donor);
+                    auto& cached = densities.at(donor);
                     if (!cached)
                         cached = evaluate(donor);
-                    const auto [mass_density, density] = *cached;
+                    const double mass_density = transported[donor], density = *cached;
                     if (density == 0.)
                         continue;
                     fraction = mass_density / density;
