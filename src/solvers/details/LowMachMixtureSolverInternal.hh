@@ -210,8 +210,6 @@ struct SIMPLEFLUID_SOLVERS_LOCAL LowMachMixtureSolver::Implementation
     low_mach_detail::ScalarField rho, old_rho, mu, mechanical_pressure, old_scalar, scalar, unit, zero, published_rho;
     low_mach_detail::VectorField u, old_u, pressure_gradient, published_u;
     low_mach_detail::FaceField flux, trial_flux, mass_flux;
-    FVM::TransportGeometryCache<Mesh> geometry;
-    FVM::CellGradientCache<Pack, Mesh> gradient_cache;
     BelosLinearSolver<Pack> transport_solver;
     std::vector<transport_consistency_detail::BatchedWorkspace> transport_workspaces;
     std::vector<transport_consistency_detail::BatchedWorkspace> qbmm_block_workspaces;

@@ -722,7 +722,6 @@ TEST_F(LowMachViscousWallALE, LateViscosityFailureRollsBack)
     flow.commit_ale(flow.preview_ale(dt, motion, first_target), motion);
     epoch = mesh->geometry_epoch();
     fail = true;
-    observed_staged = false;
     const auto before = flow.state();
     EXPECT_GT(momentum(*mesh, before).norm(), 0.);
     std::vector<double> flux;
@@ -730,17 +729,24 @@ TEST_F(LowMachViscousWallALE, LateViscosityFailureRollsBack)
         flux.push_back(flow.volume_flux().owned_value(face));
     const auto swept = motion.face_mesh_fluxes();
     const std::vector<double> before_swept(swept.begin(), swept.end());
-    EXPECT_THROW((void) flow.preview_ale(dt, motion, retry_target), std::exception);
-    EXPECT_GT(reduce(*mesh, observed_staged), 0.);
-    EXPECT_EQ(mesh->geometry_epoch(), epoch);
-    EXPECT_FALSE(motion.has_active_trial());
-    EXPECT_EQ(motion.snapshot().surface_elevation(), first_target);
-    EXPECT_TRUE(std::ranges::equal(motion.face_mesh_fluxes(), before_swept));
-    check_equal(flow.state(), before);
-    for (const auto face : flow.volume_flux().owned_face_ids())
-        EXPECT_EQ(flow.volume_flux().owned_value(face), flux[flow.volume_flux().owned_row(face)]);
-    for (size_t c = 0; c < before.cells.size(); ++c)
-        EXPECT_EQ(flow.velocity().owned_value(static_cast<LO>(c)), before.cells[c].velocity);
+    // The second failed preview reaches the same trial epoch with
+    // different metrics from the successful retry.
+    for (double target : {retry_target, 1.0004})
+    {
+        SCOPED_TRACE(target);
+        observed_staged = false;
+        EXPECT_THROW((void) flow.preview_ale(dt, motion, target), std::exception);
+        EXPECT_GT(reduce(*mesh, observed_staged), 0.);
+        EXPECT_EQ(mesh->geometry_epoch(), epoch);
+        EXPECT_FALSE(motion.has_active_trial());
+        EXPECT_EQ(motion.snapshot().surface_elevation(), first_target);
+        EXPECT_TRUE(std::ranges::equal(motion.face_mesh_fluxes(), before_swept));
+        check_equal(flow.state(), before);
+        for (const auto face : flow.volume_flux().owned_face_ids())
+            EXPECT_EQ(flow.volume_flux().owned_value(face), flux[flow.volume_flux().owned_row(face)]);
+        for (size_t c = 0; c < before.cells.size(); ++c)
+            EXPECT_EQ(flow.velocity().owned_value(static_cast<LO>(c)), before.cells[c].velocity);
+    }
 
     fail = false;
     const auto retry = flow.preview_ale(dt, motion, retry_target);

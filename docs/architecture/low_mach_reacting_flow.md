@@ -29,6 +29,14 @@ relaxation decisions. `CorrectorState` keeps the current transport fields
 and face packets. `MomentumState` is created once the uniform pressure
 solve has succeeded.
 
+The momentum driver owns the transport geometry used by both scalar
+and grouped carrier assembly. The pressure equation owns the gradient
+stencil used for pressure recovery, the predictor and viscous traction.
+Each operation borrows the current cache on the same mesh. A geometry
+change or rollback refreshes the momentum geometry and reconstructs
+the pressure equation before the next solve. A trial retains no cache
+reference.
+
 | Phase | Implementation and ownership |
 |---|---|
 | Transport | [Material transport](../../src/solvers/details/LowMachPreviewTransport.cc) constructs slip fluxes, transports phase inventories and captures the pre-source receipts. [Carrier transport](../../src/solvers/details/LowMachCarrierTransport.cc) owns grouping, solves and inventory recovery. |

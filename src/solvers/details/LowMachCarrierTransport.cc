@@ -79,7 +79,7 @@ FVM::TransportSystem<Solver::Pack> LowMachMixtureSolver::Implementation::assembl
         typename Factory::WeightedScalarOptions{.discretization = {.time = FVM::ScalarTimeScheme::BackwardEuler,
                                                     .convection = FVM::ScalarConvectionScheme::Upwind},
             .correction = {FVM::NonOrthogonalTreatment::Implicit, nullptr}},
-        typename Factory::WeightedScalarContext{.geometry_cache = &geometry, .ale = ale});
+        typename Factory::WeightedScalarContext{.geometry_cache = &momentum_driver.d_geometry, .ale = ale});
 }
 
 std::vector<Solver::QbmmFaceFlux> LowMachMixtureSolver::Implementation::transport_qbmm(const State& previous,
@@ -482,7 +482,7 @@ LowMachMixtureSolver::Implementation::UnboundCarrierTransport::assemble_group(
         typename Factory::WeightedScalarOptions{.discretization = {.time = FVM::ScalarTimeScheme::BackwardEuler,
                                                     .convection = FVM::ScalarConvectionScheme::Upwind},
             .correction = {FVM::NonOrthogonalTreatment::Implicit, nullptr}},
-        typename Factory::MultiColumnWeightedContext{.geometry_cache = &solver.geometry, .ale = ale});
+        typename Factory::MultiColumnWeightedContext{.geometry_cache = &solver.momentum_driver.d_geometry, .ale = ale});
     multi_diag.matrix_assembly_seconds +=
         std::chrono::duration<double>(std::chrono::steady_clock::now() - asm_start).count();
     ++multi_diag.matrix_assemblies;

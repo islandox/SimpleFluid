@@ -10,6 +10,11 @@
 
 namespace SimpleFluid
 {
+namespace Reacting
+{
+class LowMachMixtureSolver;
+}
+
 template<TpetraTypePack Pack = DefaultTpetraTypes, SimpleFluid::MeshType MeshType = MeshHandle<Pack>>
 class SIMPLEFLUID_SOLVERS_EXPORT VariableDensityMomentumDriver
 {
@@ -33,6 +38,8 @@ public:
         bool diffusion_correction_in_force = false);
 
 private:
+    friend class Reacting::LowMachMixtureSolver;
+
     SIMPLEFLUID_LOCAL void assemble_counterflow(
         typename Pack::matrix_type& matrix, const typename equation_type::face_field_type& counterflow) const;
 

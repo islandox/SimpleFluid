@@ -168,8 +168,8 @@ double LowMachMixtureSolver::Implementation::maximum(double local) const
 void LowMachMixtureSolver::Implementation::refresh_numeric_geometry()
 {
     composite_skew = validate_composite_frame();
-    geometry.refresh();
-    gradient_cache.refresh();
+    // Carrier assembly borrows the momentum geometry. Predictor and wall
+    // gradients use the same current stencil as pressure recovery.
     momentum_driver.refresh_geometry();
     // Inline storage removes a rank-local outer allocation before the pressure
     // constructor enters its field/cache communication.

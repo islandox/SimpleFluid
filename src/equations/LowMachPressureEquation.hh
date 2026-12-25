@@ -190,6 +190,7 @@ public:
 
 private:
     friend class LowMachPressureDriver;
+    friend class LowMachMixtureSolver;
     SIMPLEFLUID_LOCAL const FVM::CellGradientCache<Pack, Mesh>& gradient_cache() const noexcept;
     struct SIMPLEFLUID_EQUATIONS_LOCAL Implementation;
     std::unique_ptr<Implementation> d;
