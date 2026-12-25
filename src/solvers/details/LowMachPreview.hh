@@ -152,6 +152,7 @@ private:
         double occupancy = 0., compatible_occupancy = 0.;
     };
     struct FaceBalance;
+    struct MomentumPacketViews;
     using DriftView = decltype(std::declval<const VectorField&>().local_read_view());
     struct MomentumForceViews;
 
@@ -234,7 +235,7 @@ private:
     void add_phase_momentum(const CorrectorState& current, const DriftView& drift, FaceBalance& totals, size_t a,
         size_t f, LO owner, LO neighbor, double relative_carrier, double duration);
     void finish_face_momentum(
-        MomentumState& momentum, FaceBalance& totals, size_t f, double relative_carrier, double duration);
+        const MomentumPacketViews& output, FaceBalance& totals, size_t f, double relative_carrier, double duration);
     void recover_properties(const CorrectorState& current, PressureClosure& closure, MomentumState& momentum);
     void update_viscosity(const PressureClosure& closure);
     void prepare_pressure_gradient(const MomentumState& momentum, bool body_forced);

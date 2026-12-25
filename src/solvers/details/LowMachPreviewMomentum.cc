@@ -96,6 +96,15 @@ struct LowMachMixtureSolver::Implementation::LowMachPreview::FaceBalance
     }
 };
 
+struct LowMachMixtureSolver::Implementation::LowMachPreview::MomentumPacketViews
+{
+    using View = decltype(std::declval<FaceField&>().owned_write_view());
+
+    View mass, pressure_rate, fraction;
+    std::array<View, 3> drift;
+    std::optional<View> bidirectional;
+};
+
 void LowMachMixtureSolver::Implementation::LowMachPreview::assemble_momentum_packets(
     const CorrectorState& current, MomentumState& momentum)
 {
@@ -106,12 +115,22 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::assemble_momentum_pac
             for (size_t a = 0; a < np; ++a)
                 if (current.drift[a])
                     drifts[a] = current.drift[a]->local_read_view();
-            for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
+            const auto num_faces = mesh.num_owned_faces();
+            if (num_faces == 0)
+                return;
+            const MomentumPacketViews output{.mass = d->mass_flux.owned_write_view(),
+                .pressure_rate = momentum.material_pressure_rate.owned_write_view(),
+                .fraction = momentum.carrier_fraction.owned_write_view(),
+                .drift = {momentum.drift_momentum[0]->owned_write_view(),
+                    momentum.drift_momentum[1]->owned_write_view(), momentum.drift_momentum[2]->owned_write_view()},
+                .bidirectional =
+                    momentum.bidirectional ? std::optional{momentum.bidirectional->owned_write_view()} : std::nullopt};
+            for (size_t f = 0; f < num_faces; ++f)
             {
                 const LO face = static_cast<LO>(f);
                 if (mesh.is_boundary_face(face) && !ale)
                 {
-                    d->mass_flux.set_owned_value(face, 0);
+                    output.mass(d->mass_flux.owned_row(face), 0) = 0.;
                     continue;
                 }
                 const LO owner = mesh.owner_cell(face),
@@ -133,7 +152,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::assemble_momentum_pac
                         add_phase_momentum(
                             current, drifts[a], totals, a, f, owner, neighbor, relative_carrier, duration);
                 }
-                finish_face_momentum(momentum, totals, f, relative_carrier, duration);
+                finish_face_momentum(output, totals, f, relative_carrier, duration);
             }
         });
     d->mass_flux.sync_ghosts();
@@ -221,9 +240,11 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::add_phase_momentum(co
 }
 
 void LowMachMixtureSolver::Implementation::LowMachPreview::finish_face_momentum(
-    MomentumState& momentum, FaceBalance& totals, size_t f, double relative_carrier, double duration)
+    const MomentumPacketViews& output, FaceBalance& totals, size_t f, double relative_carrier, double duration)
 {
     const LO face = static_cast<LO>(f);
+    // All packet fields share the mesh's owned face layout.
+    const auto row = d->mass_flux.owned_row(face);
     auto& receipt = last_phase_transport[f];
     const auto rate = [duration](const NativeSum& amount) { return amount.value() / duration; };
     const double mass_flux = rate(totals.net_mass);
@@ -232,13 +253,13 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::finish_face_momentum(
     receipt.material_volume_flux = rate(totals.material_volume);
     receipt.forward_mass_flux = rate(totals.forward_mass);
     receipt.backward_mass_flux = 0. - rate(totals.backward_mass);
-    if (momentum.bidirectional)
+    if (output.bidirectional)
     {
         receipt.symmetric_mass_flux = std::min(receipt.forward_mass_flux, receipt.backward_mass_flux);
         check(std::isfinite(receipt.forward_mass_flux) && std::isfinite(receipt.backward_mass_flux) &&
                   receipt.symmetric_mass_flux >= 0,
             "Directional carrier mass rates must be finite nonnegative magnitudes.");
-        momentum.bidirectional->set_owned_value(face, receipt.symmetric_mass_flux);
+        (*output.bidirectional)(row, 0) = receipt.symmetric_mass_flux;
     }
     Vector drift_flux{};
     for (size_t axis = 0; axis < 3; ++axis)
@@ -266,15 +287,14 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::finish_face_momentum(
               std::isfinite(receipt.material_volume_flux) && receipt.theta >= 0,
         "Phase mass/material flux packet overflow.");
     // Cap material leaves with the frozen donor momentum, assembled below as an impulse.
-    d->mass_flux.set_owned_value(face, vented && vented->cap(face) ? 0. : mass_flux);
+    output.mass(row, 0) = vented && vented->cap(face) ? 0. : mass_flux;
     receipt.momentum_mass_flux = mass_flux;
-    momentum.material_pressure_rate.set_owned_value(face, pressure_input);
-    momentum.carrier_fraction.set_owned_value(face, receipt.theta);
+    output.pressure_rate(row, 0) = pressure_input;
+    output.fraction(row, 0) = receipt.theta;
     for (size_t component = 0; component < 3; ++component)
     {
         check(std::isfinite(drift_flux.component(component)), "Phase physical drift-momentum flux overflow.");
-        momentum.drift_momentum[component]->set_owned_value(
-            face, vented && vented->cap(face) ? 0. : drift_flux.component(component));
+        output.drift[component](row, 0) = vented && vented->cap(face) ? 0. : drift_flux.component(component);
     }
     receipt.drift_momentum_flux = drift_flux;
 }
