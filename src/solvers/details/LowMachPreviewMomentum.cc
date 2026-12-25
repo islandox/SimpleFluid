@@ -369,7 +369,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
             {
                 const LO cell = static_cast<LO>(c);
                 const double volume = trial_volume(cell);
-                trial.cells[c] = thermal[c].cell;
+                trial.cells[c] = std::move(thermal[c].cell);
                 if (sectional_thermal)
                 {
                     last_eqmom_source_energy[c] = std::move(thermal[c].sectional_source_energy);
@@ -378,8 +378,8 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
                 if (thermal_batch)
                 {
                     check(thermal[c].conditioned.has_value(), "Missing final conditioned caloric evaluation.");
-                    last_thermal_evaluations[c] = *thermal[c].conditioned;
                     local_raw_roundoff += thermal[c].conditioned->raw_channel_roundoff_bound;
+                    last_thermal_evaluations[c] = std::move(*thermal[c].conditioned);
                 }
                 const double advected_volume =
                     std::accumulate(current.adv_volumes[c].begin(), current.adv_volumes[c].end(), 0.0);
