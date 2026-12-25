@@ -354,6 +354,14 @@ multi-preview rollback. See the
 
 Transport is performed componentwise to ensure mass and inventory conservation.
 
+For an ordinary upwind material-volume flux, all outgoing faces of a
+donor use the same transported species concentrations and the same
+pressure and temperature guess. Each rank evaluates that donor's EOS
+on first use within the phase sweep. The cached densities expire before
+the next sweep. Each face still computes its own signed flux, including
+the direct product when the material fraction is too small to resolve.
+Capillary transport retains its separate volume recovery.
+
 - **Upwind Transport:** Uses backward Euler and first-order upwind schemes, ensuring monotonicity and preventing negative species/count values in the presence of tiny physical arrivals.
 - **Consistency Checks:** Before accepting transported values, the system performs a local extensive balance check. If a cell fails local inventory balance due to numerical roundoff or flux misalignment, a synchronized upwind sweep is performed to restore consistency within the allocated iteration budget.
 - **Drift Handling:** For multi-phase flows with prescribed slip/drift, physical momentum ($P = M \cdot u + \sum m_k w_k$) is accounted for explicitly, removing drift impulses from the velocity equation and restoring them into the physical ledger to maintain conservation.

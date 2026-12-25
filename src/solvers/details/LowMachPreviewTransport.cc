@@ -424,6 +424,39 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::assemble_material_flu
         {
             std::vector<double> x(ns);
             const auto& species = d->eos[a]->catalog().species();
+            // During one phase sweep every outgoing face of a donor uses
+            // the same synchronized composition, temperature and pressure.
+            struct Donor
+            {
+                double mass_density = 0.;
+                double density = 0.; // Empty stock only. An evaluated EOS density must be positive.
+            };
+            std::vector<std::optional<Donor>> donors(capillary_family ? 0 : mesh.num_local_cells());
+            const auto evaluate = [&](LO donor)
+            {
+                double amount = 0;
+                NativeSum transported_mass_density;
+                for (size_t s = 0; s < ns; ++s)
+                {
+                    x[s] = species_donor_concentration(current, a, s, donor);
+                    amount += x[s];
+                    transported_mass_density += x[s] * species[s].molarMass;
+                }
+                if (amount == 0)
+                    return Donor{};
+                if (!std::isfinite(amount))
+                {
+                    const double scale = *std::max_element(x.begin(), x.end());
+                    for (double& value : x)
+                        value /= scale;
+                    amount = std::accumulate(x.begin(), x.end(), 0.);
+                }
+                for (double& value : x)
+                    value /= amount;
+                const auto point =
+                    d->eos[a]->evaluate(phase_trace.local_value(donor), phase_pressure->local_value(donor), x);
+                return Donor{transported_mass_density.value(), point.density};
+            };
             for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
             {
                 const LO face = static_cast<LO>(f);
@@ -445,31 +478,15 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::assemble_material_flu
                 }
                 else
                 {
-                    double amount = 0;
-                    NativeSum transported_mass_density;
-                    for (size_t s = 0; s < ns; ++s)
-                    {
-                        x[s] = species_donor_concentration(current, a, s, donor);
-                        amount += x[s];
-                        transported_mass_density += x[s] * species[s].molarMass;
-                    }
-                    if (amount == 0)
+                    auto& cached = donors.at(donor);
+                    if (!cached)
+                        cached = evaluate(donor);
+                    const auto [mass_density, density] = *cached;
+                    if (density == 0.)
                         continue;
-                    if (!std::isfinite(amount))
-                    {
-                        const double scale = *std::max_element(x.begin(), x.end());
-                        for (double& value : x)
-                            value /= scale;
-                        amount = std::accumulate(x.begin(), x.end(), 0.);
-                    }
-                    for (double& value : x)
-                        value /= amount;
-                    const auto point =
-                        d->eos[a]->evaluate(phase_trace.local_value(donor), phase_pressure->local_value(donor), x);
-                    const double mass_density = transported_mass_density.value();
-                    fraction = mass_density / point.density;
+                    fraction = mass_density / density;
                     // The direct flux can be representable when the fraction rounds to zero.
-                    volume_flux = std::isnormal(fraction) ? phi * fraction : (phi * mass_density) / point.density;
+                    volume_flux = std::isnormal(fraction) ? phi * fraction : (phi * mass_density) / density;
                 }
                 check(std::isfinite(fraction) && fraction >= 0 && std::isfinite(volume_flux),
                     "Phase material-volume packet is not representable.");

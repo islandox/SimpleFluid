@@ -1003,9 +1003,11 @@ void check_heated_cap(bool split_momentum, bool split_transport, bool warm = fal
         std::vector<SpeciesDefinition>{{1, "solution", 1., {{"L", 1}}, {SpeciesPhase::Liquid}},
             {2, "vapor", 1., {{"V", 1}}, {SpeciesPhase::Dispersed}}});
     const auto fingerprint = catalog->fingerprint();
+    size_t liquid_evaluations = 0;
     const auto liquid = std::make_shared<const MixtureThermodynamics>(catalog, liquid_bounds, EOSKind::Liquid,
-        [](double t, double p, std::span<const double>)
+        [&liquid_evaluations](double t, double p, std::span<const double>)
         {
+            ++liquid_evaluations;
             // Gibbs-consistent compressible extension of the heated liquid's ambient-pressure law.
             const double factor = 1. - alpha * (t - t0);
             const double v0 = 1. / (rho0 * factor);
@@ -1134,6 +1136,7 @@ void check_heated_cap(bool split_momentum, bool split_transport, bool warm = fal
 
     Coupler controller(flow, std::move(reacting));
     const auto epoch = mesh.geometry_epoch();
+    liquid_evaluations = 0;
     const auto start = std::chrono::steady_clock::now();
     const auto trial = [&]
     {
@@ -1160,6 +1163,7 @@ void check_heated_cap(bool split_momentum, bool split_transport, bool warm = fal
         }
     }();
     const double elapsed = std::chrono::duration<double>(std::chrono::steady_clock::now() - start).count();
+    const auto preview_evaluations = liquid_evaluations;
     const auto& diagnostics = trial.diagnostics();
     const auto& accepted = diagnostics.flow;
     const bool coupled = height_coupling == HeightCoupling::CoupledPicard;
@@ -1298,6 +1302,9 @@ void check_heated_cap(bool split_momentum, bool split_transport, bool warm = fal
         double maximum_time = 0.;
         const auto& comm = *mesh.owned_cell_map()->getComm();
         Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &elapsed, &maximum_time);
+        size_t total_evaluations = 0;
+        Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, 1, &preview_evaluations, &total_evaluations);
+        testing::Test::RecordProperty(work_prefix + "liquid_eos_evaluations", std::to_string(total_evaluations));
         record_metric(work_prefix + "preview_seconds", maximum_time);
         record_metric(work_prefix + "mass_error_kg", mass_error);
         record_metric(work_prefix + "energy_error_j", energy_error);
@@ -1305,8 +1312,8 @@ void check_heated_cap(bool split_momentum, bool split_transport, bool warm = fal
         {
             std::ostringstream summary;
             summary << std::setprecision(12) << "Heated cap " << work_prefix << "preview_seconds=" << maximum_time
-                    << " mass_error_kg=" << mass_error << " energy_error_j=" << energy_error
-                    << " gross_residual=" << accepted.maximum_event_residual
+                    << " liquid_eos_evaluations=" << total_evaluations << " mass_error_kg=" << mass_error
+                    << " energy_error_j=" << energy_error << " gross_residual=" << accepted.maximum_event_residual
                     << " fourier_residual=" << *accepted.maximum_fourier_residual << " evaluations=";
             for (const auto& frame : timings)
                 summary << ' ' << frame.source_evaluations;
