@@ -21,6 +21,11 @@ using collective_detail::require_uniform_value;
 
 constexpr double roundoff = 64 * std::numeric_limits<double>::epsilon();
 
+Vector read_vector(const auto& view, size_t row)
+{
+    return {view(row, 0), view(row, 1), view(row, 2)};
+}
+
 bool has_free_tangential_traction(Condition condition)
 {
     return condition == Condition::Slip || condition == Condition::MovingFreeSurfaceCap;
@@ -304,15 +309,17 @@ void WallMomentum::prepare_explicit_traction(
     auto& stress = *d_explicit_stress;
     const auto& mesh = *d_mesh;
     int local_viscous = 0, viscous = 0;
+    const auto viscosity = mu.owned_read_view();
     for (size_t c = 0; c < mesh.num_owned_cells(); ++c)
-        local_viscous |= mu.owned_value(static_cast<LO>(c)) > 0.;
+        local_viscous |= viscosity(c, 0) > 0.;
     Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 1, &local_viscous, &viscous);
     stress.active = viscous != 0;
     if (!stress.active)
         return;
 
+    const auto velocities = lagged.local_read_view();
     for (size_t c = 0; c < stress.lagged_velocity.size(); ++c)
-        stress.lagged_velocity[c] = lagged.local_value(static_cast<LO>(c));
+        stress.lagged_velocity[c] = read_vector(velocities, c);
     assemble_explicit_traction(lagged, mu, cache, wall_mu, stress.traction);
 }
 
@@ -323,12 +330,13 @@ void WallMomentum::assemble_explicit_traction(const VectorField& velocity, const
     const auto& mesh = *d_mesh;
     const auto condition = boundary();
     const auto value = boundary_value();
+    const auto velocities = velocity.local_read_view();
     for (size_t axis = 0; axis < 3; ++axis)
     {
-        for (size_t c = 0; c < mesh.num_owned_cells(); ++c)
         {
-            const LO cell = static_cast<LO>(c);
-            stress.component.set_owned_value(cell, velocity.local_value(cell).component(axis));
+            auto values = stress.component.owned_write_view();
+            for (size_t c = 0; c < mesh.num_owned_cells(); ++c)
+                values(c, 0) = velocities(c, axis);
         }
         stress.component.sync_ghosts();
         collective_local_validation(mesh, "Low-Mach boundary-aware viscous gradient",
@@ -344,6 +352,10 @@ void WallMomentum::assemble_explicit_traction(const VectorField& velocity, const
     collective_local_validation(mesh, "Low-Mach canonical explicit viscous traction",
         [&]
         {
+            const std::array gradients{stress.gradients[0].local_read_view(), stress.gradients[1].local_read_view(),
+                stress.gradients[2].local_read_view()};
+            const auto viscosities = mu.local_read_view();
+            auto tractions = traction_field.owned_write_view();
             for (const LO face : traction_field.owned_face_ids())
             {
                 const LO owner = mesh.owner_cell(face);
@@ -351,15 +363,15 @@ void WallMomentum::assemble_explicit_traction(const VectorField& velocity, const
                 const double area = mesh.face_area(face);
                 std::array<Vector, 3> gradient;
                 for (size_t axis = 0; axis < 3; ++axis)
-                    gradient[axis] = stress.gradients[axis].local_value(owner);
-                double viscosity = mu.local_value(owner);
+                    gradient[axis] = read_vector(gradients[axis], owner);
+                double viscosity = viscosities(owner, 0);
                 const bool exterior = mesh.is_geometry_exterior_face(face);
                 Vector displacement{};
                 if (exterior)
                 {
                     const auto& wall = d_boundary.d_walls[face];
                     viscosity = face_viscosity(face, owner, mu, wall_mu);
-                    const auto delta = wall.velocity - velocity.local_value(owner);
+                    const auto delta = wall.velocity - read_vector(velocities, owner);
                     displacement = mesh.face_centroid(face) - mesh.cell_centroid(owner);
                     const double distance = displacement.dot(normal);
                     for (size_t axis = 0; axis < 3; ++axis)
@@ -385,13 +397,13 @@ void WallMomentum::assemble_explicit_traction(const VectorField& velocity, const
                     const double dr = mesh.cell_to_face_distance(face, neighbor);
                     for (size_t axis = 0; axis < 3; ++axis)
                         gradient[axis] =
-                            (gradient[axis] * dr + stress.gradients[axis].local_value(neighbor) * dl) / (dl + dr);
+                            (gradient[axis] * dr + read_vector(gradients[axis], neighbor) * dl) / (dl + dr);
                     viscosity = FVM::detail::face_coefficient_value(mesh, face, owner, neighbor, viscosity,
-                        mu.local_value(neighbor), FVM::FaceCoefficientInterpolation::Harmonic);
+                        viscosities(neighbor, 0), FVM::FaceCoefficientInterpolation::Harmonic);
                     if (d_deferred_diffusion)
                     {
                         displacement = mesh.cell_center_vector(face, owner);
-                        const auto delta = velocity.local_value(neighbor) - velocity.local_value(owner);
+                        const auto delta = read_vector(velocities, neighbor) - read_vector(velocities, owner);
                         const double distance_squared = displacement.dot(displacement);
                         for (size_t axis = 0; axis < 3; ++axis)
                         {
@@ -421,7 +433,9 @@ void WallMomentum::assemble_explicit_traction(const VectorField& velocity, const
                     if (!std::isfinite(traction.component(axis)))
                         throw std::runtime_error("Low-Mach explicit viscous traction is nonfinite.");
                 }
-                traction_field.set_owned_value(face, traction);
+                const auto row = traction_field.owned_row(face);
+                for (size_t axis = 0; axis < 3; ++axis)
+                    tractions(row, axis) = traction.component(axis);
             }
         });
     traction_field.sync_ghosts();
@@ -430,9 +444,10 @@ void WallMomentum::assemble_explicit_traction(const VectorField& velocity, const
 Vector WallMomentum::net_traction(LO cell, const TractionField& face_traction) const
 {
     Vector force{};
+    const auto tractions = face_traction.local_read_view();
     for (const LO face : d_mesh->faces(cell))
     {
-        const auto traction = face_traction.local_value(face);
+        const auto traction = read_vector(tractions, face);
         force = d_mesh->owner_cell(face) == cell ? force + traction : force - traction;
     }
     return force;
@@ -450,10 +465,11 @@ double WallMomentum::convergence_error(const VectorField& projected, const Scala
         return 0.;
     const auto& stress = *d_explicit_stress;
     std::array<double, 2> local{}, global{};
+    const auto velocities = projected.local_read_view();
     for (size_t c = 0; c < stress.lagged_velocity.size(); ++c)
     {
         const auto old = stress.lagged_velocity[c];
-        const auto next = projected.local_value(static_cast<LO>(c));
+        const auto next = read_vector(velocities, c);
         for (size_t axis = 0; axis < 3; ++axis)
         {
             local[0] = std::max(local[0], std::abs(next.component(axis) - old.component(axis)));
@@ -477,11 +493,12 @@ double WallMomentum::convergence_error(const VectorField& projected, const Scala
     collective_local_validation(mesh, "Low-Mach corrected viscous momentum residual",
         [&]
         {
+            const auto densities = rho.local_read_view();
             for (size_t c = 0; c < mesh.num_owned_cells(); ++c)
             {
                 const LO cell = static_cast<LO>(c);
                 const auto defect = net_traction(cell, *d_candidate_traction) - net_traction(cell, stress.traction);
-                const double inverse_storage = dt / (rho.local_value(cell) * mesh.cell_volume(cell));
+                const double inverse_storage = dt / (densities(cell, 0) * mesh.cell_volume(cell));
                 for (size_t axis = 0; axis < 3; ++axis)
                 {
                     const double scaled_residual = std::abs(defect.component(axis)) * inverse_storage / velocity_scale;
