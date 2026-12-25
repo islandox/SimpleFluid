@@ -3,6 +3,7 @@
  */
 #pragma once
 #include "solvers/LowMachMixtureSolver.hh"
+#include "solvers/details/LowMachEqmomNativeSources.hh"
 #include "solvers/details/LowMachFourierScale.hh"
 #include "utils/Require.hh"
 #include "utils/details/Binary64Arithmetic.hh"
@@ -44,8 +45,8 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void validate_source_projection(double transpor
     error += -static_cast<double>(endpoint);
     const auto bound = 64 * std::numeric_limits<double>::epsilon() *
                        std::max({std::abs(transported), std::abs(packet), std::abs(endpoint)});
-    require(std::isfinite(transported) && transported >= 0 && std::isfinite(packet) &&
-                std::isfinite(endpoint) && endpoint >= 0 && std::abs(error.value()) <= bound,
+    require(std::isfinite(transported) && transported >= 0 && std::isfinite(packet) && std::isfinite(endpoint) &&
+                endpoint >= 0 && std::abs(error.value()) <= bound,
         "Rounded source packet differs from the authoritative material endpoint.");
 }
 SIMPLEFLUID_SOLVERS_LOCAL inline double mass(std::span<const double> moles, const SpeciesCatalog& catalog)
@@ -317,8 +318,11 @@ SIMPLEFLUID_SOLVERS_LOCAL inline double event_error(
 SIMPLEFLUID_SOLVERS_LOCAL inline ResidualMaximum event_error(const std::vector<std::vector<double>>& current,
     const std::vector<std::vector<double>>& previous, double tolerance,
     const Flow::FourierGrossResolutions& current_fourier, const Flow::Mesh& mesh,
-    std::span<const Flow::GrossChannelMetadata> metadata)
+    std::span<const Flow::GrossChannelMetadata> metadata,
+    std::span<const eqmom_native_detail::GrossReference> references = {})
 {
+    require(references.empty() || references.size() == metadata.size(),
+        "EQMOM gross references differ from channel layout.");
     require(current_fourier.empty() || current_fourier.size() == current.size(), "Fourier resolution rows differ.");
     validate_event_shape(current, previous);
     ResidualMaximum maximum;
@@ -338,12 +342,29 @@ SIMPLEFLUID_SOLVERS_LOCAL inline ResidualMaximum event_error(const std::vector<s
                 ++i;
                 continue;
             }
-            const double now = current[c][i], old = previous[c][i], scale = std::max(now, old);
+            const double now = current[c][i], old = previous[c][i];
+            double scale = std::max(now, old);
+            if (!references.empty() && references[i].scale > scale)
+            {
+                const auto [reference, count] = references[i];
+                // A tiny shape change alone is not evidence of a trace
+                // population. Require both directional packets to be covered.
+                const double n = current[c][count], prior = previous[c][count];
+                if (now <= n && old <= prior && std::max(n, prior) <= reference)
+                    scale = reference;
+            }
             const auto channel = metadata.empty() ? Flow::GrossChannelMetadata{} : metadata[i];
-            const Flow::GrossResidualWitness witness{.geometry_cell = cell, .geometry_face = std::nullopt,
-                .fourier_stage = std::nullopt, .channel_metadata = channel, .channel = i,
-                .current_direction = channel.direction, .previous_direction = channel.direction,
-                .current_packet = now, .previous_packet = old, .scale = scale, .relative_tolerance = tolerance};
+            const Flow::GrossResidualWitness witness{.geometry_cell = cell,
+                .geometry_face = std::nullopt,
+                .fourier_stage = std::nullopt,
+                .channel_metadata = channel,
+                .channel = i,
+                .current_direction = channel.direction,
+                .previous_direction = channel.direction,
+                .current_packet = now,
+                .previous_packet = old,
+                .scale = scale,
+                .relative_tolerance = tolerance};
             maximum.include(normalized(now - old, scale, tolerance), witness);
         }
     }

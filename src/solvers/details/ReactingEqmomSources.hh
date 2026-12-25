@@ -41,5 +41,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void apply_source_wave(const Solver::Options& flow, co
 SIMPLEFLUID_SOLVERS_LOCAL std::vector<double> refresh_rate_volumes(
     const Solver::Options& flow, Solver::CellState& guess);
 
+SIMPLEFLUID_SOLVERS_LOCAL void set_gross_references(
+    const EqmomPopulationSchema& family, double kg, std::size_t first, std::span<GrossReference> references);
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL std::size_t source_gross_pairs(const EqmomPopulationSchema& family);
 } // namespace SimpleFluid::Reacting::eqmom_native_detail

@@ -262,6 +262,13 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
       PROPERTIES LABELS "eqmom\;low_mach\;ale\;conservation\;transaction"
         TIMEOUT 60 ENVIRONMENT "SIMPLEFLUID_NATIVE_EQMOM_RANKS=1")
     foreach(ranks IN ITEMS 2 4)
+      set(test "LowMachEqmomGrossResolution_${ranks}procs")
+      simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
+        ARGS "--gtest_filter=LowMachEqmomNativeLoop.GrossResolution*"
+        LABELS "mpi;eqmom;low_mach;conservation;transaction;empty_rank" TIMEOUT 60)
+      if(TEST "${test}")
+        set_tests_properties("${test}" PROPERTIES ENVIRONMENT "SIMPLEFLUID_NATIVE_EQMOM_RANKS=${ranks}")
+      endif()
       set(test "LowMachEqmomNativeLoop_${ranks}procs")
       set(native_eqmom_filter "*")
       if(ranks EQUAL 4)

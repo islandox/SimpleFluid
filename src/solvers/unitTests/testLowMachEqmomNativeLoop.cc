@@ -5,6 +5,7 @@
 #include "solvers/LowMachEqmom.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "solvers/details/LowMachEqmomNativeSources.hh"
+#include "solvers/details/LowMachSourceStage.hh"
 #include "solvers/unitTests/EqmomNativeBeta1Fixtures.hh"
 #include "solvers/unitTests/LowMachEqmomNativeFixtures.hh"
 #include "utils/testing_environment.hh"
@@ -787,6 +788,116 @@ void check_source_balance(const Problem& p, const Coupler::Trial& trial, const T
     relative(after.count, before.count + trial.diagnostics().population_number_changes.at(bubble_phase), scale);
 }
 
+TEST_F(LowMachEqmomNativeLoop, GrossResolutionPreservesDirectionalMolesAndStrictShapeChecks)
+{
+    constexpr double kg = 3.3210781343476932e-27, tolerance = 1.e-8;
+    Problem p(grid({0., 1., 2.}), [](Vector) { return Seed{.liquid_moles = .5, .dissolved_moles = .25}; });
+    p.initialize();
+    auto control = p.reacting(beta_birth);
+    control.eqmom_substep_controls.emplace().absolute_mass_tolerance_kg = kg;
+    Coupler coupler(p.flow, control);
+    const auto trial = coupler.preview(dt);
+    const auto& refs = trial.eqmom_source_receipt()->gross_references;
+    // Three phases, three species, no reactions or face stages. The fixture
+    // uses one kg/mol for vapor and a one kg upper cut for the first Beta.
+    constexpr size_t first = 2 * (3 * 3 + 4 * 3 + 2);
+    const size_t moles = first + 2 * (p.family->total_moment_width() + 1);
+    ASSERT_GT(refs.size(), moles + 1);
+    EXPECT_EQ(refs[moles + 1].scale, kg);
+    EXPECT_EQ(refs[first].scale, kg);
+    EXPECT_EQ(refs[first + 2 * p.family->moment_offset(1)].scale, 0.); // unbounded tail
+    EXPECT_EQ(refs[moles + 4].scale, 0.);                              // total births
+    EXPECT_EQ(refs[first - 1].scale, 0.);                              // chemistry
+
+    std::vector<Flow::GrossChannelMetadata> metadata(refs.size());
+    metadata[moles + 1] = {Flow::GrossResidualStage::EqmomPopulation, bubble_phase, -1};
+    const auto rows = p.mesh->num_owned_cells();
+    std::vector<std::vector<double>> now(rows, std::vector<double>(refs.size())), old = now;
+    const double packet = 745 * std::numeric_limits<double>::denorm_min();
+    for (size_t c = 0; c < rows; ++c)
+    {
+        now[c][moles] = old[c][moles] = .25; // resolved opposing transfer
+        now[c][moles + 1] = packet;
+    }
+    const auto compare = [&](const auto& a, const auto& b)
+    { return source_stage_detail::event_error(a, b, tolerance, {}, *p.mesh, metadata, refs); };
+    if (rows)
+    {
+        const auto strict = source_stage_detail::event_error(now, old, tolerance, {}, *p.mesh, metadata);
+        EXPECT_EQ(strict.residual, 1. / tolerance);
+        const auto forward = compare(now, old);
+        ASSERT_TRUE(forward.winner);
+        EXPECT_EQ(forward.winner->channel, moles + 1);
+        EXPECT_EQ(forward.winner->current_packet, packet);
+        EXPECT_EQ(forward.winner->previous_packet, 0.);
+        EXPECT_EQ(forward.winner->scale, kg);
+        EXPECT_EQ(forward.residual, packet / kg / tolerance);
+        EXPECT_LT(forward.residual, 1.);
+        EXPECT_EQ(compare(old, now).residual, forward.residual);
+        // A tiny change in a resolved transfer still uses its relative scale.
+        now[0][moles + 1] = 2. * kg;
+        old[0][moles + 1] = (1. - 2. * tolerance) * now[0][moles + 1];
+        EXPECT_GT(compare(now, old).residual, 1.);
+        // An isolated shape discrepancy has no count packet to certify it.
+        now[0][first + 2] = 1.e-51;
+        EXPECT_EQ(compare(now, old).residual, 1. / tolerance);
+    }
+}
+
+TEST_F(LowMachEqmomNativeLoop, GrossResolutionRetainsTraceBirthAndRejectsResolvedSwitch)
+{
+    constexpr double resolution = 3.3210781343476932e-27;
+    for (const double count : {3.281e-51, 1.e-12})
+    {
+        Problem p(grid({0., 1., 2.}), [](Vector) { return Seed{.liquid_moles = .5, .dissolved_moles = .25}; },
+            Scheme::NativeImplicit, false, false, {beta(), beta(1., 2., 2, 1), gamma(2., 2)});
+        p.initialize();
+        auto control = p.reacting(
+            [count](const MixtureEqmomContext& ctx)
+            {
+                auto batch = beta_birth(ctx);
+                if (ctx.stage.corrector % 2)
+                    batch.birth_kernels.push_back(make_eqmom_beta_birth_for_mean_mass(ctx.family, count / dt, 1.5,
+                        {EqmomBetaBirthWidthBasis::AbsoluteLocal, .125}, EqmomPhaseExchange::Dissolved));
+                return batch;
+            });
+        control.eqmom_substep_controls.emplace().absolute_mass_tolerance_kg = resolution;
+        control.maximum_correctors = 6;
+        control.source_relative_tolerance = 1.e-8;
+        Coupler coupler(p.flow, control);
+        const auto before = p.flow->state();
+        if (count > resolution)
+        {
+            try
+            {
+                (void) coupler.preview(dt);
+                FAIL() << "Resolved count change was accepted";
+            }
+            catch (const Flow::SourceCorrectorExhausted& failure)
+            {
+                const auto& last = failure.gross_residual_evaluations().back();
+                ASSERT_TRUE(last.winner);
+                EXPECT_EQ(last.winner->channel_metadata.stage, Flow::GrossResidualStage::EqmomPopulation);
+                EXPECT_EQ(last.winner->relative_tolerance, control.source_relative_tolerance);
+                EXPECT_EQ(last.normalized_residual, 1. / control.source_relative_tolerance);
+            }
+        }
+        else
+        {
+            const auto trial = coupler.preview(dt);
+            EXPECT_LE(trial.diagnostics().flow.maximum_event_residual, 1.);
+            EXPECT_GT(trial.diagnostics().flow.maximum_event_residual, 0.);
+        }
+        EXPECT_EQ(p.flow->state().revision, before.revision);
+        EXPECT_EQ(p.flow->state().time, before.time);
+        for (size_t c = 0; c < before.cells.size(); ++c)
+        {
+            EXPECT_EQ(p.flow->state().cells[c].phases[liquid_phase].moles, before.cells[c].phases[liquid_phase].moles);
+            EXPECT_EQ(p.flow->state().cells[c].phase_numbers, before.cells[c].phase_numbers);
+        }
+    }
+}
+
 TEST_F(LowMachEqmomNativeLoop, BetaBirthFromVacuumAndFilmExhaustionPairTheDissolvedStock)
 {
     Problem p(grid({0., 1., 2.}), [](Vector) { return Seed{.liquid_moles = .5, .dissolved_moles = .25}; });
@@ -1282,7 +1393,8 @@ void check_retained_preview_after_failure(bool native_beta1)
     const auto controls = [&](const Problem& problem, bool can_fail)
     {
         auto options = problem.reacting(
-            [&, mesh = problem.mesh, segments = problem.family->segments().size(), can_fail](const MixtureEqmomContext& ctx)
+            [&, mesh = problem.mesh, segments = problem.family->segments().size(), can_fail](
+                const MixtureEqmomContext& ctx)
             {
                 const double z = mesh->cell_centroid(static_cast<LO>(ctx.owned_cell)).z;
                 if (can_fail && fail && ctx.stage.corrector > 0 && z > 1. && z < 2.)

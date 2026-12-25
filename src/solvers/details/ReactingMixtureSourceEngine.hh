@@ -196,6 +196,7 @@ private:
     void validate_material_endpoints(const Solver::SourceStageContext& context, const Prepared& result) const;
     void add_body_impulse(const Solver::TransportSnapshot& transport, const std::vector<CellSpeciesState>& endpoints,
         Faces::LocalSourceAccumulator& sums, std::vector<std::vector<double>>& gross) const;
-    std::vector<Solver::GrossChannelMetadata> gross_event_channels() const;
+    std::vector<Solver::GrossChannelMetadata> gross_event_channels(
+        eqmom_native_detail::SourceBatch* sectional = nullptr) const;
 };
 } // namespace SimpleFluid::Reacting::reacting_mixture_detail

@@ -229,7 +229,7 @@ void SourceEngine::finalize_source_receipt(const Solver::SourceStageContext& con
     size_t substep_retries, Prepared& result) const
 {
     result.result = std::move(composed.result);
-    result.result.gross_channel_metadata = gross_event_channels();
+    result.result.gross_channel_metadata = gross_event_channels(eqmom_batch.get());
     result.result.thermal_receipt = std::move(thermal_batch);
     result.result.eqmom_sources = std::move(eqmom_batch);
     result.result.qbmm_cells = std::move(qbmm.cells);
@@ -404,7 +404,8 @@ void SourceEngine::validate_face_receipts(const Prepared& prepared, const Solver
         face_stages[stage]->validate_receipt(*prepared.face_receipts[stage], context);
 }
 
-std::vector<Solver::GrossChannelMetadata> SourceEngine::gross_event_channels() const
+std::vector<Solver::GrossChannelMetadata> SourceEngine::gross_event_channels(
+    eqmom_native_detail::SourceBatch* sectional) const
 {
     using Stage = Solver::GrossResidualStage;
     const auto np = options.phases.size(), ns = options.mechanism->catalog().species().size();
@@ -438,7 +439,17 @@ std::vector<Solver::GrossChannelMetadata> SourceEngine::gross_event_channels() c
     if (options.eqmom_population)
         for (size_t p = 0; p < flow->options().eqmom_families.size(); ++p)
             if (const auto& family = flow->options().eqmom_families[p])
+            {
+                const auto first = channels.size();
                 add_pairs(Stage::EqmomPopulation, p, eqmom_native_detail::source_gross_pairs(*family));
+                if (sectional && options.eqmom_substep_controls &&
+                    options.eqmom_substep_controls->absolute_mass_tolerance_kg > 0.)
+                {
+                    sectional->gross_references.resize(channels.size());
+                    eqmom_native_detail::set_gross_references(*family,
+                        options.eqmom_substep_controls->absolute_mass_tolerance_kg, first, sectional->gross_references);
+                }
+            }
     if (options.body_acceleration)
         for (size_t axis = 0; axis < 3; ++axis)
         {
@@ -446,6 +457,8 @@ std::vector<Solver::GrossChannelMetadata> SourceEngine::gross_event_channels() c
             channels.push_back({Stage::BodyImpulse, 0, (value > 0) - (value < 0)});
         }
     add_pairs(Stage::PopulationNumbers, 0, np);
+    if (sectional && !sectional->gross_references.empty())
+        sectional->gross_references.resize(channels.size());
     return channels;
 }
 } // namespace SimpleFluid::Reacting::reacting_mixture_detail

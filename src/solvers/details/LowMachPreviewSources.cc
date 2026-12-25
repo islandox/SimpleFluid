@@ -1,11 +1,11 @@
 /** @file LowMachPreviewSources.cc
  * @brief Compare consecutive source receipts, gross events and signed Fourier contacts.
  */
-#include "solvers/details/LowMachPreview.hh"
 #include "FVM/ALEControlVolumeState.hh"
 #include "equations/CollectiveValidation.hh"
 #include "solvers/details/LowMachConditionedThermal.hh"
 #include "solvers/details/LowMachEqmomNativeSources.hh"
+#include "solvers/details/LowMachPreview.hh"
 #include "solvers/details/LowMachQbmmPoolGross.hh"
 #include "solvers/details/LowMachSourceStage.hh"
 #include "solvers/details/LowMachTurbulence.hh"
@@ -261,9 +261,12 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::compare_sources(
         collective_detail::collective_local_validation(mesh, "Source/transport convergence",
             [&]
             {
+                std::span<const eqmom_native_detail::GrossReference> references;
+                if (eqmom_sources)
+                    references = eqmom_sources->gross_references;
                 comparison = source_stage_detail::event_error(gross_events, history.previous_events,
                     source_options->source_relative_tolerance, evaluated.fourier_gross_resolution, mesh,
-                    evaluated.gross_channel_metadata);
+                    evaluated.gross_channel_metadata, references);
                 fourier = source_stage_detail::fourier_error(evaluated.fourier_gross_resolution,
                     history.previous_fourier_resolution, d->options.thermal_relative_tolerance, mesh);
                 source_residual = source_stage_detail::source_error(sources, history.previous_sources, last_transport,

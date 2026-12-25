@@ -238,7 +238,9 @@ The raw gross receipt retains both directional heat totals. Each total
 must exactly match the signed face records for that cell. Only those
 validated channel pairs are excluded from `maximum_event_residual`.
 Diffusion in the same stage, chemistry, population events and pool
-conversion still use the source tolerance. The total source energy and
+conversion still use the source tolerance. Native sectional sources
+can supply [mass-based references for directional gross events](low_mach_eqmom_integration.md#resolution-of-directional-gross-events).
+The total source energy and
 pressure-conditioned replay checks still include the applied heat.
 
 Acceptance requires both the global gross-event maximum and the independent

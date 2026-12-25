@@ -33,6 +33,14 @@ struct SourceReceipt
     bool reused_substep_schedule = false;
 };
 
+// Reference in the channel's own units. A bounded shape moment can use
+// the count scale only when its directional count covers the packet.
+struct GrossReference
+{
+    double scale = 0.;
+    std::size_t count_channel = 0;
+};
+
 struct SourceBatch
 {
     ThermalBatchIdentity source;
@@ -45,6 +53,7 @@ struct SourceBatch
     std::vector<EqmomThermalReservoirBinding> reservoirs;
     std::vector<std::vector<std::optional<SourceReceipt>>> cells;
     std::vector<std::vector<std::vector<double>>> pre_eqmom_moles, final_moles;
+    std::vector<GrossReference> gross_references; ///< Indexed like the complete gross row, shared by all cells.
 };
 } // namespace eqmom_native_detail
 } // namespace SimpleFluid::Reacting

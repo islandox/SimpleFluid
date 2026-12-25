@@ -24,7 +24,6 @@ namespace Faces = low_mach_faces;
 using Sum = detail::binary64::Sum;
 using qbmm_configuration_detail::compartment;
 
-
 void validate_enthalpy(const PartialMolarEnthalpyLaw& law, std::uint64_t schema)
 {
     const auto& b = law.bounds;
@@ -513,6 +512,37 @@ std::shared_ptr<SourceBatch> make_source_batch(
     receipt->pre_eqmom_moles.resize(nc);
     receipt->final_moles.resize(nc);
     return receipt;
+}
+
+// Match summarize_allocations: native moments, species moles, then
+// births/deaths. Convert the configured mass reference once per layout.
+// Never multiply a subnormal mole packet by its molar mass.
+void set_gross_references(
+    const EqmomPopulationSchema& family, double kg, std::size_t first, std::span<GrossReference> references)
+{
+    const auto pair = [&](std::size_t slot, double unit_mass, std::size_t count)
+    {
+        const double scale = kg / unit_mass;
+        if (!std::isfinite(scale))
+            return; // No representable reference: retain the strict relative test.
+        for (std::size_t sign = 0; sign < 2; ++sign)
+            references[first + 2 * slot + sign] = {scale, first + 2 * count + sign};
+    };
+    for (std::size_t r = 0; r < family.segments().size(); ++r)
+    {
+        const double upper = family.segments()[r].upper_mass_kg;
+        if (!std::isfinite(upper))
+            continue;
+        const auto offset = family.moment_offset(r);
+        for (std::size_t k = 0; k < family.moment_width(r); ++k)
+            pair(offset + k, upper, offset);
+    }
+    const auto& species = family.catalog().species();
+    for (std::size_t s = 0; s < species.size(); ++s)
+    {
+        const auto slot = family.total_moment_width() + s;
+        pair(slot, species[s].molarMass, slot);
+    }
 }
 
 std::size_t source_gross_pairs(const EqmomPopulationSchema& family)

@@ -124,6 +124,43 @@ sectional source.
   `Diagnostics::eqmom_reservoir_energy` reports the net pressure-replayed
   sectional reservoir enthalpy in joules.
 
+### Resolution of directional gross events
+
+Each source corrector sums the positive and negative native moment
+changes from the replayed substeps separately. Species channels likewise
+sum the two directions of the individual allocations. A film node can
+carry a subnormal mole change even when the grouped material transfer
+is well resolved. Normalizing a change from zero by the packet alone
+would give the reciprocal source tolerance at every magnitude.
+
+With a positive `EqmomSubstepControls::absolute_mass_tolerance_kg` $A$,
+the reacting controller supplies the following reference scales $S$ to
+the gross comparison. They apply independently to each direction and cell.
+
+- For a species with molar mass $W_s$, use $A/W_s$ in moles.
+- For segment count on a bounded support with upper mass $U_r$, use
+  $A/U_r$ in bubbles. The upper cut bounds the mass represented by a
+  count even for a support starting at zero.
+- Local Beta moments, including the native cubic $Z$, are count-weighted
+  with basis values in $[0,1]$. Use the count reference only if **both**
+  directional counts are within it and each covers its corresponding
+  moment packet. A shape change at fixed count retains the relative test.
+
+For magnitudes $a,b$ the residual is
+$|a-b|/\max(a,b,S)/\tau_s$, with the original source tolerance $\tau_s$.
+Thus even below the reference, a change larger than $\tau_s S$ fails.
+Convert the reference to packet units before comparing so that a tiny
+mole packet never needs to be rounded to kilograms. The witness retains
+both raw packets and the scale actually used.
+
+Unbounded segments, family birth and death totals, unrelated channels,
+and configurations with no positive mass reference keep their original
+relative comparisons. The overlap routing threshold does not enter this
+test. Signed net sources, transport, thermal replay and conservation
+checks remain independent. The controller rebuilds the reference layout
+from the family schema and restart-bound controls on each evaluation.
+No inventory, allocation or v14 wire field changes.
+
 ### Shared-node source execution
 
 The default `MixtureEqmomProvider::EventExecution::OwnerOnly` keeps event
