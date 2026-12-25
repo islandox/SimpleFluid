@@ -190,9 +190,9 @@ private:
 
     void validate_inputs();
     void prepare_source_stage();
-    void capture_height_seed();
+    void capture_height_seed(std::vector<CellState> cells);
     void prepare_accepted_state();
-    void prepare_accepted_caloric_state();
+    void prepare_accepted_caloric_state(bool warm);
     double trial_volume(LO cell) const;
     enum class Outcome
     {

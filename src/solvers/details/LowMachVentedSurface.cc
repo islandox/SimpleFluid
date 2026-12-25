@@ -3,6 +3,7 @@
  */
 #include "solvers/details/LowMachVentedSurface.hh"
 
+#include "FVM/FieldViewAccess.hh"
 #include "equations/CollectiveValidation.hh"
 #include "solvers/details/LowMachEqmomNativeThermal.hh"
 #include "solvers/details/LowMachEqmomState.hh"
@@ -26,13 +27,11 @@ using collective_detail::require_uniform_value;
 
 } // namespace
 
-void HeightSeed::capture(const Mesh& mesh, const Flow::State& trial, const Flow::Traits::vector_cell_type& velocity,
-    const Flow::Traits::scalar_face_type& flux, std::span<const double> sweep,
-    std::vector<std::vector<double>>&& recovered)
+void HeightSeed::capture_faces(const Mesh& mesh, const Flow::Traits::vector_cell_type& velocity,
+    const Flow::Traits::scalar_face_type& flux, std::span<const double> sweep)
 {
-    pressure = trial.thermodynamic_pressure;
-    cells = trial.cells;
-    resolution = std::move(recovered);
+    const auto velocities = velocity.local_read_view();
+    const auto rates = flux.local_read_view();
     faces.resize(mesh.num_owned_faces());
     for (size_t f = 0; f < faces.size(); ++f)
     {
@@ -42,8 +41,9 @@ void HeightSeed::capture(const Mesh& mesh, const Flow::State& trial, const Flow:
         const auto owner = mesh.owner_cell(face);
         const auto neighbor = mesh.opposite_or_periodic_neighbor_cell(face, owner);
         // The pressure projection synchronized both adjacent velocities on the live trial geometry.
-        faces[f] = {mesh.face_area_vector(face), (velocity.local_value(owner) + velocity.local_value(neighbor)) * .5,
-            flux.local_value(face), sweep[f]};
+        const auto left = FVM::detail::vector_view_value<Flow::Pack>(velocities, owner);
+        const auto right = FVM::detail::vector_view_value<Flow::Pack>(velocities, neighbor);
+        faces[f] = {mesh.face_area_vector(face), (left + right) * .5, rates(face, 0), sweep[f]};
     }
 }
 

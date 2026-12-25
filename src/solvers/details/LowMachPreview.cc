@@ -83,7 +83,7 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::run() -> std::optiona
                 // Keep only numerical guesses. No Trial, receiver, turbulence update
                 // or converged vessel receipt can be built from a provisional iterate.
                 collective_detail::collective_local_validation(
-                    mesh, "Coupled height iterate", [&] { capture_height_seed(); });
+                    mesh, "Coupled height iterate", [&] { capture_height_seed(std::move(trial.cells)); });
                 break;
             }
         }
@@ -239,11 +239,13 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_source_stage(
     }
 }
 
-void LowMachMixtureSolver::Implementation::LowMachPreview::capture_height_seed()
+void LowMachMixtureSolver::Implementation::LowMachPreview::capture_height_seed(std::vector<CellState> cells)
 {
     auto& seed = vented->heights->latest.emplace();
-    seed.capture(
-        mesh, trial, d->u, d->trial_flux, ale->face_mesh_fluxes(), history.temperature_resolution.take_recovered());
+    seed.pressure = trial.thermodynamic_pressure;
+    seed.cells = std::move(cells);
+    seed.resolution = history.temperature_resolution.take_recovered();
+    seed.capture_faces(mesh, d->u, d->trial_flux, ale->face_mesh_fluxes());
     if (vented->coupled && d->turbulence)
         d->turbulence->copy_lagged_conductivity(seed.lagged_conductivity);
 }
@@ -270,31 +272,28 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_stat
     d->trial_flux.owned_data().update(1.0, d->flux.owned_data(), 0.0);
     d->trial_flux.sync_ghosts();
 
-    prepare_accepted_caloric_state();
+    auto* heights = vented ? vented->heights : nullptr;
+    const bool warm = heights && heights->latest &&
+                      heights->prepare(mesh, d->options, accepted, *vented, *ale, dt, force.value_or(Vector{}));
+    prepare_accepted_caloric_state(warm);
     std::vector<double> conductivity_guess;
-    if (vented && vented->heights && vented->heights->latest)
+    if (warm)
     {
-        auto& heights = *vented->heights;
-        if (heights.prepare(mesh, d->options, accepted, *vented, *ale, dt, force.value_or(Vector{})))
-        {
-            auto& prior = *heights.latest;
-            auto& guess = history.thermodynamic_guess;
-            guess.cells = std::move(prior.cells);
-            guess.thermodynamic_pressure = prior.pressure;
-            history.temperature_resolution.seed_guess(std::move(prior.resolution));
-            conductivity_guess = std::move(prior.lagged_conductivity);
-            // Only the nonlinear iterate changes. Old density, velocity, EOS volumes and inventories
-            // are frozen above. Transport still starts with trial = accepted on every corrector.
-            d->publish_fields(guess, false, ale->new_cell_volumes());
-            for (size_t f = 0; f < prior.faces.size(); ++f)
-                if (!mesh.is_geometry_exterior_face(static_cast<LO>(f)))
-                    d->trial_flux.set_owned_value(static_cast<LO>(f), prior.faces[f].flux);
-            // transport_material overwrites exterior faces from this sweep and synchronizes every rank.
-            if (auto* timing = height_timing_detail::current)
-                timing->warm_started = true;
-        }
-        heights.latest.reset();
+        auto& prior = *heights->latest;
+        history.temperature_resolution.seed_guess(std::move(prior.resolution));
+        conductivity_guess = std::move(prior.lagged_conductivity);
+        // Only the nonlinear iterate changes. Old density, velocity, EOS volumes and inventories
+        // are frozen above. Transport still starts with trial = accepted on every corrector.
+        d->publish_fields(history.thermodynamic_guess, false, ale->new_cell_volumes());
+        for (size_t f = 0; f < prior.faces.size(); ++f)
+            if (!mesh.is_geometry_exterior_face(static_cast<LO>(f)))
+                d->trial_flux.set_owned_value(static_cast<LO>(f), prior.faces[f].flux);
+        // transport_material overwrites exterior faces from this sweep and synchronizes every rank.
+        if (auto* timing = height_timing_detail::current)
+            timing->warm_started = true;
     }
+    if (heights)
+        heights->latest.reset();
     if (vessel_thermal)
     {
         vessel_thermal->begin_flow_preview(mesh, d->options, accepted);
@@ -304,12 +303,22 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_stat
         d->turbulence->begin_preview(d->options, accepted, ale, vented, conductivity_guess);
 }
 
-void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_caloric_state()
+void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_accepted_caloric_state(bool warm)
 {
     collective_detail::collective_local_validation(mesh, "Accepted low-Mach caloric state",
         [&]
         {
-            history.thermodynamic_guess = accepted;
+            if (warm)
+            {
+                auto& prior = *vented->heights->latest;
+                history.thermodynamic_guess = {.cells = std::move(prior.cells),
+                    .thermodynamic_pressure = prior.pressure,
+                    .time = accepted.time,
+                    .revision = accepted.revision,
+                    .qbmm_families = accepted.qbmm_families};
+            }
+            else
+                history.thermodynamic_guess = accepted;
             wall_energy.resize(vessel_thermal ? nc : 0, 0.0);
             turb_energy.resize(d->turbulence ? nc : 0, 0.0);
             turb_recipient.resize(d->turbulence ? nc : 0, 0);
@@ -511,7 +520,7 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_preview() -> T
             for (size_t f = 0; f < staged.face_flux.size(); ++f)
                 staged.face_flux[f] = d->trial_flux.local_value(static_cast<LO>(f));
             if (vented && vented->heights)
-                capture_height_seed();
+                capture_height_seed(trial.cells);
             if (!qbmm_families.empty())
             {
                 qbmm_detail::validate_stamps(d->options, trial);

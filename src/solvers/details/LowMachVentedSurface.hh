@@ -60,9 +60,8 @@ struct SIMPLEFLUID_SOLVERS_LOCAL HeightSeed
     std::vector<double> lagged_conductivity; ///< Eddy conductivity guess on owned cells, W/(m K).
     std::vector<Face> faces;
 
-    void capture(const Mesh& mesh, const Flow::State& trial, const Flow::Traits::vector_cell_type& velocity,
-        const Flow::Traits::scalar_face_type& flux, std::span<const double> sweep,
-        std::vector<std::vector<double>>&& recovered);
+    void capture_faces(const Mesh& mesh, const Flow::Traits::vector_cell_type& velocity,
+        const Flow::Traits::scalar_face_type& flux, std::span<const double> sweep);
     [[nodiscard]] bool admissible(const Flow::Options& options, size_t cell, Flow::Vector velocity, double gauge) const;
     [[nodiscard]] bool prepare(
         const Mesh& mesh, const Flow::Options& options, const Flow::State& accepted, std::span<const double> sweep);
