@@ -849,11 +849,13 @@ TEST(LowMachPressureContractsTest, AnchoredMaterialRetainsCarrierDifferenceAfter
 TEST(LowMachPressureContractsTest, MovingAnchorProjectsRelativeMaterialAndKeepsAbsoluteWallRates)
 {
     Fixture f;
+    f.nonunit_oracle(f.project(f.linear()), .5);
+    f.reset_outputs();
     S::PlanarALEMeshMotion<Pressure::Pack> motion(f.grid);
     motion.begin_trial(5., 1.);
     const auto ale = S::FVM::make_validated_planar_ale_control_volume_state(*f.grid, motion);
     Pressure equation(f.grid);
-    Driver driver(f.grid);
+    auto& driver = f.driver;
     Pressure::FaceField reference(f.grid, 0., "moving_reference_carrier");
     const auto configure = [&](double derivative, double anchor, double pred, double target)
     {
@@ -919,6 +921,15 @@ TEST(LowMachPressureContractsTest, MovingAnchorProjectsRelativeMaterialAndKeepsA
     for (const auto face : f.corrected.owned_face_ids())
         EXPECT_EQ(f.corrected.value(face), f.predictor.value(face));
     motion.rollback_trial();
+
+    Pressure restored(f.grid);
+    std::ranges::fill(f.chi, 0.);
+    f.configure(.5, .2, .1);
+    f.reset_outputs();
+    f.nonunit_oracle(
+        driver.project(restored, {f.rho, 1., f.target, f.predictor}, Pressure::Material{f.chi, f.theta, f.slip},
+            {f.corrected, f.mechanical, f.velocity}, f.linear(), 1e-11),
+        .5);
 }
 
 TEST(LowMachPressureContractsTest, VentedCapKeepsAmbientGaugeAndReturnsIncompatibleVolume)

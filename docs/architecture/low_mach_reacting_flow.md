@@ -35,7 +35,11 @@ stencil used for pressure recovery, the predictor and viscous traction.
 Each operation borrows the current cache on the same mesh. A geometry
 change or rollback refreshes the momentum geometry and reconstructs
 the pressure equation before the next solve. A trial retains no cache
-reference.
+reference. The pressure driver persists across these changes because
+planar motion preserves maps and face indexing. It invalidates the
+numerical preconditioner on refresh. The next projection rebuilds all
+coefficients and factors while reusing compatible storage and the
+map-bound MueLu configuration.
 
 | Phase | Implementation and ownership |
 |---|---|

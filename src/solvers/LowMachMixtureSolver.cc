@@ -174,7 +174,9 @@ void LowMachMixtureSolver::Implementation::refresh_numeric_geometry()
     // Inline storage removes a rank-local outer allocation before the pressure
     // constructor enters its field/cache communication.
     pressure.emplace(mesh);
-    pressure_driver.emplace(mesh);
+    // Planar motion preserves maps and canonical face indices. Reuse the
+    // pressure graph and workspaces with a fresh numeric setup.
+    pressure_driver.invalidate_numeric_setup();
     epoch = mesh_geometry_epoch(*mesh);
 }
 

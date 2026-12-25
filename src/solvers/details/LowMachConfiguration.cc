@@ -138,7 +138,7 @@ LowMachMixtureSolver::Implementation::Implementation(
       old_u(mesh, "accepted_continuous_velocity"), pressure_gradient(mesh, "mechanical_pressure_gradient"),
       published_u(mesh, "accepted_velocity"), flux(mesh, 0.0, "accepted_volume_flux"),
       trial_flux(mesh, 0.0, "trial_volume_flux"), mass_flux(mesh, 0.0, "actual_mass_flux"), momentum(mesh),
-      momentum_driver(mesh), pressure(std::in_place, mesh), pressure_driver(std::in_place, mesh),
+      momentum_driver(mesh), pressure(std::in_place, mesh), pressure_driver(mesh),
       turbulence(turbulence_detail::State::active(this->options)
                      ? std::make_unique<turbulence_detail::State>(mesh, this->options)
                      : nullptr)

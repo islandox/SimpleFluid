@@ -37,6 +37,8 @@ public:
         const Equation::State& state, const LinearSolverOptions& options = {}, double continuity_tolerance = 1e-10);
 
 private:
+    friend class LowMachMixtureSolver;
+    SIMPLEFLUID_LOCAL void invalidate_numeric_setup();
     struct SIMPLEFLUID_SOLVERS_LOCAL Implementation;
     std::unique_ptr<Implementation> d;
 };

@@ -317,6 +317,11 @@ LowMachPressureDriver::LowMachPressureDriver(SP<const Equation::Mesh> mesh)
 
 LowMachPressureDriver::~LowMachPressureDriver() = default;
 
+void LowMachPressureDriver::invalidate_numeric_setup()
+{
+    d->solver.notify_operator_values_changed();
+}
+
 LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equation, const Equation::Input& input,
     const Equation::Mode& mode, const Equation::State& state, const LinearSolverOptions& options, double tolerance)
 {
@@ -362,7 +367,7 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
     std::vector<double> gauge_coupling, gauge_row;
     int local_nonzero_source = 0;
     const auto gauged = [&](GO row) { return (closed.vented || !closed.reactive) && row == closed.gauge; };
-    d->solver.notify_operator_values_changed();
+    invalidate_numeric_setup();
     if (closed.corrected)
     {
         if (options.backend == LinearSolverBackend::Cg || options.preconditioner == LinearPreconditioner::DIC ||
