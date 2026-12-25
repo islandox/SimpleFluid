@@ -23,7 +23,8 @@ public:
     LowMachPressureDriver(const LowMachPressureDriver&) = delete;
     LowMachPressureDriver& operator=(const LowMachPressureDriver&) = delete;
 
-    /** Assemble a fresh native operator, solve from zero and publish only validated candidates.
+    /** Assemble fresh coefficients, solve from zero and publish only validated candidates.
+     * Two-point projections may reuse the graph and local slots for the same maps and gauge.
      * With EOS linearization the caller converges physical continuity and nonlinear occupancy,
      * and adds any returned thermodynamic pressure increment to its uniform pressure.
      * Vented projection holds the ambient gauge and reports the unclosed volume rate for the

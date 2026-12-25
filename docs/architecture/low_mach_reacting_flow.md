@@ -156,7 +156,12 @@ field and synchronized gradients before the cell residuals are checked.
 This includes the caloric diagonal and the vented volume mode.
 For orthogonal interior faces the two-point assembly sizes each row from
 the retained neighbors and the diagonal after grounding. This also covers
-polygonal extrusions with more than seven neighbors.
+polygonal extrusions with more than seven neighbors. The driver keeps the
+completed graph and maps each face incidence to its local entry. A change
+of grounding or a cache miss on any rank rebuilds the graph collectively.
+Zero-mobility faces retain their slots. Every projection invalidates numeric
+preconditioners and rebuilds the coefficients, EOS diagonal and coupling to
+the gauge from the current closure.
 
 The corrected matrix can be nonsymmetric. Select GMRES or BiCGStab and
 a compatible preconditioner. CG, DIC and symmetric MueLu are rejected on

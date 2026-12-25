@@ -266,6 +266,88 @@ TEST(LowMachPressureContractsTest, NonunitMaterialFractionsPreserveCarrierFluxAn
     }
 }
 
+TEST(LowMachPressureContractsTest, RepeatedTwoPointProjectionRefreshesGroundingAndFaceCoefficients)
+{
+    Fixture fixture;
+    auto linear = fixture.linear();
+    linear.preconditioner = S::LinearPreconditioner::Jacobi;
+    linear.reuse_preconditioner = true;
+    fixture.nonunit_oracle(fixture.project(linear), .5);
+
+    const auto set_chi = [&](double lower, double upper)
+    {
+        for (size_t c = 0; c < fixture.chi.size(); ++c)
+            fixture.chi[c] = fixture.lower(static_cast<LO>(c)) ? lower : upper;
+    };
+    set_chi(.5, .25);
+    fixture.reset_outputs();
+    const auto reactive = fixture.project(linear);
+    // Material mobility is 1/8 and the two RHS entries are +/-3/4.
+    // Solving the coupled rows gives lower and upper corrections 6/7 and -12/7 Pa.
+    EXPECT_TRUE(reactive.linear.converged);
+    EXPECT_LE(reactive.maximum_linearized_continuity_residual, 1e-11);
+    EXPECT_NEAR(reactive.thermodynamic_pressure_increment, fixture.gauge_lower ? 6. / 7. : -12. / 7., 2e-11);
+    for (size_t c = 0; c < fixture.chi.size(); ++c)
+    {
+        const auto cell = static_cast<LO>(c);
+        EXPECT_NEAR(fixture.mechanical.value(cell) + reactive.thermodynamic_pressure_increment,
+            fixture.lower(cell) ? 6. / 7. : -12. / 7., 2e-11);
+    }
+
+    fixture.configure(0., 0., .1);
+    fixture.reset_outputs();
+    const auto isolated = fixture.project(linear);
+    EXPECT_EQ(isolated.linear.preconditioner_builds, 1u);
+    fixture.zero_theta_oracle(isolated);
+
+    // A finite face coefficient and finite susceptibility overflow the lower
+    // row diagonal. Fail collectively and keep the last published fields.
+    constexpr double maximum = std::numeric_limits<double>::max();
+    fixture.rho.owned_data().putScalar(.25);
+    fixture.rho.sync_ghosts();
+    fixture.configure(.375 * maximum, 0., 0.);
+    set_chi(.625 * maximum, 0.);
+    const auto published = fixture.snapshot();
+    EXPECT_THROW((void) fixture.project(linear), std::exception);
+    fixture.unchanged(published);
+
+    fixture.rho.owned_data().putScalar(2.);
+    fixture.rho.sync_ghosts();
+    fixture.configure(0., 0., .1);
+    set_chi(.5, .25);
+    fixture.reset_outputs();
+    fixture.zero_theta_oracle(fixture.project(linear));
+
+    fixture.configure(2., .2, .1);
+    set_chi(0., 0.);
+    fixture.reset_outputs();
+    fixture.nonunit_oracle(fixture.project(linear), 2.);
+}
+
+TEST(LowMachPressureContractsTest, TwoPointProjectionAgreesOnRebuildWithDifferentDriverHistories)
+{
+    Fixture f;
+    Driver cold(f.grid);
+    for (size_t c = 0; c < f.chi.size(); ++c)
+        f.chi[c] = f.lower(static_cast<LO>(c)) ? .5 : .25;
+    // Keep both off-rank columns in the graph even at zero mobility.
+    f.configure(0., 0., .1);
+    f.zero_theta_oracle(f.project(f.linear()));
+    f.configure(.5, .2, .1);
+    f.reset_outputs();
+    // At four ranks the empty owner alone has no graph for this projection.
+    auto& driver = f.grid->owned_cell_map()->getComm()->getRank() == f.bad_rank ? cold : f.driver;
+    const auto projected = driver.project(f.equation, {f.rho, 1., f.target, f.predictor},
+        Pressure::Material{f.chi, f.theta, f.slip}, {f.corrected, f.mechanical, f.velocity}, f.linear(), 1e-11);
+    EXPECT_TRUE(projected.linear.converged);
+    for (size_t c = 0; c < f.chi.size(); ++c)
+    {
+        const auto cell = static_cast<LO>(c);
+        EXPECT_NEAR(f.mechanical.value(cell) + projected.thermodynamic_pressure_increment,
+            f.lower(cell) ? 6. / 7. : -12. / 7., 2e-11);
+    }
+}
+
 TEST(LowMachPressureContractsTest, KineticProjectionPreservesTheDirectlyTransportedAnchor)
 {
     Fixture f;

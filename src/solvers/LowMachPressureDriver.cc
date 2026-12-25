@@ -6,6 +6,7 @@
 #include "equations/CollectiveValidation.hh"
 #include "equations/EquationValidation.hh"
 #include "equations/details/LinearSolverOptionAgreement.hh"
+#include "parallel/CollectiveAgreement.hh"
 #include "solvers/BelosLinearSolver.hh"
 #include "solvers/details/AssembledPressureOperator.hh"
 #include "utils/CompensatedSum.hh"
@@ -16,6 +17,7 @@
 #include <cmath>
 #include <limits>
 #include <map>
+#include <optional>
 #include <stdexcept>
 
 namespace SimpleFluid::Reacting
@@ -27,10 +29,24 @@ struct LowMachPressureDriver::Implementation
     using GO = Pack::global_ordinal_type;
     using Matrix = Pack::matrix_type;
 
+    struct OrthogonalAssembly
+    {
+        static constexpr size_t missing = std::numeric_limits<size_t>::max();
+        Teuchos::RCP<Matrix> matrix;
+        std::optional<GO> gauge;
+        LO gauge_row = -1;
+        std::vector<size_t> diagonal;
+        std::vector<std::array<size_t, 2>> neighbors;
+    };
+
     SP<const Equation::Mesh> mesh;
     Equation::ScalarField correction;
     Equation::VectorField gradient;
     BelosLinearSolver<Equation::Pack> solver;
+    OrthogonalAssembly orthogonal;
+
+    OrthogonalAssembly prepare_orthogonal(const Equation::Closure& closed, std::optional<GO> gauge) const;
+    Teuchos::RCP<Matrix> orthogonal_matrix(const Equation::Closure& closed, std::vector<double>& gauge_coupling);
 
     Teuchos::RCP<Matrix> corrected_matrix(const Equation& equation, const Equation::Closure& closed,
         std::vector<double>& gauge_column, std::vector<double>& gauge_row) const;
@@ -41,6 +57,136 @@ struct LowMachPressureDriver::Implementation
     {
     }
 };
+
+// The topology fixes the column pattern, including zero-mobility faces.
+// Grounding eliminates one column and replaces its row by the identity.
+auto LowMachPressureDriver::Implementation::prepare_orthogonal(
+    const Equation::Closure& closed, std::optional<GO> gauge) const -> OrthogonalAssembly
+{
+    const auto cells = mesh->owned_cell_map();
+    const auto overlap = mesh->overlap_cell_map();
+    const auto nc = mesh->num_owned_cells();
+    OrthogonalAssembly assembly;
+    assembly.gauge = gauge;
+    if (gauge)
+        assembly.gauge_row = cells->getLocalElement(*gauge);
+    const auto visit = [&](auto&& add)
+    {
+        for (size_t f = 0; f < closed.faces.size(); ++f)
+        {
+            const auto& law = closed.faces[f];
+            if (law.owner < 0)
+                continue;
+            const std::array endpoints{law.owner, law.neighbor};
+            for (size_t side = 0; side < endpoints.size(); ++side)
+            {
+                const auto row = endpoints[side];
+                if (static_cast<size_t>(row) >= nc || row == assembly.gauge_row)
+                    continue;
+                const auto column = overlap->getGlobalElement(endpoints[1 - side]);
+                if (gauge != column)
+                    add(f, side, row, column);
+            }
+        }
+    };
+    collective_detail::collective_local_validation(*mesh, "Low-Mach pressure graph preparation",
+        [&]
+        {
+            std::vector<std::vector<GO>> columns(nc);
+            visit([&](size_t, size_t, LO row, GO column) { columns[row].push_back(column); });
+            Teuchos::Array<size_t> widths(nc);
+            for (size_t c = 0; c < nc; ++c)
+                widths[c] = columns[c].size() + 1;
+            assembly.matrix = Teuchos::rcp(new Matrix(cells, widths()));
+            std::vector<double> zeros;
+            for (size_t c = 0; c < nc; ++c)
+            {
+                const auto gid = cells->getGlobalElement(static_cast<LO>(c));
+                columns[c].push_back(gid);
+                zeros.resize(widths[c], 0.);
+                assembly.matrix->insertGlobalValues(
+                    gid, Teuchos::arrayViewFromVector(columns[c]), Teuchos::arrayViewFromVector(zeros));
+            }
+        });
+    SimpleFluid::detail::collective_stage(
+        *cells->getComm(), [] { return std::runtime_error("Low-Mach pressure graph failed on another rank."); },
+        [&]
+        {
+            assembly.matrix->fillComplete();
+            const auto graph = assembly.matrix->getCrsGraph()->getLocalGraphHost();
+            const auto col_map = assembly.matrix->getColMap();
+            const auto slot = [&](LO row, GO column)
+            {
+                const auto begin = graph.row_map(row), end = graph.row_map(row + 1);
+                const auto lid = col_map->getLocalElement(column);
+                for (size_t i = begin; i < end; ++i)
+                    if (graph.entries(i) == lid)
+                        return i;
+                throw std::logic_error("Low-Mach pressure graph lost an assembled entry.");
+            };
+            assembly.diagonal.resize(nc);
+            for (size_t c = 0; c < nc; ++c)
+            {
+                const auto row = static_cast<LO>(c);
+                assembly.diagonal[c] = slot(row, cells->getGlobalElement(row));
+            }
+            assembly.neighbors.resize(closed.faces.size(), {OrthogonalAssembly::missing, OrthogonalAssembly::missing});
+            visit([&](size_t f, size_t side, LO row, GO column) { assembly.neighbors[f][side] = slot(row, column); });
+        });
+    return assembly;
+}
+
+auto LowMachPressureDriver::Implementation::orthogonal_matrix(
+    const Equation::Closure& closed, std::vector<double>& gauge_coupling) -> Teuchos::RCP<Matrix>
+{
+    const auto gauge = closed.vented || !closed.reactive ? std::optional<GO>{closed.gauge} : std::nullopt;
+    const auto cells = mesh->owned_cell_map();
+    const int miss = orthogonal.matrix.is_null() || orthogonal.gauge != gauge ||
+                     orthogonal.matrix->getRowMap().getRawPtr() != cells.getRawPtr();
+    int rebuild = 0;
+    Teuchos::reduceAll(*cells->getComm(), Teuchos::REDUCE_MAX, 1, &miss, &rebuild);
+    if (rebuild)
+        orthogonal = prepare_orthogonal(closed, gauge);
+
+    collective_detail::collective_local_validation(*mesh, "Low-Mach pressure row assembly",
+        [&]
+        {
+            const auto nc = mesh->num_owned_cells();
+            if (closed.vented)
+                gauge_coupling.resize(nc);
+            const auto values = orthogonal.matrix->getLocalValuesHost(Tpetra::Access::OverwriteAll);
+            std::fill_n(values.data(), values.extent(0), 0.);
+            // Distinct faces may contribute to the same packed row/column pair.
+            for (size_t f = 0; f < closed.faces.size(); ++f)
+            {
+                const auto& law = closed.faces[f];
+                if (law.owner < 0)
+                    continue;
+                const double coefficient = law.material_mobility();
+                const std::array endpoints{law.owner, law.neighbor};
+                for (size_t side = 0; side < endpoints.size(); ++side)
+                {
+                    const auto row = endpoints[side];
+                    if (static_cast<size_t>(row) >= nc || row == orthogonal.gauge_row)
+                        continue;
+                    values(orthogonal.diagonal[row]) += coefficient;
+                    const auto column = orthogonal.neighbors[f][side];
+                    if (column != OrthogonalAssembly::missing)
+                        values(column) -= coefficient;
+                    else if (closed.vented)
+                        gauge_coupling[row] += coefficient;
+                }
+            }
+            for (size_t c = 0; c < nc; ++c)
+            {
+                auto& diagonal = values(orthogonal.diagonal[c]);
+                diagonal = static_cast<LO>(c) == orthogonal.gauge_row ? 1. : diagonal + closed.eos_diagonal[c];
+                if (!std::isfinite(diagonal) || diagonal <= 0.)
+                    throw std::invalid_argument("Pressure row is not finitely representable and positive.");
+            }
+        });
+    return orthogonal.matrix;
+}
 
 // Factor the full pressure operator as a divergence of face responses times
 // the cached pressure/gradient reconstruction. The second-ring columns are
@@ -208,7 +354,6 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
         collective_detail::require_uniform_linear_options(mesh, options, "Pressure");
 
     auto closed = equation.close(input, mode, tolerance);
-    const auto overlap = mesh.overlap_cell_map();
     const auto nc = mesh.num_owned_cells();
     Teuchos::RCP<Pack::matrix_type> matrix;
     auto rhs = Teuchos::rcp(new Pack::vector_type(map));
@@ -216,6 +361,7 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
     std::vector<double> gauge_coupling, gauge_row;
     int local_nonzero_source = 0;
     const auto gauged = [&](GO row) { return (closed.vented || !closed.reactive) && row == closed.gauge; };
+    d->solver.notify_operator_values_changed();
     if (closed.corrected)
     {
         if (options.backend == LinearSolverBackend::Cg || options.preconditioner == LinearPreconditioner::DIC ||
@@ -224,57 +370,7 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
         matrix = d->corrected_matrix(equation, closed, gauge_coupling, gauge_row);
     }
     else
-    {
-        collective_detail::collective_local_validation(mesh, "Low-Mach pressure row assembly",
-            [&]
-            {
-                std::vector<std::vector<GO>> columns(nc);
-                std::vector<std::vector<double>> entries(nc);
-                std::vector<double> diagonal(nc, 0.0);
-                if (closed.vented)
-                    gauge_coupling.resize(nc);
-                for (const auto& law : closed.faces)
-                {
-                    if (law.owner < 0)
-                        continue;
-                    const double coefficient = law.material_mobility();
-                    for (int side = 0; side < 2; ++side)
-                    {
-                        const LO cell = side == 0 ? law.owner : law.neighbor;
-                        const LO other = side == 0 ? law.neighbor : law.owner;
-                        if (static_cast<size_t>(cell) >= nc || gauged(map->getGlobalElement(cell)))
-                            continue;
-                        diagonal[cell] += coefficient;
-                        const GO column = overlap->getGlobalElement(other);
-                        if (!gauged(column))
-                        {
-                            columns[cell].push_back(column);
-                            entries[cell].push_back(-coefficient);
-                        }
-                        else if (closed.vented)
-                            gauge_coupling[cell] += coefficient;
-                    }
-                }
-                // Orthogonal polygonal extrusions can also have more than
-                // seven neighbors. Count the retained entries after grounding.
-                Teuchos::Array<size_t> widths(nc);
-                for (size_t c = 0; c < nc; ++c)
-                    widths[c] = columns[c].size() + 1;
-                matrix = Teuchos::rcp(new Pack::matrix_type(map, widths()));
-                for (size_t c = 0; c < nc; ++c)
-                {
-                    const GO row = map->getGlobalElement(static_cast<LO>(c));
-                    const double coefficient = gauged(row) ? 1 : diagonal[c] + closed.eos_diagonal[c];
-                    if (!std::isfinite(coefficient) || coefficient <= 0)
-                        throw std::invalid_argument("Pressure row is not finitely representable and positive.");
-                    columns[c].push_back(row);
-                    entries[c].push_back(coefficient);
-                    matrix->insertGlobalValues(
-                        row, Teuchos::arrayViewFromVector(columns[c]), Teuchos::arrayViewFromVector(entries[c]));
-                }
-            });
-        matrix->fillComplete();
-    }
+        matrix = d->orthogonal_matrix(closed, gauge_coupling);
     collective_detail::collective_local_validation(mesh, "Low-Mach pressure right-hand side",
         [&]
         {
@@ -292,7 +388,6 @@ LowMachPressureDriver::Result LowMachPressureDriver::project(const Equation& equ
             }
         });
     d->correction.owned_data().putScalar(0);
-    d->solver.notify_operator_values_changed();
     // Use an L2 residual allowance of one eighth of the physical gate when the
     // RHS alone would demand sub-roundoff accuracy. Recovery checks the original gate.
     Result result;
