@@ -604,11 +604,25 @@ SIMPLEFLUID_SOLVERS_LOCAL void publish_receipts(EqmomTransportResult& result, co
     std::vector<std::vector<double>>& escaped)
 {
     const auto& schema = *result.state.schema;
+    std::vector<double> zero_channels;
+    if (receipts.empty() && !result.owned_faces.empty())
+    {
+        // No active donor in the entire interval. Certify the common zero
+        // packet once and keep a full set of channels for every direction.
+        zero_channels.resize(layout.total_channels);
+        (void) certify_eqmom_channels(schema, layout, zero_channels, 0.);
+    }
     for (size_t f = 0; f < result.owned_faces.size(); ++f)
     {
         for (size_t side = 0; side < directions; ++side)
         {
             auto& packet = side == 0 ? result.owned_faces[f].forward : result.owned_faces[f].backward;
+            if (receipts.empty())
+            {
+                packet.channels = zero_channels;
+                continue;
+            }
+            packet.channels.resize(layout.total_channels);
             const size_t offset = (f * directions + side) * packet_layout.columns;
             const auto amount = [&](size_t q)
             {
@@ -616,7 +630,6 @@ SIMPLEFLUID_SOLVERS_LOCAL void publish_receipts(EqmomTransportResult& result, co
                 require(std::isfinite(value), "EQMOM kinetic interval receipt is not representable.");
                 return value;
             };
-            packet.channels.resize(layout.total_channels);
             for (size_t q = 0; q < layout.total_channels; ++q)
                 packet.channels[q] = amount(q);
             packet.material_volume_m3 = amount(packet_layout.volume);
@@ -684,8 +697,7 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
             "EQMOM kinetic Beta reduction central defect");
     }
 
-    const Import cell_import(mesh.owned_cell_map(), mesh.overlap_cell_map());
-    const Import face_import(mesh.owned_face_map(), mesh.overlap_face_map());
+    std::optional<Import> cell_import, face_import;
     const auto& comm = *mesh.owned_cell_map()->getComm();
     EqmomTransportResult result;
     std::optional<EqmomExpandedLayout> layout;
@@ -713,16 +725,10 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
                 interval_reduction.resize(layout->total_channels);
             }
             packet_layout.emplace(layout->total_channels, planar && planar->split_carrier_material_volume);
-            packet_exchange.emplace(face_import, directions * packet_layout->columns);
-            receipts.resize(mesh.num_owned_faces() * directions * packet_layout->columns);
             local.resize(fields.cells.size());
-            remainders.resize(fields.cells.size());
         });
 
     std::vector<std::array<Sum, 2>> pressure;
-    if (fields.native_pressure_receipts)
-        collective_detail::collective_local_validation(
-            mesh, "EQMOM kinetic pressure receipt buffers", [&] { pressure.resize(mesh.num_owned_faces()); });
     size_t halo_capacity = 0;
     double remaining = duration_s;
     while (remaining > 0)
@@ -772,15 +778,29 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
             break;
         }
 
+        // The global sample count controls entry, including on ranks with no donors.
+        if (!packet_exchange)
+        {
+            cell_import.emplace(mesh.owned_cell_map(), mesh.overlap_cell_map());
+            face_import.emplace(mesh.owned_face_map(), mesh.overlap_face_map());
+        }
         collective_detail::collective_local_validation(mesh, "EQMOM kinetic active donor halo buffers",
             [&]
             {
+                if (!packet_exchange)
+                {
+                    packet_exchange.emplace(*face_import, directions * packet_layout->columns);
+                    receipts.resize(mesh.num_owned_faces() * directions * packet_layout->columns);
+                    remainders.resize(fields.cells.size());
+                    if (fields.native_pressure_receipts)
+                        pressure.resize(mesh.num_owned_faces());
+                }
                 if (capacity != halo_capacity)
                 {
                     (void) checked_eqmom_count(sample_offset(capacity));
                     (void) checked_eqmom_count(directions * capacity);
-                    trace_exchange.emplace(cell_import, sample_offset(capacity));
-                    speed_exchange.emplace(face_import, directions * capacity);
+                    trace_exchange.emplace(*cell_import, sample_offset(capacity));
+                    speed_exchange.emplace(*face_import, directions * capacity);
                     halo_capacity = capacity;
                 }
                 stage_traces(result.state, local, capacity, trace_exchange->write());

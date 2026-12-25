@@ -668,6 +668,53 @@ TEST(LowMachEqmomTransportTest, KineticHaloGrowsWhenTwoSegmentsMeetAcrossOwners)
         }
 }
 
+TEST(LowMachEqmomTransportTest, EmptyKineticIntervalKeepsWorkAndPopulatesEveryReceipt)
+{
+    Problem problem(cartesian({0., 1., 2.}), {beta(0., 1.), tail(1.)});
+    check_ownership(*problem.mesh, 2, 2);
+    problem.fields.native_pressure_receipts = true;
+    const EqmomExpandedLayout layout(*problem.fields.schema);
+    for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+    {
+        problem.set(c, problem.blank());
+        problem.fields.cells[c].advected_material_volume_m3 = .125;
+    }
+    for (const LO face : problem.carrier.owned_face_ids())
+        problem.flux_between(face, 2., [](const Vector& p) { return p.x < 1.; });
+
+    EqmomKineticOptions options;
+    options.max_substeps = 1;
+    options.slip = [](const auto&, const auto&) -> Vector { throw std::logic_error("No kinetic samples expected."); };
+    const auto result = problem.advance(Method::Kinetic, 1., options);
+    EXPECT_EQ(result.substep_durations_s, (std::vector<double>{1.}));
+    EXPECT_EQ(result.euler_stages, 1u);
+    EXPECT_EQ(result.maximum_cfl, 0.);
+    check_conservation(problem, result);
+    for (const auto& cell : result.state.cells)
+    {
+        EXPECT_EQ(cell.advected_material_volume_m3, .125);
+        EXPECT_EQ(cell.number, 0.);
+    }
+    EXPECT_EQ(result.owned_faces.size(), problem.mesh->num_owned_faces());
+    for (const auto& face : result.owned_faces)
+    {
+        EXPECT_EQ(face.integrated_theta, 0.);
+        EXPECT_EQ(face.integrated_slip_volume_m3, 0.);
+        for (const auto* packet : {&face.forward, &face.backward})
+        {
+            EXPECT_EQ(packet->channels, std::vector<double>(layout.total_channels));
+            EXPECT_EQ(packet->mass_kg, 0.);
+            EXPECT_EQ(packet->material_volume_m3, 0.);
+            EXPECT_EQ(packet->carrier_material_volume_m3, 0.);
+            EXPECT_EQ(packet->momentum, (std::array<double, 3>{}));
+            EXPECT_EQ(packet->drift_momentum, (std::array<double, 3>{}));
+        }
+    }
+    if (!problem.fields.cells.empty() && problem.mesh->cell_centroid(LO{0}).x < 1.)
+        problem.fields.cells.front().shape.extra_scalars.pop_back();
+    EXPECT_ANY_THROW((void) problem.advance(Method::Kinetic, 1., options));
+}
+
 TEST(LowMachEqmomTransportTest, ClosedMinimumDiracCrossesIntoAnEmptyCell)
 {
     constexpr double minimum_mass = .5, initial_count = .5, rate = .25, dt = .5;
