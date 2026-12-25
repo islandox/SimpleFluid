@@ -7,8 +7,11 @@
 
 #include "equations/CollectiveValidation.hh"
 #include "equations/EquationValidation.hh"
+#include "parallel/CollectiveAgreement.hh"
+#include "utils/DEBUG_MACROS.h"
 
 #include <cmath>
+#include <cstddef>
 #include <stdexcept>
 
 namespace SimpleFluid
@@ -39,34 +42,44 @@ void VariableDensityMomentumEquation<Pack, MeshType>::prepare_step(
             same_mesh(scratch.old_component);
             same_mesh(scratch.unit_advection_weight);
             same_mesh(scratch.force_density);
-            for (const auto face : input.mass_flux.owned_face_ids())
-                if (!std::isfinite(input.mass_flux.value(face)))
-                    throw std::invalid_argument("Momentum mass flux must be finite.");
+            {
+                const auto mass_rates = input.mass_flux.owned_read_view();
+                for (const auto face : input.mass_flux.owned_face_ids())
+                    if (!std::isfinite(mass_rates(input.mass_flux.owned_row(face), 0)))
+                        throw std::invalid_argument("Momentum mass flux must be finite.");
+            }
             if (input.bidirectional_mass_flux)
             {
                 const auto& counterflow = *input.bidirectional_mass_flux;
                 same_mesh(counterflow);
+                const auto rates = counterflow.owned_read_view();
                 for (const auto face : counterflow.owned_face_ids())
                 {
-                    const auto rate = counterflow.value(face);
+                    const auto rate = rates(counterflow.owned_row(face), 0);
                     if (!std::isfinite(rate) || rate < 0 || (rate != 0 && !d_mesh->is_interior_face(face)))
                         throw std::invalid_argument(
                             "Momentum counterflow requires a finite nonnegative interior rate.");
                 }
             }
+            const auto old_density = input.old_density.owned_read_view();
+            const auto density = input.density.owned_read_view();
+            const auto viscosity = input.dynamic_viscosity.owned_read_view();
+            const auto old_velocity = input.old_velocity.owned_read_view();
+            const auto force_density = scratch.force_density.owned_write_view();
             for (size_t c = 0; c < d_mesh->num_owned_cells(); ++c)
             {
                 const auto cell = static_cast<local_ordinal_type>(c);
-                if (!std::isfinite(input.old_density.value(cell)) || input.old_density.value(cell) <= 0 ||
-                    !std::isfinite(input.density.value(cell)) || input.density.value(cell) <= 0 ||
-                    !std::isfinite(input.dynamic_viscosity.value(cell)) || input.dynamic_viscosity.value(cell) < 0)
+                const auto rho_old = old_density(c, 0), rho = density(c, 0), mu = viscosity(c, 0);
+                if (!std::isfinite(rho_old) || rho_old <= 0 || !std::isfinite(rho) || rho <= 0 || !std::isfinite(mu) ||
+                    mu < 0)
                     throw std::invalid_argument("Momentum density must be positive and viscosity nonnegative.");
-                const auto velocity = input.old_velocity.value(cell);
+                const vector_type velocity{old_velocity(c, 0), old_velocity(c, 1), old_velocity(c, 2)};
                 const auto force = input.force ? input.force(cell) : vector_type{};
                 for (size_t axis = 0; axis < 3; ++axis)
                     if (!std::isfinite(velocity.component(axis)) || !std::isfinite(force.component(axis)))
                         throw std::invalid_argument("Momentum velocity and force must be finite.");
-                scratch.force_density.set_owned_value(cell, force);
+                for (size_t axis = 0; axis < 3; ++axis)
+                    force_density(c, axis) = force.component(axis);
             }
         });
     collective_detail::require_uniform_value(*d_mesh, input.time_step, "Variable-density momentum timestep");
@@ -86,26 +99,40 @@ auto VariableDensityMomentumEquation<Pack, MeshType>::close_component(
     if (axis >= 3)
         throw std::out_of_range("Variable-density momentum component must be in [0, 2].");
 
-    for (size_t c = 0; c < d_mesh->num_owned_cells(); ++c)
-    {
-        const auto cell = static_cast<local_ordinal_type>(c);
-        scratch.old_component.set_owned_value(cell, input.old_velocity.value(cell).component(axis));
-    }
+    auto closed = detail::collective_stage(
+        *d_mesh->owned_cell_map()->getComm(),
+        [] { return std::runtime_error("Variable-density momentum component preparation failed on another rank."); },
+        [&]
+        {
+            const auto old_velocity = input.old_velocity.owned_read_view();
+            const auto old_component = scratch.old_component.owned_write_view();
+            for (size_t c = 0; c < d_mesh->num_owned_cells(); ++c)
+                old_component(c, 0) = old_velocity(c, axis);
+
+            return ClosedComponent{
+                .terms = {.history = {scratch.old_component, input.time_step},
+                    .face_fluxes = input.mass_flux,
+                    .coefficients = {input.density, scratch.unit_advection_weight, input.dynamic_viscosity,
+                        &input.old_density},
+                    .sources = {.source =
+                                    [force = scratch.force_density.local_read_view(), axis](local_ordinal_type cell)
+                                {
+                                    CHECK_BOUNDS(cell, 0, static_cast<std::ptrdiff_t>(force.extent(0)));
+                                    return force(cell, axis);
+                                }}},
+                .boundary = {.condition =
+                                 [&boundary = input.boundary, axis](int patch, size_t face)
+                             {
+                                 return boundary ? boundary(patch, face, axis)
+                                                 : BoundaryCondition{BoundaryConditionType::Neumann, 0};
+                             },
+                    .value = [&value = input.boundary_value, axis](int patch, size_t face)
+                    { return value ? value(patch, face, axis) : scalar_type{}; }},
+                .options = {.correction = {input.treatment, &scratch.old_component}},
+                .ale = input.ale,
+                .bidirectional_mass_flux = input.bidirectional_mass_flux};
+        });
     scratch.old_component.sync_ghosts();
-    return {
-        .terms = {.history = {scratch.old_component, input.time_step},
-            .face_fluxes = input.mass_flux,
-            .coefficients = {input.density, scratch.unit_advection_weight, input.dynamic_viscosity, &input.old_density},
-            .sources = {.source = [&force = scratch.force_density, axis](local_ordinal_type cell)
-                        { return force.local_value(cell).component(axis); }}},
-        .boundary = {.condition = [&boundary = input.boundary, axis](int patch, size_t face)
-            {
-                return boundary ? boundary(patch, face, axis) : BoundaryCondition{BoundaryConditionType::Neumann, 0};
-            },
-            .value = [&value = input.boundary_value, axis](int patch, size_t face)
-            { return value ? value(patch, face, axis) : scalar_type{}; }},
-        .options = {.correction = {input.treatment, &scratch.old_component}},
-        .ale = input.ale,
-        .bidirectional_mass_flux = input.bidirectional_mass_flux};
+    return closed;
 }
 } // namespace SimpleFluid

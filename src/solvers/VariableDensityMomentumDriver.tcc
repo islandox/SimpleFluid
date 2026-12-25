@@ -10,9 +10,11 @@
 #include "equations/EquationValidation.hh"
 #include "equations/details/LinearSolverOptionAgreement.hh"
 #include "solvers/details/LowMachHeightTiming.hh"
+#include "utils/DEBUG_MACROS.h"
 
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <stdexcept>
 #include <utility>
 
@@ -45,6 +47,7 @@ void VariableDensityMomentumDriver<Pack, MeshType>::assemble_counterflow(
     collective_detail::collective_local_validation(*d_mesh, "Variable-density momentum counterflow assembly",
         [&]
         {
+            const auto rates = counterflow.local_read_view();
             for (size_t c = 0; c < geometry.volumes.size(); ++c)
             {
                 const auto row = static_cast<local_ordinal_type>(c);
@@ -54,7 +57,8 @@ void VariableDensityMomentumDriver<Pack, MeshType>::assemble_counterflow(
                     const auto& face = geometry.faces[i];
                     if (!face.interior || face.other == row)
                         continue;
-                    const auto rate = counterflow.local_value(face.face_lid);
+                    CHECK_BOUNDS(face.face_lid, 0, static_cast<std::ptrdiff_t>(rates.extent(0)));
+                    const auto rate = rates(face.face_lid, 0);
                     if (!std::isfinite(rate) || rate < 0)
                         throw std::invalid_argument("Momentum counterflow requires a synchronized interior rate.");
                     if (rate == 0)
@@ -86,7 +90,6 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance_with_b
     bool diffusion_correction_in_force)
 {
     using scalar_type = typename Pack::scalar_type;
-    using local_ordinal_type = typename Pack::local_ordinal_type;
     using Factory = FVM::TransportSystemFactory<Pack, MeshType>;
 
     collective_detail::collective_local_validation(*d_mesh, "Variable-density momentum solve inputs",
@@ -111,7 +114,6 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance_with_b
     }
     equation.prepare_step(input, d_scratch);
     d_geometry.refresh();
-    d_candidate.owned_data().update(scalar_type{1}, input.old_velocity.owned_data(), scalar_type{});
     LinearSolveSummary summary;
     for (size_t axis = 0; axis < 3; ++axis)
     {
@@ -141,15 +143,14 @@ LinearSolveSummary VariableDensityMomentumDriver<Pack, MeshType>::advance_with_b
         collective_detail::collective_local_validation(*d_mesh, "Variable-density momentum candidate",
             [&]
             {
+                const auto component_values = d_component.owned_read_view();
+                const auto candidate = d_candidate.owned_write_view();
                 for (size_t c = 0; c < d_mesh->num_owned_cells(); ++c)
                 {
-                    const auto cell = static_cast<local_ordinal_type>(c);
-                    const auto value = d_component.value(cell);
+                    const auto value = component_values(c, 0);
                     if (!std::isfinite(value))
                         throw std::runtime_error("Variable-density momentum produced nonfinite velocity.");
-                    auto u = d_candidate.value(cell);
-                    u.component(axis) = value;
-                    d_candidate.set_owned_value(cell, u);
+                    candidate(c, axis) = value;
                 }
             });
     }

@@ -67,6 +67,46 @@ TEST(VariableDensityMomentumTest, NativeStorageUsesActualOldAndNewDensityAndPhys
     momentum_balance<Handle>(grid);
 }
 
+TEST(VariableDensityMomentumTest, ReusedDriverReadsEachForceOnceAndRefreshesAllComponentsAfterRejection)
+{
+    auto grid = mesh();
+    using Traits = MeshFieldTraits<Pack, Handle>;
+    Traits::scalar_cell_type density(grid, 2., "rho"), viscosity(grid, 0., "mu");
+    Traits::scalar_face_type flux(grid, 0., "mass_flux");
+    Traits::vector_cell_type initial(grid, vec3<double>{1., 2., -3.}, "old_u"), velocity(grid, "velocity");
+    VariableDensityMomentumEquation<Pack, Handle> equation(grid);
+    VariableDensityMomentumDriver<Pack, Handle> driver(grid);
+    std::size_t calls = 0;
+    const auto advance = [&](vec3<double> force)
+    {
+        return driver.advance(equation,
+            {initial, density, density, flux, viscosity, .5,
+                [&](auto)
+                {
+                    ++calls;
+                    return force;
+                }},
+            velocity);
+    };
+    const auto check = [&](std::size_t sweeps, vec3<double> expected)
+    {
+        EXPECT_EQ(calls, sweeps * grid->num_owned_cells());
+        if (grid->num_owned_cells())
+            for (std::size_t axis = 0; axis < 3; ++axis)
+                EXPECT_NEAR(velocity.value(0).component(axis), expected.component(axis), 1e-12);
+    };
+    // With zero face rates and unit volume, delta u = dt * force / density.
+    EXPECT_TRUE(advance({4., -4., 8.}).converged);
+    check(1, {2., 1., -1.});
+    EXPECT_THROW((void) advance({4., 8., std::numeric_limits<double>::quiet_NaN()}), std::exception);
+    check(2, {2., 1., -1.});
+    if (grid->num_owned_cells())
+        initial.set_owned_value(0, {-1., -2., 3.});
+    initial.sync_ghosts();
+    EXPECT_TRUE(advance({-8., 12., 4.}).converged);
+    check(3, {-3., 1., 4.});
+}
+
 TEST(VariableDensityMomentumTest, CanonicalFaceMassFluxIsNotMultipliedByDensityAgain)
 {
     auto geometry = std::make_shared<Handle::Cartesian>(Vec3D<ArrReal>{{{0, 1, 2}, {0, 1}, {0, 1}}});
