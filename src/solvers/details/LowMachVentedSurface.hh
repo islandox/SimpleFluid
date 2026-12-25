@@ -96,7 +96,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL CoupledStep
     {
         double pressure = 0., source_mass = 0., specific_volume = 0., slope = 0.;
         bool occupied = false, forming = false;
-        double update(double p, double source, double mass, double volume);
+        double update(double p, double source, double mass, double volume, double fixed_compliance, bool producing);
     };
     std::vector<GasResponse> response;
     // The column depth divided by the distance travelled in dt by

@@ -285,7 +285,8 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::finish_face_momentum(
 // Estimate the pressure response of gas appearance from two actual source
 // sweeps. Use only stabilizing secants, and retain the last resolved slope
 // when differencing nearby pressures would amplify roundoff.
-double vented_detail::CoupledStep::GasResponse::update(double p, double source, double mass, double volume)
+double vented_detail::CoupledStep::GasResponse::update(
+    double p, double source, double mass, double volume, double fixed_compliance, bool producing)
 {
     // A disappearing phase uses the last occupied specific volume. Difference
     // the source mass alone, since the EOS already differentiates fixed stock.
@@ -298,10 +299,19 @@ double vented_detail::CoupledStep::GasResponse::update(double p, double source, 
     {
         const double response = specific_volume * ((source_mass - source) / (p - pressure));
         if (std::isfinite(response) && response >= 0.)
-            slope = response;
+        {
+            // Two samples on a nearly flat part of a birth law can lose
+            // most of a resolved response just as pressure rises towards
+            // shutoff. Limit the loss only below the geometric mean of
+            // the preceding dominant slope and fixed-stock compliance.
+            const bool collapse = forming && producing && p > pressure && slope > fixed_compliance &&
+                                  response < slope / 2. && response < std::sqrt(slope) * std::sqrt(fixed_compliance);
+            slope = collapse ? slope / 2. : response;
+        }
     }
     pressure = p;
     source_mass = source;
+    forming = producing;
     return slope;
 }
 
@@ -403,15 +413,14 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
                                                     (response.source_mass > 0.) != (source_mass.value() > 0.) ||
                                                     (response.source_mass < 0.) != (source_mass.value() < 0.);
                         response.occupied = mass > 0.;
-                        response.forming = forming;
                         // At onset the liquid pressure seen by the birth law can
                         // still lag the projected mechanical pressure. Pair the
                         // mass sample with the rate input on that first sweep too.
                         const double p =
                             forming ? guess.phases.at(eqmom_sources->dissolved_phase).absolute_pressure
                                     : history.thermodynamic_guess.thermodynamic_pressure + guess.mechanical_pressure;
-                        momentum.volume_susceptibility[c] +=
-                            response.update(p, source_mass.value(), mass, phase_volume);
+                        momentum.volume_susceptibility[c] += response.update(
+                            p, source_mass.value(), mass, phase_volume, -thermal[c].derivative, forming);
                     }
                 }
                 local_work += thermal[c].work;

@@ -200,6 +200,18 @@ continuity target, source receipts and pressure work use the actual
 transported and reacted state. The next source guess uses the same
 projected carrier pressure as transport.
 
+On the nearly flat part of a birth law a small pressure increase can
+produce a much smaller secant just before nucleation shuts off. Dropping
+the previous response in one projection can then drive the next pressure
+past the activation threshold. Let $B$ be the preceding gas source
+response, $b$ the new stabilizing secant and $C_0$ the cell's fixed-stock
+EOS compliance, all in m³/Pa. When consecutive samples both have positive
+births and net gas production, pressure rises and $B > C_0$, use
+$\max(b,B/2)$ if $b < \sqrt{B}\sqrt{C_0}$. For positive compliances
+the threshold lies halfway between $B$ and $C_0$ on a logarithmic
+axis. Pressure reversal or a change in birth activity restores the
+ordinary rule. This adjustment affects only the Jacobian.
+
 For a provisional height move after activation, let $C$ be the sum of
 the linearized cell volume susceptibilities in m³/Pa, $M$ the accepted
 mass and $A$ the cap area. Define

@@ -2700,7 +2700,7 @@ TEST_F(LowMachVentedSurfaceEscape, CoupledPicardScreenedStepRespectsDirectionAnd
 TEST_F(LowMachVentedSurfaceEscape, CoupledPicardNucleationClosesAfterActivationAndPressureReversals)
 {
     using Column = NucleatingColumn;
-    for (const double rate : {15000., 25000., 35000., 37500.})
+    for (const double rate : {15000., 25000., 32000., 32500., 35000., 37500.})
     {
         SCOPED_TRACE(rate);
         Column column(HeightCoupling::CoupledPicard, rate);
