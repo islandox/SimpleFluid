@@ -10,10 +10,12 @@
 #include "solvers/details/LowMachSourceStage.hh"
 #include "solvers/details/LowMachTransportConsistency.hh"
 #include "solvers/details/LowMachVentedSurface.hh"
+#include "utils/DEBUG_MACROS.h"
 #include "utils/details/Binary64Arithmetic.hh"
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <numeric>
@@ -363,17 +365,18 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_material_volu
     collective_detail::collective_local_validation(mesh, "Phase material EOS traces",
         [&]
         {
+            const auto trace = phase_trace.owned_write_view();
+            const auto pressures = phase_pressure ? std::optional{phase_pressure->owned_write_view()} : std::nullopt;
             for (size_t c = 0; c < nc; ++c)
             {
-                const LO cell = static_cast<LO>(c);
                 const auto& guess_phase = history.thermodynamic_guess.cells[c].phases[a];
                 const double pressure = history.thermodynamic_guess.thermodynamic_pressure +
                                         history.thermodynamic_guess.cells[c].mechanical_pressure;
                 if (capillary_family)
                 {
                     // The converged positive QBMM block owns all donor stocks.
-                    phase_trace.set_owned_value(cell, qbmm_capillary_detail::recover_donor_volume(trial.cells[c], a,
-                                                          guess_phase.temperature, pressure, d->options));
+                    trace(c, 0) = qbmm_capillary_detail::recover_donor_volume(
+                        trial.cells[c], a, guess_phase.temperature, pressure, d->options);
                     continue;
                 }
                 double temperature = guess_phase.temperature;
@@ -386,8 +389,8 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_material_volu
                                       .phases[0]
                                       .temperature;
                 }
-                phase_trace.set_owned_value(cell, temperature);
-                phase_pressure->set_owned_value(cell, pressure);
+                trace(c, 0) = temperature;
+                (*pressures)(c, 0) = pressure;
             }
         });
     phase_trace.sync_ghosts();
@@ -400,10 +403,11 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_material_volu
     collective_detail::collective_local_validation(mesh, "Phase transport stock/material-volume support",
         [&]
         {
+            const auto volume_rates = material_volume_flux.local_read_view();
             for (size_t c = 0; c < nc; ++c)
             {
-                current.adv_volumes[c][a] =
-                    old_volumes[c][a] - dt * FVM::cell_flux_balance(mesh, material_volume_flux, static_cast<LO>(c));
+                current.adv_volumes[c][a] = old_volumes[c][a] - dt * FVM::cell_flux_balance(mesh, material_volume_flux,
+                                                                         volume_rates, static_cast<LO>(c));
                 if (capillary_family)
                     check(std::isfinite(current.adv_volumes[c][a]) && current.adv_volumes[c][a] >= 0,
                         "Native capillary transport left an inadmissible work volume.");
@@ -422,6 +426,12 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::assemble_material_flu
     collective_detail::collective_local_validation(mesh, "Canonical phase material-volume packets",
         [&]
         {
+            const auto trace = phase_trace.local_read_view();
+            const auto pressures = phase_pressure ? std::optional{phase_pressure->local_read_view()} : std::nullopt;
+            const auto phase_rates = current.phase_flux[a]->local_read_view();
+            auto& fraction_field = *current.material_face_fraction[a];
+            const auto face_fractions = fraction_field.owned_write_view();
+            const auto volume_rates = material_volume_flux.owned_write_view();
             std::vector<double> x(ns);
             const auto& species = d->eos[a]->catalog().species();
             // During one phase sweep every outgoing face of a donor uses
@@ -453,8 +463,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::assemble_material_flu
                 }
                 for (double& value : x)
                     value /= amount;
-                const auto point =
-                    d->eos[a]->evaluate(phase_trace.local_value(donor), phase_pressure->local_value(donor), x);
+                const auto point = d->eos[a]->evaluate(trace(donor, 0), (*pressures)(donor, 0), x);
                 return Donor{transported_mass_density.value(), point.density};
             };
             for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
@@ -463,7 +472,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::assemble_material_flu
                 const bool wall = mesh.is_boundary_face(face);
                 if (wall && !ale)
                     continue;
-                const double phi = current.phase_flux[a]->local_value(face);
+                const double phi = phase_rates(face, 0);
                 const LO owner = mesh.owner_cell(face);
                 // A moving wall retains its owner's fraction for the absolute pressure
                 // projection. The relative phase flux at that wall is already zero.
@@ -471,7 +480,8 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::assemble_material_flu
                 double fraction, volume_flux;
                 if (capillary_family)
                 {
-                    const double volume = phase_trace.local_value(donor);
+                    CHECK_BOUNDS(donor, 0, static_cast<std::ptrdiff_t>(trace.extent(0)));
+                    const double volume = trace(donor, 0);
                     const double cell_volume = trial_volume(donor);
                     fraction = volume / cell_volume;
                     volume_flux = std::isnormal(fraction) ? phi * fraction : (phi * volume) / cell_volume;
@@ -490,8 +500,8 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::assemble_material_flu
                 }
                 check(std::isfinite(fraction) && fraction >= 0 && std::isfinite(volume_flux),
                     "Phase material-volume packet is not representable.");
-                current.material_face_fraction[a]->set_owned_value(face, fraction);
-                material_volume_flux.set_owned_value(face, volume_flux);
+                face_fractions(fraction_field.owned_row(face), 0) = fraction;
+                volume_rates(material_volume_flux.owned_row(face), 0) = volume_flux;
                 if (!std::isnormal(fraction) && volume_flux != 0)
                 {
                     auto& rates = current.small_fraction_volume_flux[a];
