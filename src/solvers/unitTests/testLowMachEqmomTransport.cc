@@ -1141,6 +1141,85 @@ TEST(LowMachEqmomTransportTest, TvdMcReturnsTheWholeUnrepresentableFacePacket)
         }
 }
 
+TEST(LowMachEqmomTransportTest, LinearVacuumDonorsKeepCanonicalReceiptsAndCfl)
+{
+    Problem problem(cartesian({0., 1., 2.}), {beta(0., 1.), tail(1.)});
+    check_ownership(*problem.mesh, 2, 2);
+    problem.fields.native_pressure_receipts = true;
+    constexpr double rate = .5, duration = 2.;
+    const auto donor = [](const Vector& center) { return center.x > 1.; };
+    for (const auto face : problem.carrier.owned_face_ids())
+        problem.flux_between(face, rate, donor);
+
+    const auto empty = problem.blank();
+    for (const auto limiter : {EqmomLinearLimiter::RealizabilityOnly, EqmomLinearLimiter::TvdMc})
+        for (const double initial_work : {0., .25})
+        {
+            SCOPED_TRACE(::testing::Message() << static_cast<int>(limiter) << ' ' << initial_work);
+            for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+            {
+                problem.set(c, empty);
+                if (donor(problem.mesh->cell_centroid(static_cast<LO>(c))))
+                    problem.fields.cells[c].advected_material_volume_m3 = initial_work;
+            }
+
+            EqmomLinearOptions options;
+            options.limiter = limiter;
+            const auto result = problem.advance(Method::Linear, duration, {}, options);
+            EXPECT_EQ(result.substep_durations_s, (std::vector<double>{1., 1.}));
+            EXPECT_EQ(result.euler_stages, 4u);
+            EXPECT_EQ(result.maximum_cfl, .5);
+            EXPECT_EQ(result.limited_donors, 0u);
+            EXPECT_EQ(result.retained_limited_donors, 0u);
+            EXPECT_EQ(result.returned_packets, 0u);
+
+            // Two half-CFL Euler stages averaged with their starting stock retain 5/8 per substep.
+            const double retained = initial_work * (.625 * .625);
+            const double sent = initial_work - retained;
+            for (std::size_t c = 0; c < result.state.cells.size(); ++c)
+            {
+                const auto& cell = result.state.cells[c];
+                EXPECT_EQ(cell.number, 0.);
+                EXPECT_EQ(cell.advected_material_volume_m3,
+                    donor(problem.mesh->cell_centroid(static_cast<LO>(c))) ? retained : sent);
+            }
+            for (const auto face : problem.carrier.owned_face_ids())
+            {
+                const auto& receipt = result.owned_faces.at(problem.carrier.owned_row(face));
+                const double oriented_rate = problem.carrier.owned_value(face);
+                EXPECT_EQ(receipt.forward.material_volume_m3, oriented_rate > 0. ? sent : 0.);
+                EXPECT_EQ(receipt.backward.material_volume_m3, oriented_rate < 0. ? sent : 0.);
+                EXPECT_EQ(receipt.integrated_theta, oriented_rate == 0. ? 0. : sent / rate);
+                EXPECT_EQ(receipt.integrated_slip_volume_m3, 0.);
+                for (const auto* packet : {&receipt.forward, &receipt.backward})
+                {
+                    EXPECT_EQ(packet->mass_kg, 0.);
+                    EXPECT_TRUE(std::ranges::all_of(packet->channels, [](double amount) { return amount == 0.; }));
+                }
+            }
+            options.max_substeps = 1;
+            EXPECT_ANY_THROW((void) problem.advance(Method::Linear, duration, {}, options));
+        }
+}
+
+TEST(LowMachEqmomTransportTest, LinearVacuumDonorStillRejectsUnrepresentableNeighborStock)
+{
+    Problem problem(cartesian({0., 1., 3.}), {beta(0., 1.), tail(1.)});
+    check_ownership(*problem.mesh, 2, 2);
+    const auto donor = [](const Vector& center) { return center.x > 1.; };
+    for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+    {
+        problem.set(c, problem.blank());
+        if (!donor(problem.mesh->cell_centroid(static_cast<LO>(c))))
+            problem.fields.cells[c].advected_material_volume_m3 = std::numeric_limits<double>::max();
+    }
+    for (const auto face : problem.carrier.owned_face_ids())
+        problem.flux_between(face, .25, donor);
+
+    // The finite native work in the narrow receiver overflows only when scaled onto the donor stencil.
+    EXPECT_ANY_THROW((void) problem.advance(Method::Linear, .5));
+}
+
 TEST(LowMachEqmomTransportTest, ThermalMixingSeparatesEosVolumeFromAdvectedVolume)
 {
     Problem problem(cartesian({0., 1., 2.}), {beta(0., 1.), tail(1.)}, true);

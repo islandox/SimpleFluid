@@ -345,13 +345,26 @@ SIMPLEFLUID_SOLVERS_LOCAL bool underresolved(double stock, double fraction, doub
            std::abs(std::fma(.5, scaled_amount, -scaled_half)) / std::abs(scaled_half) > roundoff;
 }
 
+SIMPLEFLUID_SOLVERS_LOCAL double swept_fraction(const Stencil& stencil, const Outgoing& face, double h)
+{
+    const double fraction = h * (face.rate / stencil.volume);
+    require_linear(std::isfinite(fraction) && fraction >= 0., "Invalid EQMOM linear swept fraction.");
+    return fraction;
+}
+
+SIMPLEFLUID_SOLVERS_LOCAL double neighbor_ratio(const Stencil& stencil, const Neighbor& neighbor)
+{
+    const double ratio = stencil.volume / neighbor.volume;
+    require_linear(std::isfinite(ratio) && ratio > 0., "Invalid EQMOM linear neighbor volume ratio.");
+    return ratio;
+}
+
 SIMPLEFLUID_SOLVERS_LOCAL Packet make_packet(const EqmomTransportFieldState& fields,
     const EqmomFamilyCellState& reference, const EqmomExpandedLayout& layout, const Stencil& stencil,
     const Outgoing& face, const Block& trace, double h, bool mc, bool with_drift)
 {
     Packet packet{Block(layout.total_channels + extras)};
-    const double fraction = h * (face.rate / stencil.volume);
-    require_linear(std::isfinite(fraction) && fraction >= 0., "Invalid EQMOM linear swept fraction.");
+    const double fraction = swept_fraction(stencil, face, h);
     const bool intact = face.outlet == EqmomEscapePolicy::IntactBubbles;
     // Supplied drift samples the same fraction of every bubble. After mixing, the gas volume
     // at the stage temperature and carrier pressure can differ from the carried work origin.
@@ -439,8 +452,7 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Packet> limit_donor(const EqmomTransportFi
     {
         Block adjacent(width);
         const auto& neighbor = stencil.neighbors[n];
-        const double ratio = stencil.volume / neighbor.volume;
-        require_linear(std::isfinite(ratio) && ratio > 0., "Invalid EQMOM linear neighbor volume ratio.");
+        const double ratio = neighbor_ratio(stencil, neighbor);
         for (size_t q = 0; q < width; ++q)
         {
             adjacent[q] = ratio * stocks(neighbor.cell, q);
@@ -556,6 +568,21 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Packet> limit_donor(const EqmomTransportFi
     return packets;
 }
 
+template<class Stocks>
+SIMPLEFLUID_SOLVERS_LOCAL bool empty_donor_stencil(
+    size_t stocks_width, const Stencil& stencil, size_t cell, const Stocks& stocks)
+{
+    const auto empty_row = [&](size_t row)
+    {
+        for (size_t q = 0; q < stocks_width; ++q)
+            if (stocks(row, q) != 0.)
+                return false;
+        return true;
+    };
+    return empty_row(cell) &&
+           std::ranges::all_of(stencil.neighbors, [&](const Neighbor& neighbor) { return empty_row(neighbor.cell); });
+}
+
 SIMPLEFLUID_SOLVERS_LOCAL std::vector<Block> linear_stage(const Mesh& mesh, const Face& carrier,
     EqmomTransportFieldState& stage, const EqmomExpandedLayout& layout, std::span<const Stencil> stencils,
     std::span<const double> rates, std::span<const unsigned char> escape_faces, double h, bool mc, bool with_drift,
@@ -588,11 +615,37 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Block> linear_stage(const Mesh& mesh, cons
             overlap_packets.putScalar(0.);
             auto destination = overlap_packets.getLocalViewHost(Tpetra::Access::ReadWrite);
             const auto stocks = overlap_stocks.getLocalViewHost(Tpetra::Access::ReadOnly);
+            bool certified_empty_stock = false;
             for (size_t c = 0; c < stencils.size(); ++c)
             {
                 const auto& stencil = stencils[c];
                 if (stencil.outgoing.empty())
                     continue;
+                if (stage.cells[c].number == 0. && empty_donor_stencil(stock_width, stencil, c, stocks))
+                {
+                    // Imported stocks include the carried work volume. With a zero one-ring, all bounds,
+                    // traces, and retained channels are zero once the geometric ratios are certified.
+                    for (const auto& neighbor : stencil.neighbors)
+                        (void) neighbor_ratio(stencil, neighbor);
+                    Sum retained_fraction;
+                    retained_fraction += 1.;
+                    for (const auto& face : stencil.outgoing)
+                    {
+                        retained_fraction += -swept_fraction(stencil, face, h);
+                        // A selected zero packet still has a unique canonical donor on the overlap row.
+                        destination(face.face, face.side * slot_width + packet_width) =
+                            packet_marker_value(LinearPacketMarker::Sent);
+                    }
+                    require_linear(retained_fraction.value() > 0., "EQMOM linear donor has no retained bulk volume.");
+                    if (!certified_empty_stock)
+                    {
+                        // Stage stock expansion already validated each cell's native metadata.
+                        // The zero packing and mass certificate depend only on the common schema.
+                        (void) commit_eqmom_cell(stage, stage.cells[c], Block(layout.total_channels), 0.);
+                        certified_empty_stock = true;
+                    }
+                    continue;
+                }
                 const auto packets =
                     limit_donor(stage, layout, stencil, static_cast<LO>(c), stocks, h, mc, with_drift, diagnostics);
                 for (size_t f = 0; f < packets.size(); ++f)
