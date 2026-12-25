@@ -282,11 +282,12 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::compare_sources(
     result.source_evaluations = current.iteration + 1;
     // Empty owners have no resolution rows. Decide participation in the
     // two independent witness elections from communicator-wide information.
-    const std::array local{comparison.residual, fourier.residual, fourier.fourier_uncertainty, double(local_fourier)};
-    std::array<double, 4> global;
+    const std::array local{comparison.residual, fourier.residual, fourier.fourier_uncertainty, double(local_fourier),
+        source_residual, transport_residual, shape_residual};
+    std::array<double, local.size()> global;
     const auto comm = mesh.owned_cell_map()->getComm();
     Teuchos::reduceAll(*comm, Teuchos::REDUCE_MAX, int(local.size()), local.data(), global.data());
-    const auto [gross_maximum, fourier_maximum, uncertainty, has_fourier] = global;
+    const auto [gross_maximum, fourier_maximum, uncertainty, has_fourier, source, transport, shape] = global;
     result.maximum_event_residual = gross_maximum;
     if (has_fourier)
         result.maximum_fourier_residual = fourier_maximum;
@@ -298,10 +299,10 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::compare_sources(
     auto fourier_winner = has_fourier && history.previous_transport
                               ? select_residual_winner(*comm, fourier.winner, fourier.residual, fourier_maximum)
                               : std::nullopt;
-    result.maximum_source_residual = d->maximum(source_residual);
-    result.maximum_transport_residual = d->maximum(transport_residual);
+    result.maximum_source_residual = source;
+    result.maximum_transport_residual = transport;
     if (coherent_qbmm)
-        result.maximum_shape_source_residual = d->maximum(shape_residual);
+        result.maximum_shape_source_residual = shape;
     collective_detail::collective_local_validation(mesh, "Retained source corrector receipt",
         [&]
         {

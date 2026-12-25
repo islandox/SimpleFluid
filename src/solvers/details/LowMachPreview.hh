@@ -246,9 +246,9 @@ private:
     void capture_predictor(std::vector<Vector>& predicted_velocity);
     Pressure::Mode projection_mode(const MomentumState& momentum) const;
     LowMachPressureDriver::Result project_pressure(
-        MomentumState& momentum, CellPressureGradient cell_gradient, const FaceField& predictor);
-    double update_projected_state(
-        const std::vector<Vector>& predicted_velocity, const std::vector<double>& previous_flux);
+        const MomentumState& momentum, CellPressureGradient cell_gradient, const FaceField& predictor);
+    double update_projected_state(MomentumState& momentum, const std::vector<Vector>& predicted_velocity,
+        const std::vector<double>& previous_flux);
     Outcome finish_corrector(const CorrectorState& current, const MomentumState& momentum,
         const LowMachPressureDriver::Result& projected, const std::vector<double>& previous_flux, double flux_change);
     void compare_conditioned_receipts();

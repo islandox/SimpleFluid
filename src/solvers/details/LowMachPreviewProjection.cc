@@ -15,6 +15,7 @@
 #include "solvers/details/LowMachVesselThermal.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <span>
@@ -126,7 +127,7 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::projection_mode(const
 }
 
 LowMachPressureDriver::Result LowMachMixtureSolver::Implementation::LowMachPreview::project_pressure(
-    MomentumState& momentum, CellPressureGradient cell_gradient, const FaceField& predictor)
+    const MomentumState& momentum, CellPressureGradient cell_gradient, const FaceField& predictor)
 {
     const auto pressure_mode = projection_mode(momentum);
     Pressure::Input pressure_input{d->rho, dt, momentum.target, predictor, cell_gradient};
@@ -141,19 +142,17 @@ LowMachPressureDriver::Result LowMachMixtureSolver::Implementation::LowMachPrevi
     result.pressure_linear = projected.linear;
     result.pressure_linear_rhs_norm_floor = projected.linear_rhs_norm_floor;
     result.maximum_continuity_residual = projected.maximum_continuity_residual;
-    result.maximum_occupancy_error = d->maximum(momentum.occupancy);
     if (vented)
     {
         result.vented_surface->compatible_continuity_residual = projected.maximum_compatible_continuity_residual;
         result.vented_surface->physical_continuity_scale = projected.continuity_scale;
-        momentum.compatible_occupancy = d->maximum(momentum.compatible_occupancy);
     }
 
     return projected;
 }
 
 double LowMachMixtureSolver::Implementation::LowMachPreview::update_projected_state(
-    const std::vector<Vector>& predicted_velocity, const std::vector<double>& previous_flux)
+    MomentumState& momentum, const std::vector<Vector>& predicted_velocity, const std::vector<double>& previous_flux)
 {
     bool outside = false;
     double flux_change = 0, smallest_volume = std::numeric_limits<double>::infinity();
@@ -193,15 +192,19 @@ double LowMachMixtureSolver::Implementation::LowMachPreview::update_projected_st
             for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
                 flux_change = std::max(flux_change, std::abs(rates(f, 0) - previous_flux[f]));
         });
-    double global_smallest_volume = 0;
+    // Reduce the two occupancy errors independently. Negating the local
+    // minimum lets empty ranks contribute minus infinity to that slot.
+    const std::array local{
+        flux_change, double(outside), -smallest_volume, momentum.occupancy, momentum.compatible_occupancy};
+    std::array<double, local.size()> global{};
     Teuchos::reduceAll(
-        *mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MIN, 1, &smallest_volume, &global_smallest_volume);
-    const std::array<double, 2> local{flux_change, double(outside)};
-    std::array<double, 2> global{};
-    Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, 2, local.data(), global.data());
-    if (global[1] != 0.)
+        *mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, int(local.size()), local.data(), global.data());
+    const auto [change, pressure_rejected, negative_volume, occupancy, compatible] = global;
+    result.maximum_occupancy_error = occupancy;
+    momentum.compatible_occupancy = compatible;
+    if (pressure_rejected != 0.)
         throw vented_detail::ProjectedPressureOutsideDomain(result);
-    flux_change = global[0] * dt / global_smallest_volume;
+    flux_change = change * dt / -negative_volume;
     if (provider)
         gross_residual_evaluations.back().normalized_flux_change = flux_change / d->options.volume_relative_tolerance;
     if (!fourier_residual_evaluations.empty())

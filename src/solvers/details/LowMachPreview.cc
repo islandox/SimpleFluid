@@ -455,7 +455,7 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::correct(int iteration
     std::vector<Vector> predicted_velocity;
     capture_predictor(predicted_velocity);
     const auto projected = project_pressure(momentum, cell_gradient, predictor);
-    const double flux_change = update_projected_state(predicted_velocity, previous_flux);
+    const double flux_change = update_projected_state(momentum, predicted_velocity, previous_flux);
     projection_timer.stop();
     const auto complete = finish_corrector(current, momentum, projected, previous_flux, flux_change);
     // The source comparison uses capacities belonging to the input guess.
