@@ -1115,6 +1115,65 @@ TEST(LowMachEqmomTransportTest, TwoStageLimiterIntersectsAllOutgoingTracesAndThe
     }
 }
 
+TEST(LowMachEqmomTransportTest, LinearRetainedMomentConditioningUsesTheActualDebit)
+{
+    Problem problem(cartesian({0., 1., 2.}), {beta(.5, 1., 2, 4)});
+    check_ownership(*problem.mesh, 2, 2);
+    const EqmomExpandedLayout layout(*problem.fields.schema);
+    // For the atom at local coordinate .5 the cells hold 1 and 51/4. A
+    // half-slope trace sends (1 + (51/4 - 1)/4)/4 = 63/64. Although
+    // realizable, its remainder amplifies relative errors by 127.
+    // The quarter slope sends 79/128, leaving 49/128 and 1711/128.
+    // Stage two uses an eighth slope and sends 1223/4096.
+    constexpr double sent_fraction = .5 * (79. / 128. + 1223. / 4096.);
+    // A second atom at the lower endpoint keeps total count well
+    // conditioned while the higher moments still cancel. Its debits
+    // are 1/4 and (3/4 + (5/4 - 3/4)/16)/4 = 25/128.
+    for (const double lower : {0., 1.})
+        for (const bool from_left : {true, false})
+            for (const double count : {.25, 0x1p-120})
+            {
+                SCOPED_TRACE(::testing::Message() << lower << ' ' << from_left << ' ' << count);
+                const double lower_sent = lower * (57. / 256.);
+                const double total_sent = sent_fraction + lower_sent;
+                const auto donor = [from_left](const Vector& p) { return (p.x < 1.) == from_left; };
+                for (size_t c = 0; c < problem.fields.cells.size(); ++c)
+                {
+                    auto moments = problem.blank();
+                    const bool upstream = donor(problem.mesh->cell_centroid(static_cast<LO>(c)));
+                    problem.atom(moments, 0, count * (upstream ? 1. : 51. / 4.), .5);
+                    problem.atom(moments, 0, lower * count, 0.);
+                    problem.set(c, moments);
+                }
+                for (const auto face : problem.carrier.owned_face_ids())
+                    problem.flux_between(face, .25, donor);
+
+                const auto result = problem.advance(Method::Linear, 1.);
+                check_conservation(problem, result);
+                EXPECT_EQ(result.euler_stages, 2u);
+                for (size_t c = 0; c < result.state.cells.size(); ++c)
+                {
+                    const bool upstream = donor(problem.mesh->cell_centroid(static_cast<LO>(c)));
+                    EXPECT_EQ(result.state.cells[c].number,
+                        count * (lower + (upstream ? 1. - total_sent : 51. / 4. + total_sent)));
+                }
+                for (const auto face : problem.carrier.owned_face_ids())
+                    if (problem.mesh->is_interior_face(face))
+                    {
+                        const auto& receipt = result.owned_faces.at(problem.carrier.owned_row(face));
+                        const bool forward = problem.carrier.owned_value(face) > 0.;
+                        const auto& sent = forward ? receipt.forward : receipt.backward;
+                        const auto& reverse = forward ? receipt.backward : receipt.forward;
+                        EXPECT_EQ(reverse.mass_kg, 0.);
+                        EXPECT_EQ(sent.mass_kg, count * (.75 * sent_fraction + .5 * lower_sent));
+                        EXPECT_EQ(sent.channels.at(layout.moment(0, 0)), count * total_sent);
+                        for (size_t k = 1; k < 5; ++k)
+                            EXPECT_EQ(sent.channels.at(layout.moment(0, k)),
+                                std::ldexp(count * sent_fraction, -static_cast<int>(k)));
+                    }
+            }
+}
+
 TEST(LowMachEqmomTransportTest, TvdMcReturnsTheWholeUnrepresentableFacePacket)
 {
     Problem problem(cartesian({0., 1., 2.}), {beta(0., 1.), tail(1.)});

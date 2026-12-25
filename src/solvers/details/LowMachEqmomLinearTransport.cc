@@ -544,6 +544,15 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Packet> limit_donor(const EqmomTransportFi
                     Block remainder(width);
                     for (size_t q = 0; q < width; ++q)
                         remainder[q] = retained[q].value();
+                    // Nearly cancelling the stock C with the actual sent packets D
+                    // can switch moment inversion branches between pressure iterates.
+                    // For R = C - D use the compact count conditioning budget
+                    // 4 (C + D) / R <= 256, or R / C >= 2/65. No absolute floor.
+                    if (!mc && factor > 0.)
+                        for (size_t q = layout.species_count; q < layout.internal_energy; ++q)
+                            if (center[q] > 0.)
+                                require_linear(remainder[q] > 0. && remainder[q] / center[q] >= 2. / 65.,
+                                    "EQMOM linear retained moment is ill-conditioned after outgoing transport.");
                     // Bound the passive reconstruction separately from the physical outlet debit.
                     // Incoming packets cannot finance an outgoing donor at this Euler stage.
                     const double work = remainder.back();

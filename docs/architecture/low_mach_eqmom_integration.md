@@ -96,6 +96,28 @@ can grow when incoming populations mix. Each donor still carries its
 own active count. Empty ranks participate and the full schema remains
 the upper bound. The directional packet and restart layouts are fixed.
 
+### Conditioning the linear donor remainder
+
+In each realizability-only SSPRK2 stage, a steep outgoing trace can
+consume nearly all of a moment in a newly populated cell. Inversion
+of the small remainder can then switch branches between consecutive
+pressure iterates. For each positive native segment moment $C$, let
+$D$ be the sum of its actual outgoing debits and $R=C-D$ the retained
+stock before any incoming credit. For a nonzero reconstruction slope
+factor, the limiter uses the compact count recovery's conditioning
+budget as a conservative criterion for each moment,
+
+$$
+4(C+D)/R \le 256, \qquad R/C \ge 2/65.
+$$
+
+The second form avoids summing large operands. A failed check retries
+the same donor with a smaller common slope factor. It can increase
+diffusion locally at a sharp front. The test has no absolute stock
+floor and does not apply to signed energy or carried work. The centered
+fallback and TVD-MC retain their existing rules. All accepted candidates
+still pass the trace, retained stock, inversion and budget checks.
+
 ## 4. Constructive Sources and Capillary Thermal Replay
 
 An ordered interphase heat stage can exchange energy with a frozen
@@ -223,7 +245,7 @@ All Phase 2 tests run in `build/gcc` (`GCC-Debug`, `SIMPLEFLUID_DEBUG_SYMBOLS=OF
 
 ### New Focused Regression Suite (`testLowMachEqmomNativeLoop`)
 
-CTest discovers the serial cases individually. `LowMachEqmomNativeLoop_2procs` runs the suite on two ranks. `LowMachEqmomNativeLoop_4procs` selects the sampled-slip endpoint and retained-preview rollback cases. Both check the registered rank count and the empty-owner count.
+CTest discovers the serial cases individually. `LowMachEqmomNativeLoop_2procs` runs the suite on two ranks. `LowMachEqmomNativeLoop_4procs` includes the linear transport comparisons with an empty owner, sampled-slip endpoints, and retained-preview rollback. Both check the registered rank count.
 
 1. **Transport Parity Against Standalone Oracles (Fixed Grid & Closed Prescribed Planar ALE, Serial & MPI-2)**:
    - Run `NativeImplicit` (`SharedCarrier` and `SuppliedPhaseSlip`), `KineticEuler` (sample slip and supplied drift), and both SSPRK2 limiters with both velocity choices. Compare the native corrector's transported species moles, kg, count, native segment channels, signed energy, advected volume, and directional packets with `advance_eqmom_fixed` or `advance_eqmom_planar_ale` at the same stage carrier flux. Check each standalone planar parcel's pressure work and independently close the native mixture's final volume and energy at its common temperature.

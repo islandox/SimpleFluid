@@ -598,6 +598,7 @@ TEST_P(LowMachEqmomNativeTransport, FixedAndPrescribedPlanarMatchStandalone)
             motion.emplace(p.mesh);
         Flow::Trial trial;
         ASSERT_NO_THROW(trial = planar ? p.flow->preview_ale(dt, *motion, target) : p.flow->preview(dt));
+        RecordProperty(planar ? "planar_correctors" : "fixed_correctors", trial.diagnostics().correctors);
         EXPECT_EQ(p.mesh->geometry_epoch(), old_epoch);
         EXPECT_EQ(owned_volumes(*p.mesh), old_volumes);
         EXPECT_EQ(p.flow->state().time, 0.);

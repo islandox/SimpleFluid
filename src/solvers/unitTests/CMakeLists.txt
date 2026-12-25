@@ -275,6 +275,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
         set(native_eqmom_filter "LowMachEqmomNativeLoop.RetainedPreviewSurvivesLaterRankLocalFailure:LowMachEqmomNativeLoop.SampledSlipUsesRecoveredEndpointMaterialVolume")
         string(APPEND native_eqmom_filter ":LowMachEqmomNativeLoop.SectionalLaplaceStateFeedsDiscreteSourceTransportGateAndReport")
         string(APPEND native_eqmom_filter ":LowMachEqmomNativeLoop.NativeBeta1RetainsPreviewAcrossLatePlanarFailure:LowMachEqmomNativeLoop.MovingCapExhaustsEveryNativeBeta1AndGammaChannel")
+        string(APPEND native_eqmom_filter ":Integrators/LowMachEqmomNativeTransport.FixedAndPrescribedPlanarMatchStandalone/Linear*")
       endif()
       simplefluid_add_mpi_test(NAME "${test}" TARGET ${TEST_NAME} PROCS "${ranks}"
         ARGS "--gtest_filter=${native_eqmom_filter}"
