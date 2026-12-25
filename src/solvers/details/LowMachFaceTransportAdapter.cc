@@ -35,6 +35,8 @@ using detail::binary64::append_product;
 using detail::binary64::product;
 using detail::binary64::product_terms;
 using MV = Pack::multi_vector_type;
+using HostView = decltype(std::declval<MV&>().getLocalViewHost(Tpetra::Access::ReadWrite));
+using ConstHostView = decltype(std::declval<const MV&>().getLocalViewHost(Tpetra::Access::ReadOnly));
 using Vec3 = Mesh::Vec3;
 bool uses_composite_fourier(const Mesh& mesh, const Options& options)
 {
@@ -460,7 +462,7 @@ struct LowMachFaceTransportAdapter::Preview
     void allocate_buffers();
     void pack_owned_cells();
     void validate_cell_inventory(const CellSpeciesState& state) const;
-    void pack_cell_sample(std::size_t c);
+    void pack_cell_sample(std::size_t c, const HostView& samples);
 
     struct CapillarySample
     {
@@ -471,12 +473,13 @@ struct LowMachFaceTransportAdapter::Preview
     void validate_sectional_stock(std::size_t c, std::size_t phase, std::span<const double> amounts) const;
     CapillarySample capillary_sample(
         std::size_t cell, std::size_t phase, std::span<const double> amounts, double temperature) const;
-    std::pair<SideSample, double> sample_side(LO cell) const;
+    std::pair<SideSample, double> sample_side(LO cell, const ConstHostView& samples) const;
     void evaluate_owned_faces();
-    void pack_diffusion(LO row, const FaceContext& law, const DiffusionLaw& diffusion);
-    void pack_fourier(
-        LO row, const FaceContext& law, const FourierLaw& fourier, LO face, LO owner, double radius_a, double radius_b);
-    void pack_composite_contact(LO row, const FaceContext& law, double conductance, LO face, LO owner);
+    void pack_diffusion(LO row, const FaceContext& law, const DiffusionLaw& diffusion, const HostView& packets);
+    void pack_fourier(LO row, const FaceContext& law, const FourierLaw& fourier, LO face, LO owner, double radius_a,
+        double radius_b, const HostView& packets, const HostView& contacts);
+    void pack_composite_contact(
+        LO row, const FaceContext& law, double conductance, LO face, LO owner, const HostView& contacts);
     void pack_composite_corrections();
     void complete_composite_packets();
 
@@ -547,10 +550,11 @@ void LowMachFaceTransportAdapter::Preview::allocate_buffers()
 
 void LowMachFaceTransportAdapter::Preview::pack_owned_cells()
 {
+    const auto samples = owned_samples->getLocalViewHost(Tpetra::Access::ReadWrite);
     for (std::size_t c = 0; c < post_chemistry.size(); ++c)
     {
         validate_cell_inventory(post_chemistry[c]);
-        pack_cell_sample(c);
+        pack_cell_sample(c, samples);
     }
 }
 
@@ -581,7 +585,7 @@ void LowMachFaceTransportAdapter::Preview::validate_cell_inventory(const CellSpe
     }
 }
 
-void LowMachFaceTransportAdapter::Preview::pack_cell_sample(std::size_t c)
+void LowMachFaceTransportAdapter::Preview::pack_cell_sample(std::size_t c, const HostView& samples)
 {
     const auto& catalog = *adapter.catalog_;
     const auto& mesh = *adapter.mesh_;
@@ -609,7 +613,7 @@ void LowMachFaceTransportAdapter::Preview::pack_cell_sample(std::size_t c)
         amounts[s] = post_chemistry[c].amount(catalog, catalog.species()[s].id, role.phase, role.population);
         total += amounts[s];
         append_product(mass, amounts[s], catalog.species()[s].molarMass);
-        owned_samples->replaceLocalValue(row, s, amounts[s]);
+        samples(row, s) = amounts[s];
     }
     validate_sectional_stock(c, physical, amounts);
     double phase_volume = 0, phase_density = 0, temperature = 0;
@@ -655,9 +659,9 @@ void LowMachFaceTransportAdapter::Preview::pack_cell_sample(std::size_t c)
                     product({post_chemistry[c].amount(catalog, catalog.species()[s].id, role.phase, role.population)},
                         phase_volume);
         }
-        owned_samples->replaceLocalValue(row, ns + s, concentration);
+        samples(row, ns + s) = concentration;
     }
-    owned_samples->replaceLocalValue(row, sample_columns.temperature, temperature);
+    samples(row, sample_columns.temperature) = temperature;
     if (adapter.options_.fourier && !resolution.empty())
     {
         require(resolution[c].size() == np, "Fourier temperature resolution phase layout differs.");
@@ -665,19 +669,19 @@ void LowMachFaceTransportAdapter::Preview::pack_cell_sample(std::size_t c)
         require(std::isfinite(radius) && radius >= 0., "Invalid conditioned temperature radius.");
         // A newly prepared temperature has no previous conditioned-root provenance.
         if (temperature > 0. && temperature == original_phases[physical].temperature)
-            owned_samples->replaceLocalValue(row, sample_columns.temperature_resolution, radius);
+            samples(row, sample_columns.temperature_resolution) = radius;
     }
-    owned_samples->replaceLocalValue(row, sample_columns.pressure, pressure);
-    owned_samples->replaceLocalValue(row, sample_columns.volume, phase_volume);
-    owned_samples->replaceLocalValue(row, sample_columns.density, phase_density);
+    samples(row, sample_columns.pressure) = pressure;
+    samples(row, sample_columns.volume) = phase_volume;
+    samples(row, sample_columns.density) = phase_density;
     double counter = 0;
     if (adapter.options_.diffusion)
     {
         const auto& b = adapter.options_.diffusion->binding;
         counter = post_chemistry[c].amount(catalog, *b.counterSpecies, b.counter.phase, b.counter.population);
     }
-    owned_samples->replaceLocalValue(row, sample_columns.counter_amount, counter);
-    owned_samples->replaceLocalValue(row, sample_columns.bulk_volume, context.transport.new_control_volumes[c]);
+    samples(row, sample_columns.counter_amount) = counter;
+    samples(row, sample_columns.bulk_volume) = context.transport.new_control_volumes[c];
 }
 
 bool LowMachFaceTransportAdapter::Preview::active_capillary(std::size_t phase) const
@@ -726,7 +730,8 @@ LowMachFaceTransportAdapter::Preview::CapillarySample LowMachFaceTransportAdapte
     return {result.total_volume_m3, result.total_mass_kg, result.dcarrier_enthalpy_dT};
 }
 
-std::pair<SideSample, double> LowMachFaceTransportAdapter::Preview::sample_side(LO cell) const
+std::pair<SideSample, double> LowMachFaceTransportAdapter::Preview::sample_side(
+    LO cell, const ConstHostView& samples) const
 {
     const auto row = adapter.overlap_cells_->getLocalElement(adapter.mesh_->cell_global_id(cell));
     require(row != Teuchos::OrdinalTraits<LO>::invalid(), "Interior face requires its one-layer cell halo.");
@@ -737,27 +742,29 @@ std::pair<SideSample, double> LowMachFaceTransportAdapter::Preview::sample_side(
     Sum amount;
     for (std::size_t s = 0; s < ns; ++s)
     {
-        side.physical_moles[s] = overlap_samples->getData(s)[row];
-        side.concentrations[s] = overlap_samples->getData(ns + s)[row];
+        side.physical_moles[s] = samples(row, s);
+        side.concentrations[s] = samples(row, ns + s);
         amount += side.physical_moles[s];
     }
     if (amount.value() > 0)
         for (std::size_t s = 0; s < ns; ++s)
             side.mole_fractions[s] = narrow(side.physical_moles[s] / amount.value());
-    side.temperature = overlap_samples->getData(sample_columns.temperature)[row];
-    side.absolute_pressure = overlap_samples->getData(sample_columns.pressure)[row];
-    side.phase_volume = overlap_samples->getData(sample_columns.volume)[row];
-    side.density = overlap_samples->getData(sample_columns.density)[row];
-    side.counter_moles = overlap_samples->getData(sample_columns.counter_amount)[row];
-    side.bulk_volume = overlap_samples->getData(sample_columns.bulk_volume)[row];
-    const double radius =
-        adapter.options_.fourier ? overlap_samples->getData(sample_columns.temperature_resolution)[row] : 0.;
+    side.temperature = samples(row, sample_columns.temperature);
+    side.absolute_pressure = samples(row, sample_columns.pressure);
+    side.phase_volume = samples(row, sample_columns.volume);
+    side.density = samples(row, sample_columns.density);
+    side.counter_moles = samples(row, sample_columns.counter_amount);
+    side.bulk_volume = samples(row, sample_columns.bulk_volume);
+    const double radius = adapter.options_.fourier ? samples(row, sample_columns.temperature_resolution) : 0.;
     return std::pair{std::move(side), radius};
 }
 
 void LowMachFaceTransportAdapter::Preview::evaluate_owned_faces()
 {
     const auto& mesh = *adapter.mesh_;
+    const auto samples = overlap_samples->getLocalViewHost(Tpetra::Access::ReadOnly);
+    const auto packets = owned_packets->getLocalViewHost(Tpetra::Access::ReadWrite);
+    const auto contacts = composite_fourier ? owned_contacts->getLocalViewHost(Tpetra::Access::ReadWrite) : HostView{};
     for (std::size_t f = 0; f < mesh.num_faces(); ++f)
     {
         const auto face = static_cast<LO>(f);
@@ -773,8 +780,8 @@ void LowMachFaceTransportAdapter::Preview::evaluate_owned_faces()
         }
         require(neighbor != Mesh::invalid_local_id() && mesh.is_owned_cell(owner),
             "Canonical event owner must own the source-oriented owner cell.");
-        const auto [a, radius_a] = sample_side(owner);
-        const auto [b, radius_b] = sample_side(neighbor);
+        const auto [a, radius_a] = sample_side(owner, samples);
+        const auto [b, radius_b] = sample_side(neighbor, samples);
         const auto center = mesh.face_centroid(face), normal = mesh.face_normal(face);
         const FaceContext law{.algebraic_identity = mesh.face_global_id(face),
             .geometry_identity = mesh.face_geometry_global_id(face),
@@ -793,17 +800,18 @@ void LowMachFaceTransportAdapter::Preview::evaluate_owned_faces()
             "Face law geometry is invalid.");
         const auto row = adapter.owned_faces_->getLocalElement(law.algebraic_identity);
         require(row != Teuchos::OrdinalTraits<LO>::invalid(), "Canonical face owned map is inconsistent.");
-        owned_packets->replaceLocalValue(row, 0, 1.); // Numerical active flag only, never an encoded entity ID.
+        packets(row, 0) = 1.; // Numerical active flag only, never an encoded entity ID.
         if (adapter.require_occupied_liquid_ && (a.phase_volume == 0 || b.phase_volume == 0))
             continue;
         if (adapter.options_.diffusion)
-            pack_diffusion(row, law, *adapter.options_.diffusion);
+            pack_diffusion(row, law, *adapter.options_.diffusion, packets);
         if (adapter.options_.fourier)
-            pack_fourier(row, law, *adapter.options_.fourier, face, owner, radius_a, radius_b);
+            pack_fourier(row, law, *adapter.options_.fourier, face, owner, radius_a, radius_b, packets, contacts);
     }
 }
 
-void LowMachFaceTransportAdapter::Preview::pack_diffusion(LO row, const FaceContext& law, const DiffusionLaw& diffusion)
+void LowMachFaceTransportAdapter::Preview::pack_diffusion(
+    LO row, const FaceContext& law, const DiffusionLaw& diffusion, const HostView& packets)
 {
     const auto& catalog = *adapter.catalog_;
     const auto& a = law.owner;
@@ -821,15 +829,14 @@ void LowMachFaceTransportAdapter::Preview::pack_diffusion(LO row, const FaceCont
         require(conductance[s] == 0 || (a.phase_volume > 0 && b.phase_volume > 0),
             "Finite same-carrier diffusion contact requires both physical carrier phases.");
         flux[s] = product({law.time_step, conductance[s], a.concentrations[s] - b.concentrations[s]});
-        owned_packets->replaceLocalValue(row, 1 + s, flux[s]);
+        packets(row, 1 + s) = flux[s];
         append_product(primary_mass, flux[s], catalog.species()[s].molarMass);
         if (flux[s] != 0)
         {
             const double h = diffusion.partial_molar_enthalpy(
                 catalog.species()[s].id, diffusion.binding.transported, flux[s] > 0 ? a : b);
             require(std::isfinite(h), "Supplied donor partial-molar enthalpy is nonfinite.");
-            owned_packets->replaceLocalValue(
-                row, (flux[s] > 0 ? packet_columns.owner_enthalpy : packet_columns.neighbor_enthalpy) + s, h);
+            packets(row, (flux[s] > 0 ? packet_columns.owner_enthalpy : packet_columns.neighbor_enthalpy) + s) = h;
         }
     }
     const auto counter = catalog.index(*diffusion.binding.counterSpecies);
@@ -839,13 +846,12 @@ void LowMachFaceTransportAdapter::Preview::pack_diffusion(LO row, const FaceCont
         const double h = diffusion.partial_molar_enthalpy(
             *diffusion.binding.counterSpecies, diffusion.binding.counter, n > 0 ? a : b);
         require(std::isfinite(h), "Supplied finite-counter partial-molar enthalpy is nonfinite.");
-        owned_packets->replaceLocalValue(
-            row, n > 0 ? packet_columns.owner_counter_enthalpy : packet_columns.neighbor_counter_enthalpy, h);
+        packets(row, n > 0 ? packet_columns.owner_counter_enthalpy : packet_columns.neighbor_counter_enthalpy) = h;
     }
 }
 
-void LowMachFaceTransportAdapter::Preview::pack_fourier(
-    LO row, const FaceContext& law, const FourierLaw& fourier, LO face, LO owner, double radius_a, double radius_b)
+void LowMachFaceTransportAdapter::Preview::pack_fourier(LO row, const FaceContext& law, const FourierLaw& fourier,
+    LO face, LO owner, double radius_a, double radius_b, const HostView& packets, const HostView& contacts)
 {
     const auto& a = law.owner;
     const auto& b = law.neighbor;
@@ -855,24 +861,24 @@ void LowMachFaceTransportAdapter::Preview::pack_fourier(
     // Use the supplied law before the skew split changes the implicit coefficient.
     const auto [scale, exponent] =
         fourier_thermal_detail::HeatScale::contact(g, law.time_step, a.temperature, b.temperature);
-    owned_packets->replaceLocalValue(row, packet_columns.thermal_scale, scale);
-    owned_packets->replaceLocalValue(row, packet_columns.scale_exponent, exponent);
+    packets(row, packet_columns.thermal_scale) = scale;
+    packets(row, packet_columns.scale_exponent) = exponent;
     if (composite_fourier)
-        return pack_composite_contact(row, law, g, face, owner);
-    owned_packets->replaceLocalValue(row, packet_columns.conductance, g);
+        return pack_composite_contact(row, law, g, face, owner, contacts);
+    packets(row, packet_columns.conductance) = g;
     const double q = product({law.time_step, g, a.temperature - b.temperature});
-    owned_packets->replaceLocalValue(row, packet_columns.heat, q);
+    packets(row, packet_columns.heat) = q;
     if (g > 0)
     {
         const auto [decrease, increase] = source_stage_detail::fourier_temperature_bounds(
             a.temperature, b.temperature, g, radius_a, radius_b, law.time_step);
-        owned_packets->replaceLocalValue(row, packet_columns.heat_decrease, decrease);
-        owned_packets->replaceLocalValue(row, packet_columns.heat_increase, increase);
+        packets(row, packet_columns.heat_decrease) = decrease;
+        packets(row, packet_columns.heat_increase) = increase;
     }
 }
 
 void LowMachFaceTransportAdapter::Preview::pack_composite_contact(
-    LO row, const FaceContext& law, double conductance, LO face, LO owner)
+    LO row, const FaceContext& law, double conductance, LO face, LO owner, const HostView& contacts)
 {
     if (conductance == 0)
         return;
@@ -883,23 +889,24 @@ void LowMachFaceTransportAdapter::Preview::pack_composite_contact(
     require(std::isfinite(alignment) && alignment > 0, "Composite Fourier contact has invalid oriented separation.");
     if (area.cross(d) == Vec3{})
     {
-        owned_contacts->replaceLocalValue(row, implicit_conductance, conductance);
+        contacts(row, implicit_conductance) = conductance;
         return;
     }
     const double implicit = product({conductance, alignment});
     const auto tangential = FVM::detail::non_orthogonal_area_vector(area, d);
-    owned_contacts->replaceLocalValue(row, implicit_conductance, implicit);
+    contacts(row, implicit_conductance) = implicit;
     for (std::size_t axis = 0; axis < 3; ++axis)
-        owned_contacts->replaceLocalValue(
-            row, axis, product({-.5, conductance, law.center_distance, tangential.component(axis)}, law.area));
+        contacts(row, axis) = product({-.5, conductance, law.center_distance, tangential.component(axis)}, law.area);
 }
 
 void LowMachFaceTransportAdapter::Preview::pack_composite_corrections()
 {
     const auto& mesh = *adapter.mesh_;
     const auto contacts = overlap_contacts->getLocalViewHost(Tpetra::Access::ReadOnly);
-    const auto temperatures = overlap_samples->getData(sample_columns.temperature);
-    const auto radii = overlap_samples->getData(sample_columns.temperature_resolution);
+    const auto cell_samples = overlap_samples->getLocalViewHost(Tpetra::Access::ReadOnly);
+    const auto corrections = overlap_corrections->getLocalViewHost(Tpetra::Access::ReadWrite);
+    const auto temperature = [&](LO row) { return cell_samples(row, sample_columns.temperature); };
+    const auto radius = [&](LO row) { return cell_samples(row, sample_columns.temperature_resolution); };
     const double dt = context.transport.time_step;
     struct Sample
     {
@@ -923,8 +930,8 @@ void LowMachFaceTransportAdapter::Preview::pack_composite_corrections()
                 if (contacts(row, implicit_conductance) == 0)
                     return;
                 const auto other = adapter.overlap_cells_->getLocalElement(mesh.cell_global_id(sample.other_lid));
-                require(other != Teuchos::OrdinalTraits<LO>::invalid() && temperatures[cell_row] > 0 &&
-                            temperatures[other] > 0,
+                require(other != Teuchos::OrdinalTraits<LO>::invalid() && temperature(cell_row) > 0 &&
+                            temperature(other) > 0,
                     "Conducting composite Fourier contacts require occupied one-layer halo donors.");
                 samples.push_back({sample.face_lid, row, other, sample.direction});
                 for (std::size_t i = 0; i < 3; ++i)
@@ -946,19 +953,19 @@ void LowMachFaceTransportAdapter::Preview::pack_composite_corrections()
             for (const auto& sample : samples)
             {
                 const double weight = coefficient.dot(sample.basis);
-                skew.append(product_terms({dt, weight, temperatures[sample.other] - temperatures[cell_row]}));
-                const auto bounds = source_stage_detail::fourier_temperature_bounds(temperatures[sample.other],
-                    temperatures[cell_row], std::abs(weight), radii[sample.other], radii[cell_row], dt);
+                skew.append(product_terms({dt, weight, temperature(sample.other) - temperature(cell_row)}));
+                const auto bounds = source_stage_detail::fourier_temperature_bounds(temperature(sample.other),
+                    temperature(cell_row), std::abs(weight), radius(sample.other), radius(cell_row), dt);
                 decrease += bounds[weight < 0 ? 1 : 0];
                 increase += bounds[weight < 0 ? 0 : 1];
             }
             const auto [high, remainder] = skew.components();
             const std::size_t side = mesh.owner_cell(contact.face) == cell ? 0 : side_columns;
-            overlap_corrections->replaceLocalValue(contact.row, side + skew_contributor, 1.);
-            overlap_corrections->replaceLocalValue(contact.row, side + skew_heat, narrow(high));
-            overlap_corrections->replaceLocalValue(contact.row, side + skew_heat_remainder, narrow(remainder));
-            overlap_corrections->replaceLocalValue(contact.row, side + skew_decrease, outward_bound(decrease));
-            overlap_corrections->replaceLocalValue(contact.row, side + skew_increase, outward_bound(increase));
+            corrections(contact.row, side + skew_contributor) = 1.;
+            corrections(contact.row, side + skew_heat) = narrow(high);
+            corrections(contact.row, side + skew_heat_remainder) = narrow(remainder);
+            corrections(contact.row, side + skew_decrease) = outward_bound(decrease);
+            corrections(contact.row, side + skew_increase) = outward_bound(increase);
         }
     }
 }
@@ -968,8 +975,10 @@ void LowMachFaceTransportAdapter::Preview::complete_composite_packets()
     const auto& mesh = *adapter.mesh_;
     const auto contacts = owned_contacts->getLocalViewHost(Tpetra::Access::ReadOnly);
     const auto corrections = owned_corrections->getLocalViewHost(Tpetra::Access::ReadOnly);
-    const auto temperatures = overlap_samples->getData(sample_columns.temperature);
-    const auto radii = overlap_samples->getData(sample_columns.temperature_resolution);
+    const auto samples = overlap_samples->getLocalViewHost(Tpetra::Access::ReadOnly);
+    const auto packets = owned_packets->getLocalViewHost(Tpetra::Access::ReadWrite);
+    const auto temperature = [&](LO row) { return samples(row, sample_columns.temperature); };
+    const auto radius = [&](LO row) { return samples(row, sample_columns.temperature_resolution); };
     const double dt = context.transport.time_step;
     for (std::size_t f = 0; f < mesh.num_faces(); ++f)
     {
@@ -983,9 +992,9 @@ void LowMachFaceTransportAdapter::Preview::complete_composite_packets()
             continue;
         const auto a = adapter.overlap_cells_->getLocalElement(mesh.cell_global_id(mesh.owner_cell(face)));
         const auto b = adapter.overlap_cells_->getLocalElement(mesh.cell_global_id(mesh.neighbor_cell(face)));
-        auto heat = product_terms({dt, conductance, temperatures[a] - temperatures[b]});
+        auto heat = product_terms({dt, conductance, temperature(a) - temperature(b)});
         const auto two_point = source_stage_detail::fourier_temperature_bounds(
-            temperatures[a], temperatures[b], conductance, radii[a], radii[b], dt);
+            temperature(a), temperature(b), conductance, radius(a), radius(b), dt);
         Sum decrease, increase;
         decrease += two_point[0];
         increase += two_point[1];
@@ -999,16 +1008,17 @@ void LowMachFaceTransportAdapter::Preview::complete_composite_packets()
             decrease += corrections(row, side + skew_decrease);
             increase += corrections(row, side + skew_increase);
         }
-        owned_packets->replaceLocalValue(row, packet_columns.conductance, conductance);
-        owned_packets->replaceLocalValue(row, packet_columns.heat, narrow(heat.value()));
-        owned_packets->replaceLocalValue(row, packet_columns.heat_decrease, outward_bound(decrease));
-        owned_packets->replaceLocalValue(row, packet_columns.heat_increase, outward_bound(increase));
+        packets(row, packet_columns.conductance) = conductance;
+        packets(row, packet_columns.heat) = narrow(heat.value());
+        packets(row, packet_columns.heat_decrease) = outward_bound(decrease);
+        packets(row, packet_columns.heat_increase) = outward_bound(increase);
     }
 }
 
 void LowMachFaceTransportAdapter::Preview::decode_incident_faces()
 {
     const auto& mesh = *adapter.mesh_;
+    const auto packets = overlap_packets->getLocalViewHost(Tpetra::Access::ReadOnly);
     for (std::size_t f = 0; f < mesh.num_faces(); ++f)
     {
         const auto face = static_cast<LO>(f);
@@ -1022,7 +1032,7 @@ void LowMachFaceTransportAdapter::Preview::decode_incident_faces()
         require(owner != Mesh::invalid_local_id() && neighbor != Mesh::invalid_local_id(),
             "Owned incident face lacks its one-layer donor halo.");
         const auto row = adapter.overlap_faces_->getLocalElement(mesh.face_global_id(face));
-        require(row != Teuchos::OrdinalTraits<LO>::invalid() && overlap_packets->getData(0)[row] == 1.,
+        require(row != Teuchos::OrdinalTraits<LO>::invalid() && packets(row, 0) == 1.,
             "Canonical face packet was not imported from its event owner.");
         const auto a = own_a ? std::optional<std::size_t>(owner) : std::nullopt;
         const auto b = own_b ? std::optional<std::size_t>(neighbor) : std::nullopt;
@@ -1037,24 +1047,21 @@ void LowMachFaceTransportAdapter::Preview::decode_incident_faces()
             packet.neighborMolarEnthalpy.resize(ns);
             for (std::size_t s = 0; s < ns; ++s)
             {
-                packet.moles[s] = overlap_packets->getData(1 + s)[row];
-                packet.ownerMolarEnthalpy[s] = overlap_packets->getData(packet_columns.owner_enthalpy + s)[row];
-                packet.neighborMolarEnthalpy[s] = overlap_packets->getData(packet_columns.neighbor_enthalpy + s)[row];
+                packet.moles[s] = packets(row, 1 + s);
+                packet.ownerMolarEnthalpy[s] = packets(row, packet_columns.owner_enthalpy + s);
+                packet.neighborMolarEnthalpy[s] = packets(row, packet_columns.neighbor_enthalpy + s);
             }
-            packet.ownerCounterMolarEnthalpy = overlap_packets->getData(packet_columns.owner_counter_enthalpy)[row];
-            packet.neighborCounterMolarEnthalpy =
-                overlap_packets->getData(packet_columns.neighbor_counter_enthalpy)[row];
+            packet.ownerCounterMolarEnthalpy = packets(row, packet_columns.owner_counter_enthalpy);
+            packet.neighborCounterMolarEnthalpy = packets(row, packet_columns.neighbor_counter_enthalpy);
             // Both velocities remain identically zero: declared barycentric zero-mass convention.
             result.raw_diffusion_faces.push_back(std::move(packet));
         }
         if (adapter.options_.fourier)
-            result.fourier_faces.push_back(
-                {mesh.face_geometry_global_id(face), a, b, overlap_packets->getData(packet_columns.heat)[row],
-                    overlap_packets->getData(packet_columns.heat_decrease)[row],
-                    overlap_packets->getData(packet_columns.heat_increase)[row],
-                    overlap_packets->getData(packet_columns.conductance)[row], mesh.cell_global_id(owner),
-                    mesh.cell_global_id(neighbor), overlap_packets->getData(packet_columns.thermal_scale)[row],
-                    static_cast<int>(overlap_packets->getData(packet_columns.scale_exponent)[row])});
+            result.fourier_faces.push_back({mesh.face_geometry_global_id(face), a, b, packets(row, packet_columns.heat),
+                packets(row, packet_columns.heat_decrease), packets(row, packet_columns.heat_increase),
+                packets(row, packet_columns.conductance), mesh.cell_global_id(owner), mesh.cell_global_id(neighbor),
+                packets(row, packet_columns.thermal_scale),
+                static_cast<int>(packets(row, packet_columns.scale_exponent))});
     }
 }
 
