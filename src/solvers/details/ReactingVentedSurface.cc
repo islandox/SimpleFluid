@@ -151,7 +151,7 @@ public:
 
     // Provisional Picard residuals depend on the current flow guess. Use the last
     // two feasible projections for a local slope, never for a permanent bracket.
-    double coupled_next(HeightPoint point, std::optional<double> screening = {})
+    double coupled_next(HeightPoint point, std::optional<double> screening = {}, bool stable_response = false)
     {
         const double displacement = point.residual / d_area;
         double proposal = point.elevation + displacement;
@@ -160,7 +160,11 @@ public:
             // The uniform compressible column has volume response -A k coth(k).
             // Retain a representable area move if screening rounds it away.
             const double k = *screening;
-            const double next = point.elevation + displacement * (std::tanh(k) / k);
+            double increment = displacement * (std::tanh(k) / k);
+            if (stable_response && d_previous)
+                increment = vented_detail::extend_screened_step(increment, displacement, point.residual,
+                    d_previous->residual, point.elevation - d_previous->elevation);
+            const double next = point.elevation + increment;
             if (next != point.elevation)
                 proposal = next;
         }
@@ -534,7 +538,7 @@ Preview ReactingVentedSurface::preview(const Solver& flow, const ReactingMixture
                         timings.push_back(timing);
                     }
                 });
-            const double next = search.coupled_next({elevation, step.residual}, step.screening);
+            const double next = search.coupled_next({elevation, step.residual}, step.screening, step.stable_response);
             if (next == elevation)
                 throw std::runtime_error("Coupled vented height correction stalled at its geometric bounds.");
             elevation = next;

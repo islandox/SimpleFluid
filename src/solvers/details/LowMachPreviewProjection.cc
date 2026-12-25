@@ -297,6 +297,9 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
         const bool unresolved_volume = std::abs(volume.volume_residual_m3) > threshold;
         const bool volume_move = unresolved_volume && (std::abs(predicted) > threshold || converged);
         const bool rate_move = unresolved_rate && step.can_move(vented->heights->target, predicted);
+        step.stable_response = false;
+        if (converged && step.screening)
+            step.support_changed = true; // A measured defect cannot serve as a provisional response.
         if (!converged && step.screening)
         {
             // The source and transport guesses must refer to the same carrier

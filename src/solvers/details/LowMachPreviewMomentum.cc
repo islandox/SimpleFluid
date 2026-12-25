@@ -7,6 +7,7 @@
 #include "equations/CollectiveValidation.hh"
 #include "solvers/details/LinearSolveTiming.hh"
 #include "solvers/details/LowMachConservation.hh"
+#include "solvers/details/LowMachEqmomNativeSources.hh"
 #include "solvers/details/LowMachHeightTiming.hh"
 #include "solvers/details/LowMachHydrostatic.hh"
 #include "solvers/details/LowMachPressureClosure.hh"
@@ -396,8 +397,17 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
                             source_mass += source_stage_detail::species_packet(sources, c, a, s) * species[s].molarMass;
                         const auto& guess = history.thermodynamic_guess.cells[c];
                         const double p = history.thermodynamic_guess.thermodynamic_pressure + guess.mechanical_pressure;
-                        momentum.volume_susceptibility[c] += coupled->response[c * np + a].update(
-                            p, source_mass.value(), phase_mass(phase), phase_volume);
+                        auto& response = coupled->response[c * np + a];
+                        const double mass = phase_mass(phase);
+                        const bool forming = eqmom_sources && eqmom_sources->cells[c][a] &&
+                                             eqmom_sources->cells[c][a]->births > 0. && source_mass.value() > 0.;
+                        coupled->support_changed |= response.occupied != (mass > 0.) || response.forming != forming ||
+                                                    (response.source_mass > 0.) != (source_mass.value() > 0.) ||
+                                                    (response.source_mass < 0.) != (source_mass.value() < 0.);
+                        response.occupied = mass > 0.;
+                        response.forming = forming;
+                        momentum.volume_susceptibility[c] +=
+                            response.update(p, source_mass.value(), mass, phase_volume);
                     }
                 }
                 local_work += thermal[c].work;

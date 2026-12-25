@@ -67,6 +67,21 @@ struct SIMPLEFLUID_SOLVERS_LOCAL HeightSeed
         const Mesh& mesh, const Flow::Options& options, const Flow::State& accepted, std::span<const double> sweep);
 };
 
+/** On stable nucleating support, extend a screened height step only when
+ * two successive volume defects approach zero from the same side.
+ */
+[[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL inline double extend_screened_step(
+    double screened, double area_step, double residual, double previous_residual, double height_change)
+{
+    if (std::signbit(residual) != std::signbit(previous_residual) || std::abs(residual) >= std::abs(previous_residual))
+        return screened;
+    const double secant = height_change * (residual / (previous_residual - residual));
+    if (!std::isfinite(secant) || std::signbit(secant) != std::signbit(screened))
+        return screened;
+    const double cap = std::min(std::abs(area_step), 2. * std::abs(screened));
+    return std::copysign(std::max(std::abs(screened), std::min(std::abs(secant), cap)), screened);
+}
+
 /** Shared by all geometry frames of one coupled preview. The controller owns the
  * height search and the flow corrector supplies a new proposal after projection.
  */
@@ -80,12 +95,15 @@ struct SIMPLEFLUID_SOLVERS_LOCAL CoupledStep
     struct GasResponse
     {
         double pressure = 0., source_mass = 0., specific_volume = 0., slope = 0.;
+        bool occupied = false, forming = false;
         double update(double p, double source, double mass, double volume);
     };
     std::vector<GasResponse> response;
     // The column depth divided by the distance travelled in dt by
     // a pressure disturbance. Remains active across phase switches.
     std::optional<double> screening;
+    bool support_changed = false; ///< Local latch until the next height proposal.
+    bool stable_response = false; ///< Agreed across all ranks for the current proposal.
     void update_screening(
         const Mesh& mesh, const Flow::State& accepted, std::span<const double> susceptibility, double dt);
 

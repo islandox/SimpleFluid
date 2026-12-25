@@ -7,8 +7,10 @@
 #include "equations/CollectiveValidation.hh"
 #include "solvers/details/LowMachMixtureSolverInternal.hh"
 #include <Teuchos_CommHelpers.hpp>
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <numbers>
 #include <utility>
 
 namespace SimpleFluid::Reacting::vented_detail
@@ -41,7 +43,7 @@ Point interpolate(const Point& a, const Point& b, double weight)
 void CoupledStep::update_screening(
     const Mesh& mesh, const Flow::State& accepted, std::span<const double> susceptibility, double dt)
 {
-    std::array<double, 2> local{}, global{};
+    std::array<double, 4> local{}, global{};
     collective_local_validation(mesh, "Coupled height pressure scales",
         [&]
         {
@@ -52,12 +54,20 @@ void CoupledStep::update_screening(
                     mass += low_mach_detail::phase_mass(phase);
                 compliance += susceptibility[c];
             }
-            local = {mass.value(), compliance.value()};
+            const bool forming = std::ranges::any_of(response, &GasResponse::forming);
+            local = {mass.value(), compliance.value(), double(support_changed), double(forming)};
         });
-    Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, 2, local.data(), global.data());
+    Teuchos::reduceAll(
+        *mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, int(local.size()), local.data(), global.data());
     const double x = std::sqrt(global[0] * global[1]) / (area * dt);
     if (!std::isfinite(x))
         throw std::domain_error("Unrepresentable coupled column pressure response.");
+    // k squared is proportional to compliance. Only compare height
+    // responses on unchanged support and within a factor of two in compliance.
+    const double prior = screening.value_or(0.);
+    stable_response = global[2] == 0. && global[3] > 0. && prior > 0. && x > 0. &&
+                      std::min(prior, x) >= std::max(prior, x) / std::numbers::sqrt2;
+    support_changed = false;
     screening = x;
 }
 

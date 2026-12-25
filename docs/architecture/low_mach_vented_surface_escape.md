@@ -212,10 +212,27 @@ pressure mode proportional to $\cosh(kx)$ at fractional height $x$.
 Zero bottom velocity and the prescribed cap velocity give the volume
 response $-A k\coth(k)\,\Delta h$. Its inverse tends to the area update
 as $k$ tends to zero. All ranks use the same reduced mass and compliance.
-Use this estimate in place of a height secant even if the next projection
-temporarily loses all gas. A rejected pressure projection discards the
-response history before the usual height retry. These guesses belong
-only to the current preview and add no archive state.
+Keep this estimate across gas appearance and disappearance. A rejected
+pressure projection clears the response history before the height retry.
+These guesses belong only to the current preview and add no archive state.
+
+When nucleation is localized, the uniform-column estimate can leave a
+sequence of smaller defects on the same side of zero. An extension of
+the screened step is eligible only after a warm transfer and two
+provisional screened projections with positive compliance. At least one
+phase must have a positive birth receipt and positive net gas mass source
+in the same cell. Across all cells and intervening correctors, gas
+occupancy, that birth condition and the sign of each gas mass source
+must be unchanged. A cold start or a converged inner solve breaks the
+sequence. The two total compliances must be within a factor of two.
+
+For successive heights $h_0,h_1$ and provisional defects $r_0,r_1$
+of the same sign with $|r_1|<|r_0|$, the secant increment is
+$(h_1-h_0)r_1/(r_0-r_1)$. Use it only if finite and aligned with the
+screened step. The increment can grow to at most twice the screened
+magnitude and cannot exceed $|r_1|/A$. Otherwise keep the screened
+step. The existing representability fallback, motion bounds, shared
+evaluation budget and final physical checks still apply.
 
 ### First height after an accepted interval
 
