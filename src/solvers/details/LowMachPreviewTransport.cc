@@ -140,31 +140,37 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_phase_fluxes(
             continue;
         current.drift[a] = std::make_unique<VectorField>(d->mesh, "phase_drift");
         current.phase_flux[a] = std::make_unique<FaceField>(d->mesh, 0.0, "phase_carrier_slip_flux");
-        for (size_t c = 0; c < nc; ++c)
-            current.drift[a]->set_owned_value(static_cast<LO>(c), accepted.cells[c].drift_velocity[a]);
+        {
+            auto drift = current.drift[a]->owned_write_view();
+            for (size_t c = 0; c < nc; ++c)
+                for (size_t axis = 0; axis < 3; ++axis)
+                    drift(c, axis) = accepted.cells[c].drift_velocity[a].component(axis);
+        }
         current.drift[a]->sync_ghosts();
         collective_detail::collective_local_validation(mesh, "Supplied phase-slip face velocities",
             [&]
             {
+                const auto drift = current.drift[a]->local_read_view();
+                const auto rates = d->trial_flux.local_read_view();
+                auto phase_rates = current.phase_flux[a]->owned_write_view();
                 for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
                 {
                     const auto face = static_cast<LO>(f);
                     if (mesh.is_boundary_face(face))
                     {
                         // Impermeable moving wall: relative phase advection is exactly zero.
-                        current.phase_flux[a]->set_owned_value(face, 0.);
+                        phase_rates(current.phase_flux[a]->owned_row(face), 0) = 0.;
                         continue;
                     }
                     const auto owner = mesh.owner_cell(face),
                                neighbor = mesh.opposite_or_periodic_neighbor_cell(face, owner);
                     Vector slip;
                     for (size_t axis = 0; axis < 3; ++axis)
-                        slip.component(axis) = std::midpoint(current.drift[a]->local_value(owner).component(axis),
-                            current.drift[a]->local_value(neighbor).component(axis));
-                    const double phi = d->trial_flux.local_value(face) - (ale ? ale->face_mesh_fluxes()[f] : 0.) +
+                        slip.component(axis) = std::midpoint(drift(owner, axis), drift(neighbor, axis));
+                    const double phi = rates(face, 0) - (ale ? ale->face_mesh_fluxes()[f] : 0.) +
                                        slip.dot(mesh.face_area_vector(face));
                     check(std::isfinite(phi), "Supplied phase-slip face flux is not representable.");
-                    current.phase_flux[a]->set_owned_value(face, phi);
+                    phase_rates(current.phase_flux[a]->owned_row(face), 0) = phi;
                 }
             });
         current.phase_flux[a]->sync_ghosts();
@@ -535,12 +541,20 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::capture_transport(Cor
 
 void LowMachMixtureSolver::Implementation::LowMachPreview::capture_face_receipts(CorrectorState& current)
 {
+    const auto rates = d->trial_flux.local_read_view();
+    using FaceView = decltype(d->trial_flux.local_read_view());
+    std::vector<FaceView> phase_rates(np), fractions(np);
+    for (size_t a = 0; a < np; ++a)
+        if (current.phase_flux[a])
+        {
+            phase_rates[a] = current.phase_flux[a]->local_read_view();
+            fractions[a] = current.material_face_fraction[a]->local_read_view();
+        }
     last_phase_transport.assign(mesh.num_owned_faces(), {});
     for (size_t f = 0; f < last_phase_transport.size(); ++f)
     {
-        const LO face = static_cast<LO>(f);
         auto& packet = last_phase_transport[f];
-        packet.carrier_volume_flux = d->trial_flux.local_value(face);
+        packet.carrier_volume_flux = rates(f, 0);
         packet.phase_volume_flux.resize(np);
         packet.material_fraction.resize(np);
         packet.mesh_volume_flux = ale ? ale->face_mesh_fluxes()[f] : 0.;
@@ -568,9 +582,9 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::capture_face_receipts
                 // Explicit-family transfers are represented by their directional packets.
                 continue;
             }
-            packet.relative_phase_volume_flux[a] = current.phase_flux[a]->local_value(face);
+            packet.relative_phase_volume_flux[a] = phase_rates[a](f, 0);
             packet.phase_volume_flux[a] = packet.relative_phase_volume_flux[a] + packet.mesh_volume_flux;
-            packet.material_fraction[a] = current.material_face_fraction[a]->local_value(face);
+            packet.material_fraction[a] = fractions[a](f, 0);
             check(std::isfinite(packet.phase_volume_flux[a]) && std::isfinite(packet.material_fraction[a]) &&
                       packet.material_fraction[a] >= 0,
                 "Invalid exact phase-face transport receipt.");
