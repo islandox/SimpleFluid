@@ -962,6 +962,14 @@ simplefluid_add_mpi_test(
     TIMEOUT 120)
 
 simplefluid_add_mpi_test(
+    NAME BelosHierarchyRefresh_2procs
+    TARGET testBelosLinearSolver
+    PROCS 2
+    ARGS "--gtest_filter=BelosLinearSolverTest.CachedMueLuAllowsDeeperHierarchyAfterGraphChange"
+    LABELS "mpi;linear_solver;preconditioner"
+    TIMEOUT 60)
+
+simplefluid_add_mpi_test(
     NAME BelosSymmetricAMG_2procs
     TARGET testBelosLinearSolver
     PROCS 2

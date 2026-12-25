@@ -185,6 +185,15 @@ void BelosLinearSolver<Pack>::configure_preconditioner(const Teuchos::RCP<const 
             hierarchy->setlib(xpetra_matrix->getDomainMap()->lib());
             hierarchy->GetLevel(0)->Set("A", xpetra_matrix);
             hierarchy->SetProcRankVerbose(xpetra_matrix->getDomainMap()->getComm()->getRank());
+            // SetupHierarchy records the depth reached for reuse of that
+            // hierarchy. Here each operator gets a fresh hierarchy, so an
+            // earlier shallow graph must not cap a later one on the same map.
+            struct RestoreLevelLimit
+            {
+                muelu_factory_type& factory;
+                int limit;
+                ~RestoreLevelLimit() { factory.SetNumDesiredLevel(limit); }
+            } restore{*d_muelu_factory, d_muelu_factory->GetNumDesiredLevel()};
             d_muelu_factory->SetupHierarchy(*hierarchy);
             d_preconditioner = Teuchos::rcp(new MueLu::TpetraOperator<scalar_type, typename Pack::local_ordinal_type,
                 typename Pack::global_ordinal_type, typename Pack::node_type>(hierarchy));

@@ -147,8 +147,10 @@ values. After in-place coefficient changes, call
 `notify_operator_values_changed()` collectively before solving again.
 Compatible Krylov storage can survive that invalidation. MueLu retains its
 parameter/factory configuration for an identical map, but each required numeric
-setup constructs a fresh hierarchy and factors. Configuration reuse does not
-authorize stale numeric state. `solve_from_zero_with_statistics()` explicitly
+setup constructs a fresh hierarchy and factors. Restore the configured
+level limit after setup, since a shallow graph can otherwise limit later
+hierarchies on the same map. Configuration reuse does not authorize
+stale numeric state. `solve_from_zero_with_statistics()` explicitly
 zeros the supplied solution and retains the ordinary final-residual contract.
 
 Temperature, momentum, and turbulence scalar reassembly invalidate numerical

@@ -1855,6 +1855,64 @@ TEST(BelosLinearSolverTest, ChangedOperatorValuesInvalidateReusedPreconditioners
     }
 }
 
+TEST(BelosLinearSolverTest, CachedMueLuAllowsDeeperHierarchyAfterGraphChange)
+{
+    using Access = SimpleFluid::detail::BelosLinearSolverTestAccess<Pack>;
+    using AMG =
+        MueLu::TpetraOperator<Pack::scalar_type, Pack::local_ordinal_type, Pack::global_ordinal_type, Pack::node_type>;
+    using GO = Pack::global_ordinal_type;
+    constexpr GO n = 384;
+    auto map = Teuchos::rcp(new Pack::map_type(n, 0, Tpetra::getDefaultComm()));
+    auto band = [&](GO reach)
+    {
+        auto matrix = Teuchos::rcp(new Pack::matrix_type(map, 2 * reach + 1));
+        for (size_t row = 0; row < map->getLocalNumElements(); ++row)
+        {
+            const GO gid = map->getGlobalElement(static_cast<Pack::local_ordinal_type>(row));
+            Teuchos::Array<GO> columns;
+            Teuchos::Array<double> values;
+            for (GO j = std::max(GO{0}, gid - reach); j <= std::min(n - 1, gid + reach); ++j)
+            {
+                columns.push_back(j);
+                values.push_back(j == gid ? 2. * reach + .125 : -1.);
+            }
+            matrix->insertGlobalValues(gid, columns(), values());
+        }
+        matrix->fillComplete();
+        return matrix;
+    };
+    SimpleFluid::LinearSolverOptions options;
+    options.preconditioner = SimpleFluid::LinearPreconditioner::MueLu;
+    options.tolerance = 1e-12;
+    options.verbosity = 0;
+    Pack::vector_type rhs(map), solution(map), expected(map), actual(map);
+    rhs.putScalar(1.);
+    SimpleFluid::BelosLinearSolver<Pack> cached, fresh;
+    const auto levels = [](const auto& solver)
+    {
+        return Teuchos::rcp_dynamic_cast<const AMG>(Access::preconditioner(solver), true)
+            ->GetHierarchy()
+            ->GetNumLevels();
+    };
+    ASSERT_TRUE(cached.solve_from_zero_with_statistics(band(8), rhs, solution, options).converged);
+    const auto shallow = levels(cached);
+    cached.notify_operator_values_changed();
+    const auto narrow = band(1);
+    const auto first = fresh.solve_from_zero_with_statistics(narrow, rhs, solution, options);
+    const auto second = cached.solve_from_zero_with_statistics(narrow, rhs, solution, options);
+    ASSERT_TRUE(first.converged && second.converged);
+    RecordProperty("first_levels", shallow);
+    RecordProperty("fresh_levels", levels(fresh));
+    RecordProperty("reused_configuration_levels", levels(cached));
+    EXPECT_GT(levels(fresh), shallow);
+    EXPECT_EQ(levels(cached), levels(fresh));
+    EXPECT_EQ(Access::configuration_count(cached), 1U);
+    Access::preconditioner(fresh)->apply(rhs, expected);
+    Access::preconditioner(cached)->apply(rhs, actual);
+    actual.update(-1., expected, 1.);
+    EXPECT_LE(actual.norm2(), 1.e-12 * expected.norm2());
+}
+
 TEST(BelosLinearSolverTest, CachedMueLuConfigurationMatchesFreshMultilevelSetup)
 {
     using GO = Pack::global_ordinal_type;
