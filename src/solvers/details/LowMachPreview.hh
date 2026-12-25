@@ -99,7 +99,7 @@ private:
     {
         State thermodynamic_guess;
         fourier_thermal_detail::TemperatureResolution temperature_resolution;
-        std::optional<TransportSnapshot> previous_transport, previous_conditioned_transport;
+        std::optional<TransportSnapshot> previous_transport;
         std::vector<CellSources> previous_sources;
         std::vector<std::vector<double>> previous_events, previous_pool_events;
         FourierGrossResolutions previous_fourier_resolution;

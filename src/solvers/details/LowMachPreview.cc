@@ -371,6 +371,17 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::correct(int iteration
     collective_detail::collective_local_validation(mesh, "Low-Mach corrector snapshot",
         [&]
         {
+            if (provider && iteration > 0)
+            {
+                // Keep one predecessor for both source and conditioned comparisons.
+                // Converged and discarded heights never need a second receipt.
+                history.previous_transport = std::move(last_transport);
+                history.previous_sources = std::move(sources);
+                if (!d->options.qbmm_bulk_gas_pool)
+                    history.previous_events = std::move(gross_events);
+                if (thermal_batch)
+                    history.previous_thermal_evaluations = std::move(last_thermal_evaluations);
+            }
             trial = accepted;
             storage.emplace(*this, iteration);
         });

@@ -305,9 +305,9 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::compare_sources(
     collective_detail::collective_local_validation(mesh, "Retained source corrector receipt",
         [&]
         {
-            history.previous_transport = last_transport;
-            history.previous_sources = sources;
-            history.previous_events = gross_events;
+            // Pool conversion appends its own channels after this comparison.
+            if (d->options.qbmm_bulk_gas_pool)
+                history.previous_events = gross_events;
             history.previous_fourier_resolution = std::move(evaluated.fourier_gross_resolution);
             history.previous_gross_metadata = std::move(evaluated.gross_channel_metadata);
             gross_residual_evaluations.push_back(
@@ -431,14 +431,11 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::compare_conditioned_r
         collective_detail::collective_local_validation(mesh, "Actual conditioned energy/plan convergence",
             [&]
             {
-                if (history.previous_thermal_batch && history.previous_conditioned_transport)
-                    local_conditioned =
-                        conditioned_thermal_detail::convergence(*thermal_batch, *history.previous_thermal_batch,
-                            last_thermal_evaluations, history.previous_thermal_evaluations, last_transport,
-                            *history.previous_conditioned_transport, source_options->source_relative_tolerance);
+                if (history.previous_thermal_batch && history.previous_transport)
+                    local_conditioned = conditioned_thermal_detail::convergence(*thermal_batch,
+                        *history.previous_thermal_batch, last_thermal_evaluations, history.previous_thermal_evaluations,
+                        last_transport, *history.previous_transport, source_options->source_relative_tolerance);
                 history.previous_thermal_batch = thermal_batch;
-                history.previous_thermal_evaluations = last_thermal_evaluations;
-                history.previous_conditioned_transport = last_transport;
             });
         result.maximum_conditioned_thermal_residual = d->maximum(local_conditioned);
         result.maximum_source_residual =
