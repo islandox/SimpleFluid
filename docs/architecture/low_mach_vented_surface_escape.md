@@ -157,7 +157,7 @@ controller owns the geometry and makes one of three decisions.
 For an unconverged flow the projection's remaining volume rate
 `vented_volume_rate_defect` includes the linearized pressure response.
 Use $r=\Delta t\,\dot V_{\mathrm{defect}}$ as a predictor only.
-The direct update is $h+r/A$. A secant estimate from the last two feasible
+The ordinary update is $h+r/A$. A secant estimate from the last two feasible
 projections can replace the direct increment if it is finite, points in
 the same direction, changes the represented elevation and is at most
 twice as large. Provisional residuals do not establish a persistent root
@@ -172,6 +172,50 @@ of the flow and reacting `maximum_correctors` limits all evaluations
 combined, including pressure-domain retries. Exhaustion rejects the step.
 The v14 surface signature binds `coupled-picard-v1`. Both settings of
 `warm_start_height_iterations` select the same coupled behavior.
+
+### Pressure-sensitive gas volume
+
+On a short step the projected volume correction can greatly exceed the
+measured volume defect. A cap increment changes the pressure throughout
+the pool, which can suppress nucleation on the next sweep. In that case
+two successive projections sample different gas inventories. Their
+secant need not approximate the response to height alone.
+
+A positive integrated population number source on any rank activates
+the coupled response for the rest of the preview. A pre-existing population
+undergoing only film transfer keeps the ordinary height iteration.
+For each gas phase in an owned cell, estimate the decrease in net source
+mass per unit increase in carrier pressure. Convert it to a volume derivative
+with the most recent occupied specific volume. Differencing source mass
+excludes the fixed-stock pressure response already in the EOS derivative.
+Use only finite nonnegative estimates from resolved pressure differences.
+Retain the last stabilizing estimate across a switch and clear it after
+two zero-source samples. This numerical derivative
+changes only the pressure correction. The measured EOS volumes, physical
+continuity target, source receipts and pressure work use the actual
+transported and reacted state. The next source guess uses the same
+projected carrier pressure as transport.
+
+For a provisional height move after activation, let $C$ be the sum of
+the linearized cell volume susceptibilities in m³/Pa, $M$ the accepted
+mass and $A$ the cap area. Define
+
+$$
+k=\frac{\sqrt{MC}}{A\Delta t},\qquad
+\Delta h=\frac{r}{A}\frac{\tanh k}{k}.
+$$
+
+For a uniform column, $k$ is the depth divided by the distance a pressure
+disturbance travels in one time step. Eliminating velocity from the
+linearized backward Euler momentum and storage equations gives a
+pressure mode proportional to $\cosh(kx)$ at fractional height $x$.
+Zero bottom velocity and the prescribed cap velocity give the volume
+response $-A k\coth(k)\,\Delta h$. Its inverse tends to the area update
+as $k$ tends to zero. All ranks use the same reduced mass and compliance.
+Use this estimate in place of a height secant even if the next projection
+temporarily loses all gas. A rejected pressure projection discards the
+response history before the usual height retry. These guesses belong
+only to the current preview and add no archive state.
 
 ### First height after an accepted interval
 
@@ -251,7 +295,8 @@ subtracted in transport. The pressure equation continues to use absolute
 flux. The top gauge is anchored on every corrector.
 
 For full-height affine motion, the solver also predicts velocity and
-pressure. When the last two eligible heights enclose the proposed height,
+pressure. Outside the pressure-sensitive update, when the last two
+eligible heights enclose the proposed height,
 linearly interpolate their projected velocities and mechanical pressures.
 Map each face rate to the target geometry before interpolation. Only
 kinematic quantities are retained from the older sample. In particular,
@@ -268,6 +313,11 @@ $$
 \Delta\pi=\frac{M\Delta h}{2A\Delta t^2}
   \left(\langle x^2\rangle_{\mathrm{cap}}-x^2\right).
 $$
+
+During the pressure-sensitive update, use the last projection and
+replace $x^2/2$ in both terms by
+$(\cosh(kx)-1)/(k\sinh k)$. This gives the same quadratic profile
+in the incompressible limit.
 
 The cap average uses the adjacent cell centers weighted by cap face area.
 The predictor removes the hydrostatic top offset with the new volumes

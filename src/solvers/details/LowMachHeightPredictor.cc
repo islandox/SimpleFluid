@@ -38,6 +38,29 @@ Point interpolate(const Point& a, const Point& b, double weight)
 
 } // namespace
 
+void CoupledStep::update_screening(
+    const Mesh& mesh, const Flow::State& accepted, std::span<const double> susceptibility, double dt)
+{
+    std::array<double, 2> local{}, global{};
+    collective_local_validation(mesh, "Coupled height pressure scales",
+        [&]
+        {
+            Sum mass, compliance;
+            for (size_t c = 0; c < accepted.cells.size(); ++c)
+            {
+                for (const auto& phase : accepted.cells[c].phases)
+                    mass += low_mach_detail::phase_mass(phase);
+                compliance += susceptibility[c];
+            }
+            local = {mass.value(), compliance.value()};
+        });
+    Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, 2, local.data(), global.data());
+    const double x = std::sqrt(global[0] * global[1]) / (area * dt);
+    if (!std::isfinite(x))
+        throw std::domain_error("Unrepresentable coupled column pressure response.");
+    screening = x;
+}
+
 bool HeightHistory::prepare(const Mesh& mesh, const Flow::Options& options, const Flow::State& accepted,
     const Boundary& boundary, const FVM::ALEControlVolumeState& ale, double dt, Flow::Vector acceleration)
 {
@@ -68,8 +91,18 @@ bool HeightHistory::prepare(const Mesh& mesh, const Flow::Options& options, cons
     // The motion controller has agreed every target and the affine interval on all ranks.
     // Interpolate only between actual samples. Otherwise predict the incremental normal
     // acceleration of a uniformly stretching column from the change of cap speed.
-    const bool between = earlier && ((earlier->elevation < target && target < previous) ||
-                                        (previous < target && target < earlier->elevation));
+    const double k = boundary.coupled ? boundary.coupled->screening.value_or(0.) : 0.;
+    const auto profile = [k](double x)
+    {
+        if (k < std::sqrt(std::numeric_limits<double>::epsilon()))
+            return .5 * x * x;
+        // (cosh(k*x)-1)/(k*sinh(k)), stable for small or large k.
+        const double tail = std::expm1(-k * x);
+        return std::exp(k * (x - 1.)) * tail * tail / (-k * std::expm1(-2. * k));
+    };
+    const bool between =
+        k == 0. && earlier &&
+        ((earlier->elevation < target && target < previous) || (previous < target && target < earlier->elevation));
     const double weight = between ? (target - earlier->elevation) / (previous - earlier->elevation) : 0.;
     const double depth = target - bottom;
     const double speed = (target - previous) / dt;
@@ -82,7 +115,7 @@ bool HeightHistory::prepare(const Mesh& mesh, const Flow::Options& options, cons
         [&]
         {
             guess = current.cells;
-            Sum mass, area, head, cap_square;
+            Sum mass, area, head, cap_profile;
             for (size_t c = 0; c < guess.size(); ++c)
             {
                 if (between)
@@ -111,7 +144,7 @@ bool HeightHistory::prepare(const Mesh& mesh, const Flow::Options& options, cons
                     const auto g = acceleration.dot(mesh.face_centroid(face) - mesh.cell_centroid(cell));
                     area += a;
                     head += a * std::fma(rho, g, guess[cell].mechanical_pressure);
-                    cap_square += a * x * x;
+                    cap_profile += a * profile(x);
                 }
                 if (between && !mesh.is_geometry_exterior_face(face))
                 {
@@ -121,24 +154,24 @@ bool HeightHistory::prepare(const Mesh& mesh, const Flow::Options& options, cons
                     valid &= std::isfinite(flux[f]);
                 }
             }
-            local = {mass.value(), area.value(), head.value(), cap_square.value()};
+            local = {mass.value(), area.value(), head.value(), cap_profile.value()};
         });
     Teuchos::reduceAll(
         *mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_SUM, int(local.size()), local.data(), global.data());
-    // Integrating -rho * (speed / dt) * x along the column gives a quadratic
-    // pressure profile. Remove the same cap-area mean as the physical projection.
+    // Keep the affine mesh velocity guess. The pressure response tends to
+    // the quadratic profile at zero compliance. Anchor it to the cap datum.
     const double datum = global[2] / global[1];
-    const double mean_square = global[3] / global[1];
-    const double scale = between ? 0. : .5 * (global[0] / global[1]) * (speed / dt);
+    const double mean_profile = global[3] / global[1];
+    const double scale = between ? 0. : (global[0] / global[1]) * (speed / dt);
     valid &= depth > 0. && global[1] > 0. && (between || global[0] > 0.) && std::isfinite(datum) &&
-             std::isfinite(mean_square) && std::isfinite(scale);
+             std::isfinite(mean_profile) && std::isfinite(scale);
     collective_local_validation(mesh, "Vented height predictor domain",
         [&]
         {
             for (size_t c = 0; c < guess.size(); ++c)
             {
                 const auto x = fraction(static_cast<LO>(c));
-                guess[c].mechanical_pressure += scale * (mean_square - x * x) - datum;
+                guess[c].mechanical_pressure += scale * (mean_profile - profile(x)) - datum;
                 valid &= seed.admissible(options, c, guess[c].velocity, guess[c].mechanical_pressure);
             }
         });

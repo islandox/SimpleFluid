@@ -78,6 +78,17 @@ struct SIMPLEFLUID_SOLVERS_LOCAL CoupledStep
     double level_absolute_volume = 0., level_relative = 0.;
     double area = 0., lower = 0., upper = 0.;
     double residual = 0.;
+    struct GasResponse
+    {
+        double pressure = 0., source_mass = 0., specific_volume = 0., slope = 0.;
+        double update(double p, double source, double mass, double volume);
+    };
+    std::vector<GasResponse> response;
+    // The column depth divided by the distance travelled in dt by
+    // a pressure disturbance. Remains active across phase switches.
+    std::optional<double> screening;
+    void update_screening(
+        const Mesh& mesh, const Flow::State& accepted, std::span<const double> susceptibility, double dt);
 
     [[nodiscard]] bool can_move(double elevation, double correction) const
     {

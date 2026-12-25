@@ -284,6 +284,16 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
         const bool unresolved_volume = std::abs(volume.volume_residual_m3) > threshold;
         const bool volume_move = unresolved_volume && (std::abs(predicted) > threshold || converged);
         const bool rate_move = unresolved_rate && step.can_move(vented->heights->target, predicted);
+        if (!converged && step.screening)
+        {
+            // The source and transport guesses must refer to the same carrier
+            // pressure. Only a rejected iterate is changed, after every gate.
+            for (auto& cell : trial.cells)
+                for (auto& phase : cell.phases)
+                    phase.absolute_pressure = trial.thermodynamic_pressure + cell.mechanical_pressure;
+            if (volume_move || rate_move)
+                step.update_screening(mesh, accepted, momentum.volume_susceptibility, dt);
+        }
         if (volume_move || rate_move)
         {
             check_corrector_budget(current.iteration, projected, flux_change, viscous_error, vessel_thermal_residual,

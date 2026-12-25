@@ -11,12 +11,14 @@
 #include "solvers/details/LowMachPressureClosure.hh"
 #include "solvers/details/LowMachPreview.hh"
 #include "solvers/details/LowMachQbmmLawInputs.hh"
+#include "solvers/details/LowMachSourceStage.hh"
 #include "solvers/details/LowMachTurbulence.hh"
 #include "solvers/details/LowMachVentedSurface.hh"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <limits>
 #include <memory>
 #include <numeric>
 #include <utility>
@@ -263,6 +265,29 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::finish_face_momentum(
     receipt.drift_momentum_flux = drift_flux;
 }
 
+// Estimate the pressure response of gas appearance from two actual source
+// sweeps. Use only stabilizing secants, and retain the last resolved slope
+// when differencing nearby pressures would amplify roundoff.
+double vented_detail::CoupledStep::GasResponse::update(double p, double source, double mass, double volume)
+{
+    // A disappearing phase uses the last occupied specific volume. Difference
+    // the source mass alone, since the EOS already differentiates fixed stock.
+    if (mass > 0.)
+        specific_volume = volume / mass;
+    if (source == 0. && source_mass == 0.)
+        slope = 0.;
+    else if (pressure > 0. &&
+             std::abs(p - pressure) > std::sqrt(std::numeric_limits<double>::epsilon()) * std::max(p, pressure))
+    {
+        const double response = specific_volume * ((source_mass - source) / (p - pressure));
+        if (std::isfinite(response) && response >= 0.)
+            slope = response;
+    }
+    pressure = p;
+    source_mass = source;
+    return slope;
+}
+
 void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
     const CorrectorState& current, PressureClosure& closure, MomentumState& momentum)
 {
@@ -280,9 +305,23 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
            local_raw_roundoff = 0;
     NativeSum local_liquid_volume, local_gas_volume;
     NativeSum local_eqmom_reservoir_energy;
+    // A newly produced population can disappear again at the very next
+    // pressure iterate. Latch the response across switches on every rank.
+    auto* coupled = vented ? vented->coupled : nullptr;
+    if (coupled && has_eqmom && !coupled->screening)
+    {
+        bool produced = false;
+        for (size_t c = 0; c < nc; ++c)
+            for (size_t a = 0; a < np; ++a)
+                produced |= source_stage_detail::number_packet(sources, c, a) > 0.;
+        if (d->maximum(double(produced)) > 0.)
+            coupled->screening = 0.;
+    }
     collective_detail::collective_local_validation(mesh, "Low-Mach EOS transport candidate",
         [&]
         {
+            if (coupled && coupled->screening)
+                coupled->response.resize(nc * np);
             for (size_t c = 0; c < nc; ++c)
             {
                 const LO cell = static_cast<LO>(c);
@@ -322,9 +361,28 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
                     momentum.compatible_occupancy = std::max(momentum.compatible_occupancy,
                         std::abs(std::fma(-vented_volume_ratio, volume, thermal[c].volume)) / volume);
                     for (size_t a = 0; a < np; ++a)
-                        (d->options.phase_roles[a].role == PhaseRole::BulkLiquid ? local_liquid_volume
-                                                                                 : local_gas_volume) +=
-                            thermal[c].volumes[a];
+                    {
+                        const double phase_volume = thermal[c].volumes[a];
+                        if (d->options.phase_roles[a].role == PhaseRole::BulkLiquid)
+                        {
+                            local_liquid_volume += phase_volume;
+                            continue;
+                        }
+                        local_gas_volume += phase_volume;
+                        if (!coupled || !coupled->screening)
+                            continue;
+                        // Only the projection Jacobian changes. The target, measured
+                        // volumes, pressure work and physical residuals remain intact.
+                        const auto& phase = trial.cells[c].phases[a];
+                        const auto& species = phase.thermodynamics->catalog().species();
+                        NativeSum source_mass;
+                        for (size_t s = 0; s < species.size(); ++s)
+                            source_mass += source_stage_detail::species_packet(sources, c, a, s) * species[s].molarMass;
+                        const auto& guess = history.thermodynamic_guess.cells[c];
+                        const double p = history.thermodynamic_guess.thermodynamic_pressure + guess.mechanical_pressure;
+                        momentum.volume_susceptibility[c] += coupled->response[c * np + a].update(
+                            p, source_mass.value(), phase_mass(phase), phase_volume);
+                    }
                 }
                 local_work += thermal[c].work;
                 local_work_magnitude += thermal[c].work_magnitude;
@@ -522,8 +580,8 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::solve_momentum(Moment
     const bool body_forced =
         balanced_forcing || forced_planar || (force && (force->x != 0 || force->y != 0 || force->z != 0));
     // Use the same hydrostatic residual at cells and faces whenever the body impulse is split.
-    const auto cell_gradient = body_forced || d->composite_skew ? CellPressureGradient::Interior
-                                                               : CellPressureGradient::HomogeneousNeumann;
+    const auto cell_gradient =
+        body_forced || d->composite_skew ? CellPressureGradient::Interior : CellPressureGradient::HomogeneousNeumann;
 
     prepare_pressure_gradient(momentum, body_forced);
     const auto* wall_molecular_mu =

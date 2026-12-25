@@ -2526,6 +2526,254 @@ TEST_F(LowMachVentedSurfaceEscape, WarmSplitSolvesRetainActiveBirthFilmAndEscape
     check_active_birth_and_film(true);
 }
 
+struct NucleatingColumn
+{
+    static constexpr double interval = 1e-4, depth = .08, area = .1, pressure = 101325., temperature = 300.;
+    static constexpr double rho = 1000., cp = 4200., expansion = 2.5e-4, compressibility = 4.5e-10;
+    static constexpr double molar_mass = .028, gas_constant = 8.31446261815324, reference_energy = 6e5;
+    static constexpr double cooling = -160., birth_pressure = pressure - 120., birth_width = 1.;
+    static constexpr double maximum_birth_rate = 30000., nucleus_mass = 1e-9;
+    static constexpr int corrector_budget = 20;
+    static constexpr ThermodynamicBounds thermo_domain{285., 315., 50000., 200000.};
+    const std::shared_ptr<Flow::Mesh> mesh = vessel({0., .02, .04, .06, depth}, {0., area}, false);
+    const std::shared_ptr<const SpeciesCatalog> catalog = std::make_shared<const SpeciesCatalog>(
+        std::vector<SpeciesDefinition>{{1, "L", molar_mass, {{"L", 1.}}, {SpeciesPhase::Liquid}},
+            {vapor_id, vapor_name, molar_mass, {{"V", 1.}},
+                {SpeciesPhase::Dissolved, SpeciesPhase::Dispersed, SpeciesPhase::Resolved}}});
+    std::shared_ptr<const EqmomPopulationSchema> family;
+    std::shared_ptr<Flow> flow;
+    MixtureVentedSurfaceOptions surface;
+    std::unique_ptr<Coupler> controller;
+    std::vector<double> onset_pressures;
+
+    explicit NucleatingColumn(HeightCoupling coupling)
+    {
+        const auto fingerprint = catalog->fingerprint();
+        const auto liquid = make_linear_compressible_mixture_liquid(catalog, thermo_domain,
+            [](std::span<const double>)
+            {
+                return LinearCompressibleMixtureLiquid{
+                    temperature, pressure, rho, cp, expansion, compressibility, reference_energy, 0., 0.};
+            });
+        const auto gas = make_ideal_gas_mixture(catalog,
+            std::vector<IdealGasCaloricSpecies>(2, {2.5 * gas_constant, temperature, molar_mass * reference_energy}),
+            thermo_domain, EnergyConvention::IncludesFormationEnergy, gas_constant);
+        Flow::Options options;
+        options.minimum_pressure = thermo_domain.minimum_pressure;
+        options.maximum_pressure = thermo_domain.maximum_pressure;
+        options.linear.preconditioner = LinearPreconditioner::None;
+        options.linear.tolerance = 1e-12;
+        options.phase_roles = {{Flow::PhaseRole::BulkLiquid, "pool"}, {Flow::PhaseRole::DispersedGas, family_name}};
+        family = std::make_shared<const EqmomPopulationSchema>(catalog, fingerprint, family_name,
+            options.phase_roles[vapor], nucleus_mass, std::vector<EqmomMassFraction>{{1, 0.}, {vapor_id, 1.}},
+            std::vector<EqmomSegmentSpec>{{.5 * nucleus_mass, 1.5 * nucleus_mass, EqmomKernelKind::Beta, 2, 4, 0}},
+            EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::FiniteOutletRequired);
+        options.eqmom_families = {nullptr, family};
+        options.eqmom_model.scheme = Scheme::KineticEuler;
+        options.eqmom_slip_laws = {
+            nullptr, std::make_shared<const Flow::EqmomNativeSlipLaw>(Flow::EqmomNativeSlipLaw{"entrained nuclei", 1,
+                         fingerprint, [](const EqmomSlipSample&, const EqmomSolverCell&) { return Vector{}; },
+                         [](std::size_t, const Vector&) { return 0.; }})};
+        options.qbmm_eos_law_identities = {
+            ThermalLawIdentity{"linear compressible pool", 1, fingerprint}, std::nullopt};
+
+        Flow::State initial;
+        initial.thermodynamic_pressure = pressure;
+        for (std::size_t c = 0; c < mesh->num_owned_cells(); ++c)
+        {
+            const double volume = mesh->cell_volume(static_cast<LO>(c));
+            const double dissolved = volume; // 1 mol/m³ of dissolved gas.
+            auto& cell = initial.cells.emplace_back();
+            cell.phases = {{liquid, {volume * rho / molar_mass - dissolved, dissolved}, pressure,
+                               volume * rho * reference_energy, temperature},
+                {gas, {0., 0.}, pressure, 0., 0.}};
+            cell.phase_numbers = {std::nullopt, 0.};
+            cell.eqmom_shape = {
+                std::nullopt, eqmom_pack_moments(*family, 0., cell.phases[vapor].moles,
+                                  EqmomExpandedMoments{std::vector<double>(family->total_moment_width())})};
+        }
+        flow = std::make_shared<Flow>(mesh, std::vector{liquid, gas}, options);
+        flow->initialize(initial);
+
+        surface.mesh = mesh;
+        surface.top_boundary = cap;
+        surface.ambient_pressure = pressure;
+        surface.vessel = {.bottom_elevation = 0., .top_elevation = 2 * depth, .cross_section_area = area};
+        surface.coupling.minimum_absolute_pressure = thermo_domain.minimum_pressure;
+        surface.coupling.maximum_absolute_pressure = thermo_domain.maximum_pressure;
+        surface.escape_eqmom = true;
+        surface.collect_height_timings = true;
+        surface.height_coupling = coupling;
+        surface.warm_start_height_iterations = true;
+
+        ReactingMixtureOptions reacting;
+        reacting.mechanism = std::make_shared<const ReactionMechanism>(
+            catalog, std::vector<ReactionDefinition>{}, gas->energy_convention());
+        reacting.phases = {{SpeciesPhase::Liquid, {}, {SpeciesPhase::Liquid, SpeciesPhase::Dissolved}},
+            {SpeciesPhase::Dispersed, family_name, {}}};
+        reacting.maximum_correctors = corrector_budget;
+        reacting.vented_surface = std::make_shared<const MixtureVentedSurfaceOptions>(surface);
+        reacting.source_identity = "delayed heat extraction in the lower cell";
+        reacting.source = [mesh = mesh](const CoupledReactionContext& context, double)
+        {
+            ReactionSourceInput input;
+            if (context.reaction.environment.time >= interval &&
+                mesh->cell_centroid(static_cast<LO>(context.owned_cell)).z < .02)
+                input.heat.integratedEnergy = cooling;
+            return input;
+        };
+        const auto enthalpy = std::make_shared<const PartialMolarEnthalpyLaw>(
+            PartialMolarEnthalpyLaw{{"partial molar enthalpy of the linear pool", 1, fingerprint}, thermo_domain,
+                [liquid](double t, double p, std::span<const double> fractions)
+                {
+                    const auto point = liquid->evaluate(t, p, fractions);
+                    const double dh_dp = (1. - expansion * temperature - compressibility * (p - pressure)) / rho;
+                    return PartialMolarEnthalpyPoint{std::vector(2, molar_mass * point.enthalpy),
+                        std::vector(2, molar_mass * cp), std::vector(2, molar_mass * dh_dp)};
+                }});
+        reacting.eqmom_population = std::make_shared<const MixtureEqmomProvider>(
+            MixtureEqmomProvider{{"pressure threshold for dissolved gas nucleation", 1, fingerprint},
+                [this](const MixtureEqmomContext& context)
+                {
+                    EqmomEventBatch events;
+                    // Pressure signals travel from the cooled base to the nucleating layer.
+                    const double z = mesh->cell_centroid(static_cast<LO>(context.owned_cell)).z;
+                    if (!(z > .04 && z < .06))
+                        return events;
+                    const double p = context.phases[solution].absolute_pressure;
+                    if (context.accepted_time >= interval)
+                        onset_pressures.push_back(p);
+                    if (p < birth_pressure)
+                    {
+                        const double activation = -std::expm1((p - birth_pressure) / birth_width);
+                        events.birth_kernels.push_back(make_eqmom_beta_birth_for_mean_mass(context.family,
+                            maximum_birth_rate * activation, nucleus_mass,
+                            {EqmomBetaBirthWidthBasis::AbsoluteLocal, .5}, EqmomPhaseExchange::Dissolved));
+                    }
+                    return events;
+                },
+                enthalpy});
+        controller = std::make_unique<Coupler>(flow, std::move(reacting));
+    }
+
+    struct Inventory
+    {
+        double dissolved_moles, gas_moles, count, energy, solvent_moles;
+    };
+
+    Inventory inventory(const Flow::State& state) const
+    {
+        Inventory local{};
+        for (const auto& cell : state.cells)
+        {
+            local.dissolved_moles += cell.phases[solution].moles[1];
+            local.gas_moles += cell.phases[vapor].moles[1];
+            local.count += *cell.phase_numbers[vapor];
+            local.energy += cell.phases[solution].internal_energy + cell.phases[vapor].internal_energy;
+            local.solvent_moles += cell.phases[solution].moles[0];
+        }
+        return {total(*mesh, local.dissolved_moles), total(*mesh, local.gas_moles), total(*mesh, local.count),
+            total(*mesh, local.energy), total(*mesh, local.solvent_moles)};
+    }
+};
+
+TEST_F(LowMachVentedSurfaceEscape, CoupledPicardPressureTriggeredNucleationClosesVolumeAndRestarts)
+{
+    using Column = NucleatingColumn;
+    NucleatingColumn reference(HeightCoupling::Nested);
+    NucleatingColumn coupled(HeightCoupling::CoupledPicard);
+    for (auto* column : {&reference, &coupled})
+    {
+        const auto lead = column->controller->advance(Column::interval);
+        EXPECT_EQ(lead.population_births[vapor], 0.);
+        EXPECT_EQ(lead.vented_surface->geometry_elevation, Column::depth);
+        EXPECT_EQ(column->flow->state().time, Column::interval);
+    }
+
+    const auto nested = reference.controller->preview(Column::interval);
+    const auto checkpoint = coupled.controller->serialize_coupled_restart();
+    EXPECT_NO_THROW((void) coupled_restart_test::decode_envelope(checkpoint));
+    const auto before = coupled.inventory(coupled.flow->state());
+    const auto epoch = coupled.mesh->geometry_epoch();
+    const auto trial = coupled.controller->preview(Column::interval);
+    check_coupled_height_work(trial, Column::corrector_budget);
+    EXPECT_EQ(coupled.controller->serialize_coupled_restart(), checkpoint);
+    EXPECT_EQ(coupled.mesh->geometry_epoch(), epoch);
+    const bool started_inactive =
+        !coupled.onset_pressures.empty() && coupled.onset_pressures.front() >= Column::birth_pressure;
+    EXPECT_EQ(total(*coupled.mesh, int(started_inactive)), 1);
+    EXPECT_GT(total(*coupled.mesh, int(std::ranges::any_of(
+                                       coupled.onset_pressures, [](double p) { return p < Column::birth_pressure; }))),
+        0);
+
+    const auto& diagnostics = trial.diagnostics();
+    const auto& result = *diagnostics.vented_surface;
+    const auto& volume = *diagnostics.flow.vented_surface;
+    const auto& options = coupled.flow->options();
+    const auto& surface = coupled.surface;
+    const double continuity_limit = options.continuity_tolerance * std::max(1., volume.physical_continuity_scale);
+    EXPECT_EQ(result.surface.headspace.pressure, Column::pressure);
+    EXPECT_LE(std::abs(volume.top_pressure_residual_pa),
+        surface.coupling.absolute_tolerance + surface.coupling.relative_tolerance * Column::pressure);
+    EXPECT_LE(
+        std::abs(volume.volume_residual_m3), surface.coupling.volume_absolute_tolerance +
+                                                 surface.coupling.volume_relative_tolerance * volume.mesh_volume_m3);
+    EXPECT_LE(std::abs(result.geometry_elevation - result.surface.pool_level),
+        surface.level_absolute_tolerance + surface.level_relative_tolerance * Column::depth);
+    EXPECT_LE(diagnostics.flow.maximum_occupancy_error, options.volume_relative_tolerance);
+    EXPECT_LE(volume.compatible_continuity_residual, continuity_limit);
+    EXPECT_LE(diagnostics.flow.maximum_continuity_residual, continuity_limit);
+    EXPECT_LE(diagnostics.flow.maximum_event_residual, 1.);
+    EXPECT_LE(diagnostics.flow.maximum_source_residual, 1.);
+    EXPECT_LE(diagnostics.flow.maximum_thermal_residual, 1.);
+
+    double swept_cap_volume = 0.;
+    for (const auto face : coupled.flow->volume_flux().owned_face_ids())
+        if (is_cap(*coupled.mesh, face))
+        {
+            const auto& flux = trial.owned_phase_transport()[coupled.flow->volume_flux().owned_row(face)];
+            EXPECT_EQ(flux.carrier_volume_flux, flux.mesh_volume_flux);
+            swept_cap_volume += flux.mesh_volume_flux * Column::interval;
+        }
+    near(total(*coupled.mesh, swept_cap_volume), Column::area * (result.geometry_elevation - Column::depth),
+        Column::area * Column::depth, 1e-12);
+
+    const auto after = coupled.inventory(trial.state());
+    const auto& escaped = diagnostics.flow.eqmom_escape[vapor].value();
+    EXPECT_EQ(escaped.mass_kg, 0.);
+    EXPECT_EQ(receiver_amount(result.surface), 0.);
+    EXPECT_EQ(before.count, 0.);
+    EXPECT_EQ(before.gas_moles, 0.);
+    ASSERT_GT(after.count, 0.);
+    const auto& pressures = coupled.onset_pressures;
+    const double expected_births =
+        pressures.empty() || pressures.back() >= Column::birth_pressure
+            ? 0.
+            : -Column::interval * Column::maximum_birth_rate *
+                  std::expm1((pressures.back() - Column::birth_pressure) / Column::birth_width);
+    near(after.count, total(*coupled.mesh, expected_births), after.count);
+    near(after.count, diagnostics.population_births[vapor], after.count);
+    const double nucleated_mass = after.count * Column::nucleus_mass;
+    near(after.gas_moles * Column::molar_mass, nucleated_mass, nucleated_mass);
+    near(before.dissolved_moles - after.dissolved_moles, after.gas_moles, after.gas_moles);
+    near(after.dissolved_moles + after.gas_moles, before.dissolved_moles, before.dissolved_moles);
+    near(after.solvent_moles, before.solvent_moles, before.solvent_moles);
+    near(after.energy - before.energy, Column::cooling + diagnostics.flow.pressure_work, Column::cooling);
+    EXPECT_EQ(diagnostics.external_heat, Column::cooling);
+    const auto expected = reference.inventory(nested.state());
+    near(result.geometry_elevation, nested.diagnostics().vented_surface->geometry_elevation, Column::depth);
+    near(after.gas_moles, expected.gas_moles, expected.gas_moles, 5e-5);
+
+    coupled.controller->commit(trial);
+    EXPECT_EQ(coupled.flow->state().time, 2 * Column::interval);
+    NucleatingColumn resumed(HeightCoupling::CoupledPicard);
+    resumed.controller->restore_coupled_restart(checkpoint);
+    (void) resumed.controller->advance(Column::interval);
+    using coupled_restart_test::canonical_v14_body;
+    EXPECT_EQ(canonical_v14_body(resumed.controller->serialize_coupled_restart()),
+        canonical_v14_body(coupled.controller->serialize_coupled_restart()));
+}
+
 void check_same(const Flow::State& a, const Flow::State& b, bool revision = true)
 {
     EXPECT_EQ(a.time, b.time);
