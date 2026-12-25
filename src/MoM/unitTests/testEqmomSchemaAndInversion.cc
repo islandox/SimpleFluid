@@ -3285,6 +3285,49 @@ EqmomSegmentSpec cubic_beta1(double lo = 0, double hi = 1, std::uint32_t order =
     return {lo, hi, Kernel::Beta, 1, order, 11, cube_root_mass};
 }
 
+TEST(EqmomPackingTest, EmptyMixedFamilyRequiresZeroNativeAndStoredChannels)
+{
+    const auto schema = family({cubic_beta1(), tail(1., 2, 4)}, 1., Lower::OpenZero, native_versions);
+    EqmomExpandedMoments expanded{std::vector<double>(8)};
+    auto shape = eqmom_pack_moments(schema, 0., moles(0.), expanded);
+    ASSERT_EQ(shape.extra_scalars, std::vector<double>(6));
+    EXPECT_EQ(shape.omitted_count_segment, 0u);
+    EXPECT_EQ(shape.omitted_mass_moment_segment, 0u);
+    // The first local moment is retained explicitly even at zero count.
+    expanded.moments[1] = -0.;
+    const auto signed_shape = eqmom_pack_moments(schema, 0., moles(0.), expanded);
+    EXPECT_TRUE(std::signbit(signed_shape.extra_scalars.front()));
+    EXPECT_TRUE(std::signbit(eqmom_unpack_moments(schema, 0., moles(0.), signed_shape).moments[1]));
+    expanded.moments[1] = 0.;
+    for (unsigned i : {0u, 1u})
+        for (unsigned j : {0u, 1u})
+        {
+            shape.omitted_count_segment = i;
+            shape.omitted_mass_moment_segment = j;
+            EXPECT_EQ(eqmom_unpack_moments(schema, 0., moles(0.), shape), expanded);
+        }
+    EXPECT_THROW((void) eqmom_unpack_moments(schema, 0., moles(1.), shape), std::invalid_argument);
+    EXPECT_THROW((void) eqmom_pack_moments(schema, 0., moles(1.), expanded), std::invalid_argument);
+    constexpr double tiny = std::numeric_limits<double>::denorm_min();
+    for (double& x : expanded.moments)
+    {
+        x = tiny;
+        EXPECT_THROW((void) eqmom_pack_moments(schema, 0., moles(0.), expanded), std::invalid_argument);
+        x = 0.;
+    }
+    for (double& x : shape.extra_scalars)
+    {
+        x = tiny;
+        EXPECT_THROW((void) eqmom_unpack_moments(schema, 0., moles(0.), shape), std::invalid_argument);
+        x = 0.;
+    }
+    shape.omitted_count_segment = 2;
+    EXPECT_THROW((void) eqmom_unpack_moments(schema, 0., moles(0.), shape), std::invalid_argument);
+    shape.omitted_count_segment = 0;
+    shape.extra_scalars.pop_back();
+    EXPECT_THROW((void) eqmom_unpack_moments(schema, 0., moles(0.), shape), std::invalid_argument);
+}
+
 // Unit root width and lower root b give m=(b+x)^3. Form the curvature slot from
 // independent rising factorials, rounding only after combining the two orders.
 std::array<double, 3> native_triple(const ExactBlock& raw, double b)

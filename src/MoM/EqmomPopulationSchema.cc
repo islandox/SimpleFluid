@@ -392,6 +392,12 @@ struct MassResidual
 
 constexpr double max_residual_uncertainty = packing_tolerance / std::numeric_limits<double>::epsilon();
 
+// Preserve the ordinary path for signed zeros in explicitly retained channels.
+bool all_positive_zero(std::span<const double> channels)
+{
+    return std::ranges::all_of(channels, [](double x) { return x == 0. && !std::signbit(x); });
+}
+
 EqmomExpandedMoments unpack_and_certify(const EqmomPopulationSchema& schema, double number,
     std::span<const double> moles, const EqmomCompactShapeState& shape, double& relative_uncertainty,
     const EqmomExpandedMoments* original = nullptr)
@@ -408,6 +414,13 @@ EqmomExpandedMoments unpack_and_certify(const EqmomPopulationSchema& schema, dou
     const double mass = schema.scaled_mass(moles);
     require((number > 0) == (mass > 0), "EQMOM count and native species mass must agree on occupancy.");
     EqmomExpandedMoments expanded{std::vector<double>(schema.total_moment_width())};
+    // Zero native count and mass force both omitted moments to zero. Retain
+    // index, width and species checks before considering the empty encoding.
+    if (number == 0. && all_positive_zero(shape.extra_scalars))
+    {
+        relative_uncertainty = 0.;
+        return expanded;
+    }
     std::size_t cursor = 0;
     for (std::size_t r = 0; r < segments; ++r)
     {
@@ -543,6 +556,9 @@ EqmomCompactShapeState eqmom_packing_detail::pack_preserving_segments(const Eqmo
     require(std::isfinite(number) && number >= 0 && expanded.moments.size() == schema.total_moment_width(),
         "Invalid EQMOM expanded state.");
     const double mass = schema.scaled_mass(moles);
+    // Every block is vacant. Both largest-contribution ties select segment zero.
+    if (number == 0. && mass == 0. && all_positive_zero(expanded.moments))
+        return {std::vector<double>(schema.extra_scalar_count())};
     reconcile_native(schema, number, mass, expanded);
     const auto segments = schema.segments().size();
     const int units = reconciliation_units(schema, mass);
