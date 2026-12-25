@@ -3,6 +3,7 @@
  */
 #include "FVM/ALEControlVolumeState.hh"
 #include "FVM/CellOperators.hh"
+#include "FVM/FieldViewAccess.hh"
 #include "equations/CollectiveValidation.hh"
 #include "solvers/details/LinearSolveTiming.hh"
 #include "solvers/details/LowMachConservation.hh"
@@ -14,14 +15,18 @@
 #include "solvers/details/LowMachSourceStage.hh"
 #include "solvers/details/LowMachTurbulence.hh"
 #include "solvers/details/LowMachVentedSurface.hh"
+#include "utils/DEBUG_MACROS.h"
 #include <Teuchos_CommHelpers.hpp>
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <cstddef>
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <optional>
 #include <utility>
+#include <vector>
 
 namespace SimpleFluid::Reacting
 {
@@ -33,6 +38,12 @@ using low_mach_detail::fused;
 using low_mach_detail::phase_mass;
 using low_mach_detail::stationary_phase_velocities;
 using low_mach_detail::stored_drift_momentum;
+
+namespace
+{
+using FaceReadView = decltype(std::declval<const low_mach_detail::FaceField&>().local_read_view());
+using VectorReadView = decltype(std::declval<const low_mach_detail::VectorField&>().local_read_view());
+} // namespace
 
 LowMachMixtureSolver::Implementation::LowMachPreview::MomentumState::MomentumState(const LowMachPreview& preview)
     : target(preview.nc), volume_susceptibility(preview.nc),
@@ -90,6 +101,10 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::assemble_momentum_pac
     collective_detail::collective_local_validation(mesh, "Phase mass/material momentum packets",
         [&]
         {
+            std::vector<DriftView> drifts(np);
+            for (size_t a = 0; a < np; ++a)
+                if (current.drift[a])
+                    drifts[a] = current.drift[a]->local_read_view();
             for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
             {
                 const LO face = static_cast<LO>(f);
@@ -104,8 +119,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::assemble_momentum_pac
                 auto& receipt = last_phase_transport[f];
 
                 FaceBalance totals;
-                const double relative_carrier =
-                    d->trial_flux.local_value(face) - (ale ? ale->face_mesh_fluxes()[f] : 0.);
+                const double relative_carrier = receipt.carrier_volume_flux - receipt.mesh_volume_flux;
                 const double duration = anchored_transport ? dt : 1.;
 
                 if (explicit_family)
@@ -115,7 +129,8 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::assemble_momentum_pac
                     if (eqmom_native_detail::bound(d->options, a))
                         totals.add_sectional(*receipt.eqmom_flux[a], duration, dt);
                     else
-                        add_phase_momentum(current, totals, a, f, owner, neighbor, relative_carrier, duration);
+                        add_phase_momentum(
+                            current, drifts[a], totals, a, f, owner, neighbor, relative_carrier, duration);
                 }
                 finish_face_momentum(momentum, totals, f, relative_carrier, duration);
             }
@@ -130,17 +145,18 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::assemble_momentum_pac
 }
 
 void LowMachMixtureSolver::Implementation::LowMachPreview::add_phase_momentum(const CorrectorState& current,
-    FaceBalance& totals, size_t a, size_t f, LO owner, LO neighbor, double relative_carrier, double duration)
+    const DriftView& drift, FaceBalance& totals, size_t a, size_t f, LO owner, LO neighbor, double relative_carrier,
+    double duration)
 {
-    const LO face = static_cast<LO>(f);
     auto& receipt = last_phase_transport[f];
     const bool qbmm_enabled = !qbmm_families.empty();
     auto* packet = qbmm_enabled && receipt.qbmm_flux[a] ? &*receipt.qbmm_flux[a] : nullptr;
     if (packet && packet->kinetic)
         return; // The integrated explicit sums retain all bound families before rounding.
-    const double phi = current.phase_flux[a]->local_value(face);
+    // Use the exact phase rate and fraction already captured before source evaluation.
+    const double phi = receipt.relative_phase_volume_flux[a];
     const LO donor = phi >= 0 ? owner : neighbor;
-    const auto donor_drift = current.drift[a]->local_value(donor);
+    const auto donor_drift = FVM::detail::vector_view_value<Pack>(drift, donor);
     const auto& species = d->eos[a]->catalog().species();
     NativeSum phase_mass;
     if (packet)
@@ -184,7 +200,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::add_phase_momentum(co
             }
         }
     }
-    const double phase_fraction = current.material_face_fraction[a]->local_value(face);
+    const double phase_fraction = receipt.material_fraction[a];
     totals.theta += phase_fraction * duration;
     const double phase_slip = phi - relative_carrier;
     if (anchored_transport)
@@ -469,11 +485,12 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_pressure_grad
         collective_detail::collective_local_validation(mesh, "Hydrostatic state at stored pressure precision",
             [&]
             {
+                const auto pressures = d->mechanical_pressure.owned_read_view();
                 for (size_t c = 0; c < nc; ++c)
                 {
                     const auto& old = accepted.cells[c];
                     const auto& current = trial.cells[c];
-                    const double pi = d->mechanical_pressure.owned_value(static_cast<LO>(c));
+                    const double pi = pressures(c, 0);
                     // Independently retained finer mechanical pressure remains authoritative.
                     if ((p0 + pi) - p0 != pi || !stationary_phase_velocities(old) ||
                         !stationary_phase_velocities(current) || momentum.target[c] != 0. ||
@@ -492,10 +509,12 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_pressure_grad
                             return;
                         }
                 }
+                const auto carrier_rates = d->trial_flux.owned_read_view();
                 for (const auto face : d->trial_flux.owned_face_ids())
                 {
-                    const auto& receipt = last_phase_transport[d->trial_flux.owned_row(face)];
-                    if (d->trial_flux.owned_value(face) != 0. || receipt.forward_mass_flux != 0. ||
+                    const auto row = d->trial_flux.owned_row(face);
+                    const auto& receipt = last_phase_transport[row];
+                    if (carrier_rates(row, 0) != 0. || receipt.forward_mass_flux != 0. ||
                         receipt.backward_mass_flux != 0.)
                     {
                         local_rest = 0;
@@ -522,8 +541,14 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::prepare_pressure_grad
     d->pressure_gradient.sync_ghosts();
 }
 
-auto LowMachMixtureSolver::Implementation::LowMachPreview::momentum_force(const MomentumState& momentum, LO cell) const
-    -> Vector
+struct LowMachMixtureSolver::Implementation::LowMachPreview::MomentumForceViews
+{
+    VectorReadView pressure_gradient;
+    std::array<FaceReadView, 3> drift_momentum;
+};
+
+auto LowMachMixtureSolver::Implementation::LowMachPreview::momentum_force(
+    const MomentumForceViews& fields, LO cell) const -> Vector
 {
     std::array<NativeSum, 3> impulse;
     for (size_t a = 0; a < np; ++a)
@@ -555,7 +580,6 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::momentum_force(const 
         for (size_t axis = 0; axis < impulse.size(); ++axis)
             add_product(impulse[axis], reynolds_force.component(axis), storage);
     }
-    Vector force_density{};
     for (size_t axis = 0; axis < impulse.size(); ++axis)
     {
         // In the balanced form the local hydrostatic pressure cancels the booked body
@@ -564,13 +588,18 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::momentum_force(const 
             impulse[axis] += sources.at(cell).impulse_parts.value().other.component(axis);
         else if (!sources.empty())
             impulse[axis] += sources[cell].momentum.component(axis);
-        const double gradient = d->pressure_gradient.local_value(cell).component(axis);
-        add_product(impulse[axis], -gradient, storage);
-        for (const auto face : mesh.faces(cell))
-            add_product(impulse[axis], momentum.drift_momentum[axis]->local_value(face),
-                mesh.owner_cell(face) == cell ? -dt : dt);
-        force_density.component(axis) = impulse[axis].value() / storage;
+        add_product(impulse[axis], -fields.pressure_gradient(cell, axis), storage);
     }
+    for (const auto face : mesh.faces(cell))
+    {
+        CHECK_BOUNDS(face, 0, static_cast<std::ptrdiff_t>(mesh.num_faces()));
+        const double oriented_dt = mesh.owner_cell(face) == cell ? -dt : dt;
+        for (size_t axis = 0; axis < impulse.size(); ++axis)
+            add_product(impulse[axis], fields.drift_momentum[axis](face, 0), oriented_dt);
+    }
+    Vector force_density{};
+    for (size_t axis = 0; axis < impulse.size(); ++axis)
+        force_density.component(axis) = impulse[axis].value() / storage;
     return force_density;
 }
 
@@ -588,6 +617,11 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::solve_momentum(Moment
         wall_momentum && d->turbulence ? d->turbulence->resolved_wall_molecular_viscosity() : nullptr;
     if (wall_momentum)
         wall_momentum->prepare_explicit_traction(d->u, d->mu, d->gradient_cache, wall_molecular_mu);
+    struct
+    {
+        const MomentumState& momentum;
+        std::optional<MomentumForceViews> views;
+    } force_inputs{momentum, std::nullopt};
     auto* timing = height_timing_detail::current;
     linear_timing_detail::Scope linear_work(timing ? &timing->momentum : nullptr);
     result.momentum_linear = d->momentum_driver.advance_with_boundary_viscosity(d->momentum,
@@ -597,7 +631,18 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::solve_momentum(Moment
             .mass_flux = d->mass_flux,
             .dynamic_viscosity = d->mu,
             .time_step = dt,
-            .force = [this, &momentum](LO cell) { return momentum_force(momentum, cell); },
+            .force =
+                [this, &force_inputs](LO cell)
+            {
+                // The equation evaluates this callback synchronously within its local validation fence.
+                if (!force_inputs.views)
+                {
+                    const auto& drift = force_inputs.momentum.drift_momentum;
+                    force_inputs.views.emplace(MomentumForceViews{d->pressure_gradient.local_read_view(),
+                        {drift[0]->local_read_view(), drift[1]->local_read_view(), drift[2]->local_read_view()}});
+                }
+                return momentum_force(*force_inputs.views, cell);
+            },
             .boundary = wall_momentum ? wall_momentum->boundary() : decltype(d->momentum)::boundary_type{},
             .boundary_value =
                 wall_momentum ? wall_momentum->boundary_value() : decltype(d->momentum)::boundary_value_type{},
@@ -620,6 +665,7 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::capture_directional_m
     collective_detail::collective_local_validation(mesh, "Implicit directional carrier momentum receipts",
         [&]
         {
+            const auto velocities = d->u.local_read_view();
             for (size_t f = 0; f < last_phase_transport.size(); ++f)
             {
                 const LO face = static_cast<LO>(f);
@@ -627,9 +673,9 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::capture_directional_m
                     continue;
                 auto& receipt = last_phase_transport[f];
                 const LO left = mesh.owner_cell(face);
-                receipt.momentum_owner_velocity = d->u.local_value(left);
-                receipt.momentum_neighbor_velocity =
-                    d->u.local_value(mesh.opposite_or_periodic_neighbor_cell(face, left));
+                receipt.momentum_owner_velocity = FVM::detail::vector_view_value<Pack>(velocities, left);
+                receipt.momentum_neighbor_velocity = FVM::detail::vector_view_value<Pack>(
+                    velocities, mesh.opposite_or_periodic_neighbor_cell(face, left));
                 const auto& upwind = receipt.momentum_mass_flux >= 0 ? receipt.momentum_owner_velocity
                                                                      : receipt.momentum_neighbor_velocity;
                 for (size_t axis = 0; axis < 3; ++axis)

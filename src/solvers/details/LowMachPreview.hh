@@ -16,6 +16,7 @@
 #include <optional>
 #include <span>
 #include <string>
+#include <utility>
 #include <vector>
 
 namespace SimpleFluid::Reacting
@@ -150,6 +151,8 @@ private:
         double occupancy = 0., compatible_occupancy = 0.;
     };
     struct FaceBalance;
+    using DriftView = decltype(std::declval<const VectorField&>().local_read_view());
+    struct MomentumForceViews;
 
     // Results owned by this preview through convergence and final budget checks.
     State trial;
@@ -228,14 +231,14 @@ private:
     void apply_participant_heat(const CorrectorState& current);
 
     void assemble_momentum_packets(const CorrectorState& current, MomentumState& momentum);
-    void add_phase_momentum(const CorrectorState& current, FaceBalance& totals, size_t a, size_t f, LO owner,
-        LO neighbor, double relative_carrier, double duration);
+    void add_phase_momentum(const CorrectorState& current, const DriftView& drift, FaceBalance& totals, size_t a,
+        size_t f, LO owner, LO neighbor, double relative_carrier, double duration);
     void finish_face_momentum(
         MomentumState& momentum, FaceBalance& totals, size_t f, double relative_carrier, double duration);
     void recover_properties(const CorrectorState& current, PressureClosure& closure, MomentumState& momentum);
     void update_viscosity(const PressureClosure& closure);
     void prepare_pressure_gradient(const MomentumState& momentum, bool body_forced);
-    Vector momentum_force(const MomentumState& momentum, LO cell) const;
+    Vector momentum_force(const MomentumForceViews& fields, LO cell) const;
     CellPressureGradient solve_momentum(MomentumState& momentum);
     void capture_directional_momentum();
 
