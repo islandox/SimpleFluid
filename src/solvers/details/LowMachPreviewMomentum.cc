@@ -396,7 +396,6 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
                         for (size_t s = 0; s < species.size(); ++s)
                             source_mass += source_stage_detail::species_packet(sources, c, a, s) * species[s].molarMass;
                         const auto& guess = history.thermodynamic_guess.cells[c];
-                        const double p = history.thermodynamic_guess.thermodynamic_pressure + guess.mechanical_pressure;
                         auto& response = coupled->response[c * np + a];
                         const double mass = phase_mass(phase);
                         const bool forming = eqmom_sources && eqmom_sources->cells[c][a] &&
@@ -406,6 +405,12 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
                                                     (response.source_mass < 0.) != (source_mass.value() < 0.);
                         response.occupied = mass > 0.;
                         response.forming = forming;
+                        // At onset the liquid pressure seen by the birth law can
+                        // still lag the projected mechanical pressure. Pair the
+                        // mass sample with the rate input on that first sweep too.
+                        const double p =
+                            forming ? guess.phases.at(eqmom_sources->dissolved_phase).absolute_pressure
+                                    : history.thermodynamic_guess.thermodynamic_pressure + guess.mechanical_pressure;
                         momentum.volume_susceptibility[c] +=
                             response.update(p, source_mass.value(), mass, phase_volume);
                     }

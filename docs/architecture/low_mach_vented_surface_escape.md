@@ -185,9 +185,13 @@ A positive integrated population number source on any rank activates
 the coupled response for the rest of the preview. A pre-existing population
 undergoing only film transfer keeps the ordinary height iteration.
 For each gas phase in an owned cell, estimate the decrease in net source
-mass per unit increase in carrier pressure. Convert it to a volume derivative
-with the most recent occupied specific volume. Differencing source mass
-excludes the fixed-stock pressure response already in the EOS derivative.
+mass per unit increase in carrier pressure. For positive EQMOM birth
+receipts with net gas production, pair the source with the liquid pressure
+supplied to the rate law. On the first active sweep this pressure can
+still differ from the projected transport pressure. Convert the slope
+to a volume derivative with the most recent occupied specific volume.
+Differencing source mass excludes the fixed-stock pressure response
+already in the EOS derivative.
 Use only finite nonnegative estimates from resolved pressure differences.
 Retain the last stabilizing estimate across a switch and clear it after
 two zero-source samples. This numerical derivative

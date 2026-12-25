@@ -2700,7 +2700,7 @@ TEST_F(LowMachVentedSurfaceEscape, CoupledPicardScreenedStepRespectsDirectionAnd
 TEST_F(LowMachVentedSurfaceEscape, CoupledPicardNucleationClosesAfterActivationAndPressureReversals)
 {
     using Column = NucleatingColumn;
-    for (const double rate : {15000., 25000., 35000.})
+    for (const double rate : {15000., 25000., 35000., 37500.})
     {
         SCOPED_TRACE(rate);
         Column column(HeightCoupling::CoupledPicard, rate);
@@ -2735,6 +2735,7 @@ TEST_F(LowMachVentedSurfaceEscape, CoupledPicardNucleationClosesAfterActivationA
         near(after.count, diagnostics.population_births[vapor], after.count);
         near(after.gas_moles * Column::molar_mass, after.count * Column::nucleus_mass,
             after.count * Column::nucleus_mass);
+        near(before.dissolved_moles - after.dissolved_moles, after.gas_moles, after.gas_moles);
         near(after.gas_moles + after.dissolved_moles, before.dissolved_moles, before.dissolved_moles);
         near(after.solvent_moles, before.solvent_moles, before.solvent_moles);
         near(after.energy - before.energy, Column::cooling + diagnostics.flow.pressure_work, Column::cooling);
