@@ -256,18 +256,20 @@ double transport_balance_error(double now, double before, double duration, doubl
     return evaluate(scale).first;
 }
 
-SIMPLEFLUID_SOLVERS_LOCAL inline bool zero_transport_row(const Flow::Mesh& mesh, const Face& phase_flux, LO cell)
+SIMPLEFLUID_SOLVERS_LOCAL inline bool zero_transport_row(const Flow::Mesh& mesh, const auto& rates, LO cell)
 {
-    return std::ranges::all_of(mesh.faces(cell), [&](LO face) { return phase_flux.local_value(face) == 0.; });
+    return std::ranges::all_of(mesh.faces(cell), [&](LO face) { return rates(face, 0) == 0.; });
 }
 
 SIMPLEFLUID_SOLVERS_LOCAL inline void set_owned_donor_packets(
     const Flow::Mesh& mesh, const Face& phase_flux, const Scalar& concentration, Face& packets)
 {
+    const auto rates = phase_flux.local_read_view();
+    const auto traces = concentration.local_read_view();
     for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
     {
         const LO face = static_cast<LO>(f);
-        const double phi = phase_flux.local_value(face);
+        const double phi = rates(face, 0);
         if (mesh.is_geometry_exterior_face(face))
         {
             if (phi != 0)
@@ -277,7 +279,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline void set_owned_donor_packets(
         }
         const LO owner = mesh.owner_cell(face);
         const LO donor = phi >= 0 ? owner : mesh.opposite_or_periodic_neighbor_cell(face, owner);
-        packets.set_owned_value(face, donor_packet(phi, concentration.local_value(donor)));
+        packets.set_owned_value(face, donor_packet(phi, traces(donor, 0)));
     }
 }
 
@@ -304,6 +306,10 @@ SIMPLEFLUID_SOLVERS_LOCAL inline Result enforce(const SP<const Flow::Mesh>& grid
     collective_detail::collective_local_validation(mesh, "Low-Mach local transport initial state",
         [&]
         {
+            const auto rates = phase_flux.local_read_view();
+            const auto initial = concentration.owned_read_view();
+            if (old_amount.size() != mesh.num_owned_cells())
+                throw std::invalid_argument("Low-Mach transport inventory cell count mismatch.");
             amount.resize(old_amount.size());
             incoming.resize(old_amount.size());
             outgoing.resize(old_amount.size());
@@ -314,13 +320,13 @@ SIMPLEFLUID_SOLVERS_LOCAL inline Result enforce(const SP<const Flow::Mesh>& grid
                     throw std::invalid_argument("Invalid accepted transport inventory.");
                 // Krylov updates authoritative owned storage; its overlap still
                 // belongs to the preceding scalar call until the sync below.
-                const double value = concentration.value(static_cast<LO>(c));
+                const double value = initial(c, 0);
                 const double candidate = value * volume(c);
                 if (!std::isfinite(value) || !std::isfinite(candidate) || (value != 0 && candidate == 0))
                     throw std::invalid_argument("Krylov transport inventory is nonfinite or unrepresentable.");
                 // A row without relative flux conserves its extensive stock, including on ALE.
                 // The donor and stored-operator checks below still use the resulting concentration.
-                amount[c] = candidate != old_amount[c] && zero_transport_row(mesh, phase_flux, static_cast<LO>(c))
+                amount[c] = candidate != old_amount[c] && zero_transport_row(mesh, rates, static_cast<LO>(c))
                                 ? old_amount[c]
                                 : candidate;
                 local_restart |= nonnegative && candidate < 0;
@@ -357,6 +363,8 @@ SIMPLEFLUID_SOLVERS_LOCAL inline Result enforce(const SP<const Flow::Mesh>& grid
         collective_detail::collective_local_validation(mesh, "Physical componentwise transport balance",
             [&]
             {
+                const auto rates = phase_flux.local_read_view();
+                const auto face_values = packets.local_read_view();
                 incoming.assign(amount.size(), Sum{});
                 outgoing.assign(amount.size(), Sum{});
                 for (size_t c = 0; c < amount.size(); ++c)
@@ -369,10 +377,10 @@ SIMPLEFLUID_SOLVERS_LOCAL inline Result enforce(const SP<const Flow::Mesh>& grid
                         for (const LO face : mesh.faces(cell))
                         {
                             const double sign = mesh.owner_cell(face) == cell ? 1. : -1.;
-                            const double packet = sign * packets.local_value(face);
+                            const double packet = sign * face_values(face, 0);
                             if (reserve)
                             {
-                                const double phi = sign * phase_flux.local_value(face);
+                                const double phi = sign * rates(face, 0);
                                 if (phi < 0)
                                     incoming[c] += -packet;
                                 else
@@ -407,6 +415,9 @@ SIMPLEFLUID_SOLVERS_LOCAL inline Result enforce(const SP<const Flow::Mesh>& grid
                 {
                     const auto local = matrix.getLocalMatrixHost();
                     const auto columns = matrix.getColMap();
+                    const auto overlap = mesh.overlap_cell_map();
+                    const auto local_cells = mesh.num_local_cells();
+                    const auto traces = concentration.local_read_view();
                     const auto b = rhs.getData(0);
                     auto r = residual->getDataNonConst(0);
                     for (size_t c = 0; c < amount.size(); ++c)
@@ -417,11 +428,11 @@ SIMPLEFLUID_SOLVERS_LOCAL inline Result enforce(const SP<const Flow::Mesh>& grid
                                 for (auto entry = local.graph.row_map(c); entry < local.graph.row_map(c + 1); ++entry)
                                 {
                                     const auto gid = columns->getGlobalElement(local.graph.entries(entry));
-                                    const LO column = mesh.overlap_cell_map()->getLocalElement(gid);
-                                    if (column < 0 || static_cast<size_t>(column) >= mesh.num_local_cells())
+                                    const LO column = overlap->getLocalElement(gid);
+                                    if (column < 0 || static_cast<size_t>(column) >= local_cells)
                                         throw std::invalid_argument(
                                             "Transport CRS column is absent from the native overlap map.");
-                                    add(local.values(entry), concentration.local_value(column));
+                                    add(local.values(entry), traces(column, 0));
                                 }
                             });
                         if (!std::isfinite(r[c]))
@@ -617,10 +628,11 @@ SIMPLEFLUID_SOLVERS_LOCAL inline BatchedResult enforce_batch(const SP<const Flow
     collective_detail::collective_local_validation(mesh, "Low-Mach batched transport boundary and initial state",
         [&]
         {
+            const auto rates = phase_flux.local_read_view();
             for (std::size_t f = 0; f < mesh.num_owned_faces(); ++f)
             {
                 const LO face = static_cast<LO>(f);
-                if (mesh.is_geometry_exterior_face(face) && phase_flux.local_value(face) != 0)
+                if (mesh.is_geometry_exterior_face(face) && rates(face, 0) != 0)
                 {
                     throw std::invalid_argument("Closed phase transport has nonzero relative boundary flux.");
                 }
@@ -659,10 +671,9 @@ SIMPLEFLUID_SOLVERS_LOCAL inline BatchedResult enforce_batch(const SP<const Flow
                     {
                         throw std::invalid_argument("Krylov transport inventory is nonfinite or unrepresentable.");
                     }
-                    new_amounts[k][c] =
-                        amt != old_amounts[k][c] && zero_transport_row(mesh, phase_flux, static_cast<LO>(c))
-                            ? old_amounts[k][c]
-                            : amt;
+                    new_amounts[k][c] = amt != old_amounts[k][c] && zero_transport_row(mesh, rates, static_cast<LO>(c))
+                                            ? old_amounts[k][c]
+                                            : amt;
                     local_restart[k] |= nonnegative && amt < 0;
                 }
             }
@@ -740,6 +751,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline BatchedResult enforce_batch(const SP<const Flow
         collective_detail::collective_local_validation(mesh, "Canonical batched local transport packets",
             [&]
             {
+                const auto rates = phase_flux.local_read_view();
                 for (const std::size_t k : pending)
                 {
                     const auto conc_local = ws.conc_overlap->getData(k);
@@ -748,7 +760,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline BatchedResult enforce_batch(const SP<const Flow
                     {
                         const LO face = static_cast<LO>(f);
                         const LO f_row = phase_flux.owned_row(face);
-                        const double phi = phase_flux.local_value(face);
+                        const double phi = rates(face, 0);
                         if (mesh.is_geometry_exterior_face(face))
                         {
                             face_dst[f_row] = 0.0;
@@ -771,6 +783,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline BatchedResult enforce_batch(const SP<const Flow
         collective_detail::collective_local_validation(mesh, "Physical batched componentwise transport balance",
             [&]
             {
+                const auto rates = phase_flux.local_read_view();
                 for (const std::size_t k : pending)
                 {
                     const auto face_local = ws.face_overlap->getData(k);
@@ -791,7 +804,7 @@ SIMPLEFLUID_SOLVERS_LOCAL inline BatchedResult enforce_batch(const SP<const Flow
                                 const double packet = sign * face_local[face];
                                 if (reserve)
                                 {
-                                    const double phi = sign * phase_flux.local_value(face);
+                                    const double phi = sign * rates(face, 0);
                                     pop_flux_sum += packet;
                                     if (phi < 0)
                                         incoming[k][c] += -packet;
@@ -842,6 +855,8 @@ SIMPLEFLUID_SOLVERS_LOCAL inline BatchedResult enforce_batch(const SP<const Flow
                 {
                     const auto local = matrix.getLocalMatrixHost();
                     const auto columns = matrix.getColMap();
+                    const auto overlap = mesh.overlap_cell_map();
+                    const auto local_cells = mesh.num_local_cells();
                     for (const std::size_t k : crs_candidates)
                     {
                         const auto conc_local = ws.conc_overlap->getData(k);
@@ -856,8 +871,8 @@ SIMPLEFLUID_SOLVERS_LOCAL inline BatchedResult enforce_batch(const SP<const Flow
                                         ++entry)
                                     {
                                         const auto gid = columns->getGlobalElement(local.graph.entries(entry));
-                                        const LO column = mesh.overlap_cell_map()->getLocalElement(gid);
-                                        if (column < 0 || static_cast<std::size_t>(column) >= mesh.num_local_cells())
+                                        const LO column = overlap->getLocalElement(gid);
+                                        if (column < 0 || static_cast<std::size_t>(column) >= local_cells)
                                             throw std::invalid_argument(
                                                 "Transport CRS column is absent from the native overlap map.");
                                         add(local.values(entry), conc_local[column]);
