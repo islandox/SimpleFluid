@@ -294,6 +294,13 @@ Wire `evaluate_eqmom_thermal_replay` (`src/MoM/EqmomThermalReplay.hh`) into `Low
    - During the uniform-$p_0$ root find and per-cell caloric recovery at trial carrier pressure $p_c$, call `evaluate_eqmom_thermal_replay(config, input, p_c)` on each bound sectional EQMOM cell (including cells with zero sources/allocations, where replay reduces to exact capillary/zero-tension equilibrium recovery at $p_c$!).
    - Use the returned `EqmomCapillaryEquilibriumState` for the common temperature, phase energies, total volume, and caloric susceptibility. The reported `compressibility_m3_per_Pa` is $-dV/dp_c$ along the equilibrium temperature solution. The pressure root closes $\sum_a W_a(p_c, T) = V_c^{n+1}$ and books $-p_c (W_a^{\mathrm{final}} - W_a^{\mathrm{adv}})$ per phase.
    - When `surface_tension` is null or identically zero, select the common-pressure equilibrium branch cleanly while retaining the same material/energy replay structure.
+   - Within one pressure probe, replay borrows the immutable receipt stocks
+     in chronological order. Only the last primary family's equilibrium
+     sample supplies its final viscosity and caloric scale directly. For
+     a source endpoint this requires identical count, compact shape, moles
+     and unpacked moments, plus the native mass certificate. A mismatch or
+     a changed or unknown rounding mode triggers canonical resampling.
+     Earlier families are sampled at the final common temperature.
 2. **Exact Moment & Material Conservation Gate**:
    - In addition to existing species, mass, count, energy/pressure-work, and physical momentum checks, verify global closed-domain conservation of **every native segment channel**, including $Z$ for cubic Beta1, across all owned cells:
      $$\sum_c \left(M_{c,s,k}^{\mathrm{new}} - M_{c,s,k}^{\mathrm{old}} - \Delta M_{c,s,k}^{\mathrm{source}} - \Delta M_{c,s,k}^{\mathrm{beta\_red}}\right) = 0$$

@@ -1676,6 +1676,41 @@ TEST_F(LowMachEqmomNativeLoop, PhysicalInteractionFactoryClosesCapillaryReplay)
     }
 }
 
+TEST_F(LowMachEqmomNativeLoop, TwoSectionalFamiliesRetainTheirOwnCaloricScales)
+{
+    // A stationary one-cell gas mixture. Only the first family has a Laplace jump.
+    constexpr double count = .25, mass = .5;
+    Problem p(grid({0., 1.}), [](Vector) { return Seed{{{count, mass}}}; }, Scheme::NativeImplicit, false, true);
+    auto& role = p.options.phase_roles[carrier_phase];
+    role = {Flow::PhaseRole::DispersedGas, "second vapor"};
+    const auto second =
+        std::make_shared<const EqmomPopulationSchema>(p.catalog, p.catalog->fingerprint(), role.identity, role, 1.,
+            std::vector<EqmomMassFraction>{{1, 0.}, {dissolved_species, 1.}, {3, 0.}}, std::vector{beta(), gamma()},
+            EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum, EqmomUpperBoundaryPolicy::Unbounded);
+    p.options.eqmom_families[carrier_phase] = second;
+    const double first_volume = count * sphere_volume(mass, initial_temperature, initial_pressure, tension);
+    const double second_mass = (1. - first_volume) * initial_pressure / initial_temperature;
+    for (auto& cell : p.initial.cells)
+    {
+        auto& gas = cell.phases[carrier_phase];
+        gas.moles = {0., second_mass, 0.};
+        cell.phase_numbers[carrier_phase] = second_mass;
+        cell.eqmom_shape[carrier_phase] =
+            eqmom_migrate_mass_pivots(*second, second_mass, gas.moles, std::array{QbmmAtom{second_mass, 1.}});
+    }
+    p.initialize();
+    const auto trial = p.flow->preview(dt);
+    // Both storage endpoints contribute m T Cv. There are no sources, face transfers or volume changes.
+    relative(trial.diagnostics().caloric_energy_scale,
+        2. * (count * mass + second_mass) * initial_temperature * heat_capacity);
+    relative(trial.state().thermodynamic_pressure, initial_pressure);
+    for (const auto& cell : trial.state().cells)
+    {
+        relative(cell.phases[bubble_phase].internal_energy, count * mass * reference_energy);
+        relative(cell.phases[carrier_phase].internal_energy, second_mass * reference_energy);
+    }
+}
+
 TEST_F(LowMachEqmomNativeLoop, ActiveCapillaryReplayClosesFixedAndMovingPressureRoots)
 {
     for (const bool planar : {false, true})

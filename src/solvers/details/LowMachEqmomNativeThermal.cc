@@ -14,7 +14,10 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cfenv>
 #include <cmath>
+#include <cstdint>
 #include <limits>
 
 namespace SimpleFluid::Reacting::eqmom_native_detail
@@ -86,6 +89,13 @@ EqmomEquilibriumPhaseSample make_phase_sample(const EqmomCapillaryFamilyState& p
         viscosity.value()};
 }
 
+PhaseCaloricState phase_caloric(const EqmomEquilibriumPhaseSample& physical, double temperature, double pressure)
+{
+    return {physical.volume_m3, physical.internal_energy_J, physical.dynamic_viscosity,
+        std::abs(temperature * physical.dinternal_energy_dT),
+        std::fma(pressure, physical.dvolume_dT, physical.dinternal_energy_dT)};
+}
+
 EqmomEquilibriumPhaseSample sample_discrete_family(const Solver::CellState& cell, const Solver::Options& options,
     std::size_t index, double temperature, double pressure)
 {
@@ -109,7 +119,7 @@ struct OtherPhases
     std::vector<EqmomEquilibriumPhaseClosure> closures;
 
     OtherPhases(const Solver::CellState& cell, const Solver::Options& options,
-        const std::vector<std::optional<SourceStock>>& stocks, std::size_t primary)
+        std::span<const SourceStock* const> stocks, std::size_t primary)
     {
         for (std::size_t a = 0; a < cell.phases.size(); ++a)
         {
@@ -119,11 +129,11 @@ struct OtherPhases
             indices.push_back(a);
             phases.push_back({phase.thermodynamics, phase.moles});
             auto& closure = closures.emplace_back();
-            if (stocks[a])
+            if (const auto* stock = stocks[a])
             {
                 closure.bounds = pressure_temperature_bounds(options, phase, a);
-                closure.evaluate = [&cell, &options, &stocks, a](double temperature, double pressure)
-                { return make_phase_sample(sample_family(cell, options, a, *stocks[a], temperature, pressure)); };
+                closure.evaluate = [&cell, &options, a, stock](double temperature, double pressure)
+                { return make_phase_sample(sample_family(cell, options, a, *stock, temperature, pressure)); };
             }
             else if (qbmm_detail::active_capillary_family(options, a))
             {
@@ -163,6 +173,29 @@ bool matched_stock(std::span<const double> first, std::span<const double> second
     return std::ranges::equal(first, second, [](double a, double b)
         { return std::abs(a - b) <= 4096 * std::numeric_limits<double>::epsilon() * std::max(a, b); });
 }
+
+bool exact_final_stock(
+    const EqmomPopulationSchema& schema, const Solver::CellState& cell, std::size_t index, const SourceStock& stock)
+{
+    const auto& number = cell.phase_numbers.at(index);
+    const auto& shape = cell.eqmom_shape.at(index);
+    const auto& moles = cell.phases[index].moles;
+    const auto same_bits = [](double a, double b)
+    { return std::bit_cast<std::uint64_t>(a) == std::bit_cast<std::uint64_t>(b); };
+    if (!number || !shape || !same_bits(*number, stock.population.number) ||
+        shape->omitted_count_segment != stock.population.shape.omitted_count_segment ||
+        shape->omitted_mass_moment_segment != stock.population.shape.omitted_mass_moment_segment ||
+        !std::ranges::equal(shape->extra_scalars, stock.population.shape.extra_scalars, same_bits) ||
+        !std::ranges::equal(moles, stock.moles, same_bits))
+        return false;
+
+    // The constructive endpoint can carry moments formed before the final species publication.
+    const auto moments = eqmom_unpack_moments(schema, *number, moles, *shape);
+    if (!std::ranges::equal(moments.moments, stock.moments.moments, same_bits))
+        return false;
+    (void) eqmom_transport_detail::certify_eqmom_mass(schema, moles, moments.moments);
+    return true;
+}
 } // namespace
 
 ThermodynamicBounds pressure_temperature_bounds(
@@ -198,10 +231,8 @@ PhaseCaloricState sample_phase_caloric(const Solver::CellState& cell, const Solv
     if (const auto* schema = family(options, index))
     {
         const auto stock = make_stock(*schema, cell, index);
-        const auto physical = make_phase_sample(sample_family(cell, options, index, stock, temperature, pressure));
-        return {physical.volume_m3, physical.internal_energy_J, physical.dynamic_viscosity,
-            std::abs(temperature * physical.dinternal_energy_dT),
-            std::fma(pressure, physical.dvolume_dT, physical.dinternal_energy_dT)};
+        return phase_caloric(make_phase_sample(sample_family(cell, options, index, stock, temperature, pressure)),
+            temperature, pressure);
     }
     auto data = qbmm_capillary_detail::phase_data(cell, options, index, pressure, {});
     const auto physical = qbmm_capillary_detail::sample_phase(cell, options, index, pressure, temperature, data);
@@ -261,13 +292,14 @@ PhaseThermalRecovery recover_initial(
     const auto primary = static_cast<std::size_t>(
         std::ranges::find_if(options.eqmom_families, [](const auto& schema) { return bool(schema); }) -
         options.eqmom_families.begin());
-    std::vector<std::optional<SourceStock>> stocks(cell.phases.size());
+    std::vector<std::optional<SourceStock>> owned_stocks(cell.phases.size());
+    std::vector<const SourceStock*> stocks(cell.phases.size());
     NativeSum energy;
     for (std::size_t a = 0; a < cell.phases.size(); ++a)
     {
         energy += cell.phases[a].internal_energy;
         if (const auto* schema = family(options, a))
-            stocks[a] = make_stock(*schema, cell, a);
+            stocks[a] = &owned_stocks[a].emplace(make_stock(*schema, cell, a));
     }
     const OtherPhases others(cell, options, stocks, primary);
     const auto& stock = *stocks[primary];
@@ -319,7 +351,12 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
     result.viscosities.resize(count);
     result.caloric_scales.resize(count);
     result.replay_external_energy.resize(count);
-    std::vector<std::optional<SourceStock>> owned_stocks(count);
+    const int rounding = std::fegetround();
+    // Each pressure probe owns source-free stocks and borrows the immutable receipt chain otherwise.
+    std::vector<std::optional<SourceStock>> owned_stocks(sources ? 0 : count);
+    std::vector<const SourceStock*> stocks(count);
+    std::size_t last_primary = count;
+    EqmomEquilibriumPhaseSample final_sample{};
     NativeSum energy, work_volume, external_energy, external_tangent;
     for (std::size_t a = 0; a < count; ++a)
     {
@@ -331,10 +368,11 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
             phase.moles = sources->pre_eqmom_moles[owned_cell][a];
         if (const auto* schema = family(options, a))
         {
+            last_primary = a;
             if (sources)
-                owned_stocks[a] = sources->cells[owned_cell][a]->predecessor;
+                stocks[a] = &sources->cells[owned_cell][a]->predecessor;
             else
-                owned_stocks[a] = make_stock(*schema, cell, a);
+                stocks[a] = &owned_stocks[a].emplace(make_stock(*schema, cell, a));
         }
     }
 
@@ -344,7 +382,7 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
     auto seed = temperature_seed(cell);
     for (std::size_t a = 0; a < count; ++a)
     {
-        if (!owned_stocks[a])
+        if (!stocks[a])
             continue;
         const auto* receipt = sources ? &*sources->cells[owned_cell][a] : nullptr;
         if (receipt)
@@ -360,7 +398,7 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
             if (sources->bulk_gas_phase)
                 apply_predecessor(*sources->bulk_gas_phase, receipt->bulk_gas_predecessor_moles);
         }
-        const auto& before = *owned_stocks[a];
+        const auto& before = *stocks[a];
         const auto& after = receipt ? receipt->successor : before;
         const auto& phase = result.cell.phases[a];
         const auto& gas = *phase.thermodynamics;
@@ -370,7 +408,7 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
             gas.bounds(), [](double, double, std::span<const double>) -> PartialMolarEnthalpyPoint
             { throw std::invalid_argument("Native EQMOM material replay requires supplied intrinsic enthalpy."); }};
         const auto& gas_enthalpy = sources && sources->gas_enthalpy[a] ? *sources->gas_enthalpy[a] : inactive;
-        const OtherPhases others(result.cell, options, owned_stocks, a);
+        const OtherPhases others(result.cell, options, stocks, a);
         std::array<EqmomThermalCounterpartBinding, 2> counterparts{};
         std::size_t counterpart_count = 0;
         if (sources)
@@ -421,8 +459,10 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
         external_tangent += evaluated.external_energy_pressure_tangent;
         result.replay_external_energy[a] = evaluated.external_energy_J;
         apply_equilibrium(result.cell, result.volumes, others, a, evaluated.final, after);
-        if (receipt)
-            owned_stocks[a] = after;
+        stocks[a] = &after;
+        // Only the final primary is guaranteed to have been sampled at the returned common temperature.
+        if (a == last_primary)
+            final_sample = make_phase_sample(evaluated.final.family);
         result.volume = evaluated.final.total_volume_m3;
         result.derivative = -evaluated.final.compressibility_m3_per_Pa;
     }
@@ -435,7 +475,10 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
         phase.moles = cell.phases[a].moles;
         if (!temperature_resolution.empty())
             temperature_resolution[a] = phase.temperature > 0 ? radius : 0.;
-        const auto physical = sample_accepted_phase(result.cell, options, a);
+        const bool reuse = a == last_primary && rounding >= 0 && rounding == std::fegetround() &&
+                           (!sources || exact_final_stock(*family(options, a), result.cell, a, *stocks[a]));
+        const auto physical = reuse ? phase_caloric(final_sample, phase.temperature, phase.absolute_pressure)
+                                    : sample_accepted_phase(result.cell, options, a);
         result.viscosities[a] = physical.viscosity;
         result.caloric_scales[a] = physical.caloric_scale;
         const double phase_work = -pressure * (result.volumes[a] - advected_volumes[a]);
