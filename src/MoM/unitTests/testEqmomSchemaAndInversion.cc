@@ -509,6 +509,19 @@ TEST(EqmomInversionTest, FiveMomentsIdentifySeparatedAndCloseAsymmetricMixturesA
     }
 }
 
+TEST(EqmomInversionTest, SecondaryQuadratureHandlesMixedOrdersUpToTheSchemaLimit)
+{
+    constexpr auto maximum = EqmomPopulationSchema::max_quadrature_order;
+    const auto schema = family({beta(0, 1, 1, maximum), beta(1, 2, 1, 2), tail(2, 1, maximum)});
+    EqmomExpandedMoments expanded;
+    append(expanded, analytical_moments(Kernel::Beta, {{1., .5}}, .5, 3));
+    append(expanded, analytical_moments(Kernel::Beta, {{.5, .25}}, .125, 3));
+    append(expanded, analytical_moments(Kernel::ShiftedGamma, {{2., .5}}, .125, 3));
+    const auto inversion = invert_eqmom_moments(schema, expanded);
+    ASSERT_TRUE(inversion.valid());
+    check_secondary(schema, expanded, inversion);
+}
+
 TEST(EqmomInversionTest, SecondaryQuadratureResolvesSmallPositiveBetaAndGammaShapeParameters)
 {
     // Beta(1/64,1/64) has integrable singularities at both ends. The Gamma shape is 2^-30.

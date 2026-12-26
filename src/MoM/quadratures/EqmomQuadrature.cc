@@ -7,8 +7,10 @@
 #include "utils/CompensatedSum.hh"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
+#include <span>
 #include <stdexcept>
 #include <string>
 
@@ -21,19 +23,22 @@ constexpr double moment_tolerance = 4096 * epsilon;
 
 using eqmom_quadrature_detail::first_eigenvector_components;
 using eqmom_quadrature_detail::gaussian_weight;
-using eqmom_quadrature_detail::JacobiMatrix;
 
-JacobiMatrix jacobi_matrix(const EqmomSegmentSpec& spec, const EqmomPrimaryComponent& component)
+double gaussian_rule(const EqmomSegmentSpec& spec, const EqmomPrimaryComponent& component, std::span<double> diagonal,
+    std::span<double> amplitudes)
 {
-    const auto order = spec.quadrature_order;
+    std::array<double, EqmomPopulationSchema::max_quadrature_order> work;
+    auto off_diagonal = std::span{work}.first(diagonal.size());
     const double mean = component.local_mean;
     const double width = component.width;
+    double scale = 1.;
     if (spec.kernel == EqmomKernelKind::Beta)
-        return eqmom_quadrature_detail::shifted_beta_jacobi(order, mean, width);
-
-    JacobiMatrix matrix{std::vector<double>(order), std::vector<double>(order), 1.0};
-    matrix.scale = eqmom_quadrature_detail::scaled_laguerre(matrix.diagonal, matrix.off_diagonal, mean, width);
-    return matrix;
+        eqmom_quadrature_detail::shifted_jacobi(diagonal, off_diagonal, mean, 1 - mean, width);
+    else
+        scale = eqmom_quadrature_detail::scaled_laguerre(diagonal, off_diagonal, mean, width);
+    if (!first_eigenvector_components(diagonal, off_diagonal, amplitudes))
+        throw std::invalid_argument("EQMOM secondary quadrature did not converge.");
+    return scale;
 }
 
 void verify_blended_group(std::span<const EqmomPrimaryComponent> components)
@@ -185,8 +190,11 @@ EqmomQuadratureRule build_eqmom_quadrature(
                     component.width <= 0 || !std::isfinite(component.local_mean) || component.local_mean <= 0 ||
                     (bounded && component.local_mean >= 1) || spec.quadrature_order == 0)
                     throw std::invalid_argument("EQMOM secondary quadrature has invalid kernel parameters.");
-                auto matrix = jacobi_matrix(spec, component);
-                const auto first = first_eigenvector_components(matrix);
+                // Schema validation bounds the order. Only the active entries are written and consumed.
+                std::array<double, EqmomPopulationSchema::max_quadrature_order> nodes, amplitudes;
+                auto diagonal = std::span{nodes}.first(spec.quadrature_order);
+                auto first = std::span{amplitudes}.first(spec.quadrature_order);
+                const double scale = gaussian_rule(spec, component, diagonal, first);
                 int weight_exponent = 0;
                 const double weight_mantissa = std::frexp(component.weight, &weight_exponent);
                 for (std::size_t i = 0; i < first.size(); ++i)
@@ -194,7 +202,7 @@ EqmomQuadratureRule build_eqmom_quadrature(
                     if (!std::isfinite(first[i]))
                         throw std::invalid_argument("EQMOM secondary quadrature has a nonfinite amplitude.");
                     const double weight = gaussian_weight(first[i], weight_mantissa, weight_exponent);
-                    append_point(matrix.diagonal[i] * matrix.scale, weight);
+                    append_point(diagonal[i] * scale, weight);
                 }
                 auto component_points = std::span(rule.points).subspan(begin);
                 std::ranges::sort(component_points, {}, &EqmomSecondaryPoint::local_coordinate);
