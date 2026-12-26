@@ -704,7 +704,11 @@ EqmomPopulationAdvance advance_stage(const EqmomPopulationSchema& schema, const 
         WindowMeasure candidate;
         const auto& measure = trial.measure;
         const bool occupied = measure.start && !measure.start->atoms.empty();
-        if (measure.end && cohort_stage(schema, batch, occupied))
+        // The first refined film exposure can create a donor history even
+        // without a birth law. Only actual prior atoms have a separate base.
+        const bool fixed_refinement = measure.subdivided && measure.fixed_law && batch.film &&
+                                      batch.film->values.target<eqmom_source_detail::FrozenMassFilmLaw>();
+        if (measure.end && cohort_stage(schema, batch, occupied || fixed_refinement))
         {
             require(measure.cache && measure.end != measure.start, InvalidInput, "Invalid EQMOM window workspace.");
             work.measure = measure;

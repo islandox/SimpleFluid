@@ -2,6 +2,7 @@
  * @brief Native inventory and stationary label checks for overlapping EQMOM supports.
  */
 #include "MoM/EqmomPopulationEvents.hh"
+#include "MoM/details/EqmomPopulationEventWork.hh"
 #include "MoM/details/EqmomPopulationStepper.hh"
 #include "MoM/unitTests/EqmomNativeOverlapFixture.hh"
 
@@ -291,14 +292,12 @@ TEST(EqmomOverlapTest, NativeStationaryFilmKeepsBothLabelsBitwiseAtEveryJoin)
     }
 }
 
-TEST(EqmomOverlapTest, RefinedFilmMovesTheIncomingSingularTailOnlyOnce)
+EqmomEventBatch singular_join_film(eqmom_test::NativeOverlapInput& input, bool declare_birth)
 {
     namespace Steps = eqmom_source_detail;
-    const auto schema = eqmom_test::native_overlap_schema();
-    eqmom_test::NativeOverlapInput input(schema);
+    const auto& schema = input.schema;
     const auto& donor = schema.segments().front();
     const double lo = std::cbrt(donor.lower_mass_kg), hi = std::cbrt(donor.upper_mass_kg);
-    const double edge = std::cbrt(schema.segments()[1].lower_mass_kg);
     // X = 1 - U^5 for a uniform U has Beta(1, 1/5) density.
     auto block = input.moments.segment(schema, 0);
     block[0] = 1.;
@@ -311,13 +310,29 @@ TEST(EqmomOverlapTest, RefinedFilmMovesTheIncomingSingularTailOnlyOnce)
     auto events = batch(schema);
     events.duration_s = 1.;
     events.lower_outlet = EqmomPhaseExchange::Dissolved;
-    events.birth_equilibrium_mol_per_m3 = 2. * dissolved;
-    events.birth_kernels.push_back(make_eqmom_beta_birth_for_mean_mass(schema, 1., donor.upper_mass_kg / 8.,
-        {EqmomBetaBirthWidthBasis::FractionOfNearestEndpointDistance, .01}, EqmomPhaseExchange::Dissolved));
+    if (declare_birth)
+    {
+        events.birth_equilibrium_mol_per_m3 = 2. * dissolved;
+        events.birth_kernels.push_back(make_eqmom_beta_birth_for_mean_mass(schema, 1., donor.upper_mass_kg / 8.,
+            {EqmomBetaBirthWidthBasis::FractionOfNearestEndpointDistance, .01}, EqmomPhaseExchange::Dissolved));
+    }
     events.film = EqmomImplicitFilm{7, 1.,
         Steps::FrozenMassFilmLaw(
             +[](double, std::uint32_t, double k) { return EqmomFilmValues{k, 1., 0.}; },
             delta / (eqmom_test::hydrogen_kg_per_mol * dissolved))};
+    return events;
+}
+
+void check_singular_join(bool declare_birth)
+{
+    namespace Steps = eqmom_source_detail;
+    const auto schema = eqmom_test::native_overlap_schema();
+    eqmom_test::NativeOverlapInput input(schema);
+    const auto events = singular_join_film(input, declare_birth);
+    const auto& donor = schema.segments().front();
+    const double lo = std::cbrt(donor.lower_mass_kg), hi = std::cbrt(donor.upper_mass_kg);
+    const double edge = std::cbrt(schema.segments()[1].lower_mass_kg);
+    const double delta = donor.upper_mass_kg * 1.e-4;
     EqmomSubstepControls controls{.relative_tolerance = .02, .absolute_moment_tolerance = 0., .max_halvings = 0};
     Steps::SubstepSchedule schedule;
     const auto solve = [&]
@@ -366,7 +381,66 @@ TEST(EqmomOverlapTest, RefinedFilmMovesTheIncomingSingularTailOnlyOnce)
     EXPECT_EQ(repeated.crossings.front().forward_count, transfer.forward_count);
 }
 
-TEST(EqmomOverlapTest, RefinedFilmDoesNotRepopulateTheDissolutionCut)
+TEST(EqmomOverlapTest, RefinedFilmMovesTheIncomingSingularTailOnlyOnce)
+{
+    check_singular_join(true);
+}
+
+TEST(EqmomOverlapTest, RefinedFilmPreservesTheSingularJoinWithoutBirths)
+{
+    check_singular_join(false);
+}
+
+TEST(EqmomOverlapTest, SecondaryCollisionsDiscardRefinedFilmDescendants)
+{
+    namespace Events = eqmom_event_detail;
+    const auto schema = eqmom_test::native_overlap_schema();
+    eqmom_test::NativeOverlapInput input(schema);
+    auto batch = singular_join_film(input, false);
+    batch.duration_s = .25;
+    Events::WindowMeasure initial, history, end;
+    Events::CohortCache cache;
+    const auto film = Events::advance_trial(schema, input.species, input.population, batch, {}, nullptr, false,
+        {.measure = {&initial, &history, &cache, true, true}});
+    ASSERT_TRUE(film.accepted()) << film.diagnostic;
+    ASSERT_FALSE(history.atoms.empty());
+    const auto& before = *film.endpoint;
+
+    // The aggregate already includes all descendants. An isolated split
+    // starting there must agree with the trial carrying the packet history.
+    batch.start_time_s = batch.duration_s;
+    batch.collision_measure = EqmomCollisionMeasure::Secondary;
+    batch.coalescence.constant = .01;
+    const auto minimum = schema.segments().front().lower_mass_kg;
+    batch.breakup = EqmomBreakupLaw{[minimum](double kg, auto) { return kg > 2. * minimum ? .02 : 0.; },
+        std::vector<double>(schema.segments().size(), .02), {}, {{.5, 1.}}};
+    const auto isolated = advance_eqmom_population(schema, before.species, before.population, batch);
+    ASSERT_TRUE(isolated.accepted()) << isolated.diagnostic;
+    const auto split = Events::advance_trial(schema, before.species, before.population, batch, {}, nullptr, false,
+        {.measure = {&history, &end, &cache, true, true}});
+    ASSERT_TRUE(split.accepted()) << split.diagnostic;
+    ASSERT_EQ(split.replay.size(), 3u);
+    ASSERT_EQ(isolated.replay.size(), split.replay.size());
+    for (std::size_t i = 0; i < split.replay.size(); ++i)
+    {
+        const auto& stage = *split.replay[i];
+        EXPECT_EQ(stage.predecessor_moments, i ? split.replay[i - 1]->successor_moments : before.moments);
+        EXPECT_EQ(stage.successor_moments, isolated.replay[i]->successor_moments);
+        if (i != 1)
+        {
+            EXPECT_GT(stage.coalescence_count, 0.);
+            EXPECT_GT(stage.breakup_count, 0.);
+        }
+    }
+    EXPECT_EQ(split.endpoint->species.amounts, isolated.endpoint->species.amounts);
+    EXPECT_EQ(split.endpoint->species.dispersedPopulations.front().amounts,
+        isolated.endpoint->species.dispersedPopulations.front().amounts);
+    EXPECT_TRUE(end.atoms.empty());
+    EXPECT_TRUE(end.bands.empty());
+    EXPECT_EQ(end.base, split.endpoint->moments);
+}
+
+void check_singular_dissolution(bool declare_birth)
 {
     namespace Steps = eqmom_source_detail;
     const auto schema = eqmom_test::native_overlap_schema();
@@ -383,9 +457,12 @@ TEST(EqmomOverlapTest, RefinedFilmDoesNotRepopulateTheDissolutionCut)
     auto events = batch(schema);
     events.duration_s = 1.;
     events.lower_outlet = EqmomPhaseExchange::Dissolved;
-    events.birth_equilibrium_mol_per_m3 = 2.;
-    events.birth_kernels.push_back(make_eqmom_beta_birth_for_mean_mass(schema, 1., donor.upper_mass_kg / 8.,
-        {EqmomBetaBirthWidthBasis::FractionOfNearestEndpointDistance, .01}, EqmomPhaseExchange::Dissolved));
+    if (declare_birth)
+    {
+        events.birth_equilibrium_mol_per_m3 = 2.;
+        events.birth_kernels.push_back(make_eqmom_beta_birth_for_mean_mass(schema, 1., donor.upper_mass_kg / 8.,
+            {EqmomBetaBirthWidthBasis::FractionOfNearestEndpointDistance, .01}, EqmomPhaseExchange::Dissolved));
+    }
     events.film = EqmomImplicitFilm{7, 1.,
         Steps::FrozenMassFilmLaw(
             +[](double, std::uint32_t, double k) { return EqmomFilmValues{k, 1., 1.}; },
@@ -403,6 +480,16 @@ TEST(EqmomOverlapTest, RefinedFilmDoesNotRepopulateTheDissolutionCut)
             if (allocation.kind == EqmomAllocationKind::LowerOutlet)
                 exited += allocation.count;
     EXPECT_NEAR(result.endpoint->population.number + exited, 1., 4096 * std::numeric_limits<double>::epsilon());
+}
+
+TEST(EqmomOverlapTest, RefinedFilmDoesNotRepopulateTheDissolutionCut)
+{
+    check_singular_dissolution(true);
+}
+
+TEST(EqmomOverlapTest, RefinedFilmPreservesTheDissolutionCutWithoutBirths)
+{
+    check_singular_dissolution(false);
 }
 
 TEST(EqmomOverlapTest, NativeExhaustedMiddleDonorKeepsSimultaneousIncomingMaterial)

@@ -321,9 +321,12 @@ depleted edge.
 
 On a subdivided trial with no separate cohorts yet, if an incoming finite
 cubic Beta1 has such an edge, retain the entire certified continuous film
-result as positive packets. Both sides of each split then follow the same
-chronological history. An identity map preserves the original base. The
-first exposure still partitions the continuous distribution at preimages.
+result as positive packets. This also applies to film alone with a
+dissolved lower outlet, whether or not a birth law is declared. A collision
+stage uses the certified aggregate and discards this history. Both sides
+of a film-only subdivision follow the same chronological history. An
+identity map preserves the original base. The first exposure still
+partitions the continuous distribution at preimages.
 Full and split paths still compare every required moment and directional
 transfer. Replaying a subdivided schedule uses the same rule. No packets
 survive the source window.
