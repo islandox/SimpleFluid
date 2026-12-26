@@ -254,4 +254,29 @@ struct Problem
     }
 };
 
+inline constexpr double combined_coalescence = .125, combined_breakup = .0625, combined_birth_rate = .0625;
+inline constexpr double combined_birth_mass = .5;
+
+inline Problem combined_capillary_problem(std::shared_ptr<Flow::Mesh> mesh)
+{
+    auto segment = gamma(0.);
+    segment.primary_nodes = 1;
+    return Problem(std::move(mesh), [](Vector) { return Seed{{{.5, .5}}, {}, {}, .5, .25}; }, Scheme::NativeImplicit,
+        false, true, {segment});
+}
+
+inline EqmomEventBatch combined_capillary_events(const MixtureEqmomContext& ctx)
+{
+    EqmomEventBatch batch;
+    batch.coalescence.constant = combined_coalescence;
+    batch.lower_outlet = EqmomPhaseExchange::Dissolved;
+    batch.breakup =
+        EqmomBreakupLaw{[](double, std::uint32_t) { return combined_breakup; }, {combined_breakup}, {}, {{.5, 1.}}};
+    batch.film = EqmomImplicitFilm{dissolved_species, ctx.phase_volumes[liquid_phase],
+        [](const EqmomSecondaryPoint& point, std::uint32_t)
+        { return EqmomFilmValues{.03125, point.physical_mass_kg, 0.}; }};
+    batch.birth_atoms.push_back({combined_birth_rate, combined_birth_mass, EqmomPhaseExchange::Dissolved});
+    return batch;
+}
+
 } // namespace SimpleFluid::Reacting::native_eqmom_test

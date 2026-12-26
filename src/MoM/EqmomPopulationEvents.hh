@@ -231,6 +231,15 @@ struct EqmomBetaReductionReplay
     std::vector<double> species_moles;
 };
 
+/// Operator exposures within one physical substep share its step and substep IDs.
+enum class EqmomReplayStage
+{
+    Unsplit,
+    FirstCollision,
+    FilmAndBirths,
+    LastCollision
+};
+
 struct EqmomSubstepReplayRecord
 {
     std::uint64_t family_fingerprint = 0, step_id = 0, substep_id = 0;
@@ -242,6 +251,7 @@ struct EqmomSubstepReplayRecord
     std::vector<EqmomInterfaceReceipt> crossings;
     std::optional<EqmomDissolvedFilmReceipt> dissolved_film;
     std::optional<EqmomBetaReductionReplay> beta_reduction;
+    EqmomReplayStage stage = EqmomReplayStage::Unsplit;
 };
 
 struct EqmomDonorShortfall
@@ -292,7 +302,9 @@ struct EqmomSubstepControls
     double absolute_mass_tolerance_kg = 0.;
 };
 
-/** Advance once from one frozen predecessor. Endpoints and replay records are published together on acceptance. */
+/** Advance one physical interval. Film with coalescence or breakup uses two collision half-steps
+ * around a full film and birth step. Film excludes growth and disappearance. Publish only complete paths.
+ */
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_EXPORT EqmomPopulationAdvance advance_eqmom_population(
     const EqmomPopulationSchema& schema, const CellSpeciesState& species, const EqmomPopulationState& population,
     const EqmomEventBatch& batch, const EqmomSourceControls& controls = {});

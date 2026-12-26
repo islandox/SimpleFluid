@@ -34,7 +34,8 @@ namespace SimpleFluid::Reacting::eqmom_source_detail
 enum class PositiveRulePolicy : std::uint8_t
 {
     Legacy,
-    KernelAdapted
+    KernelAdapted,
+    Collision ///< Compare full-support Gaussian orders before subdividing the donor.
 };
 
 enum class PanelMethod : std::uint8_t

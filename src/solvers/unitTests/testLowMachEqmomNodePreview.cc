@@ -312,6 +312,122 @@ TEST_F(LowMachEqmomNodePreview, OrderedSubstepsMatchOffWithOneActiveOwner)
     }
 }
 
+TEST_F(LowMachEqmomNodePreview, CombinedCapillaryReplayMatchesOwnerAndRollsBack)
+{
+    auto problem = combined_capillary_problem(grid({0., 1.}, {0., 1., 2., 3., 4.}));
+    problem.initialize();
+    const auto& mesh = *problem.mesh;
+    EXPECT_EQ(sum(mesh, int(mesh.num_owned_cells() == 0)), ranks() - 1);
+    const auto owner = std::this_thread::get_id();
+    std::atomic<int> evaluations{}, helpers{}, failures{};
+    std::atomic<bool> delay_pending{};
+    bool fault = false;
+    const auto options = problem.reacting(
+        [&](const MixtureEqmomContext& ctx)
+        {
+            EXPECT_EQ(std::this_thread::get_id(), owner);
+            EXPECT_NE(ctx.capillary, nullptr);
+            auto events = combined_capillary_events(ctx);
+            const bool reject = fault && ctx.owned_cell == 0 && ctx.stage.corrector > 0;
+            events.film->values = [&, reject, values = std::move(events.film->values)](
+                                      const EqmomSecondaryPoint& point, std::uint32_t tag)
+            {
+                ++evaluations;
+                if (std::this_thread::get_id() != owner)
+                    ++helpers;
+                if (delay_pending.load() && delay_pending.exchange(false))
+                    std::this_thread::sleep_for(std::chrono::milliseconds(120));
+                if (reject)
+                {
+                    ++failures;
+                    throw std::domain_error("Injected film failure after the first collision stage");
+                }
+                return values(point, tag);
+            };
+            return events;
+        },
+        Execution::DetachedThreadSafe);
+    ScopedSetting reference_mode(mode, "off");
+    Coupler coupling(problem.flow, options);
+    const auto original = problem.flow->state();
+    const auto diagnostics = coupling.diagnostics();
+    const auto checkpoint = coupling.checkpoint();
+    const auto reference = coupling.preview(dt);
+    EXPECT_GT(reference.diagnostics().flow.source_evaluations, 1);
+    EXPECT_EQ(helpers.load(), 0);
+
+    const auto check_trial = [&](const Coupler::Trial& actual)
+    {
+        same_state(actual.state(), reference.state());
+        same_diagnostics(actual.diagnostics(), reference.diagnostics());
+        ASSERT_TRUE(actual.eqmom_source_receipt());
+        ASSERT_TRUE(reference.eqmom_source_receipt());
+        const auto& a = *actual.eqmom_source_receipt();
+        const auto& e = *reference.eqmom_source_receipt();
+        same_bits(a.pre_eqmom_moles, e.pre_eqmom_moles);
+        same_bits(a.final_moles, e.final_moles);
+        ASSERT_EQ(a.cells.size(), e.cells.size());
+        for (std::size_t c = 0; c < a.cells.size(); ++c)
+        {
+            const auto& stages = a.cells[c][bubble_phase].value().replay;
+            const auto& expected = e.cells[c][bubble_phase].value().replay;
+            ASSERT_EQ(stages.size(), 3u);
+            ASSERT_EQ(stages.size(), expected.size());
+            for (std::size_t j = 0; j < stages.size(); ++j)
+            {
+                const auto& s = *stages[j];
+                const auto& r = *expected[j];
+                EXPECT_EQ(s.stage, r.stage);
+                EXPECT_EQ(s.substep_id, r.substep_id);
+                same_bits(s.coalescence_count, r.coalescence_count);
+                same_bits(s.breakup_count, r.breakup_count);
+                same_bits(s.predecessor_moments.moments, r.predecessor_moments.moments);
+                same_bits(s.successor_moments.moments, r.successor_moments.moments);
+                ASSERT_EQ(s.allocations.size(), r.allocations.size());
+                for (std::size_t i = 0; i < s.allocations.size(); ++i)
+                {
+                    const auto& item = s.allocations[i];
+                    const auto& other = r.allocations[i];
+                    EXPECT_EQ(item.kind, other.kind);
+                    same_bits(item.count, other.count);
+                    same_bits(item.donor_mass_kg, other.donor_mass_kg);
+                    same_bits(item.second_donor_mass_kg, other.second_donor_mass_kg);
+                    same_bits(item.product_mass_kg, other.product_mass_kg);
+                    same_bits(item.second_product_mass_kg, other.second_product_mass_kg);
+                    same_bits(item.family_mole_change, other.family_mole_change);
+                }
+            }
+        }
+    };
+    ScopedSetting threads(mode, "threads");
+    delay_pending = mesh.num_owned_cells() > 0 && ranks() > 1;
+    mesh.owned_cell_map()->getComm()->barrier();
+    const auto retained = coupling.preview(dt);
+    EXPECT_FALSE(delay_pending.load());
+    check_trial(retained);
+    const int helper_calls = sum(mesh, helpers.load());
+    if (std::getenv("SIMPLEFLUID_EQMOM_TEST_REQUIRE_HELPERS"))
+        EXPECT_GT(helper_calls, 0);
+
+    fault = true;
+    EXPECT_THROW((void) coupling.preview(dt), std::exception);
+    EXPECT_EQ(sum(mesh, int(failures.load() > 0)), 1);
+    same_state(problem.flow->state(), original);
+    EXPECT_EQ(problem.flow->state().revision, original.revision);
+    same_diagnostics(coupling.diagnostics(), diagnostics);
+    check_trial(retained);
+    const auto event_calls = evaluations.load();
+    coupling.commit(retained);
+    same_state(problem.flow->state(), reference.state());
+    same_diagnostics(coupling.diagnostics(), reference.diagnostics());
+    coupling.restore(checkpoint);
+    same_state(problem.flow->state(), original);
+    EXPECT_EQ(evaluations.load(), event_calls);
+
+    fault = false;
+    check_trial(coupling.preview(dt));
+}
+
 TEST_F(LowMachEqmomNodePreview, AllActiveOwnersPreserveNativeTrialDuringReclamation)
 {
     Problem problem(grid({0., 1., 2., 3., 4.}, {0., 1., 2., 3., 4.}), seed);

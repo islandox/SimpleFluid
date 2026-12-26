@@ -400,13 +400,30 @@ struct DonorPoint
     std::vector<Outcome> daughters;
 };
 
+std::vector<Measure> donor_rule(const SourceWork& work, std::size_t r, const EqmomPrimaryComponent& component,
+    double lo, double hi, bool atom, unsigned refinement, bool cluster = false)
+{
+    if (atom || work.record.stage == EqmomReplayStage::Unsplit)
+        return panel_rule(work.schema, r, component, lo, hi, atom, refinement, cluster);
+    try
+    {
+        return eqmom_source_detail::positive_rule(work.schema.segments()[r].kernel, component, lo, hi,
+            EqmomSegmentCoordinate{work.schema, r}, refinement, cluster,
+            eqmom_source_detail::PositiveRulePolicy::Collision, work.panel_stats);
+    }
+    catch (const std::invalid_argument& error)
+    {
+        throw Failure{IntegrationFailure, error.what()};
+    }
+}
+
 std::vector<DonorPoint> plan_donor_panel(const SourceWork& work, std::size_t r, const EqmomPrimaryComponent& component,
     double lo, double hi, bool atom, unsigned refinement, const Characteristic* affine_route, double anchor)
 {
     std::vector<DonorPoint> rule;
     const auto& spec = work.schema.segments()[r];
     const auto coordinate = EqmomSegmentCoordinate{work.schema, r};
-    for (const auto& point : panel_rule(work.schema, r, component, lo, hi, atom, refinement))
+    for (const auto& point : donor_rule(work, r, component, lo, hi, atom, refinement))
     {
         const double x = coordinate.local_to_physical_mass_kg(point.local);
         require(work.schema.segment_supports_mass(r, x), SupportViolation, "EQMOM donor quadrature left its segment.");
@@ -809,7 +826,7 @@ void integrate_pairs(SourceWork& work)
                             [&](double al, double au, bool atom_a)
                             {
                                 const bool cluster = std::ranges::find(cubic_edges, au) != cubic_edges.end();
-                                for (const auto& p : panel_rule(work.schema, r, a, al, au, atom_a, refinement, cluster))
+                                for (const auto& p : donor_rule(work, r, a, al, au, atom_a, refinement, cluster))
                                 {
                                     const double x = left_coordinate.local_to_physical_mass_kg(p.local);
                                     Cuts inner;
@@ -819,8 +836,7 @@ void integrate_pairs(SourceWork& work)
                                     panels(segments[s].kernel, b, std::move(inner),
                                         [&](double bl, double bu, bool atom_b)
                                         {
-                                            for (const auto& q :
-                                                panel_rule(work.schema, s, b, bl, bu, atom_b, refinement))
+                                            for (const auto& q : donor_rule(work, s, b, bl, bu, atom_b, refinement))
                                             {
                                                 const double y = right_coordinate.local_to_physical_mass_kg(q.local);
                                                 const double rate = kernel_value(law, x, y);

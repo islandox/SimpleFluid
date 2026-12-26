@@ -23,6 +23,7 @@
 #include <numbers>
 #include <numeric>
 #include <string>
+#include <variant>
 #include <vector>
 
 namespace SimpleFluid::Reacting
@@ -1298,7 +1299,7 @@ TEST_F(LowMachEqmomNativeLoop, DonorOverdrawAndCompetingLawsRejectWithoutMutatio
                             if (overdraw)
                                 return beta_birth(ctx); // Requires .125 mol, twice the available dissolved stock.
                             auto batch = dissolving_film(ctx);
-                            batch.coalescence.constant = .125;
+                            batch.growth.emplace().rate = [](double, std::uint32_t, double) { return .125; };
                             batch.film->values = [](const EqmomSecondaryPoint&, std::uint32_t)
                             {
                                 ADD_FAILURE() << "Competing event laws must reject before evaluating the film.";
@@ -1340,6 +1341,29 @@ void check_capillary_replay(const Problem& p, const Coupler::Trial& trial)
         const EqmomCellThermalInput input{stock(record.predecessor), stock(record.successor), others, record.replay,
             advected_energy, work_volume, {}};
         const auto expected = evaluate_eqmom_thermal_replay(config, input, pressure);
+        EXPECT_EQ(expected.anchors.size(), record.replay.size());
+        for (std::size_t j = 0; j < std::min(expected.anchors.size(), record.replay.size()); ++j)
+        {
+            EXPECT_EQ(expected.anchors[j].step_id, record.replay[j]->step_id);
+            EXPECT_EQ(expected.anchors[j].substep_id, record.replay[j]->substep_id);
+        }
+        for (const auto& material : expected.materials)
+        {
+            using enum EqmomAllocationKind;
+            if (material.kind == Coalescence || material.kind == Breakup)
+            {
+                EXPECT_EQ(material.donors.size(), material.kind == Coalescence ? 2u : 1u);
+                EXPECT_EQ(material.products.size(), material.kind == Coalescence ? 1u : 2u);
+                EXPECT_TRUE(material.family_mole_change.empty());
+                EXPECT_EQ(material.family_energy_J, 0.);
+                const double temperature = expected.anchors.at(material.substep).temperature_K;
+                for (const auto& node : material.products)
+                {
+                    EXPECT_GT(node.node.absolute_pressure_pa, pressure);
+                    relative(node.node.volume_m3, sphere_volume(node.node.mass_kg, temperature, pressure, tension));
+                }
+            }
+        }
         const auto& final = expected.final;
         relative(final.total_volume_m3, trial.transport_snapshot().new_control_volumes[c]);
         relative(endpoint.phases[liquid_phase].temperature, final.temperature_K);
@@ -1364,6 +1388,146 @@ void check_capillary_replay(const Problem& p, const Coupler::Trial& trial)
     }
     relative(trial.diagnostics().flow.pressure_work, sum(*p.mesh, local_work),
         sum(*p.mesh, static_cast<double>(p.mesh->num_owned_cells())) * initial_pressure);
+}
+
+void check_combined_source_replay(
+    const Problem& p, const Coupler::Trial& trial, bool adaptive, double& local_count_change)
+{
+    using enum EqmomAllocationKind;
+    const std::array stages{
+        EqmomReplayStage::FirstCollision, EqmomReplayStage::FilmAndBirths, EqmomReplayStage::LastCollision};
+    ASSERT_TRUE(trial.eqmom_source_receipt());
+    const auto& source = *trial.eqmom_source_receipt();
+    for (std::size_t c = 0; c < source.cells.size(); ++c)
+    {
+        SCOPED_TRACE(c);
+        ASSERT_TRUE(source.cells[c][bubble_phase]);
+        const auto& receipt = *source.cells[c][bubble_phase];
+        const auto& records = receipt.replay;
+        EXPECT_EQ(receipt.reused_substep_schedule, adaptive);
+        ASSERT_FALSE(records.empty());
+        ASSERT_EQ(records.size() % 3, 0u);
+        if (adaptive)
+            EXPECT_GT(records.size(), 6u);
+        else
+            EXPECT_EQ(records.size(), 3u);
+        const double volume = trial.transport_snapshot().new_control_volumes[c];
+        double clock = 0., count_change = 0., film_uptake = 0., born_count = 0.;
+        for (std::size_t j = 0; j < records.size(); ++j)
+        {
+            SCOPED_TRACE(j);
+            const auto& stage = *records[j];
+            if (j > 0)
+                EXPECT_EQ(stage.predecessor_moments.moments, records[j - 1]->successor_moments.moments);
+            const auto& film = *records[j / stages.size() * stages.size() + 1];
+            EXPECT_EQ(stage.stage, stages[j % 3]);
+            EXPECT_EQ(stage.substep_id, film.substep_id);
+            EXPECT_EQ(stage.step_id, film.step_id);
+            const double n = stage.predecessor_moments.moments[0];
+            double delta = 0., transferred_mass = 0.;
+            if (j % 3 == 1)
+            {
+                ASSERT_TRUE(stage.dissolved_film);
+                EXPECT_EQ(stage.dissolved_film->species, dissolved_species);
+                EXPECT_EQ(stage.coalescence_count, 0.);
+                EXPECT_EQ(stage.breakup_count, 0.);
+                double uptake = 0.;
+                for (const auto& allocation : stage.allocations)
+                {
+                    ASSERT_TRUE(allocation.counterpart);
+                    const auto* phase = std::get_if<EqmomPhaseExchange>(&*allocation.counterpart);
+                    ASSERT_NE(phase, nullptr);
+                    EXPECT_EQ(*phase, EqmomPhaseExchange::Dissolved);
+                    ASSERT_EQ(allocation.family_mole_change.size(), p.catalog->species().size());
+                    if (allocation.kind == Birth)
+                    {
+                        EXPECT_EQ(allocation.product_mass_kg, combined_birth_mass);
+                        delta += allocation.count;
+                    }
+                    else
+                    {
+                        EXPECT_EQ(allocation.kind, Film);
+                        EXPECT_GT(allocation.product_mass_kg, allocation.donor_mass_kg);
+                        uptake += allocation.family_mole_change[1];
+                    }
+                }
+                relative(delta, combined_birth_rate * stage.duration_s);
+                EXPECT_GT(uptake, 0.);
+                film_uptake += uptake;
+                born_count += delta;
+                transferred_mass = uptake + delta * combined_birth_mass;
+            }
+            else
+            {
+                EXPECT_FALSE(stage.dissolved_film);
+                relative(stage.duration_s, .5 * film.duration_s);
+                relative(stage.start_time_s, clock + (j % 3 == 2 ? stage.duration_s : 0.), dt);
+                // In one C/B leg, unordered collisions scale with n^2 and breakups with n.
+                // SSPRK2 averages the rates at the predecessor and the Euler predictor.
+                const double collision_factor = .5 * combined_coalescence * stage.duration_s / volume;
+                const double breakup_factor = combined_breakup * stage.duration_s;
+                const double predicted = n - collision_factor * n * n + breakup_factor * n;
+                relative(stage.coalescence_count, .5 * collision_factor * (n * n + predicted * predicted));
+                relative(stage.breakup_count, .5 * breakup_factor * (n + predicted));
+                EXPECT_GT(stage.coalescence_count, 0.);
+                EXPECT_GT(stage.breakup_count, 0.);
+                delta = stage.breakup_count - stage.coalescence_count;
+                if (j % 3 == 0 && j > 0)
+                    EXPECT_GT(stage.substep_id, records[j - 1]->substep_id);
+            }
+            relative(stage.successor_moments.moments[0], n + delta);
+            relative(stage.successor_moments.moments[1], stage.predecessor_moments.moments[1] + transferred_mass);
+            count_change += delta;
+            if (j % 3 == 2)
+            {
+                relative(film.start_time_s, clock, dt);
+                clock += film.duration_s;
+            }
+        }
+        relative(clock, dt);
+        relative(receipt.births, combined_birth_rate * dt);
+        relative(receipt.count_change, count_change);
+        EXPECT_EQ(receipt.deaths, 0.);
+        const double exchange = film_uptake + born_count * combined_birth_mass;
+        relative(receipt.successor.moles[1] - receipt.predecessor.moles[1], exchange);
+        relative(source.pre_eqmom_moles[c][liquid_phase][1] - source.final_moles[c][liquid_phase][1], exchange);
+        local_count_change += count_change;
+    }
+}
+
+TEST_F(LowMachEqmomNativeLoop, FilmCoalescenceAndBreakupReplayInAcceptedOrder)
+{
+    for (const bool adaptive : {false, true})
+    {
+        SCOPED_TRACE(adaptive);
+        auto p = combined_capillary_problem(grid({0., 1., 2.}));
+        p.initialize();
+        EXPECT_EQ(sum(*p.mesh, int(p.mesh->num_owned_cells() == 0)), std::max(0, ranks() - 2));
+        auto options = p.reacting(
+            [](const MixtureEqmomContext& ctx)
+            {
+                EXPECT_NE(ctx.capillary, nullptr);
+                if (ctx.capillary)
+                    EXPECT_GT(ctx.capillary->total_volume_m3, 0.);
+                return combined_capillary_events(ctx);
+            });
+        if (adaptive)
+        {
+            options.eqmom_substep_controls.emplace().relative_tolerance = 5e-6;
+            options.planar_motion = std::make_shared<const MixturePlanarMotionProvider>(MixturePlanarMotionProvider{
+                p.mesh, {}, "combined capillary source compression", 1, [](double, double) { return 1.96875; }});
+        }
+        Coupler coupling(p.flow, options);
+        const auto before = totals(p, p.flow->state());
+        const auto trial = coupling.preview(dt);
+        if (adaptive)
+            EXPECT_GT(trial.diagnostics().flow.pressure_work, 0.);
+        check_capillary_replay(p, trial);
+        check_source_balance(p, trial, before, .5);
+        double local_count_change = 0.;
+        check_combined_source_replay(p, trial, adaptive, local_count_change);
+        relative(trial.diagnostics().population_number_changes.at(bubble_phase), sum(*p.mesh, local_count_change));
+    }
 }
 
 TEST_F(LowMachEqmomNativeLoop, ActiveCapillaryReplayClosesFixedAndMovingPressureRoots)

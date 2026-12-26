@@ -1112,6 +1112,7 @@ class AdaptedRestriction
     // a large tree. The reference integrator retains its own original limits.
     unsigned splits_left;
     bool routed;
+    bool collision = false;
     bool static_trial = false; // A static miss goes straight to the certified reference.
     PanelFailure failure = PanelFailure::Budget;
 
@@ -1229,9 +1230,18 @@ class AdaptedRestriction
     {
         // Explicit refinement also changes the sampling grid for donor
         // comparisons. Retain the rational map on refined unbounded panels.
-        if (maximum_panel_depth - depth < r.refinement)
+        // A sharply localized collision donor can span the full support
+        // while a remote half has no representable event packets. Compare
+        // independent Gaussian orders 4 and 6 with the same five raw,
+        // count, mass and mapped-output certificates before subdividing.
+        const bool raise_order = collision && whole && r.refinement == 1 && r.lo == 0 && !r.mapped_lower &&
+                                 !r.mapped_upper &&
+                                 (r.kernel == EqmomKernelKind::Beta ? r.hi == 1 : !std::isfinite(r.hi));
+        if (!raise_order && maximum_panel_depth - depth < r.refinement)
             return !routed && std::isfinite(r.hi) && subdivide(r, std::midpoint(r.lo, r.hi), depth);
         auto choice = choose_kernel_panel(r);
+        if (raise_order)
+            choice.order = 6;
         if (routed && whole && !narrow && choice.method == PanelMethod::Reference && r.kernel == EqmomKernelKind::Beta)
         {
             const auto proposal = static_beta_panel(r);
@@ -1340,8 +1350,9 @@ public:
     {
     }
 
-    std::vector<MeasureNode> integrate(const PanelRequest& request, bool narrow)
+    std::vector<MeasureNode> integrate(const PanelRequest& request, bool narrow, bool collision_donor = false)
     {
+        collision = collision_donor;
         if (!append(request, maximum_panel_depth, &reference, narrow))
             return {};
         auto output = single.size ? single.active() : std::span{nodes};
@@ -1543,7 +1554,7 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
         const auto kernel = kernel_parameters(kind, component);
         negligible = negligible_subnormal_tail(component, reference, bounds);
         const int density_shift = narrow ? narrow_shift(kernel, bounds, component.weight) : 0;
-        if (policy == PositiveRulePolicy::KernelAdapted)
+        if (policy != PositiveRulePolicy::Legacy)
         {
             if (stats && routed)
                 reason = LegacyReason::Subnormal;
@@ -1560,7 +1571,7 @@ std::vector<MeasureNode> integrate_positive_rule(EqmomKernelKind kind, const Eqm
                 {
                     AdaptedRestriction adapted(stats, coordinate, reference,
                         std::ldexp(4e-12, -static_cast<int>(refinement)), negligible, routed, tails);
-                    auto candidate = adapted.integrate(request, narrow);
+                    auto candidate = adapted.integrate(request, narrow, policy == PositiveRulePolicy::Collision);
                     if (candidate.empty() && routed && !narrow)
                     {
                         const bool peak = adapted.terminal() == PanelFailure::PeakClearance;

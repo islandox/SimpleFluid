@@ -9,6 +9,7 @@
 #include <bit>
 #include <cfenv>
 #include <cmath>
+#include <numeric>
 #include <sstream>
 #include <utility>
 
@@ -99,6 +100,10 @@ double recenter_film_samples(
     const auto available = inputs.available;
     const auto molar_mass = inputs.molar_mass;
     const auto complete_dissolution = inputs.complete_dissolution;
+    // Solve directly for the concentration sample D0 + theta*(D1-D0).
+    // Exhausted donors and the conditional birth debit are full-step amounts.
+    const bool midpoint = work.record.stage == EqmomReplayStage::FilmAndBirths;
+    const double theta = midpoint ? .5 : 1.;
     double largest_alpha = 1;
     for (const auto& sample : samples)
         if (!sample.exhausted)
@@ -107,11 +112,11 @@ double recenter_film_samples(
     denominator += 1 / largest_alpha;
     dissolved_endpoint += available / largest_alpha;
     for (const double part : released.components())
-        dissolved_endpoint += part / largest_alpha;
+        dissolved_endpoint += (theta * part) / largest_alpha;
     for (const auto& sample : samples)
         if (!sample.exhausted)
         {
-            const double coefficient = sample.alpha / largest_alpha;
+            const double coefficient = (theta * sample.alpha) / largest_alpha;
             denominator += coefficient;
             add_product(dissolved_endpoint, coefficient * law.liquid_volume_m3, sample.equilibrium);
         }
@@ -130,12 +135,12 @@ double recenter_film_samples(
         Sum transfer;
         transfer += response * std::fma(-law.liquid_volume_m3, local.equilibrium, available);
         for (const double part : released.components())
-            add_product(transfer, response, part);
+            add_product(transfer, response, theta * part);
         for (const auto& other : samples)
             if (!other.exhausted)
             {
                 const double difference = (other.equilibrium - local.equilibrium) * law.liquid_volume_m3;
-                add_product(transfer, response * other.alpha, difference);
+                add_product(transfer, response * (theta * other.alpha), difference);
             }
         local.amount = transfer.value();
         local.mass = std::fma(local.amount / p.weight, molar_mass, p.physical_mass_kg);
@@ -145,7 +150,7 @@ double recenter_film_samples(
                 EqmomDonorShortfall{p.segment_index, i, law.species, SpeciesPhase::Dispersed, -local.amount,
                     p.weight * (p.physical_mass_kg / molar_mass)}};
     }
-    return solved;
+    return midpoint ? std::fma(2., solved, -available) : solved;
 }
 
 std::size_t cap_exhausted_samples(
@@ -211,8 +216,11 @@ double solve_conditional_samples(
         if (sample.alpha == 0)
             continue;
         const auto& point = work.pre.rule.points[i];
-        // At the switch the drive is exactly V*(c_* - c_eq).
-        sample.amount = sample.alpha * (law.liquid_volume_m3 * (threshold - sample.equilibrium));
+        // The switch fixes the final stock, even when the film samples its midpoint.
+        double drive = law.liquid_volume_m3 * (threshold - sample.equilibrium);
+        if (work.record.stage == EqmomReplayStage::FilmAndBirths)
+            drive = std::midpoint(drive, std::fma(-law.liquid_volume_m3, sample.equilibrium, inputs.available));
+        sample.amount = sample.alpha * drive;
         sample.mass = std::fma(sample.amount / point.weight, inputs.molar_mass, point.physical_mass_kg);
     }
     Sum residual, released;

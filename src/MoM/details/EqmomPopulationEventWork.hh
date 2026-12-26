@@ -302,6 +302,7 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL CompactStepReceipts
     std::vector<BoussinesqSourceReceipts::Exchange> exchanges;
     std::vector<double> lower_exits;
     bool reduced = false, dissolved_counterparts = true;
+    std::size_t collision_steps = 0, reduced_collisions = 0;
 
     void append_to(BoussinesqSourceReceipts& result, Sum& lower_exits_total) const;
 };
@@ -370,7 +371,7 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL TrialStorage
     ClosureView borrowed{};
     ClosureProof* successor = nullptr;
     FilmCoefficientReuse* film_reuse = nullptr;
-    eqmom_source_detail::NativeMaterialStep* material = nullptr;
+    eqmom_source_detail::NativeMaterialSteps* material = nullptr;
     eqmom_source_detail::PositiveRulePolicy routed_policy = eqmom_source_detail::PositiveRulePolicy::KernelAdapted;
     eqmom_source_detail::PanelStatistics* panel_stats = nullptr;
     TrialMeasure measure{};

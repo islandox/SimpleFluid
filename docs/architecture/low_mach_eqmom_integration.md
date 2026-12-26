@@ -232,6 +232,15 @@ Schedules advance only after collective success. Failure discards the
 candidate and leaves previously returned trials committable. The executor
 closes collectively on both success and rejection.
 
+A [combined film and binary event](qbmm_kernel.md#simultaneous-film-and-binary-events)
+can return three records per physical substep. The source fold traverses
+each record in order for count, gross activity, reduction and native
+material. Every pressure probe replays the same frozen sequence, including
+the capillary effects of each redistribution. The provider and the
+retained schedule operate on physical intervals. Detached workers return
+the same ordered records to the owner. Stage records live only in the
+trial and add no restart fields.
+
 ### Pressure-Conditioned Thermal Replay in `LowMachMixtureSolver`
 
 Wire `evaluate_eqmom_thermal_replay` (`src/MoM/EqmomThermalReplay.hh`) into `LowMachMixtureSolver`'s caloric recovery and pressure-root loop:

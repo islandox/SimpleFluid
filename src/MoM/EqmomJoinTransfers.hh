@@ -57,6 +57,64 @@ struct EqmomJoinTransferEvaluation
 
 namespace eqmom_join_detail
 {
+// Operator time is not elapsed time. Validate both edges of each split
+// group, including the only legal omissions (a vacant collision donor).
+inline void validate_chronology(
+    const EqmomSubstepReplayRecord& record, const EqmomSubstepReplayRecord* previous, bool final)
+{
+    using enum EqmomReplayStage;
+    const auto vacant = [](const EqmomExpandedMoments& stock)
+    { return !stock.moments.empty() && std::ranges::all_of(stock.moments, [](double value) { return value == 0.; }); };
+    const auto same_interval = [&](const EqmomSubstepReplayRecord& other)
+    { return other.step_id == record.step_id && other.substep_id == record.substep_id; };
+    const auto valid = [&]
+    {
+        if (record.stage == FirstCollision && (final || vacant(record.predecessor_moments)))
+            return false;
+        if (record.stage == FilmAndBirths && final && !vacant(record.successor_moments))
+            return false;
+        if (previous && previous->stage == FirstCollision)
+            return record.stage == FilmAndBirths && same_interval(*previous) &&
+                   record.start_time_s == previous->start_time_s && .5 * record.duration_s == previous->duration_s;
+        if (record.stage == LastCollision)
+            return previous && previous->stage == FilmAndBirths && same_interval(*previous) &&
+                   !vacant(previous->successor_moments) && record.duration_s == .5 * previous->duration_s &&
+                   record.start_time_s == previous->start_time_s + record.duration_s;
+        if (record.stage != Unsplit && record.stage != FirstCollision &&
+            !(record.stage == FilmAndBirths && vacant(record.predecessor_moments)))
+            return false;
+        if (!previous)
+            return true;
+        if (previous->stage == FilmAndBirths && !vacant(previous->successor_moments))
+            return false;
+        const double end = previous->start_time_s + previous->duration_s;
+        const double scale = std::max({previous->duration_s, std::abs(end), std::abs(record.start_time_s)});
+        return std::abs(end - record.start_time_s) <= 4096 * detail::binary64::epsilon * scale &&
+               (record.step_id > previous->step_id ||
+                   (record.step_id == previous->step_id && record.substep_id > previous->substep_id));
+    };
+    if (!valid())
+        throw std::invalid_argument("EQMOM frozen substeps must be contiguous and chronological.");
+    if (record.stage != Unsplit)
+    {
+        const bool collision = record.stage != FilmAndBirths;
+        if (collision && record.dissolved_film)
+            throw std::invalid_argument("Collision stages cannot exchange dissolved material.");
+        for (const auto& event : record.allocations)
+        {
+            using enum EqmomAllocationKind;
+            if (event.kind == ProductDestination)
+                continue;
+            const bool allowed = collision
+                                     ? event.kind == Coalescence || event.kind == Breakup
+                                     : event.kind == Film || event.kind == FilmDestination || event.kind == Birth ||
+                                           event.kind == LowerOutlet || event.kind == UpperOutlet;
+            if (!allowed)
+                throw std::invalid_argument("Foreign EQMOM split allocation.");
+        }
+    }
+}
+
 /** Decode the final label and certify the geometry shared by diagnostics and thermal replay. */
 [[nodiscard]] inline std::size_t film_recipient(
     const EqmomPopulationSchema& schema, const EqmomFrozenAllocationReceipt& route)
@@ -141,17 +199,9 @@ private:
             substep->duration_s <= 0 || !std::isfinite(substep->start_time_s + substep->duration_s) ||
             !(substep->start_time_s + substep->duration_s > substep->start_time_s))
             throw std::invalid_argument("Invalid EQMOM join transfer substep.");
-        if (previous)
-        {
-            const double end = previous->start_time_s + previous->duration_s;
-            const double next = substep->start_time_s;
-            const double time_scale = std::max({previous->duration_s, std::abs(end), std::abs(next)});
-            if (std::abs(end - next) > 4096 * detail::binary64::epsilon * time_scale ||
-                substep->step_id < previous->step_id ||
-                (substep->step_id == previous->step_id && substep->substep_id <= previous->substep_id))
-                throw std::invalid_argument("EQMOM join transfer substeps must be contiguous and chronological.");
-        }
-        duration += substep->duration_s;
+        eqmom_join_detail::validate_chronology(*substep, previous, &substep == &substeps.back());
+        if (substep->stage == EqmomReplayStage::Unsplit || substep->stage == EqmomReplayStage::FilmAndBirths)
+            duration += substep->duration_s;
         previous = substep.get();
         for (const auto& route : substep->allocations)
         {

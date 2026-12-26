@@ -174,7 +174,8 @@ struct ReplayControl
 struct SubstepSchedule
 {
     // Chronological accuracy-test intervals in the dyadic tree rooted at 1.
-    // An empty list represents the unsplit root. Each leaf produces two replay records.
+    // An empty list represents the unsplit root. Each leaf accepts two physical half-steps, each with one or more
+    // records.
     std::vector<std::uint32_t> leaves;
 
     bool operator==(const SubstepSchedule&) const = default;

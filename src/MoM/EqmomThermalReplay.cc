@@ -28,7 +28,6 @@ constexpr double roundoff = 4096 * std::numeric_limits<double>::epsilon();
 // The E2 signed moment check admits integration error on the individual segment scale.
 constexpr double moment_tolerance = 2e-9;
 
-
 bool positive(double value)
 {
     return std::isfinite(value) && value > 0;
@@ -843,20 +842,13 @@ EqmomQuadratureRule successor_predecessor_rule(
 }
 
 void validate_record(const EqmomPopulationSchema& schema, const EqmomSubstepReplayRecord& record,
-    const EqmomSubstepReplayRecord* previous, const EqmomExpandedMoments& expected)
+    const EqmomSubstepReplayRecord* previous, const EqmomExpandedMoments& expected, bool final)
 {
     const double end = record.start_time_s + record.duration_s;
     require(record.family_fingerprint == schema.fingerprint() && std::isfinite(record.start_time_s) &&
                 positive(record.duration_s) && std::isfinite(end) && end > record.start_time_s,
         "Invalid EQMOM frozen substep provenance.");
-    if (previous)
-    {
-        const double prior_end = previous->start_time_s + previous->duration_s;
-        require(close(prior_end, record.start_time_s, roundoff, previous->duration_s) &&
-                    (record.step_id > previous->step_id ||
-                        (record.step_id == previous->step_id && record.substep_id > previous->substep_id)),
-            "EQMOM frozen substeps must be contiguous and chronological.");
-    }
+    eqmom_join_detail::validate_chronology(record, previous, final);
     match_stocks(expected.moments, record.predecessor_moments.moments,
         "EQMOM frozen predecessor differs from the chronological material state.");
     const auto& before = record.predecessor_moments.moments;
@@ -1110,7 +1102,7 @@ EqmomThermalReplayEvaluation eqmom_thermal_detail::evaluate_eqmom_thermal_replay
     {
         require(static_cast<bool>(input.substeps[j]), "Missing EQMOM frozen substep.");
         const auto& record = *input.substeps[j];
-        validate_record(schema, record, previous, *moments);
+        validate_record(schema, record, previous, *moments, j + 1 == input.substeps.size());
 
         EqmomQuadratureRule intermediate_rule;
         const EqmomQuadratureRule* rule = &input.predecessor.rule;

@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <bit>
 #include <cmath>
+#include <iterator>
 #include <stdexcept>
 #include <utility>
 
@@ -310,8 +311,8 @@ void validate_batch(
             "Conditional EQMOM birth requires a film law and a finite nonnegative equilibrium.");
     if (batch.film)
     {
-        require(!batch.growth && !has_coalescence(batch.coalescence) && !batch.breakup && !batch.disappearance,
-            InvalidInput, "EQMOM implicit film is incompatible with growth, coalescence, breakup or disappearance.");
+        require(!batch.growth && !batch.disappearance, InvalidInput,
+            "EQMOM implicit film is incompatible with growth or disappearance.");
         require(batch.film->values && std::isfinite(batch.film->liquid_volume_m3) && batch.film->liquid_volume_m3 > 0,
             InvalidInput, "Invalid EQMOM frozen film law or liquid volume.");
     }
@@ -430,8 +431,8 @@ void CompactStepReceipts::append_to(BoussinesqSourceReceipts& result, Sum& lower
     result.exchanges.insert(result.exchanges.end(), exchanges.begin(), exchanges.end());
     for (const double count : lower_exits)
         lower_exits_total += count;
-    ++result.substeps;
-    result.reduced_substeps += reduced;
+    result.substeps += 1 + collision_steps;
+    result.reduced_substeps += reduced + reduced_collisions;
     result.dissolved_counterparts &= dissolved_counterparts;
 }
 
@@ -480,6 +481,13 @@ void SourceWork::exchange(
 void SourceWork::receipt(EqmomFrozenAllocationReceipt allocation, const EqmomTransferCounterpart* counterpart,
     std::span<const double> packet, bool grouped)
 {
+    if (record.stage == EqmomReplayStage::FirstCollision || record.stage == EqmomReplayStage::LastCollision)
+    {
+        const double weighted = .5 * allocation.count;
+        require(weighted > 0 && weighted * 2 == allocation.count, IntegrationFailure,
+            "Unrepresentable EQMOM half-weight collision allocation.");
+        allocation.count = weighted;
+    }
     if (retain_replay)
     {
         if (counterpart)
@@ -548,13 +556,16 @@ void SourceWork::produce(std::size_t segment, double local, double count)
 
 void SourceWork::product_destination(std::size_t segment, double mass, double count)
 {
-    if (overlap && retain_replay)
+    if (overlap && (retain_replay || record.stage == EqmomReplayStage::FirstCollision ||
+                       record.stage == EqmomReplayStage::LastCollision))
         receipt({EqmomAllocationKind::ProductDestination, count, {}, segment, 0, 0, mass});
 }
 
 void SourceWork::terminal(
     Terminal terminal, double mass, double count, std::optional<std::size_t> donor, bool reserve_family)
 {
+    require(record.stage != EqmomReplayStage::FirstCollision && record.stage != EqmomReplayStage::LastCollision,
+        SupportViolation, "EQMOM split collision product leaves the closed dispersed support.");
     outlet += count;
     const bool lower = terminal == Terminal::Lower;
     EqmomFrozenAllocationReceipt allocation{
@@ -609,15 +620,64 @@ EqmomPopulationAdvance rejected(
     return result;
 }
 
-EqmomPopulationAdvance advance_trial(const EqmomPopulationSchema& schema, const CellSpeciesState& species,
-    const EqmomPopulationState& population, const EqmomEventBatch& batch, const EqmomSourceControls& controls,
-    const EqmomBetaReductionPolicy* beta_reduction, bool reduce_resolved, const TrialStorage& trial)
+namespace
 {
-    EqmomEventStatus exception_status = InvalidInput;
+// SSPRK(2,2) uses two independently certified forward Euler withdrawals.
+// Only half of each positive allocation belongs to the accepted ledger.
+void correct_collisions(SourceWork& work, const CellSpeciesState& species, const EqmomPopulationState& population)
+{
+    const bool replay = work.retain_replay;
+    work.retain_replay = false;
+    ClosureProof proof;
+    auto predictor = finish(work, species, population, nullptr, false, &proof, {});
+    work.retain_replay = replay;
+    if (!predictor.accepted())
+        throw Failure{predictor.status, predictor.diagnostic, predictor.shortfall};
+    const auto& state = *predictor.endpoint;
+    const auto frozen = ClosureView{&proof, &state.moments, &state.quadrature}.frozen();
+    SourceWork next(work.schema, work.batch, work.controls, frozen, replay, nullptr, {});
+    next.record.stage = work.record.stage;
+    next.panel_stats = work.panel_stats;
+    certify_support(next);
+    integrate_donors(next);
+    integrate_pairs(next);
+
+    const auto average = [](const Sum& a, const Sum& b)
+    {
+        Sum result;
+        for (const auto* term : {&a, &b})
+            for (const auto part : term->components())
+                result += .5 * part;
+        return result;
+    };
+    for (std::size_t i = 0; i < work.endpoint.size(); ++i)
+    {
+        Sum original;
+        original += work.pre.moments.moments[i];
+        work.endpoint[i] = average(original, next.endpoint[i]);
+        work.consumed[i] = average(work.consumed[i], next.consumed[i]);
+        work.created[i] = average(work.created[i], next.created[i]);
+    }
+    work.coalesced = average(work.coalesced, next.coalesced);
+    work.broken = average(work.broken, next.broken);
+    if (replay)
+    {
+        work.record.donor_panels += next.record.donor_panels;
+        work.record.donor_evaluations += next.record.donor_evaluations;
+        auto& events = work.record.allocations;
+        auto& more = next.record.allocations;
+        events.insert(events.end(), std::make_move_iterator(more.begin()), std::make_move_iterator(more.end()));
+    }
+}
+
+EqmomPopulationAdvance advance_stage(const EqmomPopulationSchema& schema, const CellSpeciesState& species,
+    const EqmomPopulationState& population, const EqmomEventBatch& batch, const EqmomSourceControls& controls,
+    const EqmomBetaReductionPolicy* beta_reduction, bool reduce_resolved, const TrialStorage& trial,
+    EqmomReplayStage stage)
+{
+    EqmomEventStatus exception_status = InvalidState;
     try
     {
-        validate_batch(schema, batch, controls);
-        exception_status = InvalidState;
         std::optional<ClosureStorage> local;
         auto& storage = trial.shared ? *trial.shared : local;
         auto closure = storage ? storage->view() : trial.borrowed;
@@ -630,6 +690,7 @@ EqmomPopulationAdvance advance_trial(const EqmomPopulationSchema& schema, const 
         const auto frozen = closure.frozen();
         exception_status = InvalidInput;
         SourceWork work(schema, batch, controls, frozen, trial.replay, trial.compact, closure.proof->thermal_anchor);
+        work.record.stage = stage;
         work.routed_policy = trial.routed_policy;
         work.panel_stats = trial.panel_stats;
         if (storage)
@@ -668,6 +729,8 @@ EqmomPopulationAdvance advance_trial(const EqmomPopulationSchema& schema, const 
         {
             integrate_donors(work);
             integrate_pairs(work);
+            if (stage != EqmomReplayStage::Unsplit)
+                correct_collisions(work, species, population);
         }
         const auto newborn = births(work, trial.successor != nullptr);
         auto result = finish(work, species, population, beta_reduction, reduce_resolved, trial.successor, newborn);
@@ -684,7 +747,7 @@ EqmomPopulationAdvance advance_trial(const EqmomPopulationSchema& schema, const 
                 *measure.end = std::move(candidate);
         }
         if (result.accepted() && trial.material)
-            *trial.material = material_step(work);
+            trial.material->push_back(material_step(work));
         result.attempted_steps = 1;
         return result;
     }
@@ -705,6 +768,156 @@ EqmomPopulationAdvance advance_trial(const EqmomPopulationSchema& schema, const 
         return rejected(exception_status, error.what());
     }
 }
+// Predict the mass for the rate law only. The implicit stock balance and
+// every allocation still start at the actual post-collision donor. The
+// transformed law is duration- and stock-dependent, so it must never enter
+// a FrozenMassFilmLaw table or reuse the original enclosure.
+void center_film_law(const EqmomPopulationSchema& schema, const CellSpeciesState& species, EqmomEventBatch& batch)
+{
+    auto& film = *batch.film;
+    const auto& catalog = schema.catalog();
+    const double dissolved = species.amount(catalog, film.species, SpeciesPhase::Dissolved);
+    const double molar = catalog.species()[catalog.index(film.species)].molarMass;
+    const double volume = film.liquid_volume_m3;
+    const double half = .5 * batch.duration_s;
+    film.values = [&, law = std::move(film.values), dissolved, molar, volume, half](
+                      const EqmomSecondaryPoint& donor, std::uint32_t regime)
+    {
+        const auto initial = law(donor, regime);
+        require(nonnegative(initial.coefficient_m_per_s) && nonnegative(initial.transfer_area_m2) &&
+                    nonnegative(initial.equilibrium_mol_per_m3),
+            InvalidInput, "Invalid EQMOM film predictor properties.");
+        const double drive = std::fma(-volume, initial.equilibrium_mol_per_m3, dissolved);
+        const double delta = (half / volume) * initial.coefficient_m_per_s * initial.transfer_area_m2 * drive;
+        const double mass = std::fma(delta, molar, donor.physical_mass_kg);
+        require(std::isfinite(mass), IntegrationFailure, "Unrepresentable EQMOM film predictor.");
+        // Do not evaluate an out-of-domain law beyond an outlet or a regime switch.
+        if (mass == donor.physical_mass_kg || !schema.segment_supports_mass(donor.segment_index, mass))
+            return initial;
+        auto sample = donor;
+        sample.physical_mass_kg = mass;
+        sample.local_coordinate = EqmomSegmentCoordinate{schema, donor.segment_index}.physical_mass_kg_to_local(mass);
+        return law(sample, regime);
+    };
+}
+
+// Collisions operate on the complete compact population. A refit consumes the
+// cohort shadow exactly once. The next film stage starts from the new closure.
+EqmomPopulationAdvance advance_split(const EqmomPopulationSchema& schema, const CellSpeciesState& species,
+    const EqmomPopulationState& population, const EqmomEventBatch& batch, const EqmomSourceControls& controls,
+    const EqmomBetaReductionPolicy* reduction, bool reduce_resolved, const TrialStorage& trial)
+{
+    using enum EqmomReplayStage;
+    const double half = .5 * batch.duration_s;
+    const double mid = batch.start_time_s + half;
+    require(mid > batch.start_time_s && mid + half > mid && std::isfinite(mid + half), StepSizeExhausted,
+        "EQMOM cannot represent the collision half-steps.");
+    EqmomEventBatch collision;
+    collision.family_fingerprint = batch.family_fingerprint;
+    collision.step_id = batch.step_id;
+    collision.substep_id = batch.substep_id;
+    collision.start_time_s = batch.start_time_s;
+    collision.duration_s = half;
+    collision.bulk_volume_m3 = batch.bulk_volume_m3;
+    collision.coalescence = batch.coalescence;
+    collision.breakup = batch.breakup;
+    auto transfer = batch;
+    transfer.coalescence = {};
+    transfer.breakup.reset();
+
+    EqmomPopulationAdvance path;
+    CompactStepReceipts compact;
+    eqmom_source_detail::NativeMaterialSteps material;
+    ClosureProof proof;
+    auto run = [&](const EqmomEventBatch& events, EqmomReplayStage stage)
+    {
+        const auto& stocks = path.endpoint ? path.endpoint->species : species;
+        const auto& state = path.endpoint ? path.endpoint->population : population;
+        if (stage != FilmAndBirths && state.number == 0)
+            return true;
+        TrialStorage storage = trial;
+        storage.measure = {};
+        if (path.endpoint)
+        {
+            storage.shared = nullptr;
+            storage.borrowed = {&proof, &path.endpoint->moments, &path.endpoint->quadrature};
+        }
+        ClosureProof successor;
+        storage.successor = &successor;
+        CompactStepReceipts redistribution;
+        if (trial.compact)
+            storage.compact = stage == FilmAndBirths ? &compact : &redistribution;
+        if (trial.material)
+            storage.material = &material;
+        auto result =
+            advance_stage(schema, stocks, state, events, controls, reduction, reduce_resolved, storage, stage);
+        if (!result.accepted())
+        {
+            path = std::move(result);
+            path.diagnostic.insert(0, stage == FirstCollision  ? "First collision half-step: "
+                                      : stage == LastCollision ? "Last collision half-step: "
+                                                               : "Film and births: ");
+            return false;
+        }
+        if (stage == FilmAndBirths)
+            path.crossings = std::move(result.crossings);
+        else
+        {
+            ++compact.collision_steps;
+            compact.reduced_collisions += redistribution.reduced;
+        }
+        path.endpoint = std::move(result.endpoint);
+        path.replay.insert(path.replay.end(), std::make_move_iterator(result.replay.begin()),
+            std::make_move_iterator(result.replay.end()));
+        proof = std::move(successor);
+        return true;
+    };
+    if (!run(collision, FirstCollision))
+        return path;
+    center_film_law(schema, path.endpoint ? path.endpoint->species : species, transfer);
+    if (!run(transfer, FilmAndBirths))
+        return path;
+    collision.start_time_s = mid;
+    if (!run(collision, LastCollision))
+        return path;
+    if (trial.measure.end)
+        *trial.measure.end = {path.endpoint->moments, {}};
+    if (trial.successor)
+        *trial.successor = std::move(proof);
+    if (trial.compact)
+        *trial.compact = std::move(compact);
+    if (trial.material)
+        trial.material->insert(
+            trial.material->end(), std::make_move_iterator(material.begin()), std::make_move_iterator(material.end()));
+    path.status = Accepted;
+    path.attempted_steps = 1;
+    return path;
+}
+} // namespace
+
+EqmomPopulationAdvance advance_trial(const EqmomPopulationSchema& schema, const CellSpeciesState& species,
+    const EqmomPopulationState& population, const EqmomEventBatch& batch, const EqmomSourceControls& controls,
+    const EqmomBetaReductionPolicy* beta_reduction, bool reduce_resolved, const TrialStorage& trial)
+try
+{
+    validate_batch(schema, batch, controls);
+    if (batch.film && (has_coalescence(batch.coalescence) || batch.breakup))
+        return advance_split(schema, species, population, batch, controls, beta_reduction, reduce_resolved, trial);
+    return advance_stage(schema, species, population, batch, controls, beta_reduction, reduce_resolved, trial,
+        EqmomReplayStage::Unsplit);
+}
+catch (const Failure& failure)
+{
+    return rejected(failure.status, failure.message, failure.shortfall);
+}
+catch (const std::invalid_argument& error)
+{
+    return rejected(InvalidInput, error.what());
+}
+catch (const std::out_of_range& error)
+{
+    return rejected(InvalidInput, error.what());
+}
 } // namespace SimpleFluid::Reacting::eqmom_event_detail
 
 namespace SimpleFluid::Reacting
@@ -720,7 +933,7 @@ EqmomPopulationAdvance eqmom_source_detail::advance_once(const EqmomPopulationSc
     using eqmom_event_detail::Sum;
 
     CompactStepReceipts compact;
-    NativeMaterialStep native;
+    NativeMaterialSteps native;
     auto result = advance_trial(schema, species, population, batch, controls, beta_reduction, reduce_resolved,
         {.replay = !receipts,
             .compact = receipts ? &compact : nullptr,
@@ -736,11 +949,7 @@ EqmomPopulationAdvance eqmom_source_detail::advance_once(const EqmomPopulationSc
         *receipts = std::move(accepted);
     }
     if (result.accepted() && material)
-    {
-        NativeMaterialSteps accepted;
-        accepted.push_back(std::move(native));
-        *material = std::move(accepted);
-    }
+        *material = std::move(native);
     return result;
 }
 

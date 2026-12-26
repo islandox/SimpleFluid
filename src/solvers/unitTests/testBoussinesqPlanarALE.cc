@@ -5405,6 +5405,251 @@ TEST(BoussinesqSpeciesPlanarALETest, EqmomOverlapHeatedCapEscapeStrictCenteredPr
     check_eqmom_overlap_heated_cap_escape(SimpleFluid::Reacting::EqmomInversionVersion::StrictCentered);
 }
 
+TEST(BoussinesqSpeciesPlanarALETest, EqmomCombinedFilmCollisionHeatingConservesAndReplays)
+{
+    namespace M = SimpleFluid::Testing::ReactingMixture;
+    namespace R = SimpleFluid::Reacting;
+    using Phase = R::SpeciesPhase;
+    using LO = Pack::local_ordinal_type;
+    using Flow = R::LowMachMixtureSolver;
+    constexpr double dt = .01, pressure = 101325., sigma = .07, heat = 40.;
+    constexpr double cut = 1e-11, small_mass = .75 * cut, molar_mass = .002, number_density = 32000.;
+    constexpr double merger_rate = 8e-5, split_rate = 2., film_coefficient = .25, equilibrium = 4.;
+
+    M::Mixture mixture(false, false, R::EnergyConvention::SensibleEnergy, 0);
+    mixture.liquid = R::make_linear_compressible_mixture_liquid(
+        mixture.catalog, M::bounds, [](std::span<const double>)
+        { return R::LinearCompressibleMixtureLiquid{300, pressure, 10, 100000, 1e-3, 1e-9, 0, .01, 0}; },
+        R::EnergyConvention::SensibleEnergy);
+    M::InitialMixture initial;
+    initial.dissolved_one_concentration = 8.;
+    // The generic initializer fills the liquid at common pressure. Start
+    // vacant and create both sizes with the actual capillary volume law.
+    initial.populations = {{"micro", 0., 0., 1.}};
+    auto options = M::field_options(mixture, initial, 0., heat);
+    options.reference_pressure = pressure;
+    options.surface_tension = sigma;
+    options.rise_velocity_mode = SimpleFluid::BubbleRiseVelocityMode::ZeroSlip;
+    options.free_surface_patches = {"zmax"};
+    options.population_substep_relative_tolerance = .01;
+    auto model = std::make_shared<R::BoussinesqEqmomOptions>();
+    std::vector<R::EqmomMassFraction> fractions;
+    for (const auto& species : mixture.catalog->species())
+        fractions.push_back({species.id, species.id == M::gas_one ? 1. : 0.});
+    model->schema = std::make_shared<const R::EqmomPopulationSchema>(mixture.catalog, mixture.catalog->fingerprint(),
+        "micro", Flow::PhaseRoleDescriptor{Flow::PhaseRole::DispersedGas, "micro"}, cut, std::move(fractions),
+        std::vector<R::EqmomSegmentSpec>{{0., cut, R::EqmomKernelKind::Beta, 1, 4, 0},
+            {cut, std::numeric_limits<double>::infinity(), R::EqmomKernelKind::ShiftedGamma, 1, 4, 1}});
+    const auto combined_events = [](double liquid_volume)
+    {
+        R::EqmomEventBatch batch;
+        // Equal daughters and a film area proportional to mass preserve the 2:1 mass ratio.
+        batch.coalescence.kernel = [](double first, double second)
+        { return first < cut && second < cut ? merger_rate : 0.; };
+        batch.coalescence.support_bound = merger_rate;
+        batch.breakup = R::EqmomBreakupLaw{[](double, std::uint32_t regime) { return regime == 1 ? split_rate : 0.; },
+            {0., split_rate}, {}, {{.5, 1.}}};
+        batch.film = R::EqmomImplicitFilm{M::gas_one, liquid_volume, [](const R::EqmomSecondaryPoint& donor, auto)
+            { return R::EqmomFilmValues{film_coefficient, donor.physical_mass_kg / molar_mass, equilibrium}; }};
+        return batch;
+    };
+    bool seed_population = true;
+    model->events = [&](const R::ReactionContext& context, double, double, double)
+    {
+        if (!seed_population)
+            return combined_events(context.environment.liquidVolume);
+        R::EqmomEventBatch batch;
+        batch.birth_atoms.push_back(
+            {number_density * context.environment.bulkVolume / dt, small_mass, R::EqmomPhaseExchange::Dissolved});
+        batch.birth_atoms.push_back({.25 * number_density * context.environment.bulkVolume / dt, 2. * small_mass,
+            R::EqmomPhaseExchange::Dissolved});
+        return batch;
+    };
+    model->slip_speed = [](double, double, double) { return 0.; };
+    options.eqmom = model;
+
+    auto configured = TypedSpeciesSurface::make_with_settings(options, 60);
+    auto& coupling = *configured.coupling;
+    auto& gas = *coupling.find_reacting_gas_model();
+    const auto& comm = *configured.mesh->owned_cell_map()->getComm();
+    const auto& schema = *model->schema;
+    if (const char* ranks = std::getenv("SIMPLEFLUID_BOUSS_EQMOM_RANKS"))
+        EXPECT_EQ(comm.getSize(), std::stoi(ranks));
+    const int local_empty = configured.mesh->num_owned_cells() == 0;
+    int empty_owners = 0;
+    Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, 1, &local_empty, &empty_owners);
+    EXPECT_EQ(empty_owners, std::max(0, comm.getSize() - 2));
+    testing::Test::RecordProperty("actual_mpi_ranks", comm.getSize());
+    testing::Test::RecordProperty("empty_owners", empty_owners);
+    ASSERT_NO_THROW(coupling.step());
+    seed_population = false;
+
+    auto checkpoint = coupling.create_coupling_checkpoint();
+    const auto before_geometry = capture_geometry(*configured.mesh);
+    const auto before_primary = capture_primary(*configured.solver);
+    const auto before_history = coupling.free_surface_history().size();
+    const auto before_receipt = gas.species_event_receipt();
+    const M::SavedReactingState<TypedSpeciesSurface::Model> before(gas);
+    const std::vector before_shapes(gas.eqmom_shapes().begin(), gas.eqmom_shapes().end());
+    const auto expect_rollback = [&]
+    {
+        before.expect_restored(gas);
+        EXPECT_TRUE(std::ranges::equal(gas.eqmom_shapes(), before_shapes));
+        EXPECT_DOUBLE_EQ(configured.solver->time(), dt);
+        EXPECT_EQ(coupling.free_surface_history().size(), before_history);
+        expect_geometry_restored(*configured.mesh, before_geometry);
+        expect_primary_restored(*configured.solver, before_primary);
+    };
+
+    double local_initial_moles = 0., local_initial_dispersed = 0., local_film = 0., local_mergers = 0.,
+           local_splits = 0.;
+    int local_reference_failure = 0;
+    std::vector<double> reference_counts;
+    for (std::size_t c = 0; c < configured.mesh->num_owned_cells(); ++c)
+    {
+        const auto cell = static_cast<LO>(c);
+        const double volume = configured.mesh->cell_volume(cell);
+        const double count = gas.population_number_field("micro").value(cell) * volume;
+        const auto species = gas.cell_species_state(cell);
+        const double dissolved = species.amount(schema.catalog(), M::gas_one, Phase::Dissolved);
+        const double dispersed = species.amount(schema.catalog(), M::gas_one, Phase::Dispersed, "micro");
+        local_initial_moles += dissolved + dispersed;
+        local_initial_dispersed += dispersed;
+
+        auto batch = combined_events(volume);
+        batch.family_fingerprint = schema.fingerprint();
+        batch.start_time_s = dt;
+        batch.duration_s = dt;
+        batch.bulk_volume_m3 = volume;
+        const auto reference = R::advance_eqmom_population_substepped(schema, species, {count, before_shapes[c]}, batch,
+            {.relative_tolerance = options.population_substep_relative_tolerance, .absolute_moment_tolerance = 0.});
+        if (!reference.accepted())
+        {
+            ADD_FAILURE() << reference.diagnostic;
+            local_reference_failure = 1;
+            continue;
+        }
+        double mergers = 0., splits = 0.;
+        for (const auto& record : reference.replay)
+        {
+            mergers += record->coalescence_count;
+            splits += record->breakup_count;
+        }
+        EXPECT_GT(mergers, 0.);
+        EXPECT_GT(splits, 0.);
+        EXPECT_NEAR(reference.endpoint->population.number, count + splits - mergers, 2e-12 * count);
+        const double transfer =
+            reference.endpoint->species.amount(schema.catalog(), M::gas_one, Phase::Dispersed, "micro") - dispersed;
+        // The whole family's mass is invariant under mergers and splits.
+        // With area proportional to mass, the first-order film uptake is scalar.
+        const double first_order = dt * film_coefficient * dispersed * (dissolved / volume - equilibrium);
+        EXPECT_NEAR(transfer, first_order, .01 * first_order);
+        local_film += transfer;
+        local_mergers += mergers;
+        local_splits += splits;
+        reference_counts.push_back(reference.endpoint->population.number);
+    }
+    int reference_failure = 0;
+    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &local_reference_failure, &reference_failure);
+    ASSERT_EQ(reference_failure, 0);
+    const std::array local_reference{
+        local_initial_moles, local_initial_dispersed, local_film, local_mergers, local_splits};
+    std::array<double, 5> reference{};
+    Teuchos::reduceAll(
+        comm, Teuchos::REDUCE_SUM, static_cast<int>(reference.size()), local_reference.data(), reference.data());
+    const auto [initial_moles, initial_dispersed, expected_film, mergers, splits] = reference;
+    EXPECT_GT(mergers, splits);
+    EXPECT_GT(splits, 0.);
+
+    int correctors = 0;
+    coupling.set_ale_convergence_observer(
+        [&](const auto&)
+        {
+            if (++correctors == 2 && comm.getRank() == 0)
+                throw std::runtime_error("manufactured combined EQMOM corrector rejection");
+        });
+    EXPECT_THROW(coupling.step(), std::runtime_error);
+    EXPECT_EQ(correctors, 2);
+    expect_rollback();
+    coupling.set_ale_convergence_observer({});
+    ASSERT_NO_THROW(coupling.step());
+
+    double local_final_moles = 0., local_final_dispersed = 0., local_capillary_volume = 0.;
+    for (std::size_t c = 0; c < configured.mesh->num_owned_cells(); ++c)
+    {
+        const auto cell = static_cast<LO>(c);
+        const double count = gas.population_number_field("micro").value(cell) * configured.mesh->cell_volume(cell);
+        const auto state = gas.cell_species_state(cell);
+        const double dispersed = state.amount(schema.catalog(), M::gas_one, Phase::Dispersed, "micro");
+        local_final_moles += state.amount(schema.catalog(), M::gas_one, Phase::Dissolved) + dispersed;
+        local_final_dispersed += dispersed;
+        EXPECT_NEAR(count, reference_counts[c], 2e-6 * reference_counts[c]);
+        EXPECT_NEAR(gas.thermal_source().value(cell), heat, 2e-12 * heat);
+        const double temperature = configured.solver->temperature().value(cell);
+        EXPECT_GT(temperature, before_primary.temperature[c]);
+        const auto moments =
+            R::eqmom_unpack_moments(schema, count, state.dispersedPopulations.front().amounts, gas.eqmom_shapes()[c]);
+        const auto rule = R::build_eqmom_quadrature(schema, moments, R::invert_eqmom_moments(schema, moments));
+        constexpr double sphere = 4. * std::numbers::pi / 3.;
+        for (const auto& point : rule.points)
+        {
+            const double nRT = point.physical_mass_kg / molar_mass * M::gas_constant * temperature;
+            double lower = 0., upper = std::cbrt(nRT / (sphere * pressure));
+            for (int iteration = 0; iteration < 60; ++iteration)
+            {
+                const double radius = std::midpoint(lower, upper);
+                if (sphere * radius * radius * (pressure * radius + 2. * sigma) < nRT)
+                    lower = radius;
+                else
+                    upper = radius;
+            }
+            const double radius = std::midpoint(lower, upper);
+            local_capillary_volume += point.weight * sphere * radius * radius * radius;
+        }
+    }
+    const std::array local_final{local_final_moles, local_final_dispersed, local_capillary_volume};
+    std::array<double, 3> final{};
+    Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, static_cast<int>(final.size()), local_final.data(), final.data());
+    const auto [final_moles, final_dispersed, capillary_volume] = final;
+    EXPECT_NEAR(final_moles, initial_moles, 2e-11 * initial_moles);
+    EXPECT_NEAR(gas.global_submerged_bubble_volume(), capillary_volume, 2e-9 * capillary_volume);
+    std::array<double, 2> film{};
+    for (const auto& event : gas.species_step_events())
+        if (event.species == M::gas_one)
+        {
+            if (event.phase == Phase::Dissolved)
+                film[0] = event.interphase_outflow;
+            if (event.phase == Phase::Dispersed && event.population == "micro")
+                film[1] = event.interphase_inflow;
+        }
+    EXPECT_GT(film[0], 0.);
+    EXPECT_DOUBLE_EQ(film[0], film[1]);
+    // The standalone source uses the accepted bulk volume. The coupled
+    // source balances its film against the liquid volume of each ALE trial.
+    EXPECT_NEAR(film[0], expected_film, 1e-4 * expected_film);
+    EXPECT_NEAR(final_dispersed - initial_dispersed, film[0], 2e-9 * film[0]);
+    EXPECT_TRUE(gas.physical_escape_events().empty());
+    EXPECT_EQ(gas.species_event_receipt().revision, before_receipt.revision + 1);
+    EXPECT_EQ(coupling.free_surface_history().size(), before_history + 1);
+
+    const auto accepted_primary = capture_primary(*configured.solver);
+    const auto accepted_events = gas.species_step_events();
+    const auto accepted_histories = gas.species_histories();
+    const std::vector accepted_shapes(gas.eqmom_shapes().begin(), gas.eqmom_shapes().end());
+    const auto accepted_level = top_elevation(*configured.mesh);
+    coupling.restore_coupling_checkpoint(checkpoint);
+    expect_rollback();
+    ASSERT_NO_THROW(coupling.step());
+    expect_primary_restored(*configured.solver, accepted_primary);
+    EXPECT_TRUE(std::ranges::equal(gas.eqmom_shapes(), accepted_shapes));
+    EXPECT_EQ(gas.species_step_events(), accepted_events);
+    EXPECT_EQ(gas.species_histories(), accepted_histories);
+    EXPECT_DOUBLE_EQ(top_elevation(*configured.mesh), accepted_level);
+    EXPECT_EQ(gas.species_event_receipt().revision, before_receipt.revision + 1);
+    EXPECT_EQ(coupling.free_surface_history().size(), before_history + 1);
+    coupling.accept_coupling_checkpoint(checkpoint);
+}
+
 TEST(BoussinesqSpeciesPlanarALETest, EqmomSubatomicGateAndRemoteOwner)
 {
     namespace M = TypedSpeciesSurface::M;

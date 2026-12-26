@@ -173,6 +173,105 @@ An accepted candidate supplies a compact state and its reconciled expanded block
 
 ### Source, Thermodynamic, and Archive Boundaries
 
+#### Simultaneous film and binary events
+
+An `EqmomEventBatch` selects Strang splitting exactly when it supplies
+`film` and either an active coalescence kernel or a breakup law. All other
+batches use the single frozen update, including backward Euler for film
+alone. Film excludes prescribed growth and independent disappearance.
+Those laws would assign a second resize or material withdrawal to the
+same donor. Complete film dissolution uses the lower outlet.
+
+For one physical interval starting at $t$ with duration $h$, the source
+integrator applies the following operators in order.
+
+| Replay stage | Start | Exposure | Donors and exchanges |
+| --- | --- | --- | --- |
+| `FirstCollision` | $t$ | $h/2$ | Coalescence and breakup on the incoming population |
+| `FilmAndBirths` | $t$ | $h$ | One shared implicit dissolved balance, film outlets and births on the first endpoint |
+| `LastCollision` | $t+h/2$ | $h/2$ | Coalescence and breakup on the film endpoint, including newborns |
+
+Skip a collision stage with zero incoming count. Each occupied stage
+reserves both parent counts for a merger and one for a binary split.
+Its number change is breakups minus mergers. It carries the dispersed
+species stock through unchanged and has zero material exchange. A product
+outside the family rejects with `SupportViolation`, even with a declared
+film outlet. At an overlap, each daughter and merger product uses the
+ordinary Hermite product rule and `ProductDestination` receipts. The
+`minimum_overlap_transfer_mass_kg` floor governs interior film displacement
+only. It never suppresses a product or a donor exit.
+
+A symmetric arrangement of first-order updates still has first-order
+time error. Each collision exposure of length $s$ therefore uses SSPRK(2,2).
+For the frozen constructive Euler map $E_s$, first certify and refit
+$Y=E_s(X)$. Form the positive endpoint $(X+E_s(Y))/2$ and book half of
+each evaluation's gross allocations and signed changes. Both evaluations
+must satisfy the donor bounds. The predictor is private and must be
+representable before the second evaluation. For continuous collision donors, the
+kernel-adapted rule compares full-support Gaussian orders four and six
+before subdivision. The raw, physical mass, routed signature and both
+pair marginal checks still apply.
+
+The film stage predicts the mass for coefficient evaluation with a half
+explicit characteristic from the post-collision stock. If that prediction
+leaves the donor support, use the donor law at its original mass to avoid
+sampling a foreign regime. With liquid volume $V$, initial and final
+dissolved moles $D_0,D_1$, and molar mass $W$, an unexhausted bubble gains
+
+$$
+\Delta m_i=h W (k_L A)_{i,\mathrm{pred}}
+  \left(\frac{D_0+D_1}{2V}-C^*_{i,\mathrm{pred}}\right).
+$$
+
+The original mass owns the displacement, outlet and transfer receipts.
+The one scalar solve retains the full exhausted inventory and tests
+conditional birth duty at the **final** dissolved threshold. Unconditional
+births retain their separate donor reservation. Neither kind of newborn
+receives film exposure until the next physical substep. The midpoint can
+overdraw a stiff stock, in which case the trial rejects for subdivision.
+Only the original predecessor closure can be shared by full and first-half
+trials. A changed collision endpoint supplies a fresh inversion and rule.
+The centered callback depends on duration and stock, so it bypasses
+`FrozenMassFilmLaw` coefficient reuse and its enclosure.
+
+The smooth second-order test uses an affine mass-dependent conductance,
+constant coalescence and equal binary breakup. These laws close through
+the second physical moment, and a separate unsplit RK4 calculation supplies
+the reference. This order applies where the subflows are smooth and the
+closure reproduces their moment evolution. Nonlinear refitting, externally
+refreshed laws, end-of-step birth insertion, changes of support, active-set
+switches and shape reduction can limit the observed order.
+
+A collision acts on the certified aggregate of the window base and all
+newborn cohorts. Its refit replaces the cohort history. Births in a split
+interval enter the film endpoint once and participate in the final refit.
+No pre-collision atom or band survives alongside that refit. Full and
+half-step histories remain distinct, including when refreshed laws switch
+between film-only and combined intervals.
+
+[Step doubling](qbmm_transport_and_coupling.md#eqmom-source-step-doubling)
+compares the complete composition with two chronological compositions.
+Existing moment, directional traffic and donor gates apply. Any recoverable
+stage failure or comparison miss subdivides the entire interval. Invalid
+laws, unsupported products and missing outlet bindings reject directly.
+Only the two accepted half-steps publish. A retained leaf describes two
+physical half-steps regardless of the number of operator records.
+
+Records in one composition share step and substep IDs. The stage tag
+orders their overlapping exposures. Successor moments become the exact
+predecessor of the next record. Thermal replay recovers an equilibrium
+anchor at every stage, including material-neutral shape changes, at zero
+tension or with the mechanical gas energy basis. Join diagnostics count
+the physical duration once. Native material terms align one-for-one with
+thermal records. Compact Boussinesq receipts count every stage and reduction
+and carry the middle stage's paired material and lower exits. Panel
+statistics continue to measure actual integration work, including trials.
+A failed composition publishes no endpoint, material, schedule or replay.
+All stage metadata is transient. The v14 archive and schema fingerprint
+are unchanged. C++ consumers must rebuild for the additional replay field.
+
+#### Sectional routing and film windows
+
 Characteristics trace growth in kg and map cut preimages and final masses into receiving bases; affine projection applies to affine physical-to-physical routes and cubic dilations while nonlinear routes refine mapped output; coalescence and breakup split cut domains and certify destination moments and donor marginals. Accepted source records retain bidirectional cut crossings, and thermal replay reconstructs signed local moments before accepting chronological successors.
 
 For an overlapping family, `EqmomImplicitFilm` solves one dissolved balance with the per-kernel source panels of every occupied segment. It partitions panels at original support edges, bracketed preimages of reachable edges and outlets, and bracketed drive reversals. Continuous source rules check predecessor moments and convergence of the routed moments and gross transfers. A growth or shrink step can pass wholly through multiple joins. A final mass within the last encountered band uses that join's cubic Hermite survival ratio. The smaller branch is evaluated directly, and the exact binary64 remainder is emitted as positive packets. Each final segment accumulates its ordinary native moments at the common post-step kg. Stationary packets retain their labels, including at a closed minimum. Shrinkage to the family minimum goes directly to dissolved stock.

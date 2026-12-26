@@ -455,8 +455,8 @@ struct LeafWitness
         // can be evaluated again without invoking an opaque callback.
         EqmomPopulationAdvance replay;
         const auto* source = &result;
-        if (result.accepted() && result.replay.empty() && batch.film &&
-            batch.film->values.target<eqmom_source_detail::FrozenMassFilmLaw>())
+        if (result.accepted() && result.replay.empty() && batch.film && !batch.breakup &&
+            !has_coalescence(batch.coalescence) && batch.film->values.target<eqmom_source_detail::FrozenMassFilmLaw>())
         {
             WindowMeasure scratch;
             CohortCache cache;
@@ -487,7 +487,7 @@ struct LeafWitness
             out << ",detail=unavailable}";
             return;
         }
-        const auto& record = *source->replay.front();
+        const auto& record = *source->replay[source->replay.front()->stage == EqmomReplayStage::FirstCollision ? 1 : 0];
         Sum births, debit, lower, lower_kg, upper, upper_kg;
         for (const auto& allocation : record.allocations)
         {
@@ -588,8 +588,9 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
         // A recovered shape is admissible only on the certified path.
         // Discard all provisional state and let the owner retry collectively.
         if (provisional && advance.accepted() &&
-            (storage.compact ? storage.compact->reduced
-                             : !advance.replay.empty() && advance.replay.front()->beta_reduction))
+            (storage.compact ? storage.compact->reduced || storage.compact->reduced_collisions
+                             : std::ranges::any_of(
+                                   advance.replay, [](const auto& step) { return step->beta_reduction.has_value(); })))
             return rejected(IntegrationFailure, "EQMOM provisional replay requires certified Beta reduction.");
         return advance;
     };
@@ -660,7 +661,7 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
         if (!retain_partition)
         {
             CompactStepReceipts first_compact;
-            NativeMaterialStep first_material;
+            const auto material_start = accepted_material.size();
             ClosureProof successor;
             auto first = run(stocks, state, left,
                 {.replay = !receipts,
@@ -668,7 +669,7 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
                     .shared = &shared,
                     .successor = &successor,
                     .film_reuse = film_reuse ? &*film_reuse : nullptr,
-                    .material = material ? &first_material : nullptr,
+                    .material = material ? &accepted_material : nullptr,
                     .measure = path(start, midpoint)});
             film_reuse.reset();
             shared.reset();
@@ -735,12 +736,11 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
             if (first.accepted())
             {
                 CompactStepReceipts second_compact;
-                NativeMaterialStep second_material;
                 second = run(first.endpoint->species, first.endpoint->population, right,
                     {.replay = !receipts,
                         .compact = receipts ? &second_compact : nullptr,
                         .borrowed = {&successor, &first.endpoint->moments, &first.endpoint->quadrature},
-                        .material = material ? &second_material : nullptr,
+                        .material = material ? &accepted_material : nullptr,
                         .measure = path(midpoint, finish)});
                 if constexpr (watching)
                     observe(&second);
@@ -758,11 +758,6 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
                         {
                             first_compact.append_to(accepted_receipts, lower_exits);
                             second_compact.append_to(accepted_receipts, lower_exits);
-                        }
-                        if (material)
-                        {
-                            accepted_material.push_back(std::move(first_material));
-                            accepted_material.push_back(std::move(second_material));
                         }
                         return join(schema, std::move(first), std::move(second));
                     }
@@ -812,6 +807,8 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
                     trace->ratio = 0.;
                 }
             }
+            if (material)
+                accepted_material.resize(material_start);
             ++refinements;
         }
         full = {};

@@ -404,6 +404,7 @@ private:
     const double duration_per_volume = work.batch.duration_s / law.liquid_volume_m3;
     FilmCoefficientReuse* coefficient_reuse;
     BirthBudget* budget;
+    const bool midpoint = work.record.stage == EqmomReplayStage::FilmAndBirths;
     bool incremental;
     double available, molar_mass, lower, limit;
     std::size_t species;
@@ -570,13 +571,14 @@ private:
     double driving_force(const FilmProbe& p, double dissolved) const
     {
         if (!incremental)
-            return std::fma(-law.liquid_volume_m3, p.equilibrium, dissolved);
+            return std::fma(
+                -law.liquid_volume_m3, p.equilibrium, midpoint ? std::midpoint(available, dissolved) : dissolved);
         if (p.alpha == 0)
             return 0.;
-        if (budget && dissolved == budget->threshold_increment)
+        if (!midpoint && budget && dissolved == budget->threshold_increment)
             return law.liquid_volume_m3 * (*work.batch.birth_equilibrium_mol_per_m3 - p.equilibrium);
         Sum drive = p.initial_drive;
-        drive += dissolved;
+        drive += midpoint ? .5 * dissolved : dissolved;
         return drive.value();
     }
 
@@ -879,7 +881,7 @@ private:
         const auto specs = schema.segments();
         const auto& spec = specs[r];
         if (!spec.cubic_beta1() || c.probe_index >= base_components ||
-            !(c.positive_rules.support_lo < lo && lo < hi && hi < c.positive_rules.support_hi) ||
+            !(c.positive_rules.support_lo < lo && lo < hi && hi < c.positive_rules.support_hi) || midpoint ||
             std::fegetround() != FE_TONEAREST || (budget && dissolved == budget->threshold_increment))
             return {};
         const auto coord = work.overlap->coordinate(r);
@@ -1480,7 +1482,7 @@ private:
             }
             material.add(point.weight, point.physical_mass_kg, exhausted ? 0. : mass, lower, work.overlap.has_value());
             if (mass >= lower && !(work.overlap && mass == lower && mass < point.physical_mass_kg))
-                slope += point.weight * p.alpha;
+                slope += point.weight * (midpoint ? .5 * p.alpha : p.alpha);
             return mass;
         };
         std::size_t atom_index = 0;
