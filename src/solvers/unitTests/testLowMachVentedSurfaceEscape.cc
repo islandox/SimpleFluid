@@ -2548,7 +2548,15 @@ struct NucleatingColumn
     std::unique_ptr<Coupler> controller;
     std::vector<double> onset_pressures;
 
-    explicit NucleatingColumn(HeightCoupling coupling, double rate = maximum_birth_rate, bool grow = false)
+    enum class Activation
+    {
+        Standard,
+        NearThreshold,
+        Alternating
+    };
+    static constexpr double close_pressure = pressure - 171., close_width = 5.;
+    explicit NucleatingColumn(HeightCoupling coupling, double rate = maximum_birth_rate, bool grow = false,
+        Activation law = Activation::Standard)
     {
         const auto fingerprint = catalog->fingerprint();
         const auto liquid = make_linear_compressible_mixture_liquid(catalog, thermo_domain,
@@ -2633,38 +2641,41 @@ struct NucleatingColumn
                     return PartialMolarEnthalpyPoint{std::vector(2, molar_mass * point.enthalpy),
                         std::vector(2, molar_mass * cp), std::vector(2, molar_mass * dh_dp)};
                 }});
-        reacting.eqmom_population = std::make_shared<const MixtureEqmomProvider>(
-            MixtureEqmomProvider{{grow ? "nucleation followed by pressure-sensitive growth"
-                                       : "pressure threshold for dissolved gas nucleation",
-                                     static_cast<std::uint64_t>(rate), fingerprint},
-                [this, rate, grow](const MixtureEqmomContext& context)
-                {
-                    EqmomEventBatch events;
-                    // Pressure signals travel from the cooled base to the nucleating layer.
-                    const double z = mesh->cell_centroid(static_cast<LO>(context.owned_cell)).z;
-                    if (!(z > .04 && z < .06))
-                        return events;
-                    const double p = context.phases[solution].absolute_pressure;
-                    if (context.accepted_time >= interval)
-                        onset_pressures.push_back(p);
-                    if (grow && context.accepted_time >= 2. * interval)
-                    {
-                        // Existing bubbles approach the upper support mass without
-                        // changing count. The growth rate falls with pressure.
-                        const double k = 1000. * std::exp(-.015 * (p - pressure));
-                        events.growth = EqmomGrowthLaw{.affine = {{0, nucleus_mass, .5 * k * nucleus_mass, -k}}};
-                        return events;
-                    }
-                    if (p < birth_pressure)
-                    {
-                        const double activation = -std::expm1((p - birth_pressure) / birth_width);
-                        events.birth_kernels.push_back(
-                            make_eqmom_beta_birth_for_mean_mass(context.family, rate * activation, nucleus_mass,
-                                {EqmomBetaBirthWidthBasis::AbsoluteLocal, .5}, EqmomPhaseExchange::Dissolved));
-                    }
+        reacting.eqmom_population = std::make_shared<const MixtureEqmomProvider>(MixtureEqmomProvider{
+            {grow ? "nucleation followed by pressure-sensitive growth"
+                  : "pressure threshold for dissolved gas nucleation",
+                static_cast<std::uint64_t>(rate) + 100000 * static_cast<std::uint64_t>(law), fingerprint},
+            [this, rate, grow, law](const MixtureEqmomContext& context)
+            {
+                EqmomEventBatch events;
+                // Pressure signals travel from the cooled base to the nucleating layer.
+                const double z = mesh->cell_centroid(static_cast<LO>(context.owned_cell)).z;
+                if (!(z > .04 && z < .06))
                     return events;
-                },
-                enthalpy});
+                const double p = context.phases[solution].absolute_pressure;
+                if (context.accepted_time >= interval)
+                    onset_pressures.push_back(p);
+                if (grow && context.accepted_time >= 2. * interval)
+                {
+                    // Existing bubbles approach the upper support mass without
+                    // changing count. The growth rate falls with pressure.
+                    const double k = 1000. * std::exp(-.015 * (p - pressure));
+                    events.growth = EqmomGrowthLaw{.affine = {{0, nucleus_mass, .5 * k * nucleus_mass, -k}}};
+                    return events;
+                }
+                const double threshold = law == Activation::Standard ? birth_pressure : close_pressure;
+                const double width = law == Activation::Standard ? birth_width : close_width;
+                if (p < threshold)
+                {
+                    const double activation = -std::expm1((p - threshold) / width);
+                    const double factor = law == Activation::Alternating && context.stage.corrector % 2 ? 1.000001 : 1.;
+                    events.birth_kernels.push_back(
+                        make_eqmom_beta_birth_for_mean_mass(context.family, factor * rate * activation, nucleus_mass,
+                            {EqmomBetaBirthWidthBasis::AbsoluteLocal, .5}, EqmomPhaseExchange::Dissolved));
+                }
+                return events;
+            },
+            enthalpy});
         controller = std::make_unique<Coupler>(flow, std::move(reacting));
     }
 
@@ -2754,6 +2765,51 @@ TEST_F(LowMachVentedSurfaceEscape, CoupledPicardNucleationClosesAfterActivationA
         EXPECT_TRUE(vented_detail::satisfies_flow_gates(column.flow->options(), diagnostics.flow));
         EXPECT_LE(diagnostics.flow.maximum_event_residual, 1.);
         EXPECT_LE(diagnostics.flow.maximum_source_residual, 1.);
+    }
+}
+
+TEST_F(LowMachVentedSurfaceEscape, CoupledPicardNearThresholdBirthResolvesTheCarrierAndRechecksSources)
+{
+    using Column = NucleatingColumn;
+    for (const auto law : {Column::Activation::NearThreshold, Column::Activation::Alternating})
+    {
+        Column column(HeightCoupling::CoupledPicard, Column::maximum_birth_rate, false, law);
+        column.controller->advance(Column::interval);
+        const auto saved = column.controller->serialize_coupled_restart();
+        const auto before = column.inventory(column.flow->state());
+        if (law == Column::Activation::Alternating)
+        {
+            // Even after the flow settles, a changing provider must still fail.
+            EXPECT_THROW((void) column.controller->preview(Column::interval), Flow::SourceCorrectorExhausted);
+            EXPECT_EQ(column.controller->serialize_coupled_restart(), saved);
+            continue;
+        }
+
+        const auto trial = column.controller->preview(Column::interval);
+        const auto& stats = trial.diagnostics();
+        const auto& flow = stats.flow;
+        check_coupled_height_work(trial, Column::corrector_budget);
+        EXPECT_EQ(column.controller->serialize_coupled_restart(), saved);
+        EXPECT_TRUE(vented_detail::satisfies_flow_gates(column.flow->options(), flow));
+        EXPECT_LE(flow.maximum_source_residual, 1.);
+        EXPECT_LE(flow.maximum_event_residual, 1.);
+        EXPECT_LE(flow.maximum_thermal_residual, 1.);
+        const auto after = column.inventory(trial.state());
+        const auto& pressures = column.onset_pressures;
+        const double births = pressures.empty()
+                                  ? 0.
+                                  : -Column::interval * Column::maximum_birth_rate *
+                                        std::expm1((pressures.back() - Column::close_pressure) / Column::close_width);
+        EXPECT_GT(after.count, 0.);
+        near(after.count, total(*column.mesh, births), after.count);
+        near(after.count, stats.population_births[vapor], after.count);
+        near(after.gas_moles * Column::molar_mass, after.count * Column::nucleus_mass,
+            after.count * Column::nucleus_mass);
+        const double tolerance = column.flow->options().conservation_relative_tolerance;
+        near(after.dissolved_moles + after.gas_moles, before.dissolved_moles, before.dissolved_moles, tolerance);
+        near(after.energy - before.energy, Column::cooling + flow.pressure_work, before.energy, tolerance);
+        column.controller->commit(trial);
+        EXPECT_EQ(column.flow->state().time, 2. * Column::interval);
     }
 }
 

@@ -373,6 +373,49 @@ The controller discards all guesses on return or failure. Nested warm
 starts bind `warm-height-v2` in v14. Nested cold starts preserve the original
 signature. No policy stores guess data in the archive.
 
+### Resolving pressure-sensitive sectional sources on one height
+
+Near the onset of nucleation, the excess dissolved inventory can be a
+small difference of two large quantities. A pressure correction that
+moves only a few rounding units of liquid volume can still perturb that
+difference. Feeding the new pressure **and** the associated carrier
+fluxes back through transport can sustain an oscillation in the gas
+count, material transfer and reference-shifted energy.
+
+On a screened `CoupledPicard` frame, the solver may finish the thermal
+and material iteration at the current pressure and absolute carrier
+flux inputs. The projection must first satisfy both of these bounds
+on all ranks, with binary64 epsilon $\epsilon$, trial cell volume $V$,
+and the same nonnegative volume susceptibility $\chi$ used by the
+pressure equation.
+
+$$
+\max_c \frac{\chi_c |p_c^{\mathrm{projected}}-p_c^{\mathrm{input}}|}{V_c}
+\le 64\epsilon,\qquad
+\max_f \frac{\Delta t\,|\phi_f^{\mathrm{projected}}-\phi_f^{\mathrm{input}}|}
+{\min_{c\text{ adjacent to }f} V_c}\le 64\epsilon .
+$$
+
+This roundoff test controls the next guess only. Both the compatible
+and physical flow checks, the surface volume, level and rate tests,
+transport, shape, thermal, viscous and Fourier checks must already
+pass. The relative thermal change must also lie below
+$\sqrt{\epsilon\tau_T}$. Entry requires a finite signed-source comparison
+and an EQMOM gross winner with relative change at most $\sqrt{\tau_s}$.
+These geometric means restrict entry to small updates. A resolved
+switch from zero to a nonzero event still forces a full update.
+
+Every subsequent evaluation starts transport from the accepted stocks.
+Temperature, velocity, caloric scales and comparison histories advance.
+The source provider, thermal recovery and pressure projection run again
+and consume the normal shared budget. Acceptance requires the unchanged
+signed-source and gross-event comparisons against the preceding actual
+packets, all ordinary gates, and fresh certification of the carrier
+bounds. A failed carrier confirmation requires a full update or restage
+before acceptance, even when only viscous convergence failed. The
+accepted result uses the fresh projection. The fixed inputs never cross
+a geometry change or enter a restart archive.
+
 ### Viscous convergence on a composite
 
 A small change in the projected flux can still alter the last digits of

@@ -155,6 +155,8 @@ double LowMachMixtureSolver::Implementation::LowMachPreview::update_projected_st
     MomentumState& momentum, const std::vector<Vector>& predicted_velocity, const std::vector<double>& previous_flux)
 {
     bool outside = false;
+    const bool screened = vented && vented->coupled && vented->coupled->screening && eqmom_sources;
+    double carrier_change = 0.;
     double flux_change = 0, smallest_volume = std::numeric_limits<double>::infinity();
     collective_detail::collective_local_validation(mesh, "Projected carrier velocity and pressure impulse",
         [&]
@@ -174,6 +176,13 @@ double LowMachMixtureSolver::Implementation::LowMachPreview::update_projected_st
                     // A capillary phase has separate carrier and bubble domains.
                     const double p = trial.thermodynamic_pressure + trial.cells[c].mechanical_pressure;
                     check(std::isfinite(p), "Vented projected absolute pressure is nonfinite.");
+                    if (screened)
+                    {
+                        const double dp = trial.cells[c].mechanical_pressure -
+                                          history.thermodynamic_guess.cells[c].mechanical_pressure;
+                        carrier_change = std::max(
+                            carrier_change, std::abs(dp) * momentum.volume_susceptibility[c] / trial_volume(cell));
+                    }
                     for (size_t a = 0; a < np; ++a)
                     {
                         const auto& phase = trial.cells[c].phases[a];
@@ -190,18 +199,30 @@ double LowMachMixtureSolver::Implementation::LowMachPreview::update_projected_st
                 smallest_volume = std::min(smallest_volume, mesh.cell_volume(cell));
             }
             for (size_t f = 0; f < mesh.num_owned_faces(); ++f)
-                flux_change = std::max(flux_change, std::abs(rates(f, 0) - previous_flux[f]));
+            {
+                const double change = std::abs(rates(f, 0) - previous_flux[f]);
+                flux_change = std::max(flux_change, change);
+                if (screened && change != 0.)
+                {
+                    const LO face = static_cast<LO>(f);
+                    double volume = mesh.cell_volume(mesh.owner_cell(face));
+                    if (!mesh.is_geometry_exterior_face(face))
+                        volume = std::min(volume, mesh.cell_volume(mesh.neighbor_cell(face)));
+                    carrier_change = std::max(carrier_change, change * dt / volume);
+                }
+            }
         });
     // Reduce the two occupancy errors independently. Negating the local
     // minimum lets empty ranks contribute minus infinity to that slot.
-    const std::array local{
-        flux_change, double(outside), -smallest_volume, momentum.occupancy, momentum.compatible_occupancy};
+    const std::array local{flux_change, double(outside), -smallest_volume, momentum.occupancy,
+        momentum.compatible_occupancy, carrier_change};
     std::array<double, local.size()> global{};
     Teuchos::reduceAll(
         *mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, int(local.size()), local.data(), global.data());
-    const auto [change, pressure_rejected, negative_volume, occupancy, compatible] = global;
+    const auto [change, pressure_rejected, negative_volume, occupancy, compatible, volume_change] = global;
     result.maximum_occupancy_error = occupancy;
     momentum.compatible_occupancy = compatible;
+    momentum.carrier_volume_change = volume_change;
     if (pressure_rejected != 0.)
         throw vented_detail::ProjectedPressureOutsideDomain(result);
     flux_change = change * dt / -negative_volume;
@@ -246,7 +267,7 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
             std::max(result.maximum_fourier_gross_comparison_uncertainty_j, prior->fourier_uncertainty);
     }
     const double continuity_limit = d->options.continuity_tolerance * std::max(1.0, projected.continuity_scale);
-    const bool physical_convergence =
+    const bool carrier_convergence =
         (vented ? momentum.compatible_occupancy : result.maximum_occupancy_error) <=
             d->options.volume_relative_tolerance &&
         flux_change <= d->options.volume_relative_tolerance &&
@@ -256,8 +277,9 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
                         d->options.volume_relative_tolerance * vented->ambient_pressure) &&
         result.maximum_thermal_residual <= 1 && result.maximum_conditioned_thermal_residual <= 1 &&
         (!vessel_thermal || vessel_thermal_residual <= 1.0) && (!d->turbulence || turbulent_thermal_residual <= 1.0) &&
-        (!provider || (current.iteration >= 1 && result.maximum_source_residual <= 1 &&
-                          result.maximum_transport_residual <= 1 && result.maximum_shape_source_residual <= 1));
+        (!provider || (current.iteration >= 1 && result.maximum_transport_residual <= 1 &&
+                          result.maximum_shape_source_residual <= 1));
+    const bool physical_convergence = carrier_convergence && (!provider || result.maximum_source_residual <= 1.);
     const double viscous_tolerance =
         std::min(d->options.volume_relative_tolerance, d->options.conservation_relative_tolerance);
     const auto* wall_molecular_mu =
@@ -271,10 +293,10 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
         physical_convergence && result.maximum_event_residual <= 1 && result.maximum_fourier_residual.value_or(0.) <= 1;
     const bool passed_flow_gates = vented && vented_detail::satisfies_flow_gates(d->options, result);
     // A previously incompatible elevation cannot become eligible on a held input alone.
-    const bool needs_full_update =
+    bool needs_full_update =
         history.held_material_guess && !history.held_material_guess->passed_flow_gates && passed_flow_gates;
     history.held_material_guess.reset();
-    const bool converged = material_convergence && viscous_convergence && !needs_full_update;
+    bool converged = material_convergence && viscous_convergence && !needs_full_update;
     if (vented && vented->coupled)
     {
         auto& step = *vented->coupled;
@@ -298,6 +320,31 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
             projected.maximum_compatible_continuity_residual <= continuity_limit &&
             projected.maximum_continuity_residual - projected.maximum_compatible_continuity_residual > continuity_limit;
         const bool unresolved_volume = std::abs(volume.volume_residual_m3) > threshold;
+        // Once both projected volume changes are at binary64 resolution,
+        // feeding them back can toggle a near-equilibrium birth rate. Iterate
+        // the thermal and source equations at the resolved carrier inputs.
+        // The new projection must certify those inputs again before acceptance.
+        constexpr double roundoff = 64. * std::numeric_limits<double>::epsilon();
+        const bool resolved = eqmom_sources && step.screening && carrier_convergence && viscous_convergence &&
+                              passed_flow_gates && !unresolved_volume && !unresolved_rate && !needs_full_update &&
+                              result.maximum_fourier_residual.value_or(0.) <= 1. &&
+                              result.maximum_thermal_residual <= std::sqrt(std::numeric_limits<double>::epsilon() /
+                                                                           d->options.thermal_relative_tolerance) &&
+                              momentum.carrier_volume_change <= roundoff;
+        if (history.fixed_carrier && !resolved)
+        {
+            // A failed confirmation must also bypass the viscous-only repeat.
+            needs_full_update = true;
+            converged = false;
+        }
+        // Only finish small, finite changes of the sectional source in
+        // this block. In particular a resolved on/off switch or a failure
+        // from a different provider stage requires a full update.
+        history.fixed_carrier =
+            resolved && !converged && std::isfinite(result.maximum_source_residual) &&
+            result.maximum_event_residual <= 1. / std::sqrt(source_options->source_relative_tolerance) &&
+            gross_residual_evaluations.back().winner &&
+            gross_residual_evaluations.back().winner->channel_metadata.stage == GrossResidualStage::EqmomPopulation;
         const bool volume_move = unresolved_volume && (std::abs(predicted) > threshold || converged);
         const bool rate_move = unresolved_rate && step.can_move(vented->heights->target, predicted);
         step.stable_response = false;
@@ -447,7 +494,29 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::update_corrector_gues
     if (vessel_thermal)
         vessel_thermal->apply_standalone_guess_updates(
             mesh, d->options, history.thermodynamic_guess, updated_by_fourier);
-    if (relax_coupling)
+    if (history.fixed_carrier)
+    {
+        // Only the private pressure and carrier flux guesses remain fixed.
+        // Velocity, thermal inputs, caloric scales and all receipts advance.
+        collective_detail::collective_local_validation(mesh, "Resolved carrier inputs",
+            [&]
+            {
+                auto& next = history.thermodynamic_guess;
+                for (size_t c = 0; c < nc; ++c)
+                {
+                    auto& cell = next.cells[c];
+                    cell.mechanical_pressure = trial.cells[c].mechanical_pressure;
+                    d->mechanical_pressure.set_owned_value(static_cast<LO>(c), cell.mechanical_pressure);
+                    for (auto& phase : cell.phases)
+                        phase.absolute_pressure = next.thermodynamic_pressure + cell.mechanical_pressure;
+                }
+                for (size_t f = 0; f < previous_flux.size(); ++f)
+                    d->trial_flux.set_owned_value(static_cast<LO>(f), previous_flux[f]);
+            });
+        d->mechanical_pressure.sync_ghosts();
+        d->trial_flux.sync_ghosts();
+    }
+    else if (relax_coupling)
     {
         collective_detail::collective_local_validation(mesh, "Relaxed forced linear corrector inputs",
             [&]

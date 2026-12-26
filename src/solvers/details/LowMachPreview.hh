@@ -120,6 +120,7 @@ private:
         bool rounded_hydrostatic_rest = false;
         bool relax_grouped_fourier_coupling = false;
         bool refine_fourier_transport = false;
+        bool fixed_carrier = false; ///< Recheck rounding-scale carrier corrections on this height.
     } history;
 
     // Data retained across the transport, source and pressure phases of exactly one iteration.
@@ -152,6 +153,7 @@ private:
         std::optional<FaceField> bidirectional;
         std::array<std::unique_ptr<FaceField>, 3> drift_momentum;
         double occupancy = 0., compatible_occupancy = 0.;
+        double carrier_volume_change = 0.; ///< Largest projected storage or face-volume change relative to cell size.
     };
     struct FaceBalance;
     struct MomentumPacketViews;
