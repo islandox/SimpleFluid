@@ -7,6 +7,7 @@
 #include "solvers/LowMachMixtureSolver.hh"
 #include "utils/CompensatedSum.hh"
 
+#include <cstdint>
 #include <optional>
 #include <span>
 
@@ -150,12 +151,31 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomMassCertificate
     const EqmomTransportFieldState& fields, const EqmomFamilyCellState& cell);
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL double eqmom_gas_volume_fraction(double eos_volume, double bulk_volume);
 
+/** Certified owned-cell rows of extensive channels, including the work-volume origin. */
+class SIMPLEFLUID_SOLVERS_LOCAL EqmomBudgetSnapshot
+{
+public:
+    void capture(const EqmomTransportFieldState& fields, std::span<const double> accepted_material_volumes = {});
+    [[nodiscard]] std::size_t num_cells() const noexcept { return d_num_cells; }
+    [[nodiscard]] std::size_t width() const noexcept { return d_width; }
+    [[nodiscard]] std::uint64_t schema_fingerprint() const noexcept { return d_schema_fingerprint; }
+    [[nodiscard]] std::span<const double> cell(std::size_t c) const
+    {
+        return std::span<const double>(d_channels).subspan(c * d_width, d_width);
+    }
+
+private:
+    std::size_t d_num_cells = 0, d_width = 0;
+    std::uint64_t d_schema_fingerprint = 0;
+    std::vector<double> d_channels;
+};
+
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL int checked_eqmom_count(std::size_t size);
 SIMPLEFLUID_SOLVERS_LOCAL void sum_eqmom_budget(
     const Teuchos::Comm<int>& comm, std::span<const double> local, std::span<double> global);
 SIMPLEFLUID_SOLVERS_LOCAL void validate_eqmom_transport(const Mesh& mesh, const Face& carrier,
     const EqmomTransportFieldState& fields, double duration_s, const EqmomPlanarContext* planar = nullptr,
-    bool allow_surface_escape = false);
+    bool allow_surface_escape = false, EqmomBudgetSnapshot* initial_budget = nullptr);
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL std::vector<EqmomPlanarFaceGeometry> capture_eqmom_planar_faces(
     const Mesh& mesh);
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL Mesh::Vec3 eqmom_planar_face_offset(const Mesh& mesh, LO face, LO cell);
@@ -163,6 +183,10 @@ SIMPLEFLUID_SOLVERS_LOCAL void validate_eqmom_transport(const Mesh& mesh, const 
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL double eqmom_family_face_rate(const Face& carrier, LO face,
     const EqmomPlanarContext* planar, const Mesh::Vec3& area, const Vector& owner, const Vector& neighbor,
     double owner_distance, double neighbor_distance);
+
+SIMPLEFLUID_SOLVERS_LOCAL void check_eqmom_budget(const Mesh& mesh, const EqmomBudgetSnapshot& before,
+    const EqmomBudgetSnapshot& after, std::span<const std::vector<double>> escaped,
+    std::span<const detail::CompensatedSum<double>> reduction_changes);
 SIMPLEFLUID_SOLVERS_LOCAL void check_eqmom_closed_budget(const Mesh& mesh, const EqmomTransportFieldState& before,
     const EqmomTransportFieldState& after, std::span<const double> accepted_material_volumes = {});
 /** Escaped packets contain expanded channels followed by the transported material volume.

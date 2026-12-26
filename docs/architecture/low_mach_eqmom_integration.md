@@ -103,6 +103,13 @@ can grow when incoming populations mix. Each donor still carries its
 own active count. Empty ranks participate and the full schema remains
 the upper bound. The directional packet and restart layouts are fixed.
 
+Kinetic transport retains the certified initial channels and work volume
+for the interval budget. Each active stage reads its immutable starting
+rows, then certifies new rows from the compact endpoint after any admitted
+Beta reduction. Stage and interval checks each use their own escape and
+projection receipts. An empty interval still checks the returned work
+volume against the accepted origin. The rows are local to this advance.
+
 ### Conditioning the linear donor remainder
 
 In each realizability-only SSPRK2 stage, a steep outgoing trace can

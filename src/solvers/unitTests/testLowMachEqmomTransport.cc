@@ -668,6 +668,30 @@ TEST(LowMachEqmomTransportTest, KineticHaloGrowsWhenTwoSegmentsMeetAcrossOwners)
         }
 }
 
+TEST(LowMachEqmomTransportTest, BudgetSnapshotsKeepTheAcceptedWorkOriginAndRejectEndpointLoss)
+{
+    Problem problem(cartesian({0., 1., 2.}), {beta(0., 1.), tail(1.)});
+    check_ownership(*problem.mesh, 2, 2);
+    std::vector<double> accepted(problem.fields.cells.size(), .25);
+    for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+    {
+        problem.set(c, problem.blank());
+        problem.fields.cells[c].advected_material_volume_m3 = .125;
+    }
+    EqmomBudgetSnapshot initial, endpoint;
+    initial.capture(problem.fields, accepted);
+    for (auto& cell : problem.fields.cells)
+        cell.advected_material_volume_m3 = .25;
+    endpoint.capture(problem.fields);
+    if (!problem.fields.cells.empty() && problem.mesh->cell_centroid(LO{0}).x < 1.)
+        problem.fields.cells.front().advected_material_volume_m3 = 0.;
+
+    // The accepted rows are independent of subsequent edits, even on empty owners.
+    EXPECT_NO_THROW(check_eqmom_budget(*problem.mesh, initial, endpoint, {}, {}));
+    endpoint.capture(problem.fields);
+    EXPECT_THROW(check_eqmom_budget(*problem.mesh, initial, endpoint, {}, {}), std::invalid_argument);
+}
+
 TEST(LowMachEqmomTransportTest, EmptyKineticIntervalKeepsWorkAndPopulatesEveryReceipt)
 {
     Problem problem(cartesian({0., 1., 2.}), {beta(0., 1.), tail(1.)});

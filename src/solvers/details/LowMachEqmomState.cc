@@ -280,17 +280,26 @@ EqmomExpandedLayout::EqmomExpandedLayout(const EqmomPopulationSchema& schema)
     moment_offsets.push_back(total_moment_width);
 }
 
-std::vector<double> expand_eqmom_cell(const EqmomTransportFieldState& fields, const EqmomFamilyCellState& cell)
+namespace
+{
+void append_expanded_cell(
+    const EqmomTransportFieldState& fields, const EqmomFamilyCellState& cell, std::vector<double>& values)
 {
     validate_binding(fields);
     validate_native(cell);
     const auto expanded = eqmom_unpack_moments(*fields.schema, cell.number, cell.species_moles, cell.shape);
     require(invert_eqmom_moments(*fields.schema, expanded).valid(), "EQMOM native cell moments are unrealizable.");
-    std::vector<double> values;
-    values.reserve(cell.species_moles.size() + expanded.moments.size() + 1);
+    values.reserve(values.size() + cell.species_moles.size() + expanded.moments.size() + 1);
     values.insert(values.end(), cell.species_moles.begin(), cell.species_moles.end());
     values.insert(values.end(), expanded.moments.begin(), expanded.moments.end());
     values.push_back(cell.internal_energy_J);
+}
+} // namespace
+
+std::vector<double> expand_eqmom_cell(const EqmomTransportFieldState& fields, const EqmomFamilyCellState& cell)
+{
+    std::vector<double> values;
+    append_expanded_cell(fields, cell, values);
     return values;
 }
 
@@ -589,7 +598,7 @@ double EqmomStageGeometry::face_distance(LO face, LO cell) const
 }
 
 void validate_eqmom_transport(const Mesh& mesh, const Face& carrier, const EqmomTransportFieldState& fields,
-    double duration_s, const EqmomPlanarContext* planar, bool allow_surface_escape)
+    double duration_s, const EqmomPlanarContext* planar, bool allow_surface_escape, EqmomBudgetSnapshot* initial_budget)
 {
     collective_detail::require_uniform_value(mesh, int(planar != nullptr), "EQMOM planar transport selection");
     int has_work_origin = 0;
@@ -642,8 +651,11 @@ void validate_eqmom_transport(const Mesh& mesh, const Face& carrier, const Eqmom
             {
                 require(std::isfinite(mesh.cell_volume(static_cast<LO>(c))) && mesh.cell_volume(static_cast<LO>(c)) > 0,
                     "Invalid EQMOM bulk cell volume.");
-                (void) expand_eqmom_cell(fields, fields.cells[c]);
+                if (!initial_budget)
+                    (void) expand_eqmom_cell(fields, fields.cells[c]);
             }
+            if (initial_budget)
+                initial_budget->capture(fields, planar ? planar->accepted_material_volumes : std::span<const double>{});
             for (std::size_t f = 0; f < mesh.num_faces(); ++f)
             {
                 const auto face = static_cast<LO>(f);
@@ -680,46 +692,56 @@ void validate_eqmom_transport(const Mesh& mesh, const Face& carrier, const Eqmom
     validate_carrier_halo(mesh, carrier);
 }
 
-void check_eqmom_closed_budget(const Mesh& mesh, const EqmomTransportFieldState& before,
-    const EqmomTransportFieldState& after, std::span<const double> accepted_material_volumes)
+void EqmomBudgetSnapshot::capture(
+    const EqmomTransportFieldState& fields, std::span<const double> accepted_material_volumes)
 {
-    check_eqmom_budget(mesh, before, after, accepted_material_volumes, {});
+    require(
+        fields.schema && (accepted_material_volumes.empty() || accepted_material_volumes.size() == fields.cells.size()),
+        "Invalid EQMOM budget cell or schema layout.");
+    const auto width = EqmomExpandedLayout(*fields.schema).total_channels + 1;
+    require(fields.cells.size() <= d_channels.max_size() / width, "EQMOM budget snapshot exceeds its storage limit.");
+    d_num_cells = d_width = 0;
+    d_channels.clear();
+    d_channels.reserve(fields.cells.size() * width);
+    for (std::size_t c = 0; c < fields.cells.size(); ++c)
+    {
+        const auto& cell = fields.cells[c];
+        append_expanded_cell(fields, cell, d_channels);
+        d_channels.push_back(
+            accepted_material_volumes.empty() ? cell.advected_material_volume_m3 : accepted_material_volumes[c]);
+    }
+    d_num_cells = fields.cells.size();
+    d_width = width;
+    d_schema_fingerprint = fields.schema->fingerprint();
 }
 
-void check_eqmom_budget(const Mesh& mesh, const EqmomTransportFieldState& before, const EqmomTransportFieldState& after,
-    std::span<const double> accepted_material_volumes, std::span<const std::vector<double>> escaped,
-    std::span<const Sum> reduction_changes)
+namespace
 {
-    using Channels = std::vector<std::vector<double>>;
-    Channels first, last;
+template<class Prepare>
+void check_eqmom_budget_impl(const Mesh& mesh, const EqmomBudgetSnapshot& first, const EqmomBudgetSnapshot& last,
+    std::span<const std::vector<double>> escaped, std::span<const Sum> reduction_changes, const Prepare& prepare)
+{
     std::vector<double> local_max, scale, operands, combined;
     collective_detail::collective_local_validation(mesh, "EQMOM physical budget setup",
         [&]
         {
-            require(before.schema && after.schema && before.schema->fingerprint() == after.schema->fingerprint() &&
-                        before.cells.size() == mesh.num_owned_cells() && before.cells.size() == after.cells.size() &&
-                        (accepted_material_volumes.empty() || accepted_material_volumes.size() == before.cells.size()),
+            prepare();
+            const auto width = first.width();
+            require(width > 0 && width == last.width() && first.schema_fingerprint() == last.schema_fingerprint() &&
+                        first.num_cells() == mesh.num_owned_cells() && first.num_cells() == last.num_cells(),
                 "Invalid EQMOM budget cell or schema layout.");
-            const EqmomExpandedLayout layout(*before.schema);
-            const auto width = layout.total_channels + 1;
-            require(reduction_changes.empty() || reduction_changes.size() == layout.total_channels,
+            require(reduction_changes.empty() || reduction_changes.size() == width - 1,
                 "Invalid EQMOM reduction budget layout.");
             (void) checked_eqmom_count(2 * width);
             local_max.assign(width, 0.);
             scale.resize(width);
             operands.resize(2 * width);
             combined.resize(operands.size());
-            for (std::size_t c = 0; c < before.cells.size(); ++c)
+            for (std::size_t c = 0; c < first.num_cells(); ++c)
             {
-                auto old = expand_eqmom_cell(before, before.cells[c]);
-                auto now = expand_eqmom_cell(after, after.cells[c]);
-                old.push_back(accepted_material_volumes.empty() ? before.cells[c].advected_material_volume_m3
-                                                                : accepted_material_volumes[c]);
-                now.push_back(after.cells[c].advected_material_volume_m3);
+                const auto old = first.cell(c), now = last.cell(c);
                 for (std::size_t k = 0; k < width; ++k)
                     local_max[k] = std::max({local_max[k], std::abs(old[k]), std::abs(now[k])});
-                first.push_back(std::move(old));
-                last.push_back(std::move(now));
             }
             for (const auto& packet : escaped)
             {
@@ -745,9 +767,9 @@ void check_eqmom_budget(const Mesh& mesh, const EqmomTransportFieldState& before
         if (!(scale[k] > 0))
             continue;
         Sum residual, gross;
-        for (std::size_t c = 0; c < first.size(); ++c)
+        for (std::size_t c = 0; c < first.num_cells(); ++c)
         {
-            const double a = first[c][k] / scale[k], b = last[c][k] / scale[k];
+            const double a = first.cell(c)[k] / scale[k], b = last.cell(c)[k] / scale[k];
             residual += b;
             residual += -a;
             gross += std::abs(a);
@@ -771,6 +793,35 @@ void check_eqmom_budget(const Mesh& mesh, const EqmomTransportFieldState& before
         require(std::isfinite(combined[k]) && std::isfinite(combined[k + width]) &&
                     std::abs(combined[k]) <= tolerance * combined[k + width],
             "EQMOM transport failed an extensive species, segment moment, energy or work-volume budget.");
+}
+} // namespace
+
+void check_eqmom_budget(const Mesh& mesh, const EqmomBudgetSnapshot& before, const EqmomBudgetSnapshot& after,
+    std::span<const std::vector<double>> escaped, std::span<const Sum> reduction_changes)
+{
+    check_eqmom_budget_impl(mesh, before, after, escaped, reduction_changes, [] {});
+}
+
+void check_eqmom_closed_budget(const Mesh& mesh, const EqmomTransportFieldState& before,
+    const EqmomTransportFieldState& after, std::span<const double> accepted_material_volumes)
+{
+    check_eqmom_budget(mesh, before, after, accepted_material_volumes, {});
+}
+
+void check_eqmom_budget(const Mesh& mesh, const EqmomTransportFieldState& before, const EqmomTransportFieldState& after,
+    std::span<const double> accepted_material_volumes, std::span<const std::vector<double>> escaped,
+    std::span<const Sum> reduction_changes)
+{
+    EqmomBudgetSnapshot first, last;
+    check_eqmom_budget_impl(mesh, first, last, escaped, reduction_changes,
+        [&]
+        {
+            require(before.schema && after.schema && before.schema->fingerprint() == after.schema->fingerprint() &&
+                        before.cells.size() == mesh.num_owned_cells() && before.cells.size() == after.cells.size(),
+                "Invalid EQMOM budget cell or schema layout.");
+            first.capture(before, accepted_material_volumes);
+            last.capture(after);
+        });
 }
 
 double select_eqmom_substep(double remaining, double limit)
