@@ -391,6 +391,119 @@ TEST(EqmomOverlapTest, RefinedFilmPreservesTheSingularJoinWithoutBirths)
     check_singular_join(false);
 }
 
+TEST(EqmomOverlapTest, RefinedSecondaryCollisionsRetainOnlyTheCommonNewbornSurvivors)
+{
+    namespace Events = eqmom_event_detail;
+    const auto schema = eqmom_test::native_overlap_schema();
+    eqmom_test::NativeOverlapInput input(schema);
+    input.pack(1.);
+    auto events = batch(schema);
+    events.duration_s = .5;
+    events.bulk_volume_m3 = 1.;
+    events.lower_outlet = EqmomPhaseExchange::Dissolved;
+    events.birth_equilibrium_mol_per_m3 = .5;
+    const double target = schema.segments().front().upper_mass_kg / 8.;
+    events.birth_kernels.push_back(make_eqmom_beta_birth_for_mean_mass(schema, 8., target,
+        {EqmomBetaBirthWidthBasis::FractionOfNearestEndpointDistance, .01}, EqmomPhaseExchange::Dissolved));
+    events.film = EqmomImplicitFilm{7, 1.,
+        eqmom_source_detail::FrozenMassFilmLaw(
+            +[](double, std::uint32_t, double k) { return EqmomFilmValues{k, 1., 1.}; }, 0.)};
+    events.collision_measure = EqmomCollisionMeasure::Secondary;
+    events.coalescence.constant = .25;
+    Events::WindowMeasure initial, end;
+    Events::CohortCache cache;
+    const auto result = Events::advance_trial(schema, input.species, input.population, events, {}, nullptr, false,
+        {.measure = {&initial, &end, &cache, true, true}});
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    ASSERT_EQ(result.replay.size(), 2u);
+    // Vacuum gives four births and just the final collision. During 1/4 s
+    // the Euler predictor merges 1/2 pair. The second exposure therefore
+    // sees 3.5 donors. Each merger removes two and returns one to the base.
+    constexpr double loss1 = 4. / 16., loss2 = 3.5 / 16.;
+    constexpr double merged = (4. * loss1 + 3.5 * loss2) / 4.;
+    constexpr double survivors = 2. * (1. + (1. - loss1) * (1. - loss2));
+    constexpr double products = (.5 * (1. - loss2) + 3.5 * loss2 / 2.) / 2.;
+    constexpr double tol = 64. * std::numeric_limits<double>::epsilon();
+    double cohorts = 0., base = 0.;
+    for (const auto& atom : end.atoms)
+        cohorts += atom.weight;
+    for (std::size_t r = 0; r < schema.segments().size(); ++r)
+        base += end.base.segment(schema, r)[0];
+    EXPECT_NEAR(result.replay.back()->coalescence_count, merged, tol * merged);
+    EXPECT_NEAR(cohorts, survivors, tol * survivors);
+    EXPECT_NEAR(base, products, tol * products);
+    EXPECT_NEAR(result.endpoint->population.number, 4. - merged, tol * (4. - merged));
+}
+
+TEST(EqmomOverlapTest, RefinedSecondaryCollisionsKeepNarrowBirthsOutOfTheIncomingTail)
+{
+    namespace Steps = eqmom_source_detail;
+    const auto base = eqmom_test::native_overlap_schema();
+    auto segments = std::vector<EqmomSegmentSpec>(base.segments().begin(), base.segments().end());
+    segments[0].upper_mass_kg = 4.7804686164174462e-18;
+    segments[1].lower_mass_kg = 2.0859589031446275e-18;
+    segments[1].upper_mass_kg = 3.9345219113900975e-16;
+    segments[2].lower_mass_kg = 1.9664574287000397e-16;
+    segments[3].lower_mass_kg = 2.1828076039362972e-14;
+    const EqmomPopulationSchema schema{std::make_shared<const SpeciesCatalog>(base.catalog()),
+        base.catalog_fingerprint(), base.population(), PhaseBinding{}, base.mass_scale_kg(), {{7, 1.}}, segments,
+        base.lower_boundary_policy(), base.upper_boundary_policy(), base.closure_versions()};
+    eqmom_test::NativeOverlapInput input(schema);
+    input.moments.moments = {865455.71111243288, 402984.65800654865, 98661.378389824167, 1.357696586932918e-10,
+        5.2585609490861479e-13, 1.5273104030573157e-15, 1.1668690174060017e-44, 2.4981793399297911e-47,
+        2.9105735323551792e-50, 0., 0., 0., 0., 0.};
+    constexpr double dissolved = 8.9500912385821215e-6;
+    input.pack(dissolved);
+    auto events = batch(schema);
+    constexpr double half = 1.2207031250405232e-8, born = 4358858.3767611561;
+    constexpr double target = .002 * 4.8754820934196875e-12 / born;
+    events.duration_s = 4. * half;
+    events.bulk_volume_m3 = 4.192585362704862e-7;
+    events.lower_outlet = EqmomPhaseExchange::Dissolved;
+    events.birth_equilibrium_mol_per_m3 = 21.321833923734271;
+    events.birth_kernels.push_back(make_eqmom_beta_birth_for_mean_mass(schema, born / half, target,
+        {EqmomBetaBirthWidthBasis::FractionOfNearestEndpointDistance, .01}, EqmomPhaseExchange::Dissolved));
+    events.film =
+        EqmomImplicitFilm{7, events.bulk_volume_m3, eqmom_test::rigid_law(1.e-8, 1513., .0024, 333., 105000., .071)};
+    events.collision_measure = EqmomCollisionMeasure::Secondary;
+    events.coalescence.constant = 1.e-19;
+    const EqmomSubstepControls controls{.source = {.minimum_overlap_transfer_mass_kg = 1.6605390671738466e-27},
+        .relative_tolerance = .02,
+        .absolute_moment_tolerance = 0.,
+        .max_halvings = 1,
+        .absolute_mass_tolerance_kg = 3.3210781343476932e-27};
+    Steps::SubstepSchedule schedule{{2, 3}};
+    const auto result =
+        Steps::advance_window_substepped(schema, input.species, input.population, events, controls, {}, &schedule);
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    ASSERT_EQ(result.replay.size(), 12u);
+    double merged = 0., births = 0., exits = 0.;
+    for (const auto& rec : result.replay)
+    {
+        merged += rec->coalescence_count;
+        for (const auto& a : rec->allocations)
+        {
+            if (a.kind == EqmomAllocationKind::Birth)
+                births += a.count;
+            if (a.kind == EqmomAllocationKind::LowerOutlet)
+                exits += a.count;
+        }
+    }
+    EXPECT_GT(merged, 0.);
+    EXPECT_NEAR(births, 4. * born, 1.e-12 * born);
+    EXPECT_LT(exits, 1.e-8);
+    EXPECT_LT(result.crossings.front().forward_count, 1.e-8);
+    const auto expected = input.population.number + 4. * born - merged;
+    EXPECT_NEAR(result.endpoint->population.number, expected, 64. * std::numeric_limits<double>::epsilon() * expected);
+    const auto total = [](const auto& family, const auto& stocks)
+    {
+        return stocks.amount(family.catalog(), 7, Phase::Dissolved) +
+               stocks.amount(family.catalog(), 7, Phase::Dispersed, family.population());
+    };
+    EXPECT_NEAR(total(schema, result.endpoint->species), total(schema, input.species),
+        64. * std::numeric_limits<double>::epsilon() * dissolved);
+}
+
 TEST(EqmomOverlapTest, SecondaryCollisionsDiscardRefinedFilmDescendants)
 {
     namespace Events = eqmom_event_detail;

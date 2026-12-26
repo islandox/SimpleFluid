@@ -243,11 +243,36 @@ refreshed laws, end-of-step birth insertion, changes of support, active-set
 switches and shape reduction can limit the observed order.
 
 A collision acts on the certified aggregate of the window base and all
-newborn cohorts. Its refit replaces the cohort history. Births in a split
-interval enter the film endpoint once and participate in the final refit.
-No pre-collision atom or band survives alongside that refit. Full and
-half-step histories remain distinct, including when refreshed laws switch
-between film-only and combined intervals.
+newborn cohorts. Births enter the film endpoint once and participate in
+the last collision. Full and half-step histories remain distinct. A
+collision normally replaces the history with its refit, including when
+refreshed laws switch between film-only and combined intervals.
+
+There is one exception for newborns. A subdivided window with fixed
+`FrozenMassFilmLaw`, secondary collisions, a dissolved lower outlet and
+conditional mean-targeted cubic Beta1 births on overlapping segments
+retains a positive decomposition of the collision endpoint. Otherwise a
+single Beta fit to narrow newborns and larger incoming bubbles can create
+an artificial tail at an outlet or a join before the next film exposure.
+
+In each segment write Euler exposure $i$ as $E_i(M)=s_i M+R_i$, where
+$s_i$ is the minimum stationary fraction among its secondary donors
+(one for an empty segment). Sum $R_i$ directly from all incoming products
+and each donor's excess stationary weight $w_j(f_j-s_i)$. With
+$M=B+C$ for base and cohort moments, the SSPRK(2,2) endpoint splits as
+
+$$
+a=(1+s_1s_2)/2,\qquad
+B'=a B+(s_2 R_1+R_2)/2,\qquad C'=a C.
+$$
+
+Scale every cohort weight and its associated birth band once by $a$.
+Recheck the sum of the new base and cohorts against every constructive
+moment. Only this decomposition feeds the next film stage. The aggregate
+remains authoritative for collision rates, compact storage and thermal
+replay. Shape reduction discards the decomposition. Singular film-only
+donor histories never cross a collision, and no cohort persists beyond
+the source window.
 
 [Step doubling](qbmm_transport_and_coupling.md#eqmom-source-step-doubling)
 compares the complete composition with two chronological compositions.
@@ -296,11 +321,35 @@ moment, compact packing, replay and step-doubling gates.
 
 #### Sectional routing and film windows
 
-Characteristics trace growth in kg and map cut preimages and final masses into receiving bases; affine projection applies to affine physical-to-physical routes and cubic dilations while nonlinear routes refine mapped output; coalescence and breakup split cut domains and certify destination moments and donor marginals. Accepted source records retain bidirectional cut crossings, and thermal replay reconstructs signed local moments before accepting chronological successors.
+Characteristics trace growth in kg and map cut preimages and final
+masses into receiving bases. Affine projection applies to affine
+physical-to-physical routes and cubic dilations. For certified pure
+dilation, apply the mass multiplier directly to each donor. Subtracting
+a distant panel center can lose significant digits for small donors.
+Nonlinear routes refine the mapped output. Coalescence and breakup
+split cut domains and certify destination moments and donor marginals.
+Accepted source records retain bidirectional cut crossings, and thermal
+replay reconstructs signed local moments before accepting chronological
+successors.
 
 For an overlapping family, `EqmomImplicitFilm` solves one dissolved balance with the per-kernel source panels of every occupied segment. It partitions panels at original support edges, bracketed preimages of reachable edges and outlets, and bracketed drive reversals. Continuous source rules check predecessor moments and convergence of the routed moments and gross transfers. A growth or shrink step can pass wholly through multiple joins. A final mass within the last encountered band uses that join's cubic Hermite survival ratio. The smaller branch is evaluated directly, and the exact binary64 remainder is emitted as positive packets. Each final segment accumulates its ordinary native moments at the common post-step kg. Stationary packets retain their labels, including at a closed minimum. Shrinkage to the family minimum goes directly to dissolved stock.
 
-An overlap film step independently sums positive destination counts and checks them against the compensated native event balance. When the two agree at the existing $4096\epsilon$ source roundoff bound relative to the surviving stock, the step prefers the native count if the compact round-trip, stationary blocks, inversion and secondary rule all certify. Near exhaustion, subtraction can lose the remaining bubbles. If the balance cannot certify, the ordinary positive destination count must still pass all existing integration, packing and closure gates.
+Overlap film steps and both Strang collision half-steps independently
+sum positive destination counts and compare them with the compensated
+native event balance. For collisions, the native count is the incoming
+count plus breakups minus mergers. Use this balance for the private
+predictor and the accepted half-step so repeated quadrature reconstruction
+does not accumulate as a spurious source. The physical source packet still
+comes from the allocation ledger.
+
+Prefer the native count only when the two counts agree within
+$4096\epsilon$ relative to the surviving stock and the compact round-trip,
+stationary blocks, inversion and secondary rule all certify. Near
+exhaustion, subtraction can lose the remaining bubbles. If the balance
+cannot certify, the positive destination count must still pass the
+integration, packing and closure gates. The solver independently checks
+the signed packet against the transported and final counts at
+$64\epsilon$ times the largest magnitude of those three operands.
 
 At a smooth join, the directional kg is transferred count times the conditional mean of $u^3$ under the Hermite derivative over the part of the band traversed by the packet. With $s$ the band coordinate, the derivative weight is proportional to $s(1-s)$. A three-point Gauss–Legendre rule integrates the degree-five numerator and degree-two denominator exactly in exact arithmetic. The mean lies within the intersection of the band and the packet displacement. Directional kg adds under monotone subdivision of a prescribed trajectory for both growth and shrinkage. A hard join uses the exact cut mass, which is also the limit as the smooth band closes.
 

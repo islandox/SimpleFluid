@@ -625,9 +625,76 @@ EqmomPopulationAdvance rejected(
 
 namespace
 {
+// Write one secondary Euler endpoint as s*pre + excess, where s is
+// the smallest stationary fraction in each segment. Accumulate the
+// nonnegative excess directly, even when the entire base was vacant.
+struct CollisionRemainder
+{
+    std::vector<double> survival;
+    MomentSums excess;
+
+    explicit CollisionRemainder(const SourceWork& work)
+        : survival(work.schema.segments().size(), 1.), excess(work.created)
+    {
+        const auto& points = work.pre.rule.points;
+        const auto& fractions = *work.stationary_fractions;
+        require(fractions.size() == points.size(), IntegrationFailure, "Missing EQMOM collision survival fractions.");
+        for (std::size_t i = 0; i < points.size(); ++i)
+        {
+            auto& s = survival[points[i].segment_index];
+            s = std::min(s, fractions[i]);
+        }
+        for (std::size_t i = 0; i < points.size(); ++i)
+        {
+            const auto& point = points[i];
+            const auto r = point.segment_index;
+            const double extra = fractions[i] - survival[r];
+            if (extra > 0.)
+                add_atom(work.schema, excess, r, point.local_coordinate, point.weight * extra);
+        }
+    }
+};
+
+// SSPRK2 gives 1/2*(pre + s2*(s1*pre + excess1) + excess2).
+// Apply the common retained part to each cohort exactly once. The base
+// receives both positive remainders, including every routed product.
+void redistribute_cohorts(SourceWork& work, const SourceWork& next, const TrialMeasure& measure)
+{
+    const CollisionRemainder first(work), second(next);
+    auto& result = *measure.end;
+    result = *measure.start;
+    const auto retained = [&](std::size_t r) { return .5 * std::fma(first.survival[r], second.survival[r], 1.); };
+    for (auto& atom : result.atoms)
+    {
+        atom.weight *= retained(atom.segment);
+        require(atom.weight > 0., IntegrationFailure, "Unrepresentable EQMOM collision survivor.");
+    }
+    for (auto& band : result.bands)
+        band.component.weight *= retained(result.atoms[band.first].segment);
+    for (std::size_t r = 0; r < first.survival.size(); ++r)
+    {
+        auto block = result.base.segment(work.schema, r);
+        for (std::size_t k = 0; k < block.size(); ++k)
+        {
+            const auto slot = work.schema.moment_offset(r) + k;
+            Sum total;
+            add_product(total, retained(r), block[k]);
+            for (double part : first.excess[slot].components())
+                add_product(total, .5 * second.survival[r], part);
+            for (double part : second.excess[slot].components())
+                total += .5 * part;
+            block[k] = total.value();
+        }
+    }
+    // The ordinary constructive shadow certificate runs on the final
+    // endpoint only. Never attach the history to the Euler predictor.
+    work.measure = measure;
+}
+
 // SSPRK(2,2) uses two independently certified forward Euler withdrawals.
 // Only half of each positive allocation belongs to the accepted ledger.
-void correct_collisions(SourceWork& work, const CellSpeciesState& species, const EqmomPopulationState& population)
+void correct_collisions(SourceWork& work, const CellSpeciesState& species, const EqmomPopulationState& population,
+    const TrialMeasure& measure)
 {
     const bool replay = work.retain_replay;
     work.retain_replay = false;
@@ -641,9 +708,13 @@ void correct_collisions(SourceWork& work, const CellSpeciesState& species, const
     SourceWork next(work.schema, work.batch, work.controls, frozen, replay, nullptr, {});
     next.record.stage = work.record.stage;
     next.panel_stats = work.panel_stats;
+    if (work.stationary_fractions)
+        next.stationary_fractions.emplace().reserve(next.pre.rule.points.size());
     certify_support(next);
     integrate_donors(next);
     integrate_pairs(next);
+    if (work.stationary_fractions)
+        redistribute_cohorts(work, next, measure);
 
     const auto average = [](const Sum& a, const Sum& b)
     {
@@ -734,10 +805,13 @@ EqmomPopulationAdvance advance_stage(const EqmomPopulationSchema& schema, const 
             film(work, species, trial.film_reuse);
         else
         {
+            if (stage != EqmomReplayStage::Unsplit && occupied && measure.end)
+                work.stationary_fractions.emplace().reserve(frozen.rule.points.size());
             integrate_donors(work);
             integrate_pairs(work);
             if (stage != EqmomReplayStage::Unsplit)
-                correct_collisions(work, species, population);
+                correct_collisions(work, species, population,
+                    {measure.start, &candidate, measure.cache, measure.fixed_law, measure.subdivided});
         }
         const auto newborn = births(work, trial.successor != nullptr);
         auto result = finish(work, species, population, beta_reduction, reduce_resolved, trial.successor, newborn);
@@ -808,8 +882,9 @@ void center_film_law(const EqmomPopulationSchema& schema, const CellSpeciesState
     };
 }
 
-// Collisions operate on the complete compact population. A refit consumes the
-// cohort shadow exactly once. The next film stage starts from the new closure.
+// Collisions always use the aggregate closure. Only a refined, fixed
+// secondary path can reconstruct a collision-adjusted newborn history.
+// The centered film callback cannot retain singular base donors.
 EqmomPopulationAdvance advance_split(const EqmomPopulationSchema& schema, const CellSpeciesState& species,
     const EqmomPopulationState& population, const EqmomEventBatch& batch, const EqmomSourceControls& controls,
     const EqmomBetaReductionPolicy* reduction, bool reduce_resolved, const TrialStorage& trial)
@@ -833,6 +908,12 @@ EqmomPopulationAdvance advance_split(const EqmomPopulationSchema& schema, const 
     transfer.coalescence = {};
     transfer.breakup.reset();
 
+    const bool track_births = trial.measure.end && trial.measure.fixed_law && trial.measure.subdivided &&
+                              batch.collision_measure == EqmomCollisionMeasure::Secondary &&
+                              batch.film->values.target<eqmom_source_detail::FrozenMassFilmLaw>() &&
+                              cohort_stage(schema, transfer, false);
+    WindowMeasure history;
+    const WindowMeasure* current = trial.measure.start;
     EqmomPopulationAdvance path;
     CompactStepReceipts compact;
     eqmom_source_detail::NativeMaterialSteps material;
@@ -844,7 +925,14 @@ EqmomPopulationAdvance advance_split(const EqmomPopulationSchema& schema, const 
         if (stage != FilmAndBirths && state.number == 0)
             return true;
         TrialStorage storage = trial;
+        WindowMeasure updated;
         storage.measure = {};
+        if (track_births)
+        {
+            storage.measure = trial.measure;
+            storage.measure.start = current;
+            storage.measure.end = &updated;
+        }
         if (path.endpoint)
         {
             storage.shared = nullptr;
@@ -874,6 +962,11 @@ EqmomPopulationAdvance advance_split(const EqmomPopulationSchema& schema, const 
             ++compact.collision_steps;
             compact.reduced_collisions += redistribution.reduced;
         }
+        if (track_births)
+        {
+            history = std::move(updated);
+            current = &history;
+        }
         path.endpoint = std::move(result.endpoint);
         path.replay.insert(path.replay.end(), std::make_move_iterator(result.replay.begin()),
             std::make_move_iterator(result.replay.end()));
@@ -889,7 +982,8 @@ EqmomPopulationAdvance advance_split(const EqmomPopulationSchema& schema, const 
     if (!run(collision, LastCollision))
         return path;
     if (trial.measure.end)
-        *trial.measure.end = {path.endpoint->moments, {}};
+        *trial.measure.end =
+            track_births && !history.atoms.empty() ? std::move(history) : WindowMeasure{path.endpoint->moments, {}};
     if (trial.successor)
         *trial.successor = std::move(proof);
     if (trial.compact)

@@ -85,8 +85,8 @@ double finish_stock(const Stocks& stocks, std::size_t i, double original, Specie
     return remaining.value();
 }
 
-std::string endpoint_witness(const SourceWork& work, const EqmomPopulationEndpoint& endpoint,
-    std::span<const double> moles)
+std::string endpoint_witness(
+    const SourceWork& work, const EqmomPopulationEndpoint& endpoint, std::span<const double> moles)
 {
     std::ostringstream diagnostic;
     diagnostic.precision(std::numeric_limits<double>::max_digits10);
@@ -95,8 +95,8 @@ std::string endpoint_witness(const SourceWork& work, const EqmomPopulationEndpoi
         mass += moles[s] * work.schema.catalog().species()[s].molarMass;
     diagnostic << " start_s=" << work.batch.start_time_s << " duration_s=" << work.batch.duration_s
                << " before_count=" << work.pre.number << " after_count=" << endpoint.population.number
-               << " after_mass_kg=" << mass.value()
-               << " born=" << work.born.value() << " terminal_count=" << work.outlet.value() << " after_moments=";
+               << " after_mass_kg=" << mass.value() << " born=" << work.born.value()
+               << " terminal_count=" << work.outlet.value() << " after_moments=";
     for (const auto value : endpoint.moments.moments)
         diagnostic << value << ',';
     return std::move(diagnostic).str();
@@ -113,8 +113,8 @@ bool certify_newborn(const EqmomPopulationSchema& schema, const EqmomExpandedMom
     if (block[0] != birth.weight ||
         !std::ranges::all_of(std::span{moments.moments}.subspan(block.size()), [](double m) { return m == 0; }))
         return false;
-    const auto fit = eqmom_inversion_detail::certify_centered(schema, 0, block,
-        {{birth.local_mean}, {1.}, 1, birth.width}, EqmomInversionStatus::OneKernel);
+    const auto fit = eqmom_inversion_detail::certify_centered(
+        schema, 0, block, {{birth.local_mean}, {1.}, 1, birth.width}, EqmomInversionStatus::OneKernel);
     if (!fit.valid())
         return false;
 
@@ -134,11 +134,11 @@ bool certify_newborn(const EqmomPopulationSchema& schema, const EqmomExpandedMom
     return true;
 }
 
-// A preferred film encoding must recover each stationary block exactly
+// A preferred count encoding must recover each stationary block exactly
 // and pass the compact, native inversion and secondary-rule certificates.
-std::optional<std::pair<EqmomFamilyInversion, EqmomQuadratureRule>> try_pack_film_segments(
-    const EqmomPopulationSchema& schema, double number, std::span<const double> moles,
-    std::span<const std::size_t> stationary, EqmomPopulationEndpoint& endpoint)
+std::optional<std::pair<EqmomFamilyInversion, EqmomQuadratureRule>> try_pack_count(const EqmomPopulationSchema& schema,
+    double number, std::span<const double> moles, std::span<const std::size_t> stationary,
+    EqmomPopulationEndpoint& endpoint)
 {
     try
     {
@@ -275,16 +275,18 @@ void close_endpoint(SourceWork& work, const EqmomPopulationState& original, Eqmo
     const std::optional<EqmomPrimaryComponent>& newborn)
 {
     const auto& schema = work.schema;
-    // Split film panels reintegrate the donor. Prefer the compensated native
-    // balance over that quadrature roundoff. Near exhaustion subtraction can
-    // lose the survivor, so retain the positive packets if it cannot certify.
+    // Each collision predictor and corrector reintegrates the donor. Carry
+    // the compensated event count when it certifies, so repeated refits do
+    // not accumulate quadrature roundoff as physical births or deaths.
+    // Near exhaustion the positive survivor can be more accurate.
+    const bool collision =
+        work.record.stage == EqmomReplayStage::FirstCollision || work.record.stage == EqmomReplayStage::LastCollision;
     const double positive_count = endpoint.population.number;
-    const bool prefer_balance = !identity && work.overlap && work.batch.film && event_count != positive_count &&
-                                agrees(event_count, positive_count, roundoff);
-    auto preserved =
-        prefer_balance ? try_pack_film_segments(schema, event_count, moles, stationary, endpoint) : std::nullopt;
+    const bool prefer_balance = !identity && (collision || (work.overlap && work.batch.film)) &&
+                                event_count != positive_count && agrees(event_count, positive_count, roundoff);
+    auto preserved = prefer_balance ? try_pack_count(schema, event_count, moles, stationary, endpoint) : std::nullopt;
     if (!preserved && !stationary.empty())
-        preserved = try_pack_film_segments(schema, positive_count, moles, stationary, endpoint);
+        preserved = try_pack_count(schema, positive_count, moles, stationary, endpoint);
     if (identity)
     {
         endpoint.population = original;
@@ -318,32 +320,32 @@ void close_endpoint(SourceWork& work, const EqmomPopulationState& original, Eqmo
     if (beta_reduction && endpoint.population.number > 0 && (!resolved || reduce_resolved))
     {
         auto physical_successor = work.retain_replay ? endpoint.moments : EqmomExpandedMoments{};
-        if (eqmom_reduction_detail::apply(schema, endpoint.population.number, moles, *beta_reduction,
-                endpoint.moments, endpoint.population.shape, resolved ? nullptr : &inversion))
+        if (eqmom_reduction_detail::apply(schema, endpoint.population.number, moles, *beta_reduction, endpoint.moments,
+                endpoint.population.shape, resolved ? nullptr : &inversion))
         {
             inversion = invert_eqmom_moments(schema, endpoint.moments);
             endpoint.quadrature = build_eqmom_quadrature(schema, endpoint.moments, inversion);
             work.reduced = true;
             thermal_anchor.reset();
             if (work.retain_replay)
-                work.record.beta_reduction = EqmomBetaReductionReplay{
-                    *beta_reduction, std::move(physical_successor), moles};
+                work.record.beta_reduction =
+                    EqmomBetaReductionReplay{*beta_reduction, std::move(physical_successor), moles};
             if (work.compact)
                 work.compact->reduced = true;
         }
     }
     for (std::size_t r = 0; r < inversion.segments.size(); ++r)
         if (!inversion.segments[r].valid())
-            throw Failure{UnrepresentableEndpoint,
-                "EQMOM endpoint inversion rejected segment " + std::to_string(r) + " with status " +
-                    std::to_string(static_cast<int>(inversion.segments[r].status)) + "." +
-                    endpoint_witness(work, endpoint, moles)};
+            throw Failure{UnrepresentableEndpoint, "EQMOM endpoint inversion rejected segment " + std::to_string(r) +
+                                                       " with status " +
+                                                       std::to_string(static_cast<int>(inversion.segments[r].status)) +
+                                                       "." + endpoint_witness(work, endpoint, moles)};
     if (successor)
     {
         // This proof describes only the reconciled compact endpoint, including any shape reduction.
         const double scaled_mass = schema.scaled_mass(moles);
-        *successor = {schema.fingerprint(), endpoint.population, std::move(moles), scaled_mass,
-            std::move(inversion), std::move(thermal_anchor)};
+        *successor = {schema.fingerprint(), endpoint.population, std::move(moles), scaled_mass, std::move(inversion),
+            std::move(thermal_anchor)};
     }
 }
 

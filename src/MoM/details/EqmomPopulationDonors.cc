@@ -481,7 +481,11 @@ std::vector<DonorPoint> plan_donor_panel(const SourceWork& work, std::size_t r, 
                 donor.route = *affine_route;
                 if (donor.route->segment)
                 {
-                    donor.route->mass = std::fma(*affine_route->affine_slope, x - anchor, affine_route->mass);
+                    // For a dilation the intercept in kg is exactly zero.
+                    // Subtracting a distant panel anchor can erase small donors.
+                    const double slope = *affine_route->affine_slope;
+                    donor.route->mass =
+                        affine_route->pure_dilation ? slope * x : std::fma(slope, x - anchor, affine_route->mass);
                     // A rounded point within an extremely narrow cut is traced individually.
                     if (work.schema.owning_segment(donor.route->mass) != donor.route->segment)
                         donor.route = work.trace(r, x);
@@ -766,6 +770,8 @@ void integrate_donors(SourceWork& work)
         {
             const std::size_t r = p.segment_index;
             const auto f = fractions(work, r, p.physical_mass_kg);
+            if (work.stationary_fractions)
+                work.stationary_fractions->push_back(f.stationary);
             ++work.record.donor_evaluations;
             if (f.stationary > 0.)
                 work.retain(r, p.local_coordinate, weighted_count(p.weight, f.stationary));

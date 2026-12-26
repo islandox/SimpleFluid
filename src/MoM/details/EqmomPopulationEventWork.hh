@@ -342,6 +342,9 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL SourceWork
     const BaseClosure* base = nullptr;
     std::size_t base_points = 0;
     bool reduced = false;
+    // Only a fixed secondary collision carrying newborns needs the
+    // stationary fractions for a positive decomposition of its endpoint.
+    std::optional<std::vector<double>> stationary_fractions;
 
     SourceWork(const EqmomPopulationSchema& s, const EqmomEventBatch& b, const EqmomSourceControls& c, const Frozen& f,
         bool replay, CompactStepReceipts* receipts, const std::optional<EqmomQuadratureRule>& thermal_anchor);

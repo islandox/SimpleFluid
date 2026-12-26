@@ -4130,6 +4130,52 @@ EqmomPopulationSchema overlapping_family()
     return overlap_family(make_eqmom_overlapping_segments(specs.front(), specs.back()));
 }
 
+TEST(EqmomStrangTest, RepeatedSecondaryCollisionsPreserveThePhysicalCountProjection)
+{
+    namespace Events = eqmom_event_detail;
+    // A birth from vacuum followed by 71 collision exposures. Each merges
+    // two unit masses into one dimer. Model the measured 133 ulps of total
+    // positive-rule M0 drift at the constructive endpoint boundary.
+    constexpr double packet = 800030109.99044538, sampled = 800030109.99046123;
+    constexpr int exposures = 71;
+    constexpr double stock = packet + exposures;
+    constexpr double unit = 0x1p-23;
+    const auto schema = make_family({0., inf});
+    auto input = initial(schema, stock, stock, {{stock, stock, stock}});
+    const std::vector moles{stock};
+    auto moments = eqmom_unpack_moments(schema, stock, moles, input.population.shape);
+    auto events = batch(schema, .5);
+    events.collision_measure = EqmomCollisionMeasure::Secondary;
+    const EqmomSourceControls controls;
+    for (int i = 0; i < exposures; ++i)
+    {
+        const auto inversion = invert_eqmom_moments(schema, moments);
+        const auto rule = build_eqmom_quadrature(schema, moments, inversion);
+        const Events::Frozen frozen{moles, moments, inversion, rule, stock, input.population.number};
+        Events::SourceWork work{schema, events, controls, frozen, true, nullptr, {}};
+        work.record.stage = i % 2 ? EqmomReplayStage::FirstCollision : EqmomReplayStage::LastCollision;
+        work.retain(0, 1., input.population.number - i - 2.);
+        if (i)
+            work.retain(0, 2., i);
+        work.debit(0, 1., 2.);
+        work.produce(0, 2., 1.);
+        work.coalesced += 1.;
+        work.endpoint[0] += i < 62 ? 2. * unit : unit;
+        auto result = Events::finish(work, input.species, input.population, nullptr, false, nullptr, {});
+        ASSERT_TRUE(result.accepted()) << result.diagnostic;
+        EXPECT_EQ(result.endpoint->species.dispersedPopulations.front().amounts, moles);
+        EXPECT_EQ(result.replay.front()->coalescence_count, 1.);
+        EXPECT_EQ(result.replay.front()->signed_moment_change.moments.front(), -1.);
+        input.population = std::move(result.endpoint->population);
+        moments = std::move(result.endpoint->moments);
+    }
+    constexpr double gate = 64 * std::numeric_limits<double>::epsilon() * sampled;
+    EXPECT_EQ(sampled - packet, 133 * unit);
+    EXPECT_GT(sampled - packet, gate);
+    EXPECT_EQ(input.population.number, packet);
+    EXPECT_EQ(moments.moments.front(), packet);
+}
+
 TEST(EqmomOverlapTest, FilmRetainsResolvedPositiveCountWhenExitSubtractionCannotPack)
 {
     // Model the panel sums at the endpoint boundary. A half-epsilon
