@@ -29,6 +29,8 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
     simplefluid_discover_tests(
       ${TEST_NAME}
       PROPERTIES LABELS "slow\\;analytical")
+  elseif(TEST_NAME MATCHES "^testEqmomBubble(Interactions|Strang)$")
+    simplefluid_discover_tests(${TEST_NAME} PROPERTIES LABELS "eqmom\;kinetics\;conservation")
   elseif(TEST_NAME STREQUAL "testBubblePopulationKinetics" OR
          TEST_NAME STREQUAL "testSpeciesBubbleProcesses")
     simplefluid_discover_tests(${TEST_NAME}

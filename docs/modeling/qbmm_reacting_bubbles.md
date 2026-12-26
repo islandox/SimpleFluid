@@ -47,6 +47,10 @@ For positive surface tension, the search range intersects the gas EOS pressure b
   - **Coalescence & Breakup:** Coalescence of masses $x, y$ changes moments by $\Delta H_k = E[((x+y)/x_*)^k - (x/x_*)^k - (y/x_*)^k]$ ($\Delta H_0 = -E$, $\Delta H_1 = 0$), reserving two donor counts for same-node pairs. Breakup conserves mass ($\sum_j b_j x_j = x$) while modifying count and higher moments. Neither event conserves interfacial area.
 - **Unresolved `BulkGas` Pool:** `SpeciesPhase::Resolved` bound to `PhaseRole::BulkGas` stores gas material and energy without bubble-size moments. Dispersed-to-pool drains remove matching atoms and count-death provenance; pool-to-dispersed births draw from an occupied compatible pool using an explicit birth spectrum. Exchange area is a supplied closure, not inferred from pool volume.
 
+The [physical EQMOM interaction factories](eqmom_bubble_interactions.md)
+provide opt-in rigid drainage and capillary/Weber breakup laws for these
+events. The application supplies the local properties and maps.
+
 ### Mass-Targeted EQMOM Nucleation
 
 `make_eqmom_beta_birth_for_mean_mass` takes a per-cell count rate, expected physical kg per bubble, a counterpart, and an explicit local width law. A volumetric rate is multiplied by the actual bulk cell volume once. For a `PhysicalMass` segment the coordinate mean is affine in the target. A `CubeRootPhysicalMass` segment solves for the mean of the cubic mass functional. This accounts for the second and third coordinate moments of the birth spectrum.

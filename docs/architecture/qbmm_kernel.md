@@ -270,6 +270,30 @@ A failed composition publishes no endpoint, material, schedule or replay.
 All stage metadata is transient. The v14 archive and schema fingerprint
 are unchanged. C++ consumers must rebuild for the additional replay field.
 
+#### Collision donor measure
+
+The [physical interaction factories](../modeling/eqmom_bubble_interactions.md)
+supply values and occupied-support certificates to the same event batch.
+The default `EqmomCollisionMeasure::Continuous` integrates each reconstructed
+component on cut-resolved panels. A nonlinear pair kernel with a dynamic
+bound can use its positive stationary complement to reconcile both marginals.
+
+Set `batch.collision_measure = EqmomCollisionMeasure::Secondary` explicitly
+to model encounters between the certified secondary nodes. This choice
+defines a discrete source measure throughout a trial. Each predictor and
+accepted stage rebuilds its own nodes. Count every unordered pair once,
+with half weight on the diagonal. Reserve the independent partner sum at
+each node and check both marginals against the emitted events. Breakup
+uses the same donor nodes and the original daughter integration. Support
+bounds still cover entire occupied sections. The mode excludes prescribed
+growth and independent disappearance. The film operator is unchanged.
+
+Secondary sampling has a quadrature-order error for nonlinear rates and
+cross-cut products. It does not certify the continuous pair integral.
+Choose the measure before advancing. No continuous integration failure
+switches to secondary sampling. Both measures retain all existing material,
+moment, compact packing, replay and step-doubling gates.
+
 #### Sectional routing and film windows
 
 Characteristics trace growth in kg and map cut preimages and final masses into receiving bases; affine projection applies to affine physical-to-physical routes and cubic dilations while nonlinear routes refine mapped output; coalescence and breakup split cut domains and certify destination moments and donor marginals. Accepted source records retain bidirectional cut crossings, and thermal replay reconstructs signed local moments before accepting chronological successors.

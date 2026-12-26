@@ -1070,6 +1070,14 @@ simplefluid_require_reacting_api(
 simplefluid_require_reacting_api(
     "^${eqmom_ns}advance_eqmom_population_substepped[(]${eqmom_source_predecessor}, ${eqmom_ns}EqmomSubstepControls const&[)]$" 1)
 
+# Physical bubble interactions fit within the existing overall export ceiling.
+simplefluid_require_reacting_api(
+    "^${eqmom_ns}evaluate_eqmom_coalescence[(]${eqmom_ns}EqmomBubbleProperties const&, double, double, ${eqmom_ns}EqmomCoalescenceOptions[)]$" 1)
+simplefluid_require_reacting_api(
+    "^${eqmom_ns}make_eqmom_coalescence_law[(]${eqmom_schema} const&, ${simplefluid_reacting_const_double_span}, ${eqmom_ns}EqmomBubbleProperties, ${eqmom_ns}EqmomCoalescenceOptions[)]$" 1)
+simplefluid_require_reacting_api(
+    "^${eqmom_ns}make_eqmom_breakup_law[(]${eqmom_schema} const&, ${eqmom_ns}EqmomBubbleProperties, ${eqmom_ns}EqmomBreakupOptions[)]$" 1)
+
 # Sectional capillary family, equilibrium, and pressure-conditioned replay.
 set(simplefluid_eqmom_capillary_public_symbol_budget 4)
 simplefluid_require_reacting_api(

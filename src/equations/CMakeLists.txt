@@ -28,6 +28,7 @@ set(SIMPLEFLUID_EQUATION_SOURCES
     details/PlanarVesselVolumeMap.cc
     ClosedMixtureHeadspaceClosure.cc
     Celata2007Slip.cc
+    EqmomBubbleInteractions.cc
     AlgebraicPopulationSlip.cc
     explicit_instantiation/VolumeContinuityModel.cc
     explicit_instantiation/PlanarALEBoundary.cc

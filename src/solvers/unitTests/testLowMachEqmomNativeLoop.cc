@@ -2,6 +2,7 @@
  * @brief Public standalone and analytical oracles for native Low-Mach sectional EQMOM.
  */
 #include "MoM/EqmomThermalReplay.hh"
+#include "equations/EqmomBubbleInteractions.hh"
 #include "solvers/LowMachEqmom.hh"
 #include "solvers/ReactingMixtureCoupler.hh"
 #include "solvers/details/LowMachEqmomNativeSources.hh"
@@ -1390,8 +1391,8 @@ void check_capillary_replay(const Problem& p, const Coupler::Trial& trial)
         sum(*p.mesh, static_cast<double>(p.mesh->num_owned_cells())) * initial_pressure);
 }
 
-void check_combined_source_replay(
-    const Problem& p, const Coupler::Trial& trial, bool adaptive, double& local_count_change)
+void check_combined_source_replay(const Problem& p, const Coupler::Trial& trial, bool adaptive, double coalescence_rate,
+    double breakup_rate, double& local_count_change)
 {
     using enum EqmomAllocationKind;
     const std::array stages{
@@ -1464,13 +1465,14 @@ void check_combined_source_replay(
                 relative(stage.start_time_s, clock + (j % 3 == 2 ? stage.duration_s : 0.), dt);
                 // In one C/B leg, unordered collisions scale with n^2 and breakups with n.
                 // SSPRK2 averages the rates at the predecessor and the Euler predictor.
-                const double collision_factor = .5 * combined_coalescence * stage.duration_s / volume;
-                const double breakup_factor = combined_breakup * stage.duration_s;
+                const double collision_factor = .5 * coalescence_rate * stage.duration_s / volume;
+                const double breakup_factor = breakup_rate * stage.duration_s;
                 const double predicted = n - collision_factor * n * n + breakup_factor * n;
                 relative(stage.coalescence_count, .5 * collision_factor * (n * n + predicted * predicted));
                 relative(stage.breakup_count, .5 * breakup_factor * (n + predicted));
                 EXPECT_GT(stage.coalescence_count, 0.);
-                EXPECT_GT(stage.breakup_count, 0.);
+                if (breakup_rate > 0.)
+                    EXPECT_GT(stage.breakup_count, 0.);
                 delta = stage.breakup_count - stage.coalescence_count;
                 if (j % 3 == 0 && j > 0)
                     EXPECT_GT(stage.substep_id, records[j - 1]->substep_id);
@@ -1525,7 +1527,53 @@ TEST_F(LowMachEqmomNativeLoop, FilmCoalescenceAndBreakupReplayInAcceptedOrder)
         check_capillary_replay(p, trial);
         check_source_balance(p, trial, before, .5);
         double local_count_change = 0.;
-        check_combined_source_replay(p, trial, adaptive, local_count_change);
+        check_combined_source_replay(p, trial, adaptive, combined_coalescence, combined_breakup, local_count_change);
+        relative(trial.diagnostics().population_number_changes.at(bubble_phase), sum(*p.mesh, local_count_change));
+    }
+}
+
+TEST_F(LowMachEqmomNativeLoop, PhysicalInteractionFactoryClosesCapillaryReplay)
+{
+    // A bounded constant interaction diameter makes the rates independent of the unbounded Gamma support.
+    // The capillary thermal solver still evaluates each donor and product at its actual mass.
+    constexpr double diameter = .01, viscosity = .125, shear = 1., hamaker = 1e-7;
+    const EqmomBubbleProperties properties{.rho_l = liquid_density,
+        .mu_l = viscosity,
+        .sigma = tension,
+        .shear_per_s = shear,
+        .diameter_m = [](double) { return diameter; },
+        .rise_speed_m_per_s = [](double) { return 0.; },
+        .maximum_diameter_m = diameter};
+    constexpr double capillary_number = viscosity * shear * diameter / (2. * tension);
+    constexpr double critical_ca = .8 * capillary_number;
+    // There is no rise or turbulence. The prescribed Hamaker value puts this pair at unit shear efficiency.
+    constexpr double coalescence_rate = (2. * diameter) * (2. * diameter) * (2. * diameter) * shear / 6.;
+    constexpr double active_breakup_rate = shear * .2 * .2;
+    for (const auto breakup_model : {EqmomBreakupModel::None, EqmomBreakupModel::CapillaryWeber})
+    {
+        SCOPED_TRACE(static_cast<int>(breakup_model));
+        auto p = combined_capillary_problem(grid({0., 1., 2.}));
+        p.initialize();
+        EXPECT_EQ(sum(*p.mesh, int(p.mesh->num_owned_cells() == 0)), std::max(0, ranks() - 2));
+        auto options = p.reacting(
+            [=](const MixtureEqmomContext& ctx)
+            {
+                EXPECT_NE(ctx.capillary, nullptr);
+                auto batch = combined_capillary_events(ctx);
+                const std::array counts{ctx.population.number};
+                batch.coalescence = make_eqmom_coalescence_law(ctx.family, counts, properties, {.hamaker_J = hamaker});
+                batch.breakup = make_eqmom_breakup_law(
+                    ctx.family, properties, {.model = breakup_model, .critical_ca = critical_ca});
+                return batch;
+            });
+        Coupler coupling(p.flow, options);
+        const auto before = totals(p, p.flow->state());
+        const auto trial = coupling.preview(dt);
+        check_capillary_replay(p, trial);
+        check_source_balance(p, trial, before, .5);
+        const double breakup_rate = breakup_model == EqmomBreakupModel::CapillaryWeber ? active_breakup_rate : 0.;
+        double local_count_change = 0.;
+        check_combined_source_replay(p, trial, false, coalescence_rate, breakup_rate, local_count_change);
         relative(trial.diagnostics().population_number_changes.at(bubble_phase), sum(*p.mesh, local_count_change));
     }
 }

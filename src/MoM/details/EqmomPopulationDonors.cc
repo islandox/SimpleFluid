@@ -5,6 +5,8 @@
 
 #include "MoM/details/EqmomSourceReceipts.hh"
 
+#include <boost/math/quadrature/gauss.hpp>
+
 #include <algorithm>
 #include <cmath>
 #include <initializer_list>
@@ -60,14 +62,21 @@ double bounded_value(double evaluated, double bound)
     return evaluated;
 }
 
-double kernel_value(const EqmomCoalescenceLaw& law, double x, double y)
+double kernel_value(const SourceWork& work, double x, double y)
 {
+    const auto& law = work.batch.coalescence;
     if (!law.kernel)
         return std::fma(law.additive, x + y, law.constant);
-    const double forward = bounded_value(law.kernel(x, y), law.support_bound);
-    const double backward = bounded_value(law.kernel(y, x), law.support_bound);
+    const double forward = bounded_value(law.kernel(x, y), work.coalescence_bound);
+    const double backward = bounded_value(law.kernel(y, x), work.coalescence_bound);
     require(agrees(forward, backward, roundoff), InvalidInput, "EQMOM coalescence kernel must be symmetric.");
     return forward;
+}
+
+bool reserve_envelope(const EqmomEventBatch& batch)
+{
+    return batch.coalescence.occupied_bound && !batch.growth &&
+           batch.collision_measure == EqmomCollisionMeasure::Continuous;
 }
 
 double coalescence_fraction(const SourceWork& work, double x)
@@ -82,9 +91,14 @@ double coalescence_fraction(const SourceWork& work, double x)
         const double physical_mass_sum = work.pre.scaled_mass * work.schema.mass_scale_kg();
         return dt_volume * std::fma(law.additive, std::fma(x, count, physical_mass_sum), law.constant * count);
     }
+    // A nonlinear partner integral on the secondary nodes need not match
+    // the cut-resolved product cubature. Reserve the certified envelope
+    // instead and return the noncolliding fraction on that same cubature.
+    if (reserve_envelope(work.batch))
+        return dt_volume * count * work.coalescence_bound;
     Sum marginal;
     for (const auto& p : work.pre.rule.points)
-        add_product(marginal, kernel_value(law, x, p.physical_mass_kg), p.weight);
+        add_product(marginal, kernel_value(work, x, p.physical_mass_kg), p.weight);
     return dt_volume * marginal.value();
 }
 
@@ -111,9 +125,24 @@ double reserve_fraction(double original, std::initializer_list<double> withdrawa
 }
 } // namespace
 
-void certify_support(const SourceWork& work)
+void certify_support(SourceWork& work)
 {
     const auto& b = work.batch;
+    work.coalescence_bound = b.coalescence.support_bound;
+    if (b.coalescence.occupied_bound)
+    {
+        require(bool(b.coalescence.kernel), InvalidInput, "A dynamic EQMOM bound requires a custom kernel.");
+        const auto& segments = work.pre.inversion.segments;
+        for (std::size_t r = segments.size(); r-- > 0;)
+            if (segments[r].active_components)
+            {
+                const auto bound = b.coalescence.occupied_bound(work.schema, r);
+                require(bound && nonnegative(*bound), SupportViolation,
+                    "EQMOM coalescence has no finite certificate for the occupied support.");
+                work.coalescence_bound = *bound;
+                break;
+            }
+    }
     for (std::size_t r = 0; r < work.schema.segments().size(); ++r)
     {
         const auto& inversion = work.pre.inversion.segments[r];
@@ -131,7 +160,7 @@ void certify_support(const SourceWork& work)
                     EqmomDonorShortfall{r, {}, {}, {}, maximum, 1}};
             if (b.coalescence.kernel)
             {
-                pair = (b.duration_s / b.bulk_volume_m3) * work.pre.number * b.coalescence.support_bound;
+                pair = (b.duration_s / b.bulk_volume_m3) * work.pre.number * work.coalescence_bound;
             }
             else
                 pair = coalescence_fraction(work, maximum);
@@ -227,15 +256,21 @@ std::vector<Outcome> daughter_rule(const SourceWork& work, double mass, std::siz
 
         // Compare the weight and the daughter powers on each side of every output cut.
         const auto tag = work.schema.segments()[r].law_regime_tag;
-        const auto integrate = [&](double lo, double hi, double start, double end, std::vector<Outcome>& rule)
+        const auto integrate =
+            [&](double lo, double hi, double start, double end, std::vector<Outcome>& rule, bool higher)
         {
+            using HigherRule = boost::math::quadrature::gauss<double, 20>;
+            const std::span<const double> nodes =
+                higher ? std::span<const double>{HigherRule::abscissa()} : std::span<const double>{gauss_points};
+            const std::span<const double> weights =
+                higher ? std::span<const double>{HigherRule::weights()} : std::span<const double>{gauss_weights};
             const double mid = std::midpoint(start, end);
             const double half = (end - start) / 2;
             MomentSums sums(9 + 2 * destination_width);
-            for (std::size_t i = 0; i < gauss_points.size(); ++i)
+            for (std::size_t i = 0; i < nodes.size(); ++i)
                 for (const double sign : {-1., 1.})
                 {
-                    const double u = std::fma(sign * half, gauss_points[i], mid);
+                    const double u = std::fma(sign * half, nodes[i], mid);
                     double eta = u, jacobian = 1;
                     // The cube-root destination has an integrable endpoint
                     // singularity at zero daughter kg. Integrate in its root.
@@ -251,7 +286,7 @@ std::vector<Outcome> daughter_rule(const SourceWork& work, double mass, std::siz
                     }
                     const double value = law.daughter_density(eta, mass, tag);
                     require(nonnegative(value), InvalidInput, "Invalid EQMOM daughter density.");
-                    const double probability = (half * gauss_weights[i] * value) * jacobian;
+                    const double probability = (half * weights[i] * value) * jacobian;
                     if (probability > 0)
                     {
                         rule.push_back({eta, probability});
@@ -275,17 +310,27 @@ std::vector<Outcome> daughter_rule(const SourceWork& work, double mass, std::siz
         };
         const auto append = [&](auto&& self, double lo, double hi, double start, double end, unsigned remaining) -> void
         {
-            std::vector<Outcome> coarse, fine;
-            const auto old = integrate(lo, hi, start, end, coarse);
+            std::vector<Outcome> fine;
             const double mid = std::midpoint(start, end);
-            auto newer = integrate(lo, hi, start, mid, fine);
-            const auto right = integrate(lo, hi, mid, end, fine);
-            bool resolved = true;
-            for (std::size_t k = 0; k < old.size(); ++k)
+            const auto compare = [&](bool higher)
             {
-                newer[k].append(right[k]);
-                resolved &= agrees(old[k].value(), newer[k].value(), work.controls.integration_relative_tolerance);
-            }
+                std::vector<Outcome> coarse;
+                fine.clear();
+                const auto old = integrate(lo, hi, start, end, coarse, higher);
+                auto newer = integrate(lo, hi, start, mid, fine, higher);
+                const auto right = integrate(lo, hi, mid, end, fine, higher);
+                for (std::size_t k = 0; k < old.size(); ++k)
+                {
+                    newer[k].append(right[k]);
+                    if (!agrees(old[k].value(), newer[k].value(), work.controls.integration_relative_tolerance))
+                        return false;
+                }
+                return true;
+            };
+            // Under eta ~ u^3, the Beta(2,2) fourth-moment integrand has
+            // degree 20. Bisecting the touching child alone cannot improve
+            // a scale-invariant relative error. Retest both rules at GL20.
+            const bool resolved = compare(false) || ((lo == 0. || hi == 1.) && compare(true));
             if (resolved)
                 outcomes.insert(outcomes.end(), fine.begin(), fine.end());
             else
@@ -715,6 +760,24 @@ void integrate_donors(SourceWork& work)
             work.endpoint[i] += work.pre.moments.moments[i];
         return;
     }
+    if (b.collision_measure == EqmomCollisionMeasure::Secondary)
+    {
+        for (const auto& p : work.pre.rule.points)
+        {
+            const std::size_t r = p.segment_index;
+            const auto f = fractions(work, r, p.physical_mass_kg);
+            ++work.record.donor_evaluations;
+            if (f.stationary > 0.)
+                work.retain(r, p.local_coordinate, weighted_count(p.weight, f.stationary));
+            if (f.coalescence > 0.)
+                add_atom(
+                    work.schema, work.expected_pairs, r, p.local_coordinate, weighted_count(p.weight, f.coalescence));
+            if (f.breakup > 0.)
+                breakup(work, r, p.local_coordinate, p.physical_mass_kg, weighted_count(p.weight, f.breakup),
+                    daughter_rule(work, p.physical_mass_kg, r));
+        }
+        return;
+    }
     for (std::size_t r = 0; r < work.schema.segments().size(); ++r)
     {
         const auto& spec = work.schema.segments()[r];
@@ -778,9 +841,24 @@ void integrate_pairs(SourceWork& work)
         if (kg > spec.lower_mass_kg && kg < spec.upper_mass_kg)
             cut(cuts, 0, local_upper(spec), EqmomSegmentCoordinate{work.schema, segment}.physical_mass_kg_to_local(kg));
     };
-    const auto publish =
-        [&](std::size_t r, std::size_t s, double x, double y, double x_local, double y_local, double count)
+    struct Pair
     {
+        double x, y, x_local, y_local, count, unused;
+    };
+    const bool envelope = reserve_envelope(work.batch);
+    const auto publish = [&](std::size_t r, std::size_t s, const Pair& pair)
+    {
+        const auto [x, y, x_local, y_local, count, unused] = pair;
+        // The complement is stationary stock, never an event or a birth.
+        if (unused > 0.)
+        {
+            work.retain(r, x_local, unused);
+            work.retain(s, y_local, unused);
+            add_atom(work.schema, work.actual_pairs, r, x_local, unused);
+            add_atom(work.schema, work.actual_pairs, s, y_local, unused);
+        }
+        if (count == 0.)
+            return;
         work.debit(r, x_local, count);
         work.debit(s, y_local, count);
         add_atom(work.schema, work.actual_pairs, r, x_local, count);
@@ -789,10 +867,36 @@ void integrate_pairs(SourceWork& work)
         work.receipt({EqmomAllocationKind::Coalescence, count, r, s, x, y, x + y});
         work.product(x + y, count, r);
     };
-    struct Pair
+    const auto certify_marginals = [&]
     {
-        double x, y, x_local, y_local, count;
+        for (std::size_t k = 0; k < work.actual_pairs.size(); ++k)
+            require(agrees(work.actual_pairs[k].value(), work.expected_pairs[k].value(),
+                        work.controls.integration_relative_tolerance),
+                IntegrationFailure, "EQMOM split pair cubature did not reproduce both reserved donor marginals.");
     };
+    if (work.batch.collision_measure == EqmomCollisionMeasure::Secondary)
+    {
+        const auto points = std::span{work.pre.rule.points};
+        for (std::size_t i = 0; i < points.size(); ++i)
+        {
+            const auto& a = points[i];
+            for (std::size_t j = i; j < points.size(); ++j)
+            {
+                const auto& b = points[j];
+                const auto rate = kernel_value(work, a.physical_mass_kg, b.physical_mass_kg);
+                if (rate == 0.)
+                    continue;
+                const double count = detail::binary64::product(
+                    {a.weight, b.weight, rate, work.batch.duration_s, i == j ? .5 : 1.}, work.batch.bulk_volume_m3);
+                require(
+                    count > 0. && std::isfinite(count), IntegrationFailure, "Unresolved EQMOM secondary pair count.");
+                publish(a.segment_index, b.segment_index,
+                    {a.physical_mass_kg, b.physical_mass_kg, a.local_coordinate, b.local_coordinate, count, 0.});
+            }
+        }
+        certify_marginals();
+        return;
+    }
     const auto width = work.schema.total_moment_width();
     for (std::size_t r = 0; r < segments.size(); ++r)
     {
@@ -839,14 +943,20 @@ void integrate_pairs(SourceWork& work)
                                             for (const auto& q : donor_rule(work, s, b, bl, bu, atom_b, refinement))
                                             {
                                                 const double y = right_coordinate.local_to_physical_mass_kg(q.local);
-                                                const double rate = kernel_value(law, x, y);
+                                                const double rate = kernel_value(work, x, y);
                                                 const double count = detail::binary64::product(
                                                     {p.weight, q.weight, rate, work.batch.duration_s, r == s ? .5 : 1.},
                                                     work.batch.bulk_volume_m3);
                                                 require(nonnegative(count) && (count > 0 || rate == 0),
                                                     IntegrationFailure, "Invalid or unresolved EQMOM pair count.");
-                                                if (count > 0)
-                                                    emit(Pair{x, y, p.local, q.local, count});
+                                                const double unused =
+                                                    envelope ? detail::binary64::product(
+                                                                   {p.weight, q.weight, work.coalescence_bound - rate,
+                                                                       work.batch.duration_s, r == s ? .5 : 1.},
+                                                                   work.batch.bulk_volume_m3)
+                                                             : 0.;
+                                                if (count > 0 || unused > 0)
+                                                    emit(Pair{x, y, p.local, q.local, count, unused});
                                             }
                                         });
                                 }
@@ -854,7 +964,7 @@ void integrate_pairs(SourceWork& work)
                     };
                     if (a.width == 0 && b.width == 0)
                     {
-                        integrate(0, [&](const Pair& p) { publish(r, s, p.x, p.y, p.x_local, p.y_local, p.count); });
+                        integrate(0, [&](const Pair& p) { publish(r, s, p); });
                         continue;
                     }
                     std::vector<Pair> pairs;
@@ -869,6 +979,8 @@ void integrate_pairs(SourceWork& work)
                         auto channels = std::span{sums};
                         for (const auto& p : pairs)
                         {
+                            if (p.count == 0.)
+                                continue;
                             const double count = std::scalbn(p.count, shift);
                             add_atom(work.schema, channels.first(width), r, p.x_local, count);
                             add_atom(work.schema, channels.subspan(width, width), s, p.y_local, count);
@@ -889,13 +1001,10 @@ void integrate_pairs(SourceWork& work)
                     require(converged, IntegrationFailure,
                         "EQMOM pair cubature did not converge for destination moments and both donor marginals.");
                     for (const auto& pair : pairs)
-                        publish(r, s, pair.x, pair.y, pair.x_local, pair.y_local, pair.count);
+                        publish(r, s, pair);
                 }
         }
     }
-    for (std::size_t k = 0; k < work.actual_pairs.size(); ++k)
-        require(agrees(work.actual_pairs[k].value(), work.expected_pairs[k].value(),
-                    work.controls.integration_relative_tolerance),
-            IntegrationFailure, "EQMOM split pair cubature did not reproduce both reserved donor marginals.");
+    certify_marginals();
 }
 } // namespace SimpleFluid::Reacting::eqmom_event_detail

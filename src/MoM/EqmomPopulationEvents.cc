@@ -306,6 +306,9 @@ void validate_batch(
         InvalidInput, "Invalid EQMOM panel integration controls.");
     require(!schema.has_overlap() || !batch.growth, InvalidInput,
         "EQMOM overlap uses implicit film; characteristic growth requires hard cuts.");
+    require(batch.collision_measure == EqmomCollisionMeasure::Continuous ||
+                (batch.collision_measure == EqmomCollisionMeasure::Secondary && !batch.growth && !batch.disappearance),
+        InvalidInput, "Secondary EQMOM collisions exclude characteristic growth and independent disappearance.");
     if (batch.birth_equilibrium_mol_per_m3)
         require(batch.film && nonnegative(*batch.birth_equilibrium_mol_per_m3), InvalidInput,
             "Conditional EQMOM birth requires a film law and a finite nonnegative equilibrium.");
@@ -821,6 +824,7 @@ EqmomPopulationAdvance advance_split(const EqmomPopulationSchema& schema, const 
     collision.bulk_volume_m3 = batch.bulk_volume_m3;
     collision.coalescence = batch.coalescence;
     collision.breakup = batch.breakup;
+    collision.collision_measure = batch.collision_measure;
     auto transfer = batch;
     transfer.coalescence = {};
     transfer.breakup.reset();

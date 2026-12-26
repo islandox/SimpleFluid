@@ -101,6 +101,9 @@ struct EqmomCoalescenceLaw
     std::function<double(double, double)> kernel;
     /// For a supplied kernel, certify 0 <= K(x,y) <= this value on the occupied donor supports.
     double support_bound = 0;
+    /// Optional replacement bound for a changing population, keyed by its highest occupied segment.
+    /// A missing certificate rejects before sampling. The scalar remains the initial bound.
+    std::function<std::optional<double>(const EqmomPopulationSchema&, std::size_t)> occupied_bound{};
 };
 
 struct EqmomDaughterFraction
@@ -138,6 +141,13 @@ struct EqmomImplicitFilm
     std::function<EqmomFilmValues(const EqmomSecondaryPoint&, std::uint32_t)> values;
 };
 
+/// Select the donor measure for binary events. Secondary uses the certified physical nodes as atoms.
+enum class EqmomCollisionMeasure
+{
+    Continuous,
+    Secondary
+};
+
 struct EqmomEventBatch
 {
     std::uint64_t family_fingerprint = 0, step_id = 0, substep_id = 0;
@@ -153,6 +163,7 @@ struct EqmomEventBatch
     /// Shared dissolved-equilibrium threshold for conditional births.
     /// Disengaged preserves the existing unconditional birth semantics.
     std::optional<double> birth_equilibrium_mol_per_m3 = std::nullopt;
+    EqmomCollisionMeasure collision_measure = EqmomCollisionMeasure::Continuous;
 };
 
 struct EqmomPopulationState

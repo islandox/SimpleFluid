@@ -335,6 +335,7 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL SourceWork
     Sum born, coalesced, broken, disappeared, outlet;
     bool retain_replay, exact_film_identity = false;
     CompactStepReceipts* compact;
+    double coalescence_bound = 0.;
     EqmomSubstepReplayRecord record;
     std::vector<double> material_packet;
     TrialMeasure measure{};
@@ -407,7 +408,7 @@ SIMPLEFLUID_EQUATIONS_LOCAL bool same_routed_signature(std::span<const double> c
     double tolerance, std::size_t orders, double number, double mass_kg, int shift);
 SIMPLEFLUID_EQUATIONS_LOCAL bool has_coalescence(const EqmomCoalescenceLaw& law);
 
-SIMPLEFLUID_EQUATIONS_LOCAL void certify_support(const SourceWork& work);
+SIMPLEFLUID_EQUATIONS_LOCAL void certify_support(SourceWork& work);
 SIMPLEFLUID_EQUATIONS_LOCAL void integrate_donors(SourceWork& work);
 SIMPLEFLUID_EQUATIONS_LOCAL void integrate_pairs(SourceWork& work);
 SIMPLEFLUID_EQUATIONS_LOCAL double maximum_birth_debit(

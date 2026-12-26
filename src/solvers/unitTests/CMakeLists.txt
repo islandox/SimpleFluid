@@ -480,6 +480,25 @@ foreach(_schema_api_ranks IN ITEMS 2 4)
         LABELS "mpi;species;reference;conservation;transaction;empty_rank" TIMEOUT 180)
 endforeach()
 
+# Exercise both physical event strategies on distributed and empty owners.
+foreach(ranks IN ITEMS 2 4)
+    foreach(target IN ITEMS LowMachEqmomNativeLoop BoussinesqPlanarALE)
+        if(target STREQUAL "LowMachEqmomNativeLoop")
+            set(filter "LowMachEqmomNativeLoop.PhysicalInteractionFactoryClosesCapillaryReplay")
+            set(rank_env SIMPLEFLUID_NATIVE_EQMOM_RANKS)
+        else()
+            set(filter "BoussinesqSpeciesPlanarALETest.EqmomPhysicalInteractionsConserveWithAndWithoutBreakup")
+            set(rank_env SIMPLEFLUID_BOUSS_EQMOM_RANKS)
+        endif()
+        set(test "EqmomPhysicalInteractions_${target}_${ranks}procs")
+        simplefluid_add_mpi_test(NAME "${test}" TARGET "test${target}" PROCS ${ranks}
+            ARGS "--gtest_filter=${filter}" LABELS "mpi;eqmom;kinetics;conservation" TIMEOUT 60)
+        if(TEST "${test}")
+            set_tests_properties("${test}" PROPERTIES ENVIRONMENT "${rank_env}=${ranks};OMP_NUM_THREADS=1")
+        endif()
+    endforeach()
+endforeach()
+
 # Typed species surface coupling and exact transported liquid-volume packets.
 foreach(_species_surface_ranks IN ITEMS 2 4)
     simplefluid_add_mpi_test(NAME BoussinesqSpeciesFreeSurface_${_species_surface_ranks}procs
