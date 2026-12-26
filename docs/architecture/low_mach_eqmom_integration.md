@@ -90,6 +90,13 @@ performs the following steps.
    - Frozen pressure-projection coefficients (`theta`, `slip_volume_flux`, `pressure_rounding_flux`, and `material_volume_flux`) feed directly into `LowMachPressureEquation` (`Material` / `MaterialALE` for `NativeImplicit`; `KineticMaterial` / `AnchoredMaterialALE` for `KineticEuler` and `RealizableLinearSSPRK2`).
    - Transported species moles, count, internal energy, `advected_material_volume_m3`, and compact shape populate `TransportSnapshot` for the source stage!
 
+During capillary donor recovery, one temperature search uses the inversion
+and secondary rule of a single frozen native stock. Every trial evaluates
+surface tension, the gas EOS and branch admissibility at its own temperature.
+An unknown or changed rounding mode requires fresh certification. Publicly supplied
+rules and thermal replay records still require independent reconstruction
+and point-by-point validation.
+
 The kinetic trace and normal-speed exchanges use the largest active
 quadrature count seen on any rank so far in the interval. This width
 can grow when incoming populations mix. Each donor still carries its

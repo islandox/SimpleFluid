@@ -45,6 +45,7 @@ foreach(TEST_SRC IN LISTS TEST_SOURCES)
   if(TEST_NAME STREQUAL "testLowMachEqmomTransport")
     # The private transport sources call the same image-local EQMOM recovery as the solver.
     target_sources(${TEST_NAME} PRIVATE
+      ../../MoM/EqmomCapillaryThermodynamics.cc
       ../../MoM/quadratures/EqmomBetaReduction.cc
       ../../MoM/quadratures/EqmomInversion.cc
       ../../MoM/quadratures/details/EqmomCenteredInversion.cc

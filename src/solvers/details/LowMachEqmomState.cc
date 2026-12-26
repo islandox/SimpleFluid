@@ -1,14 +1,15 @@
 #include "solvers/details/LowMachEqmomState.hh"
 
 #include "FVM/ALEControlVolumeState.hh"
+#include "MoM/details/EqmomCapillaryFamily.hh"
+#include "MoM/quadratures/details/EqmomBetaReductionApply.hh"
 #include "equations/CollectiveValidation.hh"
 #include "equations/details/BoussinesqEqmomGeometry.hh"
-#include "MoM/quadratures/details/EqmomBetaReductionApply.hh"
 #include "geometry/GeometryExecutionGuard.hh"
 #include "solvers/details/LowMachQbmmArithmetic.hh"
 #include "utils/CompensatedSum.hh"
-#include "utils/details/Binary64Arithmetic.hh"
 #include "utils/Require.hh"
+#include "utils/details/Binary64Arithmetic.hh"
 
 #include <algorithm>
 #include <cmath>
@@ -77,14 +78,12 @@ struct SIMPLEFLUID_SOLVERS_LOCAL CaloricPoint
 };
 
 SIMPLEFLUID_SOLVERS_LOCAL CaloricPoint energy_point(const EqmomTransportFieldState& fields,
-    const EqmomFamilyCellState& cell, const EqmomExpandedMoments& expanded, const EqmomQuadratureRule& rule,
+    const std::optional<eqmom_thermal_detail::PreparedEqmomCapillaryFamily>& capillary, double pressure,
     std::span<const double> fractions, double mass, double temperature)
 {
-    const double pressure = cell.carrier_pressure_pa;
-    if (fields.surface_tension)
+    if (capillary)
     {
-        auto trial = solve_eqmom_capillary_family(*fields.schema, cell.number, cell.species_moles, expanded, rule,
-            *fields.gas, *fields.surface_tension, temperature, pressure, fields.branch, fields.domain);
+        auto trial = capillary->evaluate(*fields.surface_tension, temperature, pressure, fields.branch, fields.domain);
         return {temperature, trial.total_internal_energy_J, trial.dtotal_internal_energy_dT, trial.total_volume_m3,
             std::move(trial), {}};
     }
@@ -95,7 +94,8 @@ SIMPLEFLUID_SOLVERS_LOCAL CaloricPoint energy_point(const EqmomTransportFieldSta
 }
 
 SIMPLEFLUID_SOLVERS_LOCAL CaloricPoint recover_temperature(const EqmomTransportFieldState& fields,
-    const EqmomFamilyCellState& cell, const EqmomExpandedMoments& expanded, const EqmomQuadratureRule& rule,
+    const EqmomFamilyCellState& cell,
+    const std::optional<eqmom_thermal_detail::PreparedEqmomCapillaryFamily>& capillary,
     std::span<const double> fractions, double mass)
 {
     const auto& bounds = fields.gas->bounds();
@@ -109,7 +109,7 @@ SIMPLEFLUID_SOLVERS_LOCAL CaloricPoint recover_temperature(const EqmomTransportF
     const double target = cell.internal_energy_J;
     auto evaluate = [&](double temperature)
     {
-        auto p = energy_point(fields, cell, expanded, rule, fractions, mass, temperature);
+        auto p = energy_point(fields, capillary, cell.carrier_pressure_pa, fractions, mass, temperature);
         if (!(std::isfinite(p.energy) && std::isfinite(p.heat_capacity) && p.heat_capacity > 0 &&
                 std::isfinite(p.volume) && p.volume > 0))
             throw std::domain_error("EQMOM transport EOS has no stable caloric state.");
@@ -300,10 +300,16 @@ EqmomRecoveredCell recover_expanded_cell(const EqmomTransportFieldState& fields,
     const EqmomExpandedMoments& expanded, const EqmomFamilyInversion& inversion)
 {
     const auto& schema = *fields.schema;
-    const auto rule = build_eqmom_quadrature(schema, expanded, inversion);
+    std::optional<eqmom_thermal_detail::PreparedEqmomCapillaryFamily> capillary;
+    EqmomQuadratureRule ordinary;
+    if (fields.surface_tension && cell.prescribed_surface_tension_N_per_m == 0)
+        capillary.emplace(schema, cell.number, cell.species_moles, expanded, inversion, *fields.gas);
+    else
+        ordinary = build_eqmom_quadrature(schema, expanded, inversion);
+    const auto& rule = capillary ? capillary->rule() : ordinary;
     const double mass = certify_eqmom_mass(schema, cell.species_moles, expanded.moments).native_kg;
     require(std::isfinite(mass) && mass > 0, "EQMOM transport donor mass is unrepresentable.");
-    const auto fractions = mole_fractions(schema);
+    const auto fractions = capillary ? std::vector<double>{} : mole_fractions(schema);
     if (cell.prescribed_surface_tension_N_per_m > 0)
     {
         EqmomRecoveredCell result{cell.temperature_seed_K, 0.0, mass, {}};
@@ -327,7 +333,7 @@ EqmomRecoveredCell recover_expanded_cell(const EqmomTransportFieldState& fields,
             "Prescribed-carrier EQMOM volume is unrepresentable.");
         return result;
     }
-    auto thermal = recover_temperature(fields, cell, expanded, rule, fractions, mass);
+    auto thermal = recover_temperature(fields, cell, capillary, fractions, mass);
     EqmomRecoveredCell result{thermal.temperature, thermal.volume, mass, {}};
     result.samples.reserve(rule.points.size());
     if (thermal.capillary)

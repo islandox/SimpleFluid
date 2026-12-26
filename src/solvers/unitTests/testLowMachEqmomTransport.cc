@@ -1402,6 +1402,36 @@ TEST(LowMachEqmomTransportTest, PrescribedCarrierCapillarityUsesBetaAndGammaSamp
     }
 }
 
+TEST(LowMachEqmomTransportTest, CapillaryTemperatureTrialsUseTheCurrentSurfaceTension)
+{
+    Problem p(cartesian({0., 1.}), {beta(.25, 1.), tail(1.)});
+    check_ownership(*p.mesh, 1, 1);
+    p.fields.surface_tension = std::make_shared<const SurfaceTensionLaw>(
+        "linear-tension", 1, 1., 8., false, [](double t) { return SurfaceTensionPoint{.25 + t / 16., 1. / 16.}; });
+    auto moments = p.blank();
+    p.uniform(moments, 0, .25);
+    p.atom(moments, 1, .125, 0.);
+    for (std::size_t c = 0; c < p.fields.cells.size(); ++c)
+    {
+        p.set(c, moments);
+        auto& cell = p.fields.cells[c];
+        for (double seed : {1., 3.5})
+        {
+            cell.temperature_seed_K = seed;
+            const auto recovered = recover_eqmom_cell(p.fields, cell);
+            EXPECT_NEAR(recovered.temperature_K, reference_temperature, 128 * epsilon * reference_temperature);
+            ASSERT_EQ(recovered.samples.size(), 5u);
+            for (const auto& sample : recovered.samples)
+            {
+                // At the prescribed ideal-gas internal energy T = 2 and sigma = 3/8.
+                const double target = sample.point.physical_mass_kg * reference_temperature;
+                const double sphere = (4. / 3.) * std::numbers::pi * std::pow(sample.radius_m, 3);
+                EXPECT_NEAR((pressure + .75 / sample.radius_m) * sphere, target, 4e-12 * target);
+            }
+        }
+    }
+}
+
 TEST(LowMachEqmomTransportTest, CapillaryPacketsUseCurvatureAndRequireContinuousAdmission)
 {
     Problem admitted(cartesian({0., 1., 2.}), {beta(.25, 1.), tail(1.)});

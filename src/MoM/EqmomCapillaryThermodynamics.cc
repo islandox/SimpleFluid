@@ -1,5 +1,6 @@
 #include "MoM/EqmomCapillaryThermodynamics.hh"
 #include "MoM/details/EqmomCaloricRangeError.hh"
+#include "MoM/details/EqmomCapillaryFamily.hh"
 #include "MoM/details/EqmomThermalClosures.hh"
 
 #include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
@@ -7,6 +8,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cfenv>
 #include <cmath>
 #include <limits>
 #include <numbers>
@@ -615,6 +617,29 @@ EqmomCapillaryFamilyState solve_eqmom_capillary_family(const EqmomPopulationSche
     const auto fractions = number > 0 ? mole_fractions(schema) : std::vector<double>{};
     return evaluate_family(schema, number, total_mass, moments, rule, inversion, gas, fractions, surface_tension,
         temperature_K, carrier_pressure_pa, branch, domain, basis);
+}
+
+eqmom_thermal_detail::PreparedEqmomCapillaryFamily::PreparedEqmomCapillaryFamily(const EqmomPopulationSchema& schema,
+    double number, std::span<const double> species_moles, const EqmomExpandedMoments& moments,
+    const EqmomFamilyInversion& inversion, const MixtureThermodynamics& gas)
+    : d_schema(schema), d_number(number), d_species_moles(species_moles), d_moments(moments),
+      d_rule(build_eqmom_quadrature(schema, moments, inversion)), d_gas(gas), d_rounding_mode(std::fegetround()),
+      d_inversion(inversion), d_total_mass(schema.scaled_mass(species_moles) * schema.mass_scale_kg()),
+      d_fractions(mole_fractions(schema))
+{
+    (void) eqmom_pack_moments(schema, number, species_moles, moments);
+}
+
+EqmomCapillaryFamilyState eqmom_thermal_detail::PreparedEqmomCapillaryFamily::evaluate(const SurfaceTensionLaw& law,
+    double temperature_K, double carrier_pressure_pa, QbmmCapillaryBranchOptions branch,
+    EqmomCapillaryDomainPolicy domain) const
+{
+    // A trial can call supplied laws. Certify the inventory again if the rounding mode changed.
+    if (d_rounding_mode < 0 || std::fegetround() != d_rounding_mode)
+        return solve_eqmom_capillary_family(d_schema, d_number, d_species_moles, d_moments, d_rule, d_gas, law,
+            temperature_K, carrier_pressure_pa, branch, domain);
+    return evaluate_family(d_schema, d_number, d_total_mass, d_moments, d_rule, d_inversion, d_gas, d_fractions, law,
+        temperature_K, carrier_pressure_pa, branch, domain, QbmmCapillaryEnergyBasis::MechanicalGasInternalEnergy);
 }
 
 EqmomCapillaryEquilibriumState eqmom_thermal_detail::solve_eqmom_capillary_equilibrium(
