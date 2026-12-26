@@ -185,7 +185,26 @@ Unlabeled birth atoms and the products of coalescence and breakup use the Hermit
 
 A substepped source window separates conditional, mass-targeted cubic Beta1
 births in an overlapping family with pure-species implicit film and a dissolved
-lower outlet. The incoming distribution stays in the ordinary segment closure.
+lower outlet. The incoming distribution normally stays in the segment closure.
+There is one exception for temporal subdivision with a fixed mass-only film
+law. At a smooth join, the Hermite survival fraction of the outgoing label
+is quadratic in distance $d$ to the support edge. For outward motion its
+fractional loss rate grows as $1/d$. With Beta density proportional to
+$d^{b-1}$ the integral of that rate diverges for $b\le1$ (upper shape at a
+forward exit, lower shape at a backward exit). At a sharp cutoff, including
+the dissolution limit, loss over a displacement $d$ scales as $d^b$.
+Fitting the midpoint to a new Beta distribution can repeatedly refill this
+depleted edge.
+
+On a subdivided trial with no separate cohorts yet, if an incoming finite
+cubic Beta1 has such an edge, retain the entire certified continuous film
+result as positive packets. Both sides of each split then follow the same
+chronological history. An identity map preserves the original base. The
+first exposure still partitions the continuous distribution at preimages.
+Full and split paths still compare every required moment and directional
+transfer. Replaying a subdivided schedule uses the same rule. No packets
+survive the source window.
+
 For each realized birth, split the unit Beta distribution into 16 equal-probability
 panels. A positive two-point Gaussian rule on each restriction integrates raw
 powers through degree three, hence count, $M_1$, native $Z$ and physical kg.

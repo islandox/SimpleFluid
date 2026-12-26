@@ -265,6 +265,7 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL TrialMeasure
     WindowMeasure* end = nullptr;
     CohortCache* cache = nullptr;
     bool fixed_law = false;
+    bool subdivided = false;
 };
 
 struct SIMPLEFLUID_EQUATIONS_LOCAL BaseClosure

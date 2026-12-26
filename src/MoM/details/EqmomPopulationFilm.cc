@@ -241,6 +241,29 @@ struct FilmAllocations
     bool all_exit_lower;
 };
 
+// Near a smooth support exit the Hermite survival is quadratic in the
+// distance d to the edge. Its fractional loss rate scales as 1/d, which
+// is not integrable against a Beta endpoint of shape <= 1. A sharp cut
+// also removes a boundary layer of measure proportional to d^shape.
+// Refitting the depleted tail would expose it to this loss a second time.
+bool preserve_film_donors(const SourceWork& work)
+{
+    if (!work.measure.subdivided || !work.measure.fixed_law || work.base ||
+        !work.batch.film->values.target<eqmom_source_detail::FrozenMassFilmLaw>())
+        return false;
+    const auto& schema = work.schema;
+    for (std::size_t r = 0; r < schema.segments().size(); ++r)
+    {
+        const auto& inverted = work.pre.inversion.segments[r];
+        if (!schema.segment_is_cubic_beta1(r) || !inverted.active_components)
+            continue;
+        const auto& c = inverted.components.front();
+        if (c.width > 0. && std::min(c.local_mean, 1. - c.local_mean) <= c.width)
+            return true;
+    }
+    return false;
+}
+
 FilmAllocations allocate_film_routes(SourceWork& work, const FilmInputs& inputs,
     std::span<const EqmomSecondaryPoint> points, std::span<const FilmSample> samples, bool grouped)
 {
@@ -255,7 +278,9 @@ FilmAllocations allocate_film_routes(SourceWork& work, const FilmInputs& inputs,
     const double lower_mass = schema.segments().front().lower_mass_kg;
     bool all_exit_lower = work.overlap.has_value() || complete_dissolution ||
                           schema.lower_boundary_policy() == EqmomLowerBoundaryPolicy::ClosedPhysicalMinimum;
-    const auto base_size = work.base ? work.base_points : points.size();
+    // After subdivision keep the certified continuous panel destinations
+    // together through the window, including both sides of each split.
+    const auto base_size = grouped && preserve_film_donors(work) ? 0 : (work.base ? work.base_points : points.size());
     require(base_size <= points.size(), IntegrationFailure, "Missing EQMOM cohort donors.");
     const auto prior = points.size() - base_size;
     auto* successor = work.measure.end;
@@ -416,7 +441,10 @@ FilmAllocations allocate_film_routes(SourceWork& work, const FilmInputs& inputs,
         if (work.exact_film_identity && work.base)
             *successor = *work.measure.start;
         else if (work.exact_film_identity)
+        {
             successor->base = work.pre.moments;
+            successor->atoms.clear();
+        }
         // A refreshed stage may later observe packet weight. Only a
         // window with an immutable mass/regime law permits exact grouping.
         if (prior && successor->bands.empty() && work.measure.fixed_law &&

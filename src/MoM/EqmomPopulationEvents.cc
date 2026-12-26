@@ -643,7 +643,8 @@ EqmomPopulationAdvance advance_trial(const EqmomPopulationSchema& schema, const 
         if (measure.end && cohort_stage(schema, batch, occupied))
         {
             require(measure.cache && measure.end != measure.start, InvalidInput, "Invalid EQMOM window workspace.");
-            work.measure = {measure.start, &candidate, measure.cache, measure.fixed_law};
+            work.measure = measure;
+            work.measure.end = &candidate;
             candidate.base.moments.resize(schema.total_moment_width());
             if (occupied)
             {

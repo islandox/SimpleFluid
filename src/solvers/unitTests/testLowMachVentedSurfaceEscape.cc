@@ -2547,17 +2547,25 @@ struct NucleatingColumn
     MixtureVentedSurfaceOptions surface;
     std::unique_ptr<Coupler> controller;
     std::vector<double> onset_pressures;
+    struct FilmSample
+    {
+        double pressure, mass_upper_bound;
+    };
+    std::vector<FilmSample> film_samples;
 
     enum class Activation
     {
         Standard,
         NearThreshold,
-        Alternating
+        Alternating,
+        TraceFilm
     };
     static constexpr double close_pressure = pressure - 171., close_width = 5.;
+    static constexpr double film_birth_pressure = pressure - 125., film_birth_width = 5.;
     explicit NucleatingColumn(HeightCoupling coupling, double rate = maximum_birth_rate, bool grow = false,
         Activation law = Activation::Standard)
     {
+        const bool trace_film = law == Activation::TraceFilm;
         const auto fingerprint = catalog->fingerprint();
         const auto liquid = make_linear_compressible_mixture_liquid(catalog, thermo_domain,
             [](std::span<const double>)
@@ -2583,7 +2591,7 @@ struct NucleatingColumn
         options.eqmom_slip_laws = {
             nullptr, std::make_shared<const Flow::EqmomNativeSlipLaw>(Flow::EqmomNativeSlipLaw{"entrained nuclei", 1,
                          fingerprint, [](const EqmomSlipSample&, const EqmomSolverCell&) { return Vector{}; },
-                         [grow](std::size_t, const Vector&) { return grow ? .05 : 0.; }})};
+                         [grow, trace_film](std::size_t, const Vector&) { return grow || trace_film ? .05 : 0.; }})};
         options.qbmm_eos_law_identities = {
             ThermalLawIdentity{"linear compressible pool", 1, fingerprint}, std::nullopt};
 
@@ -2592,15 +2600,22 @@ struct NucleatingColumn
         for (std::size_t c = 0; c < mesh->num_owned_cells(); ++c)
         {
             const double volume = mesh->cell_volume(static_cast<LO>(c));
+            const double z = mesh->cell_centroid(static_cast<LO>(c)).z;
+            const double count = trace_film && z > .04 && z < .06 ? 1.e-6 : 0.;
+            const double gas_mass = count * nucleus_mass;
+            const double gas_moles = gas_mass / molar_mass;
+            const double liquid_mass = rho * (volume - gas_moles * gas_constant * temperature / pressure);
             const double dissolved = volume; // 1 mol/m³ of dissolved gas.
             auto& cell = initial.cells.emplace_back();
-            cell.phases = {{liquid, {volume * rho / molar_mass - dissolved, dissolved}, pressure,
-                               volume * rho * reference_energy, temperature},
-                {gas, {0., 0.}, pressure, 0., 0.}};
-            cell.phase_numbers = {std::nullopt, 0.};
-            cell.eqmom_shape = {
-                std::nullopt, eqmom_pack_moments(*family, 0., cell.phases[vapor].moles,
-                                  EqmomExpandedMoments{std::vector<double>(family->total_moment_width())})};
+            cell.phases = {{liquid, {liquid_mass / molar_mass - dissolved, dissolved}, pressure,
+                               liquid_mass * reference_energy, temperature},
+                {gas, {0., gas_moles}, pressure, gas_mass * reference_energy, count > 0. ? temperature : 0.}};
+            cell.phase_numbers = {std::nullopt, count};
+            EqmomExpandedMoments moments{std::vector<double>(family->total_moment_width())};
+            const auto raw = moments.segment(*family, 0);
+            for (std::size_t k = 0; k < raw.size(); ++k)
+                raw[k] = std::ldexp(count, -static_cast<int>(k)); // Monodisperse at x = 1/2.
+            cell.eqmom_shape = {std::nullopt, eqmom_pack_moments(*family, count, cell.phases[vapor].moles, moments)};
         }
         flow = std::make_shared<Flow>(mesh, std::vector{liquid, gas}, options);
         flow->initialize(initial);
@@ -2645,7 +2660,7 @@ struct NucleatingColumn
             {grow ? "nucleation followed by pressure-sensitive growth"
                   : "pressure threshold for dissolved gas nucleation",
                 static_cast<std::uint64_t>(rate) + 100000 * static_cast<std::uint64_t>(law), fingerprint},
-            [this, rate, grow, law](const MixtureEqmomContext& context)
+            [this, rate, grow, law, trace_film](const MixtureEqmomContext& context)
             {
                 EqmomEventBatch events;
                 // Pressure signals travel from the cooled base to the nucleating layer.
@@ -2655,6 +2670,33 @@ struct NucleatingColumn
                 const double p = context.phases[solution].absolute_pressure;
                 if (context.accepted_time >= interval)
                     onset_pressures.push_back(p);
+                if (trace_film)
+                {
+                    if (context.accepted_time < interval)
+                        return events;
+                    if (p < film_birth_pressure)
+                    {
+                        const double activation = -std::expm1((p - film_birth_pressure) / film_birth_width);
+                        events.birth_atoms.push_back({rate * activation, nucleus_mass, EqmomPhaseExchange::Dissolved});
+                    }
+                    else
+                    {
+                        // Existing bubbles still take up dissolved gas above the birth threshold.
+                        constexpr double equilibrium = .5;
+                        const double coefficient = 1.e-6 * std::exp(-.015 * (p - film_birth_pressure));
+                        const double volume = context.phase_volumes[solution];
+                        const double concentration =
+                            context.material.amount(*catalog, vapor_id, SpeciesPhase::Dissolved) / volume;
+                        // Area <= 1 m² per bubble and the implicit solve reduces this driving difference.
+                        const double mass_upper_bound = context.population.number * context.time_step * coefficient *
+                                                        (concentration - equilibrium) * molar_mass;
+                        film_samples.push_back({p, mass_upper_bound});
+                        events.film = EqmomImplicitFilm{vapor_id, volume,
+                            [coefficient](const EqmomSecondaryPoint& point, std::uint32_t)
+                            { return EqmomFilmValues{coefficient, 1. - point.local_coordinate, equilibrium}; }};
+                    }
+                    return events;
+                }
                 if (grow && context.accepted_time >= 2. * interval)
                 {
                     // Existing bubbles approach the upper support mass without
@@ -2766,6 +2808,74 @@ TEST_F(LowMachVentedSurfaceEscape, CoupledPicardNucleationClosesAfterActivationA
         EXPECT_LE(diagnostics.flow.maximum_event_residual, 1.);
         EXPECT_LE(diagnostics.flow.maximum_source_residual, 1.);
     }
+}
+
+TEST_F(LowMachVentedSurfaceEscape, CoupledPicardNucleationClosesAcrossFallingPressureWithTraceFilm)
+{
+    using Column = NucleatingColumn;
+    constexpr double birth_rate = 70000.;
+    Column column(HeightCoupling::CoupledPicard, birth_rate, false, Column::Activation::TraceFilm);
+    const auto lead = column.controller->advance(Column::interval);
+    EXPECT_EQ(lead.population_births[vapor], 0.);
+    const auto before = column.inventory(column.flow->state());
+    const auto saved = column.controller->serialize_coupled_restart();
+    const auto epoch = column.mesh->geometry_epoch();
+
+    const auto trial = column.controller->preview(Column::interval);
+    const auto& diagnostics = trial.diagnostics();
+    RecordProperty("source_evaluations", diagnostics.flow.source_evaluations);
+    check_coupled_height_work(trial, Column::corrector_budget);
+    EXPECT_EQ(column.controller->serialize_coupled_restart(), saved);
+    EXPECT_EQ(column.mesh->geometry_epoch(), epoch);
+    EXPECT_TRUE(vented_detail::satisfies_flow_gates(column.flow->options(), diagnostics.flow));
+    EXPECT_LE(diagnostics.flow.maximum_source_residual, 1.);
+    EXPECT_LE(diagnostics.flow.maximum_event_residual, 1.);
+    EXPECT_LE(diagnostics.flow.maximum_thermal_residual, 1.);
+
+    // After a birth sample, two successive source evaluations remain above onset
+    // while pressure falls. Only the trace film law can add gas in this pair.
+    const auto& pressures = column.onset_pressures;
+    bool seen_birth = false, found_film_pair = false;
+    for (std::size_t i = 1; i < pressures.size(); ++i)
+    {
+        const double previous = pressures[i - 1], current = pressures[i];
+        seen_birth |= previous < Column::film_birth_pressure;
+        if (!seen_birth || previous <= current || current < Column::film_birth_pressure)
+            continue;
+        const auto& film = column.film_samples;
+        const auto a = std::ranges::find(film, previous, &Column::FilmSample::pressure);
+        const auto b = std::ranges::find(film, current, &Column::FilmSample::pressure);
+        if (a == film.end() || b == film.end())
+            continue;
+        EXPECT_GT(a->mass_upper_bound, 0.);
+        EXPECT_GT(b->mass_upper_bound, 0.);
+        const double film_volume_bound = std::max(a->mass_upper_bound, b->mass_upper_bound) * Column::gas_constant *
+                                         Column::temperature / (Column::molar_mass * current);
+        const double compression = Column::area * (Column::depth / 4.) * Column::compressibility * (previous - current);
+        EXPECT_LT(film_volume_bound, .01 * compression);
+        found_film_pair = true;
+        break;
+    }
+    EXPECT_EQ(total(*column.mesh, int(found_film_pair)), 1);
+
+    const double local_births =
+        pressures.empty() || pressures.back() >= Column::film_birth_pressure
+            ? 0.
+            : -Column::interval * birth_rate *
+                  std::expm1((pressures.back() - Column::film_birth_pressure) / Column::film_birth_width);
+    const double births = total(*column.mesh, local_births);
+    ASSERT_GT(births, 0.);
+    const auto after = column.inventory(trial.state());
+    const double transfer = births * Column::nucleus_mass / Column::molar_mass;
+    near(diagnostics.population_births[vapor], births, births);
+    near(after.count - before.count, births, births);
+    near(after.gas_moles - before.gas_moles, transfer, transfer);
+    near(before.dissolved_moles - after.dissolved_moles, transfer, transfer);
+    near(after.solvent_moles, before.solvent_moles, before.solvent_moles);
+    near(after.energy - before.energy, Column::cooling + diagnostics.flow.pressure_work, Column::cooling);
+    EXPECT_EQ(diagnostics.flow.eqmom_escape[vapor].value().mass_kg, 0.);
+    column.controller->commit(trial);
+    EXPECT_EQ(column.flow->state().time, 2. * Column::interval);
 }
 
 TEST_F(LowMachVentedSurfaceEscape, CoupledPicardNearThresholdBirthResolvesTheCarrierAndRechecksSources)

@@ -462,7 +462,8 @@ struct LeafWitness
             CohortCache cache;
             replay = advance_trial(schema, before, population, batch, controls.source, reduction, reduce_resolved,
                 {.routed_policy = policy,
-                    .measure = measure.end ? TrialMeasure{measure.start, &scratch, &cache, measure.fixed_law}
+                    .measure = measure.end ? TrialMeasure{measure.start, &scratch, &cache, measure.fixed_law,
+                                                 measure.subdivided}
                                            : TrialMeasure{}});
             const auto same = [](double a, double b)
             { return std::bit_cast<std::uint64_t>(a) == std::bit_cast<std::uint64_t>(b); };
@@ -615,7 +616,7 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
         }
         WindowMeasure coarse, midpoint;
         const auto path = [&](const WindowMeasure& from, WindowMeasure& to)
-        { return cache ? TrialMeasure{&from, &to, cache, !stage_events} : TrialMeasure{}; };
+        { return cache ? TrialMeasure{&from, &to, cache, !stage_events, depth > 0} : TrialMeasure{}; };
         // Keep the actual refreshed batches in the ordinary trial slots.
         // Diagnostics never repeat stage callbacks or collect extra receipts.
         EqmomEventBatch whole;

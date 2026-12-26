@@ -291,6 +291,120 @@ TEST(EqmomOverlapTest, NativeStationaryFilmKeepsBothLabelsBitwiseAtEveryJoin)
     }
 }
 
+TEST(EqmomOverlapTest, RefinedFilmMovesTheIncomingSingularTailOnlyOnce)
+{
+    namespace Steps = eqmom_source_detail;
+    const auto schema = eqmom_test::native_overlap_schema();
+    eqmom_test::NativeOverlapInput input(schema);
+    const auto& donor = schema.segments().front();
+    const double lo = std::cbrt(donor.lower_mass_kg), hi = std::cbrt(donor.upper_mass_kg);
+    const double edge = std::cbrt(schema.segments()[1].lower_mass_kg);
+    // X = 1 - U^5 for a uniform U has Beta(1, 1/5) density.
+    auto block = input.moments.segment(schema, 0);
+    block[0] = 1.;
+    block[1] = 1. / 1.2;
+    const double second = block[1] * 2. / 2.2, third = second * 3. / 3.2;
+    block[2] = (3. * lo * second + (hi - lo) * third) / (3. * lo + hi - lo);
+    constexpr double dissolved = 1.e-6;
+    input.pack(dissolved);
+    const double delta = donor.upper_mass_kg * 1.e-4;
+    auto events = batch(schema);
+    events.duration_s = 1.;
+    events.lower_outlet = EqmomPhaseExchange::Dissolved;
+    events.birth_equilibrium_mol_per_m3 = 2. * dissolved;
+    events.birth_kernels.push_back(make_eqmom_beta_birth_for_mean_mass(schema, 1., donor.upper_mass_kg / 8.,
+        {EqmomBetaBirthWidthBasis::FractionOfNearestEndpointDistance, .01}, EqmomPhaseExchange::Dissolved));
+    events.film = EqmomImplicitFilm{7, 1.,
+        Steps::FrozenMassFilmLaw(
+            +[](double, std::uint32_t, double k) { return EqmomFilmValues{k, 1., 0.}; },
+            delta / (eqmom_test::hydrogen_kg_per_mol * dissolved))};
+    EqmomSubstepControls controls{.relative_tolerance = .02, .absolute_moment_tolerance = 0., .max_halvings = 0};
+    Steps::SubstepSchedule schedule;
+    const auto solve = [&]
+    {
+        return Steps::advance_window_substepped(
+            schema, input.species, input.population, events, controls, {}, &schedule);
+    };
+    EXPECT_EQ(solve().status, EqmomEventStatus::StepSizeExhausted);
+    EXPECT_TRUE(schedule.leaves.empty());
+    controls.max_halvings = 4;
+    const auto result = solve();
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    ASSERT_FALSE(schedule.leaves.empty());
+
+    // Independently integrate the conditional Hermite loss on the original
+    // distribution. Depletion changes the imposed displacement by less than 1e-12.
+    const auto survival = [&](double root)
+    {
+        if (root <= edge)
+            return 1.;
+        if (root >= hi)
+            return 0.;
+        const double u = (hi - root) / (hi - edge);
+        return u * u * (3. - 2. * u);
+    };
+    double expected = 0.;
+    constexpr int panels = 16384;
+    for (int i = 0; i < panels; ++i)
+    {
+        const double root = hi - (hi - lo) * std::pow((i + .5) / panels, 5);
+        const double moved = survival(std::cbrt(root * root * root + delta));
+        expected += moved == 0. ? 1. : 1. - moved / survival(root);
+    }
+    expected /= panels;
+    const auto& transfer = result.crossings.front();
+    EXPECT_NEAR(transfer.forward_count, expected, controls.relative_tolerance * expected);
+    EXPECT_EQ(transfer.backward_count, 0.);
+    EXPECT_NEAR(result.endpoint->population.number, 1., 4096 * std::numeric_limits<double>::epsilon());
+    const auto gas = [&](const CellSpeciesState& state)
+    { return state.amount(schema.catalog(), 7, Phase::Dispersed, schema.population()); };
+    const double uptake = delta / eqmom_test::hydrogen_kg_per_mol;
+    EXPECT_NEAR(gas(result.endpoint->species) - gas(input.species), uptake, 1.e-8 * uptake);
+    const auto repeated = solve();
+    ASSERT_TRUE(repeated.accepted()) << repeated.diagnostic;
+    EXPECT_EQ(repeated.endpoint->moments, result.endpoint->moments);
+    EXPECT_EQ(repeated.crossings.front().forward_count, transfer.forward_count);
+}
+
+TEST(EqmomOverlapTest, RefinedFilmDoesNotRepopulateTheDissolutionCut)
+{
+    namespace Steps = eqmom_source_detail;
+    const auto schema = eqmom_test::native_overlap_schema();
+    eqmom_test::NativeOverlapInput input(schema);
+    const auto& donor = schema.segments().front();
+    const double lo = std::cbrt(donor.lower_mass_kg), hi = std::cbrt(donor.upper_mass_kg);
+    // Beta(1/3, 1) has raw powers E[X^k] = 1 / (3k + 1).
+    auto block = input.moments.segment(schema, 0);
+    block[0] = 1.;
+    block[1] = .25;
+    block[2] = (3. * lo / 7. + (hi - lo) / 10.) / (2. * lo + hi);
+    input.pack(0.);
+    const double loss = donor.lower_mass_kg * .5;
+    auto events = batch(schema);
+    events.duration_s = 1.;
+    events.lower_outlet = EqmomPhaseExchange::Dissolved;
+    events.birth_equilibrium_mol_per_m3 = 2.;
+    events.birth_kernels.push_back(make_eqmom_beta_birth_for_mean_mass(schema, 1., donor.upper_mass_kg / 8.,
+        {EqmomBetaBirthWidthBasis::FractionOfNearestEndpointDistance, .01}, EqmomPhaseExchange::Dissolved));
+    events.film = EqmomImplicitFilm{7, 1.,
+        Steps::FrozenMassFilmLaw(
+            +[](double, std::uint32_t, double k) { return EqmomFilmValues{k, 1., 1.}; },
+            loss / eqmom_test::hydrogen_kg_per_mol)};
+    const EqmomSubstepControls controls{.relative_tolerance = .02, .absolute_moment_tolerance = 0., .max_halvings = 12};
+    const auto result = Steps::advance_window_substepped(schema, input.species, input.population, events, controls, {});
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    EXPECT_GT(result.refinements, 0u);
+    const double cut = (std::cbrt(donor.lower_mass_kg + loss) - lo) / (hi - lo);
+    const double expected = 1. - std::cbrt(cut);
+    EXPECT_NEAR(result.endpoint->population.number, expected, controls.relative_tolerance * expected);
+    double exited = 0.;
+    for (const auto& leg : result.replay)
+        for (const auto& allocation : leg->allocations)
+            if (allocation.kind == EqmomAllocationKind::LowerOutlet)
+                exited += allocation.count;
+    EXPECT_NEAR(result.endpoint->population.number + exited, 1., 4096 * std::numeric_limits<double>::epsilon());
+}
+
 TEST(EqmomOverlapTest, NativeExhaustedMiddleDonorKeepsSimultaneousIncomingMaterial)
 {
     const auto schema = eqmom_test::native_overlap_schema();

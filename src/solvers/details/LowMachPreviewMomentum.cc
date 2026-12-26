@@ -305,8 +305,8 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::finish_face_momentum(
 double vented_detail::CoupledStep::GasResponse::update(
     double p, double source, double mass, double volume, double fixed_compliance, bool producing)
 {
-    // A disappearing phase uses the last occupied specific volume. Difference
-    // the source mass alone, since the EOS already differentiates fixed stock.
+    // Keep the last occupied specific volume across phase disappearance.
+    const double prior_specific_volume = specific_volume;
     if (mass > 0.)
         specific_volume = volume / mass;
     if (source == 0. && source_mass == 0.)
@@ -316,19 +316,53 @@ double vented_detail::CoupledStep::GasResponse::update(
         // previous secant instead of removing its whole diagonal at once.
         slope = p < pressure ? .5 * slope : 0.;
     }
-    else if (pressure > 0. &&
-             std::abs(p - pressure) > std::sqrt(std::numeric_limits<double>::epsilon()) * std::max(p, pressure))
+    else if (pressure > 0.)
     {
-        const double response = specific_volume * ((source_mass - source) / (p - pressure));
-        if (std::isfinite(response) && response >= 0.)
+        const double dp = p - pressure;
+        constexpr double eps = std::numeric_limits<double>::epsilon();
+        const double resolution = std::sqrt(eps);
+        const bool resolved_pressure = std::abs(dp) > resolution * std::max(p, pressure);
+        const bool resolved_source = forming && producing && slope > fixed_compliance &&
+                                     std::abs(dp) > 64. * eps * std::max(p, pressure) &&
+                                     std::abs(source_mass - source) > resolution * std::max(source_mass, source);
+        if (resolved_pressure || resolved_source)
         {
-            // Two samples on a nearly flat part of a birth law can lose
-            // most of a resolved response just as pressure rises towards
-            // shutoff. Limit the loss only below the geometric mean of
-            // the preceding dominant slope and fixed-stock compliance.
-            const bool collapse = forming && producing && p > pressure && slope > fixed_compliance &&
-                                  response < slope / 2. && response < std::sqrt(slope) * std::sqrt(fixed_compliance);
-            slope = collapse ? slope / 2. : response;
+            // On shutoff the remaining film population can have a very
+            // different volume per mass. Value the lost source on the
+            // forming side of the switch, as on activation.
+            const double active_volume = forming && !producing ? prior_specific_volume : specific_volume;
+            double response = active_volume * ((source_mass - source) / dp);
+            // For a mixed stock the mean specific volume can overestimate
+            // the marginal volume of a newborn. Compare both trial volumes
+            // at the same transported mass, limiting the change to a factor two.
+            if (forming && producing && mass > source && response > fixed_compliance)
+            {
+                const double mixed =
+                    response + (prior_specific_volume - specific_volume) * ((mass - source + source_mass) / dp);
+                if (mixed > fixed_compliance && mixed >= response / 2. && mixed < response)
+                    response = mixed;
+            }
+            // A film can continue to exchange material without any births.
+            // If both source volumes fit inside the fixed-stock compression
+            // over this pressure interval, their secant samples the inactive
+            // branch. Retain the same decaying response as for a dry cell.
+            const bool inactive = !forming && !producing && slope > fixed_compliance && p < pressure &&
+                                  specific_volume * std::max(std::abs(source_mass), std::abs(source)) <=
+                                      fixed_compliance * (pressure - p);
+            if (inactive && std::isfinite(response) && std::abs(response) < slope / 2.)
+                slope *= .5;
+            else if (std::isfinite(response) && response >= 0. &&
+                     (resolved_pressure || (response >= slope / 2. && response / 2. <= slope)))
+            {
+                // Two samples on a nearly flat part of a birth law can lose
+                // most of a resolved response just as pressure rises towards
+                // shutoff. Limit the loss only below the geometric mean of
+                // the preceding dominant slope and fixed-stock compliance.
+                const bool collapse = forming && producing && p > pressure && slope > fixed_compliance &&
+                                      response < slope / 2. &&
+                                      response < std::sqrt(slope) * std::sqrt(fixed_compliance);
+                slope = collapse ? slope / 2. : response;
+            }
         }
     }
     pressure = p;
@@ -422,7 +456,8 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
                         // Only the projection Jacobian changes. The target, measured
                         // volumes, pressure work and physical residuals remain intact.
                         const auto& phase = trial.cells[c].phases[a];
-                        const auto& species = phase.thermodynamics->catalog().species();
+                        const auto& catalog = phase.thermodynamics->catalog();
+                        const auto& species = catalog.species();
                         NativeSum source_mass;
                         for (size_t s = 0; s < species.size(); ++s)
                             source_mass += source_stage_detail::species_packet(sources, c, a, s) * species[s].molarMass;
@@ -441,6 +476,21 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::recover_properties(
                         const double p =
                             forming ? guess.phases.at(eqmom_sources->dissolved_phase).absolute_pressure
                                     : history.thermodynamic_guess.thermodynamic_pressure + guess.mechanical_pressure;
+                        if (forming && response.pressure == 0. && mass > 0.)
+                        {
+                            // Before the first pair, use unit logarithmic pressure sensitivity
+                            // of the dissolved stock at equilibrium (linear solubility scale).
+                            const auto& receipt = *eqmom_sources->cells[c][a];
+                            if (receipt.predecessor.population.number > 0. && !receipt.replay.empty() &&
+                                receipt.replay.front()->dissolved_film)
+                            {
+                                const auto s = catalog.index(receipt.replay.front()->dissolved_film->species);
+                                const double donor = receipt.dissolved_predecessor_moles[s] * species[s].molarMass;
+                                const double seed = (phase_volume / mass) * (donor / p);
+                                if (std::isfinite(seed))
+                                    response.slope = seed;
+                            }
+                        }
                         momentum.volume_susceptibility[c] += response.update(
                             p, source_mass.value(), mass, phase_volume, -thermal[c].derivative, forming);
                     }

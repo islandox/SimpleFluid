@@ -194,27 +194,66 @@ receipts with net gas production, pair the source with the liquid pressure
 supplied to the rate law. On the first active sweep this pressure can
 still differ from the projected transport pressure. Convert the slope
 to a volume derivative with the most recent occupied specific volume.
-Differencing source mass excludes the fixed-stock pressure response
-already in the EOS derivative.
-Use only finite nonnegative estimates from resolved pressure differences.
-Retain the last stabilizing estimate across a switch. When two consecutive
-samples have zero source, their secant describes only the inactive side.
-If pressure is falling back towards activation, halve the last slope
-on each such sweep. Otherwise clear it. This bounds the loss of the
-pressure response without keeping a permanent response on the inactive
-side. This numerical derivative
-changes only the pressure correction. The measured EOS volumes, physical
-continuity target, source receipts and pressure work use the actual
-transported and reacted state. The next source guess uses the same
-projected carrier pressure as transport.
+Write $s$ for integrated gas source mass, $v$ for specific volume and
+$\Delta p=p-p_{\rm prev}$. The ordinary estimate is
+$b=v(s_{\rm prev}-s)/\Delta p$. Let $B$ be the previous source response
+and $C_0$ the fixed-stock EOS compliance, both in m³/Pa. A forming
+sample has positive birth receipts and positive net gas production.
+Across a switch, use the forming sample's specific volume in $b$ in
+either direction. On shutoff the remaining bubbles can have very
+different masses and capillary pressures from the lost nuclei.
+
+On the first sample there is no pressure difference. If this sample
+is forming on an existing population and its first substep records
+dissolved film exchange, initialize $B=v m_d/p$, where
+$m_d$ is that species' dissolved mass before the population stage.
+This is the compliance scale for a dissolved inventory proportional to
+pressure at equilibrium (unit logarithmic sensitivity). It supplies a
+first projection guess without evaluating the rate law again or assuming
+the rate law must follow this proportionality. All other first samples
+start with zero source response. Subsequent samples use the measured
+secants below. The donor scale uses the existing provisional source
+receipt and adds no restart state.
+
+When two forming samples include pre-existing gas, the mean specific
+volume can overstate the marginal volume of new bubbles. For positive
+transported mass $m_a=m-s$ and $b>C_0$, also compare both populations
+at the same transported mass,
+
+$$
+b_m=b+(v_{\rm prev}-v)(m_a+s_{\rm prev})/\Delta p.
+$$
+
+Use this estimate only if $b_m>C_0$ and $b/2\le b_m<b$. This bounds
+the influence of changes in composition, temperature and EOS compression
+on the source estimate. The fixed-stock EOS derivative stays in the
+pressure equation.
+
+Use only finite nonnegative estimates. Normally require
+$|\Delta p|>\sqrt{\epsilon}\max(p,p_{\rm prev})$ for binary64 precision
+$\epsilon$. A steep birth law can still give a resolved source difference
+at smaller pressure changes. For two forming samples with $B>C_0$,
+also admit a slope in $[B/2,2B]$ if
+$|\Delta p|>64\epsilon\max(p,p_{\rm prev})$ and
+$|s-s_{\rm prev}|>\sqrt{\epsilon}\max(s,s_{\rm prev})$.
+
+Two consecutive zero sources sample only the inactive side. Halve $B$
+while pressure falls back towards activation and clear it otherwise.
+Film exchange can persist above the birth threshold. For two nonforming
+samples with falling, resolved pressure and $B>C_0$, also halve $B$
+if the finite secant has $|b|<B/2$ and
+$v\max(|s|,|s_{\rm prev}|)\le C_0|\Delta p|$. This compares the source
+volumes with compression over the same pressure interval. It preserves
+the full film exchange while avoiding abrupt loss of the activation
+response. The measured volumes, physical continuity target, source
+receipts and pressure work use the actual transported and reacted state.
+The next source guess uses the same projected carrier pressure as transport.
 
 On the nearly flat part of a birth law a small pressure increase can
 produce a much smaller secant just before nucleation shuts off. Dropping
 the previous response in one projection can then drive the next pressure
-past the activation threshold. Let $B$ be the preceding gas source
-response, $b$ the new stabilizing secant and $C_0$ the cell's fixed-stock
-EOS compliance, all in m³/Pa. When consecutive samples both have positive
-births and net gas production, pressure rises and $B > C_0$, use
+past the activation threshold. When two consecutive samples are forming,
+pressure rises and $B > C_0$, use
 $\max(b,B/2)$ if $b < \sqrt{B}\sqrt{C_0}$. For positive compliances
 the threshold lies halfway between $B$ and $C_0$ on a logarithmic
 axis. Pressure reversal or a change in birth activity restores the
