@@ -57,6 +57,23 @@ struct EqmomJoinTransferEvaluation
 
 namespace eqmom_join_detail
 {
+// A compact native record owns its lossless expansion through its shared
+// handle. Keep the public record layout independent of the storage policy.
+struct NativeReplayOwner
+{
+    using Visitor = std::function<void(const EqmomFrozenAllocationReceipt&)>;
+    const EqmomSubstepReplayRecord* record;
+    std::function<void(const EqmomPopulationSchema&, const EqmomSubstepReplayRecord&, const Visitor&, bool)> visit;
+    std::size_t tail;
+    void operator()(const EqmomSubstepReplayRecord* p) const { delete p; }
+};
+
+inline const NativeReplayOwner* native_replay(const std::shared_ptr<const EqmomSubstepReplayRecord>& record)
+{
+    const auto* owner = std::get_deleter<NativeReplayOwner>(record);
+    return owner && owner->record == record.get() ? owner : nullptr;
+}
+
 // Operator time is not elapsed time. Validate both edges of each split
 // group, including the only legal omissions (a vacant collision donor).
 inline void validate_chronology(
@@ -203,14 +220,14 @@ private:
         if (substep->stage == EqmomReplayStage::Unsplit || substep->stage == EqmomReplayStage::FilmAndBirths)
             duration += substep->duration_s;
         previous = substep.get();
-        for (const auto& route : substep->allocations)
+        const auto add = [&](const EqmomFrozenAllocationReceipt& route)
         {
             if (route.kind != EqmomAllocationKind::FilmDestination)
-                continue;
+                return;
             const auto final = eqmom_join_detail::film_recipient(schema, route);
             const auto donor = *route.donor_segment;
             if (donor == final)
-                continue;
+                return;
             const auto donor_velocity = velocity(donor, route.donor_mass_kg);
             if (!std::ranges::all_of(donor_velocity, [](double component) { return std::isfinite(component); }))
                 throw std::invalid_argument("Invalid EQMOM physical donor velocity.");
@@ -223,7 +240,13 @@ private:
                 for (std::size_t d = 0; d < donor_velocity.size(); ++d)
                     totals.impulse[d].add({route.count, mass, donor_velocity[d]});
             }
-        }
+        };
+        const auto* native = eqmom_join_detail::native_replay(substep);
+        if (native && substep->stage == EqmomReplayStage::FilmAndBirths)
+            native->visit(schema, *substep, add, false);
+        else
+            for (const auto& route : substep->allocations)
+                add(route);
     }
     EqmomJoinTransferEvaluation result{duration.value(), {}};
     if (!std::isfinite(result.duration_s))

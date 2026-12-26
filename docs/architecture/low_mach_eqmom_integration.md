@@ -146,11 +146,42 @@ sectional source.
 - **Step doubling & corrector schedule retention**:
   - When substepping is enabled, call `advance_eqmom_population_substepped` (preserving `EqmomSubstepControls::beta_reduction`).
   - Retain accepted per-cell step-doubling schedules across transport/source correctors **within the active timestep only**; re-verify against each corrector's actual predecessor and discard all tentative schedules upon step acceptance or rejection.
-- The source stage retains `EqmomPopulationAdvance::replay`, predecessor and
+- The source stage retains the ordered substep handles, predecessor and
   successor moments, and their quadrature rules. The coupled trial exposes the
   immutable receipt through `eqmom_source_receipt()`.
   `Diagnostics::eqmom_reservoir_energy` reports the net pressure-replayed
   sectional reservoir enthalpy in joules.
+
+### Native replay ownership
+
+The preview and reacting controller share one immutable source batch.
+After saving the gross-event comparison channels they release their
+references to the superseded batch before forming the next candidate.
+The dyadic schedule survives across correctors. A separately retained
+trial keeps its own batch alive through rollback and subsequent previews.
+
+Preserve the shared record handles when passing substeps to
+`evaluate_eqmom_thermal_replay`. Their ownership includes the
+[compact replay data](qbmm_kernel.md#native-replay-storage).
+A detached value copy of a record is insufficient for that purpose.
+Read `stage`, `coalescence_count` and `breakup_count` directly from each
+record. Split collision stages carry no material allocations. Compacted
+grouped film exposes separate sums of the original diagnostic
+`family_mole_change` by uptake, shrinkage and lower exit, followed by
+the original birth entries. These sums support directional material
+accounting. Pass the same handles to `evaluate_eqmom_join_transfers`
+to recover the original routed geometry for momentum diagnostics. Use the thermal evaluator for individual packet geometry and
+energy. The physical inventory and convergence checks use the original
+ordered exchanges before compaction. No replay storage enters restart.
+
+Large grouped film windows need writable temporary storage on the
+executing rank. Set `TMPDIR` to a disk-backed directory with space for
+the active windows when memory is limited. A memory-backed temporary
+filesystem charges the archive against host memory. The solver creates
+a private file on demand and unlinks it before writing. A retained trial
+keeps its descriptors live until the last record owner releases them.
+I/O failure rejects the candidate through the existing source or thermal
+error path. There is no restart dependency on temporary files.
 
 ### Resolution of directional gross events
 

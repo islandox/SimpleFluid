@@ -295,6 +295,52 @@ A failed composition publishes no endpoint, material, schedule or replay.
 All stage metadata is transient. The v14 archive and schema fingerprint
 are unchanged. C++ consumers must rebuild for the additional replay field.
 
+#### Native replay storage
+
+Standalone population advances retain every allocation. A native Low-Mach
+source worker totals the original signed and gross channels, including
+individual exit masses, in order. After a full-versus-halves comparison
+passes, it compacts both accepted halves before advancing another leaf.
+A single-step source does the same after endpoint certification.
+Rejected windows discard their partial sums and storage. This preserves
+the adaptive comparison, accepted quadrature, material steps, anchor
+chronology and reduction policy.
+
+A collision stage indexes distinct (mass, segment) donors from **both**
+Euler evaluations. Each active event stores two indices and the exact
+half-weight count. For a breakup the second index identifies the first
+daughter. Addition recovers a merged mass and subtraction recovers its
+complement for a breakup. Overlap routing uses twice the stored weight
+before halving each routed branch, preserving the original rounding.
+Storage for arbitrary pair weights still scales with active pairs. The
+stage uses contiguous arrays without a heap allocation for each pair or
+a retained list of product destinations.
+
+For grouped overlap film with no upper exit, each resize stores the
+original count, segment and two masses. The same frozen retention flags
+recover the ordered film destinations. The pure-species mass law recovers
+the observation for each resize and lower exit. Birth allocations and
+their declared destinations follow the film packets unchanged. Other
+film stages retain their full records.
+
+A long refined window can expose many distinct masses as successive
+birth cohorts grow. Each cell and family keeps up to 256 KiB of compact
+resize packets in memory. On exceeding that budget, subsequent film
+stages use consecutive ranges in one private temporary file. The record
+keeps its range and shared ownership of the file. Positional reads avoid
+a shared seek cursor. There is no lossy encoding or new numerical gate.
+The bound applies to retained film geometry only. Index arrays, moments,
+current integration and pressure scratch, and requested public diagnostic
+results have separate lifetimes.
+
+Before releasing the original arrays, compare every regenerated entry
+with the original in order and certify the mapped moments and destination
+marginals. Each native pressure probe still checks donor and product
+thermodynamic domains, count, material, crossings, enthalpy and the
+pressure tangent. It streams collision events and releases expanded film
+data after one stage. The public thermal evaluator also reconstructs
+per-allocation diagnostics. See the [native receipt contract](low_mach_eqmom_integration.md#native-replay-ownership).
+
 #### Collision donor measure
 
 The [physical interaction factories](../modeling/eqmom_bubble_interactions.md)

@@ -171,6 +171,10 @@ struct ReplayControl
     std::string diagnostic{}, children{};
 };
 
+// Consume each accuracy-certified half-step while its raw packets are
+// local. The sink belongs to the disposable window candidate.
+using AcceptedStage = std::function<void(std::shared_ptr<const EqmomSubstepReplayRecord>&)>;
+
 struct SubstepSchedule
 {
     // Chronological accuracy-test intervals in the dyadic tree rooted at 1.
@@ -231,7 +235,7 @@ using NativeMaterialSteps = std::vector<NativeMaterialStep>;
     SubstepSchedule* schedule = nullptr, const EqmomBetaReductionPolicy* beta_reduction = nullptr,
     bool reduce_resolved = false, BoussinesqSourceReceipts* receipts = nullptr, NativeMaterialSteps* material = nullptr,
     PositiveRulePolicy routed_policy = PositiveRulePolicy::KernelAdapted, PanelStatistics* panel_stats = nullptr,
-    ReplayControl* replay = nullptr);
+    ReplayControl* replay = nullptr, const AcceptedStage& accepted = {});
 
 // Mixed-reference stepper for explicit regression controls only.
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_LOCAL EqmomPopulationAdvance advance_substepped(const EqmomPopulationSchema& schema,

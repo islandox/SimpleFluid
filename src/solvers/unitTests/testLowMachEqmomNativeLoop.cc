@@ -1,6 +1,7 @@
 /** @file testLowMachEqmomNativeLoop.cc
  * @brief Public standalone and analytical oracles for native Low-Mach sectional EQMOM.
  */
+#include "MoM/EqmomJoinTransfers.hh"
 #include "MoM/EqmomThermalReplay.hh"
 #include "equations/EqmomBubbleInteractions.hh"
 #include "solvers/LowMachEqmom.hh"
@@ -1348,22 +1349,52 @@ void check_capillary_replay(const Problem& p, const Coupler::Trial& trial)
             EXPECT_EQ(expected.anchors[j].step_id, record.replay[j]->step_id);
             EXPECT_EQ(expected.anchors[j].substep_id, record.replay[j]->substep_id);
         }
+        std::vector<double> replayed_coalescence(record.replay.size()), replayed_breakup(record.replay.size());
         for (const auto& material : expected.materials)
         {
             using enum EqmomAllocationKind;
             if (material.kind == Coalescence || material.kind == Breakup)
             {
-                EXPECT_EQ(material.donors.size(), material.kind == Coalescence ? 2u : 1u);
-                EXPECT_EQ(material.products.size(), material.kind == Coalescence ? 1u : 2u);
+                SCOPED_TRACE(
+                    testing::Message() << "substep " << material.substep << " allocation " << material.allocation);
+                const bool merger = material.kind == Coalescence;
+                EXPECT_EQ(material.donors.size(), merger ? 2u : 1u);
+                EXPECT_EQ(material.products.size(), merger ? 1u : 2u);
+                EXPECT_FALSE(material.counterpart);
                 EXPECT_TRUE(material.family_mole_change.empty());
                 EXPECT_EQ(material.family_energy_J, 0.);
-                const double temperature = expected.anchors.at(material.substep).temperature_K;
-                for (const auto& node : material.products)
+                EXPECT_EQ(material.counterpart_energy_J, 0.);
+                EXPECT_LT(material.substep, expected.anchors.size());
+                EXPECT_LT(material.substep, record.replay.size());
+                if (material.donors.empty() || material.substep >= expected.anchors.size() ||
+                    material.substep >= record.replay.size())
+                    continue;
+                const double count = material.donors.front().node.count;
+                EXPECT_GT(count, 0.);
+                (merger ? replayed_coalescence : replayed_breakup)[material.substep] += count;
+                const double temperature = expected.anchors[material.substep].temperature_K;
+                const auto total_kg = [&](const std::vector<EqmomGasReplayPoint>& points)
                 {
-                    EXPECT_GT(node.node.absolute_pressure_pa, pressure);
-                    relative(node.node.volume_m3, sphere_volume(node.node.mass_kg, temperature, pressure, tension));
-                }
+                    double kg = 0.;
+                    for (const auto& point : points)
+                    {
+                        const auto& node = point.node;
+                        EXPECT_EQ(node.count, count);
+                        EXPECT_GT(node.mass_kg, 0.);
+                        EXPECT_GT(node.absolute_pressure_pa, pressure);
+                        relative(node.volume_m3, sphere_volume(node.mass_kg, temperature, pressure, tension));
+                        kg += node.count * node.mass_kg;
+                    }
+                    return kg;
+                };
+                relative(total_kg(material.products), total_kg(material.donors), 0., 1e-13);
             }
+        }
+        for (std::size_t j = 0; j < record.replay.size(); ++j)
+        {
+            SCOPED_TRACE(j);
+            relative(replayed_coalescence[j], record.replay[j]->coalescence_count);
+            relative(replayed_breakup[j], record.replay[j]->breakup_count);
         }
         const auto& final = expected.final;
         relative(final.total_volume_m3, trial.transport_snapshot().new_control_volumes[c]);
@@ -1461,6 +1492,7 @@ void check_combined_source_replay(const Problem& p, const Coupler::Trial& trial,
             else
             {
                 EXPECT_FALSE(stage.dissolved_film);
+                EXPECT_EQ(stage.allocations.capacity(), 0u);
                 relative(stage.duration_s, .5 * film.duration_s);
                 relative(stage.start_time_s, clock + (j % 3 == 2 ? stage.duration_s : 0.), dt);
                 // In one C/B leg, unordered collisions scale with n^2 and breakups with n.
@@ -1529,6 +1561,72 @@ TEST_F(LowMachEqmomNativeLoop, FilmCoalescenceAndBreakupReplayInAcceptedOrder)
         double local_count_change = 0.;
         check_combined_source_replay(p, trial, adaptive, combined_coalescence, combined_breakup, local_count_change);
         relative(trial.diagnostics().population_number_changes.at(bubble_phase), sum(*p.mesh, local_count_change));
+    }
+}
+
+TEST_F(LowMachEqmomNativeLoop, OverlappingStrangStagesBoundRetainedPacketsAndReplayEveryTransfer)
+{
+    constexpr auto cube = EqmomCoordinateKind::CubeRootPhysicalMass;
+    const auto sections = make_eqmom_overlapping_segments({.125, 4., EqmomKernelKind::Beta, 1, 6, 0, cube},
+        {4., infinity, EqmomKernelKind::ShiftedGamma, 2, 5, 1, cube}, .6);
+    Problem p(
+        grid({0., 1., 2.}), [](Vector) { return Seed{{{.25, 1.}}, {}, {}, .5, .25}; }, Scheme::NativeImplicit, false,
+        true, sections, native_beta1_test::versions);
+    p.initialize();
+    auto options = p.reacting(
+        [](const MixtureEqmomContext& ctx)
+        {
+            EqmomEventBatch batch;
+            batch.collision_measure = EqmomCollisionMeasure::Secondary;
+            batch.coalescence.constant = .125;
+            batch.lower_outlet = EqmomPhaseExchange::Dissolved;
+            batch.film = EqmomImplicitFilm{dissolved_species, ctx.phase_volumes[liquid_phase],
+                [](const EqmomSecondaryPoint& point, std::uint32_t)
+                { return EqmomFilmValues{.03125, point.physical_mass_kg, 0.}; }};
+            return batch;
+        });
+    options.eqmom_substep_controls.emplace().relative_tolerance = .02;
+    Coupler coupling(p.flow, options);
+    const auto before = totals(p, p.flow->state());
+    const auto trial = coupling.preview(dt);
+    check_source_balance(p, trial, before, .25);
+    check_capillary_replay(p, trial);
+    for (const auto& row : trial.eqmom_source_receipt()->cells)
+    {
+        const auto& receipt = row[bubble_phase].value();
+        ASSERT_GE(receipt.replay.size(), 6u);
+        double merged = 0., uptake = 0., forward = 0., kg = 0.;
+        for (const auto& stage : receipt.replay)
+        {
+            if (stage->stage == EqmomReplayStage::FilmAndBirths)
+            {
+                ASSERT_TRUE(stage->dissolved_film);
+                ASSERT_TRUE(stage->dissolved_film->grouped_material);
+                ASSERT_EQ(stage->allocations.size(), 1u);
+                EXPECT_NE(eqmom_join_detail::native_replay(stage), nullptr);
+                forward += stage->crossings.front().forward_count;
+                kg += stage->crossings.front().left_incidence.front();
+                const auto& exchange = stage->allocations.front();
+                EXPECT_EQ(exchange.kind, EqmomAllocationKind::Film);
+                EXPECT_GT(exchange.family_mole_change.at(1), 0.);
+                uptake += exchange.family_mole_change[1];
+            }
+            else
+            {
+                EXPECT_EQ(stage->allocations.capacity(), 0u);
+                EXPECT_GT(stage->coalescence_count, 0.);
+                merged += stage->coalescence_count;
+            }
+        }
+        const auto transfers = evaluate_eqmom_join_transfers(
+            *p.family, receipt.replay, [](std::size_t, double) { return std::array{2., 0., 0.}; });
+        ASSERT_EQ(transfers.joins.size(), 1u);
+        EXPECT_GT(forward, 0.);
+        relative(transfers.joins.front().forward.count, forward);
+        relative(transfers.joins.front().forward.mass_kg, kg);
+        relative(transfers.joins.front().forward.impulse_kg_m_per_s[0], 2. * kg);
+        relative(receipt.successor.population.number, .25 - merged);
+        relative(receipt.successor.moles[1], .25 + uptake);
     }
 }
 

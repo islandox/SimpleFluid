@@ -92,6 +92,9 @@ std::shared_ptr<const Solver::SourceStageProvider> ReactingMixtureCoupler::Imple
                 [engine = source_engine, receipt](const Solver::SourceStageContext& context)
                 {
                     // This is a communicating stage. Its local chemistry and each face stage own their fences.
+                    // The next evaluation replaces this candidate. The preview
+                    // has already saved the comparison channels and schedules.
+                    receipt->prepared.result.eqmom_sources.reset();
                     auto prepared =
                         engine->prepare(context, receipt->qbmm_source_schedule, receipt->eqmom_source_schedules);
                     engine->validate_face_receipts(prepared, context);

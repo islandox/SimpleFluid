@@ -398,8 +398,8 @@ ThermalRecovery recover_work(const Solver::CellState& cell, const Solver::Option
             receipt ? std::span(receipt->replay) : std::span<const std::shared_ptr<const EqmomSubstepReplayRecord>>{},
             conditioned_total_energy.value_or(energy.value()), work_volume.value(),
             [&](double, double) { return EqmomEnergySource{external_energy.value(), external_tangent.value(), 0}; }};
-        auto evaluated =
-            eqmom_thermal_detail::evaluate_eqmom_thermal_replay(config, input, pressure, {others.closures, seed});
+        auto evaluated = eqmom_thermal_detail::evaluate_eqmom_thermal_replay(
+            config, input, pressure, {others.closures, seed, false});
         seed = evaluated.final.temperature_K;
         if (!temperature_resolution.empty())
         {

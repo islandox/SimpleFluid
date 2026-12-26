@@ -32,7 +32,19 @@ struct ReplayControls
 {
     std::span<const EqmomEquilibriumPhaseClosure> other_phase_closures = {};
     std::optional<double> temperature_seed_K = {};
+    bool retain_diagnostics = true;
 };
+
+class FilmArchive;
+struct ReplayWindow
+{
+    std::size_t resident_bytes = 0;
+    std::shared_ptr<FilmArchive> archive;
+};
+
+/// Freeze validated native stages before retaining a multi-cell source wave.
+SIMPLEFLUID_SOLVERS_LOCAL void compact_native_replay(
+    const EqmomPopulationSchema& schema, std::shared_ptr<const EqmomSubstepReplayRecord>& record, ReplayWindow& window);
 
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL EqmomCapillaryEquilibriumState solve_eqmom_capillary_equilibrium(
     const EqmomCapillaryEquilibriumInput& input, double carrier_pressure_pa, EquilibriumControls controls);

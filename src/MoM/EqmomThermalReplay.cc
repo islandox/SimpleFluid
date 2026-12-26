@@ -12,14 +12,77 @@
 #include "utils/Require.hh"
 
 #include <algorithm>
+#include <cerrno>
 #include <cmath>
+#include <filesystem>
 #include <limits>
 #include <map>
 #include <stdexcept>
+#include <system_error>
 #include <tuple>
+#include <unistd.h>
 
 namespace SimpleFluid::Reacting
 {
+// One writer per candidate window, then only immutable reads. Unlink
+// the temporary file before writing any data. Different pressure probes
+// can read the same stage without sharing a file position.
+class eqmom_thermal_detail::FilmArchive
+{
+public:
+    FilmArchive()
+    {
+        auto name = (std::filesystem::temp_directory_path() / "simplefluid-eqmom-XXXXXX").string();
+        file = ::mkstemp(name.data());
+        if (file < 0)
+            throw std::system_error(errno, std::generic_category(), "Opening EQMOM film replay storage");
+        if (::unlink(name.c_str()) != 0)
+        {
+            const int error = errno;
+            ::close(file);
+            throw std::system_error(error, std::generic_category(), "Unlinking EQMOM film replay storage");
+        }
+    }
+    ~FilmArchive() { ::close(file); }
+    FilmArchive(const FilmArchive&) = delete;
+    FilmArchive& operator=(const FilmArchive&) = delete;
+
+    off_t append(std::span<const std::byte> data)
+    {
+        const auto start = end;
+        if (data.size() > static_cast<std::size_t>(std::numeric_limits<off_t>::max() - end))
+            throw std::length_error("EQMOM film replay storage overflow.");
+        while (!data.empty())
+        {
+            const auto n = ::pwrite(file, data.data(), data.size(), end);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                throw std::system_error(n < 0 ? errno : EIO, std::generic_category(), "Writing EQMOM film replay");
+            data = data.subspan(n);
+            end += n;
+        }
+        return start;
+    }
+    void read(off_t offset, std::span<std::byte> data) const
+    {
+        while (!data.empty())
+        {
+            const auto n = ::pread(file, data.data(), data.size(), offset);
+            if (n < 0 && errno == EINTR)
+                continue;
+            if (n <= 0)
+                throw std::system_error(n < 0 ? errno : EIO, std::generic_category(), "Reading EQMOM film replay");
+            data = data.subspan(n);
+            offset += n;
+        }
+    }
+
+private:
+    int file;
+    off_t end = 0;
+};
+
 namespace
 {
 using eqmom_coordinate_detail::EqmomSegmentCoordinate;
@@ -27,6 +90,141 @@ using Sum = detail::CompensatedSum<double>;
 constexpr double roundoff = 4096 * std::numeric_limits<double>::epsilon();
 // The E2 signed moment check admits integration error on the individual segment scale.
 constexpr double moment_tolerance = 2e-9;
+
+// Native stages keep the ordered, independent inputs of the binary and
+// grouped-film maps. No thermodynamic provider or event law is retained.
+// The immutable record's shared owner carries the tape, preserving both
+// the public record layout and the lifetime of a copied replay handle.
+struct NativeReplay
+{
+    struct Node
+    {
+        double kg;
+        std::size_t segment;
+    };
+    // Coalescences reference the union of the two Euler rules. A
+    // breakup references its parent and its first daughter instead.
+    // An arbitrary kernel requires one independent weight per event.
+    struct Indices
+    {
+        std::uint32_t first, second;
+    };
+    struct Resize
+    {
+        double count, donor, product;
+        std::size_t segment;
+    };
+    std::vector<Node> nodes;
+    std::vector<Indices> pairs;
+    std::vector<double> counts;
+    std::vector<Resize> film;
+    static constexpr std::size_t daughter = std::numeric_limits<std::size_t>::max();
+    std::shared_ptr<const eqmom_thermal_detail::FilmArchive> archive;
+    off_t offset = 0;
+    std::size_t stored = 0;
+
+    void store(eqmom_thermal_detail::ReplayWindow& window)
+    {
+        if (film.empty())
+            return;
+        constexpr std::size_t resident_limit = 256 * 1024;
+        const auto data = std::as_bytes(std::span(film));
+        if (!window.archive && data.size() <= resident_limit - window.resident_bytes)
+        {
+            window.resident_bytes += data.size();
+            return;
+        }
+        if (!window.archive)
+            window.archive = std::make_shared<eqmom_thermal_detail::FilmArchive>();
+        offset = window.archive->append(data);
+        stored = film.size();
+        archive = window.archive;
+        std::vector<Resize>().swap(film);
+    }
+
+    template<class Emit> void collisions(Emit emit) const
+    {
+        using enum EqmomAllocationKind;
+        for (std::size_t i = 0; i < pairs.size(); ++i)
+        {
+            const auto [x, r] = nodes[pairs[i].first];
+            const auto [y, s] = nodes[pairs[i].second];
+            if (s == daughter)
+                emit(EqmomFrozenAllocationReceipt{Breakup, counts[i], r, {}, x, 0., y, x - y});
+            else
+                emit(EqmomFrozenAllocationReceipt{Coalescence, counts[i], r, s, x, y, x + y});
+        }
+    }
+
+    template<class Emit>
+    void expand(const EqmomPopulationSchema& schema, const EqmomSubstepReplayRecord& record, Emit emit) const
+    {
+        using enum EqmomAllocationKind;
+        std::optional<eqmom_source_detail::EqmomOverlap> routing;
+        if (schema.has_overlap())
+            routing.emplace(schema);
+        if (film.empty() && !archive)
+        {
+            collisions(
+                [&](const EqmomFrozenAllocationReceipt& a)
+                {
+                    emit(a);
+                    // Destinations were split at the full Euler count, then
+                    // multiplied by 1/2. The source certified exact halving.
+                    if (routing)
+                        for (double kg : {a.product_mass_kg, a.second_product_mass_kg})
+                            if (kg > 0.)
+                                routing->product(kg, 2. * a.count)
+                                    .for_each(
+                                        [&](std::size_t target, double count)
+                                        {
+                                            emit(EqmomFrozenAllocationReceipt{
+                                                ProductDestination, .5 * count, {}, target, 0., 0., kg});
+                                        });
+                });
+            return;
+        }
+        const auto species = schema.catalog().index(record.dissolved_film->species);
+        routing->retention = record.dissolved_film->retention;
+        std::vector<Resize> buffer(stored);
+        if (archive)
+            archive->read(offset, std::as_writable_bytes(std::span(buffer)));
+        for (const auto& [n, x, y, r] : archive ? buffer : film)
+        {
+            const auto transfer = [&](EqmomAllocationKind kind, double from, double to)
+            {
+                EqmomFrozenAllocationReceipt a{kind, n, r, {}, from, 0., to};
+                if (from > 0.)
+                {
+                    a.counterpart = EqmomPhaseExchange::Dissolved;
+                    a.family_mole_change.resize(schema.catalog().species().size());
+                    a.family_mole_change[species] = eqmom_source_detail::film_node_moles(schema, species, n, to - from);
+                }
+                emit(std::move(a));
+            };
+            transfer(Film, x, y);
+            const auto route = routing->route(r, x, y, n);
+            if (route.outlet == eqmom_source_detail::OverlapOutlet::Lower)
+                transfer(LowerOutlet, y, 0.);
+            else
+                route.for_each([&](std::size_t target, double count)
+                    { emit(EqmomFrozenAllocationReceipt{FilmDestination, count, r, target, x, 0., y}); });
+        }
+    }
+};
+
+bool same_packet(const EqmomFrozenAllocationReceipt& a, const EqmomFrozenAllocationReceipt& b)
+{
+    return a.kind == b.kind && a.count == b.count && a.donor_segment == b.donor_segment &&
+           a.second_donor_segment == b.second_donor_segment && a.donor_mass_kg == b.donor_mass_kg &&
+           a.second_donor_mass_kg == b.second_donor_mass_kg && a.product_mass_kg == b.product_mass_kg &&
+           a.second_product_mass_kg == b.second_product_mass_kg && a.family_mole_change == b.family_mole_change &&
+           (!a.counterpart
+                   ? !b.counterpart
+                   : b.counterpart && std::get_if<EqmomPhaseExchange>(&*a.counterpart) &&
+                         std::get_if<EqmomPhaseExchange>(&*b.counterpart) &&
+                         std::get<EqmomPhaseExchange>(*a.counterpart) == std::get<EqmomPhaseExchange>(*b.counterpart));
+}
 
 bool positive(double value)
 {
@@ -556,18 +754,24 @@ double validate_allocation(
 void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor,
     const EqmomFrozenAllocationReceipt& allocation, std::size_t substep, std::size_t ordinal, StageMaterial& changes,
     ExternalEnergy& external, EqmomThermalReplayEvaluation& result, const EqmomDissolvedFilmReceipt* dissolved_film,
-    std::optional<std::size_t> grouped_film_species)
+    std::optional<std::size_t> grouped_film_species, bool diagnostics)
 {
     const auto& config = anchor.config;
     const double mass_change = validate_allocation(schema, allocation, changes);
     EqmomMaterialReplayReceipt receipt{substep, ordinal, allocation.kind, allocation.counterpart};
     for (const double mass : {allocation.donor_mass_kg, allocation.second_donor_mass_kg})
         if (mass > 0)
-            receipt.donors.push_back(anchor.gas_point(mass, allocation.count));
+        {
+            auto point = anchor.gas_point(mass, allocation.count);
+            if (diagnostics || allocation.counterpart)
+                receipt.donors.push_back(std::move(point));
+        }
     for (const double mass : {allocation.product_mass_kg, allocation.second_product_mass_kg})
         if (mass > 0)
         {
-            receipt.products.push_back(anchor.gas_point(mass, allocation.count));
+            auto point = anchor.gas_point(mass, allocation.count);
+            if (diagnostics)
+                receipt.products.push_back(std::move(point));
             if (!schema.owning_segment(mass) || (allocation.kind == EqmomAllocationKind::Film &&
                                                     film_lower_exit(schema, allocation.donor_mass_kg, mass)))
                 changes.outside_products[mass] += allocation.count;
@@ -577,7 +781,8 @@ void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor
     if (!allocation.counterpart)
     {
         require(moles.empty() && !(std::abs(mass_change) > 0), "EQMOM frozen material change must name a counterpart.");
-        result.materials.push_back(std::move(receipt));
+        if (diagnostics)
+            result.materials.push_back(std::move(receipt));
         return;
     }
 
@@ -694,12 +899,14 @@ void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor
         const double gamma = factor * (sigma * donor.area_m2);
         const double gamma_prime = factor * std::fma(sigma, area_prime, sigma_prime * donor.area_m2);
         require(std::isfinite(gamma) && std::isfinite(gamma_prime), "Nonfinite EQMOM disappearance redistribution.");
-        result.disappearances.push_back(
-            {substep, ordinal, *allocation.counterpart, donor.mass_kg, donor.count, gamma, gamma_prime});
+        if (diagnostics)
+            result.disappearances.push_back(
+                {substep, ordinal, *allocation.counterpart, donor.mass_kg, donor.count, gamma, gamma_prime});
         if (bound_reservoir)
             external.add({-gamma, -gamma_prime});
     }
-    result.materials.push_back(std::move(receipt));
+    if (diagnostics)
+        result.materials.push_back(std::move(receipt));
 }
 
 void replay_routed_crossings(const EqmomPopulationSchema& schema, const Anchor& anchor,
@@ -1073,6 +1280,112 @@ EqmomCapillaryEquilibriumState equilibrium(const EqmomThermalReplayConfig& confi
 }
 } // namespace
 
+void eqmom_thermal_detail::compact_native_replay(
+    const EqmomPopulationSchema& schema, std::shared_ptr<const EqmomSubstepReplayRecord>& handle, ReplayWindow& window)
+{
+    using enum EqmomAllocationKind;
+    const auto& record = *handle;
+    const bool film = record.stage == EqmomReplayStage::FilmAndBirths;
+    if (record.stage == EqmomReplayStage::Unsplit || record.allocations.empty() ||
+        (film && (!schema.has_overlap() || !record.dissolved_film || !record.dissolved_film->grouped_material)))
+        return;
+    const auto raw = std::span(record.allocations);
+    const auto end = std::ranges::find(raw, Birth, &EqmomFrozenAllocationReceipt::kind);
+    const auto prefix = raw.first(end - raw.begin());
+    if (prefix.empty() || std::ranges::find(prefix, UpperOutlet, &EqmomFrozenAllocationReceipt::kind) != prefix.end())
+        return;
+    NativeReplay tape;
+    const auto tail = raw.size() - prefix.size();
+    const auto size = std::ranges::count_if(
+        prefix, [](const auto& a) { return a.kind == Coalescence || a.kind == Breakup || a.kind == Film; });
+    if (film)
+        tape.film.reserve(size);
+    else
+    {
+        if (size > std::numeric_limits<std::uint32_t>::max() / 2)
+            return;
+        tape.pairs.reserve(size);
+        tape.counts.reserve(size);
+    }
+    std::map<std::pair<double, std::size_t>, std::uint32_t> indices;
+    const auto node = [&](double kg, std::size_t segment)
+    {
+        const auto [it, inserted] = indices.try_emplace({kg, segment}, static_cast<std::uint32_t>(tape.nodes.size()));
+        if (inserted)
+            tape.nodes.push_back({kg, segment});
+        return it->second;
+    };
+    // Keep uptake, shrinkage and lower exits separate for external gross
+    // observers. The solver already booked each original packet in order.
+    std::array<Sum, 3> counts, exchanges;
+    const auto species = film ? schema.catalog().index(record.dissolved_film->species) : 0;
+    for (const auto& a : prefix)
+    {
+        if (a.kind == Coalescence || a.kind == Breakup)
+        {
+            tape.pairs.push_back({node(a.donor_mass_kg, a.donor_segment.value()),
+                a.kind == Coalescence ? node(a.second_donor_mass_kg, a.second_donor_segment.value())
+                                      : node(a.product_mass_kg, NativeReplay::daughter)});
+            tape.counts.push_back(a.count);
+        }
+        if (a.kind == Film)
+            tape.film.push_back({a.count, a.donor_mass_kg, a.product_mass_kg, a.donor_segment.value()});
+        if (film && (a.kind == Film || a.kind == LowerOutlet))
+        {
+            const auto dn = a.family_mole_change.empty() ? 0. : a.family_mole_change.at(species);
+            const auto slot = a.kind == LowerOutlet ? 2 : a.product_mass_kg < a.donor_mass_kg;
+            counts[slot] += a.count;
+            exchanges[slot] += dn;
+        }
+    }
+    // Verify the exact ordered expansion, including label splits and
+    // unrounded daughter complements, before releasing any raw packet.
+    auto expected = prefix.begin();
+    tape.expand(schema, record,
+        [&](const EqmomFrozenAllocationReceipt& a)
+        {
+            require(expected != prefix.end() && same_packet(*expected, a), "EQMOM native replay allocation mismatch.");
+            ++expected;
+        });
+    require(expected == prefix.end(), "EQMOM native replay lost an allocation.");
+    // Mapped moments and destination marginals depend only on frozen
+    // geometry. Certify once while the full ordered stage is available.
+    validate_mapped_allocations(schema, record);
+    // Copy only the header, moments and thermal anchors. Copying the raw
+    // allocations here would transiently duplicate the largest stage.
+    auto compact = std::make_unique<EqmomSubstepReplayRecord>(EqmomSubstepReplayRecord{record.family_fingerprint,
+        record.step_id, record.substep_id, record.start_time_s, record.duration_s, record.coalescence_count,
+        record.breakup_count, record.donor_panels, record.donor_evaluations, record.predecessor_samples, {},
+        record.predecessor_moments, record.successor_moments, record.signed_moment_change, record.crossings,
+        record.dissolved_film, record.beta_reduction, record.stage});
+    std::vector<EqmomFrozenAllocationReceipt> summary;
+    for (std::size_t i = 0; i < counts.size(); ++i)
+    {
+        if (counts[i].value() == 0.)
+            continue;
+        EqmomFrozenAllocationReceipt a{i == 2 ? LowerOutlet : Film, counts[i].value()};
+        a.counterpart = EqmomPhaseExchange::Dissolved;
+        a.family_mole_change.resize(schema.catalog().species().size());
+        a.family_mole_change[species] = exchanges[i].value();
+        summary.push_back(std::move(a));
+    }
+    summary.insert(summary.end(), end, raw.end());
+    compact->allocations = std::move(summary);
+    tape.store(window);
+    eqmom_join_detail::NativeReplayOwner owner{compact.get(),
+        [data = std::make_shared<const NativeReplay>(std::move(tape))](const EqmomPopulationSchema& family,
+            const EqmomSubstepReplayRecord& stage, const eqmom_join_detail::NativeReplayOwner::Visitor& emit,
+            bool collisions_only)
+        {
+            if (collisions_only)
+                data->collisions(emit);
+            else
+                data->expand(family, stage, emit);
+        },
+        tail};
+    handle = {compact.release(), std::move(owner)};
+}
+
 EqmomThermalReplayEvaluation eqmom_thermal_detail::evaluate_eqmom_thermal_replay(const EqmomThermalReplayConfig& config,
     const EqmomCellThermalInput& input, double carrier_pressure_pa, ReplayControls controls)
 {
@@ -1121,23 +1434,47 @@ EqmomThermalReplayEvaluation eqmom_thermal_detail::evaluate_eqmom_thermal_replay
         result.anchors.push_back({record.step_id, record.substep_id, state.temperature_K, state.dtemperature_dp_l,
             state.total_volume_m3, state.total_internal_energy_J});
         const Anchor anchor{config, state, fractions, carrier_pressure_pa};
+        std::optional<EqmomSubstepReplayRecord> expanded;
+        const auto* tape = eqmom_join_detail::native_replay(input.substeps[j]);
+        const bool stream_collisions =
+            tape && record.stage != EqmomReplayStage::FilmAndBirths && !controls.retain_diagnostics;
+        if (tape && !stream_collisions)
+        {
+            expanded.emplace(record);
+            auto& entries = expanded->allocations;
+            entries.clear();
+            tape->visit(schema, record, [&](const EqmomFrozenAllocationReceipt& a) { entries.push_back(a); }, false);
+            entries.insert(entries.end(), record.allocations.end() - tape->tail, record.allocations.end());
+        }
+        const auto& physical = expanded ? *expanded : record;
         StageMaterial changes(family.size(), phases.size());
         std::optional<std::size_t> grouped_film_species;
         if (record.dissolved_film && record.dissolved_film->grouped_material)
-            grouped_film_species = book_grouped_film(config, record, family, number, changes);
-        for (std::size_t i = 0; i < record.allocations.size(); ++i)
+            grouped_film_species = book_grouped_film(config, physical, family, number, changes);
+        for (std::size_t i = 0; i < physical.allocations.size(); ++i)
         {
-            const auto& allocation = record.allocations[i];
+            const auto& allocation = physical.allocations[i];
             if (schema.has_overlap() && (allocation.kind == EqmomAllocationKind::FilmDestination ||
                                             allocation.kind == EqmomAllocationKind::ProductDestination))
                 continue;
             require(number > 0 || allocation.kind == EqmomAllocationKind::Birth,
                 "An empty EQMOM predecessor has no original material allocation.");
             replay_allocation(schema, anchor, allocation, j, i, changes, external, result,
-                record.dissolved_film ? &*record.dissolved_film : nullptr, grouped_film_species);
+                physical.dissolved_film ? &*physical.dissolved_film : nullptr, grouped_film_species,
+                controls.retain_diagnostics);
         }
-        validate_mapped_allocations(schema, record);
-        replay_crossings(schema, anchor, record, j, result);
+        if (stream_collisions)
+        {
+            require(number > 0, "An empty EQMOM predecessor has no original material allocation.");
+            tape->visit(
+                schema, record, [&](const auto& a)
+                { replay_allocation(schema, anchor, a, j, 0, changes, external, result, nullptr, {}, false); }, true);
+        }
+        if (!tape || controls.retain_diagnostics)
+            validate_mapped_allocations(schema, physical);
+        replay_crossings(schema, anchor, physical, j, result);
+        if (!controls.retain_diagnostics)
+            result.interfaces.clear();
         for (const auto& [mass, count] : changes.outside_products)
         {
             const auto terminal = changes.terminal_counts.find(mass);

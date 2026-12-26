@@ -536,7 +536,7 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
     const eqmom_source_detail::StageEvents& stage_events, eqmom_source_detail::SubstepSchedule* schedule,
     const EqmomBetaReductionPolicy* beta_reduction, bool reduce_resolved, BoussinesqSourceReceipts* receipts,
     NativeMaterialSteps* material, PositiveRulePolicy routed_policy, PanelStatistics* panel_stats, CohortCache* cache,
-    ReplayControl* replay)
+    ReplayControl* replay, const AcceptedStage& accepted)
 {
     using namespace eqmom_event_detail;
     using enum EqmomEventStatus;
@@ -759,6 +759,12 @@ EqmomPopulationAdvance advance_impl(const EqmomPopulationSchema& schema, const C
                             first_compact.append_to(accepted_receipts, lower_exits);
                             second_compact.append_to(accepted_receipts, lower_exits);
                         }
+                        // Process each accepted stage once, in chronological
+                        // order, before either branch can accumulate more leaves.
+                        if (accepted)
+                            for (auto* half : {&first, &second})
+                                for (auto& stage : half->replay)
+                                    accepted(stage);
                         return join(schema, std::move(first), std::move(second));
                     }
                     if (trace)
@@ -873,7 +879,7 @@ EqmomPopulationAdvance eqmom_source_detail::advance_substepped(const EqmomPopula
     PositiveRulePolicy routed_policy, PanelStatistics* panel_stats)
 {
     return advance_impl(schema, species, population, batch, controls, stage_events, schedule, beta_reduction,
-        reduce_resolved, receipts, material, routed_policy, panel_stats, nullptr, nullptr);
+        reduce_resolved, receipts, material, routed_policy, panel_stats, nullptr, nullptr, {});
 }
 
 EqmomPopulationAdvance eqmom_source_detail::advance_window_substepped(const EqmomPopulationSchema& schema,
@@ -881,13 +887,14 @@ EqmomPopulationAdvance eqmom_source_detail::advance_window_substepped(const Eqmo
     const EqmomSubstepControls& controls, const eqmom_source_detail::StageEvents& stage_events,
     eqmom_source_detail::SubstepSchedule* schedule, const EqmomBetaReductionPolicy* beta_reduction,
     bool reduce_resolved, BoussinesqSourceReceipts* receipts, NativeMaterialSteps* material,
-    PositiveRulePolicy routed_policy, PanelStatistics* panel_stats, ReplayControl* replay)
+    PositiveRulePolicy routed_policy, PanelStatistics* panel_stats, ReplayControl* replay,
+    const AcceptedStage& accepted)
 {
     eqmom_event_detail::CohortCache cache;
     const bool eligible =
         schema.has_overlap() && schema.closure_versions().packing == EqmomPackingVersion::NativeCubicBeta1;
     return advance_impl(schema, species, population, batch, controls, stage_events, schedule, beta_reduction,
-        reduce_resolved, receipts, material, routed_policy, panel_stats, eligible ? &cache : nullptr, replay);
+        reduce_resolved, receipts, material, routed_policy, panel_stats, eligible ? &cache : nullptr, replay, accepted);
 }
 
 EqmomPopulationAdvance advance_eqmom_population_substepped(const EqmomPopulationSchema& schema,

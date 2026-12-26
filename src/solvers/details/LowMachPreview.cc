@@ -391,7 +391,10 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::correct(int iteration
                 if (!d->options.qbmm_bulk_gas_pool)
                     history.previous_events = std::move(gross_events);
                 if (eqmom_sources)
+                {
                     history.previous_gross_event_masses = eqmom_sources->gross_event_masses;
+                    eqmom_sources.reset();
+                }
                 if (thermal_batch)
                     history.previous_thermal_evaluations = std::move(last_thermal_evaluations);
             }
