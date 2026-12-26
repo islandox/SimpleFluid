@@ -12,6 +12,7 @@
 #include "utils/details/Binary64Arithmetic.hh"
 
 #include <algorithm>
+#include <array>
 #include <cmath>
 #include <limits>
 #include <numbers>
@@ -472,12 +473,13 @@ void sum_eqmom_budget(const Teuchos::Comm<int>& comm, std::span<const double> lo
         local.size() == global.size() && local.size() <= static_cast<std::size_t>(std::numeric_limits<int>::max())
             ? static_cast<int>(local.size())
             : -1;
-    int minimum = 0, maximum = 0;
-    Teuchos::reduceAll(comm, Teuchos::REDUCE_MIN, 1, &local_width, &minimum);
-    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, 1, &local_width, &maximum);
-    require(minimum >= 0 && minimum == maximum, "EQMOM budget reduction layouts disagree.");
-    if (minimum > 0)
-        Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, minimum, local.data(), global.data());
+    // The negated width recovers the maximum in the same collective. The only negative sentinel is -1.
+    const std::array widths{local_width, -local_width};
+    std::array<int, 2> limits;
+    Teuchos::reduceAll(comm, Teuchos::REDUCE_MIN, 2, widths.data(), limits.data());
+    require(limits[0] >= 0 && limits[0] == -limits[1], "EQMOM budget reduction layouts disagree.");
+    if (limits[0] > 0)
+        Teuchos::reduceAll(comm, Teuchos::REDUCE_SUM, limits[0], local.data(), global.data());
 }
 
 Mesh::Vec3 eqmom_planar_face_offset(const Mesh& mesh, LO face, LO cell)

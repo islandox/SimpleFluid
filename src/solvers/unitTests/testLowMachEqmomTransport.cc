@@ -782,6 +782,33 @@ TEST(LowMachEqmomTransportTest, ClosedMinimumDiracCrossesIntoAnEmptyCell)
     }
 }
 
+TEST(LowMachEqmomTransportTest, BudgetWidthsAgreeBeforeTheCollectiveSum)
+{
+    const auto mesh = cartesian({0., 1.});
+    check_ownership(*mesh, 1, 1);
+    const auto comm = mesh->owned_cell_map()->getComm();
+    const int rank = comm->getRank();
+    const int ranks = comm->getSize();
+    const std::array local{1., static_cast<double>(rank)};
+    std::array global{-1., -1.};
+    const auto short_input = std::span{local}.first(rank == 0 ? 1 : 2);
+    EXPECT_THROW(sum_eqmom_budget(*comm, short_input, global), std::invalid_argument);
+    if (ranks > 1)
+    {
+        EXPECT_THROW(
+            sum_eqmom_budget(*comm, short_input, std::span{global}.first(short_input.size())), std::invalid_argument);
+        const auto width = rank == 0 ? 0u : 2u;
+        EXPECT_THROW(sum_eqmom_budget(*comm, std::span{local}.first(width), std::span{global}.first(width)),
+            std::invalid_argument);
+    }
+    sum_eqmom_budget(*comm, {}, {});
+    EXPECT_EQ(global[0], -1.);
+    EXPECT_EQ(global[1], -1.);
+    sum_eqmom_budget(*comm, local, global);
+    EXPECT_EQ(global[0], ranks);
+    EXPECT_EQ(global[1], .5 * ranks * (ranks - 1));
+}
+
 TEST(LowMachEqmomTransportTest, EmptyOwnersParticipateAndWorkspaceChecksTheCanonicalSchema)
 {
     Problem problem(cartesian({0., 1.}), {beta(0., 1.), tail(1.)});
