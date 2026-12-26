@@ -310,7 +310,12 @@ double vented_detail::CoupledStep::GasResponse::update(
     if (mass > 0.)
         specific_volume = volume / mass;
     if (source == 0. && source_mass == 0.)
-        slope = 0.;
+    {
+        // Two inactive samples say nothing about the slope on the active
+        // side. While pressure falls back towards activation, decay the
+        // previous secant instead of removing its whole diagonal at once.
+        slope = p < pressure ? .5 * slope : 0.;
+    }
     else if (pressure > 0. &&
              std::abs(p - pressure) > std::sqrt(std::numeric_limits<double>::epsilon()) * std::max(p, pressure))
     {

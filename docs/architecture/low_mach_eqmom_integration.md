@@ -173,6 +173,13 @@ the gross comparison. They apply independently to each direction and cell.
   with basis values in $[0,1]$. Use the count reference only if **both**
   directional counts are within it and each covers its corresponding
   moment packet. A shape change at fixed count retains the relative test.
+- For each family birth and death total, use $A/M$ in bubbles, where $M$
+  bounds the individual physical bubble masses in that direction over both
+  correctors. Birth uses product mass and disappearance uses donor mass.
+  For a terminal outlet, the replayed donor, product, and exit masses bound
+  the event. This covers unbounded donor supports and complete dissolution,
+  where the terminal receipt can have zero remaining mass. Each corrector
+  keeps only the per-cell, per-family count and mass bounds for comparison.
 
 For magnitudes $a,b$ the residual is
 $|a-b|/\max(a,b,S)/\tau_s$, with the original source tolerance $\tau_s$.
@@ -181,13 +188,18 @@ Convert the reference to packet units before comparing so that a tiny
 mole packet never needs to be rounded to kilograms. The witness retains
 both raw packets and the scale actually used.
 
-Unbounded segments, family birth and death totals, unrelated channels,
-and configurations with no positive mass reference keep their original
-relative comparisons. The overlap routing threshold does not enter this
-test. Signed net sources, transport, thermal replay and conservation
-checks remain independent. The controller rebuilds the reference layout
-from the family schema and restart-bound controls on each evaluation.
-No inventory, allocation or v14 wire field changes.
+For the signed family count source, use a common bound over both event
+directions and both correctors. Each corrector's combined birth and death
+count must fit $A/M$ before any cancellation. If either corrector changes
+count through coalescence or breakup, use the original relative comparison.
+
+Unbounded segment moments, other signed sources, and unrelated channels
+keep their original comparisons. A zero mass tolerance or unavailable mass
+reference leaves the corresponding relative comparison in force. The
+overlap routing threshold does not enter this test. Transport, thermal
+replay, and conservation retain their independent checks. The controller
+rebuilds the reference layout from the family schema and restart-bound
+controls on each evaluation.
 
 ### Shared-node source execution
 

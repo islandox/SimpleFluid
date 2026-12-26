@@ -303,14 +303,15 @@ auto LowMachMixtureSolver::Implementation::LowMachPreview::finish_corrector(cons
         step.stable_response = false;
         if (converged && step.screening)
             step.support_changed = true; // A measured defect cannot serve as a provisional response.
-        if (!converged && step.screening)
+        if (!converged && (step.screening || (eqmom_sources && volume.gas_volume_m3 > 0.)))
         {
-            // The source and transport guesses must refer to the same carrier
-            // pressure. Only a rejected iterate is changed, after every gate.
+            // A populated family can grow without nucleating. Feed its rate
+            // law the same projected carrier pressure as transport, including
+            // on a held height. Only the rejected iterate changes.
             for (auto& cell : trial.cells)
                 for (auto& phase : cell.phases)
                     phase.absolute_pressure = trial.thermodynamic_pressure + cell.mechanical_pressure;
-            if (volume_move || rate_move)
+            if (step.screening && (volume_move || rate_move))
                 step.update_screening(mesh, accepted, momentum.volume_susceptibility, dt);
         }
         if (volume_move || rate_move)

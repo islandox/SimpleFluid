@@ -4,6 +4,7 @@
 #pragma once
 
 #include "solvers/details/LowMachEqmomNative.hh"
+#include "solvers/details/LowMachEqmomNativeSources.hh"
 #include "solvers/details/LowMachFourierThermal.hh"
 #include "solvers/details/LowMachMixtureSolverInternal.hh"
 #include "solvers/details/LowMachQbmmCapillaryRecovery.hh"
@@ -104,6 +105,7 @@ private:
         std::vector<std::vector<double>> previous_events, previous_pool_events;
         FourierGrossResolutions previous_fourier_resolution;
         std::vector<GrossChannelMetadata> previous_gross_metadata;
+        std::vector<eqmom_native_detail::GrossEventMass> previous_gross_event_masses;
         std::shared_ptr<const PressureConditionedThermalBatch> previous_thermal_batch;
         std::vector<PressureConditionedThermalEvaluation> previous_thermal_evaluations;
         std::optional<std::string> conditioned_signature;

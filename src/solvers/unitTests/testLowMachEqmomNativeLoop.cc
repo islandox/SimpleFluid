@@ -807,7 +807,7 @@ TEST_F(LowMachEqmomNativeLoop, GrossResolutionPreservesDirectionalMolesAndStrict
     EXPECT_EQ(refs[moles + 1].scale, kg);
     EXPECT_EQ(refs[first].scale, kg);
     EXPECT_EQ(refs[first + 2 * p.family->moment_offset(1)].scale, 0.); // unbounded tail
-    EXPECT_EQ(refs[moles + 4].scale, 0.);                              // total births
+    EXPECT_EQ(refs[moles + 4].event_mass_tolerance_kg, kg);            // total births
     EXPECT_EQ(refs[first - 1].scale, 0.);                              // chemistry
 
     std::vector<Flow::GrossChannelMetadata> metadata(refs.size());
@@ -835,6 +835,25 @@ TEST_F(LowMachEqmomNativeLoop, GrossResolutionPreservesDirectionalMolesAndStrict
         EXPECT_EQ(forward.residual, packet / kg / tolerance);
         EXPECT_LT(forward.residual, 1.);
         EXPECT_EQ(compare(old, now).residual, forward.residual);
+        // The aggregate birth reference comes from the realized replay
+        // products, even with an unbounded segment elsewhere in the family.
+        const auto& masses = trial.eqmom_source_receipt()->gross_event_masses;
+        const auto birth = moles + 4;
+        metadata[birth] = {Flow::GrossResidualStage::EqmomPopulation, bubble_phase, 1};
+        const auto births = [&]
+        { return source_stage_detail::event_error(now, old, tolerance, {}, *p.mesh, metadata, refs, masses, masses); };
+        const double bound = masses[bubble_phase].birth_kg;
+        ASSERT_GT(bound, 0.);
+        now[0][birth] = 1.e-172;
+        const auto tiny = births();
+        ASSERT_TRUE(tiny.winner);
+        EXPECT_EQ(tiny.winner->channel, birth);
+        EXPECT_EQ(tiny.winner->scale, kg / bound);
+        EXPECT_LT(tiny.residual, 1.);
+        now[0][birth] = 2. * kg / bound;
+        old[0][birth] = now[0][birth] * (1. - 2. * tolerance);
+        EXPECT_GT(births().residual, 1.);
+        now[0][birth] = old[0][birth] = 0.;
         // A tiny change in a resolved transfer still uses its relative scale.
         now[0][moles + 1] = 2. * kg;
         old[0][moles + 1] = (1. - 2. * tolerance) * now[0][moles + 1];
@@ -897,6 +916,169 @@ TEST_F(LowMachEqmomNativeLoop, GrossResolutionRetainsTraceBirthAndRejectsResolve
             EXPECT_EQ(p.flow->state().cells[c].phase_numbers, before.cells[c].phase_numbers);
         }
     }
+}
+
+TEST_F(LowMachEqmomNativeLoop, GrossResolutionUsesOriginalMassForAnUnboundedFilmOutlet)
+{
+    constexpr double count = .125, bubble_mass = 2., mass_tolerance = .125, tolerance = 1.e-8;
+    Problem p(grid({0., 1., 2.}), [](Vector) { return Seed{{{count, bubble_mass}}, {}, {}, .5, .25}; });
+    p.initialize();
+    auto control = p.reacting(dissolving_film);
+    control.eqmom_substep_controls.emplace().absolute_mass_tolerance_kg = mass_tolerance;
+    Coupler coupler(p.flow, control);
+    const auto before = totals(p, p.flow->state());
+    const auto trial = coupler.preview(dt);
+    const auto& receipts = *trial.eqmom_source_receipt();
+    const auto& masses = receipts.gross_event_masses;
+    const auto& refs = receipts.gross_references;
+    constexpr size_t first = 2 * (3 * 3 + 4 * 3 + 2);
+    const size_t death = first + 2 * (p.family->total_moment_width() + 3) + 1;
+    ASSERT_GT(refs.size(), death);
+    EXPECT_EQ(refs[death].event_mass_tolerance_kg, mass_tolerance);
+    std::vector<Flow::GrossChannelMetadata> metadata(refs.size());
+    metadata[death] = {Flow::GrossResidualStage::EqmomPopulation, bubble_phase, -1};
+    const auto cells = receipts.cells.size();
+    ASSERT_EQ(masses.size(), cells * roles.size());
+    std::vector<std::vector<double>> now(cells, std::vector<double>(refs.size())), old = now;
+    auto old_masses = masses;
+    for (size_t c = 0; c < cells; ++c)
+    {
+        const auto& source = *receipts.cells[c][bubble_phase];
+        const auto event = c * roles.size() + bubble_phase;
+        relative(source.deaths, count);
+        EXPECT_EQ(source.births, 0.);
+        relative(masses[event].death_kg, bubble_mass);
+        EXPECT_EQ(*trial.state().cells[c].phase_numbers[bubble_phase], 0.);
+        for (const auto& step : source.replay)
+            for (const auto& allocation : step->allocations)
+                if (allocation.kind == EqmomAllocationKind::LowerOutlet)
+                    EXPECT_EQ(allocation.donor_mass_kg, 0.);
+
+        // The previous evaluation may have removed larger bubbles on the
+        // unbounded support. The larger bound sets the count scale.
+        old_masses[event].death_kg = 8.;
+        now[c][death] = tolerance * mass_tolerance / (2. * 8.);
+        old[c][death] = 2. * now[c][death];
+    }
+    const auto compare = [&](const auto& a, const auto& b, const auto& x, const auto& y)
+    { return source_stage_detail::event_error(a, b, tolerance, {}, *p.mesh, metadata, refs, x, y); };
+    if (!masses.empty())
+    {
+        const auto trace = compare(now, old, masses, old_masses);
+        ASSERT_TRUE(trace.winner);
+        EXPECT_EQ(trace.winner->channel, death);
+        EXPECT_EQ(trace.winner->scale, mass_tolerance / 8.);
+        EXPECT_EQ(trace.residual, .5);
+        EXPECT_EQ(compare(old, now, old_masses, masses).residual, trace.residual);
+        for (size_t c = 0; c < cells; ++c)
+        {
+            now[c][death] = mass_tolerance / 4.;
+            old[c][death] = (1. - 2. * tolerance) * now[c][death];
+        }
+        const auto resolved = compare(now, old, masses, old_masses);
+        ASSERT_TRUE(resolved.winner);
+        EXPECT_EQ(resolved.winner->scale, mass_tolerance / 4.);
+        EXPECT_GT(resolved.residual, 1.);
+    }
+    check_source_balance(p, trial, before, count);
+}
+
+TEST_F(LowMachEqmomNativeLoop, GrossResolutionConvergesPureLossWithTheSameMassTransfer)
+{
+    constexpr double stock_count = .125, light = .5, heavy = .75, loss_kg = 0x1p-50;
+    constexpr double mass_tolerance = 0x1p-16;
+    Problem p(
+        grid({0., 1., 2.}), [](Vector) { return Seed{{{stock_count, light}, {stock_count, heavy}}, {}, {}, .5, .25}; });
+    p.initialize();
+    auto control = p.reacting(
+        [](const MixtureEqmomContext& ctx)
+        {
+            const double selected = ctx.stage.corrector % 2 ? light : heavy;
+            const double rate = loss_kg / (dt * stock_count * selected);
+            EqmomEventBatch batch;
+            batch.disappearance = EqmomDisappearanceLaw{[selected, rate](double kg, std::uint32_t)
+                { return ((kg < std::midpoint(light, heavy)) == (selected == light)) ? rate : 0.; }, {rate, 0.},
+                EqmomPhaseExchange::Dissolved};
+            return batch;
+        });
+    control.eqmom_substep_controls.emplace().absolute_mass_tolerance_kg = mass_tolerance;
+    control.maximum_correctors = 6;
+    control.source_relative_tolerance = 1.e-8;
+    Coupler coupler(p.flow, control);
+    const auto before = totals(p, p.flow->state());
+    const auto trial = coupler.preview(dt);
+    EXPECT_GT(trial.diagnostics().flow.maximum_event_residual, 0.);
+    EXPECT_LE(trial.diagnostics().flow.maximum_event_residual, 1.);
+    EXPECT_LE(trial.diagnostics().flow.maximum_source_residual, 1.);
+    const auto& receipts = *trial.eqmom_source_receipt();
+    for (size_t c = 0; c < receipts.cells.size(); ++c)
+    {
+        const auto& source = *receipts.cells[c][bubble_phase];
+        const auto& mass = receipts.gross_event_masses[c * roles.size() + bubble_phase];
+        EXPECT_EQ(source.births, 0.);
+        EXPECT_LT(source.count_change, 0.);
+        relative(source.count_change, -source.deaths);
+        relative(source.deaths * mass.death_kg, loss_kg);
+    }
+    check_source_balance(p, trial, before, stock_count);
+}
+
+TEST_F(LowMachEqmomNativeLoop, GrossResolutionRejectsResolvedDisappearanceAndRollsBack)
+{
+    constexpr double n = .125, loss = 0x1p-14;
+    Problem p(grid({0., 1., 2.}), [](Vector) { return Seed{{{n, .5}, {n, .75}}, {}, {}, .5, .25}; });
+    p.initialize();
+    auto control = p.reacting(
+        [](const MixtureEqmomContext& ctx)
+        {
+            const double selected = ctx.stage.corrector % 2 ? .5 : .75;
+            const double rate = loss / (dt * n * selected);
+            EqmomEventBatch batch;
+            batch.disappearance = EqmomDisappearanceLaw{[selected, rate](double mass, std::uint32_t)
+                { return (mass < .625) == (selected < .625) ? rate : 0.; }, {rate, 0.}, EqmomPhaseExchange::Dissolved};
+            return batch;
+        });
+    control.eqmom_substep_controls.emplace().absolute_mass_tolerance_kg = 0x1p-16;
+    control.maximum_correctors = 6;
+    control.source_relative_tolerance = 1.e-8;
+    Coupler coupler(p.flow, control);
+    const auto before = p.flow->state();
+    try
+    {
+        (void) coupler.preview(dt);
+        FAIL() << "Resolved disappearance accepted";
+    }
+    catch (const Flow::SourceCorrectorExhausted& failure)
+    {
+        const auto& last = failure.gross_residual_evaluations().back();
+        ASSERT_TRUE(last.winner);
+        EXPECT_EQ(last.winner->channel_metadata.stage, Flow::GrossResidualStage::EqmomPopulation);
+        EXPECT_GT(last.normalized_residual, 1.);
+    }
+    EXPECT_EQ(p.flow->state().revision, before.revision);
+    EXPECT_EQ(p.flow->state().time, before.time);
+    for (size_t c = 0; c < before.cells.size(); ++c)
+    {
+        EXPECT_EQ(p.flow->state().cells[c].phase_numbers, before.cells[c].phase_numbers);
+        EXPECT_EQ(p.flow->state().cells[c].phases[bubble_phase].moles, before.cells[c].phases[bubble_phase].moles);
+        EXPECT_EQ(p.flow->state().cells[c].phases[liquid_phase].moles, before.cells[c].phases[liquid_phase].moles);
+    }
+}
+
+TEST_F(LowMachEqmomNativeLoop, GrossResolutionSignedCountRequiresTraceTurnoverWithoutCollisions)
+{
+    constexpr double kg = .5;
+    const eqmom_native_detail::GrossEventMass pure_loss{.death_kg = 4., .deaths = .0625};
+    const eqmom_native_detail::GrossEventMass none{};
+    EXPECT_EQ(source_stage_detail::signed_count_reference(none, pure_loss, kg), .125);
+    EXPECT_EQ(source_stage_detail::signed_count_reference(pure_loss, none, kg), .125);
+    auto balanced = pure_loss;
+    balanced.births = balanced.deaths = .125;
+    balanced.birth_kg = balanced.death_kg;
+    EXPECT_EQ(source_stage_detail::signed_count_reference(balanced, pure_loss, kg), 0.);
+    auto collision = pure_loss;
+    collision.has_collision = true;
+    EXPECT_EQ(source_stage_detail::signed_count_reference(collision, none, kg), 0.);
 }
 
 TEST_F(LowMachEqmomNativeLoop, BetaBirthFromVacuumAndFilmExhaustionPairTheDissolvedStock)

@@ -262,15 +262,21 @@ void LowMachMixtureSolver::Implementation::LowMachPreview::compare_sources(
             [&]
             {
                 std::span<const eqmom_native_detail::GrossReference> references;
+                source_stage_detail::EqmomEventMasses event_masses;
                 if (eqmom_sources)
+                {
                     references = eqmom_sources->gross_references;
+                    event_masses = eqmom_sources->gross_event_masses;
+                }
                 comparison = source_stage_detail::event_error(gross_events, history.previous_events,
                     source_options->source_relative_tolerance, evaluated.fourier_gross_resolution, mesh,
-                    evaluated.gross_channel_metadata, references);
+                    evaluated.gross_channel_metadata, references, event_masses, history.previous_gross_event_masses);
                 fourier = source_stage_detail::fourier_error(evaluated.fourier_gross_resolution,
                     history.previous_fourier_resolution, d->options.thermal_relative_tolerance, mesh);
                 source_residual = source_stage_detail::source_error(sources, history.previous_sources, last_transport,
-                    history.thermodynamic_guess, accepted, *source_options, new_caloric_scales, old_caloric_scales);
+                    history.thermodynamic_guess, accepted, *source_options, new_caloric_scales, old_caloric_scales,
+                    event_masses, history.previous_gross_event_masses,
+                    eqmom_sources ? eqmom_sources->event_mass_tolerance_kg : 0.);
                 transport_residual = source_stage_detail::transport_error(last_transport, *history.previous_transport,
                     history.thermodynamic_guess, accepted, d->options, new_caloric_scales, old_caloric_scales);
                 if (coherent_qbmm)

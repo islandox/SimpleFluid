@@ -184,6 +184,10 @@ secant need not approximate the response to height alone.
 A positive integrated population number source on any rank activates
 the coupled response for the rest of the preview. A pre-existing population
 undergoing only film transfer keeps the ordinary height iteration.
+On a rejected coupled sweep with sectional gas present, the rate law
+and transport both use the projected carrier pressure for their next
+guess, even if no bubble was born. Otherwise a pressure-dependent growth
+law would see the preceding caloric pressure and lag transport by a sweep.
 For each gas phase in an owned cell, estimate the decrease in net source
 mass per unit increase in carrier pressure. For positive EQMOM birth
 receipts with net gas production, pair the source with the liquid pressure
@@ -193,8 +197,12 @@ to a volume derivative with the most recent occupied specific volume.
 Differencing source mass excludes the fixed-stock pressure response
 already in the EOS derivative.
 Use only finite nonnegative estimates from resolved pressure differences.
-Retain the last stabilizing estimate across a switch and clear it after
-two zero-source samples. This numerical derivative
+Retain the last stabilizing estimate across a switch. When two consecutive
+samples have zero source, their secant describes only the inactive side.
+If pressure is falling back towards activation, halve the last slope
+on each such sweep. Otherwise clear it. This bounds the loss of the
+pressure response without keeping a permanent response on the inactive
+side. This numerical derivative
 changes only the pressure correction. The measured EOS volumes, physical
 continuity target, source receipts and pressure work use the actual
 transported and reacted state. The next source guess uses the same

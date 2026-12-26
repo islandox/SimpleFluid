@@ -137,7 +137,8 @@ SourceStock source_stock(
     return {std::move(population), std::move(moles), std::move(moments), std::move(rule)};
 }
 
-void summarize_allocations(const EqmomPopulationSchema& family, SourceReceipt& receipt, std::vector<double>& gross)
+void summarize_allocations(
+    const EqmomPopulationSchema& family, SourceReceipt& receipt, std::vector<double>& gross, GrossEventMass* event_mass)
 {
     const auto nm = receipt.predecessor.moments.moments.size(), ns = family.catalog().species().size();
     std::vector<Sum> reduction(nm), activity(2 * (nm + ns));
@@ -147,6 +148,8 @@ void summarize_allocations(const EqmomPopulationSchema& family, SourceReceipt& r
     {
         count_change += step->breakup_count;
         count_change += -step->coalescence_count;
+        if (event_mass)
+            event_mass->has_collision |= step->breakup_count > 0. || step->coalescence_count > 0.;
         if (step->beta_reduction)
             for (std::size_t r = 0; r < family.segments().size(); ++r)
                 if (family.segments()[r].cubic_beta1())
@@ -162,6 +165,7 @@ void summarize_allocations(const EqmomPopulationSchema& family, SourceReceipt& r
                 reduction[k] += -step->beta_reduction->physical_successor.moments.at(k);
             }
         }
+        bool has_outlet = false;
         for (const auto& allocation : step->allocations)
         {
             using enum EqmomAllocationKind;
@@ -169,15 +173,29 @@ void summarize_allocations(const EqmomPopulationSchema& family, SourceReceipt& r
             {
                 births += allocation.count;
                 count_change += allocation.count;
+                if (event_mass)
+                    event_mass->birth_kg = std::max(event_mass->birth_kg, allocation.product_mass_kg);
             }
             if (allocation.kind == Disappearance || allocation.kind == LowerOutlet || allocation.kind == UpperOutlet)
             {
                 deaths += allocation.count;
                 count_change += -allocation.count;
+                if (event_mass)
+                {
+                    event_mass->death_kg = std::max(event_mass->death_kg, allocation.donor_mass_kg);
+                    has_outlet |= allocation.kind != Disappearance;
+                }
             }
             for (std::size_t s = 0; s < allocation.family_mole_change.size(); ++s)
                 book(nm + s, allocation.family_mole_change[s]);
         }
+        if (has_outlet)
+            // Terminal receipts hold the exit mass, which can be zero. The other
+            // allocations bound the path that led there, including a film donor
+            // on an unbounded support and a coalescence or breakup product.
+            for (const auto& allocation : step->allocations)
+                event_mass->death_kg = std::max({event_mass->death_kg, allocation.donor_mass_kg,
+                    allocation.second_donor_mass_kg, allocation.product_mass_kg, allocation.second_product_mass_kg});
     }
     for (const auto& moment : reduction)
         receipt.beta_reduction_moment_change.moments.push_back(moment.value());
@@ -192,6 +210,11 @@ void summarize_allocations(const EqmomPopulationSchema& family, SourceReceipt& r
     receipt.count_change = count_change.value();
     require(std::isfinite(receipt.births) && std::isfinite(receipt.deaths) && std::isfinite(receipt.count_change),
         "EQMOM source count ledger overflow.");
+    if (event_mass)
+    {
+        event_mass->births = receipt.births;
+        event_mass->deaths = receipt.deaths;
+    }
     gross.push_back(receipt.births);
     gross.push_back(receipt.deaths);
 }
@@ -509,6 +532,11 @@ std::shared_ptr<SourceBatch> make_source_batch(
         receipt->reservoirs.push_back({reservoir.identity, reservoir.donor_eos.get(), reservoir.donor_enthalpy.get(),
             reservoir.donor_mole_fractions, reservoir.donor_temperature_K});
     receipt->cells.resize(nc, std::vector<std::optional<SourceReceipt>>(np));
+    if (options.eqmom_substep_controls && options.eqmom_substep_controls->absolute_mass_tolerance_kg > 0.)
+    {
+        receipt->gross_event_masses.resize(nc * np);
+        receipt->event_mass_tolerance_kg = options.eqmom_substep_controls->absolute_mass_tolerance_kg;
+    }
     receipt->pre_eqmom_moles.resize(nc);
     receipt->final_moles.resize(nc);
     return receipt;
@@ -543,6 +571,9 @@ void set_gross_references(
         const auto slot = family.total_moment_width() + s;
         pair(slot, species[s].molarMass, slot);
     }
+    const auto birth = first + 2 * (family.total_moment_width() + species.size());
+    references[birth].event_mass_tolerance_kg = kg;
+    references[birth + 1].event_mass_tolerance_kg = kg;
 }
 
 std::size_t source_gross_pairs(const EqmomPopulationSchema& family)
@@ -642,7 +673,9 @@ void publish_family(const ReactingMixtureOptions& options, const EqmomPopulation
     auto& endpoint = *advanced.endpoint;
     receipt.refinements = advanced.refinements;
     receipt.replay = std::move(advanced.replay);
-    summarize_allocations(family, receipt, gross);
+    auto* event_mass =
+        batch.gross_event_masses.empty() ? nullptr : &batch.gross_event_masses[cell * options.phases.size() + p];
+    summarize_allocations(family, receipt, gross, event_mass);
     const auto& gas = guess.phases[p].thermodynamics;
     if (!provider.gas_enthalpy.empty() && provider.gas_enthalpy[p])
         batch.gas_enthalpy[p] = provider.gas_enthalpy[p];

@@ -33,14 +33,21 @@ struct SourceReceipt
     bool reused_substep_schedule = false;
 };
 
-// Reference in the channel's own units. A bounded shape moment can use
-// the count scale only when its directional count covers the packet.
+// Fixed reference in channel units, or a mass tolerance for an aggregate
+// birth/death count whose reference depends on realized allocations.
 struct GrossReference
 {
     double scale = 0.;
     std::size_t count_channel = 0;
+    double event_mass_tolerance_kg = 0.;
 };
 
+struct GrossEventMass
+{
+    double birth_kg = 0., death_kg = 0.; ///< Upper bounds on individual bubble masses in each direction.
+    double births = 0., deaths = 0.;
+    bool has_collision = false; ///< A coalescence or breakup changed the signed count.
+};
 struct SourceBatch
 {
     ThermalBatchIdentity source;
@@ -53,7 +60,9 @@ struct SourceBatch
     std::vector<EqmomThermalReservoirBinding> reservoirs;
     std::vector<std::vector<std::optional<SourceReceipt>>> cells;
     std::vector<std::vector<std::vector<double>>> pre_eqmom_moles, final_moles;
-    std::vector<GrossReference> gross_references; ///< Indexed like the complete gross row, shared by all cells.
+    std::vector<GrossReference> gross_references;   ///< Indexed like the complete gross row, shared by all cells.
+    std::vector<GrossEventMass> gross_event_masses; ///< Cell-major rows of phase bounds.
+    double event_mass_tolerance_kg = 0.;
 };
 } // namespace eqmom_native_detail
 } // namespace SimpleFluid::Reacting

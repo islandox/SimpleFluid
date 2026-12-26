@@ -315,16 +315,32 @@ SIMPLEFLUID_SOLVERS_LOCAL inline double event_error(
         }
     return maximum;
 }
+using EqmomEventMasses = std::span<const eqmom_native_detail::GrossEventMass>;
+
+SIMPLEFLUID_SOLVERS_LOCAL inline double count_reference(double kg, double bubble_mass_kg)
+{
+    if (!(bubble_mass_kg > 0.))
+        return 0.;
+    const double count = kg / bubble_mass_kg;
+    return std::isfinite(count) ? count : 0.;
+}
+
 SIMPLEFLUID_SOLVERS_LOCAL inline ResidualMaximum event_error(const std::vector<std::vector<double>>& current,
     const std::vector<std::vector<double>>& previous, double tolerance,
     const Flow::FourierGrossResolutions& current_fourier, const Flow::Mesh& mesh,
     std::span<const Flow::GrossChannelMetadata> metadata,
-    std::span<const eqmom_native_detail::GrossReference> references = {})
+    std::span<const eqmom_native_detail::GrossReference> references = {}, EqmomEventMasses current_event_masses = {},
+    EqmomEventMasses previous_event_masses = {})
 {
     require(references.empty() || references.size() == metadata.size(),
         "EQMOM gross references differ from channel layout.");
     require(current_fourier.empty() || current_fourier.size() == current.size(), "Fourier resolution rows differ.");
     validate_event_shape(current, previous);
+    require(
+        current_event_masses.size() == previous_event_masses.size() &&
+            (current_event_masses.empty() || (!current.empty() && current_event_masses.size() % current.size() == 0)),
+        "EQMOM family event mass rows differ from the source layout.");
+    const auto event_phases = current_event_masses.empty() ? 0 : current_event_masses.size() / current.size();
     ResidualMaximum maximum;
     for (size_t c = 0; c < current.size(); ++c)
     {
@@ -343,17 +359,37 @@ SIMPLEFLUID_SOLVERS_LOCAL inline ResidualMaximum event_error(const std::vector<s
                 continue;
             }
             const double now = current[c][i], old = previous[c][i];
+            const auto channel = metadata.empty() ? Flow::GrossChannelMetadata{} : metadata[i];
             double scale = std::max(now, old);
             if (!references.empty() && references[i].scale > scale)
             {
-                const auto [reference, count] = references[i];
+                const auto& entry = references[i];
                 // A tiny shape change alone is not evidence of a trace
                 // population. Require both directional packets to be covered.
-                const double n = current[c][count], prior = previous[c][count];
-                if (now <= n && old <= prior && std::max(n, prior) <= reference)
-                    scale = reference;
+                const double n = current[c][entry.count_channel], prior = previous[c][entry.count_channel];
+                if (now <= n && old <= prior && std::max(n, prior) <= entry.scale)
+                    scale = entry.scale;
             }
-            const auto channel = metadata.empty() ? Flow::GrossChannelMetadata{} : metadata[i];
+            if (scale > 0. && !current_event_masses.empty() && !references.empty() &&
+                references[i].event_mass_tolerance_kg > 0.)
+            {
+                const auto mass = channel.direction == 1 ? &eqmom_native_detail::GrossEventMass::birth_kg
+                                                         : &eqmom_native_detail::GrossEventMass::death_kg;
+                require(
+                    channel.stage == Flow::GrossResidualStage::EqmomPopulation && channel.stage_index < event_phases,
+                    "EQMOM event mass reference is outside the family layout.");
+                const auto event = c * event_phases + channel.stage_index;
+                const double now_mass = current_event_masses[event].*mass;
+                const double old_mass = previous_event_masses[event].*mass;
+                // Both populated packets must have a physical mass bound. The
+                // larger bound yields a common conservative count reference.
+                if ((now == 0. || now_mass > 0.) && (old == 0. || old_mass > 0.))
+                {
+                    const double reference =
+                        count_reference(references[i].event_mass_tolerance_kg, std::max(now_mass, old_mass));
+                    scale = std::max(scale, reference);
+                }
+            }
             const Flow::GrossResidualWitness witness{.geometry_cell = cell,
                 .geometry_face = std::nullopt,
                 .fourier_stage = std::nullopt,
@@ -495,22 +531,41 @@ SIMPLEFLUID_SOLVERS_LOCAL inline CaloricReference caloric_reference(const Flow::
         "Source-stage caloric reference/capacity is invalid.");
     return result;
 }
+SIMPLEFLUID_SOLVERS_LOCAL inline double signed_count_reference(
+    const eqmom_native_detail::GrossEventMass& now, const eqmom_native_detail::GrossEventMass& old, double kg)
+{
+    if (now.has_collision || old.has_collision || (now.births > 0. && !(now.birth_kg > 0.)) ||
+        (now.deaths > 0. && !(now.death_kg > 0.)) || (old.births > 0. && !(old.birth_kg > 0.)) ||
+        (old.deaths > 0. && !(old.death_kg > 0.)))
+        return 0.;
+    const double reference = count_reference(kg, std::max({now.birth_kg, now.death_kg, old.birth_kg, old.death_kg}));
+    return now.births + now.deaths <= reference && old.births + old.deaths <= reference ? reference : 0.;
+}
+
 SIMPLEFLUID_SOLVERS_LOCAL inline double source_error(std::span<const Flow::CellSources> current,
     std::span<const Flow::CellSources> previous, const Flow::TransportSnapshot& transported, const Flow::State& guess,
     const Flow::State& accepted, const Flow::Options& options,
     std::span<const std::vector<double>> guess_capacities = {},
-    std::span<const std::vector<double>> accepted_capacities = {})
+    std::span<const std::vector<double>> accepted_capacities = {}, EqmomEventMasses current_event_masses = {},
+    EqmomEventMasses previous_event_masses = {}, double event_mass_tolerance_kg = 0.)
 {
     double maximum = 0;
     for (size_t c = 0; c < transported.cells.size(); ++c)
     {
-        for (size_t a = 0; a < transported.cells[c].phases.size(); ++a)
+        const auto phases = transported.cells[c].phases.size();
+        for (size_t a = 0; a < phases; ++a)
         {
             const auto& catalog = guess.cells[c].phases[a].thermodynamics->catalog();
             const double number_now = number_packet(current, c, a), number_old = number_packet(previous, c, a);
-            maximum = std::max(
-                maximum, normalized(number_now - number_old, std::max(std::abs(number_now), std::abs(number_old)),
-                             options.source_relative_tolerance));
+            double number_scale = std::max(std::abs(number_now), std::abs(number_old));
+            if (number_scale > 0. && !current_event_masses.empty())
+            {
+                const auto event = c * phases + a;
+                number_scale = std::max(number_scale, signed_count_reference(current_event_masses[event],
+                                                          previous_event_masses[event], event_mass_tolerance_kg));
+            }
+            maximum =
+                std::max(maximum, normalized(number_now - number_old, number_scale, options.source_relative_tolerance));
             detail::CompensatedSum<double> mass_current, mass_previous, mass_change;
             bool active = false;
             for (size_t s = 0; s < catalog.species().size(); ++s)
