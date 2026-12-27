@@ -361,11 +361,13 @@ struct Roots
     std::size_t size = 0;
 };
 
-Roots isolate(const Polynomial& p, std::size_t degree)
+Roots isolate(const Polynomial& p, std::size_t degree, Roots* extrema = nullptr)
 {
     while (degree > 0 && !(std::abs(p[degree]) > 0))
         --degree;
     Roots roots;
+    if (extrema && degree <= 1)
+        *extrema = {};
     if (degree == 0)
         return roots;
     if (degree == 1)
@@ -377,6 +379,8 @@ Roots isolate(const Polynomial& p, std::size_t degree)
     }
     const auto dp = derivative(p);
     const auto critical = isolate(dp, degree - 1);
+    if (extrema)
+        *extrema = critical;
     double left = 0;
     for (std::size_t i = 0; i <= critical.size; ++i)
     {
@@ -702,16 +706,16 @@ EqmomSegmentInversion invert_two(const EqmomPopulationSchema& schema, std::size_
     if (!std::ranges::all_of(closure, [](double value) { return std::isfinite(value); }))
         return rejected(IllConditioned);
 
-    const auto roots = isolate(closure, 4);
+    // The unresolved-sign check uses the same stationary points that partition the width search.
+    Roots extrema;
+    const auto roots = isolate(closure, 4, &extrema);
     auto accepted = rejected(NoAdmissibleWidth);
-    const auto slope = derivative(closure);
     const auto errors = closure_coefficient_errors<Kernel>(c, width_limit, b, closure);
     if (!std::ranges::all_of(errors.closure, [](double value) { return std::isfinite(value); }))
         return rejected(IllConditioned);
 
     bool unresolved = false;
     std::optional<WidthInterval> accepted_interval;
-    const auto extrema = isolate(slope, 3);
     const auto unresolved_sign = [&](double u)
     { return std::abs(evaluate(closure, u)) <= evaluation_error(closure, errors.closure, u); };
     for (std::size_t i = 0; i < extrema.size; ++i)
