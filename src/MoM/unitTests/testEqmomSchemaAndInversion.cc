@@ -509,6 +509,33 @@ TEST(EqmomInversionTest, FiveMomentsIdentifySeparatedAndCloseAsymmetricMixturesA
     }
 }
 
+TEST(EqmomInversionTest, EmptyQuadratureSegmentsKeepOffsetsAndRejectHiddenMoments)
+{
+    const auto schema = family({beta(0, 1, 1, 4), beta(1, 2, 1, 5), beta(2, 3, 1, 3), tail(3, 1, 6)});
+    EqmomExpandedMoments raw{{0., -0., 0., 2., 0., 0., 0., 0., 0.}};
+    append(raw, analytical_moments(Kernel::ShiftedGamma, {{1., .5}}, .125, 3));
+    auto inversion = invert_eqmom_moments(schema, raw);
+    ASSERT_TRUE(inversion.valid());
+    const auto rule = build_eqmom_quadrature(schema, raw, inversion);
+    EXPECT_EQ(rule.segment_offsets, (std::vector<std::size_t>{0, 0, 1, 1, 7}));
+    for (const auto r : {0u, 2u})
+    {
+        EXPECT_TRUE(rule.segment(r).empty());
+        EXPECT_EQ(rule.relative_moment_errors[r], (std::array<double, 5>{}));
+        EXPECT_EQ(rule.relative_mass_errors[r], 0.);
+    }
+    check_secondary(schema, raw, inversion);
+    for (double bad :
+        {std::numeric_limits<double>::denorm_min(), -1., infinity, std::numeric_limits<double>::quiet_NaN()})
+    {
+        auto forged = raw;
+        forged.segment(schema, 2)[2] = bad;
+        EXPECT_THROW((void) build_eqmom_quadrature(schema, forged, inversion), std::invalid_argument);
+    }
+    inversion.segments[0].active_components = std::numeric_limits<std::size_t>::max();
+    EXPECT_THROW((void) build_eqmom_quadrature(schema, raw, inversion), std::invalid_argument);
+}
+
 TEST(EqmomInversionTest, SecondaryQuadratureHandlesMixedOrdersUpToTheSchemaLimit)
 {
     constexpr auto maximum = EqmomPopulationSchema::max_quadrature_order;

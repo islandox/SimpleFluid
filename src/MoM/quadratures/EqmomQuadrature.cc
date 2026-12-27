@@ -129,8 +129,23 @@ EqmomQuadratureRule build_eqmom_quadrature(
     if (!inversion.valid() || inversion.segments.size() != segments.size())
         throw std::invalid_argument("EQMOM secondary quadrature requires a valid family inversion.");
 
+    // Reserve for the represented rule while bounding unvalidated component counts.
+    const auto max_points = schema.max_quadrature_points();
+    std::size_t point_count = 0;
+    for (std::size_t segment = 0; segment < segments.size(); ++segment)
+    {
+        const auto& inverted = inversion.segments[segment];
+        const std::span components{inverted.components};
+        if (inverted.active_components > components.size())
+            continue;
+        std::size_t segment_points = 0;
+        for (const auto& component : components.first(inverted.active_components))
+            segment_points += component.width == 0 ? 1 : segments[segment].quadrature_order;
+        point_count += std::min(segment_points, max_points - point_count);
+    }
+
     EqmomQuadratureRule rule;
-    rule.points.reserve(schema.max_quadrature_points());
+    rule.points.reserve(point_count);
     rule.segment_offsets.reserve(segments.size() + 1);
     rule.relative_moment_errors.resize(segments.size());
     rule.relative_mass_errors.resize(segments.size());
@@ -158,6 +173,14 @@ EqmomQuadratureRule build_eqmom_quadrature(
             verify_blended_group(components.first(2));
             verify_blended_group(components.last(3));
         }
+        const auto block = moments.segment(schema, segment);
+        if (inverted.status == EqmomInversionStatus::Empty && inverted.active_components == 0 &&
+            std::ranges::all_of(block, [](double moment) { return moment == 0.; }))
+        {
+            rule.segment_offsets.push_back(rule.points.size());
+            continue;
+        }
+
         const bool owns_lower = schema.segment_owns_lower(segment);
         std::array<std::size_t, std::tuple_size_v<decltype(inverted.components)> + 1> component_offsets{};
         for (std::size_t primary = 0; primary < inverted.active_components; ++primary)
@@ -231,7 +254,6 @@ EqmomQuadratureRule build_eqmom_quadrature(
                 }
             }
         rule.segment_offsets.push_back(rule.points.size());
-        const auto block = moments.segment(schema, segment);
         verify_segment(rule, segment, block, mapping);
         const int units = mapping.native_contraction_exponent(block);
         detail::binary64::Sum expected, measured;
