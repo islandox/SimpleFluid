@@ -55,6 +55,23 @@ struct SIMPLEFLUID_SOLVERS_LOCAL EqmomImplicitWorkspace
     std::shared_ptr<transport_consistency_detail::BatchedWorkspace> buffers;
 };
 
+/** Fixed channel layout for all Jacobi residual checks of one implicit solve.
+ * Construct in collective local validation. Every rank participates in each reduction.
+ */
+class SIMPLEFLUID_SOLVERS_LOCAL EqmomImplicitSweepBudget
+{
+public:
+    EqmomImplicitSweepBudget(const Teuchos::Comm<int>& comm, std::size_t channels);
+    [[nodiscard]] std::span<detail::CompensatedSum<double>> reset();
+    [[nodiscard]] std::array<double, 3> reduce(double balance, double matrix);
+
+private:
+    const Teuchos::Comm<int>& d_comm;
+    std::vector<detail::CompensatedSum<double>> d_sums;
+    std::vector<double> d_local, d_global;
+    int d_agreed_count = 0;
+};
+
 struct SIMPLEFLUID_SOLVERS_LOCAL EqmomKineticOptions
 {
     double cfl = .9;

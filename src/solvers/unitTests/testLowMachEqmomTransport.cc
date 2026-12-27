@@ -863,15 +863,61 @@ TEST(LowMachEqmomTransportTest, BudgetWidthsAgreeBeforeTheCollectiveSum)
     EXPECT_EQ(global[1], .5 * ranks * (ranks - 1));
 }
 
+struct RestoreEnvironment
+{
+    const std::fenv_t& saved;
+    ~RestoreEnvironment() { std::fesetenv(&saved); }
+};
+
+TEST(LowMachEqmomTransportTest, ImplicitSweepsAgreeAtARoundingBoundaryAndResetEmptyOwners)
+{
+    const auto mesh = cartesian({0., 1.});
+    check_ownership(*mesh, 1, 1);
+    const auto comm = mesh->owned_cell_map()->getComm();
+    const int rank = comm->getRank();
+    if (comm->getSize() > 1)
+    {
+        EqmomImplicitSweepBudget mismatch(*comm, rank == 0 ? 1 : 2);
+        EXPECT_THROW((void) mismatch.reduce(0., 0.), std::invalid_argument);
+    }
+
+    std::fenv_t saved;
+    ASSERT_EQ(std::fegetenv(&saved), 0);
+    const RestoreEnvironment restore{saved};
+    EqmomImplicitSweepBudget budget(*comm, 1);
+    // The two adjacent binary64 values enclosing 2^-43 / 3 straddle
+    // a legal stopping tolerance. The empty ranks round upward first.
+    constexpr double lower = 0x1.5555555555555p-45;
+    const double upper = std::nextafter(lower, inf);
+    for (const bool owner_up : {false, true})
+    {
+        const bool upward = (rank == 0) == owner_up;
+        EXPECT_EQ(std::fesetround(upward ? FE_UPWARD : FE_DOWNWARD), 0);
+        const auto sums = budget.reset();
+        if (!rank)
+        {
+            sums[0] += 0x1p-43;
+            sums[1] += 3.;
+        }
+        const auto errors = budget.reduce(0., 0.);
+        const bool round_up = comm->getSize() > 1 || owner_up;
+        EXPECT_EQ(errors[2], round_up ? upper : lower);
+        EXPECT_EQ(std::ranges::max(errors) <= lower, !round_up);
+    }
+    (void) budget.reset();
+    EXPECT_EQ(budget.reduce(rank == 0 ? .25 : 0., rank == comm->getSize() - 1 ? .5 : 0.),
+        (std::array<double, 3>{.25, .5, 0.}));
+    const auto invalid = budget.reset();
+    if (rank == 0)
+        invalid[0] += std::numeric_limits<double>::quiet_NaN();
+    EXPECT_THROW((void) budget.reduce(0., 0.), std::invalid_argument);
+}
+
 TEST(LowMachEqmomTransportTest, ImplicitHistoryFollowsTheRoundingModeAfterCaloricRecovery)
 {
     std::fenv_t saved;
     ASSERT_EQ(std::fegetenv(&saved), 0);
-    struct RestoreEnvironment
-    {
-        const std::fenv_t& saved;
-        ~RestoreEnvironment() { std::fesetenv(&saved); }
-    } restore{saved};
+    const RestoreEnvironment restore{saved};
     ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
     Problem problem(cartesian({0., 1., 2., 3., 4.}), {beta(0., 3.)});
     auto initial = problem.blank();

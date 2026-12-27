@@ -122,7 +122,11 @@ Each Jacobi sweep imports the owned concentrations into a separate
 overlap buffer. The face packets, matrix residual and conservation
 checks all use that imported iterate. If it passes, the same values
 supply the endpoint, including when no update was required. Otherwise
-the next sweep imports the proposed update from owned storage.
+the next sweep imports the proposed update from owned storage. The
+first sweep verifies the budget width across ranks. All later sweeps
+use the same fixed buffers and communicator. Ranks take the maximum
+of the three residuals separately, including the normalized global
+budget error, so a rounding difference cannot split the stop decision.
 
 Kinetic transport retains the certified initial channels and work volume
 for the interval budget. Each active stage reads its immutable starting

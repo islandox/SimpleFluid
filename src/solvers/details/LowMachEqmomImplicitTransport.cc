@@ -226,8 +226,7 @@ struct SIMPLEFLUID_SOLVERS_LOCAL SolveBuffers
     std::vector<Row> rows;
     std::vector<double> channel_scale;
     std::vector<IncidentFace> incident_faces;
-    std::vector<Sum> budget;
-    std::vector<double> local_budget, global_budget;
+    std::optional<EqmomImplicitSweepBudget> budget;
 
     [[nodiscard]] std::span<const IncidentFace> faces(const Row& row) const
     {
@@ -259,7 +258,7 @@ SIMPLEFLUID_SOLVERS_LOCAL std::array<double, 3> evaluate_sweep(const Mesh& mesh,
         });
     workspace.face_overlap->doImport(*workspace.face_owned, *workspace.face_import, Tpetra::REPLACE);
 
-    std::array<double, 2> local{}, global{};
+    std::array<double, 2> local{};
     collective_detail::collective_local_validation(mesh, "EQMOM implicit positive sweep and residuals",
         [&]
         {
@@ -268,8 +267,7 @@ SIMPLEFLUID_SOLVERS_LOCAL std::array<double, 3> evaluate_sweep(const Mesh& mesh,
             // the following one directly into the disjoint owned storage.
             const auto next = workspace.conc_owned->getLocalViewHost(Tpetra::Access::OverwriteAll);
             const auto packets = workspace.face_overlap->getLocalViewHost(Tpetra::Access::ReadOnly);
-            auto& budget = buffers.budget;
-            std::ranges::fill(budget, Sum{});
+            const auto budget = buffers.budget->reset();
             for (std::size_t i = 0; i < buffers.rows.size(); ++i)
             {
                 const auto cell = static_cast<LO>(i);
@@ -322,16 +320,8 @@ SIMPLEFLUID_SOLVERS_LOCAL std::array<double, 3> evaluate_sweep(const Mesh& mesh,
                     local[1] = std::max(local[1], normalized(residual.value(), matrix_scale.value()));
                 }
             }
-            for (std::size_t k = 0; k < budget.size(); ++k)
-                buffers.local_budget[k] = budget[k].value();
         });
-    const auto& comm = *mesh.owned_cell_map()->getComm();
-    Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, checked_eqmom_count(local.size()), local.data(), global.data());
-    sum_eqmom_budget(comm, buffers.local_budget, buffers.global_budget);
-    double error = 0;
-    for (std::size_t k = 0; k < width; ++k)
-        error = std::max(error, normalized(buffers.global_budget[k], buffers.global_budget[k + width]));
-    return {global[0], global[1], error};
+    return buffers.budget->reduce(local[0], local[1]);
 }
 
 SIMPLEFLUID_SOLVERS_LOCAL EqmomBudgetSnapshot finish_implicit(const Mesh& mesh, const Face& carrier,
@@ -455,6 +445,54 @@ SIMPLEFLUID_SOLVERS_LOCAL EqmomBudgetSnapshot finish_implicit(const Mesh& mesh, 
 }
 } // namespace
 
+EqmomImplicitSweepBudget::EqmomImplicitSweepBudget(const Teuchos::Comm<int>& comm, std::size_t channels) : d_comm(comm)
+{
+    require(channels > 0 && channels <= std::numeric_limits<int>::max() / 2,
+        "Invalid EQMOM implicit budget channel count.");
+    d_sums.resize(2 * channels);
+    d_local.resize(d_sums.size());
+    d_global.resize(d_sums.size());
+}
+
+std::span<Sum> EqmomImplicitSweepBudget::reset()
+{
+    std::ranges::fill(d_sums, Sum{});
+    return d_sums;
+}
+
+std::array<double, 3> EqmomImplicitSweepBudget::reduce(double balance, double matrix)
+{
+    for (std::size_t k = 0; k < d_sums.size(); ++k)
+        d_local[k] = d_sums[k].value();
+
+    // Check the layout before the first sum. The communicator and the
+    // private buffers keep that extent until this solve returns.
+    if (!d_agreed_count)
+    {
+        sum_eqmom_budget(d_comm, d_local, d_global);
+        d_agreed_count = checked_eqmom_count(d_local.size());
+    }
+    else
+        Teuchos::reduceAll(d_comm, Teuchos::REDUCE_SUM, d_agreed_count, d_local.data(), d_global.data());
+
+    // Even a common numerator and denominator can round differently
+    // after rank-local caloric callbacks. Agree on all three stopping tests.
+    const auto width = d_global.size() / 2;
+    std::array<double, 4> local{balance, matrix, 0., 0.}, global{};
+    for (std::size_t k = 0; k < width; ++k)
+    {
+        if (!std::isfinite(d_global[k]) || !std::isfinite(d_global[k + width]))
+        {
+            local[3] = 1.; // Report the failure before any rank leaves the reduction.
+            break;
+        }
+        local[2] = std::max(local[2], normalized(d_global[k], d_global[k + width]));
+    }
+    Teuchos::reduceAll(d_comm, Teuchos::REDUCE_MAX, checked_eqmom_count(local.size()), local.data(), global.data());
+    require(global[3] == 0., "EQMOM implicit residual is unrepresentable.");
+    return {global[0], global[1], global[2]};
+}
+
 EqmomTransportResult transport_eqmom_implicit(const Mesh& mesh, const Face& carrier,
     const EqmomTransportFieldState& fields, double duration_s, const EqmomImplicitOptions& options,
     EqmomImplicitWorkspace* reuse, const EqmomPlanarContext* planar)
@@ -507,11 +545,7 @@ EqmomTransportResult transport_eqmom_implicit(const Mesh& mesh, const Face& carr
         {
             result.state = fields;
             solve.rows = assemble_rows(mesh, rates, duration_s, planar, solve.incident_faces);
-            const auto budget_width = 2 * width;
-            (void) checked_eqmom_count(budget_width);
-            solve.budget.resize(budget_width);
-            solve.local_budget.resize(budget_width);
-            solve.global_budget.resize(budget_width);
+            solve.budget.emplace(*mesh.owned_cell_map()->getComm(), width);
             local_scale.assign(width, 0.);
             solve.channel_scale.resize(width);
             solve.old.reserve(fields.cells.size());
