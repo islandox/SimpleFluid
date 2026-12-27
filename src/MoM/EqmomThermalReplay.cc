@@ -494,17 +494,20 @@ Energy carried_energy(
     return {energy.value(), derivative.value()};
 }
 
-Energy ordinary_energy(const EqmomThermalReplayConfig& config, const MixtureThermodynamics& eos,
-    const PartialMolarEnthalpyLaw& law, std::span<const double> fractions, double molar_mass,
-    std::span<const double> signed_moles, double temperature, double pressure, double temperature_tangent,
-    const FilmEnthalpyPacket* film = nullptr)
+struct DonorEnthalpy
 {
-    const auto point = intrinsic_enthalpy(law, eos.evaluate(temperature, pressure, fractions), fractions, molar_mass,
+    std::vector<double> value, tangent;
+};
+
+DonorEnthalpy ordinary_enthalpy(const EqmomThermalReplayConfig& config, const MixtureThermodynamics& eos,
+    const PartialMolarEnthalpyLaw& law, std::span<const double> fractions, double molar_mass, double temperature,
+    double pressure, double temperature_tangent)
+{
+    auto point = intrinsic_enthalpy(law, eos.evaluate(temperature, pressure, fractions), fractions, molar_mass,
         temperature, pressure, config.euler_relative_tolerance);
-    std::vector<double> tangent(point.pressure.size());
-    for (std::size_t i = 0; i < tangent.size(); ++i)
-        tangent[i] = std::fma(point.temperature[i], temperature_tangent, point.pressure[i]);
-    return film ? carried_energy(*film, point.value, tangent) : carried_energy(signed_moles, point.value, tangent);
+    for (std::size_t i = 0; i < point.pressure.size(); ++i)
+        point.pressure[i] = std::fma(point.temperature[i], temperature_tangent, point.pressure[i]);
+    return {std::move(point.value), std::move(point.pressure)};
 }
 
 struct Anchor
@@ -570,6 +573,11 @@ struct StageMaterial
     Sum coalesced, broken, created, removed;
     Sum shared_film, shared_lower_outlet;
     std::map<double, Sum> outside_products, terminal_counts;
+
+    // The ordinary stocks and the equilibrium anchor stay fixed until this stage is complete.
+    const EqmomThermalCounterpartBinding* last_donor = nullptr;
+    int donor_rounding = -1;
+    DonorEnthalpy enthalpy;
 
     StageMaterial(std::size_t species, std::size_t ordinary)
         : family(species), phases(ordinary, std::vector<Sum>(species)), ordinary_withdrawals(phases)
@@ -872,7 +880,8 @@ void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor
             }
         }
     }
-    receipt.family_mole_change = moles;
+    if (diagnostics)
+        receipt.family_mole_change = moles;
 
     Energy transfer{0, 0};
     if (signed_mass < 0)
@@ -889,11 +898,19 @@ void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor
         if (bound_phase)
         {
             require(bound_phase->enthalpy, "EQMOM ordinary material donor requires a partial-molar enthalpy law.");
-            const auto& donor = anchor.cell.phases.at(bound_phase->phase_index);
-            const auto composition = ordinary_composition(schema.catalog(), donor.moles);
-            transfer = ordinary_energy(config, *donor.thermodynamics, *bound_phase->enthalpy, composition.fractions,
-                composition.molar_mass, moles, temperature, anchor.pressure, temperature_tangent,
-                film_packet ? &*film_packet : nullptr);
+            const int rounding = diagnostics ? -1 : std::fegetround();
+            if (rounding < 0 || rounding != changes.donor_rounding || bound_phase != changes.last_donor)
+            {
+                const auto& donor = anchor.cell.phases.at(bound_phase->phase_index);
+                const auto composition = ordinary_composition(schema.catalog(), donor.moles);
+                changes.enthalpy = ordinary_enthalpy(config, *donor.thermodynamics, *bound_phase->enthalpy,
+                    composition.fractions, composition.molar_mass, temperature, anchor.pressure, temperature_tangent);
+                changes.last_donor = bound_phase;
+                changes.donor_rounding = rounding >= 0 && rounding == std::fegetround() ? rounding : -1;
+            }
+            const auto& h = changes.enthalpy;
+            transfer = film_packet ? carried_energy(*film_packet, h.value, h.tangent)
+                                   : carried_energy(moles, h.value, h.tangent);
         }
         else
         {
@@ -903,10 +920,11 @@ void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor
             for (std::size_t s = 0; s < moles.size(); ++s)
                 require(!(moles[s] > 0) || donor.donor_mole_fractions[s] > 0,
                     "EQMOM frozen reservoir packet asks for species absent from the external donor.");
-            transfer = ordinary_energy(config, *donor.donor_eos, *donor.donor_enthalpy, donor.donor_mole_fractions,
-                molar_mass(schema.catalog(), donor.donor_mole_fractions), moles,
+            const auto h = ordinary_enthalpy(config, *donor.donor_eos, *donor.donor_enthalpy,
+                donor.donor_mole_fractions, molar_mass(schema.catalog(), donor.donor_mole_fractions),
                 donor.donor_temperature_K.value_or(temperature), anchor.pressure,
                 donor.donor_temperature_K ? 0 : temperature_tangent);
+            transfer = carried_energy(moles, h.value, h.tangent);
         }
     }
     receipt.family_energy_J = transfer.value;

@@ -195,6 +195,12 @@ still checks its count, segments, mass balance and all product states.
 No entry survives a stage or pressure probe. Public replay retains the
 individual donor and product diagnostics.
 
+During native material replay, consecutive withdrawals from the same
+ordinary phase can share its partial molar enthalpies and pressure
+tangents at one equilibrium anchor and known rounding mode. Each packet
+still contributes its own signed energy, pressure tangent and withdrawal.
+The next stage prepares properties from its updated stocks.
+
 Large grouped film windows need writable temporary storage on the
 executing rank. Set `TMPDIR` to a disk-backed directory with space for
 the active windows when memory is limited. A memory-backed temporary
