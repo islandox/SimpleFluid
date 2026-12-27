@@ -44,6 +44,7 @@ struct IdealGasEvaluator
             rho, e / molecular_weight, h / molecular_weight, cv / molecular_weight, 0, -rho / t, rho / p, {}, {}};
         if (transport)
             std::tie(result.dynamic_viscosity, result.thermal_conductivity) = transport(t, p, x);
+        result.fugacities.reserve(x.size());
         for (double fraction : x)
             result.fugacities.push_back(fraction * p);
         return result;
