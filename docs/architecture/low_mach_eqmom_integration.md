@@ -113,7 +113,10 @@ during validation. If caloric recovery changes the rounding mode, or the
 mode is unknown, the affected history is expanded again. The interval
 budget checks the independently recovered endpoint against the initial
 channels and accepted work volume under the final rounding mode. No
-history rows survive in the reusable transport workspace.
+history rows survive in the reusable transport workspace. Each solve
+records incident faces and their owner signs in native order. The
+sweep residuals and final work-volume balance use this order, including
+faces with zero flux. A subsequent solve rebuilds the list.
 
 Kinetic transport retains the certified initial channels and work volume
 for the interval budget. Each active stage reads its immutable starting

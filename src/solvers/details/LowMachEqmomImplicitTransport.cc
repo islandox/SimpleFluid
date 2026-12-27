@@ -28,9 +28,16 @@ struct SIMPLEFLUID_SOLVERS_LOCAL Incoming
     double swept_volume;
 };
 
+struct SIMPLEFLUID_SOLVERS_LOCAL IncidentFace
+{
+    LO face;
+    bool is_owner;
+};
+
 struct SIMPLEFLUID_SOLVERS_LOCAL Row
 {
     double diagonal, old_volume, volume;
+    std::size_t face_begin, face_count;
     std::vector<Incoming> incoming;
 };
 
@@ -127,10 +134,15 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<double> face_rates(const Mesh& mesh, const
     return rates;
 }
 
-SIMPLEFLUID_SOLVERS_LOCAL std::vector<Row> assemble_rows(
-    const Mesh& mesh, std::span<const double> rates, double duration, const EqmomPlanarContext* planar)
+SIMPLEFLUID_SOLVERS_LOCAL std::vector<Row> assemble_rows(const Mesh& mesh, std::span<const double> rates,
+    double duration, const EqmomPlanarContext* planar, std::vector<IncidentFace>& incident_faces)
 {
+    const auto execution = mesh.acquire_execution_view();
     std::vector<Row> rows(mesh.num_owned_cells());
+    // Each local face is incident on at most two owned cells. Preserve the
+    // native order, including wall and zero-rate packets, for every channel.
+    if (!rows.empty())
+        incident_faces.reserve(2 * mesh.num_faces());
     for (std::size_t c = 0; c < rows.size(); ++c)
     {
         const auto cell = static_cast<LO>(c);
@@ -138,16 +150,21 @@ SIMPLEFLUID_SOLVERS_LOCAL std::vector<Row> assemble_rows(
         row.volume = planar ? planar->ale.new_cell_volumes()[c] : mesh.cell_volume(cell);
         row.old_volume = planar ? planar->ale.old_cell_volumes()[c] : row.volume;
         Sum outgoing;
-        for (const auto face : mesh.faces(cell))
-        {
-            if (mesh.is_geometry_exterior_face(face))
-                continue;
-            const double outward = (mesh.owner_cell(face) == cell ? 1. : -1.) * rates[face];
-            if (outward > 0)
-                outgoing += outward;
-            else if (outward < 0)
-                row.incoming.push_back({mesh.opposite_or_periodic_neighbor_cell(face, cell), -duration * outward});
-        }
+        row.face_begin = incident_faces.size();
+        mesh.visit_cell_faces(cell,
+            [&](LO face)
+            {
+                const bool is_owner = mesh.owner_cell(face) == cell;
+                incident_faces.push_back({face, is_owner});
+                if (mesh.is_geometry_exterior_face(face))
+                    return;
+                const double outward = (is_owner ? 1. : -1.) * rates[face];
+                if (outward > 0)
+                    outgoing += outward;
+                else if (outward < 0)
+                    row.incoming.push_back({mesh.opposite_or_periodic_neighbor_cell(face, cell), -duration * outward});
+            });
+        row.face_count = incident_faces.size() - row.face_begin;
         row.diagonal = std::fma(duration, outgoing.value(), row.volume);
         require(std::isfinite(row.diagonal) && row.diagonal >= row.volume &&
                     std::ranges::all_of(row.incoming,
@@ -209,6 +226,14 @@ struct SIMPLEFLUID_SOLVERS_LOCAL SolveBuffers
     Rows concentration, next;
     std::vector<Row> rows;
     std::vector<double> channel_scale;
+    std::vector<IncidentFace> incident_faces;
+    std::vector<Sum> budget;
+    std::vector<double> local_budget, global_budget;
+
+    [[nodiscard]] std::span<const IncidentFace> faces(const Row& row) const
+    {
+        return std::span<const IncidentFace>(incident_faces).subspan(row.face_begin, row.face_count);
+    }
 };
 
 SIMPLEFLUID_SOLVERS_LOCAL void synchronize_channels(
@@ -248,18 +273,18 @@ SIMPLEFLUID_SOLVERS_LOCAL std::array<double, 3> evaluate_sweep(const Mesh& mesh,
     workspace.face_overlap->doImport(*workspace.face_owned, *workspace.face_import, Tpetra::REPLACE);
 
     std::array<double, 2> local{}, global{};
-    std::vector<double> local_budget, global_budget;
     collective_detail::collective_local_validation(mesh, "EQMOM implicit positive sweep and residuals",
         [&]
         {
             const auto stored = matrix.getLocalMatrixHost();
             const auto packets = workspace.face_overlap->getLocalViewHost(Tpetra::Access::ReadOnly);
-            (void) checked_eqmom_count(2 * width);
-            std::vector<Sum> budget(2 * width);
+            auto& budget = buffers.budget;
+            std::ranges::fill(budget, Sum{});
             for (std::size_t i = 0; i < buffers.rows.size(); ++i)
             {
                 const auto cell = static_cast<LO>(i);
                 const auto& row = buffers.rows[i];
+                const auto faces = buffers.faces(row);
                 for (std::size_t k = 0; k < width; ++k)
                 {
                     const double old = buffers.old[i][k];
@@ -287,10 +312,10 @@ SIMPLEFLUID_SOLVERS_LOCAL std::array<double, 3> evaluate_sweep(const Mesh& mesh,
                     add_product(balance, row.volume, concentrations(cell, k));
                     balance_scale += std::abs(old);
                     balance_scale += std::abs(amount);
-                    for (const LO face : mesh.faces(cell))
+                    for (const auto& [face, is_owner] : faces)
                     {
                         const double packet = packets(face, k);
-                        balance += (mesh.owner_cell(face) == cell ? packet : -packet);
+                        balance += is_owner ? packet : -packet;
                         balance_scale += std::abs(packet);
                     }
                     local[0] = std::max(local[0], normalized(balance.value(), balance_scale.value()));
@@ -307,16 +332,15 @@ SIMPLEFLUID_SOLVERS_LOCAL std::array<double, 3> evaluate_sweep(const Mesh& mesh,
                     local[1] = std::max(local[1], normalized(residual.value(), matrix_scale.value()));
                 }
             }
-            for (const auto& sum : budget)
-                local_budget.push_back(sum.value());
-            global_budget.resize(local_budget.size());
+            for (std::size_t k = 0; k < budget.size(); ++k)
+                buffers.local_budget[k] = budget[k].value();
         });
     const auto& comm = *mesh.owned_cell_map()->getComm();
     Teuchos::reduceAll(comm, Teuchos::REDUCE_MAX, checked_eqmom_count(local.size()), local.data(), global.data());
-    sum_eqmom_budget(comm, local_budget, global_budget);
+    sum_eqmom_budget(comm, buffers.local_budget, buffers.global_budget);
     double error = 0;
     for (std::size_t k = 0; k < width; ++k)
-        error = std::max(error, normalized(global_budget[k], global_budget[k + width]));
+        error = std::max(error, normalized(buffers.global_budget[k], buffers.global_budget[k + width]));
     return {global[0], global[1], error};
 }
 
@@ -421,12 +445,11 @@ SIMPLEFLUID_SOLVERS_LOCAL EqmomBudgetSnapshot finish_implicit(const Mesh& mesh, 
             const auto read = volume_overlap->getLocalViewHost(Tpetra::Access::ReadOnly);
             for (std::size_t i = 0; i < result.state.cells.size(); ++i)
             {
-                const auto cell = static_cast<LO>(i);
                 Sum remaining;
                 remaining += accepted_material_volumes.empty() ? fields.cells[i].advected_material_volume_m3
                                                                : accepted_material_volumes[i];
-                for (const auto face : mesh.faces(cell))
-                    remaining += mesh.owner_cell(face) == cell ? -read(face, 0) : read(face, 0);
+                for (const auto& [face, is_owner] : buffers.faces(buffers.rows[i]))
+                    remaining += is_owner ? -read(face, 0) : read(face, 0);
                 require(std::isfinite(remaining.value()) && remaining.value() >= 0,
                     "EQMOM implicit independent work volume is negative or unrepresentable.");
                 result.state.cells[i].advected_material_volume_m3 = remaining.value();
@@ -491,7 +514,12 @@ EqmomTransportResult transport_eqmom_implicit(const Mesh& mesh, const Face& carr
         [&]
         {
             result.state = fields;
-            solve.rows = assemble_rows(mesh, rates, duration_s, planar);
+            solve.rows = assemble_rows(mesh, rates, duration_s, planar, solve.incident_faces);
+            const auto budget_width = 2 * width;
+            (void) checked_eqmom_count(budget_width);
+            solve.budget.resize(budget_width);
+            solve.local_budget.resize(budget_width);
+            solve.global_budget.resize(budget_width);
             local_scale.assign(width, 0.);
             solve.channel_scale.resize(width);
             solve.old.reserve(fields.cells.size());

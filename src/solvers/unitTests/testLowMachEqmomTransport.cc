@@ -915,6 +915,65 @@ TEST(LowMachEqmomTransportTest, ImplicitHistoryFollowsTheRoundingModeAfterCalori
     }
 }
 
+TEST(LowMachEqmomTransportTest, ImplicitWorkspaceReversesOwnerAndReplacesEmptySegmentHistory)
+{
+    Problem problem(cartesian({0., 1., 2.}), {beta(0., 1.), tail(1.)});
+    check_ownership(*problem.mesh, 2, 2);
+    problem.fields.native_pressure_receipts = true;
+    EqmomImplicitWorkspace workspace;
+    constexpr double rate = .5, duration = .5, work_origin = .25;
+    for (const bool reverse : {false, true})
+    {
+        const auto donor = [reverse](const Vector& p) { return (p.x > 1.) == reverse; };
+        auto initial = problem.blank();
+        const std::size_t segment = reverse ? 1 : 0;
+        constexpr double number = .5;
+        const double mass = reverse ? 1. : .5;
+        problem.atom(initial, segment, number, reverse ? 0. : .5);
+        for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+        {
+            const bool occupied = donor(problem.mesh->cell_centroid(static_cast<LO>(c)));
+            problem.set(c, occupied ? initial : problem.blank());
+            if (occupied)
+                problem.fields.cells[c].advected_material_volume_m3 = work_origin;
+        }
+        for (const auto face : problem.carrier.owned_face_ids())
+            problem.flux_between(face, rate, donor);
+        problem.carrier.sync_ghosts();
+        const auto step =
+            transport_eqmom_implicit(*problem.mesh, problem.carrier, problem.fields, duration, {}, &workspace);
+        check_conservation(problem, step);
+
+        // Backward Euler uses the final donor density. Each cell has unit volume.
+        constexpr double remaining = number / (1. + duration * rate);
+        constexpr double sent = number - remaining;
+        const double moved_volume = sent * mass * reference_temperature / pressure;
+        for (std::size_t c = 0; c < step.state.cells.size(); ++c)
+        {
+            const auto& cell = step.state.cells[c];
+            const bool source = donor(problem.mesh->cell_centroid(static_cast<LO>(c)));
+            const double expected = source ? remaining : sent;
+            EXPECT_NEAR(cell.number, expected, 2e-12 * expected);
+            EXPECT_NEAR(cell.species_moles[0], expected * mass, 2e-12 * expected * mass);
+            const double work = source ? work_origin - moved_volume : moved_volume;
+            EXPECT_NEAR(cell.advected_material_volume_m3, work, 2e-12 * work);
+            const auto raw = eqmom_unpack_moments(*step.state.schema, cell.number, cell.species_moles, cell.shape);
+            for (double value : raw.segment(*step.state.schema, 1 - segment))
+                EXPECT_EQ(value, 0.);
+        }
+        for (const auto face : problem.carrier.owned_face_ids())
+        {
+            if (!problem.mesh->is_interior_face(face))
+                continue;
+            const auto& receipt = step.owned_faces[problem.carrier.owned_row(face)];
+            const bool forward = donor(problem.mesh->cell_centroid(problem.mesh->owner_cell(face)));
+            EXPECT_EQ((forward ? receipt.backward : receipt.forward).mass_kg, 0.);
+            EXPECT_NEAR((forward ? receipt.forward : receipt.backward).mass_kg, sent * mass, 2e-12 * sent * mass);
+            EXPECT_NEAR(receipt.integrated_theta, moved_volume / rate, 2e-12 * moved_volume / rate);
+        }
+    }
+}
+
 TEST(LowMachEqmomTransportTest, EmptyOwnersParticipateAndWorkspaceChecksTheCanonicalSchema)
 {
     Problem problem(cartesian({0., 1.}), {beta(0., 1.), tail(1.)});
