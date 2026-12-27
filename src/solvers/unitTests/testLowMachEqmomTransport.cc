@@ -19,6 +19,7 @@
 #include <numbers>
 #include <numeric>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <tuple>
 #include <vector>
@@ -915,6 +916,38 @@ TEST(LowMachEqmomTransportTest, ImplicitHistoryFollowsTheRoundingModeAfterCalori
     }
 }
 
+TEST(LowMachEqmomTransportTest, ImplicitConvergencePublishesTheIterateWhoseResidualWasChecked)
+{
+    Problem problem(cartesian({0., 1., 2.}), {beta(0., 1.)});
+    check_ownership(*problem.mesh, 2, 2);
+    auto initial = problem.blank();
+    problem.atom(initial, 0, .5, .5);
+    for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+        problem.set(c, initial);
+
+    // A small but representable interior packet meets the residual tolerance
+    // at the starting iterate. The next Jacobi update would change both cells.
+    constexpr double rate = 0x1p-44, duration = .5;
+    for (const auto face : problem.carrier.owned_face_ids())
+        problem.flux_between(face, rate, [](const Vector& p) { return p.x < 1.; });
+    const auto step = problem.advance(Method::Implicit, duration);
+    EXPECT_EQ(step.sweeps, 0u);
+    EXPECT_GT(step.maximum_balance_residual, 0.);
+    EXPECT_GT(step.maximum_stored_matrix_residual, 0.);
+    for (const auto& cell : step.state.cells)
+    {
+        EXPECT_EQ(cell.number, .5);
+        EXPECT_EQ(cell.species_moles[0], .25);
+    }
+    for (const auto face : problem.carrier.owned_face_ids())
+        if (problem.mesh->is_interior_face(face))
+        {
+            const auto& receipt = step.owned_faces[problem.carrier.owned_row(face)];
+            EXPECT_EQ(receipt.forward.mass_kg + receipt.backward.mass_kg, .25 * duration * rate);
+        }
+    check_conservation(problem, step);
+}
+
 TEST(LowMachEqmomTransportTest, ImplicitWorkspaceReversesOwnerAndReplacesEmptySegmentHistory)
 {
     Problem problem(cartesian({0., 1., 2.}), {beta(0., 1.), tail(1.)});
@@ -940,6 +973,25 @@ TEST(LowMachEqmomTransportTest, ImplicitWorkspaceReversesOwnerAndReplacesEmptySe
         for (const auto face : problem.carrier.owned_face_ids())
             problem.flux_between(face, rate, donor);
         problem.carrier.sync_ghosts();
+        if (reverse)
+        {
+            // Only the populated cell calls the gas law. A failed setup can
+            // leave partially written owned storage on the other ranks.
+            const auto gas = problem.fields.gas;
+            const std::shared_ptr<const SpeciesCatalog> catalog(gas, &gas->catalog());
+            int failed = 0;
+            problem.fields.gas = make_ideal_gas_mixture(catalog, {{2., reference_temperature, reference_energy}},
+                gas->bounds(), EnergyConvention::IncludesFormationEnergy, 1.,
+                [&](double, double, std::span<const double>) -> std::pair<double, double>
+                {
+                    failed = 1;
+                    throw std::domain_error("Injected gas recovery failure.");
+                });
+            EXPECT_ANY_THROW((void) transport_eqmom_implicit(
+                *problem.mesh, problem.carrier, problem.fields, duration, {}, &workspace));
+            EXPECT_EQ(reduce(*problem.mesh, Teuchos::REDUCE_SUM, failed), 1);
+            problem.fields.gas = gas;
+        }
         const auto step =
             transport_eqmom_implicit(*problem.mesh, problem.carrier, problem.fields, duration, {}, &workspace);
         check_conservation(problem, step);

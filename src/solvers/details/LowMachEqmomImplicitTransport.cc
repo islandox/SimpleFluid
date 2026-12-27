@@ -223,7 +223,6 @@ struct SIMPLEFLUID_SOLVERS_LOCAL InitialStock
 struct SIMPLEFLUID_SOLVERS_LOCAL SolveBuffers
 {
     std::vector<std::span<const double>> old;
-    Rows concentration, next;
     std::vector<Row> rows;
     std::vector<double> channel_scale;
     std::vector<IncidentFace> incident_faces;
@@ -235,18 +234,6 @@ struct SIMPLEFLUID_SOLVERS_LOCAL SolveBuffers
         return std::span<const IncidentFace>(incident_faces).subspan(row.face_begin, row.face_count);
     }
 };
-
-SIMPLEFLUID_SOLVERS_LOCAL void synchronize_channels(
-    transport_consistency_detail::BatchedWorkspace& workspace, const Rows& concentration, std::size_t width)
-{
-    {
-        const auto write = workspace.conc_owned->getLocalViewHost(Tpetra::Access::OverwriteAll);
-        for (std::size_t i = 0; i < concentration.size(); ++i)
-            for (std::size_t k = 0; k < width; ++k)
-                write(i, k) = concentration[i][k];
-    }
-    workspace.conc_overlap->doImport(*workspace.conc_owned, *workspace.cell_import, Tpetra::REPLACE);
-}
 
 SIMPLEFLUID_SOLVERS_LOCAL std::array<double, 3> evaluate_sweep(const Mesh& mesh, const Face& carrier,
     std::span<const double> rates, double duration, const Matrix& matrix, SolveBuffers& buffers,
@@ -277,6 +264,9 @@ SIMPLEFLUID_SOLVERS_LOCAL std::array<double, 3> evaluate_sweep(const Mesh& mesh,
         [&]
         {
             const auto stored = matrix.getLocalMatrixHost();
+            // The import has frozen this iterate in the overlap map. Write
+            // the following one directly into the disjoint owned storage.
+            const auto next = workspace.conc_owned->getLocalViewHost(Tpetra::Access::OverwriteAll);
             const auto packets = workspace.face_overlap->getLocalViewHost(Tpetra::Access::ReadOnly);
             auto& budget = buffers.budget;
             std::ranges::fill(budget, Sum{});
@@ -296,7 +286,7 @@ SIMPLEFLUID_SOLVERS_LOCAL std::array<double, 3> evaluate_sweep(const Mesh& mesh,
                     require(std::isfinite(updated) && (k + 1 == width || updated >= 0) &&
                                 (std::abs(updated) > 0 || !(std::abs(rhs.value()) > 0)),
                         "EQMOM implicit sweep channel is unrepresentable.");
-                    buffers.next[i][k] = updated;
+                    next(i, k) = updated;
 
                     const double amount = row.volume * concentrations(cell, k);
                     const double scale = buffers.channel_scale[k];
@@ -361,12 +351,14 @@ SIMPLEFLUID_SOLVERS_LOCAL EqmomBudgetSnapshot finish_implicit(const Mesh& mesh, 
             volume_overlap.emplace(carrier.overlap_data().getMap(), 1);
             if (beta_reduction)
                 result.local_reduction_changes.resize(layout.total_channels);
+            // The residuals certify the imported iterate, before the last Jacobi update.
+            const auto accepted = workspace.conc_overlap->getLocalViewHost(Tpetra::Access::ReadOnly);
             const auto write = donor_owned->getLocalViewHost(Tpetra::Access::OverwriteAll);
             for (std::size_t i = 0; i < buffers.old.size(); ++i)
             {
                 std::vector<double> amount(layout.total_channels);
                 for (std::size_t k = 0; k < amount.size(); ++k)
-                    amount[k] = buffers.concentration[i][k] * buffers.rows[i].volume;
+                    amount[k] = accepted(i, k) * buffers.rows[i].volume;
                 auto& candidate = result.state.cells[i];
                 candidate = commit_eqmom_cell(fields, fields.cells[i], amount,
                     fields.cells[i].advected_material_volume_m3, beta_reduction, result.local_reduction_changes);
@@ -523,6 +515,7 @@ EqmomTransportResult transport_eqmom_implicit(const Mesh& mesh, const Face& carr
             local_scale.assign(width, 0.);
             solve.channel_scale.resize(width);
             solve.old.reserve(fields.cells.size());
+            const auto start = workspace.conc_owned->getLocalViewHost(Tpetra::Access::OverwriteAll);
             for (std::size_t c = 0; c < fields.cells.size(); ++c)
             {
                 (void) recover_eqmom_cell(fields, fields.cells[c]);
@@ -531,19 +524,16 @@ EqmomTransportResult transport_eqmom_implicit(const Mesh& mesh, const Face& carr
                 if (!initial.reusable())
                     old = expanded_history.emplace_back(expand_eqmom_cell(fields, fields.cells[c]));
                 solve.old.push_back(old);
-                std::vector<double> values(old.begin(), old.end());
                 for (std::size_t k = 0; k < width; ++k)
                 {
-                    double& v = values[k];
+                    const double v = old[k];
                     local_scale[k] = std::max(local_scale[k], std::abs(v));
                     const double concentration = v / solve.rows[c].old_volume;
                     require(std::isfinite(concentration) && (std::abs(concentration) > 0 || !(std::abs(v) > 0)),
                         "EQMOM implicit history concentration is unrepresentable.");
-                    v = concentration;
+                    start(c, k) = concentration;
                 }
-                solve.concentration.push_back(std::move(values));
             }
-            solve.next = solve.concentration;
         });
     Teuchos::reduceAll(*mesh.owned_cell_map()->getComm(), Teuchos::REDUCE_MAX, checked_eqmom_count(width),
         local_scale.data(), solve.channel_scale.data());
@@ -553,7 +543,7 @@ EqmomTransportResult transport_eqmom_implicit(const Mesh& mesh, const Face& carr
 
     for (std::size_t sweep = 0;; ++sweep)
     {
-        synchronize_channels(workspace, solve.concentration, width);
+        workspace.conc_overlap->doImport(*workspace.conc_owned, *workspace.cell_import, Tpetra::REPLACE);
         const auto errors = evaluate_sweep(mesh, carrier, rates, duration_s, *matrix, solve, workspace, width);
         if (*std::ranges::max_element(errors) <= options.tolerance)
         {
@@ -564,7 +554,6 @@ EqmomTransportResult transport_eqmom_implicit(const Mesh& mesh, const Face& carr
         }
         if (sweep >= options.max_sweeps)
             throw std::runtime_error("EQMOM common backward-Euler Jacobi sweeps failed to converge.");
-        solve.concentration.swap(solve.next);
     }
 
     const auto accepted_volume = planar ? planar->accepted_material_volumes : std::span<const double>{};

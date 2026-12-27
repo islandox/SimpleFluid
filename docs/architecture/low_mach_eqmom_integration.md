@@ -118,6 +118,12 @@ records incident faces and their owner signs in native order. The
 sweep residuals and final work-volume balance use this order, including
 faces with zero flux. A subsequent solve rebuilds the list.
 
+Each Jacobi sweep imports the owned concentrations into a separate
+overlap buffer. The face packets, matrix residual and conservation
+checks all use that imported iterate. If it passes, the same values
+supply the endpoint, including when no update was required. Otherwise
+the next sweep imports the proposed update from owned storage.
+
 Kinetic transport retains the certified initial channels and work volume
 for the interval budget. Each active stage reads its immutable starting
 rows, then certifies new rows from the compact endpoint after any admitted
