@@ -24,6 +24,7 @@
 #include <memory>
 #include <numbers>
 #include <numeric>
+#include <ostream>
 #include <string>
 #include <variant>
 #include <vector>
@@ -556,6 +557,11 @@ struct TransportCase
     Scheme scheme;
     bool supplied_drift, sampled;
 };
+
+void PrintTo(const TransportCase& selection, std::ostream* stream)
+{
+    *stream << selection.name;
+}
 
 class LowMachEqmomNativeTransport : public LowMachEqmomNativeLoop, public testing::WithParamInterface<TransportCase>
 {
