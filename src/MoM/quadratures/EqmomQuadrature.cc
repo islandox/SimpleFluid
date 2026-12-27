@@ -21,6 +21,7 @@ namespace
 constexpr double epsilon = std::numeric_limits<double>::epsilon();
 constexpr double moment_tolerance = 4096 * epsilon;
 
+using eqmom_coordinate_detail::EqmomSegmentCoordinate;
 using eqmom_quadrature_detail::first_eigenvector_components;
 using eqmom_quadrature_detail::gaussian_weight;
 
@@ -155,8 +156,7 @@ EqmomQuadratureRule build_eqmom_quadrature(
         const auto& spec = segments[segment];
         const auto& inverted = inversion.segments[segment];
         const bool bounded = spec.kernel == EqmomKernelKind::Beta;
-        const eqmom_coordinate_detail::EqmomSegmentCoordinate mapping{schema, segment};
-        if (mapping.cubic_beta1() && !matches_cubic_beta1_rank(inverted))
+        if (spec.cubic_beta1() && !matches_cubic_beta1_rank(inverted))
             throw std::invalid_argument("EQMOM secondary quadrature has an inconsistent cubic Beta1 inversion.");
         const bool blended = inverted.status == EqmomInversionStatus::BlendedKernels;
         const bool extended = blended || inverted.status == EqmomInversionStatus::ThreeKernels;
@@ -181,6 +181,11 @@ EqmomQuadratureRule build_eqmom_quadrature(
             continue;
         }
 
+        const bool reuse_constants =
+            spec.coordinate == EqmomCoordinateKind::CubeRootPhysicalMass && inverted.active_components > 0;
+        const auto constants = reuse_constants ? EqmomSegmentCoordinate{schema, segment}.mass_constants()
+                                               : EqmomSegmentCoordinate::MassConstants{};
+        const EqmomSegmentCoordinate mapping{schema, segment, reuse_constants ? &constants : nullptr};
         const bool owns_lower = schema.segment_owns_lower(segment);
         std::array<std::size_t, std::tuple_size_v<decltype(inverted.components)> + 1> component_offsets{};
         for (std::size_t primary = 0; primary < inverted.active_components; ++primary)
@@ -259,7 +264,7 @@ EqmomQuadratureRule build_eqmom_quadrature(
         detail::binary64::Sum expected, measured;
         mapping.append_native_mass_to(expected, block, units);
         for (const auto& node : rule.segment(segment))
-            eqmom_coordinate_detail::ScaledMass::product({node.weight, node.physical_mass_kg})
+            eqmom_coordinate_detail::ScaledMass::positive_product(node.weight, node.physical_mass_kg)
                 .append_to(measured, units);
         const double kg = expected.value(), sample_kg = measured.value();
         const double error =
