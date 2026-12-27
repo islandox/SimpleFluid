@@ -41,6 +41,8 @@ struct EqmomBubbleProperties
     std::function<double(double)> rise_speed_m_per_s; ///< m -> m/s, including the specified gravity
     double maximum_rise_speed_m_per_s = 0.;
     std::optional<double> maximum_diameter_m; ///< Certified for all masses, never a clipping threshold.
+    /// Optional certified upper speed over all positive diameters up to the argument, in m/s.
+    std::function<double(double)> rise_speed_ceiling_m_per_s{};
 };
 
 struct EqmomCoalescenceOptions
@@ -74,7 +76,7 @@ struct EqmomCoalescenceEvaluation
     const EqmomBubbleProperties& properties, double first_mass_kg, double second_mass_kg,
     EqmomCoalescenceOptions options = {});
 
-/// Counts are in schema order. A stage rechecks the certificate on its own occupied supports.
+/// Counts are in schema order. Each stage certifies all its occupied segment pairs.
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_EXPORT EqmomCoalescenceLaw make_eqmom_coalescence_law(
     const EqmomPopulationSchema& schema, std::span<const double> segment_counts, EqmomBubbleProperties properties,
     EqmomCoalescenceOptions options = {});

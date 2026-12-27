@@ -8,6 +8,7 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <numbers>
 #include <utility>
 
@@ -59,6 +60,11 @@ double speed(const EqmomBubbleProperties& p, double d)
 {
     const double u = p.rise_speed_m_per_s(d);
     require(nonnegative(u) && u <= p.maximum_rise_speed_m_per_s, "Bubble rise speed violates its certificate.");
+    if (p.rise_speed_ceiling_m_per_s)
+    {
+        const double ceiling = p.rise_speed_ceiling_m_per_s(d);
+        require(nonnegative(ceiling) && u <= ceiling, "Bubble rise speed exceeds the diameter-dependent ceiling.");
+    }
     return u;
 }
 
@@ -98,6 +104,19 @@ Frequencies frequencies(const EqmomBubbleProperties& p, double a, double b, doub
                 (p.shear_per_s == 0. || h.shear > 0.),
         "Unrepresentable bubble collision frequencies.");
     return h;
+}
+
+double collision_bound(const EqmomBubbleProperties& p, double a, double b)
+{
+    double speed_bound = p.maximum_rise_speed_m_per_s;
+    if (p.rise_speed_ceiling_m_per_s)
+    {
+        const double ceiling = p.rise_speed_ceiling_m_per_s(std::max(a, b));
+        require(nonnegative(ceiling), "Invalid rise speed ceiling for the collision support.");
+        speed_bound = std::min(speed_bound, ceiling);
+    }
+    const auto h = frequencies(p, a, b, speed_bound);
+    return upper_bound(h.buoyancy + h.shear + h.turbulent);
 }
 
 EqmomCoalescenceEvaluation evaluate(const EqmomBubbleProperties& p, double x, double y, double hamaker)
@@ -200,20 +219,22 @@ EqmomCoalescenceLaw make_eqmom_coalescence_law(const EqmomPopulationSchema& sche
         "Coalescence requires nonnegative counts in schema order.");
 
     EqmomCoalescenceLaw law;
-    std::vector<std::optional<double>> bounds;
+    std::vector<std::optional<double>> bounds, upper_diameters;
+    bounds.reserve(counts.size());
+    upper_diameters.reserve(counts.size());
     double previous = 0.;
     for (const auto& segment : schema.segments())
     {
         const auto upper = segment.upper_mass_kg;
         const auto maximum = std::isfinite(upper) ? std::optional{diameter(p, upper)} : p.maximum_diameter_m;
+        upper_diameters.push_back(maximum);
         if (!maximum)
             bounds.push_back(std::nullopt);
         else
         {
             require(*maximum >= previous, "Bubble diameter bounds must be nondecreasing.");
             previous = *maximum;
-            const auto h = frequencies(p, *maximum, *maximum, p.maximum_rise_speed_m_per_s);
-            bounds.push_back(upper_bound(h.buoyancy + h.shear + h.turbulent));
+            bounds.push_back(collision_bound(p, *maximum, *maximum));
         }
         if (counts[bounds.size() - 1] > 0.)
         {
@@ -228,8 +249,21 @@ EqmomCoalescenceLaw make_eqmom_coalescence_law(const EqmomPopulationSchema& sche
         require(family.fingerprint() == id, "Foreign EQMOM coalescence certificate.");
         return bounds.at(r);
     };
-    law.kernel = [properties = std::move(p), hamaker = options.hamaker_J](double x, double y)
-    { return evaluate(properties, x, y, hamaker).kernel_m3_per_s; };
+    auto properties = std::make_shared<const EqmomBubbleProperties>(std::move(p));
+    law.segment_pair_bound = [id = schema.fingerprint(), diameters = std::move(upper_diameters), properties](
+                                 const EqmomPopulationSchema& family, std::size_t r,
+                                 std::size_t s) -> std::optional<double>
+    {
+        require(family.fingerprint() == id, "Foreign EQMOM coalescence certificate.");
+        const auto [first, second] = std::minmax(r, s);
+        const auto& a = diameters.at(first);
+        const auto& b = diameters.at(second);
+        if (!a || !b)
+            return std::nullopt;
+        return collision_bound(*properties, *a, *b);
+    };
+    law.kernel = [properties = std::move(properties), hamaker = options.hamaker_J](double x, double y)
+    { return evaluate(*properties, x, y, hamaker).kernel_m3_per_s; };
     return law;
 }
 

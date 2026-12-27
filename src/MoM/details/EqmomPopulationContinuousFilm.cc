@@ -1466,6 +1466,13 @@ private:
             balance += budget->debit;
         bool all_exit = true;
         slope += 1.;
+        bool defer = false;
+        const auto accumulate = [&](const EqmomSecondaryPoint& point, double mass, double alpha)
+        {
+            material.add(point.weight, point.physical_mass_kg, mass, lower, work.overlap.has_value());
+            if (mass >= lower && !(work.overlap && mass == lower && mass < point.physical_mass_kg))
+                slope += point.weight * (midpoint ? .5 * alpha : alpha);
+        };
         const auto add = [&](const EqmomSecondaryPoint& point, const FilmProbe& p, double mass,
                              eqmom_source_detail::FilmReceiver receiver = {})
         {
@@ -1480,9 +1487,8 @@ private:
                 samples.push_back(
                     {p.alpha, p.equilibrium, amount, exhausted ? 0. : mass, exhausted, per_bubble, receiver});
             }
-            material.add(point.weight, point.physical_mass_kg, exhausted ? 0. : mass, lower, work.overlap.has_value());
-            if (mass >= lower && !(work.overlap && mass == lower && mass < point.physical_mass_kg))
-                slope += point.weight * (midpoint ? .5 * p.alpha : p.alpha);
+            if (!defer)
+                accumulate(point, exhausted ? 0. : mass, p.alpha);
             return mass;
         };
         std::size_t atom_index = 0;
@@ -1508,6 +1514,11 @@ private:
             auto& component = components[i];
             const auto coordinate = work.overlap ? work.overlap->coordinate(component.segment)
                                                  : EqmomSegmentCoordinate{work.schema, component.segment};
+            // A cubic Beta1 base has one continuous component. Its full
+            // restriction spans all routed panels. Fresh birth bands and
+            // the following atom ranges belong to separate cohorts.
+            const auto begin = points.size();
+            defer = !trial && i < base_components && coordinate.cubic_beta1();
             const auto kind = work.schema.segments()[component.segment].kernel;
             const auto& [cuts, has_lower_cut, coarse] = partitions[i];
             std::vector<FilmComponent::Panel> panels;
@@ -1579,6 +1590,20 @@ private:
                     require(work.schema.owning_segment(mass) == work.schema.owning_segment(representative),
                         IntegrationFailure, "EQMOM continuous film panel straddles a segment boundary.");
                 }
+            }
+            if (defer)
+            {
+                const auto& base = work.base ? work.measure.start->base : work.pre.moments;
+                match_film_base(coordinate, base.segment(work.schema, component.segment),
+                    std::span{points}.subspan(begin), work.controls.integration_relative_tolerance, &work,
+                    std::span{samples}.subspan(begin));
+                for (auto j = begin; j < points.size(); ++j)
+                {
+                    auto& sample = samples[j];
+                    sample.amount = points[j].weight * sample.per_bubble_amount;
+                    accumulate(points[j], sample.mass, sample.alpha);
+                }
+                defer = false;
             }
             component.panels = std::move(panels);
         }

@@ -205,6 +205,70 @@ TEST(EqmomBubbleInteractionsTest, CoalescenceKernelIsExactlySymmetricAndBoundedA
     }
 }
 
+TEST(EqmomBubbleInteractionsTest, PairCertificatesUseBothDiameterBoundsAndTheGlobalSpeedBound)
+{
+    constexpr std::array upper_diameters{1.e-5, 2.e-4, 3.e-3};
+    const auto schema = family({bubble_mass(1.e-6), bubble_mass(upper_diameters[0]), bubble_mass(upper_diameters[1]),
+        bubble_mass(upper_diameters[2])});
+    auto properties = bubble_properties();
+    properties.rise_speed_m_per_s = [](double diameter)
+    {
+        const double phase = std::sin(5.e4 * diameter);
+        return .1 * phase * phase;
+    };
+    const auto law = make_eqmom_coalescence_law(schema, std::array{1., 0., 0.}, properties);
+    ASSERT_TRUE(law.segment_pair_bound);
+
+    const double dissipation = properties.dissipation_m2_per_s3;
+    for (std::size_t i = 0; i < upper_diameters.size(); ++i)
+        for (std::size_t j = i; j < upper_diameters.size(); ++j)
+        {
+            SCOPED_TRACE(::testing::Message() << "segment pair " << i << ", " << j);
+            const double a = upper_diameters[i], b = upper_diameters[j];
+            const double area = pi * std::pow((a + b) / 2., 2);
+            const double cube = std::pow(a + b, 3);
+            const double viscous = .162 * cube * std::sqrt(dissipation * properties.rho_l / properties.mu_l);
+            const double inertial =
+                .356 * area * std::cbrt(dissipation) * std::sqrt(std::pow(a, 2. / 3.) + std::pow(b, 2. / 3.));
+            const double expected = area * properties.maximum_rise_speed_m_per_s + cube * properties.shear_per_s / 6. +
+                                    std::min(viscous, inertial);
+            const auto bound = law.segment_pair_bound(schema, i, j);
+            ASSERT_TRUE(bound);
+            EXPECT_EQ(bound, law.segment_pair_bound(schema, j, i));
+            EXPECT_GE(*bound, expected);
+            expect_relative(*bound, expected);
+            for (int k = 0; k < 8; ++k)
+                for (int l = 0; l < 8; ++l)
+                {
+                    const auto& left = schema.segments()[i];
+                    const auto& right = schema.segments()[j];
+                    const double x = std::lerp(left.lower_mass_kg, left.upper_mass_kg, k / 8.);
+                    const double y = std::lerp(right.lower_mass_kg, right.upper_mass_kg, l / 8.);
+                    EXPECT_LE(law.kernel(x, y), *bound);
+                }
+        }
+}
+
+TEST(EqmomBubbleInteractionsTest, CertifiedRiseCeilingTightensDifferentialRiseWithoutAssumingMonotoneSlip)
+{
+    const auto schema = family({bubble_mass(1.e-6), bubble_mass(2.e-6), bubble_mass(10.e-6), bubble_mass(50.e-6)});
+    auto p = bubble_properties();
+    p.shear_per_s = 0.;
+    p.dissipation_m2_per_s3 = 0.;
+    p.rise_speed_m_per_s = [](double d) { return 1.e5 * d * d * std::abs(std::sin(1.e6 * d)); };
+    p.rise_speed_ceiling_m_per_s = [](double d) { return 1.e5 * d * d; };
+    const auto law = make_eqmom_coalescence_law(schema, std::array{1., 0., 1.e-51}, p);
+    const auto cross = law.segment_pair_bound(schema, 0, 2).value();
+    expect_relative(cross, pi / 4. * 52.e-6 * 52.e-6 * (1.e5 * 50.e-6 * 50.e-6));
+    EXPECT_LT(cross, law.support_bound);
+    EXPECT_LE(law.kernel(bubble_mass(1.5e-6), bubble_mass(37.e-6)), cross);
+    p.rise_speed_ceiling_m_per_s = [](double) { return -1.; };
+    EXPECT_THROW((void) make_eqmom_coalescence_law(schema, std::array{1., 0., 1.e-51}, p), std::invalid_argument);
+    p.rise_speed_ceiling_m_per_s = [](double) { return 0.; };
+    const auto invalid = make_eqmom_coalescence_law(schema, std::array{1., 0., 1.e-51}, p);
+    EXPECT_THROW((void) invalid.kernel(bubble_mass(1.5e-6), bubble_mass(37.e-6)), std::invalid_argument);
+}
+
 TEST(EqmomBubbleInteractionsTest, DisabledModelsLeaveTheEventLawsEmpty)
 {
     const auto schema = family({bubble_mass(1.e-6), bubble_mass(1.e-3)});
@@ -213,6 +277,7 @@ TEST(EqmomBubbleInteractionsTest, DisabledModelsLeaveTheEventLawsEmpty)
         make_eqmom_coalescence_law(schema, std::array{1.}, properties, {.model = EqmomCoalescenceModel::None});
     EXPECT_FALSE(coalescence.kernel);
     EXPECT_EQ(coalescence.support_bound, 0.);
+    EXPECT_FALSE(coalescence.segment_pair_bound);
     EXPECT_FALSE(make_eqmom_breakup_law(schema, properties));
 }
 
@@ -407,7 +472,13 @@ TEST(EqmomBubbleInteractionsTest, OccupiedUnboundedTailRequiresGlobalDiameterCer
     ASSERT_TRUE(vacant.occupied_bound);
     EXPECT_EQ(vacant.occupied_bound(schema, 0), vacant.support_bound);
     EXPECT_FALSE(vacant.occupied_bound(schema, 1));
+    ASSERT_TRUE(vacant.segment_pair_bound);
+    EXPECT_EQ(vacant.segment_pair_bound(schema, 0, 0), vacant.support_bound);
+    EXPECT_FALSE(vacant.segment_pair_bound(schema, 0, 1));
+    EXPECT_FALSE(vacant.segment_pair_bound(schema, 1, 0));
+    EXPECT_FALSE(vacant.segment_pair_bound(schema, 1, 1));
     EXPECT_THROW((void) make_eqmom_coalescence_law(schema, std::array{1., 1.}, properties), std::invalid_argument);
+    EXPECT_THROW((void) make_eqmom_coalescence_law(schema, std::array{1., 1e-51}, properties), std::invalid_argument);
 
     const auto breakup = make_eqmom_breakup_law(schema, properties, {.model = EqmomBreakupModel::CapillaryWeber});
     ASSERT_TRUE(breakup);
@@ -422,11 +493,19 @@ TEST(EqmomBubbleInteractionsTest, OccupiedUnboundedTailRequiresGlobalDiameterCer
     const auto occupied = make_eqmom_coalescence_law(schema, std::array{1., 1.}, properties);
     ASSERT_TRUE(occupied.kernel);
     EXPECT_GT(occupied.support_bound, vacant.support_bound);
+    ASSERT_TRUE(occupied.segment_pair_bound);
+    const auto finite_pair = occupied.segment_pair_bound(schema, 0, 0);
+    const auto mixed_pair = occupied.segment_pair_bound(schema, 0, 1);
+    const auto tail_pair = occupied.segment_pair_bound(schema, 1, 1);
+    ASSERT_TRUE(finite_pair && mixed_pair && tail_pair);
+    EXPECT_LT(*finite_pair, *mixed_pair);
+    EXPECT_LT(*mixed_pair, *tail_pair);
+    EXPECT_EQ(mixed_pair, occupied.segment_pair_bound(schema, 1, 0));
     for (double mass : {cut, 1024. * cut, 1.e100})
     {
         const double kernel = occupied.kernel(.1 * cut, mass);
         EXPECT_GE(kernel, 0.);
-        EXPECT_LE(kernel, occupied.support_bound);
+        EXPECT_LE(kernel, *mixed_pair);
     }
 }
 

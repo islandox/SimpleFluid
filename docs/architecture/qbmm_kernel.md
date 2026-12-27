@@ -248,12 +248,25 @@ the last collision. Full and half-step histories remain distinct. A
 collision normally replaces the history with its refit, including when
 refreshed laws switch between film-only and combined intervals.
 
-There is one exception for newborns. A subdivided window with fixed
+A subdivided window with fixed
 `FrozenMassFilmLaw`, secondary collisions, a dissolved lower outlet and
 conditional mean-targeted cubic Beta1 births on overlapping segments
 retains a positive decomposition of the collision endpoint. Otherwise a
 single Beta fit to narrow newborns and larger incoming bubbles can create
 an artificial tail at an outlet or a join before the next film exposure.
+
+In that same window, the continuous base can itself approach a smooth
+upper exit. At distance $d$ from the edge, Hermite survival scales as
+$d^2$. The second variation of the fractional loss scales as $1/d^2$.
+Its integral against the Beta density $d^{b-1}$ diverges for $b\le2$.
+In that case, keep the corrected positive film destinations as individual
+packets along with the separate newborns. Refitting the depleted edge on
+each half would repeatedly refill it. The next collision still sees only
+the certified aggregate. Its products enter the base, and the retained
+packets receive the same collision-survival correction as the newborns.
+The original frozen mass law and its centered predictor are independent
+of packet weight, so positive packets with identical label and mass bits
+can be grouped by exact dyadic count addition once no band is pending.
 
 In each segment write Euler exposure $i$ as $E_i(M)=s_i M+R_i$, where
 $s_i$ is the minimum stationary fraction among its secondary donors
@@ -349,6 +362,17 @@ The default `EqmomCollisionMeasure::Continuous` integrates each reconstructed
 component on cut-resolved panels. A nonlinear pair kernel with a dynamic
 bound can use its positive stationary complement to reconcile both marginals.
 
+For a law with `segment_pair_bound`, certify every occupied pair in
+both directions, and intersect with any occupied prefix certificate
+through the higher label. At each Euler evaluation the donor fraction
+$\Delta t\sum_j N_j\widehat K_{ij}/V$ uses compensated products and the
+current native segment counts. The joint withdrawal bound must be below
+one for every occupied donor. A trace contributes its own count as a
+partner and still needs full protection as a donor. Continuous pair
+cubature returns the unused part of each pair reservation to both
+original labels. The [support proof](../modeling/eqmom_bubble_interactions.md#support-proof-and-donor-accounting)
+also covers legacy callbacks, growth and unbounded tails.
+
 Set `batch.collision_measure = EqmomCollisionMeasure::Secondary` explicitly
 to model encounters between the certified secondary nodes. This choice
 defines a discrete source measure throughout a trial. Each predictor and
@@ -379,6 +403,36 @@ replay reconstructs signed local moments before accepting chronological
 successors.
 
 For an overlapping family, `EqmomImplicitFilm` solves one dissolved balance with the per-kernel source panels of every occupied segment. It partitions panels at original support edges, bracketed preimages of reachable edges and outlets, and bracketed drive reversals. Continuous source rules check predecessor moments and convergence of the routed moments and gross transfers. A growth or shrink step can pass wholly through multiple joins. A final mass within the last encountered band uses that join's cubic Hermite survival ratio. The smaller branch is evaluated directly, and the exact binary64 remainder is emitted as positive packets. Each final segment accumulates its ordinary native moments at the common post-step kg. Stationary packets retain their labels, including at a closed minimum. Shrinkage to the family minimum goes directly to dissolved stock.
+
+For each continuous cubic Beta1 base, collect the complete rule across
+all cut panels before booking the material balance and its slope.
+Use the incoming base block $(N,M_1,Z)$ as the target. Fresh birth bands,
+retained cohort atoms and Dirac donors are separate. Preserve every
+abscissa and route and adjust only positive weights. The same weights
+enter the final dissolved solve, physical transfers and replay.
+
+The correction uses three nodes selected by weight times the product of
+distances from previously selected nodes. For $\phi(x)=a x^2+b x^3$
+and residual functional $R$ (target minus sampled moments), the change
+at pivot $x$ with other pivots $y,z$ is
+
+$$
+\delta w_x=\frac{R[\phi]-(a(y+z)+b(y^2+yz+z^2))R[x]+yz(a+b(y+z))R[1]}
+{(x-y)(x-z)(a+b(x+y+z))}.
+$$
+
+Use compensated residuals and separately check physical kg in scaled
+units. The original rule must reproduce each base moment within
+$4096\epsilon$. A fitted rule must recover each moment within
+$\epsilon$ and kg within $8\epsilon$. Already certified weights pass
+unchanged. A narrow rule can have nearly dependent columns. When an
+individual weight adjustment exceeds the integration tolerance, the
+overlap path compares the three changed packets before and after the fit
+for all mapped moments, directional traffic and material channels at
+that same tolerance. Without this independent certificate the adjustment
+rejects. Reject insufficient rank, nonpositive weights and failed
+reproduction. The aggregate predecessor and compact
+certificates still apply independently.
 
 Overlap film steps and both Strang collision half-steps independently
 sum positive destination counts and compare them with the compensated

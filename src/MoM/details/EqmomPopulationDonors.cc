@@ -62,26 +62,45 @@ double bounded_value(double evaluated, double bound)
     return evaluated;
 }
 
-double kernel_value(const SourceWork& work, double x, double y)
+double pair_bound(const SourceWork& work, std::size_t r, std::size_t s)
+{
+    return work.coalescence_pair_bounds.empty() ? work.coalescence_bound : work.coalescence_pair_bounds[r][s];
+}
+
+double kernel_value(const SourceWork& work, std::size_t r, std::size_t s, double x, double y)
 {
     const auto& law = work.batch.coalescence;
     if (!law.kernel)
         return std::fma(law.additive, x + y, law.constant);
-    const double forward = bounded_value(law.kernel(x, y), work.coalescence_bound);
-    const double backward = bounded_value(law.kernel(y, x), work.coalescence_bound);
+    const double bound = pair_bound(work, r, s);
+    const double forward = bounded_value(law.kernel(x, y), bound);
+    const double backward = bounded_value(law.kernel(y, x), bound);
     require(agrees(forward, backward, roundoff), InvalidInput, "EQMOM coalescence kernel must be symmetric.");
     return forward;
 }
 
 bool reserve_envelope(const EqmomEventBatch& batch)
 {
-    return batch.coalescence.occupied_bound && !batch.growth &&
+    return (batch.coalescence.segment_pair_bound || batch.coalescence.occupied_bound) && !batch.growth &&
            batch.collision_measure == EqmomCollisionMeasure::Continuous;
 }
 
-double coalescence_fraction(const SourceWork& work, double x)
+double coalescence_fraction(const SourceWork& work, std::size_t r, double x)
 {
     const auto& law = work.batch.coalescence;
+    if (law.segment_pair_bound)
+    {
+        if (reserve_envelope(work.batch))
+            return work.coalescence_pair_fractions[r].value();
+        Sum fraction;
+        for (const auto& p : work.pre.rule.points)
+        {
+            const double rate = kernel_value(work, r, p.segment_index, x, p.physical_mass_kg);
+            fraction.append(
+                detail::binary64::product_terms({work.batch.duration_s, rate, p.weight}, work.batch.bulk_volume_m3));
+        }
+        return fraction.value();
+    }
     const double dt_volume = work.batch.duration_s / work.batch.bulk_volume_m3;
     const double count = work.pre.number;
     if (!law.kernel)
@@ -98,7 +117,7 @@ double coalescence_fraction(const SourceWork& work, double x)
         return dt_volume * count * work.coalescence_bound;
     Sum marginal;
     for (const auto& p : work.pre.rule.points)
-        add_product(marginal, kernel_value(work, x, p.physical_mass_kg), p.weight);
+        add_product(marginal, kernel_value(work, r, p.segment_index, x, p.physical_mass_kg), p.weight);
     return dt_volume * marginal.value();
 }
 
@@ -108,7 +127,7 @@ struct Fractions
 };
 
 double reserve_fraction(double original, std::initializer_list<double> withdrawals, std::size_t segment,
-    std::optional<std::size_t> sample = {})
+    const Sum* strict_pair_bound = nullptr)
 {
     Sum remaining, requested;
     remaining += original;
@@ -118,10 +137,82 @@ double reserve_fraction(double original, std::initializer_list<double> withdrawa
         requested += withdrawal;
         remaining += -withdrawal;
     }
-    if (remaining.value() < 0)
-        throw Failure{CountDonorOverdraw, "Joint EQMOM withdrawals exceed the frozen donor count.",
-            EqmomDonorShortfall{segment, sample, {}, {}, requested.value(), original}};
+    if (strict_pair_bound)
+        for (const double part : strict_pair_bound->components())
+        {
+            requested += part;
+            remaining += -part;
+        }
+    // Division can leave a sub-ulp positive remainder even for a full
+    // reservation. The represented request must also be strictly below one.
+    if (remaining.value() < 0 || (strict_pair_bound && !(remaining.value() > 0 && requested.value() < original)))
+        throw Failure{CountDonorOverdraw,
+            strict_pair_bound ? "Joint EQMOM withdrawal bounds must be below the frozen donor count."
+                              : "Joint EQMOM withdrawals exceed the frozen donor count.",
+            EqmomDonorShortfall{segment, {}, {}, {}, requested.value(), original}};
     return remaining.value();
+}
+
+void certify_coalescence_pairs(SourceWork& work)
+{
+    const auto& b = work.batch;
+    const auto size = work.schema.segments().size();
+    auto& bounds = work.coalescence_pair_bounds;
+    auto& fractions = work.coalescence_pair_fractions;
+    bounds.resize(size);
+    fractions.resize(size);
+    std::vector<std::size_t> occupied;
+    for (std::size_t r = 0; r < size; ++r)
+        if (work.pre.inversion.segments[r].active_components)
+        {
+            occupied.push_back(r);
+            bounds[r].resize(size);
+        }
+
+    const auto add_fraction = [&](std::size_t donor, std::size_t partner, double bound)
+    {
+        const double count = work.pre.moments.segment(work.schema, partner).front();
+        // The fractional product can be finite even when K*N or dt/V overflows.
+        int exponent;
+        const auto term =
+            detail::binary64::normalized_ratio({b.duration_s, bound, count}, {b.bulk_volume_m3}, exponent);
+        require(bound == 0. || std::scalbn(term.value(), exponent) > 0., IntegrationFailure,
+            "Unrepresentable positive collision reservation.");
+        for (const double part : term.components())
+            fractions[donor] += std::scalbn(part, exponent);
+    };
+    const auto certificate = [&](std::size_t r, std::size_t s)
+    {
+        const auto bound = b.coalescence.segment_pair_bound(work.schema, r, s);
+        require(bound && nonnegative(*bound), SupportViolation,
+            "EQMOM coalescence has no finite nonnegative certificate for an occupied segment pair.");
+        return *bound;
+    };
+    for (std::size_t i = 0; i < occupied.size(); ++i)
+    {
+        const auto s = occupied[i];
+        // A provider may tighten the prefix using a model-specific drag
+        // certificate. The prefix ending at s covers every pair r <= s.
+        double prefix = std::numeric_limits<double>::infinity();
+        if (b.coalescence.occupied_bound)
+        {
+            const auto value = b.coalescence.occupied_bound(work.schema, s);
+            require(value && nonnegative(*value), SupportViolation,
+                "EQMOM coalescence has no finite certificate for an occupied prefix.");
+            prefix = *value;
+        }
+        for (const auto r : std::span{occupied}.first(i + 1))
+        {
+            const double pair = certificate(r, s);
+            require(r == s || pair == certificate(s, r), InvalidInput,
+                "EQMOM coalescence segment pair certificates must be symmetric.");
+            const double bound = std::min(pair, prefix);
+            bounds[r][s] = bounds[s][r] = bound;
+            add_fraction(r, s, bound);
+            if (r != s)
+                add_fraction(s, r, bound);
+        }
+    }
 }
 } // namespace
 
@@ -129,7 +220,9 @@ void certify_support(SourceWork& work)
 {
     const auto& b = work.batch;
     work.coalescence_bound = b.coalescence.support_bound;
-    if (b.coalescence.occupied_bound)
+    if (b.coalescence.segment_pair_bound)
+        certify_coalescence_pairs(work);
+    else if (b.coalescence.occupied_bound)
     {
         require(bool(b.coalescence.kernel), InvalidInput, "A dynamic EQMOM bound requires a custom kernel.");
         const auto& segments = work.pre.inversion.segments;
@@ -152,8 +245,9 @@ void certify_support(SourceWork& work)
         const auto& s = work.schema.segments()[r];
         for (const auto& c : std::span{inversion.components}.first(inversion.active_components))
             maximum = std::max(maximum, c.width > 0 ? s.upper_mass_kg : c.physical_mean_kg);
-        double pair = 0;
-        if (has_coalescence(b.coalescence))
+        const Sum* pair_bound = b.coalescence.segment_pair_bound ? &work.coalescence_pair_fractions[r] : nullptr;
+        double pair = pair_bound ? pair_bound->value() : 0.;
+        if (!pair_bound && has_coalescence(b.coalescence))
         {
             if (!b.coalescence.kernel && b.coalescence.additive > 0 && !std::isfinite(maximum))
                 throw Failure{CountDonorOverdraw, "Additive coalescence has unbounded removal on the occupied tail.",
@@ -163,7 +257,7 @@ void certify_support(SourceWork& work)
                 pair = (b.duration_s / b.bulk_volume_m3) * work.pre.number * work.coalescence_bound;
             }
             else
-                pair = coalescence_fraction(work, maximum);
+                pair = coalescence_fraction(work, r, maximum);
         }
         const double split = b.breakup ? b.duration_s * b.breakup->support_bounds[r] : 0;
         const double loss = b.disappearance ? b.duration_s * b.disappearance->support_bounds[r] : 0;
@@ -171,7 +265,7 @@ void certify_support(SourceWork& work)
         if (!std::isfinite(pair) || !std::isfinite(split) || !std::isfinite(loss))
             throw Failure{CountDonorOverdraw, "EQMOM removal bound is unbounded.",
                 EqmomDonorShortfall{r, {}, {}, {}, std::numeric_limits<double>::infinity(), 1}};
-        reserve_fraction(1, {grow, pair, split, loss}, r);
+        reserve_fraction(1, {grow, pair_bound ? 0. : pair, split, loss}, r, pair_bound);
     }
 }
 
@@ -181,8 +275,10 @@ Fractions fractions(const SourceWork& work, std::size_t r, double x)
 {
     const auto& b = work.batch;
     const auto tag = work.schema.segments()[r].law_regime_tag;
+    const Sum* envelope =
+        b.coalescence.segment_pair_bound && reserve_envelope(b) ? &work.coalescence_pair_fractions[r] : nullptr;
     Fractions f;
-    f.coalescence = coalescence_fraction(work, x);
+    f.coalescence = envelope ? envelope->value() : coalescence_fraction(work, r, x);
     if (b.breakup)
         f.breakup = b.duration_s * bounded_value(b.breakup->frequency(x, tag), b.breakup->support_bounds[r]);
     if (b.disappearance)
@@ -190,7 +286,8 @@ Fractions fractions(const SourceWork& work, std::size_t r, double x)
             b.duration_s * bounded_value(b.disappearance->frequency(x, tag), b.disappearance->support_bounds[r]);
     const auto fixed = b.growth ? b.growth->reserved_fraction : std::nullopt;
     f.growth = fixed.value_or(0);
-    f.stationary = reserve_fraction(1, {f.coalescence, f.breakup, f.disappearance, f.growth}, r);
+    f.stationary =
+        reserve_fraction(1, {envelope ? 0. : f.coalescence, f.breakup, f.disappearance, f.growth}, r, envelope);
     if (b.growth && !fixed)
     {
         f.growth = f.stationary;
@@ -889,7 +986,8 @@ void integrate_pairs(SourceWork& work)
             for (std::size_t j = i; j < points.size(); ++j)
             {
                 const auto& b = points[j];
-                const auto rate = kernel_value(work, a.physical_mass_kg, b.physical_mass_kg);
+                const auto rate =
+                    kernel_value(work, a.segment_index, b.segment_index, a.physical_mass_kg, b.physical_mass_kg);
                 if (rate == 0.)
                     continue;
                 const double count = detail::binary64::product(
@@ -949,7 +1047,7 @@ void integrate_pairs(SourceWork& work)
                                             for (const auto& q : donor_rule(work, s, b, bl, bu, atom_b, refinement))
                                             {
                                                 const double y = right_coordinate.local_to_physical_mass_kg(q.local);
-                                                const double rate = kernel_value(work, x, y);
+                                                const double rate = kernel_value(work, r, s, x, y);
                                                 const double count = detail::binary64::product(
                                                     {p.weight, q.weight, rate, work.batch.duration_s, r == s ? .5 : 1.},
                                                     work.batch.bulk_volume_m3);
@@ -957,7 +1055,7 @@ void integrate_pairs(SourceWork& work)
                                                     IntegrationFailure, "Invalid or unresolved EQMOM pair count.");
                                                 const double unused =
                                                     envelope ? detail::binary64::product(
-                                                                   {p.weight, q.weight, work.coalescence_bound - rate,
+                                                                   {p.weight, q.weight, pair_bound(work, r, s) - rate,
                                                                        work.batch.duration_s, r == s ? .5 : 1.},
                                                                    work.batch.bulk_volume_m3)
                                                              : 0.;

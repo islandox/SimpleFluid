@@ -104,6 +104,9 @@ struct EqmomCoalescenceLaw
     /// Optional replacement bound for a changing population, keyed by its highest occupied segment.
     /// A missing certificate rejects before sampling. The scalar remains the initial bound.
     std::function<std::optional<double>(const EqmomPopulationSchema&, std::size_t)> occupied_bound{};
+    /// Certificate on each occupied segment pair, in schema order. It must be finite, nonnegative and symmetric.
+    /// When present, intersect with occupied_bound at max(i,j) if supplied. Otherwise use the legacy bounds.
+    std::function<std::optional<double>(const EqmomPopulationSchema&, std::size_t, std::size_t)> segment_pair_bound{};
 };
 
 struct EqmomDaughterFraction

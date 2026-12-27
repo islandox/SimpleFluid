@@ -97,31 +97,56 @@ The kernel is $K=\sum_{B,LS,T}h\lambda$.
 ### Support proof and donor accounting
 
 The caller certifies $0\le u_r\le U$ on the domain and monotonicity of
-$d(m)$. For highest occupied finite segment $j$, set $D=d(m_{j,\rm upper})$.
-Every occupied pair satisfies $s\le2D$ and $v_B\le U$. The minimum of
-two nondecreasing turbulent bounds is nondecreasing, and $0\le\lambda\le1$.
-Consequently $K\le h_B(2D,U)+h_{LS}(2D)+h_T(D,D)$. The implementation
-rounds this sum outward to cover binary64 rate evaluation. Zero stays zero.
+$d(m)$. For finite segment $i$, use $D_i=d(m_{i,\rm upper})$. On the pair
+of supports $i,j$, the diameter sum is at most $D_i+D_j$ and the relative
+rise speed is at most $U$, including for nonmonotone rise laws. Both turbulent
+encounter rates are nondecreasing in each diameter, as is their minimum.
+Since $0\le\lambda\le1$, a symmetric bound $\widehat K_{ij}$ is the sum
+$h_B(D_i+D_j,U)+h_{LS}(D_i+D_j)+h_T(D_i,D_j)$. The implementation rounds
+this sum outward to cover binary64 rate evaluation. Zero stays zero.
 
-`support_bound` describes the supplied counts. The schema-bound
-`occupied_bound` table selects the applicable prefix before each actual
-donor reservation, including both SSPRK evaluations and every retry. A
-vacant family has zero initial bound. If an unbounded segment becomes
-occupied, a global `maximum_diameter_m` certificate for the **map itself**
-is mandatory. Missing certification rejects at construction or on that
-stage. A finite last quadrature abscissa cannot certify an infinite tail.
-An unbounded ideal-gas diameter map cannot acquire a finite bound by
-declaring a maximum. Every evaluated diameter, speed and rate is checked.
-No value is clipped.
+The optional `rise_speed_ceiling_m_per_s(D)` certifies an upper speed
+for **every** positive diameter up to $D$. Intersect that ceiling at
+$\max(D_i,D_j)$ with $U$. This is the sharp relative-speed bound given
+only nonnegativity and these two upper bounds. The point evaluator
+checks the ceiling at the sampled diameter too. No monotonicity of
+slip is inferred from endpoint samples. For example, if a Celata
+force-balance provider certifies $u(d)\le A d^2$ including its solver
+error, it can supply $A D^2$ rounded outward. A global speed bound alone
+can be much looser.
 
-For continuous binary events the factory reserves $N\Delta t K_{max}/V$
-of each donor. Joint pair cubature books the actual kernel $K$ and returns
-$K_{max}-K$ to the original labels as stationary stock. The usual half
-weight applies to same-segment pairs. The reserved marginals must match
-both contributions together. The refinement test still checks **actual**
+`segment_pair_bound` certifies all occupied pairs before donor reservation,
+including both SSPRK evaluations and every retry. For an occupied unbounded
+segment, $D_i$ is the global `maximum_diameter_m` certificate of the map
+itself. Missing certification rejects at construction or on the stage that
+first needs it. Each sampled kernel value is checked against the bound for
+its own pair. `support_bound` and `occupied_bound` expose the scalar
+certificates for the supplied counts and the highest occupied segment,
+respectively. With both callbacks the solver also intersects each pair
+certificate with the independently certified prefix through
+$\max(i,j)$. This preserves any stricter bound supplied by a model
+adapter. Without the pair callback the original scalar or occupied
+prefix path is unchanged. Rebuild C++ consumers when upgrading because
+`EqmomBubbleProperties` and `EqmomCoalescenceLaw` gained callback fields.
+
+For incoming segment counts $N_j$, the upper bound on the fraction
+withdrawn by coalescence from segment $i$ is
+
+$$
+q_i=\frac{\Delta t}{V}\sum_j \widehat K_{ij} N_j.
+$$
+
+The sum is compensated. The joint bound including breakup, disappearance
+and any prescribed growth reservation must be strictly below one for every
+occupied segment. Continuous pair cubature books the actual kernel $K$ and
+returns $\widehat K_{ij}-K$ to the original labels as stationary stock. The
+usual half weight applies to same-segment pairs. The reserved marginals must
+match both contributions together. Refinement still checks the actual
 collision marginals and routed products. With prescribed characteristic
-growth, the original per-donor rate reservation remains necessary because
-growth can act on the unconsumed population.
+growth, use the actual per-donor rate reservation so that growth can act
+on the unconsumed population. Secondary collisions use the actual
+withdrawals on their certified quadrature nodes after the support-wide
+joint bound is checked.
 
 ## CapillaryWeber
 

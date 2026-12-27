@@ -336,6 +336,8 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL SourceWork
     bool retain_replay, exact_film_identity = false;
     CompactStepReceipts* compact;
     double coalescence_bound = 0.;
+    std::vector<std::vector<double>> coalescence_pair_bounds;
+    std::vector<Sum> coalescence_pair_fractions;
     EqmomSubstepReplayRecord record;
     std::vector<double> material_packet;
     TrialMeasure measure{};

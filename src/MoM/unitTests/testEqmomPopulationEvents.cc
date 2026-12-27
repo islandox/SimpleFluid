@@ -1840,6 +1840,178 @@ TEST(EqmomCoordinateSourceTest, MixedCoalescenceCertifiesSameBinSymmetryAndUnlik
         near_source(target[k], .5 * (std::pow(y, k) + std::pow(.25, k)));
 }
 
+Initial two_segment_collision_stock(const EqmomPopulationSchema& schema, double small_count, double large_count)
+{
+    // Dirac donors at 0.5 and 2 kg in the sections [0,1) and [1,infinity).
+    return initial(schema, small_count + large_count, .5 * small_count + 2. * large_count,
+        {{small_count, .5 * small_count, .25 * small_count, large_count, large_count, large_count}});
+}
+
+TEST(EqmomSegmentPairBoundsTest, TraceDonorsReserveOnlyTheirOccupiedPartnerCounts)
+{
+    const auto schema = make_family({0., 1., inf});
+    constexpr double trace_count = 1e-51;
+    const auto pre = two_segment_collision_stock(schema, 1., trace_count);
+    auto events = batch(schema, 1.);
+    events.bulk_volume_m3 = 2.;
+    events.coalescence.kernel = [](double x, double y) { return (x < 1.) != (y < 1.) ? .125 : 0.; };
+    events.coalescence.support_bound = 4.;
+    events.coalescence.segment_pair_bound = [](const auto&, std::size_t r, std::size_t s)
+    {
+        return r != s ? .25 : r == 0 ? 0. : 4.;
+    };
+
+    const auto result = advance_eqmom_population(schema, pre.species, pre.population, events);
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    ASSERT_EQ(result.replay.size(), 1u);
+    const auto& record = *result.replay.front();
+    const double mergers = .0625 * trace_count;
+    near_source(record.coalescence_count, mergers);
+    const auto trace = result.endpoint->moments.segment(schema, 1);
+    // The product replaces one trace parent and raises its local mass from 1 to 1.5.
+    near_source(trace[0], trace_count);
+    near_source(trace[1], trace_count + .5 * mergers);
+    near_source(trace[2], trace_count + 1.25 * mergers);
+    EXPECT_EQ(result.endpoint->species.dispersedPopulations.front().amounts,
+        pre.species.dispersedPopulations.front().amounts);
+
+    events.coalescence.segment_pair_bound = {};
+    const auto scalar = advance_eqmom_population(schema, pre.species, pre.population, events);
+    ASSERT_EQ(scalar.status, Status::CountDonorOverdraw) << scalar.diagnostic;
+    ASSERT_TRUE(scalar.shortfall);
+    near_source(scalar.shortfall->requested, 2.);
+    events.coalescence.support_bound = .25;
+    events.coalescence.occupied_bound = [](const auto&, std::size_t highest) { return highest == 0 ? .25 : 4.; };
+    const auto dynamic_scalar = advance_eqmom_population(schema, pre.species, pre.population, events);
+    ASSERT_EQ(dynamic_scalar.status, Status::CountDonorOverdraw) << dynamic_scalar.diagnostic;
+    ASSERT_TRUE(dynamic_scalar.shortfall);
+    near_source(dynamic_scalar.shortfall->requested, 2.);
+
+    events.coalescence.occupied_bound = {};
+    const auto tight_scalar = advance_eqmom_population(schema, pre.species, pre.population, events);
+    ASSERT_TRUE(tight_scalar.accepted()) << tight_scalar.diagnostic;
+    near_source(tight_scalar.replay.front()->coalescence_count, mergers);
+    near_source(tight_scalar.endpoint->moments.segment(schema, 1), trace, source_roundoff);
+}
+
+TEST(EqmomSegmentPairBoundsTest, TraceDonorRejectsAFullOrExcessiveReservation)
+{
+    const auto schema = make_family({0., 1., inf});
+    const auto pre = two_segment_collision_stock(schema, 1., 1e-51);
+    for (const double rate : {2., 2.5})
+    {
+        SCOPED_TRACE(rate);
+        auto events = batch(schema, 1.);
+        events.bulk_volume_m3 = 2.;
+        std::size_t kernel_calls = 0;
+        events.coalescence.kernel = [&](double x, double y)
+        {
+            ++kernel_calls;
+            return (x < 1.) != (y < 1.) ? rate : 0.;
+        };
+        events.coalescence.segment_pair_bound = [rate](const auto&, std::size_t r, std::size_t s)
+        { return r != s ? rate : 0.; };
+
+        const auto failed = advance_eqmom_population(schema, pre.species, pre.population, events);
+        ASSERT_EQ(failed.status, Status::CountDonorOverdraw) << failed.diagnostic;
+        ASSERT_TRUE(failed.shortfall);
+        EXPECT_EQ(failed.shortfall->segment, 1u);
+        EXPECT_EQ(failed.shortfall->available, 1.);
+        near_source(failed.shortfall->requested, .5 * rate);
+        EXPECT_EQ(kernel_calls, 0u);
+        EXPECT_FALSE(failed.endpoint);
+        EXPECT_TRUE(failed.replay.empty());
+    }
+}
+
+TEST(EqmomSegmentPairBoundsTest, FullSumOfThirdsRejectsBeforeSampling)
+{
+    const auto schema = make_family({0., 1., inf});
+    const auto input = two_segment_collision_stock(schema, 1., 2.);
+    auto events = batch(schema, 1.);
+    events.bulk_volume_m3 = 3.;
+    events.coalescence.segment_pair_bound = [](const auto&, std::size_t, std::size_t) { return 1.; };
+    events.coalescence.kernel = [](double, double)
+    {
+        ADD_FAILURE() << "A full reservation must reject before sampling.";
+        return 0.;
+    };
+    const auto result = advance_eqmom_population(schema, input.species, input.population, events);
+    EXPECT_EQ(result.status, Status::CountDonorOverdraw);
+    EXPECT_TRUE(result.replay.empty());
+}
+
+TEST(EqmomSegmentPairBoundsTest, SecondaryWithdrawalScalesTheWholeFraction)
+{
+    const auto schema = make_family({0., 1., inf});
+    constexpr double n = 0x1p-51;
+    const auto input = two_segment_collision_stock(schema, n, 0.);
+    auto events = batch(schema, 0x1p1000);
+    events.bulk_volume_m3 = 0x1p-50;
+    events.collision_measure = EqmomCollisionMeasure::Secondary;
+    events.coalescence.kernel = [](double, double) { return 0x1p-1000; };
+    events.coalescence.segment_pair_bound = [](const auto&, std::size_t, std::size_t) { return 0x1p-1000; };
+    const auto result = advance_eqmom_population(schema, input.species, input.population, events);
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    EXPECT_EQ(result.replay.front()->coalescence_count, n / 4.);
+    EXPECT_EQ(result.endpoint->population.number, 3. * n / 4.);
+}
+
+TEST(EqmomSegmentPairBoundsTest, RejectsMissingMalformedAndViolatedOccupiedCertificates)
+{
+    const auto schema = make_family({0., 1., inf});
+    const auto pre = two_segment_collision_stock(schema, 1., 1e-51);
+    enum class Defect
+    {
+        Missing,
+        Asymmetric,
+        Negative,
+        Nonfinite,
+        Understated
+    };
+    for (const auto defect :
+        {Defect::Missing, Defect::Asymmetric, Defect::Negative, Defect::Nonfinite, Defect::Understated})
+    {
+        SCOPED_TRACE(static_cast<int>(defect));
+        auto events = batch(schema, 1.);
+        std::size_t kernel_calls = 0;
+        events.coalescence.kernel = [&](double x, double y)
+        {
+            ++kernel_calls;
+            return (x < 1.) != (y < 1.) ? .25 : 0.;
+        };
+        events.coalescence.support_bound = .5;
+        events.coalescence.segment_pair_bound = [defect](
+                                                    const auto&, std::size_t r, std::size_t s) -> std::optional<double>
+        {
+            if (r == s)
+                return .25;
+            switch (defect)
+            {
+                case Defect::Missing:
+                    return std::nullopt;
+                case Defect::Asymmetric:
+                    return r < s ? .25 : .5;
+                case Defect::Negative:
+                    return -.25;
+                case Defect::Nonfinite:
+                    return inf;
+                case Defect::Understated:
+                    return .125;
+            }
+            return std::nullopt;
+        };
+
+        const auto failed = advance_eqmom_population(schema, pre.species, pre.population, events);
+        const auto status = defect == Defect::Asymmetric || defect == Defect::Understated ? Status::InvalidInput
+                                                                                          : Status::SupportViolation;
+        EXPECT_EQ(failed.status, status) << failed.diagnostic;
+        EXPECT_EQ(kernel_calls > 0, defect == Defect::Understated);
+        EXPECT_FALSE(failed.endpoint);
+        EXPECT_TRUE(failed.replay.empty());
+    }
+}
+
 TEST(EqmomCoordinateSourceTest, TinyBreakupAndPairCountsKeepDestinationFourthOrdersInTheComparison)
 {
     // A uniform donor on [0,1] has a small daughter at x / 2^14.
@@ -6895,6 +7067,91 @@ EqmomEventBatch split_events(const EqmomPopulationSchema& schema, double dt)
     events.film = EqmomImplicitFilm{7, 1., [](const EqmomSecondaryPoint& point, auto)
         { return EqmomFilmValues{.4 + .12 * point.physical_mass_kg, 1., 0.}; }};
     return events;
+}
+
+TEST(EqmomSegmentPairBoundsTest, StrangCollisionHalfStepsFollowTheCrossSectionSSPRK2Count)
+{
+    const auto schema = make_family({0., 1., inf});
+    constexpr double small_count = 8., large_count = 1., kernel = .125;
+    const auto pre = two_segment_collision_stock(schema, small_count, large_count);
+    auto events = batch(schema, 2.);
+    events.bulk_volume_m3 = 4.;
+    events.film = EqmomImplicitFilm{7, 1., [](const auto&, auto) { return EqmomFilmValues{0., 1., 0.}; }};
+    events.coalescence.kernel = [](double x, double y) { return (x < 1.) != (y < 1.) ? kernel : 0.; };
+    events.coalescence.support_bound = 1.;
+    events.coalescence.segment_pair_bound = [](const auto&, std::size_t r, std::size_t s)
+    {
+        return r != s ? .25 : r == 0 ? .0625 : .5;
+    };
+
+    for (const auto measure : {EqmomCollisionMeasure::Continuous, EqmomCollisionMeasure::Secondary})
+    {
+        SCOPED_TRACE(static_cast<int>(measure));
+        events.collision_measure = measure;
+        const auto result = advance_eqmom_population(schema, pre.species, pre.population, events);
+        ASSERT_TRUE(result.accepted()) << result.diagnostic;
+        ASSERT_EQ(result.replay.size(), 3u);
+        EXPECT_EQ(result.replay[0]->stage, EqmomReplayStage::FirstCollision);
+        EXPECT_EQ(result.replay[1]->stage, EqmomReplayStage::FilmAndBirths);
+        EXPECT_EQ(result.replay[2]->stage, EqmomReplayStage::LastCollision);
+        EXPECT_EQ(result.replay[1]->coalescence_count, 0.);
+
+        // Only cross-section merges occur and each product stays in the large section.
+        // The resulting dN_small/dt = -K N_small N_large / V is linear.
+        const double euler_loss = .5 * events.duration_s * kernel * large_count / events.bulk_volume_m3;
+        const double ssprk_loss = euler_loss * (1. - .5 * euler_loss);
+        double expected_small = small_count;
+        for (const auto index : {0u, 2u})
+        {
+            const auto& stage = *result.replay[index];
+            const double mergers = expected_small * ssprk_loss;
+            expected_small -= mergers;
+            near_source(stage.coalescence_count, mergers);
+            near_source(stage.successor_moments.segment(schema, 0)[0], expected_small);
+            near_source(stage.successor_moments.segment(schema, 1)[0], large_count);
+        }
+        const auto& endpoint = *result.endpoint;
+        near_source(endpoint.population.number, expected_small + large_count);
+        near_source(endpoint.moments.segment(schema, 1)[1], large_count + .5 * (small_count - expected_small));
+        EXPECT_EQ(
+            endpoint.species.dispersedPopulations.front().amounts, pre.species.dispersedPopulations.front().amounts);
+        EXPECT_EQ(endpoint.species.amount(schema.catalog(), 7, Phase::Dissolved),
+            pre.species.amount(schema.catalog(), 7, Phase::Dissolved));
+    }
+}
+
+TEST(EqmomSegmentPairBoundsTest, StrangPredictorCertifiesNewlyOccupiedSections)
+{
+    const auto schema = make_family({0., 1., inf});
+    const auto pre = dirac(schema, .75);
+    auto events = batch(schema, 1.);
+    events.film = EqmomImplicitFilm{7, 1., [](const auto&, auto) { return EqmomFilmValues{0., 1., 0.}; }};
+    events.coalescence.segment_pair_bound = [](const auto&, std::size_t r, std::size_t s) -> std::optional<double>
+    { return r == 0 && s == 0 ? std::optional{.25} : std::nullopt; };
+
+    for (const auto measure : {EqmomCollisionMeasure::Continuous, EqmomCollisionMeasure::Secondary})
+    {
+        SCOPED_TRACE(static_cast<int>(measure));
+        std::size_t initial_pairs = 0, new_pairs = 0;
+        events.collision_measure = measure;
+        events.coalescence.kernel = [&](double x, double y)
+        {
+            if (x >= 1. || y >= 1.)
+            {
+                ++new_pairs;
+                return 0.;
+            }
+            ++initial_pairs;
+            return .25;
+        };
+        const auto failed = advance_eqmom_population(schema, pre.species, pre.population, events);
+        ASSERT_EQ(failed.status, Status::SupportViolation) << failed.diagnostic;
+        EXPECT_TRUE(failed.diagnostic.starts_with("First collision"));
+        EXPECT_GT(initial_pairs, 0u);
+        EXPECT_EQ(new_pairs, 0u);
+        EXPECT_FALSE(failed.endpoint);
+        EXPECT_TRUE(failed.replay.empty());
+    }
 }
 
 TEST(EqmomStrangTest, NoncommutingMassDependentFilmConvergesAtSecondOrder)

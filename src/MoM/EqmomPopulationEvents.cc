@@ -323,7 +323,7 @@ void validate_batch(
     { return bounds.size() == schema.segments().size() && std::ranges::all_of(bounds, nonnegative); };
     const auto& c = batch.coalescence;
     require(nonnegative(c.constant) && nonnegative(c.additive) && nonnegative(c.support_bound) &&
-                (!c.kernel || (!(c.constant > 0) && !(c.additive > 0))),
+                (!c.kernel || (!(c.constant > 0) && !(c.additive > 0))) && (!c.segment_pair_bound || c.kernel),
         InvalidInput, "Invalid EQMOM coalescence kernel configuration.");
     if (batch.breakup)
     {
@@ -883,8 +883,8 @@ void center_film_law(const EqmomPopulationSchema& schema, const CellSpeciesState
 }
 
 // Collisions always use the aggregate closure. Only a refined, fixed
-// secondary path can reconstruct a collision-adjusted newborn history.
-// The centered film callback cannot retain singular base donors.
+// secondary path can reconstruct collision-adjusted film and birth
+// packets. Check the original callback before centering it.
 EqmomPopulationAdvance advance_split(const EqmomPopulationSchema& schema, const CellSpeciesState& species,
     const EqmomPopulationState& population, const EqmomEventBatch& batch, const EqmomSourceControls& controls,
     const EqmomBetaReductionPolicy* reduction, bool reduce_resolved, const TrialStorage& trial)

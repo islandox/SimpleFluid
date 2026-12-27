@@ -23,6 +23,118 @@ using eqmom_source_detail::scaled_material;
 using EqmomCharacteristicDetail::Terminal;
 using enum EqmomEventStatus;
 
+// The panel rule integrates a reconstructed kernel. Its small integration
+// defect must not become a source each time the base is sampled again.
+// Fit only three well-supported weights and leave all cut locations fixed.
+void match_film_base(const EqmomSegmentCoordinate& coordinate, std::span<const double> target,
+    std::span<EqmomSecondaryPoint> points, double tolerance, const SourceWork* work,
+    std::span<const FilmSample> samples)
+{
+    constexpr double eps = std::numeric_limits<double>::epsilon();
+    require(!points.empty() && target.size() == 3 && coordinate.cubic_beta1(), IntegrationFailure,
+        "Invalid continuous cubic Beta1 film rule.");
+    const int units = coordinate.native_contraction_exponent(target);
+    Sum kg;
+    coordinate.append_native_mass_to(kg, target, units);
+    std::array<Sum, 3> residual;
+    const auto certified = [&]()
+    {
+        residual = {};
+        for (std::size_t k = 0; k < 3; ++k)
+            residual[k] += target[k];
+        Sum mass = kg;
+        for (const auto& p : points)
+        {
+            require(
+                p.weight > 0. && std::isfinite(p.weight), IntegrationFailure, "Nonpositive continuous film weight.");
+            const auto packet = coordinate.native_packet(p.local_coordinate, p.weight);
+            for (std::size_t k = 0; k < 3; ++k)
+                residual[k] += -packet[k];
+            eqmom_coordinate_detail::append_native_mass_product(mass, -p.weight, p.physical_mass_kg, units, false);
+        }
+        bool matched = true;
+        for (std::size_t k = 0; k < 3; ++k)
+        {
+            const double error = std::abs(residual[k].value());
+            require(error <= roundoff * target[k], IntegrationFailure, "Unresolved continuous film base moment.");
+            matched &= error <= eps * target[k];
+        }
+        return matched && std::abs(mass.value()) <= 8. * eps * kg.value();
+    };
+    if (certified())
+        return;
+
+    // Weighted pivoting keeps the correction off tiny tail packets.
+    std::array<EqmomSecondaryPoint*, 3> pivots{};
+    for (std::size_t i = 0; i < 3; ++i)
+    {
+        double best = 0.;
+        for (auto& p : points)
+        {
+            double score = p.weight / target[0];
+            for (std::size_t j = 0; j < i; ++j)
+                score *= std::abs(p.local_coordinate - pivots[j]->local_coordinate);
+            if (score > best)
+            {
+                best = score;
+                pivots[i] = &p;
+            }
+        }
+        require(pivots[i], IntegrationFailure, "Rank deficient continuous film base rule.");
+    }
+    // phi(x) = a*x^2 + b*x^3. Its second divided difference on
+    // (x,y,z) is a+b*(x+y+z), even when the abscissae are very close.
+    const int scale = coordinate.mass_constants().curvature.exponent;
+    const double sum = coordinate.native_mass_term(2, 1.).in_units(scale);
+    const double a = coordinate.mass_term(2, 1.).in_units(scale) / sum;
+    const double b = coordinate.mass_term(3, 1.).in_units(scale) / sum;
+    std::array<double, 3> weights{};
+    bool compare_routes = false;
+    for (std::size_t i = 0; i < 3; ++i)
+    {
+        const auto x = pivots[i]->local_coordinate, y = pivots[(i + 1) % 3]->local_coordinate,
+                   z = pivots[(i + 2) % 3]->local_coordinate;
+        const double denominator = (x - y) * (x - z) * (a + b * (x + y + z));
+        require(denominator != 0., IntegrationFailure, "Unresolved continuous film base pivots.");
+        // Apply the residual functional to phi minus its secant through y,z.
+        Sum correction = residual[2];
+        add_product(correction, -(a * (y + z) + b * (y * y + y * z + z * z)), residual[1].value());
+        add_product(correction, y * z * (a + b * (y + z)), residual[0].value());
+        const auto weight = pivots[i]->weight;
+        weights[i] = weight + correction.value() / denominator;
+        require(weights[i] > 0. && std::isfinite(weights[i]), IntegrationFailure,
+            "Nonpositive or unresolved continuous film correction.");
+        compare_routes |= !agrees(weights[i], weight, tolerance);
+    }
+    // Narrow kernels can have nearly dependent columns. A redistribution
+    // between close nodes must still preserve every transported channel.
+    // Test just the changed packets, without dilution by the other panels.
+    if (compare_routes)
+    {
+        require(work && work->overlap && samples.size() == points.size(), IntegrationFailure,
+            "Unresolved continuous film weight correction.");
+        MomentSums prior(work->schema.total_moment_width() + 4 * work->forward.size() + 5), fitted(prior.size());
+        const int shift = std::max(0, -std::ilogb(target[0]));
+        for (std::size_t i = 0; i < 3; ++i)
+        {
+            const auto& point = *pivots[i];
+            const auto mass = samples[pivots[i] - points.data()].mass;
+            const auto add = [&](MomentSums& sums, double weight)
+            {
+                add_film_signature(work->schema, *work->overlap, sums, point.segment_index, point.local_coordinate,
+                    point.physical_mass_kg, mass, weight, shift);
+            };
+            add(prior, point.weight);
+            add(fitted, weights[i]);
+        }
+        require(same_signature(values(prior), values(fitted), tolerance), IntegrationFailure,
+            "Continuous film correction changes routed transfers.");
+    }
+    for (std::size_t i = 0; i < 3; ++i)
+        pivots[i]->weight = weights[i];
+    require(certified(), IntegrationFailure, "Continuous film correction failed native moment or kg reproduction.");
+}
+
 bool BirthBudget::select(double available_at_threshold)
 {
     require(std::isfinite(available_at_threshold), IntegrationFailure, "Nonfinite EQMOM threshold balance.");
@@ -256,10 +368,30 @@ struct FilmAllocations
 // Refitting the depleted tail would expose it to this loss a second time.
 bool preserve_film_donors(const SourceWork& work)
 {
-    if (!work.measure.subdivided || !work.measure.fixed_law || work.base ||
-        !work.batch.film->values.target<eqmom_source_detail::FrozenMassFilmLaw>())
+    if (!work.measure.end || !work.measure.subdivided || !work.measure.fixed_law)
         return false;
     const auto& schema = work.schema;
+    if (work.record.stage == EqmomReplayStage::FilmAndBirths)
+    {
+        // At a smooth upper exit the second variation of the fractional
+        // loss scales as 1/d^2. Against d^(beta-1) it is integrable only
+        // for beta > 2. Retain the corrected positive destinations so the
+        // next half-step sees the depleted edge, including when the base
+        // is a small part of a much larger newborn population.
+        const auto& closure = work.base ? work.base->inversion : work.pre.inversion;
+        for (std::size_t r = 0; r + 1 < closure.segments.size(); ++r)
+        {
+            const auto& fit = closure.segments[r];
+            if (!schema.segment_is_cubic_beta1(r) || !fit.active_components || !schema.join_has_overlap(r))
+                continue;
+            const auto& c = fit.components.front();
+            if (c.width > 0. && 1. - c.local_mean <= 2. * c.width)
+                return true;
+        }
+        return false;
+    }
+    if (work.base || !work.batch.film->values.target<eqmom_source_detail::FrozenMassFilmLaw>())
+        return false;
     for (std::size_t r = 0; r < schema.segments().size(); ++r)
     {
         const auto& inverted = work.pre.inversion.segments[r];
@@ -455,8 +587,11 @@ FilmAllocations allocate_film_routes(SourceWork& work, const FilmInputs& inputs,
         }
         // A refreshed stage may later observe packet weight. Only a
         // window with an immutable mass/regime law permits exact grouping.
+        // For a split trial advance_split has already checked the original
+        // frozen law before wrapping it in the mass-only midpoint predictor.
         if (prior && successor->bands.empty() && work.measure.fixed_law &&
-            work.batch.film->values.target<eqmom_source_detail::FrozenMassFilmLaw>())
+            (work.record.stage == EqmomReplayStage::FilmAndBirths ||
+                work.batch.film->values.target<eqmom_source_detail::FrozenMassFilmLaw>()))
             coalesce_cohorts(*successor, *work.measure.cache);
     }
     if (grouped)

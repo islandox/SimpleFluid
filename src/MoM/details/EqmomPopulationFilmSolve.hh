@@ -61,6 +61,9 @@ private:
     bool window_, collect_ = true;
 };
 
+SIMPLEFLUID_EQUATIONS_LOCAL void match_film_base(const eqmom_coordinate_detail::EqmomSegmentCoordinate& coordinate,
+    std::span<const double> target, std::span<EqmomSecondaryPoint> points, double tolerance,
+    const SourceWork* work = nullptr, std::span<const FilmSample> samples = {});
 SIMPLEFLUID_EQUATIONS_LOCAL EqmomFilmValues film_values(
     const SourceWork& work, const EqmomSecondaryPoint& point, FilmCoefficientReuse* reuse);
 SIMPLEFLUID_EQUATIONS_LOCAL void add_film_signature(const EqmomPopulationSchema& schema,

@@ -3,6 +3,7 @@
  */
 #include "MoM/EqmomPopulationEvents.hh"
 #include "MoM/details/EqmomPopulationEventWork.hh"
+#include "MoM/details/EqmomPopulationFilmSolve.hh"
 #include "MoM/details/EqmomPopulationStepper.hh"
 #include "MoM/unitTests/EqmomNativeOverlapFixture.hh"
 
@@ -391,6 +392,204 @@ TEST(EqmomOverlapTest, RefinedFilmPreservesTheSingularJoinWithoutBirths)
     check_singular_join(false);
 }
 
+TEST(EqmomOverlapTest, PairEnvelopeUsesEveryNativeCountAndTheTighterCertifiedPrefix)
+{
+    namespace Events = eqmom_event_detail;
+    const auto family = eqmom_test::native_overlap_schema();
+    eqmom_test::NativeOverlapInput input(family);
+    input.beta22(0, 8.);
+    input.beta22(1, 2.);
+    input.beta22(2, 1.e-51);
+    input.pack(1.);
+    const auto& moles = input.species.dispersedPopulations.front().amounts;
+    const auto fit = invert_eqmom_moments(family, input.moments);
+    const auto rule = build_eqmom_quadrature(family, input.moments, fit);
+    const Events::Frozen frozen{moles, input.moments, fit, rule, family.scaled_mass(moles), input.population.number};
+    auto events = batch(family);
+    events.duration_s = .125;
+    events.bulk_volume_m3 = 2.;
+    auto& law = events.coalescence;
+    law.kernel = [](double, double) { return 0.; };
+    law.occupied_bound = [](const auto&, std::size_t r) { return std::array{.03125, .25, 607. * .25}.at(r); };
+    law.segment_pair_bound = [](const auto&, std::size_t r, std::size_t s)
+    {
+        if (r == 2 && s == 2)
+            return 200.;
+        if (r == 2 || s == 2)
+            return 1.;
+        return r == s ? 1. : .125;
+    };
+    const EqmomSourceControls controls;
+    Events::SourceWork work(family, events, controls, frozen, true, nullptr, {});
+    Events::certify_support(work);
+    // The trace donor itself must reserve against all ten ordinary partners.
+    // In the other direction even the trace increment survives in the sum.
+    const auto& q = work.coalescence_pair_fractions;
+    ASSERT_EQ(q.size(), 4u);
+    EXPECT_EQ(q[0].value(), (8. * .03125 + 2. * .125) / 16.);
+    EXPECT_EQ(q[1].value(), (8. * .125 + 2. * .25) / 16.);
+    EXPECT_EQ(q[2].value(), 10. / 16.);
+    EXPECT_EQ(q[0].components()[1], 1.e-51 / 16.);
+    EXPECT_EQ(q[3].value(), 0.);
+    EXPECT_TRUE(work.coalescence_pair_bounds[3].empty());
+}
+
+EqmomPopulationSchema narrow_overlap_family()
+{
+    const auto base = eqmom_test::native_overlap_schema();
+    auto segments = std::vector<EqmomSegmentSpec>(base.segments().begin(), base.segments().end());
+    segments[0].upper_mass_kg = 4.7804686164174462e-18;
+    segments[1].lower_mass_kg = 2.0859589031446275e-18;
+    segments[1].upper_mass_kg = 3.9345219113900975e-16;
+    segments[2].lower_mass_kg = 1.9664574287000397e-16;
+    segments[3].lower_mass_kg = 2.1828076039362972e-14;
+    return {std::make_shared<const SpeciesCatalog>(base.catalog()), base.catalog_fingerprint(), base.population(),
+        PhaseBinding{}, base.mass_scale_kg(), {{7, 1.}}, segments, base.lower_boundary_policy(),
+        base.upper_boundary_policy(), base.closure_versions()};
+}
+
+TEST(EqmomOverlapTest, ContinuousBaseRepeatedFilmReproducesNativeDonorMassAndCurvature)
+{
+    const auto schema = narrow_overlap_family();
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coord(schema, 0);
+    eqmom_test::NativeOverlapInput input(schema);
+    auto block = input.moments.segment(schema, 0);
+    block[0] = 510342218.75736278;
+    block[1] = 163056392.44679257;
+    block[2] = 20273820.864524636;
+    input.pack(8.99286281067567e-6);
+    auto events = batch(schema);
+    events.lower_outlet = EqmomPhaseExchange::Dissolved;
+    events.duration_s = 2.4414062500810463e-8;
+    events.film = EqmomImplicitFilm{7, 4.1926235364746883e-7,
+        [](const EqmomSecondaryPoint& p, std::uint32_t) { return EqmomFilmValues{1., p.physical_mass_kg, 0.}; }};
+    constexpr double eps = std::numeric_limits<double>::epsilon();
+    detail::CompensatedSum<double> cumulative;
+    double largest = 0.;
+    for (int i = 0; i < 236; ++i)
+    {
+        auto result = advance_eqmom_population(schema, input.species, input.population, events,
+            {.minimum_overlap_transfer_mass_kg = eqmom_test::hydrogen_kg_per_mol / (2. * 6.02214076e23)});
+        ASSERT_TRUE(result.accepted()) << result.diagnostic;
+        const auto& step = *result.replay.front();
+        const auto base = step.predecessor_moments.segment(schema, 0);
+        detail::CompensatedSum<double> discrepancy;
+        coord.append_native_mass_to(discrepancy, base, 0);
+        std::array<detail::CompensatedSum<double>, 3> recovered{};
+        for (const auto& packet : step.allocations)
+        {
+            if (packet.kind != EqmomAllocationKind::Film || packet.donor_segment != 0)
+                continue;
+            eqmom_coordinate_detail::append_native_mass_product(
+                discrepancy, -packet.count, packet.donor_mass_kg, 0, false);
+            const auto m = coord.native_packet(coord.physical_mass_kg_to_local(packet.donor_mass_kg), packet.count);
+            for (std::size_t k = 0; k < 3; ++k)
+                recovered[k] += m[k];
+        }
+        cumulative.append(discrepancy);
+        for (std::size_t k = 0; k < 3; ++k)
+            largest = std::max(largest, std::abs(recovered[k].value() - base[k]) / base[k]);
+        input.species = std::move(result.endpoint->species);
+        input.population = std::move(result.endpoint->population);
+        events.start_time_s += events.duration_s;
+    }
+    EXPECT_LE(largest, 8. * eps);
+    EXPECT_LE(std::abs(cumulative.value()), 256. * eps * coord.native_mass_term(2, block[2]).in_units(0));
+}
+
+TEST(EqmomOverlapTest, ContinuousBaseFitsNarrowPositiveRuleAndRejectsInfeasiblePivots)
+{
+    namespace Events = eqmom_event_detail;
+    const auto schema = eqmom_test::native_overlap_schema();
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coord(schema, 0);
+    const double eps = std::numeric_limits<double>::epsilon();
+    const auto make = [&](double h)
+    {
+        std::vector<EqmomSecondaryPoint> points;
+        for (double x : {.5 - h, .5, .5 + h})
+            points.push_back({0, 0, coord.local_to_physical_mass_kg(x), x, 1.});
+        return points;
+    };
+    auto moments = [&](const auto& points)
+    {
+        std::array<double, 3> m{};
+        for (const auto& p : points)
+        {
+            const auto v = coord.native_packet(p.local_coordinate, p.weight);
+            for (std::size_t k = 0; k < m.size(); ++k)
+                m[k] += v[k];
+        }
+        return m;
+    };
+    auto points = make(.01);
+    const auto target = moments(points);
+    points[1].weight += 16. * eps;
+    Events::match_film_base(coord, target, points, EqmomSourceControls{}.integration_relative_tolerance);
+    const auto result = moments(points);
+    for (std::size_t k = 0; k < 3; ++k)
+    {
+        EXPECT_GT(points[k].weight, 0.);
+        EXPECT_NEAR(result[k], target[k], 2. * eps * target[k]);
+    }
+    auto narrow = make(1.e-8);
+    auto impossible = moments(narrow);
+    impossible[2] += 32. * eps * impossible[2];
+    EXPECT_THROW(
+        Events::match_film_base(coord, impossible, narrow, EqmomSourceControls{}.integration_relative_tolerance),
+        Events::Failure);
+    auto deficient = make(0.);
+    auto missing = moments(deficient);
+    missing[0] += 16. * eps;
+    EXPECT_THROW(
+        Events::match_film_base(coord, missing, deficient, EqmomSourceControls{}.integration_relative_tolerance),
+        Events::Failure);
+}
+
+TEST(EqmomOverlapTest, CorrectedBaseKeepsTheDepletedSmoothEdgeAcrossSecondaryCollisions)
+{
+    namespace Events = eqmom_event_detail;
+    const auto schema = eqmom_test::native_overlap_schema();
+    eqmom_test::NativeOverlapInput input(schema);
+    auto events = singular_join_film(input, true);
+    // Beta(6,5/4) has a finite first loss rate but an unbounded second
+    // variation at the upper edge. Build the native Z from its raw powers.
+    const auto& donor = schema.segments().front();
+    const double lo = std::cbrt(donor.lower_mass_kg), hi = std::cbrt(donor.upper_mass_kg);
+    auto block = input.moments.segment(schema, 0);
+    block[1] = 6. / 7.25;
+    const double second = block[1] * 7. / 8.25, third = second * 8. / 9.25;
+    block[2] = (3. * lo * second + (hi - lo) * third) / (2. * lo + hi);
+    input.pack(1.e-6);
+    events.collision_measure = EqmomCollisionMeasure::Secondary;
+    events.coalescence.constant = 1.e-5;
+    Events::WindowMeasure initial, midpoint, end;
+    Events::CohortCache cache;
+    const auto left = Events::advance_trial(schema, input.species, input.population, events, {}, nullptr, false,
+        {.measure = {&initial, &midpoint, &cache, true, true}});
+    ASSERT_TRUE(left.accepted()) << left.diagnostic;
+    ASSERT_FALSE(midpoint.atoms.empty());
+    ASSERT_EQ(left.replay.size(), 3u);
+    EXPECT_GT(left.crossings[0].forward_count, 0.);
+    EXPECT_GT(left.replay.back()->coalescence_count, 0.);
+    events.start_time_s = events.duration_s;
+    const auto right = Events::advance_trial(schema, left.endpoint->species, left.endpoint->population, events, {},
+        nullptr, false, {.measure = {&midpoint, &end, &cache, true, true}});
+    ASSERT_TRUE(right.accepted()) << right.diagnostic;
+    ASSERT_EQ(right.replay.size(), 3u);
+    EXPECT_EQ(right.replay.front()->predecessor_moments, left.endpoint->moments);
+    double merged = 0.;
+    for (const auto* half : {&left, &right})
+        for (const auto& stage : half->replay)
+            merged += stage->coalescence_count;
+    detail::CompensatedSum<double> count;
+    for (const auto& a : end.atoms)
+        count += a.weight;
+    for (std::size_t r = 0; r < schema.segments().size(); ++r)
+        count += end.base.segment(schema, r)[0];
+    EXPECT_NEAR(count.value(), 1. - merged, 64. * std::numeric_limits<double>::epsilon());
+    EXPECT_NEAR(right.endpoint->population.number, 1. - merged, 64. * std::numeric_limits<double>::epsilon());
+}
+
 TEST(EqmomOverlapTest, RefinedSecondaryCollisionsRetainOnlyTheCommonNewbornSurvivors)
 {
     namespace Events = eqmom_event_detail;
@@ -438,16 +637,7 @@ TEST(EqmomOverlapTest, RefinedSecondaryCollisionsRetainOnlyTheCommonNewbornSurvi
 TEST(EqmomOverlapTest, RefinedSecondaryCollisionsKeepNarrowBirthsOutOfTheIncomingTail)
 {
     namespace Steps = eqmom_source_detail;
-    const auto base = eqmom_test::native_overlap_schema();
-    auto segments = std::vector<EqmomSegmentSpec>(base.segments().begin(), base.segments().end());
-    segments[0].upper_mass_kg = 4.7804686164174462e-18;
-    segments[1].lower_mass_kg = 2.0859589031446275e-18;
-    segments[1].upper_mass_kg = 3.9345219113900975e-16;
-    segments[2].lower_mass_kg = 1.9664574287000397e-16;
-    segments[3].lower_mass_kg = 2.1828076039362972e-14;
-    const EqmomPopulationSchema schema{std::make_shared<const SpeciesCatalog>(base.catalog()),
-        base.catalog_fingerprint(), base.population(), PhaseBinding{}, base.mass_scale_kg(), {{7, 1.}}, segments,
-        base.lower_boundary_policy(), base.upper_boundary_policy(), base.closure_versions()};
+    const auto schema = narrow_overlap_family();
     eqmom_test::NativeOverlapInput input(schema);
     input.moments.moments = {865455.71111243288, 402984.65800654865, 98661.378389824167, 1.357696586932918e-10,
         5.2585609490861479e-13, 1.5273104030573157e-15, 1.1668690174060017e-44, 2.4981793399297911e-47,
