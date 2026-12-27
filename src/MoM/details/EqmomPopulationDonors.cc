@@ -955,17 +955,13 @@ void integrate_pairs(SourceWork& work)
         // The complement is stationary stock, never an event or a birth.
         if (unused > 0.)
         {
-            work.retain(r, x_local, unused);
-            work.retain(s, y_local, unused);
-            add_atom(work.schema, work.actual_pairs, r, x_local, unused);
-            add_atom(work.schema, work.actual_pairs, s, y_local, unused);
+            work.add_pair_donor(work.endpoint, r, x_local, unused);
+            work.add_pair_donor(work.endpoint, s, y_local, unused);
         }
         if (count == 0.)
             return;
-        work.debit(r, x_local, count);
-        work.debit(s, y_local, count);
-        add_atom(work.schema, work.actual_pairs, r, x_local, count);
-        add_atom(work.schema, work.actual_pairs, s, y_local, count);
+        work.add_pair_donor(work.consumed, r, x_local, count);
+        work.add_pair_donor(work.consumed, s, y_local, count);
         work.coalesced += count;
         work.receipt({EqmomAllocationKind::Coalescence, count, r, s, x, y, x + y});
         work.product(x + y, count, r);

@@ -326,6 +326,7 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL SourceWork
     eqmom_source_detail::PositiveRulePolicy routed_policy = eqmom_source_detail::PositiveRulePolicy::KernelAdapted;
     eqmom_source_detail::PanelStatistics* panel_stats = nullptr;
     std::optional<eqmom_source_detail::EqmomOverlap> overlap;
+    const int overlap_rounding;
     MomentSums endpoint, consumed, created, expected_pairs, actual_pairs;
     Stocks family, dissolved, bulk;
     MomentSums external;
@@ -359,6 +360,7 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL SourceWork
     void reserve_original_material(double scaled_mass);
     void retain(std::size_t segment, double local, double count);
     void debit(std::size_t segment, double local, double count);
+    void add_pair_donor(MomentSums& stock, std::size_t segment, double local, double count);
     void produce(std::size_t segment, double local, double count);
     void product_destination(std::size_t segment, double mass, double count);
     void terminal(EqmomCharacteristicDetail::Terminal terminal, double mass, double count,

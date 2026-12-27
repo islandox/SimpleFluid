@@ -7,6 +7,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cfenv>
 #include <cmath>
 #include <iterator>
 #include <stdexcept>
@@ -148,7 +149,7 @@ double local_upper(const EqmomSegmentSpec& segment)
 namespace
 {
 void add_atom_to_block(
-    const EqmomSegmentCoordinate& coordinate, std::span<Sum> block, double y, double count, std::span<Sum> created = {})
+    const EqmomSegmentCoordinate& coordinate, std::span<Sum> block, double y, double count, std::span<Sum> paired = {})
 {
     if (coordinate.cubic_beta1())
     {
@@ -157,8 +158,8 @@ void add_atom_to_block(
         {
             require(std::isfinite(packet[k]), IntegrationFailure, "Nonfinite native EQMOM source packet.");
             block[k] += packet[k];
-            if (!created.empty())
-                created[k] += packet[k];
+            if (!paired.empty())
+                paired[k] += packet[k];
         }
         return;
     }
@@ -168,8 +169,8 @@ void add_atom_to_block(
         const double amount = term.in_units(0);
         require(std::isfinite(amount), IntegrationFailure, "Nonfinite EQMOM source moment product.");
         term.append_to(block[k], 0);
-        if (!created.empty())
-            term.append_to(created[k], 0);
+        if (!paired.empty())
+            term.append_to(paired[k], 0);
         term = term.times(y);
     }
 }
@@ -444,9 +445,10 @@ SourceWork::SourceWork(const EqmomPopulationSchema& s, const EqmomEventBatch& b,
     const std::optional<EqmomQuadratureRule>& thermal_anchor)
     : schema(s), batch(b), controls(c), pre(f),
       overlap(s.has_overlap() ? std::optional<EqmomOverlap>{std::in_place, s} : std::nullopt),
-      endpoint(schema.total_moment_width()), consumed(endpoint.size()), created(endpoint.size()),
-      expected_pairs(endpoint.size()), actual_pairs(endpoint.size()), family(f.moles.size()), dissolved(f.moles.size()),
-      bulk(f.moles.size()), external(f.moles.size()), forward(schema.segments().size() - 1), backward(forward.size()),
+      overlap_rounding(overlap ? std::fegetround() : -1), endpoint(schema.total_moment_width()),
+      consumed(endpoint.size()), created(endpoint.size()), expected_pairs(endpoint.size()),
+      actual_pairs(endpoint.size()), family(f.moles.size()), dissolved(f.moles.size()), bulk(f.moles.size()),
+      external(f.moles.size()), forward(schema.segments().size() - 1), backward(forward.size()),
       forward_kg(overlap ? forward.size() : 0), backward_kg(forward_kg.size()), net_kg(forward_kg.size()),
       retain_replay(replay), compact(receipts), material_packet(f.moles.size())
 {
@@ -547,6 +549,23 @@ void SourceWork::debit(std::size_t segment, double local, double count)
     const auto coordinate = overlap ? overlap->coordinate(segment) : EqmomSegmentCoordinate{schema, segment};
     add_atom(coordinate, std::span{consumed}.subspan(schema.moment_offset(segment), schema.moment_width(segment)),
         local, count);
+}
+
+void SourceWork::add_pair_donor(MomentSums& stock, std::size_t segment, double local, double count)
+{
+    const auto offset = schema.moment_offset(segment), width = schema.moment_width(segment);
+    const auto coordinate = overlap ? overlap->coordinate(segment) : EqmomSegmentCoordinate{schema, segment};
+    const auto stock_block = std::span{stock}.subspan(offset, width);
+    const auto marginal_block = std::span{actual_pairs}.subspan(offset, width);
+    // The stock uses the overlap's frozen curvature coefficient. The pair
+    // marginal evaluates that coefficient in the current rounding mode.
+    if (overlap && coordinate.cubic_beta1() && (overlap_rounding < 0 || std::fegetround() != overlap_rounding))
+    {
+        add_atom_to_block(coordinate, stock_block, local, count);
+        add_atom_to_block(EqmomSegmentCoordinate{schema, segment}, marginal_block, local, count);
+        return;
+    }
+    add_atom_to_block(coordinate, stock_block, local, count, marginal_block);
 }
 
 void SourceWork::produce(std::size_t segment, double local, double count)
