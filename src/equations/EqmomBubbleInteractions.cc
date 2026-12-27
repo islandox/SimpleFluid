@@ -1,5 +1,6 @@
 #include "equations/EqmomBubbleInteractions.hh"
 
+#include "MoM/details/EqmomSymmetricKernel.hh"
 #include "utils/Require.hh"
 #include "utils/details/Binary64Arithmetic.hh"
 
@@ -200,6 +201,17 @@ double weber(const EqmomBubbleProperties& p, double d, double u)
 }
 } // namespace
 
+struct eqmom_source_detail::SymmetricKernel::Model
+{
+    EqmomBubbleProperties properties;
+    double hamaker;
+};
+
+double eqmom_source_detail::SymmetricKernel::operator()(double x, double y) const
+{
+    return evaluate(model->properties, x, y, model->hamaker).kernel_m3_per_s;
+}
+
 EqmomCoalescenceEvaluation evaluate_eqmom_coalescence(
     const EqmomBubbleProperties& p, double x, double y, EqmomCoalescenceOptions options)
 {
@@ -249,8 +261,8 @@ EqmomCoalescenceLaw make_eqmom_coalescence_law(const EqmomPopulationSchema& sche
         require(family.fingerprint() == id, "Foreign EQMOM coalescence certificate.");
         return bounds.at(r);
     };
-    auto properties = std::make_shared<const EqmomBubbleProperties>(std::move(p));
-    law.segment_pair_bound = [id = schema.fingerprint(), diameters = std::move(upper_diameters), properties](
+    auto model = std::make_shared<const eqmom_source_detail::SymmetricKernel::Model>(std::move(p), options.hamaker_J);
+    law.segment_pair_bound = [id = schema.fingerprint(), diameters = std::move(upper_diameters), model](
                                  const EqmomPopulationSchema& family, std::size_t r,
                                  std::size_t s) -> std::optional<double>
     {
@@ -260,10 +272,9 @@ EqmomCoalescenceLaw make_eqmom_coalescence_law(const EqmomPopulationSchema& sche
         const auto& b = diameters.at(second);
         if (!a || !b)
             return std::nullopt;
-        return collision_bound(*properties, *a, *b);
+        return collision_bound(model->properties, *a, *b);
     };
-    law.kernel = [properties = std::move(properties), hamaker = options.hamaker_J](double x, double y)
-    { return evaluate(*properties, x, y, hamaker).kernel_m3_per_s; };
+    law.kernel = eqmom_source_detail::SymmetricKernel{std::move(model)};
     return law;
 }
 

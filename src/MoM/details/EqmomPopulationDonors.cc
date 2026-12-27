@@ -4,13 +4,16 @@
 #include "MoM/details/EqmomPopulationEventWork.hh"
 
 #include "MoM/details/EqmomSourceReceipts.hh"
+#include "MoM/details/EqmomSymmetricKernel.hh"
 
 #include <boost/math/quadrature/gauss.hpp>
 
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <initializer_list>
 #include <numeric>
+#include <optional>
 #include <utility>
 
 namespace SimpleFluid::Reacting::eqmom_event_detail
@@ -79,13 +82,32 @@ double kernel_value(const SourceWork& work, std::size_t r, std::size_t s, double
     return forward;
 }
 
+double secondary_rate(const SourceWork& work, std::size_t i, std::size_t j)
+{
+    const auto& a = work.pre.rule.points[i];
+    const auto& b = work.pre.rule.points[j];
+    const auto evaluate = [&]
+    { return kernel_value(work, a.segment_index, b.segment_index, a.physical_mass_kg, b.physical_mass_kg); };
+    if (work.rate_rounding != std::fegetround())
+        return evaluate();
+    const auto [first, second] = std::minmax(i, j);
+    auto& rate = work.secondary_rates[second * (second + 1) / 2 + first];
+    if (rate >= 0.)
+        return rate;
+    // Certify both directions against the pair bound before publishing anything for reuse.
+    const double value = evaluate();
+    if (work.rate_rounding == std::fegetround())
+        rate = value;
+    return value;
+}
+
 bool reserve_envelope(const EqmomEventBatch& batch)
 {
     return (batch.coalescence.segment_pair_bound || batch.coalescence.occupied_bound) && !batch.growth &&
            batch.collision_measure == EqmomCollisionMeasure::Continuous;
 }
 
-double coalescence_fraction(const SourceWork& work, std::size_t r, double x)
+double coalescence_fraction(const SourceWork& work, std::size_t r, double x, std::optional<std::size_t> secondary = {})
 {
     const auto& law = work.batch.coalescence;
     if (law.segment_pair_bound)
@@ -93,9 +115,12 @@ double coalescence_fraction(const SourceWork& work, std::size_t r, double x)
         if (reserve_envelope(work.batch))
             return work.coalescence_pair_fractions[r].value();
         Sum fraction;
-        for (const auto& p : work.pre.rule.points)
+        for (std::size_t j = 0; j < work.pre.rule.points.size(); ++j)
         {
-            const double rate = kernel_value(work, r, p.segment_index, x, p.physical_mass_kg);
+            const auto& p = work.pre.rule.points[j];
+            const double rate = secondary && !work.secondary_rates.empty()
+                                    ? secondary_rate(work, *secondary, j)
+                                    : kernel_value(work, r, p.segment_index, x, p.physical_mass_kg);
             fraction.append(
                 detail::binary64::product_terms({work.batch.duration_s, rate, p.weight}, work.batch.bulk_volume_m3));
         }
@@ -271,14 +296,14 @@ void certify_support(SourceWork& work)
 
 namespace
 {
-Fractions fractions(const SourceWork& work, std::size_t r, double x)
+Fractions fractions(const SourceWork& work, std::size_t r, double x, std::optional<std::size_t> secondary = {})
 {
     const auto& b = work.batch;
     const auto tag = work.schema.segments()[r].law_regime_tag;
     const Sum* envelope =
         b.coalescence.segment_pair_bound && reserve_envelope(b) ? &work.coalescence_pair_fractions[r] : nullptr;
     Fractions f;
-    f.coalescence = envelope ? envelope->value() : coalescence_fraction(work, r, x);
+    f.coalescence = envelope ? envelope->value() : coalescence_fraction(work, r, x, secondary);
     if (b.breakup)
         f.breakup = b.duration_s * bounded_value(b.breakup->frequency(x, tag), b.breakup->support_bounds[r]);
     if (b.disappearance)
@@ -863,10 +888,20 @@ void integrate_donors(SourceWork& work)
     }
     if (b.collision_measure == EqmomCollisionMeasure::Secondary)
     {
-        for (const auto& p : work.pre.rule.points)
+        const auto size = work.pre.rule.points.size();
+        // Bound scratch to 16,640 bytes. Larger rules use the original direct evaluation.
+        if (size <= 64 && b.coalescence.segment_pair_bound &&
+            b.coalescence.kernel.target<eqmom_source_detail::SymmetricKernel>())
         {
+            work.rate_rounding = std::fegetround();
+            if (work.rate_rounding >= 0)
+                work.secondary_rates.assign(size * (size + 1) / 2, -1.);
+        }
+        for (std::size_t i = 0; i < size; ++i)
+        {
+            const auto& p = work.pre.rule.points[i];
             const std::size_t r = p.segment_index;
-            const auto f = fractions(work, r, p.physical_mass_kg);
+            const auto f = fractions(work, r, p.physical_mass_kg, i);
             if (work.stationary_fractions)
                 work.stationary_fractions->push_back(f.stationary);
             ++work.record.donor_evaluations;
@@ -982,8 +1017,9 @@ void integrate_pairs(SourceWork& work)
             for (std::size_t j = i; j < points.size(); ++j)
             {
                 const auto& b = points[j];
-                const auto rate =
-                    kernel_value(work, a.segment_index, b.segment_index, a.physical_mass_kg, b.physical_mass_kg);
+                const auto rate = work.secondary_rates.empty() ? kernel_value(work, a.segment_index, b.segment_index,
+                                                                     a.physical_mass_kg, b.physical_mass_kg)
+                                                               : secondary_rate(work, i, j);
                 if (rate == 0.)
                     continue;
                 const double count = detail::binary64::product(

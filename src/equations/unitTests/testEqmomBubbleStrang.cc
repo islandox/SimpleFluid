@@ -8,8 +8,11 @@
 #include <gtest/gtest.h>
 
 #include <array>
+#include <atomic>
+#include <cfenv>
 #include <cmath>
 #include <limits>
+#include <memory>
 #include <numbers>
 #include <numeric>
 
@@ -272,6 +275,78 @@ TEST(EqmomBubbleStrangTest, ContinuousPairRuleRecoversBothNonlinearMarginals)
     const auto next = advance_eqmom_population(schema, result.endpoint->species, result.endpoint->population, batch);
     EXPECT_EQ(next.status, EqmomEventStatus::SupportViolation);
     EXPECT_FALSE(next.endpoint);
+}
+
+TEST(EqmomBubbleStrangTest, SecondaryFactorySharesPairRatesOnlyWithinTheFrozenRule)
+{
+    const auto schema = bounded_and_tail();
+    // Count physical evaluations independently of the value returned by the law.
+    const auto diameters = std::make_shared<std::atomic<std::size_t>>(0);
+    const EqmomBubbleProperties p{.rho_l = rho,
+        .mu_l = viscosity,
+        .sigma = sigma,
+        .shear_per_s = 1.,
+        .diameter_m =
+            [diameters](double x)
+        {
+            ++*diameters;
+            return .001 * (1. + x * x);
+        },
+        .rise_speed_m_per_s = [](double) { return 0.; }};
+    constexpr double n = 1.e6;
+    const EqmomExpandedMoments uniform{{n, n / 2., n / 3., 0., 0., 0.}};
+    CellSpeciesState species(schema.catalog());
+    species.dispersedPopulations = {{schema.population(), {n / 2.}}};
+    EqmomPopulationState initial{n, eqmom_pack_moments(schema, n, std::array{n / 2.}, uniform)};
+    EqmomEventBatch batch;
+    batch.family_fingerprint = schema.fingerprint();
+    batch.duration_s = 1.;
+    batch.collision_measure = EqmomCollisionMeasure::Secondary;
+    batch.coalescence = make_eqmom_coalescence_law(schema, std::array{n, 0.}, p, {.hamaker_J = 1.e-7});
+    const auto law = batch.coalescence;
+    *diameters = 0;
+    const auto frozen = advance_eqmom_population(schema, species, initial, batch);
+    ASSERT_TRUE(frozen.accepted()) << frozen.diagnostic;
+    const auto frozen_calls = diameters->load();
+
+    // Uniform mass has the two Gauss nodes below. Immediate rupture gives K = (a+b)^3 / 6.
+    double mergers = 0.;
+    for (double x : {.5 - .5 / std::sqrt(3.), .5 + .5 / std::sqrt(3.)})
+        for (double y : {.5 - .5 / std::sqrt(3.), .5 + .5 / std::sqrt(3.)})
+            mergers += n * n / 8. * std::pow(.001 * (2. + x * x + y * y), 3) / 6.;
+    ASSERT_EQ(frozen.replay.size(), 1u);
+    EXPECT_NEAR(frozen.replay.front()->coalescence_count, mergers, roundoff * mergers);
+
+    const auto calls = std::make_shared<std::atomic<std::size_t>>(0);
+    batch.coalescence.kernel = [fn = law.kernel, calls](double x, double y)
+    {
+        ++*calls;
+        return fn(x, y);
+    };
+    *diameters = 0;
+    const auto wrapped = advance_eqmom_population(schema, species, initial, batch);
+    ASSERT_TRUE(wrapped.accepted()) << wrapped.diagnostic;
+    ASSERT_EQ(wrapped.replay.size(), 1u);
+    // The opaque kernel is evaluated both ways for four marginal and three event pairs.
+    EXPECT_EQ(calls->load(), 14u);
+    if (std::fegetround() >= 0)
+        EXPECT_LT(frozen_calls, diameters->load());
+    EXPECT_EQ(frozen.endpoint->moments, wrapped.endpoint->moments);
+    EXPECT_EQ(frozen.replay.front()->coalescence_count, wrapped.replay.front()->coalescence_count);
+
+    batch.coalescence.kernel = [](double x, double y) { return x < y ? 1.e-12 : 0.; };
+    const auto asymmetric = advance_eqmom_population(schema, species, initial, batch);
+    EXPECT_EQ(asymmetric.status, EqmomEventStatus::InvalidInput);
+    EXPECT_FALSE(asymmetric.endpoint);
+    EXPECT_TRUE(asymmetric.replay.empty());
+
+    // A new evaluation must apply the new certificate before publishing any events.
+    batch.coalescence = law;
+    batch.coalescence.segment_pair_bound = [](const auto&, std::size_t, std::size_t) { return 0.; };
+    const auto rejected = advance_eqmom_population(schema, species, initial, batch);
+    EXPECT_EQ(rejected.status, EqmomEventStatus::InvalidInput);
+    EXPECT_FALSE(rejected.endpoint);
+    EXPECT_TRUE(rejected.replay.empty());
 }
 
 TEST(EqmomBubbleStrangTest, NewTailAtPredictorOrBirthNeedsItsOwnCertificate)

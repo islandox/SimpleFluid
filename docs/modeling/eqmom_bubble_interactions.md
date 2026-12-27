@@ -129,6 +129,14 @@ adapter. Without the pair callback the original scalar or occupied
 prefix path is unchanged. Rebuild C++ consumers when upgrading because
 `EqmomBubbleProperties` and `EqmomCoalescenceLaw` gained callback fields.
 
+With a secondary rule, the factory's frozen kernel can reuse a checked
+rate for the same pair of quadrature indices within one Euler evaluation.
+The first use checks both mass orders and the bound for that segment
+pair. Reuse requires an unchanged, known rounding mode. The predictor,
+the next stage and every retry start with fresh rates. The marginal and
+event sums keep their original order and diagonal weights. Wrapped and
+custom kernels still undergo independent checks at every use.
+
 For incoming segment counts $N_j$, the upper bound on the fraction
 withdrawn by coalescence from segment $i$ is
 

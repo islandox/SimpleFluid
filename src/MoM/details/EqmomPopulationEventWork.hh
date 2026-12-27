@@ -339,6 +339,9 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL SourceWork
     double coalescence_bound = 0.;
     std::vector<std::vector<double>> coalescence_pair_bounds;
     std::vector<Sum> coalescence_pair_fractions;
+    // Upper triangle in secondary point order, local to one frozen Euler evaluation.
+    mutable std::vector<double> secondary_rates;
+    int rate_rounding = -1;
     EqmomSubstepReplayRecord record;
     std::vector<double> material_packet;
     TrialMeasure measure{};
