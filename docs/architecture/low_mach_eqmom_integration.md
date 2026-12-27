@@ -103,6 +103,11 @@ can grow when incoming populations mix. Each donor still carries its
 own active count. Empty ranks participate and the full schema remains
 the upper bound. The directional packet and restart layouts are fixed.
 
+A kinetic direction with no outward samples has a zero packet, even
+when other faces are active. Every stage overwrites all columns. A
+zero-speed tie still contributes to the pressure response, and a face
+that stops later in the interval retains its earlier transfers.
+
 Kinetic transport retains the certified initial channels and work volume
 for the interval budget. Each active stage reads its immutable starting
 rows, then certifies new rows from the compact endpoint after any admitted

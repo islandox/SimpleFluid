@@ -692,6 +692,58 @@ TEST(LowMachEqmomTransportTest, BudgetSnapshotsKeepTheAcceptedWorkOriginAndRejec
     EXPECT_THROW(check_eqmom_budget(*problem.mesh, initial, endpoint, {}, {}), std::invalid_argument);
 }
 
+TEST(LowMachEqmomTransportTest, StoppedSlipClearsTheSecondPacketButRetainsItsPressureTie)
+{
+    Problem problem(cartesian({0., 1., 2.}), {beta(.5, 1.), tail(1.)});
+    check_ownership(*problem.mesh, 2, 2);
+    problem.fields.native_pressure_receipts = true;
+    const auto donor = [](const Vector& center) { return center.x < 1.; };
+    auto occupied = problem.blank();
+    problem.atom(occupied, 0, 1., 0.);
+    const auto empty = problem.blank();
+    constexpr double volume = .5 * reference_temperature / pressure;
+    for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+    {
+        const bool left = donor(problem.mesh->cell_centroid(static_cast<LO>(c)));
+        problem.set(c, left ? occupied : empty);
+        if (left)
+            problem.fields.cells[c].advected_material_volume_m3 += .125;
+    }
+    EqmomKineticOptions options;
+    options.cfl = .5;
+    options.slip = [](const auto&, const auto& cell) { return Vector{cell.number > .75 ? 1. : 0., 0., 0.}; };
+    const auto result = problem.advance(Method::Kinetic, 1., options);
+    EXPECT_EQ(result.substep_durations_s, (std::vector<double>{.5, .5}));
+    check_conservation(problem, result);
+    for (std::size_t c = 0; c < result.state.cells.size(); ++c)
+    {
+        const auto& cell = result.state.cells[c];
+        const bool left = donor(problem.mesh->cell_centroid(static_cast<LO>(c)));
+        EXPECT_EQ(cell.number, .5);
+        EXPECT_EQ(cell.advected_material_volume_m3, volume / 2. + (left ? .125 : 0.));
+    }
+    for (const LO face : problem.carrier.owned_face_ids())
+    {
+        const auto& receipt = result.owned_faces[problem.carrier.owned_row(face)];
+        if (!problem.mesh->is_interior_face(face))
+        {
+            EXPECT_EQ(receipt.forward.mass_kg, 0.);
+            EXPECT_EQ(receipt.backward.mass_kg, 0.);
+            continue;
+        }
+        const bool forward = donor(problem.mesh->cell_centroid(problem.mesh->owner_cell(face)));
+        const auto& sent = forward ? receipt.forward : receipt.backward;
+        const auto& idle = forward ? receipt.backward : receipt.forward;
+        EXPECT_EQ(sent.mass_kg, .25);
+        EXPECT_EQ(sent.material_volume_m3, .5 * volume);
+        EXPECT_EQ(sent.drift_momentum[0], .25);
+        EXPECT_TRUE(std::ranges::all_of(idle.channels, [](double x) { return x == 0.; }));
+        // Half the interval is directional. Both cells contribute half weight during the tie.
+        EXPECT_EQ(receipt.integrated_theta, .75 * volume);
+        EXPECT_EQ(receipt.integrated_slip_volume_m3, (forward ? .5 : -.5) * volume);
+    }
+}
+
 TEST(LowMachEqmomTransportTest, EmptyKineticIntervalKeepsWorkAndPopulatesEveryReceipt)
 {
     Problem problem(cartesian({0., 1., 2.}), {beta(0., 1.), tail(1.)});

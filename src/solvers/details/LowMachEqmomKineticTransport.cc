@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cfenv>
 #include <cmath>
 #include <limits>
 #include <optional>
@@ -402,7 +403,8 @@ template<class Trace, class Speeds, class Packets>
 SIMPLEFLUID_SOLVERS_LOCAL void stage_packets(const Mesh& mesh, const Face& carrier, const EqmomStageGeometry& geometry,
     const EqmomPopulationSchema& schema, const EqmomExpandedLayout& layout, const PacketLayout& packet_layout,
     const Trace& trace, const Speeds& speeds, const Packets& packets, size_t capacity, double duration,
-    std::vector<Sum>& receipts, std::vector<std::vector<double>>& escaped)
+    std::vector<Sum>& receipts, std::span<unsigned char> occupied_receipts, bool skip_zero_packets,
+    std::vector<std::vector<double>>& escaped)
 {
     std::vector<double> directional_channels(layout.total_channels);
     std::vector<Sum> sums(packet_layout.columns);
@@ -417,10 +419,26 @@ SIMPLEFLUID_SOLVERS_LOCAL void stage_packets(const Mesh& mesh, const Face& carri
         const double carrier_rate = packet_layout.split_carrier_volume && !wall ? carrier.owned_value(face) : 0.;
         for (size_t side = 0; side < directions; ++side)
         {
-            std::ranges::fill(sums, Sum{});
             const auto donor = side == 0 ? left : right;
             const auto count = side < active_directions ? static_cast<size_t>(trace(donor, active)) : 0;
-            for (size_t i = 0; i < count; ++i)
+            const size_t direction = f * directions + side;
+            const size_t offset = side * packet_layout.columns;
+            size_t i = 0;
+            if (skip_zero_packets)
+            {
+                // Only a direction with no selected sample is a structural zero.
+                while (i < count && speeds(face, side * capacity + i) == 0.)
+                    ++i;
+                if (i == count)
+                {
+                    for (size_t q = 0; q < packet_layout.columns; ++q)
+                        packets(face, offset + q) = 0.;
+                    continue;
+                }
+                occupied_receipts[direction] = 1;
+            }
+            std::ranges::fill(sums, Sum{});
+            for (; i < count; ++i)
             {
                 const double rate = speeds(face, side * capacity + i);
                 if (rate == 0)
@@ -455,13 +473,12 @@ SIMPLEFLUID_SOLVERS_LOCAL void stage_packets(const Mesh& mesh, const Face& carri
             for (size_t q = 0; q < directional_channels.size(); ++q)
                 directional_channels[q] = sums[q].value();
             (void) certify_eqmom_channels(schema, layout, directional_channels, sums[packet_layout.mass].value());
-            const size_t offset = side * packet_layout.columns;
             for (size_t q = 0; q < sums.size(); ++q)
             {
                 const double amount = sums[q].value();
                 require(std::isfinite(amount), "EQMOM kinetic directional packet is not representable.");
                 packets(face, offset + q) = amount;
-                receipts[f * directions * packet_layout.columns + offset + q] += amount;
+                receipts[direction * packet_layout.columns + q] += amount;
             }
         }
         if (escape)
@@ -603,30 +620,30 @@ SIMPLEFLUID_SOLVERS_LOCAL void apply_packets(const Mesh& mesh, EqmomTransportFie
 }
 
 SIMPLEFLUID_SOLVERS_LOCAL void publish_receipts(EqmomTransportResult& result, const EqmomExpandedLayout& layout,
-    const PacketLayout& packet_layout, const std::vector<Sum>& receipts, std::span<const unsigned char> escape_faces,
-    std::vector<std::vector<double>>& escaped)
+    const PacketLayout& packet_layout, const std::vector<Sum>& receipts,
+    std::span<const unsigned char> occupied_receipts, bool skip_zero_packets,
+    std::span<const unsigned char> escape_faces, std::vector<std::vector<double>>& escaped)
 {
     const auto& schema = *result.state.schema;
-    std::vector<double> zero_channels;
-    if (receipts.empty() && !result.owned_faces.empty())
-    {
-        // No active donor in the entire interval. Certify the common zero
-        // packet once and keep a full set of channels for every direction.
-        zero_channels.resize(layout.total_channels);
-        (void) certify_eqmom_channels(schema, layout, zero_channels, 0.);
-    }
+    bool certified_zero = false;
     for (size_t f = 0; f < result.owned_faces.size(); ++f)
     {
         for (size_t side = 0; side < directions; ++side)
         {
             auto& packet = side == 0 ? result.owned_faces[f].forward : result.owned_faces[f].backward;
-            if (receipts.empty())
+            const size_t direction = f * directions + side;
+            packet.channels.resize(layout.total_channels);
+            if (receipts.empty() || (skip_zero_packets && !occupied_receipts[direction]))
             {
-                packet.channels = zero_channels;
+                // Fresh packet channels are value-initialized. Verify this common zero row once.
+                if (!certified_zero)
+                {
+                    (void) certify_eqmom_channels(schema, layout, packet.channels, 0.);
+                    certified_zero = true;
+                }
                 continue;
             }
-            packet.channels.resize(layout.total_channels);
-            const size_t offset = (f * directions + side) * packet_layout.columns;
+            const size_t offset = direction * packet_layout.columns;
             const auto amount = [&](size_t q)
             {
                 const double value = receipts[offset + q].value();
@@ -711,6 +728,8 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
     std::optional<Exchange> trace_exchange, speed_exchange, packet_exchange;
     std::vector<LocalTrace> local;
     std::vector<Sum> receipts;
+    std::vector<unsigned char> occupied_receipts;
+    bool skip_zero_packets = true;
     std::vector<Sum> stage_reduction, interval_reduction;
     std::vector<std::vector<double>> remainders;
     const auto accepted_volume = planar ? planar->accepted_material_volumes : std::span<const double>{};
@@ -796,7 +815,8 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
                 if (!packet_exchange)
                 {
                     packet_exchange.emplace(*face_import, directions * packet_layout->columns);
-                    receipts.resize(mesh.num_owned_faces() * directions * packet_layout->columns);
+                    occupied_receipts.resize(mesh.num_owned_faces() * directions);
+                    receipts.resize(occupied_receipts.size() * packet_layout->columns);
                     remainders.resize(fields.cells.size());
                     if (fields.native_pressure_receipts)
                         pressure.resize(mesh.num_owned_faces());
@@ -859,8 +879,10 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
         collective_detail::collective_local_validation(mesh, "EQMOM kinetic directional packets",
             [&]
             {
+                // Under directed rounding, adding zero can change the sign of a stored zero.
+                skip_zero_packets = skip_zero_packets && std::fegetround() == FE_TONEAREST;
                 stage_packets(mesh, carrier, geometry, *fields.schema, *layout, *packet_layout, trace, speeds,
-                    packet_exchange->write(), capacity, h, receipts, escaped);
+                    packet_exchange->write(), capacity, h, receipts, occupied_receipts, skip_zero_packets, escaped);
                 if (fields.native_pressure_receipts)
                     integrate_pressure(mesh, carrier, planar, geometry, trace, speeds, capacity, h, pressure);
             });
@@ -893,7 +915,8 @@ EqmomTransportResult transport_eqmom_kinetic(const Mesh& mesh, const Face& carri
                 stage_budget.capture(result.state);
                 predecessor_budget = &stage_budget;
             }
-            publish_receipts(result, *layout, *packet_layout, receipts, escape_faces, escaped);
+            publish_receipts(
+                result, *layout, *packet_layout, receipts, occupied_receipts, skip_zero_packets, escape_faces, escaped);
             for (size_t f = 0; f < pressure.size(); ++f)
             {
                 result.owned_faces[f].integrated_theta = pressure[f][0].value();
