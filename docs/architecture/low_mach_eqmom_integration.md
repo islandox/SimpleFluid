@@ -115,6 +115,12 @@ Beta reduction. Stage and interval checks each use their own escape and
 projection receipts. An empty interval still checks the returned work
 volume against the accepted origin. The rows are local to this advance.
 
+Each linear SSPRK2 substep retains its starting stock and the represented
+endpoints of both Euler updates. Each update checks its own extensive
+budget before the midpoint combines the starting and second Euler rows.
+A change of rounding mode invalidates rows before reuse. The interval
+check still uses the accepted work origin and half-weighted receipts.
+
 ### Conditioning the linear donor remainder
 
 In each realizability-only SSPRK2 stage, a steep outgoing trace can

@@ -1303,6 +1303,56 @@ TEST(LowMachEqmomTransportTest, TvdMcReturnsTheWholeUnrepresentableFacePacket)
         }
 }
 
+TEST(LowMachEqmomTransportTest, SubcycledLinearTransportStartsEachPairFromItsPublishedMidpoint)
+{
+    Problem problem(cartesian({0., 1., 2.}), {beta(0., 1.), tail(1.)});
+    check_ownership(*problem.mesh, 2, 2);
+    problem.fields.native_pressure_receipts = true;
+    const auto donor = [](const Vector& center) { return center.x < 1.; };
+    auto moments = problem.blank();
+    problem.atom(moments, 0, .5, .5);
+    problem.atom(moments, 1, .125, 0.);
+    for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+        problem.set(c, donor(problem.mesh->cell_centroid(static_cast<LO>(c))) ? moments : problem.blank());
+    for (const LO face : problem.carrier.owned_face_ids())
+        problem.flux_between(face, .5, donor);
+    const auto initial = problem.fields;
+    for (const auto limiter : {EqmomLinearLimiter::RealizabilityOnly, EqmomLinearLimiter::TvdMc})
+    {
+        problem.fields = initial;
+        EqmomLinearOptions options;
+        options.limiter = limiter;
+        const auto combined = problem.advance(Method::Linear, 2., {}, options);
+        check_conservation(problem, combined);
+        EXPECT_EQ(combined.substep_durations_s, (std::vector<double>{1., 1.}));
+        const auto first = problem.advance(Method::Linear, 1., {}, options);
+        problem.fields = first.state;
+        const auto second = problem.advance(Method::Linear, 1., {}, options);
+        for (std::size_t c = 0; c < combined.state.cells.size(); ++c)
+        {
+            const auto& cell = combined.state.cells[c];
+            const auto& expected = second.state.cells[c];
+            EXPECT_EQ(expand_eqmom_cell(combined.state, cell), expand_eqmom_cell(second.state, expected));
+            EXPECT_EQ(cell.advected_material_volume_m3, expected.advected_material_volume_m3);
+            EXPECT_EQ(cell.temperature_seed_K, expected.temperature_seed_K);
+            EXPECT_EQ(cell.shape, expected.shape);
+        }
+        for (std::size_t f = 0; f < combined.owned_faces.size(); ++f)
+        {
+            const auto& face = combined.owned_faces[f];
+            const auto& a = first.owned_faces[f];
+            const auto& b = second.owned_faces[f];
+            const double theta = a.integrated_theta + b.integrated_theta;
+            EXPECT_NEAR(face.integrated_theta, theta, 16 * epsilon * std::abs(theta));
+            for (auto packet : {&EqmomFaceReceipt::forward, &EqmomFaceReceipt::backward})
+            {
+                const double mass = (a.*packet).mass_kg + (b.*packet).mass_kg;
+                EXPECT_NEAR((face.*packet).mass_kg, mass, 16 * epsilon * std::abs(mass));
+            }
+        }
+    }
+}
+
 TEST(LowMachEqmomTransportTest, LinearVacuumDonorsKeepCanonicalReceiptsAndCfl)
 {
     Problem problem(cartesian({0., 1., 2.}), {beta(0., 1.), tail(1.)});
