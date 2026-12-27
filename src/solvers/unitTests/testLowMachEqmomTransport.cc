@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <array>
+#include <cfenv>
 #include <cmath>
 #include <cstdlib>
 #include <iomanip>
@@ -859,6 +860,59 @@ TEST(LowMachEqmomTransportTest, BudgetWidthsAgreeBeforeTheCollectiveSum)
     sum_eqmom_budget(*comm, local, global);
     EXPECT_EQ(global[0], ranks);
     EXPECT_EQ(global[1], .5 * ranks * (ranks - 1));
+}
+
+TEST(LowMachEqmomTransportTest, ImplicitHistoryFollowsTheRoundingModeAfterCaloricRecovery)
+{
+    std::fenv_t saved;
+    ASSERT_EQ(std::fegetenv(&saved), 0);
+    struct RestoreEnvironment
+    {
+        const std::fenv_t& saved;
+        ~RestoreEnvironment() { std::fesetenv(&saved); }
+    } restore{saved};
+    ASSERT_EQ(std::fesetround(FE_TONEAREST), 0);
+    Problem problem(cartesian({0., 1., 2., 3., 4.}), {beta(0., 3.)});
+    auto initial = problem.blank();
+    // Density 1 - x on [0, 1] has half a bubble and half a kg. Its
+    // omitted first moment is 1/6, which depends on the rounding mode.
+    for (std::size_t k = 0; k < initial.moments.size(); ++k)
+        initial.moments[k] = 1. / ((k + 1) * (k + 2));
+    for (std::size_t c = 0; c < problem.fields.cells.size(); ++c)
+        problem.set(c, initial);
+    for (const auto face : problem.carrier.owned_face_ids())
+        problem.flux_between(face, .25, [](const Vector& p) { return p.x < 2.; });
+    const auto original = problem.fields.gas;
+    const std::shared_ptr<const SpeciesCatalog> catalog(original, &original->catalog());
+    problem.fields.gas = make_ideal_gas_mixture(catalog, {{2., reference_temperature, reference_energy}},
+        original->bounds(), EnergyConvention::IncludesFormationEnergy, 1.,
+        [](double, double, std::span<const double>)
+        {
+            EXPECT_EQ(std::fesetround(FE_UPWARD), 0);
+            return std::pair{0., 0.};
+        });
+    const auto& fields = problem.fields;
+    std::vector<double> nearest;
+    if (!fields.cells.empty())
+        nearest = expand_eqmom_cell(fields, fields.cells.front());
+    const auto changed = problem.advance(Method::Implicit, .5);
+    if (!fields.cells.empty())
+    {
+        EXPECT_EQ(std::fegetround(), FE_UPWARD);
+        EXPECT_NE(nearest, expand_eqmom_cell(fields, fields.cells.front()));
+    }
+    ASSERT_EQ(std::fesetround(FE_UPWARD), 0);
+    const auto fresh = problem.advance(Method::Implicit, .5);
+    EXPECT_EQ(changed.sweeps, fresh.sweeps);
+    EXPECT_EQ(changed.maximum_balance_residual, fresh.maximum_balance_residual);
+    EXPECT_EQ(changed.maximum_stored_matrix_residual, fresh.maximum_stored_matrix_residual);
+    for (std::size_t i = 0; i < fresh.state.cells.size(); ++i)
+        EXPECT_EQ(expand_eqmom_cell(fields, changed.state.cells[i]), expand_eqmom_cell(fields, fresh.state.cells[i]));
+    for (std::size_t i = 0; i < fresh.owned_faces.size(); ++i)
+    {
+        EXPECT_EQ(changed.owned_faces[i].forward.channels, fresh.owned_faces[i].forward.channels);
+        EXPECT_EQ(changed.owned_faces[i].backward.channels, fresh.owned_faces[i].backward.channels);
+    }
 }
 
 TEST(LowMachEqmomTransportTest, EmptyOwnersParticipateAndWorkspaceChecksTheCanonicalSchema)

@@ -717,17 +717,13 @@ void EqmomBudgetSnapshot::capture(
     d_schema_fingerprint = fields.schema->fingerprint();
 }
 
-namespace
-{
-template<class Prepare>
-void check_eqmom_budget_impl(const Mesh& mesh, const EqmomBudgetSnapshot& first, const EqmomBudgetSnapshot& last,
-    std::span<const std::vector<double>> escaped, std::span<const Sum> reduction_changes, const Prepare& prepare)
+void check_eqmom_budget(const Mesh& mesh, const EqmomBudgetSnapshot& first, const EqmomBudgetSnapshot& last,
+    std::span<const std::vector<double>> escaped, std::span<const Sum> reduction_changes)
 {
     std::vector<double> local_max, scale, operands, combined;
     collective_detail::collective_local_validation(mesh, "EQMOM physical budget setup",
         [&]
         {
-            prepare();
             const auto width = first.width();
             require(width > 0 && width == last.width() && first.schema_fingerprint() == last.schema_fingerprint() &&
                         first.num_cells() == mesh.num_owned_cells() && first.num_cells() == last.num_cells(),
@@ -795,35 +791,6 @@ void check_eqmom_budget_impl(const Mesh& mesh, const EqmomBudgetSnapshot& first,
         require(std::isfinite(combined[k]) && std::isfinite(combined[k + width]) &&
                     std::abs(combined[k]) <= tolerance * combined[k + width],
             "EQMOM transport failed an extensive species, segment moment, energy or work-volume budget.");
-}
-} // namespace
-
-void check_eqmom_budget(const Mesh& mesh, const EqmomBudgetSnapshot& before, const EqmomBudgetSnapshot& after,
-    std::span<const std::vector<double>> escaped, std::span<const Sum> reduction_changes)
-{
-    check_eqmom_budget_impl(mesh, before, after, escaped, reduction_changes, [] {});
-}
-
-void check_eqmom_closed_budget(const Mesh& mesh, const EqmomTransportFieldState& before,
-    const EqmomTransportFieldState& after, std::span<const double> accepted_material_volumes)
-{
-    check_eqmom_budget(mesh, before, after, accepted_material_volumes, {});
-}
-
-void check_eqmom_budget(const Mesh& mesh, const EqmomTransportFieldState& before, const EqmomTransportFieldState& after,
-    std::span<const double> accepted_material_volumes, std::span<const std::vector<double>> escaped,
-    std::span<const Sum> reduction_changes)
-{
-    EqmomBudgetSnapshot first, last;
-    check_eqmom_budget_impl(mesh, first, last, escaped, reduction_changes,
-        [&]
-        {
-            require(before.schema && after.schema && before.schema->fingerprint() == after.schema->fingerprint() &&
-                        before.cells.size() == mesh.num_owned_cells() && before.cells.size() == after.cells.size(),
-                "Invalid EQMOM budget cell or schema layout.");
-            first.capture(before, accepted_material_volumes);
-            last.capture(after);
-        });
 }
 
 double select_eqmom_substep(double remaining, double limit)

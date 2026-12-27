@@ -8,6 +8,7 @@
 #include "utils/Require.hh"
 
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <limits>
 #include <numeric>
@@ -194,9 +195,18 @@ SIMPLEFLUID_SOLVERS_LOCAL void verify_column_map(const Mesh& mesh, const Matrix&
             "EQMOM implicit stored matrix changed native column order.");
 }
 
+struct SIMPLEFLUID_SOLVERS_LOCAL InitialStock
+{
+    EqmomBudgetSnapshot budget;
+    int rounding = std::fegetround();
+
+    [[nodiscard]] bool reusable() const noexcept { return rounding >= 0 && rounding == std::fegetround(); }
+};
+
 struct SIMPLEFLUID_SOLVERS_LOCAL SolveBuffers
 {
-    Rows old, concentration, next;
+    std::vector<std::span<const double>> old;
+    Rows concentration, next;
     std::vector<Row> rows;
     std::vector<double> channel_scale;
 };
@@ -310,11 +320,11 @@ SIMPLEFLUID_SOLVERS_LOCAL std::array<double, 3> evaluate_sweep(const Mesh& mesh,
     return {global[0], global[1], error};
 }
 
-SIMPLEFLUID_SOLVERS_LOCAL void finish_implicit(const Mesh& mesh, const Face& carrier,
+SIMPLEFLUID_SOLVERS_LOCAL EqmomBudgetSnapshot finish_implicit(const Mesh& mesh, const Face& carrier,
     const EqmomTransportFieldState& fields, const SolveBuffers& buffers, const EqmomExpandedLayout& layout,
     std::span<const double> rates, double duration, bool with_drift,
     const transport_consistency_detail::BatchedWorkspace& workspace, std::span<const double> accepted_material_volumes,
-    EqmomTransportResult& result, const EqmomBetaReductionPolicy* beta_reduction)
+    EqmomTransportResult& result, const EqmomBetaReductionPolicy* beta_reduction, InitialStock& initial)
 {
     constexpr std::size_t donor_columns = 8; // Volume and sample kg densities, carrier velocity and slip.
     std::optional<MultiVector> donor_owned, donor_overlap, volume_owned, volume_overlap;
@@ -404,6 +414,7 @@ SIMPLEFLUID_SOLVERS_LOCAL void finish_implicit(const Mesh& mesh, const Face& car
             }
         });
     volume_overlap->doImport(*volume_owned, *workspace.face_import, Tpetra::REPLACE);
+    EqmomBudgetSnapshot endpoint;
     collective_detail::collective_local_validation(mesh, "EQMOM implicit advected work volume",
         [&]
         {
@@ -420,7 +431,12 @@ SIMPLEFLUID_SOLVERS_LOCAL void finish_implicit(const Mesh& mesh, const Face& car
                     "EQMOM implicit independent work volume is negative or unrepresentable.");
                 result.state.cells[i].advected_material_volume_m3 = remaining.value();
             }
+            // The sweeps are complete. Recovery callbacks may have changed the rounding mode.
+            if (!initial.reusable())
+                initial.budget.capture(fields, accepted_material_volumes);
+            endpoint.capture(result.state);
         });
+    return endpoint;
 }
 } // namespace
 
@@ -428,7 +444,10 @@ EqmomTransportResult transport_eqmom_implicit(const Mesh& mesh, const Face& carr
     const EqmomTransportFieldState& fields, double duration_s, const EqmomImplicitOptions& options,
     EqmomImplicitWorkspace* reuse, const EqmomPlanarContext* planar)
 {
-    validate_eqmom_transport(mesh, carrier, fields, duration_s, planar);
+    InitialStock initial;
+    validate_eqmom_transport(mesh, carrier, fields, duration_s, planar, false, &initial.budget);
+    if (!initial.reusable())
+        initial.rounding = -1;
     collective_detail::collective_local_validation(mesh, "EQMOM implicit options",
         [&]
         {
@@ -465,6 +484,7 @@ EqmomTransportResult transport_eqmom_implicit(const Mesh& mesh, const Face& carr
     const auto rates = face_rates(mesh, carrier, fields, options, workspace, planar);
 
     SolveBuffers solve;
+    Rows expanded_history;
     EqmomTransportResult result;
     std::vector<double> local_scale;
     collective_detail::collective_local_validation(mesh, "EQMOM implicit row and history setup",
@@ -474,19 +494,24 @@ EqmomTransportResult transport_eqmom_implicit(const Mesh& mesh, const Face& carr
             solve.rows = assemble_rows(mesh, rates, duration_s, planar);
             local_scale.assign(width, 0.);
             solve.channel_scale.resize(width);
+            solve.old.reserve(fields.cells.size());
             for (std::size_t c = 0; c < fields.cells.size(); ++c)
             {
                 (void) recover_eqmom_cell(fields, fields.cells[c]);
-                solve.old.push_back(expand_eqmom_cell(fields, fields.cells[c]));
-                auto values = solve.old.back();
+                // Keep the expansion under the mode left by this cell's caloric callbacks.
+                auto old = initial.budget.cell(c).first(width);
+                if (!initial.reusable())
+                    old = expanded_history.emplace_back(expand_eqmom_cell(fields, fields.cells[c]));
+                solve.old.push_back(old);
+                std::vector<double> values(old.begin(), old.end());
                 for (std::size_t k = 0; k < width; ++k)
                 {
                     double& v = values[k];
                     local_scale[k] = std::max(local_scale[k], std::abs(v));
-                    const double initial = v / solve.rows[c].old_volume;
-                    require(std::isfinite(initial) && (std::abs(initial) > 0 || !(std::abs(v) > 0)),
+                    const double concentration = v / solve.rows[c].old_volume;
+                    require(std::isfinite(concentration) && (std::abs(concentration) > 0 || !(std::abs(v) > 0)),
                         "EQMOM implicit history concentration is unrepresentable.");
-                    v = initial;
+                    v = concentration;
                 }
                 solve.concentration.push_back(std::move(values));
             }
@@ -515,12 +540,9 @@ EqmomTransportResult transport_eqmom_implicit(const Mesh& mesh, const Face& carr
     }
 
     const auto accepted_volume = planar ? planar->accepted_material_volumes : std::span<const double>{};
-    finish_implicit(mesh, carrier, fields, solve, *layout, rates, duration_s, options.use_supplied_drift, workspace,
-        accepted_volume, result, options.beta_reduction);
-    if (options.beta_reduction)
-        check_eqmom_budget(mesh, fields, result.state, accepted_volume, {}, result.local_reduction_changes);
-    else
-        check_eqmom_closed_budget(mesh, fields, result.state, accepted_volume);
+    const auto endpoint = finish_implicit(mesh, carrier, fields, solve, *layout, rates, duration_s,
+        options.use_supplied_drift, workspace, accepted_volume, result, options.beta_reduction, initial);
+    check_eqmom_budget(mesh, initial.budget, endpoint, {}, result.local_reduction_changes);
     result.substep_durations_s.push_back(duration_s);
     return result;
 }

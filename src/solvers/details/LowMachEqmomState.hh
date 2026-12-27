@@ -184,16 +184,11 @@ SIMPLEFLUID_SOLVERS_LOCAL void validate_eqmom_transport(const Mesh& mesh, const 
     const EqmomPlanarContext* planar, const Mesh::Vec3& area, const Vector& owner, const Vector& neighbor,
     double owner_distance, double neighbor_distance);
 
-SIMPLEFLUID_SOLVERS_LOCAL void check_eqmom_budget(const Mesh& mesh, const EqmomBudgetSnapshot& before,
-    const EqmomBudgetSnapshot& after, std::span<const std::vector<double>> escaped,
-    std::span<const detail::CompensatedSum<double>> reduction_changes);
-SIMPLEFLUID_SOLVERS_LOCAL void check_eqmom_closed_budget(const Mesh& mesh, const EqmomTransportFieldState& before,
-    const EqmomTransportFieldState& after, std::span<const double> accepted_material_volumes = {});
 /** Escaped packets contain expanded channels followed by the transported material volume.
  * Signed reduction changes account for certified shape changes in the expanded channels.
  */
-SIMPLEFLUID_SOLVERS_LOCAL void check_eqmom_budget(const Mesh& mesh, const EqmomTransportFieldState& before,
-    const EqmomTransportFieldState& after, std::span<const double> accepted_material_volumes,
-    std::span<const std::vector<double>> escaped, std::span<const detail::CompensatedSum<double>> reduction_changes = {});
+SIMPLEFLUID_SOLVERS_LOCAL void check_eqmom_budget(const Mesh& mesh, const EqmomBudgetSnapshot& before,
+    const EqmomBudgetSnapshot& after, std::span<const std::vector<double>> escaped,
+    std::span<const detail::CompensatedSum<double>> reduction_changes);
 [[nodiscard]] SIMPLEFLUID_SOLVERS_LOCAL double select_eqmom_substep(double remaining, double limit);
 } // namespace SimpleFluid::Reacting::eqmom_transport_detail
