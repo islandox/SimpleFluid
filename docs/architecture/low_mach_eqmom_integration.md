@@ -188,6 +188,13 @@ to recover the original routed geometry for momentum diagnostics. Use the therma
 energy. The physical inventory and convergence checks use the original
 ordered exchanges before compaction. No replay storage enters restart.
 
+Within a streamed collision stage, the donor mass and the frozen
+thermodynamic anchor determine gas admission. A bounded table can reuse
+a successful check at the identical mass and rounding mode. Each event
+still checks its count, segments, mass balance and all product states.
+No entry survives a stage or pressure probe. Public replay retains the
+individual donor and product diagnostics.
+
 Large grouped film windows need writable temporary storage on the
 executing rank. Set `TMPDIR` to a disk-backed directory with space for
 the active windows when memory is limited. A memory-backed temporary

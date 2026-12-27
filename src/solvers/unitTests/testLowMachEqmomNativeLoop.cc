@@ -1529,6 +1529,36 @@ void check_combined_source_replay(const Problem& p, const Coupler::Trial& trial,
     }
 }
 
+TEST_F(LowMachEqmomNativeLoop, CompactCollisionStillChecksMergedGasAndRollsBack)
+{
+    auto p = combined_capillary_problem(grid({0., 1., 2.}));
+    p.initialize();
+    const auto saved = p.flow->state();
+    // Two identical half-kilogram donors produce a one-kilogram bubble. Its
+    // Laplace pressure differs from the donor pressure at the initial anchor.
+    constexpr double product_mass = 1.;
+    const double product_pressure = product_mass * initial_temperature /
+                                    sphere_volume(product_mass, initial_temperature, initial_pressure, tension);
+    bool seen_product = false;
+    const auto law = p.gas_enthalpy;
+    p.gas_enthalpy = std::make_shared<const PartialMolarEnthalpyLaw>(PartialMolarEnthalpyLaw{law->metadata, law->bounds,
+        [law, product_pressure, &seen_product](double temperature, double pressure, std::span<const double> fractions)
+        {
+            auto point = law->evaluate(temperature, pressure, fractions);
+            if (std::abs(pressure - product_pressure) <= 1e-10 * product_pressure)
+            {
+                seen_product = true;
+                point.value[1] += 1.; // Break the intrinsic enthalpy identity only for the product.
+            }
+            return point;
+        }});
+    Coupler coupling(p.flow, p.reacting(combined_capillary_events));
+    EXPECT_THROW((void) coupling.preview(dt), std::exception);
+    EXPECT_GT(sum(*p.mesh, int(seen_product)), 0);
+    check_state_equal(p.flow->state(), saved);
+    EXPECT_EQ(p.flow->state().revision, saved.revision);
+}
+
 TEST_F(LowMachEqmomNativeLoop, FilmCoalescenceAndBreakupReplayInAcceptedOrder)
 {
     for (const bool adaptive : {false, true})

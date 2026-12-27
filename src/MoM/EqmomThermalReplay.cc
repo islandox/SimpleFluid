@@ -12,9 +12,12 @@
 #include "utils/Require.hh"
 
 #include <algorithm>
+#include <array>
 #include <cerrno>
+#include <cfenv>
 #include <cmath>
 #include <filesystem>
+#include <functional>
 #include <limits>
 #include <map>
 #include <stdexcept>
@@ -511,7 +514,7 @@ struct Anchor
     std::span<const double> gas_fractions;
     double pressure;
 
-    EqmomGasReplayPoint gas_point(double mass, double count) const
+    EqmomGasReplayPoint gas_point(double mass, double count, bool keep_tangents = true) const
     {
         EqmomGasReplayPoint result;
         const auto temperature = cell.temperature_K;
@@ -528,13 +531,36 @@ struct Anchor
             const double tangent = std::fma(
                 partials.temperature[i], temperature_prime, partials.pressure[i] * result.internal_pressure_tangent);
             require(std::isfinite(tangent), "EQMOM intrinsic enthalpy tangent is unrepresentable.");
-            result.enthalpy_pressure_tangent.push_back(tangent);
+            if (keep_tangents)
+                result.enthalpy_pressure_tangent.push_back(tangent);
         }
         result.molar_enthalpy = std::move(partials.value);
         result.enthalpy_temperature = std::move(partials.temperature);
         result.enthalpy_pressure = std::move(partials.pressure);
         return result;
     }
+};
+
+// Each compact collision stage has one immutable thermodynamic anchor. Count is
+// checked for every event but does not enter the per-bubble gas or enthalpy solves.
+class CollisionDonorChecks
+{
+public:
+    void admit(const Anchor& anchor, double mass, double count)
+    {
+        auto& checked = d_masses[std::hash<double>{}(mass) % d_masses.size()];
+        const bool reusable = d_rounding >= 0 && d_rounding == std::fegetround();
+        if (reusable && checked == mass)
+            return;
+        (void) anchor.gas_point(mass, count, false);
+        if (reusable && d_rounding == std::fegetround())
+            checked = mass;
+    }
+
+private:
+    // Valid donors have positive finite mass. Slot collisions only cause another solve.
+    std::array<double, 256> d_masses{};
+    const int d_rounding = std::fegetround();
 };
 
 struct StageMaterial
@@ -754,7 +780,7 @@ double validate_allocation(
 void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor,
     const EqmomFrozenAllocationReceipt& allocation, std::size_t substep, std::size_t ordinal, StageMaterial& changes,
     ExternalEnergy& external, EqmomThermalReplayEvaluation& result, const EqmomDissolvedFilmReceipt* dissolved_film,
-    std::optional<std::size_t> grouped_film_species, bool diagnostics)
+    std::optional<std::size_t> grouped_film_species, bool diagnostics, CollisionDonorChecks* collision_donors = nullptr)
 {
     const auto& config = anchor.config;
     const double mass_change = validate_allocation(schema, allocation, changes);
@@ -762,6 +788,11 @@ void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor
     for (const double mass : {allocation.donor_mass_kg, allocation.second_donor_mass_kg})
         if (mass > 0)
         {
+            if (collision_donors && !diagnostics && !allocation.counterpart)
+            {
+                collision_donors->admit(anchor, mass, allocation.count);
+                continue;
+            }
             auto point = anchor.gas_point(mass, allocation.count);
             if (diagnostics || allocation.counterpart)
                 receipt.donors.push_back(std::move(point));
@@ -769,7 +800,7 @@ void replay_allocation(const EqmomPopulationSchema& schema, const Anchor& anchor
     for (const double mass : {allocation.product_mass_kg, allocation.second_product_mass_kg})
         if (mass > 0)
         {
-            auto point = anchor.gas_point(mass, allocation.count);
+            auto point = anchor.gas_point(mass, allocation.count, diagnostics);
             if (diagnostics)
                 receipt.products.push_back(std::move(point));
             if (!schema.owning_segment(mass) || (allocation.kind == EqmomAllocationKind::Film &&
@@ -1466,9 +1497,11 @@ EqmomThermalReplayEvaluation eqmom_thermal_detail::evaluate_eqmom_thermal_replay
         if (stream_collisions)
         {
             require(number > 0, "An empty EQMOM predecessor has no original material allocation.");
+            CollisionDonorChecks donors;
             tape->visit(
                 schema, record, [&](const auto& a)
-                { replay_allocation(schema, anchor, a, j, 0, changes, external, result, nullptr, {}, false); }, true);
+                { replay_allocation(schema, anchor, a, j, 0, changes, external, result, nullptr, {}, false, &donors); },
+                true);
         }
         if (!tape || controls.retain_diagnostics)
             validate_mapped_allocations(schema, physical);
