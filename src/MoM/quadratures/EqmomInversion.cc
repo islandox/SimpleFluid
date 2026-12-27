@@ -1,6 +1,7 @@
 #include "MoM/quadratures/EqmomMoments.hh"
 
 #include "MoM/quadratures/details/EqmomCenteredInversion.hh"
+#include "MoM/quadratures/details/EqmomCoordinateArithmetic.hh"
 #include "MoM/quadratures/details/EqmomCubicBeta1.hh"
 #include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
 #include "utils/CompensatedSum.hh"
@@ -14,6 +15,8 @@ namespace SimpleFluid::Reacting
 {
 namespace
 {
+using eqmom_coordinate_detail::dyadic_fraction;
+using eqmom_coordinate_detail::dyadic_scale;
 using eqmom_coordinate_detail::EqmomSegmentCoordinate;
 using enum EqmomInversionStatus;
 using Block = std::array<double, 5>;
@@ -49,8 +52,8 @@ double difference_of_products(double a, double b, double c, double d)
 double scaled_ratio(double numerator, double denominator, int shift)
 {
     int n_exp, d_exp;
-    const double n = std::frexp(numerator, &n_exp), d = std::frexp(denominator, &d_exp);
-    return std::scalbn(n / d, n_exp - d_exp - shift);
+    const double n = dyadic_fraction(numerator, &n_exp), d = dyadic_fraction(denominator, &d_exp);
+    return dyadic_scale(n / d, n_exp - d_exp - shift);
 }
 
 Coordinates coordinates(std::span<const double> input)
@@ -112,11 +115,11 @@ EqmomSegmentInversion certify(const EqmomPopulationSchema& schema, std::size_t r
     for (std::size_t i = 0; i < fit.size; ++i)
     {
         const double scaled_width = blended && i >= 2 ? fit.three_width : fit.width;
-        const double width = std::scalbn(scaled_width, c.exponent);
+        const double width = dyadic_scale(scaled_width, c.exponent);
         if (!(width >= 0) || !std::isfinite(width) || (scaled_width > 0 && !(width > 0)))
             return rejected(IllConditioned);
         const double weight = c.count * fit.fractions[i];
-        const double local = std::scalbn(fit.means[i], c.exponent);
+        const double local = dyadic_scale(fit.means[i], c.exponent);
         if (!(weight > 0) || !std::isfinite(weight) || (fit.means[i] > 0 && !(local > 0)))
             return rejected(IllConditioned);
         const double abscissa = mapping.local_to_physical_mass_kg(local);
@@ -131,7 +134,7 @@ EqmomSegmentInversion certify(const EqmomPopulationSchema& schema, std::size_t r
         double contribution = fraction;
         double conditional = 1;
         Block conditional_moments{};
-        const double z = std::scalbn(local, -c.exponent), s = std::scalbn(width, -c.exponent);
+        const double z = dyadic_scale(local, -c.exponent), s = dyadic_scale(width, -c.exponent);
         for (std::size_t k = 0; k < orders; ++k)
         {
             sums[k] += contribution;
@@ -150,7 +153,7 @@ EqmomSegmentInversion certify(const EqmomPopulationSchema& schema, std::size_t r
         result.components[i] = {weight, local, mean_kg, width};
         detail::binary64::append_scaled_product(physical_mass, fraction, mean_kg, -mass_units);
     }
-    const double kg = std::scalbn(expected_mass, -mass_units);
+    const double kg = dyadic_scale(expected_mass, -mass_units);
     if (!(std::isfinite(kg) && kg > 0) || !std::isfinite(physical_mass.value()))
         return rejected(ReconstructionFailure);
     result.relative_mass_error = std::abs(physical_mass.value() - kg) / kg;
@@ -261,7 +264,7 @@ template<EqmomKernelKind Kernel>
 EqmomSegmentInversion certify_atomic(const EqmomPopulationSchema& schema, std::size_t r, const Coordinates& c)
 {
     const auto& m = c.normalized;
-    const double scale = std::scalbn(1.0, c.exponent);
+    const double scale = dyadic_scale(1.0, c.exponent);
     if constexpr (Kernel == EqmomKernelKind::Beta)
     {
         // A two-atom measure with a node at y=1 has a singular (1-y)
@@ -495,7 +498,7 @@ WidthErrors closure_coefficient_errors(const Coordinates& c, double nominal_widt
     for (std::size_t k = 0; k < m.size(); ++k)
         m[k] = {c.normalized[k], c.uncertainty[k]};
     const auto v0 = m[2] + Enclosure{-1} * (m[1] * m[1]);
-    const double scale = std::scalbn(1., c.exponent);
+    const double scale = dyadic_scale(1., c.exponent);
     Enclosure denominator = m[1];
     if constexpr (Kernel == EqmomKernelKind::Beta)
     {
@@ -598,7 +601,7 @@ RootSupport support_over_width(const Coordinates& c, const std::array<Polynomial
     const auto lower = positive_localizer(m1, m2, m3);
     if constexpr (Kernel == EqmomKernelKind::Beta)
     {
-        const Enclosure scale{-std::scalbn(1., c.exponent)};
+        const Enclosure scale{-dyadic_scale(1., c.exponent)};
         const auto upper = positive_localizer(Enclosure{1} + scale * m1, m1 + scale * m2, m2 + scale * m3);
         if (lower == RootSupport::Excluded || upper == RootSupport::Excluded)
             return RootSupport::Excluded;
@@ -692,7 +695,7 @@ EqmomSegmentInversion invert_two(const EqmomPopulationSchema& schema, std::size_
     if (!std::isfinite(width_limit) || !(width_limit > 0))
         return rejected(IllConditioned);
 
-    const double local_limit = Kernel == EqmomKernelKind::Beta ? std::scalbn(width_limit, c.exponent) : 0;
+    const double local_limit = Kernel == EqmomKernelKind::Beta ? dyadic_scale(width_limit, c.exponent) : 0;
     const auto b = deconvolution(m, width_limit, local_limit);
     const double variance_at_zero = variance(m);
     const Polynomial v{variance_at_zero, -variance_at_zero};
@@ -810,12 +813,12 @@ EqmomSegmentInversion eqmom_inversion_detail::certify_centered(const EqmomPopula
         return rejected(InvalidInput);
     const auto c = coordinates(input);
     Fit scaled{
-        {}, fit.fractions, fit.size, std::scalbn(fit.width, -c.exponent), std::scalbn(fit.three_width, -c.exponent)};
+        {}, fit.fractions, fit.size, dyadic_scale(fit.width, -c.exponent), dyadic_scale(fit.three_width, -c.exponent)};
     if ((fit.width > 0 && !(scaled.width > 0)) || (fit.three_width > 0 && !(scaled.three_width > 0)))
         return rejected(IllConditioned);
     for (std::size_t i = 0; i < fit.size; ++i)
     {
-        scaled.means[i] = std::scalbn(fit.means[i], -c.exponent);
+        scaled.means[i] = dyadic_scale(fit.means[i], -c.exponent);
         if (fit.means[i] != 0 && scaled.means[i] == 0)
             return rejected(IllConditioned);
     }

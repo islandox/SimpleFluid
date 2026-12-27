@@ -2,6 +2,7 @@
 
 #include "MoM/EqmomPopulationSchema.hh"
 #include "MoM/quadratures/details/EqmomCenteredInversion.hh"
+#include "MoM/quadratures/details/EqmomCoordinateArithmetic.hh"
 #include "MoM/quadratures/details/EqmomGaussianRule.hh"
 #include "MoM/quadratures/details/EqmomSegmentCoordinate.hh"
 #include "utils/CompensatedSum.hh"
@@ -21,6 +22,8 @@ namespace
 constexpr double epsilon = std::numeric_limits<double>::epsilon();
 constexpr double moment_tolerance = 4096 * epsilon;
 
+using eqmom_coordinate_detail::dyadic_fraction;
+using eqmom_coordinate_detail::dyadic_scale;
 using eqmom_coordinate_detail::EqmomSegmentCoordinate;
 using eqmom_quadrature_detail::first_eigenvector_components;
 using eqmom_quadrature_detail::gaussian_weight;
@@ -88,13 +91,13 @@ void verify_segment(EqmomQuadratureRule& rule, std::size_t segment, std::span<co
         // binary64 range cannot lose a representable weighted contribution.
         int weight_exponent = 0;
         int coordinate_exponent = 0;
-        double mantissa = std::frexp(point.weight, &weight_exponent);
-        const double coordinate = std::frexp(point.local_coordinate, &coordinate_exponent);
+        double mantissa = dyadic_fraction(point.weight, &weight_exponent);
+        const double coordinate = dyadic_fraction(point.local_coordinate, &coordinate_exponent);
         for (auto& sum : std::span{sums}.first(moments.size()))
         {
-            sum += std::scalbn(mantissa, weight_exponent);
+            sum += dyadic_scale(mantissa, weight_exponent);
             int product_exponent = 0;
-            mantissa = std::frexp(mantissa * coordinate, &product_exponent);
+            mantissa = dyadic_fraction(mantissa * coordinate, &product_exponent);
             weight_exponent += coordinate_exponent + product_exponent;
         }
     }
@@ -224,7 +227,7 @@ EqmomQuadratureRule build_eqmom_quadrature(
                 auto first = std::span{amplitudes}.first(spec.quadrature_order);
                 const double scale = gaussian_rule(spec, component, diagonal, first);
                 int weight_exponent = 0;
-                const double weight_mantissa = std::frexp(component.weight, &weight_exponent);
+                const double weight_mantissa = dyadic_fraction(component.weight, &weight_exponent);
                 for (std::size_t i = 0; i < first.size(); ++i)
                 {
                     if (!std::isfinite(first[i]))
