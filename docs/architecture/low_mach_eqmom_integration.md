@@ -206,6 +206,14 @@ still checks its count, segments, mass balance and all product states.
 No entry survives a stage or pressure probe. Public replay retains the
 individual donor and product diagnostics.
 
+Within one replay anchor the built-in ideal gas without a supplied
+transport law can share EOS points at identical pressures in the root
+search. The temperature and gas composition stay fixed. Reuse requires
+round-to-nearest after the tension law runs. Each mass still determines
+its own radius, stability margin, pressure residual and derivatives.
+A resolved node owns its full thermodynamic point, including fugacities.
+Supplied EOS and transport laws retain the original evaluation order.
+
 During native material replay, consecutive withdrawals from the same
 ordinary phase can share its partial molar enthalpies and pressure
 tangents at one equilibrium anchor and known rounding mode. Each packet

@@ -1,9 +1,11 @@
 #include "MoM/QbmmCapillaryThermodynamics.hh"
 
 #include "MoM/QbmmPopulationSchema.hh"
+#include "MoM/details/QbmmCapillaryGasSamples.hh"
 #include "utils/CompensatedSum.hh"
 
 #include <algorithm>
+#include <cfenv>
 #include <cmath>
 #include <limits>
 #include <numbers>
@@ -17,6 +19,7 @@ namespace SimpleFluid::Reacting
 namespace
 {
 using Sum = detail::CompensatedSum<double>;
+using qbmm_capillary_detail::CapillaryPressurePoints;
 
 constexpr double epsilon = std::numeric_limits<double>::epsilon();
 constexpr double minimum_stability_margin = 1e-12;
@@ -104,11 +107,13 @@ struct PressureSample
 {
     double pressure, volume, radius, laplace, density_pressure_ratio, margin, residual;
     MixtureThermodynamicPoint point;
+    const CapillaryPressurePoints::Entry* cached;
 };
 
-PressureSample make_pressure_sample(
-    MixtureThermodynamicPoint point, double mass, double q, double carrier_pressure, double sigma)
+PressureSample make_pressure_sample(MixtureThermodynamicPoint owned, double mass, double q, double carrier_pressure,
+    double sigma, const CapillaryPressurePoints::Entry* cached = nullptr)
 {
+    const auto& point = cached ? cached->point : owned;
     const double volume = mass / point.density;
     const double radius = std::cbrt(volume) / std::cbrt(sphere_volume_factor);
     if (!positive(volume) || !positive(radius))
@@ -120,7 +125,7 @@ PressureSample make_pressure_sample(
     const double residual = std::fma(-sigma, jump_per_tension, q - carrier_pressure);
     if (!std::isfinite(laplace) || !std::isfinite(margin) || !std::isfinite(residual))
         throw std::domain_error("QBMM capillary EOS/Laplace pressure sample is unrepresentable.");
-    return {q, volume, radius, laplace, alpha, margin, residual, std::move(point)};
+    return {q, volume, radius, laplace, alpha, margin, residual, std::move(owned), cached};
 }
 
 bool stable(const PressureSample& sample)
@@ -149,18 +154,29 @@ bool resolved_root(const PressureSample& sample)
 
 PressureSample solve_pressure(const MixtureThermodynamics& gas, std::span<const double> fractions, double mass,
     double temperature, double carrier_pressure, double sigma, CaloricPressureInterval interval,
-    std::optional<double> pressure_seed)
+    std::optional<double> pressure_seed, CapillaryPressurePoints* cache = nullptr)
 {
-    const auto evaluate = [&](double q)
-    { return make_pressure_sample(gas.evaluate(temperature, q, fractions), mass, q, carrier_pressure, sigma); };
+    const auto evaluate = [&](double q, CapillaryPressurePoints::Entry* entry)
+    {
+        if (!entry || (entry->pressure != 0 && entry->pressure != q))
+            return make_pressure_sample(gas.evaluate(temperature, q, fractions), mass, q, carrier_pressure, sigma);
+        // Fill once. Live bracket samples borrow the entry until the
+        // resolved node takes its own complete copy of the EOS point.
+        if (entry->pressure == 0)
+        {
+            entry->point = gas.evaluate(temperature, q, fractions);
+            entry->pressure = q;
+        }
+        return make_pressure_sample({}, mass, q, carrier_pressure, sigma, entry);
+    };
 
     std::optional<PressureSample> seed;
     if (pressure_seed && *pressure_seed >= interval.lower && *pressure_seed <= interval.upper)
-        seed = evaluate(*pressure_seed);
-    const auto sample_at = [&](double q)
+        seed = evaluate(*pressure_seed, cache ? &cache->seed : nullptr);
+    const auto sample_at = [&](double q, CapillaryPressurePoints::Entry* entry)
     {
         if (!seed || seed->pressure != q)
-            return evaluate(q);
+            return evaluate(q, entry);
         auto sample = std::move(*seed);
         seed.reset();
         return sample;
@@ -168,7 +184,7 @@ PressureSample solve_pressure(const MixtureThermodynamics& gas, std::span<const 
 
     // The residual tolerance measures root accuracy inside the admitted
     // interval. It must never move an excluded root across either endpoint.
-    auto upper = sample_at(interval.upper);
+    auto upper = sample_at(interval.upper, cache ? &cache->upper : nullptr);
     require_stable(upper);
     if (upper.residual < 0)
         throw std::domain_error("QBMM capillary root is above the admitted internal-pressure branch.");
@@ -182,7 +198,7 @@ PressureSample solve_pressure(const MixtureThermodynamics& gas, std::span<const 
         return std::move(*seed);
     }
 
-    auto lower = sample_at(interval.lower);
+    auto lower = sample_at(interval.lower, cache ? &cache->lower : nullptr);
     // A small bubble can have a negative residual at the carrier pressure
     // even though the pressure derivative there is below the stability gate.
     // Advance through that part of the search range before solving on a stable bracket.
@@ -196,7 +212,7 @@ PressureSample solve_pressure(const MixtureThermodynamics& gas, std::span<const 
             pressure = seed->pressure;
         if (pressure == lower.pressure || pressure == upper.pressure)
             throw std::domain_error("QBMM capillary root could not be bracketed by a stable lower pressure.");
-        auto sample = sample_at(pressure);
+        auto sample = sample_at(pressure, cache ? &cache->midpoint : nullptr);
         if (stable(sample))
             require_monotone(sample, upper);
         else if (sample.residual >= 0)
@@ -226,7 +242,7 @@ PressureSample solve_pressure(const MixtureThermodynamics& gas, std::span<const 
         if (upper.pressure - lower.pressure <= 4 * epsilon * q)
             break;
 
-        auto sample = sample_at(q);
+        auto sample = sample_at(q, cache && iteration == 0 ? &cache->midpoint : nullptr);
         require_stable(sample);
         require_monotone(lower, sample);
         require_monotone(sample, upper);
@@ -259,7 +275,10 @@ QbmmCapillaryNodeState node_state(
     node.absolute_pressure_pa = sample.pressure;
     node.laplace_pressure_pa = sample.laplace;
     node.stability_margin = sample.margin;
-    node.point = std::move(sample.point);
+    if (sample.cached)
+        node.point = sample.cached->point;
+    else
+        node.point = std::move(sample.point);
 
     const double alpha = sample.density_pressure_ratio;
     const double theta = node.point.density_temperature / node.point.density;
@@ -299,17 +318,11 @@ void validate_zero_tension_pressure(double pressure, CaloricPressureInterval int
     if (pressure < interval.lower || pressure > interval.upper)
         throw std::domain_error("QBMM zero-tension pressure is outside its admitted internal-pressure branch.");
 }
-} // namespace
 
-void validate_qbmm_capillary_energy_basis(QbmmCapillaryEnergyBasis basis)
-{
-    if (basis != QbmmCapillaryEnergyBasis::MechanicalGasInternalEnergy)
-        throw std::invalid_argument("QBMM capillary thermodynamics supports the mechanical gas internal energy basis.");
-}
-
-QbmmCapillaryNodeState solve_qbmm_capillary_node(const MixtureThermodynamics& gas,
-    std::span<const double> mole_fractions, const SurfaceTensionLaw& surface_tension, double mass_kg, double count,
-    double temperature_K, double carrier_pressure_pa, QbmmCapillaryBranchOptions branch, QbmmCapillaryEnergyBasis basis)
+QbmmCapillaryNodeState solve_node(const MixtureThermodynamics& gas, std::span<const double> mole_fractions,
+    const SurfaceTensionLaw& surface_tension, double mass_kg, double count, double temperature_K,
+    double carrier_pressure_pa, QbmmCapillaryBranchOptions branch, QbmmCapillaryEnergyBasis basis,
+    CapillaryPressurePoints* cache)
 {
     validate_qbmm_capillary_energy_basis(basis);
     if (!positive(mass_kg) || !positive(count))
@@ -325,9 +338,45 @@ QbmmCapillaryNodeState solve_qbmm_capillary_node(const MixtureThermodynamics& ga
         auto sample = make_pressure_sample(std::move(point), mass_kg, carrier_pressure_pa, carrier_pressure_pa, 0);
         return node_state(std::move(sample), mass_kg, count, carrier_pressure_pa, tension);
     }
+    // The tension callback has already run. Reuse only values evaluated in
+    // round-to-nearest, with no further supplied callbacks in this pressure solve.
+    if (cache && std::fegetround() != FE_TONEAREST)
+        cache = nullptr;
     auto sample = solve_pressure(gas, mole_fractions, mass_kg, temperature_K, carrier_pressure_pa,
-        tension.sigma_N_per_m, interval, branch.pressure_seed_pa);
+        tension.sigma_N_per_m, interval, branch.pressure_seed_pa, cache);
     return node_state(std::move(sample), mass_kg, count, carrier_pressure_pa, tension);
+}
+} // namespace
+
+void validate_qbmm_capillary_energy_basis(QbmmCapillaryEnergyBasis basis)
+{
+    if (basis != QbmmCapillaryEnergyBasis::MechanicalGasInternalEnergy)
+        throw std::invalid_argument("QBMM capillary thermodynamics supports the mechanical gas internal energy basis.");
+}
+
+QbmmCapillaryNodeState solve_qbmm_capillary_node(const MixtureThermodynamics& gas,
+    std::span<const double> mole_fractions, const SurfaceTensionLaw& surface_tension, double mass_kg, double count,
+    double temperature_K, double carrier_pressure_pa, QbmmCapillaryBranchOptions branch, QbmmCapillaryEnergyBasis basis)
+{
+    return solve_node(gas, mole_fractions, surface_tension, mass_kg, count, temperature_K, carrier_pressure_pa, branch,
+        basis, nullptr);
+}
+
+qbmm_capillary_detail::CapillaryGasSamples::CapillaryGasSamples(
+    const MixtureThermodynamics& gas, std::span<const double> fractions, double temperature)
+    : d_gas(gas), d_fractions(fractions), d_temperature(temperature)
+{
+    const auto builtin = gas.builtin_ideal_gas_identity();
+    if (builtin && !builtin->has_supplied_transport)
+        d_points.emplace();
+}
+
+QbmmCapillaryNodeState qbmm_capillary_detail::CapillaryGasSamples::solve(const SurfaceTensionLaw& surface_tension,
+    double mass, double count, double carrier_pressure, const QbmmCapillaryBranchOptions& branch,
+    QbmmCapillaryEnergyBasis basis)
+{
+    return solve_node(d_gas, d_fractions, surface_tension, mass, count, d_temperature, carrier_pressure, branch, basis,
+        d_points ? &*d_points : nullptr);
 }
 
 QbmmCapillaryFamilyState solve_qbmm_capillary_family(const QbmmPopulationSchema& schema, QbmmCellView cell,

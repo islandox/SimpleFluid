@@ -1315,7 +1315,43 @@ TEST_F(LowMachEqmomNativeLoop, DonorOverdrawAndCompetingLawsRejectWithoutMutatio
     }
 }
 
-void check_capillary_replay(const Problem& p, const Coupler::Trial& trial)
+void check_seeded_collision_replay(const EqmomThermalReplayConfig& config, const EqmomCellThermalInput& input,
+    double pressure, const EqmomThermalReplayEvaluation& original)
+{
+    const auto first_merger = [](const auto& materials)
+    { return std::ranges::find(materials, EqmomAllocationKind::Coalescence, &EqmomMaterialReplayReceipt::kind); };
+    const auto it = first_merger(original.materials);
+    ASSERT_NE(it, original.materials.end());
+    const auto& merger = *it;
+    ASSERT_EQ(merger.donors.size(), 2u);
+    const double seed = merger.donors.front().node.absolute_pressure_pa;
+    auto seeded = config;
+    seeded.branch.pressure_seed_pa = seed;
+    const auto replay = evaluate_eqmom_thermal_replay(seeded, input, pressure);
+    const auto seeded_it = first_merger(replay.materials);
+    ASSERT_NE(seeded_it, replay.materials.end());
+    const auto& first = *seeded_it;
+    ASSERT_LT(first.substep, replay.anchors.size());
+    ASSERT_EQ(first.donors.size(), 2u);
+    ASSERT_EQ(first.products.size(), 1u);
+    for (const auto* gas : {&first.donors[0], &first.donors[1], &first.products[0]})
+    {
+        const auto& node = gas->node;
+        const double temperature = replay.anchors[first.substep].temperature_K;
+        const double volume = sphere_volume(node.mass_kg, temperature, pressure, tension);
+        const double q = node.mass_kg * temperature / volume;
+        relative(node.absolute_pressure_pa, q, 0., 1e-13);
+        relative(node.point.density, node.mass_kg / volume, 0., 1e-13);
+        relative(node.dp_a_dp_l, 1. / (1. - (q - pressure) / (3. * q)), 0., 1e-13);
+        EXPECT_EQ(node.point.fugacities, (std::vector<double>{0., node.absolute_pressure_pa, 0.}));
+    }
+    relative(first.donors[0].node.absolute_pressure_pa, seed, 0., 1e-13);
+    EXPECT_EQ(first.donors[1].node.absolute_pressure_pa, first.donors[0].node.absolute_pressure_pa);
+    EXPECT_LT(first.products[0].node.absolute_pressure_pa, seed);
+    relative(replay.final.total_volume_m3, original.final.total_volume_m3, 0., 1e-13);
+}
+
+void check_capillary_replay(const Problem& p, const Coupler::Trial& trial, bool check_seed = false)
 {
     const auto& batch = *trial.eqmom_source_receipt();
     const std::array counterpart{
@@ -1343,6 +1379,8 @@ void check_capillary_replay(const Problem& p, const Coupler::Trial& trial)
         const EqmomCellThermalInput input{stock(record.predecessor), stock(record.successor), others, record.replay,
             advected_energy, work_volume, {}};
         const auto expected = evaluate_eqmom_thermal_replay(config, input, pressure);
+        if (check_seed)
+            check_seeded_collision_replay(config, input, pressure, expected);
         EXPECT_EQ(expected.anchors.size(), record.replay.size());
         for (std::size_t j = 0; j < std::min(expected.anchors.size(), record.replay.size()); ++j)
         {
@@ -1618,7 +1656,7 @@ TEST_F(LowMachEqmomNativeLoop, FilmCoalescenceAndBreakupReplayInAcceptedOrder)
         const auto trial = coupling.preview(dt);
         if (adaptive)
             EXPECT_GT(trial.diagnostics().flow.pressure_work, 0.);
-        check_capillary_replay(p, trial);
+        check_capillary_replay(p, trial, !adaptive);
         check_source_balance(p, trial, before, .5);
         double local_count_change = 0.;
         check_combined_source_replay(p, trial, adaptive, combined_coalescence, combined_breakup, local_count_change);

@@ -5,6 +5,7 @@
 #include "MoM/details/EqmomOverlap.hh"
 #include "MoM/details/EqmomSourceReceipts.hh"
 #include "MoM/details/EqmomThermalClosures.hh"
+#include "MoM/details/QbmmCapillaryGasSamples.hh"
 #include "MoM/quadratures/details/EqmomBetaReductionApply.hh"
 
 #include "materials/PartialMolarEnthalpy.hh"
@@ -531,14 +532,14 @@ struct Anchor
     const EqmomCapillaryEquilibriumState& cell;
     std::span<const double> gas_fractions;
     double pressure;
+    mutable qbmm_capillary_detail::CapillaryGasSamples gas_samples{config.gas, gas_fractions, cell.temperature_K};
 
     EqmomGasReplayPoint gas_point(double mass, double count, GasPointUse use) const
     {
         EqmomGasReplayPoint result;
         const auto temperature = cell.temperature_K;
         const auto temperature_prime = cell.dtemperature_dp_l;
-        result.node = solve_qbmm_capillary_node(config.gas, gas_fractions, config.surface_tension, mass, count,
-            temperature, pressure, config.branch, config.basis);
+        result.node = gas_samples.solve(config.surface_tension, mass, count, pressure, config.branch, config.basis);
         auto partials = intrinsic_enthalpy(config.gas_enthalpy, result.node.point, gas_fractions,
             config.schema.mixture_molar_mass_kg_per_mol(), temperature, result.node.absolute_pressure_pa,
             config.euler_relative_tolerance);
