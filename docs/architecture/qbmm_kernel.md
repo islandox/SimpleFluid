@@ -350,8 +350,11 @@ Before releasing the original arrays, compare every regenerated entry
 with the original in order and certify the mapped moments and destination
 marginals. Each native pressure probe still checks donor and product
 thermodynamic domains, count, material, crossings, enthalpy and the
-pressure tangent. It streams collision events and releases expanded film
-data after one stage. The public thermal evaluator also reconstructs
+pressure tangent. It streams collision events and reuses a local film
+expansion buffer within the probe. Only the current stage's populated
+prefix participates in replay. A gas donor remains available for energy
+transfer when a hard-cut film has a negative mole change but the two
+rounded masses coincide. The public thermal evaluator also reconstructs
 per-allocation diagnostics. See the [native receipt contract](low_mach_eqmom_integration.md#native-replay-ownership).
 
 #### Collision donor measure

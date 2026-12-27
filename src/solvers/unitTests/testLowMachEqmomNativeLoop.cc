@@ -1529,6 +1529,38 @@ void check_combined_source_replay(const Problem& p, const Coupler::Trial& trial,
     }
 }
 
+TEST_F(LowMachEqmomNativeLoop, HardCutFilmLossRetainsItsDonorWhenTheFinalMassRoundsBack)
+{
+    auto p = combined_capillary_problem(grid({0., 1., 2.}));
+    p.initialize();
+    Coupler coupling(p.flow, p.reacting(
+                                 [](const MixtureEqmomContext& ctx)
+                                 {
+                                     EqmomEventBatch batch;
+                                     batch.lower_outlet = EqmomPhaseExchange::Dissolved;
+                                     batch.film = EqmomImplicitFilm{dissolved_species, ctx.phase_volumes[liquid_phase],
+                                         [](const EqmomSecondaryPoint&, std::uint32_t)
+                                         { return EqmomFilmValues{0x1p-56, 1., 8.}; }};
+                                     return batch;
+                                 }));
+    const auto trial = coupling.preview(dt);
+    ASSERT_TRUE(trial.eqmom_source_receipt());
+    check_capillary_replay(p, trial);
+    for (const auto& row : trial.eqmom_source_receipt()->cells)
+    {
+        const auto& receipt = row[bubble_phase].value();
+        ASSERT_EQ(receipt.replay.size(), 1u);
+        const auto& stage = *receipt.replay.front();
+        ASSERT_TRUE(stage.dissolved_film);
+        ASSERT_FALSE(stage.dissolved_film->grouped_material);
+        ASSERT_EQ(stage.allocations.size(), 1u);
+        const auto& film = stage.allocations.front();
+        ASSERT_EQ(film.kind, EqmomAllocationKind::Film);
+        EXPECT_EQ(film.donor_mass_kg, film.product_mass_kg);
+        EXPECT_LT(film.family_mole_change.at(1), 0.);
+    }
+}
+
 TEST_F(LowMachEqmomNativeLoop, CompactCollisionStillChecksMergedGasAndRollsBack)
 {
     auto p = combined_capillary_problem(grid({0., 1., 2.}));
