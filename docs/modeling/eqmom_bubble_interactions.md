@@ -116,18 +116,23 @@ error, it can supply $A D^2$ rounded outward. A global speed bound alone
 can be much looser.
 
 `segment_pair_bound` certifies all occupied pairs before donor reservation,
-including both SSPRK evaluations and every retry. For an occupied unbounded
-segment, $D_i$ is the global `maximum_diameter_m` certificate of the map
-itself. Missing certification rejects at construction or on the stage that
-first needs it. Each sampled kernel value is checked against the bound for
-its own pair. `support_bound` and `occupied_bound` expose the scalar
-certificates for the supplied counts and the highest occupied segment,
-respectively. With both callbacks the solver also intersects each pair
-certificate with the independently certified prefix through
-$\max(i,j)$. This preserves any stricter bound supplied by a model
-adapter. Without the pair callback the original scalar or occupied
-prefix path is unchanged. Rebuild C++ consumers when upgrading because
-`EqmomBubbleProperties` and `EqmomCoalescenceLaw` gained callback fields.
+including both SSPRK evaluations and every retry. Continuous coalescence
+requires a global `maximum_diameter_m` certificate for an occupied unbounded
+segment. This value bounds the diameter map and never clips a bubble.
+
+For uncapped secondary collisions, set both `EqmomCoalescenceOptions::measure`
+and `batch.collision_measure` to `EqmomCollisionMeasure::Secondary`. If a
+pair lacks a support certificate, `mass_pair_bound` uses the largest
+physical node mass in **each** segment of the current frozen rule. Applying
+the nondecreasing diameter map to these maxima gives the two diameter
+bounds in the same encounter-rate proof. This certificate covers the
+discrete donors only. Every sampled rate must satisfy its pair bound.
+
+A finite segment-pair certificate always takes precedence. Intersect the
+pair bound with the prefix through $\max(i,j)$ when available. For an
+uncapped tail, `support_bound` covers only the occupied bounded segments
+and is zero if there are none. Without the pair callback the original
+scalar or occupied-prefix path is unchanged.
 
 With a secondary rule, the factory's frozen kernel can reuse a checked
 rate for the same pair of quadrature indices within one Euler evaluation.
@@ -153,8 +158,8 @@ match both contributions together. Refinement still checks the actual
 collision marginals and routed products. With prescribed characteristic
 growth, use the actual per-donor rate reservation so that growth can act
 on the unconsumed population. Secondary collisions use the actual
-withdrawals on their certified quadrature nodes after the support-wide
-joint bound is checked.
+withdrawals on their certified quadrature nodes after the joint withdrawal
+bound is checked.
 
 ## CapillaryWeber
 

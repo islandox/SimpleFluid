@@ -250,9 +250,10 @@ EqmomCoalescenceLaw make_eqmom_coalescence_law(const EqmomPopulationSchema& sche
         }
         if (counts[bounds.size() - 1] > 0.)
         {
-            require(
-                bounds.back().has_value(), "Occupied unbounded EQMOM coalescence requires a global diameter bound.");
-            law.support_bound = *bounds.back();
+            require(bounds.back().has_value() || options.measure == EqmomCollisionMeasure::Secondary,
+                "Occupied unbounded EQMOM coalescence requires a global diameter bound.");
+            if (bounds.back())
+                law.support_bound = *bounds.back();
         }
     }
     law.occupied_bound = [id = schema.fingerprint(), bounds = std::move(bounds)](
@@ -273,6 +274,14 @@ EqmomCoalescenceLaw make_eqmom_coalescence_law(const EqmomPopulationSchema& sche
         if (!a || !b)
             return std::nullopt;
         return collision_bound(model->properties, *a, *b);
+    };
+    law.mass_pair_bound = [model](double x, double y)
+    {
+        require(positive(x) && positive(y), "Bubble interaction mass must be finite and positive.");
+        const auto [first, second] = std::minmax(x, y);
+        const auto& properties = model->properties;
+        const double a = diameter(properties, first), b = diameter(properties, second);
+        return collision_bound(properties, a, b);
     };
     law.kernel = eqmom_source_detail::SymmetricKernel{std::move(model)};
     return law;

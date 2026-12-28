@@ -7,6 +7,7 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
 #include <array>
 #include <atomic>
 #include <cfenv>
@@ -15,6 +16,9 @@
 #include <memory>
 #include <numbers>
 #include <numeric>
+#include <span>
+#include <utility>
+#include <vector>
 
 namespace SimpleFluid::Reacting
 {
@@ -385,6 +389,316 @@ TEST(EqmomBubbleStrangTest, NewTailAtPredictorOrBirthNeedsItsOwnCertificate)
         ASSERT_TRUE(accepted.accepted()) << accepted.diagnostic;
         EXPECT_GT(accepted.replay.back()->coalescence_count, 0.);
     }
+}
+
+constexpr double tail_cut_diameter = 50.e-6, shear = 50., dissipation = 1.e-6, maximum_speed = .01;
+constexpr double hamaker = 1.e-7, critical_ca = 1.e-5;
+constexpr std::size_t largest_beta = 2, gamma_tail = 3;
+
+double bounded_rise(double d)
+{
+    return maximum_speed * (d / (d + tail_cut_diameter));
+}
+
+double encounters(double a, double b, double relative_speed)
+{
+    const double span = a + b;
+    const double viscous = .162 * std::pow(span, 3) * std::sqrt(dissipation * rho / viscosity);
+    const double inertial =
+        .089 * pi * std::pow(span, 2) * std::cbrt(dissipation) * std::sqrt(std::pow(a, 2. / 3.) + std::pow(b, 2. / 3.));
+    return pi * std::pow(span, 2) * relative_speed / 4. + std::pow(span, 3) * shear / 6. + std::min(viscous, inertial);
+}
+
+std::pair<double, double> cubic_basis(const EqmomPopulationSchema& schema, std::size_t r)
+{
+    const auto& segment = schema.segments()[r];
+    const double b = std::cbrt(segment.lower_mass_kg);
+    const double a = segment.kernel == EqmomKernelKind::Beta ? std::cbrt(segment.upper_mass_kg) - b
+                                                             : std::cbrt(schema.mass_scale_kg());
+    return {b, a};
+}
+
+void add_represented_atom(
+    const EqmomPopulationSchema& schema, std::span<Sum> moments, std::size_t r, double kg, double count)
+{
+    const auto [b, a] = cubic_basis(schema, r);
+    const double x = (std::cbrt(kg) - b) / a;
+    const auto block = moments.subspan(schema.moment_offset(r), schema.moment_width(r));
+    if (schema.segments()[r].kernel == EqmomKernelKind::Beta)
+    {
+        block[0] += count;
+        block[1] += count * x;
+        block[2] += count * x * x * (3. * b + a * x) / (3. * b + a);
+    }
+    else
+        for (std::size_t k = 0; k < block.size(); ++k)
+            block[k] += count * std::pow(x, static_cast<int>(k));
+}
+
+double represented_mass(const EqmomPopulationSchema& schema, const EqmomExpandedMoments& moments)
+{
+    Sum kg;
+    for (std::size_t r = 0; r < schema.segments().size(); ++r)
+    {
+        const auto [b, a] = cubic_basis(schema, r);
+        const auto block = moments.segment(schema, r);
+        kg += schema.segments()[r].lower_mass_kg * block[0];
+        kg += 3. * b * b * a * block[1];
+        if (schema.segments()[r].kernel == EqmomKernelKind::Beta)
+            kg += (3. * b + a) * a * a * block[2];
+        else
+        {
+            kg += 3. * b * a * a * block[2];
+            kg += a * a * a * block[3];
+        }
+    }
+    return kg.value();
+}
+
+double represented_count(const EqmomPopulationSchema& schema, const EqmomExpandedMoments& moments)
+{
+    Sum count;
+    for (std::size_t r = 0; r < schema.segments().size(); ++r)
+        count += moments.segment(schema, r).front();
+    return count.value();
+}
+
+struct CollisionChange
+{
+    Sum mergers, splits;
+    std::vector<Sum> moments;
+};
+
+CollisionChange collision_oracle(
+    const EqmomPopulationSchema& schema, std::span<const EqmomSecondaryPoint> points, const EqmomEventBatch& collision)
+{
+    CollisionChange change{{}, {}, std::vector<Sum>(schema.total_moment_width())};
+    const auto add_product = [&](double mass, double count)
+    {
+        const auto segments = schema.segments();
+        const auto left =
+            std::ranges::find_if(segments, [mass](const auto& spec) { return mass < spec.upper_mass_kg; });
+        const auto r = static_cast<std::size_t>(left - segments.begin());
+        double right_count = 0.;
+        if (r + 1 < segments.size() && mass > segments[r + 1].lower_mass_kg)
+        {
+            const double low = std::cbrt(segments[r + 1].lower_mass_kg);
+            const double t = (std::cbrt(mass) - low) / (std::cbrt(left->upper_mass_kg) - low);
+            right_count = count * t * t * (3. - 2. * t);
+            add_represented_atom(schema, change.moments, r + 1, mass, right_count);
+        }
+        add_represented_atom(schema, change.moments, r, mass, count - right_count);
+    };
+    std::array<double, gamma_tail + 1> maximum_mass{};
+    for (const auto& point : points)
+        maximum_mass[point.segment_index] = std::max(maximum_mass[point.segment_index], point.physical_mass_kg);
+    for (std::size_t i = 0; i < points.size(); ++i)
+    {
+        const auto& a = points[i];
+        const double da = diameter(a.physical_mass_kg), ua = bounded_rise(da);
+        const double capillary_number = viscosity * shear * da / (2. * sigma);
+        const double ramp = std::max(0., 1. - critical_ca / capillary_number);
+        // The Weber mechanism is subcritical at every sampled diameter.
+        EXPECT_LT(rho * ua * ua * da / sigma, 12.);
+        const double split = collision.duration_s * a.weight * shear * ramp * ramp;
+        if (split > 0.)
+        {
+            change.splits += split;
+            add_represented_atom(schema, change.moments, a.segment_index, a.physical_mass_kg, -split);
+            add_product(.5 * a.physical_mass_kg, 2. * split);
+        }
+        for (std::size_t j = i; j < points.size(); ++j)
+        {
+            const auto& b = points[j];
+            const double db = diameter(b.physical_mass_kg), equivalent_radius = da * db / (da + db);
+            // Immediate rupture makes the encounter sums an independent oracle for the kernel.
+            EXPECT_LE(
+                std::min(1.e-4, .1 * equivalent_radius), std::cbrt(hamaker * equivalent_radius / (8. * pi * sigma)));
+            const double rate = encounters(da, db, std::abs(ua - bounded_rise(db)));
+            if (b.segment_index == gamma_tail)
+            {
+                const double x = maximum_mass[a.segment_index], y = maximum_mass[b.segment_index];
+                const double bound = collision.coalescence.mass_pair_bound(x, y);
+                const double envelope = encounters(diameter(x), diameter(y), maximum_speed);
+                EXPECT_LE(rate, bound);
+                EXPECT_LE(envelope, bound);
+                EXPECT_NEAR(bound, envelope, roundoff * envelope);
+            }
+            const double merge =
+                collision.duration_s / collision.bulk_volume_m3 * a.weight * b.weight * rate * (i == j ? .5 : 1.);
+            change.mergers += merge;
+            add_represented_atom(schema, change.moments, a.segment_index, a.physical_mass_kg, -merge);
+            add_represented_atom(schema, change.moments, b.segment_index, b.physical_mass_kg, -merge);
+            add_product(a.physical_mass_kg + b.physical_mass_kg, merge);
+        }
+    }
+    return change;
+}
+
+void check_collision_half_step(const EqmomPopulationSchema& schema, const CellSpeciesState& species,
+    EqmomEventBatch collision, const EqmomSubstepReplayRecord& record)
+{
+    using enum EqmomAllocationKind;
+    collision.duration_s = record.duration_s;
+    collision.start_time_s = record.start_time_s;
+    collision.film.reset();
+    collision.birth_atoms.clear();
+
+    const auto& before = record.predecessor_moments;
+    const auto& moles = species.dispersedPopulations.front().amounts;
+    const double count = represented_count(schema, before);
+    const EqmomPopulationState state{count, eqmom_pack_moments(schema, count, moles, before)};
+    const auto initial = collision_oracle(schema, record.predecessor_samples, collision);
+    // The unsplit public operator exposes the Euler predictor. Certify its moment change independently,
+    // then evaluate the second Euler rate on its new quadrature.
+    const auto predictor = advance_eqmom_population(schema, species, state, collision);
+    ASSERT_TRUE(predictor.accepted()) << predictor.diagnostic;
+    EXPECT_EQ(predictor.endpoint->species.dispersedPopulations.front().amounts, moles);
+    const auto corrected = collision_oracle(schema, predictor.endpoint->quadrature.points, collision);
+    EXPECT_GT(predictor.endpoint->moments.segment(schema, gamma_tail).front(), 0.);
+    EXPECT_TRUE(std::ranges::any_of(record.allocations,
+        [](const auto& a) { return a.kind == Coalescence && a.second_donor_segment == gamma_tail; }));
+
+    const double mergers = std::midpoint(initial.mergers.value(), corrected.mergers.value());
+    const double splits = std::midpoint(initial.splits.value(), corrected.splits.value());
+    EXPECT_GT(mergers, 0.);
+    EXPECT_GT(splits, 0.);
+    EXPECT_NEAR(record.coalescence_count, mergers, roundoff * mergers);
+    EXPECT_NEAR(record.breakup_count, splits, roundoff * splits);
+    EXPECT_NEAR(represented_count(schema, record.successor_moments), count + splits - mergers, roundoff * count);
+    EXPECT_NEAR(represented_mass(schema, record.successor_moments), moles.front() * molar_mass,
+        roundoff * moles.front() * molar_mass);
+    for (std::size_t k = 0; k < before.moments.size(); ++k)
+    {
+        SCOPED_TRACE(k);
+        const double pre = before.moments[k], pred = predictor.endpoint->moments.moments[k];
+        const double post = record.successor_moments.moments[k];
+        const double expected_change = std::midpoint(initial.moments[k].value(), corrected.moments[k].value());
+        EXPECT_NEAR(pred, pre + initial.moments[k].value(), roundoff * std::max(pre, pred));
+        EXPECT_NEAR(record.signed_moment_change.moments[k], expected_change, roundoff * std::max(pre, post));
+        EXPECT_NEAR(post, pre + expected_change, roundoff * std::max(pre, post));
+    }
+}
+
+TEST(EqmomBubbleStrangTest, UncappedSecondaryCollisionsRefitTailAroundFilmAndBirths)
+{
+    using enum EqmomAllocationKind;
+    const auto schema = family();
+    constexpr double count = 1.e7, dissolved_before = 4.e-5, duration = .001, transfer_area = 4.e-9;
+    constexpr double coefficient = .01 * volume / (count * duration * transfer_area);
+    const double initial_mass = hydrogen_mass(37.e-6), birth_mass = hydrogen_mass(34.e-6);
+    const double moles = count * initial_mass / molar_mass;
+    CellSpeciesState species(schema.catalog());
+    species.dispersedPopulations = {{schema.population(), {moles}}};
+    species.set_amount(schema.catalog(), 7, Phase::Dissolved, dissolved_before);
+    const EqmomPopulationState state{count, eqmom_initialize_monodisperse(schema, count, std::array{moles})};
+    const EqmomBubbleProperties local{.rho_l = rho,
+        .mu_l = viscosity,
+        .sigma = sigma,
+        .shear_per_s = shear,
+        .dissipation_m2_per_s3 = dissipation,
+        .diameter_m = diameter,
+        .rise_speed_m_per_s = bounded_rise,
+        .maximum_rise_speed_m_per_s = maximum_speed};
+    EqmomEventBatch batch;
+    batch.family_fingerprint = schema.fingerprint();
+    batch.bulk_volume_m3 = volume;
+    batch.start_time_s = .125;
+    batch.duration_s = duration;
+    batch.collision_measure = EqmomCollisionMeasure::Secondary;
+    batch.coalescence = make_eqmom_coalescence_law(schema, std::array{0., 0., count, 0.}, local,
+        {.model = EqmomCoalescenceModel::MultiMechanismRigidDrainage,
+            .hamaker_J = hamaker,
+            .measure = batch.collision_measure});
+    batch.breakup =
+        make_eqmom_breakup_law(schema, local, {.model = EqmomBreakupModel::CapillaryWeber, .critical_ca = critical_ca});
+    batch.film =
+        EqmomImplicitFilm{7, volume, [](const auto&, auto) { return EqmomFilmValues{coefficient, transfer_area, 0.}; }};
+    batch.lower_outlet = EqmomPhaseExchange::Dissolved;
+    batch.birth_atoms = {{2.e8, birth_mass, EqmomPhaseExchange::Dissolved}};
+
+    ASSERT_TRUE(batch.coalescence.mass_pair_bound);
+    EXPECT_FALSE(batch.coalescence.segment_pair_bound(schema, largest_beta, gamma_tail));
+    EXPECT_FALSE(batch.coalescence.occupied_bound(schema, gamma_tail));
+    const auto result = advance_eqmom_population(schema, species, state, batch);
+    ASSERT_TRUE(result.accepted()) << result.diagnostic;
+    ASSERT_EQ(result.replay.size(), 3u);
+    const auto& first = *result.replay[0];
+    const auto& film = *result.replay[1];
+    const auto& last = *result.replay[2];
+    EXPECT_EQ(first.stage, EqmomReplayStage::FirstCollision);
+    EXPECT_EQ(film.stage, EqmomReplayStage::FilmAndBirths);
+    EXPECT_EQ(last.stage, EqmomReplayStage::LastCollision);
+    EXPECT_EQ(first.start_time_s, batch.start_time_s);
+    EXPECT_EQ(film.start_time_s, batch.start_time_s);
+    EXPECT_EQ(last.start_time_s, batch.start_time_s + .5 * duration);
+    EXPECT_EQ(first.duration_s, .5 * duration);
+    EXPECT_EQ(film.duration_s, duration);
+    EXPECT_EQ(last.duration_s, .5 * duration);
+    EXPECT_EQ(first.successor_moments, film.predecessor_moments);
+    EXPECT_EQ(film.successor_moments, last.predecessor_moments);
+    EXPECT_EQ(last.successor_moments, result.endpoint->moments);
+    EXPECT_EQ(first.predecessor_moments.segment(schema, gamma_tail).front(), 0.);
+    EXPECT_GT(first.successor_moments.segment(schema, gamma_tail).front(), 0.);
+    ASSERT_EQ(first.predecessor_samples.size(), 1u);
+    const double merged_mass = 2. * first.predecessor_samples.front().physical_mass_kg;
+    EXPECT_GT(merged_mass, schema.segments()[gamma_tail].lower_mass_kg);
+    EXPECT_LT(merged_mass, hydrogen_mass(tail_cut_diameter));
+
+    const double incoming_count = count + first.breakup_count - first.coalescence_count;
+    const double alpha = incoming_count * coefficient * transfer_area * duration / volume;
+    const double uptake = dissolved_before * alpha / (1. + .5 * alpha);
+    const double born = batch.birth_atoms.front().number_per_s * duration;
+    const double birth_moles = born * birth_mass / molar_mass;
+    const double transferred = uptake + birth_moles;
+    const double expected_moles = moles + transferred;
+    const auto& end = *result.endpoint;
+    const double actual_moles = end.species.dispersedPopulations.front().amounts.front();
+    const double actual_dissolved = end.species.amount(schema.catalog(), 7, Phase::Dissolved);
+    EXPECT_NEAR(actual_moles - moles, transferred, roundoff * transferred);
+    EXPECT_NEAR(dissolved_before - actual_dissolved, transferred, roundoff * transferred);
+    EXPECT_NEAR(actual_moles + actual_dissolved, moles + dissolved_before, roundoff * transferred);
+    EXPECT_NEAR(represented_mass(schema, film.successor_moments), expected_moles * molar_mass,
+        roundoff * expected_moles * molar_mass);
+    const double expected_number = incoming_count + born + last.breakup_count - last.coalescence_count;
+    EXPECT_NEAR(end.population.number, expected_number, roundoff * count);
+    EXPECT_EQ(film.coalescence_count, 0.);
+    EXPECT_EQ(film.breakup_count, 0.);
+    Sum film_count, birth_count;
+    for (const auto& a : film.allocations)
+    {
+        if (a.kind == Film)
+        {
+            film_count += a.count;
+            const double delta = uptake / incoming_count * molar_mass;
+            EXPECT_NEAR(a.product_mass_kg - a.donor_mass_kg, delta, roundoff * delta);
+        }
+        if (a.kind == Birth)
+        {
+            birth_count += a.count;
+            EXPECT_EQ(a.product_mass_kg, birth_mass);
+        }
+    }
+    EXPECT_NEAR(film_count.value(), incoming_count, roundoff * incoming_count);
+    EXPECT_NEAR(birth_count.value(), born, roundoff * born);
+
+    ASSERT_NO_FATAL_FAILURE(check_collision_half_step(schema, species, batch, first));
+    ASSERT_NO_FATAL_FAILURE(check_collision_half_step(schema, end.species, batch, last));
+    std::vector<Sum> quadrature_moments(schema.total_moment_width());
+    for (const auto& point : end.quadrature.points)
+        add_represented_atom(schema, quadrature_moments, point.segment_index, point.physical_mass_kg, point.weight);
+    for (std::size_t k = 0; k < quadrature_moments.size(); ++k)
+        EXPECT_NEAR(quadrature_moments[k].value(), end.moments.moments[k], roundoff * end.moments.moments[k]);
+
+    // A deliberately unsound certificate must be consulted as soon as the private predictor creates the tail.
+    const auto bound = batch.coalescence.mass_pair_bound;
+    batch.coalescence.mass_pair_bound = [bound, cut = schema.segments()[gamma_tail].lower_mass_kg](double x, double y)
+    { return std::max(x, y) >= cut ? 0. : bound(x, y); };
+    const auto rejected = advance_eqmom_population(schema, species, state, batch);
+    EXPECT_EQ(rejected.status, EqmomEventStatus::InvalidInput) << rejected.diagnostic;
+    EXPECT_TRUE(rejected.diagnostic.starts_with("First collision"));
+    EXPECT_FALSE(rejected.endpoint);
+    EXPECT_TRUE(rejected.replay.empty());
 }
 } // namespace
 } // namespace SimpleFluid::Reacting

@@ -75,15 +75,17 @@ struct DispersedPhase
     std::string identity = "bubbles";
 };
 
-EqmomPopulationSchema family(const std::vector<double>& cuts)
+EqmomPopulationSchema family(const std::vector<double>& cuts, std::uint32_t tail_primary_nodes = 1)
 {
     const auto catalog = std::make_shared<const SpeciesCatalog>(
         std::vector<SpeciesDefinition>{{7, "A", .028, {{"A", 1}}, {SpeciesPhase::Dissolved, SpeciesPhase::Dispersed}}});
     std::vector<EqmomSegmentSpec> segments;
     for (std::size_t i = 1; i < cuts.size(); ++i)
     {
-        const auto kernel = std::isfinite(cuts[i]) ? EqmomKernelKind::Beta : EqmomKernelKind::ShiftedGamma;
-        segments.push_back({cuts[i - 1], cuts[i], kernel, 1, 4, static_cast<std::uint32_t>(17 * i)});
+        const bool finite = std::isfinite(cuts[i]);
+        const auto kernel = finite ? EqmomKernelKind::Beta : EqmomKernelKind::ShiftedGamma;
+        segments.push_back(
+            {cuts[i - 1], cuts[i], kernel, finite ? 1u : tail_primary_nodes, 4, static_cast<std::uint32_t>(17 * i)});
     }
     return {catalog, catalog->fingerprint(), "bubbles", DispersedPhase{}, bubble_mass(1.e-4), {{7, 1.}},
         std::move(segments),
@@ -218,6 +220,7 @@ TEST(EqmomBubbleInteractionsTest, PairCertificatesUseBothDiameterBoundsAndTheGlo
     };
     const auto law = make_eqmom_coalescence_law(schema, std::array{1., 0., 0.}, properties);
     ASSERT_TRUE(law.segment_pair_bound);
+    ASSERT_TRUE(law.mass_pair_bound);
 
     const double dissipation = properties.dissipation_m2_per_s3;
     for (std::size_t i = 0; i < upper_diameters.size(); ++i)
@@ -235,6 +238,7 @@ TEST(EqmomBubbleInteractionsTest, PairCertificatesUseBothDiameterBoundsAndTheGlo
             const auto bound = law.segment_pair_bound(schema, i, j);
             ASSERT_TRUE(bound);
             EXPECT_EQ(bound, law.segment_pair_bound(schema, j, i));
+            EXPECT_EQ(*bound, law.mass_pair_bound(bubble_mass(a), bubble_mass(b)));
             EXPECT_GE(*bound, expected);
             expect_relative(*bound, expected);
             for (int k = 0; k < 8; ++k)
@@ -278,6 +282,7 @@ TEST(EqmomBubbleInteractionsTest, DisabledModelsLeaveTheEventLawsEmpty)
     EXPECT_FALSE(coalescence.kernel);
     EXPECT_EQ(coalescence.support_bound, 0.);
     EXPECT_FALSE(coalescence.segment_pair_bound);
+    EXPECT_FALSE(coalescence.mass_pair_bound);
     EXPECT_FALSE(make_eqmom_breakup_law(schema, properties));
 }
 
@@ -450,14 +455,17 @@ TEST(EqmomBubbleInteractionsTest, LawsOwnTheirPhysicalPropertySnapshots)
     const auto coalescence = make_eqmom_coalescence_law(schema, std::array{1.}, properties);
     const auto breakup = make_eqmom_breakup_law(schema, properties, {.model = EqmomBreakupModel::CapillaryWeber});
     ASSERT_TRUE(coalescence.kernel);
+    ASSERT_TRUE(coalescence.mass_pair_bound);
     ASSERT_TRUE(breakup);
     const double coalescence_rate = coalescence.kernel(x, y), breakup_rate = breakup->frequency(x, tag);
+    const double pair_bound = coalescence.mass_pair_bound(x, y);
     ASSERT_GT(coalescence_rate, 0.);
     ASSERT_GT(breakup_rate, 0.);
 
     properties = bubble_properties();
     properties.diameter_m = [](double) -> double { throw std::runtime_error("Borrowed diameter map"); };
     EXPECT_EQ(coalescence.kernel(x, y), coalescence_rate);
+    EXPECT_EQ(coalescence.mass_pair_bound(x, y), pair_bound);
     EXPECT_EQ(breakup->frequency(x, tag), breakup_rate);
 }
 
@@ -506,6 +514,74 @@ TEST(EqmomBubbleInteractionsTest, OccupiedUnboundedTailRequiresGlobalDiameterCer
         const double kernel = occupied.kernel(.1 * cut, mass);
         EXPECT_GE(kernel, 0.);
         EXPECT_LE(kernel, *mixed_pair);
+    }
+}
+
+TEST(EqmomBubbleInteractionsTest, SecondaryCoalescenceAndBreakupCertifyUncappedShiftedGamma2Points)
+{
+    const double cut = bubble_mass(1.e-3);
+    const auto schema = family({0., cut, inf}, 2);
+    auto properties = bubble_properties();
+    properties.shear_per_s = 2.e5;
+    try
+    {
+        (void) make_eqmom_coalescence_law(schema, std::array{1., 1.}, properties);
+        FAIL() << "Continuous coalescence accepted an uncapped occupied tail.";
+    }
+    catch (const std::invalid_argument& error)
+    {
+        EXPECT_STREQ(error.what(), "Occupied unbounded EQMOM coalescence requires a global diameter bound.");
+    }
+    constexpr EqmomCoalescenceOptions options{.hamaker_J = 1.e-7, .measure = EqmomCollisionMeasure::Secondary};
+    const auto law = make_eqmom_coalescence_law(schema, std::array{1., 1.}, properties, options);
+    const auto bounded = make_eqmom_coalescence_law(schema, std::array{1., 0.}, properties, options);
+    const auto tail = make_eqmom_coalescence_law(schema, std::array{0., 1.}, properties, options);
+    ASSERT_TRUE(law.kernel);
+    ASSERT_TRUE(law.occupied_bound);
+    ASSERT_TRUE(law.segment_pair_bound);
+    ASSERT_TRUE(law.mass_pair_bound);
+    EXPECT_GT(law.support_bound, 0.);
+    EXPECT_EQ(law.support_bound, bounded.support_bound);
+    EXPECT_EQ(tail.support_bound, 0.);
+    EXPECT_EQ(law.occupied_bound(schema, 0), law.support_bound);
+    EXPECT_EQ(law.segment_pair_bound(schema, 0, 0), law.support_bound);
+    EXPECT_FALSE(law.occupied_bound(schema, 1));
+    EXPECT_FALSE(law.segment_pair_bound(schema, 0, 1));
+    EXPECT_FALSE(law.segment_pair_bound(schema, 1, 0));
+    EXPECT_FALSE(law.segment_pair_bound(schema, 1, 1));
+
+    for (const double invalid : {0., -cut, inf, std::numeric_limits<double>::quiet_NaN()})
+    {
+        EXPECT_THROW((void) law.mass_pair_bound(cut, invalid), std::invalid_argument);
+        EXPECT_THROW((void) law.mass_pair_bound(invalid, cut), std::invalid_argument);
+    }
+
+    // A unit-count atom at local 1/2 and a (3/8, 5/8) mixture of Gamma(4, 1/8) and Gamma(16, 1/8).
+    const EqmomExpandedMoments moments{{1., .5, .25, 1., 1.4375, 2.7734375, 6.064453125, 14.271240234375}};
+    const auto inversion = invert_eqmom_moments(schema, moments);
+    ASSERT_TRUE(inversion.valid());
+    ASSERT_EQ(inversion.segments[1].status, EqmomInversionStatus::TwoKernels);
+    const auto rule = build_eqmom_quadrature(schema, moments, inversion);
+    ASSERT_EQ(rule.segment(0).size(), 1u);
+    ASSERT_EQ(rule.segment(1).size(), 8u);
+    const auto breakup = make_eqmom_breakup_law(schema, properties, {.model = EqmomBreakupModel::CapillaryWeber});
+    ASSERT_TRUE(breakup);
+    for (const auto& x : rule.points)
+    {
+        const auto tag = schema.segments()[x.segment_index].law_regime_tag;
+        const double frequency = breakup->frequency(x.physical_mass_kg, tag);
+        EXPECT_GT(frequency, 0.);
+        EXPECT_LE(frequency, breakup->support_bounds[x.segment_index]);
+        for (const auto& y : rule.points)
+        {
+            const double a = x.physical_mass_kg, b = y.physical_mass_kg;
+            const double bound = law.mass_pair_bound(a, b), kernel = law.kernel(a, b);
+            EXPECT_TRUE(std::isfinite(bound));
+            EXPECT_GT(kernel, 0.);
+            EXPECT_LE(kernel, bound);
+            EXPECT_EQ(std::bit_cast<std::uint64_t>(bound), std::bit_cast<std::uint64_t>(law.mass_pair_bound(b, a)));
+            EXPECT_EQ(std::bit_cast<std::uint64_t>(kernel), std::bit_cast<std::uint64_t>(law.kernel(b, a)));
+        }
     }
 }
 

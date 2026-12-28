@@ -102,11 +102,15 @@ struct EqmomCoalescenceLaw
     /// For a supplied kernel, certify 0 <= K(x,y) <= this value on the occupied donor supports.
     double support_bound = 0;
     /// Optional replacement bound for a changing population, keyed by its highest occupied segment.
-    /// A missing certificate rejects before sampling. The scalar remains the initial bound.
+    /// The scalar remains the initial bound. Secondary pair certification can replace a missing prefix.
     std::function<std::optional<double>(const EqmomPopulationSchema&, std::size_t)> occupied_bound{};
     /// Certificate on each occupied segment pair, in schema order. It must be finite, nonnegative and symmetric.
     /// When present, intersect with occupied_bound at max(i,j) if supplied. Otherwise use the legacy bounds.
     std::function<std::optional<double>(const EqmomPopulationSchema&, std::size_t, std::size_t)> segment_pair_bound{};
+    /// Certified nonnegative symmetric upper bound on kernel(x, y) for all
+    /// 0 < x <= max_first_mass_kg and 0 < y <= max_second_mass_kg, used by
+    /// EqmomCollisionMeasure::Secondary when a segment has unbounded support.
+    std::function<double(double, double)> mass_pair_bound{};
 };
 
 struct EqmomDaughterFraction

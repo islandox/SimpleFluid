@@ -31,7 +31,7 @@ enum class EqmomBreakupDaughterMode
 
 /** Frozen physical properties and hydrodynamics. Callbacks must be pure, reentrant and own their captures.
  * The host certifies a nondecreasing diameter map and a global upper bound on nonnegative rise speed.
- * For an occupied infinite support the diameter map itself must also have a certified global bound.
+ * Continuous coalescence on an occupied infinite support also requires a certified global diameter bound.
  */
 struct EqmomBubbleProperties
 {
@@ -49,6 +49,7 @@ struct EqmomCoalescenceOptions
 {
     EqmomCoalescenceModel model = EqmomCoalescenceModel::MultiMechanismRigidDrainage;
     double hamaker_J = 4.e-20;
+    EqmomCollisionMeasure measure = EqmomCollisionMeasure::Continuous;
 };
 
 struct EqmomBreakupOptions
@@ -76,7 +77,7 @@ struct EqmomCoalescenceEvaluation
     const EqmomBubbleProperties& properties, double first_mass_kg, double second_mass_kg,
     EqmomCoalescenceOptions options = {});
 
-/// Counts are in schema order. Each stage certifies all its occupied segment pairs.
+/// Counts are in schema order. An uncapped occupied tail requires the secondary collision measure.
 [[nodiscard]] SIMPLEFLUID_EQUATIONS_EXPORT EqmomCoalescenceLaw make_eqmom_coalescence_law(
     const EqmomPopulationSchema& schema, std::span<const double> segment_counts, EqmomBubbleProperties properties,
     EqmomCoalescenceOptions options = {});

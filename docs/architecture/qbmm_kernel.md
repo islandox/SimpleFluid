@@ -384,9 +384,17 @@ defines a discrete source measure throughout a trial. Each predictor and
 accepted stage rebuilds its own nodes. Count every unordered pair once,
 with half weight on the diagonal. Reserve the independent partner sum at
 each node and check both marginals against the emitted events. Breakup
-uses the same donor nodes and the original daughter integration. Support
-bounds still cover entire occupied sections. The mode excludes prescribed
-growth and independent disappearance. The film operator is unchanged.
+uses the same donor nodes and the original daughter integration. The mode
+excludes prescribed growth and independent disappearance. The film operator
+is unchanged.
+
+For a missing segment-pair certificate, only the secondary measure may
+use `mass_pair_bound`. Each frozen Euler rule must supply a positive finite
+mass maximum for every occupied label. The bound at the two maxima must be
+finite, nonnegative and exactly symmetric. Intersect it with any finite
+prefix as usual. A missing prefix requires the same secondary opt-in and
+callback. Continuous coalescence still needs a certificate covering the
+full occupied support, including any unbounded tail.
 
 Secondary sampling has a quadrature-order error for nonlinear rates and
 cross-cut products. It does not certify the continuous pair integral.

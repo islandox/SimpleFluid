@@ -1957,6 +1957,132 @@ TEST(EqmomSegmentPairBoundsTest, SecondaryWithdrawalScalesTheWholeFraction)
     EXPECT_EQ(result.endpoint->population.number, 3. * n / 4.);
 }
 
+TEST(EqmomSegmentPairBoundsTest, SecondaryFallbackUsesBothNodeMaximaAndIntersectsFinitePrefixes)
+{
+    namespace Events = eqmom_event_detail;
+    const auto schema = make_family({0., 1., inf}, {1, 2});
+    // A unit atom at 1/2 kg and two half-count tail atoms at 2 and 4 kg.
+    const EqmomExpandedMoments moments{{1., .5, .25, 1., 2., 5., 14., 41.}};
+    const auto inversion = invert_eqmom_moments(schema, moments);
+    ASSERT_TRUE(inversion.valid());
+    auto rule = build_eqmom_quadrature(schema, moments, inversion);
+    ASSERT_EQ(rule.segment(1).size(), 2u);
+    const auto largest = std::ranges::max(rule.segment(1), {}, &EqmomSecondaryPoint::physical_mass_kg).physical_mass_kg;
+    near_source(largest, 4.);
+    const std::vector moles{3.5};
+    const Events::Frozen frozen{moles, moments, inversion, rule, 3.5, 2.};
+    const EqmomSourceControls controls;
+    auto events = batch(schema, .25);
+    events.collision_measure = EqmomCollisionMeasure::Secondary;
+    auto& law = events.coalescence;
+    law.kernel = [](double, double) { return 0.; };
+    law.segment_pair_bound = [](const auto&, std::size_t r, std::size_t s) -> std::optional<double>
+    { return r == 0 && s == 0 ? std::optional{.25} : std::nullopt; };
+    std::vector<std::pair<double, double>> calls;
+    law.mass_pair_bound = [&](double a, double b)
+    {
+        calls.emplace_back(a, b);
+        return a == b ? 1. : .5;
+    };
+    for (const bool capped_prefix : {false, true})
+    {
+        calls.clear();
+        law.occupied_bound = [=](const auto&, std::size_t r) -> std::optional<double>
+        {
+            if (r == 0)
+                return .125;
+            return capped_prefix ? std::optional{.75} : std::nullopt;
+        };
+        Events::SourceWork work(schema, events, controls, frozen, false, nullptr, {});
+        Events::certify_support(work);
+        EXPECT_EQ(calls, (std::vector<std::pair<double, double>>{{.5, largest}, {largest, .5}, {largest, largest}}));
+        EXPECT_EQ(work.coalescence_pair_bounds[0], (std::vector<double>{.125, .5}));
+        EXPECT_EQ(work.coalescence_pair_bounds[1], (std::vector<double>{.5, capped_prefix ? .75 : 1.}));
+        EXPECT_EQ(work.coalescence_pair_fractions[0].value(), .25 * (.125 + .5));
+        EXPECT_EQ(work.coalescence_pair_fractions[1].value(), .25 * (.5 + (capped_prefix ? .75 : 1.)));
+    }
+
+    // An occupied label without a valid secondary rule cannot borrow another label's maximum.
+    for (const double bad : {0., -1., inf, std::numeric_limits<double>::quiet_NaN()})
+    {
+        rule.points.back().physical_mass_kg = bad;
+        Events::SourceWork work(schema, events, controls, frozen, false, nullptr, {});
+        EXPECT_THROW(Events::certify_support(work), Events::Failure);
+    }
+    rule.points.resize(1);
+    Events::SourceWork missing(schema, events, controls, frozen, false, nullptr, {});
+    EXPECT_THROW(Events::certify_support(missing), Events::Failure);
+}
+
+TEST(EqmomSegmentPairBoundsTest, SecondaryFallbackRejectsMissingInvalidOrUnderstatedCertificates)
+{
+    const auto schema = make_family({0., 1., inf});
+    const auto pre = two_segment_collision_stock(schema, 1., 1.);
+    auto events = batch(schema, .125);
+    auto& law = events.coalescence;
+    law.kernel = [](double, double) { return .25; };
+    law.segment_pair_bound = [](const auto&, std::size_t r, std::size_t s) -> std::optional<double>
+    { return r == 0 && s == 0 ? std::optional{.25} : std::nullopt; };
+    const auto reject = [&](Status status)
+    {
+        const auto result = advance_eqmom_population(schema, pre.species, pre.population, events);
+        EXPECT_EQ(result.status, status) << result.diagnostic;
+        EXPECT_FALSE(result.endpoint);
+        EXPECT_TRUE(result.replay.empty());
+    };
+    law.mass_pair_bound = [](double, double) { return .25; };
+    reject(Status::SupportViolation); // A discrete certificate cannot authorize continuous cubature.
+    events.collision_measure = EqmomCollisionMeasure::Secondary;
+    law.mass_pair_bound = {};
+    reject(Status::SupportViolation);
+    for (const double bad : {-1., inf, std::numeric_limits<double>::quiet_NaN()})
+    {
+        law.mass_pair_bound = [=](double, double) { return bad; };
+        reject(Status::SupportViolation);
+        law.mass_pair_bound = [](double, double) { return .25; };
+        law.occupied_bound = [=](const auto&, std::size_t r) { return r == 0 ? .25 : bad; };
+        reject(Status::SupportViolation);
+        law.occupied_bound = {};
+    }
+    law.mass_pair_bound = [](double a, double b) { return a < b ? .25 : .5; };
+    reject(Status::InvalidInput);
+    law.mass_pair_bound = [](double, double) { return .125; };
+    reject(Status::InvalidInput);
+    law.mass_pair_bound = [](double, double) { return 4.; };
+    reject(Status::CountDonorOverdraw); // The tail must reserve against both segments before sampling.
+}
+
+TEST(EqmomSegmentPairBoundsTest, SecondaryCorrectorRecertifiesTheShiftedTailBeforeSampling)
+{
+    const auto schema = make_family({0., 1., inf}, {1, 2});
+    const auto pre = dirac(schema, 2.);
+    auto events = batch(schema, 1.);
+    events.collision_measure = EqmomCollisionMeasure::Secondary;
+    events.film = EqmomImplicitFilm{7, 1., [](const auto&, auto) { return EqmomFilmValues{0., 1., 0.}; }};
+    events.coalescence.segment_pair_bound = [](const auto&, std::size_t, std::size_t) { return std::nullopt; };
+    std::vector<double> maxima;
+    events.coalescence.mass_pair_bound = [&](double x, double y)
+    {
+        EXPECT_EQ(x, y);
+        maxima.push_back(x);
+        return x > 3. ? inf : .25;
+    };
+    events.coalescence.kernel = [](double x, double y)
+    {
+        EXPECT_EQ(x, 2.);
+        EXPECT_EQ(y, 2.);
+        return .25;
+    };
+    const auto result = advance_eqmom_population(schema, pre.species, pre.population, events);
+    EXPECT_EQ(result.status, Status::SupportViolation) << result.diagnostic;
+    EXPECT_TRUE(result.diagnostic.starts_with("First collision"));
+    EXPECT_FALSE(result.endpoint);
+    EXPECT_TRUE(result.replay.empty());
+    ASSERT_EQ(maxima.size(), 2u);
+    near_source(maxima[0], 2.);
+    near_source(maxima[1], 4.);
+}
+
 TEST(EqmomSegmentPairBoundsTest, RejectsMissingMalformedAndViolatedOccupiedCertificates)
 {
     const auto schema = make_family({0., 1., inf});

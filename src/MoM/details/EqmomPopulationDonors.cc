@@ -206,12 +206,40 @@ void certify_coalescence_pairs(SourceWork& work)
         for (const double part : term.components())
             fractions[donor] += std::scalbn(part, exponent);
     };
+    const bool secondary_bound =
+        b.collision_measure == EqmomCollisionMeasure::Secondary && b.coalescence.mass_pair_bound;
+    // Only a missing support certificate needs the maxima. Each Euler evaluation
+    // owns a different frozen rule, including the corrector after a new tail appears.
+    std::vector<double> max_mass;
     const auto certificate = [&](std::size_t r, std::size_t s)
     {
         const auto bound = b.coalescence.segment_pair_bound(work.schema, r, s);
-        require(bound && nonnegative(*bound), SupportViolation,
+        require(bound ? nonnegative(*bound) : secondary_bound, SupportViolation,
             "EQMOM coalescence has no finite nonnegative certificate for an occupied segment pair.");
-        return *bound;
+        return bound;
+    };
+    const auto node_certificate = [&](std::size_t r, std::size_t s)
+    {
+        if (max_mass.empty())
+        {
+            max_mass.resize(size);
+            for (const auto& point : work.pre.rule.points)
+            {
+                const double mass = point.physical_mass_kg;
+                require(point.segment_index < size && std::isfinite(mass) && mass > 0., SupportViolation,
+                    "Invalid EQMOM secondary collision donor mass or segment.");
+                auto& maximum = max_mass[point.segment_index];
+                maximum = std::max(maximum, mass);
+            }
+            for (const auto k : occupied)
+                require(max_mass[k] > 0., SupportViolation, "Occupied EQMOM collision segment has no secondary donor.");
+        }
+        const double pair = b.coalescence.mass_pair_bound(max_mass[r], max_mass[s]);
+        require(nonnegative(pair), SupportViolation,
+            "EQMOM coalescence has no finite nonnegative certificate for a secondary mass pair.");
+        require(r == s || pair == b.coalescence.mass_pair_bound(max_mass[s], max_mass[r]), InvalidInput,
+            "EQMOM coalescence mass pair certificates must be symmetric.");
+        return pair;
     };
     for (std::size_t i = 0; i < occupied.size(); ++i)
     {
@@ -222,15 +250,17 @@ void certify_coalescence_pairs(SourceWork& work)
         if (b.coalescence.occupied_bound)
         {
             const auto value = b.coalescence.occupied_bound(work.schema, s);
-            require(value && nonnegative(*value), SupportViolation,
+            require(value ? nonnegative(*value) : secondary_bound, SupportViolation,
                 "EQMOM coalescence has no finite certificate for an occupied prefix.");
-            prefix = *value;
+            if (value)
+                prefix = *value;
         }
         for (const auto r : std::span{occupied}.first(i + 1))
         {
-            const double pair = certificate(r, s);
-            require(r == s || pair == certificate(s, r), InvalidInput,
+            const auto support = certificate(r, s);
+            require(r == s || support == certificate(s, r), InvalidInput,
                 "EQMOM coalescence segment pair certificates must be symmetric.");
+            const double pair = support ? *support : node_certificate(r, s);
             const double bound = std::min(pair, prefix);
             bounds[r][s] = bounds[s][r] = bound;
             add_fraction(r, s, bound);

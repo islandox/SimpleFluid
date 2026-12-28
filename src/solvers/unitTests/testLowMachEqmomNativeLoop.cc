@@ -9,6 +9,7 @@
 #include "solvers/details/LowMachEqmomNativeSources.hh"
 #include "solvers/details/LowMachEqmomNativeThermal.hh"
 #include "solvers/details/LowMachSourceStage.hh"
+#include "solvers/unitTests/CoupledRestartTestSupport.hh"
 #include "solvers/unitTests/EqmomNativeBeta1Fixtures.hh"
 #include "solvers/unitTests/LowMachEqmomNativeFixtures.hh"
 #include "utils/testing_environment.hh"
@@ -1782,6 +1783,128 @@ TEST_F(LowMachEqmomNativeLoop, PhysicalInteractionFactoryClosesCapillaryReplay)
         check_combined_source_replay(p, trial, false, coalescence_rate, breakup_rate, local_count_change);
         relative(trial.diagnostics().population_number_changes.at(bubble_phase), sum(*p.mesh, local_count_change));
     }
+}
+
+TEST_F(LowMachEqmomNativeLoop, UncappedGammaInteractionsReplayAndResume)
+{
+    constexpr double count = .5, mass = .5, width = .0625;
+    Problem p(grid({0., 1., 2.}), [](Vector) { return Seed{{{count, mass}}, {}, {}, .5, .25}; }, Scheme::NativeImplicit,
+        false, true, {gamma(0.)});
+    EXPECT_EQ(sum(*p.mesh, int(p.mesh->num_owned_cells() == 0)), std::max(0, ranks() - 2));
+    p.options.qbmm_eos_law_identities = {
+        ThermalLawIdentity{"constant liquid", 1, p.catalog->fingerprint()}, std::nullopt, std::nullopt};
+
+    // Two equal-weight shifted Gamma kernels give the same count and kg as the seed.
+    EqmomExpandedMoments raw{std::vector<double>(p.family->total_moment_width())};
+    for (double mean : {.375, .625})
+    {
+        double moment = .5 * count;
+        for (std::size_t k = 0; k < raw.moments.size(); ++k)
+        {
+            raw.moments[k] += moment;
+            moment *= mean + width * k;
+        }
+    }
+    const auto inversion = invert_eqmom_moments(*p.family, raw);
+    ASSERT_EQ(inversion.segments.at(0).status, EqmomInversionStatus::TwoKernels);
+    const auto rule = build_eqmom_quadrature(*p.family, raw, inversion);
+    double bubble_volume = 0.;
+    for (const auto& point : rule.points)
+        bubble_volume +=
+            point.weight * sphere_volume(point.physical_mass_kg, initial_temperature, initial_pressure, tension);
+    for (std::size_t c = 0; c < p.initial.cells.size(); ++c)
+    {
+        auto& cell = p.initial.cells[c];
+        cell.eqmom_shape[bubble_phase] = eqmom_pack_moments(*p.family, count, cell.phases[bubble_phase].moles, raw);
+        const double liquid_volume = .75 / liquid_density;
+        const double carrier_volume = p.mesh->cell_volume(static_cast<LO>(c)) - liquid_volume - bubble_volume;
+        cell.phases[carrier_phase].moles[2] = carrier_volume * initial_pressure / initial_temperature;
+        cell.phases[carrier_phase].internal_energy = cell.phases[carrier_phase].moles[2] * reference_energy;
+    }
+    p.initialize();
+
+    const auto options = p.reacting(
+        [](const MixtureEqmomContext& ctx)
+        {
+            EXPECT_NE(ctx.capillary, nullptr);
+            const double temperature = ctx.phases[bubble_phase].temperature;
+            const double pressure = ctx.phases[carrier_phase].absolute_pressure;
+            const EqmomBubbleProperties properties{.rho_l = liquid_density,
+                .mu_l = .125,
+                .sigma = tension,
+                .shear_per_s = .125,
+                .diameter_m = [=](double kg)
+                { return std::cbrt(6. * sphere_volume(kg, temperature, pressure, tension) / std::numbers::pi); },
+                .rise_speed_m_per_s = [](double) { return 0.; },
+                .maximum_diameter_m = std::nullopt};
+            EqmomEventBatch batch;
+            batch.collision_measure = EqmomCollisionMeasure::Secondary;
+            const std::array counts{ctx.population.number};
+            batch.coalescence = make_eqmom_coalescence_law(ctx.family, counts, properties,
+                {.model = EqmomCoalescenceModel::MultiMechanismRigidDrainage,
+                    .hamaker_J = 1e-7,
+                    .measure = EqmomCollisionMeasure::Secondary});
+            batch.breakup = make_eqmom_breakup_law(
+                ctx.family, properties, {.model = EqmomBreakupModel::CapillaryWeber, .critical_ca = .01});
+            batch.lower_outlet = EqmomPhaseExchange::Dissolved;
+            batch.film = EqmomImplicitFilm{dissolved_species, ctx.phase_volumes[liquid_phase],
+                [](const EqmomSecondaryPoint& point, std::uint32_t)
+                { return EqmomFilmValues{.03125, point.physical_mass_kg, 0.}; }};
+            return batch;
+        });
+    Coupler coupling(p.flow, options);
+    const auto before = totals(p, p.flow->state());
+    const auto trial = coupling.preview(dt);
+    ASSERT_TRUE(trial.eqmom_source_receipt());
+    check_capillary_replay(p, trial);
+    check_source_balance(p, trial, before, count);
+    double local_count_change = 0.;
+    const auto check_stages = [&](const auto& row)
+    {
+        ASSERT_TRUE(row[bubble_phase]);
+        const auto& receipt = *row[bubble_phase];
+        ASSERT_EQ(receipt.replay.size(), 3u);
+        const auto& first = *receipt.replay[0];
+        const auto& film = *receipt.replay[1];
+        const auto& last = *receipt.replay[2];
+        EXPECT_EQ(first.stage, EqmomReplayStage::FirstCollision);
+        EXPECT_EQ(film.stage, EqmomReplayStage::FilmAndBirths);
+        EXPECT_EQ(last.stage, EqmomReplayStage::LastCollision);
+        EXPECT_EQ(first.successor_moments, film.predecessor_moments);
+        EXPECT_EQ(film.successor_moments, last.predecessor_moments);
+        for (const auto* stage : {&first, &last})
+        {
+            EXPECT_EQ(stage->substep_id, film.substep_id);
+            EXPECT_EQ(stage->duration_s, .5 * dt);
+            EXPECT_GT(stage->coalescence_count, 0.);
+            EXPECT_GT(stage->breakup_count, 0.);
+            relative(stage->successor_moments.moments[1], stage->predecessor_moments.moments[1]);
+        }
+        ASSERT_TRUE(film.dissolved_film);
+        EXPECT_EQ(film.duration_s, dt);
+        relative(film.successor_moments.moments[0], film.predecessor_moments.moments[0]);
+        EXPECT_GT(film.successor_moments.moments[1], film.predecessor_moments.moments[1]);
+        const double count_change =
+            first.breakup_count + last.breakup_count - first.coalescence_count - last.coalescence_count;
+        relative(receipt.successor.population.number, receipt.predecessor.population.number + count_change);
+        local_count_change += count_change;
+    };
+    for (const auto& row : trial.eqmom_source_receipt()->cells)
+        check_stages(row);
+    relative(trial.diagnostics().population_number_changes.at(bubble_phase), sum(*p.mesh, local_count_change));
+    coupling.commit(trial);
+
+    const auto image = coupling.serialize_coupled_restart();
+    auto resumed_flow = std::make_shared<Flow>(p.mesh, std::vector{p.liquid, p.gas, p.gas}, p.options);
+    resumed_flow->initialize(p.initial);
+    Coupler resumed(resumed_flow, options);
+    resumed.restore_coupled_restart(image);
+    check_state_equal(resumed_flow->state(), p.flow->state());
+    (void) resumed.advance(dt);
+    (void) coupling.advance(dt);
+    using coupled_restart_test::canonical_v14_body;
+    EXPECT_EQ(canonical_v14_body(resumed.serialize_coupled_restart()),
+        canonical_v14_body(coupling.serialize_coupled_restart()));
 }
 
 TEST_F(LowMachEqmomNativeLoop, TwoSectionalFamiliesRetainTheirOwnCaloricScales)
