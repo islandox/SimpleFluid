@@ -1,6 +1,7 @@
 #include "equations/EqmomBubbleInteractions.hh"
 
 #include "MoM/EqmomThermalReplay.hh"
+#include "MoM/unitTests/EqmomCoordinateFixtures.hh"
 #include "equations/Celata2007Slip.hh"
 #include "materials/PartialMolarEnthalpy.hh"
 #include "utils/CompensatedSum.hh"
@@ -146,6 +147,23 @@ void check_energy(const EqmomPopulationSchema& schema, const EqmomPopulationAdva
         EXPECT_EQ(exchange.family_energy_J, -exchange.counterpart_energy_J);
 }
 
+// Contract the three cubic Beta1 blocks independently of the species ledger.
+double beta_mass(const EqmomPopulationSchema& schema, const EqmomExpandedMoments& moments)
+{
+    Sum physical;
+    for (std::size_t r = 0; r < 3; ++r)
+    {
+        const auto block = moments.segment(schema, r);
+        const auto& segment = schema.segments()[r];
+        const double b = std::cbrt(segment.lower_mass_kg);
+        const double a = std::cbrt(segment.upper_mass_kg) - b;
+        physical += segment.lower_mass_kg * block[0];
+        physical += 3. * b * b * a * block[1];
+        physical += (3. * b + a) * a * a * block[2];
+    }
+    return physical.value();
+}
+
 void advance_hydrogen(EqmomBreakupModel model)
 {
     const auto schema = family();
@@ -197,19 +215,8 @@ void advance_hydrogen(EqmomBreakupModel model)
         // species ledger. This trajectory stays below the Gamma tail.
         const auto& moments = stage.successor_moments;
         EXPECT_EQ(moments.segment(schema, 3).front(), 0.);
-        Sum physical;
-        for (std::size_t r = 0; r < 3; ++r)
-        {
-            const auto block = moments.segment(schema, r);
-            const auto& segment = schema.segments()[r];
-            const double b = std::cbrt(segment.lower_mass_kg);
-            const double a = std::cbrt(segment.upper_mass_kg) - b;
-            physical += segment.lower_mass_kg * block[0];
-            physical += 3. * b * b * a * block[1];
-            physical += (3. * b + a) * a * a * block[2];
-        }
         const double expected_kg = i == 0 ? kg : final_moles * molar_mass;
-        EXPECT_NEAR(physical.value(), expected_kg, roundoff * expected_kg);
+        EXPECT_NEAR(beta_mass(schema, moments), expected_kg, roundoff * expected_kg);
         expected += stage.breakup_count;
         expected += -stage.coalescence_count;
         for (std::size_t j = 0; j < schema.total_moment_width(); ++j)
@@ -236,6 +243,222 @@ TEST(EqmomBubbleStrangTest, HydrogenFilmAndRigidDrainage)
 TEST(EqmomBubbleStrangTest, HydrogenFilmRigidDrainageAndBreakup)
 {
     advance_hydrogen(EqmomBreakupModel::CapillaryWeber);
+}
+
+TEST(EqmomBubbleStrangTest, CenteredFilmResolvesTheUpperEdgeAtTheBirthThreshold)
+{
+    constexpr auto cubic = EqmomCoordinateKind::CubeRootPhysicalMass;
+    const auto base = family();
+    const auto catalog = std::make_shared<const SpeciesCatalog>(base.catalog());
+    const EqmomPopulationSchema schema{catalog, catalog->fingerprint(), base.population(), Gas{},
+        2.1411969704311708e-21, {{7, 1.}},
+        {{1.8667888253607224e-22, 4.7804686164174462e-18, EqmomKernelKind::Beta, 1, 4, 0, cubic},
+            {2.0859589031446275e-18, 3.9345219113900975e-16, EqmomKernelKind::Beta, 1, 4, 0, cubic},
+            {1.9664574287000397e-16, 4.4078864244546934e-14, EqmomKernelKind::Beta, 1, 4, 0, cubic},
+            {2.1828076039362972e-14, std::numeric_limits<double>::infinity(), EqmomKernelKind::ShiftedGamma, 2, 4, 0,
+                cubic}},
+        base.lower_boundary_policy(), base.upper_boundary_policy(), base.closure_versions()};
+    constexpr SpeciesId hydrogen = 7;
+    constexpr double start_dissolved = 8.5879311403163976e-06, start_dispersed = 4.6059998613304551e-07;
+    constexpr double number = 210933247.75940552;
+    const EqmomExpandedMoments before{{9844824.3763597012, 9469200.332498882, 8796988.6278258301, 201088423.38304582,
+        11873273.656651681, 298174.20000011084, 8.4337147538330554e-40, 4.6930675136094746e-42, 1.0301208664939518e-44,
+        0., 0., 0., 0., 0.}};
+    const EqmomPopulationState initial{number, eqmom_pack_moments(schema, number, std::array{start_dispersed}, before)};
+    CellSpeciesState stocks(schema.catalog());
+    stocks.dispersedPopulations = {{schema.population(), {start_dispersed}}};
+    stocks.set_amount(schema.catalog(), hydrogen, Phase::Dissolved, start_dissolved);
+
+    constexpr double duration = 2.4414062500810463e-08, liquid_volume = 4.1277320341677889e-07;
+    constexpr double threshold = 21.90709456610038, maximum_half_birth_moles = 4.8368708840569777e-12;
+    constexpr double diffusivity = 1.025127436102279e-08, density = 1512.1019018930031;
+    constexpr double liquid_viscosity = 0.0023873834597070028, liquid_temperature = 333.86929738528801;
+    constexpr double carrier_pressure = 132218.5340331496, tension = 0.07086698067959353;
+    const double birth_pressure = threshold / 1.e-5;
+    const double birth_radius = 2. * tension / (birth_pressure - carrier_pressure);
+    const double birth_mass = molar_mass * (4. * std::numbers::pi / 3.) * birth_radius * birth_radius * birth_radius *
+                              birth_pressure / (gas_constant * liquid_temperature);
+
+    EqmomEventBatch events;
+    events.family_fingerprint = schema.fingerprint();
+    events.start_time_s = 0.023356201171874993;
+    events.duration_s = duration;
+    events.bulk_volume_m3 = 4.1948943844607342e-07;
+    events.lower_outlet = EqmomPhaseExchange::Dissolved;
+    events.birth_equilibrium_mol_per_m3 = threshold;
+    events.birth_kernels.push_back(make_eqmom_beta_birth_for_mean_mass(schema,
+        maximum_half_birth_moles * molar_mass / (.5 * duration * birth_mass), birth_mass,
+        {EqmomBetaBirthWidthBasis::FractionOfNearestEndpointDistance, .01}, EqmomPhaseExchange::Dissolved));
+    events.film = EqmomImplicitFilm{hydrogen, liquid_volume,
+        eqmom_test::rigid_law(diffusivity, density, liquid_viscosity, liquid_temperature, carrier_pressure, tension)};
+    events.collision_measure = EqmomCollisionMeasure::Secondary;
+    // Bound differential rise with the spherical Stokes and deformation drag limits.
+    constexpr double slip_tolerance = 1.e-10;
+    constexpr double gas_factor = molar_mass / (gas_constant * liquid_temperature);
+    constexpr double infinity = std::numeric_limits<double>::infinity();
+    const auto outward = [](double x)
+    { return std::nextafter(x * (1. + 128. * std::numeric_limits<double>::epsilon()), infinity); };
+    const double stokes = outward((1. + slip_tolerance) * gravity * density / (18. * liquid_viscosity));
+    constexpr double contrast = density - carrier_pressure * gas_factor;
+    const double transition =
+        outward(std::max(8. * tension * gas_factor / contrast, std::sqrt(8. * tension / (gravity * contrast))));
+    const double acceleration = outward((1. + slip_tolerance) * gravity);
+    const auto stokes_speed = [=](double d) { return outward(stokes * d * d); };
+    const auto slip_bound = [=](double d)
+    {
+        if (d <= transition)
+            return stokes_speed(d);
+        return std::min(stokes_speed(d), std::max(stokes_speed(transition), outward(std::sqrt(acceleration * d))));
+    };
+    const double last_diameter = 2. * std::sqrt(std::numeric_limits<double>::max()) / std::sqrt(gravity);
+    const EqmomBubbleProperties properties{.rho_l = density,
+        .mu_l = liquid_viscosity,
+        .sigma = tension,
+        .gravity_m_per_s2 = gravity,
+        .diameter_m =
+            [](double kg)
+        {
+            const double target = kg / molar_mass * gas_constant * liquid_temperature / (4. * std::numbers::pi / 3.);
+            const double upper = std::min(std::cbrt(target / carrier_pressure), std::sqrt(target / (2. * tension)));
+            const auto root = BubbleGasPhysics::solve_bubble_radius(
+                kg / molar_mass, carrier_pressure, tension, gas_constant, liquid_temperature, .5 * upper, 2. * upper);
+            if (!root.converged)
+                throw std::runtime_error("Capillary diameter solve did not converge.");
+            const auto pv = [](double r) { return r * r * (carrier_pressure * r + 2. * tension); };
+            double r = root.radius;
+            r -= (pv(r) - target) / (r * (3. * carrier_pressure * r + 4. * tension));
+            for (int i = 0; i < 16; ++i)
+            {
+                const double previous = std::nextafter(r, 0.);
+                if (pv(r) < target)
+                    r = std::nextafter(r, infinity);
+                else if (pv(previous) >= target)
+                    r = previous;
+                else
+                    return 2. * r;
+            }
+            throw std::runtime_error("Capillary diameter ordering did not resolve.");
+        },
+        .rise_speed_m_per_s =
+            [](double d)
+        {
+            const double rho_g = (carrier_pressure + 4. * tension / d) * gas_factor;
+            return evaluate_celata2007_slip(.5 * d, density, rho_g, liquid_viscosity, tension,
+                {.gravity_m_per_s2 = {0., 0., -gravity}, .relative_tolerance = slip_tolerance})
+                .speed;
+        },
+        .maximum_rise_speed_m_per_s =
+            std::max(stokes_speed(transition), outward(std::sqrt(acceleration * last_diameter))),
+        .rise_speed_ceiling_m_per_s = slip_bound};
+    events.coalescence = make_eqmom_coalescence_law(schema,
+        std::array{before.moments[0], before.moments[3], before.moments[6], before.moments[9]}, properties,
+        {.measure = EqmomCollisionMeasure::Secondary});
+    events.breakup = make_eqmom_breakup_law(schema, properties, {.model = EqmomBreakupModel::CapillaryWeber});
+    // Cap the maximum active Weber ramp by one and bound u/d on each side of the drag transition.
+    for (std::size_t r = 0; r < schema.segments().size(); ++r)
+    {
+        const double upper = schema.segments()[r].upper_mass_kg;
+        const double d = std::isfinite(upper) ? properties.diameter_m(upper) : infinity;
+        const double rate =
+            d <= transition ? stokes * d : std::max(stokes * transition, std::sqrt(acceleration / transition));
+        auto& bound = events.breakup->support_bounds[r];
+        bound = std::min(bound, outward(rate));
+    }
+
+    const EqmomSubstepControls controls{.source = {.minimum_overlap_transfer_mass_kg = 1.6605390671738466e-27},
+        .relative_tolerance = .02,
+        .absolute_moment_tolerance = 0.,
+        .max_halvings = 0,
+        .absolute_mass_tolerance_kg = 3.3210781343476932e-27};
+    const auto full = advance_eqmom_population(schema, stocks, initial, events, controls.source);
+    ASSERT_TRUE(full.accepted()) << full.diagnostic;
+    const auto refined = advance_eqmom_population_substepped(schema, stocks, initial, events, controls);
+    ASSERT_TRUE(refined.accepted()) << refined.diagnostic;
+    EXPECT_EQ(refined.attempted_steps, 3u);
+    EXPECT_EQ(refined.refinements, 0u);
+    ASSERT_EQ(full.replay.size(), 3u);
+    ASSERT_EQ(refined.replay.size(), 6u);
+    constexpr double transfer_roundoff = 64. * std::numeric_limits<double>::epsilon();
+    constexpr double packing_roundoff = 256. * std::numeric_limits<double>::epsilon();
+    constexpr std::array stages{
+        EqmomReplayStage::FirstCollision, EqmomReplayStage::FilmAndBirths, EqmomReplayStage::LastCollision};
+    const auto check = [&](const EqmomPopulationAdvance& result)
+    {
+        ASSERT_TRUE(result.endpoint);
+        const auto& end = *result.endpoint;
+        Sum merged, transferred;
+        for (std::size_t i = 0; i < result.replay.size(); ++i)
+        {
+            SCOPED_TRACE(i);
+            const auto& record = *result.replay[i];
+            const auto stage = stages[i % stages.size()];
+            EXPECT_EQ(record.stage, stage);
+            if (i)
+                EXPECT_EQ(record.predecessor_moments, result.replay[i - 1]->successor_moments);
+            for (std::size_t k = 0; k < schema.total_moment_width(); ++k)
+            {
+                SCOPED_TRACE(k);
+                const double a = record.predecessor_moments.moments[k], b = record.successor_moments.moments[k];
+                const double change = record.signed_moment_change.moments[k];
+                EXPECT_NEAR(a + change, b, packing_roundoff * std::max(std::abs(a), std::abs(b)));
+            }
+
+            Sum stage_moles, stage_kg, gross_kg;
+            if (stage == EqmomReplayStage::FilmAndBirths)
+            {
+                ASSERT_TRUE(record.dissolved_film && record.dissolved_film->grouped_material);
+                for (const auto& group : *record.dissolved_film->grouped_material)
+                {
+                    const double high = std::ldexp(group.signed_kg_mantissa[0], group.kg_exponent);
+                    const double low = std::ldexp(group.signed_kg_mantissa[1], group.kg_exponent);
+                    stage_moles += group.family_moles;
+                    stage_kg += high;
+                    stage_kg += low;
+                    gross_kg += std::abs(high);
+                }
+                EXPECT_NEAR(stage_kg.value(), molar_mass * stage_moles.value(), transfer_roundoff * gross_kg.value());
+            }
+
+            EXPECT_EQ(record.successor_moments.segment(schema, 3).front(), 0.);
+            transferred.append(stage_moles);
+            const double gas_kg = (start_dispersed + transferred.value()) * molar_mass;
+            const double change_kg = beta_mass(schema, record.signed_moment_change);
+            EXPECT_NEAR(change_kg, stage_kg.value(), transfer_roundoff * gross_kg.value() + packing_roundoff * gas_kg);
+            EXPECT_NEAR(beta_mass(schema, record.successor_moments), gas_kg, packing_roundoff * gas_kg);
+            merged += record.coalescence_count;
+            EXPECT_EQ(record.breakup_count, 0.);
+            EXPECT_TRUE(std::ranges::none_of(record.allocations,
+                [](const auto& receipt)
+                {
+                    return receipt.kind == EqmomAllocationKind::Birth ||
+                           receipt.kind == EqmomAllocationKind::LowerOutlet ||
+                           receipt.kind == EqmomAllocationKind::UpperOutlet;
+                }));
+        }
+        EXPECT_GT(merged.value(), 0.);
+        EXPECT_EQ(result.replay.back()->successor_moments, end.moments);
+        EXPECT_NEAR(end.population.number, number - merged.value(), transfer_roundoff * number);
+        const double end_dissolved = end.species.amount(schema.catalog(), hydrogen, Phase::Dissolved);
+        const double end_dispersed =
+            end.species.amount(schema.catalog(), hydrogen, Phase::Dispersed, schema.population());
+        const double uptake = start_dissolved - end_dissolved;
+        EXPECT_GT(uptake, 0.);
+        EXPECT_NEAR(end_dissolved, start_dissolved - transferred.value(), transfer_roundoff * start_dissolved);
+        EXPECT_NEAR(end_dispersed, start_dispersed + transferred.value(), transfer_roundoff * start_dispersed);
+        EXPECT_NEAR(end_dissolved + end_dispersed, start_dissolved + start_dispersed,
+            transfer_roundoff * (start_dissolved + start_dispersed));
+        EXPECT_NEAR(uptake, 2.38114188503e-11, controls.relative_tolerance * uptake);
+        EXPECT_GT(result.crossings.front().forward_count, 0.);
+    };
+    check(full);
+    check(refined);
+    const auto& one = full.endpoint->moments.moments;
+    const auto& two = refined.endpoint->moments.moments;
+    for (std::size_t k = 0; k < two.size(); ++k)
+    {
+        SCOPED_TRACE(k);
+        EXPECT_NEAR(one[k], two[k], controls.relative_tolerance * std::max(std::abs(one[k]), std::abs(two[k])));
+    }
 }
 
 EqmomPopulationSchema bounded_and_tail()

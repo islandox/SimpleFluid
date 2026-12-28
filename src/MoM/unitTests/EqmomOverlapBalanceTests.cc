@@ -16,6 +16,7 @@
 #include <cstdint>
 #include <limits>
 #include <memory>
+#include <numeric>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -446,6 +447,68 @@ EqmomPopulationSchema narrow_overlap_family()
     return {std::make_shared<const SpeciesCatalog>(base.catalog()), base.catalog_fingerprint(), base.population(),
         PhaseBinding{}, base.mass_scale_kg(), {{7, 1.}}, segments, base.lower_boundary_policy(),
         base.upper_boundary_policy(), base.closure_versions()};
+}
+
+TEST(EqmomOverlapTest, CenteredFilmPredictorSwitchSplitsAnAlreadyCrossedBetaTail)
+{
+    const auto schema = narrow_overlap_family();
+    const eqmom_coordinate_detail::EqmomSegmentCoordinate coordinate(schema, 0);
+    const EqmomPrimaryComponent component{9844824.3762049675, .96184553126594197, 0., .0035659849475719605};
+    constexpr double duration = 2.4414062500810463e-8, volume = 4.1277320341677889e-7;
+    constexpr double dissolved = 8.5879311403163976e-6, increment = 4.5473046128716595e-7;
+    constexpr double molar = eqmom_test::hydrogen_kg_per_mol;
+    const eqmom_event_detail::CenteredFilmLaw centered{schema,
+        eqmom_test::rigid_law(1.025127436102279e-8, 1512.1019018930031, .0023873834597070028, 333.86929738528801,
+            132218.5340331496, .07086698067959353),
+        dissolved, molar, volume, .5 * duration};
+    constexpr double lo = .99999130823930249, mid = .99999157985682419, hi = .99999185147434599;
+    // The mass used to sample the law crosses the upper cut inside the left child.
+    // The implicit destination lies beyond that cut everywhere in both children.
+    const double upper = schema.segments()[0].upper_mass_kg;
+    const auto predicted = [&](double x)
+    {
+        const EqmomSecondaryPoint point{0, 0, coordinate.local_to_physical_mass_kg(x), x, 1., false};
+        return centered.predict(point, centered.law(point, 0));
+    };
+    double left = lo, right = mid;
+    ASSERT_LT(predicted(left), upper);
+    ASSERT_GE(predicted(right), upper);
+    while (std::nextafter(left, right) < right)
+    {
+        const double x = std::midpoint(left, right);
+        (predicted(x) < upper ? left : right) = x;
+    }
+    const auto integrate = [&](double a, double b)
+    {
+        std::array<detail::CompensatedSum<double>, 3> totals;
+        for (const auto& node : eqmom_source_detail::positive_rule(EqmomKernelKind::Beta, component, a, b, coordinate))
+        {
+            const EqmomSecondaryPoint donor{0, 0, node.mass_kg, node.local, 1., false};
+            const auto values = centered(donor, 0);
+            const double alpha = duration / volume * values.coefficient_m_per_s * values.transfer_area_m2;
+            const double drive = std::fma(-volume, values.equilibrium_mol_per_m3, dissolved) + .5 * increment;
+            const double finish = std::fma(alpha * drive, molar, node.mass_kg);
+            EXPECT_GT(finish, upper);
+            totals[0] += node.weight;
+            totals[1] += node.weight * node.mass_kg;
+            totals[2] += node.weight * (finish - node.mass_kg);
+        }
+        return std::array{totals[0].value(), totals[1].value(), totals[2].value()};
+    };
+    const auto whole = integrate(lo, hi), first = integrate(lo, mid), second = integrate(mid, hi);
+    constexpr double tolerance = EqmomSourceControls{}.integration_relative_tolerance;
+    EXPECT_NEAR(first[0], 1.2897317725632738e-29, tolerance * first[0]);
+    EXPECT_NEAR(first[1], 6.165369252675882e-47, tolerance * first[1]);
+    for (std::size_t k : {0u, 1u})
+        EXPECT_NEAR(whole[k], first[k] + second[k], tolerance * whole[k]);
+    EXPECT_GT(std::abs(whole[2] - (first[2] + second[2])), tolerance * whole[2]);
+    for (const auto [a, b] : {std::pair{lo, right}, std::pair{right, hi}})
+    {
+        const double m = std::midpoint(a, b);
+        const auto coarse = integrate(a, b), lower = integrate(a, m), upper_half = integrate(m, b);
+        for (std::size_t k = 0; k < coarse.size(); ++k)
+            EXPECT_NEAR(coarse[k], lower[k] + upper_half[k], tolerance * coarse[k]);
+    }
 }
 
 TEST(EqmomOverlapTest, ContinuousBaseRepeatedFilmReproducesNativeDonorMassAndCurvature)

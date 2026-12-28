@@ -22,6 +22,19 @@ struct SIMPLEFLUID_EQUATIONS_LOCAL EnclosedFilmLaw
     }
 };
 
+// The centered rate reverts to the original donor law if its explicit
+// predictor leaves the donor segment. That switch can precede or follow
+// the implicit endpoint's crossing and needs its own quadrature cut.
+struct SIMPLEFLUID_EQUATIONS_LOCAL CenteredFilmLaw
+{
+    const EqmomPopulationSchema& schema;
+    decltype(EqmomImplicitFilm::values) law;
+    double dissolved, molar, volume, half;
+
+    [[nodiscard]] double predict(const EqmomSecondaryPoint& donor, const EqmomFilmValues& initial) const;
+    EqmomFilmValues operator()(const EqmomSecondaryPoint& donor, std::uint32_t regime) const;
+};
+
 struct FilmSample
 {
     double alpha, equilibrium;

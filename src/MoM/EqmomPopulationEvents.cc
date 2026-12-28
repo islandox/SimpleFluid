@@ -1,7 +1,7 @@
 /** @file EqmomPopulationEvents.cc
  * @brief Frozen state, shared ledgers, and chronological EQMOM population source trials.
  */
-#include "MoM/details/EqmomPopulationEventWork.hh"
+#include "MoM/details/EqmomPopulationFilmSolve.hh"
 
 #include "MoM/details/EqmomSourceReceipts.hh"
 
@@ -880,25 +880,7 @@ void center_film_law(const EqmomPopulationSchema& schema, const CellSpeciesState
     const double molar = catalog.species()[catalog.index(film.species)].molarMass;
     const double volume = film.liquid_volume_m3;
     const double half = .5 * batch.duration_s;
-    film.values = [&, law = std::move(film.values), dissolved, molar, volume, half](
-                      const EqmomSecondaryPoint& donor, std::uint32_t regime)
-    {
-        const auto initial = law(donor, regime);
-        require(nonnegative(initial.coefficient_m_per_s) && nonnegative(initial.transfer_area_m2) &&
-                    nonnegative(initial.equilibrium_mol_per_m3),
-            InvalidInput, "Invalid EQMOM film predictor properties.");
-        const double drive = std::fma(-volume, initial.equilibrium_mol_per_m3, dissolved);
-        const double delta = (half / volume) * initial.coefficient_m_per_s * initial.transfer_area_m2 * drive;
-        const double mass = std::fma(delta, molar, donor.physical_mass_kg);
-        require(std::isfinite(mass), IntegrationFailure, "Unrepresentable EQMOM film predictor.");
-        // Do not evaluate an out-of-domain law beyond an outlet or a regime switch.
-        if (mass == donor.physical_mass_kg || !schema.segment_supports_mass(donor.segment_index, mass))
-            return initial;
-        auto sample = donor;
-        sample.physical_mass_kg = mass;
-        sample.local_coordinate = EqmomSegmentCoordinate{schema, donor.segment_index}.physical_mass_kg_to_local(mass);
-        return law(sample, regime);
-    };
+    film.values = CenteredFilmLaw{schema, std::move(film.values), dissolved, molar, volume, half};
 }
 
 // Collisions always use the aggregate closure. Only a refined, fixed

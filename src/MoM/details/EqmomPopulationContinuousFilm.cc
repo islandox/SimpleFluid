@@ -28,6 +28,31 @@ using eqmom_source_detail::OverlapOutlet;
 using eqmom_source_detail::PositiveRulePolicy;
 using enum EqmomEventStatus;
 
+double CenteredFilmLaw::predict(const EqmomSecondaryPoint& donor, const EqmomFilmValues& initial) const
+{
+    require(nonnegative(initial.coefficient_m_per_s) && nonnegative(initial.transfer_area_m2) &&
+                nonnegative(initial.equilibrium_mol_per_m3),
+        InvalidInput, "Invalid EQMOM film predictor properties.");
+    const double drive = std::fma(-volume, initial.equilibrium_mol_per_m3, dissolved);
+    const double delta = (half / volume) * initial.coefficient_m_per_s * initial.transfer_area_m2 * drive;
+    const double mass = std::fma(delta, molar, donor.physical_mass_kg);
+    require(std::isfinite(mass), IntegrationFailure, "Unrepresentable EQMOM film predictor.");
+    return mass;
+}
+
+EqmomFilmValues CenteredFilmLaw::operator()(const EqmomSecondaryPoint& donor, std::uint32_t regime) const
+{
+    const auto initial = law(donor, regime);
+    const double mass = predict(donor, initial);
+    // Do not evaluate an out-of-domain law beyond an outlet or a regime switch.
+    if (mass == donor.physical_mass_kg || !schema.segment_supports_mass(donor.segment_index, mass))
+        return initial;
+    auto sample = donor;
+    sample.physical_mass_kg = mass;
+    sample.local_coordinate = EqmomSegmentCoordinate{schema, donor.segment_index}.physical_mass_kg_to_local(mass);
+    return law(sample, regime);
+}
+
 static void signature_packet(const EqmomPopulationSchema&, const eqmom_source_detail::EqmomOverlap&, MomentSums&,
     std::size_t, double, const eqmom_source_detail::FilmGeometry&, double, int);
 
@@ -1301,8 +1326,50 @@ private:
         sort_cuts(cuts);
     }
 
+    // Use the original law only to locate the predictor switch. The centered
+    // law still supplies all coefficients on both sides of the cut.
+    void predictor_cuts(
+        const FilmComponent& component, std::span<const RoutedNode> nodes, double lo, double hi, Cuts& cuts) const
+    {
+        const auto* centered = law.values.target<CenteredFilmLaw>();
+        if (!centered || nodes.size() < 2)
+            return;
+        const auto r = component.segment;
+        const auto& spec = work.schema.segments()[r];
+        const auto coordinate = work.overlap->coordinate(r);
+        const auto inside = [&](double x)
+        {
+            // Evaluate only the explicit predictor. A mass one ulp below the
+            // cut need not have a representable interior inverse coordinate.
+            const EqmomSecondaryPoint donor{r, component.index, coordinate.local_to_physical_mass_kg(x), x, 1., false};
+            const double predicted = centered->predict(donor, centered->law(donor, spec.law_regime_tag));
+            return work.schema.segment_supports_mass(r, predicted);
+        };
+        bool previous = inside(nodes.front().probe->local);
+        for (std::size_t i = 1; i < nodes.size(); ++i)
+        {
+            double left = nodes[i - 1].probe->local, right = nodes[i].probe->local;
+            const bool current = inside(right);
+            if (current == previous)
+                continue;
+            while (std::nextafter(left, right) < right)
+            {
+                const double mid = std::midpoint(left, right);
+                (inside(mid) == previous ? left : right) = mid;
+            }
+            film_cut(cuts, lo, hi, std::midpoint(left, right));
+            previous = current;
+        }
+        sort_cuts(cuts);
+    }
+
+    struct PredictorPartition
+    {
+        Cuts cuts;
+    };
+
     void append_routed_rule(FilmComponent& component, double lo, double hi, double dissolved, unsigned remaining,
-        std::span<const RoutedNode> coarse)
+        std::span<const RoutedNode> coarse, bool allow_partition)
     {
         if (coarse.empty())
             return;
@@ -1415,6 +1482,14 @@ private:
             fine.clear();
             breaks.clear();
         }
+        // Keep every successful ordinary comparison unchanged. Only a
+        // failed final comparison can request a different initial partition.
+        if (allow_partition && remaining == 1 && breaks.empty())
+        {
+            predictor_cuts(component, fine, lo, hi, breaks);
+            if (!breaks.empty())
+                throw PredictorPartition{std::move(breaks)};
+        }
         if (!breaks.empty())
         {
             if (used_parent)
@@ -1424,13 +1499,14 @@ private:
             {
                 fine.clear();
                 append_routed_nodes(component, lo, end, dissolved, remaining - 1, fine);
-                append_routed_rule(component, lo, end, dissolved, remaining - 1, fine);
+                append_routed_rule(component, lo, end, dissolved, remaining - 1, fine, allow_partition);
                 lo = end;
             }
             return;
         }
-        append_routed_rule(component, lo, mid, dissolved, remaining - 1, std::span{fine}.first(split));
-        append_routed_rule(component, mid, hi, dissolved, remaining - 1, std::span{fine}.subspan(split));
+        append_routed_rule(component, lo, mid, dissolved, remaining - 1, std::span{fine}.first(split), allow_partition);
+        append_routed_rule(
+            component, mid, hi, dissolved, remaining - 1, std::span{fine}.subspan(split), allow_partition);
     }
 
     std::pair<double, double> evaluate(double dissolved, std::span<const Partition> partitions,
@@ -1531,7 +1607,26 @@ private:
                 {
                     const auto depth = work.controls.max_panel_refinements;
                     routed.clear();
-                    append_routed_rule(component, lo, hi, dissolved, depth, coarse[j - 1]);
+                    try
+                    {
+                        append_routed_rule(component, lo, hi, dissolved, depth, coarse[j - 1], depth > 1);
+                    }
+                    catch (PredictorPartition& partition)
+                    {
+                        // Replace the first bisection with the physical cut.
+                        // Discard all siblings and charge the same depth.
+                        routed.clear();
+                        partition.cuts.push_back(hi);
+                        double start = lo;
+                        std::vector<RoutedNode> parent;
+                        for (double end : partition.cuts)
+                        {
+                            parent.clear();
+                            append_routed_nodes(component, start, end, dissolved, depth - 1, parent);
+                            append_routed_rule(component, start, end, dissolved, depth - 1, parent, false);
+                            start = end;
+                        }
+                    }
                     for (const auto& node : routed)
                     {
                         const auto& p = *node.probe;

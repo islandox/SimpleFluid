@@ -417,6 +417,14 @@ successors.
 
 For an overlapping family, `EqmomImplicitFilm` solves one dissolved balance with the per-kernel source panels of every occupied segment. It partitions panels at original support edges, bracketed preimages of reachable edges and outlets, and bracketed drive reversals. Continuous source rules check predecessor moments and convergence of the routed moments and gross transfers. A growth or shrink step can pass wholly through multiple joins. A final mass within the last encountered band uses that join's cubic Hermite survival ratio. The smaller branch is evaluated directly, and the exact binary64 remainder is emitted as positive packets. Each final segment accumulates its ordinary native moments at the common post-step kg. Stationary packets retain their labels, including at a closed minimum. Shrinkage to the family minimum goes directly to dissolved stock.
 
+The explicit half-step predictor for the film coefficients can leave the
+donor support at a different mass from the implicit destination crossing.
+If the last routed comparison fails, bracket switches between predicted
+and original donor sampling on its fine nodes. A resolved switch replaces
+the first bisection of the original panel. Discard the prior panel results
+and certify both sides with the remaining depth and unchanged moment,
+join and material tolerances. This repartition is attempted only once.
+
 For each continuous cubic Beta1 base, collect the complete rule across
 all cut panels before booking the material balance and its slope.
 Use the incoming base block $(N,M_1,Z)$ as the target. Fresh birth bands,
